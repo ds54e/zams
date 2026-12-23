@@ -11,11 +11,14 @@ pub struct SoaPeak {
 }
 
 impl SoaPeak {
-    fn observe(&mut self, time: f64, value: f64) -> Result<()> {
+    fn observe(&mut self, time: f64, value: f64, signed: bool) -> Result<()> {
         if !value.is_finite() {
             return Err(error("non-finite SOA stress"));
         }
-        if value.abs() > self.value.abs() || (value.abs() == self.value.abs() && time < self.time) {
+        let score = |v: f64| if signed { v } else { v.abs() };
+        if score(value) > score(self.value)
+            || (score(value) == score(self.value) && time < self.time)
+        {
             self.time = time;
             self.value = value;
         }
@@ -24,7 +27,7 @@ impl SoaPeak {
 }
 
 #[derive(Clone, Copy)]
-struct Stress(Node, Node);
+struct Stress(Node, Node, bool);
 
 impl Stress {
     fn value(self, x: &[f64]) -> f64 {
@@ -38,17 +41,23 @@ impl Stress {
         }
         let u = -0.5 * poly.b / poly.a;
         let t = s.time_at(u);
-        Ok(
-            (u > 0. && u < 1. && t > s.start && t < s.end && poly.at(u).abs() > peak.value.abs())
-                .then_some(t),
-        )
+        Ok((u > 0.
+            && u < 1.
+            && t > s.start
+            && t < s.end
+            && (if self.2 {
+                poly.at(u) > peak.value
+            } else {
+                poly.at(u).abs() > peak.value.abs()
+            }))
+        .then_some(t))
     }
 
     fn endpoints(self, sim: &Simulator, step: &DenseStep, peak: &mut SoaPeak) -> Result<()> {
-        peak.observe(step.start, self.value(&step.first))?;
-        peak.observe(step.end, self.value(&step.last))?;
+        peak.observe(step.start, self.value(&step.first), self.2)?;
+        peak.observe(step.end, self.value(&step.last), self.2)?;
         // A switch landing can have distinct left and right limits.
-        peak.observe(sim.time, self.value(&sim.x))
+        peak.observe(sim.time, self.value(&sim.x), self.2)
     }
 }
 
@@ -69,16 +78,31 @@ impl Simulator {
     /// midpoint. Each predicted interior peak is verified from the step's left
     /// endpoint on a private workspace. An empty batch just advances time.
     pub fn peak_soa_batch(&mut self, probes: &[(Node, Node)], stop: f64) -> Result<Vec<SoaPeak>> {
+        if probes.is_empty() && stop.is_finite() && stop >= self.time {
+            self.advance(stop)?;
+            return Ok(Vec::new());
+        }
+        let monitors = probes
+            .iter()
+            .map(|&(p, n)| (p, n, false))
+            .collect::<Vec<_>>();
+        self.peak_soa_with(&monitors, stop, |_| Ok(()))
+    }
+
+    /// A true third field selects the signed maximum. The observer sees
+    /// accepted steps on the advancing trajectory only, never private replays.
+    pub fn peak_soa_with(
+        &mut self,
+        probes: &[(Node, Node, bool)],
+        stop: f64,
+        mut accepted: impl FnMut(&DenseStep) -> Result<()>,
+    ) -> Result<Vec<SoaPeak>> {
         let invalid = |v: Node| v != GROUND && v.0 >= self.x.len();
         if !stop.is_finite()
             || stop < self.time
-            || probes.iter().any(|&(p, n)| invalid(p) || invalid(n))
+            || probes.iter().any(|&(p, n, _)| invalid(p) || invalid(n))
         {
             return Err(error("invalid SOA interval or monitor node"));
-        }
-        if probes.is_empty() {
-            self.advance(stop)?;
-            return Ok(Vec::new());
         }
         // A memoryless nonlinearity can turn even a linear ramp into an
         // arbitrarily narrow peak. Refinement can prove an excess, but
@@ -87,29 +111,35 @@ impl Simulator {
             || !(self.circuit.has_opaque_time_law()
                 || self.circuit.has_driven_memoryless_nonlinearity(self.time));
         let mut monitors = Vec::with_capacity(probes.len());
-        for &(p, n) in probes {
-            let stress = Stress(p, n);
+        for &(p, n, signed) in probes {
+            let stress = Stress(p, n, signed);
             let mut peak = SoaPeak {
                 time: self.time,
-                value: 0.,
+                value: stress.value(&self.x),
                 time_resolved,
             };
-            peak.observe(self.time, stress.value(&self.x))?;
+            peak.observe(self.time, stress.value(&self.x), signed)?;
             monitors.push(Monitor { stress, peak });
         }
         if !time_resolved {
             let cap = (stop - self.time) / 1024.;
             let mark = self.snapshot()?;
             self.with_isolated_replay(&mark, &mut None, |refined| {
-                refined.peaks_on_mesh(&mut monitors, stop, cap)
+                refined.peaks_on_mesh(&mut monitors, stop, cap, &mut |_| Ok(()))
             })?;
         }
         // A capped replay can miss samples on the original adaptive mesh.
-        self.peaks_on_mesh(&mut monitors, stop, f64::INFINITY)?;
+        self.peaks_on_mesh(&mut monitors, stop, f64::INFINITY, &mut accepted)?;
         Ok(monitors.into_iter().map(|m| m.peak).collect())
     }
 
-    fn peaks_on_mesh(&mut self, monitors: &mut [Monitor], stop: f64, cap: f64) -> Result<()> {
+    fn peaks_on_mesh(
+        &mut self,
+        monitors: &mut [Monitor],
+        stop: f64,
+        cap: f64,
+        accepted: &mut dyn FnMut(&DenseStep) -> Result<()>,
+    ) -> Result<()> {
         let mut scratch = None;
         let periodic_limit = self.circuit.max_source_step();
         while self.time < stop {
@@ -128,18 +158,23 @@ impl Simulator {
                         CrossingReport::All,
                     )?;
                     for m in monitors.iter_mut() {
-                        m.peak.observe(sim.time, m.stress.value(&sim.x))?;
+                        m.peak
+                            .observe(sim.time, m.stress.value(&sim.x), m.stress.2)?;
                     }
                     Ok(())
                 })?;
             }
             let (step, _) = self.step(stop.min(self.time + cap))?;
+            accepted(&step)?;
             for m in monitors.iter_mut() {
                 m.peak.time_resolved &= limit >= floor;
                 m.stress.endpoints(self, &step, &mut m.peak)?;
                 if matches!(step.method, Method::TrBdf2 | Method::Trapezoidal) {
-                    m.peak
-                        .observe(step.time_at(step.middle), m.stress.value(&step.stage))?;
+                    m.peak.observe(
+                        step.time_at(step.middle),
+                        m.stress.value(&step.stage),
+                        m.stress.2,
+                    )?;
                 }
             }
 

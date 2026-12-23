@@ -48,6 +48,7 @@ pub(super) fn wire<'a>(
 pub(super) fn norton_net<'a>(
     name: &str,
     size: usize,
+    ee: bool,
     body: &[&'a str],
     words: &[&str],
     edits: &mut Edits<'a>,
@@ -57,6 +58,7 @@ pub(super) fn norton_net<'a>(
     if words.iter().any(|w| sv_name(w).starts_with(&prefix)) {
         return Err(format!("COSIM-UDN-PORT: generated prefix {prefix} already in use").into());
     }
+    let msb = if ee { 319 } else { 127 };
     let mut next_driver = 0;
     let mut drivers = vec![Vec::new(); size.max(1)];
     let dim = if size == 0 {
@@ -101,16 +103,28 @@ pub(super) fn norton_net<'a>(
         let call = rhs
             .strip_prefix(&["zams_norton_pkg", ":", ":"])
             .unwrap_or(rhs);
-        let [ctor @ ("norton_thv" | "norton_isrc"), "(", args @ ..] = call else {
+        let [ctor @ ("norton_thv" | "norton_isrc" | "norton_pair" | "ee_abs" | "ee_supply"), "(", args @ ..] =
+            call
+        else {
             return Err(unsupported().into());
         };
         if !args[boundary(args, &[")"])..].starts_with(&[")", ";"]) {
             return Err(unsupported().into());
         }
         // Icarus does not import compilation-unit functions into this scope.
-        if rhs == call {
-            edits.push((ctor, format!("zams_norton_pkg::{ctor}")));
-        }
+        let function = match (*ctor, ee) {
+            ("norton_isrc", true) => "electrical_isrc",
+            ("norton_thv", true) => "electrical_thv",
+            _ => ctor,
+        };
+        edits.push((
+            ctor,
+            if rhs == call {
+                format!("zams_norton_pkg::{function}")
+            } else {
+                function.into()
+            },
+        ));
         // Number only contributions. Preprocessing can change token offsets.
         let driver = format!("{prefix}d{next_driver}");
         next_driver += 1;
@@ -125,12 +139,12 @@ pub(super) fn norton_net<'a>(
                 .get_mut(k)
                 .ok_or_else(unsupported)?
                 .push(driver.clone());
-            writeln!(locals, "uwire [127:0] {driver};").unwrap();
+            writeln!(locals, "uwire [{msb}:0] {driver};").unwrap();
             replace(edits, target, driver);
         } else {
             // A generate loop can drive one contribution per array element.
             // uwire rejects duplicate drivers. Missing words fail the X/Z check.
-            writeln!(locals, "uwire [127:0] {driver}{dim};").unwrap();
+            writeln!(locals, "uwire [{msb}:0] {driver}{dim};").unwrap();
             edits.push((word, driver.clone()));
             for (k, terms) in drivers.iter_mut().enumerate() {
                 terms.push(format!("{driver}[{k}]"));
@@ -156,7 +170,15 @@ pub(super) fn norton_net<'a>(
             )
             .unwrap();
         }
-        if terms.is_empty() {
+        if ee {
+            ports.push(format!("output wire [63:0] {pin}_up, {pin}_down, {pin}_c"));
+            let inputs = if terms.is_empty() {
+                "320'b0".into()
+            } else {
+                terms.join(",")
+            };
+            writeln!(locals,"__zams_ee_resolve #({}) {pin}_sum({{{inputs}}}, {pin}_up,{pin}_down,{pin}_g,{pin}_j,{pin}_c);",terms.len().max(1)).unwrap();
+        } else if terms.is_empty() {
             writeln!(locals, "assign {pin}_g = 0; assign {pin}_j = 0;").unwrap();
         } else {
             writeln!(

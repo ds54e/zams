@@ -16,8 +16,19 @@ use crate::{
 pub enum NortonDriver {
     HiZ,
     Host(f64),
-    Thevenin { v: f64, r: f64 },
+    Thevenin {
+        v: f64,
+        r: f64,
+    },
     Current(f64),
+    /// An absolute voltage or a fraction of the live supply span.
+    Electrical {
+        enable: Logic,
+        v: f64,
+        r: f64,
+        c: f64,
+        relative: bool,
+    },
 }
 
 impl NortonDriver {
@@ -51,6 +62,9 @@ impl NortonDriver {
 /// Settled pad voltage and the DUT-only Norton pair (S, A).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NortonNet {
+    pub up: f64,
+    pub down: f64,
+    pub cap: f64,
     pub v: f64,
     pub g: f64,
     pub j: f64,
@@ -60,6 +74,7 @@ impl NortonNet {
     /// Resolve exactly one host voltage and any number of DUT drivers.
     pub fn resolve(drivers: &[NortonDriver]) -> Result<Self> {
         let mut host = None;
+        let (mut up, mut down, mut caps) = (vec![], vec![], vec![]);
         let mut g = Vec::new();
         let mut j = Vec::new();
         for &driver in drivers {
@@ -78,6 +93,34 @@ impl NortonNet {
                     g.push(conductance);
                     j.push(current);
                 }
+                NortonDriver::Electrical {
+                    enable,
+                    v,
+                    r,
+                    c,
+                    relative,
+                } => {
+                    if !c.is_finite() || c < 0. {
+                        return Err(error("COSIM-EE-CAP: invalid C"));
+                    }
+                    caps.push(c);
+                    if enable == Logic::Low {
+                        continue;
+                    }
+                    if enable != Logic::High || !v.is_finite() || !r.is_finite() || r <= 0. {
+                        return Err(error("invalid EEnet driver"));
+                    }
+                    if relative {
+                        if !(0. ..=1.).contains(&v) {
+                            return Err(error("invalid EEnet supply fraction"));
+                        }
+                        up.push(v / r);
+                        down.push((1. - v) / r);
+                    } else {
+                        g.push(1. / r);
+                        j.push(v / r);
+                    }
+                }
                 NortonDriver::Current(i) => {
                     if !i.is_finite() {
                         return Err(error("nonfinite NortonNet current"));
@@ -88,7 +131,18 @@ impl NortonNet {
         }
         let v = host.ok_or_else(|| error("missing NortonNet host"))?;
         let (g, j) = canonical_norton_drive(norton_sum(g), norton_sum(j))?;
-        Ok(Self { v, g, j })
+        let (up, down, cap) = (norton_sum(up), norton_sum(down), norton_sum(caps));
+        if ![up, down, cap].iter().all(|x| x.is_finite()) {
+            return Err(error("nonfinite EEnet resolution"));
+        }
+        Ok(Self {
+            v,
+            g,
+            j,
+            up,
+            down,
+            cap,
+        })
     }
 
     /// Net current injected by the DUT at the received voltage, in amperes.
@@ -118,7 +172,7 @@ impl NortonNet {
 
 // Match norton_sum independently for G and J. Take the largest magnitude
 // first (negative first on ties), then apply Neumaier compensation.
-fn norton_sum(mut terms: Vec<f64>) -> f64 {
+pub fn norton_sum(mut terms: Vec<f64>) -> f64 {
     terms.sort_unstable_by(|a, b| b.abs().total_cmp(&a.abs()).then_with(|| a.total_cmp(b)));
     let (mut sum, mut correction) = (0_f64, 0.);
     for x in terms {

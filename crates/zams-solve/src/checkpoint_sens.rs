@@ -543,6 +543,7 @@ impl Column {
         gate: Option<&Arc<crate::device::MeyerGate>>,
         axis: &str,
         instance: Mos1Instance,
+        stamps: &super::sens::Mos1Stamps,
     ) -> Result<Self> {
         let unknown = || {
             error(format!(
@@ -561,17 +562,24 @@ impl Column {
         });
         let rows = mos.terminals.map(|node| c.residual_row(node));
         let mut stamp = LocalStamp::default();
+        // R_eff = R_card / m. Differentiate either G_eff * (Vp - Vn)
+        // or the stiff branch equation Vp - Vn - R_eff * I = 0.
+        let mut series = Vec::new();
+        if axis == "m" {
+            for index in stamps.series.clone() {
+                let (p, n, r) = c.core.resistors[index];
+                let (p, n, gain) = match c.core.resistor_branches.get(&index) {
+                    Some(&branch) => (branch, GROUND, r / instance.copies),
+                    None => (p, n, r.recip() / instance.copies),
+                };
+                series.push((p, n, gain, (c.residual_row(p), c.residual_row(n))));
+            }
+        }
         let mut junctions = Vec::new();
         if axis == "m" && instance.junctions > 0 {
             // SPICE stamps area and sidewall charges immediately before
             // their MOS. Use the original laws, including temperature.
-            let channel: Arc<dyn DeviceEval> = mos.clone();
-            let end = c
-                .core
-                .devices
-                .iter()
-                .position(|d| Arc::ptr_eq(&d.0, &channel))
-                .ok_or_else(unknown)?;
+            let end = stamps.channel;
             let start = end.checked_sub(instance.junctions).ok_or_else(unknown)?;
             for device in &c.core.devices[start..end] {
                 let law = device.0.clone();
@@ -603,6 +611,9 @@ impl Column {
                     let (wf, wq) = s.weight(row);
                     *sum += wf * stamp.f[i] + wq * stamp.q[i];
                 }
+            }
+            for &(p, n, gain, rows) in &series {
+                *sum += s.pair(rows, gain * (voltage(&s.x, p) - voltage(&s.x, n)), 0.);
             }
             for (law, p, n, rows) in &junctions {
                 law.evaluate(
@@ -663,6 +674,12 @@ impl Column {
             }
         };
         let key = name.to_ascii_lowercase();
+        if let Some(axis) = c.thermal_axis(&key) {
+            return Ok(Self::new(axis.r, move |s, sum| {
+                *sum += s.pair(axis.rows, axis.residual(&s.x), 0.);
+                Ok(())
+            }));
+        }
         let unknown = || error(format!("unknown or unsupported transient parameter {name}"));
         let ambiguous = || error(format!("ambiguous transient parameter {name}"));
         let (base, axis) = key.rsplit_once('.').unwrap_or(("", ""));
@@ -706,9 +723,12 @@ impl Column {
         if let Some(entry) = catalog.nonlinear.get(base).filter(|_| axis != "rs") {
             let (name, device) = entry.ok_or_else(ambiguous)?;
             match device {
-                Device::Mos1(mos, gate) => {
-                    let instance = mos1.get(name).copied().unwrap_or_default();
-                    return Self::mos1(c, name, mos, gate.as_ref(), axis, instance);
+                Device::Mos1(mos, gate, stamps) => {
+                    let instance = mos1.get(name).copied().unwrap_or(Mos1Instance {
+                        copies: mos.multiplier,
+                        junctions: stamps.junctions,
+                    });
+                    return Self::mos1(c, name, mos, gate.as_ref(), axis, instance, stamps);
                 }
                 &Device::Diode { index, cap } => {
                     let d = c.core.diodes[index].clone();
@@ -775,7 +795,7 @@ impl Circuit {
     /// Assembly-order labels and whether the device has a SPICE TOX axis.
     pub fn transient_mos1_instances(&self) -> impl Iterator<Item = (&str, bool)> {
         self.core.sens_devices.iter().filter_map(|(name, d)| {
-            if let Device::Mos1(_, gate) = d {
+            if let Device::Mos1(_, gate, ..) = d {
                 Some((name.as_str(), gate.is_some()))
             } else {
                 None
@@ -843,6 +863,7 @@ impl Circuit {
 
     /// Validate smooth replay before even attempting the initial DC solve.
     pub fn check_checkpointed_adjoint(&self) -> Result<()> {
+        self.check_wire_adjoint()?;
         if !self.switches.is_empty() {
             return Err(error(
                 "checkpointed adjoint does not support switches or hysteresis",
@@ -1285,9 +1306,10 @@ struct Pass {
 /// SIN .offset, PULSE .lo and .hi, diode axes, scoped memoryless OSDI
 /// parameters and MOS1 .w, .l, .m, .kp, .lambda, .cox, .cgso, .cgdo, .cgbo,
 /// .vto or .vth0 (signed) and .vth (polarity normalized). MOS model axes refer to
-/// the individual device's temperature-adjusted values. Here .m scales the
-/// assembled MOS1 stamp from unity. Use [checkpointed_transient_sensitivity_with_mos1]
-/// for per-copy derivatives of cards with multipliers or separate junctions.
+/// the individual device's temperature-adjusted values. The .m axis uses
+/// the assembled multiplier, including SPICE series and junction stamps.
+/// Use [checkpointed_transient_sensitivity_with_mos1] for front ends
+/// that fold the multiplier into model coefficients.
 pub fn checkpointed_transient_sensitivity(
     sim: &mut Simulator,
     stop: f64,
@@ -1511,8 +1533,8 @@ pub fn checkpointed_objective_sensitivity_with_mos1(
 
 // Reuse MOS1's unlimited device evaluator. These are local partials at a
 // fixed bias, including the intrinsic charge derivatives.
-struct MosPartial {
-    nominal: f64,
+pub(crate) struct MosPartial {
+    pub(crate) nominal: f64,
     model: Mos1,
     gate_scale: Option<f64>,
     modulation: bool,
@@ -1520,7 +1542,7 @@ struct MosPartial {
 }
 
 impl MosPartial {
-    fn new(
+    pub(crate) fn new(
         mos: &Mos1,
         gate: Option<&crate::device::MeyerGate>,
         axis: &str,
@@ -1606,7 +1628,7 @@ impl MosPartial {
         })
     }
 
-    fn evaluate(&self, t: f64, x: &[f64], flags: u32, stamp: &mut LocalStamp) {
+    pub(crate) fn evaluate(&self, t: f64, x: &[f64], flags: u32, stamp: &mut LocalStamp) {
         let local = self.model.terminals.map(|node| voltage(x, node));
         self.model.evaluate(
             &EvalPoint {

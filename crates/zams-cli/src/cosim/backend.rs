@@ -107,55 +107,6 @@ impl Backend {
     }
 }
 
-// A dedicated probe can select V2 on a V1-default runner. A runner that
-// only advertises V2 through --protocol need not understand the --v2 flag.
-pub(super) enum Stream {
-    V2 { alias: bool },
-    V1 { explicit: bool },
-}
-
-pub(super) fn stream(
-    program: &std::path::Path,
-    protocol: Option<&str>,
-    default: Option<digital::RunnerProtocol>,
-    legacy_features: bool,
-) -> Result<Stream> {
-    use digital::RunnerProtocol::{V1, V2};
-    let require_v2 = protocol == Some("v2");
-    let force_v1 = protocol == Some("v1") || (!require_v2 && legacy_features);
-    if !force_v1 && protocol.is_some() {
-        match digital::runner_probe(program, "--protocol-v2")? {
-            Some(V2) => return Ok(Stream::V2 { alias: true }),
-            Some(V1) => return Err(format!(
-                "runner protocol mismatch: {} --protocol-v2 advertised protocol_version 1, expected 2",
-                program.display()
-            ).into()),
-            None => (),
-        }
-    }
-    let version = match default {
-        Some(version) => Some(version),
-        None => digital::runner_probe(program, "--protocol")?,
-    };
-    match version {
-        Some(V2) if !force_v1 => Ok(Stream::V2 { alias: false }),
-        _ if require_v2 || (version.is_none() && protocol == Some("auto")) => Err(format!(
-            "runner protocol mismatch: expected {}{} from {}",
-            super::io::PROTOCOL_V2,
-            if require_v2 {
-                ""
-            } else {
-                " or ZAMS_COSIM_RUNNER_V1"
-            },
-            program.display()
-        )
-        .into()),
-        _ => Ok(Stream::V1 {
-            explicit: version == Some(V2),
-        }),
-    }
-}
-
 // Cmd supplies "-s TOP" before the harness options. Both the external controller
 // and the compiled DPI executable accept this command-line convention.
 pub(super) fn peer(

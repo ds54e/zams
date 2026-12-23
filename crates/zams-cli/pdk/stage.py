@@ -122,8 +122,35 @@ def psp103_inputs(src, tool):
     return inputs, fingerprint(inputs, inputs.iterdir()) + expected["bin/openvaf-r"]
 
 
+def asap7_inputs(prefix, target):
+    target.mkdir()
+    base = root / prefix
+    if prefix == "pdk_models/" and not (base / "code/bsimcmg/vacode").is_dir():
+        # Older bundles keep the upstream checkout one directory deeper.
+        matches = list(base.glob("*/code/bsimcmg/vacode"))
+        if len(matches) != 1:
+            sys.exit(f"{base}: expected one BSIM-CMG source tree")
+        base = matches[0].parents[2]
+    for line in (stage / "builder/asap7.sha256").read_text().splitlines():
+        digest, name = line.split()
+        if name.startswith(prefix):
+            path = target / Path(name).name
+            shutil.copyfile(base / name.removeprefix(prefix), path)
+            if sha(path) != digest:
+                sys.exit(f"{name}: SHA-256 mismatch")
+
+
 def build():
-    if kit == "sg13g2":
+    if kit == "asap7":
+        inputs = stage / "cmg"
+        asap7_inputs("pdk_models/", inputs)
+        tool = root / "bin/openvaf-r"
+        pins = stage / "builder/asap7.sha256"
+        if sha(tool) != pins.read_text().split()[0]:
+            sys.exit(f"{tool}: SHA-256 mismatch")
+        key = sha(pins)
+        command = [tool, "--target_cpu", "generic", "-D__NGSPICE__", inputs / "bsimcmg.va", "-o", dest]
+    elif kit == "sg13g2":
         sources = [root / p for p in ("ihp_sg13g2/psp103",
                    "pdk_models/ihp-sg13g2-models/verilog-a/psp103", "psp103", ".")]
         src = next((p for p in sources if (p / "psp103.va").is_file()), None)
@@ -194,6 +221,15 @@ def sky_cards(path, cells):
 
 
 def stage_cards():
+    if kit == "asap7":
+        asap7_inputs("asap7/", cards)
+        with (cards / "asap7.lib").open("w") as out:
+            print('* ASAP7 is predictive, not silicon-correlated', file=out)
+            for corner in ("tt", "ss", "ff"):
+                print(f".lib {corner}", file=out)
+                print(f".include 7nm_{corner.upper()}_160803.pm", file=out)
+                print(f".endl {corner}", file=out)
+        return
     if kit == "sg13g2":
         for sub in ("pdk_models/ihp-sg13g2-models/models", "ihp_sg13g2/models", "models", "."):
             src = root / sub

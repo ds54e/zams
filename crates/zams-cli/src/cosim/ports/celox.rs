@@ -1,4 +1,4 @@
-//! Celox V2 binds unidirectional top-level ports. Adapt literal ANSI tops
+//! Celox V3 binds unidirectional top-level ports. Adapt literal ANSI tops
 //! in a scratch copy, keeping the original map names in reports and recordings.
 use super::{
     boundary, check_ports, hierarchy, lower, tokens, BTreeMap, BTreeSet, Map, Mappings, Result,
@@ -6,7 +6,7 @@ use super::{
 use std::fmt::Write;
 
 const STUB: &str = "COSIM-ACMI-BACKEND: Celox requires direct empty ANSI stubs with scalar named connections in one SV file. Use top-level ports or Xezim/Icarus for other hierarchies";
-const UDN: &str = "COSIM-UDN-BACKEND: Celox supports a single direct scalar norton_thv or norton_isrc assignment per pad. Use io_real with v_in, g_out and j_out for resolved carriers";
+const UDN: &str = "COSIM-UDN-BACKEND: Celox supports a single direct scalar Norton or EEnet assignment per pad. Use io_real with v_in, g_out and j_out for resolved carriers";
 
 pub(in crate::cosim) fn lower_source(
     src: &str,
@@ -32,7 +32,7 @@ pub(in crate::cosim) fn lower_source(
             )
         })
         .collect();
-    let udn = map.udn != 0 && words.contains(&"norton_net");
+    let udn = map.udn != 0 && (words.contains(&"norton_net") || words.contains(&"EEnet"));
     if stubs.is_empty() && !udn {
         return Ok(None);
     }
@@ -123,7 +123,7 @@ pub(in crate::cosim) fn lower_source(
         }
         for (name, &size) in &map.udn_shapes {
             if size != 0
-                || ["__g", "__j"]
+                || ["__g", "__j", "__up", "__down", "__c"]
                     .iter()
                     .any(|suffix| words.contains(&format!("{name}{suffix}").as_str()))
             {
@@ -131,18 +131,24 @@ pub(in crate::cosim) fn lower_source(
             }
             let decl = header
                 .windows(3)
-                .find(|w| *w == ["inout", "norton_net", name])
+                .find(|w| *w == ["inout", "norton_net", name] || *w == ["inout", "EEnet", name])
                 .ok_or(UDN)?;
+            let ee = decl[1] == "EEnet";
+            let extra = if ee {
+                format!(", output real {name}__up, output real {name}__down, output real {name}__c")
+            } else {
+                String::new()
+            };
             lower::replace(
                 &mut edits,
                 decl,
-                format!("input real {name}, output real {name}__g, output real {name}__j"),
+                format!("input real {name}, output real {name}__g, output real {name}__j{extra}"),
             );
             let en = format!("__zams_{name}_en");
             if words.contains(&en.as_str()) {
                 return Err(UDN.into());
             }
-            lower_driver(src, body, name, &en, &mut edits)?;
+            lower_driver(src, body, name, &en, ee, &mut edits)?;
         }
     }
     super::apply_edits(src, edits).map(Some)
@@ -153,6 +159,7 @@ fn lower_driver<'a>(
     body: &[&'a str],
     name: &str,
     en: &str,
+    ee: bool,
     edits: &mut Vec<(&'a str, String)>,
 ) -> Result<()> {
     let mut driven = false;
@@ -183,8 +190,26 @@ fn lower_driver<'a>(
             return Err(UDN.into());
         }
         let fields = arguments(src, &args[..end])?;
+        let mut extra = String::new();
+        if ee {
+            let (up, down, cap) = match (*ctor, fields.as_slice()) {
+                ("ee_supply", [_, a, r, c]) => (
+                    format!("(1.0 * ({a})) / ({r})"),
+                    format!("(1.0 - ({a})) / ({r})"),
+                    *c,
+                ),
+                ("ee_abs", [_, _, _, c]) => ("0.0".into(), "0.0".into(), *c),
+                _ => ("0.0".into(), "0.0".into(), "0.0"),
+            };
+            extra = format!(
+                "assign {name}__up = ({en} === 1'b1) ? {up} : 0.0;\n\
+                 assign {name}__down = ({en} === 1'b1) ? {down} : 0.0;\n\
+                 assign {name}__c = {cap};"
+            );
+        }
         let (enable, g, j) = match (*ctor, fields.as_slice()) {
-            ("norton_thv", [en, v, r]) => (
+            ("ee_supply", [en, _, _, _]) => (*en, "0.0".into(), "0.0".into()),
+            ("ee_abs", [en, v, r, _]) | ("norton_thv", [en, v, r]) => (
                 *en,
                 format!("1.0 / ({r})"),
                 format!("(1.0 * ({v})) / ({r})"),
@@ -195,7 +220,7 @@ fn lower_driver<'a>(
         // Match the one-bit formal. An unknown enable must fail the
         // runner's nonnegative conductance check, never release a pad.
         let text = format!(
-            "wire {en} = ({enable});\n\
+            "wire {en} = ({enable}); {extra}\n\
                      assign {name}__g = ({en} === 1'b1) ? {g} : ({en} === 1'b0) ? 0.0 : -1.0;\n\
                      assign {name}__j = ({en} === 1'b1) ? {j} : 0.0"
         );

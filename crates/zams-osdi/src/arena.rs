@@ -1301,6 +1301,12 @@ impl InstanceBuilder {
             }
             nearest
         };
+        if self.0.model().name.eq_ignore_ascii_case("bsimcmg_va")
+            && name.eq_ignore_ascii_case("nfin")
+            && (!value.is_finite() || value <= 0.)
+        {
+            return Err(invalid("BSIM-CMG requires finite nfin > 0"));
+        }
         let value = if self.0.is_berkeley_bsim4() {
             bsim4::numeric(name, value, param, false)?
         } else if self.0.model().name.eq_ignore_ascii_case("bsim4va") {
@@ -1531,9 +1537,10 @@ impl InstanceBuilder {
         }
         let inst = a.data().0;
         // SAFETY: The loader validates the map, state indices, collapse bytes and optional tail
-        // slot against the instance layout. Setup receives live private storage and scoped
-        // parameter/status buffers. The 0.5 contract preserves initialized setup bytes for the
-        // seed comparison.
+        // slot against the instance layout. The map spans all descriptor nodes even
+        // when trailing MOS pins are omitted. Setup gets only the connected terminal
+        // count, live private storage and scoped parameter/status buffers. OSDI 0.5
+        // preserves initialized setup bytes for the seed comparison.
         unsafe {
             let setup = |a: &mut OsdiArena| -> Result<()> {
                 let (inst, model) = a.data();
@@ -2204,8 +2211,7 @@ impl OsdiArena {
                     .params
                     .get(*name)
                     .is_some_and(|p| p.flags & PARA_KIND_MASK == PARA_KIND_OPVAR)
-        }) && self.model().terminals == 4
-            && self.lib.mos_terminal_order(&self.model().name).is_ok()
+        }) && self.lib.mos_roles(&self.model().name).is_ok()
         {
             Some(self.mos_currents(v)?)
         } else {
@@ -2878,7 +2884,8 @@ impl OsdiArena {
                 let mut power = vec![f64::NAN; density.len()];
                 let mut exponent = vec![f64::NAN; density.len()];
                 let (inst, model) = self.data();
-                // SAFETY: both outputs have one entry per descriptor source.
+                // SAFETY: The live instance and model match this callback. The two
+                // distinct output buffers each span every descriptor noise source.
                 unsafe { load(inst, model, power.as_mut_ptr(), exponent.as_mut_ptr()) };
                 (power, exponent)
             });
@@ -3806,7 +3813,8 @@ impl OsdiArena {
             if v.iter().zip(old).all(|(a, b)| (a - b).abs() <= 1e-9) {
                 let jr = self.storage.values(l.jac[0]);
                 // Equivalent limiter correction J*(v_anchor - v), including kQ.
-                // SAFETY: the limiter buffer is disjoint from the read-only stamp.
+                // SAFETY: The layout reserves an aligned limiter entry per node, covering
+                // all active rows and disjoint from the voltage, history and stamp slices.
                 let rhs = unsafe {
                     std::slice::from_raw_parts_mut(self.storage.buffer_ptr(l.lim[0]), v.len())
                 };

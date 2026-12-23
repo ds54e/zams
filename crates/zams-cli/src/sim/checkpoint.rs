@@ -1,4 +1,5 @@
 use crate::{deck::LoadedDeck, measure, number, Result, Scratch};
+use std::io::Write as _;
 use std::{fs, path::Path};
 use zams_solve::{Circuit, Simulator, GROUND};
 
@@ -82,7 +83,11 @@ impl<'a> Pending<'a> {
         context.extend(measure::checkpoint::encode(readings)?);
         sim.save_analog_with_context(fs::File::create(&tmp)?, &context)?;
         zams_cli::publish::replace_regular(&tmp, path)?;
-        eprintln!("saved analog checkpoint at {:.17e} s", sim.time);
+        let _ = writeln!(
+            std::io::stderr(),
+            "saved analog checkpoint at {:.17e} s",
+            sim.time
+        );
         self.0 = None;
         Ok(())
     }

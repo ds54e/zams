@@ -304,20 +304,18 @@ fn take_tables(
     Ok(tables)
 }
 
-pub(super) fn row_analysis(wanted: Option<&str>, epoch: Option<usize>) -> Option<&str> {
-    match wanted {
-        Some("sens") => Some("dc"),
-        Some("pz") => wanted,
-        _ if epoch.is_some() => wanted,
-        _ => crate::cards::Cards::row_analysis(wanted),
-    }
-}
-
 pub(super) fn take(
     lines: &mut Vec<Line>,
     wanted: Option<&str>,
     use_waveform: bool,
 ) -> Result<(Option<RowAxis>, bool)> {
+    // None means inventory all analyses. Keep OP distinct until inline DC
+    // scans have been separated from explicit sweep blocks.
+    let wanted = match wanted {
+        Some("sens") => Some("dc"),
+        other => other,
+    };
+    let mut changed = false;
     // A standalone design-parameter DC scan is a sweep of operating
     // points. Reuse the row binder so dependent expressions and temperature
     // are reevaluated for each bias, with the original location throughout.
@@ -340,6 +338,11 @@ pub(super) fn take(
             .and_then(|w| Params::read(&w))
             .map_err(|e| located(Some(&line.origin), e))?;
         if p.contains("param") && !p.contains("dev") {
+            if wanted.is_some_and(|k| k != "dc") {
+                lines.remove(index);
+                changed = true;
+                continue;
+            }
             let cards = [
                 format!("{name} sweep {args} {{"),
                 format!("{name} dc"),
@@ -361,13 +364,18 @@ pub(super) fn take(
             )
     });
     if !has_blocks {
-        return Ok((None, false));
+        return Ok((None, changed));
     }
+    // An explicit sweep around a DC operating point also applies to OP.
+    let wanted = match wanted {
+        Some("op") => Some("dc"),
+        other => other,
+    };
     let defs = top_defaults(lines)?;
     let original_len = lines.len();
     let mut tables = take_tables(lines, &defs)?;
     let sources = super::front::SweepSources::collect(lines)?;
-    let mut changed = original_len != lines.len();
+    changed |= original_len != lines.len();
     let mut selected = None;
     let mut device = None;
     let mut scope = ScopeDepth::default();

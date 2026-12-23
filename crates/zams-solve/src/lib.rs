@@ -1,6 +1,7 @@
 //! Charge-based DC, AC and mixed-signal transient solver. Times are seconds,
 //! potentials volts and terminal currents positive into the device.
 pub mod adjoint;
+pub mod aging;
 #[doc(hidden)]
 pub mod benchmarks;
 mod branch_pool;
@@ -34,6 +35,7 @@ pub mod expr;
 mod fingerprint;
 pub mod floquet;
 mod guard;
+pub mod high_sigma;
 mod integrate;
 mod interface;
 pub mod linear;
@@ -45,6 +47,7 @@ use norton_ramp::NortonRamp;
 pub mod passive;
 mod postmortem;
 pub use postmortem::{FailureHistory, FAILURE_CAPACITY};
+pub mod emir;
 pub mod profiling;
 pub mod prove;
 pub mod sar_zoom;

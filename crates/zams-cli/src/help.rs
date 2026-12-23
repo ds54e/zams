@@ -20,6 +20,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("noise", "Compute input and output noise spectra"),
     ("stb", "Measure loop stability margins"),
     ("sens", "Compute adjoint sensitivities"),
+    (
+        "char",
+        "Characterize transistor cells for Liberty NLDM, CCS and IBIS v5",
+    ),
+    (
+        "emir",
+        "Check PDN wire currents, voltage drops and self-heating",
+    ),
     ("rf", "Analyze compression, intercepts and load pull"),
     ("cosim", "Run analog and digital simulation together"),
     ("mc", "Run seeded Monte Carlo trials"),
@@ -190,6 +198,9 @@ fn can_stand_alone(flag: &str) -> bool {
                 | "--parallel-dc"
                 | "--verbose"
                 | "--verify-cold"
+                | "--strict-external-check"
+                | "--cold"
+                | "--audit"
                 | "--incremental"
                 | "--raw-ascii"
                 | "--json"
@@ -260,6 +271,6 @@ pub const INSTALL: &str =
     "Usage: zams pdk install (--from-archive FILE | --url URL | --offline) --sha256 HEX [--dest DIR] [--cache-dir DIR]
        zams pdk rollback [--dest DIR]
        zams pdk doctor [--format text|json] [--dest DIR]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic} [--from DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
 Use a trusted archive digest. Install and doctor load native engines to verify the OSDI ABI.
 Use --offline with a digest to reuse the archive cache without downloading.";

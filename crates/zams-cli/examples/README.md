@@ -49,3 +49,7 @@ The SystemVerilog controller tries one DAC bit at a time and reads the analog co
 
 - [SPICE and Spectre front-end guide](../../../docs/netlists.md)
 - [Co-simulation guide](../../../docs/cosim.md)
+
+## Cell characterization
+
+See [Liberty and IBIS](characterization.md) for the TOML specs and SPICE wrapper pins.

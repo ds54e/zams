@@ -141,7 +141,8 @@ impl Model {
                 // and retaining independent temperature and depletion laws.
                 "js" => "is",
                 "minr" if !ngspice => {
-                    eprintln!(
+                    let _ = writeln!(
+                        std::io::stderr(),
                         "warning: {}",
                         located(line, "ignoring unrecognized diode minr as in ngspice")
                     );
@@ -149,7 +150,8 @@ impl Model {
                 }
                 "ikr" if !ngspice && value(&expr, env, seed.named(&name))? <= 1e-30 => {
                     if value(&expr, env, seed.named(&name))? != 0. {
-                        eprintln!(
+                        let _ = writeln!(
+                            std::io::stderr(),
                             "warning: {}",
                             located(line, "diode IKR too small, reverse knee disabled")
                         );

@@ -54,6 +54,7 @@ impl IoModel {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Participant {
     model: IoModel,
     pub out: usize,
@@ -118,6 +119,7 @@ impl PadActivity {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct PadWatch {
     pub sense: usize,
     pub(super) last_toggle: Option<(SvTick, Logic)>,
@@ -164,20 +166,25 @@ impl PadWatch {
     }
 }
 
-// Runner-core's V2 line format, specialized to a known host binding list.
+// Runner-core's V3 line format, specialized to a known host binding list.
 // The CLI has no dependency on the standalone runner workspace. Check the
 // negotiated layout before expanding any lengths supplied by the child.
-pub(super) const PROTOCOL_V2: &str = "ZAMS_COSIM_RUNNER_V2";
+pub(super) const PROTOCOL_V3: &str = "ZAMS_COSIM_RUNNER_V3";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Binding {
     Logic(u32),
     Real,
     Norton,
+    Ee(u64),
 }
 
-pub(super) struct RunnerV2 {
+pub(super) struct RunnerV3 {
     pub inputs: Vec<Binding>,
+    pub offer: String,
+    pub adc_indices: Option<[usize; 2]>,
+    pub mapped_bits: usize,
+    pub capture_bits: usize,
     pub outputs: Vec<Binding>,
     pub period: Option<u64>,
     pub stop: u64,
@@ -186,14 +193,10 @@ pub(super) struct RunnerV2 {
 }
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
-const FOUR_STATE: u8 = 1;
-const REAL_PORTS: u8 = 2;
-const NORTON_NET: u8 = 4;
-
 fn write_frame(output: &mut impl Write, bytes: &[u8]) -> Result<()> {
     const HEX: &[u8] = b"0123456789abcdef";
-    let mut line = Vec::with_capacity(PROTOCOL_V2.len() + 2 + 2 * bytes.len());
-    line.extend(PROTOCOL_V2.as_bytes());
+    let mut line = Vec::with_capacity(PROTOCOL_V3.len() + 2 + 2 * bytes.len());
+    line.extend(PROTOCOL_V3.as_bytes());
     line.push(b' ');
     for &byte in bytes {
         line.push(HEX[usize::from(byte >> 4)]);
@@ -212,25 +215,25 @@ fn read_frame(input: &mut impl BufRead, expected: &str) -> Result<Vec<u8>> {
         .take(MAX_LINE as u64 + 1)
         .read_until(b'\n', &mut line)?;
     if line.is_empty() {
-        return Err(format!("V2 runner closed stdout (EOF awaiting {expected})").into());
+        return Err(format!("V3 runner closed stdout (EOF awaiting {expected})").into());
     }
     if line.pop() != Some(b'\n') {
-        return Err(format!("truncated or oversized V2 {expected} frame (missing LF)").into());
+        return Err(format!("truncated or oversized V3 {expected} frame (missing LF)").into());
     }
     let hex = line
-        .strip_prefix(PROTOCOL_V2.as_bytes())
+        .strip_prefix(PROTOCOL_V3.as_bytes())
         .and_then(|s| s.strip_prefix(b" "))
-        .ok_or_else(|| format!("protocol mismatch: expected {PROTOCOL_V2} {expected} frame"))?;
+        .ok_or_else(|| format!("protocol mismatch: expected {PROTOCOL_V3} {expected} frame"))?;
     fn digit(c: u8) -> Result<u8> {
         match c {
             b'0'..=b'9' => Ok(c - b'0'),
             b'a'..=b'f' => Ok(c - b'a' + 10),
-            _ => Err("expected lowercase hex in V2 frame".into()),
+            _ => Err("expected lowercase hex in V3 frame".into()),
         }
     }
     let (pairs, tail) = hex.as_chunks::<2>();
     if !tail.is_empty() {
-        return Err("truncated V2 hex byte".into());
+        return Err("truncated V3 hex byte".into());
     }
     pairs
         .iter()
@@ -242,13 +245,13 @@ fn frame_size(bindings: &[Binding]) -> Result<usize> {
     let mut size = 1 + 8 + 4;
     for binding in bindings {
         size += match binding {
-            Binding::Logic(0) => return Err("zero V2 logic width".into()),
+            Binding::Logic(0) => return Err("zero V3 logic width".into()),
             Binding::Logic(width) => 5 + 16 * width.div_ceil(64) as usize,
             Binding::Real => 9,
-            Binding::Norton => 17,
+            Binding::Norton | Binding::Ee(_) => 41,
         };
-        if size > (MAX_LINE - PROTOCOL_V2.len() - 1) / 2 {
-            return Err("V2 frame too large".into());
+        if size > (MAX_LINE - PROTOCOL_V3.len() - 1) / 2 {
+            return Err("V3 frame too large".into());
         }
     }
     Ok(size)
@@ -257,55 +260,42 @@ fn frame_size(bindings: &[Binding]) -> Result<usize> {
 fn checked_word(bits: u64, conductance: bool) -> Result<u64> {
     let value = f64::from_bits(bits);
     if !value.is_finite() || (conductance && value < 0.) {
-        return Err("expected finite V2 binary64 and nonnegative Norton conductance".into());
+        return Err("expected finite V3 binary64 and nonnegative Norton conductance".into());
     }
     Ok(bits)
 }
 
-impl RunnerV2 {
+impl RunnerV3 {
     pub(super) fn negotiate(
         &self,
         input: &mut impl BufRead,
         output: &mut impl Write,
     ) -> Result<()> {
-        let offer = read_frame(input, "capabilities")?;
-        let &[b'C', flags] = offer.as_slice() else {
-            return Err("expected V2 capabilities (truncated or invalid advertisement)".into());
-        };
-        if flags & !0x0f != 0 {
-            return Err("unknown V2 capability".into());
-        }
+        use zams_cli::pdk_install::{hex, sha256_bytes};
         frame_size(&self.inputs)?;
         frame_size(&self.outputs)?;
-        let mut required = 0;
-        for binding in self.inputs.iter().chain(&self.outputs) {
-            required |= match binding {
-                Binding::Logic(_) => FOUR_STATE,
-                Binding::Real => REAL_PORTS,
-                Binding::Norton => NORTON_NET,
-            };
-        }
-        // As in BridgeV2::connect, let both peers see a missing feature.
-        write_frame(output, &[b'R', required])?;
-        for (bit, name) in [
-            (FOUR_STATE, "four_state"),
-            (REAL_PORTS, "real_ports"),
-            (NORTON_NET, "norton_net"),
-        ] {
-            if required & !flags & bit != 0 {
-                return Err(format!("V2 runner does not support {name}").into());
+        let digest = hex(&sha256_bytes(self.offer.as_bytes()));
+        for expected in [&self.offer, &digest] {
+            let mut line = Vec::new();
+            std::io::Read::take(&mut *input, expected.len() as u64 + 2)
+                .read_until(b'\n', &mut line)?;
+            if line.pop() != Some(b'\n') || line != expected.as_bytes() {
+                return Err("runner protocol mismatch: V3 layout or digest".into());
+            }
+            if expected == &self.offer {
+                writeln!(output, "{digest}")?;
+                output.flush()?;
             }
         }
         Ok(())
     }
-
     pub(super) fn sense(&self, output: &mut impl Write, tick: u64, reply: &str) -> Result<()> {
         let mut fields = reply.split(' ');
         let logic = fields.next().unwrap();
         let has_logic = self.inputs.iter().any(|b| matches!(b, Binding::Logic(_)));
         let mut bits = match (has_logic, logic) {
             (false, "0") => "".bytes().rev(),
-            (false, _) => return Err("invalid empty V2 sense placeholder".into()),
+            (false, _) => return Err("invalid empty V3 sense placeholder".into()),
             _ => logic.bytes().rev(),
         };
         let mut frame = Vec::with_capacity(frame_size(&self.inputs)?);
@@ -320,9 +310,9 @@ impl RunnerV2 {
                     let words = width.div_ceil(64) as usize;
                     let mut planes = vec![0u64; 2 * words];
                     for i in 0..width as usize {
-                        let bit = bits.next().ok_or("short V2 sense vector")?;
+                        let bit = bits.next().ok_or("short V3 sense vector")?;
                         if !b"01xz".contains(&bit) {
-                            return Err("invalid four-state V2 sense bit".into());
+                            return Err("invalid four-state V3 sense bit".into());
                         }
                         let mask = 1 << (i % 64);
                         if matches!(bit, b'1' | b'x') {
@@ -336,22 +326,28 @@ impl RunnerV2 {
                         frame.extend(word.to_be_bytes());
                     }
                 }
+                Binding::Ee(_) => return Err("EEnet Sense requires a voltage".into()),
                 Binding::Real | Binding::Norton => {
-                    let pair = binding == Binding::Norton;
+                    let pair = binding != Binding::Real;
                     frame.push(if pair { b'N' } else { b'R' });
-                    for index in 0..=usize::from(pair) {
-                        let text = fields.next().ok_or("missing V2 sense word")?;
+                    for index in 0..if pair { 5 } else { 1 } {
+                        if pair && !matches!(index, 2 | 3) {
+                            frame.extend([0; 8]);
+                            continue;
+                        }
+                        let text = fields.next().ok_or("missing V3 sense word")?;
                         if text.len() != 16 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return Err("expected 16 hexadecimal digits for V2 sense word".into());
+                            return Err("expected 16 hexadecimal digits for V3 sense word".into());
                         }
                         let word = u64::from_str_radix(text, 16)?;
-                        frame.extend(checked_word(word, pair && index == 0)?.to_be_bytes());
+
+                        frame.extend(checked_word(word, pair && index != 3)?.to_be_bytes());
                     }
                 }
             }
         }
         if bits.next().is_some() || fields.next().is_some() {
-            return Err("extra V2 sense data".into());
+            return Err("extra V3 sense data".into());
         }
         write_frame(output, &frame)
     }
@@ -363,59 +359,94 @@ impl RunnerV2 {
         fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
             let (bytes, rest) = data
                 .split_first_chunk::<N>()
-                .ok_or("truncated V2 Drive frame")?;
+                .ok_or("truncated V3 Drive frame")?;
             *data = rest;
             Ok(*bytes)
         }
         if take(&mut data)? != *b"D" {
-            return Err("expected V2 Drive tag".into());
+            return Err("expected V3 Drive tag".into());
         }
         let actual = u64::from_be_bytes(take(&mut data)?);
         if actual != tick {
-            return Err(format!("V2 Drive tick mismatch: expected {tick}, got {actual}").into());
+            return Err(format!("V3 Drive tick mismatch: expected {tick}, got {actual}").into());
         }
         if u32::from_be_bytes(take(&mut data)?) as usize != self.outputs.len() {
-            return Err("V2 Drive port count mismatch".into());
+            return Err("V3 Drive port count mismatch".into());
         }
         let mut logic = Vec::new();
         let mut words = String::new();
-        for &binding in &self.outputs {
+        let mut adc = [String::new(), String::new()];
+        let mut offset = 0;
+        for (port, &binding) in self.outputs.iter().enumerate() {
             match (binding, take(&mut data)?) {
                 (Binding::Logic(width), [b'L']) => {
                     if u32::from_be_bytes(take(&mut data)?) != width {
-                        return Err("V2 Drive logic width mismatch".into());
+                        return Err("V3 Drive logic width mismatch".into());
                     }
+                    let start = logic.len();
                     let count = width.div_ceil(64) as usize;
                     let planes = data
                         .split_off(..16 * count)
-                        .ok_or("truncated V2 logic planes")?;
+                        .ok_or("truncated V3 logic planes")?;
                     let (mut aval, mut bval) = planes.split_at(8 * count);
                     for word in 0..count {
                         let a = u64::from_be_bytes(take(&mut aval)?);
                         let b = u64::from_be_bytes(take(&mut bval)?);
                         let used = (width as usize - 64 * word).min(64);
                         if used < 64 && (a | b) >> used != 0 {
-                            return Err("nonzero V2 logic padding".into());
+                            return Err("nonzero V3 logic padding".into());
                         }
                         for i in 0..used {
                             let index = ((a >> i) & 1) | (((b >> i) & 1) << 1);
                             logic.push(b"01zx"[index as usize]);
                         }
                     }
-                }
-                (Binding::Real, [b'R']) | (Binding::Norton, [b'N']) => {
-                    let pair = binding == Binding::Norton;
-                    for index in 0..=usize::from(pair) {
-                        let bits =
-                            checked_word(u64::from_be_bytes(take(&mut data)?), pair && index == 0)?;
-                        write!(words, " {bits:016x}")?;
+                    if let Some(indices) = self.adc_indices {
+                        for (k, idx) in indices.into_iter().enumerate() {
+                            if port == idx {
+                                adc[k] = logic[start..]
+                                    .iter()
+                                    .rev()
+                                    .map(|&b| char::from(b))
+                                    .collect();
+                            }
+                        }
+                        if offset >= self.mapped_bits {
+                            logic.truncate(start);
+                        }
+                        offset += width as usize;
+                        if offset == self.capture_bits {
+                            offset = 0;
+                        }
                     }
                 }
-                _ => return Err("V2 Drive port type mismatch".into()),
+                (Binding::Real, [b'R']) | (Binding::Norton | Binding::Ee(_), [b'N']) => {
+                    let pair = binding != Binding::Real;
+                    for index in 0..if pair { 5 } else { 1 } {
+                        let bits = u64::from_be_bytes(take(&mut data)?);
+                        if index == 4 && matches!(binding, Binding::Ee(cap) if bits != cap) {
+                            return Err("COSIM-EE-CAP: runtime capacitance changed".into());
+                        }
+                        let bits = checked_word(bits, pair && index != 3)?;
+                        if let Binding::Ee(_) = binding {
+                            write!(words, " {bits:016x}")?;
+                        } else if !pair || matches!(index, 2 | 3) {
+                            write!(words, " {bits:016x}")?;
+                        } else if f64::from_bits(bits) != 0. {
+                            return Err(
+                                "unexpected rail or COSIM-EE-CAP on absolute Norton pair".into()
+                            );
+                        }
+                    }
+                }
+                _ => return Err("V3 Drive port type mismatch".into()),
             }
         }
         if !data.is_empty() {
-            return Err("trailing V2 Drive bytes".into());
+            return Err("trailing V3 Drive bytes".into());
+        }
+        if self.adc_indices.is_some() {
+            write!(words, " {} {}", adc[0], adc[1])?;
         }
         if logic.is_empty() {
             logic.push(b'0');
@@ -487,4 +518,32 @@ mod tests {
         assert_eq!(model.intent(Z, Low)?, (Low, 3));
         Ok(())
     }
+}
+
+#[test]
+fn shared_v3_golden() -> Result<()> {
+    let cap = 1e-12_f64.to_bits();
+    let host = RunnerV3 {
+        inputs: vec![],
+        outputs: vec![Binding::Logic(129), Binding::Ee(cap)],
+        offer: String::new(),
+        adc_indices: None,
+        mapped_bits: 129,
+        capture_bits: 129,
+        logic_width: 129,
+        stop: 42,
+        period: None,
+        udn: true,
+    };
+    let golden = include_bytes!("v3.golden");
+    let line = host.drive_frame(&mut &golden[..], 42)?;
+    assert_eq!(line,format!("ZAMS_COSIM 42 x{}zx{} 3fd0000000000000 3fc0000000000000 3fe0000000000000 bff0000000000000 {cap:016x}\n","0".repeat(63),"0".repeat(63)));
+    let mut changed = golden.to_vec();
+    changed[golden.len() - 2] = b'0';
+    assert!(host
+        .drive_frame(&mut &changed[..], 42)
+        .unwrap_err()
+        .to_string()
+        .contains("COSIM-EE-CAP"));
+    Ok(())
 }

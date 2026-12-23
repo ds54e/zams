@@ -26,6 +26,8 @@ thread_local! {
     // Keep the two Schur levels independent of ordinary (possibly
     // numerically matched) schedules. A rebuilt deck can reuse both.
     static REDUCED_PLANS: std::cell::RefCell<Vec<Arc<Symbolic>>> = const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static PLAN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLANS: std::cell::RefCell<Vec<Arc<Symbolic>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -315,6 +317,8 @@ impl Symbolic {
                 if l + u - a.n > limit {
                     return Err(error("sparse LU fill exceeds storage budget"));
                 }
+                #[cfg(test)]
+                PLAN_HITS.set(PLAN_HITS.get() + 1);
                 return Ok(Arc::clone(&plans[0]));
             }
             plans.truncate(1);
@@ -2555,6 +2559,36 @@ mod tests {
         let fresh = run(1, true)?;
         assert_eq!(fresh, run(1, false)?);
         assert_eq!(fresh, run(20, false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn restamped_grid_reuses_symbolic_plans_with_cold_bits() -> Result<()> {
+        use crate::{linear::Backend, CircuitBuilder, Source, GROUND};
+        let build = |r| {
+            let mut b = CircuitBuilder::new();
+            let a = b.node("a");
+            let out = b.node("out");
+            b.voltage(a, GROUND, Source::Dc(1.));
+            b.resistor(a, out, r);
+            b.resistor(out, GROUND, 200.);
+            b
+        };
+        let pristine = build(100.).build()?;
+        PLANS.with_borrow_mut(Vec::clear);
+        PLAN_HITS.set(0);
+        let solve = |mut c: crate::Circuit| -> Result<_> {
+            Ok(c.operating_point(None, None, &Backend::Sparse)?
+                .into_iter()
+                .map(f64::to_bits)
+                .collect::<Vec<_>>())
+        };
+        for r in [100., 110., 105.] {
+            let warm = solve(build(r).restamp(pristine.clone())?)?;
+            let before = PLAN_HITS.get();
+            assert_eq!(warm, solve(build(r).build()?)?);
+            assert!(PLAN_HITS.get() > before);
+        }
         Ok(())
     }
 

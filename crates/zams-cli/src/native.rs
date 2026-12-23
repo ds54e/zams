@@ -153,8 +153,20 @@ pub(super) fn configured_arena(
     for (k, v) in &card.strings {
         builder.set_string_param(ParamScope::Model, k, v)?;
     }
+    let mut inputs = Vec::new();
     for [k, v] in params.as_chunks::<2>().0 {
-        builder.set_param_numeric(ParamScope::Instance, k, scalar(v)?)?;
+        inputs.push((k.clone(), scalar(v)?));
+    }
+    if card.model_type == "bsimcmg_va" {
+        let default = card
+            .numeric
+            .iter()
+            .find(|(k, _)| k == "nfin")
+            .map(|(_, v)| *v);
+        zams_osdi::mos::fin_geometry(&mut inputs, zams_osdi::mos::asap7_model(model), default)?;
+    }
+    for (k, v) in inputs {
+        builder.set_param_numeric(ParamScope::Instance, &k, v)?;
     }
     let first = pins
         .iter()

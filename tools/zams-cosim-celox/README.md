@@ -18,6 +18,6 @@ cargo run --offline --locked -- --emit-ports --lang mixed --top VerylTop \
 ```
 
 Select `zams cosim --digital-backend celox --digital-bin PATH`. See [SV preprocessing](../../docs/cosim.md#preprocess-systemverilog-with-celox), [mixed hierarchy](../../docs/cosim.md#combine-spice-veryl-and-systemverilog) and [derived clocks](../../docs/cosim.md#derived-clocks-and-restore).
-The [runner core](../zams-cosim-runner-core/README.md) implements the default [V2 transport](../../docs/cosim.md#runner-protocol-and-backend-parity). For legacy text commands pass `--protocol-version 1`.
+The [runner core](../zams-cosim-runner-core/README.md) implements the [V3 transport](../../docs/cosim.md#runner-protocol-and-backend-parity). Use `--standalone` for interactive debugging.
 
 Celox uses the wire’s aval and bval polarity for both frontends. Four-state inputs accept X/Z, including scalar clocks and asynchronous resets. Two-state inputs require known values.

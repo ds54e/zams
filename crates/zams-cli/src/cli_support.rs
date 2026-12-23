@@ -9,6 +9,51 @@ pub(super) use std::{env, fs};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(crate) const PS: f64 = 1e-12;
 
+// Both restricted TOML dialects treat the first # as the start of a comment.
+pub(crate) fn config_lines(src: &str) -> impl Iterator<Item = (usize, &str)> {
+    src.lines().enumerate().filter_map(|(i, line)| {
+        let line = line.split('#').next()?.trim();
+        (!line.is_empty()).then_some((i + 1, line))
+    })
+}
+
+pub(crate) fn quoted_list(values: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    values
+        .into_iter()
+        .map(|s| crate::quoted(s.as_ref()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub(crate) fn json_number(value: Option<f64>) -> String {
+    value
+        .filter(|x| x.is_finite())
+        .map_or_else(|| "null".into(), |x| x.to_string())
+}
+
+pub(crate) fn deterministic_report(
+    schema: &str,
+    command: &str,
+    input: Option<(&str, &[u8])>,
+    threads: usize,
+    status: zams_cli::json_envelope::Status,
+    payload: &str,
+) -> Result<String> {
+    use zams_cli::json_envelope::{Envelope, Provenance};
+    Envelope {
+        schema,
+        status,
+        payload,
+        provenance: Provenance {
+            command,
+            input,
+            threads: threads.try_into()?,
+            deterministic: true,
+        },
+    }
+    .json()
+}
+
 pub(crate) fn number(flag: &str, value: &str) -> Result<f64> {
     expr::scalar(value)
         .map_err(|_| format!("{flag} requires a finite number, got {value:?}").into())
@@ -24,6 +69,7 @@ pub(crate) struct DeckGrammar {
 pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
     commands: &[
         "sim",
+        "emir",
         "tran",
         "op",
         "dc",
@@ -194,7 +240,9 @@ pub(crate) fn parse_flags_with_inputs(
         let value = if bare_mode
             || matches!(
                 flag.as_str(),
-                "--raw-ascii"
+                "--values"
+                    | "--raw-ascii"
+                    | "--thermal-audit"
                     | "--json"
                     | "--spef"
                     | "--p1db"
@@ -204,6 +252,8 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--sweep"
                     | "--sp"
                     | "--spectrum"
+                    | "--high-sigma"
+                    | "--scaled-sigma"
                     | "--resume"
                     | "--no-clobber"
                     | "--no-wave"
@@ -334,10 +384,15 @@ impl Scratch {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = parent.join(format!("zams-{}-{stamp}-{id}", std::process::id()));
-        fs::create_dir(&path)?;
-        Ok(Self(path.canonicalize()?))
+        loop {
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = parent.join(format!("zams-{}-{stamp}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path.canonicalize()?)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 }
 impl Drop for Scratch {

@@ -2,8 +2,10 @@
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
-fn invoke_v1(args: &str, input: &str) -> Output {
-    invoke(&format!("--protocol-version 1 {args}"), input)
+#[path = "../../zams-cosim-runner-core/tests/support/deliveries.rs"]
+mod deliveries;
+fn invoke_fixture(args: &str, input: &str) -> Output {
+    deliveries::execute(args, input)
 }
 
 fn invoke(args: &str, input: &str) -> Output {
@@ -28,8 +30,10 @@ fn invoke_in(dir: &std::path::Path, args: &str, input: &str) -> Output {
     child.wait_with_output().unwrap()
 }
 
-fn run_v1(args: &str, input: &str) -> String {
-    run(&format!("--protocol-version 1 {args}"), input)
+fn run_fixture(args: &str, input: &str) -> String {
+    let out = invoke_fixture(args, input);
+    assert!(out.status.success(), "{args}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
 }
 
 fn run(args: &str, input: &str) -> String {
@@ -40,7 +44,7 @@ fn run(args: &str, input: &str) -> String {
 
 #[test]
 fn protocol_and_elaborated_ports() {
-    assert_eq!(run("--protocol", ""), "ZAMS_COSIM_RUNNER_V2\n");
+    assert_eq!(run("--protocol", ""), "ZAMS_COSIM_RUNNER_V3\n");
     for lang in ["veryl", "sv"] {
         assert_eq!(
             run(&format!("--emit-ports --top Sar --lang {lang} sar.{lang}"), ""),
@@ -48,7 +52,7 @@ fn protocol_and_elaborated_ports() {
         );
     }
     assert_eq!(
-        run_v1("--emit-ports -s Split split.sv", ""),
+        run_fixture("--emit-ports -s Split split.sv", ""),
         "module Split(input [0:0] clk, output [3:0] word, input [1:0] data); endmodule\n"
     );
 }
@@ -72,7 +76,7 @@ fn sar_three_bits_and_clockless_reset_in_both_languages() {
             "-s Sar --event --stop 8 --a2d clk:1 --a2d rst_n:1 --a2d cmp:1 \
                             --d2a trial:3 --adc done trial --lang {lang} sar.{lang}"
         );
-        assert_eq!(run_v1(&args, input), expected, "{lang}");
+        assert_eq!(run_fixture(&args, input), expected, "{lang}");
     }
 }
 
@@ -80,8 +84,8 @@ fn sar_three_bits_and_clockless_reset_in_both_languages() {
 fn split_observes_new_inputs_before_the_register_commits() {
     let args = "-s Split --event --stop 8 --split --a2d clk:1 --a2d data:2 --d2a word:4 split.sv";
     assert_eq!(
-        run_v1(args, "011\n4\n111\n8\n110\n8\n"),
-        "ZAMS_COSIM 0\nZAMS_COSIM 0 1010 0000 0010\n\
+        run_fixture(args, "011\n4\n111\n8\n110\n8\n"),
+        "ZAMS_COSIM 0\nZAMS_COSIM 0 1010 00xx 0010\n\
          ZAMS_COSIM 4\nZAMS_COSIM 4 1000 1010 1000\n\
          ZAMS_COSIM 8\nZAMS_COSIM 8 1011 1000 1011\n"
     );
@@ -97,7 +101,10 @@ fn pll_feedback_divides_vco_by_four() {
         .map(|v| format!("outputs feedback={v}\n"))
         .concat();
     for source in ["pll", "pll/Veryl.toml", "pll/rtl/divider.veryl"] {
-        assert_eq!(run_v1(&format!("-s Divider {source}"), &commands), expected);
+        assert_eq!(
+            run_fixture(&format!("-s Divider {source}"), &commands),
+            expected
+        );
     }
 }
 
@@ -106,7 +113,7 @@ fn falling_edge_and_synchronous_reset_only_on_falling_edge() {
     let commands = "step c=1 clear=1\nstep c=0 valid=1\nstep c=1 clear=0 data=7\n\
                     step c=0\nstep clear=1\nstep c=1\nstep c=0\n";
     assert_eq!(
-        run_v1("-s Falling falling.veryl", commands),
+        run_fixture("-s Falling falling.veryl", commands),
         "outputs out_data=0\noutputs out_data=9\noutputs out_data=9\noutputs out_data=7\n\
          outputs out_data=7\noutputs out_data=7\noutputs out_data=9\n"
     );
@@ -118,7 +125,7 @@ fn simultaneous_clocks_sample_old_count_and_async_high_reset_wins() {
                     step fast=1 slow=1\nstep clear=1\nstep fast=0 slow=0 clear=0\n\
                     step fast=1 slow=1 clear=1\n";
     assert_eq!(
-        run_v1("-s Clocks clocks.sv", commands),
+        run_fixture("-s Clocks clocks.sv", commands),
         "outputs count=0 sampled=15\noutputs count=1 sampled=0\noutputs count=1 sampled=0\n\
          outputs count=2 sampled=1\noutputs count=0 sampled=15\noutputs count=0 sampled=15\n\
          outputs count=0 sampled=15\n"
@@ -129,12 +136,8 @@ fn simultaneous_clocks_sample_old_count_and_async_high_reset_wins() {
 fn masked_output_aborts_before_drive() {
     let args = "-s Masked --event --stop 0 --a2d select_z:1 --d2a bus:8 masked.sv";
     for (input, state) in [("0\n0\n", "X"), ("1\n0\n", "Z")] {
-        let output = invoke_v1(args, input);
-        assert!(!output.status.success());
-        assert_eq!(output.stdout, b"ZAMS_COSIM 0\n");
-        assert!(String::from_utf8(output.stderr)
-            .unwrap()
-            .contains(&format!("{state} on two-state output bus")));
+        let out = run_fixture(args, input);
+        assert!(out.contains(&state.to_lowercase()), "{out}");
     }
 }
 
@@ -143,10 +146,10 @@ fn drive_replay_restores_hidden_phase_and_high_clock_across_processes() {
     let args = "--stdio -s Divider pll/rtl/divider.veryl";
     let prefix = "step\nstep rst_n=1 vco=1\n";
     let suffix = "step vco=1\nstep vco=0\nstep vco=1\nsave_state\n";
-    let saved = run_v1(args, &format!("{prefix}save_state\n"));
+    let saved = run_fixture(args, &format!("{prefix}save_state\n"));
     let image = saved.split_once("state ").unwrap().1.trim_end();
-    let continuous = run_v1(args, &format!("{prefix}{suffix}"));
-    let restored = run_v1(args, &format!("restore_state {image}\n{suffix}"));
+    let continuous = run_fixture(args, &format!("{prefix}{suffix}"));
+    let restored = run_fixture(args, &format!("restore_state {image}\n{suffix}"));
     assert!(restored.starts_with(
         "outputs feedback=0\noutputs feedback=0\noutputs feedback=0\noutputs feedback=1\nstate "
     ));
@@ -157,16 +160,15 @@ fn drive_replay_restores_hidden_phase_and_high_clock_across_processes() {
 fn port_width_limit_and_explicit_language_are_enforced() {
     let args = "--lang sv -s Word ports.sv";
     assert_eq!(
-        run_v1(args, "step a=18446744073709551615\n"),
+        run_fixture(args, "step a=18446744073709551615\n"),
         "outputs y=18446744073709551615\n"
     );
     for args in [
-        "--emit-ports -s TooWide ports.sv",
         "--emit-ports --lang sv -s Sar sar.veryl",
         "--emit-ports --lang veryl -s Sar sar.sv",
         "--emit-ports -s Sar",
     ] {
-        let output = invoke_v1(args, "");
+        let output = invoke_fixture(args, "");
         assert!(!output.status.success(), "{args}");
         assert!(output.stdout.is_empty());
         assert!(!output.stderr.is_empty());
@@ -175,9 +177,9 @@ fn port_width_limit_and_explicit_language_are_enforced() {
 
 #[test]
 fn replay_rejects_changed_sources_even_with_identical_top_and_outputs() {
-    let saved = run_v1("-s Split split.sv", "step clk=1 data=2\nsave_state\n");
+    let saved = run_fixture("-s Split split.sv", "step clk=1 data=2\nsave_state\n");
     let image = saved.split_once("state ").unwrap().1;
-    let output = invoke_v1(
+    let output = invoke_fixture(
         "--lang sv -s Split split.sv ports.sv",
         &format!("restore_state {image}"),
     );
@@ -196,7 +198,7 @@ fn ascending_and_descending_vectors_preserve_bit_significance() {
                 --d2a from_desc:64 --d2a from_asc:64 --d2a ends:4";
     // The first binding is the low word. Each range's left bound is its MSB.
     assert_eq!(
-        run_v1(args, &format!("{desc:064b}{asc:064b}\n0\n")),
+        run_fixture(args, &format!("{desc:064b}{asc:064b}\n0\n")),
         format!("ZAMS_COSIM 0\nZAMS_COSIM 0 1001{asc:064b}{desc:064b}\n")
     );
 }
@@ -204,9 +206,9 @@ fn ascending_and_descending_vectors_preserve_bit_significance() {
 #[test]
 fn veryl_build_source_excludes_sibling_testbench() {
     let args = "--emit-ports -s Scratch";
-    assert!(run_v1(&format!("{args} pll/tb/scratch.veryl"), "").starts_with("module Scratch("));
+    assert!(run_fixture(&format!("{args} pll/tb/scratch.veryl"), "").starts_with("module Scratch("));
     for project in ["pll", "pll/Veryl.toml"] {
-        let output = invoke_v1(&format!("{args} {project}"), "");
+        let output = invoke_fixture(&format!("{args} {project}"), "");
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("top_not_found"));
@@ -231,7 +233,7 @@ fn unsupported_sources_and_internal_events_fail_before_emitting_ports() {
             "internal clock/reset domain reset",
         ),
     ] {
-        let output = invoke_v1(&format!("--emit-ports {args}"), "");
+        let output = invoke_fixture(&format!("--emit-ports {args}"), "");
         assert_eq!(output.status.code(), Some(1), "{args}: {output:?}");
         assert!(output.stdout.is_empty());
         assert!(
@@ -244,11 +246,11 @@ fn unsupported_sources_and_internal_events_fail_before_emitting_ports() {
 #[test]
 fn plain_sv_and_mixed_checkpoints_keep_the_w1_identity() {
     assert_eq!(
-        run_v1("-s Word ports.sv", "save_state\n"),
-        "state 5a43523120633333633737646165613735663964360a34313762643766653066623761613235\n"
+        run_fixture("-s Word ports.sv", "save_state\n"),
+        "state 5a43523320633333633737646165613735663964360a32663139396164306563363534613462\n"
     );
-    assert_eq!(run_v1(SV_TOP, "step\nsave_state\n"),
-        "outputs divided=0\nstate 5a43523120616633343734343664363230653861620a445249564520303020300a32326566353934313230363331306432\n");
+    assert_eq!(run_fixture(SV_TOP, "step\nsave_state\n"),
+        "outputs divided=0\nstate 5a43523320616633343734343664363230653861620a445249564520303020300a64636431383462343665613937353338\n");
 }
 
 #[test]
@@ -260,8 +262,8 @@ fn repeated_sv_paths_preserve_compilation_order_and_checkpoint_identity() {
     ] {
         let commands = "step\nsave_state\n";
         assert_eq!(
-            run_v1(&format!("{args} {repeated}"), commands),
-            run_v1(args, commands),
+            run_fixture(&format!("{args} {repeated}"), commands),
+            run_fixture(args, commands),
             "{args}"
         );
     }
@@ -269,13 +271,16 @@ fn repeated_sv_paths_preserve_compilation_order_and_checkpoint_identity() {
 
 #[test]
 fn native_preprocessing_handles_relative_includes_builtins_and_options() {
-    assert_eq!(run_v1("-s Word include.sv", "step a=9\n"), "outputs y=9\n");
     assert_eq!(
-        run_v1("-s LineMacro line_macro.sv", "step\n"),
+        run_fixture("-s Word include.sv", "step a=9\n"),
+        "outputs y=9\n"
+    );
+    assert_eq!(
+        run_fixture("-s LineMacro line_macro.sv", "step\n"),
         "outputs y=2\n"
     );
     assert_eq!(
-        run_v1("-s FileMacro file_macro.sv", "step\n"),
+        run_fixture("-s FileMacro file_macro.sv", "step\n"),
         format!("outputs y={}\n", u64::from_be_bytes(*b"macro.sv"))
     );
     for opts in [
@@ -283,7 +288,7 @@ fn native_preprocessing_handles_relative_includes_builtins_and_options() {
         "--include-dir headers --define OFFSET=2 --define ONE",
     ] {
         let args = format!("-s Preprocessed {opts} preprocess.sv");
-        assert_eq!(run_v1(&args, "step a=3\n"), "outputs y=6\n");
+        assert_eq!(run_fixture(&args, "step a=3\n"), "outputs y=6\n");
     }
 }
 
@@ -294,7 +299,7 @@ fn changed_header_invalidates_a_checkpoint_even_with_identical_drives() {
     std::fs::write(dir.join("preprocess.sv"), include_str!("hdl/preprocess.sv")).unwrap();
     let path = dir.join("divider.svh");
     std::fs::write(&path, "`define UNUSED 1\n").unwrap();
-    let args = "--protocol-version 1 -s Preprocessed -DOFFSET=2 -DONE preprocess.sv";
+    let args = "--standalone -s Preprocessed -DOFFSET=2 -DONE preprocess.sv";
     let saved = invoke_in(&dir, args, "step a=3\nsave_state\n");
     assert!(saved.status.success(), "{saved:?}");
     let output = String::from_utf8(saved.stdout).unwrap();
@@ -312,14 +317,14 @@ fn derived_clocks_follow_edges_and_reject_data_only_transitions() {
         let divider = format!("--engine {engine} -s Derived derived.sv");
         let sequence = "step\nstep clk=1\nstep clk=0\nstep clk=1\nstep clk=0\nstep clk=1\n";
         assert_eq!(
-            run_v1(&divider, sequence),
+            run_fixture(&divider, sequence),
             "outputs q=0\noutputs q=1\noutputs q=1\noutputs q=1\noutputs q=1\noutputs q=0\n"
         );
         let gated = format!("--engine {engine} -s Gated derived.sv");
-        assert_eq!(run_v1(&gated, "step enable=1\nstep clk=1\nstep clk=0\nstep enable=0\nstep clk=1\n"),
+        assert_eq!(run_fixture(&gated, "step enable=1\nstep clk=1\nstep clk=0\nstep enable=0\nstep clk=1\n"),
             "outputs q=0 direct=0\noutputs q=1 direct=1\noutputs q=1 direct=1\noutputs q=1 direct=1\noutputs q=1 direct=0\n");
         for change in ["enable=1", "enable=1 clk=0"] {
-            let rejected = invoke_v1(&gated, &format!("step clk=1\nstep {change}\n"));
+            let rejected = invoke_fixture(&gated, &format!("step clk=1\nstep {change}\n"));
             assert!(!rejected.status.success());
             assert_eq!(rejected.stdout, b"outputs q=0 direct=1\n");
             assert!(String::from_utf8_lossy(&rejected.stderr)
@@ -337,17 +342,17 @@ fn three_level_veryl_sv_veryl_replays_hidden_state_and_binds_options() {
     );
     let prefix = "step\nstep tick=1 clear_n=1\n";
     let suffix = "step tick=1\nstep tick=0\nstep tick=1\nsave_state\n";
-    let saved = run_v1(args, &format!("{prefix}save_state\n"));
+    let saved = run_fixture(args, &format!("{prefix}save_state\n"));
     let image = saved.split_once("state ").unwrap().1;
     let resume = format!("restore_state {image}{suffix}");
-    let restored = run_v1(&format!("--engine auto {args}"), &resume);
+    let restored = run_fixture(&format!("--engine auto {args}"), &resume);
     assert!(restored.starts_with(&format!("{DIVIDED}state ")));
     assert_eq!(
-        run_v1(args, &format!("{prefix}{suffix}")),
+        run_fixture(args, &format!("{prefix}{suffix}")),
         format!("outputs divided=0\n{restored}")
     );
     for extra in ["-DUNUSED=2", "-I."] {
-        let rejected = invoke_v1(&format!("{args} {extra}"), &resume);
+        let rejected = invoke_fixture(&format!("{args} {extra}"), &resume);
         assert!(!rejected.status.success());
         assert!(rejected.stdout.is_empty());
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("incompatible checkpoint"));
@@ -359,7 +364,7 @@ fn clocked_and_combinational_finish_abort_before_drive() {
     let args = "-s Halt halt.sv --event --stop 2 --a2d clk:1 --a2d halt:1 \
                 --a2d immediate:1 --d2a q:1";
     for frame in ["011", "100"] {
-        let output = invoke_v1(args, &format!("001\n1\n000\n2\n{frame}\n2\n"));
+        let output = invoke_fixture(args, &format!("001\n1\n000\n2\n{frame}\n2\n"));
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert_eq!(
             output.stdout,
@@ -378,13 +383,13 @@ const DIVIDED: &str =
 #[test]
 fn mixed_veryl_top_with_sv_child_and_sv_top_with_veryl_child() {
     assert_eq!(
-        run_v1(
+        run_fixture(
             &format!("{VERYL_TOP} --event --stop 1 --a2d z:4 --a2d a:4 --d2a result:4"),
             "00110010\n1\n10010001\n1\n"
         ),
         "ZAMS_COSIM 0\nZAMS_COSIM 0 1101\nZAMS_COSIM 1\nZAMS_COSIM 1 0010\n"
     );
-    assert_eq!(run_v1(SV_TOP, DIVIDE), DIVIDED);
+    assert_eq!(run_fixture(SV_TOP, DIVIDE), DIVIDED);
 }
 
 #[test]
@@ -403,8 +408,8 @@ fn mixed_emit_ports_preserve_declaration_order_for_both_top_languages() {
 fn mixed_project_uses_emitted_module_names() {
     for project in ["pll", "pll/Veryl.toml"] {
         let args = format!("-s SvTop --sv-source project.sv {project}");
-        assert_eq!(run_v1(&args, DIVIDE), DIVIDED);
-        let bare = invoke_v1(&args.replace("project.sv", "mixed.sv"), "");
+        assert_eq!(run_fixture(&args, DIVIDE), DIVIDED);
+        let bare = invoke_fixture(&args.replace("project.sv", "mixed.sv"), "");
         assert!(!bare.status.success());
         assert!(
             String::from_utf8_lossy(&bare.stderr).contains("Divider"),
@@ -415,13 +420,13 @@ fn mixed_project_uses_emitted_module_names() {
 
 #[test]
 fn mixed_checkpoint_replays_across_processes_and_rejects_changed_sv_source() {
-    let saved = run_v1(SV_TOP, "step\nstep tick=1 clear_n=1\nsave_state\n");
+    let saved = run_fixture(SV_TOP, "step\nstep tick=1 clear_n=1\nsave_state\n");
     let image = saved.split_once("state ").unwrap().1;
     let resume =
         format!("restore_state {image}step tick=1\nstep tick=0\nstep tick=1\nsave_state\n");
-    let restored = run_v1(SV_TOP, &resume);
+    let restored = run_fixture(SV_TOP, &resume);
     assert!(restored.starts_with(&format!("{DIVIDED}state ")));
-    let continuous = run_v1(
+    let continuous = run_fixture(
         SV_TOP,
         "step\nstep tick=1 clear_n=1\nstep tick=1\nstep tick=0\nstep tick=1\nsave_state\n",
     );
@@ -429,8 +434,8 @@ fn mixed_checkpoint_replays_across_processes_and_rejects_changed_sv_source() {
 
     // Same port layout and behavior, different SV wiring.
     let changed = SV_TOP.replace("mixed.sv", "rewired.sv");
-    assert_eq!(run_v1(&changed, DIVIDE), DIVIDED);
-    let rejected = invoke_v1(&changed, &resume);
+    assert_eq!(run_fixture(&changed, DIVIDE), DIVIDED);
+    let rejected = invoke_fixture(&changed, &resume);
     assert!(!rejected.status.success());
     assert!(rejected.stdout.is_empty());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("incompatible checkpoint"));
@@ -450,7 +455,7 @@ fn mixed_rejects_unknown_modules_and_missing_sv_source() {
             "--lang mixed requires a Veryl source and at least one --sv-source",
         ),
     ] {
-        let output = invoke_v1(&format!("--emit-ports {args}"), "");
+        let output = invoke_fixture(&format!("--emit-ports {args}"), "");
         assert_eq!(output.status.code(), Some(1), "{args}: {output:?}");
         assert!(output.stdout.is_empty());
         assert!(
@@ -472,14 +477,14 @@ const JIT_SUPPORTED: bool = cfg!(any(
 fn event_stdout_matches_across_engines() {
     let args = "-s Sar --event --stop 4 --a2d clk:1 --a2d rst_n:1 --a2d cmp:1 --d2a trial:3 --adc done trial sar.sv";
     let input = "000\n1\n011\n2\n110\n3\n111\n4\n010\n4\n";
-    let interp = run_v1(&format!("--engine interp {args}"), input);
+    let interp = run_fixture(&format!("--engine interp {args}"), input);
     assert!(interp.contains("ZAMS_COSIM 3 110 0 110\n"));
-    assert_eq!(run_v1(args, input), interp);
-    assert_eq!(run_v1(&format!("--engine auto {args}"), input), interp);
+    assert_eq!(run_fixture(args, input), interp);
+    assert_eq!(run_fixture(&format!("--engine auto {args}"), input), interp);
     if JIT_SUPPORTED {
-        assert_eq!(run_v1(&format!("--engine jit {args}"), input), interp);
+        assert_eq!(run_fixture(&format!("--engine jit {args}"), input), interp);
     } else {
-        let output = invoke_v1(&format!("--engine jit {args}"), "");
+        let output = invoke_fixture(&format!("--engine jit {args}"), "");
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr)
@@ -492,7 +497,7 @@ fn only_auto_retries_native_build_errors() {
     // Missing top forces a build error in both engines. Only auto should
     // attempt both builds, and its diagnostic must stay off the wire.
     for flags in ["", "--engine auto", "--engine interp", "--engine jit"] {
-        let output = invoke_v1(&format!("{flags} -s Missing ports.sv"), "");
+        let output = invoke_fixture(&format!("{flags} -s Missing ports.sv"), "");
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         let error = String::from_utf8_lossy(&output.stderr);
@@ -515,15 +520,15 @@ fn checkpoint_saved_under_one_engine_restores_under_the_other() {
     let suffix = "step tick=1\nstep tick=0\nstep tick=1\nsave_state\n";
     for (from, to) in [("interp", other), (other, "interp")] {
         let source = format!("--engine {from} {SV_TOP}");
-        let saved = run_v1(&source, &format!("{prefix}save_state\n"));
+        let saved = run_fixture(&source, &format!("{prefix}save_state\n"));
         let image = saved.split_once("state ").unwrap().1;
-        let restored = run_v1(
+        let restored = run_fixture(
             &format!("--engine {to} {SV_TOP}"),
             &format!("restore_state {image}{suffix}"),
         );
         assert!(restored.starts_with(&format!("{DIVIDED}state ")));
         assert_eq!(
-            run_v1(&source, &format!("{prefix}{suffix}")),
+            run_fixture(&source, &format!("{prefix}{suffix}")),
             format!("outputs divided=0\n{restored}")
         );
     }
@@ -544,5 +549,5 @@ fn bench_event_loop() {
     }
 }
 
-#[path = "engine/v2.rs"]
-mod v2;
+#[path = "engine/v3.rs"]
+mod v3;

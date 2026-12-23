@@ -87,7 +87,7 @@ fn frequency_grid(
         if spectre.is_none() {
             crate::limits::frequency(card)?;
             return Ok(match command {
-                "noise" | "sp" => card.fixed_frequencies()?,
+                "noise" | "sp" | "sens" => card.fixed_frequencies()?,
                 _ => card.frequencies()?,
             });
         }
@@ -208,6 +208,19 @@ fn noise_names(
         }
     }
 
+    // Bind actual assembly indices before consuming the remaining devices
+    // in deck order. Meyer and junction charge stamps leave gaps in the IDs.
+    for (name, channel, series) in circuit.mos1_noise_indices() {
+        let owner = || Contributor::element(deck.display_name(name).to_owned());
+        for id in devices.remove(&channel).into_iter().flatten() {
+            names.insert(id.clone(), owner());
+        }
+        for i in series {
+            if resistors.remove(&i) {
+                names.insert(format!("resistor[{i}]").into(), owner());
+            }
+        }
+    }
     let mut devices = devices.into_values();
     let mut resistors = resistors.into_iter();
     let mut diode = 0;
@@ -444,6 +457,7 @@ pub(super) fn run(
                 // A group can win even if none of its sources is in the top K.
                 let group = k != 0
                     && (typed_noise.is_some()
+                        || c.mos1_noise_indices().next().is_some()
                         || deck.elements().iter().any(|e| {
                             matches!(e.kind, 'q' | 'd')
                                 || (e.kind == 'r' && e.args.first().is_some_and(|a| a == "table"))
@@ -702,6 +716,8 @@ pub(super) const STB_COLUMNS: [&str; 8] = [
 
 #[derive(Default)]
 pub(super) struct StabilityTrace {
+    // Single probes can resolve arbitrarily small nonzero gains.
+    phase_floor: f64,
     // Frequency, linear magnitude and unwrapped phase on the requested grid.
     previous: Option<(f64, f64, f64)>,
     phase: Option<f64>,
@@ -978,10 +994,11 @@ impl StabilityTrace {
 
     fn unwrap_phase(&mut self, gain: Complex64) -> f64 {
         let mut phase = gain.im.atan2(gain.re).to_degrees();
-        if gain.re == 0. && gain.im == 0. {
+        if gain.abs() <= self.phase_floor {
             self.phase = None;
             self.phase_origin = None;
-            return phase;
+            self.last_magnitude = 0.;
+            return 0.;
         }
         if let Some(last) = self.phase {
             phase -= 360. * ((phase - last + 180.) / 360.).floor();
@@ -1055,7 +1072,7 @@ impl StabilityTrace {
                 (last_hz.ln() + u * (hz.ln() - last_hz.ln())).exp()
             }
         };
-        if last_mag > 0. && mag > 0. {
+        if last_mag > self.phase_floor && mag > self.phase_floor {
             let last_db = 20. * last_mag.log10();
             let db = 20. * mag.log10();
             if let Some(u) = fraction(last_db, db, 0.) {
@@ -1080,10 +1097,16 @@ impl StabilityTrace {
             // magnitude linearly and use the phase of the nonzero phasor.
             if let Some(u) = fraction(last_mag, mag, 1.) {
                 margins[0] = Some(frequency(u));
-                margins[1] = Some(180. + if mag == 0. { last_phase } else { phase });
+                margins[1] = Some(
+                    180. + if mag <= self.phase_floor {
+                        last_phase
+                    } else {
+                        phase
+                    },
+                );
             }
             // An exact phase crossing on arrival needs no interpolation.
-            if mag > 0. && phase.abs() % 360. == 180. {
+            if mag > self.phase_floor && phase.abs() % 360. == 180. {
                 margins[2] = Some(hz);
                 margins[3] = Some(-20. * mag.log10());
             }

@@ -72,6 +72,22 @@ impl<'a> DrawKey<'a> {
         Some(self.1?.record(self.0, DrawKind::Statistic))
     }
 
+    pub(crate) fn injected(self) -> bool {
+        self.1.is_some_and(|l| l.latent.is_some())
+    }
+
+    pub(crate) fn latent_normal(self, x: f64, limit: f64, correlated: bool) -> f64 {
+        use crate::spectre::statistics::normal;
+        if !self.injected() || limit.is_infinite() {
+            return x;
+        }
+        if correlated {
+            self.1.unwrap().sites.borrow_mut().unsupported = true;
+        }
+        // Invert the small tail on either side to avoid rounding Phi(x) to 1.
+        normal::truncated(normal::survival(x.abs()), limit).copysign(x)
+    }
+
     pub(crate) fn correlate(self, other: Self, cc: f64) {
         if let Some(ledger) = self.1 {
             ledger
@@ -101,12 +117,22 @@ struct DrawName {
 /// same standardized coordinate, including re-evaluation during elaboration.
 #[derive(Default)]
 pub(crate) struct DrawLedger {
+    latent: Option<BTreeMap<u64, f64>>,
     shift: Option<(u64, f64)>,
     names: RefCell<BTreeMap<u64, DrawName>>,
     sites: RefCell<DrawSites>,
 }
 
 impl DrawLedger {
+    pub(crate) fn latent(x: BTreeMap<u64, f64>) -> Self {
+        Self {
+            latent: Some(x),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn coordinates(&self) -> Option<BTreeMap<u64, f64>> {
+        self.latent.clone()
+    }
     pub(crate) fn shifted(key: u64, value: f64) -> Self {
         Self {
             shift: Some((key, value)),
@@ -137,6 +163,9 @@ impl DrawLedger {
             if let Some(path) = owner.filter(|path| !path.is_empty()) {
                 sites.device_owner.insert(key, path.clone());
             }
+        }
+        if let Some(x) = &self.latent {
+            return x.get(&key).copied().unwrap_or(0.);
         }
         self.shift
             .filter(|(id, _)| *id == key)
@@ -174,10 +203,21 @@ pub(crate) struct DrawSites {
     pub(crate) labels: BTreeMap<u64, String>,
     // Sparse by draw key. Global and process draws have no owning device.
     pub(crate) device_owner: BTreeMap<u64, String>,
+    unsupported: bool,
     edges: BTreeMap<(u64, u64), f64>,
 }
 
 impl DrawSites {
+    // An unobserved peer can still condition the joint distribution via
+    // rejection of a whole Spectre vector. Require the complete vector.
+    pub(crate) fn unsupported(&self) -> bool {
+        self.unsupported
+            || self
+                .edges
+                .keys()
+                .any(|(_, peer)| !self.labels.contains_key(peer))
+    }
+
     pub(crate) fn correlation(&self, keys: &[u64]) -> Option<Vec<Vec<f64>>> {
         (!self.edges.is_empty()).then(|| {
             keys.iter()

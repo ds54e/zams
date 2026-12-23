@@ -1,7 +1,7 @@
-# Zams v0.17.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.18.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.17.0
+zams 0.18.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -21,6 +21,8 @@ Circuit simulation:
   noise      Compute input and output noise spectra
   stb        Measure loop stability margins
   sens       Compute adjoint sensitivities
+  char       Characterize transistor cells for Liberty NLDM, CCS and IBIS v5
+  emir       Check PDN wire currents, voltage drops and self-heating
 
 RF analysis:
   rf         Analyze compression, intercepts and load pull
@@ -106,7 +108,7 @@ With .option savecurrents, named branch currents supplement default or requested
                        Not for timing signoff or sub-10 fF nodes where edges can shift by tens of ps.
                        Explicit .options chgtol and trtol take precedence.
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
-  --threads N          Analog solver worker budget, 1..20 (default 1)
+  --threads auto|N     Analog solver worker budget, 1 through 256 (default 1). Auto uses up to 8 CPUs.
   --verbose            Report transient and reduction statistics on stderr
   --profile            Report effective solver options, work counts, stage times and trajectory hash on stderr
                        plus a startup_timings= JSON record in nanoseconds per run.
@@ -313,6 +315,12 @@ its frequency, with phase margin in degrees or gain margin in dB. Empty margins 
 === zams sens --help (exit=0) ===
 Usage: zams sens --netlist FILE [OPTIONS]
 Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
+  zams sens DECK --design PARAM[,PARAM...] --probe EXPR[;EXPR...] [--values] emits JSON.
+  Omit the list before another flag to use top-level parameters except nf, m, nfin, temp and temper.
+  --diffusion-depth METRES derives MOS junction geometry. --profile adds work timings.
+  --analysis dc (default), ac (magnitude at --start HZ), noise (PSD at --start HZ --source NAME),
+  tran (terminal voltage or rise(NODE,LEVEL)/fall(NODE,LEVEL)), stb (pm;ugbw using .stb).
+  --values skips gradients. Use --set NAME=VALUE, --temp C, --threads N or --parasitics FILE.
   Append AC LIN|DEC|OCT count start stop to the card for phasor derivatives.
   zams sens DECK --spef [--parasitics FILE] [--json] [--top N] ranks extracted wires.
   Use --probe v(out), vm(out), vp(out) (degrees) or vdb(out). AC defaults to magnitude.
@@ -337,6 +345,32 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
                        magnitude for complex mismatch, and derivative magnitude for sens.
                        Ties keep the original order. Totals include all draws.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+
+=== zams char --help (exit=0) ===
+Usage: zams char --liberty SPEC.toml --out CELL.lib [OPTIONS]
+       zams char --ibis SPEC.toml --out PAD.ibs [OPTIONS]
+Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
+  --threads N              Independent point workers (default 1)
+  --format text|json       Report status or a zams.char/1 envelope
+  --audit                  Include raw measurements in the JSON report
+  --cold                   Build every point from scratch
+  --strict-external-check  Require a clean OpenSTA or ibischk5 validation
+
+=== zams emir --help (exit=0) ===
+Usage: zams emir --netlist FILE --parasitics FILE --pad NODE --limits FILE [OPTIONS]
+       zams emir --netlist FILE --thermal-audit [--osdi FILE]
+Emit zams.emir/1 JSON for original SPEF or DSPF segments. Only PASS exits zero.
+Use .tran for RMS and peak currents. DC alone cannot certify wires.
+  --spef, --dspf   Aliases for --parasitics FILE
+  --ground NODE    Measure ground bounce at NODE relative to 0
+  --rth-wire K/W   Report one-way Joule temperature rise (also --wire-rth)
+  --tile-k K       Tile rise above ambient (default 0)
+  --tc1 1/K        Correct wire resistance at tile temperature for heating only
+  --thermal-audit  Polish DC and check native device power balance
+  --osdi FILE      Load a trusted model library
+  --threads N      Solver workers (default 20)
+  --reduction none Preserve original segments (only supported mode)
+  --json           JSON is always emitted
 
 === zams rf --help (exit=0) ===
 Usage: zams rf --netlist FILE [OPTIONS]
@@ -449,7 +483,6 @@ Digital simulation
   --digital-backend icarus|xezim|verilator|veryl|celox|cmd
                               Defaults to Xezim or Icarus for SV, Veryl for Veryl, Celox for mixed
   --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
-  --digital-protocol auto|v2|v1     Runner protocol (Celox and Veryl default to V2)
   --digital-engine interp|jit|auto    Veryl, Celox or cmd execution engine
   --mode event|sampled        Event-driven (default) or fixed-period exchanges
   --sync sv|vpi|auto          Default sv. VPI requires Unix and cc
@@ -554,6 +587,7 @@ Usage: zams pvt [sim] --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs 
 {corner} in flag values and deck paths expands to the corner name.
 For sim and pss, --threads (1..20) controls solver workers per job.
 For mc, --threads controls independent trials. See zams pvt mc --help.
+For rare failures add --high-sigma and --spec. Use --scaled-sigma for extrapolation only.
 pvt pss runs autonomous shooting at each voltage of the named DC voltage source
 (default Vctrl). Supply distinct, monotone voltages in volts. The output CSV
 includes peak-to-peak swing, half-swing amplitude and signed df/dV in Hz/V.
@@ -631,7 +665,7 @@ Exit 1 for any FAIL, 2 for usage errors, 5 for INCONCLUSIVE (missing evidence).
 Usage: zams compat DECK [--json]
 Detect the dialect and check every sweep point without solving.
 Use trusted decks only. Native model libraries may be loaded.
-Exit 0 for supported decks, 1 for unsupported input.
+Exit 0 for supported decks, 1 for unsupported input, 2 for unreadable decks.
 
 === zams why --help (exit=0) ===
 Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live [--json]]
@@ -696,7 +730,8 @@ VCD/FST --trace-layout scoped|flat defaults to scoped (cosim.analog and cosim.di
 with contiguous digital bits packed MSB first). Flat keeps the original scalar labels.
 Meas, four, fft and soa require --run for multi-run recordings. Use --no-prune for a sequential reference scan.
 Eye defaults to a fixed clock centered on the circular mean of threshold crossings.
---phase sets the time reference (default 0). The JSON phase field echoes this reference.
+--phase sets the time reference (default 0). JSON phase echoes this reference except
+in statistical mode, where it gives the measured edge phase in [0, UI).
 PLL defaults: bandwidth 0.01/UI Hz, damping 1/sqrt(2), acquisition 128 UIs.
 Recovery and target-BER analysis require at least 64 qualifying transitions.
 Height is measured half a UI after the edge. Width and jitter are in seconds, height in volts.
@@ -715,7 +750,7 @@ Usage: zams pdk install|rollback|compile|check-bin|rc|doctor|inspect [OPTIONS]
 Usage: zams pdk install (--from-archive FILE | --url URL | --offline) --sha256 HEX [--dest DIR] [--cache-dir DIR]
        zams pdk rollback [--dest DIR]
        zams pdk doctor [--format text|json] [--dest DIR]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic} [--from DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
 Use a trusted archive digest. Install and doctor load native engines to verify the OSDI ABI.
 Use --offline with a digest to reuse the archive cache without downloading.
 
@@ -741,7 +776,7 @@ Port arrays
   d2a, a2d       Bind DUT outputs to analog drives and DUT inputs to receivers.
                  Use port and either node or nodes (LSB first). Port paths are
                  relative to --top, including real and inferred bindings.
-  acmi           Infer logic, real or norton_net crossings from --sv/-f and --top.
+  acmi           Infer logic, real, Norton or EEnet crossings from --sv/-f and --top.
                  Real outputs use the IE high resistance unless r_ohm is set.
                  An empty ANSI leaf such as module rc(input vin, output vout);
                  endmodule can stand in for analog hardware. For instance u_rc,
@@ -785,9 +820,12 @@ Real and resolved nets
   io_real        Split real or packed [63:0] IEEE-754 ports. Use v_in (sense_port)
                  with v_out and r_ohm or r_out, or with g_out and j_out.
                  Also accepts the drive and observation fields above.
+  EEnet          Use ee_abs(en,V,R,C) or ee_supply(en,alpha,R,C) on io_udn or acmi.
+                 C is a fixed literal in farads, including during Hi-Z.
+                 Runner V3 verifies quantum, ports and layout SHA-256 before Sense.
   io_udn         Use port with node or nodes for norton_net [0:N-1], N <= 256.
                  Celox accepts one direct scalar driver per pad in one SV file.
-                 Celox/Veryl V2 carriers use g_port and j_port, with optional
+                 Celox/Veryl V3 carriers use g_port and j_port, with optional
                  port for sensed voltage. Use packed 64-bit ports in Veryl.
   portable_udn   Icarus lowers direct norton_thv and norton_isrc assignments and
                  .V, .G, .J reads. Xezim also lowers for VPI or when set to true.
@@ -812,7 +850,7 @@ See docs/cosim.md for electrical parameters and worked examples.
 Usage: zams pdk install (--from-archive FILE | --url URL | --offline) --sha256 HEX [--dest DIR] [--cache-dir DIR]
        zams pdk rollback [--dest DIR]
        zams pdk doctor [--format text|json] [--dest DIR]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic} [--from DIR]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
 Use a trusted archive digest. Install and doctor load native engines to verify the OSDI ABI.
 Use --offline with a digest to reuse the archive cache without downloading.
 
@@ -827,8 +865,8 @@ Print the OSDI path. Its directory also contains model.va, ams.toml, model.osdi.
 === zams pdk doctor --help (exit=0) ===
 Usage: zams pdk doctor [--format text|json] [--dest DIR]
        zams pdk rollback [--dest DIR]
-       zams pdk inspect --osdi FILE [--format csv|json]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic} [--from DIR]
+       zams pdk inspect --osdi FILE [--format csv|json | --json]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
 
 Inspect loads trusted native libraries and lists their operating-point outputs
 in descriptor order. Repeat --osdi to inspect multiple libraries.
@@ -837,5 +875,6 @@ prebuilt OSDI (requires pdk_manifest.json or .osdi.sha256) or builds PSP103
 with pinned OpenVAF-R and Berkeley BSIM4 with a C compiler.
 The cache uses ZAMS_CACHE_DIR or zams/osdi under XDG_CACHE_HOME, Windows LOCALAPPDATA or ~/.cache.
 Use .lib sg13g2 mos_tt, .lib sky130 tt or .lib gf180mcu typical with model cards.
+Use .lib asap7 tt, ss or ff for ASAP7 (predictive, not silicon-correlated).
 Standalone SKY130 and GF180MCU cards can reuse an installed bsim4-ecl engine.
 Explicit --osdi and pre_osdi libraries take precedence.

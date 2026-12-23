@@ -9,6 +9,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{self, Write},
     path::Path,
     process::ExitCode,
 };
@@ -18,7 +19,7 @@ use zams_solve::{SourceLine, SpiceLine};
 const HELP: &str = "Usage: zams compat DECK [--json]
 Detect the dialect and check every sweep point without solving.
 Use trusted decks only. Native model libraries may be loaded.
-Exit 0 for supported decks, 1 for unsupported input.";
+Exit 0 for supported decks, 1 for unsupported input, 2 for unreadable decks.";
 
 fn dialect(path: &Path, src: &str) -> &'static str {
     let ext = path
@@ -110,7 +111,12 @@ impl Entry {
         }
     }
 
-    fn emit(&self, json: bool, passivity: Option<&crate::touchstone::NonPassive>) {
+    fn emit(
+        &self,
+        out: &mut impl Write,
+        json: bool,
+        passivity: Option<&crate::touchstone::NonPassive>,
+    ) -> io::Result<()> {
         let status = if self.issue.is_some() {
             "unsupported"
         } else {
@@ -131,20 +137,22 @@ impl Entry {
                     sample.frequency_hz
                 );
             }
-            print!(
+            write!(
+                out,
                 r#"{{{details}"file":{},"line":{},"card":{},"status":"{status}","diagnostic":{},"suggestion":{}}}"#,
                 quoted(&self.origin.file.to_string_lossy()),
                 self.origin.line,
                 quoted(&self.card),
                 quoted(reason),
                 quoted(self.suggestion())
-            );
+            )?;
         } else {
-            println!("{} {status} {}", self.origin, self.card);
+            writeln!(out, "{} {status} {}", self.origin, self.card)?;
             if self.issue.is_some() {
-                println!("  {reason}\n  {}", self.suggestion());
+                writeln!(out, "  {reason}\n  {}", self.suggestion())?;
             }
         }
+        Ok(())
     }
 }
 
@@ -160,7 +168,14 @@ fn check_models(entries: &mut [Entry], dialect: &str, known: impl Fn(&str) -> bo
         if cmd == "model"
             && matches!(
                 ty.as_str(),
-                "resistor" | "capacitor" | "diode" | "mos1" | "osdi" | "psp103" | "pspnqs103"
+                "resistor"
+                    | "capacitor"
+                    | "diode"
+                    | "mos1"
+                    | "osdi"
+                    | "psp103"
+                    | "pspnqs103"
+                    | "bsimcmg"
             )
         {
             continue;
@@ -278,8 +293,8 @@ fn evaluate(
             ".ac" | ".alter" | ".control" | ".data" | ".dc" | ".else" | ".elseif" | ".end"
             | ".endc" | ".enddata" | ".endif" | ".endl" | ".ends" | ".func" | ".global" | ".hb"
             | ".hbnoise" | ".if" | ".inc" | ".include" | ".lib" | ".noise" | ".op" | ".param"
-            | ".params" | ".pnoise" | ".pz" | ".sens" | ".soa" | ".sp" | ".stb" | ".step"
-            | ".subckt" | ".temp" | ".tf" | ".tran" | ".trannoise" | ".xf" => None,
+            | ".params" | ".pnoise" | ".pz" | ".sens" | ".soa" | ".assert" | ".sp" | ".stb"
+            | ".step" | ".subckt" | ".temp" | ".tf" | ".tran" | ".trannoise" | ".xf" => None,
             _ if cmd.starts_with('.')
                 && cmd.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) =>
             {
@@ -320,7 +335,33 @@ fn evaluate(
                         parasitics.contains(&(site.file.clone(), site.line))
                     })?;
                 }
+                // Check the analyses actually declared at this point, including
+                // conditional cards, without solving or drawing random values.
+                if point.noise.is_some()
+                    || point.rf.hb_readouts.contains_key("pnoise")
+                    || point
+                        .rf
+                        .hb_readouts
+                        .get("hbnoise")
+                        .is_some_and(|r| r.flicker != Some(false))
+                {
+                    front::validate_bjt_noise(&point)?;
+                }
+                if point.rf.hb_readouts.contains_key("pnoise")
+                    || point.options.contains_key("trannoise_fmax")
+                {
+                    crate::periodic::noise::validate_models(&point)?;
+                }
+                if cards.statistics.is_some()
+                    || plan
+                        .template
+                        .spectre_at(i)?
+                        .is_some_and(|t| t.statistics.is_some())
+                {
+                    plan.frozen_trial(i, &front::DrawLedger::default())?;
+                }
                 let circuit = point.circuit()?;
+                declarations.check_control(&cards.control.program, &point, &circuit)?;
                 for &index in &outputs {
                     let entry = &mut entries[index];
                     if entry.issue.is_none() {
@@ -467,6 +508,7 @@ fn idioms(card: &str, spectre: bool, set: &mut BTreeSet<String>) {
                 | "inductor"
                 | "nport"
                 | "mos1"
+                | "bsimcmg"
                 | "bsim4"
                 | "bsim3v3"
                 | "post"
@@ -528,15 +570,22 @@ fn idioms(card: &str, spectre: bool, set: &mut BTreeSet<String>) {
 pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     let (file, json) = match args {
         [flag] if crate::help::is_help(flag) => {
-            println!("{HELP}");
+            writeln!(io::stdout(), "{HELP}")?;
             return Ok(ExitCode::SUCCESS);
         }
         [file] if !file.starts_with('-') => (file, false),
         [file, flag] | [flag, file] if flag == "--json" && !file.starts_with('-') => (file, true),
         _ => return Err(HELP.into()),
     };
-    let path = Path::new(file).canonicalize()?;
-    let src = SourceText::load(&path)?.text()?;
+    let read = || -> io::Result<_> {
+        let path = Path::new(file).canonicalize()?;
+        let src = SourceText::load(&path)?.text()?;
+        Ok((path, src))
+    };
+    let (path, src) = match read() {
+        Ok(input) => input,
+        Err(e) => return crate::input_error("compat", format!("{file}: {e}").into(), json),
+    };
     let dialect = dialect(&path, &src);
     let mut entries = Vec::new();
     let mut sites = Sites::new();
@@ -610,33 +659,33 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     } else {
         "unsupported"
     };
+    let mut out = io::BufWriter::new(io::stdout().lock());
     if json {
-        let list = supported
-            .iter()
-            .map(|s| quoted(s))
-            .collect::<Vec<_>>()
-            .join(",");
+        let list = crate::quoted_list(&supported);
         let header = v1_header(None, status);
-        print!(
+        write!(
+            out,
             r#"{{{header},"dialect":"{dialect}","silent_ignores":{silent},"unsupported_count":{count},"supported_idioms":[{list}],"cards":["#
-        );
+        )?;
     } else {
-        println!(
+        writeln!(
+            out,
             "Dialect {dialect} ({status})\nRecognized {}",
             supported.into_iter().collect::<Vec<_>>().join(", ")
-        );
+        )?;
     }
     for (i, entry) in entries.iter().enumerate() {
         if json && i != 0 {
-            print!(",");
+            write!(out, ",")?;
         }
-        entry.emit(json, passivity);
+        entry.emit(&mut out, json, passivity)?;
     }
     if json {
-        println!("]}}");
+        writeln!(out, "]}}")?;
     } else {
-        println!("{count} unsupported, {silent} silent ignores");
+        writeln!(out, "{count} unsupported, {silent} silent ignores")?;
     }
+    out.flush()?;
     Ok(if count == 0 && silent == 0 {
         ExitCode::SUCCESS
     } else {

@@ -122,26 +122,41 @@ endmodule"#,
 #[test]
 fn eof_before_termination_kills_hung_wrappers_and_reaps_each_protocol() {
     let b = Bench::new();
-    for (protocol, start, reason) in [
-        (None, "", "EOF"),
-        (Some("v1"), "echo 'ZAMS_COSIM 0'; read -r sense", "EOF"),
-        (Some("v2"), "", "EOF awaiting capabilities"),
-        (Some("v2"), "echo 'ZAMS_COSIM_RUNNER_V2 4307'; read -r caps; read -r sense", "EOF awaiting Drive"),
-        (None, "for tick in 0 1 2 3; do echo \"ZAMS_COSIM $tick\"; read -r sense; echo \"ZAMS_COSIM $tick 1\"; read -r ack; done", "timed out waiting"),
+    for (protocol, reason) in [
+        ("offer", "EOF awaiting V3 layout"),
+        ("echo", "protocol mismatch"),
+        ("sense", "EOF awaiting Drive"),
+        ("end", "timed out waiting"),
     ] {
-        executable::write(&b.0.join("peer"), &format!(r#"#!/bin/sh
-case "$1" in
-  --protocol-v2) echo ZAMS_COSIM_RUNNER_V2; exit 0 ;;
-  --protocol) echo ZAMS_COSIM_RUNNER_V1; exit 0 ;;
-esac
-{start}
-exec 1>&-
-sleep 30
-"#)).unwrap();
-        let mut args = vec!["--digital-bin", "./peer", "--sync", "sv"];
-        if let Some(version) = protocol {
-            args.extend(["--digital-protocol", version]);
-        }
+        executable::write(
+            &b.0.join("peer"),
+            &format!(
+                r#"#!/usr/bin/env python3
+import sys,os,time,struct
+v="ZAMS_COSIM_RUNNER_V3"
+if sys.argv[1]=="--protocol":
+    print(v)
+    sys.exit()
+def hang():
+    os.close(1)
+    time.sleep(30)
+    sys.exit()
+stage="{protocol}"
+if stage=="offer":hang()
+print(v+" 07 1000 0 clk:I:L:1:0000000000000000 q:O:L:1:0000000000000000",flush=True)
+digest=input()
+if stage=="echo":hang()
+print(digest,flush=True)
+for t in range(4):
+    input()
+    if stage=="sense":hang()
+    print(v,(b'D'+struct.pack(">QI",t,1)+b'L'+struct.pack(">IQQ",1,1,0)).hex(),flush=True)
+hang()
+"#
+            ),
+        )
+        .unwrap();
+        let args = ["--digital-bin", "./peer"];
         let now = Instant::now();
         let err = failure(b.run("cmd", &args));
         assert!(now.elapsed() < Duration::from_secs(5), "{protocol:?} {err}");
@@ -159,7 +174,7 @@ fn invalid_protocol_bytes_are_never_dut_output() {
     )
     .unwrap();
     let err = failure(b.run("cmd", &["--digital-bin", "./peer"]));
-    assert!(err.contains("ASCII"), "{err}");
+    assert!(err.contains("protocol mismatch"), "{err}");
 }
 
 #[test]
@@ -248,19 +263,15 @@ fn initial_low_matches_vpi_and_bom_sources_on_both_runner_protocols() {
             eprintln!("Skipping unavailable {backend}-cosim");
             continue;
         };
-        for protocol in ["v1", "v2"] {
-            success(b.run(
-                backend,
-                &[
-                    "--digital-bin",
-                    bin.to_str().unwrap(),
-                    "--digital-protocol",
-                    protocol,
-                    "--digital-engine",
-                    "interp",
-                ],
-            ));
-            assert_eq!(b.drives(), reference, "{backend} {protocol}");
-        }
+        success(b.run(
+            backend,
+            &[
+                "--digital-bin",
+                bin.to_str().unwrap(),
+                "--digital-engine",
+                "interp",
+            ],
+        ));
+        assert_eq!(b.drives(), reference, "{backend}");
     }
 }

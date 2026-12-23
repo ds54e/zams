@@ -2,6 +2,18 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.18.0] - 2026-12-23
+
+- **M30 · Cell characterization.** `zams char --liberty` generates NLDM and CCS tables. `--ibis` generates IBIS v5 models. Warm and cold characterization matched at 0 ULP on the regression cells.
+- **M31 · Electro-thermal analysis.** Added coupled thermal RC networks and adjoint sensitivities. `zams emir` checks static and transient PDN voltage drops and wire currents for electromigration. A compensated residual check recovers adjoint solves on long supply rails. The 109k-node PDN regression produced bit-exact wire currents and voltage drops across 1, 8 and 20 workers.
+- **M32 · Compact models.** Added five- and six-pin OSDI MOS support, GaN HEMT coverage and 150 CMC QA tests with mock descriptors. The ASAP7 7 nm showcase uses predictive models without foundry silicon validation.
+- **Breaking change · Co-simulation runners.** Zams now requires [ZAMS_COSIM_RUNNER_V3](docs/cosim.md#runner-protocol-and-backend-parity) and rejects V1 and V2 runners. Upgrade companion runners and remove the discontinued `--digital-protocol` option from scripts.
+- **M33 · Co-simulation.** EEnet and SystemVerilog real-number modeling (SV-RNM) support a 1 GHz clock over sampled VPI. The feedback guard fails closed with `COSIM-OSC`. Protocol tests exercise I2C, SPI, UART, JTAG and QSPI transactors.
+- **M34 · Reliability.** Added 6σ importance sampling with a veto for off-axis cliffs and NaNs, `.assert` and safe operating area checks, and BTI/HCI MOSFET aging.
+- **M35 · Design sensitivities.** `zams sens --design` computes adjoint and direct design-variable sensitivities. Divider gradients agreed with centered finite differences to ≤ 2.3e-9 relative error. The experimental `zams opt` optimizer remains outside the public CLI because its [median function-evaluation speedup](bench/opt/RESULTS.md) was 1.606×, below the 5× gate.
+- **M35.1 · Structural Reset V.** Consolidated CLI report generation and input validation and reviewed native OSDI invariants. Results for 10,000 randomly generated netlists matched at 0 ULP across concurrent worker counts.
+- **22 post-v0.17.0 dogfood fixes (#780–#801).** Corrected adaptive-grid `wave summary` RMS and transition counts, statistical eye alignment under delay, transient adjoints, MOS1 multiplier sensitivity, lossy S2P and coupled S4P vector fitting, the differential `stb` phase floor, SPEF wire attribution and DEC spacing. Fixed `absdelay` noise isolation, 64-bit `.trannoise` seeds, capacitance cancellation, MOS1 `noise --top-k`, Spectre `dc` sweep isolation, `compat` and `check --json` parity, Fourier plot preservation, transient thread limits and broken-pipe handling.
+
 ## [0.17.0] - 2026-12-23
 
 - **M26 · Linear solves and CLI reports.** Deterministic partitioned LU supports block-bordered `solve_transpose`. SRAM and PDN qualification covers 100k–500k unknowns with 0 ULP variation at tested thread counts from 1T to 20T. The shared CLI JSON envelope carries `schema_version`, `status`, `units` and `provenance`. Existing flat reports retain their formats.

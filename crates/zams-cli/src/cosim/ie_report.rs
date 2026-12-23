@@ -431,7 +431,16 @@ impl Boundary<'_> {
                 }
                 return Ok(());
             }
-            Self::N2E(..) => return row.word("mode", "norton_net"),
+            Self::N2E(drive, _) => {
+                return row.word(
+                    "mode",
+                    if matches!(drive.source, Source::Ee { .. }) {
+                        "EEnet"
+                    } else {
+                        "norton_net"
+                    },
+                )
+            }
             Self::E2R(_) => return Ok(()),
         };
         let e = &pin.electrical;
@@ -485,6 +494,7 @@ impl Boundary<'_> {
                         row.word("g_port", g_port)?;
                         row.word("j_port", j_port)?;
                     }
+                    Source::Ee { cap, .. } => row.field("cap_f", cap)?,
                     Source::Thevenin { .. } => (),
                 }
                 return row.driver(drive);
@@ -494,6 +504,13 @@ impl Boundary<'_> {
                 row.address(sense.island.as_deref(), &sense.node)?;
                 row.observer(sense)?;
                 if let Self::N2E(drive, _) = self {
+                    if let Source::Ee { cap, vdd, .. } = &drive.source {
+                        row.field("cap_f", cap)?;
+                        if let Some(dd) = vdd {
+                            row.node("vdd", dd)?;
+                        }
+                        row.node("vss", drive.return_node.as_deref().unwrap_or("0"))?;
+                    }
                     if let Some(node) = &drive.return_node {
                         row.node("return", node)?;
                     }
@@ -1101,8 +1118,7 @@ mod tests {
         assert!(lines[7].starts_with("N2E port=ee[0] "));
         assert!(lines[8].starts_with("N2E port=ee[1] "));
 
-        // Real and norton_net crossings need no domain, even when their scope
-        // cannot select one. Only the logic crossings carry supply fields.
+        // N2E pads select the return rail even for absolute Norton sources.
         fs::write(
             path("map.json"),
             r#"{
@@ -1111,7 +1127,7 @@ mod tests {
                     {"port":"s","node":"sense","instance":"dut.io"},
                     {"out":"o","oe":"en","in":"i","node":"pad","domain":"io"},
                     {"port":"bias","node":"b"},{"port":"sample","node":"a"},
-                    {"port":"ee","nodes":["x","y"]}]}"#,
+                    {"port":"ee","domain":"io","nodes":["x","y"]}]}"#,
         )?;
         args.extend(["--format".into(), "json".into()]);
         let mut bytes = Vec::new();

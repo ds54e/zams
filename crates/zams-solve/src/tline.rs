@@ -561,6 +561,12 @@ impl Circuit {
             }
         }
     }
+    pub(crate) fn tap_corner(&self, t: f64) -> bool {
+        self.line_history[self.core.tlines.len()..]
+            .iter()
+            .any(|h| h.corner(t))
+    }
+
     pub(crate) fn line_jump_arrives(&self, t: f64) -> bool {
         self.core
             .delays()

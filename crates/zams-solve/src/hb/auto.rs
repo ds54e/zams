@@ -812,7 +812,7 @@ impl Circuit {
         let probe = Probe { p: p.0, n };
         for (name, source) in &self.core.named_sources {
             if !matches!(self.core.sources[source.index].2, Source::Dc(_)) {
-                eprintln!(
+                let _ = writeln!(std::io::stderr(),
                     "autonomous HB: holding {name} at terminal DC bias {:e}",
                     bias[source.index]
                 );

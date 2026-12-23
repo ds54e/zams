@@ -1,5 +1,6 @@
 //! Check the deck's own geometry selection at two neighboring (L,W) points.
 use crate::{cards::Cards, deck::DeckPlan, expr::scalar, parse_flags, Result};
+use std::io::Write as _;
 use std::path::Path;
 use zams_osdi::{
     binning::{check_bin_boundary, BinAxis, BinSample, BinTolerance},
@@ -28,7 +29,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         ],
     )?
     else {
-        println!("Usage: zams check-bin --netlist FILE --instance NAME --axis l|w --length M --width M --step M --bias NODE=V,... [--drain D --gate G --charges D,G,S,B] [--rtol X --gm-atol S --charge-atol C] [--osdi FILE]\nLength, width and step are in metres. Elaborates the SPICE deck at two top-level l,w parameter values in deck units, probing the selected OSDI instance at the supplied descriptor-node bias.");
+        writeln!(std::io::stdout(), "Usage: zams check-bin --netlist FILE --instance NAME --axis l|w --length M --width M --step M --bias NODE=V,... [--drain D --gate G --charges D,G,S,B] [--rtol X --gm-atol S --charge-atol C] [--osdi FILE]\nLength, width and step are in metres. Elaborates the SPICE deck at two top-level l,w parameter values in deck units, probing the selected OSDI instance at the supplied descriptor-node bias.")?;
         return Ok(());
     };
     let required = |key| {
@@ -160,6 +161,6 @@ pub fn run(args: Vec<String>) -> Result<()> {
     check_bin_boundary(axis, length, width, step, tolerance, |l, w| {
         sample(l, w).map_err(|e| OsdiError::InvalidDescriptor(e.to_string()))
     })?;
-    println!("instance={instance} axis={axis:?} length_m={length:e} width_m={width:e} step_m={step:e} passed=true");
+    writeln!(std::io::stdout(), "instance={instance} axis={axis:?} length_m={length:e} width_m={width:e} step_m={step:e} passed=true")?;
     Ok(())
 }

@@ -2,15 +2,45 @@ use super::*;
 use crate::{CircuitBuilder, Config, Method, Simulator, Source};
 
 fn builder() -> Result<CircuitBuilder> {
+    fixture_builder(crate::mock_fixture::mock_mos())
+}
+
+fn fixture_builder(path:&std::path::Path)->Result<CircuitBuilder>{
     let mut b = CircuitBuilder::new();
     // SAFETY: compiled from the repository's trusted MOS test fixture.
-    unsafe { b.load_osdi_library(crate::mock_fixture::mock_mos())? };
+    unsafe { b.load_osdi_library(path)? };
     b.set_osdi_bypass(false);
     Ok(b)
 }
 
 fn mos(b: &mut CircuitBuilder, pins: [Node; 4], rd: f64) -> Result<()> {
     b.add_osdi_instance("mos4", &[], &[], &[("rd".into(), rd)], &pins, 27.)
+}
+
+#[test]
+fn cmg_thermal_partition()->Result<()> {
+    let mut b=fixture_builder(&crate::mock_fixture::compile_mock("family"))?;
+    let [d,g,t]=["d","g","t"].map(|name|b.node(name));
+    b.add_osdi_instance("bsimcmg_va",&[("shmod".into(),1.)],&[],&[],&[d,g,GROUND,GROUND,t],27.)?;
+    let plan=b.build()?.ccc_plan()?;
+    assert_eq!(plan.stats().fallback_devices,0);
+    assert_eq!(plan.boundary(plan.partitions()[0].id()),[d,g,t]);
+    Ok(())
+}
+
+#[test]
+fn hv_substrate_is_a_separate_bulk_control() -> Result<()> {
+    let mut b = fixture_builder(&crate::mock_fixture::compile_mock("hv6"))?;
+    let [d, g, sub, t] = ["d", "g", "sub", "temp"].map(|name| b.node(name));
+    for pins in [[sub, g, GROUND, GROUND, GROUND, GROUND], [d, g, GROUND, GROUND, sub, t]] {
+        b.add_osdi_instance("hisimhv_va", &[("shmod".into(), 1.)], &[], &[], &pins, 27.)?;
+    }
+    let plan = b.build()?.ccc_plan()?;
+    let [p, q] = [0, 1].map(|i| plan.partitions()[i].id());
+    assert_eq!(plan.stats().fallback_devices, 0);
+    assert_eq!(plan.boundary(q), [d, g, sub, t]);
+    assert_eq!(plan.bulk_edges(), [(p, q)]);
+    Ok(())
 }
 
 #[test]
@@ -89,10 +119,8 @@ fn dc_rail_cut_and_veto() -> Result<()> {
 #[test]
 fn mos_permuted_tied_ground_pins() -> Result<()> {
     // A four-cycle distinguishes the inverse permutation from the forward one.
-    assert_eq!(
-        dgsb(&[13, abi::GROUND, 9, 13], [1, 2, 3, 0]),
-        [Node(13), Node(13), GROUND, Node(9)]
-    );
+    let native=[13,abi::GROUND,9,13];
+    assert_eq!(dgsb(&native,[3,0,1,2]),[Node(13),Node(13),GROUND,Node(9)]);
     let mut b = builder()?;
     let [d, g] = ["d", "g"].map(|n| b.node(n));
     mos(&mut b, [d, g, d, GROUND], 0.)?;

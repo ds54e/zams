@@ -137,3 +137,88 @@ fn touchstone_networks() {
         });
     }
 }
+
+#[test]
+fn m35_1_structural_reset_netlists() {
+    use std::fmt::Write;
+    use zams_solve::{linear::Backend, parse_netlist};
+
+    let mut rng = Rng(0x35_01_dc);
+    let decks: Vec<_> = (0..10_000)
+        .map(|_| {
+            let mut deck = format!("I0 0 bus {}u\n", 1 + rng.index(999));
+            for leg in 0..2 + rng.index(6) {
+                let r = 1 + rng.index(10_000);
+                let load = 1 + rng.index(10_000);
+                writeln!(deck, "Ra{leg} bus n{leg} {r}\nRb{leg} n{leg} 0 {load}").unwrap();
+                if rng.index(2) == 1 {
+                    writeln!(deck, "I{} n{leg} 0 {}n", leg + 1, rng.index(1000)).unwrap();
+                }
+            }
+            deck
+        })
+        .collect();
+    // Distribute independent cold solves across the requested pool. Keep
+    // case order stable so each voltage is compared to the same 1T baseline.
+    let solve = |workers: usize| {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = decks
+                .chunks(decks.len().div_ceil(workers))
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let backend = Backend::Schur {
+                            border: vec![0],
+                            num_workers: workers,
+                        };
+                        chunk
+                            .iter()
+                            .map(|text| {
+                                let c = parse_netlist(text).unwrap();
+                                let x = c.dc(0., &backend).unwrap();
+                                assert!(x.len() >= 3 && x.iter().all(|v| v.is_finite()), "{text}");
+                                x.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .flat_map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+    let baseline = solve(1);
+    for workers in 2..=20 {
+        let actual = solve(workers);
+        assert_eq!(actual.len(), decks.len());
+        for (i, (a, b)) in baseline.iter().zip(actual).enumerate() {
+            assert_eq!(a, &b, "case {i} at {workers}T\n{}", decks[i]);
+        }
+    }
+}
+
+#[test]
+fn m35_1_structural_reset_readers() {
+    const NETWORK: &str = "[Version] 2.0\n# MHz Y RI\n[Number of Ports] 2\n\
+        [Number of Frequencies] 2\n[Two-Port Data Order] 12_21\n\
+        [Reference] 37.5 83\n[Network Data]\n\
+        0 .013 .005 -.023 .007 .049 -.02 .05 .027 2 .03 0\n\
+        .017 .2 -.005 -.007 .031 .042\n[End]";
+    const LIMITS: &str = "[M1]\navg=\"1 mA/um\"\nrms=\"2 A/m\"\n[M2]\npeak=\"3 A/um\"";
+    let mut rng = Rng(0x35_01_ee);
+    let spec = |s: &str, ibis| characterize::Spec::parse(s, Path::new("spec.toml"), ibis);
+    let seeds = [
+        include_str!("../../examples/cell.toml"),
+        include_str!("../../examples/pad.toml"),
+    ];
+    touchstone::check_network(NETWORK, 2).unwrap();
+    assert_eq!(emir::parse_limits(LIMITS).unwrap().len(), 2);
+    for (i, seed) in seeds.iter().enumerate() {
+        spec(seed, i == 1).unwrap();
+    }
+    for i in 0..10_000 {
+        let _ = touchstone::check_network(&rng.perturb(NETWORK), 2);
+        let _ = emir::parse_limits(&rng.perturb(LIMITS));
+        let _ = spec(&rng.perturb(seeds[i % 2]), i % 2 == 1);
+    }
+}

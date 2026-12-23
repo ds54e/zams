@@ -24,7 +24,7 @@ pub struct YieldEstimate {
 
 // Same centered series and Laplace continued fraction as the CLI's
 // spectre/statistics/normal. Evaluate the smaller probability first.
-fn normal_tail(x: f64) -> f64 {
+pub(crate) fn normal_tail(x: f64) -> f64 {
     let scale = (2. * std::f64::consts::PI).sqrt();
     if x >= 2. {
         let fraction = (1..=96).rev().fold(0., |f, k| f64::from(k) / (x + f));

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Run from any directory. Select --sky130, --sg13g2 MODELS_DIR PSP103_OSDI,
+# or a directory containing cell.toml and pad.toml.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+bin=${1:-"$root/target/release/zams"}
+input=${2:-"$root/crates/zams-cli/examples"}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+compare() {
+    local mode=$1 spec=$2 name=$3
+    mkdir -p "$tmp/cold" "$tmp/warm"
+    "$bin" char "$mode" "$spec" --cold --threads 1 --out "$tmp/cold/$name" --strict-external-check
+    "$bin" char "$mode" "$spec" --threads 8 --out "$tmp/warm/$name" --strict-external-check
+    cmp "$tmp/cold/$name" "$tmp/warm/$name"
+}
+
+check_inverter() {
+    local supply=$1 name=$2
+    cat > "$tmp/inv.toml" <<TOML
+cell = "INV"
+netlist = "inv.sp"
+vdd = $supply
+slews_ps = [20, 40]
+loads_ff = [5, 15]
+settle_ps = 1200
+TOML
+    compare --liberty "$tmp/inv.toml" "$name"
+}
+
+if [[ "$input" == --sg13g2 ]]; then
+    # Stage links so paths from the command line never enter SPICE syntax.
+    ln -s "$(realpath "${3:?expected IHP models directory}")" "$tmp/models"
+    ln -s "$(realpath "${4:?expected trusted psp103.osdi}")" "$tmp/psp103.osdi"
+    cat > "$tmp/inv.sp" <<'SPICE'
+* Nominal IHP low-voltage CMOS inverter
+pre_osdi ./psp103.osdi
+.lib models/cornerMOSlv.lib mos_tt
+Xp y a vdd vdd sg13_lv_pmos w=1u l=0.13u
+Xn y a 0 0 sg13_lv_nmos w=0.5u l=0.13u
+.end
+SPICE
+    check_inverter 1.2 sg13g2.lib
+elif [[ "$input" == --sky130 ]]; then
+    cat > "$tmp/inv.sp" <<'SPICE'
+* Nominal 1.8 V inverter. Resolve cards through the installed model bundle.
+.lib sky130 tt
+.options scale=1u
+Xn y a 0 0 sky130_fd_pr__nfet_01v8 w=1 l=0.15
+Xp y a vdd vdd sky130_fd_pr__pfet_01v8 w=2 l=0.15
+.end
+SPICE
+    check_inverter 1.8 sky130.lib
+else
+    compare --liberty "$input/cell.toml" cell.lib
+    compare --ibis "$input/pad.toml" pad.ibs
+fi

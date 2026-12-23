@@ -254,7 +254,7 @@ fn matrix(case: Case, cut: u64) {
                 "{tag}: {stderr}"
             );
             let bytes = b.bytes(&image);
-            assert!(bytes.starts_with(b"ZAMSCOSIMCKP1sync=vpi\n"));
+            assert!(bytes.starts_with(b"ZAMSCOSIMCKP3sync=vpi\n"));
             // The image includes the worker budget but is backend independent.
             if let Some(expected) = &checkpoint {
                 assert!(&bytes == expected, "{tag}: checkpoint differs");

@@ -9,6 +9,7 @@ use crate::{
     Result,
 };
 pub(crate) use control::{Analysis, ControlBlock, ControlState, Directive};
+use std::io::Write as _;
 use std::{
     borrow::Cow,
     collections::{btree_map::Entry, BTreeMap, BTreeSet, HashSet},
@@ -426,7 +427,7 @@ impl Subckts {
                 {
                     return Err(message.into());
                 }
-                eprintln!("warning: {message}, closing {name}");
+                let _ = writeln!(std::io::stderr(), "warning: {message}, closing {name}");
             }
         }
         Ok(())
@@ -1355,7 +1356,7 @@ impl Cards {
         // transient reader must retain data references on other analyses.
         if !cards.invocation.sequential && cards.spectre.is_empty() && cards.rows.is_none() {
             let spice_analysis = analysis.map(|k| match k {
-                "sens" | "dcmatch" => "dc",
+                "sens" | "dcmatch" | "op" => "dc",
                 "acmatch" => "ac",
                 "hbmatch" => "hb",
                 _ => k,
@@ -1613,10 +1614,11 @@ impl Cards {
     }
 
     fn select_control_outputs(&mut self, cache: &mut CardCache) -> Result<()> {
-        // Only these analyses request files from the batch writer. During
+        // These analyses consume output selections, including OP saves. During
         // an ordinary load, leave include-only decks to the caller's grid
         // and point passes, including any diagnostics at those stages.
-        if !self.control.present && !matches!(self.analysis.as_deref(), Some("dc" | "ac" | "tran"))
+        if !self.control.present
+            && !matches!(self.analysis.as_deref(), Some("op" | "dc" | "ac" | "tran"))
         {
             return Ok(());
         }

@@ -5,6 +5,7 @@ use super::{
 };
 use crate::probe_core::{arrival, crossing_coordinate, interpolate};
 use crate::{number, quoted, Result};
+use std::io::Write as _;
 use std::{fs::File, ops::Range, path::Path};
 
 mod bathtub;
@@ -498,28 +499,6 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
         None if differential => 0.,
         None => mid_swing(&mut r, signal, window, runs.clone(), prune)?,
     };
-    match flags.get("--mode").map(String::as_str) {
-        Some("statistical") => {
-            return statistical::run(
-                flags,
-                &mut r,
-                signal,
-                window,
-                runs,
-                Clock::new(ui, phase),
-                threshold,
-            )
-        }
-        Some(_) => return Err("--mode requires statistical".into()),
-        None if ["--modulation", "--rj", "--dj"]
-            .iter()
-            .any(|k| flags.contains_key(*k)) =>
-        {
-            return Err("statistical options require --mode statistical".into())
-        }
-        None => {}
-    }
-    let mut timing = Timing::new(flags, ui, threshold)?;
     let mut eye = Eye::new(Clock::new(ui, phase), threshold);
     if !flags.contains_key("--cdr") {
         // Find the circular mean before assigning bit indices, measuring dwells
@@ -535,6 +514,20 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
         eye.opening = Opening::new(threshold);
         eye.scaled_mean = Some(0.);
     }
+    match flags.get("--mode").map(String::as_str) {
+        Some("statistical") => {
+            return statistical::run(flags, &mut r, signal, window, runs, eye.clock, threshold)
+        }
+        Some(_) => return Err("--mode requires statistical".into()),
+        None if ["--modulation", "--rj", "--dj"]
+            .iter()
+            .any(|k| flags.contains_key(*k)) =>
+        {
+            return Err("statistical options require --mode statistical".into())
+        }
+        None => {}
+    }
+    let mut timing = Timing::new(flags, ui, threshold)?;
     let mut has_samples = false;
     for run in runs {
         let rows = window.rows(&mut r, run)?;
@@ -567,7 +560,7 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
     if !width.is_finite() || !pp.is_finite() || !rms.is_finite() {
         return Err("eye width or jitter exceeds the finite time range".into());
     }
-    println!("{{{}\"probe\":{},\"ui\":{ui},\"phase\":{phase},\"threshold\":{threshold},\"crossings\":{},\"eye_width\":{width},\"eye_height\":{height},\"jitter_pp\":{pp},\"jitter_rms\":{rms}{extra}}}", crate::JSON_V1_PREFIX, quoted(label), eye.arrivals);
+    writeln!(std::io::stdout(), "{{{}\"probe\":{},\"ui\":{ui},\"phase\":{phase},\"threshold\":{threshold},\"crossings\":{},\"eye_width\":{width},\"eye_height\":{height},\"jitter_pp\":{pp},\"jitter_rms\":{rms}{extra}}}", crate::JSON_V1_PREFIX, quoted(label), eye.arrivals)?;
     Ok(())
 }
 

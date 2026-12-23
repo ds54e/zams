@@ -76,7 +76,7 @@ With .option savecurrents, named branch currents supplement default or requested
                        Not for timing signoff or sub-10 fF nodes where edges can shift by tens of ps.
                        Explicit .options chgtol and trtol take precedence.
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
-  --threads N          Analog solver worker budget, 1..20 (default 1)
+  --threads auto|N     Analog solver worker budget, 1 through 256 (default 1). Auto uses up to 8 CPUs.
   --verbose            Report transient and reduction statistics on stderr
   --profile            Report effective solver options, work counts, stage times and trajectory hash on stderr
                        plus a startup_timings= JSON record in nanoseconds per run.
@@ -265,10 +265,12 @@ pub(super) fn configure_accuracy(
     if mx {
         let cfg = deck.transient_config()?;
         deck.options.remove("chgtol");
-        eprintln!(
+        writeln!(
+            io::stderr(),
             "accuracy=mx ignoring charge tolerance relaxation, reltol={:e} vntol={:e}",
-            cfg.rtol, cfg.atol
-        );
+            cfg.rtol,
+            cfg.atol
+        )?;
         return Ok(());
     }
     if fast {
@@ -286,13 +288,14 @@ pub(super) fn configure_accuracy(
     } else {
         1.
     };
-    eprintln!(
+    writeln!(
+        io::stderr(),
         "accuracy={profile} chgtol={:e} trtol={:e} reltol={:e} vntol={:e}",
         cfg.chgtol.unwrap(),
         cfg.trtol.unwrap_or(default_trtol),
         cfg.rtol,
         cfg.atol
-    );
+    )?;
     Ok(())
 }
 
@@ -676,14 +679,15 @@ pub(crate) fn check_solver_environment() -> Result<(
         overrides.insert(key.into(), value.to_string());
     }
     if !overrides.is_empty() {
-        eprintln!(
+        writeln!(
+            io::stderr(),
             "warning: experimental solver overrides may affect results: {}",
             overrides
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>()
                 .join(", ")
-        );
+        )?;
     }
     Ok((env, overrides))
 }
@@ -718,9 +722,12 @@ fn output_collision_key(path: &Path) -> PathBuf {
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let Some(mut flags) = parse_sim_flags(args)? else {
-        println!("{HELP}\n\n{}", crate::help::RAW_HELP);
-        println!("{}", control::HELP);
-        println!("--wave-grid selects the samples for both --raw-out and --wave-out.");
+        writeln!(io::stdout(), "{HELP}\n\n{}", crate::help::RAW_HELP)?;
+        writeln!(io::stdout(), "{}", control::HELP)?;
+        writeln!(
+            io::stdout(),
+            "--wave-grid selects the samples for both --raw-out and --wave-out."
+        )?;
         return Ok(());
     };
     let (solver_env, _) = check_solver_environment()?;
@@ -961,11 +968,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let mut deck = plan.point(point, &plan.models)?;
         preset.configure_deck(&mut deck, &flags)?;
         configure_accuracy(&mut deck, fast, preset == Preset::Mx)?;
+        crate::soa::check_assertions(&deck)?;
         let mut reduced_fmax = None;
         if fold || fmax.is_some() {
             let stats = plan.template.take_optimizations(point)?;
             if fold && verbose {
-                eprintln!(
+                writeln!(io::stderr(),
                     "fold_count={} cap_mim={}->{} mos_fold_count={} parallel_caps={} floating_stubs={}",
                     stats.caps + stats.mos + stats.parallel_caps,
                     stats.cap_count,
@@ -973,32 +981,36 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     stats.mos,
                     stats.parallel_caps,
                     stats.floating_stubs
-                );
+                )?;
             }
             if let Some(hz) = fmax {
                 if stats.eliminated > 0 {
                     reduced_fmax = Some(hz);
                 } else if flags.contains_key("--rc-fmax") && !ticer_notice_emitted {
-                    eprintln!(
+                    writeln!(
+                        io::stderr(),
                         "warning: --rc-fmax eliminated 0 nodes at sweep point {} ({hz:e} Hz)",
                         point + 1
-                    );
+                    )?;
                     ticer_notice_emitted = true;
                 }
                 if let Some(rc) = stats.network {
                     deck.parasitics = Some(std::sync::Arc::new(rc));
                 }
                 if verbose {
-                    eprintln!(
+                    writeln!(
+                        io::stderr(),
                         "ticer fmax={hz:e} reduction_count={} rc_branches={}->{}",
-                        stats.eliminated, stats.branches.0, stats.branches.1
-                    );
+                        stats.eliminated,
+                        stats.branches.0,
+                        stats.branches.1
+                    )?;
                 }
             }
         }
         for warning in deck.osdi_warnings(true) {
             if osdi_warnings.insert(warning.clone()) {
-                eprintln!("{warning}");
+                writeln!(io::stderr(), "{warning}")?;
             }
         }
         if let Some(start) = point_start {
@@ -1037,7 +1049,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             let min_edge = circuit.min_source_edge_time_before(stop);
             let bandwidth = 0.35 / min_edge;
             if bandwidth > hz {
-                eprintln!("warning: minimum PULSE/PWL rise/fall time t_edge={min_edge:.6e} s implies bandwidth {bandwidth:.6e} Hz (0.35 / t_edge), above TICER fmax={hz:.6e} Hz");
+                writeln!(io::stderr(), "warning: minimum PULSE/PWL rise/fall time t_edge={min_edge:.6e} s implies bandwidth {bandwidth:.6e} Hz (0.35 / t_edge), above TICER fmax={hz:.6e} Hz")?;
                 bandwidth_warned = true;
             }
         }
@@ -1126,7 +1138,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             write!(coordinate_json, ":{value:e}")?;
         }
         if !axes.is_empty() && (verbose || !deck.measures.is_empty() || !deck.four.is_empty()) {
-            eprintln!("sweep {point} {{{coordinate_json}}}");
+            writeln!(io::stderr(), "sweep {point} {{{coordinate_json}}}")?;
         }
         if probes.is_empty()
             && ((!plan.template.has_control_output()
@@ -1152,11 +1164,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let flicker = deck.flicker_enabled(&flags)?;
         if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
             let kind = if flicker { "white + flicker" } else { "white" };
-            eprintln!(
+            writeln!(
+                io::stderr(),
                 "transient {kind} noise seed={seed} fmax={fmax:e} delta={:e} scale={:e}",
                 0.5 / fmax,
                 config.noise_scale
-            );
+            )?;
         }
         if verify && config.noise_fmax.is_some() {
             return Err("--verify-ngspice compares deterministic transient samples and requires noise to be off".into());
@@ -1200,7 +1213,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let resistances = deck.resistances(&circuit)?;
         if point == 0 {
             if let Some(start) = load_start {
-                eprintln!("profile deck_s={:.9}", start.elapsed().as_secs_f64());
+                writeln!(
+                    io::stderr(),
+                    "profile deck_s={:.9}",
+                    start.elapsed().as_secs_f64()
+                )?;
             }
         }
         let ((mut sim, saved), initialization) = timed(profile, "initialization", || {
@@ -1217,10 +1234,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 .portfolio_index
                 .map_or_else(|| "none".to_owned(), |i| i.to_string());
             let (factors, refactors) = sim.circuit.sparse_calls();
-            eprintln!(
+            writeln!(io::stderr(),
                 "profile dc stage={} portfolio_index={portfolio} iterations={} gmin_steps={} cutbacks={} iters={} init_factors={factors} init_refactors={refactors}",
                 dc.stage, dc.iterations, dc.steps.gmin, dc.steps.cutbacks, dc.iterations,
-            );
+            )?;
         }
         // Initialization can disable TRAL for an individual sweep point.
         let tral_enabled = sim.config.tral.is_some();
@@ -1228,11 +1245,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             return Err("--tral-certify on requires TRAL, which is disabled for circuits with delay history".into());
         }
         if requested_tral == Some(true) && !tral_enabled && !delay_notice_emitted {
-            eprintln!("--tral on requested, but delay history disables TRAL for this circuit");
+            writeln!(
+                io::stderr(),
+                "--tral on requested, but delay history disables TRAL for this circuit"
+            )?;
             delay_notice_emitted = true;
         }
         if sim.config.condense && tral_enabled && !condense_notice_emitted {
-            eprintln!("With --condense on, private OSDI row condensation is inactive while TRAL is enabled (passive condensation remains active)");
+            writeln!(io::stderr(), "With --condense on, private OSDI row condensation is inactive while TRAL is enabled (passive condensation remains active)")?;
             condense_notice_emitted = true;
         }
         let solve_print_rows =
@@ -1711,23 +1731,23 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         if profile {
             let r = sim.ringing_profile();
-            eprintln!(
+            writeln!(io::stderr(),
                 "profile ringing suspects={} probe_pairs={} direct_retries={} damps={} gear_lte_rejects={} trap_lte_rejects={}",
                 r.suspects, r.probe_pairs, r.direct_retries, r.damps, r.gear_lte_rejects, r.trap_lte_rejects,
-            );
-            eprintln!(
+            )?;
+            writeln!(io::stderr(),
                 "profile ringing_reasons ring_high_lte_only={} ring_significant_crossing={} ring_charge_defect={} ring_crossing_and_defect={} ring_diffusion={} ring_first_after_gear={} ring_repeat_same_row={} ring_retry_h_ratio={} ring_retry_newton_iters={} ring_retry_refactors={} predicted_gear={} ring_seeded={}",
                 r.ring_high_lte_only, r.ring_significant_crossing, r.ring_charge_defect,
                 r.ring_crossing_and_defect, r.ring_diffusion, r.ring_first_after_gear,
                 r.ring_repeat_same_row, r.ring_retry_h_ratio_sum / r.ring_gear_retries.max(1) as f64,
                 r.ring_retry_newton_iters, r.ring_retry_refactors, r.predicted_gear, r.ring_seeded,
-            );
+            )?;
             if preset == Preset::Mx {
                 let [le1, to4, to16, to64, gt64] = r.ring_arrivals;
-                eprintln!(
+                writeln!(io::stderr(),
                     "profile mx_crossings ring_arrival_le1={le1} ring_arrival_1_4={to4} ring_arrival_4_16={to16} ring_arrival_16_64={to64} ring_arrival_gt64={gt64} ring_soft_damps={}",
                     r.ring_soft_damps,
-                );
+                )?;
             }
         }
         if let Some(plot) = plot {
@@ -1740,7 +1760,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             let saved = cache.saved;
             let verified = if verify_cold { "true" } else { "null" };
-            eprintln!("incremental cache_hit={hit} prefix_time={start_time:e} checkpoints_saved={saved} verify_cold_0_ulp={verified}");
+            writeln!(io::stderr(), "incremental cache_hit={hit} prefix_time={start_time:e} checkpoints_saved={saved} verify_cold_0_ulp={verified}")?;
             write!(
                 diagnostics,
                 r#","cache_hit":{hit},"prefix_time":{start_time:e},"checkpoints_saved":{saved},"verify_cold_0_ulp":{verified}"#
@@ -1752,13 +1772,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 if json.is_some() {
                     write!(diagnostics, r#","phase_counters":{}"#, counts.json())?;
                 } else {
-                    eprintln!("phase_counters={}", counts.stderr_json());
+                    writeln!(io::stderr(), "phase_counters={}", counts.stderr_json())?;
                 }
             }
             if let Some(elapsed) = transient {
                 timings.solve = initialization.unwrap_or_default() + elapsed;
                 let record = timings.json();
-                eprintln!("startup_timings={record}");
+                writeln!(io::stderr(), "startup_timings={record}")?;
                 if json.is_some() {
                     write!(diagnostics, r#","startup_timings":{record}"#)?;
                 }
@@ -1766,7 +1786,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 // in_c_cutoff_hits on the timing read when available.
                 let stats = sim.circuit.newton_timing();
                 if preset != Preset::Cx {
-                    eprintln!("profile requested_v_bypass={:e}", preset.v_bypass());
+                    writeln!(
+                        io::stderr(),
+                        "profile requested_v_bypass={:e}",
+                        preset.v_bypass()
+                    )?;
                 }
                 let latency = sim.tral_stats();
                 let reduced = if sim.config.reduced_newton {
@@ -1774,7 +1798,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 } else {
                     ""
                 };
-                eprintln!(
+                writeln!(io::stderr(),
                     "profile solver condense={} step_ladder={} chord_depth={} tral_enabled={tral_enabled} tral_certify={} condensed_rows={} condense_fallbacks={} certify_evals={} defect_wakes={}{reduced}",
                     sim.config.condense,
                     if sim.config.step_ladder_policy == zams_solve::StepLadder::Sqrt2 {
@@ -1786,17 +1810,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     stats.condense_fallbacks,
                     latency.certify_evals,
                     latency.defect_wakes,
-                );
+                )?;
                 if stats.condense_reduce_time > Duration::ZERO
                     || stats.condense_expand_time > Duration::ZERO
                 {
-                    eprintln!(
+                    writeln!(
+                        io::stderr(),
                         "profile condense condense_reduce_s={:.9} condense_expand_s={:.9}",
                         stats.condense_reduce_time.as_secs_f64(),
                         stats.condense_expand_time.as_secs_f64(),
-                    );
+                    )?;
                 }
-                eprintln!(
+                writeln!(io::stderr(),
                     "profile accepted={} rejected={} newton_iterations={} osdi_residual_passes={} chord_solves={} sparse_factors={} sparse_refactors={}",
                     sim.stats.accepted - accepted,
                     sim.stats.rejected - rejected,
@@ -1805,7 +1830,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     stats.chord_solves - init.chords,
                     counts.lu_factorizations,
                     counts.lu_refactorizations,
-                );
+                )?;
                 // Match the rejected count above even when resuming a checkpoint.
                 let mut reasons = sim.stats.rejection_reasons;
                 reasons.newton -= initial_reasons.newton;
@@ -1813,21 +1838,22 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 reasons.bound_step -= initial_reasons.bound_step;
                 reasons.ringing -= initial_reasons.ringing;
                 reasons.other -= initial_reasons.other;
-                eprintln!("profile rejection_reasons {reasons}");
+                writeln!(io::stderr(), "profile rejection_reasons {reasons}")?;
                 let steps = sim.stats.accepted - accepted;
                 let dt_mean = (sim.time - start_time) / steps.max(1) as f64;
-                eprintln!(
+                writeln!(io::stderr(),
                     "profile dt_min={:.6e} dt_mean={dt_mean:.6e} dt_max={dt_max:.6e} max_step={:.6e} dt_hit_max_step={dt_hit_max_step} lte_peak={lte_peak:.6e} lte_rejected={} damping_steps={} reltol={:e} method={:?} errpreset={:?}",
                     dt_min.min(dt_max), sim.config.max_step, reasons.lte, sim.stats.damping_steps - init.damping, sim.config.rtol,
                     sim.config.method, sim.config.errpreset,
-                );
+                )?;
                 let digest = sim
                     .trajectory_digest()
                     .map_or_else(|| "unavailable".to_owned(), |hash| format!("{hash:016x}"));
-                eprintln!(
+                writeln!(
+                    io::stderr(),
                     "sim threads={workers} transient_s={:.9} trajectory_hash={digest}",
                     elapsed.as_secs_f64()
-                );
+                )?;
             }
         }
         let t_last = verify_endpoint(last_sample, stop)?;
@@ -1859,10 +1885,19 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         if let Some(initial) = four_initial {
             for r in four {
                 let s = sim.with_mx_defect_governor(|sim| r.finish(sim, &initial))?;
-                eprintln!(".four {} at {} Hz, THD = {:.10}%", s.label, s.hz, s.thd);
+                writeln!(
+                    io::stderr(),
+                    ".four {} at {} Hz, THD = {:.10}%",
+                    s.label,
+                    s.hz,
+                    s.thd
+                )?;
                 let mut harmonics = Vec::new();
                 for (k, hz, amplitude, phase) in s.harmonics() {
-                    eprintln!("  {k} {hz:e} Hz  {amplitude:e}  {phase:e} deg");
+                    writeln!(
+                        io::stderr(),
+                        "  {k} {hz:e} Hz  {amplitude:e}  {phase:e} deg"
+                    )?;
                     if json.is_some() {
                         harmonics.push(format!(r#"{{"harmonic":{k},"frequency_hz":{hz},"amplitude":{amplitude},"phase_deg":{phase}}}"#));
                     }
@@ -1912,7 +1947,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             ));
         }
         if verbose {
-            eprintln!("sim tstop={stop:e} t_last={t_last:e} tral_enabled={tral_enabled} latent_hits={latent_hits} active_evals={active_evals}");
+            writeln!(io::stderr(), "sim tstop={stop:e} t_last={t_last:e} tral_enabled={tral_enabled} latent_hits={latent_hits} active_evals={active_evals}")?;
         }
     }
     if let Some(csv) = csv {
@@ -2088,7 +2123,7 @@ pub(super) fn start_transient(
             let name = names.get(index).copied().unwrap_or("unnamed");
             let warning = format!("warning: OSDI {name} (instance {index}) {message}");
             if osdi_warnings.insert(warning.clone()) {
-                eprintln!("{warning}");
+                writeln!(io::stderr(), "{warning}")?;
             }
         }
     }
@@ -2229,11 +2264,12 @@ fn timed<T>(
         accounted += elapsed;
         write!(fields, " {stage:?}_s={:.9}", elapsed.as_secs_f64()).unwrap();
     }
-    eprintln!(
+    writeln!(
+        io::stderr(),
         "profile phase={phase} wall_s={:.9}{fields} closure_error_s={:.9}",
         wall.as_secs_f64(),
         wall.abs_diff(accounted).as_secs_f64()
-    );
+    )?;
     // These sub-timers partition Other and are already included in the sum.
     let [inverse, snapshot, flow, copy, sample, hash, misc] = [
         Other::InverseNorm1,
@@ -2245,9 +2281,9 @@ fn timed<T>(
         Other::IntegrateMisc,
     ]
     .map(|other| timings.other_elapsed(other).as_secs_f64());
-    eprintln!(
+    writeln!(io::stderr(),
         "profile stage=Other inverse_norm_1_s={inverse:.9} snapshot_restore_s={snapshot:.9} physical_flow_s={flow:.9} endpoint_copy_s={copy:.9} endpoint_sample_s={sample:.9} trajectory_hash_s={hash:.9} integrate_misc_s={misc:.9}"
-    );
+    )?;
     let [setup, history, newton, crossings, ringing, events, commit, unscoped] = [
         Integrate::TrialSetup,
         Integrate::StageHistory,
@@ -2259,9 +2295,9 @@ fn timed<T>(
         Integrate::Unscoped,
     ]
     .map(|part| timings.integrate_elapsed(part).as_secs_f64());
-    eprintln!(
+    writeln!(io::stderr(),
         "profile stage=IntegrateMisc trial_setup_s={setup:.9} stage_history_s={history:.9} newton_s={newton:.9} charge_crossings_s={crossings:.9} ringing_s={ringing:.9} events_s={events:.9} commit_s={commit:.9} unscoped_s={unscoped:.9}"
-    );
+    )?;
     Ok((result, Some(wall)))
 }
 

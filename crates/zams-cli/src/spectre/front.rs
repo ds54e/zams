@@ -949,6 +949,15 @@ impl Declarations {
                             Master::Builtin
                         }
                         "diode" | "d" | "sw" | "resistor" | "capacitor" => Master::Builtin,
+                        "nmos" | "pmos"
+                            if !line.spice
+                                && Params::read(&words[3..])?
+                                    .0
+                                    .get("level")
+                                    .is_some_and(|l| matches!(number(l), Ok(72. | 73.))) =>
+                        {
+                            Master::Osdi
+                        }
                         "nmos" | "pmos" | "mos1" if !line.spice => Master::Mos1,
                         _ => Master::Osdi,
                     };
@@ -1373,6 +1382,32 @@ impl Declarations {
                         _ => return Err(format!("invalid MOS polarity {polarity}").into()),
                     };
                     return spice(format!(".model {name} {model} {}", p.render(true)?));
+                }
+                if matches!(*ty, "bsimcmg" | "bsimcmg_va" | "nmos" | "pmos") {
+                    let kind = match p.0.remove("type").as_deref() {
+                        Some("n" | "nmos" | "1" | "+1") => "nmos",
+                        Some("p" | "pmos" | "-1") => "pmos",
+                        None if *ty == "pmos" => "pmos",
+                        None => "nmos",
+                        Some(value) => return Err(format!("invalid MOS polarity {value}").into()),
+                    };
+                    let level =
+                        p.0.remove("level")
+                            .map(|value| number(&value))
+                            .transpose()?
+                            .unwrap_or(72.);
+                    let descriptor = match level {
+                        72. => "bsimcmg_va",
+                        73. if !ty.starts_with("bsimcmg") => "hisimhv_va",
+                        _ => return Err(format!("unsupported {ty} level {level}").into()),
+                    };
+                    self.osdi
+                        .get_or_insert_with(|| (descriptor.into(), line.origin.clone()));
+                    let polarity = if kind == "pmos" { -1 } else { 1 };
+                    return spice(format!(
+                        ".model {name} {descriptor} type={polarity} {}",
+                        p.ordered_assignments(rest)?
+                    ));
                 }
                 let descriptor = match *ty {
                     "osdi" => p

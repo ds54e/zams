@@ -50,7 +50,7 @@ impl AcScale {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AcSweep {
     pub scale: AcScale,
     /// Total samples for LIN, or intervals per decade/octave for DEC/OCT.

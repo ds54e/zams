@@ -54,3 +54,5 @@ module Unpacked (
 ) {
     assign word = data[0];
 }
+
+module Wide (data: input logic<129>, word: output logic<129>,) { assign word = data; }

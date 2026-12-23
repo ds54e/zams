@@ -10,6 +10,7 @@ mod paths;
 pub mod pdk_install;
 pub mod phase_counters;
 pub mod publish;
+pub mod rnm_check;
 pub mod vams;
 pub mod xwf2;
 

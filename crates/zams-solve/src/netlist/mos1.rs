@@ -45,6 +45,8 @@ impl ModelCard {
                     };
                 }
                 "kp" => m.kp = v,
+                // Applied after any oxide-derived threshold, with instance shifts.
+                "delvto" | "delvt0" => (),
                 "kf" => m.kf = v,
                 "af" if spice && v < 0. => return Err(error("invalid MOS1 af")),
                 "af" => m.af = v,
@@ -115,6 +117,7 @@ impl ModelCard {
             args,
             &[
                 "w", "l", "ad", "as", "pd", "ps", "m", "$mfactor", "temp", "dtemp", "nrd", "nrs",
+                "delvto", "delvt0",
             ],
         )?;
         let temp = super::instance_temperature(&params, builder.temp_c.unwrap_or(27.))?;
@@ -176,6 +179,10 @@ impl ModelCard {
                 m.kp = mobility * 1e-4 * m.cox;
             }
         }
+        for key in ["delvto", "delvt0"] {
+            let delta = self.get(key, 0.) + params.get(key).copied().unwrap_or(0.);
+            m.vth += if kind == MosType::Pmos { -delta } else { delta };
+        }
         m.validate_parameters()?;
         m.ad = params.get("ad").copied().unwrap_or(0.) * scale * scale;
         m.asrc = params.get("as").copied().unwrap_or(0.) * scale * scale;
@@ -192,6 +199,8 @@ impl ModelCard {
             return Err(error("invalid MOS1 parameters"));
         }
         let mut gate = None;
+        let mut series_count = 0;
+        let mut junctions = 0;
         if spice {
             for (i, key, squares) in [(0, "rd", "nrd"), (2, "rs", "nrs")] {
                 let count = params.get(squares).copied().unwrap_or(1.);
@@ -203,6 +212,7 @@ impl ModelCard {
                     let internal = builder.private_node();
                     builder.series_resistor(m.terminals[i], internal, resistance, temp + 273.15);
                     m.terminals[i] = internal;
+                    series_count += 1;
                 }
             }
             let [d, _, s, _] = m.terminals;
@@ -238,6 +248,7 @@ impl ModelCard {
                     } else {
                         [pin, b]
                     };
+                    junctions += 1;
                     builder.register_diode_charge(crate::device::DiodeCharge::mos_junction(
                         nodes,
                         copies,
@@ -252,7 +263,7 @@ impl ModelCard {
         } else if params.contains_key("pd") || params.contains_key("ps") {
             return Err(error("unsupported MOS1 perimeter parameter"));
         }
-        builder.named_mos1_at(name, m, temp, gate);
+        builder.named_mos1_at(name, m, temp, gate, series_count, junctions);
         Ok(())
     }
 }

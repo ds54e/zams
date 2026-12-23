@@ -1,4 +1,5 @@
 //! Prepare a digital design once and start a fresh simulation for each execution.
+use std::io::Write as _;
 #[cfg(unix)]
 pub(crate) mod vpi;
 #[cfg(any(unix, test))]
@@ -122,7 +123,6 @@ pub(super) const SV_FLAGS: &[&str] = &[
     "--digital-backend",
     "--digital-engine",
     "--digital-bin",
-    "--digital-protocol",
     "--runner-a2d",
     "--runner-d2a",
     "--sv-backend",
@@ -259,96 +259,56 @@ fn parse_xezim_version(banner: &str) -> Option<(u32, u32, u32)> {
     parts.next().is_none().then_some(version)
 }
 
-fn report_selection(flags: &BTreeMap<String, String>, selection: std::fmt::Arguments<'_>) {
+fn report_selection(flags: &BTreeMap<String, String>, selection: &str) -> std::io::Result<()> {
     // Keep checkpoint diagnostics identical across peers. A profiled run
     // records the selection with the other key=value fields on stdout.
     if flags.contains_key("--profile") {
-        println!("auto_backend={selection}");
+        writeln!(std::io::stdout(), "auto_backend={selection}")?;
     } else {
-        eprintln!("zams: auto-selected {selection}");
+        let _ = writeln!(std::io::stderr(), "zams: auto-selected {selection}");
     }
+    Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RunnerProtocol {
-    V2,
-    V1,
-}
-
-impl RunnerProtocol {
-    pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
-        let version = match bytes.trim_ascii() {
-            b"ZAMS_COSIM_RUNNER_V2" => Some(Self::V2),
-            b"ZAMS_COSIM_RUNNER_V1" => Some(Self::V1),
-            _ => None,
-        };
-        version.ok_or_else(|| {
-            format!(
-                "runner protocol mismatch: expected protocol_version 1 or 2, got {:?}",
-                String::from_utf8_lossy(bytes.trim_ascii())
-            )
-            .into()
-        })
-    }
-}
-
-pub(super) fn runner_probe(program: &Path, probe: &str) -> Result<Option<RunnerProtocol>> {
+pub(super) fn runner_probe(program: &Path) -> Result<()> {
     let out = Command::new(program)
-        .arg(probe)
+        .arg("--protocol")
         .output()
         .map_err(|e| start_error(program, e))?;
-    // Legacy wrappers may have no probe. A nonempty reply is always an
-    // advertisement, even if the child also returned a failing exit status.
-    if out.stdout.trim_ascii().is_empty() {
-        return Ok(None);
-    }
-    let version = RunnerProtocol::parse(&out.stdout)
-        .map_err(|e| format!("{} {probe}: {e}", program.display()))?;
-    if !out.status.success() {
+    if !out.status.success() || out.stdout != b"ZAMS_COSIM_RUNNER_V3\n" {
         return Err(format!(
-            "runner protocol mismatch: {} {probe} returned a protocol_version but exited with {}",
+            "runner protocol mismatch: {} --protocol expected ZAMS_COSIM_RUNNER_V3, got {:?} ({})",
             program.display(),
+            String::from_utf8_lossy(&out.stdout),
             out.status
         )
         .into());
     }
-    Ok(Some(version))
+    Ok(())
 }
-
 pub(super) fn auto_controller(
     flags: &BTreeMap<String, String>,
     backend: &str,
     name: &str,
-) -> Result<(PathBuf, Option<RunnerProtocol>)> {
-    let program = sibling(name).or_else(|| on_path(name)).ok_or_else(|| {
-        format!("COSIM-BACKEND-MISSING: install zams-{name} beside zams from the {} companion archive or put {name} on PATH", std::env::consts::OS)
-    })?;
-    // Explicit negotiation checks --protocol-v2 first during preparation.
-    if flags.get("--digital-protocol").is_some_and(|v| v != "v1") {
-        report_selection(flags, format_args!("{backend}"));
-        return Ok((program, None));
-    }
-    let default = runner_probe(&program, "--protocol")?;
-    let version = match default {
-        Some(RunnerProtocol::V2) => "protocol v2",
-        Some(RunnerProtocol::V1) => "protocol v1",
-        None => "unknown version",
-    };
-    report_selection(flags, format_args!("{backend} ({version})"));
-    Ok((program, Some(default.unwrap_or(RunnerProtocol::V1))))
+) -> Result<PathBuf> {
+    let program=sibling(name).or_else(||on_path(name)).ok_or_else(||format!("COSIM-BACKEND-MISSING: install zams-{name} beside zams from the {} companion archive or put {name} on PATH",std::env::consts::OS))?;
+    report_selection(flags, &format!("{backend} (protocol v3)"))?;
+    Ok(program)
 }
 
-fn discover_xezim(flags: &BTreeMap<String, String>) -> Option<DigitalBackend> {
+fn discover_xezim() -> Option<(DigitalBackend, String)> {
     for bin in sibling("xezim").into_iter().chain(on_path("xezim")) {
         if let Some((major, minor, patch)) = xezim_version(&bin).filter(|v| *v >= (0, 11, 8)) {
-            report_selection(flags, format_args!("xezim {major}.{minor}.{patch}"));
-            return Some(DigitalBackend::Xezim(bin));
+            return Some((
+                DigitalBackend::Xezim(bin),
+                format!("xezim {major}.{minor}.{patch}"),
+            ));
         }
     }
     None
 }
 
-fn discover_icarus(flags: &BTreeMap<String, String>) -> Option<DigitalBackend> {
+fn discover_icarus() -> Option<(DigitalBackend, String)> {
     let compiler = sibling("iverilog").or_else(|| on_path("iverilog"))?;
     vvp_sibling(&compiler).or_else(|| on_path("vvp"))?;
     let banner = Command::new(&compiler)
@@ -365,8 +325,10 @@ fn discover_icarus(flags: &BTreeMap<String, String>) -> Option<DigitalBackend> {
         .and_then(|line| line.strip_prefix("Icarus Verilog version "))
         .and_then(|v| v.split_whitespace().next())
         .unwrap_or("(unknown version)");
-    report_selection(flags, format_args!("icarus {version}"));
-    Some(DigitalBackend::Icarus(compiler))
+    Some((
+        DigitalBackend::Icarus(compiler),
+        format!("icarus {version}"),
+    ))
 }
 
 // A CLI invocation has one design. Clock, port inference, sweeps and compilation
@@ -384,12 +346,9 @@ pub(super) fn auto_sv(
         std::sync::OnceLock::new();
     let selected = SELECTED.get_or_init(|| {
         let portable = needs_portable().map_err(|e| e.to_string())?;
-        if !portable {
-            if let Some(bin) = discover_xezim(flags) {
-                return Ok(bin);
-            }
-        }
-        if let Some(bin) = discover_icarus(flags) {
+        let xezim = if portable { None } else { discover_xezim() };
+        if let Some((bin, selection)) = xezim.or_else(discover_icarus) {
+            report_selection(flags, &selection).map_err(|e| e.to_string())?;
             return Ok(bin);
         }
         let install = match std::env::consts::OS {
@@ -737,14 +696,13 @@ impl PeerOutput<'_> {
             .strip_suffix('\n')
             .filter(|s| s.bytes().all(|b| matches!(b, b' '..=b'~')))
             .ok_or("expected a printable ASCII controller frame ending in LF")?;
-        if line == "ZAMS_COSIM_UDN_V1" {
+        if line == "ZAMS_COSIM_UDN_V3" {
             // Only the negotiated typed adapter can signal Norton readiness.
-            // A V1 controller will reject this as an invalid tick.
             return Ok(line);
         }
         Ok(line
             .strip_prefix("ZAMS_COSIM ")
-            .ok_or("invalid controller frame header: protocol mismatch (expected V1)")?)
+            .ok_or("invalid controller frame header: protocol mismatch (expected V3 adapter)")?)
     }
 }
 

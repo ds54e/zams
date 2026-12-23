@@ -254,23 +254,28 @@ fn replace(card: &str, param: &str, value: f64, model: bool) -> Result<String> {
     Ok(format!("{prefix} {}", fields.join(" ")))
 }
 
+pub(crate) fn alter_args(args: &str) -> Result<(&str, &str, &str)> {
+    let (lhs, rhs) = args.split_once('=').unwrap_or_else(|| cards::split(args));
+    let (target, param) = cards::split(lhs.trim());
+    let (target, param) = target
+        .trim_start_matches('@')
+        .trim_end_matches(']')
+        .split_once('[')
+        .unwrap_or((target, param));
+    if target.is_empty()
+        || target.starts_with('.')
+        || !param
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err("invalid alter target".into());
+    }
+    Ok((target, param, rhs))
+}
+
 impl State {
     pub fn alter(&mut self, cmd: &str, args: &str) -> Result<()> {
-        let (lhs, rhs) = args.split_once('=').unwrap_or_else(|| cards::split(args));
-        let (target, param) = cards::split(lhs.trim());
-        let (target, param) = target
-            .trim_start_matches('@')
-            .trim_end_matches(']')
-            .split_once('[')
-            .unwrap_or((target, param));
-        if target.is_empty()
-            || target.starts_with('.')
-            || !param
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        {
-            return Err("invalid alter target".into());
-        }
+        let (target, param, rhs) = alter_args(args)?;
         let value = self.scalar(rhs)?;
         let name = target.to_ascii_lowercase();
         if cmd == "alterparam" {

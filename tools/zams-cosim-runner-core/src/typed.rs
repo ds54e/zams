@@ -1,7 +1,7 @@
-//! Host-scheduled V2 bindings and simultaneous input delivery.
+//! Host-scheduled V3 bindings and simultaneous input delivery.
 use crate::{
-    BridgeV2, DigitalBackend, Direction, Edges, FrameV2, Levels, LogicVector, NortonNet, Port,
-    PortValue, ProtocolCapabilities, Result,
+    BridgeV3, DigitalBackend, Direction, Edges, FrameV3, Levels, LogicVector, NortonNet, Port,
+    PortValue, Result,
 };
 use std::io;
 
@@ -36,18 +36,12 @@ impl<B: TypedBackend + ?Sized> TypedBackend for Box<B> {
     }
 }
 
-const OFFER: ProtocolCapabilities = ProtocolCapabilities {
-    four_state: true,
-    real_ports: true,
-    norton_net: true,
-    checkpoint: false,
-};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Binding {
     Logic(usize),
     Real(usize),
     Norton { g: usize, i: usize },
+    Ee([usize; 5], u64),
 }
 
 fn bindings(
@@ -96,6 +90,20 @@ fn bindings(
             .ok_or("expected PORT:WIDTH, PORT:real or G,I:norton_net")?;
         result.push(match kind {
             "real" => Binding::Real(lookup(name, 64)?),
+            k if k.starts_with("ee=") && direction == Direction::Output => {
+                let cap = u64::from_str_radix(&k[3..], 16)?;
+                if k.len() != 19 || !f64::from_bits(cap).is_finite() || f64::from_bits(cap) < 0. {
+                    return Err("COSIM-EE-CAP".into());
+                }
+                let pins = name
+                    .split(',')
+                    .map(|n| lookup(n, 64))
+                    .collect::<Result<Vec<_>>>()?;
+                Binding::Ee(
+                    pins.try_into().map_err(|_| "expected five EEnet outputs")?,
+                    cap,
+                )
+            }
             "norton_net" => {
                 let (g, i) = name.split_once(',').ok_or("expected G,I:norton_net")?;
                 Binding::Norton {
@@ -133,7 +141,7 @@ fn sense(
     levels: &mut [LogicVector],
 ) -> Result<()> {
     if values.len() != inputs.len() {
-        return Err(format!("expected {} V2 inputs, got {}", inputs.len(), values.len()).into());
+        return Err(format!("expected {} V3 inputs, got {}", inputs.len(), values.len()).into());
     }
     for (binding, value) in inputs.iter().zip(values) {
         match (*binding, value) {
@@ -150,10 +158,13 @@ fn sense(
             }
             (Binding::Real(pin), PortValue::Real(x)) => levels[pin] = binary64(x),
             (Binding::Norton { g, i }, PortValue::Norton(net)) => {
+                if net.up != 0. || net.down != 0. || net.cap != 0. {
+                    return Err("unexpected rail or COSIM-EE-CAP on plain Norton input".into());
+                }
                 levels[g] = binary64(net.g_eq);
                 levels[i] = binary64(net.i_eq);
             }
-            _ => return Err(format!("unexpected V2 value type for {binding:?}").into()),
+            _ => return Err(format!("unexpected V3 value type for {binding:?}").into()),
         }
     }
     Ok(())
@@ -171,7 +182,23 @@ fn drive(backend: &impl TypedBackend, binding: &Binding) -> Result<PortValue> {
     Ok(match *binding {
         Binding::Logic(pin) => PortValue::Logic(backend.output_typed(pin)?),
         Binding::Real(pin) => PortValue::Real(real(pin)?),
+        Binding::Ee([up, down, g, i, c], cap) => {
+            let c = real(c)?;
+            if c.to_bits() != cap {
+                return Err("COSIM-EE-CAP: capacitance changed".into());
+            }
+            PortValue::Norton(NortonNet {
+                up: real(up)?,
+                down: real(down)?,
+                g_eq: real(g)?,
+                i_eq: real(i)?,
+                cap: c,
+            })
+        }
         Binding::Norton { g, i } => PortValue::Norton(NortonNet {
+            up: 0.,
+            down: 0.,
+            cap: 0.,
             g_eq: real(g)?,
             i_eq: real(i)?,
         }),
@@ -199,12 +226,14 @@ fn initial_history(ports: &[Port], inputs: &[Binding]) -> Result<Vec<LogicVector
 
 pub(crate) fn run(
     backend: impl TypedBackend,
+    quantum: u64,
     inputs: Option<&[String]>,
     outputs: Option<&[String]>,
     split: bool,
 ) -> Result<()> {
     run_stream(
         backend,
+        quantum,
         inputs,
         outputs,
         split,
@@ -215,6 +244,7 @@ pub(crate) fn run(
 
 pub(crate) fn run_stream(
     mut backend: impl TypedBackend,
+    quantum: u64,
     inputs: Option<&[String]>,
     outputs: Option<&[String]>,
     split: bool,
@@ -225,22 +255,35 @@ pub(crate) fn run_stream(
     let real = (0..ports.len())
         .map(|pin| backend.is_real(pin))
         .collect::<Vec<_>>();
-    let inputs = bindings(&ports, &real, Direction::Input, inputs)?;
-    let outputs = bindings(&ports, &real, Direction::Output, outputs)?;
-    let mut bridge = BridgeV2::accept(reader, writer, OFFER)?;
-    let caps = bridge.capabilities();
-    for binding in inputs.iter().chain(&outputs) {
-        match binding {
-            Binding::Real(_) if !caps.real_ports => {
-                return Err("real_ports was not negotiated".into())
-            }
-            Binding::Norton { .. } if !caps.norton_net => {
-                return Err("norton_net was not negotiated".into())
-            }
-            _ => {}
-        }
-    }
-
+    let specs = |direction, specs: Option<&[String]>| match specs {
+        Some(s) => s.to_vec(),
+        None => ports
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.direction == direction)
+            .map(|(i, p)| {
+                format!(
+                    "{}:{}",
+                    p.name,
+                    if real[i] {
+                        "real".into()
+                    } else {
+                        p.width.to_string()
+                    }
+                )
+            })
+            .collect(),
+    };
+    let bound_inputs = bindings(&ports, &real, Direction::Input, inputs)?;
+    let bound_outputs = bindings(&ports, &real, Direction::Output, outputs)?;
+    let offer = crate::layout::offer(
+        quantum,
+        split,
+        &specs(Direction::Input, inputs),
+        &specs(Direction::Output, outputs),
+    );
+    let (inputs, outputs) = (bound_inputs, bound_outputs);
+    let mut bridge = BridgeV3::accept(reader, writer, &offer)?;
     // A split Drive appends two copies of the logic bindings, in port
     // order. RNM outputs are sampled only after the commit.
     let captures: Vec<_> = outputs
@@ -254,11 +297,11 @@ pub(crate) fn run_stream(
     backend.settle_typed(&previous, None)?;
     let mut last = None;
     while let Some(frame) = bridge.receive()? {
-        let FrameV2::Sense { tick, values } = frame else {
-            return Err("expected V2 Sense".into());
+        let FrameV3::Sense { tick, values } = frame else {
+            return Err("expected V3 Sense".into());
         };
         if last.is_some_and(|t| tick <= t) {
-            return Err(format!("non-advancing V2 tick {tick}").into());
+            return Err(format!("non-advancing V3 tick {tick}").into());
         }
         sense(&ports, &inputs, values, &mut current)?;
         let mut samples = Vec::with_capacity(2 * captures.len());
@@ -287,7 +330,7 @@ pub(crate) fn run_stream(
             .map(|binding| drive(&backend, binding))
             .collect::<Result<_>>()?;
         values.append(&mut samples);
-        bridge.send(&FrameV2::Drive { tick, values })?;
+        bridge.send(&FrameV3::Drive { tick, values })?;
         last = Some(tick);
         std::mem::swap(&mut previous, &mut current);
         std::mem::swap(&mut old, &mut new);

@@ -204,7 +204,7 @@ impl Stream {
 
 // q(z)/p(z) = 0.1 + sum_k 0.9/K * exp(mu_k.z - |mu_k|^2/2).
 // Log-sum-exp keeps well-separated modes from overflowing the density ratio.
-fn likelihood(z: &[f64], shifts: &[Vec<f64>]) -> f64 {
+pub(crate) fn likelihood(z: &[f64], shifts: &[Vec<f64>]) -> f64 {
     // An unshifted prefix has exactly unit weight, including when several
     // proposal components differ only after the terminal strobe.
     if shifts.iter().all(|s| s[..z.len()].iter().all(|&m| m == 0.)) {

@@ -6,6 +6,7 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 use zams_solve::{AcScale, AcSweep, CircuitBuilder, SourceLine};
 
+#[derive(PartialEq)]
 pub struct Port {
     pub name: String,
     pub origin: Option<SourceLine>,
@@ -23,6 +24,7 @@ pub fn flicker_switch(s: &str) -> Result<bool> {
     }
 }
 
+#[derive(PartialEq)]
 pub struct HbReadout {
     pub flicker: Option<bool>,
     pub sweep: AcSweep,
@@ -34,6 +36,7 @@ pub struct HbReadout {
     pub reference2: Option<i32>,
 }
 
+#[derive(PartialEq)]
 pub struct EnvelopeCard {
     pub grid: (f64, usize),
     pub stop: f64,
@@ -52,7 +55,7 @@ pub fn carrier_grid(fund: f64, harmonics: f64) -> Result<(f64, usize)> {
     Ok((fund, k))
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct Deck {
     // Absolute temperatures keyed by flattened resistor name, including extra stamps.
     pub resistor_kelvin: BTreeMap<String, f64>,

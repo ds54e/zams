@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::{dc_circuit, Circuit, LoadedDeck, Result, SourceSweep, Table, NESTED_COLUMNS};
-use crate::deck::{osdi_instance, ModelCache, Probe};
+use crate::deck::{osdi_instance, Probe};
 use crate::wave::raw::{self, Observable, RawAnalysis, RawPlot, Sample};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -76,15 +76,7 @@ pub(crate) fn inspect(flags: &super::Flags) -> Result<()> {
         }
     }
     let writer = crate::result_output()?;
-    let libraries = crate::front::ModelRouter::libraries(&paths, &ModelCache::default(), |_, _| {})
-        .map_err(|err| {
-            if !table.json {
-                if let Some(load) = err.downcast_ref::<crate::native::LoadError>() {
-                    return load.message.clone().into();
-                }
-            }
-            err
-        })?;
+    let libraries = crate::front::ModelRouter::libraries(&paths, table.json)?;
     table.columns(
         ["library"]
             .into_iter()

@@ -58,26 +58,45 @@ impl<'a> LinearLu<'a> {
         let mut residual = vec![0.; b.len()];
         let norm = |v: &[f64]| v.iter().fold(0_f64, |m, x| m.max(x.abs()));
         let target = 1e-12 * norm(b);
-        for attempt in 0..=2 {
-            residual.fill(0.);
-            for (row, &v) in self.matrix.rows().zip(&x) {
-                for &(j, a) in row {
-                    residual[j] += a * v;
+        // Long rail columns can lose more than the tolerance just summing Aᵀx.
+        // Keep ordinary solutions unchanged. On failure, recheck and refine
+        // with the forward solver's compensated products at the same tolerance.
+        for (compensated, corrections) in [(false, 2), (true, 1)] {
+            let mut tail = if compensated { vec![0.; n] } else { Vec::new() };
+            for attempt in 0..=corrections {
+                if compensated {
+                    tail.fill(0.);
+                    residual.copy_from_slice(b);
+                    for (row, &v) in self.matrix.rows().zip(&x) {
+                        for &(j, a) in row {
+                            super::subtract_product(&mut residual[j], &mut tail[j], a, v);
+                        }
+                    }
+                    for (r, low) in residual.iter_mut().zip(&tail) {
+                        *r += low;
+                    }
+                } else {
+                    residual.fill(0.);
+                    for (row, &v) in self.matrix.rows().zip(&x) {
+                        for &(j, a) in row {
+                            residual[j] += a * v;
+                        }
+                    }
+                    for (r, &v) in residual.iter_mut().zip(b) {
+                        *r = v - *r;
+                    }
                 }
-            }
-            for (r, &v) in residual.iter_mut().zip(b) {
-                *r = v - *r;
-            }
-            if !all_finite(&residual) || !all_finite(&x) {
-                return Err(error("nonfinite transpose solution"));
-            }
-            if norm(&residual) <= target {
-                return Ok(x);
-            }
-            if attempt < 2 {
-                let correction = self.lu.apply_transpose(self.matrix, &residual)?;
-                for (v, d) in x.iter_mut().zip(correction) {
-                    *v += d;
+                if !all_finite(&residual) || !all_finite(&x) {
+                    return Err(error("nonfinite transpose solution"));
+                }
+                if norm(&residual) <= target {
+                    return Ok(x);
+                }
+                if attempt < corrections {
+                    let correction = self.lu.apply_transpose(self.matrix, &residual)?;
+                    for (v, d) in x.iter_mut().zip(correction) {
+                        *v += d;
+                    }
                 }
             }
         }

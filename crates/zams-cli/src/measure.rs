@@ -7,7 +7,7 @@ use crate::probe_core::{
 use crate::{deck::Probe, expr::Expr, Result};
 use zams_solve::{Circuit, DenseStep, Node, Quadratic, GROUND};
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Measure {
     pub(crate) origin: Option<zams_solve::SourceLine>,
     pub name: String,
@@ -27,7 +27,7 @@ impl Measure {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Kind {
     Param(Expr, Vec<String>),
     Find(Signal, f64),
@@ -42,7 +42,7 @@ enum Kind {
 
 // The two streaming channels hold the left probe and the other probe
 // referenced by a transient WHEN expression. Evaluate before interpolation.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct WhenRhs {
     signal: Option<Signal>,
     expr: Expr,
@@ -140,7 +140,7 @@ impl std::fmt::Display for MeasurementError {
 
 impl std::error::Error for MeasurementError {}
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Supply {
     aperture_rail: bool,
     voltage: Option<Signal>, // None integrates delivered charge.
@@ -181,7 +181,7 @@ impl Supply {
             / 18.
     }
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Trigger {
     At(f64),
     Crossing(Edge),
@@ -225,7 +225,7 @@ impl Trigger {
         }
     }
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Edge {
     probe: Signal,
     level: f64,
@@ -666,6 +666,24 @@ impl Measure {
     }
 
     pub(crate) fn rail(name: &str, node: &str, reference: &str, branch: &str) -> [Self; 3] {
+        Self::rail_window(
+            name,
+            node,
+            reference,
+            branch,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        )
+    }
+
+    pub(crate) fn rail_window(
+        name: &str,
+        node: &str,
+        reference: &str,
+        branch: &str,
+        from: f64,
+        to: f64,
+    ) -> [Self; 3] {
         [
             ("charge_c", false, false),
             ("energy_j", true, false),
@@ -690,8 +708,8 @@ impl Measure {
                     component: Component::Real,
                 },
                 average,
-                from: f64::NEG_INFINITY,
-                to: f64::INFINITY,
+                from,
+                to,
             }),
         })
     }

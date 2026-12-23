@@ -92,7 +92,7 @@ fn probit(p: f64, centered: f64) -> f64 {
     x - e / (1. + 0.5 * x * e)
 }
 
-pub(super) fn truncated(u: f64, limit: f64) -> f64 {
+pub(crate) fn truncated(u: f64, limit: f64) -> f64 {
     let magnitude = (2. * u - 1.).abs();
     let (p, centered) = if limit < 2. {
         let centered = -magnitude * centered_cdf(limit);

@@ -15,6 +15,7 @@ pub(super) struct Bin {
     name: String,
     bounds: BinBounds,
     bsim4: bool,
+    cmg: bool,
     scaled: bool,
 }
 
@@ -23,6 +24,7 @@ impl Bin {
         Self {
             name: binding.name.clone(),
             bounds,
+            cmg: card.model_type.eq_ignore_ascii_case("bsimcmg_va"),
             bsim4: Bsim::from_card(&card.model_type, &card.numeric) == Some(Bsim::Bsim4),
             scaled: binding.scaled,
         }
@@ -91,7 +93,14 @@ impl BinFamily {
             super::super::number(value)
         };
         // All visible members share one input unit, even in a mixed family.
-        let (mut l, mut w) = (dimension("l")?, dimension("w")?);
+        let (mut l, mut w) = (
+            dimension("l")?,
+            if value("w").is_none() && self.bins.values().all(|(_, bin)| bin.cmg) {
+                dimension("nfin")? * zams_osdi::mos::ASAP7_FIN_WIDTH
+            } else {
+                dimension("w")?
+            },
+        );
         let scaled = self.bins.values().any(|(_, bin)| bin.scaled);
         let scale = if scaled { scope.geometry_scale() } else { 1. };
         l *= scale;
@@ -301,6 +310,7 @@ mod tests {
                 Some(Bin {
                     name: name.into(),
                     bsim4: false,
+                    cmg: false,
                     scaled: false,
                     bounds: BinBounds::new(length.start, length.end, width.start, width.end)
                         .unwrap(),

@@ -1,6 +1,7 @@
 mod analysis;
 mod batch_plan;
 mod cards;
+mod characterize;
 mod check;
 mod check_bin;
 mod cli_support;
@@ -12,6 +13,7 @@ mod demo;
 mod devices;
 #[expect(dead_code, reason = "cosim uses only the harness-driven SV protocol")]
 mod digital;
+mod emir;
 mod expr;
 mod four;
 #[cfg_attr(
@@ -50,7 +52,7 @@ mod wave;
 mod why;
 
 use cli_support::*;
-use std::io;
+use std::io::{self, Write as _};
 use std::process::ExitCode;
 // The OP/DC RAW integration test includes main.rs and imports its parent scope.
 #[cfg(test)]
@@ -71,18 +73,41 @@ fn run() -> Result<ExitCode> {
             Some("pdk") if args.next().is_some_and(|sub| sub == "doctor") => {
                 // Path validation can fail before doctor gets to parse its flags.
                 if args.any(|arg| arg == "--format") && args.next().is_some_and(|v| v == "json") {
-                    pdk::doctor_error_json(
+                    if let Err(e) = pdk::doctor_error_json(
                         &message,
                         "Check arguments and absolute path overrides, then rerun zams pdk doctor.",
-                    );
+                    ) {
+                        return e.into();
+                    }
                 }
                 message.into()
             }
             _ => message.into(),
         }
     })?;
-    if let [cmd, path, digest] = args.as_slice() {
-        if cmd == "__pdk-probe" {
+    if let [cmd, path, digest, options @ ..] = args.as_slice() {
+        if cmd == "__osdi-probe" && (options.is_empty() || options == ["--text"]) {
+            let result = front::ModelRouter::load_libraries_with_diagnostics(
+                &[deck::LibraryRequest {
+                    path: path.into(),
+                    expected: Some(digest.clone()),
+                }],
+                &Default::default(),
+                |_, _| {},
+                options.is_empty(),
+            );
+            if let Err(error) = result {
+                writeln!(io::stderr(), "{error}")?;
+                return Ok(ExitCode::FAILURE);
+            }
+            writeln!(
+                io::stdout(),
+                "\n{}",
+                zams_cli::pdk_install::probe_receipt(digest)
+            )?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        if cmd == "__pdk-probe" && options.is_empty() {
             pdk::probe(std::path::Path::new(path), digest)?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -90,7 +115,7 @@ fn run() -> Result<ExitCode> {
     if matches!(args.as_slice(), [cmd, flag, topic]
         if cmd == "cosim" && help::is_help(flag) && topic == "map")
     {
-        println!("{}", cosim::help::MAP);
+        writeln!(io::stdout(), "{}", cosim::help::MAP)?;
         return Ok(ExitCode::SUCCESS);
     }
     if batch_plan::handles(&args) {
@@ -105,7 +130,7 @@ fn run() -> Result<ExitCode> {
     if let [cmd, sub, rest @ ..] = args.as_slice() {
         if cmd == "pdk" && sub == "install" {
             if rest.iter().any(|arg| help::is_help(arg)) {
-                println!("{}", help::INSTALL);
+                writeln!(io::stdout(), "{}", help::INSTALL)?;
                 return Ok(ExitCode::SUCCESS);
             }
             if rest.first().is_some_and(|s| s.starts_with('-')) {
@@ -116,12 +141,16 @@ fn run() -> Result<ExitCode> {
     }
     if let [cmd, mode, flag] = args.as_slice() {
         if cmd == "wave" && matches!(mode.as_str(), "fft" | "four") && help::is_help(flag) {
-            println!("Usage: zams wave {mode} --netlist FILE [OPTIONS]\n       zams wave {mode} FILE.zwf --probe LABEL [OPTIONS]");
+            writeln!(io::stdout(), "Usage: zams wave {mode} --netlist FILE [OPTIONS]\n       zams wave {mode} FILE.zwf --probe LABEL [OPTIONS]")?;
             analysis::run(mode, vec![flag.clone()])?;
             return Ok(ExitCode::SUCCESS);
         }
     }
-    dispatch(grouped(args))?;
+    let mut args = grouped(args);
+    if args.first().is_some_and(|s| s == "emir") {
+        return emir::run(args.split_off(1));
+    }
+    dispatch(args)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -167,18 +196,22 @@ fn dispatch(args: Vec<String>) -> Result<()> {
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("demo") => demo::run(args.as_slice()),
+        Some("char") => characterize::run(args.as_slice()),
         Some("mismatch") => {
             if args.as_slice() != ["--help"] {
                 return Err("expected mismatch dc|ac|tran|stb|hb (see mismatch --help)".into());
             }
-            println!("Usage: zams mismatch dc|ac|tran|stb|hb --netlist FILE [OPTIONS]");
+            writeln!(
+                io::stdout(),
+                "Usage: zams mismatch dc|ac|tran|stb|hb --netlist FILE [OPTIONS]"
+            )?;
             Ok(())
         }
         Some("pdk") if args.as_slice() == ["--help"] => {
-            println!(
+            writeln!(io::stdout(),
                 "Usage: zams pdk install|rollback|compile|check-bin|rc|doctor|inspect [OPTIONS]\n{}",
                 help::INSTALL
-            );
+            )?;
             Ok(())
         }
         // Private subprocess interface for the sibling zams-bench binary.
@@ -211,11 +244,11 @@ fn dispatch(args: Vec<String>) -> Result<()> {
         Some("pvt") => pvt::run(args.collect()),
         None => Err("missing subcommand (see --help)".into()),
         Some("--version" | "-V") => {
-            println!("zams {}", env!("CARGO_PKG_VERSION"));
+            writeln!(io::stdout(), "zams {}", env!("CARGO_PKG_VERSION"))?;
             Ok(())
         }
         Some("--help" | "-h") => {
-            println!("{}", help::usage());
+            writeln!(io::stdout(), "{}", help::usage())?;
             Ok(())
         }
         Some(cmd) => Err(help::unknown(cmd).into()),
@@ -263,11 +296,31 @@ fn usage_error(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> 
     Box::new(UsageError(error))
 }
 
+// Input failures happen before a command can build its normal report.
+fn input_error<T>(
+    command: &'static str,
+    error: Box<dyn std::error::Error>,
+    json: bool,
+) -> Result<T> {
+    if json {
+        let mut report = result_envelope::Report::new(command);
+        report.diagnostics.push(error.to_string());
+        writeln!(io::stdout(), "{}", report.json())?;
+    }
+    Err(usage_error(error))
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("zams: {e}");
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|err| err.kind() == io::ErrorKind::BrokenPipe)
+            {
+                return ExitCode::FAILURE;
+            }
+            // stderr may share the same closed pipe as stdout.
+            let _ = writeln!(io::stderr(), "zams: {e}");
             if e.is::<UsageError>() {
                 ExitCode::from(2)
             } else {

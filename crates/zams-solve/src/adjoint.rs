@@ -26,6 +26,7 @@ pub use cell::{
     Uncertified,
 };
 pub use crossing::{CrossingDirection, CrossingSpec, TimingSensitivity};
+pub(crate) use screening::normal_tail;
 pub use screening::{
     RareEventBoundary, RareEventGradient, RareEventScreen, YieldEstimate, YieldLimit,
 };
@@ -795,6 +796,7 @@ fn check_jump(circuit: &Circuit, since: f64) -> Result<()> {
 // The UIC charge projection can depend on the differentiated parameters.
 // Neither reverse pass differentiates that projection at startup.
 pub(crate) fn check_adjoint_start(sim: &Simulator) -> Result<()> {
+    sim.circuit.check_wire_adjoint()?;
     if sim.time == 0. && sim.config.uic {
         return Err(error("adjoint does not support UIC startup at t=0"));
     }

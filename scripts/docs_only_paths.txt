@@ -9,12 +9,15 @@ docs/benchmarks.md
 docs/cli.md
 docs/contract-v1.md
 docs/cosim.md
+docs/design-sensitivity.md
+docs/emir.md
 docs/integrations.md
 docs/limits.md
 docs/linux-release.md
 docs/netlists.md
 docs/pdk.md
 docs/provenance.md
+docs/reliability.md
 docs/roadmap.md
 docs/schemas.md
 docs/sensitivity.md

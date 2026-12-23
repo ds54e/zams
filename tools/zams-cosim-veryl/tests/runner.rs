@@ -2,8 +2,10 @@ use std::fmt::Write as _;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
-fn invoke_v1(args: &str, input: &str) -> Output {
-    invoke(&format!("--protocol-version 1 {args}"), input)
+#[path = "../../zams-cosim-runner-core/tests/support/deliveries.rs"]
+mod deliveries;
+fn invoke_fixture(args: &str, input: &str) -> Output {
+    deliveries::execute(args, input)
 }
 
 fn invoke(args: &str, input: &str) -> Output {
@@ -24,8 +26,10 @@ fn invoke(args: &str, input: &str) -> Output {
     runner.wait_with_output().unwrap()
 }
 
-fn run_v1(args: &str, input: &str) -> String {
-    run(&format!("--protocol-version 1 {args}"), input)
+fn run_fixture(args: &str, input: &str) -> String {
+    let out = invoke_fixture(args, input);
+    assert!(out.status.success(), "{args}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
 }
 
 fn run(args: &str, input: &str) -> String {
@@ -39,7 +43,7 @@ fn run(args: &str, input: &str) -> String {
 }
 
 fn reject(args: &str, input: &str, reason: &str) -> String {
-    let result = invoke_v1(args, input);
+    let result = invoke_fixture(args, input);
     let error = String::from_utf8(result.stderr).unwrap();
     assert!(
         !result.status.success() && error.contains(reason),
@@ -50,19 +54,10 @@ fn reject(args: &str, input: &str, reason: &str) -> String {
 
 #[test]
 fn protocol_and_interleaved_ports() {
-    for probe in [
-        "--protocol",
-        "--protocol-v2",
-        "--v2 --protocol",
-        "--protocol-version 2 --protocol",
-    ] {
-        assert_eq!(run(probe, ""), "ZAMS_COSIM_RUNNER_V2\n");
-    }
-    assert_eq!(
-        run("--protocol-version 1 --protocol", ""),
-        "ZAMS_COSIM_RUNNER_V1\n"
-    );
+    assert_eq!(run("--protocol", ""), "ZAMS_COSIM_RUNNER_V3\n");
     for args in [
+        "--v2 --protocol",
+        "--protocol-v2 --protocol",
         "--protocol-version 3 --protocol",
         "--protocol-version 1 --v2 --protocol",
     ] {
@@ -85,15 +80,14 @@ fn protocol_and_interleaved_ports() {
 
 #[test]
 fn unsupported_ports_are_rejected_before_emitting_a_declaration() {
-    for (top, reason) in [
-        ("TooWide", "1..=64 bits"),
-        ("Unpacked", "packed bit-vector"),
-    ] {
-        assert_eq!(
-            reject(&format!("--emit-ports -s {top} words.veryl"), "", reason),
-            ""
-        );
-    }
+    assert_eq!(
+        reject(
+            "--emit-ports -s Unpacked words.veryl",
+            "",
+            "packed bit-vector"
+        ),
+        ""
+    );
 }
 
 #[test]
@@ -169,7 +163,7 @@ fn sar_trials_and_adc_report_all_three_bit_codes() {
             .unwrap();
         }
         assert_eq!(code, target);
-        assert_eq!(run_v1(args, &input), expected);
+        assert_eq!(run_fixture(args, &input), expected);
     }
 }
 
@@ -177,8 +171,8 @@ fn sar_trials_and_adc_report_all_three_bit_codes() {
 fn split_reports_before_immediate_and_committed_levels() {
     let args = "-s Split --event --stop 1 --split --a2d clk:1 --a2d rst:1 --a2d d:1 --d2a q:1 --d2a direct:1 words.veryl";
     assert_eq!(
-        run_v1(args, "010\n1\n101\n1\n"),
-        "ZAMS_COSIM 0\nZAMS_COSIM 0 00 00 00\nZAMS_COSIM 1\nZAMS_COSIM 1 11 00 10\n"
+        run_fixture(args, "010\n1\n101\n1\n"),
+        "ZAMS_COSIM 0\nZAMS_COSIM 0 00 x0 00\nZAMS_COSIM 1\nZAMS_COSIM 1 11 00 10\n"
     );
 }
 
@@ -196,13 +190,13 @@ fn pll_divider_counts_edges_and_resets_with_clock_stopped() {
         .iter()
         .map(|v| format!("outputs feedback={v}\n"))
         .collect();
-    assert_eq!(run_v1(DIVIDER, &commands), expected);
+    assert_eq!(run_fixture(DIVIDER, &commands), expected);
 }
 
 #[test]
 fn falling_edge_samples_synchronous_reset_only_on_fall() {
     let commands = "step rst=1 clk=1\nstep clk=0 valid=1\nstep rst=0 clk=1 d=3\nstep clk=0\nstep rst=1\nstep clk=1\nstep clk=0\n";
-    assert_eq!(run_v1("-s Falling edges.veryl", commands),
+    assert_eq!(run_fixture("-s Falling edges.veryl", commands),
         "outputs q=0\noutputs q=9\noutputs q=9\noutputs q=3\noutputs q=3\noutputs q=3\noutputs q=9\n");
 }
 
@@ -210,7 +204,7 @@ fn falling_edge_samples_synchronous_reset_only_on_fall() {
 fn simultaneous_clocks_swap_old_values_and_reset_together() {
     let commands =
         "step rst=1\nstep rst=0 a=1 b=1\nstep a=0 b=0\nstep a=1\nstep a=0\nstep rst=1 a=1 b=1\n";
-    assert_eq!(run_v1("-s TwoClocks edges.veryl", commands),
+    assert_eq!(run_fixture("-s TwoClocks edges.veryl", commands),
         "outputs x=1 y=2\noutputs x=2 y=1\noutputs x=2 y=1\noutputs x=1 y=1\noutputs x=1 y=1\noutputs x=1 y=2\n");
 }
 
@@ -233,7 +227,7 @@ fn asymmetric_words_preserve_both_bit_orders() {
         )
         .unwrap();
     }
-    assert_eq!(run_v1(args, &input), expected);
+    assert_eq!(run_fixture(args, &input), expected);
 }
 
 #[test]
@@ -242,16 +236,15 @@ fn only_sampled_words_must_be_two_state() {
     let bits = "1".repeat(64);
     let input = format!("{bits}\n0\n");
     assert_eq!(
-        run_v1(&format!("{args} --d2a word:64"), &input),
+        run_fixture(&format!("{args} --d2a word:64"), &input),
         format!("ZAMS_COSIM 0\nZAMS_COSIM 0 {bits}\n")
     );
     for (name, symbol) in [("unknown", "X"), ("floating", "Z")] {
-        let output = reject(
-            &format!("{args} --d2a {name}:4"),
-            &input,
-            &format!("{symbol} on two-state output {name}"),
+        let output = run_fixture(&format!("{args} --d2a {name}:4"), &input);
+        assert!(
+            output.ends_with(&format!("1{}01\n", symbol.to_lowercase())),
+            "{output}"
         );
-        assert_eq!(output, "ZAMS_COSIM 0\n");
     }
     assert_eq!(
         reject(DIVIDER, "outputs\n", "X on two-state output feedback"),
@@ -263,7 +256,7 @@ fn only_sampled_words_must_be_two_state() {
 fn project_manifest_and_directory_apply_clock_and_reset_defaults() {
     for source in ["Veryl.toml", "."] {
         assert_eq!(
-            run_v1(
+            run_fixture(
                 &format!("-s ProjectDefaults {source}"),
                 "step rst=1\nstep rst=0 clk=1\nstep clk=0\n"
             ),
@@ -275,7 +268,7 @@ fn project_manifest_and_directory_apply_clock_and_reset_defaults() {
 #[test]
 fn checkpoint_replays_hidden_count_and_edge_history_across_processes() {
     let prefix = "step\nstep rst_n=1 osc=1\nsave_state\n";
-    let saved = run_v1(DIVIDER, prefix);
+    let saved = run_fixture(DIVIDER, prefix);
     let image = saved
         .lines()
         .last()
@@ -283,12 +276,12 @@ fn checkpoint_replays_hidden_count_and_edge_history_across_processes() {
         .strip_prefix("state ")
         .unwrap();
     let suffix = "step osc=1\nstep osc=0\nstep osc=1\nsave_state\n";
-    let cold = run_v1(DIVIDER, &format!("{prefix}{suffix}"));
+    let cold = run_fixture(DIVIDER, &format!("{prefix}{suffix}"));
     let tail = cold.strip_prefix(&saved).unwrap();
     assert!(tail.starts_with("outputs feedback=0\noutputs feedback=0\noutputs feedback=1\n"));
     let restore = format!("restore_state {image}\n{suffix}");
     assert_eq!(
-        run_v1(DIVIDER, &restore.repeat(2)),
+        run_fixture(DIVIDER, &restore.repeat(2)),
         format!("outputs feedback=0\n{tail}").repeat(2)
     );
     // Same top and ports, different source set and project configuration.
@@ -308,14 +301,14 @@ const JIT_SUPPORTED: bool = cfg!(all(
 fn event_stdout_matches_across_engines() {
     let args = "-s Bench --event --stop 4 --a2d clk:1 --a2d rst:1 --d2a count:16 bench.veryl";
     let input = "10\n1\n01\n2\n00\n3\n01\n4\n10\n4\n";
-    let interp = run_v1(&format!("--engine interp {args}"), input);
+    let interp = run_fixture(&format!("--engine interp {args}"), input);
     assert!(interp.contains("ZAMS_COSIM 3 0000000000000010\n"));
-    assert_eq!(run_v1(args, input), interp);
-    assert_eq!(run_v1(&format!("--engine auto {args}"), input), interp);
+    assert_eq!(run_fixture(args, input), interp);
+    assert_eq!(run_fixture(&format!("--engine auto {args}"), input), interp);
     if JIT_SUPPORTED {
-        assert_eq!(run_v1(&format!("--engine jit {args}"), input), interp);
+        assert_eq!(run_fixture(&format!("--engine jit {args}"), input), interp);
     } else {
-        let output = invoke_v1(&format!("--engine jit {args}"), "");
+        let output = invoke_fixture(&format!("--engine jit {args}"), "");
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr)
@@ -330,15 +323,15 @@ fn checkpoint_saved_under_one_engine_restores_under_the_other() {
     let suffix = "step osc=1\nstep osc=0\nstep osc=1\nsave_state\n";
     for (from, to) in [("interp", other), (other, "interp")] {
         let source = format!("--engine {from} {DIVIDER}");
-        let saved = run_v1(&source, &format!("{prefix}save_state\n"));
+        let saved = run_fixture(&source, &format!("{prefix}save_state\n"));
         let image = saved.split_once("state ").unwrap().1;
-        let restored = run_v1(
+        let restored = run_fixture(
             &format!("--engine {to} {DIVIDER}"),
             &format!("restore_state {image}{suffix}"),
         );
         assert!(restored.contains("outputs feedback=1\nstate "));
         assert_eq!(
-            run_v1(&source, &format!("{prefix}{suffix}")),
+            run_fixture(&source, &format!("{prefix}{suffix}")),
             format!("outputs feedback=0\n{restored}")
         );
     }
@@ -360,17 +353,11 @@ fn bench_event_loop() {
 }
 
 fn assert_masked_reset_stops(args: &str, samples: &[(u64, u64, u64)], reason: &str) {
-    use zams_cosim_runner_core::{FrameV2, LogicVector, PortValue, ProtocolCapabilities};
+    use zams_cosim_runner_core::{FrameV3, LogicVector, PortValue};
     let bit = |a, b| PortValue::Logic(LogicVector::new(1, vec![a], vec![b]).unwrap());
-    let mut input = Vec::new();
-    FrameV2::Require(ProtocolCapabilities {
-        four_state: true,
-        ..ProtocolCapabilities::TWO_STATE_ONLY
-    })
-    .write_line(&mut input)
-    .unwrap();
+    let mut input = deliveries::handshake(args).0.into_bytes();
     for (tick, &(clk, reset, mask)) in samples.iter().enumerate() {
-        FrameV2::Sense {
+        FrameV3::Sense {
             tick: tick as u64,
             values: vec![bit(clk, 0), bit(reset, mask)],
         }
@@ -389,7 +376,7 @@ fn assert_masked_reset_stops(args: &str, samples: &[(u64, u64, u64)], reason: &s
     // Capabilities and one Drive for every sample except the last.
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().lines().count(),
-        samples.len()
+        samples.len() + 1
     );
 }
 
@@ -419,41 +406,64 @@ fn aliased_clock_stops_before_drive_on_unknown_reset_assertion() {
 
 #[test]
 fn typed_stream_preserves_masks_and_binary64_carriers() {
-    use zams_cosim_runner_core::{
-        FrameV2, LogicVector, NortonNet, PortValue, ProtocolCapabilities,
-    };
-    let caps = ProtocolCapabilities {
-        checkpoint: false,
-        ..ProtocolCapabilities::FULL
-    };
+    use zams_cosim_runner_core::{FrameV3, LogicVector, NortonNet, PortValue};
     let mut input = Vec::new();
     let mut output = Vec::new();
-    FrameV2::Require(caps).write_line(&mut input).unwrap();
-    FrameV2::Capabilities(caps).write_line(&mut output).unwrap();
     for (tick, mask) in [(0, 0x3c), (17, 0)] {
         let values = vec![
             PortValue::Logic(LogicVector::new(8, vec![0x96], vec![mask]).unwrap()),
             PortValue::Real(-0.0),
             PortValue::Norton(NortonNet {
+                up: 0.,
+                down: 0.,
+                cap: 0.,
                 g_eq: f64::from_bits(1),
                 i_eq: -1.75,
             }),
         ];
-        FrameV2::Sense {
+        FrameV3::Sense {
             tick,
             values: values.clone(),
         }
         .write_line(&mut input)
         .unwrap();
-        FrameV2::Drive { tick, values }
+        FrameV3::Drive { tick, values }
             .write_line(&mut output)
             .unwrap();
     }
-    for mode in ["", "--v2 --stdio", "--protocol-version 2 --event"] {
+    for mode in ["", "--stdio"] {
         let args = format!("{mode} -s Boundary boundary.veryl --a2d data:8 --a2d sample:real --a2d g,i:norton_net --d2a mirror:8 --d2a echo:real --d2a go,io:norton_net");
         assert_eq!(
-            run(&args, std::str::from_utf8(&input).unwrap()).as_bytes(),
-            output
+            run(
+                &args,
+                &(deliveries::handshake(&args).0 + std::str::from_utf8(&input).unwrap())
+            ),
+            deliveries::handshake(&args).1 + std::str::from_utf8(&output).unwrap()
         );
     }
+}
+
+#[test]
+fn wide_veryl_keeps_planes_at_word_edges() {
+    use zams_cosim_runner_core::{FrameV3, LogicVector, PortValue};
+    let args = "-s Wide words.veryl";
+    let (request, reply) = deliveries::handshake(args);
+    let mut input = request.into_bytes();
+    let mut expected = reply.into_bytes();
+    let values = vec![PortValue::Logic(
+        LogicVector::new(129, vec![1 << 63, 0, 1], vec![1 << 63, 1, 1]).unwrap(),
+    )];
+    FrameV3::Sense {
+        tick: 0,
+        values: values.clone(),
+    }
+    .write_line(&mut input)
+    .unwrap();
+    FrameV3::Drive { tick: 0, values }
+        .write_line(&mut expected)
+        .unwrap();
+    assert_eq!(
+        run(args, std::str::from_utf8(&input).unwrap()).as_bytes(),
+        expected
+    );
 }

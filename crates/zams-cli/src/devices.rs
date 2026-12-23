@@ -4,6 +4,7 @@ use crate::{
     Result,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -546,7 +547,8 @@ pub fn coupled_windings(deck: &SpiceDeck, extra: &[LocatedExtra]) -> Result<BTre
             )
         })?;
         if rank < n {
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "K group [{}]: positive semidefinite inductance matrix (rank {rank}/{n})",
                 group.join(", ")
             );

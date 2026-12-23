@@ -52,6 +52,30 @@ impl Circuit {
         backend: &Backend,
     ) -> Result<StbMismatch> {
         self.check_ac_sensitivity_devices()?;
+        let correlation = ac_projection(parameters, draws, correlation)?;
+        let draws: Vec<_> = draws.iter().map(AsRef::as_ref).collect();
+        self.stb_project(frequencies, probe, parameters, &draws, correlation, backend)
+    }
+
+    /// Refine the same moving crossings without requesting any card derivatives.
+    pub fn stb_values(
+        &self,
+        frequencies: &[f64],
+        probe: &str,
+        backend: &Backend,
+    ) -> Result<StbMismatch> {
+        self.stb_project(frequencies, probe, &[], &[], None, backend)
+    }
+
+    fn stb_project(
+        &self,
+        frequencies: &[f64],
+        probe: &str,
+        parameters: &[AcMismatchParameter],
+        draws: &[&[(usize, f64)]],
+        correlation: Option<CorrelationFactor>,
+        backend: &Backend,
+    ) -> Result<StbMismatch> {
         if frequencies.is_empty() || frequencies.windows(2).any(|w| w[0] >= w[1]) {
             return Err(error("STB mismatch requires an increasing frequency grid"));
         }
@@ -63,13 +87,13 @@ impl Circuit {
         if !self.channels.is_empty() {
             return Err(error("STB mismatch requires frequency-independent G and C"));
         }
-        let correlation = ac_projection(parameters, draws, correlation)?;
-        let draws: Vec<_> = draws.iter().map(AsRef::as_ref).collect();
         self.with_lti(backend, |c, bias, matrix| {
-            let parts = c.ac_mismatch_partials(parameters, bias)?;
-            let dc = c
-                .traits()
-                .nonlinear()
+            let parts = if parameters.is_empty() {
+                super::Partials::default()
+            } else {
+                c.ac_mismatch_partials(parameters, bias)?
+            };
+            let dc = (!parameters.is_empty() && c.traits().nonlinear())
                 .then(|| factor(&c.jacobians(0., bias)?.0))
                 .transpose()?;
             let sample = |worker: &Circuit, hz: f64, lu: &ComplexGpLu, work: &mut [Z]| {
@@ -123,7 +147,7 @@ impl Circuit {
                     frequency_hz: hz,
                     return_ratio: t,
                     d_t_d_omega: Z::new(slope.im, -slope.re),
-                    sensitivities: project_draws(&derivatives, &draws)?,
+                    sensitivities: project_draws(&derivatives, draws)?,
                     derivatives,
                 })
             };

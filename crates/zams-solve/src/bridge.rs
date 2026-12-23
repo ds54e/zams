@@ -12,7 +12,7 @@ mod eenet;
 mod slice_tests;
 pub use checkpoint::BridgeCheckpoint;
 mod norton_net;
-pub use norton_net::{NortonDriver, NortonNet};
+pub use norton_net::{norton_sum, NortonDriver, NortonNet};
 mod norton;
 mod prefix;
 use crate::{
@@ -47,6 +47,7 @@ impl From<Crossing> for Publication {
 
 #[derive(Clone, Copy)]
 struct NortonEdit {
+    fixed_cap: Option<f64>,
     binding: Binding,
     g: f64,
     j: f64,
@@ -63,6 +64,9 @@ fn apply_inputs(
         change = DriveChange::Jump;
     }
     for edit in norton_edits {
+        if edit.fixed_cap != sim.circuit.norton_ports()[edit.binding.port.0].fixed_cap {
+            return Err(error("COSIM-EE-CAP: incompatible replay"));
+        }
         change = change.max(sim.apply_norton_target(edit.binding.port, (edit.g, edit.j))?);
     }
     sim.settle_drive_change(seed, change, CrossingReport::Boundary)
@@ -199,6 +203,7 @@ struct InputRecord {
     at: PhysTime,
     drives: Vec<InputDrive>,
     guards: Vec<crate::guard::GuardMemory>,
+    // Every leg of an electrical pad is replayed in this slot-ordered batch.
     norton_edits: Vec<NortonEdit>,
     norton: crate::SnapshotData<Vec<crate::integrate::NortonObservation>>,
 }
@@ -1165,6 +1170,7 @@ struct Prepared {
     incoming: Option<Arc<crate::DenseStep>>,
     replay: Vec<Queued>,
     events: Vec<Publication>,
+    // Every leg of an electrical pad is replayed in this slot-ordered batch.
     norton_edits: Vec<NortonEdit>,
     drives: Vec<InputDrive>,
 }
@@ -2255,7 +2261,16 @@ impl AmsBridge for AnalogSolverBridge {
                     let (g, j) = crate::circuit::canonical_norton_drive(g, j)?;
                     if group
                         .norton_edits
-                        .insert(change.slot, NortonEdit { binding, g, j })
+                        .insert(
+                            change.slot,
+                            NortonEdit {
+                                fixed_cap: group.sim.circuit.norton_ports()[binding.port.0]
+                                    .fixed_cap,
+                                binding,
+                                g,
+                                j,
+                            },
+                        )
                         .is_some()
                     {
                         return Err(error("duplicate Norton port slot in settle batch"));

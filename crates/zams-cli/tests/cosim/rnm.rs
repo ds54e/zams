@@ -187,9 +187,9 @@ fn malformed_or_nonfinite_words_fail_before_publication() {
         ("bff0000000000000", "invalid d2a_real Norton"),
         ("0000000000000000 0000000000000000", "unexpected fields"),
     ] {
-        b.put("peer", &format!(
+        b.put("peer", &super::handshaking_peer(&format!(
             "#!/bin/sh\nprintf 'ZAMS_COSIM 0\\n'\nread -r sense\nprintf 'ZAMS_COSIM 0 0 {words} 0000000000000000\\n'\n"
-        ));
+        )));
         fs::set_permissions(b.0.join("peer"), fs::Permissions::from_mode(0o700)).unwrap();
         let out = b.cosim("pad.sp", &["--sv-backend", "cmd", "--sv-bin", "./peer"]);
         assert!(!out.status.success(), "{words}");

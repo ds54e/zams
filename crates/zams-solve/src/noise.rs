@@ -331,6 +331,10 @@ impl NoiseCell {
         })
     }
 
+    pub fn clock_end(&self) -> f64 {
+        (self.index + 1) as f64 * (0.5 / self.fmax)
+    }
+
     pub fn end_at(&self, cap: f64) -> f64 {
         let delta = 0.5 / self.fmax;
         // Land on the actual circuit corner. The next freeze still
@@ -338,7 +342,7 @@ impl NoiseCell {
         if Self::edge_index(cap, delta) == Some(self.index + 1) {
             cap
         } else {
-            (self.index + 1) as f64 * delta
+            self.clock_end()
         }
     }
 }

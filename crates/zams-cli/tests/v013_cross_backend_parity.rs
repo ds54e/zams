@@ -1,4 +1,4 @@
-//! One sampled circuit for native SV, portable SV, DPI and typed runner V2.
+//! One sampled circuit for native SV, portable SV, DPI and typed runner V3.
 //! Each backend must match both the circuit solution and the runner-core recording.
 #![cfg(unix)]
 #![forbid(unsafe_code)]
@@ -299,12 +299,7 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
     };
     let design = match backend {
         "cmd" => {
-            cmd.args([
-                "--digital-protocol",
-                "auto",
-                "--runner-a2d",
-                "rx:3 sample:wreal pad:real",
-            ]);
+            cmd.args(["--runner-a2d", "rx:3 sample:wreal pad:real"]);
             CELOX
         }
         "celox" => CELOX,
@@ -339,29 +334,31 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
 }
 
 // Link the actual dependency-free runner-core in a temporary directory. Its
-// standalone DFF executable speaks V1. This peer uses the public V2 bridge
+// standalone DFF and this peer use the public V3 bridge
 // even on machines with no HDL toolchain or prebuilt Celox runner.
 const PEER: &str = r#"
 use std::{env, io};
 use zams_cosim_runner_core::{
-    BridgeV2, FrameV2, LogicVector, NortonNet, PortValue::*, ProtocolCapabilities,
-    Result, PROTOCOL_V2,
+    BridgeV3, FrameV3, LogicVector, NortonNet, PortValue::*, ProtocolCapabilities,
+    Result, PROTOCOL_V3,
 };
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
-    if args == ["--protocol-v2"] {
-        println!("{PROTOCOL_V2}");
+    if args == ["--protocol"] {
+        println!("{PROTOCOL_V3}");
         return Ok(());
     }
-    for flag in ["--v2", "--stdio", "sample:real", "pad__g,pad__j:norton_net"] {
+    for flag in ["--stdio", "sample:real", "pad__g,pad__j:norton_net"] {
         assert!(args.iter().any(|a| a == flag), "{args:?}");
     }
     let caps = ProtocolCapabilities {
         checkpoint: false,
         ..ProtocolCapabilities::FULL
     };
-    let mut bridge = BridgeV2::accept(io::stdin().lock(), io::stdout().lock(), caps)?;
+    let names=|flag:&str|args.windows(2).filter(|a|a[0]==flag).map(|a|a[1].clone()).collect::<Vec<_>>();
+    let offer=zams_cosim_runner_core::layout::offer(args[args.iter().position(|x|x=="--quantum-fs").unwrap()+1].parse().unwrap(),false,&names("--a2d"),&names("--d2a"));
+    let mut bridge = BridgeV3::accept(io::stdin().lock(), io::stdout().lock(), &offer)?;
     assert_eq!(bridge.capabilities(), caps);
     for (tick, pad) in [0., -1., -1., -0.25, -0.25].into_iter().enumerate() {
         let tick = tick as u64;
@@ -369,7 +366,7 @@ fn main() -> Result<()> {
         let bits = if high { 0x3fe0000000000002 } else { 0x3ff0000000000001 };
         let sample = Real(f64::from_bits(bits));
         let aval = if high { 0b111 } else { 0b110 };
-        let sense = FrameV2::Sense {
+        let sense = FrameV3::Sense {
             tick,
             values: vec![
                 Logic(LogicVector::new(3, vec![aval], vec![0b100])?),
@@ -379,14 +376,14 @@ fn main() -> Result<()> {
         };
         assert_eq!(bridge.receive()?, Some(sense));
         let (g_eq, i_eq) = if high { (0.75, -0.25) } else { (0.25, -0.5) };
-        bridge.send(&FrameV2::Drive {
+        bridge.send(&FrameV3::Drive {
             tick,
             values: vec![
                 Logic(LogicVector::new(4, vec![aval], vec![0b1100])?),
                 Logic(LogicVector::new(1, vec![0], vec![1])?),
                 sample,
                 Real(if high { f64::from_bits(1) } else { -0. }),
-                Norton(NortonNet { g_eq, i_eq }),
+                Norton(NortonNet { up:0.,down:0.,cap:0., g_eq, i_eq }),
             ],
         })?;
     }
@@ -419,7 +416,7 @@ fn reference() -> &'static Recording {
             "zams_cosim_runner_core=libzams_cosim_runner_core.rlib",
             "peer.rs",
         ]));
-        run("cmd", &dir.0.join("peer"), "v2")
+        run("cmd", &dir.0.join("peer"), "v3")
     })
 }
 
@@ -515,27 +512,27 @@ fn runner(backend: &str) -> Option<PathBuf> {
 #[test]
 fn celox_v2_zero_ulp() {
     if let Some(bin) = runner("celox") {
-        compare("celox", &bin, "v2");
+        compare("celox", &bin, "v3");
     } else {
         assert_ne!(
             env::var("ZAMS_REQUIRE_CELOX").as_deref(),
             Ok("1"),
             "celox-cosim is required"
         );
-        eprintln!("Skipping Celox V2. Set ZAMS_CELOX_RUNNER or install celox-cosim.");
+        eprintln!("Skipping Celox V3. Set ZAMS_CELOX_RUNNER or install celox-cosim.");
     }
 }
 
 #[test]
 fn veryl_v2_zero_ulp() {
     if let Some(bin) = runner("veryl") {
-        compare("veryl", &bin, "v2");
+        compare("veryl", &bin, "v3");
     } else {
         assert_ne!(
             env::var("ZAMS_REQUIRE_VERYL").as_deref(),
             Ok("1"),
             "veryl-cosim is required"
         );
-        eprintln!("Skipping Veryl V2. Set ZAMS_VERYL_RUNNER or install veryl-cosim.");
+        eprintln!("Skipping Veryl V3. Set ZAMS_VERYL_RUNNER or install veryl-cosim.");
     }
 }

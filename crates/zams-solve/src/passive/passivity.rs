@@ -799,6 +799,38 @@ impl PassiveModel {
         Ok(())
     }
 
+    // A small excess in a nearly lossless fit can be much larger than
+    // the error budget of a weak reflection. Correct all entries by the
+    // same relative factor. The shelf (a*s + b)/(s + b) has unit DC gain
+    // and tends to a below the first fitted mode. Partial fractions scale
+    // each old residue by the shelf at its pole. DC fixes the new residue.
+    fn attenuate_fit(&mut self, a: f64) {
+        let b = self
+            .modes
+            .iter()
+            .map(|m| m.pole.abs())
+            .fold(f64::INFINITY, f64::min)
+            * 1e-3;
+        let mut residue = self.core(0.);
+        for d in &mut self.direct {
+            *d *= a;
+        }
+        for mode in &mut self.modes {
+            let gain = C::new(a, 0.) + C::new((1. - a) * b, 0.) / (mode.pole + C::new(b, 0.));
+            for r in &mut mode.residue {
+                *r = *r * gain;
+            }
+        }
+        for (r, dc) in residue.iter_mut().zip(self.core(0.)) {
+            *r -= dc;
+        }
+        self.modes.push(super::Mode {
+            pole: C::new(-b, 0.),
+            residue,
+        });
+        self.scale = self.scale.min(a);
+    }
+
     pub(super) fn enforce(&mut self, fitted_dc: Option<&[f64]>) -> Result<()> {
         let unit = self.modes.iter().map(|m| m.pole.abs()).fold(0., f64::max);
         let n = self.ports();
@@ -862,7 +894,7 @@ impl PassiveModel {
             });
         }
         let unit = self.modes.iter().map(|m| m.pole.abs()).fold(unit, f64::max);
-        for _ in 0..40 {
+        for iteration in 0..40 {
             let d = sigma(&self.direct_complex(), n);
             if d > DIRECT_LIMIT {
                 self.scale = self.scale.min(DIRECT_LIMIT / d);
@@ -875,6 +907,11 @@ impl PassiveModel {
             }
             let upper = self.gain_bound(unit, false, &mut peak)?;
             self.scale = self.scale.min(1. / upper);
+            if iteration == 0 && fitted_dc.is_some() && upper <= 1.001 && peak > 0. && peak < 1. {
+                self.attenuate_fit((1. - 1e-6) / upper);
+                // Verify the full axis again, including the new low pole.
+                continue;
+            }
             if upper <= 1. + 1e-6 {
                 self.scale_core((1. - 64. * f64::EPSILON) / upper);
                 if self.gain_bound(unit, true, &mut peak)? <= GAIN_LIMIT {

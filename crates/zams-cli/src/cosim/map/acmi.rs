@@ -45,7 +45,7 @@ impl Cards<'_> {
         base
     }
 
-    fn owner_of<'a>(
+    pub(super) fn owner_of<'a>(
         &'a self,
         island: Option<&'a str>,
         node: &str,
@@ -141,7 +141,12 @@ impl Cards<'_> {
         Ok((e, owners))
     }
 
-    fn settings(&self, binding: &Binding, name: &str, mut e: Electrical) -> Result<Electrical> {
+    pub(super) fn settings(
+        &self,
+        binding: &Binding,
+        name: &str,
+        mut e: Electrical,
+    ) -> Result<Electrical> {
         e = self.defaults.apply(e, self.domains, self.v2)?;
         if let Some(rule) = self.rule(binding, name)? {
             e = rule.apply(e, self.domains, self.v2)?;
@@ -173,7 +178,8 @@ impl Cards<'_> {
                     None => self.owner_of(port.island(), node, islands)?,
                 };
                 if let std::collections::btree_map::Entry::Vacant(entry) = by_owner.entry(owner) {
-                    let (name, domain) = self.auto_domain(port, &e, owner, islands)?;
+                    let (name, domain) =
+                        self.auto_domain(&port.name, port.instance(), &e, owner, islands)?;
                     let mut selected = base.clone();
                     selected.domain = Some(name.clone());
                     domain.apply(&mut selected)?;
@@ -213,14 +219,15 @@ impl Cards<'_> {
         Ok((e, owners))
     }
 
-    fn auto_domain(
+    pub(super) fn auto_domain(
         &self,
-        port: &Port,
+        port_name: &str,
+        instance: Option<&str>,
         e: &Electrical,
         island: Option<&str>,
         islands: &BTreeMap<String, String>,
     ) -> Result<(&String, &Domain)> {
-        let scope = port.instance().unwrap_or(self.scope);
+        let scope = instance.unwrap_or(self.scope);
         // Use the pin's local namespace for *both* declared and mapped rails.
         // A dotted rail may be a real hierarchical node, even if its first
         // component is also the name of another island.
@@ -278,7 +285,7 @@ impl Cards<'_> {
         let error = |problem: &str| {
             format!(
                 "{problem} vsup=auto for port {} (instance {scope}): select a domain from {:?} or specify vdd and vss",
-                port.name, self.domains.keys().collect::<Vec<_>>()
+                port_name, self.domains.keys().collect::<Vec<_>>()
             )
         };
         for (name, domain) in self.domains {
@@ -613,7 +620,9 @@ impl Pin {
             });
             return Ok(());
         }
-        if let Some(key) = logic_only {
+        if let Some(key) =
+            logic_only.filter(|key| kind != Crossing::N2E || !matches!(key.as_str(), "vdd" | "vss"))
+        {
             return Err(format!("logic field {key} on {kind:?} port {name}").into());
         }
         if kind != Crossing::N2E && nodes.len() != 1 {
@@ -691,6 +700,7 @@ impl Pin {
             }
         };
         let drive = RealDrive {
+            settings: binding.settings,
             island: binding.island,
             node,
             return_node: None,

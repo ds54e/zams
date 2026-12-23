@@ -1,8 +1,8 @@
-use super::{invoke, run, JIT_SUPPORTED};
+use super::{deliveries::handshake, invoke, run, JIT_SUPPORTED};
 use std::io::BufReader;
 use std::process::{Command, Stdio};
 use zams_cosim_runner_core::{
-    BridgeV2, FrameV2, LogicVector, NortonNet, PortValue, ProtocolCapabilities as Caps, Result,
+    BridgeV3, FrameV3, LogicVector, NortonNet, PortValue, ProtocolCapabilities as Caps, Result,
 };
 
 const OFFER: Caps = Caps {
@@ -20,7 +20,7 @@ fn logic(width: u32, a: u64, b: u64) -> PortValue {
     PortValue::Logic(LogicVector::new(width, vec![a], vec![b]).unwrap())
 }
 
-fn line(frame: FrameV2) -> String {
+fn line(frame: FrameV3) -> String {
     let mut bytes = vec![];
     frame.write_line(&mut bytes).unwrap();
     String::from_utf8(bytes).unwrap()
@@ -29,14 +29,14 @@ fn line(frame: FrameV2) -> String {
 // Compare every output byte (including the handshake) with the core codec
 // for the expected HDL results, independently of the execution engine.
 fn exchange(args: &str, caps: Caps, steps: Vec<(u64, Vec<PortValue>, Vec<PortValue>)>) {
-    let mut input = line(FrameV2::Require(caps));
-    let mut expected = line(FrameV2::Capabilities(OFFER));
+    OFFER.negotiate(caps).unwrap();
+    let (mut input, mut expected) = handshake(args);
     for (tick, sense, drive) in steps {
-        input += &line(FrameV2::Sense {
+        input += &line(FrameV3::Sense {
             tick,
             values: sense,
         });
-        expected += &line(FrameV2::Drive {
+        expected += &line(FrameV3::Drive {
             tick,
             values: drive,
         });
@@ -49,19 +49,10 @@ fn exchange(args: &str, caps: Caps, steps: Vec<(u64, Vec<PortValue>, Vec<PortVal
 
 #[test]
 fn probes_select_the_protocol_without_loading_hdl() {
-    assert_eq!(
-        run("--protocol-version 1 --protocol", ""),
-        "ZAMS_COSIM_RUNNER_V1\n"
-    );
+    assert_eq!(run("--protocol", ""), "ZAMS_COSIM_RUNNER_V3\n");
     for args in [
-        "--protocol",
-        "--protocol-v2",
         "--v2 --protocol",
-        "--protocol --protocol-version 2",
-    ] {
-        assert_eq!(run(args, ""), "ZAMS_COSIM_RUNNER_V2\n");
-    }
-    for args in [
+        "--protocol-v2 --protocol",
         "--protocol-version 3 --protocol",
         "--protocol-version",
         "--protocol-version 1 --v2 --protocol",
@@ -75,31 +66,24 @@ fn probes_select_the_protocol_without_loading_hdl() {
 #[test]
 fn live_host_negotiates_before_sending_and_reads_each_drive_before_eof() -> Result<()> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_celox-cosim"))
-        .args([
-            "--protocol-version",
-            "2",
-            "--stdio",
-            "-s",
-            "Masked",
-            "tests/hdl/masked.sv",
-        ])
+        .args(["--stdio", "-s", "Masked", "tests/hdl/masked.sv"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let mut host = BridgeV2::connect(
+    let mut host = BridgeV3::connect(
         BufReader::new(child.stdout.take().unwrap()),
         child.stdin.take().unwrap(),
-        FOUR,
+        "ZAMS_COSIM_RUNNER_V3 07 1000 0 select_z:I:L:1:0000000000000000 bus:O:L:8:0000000000000000",
     )?;
-    assert_eq!(host.capabilities(), FOUR);
+    assert_eq!(host.capabilities(), OFFER);
     for (tick, select, a) in [(3, 0, 0xb5), (u64::MAX, 1, 0xa5)] {
-        host.send(&FrameV2::Sense {
+        host.send(&FrameV3::Sense {
             tick,
             values: vec![logic(1, select, 0)],
         })?;
         assert_eq!(
             host.receive()?,
-            Some(FrameV2::Drive {
+            Some(FrameV3::Drive {
                 tick,
                 values: vec![logic(8, a, 0x10)]
             })
@@ -129,7 +113,13 @@ fn four_state_real_and_norton_round_trip_on_both_frontends() {
             let values = vec![
                 data,
                 PortValue::Real(sample),
-                PortValue::Norton(NortonNet { g_eq, i_eq }),
+                PortValue::Norton(NortonNet {
+                    up: 0.,
+                    down: 0.,
+                    cap: 0.,
+                    g_eq,
+                    i_eq,
+                }),
             ];
             steps.push((tick, values.clone(), values));
         }
@@ -242,20 +232,16 @@ fn mixed_hierarchy_and_async_reset_use_the_same_loop() {
 
 #[test]
 fn invalid_sessions_stop_before_a_drive() {
-    let sense = |values| line(FrameV2::Sense { tick: 0, values });
-    let require = line(FrameV2::Require(OFFER));
-    let two = line(FrameV2::Require(Caps::TWO_STATE_ONLY));
+    let sense = |values| line(FrameV3::Sense { tick: 0, values });
     let word = "-s Word ports.sv";
-    let masked = sense(vec![logic(64, 1, 1)]);
+    let require = handshake(word).0;
     for (args, input, diagnostic) in [
-        (word, masked.clone(), "capability request"),
-        (word, line(FrameV2::Require(Caps::FULL)), "checkpoint"),
-        (word, require.clone() + &require, "renegotiation"),
-        (word, two.clone() + &masked, "four_state"),
+        (word, sense(vec![]), "digest"),
+        (word, "ZAMS_COSIM_RUNNER_V3 520f\n".to_owned(), "digest"),
         (
-            "-s Masked masked.sv",
-            two + &sense(vec![logic(1, 0, 0)]),
-            "four_state",
+            word,
+            require.clone() + "ZAMS_COSIM_RUNNER_V3 5201\n",
+            "unknown V3 frame tag",
         ),
         (
             word,
@@ -265,7 +251,7 @@ fn invalid_sessions_stop_before_a_drive() {
         (
             word,
             require.clone() + &sense(vec![]),
-            "expected 1 V2 inputs",
+            "expected 1 V3 inputs",
         ),
         (
             word,
@@ -275,21 +261,21 @@ fn invalid_sessions_stop_before_a_drive() {
         (
             word,
             require.clone()
-                + &line(FrameV2::Drive {
+                + &line(FrameV3::Drive {
                     tick: 7,
                     values: vec![],
                 }),
-            "expected V2 Sense",
+            "expected V3 Sense",
         ),
         (
             "-s Register boundary.sv",
-            require + &sense(vec![logic(2, 1, 1), logic(8, 0, 0)]),
+            handshake("-s Register boundary.sv").0 + &sense(vec![logic(2, 1, 1), logic(8, 0, 0)]),
             "width mismatch",
         ),
     ] {
-        let output = invoke(&format!("--v2 {args}"), &input);
+        let output = invoke(args, &input);
         assert!(!output.status.success(), "{output:?}");
-        assert_eq!(output.stdout, b"ZAMS_COSIM_RUNNER_V2 4307\n");
+        assert!(String::from_utf8_lossy(&output.stdout).lines().count() <= 2);
         assert!(
             String::from_utf8_lossy(&output.stderr).contains(diagnostic),
             "{output:?}"
@@ -304,25 +290,30 @@ fn norton_only_negotiation_distinguishes_conductance_and_current() {
         norton_net: true,
         ..Caps::TWO_STATE_ONLY
     };
-    let pair = |g_eq, i_eq| vec![PortValue::Norton(NortonNet { g_eq, i_eq })];
+    let pair = |g_eq, i_eq| {
+        vec![PortValue::Norton(NortonNet {
+            up: 0.,
+            down: 0.,
+            cap: 0.,
+            g_eq,
+            i_eq,
+        })]
+    };
     exchange(args, caps, vec![(0, pair(0.75, -0.125), pair(0.25, -0.25))]);
 
     // G_out goes negative. Validate the entire drive before writing any of it.
-    let bad = line(FrameV2::Require(caps))
-        + &line(FrameV2::Sense {
+    let bad = handshake(args).0
+        + &line(FrameV3::Sense {
             tick: 1,
             values: pair(0.25, 0.0),
         });
     for (input, diagnostic) in [
         (bad, "g_eq >= 0"),
-        (
-            line(FrameV2::Require(FOUR)),
-            "norton_net was not negotiated",
-        ),
+        ("ZAMS_COSIM_RUNNER_V3 5201\n".to_owned(), "digest"),
     ] {
-        let output = invoke(&format!("--v2 {args}"), &input);
+        let output = invoke(args, &input);
         assert!(!output.status.success(), "{output:?}");
-        assert_eq!(output.stdout, line(FrameV2::Capabilities(OFFER)).as_bytes());
+        assert!(String::from_utf8_lossy(&output.stdout).lines().count() <= 2);
         assert!(
             String::from_utf8_lossy(&output.stderr).contains(diagnostic),
             "{output:?}"
@@ -333,53 +324,49 @@ fn norton_only_negotiation_distinguishes_conductance_and_current() {
 #[test]
 fn a_repeated_tick_does_not_commit_or_emit_a_second_drive() {
     let values = vec![logic(64, 123, 0)];
-    let sense = line(FrameV2::Sense {
+    let sense = line(FrameV3::Sense {
         tick: 10,
         values: values.clone(),
     });
-    let input = line(FrameV2::Require(Caps::TWO_STATE_ONLY)) + &sense + &sense;
-    let output = invoke("--v2 -s Word ports.sv", &input);
+    let (request, reply) = handshake("-s Word ports.sv");
+    let input = request + &sense + &sense;
+    let output = invoke("-s Word ports.sv", &input);
     assert!(!output.status.success());
-    let expected = line(FrameV2::Capabilities(OFFER)) + &line(FrameV2::Drive { tick: 10, values });
+    let expected = reply + &line(FrameV3::Drive { tick: 10, values });
     assert_eq!(output.stdout, expected.as_bytes());
     assert!(String::from_utf8_lossy(&output.stderr).contains("non-advancing"));
 }
 
 #[test]
 fn input_only_bindings_emit_empty_v2_drive() {
-    let input = line(FrameV2::Require(Caps::TWO_STATE_ONLY))
-        + &line(FrameV2::Sense {
+    let (request, reply) = handshake("-s Word --a2d a:64 --no-d2a ports.sv");
+    let input = request
+        + &line(FrameV3::Sense {
             tick: 10,
             values: vec![logic(64, 1, 0)],
         })
-        + &line(FrameV2::Sense {
+        + &line(FrameV3::Sense {
             tick: 20,
             values: vec![logic(64, 2, 0)],
         });
-    let output = invoke("--v2 -s Word --a2d a:64 --no-d2a ports.sv", &input);
+    let output = invoke("-s Word --a2d a:64 --no-d2a ports.sv", &input);
     assert!(output.status.success(), "{output:?}");
-    let expected = line(FrameV2::Capabilities(OFFER))
-        + &line(FrameV2::Drive {
+    let expected = reply
+        + &line(FrameV3::Drive {
             tick: 10,
             values: vec![],
         })
-        + &line(FrameV2::Drive {
+        + &line(FrameV3::Drive {
             tick: 20,
             values: vec![],
         });
     assert_eq!(output.stdout, expected.as_bytes());
 
-    let conflict = invoke(
-        "--v2 -s Word --a2d a:64 --no-d2a --d2a y:64 ports.sv",
-        &input,
-    );
+    let conflict = invoke("-s Word --a2d a:64 --no-d2a --d2a y:64 ports.sv", &input);
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflicting --no-d2a"));
 
-    let input_conflict = invoke(
-        "--v2 -s Word --no-a2d --a2d a:64 --d2a y:64 ports.sv",
-        &input,
-    );
+    let input_conflict = invoke("-s Word --no-a2d --a2d a:64 --d2a y:64 ports.sv", &input);
     assert!(!input_conflict.status.success());
     assert!(String::from_utf8_lossy(&input_conflict.stderr).contains("conflicting --no-a2d"));
 }

@@ -6,6 +6,7 @@
 //! Like stage times these cover the driving thread, including waits for parallel
 //! work, without summing concurrent worker times.
 use std::cell::RefCell;
+use std::io::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -152,7 +153,7 @@ impl StageTimings {
     fn report_newton(&self) {
         if !self.integrate_elapsed(Integrate::Newton).is_zero() {
             let [conv, balance, rank, copy, other] = self.newton.map(|d| d.as_secs_f64());
-            eprintln!("profile stage=NewtonMisc conv_check_s={conv:.9} balance_s={balance:.9} rank_s={rank:.9} sample_copy_s={copy:.9} other_s={other:.9}");
+            let _ = writeln!(std::io::stderr(), "profile stage=NewtonMisc conv_check_s={conv:.9} balance_s={balance:.9} rank_s={rank:.9} sample_copy_s={copy:.9} other_s={other:.9}");
         }
     }
 

@@ -723,7 +723,9 @@ impl<'a> Trial<'a> {
                     scalar.correlate(peer, *cc);
                 }
             }
-            return law.draw(nominal, multiplier, scalar, eval, false, |_| Ok(z));
+            return law.draw(nominal, multiplier, scalar, eval, false, |limit| {
+                Ok(scalar.latent_normal(z, limit, coordinate.is_some()))
+            });
         }
         let Some((vector, row)) = coordinate else {
             return law.draw(nominal, multiplier, scalar, eval, false, |limit| {

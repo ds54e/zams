@@ -1,7 +1,14 @@
 //! Static checks for cards that may never reach instance elaboration.
 use super::{front, split, Card};
-use crate::{deck::Probe, expr::Expr, probe_core::Signal, Result};
+use crate::{
+    cards::Directive,
+    deck::{LoadedDeck, Probe},
+    expr::Expr,
+    probe_core::Signal,
+    Result,
+};
 use std::collections::BTreeSet;
+use zams_solve::{Circuit, SourceLine};
 
 #[derive(Default)]
 struct Scope {
@@ -101,6 +108,62 @@ impl Declarations {
             scope_at,
             guarded,
         }
+    }
+
+    // Alter edits top-level cards. Let can also refer to a prior binding or
+    // measurement. Do not execute the program or open its output files.
+    pub fn check_control(
+        &self,
+        program: &[(SourceLine, String)],
+        deck: &LoadedDeck,
+        circuit: &Circuit,
+    ) -> Result<()> {
+        let mut bindings = BTreeSet::new();
+        let signals = std::cell::OnceCell::new();
+        for (origin, text) in program {
+            let (cmd, args) = split(text);
+            let args = args.to_ascii_lowercase();
+            let located = |e: Box<dyn std::error::Error>| format!("{origin}: .control {text}: {e}");
+            match cmd.to_ascii_lowercase().as_str() {
+                "alter" => {
+                    let (target, _, _) = crate::batch_plan::alter_args(&args).map_err(located)?;
+                    if !target.contains('$') && !self.scopes[0].devices.contains(target) {
+                        return Err(located(format!("unknown alter target {target}").into()).into());
+                    }
+                }
+                "let" => {
+                    let (name, rhs) = args
+                        .split_once('=')
+                        .ok_or_else(|| located("expected let NAME = expression".into()))?;
+                    // Runtime string substitutions depend on loop and plot state.
+                    if !rhs.contains('$') {
+                        let signals = signals.get_or_init(|| {
+                            deck.saves
+                                .selected(deck, circuit)
+                                .into_iter()
+                                .map(|s| s.to_ascii_lowercase())
+                                .collect()
+                        });
+                        crate::batch_plan::check_expression(rhs, |key| {
+                            check_vector(unqualify(key), &bindings, signals, deck, circuit)
+                        })
+                        .map_err(located)?;
+                    }
+                    let name = name.split_once('[').map_or(name, |(base, _)| base);
+                    bindings.insert(unqualify(name.trim()).to_owned());
+                }
+                "unlet" => {
+                    for name in args.split_whitespace() {
+                        bindings.remove(name);
+                    }
+                }
+                "meas" | "measure" => {
+                    bindings.insert(split(split(&args).1).0.to_owned());
+                }
+                _ => (),
+            }
+        }
+        Ok(())
     }
 
     // Dormant scopes have no bound circuit. Check direct local names here
@@ -361,4 +424,55 @@ fn unambiguous_condition(mut condition: &str) -> Result<bool> {
         Expr::Number(x) => x == 0. || x > 0.5,
         _ => false,
     })
+}
+
+// A plot prefix qualifies the vector, while dots within v(...) name hierarchy.
+fn unqualify(key: &str) -> &str {
+    if let Some((plot, vector)) = key.split_once('.') {
+        let kind = plot.trim_end_matches(|c: char| c.is_ascii_digit());
+        if plot == "const"
+            || (kind != plot && matches!(Directive::parse(kind), Directive::Execute(_)))
+        {
+            return vector;
+        }
+    }
+    key
+}
+
+fn check_vector(
+    key: &str,
+    bindings: &BTreeSet<String>,
+    signals: &BTreeSet<String>,
+    deck: &LoadedDeck,
+    circuit: &Circuit,
+) -> Result<()> {
+    if key.contains('@') {
+        crate::analysis::op::Signals::bind(deck, circuit, &[], &[key])?;
+        return Ok(());
+    }
+    let builtin = match key {
+        "pi" | "j" | "v(0)" | "v(gnd)" => true,
+        "time" => deck.tran.is_some(),
+        "frequency" => deck.ac.is_some() || deck.noise.is_some() || deck.rf.sweep.is_some(),
+        "v-sweep" | "i-sweep" | "temp-sweep" | "temp" => {
+            deck.dc.is_some() || deck.dc_list.is_some()
+        }
+        "outer_value" => deck.dc2.is_some(),
+        "onoise_spectrum" | "inoise_spectrum" | "onoise_total" | "inoise_total" => {
+            deck.noise.is_some()
+        }
+        _ => false,
+    };
+    let branch = key.strip_suffix("#branch").unwrap_or(key);
+    if builtin
+        || bindings.contains(key)
+        || deck.parameters.contains_key(key)
+        || deck.measures.iter().any(|m| m.name == key)
+        || signals.contains(key)
+        || signals.contains(&format!("v({key})"))
+        || signals.contains(&format!("i({branch})"))
+    {
+        return Ok(());
+    }
+    Err(format!("unknown vector {key}").into())
 }

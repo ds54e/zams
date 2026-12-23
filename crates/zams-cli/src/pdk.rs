@@ -2,6 +2,7 @@
 use crate::compile::tool_path;
 use crate::deck::LibraryRequest;
 use crate::{compile, env_compat, quoted, Result, Scratch, SpiceDeck};
+use std::io::Write as _;
 use std::{
     collections::BTreeSet,
     fs,
@@ -13,8 +14,8 @@ use zams_osdi::OsdiLibrary;
 
 const HELP: &str = "Usage: zams pdk doctor [--format text|json] [--dest DIR]
        zams pdk rollback [--dest DIR]
-       zams pdk inspect --osdi FILE [--format csv|json]
-       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic} [--from DIR]
+       zams pdk inspect --osdi FILE [--format csv|json | --json]
+       zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
 
 Inspect loads trusted native libraries and lists their operating-point outputs
 in descriptor order. Repeat --osdi to inspect multiple libraries.
@@ -23,6 +24,7 @@ prebuilt OSDI (requires pdk_manifest.json or .osdi.sha256) or builds PSP103
 with pinned OpenVAF-R and Berkeley BSIM4 with a C compiler.
 The cache uses ZAMS_CACHE_DIR or zams/osdi under XDG_CACHE_HOME, Windows LOCALAPPDATA or ~/.cache.
 Use .lib sg13g2 mos_tt, .lib sky130 tt or .lib gf180mcu typical with model cards.
+Use .lib asap7 tt, ss or ff for ASAP7 (predictive, not silicon-correlated).
 Standalone SKY130 and GF180MCU cards can reuse an installed bsim4-ecl engine.
 Explicit --osdi and pre_osdi libraries take precedence.";
 
@@ -41,10 +43,17 @@ fn python_bin() -> &'static str {
 pub(super) fn library(file: &str) -> Result<Option<PathBuf>> {
     let kit = match file.to_ascii_lowercase().as_str() {
         "sg13g2" | "cornermoslv.lib" => Kit::Sg13,
+        "asap7" | "asap7.lib" => Kit::Asap7,
         "sky130" | "sky130.lib.spice" => Kit::Sky130,
         "gf180mcu" | "gf180mcu.lib.spice" | "gf180mcu.lib" | GF_INDEX => Kit::Gf180,
         _ => return Ok(None),
     };
+    if kit == Kit::Asap7 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ASAP7 is predictive, not silicon-correlated"
+        );
+    }
     let cards = ModelStore::open(None)?.cards(kit)?;
     if cards.is_none() {
         return Err(format!(
@@ -141,7 +150,7 @@ fn stale_warning(path: &Path, lib: &OsdiLibrary) -> Option<String> {
 
 pub(super) fn warn_if_stale(path: &Path, lib: &OsdiLibrary) {
     if let Some(warning) = stale_warning(path, lib) {
-        eprintln!("{warning}");
+        let _ = writeln!(std::io::stderr(), "{warning}");
     }
 }
 
@@ -286,6 +295,11 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<PathBuf> {
             builder.join("osdi-inputs.sha256"),
             include_bytes!("../../../scripts/osdi-inputs.sha256"),
         )?;
+    } else if kit == Kit::Asap7 {
+        fs::write(
+            builder.join("asap7.sha256"),
+            include_bytes!("../pdk/asap7.sha256"),
+        )?;
     } else if kit != Kit::Vbic {
         embed!(
             "prepare_bsim4_ecl.py",
@@ -417,7 +431,10 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<PathBuf> {
     store.publish_kit(kit, &digest, cards)?;
     if kit == Kit::Sg13 && has_vbic {
         if let Err(error) = install(Kit::Vbic, source) {
-            eprintln!("warning: skipping optional {vbic}: {error}");
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: skipping optional {vbic}: {error}"
+            );
         }
     }
     Ok(installed_path)
@@ -532,10 +549,10 @@ pub(super) fn probe(path: &Path, digest: &str) -> Result<()> {
         .find(|engine| path.ends_with(engine.filename()))
         .ok_or("unknown OSDI engine")?;
     let lib = load_engine(path, engine, digest)?;
-    println!("ABI {}", lib.version());
+    writeln!(std::io::stdout(), "ABI {}", lib.version())?;
     if engine == Engine::Bsim4 {
         if let Some(message) = check_bsim_outputs(&lib)? {
-            println!("{message}");
+            writeln!(std::io::stdout(), "{message}")?;
         }
     }
     Ok(())
@@ -572,19 +589,25 @@ fn check_bsim_outputs(lib: &OsdiLibrary) -> Result<Option<String>> {
 
 const REPAIR: &str = "Run zams pdk rollback or zams pdk install --from-archive FILE --sha256 HEX with a trusted host bundle.";
 
-pub(super) fn doctor_error_json(error: &str, hint: &str) {
-    println!(
+pub(super) fn doctor_error_json(error: &str, hint: &str) -> std::io::Result<()> {
+    writeln!(
+        std::io::stdout(),
         r#"{{"schema_version":1,"schema":"zams.pdk_doctor/1","ok":false,"status":"fail","error":{},"hint":{},"tools":{{}},"pdks":{{}}}}"#,
         quoted(error),
         quoted(hint)
-    );
+    )
 }
 
 fn doctor(json: bool, dest: Option<&Path>) -> Result<()> {
     let result = doctor_report(json, dest);
     if let Err(e) = &result {
+        if e.downcast_ref::<std::io::Error>()
+            .is_some_and(|err| err.kind() == std::io::ErrorKind::BrokenPipe)
+        {
+            return result;
+        }
         if json {
-            doctor_error_json(&e.to_string(), REPAIR);
+            doctor_error_json(&e.to_string(), REPAIR)?;
         }
         return Err(format!("{e}. {REPAIR}").into());
     }
@@ -609,15 +632,16 @@ fn doctor_report(json: bool, dest: Option<&Path>) -> Result<()> {
             let current = root.join("current");
             let message = format!("invalid {}: {error}", current.display());
             if json {
-                println!(
+                writeln!(
+                    std::io::stdout(),
                     r#"{{"schema_version":1,"osdi_dir":{},"cache_dir":{},"tools":{{}},"pdks":{{}},"current":{{"ok":false,"path":{},"error":{}}}}}"#,
                     quoted(&root.to_string_lossy()),
                     quoted(&paths.cache_dir(None)?.join("pdk").to_string_lossy()),
                     quoted(&current.to_string_lossy()),
                     quoted(&message)
-                );
+                )?;
             } else {
-                println!("OSDI bundle {message}");
+                writeln!(std::io::stdout(), "OSDI bundle {message}")?;
             }
             return Ok(());
         }
@@ -638,13 +662,18 @@ fn doctor_report(json: bool, dest: Option<&Path>) -> Result<()> {
             ComponentState::Ready(checked) => {
                 let file = &checked.file;
                 models.push(format!(
-                    r#""{name}":{{"ok":true,"path":{},"sha256":"{}","abi":{}}}"#,
+                    r#""{name}":{{"ok":true,"path":{},"sha256":"{}","abi":{}{}}}"#,
                     quoted(&file.path.to_string_lossy()),
                     file.digest,
-                    quoted(&checked.abi)
+                    quoted(&checked.abi),
+                    if engine==Engine::BsimCmg {r#","correlation":"predictive","notice":"predictive, not silicon-correlated""#} else {""}
                 ));
                 if !json {
-                    println!("{name} SHA-256 ok, OSDI ABI {}", checked.abi);
+                    writeln!(
+                        std::io::stdout(),
+                        "{name} SHA-256 ok, OSDI ABI {}",
+                        checked.abi
+                    )?;
                 }
             }
             ComponentState::Invalid(e) => {
@@ -653,7 +682,7 @@ fn doctor_report(json: bool, dest: Option<&Path>) -> Result<()> {
                 }
                 models.push(format!(r#""{name}":{{"ok":false,"error":{}}}"#, quoted(e)));
                 if !json {
-                    println!("{name} invalid: {e}");
+                    writeln!(std::io::stdout(), "{name} invalid: {e}")?;
                 }
             }
             ComponentState::Missing => {}
@@ -677,11 +706,12 @@ fn doctor_report(json: bool, dest: Option<&Path>) -> Result<()> {
     let mut tools = Vec::new();
     let mut kits = Vec::new();
     if !json {
-        println!(
+        writeln!(
+            std::io::stdout(),
             "OSDI bundle {}\nPDK cache {}",
             bundle.display(),
             base.display()
-        );
+        )?;
     }
     let cc = std::env::var_os("CC");
     for (name, mut path) in [
@@ -720,11 +750,12 @@ fn doctor_report(json: bool, dest: Option<&Path>) -> Result<()> {
             quoted(&version)
         ));
         if !json {
-            println!(
+            writeln!(
+                std::io::stdout(),
                 "{name} {} ({}) {version}",
                 if ok { "ok" } else { "unavailable" },
                 path.display()
-            );
+            )?;
         }
     }
     for kit in Kit::ALL {
@@ -736,12 +767,26 @@ fn doctor_report(json: bool, dest: Option<&Path>) -> Result<()> {
             state.engine.ready(),
             state.cards.ready()
         );
+        if kit == Kit::Asap7 {
+            fields +=
+                r#","correlation":"predictive","notice":"predictive, not silicon-correlated""#;
+            if !json {
+                writeln!(
+                    std::io::stdout(),
+                    "ASAP7 is predictive, not silicon-correlated"
+                )?;
+            }
+        }
         if let ComponentState::Ready(entry) = state.engine {
             if kit == Kit::Bsim4Ecl {
                 if let Some(message) = &entry.warning {
                     fields += &format!(r#","warning":{}"#, quoted(message));
                     if !json {
-                        println!("warning: {}: {message}", entry.file.path.display());
+                        writeln!(
+                            std::io::stdout(),
+                            "warning: {}: {message}",
+                            entry.file.path.display()
+                        )?;
                     }
                 }
             }
@@ -762,7 +807,7 @@ fn doctor_report(json: bool, dest: Option<&Path>) -> Result<()> {
             quoted(&status)
         ));
         if !json {
-            println!("{kit} ({descriptor}) {status}");
+            writeln!(std::io::stdout(), "{kit} ({descriptor}) {status}")?;
         }
     }
     if json {
@@ -775,14 +820,15 @@ fn doctor_report(json: bool, dest: Option<&Path>) -> Result<()> {
             ),
             None => r#""ok":true,"status":"pass""#.to_owned(),
         };
-        println!(
+        writeln!(
+            std::io::stdout(),
             r#"{{"schema_version":1,"schema":"zams.pdk_doctor/1",{status},"models":{{{}}},"osdi_dir":{},"cache_dir":{},"tools":{{{}}},"pdks":{{{}}}}}"#,
             models.join(","),
             quoted(&bundle.to_string_lossy()),
             quoted(&base.to_string_lossy()),
             tools.join(","),
             kits.join(",")
-        );
+        )?;
     }
     Ok(())
 }
@@ -792,12 +838,20 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     match args.as_slice() {
         [] => return Err("missing pdk command (see pdk --help)".into()),
         ["--help" | "-h"] | ["install" | "doctor" | "inspect" | "rollback", "--help" | "-h"] => {
-            println!("{HELP}")
+            writeln!(std::io::stdout(), "{HELP}")?
         }
         ["inspect", rest @ ..] => {
-            let flags =
-                crate::parse_flags(rest.iter().map(|s| s.to_string()), &["--osdi", "--format"])?
-                    .ok_or(HELP)?;
+            let mut flags = crate::parse_flags(
+                rest.iter().map(|s| s.to_string()),
+                &["--osdi", "--format", "--json"],
+            )?
+            .ok_or(HELP)?;
+            if flags.remove("--json").is_some() {
+                if flags.contains_key("--format") {
+                    return Err("use either --json or --format for pdk inspect".into());
+                }
+                flags.insert("--format".into(), "json".into());
+            }
             return compile::with_inspection_receipts(|| crate::analysis::op::inspect(&flags));
         }
         ["doctor", rest @ ..] => {
@@ -817,7 +871,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 ["--dest", dir] if !dir.starts_with('-') => Some(Path::new(dir)),
                 _ => return Err(HELP.into()),
             };
-            println!("{}", pdk_install::rollback(dest)?.display());
+            writeln!(
+                std::io::stdout(),
+                "{}",
+                pdk_install::rollback(dest)?.display()
+            )?;
         }
         ["install", name, rest @ ..] => {
             let kit = Kit::ALL
@@ -829,7 +887,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 ["--from", dir] if !dir.starts_with('-') && !dir.is_empty() => Some(Path::new(dir)),
                 _ => return Err(HELP.into()),
             };
-            println!("{}", tool_path(&install(kit, root)?).display());
+            writeln!(
+                std::io::stdout(),
+                "{}",
+                tool_path(&install(kit, root)?).display()
+            )?;
+            if kit == Kit::Asap7 {
+                writeln!(std::io::stdout(), "ASAP7 is predictive, not silicon-correlated. Version 107 cards, verify equation version against the DSO.")?;
+            }
         }
         _ => return Err(HELP.into()),
     }

@@ -4,6 +4,7 @@ use super::{
     OrderedParams, Result, ScopedEnv, SpiceLine,
 };
 use std::fmt::Write as _;
+use std::io::Write as _;
 
 // Only the leading terminal list uses parentheses as a separator. Preserve
 // grouped positional values (e.g. a BJT area expression) after the model.
@@ -301,7 +302,7 @@ pub(super) fn bipolar_instance(
                         .named(&pos[index])
                         .named("rth");
                     if declared.value(rth, key)? > 0. {
-                        eprintln!("warning: {cmd} has rth > 0 but no thermal pin, defaulting to sw_et=0 (set sw_et=1 or selft=1 to enable self-heating)");
+                        let _ = writeln!(std::io::stderr(), "warning: {cmd} has rth > 0 but no thermal pin, defaulting to sw_et=0 (set sw_et=1 or selft=1 to enable self-heating)");
                     }
                 }
             }

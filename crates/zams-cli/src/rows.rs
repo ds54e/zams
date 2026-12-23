@@ -3,6 +3,7 @@ use crate::{cards::split, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use zams_solve::{SourceLine, SpiceLine};
 
+#[derive(PartialEq)]
 pub(crate) struct RowAxis {
     pub name: Option<String>,
     pub columns: Vec<String>,

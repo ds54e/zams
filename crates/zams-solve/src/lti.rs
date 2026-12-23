@@ -1085,6 +1085,19 @@ impl Circuit {
         self.bias_sources(bias, labels, true)
     }
 
+    /// Named MOS1 noise contributors, including private series resistors.
+    pub fn mos1_noise_indices(
+        &self,
+    ) -> impl Iterator<Item = (&str, usize, std::ops::Range<usize>)> {
+        self.core.sens_devices.iter().filter_map(|(name, d)| {
+            if let super::sens::Device::Mos1(_, _, stamps) = d {
+                Some((name.as_str(), stamps.channel, stamps.series.clone()))
+            } else {
+                None
+            }
+        })
+    }
+
     fn bias_sources(
         &self,
         bias: &[f64],

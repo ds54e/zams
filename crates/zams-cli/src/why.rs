@@ -2,6 +2,7 @@ use crate::{
     deck::{load_inputs, LoadedDeck, ModelCache},
     number, parse_flags_with_inputs, Result,
 };
+use std::io::Write as _;
 use std::path::Path;
 use zams_solve::{linear::Backend, Config, ConstraintAnalysis};
 
@@ -35,7 +36,7 @@ Static inspection exits successfully after reporting its findings. A failed live
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| crate::help::is_help(a)) {
-        println!("{HELP}");
+        writeln!(std::io::stdout(), "{HELP}")?;
         return Ok(());
     }
     if args.iter().any(|a| a == "--spec") {
@@ -69,7 +70,7 @@ fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
         |_| Ok("--netlist"),
     )?
     else {
-        println!("{HELP}");
+        writeln!(std::io::stdout(), "{HELP}")?;
         return Ok(());
     };
     if flags.get("--format").is_some_and(|s| s != "json") {
@@ -162,7 +163,7 @@ fn evaluate(
     };
     inspect(&mut deck, flags, Solve::Selected(analysis), time, report)?;
     if live && !report.enabled {
-        println!("Live {analysis:?} solve completed.");
+        writeln!(std::io::stdout(), "Live {analysis:?} solve completed.")?;
     }
     Ok(())
 }
@@ -494,18 +495,28 @@ fn inspect_deck(
         ConstraintAnalysis::Jump | ConstraintAnalysis::Transient => c.transient_path_witness(),
     };
     let conflict = c.ideal_constraint_conflict(t, analysis);
-    println!("{analysis:?} at t={t} s");
+    writeln!(std::io::stdout(), "{analysis:?} at t={t} s")?;
     if let Some(names) = &floating {
-        println!("singular matrix: no DC path to ground at {names}");
+        writeln!(
+            std::io::stdout(),
+            "singular matrix: no DC path to ground at {names}"
+        )?;
     }
     if let Some(detail) = &structural {
-        println!("{detail}\n{}", c.structural_origins(detail, pattern, t));
+        writeln!(
+            std::io::stdout(),
+            "{detail}\n{}",
+            c.structural_origins(detail, pattern, t)
+        )?;
     }
     if let Some(detail) = &conflict {
-        println!("{detail}");
+        writeln!(std::io::stdout(), "{detail}")?;
     }
     if floating.is_none() && structural.is_none() && conflict.is_none() {
-        println!("No structural or ideal-conflict witness found.");
+        writeln!(
+            std::io::stdout(),
+            "No structural or ideal-conflict witness found."
+        )?;
     }
     Ok(())
 }

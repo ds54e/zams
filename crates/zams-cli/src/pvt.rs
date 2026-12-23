@@ -16,6 +16,7 @@ const HELP: &str =
 {corner} in flag values and deck paths expands to the corner name.
 For sim and pss, --threads (1..20) controls solver workers per job.
 For mc, --threads controls independent trials. See zams pvt mc --help.
+For rare failures add --high-sigma and --spec. Use --scaled-sigma for extrapolation only.
 pvt pss runs autonomous shooting at each voltage of the named DC voltage source
 (default Vctrl). Supply distinct, monotone voltages in volts. The output CSV
 includes peak-to-peak swing, half-swing amplitude and signed df/dV in Hz/V.
@@ -73,7 +74,7 @@ pub(crate) fn parse_corner(val: &str, names: &mut BTreeSet<String>) -> Result<(S
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
-        println!("{HELP}");
+        writeln!(io::stdout(), "{HELP}")?;
         return Ok(());
     }
     let mut args = args.into_iter();
@@ -91,7 +92,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         args.as_slice().first().map(String::as_str),
         Some("--help" | "-h")
     ) {
-        println!("{HELP}");
+        writeln!(io::stdout(), "{HELP}")?;
         return Ok(());
     }
     let mut jobs = None;
@@ -174,7 +175,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     // main maps ordinary analysis failures to status 1. Report invalid
     // destinations as usage errors here, before starting any workers.
     if let Err(e) = check_output_paths(&analysis, &corners) {
-        eprintln!("zams: {e}");
+        writeln!(io::stderr(), "zams: {e}")?;
         std::process::exit(2);
     }
     let jobs = jobs.unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from));
@@ -193,7 +194,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let grouped = json && !(profile && corners.len() == 1);
     let mut legacy = Vec::new();
     if grouped {
-        print!("{{{}\"corners\":[", crate::JSON_V1_PREFIX);
+        write!(io::stdout(), "{{{}\"corners\":[", crate::JSON_V1_PREFIX)?;
     }
     let mut failed = Vec::new();
     for batch in corners.chunks(jobs) {
@@ -215,9 +216,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .map_err(|e| format!("corner {name}: {e}"))?;
                 if grouped {
                     if name != &corners[0].name {
-                        print!(",");
+                        write!(io::stdout(), ",")?;
                     }
-                    print_corner(name, report, summary.and_then(|s| s.runs));
+                    print_corner(name, report, summary.and_then(|s| s.runs))?;
                     // Profile consumers also look up timings by corner name.
                     if profile && !matches!(name.as_str(), "corners" | "schema_version") {
                         legacy.push(format!(
@@ -228,17 +229,17 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     }
                 } else {
                     if !json && (output.status.success() || !output.stdout.is_empty()) {
-                        println!("[{name}]");
+                        writeln!(io::stdout(), "[{name}]")?;
                     }
                     io::stdout().write_all(&output.stdout)?;
                 }
                 if !output.stderr.is_empty() {
                     let message = String::from_utf8_lossy(&output.stderr);
                     if output.status.success() {
-                        eprintln!("[{name}] {message}");
+                        writeln!(io::stderr(), "[{name}] {message}")?;
                     } else {
                         let detail = message.strip_prefix("zams: ").unwrap_or(&message);
-                        eprintln!("zams: [{name}] {}", detail.trim_end());
+                        writeln!(io::stderr(), "zams: [{name}] {}", detail.trim_end())?;
                     }
                 }
                 if !output.status.success() {
@@ -249,11 +250,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         })?;
     }
     if grouped {
-        print!("]");
+        write!(io::stdout(), "]")?;
         for field in legacy {
-            print!(",{field}");
+            write!(io::stdout(), ",{field}")?;
         }
-        println!("}}");
+        writeln!(io::stdout(), "}}")?;
     }
     if failed.is_empty() {
         Ok(())
@@ -264,17 +265,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 
 // sim emits either a single report or a schema-v1 wrapper around a step
 // array. Forward the array verbatim so a sweep is never nested as one run.
-fn print_corner(name: &str, report: Option<&str>, runs: Option<&str>) {
-    print!("{{\"name\":{},\"runs\":", crate::quoted(name));
+fn print_corner(name: &str, report: Option<&str>, runs: Option<&str>) -> io::Result<()> {
+    write!(io::stdout(), "{{\"name\":{},\"runs\":", crate::quoted(name))?;
     let Some(text) = report else {
-        print!("[],\"failed\":true}}");
-        return;
+        write!(io::stdout(), "[],\"failed\":true}}")?;
+        return Ok(());
     };
     if let Some(runs) = runs {
-        print!("{runs}}}");
+        write!(io::stdout(), "{runs}}}")?;
     } else {
-        print!("[{text}]}}");
+        write!(io::stdout(), "[{text}]}}")?;
     }
+    Ok(())
 }
 
 // A canonical path covers symlinks and not-yet-created leaves. Existing

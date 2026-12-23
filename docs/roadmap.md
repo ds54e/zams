@@ -8,7 +8,7 @@ Check TRAL charge targets at source jumps and [OSDI startup](limits.md#transient
 
 Verify Xschem back-annotation, CACE checks and `.raw` and `.zwf` viewing from a clean install. Require live SKY130, GF180MCU and SG13G2 circuits to match references with zero skips.
 
-## v0.18.0 Real-silicon parasitic extraction
+## Real-silicon parasitic extraction
 
 Validate real parasitic extracts with 50,000–250,000 nodes. Limit memory
 spent on rejected pivots and reduce full DC factorizations on `c6288`
@@ -50,7 +50,7 @@ January 2027 is the earliest possible release. All four conditions must
 hold before graduation.
 
 1. Three consecutive minor releases preserve compatibility across the CLI,
-   exit codes, `zams.result/1`, `.zwf` and `RUNNER_V2`.
+   exit codes, `zams.result/1`, `.zwf` and `RUNNER_V3`.
 2. The full real-circuit corpus passes with zero skips.
 3. There are zero open P0 or P1 bugs.
 4. Independent external users have adopted Zams in their own workflows.

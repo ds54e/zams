@@ -15,8 +15,9 @@ zams compat amplifier.scs --json
 Use trusted decks. Checking sweep points can load native OSDI libraries.
 The report uses `schema_version: 1`. Its `dialect` is `spectre`, `hspice`,
 `ltspice` or `spice`. A `status` of `supported` (exit 0) means validation
-succeeded without solving. An `unsupported` report exits 1. Invalid arguments
-or an unreadable input file can exit 1 before a report is available.
+succeeded without solving. An `unsupported` report exits 1. An unreadable
+root deck exits 2 with a `zams.result/1` error report containing an empty
+`runs` array and a diagnostic naming the file.
 
 `supported_idioms` lists recognized features. `unsupported_count` counts
 unsupported entries in `cards`, including any unclassified input counted by
@@ -47,9 +48,16 @@ invalid options or empty windows. Exit 0 returns the following fields.
 | `truncated`, `omitted_signals` | Whether eligible signals were dropped and how many. |
 
 Each entry contains the recorded `name`, `min`, `max`, last sample `final`,
-unweighted sample `rms`, `swing` (maximum minus minimum), `transitions`
-and `clipped_or_nan`. A transition counts when adjacent finite samples
-differ by at least the larger of 1e-9 and 5% of the window's swing.
+`rms`, `swing` (maximum minus minimum), `transitions` and `clipped_or_nan`.
+
+On both print and accepted transient grids, `rms` uses the same time integral as
+`wave meas`. Each finite segment with endpoint values `a` and `b` contributes
+`dt * (a² + a*b + b²) / 3`. Divide the sum by the total segment duration
+and take the square root. Sweeps and windows with no finite
+segments retain the root mean square of the finite samples.
+
+Transitions count mid-swing crossings with hysteresis at 47.5% and 52.5%
+of the swing. A trace that begins at the midpoint counts its first departure.
 A swing of 1e-9 or less gives zero transitions. The flag marks nonfinite
 samples or overflow in the swing. The recording has no
 analog clipping thresholds. Nonfinite samples are excluded from aggregates

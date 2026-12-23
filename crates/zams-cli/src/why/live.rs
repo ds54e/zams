@@ -7,6 +7,7 @@ use crate::{
     wave::raw,
     Result,
 };
+use std::io::Write as _;
 use zams_solve::{linear::Backend, Circuit, ConstraintAnalysis};
 
 pub(super) fn plan<'a>(cards: &'a Cards, flags: &'a Flags, rc: Parasitics) -> Result<DeckPlan<'a>> {
@@ -127,7 +128,7 @@ pub(super) fn run(
     }
     if !report.enabled {
         for name in completed {
-            println!("Live {name} solve completed.");
+            writeln!(std::io::stdout(), "Live {name} solve completed.")?;
         }
     }
     Ok(())

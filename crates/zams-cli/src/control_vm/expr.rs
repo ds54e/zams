@@ -1,5 +1,6 @@
 //! Element-wise control expressions. Scalars broadcast, unrelated grids do not.
 use super::{Rc, Result, Scale, State};
+use std::io::Write as _;
 use zams_solve::{expr as core, Complex64 as Z};
 
 #[derive(Clone)]
@@ -303,7 +304,7 @@ impl State {
     }
     fn parse<'a>(&'a self, s: &'a str) -> Result<(Vector, &'a str)> {
         let mut parser = Parser {
-            state: self,
+            context: Context::Plot(self),
             s,
             depth: 0,
             before_colon: false,
@@ -325,7 +326,7 @@ impl State {
         while !rest.is_empty() {
             let lower = rest.to_ascii_lowercase();
             let mut parser = Parser {
-                state: self,
+                context: Context::Plot(self),
                 s: &lower,
                 depth: 0,
                 before_colon: false,
@@ -334,7 +335,7 @@ impl State {
             let n = rest.len() - parser.s.len();
             match result {
                 Err(e) if console && e.is::<UnknownVector>() => {
-                    eprintln!("warning: {e}");
+                    let _ = writeln!(std::io::stderr(), "warning: {e}");
                     // Only resume at a new operand, never inside a failed expression.
                     if parser.depth != 1
                         || parser
@@ -353,13 +354,41 @@ impl State {
     }
 }
 
+// Parse inactive expressions to visit references without evaluating functions,
+// allocating result vectors or assuming any particular signal values.
+pub(crate) fn check_expression(s: &str, check: impl Fn(&str) -> Result<()>) -> Result<()> {
+    let s = s
+        .trim()
+        .trim_matches(['\'', '"', '{', '}'])
+        .to_ascii_lowercase();
+    let mut parser = Parser {
+        context: Context::Check(&check),
+        s: &s,
+        depth: 0,
+        before_colon: false,
+    };
+    parser.expr(0, false)?;
+    if !parser.s.trim().is_empty() {
+        return Err(format!("unexpected expression suffix {}", parser.s).into());
+    }
+    Ok(())
+}
+
+enum Context<'a> {
+    Plot(&'a State),
+    Check(&'a dyn Fn(&str) -> Result<()>),
+}
+
 struct Parser<'a> {
-    state: &'a State,
+    context: Context<'a>,
     s: &'a str,
     depth: u32,
     before_colon: bool,
 }
 impl Parser<'_> {
+    fn radians(&self) -> bool {
+        matches!(self.context, Context::Plot(state) if state.radians)
+    }
     fn expect(&mut self, t: &str) -> Result<()> {
         if core::take(&mut self.s, t) {
             Ok(())
@@ -373,7 +402,7 @@ impl Parser<'_> {
             return Err("control expression too deep".into());
         }
         let mut a = if let Some((op, prec)) = core::prefix(&mut self.s, min) {
-            self.expr(prec, active)?.unary(op, self.state.radians)?
+            self.expr(prec, active)?.unary(op, self.radians())?
         } else {
             self.atom(active)?
         };
@@ -421,11 +450,12 @@ impl Parser<'_> {
             return Ok(v);
         }
         let lookup = |name: &str| {
-            if active {
-                self.state.lookup(name)
-            } else {
-                Ok(Vector::scalar(0.))
+            match self.context {
+                Context::Plot(state) if active => return state.lookup(name),
+                Context::Check(check) => check(name)?,
+                Context::Plot(_) => (),
             }
+            Ok(Vector::scalar(0.))
         };
         for axis in ["v-sweep", "i-sweep", "temp-sweep"] {
             if core::take(&mut self.s, axis) {
@@ -495,7 +525,7 @@ impl Parser<'_> {
                     "r" => "real",
                     _ => "db",
                 },
-                self.state.radians,
+                self.radians(),
             );
         }
         let first = self.expr(0, active)?;
@@ -505,7 +535,7 @@ impl Parser<'_> {
             }
             Vector::scalar(0.)
         } else if !core::take(&mut self.s, ",") {
-            first.unary(name, self.state.radians)?
+            first.unary(name, self.radians())?
         } else if name == "if" {
             self.branches(first, ",", active)?
         } else if name == "limit" {

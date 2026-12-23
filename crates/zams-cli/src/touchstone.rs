@@ -2,6 +2,11 @@
 mod mixed;
 mod parse;
 
+#[cfg(test)]
+pub(super) fn check_network(text: &str, ports: usize) -> Result<()> {
+    parse::read(text, ports).map(|_| ())
+}
+
 use crate::Result;
 use std::{
     collections::{hash_map::Entry, BTreeSet, HashMap},
@@ -67,6 +72,7 @@ impl Encoding {
     }
 }
 
+#[derive(PartialEq)]
 pub(super) struct Instance {
     pub clip: bool,
     pub name: String,
@@ -387,6 +393,41 @@ impl std::fmt::Display for Samples<'_> {
     }
 }
 
+// A distributed through with prompt reflections cannot be advanced by a
+// common reference-plane delay. Use its measured phase excursion to seed
+// the order search for an undelayed rational core. Only training samples
+// participate. Ignore weak entries and paths with transmission nulls.
+fn through_orders(n: usize, data: &[Z]) -> Option<[usize; 5]> {
+    let width = n * n;
+    let k = (0..width)
+        .filter(|k| k / n != k % n)
+        .max_by(|&a, &b| data[a].abs().total_cmp(&data[b].abs()))?;
+    let mut path = data[k..].iter().step_by(width);
+    let mut previous = *path.next()?;
+    let mut lag = 0.;
+    for &sample in path {
+        if previous.abs().min(sample.abs()) < 0.5 {
+            return None;
+        }
+        let step = previous * sample.conj();
+        lag += step.im.atan2(step.re);
+        previous = sample;
+    }
+    // Budget roughly one pole per radian plus room for dispersion and
+    // reflected paths. Vary the budget by one conjugate pair and try
+    // both parities, since a real pole can absorb the low-frequency loss.
+    let estimate = 8. + 1.2 * lag;
+    if lag < std::f64::consts::PI || estimate >= 64. {
+        return None;
+    }
+    let low = estimate as usize;
+    Some(if low > data.len() / width {
+        [low + 1, low, low + 2, low - 1, low - 2]
+    } else {
+        [low, low - 1, low - 2, low + 1, low + 2]
+    })
+}
+
 impl Samples<'_> {
     // Validate the decoded power waves before DC extrapolation, rational
     // fitting or enforcement can hide the offending measurement. Decimal
@@ -531,12 +572,29 @@ impl Samples<'_> {
         }
         let mut least = f64::INFINITY;
         let mut last_error = None;
-        for order in [0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 56, 64] {
-            if order > 2 * (hz.len() - 1) {
-                break;
+        let orders = [0, 1, 2]
+            .into_iter()
+            .map(|o| (o, false))
+            .chain(
+                through_orders(n, &train)
+                    .into_iter()
+                    .flatten()
+                    .map(|o| (o, true)),
+            )
+            .chain(
+                [3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 56, 64]
+                    .into_iter()
+                    .map(|o| (o, false)),
+            );
+        for (order, undelayed) in orders {
+            if order > 64 || order > 2 * (hz.len() - 1) {
+                continue;
             }
-            for delays in [None, Some(zero.as_slice())] {
-                match PassiveModel::fit(n, &hz, &train, order, delays) {
+            for delays in [None, Some(zero.as_slice())]
+                .into_iter()
+                .skip(usize::from(undelayed))
+            {
+                match PassiveModel::fit_with_validation(n, &hz, &train, order, delays, score) {
                     Ok(model) => {
                         let residual = score(&model);
                         if residual <= gate {

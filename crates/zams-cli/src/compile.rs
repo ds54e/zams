@@ -1,3 +1,4 @@
+use std::io::Write as _;
 mod sha256;
 use crate::{
     deck::LibraryRequest,
@@ -73,7 +74,7 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
     let out = compile_vams_for_osdi(&text, &opts)
         .map_err(|ds| crate::deck::vams_diagnostics(Path::new(src), ds))?;
     for diagnostic in &out.diagnostics {
-        eprintln!("{src}: {diagnostic}");
+        let _ = writeln!(std::io::stderr(), "{src}: {diagnostic}");
     }
     let va = out.analog_ir.emit_openvaf_va();
     let lifecycle = zams_osdi::Lifecycle::checked_ir(&va);
@@ -281,10 +282,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         ],
     )?
     else {
-        println!("{HELP}");
+        writeln!(std::io::stdout(), "{HELP}")?;
         return Ok(());
     };
-    println!("{}", tool_path(&build_cached(&flags, true)?.path).display());
+    writeln!(
+        std::io::stdout(),
+        "{}",
+        tool_path(&build_cached(&flags, true)?.path).display()
+    )?;
     Ok(())
 }
 
@@ -303,13 +308,9 @@ mod tests {
             verify_osdi_digest(&path, false)?;
             fs::remove_file(sidecar)?;
             fs::write(&path, b"replacement")?;
-            let error = crate::front::ModelRouter::libraries(
-                std::slice::from_ref(&path),
-                &Default::default(),
-                |_, _| panic!("unexpected native load"),
-            )
-            .err()
-            .unwrap();
+            let error = crate::front::ModelRouter::libraries(std::slice::from_ref(&path), false)
+                .err()
+                .unwrap();
             assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
             Ok(())
         })

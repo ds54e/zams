@@ -64,6 +64,13 @@ pub(in crate::analysis) struct Limit {
 }
 
 impl Limit {
+    pub(in crate::analysis) fn axis(&self) -> (usize, f64, f64) {
+        (
+            self.column,
+            self.threshold,
+            if (self.compare)(0., 1.) { 1. } else { -1. },
+        )
+    }
     pub fn passes(&self, values: &[u64]) -> bool {
         let v = f64::from_bits(values[self.column]);
         v.is_finite() && (self.compare)(v, self.threshold)

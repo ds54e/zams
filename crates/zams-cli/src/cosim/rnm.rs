@@ -5,33 +5,62 @@ use super::{
     EventLog, Map,
 };
 use crate::Result;
-use std::fmt::Write;
+use std::{collections::BTreeMap, fmt::Write};
 use zams_api::{AmsDriverHandle, AmsSignalId, AmsValue, BoundaryChange, PhysTime};
-use zams_solve::{AnalogSolverBridge, NortonPortId, NortonPublicationMode};
+use zams_solve::{AnalogSolverBridge, Node, NortonPortId, NortonPublicationMode};
 
+pub(super) type Receivers<'a> = BTreeMap<(usize, Node), Vec<&'a str>>;
+
+#[derive(Clone)]
+enum Stamp {
+    Ordinary(Source),
+    Rail,
+    Absolute { cap: f64 },
+}
+#[derive(Clone, Default)]
+struct Feedback {
+    reads_voltage: bool,
+    last: Option<(u64, u64, [u64; 4])>,
+    older: Option<(u64, u64, [u64; 4])>,
+    repeats: u64,
+}
+#[derive(Clone)]
 pub(super) struct Rnm {
+    feedback: Vec<(usize, usize, Feedback)>,
     first: usize,
     udn_words: usize,
     senses: Vec<(String, Option<u64>)>,
     explicit_crossings: Vec<bool>,
-    drives: Vec<(Source, Option<AmsValue>)>,
+    drives: Vec<(Stamp, Option<AmsValue>)>,
     words: Vec<(String, Option<u64>)>,
 }
 
 impl Rnm {
-    pub fn build(
-        map: &Map,
+    pub fn build<'a>(
+        map: &'a Map,
         groups: &mut [Island<'_>],
         first: usize,
+        mut receivers: Receivers<'a>,
     ) -> Result<(Self, Vec<(usize, NortonPortId)>)> {
         let mut ports = vec![];
         let mut senses = Vec::new();
-        for sense in &map.a2d_real {
+        let first_udn_sense = map.a2d_real.len() - map.udn;
+        for (index, sense) in map.a2d_real.iter().enumerate() {
             let (i, node) = islands::observe(groups, &sense.node, sense.island.as_deref())?;
             let reference = match &sense.reference {
                 Some(name) => islands::local_node(groups, i, name)?,
                 None => zams_solve::GROUND,
             };
+            // Explicit a2d_real and io_real receivers precede the implicit
+            // UDN host publications, which exist even for open-loop drivers.
+            if index < first_udn_sense {
+                for terminal in [node, reference] {
+                    receivers
+                        .entry((i, terminal))
+                        .or_default()
+                        .push(&sense.port);
+                }
+            }
             // An undriven unit-g_pub port publishes j_pub = V(pad) - V(ref),
             // including when a separate io_real driver supplies terminal current.
             let builder = &mut groups[i].builder;
@@ -48,7 +77,9 @@ impl Rnm {
         }
         let mut drives = Vec::new();
         let mut words = Vec::new();
-        for drive in &map.d2a_real {
+        let mut feedback = vec![];
+        let first_udn = map.d2a_real.len() - map.udn;
+        for (drive_index, drive) in map.d2a_real.iter().enumerate() {
             // Output-only pins have no voltage observer or crossing deadline.
             let (i, node) = islands::observe(groups, &drive.node, drive.island.as_deref())?;
             if let Some(expected) = &drive.ie_owner {
@@ -67,6 +98,49 @@ impl Rnm {
                 Some(name) => islands::local_node(groups, i, name)?,
                 None => zams_solve::GROUND,
             };
+            if let Source::Ee {
+                vdd,
+                reads_pad_voltage,
+                passive_receivers,
+                ..
+            } = &drive.source
+            {
+                if drive.dc.is_some() {
+                    return Err("EEnet requires the initial drive from SV".into());
+                }
+                let dd = match vdd {
+                    Some(name) => islands::local_node(groups, i, name)?,
+                    None => return_node,
+                };
+                if dd == node || (vdd.is_some() && dd == return_node) {
+                    return Err("invalid EEnet rails".into());
+                }
+                feedback.push((
+                    first_udn_sense + drive_index - first_udn,
+                    words.len(),
+                    Feedback {
+                        // Every receiver on this node closes the loop unless
+                        // the SV scan proved its entire fanout passive.
+                        reads_voltage: *reads_pad_voltage
+                            || receivers.get(&(i, node)).is_some_and(|ports| {
+                                ports.iter().any(|&port| !passive_receivers.contains(port))
+                            }),
+                        ..Feedback::default()
+                    },
+                ));
+                for rail in [dd, return_node] {
+                    let id = groups[i].builder.norton_port_between_with_ramp(
+                        node,
+                        rail,
+                        1.,
+                        f64::MAX,
+                        0.,
+                        drive.transition,
+                    )?;
+                    ports.push((i, id));
+                    drives.push((Stamp::Rail, None));
+                }
+            }
             let id = groups[i].builder.norton_port_between_with_ramp(
                 node,
                 return_node,
@@ -77,7 +151,12 @@ impl Rnm {
             )?;
             ports.push((i, id));
             drives.push((
-                drive.source.clone(),
+                if let Source::Ee { cap, .. } = drive.source {
+                    groups[i].builder.norton_capacitance(id, cap)?;
+                    Stamp::Absolute { cap }
+                } else {
+                    Stamp::Ordinary(drive.source.clone())
+                },
                 drive.dc.map(|(g, j)| AmsValue::norton(g, j)),
             ));
             words.extend(drive.source.ports().map(|name| (name.clone(), None)));
@@ -85,7 +164,11 @@ impl Rnm {
         Ok((
             Self {
                 first,
-                udn_words: 2 * map.udn,
+                feedback,
+                udn_words: map.d2a_real[first_udn..]
+                    .iter()
+                    .flat_map(|d| d.source.ports())
+                    .count(),
                 senses,
                 explicit_crossings: map
                     .a2d_real
@@ -155,6 +238,36 @@ impl Rnm {
         }
     }
 
+    // Only count sealed, adjacent, exact two-cycles. Converging regulators
+    // can change their drive on every delivery without repeating a state.
+    pub fn check_feedback(&mut self, tick: u64, gap: u64) -> Result<()> {
+        for (sense, word, watch) in &mut self.feedback {
+            // The host publishes V even for an open-loop driver. Keep its
+            // checkpoint slot, but never count its data edges as feedback.
+            if !watch.reads_voltage {
+                continue;
+            }
+            let Some(bits) = self.senses[*sense].1 else {
+                continue;
+            };
+            let drive = std::array::from_fn(|i| self.words[*word + i].1.unwrap_or_default());
+            let repeat = watch.last.is_some_and(|(last, v, d)| {
+                tick > last && tick - last <= gap && v != bits && d != drive
+            }) && watch.older.is_some_and(|(_, v, d)| v == bits && d == drive);
+            watch.repeats = if repeat { watch.repeats + 1 } else { 0 };
+            if watch.repeats >= 32 {
+                return Err(format!(
+                    "COSIM-OSC: EEnet {} repeats a two-cycle at tick {tick}",
+                    self.senses[*sense].0
+                )
+                .into());
+            }
+            watch.older = watch.last;
+            watch.last = Some((tick, bits, drive));
+        }
+        Ok(())
+    }
+
     pub fn reply(&self, frame: &mut String) -> Result<()> {
         for (_, bits) in &self.senses {
             write!(frame, " {:016x}", bits.ok_or("uninitialized RNM sense")?)?;
@@ -198,11 +311,10 @@ impl Rnm {
                         *last = Some(value);
                         continue;
                     }
-                    let ports = source
-                        .ports()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let ports = match source {
+                        Stamp::Ordinary(s) => s.ports().cloned().collect::<Vec<_>>().join(", "),
+                        _ => "EEnet".into(),
+                    };
                     return Err(format!(
                         "COSIM-DC-MISMATCH: {ports} at 0 ps: declared {dc:?}, DUT {value:?}"
                     )
@@ -229,11 +341,20 @@ fn dc_matches(declared: &AmsValue, actual: &AmsValue) -> bool {
     near(*g, *dg) && near(*j, *dj)
 }
 
-fn norton(source: &Source, mut next: impl FnMut() -> Result<f64>) -> Result<AmsValue> {
+fn norton(source: &Stamp, mut next: impl FnMut() -> Result<f64>) -> Result<AmsValue> {
     let (g, j) = match source {
-        Source::Norton { .. } => (next()?, next()?),
-        Source::Voltage { resistance, .. } => thevenin(next()?, *resistance)?,
-        Source::Thevenin { .. } => thevenin(next()?, next()?)?,
+        Stamp::Rail => (next()?, 0.),
+        Stamp::Absolute { cap } => {
+            let pair = (next()?, next()?);
+            if next()?.to_bits() != cap.to_bits() {
+                return Err("COSIM-EE-CAP: runtime capacitance changed".into());
+            }
+            pair
+        }
+        Stamp::Ordinary(Source::Ee { .. }) => unreachable!(),
+        Stamp::Ordinary(Source::Norton { .. }) => (next()?, next()?),
+        Stamp::Ordinary(Source::Voltage { resistance, .. }) => thevenin(next()?, *resistance)?,
+        Stamp::Ordinary(Source::Thevenin { .. }) => thevenin(next()?, next()?)?,
     };
     if g < 0. || !g.is_finite() || !j.is_finite() {
         return Err("invalid d2a_real Norton conductance or current".into());
@@ -274,6 +395,17 @@ fn record_word(
 
 impl Rnm {
     pub(super) fn save_latches(&self, out: &mut Vec<u8>) -> Result<()> {
+        for (_, _, f) in &self.feedback {
+            for p in [f.older, f.last] {
+                let (t, v, d) = p.unwrap_or((u64::MAX, 0, [0; 4]));
+                out.extend(t.to_le_bytes());
+                out.extend(v.to_le_bytes());
+                for x in d {
+                    out.extend(x.to_le_bytes());
+                }
+            }
+            out.extend(f.repeats.to_le_bytes());
+        }
         for (_, word) in self.senses.iter().chain(&self.words) {
             out.extend(word.ok_or("uninitialized RNM word")?.to_le_bytes());
         }
@@ -293,6 +425,17 @@ impl Rnm {
         fields: impl Iterator<Item = &'a str>,
     ) -> Result<()> {
         use super::checkpoint::word;
+        for (_, _, f) in &mut self.feedback {
+            for p in [&mut f.older, &mut f.last] {
+                let (t, v) = (word(input)?, word(input)?);
+                let mut d = [0; 4];
+                for x in &mut d {
+                    *x = word(input)?;
+                }
+                *p = (t != u64::MAX).then_some((t, v, d));
+            }
+            f.repeats = word(input)?;
+        }
         for (_, bits) in self.senses.iter_mut().chain(&mut self.words) {
             let raw = word(input)?;
             if !f64::from_bits(raw).is_finite() {

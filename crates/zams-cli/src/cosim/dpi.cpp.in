@@ -27,7 +27,14 @@ std::string reply;
 }
 
 void send_frame(Tick tick, const char *payload) {
-    if (!period && phase == Phase::Start && std::puts("\nZAMS_COSIM_RENEW_V1") < 0)
+    if (phase == Phase::Start) {
+        char digest[66];
+        if (std::puts("\n@OFFER@") < 0 || std::fflush(stdout) ||
+            !std::fgets(digest, sizeof digest, stdin) || std::strcmp(digest, "@DIGEST@\n"))
+            fail("V3 layout digest mismatch");
+        std::puts("\nZAMS_COSIM_RUNNER_V3 @DIGEST@");
+    }
+    if (!period && phase == Phase::Start && std::puts("\nZAMS_COSIM_RENEW_V3") < 0)
         fail("cannot advertise renewals");
     if (std::printf("\nZAMS_COSIM %llu%s%s\n", tick, payload ? " " : "",
                     payload ? payload : "") < 0 || std::fflush(stdout))

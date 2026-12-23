@@ -1189,7 +1189,14 @@ impl OsdiLibrary {
             });
             let cache = crate::QualificationCache::default();
             for (id, model) in library.models.iter().enumerate() {
-                let terminals: Vec<_> = (0..model.terminals as u32).collect();
+                // HiSIM_HV defaults to COSUBNODE=0. Substrate and temperature
+                // must be private until a card explicitly enables those ports.
+                let count = if model.name == "hisimhv_va" && model.terminals == 6 {
+                    4
+                } else {
+                    model.terminals
+                };
+                let terminals: Vec<_> = (0..count as u32).collect();
                 let builder = InstanceBuilder::allocate(&library, &[id])?.pop().unwrap();
                 if cache.disk_enabled() {
                     builder.setup_cached(
@@ -1300,6 +1307,11 @@ impl OsdiNodePair {
 }
 
 impl Model {
+    /// Descriptor identity survives a setup that grounds every temperature row.
+    pub(crate) fn has_thermal_port(&self) -> bool {
+        self.node_class.contains(&SlotClass::Thermal)
+    }
+
     unsafe fn read<N>(
         d: &DescriptorFields<N>,
         values: *const OsdiJacobianValue,
@@ -1374,9 +1386,10 @@ impl Model {
         if d.bound_step_offset != u32::MAX {
             value_slots.push(region::<f64>(d.bound_step_offset, 1, size)?)
         }
-        // SAFETY: Descriptor arrays and NUL-terminated strings live with the trusted library.
-        // array validates slice bounds and alignment. region checks each offset before use by an
-        // arena.
+        // SAFETY: The trusted library keeps its initialized arrays and NUL-terminated
+        // strings live. array checks alignment and representable lengths. num_terminals
+        // is bounded by num_nodes, including substrate and temperature pins. region
+        // checks each instance offset before an arena can use it.
         unsafe {
             let model_name = name(d.name)?;
             let mut nodes = Vec::new();
@@ -1433,6 +1446,11 @@ impl Model {
                         (model_name.as_str(), node_name.as_str()),
                         ("mosvar", "n")
                             | ("bsimbulk", "N1")
+                            // Verilog-A revision bae7b09, grounded NQS and trap equations.
+                            | ("bsimcmg_va","q")
+                            | ("asmhemt","trap1"|"trap2")
+                            | ("mvsg_cmc","tr"|"tr1"|"dtrapin2"|"gtrapin2"|"xt1"|"xt2")
+                            | ("hisimhv_va"|"hisimhv_n4_va"|"hisimhv_n5_va","qi"|"qb"|"qbd")
                             | ("vbic13_4t", "xf1" | "xf2")
                             | ("hicumL2va", "xf1" | "xf2" | "xf" | "n1" | "n2")
                             | ("PSP103VA" | "PSP103TVA" | "PSPNQS103VA", "NOI")

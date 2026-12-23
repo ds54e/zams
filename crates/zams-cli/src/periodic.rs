@@ -1,4 +1,5 @@
 //! Periodic shooting analyses on a SPICE transient deck.
+use std::io::Write as _;
 pub(super) mod autonomous;
 pub(crate) mod noise;
 mod phase_noise;
@@ -306,7 +307,10 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         ]);
     }
     let Some(mut flags) = parse_flags(args, &allowed)? else {
-        println!("Usage: zams {cmd} --netlist FILE [OPTIONS]\n\n{HELP}");
+        writeln!(
+            std::io::stdout(),
+            "Usage: zams {cmd} --netlist FILE [OPTIONS]\n\n{HELP}"
+        )?;
         return Ok(());
     };
     let get = |k: &str| flags.get(k).ok_or_else(|| format!("missing {k}"));
@@ -360,10 +364,10 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         require_dc_start(&deck, cmd)?;
         let (orbit, output) = options.shoot(&deck)?;
         let swing = autonomous::swing(&orbit, output);
-        eprintln!(
+        writeln!(std::io::stderr(),
             "period_s={:.15e} f0_hz={:.15e} swing_pp={swing:.15e} amplitude={:.15e} newton_iterations={} scaled_closure={:.8e}",
             orbit.period, orbit.period.recip(), swing / 2., orbit.newton_iterations, orbit.closure_error
-        );
+        )?;
         return write_pss(
             &flags,
             options.probe.to_string(),
@@ -425,11 +429,12 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     };
     resistances.advance(&mut sim, start)?;
     let orbit = shoot(&sim, period, &flags, &resistances)?;
-    eprintln!(
+    writeln!(
+        std::io::stderr(),
         "newton_iterations={} scaled_closure={:.8e}",
         orbit.newton_iterations(),
         orbit.closure_error()
-    );
+    )?;
     if cmd == "pss" {
         return write_pss(
             &flags,

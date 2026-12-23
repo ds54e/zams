@@ -643,6 +643,7 @@ fn foundry_levels_preserve_polarity_and_native_models() {
         ("54.0", "bsim4_ecl", ["NMOS", "PMOS"]),
         ("103.60", "psp103va", ["NMOS", "PMOS"]),
         ("72", "bsimcmg_va", ["NMOS", "PMOS"]),
+        ("73", "hisimhv_va", ["NMOS", "PMOS"]),
         ("77", "bsimbulk", ["NMOS", "PMOS"]),
         ("70", "bsimsoi_va", ["NMOS", "PMOS"]),
         ("8", "hicuml2va", ["NPN", "PNP"]),

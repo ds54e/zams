@@ -89,7 +89,14 @@ fn summary_windows_and_recorded_axes() {
         ] {
             assert_eq!(s[key].number(), n);
         }
-        assert!((s["rms"].number() - (41f64 / 3.).sqrt()).abs() < 1e-5);
+        // In time, integrate the -3 to 4 ramp and the 4 V plateau.
+        // AC and DC sweeps use the three discrete samples.
+        let mean_square: f64 = if kind == "tran" {
+            (13. / 3. + 16.) / 2.
+        } else {
+            41. / 3.
+        };
+        assert!((s["rms"].number() - mean_square.sqrt()).abs() < 1e-5);
         assert!(matches!(s["clipped_or_nan"], Json::False));
     }
 }

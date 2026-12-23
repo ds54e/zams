@@ -123,8 +123,8 @@ rules and failure responses for compatibility checks, summaries and live solves.
 | Analysis `--format json`, `cosim --sweep --format json`, `wave query --format json` | `schema_version: 1` with ordered `columns` and `rows`. Each row is an array in column order. Missing numeric cells use null and appear blank in CSV. |
 | `sim --json-out -` | `schema_version: 1` with a transient summary including `tstop`, `t_last` and analysis statistics, or a `runs` array for steps. With `--json-out FILE`, stdout retains the waveform. PVT groups runs by named `corners`. |
 | `sim --soa` | One monitor object with `schema_version: 1` or an ordered array of such objects. |
-| `check --json` | `schema_version: 1`, boolean `passed`, counts `total`, `failed`, `completed` and ordered `cases`. Each case carries `name`, `status`, `max_abs_error`, `determinism_0_ulp`, `csv_sha256` and `wall_s`. Unavailable evidence can be null. |
-| `compat DECK --json` | `schema_version: 1` with dialect and per-card diagnostics. A `supported` report exits 0 and an `unsupported` report exits 1. |
+| `check --json` | `schema_version: 1`, boolean `passed`, counts `total`, `failed`, `completed` and ordered `cases`. Each case carries `name`, `status`, `max_abs_error`, `determinism_0_ulp`, `csv_sha256` and `wall_s`. FAIL and INCONCLUSIVE cases include `diagnostics`. Unavailable evidence can be null. An unreadable manifest returns `zams.result/1` and exits 2. |
+| `compat DECK --json` | `schema_version: 1` with dialect and per-card diagnostics. A `supported` report exits 0 and an `unsupported` report exits 1. An unreadable root deck returns `zams.result/1` and exits 2. |
 | `wave summary FILE.zwf --json` | `schema: zams.wave_summary/1` and `schema_version: 1` with `status: PASS`, axis bounds, point count and signal statistics on success or `status: ERROR` and `error` on failure (exit 1). |
 | `why DECK --live --json` | `schema: zams.why/1` and `schema_version: 1` with `status` and ranked `causes`. Only `pass` exits 0. Both `fail` and `refusal` exit 1. |
 | `pdk doctor --format json` | `schema: zams.pdk_doctor/1` and `schema_version: 1`. Read `ok`, `status` (`pass` or `fail`), `tools` and `pdks`. A full inventory includes `models`, `osdi_dir` and `cache_dir`. Failures include `error` and `hint`. Early failures can omit the inventory. Legacy discovery can return exit 0 with `ok: false`. |
@@ -193,52 +193,67 @@ rows per group, at most 16 MiB of label bytes). Reject invalid lengths,
 offsets, encodings and checksum mismatches. Readers also accept `XWF2FNV!`
 without the metadata checksum and `XWF2END!` without any checksums.
 
-## RUNNER_V2 wire protocol
+## RUNNER_V3 wire protocol
 
-For an external runner, select `--digital-protocol v2` to require V2.
-`auto` allows a V1 fallback during discovery. The runner advertises
-`ZAMS_COSIM_RUNNER_V2` via `--protocol-v2` or its default `--protocol` probe.
-Unknown version banners and contradictory probe replies fail negotiation.
-A dedicated V2 selection uses `--v2`. Exchange frames on stdio, keep logs on
-stderr and flush each line. A protocol error after negotiation fails the run.
+External cmd, Veryl and Celox runners must answer `--protocol` with exactly
+`ZAMS_COSIM_RUNNER_V3`, LF and exit status zero. The host invokes `--stdio`
+with `--quantum-fs N` and ordered bindings. Keep logs on stderr and flush
+each line. All peers use the following canonical ASCII layout offer.
 
-Every line contains the exact ASCII prefix `ZAMS_COSIM_RUNNER_V2`, one
-space, two lowercase hex digits per payload byte and LF. The host limits
-incoming lines to 64 MiB before LF. All multibyte payload fields are
-**big-endian**. Tags below are single ASCII bytes before hex encoding.
+```text
+ZAMS_COSIM_RUNNER_V3 07 1000 0 pad:I:R:64:0000000000000000 up,dn,g,j,c:O:N:320:3d719799812dea11
+```
 
-1. The runner sends `C` and a u8 capabilities mask. The host replies with
-   `R` and a u8 mask required by the configured input and output bindings.
-   Bits `0x01`, `0x02` and `0x04` mean four-state logic, real ports and
-   Norton nets. The host tolerates advertised bit `0x08` and never requires
-   it. Higher bits or missing required capabilities fail negotiation.
-2. The host sends Sense (`S`), u64 tick, u32 input port count and typed values
-   in binding order. The runner replies with Drive (`D`), the same tick, u32
-   output port count and its typed values. Counts refer to ports, including
-   one per vector or Norton pair. No port names travel in these frames.
-3. Start at tick zero. The host advances to the next event deadline or the
-   next sample period capped at the stop tick. Ticks are integer multiples
-   of the configured quantum (default 1 ps). After Drive at the stop tick
-   the host closes the runner's stdin and expects EOF on stdout.
+Separate fields with one space. The capability mask 07 includes four-state
+logic (01), binary64 (02) and electrical contributions (04). Next come
+the decimal tick size in femtoseconds and split flag (0 or 1). Each input,
+then each output, contributes `name:direction:kind:width:C` in binding order.
+C is the fixed capacitance in farads as 16 lowercase binary64 hex digits,
+zero for other ports. A group of carrier names uses commas.
+
+The host checks the whole line and replies with the lowercase SHA-256 hex
+digest of the offer excluding LF. The runner verifies and echoes the digest.
+SV and DPI harnesses and the VPI shim prefix the echo with
+`ZAMS_COSIM_RUNNER_V3 ` to separate it from DUT output. The VPI socket also
+starts with the version on its own line. Every message ends with LF.
+Any disagreement aborts before Sense. Old checkpoint images are incompatible.
+
+Stdio data lines start with `ZAMS_COSIM_RUNNER_V3 `, followed by two
+lowercase hex digits per payload byte and LF. The host limits incoming
+data lines to 64 MiB before LF. Multibyte fields are **big-endian**.
+Tags are single ASCII bytes before hex encoding.
+
+1. The host sends Sense (`S`), u64 tick, u32 input count and typed values.
+   The runner replies with Drive (`D`), the same tick, u32 output count
+   and values. Counts include one per vector or electrical contribution.
+   Split mode appends two additional groups of output logic snapshots.
+2. Start at tick zero. Advance to the next event deadline or sample period,
+   capped at the stop tick. After the last Drive the host closes stdin
+   and expects EOF on stdout and a successful process exit.
 
 | Value tag | Payload after tag |
 | --- | --- |
 | `L` | Positive u32 width W, then ceil(W/64) u64 words of the A plane followed by as many B words. Low words come first within a plane. Unused high bits are zero. Bit pairs (A,B) 00, 10, 01, 11 represent 0, 1, Z, X respectively. |
 | `R` | One finite IEEE 754 binary64, preserving signed zero. |
-| `N` | Two finite binary64 values, conductance G in siemens (G ≥ 0) followed by current in amperes. |
+| `N` | Five finite binary64 words in order Gup, Gdn, G (siemens), J (amperes), C (farads). Only J may be negative. Plain Norton pairs have zero rail legs and zero C. |
 
-For a logic-only map the runner can offer all three features and receive a
-request for logic alone. The following lines are in runner-then-host order.
-
-```text
-ZAMS_COSIM_RUNNER_V2 4307
-ZAMS_COSIM_RUNNER_V2 5201
-```
+An electrical pad senses the solved voltage as `R`. The analog solver stamps
+all three conductances together, injects J and keeps C connected in Hi-Z.
 
 Reject malformed hex, missing LF, premature EOF, unexpected tags, incorrect
 ticks, counts, types or widths, nonzero padding, trailing bytes and output
 after the last Drive. See the [wire fixtures](../crates/zams-cli/tests/v013_runner_v2_host.rs)
 for complete exchanges including a 129-bit port.
+
+### Paired RNM accuracy
+
+The [paired-view gate](../crates/zams-cli/tests/v033_eenet_svrnm.rs)
+executes the same closed-loop PLL, SAR, LDO and pad with each view.
+Droop errors use transistor droop depth. Settling uses the final 2% band.
+Both errors and PLL frequency error must be within 1.5%, and SAR codes
+must match exactly. Voltage deadband may consume at most a tenth of the
+droop budget. Run `scripts/check_m33_release.sh` with the PSP103 bundle
+and Xezim for the additional release checks.
 
 ## OSDI 0.4 and 0.5 support policy
 

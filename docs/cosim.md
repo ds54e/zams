@@ -146,18 +146,17 @@ assignments in the preprocessed top. The design supplies the mask values.
 
 ## Runner protocol and backend parity
 
-`ZAMS_COSIM_RUNNER_V2` is the default protocol for Celox and
-Veryl. The runner advertises its capabilities and Zams requests the ones
-needed by the pin map. At each tick Zams sends a Sense frame and the runner
-returns a Drive frame for that tick. Xezim and Icarus use their own simulator
-interfaces to exchange the same boundary values.
+All peers use [ZAMS_COSIM_RUNNER_V3](contract-v1.md#runner_v3-wire-protocol).
+Both sides verify capabilities, tick size,
+split mode, ordered ports, widths and capacitances using a SHA-256 digest.
+Failed probes stop the run. Regenerate old checkpoints.
 
 | Backend | Four-state logic (`0/1/X/Z`) | `wreal`/real | Norton contributions |
 | --- | --- | --- | --- |
 | Xezim | SV logic | SV real or packed binary64 | Native nettype with SV sync, portable lowering with VPI |
 | Icarus VPI | VPI logic vectors | Binary64 words | Portable lowering |
-| Celox | V2 logic vectors | SV real or packed binary64 | V2 conductance and current pair, or one direct scalar SV driver |
-| Veryl | V2 logic vectors up to 64 bits | Packed 64-bit carriers | V2 pair of packed 64-bit carriers |
+| Celox | V3 logic vectors | SV real or packed binary64 | V3 conductance and current pair, or one direct scalar SV driver |
+| Veryl | V3 wide logic vectors | Packed 64-bit carriers | V3 pair of packed 64-bit carriers |
 
 For Celox and Veryl, a scalar `io_udn` entry with `"port":"pad"` binds the
 voltage input `pad` and the conductance and current outputs `pad__g` and
@@ -179,11 +178,8 @@ direct empty ANSI analog stubs such as `u_rc.vin` through `acmi`. Use scalar
 logic ports and named connections to simple signals, and map every connected
 stub pin. For nested stubs or multiple drivers, use Xezim or Icarus.
 
-The [cross-backend parity matrix](../crates/zams-cli/tests/v013_cross_backend_parity.rs)
-drives one sampled circuit through each available backend and compares event
-logs, XWF2 waveforms and scoped FST traces byte for byte against the
-runner-core reference. The circuit exercises X and Z drive behavior, real
-sampling thresholds and the voltage produced by a resolved Norton load.
+The [parity test](../crates/zams-cli/tests/v013_cross_backend_parity.rs)
+compares events, XWF2 and scoped FST bytes across backends.
 
 For a runner, bind a real port with `sample:real` or `sample:wreal` and a
 resolved contribution with `g,i:norton_net`. For example,
@@ -191,36 +187,50 @@ resolved contribution with `g,i:norton_net`. For example,
 wire order. The pair carries conductance in siemens followed by injected
 current in amperes. The host supplies the sensed voltage separately.
 
-Use `--digital-protocol auto` to try `--protocol-v2` first and then
-`--protocol`. A V1-only runner keeps its original event arguments.
-Use `--digital-protocol v2` to require V2 or `--digital-protocol v1` to
-force V1. Celox and Veryl use V2 for split pads. With `--split`, the Drive
-frame appends two snapshots of the logic outputs in binding order, one before
-input delivery and one after combinational settling before the clock commit.
-ADC samples use V1. A failed V2 handshake
-stops the run. For custom `cmd` controllers, specify `--digital-protocol auto`
-to enable negotiation.
+With `--split`, Drive appends two snapshots of the logic outputs in
+binding order, one before input delivery and one after combinational
+settling before clock commit. ADC strobe and code bind as logic outputs.
+Use `--standalone` for interactive runner debugging.
 
-Both companion runners print `ZAMS_COSIM_RUNNER_V2` for `--protocol` and
-`--protocol-v2`. To use the standalone text commands or the original event
-stream directly, pass `--protocol-version 1`. Check the selection with
-`--protocol-version 1 --protocol`, which prints `ZAMS_COSIM_RUNNER_V1`.
+## Supply-aware EEnet pads
+
+Use a direct continuous assignment.
+
+```systemverilog
+import zams_norton_pkg::*;
+module driver(input logic en, inout EEnet pad);
+  assign pad = ee_supply(en, 1.0, 10.0, 1.0e-12);
+endmodule
+```
+
+Bind `pad` with `acmi` or `io_udn`. The bidirectional ConnectModule infers
+physical `vdd` and `vss` from the instance and island. Set `domain` if ambiguous.
+
+`ee_supply(en, alpha, R, C)` connects the pad to live rails with conductances
+α/R to VDD and (1−α)/R to VSS for 0 ≤ α ≤ 1. Intermediate fractions draw
+divider current even without a load.
+`ee_abs(en, V, R, C)` injects V/R with conductance 1/R to the return.
+Enabled drivers require R > 0. MNA solves loading and rail currents together.
+The host supplies `pad.V`. Contributions sum in canonical order per coordinate.
+
+C is a nonnegative literal in farads, summed even for disabled drivers.
+Hi-Z preserves charge. Varying C fails with `COSIM-EE-CAP`.
+Zams checks `pad.V` reads and same-node logic or real receivers for exact
+two-cycles (`COSIM-OSC`). It skips only receivers proven unused or feeding
+only simple `assign` chains that never reach a pad driver.
+
+Procedural writes, delayed assignments, foreign nettypes, child inout drives,
+`.*` and hierarchical pad references fail with `COSIM-SV-UNSUPPORTED`.
+Zams also rejects force, alias, tran and bind, even in `--define` values.
+Recursive includes need readable, quoted paths even in conditional code.
+Celox accepts one direct scalar driver per pad. Put voltage reads on a
+separate wire.
 
 ## SystemVerilog electrical nets with Xezim
 
-The six-field `zams_norton_pkg::norton_net` is incompatible with Cadence
-`EE_pkg` because it uses one analog voltage host and requires `R > 0` for
-each enabled Thevenin driver.
-
-Import `zams_norton_pkg::*` and declare each electrical
-pad as `inout norton_net`. Keep the existing `io_udn` or `acmi` mapping.
-The IE report labels each Norton-to-electrical crossing `N2E`.
-
-With `--digital-backend xezim`, native `io_udn` ports support struct-valued
-`?:` drivers starting in Xezim 0.11.8. The CLI checks the selected binary
-with `-V`. Older or unrecognized versions and portable lowering
-(`"portable_udn": true` or Icarus) report `COSIM-UDN-TERNARY`. Pass the
-enable to `norton_thv` or `norton_isrc` directly for compatibility. See the [Norton divider](#do-this-first).
+Use `zams_norton_pkg::norton_net` for pads without fixed C. Each enabled
+Thevenin driver requires R > 0. Pass enable directly to `norton_thv` or
+`norton_isrc`. The host supplies the voltage. See the [divider](#do-this-first).
 
 Xezim 0.11.8 still has two limitations. VPI can leave native UDNs at
 zero, so `--sync auto` uses SV for these ports unless the tick is 1 fs.
@@ -344,7 +354,7 @@ run the following with `celox-cosim` on your path.
 ```sh
 cd tools/zams-cosim-celox/tests/hdl
 printf 'step\nstep tick=1 clear_n=1\nsave_state\n' | \
-  celox-cosim --protocol-version 1 --lang mixed -s Outer -f hierarchy.f -D INVERT=0 \
+  celox-cosim --standalone --lang mixed -s Outer -f hierarchy.f -D INVERT=0 \
   hierarchy.veryl pll/rtl/divider.veryl
 ```
 
@@ -375,9 +385,9 @@ Verilator separately.
 In GitHub Actions, opt in to install companion runners with the CLI.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.17.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.18.0
   with:
-    version: v0.17.0
+    version: v0.18.0
     cosim-runners: 'true'
 ```
 

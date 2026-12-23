@@ -87,11 +87,11 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
+0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
 if not REQUIRED.issubset(headings) or len(re.findall(r"^## ", changelog, re.M)) != len(headings):
-    fail("expected all 25 releases through 0.17.0 and only stable CHANGELOG headings")
+    fail("expected all 26 releases through 0.18.0 and only stable CHANGELOG headings")
 for banned_cl in ("v0.3.0 (draft)", "in preparation", "still report 0.2.0"):
     if banned_cl in changelog or banned_cl in readme:
         fail(f"Stale draft phrase found in README/CHANGELOG: {banned_cl!r}")
@@ -134,7 +134,7 @@ for rel in checked_docs:
 
 # Keep the retired Zams UDN vocabulary out of public docs and crate sources.
 retired_udn = re.compile(
-    r'EEnet|EEstruct|EEresolv|EEDriver|EE2E|zams_ee_pkg|portable_ee|ee_thv|ee_isrc|ee_host|_eenet_'
+    r'EEstruct|EEresolv|EEDriver|EE2E|zams_ee_pkg|portable_ee|ee_thv|ee_isrc|ee_host'
 )
 # Existing test identifiers are part of the regression baseline. Only mask
 # the identifier itself, so the signature, body and comments remain checked.
@@ -335,7 +335,7 @@ if not rows or [f"  {name:<10} {desc}" for name, desc in rows] != [
     fail("Refresh docs/cli-help.txt from zams --help")
 
 primary = set(re.findall(r"^  ([a-z]+) +", topics["--help"], re.M))
-if len(primary) != 18 or any(f"{cmd} --help" not in topics for cmd in primary):
+if len(primary) != 20 or any(f"{cmd} --help" not in topics for cmd in primary):
     fail("incomplete primary command help")
 if topics["--version"] != f"zams {ver}\n" or not docs["llms.txt"].startswith(f"# Zams {ver}\n"):
     fail("CLI transcript or llms.txt version mismatch")

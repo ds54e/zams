@@ -152,13 +152,13 @@ endmodule\n",
         "pins.json",
         r#"{"schema_version":2,"auto_connect":false,"io_udn":[{"port":"pad","node":"pad"}]}"#,
     );
-    // A native-only driver must be rejected during portable lowering,
+    // A second host must be rejected by the common electrical allowlist,
     // before simulator launch, even on hosts without Xezim installed.
     case.write(
         "native.sv",
         "import zams_norton_pkg::*;
 module dut(inout norton_net pad);
-  assign pad = norton_pair(0.005, 0.006);
+  assign pad = norton_host(1.0);
 endmodule\n",
     );
     let rejected = case.run(&[
@@ -179,9 +179,38 @@ endmodule\n",
     ]);
     assert!(
         !rejected.status.success()
-            && String::from_utf8_lossy(&rejected.stderr).contains("COSIM-UDN-DRIVER"),
+            && String::from_utf8_lossy(&rejected.stderr).contains("COSIM-UDN-DRIVER")
+            && String::from_utf8_lossy(&rejected.stderr).contains("COSIM-SV-UNSUPPORTED"),
         "{rejected:?}"
     );
+    // A resolved pair is a valid ordinary driver on the portable path.
+    if available("iverilog") && available("vvp") {
+        case.write(
+            "pair.sv",
+            "`timescale 1ps/1fs
+import zams_norton_pkg::*;
+module dut(inout norton_net pad);
+  assign pad = norton_pair(0.005, 0.006);
+endmodule\n",
+        );
+        let out = case.success(&[
+            "cosim",
+            "dut.sp",
+            "pair.sv",
+            "--top",
+            "dut",
+            "--connect",
+            "pins.json",
+            "--digital-backend",
+            "icarus",
+            "--sync",
+            "vpi",
+            "--probe",
+            "v(pad)",
+            "--no-wave",
+        ]);
+        voltage(&out, "pad", 1.);
+    }
     if !available("xezim") {
         return;
     }

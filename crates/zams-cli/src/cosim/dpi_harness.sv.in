@@ -12,15 +12,18 @@ module zams_cosim_harness(input bit [1:0] request, output bit changed);
     @TOP@ dut(@CONNECTIONS@);
     @BINDINGS@
     assign changed = @WATCH@ != previous;
-    initial begin
-        @CHECK_WIDTHS@
-    end
+    bit checked;
 
     // Resume in the active region so a coincident clock NBA sees the reply.
     // DRIVE runs in a separate eval after all same-time NBAs have settled.
     initial forever begin
         @(request);
         if (request == 1) begin
+            // The first idle eval has settled all resolver outputs.
+            if (!checked) begin
+                @CHECK_WIDTHS@
+                checked = 1;
+            end
             frame = zams_open(zams_tick($time));
             // Reject four-state inputs before Verilator coerces them to zero.
             for (int i = 0; i < $bits(reply); i++)

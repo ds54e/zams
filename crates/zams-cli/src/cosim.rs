@@ -13,6 +13,7 @@ mod incremental;
 mod io;
 mod islands;
 mod jitter;
+mod layout;
 mod output;
 mod timing;
 pub(crate) use islands::address;
@@ -179,6 +180,42 @@ impl RealPort {
     }
 }
 
+impl Map {
+    fn peer_offer(&self, quantum: Tick) -> String {
+        let logic = |ports: &[Port]| {
+            ports
+                .iter()
+                .map(|p| format!("{}:{}", p.name, p.nodes.len()))
+                .collect::<Vec<_>>()
+        };
+        let mut inputs = logic(&self.a2d);
+        inputs.extend(self.a2d_real.iter().map(|s| format!("{}:real", s.port)));
+        let mut outputs = logic(&self.d2a);
+        for d in &self.d2a_real {
+            match &d.source {
+                map::Source::Ee { names, cap, .. } => {
+                    outputs.push(format!("{}:ee={:016x}", names.join(","), cap.to_bits()))
+                }
+                map::Source::Norton { g_port, j_port } => {
+                    outputs.push(format!("{g_port},{j_port}:norton_net"))
+                }
+                source => outputs.extend(source.ports().map(|name| format!("{name}:real"))),
+            }
+        }
+        if let Some(adc) = &self.adc {
+            outputs.extend([
+                format!("{}:1", adc.strobe),
+                format!("{}:{}", adc.code, self.adc_width),
+            ]);
+        }
+        layout::offer(quantum.fs(), !self.io.is_empty(), &inputs, &outputs)
+    }
+}
+fn layout_digest(offer: &str) -> String {
+    use zams_cli::pdk_install::{hex, sha256_bytes};
+    hex(&sha256_bytes(offer.as_bytes()))
+}
+
 fn harness(
     map: &Map,
     top: &str,
@@ -217,7 +254,8 @@ fn harness(
     let mut deliver = String::new();
     if map.portable_udn {
         decl.push_str(
-            "wire [63:0] canary_g, canary_j;
+            "wire [63:0] canary_g, canary_j, cup, cdn, cc;
+            __zams_ee_resolve #(2) charge_check({zams_norton_pkg::ee_supply(1,0.25,2.0,0.25),zams_norton_pkg::ee_abs(0,2.0,0.0,0.5)},cup,cdn,,,cc);
             __zams_norton_resolve #(6) canary({
                 zams_norton_pkg::norton_thv(1, 2.0, 4.0),
                 zams_norton_pkg::norton_thv(0, 1.0, 0.0),
@@ -227,11 +265,13 @@ fn harness(
                 zams_norton_pkg::norton_isrc(1, -1e16)}, canary_g, canary_j);\n",
         );
         checks
-            .push_str("#0; if (canary_g !== $realtobits(0.25) || canary_j !== $realtobits(1e-12))");
+            .push_str("#0; if (cup !== $realtobits(0.125) || cdn !== $realtobits(0.375) || cc !== $realtobits(0.75) || canary_g !== $realtobits(0.25) || canary_j !== $realtobits(1e-12))");
     } else if map.udn != 0 {
         decl.push_str(
             "import zams_norton_pkg::*;
             norton_net canary;
+            assign canary = ee_supply(1,0.25,2.0,0.25);
+            assign canary = ee_abs(0,2.0,0.0,0.5);
             assign canary = norton_host(3.0);
             assign canary = norton_thv(1, 2.0, 4.0);
             assign canary = norton_thv(0, 1.0, 0.0);
@@ -243,7 +283,7 @@ fn harness(
         checks.push_str(
             r#"
             #0;
-            if (canary.role !== NORTON_HOST || $realtobits(canary.V) !== $realtobits(3.0)
+            if ($realtobits(canary.C) !== $realtobits(0.75) || $realtobits(canary.up) !== $realtobits(0.125) || $realtobits(canary.down) !== $realtobits(0.375) || canary.role !== NORTON_HOST || $realtobits(canary.V) !== $realtobits(3.0)
                 || $realtobits(canary.G) !== $realtobits(0.25)
                 || $realtobits(canary.J) !== $realtobits(1e-12))"#,
         );
@@ -253,7 +293,7 @@ fn harness(
             r#"
                 $fatal(1, "COSIM-UDN-BACKEND: norton_net resolution failed");
             `ifndef ZAMS_VPI
-            else $display("\nZAMS_COSIM_UDN_V1");
+            else $display("\nZAMS_COSIM_UDN_V3");
             `endif
         "#,
         );
@@ -273,6 +313,15 @@ fn harness(
     }
     for (k, port) in map.udn_ports().iter().enumerate() {
         let i = map.packed_senses().len() + k;
+        let ee = matches!(
+            map.d2a_real[map.d2a_real.len() - map.udn + k].source,
+            map::Source::Ee { .. }
+        );
+        let fields: &[&str] = if ee {
+            &["up", "down", "G", "J", "C"]
+        } else {
+            &["G", "J"]
+        };
         if map.portable_udn {
             let (base, index) = port
                 .port
@@ -282,7 +331,8 @@ fn harness(
                 });
             let pin = format!("__zams_norton_{base}_{index}");
             connections.named.push(format!(".{pin}_v(real_sense_{i})"));
-            for field in ["g", "j"] {
+            for field in fields {
+                let field = field.to_ascii_lowercase();
                 let wire = format!("real_drive_{}", watched_signals.len());
                 writeln!(decl, "wire [63:0] {wire};").unwrap();
                 connections.named.push(format!(".{pin}_{field}({wire})"));
@@ -299,17 +349,18 @@ fn harness(
             format!("dut.{}", port.port)
         } else {
             let pad = format!("ee_pad_{k}");
+            let ty = if ee { "EEnet" } else { "norton_net" };
             connections.named.push(format!(".{}({pad})", port.port));
             writeln!(
                 decl,
-                "norton_net {pad}; assign {pad} = norton_host($bitstoreal(real_sense_{i}));"
+                "{ty} {pad}; assign {pad} = norton_host($bitstoreal(real_sense_{i}));"
             )
             .unwrap();
             pad
         };
         // Poison the settled wire sample on a malformed contribution, missing
         // host or duplicate host. Avoid reporting transient initialization Xs.
-        for field in ["G", "J"] {
+        for field in fields {
             let wire = format!("real_drive_{}", watched_signals.len());
             writeln!(decl, "wire [63:0] {wire} = ({pad}.role === NORTON_HOST) ? $realtobits({pad}.{field}) : 64'h7ff8000000000000;").unwrap();
             write!(drive_args, ", {wire}").unwrap();
@@ -402,6 +453,8 @@ fn harness(
         .replace("@DRIVE_MSB@", &d.saturating_sub(1).to_string())
         .replace("@SENSE_MSB@", &a.saturating_sub(1).to_string())
         .replace("@DRIVES@", if d == 0 { "1'b0" } else { "drives" })
+        .replace("@OFFER@", &map.peer_offer(quantum))
+        .replace("@DIGEST@", &layout_digest(&map.peer_offer(quantum)))
         .replace("@QUANTUM_FS@", &quantum.fs().to_string())
         .replace("@STOP@", &stop.0.to_string())
         .replace("@PERIOD@", &period.to_string())
@@ -542,6 +595,8 @@ impl<'a> Circuit<'a> {
         let mut parameters = Vec::new();
         let mut transfers = Vec::new();
         let mut loads = BTreeMap::new();
+        let n = width(&map.d2a);
+        let mut receivers = rnm::Receivers::new();
         for islands::Pin {
             group,
             local,
@@ -561,6 +616,16 @@ impl<'a> Circuit<'a> {
                 None
             };
             let pad = groups[group].observe(local)?;
+            // pins() orders the drive bits before all logic receivers.
+            if pads.len() >= n && map.udn != 0 {
+                receivers.entry((group, pad)).or_default().push(&port.name);
+                if let Some(zams_solve::Threshold::Differential { reference, .. }) = differential {
+                    receivers
+                        .entry((group, reference))
+                        .or_default()
+                        .push(&port.name);
+                }
+            }
             let load = port.load();
             if (load.cap.is_some() || load.up.is_some() || load.down.is_some())
                 && loads.insert((group, pad), (dd, ss, load)).is_some()
@@ -589,7 +654,7 @@ impl<'a> Circuit<'a> {
                 islands::observe(&mut groups, p, None)?;
             }
         }
-        let (rnm, real_ports) = Rnm::build(map, &mut groups, labels.len())?;
+        let (rnm, real_ports) = Rnm::build(map, &mut groups, labels.len(), receivers)?;
         for ((group, pad), (dd, ss, load)) in loads {
             let b = &mut groups[group].builder;
             if let Some(c) = load.cap.filter(|&c| c > 0.) {
@@ -602,7 +667,6 @@ impl<'a> Circuit<'a> {
                 b.resistor(pad, ss, r);
             }
         }
-        let n = width(&map.d2a);
         let simple = n - 2 * map.io.len();
         let first_sense = pads.len() - n - map.io.len();
         let mut watched_nodes = BTreeMap::new();
@@ -757,7 +821,20 @@ impl<'a> Circuit<'a> {
             if !scalars.groups[i].is_empty() {
                 crate::sim::limit_measurement_step(&mut config, &circuit);
             }
-            for (drive, &(owner, id)) in map.d2a_real.iter().zip(&real_ports[map.a2d_real.len()..])
+            for (drive, &(owner, id)) in map
+                .d2a_real
+                .iter()
+                .flat_map(|d| {
+                    std::iter::repeat_n(
+                        d,
+                        if matches!(d.source, map::Source::Ee { .. }) {
+                            3
+                        } else {
+                            1
+                        },
+                    )
+                })
+                .zip(&real_ports[map.a2d_real.len()..])
             {
                 if owner == i {
                     if let Some((dc_g, dc_j)) = drive.dc {
@@ -825,7 +902,7 @@ impl<'a> Circuit<'a> {
             let sim = checks.start(circuit, config, guards).map_err(|err| {
                 let detail = err.to_string();
                 if detail.contains("singular") || detail.contains("operating point") {
-                    let nodes: Vec<_> = map.d2a_real.iter().zip(&real_ports[map.a2d_real.len()..])
+                    let nodes: Vec<_> = map.d2a_real.iter().flat_map(|d|std::iter::repeat_n(d,if matches!(d.source,map::Source::Ee{..}){3}else{1})).zip(&real_ports[map.a2d_real.len()..])
                         .filter(|(drive, (owner, _))| *owner == i && drive.dc.is_none_or(|(g, _)| g == 0.))
                         .map(|(drive, _)| drive.node.as_str()).collect();
                     if !nodes.is_empty() {
@@ -996,6 +1073,25 @@ impl<'a> Circuit<'a> {
     }
 
     fn drive(&mut self, tick: SvTick, frame: &str, log: &mut EventLog) -> Result<Settlement> {
+        let before = (
+            self.drives.clone(),
+            self.io.clone(),
+            self.rnm.clone(),
+            self.generation,
+        );
+        // Stage log output with the latches. A failed settle must leave
+        // neither an event nor a changed hash in the committed prefix.
+        log.pending = Some(String::new());
+        let result = self.drive_batch(tick, frame, log);
+        let pending = log.pending.take().unwrap();
+        if result.is_err() {
+            (self.drives, self.io, self.rnm, self.generation) = before;
+        } else if !pending.is_empty() {
+            log.append(&pending)?;
+        }
+        result
+    }
+    fn drive_batch(&mut self, tick: SvTick, frame: &str, log: &mut EventLog) -> Result<Settlement> {
         let at = PhysTime::at(tick);
         let mut fields = frame.split(' ');
         let bits = fields.next().unwrap();
@@ -1013,11 +1109,6 @@ impl<'a> Circuit<'a> {
                 change.value = self.transfers[slot].apply(bit).value();
             }
             log.event(at, "d2a", &self.labels[slot], bit)?;
-        }
-        // The OPEN reply is now on the SV inputs. The DRIVE frame carries the
-        // settled outputs of that same exchange, before any analog corrections.
-        for check in &mut self.scalars.timing {
-            check.wire(tick, &self.drives, &self.senses);
         }
         let mut activity = vec![PadActivity::default(); self.pad_count];
         if let Some(first) = self.io.first() {
@@ -1076,6 +1167,11 @@ impl<'a> Circuit<'a> {
                 }
             }
         }
+        // The OPEN reply is now on the SV inputs. The DRIVE frame carries the
+        // settled outputs of that same exchange, before any analog corrections.
+        for check in &mut self.scalars.timing {
+            check.wire(tick, &self.drives, &self.senses);
+        }
         let deliver_next = !events.is_empty();
         self.observe(&events, log)?;
         Ok(Settlement {
@@ -1113,6 +1209,7 @@ impl<'a> Circuit<'a> {
     }
 
     fn check_feedback(&mut self, tick: SvTick, result: &Settlement) -> Result<()> {
+        self.rnm.check_feedback(tick.0, *self.feedback_gap.end())?;
         for (pin, &(activity, before)) in self.io.iter_mut().zip(&result.feedback) {
             let watch = &mut pin.receiver;
             if watch.sealed(
@@ -1329,6 +1426,7 @@ struct Settlement {
 }
 
 struct EventLog {
+    pending: Option<String>,
     out: Option<BufWriter<File>>,
     hash: u64,
 }
@@ -1353,6 +1451,10 @@ impl EventLog {
     }
 
     fn append(&mut self, line: &str) -> Result<()> {
+        if let Some(pending) = &mut self.pending {
+            pending.push_str(line);
+            return Ok(());
+        }
         if let Some(out) = &mut self.out {
             out.write_all(line.as_bytes())?;
         }
@@ -1784,7 +1886,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         input_role,
     )?
     else {
-        println!("{}", help::USAGE);
+        writeln!(std::io::stdout(), "{}", help::USAGE)?;
         return Ok(());
     };
     add_defines(&mut flags, definitions)?;
@@ -1950,7 +2052,10 @@ impl Session {
         let Clock { quantum, mut vpi } = clock;
         if map.udn != 0 && map.controller.is_none() {
             let backend = Backend::select(flags)?;
-            map.portable_udn |= matches!(backend, Backend::Sv(DigitalBackend::Icarus(_)));
+            map.portable_udn |= matches!(
+                backend,
+                Backend::Sv(DigitalBackend::Icarus(_)) | Backend::Verilator(_)
+            );
             // Native UDNs can still read as zero over VPI in Xezim 0.11.8.
             if !map.portable_udn
                 && flags.get("--sync").is_some_and(|s| s == "auto")
@@ -2087,14 +2192,16 @@ impl Session {
         } = ports::validate(&project.sources, top, map, &backend, &include_args)?;
         let verilator = matches!(backend, Backend::Verilator(_));
         let template = if verilator {
-            if map.udn != 0 {
-                return Err("Verilator DPI does not support norton_net".into());
-            }
             include_str!("cosim/dpi_harness.sv.in")
         } else {
             mode.template()
         };
-        let sv = harness(map, top, &real, stop, template, quantum, period);
+        let mut sv = harness(map, top, &real, stop, template, quantum, period);
+        if verilator && map.udn != 0 {
+            // DPI requests arrive after initial combinational evaluation.
+            // Verilator has no inactive #0 region.
+            sv = sv.replace("#0; if (cup", "if (cup");
+        }
         let (dir, vpi, sv) = if self.vpi {
             #[cfg(unix)]
             {
@@ -2108,6 +2215,8 @@ impl Session {
                     &dir,
                     backend,
                     &[
+                        format!("-DOFFER=\"{}\"", map.peer_offer(quantum)),
+                        format!("-DDIGEST=\"{}\"", layout_digest(&map.peer_offer(quantum))),
                         format!("-DEVENT={}", u8::from(schema.event)),
                         map.adc.as_ref().map_or_else(
                             || "-UADC_CODE".into(),
@@ -2147,7 +2256,7 @@ impl Session {
         fs::write(&wrapper, sv)?;
         let package = dir.0.join("zams_norton_pkg.sv");
         let mut sources = Vec::new();
-        if map.udn != 0 {
+        if map.udn != 0 && !verilator {
             let source = if map.portable_udn {
                 include_str!("cosim/portable_norton.sv")
             } else {
@@ -2443,6 +2552,7 @@ fn exchange(
         .map(|p| xwf2::Writer::new(File::create(p)?, &circuit.schema()))
         .transpose()?;
     let mut log = EventLog {
+        pending: None,
         out: event_file
             .as_ref()
             .map(File::create)
@@ -2520,7 +2630,10 @@ fn exchange(
     let mut causes = BTreeMap::<Cause, u64>::new();
     let mut private_renewals = 0_u64;
     profile.switch(Phase::SvWaitIo);
-    let limit = session.frame_limit();
+    let offer = map.peer_offer(quantum);
+    let digest = layout_digest(&offer);
+    let mut handshake = if external { 2 } else { 0 };
+    let limit = session.frame_limit().max(offer.len() + 2).max(100);
     let scalar_only = recording.is_none();
     let mute = session.vpi && replay.is_some();
     let mut need_canary = map.udn != 0 && !session.vpi;
@@ -2588,12 +2701,33 @@ fn exchange(
         } else {
             raw.len() - line.len()
         };
-        if need_canary && line == "ZAMS_COSIM_UDN_V1" {
+        if line.starts_with("ZAMS_COSIM_RUNNER_") {
+            if handshake == 0 && line == offer {
+                let pipe = reply.as_mut().ok_or("cosim handshake pipe closed")?;
+                writeln!(pipe, "{digest}")?;
+                pipe.flush()?;
+                handshake = 1;
+            } else if handshake == 1 && line.strip_prefix("ZAMS_COSIM_RUNNER_V3 ") == Some(&digest)
+            {
+                handshake = 2;
+            } else {
+                return Err("runner protocol mismatch: expected V3 layout and digest".into());
+            }
+            pending_blank = b"";
+            return Ok(());
+        }
+        if session.vpi && raw.len() > session.frame_limit() {
+            return Err("SV protocol line exceeds frame size limit".into());
+        }
+        if need_canary && line == "ZAMS_COSIM_UDN_V3" {
             need_canary = false;
             pending_blank = b"";
             return Ok(());
         }
-        if line == "ZAMS_COSIM_RENEW_V1" {
+        if handshake != 2 && line.starts_with("ZAMS_COSIM") {
+            return Err("runner protocol mismatch before first Sense".into());
+        }
+        if line == "ZAMS_COSIM_RENEW_V3" {
             if mode != Mode::Event || advertised || awaiting_drives || ipc_exchanges != 0 {
                 return Err("unexpected cosim renewal advertisement".into());
             }
@@ -2837,7 +2971,11 @@ fn exchange(
                     .as_ref()
                     .is_some_and(|r| matches!(r.mode, RecordingMode::Publish))
                 {
-                    eprintln!("saved cosim checkpoint at {}", quantum.display(tick));
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "saved cosim checkpoint at {}",
+                        quantum.display(tick)
+                    );
                 }
             }
             // The cut marker belongs only on the live VPI socket, never in the journal.
@@ -3300,9 +3438,9 @@ mod tests {
             ("--sv-backend".into(), "icarus".into()),
             ("--restore".into(), file.to_string_lossy().into_owned()),
         ]);
-        fs::write(&file, b"ZAMSCOSIMCKP1abcdef123sync=vpi\n")?;
+        fs::write(&file, b"ZAMSCOSIMCKP3abcdef123sync=vpi\n")?;
         assert!(!Clock::from_flags(&flags)?.vpi);
-        fs::write(&file, b"ZAMSCOSIMCKP1sync=vpi\n")?;
+        fs::write(&file, b"ZAMSCOSIMCKP3sync=vpi\n")?;
         assert!(Clock::from_flags(&flags)?.vpi);
         Ok(())
     }

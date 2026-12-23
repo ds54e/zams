@@ -18,7 +18,7 @@
 
 ## Transient `.ic` and `uic` on foundry OSDI MOS circuits
 
-Zams v0.17.0 recovers mixed-unit constraints when releasing DC `.ic` clamps
+Zams v0.18.0 recovers mixed-unit constraints when releasing DC `.ic` clamps
 and refines failed jumps for floating or weakly grounded charge groups.
 The [startup tests](../crates/zams-solve/tests/v0160_ic_osdi_jump.rs) cover
 loaded and capless rings, coupled nodes and latches. If a jump needs local
@@ -176,7 +176,7 @@ Leave `ZAMS_OSDI_BATCH` unset. The Berkeley BSIM4 adapter batches by default. Fo
 
 - [Analog checkpoints](netlists.md#incremental-ams) bind solver settings and startup history. Regenerate older MX checkpoints for exact continuation. Keep charge tolerance fixed.
 - [Coupled reuse](cosim.md#reuse-a-coupled-boundary) restores one prefix and replays digital exchanges from zero. Edits to sources or pins invalidate reuse. Use `--verify-cold` to compare with a fresh run.
-- CLI [transient sensitivities](sensitivity.md#checkpointed-transient-sensitivity) require a smooth fixed grid and a terminal voltage referenced to ground. Use cx or ax. Specify a positive checkpoint budget once. Both full tape and replay reject `.ic` DC clamps, UIC and Spectre `skipdc=yes`. Checkpoint replay also rejects switches, hysteresis, noise, TRAL, projected startup and non-replayable hidden state. The snapshot budget does not bound total process memory.
+- CLI [transient sensitivities](sensitivity.md#checkpointed-transient-sensitivity) require a terminal voltage referenced to ground. Derivatives hold the accepted time grid fixed. Use cx or ax. Specify a positive checkpoint budget once. Both full tape and replay reject `.ic` DC clamps, UIC and Spectre `skipdc=yes`. Checkpoint replay also rejects switches, hysteresis, noise, TRAL, projected startup and non-replayable hidden state. The snapshot budget does not bound total process memory.
 
 ## Choosing a model or analysis
 
@@ -238,16 +238,11 @@ Leave `ZAMS_OSDI_BATCH` unset. The Berkeley BSIM4 adapter batches by default. Fo
 
 ## External digital controllers
 
-The [Veryl and Celox runners](cosim.md) execute zero-delay RTL and default to
-`ZAMS_COSIM_RUNNER_V2`. V2 supports four-state logic (`0/1/X/Z`),
-wide packed ports (Celox; the standalone Veryl runner retains a 64-bit per-port
-limit), `wreal`/`real` ports and Norton contributions carried as a conductance
-and current pair. Veryl uses packed binary64 carriers. The Celox SV adapter
-also handles one direct scalar Norton driver per pad and direct scalar
-analog stubs in a single source file. See the [binding examples](cosim.md#runner-protocol-and-backend-parity).
-Legacy
-`--protocol-version 1` restricts ports to 1–64-bit two-state logic and rejects
-sampled X/Z. Raw bidirectional wires and VPI synchronization remain Xezim/Icarus
+The [Veryl and Celox runners](cosim.md) execute zero-delay RTL and require
+`ZAMS_COSIM_RUNNER_V3`. Both support wide four-state logic, binary64
+carriers and Norton contributions. Celox accepts one direct scalar
+electrical driver per pad. See [EEnet bounds](cosim.md#supply-aware-eenet-pads).
+Raw bidirectional wires and VPI synchronization remain Xezim/Icarus
 features.
 
 Verilator DPI pins are two-state. Native X and Z drives can collapse to zero.
@@ -311,3 +306,13 @@ dependencies.
   samples. Added jitter must satisfy `6 RJ + DJ/2 <= UI/2`. Gaussian
   tails are truncated at six standard deviations. The estimated tails
   depend on the transitions present in the input recording.
+
+## Liberty and IBIS
+
+Use a qualified deck for signoff. Built-ins use MOS1. Missing crossings,
+CCS charge error above 1%, nonmonotone IBIS data or load-line error above
+2% fail the run. See [limits](../crates/zams-cli/examples/characterization.md#limits).
+
+## EM and thermal signoff
+
+[Wire checks](emir.md) require original geometry, limits and a resolved transient to pass. Missing data gives `UNKNOWN` unless a violation proves `FAIL`.

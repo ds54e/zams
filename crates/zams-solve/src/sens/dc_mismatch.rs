@@ -317,7 +317,10 @@ impl Circuit {
                 _ => false,
             }
         });
-        let parts = self.collect_partials(bias, false, devices)?;
+        let mut parts = self.collect_partials(bias, false, devices)?;
+        if names.iter().any(|name| self.thermal_axis(name).is_some()) {
+            self.thermal_partials(bias, &mut parts)?;
+        }
         for ((name, nominal), derivative) in parts.labels.iter().zip(parts.dc_derivatives(lambda)?)
         {
             record(

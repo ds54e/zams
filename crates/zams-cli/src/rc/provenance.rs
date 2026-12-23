@@ -1,7 +1,7 @@
 //! Keep extraction identity separate from solver names and stamp order.
 //! Only wire analyses and reduced DSPF export need this side table.
 mod archive;
-use super::{literal, Import, Network};
+use super::{reduction::escape, Import, Network};
 use crate::Result;
 use std::{collections::HashMap, path::Path};
 use zams_solve::{ticer::Pullback, Circuit, Node, GROUND};
@@ -11,6 +11,9 @@ pub(crate) struct ParasiticProvenance {
     pub net_name: String,
     pub aggressor_net: Option<String>,
     pub layer: String,
+    pub explicit_layer: bool,
+    pub width_m: Option<f64>,
+    pub length_m: Option<f64>,
     pub segment_id: String,
     pub nominal_value: f64,
     pub line: u64,
@@ -79,6 +82,7 @@ impl WireMap {
         (i, j, value): (u32, u32, f64),
         segment: &str,
         line: u64,
+        geometry: super::Geometry,
     ) {
         if !r {
             self.cap_indices.push(self.records.len());
@@ -87,7 +91,10 @@ impl WireMap {
             kind: if r { "R" } else { "C_gnd" },
             net_name: self.owner.clone(),
             aggressor_net: None,
-            layer: String::new(),
+            explicit_layer: geometry.layer.is_some(),
+            layer: geometry.layer.unwrap_or_default(),
+            width_m: geometry.width,
+            length_m: geometry.length,
             segment_id: segment.into(),
             nominal_value: value,
             line,
@@ -102,7 +109,7 @@ impl WireMap {
     pub(super) fn finish(&mut self, net: &Network, delimiter: char) {
         self.records.retain(|p| !p.kind.is_empty());
         self.cap_indices = Vec::new();
-        let names = net.ordered_names();
+        let names = net.extraction_names();
         let divider = net.divider.unwrap_or('/');
         let canonical = Network::canonical_node(&net.aliases);
         let mut owners = vec![None; names.len()];
@@ -124,11 +131,14 @@ impl WireMap {
         for pin in &net.pins {
             owners[pin.node as usize].get_or_insert_with(|| pin.net.clone());
         }
+        // Preserve protected separators in the report. Decoding them as
+        // plain hierarchy separators would merge distinct extraction names.
+        let display = |name: &str| escape(name, divider).into_owned();
         let owner = |id: u32| {
             let name = owners[id as usize]
                 .as_deref()
                 .unwrap_or_else(|| names[id as usize].split(delimiter).next().unwrap());
-            literal(name, divider).into_owned()
+            display(name)
         };
         for p in &mut self.records {
             let (i, j) = p.endpoints;
@@ -137,7 +147,7 @@ impl WireMap {
             p.net_name = if p.net_name.is_empty() {
                 owner(if Some(a) == ground { j } else { i })
             } else {
-                literal(&p.net_name, divider).into_owned()
+                display(&p.net_name)
             };
             if p.kind != "R" && Some(a) != ground && Some(b) != ground {
                 p.kind = "C_cc";
@@ -146,6 +156,10 @@ impl WireMap {
                     .map(owner)
                     .find(|other| !other.eq_ignore_ascii_case(&p.net_name));
             }
+            if !p.layer.is_empty() {
+                continue;
+            }
+            p.explicit_layer = self.layers.contains_key(&p.line);
             p.layer = self
                 .layers
                 .get(&p.line)

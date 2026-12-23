@@ -453,10 +453,10 @@ fn external_controller_rejects_unterminated_crlf_and_four_state_frames() {
     .unwrap();
     for mode in ["event", "sampled"] {
         for (frame, reason) in [
-            ("ZAMS_COSIM 0 0", "ending in LF"),
-            ("ZAMS_COSIM 0 0\r\n", "ending in LF"),
-            ("ZAMS_COSIM 0 x\n", "two-state"),
-            ("ZAMS_COSIM 0 z\n", "two-state"),
+            ("ZAMS_COSIM 0 0", "protocol mismatch"),
+            ("ZAMS_COSIM 0 0\r\n", "protocol mismatch"),
+            ("ZAMS_COSIM 0 x\n", "protocol mismatch"),
+            ("ZAMS_COSIM 0 z\n", "protocol mismatch"),
         ] {
             let out = b
                 .command(&[
@@ -500,7 +500,7 @@ fn closed_reply_pipe_reports_the_unfinished_exchange() {
         "#!/bin/sh\nexec 0<&-\necho 'ZAMS_COSIM 0'\n",
         "#!/bin/sh\necho 'ZAMS_COSIM 0'\nread -r senses\nexec 0<&-\necho 'ZAMS_COSIM 0 0'\n",
     ] {
-        b.put("backend", script);
+        b.put("backend", &handshaking_peer(script));
         fs::set_permissions(b.0.join("backend"), fs::Permissions::from_mode(0o700)).unwrap();
         let out = b.cosim(
             "inverter.cir",
@@ -946,11 +946,13 @@ fn stop_acknowledgement_closes_stdin_before_draining_stdout_and_publishing_event
     use std::os::unix::fs::PermissionsExt;
     let b = Bench::new();
     inverter(&b);
+    b.put("negotiate", HANDSHAKE);
     // A bounded read makes an EOF regression fail without hanging the suite.
     b.put(
         "backend",
         r#"#!/bin/bash
 set -eu
+. ./negotiate
 for tick in 0 1 2 3; do
     echo "ZAMS_COSIM $tick"
     read -r senses
@@ -1367,6 +1369,7 @@ endmodule",
 fn event_ack_delivers_jump_then_reserves_stop_and_closes_the_pipe() {
     use std::os::unix::fs::PermissionsExt;
     let b = Bench::new();
+    b.put("negotiate", HANDSHAKE);
     b.put(
         "pad.sp",
         "direct feedback\nVdd vdd 0 1\nRload pad 0 1k\n.tran 1p 100p\n.end",
@@ -1380,6 +1383,7 @@ fn event_ack_delivers_jump_then_reserves_stop_and_closes_the_pipe() {
         "peer",
         r#"#!/bin/bash
 set -eu
+. ./negotiate
 exchange() {
     echo "ZAMS_COSIM $1"
     read -r -t 5 sense
@@ -3278,9 +3282,9 @@ fn external_runner_precedence_and_missing_diagnostic() {
     );
 
     let name = zams_cli::env_compat::executable_path("veryl-cosim");
-    fs::copy(mock, b.0.join(&name)).unwrap();
+    fs::hard_link(mock, b.0.join(&name)).unwrap();
     success(report().output().unwrap());
-    fs::copy(mock, bin.join(&name)).unwrap();
+    fs::hard_link(mock, bin.join(&name)).unwrap();
     fs::remove_file(b.0.join(&name)).unwrap();
     success(report().output().unwrap());
     fs::rename(
@@ -3344,7 +3348,7 @@ exec vvp -n image
                 "--event-log",
                 &format!("{}.events", source[1]),
             ])
-            .args(["--digital-backend", "cmd", "--digital-bin", "./wrapper"])
+            .args(["--sv-backend", "cmd", "--sv-bin", "./wrapper"])
             .env("ZAMS_DIGITAL_BIN", "bad-bin")
             .output()
             .unwrap();
@@ -3393,6 +3397,7 @@ fn digital_engine_reaches_interface_and_event_only_when_explicit() {
         r#"#!/bin/sh
 set -eu
 mode=$1
+if [ "$mode" = --protocol ]; then exec "$MOCK" "$@"; fi
 engine=
 value=no
 for arg do
@@ -3458,4 +3463,18 @@ exec "$MOCK" "$@"
             format!("--emit-ports {engine}\n-s {engine}\n").as_bytes()
         );
     }
+}
+
+#[cfg(unix)]
+const HANDSHAKE: &str = r#"
+for file do :; done
+offer=$(grep -o 'ZAMS_COSIM_RUNNER_V3 07 [^"]*' "$file")
+echo "$offer"
+read -r digest
+test "$digest" = "$(printf %s "$offer"|sha256sum|cut -d' ' -f1)" || exit 1
+echo "ZAMS_COSIM_RUNNER_V3 $digest"
+"#;
+#[cfg(unix)]
+fn handshaking_peer(script: &str) -> String {
+    script.replacen('\n', &format!("\n{HANDSHAKE}\n"), 1)
 }

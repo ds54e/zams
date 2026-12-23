@@ -4,8 +4,7 @@ use std::process::ExitCode;
 use veryl_simulator::ir::{Event, Value, VarId};
 use veryl_simulator::{output_buffer, Simulator, IR_WALK_STACK_BYTES};
 use zams_cosim_runner_core::{
-    run_dual_stdio, DigitalBackend, Direction, Edges, Logic, LogicVector, Port, Result,
-    TypedBackend,
+    run_stdio, DigitalBackend, Direction, Edges, Logic, LogicVector, Port, Result, TypedBackend,
 };
 
 enum Trigger {
@@ -50,7 +49,7 @@ struct VerylBackend {
     ports: Vec<Port>,
     inputs: Vec<Input>,
     simulator: Simulator,
-    outputs: Vec<(u64, u64)>,
+    outputs: Vec<LogicVector>,
     events: Vec<Event>,
 }
 
@@ -67,10 +66,20 @@ impl VerylBackend {
                     .simulator
                     .get(&port.name)
                     .ok_or_else(|| format!("missing Veryl output {}", port.name))?;
-                self.outputs[index] = match value {
-                    Value::U64(v) => (v.payload, v.mask_xz),
-                    _ => return Err(format!("oversize Veryl output {}", port.name).into()),
+                let n = port.width.div_ceil(64) as usize * 8;
+                let mut a = vec![0; n];
+                let mut b = vec![0; n];
+                value.write_payload_to_bytes(&mut a);
+                value.write_mask_xz_to_bytes(&mut b);
+                let plane = |bytes: &[u8]| {
+                    bytes
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|word| u64::from_le_bytes(*word))
+                        .collect()
                 };
+                self.outputs[index] = LogicVector::from_veryl(port.width, plane(&a), plane(&b))?;
             }
         }
         Ok(())
@@ -156,7 +165,8 @@ impl DigitalBackend for VerylBackend {
     }
 
     fn output(&self, port: usize) -> Result<Logic> {
-        let (payload, mask) = self.outputs[port];
+        let (a, b) = self.outputs[port].planes();
+        let (payload, mask) = (a[0] ^ b[0], b[0]);
         Ok(if mask == 0 {
             Logic::Value(payload)
         } else if mask & !payload != 0 {
@@ -176,7 +186,7 @@ impl TypedBackend for VerylBackend {
         for input in &self.inputs {
             let pin = input.index;
             let (a, b) = levels[pin].planes();
-            if b[0] != 0 && !input.four_state {
+            if b.iter().any(|w| *w != 0) && !input.four_state {
                 // X history precedes the first delivery. A two-state pin
                 // has no physical X representation. Every delivered value
                 // is checked at the pre-commit settle.
@@ -186,9 +196,12 @@ impl TypedBackend for VerylBackend {
                 return Err(format!("X/Z on two-state input {}", self.ports[pin].name).into());
             }
             // Veryl represents masked X with payload 0 and masked Z with 1.
-            let value = Value::from_u128(
-                (a[0] ^ b[0]).into(),
-                b[0].into(),
+            let value = Value::from_le_bytes(
+                &a.iter()
+                    .zip(b)
+                    .flat_map(|(x, y)| (x ^ y).to_le_bytes())
+                    .collect::<Vec<_>>(),
+                &b.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
                 levels[pin].width() as usize,
                 false,
             );
@@ -198,8 +211,7 @@ impl TypedBackend for VerylBackend {
     }
 
     fn output_typed(&self, pin: usize) -> Result<LogicVector> {
-        let (payload, mask) = self.outputs[pin];
-        LogicVector::from_veryl(self.ports[pin].width, vec![payload], vec![mask])
+        Ok(self.outputs[pin].clone())
     }
 }
 
@@ -209,7 +221,7 @@ fn main() -> ExitCode {
         .stack_size(IR_WALK_STACK_BYTES)
         .spawn(|| {
             output_buffer::enable();
-            run_dual_stdio(|design, _| design::load(design)).map_err(|e| e.to_string())
+            run_stdio(design::load).map_err(|e| e.to_string())
         });
     let result = runner.map_err(|e| e.to_string()).and_then(|thread| {
         thread

@@ -25,7 +25,9 @@ fn help_groups_the_commands_in_six_domains() {
             assert!(seen.insert(name), "duplicate command {name}");
         }
     }
-    assert_eq!(seen.len(), 18);
+    assert_eq!(seen.len(), 20);
+    assert!(seen.contains("char"));
+    assert!(seen.contains("emir"));
     assert!(seen.contains("compat"));
     assert!(seen.contains("why") && seen.contains("wave"));
     assert!(help.contains("wave summary") && help.contains("--live --json"));

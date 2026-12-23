@@ -3,6 +3,7 @@ use super::{
     Work,
 };
 use std::fmt::Write as _;
+use std::io::Write as _;
 use zams_cli::env_compat::executable_path;
 
 // Shared with pdk_certification, including the activity and grid requirements.
@@ -69,7 +70,10 @@ pub fn benchmark(work: &Work, report: &mut Report) -> super::Result<()> {
     let vacask = vacask::executable(work)?;
     report.vacask_absent = vacask.is_none();
     if report.vacask_absent {
-        eprintln!("VACASK executable not found, skipping VACASK comparisons");
+        let _ = writeln!(
+            std::io::stderr(),
+            "VACASK executable not found, skipping VACASK comparisons"
+        );
     }
     let ng = ngspice(work, &bundle)?;
     let engines = Engines {
@@ -84,7 +88,7 @@ pub fn benchmark(work: &Work, report: &mut Report) -> super::Result<()> {
             None
         };
         if let Some(Err(e)) = &installed {
-            eprintln!("{} installation failed: {e}", kit.name);
+            let _ = writeln!(std::io::stderr(), "{} installation failed: {e}", kit.name);
         }
         if let (Some(exe), Some(Ok(files))) = (engines.vacask, &installed) {
             if kit.name == "SKY130" {
@@ -384,7 +388,7 @@ fn comparison(work: &Work, report: &mut Report, engines: Engines) {
     match &actual {
         Ok(_) => base.metrics.push(("points", grid.len() as f64)),
         Err(e) => {
-            eprintln!("DC divider Zams: {e}");
+            let _ = writeln!(std::io::stderr(), "DC divider Zams: {e}");
             base.state = State::Fail;
         }
     }

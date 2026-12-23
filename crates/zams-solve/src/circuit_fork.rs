@@ -182,7 +182,8 @@ impl Circuit {
             core.retire_plans();
         }
         if edited && !core.heat_capacity.is_empty() {
-            Arc::make_mut(core).heat_capacity = osdi::heat_capacities(&mut arenas, &core.init)?;
+            Arc::make_mut(core).heat_capacity =
+                osdi::heat_capacities(&mut arenas, &core.init, &core.die)?;
         }
         Ok(arenas)
     }
@@ -726,6 +727,10 @@ impl Core {
         }
         layout.word(self.norton_ports.len() as u64);
         for port in &self.norton_ports {
+            if let Some(cap)=port.fixed_cap {
+                layout.bytes(b"EEnet capacitor");
+                params.numbers(&[cap]);
+            }
             if port.return_node != GROUND {
                 layout.bytes(b"Norton return");
                 layout.nodes(&[port.return_node]);

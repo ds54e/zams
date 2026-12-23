@@ -126,6 +126,8 @@ pub(super) fn run(
             .map(|x| x.unwrap_or(default))
     };
     let ui = clock.ui / clock.scale;
+    let phase =
+        (clock.phase % clock.ui + clock.offset).rem_euclid(clock.ui) % clock.ui / clock.scale;
     let ber = value("--target-ber", 1e-3)?;
     let rj = value("--rj", 0.)? / ui;
     let dj = value("--dj", 0.)? / ui;
@@ -239,11 +241,12 @@ pub(super) fn run(
         let peak_s = width(&peak) as f64 * ui / PHASES as f64;
         reports.push(format!(r#"{{"threshold":{},"eye_width":{width_s},"eye_height":{height},"peak_distortion_height":{bound},"peak_distortion_width":{peak_s}}}"#,lo+threshold*dv));
     }
-    println!(
-        r#"{{{}"mode":"statistical","levels":{levels},"ui":{ui},"symbols":{},"target_ber":{ber},"eyes":[{}]}}"#,
+    writeln!(
+        std::io::stdout(),
+        r#"{{{}"mode":"statistical","levels":{levels},"ui":{ui},"phase":{phase},"symbols":{},"target_ber":{ber},"eyes":[{}]}}"#,
         crate::JSON_V1_PREFIX,
         codes.len(),
         reports.join(",")
-    );
+    )?;
     Ok(())
 }

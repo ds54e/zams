@@ -514,9 +514,7 @@ fn scalar_passive<const N: usize>(
 ) -> Result<(f64, f64, f64)> {
     let key = v.keys[0];
     let temp = v.get("temp").copied().unwrap_or(ambient) + v.get("dtemp").copied().unwrap_or(0.);
-    if !temp.is_finite() || temp <= -273.15 {
-        return Err(error("instance temperature must exceed absolute zero"));
-    }
+    check_temperature(temp, "instance temperature")?;
     let factor = passive_factor(v, model, temp, tnom);
     let m = v.get("m").copied().unwrap_or(1.);
     let scale = v.get("scale").copied().unwrap_or(1.);
@@ -705,15 +703,20 @@ fn stamp_inductor(
     Ok(())
 }
 
+fn check_temperature(temp: f64, field: &str) -> Result<()> {
+    if !temp.is_finite() || temp <= -273.15 {
+        return Err(error(format!("{field} must exceed absolute zero")));
+    }
+    Ok(())
+}
+
 // SPICE TEMP overrides both the deck temperature and an instance DTEMP.
 fn instance_temperature<const N: usize>(params: &InstanceValues<N>, ambient: f64) -> Result<f64> {
     let temp = params
         .get("temp")
         .copied()
         .unwrap_or_else(|| ambient + params.get("dtemp").copied().unwrap_or(0.));
-    if !temp.is_finite() || temp <= -273.15 {
-        return Err(error("instance temperature must exceed absolute zero"));
-    }
+    check_temperature(temp, "instance temperature")?;
     Ok(temp)
 }
 
@@ -1260,9 +1263,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         .or(tnom)
         .map(|_| (temp.unwrap_or(27.), tnom.unwrap_or(27.)));
     let (temp, tnom) = temperatures.unwrap_or((27., 27.));
-    if !temp.is_finite() || temp <= -273.15 {
-        return Err(error("temperature must exceed absolute zero"));
-    }
+    check_temperature(temp, "temperature")?;
     b.temp_c = Some(temp);
     apply_solver_options(&mut b, &options, eval)?;
     b.reserve_spice(&counts, branch_switch);
@@ -1664,7 +1665,7 @@ mod grid;
 pub use grid::SweepGrid;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModelCard {
     pub model_type: String,
     pub numeric: Vec<(String, f64)>,
@@ -1831,20 +1832,20 @@ pub struct SpiceElement {
     /// Small-signal excitation of an independent voltage or current source.
     pub ac: Option<Complex64>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DcSweep {
     pub source: String,
     pub start: f64,
     pub stop: f64,
     pub step: f64,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TfAnalysis {
     /// Differential voltage or current through an independent voltage source.
     pub output: SensOutput,
     pub input: String,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NoiseSweep {
     pub output: (String, String),
     pub input: String,
@@ -1858,14 +1859,14 @@ impl NoiseSweep {
         voltage_output(c, p, n)
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SensAnalysis {
     /// Flattened voltage node pair or current branch readout.
     pub output: SensOutput,
     /// None selects the DC operating point.
     pub sweep: Option<AcSweep>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SensOutput {
     Voltage(String, String),
     Current(String),
@@ -1891,7 +1892,7 @@ impl SensOutput {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StbSweep {
     pub probe: String,
     pub sweep: AcSweep,
@@ -2287,6 +2288,37 @@ fn source_distance(a: &str, b: &str) -> usize {
 }
 
 impl SpiceDeck {
+    /// Compare the elaborated data outside the flat primitive cards. The
+    /// parameter environment and hierarchy are inputs to elaboration. Callers
+    /// differentiating those inputs must compare `elements()` separately.
+    pub fn same_non_element_state(&self, other: &Self) -> bool {
+        self.series_branch_mode == other.series_branch_mode
+            && self.meyer_mos1 == other.meyer_mos1
+            && self.options == other.options
+            && self.models == other.models
+            && self.osdi_tnom == other.osdi_tnom
+            && self.libraries == other.libraries
+            && self.tran == other.tran
+            && self.tran_start == other.tran_start
+            && self.tran_uic == other.tran_uic
+            && self.tran_max_step == other.tran_max_step
+            && self.tran_seed == other.tran_seed
+            && self.dc == other.dc
+            && self.dc_list == other.dc_list
+            && self.dc2 == other.dc2
+            && self.tf == other.tf
+            && self.ac == other.ac
+            && self.noise == other.noise
+            && self.stb == other.stb
+            && self.sens == other.sens
+            && self.four == other.four
+            && self.op == other.op
+            && self.nodeset == other.nodeset
+            && self.ic == other.ic
+            && self.capacitor_ic == other.capacitor_ic
+            && self.ac_sources == other.ac_sources
+    }
+
     /// Build the local stamp of an already expanded primitive at the deck temperature.
     /// Terminal and model names here are canonical and must not be escaped again.
     ///
@@ -2359,6 +2391,72 @@ impl SpiceDeck {
         }
     }
 
+    /// Apply a signed threshold shift to a single flattened MOS instance.
+    pub fn age_threshold(&mut self, instance: &str, delta: f64) -> Result<()> {
+        let index = self
+            .elements()
+            .iter()
+            .position(|e| e.name.eq_ignore_ascii_case(instance) && matches!(e.kind, 'm' | 'n'))
+            .ok_or_else(|| error(format!("aging device {instance} is not a MOS instance")))?;
+        let device = &self.elements()[index];
+        let (model, params) = device
+            .args
+            .split_first()
+            .ok_or_else(|| error("missing MOS model"))?;
+        let card = self
+            .models
+            .get(model)
+            .ok_or_else(|| error(format!("missing model {model}")))?;
+        let is_shift =
+            |key: &str| key.eq_ignore_ascii_case("delvto") || key.eq_ignore_ascii_case("delvt0");
+        let mut total = 0.;
+        let mut args = vec![model.clone()];
+        let (pairs, rest) = params.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(error("missing MOS instance parameter value"));
+        }
+        for [key, value] in pairs {
+            if is_shift(key) {
+                total += number(value)?;
+            } else {
+                args.extend([key.clone(), value.clone()]);
+            }
+        }
+        // Native instance overrides replace a model default. Fold the two
+        // scopes into one canonical override on a private card so siblings
+        // and subsequent increments never count the model shift twice.
+        let mut private = None;
+        if card.numeric.iter().any(|(key, _)| is_shift(key)) {
+            let mut aged = card.clone();
+            aged.numeric.retain(|(key, value)| {
+                if is_shift(key) {
+                    total += value;
+                    return false;
+                }
+                true
+            });
+            private = Some(aged);
+        }
+        total += delta;
+        if !total.is_finite() {
+            return Err(error("nonfinite delvto"));
+        }
+        if let Some(aged) = private {
+            let mut name = format!("{model}__aged");
+            while self.models.contains_key(&name) {
+                name.push('_');
+            }
+            if let Some(&tnom) = self.osdi_tnom.get(model) {
+                self.osdi_tnom.insert(name.clone(), tnom);
+            }
+            self.models.insert(name.clone(), aged);
+            args[0] = name;
+        }
+        args.extend(["delvto".to_string(), total.to_string()]);
+        self.elements_mut()[index].args = args;
+        Ok(())
+    }
+
     fn elements_mut(&mut self) -> &mut [SpiceElement] {
         if !self.expansion.is_empty() {
             self.elements = self.flat_view.take().unwrap_or_else(|| self.flatten());
@@ -2389,11 +2487,19 @@ impl SpiceDeck {
     /// Update a flattened MOS instance and its four diffusion parasitics together.
     pub fn set_mos_sizing(&mut self, name: &str, sizing: crate::dbeta::MosSizing) -> Result<()> {
         let params = sizing.parameters()?;
-        let element = self
-            .elements_mut()
-            .iter_mut()
-            .find(|e| matches!(e.kind, 'n' | 'm') && e.name.eq_ignore_ascii_case(name))
+        let index = self
+            .elements()
+            .iter()
+            .position(|e| matches!(e.kind, 'n' | 'm') && e.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| error(format!("unknown MOS instance {name}")))?;
+        // Level one consumes total width and the four explicit junction
+        // dimensions. Its card grammar has no separate NF parameter.
+        let mos1 = self.elements()[index]
+            .args
+            .first()
+            .and_then(|key| self.models.get(key))
+            .is_some_and(ModelCard::is_mos1);
+        let element = &mut self.elements_mut()[index];
         let (model, args) = element
             .args
             .split_first()
@@ -2412,6 +2518,9 @@ impl SpiceDeck {
             }
         }
         for (key, value, _, _) in params {
+            if key == "nf" && mos1 {
+                continue;
+            }
             resized.extend([key.into(), value.to_string()]);
         }
         element.args = resized;
@@ -2429,12 +2538,8 @@ impl SpiceDeck {
 
     fn set_source_bias(&mut self, name: &str, val: f64, hb: bool) -> Result<()> {
         if name.eq_ignore_ascii_case("temp") {
-            if !val.is_finite() || val <= -273.15 {
-                return Err(located(
-                    self.dc_origin.as_ref(),
-                    error("DC temperature must exceed absolute zero"),
-                ));
-            }
+            check_temperature(val, "DC temperature")
+                .map_err(|e| located(self.dc_origin.as_ref(), e))?;
             self.options.insert("temp".into(), val.to_string());
             return Ok(());
         }
@@ -2628,9 +2733,7 @@ impl SpiceDeck {
         // Both dialects use the same drawn dimensions, including when the
         // SPICE option follows the Spectre instances.
         let geometry_scale = self.option("scale", 1.)?;
-        if !temp.is_finite() || temp <= -273.15 {
-            return Err(error("temperature must exceed absolute zero"));
-        }
+        check_temperature(temp, "temperature")?;
         let gmin = apply_solver_options(&mut b, &self.options, number)?;
         b.temp_c = Some(temp);
         // Only an explicit option overrides native model defaults.
@@ -2919,7 +3022,17 @@ impl SpiceDeck {
                                 })?,
                             ),
                         };
-                        b.add_osdi_instance_at(binding, ip, element.nodes, temp, Some(name))?;
+                        if card.model_type.eq_ignore_ascii_case("bsimcmg_va") {
+                            zams_osdi::mos::fin_geometry(
+                                &mut ip,
+                                zams_osdi::mos::asap7_model(key),
+                                card.value("nfin"),
+                            )
+                            .map_err(crate::circuit::native_error)
+                            .map_err(|e| located(loc, e))?;
+                        }
+                        b.add_osdi_instance_at(binding, ip, element.nodes, temp, Some(name))
+                            .map_err(|e| located(loc, e))?;
                         if let Some(locals) = internal_ic.remove(name) {
                             b.bind_osdi_ics(name, &locals);
                         }

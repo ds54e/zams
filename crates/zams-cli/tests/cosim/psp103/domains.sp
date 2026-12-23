@@ -12,6 +12,8 @@ Vcore vl vl_src 0
 Clo vl sl 50f
 IssH 0 sh 0.02
 RssH sh 0 1
+* Give the moving IO return a physical charge state at conductance jumps.
+Csh sh 0 1f
 * Error amplifier and PMOS pass device regulate vh around 1.8 V above sh.
 Iin sh vin 2.1
 Rin vin sh 1

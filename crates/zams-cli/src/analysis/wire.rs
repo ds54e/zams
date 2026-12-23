@@ -4,6 +4,7 @@ use crate::{
     probe_core::{Component, Signal},
     rc::WireMap,
 };
+use std::io::Write as _;
 use std::{fmt::Write, path::Path, sync::Arc};
 use zams_solve::{ticer::Branch, Complex64 as Z, SensOutput, SensitivityPoint};
 
@@ -341,7 +342,7 @@ fn report(
         }
         out.push('\n');
     }
-    print!("{out}");
+    write!(std::io::stdout(), "{out}")?;
     Ok(())
 }
 

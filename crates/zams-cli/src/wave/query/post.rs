@@ -6,6 +6,7 @@ use crate::{
     measure::{Measure, Sample},
     number, quoted, Result,
 };
+use std::io::Write as _;
 use std::{fs::File, io, ops::Range, path::Path};
 use zams_cli::xwf2::TreeSpan;
 
@@ -282,11 +283,12 @@ pub(super) fn run(
             reading.record_segment(left, right);
         }
         let (name, value) = reading.finish()?;
-        println!(
+        writeln!(
+            std::io::stdout(),
             "{{{}\"measurements\":{{{}:{value:.17e}}}}}",
             crate::JSON_V1_PREFIX,
             quoted(name)
-        );
+        )?;
     } else if command == "fft" {
         let rate = number("--sample-rate", get("--sample-rate")?)?;
         four::fft_report(&mut r, rows, inputs[1], get("--probe")?, rate)?;
@@ -312,8 +314,8 @@ pub(super) fn run(
             return Err("SOA limit must be nonnegative".into());
         }
         let (t, value) = peak(&mut r, rows, inputs[1], prune)?;
-        println!("{{{}\"sampled_grid\": true,\"probe\":{},\"time_s\":{t},\"value\":{value},\"peak_abs\":{},\"limit\":{limit},\"violated\":{}}}",
-            crate::JSON_V1_PREFIX, quoted(&probes[0].as_ref().unwrap().label), value.abs(), value.abs() > limit);
+        writeln!(std::io::stdout(), "{{{}\"sampled_grid\": true,\"probe\":{},\"time_s\":{t},\"value\":{value},\"peak_abs\":{},\"limit\":{limit},\"violated\":{}}}",
+            crate::JSON_V1_PREFIX, quoted(&probes[0].as_ref().unwrap().label), value.abs(), value.abs() > limit)?;
     }
     Ok(())
 }

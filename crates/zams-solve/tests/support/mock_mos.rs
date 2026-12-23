@@ -24,6 +24,10 @@ pub fn compile_mock(model: &str) -> PathBuf {
             });
             root.join("../zams-osdi/tests/osdi_mock/mock_compat.c")
         }
+        "hv6" => {
+            flags.extend(["-DFAMILY=3", "-DHV6"]);
+            root.join("../zams-osdi/tests/osdi_mock/mock_family.c")
+        }
         "tnom" => root.join("tests/support/mock_tnom.c"),
         "quadratic" => root.join("tests/support/mock_quadratic.c"),
         "limiter" => root.join("tests/support/mock_limiter.c"),

@@ -25,37 +25,27 @@ Load only trusted native libraries. Follow [SECURITY.md](../SECURITY.md) and ret
 | --- | --- | --- |
 | Trusted local archive | `zams pdk install --from-archive "$archive" --sha256 "$digest"` | Python-free. Verify archive bytes with Rust SHA-256 and extract with system tar |
 | Trusted remote archive | `zams pdk install --url "$url" --sha256 "$digest"` | Python-free. Also needs curl. Supply the digest independently |
-| Named kit | `zams pdk install sg13g2 --from "$ZAMS_OSDI_DIR"` | Offline Python staging. Accepts `sg13g2`, `sky130`, `gf180mcu` or `bsim4-ecl` |
+| Named kit | `zams pdk install sg13g2 --from "$ZAMS_OSDI_DIR"` | Offline Python staging. Also supports sky130, gf180mcu, bsim4-ecl, vbic and asap7 |
 | Diagnose | `zams pdk doctor --format json` | Inspect `tools` and `pdks` separately for missing engines, cards or digest failures |
 
-With a trusted archive and its published SHA-256 digest, run
-`zams pdk install --from-archive "$archive" --sha256 "$digest"`, then
-`zams pdk doctor`. The installer, doctor and simulation use `ZamsPaths`
-and `ModelStore` to select the same engines. With default path settings,
-each run reads the `current` pointer under `$XDG_DATA_HOME/zams/osdi` (default
-`$HOME/.local/share/zams/osdi`) and keeps that generation for the run.
-Repeating the install repairs an empty or invalid regular pointer file.
-The `current` and `previous` pointers are regular files containing a SHA-256
-digest. Switching generations requires no symlink or junction privileges.
-Pass `--dest DIR` to install, doctor and rollback to select a different root.
+After installing, run `zams pdk doctor`. Install, doctor and simulation
+select one generation per run through `ModelStore`. The default root is
+`$XDG_DATA_HOME/zams/osdi` (normally `~/.local/share/zams/osdi`).
+Use `--dest DIR` with install, doctor and rollback to change roots.
+The `current` and `previous` pointers are regular SHA-256 files requiring
+no symlink privileges. Reinstall to repair an invalid regular pointer.
 
-The native archive targets are `linux-x86_64`, `linux-aarch64`, `windows-x86_64` and
-`aarch64-apple-darwin`. The macOS archive job requires a separate opt-in
-and prebuilt ARM64 models. All platforms use the `.osdi` extension.
+Archive targets are `linux-x86_64`, `linux-aarch64`, `windows-x86_64` and
+`aarch64-apple-darwin`. macOS needs an opt-in job and prebuilt ARM64 models.
+All use `.osdi`. Verify the archive digest independently. The CLI checks
+the digest, paths, file hashes and host target before probing ABI and
+descriptor in a child (five seconds per engine). This isolates loader
+failures without sandboxing native code.
 
-Use only trusted native code and obtain the expected digest independently.
-The CLI checks the archive SHA-256, member paths, file hashes and host target
-before loading each engine in a child process. Install, doctor and rollback
-allow five seconds per engine to check the OSDI ABI and expected descriptor.
-A child process isolates loader failures but
-does not sandbox native code.
-
-Local and URL installs try to cache the verified archive under
-`$XDG_CACHE_HOME/zams/osdi/archives/<sha256>`. With `--cache-dir DIR` the
-archive goes under `DIR/archives`. If the cache is unavailable, the install
-can still succeed. Keep the original archive and digest for offline reinstalls.
-The following commands reuse the cached archive, check the installed
-generation and restore the preceding generation.
+Local and URL installs cache verified archives under
+`$XDG_CACHE_HOME/zams/osdi/archives/<sha256>` or `DIR/archives` with
+`--cache-dir DIR`. Caching can fail independently. Keep the archive and
+digest. Offline installs recheck cached bytes and never run curl.
 
 ```sh
 zams pdk install --offline --sha256 "$digest"
@@ -63,33 +53,22 @@ zams pdk doctor --format json
 zams pdk rollback
 ```
 
-Offline mode never runs curl, even with `--url`. Every cache hit goes through
-the same checks as a fresh archive. Changing generations saves the old
-verified digest in `previous` and atomically replaces `current`. Installing
-the active digest again preserves the rollback point. Rollback rechecks the
-previous generation without downloading or extracting an archive. If the
-current generation fails verification, rollback consumes the previous
-generation without saving the damaged one as a new rollback point.
+A generation switch saves the old verified digest in `previous` and
+atomically replaces `current`. Reinstalling the active digest preserves
+rollback. Rollback rechecks the previous generation locally. A damaged
+current generation cannot become a rollback point. Repair by reinstalling
+the same trusted archive. During repair the CLI moves damaged files to
+`.zams-quarantine-*/<sha256>`, removes them after publication or attempts
+restoration and reports any recovery path on failure.
 
-If doctor reports a corrupted generation, repeat the install with the same
-trusted archive and digest or roll back to a healthy generation. After checking
-the replacement, the CLI moves the damaged directory under
-`.zams-quarantine-*/<sha256>` in the install root. It removes the temporary
-directory after publishing the repair. If publication fails, it attempts to
-restore the original directory and reports the recovery path if that fails.
-
-Doctor accepts `--format text` (default) or `--format json`. For an installed
-archive, a failed pointer, integrity or native load check returns a nonzero
-exit status and a diagnostic with recovery instructions. JSON consumers
-can read `ok`, `models` (including each engine's SHA-256 and ABI), and the
-separate `tools` and `pdks` readiness reports. Optional tools and missing
-foundry cards do not invalidate a model archive. An explicit `--dest` requires
-an active archive in that root. For legacy kit discovery without an archive,
-check `ok` in the JSON report even when the inventory command exits successfully.
-In the default location, legacy `current` files without an installer lock file
-can contain trailing whitespace. Doctor reports a broken legacy pointer in
-`current.error` and skips engine loading. Installer-managed pointers must
-contain exactly 64 hexadecimal digits.
+Doctor defaults to text. JSON reports `ok`, `models` with hashes and ABIs,
+`tools` and `pdks`. Missing optional tools or cards leave archives valid.
+Pointer, integrity or native load failures return nonzero with recovery
+instructions. Explicit `--dest` requires an active archive. For legacy
+discovery inspect `ok` even on exit 0. Default-root pointers without an
+installer lock allow trailing whitespace. Doctor reports broken legacy
+pointers in `current.error` and skips loading. Managed pointers require
+exactly 64 hex digits.
 
 Archive engines and foundry model cards are separate. Packaged BSIM4 must export `ZAMS_OSDI_EVAL_BATCH_V1`. Leave `ZAMS_OSDI_BATCH` unset for default BSIM4 batching.
 
@@ -105,6 +84,7 @@ Named installation without `--from` looks for `$ZAMS_OSDI_DIR`, then `third_part
 
 | Kit | Deck selection | Engine and scope |
 | --- | --- | --- |
+| [ASAP7](../crates/zams-cli/pdk/ASAP7.md) | `.lib asap7 tt` | BSIM-CMG, predictive, not silicon-correlated |
 | SKY130 | `.lib sky130 tt` | `bsim4_ecl.osdi` for nfet_01v8 and pfet_01v8. Use `.options scale=1u` for dimensions given in micrometres |
 | GF180MCU | `.lib gf180mcu typical` | `bsim4_ecl.osdi` for binned 3.3 V MOS |
 | IHP SG13G2 | `.lib sg13g2 mos_tt` | `psp103.osdi`, PSP103VA. Check channel `ids` versus terminal `ide` |
@@ -123,6 +103,13 @@ The v0.12.0 three-PDK comparison passed **720/720** with zero skips against pinn
 ```sh
 zams check --manifest tests/pdk_qual/tier_a_manifest.json --determinism-threads 1,4 --json
 ```
+
+### HiSIM_HV and MVSG qualification limits
+
+The [tested OpenVAF builds](../crates/zams-cli/pdk/ASAP7.md#live-model-limits) have these limits.
+
+- HiSIM_HV 2.51 (`hisimhv_va`, level 73) fails the low-bias gate-charge check at row 1, column 1. The stamp gives 9.10 fF versus 12.75 fF by finite difference.
+- MVSG 3.2.0 (`mvsg_cmc`) leaves empty DC rows for `trapselect=1` (`dtrapin2`) and `trapselect=2` (`tr`). Both modes fail qualification. With trapping off, a 1 mK thermal step resolves the −40 °C current derivative.
 
 ### Real-circuit corpus
 

@@ -5,6 +5,7 @@ use crate::{
     expr::scalar,
     Result,
 };
+use std::io::Write as _;
 use std::{collections::BTreeMap, fmt::Write, path::Path};
 
 pub(crate) fn emit(path: &str, model: Option<String>) -> Result<()> {
@@ -13,7 +14,7 @@ pub(crate) fn emit(path: &str, model: Option<String>) -> Result<()> {
         flags.insert("--osdi".into(), lib.clone());
     }
     let deck = crate::deck::load_deck(Path::new(path), &flags)?;
-    print!("{}", render(&deck, model.as_deref())?);
+    write!(std::io::stdout(), "{}", render(&deck, model.as_deref())?)?;
     Ok(())
 }
 

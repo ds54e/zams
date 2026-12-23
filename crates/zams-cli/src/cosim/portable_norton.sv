@@ -3,7 +3,7 @@
 // Fixed-width DUT contributions for simulators without user-defined nettypes.
 // The host voltage is a separate input, never a term of either sum.
 package zams_norton_pkg;
-  // RUNNER_V2 uses {aval,bval} per word, with bit zero in word zero.
+  // RUNNER_V3 uses {aval,bval} per word, with bit zero in word zero.
   // Keep both planes explicit for two-state simulators. Resolve equal-strength
   // drivers by collecting possible ones and zeros (X contributes to both,
   // Z contributes to neither). The operation is associative and commutative.
@@ -72,10 +72,29 @@ package zams_norton_pkg;
     if (en !== 1'b1 || !norton_finite(i)) return {NORTON_NAN, NORTON_NAN};
     return norton_pair(0.0, i);
   endfunction
+
+  // Packed in Drive order, with C in the least significant word.
+  function automatic [319:0] ee_abs(input logic en, input real v,r,c);
+    if (!norton_finite(c) || c < 0.0) return {5{NORTON_NAN}};
+    return {128'b0,norton_thv(en,v,r),real_bits(c)};
+  endfunction
+  function automatic [319:0] ee_supply(input logic en,input real alpha,r,c);
+    if (!norton_finite(c) || c < 0.0) return {5{NORTON_NAN}};
+    if (en === 1'b0) return {256'b0,real_bits(c)};
+    if (en !== 1'b1 || !norton_finite(alpha) || alpha < 0.0 || alpha > 1.0 ||
+        !norton_finite(r) || r <= 0.0) return {5{NORTON_NAN}};
+    return {real_bits(alpha/r),real_bits((1.0-alpha)/r),128'b0,real_bits(c)};
+  endfunction
+  function automatic [319:0] electrical_isrc(input logic en,input real i);
+    return {128'b0,norton_isrc(en,i),64'b0};
+  endfunction
+  function automatic [319:0] electrical_thv(input logic en,input real v,r);
+    return ee_abs(en,v,r,0.0);
+  endfunction
 endpackage
 
-module __zams_norton_resolve #(parameter integer N = 1)
-    (input wire [128*N-1:0] drivers, output wire [63:0] g, j);
+module __zams_ee_resolve #(parameter integer N = 1)
+    (input wire [320*N-1:0] drivers, output wire [63:0] up, down, g, j, c);
   // Match NortonNet::resolve independently for G and J. Sort by descending
   // magnitude, negative first on ties, then use Neumaier compensation.
   // Xezim 0.11.7 ignores $abs. Keep the comparison in real arithmetic.
@@ -83,17 +102,17 @@ module __zams_norton_resolve #(parameter integer N = 1)
     return x < 0.0 ? -x : x;
   endfunction
 
-  function automatic [63:0] total(input [128*N-1:0] d, input integer offset);
+  function automatic [63:0] total(input [320*N-1:0] d, input integer offset);
     real terms [0:N-1];
     real x, s, c, t;
     reg [63:0] bits;
     integer k, i;
     for (k = 0; k < N; k = k + 1) terms[k] = 0.0;
     for (k = 0; k < N; k = k + 1) begin
-      bits = d[128*k + offset +: 64];
+      bits = d[320*k + offset +: 64];
       if (^bits === 1'bx || bits[62:52] == 11'h7ff) return zams_norton_pkg::NORTON_NAN;
       x = $bitstoreal(bits);
-      if (offset == 64 && x < 0.0) return zams_norton_pkg::NORTON_NAN;
+      if (offset != 64 && x < 0.0) return zams_norton_pkg::NORTON_NAN;
       i = k;
       while (i > 0 && (magnitude(terms[i-1]) < magnitude(x) ||
              (magnitude(terms[i-1]) == magnitude(x) && terms[i-1] > x))) begin
@@ -114,7 +133,18 @@ module __zams_norton_resolve #(parameter integer N = 1)
     if (!zams_norton_pkg::norton_finite(s + c)) return zams_norton_pkg::NORTON_NAN;
     return $realtobits(s + c);
   endfunction
-  assign g = total(drivers, 64);
-  assign j = total(drivers, 0);
+  assign up = total(drivers, 256);
+  assign down = total(drivers, 192);
+  assign g = total(drivers, 128);
+  assign j = total(drivers, 64);
+  assign c = total(drivers, 0);
+endmodule
+
+module __zams_norton_resolve #(parameter integer N = 1)
+    (input wire [128*N-1:0] drivers, output wire [63:0] g, j);
+  wire [320*N-1:0] terms;
+  for (genvar i=0; i<N; i=i+1)
+    assign terms[320*i +: 320] = {128'b0,drivers[128*i +: 128],64'b0};
+  __zams_ee_resolve #(N) sum(terms,,,g,j,);
 endmodule
 `endif

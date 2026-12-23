@@ -5,6 +5,7 @@ use crate::{
     periodic::autonomous,
     Result,
 };
+use std::io::Write as _;
 use std::{collections::BTreeMap, fmt::Write, path::Path, thread};
 
 fn parse(corner: &super::Corner) -> Result<BTreeMap<String, String>> {
@@ -55,9 +56,12 @@ pub(super) fn run(corners: &[super::Corner], jobs: usize) -> Result<()> {
         })?;
     }
 
-    println!("corner,vctrl_v,f0_hz,swing_vpp,amplitude_v,kvco_hz_per_v");
+    writeln!(
+        std::io::stdout(),
+        "corner,vctrl_v,f0_hz,swing_vpp,amplitude_v,kvco_hz_per_v"
+    )?;
     for rows in curves {
-        print!("{rows}");
+        write!(std::io::stdout(), "{rows}")?;
     }
     Ok(())
 }

@@ -346,11 +346,14 @@ fn batch_redirect_uses_the_active_control_filetype() {
 fn pdk_inspect_limits_structured_errors_to_json_mode() {
     let c = Case::new("");
     c.write("empty.osdi", "");
-    for format in [None, Some("csv"), Some("json")] {
+    for (options, json) in [
+        (&[][..], false),
+        (&["--format", "csv"], false),
+        (&["--format", "json"], true),
+        (&["--json"], true),
+    ] {
         let mut args = vec!["pdk", "inspect", "--osdi", "empty.osdi"];
-        if let Some(name) = format {
-            args.extend(["--format", name]);
-        }
+        args.extend_from_slice(options);
         let out = c.run(&args);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -359,16 +362,13 @@ fn pdk_inspect_limits_structured_errors_to_json_mode() {
                 && err.contains("cannot load OSDI library"),
             "{out:?}"
         );
-        assert_eq!(
-            err.contains("osdi_load_failed"),
-            format == Some("json"),
-            "{err}"
-        );
-        assert_eq!(
-            err.lines().any(|s| s.starts_with('{')),
-            format == Some("json"),
-            "{err}"
-        );
+        assert!(err.contains("empty.osdi"), "{err}");
+        if !json {
+            assert_eq!(err.lines().count(), 1, "{err}");
+            assert!(!err.contains("osdi_probe_failed"), "{err}");
+        }
+        assert_eq!(err.contains("osdi_load_failed"), json, "{err}");
+        assert_eq!(err.lines().any(|s| s.starts_with('{')), json, "{err}");
     }
 }
 

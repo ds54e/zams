@@ -7,7 +7,7 @@
 `else
 // Scalar electrical net. Positive current flows into the mapped node.
 package zams_norton_pkg;
-  // RUNNER_V2 uses {aval,bval} per word, with bit zero in word zero.
+  // RUNNER_V3 uses {aval,bval} per word, with bit zero in word zero.
   // Keep both planes explicit for two-state simulators. Resolve equal-strength
   // drivers by collecting possible ones and zeros (X contributes to both,
   // Z contributes to neither). The operation is associative and commutative.
@@ -51,25 +51,25 @@ package zams_norton_pkg;
   typedef struct {
     real V, I, R;
     int role;
-    real G, J; // resolved DUT Norton pair, excluding the host
+    real G, J, up, down, C; // resolved DUT Norton pair, excluding the host
   } norton_t;
 
   // Keep enable inside the function. Xezim 0.11.7 can silently zero a
   // conditional expression with unpacked struct operands.
   function automatic norton_t norton_thv(input logic en, input real v, r);
-    if (en === 1'b0) return '{0.0,0.0,0.0,NORTON_HIZ,0.0,0.0};
-    if (en !== 1'b1) return '{0.0,0.0,0.0,NORTON_INVALID,0.0,0.0};
-    return '{v,0.0,r,NORTON_THV,0.0,0.0};
+    if (en === 1'b0) return '{0.0,0.0,0.0,NORTON_HIZ,0.0,0.0,0.0,0.0,0.0};
+    if (en !== 1'b1) return '{0.0,0.0,0.0,NORTON_INVALID,0.0,0.0,0.0,0.0,0.0};
+    return '{v,0.0,r,NORTON_THV,0.0,0.0,0.0,0.0,0.0};
   endfunction
 
   function automatic norton_t norton_isrc(input logic en, input real i);
-    if (en === 1'b0) return '{0.0,0.0,0.0,NORTON_HIZ,0.0,0.0};
-    if (en !== 1'b1) return '{0.0,0.0,0.0,NORTON_INVALID,0.0,0.0};
-    return '{0.0,i,0.0,NORTON_ISRC,0.0,0.0};
+    if (en === 1'b0) return '{0.0,0.0,0.0,NORTON_HIZ,0.0,0.0,0.0,0.0,0.0};
+    if (en !== 1'b1) return '{0.0,0.0,0.0,NORTON_INVALID,0.0,0.0,0.0,0.0,0.0};
+    return '{0.0,i,0.0,NORTON_ISRC,0.0,0.0,0.0,0.0,0.0};
   endfunction
 
   function automatic norton_t norton_host(input real v);
-    return '{v,0.0,0.0,NORTON_HOST,0.0,0.0};
+    return '{v,0.0,0.0,NORTON_HOST,0.0,0.0,0.0,0.0,0.0};
   endfunction
 
   function automatic bit norton_finite(input real x);
@@ -81,7 +81,28 @@ package zams_norton_pkg;
   // A resolved DUT contribution can cross another boundary directly,
   // without reconstructing a voltage and resistance (G_eq may be zero).
   function automatic norton_t norton_pair(input real g_eq, i_eq);
-    return '{0.0,0.0,0.0,NORTON_PAIR,g_eq,i_eq};
+    return '{0.0,0.0,0.0,NORTON_PAIR,g_eq,i_eq,0.0,0.0,0.0};
+  endfunction
+
+  function automatic norton_t ee_abs(input logic en,input real v,r,c);
+    norton_t d;
+    d = norton_thv(en,v,r);
+    d.C = c;
+    return d;
+  endfunction
+
+  function automatic norton_t ee_supply(input logic en,input real alpha,r,c);
+    norton_t d;
+    d = norton_pair(0.0,0.0);
+    d.C = c;
+    if (en === 1'b0) return d;
+    if (en !== 1'b1 || !norton_finite(alpha) || alpha < 0.0 || alpha > 1.0 ||
+        !norton_finite(r) || r <= 0.0) d.role=NORTON_INVALID;
+    else begin
+      d.up = alpha/r;
+      d.down = (1.0-alpha)/r;
+    end
+    return d;
   endfunction
 
   // Canonical order for each coordinate, then Neumaier compensation.
@@ -112,13 +133,22 @@ package zams_norton_pkg;
 
   function automatic norton_t norton_resolve(input norton_t d[]);
     norton_t a;
-    real g[], j[];
+    real g[], j[], up[], down[], cap[];
     bit bad;
-    a = '{0.0,0.0,0.0,NORTON_HIZ,0.0,0.0};
+    a = '{0.0,0.0,0.0,NORTON_HIZ,0.0,0.0,0.0,0.0,0.0};
     bad = 0;
+    up = new[d.size()];
+    down = new[d.size()];
+    cap = new[d.size()];
     g = new[d.size()];
     j = new[d.size()];
     foreach (d[k]) begin
+      if (!norton_finite(d[k].C) || d[k].C < 0.0 ||
+          !norton_finite(d[k].up) || d[k].up < 0.0 ||
+          !norton_finite(d[k].down) || d[k].down < 0.0) bad = 1;
+      cap[k]=d[k].C;
+      up[k]=d[k].up;
+      down[k]=d[k].down;
       case (d[k].role)
         NORTON_HIZ: ;
         NORTON_HOST: begin
@@ -147,6 +177,13 @@ package zams_norton_pkg;
         default: bad = 1;
       endcase
     end
+    cap.sort();
+    up.sort();
+    down.sort();
+    a.C=norton_sum(cap);
+    a.up=norton_sum(up);
+    a.down=norton_sum(down);
+    if (!norton_finite(a.C) || !norton_finite(a.up) || !norton_finite(a.down)) bad=1;
     g.sort();
     j.sort();
     a.G = norton_sum(g);
@@ -154,6 +191,7 @@ package zams_norton_pkg;
     if (bad || !norton_finite(a.G) || !norton_finite(a.J)) a.role = NORTON_INVALID;
     return a;
   endfunction
+  nettype norton_t EEnet with norton_resolve;
   nettype norton_t norton_net with norton_resolve;
 endpackage
 `endif

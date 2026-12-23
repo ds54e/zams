@@ -9,7 +9,7 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -146,6 +146,7 @@ struct Bound {
     requirement: Requirement,
 }
 
+#[derive(Clone, Copy)]
 enum Requirement {
     Range { min: f64, max: f64 },
     Target { target: f64, limit: f64 },
@@ -194,15 +195,18 @@ impl Bound {
     }
 }
 
-fn input(path: &Path) -> Result<File> {
+fn input(path: &Path) -> io::Result<File> {
     if !path.is_file() {
-        return Err(format!(
-            "missing input file or not a regular file: {}",
-            path.display()
-        )
-        .into());
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "missing input file or not a regular file: {}",
+                path.display()
+            ),
+        ));
     }
-    File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()).into())
+    File::open(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot open {}: {e}", path.display())))
 }
 
 fn prefix_seconds(time: f64) -> Result<f64> {
@@ -242,7 +246,8 @@ fn manifest_case(json: &mut Json<'_>, base: &Path) -> Result<Case> {
 
 fn manifest(path: &Path) -> Result<Vec<Case>> {
     let base = path.parent().unwrap_or(Path::new("."));
-    let text = std::io::read_to_string(input(path)?)?;
+    let text = io::read_to_string(input(path)?)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display())))?;
     let mut json = Json::new(&text, "check manifest");
     let mut cases = Vec::new();
     let mut prefix_time = None;
@@ -1044,9 +1049,10 @@ impl Measurements {
                     }
                     _ => continue,
                 };
-                report
-                    .failure
-                    .get_or_insert_with(|| format!(".meas {name} = {value:e} {reason}"));
+                if report.failure.is_none() {
+                    report.failure = Some(format!(".meas {name} = {value:e} {reason}"));
+                    report.failed_measurement = Some((name.clone(), value, *requirement));
+                }
             }
         }
     }
@@ -1208,7 +1214,7 @@ impl<'a> Run<'a> {
                 }
             }
             for warning in deck.osdi_warnings(true) {
-                eprintln!("{warning}");
+                writeln!(io::stderr(), "{warning}")?;
             }
             let coords: Vec<_> = axes
                 .iter()
@@ -1512,26 +1518,27 @@ fn simulate(
     sim.stdout(File::create(path)?);
     let mut results = Measurements::default();
     let summary = path.with_extension("json");
-    let status = if !measure {
-        sim.status()?
-    } else if analysis == Analysis::Tran {
-        let status = sim.arg("--json-out").arg(&summary).status()?;
-        if status.success() {
-            let text = fs::read_to_string(summary)?;
-            results.transient(&text)?;
-        }
-        status
-    } else {
-        let output = sim.output()?;
-        std::io::stderr().write_all(&output.stderr)?;
-        if output.status.success() {
+    if measure && analysis == Analysis::Tran {
+        sim.arg("--json-out").arg(&summary);
+    }
+    let output = sim.output()?;
+    io::stderr().write_all(&output.stderr)?;
+    if !output.status.success() {
+        let workers = &flags["--threads"];
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "{command} with {workers} thread(s) failed ({}): {}",
+            output.status,
+            diagnostic.trim()
+        )
+        .into());
+    }
+    if measure {
+        if analysis == Analysis::Tran {
+            results.transient(&fs::read_to_string(summary)?)?;
+        } else {
             results.sweep(&output.stderr, analysis)?;
         }
-        output.status
-    };
-    if !status.success() {
-        let workers = &flags["--threads"];
-        return Err(format!("{command} with {workers} thread(s) failed ({status})").into());
     }
     Ok(results)
 }
@@ -1569,6 +1576,7 @@ struct Report {
     speedup_vs_cold: Option<f64>,
     verify_cold_0_ulp: Option<bool>,
     failure: Option<String>,
+    failed_measurement: Option<(String, f64, Requirement)>,
 }
 
 impl Report {
@@ -1675,31 +1683,51 @@ impl Report {
         Ok(())
     }
 
-    fn status(&self, name: &str, threads: &[usize]) -> Status {
+    fn outcome(&self, threads: &[usize]) -> (Status, Option<String>) {
         if self.verify_cold_0_ulp == Some(false) {
-            eprintln!("{name}: 0 ULP check failed against cold CSV SHA-256");
-            Status::Fail
+            (
+                Status::Fail,
+                Some("0 ULP check failed against cold CSV SHA-256".into()),
+            )
         } else if self.determinism_0_ulp == Some(false) {
-            eprintln!("{name}: 0 ULP check failed across threads {threads:?}");
-            Status::Fail
-        } else if let Some(failure) = &self.failure {
-            eprintln!("{name}: {failure}");
-            Status::Fail
-        } else if let Some(reason) = &self.inconclusive {
-            eprintln!("{name}: {reason}");
-            Status::Inconclusive
+            (
+                Status::Fail,
+                Some(format!("0 ULP check failed across threads {threads:?}")),
+            )
+        } else if self.failure.is_some() {
+            (Status::Fail, self.failure.clone())
+        } else if self.inconclusive.is_some() {
+            (Status::Inconclusive, self.inconclusive.clone())
         } else if self.meas_checked
             || !self.max_error_by_unit.is_empty()
             || self.determinism_0_ulp == Some(true)
             || self.verify_cold_0_ulp == Some(true)
         {
-            Status::Pass
+            (Status::Pass, None)
         } else {
-            Status::Completed
+            (Status::Completed, None)
         }
     }
 
-    fn json(&self, name: &str, status: &str, wall_s: f64) -> String {
+    fn json(&self, name: &str, status: &str, wall_s: f64, reason: Option<&str>) -> String {
+        let diagnostics = reason.map_or_else(String::new, |s| {
+            format!(r#","diagnostics":[{}]"#, quoted(s))
+        });
+        let measurement = self.failed_measurement.as_ref().map_or_else(
+            String::new,
+            |(name, value, requirement)| {
+                let limits = match requirement {
+                    Requirement::Range { min, max } => format!(r#""min":{min:e},"max":{max:e}"#),
+                    Requirement::Target { target, limit } => {
+                        format!(r#""target":{target:e},"limit":{limit:e}"#)
+                    }
+                };
+                format!(
+                    r#","failed_measurement":{{"name":{},"value":{value:e},{limits}}}"#,
+                    quoted(name)
+                )
+            },
+        );
         // A single maximum across different units has no physical meaning.
         let max_abs_error = self
             .max_error_by_unit
@@ -1733,7 +1761,7 @@ impl Report {
             )
         });
         format!(
-            r#"{{"name":{},"status":"{status}","max_abs_error":{},"determinism_0_ulp":{},"csv_sha256":{},"wall_s":{wall_s}{units}{incremental}}}"#,
+            r#"{{"name":{},"status":"{status}","max_abs_error":{},"determinism_0_ulp":{},"csv_sha256":{},"wall_s":{wall_s}{units}{incremental}{diagnostics}{measurement}}}"#,
             quoted(name),
             max_abs_error.map_or("null".into(), |v| format!("{v:e}")),
             self.determinism_0_ulp
@@ -1904,7 +1932,10 @@ fn execute(plan: Plan) -> Result<Status> {
         }
         let wall_s = start.elapsed().as_secs_f64();
         let name = &case.name;
-        let status = report.status(name, &threads);
+        let (status, reason) = report.outcome(&threads);
+        if let Some(reason) = &reason {
+            writeln!(io::stderr(), "{name}: {reason}")?;
+        }
         overall = overall.max(status);
         match status {
             Status::Completed => completed += 1,
@@ -1914,7 +1945,7 @@ fn execute(plan: Plan) -> Result<Status> {
         }
         let status = status.label();
         if json {
-            reports.push(report.json(name, status, wall_s));
+            reports.push(report.json(name, status, wall_s, reason.as_deref()));
         } else {
             write!(out, "{status} {name}")?;
             for (unit, error) in &report.max_error_by_unit {
@@ -1960,19 +1991,18 @@ fn execute(plan: Plan) -> Result<Status> {
     Ok(overall)
 }
 
-// main maps every Err to exit 1. Keep check-specific exit codes here,
+// Keep check-specific exit codes here,
 // after execute has flushed the report and dropped all scratch/cache state.
 pub(super) fn run(args: Vec<String>) -> Result<()> {
+    let json = args.iter().any(|a| a == "--json");
     let plan = match parse(args) {
         Ok(Some(plan)) => plan,
         Ok(None) => {
-            println!("{HELP}");
+            writeln!(io::stdout(), "{HELP}")?;
             return Ok(());
         }
-        Err(e) => {
-            eprintln!("zams: {e}");
-            std::process::exit(2);
-        }
+        Err(e) if e.is::<io::Error>() => return crate::input_error("check", e, json),
+        Err(e) => return Err(crate::usage_error(e)),
     };
     match execute(plan)? {
         Status::Completed | Status::Pass => Ok(()),

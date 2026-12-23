@@ -3,6 +3,7 @@
 use super::{node, scalar, Circuit, Extra, LoadedDeck, Node, Result, GROUND};
 use crate::deck::TypedNoise;
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use zams_osdi::{abi, OsdiArena};
 use zams_solve::{
     api::AmsError,
@@ -48,7 +49,7 @@ pub(crate) fn use_model_noise(c: &Circuit, flicker: bool) -> bool {
         return true;
     }
     if c.has_model_flicker() {
-        eprintln!("warning: white-only periodic noise excludes model 1/f flicker. Use --flicker or flicker=yes to include it.");
+        let _ = writeln!(std::io::stderr(), "warning: white-only periodic noise excludes model 1/f flicker. Use --flicker or flicker=yes to include it.");
         return true;
     }
     false
@@ -235,17 +236,20 @@ pub(crate) fn validate_models(deck: &LoadedDeck) -> Result<()> {
         .elements()
         .iter()
         .find(|e| e.kind == 'm' && !crate::deck::osdi_instance(deck, e))
-        .map(|e| &e.name)
+        .map(|e| (&e.name, e.location.as_ref()))
         .or_else(|| {
-            deck.extra.iter().find_map(|(e, _)| match e {
-                Extra::Mos1(_, _, name, _) => Some(name),
+            deck.extra.iter().find_map(|(e, location)| match e {
+                Extra::Mos1(_, _, name, _) => Some((name, location.as_ref())),
                 _ => None,
             })
         });
-    if let Some(name) = builtin {
-        return Err(format!(
-            "{}: built-in level-1 MOS (MOS1) does not support periodic or transient noise",
-            deck.display_name(name)
+    if let Some((name, location)) = builtin {
+        return Err(crate::front::located_at(
+            location,
+            format!(
+                "{}: built-in level-1 MOS (MOS1) does not support periodic or transient noise",
+                deck.display_name(name)
+            ),
         )
         .into());
     }

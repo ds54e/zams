@@ -4,6 +4,7 @@ mod query;
 pub(crate) mod raw;
 pub(crate) mod vcd;
 pub(super) use query::run;
+use std::io::Write as _;
 
 pub(super) const WRITE_BUFFER_BYTES: usize = 128 * 1024;
 
@@ -29,7 +30,10 @@ pub(super) fn zoom(mut args: Vec<String>) -> crate::Result<()> {
     let Some(flags) =
         crate::parse_flags(args, &["--wave-in", "--probe", "--start", "--end", "--run"])?
     else {
-        println!("Usage: zams wave zoom FILE.zwf --probe LABEL --start SEC --end SEC [--run N]");
+        writeln!(
+            std::io::stdout(),
+            "Usage: zams wave zoom FILE.zwf --probe LABEL --start SEC --end SEC [--run N]"
+        )?;
         return Ok(());
     };
     let get = |name| flags.get(name).ok_or_else(|| format!("missing {name}"));
@@ -46,10 +50,14 @@ pub(super) fn zoom(mut args: Vec<String>) -> crate::Result<()> {
         crate::number("--end", get("--end")?)?,
     )?;
     let bounds = reader.min_max(column, range.clone())?;
-    println!("samples,min,max");
+    writeln!(std::io::stdout(), "samples,min,max")?;
     match bounds {
-        Some((min, max)) => println!("{},{min:.17e},{max:.17e}", range.end - range.start),
-        None => println!("{},,", range.end - range.start),
+        Some((min, max)) => writeln!(
+            std::io::stdout(),
+            "{},{min:.17e},{max:.17e}",
+            range.end - range.start
+        )?,
+        None => writeln!(std::io::stdout(), "{},,", range.end - range.start)?,
     }
     Ok(())
 }

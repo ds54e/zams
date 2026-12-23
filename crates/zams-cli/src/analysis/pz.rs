@@ -18,6 +18,7 @@ Keep repeated roots and common factors. Gain is K in H(s) = K product(s-z)/produ
 max_relative_error compares this transfer with three independent XF samples.
 A summary row preserves gain for a transfer with no finite roots.";
 
+#[derive(PartialEq)]
 enum Input {
     Named(String),
     Voltage([String; 2]),
@@ -31,6 +32,7 @@ enum Mode {
     Both,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct Card {
     input: Option<Input>,
     output: [String; 2],

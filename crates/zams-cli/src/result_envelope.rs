@@ -2,6 +2,7 @@
 //! have their own stable schemas and exit statuses.
 use crate::quoted;
 use std::fmt::Write;
+use std::io::Write as _;
 use std::process::ExitCode;
 
 #[derive(Default)]
@@ -77,12 +78,7 @@ impl Report {
             }
             out.push('}');
         }
-        let diagnostics = self
-            .diagnostics
-            .iter()
-            .map(|s| quoted(s))
-            .collect::<Vec<_>>()
-            .join(",");
+        let diagnostics = crate::quoted_list(&self.diagnostics);
         write!(out, r#"],"diagnostics":[{diagnostics}]}}"#).unwrap();
         out
     }
@@ -109,7 +105,7 @@ impl Report {
         json: bool,
         out: &mut impl std::io::Write,
     ) -> crate::Result<ExitCode> {
-        eprintln!("zams: {err}");
+        let _ = writeln!(std::io::stderr(), "zams: {err}");
         if json {
             self.diagnostics.push(err.to_string());
             writeln!(out, "{}", self.json())?;

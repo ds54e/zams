@@ -47,6 +47,7 @@ pub(crate) fn covers_period(start: f64, stop: f64, period: f64) -> bool {
     period - span <= tolerance
 }
 
+#[derive(PartialEq)]
 pub(super) struct Request {
     hz: f64,
     period: f64,

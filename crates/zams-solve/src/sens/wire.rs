@@ -15,6 +15,7 @@ impl Circuit {
         interior: &[Node],
         workers: usize,
     ) -> Result<Vec<SensitivityPoint>> {
+        self.check_wire_adjoint()?;
         self.reject_osdi_delay()?;
         let n = self.core.init.len();
         let mut internal = vec![false; n];
@@ -147,6 +148,12 @@ fn solve(
     let boundary = internal.iter().filter(|&&b| !b).count();
     let mut work = vec![0.; boundary];
     if boundary == n {
+        // Only unreduced DC uses Auto here. Honor an explicit passive
+        // partition, including the doubled real AC system below.
+        if crate::linear::partition_candidate(&Backend::Auto, a) {
+            let mut lu = crate::linear::LinearLu::factor(a, &Backend::Auto, workers)?;
+            return Ok((lu.solve(rhs)?, lu.solve_transpose(selector)?));
+        }
         let lu = factor(a)?;
         let (mut x, mut h) = (rhs.to_vec(), selector.to_vec());
         lu.solve(&mut x, &mut work);

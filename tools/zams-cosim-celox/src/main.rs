@@ -1,7 +1,7 @@
 //! Zero-delay Celox peer. Both transports share the same elaboration,
 //! combinational settling and simultaneous edge dispatch.
 mod sources;
-mod v2;
+mod v3;
 
 use celox::{
     AddrLookupError, DomainKind, Edge, EventHandle, PortTypeKind, RuntimeEvent, Severity,
@@ -9,7 +9,7 @@ use celox::{
 };
 use std::process::ExitCode;
 use zams_cosim_runner_core::{
-    run_dual_stdio, DigitalBackend, Direction, Edges, Logic, Port, Protocol, Result, SignalEdge,
+    run_stdio, DigitalBackend, Direction, Edges, Logic, Port, Result, SignalEdge,
 };
 
 struct Trigger<Event> {
@@ -44,7 +44,7 @@ struct Celox<B: SimBackend> {
 }
 
 impl<B: SimBackend> Celox<B> {
-    fn new(sim: Simulator<B>, id: String, protocol: Protocol) -> Result<Self> {
+    fn new(sim: Simulator<B>, id: String) -> Result<Self> {
         let mut ports = Vec::new();
         let mut signals = Vec::new();
         let mut real = Vec::new();
@@ -65,9 +65,6 @@ impl<B: SimBackend> Celox<B> {
                 _ => continue,
             };
             let is_real = s.info.type_kind == PortTypeKind::Real;
-            if protocol == Protocol::V1 && (is_real || s.info.width > 64) {
-                return Err(format!("expected 1..64 packed logic bits on {}", s.name).into());
-            }
             if !s.info.array_dims.is_empty()
                 || s.info.width == 0
                 || (is_real && s.info.width != 64)
@@ -342,7 +339,7 @@ const CELOX_WALK_STACK_BYTES: usize = 16 * 1024 * 1024;
 fn main() -> ExitCode {
     let runner = std::thread::Builder::new()
         .stack_size(CELOX_WALK_STACK_BYTES)
-        .spawn(|| run_dual_stdio(sources::compile).map_err(|e| e.to_string()));
+        .spawn(|| run_stdio(sources::compile).map_err(|e| e.to_string()));
     let result = runner.map_err(|e| e.to_string()).and_then(|thread| {
         thread
             .join()

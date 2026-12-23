@@ -246,8 +246,9 @@ pub fn load(design: &Design) -> Result<VerylBackend> {
         }
         let width = ty
             .total_width()
-            .filter(|w| (1..=64).contains(w))
-            .ok_or_else(|| format!("port {name} requires 1..=64 bits"))? as u32;
+            .filter(|w| (1..=1_048_576).contains(w))
+            .ok_or_else(|| format!("port {name} requires 1..=1048576 bits"))?
+            as u32;
         let id = *ir
             .ports
             .get(&var.path)
@@ -301,7 +302,7 @@ pub fn load(design: &Design) -> Result<VerylBackend> {
     }
     Ok(VerylBackend {
         identity,
-        outputs: vec![(0, 0); ports.len()],
+        outputs: vec![zams_cosim_runner_core::LogicVector::new(1, vec![0], vec![0])?; ports.len()],
         ports,
         inputs,
         simulator: Simulator::new(ir, None),

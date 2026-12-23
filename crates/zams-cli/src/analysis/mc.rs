@@ -621,7 +621,14 @@ pub(super) fn run(
                                 } else {
                                     bias
                                 };
-                                request.solve(die, c, bound, i, bias, &mut batch.counters)
+                                let checked = if analysis == "tran" {
+                                    crate::soa::check_assertions(die)
+                                } else {
+                                    Ok(())
+                                };
+                                checked.and_then(|()| {
+                                    request.solve(die, c, bound, i, bias, &mut batch.counters)
+                                })
                             }
                             Err(e) if plan.resample_params => {
                                 batch.binding_error = true;

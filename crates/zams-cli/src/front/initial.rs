@@ -362,7 +362,7 @@ impl Voltages {
         let warnings = self.warnings()?;
         if emit_warnings {
             for warning in warnings {
-                eprintln!("warning: {warning}");
+                let _ = writeln!(std::io::stderr(), "warning: {warning}");
             }
         }
         Ok(())

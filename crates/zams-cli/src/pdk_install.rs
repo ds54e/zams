@@ -13,9 +13,8 @@
 use crate::{cosim_config::reader::Json, paths::ZamsPaths, publish};
 use std::{
     collections::BTreeSet,
-    fmt::Write,
     fs::{self, File},
-    io::{self, BufReader, Read},
+    io::{self, BufReader, Read, Write as _},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::{
@@ -39,106 +38,10 @@ impl<T> AtPath<T> for io::Result<T> {
     }
 }
 
-// FIPS 180-4 §§4.2.2, 5.3.3 and 6.2.2. Use the portable scalar compression
-// routine from compile/sha256.rs without its CPU-specific dispatch.
-const INITIAL: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-];
-const K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-fn compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64];
-    for (i, bytes) in block.as_chunks::<4>().0.iter().enumerate() {
-        w[i] = u32::from_be_bytes(*bytes);
-    }
-    for i in 16..64 {
-        let x = w[i - 15];
-        let y = w[i - 2];
-        let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
-        let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
-    }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for (k, word) in K.into_iter().zip(w) {
-        let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let choose = (e & f) ^ (!e & g);
-        let t1 = h
-            .wrapping_add(sum1)
-            .wrapping_add(choose)
-            .wrapping_add(k)
-            .wrapping_add(word);
-        let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let majority = (a & b) ^ (a & c) ^ (b & c);
-        let t2 = sum0.wrapping_add(majority);
-        [a, b, c, d, e, f, g, h] = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
-    }
-    for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-        *slot = slot.wrapping_add(value);
-    }
-}
-
-// FIPS 180-4 §5.1.1. Only the last block (and possibly a padding block)
-// needs to be retained. A short read does not necessarily indicate EOF.
-fn sha256_reader(mut source: impl Read) -> io::Result<[u8; 32]> {
-    let mut state = INITIAL;
-    let mut length = 0u64;
-    let mut block = [0; 64];
-    let mut used = 0;
-    loop {
-        let n = match source.read(&mut block[used..]) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            other => other?,
-        };
-        if n == 0 {
-            break;
-        }
-        length = length.checked_add(n as u64 * 8).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "SHA-256 message too long")
-        })?;
-        used += n;
-        if used == block.len() {
-            compress_scalar(&mut state, &block);
-            used = 0;
-        }
-    }
-    block[used] = 0x80;
-    block[used + 1..].fill(0);
-    if used >= 56 {
-        compress_scalar(&mut state, &block);
-        block.fill(0);
-    }
-    block[56..].copy_from_slice(&length.to_be_bytes());
-    compress_scalar(&mut state, &block);
-    let mut digest = [0; 32];
-    for (chunk, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        *chunk = word.to_be_bytes();
-    }
-    Ok(digest)
-}
-
-pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
-    sha256_reader(bytes).expect("in-memory SHA-256 input")
-}
-
-pub fn hex(bytes: &[u8]) -> String {
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(result, "{byte:02x}").unwrap();
-    }
-    result
-}
+#[path = "portable_sha.rs"]
+mod portable_sha;
+use portable_sha::sha256_reader;
+pub use portable_sha::{hex, sha256_bytes};
 
 pub fn sha256_file(path: &Path) -> Result<String> {
     let file = File::open(path).at(path)?;
@@ -156,7 +59,7 @@ fn check_digest(value: &str) -> Result<()> {
 const REQUIRED: [&str; 3] = ["bsim4_ecl.osdi", "psp103.osdi", "bsim3v3.osdi"];
 const VBIC: &str = "vbic_1p3.osdi";
 fn engine_file(name: &str) -> bool {
-    REQUIRED.contains(&name) || name == VBIC
+    REQUIRED.contains(&name) || matches!(name, VBIC | "bsimcmg.osdi")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -561,6 +464,10 @@ fn capture_probe(
 }
 
 fn run_probe(command: &mut Command) -> Result<Vec<u8>> {
+    run_probe_with_diagnostics(command, true)
+}
+
+fn run_probe_with_diagnostics(command: &mut Command, structured: bool) -> Result<Vec<u8>> {
     const TIMEOUT: Duration = Duration::from_secs(5);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
@@ -591,6 +498,11 @@ fn run_probe(command: &mut Command) -> Result<Vec<u8>> {
     })();
     match result {
         Ok((status, stdout, _)) if status.success() => Ok(stdout),
+        Ok((status, _, stderr))
+            if !structured && status.code() == Some(1) && !stderr.is_empty() =>
+        {
+            Err(String::from_utf8_lossy(&stderr).trim().into())
+        }
         Ok((status, _, stderr)) => {
             Err(format!("{status}: {}", String::from_utf8_lossy(&stderr).trim()).into())
         }
@@ -615,6 +527,47 @@ fn run_probe(command: &mut Command) -> Result<Vec<u8>> {
             Err(error)
         }
     }
+}
+
+/// Private CLI protocol. A successful exit alone can come from a constructor.
+#[doc(hidden)]
+pub fn probe_receipt(digest: &str) -> String {
+    format!("OSDI probe complete {digest}")
+}
+
+/// Probe arbitrary descriptor names without assuming a bundle filename.
+pub fn probe_library(path: &Path, digest: &str) -> Result<()> {
+    probe_library_with_diagnostics(path, digest, true)
+}
+
+/// Select diagnostics in the child before a loader error becomes stderr text.
+pub fn probe_library_with_diagnostics(path: &Path, digest: &str, structured: bool) -> Result<()> {
+    check_digest(digest)?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command.arg("__osdi-probe").arg(path).arg(digest);
+    if !structured {
+        command.arg("--text");
+    }
+    run_probe_with_diagnostics(&mut command, structured)
+        .and_then(|stdout| {
+            let receipt = probe_receipt(digest);
+            if !stdout
+                .split_inclusive(|&b| b == b'\n')
+                .any(|line| line.strip_suffix(b"\n") == Some(receipt.as_bytes()))
+            {
+                return Err("missing OSDI probe completion line".into());
+            }
+            Ok(())
+        })
+        .map_err(|e| {
+            let message = if structured {
+                format!("osdi_probe_failed {}: {e}", path.display())
+            } else {
+                e.to_string()
+            };
+            io::Error::new(io::ErrorKind::InvalidData, message)
+        })?;
+    Ok(())
 }
 
 /// Keep native constructors, diagnostics and loader failures out of the parent.
@@ -706,7 +659,10 @@ pub fn rollback(explicit: Option<&Path>) -> Result<PathBuf> {
     // only after the switch succeeds, leaving it usable on publication failure.
     if read_pointer(&dest, "previous").is_ok_and(|previous| previous == digest) {
         if let Err(e) = fs::remove_file(&pointer).at(&pointer) {
-            eprintln!("zams: warning: cannot clear duplicate previous pointer: {e}");
+            let _ = writeln!(
+                std::io::stderr(),
+                "zams: warning: cannot clear duplicate previous pointer: {e}"
+            );
         }
     }
     Ok(previous)
@@ -752,7 +708,8 @@ fn repair_generation(dest: &Path, digest: &str, payload: &Path) -> Result<()> {
         .into());
     }
     if let Err(e) = fs::remove_dir_all(&quarantine) {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "zams: warning: cannot remove quarantine {}: {e}",
             quarantine.display()
         );
@@ -786,7 +743,8 @@ fn install(
         probe_bundle(&payload, &manifest)?;
         if let Some(cache) = cache {
             if let Err(e) = cache_archive(&archive, cache, &digest) {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "zams: warning: cannot cache archive in {}: {e}",
                     cache.display()
                 );
@@ -956,12 +914,15 @@ fn install_from_args(args: &[&str]) -> Result<PathBuf> {
 /// binary. Library clients can stage data with [`install_bundle_from_archive`].
 pub fn run_install(args: &[&str]) -> ExitCode {
     match install_from_args(args) {
-        Ok(path) => {
-            println!("{}", path.display());
-            ExitCode::SUCCESS
-        }
+        Ok(path) => match writeln!(io::stdout(), "{}", path.display()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "zams: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Err(error) => {
-            eprintln!("zams: pdk install: {error}");
+            let _ = writeln!(io::stderr(), "zams: pdk install: {error}");
             ExitCode::from(2)
         }
     }
@@ -973,10 +934,17 @@ pub enum Engine {
     Psp103,
     Bsim3,
     Vbic,
+    BsimCmg,
 }
 
 impl Engine {
-    pub const ALL: [Self; 4] = [Self::Bsim4, Self::Psp103, Self::Bsim3, Self::Vbic];
+    pub const ALL: [Self; 5] = [
+        Self::Bsim4,
+        Self::Psp103,
+        Self::Bsim3,
+        Self::Vbic,
+        Self::BsimCmg,
+    ];
 
     pub fn descriptor(self) -> &'static str {
         match self {
@@ -984,6 +952,7 @@ impl Engine {
             Self::Psp103 => "PSP103VA",
             Self::Bsim3 => "bsim3v3",
             Self::Vbic => "vbic13_4t",
+            Self::BsimCmg => "bsimcmg_va",
         }
     }
 
@@ -993,6 +962,7 @@ impl Engine {
             Self::Psp103 => REQUIRED[1],
             Self::Bsim3 => REQUIRED[2],
             Self::Vbic => VBIC,
+            Self::BsimCmg => "bsimcmg.osdi",
         }
     }
 
@@ -1013,6 +983,7 @@ impl Engine {
                 match *level {
                     8. | 49. | 53. => Some(Self::Bsim3),
                     14. | 54. => Some(Self::Bsim4),
+                    72. => Some(Self::BsimCmg),
                     _ => None,
                 }
             }
@@ -1029,16 +1000,18 @@ pub enum Kit {
     Gf180,
     Sg13,
     Vbic,
+    Asap7,
 }
 
 impl Kit {
     // Provider priority for engines shared by multiple kits.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Bsim4Ecl,
         Self::Sky130,
         Self::Gf180,
         Self::Sg13,
         Self::Vbic,
+        Self::Asap7,
     ];
     pub const SKY_INDEX: &str = "models/sky130.lib.spice";
     pub const GF_INDEX: &str = "sm141064.ngspice";
@@ -1050,6 +1023,7 @@ impl Kit {
             Self::Gf180 => "gf180mcu",
             Self::Sg13 => "sg13g2",
             Self::Vbic => "vbic",
+            Self::Asap7 => "asap7",
         }
     }
 
@@ -1057,6 +1031,7 @@ impl Kit {
         match self {
             Self::Sg13 => Engine::Psp103,
             Self::Vbic => Engine::Vbic,
+            Self::Asap7 => Engine::BsimCmg,
             Self::Bsim4Ecl | Self::Gf180 | Self::Sky130 => Engine::Bsim4,
         }
     }
@@ -1064,6 +1039,7 @@ impl Kit {
     pub fn index(self) -> Option<&'static str> {
         match self {
             Self::Sg13 => Some("cornerMOSlv.lib"),
+            Self::Asap7 => Some("asap7.lib"),
             Self::Gf180 => Some(Self::GF_INDEX),
             Self::Sky130 => Some(Self::SKY_INDEX),
             Self::Bsim4Ecl | Self::Vbic => None,

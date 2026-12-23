@@ -233,7 +233,11 @@ fn instance_seed(path: &str) -> u32 {
 
 // Keep the assembled rows first, then each device's local storage rows in
 // scatter order. Shared thermal pins accumulate in registration order.
-pub(super) fn heat_capacities(arenas: &mut [OsdiArena], initial: &[f64]) -> Result<Vec<f64>> {
+pub(super) fn heat_capacities(
+    arenas: &mut [OsdiArena],
+    initial: &[f64],
+    die: &super::thermal::Die,
+) -> Result<Vec<f64>> {
     let mut capacity = Vec::new();
     let mut start = initial.len();
     for arena in arenas {
@@ -248,6 +252,16 @@ pub(super) fn heat_capacities(arenas: &mut [OsdiArena], initial: &[f64]) -> Resu
             }
         }
         start = end;
+    }
+    if !die.nodes.is_empty() {
+        capacity.resize(start, 0.);
+        for &(p, n, c) in &die.capacitors {
+            for node in [p, n] {
+                if node != super::GROUND {
+                    capacity[node.0] += c;
+                }
+            }
+        }
     }
     Ok(capacity)
 }
@@ -1046,7 +1060,7 @@ impl CircuitBuilder {
         if let Some(warning) =
             nominal_warning(model, tnom_c, params, |key| lib.parameter_id(model, key))
         {
-            eprintln!("{warning}");
+            let _ = writeln!(std::io::stderr(), "{warning}");
         }
         let mut numeric: Vec<_> = params
             .iter()
@@ -8483,7 +8497,7 @@ impl Native {
             };
             // Retain the legacy total for existing profile consumers.
             let total = residual + jacobian;
-            eprintln!("profile taylor_sample_hits={taylor_sample_hits} jacobian_bypass_hits={jacobian_bypass_hits} in_c_bypass_hits={total} in_c_residual_bypass_hits={residual} in_c_jacobian_bypass_hits={jacobian} in_c_cutoff_hits={cutoff} in_c_table_hits={table}");
+            let _ = writeln!(std::io::stderr(), "profile taylor_sample_hits={taylor_sample_hits} jacobian_bypass_hits={jacobian_bypass_hits} in_c_bypass_hits={total} in_c_residual_bypass_hits={residual} in_c_jacobian_bypass_hits={jacobian} in_c_cutoff_hits={cutoff} in_c_table_hits={table}");
         }
         timing.osdi_eval_time = self.eval_time;
         timing.osdi_newton_evals = self.newton_evals;

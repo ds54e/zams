@@ -1,6 +1,7 @@
 //! A self-contained circuit. Feed the same card and measurement machinery
 //! used for disk-backed decks without opening a temporary netlist.
 use crate::{batch_plan, cards::Cards, Result};
+use std::io::{self, Write};
 use zams_solve::SpiceLine;
 
 const CIRCUIT: &str = "Vbias supply 0 2
@@ -16,10 +17,12 @@ Cload out 0 1n
 .meas tran rc_final_v find v(out) at=5u";
 
 pub fn run(args: &[String]) -> Result<()> {
+    let mut out = io::stdout().lock();
     if args == ["--help"] {
-        println!(
+        writeln!(
+            out,
             "Usage: zams demo [--json]\nSimulate a 2 V divider and a 1 μs RC transient in memory."
-        );
+        )?;
         return Ok(());
     }
     if !args.is_empty() && args != ["--json"] {
@@ -37,10 +40,13 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     let report = batch_plan::demo(cards)?;
     if args.is_empty() {
-        println!("Zams demo · Voltage divider (2 V, equal resistors) and RC transient (τ = 1 μs)");
-        print!("{}", report.summary());
+        writeln!(
+            out,
+            "Zams demo · Voltage divider (2 V, equal resistors) and RC transient (τ = 1 μs)"
+        )?;
+        write!(out, "{}", report.summary())?;
     } else {
-        println!("{}", report.json());
+        writeln!(out, "{}", report.json())?;
     }
     Ok(())
 }

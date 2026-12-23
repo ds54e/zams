@@ -203,6 +203,12 @@ Optionally sample a source using --source, --mean and --sigma. The DC sweep axis
   --jobs auto|N         MC workers within the thread budget (alias --workers)";
 
 pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
+    if command == "sens"
+        && args.iter().any(|a| a == "--design")
+        && !args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        return sens::design::run(args);
+    }
     if command == "sens" && args.iter().any(|a| a == "--spef") {
         return wire::run(args);
     }
@@ -245,6 +251,12 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
         "dcmatch" => (dcmatch::HELP, &["--probe", "--h"]),
         "sens" => (
             "Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
+  zams sens DECK --design PARAM[,PARAM...] --probe EXPR[;EXPR...] [--values] emits JSON.
+  Omit the list before another flag to use top-level parameters except nf, m, nfin, temp and temper.
+  --diffusion-depth METRES derives MOS junction geometry. --profile adds work timings.
+  --analysis dc (default), ac (magnitude at --start HZ), noise (PSD at --start HZ --source NAME),
+  tran (terminal voltage or rise(NODE,LEVEL)/fall(NODE,LEVEL)), stb (pm;ugbw using .stb).
+  --values skips gradients. Use --set NAME=VALUE, --temp C, --threads N or --parasitics FILE.
   Append AC LIN|DEC|OCT count start stop to the card for phasor derivatives.
   zams sens DECK --spef [--parasitics FILE] [--json] [--top N] ranks extracted wires.
   Use --probe v(out), vm(out), vp(out) (degrees) or vdb(out). AC defaults to magnitude.
@@ -520,53 +532,67 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
     )
     .map_err(|e| if gated { crate::usage_error(e) } else { e })?
     else {
-        println!("Usage: zams {command} --netlist FILE [OPTIONS]\n{help}\n{COMMON_HELP}");
+        let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
+            "Usage: zams {command} --netlist FILE [OPTIONS]\n{help}\n{COMMON_HELP}"
+        )?;
         if matches!(command, "op" | "gm-id" | "dc") {
-            println!("  --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
+            writeln!(out, "  --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
                        Selects the device table even with .option savecurrents.
-                       Use zams pdk inspect --osdi FILE to list declared outputs.");
+                       Use zams pdk inspect --osdi FILE to list declared outputs.")?;
         }
         if matches!(command, "dc" | "mc") {
-            println!("  --phase-counters     Include aggregate phase_counters in JSON, or on stderr for CSV.
+            writeln!(out, "  --phase-counters     Include aggregate phase_counters in JSON, or on stderr for CSV.
                        Counts DC iterations, HB corrections, transient OSDI Newton iterations and
                        cached sparse LU factors/refactors. LTE rejections and peak fill are transient only.
-                       Nested DC exposes only the final bias iteration count for non-OSDI decks.");
+                       Nested DC exposes only the final bias iteration count for non-OSDI decks.")?;
         }
         if !envelope && matches!(command, "hb" | "rf") {
-            println!("{}", envelope::HELP);
+            writeln!(out, "{}", envelope::HELP)?;
         }
         if screening {
-            println!("  --top-k N             Show the N largest contributors per point in descending order.
+            writeln!(out, "  --top-k N             Show the N largest contributors per point in descending order.
                        Rank by absolute variance share for scalar mismatch, sensitivity
                        magnitude for complex mismatch, and derivative magnitude for sens.
-                       Ties keep the original order. Totals include all draws.");
+                       Ties keep the original order. Totals include all draws.")?;
         }
         if mismatch(command) {
-            println!("  --threads auto|N      Workers, 1 through 256. Parallelize sweep points first, then draw sites.");
+            writeln!(out, "  --threads auto|N      Workers, 1 through 256. Parallelize sweep points first, then draw sites.")?;
         } else if command == "pz" {
-            println!("  --threads auto|N      Workers for deck points or independent solves, 1 through 256 (default 20).");
+            writeln!(out, "  --threads auto|N      Workers for deck points or independent solves, 1 through 256 (default 20).")?;
         } else if sweep_analysis && command != "dc" {
-            println!("  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.");
+            writeln!(out, "  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.")?;
         }
         if typed_analysis {
-            println!(
+            writeln!(
+                out,
                 "  --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source"
-            );
+            )?;
         }
         if matches!(command, "dc" | "ac") {
-            println!("\n{}", crate::help::RAW_HELP);
-            println!("{}", crate::sim::control::HELP);
+            writeln!(out, "\n{}", crate::help::RAW_HELP)?;
+            writeln!(out, "{}", crate::sim::control::HELP)?;
             if command == "dc" {
-                println!("--raw-out cannot be combined with --instance or --op-info.");
+                writeln!(
+                    out,
+                    "--raw-out cannot be combined with --instance or --op-info."
+                )?;
             } else {
-                println!("AC plots store real and imaginary pairs, including the frequency scale.");
+                writeln!(
+                    out,
+                    "AC plots store real and imaginary pairs, including the frequency scale."
+                )?;
             }
         } else if supports_raw {
             if !matches!(command, "hb" | "mc") {
-                println!("  --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.");
+                writeln!(
+                    out,
+                    "  --raw-out FILE.raw    Write a SPICE3 plot for a single deck point."
+                )?;
             }
-            println!("{}", crate::help::RAW_ASCII_HELP);
+            writeln!(out, "{}", crate::help::RAW_ASCII_HELP)?;
         }
         return Ok(());
     };
@@ -682,7 +708,8 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     let path = Path::new(required(&flags, "--netlist")?);
     let analysis = match command {
         "mc" => mc_analysis.filter(|&a| a != "op").or(Some("dc")),
-        "op" | "gm-id" => Some("dc"),
+        "op" => Some("op"),
+        "gm-id" => Some("dc"),
         "sens" if transient_sens => Some("tran"),
         "sens" | "acmatch" | "dcmatch" | "hbmatch" => Some(command),
         "tranmatch" | "four" | "fft" => Some("tran"),
@@ -716,9 +743,6 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
             crate::deck::load_inputs(path, &flags, meters, analysis)?
         };
     cards.scalar_dc = mc_analysis == Some("dc");
-    if command == "op" {
-        cards.analysis = Some("op".into());
-    }
     if matches!(command, "dc" | "gm-id") {
         // A standalone source list is the deck's DC sweep. Let dc_sweep
         // choose between it and a CLI override before iterating any values.
@@ -1091,6 +1115,7 @@ pub(crate) struct Table {
     pub(crate) json: bool,
     screening_limit: Option<usize>,
     // Capture the final sweep point, the scalar used by MC probes.
+    campaign_gradient: Option<Vec<f64>>,
     campaign_rank: Option<(
         screening::campaign_rank::RankSpec,
         Option<screening::campaign_rank::Ranking>,

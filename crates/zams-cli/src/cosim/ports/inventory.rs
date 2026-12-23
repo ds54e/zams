@@ -62,7 +62,7 @@ impl Inventory {
             _ if direction == "interconnect" || base.starts_with(&["interconnect"]) => {
                 Kind::Interconnect
             }
-            Some(&"norton_net") => Kind::NortonNet,
+            Some(&"norton_net" | &"EEnet") => Kind::NortonNet,
             Some(&"real" | &"realtime") => Kind::Real,
             _ => Kind::Logic,
         };

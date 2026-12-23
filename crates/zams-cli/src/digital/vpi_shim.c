@@ -91,8 +91,14 @@ static void start(void) {
     }
     if (!(rx = fdopen(fd, "r")) || !(tx = fdopen(dup(fd), "w")))
         fail("socket connection failed");
-    fputs("ZAMS_COSIM_VPI_V1\n", tx);
-    if (EVENT) fputs("ZAMS_COSIM_RENEW_V1\n", tx);
+    fputs("ZAMS_COSIM_RUNNER_V3\n", tx);
+    fputs(OFFER "\n", tx);
+    fflush(tx);
+    char digest[66];
+    if (!fgets(digest,sizeof digest,rx) || strcmp(digest,DIGEST "\n"))
+        fail("V3 layout digest mismatch");
+    fputs("ZAMS_COSIM_RUNNER_V3 " DIGEST "\n",tx);
+    if (EVENT) fputs("ZAMS_COSIM_RENEW_V3\n", tx);
     fflush(tx);
     if (EVENT) {
         vpi_kick = signal_handle("vpi_kick", -1, 1);

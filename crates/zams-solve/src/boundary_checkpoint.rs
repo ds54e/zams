@@ -18,7 +18,10 @@ impl PortableCheckpoint {
         for t in self.transitions.iter() {
             t.encode(w)?;
         }
-        for (n, drive) in self.norton.iter().zip(self.norton_drives.iter()) {
+        for ((n, drive), port) in self.norton.iter().zip(self.norton_drives.iter()).zip(ports) {
+            if let Some(c) = port.fixed_cap {
+                w.float(c);
+            }
             let (g, j) = drive.target;
             for v in [g, j, n.v_pub, n.i_pub, n.charge] {
                 w.float(v);
@@ -75,6 +78,11 @@ impl PortableCheckpoint {
             .zip(Arc::make_mut(&mut self.norton_drives))
             .zip(ports)
         {
+            if let Some(c) = port.fixed_cap {
+                if r.float()?.to_bits() != c.to_bits() {
+                    return Err(invalid());
+                }
+            }
             let target = crate::circuit::canonical_norton_drive(r.float()?, r.float()?)?;
             *drive = if port.transition > 0. {
                 let start = ramps.nonnegative()?;

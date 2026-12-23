@@ -75,7 +75,7 @@ fn header<B: DigitalBackend>(machine: &Machine<B>, design: &Design) -> Result<St
     }
     identity.push('\0');
     identity.push_str(id);
-    Ok(format!("ZCR1 {:016x}\n", checksum(&identity)))
+    Ok(format!("ZCR3 {:016x}\n", checksum(&identity)))
 }
 
 fn save(log: &str, out: &mut impl Write) -> Result<()> {

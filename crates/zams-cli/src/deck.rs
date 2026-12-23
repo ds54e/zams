@@ -8,6 +8,7 @@ pub(crate) use trial::TrialCircuit;
 mod typed;
 use crate::{compile, Result};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::{
     borrow::Cow,
     fmt,
@@ -246,6 +247,7 @@ pub(crate) enum TransientProbes {
 }
 
 pub(super) struct LoadedDeck {
+    pub selected_cells: Vec<crate::front::BinCell>,
     pub saves: crate::cards::SaveSet,
     pub base: SpiceDeck,
     /// Library verification, PDK resolution and loading during elaboration.
@@ -426,6 +428,39 @@ impl ProbePaths {
 }
 
 impl LoadedDeck {
+    /// The design pullback handles flat element arguments separately. Compare
+    /// everything else that was bound from the parameter environment, excluding
+    /// sweep coordinates, bin lookup dimensions, caches and library handles.
+    pub(crate) fn same_non_element_state(&self, other: &Self) -> bool {
+        self.base.same_non_element_state(&other.base)
+            && self.extra == other.extra
+            && self.coupled_windings == other.coupled_windings
+            && self.current_multipliers == other.current_multipliers
+            && self.aliases == other.aliases
+            && self.uic == other.uic
+            && self.line_domain == other.line_domain
+            && self.periodic_stb == other.periodic_stb
+            && self.rf == other.rf
+            && self.grids == other.grids
+            && self.dc_list == other.dc_list
+            && self.dc_values == other.dc_values
+            && self.standalone_dc_table == other.standalone_dc_table
+            && self.inputs == other.inputs
+            && self.saves == other.saves
+            && self.four == other.four
+            && self.soa == other.soa
+            && self.measures == other.measures
+            // Opaque model bindings cannot certify an element-only change.
+            && self.nports.is_empty() && other.nports.is_empty()
+            && self.typed.is_empty() && other.typed.is_empty()
+            && self.sens_rc.is_none() && other.sens_rc.is_none()
+            && match (&self.parasitics, &other.parasitics) {
+                (Some(a), Some(b)) => a.same_stamps(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     pub fn osdi_warnings(&self, transient: bool) -> impl Iterator<Item = String> + '_ {
         self.osdi_libraries
             .iter()
@@ -508,7 +543,7 @@ impl LoadedDeck {
                     .get_or_init(|| crate::wave::raw::PublicState::new(self, circuit))
                     .is_none()
                 {
-                    eprintln!("warning: --verify-ngspice omits implicit MOS currents because public probes do not cover private solution nodes");
+                    let _ = writeln!(std::io::stderr(), "warning: --verify-ngspice omits implicit MOS currents because public probes do not cover private solution nodes");
                     break;
                 }
             }
@@ -1436,6 +1471,19 @@ impl<'a> DeckPlan<'a> {
         )
     }
 
+    pub fn latent_trial(
+        &self,
+        index: usize,
+        ledger: &crate::front::DrawLedger,
+    ) -> Result<LoadedDeck> {
+        self.build_point(
+            index,
+            Some(self.variation),
+            self.template.draw_key(0).frozen(ledger),
+            &ModelCache::default(),
+        )
+    }
+
     pub fn frozen_point(
         &self,
         index: usize,
@@ -1544,7 +1592,7 @@ impl<'a> DeckPlan<'a> {
             extra.retain(|(device, _)| !matches!(device, crate::devices::Extra::Nodeset(..)));
         } else {
             for (name, volts) in &startup.capacitors {
-                eprintln!("{name}: capacitor ic={volts:e} is unused with DC operating-point initialization");
+                let _ = writeln!(std::io::stderr(), "{name}: capacitor ic={volts:e} is unused with DC operating-point initialization");
             }
         }
         let mismatch = spectre.map_or(self.mismatch, |t| &t.mismatch);
@@ -1640,6 +1688,8 @@ impl<'a> DeckPlan<'a> {
             grids.insert("ac".into(), grid);
         }
         rf.order_ports(self.use_sp_ports)?;
+        let mut router = router;
+        let selected_cells = std::mem::take(&mut router.selected_cells);
         router.bind(&mut deck, &loaded_libraries)?;
         // Share only the immutable network fits. Each trial still builds
         // fresh model state and applies its own nport multipliers.
@@ -1669,13 +1719,17 @@ impl<'a> DeckPlan<'a> {
             if matches!(model.model_type.as_str(), "nmos" | "pmos")
                 && model.numeric.iter().any(|(key, _)| key == "wd")
             {
-                eprintln!("warning: model {name}: ignoring unrecognized MOS1 parameter wd");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "warning: model {name}: ignoring unrecognized MOS1 parameter wd"
+                );
             }
         }
         deck.meyer_mos1 = true;
         deck.capacitor_ic = startup.capacitors;
         deck.frequency_lines = self.line_domain == crate::mtline::Domain::Frequency;
         let mut loaded = LoadedDeck {
+            selected_cells,
             saves: {
                 let mut saves = self.saves.clone();
                 for (label, origin) in scoped_saves {

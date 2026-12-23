@@ -253,7 +253,7 @@ else:
     fd = s.fileno()
 with open(sys.argv[1], "w") as f:
     f.write(str(os.getpid()))
-os.write(fd, b'ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0')
+os.write(fd, b'ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM 0')
 time.sleep(30)
 "#;
     let peer = PreparedSv {

@@ -1637,7 +1637,7 @@ pub(crate) enum DriveChange {
 }
 
 enum JumpKind<'a> {
-    Slope(Option<&'a NoiseCell>, &'a [ChargeKnee]),
+    HoldCurrent(Option<&'a NoiseCell>, &'a [ChargeKnee]),
     CellStart(Option<&'a NoiseCell>),
     Event(Option<&'a NoiseCell>, &'a [ChargeKnee]),
 }
@@ -1712,9 +1712,9 @@ fn settle_events(
     }
     let mut exact_seed = None;
     let mut project = !matches!(kind, JumpKind::CellStart(_));
-    let mut hold_noise = matches!(kind, JumpKind::Slope(..));
+    let mut hold_noise = matches!(kind, JumpKind::HoldCurrent(..));
     let (mut cell, knees) = match kind {
-        JumpKind::Event(held, knees) | JumpKind::Slope(held, knees) => {
+        JumpKind::Event(held, knees) | JumpKind::HoldCurrent(held, knees) => {
             (held.filter(|_| clock.is_some()).cloned(), knees)
         }
         JumpKind::CellStart(held) => (held.cloned(), &[][..]),
@@ -2358,7 +2358,7 @@ impl Simulator {
         let held = self.controller.noise_cell.as_ref();
         let kind = match change {
             DriveChange::None => return Ok(vec![]),
-            DriveChange::Slope => JumpKind::Slope(held, &[]),
+            DriveChange::Slope => JumpKind::HoldCurrent(held, &[]),
             DriveChange::Jump => JumpKind::Event(held, &[]),
         };
         let transaction = self.circuit.native_transaction();
@@ -4149,6 +4149,7 @@ impl Simulator {
                          history: &mut [f64],
                          weight: f64,
                          factors: &mut Option<_>| {
+            c.feedthrough_history(time, k, history);
             if let Some(cell) = cell {
                 for (row, (rhs, &i)) in history.iter_mut().zip(cell.current.iter()).enumerate() {
                     // Trap integrates both endpoint currents on storage rows.
@@ -5201,11 +5202,11 @@ impl Simulator {
                         if scale > 0. {
                             Some((LteKind::Charge, i, charge_defect(i) / scale))
                         } else if !c.source_branch(i)
-                            || !(c.traits().osdi || c.drives_device_charge(i))
+                            || !(c.traits().osdi || c.drives_differentiated_charge(i))
                         {
-                            // A source driving device charge reports a discretized
-                            // derivative. Control its terminal charge above, since
-                            // interpolating the current can amplify roundoff as h falls.
+                            // For device and feedthrough charge, control the
+                            // terminal charge above. Interpolating the discretized
+                            // source current can amplify roundoff as h falls.
                             let interpolated = first[i] + m * (last[i] - first[i]);
                             let scale = c.state_atol(i, self.config.atol)
                                 + self.config.rtol * first[i].abs().max(last[i].abs());
@@ -5581,7 +5582,16 @@ impl Simulator {
             .controller
             .noise_cell
             .as_ref()
-            .map_or(f64::INFINITY, |cell| cell.end_at(cap));
+            .map_or(f64::INFINITY, |cell| {
+                // A tap schedules launch + delay, which can round a tick
+                // before (index + 1) * width. Land on both limits without
+                // advancing the input noise clock at the delayed output.
+                if self.circuit.tap_corner(cap) {
+                    cell.clock_end()
+                } else {
+                    cell.end_at(cap)
+                }
+            });
         cap = cap.min(cell_end);
         // EXP delays are already breakpoints. Apply only the outgoing
         // edge limits, without changing the global or replay step policy.
@@ -6459,8 +6469,11 @@ impl Simulator {
                 if event || slope_change {
                     slope_only = !event;
                     let held = self.controller.noise_cell.as_ref();
-                    let kind = if slope_only {
-                        JumpKind::Slope(held, &knees)
+                    let early_tap = end < cell_end
+                        && held.is_some_and(|cell| cell.end_at(end) == end)
+                        && self.circuit.tap_corner(end);
+                    let kind = if slope_only || early_tap {
+                        JumpKind::HoldCurrent(held, &knees)
                     } else {
                         JumpKind::Event(held, &knees)
                     };
@@ -9019,6 +9032,7 @@ R1 zero 0 1k
             static LIMITER: OnceLock<PathBuf> = OnceLock::new();
             static QUADRATIC: OnceLock<PathBuf> = OnceLock::new();
             static TIME_CHARGE: OnceLock<PathBuf> = OnceLock::new();
+            static ET: OnceLock<PathBuf> = OnceLock::new();
             static DOMAINS: OnceLock<PathBuf> = OnceLock::new();
             static SIMPARAM: OnceLock<PathBuf> = OnceLock::new();
             static SERIES2: OnceLock<PathBuf> = OnceLock::new();
@@ -9029,6 +9043,7 @@ R1 zero 0 1k
                 "time_charge" => &TIME_CHARGE,
                 "series2" => &SERIES2,
                 "simparam" => &SIMPARAM,
+                "et" => &ET,
                 "domains" => &DOMAINS,
                 _ => panic!("unknown mock model {name}"),
             };

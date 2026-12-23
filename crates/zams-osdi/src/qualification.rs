@@ -46,6 +46,21 @@ impl OsdiArena {
     /// The relative FD tolerance is 0.1%, with absolute floors of 1e-10 S and
     /// 1e-19 F and an allowance for cancellation in the residual difference.
     pub fn qualify(&mut self) -> Result<()> {
+        let rating = if self.model().name.starts_with("hisimhv") {
+            self.get_real_param(crate::ParamScope::Model, "vds_max")
+                .unwrap_or(100.)
+        } else {
+            100.
+        };
+        self.qualify_with_hv_rating(rating)
+    }
+
+    /// Override the default HiSIM_HV drain test ceiling with the card rating.
+    pub fn qualify_with_hv_rating(&mut self, hv_rating: f64) -> Result<()> {
+        if !hv_rating.is_finite() || hv_rating <= 0. {
+            return Err(invalid("invalid HV rating"));
+        }
+
         let start = self.snapshot();
         let n = self.active_nodes();
         let result: Result<()> = (|| {
@@ -53,7 +68,7 @@ impl OsdiArena {
             // operating point. Use zero excitation for the noise measurement.
             self.check_noise(&vec![0.; n])?;
             let mut charge_rows = Vec::new();
-            for bias in self.qualification_biases() {
+            for bias in self.qualification_biases(hv_rating) {
                 self.restore(&start)?;
                 let transfer = self.psp_noise_transfer(&bias)?;
                 for analysis in [ANALYSIS_DC | ANALYSIS_STATIC, ANALYSIS_TRAN] {
@@ -66,7 +81,7 @@ impl OsdiArena {
                         &mut charge_rows,
                     )?;
                 }
-                if self.scatter().terminal_columns.len() == n {
+                if self.scatter().terminal_columns.len() == n && self.noise_bias_supported(&bias) {
                     self.restore(&start)?;
                     self.check_noise(&bias)?;
                 }
@@ -83,7 +98,28 @@ impl OsdiArena {
         })
     }
 
-    fn qualification_biases(&self) -> Vec<Vec<f64>> {
+    // The pinned CMG and IMG multiply the flicker density by sigvds.
+    // Probe PSD in the forward orientation only. Both orientations still
+    // undergo the full DAE checks. Noise analysis rejects any negative PSD.
+    fn noise_bias_supported(&mut self, bias: &[f64]) -> bool {
+        if !matches!(self.model().name.as_str(), "bsimcmg_va" | "bsimimg") {
+            return true;
+        }
+        let sign = self
+            .get_int_param(crate::ParamScope::Model, "type")
+            .unwrap_or(1);
+        let voltage = |pin: &str| {
+            self.node_names()
+                .iter()
+                .position(|name| name == pin)
+                .and_then(|i| bias.get(self.scatter().node_mapping[i] as usize))
+                .copied()
+                .unwrap_or(0.)
+        };
+        f64::from(sign) * (voltage("di") - voltage("si")) >= 0.
+    }
+
+    fn qualification_biases(&self, hv_rating: f64) -> Vec<Vec<f64>> {
         let n = self.active_nodes();
         let mut biases = Vec::new();
         for scale in [0.05, 0.75] {
@@ -107,9 +143,12 @@ impl OsdiArena {
         // For MOS descriptors drive the gate and drain relative to the
         // source/body. Include intrinsic nodes behind access resistances.
         let terminals = &self.node_names()[..self.model().terminals];
-        if ["d", "g", "s"]
+        if ["d", "s"]
             .iter()
             .all(|t| terminals.iter().any(|n| n.eq_ignore_ascii_case(t)))
+            && terminals
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case("g") || n.eq_ignore_ascii_case("fg"))
         {
             let nodes = self.node_names().iter().zip(&self.scatter().node_mapping);
             let drains: Vec<_> = nodes
@@ -132,29 +171,59 @@ impl OsdiArena {
                     "b" | "bi" | "sbulk" | "dbulk"
                 ) && drains.contains(slot)
             });
+            let mut samples = Vec::new();
+            match self.model().name.to_ascii_lowercase().as_str() {
+                "asmhemt" | "mvsg" | "mvsg_cmc" => {
+                    for gate in [-8., 0., 2.] {
+                        for drain in [0.1, 10., 100.] {
+                            samples.push((gate, drain, 0., 0.));
+                        }
+                    }
+                }
+                "hisimhv_va" | "hisimhv_n4_va" | "hisimhv_n5_va" | "hisimhv" => {
+                    for sign in [-1., 1.] {
+                        for drain in [5_f64.min(hv_rating), hv_rating] {
+                            samples.push((5. * sign, drain * sign, 0., 0.));
+                        }
+                    }
+                }
+                _ => (),
+            }
             let reverse = tied.then_some((-0.05, 0.025, -0.05));
             for (drain, source, body) in [(0.75, 0.025, -0.05), (0.75, common, common)]
                 .into_iter()
                 .chain(reverse)
             {
                 for polarity in [-1., 1.] {
-                    let mut bias = vec![0.; n];
-                    for (name, &slot) in nodes.clone() {
-                        let volts = match name.to_ascii_lowercase().as_str() {
-                            "g" | "gp" | "gi" => 1.,
-                            "d" | "di" => drain,
-                            "s" | "si" => source,
-                            // A bulk contact tied to D or DI must not pull
-                            // the drain to the common source/body voltage.
-                            "b" | "bi" | "sbulk" | "dbulk" if !drains.contains(&slot) => body,
-                            _ => continue,
-                        };
-                        if slot != GROUND {
-                            bias[slot as usize] = polarity * volts;
-                        }
-                    }
-                    biases.push(bias);
+                    samples.push((
+                        polarity,
+                        polarity * drain,
+                        polarity * source,
+                        polarity * body,
+                    ));
                 }
+            }
+            for (gate, drain, source, body) in samples {
+                let mut bias = vec![0.; n];
+                for (name, &slot) in nodes.clone() {
+                    let volts = match name.to_ascii_lowercase().as_str() {
+                        "g" | "fg" | "gp" | "gi" | "ge" | "gi1" | "gi2" => gate,
+                        "d" | "di" | "dp" => drain,
+                        "s" | "si" | "sp" => source,
+                        // A bulk contact tied to D or DI must not pull
+                        // the drain to the common source/body voltage.
+                        "b" | "bi" | "sbulk" | "dbulk" | "bp" | "bg" | "e"
+                            if !drains.contains(&slot) =>
+                        {
+                            body
+                        }
+                        _ => continue,
+                    };
+                    if slot != GROUND {
+                        bias[slot as usize] = volts;
+                    }
+                }
+                biases.push(bias);
             }
         }
         biases
@@ -353,6 +422,38 @@ impl OsdiArena {
         s != b && (col == s || col == b) && voltage(s) == voltage(b)
     }
 
+    // MVSG 3.2.0 can leave the unused trap network uncollapsed. A
+    // disconnected equation passes FD (zero equals zero) but makes the
+    // DC system singular. Check the actual stamp so corrected DSOs work.
+    fn check_mvsg_traps(&mut self, columns: &[Vec<(usize, [f64; 2])>]) -> Result<()> {
+        let Ok(selector @ (1 | 2)) = self.get_int_param(crate::ParamScope::Model, "trapselect")
+        else {
+            return Ok(());
+        };
+        for (name, &slot) in self.node_names().iter().zip(&self.scatter().node_mapping) {
+            let inactive = match selector {
+                1 => matches!(
+                    name.as_str(),
+                    "dtrapin2" | "dtrapin3" | "gtrapin2" | "gtrapin3"
+                ),
+                _ => matches!(name.as_str(), "tr" | "tr1"),
+            };
+            let row = slot as usize;
+            if inactive
+                && self.scatter().slot_class.get(row) == Some(&SlotClass::Internal)
+                && !columns
+                    .iter()
+                    .flatten()
+                    .any(|&(r, [g, _])| r == row && g != 0.)
+            {
+                return Err(invalid(format!(
+                    "trapselect={selector}: singular DC Jacobian, empty internal row {row} ({name})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn check_jacobians(
         &mut self,
         bias: &[f64],
@@ -380,6 +481,10 @@ impl OsdiArena {
                 "nonconserving charge Jacobian column, max sum {max:e}"
             )));
         }
+        let mvsg = self.model().name == "mvsg_cmc";
+        if mvsg && analysis & ANALYSIS_STATIC != 0 {
+            self.check_mvsg_traps(&columns)?;
+        }
         let noise_rhs = self.noise_rhs_columns(analysis & ANALYSIS_STATIC == 0);
         let nominal = [false, true].map(|reactive| self.residual_with_ground(reactive).to_vec());
         if nominal.iter().flatten().any(|v| !v.is_finite()) {
@@ -393,7 +498,14 @@ impl OsdiArena {
                 jac[row][0] += values[0];
                 jac[row][1] += values[1];
             }
-            let h = 1e-6 * (1. + bias[col].abs());
+            // MVSG evaluates absolute temperature from a temperature rise.
+            // A microkelvin step loses precision in the cold channel current.
+            // Use a millikelvin for this column only, with the same tolerances.
+            let h = if mvsg && self.scatter().slot_class[col] == SlotClass::Thermal {
+                1e-3
+            } else {
+                1e-6 * (1. + bias[col].abs())
+            };
             let hi = bias[col] + h;
             let lo = bias[col] - h;
             trial[col] = hi;
@@ -531,6 +643,96 @@ fn charge_branch_matches(
 }
 
 #[test]
+fn hisimhv_six_pin_currents_and_private_substrate() -> Result<()> {
+    let dir = crate::mock::build_dir();
+    crate::mock::compile(
+        &dir,
+        "mock_family.c",
+        "mos4",
+        &["-DFAMILY=3", "-DHV6"],
+        true,
+    );
+    let lib = super::setup_tests::load_mos4(&dir);
+    let roles = lib.mos_roles("hisimhv_va")?;
+    assert_eq!(roles.dgsb, [0, 1, 2, 3]);
+    assert_eq!(roles.substrate, Some(4));
+    assert_eq!(roles.thermal, Some(5));
+    assert!(lib.mos_terminal_order("hisimhv_va").is_err());
+    let pins = [0, 1, GROUND, GROUND, 2, 3];
+    for count in [4, 6] {
+        let mut card = lib.instance("hisimhv_va")?;
+        if count == 6 {
+            card.set_param_numeric(crate::ParamScope::Model, "shmod", 1.)?;
+        }
+        let mut arena = card.setup(300.15, &pins[..count], 4)?;
+        let mut bias = vec![0.; arena.active_nodes()];
+        bias[..2].copy_from_slice(&[0.6, 0.7]);
+        let [id, ig, is] = arena.dc_opvars(&bias, ["id", "ig", "is"])?;
+        assert!(id.unwrap() > 0.);
+        assert_eq!(ig, Some(0.));
+        assert_eq!(id.unwrap(), -is.unwrap());
+    }
+    Ok(())
+}
+
+#[test]
+fn mvsg_names_singular_trap_rows() -> Result<()> {
+    let dir = crate::mock::build_dir();
+    crate::mock::compile(
+        &dir,
+        "mock_family.c",
+        "mos4",
+        &["-DFAMILY=2", "-DTRAP_TEST"],
+        true,
+    );
+    let lib = super::setup_tests::load_mos4(&dir);
+    for (selector, node) in [(1, "dtrapin2"), (2, "tr")] {
+        let mut card = lib.instance("mvsg_cmc")?;
+        card.set_param_numeric(crate::ParamScope::Model, "trapselect", f64::from(selector))?;
+        let Err(crate::OsdiError::QualificationFailed { model, reason }) =
+            card.setup(233.15, &[0, 1, GROUND, 2], 3)
+        else {
+            panic!("expected named MVSG qualification failure");
+        };
+        assert_eq!(model, "mvsg_cmc");
+        assert!(
+            reason.contains(&format!("trapselect={selector}"))
+                && reason.contains(&format!("({node})")),
+            "{reason}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cmg_thermal_currents_and_charge() -> Result<()> {
+    let dir = crate::mock::build_dir();
+    crate::mock::compile(&dir, "mock_family.c", "mos4", &[], true);
+    let lib = super::setup_tests::load_mos4(&dir);
+    for sh in [0., 1.] {
+        for nqs in [0., 1.] {
+            let mut card = lib.instance("bsimcmg_va")?;
+            card.set_param_numeric(crate::ParamScope::Model, "shmod", sh)?;
+            card.set_param_numeric(crate::ParamScope::Model, "nqsmod", nqs)?;
+            let mut arena = card.setup(300.15, &[0, 1, GROUND, GROUND], 2)?;
+            let mut bias = vec![0.; arena.active_nodes()];
+            bias[0] = 0.6;
+            bias[1] = 0.7;
+            let [id, ig, is, ib] = arena.dc_opvars(&bias, ["id", "ig", "is", "ib"])?;
+            assert_eq!(ig, Some(0.));
+            assert_eq!(ib, Some(0.));
+            assert!(id.unwrap() > 0.);
+            assert_eq!(id.unwrap(), -is.unwrap());
+            let stamp = arena.eval(&bias, 0., ANALYSIS_TRAN)?;
+            assert_eq!(stamp.q[1], 0.7 * (1e-14 * (1. + nqs)));
+            arena.check_total_charge(&mut Vec::new())?;
+            assert_eq!(arena.active_nodes(), if sh == 0. { 2 } else { 3 });
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn mos_qualification_biases_keep_drain_and_source_distinct() -> Result<()> {
     let dir = crate::mock::build_dir();
     crate::mock::compile(&dir, "mock_mos4.c", "mos4", &[], true);
@@ -549,7 +751,7 @@ fn mos_qualification_biases_keep_drain_and_source_distinct() -> Result<()> {
         card.set_real_param(crate::ParamScope::Instance, "rd", 1.)?;
         let arena = card.setup(300.15, &pins, 3)?;
         let slots = &arena.scatter().node_mapping;
-        let biases = arena.qualification_biases();
+        let biases = arena.qualification_biases(100.);
         assert_eq!(biases.len(), if pins[0] == pins[3] { 8 } else { 6 });
         for bias in biases {
             let voltage = |node: usize| bias.get(slots[node] as usize).copied().unwrap_or(0.);
@@ -572,7 +774,7 @@ fn tied_drain_bulk_probes_both_channel_directions_for_each_gate_polarity() -> Re
             card.set_real_param(crate::ParamScope::Instance, "rd", rd)?;
             let arena = card.setup(300.15, &[0, 1, source, 0], 3)?;
             let slots = &arena.scatter().node_mapping;
-            let biases = arena.qualification_biases();
+            let biases = arena.qualification_biases(100.);
             for polarity in [-1., 1.] {
                 for direction in [-1., 1.] {
                     assert!(biases.iter().any(|bias| {

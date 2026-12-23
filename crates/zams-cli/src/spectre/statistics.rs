@@ -373,9 +373,16 @@ impl Vary {
 
         let x = match self.dist {
             Dist::Unif => {
-                let u = key
-                    .frozen_value()
-                    .map_or_else(|| 2. * key.uniform() - 1., |z| z / 3_f64.sqrt());
+                let u = key.frozen_value().map_or_else(
+                    || 2. * key.uniform() - 1.,
+                    |z| {
+                        if key.injected() {
+                            (1. - 2. * normal::survival(z.abs())).copysign(z)
+                        } else {
+                            z / 3_f64.sqrt()
+                        }
+                    },
+                );
                 width.mul_add(u, nominal)
             }
             Dist::Gauss | Dist::Lnorm => {

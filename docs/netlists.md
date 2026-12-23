@@ -60,18 +60,21 @@ lower (out 0) resistor r=r
 
 ### Deck compatibility
 
-Run `zams compat DECK [--json]` on trusted decks. It reads includes, expands sweeps and builds circuits, which can load native OSDI libraries. It skips numerical analysis, so convergence remains untested.
+Use `zams compat DECK [--json]` on trusted decks. It reads includes and builds each sweep point, which can load native OSDI libraries. It skips solves and convergence checks.
 
 ```sh
 zams compat amplifier.scs
 zams compat filter.net --json
 ```
 
-Validation returns 0 on success or 1 with a report for unsupported input. JSON includes `dialect`, `status`, `supported_idioms`, `unsupported_count`, `silent_ignores` and `cards`. Each card lists its file, one-based opening line, text, status, diagnostic and suggestion. Zams checks device and model names even in inactive branches and unused subcircuits, and resolves output and measurement probes in each built circuit. Unreadable or encrypted blocks may halt validation. Fix the first error and retry. Dialect detection uses the language header, syntax and filename, defaulting to `spice` for shared syntax.
+Exit codes are 0 for success, 1 for unsupported input and 2 for an unreadable root deck. JSON reports `dialect`, `status`, `supported_idioms`, `unsupported_count`, `silent_ignores` and `cards`. Cards list file, one-based opening line, text, status, diagnostic and suggestion. Zams infers dialect from header, syntax and filename, defaulting to `spice`.
+
+Zams checks device and model names even in inactive branches and unused subcircuits, resolves probes per circuit and checks static `.control` references in `alter` and `let`. Unreadable or encrypted blocks may halt validation.
 
 * **Spectre** supports design-parameter DC scans, scalar `ic` and `nodeset`,
   node voltage saves, nominal resistor and capacitor models, diodes, MOS1
-  and inline subcircuits. BSIM3v3 and BSIM4 require matching OSDI providers.
+  and inline subcircuits. `zams op` honors explicit `sweep ... { dc }` blocks
+  and skips inline `dc param=` scans. BSIM3v3 and BSIM4 require matching OSDI providers.
 * **HSPICE** accepts single-quoted expressions, `temper`, E-source `vol=`,
   G-source `cur=`, POLY and `.alter`. The `accurate` preset supplies
   `reltol=1e-5 abstol=1e-13 vntol=1e-7` unless explicitly set. Output

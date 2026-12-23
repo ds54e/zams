@@ -64,9 +64,9 @@ fn failed_probes_and_unknown_port_banners_cannot_downgrade_to_v1() {
     )
     .unwrap();
     for (probe, version, status, extra) in [
-        ("--protocol", 99, 1, &[][..]),
-        ("--protocol-v2", 99, 1, &["--digital-protocol", "auto"]),
-        ("--protocol-v2", 1, 0, &["--digital-protocol", "auto"]),
+        ("--protocol", 99, 1, &[] as &[&str]),
+        ("--protocol", 3, 1, &[]),
+        ("--protocol", 2, 0, &[]),
         ("--emit-ports", 99, 0, &[]),
     ] {
         let ports = probe == "--emit-ports";

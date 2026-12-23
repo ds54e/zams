@@ -16,6 +16,7 @@ mod sha256;
 mod vacask;
 
 use report::{Report, Row, State};
+use std::io::Write as _;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -153,7 +154,7 @@ fn main() -> std::process::ExitCode {
     match benchmark() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("zams-bench: {e}");
+            let _ = writeln!(std::io::stderr(), "zams-bench: {e}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -175,7 +176,7 @@ fn benchmark() -> Result<()> {
         }
         match arg.as_str() {
             "--help" | "-h" if args.len() == 0 && seen.len() == 1 => {
-                println!("{HELP}");
+                writeln!(std::io::stdout(), "{HELP}")?;
                 return Ok(());
             }
             "--out" => {
@@ -214,7 +215,7 @@ fn benchmark() -> Result<()> {
         .ok_or("--warmup + --repeats overflow")?;
     if verify {
         report::verify(&out)?;
-        println!("Verified status.sha256");
+        writeln!(std::io::stdout(), "Verified status.sha256")?;
         return Ok(());
     }
 
@@ -232,10 +233,13 @@ fn benchmark() -> Result<()> {
         "csv" => report.csv(),
         _ => md,
     };
-    print!("{summary}");
+    write!(std::io::stdout(), "{summary}")?;
     if tier_b {
         if let Err(e) = predictive::benchmark(&out.join("tier-b"), phase_counters) {
-            eprintln!("Tier-B predictive check failed (non-gating): {e}");
+            let _ = writeln!(
+                std::io::stderr(),
+                "Tier-B predictive check failed (non-gating): {e}"
+            );
         }
     }
     if !report.passed(faults) {

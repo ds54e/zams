@@ -16,6 +16,7 @@
 //! e.g. `ie scope=X1 source="io.vams" connectmodule=drive tr=5ps`.
 use crate::Result;
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zams_cli::cosim_config::{
@@ -873,7 +874,7 @@ impl Plan {
 
     pub(super) fn warn(&mut self) {
         for warning in self.warnings.drain(..) {
-            eprintln!("warning: {warning}");
+            let _ = writeln!(std::io::stderr(), "warning: {warning}");
         }
     }
 

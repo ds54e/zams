@@ -592,6 +592,7 @@ pub(super) enum ResidualCheck {
     /// A relaxed voltage correction needs both the deck and search
     /// current tolerances, with no credit for Jacobian roundoff.
     Strict,
+    Audit,
 }
 
 const DC_MODE: EvalMode = EvalMode {
@@ -774,8 +775,12 @@ impl Circuit {
         let _phase = crate::profiling::Phase::Residual.enter();
         let abstol = match check {
             ResidualCheck::Standard => self.current_tolerance(),
-            ResidualCheck::Strict if w.native.as_ref().is_some_and(|n| n.limited) => return false,
-            ResidualCheck::Strict => self.current_tolerance().min(1e-12),
+            ResidualCheck::Strict | ResidualCheck::Audit
+                if w.native.as_ref().is_some_and(|n| n.limited) =>
+            {
+                return false
+            }
+            ResidualCheck::Strict | ResidualCheck::Audit => self.current_tolerance().min(1e-12),
         };
         let flow = &mut w.newton_scratch.flow;
         self.physical_flow_into(t, x, terms, false, w.native.as_ref(), None, flow);
@@ -791,7 +796,9 @@ impl Circuit {
                     return false;
                 }
                 // Voltage-source branch equations test KVL in volts.
-                let atol = if self.source_branch(i) {
+                let atol = if matches!(check, ResidualCheck::Audit) && self.core.thermal[i] {
+                    1e-12
+                } else if self.source_branch(i) {
                     self.core.tolerances[2].min(1e-12)
                 } else {
                     self.residual_atol(i, abstol)
@@ -800,7 +807,7 @@ impl Circuit {
                 if r.abs() <= tol {
                     return true;
                 }
-                if matches!(check, ResidualCheck::Strict) {
+                if !matches!(check, ResidualCheck::Standard) {
                     return false;
                 }
                 if self.source_branch(i) {
@@ -1094,7 +1101,15 @@ impl Circuit {
         if w.limited {
             return Ok(None);
         }
-        self.physical_flow_into(t, &x, terms, false, None, None, &mut w.newton_scratch.flow);
+        self.physical_flow_into(
+            t,
+            &x,
+            terms,
+            false,
+            w.native.as_ref(),
+            None,
+            &mut w.newton_scratch.flow,
+        );
         for _ in 0..3 {
             let Ok((mut trial, _)) = Factorization::with_workers(&w.matrix, backend, w.workers)
                 .and_then(|mut f| f.solve(&w.matrix, &w.newton_scratch.flow.r))
@@ -1105,10 +1120,11 @@ impl Circuit {
                 *d = corrected(v, *d);
             }
             // Bound the total displacement from the accepted iterate.
-            if !candidate
-                .iter()
-                .zip(&trial)
-                .all(|(a, b)| (a - b).abs() <= REFINEMENT_LIMIT)
+            if !matches!(check, ResidualCheck::Audit)
+                && !candidate
+                    .iter()
+                    .zip(&trial)
+                    .all(|(a, b)| (a - b).abs() <= REFINEMENT_LIMIT)
             {
                 break;
             }

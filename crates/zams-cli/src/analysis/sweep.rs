@@ -301,7 +301,7 @@ impl Output {
             }
             writeln!(out, "}}")?;
         } else if let Some(counts) = self.counters {
-            eprintln!("phase_counters={}", counts.stderr_json());
+            writeln!(io::stderr(), "phase_counters={}", counts.stderr_json())?;
         }
         out.flush()?;
         raw::Destination::publish_all(self.raw)?;
@@ -373,7 +373,10 @@ pub(super) fn run(
     }
     let (outer, inner) = worker_counts(count, budget);
     if flags.contains_key("--parallel-dc") {
-        eprintln!("dc deck_workers={outer} solver_workers={inner} source_biases=ordered");
+        writeln!(
+            io::stderr(),
+            "dc deck_workers={outer} solver_workers={inner} source_biases=ordered"
+        )?;
     }
     let spool = (command == "mc")
         .then(|| super::mc::Spool::new(inner, flags))
@@ -452,6 +455,10 @@ pub(super) fn run(
             }
             if !axes.is_empty() {
                 writeln!(table.diagnostics, "sweep {i} {:?}", deck.coordinates)?;
+            }
+            // MC must check the actual sampled circuit, not its schema deck.
+            if plan.transient && command != "mc" {
+                crate::soa::check_assertions(&deck)?;
             }
             if mismatch {
                 let probe = if command == "stbmatch" {

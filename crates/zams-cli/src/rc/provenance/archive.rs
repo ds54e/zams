@@ -172,6 +172,9 @@ impl WireMap {
                     segment_id: decode(segment)?,
                     net_name: decode(net)?,
                     layer: decode(layer)?,
+                    explicit_layer: false,
+                    width_m: None,
+                    length_m: None,
                     aggressor_net: (other != "-").then(|| decode(other)).transpose()?,
                 });
                 if value > 0. {

@@ -1,0 +1,12 @@
+ota ac v(out);v(b) 1.5:50 3:40
+folded ac v(out);v(x) 1.8:50 0.1:5
+bandgap dc v(out);v(a) 1.12:1.28 0.3:0.85
+ldo dc v(out);v(gate) 1.16:1.24 0.05:1.7
+comparator tran v(out);v(b) 0:0.0001 1.25:1.9
+vco tran fall(b,0.65);rise(c,1.15) 5e-10:7.7e-10 5e-10:9e-10
+sense tran v(b,a);v(a) 0.32:1.9 0:1.45
+diff ac v(b,a);v(b) 1.5:4 0.5:2
+telescopic ac v(out);v(x) 1.5:50 0.05:10
+filter ac v(out);v(x) 0.85:1.4 0.5:1.2
+current dc i(vmon);v(out) 5.5e-5:7e-5 0.85:1.45
+level tran v(out);v(b) 0:0.1 1.45:1.9

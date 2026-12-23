@@ -1,6 +1,8 @@
 //! Compact statistics for a single recording run. Decode one block at a time.
 use super::{find_column, number, File, Recording, Result, Window};
+use crate::probe_core::{ArcKind, Component, Reduction, SignalArc, Window as IntegralWindow};
 use crate::{integer, parse_flags_with_inputs, quoted};
+use std::io::Write as _;
 use std::ops::Range;
 use zams_cli::json_envelope::{v1_header, Status};
 
@@ -9,12 +11,16 @@ const SCHEMA: &str = "zams.wave_summary/1";
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let json = args.iter().any(|a| a == "--json");
     match summarize(args) {
-        Ok(Some(report)) => println!("{report}"),
-        Ok(None) => println!("{}", super::HELP),
+        Ok(Some(report)) => writeln!(std::io::stdout(), "{report}")?,
+        Ok(None) => writeln!(std::io::stdout(), "{}", super::HELP)?,
         Err(e) => {
             if json {
                 let header = v1_header(Some(SCHEMA), Status::Error.label());
-                println!(r#"{{{header},"error":{}}}"#, quoted(&e.to_string()));
+                writeln!(
+                    std::io::stdout(),
+                    r#"{{{header},"error":{}}}"#,
+                    quoted(&e.to_string())
+                )?;
             }
             return Err(e);
         }
@@ -83,6 +89,7 @@ fn summarize(args: Vec<String>) -> Result<Option<String>> {
     if !start.is_finite() || !end.is_finite() {
         return Err("nonfinite waveform axis".into());
     }
+    let time = (analysis == "tran").then_some(axis);
     let selected = flags.get("--signals");
     let indices = if let Some(names) = selected {
         if let Some(index) = find_column(&r, names)? {
@@ -129,8 +136,8 @@ fn summarize(args: Vec<String>) -> Result<Option<String>> {
     let total = signals.len();
     let mut items = Vec::new();
     for (col, stats) in signals.into_iter().take(limit.unwrap_or(8)) {
-        let changes = stats.transitions(&mut r, col, rows.clone())?;
-        items.push(stats.json(&r.labels()[col], changes));
+        let (changes, rms) = stats.metrics(&mut r, col, rows.clone(), time)?;
+        items.push(stats.json(&r.labels()[col], changes, rms));
     }
     let header = v1_header(Some(SCHEMA), Status::Pass.label());
     loop {
@@ -211,32 +218,76 @@ impl Stats {
         }
     }
 
-    // The threshold depends on the entire window. Revisit only the selected
-    // columns, retaining one previous sample across block boundaries.
-    fn transitions(&self, r: &mut Recording, col: usize, rows: Range<u64>) -> Result<u64> {
-        const FLOOR: f64 = 1e-9;
-        if self.max - self.min <= FLOOR {
-            return Ok(0);
-        }
-        let threshold = (0.05 * self.max - 0.05 * self.min).max(FLOOR);
-        let mut previous = f64::NAN;
+    // Revisit only the selected columns. Carry both the Schmitt trigger
+    // and the last integration endpoint across recording block boundaries.
+    fn metrics(
+        &self,
+        r: &mut Recording,
+        col: usize,
+        rows: Range<u64>,
+        time: Option<usize>,
+    ) -> Result<(u64, f64)> {
+        let mid = self.min.midpoint(self.max);
+        let band = 0.025 * self.max - 0.025 * self.min;
+        let mut high = None;
+        let mut starts_at_mid = false;
+        let mut previous = None;
+        let mut integral = IntegralWindow::default();
         let mut changes = 0;
         let mut at = rows.start;
         while at < rows.end {
             let next = r.block_end(at).min(rows.end);
-            for v in r.samples(col, at..next)? {
-                if previous.is_finite() && v.is_finite() && (v - previous).abs() >= threshold {
-                    changes += 1;
+            let times = time.map(|axis| r.samples(axis, at..next)).transpose()?;
+            for (i, v) in r.samples(col, at..next)?.into_iter().enumerate() {
+                if !v.is_finite() {
+                    previous = None;
+                    high = None;
+                    starts_at_mid = false;
+                    continue;
                 }
-                previous = v;
+                if at + i as u64 == rows.start {
+                    starts_at_mid = (v - mid).abs() <= 8. * f64::EPSILON * self.scale;
+                    if !starts_at_mid {
+                        high = Some(v > mid);
+                    }
+                }
+                if self.max - self.min > 1e-9 && (v - mid).abs() >= band {
+                    let side = v > mid;
+                    // Count departure from a mid-swing start, excluding a
+                    // return to the threshold at the right endpoint.
+                    if starts_at_mid || high.is_some_and(|last| last != side) {
+                        changes += 1;
+                    }
+                    starts_at_mid = false;
+                    high = Some(side);
+                }
+                if let Some(times) = &times {
+                    let t = times[i];
+                    if let Some((t0, x)) = previous {
+                        // Use the same exact squared linear segment as wave meas.
+                        let arc = SignalArc {
+                            kind: ArcKind::Ordinary,
+                            t0,
+                            t,
+                            x,
+                            y: v,
+                            defined: [true; 2],
+                            curvature: 0.,
+                        };
+                        integral.record(arc, Component::Real, (t0, t), Reduction::Rms);
+                    }
+                    previous = Some((t, v));
+                }
             }
             at = next;
         }
-        Ok(changes)
+        let rms = integral
+            .value(Reduction::Rms)
+            .unwrap_or_else(|| self.scale * (self.squares / self.count as f64).sqrt());
+        Ok((changes, rms))
     }
 
-    fn json(&self, name: &str, changes: u64) -> String {
-        let rms = self.scale * (self.squares / self.count as f64).sqrt();
+    fn json(&self, name: &str, changes: u64, rms: f64) -> String {
         let swing = self.max - self.min;
         let stat = |x| {
             if self.count == 0 {

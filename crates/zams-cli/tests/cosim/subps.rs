@@ -187,7 +187,7 @@ fn fine_tick_preserves_physical_grid_and_checkpoint_units() {
             assert!(b.bytes(&format!("saved.{ext}")) == b.bytes(&format!("restored.{ext}")));
         }
         let image = b.bytes("image");
-        let header = b"ZAMSCOSIMCKP1".len() + 64 + 8;
+        let header = b"ZAMSCOSIMCKP3".len() + 64 + 8;
         assert_eq!(&image[header + 1..header + 9], &10_u64.to_le_bytes());
         let wrong = run("wrong", "100fs", &["--restore", "image"]);
         assert!(!wrong.status.success());
@@ -497,7 +497,7 @@ fn cdr_tdc_50ghz_closed_loop_rms_and_cross_backend_restore() {
                             stderr.contains("saved cosim checkpoint at 4294967 ps"),
                             "{stderr}"
                         );
-                        assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP1sync=vpi\n"));
+                        assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP3sync=vpi\n"));
                         let (clock, delay) = samples[0];
                         assert!(clock + delay <= 4_294_967_000);
                         prefix = format!("TDC {clock} {delay}\n");

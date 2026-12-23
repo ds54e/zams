@@ -12,6 +12,7 @@ pub enum Domain {
     Frequency,
 }
 
+#[derive(PartialEq)]
 pub struct Line {
     pub name: String,
     pub pins: Vec<String>, // signals, shared return, at each end

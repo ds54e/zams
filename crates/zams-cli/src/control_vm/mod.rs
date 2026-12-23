@@ -4,7 +4,9 @@ mod expr;
 mod flow;
 mod output;
 use super::*;
+pub(crate) use expr::check_expression;
 use expr::Vector;
+pub(crate) use flow::alter_args;
 pub(super) use output::RawSchema;
 use std::rc::Rc;
 use zams_solve::SourceLine;
@@ -450,7 +452,7 @@ impl State {
         let kind = run.analysis;
         let count = self.counts.entry(kind.into()).or_default();
         *count += 1;
-        self.current = format!("{kind}{count}");
+        let mut name = format!("{kind}{count}");
         let mut data = Data {
             restricted_saves: deck.saves.requested() && !deck.saves.has_wildcards(),
             run: index,
@@ -470,15 +472,18 @@ impl State {
         // accessible from the spectrum as well for direct scalar references.
         if noise && data.scale.axis.len() > 1 {
             *count += 1;
-            let name = format!("noise{count}");
             let totals = data.integrated_noise();
-            self.plots.insert(name.clone(), totals);
-            self.plots.insert(self.current.clone(), data);
-            self.current = name;
-        } else {
-            self.plots.insert(self.current.clone(), data);
+            self.plots.insert(name, data);
+            name = format!("noise{count}");
+            data = totals;
         }
-        self.sweeps.last_mut().unwrap().push(self.current.clone());
+        self.plots.insert(name.clone(), data);
+        // Fourier readouts accompany the transient. Keep them addressable
+        // by plot name without changing the default for subsequent commands.
+        if kind != "four" {
+            self.current.clone_from(&name);
+        }
+        self.sweeps.last_mut().unwrap().push(name);
     }
 
     fn let_binding(&mut self, args: &str) -> Result<()> {

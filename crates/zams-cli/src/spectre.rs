@@ -227,14 +227,14 @@ enum Device {
     File(pwl::Points),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Spacing<T> {
     Native,
     Auto,
     Log,
     Step(T),
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct FrequencyGrid<T> {
     pub spacing: Spacing<T>,
     pub explicit: Vec<T>,
@@ -616,11 +616,7 @@ impl Template {
             saved = true;
         }
         lines.retain(|line| !line.text.is_empty());
-        let (rows, mut changed) = sweep::take(
-            &mut lines,
-            sweep::row_analysis(wanted, epoch),
-            cards.use_waveform(),
-        )?;
+        let (rows, mut changed) = sweep::take(&mut lines, wanted, cards.use_waveform())?;
         changed |= saved;
         cards.statistics = statistics::Statistics::take(&mut lines)?.map(std::sync::Arc::new);
         if let Some(config) = &mut deferred_views {
@@ -650,6 +646,7 @@ impl Template {
                         || cmd.starts_with(['e', 'E', 'g', 'G', 'b', 'B', 'w', 'W'])
                         || (cmd.starts_with(['r', 'R']) && crate::front::spice_resistance(args))
                         || cmd.eq_ignore_ascii_case(".soa")
+                        || cmd.eq_ignore_ascii_case(".assert")
                         || cmd.eq_ignore_ascii_case(".meas")
                         || cmd.eq_ignore_ascii_case(".measure"))
             });
@@ -974,6 +971,7 @@ impl Template {
                     card.text = declarations.xf_instance(index, &pins, sweep, &tag)?;
                     changed = true;
                 } else if name.eq_ignore_ascii_case(".soa")
+                    || name.eq_ignore_ascii_case(".assert")
                     || name.starts_with(['b', 'B'])
                     || (name.starts_with(['r', 'R']) && crate::front::spice_resistance(args))
                 {

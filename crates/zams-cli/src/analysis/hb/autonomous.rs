@@ -112,7 +112,8 @@ pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
     let n = (16 * hb.fft_size).max(256);
     let values: Vec<_> = (0..n).map(|i| series(&bins, i as f64 / n as f64)).collect();
     let swing = crate::probe_core::peak_to_peak(values.iter().copied());
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr(),
         "period_s={period:.15e} f0_hz={:.15e} swing_pp={swing:.15e} amplitude={:.15e}",
         hb.frequency_hz,
         swing / 2.

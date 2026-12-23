@@ -99,7 +99,10 @@ pub(super) fn report(
     let orbit = grid.orbit(deck, c, None)?;
     let carrier = orbit.resolved_carrier(output);
     if carrier.is_none() && grid.bins.iter().any(|&h| h >= 2) {
-        eprintln!("warning: unresolved HB carrier for {probe}, hd_dbc and sigma_dbc unavailable");
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: unresolved HB carrier for {probe}, hd_dbc and sigma_dbc unavailable"
+        );
     }
     table.columns(
         [

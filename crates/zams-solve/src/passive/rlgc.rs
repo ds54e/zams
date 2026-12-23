@@ -14,7 +14,7 @@ use std::{f64::consts::TAU, ops::RangeInclusive, sync::Arc};
 
 /// Per-unit-length matrices in row-major order (1 to 4 conductors). All
 /// matrices use the same length unit as `length`. Frequencies are in Hz.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RlgcLine {
     pub length: f64,
     pub r: Vec<f64>,
@@ -1022,7 +1022,7 @@ impl RlgcLine {
         // Different orders can have different out-of-band feedthrough.
         let mut failure = error("unresolved RLGC fit");
         for order in orders {
-            let model = match super::fit::fit(n, hz, &data, order, Some(&delays), through) {
+            let model = match super::fit::fit(n, hz, &data, order, Some(&delays), through, None) {
                 Ok(model) => model,
                 Err(e) => {
                     failure = e;

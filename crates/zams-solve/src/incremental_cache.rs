@@ -191,7 +191,7 @@ impl PrefixCacheKey {
         w.blob(events_sha256.as_bytes());
         w.flag(inputs.runner.is_some());
         let digital = if let Some(runner) = inputs.runner {
-            if !matches!(runner.protocol_version, 1 | 2) || runner.design_id.is_empty() {
+            if runner.protocol_version != 3 || runner.design_id.is_empty() {
                 return Err(error("invalid digital runner identity"));
             }
             w.word(DigitalCheckpointEnvelope::SCHEMA_VERSION.into());
@@ -681,7 +681,7 @@ impl DigitalCheckpointEnvelope {
     // Recompute the entire fixed header on read. Neither version, digest
     // nor length is ever inferred from untrusted state.
     fn header(binding: &DigitalBinding, address: &[u8], state: &[u8]) -> io::Result<Vec<u8>> {
-        if state.is_empty() || !matches!(binding.protocol_version, 1 | 2) {
+        if state.is_empty() || binding.protocol_version != 3 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid digital checkpoint",
@@ -716,7 +716,7 @@ impl DigitalCheckpointEnvelope {
                 offset: 0,
             })?,
         };
-        Self::header(&binding, b"zams/cosim-wire/v1", state)
+        Self::header(&binding, b"zams/cosim-wire/v3", state)
     }
 
     fn encode(&self, key: &PrefixCacheKey, w: &mut Encoder) -> Result<()> {

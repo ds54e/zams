@@ -1,6 +1,7 @@
 //! Attach CLI syntax hints to the selected analysis, after parameter binding.
 //! Counting raw operands would misread ungrouped arithmetic and stepped values.
 use super::{comma_fields, located, split, Result, SpiceLine};
+use std::io::Write as _;
 use zams_api::AmsError;
 
 const INCREMENT: &str = "use a nonzero increment from START toward STOP (positive for ascending, negative for descending)";
@@ -28,7 +29,7 @@ pub(crate) fn compat_options(line: &mut SpiceLine) -> Result<()> {
         keep.push(*field);
     }
     if keep.len() != fields.len() {
-        eprintln!("warning: {}", located(line, "ignoring .option savecurrent for compatibility, use .option savecurrents to select branch currents"));
+        let _ = writeln!(std::io::stderr(), "warning: {}", located(line, "ignoring .option savecurrent for compatibility, use .option savecurrents to select branch currents"));
         line.text = format!("{cmd} {}", keep.join(" "));
     }
     Ok(())

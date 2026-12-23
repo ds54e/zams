@@ -49,6 +49,24 @@ fn prbs() -> impl Iterator<Item = bool> {
     })
 }
 
+// Independent clock reference for the bit-by-bit mask. The mask follows
+// the circular mean of the measured crossings, including propagation delay.
+fn crossing_phase(rows: &[[f64; 2]], threshold: f64) -> f64 {
+    use std::f64::consts::TAU;
+    let (mut sin, mut cos) = (0., 0.);
+    for pair in rows.windows(2) {
+        let [a, x] = pair[0];
+        let [b, y] = pair[1];
+        if (x < threshold) != (y < threshold) {
+            let t = a + (b - a) * (threshold - x) / (y - x);
+            let angle = TAU * t / UI;
+            sin += angle.sin();
+            cos += angle.cos();
+        }
+    }
+    sin.atan2(cos).rem_euclid(TAU) * UI / TAU
+}
+
 fn qualify(driver: &str, termination: &str) {
     let symbols = prbs().collect::<Vec<_>>();
     let mut pwl = vec![(0., 0.)];
@@ -106,12 +124,13 @@ fn qualify(driver: &str, termination: &str) {
     let mut centers = [vec![], vec![]];
     let mut counts = [[0_usize; 2]; 129];
     let mut totals = [0_usize; 2];
+    let offset = crossing_phase(&rows, 0.6);
     let mut k = 0;
     for (i, &bit) in symbols.iter().enumerate().take(symbols.len() - 1).skip(3) {
         let level = usize::from(!bit);
         totals[level] += 1;
         for (phase, count) in counts.iter_mut().enumerate() {
-            let t = (i as f64 + phase as f64 / 128.) * UI;
+            let t = (i as f64 + phase as f64 / 128.) * UI + offset;
             while rows[k + 1][0] < t {
                 k += 1;
             }
@@ -242,29 +261,42 @@ fn pam4_bit_by_bit_agreement() {
         .collect();
     let mut centers: [Vec<f64>; 4] = Default::default();
     let mut errors = [[[0_usize; 2]; 129]; 3];
+    let mut rows = vec![];
     let mut old = 0.;
     for (i, &digit) in symbols.iter().enumerate() {
         let v = 0.93 * digit as f64
             + 0.05 * symbols[i.saturating_sub(1)] as f64
             + 0.02 * symbols[i.saturating_sub(2)] as f64;
-        w.row(&[i as f64 * UI, old]).unwrap();
-        w.row(&[(i as f64 + 0.23) * UI, v]).unwrap();
-        if i >= 3 && i + 1 < symbols.len() {
-            centers[digit].push(v);
-            for (l, eye) in errors.iter_mut().enumerate() {
-                if digit == l || digit == l + 1 {
-                    for (phase, count) in eye.iter_mut().enumerate() {
-                        let x = old + (v - old) * (phase as f64 / 128. / 0.23).min(1.);
-                        count[digit - l] += usize::from((x > l as f64 + 0.5) != (digit > l));
-                    }
+        rows.push([i as f64 * UI, old]);
+        rows.push([(i as f64 + 0.23) * UI, v]);
+        old = v;
+    }
+    rows.push([symbols.len() as f64 * UI, old]);
+    for row in &rows {
+        w.row(row).unwrap();
+    }
+    w.finish().unwrap();
+    let result = report(&file, &["--modulation", "pam4", "--threshold", "1.5"]);
+    let offset = crossing_phase(&rows, 1.5) / UI;
+    for (i, &digit) in symbols.iter().enumerate().take(symbols.len() - 1).skip(3) {
+        let old = rows[2 * i][1];
+        let v = rows[2 * i + 1][1];
+        let next = rows[2 * i + 3][1];
+        centers[digit].push(v);
+        for (l, eye) in errors.iter_mut().enumerate() {
+            if digit == l || digit == l + 1 {
+                for (phase, count) in eye.iter_mut().enumerate() {
+                    let t = phase as f64 / 128. + offset;
+                    let x = if t < 1. {
+                        old + (v - old) * (t / 0.23).min(1.)
+                    } else {
+                        v + (next - v) * ((t - 1.) / 0.23).min(1.)
+                    };
+                    count[digit - l] += usize::from((x > l as f64 + 0.5) != (digit > l));
                 }
             }
         }
-        old = v;
     }
-    w.row(&[symbols.len() as f64 * UI, old]).unwrap();
-    w.finish().unwrap();
-    let result = report(&file, &["--modulation", "pam4", "--threshold", "1.5"]);
     for rail in &mut centers {
         rail.sort_by(f64::total_cmp);
     }

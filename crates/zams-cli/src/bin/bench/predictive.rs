@@ -1,5 +1,6 @@
 //! Opt-in first-party checks. No foundry inputs, public Report or shared gate.
 use super::{csv, fs, report::hash, stdout, Path, PhaseCounters, Result, Work};
+use std::io::Write as _;
 use zams_cli::JSON_V1_PREFIX;
 
 const MANIFEST: &str = include_str!("tier-b/manifest.csv");
@@ -67,7 +68,7 @@ pub fn benchmark(out: &Path, phase_counters: bool) -> Result<()> {
                 format!(r#""state":"pass","v_800ps":{a},"v_2000ps":{b}{extra}"#)
             }
             Err(e) => {
-                eprintln!("Tier-B {name}: {e}");
+                let _ = writeln!(std::io::stderr(), "Tier-B {name}: {e}");
                 r#""state":"fail""#.into()
             }
         };
@@ -90,7 +91,8 @@ pub fn benchmark(out: &Path, phase_counters: bool) -> Result<()> {
         cases.join(",\n    ")
     );
     fs::write(out.join("predictive.json"), json)?;
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr(),
         "Tier-B first-party zero-silicon predictive results (non-gating) in {}",
         out.display()
     );

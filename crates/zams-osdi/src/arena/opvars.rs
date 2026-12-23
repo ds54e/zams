@@ -25,7 +25,23 @@ impl OsdiArena {
         if bias.len() != self.active_nodes() {
             return Err(invalid("invalid operating point dimension"));
         }
-        let pins = ScatterMap::build(self.model(), &[0, 1, 2, 3], 4, &self.scatter.collapse_bits)?;
+        // Preserve private trailing ports. HiSIM_HV can short an omitted
+        // substrate to temperature, which cannot become two external nets.
+        let connected = self.scatter.terminals.len().min(self.model().terminals);
+        let mut terminals: Vec<_> = (0..connected as u32).collect();
+        if let Ok(roles) = self.lib.mos_roles(&self.model().name)
+            && let Some(t) = roles.thermal
+            && t < connected
+            && self.scatter.node_mapping[t] == GROUND
+        {
+            terminals[t] = GROUND;
+        }
+        let pins = ScatterMap::build(
+            self.model(),
+            &terminals,
+            terminals.len() as u32,
+            &self.scatter.collapse_bits,
+        )?;
         let mut v = vec![0.; pins.local_to_external.len()];
         for (&src, &dst) in self.scatter.node_mapping.iter().zip(&pins.node_mapping) {
             if dst != GROUND {
@@ -45,14 +61,16 @@ impl OsdiArena {
     }
 
     pub(super) fn mos_currents(&mut self, bias: &[f64]) -> Result<[f64; 4]> {
-        let order = self.lib.mos_terminal_order(&self.model().name)?;
+        let roles = self.lib.mos_roles(&self.model().name)?;
         self.separate_pins(bias, |a, v| {
-            let dc = a.eval(v, 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
-            let mut currents = [0.; 4];
-            for (row, pin) in order.into_iter().enumerate() {
-                currents[pin] = dc.f[row];
+            let rows = roles
+                .dgsb
+                .map(|index| a.scatter.node_mapping[index] as usize);
+            if rows.iter().any(|&row| row >= a.active_nodes()) {
+                return Err(invalid("collapsed MOS current terminal"));
             }
-            Ok(currents)
+            let dc = a.eval(v, 0., ANALYSIS_DC | ANALYSIS_STATIC)?;
+            Ok(rows.map(|row| dc.f[row]))
         })
     }
 

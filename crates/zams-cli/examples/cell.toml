@@ -1,0 +1,7 @@
+cells = ["INV", "NAND2", "NOR2", "BUF", "AOI21", "OAI21", "MUX2", "XOR2", "DFF", "LATCH", "PAD"]
+vdd = 1.0
+slews_ps = [18, 22]
+loads_ff = [9, 11]
+lo = 0.2
+hi = 0.8
+derate = 1.0

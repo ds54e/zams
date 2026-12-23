@@ -1,3 +1,4 @@
+pub(super) mod design;
 use super::{circuit, hb, lti, Backend, Flags, LoadedDeck, Probe, Result, Table};
 use crate::devices::Extra;
 use std::collections::BTreeMap;
@@ -177,33 +178,6 @@ struct TransientAxes {
     mos1: BTreeMap<String, Mos1Instance>,
 }
 
-// Parallel copies scale current and charge coefficients at assembly. SPICE
-// also stamps each nonzero area/sidewall capacitance as a separate device.
-fn spice_mos1(deck: &LoadedDeck, element: &zams_solve::SpiceElement) -> Result<Mos1Instance> {
-    let (model, args) = element.args.split_first().ok_or("missing MOS1 model")?;
-    let card = deck.models.get(model).ok_or("unknown MOS1 model")?;
-    let instance = |key: &str| {
-        args.as_chunks::<2>()
-            .0
-            .iter()
-            .find(|p| p[0] == key)
-            .map(|p| crate::expr::scalar(&p[1]))
-            .transpose()
-    };
-    let copies = instance("m")?.or(instance("$mfactor")?).unwrap_or(1.);
-    let mut junctions = 0;
-    if matches!(card.model_type.as_str(), "nmos" | "pmos") {
-        let value = |key: &str| card.numeric.iter().find(|p| p.0 == key).map(|p| p.1);
-        for (area, perimeter, fixed) in [("ad", "pd", "cbd"), ("as", "ps", "cbs")] {
-            let bottom =
-                value(fixed).unwrap_or(value("cj").unwrap_or(0.) * instance(area)?.unwrap_or(0.));
-            let side = value("cjsw").unwrap_or(0.) * instance(perimeter)?.unwrap_or(0.);
-            junctions += usize::from(bottom != 0.) + usize::from(side != 0.);
-        }
-    }
-    Ok(Mos1Instance { copies, junctions })
-}
-
 // The Spectre reader retains a pre-temperature, parallel-scaled model.
 fn spectre_mos1(deck: &LoadedDeck, mos: &zams_solve::Mos1, model: &str) -> Result<Mos1Instance> {
     let card = deck.models.get(model).ok_or("unknown Spectre MOS1 model")?;
@@ -253,9 +227,11 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
             TransientParameter::Primitive(name),
         )
     };
-    let mut mos = |name: &str, metadata: Mos1Instance| -> Result<_> {
+    let mut mos = |name: &str, metadata: Option<Mos1Instance>| -> Result<_> {
         let (key, has_tox) = names.next().ok_or("missing MOS1 sensitivity stamp")?;
-        mos1.insert(key.to_owned(), metadata);
+        if let Some(metadata) = metadata {
+            mos1.insert(key.to_owned(), metadata);
+        }
         let axes = [
             "w", "l", "m", "vto", "kp", "lambda", "cox", "cgso", "cgdo", "cgbo",
         ];
@@ -296,7 +272,7 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
                 }
                 instance += 1;
             }
-            'm' => params.extend(mos(name, spice_mos1(deck, e)?)?),
+            'm' => params.extend(mos(name, None)?),
             _ => {}
         }
     }
@@ -306,7 +282,7 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
                 params.push(primitive(name.clone()))
             }
             Extra::Mos1(_, m, name, model) => {
-                params.extend(mos(name, spectre_mos1(deck, m, model)?)?)
+                params.extend(mos(name, Some(spectre_mos1(deck, m, model)?))?)
             }
             _ => {}
         }
@@ -357,8 +333,17 @@ fn transient(
         return Err("transient sens requires a non-ground V(node) referenced to ground".into());
     }
     let mut config = deck.transient_config()?;
-    config.adaptive = false;
-    config.initial_step = config.max_step;
+    // Euler and the multistep methods need the forward controller's
+    // ramp limit and LTE refinement at source corners.
+    if !matches!(
+        config.method,
+        zams_solve::Method::SpiceTrap
+            | zams_solve::Method::Gear2
+            | zams_solve::Method::BackwardEuler
+    ) {
+        config.adaptive = false;
+        config.initial_step = config.max_step;
+    }
     config.osdi_workers = workers;
     config.reduced_newton = ax;
     config.reduced_step_control = ax;
@@ -370,8 +355,9 @@ fn transient(
     if params.is_empty() {
         return Err("no supported transient sensitivity parameters".into());
     }
+    let has_mos1 = c.transient_mos1_names().next().is_some();
     let mut sim = deck.resistances(&c)?.start(c, config, vec![])?;
-    let (gradients, used) = if request.schedule.is_some() || !mos1.is_empty() {
+    let (gradients, used) = if request.schedule.is_some() || has_mos1 {
         // MOS1 model axes use the terminal adjoint's own full-tape path
         // (all accepted stages retained, no checkpoint replay).
         let schedule = request

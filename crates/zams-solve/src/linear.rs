@@ -33,6 +33,14 @@ pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     (sum, (a - (sum - bb)) + (b - bb))
 }
 
+fn subtract_product(sum: &mut f64, tail: &mut f64, a: f64, x: f64) -> f64 {
+    let term = -a * x;
+    let (next, low) = two_sum(*sum, term);
+    *tail += low + (-a).mul_add(x, -term);
+    *sum = next;
+    term
+}
+
 #[derive(Clone, Debug)]
 pub struct Matrix {
     rows: Vec<Vec<(usize, f64)>>,
@@ -426,11 +434,7 @@ impl Matrix {
                             let a = value(slot, stored);
                             slot += 1;
                             max = max.max(a.abs());
-                            let term = -a * x[j];
-                            let (next, low) = two_sum(sum, term);
-                            tail += low + (-a).mul_add(x[j], -term);
-                            sum = next;
-                            scale += term.abs();
+                            scale += subtract_product(&mut sum, &mut tail, a, x[j]).abs();
                         }
                         let r = sum + tail;
                         if let Some(dst) = residual.as_deref_mut() {

@@ -1,5 +1,6 @@
 use super::*;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zams_cli::{quote_json, JSON_V1_PREFIX};
 
@@ -222,14 +223,19 @@ impl Report {
     pub fn record(&mut self, mut row: Row, result: Result<()>) {
         if let Err(e) = result {
             row.state = State::Fail;
-            eprintln!("{} {}: {e}", row.group, row.display_name());
+            let _ = writeln!(
+                std::io::stderr(),
+                "{} {}: {e}",
+                row.group,
+                row.display_name()
+            );
         }
         self.rows.push(row);
     }
     pub fn three_way(&mut self, mut row: Row, result: Result<()>) {
         if let Err(e) = result {
             row.state = State::Fail;
-            eprintln!("VACASK {}: {e}", row.name);
+            let _ = writeln!(std::io::stderr(), "VACASK {}: {e}", row.name);
         }
         if row.name == "DC divider" {
             let mut divider = Row::new("DC divider", "VACASK");
@@ -314,7 +320,11 @@ impl Report {
                     timing.speedup,
                 ) {
                     row.state = State::Fail;
-                    eprintln!("{} sigma error above 5% or speedup below 100x", row.name);
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "{} sigma error above 5% or speedup below 100x",
+                        row.name
+                    );
                 }
             }
         }

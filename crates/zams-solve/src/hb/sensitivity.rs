@@ -478,7 +478,7 @@ impl Circuit {
                         }
                     }
                 }
-                Device::Mos1(ref mos, _) if columns.axes.is_none() => {
+                Device::Mos1(ref mos, ..) if columns.axes.is_none() => {
                     let rows = mos.terminals.map(|n| self.residual_row(n));
                     for (axis, nominal, partial) in mos.geometry_partials() {
                         let label = format!("{name}.{axis}");

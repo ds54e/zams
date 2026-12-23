@@ -1,8 +1,10 @@
 //! Inspect the selected DUT and analog sub-instance ports before connecting them.
 pub(super) mod celox;
+mod electrical;
 mod hierarchy;
 pub(crate) mod inventory;
 mod legacy;
+pub(super) use electrical::electrical;
 mod lower;
 use super::{Backend, DigitalBackend, Map, Result};
 use hierarchy::check_ports;
@@ -587,8 +589,8 @@ fn inspect_module<'a>(
                 let width = width.max(1);
                 let crossing = match (actual, kind.last().copied()) {
                     ("inout", Some("wire")) if kind == ["wire"] => Crossing::Bidir,
-                    ("inout", Some("norton_net" | "interconnect")) => Crossing::N2E,
-                    ("input" | "output", Some("norton_net")) => {
+                    ("inout", Some("norton_net" | "EEnet" | "interconnect")) => Crossing::N2E,
+                    ("input" | "output", Some("norton_net" | "EEnet")) => {
                         return Err(format!("norton_net requires inout on {top}.{name}").into())
                     }
                     ("input", Some("real" | "realtime")) => Crossing::E2R,
@@ -772,8 +774,8 @@ fn inspect_module<'a>(
                     position += 1;
                     // Check the same declaration and array bounds for dry-run
                     // inference and backend lowering. Only the latter edits SV.
-                    let inferred_udn =
-                        mapping == Some("acmi") && (ic || kind.last() == Some(&"norton_net"));
+                    let inferred_udn = mapping == Some("acmi")
+                        && (ic || matches!(kind.last(), Some(&"norton_net" | &"EEnet")));
                     let size = udn
                         .get(name)
                         .copied()
@@ -796,8 +798,8 @@ fn inspect_module<'a>(
                             || !matches_shape(dimension, size, parameters)
                             || !matches!(
                                 kind,
-                                ["norton_net"]
-                                    | ["zams_norton_pkg", ":", ":", "norton_net"]
+                                ["norton_net" | "EEnet"]
+                                    | ["zams_norton_pkg", ":", ":", "norton_net" | "EEnet"]
                                     | ["interconnect"]
                             )
                             || !found.insert(name)
@@ -808,7 +810,15 @@ fn inspect_module<'a>(
                             validate_direction(name, direction, Some(kind), parameters)?;
                         } else if portable || size > 0 {
                             let inputs = if portable {
-                                lower::norton_net(name, size, body, module, lower, &mut locals)?
+                                lower::norton_net(
+                                    name,
+                                    size,
+                                    kind.last() == Some(&"EEnet"),
+                                    body,
+                                    module,
+                                    lower,
+                                    &mut locals,
+                                )?
                             } else {
                                 array_inputs(name, size, module, &mut locals)?
                             };
@@ -1131,6 +1141,7 @@ fn parse_xezim_version(banner: &str) -> Option<(u32, u32, u32)> {
 fn check_norton_calls(words: &[&str]) -> Result<()> {
     for (i, &name) in words.iter().enumerate() {
         let expected = match name {
+            "ee_abs" | "ee_supply" => 4,
             "norton_isrc" => 2,
             "norton_thv" => 3,
             _ => continue,
@@ -1299,6 +1310,11 @@ pub(super) fn infer<'a>(
         if mapped.insert(name, ("acmi", "", size)).is_some() {
             return Err(format!("duplicate SV port {name:?}").into());
         }
+    }
+    // Foreign inouts must fail with the original source location before
+    // a simulator preprocessor or runner can reject their declarations.
+    if flags.contains_key("--sv") || flags.contains_key("-f") {
+        electrical::screen_foreign(flags, includes, &mapped)?;
     }
     let infer = |words: &[&str]| -> Result<_> {
         let inferred;

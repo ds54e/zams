@@ -2,7 +2,7 @@
 
 ## Do this first
 
-From the repository root, verify a bias sweep and a one-pole filter. Expect two consecutive 1 V divider outputs at 2 V input and filter gain near 0.157 V/V at 1 MHz.
+Run from the repository root. Expect two 1 V divider outputs at 2 V input and gain near 0.157 V/V at 1 MHz.
 
 ```sh
 cd crates/zams-cli/examples
@@ -10,7 +10,17 @@ zams dc --netlist divider.sp --probe 'v(out)' --format json
 zams ac --netlist laplace_filter.sp --probe 'v(out)'
 ```
 
-Commands below use this example directory unless a different input is specified. [CLI contracts](cli.md) cover presets, JSON and exits. Use the [help transcript](cli-help.txt) for the options specific to each analysis.
+Run examples here. See [CLI contracts](cli.md) and [flags](cli-help.txt).
+
+## Cell characterization
+
+See the [spec and pin map](../crates/zams-cli/examples/characterization.md).
+Add `--strict-external-check` to require OpenSTA or ibischk5.
+
+```sh
+zams char --liberty cell.toml --out cell.lib
+zams char --ibis pad.toml --out pad.ibs --format json
+```
 
 ## Bias, sweep and transient
 
@@ -63,6 +73,8 @@ For each advanced entry point consult its own `--help`. For HB IP3 choose at lea
 
 Use `sens` to differentiate a voltage or branch current. See the [sensitivity guide](sensitivity.md) for DC and AC objectives and parameter selection.
 
+Use [`sens --design`](design-sensitivity.md) for shared SPICE parameters and adaptive transient metrics.
+
 ### Rank extracted wires
 
 [Rank SPEF or DSPF segments](sensitivity.md#rank-extracted-wires) by their impact on a specification.
@@ -76,6 +88,8 @@ Use `sens` to differentiate a voltage or branch current. See the [sensitivity gu
 [Choose an objective and verify its gradient](sensitivity.md#rust-solver-adjoints) on the accepted grid.
 
 ## Variation and yield
+
+See [Yield and aging](reliability.md) for high-sigma sampling, `.assert` limits and BTI/HCI stress.
 
 ```sh
 zams mismatch dc --netlist divider.scs
@@ -110,3 +124,7 @@ around that center at the decision threshold. The tail probability
 defaults to 0.001. The `peak_distortion_height` and
 `peak_distortion_width` bounds combine extreme history shifts and
 residuals. Use a long pattern containing both transitions and long runs.
+
+## EM and IR drop
+
+Use [`zams emir`](emir.md) for wire currents, pad drop and ground bounce. Add `--thermal-audit` for DC device power balance.

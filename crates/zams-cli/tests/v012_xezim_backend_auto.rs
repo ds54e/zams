@@ -229,7 +229,7 @@ fn explicit_sv_choices_bypass_discovery() {
     for (backend, call) in [
         ("icarus", "bin/iverilog -g2012"),
         ("verilator", "bin/verilator --cc"),
-        ("celox", "zams-celox-cosim --protocol\nzams-celox-cosim -s"),
+        ("celox", "zams-celox-cosim --protocol"),
         ("xezim", "zams-xezim --compile"),
     ] {
         let error = i.run(&["--sv", "sar.sv", "--digital-backend", backend]);
@@ -254,11 +254,11 @@ fn veryl_and_mixed_use_only_their_controller() {
         );
         assert!(i.calls().is_empty());
         for (runner, extra, version) in [
-            (format!("bin/{name}-cosim"), &[][..], 1),
+            (format!("bin/{name}-cosim"), &[][..], 3),
             (
                 format!("zams-{name}-cosim"),
                 &["--digital-backend", "auto"],
-                2,
+                3,
             ),
         ] {
             i.tool(&runner, &format!(r#"if [ "$1" = --protocol ]; then echo ZAMS_COSIM_RUNNER_V{version}; exit 0; fi"#));

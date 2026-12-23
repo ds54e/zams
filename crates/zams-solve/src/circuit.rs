@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use crate::postmortem::{NewtonEvidence, StageFailure, TopFive};
 use crate::NortonRamp;
 use std::ops::ControlFlow::{self, Break, Continue};
@@ -75,6 +76,7 @@ mod dc;
 )]
 #[path = "osdi.rs"]
 mod osdi;
+mod thermal;
 pub use crate::tral::{TralArenaStats, TralConfig, TralStats};
 use crate::{
     api::{AmsValue, Coupling},
@@ -97,6 +99,7 @@ pub use osdi::{
 };
 use osdi::{Libraries, Native};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
+pub use thermal::{ThermalAudit, ThermalStatus};
 pub(crate) const SPICE_STORAGE_REFERENCE: f64 = 1e-14;
 const THERMAL_X_ATOL: f64 = 1e-4; // K
 const THERMAL_F_ATOL: f64 = 1e-9; // W
@@ -971,6 +974,7 @@ impl NortonDirection {
 
 #[derive(Clone, Debug)]
 pub(crate) struct NortonPort {
+    pub fixed_cap: Option<f64>,
     pub node: Node,
     pub return_node: Node,
     pub ref_node: Node,
@@ -1126,6 +1130,8 @@ pub enum SeriesBranchMode {
 
 #[derive(Default)]
 pub struct CircuitBuilder {
+    probe_stiff_links: bool,
+    die: thermal::Die,
     tlines: Vec<Line>,
     delay_taps: Vec<DelayTap>,
     channels: Vec<crate::passive::Channel>,
@@ -1406,6 +1412,10 @@ impl CircuitBuilder {
     fn quad(p: Node, n: Node, c: Node, d: Node, v: f64) -> [(Node, Node, f64); 4] {
         [(p, c, v), (p, d, -v), (n, c, -v), (n, d, v)]
     }
+    /// Keep a current unknown for every eligible sub-microohm wire.
+    pub fn probe_stiff_links(&mut self) {
+        self.probe_stiff_links = true;
+    }
     pub fn resistor(&mut self, p: Node, n: Node, r: f64) {
         self.resistor_with_source(p, n, r, None);
     }
@@ -1557,10 +1567,11 @@ impl CircuitBuilder {
         }
         for (index, term, start) in std::mem::take(&mut self.stiff_links) {
             let (p, n, r) = self.resistors[index];
-            let promote = match &weak {
-                Some(links) => links[term],
-                None => terminals.contains(&p) || terminals.contains(&n),
-            };
+            let promote = self.probe_stiff_links
+                || match &weak {
+                    Some(links) => links[term],
+                    None => terminals.contains(&p) || terminals.contains(&n),
+                };
             if !promote {
                 continue;
             }
@@ -2397,6 +2408,7 @@ impl CircuitBuilder {
         }
         let id = NortonPortId(self.norton_ports.len());
         self.norton_ports.push(NortonPort {
+            fixed_cap: None,
             node,
             return_node,
             ref_node: return_node,
@@ -2410,6 +2422,20 @@ impl CircuitBuilder {
         });
         Ok(id)
     }
+    /// Attach a permanent EEnet capacitor to the return of the indicated leg.
+    pub fn norton_capacitance(&mut self, id: NortonPortId, c: f64) -> Result<()> {
+        let port = self.norton_ports.get_mut(id.0).ok_or_else(|| error("unknown Norton port"))?;
+        if port.fixed_cap.is_some() || !c.is_finite() || c < 0. {
+            return Err(error("COSIM-EE-CAP: invalid or duplicate C"));
+        }
+        port.fixed_cap = Some(c);
+        let (p, n) = (port.node, port.return_node);
+        if c > 0. {
+            self.capacitor(p, n, c);
+        }
+        Ok(())
+    }
+
     /// Observe pad minus reference independently of the electrical return. Levels must be finite and strictly increasing (V).
     /// A signed slope threshold (V/s) observes crossings in either direction.
     /// Explicit crossings publish independently of the voltage deadband. Use
@@ -2523,7 +2549,7 @@ impl CircuitBuilder {
     /// Register a level-one MOS and expose its physical W/L in meters.
     pub fn named_mos1(&mut self, name: &str, m: Mos1) -> usize {
         let temp = self.temp_c.or(m.tnom).or(self.tnom).unwrap_or(27.);
-        self.named_mos1_at(name, m, temp, None)
+        self.named_mos1_at(name, m, temp, None, 0, 0)
     }
 
     pub(crate) fn named_mos1_at(
@@ -2532,6 +2558,8 @@ impl CircuitBuilder {
         mut m: Mos1,
         temp: f64,
         gate: Option<Arc<MeyerGate>>,
+        series_count: usize,
+        junctions: usize,
     ) -> usize {
         m.tnom = m.tnom.or(self.tnom);
         if m.apply_temperature(temp).is_err() {
@@ -2543,10 +2571,18 @@ impl CircuitBuilder {
             });
         }
         let m = Arc::new(m);
+        let channel = self.register_device(Some(name), m.clone(), true);
+        let end = self.resistors.len();
+        let stamps = sens::Mos1Stamps {
+            channel,
+            junctions,
+            series: end - series_count..end,
+        };
         self.sens_devices
-            .push((name.into(), sens::Device::Mos1(m.clone(), gate)));
-        self.register_device(Some(name), m, true)
+            .push((name.into(), sens::Device::Mos1(m, gate, stamps)));
+        channel
     }
+
     pub fn nonlinear_diode(&mut self, d: NonlinearDiode) -> usize {
         if d.tt != 0. {
             self.diffusion_nodes.extend(d.terminals);
@@ -2708,6 +2744,14 @@ impl CircuitBuilder {
         let (env, inputs) = crate::solve_env::from_env()?;
         self.sync_osdi_tolerances()?;
         self.validate_mutual()?;
+        for a in &self.arenas {
+            let map = a.scatter();
+            for (&row, &class) in map.local_to_external.iter().zip(&map.slot_class) {
+                if class == SlotClass::Thermal {
+                    self.die.nodes.insert(Node(row as usize));
+                }
+            }
+        }
         if self.rshunt.is_some() || self.cshunt.is_some() {
             // Stamp after all devices, including CLI-controlled sources, have
             // registered their terminals. Branch currents are not voltage nodes.
@@ -2715,6 +2759,9 @@ impl CircuitBuilder {
             nodes.sort_unstable();
             nodes.dedup();
             for node in nodes {
+                if self.die.nodes.contains(&node) {
+                    continue;
+                }
                 if let Some(r) = self.rshunt {
                     // RSHUNT is a numerical conductance. Keep it out of the
                     // physical resistor list used for Johnson noise.
@@ -3028,7 +3075,10 @@ impl CircuitBuilder {
         // compact local storage rows in scatter order.
         let mut thermal = vec![false; dim];
         // Allocate energy scales only for circuits with a thermal row.
-        let heat_capacity = osdi::heat_capacities(&mut self.arenas, &self.init)?;
+        for n in &self.die.nodes {
+            thermal[n.0] = true;
+        }
+        let heat_capacity = osdi::heat_capacities(&mut self.arenas, &self.init, &self.die)?;
         let mut native_storage = vec![false; dim];
         let mut storage_rows: Vec<_> = (0..dim)
             .map(|i| q.kind[i] == StorageKind::Device || !q.pat.row(i).is_empty())
@@ -3081,11 +3131,7 @@ impl CircuitBuilder {
             dc_voltage_rows.sort_unstable();
             dc_voltage_rows.dedup();
         }
-        let temperature_rows = dc_voltage_rows
-            .iter()
-            .copied()
-            .filter(|&i| thermal[i])
-            .collect();
+        let temperature_rows = self.die.nodes.iter().map(|n| n.0).collect();
         dc_voltage_rows.retain(|&i| !thermal[i]);
         let prediction_topology = traits.nonlinear()
             && self.controlled_sources == 0
@@ -3167,6 +3213,7 @@ impl CircuitBuilder {
             init: self.init,
             sens_devices: self.sens_devices,
             resistors: self.resistors,
+            die: self.die,
             resistor_branches: self.resistor_branches,
             resistor_temperatures: self.resistor_temperatures,
             resistor_models: self.resistor_models,
@@ -3479,6 +3526,12 @@ fn floating_caps(dim: usize, caps: &[(Node, Node)]) -> Vec<Vec<usize>> {
     groups
 }
 #[derive(Clone, Debug)]
+struct Feedthrough {
+    row: usize,
+    terms: Vec<(usize, f64)>,
+}
+
+#[derive(Clone, Debug)]
 struct PrescribedPlate {
     row: usize,
     other: Node,
@@ -3501,6 +3554,7 @@ pub(crate) struct HistoryLte {
 #[derive(Clone, Debug, Default)]
 struct NumericalPlans {
     prescribed_plates: std::sync::OnceLock<Vec<PrescribedPlate>>,
+    feedthrough: std::sync::OnceLock<Vec<Feedthrough>>,
     capacitive_drives: std::sync::OnceLock<Vec<usize>>,
     charge_branches: std::sync::OnceLock<Vec<bool>>,
     history_lte: std::sync::OnceLock<HistoryLte>,
@@ -3561,6 +3615,7 @@ struct Core {
 // share this initializer so native policy and temperature scaling cannot drift.
 #[derive(Clone, Debug)]
 struct DeviceLaws {
+    die: thermal::Die,
     has_behavioral_sources: bool,
     aperiodic_behavioral_sources: Vec<usize>,
     passive_rlc: bool,
@@ -4164,27 +4219,27 @@ impl ReducedProfile {
             return;
         }
         if let Some((before, after)) = self.ax_lumped_caps {
-            eprintln!("profile ax_lumped_caps={before}->{after}");
+            let _ = writeln!(std::io::stderr(), "profile ax_lumped_caps={before}->{after}");
         }
         if self.active {
-            eprintln!("profile reduced_newton_active=true");
-            eprintln!(
+            let _ = writeln!(std::io::stderr(), "profile reduced_newton_active=true");
+            let _ = writeln!(std::io::stderr(),
                 "profile probe_anchor_hits={} probe_anchor_misses={}",
                 self.probe_anchor_hits, self.probe_anchor_misses,
             );
         } else {
-            eprintln!(
+            let _ = writeln!(std::io::stderr(),
                 "profile reduced_newton_active=false fallback_reason={}",
                 self.reason.unwrap_or("no_reduced_stage")
             );
         }
-        eprintln!(
+        let _ = writeln!(std::io::stderr(),
             "profile frozen_endpoint_attempts={} frozen_endpoint_failed={}",
             self.frozen_endpoint_attempts, self.frozen_endpoint_failed,
         );
         let counts = &self.fallbacks;
         if *counts != FallbackCounts::default() {
-            eprintln!(
+            let _ = writeln!(std::io::stderr(),
                 "profile condense_fallbacks rank={} nonconverged={} balance={} private_expand={}",
                 counts.rank, counts.nonconverged, counts.balance, counts.private_expand,
             );
@@ -4193,13 +4248,13 @@ impl ReducedProfile {
             if p == Default::default() {
                 continue;
             }
-            eprintln!(
+            let _ = writeln!(std::io::stderr(),
                 "profile ReducePhaseStats cache_hits={} cache_misses={} fallbacks={} rhs_reductions={} endpoint_expansions={} gather_b_ns={} rhs_solve_ns={} schur_solve_ns={} assemble_red_ns={} expand_ns={}",
                 p.cache_hits, p.cache_misses, p.fallbacks, p.rhs_reductions, p.endpoint_expansions,
                 p.gather_b_ns, p.rhs_solve_ns, p.schur_solve_ns, p.assemble_red_ns, p.expand_ns,
             );
         }
-        eprintln!("profile TralBlockActivityStats active_blocks={} latent_blocks={} active_osdi={} latent_osdi={}",
+        let _ = writeln!(std::io::stderr(), "profile TralBlockActivityStats active_blocks={} latent_blocks={} active_osdi={} latent_osdi={}",
             self.timings.tral_active_blocks + self.full_active_blocks,
             self.timings.tral_latent_blocks + self.full_latent_blocks,
             self.active_osdi, self.latent_osdi);
@@ -10388,6 +10443,17 @@ impl Circuit {
         resolve_branch(&self.core.branches, name)
     }
 
+    pub(crate) fn stiff_currents(&self) -> BTreeMap<(Node, Node, u64), Node> {
+        self.core
+            .resistor_branches
+            .iter()
+            .map(|(&i, &row)| {
+                let (p, n, r) = self.core.resistors[i];
+                ((p, n, r.to_bits()), row)
+            })
+            .collect()
+    }
+
     /// Effective SPICE resistance and the current row of a series stamp.
     /// Recover jumper currents directly since Vp - Vn can round to zero.
     pub fn spice_resistor_probe(&self, p: Node, n: Node, r: f64) -> (f64, Option<Node>) {
@@ -11157,7 +11223,7 @@ impl Circuit {
         self.core
             .sens_devices
             .iter()
-            .any(|(_, d)| matches!(d, sens::Device::Mos1(_, Some(_))))
+            .any(|(_, d)| matches!(d, sens::Device::Mos1(_, Some(_), ..)))
     }
 
     pub(crate) fn meyer_start(&self, x: &[f64]) -> Result<(Self, Vec<f64>)> {
@@ -11169,7 +11235,7 @@ impl Circuit {
         let mut start = self.clone();
         let core = &mut Arc::make_mut(&mut start.core).laws;
         for (_, d) in &core.sens_devices {
-            if let sens::Device::Mos1(_, Some(gate)) = d {
+            if let sens::Device::Mos1(_, Some(gate), ..) = d {
                 core.devices[gate.index] = Device(Arc::new(gate.at_start(x)));
                 core.damping_devices.push(gate.index);
             }
@@ -11802,9 +11868,9 @@ impl Circuit {
         })
     }
 
-    pub(crate) fn drives_device_charge(&self, i: usize) -> bool {
-        // Every series branch can carry the same differentiated device
-        // charge. Ground terminates the path, so independent supplies do
+    pub(crate) fn drives_differentiated_charge(&self, i: usize) -> bool {
+        // Every series branch can carry the same differentiated charge.
+        // Ground terminates the path, so independent supplies do
         // not lose their algebraic LTE checks.
         self.core.plans.charge_branches.get_or_init(|| {
             let dim = self.core.init.len();
@@ -11829,6 +11895,16 @@ impl Circuit {
             for j in 0..dim {
                 if self.device_storage(j) {
                     sets.join(dim, j);
+                }
+            }
+            // When self capacitance cancels, the opposite plate follows
+            // a source derivative. Its supply current differentiates that
+            // voltage again and need not start at the DC current.
+            for row in self.feedthrough_rows() {
+                for &(rail, cap) in self.core.q.lin.row(row.row) {
+                    if cap != 0. {
+                        sets.join(dim, rail);
+                    }
                 }
             }
             // Differential device laws may store a plate voltage in
@@ -12299,10 +12375,8 @@ impl Circuit {
         self.core.devices.iter().any(|d| !d.0.soa_time_resolved()) || !self.core.smooth.is_empty()
     }
 
-    pub(crate) fn has_driven_memoryless_nonlinearity(&self, time: f64) -> bool {
+    pub(crate) fn has_driven_nonlinearity(&self, time: f64) -> bool {
         self.traits().nonlinear()
-            && !self.has_storage()
-            && !self.core.native_storage.contains(&true)
             && (self
                 .core
                 .sources
@@ -12310,6 +12384,12 @@ impl Circuit {
                 .any(|(_, _, s)| !matches!(s, Source::Dc(_)))
                 || self.core.devices.iter().any(|d| !d.0.is_time_invariant())
                 || self.next_drive_break(time).is_some())
+    }
+
+    pub(crate) fn has_driven_memoryless_nonlinearity(&self, time: f64) -> bool {
+        !self.has_storage()
+            && !self.core.native_storage.contains(&true)
+            && self.has_driven_nonlinearity(time)
     }
 
     fn device_tone_frequency(&self) -> f64 {
@@ -12451,6 +12531,72 @@ impl Circuit {
                             .any(|node| node != GROUND && !self.differential(node.0))
                         && changed(source)
                 }))
+    }
+
+    // With exact cancellation of self capacitance, a row storing only
+    // charge on driven rails is an algebraic constraint. Differencing that
+    // charge injects a secant error into the solved voltage, which Trap then
+    // differentiates a second time in the source current.
+    pub(crate) fn feedthrough_history(&self, t: f64, k: f64, history: &mut [f64]) {
+        for row in self.feedthrough_rows() {
+            // F + k Q = history, with F = -dQ/dt at the endpoint.
+            history[row.row] = row
+                .terms
+                .iter()
+                .map(|&(index, cap)| {
+                    let source = &self.core.sources[index].2;
+                    let v = self.source_value(DcTerms::CLEAN, index, t, true);
+                    // An incoming step owns the left slope at a waveform corner.
+                    cap * (k * v - source.slope(t.next_down()))
+                })
+                .sum();
+        }
+    }
+
+    fn feedthrough_rows(&self) -> &[Feedthrough] {
+        self.core.plans.feedthrough.get_or_init(|| self.find_feedthrough_rows())
+    }
+
+    fn find_feedthrough_rows(&self) -> Vec<Feedthrough> {
+        let q = &self.core.q.lin;
+        let mut rows = Vec::new();
+        if !self.core.shorts.is_empty() || !self.core.capacitors.iter().any(|c| c.2 < 0.) {
+            return rows;
+        }
+        let mut rails = BTreeMap::new();
+        for kvl in &self.core.kvl {
+            let Some(index) = kvl.source else { continue };
+            if kvl.control_term.is_some() || self.transitions.iter().any(|tr| tr.branch == kvl.row)
+            {
+                continue;
+            }
+            let (_, _, p, n, _) = self.core.linear_branches[kvl.voltage_term];
+            if let Some((node, sign)) = circuit_components::grounded_rail(p, n) {
+                rails.insert(node.0, (index, sign));
+            }
+        }
+        for row in 0..q.dim() {
+            if self.device_storage(row)
+                || self.source_branch(row)
+                || q.get(row, row) != 0.
+                || rails.contains_key(&row)
+            {
+                continue;
+            }
+            let terms = q
+                .row(row)
+                .iter()
+                .filter(|(_, v)| *v != 0.)
+                .map(|&(j, c)| {
+                    let &(index, sign) = rails.get(&j)?;
+                    Some((index, c * sign))
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(terms) = terms.filter(|v| !v.is_empty()) {
+                rows.push(Feedthrough { row, terms });
+            }
+        }
+        rows
     }
 
     // For a prescribed voltage Euler returns a secant current. Carrying
@@ -15601,7 +15747,7 @@ impl Circuit {
             .sens_devices
             .iter()
             .find_map(|(key, device)| match device {
-                sens::Device::Mos1(mos, _) if key.eq_ignore_ascii_case(name) => Some(mos.as_ref()),
+                sens::Device::Mos1(mos, ..) if key.eq_ignore_ascii_case(name) => Some(mos.as_ref()),
                 _ => None,
             })
     }
@@ -15612,7 +15758,7 @@ impl Circuit {
             .sens_devices
             .iter()
             .filter_map(|(_, device)| match device {
-                sens::Device::Mos1(mos, _) => Some(mos.as_ref()),
+                sens::Device::Mos1(mos, ..) => Some(mos.as_ref()),
                 _ => None,
             })
     }

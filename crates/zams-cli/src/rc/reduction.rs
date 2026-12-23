@@ -687,7 +687,10 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     drop(out);
     fs::rename(stage, dest)?;
     if reduced.eliminated == 0 {
-        eprintln!("warning: TICER eliminated 0 nodes at fmax={fmax:e} Hz, rtol={rtol}");
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: TICER eliminated 0 nodes at fmax={fmax:e} Hz, rtol={rtol}"
+        );
     }
     let mut max_relative_error = reduced.max_pivot_error;
     for (hz, delta, relative) in reduced.delta_y {

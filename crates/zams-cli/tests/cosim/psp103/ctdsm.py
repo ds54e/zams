@@ -197,7 +197,8 @@ def signoff(zams, example, bundle, xezim):
     shutil.copyfile(example.parents[1] / "tests/silicon_corpus/devices.inc", "devices.inc")
     args = [zams, "cosim", "--sv", "decimator.sv", "--top", "decimator",
             "--connect", "map.json", "--osdi", bundle / "osdi/psp103.osdi",
-            "--wave-grid", "uniform", "--threads", "1"]
+            # Resolve regeneration of the StrongARM latch within the 1 ps edge budget.
+            "--wave-grid", "uniform", "--threads", "1", "--max-step", "0.5p"]
     baseline = None
     for backend, binary in [("icarus", "iverilog"), ("xezim", xezim)]:
         checkpoint = backend + ".cut"

@@ -178,6 +178,8 @@ pub(super) fn write(
         sv.push_str(include_str!("portable_norton.sv"));
     }
     let cpp = include_str!("dpi.cpp.in")
+        .replace("@OFFER@", &map.peer_offer(quantum))
+        .replace("@DIGEST@", &super::layout_digest(&map.peer_offer(quantum)))
         .replace("@QUANTUM@", &quantum.fs().to_string())
         .replace("@STOP@", &stop.0.to_string())
         .replace("@PERIOD@", &period.to_string())
@@ -267,6 +269,9 @@ mod tests {
         let mut journal = Wire::default();
         journal.enable_renewals(false);
         let mut input = peer.stdin.take().unwrap();
+        let offer =
+            "ZAMS_COSIM_RUNNER_V3 07 100 0 sense:I:L:1:0000000000000000 d:O:L:2:0000000000000000";
+        writeln!(input, "{}", super::super::layout_digest(offer))?;
         for (frame, reply) in [
             ("0", "1"),
             ("0 xz", "-2"),
@@ -286,7 +291,12 @@ mod tests {
         let mut lines = stdout
             .split_inclusive('\n')
             .filter(|s| s.starts_with("ZAMS_COSIM"));
-        assert_eq!(lines.next(), Some("ZAMS_COSIM_RENEW_V1\n"));
+        assert_eq!(lines.next().unwrap().trim(), offer);
+        assert!(lines
+            .next()
+            .unwrap()
+            .contains(&super::super::layout_digest(offer)));
+        assert_eq!(lines.next(), Some("ZAMS_COSIM_RENEW_V3\n"));
         let mut replay = Wire::from_bytes(journal.bytes().to_vec());
         let mut driving = false;
         for line in lines {

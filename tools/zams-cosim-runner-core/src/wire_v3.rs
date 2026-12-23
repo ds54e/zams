@@ -1,23 +1,21 @@
-//! Opt-in V2 wire format. Each line is `ZAMS_COSIM_RUNNER_V2 <lowercase hex>\n`.
+//! V3 data framing after layout verification. Each line is `ZAMS_COSIM_RUNNER_V3 <lowercase hex>\n`.
 //! The hex contains one binary frame. The line limit is 64 MiB excluding LF.
 //! Integers and IEEE-754 words are big-endian.
 //!
-//! * `C` (offer) and `R` (require) carry one flags byte. Bits 0..3 denote
-//!   four-state, real, Norton and checkpoint support, respectively.
 //! * `S` (sense) and `D` (drive) carry a u64 tick and one port list.
 //! * `K` carries a version byte, u64 tick, sense list and drive list.
 //!
 //! Lists start with a u32 count, in agreed binding order. Each value is
 //! `L` + u32 width + aval then bval (each ceil(width/64) u64 words, low word
-//! first), `R` + one f64, or `N` + two f64s (conductance then current).
+//! first), `R` + one f64, or `N` + five f64s (Gup, Gdn, G, J, C).
 use crate::{wire, Result};
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
-pub const PROTOCOL_V2: &str = "ZAMS_COSIM_RUNNER_V2";
-pub const CHECKPOINT_VERSION: u8 = 2;
+pub const PROTOCOL_V3: &str = "ZAMS_COSIM_RUNNER_V3";
+pub const CHECKPOINT_VERSION: u8 = 3;
 const MAX_LINE: usize = 64 * 1024 * 1024;
-const MAX_BINARY: usize = (MAX_LINE - PROTOCOL_V2.len() - 1) / 2;
+const MAX_BINARY: usize = (MAX_LINE - PROTOCOL_V3.len() - 1) / 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProtocolCapabilities {
@@ -63,18 +61,6 @@ impl ProtocolCapabilities {
             | (self.norton_net as u8) << 2
             | (self.checkpoint as u8) << 3
     }
-
-    fn from_flags(flags: u8) -> Result<Self> {
-        if flags & !Self::FULL.flags() != 0 {
-            return Err("unknown V2 capability".into());
-        }
-        Ok(Self {
-            four_state: flags & 1 != 0,
-            real_ports: flags & 2 != 0,
-            norton_net: flags & 4 != 0,
-            checkpoint: flags & 8 != 0,
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,11 +85,11 @@ impl LogicVector {
     pub fn new(width: u32, aval: Vec<u64>, bval: Vec<u64>) -> Result<Self> {
         let words = width.div_ceil(64) as usize;
         if width == 0 || aval.len() != words || bval.len() != words {
-            return Err("invalid V2 logic width or plane length".into());
+            return Err("invalid V3 logic width or plane length".into());
         }
         let used = width % 64;
         if used != 0 && (aval[words - 1] | bval[words - 1]) >> used != 0 {
-            return Err("nonzero V2 logic padding".into());
+            return Err("nonzero V3 logic padding".into());
         }
         Ok(Self { width, aval, bval })
     }
@@ -146,6 +132,9 @@ impl LogicVector {
 /// preserves signed zeros, even when both contributions represent an open net.
 #[derive(Clone, Copy, Debug)]
 pub struct NortonNet {
+    pub up: f64,
+    pub down: f64,
+    pub cap: f64,
     pub g_eq: f64,
     pub i_eq: f64,
 }
@@ -154,18 +143,25 @@ impl Eq for NortonNet {}
 
 impl PartialEq for NortonNet {
     fn eq(&self, other: &Self) -> bool {
-        self.g_eq.to_bits() == other.g_eq.to_bits() && self.i_eq.to_bits() == other.i_eq.to_bits()
+        self.up.to_bits() == other.up.to_bits()
+            && self.down.to_bits() == other.down.to_bits()
+            && self.cap.to_bits() == other.cap.to_bits()
+            && self.g_eq.to_bits() == other.g_eq.to_bits()
+            && self.i_eq.to_bits() == other.i_eq.to_bits()
     }
 }
 
 impl NortonNet {
     pub const OPEN: Self = Self {
+        up: 0.,
+        down: 0.,
+        cap: 0.,
         g_eq: 0.0,
         i_eq: 0.0,
     };
 
     pub fn is_open(self) -> bool {
-        self.g_eq == 0.0 && self.i_eq == 0.0
+        self.up == 0. && self.down == 0. && self.g_eq == 0.0 && self.i_eq == 0.0
     }
 }
 
@@ -193,26 +189,23 @@ impl PartialEq for PortValue {
 /// A simultaneous boundary snapshot. The version is supplied and checked by
 /// the codec. Backend-internal simulation state is outside this envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckpointV2 {
+pub struct CheckpointV3 {
     pub tick: u64,
     pub sense: Vec<PortValue>,
     pub drive: Vec<PortValue>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FrameV2 {
-    Capabilities(ProtocolCapabilities),
-    Require(ProtocolCapabilities),
+pub enum FrameV3 {
     Sense { tick: u64, values: Vec<PortValue> },
     Drive { tick: u64, values: Vec<PortValue> },
-    Checkpoint(CheckpointV2),
+    Checkpoint(CheckpointV3),
 }
 
-impl FrameV2 {
+impl FrameV3 {
     /// Validate both directions, including values nested in checkpoints.
     pub(crate) fn validate(&self, caps: ProtocolCapabilities) -> Result<()> {
         let (sense, drive): (&[PortValue], &[PortValue]) = match self {
-            Self::Capabilities(_) | Self::Require(_) => return Ok(()),
             Self::Sense { values, .. } | Self::Drive { values, .. } => (values, &[]),
             Self::Checkpoint(state) => {
                 if !caps.checkpoint {
@@ -240,7 +233,13 @@ impl FrameV2 {
                     if !caps.norton_net {
                         return Err("norton_net was not negotiated".into());
                     }
-                    if !net.g_eq.is_finite() || net.g_eq < 0.0 || !net.i_eq.is_finite() {
+                    if [net.up, net.down, net.cap]
+                        .iter()
+                        .any(|x| !x.is_finite() || *x < 0.)
+                        || !net.g_eq.is_finite()
+                        || net.g_eq < 0.0
+                        || !net.i_eq.is_finite()
+                    {
                         return Err("expected finite Norton pair with g_eq >= 0".into());
                     }
                 }
@@ -253,8 +252,6 @@ impl FrameV2 {
         self.validate(ProtocolCapabilities::FULL)?;
         let mut bytes = Vec::new();
         match self {
-            Self::Capabilities(caps) => bytes.extend([b'C', caps.flags()]),
-            Self::Require(caps) => bytes.extend([b'R', caps.flags()]),
             Self::Sense { tick, values } | Self::Drive { tick, values } => {
                 bytes.push(if matches!(self, Self::Sense { .. }) {
                     b'S'
@@ -276,12 +273,10 @@ impl FrameV2 {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_BINARY {
-            return Err("V2 frame too large".into());
+            return Err("V3 frame too large".into());
         }
         let mut input = Decoder(bytes);
         let frame = match input.byte()? {
-            b'C' => Self::Capabilities(ProtocolCapabilities::from_flags(input.byte()?)?),
-            b'R' => Self::Require(ProtocolCapabilities::from_flags(input.byte()?)?),
             b'S' => Self::Sense {
                 tick: u64::from_be_bytes(input.take()?),
                 values: input.values()?,
@@ -292,18 +287,18 @@ impl FrameV2 {
             },
             b'K' => {
                 if input.byte()? != CHECKPOINT_VERSION {
-                    return Err("unsupported V2 checkpoint version".into());
+                    return Err("unsupported V3 checkpoint version".into());
                 }
-                Self::Checkpoint(CheckpointV2 {
+                Self::Checkpoint(CheckpointV3 {
                     tick: u64::from_be_bytes(input.take()?),
                     sense: input.values()?,
                     drive: input.values()?,
                 })
             }
-            _ => return Err("unknown V2 frame tag".into()),
+            _ => return Err("unknown V3 frame tag".into()),
         };
         if !input.0.is_empty() {
-            return Err("trailing V2 frame bytes".into());
+            return Err("trailing V3 frame bytes".into());
         }
         frame.validate(ProtocolCapabilities::FULL)?;
         Ok(frame)
@@ -312,8 +307,8 @@ impl FrameV2 {
     /// Validate the entire frame before writing any bytes to the peer.
     pub fn write_line(&self, out: &mut impl Write) -> Result<()> {
         let bytes = self.encode()?;
-        let mut line = String::with_capacity(PROTOCOL_V2.len() + 2 + 2 * bytes.len());
-        write!(line, "{PROTOCOL_V2} ")?;
+        let mut line = String::with_capacity(PROTOCOL_V3.len() + 2 + 2 * bytes.len());
+        write!(line, "{PROTOCOL_V3} ")?;
         for byte in bytes {
             write!(line, "{byte:02x}")?;
         }
@@ -330,23 +325,23 @@ impl FrameV2 {
             return Ok(None);
         };
         let hex = line
-            .strip_prefix(PROTOCOL_V2)
+            .strip_prefix(PROTOCOL_V3)
             .and_then(|s| s.strip_prefix(' '))
-            .ok_or("expected ZAMS_COSIM_RUNNER_V2 frame")?;
+            .ok_or("expected ZAMS_COSIM_RUNNER_V3 frame")?;
         Self::decode(&wire::decode_hex(hex)?).map(Some)
     }
 }
 
 fn encode_values(values: &[PortValue], bytes: &mut Vec<u8>) -> Result<()> {
     if bytes.len() + 4 > MAX_BINARY {
-        return Err("V2 frame too large".into());
+        return Err("V3 frame too large".into());
     }
     bytes.extend(u32::try_from(values.len())?.to_be_bytes());
     for value in values {
         match value {
             PortValue::Logic(bits) => {
                 if bytes.len() + 5 + 16 * bits.aval.len() > MAX_BINARY {
-                    return Err("V2 frame too large".into());
+                    return Err("V3 frame too large".into());
                 }
                 bytes.push(b'L');
                 bytes.extend(bits.width.to_be_bytes());
@@ -360,12 +355,15 @@ fn encode_values(values: &[PortValue], bytes: &mut Vec<u8>) -> Result<()> {
             }
             PortValue::Norton(net) => {
                 bytes.push(b'N');
+                bytes.extend(net.up.to_be_bytes());
+                bytes.extend(net.down.to_be_bytes());
                 bytes.extend(net.g_eq.to_be_bytes());
                 bytes.extend(net.i_eq.to_be_bytes());
+                bytes.extend(net.cap.to_be_bytes());
             }
         }
         if bytes.len() > MAX_BINARY {
-            return Err("V2 frame too large".into());
+            return Err("V3 frame too large".into());
         }
     }
     Ok(())
@@ -395,7 +393,7 @@ impl Decoder<'_> {
                     let width = u32::from_be_bytes(self.take()?);
                     let words = width.div_ceil(64) as usize;
                     if words > self.0.len() / 16 {
-                        return Err("truncated V2 logic planes".into());
+                        return Err("truncated V3 logic planes".into());
                     }
                     let mut plane = || -> Result<Vec<u64>> {
                         (0..words)
@@ -406,10 +404,13 @@ impl Decoder<'_> {
                 }
                 b'R' => PortValue::Real(f64::from_be_bytes(self.take()?)),
                 b'N' => PortValue::Norton(NortonNet {
+                    up: f64::from_be_bytes(self.take()?),
+                    down: f64::from_be_bytes(self.take()?),
                     g_eq: f64::from_be_bytes(self.take()?),
                     i_eq: f64::from_be_bytes(self.take()?),
+                    cap: f64::from_be_bytes(self.take()?),
                 }),
-                _ => return Err("unknown V2 value tag".into()),
+                _ => return Err("unknown V3 value tag".into()),
             });
         }
         Ok(values)

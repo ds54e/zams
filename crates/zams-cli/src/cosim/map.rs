@@ -488,24 +488,49 @@ impl Port {
 
 #[derive(Clone)]
 pub(super) enum Source {
-    Voltage { port: String, resistance: f64 },
-    Thevenin { port: String, r_port: String },
-    Norton { g_port: String, j_port: String },
+    Voltage {
+        port: String,
+        resistance: f64,
+    },
+    Thevenin {
+        port: String,
+        r_port: String,
+    },
+    Norton {
+        g_port: String,
+        j_port: String,
+    },
+    Ee {
+        names: [String; 5],
+        cap: f64,
+        vdd: Option<String>,
+        reads_pad_voltage: bool,
+        passive_receivers: std::sync::Arc<BTreeSet<String>>,
+    },
 }
 
 impl Source {
     pub fn ports(&self) -> impl Iterator<Item = &String> {
-        let (first, second) = match self {
-            Self::Voltage { port, .. } => (port, None),
-            Self::Thevenin { port, r_port } => (port, Some(r_port)),
-            Self::Norton { g_port, j_port } => (g_port, Some(j_port)),
-        };
-        std::iter::once(first).chain(second)
+        let mut pins = [None; 5];
+        match self {
+            Self::Voltage { port, .. } => pins[0] = Some(port),
+            Self::Thevenin { port, r_port } => {
+                pins[0] = Some(port);
+                pins[1] = Some(r_port);
+            }
+            Self::Norton { g_port, j_port } => {
+                pins[0] = Some(g_port);
+                pins[1] = Some(j_port);
+            }
+            Self::Ee { names, .. } => pins = names.each_ref().map(Some),
+        }
+        pins.into_iter().flatten()
     }
 }
 
 #[derive(Clone)]
 pub(super) struct RealDrive {
+    settings: Settings,
     pub island: Option<String>,
     pub node: String,
     pub return_node: Option<String>,
@@ -527,6 +552,7 @@ fn check_island(islands: &BTreeMap<String, String>, island: Option<&str>) -> Res
 
 impl RealDrive {
     fn parse(j: &mut Json<'_>, mut receiver: Option<&mut SenseFields>, udn: bool) -> Result<Self> {
+        let mut settings = Settings::default();
         let (mut port, mut r_port, mut g_port, mut j_port, mut r) = Default::default();
         let mut node = None;
         let (mut dc_v, mut dc_r, mut dc_g, mut dc_j) = Default::default();
@@ -555,6 +581,7 @@ impl RealDrive {
                 ("node" | "nodes", _) if udn => {
                     return Err("COSIM-UDN-PORT: choose node or nodes".into())
                 }
+                ("domain" | "vdd" | "vss", _) if udn => settings.field(key, j)?,
                 ("return", _) => return_node = Some(j.string()?),
                 ("r_ohm", _) if !udn => r = Some(j.resistance()?),
                 ("dc_v", _) => dc_v = Some(j.finite()?),
@@ -569,7 +596,7 @@ impl RealDrive {
             Ok(())
         })?;
         if let Some(sense) = receiver.filter(|_| udn) {
-            // V2 can carry a resolved Norton pair directly. A separate
+            // V3 can carry a resolved Norton pair directly. A separate
             // input for the sensed voltage is optional for drive-only RTL.
             if let Some((g, j)) = sense.port.as_deref().and_then(|s| s.split_once(',')) {
                 if g_port.is_some() || j_port.is_some() {
@@ -622,6 +649,7 @@ impl RealDrive {
         };
         Ok(Self {
             island,
+            settings,
             node: node
                 .filter(|n| !n.trim().is_empty())
                 .ok_or("d2a_real requires node")?,
@@ -784,6 +812,7 @@ pub(crate) struct Map {
     pub(super) sample_ps: u64,
     pub(super) probes: Vec<String>,
     pub(super) jitter: Option<super::jitter::Request>,
+    pub(super) adc_width: u32,
     pub(super) adc: Option<super::adc::Request>,
     pub(super) power_rails: Vec<PowerRail>,
     pub(super) timing: Vec<super::timing::Request>,
@@ -951,6 +980,7 @@ impl Map {
             sample_ps: 1,
             probes: vec![],
             jitter: None,
+            adc_width: 1,
             adc: None,
             power_rails: vec![],
             timing: vec![],
@@ -1225,7 +1255,70 @@ impl Map {
                 }
             }
         }
+        if let Some(adc) = &map.adc {
+            for source in super::sv_files(flags, includes)?.sources {
+                let src = std::fs::read_to_string(source)?;
+                let words = super::ports::tokens(&src);
+                for w in words.windows(6) {
+                    if let ["[", msb, ":", lsb, "]", name] = w {
+                        if *name == adc.code {
+                            if let (Ok(hi), Ok(lo)) = (msb.parse::<u32>(), lsb.parse::<u32>()) {
+                                map.adc_width =
+                                    hi.abs_diff(lo).checked_add(1).ok_or("invalid ADC width")?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         map.udn = udn_pairs.len();
+        if map.udn > 0 {
+            let mut pads = super::ports::electrical(flags, includes, &map.udn_shapes)?;
+            for (drive, sense) in &mut udn_pairs {
+                let name = sense.port.split('[').next().unwrap();
+                let pad = pads.remove(&sense.port);
+                let binding = Binding {
+                    settings: drive.settings.clone(),
+                    instance: drive.instance.clone(),
+                    island: drive.island.clone(),
+                    ..Default::default()
+                };
+                let mut e = cards.settings(&binding, name, Electrical::default())?;
+                if !domains.is_empty() && e.mapped != [true; 2] {
+                    let owner =
+                        cards.owner_of(drive.island.as_deref(), &drive.node, &map.islands)?;
+                    let (_, domain) = cards.auto_domain(
+                        name,
+                        binding.instance.as_deref(),
+                        &e,
+                        owner,
+                        &map.islands,
+                    )?;
+                    let mut base = Electrical::default();
+                    domain.apply(&mut base)?;
+                    e = cards.settings(&binding, name, base)?;
+                }
+                let [dd, ss] = e.rails;
+                if pad.is_none() && !domains.is_empty() {
+                    drive.return_node.get_or_insert(ss.clone());
+                }
+                let Some(pad) = pad else {
+                    continue;
+                };
+                if pad.relative && (dd.is_empty() || dd == ss) {
+                    return Err("EEnet requires distinct physical supply rails".into());
+                }
+                drive.return_node.get_or_insert(ss);
+                drive.source = Source::Ee {
+                    names: ["up", "down", "g", "j", "c"]
+                        .map(|suffix| format!("{}__{suffix}", sense.port)),
+                    cap: pad.cap,
+                    vdd: pad.relative.then_some(dd),
+                    reads_pad_voltage: pad.reads_pad_voltage,
+                    passive_receivers: pad.passive_receivers,
+                };
+            }
+        }
         map.portable_udn &= map.udn != 0;
         for (drive, sense) in real_pairs.into_iter().chain(udn_pairs) {
             map.d2a_real.push(drive);
@@ -1257,14 +1350,6 @@ impl Map {
             .map(|p| (p, false))
             .chain(map.a2d.iter_mut().map(|p| (p, true)))
         {
-            if map.controller.as_ref().is_some_and(|c| !c.wide_ports) && port.nodes.len() > 64 {
-                return Err(format!(
-                    "COSIM-WIDTH: controller port {} has {} bits, expected 1..=64",
-                    port.name,
-                    port.nodes.len()
-                )
-                .into());
-            }
             check_island(&map.islands, port.island())?;
             port.binding.scope_pin(scope, &port.name);
             let (electrical, ie_owners) = cards.resolve_logic(port, sense, &map.islands)?;
@@ -1870,12 +1955,7 @@ mod tests {
             let result = Map::elaborate(&src, &dir.0, None, &flags, &[]);
             match width {
                 0 => assert!(result.is_err()),
-                64 => assert_eq!(result?.d2a.len(), 2),
-                _ => {
-                    let error = result.err().unwrap();
-                    assert!(error.to_string().contains("bus has 65 bits"), "{error}");
-                    assert_eq!(Map::parse(&src)?.d2a[0].nodes.len(), 65);
-                }
+                _ => assert_eq!(result?.d2a[0].nodes.len(), width),
             }
         }
         Ok(())

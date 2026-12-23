@@ -119,7 +119,12 @@ pub(super) fn run(
     }
     columns.extend(["dm_to_cm_v_per_v".into(), "cm_to_dm_v_per_v".into()]);
     table.columns(columns)?;
-    let mut traces = [StabilityTrace::default(), StabilityTrace::default()];
+    // The modal bridge subtracts nearly equal unit injections. Ignore
+    // cancellation noise in both hidden samples and margin brackets.
+    let mut traces = [(); 2].map(|_| StabilityTrace {
+        phase_floor: 8. * f64::EPSILON,
+        ..Default::default()
+    });
     let mut worst = (0., 0., "");
     phase_batch(frequencies, None, solve, |point, requested| {
         if !requested {

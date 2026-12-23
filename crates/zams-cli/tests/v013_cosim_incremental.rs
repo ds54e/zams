@@ -20,7 +20,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PS: f64 = 1e-12;
 const CUT: SvTick = SvTick(16);
 const RTL: RunnerIdentity = RunnerIdentity {
-    protocol_version: 1,
+    protocol_version: 3,
     design_id: b"builtin-dff-v1",
 };
 
@@ -129,7 +129,7 @@ struct Peer {
 impl Peer {
     fn new(bin: &Path) -> Result<Self> {
         let mut child = Command::new(bin)
-            .args(["-s", "Dff", "--stdio"])
+            .args(["-s", "Dff", "--standalone"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -312,13 +312,6 @@ fn changed_rtl_or_prefix_misses_before_touching_either_peer() -> Result<()> {
             },
             log.to_owned(),
         ),
-        (
-            RunnerIdentity {
-                protocol_version: 2,
-                ..RTL
-            },
-            log.to_owned(),
-        ),
         (RTL, log.replace("q\t1", "q\t0")),
         (RTL, log.replace("d\t0", "d\t1")),
         (RTL, log.replace("4.0000000000000000", "4.0000000000000001")),
@@ -364,11 +357,11 @@ fn changed_rtl_or_prefix_misses_before_touching_either_peer() -> Result<()> {
 
 #[test]
 fn v2_opaque_state_and_live_replay_bind_the_same_sub_ps_journal() -> Result<()> {
-    let dir = Dir(test_dir::create("zams-v2"));
+    let dir = Dir(test_dir::create("zams-v3"));
     let store = PrefixCacheStore::new(&dir.0, 1)?;
     let base = PrefixInputs::default();
-    let v2 = RunnerIdentity {
-        protocol_version: 2,
+    let runner = RunnerIdentity {
+        protocol_version: 3,
         ..RTL
     };
     let cut = SvTick(160);
@@ -378,13 +371,13 @@ fn v2_opaque_state_and_live_replay_bind_the_same_sub_ps_journal() -> Result<()> 
     let mut sim = analog(1, 2)?;
     sim.advance(cut.0 as f64 * 1e-13)?;
     let key =
-        ControllerPrefix::new(v2, cut, log)?.save_state(&store, &sim, &base, state.clone())?;
+        ControllerPrefix::new(runner, cut, log)?.save_state(&store, &sim, &base, state.clone())?;
     let envelope = store.get(&key).unwrap().digital.unwrap();
-    assert_eq!(envelope.protocol_version(), 2);
-    let header = DigitalCheckpointEnvelope::replay_header(1, log.as_slice(), b"wire")?;
+    assert_eq!(envelope.protocol_version(), 3);
+    let header = DigitalCheckpointEnvelope::replay_header(3, log.as_slice(), b"wire")?;
     assert_eq!(&header[16..80], envelope.events_sha256().as_bytes());
     let mut target = analog(1, 2)?;
-    let hit = ControllerPrefix::new(v2, cut, &edited)?.load_state(
+    let hit = ControllerPrefix::new(runner, cut, &edited)?.load_state(
         &store,
         &mut target,
         &base,
@@ -430,7 +423,7 @@ fn live_controller_checkpoint_binds_the_sealed_journal() -> Result<()> {
     let saved = run("saved", &["--save-at", "20", "cut"])?;
     assert!(saved.status.success(), "{saved:?}");
     let image = fs::read(dir.0.join("cut"))?;
-    let tag = image.windows(4).position(|w| w == b"\x80\0D1").unwrap();
+    let tag = image.windows(4).position(|w| w == b"\x80\0D3").unwrap();
     let event = image.windows(5).position(|w| w == b"\ta2d\t").unwrap();
     // Exercise the inner checks after recomputing the outer file digest.
     for offset in [event + 1, tag + 4, tag + 8, image.len() - 65] {

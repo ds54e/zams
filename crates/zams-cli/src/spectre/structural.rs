@@ -320,7 +320,6 @@ impl Source<'_> {
             };
             (selected, Some((path, amsd)))
         };
-        let analysis = sweep::row_analysis(wanted, epoch);
         let mut src: Option<Arc<str>> = None;
         let mut compile =
             |lines, nominal, plot: Option<usize>, plot_count, cards: &mut Cards| -> Result<()> {
@@ -353,7 +352,7 @@ impl Source<'_> {
                 Ok(())
             };
         let mut schedule_lines = lines.clone();
-        let (rows, _) = sweep::take(&mut schedule_lines, analysis, cards.use_waveform())?;
+        let (rows, _) = sweep::take(&mut schedule_lines, wanted, cards.use_waveform())?;
         let defs = sweep::top_defaults(&schedule_lines)?;
         let grid = sweep::inner_grid(&schedule_lines, &defs, rows.as_ref(), true)?;
         if rows.is_none() && grid.shape.axes().is_empty() {

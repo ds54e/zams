@@ -1,4 +1,7 @@
 //! CLI bridge to the library's single-writer campaign ledger.
+use std::io::Write as _;
+#[path = "high.rs"]
+mod high;
 #[path = "report.rs"]
 mod report;
 
@@ -26,6 +29,9 @@ const HELP: &str = "Usage: zams pvt mc --netlist FILE [--corner NAME=FILE ...]
     --analysis dc|ac|tran [--probe 'v(out)'] --runs N --seed N
     [--variation all|mismatch|process] [--spec 'metric < 100p' ...]
     --campaign DIR [--resume] [--threads N] [--rank-top-k K]
+    [--high-sigma [--scaled-sigma]] [--threshold V [--trigger EXPR]]
+High-sigma uses fixed N defensive mixture IS. Scaled sigma is extrapolation only.
+For transient timing use one voltage probe and the crossing options of tranmatch.
 Each corner file is a SPICE include before the root deck's first card.
 Without --corner, run the base deck. Use Spectre statistics for process variation.
 Each point gets N independent cold starts. Probes use the last sample (AC magnitude).
@@ -48,6 +54,7 @@ struct Point<'a> {
     source: &'a crate::cards::Cards,
     inputs: BTreeSet<PathBuf>,
     libraries: Vec<PathBuf>,
+    sampling: Option<high::Sampling>,
 }
 
 impl Point<'_> {
@@ -87,19 +94,48 @@ impl Point<'_> {
     fn trial(&self, run: u64, metrics: &[String]) -> Result<Trial> {
         // Only the immutable elaboration plan is shared. Never fork a solved
         // circuit or reuse mutable model state, even within a single chunk.
-        let mut deck = self
+        if let Some(s) = &self.sampling {
+            let (x, _) = s.draw(run);
+            return match self.injected(s, &x, run, metrics) {
+                Ok(t) => Ok(t),
+                Err(e) if fatal_error(e.as_ref()) => Err(e),
+                Err(e) => Ok(Trial {
+                    status: TrialStatus::SolverFailed {
+                        code: 1,
+                        message: e.to_string(),
+                    },
+                    metric_bits: Vec::new(),
+                }),
+            };
+        }
+        let deck = self
             .plan
             .point_for_run(self.index, run, &ModelCache::default())?;
+        self.evaluate(deck, run, metrics)
+    }
+
+    fn evaluate(
+        &self,
+        mut deck: crate::deck::LoadedDeck,
+        run: u64,
+        metrics: &[String],
+    ) -> Result<Trial> {
         if deck.inputs != self.inputs || deck.libraries != self.libraries {
             return Err("MC draw changed campaign input dependencies".into());
         }
         if self.corner.flags["--analysis"] == "dc" {
             deck.set_dc_start()?;
         }
+        if self.corner.flags["--analysis"] == "tran" {
+            crate::soa::check_assertions(&deck)?;
+        }
         let request = &self.request;
         let labels = request.labels(&deck);
         let circuit = deck.circuit()?;
         circuit.set_osdi_workers(1);
+        if self.corner.flags.contains_key("--threshold") {
+            return self.timing(&deck, circuit);
+        }
         let bound = request.bind(&deck, &circuit)?;
         // Loading, elaboration and binding errors above are fatal. Only the
         // in-memory numerical solve can contribute a solver failure.
@@ -185,7 +221,16 @@ fn solve(
     let chunks = runs.div_ceil(CHUNK_TRIALS as u64) as u32;
     let mut jobs = Vec::new();
     let mut checks = 0;
+    let mut scheduled = 0;
     for (i, point) in points.iter().enumerate() {
+        if point
+            .sampling
+            .as_ref()
+            .is_some_and(high::Sampling::unsupported)
+        {
+            continue;
+        }
+        scheduled += chunks as usize;
         let index = i as u32;
         let reader = campaign.reader();
         if let Some(id) = select_spot_check_chunk(reader.point_chunks(index)) {
@@ -232,13 +277,14 @@ fn solve(
         }
         Ok(())
     })?;
-    eprintln!(
+    writeln!(
+        std::io::stderr(),
         "campaign: solved_chunks={} reused_chunks={} spot_checks={} invalidated_points={:?}",
         jobs.len(),
-        points.len() * chunks as usize - jobs.len(),
+        scheduled - jobs.len(),
         checks,
         campaign.invalidated_points()
-    );
+    )?;
     Ok(())
 }
 
@@ -281,6 +327,15 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             "--spec",
             "--campaign",
             "--resume",
+            "--high-sigma",
+            "--scaled-sigma",
+            "--threshold",
+            "--direction",
+            "--occurrence",
+            "--trigger",
+            "--trigger-threshold",
+            "--trigger-direction",
+            "--trigger-occurrence",
             "--threads",
             "--rank-top-k",
         ],
@@ -294,15 +349,28 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         },
     )?
     else {
-        println!("{HELP}");
+        writeln!(std::io::stdout(), "{HELP}")?;
         return Ok(());
     };
     let dir = PathBuf::from(super::required(&flags, "--campaign")?);
     let resume = flags.remove("--resume").is_some();
-    let (_, settings) = crate::sim::check_solver_environment()?;
+    let (_, mut settings) = crate::sim::check_solver_environment()?;
     let analysis = super::required(&flags, "--analysis")?.to_owned();
     if !matches!(analysis.as_str(), "dc" | "ac" | "tran") {
         return Err("--analysis requires dc, ac or tran".into());
+    }
+    let scaled = flags.contains_key("--scaled-sigma");
+    let high = scaled || flags.contains_key("--high-sigma");
+    if high && (specs.is_empty() || flags.contains_key("--rank-top-k")) {
+        return Err("high-sigma requires --spec and does not support --rank-top-k".into());
+    }
+    let timing = flags.contains_key("--threshold");
+    if flags
+        .keys()
+        .any(|k| super::tranmatch::FLAGS[1..].contains(&k.as_str()))
+        && !(timing && high && analysis == "tran" && flags.contains_key("--probe"))
+    {
+        return Err("timing requires --high-sigma --analysis tran --threshold and --probe".into());
     }
     let runs = super::count(&flags, "--runs")?;
     let seed = crate::integer::<u64>(super::required(&flags, "--seed")?)?;
@@ -366,7 +434,13 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             }
             request.bind(&deck, &deck.circuit()?)?;
             let labels = request.labels(&deck);
+            if timing && (labels.len() != 1 || request.probe_count() != 1 || deck.uic) {
+                return Err(
+                    "timing requires one voltage probe with DC initialization and no .meas".into(),
+                );
+            }
             let point = Point {
+                sampling: None,
                 corner,
                 plan,
                 index,
@@ -399,6 +473,32 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         let n = metrics.len();
         limits.push(Spec::parse(spec)?.bind(&mut metrics, n, false)?);
     }
+    if high {
+        settings.insert(
+            "method".into(),
+            if scaled {
+                "scaled_sigma_extrapolation"
+            } else {
+                "defensive_mixture_is"
+            }
+            .into(),
+        );
+        settings.insert("runs".into(), runs.to_string());
+        settings.insert("specs".into(), format!("{specs:?}"));
+        for &key in super::tranmatch::FLAGS {
+            if let Some(v) = flags.get(key) {
+                settings.insert(key.into(), v.clone());
+            }
+        }
+        for (i, p) in points.iter_mut().enumerate() {
+            p.prepare(&metrics, &limits, seed, scaled)?;
+            let proposal = &p.sampling.as_ref().unwrap().proposal;
+            settings.insert(
+                format!("proposal.{i}"),
+                format!("defensive=0.1 scales={:?} {proposal:?}", high::SCALES),
+            );
+        }
+    }
     let fp = CampaignFingerprint {
         binary_identity: binary_identity()?.into(),
         analysis_kind: analysis.clone(),
@@ -420,8 +520,17 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     }
     let mut ledger = Campaign::open(&dir, &fp, &fingerprints, resume)?;
     solve(&mut ledger, &points, &fp.metric_names, runs, threads)?;
-    let (csv, json) = report::render(ledger.reader(), &points, &fp, runs, &specs, &limits, top)?;
+    let (csv, json, reason) = if high {
+        report::high_sigma(ledger.reader(), &points, &fp, runs, &specs, &limits)?
+    } else {
+        let (csv, json) =
+            report::render(ledger.reader(), &points, &fp, runs, &specs, &limits, top)?;
+        (csv, json, None)
+    };
     ledger.publish_reports(&csv, &json)?;
     ledger.close()?;
+    if let Some(reason) = reason {
+        return Err(format!("inconclusive: {reason}").into());
+    }
     Ok(())
 }

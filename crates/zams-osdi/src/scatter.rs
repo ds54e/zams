@@ -26,6 +26,8 @@ pub struct ScatterMap {
     pub local_to_external: Vec<u32>,
     /// Direct descriptor-to-circuit lookup, including grounded descriptors.
     node_to_external: Box<[u32]>,
+    /// Includes descriptor ports collapsed to ground.
+    pub has_thermal: bool,
     /// One class per active slot, indexed like `local_to_external`.
     pub slot_class: Vec<SlotClass>,
     /// Wired thermal nets requesting ground. Only the assembled circuit
@@ -248,6 +250,7 @@ impl ScatterMap {
             node_to_external,
             local_is_flow: slot_class.iter().map(|&c| c == SlotClass::Flow).collect(),
             slot_class,
+            has_thermal: m.has_thermal_port(),
             thermal_ground_requests,
             charge_entries,
             jacobian,

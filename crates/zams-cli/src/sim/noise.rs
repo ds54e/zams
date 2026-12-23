@@ -32,8 +32,14 @@ pub(crate) fn spice_options(
         } else if key == "seed" {
             // Match .options and --noise-seed without rounding a scaled
             // integer through the expression evaluator's binary64 values.
-            let magnitude = raw.strip_prefix('+').unwrap_or(&raw);
-            match crate::integer::<u64>(&raw) {
+            // Braces around a literal must not route its low bits through f64.
+            let literal = raw
+                .strip_prefix('{')
+                .and_then(|s| s.strip_suffix('}'))
+                .map(str::trim)
+                .unwrap_or(&raw);
+            let magnitude = literal.strip_prefix('+').unwrap_or(literal);
+            match crate::integer::<u64>(literal) {
                 Ok(seed) => seed.to_string(),
                 Err(_) if zams_cli::numeric::decimal(magnitude).is_some() => {
                     return Err("noise seed requires an unsigned integer".into());
@@ -62,7 +68,7 @@ pub(crate) fn spice_options(
 }
 
 pub(crate) fn integer_seed(x: f64) -> Result<u64> {
-    if !(0. ..=(1_u64 << 53) as f64).contains(&x) || x.fract() != 0. {
+    if !(0. ..(1_u64 << 53) as f64).contains(&x) || x.fract() != 0. {
         return Err(
             "noise seed expression requires an exactly representable unsigned integer".into(),
         );

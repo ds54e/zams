@@ -17,7 +17,7 @@ use zams_solve::{
 
 pub(super) const MAX_IMAGE_BYTES: u64 = 1 << 30;
 const VPI_SYNC: &[u8; 9] = b"sync=vpi\n";
-const MAGIC: &[u8] = b"ZAMSCOSIMCKP1";
+const MAGIC: &[u8] = b"ZAMSCOSIMCKP3";
 
 type RestoreResult<T> = std::result::Result<T, RestoreError>;
 
@@ -395,8 +395,8 @@ fn blob(out: &mut File, bytes: &[u8]) -> Result<()> {
 // A live --event controller is restored by replaying its Wire through the
 // pending ACK. Standalone runners supply opaque save_state bytes instead.
 // This overlong zero cannot begin a legacy OPEN (see transcript::Wire).
-const DIGITAL: &[u8] = b"\x80\0D1";
-const WIRE_PROTOCOL: u32 = 1;
+const DIGITAL: &[u8] = b"\x80\0D3";
+const WIRE_PROTOCOL: u32 = 3;
 const OVERHEAD: usize = DIGITAL.len() + DigitalCheckpointEnvelope::HEADER_LEN;
 
 fn save_state(out: &mut File, events: impl io::BufRead, wire: &Wire) -> Result<()> {
@@ -418,9 +418,9 @@ fn load_state(mut bytes: Vec<u8>, events: impl io::BufRead) -> Result<Wire> {
             return Err("inconsistent digital checkpoint or event journal".into());
         }
         bytes.drain(..OVERHEAD);
+    } else {
+        return Err("unsupported pre-V3 digital checkpoint".into());
     }
-    // Earlier portable images contain the raw transcript. They still go
-    // through the full frame-by-frame replay and host event hash checks.
     Ok(Wire::from_checkpoint(bytes))
 }
 
@@ -727,6 +727,7 @@ mod tests {
         // Both prefixes fit individually. The additional waveform exceeds the budget.
         events.set_len(MAX_IMAGE_BYTES - 3 * 8 - 64)?;
         let mut log = EventLog {
+            pending: None,
             out: Some(io::BufWriter::new(events)),
             hash: FNV_OFFSET,
         };

@@ -37,6 +37,18 @@ impl DigitalBackend for Dff {
     }
 }
 
+impl zams_cosim_runner_core::TypedBackend for Dff {
+    fn settle_typed(
+        &mut self,
+        _: &[zams_cosim_runner_core::LogicVector],
+        _: Option<&[zams_cosim_runner_core::LogicVector]>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn output_typed(&self, _: usize) -> Result<zams_cosim_runner_core::LogicVector> {
+        zams_cosim_runner_core::LogicVector::new(8, vec![self.q], vec![0])
+    }
+}
 fn main() -> ExitCode {
     let result = run_stdio(|design| {
         if design.top != "Dff" || !design.sources.is_empty() {

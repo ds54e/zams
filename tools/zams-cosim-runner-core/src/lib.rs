@@ -2,28 +2,32 @@
 
 //! Shared stdio harness for zero-delay digital controllers.
 //!
-//! Implement [`DigitalBackend`] and pass a fresh-instance factory to [`run`]
-//! or [`run_stdio`]. All indices refer to the complete declaration-order
-//! port list, including when inputs and outputs are interleaved.
-//!
-//! [`run`] and [`run_stdio`] keep their V1 contract. HDL runners implement
-//! [`TypedBackend`] and call [`run_dual_stdio`] for V2 with explicit V1 fallback.
+//! HDL executables implement TypedBackend for host-scheduled delivery.
 mod bridge;
 mod cli;
+#[cfg(test)]
+#[path = "tests/event_fixture.rs"]
+mod event_fixture;
+#[path = "../../../crates/zams-cli/src/cosim/layout.rs"]
+pub mod layout;
+#[path = "../../../crates/zams-cli/src/portable_sha.rs"]
+mod portable_sha;
 mod standalone;
 mod typed;
 mod wire;
-pub mod wire_v2;
+pub mod wire_v3;
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-pub use bridge::BridgeV2;
-pub use cli::{run, run_dual_stdio, run_stdio, Design, Engine, Language, Protocol, PROTOCOL};
+pub use bridge::{digest, BridgeV3};
+pub use cli::{run_stdio, Design, Engine, Language, PROTOCOL};
+#[cfg(test)]
+use event_fixture::run;
 pub use typed::TypedBackend;
-pub use wire_v2::{
-    CheckpointV2, FrameV2, LogicBit, LogicVector, NortonNet, PortValue, ProtocolCapabilities,
-    PROTOCOL_V2,
+pub use wire_v3::{
+    CheckpointV3, FrameV3, LogicBit, LogicVector, NortonNet, PortValue, ProtocolCapabilities,
+    PROTOCOL_V3,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -43,7 +47,11 @@ pub struct Port {
 
 enum Sample {
     Init,
-    Sense { tick: u64, bit: usize },
+    #[cfg(test)]
+    Sense {
+        tick: u64,
+        bit: usize,
+    },
     Drive(u64),
 }
 
@@ -74,8 +82,9 @@ impl Port {
     }
 
     fn unknown_logic(&self, sample: Sample, value: &str) -> Box<dyn std::error::Error> {
-        let (phase, tick, bit) = match sample {
+        let (phase, tick, bit): (_, _, Option<usize>) = match sample {
             Sample::Init => ("INIT", 0, None),
+            #[cfg(test)]
             Sample::Sense { tick, bit } => ("SENSE", tick, Some(bit)),
             Sample::Drive(tick) => ("DRIVE", tick, None),
         };

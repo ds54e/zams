@@ -1,0 +1,6 @@
+cell = "PAD"
+vdd = 1.0
+vdd_min = 0.9
+vdd_max = 1.1
+c_comp_pf = 1.0
+slews_ps = [40]

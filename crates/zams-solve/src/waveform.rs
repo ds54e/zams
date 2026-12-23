@@ -432,7 +432,13 @@ impl AnalyticWaveform {
                 if t < 0. {
                     return (offset + amplitude * tone.phase.sin(), 0.);
                 }
-                let (s, c) = tone.angle(t).sin_cos();
+                // cos(±pi/2) roundoff at a quadrature onset would turn
+                // a smooth extremum into a fictitious slope discontinuity.
+                let (s, mut c) = tone.angle(t).sin_cos();
+                if t == 0. && tone.phase.abs() % std::f64::consts::PI == std::f64::consts::FRAC_PI_2
+                {
+                    c = 0.;
+                }
                 let a = amplitude * (-damping * t).exp();
                 (offset + a * s, a * (TAU * tone.hz * c - damping * s))
             }

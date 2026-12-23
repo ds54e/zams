@@ -134,7 +134,7 @@ impl Circuit {
                                     diode_weight[*i] * partial.rhs;
                             }
                         }
-                        Device::Mos1(m, gate) => {
+                        Device::Mos1(m, gate, ..) => {
                             let local = m.terminals.map(|node| voltage(bias, node));
                             let (dx, dp) =
                                 m.noise_partials(&local, hz, gate.as_ref().map(|g| &g.oxide))?;

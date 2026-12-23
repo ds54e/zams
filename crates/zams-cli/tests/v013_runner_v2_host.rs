@@ -20,7 +20,7 @@ const LOGIC: &str =
 
 impl Bench {
     fn new(map: &str, script: &str) -> Self {
-        let dir = test_dir::create("runner v2");
+        let dir = test_dir::create("runner v3");
         fs::write(dir.join("deck.sp"), "boundary\nVdd vdd 0 1\nVin sample 0 0.5\nR1 pad 0 1k\nR2 load 0 1k\n.tran 1p 3p\n.end\n").unwrap();
         fs::write(dir.join("map.json"), map).unwrap();
         fs::write(dir.join("dut.sv"), "module Top; endmodule").unwrap();
@@ -31,36 +31,39 @@ from pathlib import Path
 args = sys.argv[1:]
 with open("commands", "a") as log:
     print(" ".join(args), file=log)
-v2 = "ZAMS_COSIM_RUNNER_V2"
+v3 = "ZAMS_COSIM_RUNNER_V3"
 v1 = "ZAMS_COSIM_RUNNER_V1"
 if args[0] == "--emit-ports":
     if "VERSION" in os.environ:
         print("//", os.environ["VERSION"])
     print("module Top(input sample, output pad); endmodule")
     sys.exit()
-if args == ["--protocol-v2"]:
-    if os.getenv("V1_ONLY") or os.getenv("DEFAULT_ONLY"):
-        sys.exit(1)
-    print(os.getenv("VERSION", v2))
-    sys.exit()
 if args == ["--protocol"]:
-    print(v1 if os.getenv("V1_ONLY") else v2)
+    print(os.getenv("VERSION",v3))
     sys.exit()
 assert args[:2] == ["-s", "Top"]
 def send(frame):
-    print(v2, frame.hex(), flush=True)
+    print(v3, frame.hex(), flush=True)
 def expect(frame):
     line = sys.stdin.buffer.readline()
-    assert line == (v2+" "+frame.hex()+"\n").encode(), (line,frame.hex())
+    assert line == (v3+" "+frame.hex()+"\n").encode(), (line,frame.hex())
     with open("wire", "ab") as out:
         out.write(line)
 def negotiate(flags):
     assert "--stdio" in args
-    if os.getenv("DEFAULT_ONLY"):
-        assert "--v2" not in args
-    assert "--stop" not in args and "--period" not in args
-    send(b'C\x07')
-    expect(bytes([82,flags]))
+    import hashlib
+    ports = []
+    for flag,d in [("--a2d","I"),("--d2a","O")]:
+        for i,a in enumerate(args):
+            if a==flag:
+                name,width = args[i+1].split(":")
+                field = "R:64" if width=="real" else "N:320" if width=="norton_net" else "L:"+width
+                ports.append(":".join([name,d,field,"0"*16]))
+    offer = " ".join([v3,"07",args[args.index("--quantum-fs")+1],"0"]+ports)
+    print(offer,flush=True)
+    digest = hashlib.sha256(offer.encode()).hexdigest()
+    assert input() == digest
+    print(digest,flush=True)
 def packet(tag, tick, *values):
     return tag + struct.pack(">QI",tick,len(values)) + b"".join(values)
 def bit(v):
@@ -94,11 +97,7 @@ assert not sys.stdin.buffer.read()
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command()
-            .args(["--digital-protocol", "auto"])
-            .args(args)
-            .output()
-            .unwrap()
+        self.command().args(args).output().unwrap()
     }
 
     fn read(&self, name: &str) -> String {
@@ -133,71 +132,23 @@ fn negotiates_v2_and_runs_the_same_public_ticks_on_v1_fallback() {
     let b = Bench::new(
         LOGIC,
         r#"
-if "--stdio" in args:
-    negotiate(1)
-    for t in [0,3]:
-        expect(packet(b'S', t, bit(1)))
-        send(packet(b'D', t, bit(1)))
-else:
-    assert "--event" in args and "--stop" in args
-    if os.getenv("V1_ONLY"):
-        assert "--protocol-version" not in args
-    else:
-        assert args[args.index("--protocol-version")+1] == "1"
-    for t in [0,3]:
-        print("ZAMS_COSIM", t, flush=True)
-        assert input() == "1"
-        print("ZAMS_COSIM", t, 1, flush=True)
-        assert input() == "3"
+negotiate(1)
+for t in [0,3]:
+    expect(packet(b'S', t, bit(1)))
+    send(packet(b'D', t, bit(1)))
 "#,
     );
     success(b.command().output().unwrap());
     assert!(b.read("commands").starts_with("--protocol\n-s Top --stdio"));
     let baseline = b.read("cosim.events");
-    success(
-        b.command()
-            .args(["--digital-protocol", "v1"])
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(b.read("cosim.events"), baseline);
-    for protocol in ["auto", "v2"] {
-        success(
-            b.command()
-                .args(["--digital-protocol", protocol])
-                .env("DEFAULT_ONLY", "1")
-                .output()
-                .unwrap(),
-        );
-        assert_eq!(b.read("cosim.events"), baseline);
-        assert!(b
-            .read("commands")
-            .contains("--protocol-v2\n--protocol\n-s Top --stdio"));
-    }
-    success(
-        b.command()
-            .args(["--digital-protocol", "auto"])
-            .env("V1_ONLY", "1")
-            .output()
-            .unwrap(),
-    );
-    assert_eq!(b.read("cosim.events"), baseline);
-    assert!(b
-        .read("commands")
-        .contains("--protocol-v2\n--protocol\n-s Top --event"));
     success(b.run(&[]));
     assert_eq!(b.read("cosim.events"), baseline);
-    assert!(b
-        .read("commands")
-        .contains("--protocol-v2\n-s Top --v2 --stdio"));
-    failure(
-        b.command()
-            .args(["--digital-protocol", "v2"])
-            .env("V1_ONLY", "1")
-            .output()
-            .unwrap(),
-        "protocol mismatch",
-    );
+    for stale in ["ZAMS_COSIM_RUNNER_V1", "ZAMS_COSIM_RUNNER_V2"] {
+        failure(
+            b.command().env("VERSION", stale).output().unwrap(),
+            "protocol mismatch",
+        );
+    }
 }
 
 #[test]
@@ -326,9 +277,9 @@ fn norton_pair_is_one_value_in_both_directions() {
 negotiate(4)
 assert "g_in,i_in:norton_net" in args and "g_out,i_out:norton_net" in args
 for t in range(4):
-    pair = b'N'+struct.pack(">dd",0.5,1.0)
+    pair = b'N'+struct.pack(">5d",0,0,0.5,1.0,0)
     expect(packet(b'S',t,pair))
-    send(packet(b'D',t,pair if t == 0 else b'N'+struct.pack(">dd",0.0,-0.0)))
+    send(packet(b'D',t,pair if t == 0 else b'N'+struct.pack(">5d",0,0,0.0,-0.0,0)))
 "#,
     );
     success(b.run(&["--mode", "sampled", "--runner-a2d", "g_in,i_in:norton_net"]));
@@ -352,7 +303,7 @@ negotiate(6)
 assert "bias:real" in args and "bias__g,bias__j:norton_net" in args
 for t in range(4):
     expect(packet(b'S',t,b'R'+struct.pack(">d",0.0)))
-    send(packet(b'D',t,b'N'+struct.pack(">dd",0.25,-0.0)))
+    send(packet(b'D',t,b'N'+struct.pack(">5d",0,0,0.25,-0.0,0)))
 "#,
     );
     success(b.run(&["--mode", "sampled"]));
@@ -367,11 +318,7 @@ fn port_discovery_rejects_an_unsupported_runner_banner() {
         r#"{"schema_version":2,"auto_connect":true,"vdd":"vdd"}"#,
         "",
     );
-    for version in [
-        None,
-        Some("ZAMS_COSIM_RUNNER_V1"),
-        Some("ZAMS_COSIM_RUNNER_V2"),
-    ] {
+    for version in [None, Some("ZAMS_COSIM_RUNNER_V3")] {
         let mut cmd = b.command();
         cmd.env_remove("VERSION");
         if let Some(version) = version {
@@ -382,7 +329,7 @@ fn port_discovery_rejects_an_unsupported_runner_banner() {
     failure(
         b.command()
             .arg("--ie-report")
-            .env("VERSION", "ZAMS_COSIM_RUNNER_V3")
+            .env("VERSION", "ZAMS_COSIM_RUNNER_V2")
             .output()
             .unwrap(),
         "protocol mismatch",
@@ -409,25 +356,24 @@ fn fails_closed_on_version_capability_framing_and_child_errors() {
     let b = Bench::new(LOGIC, "sys.exit(9)");
     failure(
         b.command()
-            .args(["--digital-protocol", "auto"])
-            .env("VERSION", "ZAMS_COSIM_RUNNER_V3")
+            .env("VERSION", "ZAMS_COSIM_RUNNER_V2")
             .output()
             .unwrap(),
         "protocol mismatch",
     );
     for (script, reason) in [
         ("print(v1, '4301', flush=True)", "protocol mismatch"),
-        ("send(b'C\\x00'); expect(b'R\\x01')", "four_state"),
-        ("sys.exit(9)", "EOF awaiting capabilities"),
+        ("send(b'C\\x00'); expect(b'R\\x01')", "protocol mismatch"),
+        ("sys.exit(9)", "EOF awaiting V3 layout"),
         ("negotiate(1); input(); send(packet(b'D',0,bit(1))); input(); send(packet(b'D',3,bit(1))); sys.stdin.buffer.read(); sys.exit(9)", "exit status: 9"),
-        ("send(b'C\\x10')", "unknown V2 capability"),
+        ("send(b'C\\x10')", "protocol mismatch"),
         ("negotiate(1); input(); send(packet(b'D',0,b'R'+bytes(8)))", "type mismatch"),
         ("negotiate(1); input(); send(packet(b'D',0))", "port count mismatch"),
         ("negotiate(1); input(); send(packet(b'D',0,b'L'+struct.pack('>IQQ',2,0,0)))", "width mismatch"),
         ("negotiate(1); input(); sys.exit(7)", "EOF awaiting Drive"),
         ("negotiate(1); input(); send(b'D')", "truncated"),
         (
-            "negotiate(1); input(); print(v2,'44',end=''); sys.exit()",
+            "negotiate(1); input(); print(v3,'44',end=''); sys.exit()",
             "missing LF",
         ),
         (
@@ -458,10 +404,14 @@ mod boundary;
 
 #[test]
 fn typed_round_trip_preserves_every_bit_in_both_directions() -> Result<()> {
-    use boundary::{Binding::*, RunnerV2};
+    use boundary::{Binding::*, RunnerV3};
     let ports = vec![Logic(129), Real, Norton];
-    let host = RunnerV2 {
+    let host = RunnerV3 {
         inputs: ports.clone(),
+        offer: "ZAMS_COSIM_RUNNER_V3 07 1000 0".into(),
+        adc_indices: None,
+        mapped_bits: 129,
+        capture_bits: 129,
         outputs: ports,
         logic_width: 129,
         period: None,
@@ -469,8 +419,13 @@ fn typed_round_trip_preserves_every_bit_in_both_directions() -> Result<()> {
         udn: false,
     };
     let mut request = Vec::new();
-    host.negotiate(&mut &b"ZAMS_COSIM_RUNNER_V2 430f\n"[..], &mut request)?;
-    assert_eq!(request, b"ZAMS_COSIM_RUNNER_V2 5207\n");
+    use zams_cli::pdk_install::{hex, sha256_bytes};
+    let digest = hex(&sha256_bytes(host.offer.as_bytes()));
+    host.negotiate(
+        &mut format!("{}\n{digest}\n", host.offer).as_bytes(),
+        &mut request,
+    )?;
+    assert_eq!(request, format!("{digest}\n").as_bytes());
     let logic = format!("zxz{}1x0z", "0".repeat(122));
     let mut arbitrary = 0x913d_04e2_7af1_3456u64;
     let values = [
@@ -501,15 +456,15 @@ fn typed_round_trip_preserves_every_bit_in_both_directions() -> Result<()> {
                 "4c00000081",
                 "000000000000000c80000000000000000000000000000000",
                 "0000000000000005c0000000000000000000000000000001",
-                "52{0:016x}4e3fd0000000000000{0:016x}\n"
+                "52{0:016x}4e000000000000000000000000000000003fd0000000000000{0:016x}0000000000000000\n"
             ),
             bits
         );
         assert_eq!(
             frame,
-            format!("ZAMS_COSIM_RUNNER_V2 53{payload}").as_bytes()
+            format!("ZAMS_COSIM_RUNNER_V3 53{payload}").as_bytes()
         );
-        let drive = format!("ZAMS_COSIM_RUNNER_V2 44{payload}");
+        let drive = format!("ZAMS_COSIM_RUNNER_V3 44{payload}");
         assert_eq!(
             host.drive_frame(&mut drive.as_bytes(), u64::MAX)?,
             format!("ZAMS_COSIM {} {reply}\n", u64::MAX)

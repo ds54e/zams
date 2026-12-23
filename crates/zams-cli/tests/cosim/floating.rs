@@ -93,7 +93,7 @@ fn floating_dac_and_pump_restore_mid_ramp() {
     let save = run(&b, "saved", &["--save-at", "5", "mid.ckpt"]);
     assert!(String::from_utf8_lossy(&save.stderr).contains("saved cosim checkpoint at 5 ps"));
     success(save);
-    assert!(b.bytes("mid.ckpt").starts_with(b"ZAMSCOSIMCKP1"));
+    assert!(b.bytes("mid.ckpt").starts_with(b"ZAMSCOSIMCKP3"));
     let mut peers = vec![("icarus", "iverilog".into())];
     peers.extend(super::xezim::binary().map(|p| ("xezim", p)));
     for (backend, exe) in peers {

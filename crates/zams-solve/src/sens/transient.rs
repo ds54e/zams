@@ -136,7 +136,12 @@ impl Circuit {
                     .strip_suffix(".dc")
                     .or_else(|| key.strip_suffix(".offset"))
                     .and_then(|n| self.core.named_sources.get(n));
-                if let Some(src) = unique(exact.into_iter().chain(bare), name)? {
+                if let Some(axis) = self.thermal_axis(&key) {
+                    for (_, x, _, w) in samples {
+                        derivative += contract(w, axis.rows, axis.residual(x), 0.);
+                    }
+                    axis.r
+                } else if let Some(src) = unique(exact.into_iter().chain(bare), name)? {
                     let (p, n, ref source) = self.core.sources[src.index];
                     let offset = exact.is_none() && key.ends_with(".offset");
                     let value = match source {
@@ -157,6 +162,37 @@ impl Circuit {
                         derivative += contract(w, rows, -1., 0.);
                     }
                     value
+                } else if let Some((mos, gate, axis)) = unique(
+                    self.core.sens_devices.iter().filter_map(|(name, dev)| {
+                        let Device::Mos1(mos, gate, ..) = dev else {
+                            return None;
+                        };
+                        let (base, axis) = key.rsplit_once('.')?;
+                        (name.eq_ignore_ascii_case(base) && matches!(axis, "w" | "l"))
+                            .then_some((mos, gate, axis))
+                    }),
+                    name,
+                )? {
+                    // Same local geometry and Meyer charges as the checkpointed path.
+                    let partial =
+                        crate::checkpoint_sens::MosPartial::new(mos, gate.as_deref(), axis, 1.)
+                            .ok_or_else(unknown)?;
+                    let mut stamp = crate::LocalStamp::default();
+                    for (t, x, flags, w) in samples {
+                        let mut add = |nodes: &[Node], stamp: &crate::LocalStamp| {
+                            for (i, &node) in nodes.iter().enumerate() {
+                                let (wf, wq) = weight(w, self.residual_row(node));
+                                derivative += wf * stamp.f[i] + wq * stamp.q[i];
+                            }
+                        };
+                        partial.evaluate(t, x, flags, &mut stamp);
+                        add(&mos.terminals, &stamp);
+                        if let Some(gate) = gate {
+                            gate.partial(axis, x, &mut stamp);
+                            add(&gate.nodes, &stamp);
+                        }
+                    }
+                    partial.nominal
                 } else if let Some((diode, cap, suffix)) = unique(
                     self.core.sens_devices.iter().filter_map(|(name, dev)| {
                         let Device::Diode { index, cap } = *dev else {

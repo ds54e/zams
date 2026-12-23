@@ -64,7 +64,7 @@ fn matrix(b: &Bench, target: &str, common: &[&str]) {
             &cold,
         );
         let bytes = b.bytes(&state);
-        assert!(bytes.starts_with(b"ZAMSCOSIMCKP1"));
+        assert!(bytes.starts_with(b"ZAMSCOSIMCKP3"));
         assert!(bytes.windows(10).any(|w| w == b"ZAMSBRCKP1"));
         for (backend, exe) in &backends {
             let dest = format!("{backend}-{threads}");
@@ -357,7 +357,7 @@ fn sub_ps_deadline_and_crossing_cuts_resume_with_the_same_budget() {
 // Replace one section and re-sign the envelope so restore exercises semantic
 // checks on otherwise well-framed, checksum-valid test images.
 fn section_range(image: &[u8], section: usize) -> std::ops::Range<usize> {
-    let mut offset = b"ZAMSCOSIMCKP1".len() + 64;
+    let mut offset = b"ZAMSCOSIMCKP3".len() + 64;
     for i in 0..=section {
         let size = u64::from_le_bytes(image[offset..offset + 8].try_into().unwrap()) as usize;
         let start = offset + 8;
@@ -495,7 +495,7 @@ fn active_controller_profile_and_private_cuts_match_the_legacy_peer() {
     );
     // Suppress the generated peer's capability advertisement to exercise
     // the original numeric wire protocol and checkpoint encoding.
-    b.put("legacy", "#!/bin/sh\nset -eu\nsed '/ZAMS_COSIM_RENEW_V1/d' \"$4\" > legacy.sv\niverilog -g2012 -s \"$2\" -o legacy.vvp \"$3\" legacy.sv\nexec vvp -n legacy.vvp\n");
+    b.put("legacy", "#!/bin/sh\nset -eu\nsed '/ZAMS_COSIM_RENEW_V3/d' \"$4\" > legacy.sv\niverilog -g2012 -s \"$2\" -o legacy.vvp \"$3\" legacy.sv\nexec vvp -n legacy.vvp\n");
     fs::set_permissions(b.0.join("legacy"), fs::Permissions::from_mode(0o700)).unwrap();
     for grid in ["adaptive", "uniform"] {
         let execute = |tag: &str, extra: &[&str]| {
@@ -626,7 +626,7 @@ endmodule"#,
                 "{saved:?}"
             );
             parity(&b, &tag, &success(saved), &cold);
-            assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP1"));
+            assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP3"));
             let (reader, bin) = &peers[(idx + 1) % peers.len()];
             let flags = [
                 "--threads",

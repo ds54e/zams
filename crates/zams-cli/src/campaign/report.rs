@@ -251,11 +251,7 @@ pub(super) fn render(
         csv.push_str(",ranking");
     }
     csv.push('\n');
-    let specs = specs
-        .iter()
-        .map(|s| quoted(s))
-        .collect::<Vec<_>>()
-        .join(",");
+    let specs = crate::quoted_list(specs);
     let mut json = format!(
         r#"{{"schema_version":1,"schema":"zams.campaign/1","analysis":{},"seed":{},"variation":{},"runs":{runs},"specs":[{specs}],"points":["#,
         quoted(&fp.analysis_kind),
@@ -288,4 +284,153 @@ pub(super) fn render(
     let total = overall.emit(&mut csv, None, names, None)?;
     writeln!(json, r#"],"overall":{total},"worst_point":{}}}"#, worst.1).unwrap();
     Ok((csv, json))
+}
+
+// Exactly three scales. Subtract the first row to eliminate the intercept.
+fn extrapolate(p: [f64; 3]) -> Option<[f64; 3]> {
+    if p.iter().any(|v| !v.is_finite() || *v <= 0.) {
+        return None;
+    }
+    let s = super::high::SCALES;
+    let row = |i: usize| {
+        [
+            (s[i] / s[0]).ln(),
+            s[0].powi(-2) - s[i].powi(-2),
+            (p[i] / p[0]).ln(),
+        ]
+    };
+    let [x, y, z] = row(1);
+    let [u, v, w] = row(2);
+    let b = (z * v - w * y) / (x * v - u * y);
+    let c = (x * w - u * z) / (x * v - u * y);
+    let a = p[0].ln() - b * s[0].ln() + c / s[0].powi(2);
+    Some([a, b, c])
+}
+
+pub(super) fn high_sigma(
+    reader: &LedgerReader,
+    points: &[Point],
+    fp: &CampaignFingerprint,
+    runs: u64,
+    specs: &[String],
+    limits: &[Limit],
+) -> Result<(String, String, Option<&'static str>)> {
+    use zams_solve::high_sigma::{Moments, Reason};
+    let scaled = points[0].sampling.as_ref().unwrap().scaled;
+    let method = &fp.settings["method"];
+    let mut csv = "point_index,method,status,reason,p_hat,solver_failures\n".to_string();
+    let mut rows = Vec::new();
+    let mut veto = None;
+    let mut trials = reader
+        .collect_ordered()
+        .into_iter()
+        .filter(|r| r.trial_index < runs);
+    use crate::json_number as number;
+    for (i, p) in points.iter().enumerate() {
+        let sampling = p.sampling.as_ref().unwrap();
+        let prop = &sampling.proposal;
+        if sampling.unsupported() {
+            let reason = Reason::UnsupportedDistribution.label();
+            veto.get_or_insert(reason);
+            rows.push(format!(r#"{{"point_index":{i},"corner":{},"temperature":{},"status":"inconclusive","reason":"{reason}","p_hat":null,"trials":0}}"#,quoted(&p.corner.name),p.temperature));
+            writeln!(csv, "{i},{method},inconclusive,{reason},null,0").unwrap();
+            continue;
+        }
+        let mut joint = Moments::default();
+        let mut marginal: Vec<_> = limits.iter().map(|_| Moments::default()).collect();
+        let mut bins = [[0_usize; 3]; 3];
+        for run in 0..runs {
+            let trial = trials
+                .next()
+                .filter(|r| r.point_index as usize == i && r.trial_index == run)
+                .ok_or("incomplete high-sigma ledger")?
+                .trial;
+            let known = trial.status == TrialStatus::Ok;
+            let failed = known.then(|| limits.iter().any(|l| !l.passes(&trial.metric_bits)));
+            let (_, w) = sampling.draw(run);
+            joint.record(w, failed);
+            for (m, l) in marginal.iter_mut().zip(limits) {
+                m.record(w, known.then(|| !l.passes(&trial.metric_bits)));
+            }
+            let bin = &mut bins[run as usize % 3];
+            bin[0] += 1;
+            bin[1] += usize::from(failed == Some(true));
+            bin[2] += usize::from(!known);
+        }
+        let estimate = joint.estimate(prop.veto);
+        let failures = joint.failures;
+        let (probability, reason, detail) = if scaled {
+            let rates = bins.map(|[n, k, _]| k as f64 / n as f64);
+            let fit = extrapolate(rates).filter(|_| failures == 0 && prop.veto.is_none());
+            let probability = fit.map(|[a, _, c]| (a - c).exp()).filter(|v| *v <= 1.);
+            let reason = if failures > 0 {
+                Reason::SolverFailures
+            } else {
+                prop.veto.unwrap_or(Reason::UnmodeledRegion)
+            };
+            let coeff = fit.map_or_else(|| "null".into(), |f| format!("{f:?}"));
+            (
+                probability,
+                Some(reason),
+                format!(
+                    r#""scales":{:?},"counts_total_fail_unknown":{bins:?},"fit_abc":{coeff}"#,
+                    super::high::SCALES
+                ),
+            )
+        } else {
+            let ci = estimate
+                .ci
+                .map_or_else(|| "null".into(), |v| format!("{v:?}"));
+            let mut reason = estimate.reason;
+            let per_spec = marginal
+                .iter()
+                .map(|m| {
+                    let e = m.estimate(prop.veto);
+                    reason = reason.or(e.reason);
+                    format!(
+                        r#"{{"p_hat":{},"ess":{},"p_all_fail":{}}}"#,
+                        e.p, e.ess, e.upper_bound
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let detail = format!(
+                r#""ess":{},"ci95":{ci},"beta_width":{},"p_all_pass":{},"p_all_fail":{},"centers":{:?},"per_spec":[{per_spec}]"#,
+                estimate.ess,
+                number(estimate.beta_width),
+                estimate.p,
+                estimate.upper_bound,
+                prop.centers
+            );
+            (Some(estimate.p), reason, detail)
+        };
+        let status = if reason.is_some() {
+            "inconclusive"
+        } else {
+            "verified"
+        };
+        let why = reason.map(Reason::label);
+        veto = veto.or(why);
+        let probability = number(probability);
+        writeln!(
+            csv,
+            "{i},{method},{status},{},{probability},{failures}",
+            why.unwrap_or("")
+        )
+        .unwrap();
+        rows.push(format!(r#"{{"point_index":{i},"corner":{},"temperature":{},"status":"{status}","reason":{},"p_hat":{probability},"solver_failures":{failures},{detail}}}"#,quoted(&p.corner.name),p.temperature,why.map_or_else(||"null".into(),quoted)));
+    }
+    let specs = crate::quoted_list(specs);
+    let status = if veto.is_some() {
+        "inconclusive"
+    } else {
+        "verified"
+    };
+    let json = format!(
+        r#"{{"schema":"zams.high_sigma/1","method":"{method}","extrapolated":{scaled},"status":"{status}","analysis":{},"seed":{},"runs":{runs},"specs":[{specs}],"points":[{}]}}"#,
+        quoted(&fp.analysis_kind),
+        fp.base_seed,
+        rows.join(",")
+    );
+    Ok((csv, json, veto))
 }

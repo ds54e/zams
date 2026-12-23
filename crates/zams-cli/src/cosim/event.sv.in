@@ -10,6 +10,7 @@ module zams_cosim_harness;
     // Start at X so the first OPEN wakes negedge resets and always @* even for zero inputs.
     reg [@SENSE_MSB@:0] senses, reply;
     time tick, target_tick, offset_fs;
+    reg [511:0] layout_sha;
     integer stdin_fd, changes;
     reg signed [63:0] grant;
     reg waiting, drive_woke;
@@ -71,7 +72,13 @@ module zams_cosim_harness;
         `else
         stdin_fd = 32'h80000000;
         `endif
-        $display("\nZAMS_COSIM_RENEW_V1");
+        $display("\n@OFFER@");
+        $fflush();
+        if ($fscanf(stdin_fd, "%s", layout_sha) != 1 || layout_sha !== "@DIGEST@")
+            $fatal(1, "V3 layout digest mismatch");
+        $display("\nZAMS_COSIM_RUNNER_V3 @DIGEST@");
+        $fflush();
+        $display("\nZAMS_COSIM_RENEW_V3");
         forever begin
             tick = $time / quantum_fs;
             changes = 0;

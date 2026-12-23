@@ -287,6 +287,12 @@ impl ControlBlock {
         args: &str,
         dir: &Path,
     ) -> Result<Self> {
+        // Compatibility checks use the direct deck command vocabulary,
+        // without running the program or publishing any of its files.
+        let invocation = Invocation {
+            sequential: invocation.sequential || invocation.command == Some("compat"),
+            ..invocation
+        };
         let mut block = Self {
             opening: opening.line,
             cards: Vec::new(),
@@ -614,7 +620,7 @@ fn output_directive(cmd: &str, args: &str, invocation: Invocation) -> Result<Out
             } else {
                 Ok(Output::Wrdata {
                     file,
-                    vectors: if rest.is_empty() && crate::batch_plan::sequential() {
+                    vectors: if rest.is_empty() && invocation.sequential {
                         vec![]
                     } else {
                         vectors(rest)?

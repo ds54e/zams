@@ -15,7 +15,6 @@ Digital simulation
   --digital-backend icarus|xezim|verilator|veryl|celox|cmd
                               Defaults to Xezim or Icarus for SV, Veryl for Veryl, Celox for mixed
   --digital-bin PATH          Compiler or runner (also ZAMS_DIGITAL_BIN)
-  --digital-protocol auto|v2|v1     Runner protocol (Celox and Veryl default to V2)
   --digital-engine interp|jit|auto    Veryl, Celox or cmd execution engine
   --mode event|sampled        Event-driven (default) or fixed-period exchanges
   --sync sv|vpi|auto          Default sv. VPI requires Unix and cc
@@ -71,7 +70,7 @@ Port arrays
   d2a, a2d       Bind DUT outputs to analog drives and DUT inputs to receivers.
                  Use port and either node or nodes (LSB first). Port paths are
                  relative to --top, including real and inferred bindings.
-  acmi           Infer logic, real or norton_net crossings from --sv/-f and --top.
+  acmi           Infer logic, real, Norton or EEnet crossings from --sv/-f and --top.
                  Real outputs use the IE high resistance unless r_ohm is set.
                  An empty ANSI leaf such as module rc(input vin, output vout);
                  endmodule can stand in for analog hardware. For instance u_rc,
@@ -115,9 +114,12 @@ Real and resolved nets
   io_real        Split real or packed [63:0] IEEE-754 ports. Use v_in (sense_port)
                  with v_out and r_ohm or r_out, or with g_out and j_out.
                  Also accepts the drive and observation fields above.
+  EEnet          Use ee_abs(en,V,R,C) or ee_supply(en,alpha,R,C) on io_udn or acmi.
+                 C is a fixed literal in farads, including during Hi-Z.
+                 Runner V3 verifies quantum, ports and layout SHA-256 before Sense.
   io_udn         Use port with node or nodes for norton_net [0:N-1], N <= 256.
                  Celox accepts one direct scalar driver per pad in one SV file.
-                 Celox/Veryl V2 carriers use g_port and j_port, with optional
+                 Celox/Veryl V3 carriers use g_port and j_port, with optional
                  port for sensed voltage. Use packed 64-bit ports in Veryl.
   portable_udn   Icarus lowers direct norton_thv and norton_isrc assignments and
                  .V, .G, .J reads. Xezim also lowers for VPI or when set to true.

@@ -129,14 +129,15 @@ impl CccPlan {
                 stamps += layout.entries().len();
                 solve += layout.rows().len().pow(2);
                 nodes.extend(layout.internal_rows().filter(|&r| !layout.has_flow_row(r)));
-                if let Pins::Mos([d, g, s, b]) = circuit.core.recipes[i].0.ccc_pins() {
+                if let Pins::Mos([d, g, s, b, thermal, sub]) = circuit.core.recipes[i].0.ccc_pins() {
                     for row in [d, s] {
                         if row != GROUND && !cut[row.0] {
                             owners[row.0] = Some(p.id());
                             nodes.push(row.0);
                         }
                     }
-                    controls.push((p.id(), g, b));
+                    controls.push((p.id(), g, b, sub));
+                    if thermal!=GROUND {nodes.push(thermal.0);}
                 }
             }
             nodes.sort_unstable();
@@ -195,8 +196,12 @@ impl CccPlan {
         // Recover the actual directed control pins. A different switching
         // drain in the same source CCC must not wake this consumer.
         let mut wakes = Vec::new();
-        for (consumer, gate, bulk) in controls {
-            for (node, edges) in [(gate, self.gate_edges()), (bulk, self.bulk_edges())] {
+        for (consumer, gate, bulk, sub) in controls {
+            for (node, edges) in [
+                (gate, self.gate_edges()),
+                (bulk, self.bulk_edges()),
+                (sub, self.bulk_edges()),
+            ] {
                 if let Some(&Some(driver)) = owners.get(node.0) {
                     if edges.binary_search(&(driver, consumer)).is_ok() {
                         wakes.push((node.0, index(driver.index(), consumer.index())));

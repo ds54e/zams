@@ -54,7 +54,8 @@ VCD/FST --trace-layout scoped|flat defaults to scoped (cosim.analog and cosim.di
 with contiguous digital bits packed MSB first). Flat keeps the original scalar labels.
 Meas, four, fft and soa require --run for multi-run recordings. Use --no-prune for a sequential reference scan.
 Eye defaults to a fixed clock centered on the circular mean of threshold crossings.
---phase sets the time reference (default 0). The JSON phase field echoes this reference.
+--phase sets the time reference (default 0). JSON phase echoes this reference except
+in statistical mode, where it gives the measured edge phase in [0, UI).
 PLL defaults: bandwidth 0.01/UI Hz, damping 1/sqrt(2), acquisition 128 UIs.
 Recovery and target-BER analysis require at least 64 qualifying transitions.
 Height is measured half a UI after the edge. Width and jitter are in seconds, height in volts.
@@ -242,7 +243,7 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         ]),
         "find" => allowed.push("--cross"),
         "-h" | "--help" => {
-            println!("{HELP}");
+            writeln!(std::io::stdout(), "{HELP}")?;
             return Ok(());
         }
         _ => return Err(format!("unknown wave command {command:?}").into()),
@@ -258,7 +259,7 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         }
     }
     let Some(flags) = parse_flags(named.into_iter().chain(args), &allowed)? else {
-        println!("{HELP}");
+        writeln!(std::io::stdout(), "{HELP}")?;
         return Ok(());
     };
     let get = |flag| flags.get(flag).ok_or_else(|| format!("missing {flag}"));

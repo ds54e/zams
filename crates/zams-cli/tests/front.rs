@@ -6442,13 +6442,16 @@ Xtest in out ret extracted
         1. / 100_f64.hypot(1e3 / std::f64::consts::TAU),
         1e-14,
     );
-    d.write("input.dspf", original);
+    // Reduced DSPF includes source provenance. Hold the path and element
+    // line numbers fixed while moving only the ground declaration.
     let late = original
-        .replace("*|GROUND_NET vSS\n", "")
+        .replace("*|GROUND_NET vSS", "*")
         .replace(".ends", "*|GROUND_NET Vss\n.ends");
-    d.write("late.dspf", &late);
+    d.write("input.dspf", &late);
+    let late_output = reduce_extraction(&d, "input.dspf", "late-out.dspf", "1");
+    d.write("input.dspf", original);
     assert_eq!(
-        reduce_extraction(&d, "late.dspf", "late-out.dspf", "1"),
+        late_output,
         reduce_extraction(&d, "input.dspf", "early-out.dspf", "1")
     );
     for (src, dest, threads) in [("input.dspf", "a.dspf", "1"), ("a.dspf", "b.dspf", "20")] {

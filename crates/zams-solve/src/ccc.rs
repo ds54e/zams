@@ -12,7 +12,7 @@ use zams_osdi::abi;
 pub mod activity;
 
 enum Pins {
-    Mos([Node; 4]),
+    Mos([Node; 6]),
     Unsupported(Box<[Node]>),
 }
 
@@ -24,14 +24,8 @@ fn external(pin: u32) -> Node {
     }
 }
 
-// The descriptor order maps native positions to SPICE indices. Scatter rows
-// have already lost the distinction between tied and collapsed terminals.
-fn dgsb(native: &[u32; 4], order: [usize; 4]) -> [Node; 4] {
-    let mut pins = [GROUND; 4];
-    for (i, pin) in order.into_iter().zip(native) {
-        pins[i] = external(*pin);
-    }
-    pins
+fn dgsb(native:&[u32],indices:[usize;4])->[Node;4] {
+    indices.map(|index|external(native[index]))
 }
 
 impl ArenaRecipe {
@@ -90,15 +84,21 @@ impl ArenaRecipe {
                     | "pspnqs103va"
                     | "bsimbulk"
                     | "bsimcmg_va"
+                    | "bsimimg"
+                    | "asmhemt"
+                    | "mvsg_cmc"
+                    | "hisimhv_va"
+                    | "hisimhv_n4_va"
                     | "bsimsoi_va"
             );
-        if recognized {
-            if let (Ok(native), Ok(order)) = (
-                self.terminals.as_ref().try_into(),
-                self.library.mos_terminal_order(&self.model),
-            ) {
-                return Pins::Mos(dgsb(native, order));
-            }
+        if let Some(roles) = self.library.mos_roles(&self.model).ok().filter(|roles| {
+            recognized && roles.dgsb.iter().all(|&index| index < self.terminals.len())
+        }) {
+            let [d, g, s, b] = dgsb(&self.terminals, roles.dgsb);
+            let port = |index: Option<usize>| {
+                index.and_then(|i| self.terminals.get(i)).copied().map_or(GROUND, external)
+            };
+            return Pins::Mos([d, g, s, b, port(roles.thermal), port(roles.substrate)]);
         }
         Pins::Unsupported(self.terminals.iter().copied().map(external).collect())
     }
@@ -133,7 +133,7 @@ impl Channels {
         let mut sets = Components::new(pins.len());
         let mut first = vec![None; cut.len()];
         for i in arenas {
-            if let Pins::Mos([d, _, s, _]) = pins[i] {
+            if let Pins::Mos([d, _, s, ..]) = pins[i] {
                 for node in [d, s] {
                     if node != GROUND && !cut[node.0] {
                         if let Some(previous) = first[node.0] {
@@ -190,14 +190,21 @@ impl Channels {
                 digest.word(arena.into());
                 let terminals: &[Node] = match &pins[i] {
                     Pins::Mos(nodes) => {
-                        let [d, _, s, _] = *nodes;
+                        let [d, _, s, ..] = *nodes;
                         let channel = |n: Node| n != GROUND && self.first[n.0].is_some();
                         let mask = u64::from(channel(d)) | (u64::from(channel(s)) << 1);
                         eligible |= mask != 0;
                         // Reserve zero for unsupported devices. Include which
                         // channel pins were cut even if membership is unchanged.
                         digest.word(1 + mask);
-                        nodes
+                        // Keep existing four- and five-pin fingerprints.
+                        if nodes[5] != GROUND {
+                            nodes
+                        } else if nodes[4] != GROUND {
+                            &nodes[..5]
+                        } else {
+                            &nodes[..4]
+                        }
                     }
                     Pins::Unsupported(nodes) => {
                         unsupported_devices += 1;
@@ -227,13 +234,16 @@ impl Channels {
         let mut gate_edges = Vec::new();
         let mut bulk_edges = Vec::new();
         for (i, device) in pins.iter().enumerate() {
-            if let Pins::Mos([_, gate, _, bulk]) = *device {
+            if let Pins::Mos([_, gate, _, bulk, _, sub]) = *device {
                 let consumer = partitions[owner[i]].id;
-                for (node, edges) in [(gate, &mut gate_edges), (bulk, &mut bulk_edges)] {
+                let control = |node, edges: &mut Vec<_>| {
                     if let Some(source) = driver(node).filter(|&p| p != consumer) {
                         edges.push((source, consumer));
                     }
-                }
+                };
+                control(gate, &mut gate_edges);
+                control(bulk, &mut bulk_edges);
+                control(sub, &mut bulk_edges);
             }
         }
         for edges in [&mut gate_edges, &mut bulk_edges] {

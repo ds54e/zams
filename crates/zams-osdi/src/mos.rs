@@ -57,29 +57,118 @@ fn lookup_input<'a>(
     })
 }
 
+/// Kit model names, including lexical subcircuit prefixes.
+pub fn asap7_model(name: &str) -> bool {
+    let base = name.rsplit('.').next().unwrap_or(name);
+    base.starts_with("asap7")
+        || matches!(
+            base,
+            "nmos_rvt"
+                | "pmos_rvt"
+                | "nmos_lvt"
+                | "pmos_lvt"
+                | "nmos_slvt"
+                | "pmos_slvt"
+                | "nmos_sram"
+                | "pmos_sram"
+        )
+}
+
+pub const ASAP7_FIN_WIDTH: f64 = 27e-9;
+
+/// Validate CDL geometry before removing redundant width. NF remains a
+/// distinct input to the descriptor. Generic CMG permits real fin counts.
+pub fn fin_geometry(
+    params: &mut Vec<(String, f64)>,
+    asap7: bool,
+    default: Option<f64>,
+) -> Result<()> {
+    let get = |key: &str| {
+        params
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| *v)
+    };
+    let width = get("w");
+    let Some(fins) = get("nfin").or(default) else {
+        return if asap7 || width.is_some() {
+            Err(invalid("missing nfin for ASAP7 geometry"))
+        } else {
+            Ok(())
+        };
+    };
+    if !fins.is_finite() || fins <= 0. || ((asap7 || width.is_some()) && fins.fract() != 0.) {
+        return Err(invalid("expected finite positive nfin (integer for ASAP7)"));
+    }
+    if let Some(w) = width {
+        let expected = fins * ASAP7_FIN_WIDTH;
+        if !w.is_finite() || (w - expected).abs() > 4. * f64::EPSILON * expected {
+            return Err(invalid("ASAP7 w must equal nfin * 27n"));
+        }
+        params.retain(|(k, _)| !k.eq_ignore_ascii_case("w"));
+    }
+    Ok(())
+}
+
+/// Native positions before terminal collapse or external ties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MosRoles {
+    pub dgsb: [usize; 4],
+    pub thermal: Option<usize>,
+    pub substrate: Option<usize>,
+}
+
+fn roles(names: &[String]) -> Result<MosRoles> {
+    let mut positions = [None; 6];
+    for (index, name) in names.iter().enumerate() {
+        let role = match name.to_ascii_lowercase().as_str() {
+            "d" | "drain" => 0,
+            "g" | "gate" | "fg" => 1,
+            "s" | "source" => 2,
+            "b" | "bulk" | "body" | "substrate" | "e" | "bg" => 3,
+            "t" | "dt" | "temp" => 4,
+            "sub" => 5,
+            _ => return Err(invalid(format!("unknown MOS terminal {name}"))),
+        };
+        if positions[role].replace(index).is_some() {
+            return Err(invalid(format!("duplicate MOS terminal {name}")));
+        }
+    }
+    let [Some(d), Some(g), Some(s), Some(b), thermal, substrate] = positions else {
+        return Err(invalid(
+            "expected MOS terminals D, G, S, B and optional sub and T",
+        ));
+    };
+    Ok(MosRoles {
+        dgsb: [d, g, s, b],
+        thermal,
+        substrate,
+    })
+}
+
 fn terminal_order(names: &[String]) -> Result<[usize; 4]> {
-    let mut order = [0; 4];
-    let mut seen = [false; 4];
+    let roles = roles(names)?;
     if names.len() != 4 {
         return Err(invalid("expected four MOS terminals D, G, S, B"));
     }
-    for (index, name) in names.iter().enumerate() {
-        let pin = match name.to_ascii_lowercase().as_str() {
-            "d" | "drain" => 0,
-            "g" | "gate" => 1,
-            "s" | "source" => 2,
-            "b" | "bulk" | "body" | "substrate" => 3,
-            _ => return Err(invalid(format!("unknown MOS terminal {name}"))),
-        };
-        if std::mem::replace(&mut seen[pin], true) {
-            return Err(invalid(format!("duplicate MOS terminal {name}")));
-        }
+    let mut order = [0; 4];
+    for (pin, index) in roles.dgsb.into_iter().enumerate() {
         order[index] = pin;
     }
     Ok(order)
 }
 
 impl OsdiLibrary {
+    pub fn mos_roles(&self, descriptor: &str) -> Result<MosRoles> {
+        let model = self
+            .models
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(descriptor))
+            .ok_or_else(|| OsdiError::UnknownModel(descriptor.into()))?;
+        roles(&model.nodes[..model.terminals])
+    }
+
     /// Native input ID, shared by every alias in this descriptor.
     pub fn parameter_id(&self, descriptor: &str, name: &str) -> Option<u32> {
         self.models
@@ -149,6 +238,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mos_thermal_roles() {
+        let pins = roles(&["dt", "fg", "s", "bg", "d"].map(String::from)).unwrap();
+        assert_eq!(pins.dgsb, [4, 1, 2, 3]);
+        assert_eq!(pins.thermal, Some(0));
+        assert!(roles(&["d", "g", "s", "e", "bg"].map(String::from)).is_err());
     }
 
     #[test]

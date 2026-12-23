@@ -88,7 +88,7 @@ pub(crate) fn repair_pointer(next: &Path, current: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn write_atomic_synced(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic_synced(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);

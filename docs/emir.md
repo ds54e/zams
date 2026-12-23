@@ -1,0 +1,71 @@
+# EM and IR drop
+
+A 1 mA load on a 10 Ω wire should produce 10 mV of drop. With a 2 Ω return, expect another 2 mV of ground bounce. Use the following three files in one directory.
+
+Set up `supply.sp`.
+
+```spice
+Supply and return
+Vpad vdd 0 1
+Iload load vss 1m
+Rreturn vss 0 2
+.tran 1n 10n
+.end
+```
+
+Set up `supply.spef`.
+
+```text
+*SPEF
+*R_UNIT 1 OHM
+*C_UNIT 1 FF
+*D_NET vdd 0
+*RES
+1 vdd load 10 W=2u L=40u layer=M1
+*END
+```
+
+A DSPF card such as `R1 vdd load 10 W=2u L=40u layer=M1` works too. Dimensions use SPICE scaling in metres. Length is optional. Give each layer a section in `metal.toml`. The supported TOML subset accepts one quoted positive current per unit width for each axis, in `A/m`, `A/um` or `mA/um`.
+
+```toml
+[M1]
+avg = "1 mA/um"
+rms = "2 mA/um"
+peak = "5 mA/um"
+```
+
+Run an unreduced extraction with a source pad and a return probe.
+
+```sh
+zams emir --netlist supply.sp --parasitics supply.spef --pad vdd --ground vss \
+  --limits metal.toml --rth-wire 120 --tile-k 4 --reduction none --json
+```
+
+Expect `PASS`. The 2 µm width permits a 2 mA average. The wire dissipates 10 µW, so 120 K/W adds 0.0012 K to the 4 K tile rise.
+
+Every wire option requires an extraction file, even alongside `--thermal-audit`. Omitting it gives `UNKNOWN` and a nonzero exit. The command accepts `--spef FILE` and `--dspf FILE` as aliases for `--parasitics FILE`.
+
+## Reading the report
+
+The `zams.emir/1` envelope reports each original resistor by file, line, net and segment ID. Over the full transient, `i_avg_a` is signed from the first node to the second. Limits apply to its magnitude, `i_rms_a` and absolute `i_peak_a`. The solver integrates current and squared current on each accepted quadratic and tests interior extrema. `v_drop_v` is the maximum absolute difference from the pad to either endpoint. Ground bounce is the maximum absolute voltage of the selected return relative to node 0. With a wire thermal resistance in K/W, `delta_t_k` is the tile rise plus RMS current squared times wire resistance times thermal resistance. The optional `--tc1` in 1/K scales resistance for this estimate by `1 + tc1 * tile_rise`.
+
+For every nonlinear transient, the report sets `time_resolved` to `false`. Even with only DC sources, a capacitor charging from its initial voltage can drive a narrow current spike between samples. A measured excess still gives `FAIL`. Otherwise the wire verdict is `UNKNOWN`.
+
+## DC thermal audit
+
+```sh
+zams emir --netlist hbt.sp --osdi model.osdi --thermal-audit
+```
+
+Use a trusted library. The audit polishes the DC solution with a 1e-12 W thermal floor. It compares terminal electrical power with generated heat at the same junction temperature. The absolute mismatch must be at most `max(1e-9 * abs(P_elec), 1e-11 W)`. The audit can run alone or alongside wire checks.
+
+If a device draws nonzero electrical power and generates exactly zero heat, the audit reports `disabled` with `delta_t_k: null`. A zero-power operating point alone does not establish that heating is disabled.
+
+In Rust, connect OSDI temperature ports to `CircuitBuilder::thermal_node` and connect tiles using `rth` in K/W and `cth` in J/K. Ground represents ambient. Positive current from ground into a tile injects heat in watts. For DC and checkpointed transient sensitivities, use `rth[i]` with the returned resistance index or `p_inj[j]` with the thermal node's numeric index. The latter differentiates added power at fixed ambient temperature. Native positive thermal resistances appear as `instance.rth` in the DC table.
+
+## EM and thermal signoff
+
+- `zams emir` exits zero only for `PASS`. A measured excess gives `FAIL` even with other unknowns. Missing limits, layer or width, ideal shorts, unavailable RMS or peak currents, and unresolved time dependence prevent a pass. A DC-only deck can establish an average-current violation. Invalid limits files produce `UNKNOWN` with a reason. Duplicate or unrecognized keys, missing units and nonpositive or nonfinite values are invalid.
+- Use original SPEF or DSPF records. Only `--reduction none` is supported. Voltage drop and ground bounce are measurements. The limits file grades wire currents. A missing wire thermal resistance leaves the wire temperature estimate null. Wire heating is one-way. Nonzero wire `tc1` disables the coupled adjoint.
+- The builder accepts up to 512 die tiles to leave room for electrical hubs in the automatic LU border. At 100,000 or more unknowns, check `gamma_dim` for the actual border size. A zero value indicates no partition border. Dense connectivity or excessive hubs can still prevent partitioning.
+- The power audit applies only at DC. A `modeled` instance can fail energy balance even when its collector current agrees with an independent reference. HICUM `flsh=1` provides partial dissipation and reports `partial`. Disabled heating and idle ports report `disabled`. A device without a thermal node reports `not modeled`. The latter two have null temperature rise. Only a balanced, fully modeled device can pass the audit.

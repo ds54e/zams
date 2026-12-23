@@ -118,8 +118,11 @@ fn vpi_quiet_renewals_and_nba_preemption() -> Result<()> {
                 return Err("SV output line exceeds 1 MiB".into());
             };
             let line = crate::digital::line_body(raw);
+            if answer_layout(line, reply)? {
+                return Ok(());
+            }
             if !banner {
-                assert_eq!(line, "ZAMS_COSIM_RENEW_V1");
+                assert_eq!(line, "ZAMS_COSIM_RENEW_V3");
                 banner = true;
             } else {
                 let (frame, answer) = script.next().ok_or("extra frame")?;
@@ -369,6 +372,7 @@ fn split_real_edits_keep_the_eight_round_limit_at_one_physical_time() -> Result<
             &Flags::new(),
         )?;
         let mut log = EventLog {
+            pending: None,
             out: None,
             hash: zams_solve::FNV_OFFSET,
         };
@@ -407,11 +411,27 @@ fn split_real_edits_keep_the_eight_round_limit_at_one_physical_time() -> Result<
             // Resampling an identical electrical target spends no extra round.
             c.drive(tick, drive, &mut log)?;
         }
+        let before = (
+            c.generation,
+            log.hash,
+            c.rnm.values().collect::<Result<Vec<_>>>()?,
+        );
         let err = c
             .drive(tick, frame(false), &mut log)
             .err()
             .expect("ninth changed stamp");
         assert!(err.to_string().contains("RNM-LOOP"), "{err}");
+        assert_eq!(
+            before,
+            (
+                c.generation,
+                log.hash,
+                c.rnm.values().collect::<Result<Vec<_>>>()?
+            )
+        );
+        // The last accepted target can be repeated without spending a round.
+        c.drive(tick, frame(true), &mut log)?;
+        assert_eq!(before.1, log.hash);
     }
     Ok(())
 }
@@ -469,6 +489,7 @@ fn socket_trials(script: &str, map: &str, mode: &str) -> Result<impl Fn() -> Res
     let map = Map::parse(map)?;
     let session = Session::new(&flags, map, 128. * PS, Clock::from_flags(&flags)?)?;
     let peer = dir.0.join("peer");
+    let offer = session.map.peer_offer(session.quantum);
     executable::write(
         &peer,
         &format!(
@@ -485,8 +506,24 @@ reader = os.fdopen(fd, "rb", closefd=False)
 def check(ok):
     if not ok:
         raise AssertionError("unexpected VPI exchange")
+banner = b"ZAMS_COSIM_RUNNER_V3\n"
+sent=0
 def send(data):
-    check(os.write(fd, data) == len(data))
+    global sent
+    if sent<len(banner):
+        chunk=data[:len(banner)-sent]
+        check(os.write(fd,chunk)==len(chunk))
+        data=data[len(chunk):]
+        sent+=len(chunk)
+        if sent==len(banner):
+            import hashlib
+            offer=b"{offer}"
+            os.write(fd,offer+b"\n")
+            digest=reader.readline()
+            check(digest.strip()==hashlib.sha256(offer).hexdigest().encode())
+            os.write(fd,b"ZAMS_COSIM_RUNNER_V3 "+digest)
+    if data:
+        check(os.write(fd, data) == len(data))
 def request(body):
     send(b"ZAMS_COSIM " + body.encode() + b"\n")
     return int(reader.readline())
@@ -518,9 +555,9 @@ fn vpi_v1_slow_banner_leaves_a_full_first_frame_budget() -> Result<()> {
 import time
 send(b"ZAMS_")
 time.sleep(2.6)
-send(b"COSIM_VPI_")
+send(b"COSIM_RUNNER_")
 time.sleep(2.6)
-send(b"V1\nZAMS_COSIM 0\n")
+send(b"V3\nZAMS_COSIM 0\n")
 check(reader.readline() == b"0\n")
 check(request("0 1") == 0)
 check(request("128") == 0)
@@ -536,7 +573,7 @@ check(request("128 0") == 0)
 fn vpi_v1_stalled_banner_is_a_peer_start_error() {
     let err = vpi_peer(
         r#"
-send(b"ZAMS_COSIM_VPI_")
+send(b"ZAMS_COSIM_RUNNER_")
 reader.read()
 "#,
     )
@@ -553,7 +590,7 @@ fn vpi_v1_trickling_open_times_out_before_newline() {
     let err = vpi_peer(
         r#"
 import time
-send(b"ZAMS_COSIM_VPI_V1\n")
+send(b"ZAMS_COSIM_RUNNER_V3\n")
 for part in [b"ZAMS_", b"COSIM ", b"0"]:
     send(part)
     time.sleep(2)
@@ -574,8 +611,8 @@ reader.read()
 }
 
 const PRIVATE_GRANT: &str = r#"
-send(b"ZAMS_COSIM_VPI_")
-send(b"V1\nZAMS_COSIM_RENEW_V1\nZAMS_COSIM 0\n")
+send(b"ZAMS_COSIM_RUNNER_")
+send(b"V3\nZAMS_COSIM_RENEW_V3\nZAMS_COSIM 0\n")
 check(reader.readline() == b"0\n")
 # Preempt the initial lookahead to trigger shorter private grants.
 check(request("0 0") > 2)
@@ -619,7 +656,7 @@ fn vpi_v1_rejects_bad_framing_and_out_of_phase_renewals() {
     // Wait for the OPEN reply so EOF cannot race the banner handshake.
     let err = vpi_peer(
         r#"
-send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\n")
+send(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM_RENEW_V3\n")
 check(request("0") == 0)
 send(b"ZAMS_COSIM 0 1")
 "#,
@@ -628,21 +665,24 @@ send(b"ZAMS_COSIM 0 1")
     assert!(err.to_string().contains("missing LF"), "{err}");
 
     for (bytes, why) in [
-        (r"ZAMS_COSIM_VPI_V2\n", "invalid ZAMS_COSIM_VPI_V1 banner"),
         (
-            r"ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0 RENEW\r\n",
+            r"ZAMS_COSIM_RUNNER_V2\n",
+            "invalid ZAMS_COSIM_RUNNER_V3 banner",
+        ),
+        (
+            r"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM 0 RENEW\r\n",
             "invalid VPI frame",
         ),
         (
-            r"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\nZAMS_COSIM_RENEW_V1\n",
+            r"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM_RENEW_V3\nZAMS_COSIM_RENEW_V3\n",
             "unexpected cosim renewal advertisement",
         ),
         (
-            r"ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0 RENEW\n",
+            r"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM 0 RENEW\n",
             "unexpected private renewal",
         ),
         (
-            r"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\nZAMS_COSIM 0\nZAMS_COSIM 0 RENEW\n",
+            r"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM_RENEW_V3\nZAMS_COSIM 0\nZAMS_COSIM 0 RENEW\n",
             "unexpected private renewal",
         ),
     ] {
@@ -667,7 +707,7 @@ def voltage():
     line = reader.readline()
     check(len(line) == 19 and line.startswith(b"0 ") and line.endswith(b"\n"))
     return struct.unpack(">d", bytes.fromhex(line[2:-1].decode()))[0]
-send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0\n")
+send(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM 0\n")
 check(voltage() == 0.)
 drive = b"ZAMS_COSIM 0 0 {:016x} {:016x}\n"
 for byte in drive:
@@ -706,7 +746,7 @@ fn vpi_v1_sampled_socket_rejects_malformed_pad_frames() {
     ] {
         let script = format!(
             r#"
-send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0\n")
+send(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM 0\n")
 check(reader.readline().startswith(b"0 "))
 send(b"ZAMS_COSIM 0 {payload}\n")
 reader.read()
@@ -730,7 +770,7 @@ def transmit(data):
     else:
         send(data)
 
-transmit(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0\n")
+transmit(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM 0\n")
 for tick in range(0, 129, 32):
     # The loaded pad reflects the preceding DRIVE. Invert its sense each slot.
     sense = reader.readline()
@@ -757,15 +797,15 @@ for tick in range(0, 129, 32):
 fn vpi_v1_eof_before_final_ack_aborts_even_if_peer_stays_alive() {
     for (prefix, why) in [
         (
-            r#"send(b"ZAMS_COSIM_VPI_")"#,
-            "missing ZAMS_COSIM_VPI_V1 banner",
+            r#"send(b"ZAMS_COSIM_RUNNER_")"#,
+            "missing ZAMS_COSIM_RUNNER_V3 banner",
         ),
         (
-            r#"send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\n")"#,
+            r#"send(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM_RENEW_V3\n")"#,
             "EOF awaiting OPEN",
         ),
         (
-            r#"send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\n")
+            r#"send(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM_RENEW_V3\n")
 check(request("0") == 0)"#,
             "EOF awaiting DRIVE",
         ),
@@ -790,7 +830,7 @@ fn vpi_v1_rejects_out_of_order_and_trailing_frames() {
         let script = format!(
             r#"
 frames = b"".join(b"ZAMS_COSIM " + frame + b"\n" for frame in b"{frames}".split(b"|"))
-send(b"ZAMS_COSIM_VPI_V1\n" + frames + b"{tail}")
+send(b"ZAMS_COSIM_RUNNER_V3\n" + frames + b"{tail}")
 # Close after the final four replies even if a trailing partial
 # frame would otherwise leave both peers waiting for another byte.
 reader.read(8)
@@ -810,7 +850,7 @@ fn vpi_v1_event_preemption_is_independent_of_packet_boundaries() -> Result<()> {
 def transmit(data):
     for start in range(0, len(data), {chunk}):
         send(data[start:start+{chunk}])
-transmit(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\n")
+transmit(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM_RENEW_V3\n")
 tick = 0
 previous = 0
 while True:
@@ -872,6 +912,9 @@ fn vpi_v1_shim_rejects_short_or_whitespace_padded_real_replies() -> Result<()> {
                 let PeerOutput::Line(raw) = output else {
                     return Err("unexpected text".into());
                 };
+                if answer_layout(raw.trim_end(), reply)? {
+                    return Ok(());
+                }
                 frames.push(raw.to_owned());
                 if frames.len() > 1 {
                     return Err("shim accepted malformed reply".into());
@@ -898,6 +941,9 @@ fn vpi_v1_shim_rejects_short_or_whitespace_padded_real_replies() -> Result<()> {
     ]
     .into_iter();
     runner.exchange_lines(|line, reply| {
+        if answer_layout(line, reply)? {
+            return Ok(());
+        }
         let (frame, answer) = expected.next().ok_or("extra frame")?;
         assert_eq!(line, frame);
         session.send_replay_reply(reply.as_mut().unwrap(), answer, 0, answer == "0")?;
@@ -950,7 +996,7 @@ fn vpi_merges_simultaneous_publications_by_slot_then_sequence() {
 #[test]
 fn frame_limit_includes_lf_and_distinguishes_partial_eof() -> Result<()> {
     // One drive bit makes UNSETTLED the longest legal payload.
-    let prefix = r#"send(b"ZAMS_COSIM_VPI_V1\n")
+    let prefix = r#"send(b"ZAMS_COSIM_RUNNER_V3\n")
 check(request("0") == 0)
 "#;
     for (suffix, why) in [
@@ -980,7 +1026,7 @@ import time
 with open(__file__ + ".runs", "ab") as runs:
     run = runs.tell()
     runs.write(b"x")
-send(b"ZAMS_COSIM_VPI_V1\n")
+send(b"ZAMS_COSIM_RUNNER_V3\n")
 check(request("0") == 0)
 if run == 1:
     # Each fragment arrives inside the idle timeout. The full DRIVE
@@ -1050,4 +1096,12 @@ fn vpi_v1_replay_rejects_bad_grants_before_writing_any_bytes() -> Result<()> {
     session.send_replay_reply(&mut pipe, "128", 12, true)?;
     assert_eq!(pipe, b"-12\n128\n");
     Ok(())
+}
+
+fn answer_layout(line: &str, reply: &mut Option<Box<dyn std::io::Write>>) -> Result<bool> {
+    if line.starts_with("ZAMS_COSIM_RUNNER_V3 07 ") {
+        writeln!(reply.as_mut().unwrap(), "{}", layout_digest(line))?;
+        return Ok(true);
+    }
+    Ok(line.starts_with("ZAMS_COSIM_RUNNER_V3 "))
 }

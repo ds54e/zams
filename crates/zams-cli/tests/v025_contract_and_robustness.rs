@@ -19,7 +19,7 @@ impl Drop for Scratch {
     }
 }
 
-// These readers share private types with the binary. Run only its four
+// These readers share private types with the binary. Run only its six
 // parser properties, without pulling simulator-dependent tests into this gate.
 #[test]
 fn circuit_parsers() {
@@ -38,7 +38,7 @@ fn circuit_parsers() {
         .unwrap();
     let log = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success() && log.contains("4 passed"),
+        output.status.success() && log.contains("6 passed"),
         "{log}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );

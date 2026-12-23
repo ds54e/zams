@@ -11,6 +11,7 @@ use crate::{
     measure::Measure,
     Result,
 };
+use std::io::Write as _;
 use std::{
     borrow::Cow,
     cell::{OnceCell, RefCell},
@@ -29,7 +30,7 @@ pub(crate) mod analysis_cards;
 pub(crate) mod bins;
 pub(crate) use bins::base as mos_family;
 mod draws;
-pub(crate) use draws::{DrawKey, DrawLedger};
+pub(crate) use draws::{DrawKey, DrawLedger, DrawSites};
 mod capacitor;
 mod diode;
 mod initial;
@@ -1885,7 +1886,7 @@ fn warn_option_once(cards: &Cards, warning: String) {
         .unwrap()
         .insert(warning.clone())
     {
-        eprintln!("warning: {warning}");
+        let _ = writeln!(std::io::stderr(), "warning: {warning}");
     }
 }
 
@@ -1997,6 +1998,21 @@ impl<'a> ElementNames<'a> {
         entry.or_insert(origin);
         Ok(())
     }
+}
+
+pub(super) fn validate_bjt_noise(deck: &zams_solve::SpiceDeck) -> Result<()> {
+    for e in deck.elements().iter().filter(|e| e.kind == 'q') {
+        if let Some(model) = e.args.first().and_then(|name| deck.models.get(name)) {
+            if model.numeric.iter().any(|(k, x)| k == "kf" && *x != 0.) {
+                return Err(located_at(
+                    e.location.as_ref(),
+                    format!("{}: unsupported BJT flicker noise (kf, af)", e.name),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
 }
 
 // The native parser accepts both spellings. Treat bare noise as the same
@@ -2140,7 +2156,11 @@ fn compatibility_cards(lines: &mut Vec<SpiceLine>, cards: &Cards) -> Result<Opti
             }
             ".dc" | "dc" => dc = line.source.clone(),
             ".width" | ".plot" => {
-                eprintln!("warning: {}", located(line, format!("ignoring {cmd}")));
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "warning: {}",
+                    located(line, format!("ignoring {cmd}"))
+                );
                 line.text.clear();
             }
             ".csparam" => return Err(located(line, "unsupported .csparam directive").into()),
@@ -2474,7 +2494,7 @@ impl<'a> Template<'a> {
                     four.push(l);
                     specialize |= depth != 0;
                 }
-                ".soa" => {
+                ".soa" | ".assert" => {
                     soa.push(l);
                     specialize |= depth != 0;
                 }
@@ -2530,7 +2550,7 @@ impl<'a> Template<'a> {
                 .iter()
                 .filter(|l| {
                     let cmd = split(&l.text).0;
-                    ![".meas", ".measure", ".four", ".soa"]
+                    ![".meas", ".measure", ".four", ".soa", ".assert"]
                         .iter()
                         .any(|c| cmd.eq_ignore_ascii_case(c))
                 })
@@ -3469,7 +3489,8 @@ impl<'a> Template<'a> {
                         .map_err(|e| located(line, e))?;
                 }
                 for line in soa {
-                    data.soa(split(&line.text).1, &scope)
+                    let (directive, args) = split(&line.text);
+                    data.soa(args, &scope, directive.eq_ignore_ascii_case(".assert"))
                         .map_err(|e| located(line, e))?;
                 }
                 (deck, prepared.check_waveforms)
@@ -3572,7 +3593,8 @@ impl<'a> Template<'a> {
                         &mut data.startup,
                     )?;
                     if options.profile_lumping {
-                        eprintln!(
+                        let _ = writeln!(
+                            std::io::stderr(),
                             "profile lumped_caps={}->{}",
                             stats.coupling_caps,
                             stats.coupling_caps - stats.lumped_caps
@@ -3630,17 +3652,7 @@ impl<'a> Template<'a> {
                         .is_some_and(|r| r.flicker != Some(false))
                 }))
         {
-            for e in deck.elements().iter().filter(|e| e.kind == 'q') {
-                if let Some(model) = e.args.first().and_then(|name| deck.models.get(name)) {
-                    if model.numeric.iter().any(|(k, x)| k == "kf" && *x != 0.) {
-                        return Err(located_at(
-                            e.location.as_ref(),
-                            format!("{}: unsupported BJT flicker noise (kf, af)", e.name),
-                        )
-                        .into());
-                    }
-                }
-            }
+            validate_bjt_noise(&deck)?;
         }
         if check_waveforms {
             sources::check_waveforms(&deck)?;
@@ -5118,8 +5130,8 @@ impl<'a> Block<'a> {
                     .to_ascii_lowercase()
             )),
             ".op" | ".dc" | ".tf" | ".ac" | ".noise" | ".stb" | ".tran" | ".temp" | ".sens"
-            | ".four" | ".soa" | ".sp" | ".pz" | ".xf" | ".hb" | ".hbnoise" | ".pnoise"
-            | ".trannoise" => Some(cmd),
+            | ".four" | ".soa" | ".assert" | ".sp" | ".pz" | ".xf" | ".hb" | ".hbnoise"
+            | ".pnoise" | ".trannoise" => Some(cmd),
             _ if !cmd.starts_with('.') && cmd != "pre_osdi" => Some(cmd),
             _ => None,
         }
@@ -5315,7 +5327,8 @@ impl<'a> Block<'a> {
                 }
                 if let Some(first) = b.children.get(&key) {
                     Self::skip_definition(lines, name)?;
-                    eprintln!(
+                    let _ = writeln!(
+                        std::io::stderr(),
                         "warning: {}",
                         subcircuits::duplicate(l, &key, first.opening)
                     );
@@ -6829,10 +6842,11 @@ impl FoundryModel {
             ("nmos" | "pmos", 54. | 14.) => "bsim4_ecl",
             ("nmos" | "pmos", 103.6) => "PSP103VA",
             ("nmos" | "pmos", 72.) => "bsimcmg_va",
+            ("nmos" | "pmos", 73.) => "hisimhv_va",
             ("nmos" | "pmos", 77.) => "bsimbulk",
             ("nmos" | "pmos", 70.) => "bsimsoi_va",
             ("nmos" | "pmos", level) if !matches!(level, 1. | 8. | 49. | 53.) => {
-                return Err(format!("unsupported MOS level={level} on {} (unknown OSDI model {kind}), supported levels: 1, 8, 14, 49, 53, 54, 70, 72, 77, 103.6",split(args).0).into());
+                return Err(format!("unsupported MOS level={level} on {} (unknown OSDI model {kind}), supported levels: 1, 8, 14, 49, 53, 54, 70, 72, 73, 77, 103.6",split(args).0).into());
             }
             ("npn" | "pnp", 8.) => "hicumL2va",
             ("npn" | "pnp", 9.) => "vbic13_4t",
@@ -7268,6 +7282,7 @@ struct RoutedCard {
 
 #[derive(Default)]
 pub(super) struct ModelRouter {
+    pub selected_cells: Vec<BinCell>,
     #[cfg(test)]
     wrapper_hits: usize,
     #[cfg(test)]
@@ -7275,6 +7290,15 @@ pub(super) struct ModelRouter {
     cards: BTreeMap<String, RoutedCard>,
     folded_thermal: BTreeSet<String>,
     compiled: BTreeMap<String, Arc<zams_solve::ModelCard>>,
+}
+
+/// Selected before model hoisting. Width is the effective bin lookup width.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BinCell {
+    pub model: String,
+    pub bounds: [f64; 4],
+    pub length: f64,
+    pub width: f64,
 }
 
 pub(crate) const BIN_BOUNDS: [&str; 4] = ["lmin", "lmax", "wmin", "wmax"];
@@ -7319,17 +7343,25 @@ impl ModelRouter {
     // Load exactly the receipts verified by the standalone inspector.
     pub(super) fn libraries(
         paths: &[PathBuf],
-        cache: &crate::deck::ModelCache,
-        on_load: impl Fn(&Path, &zams_osdi::OsdiLibrary),
+        json: bool,
     ) -> Result<Vec<Arc<zams_osdi::OsdiLibrary>>> {
         let requests = crate::compile::take_inspection_requests(paths)?;
-        Self::load_libraries(&requests, cache, on_load)
+        Self::load_libraries_with_diagnostics(&requests, &Default::default(), |_, _| {}, json)
     }
 
     pub(super) fn load_libraries(
         requests: &[LibraryRequest],
         cache: &crate::deck::ModelCache,
         on_load: impl Fn(&Path, &zams_osdi::OsdiLibrary),
+    ) -> Result<Vec<Arc<zams_osdi::OsdiLibrary>>> {
+        Self::load_libraries_with_diagnostics(requests, cache, on_load, true)
+    }
+
+    pub(super) fn load_libraries_with_diagnostics(
+        requests: &[LibraryRequest],
+        cache: &crate::deck::ModelCache,
+        on_load: impl Fn(&Path, &zams_osdi::OsdiLibrary),
+        structured: bool,
     ) -> Result<Vec<Arc<zams_osdi::OsdiLibrary>>> {
         use zams_osdi::OsdiLibrary;
         if requests.is_empty() {
@@ -7343,11 +7375,32 @@ impl ModelRouter {
                 request.check(library)?;
                 library.clone()
             } else {
-                // SAFETY: deck and PDK paths designate trusted native models.
-                let library = unsafe {
-                    OsdiLibrary::load_with_optional_sha256(path, request.expected.as_deref())
+                // Probe constructors and descriptor parsing in isolation. Recheck
+                // the same content digest on the subsequent trusted load.
+                let digest = match &request.expected {
+                    Some(hash) => hash.clone(),
+                    None => OsdiLibrary::file_sha256(path)?,
+                };
+                if !cfg!(test)
+                    && !std::env::args_os()
+                        .nth(1)
+                        .is_some_and(|s| s == "__osdi-probe" || s == "__pdk-probe")
+                {
+                    zams_cli::pdk_install::probe_library_with_diagnostics(
+                        path, &digest, structured,
+                    )?;
                 }
-                .map_err(|e| crate::native::load_error(path, e))?;
+                // SAFETY: deck and PDK paths designate trusted native models.
+                let library =
+                    unsafe { OsdiLibrary::load_with_optional_sha256(path, Some(&digest)) }
+                        .map_err(|e| {
+                            let load = crate::native::load_error(path, e);
+                            if structured {
+                                Box::new(load) as Box<dyn std::error::Error>
+                            } else {
+                                load.message.into()
+                            }
+                        })?;
                 on_load(path, &library);
                 loaded.register_library(path, &library);
                 library
@@ -7370,7 +7423,18 @@ impl ModelRouter {
     ) -> Result<()> {
         use zams_osdi::{OsdiError, ParamScope};
         let mut missing = BTreeMap::new();
-        for (name, routed) in self.cards {
+        let mut cards = self.cards;
+        // Spectre can enter through the native template without SPICE expansion.
+        for (name, model) in &deck.models {
+            if model.model_type == "bsimcmg_va" {
+                cards.entry(name.clone()).or_insert_with(|| RoutedCard {
+                    source: deck.model_origins.get(name).cloned(),
+                    bounds: Env::new(),
+                    requires_descriptor: false,
+                });
+            }
+        }
+        for (name, routed) in cards {
             let card = deck
                 .models
                 .get_mut(&name)
@@ -7402,6 +7466,65 @@ impl ModelRouter {
                 continue;
             };
             let mut builder = lib.instance(&card.model_type)?;
+            if card.model_type.eq_ignore_ascii_case("bsimcmg_va") {
+                if (routed.requires_descriptor
+                    || card.numeric.iter().any(|(k, _)| k == "type")
+                        && lib.parameter_scope(&card.model_type, "type").is_none())
+                    && lib.parameter_scope(&card.model_type, "devtype") == Some(ParamScope::Model)
+                {
+                    // Spice polarity is authoritative, even with a redundant selector.
+                    card.numeric.retain(|(k, _)| k != "devtype");
+                    for (key, value) in &mut card.numeric {
+                        if key == "type" {
+                            *key = "devtype".into();
+                            *value = if *value < 0. { 0. } else { 1. };
+                        }
+                    }
+                }
+                let asap7 = zams_osdi::mos::asap7_model(&name);
+                if asap7 {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "warning: {origin}ASAP7 (predictive, not silicon-correlated) {name}"
+                    );
+                }
+                let version = card
+                    .numeric
+                    .iter()
+                    .find(|(k, _)| k == "version")
+                    .map(|(_, v)| v.to_string())
+                    .or_else(|| {
+                        card.strings
+                            .iter()
+                            .find(|(k, _)| k == "version")
+                            .map(|(_, v)| v.clone())
+                    });
+                if let Some(version) = version {
+                    if version == "107" && asap7 {
+                        let mut omitted = Vec::new();
+                        card.numeric.retain(|(key, value)| {
+                            let legacy = matches!(
+                                (key.as_str(), *value),
+                                ("coremod" | "capmod", 0.) | ("nseg", 5.) | ("etaqm", 0.54)
+                            );
+                            if legacy && lib.parameter_scope(&card.model_type, key).is_none() {
+                                omitted.push(format!("{key}={value}"));
+                                return false;
+                            }
+                            true
+                        });
+                        if !omitted.is_empty() {
+                            let _ = writeln!(std::io::stderr(), "warning: {origin}ASAP7 {name} version=107, descriptor lacks {}, omitted", omitted.join(", "));
+                        }
+                    }
+                    let status = if lib.parameter_scope(&card.model_type, "version").is_none() {
+                        "descriptor lacks version"
+                    } else {
+                        "descriptor accepts version"
+                    };
+                    let _ = writeln!(std::io::stderr(), "warning: {origin}model {name} BSIM-CMG card version={version}, {status}, equation version unverified");
+                }
+            }
             for (key, val) in routed.bounds {
                 if !card.numeric.iter().any(|(k, _)| k == &key) {
                     card.numeric.push((key, val));
@@ -7415,7 +7538,8 @@ impl ModelRouter {
                     Err(OsdiError::UnknownParam(_))
                         if key == "minr" && card.model_type.eq_ignore_ascii_case("bsim4_ecl") =>
                     {
-                        eprintln!(
+                        let _ = writeln!(
+                            std::io::stderr(),
                             "warning: {origin}ignoring unrecognized BSIM4 minr as in ngspice"
                         );
                         Ok(false)
@@ -8350,11 +8474,21 @@ impl<'a> Expansion<'a> {
         }
         Ok(Some(text))
     }
-    fn soa(&mut self, args: &str, scope: &Scope) -> Result<()> {
+    fn soa(&mut self, args: &str, scope: &Scope, assertion: bool) -> Result<()> {
         let fields = tokens(args)?;
-        let (probe, limit) = match fields.as_slice() {
-            [probe, limit] => (*probe, *limit),
-            [probe, key, "=", limit] if key.eq_ignore_ascii_case("limit") => (*probe, *limit),
+        let (probe, limit, kind) = match fields.as_slice() {
+            [probe, limit] => (*probe, *limit, "limit"),
+            [probe, key, "=", limit]
+                if assertion && matches!(key.to_ascii_lowercase().as_str(), "min" | "max") =>
+            {
+                (*probe, *limit, *key)
+            }
+            [probe, key, "=", limit] if key.eq_ignore_ascii_case("limit") => {
+                (*probe, *limit, "limit")
+            }
+            _ if assertion => {
+                return Err("expected .assert PROBE LIMIT, max=LIMIT or min=LIMIT".into())
+            }
             _ => return Err("expected .soa PROBE LIMIT or .soa PROBE limit=LIMIT".into()),
         };
         let signal = crate::probe_core::Signal::parse(
@@ -8366,9 +8500,11 @@ impl<'a> Expansion<'a> {
         if let Some(layout) = self.layout.as_mut().filter(|layout| layout.fold) {
             layout.outputs.signal(&signal.label(), str::to_owned);
         }
-        self.soa.push(crate::soa::Monitor::new(
+        self.soa.push(crate::soa::Monitor::card(
             signal.label(),
             scope.value(limit, self.seed.named(&scope.path).named(args))?,
+            assertion,
+            kind,
         )?);
         Ok(())
     }
@@ -9921,7 +10057,9 @@ impl<'a> Expansion<'a> {
                 ".four" => self
                     .four(a, &scope, l.source.as_ref())
                     .map_err(|e| located(l, e))?,
-                ".soa" => self.soa(a, &scope).map_err(|e| located(l, e))?,
+                ".soa" | ".assert" => self
+                    .soa(a, &scope, c == ".assert")
+                    .map_err(|e| located(l, e))?,
                 ".hb" => {
                     let card = crate::rf::hb_fields(a).map_err(|e| located(l, e))?;
                     let grid = if let Some((fund, k)) = card.grid {

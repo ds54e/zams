@@ -1,0 +1,50 @@
+{
+  "sample_ps": 50,
+  "rhi": 10,
+  "rlo": 10,
+  "tr_ps": 10,
+  "a2d": [
+    {
+      "port": "above_low",
+      "node": "out",
+      "low_ratio": 0.655,
+      "high_ratio": 0.656
+    },
+    {
+      "port": "above_high",
+      "node": "out",
+      "low_ratio": 0.677,
+      "high_ratio": 0.678
+    }
+  ],
+  "d2a": [
+    {
+      "port": "trim",
+      "nodes": [
+        "b0",
+        "b1",
+        "b2",
+        "b3"
+      ]
+    }
+  ],
+  "probes": [
+    "out",
+    "ref",
+    "gate"
+  ],
+  "d2a_real": [
+    {
+      "port": "model_out",
+      "node": "rn",
+      "r_ohm": 1
+    }
+  ],
+  "a2d_real": [
+    {
+      "port": "reference",
+      "node": "ref",
+      "delta_abs": 2e-06
+    }
+  ]
+}

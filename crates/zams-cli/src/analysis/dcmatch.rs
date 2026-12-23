@@ -678,6 +678,7 @@ pub(super) fn run(
         .as_ref()
         .filter(|_| command == "acmatch" && ratio.is_none())
         .map(|g| g[0]);
+    let coordinates = ledger.coordinates();
     let sites = ledger.sites();
     if sites.labels.is_empty() {
         return Err("mismatch analysis found no statistical draw sites".into());
@@ -704,7 +705,12 @@ pub(super) fn run(
     let sides = |i: u64| {
         let (key, label) = ordered[i as usize];
         let perturb = |delta| -> Result<(Changes, LoadedDeck)> {
-            let side = DrawLedger::shifted(*key, delta);
+            let side = if let Some(mut z) = coordinates.clone() {
+                *z.entry(*key).or_default() += delta;
+                DrawLedger::latent(z)
+            } else {
+                DrawLedger::shifted(*key, delta)
+            };
             let mut shifted = elaborate(&side)?;
             let other = bind(&mut shifted, &side)?;
             if let Some(name) = other
@@ -893,7 +899,7 @@ pub(super) fn run(
         .collect::<Vec<_>>();
     let paired: Vec<_> = paired.into_iter().flatten().collect();
     let lower = match &correlation {
-        Some(r) if !paired.is_empty() => Some(
+        Some(r) if !paired.is_empty() || table.campaign_gradient.is_some() => Some(
             crate::spectre::statistics::cholesky(r.len(), |i, j| r[i][j])
                 .ok_or("invalid mismatch correlation matrix")?,
         ),
@@ -1200,6 +1206,11 @@ fn scalar_rows(
     variance: f64,
     factors: impl Iterator<Item = (f64, f64)>,
 ) -> Result<()> {
+    if let Some(gradient) = &mut table.campaign_gradient {
+        let signed: Vec<_> = factors.take(draws.labels.len()).map(|(s, _)| s).collect();
+        *gradient = components(&signed, draws.lower.as_deref());
+        return Ok(());
+    }
     if let Some(rank) = &draws.rank {
         rank.emit(table, rank.rank(variance, factors.map(|(_, term)| term)));
         return Ok(());

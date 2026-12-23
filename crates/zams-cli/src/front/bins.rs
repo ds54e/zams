@@ -1023,6 +1023,7 @@ impl Bins {
     // Definitions were emitted under their lexical parent, even for a call from
     // another wrapper. The definition stack therefore matches native lookup.
     fn select<'a>(
+        cells: &mut Vec<BinCell>,
         stack: &[Layer<'a>],
         name: &str,
         params: &[(String, String)],
@@ -1129,6 +1130,12 @@ impl Bins {
                 )
                 .into());
             }
+            cells.push(BinCell {
+                model: key(first).to_owned(),
+                bounds: family.members[first].1,
+                length: l,
+                width: w,
+            });
             return Ok(Some((f.id, key(first))));
         }
         Err(format!("bin gap for {name} at L={l} W={w}").into())
@@ -1172,6 +1179,7 @@ impl Bins {
                     }
                     let mut rewrite = flag.is_some();
                     if let Some((id, bin)) = Self::select(
+                        &mut router.selected_cells,
                         &stack,
                         model,
                         &params,

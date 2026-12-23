@@ -11,8 +11,13 @@ pub(super) fn package(words: &[&str]) -> Result<()> {
 // Check only the declared type of a mapped port. Other IP may use its own
 // nettype with the same name, including a package-qualified type.
 pub(super) fn port(top: &str, name: &str, kind: &[&str]) -> Result<()> {
-    if kind.last().is_some_and(|word| sv_name(word) == "EEnet") {
-        return Err(format!("COSIM-UDN-RENAMED: {top}.{name}: EEnet is not a Zams net type since 0.12.0. Declare inout norton_net {name} and import zams_norton_pkg. Zams does not implement Cadence EE_pkg::EEnet; see docs/cosim.md.").into());
+    if kind.last().is_some_and(|word| sv_name(word) == "EEnet")
+        && !matches!(kind, ["EEnet"] | ["zams_norton_pkg", ":", ":", "EEnet"])
+    {
+        return Err(format!(
+            "COSIM-SV-UNSUPPORTED: {top}.{name}: only zams_norton_pkg::EEnet is supported"
+        )
+        .into());
     }
     Ok(())
 }
@@ -37,16 +42,15 @@ mod tests {
     #[test]
     fn mapped_legacy_ports_explain_how_to_migrate() {
         for src in [
-            "module dut(input EEnet pad); endmodule",
-            "module dut(inout EE_pkg::EEnet other, pad[0:1]); endmodule",
-            "module dut(.pad(p)); inout EEnet p; endmodule",
+            "module dut(inout EE_pkg::EEnet pad); endmodule",
+            "module dut(inout other_pkg::EEnet pad); endmodule",
         ] {
             for (mapped, udn) in [
                 (Mappings::from([("pad", ("acmi", "", 0))]), BTreeMap::new()),
                 (Mappings::new(), BTreeMap::from([("pad".to_owned(), 0)])),
             ] {
                 let err = check_ports(&tokens(src), "dut", &mapped, &udn, true).unwrap_err();
-                assert_eq!(err.to_string(), "COSIM-UDN-RENAMED: dut.pad: EEnet is not a Zams net type since 0.12.0. Declare inout norton_net pad and import zams_norton_pkg. Zams does not implement Cadence EE_pkg::EEnet; see docs/cosim.md.");
+                assert!(err.to_string().contains("COSIM-SV-UNSUPPORTED"));
             }
         }
     }
@@ -76,7 +80,7 @@ mod tests {
             "dut".into(),
         ]);
         let err = ie_report::run(&args, &mut Vec::new()).unwrap_err();
-        assert!(err.to_string().contains("COSIM-UDN-RENAMED: dut.pad"));
+        assert!(err.to_string().contains("COSIM-SV-UNSUPPORTED"));
         Ok(())
     }
 

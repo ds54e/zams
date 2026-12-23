@@ -12,6 +12,7 @@ use crate::wave::raw::{self, Encoding::Binary, Sample};
 use crate::{expr::scalar, four::Spectrum, probe_core::Signal};
 pub(crate) use autonomous::period_estimate;
 use conversion::Orbit;
+use std::io::Write as _;
 use std::path::Path;
 use zams_solve::{Circuit, Complex64, HarmonicBalance, Node, XfSource, GROUND};
 
@@ -476,7 +477,8 @@ pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
     )?;
     let waveform = write_orbit(&path, &label, &hb, p, n)?;
     let swing = crate::probe_core::peak_to_peak(waveform.iter().map(|&(_, x)| x));
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr(),
         "period_s={:.15e} f0_hz={:.15e} swing_pp={swing:.15e} amplitude={:.15e}",
         hb.frequency_hz.recip(),
         hb.frequency_hz,

@@ -1,4 +1,5 @@
 //! Alternating frequency/time harmonic balance for F + dQ/dt = 0.
+use std::io::Write as _;
 use super::{is_fatal_osdi_error, Circuit, DcTerms, LineHistory, Source, GROUND};
 use crate::floquet::{gmres, GmresWorkspace};
 use crate::linear::{parallel, Backend, Matrix};
@@ -1575,7 +1576,7 @@ impl Verification {
     fn warn(&self, context: impl std::fmt::Display) {
         for (h, &defect) in self.local.iter().enumerate() {
             if defect > 1. {
-                eprintln!("warning: {context} harmonic {h} exceeds local tolerance (scaled defect {defect:e})");
+                let _ = writeln!(std::io::stderr(), "warning: {context} harmonic {h} exceeds local tolerance (scaled defect {defect:e})");
             }
         }
     }

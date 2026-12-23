@@ -227,6 +227,7 @@ pub(super) fn fit(
     order: usize,
     delays: Option<&[f64]>,
     through: Option<super::Through>,
+    validation: Option<&dyn Fn(&PassiveModel) -> f64>,
 ) -> Result<PassiveModel> {
     if !(1..=super::MAX_PORTS).contains(&n)
         || hz.len() < 2
@@ -257,11 +258,21 @@ pub(super) fn fit(
         .iter()
         .map(|z| z.re.abs().max(z.im.abs()))
         .fold(0., f64::max);
+    let training_error = |model: &PassiveModel| {
+        let scale = peak.max(f64::MIN_POSITIVE);
+        let (mut error, mut signal) = (0., 0.);
+        for (fit, sample) in hz.iter().flat_map(|&f| model.scattering(f)).zip(data) {
+            error += ((fit - *sample).abs() / scale).powi(2);
+            signal += (sample.abs() / scale).powi(2);
+        }
+        error / signal.max(1e-24)
+    };
+    let score = validation.unwrap_or(&training_error);
     let candidate = |d: Vec<f64>| {
         if d.len() != n || d.iter().any(|v| !v.is_finite() || *v < 0.) {
             return Err(error("expected a finite nonnegative delay for each port"));
         }
-        fit_core(w.clone(), data, order, d, through, peak)
+        fit_core(w.clone(), data, order, d, through, peak, score)
     };
     if let Some(d) = delays {
         return candidate(d.to_vec());
@@ -299,6 +310,7 @@ fn fit_core(
     delays: Vec<f64>,
     through: Option<super::Through>,
     peak: f64,
+    score: &dyn Fn(&PassiveModel) -> f64,
 ) -> Result<PassiveModel> {
     let n = delays.len();
     let mut responses = vec![vec![0.; 2 * w.len()]; n * n];
@@ -423,9 +435,9 @@ fn fit_core(
     // Eliminate the feedthrough using H(0) = D + sum r_j B_j(0).
     // Each free residue now multiplies B_j(w) - B_j(0), so the fit
     // honors the DC constraint even when the measured band is dense.
-    let at_dc = basis(&best, &[0.]);
-    let solve = |regularize: bool| {
-        let mut cols = basis(&best, &w);
+    let solve = |poles: &[C], regularize: bool| {
+        let at_dc = basis(poles, &[0.]);
+        let mut cols = basis(poles, &w);
         cols.pop();
         let weight_edge = |values: &mut Vec<f64>| {
             for (z, f) in values.as_chunks_mut::<2>().0.iter_mut().zip(&w) {
@@ -445,7 +457,7 @@ fn fit_core(
             }
         }
         let qr = Qr::new(cols);
-        let mut modes: Vec<_> = best
+        let mut modes: Vec<_> = poles
             .iter()
             .map(|p| Mode {
                 pole: *p * unit,
@@ -478,14 +490,34 @@ fn fit_core(
         }
         PassiveModel::realize(delays.clone(), direct, modes, through, Some(&dc))
     };
-    let model = solve(false);
+    let model = solve(&best, false);
     if through.is_some() && model.is_err() {
         // After flight removal, large cancelling residues can produce
         // excessive out-of-band gain. Retry the same poles with a 1% RMS
         // residue penalty, doubling the weight at the upper band edge to
         // limit roll-off there. DC, passivity and error checks still apply.
-        solve(true)
-    } else {
-        model
+        return solve(&best, true);
     }
+    // A sparse high-order fit can put a sharp resonance just beyond
+    // the band. Broaden only unresolved edge modes, and only if the
+    // standard passive realization misses -60 dB relative RMS.
+    let sparse = through.is_none() && order > w.len() && best_error > 1e-22 * probes.len() as f64;
+    if !sparse || !best.iter().any(|pole| pole.im > 0.9) {
+        return model;
+    }
+    let residual = model.as_ref().map_or(f64::INFINITY, score);
+    if residual <= 1e-6 {
+        return model;
+    }
+    for pole in &mut best {
+        if pole.im > 0.9 {
+            pole.re *= 1.05;
+        }
+    }
+    if let Ok(relaxed) = solve(&best, false) {
+        if score(&relaxed) < residual {
+            return Ok(relaxed);
+        }
+    }
+    model
 }

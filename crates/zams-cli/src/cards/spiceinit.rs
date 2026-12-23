@@ -1,6 +1,7 @@
 //! Startup files are data, never control scripts. In particular a sourcepath
 //! entry must never extend the set of trusted native library directories.
 use super::{file_arg, lowercase, pdk_path, split, Result, SourceLine, SpiceLine};
+use std::io::Write as _;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -210,7 +211,10 @@ impl Startup {
                                 requested.strip_prefix(k.dir()).is_ok_and(super::below_root)
                             }) =>
                     {
-                        eprintln!("warning: {origin}: missing PDK osdi {name}, skipping");
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "warning: {origin}: missing PDK osdi {name}, skipping"
+                        );
                         return Ok(());
                     }
                     Err(e) => return Err(format!("cannot resolve osdi {name}: {e}").into()),
@@ -229,7 +233,10 @@ impl Startup {
             }
             "num_threads" if value.parse::<usize>().is_ok_and(|n| n > 0) => return Ok(()),
             _ => {
-                eprintln!("warning: {origin}: ignoring unsupported .spiceinit command {key}");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "warning: {origin}: ignoring unsupported .spiceinit command {key}"
+                );
                 return Ok(());
             }
         };

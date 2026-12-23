@@ -34,7 +34,7 @@ fn split_real(mode: &str) {
                     &[&options[..], &backend, &flags].concat(),
                 );
                 if sync == "vpi" {
-                    assert!(b.bytes(&id).starts_with(b"ZAMSCOSIMCKP1sync=vpi\n"));
+                    assert!(b.bytes(&id).starts_with(b"ZAMSCOSIMCKP3sync=vpi\n"));
                 }
                 let other = if sync == "sv" { "vpi" } else { "sv" };
                 let reject = ["--sync", other, "--restore", &id];
@@ -394,7 +394,10 @@ fn sampled_sv_unsettled_before_open_is_an_oscillation() {
     use std::os::unix::fs::PermissionsExt;
     let b = Bench::new();
     inverter(&b);
-    b.put("peer", "#!/bin/sh\necho 'ZAMS_COSIM 0 UNSETTLED'\n");
+    b.put(
+        "peer",
+        &super::handshaking_peer("#!/bin/sh\necho 'ZAMS_COSIM 0 UNSETTLED'\n"),
+    );
     std::fs::set_permissions(b.0.join("peer"), std::fs::Permissions::from_mode(0o700)).unwrap();
     let out = b.cosim(
         "inverter.cir",
@@ -448,6 +451,14 @@ def check(ok):
         raise AssertionError("unexpected VPI exchange")
 def send(data):
     check(os.write(fd, data) == len(data))
+def handshake():
+    import hashlib
+    offer=b"ZAMS_COSIM_RUNNER_V3 07 1000 0 d:O:L:1:0000000000000000"
+    send(b"ZAMS_COSIM_RUNNER_")
+    send(b"V3\n"+offer+b"\n")
+    digest=reader.readline()
+    check(digest.strip()==hashlib.sha256(offer).hexdigest().encode())
+    send(b"ZAMS_COSIM_RUNNER_V3 "+digest)
 def reply():
     line = reader.readline()
     check(line.endswith(b"\n"))
@@ -484,9 +495,9 @@ fn v060_unix_socket_vpi_v1_private_renewals_preserve_public_events_and_wave() {
         let script = format!(
             r#"
 renew = {advertise}
-send(b"ZAMS_COSIM_VPI_")
-ad = b"ZAMS_COSIM_RENEW_V1\n" if renew else b""
-send(b"V1\n" + ad + b"ZAMS_COSIM 0\nZAMS_COSIM 0 0\n")
+handshake()
+ad = b"ZAMS_COSIM_RENEW_V3\n" if renew else b""
+send(ad + b"ZAMS_COSIM 0\nZAMS_COSIM 0 0\n")
 check(reply() == 0)
 check(reply() > 2)
 # Preempt the initial reservation and force shorter, renewable slices.
@@ -532,15 +543,17 @@ fn v060_unix_socket_vpi_v1_rejects_bad_banner_renewals_and_truncated_drive() {
         (
             r#"send(b"ZAMS_COSIM_VPI_V2\n")
 reader.read()"#,
-            "invalid ZAMS_COSIM_VPI_V1 banner",
+            "invalid ZAMS_COSIM_RUNNER_V3 banner",
         ),
         (
-            r#"send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\nZAMS_COSIM_RENEW_V1\n")
+            r#"handshake()
+send(b"ZAMS_COSIM_RENEW_V3\nZAMS_COSIM_RENEW_V3\n")
 reader.read()"#,
             "unexpected cosim renewal advertisement",
         ),
         (
-            r#"send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM_RENEW_V1\nZAMS_COSIM 0\nZAMS_COSIM 0 0\n")
+            r#"handshake()
+send(b"ZAMS_COSIM_RENEW_V3\nZAMS_COSIM 0\nZAMS_COSIM 0 0\n")
 check(reply() == 0 and reply() > 2)
 send(b"ZAMS_COSIM 2\nZAMS_COSIM 2 1\n")
 check(reply() == 0)
@@ -550,7 +563,8 @@ send(f"ZAMS_COSIM {-grant - 1} RENEW\n".encode())"#,
             "unexpected private renewal",
         ),
         (
-            r#"send(b"ZAMS_COSIM_VPI_V1\nZAMS_COSIM 0\n")
+            r#"handshake()
+send(b"ZAMS_COSIM 0\n")
 check(reply() == 0)
 send(b"ZAMS_COSIM 0 1")"#,
             "missing LF",

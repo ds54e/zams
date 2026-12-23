@@ -1,4 +1,4 @@
-//! RUNNER_V2 values over the existing OPEN/DRIVE transport. The VPI shim
+//! RUNNER_V3 values over the existing OPEN/DRIVE transport. The VPI shim
 //! spells its 32-bit vector words MSB first and sends binary64 as hex.
 use super::{map::Source, rnm, width, Map, Mode, Session};
 use crate::Result;
@@ -20,7 +20,7 @@ pub(crate) use socket::PeerStartError;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 // One entry per 64-bit wire word, including the trailing native UDNs.
-// Thevenin V/R are two real ports. Only a Norton G/J pair is a V2 net.
+// Thevenin V/R are two real ports. EEnet contributes five words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DriveWord {
     Real,
@@ -35,6 +35,7 @@ impl Map {
             let words: &[_] = match drive.source {
                 Source::Voltage { .. } => &[Real],
                 Source::Thevenin { .. } => &[Real, Real],
+                Source::Ee { .. } => &[Conductance, Conductance, Conductance, Current, Real],
                 Source::Norton { .. } => &[Conductance, Current],
             };
             words.iter().copied()

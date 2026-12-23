@@ -20,6 +20,7 @@ use zams_solve::{linear::Backend, Circuit, Complex64, DcopCache, SpiceLine};
 
 #[path = "control_vm/mod.rs"]
 mod control_vm;
+pub(crate) use control_vm::{alter_args, check_expression};
 
 pub(crate) use crate::cli_support::deck_name;
 
@@ -155,7 +156,7 @@ impl Options {
 
 pub fn run(args: &[String]) -> Result<ExitCode> {
     if args.iter().any(|a| crate::help::is_help(a)) {
-        println!("{}", crate::help::usage());
+        writeln!(std::io::stdout(), "{}", crate::help::usage())?;
         return Ok(ExitCode::SUCCESS);
     }
     // Keep native model messages off the result channel, as sim does.
@@ -208,7 +209,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         write!(out, "{}", report.summary())?;
     }
     for reason in &report.diagnostics {
-        eprintln!("zams: {reason}");
+        writeln!(std::io::stderr(), "zams: {reason}")?;
     }
     Ok(if report.diagnostics.is_empty() {
         ExitCode::SUCCESS
@@ -764,6 +765,7 @@ impl BatchPlan {
             }
             if matches!(kind, Analysis::Tran | Analysis::Four) {
                 crate::sim::configure_accuracy(&mut deck, self.fast, false)?;
+                crate::soa::check_assertions(&deck)?;
             }
             // Batch reads the solver directly, without a scalar stream adapter.
             deck.transient_probes =
@@ -970,7 +972,10 @@ fn prune_stale_saves(deck: &mut LoadedDeck, circuit: &Circuit) {
             if device.contains('.')
                 && crate::analysis::op::DeviceIndex::get(deck, circuit, key).is_none()
             {
-                eprintln!("warning: {site} {label}: no such device, omitting from save all");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "warning: {site} {label}: no such device, omitting from save all"
+                );
                 return false;
             }
             true

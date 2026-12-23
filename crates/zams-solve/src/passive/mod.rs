@@ -202,7 +202,23 @@ impl PassiveModel {
         poles: usize,
         delays: Option<&[f64]>,
     ) -> Result<Self> {
-        let mut model = fit::fit(ports, hz, samples, poles, delays, None)?;
+        let mut model = fit::fit(ports, hz, samples, poles, delays, None, None)?;
+        model.sample_band = hz.last().copied();
+        Ok(model)
+    }
+
+    /// Like [Self::fit], with a relative mean squared error function for
+    /// comparing sparse fits after passivity enforcement. The score may
+    /// include held-out samples, which never enter the pole or residue solve.
+    pub fn fit_with_validation(
+        ports: usize,
+        hz: &[f64],
+        samples: &[C],
+        poles: usize,
+        delays: Option<&[f64]>,
+        score: impl Fn(&Self) -> f64,
+    ) -> Result<Self> {
+        let mut model = fit::fit(ports, hz, samples, poles, delays, None, Some(&score))?;
         model.sample_band = hz.last().copied();
         Ok(model)
     }

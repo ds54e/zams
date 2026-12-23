@@ -179,11 +179,15 @@ impl Network {
             self.name_bytes = self.name_bytes.saturating_add(name.len());
         }
     }
-    fn ordered_names(&self) -> Vec<&str> {
+    fn extraction_names(&self) -> Vec<&str> {
         let mut names = vec![""; self.names.len()];
         for (name, &id) in &self.names {
             names[id as usize] = name;
         }
+        names
+    }
+    fn ordered_names(&self) -> Vec<&str> {
+        let mut names = self.extraction_names();
         for (&id, name) in &self.literal_names {
             names[id as usize] = name;
         }
@@ -204,6 +208,13 @@ impl Network {
             .iter()
             .map(move |&(p, n, r)| (names[p as usize], names[n as usize], r))
     }
+    pub(crate) fn same_stamps(&self, other: &Self) -> bool {
+        self.boundary_shorts == other.boundary_shorts
+            && self.resistors == other.resistors
+            && self.capacitors == other.capacitors
+            && self.circuit_names() == other.circuit_names()
+    }
+
     pub fn stamp(&self, b: &mut CircuitBuilder) {
         // Preserve node allocation order for existing checkpoint layouts.
         // A metadata-only port does not add an unknown to the host circuit.
@@ -1209,6 +1220,26 @@ fn plain_dspf(s: &str) -> bool {
 // Only our explicit zero marker bypasses the ordinary resistance checks.
 const BOUNDARY_SHORT: &str = "R__zams_short_";
 
+#[derive(Default)]
+struct Geometry {
+    width: Option<f64>,
+    length: Option<f64>,
+    layer: Option<String>,
+}
+fn geometry<'a>(fields: impl Iterator<Item = &'a str>) -> Result<Geometry> {
+    let mut g = Geometry::default();
+    for field in fields {
+        let (key, value) = field.split_once('=').ok_or("unexpected RC fields")?;
+        match key.to_ascii_lowercase().as_str() {
+            "w" | "width" if g.width.is_none() => g.width = Some(scalar(value)?),
+            "l" | "length" if g.length.is_none() => g.length = Some(scalar(value)?),
+            "layer" if g.layer.is_none() && !value.is_empty() => g.layer = Some(value.into()),
+            _ => return Err(format!("unexpected RC field {field}").into()),
+        }
+    }
+    Ok(g)
+}
+
 fn dspf_rc<'a>(
     r: bool,
     mut w: impl Iterator<Item = &'a str>,
@@ -1227,23 +1258,7 @@ fn dspf_rc<'a>(
     if underflowed(raw, x) {
         return Err(format!("invalid parasitic RC value {raw:?}").into());
     }
-    // Geometry is metadata on an already evaluated parasitic. Reject
-    // extra values and electrical overrides instead of silently ignoring them.
-    for field in w {
-        let Some((key, value)) = field.split_once('=') else {
-            return Err("unexpected RC fields".into());
-        };
-        if key.eq_ignore_ascii_case("layer") && !value.is_empty() {
-            if let Some(map) = &mut net.wires {
-                map.annotate(line, field);
-            }
-            continue;
-        }
-        if !key.eq_ignore_ascii_case("w") && !key.eq_ignore_ascii_case("l") {
-            return Err(format!("unexpected RC field {field}").into());
-        }
-        scalar(value)?;
-    }
+    let geometry = geometry(w)?;
     let p = net.intern(p)?;
     let n = net.intern(n)?;
     let short = raw == "0" && name.starts_with(BOUNDARY_SHORT);
@@ -1262,7 +1277,7 @@ fn dspf_rc<'a>(
     }
     net.add(r, p, n, x)?;
     if let Some(map) = &mut net.wires {
-        map.record(r, (p, n, x), name, line);
+        map.record(r, (p, n, x), name, line, geometry);
     }
     if let Some(labels) = &mut net.labels {
         let branches = if r {
@@ -1428,7 +1443,7 @@ impl SpefRecord {
                         0
                     }
                 }
-                Section::Res if self.len == 4 => 4,
+                Section::Res if self.len >= 4 && !next.contains('=') => self.len,
                 _ => 0,
             },
         }
@@ -2040,9 +2055,14 @@ impl Spef {
                     None if !r => ("0", second),
                     _ => return Err("missing resistance".into()),
                 };
-                if w.next().is_some() {
-                    return Err("unexpected SPEF RC fields".into());
-                }
+                let geometry = if r {
+                    geometry(w)?
+                } else {
+                    if w.next().is_some() {
+                        return Err("unexpected SPEF RC fields".into());
+                    }
+                    Geometry::default()
+                };
                 let scale = (if r { self.r } else { self.c }).ok_or("missing SPEF RC unit")?;
                 let value = spef_value(v, scale, r)?;
                 let (p, n) = (net.id(p)?, net.id(n)?);
@@ -2052,7 +2072,7 @@ impl Spef {
                     self.cap_sum += value;
                 }
                 if let Some(map) = &mut net.wires {
-                    map.record(r, (p, n, value), cmd, fields[0].1);
+                    map.record(r, (p, n, value), cmd, fields[0].1, geometry);
                 }
                 if r && value == 0. {
                     self.shorts.push((p, n));

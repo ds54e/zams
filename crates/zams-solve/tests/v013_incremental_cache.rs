@@ -594,7 +594,7 @@ fn zero_stale_hits_for_one_thousand_coupled_mutations() -> Result<()> {
     let cut = 16. * H;
     let base = PrefixInputs {
         runner: Some(RunnerIdentity {
-            protocol_version: 1,
+            protocol_version: 3,
             design_id: b"counter.sv:v1",
         }),
         digital_events: &[(H, b"clk=1"), (cut, b"d=0")],
@@ -676,7 +676,7 @@ fn mismatched_envelope_inside_a_valid_outer_checksum_is_a_miss() -> Result<()> {
     sim.advance(H)?;
     let inputs = PrefixInputs {
         runner: Some(RunnerIdentity {
-            protocol_version: 1,
+            protocol_version: 3,
             design_id: b"rtl",
         }),
         ..Default::default()
@@ -712,7 +712,7 @@ fn mismatched_envelope_inside_a_valid_outer_checksum_is_a_miss() -> Result<()> {
     }
     let other = PrefixInputs {
         runner: Some(RunnerIdentity {
-            protocol_version: 1,
+            protocol_version: 3,
             design_id: b"other",
         }),
         ..inputs.clone()
@@ -744,7 +744,7 @@ fn coupled_checkpoints_require_both_halves_and_matching_versions() -> Result<()>
     assert!(store.save_with_digital(&sim, &plain, vec![1]).is_err());
     let mut inputs = PrefixInputs {
         runner: Some(RunnerIdentity {
-            protocol_version: 1,
+            protocol_version: 3,
             design_id: b"rtl",
         }),
         ..plain
@@ -757,7 +757,7 @@ fn coupled_checkpoints_require_both_halves_and_matching_versions() -> Result<()>
     assert!(store
         .resume_with_digital(&mut target, H, &inputs, |_| None::<()>)?
         .is_none());
-    inputs.runner.as_mut().unwrap().protocol_version = 2;
+    inputs.runner.as_mut().unwrap().design_id = b"edited";
     assert!(store
         .resume_with_digital(&mut target, H, &inputs, |_| Some(()))?
         .is_none());
@@ -765,9 +765,9 @@ fn coupled_checkpoints_require_both_halves_and_matching_versions() -> Result<()>
     let v2 = store.save_with_digital(&sim, &inputs, vec![0, 255])?;
     assert_ne!(v1, v2);
     let envelope = store.get(&v2).unwrap().digital.unwrap();
-    assert_eq!(envelope.protocol_version(), 2);
+    assert_eq!(envelope.protocol_version(), 3);
     assert_eq!(envelope.runner_state(), [0, 255]);
-    inputs.runner.as_mut().unwrap().protocol_version = 3;
+    inputs.runner.as_mut().unwrap().protocol_version = 2;
     assert!(PrefixCacheKey::compute(&sim, H, &inputs).is_err());
     Ok(())
 }

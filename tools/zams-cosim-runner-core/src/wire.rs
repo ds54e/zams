@@ -1,4 +1,6 @@
-use crate::{DigitalBackend, Layout, Machine, Result, Sample};
+#[cfg(test)]
+use crate::Sample;
+use crate::{DigitalBackend, Layout, Machine, Result};
 use std::fmt::Write;
 use std::io::{BufRead, Read};
 
@@ -66,6 +68,7 @@ impl Layout {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn unpack_sense(
         &self,
         ids: &[usize],
@@ -104,7 +107,7 @@ impl<B: DigitalBackend> Machine<B> {
     }
 }
 
-// V2 carries binary frames over the same printable, LF-terminated transport.
+// V3 carries binary frames over the same printable, LF-terminated transport.
 // Require one canonical spelling for each byte, including leading zeroes.
 pub(crate) fn decode_hex(hex: &str) -> Result<Vec<u8>> {
     fn nibble(byte: u8) -> Result<u8> {

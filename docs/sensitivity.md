@@ -6,11 +6,11 @@
 
 Run `zams sens route.sp --spef --probe 'i(vsrc)' --top 10 --json` in the example directory. Both `sens` and `why` use one deck point and either `--parasitics FILE` or a single matching `.spef` or `.dspf` beside the deck.
 
-Select the output with `.sens` or `--probe`. For AC use `--start 1meg` or the deck's sensitivity sweep. A bare voltage gives magnitude (gain for unit AC input). Use `vr(out)`, `vi(out)`, `vp(out)` or `vdb(out)` for real part, imaginary part, degrees or dB.
+Select the output with `.sens` or `--probe`. For AC use `--start 1meg` or the deck's sensitivity sweep. A `DEC N` sweep multiplies the start frequency by `10^(k/N)` for successive integers k from zero and stops before exceeding the final frequency. A bare voltage gives magnitude (gain for unit AC input). Use `vr(out)`, `vi(out)`, `vp(out)` or `vdb(out)` for real part, imaginary part, degrees or dB.
 
 `zams why filter.sp --spec 'vm(out) >= 0.9' --start 1meg --json` checks the limit and ranks contributors. CSV adds a `verdict` column (`PASS` or `FAIL`) for limits. Named `.meas ac ... FIND ... AT=...` uses its own frequency. Phase measurements, limits and sensitivities use degrees unless `.control` sets `set units=radians`. Unsupported measures and undefined derivatives (such as magnitude at zero) stop the report.
 
-JSON `culprits` give the extraction file, line, net, segment, layer and coupling partner. Same-net capacitors have null `aggressor_net`. Layers come from annotations, comments like `// layer=M4` or segment IDs like `R_M4_12`. Otherwise the layer is `unknown`, even for metal names on nodes or nets.
+JSON `culprits` give the extraction file, line, net, segment, layer and coupling partner. Same-net capacitors have null `aggressor_net`. SPEF names retain escaped dividers so a literal slash in `xw\/out` stays distinct from the hierarchy in `xw/out`. Layers come from annotations, comments like `// layer=M4` or segment IDs like `R_M4_12`. Otherwise the layer is `unknown`, even for metal names on nodes or nets.
 
 Signed `fractional_impact` equals `sensitivity` times nominal ohms or farads. A 1% increase predicts 0.01 times that impact. Rank by absolute impact, breaking ties in file order. Sweeps give one ranking per frequency in `points`.
 
@@ -41,7 +41,9 @@ zams sens --netlist ladder.sp --checkpoints 4 --format json
 zams sens --netlist ladder.sp --probe 'tran(v(out),checkpoints=4)'
 ```
 
-A positive budget given once bounds snapshots per point, including initial state. Smaller budgets increase replay. `--probe 'tran()'` uses the card and full tape. The objective is a final grounded voltage on a fixed grid including DC initialization. Read `parameter`, `value` and signed `derivative`. Expect about −58 µV/Ω for R2. JSON also reports `checkpoints_used` (zero for full tape).
+A positive budget given once bounds snapshots per point, including initial state. Smaller budgets increase replay. `--probe 'tran()'` uses the card and full tape. The objective is a final grounded voltage including the effect of DC initialization. Trap, Gear and backward Euler use the forward simulation’s adaptive steps, including refinement at waveform corners. The adjoint holds the accepted times fixed. Read `parameter`, `value` and signed `derivative`. Expect about −58 µV/Ω for R2. JSON also reports `checkpoints_used` (zero for full tape).
+
+The SPICE level 1 MOS transient `.m` derivative includes channel current, gate and junction charge, and drain and source series resistance.
 
 For SPICE level 1 MOS devices with `tox`, the CLI includes Meyer gate
 storage in the `.w`, `.l` and `.tox` derivatives for transient and AC

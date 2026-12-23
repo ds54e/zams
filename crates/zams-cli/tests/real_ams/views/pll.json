@@ -1,0 +1,38 @@
+{
+  "sample_ps": 10,
+  "tr_ps": 2,
+  "a2d": [
+    {
+      "port": "vco",
+      "node": "y"
+    }
+  ],
+  "d2a": [
+    {
+      "port": "up",
+      "node": "up"
+    },
+    {
+      "port": "dn",
+      "node": "dn"
+    }
+  ],
+  "probes": [
+    "vctrl",
+    "y"
+  ],
+  "d2a_real": [
+    {
+      "port": "model_out",
+      "node": "rn",
+      "r_ohm": 1
+    }
+  ],
+  "a2d_real": [
+    {
+      "port": "control",
+      "node": "vctrl",
+      "delta_abs": 5e-05
+    }
+  ]
+}

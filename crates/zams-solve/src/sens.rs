@@ -73,6 +73,14 @@ pub struct SensitivityPoint {
     pub derivatives: Vec<Z>,
 }
 
+/// Assembly indices of the channel and any extrinsic drain/source resistors.
+#[derive(Clone, Debug)]
+pub(super) struct Mos1Stamps {
+    pub channel: usize,
+    pub junctions: usize,
+    pub series: std::ops::Range<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum Device {
     Resistor(usize, f64, f64),
@@ -92,6 +100,7 @@ pub(super) enum Device {
     Mos1(
         std::sync::Arc<crate::Mos1>,
         Option<std::sync::Arc<crate::device::MeyerGate>>,
+        Mos1Stamps,
     ),
     Osdi(usize),
     Gain {
@@ -708,7 +717,17 @@ fn dc_solve(
     matrix: &Matrix,
     rhs: &[f64],
     bias: Option<Vec<f64>>,
+    lambda: Vec<f64>,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    dc_solve_many(matrix, rhs, bias, lambda, &mut [])
+}
+
+fn dc_solve_many(
+    matrix: &Matrix,
+    rhs: &[f64],
+    bias: Option<Vec<f64>>,
     mut lambda: Vec<f64>,
+    extra: &mut [Vec<f64>],
 ) -> Result<(Vec<f64>, Vec<f64>)> {
     let n = matrix.dim();
     let mut a = Csc::from(matrix);
@@ -759,7 +778,6 @@ fn dc_solve(
     });
     let condition = norm * inv;
     let warning = n > 0 && (!condition.is_finite() || condition * rank_threshold(n) >= 1.);
-    let selector = warning.then(|| lambda.clone());
 
     // B = R⁻¹ A C⁻¹, so the two solves exchange row and column divisors.
     let divide = |values: &mut [f64], divisors: &[f64]| {
@@ -775,12 +793,14 @@ fn dc_solve(
         divide(&mut x, &cols);
         x
     });
-    divide(&mut lambda, &cols);
-    lu.solve_transpose(&mut lambda, &mut work);
-    divide(&mut lambda, &rows);
-    if let Some(selector) = selector {
-        let forward = linear.then_some((rhs, x.as_mut_slice()));
-        crate::linear::verify_dc_adjoint(matrix, forward, &selector, &mut lambda).map_err(|e| {
+    for lambda in std::iter::once(&mut lambda).chain(extra.iter_mut()) {
+        let selector = warning.then(|| lambda.clone());
+        divide(lambda, &cols);
+        lu.solve_transpose(lambda, &mut work);
+        divide(lambda, &rows);
+        if let Some(selector) = selector {
+            let forward = linear.then_some((rhs, x.as_mut_slice()));
+            crate::linear::verify_dc_adjoint(matrix, forward, &selector, lambda).map_err(|e| {
             with_context(
                 e,
                 format_args!(
@@ -788,10 +808,11 @@ fn dc_solve(
                 ),
             )
         })?;
-    }
-    for (stage, values) in [("operating point", &x), ("adjoint", &lambda)] {
-        if let Some(i) = values.iter().position(|v| !v.is_finite()) {
-            return Err(error(format!("non-finite {stage} at row {i}")));
+        }
+        for (stage, values) in [("operating point", &x), ("adjoint", &*lambda)] {
+            if let Some(i) = values.iter().position(|v| !v.is_finite()) {
+                return Err(error(format!("non-finite {stage} at row {i}")));
+            }
         }
     }
     Ok((x, lambda))
@@ -803,12 +824,21 @@ impl Circuit {
         index: usize,
         name: &str,
     ) -> Result<Vec<ParameterStencil>> {
+        self.instance_stencils(index, name, &["w", "l"])
+    }
+
+    fn instance_stencils(
+        &self,
+        index: usize,
+        name: &str,
+        axes: &[&str],
+    ) -> Result<Vec<ParameterStencil>> {
         let (recipe, _) = &self.core.recipes[index];
         let workspace = self.workspace.lock().unwrap();
         let pool = workspace.native.as_ref().unwrap().pool.lock().unwrap();
         let nominal = &pool.devices[index];
         let mut stencils = Vec::new();
-        for axis in ["w", "l"] {
+        for &axis in axes {
             match nominal.real_instance_param_id(axis) {
                 Ok(_) => stencils.push(ParameterStencil::new(
                     recipe,
@@ -821,6 +851,27 @@ impl Circuit {
                 )?),
                 Err(OsdiError::UnknownParam(_) | OsdiError::UnsupportedFeature(_)) => continue,
                 Err(e) => return Err(super::native_error(e)),
+            }
+        }
+        if nominal
+            .scatter()
+            .slot_class
+            .contains(&zams_osdi::SlotClass::Thermal)
+        {
+            let mut probe = recipe.build()?;
+            for scope in [ParamScope::Instance, ParamScope::Model] {
+                if probe.get_real_param(scope, "rth").is_ok_and(|r| r > 0.) {
+                    stencils.push(ParameterStencil::new(
+                        recipe,
+                        nominal,
+                        scope,
+                        "rth",
+                        format!("{name}.rth"),
+                        None,
+                        self.core.gmin,
+                    )?);
+                    break;
+                }
             }
         }
         Ok(stencils)
@@ -921,11 +972,37 @@ impl Circuit {
     }
 
     fn sens_partials(&self, bias: &[f64], ac: bool) -> Result<Partials> {
-        let parts = self.collect_partials(bias, ac, self.core.sens_devices.iter())?;
+        let mut parts = self.collect_partials(bias, ac, self.core.sens_devices.iter())?;
+        self.thermal_partials(bias, &mut parts)?;
         if parts.labels.is_empty() {
             return Err(error("no supported named sensitivity parameters"));
         }
         Ok(parts)
+    }
+
+    fn thermal_partials(&self, bias: &[f64], parts: &mut Partials) -> Result<()> {
+        for (i, &(p, n, r)) in self.core.die.resistors.iter().enumerate() {
+            let j = parts.label(&format!("rth[{i}]"), r);
+            parts.resistance(
+                j,
+                (self.residual_row(p), self.residual_row(n)),
+                (p, n),
+                voltage(bias, p) - voltage(bias, n),
+                r,
+            )?;
+        }
+        for &p in &self.core.die.nodes {
+            let j = parts.label(&format!("p_inj[{}]", p.0), 0.);
+            parts.stamp(
+                j,
+                (self.residual_row(p), GROUND),
+                (GROUND, GROUND),
+                1.,
+                0.,
+                0.,
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn hb_linear_partials<'a>(
@@ -954,7 +1031,7 @@ impl Circuit {
         let v = |p, n| voltage(bias, p) - voltage(bias, n);
         for (name, device) in devices {
             match *device {
-                Device::Mos1(ref mos, ref gate) => {
+                Device::Mos1(ref mos, ref gate, ..) => {
                     let x = mos.terminals.map(|node| voltage(bias, node));
                     if ac {
                         mos.check_ac_bias(&x)?;
@@ -1085,16 +1162,17 @@ impl Circuit {
                     if s.hysteresis < 0. {
                         let control = s.control.unwrap();
                         let (f, df) = crate::device::SmoothSwitch::fraction(
-                            v(control.0, control.1), s.threshold, -s.hysteresis,
+                            v(control.0, control.1),
+                            s.threshold,
+                            -s.hysteresis,
                         );
                         let pair = (s.p, s.n);
                         let branch = self.core.switch_branches.get(&i);
                         let rows = branch.map_or(pair, |&row| (row, GROUND));
                         let dv = v(s.p, s.n);
-                        for (suffix, r, weight, slope) in [
-                            ("ron", s.ron, f, df),
-                            ("roff", s.roff, 1. - f, -df),
-                        ] {
+                        for (suffix, r, weight, slope) in
+                            [("ron", s.ron, f, df), ("roff", s.roff, 1. - f, -df)]
+                        {
                             let j = parts.label(&format!("{name}.{suffix}"), r);
                             if suffix == "ron" && branch.is_some() && r < s.branch_ron() {
                                 continue;
@@ -1159,6 +1237,7 @@ impl Circuit {
     }
 
     fn sens_selector(&self, output: Pair) -> Result<Vec<f64>> {
+        self.check_wire_adjoint()?;
         if !self.core.tlines.is_empty() {
             return Err(error("Tline parameter sensitivity is unsupported"));
         }
@@ -1183,6 +1262,7 @@ impl Circuit {
     // Mismatch validates its explicit axes separately and still uses every
     // fixed device's Jacobian and bias dependence.
     pub(super) fn check_full_sensitivity(&self) -> Result<()> {
+        self.check_wire_adjoint()?;
         self.reject_osdi_delay()?;
         for device in &self.core.devices {
             device.0.check_sensitivity()?;
@@ -1204,7 +1284,18 @@ impl Circuit {
     // Factor the unlimited, full-strength DC stamp at the settled switch state.
     // A linear circuit uses these same factors for its forward solve.
     fn dc_adjoint(&mut self, output: Pair, backend: &Backend) -> Result<(Vec<f64>, Vec<f64>)> {
-        self.dc_adjoint_with(output, backend, dc_solve)
+        let workers = self.workspace.lock().unwrap().workers;
+        self.dc_adjoint_with(output, backend, |a, rhs, bias, selector| {
+            if !crate::linear::partition_candidate(backend, a) {
+                return dc_solve(a, rhs, bias, selector);
+            }
+            let mut lu = crate::linear::LinearLu::factor(a, backend, workers)?;
+            let x = match bias {
+                Some(x) => x,
+                None => lu.solve(rhs)?,
+            };
+            Ok((x, lu.solve_transpose(&selector)?))
+        })
     }
 
     fn dc_adjoint_with(
@@ -1280,6 +1371,102 @@ impl Circuit {
                 parameters: parts.labels,
                 points: vec![point(None, y, derivatives)?],
             })
+        })
+    }
+
+    // Extra OSDI probes only for explicitly supplied diffusion geometry.
+    fn design_partials(&self, bias: &[f64], ac: bool) -> Result<Partials> {
+        let mut parts = self.sens_partials(bias, ac)?;
+        let mut extra = Partials::default();
+        for (name, device) in &self.core.sens_devices {
+            if let Device::Osdi(i) = *device {
+                let recipe = &self.core.recipes[i].0;
+                let axes: Vec<_> = ["as", "ad", "ps", "pd"]
+                    .into_iter()
+                    .filter(|axis| {
+                        recipe
+                            .instance
+                            .iter()
+                            .any(|(k, _)| k.eq_ignore_ascii_case(axis))
+                    })
+                    .collect();
+                if !axes.is_empty() {
+                    self.osdi_partials(
+                        i,
+                        self.instance_stencils(i, name, &axes)?,
+                        bias,
+                        ac,
+                        &mut extra,
+                    )?;
+                }
+            }
+        }
+        extra.route_rows(self);
+        for stamp in &mut extra.stamps {
+            stamp.param += parts.labels.len();
+        }
+        parts.stamps.extend(extra.stamps);
+        parts.labels.extend(extra.labels);
+        Ok(parts)
+    }
+
+    /// One DC bias and one factorization for all requested readouts.
+    pub fn dc_design(&self, outputs: &[Pair], backend: &Backend) -> Result<SensitivityTable> {
+        self.check_full_sensitivity()?;
+        let (&first, rest) = outputs
+            .split_first()
+            .ok_or_else(|| error("missing DC output"))?;
+        self.with_sweep_state(|c| {
+            let mut extra = rest
+                .iter()
+                .map(|&p| c.sens_selector(p))
+                .collect::<Result<Vec<_>>>()?;
+            let (x, h) = c.dc_adjoint_with(first, backend, |a, b, bias, v| {
+                dc_solve_many(a, b, bias, v, &mut extra)
+            })?;
+            let parts = c.design_partials(&x, false)?;
+            let points = outputs
+                .iter()
+                .zip(std::iter::once(h).chain(extra))
+                .map(|(&(p, n), h)| {
+                    let d = parts
+                        .dc_derivatives(&h)?
+                        .into_iter()
+                        .map(|v| Z::new(v, 0.))
+                        .collect();
+                    point(None, Z::new(voltage(&x, p) - voltage(&x, n), 0.), d)
+                })
+                .collect::<Result<_>>()?;
+            Ok(SensitivityTable {
+                parameters: parts.labels,
+                points,
+            })
+        })
+    }
+
+    /// One frequency, shared AC drive, one adjoint per output.
+    pub fn ac_design(
+        &self,
+        hz: f64,
+        outputs: &[Pair],
+        backend: &Backend,
+    ) -> Result<SensitivityTable> {
+        self.check_full_sensitivity()?;
+        let drive = self.ac_rhs(None)?;
+        let paths = outputs
+            .iter()
+            .map(|&p| self.ac_experiment(p, drive.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        let result = self.ac_experiments(
+            &[hz],
+            backend,
+            |c, bias| c.design_partials(bias, true),
+            |_, p, _| Ok(p),
+            |solve| paths.iter().map(solve).collect::<Result<Vec<_>>>(),
+        )?;
+        Ok(SensitivityTable {
+            parameters: result.parameters,
+            points: result.points.into_iter().flatten().collect(),
         })
     }
 
@@ -1375,9 +1562,14 @@ impl Circuit {
                 |worker, _, hz, lu, work, _| {
                     let mut last_output = None;
                     let mut h = Vec::new();
+                    let mut drive = Vec::new();
+                    let mut x = Vec::new();
                     sample(&mut |path| {
-                        let mut x = path.rhs.clone();
-                        lu.solve(&mut x, work);
+                        if drive != path.rhs {
+                            drive.clone_from(&path.rhs);
+                            x.clone_from(&drive);
+                            lu.solve(&mut x, work);
+                        }
                         if last_output != Some(path.output) {
                             h.clone_from(&path.selector);
                             lu.solve_transpose(&mut h, work);
@@ -2063,7 +2255,9 @@ Q1 out_p b e 0 npn_mod
         }
         for r in [0., -0., -10., -1e-10, 5e-324, 1e-20, 1e-15, 1e-10, 1e-6] {
             let c = parse_netlist(&format!("I1 0 a 1\nR1 a 0 {r:e}")).unwrap();
-            let t = c.dc_sensitivity((c.node("a").unwrap(), GROUND), &Backend::Auto).unwrap();
+            let t = c
+                .dc_sensitivity((c.node("a").unwrap(), GROUND), &Backend::Auto)
+                .unwrap();
             assert_eq!(t.points[0].output.re, r);
             assert_eq!(t.points[0].derivatives[1].re, 1.);
         }

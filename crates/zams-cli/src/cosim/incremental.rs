@@ -173,7 +173,9 @@ pub(super) fn run(
             Ok(image)
         }) {
             Ok(image) => trial.replay = Some(image),
-            Err(e) => eprintln!("incremental checkpoint rejected: {e}"),
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "incremental checkpoint rejected: {e}");
+            }
         }
     }
     let mut hit = trial.replay.is_some();
@@ -190,7 +192,10 @@ pub(super) fn run(
         {
             // Discard all partially installed latches, solver state and
             // staged output. The new exchange also starts a fresh peer.
-            eprintln!("incremental prefix diverged, running cold: {e}");
+            let _ = writeln!(
+                std::io::stderr(),
+                "incremental prefix diverged, running cold: {e}"
+            );
             hit = false;
             let mut fresh = session.bind(decks, flags, true, 0)?;
             fresh.key = key;
@@ -232,7 +237,8 @@ pub(super) fn run(
     if let RecordingMode::Stage(Some(buffer)) = recording.mode {
         std::io::stdout().lock().write_all(&buffer)?;
     }
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr(),
         "incremental cache_hit={hit} checkpoints_saved={} verify_cold_0_ulp={verified}",
         u8::from(!hit)
     );

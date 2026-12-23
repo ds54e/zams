@@ -12,6 +12,7 @@ module zams_cosim_harness;
     integer drive_changes;
     time tick;
     localparam integer max_drive_changes = 64;
+    reg [511:0] layout_sha;
     integer stdin_fd;
     time delay_ticks;
 
@@ -45,6 +46,12 @@ module zams_cosim_harness;
         `else
         stdin_fd = 32'h80000000;
         `endif
+        $display("\n@OFFER@");
+        $fflush();
+        if ($fscanf(stdin_fd, "%s", layout_sha) != 1 || layout_sha !== "@DIGEST@")
+            $fatal(1, "V3 layout digest mismatch");
+        $display("\nZAMS_COSIM_RUNNER_V3 @DIGEST@");
+        $fflush();
         `endif
         forever begin
             tick = $time / quantum_fs;

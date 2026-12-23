@@ -1,0 +1,7 @@
+{
+  "sample_ps": 5, "tr_ps": 2,
+  "a2d": [{"port":"full","node":"out","low_ratio":0.997,"high_ratio":0.999}],
+  "d2a": [{"port":"gate","node":"gate"}],
+  "d2a_real": [{"port":"model_out","node":"rn","r_ohm":1}],
+  "probes": ["out"]
+}

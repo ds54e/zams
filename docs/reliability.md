@@ -1,0 +1,57 @@
+# Reliability analysis
+
+## Fixed-budget rare-event campaigns
+
+For a synthetic standard normal, use a deck with `V1 out 0 {agauss(0,1,1)}` and `R1 out 0 1k`. Put a title on the first line. Run the following in the directory containing the deck.
+
+```sh
+zams pvt mc --high-sigma --netlist normal.sp --analysis dc --probe 'v(out)' \
+  --spec 'v(out) < 6' --runs 4096 --seed 34 --threads 4 --campaign rare
+```
+
+The target is the joint probability of **any** specification failing at a point. Give both sides of a window as separate specs. Read `rare/report.json`. A verified estimate can exceed the design's allowed failure probability. Compare its upper confidence limit against the design requirement. A one-sided Gaussian 6σ tail is about 9.866e-10.
+
+The pilot relinearizes the signed margin in independent Gaussian coordinates. DC and transient probes use mismatch sensitivities where available. For transient crossing time add `--threshold V` with a single voltage probe. For delay also supply `--trigger 'v(in)'`. The direction, occurrence and trigger options follow `mismatch tran`. Timing uses the TR-BDF2 mismatch mesh. Measurements and unsupported sensitivities use paired differences. Spectre uniform and truncated draws use inverse CDF mapping. Correlated Gaussian vectors require explicit unbounded truncation (`truncate tr=-1`).
+
+After finding a boundary, the pilot checks both sides of up to 32 coordinate axes at 3, 4.5, 6 and 6.5 standard deviations. It also checks the opposite direction and 160 scaled Gaussian draws across both half-spaces. A failure outside all modeled half-spaces gives `unmodeled_region`. A failed solve or non-finite result takes precedence and gives `solver_failures`. These checks contribute no samples to the final estimate or its failure counts.
+
+The final fixed sample uses an independent stream, 10% nominal draws and 90% split equally between shifted centers. Every component has identity covariance. Each failure contributes the nominal density divided by the full mixture density, divided by N. The report gives the failing-weight Kish ESS, a log-scale normal 95% interval and its width in Gaussian standard deviations. ESS below 50, width above 0.25, unresolved draws, unsupported laws or a failed pilot produce an inconclusive report and nonzero exit. The two failure bounds count every unresolved draw as passing or failing. Zero sampled failures alone cannot establish zero risk. A finite pilot can miss disconnected regions. Include known modes explicitly and validate against independent data.
+
+Resume requires the same proposal, method, specs and budget. Choose N before running. Repeatedly extending a run until its interval meets a target invalidates nominal coverage. With `--scaled-sigma`, N is divided among unweighted scales 2, 3 and 4. The fit uses `ln P = a + b ln s - c/s²`. A zero count can prevent a fit. Extrapolation always exits inconclusive.
+
+## Dynamic limits and aging
+
+Use `.assert v(g,s) 1.2` for an absolute limit, `.assert v(g,s) max=1.2` for a signed ceiling or `.assert v(g,s) min=-0.3` for a signed floor. `sim --soa` reports the resolved peak, time and verdict. Mandatory assertions exit nonzero on excess or unknown time resolution, including when a command-line probe overrides advisory `.soa` cards. This applies to each transient MC trial and to netlist runs with `wave four`, `wave fft`, `mismatch tran` and transient `sens`.
+
+Run `zams sim --soa --netlist stress.sp --aging law.txt --thermal-history die.csv` for one MOS instance in a single transient. The following synthetic coefficients illustrate the file format only. Supply calibrated values and validity bounds for the device.
+
+```text
+device=M1
+mechanism=BTI
+polarity=nmos
+A=0.2 V/s^n
+Ea=0.025851999786435 eV
+gamma=1 1/V
+n=0.5 1
+Vmin=0 V
+Vmax=2 V
+Tmin=250 K
+Tmax=400 K
+lifetime=1 s
+```
+
+The BTI rate is `A exp(gamma |Vgs| - Ea/(kB T))`. **BTI recovery is unmodeled.** HCI uses `|Vds|` and multiplies the rate by the magnitude of the measured drain current. Set `mechanism=HCI`, give A in `V/A/s^n`, and add `current=i(Vsense)`, `Imin=0 A` and a calibrated `Imax` in A. Connect the sense branch in series with the drain. A, Ea and gamma must be positive and `0 < n <= 1`.
+
+Use CSV headed `device,time_s,temperature_K` with strictly increasing samples for the named device from zero through stop. Temperatures are absolute kelvin and interpolated linearly. Alternatively use `device,ambient_K,rth_K/W,cth_J/K,power_W` with a single device row to solve a die tile on the live mesh with user-specified heat input. This one-way thermal model assumes constant dissipated power.
+
+On accepted steps the solver integrates `r^(1/n)` by adaptive Gauss–Legendre quadrature and scales the integral by lifetime divided by simulated duration. This assumes repeated stress cycles. Quadrature accuracy applies to the dense trajectory. If the solver cannot resolve the transient drive, aging reports `time_resolved=false` and `UNKNOWN` and exits nonzero even without assertions. Treat any reported numbers in that case as diagnostic only.
+
+For accumulated damage `D`, the reported `delvto` is the signed increment applied to increase the magnitude of the threshold voltage. Its sign depends on how the model uses the shift.
+
+| Model | NMOS | PMOS | Where the shift is added |
+|---|---|---|---|
+| MOS1 (level 1) | `+D^n` | `-D^n` | Signed `VTO` |
+| Berkeley BSIM4 (levels 14 and 54, `bsim4_ecl` or `bsim4`) | `+D^n` | `-D^n` | Signed `VTH0` |
+| PSP103 (level 103.6, `psp103va`, `psp103tva` or `pspnqs103va`) | `+D^n` | `+D^n` | Polarity-normalized flat-band voltage `VFB_T` |
+
+The aging law's `polarity` must match the device even when both polarities use the same sign. Aging rejects other descriptors, including BSIM-CMG, because their `delvto` sign has not been verified. The aged simulation adds the increment to existing model and instance shifts, including the `delvt0` alias. Native models must support the instance parameter. Check both fresh and aged results. Only mandatory assertions determine the limit exit status.

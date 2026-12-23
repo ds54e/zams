@@ -112,7 +112,7 @@ impl Models {
                 ),
             );
             if self.warned_models.insert(warning.clone()) {
-                eprintln!("warning: {warning}");
+                let _ = writeln!(std::io::stderr(), "warning: {warning}");
             }
         }
 
