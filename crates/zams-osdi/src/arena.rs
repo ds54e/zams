@@ -2785,13 +2785,13 @@ impl OsdiArena {
     fn load_densities(&self, hz: f64, psd: &mut [f64], log_density: &mut Vec<f64>) -> Result<()> {
         self.load_native_densities(hz, psd, log_density)?;
         for (source, p) in psd.iter_mut().enumerate() {
-            // A compact model can sign flicker power with branch current.
-            // Orientation belongs to the terminals, not the scalar PSD.
+            // A typed power law can sign flicker with branch current.
+            // A sampled spectrum without a law must itself be nonnegative.
             let desc = self.model();
-            if desc
-                .noise
-                .get(source)
-                .is_some_and(|entry| matches!(entry.transfer, crate::noise::NoiseTransfer::Flicker))
+            if desc.load_noise_params.is_some()
+                && desc.noise.get(source).is_some_and(|entry| {
+                    matches!(entry.transfer, crate::noise::NoiseTransfer::Flicker)
+                })
                 || (desc.name.eq_ignore_ascii_case("r3_cmc")
                     && desc.noise_sources[source].0 == "body 1/f noise")
             {
@@ -2801,7 +2801,7 @@ impl OsdiArena {
                 }
             }
             if !p.is_finite() || *p < 0. {
-                return Err(invalid(format!(
+                return Err(OsdiError::NoiseDensity(format!(
                     "noise source {source} at {hz} Hz has PSD {p}"
                 )));
             }
@@ -2902,7 +2902,26 @@ impl OsdiArena {
 
     /// A complete set of typed flicker laws with KCL terminals.
     pub fn supports_power_laws(&self) -> bool {
-        self.model().pure_power_laws()
+        let m = self.model();
+        m.load_noise_params.is_some()
+            && m.noise.iter().all(|s| match s.transfer {
+                crate::noise::NoiseTransfer::Flicker => m.kcl(s),
+                crate::noise::NoiseTransfer::Kcl => true,
+                _ => false,
+            })
+    }
+
+    pub fn supports_clocked_noise(&self) -> bool {
+        use crate::noise::NoiseTransfer::*;
+        let m = self.model();
+        m.typed_noise
+            && !self.lib.is_pinned_psp103(&m.name)
+            && !self.supports_bsim4_noise()
+            && m.noise.iter().all(|s| match s.transfer {
+                Flicker | Colored => m.kcl(s),
+                Kcl => true,
+                _ => false,
+            })
     }
 
     /// Verify from the descriptor that every noise law is white at every bias.
@@ -2950,13 +2969,26 @@ impl OsdiArena {
     /// Load one-sided white spectra at a frozen bias. Restore native history
     /// on both success and failure so sampling never advances a transient.
     pub fn white_noise(&mut self, v: &[f64], time: f64) -> Result<crate::WhiteNoiseSample> {
-        self.sample_noise(v, time, false)
+        self.sample_noise(v, time, false, None)
+    }
+
+    pub fn clocked_noise(
+        &mut self,
+        v: &[f64],
+        time: f64,
+        low: f64,
+        high: f64,
+    ) -> Result<crate::WhiteNoiseSample> {
+        if !(low > 0. && low <= high && high.is_finite()) {
+            return Err(invalid("invalid transient noise band"));
+        }
+        self.sample_noise(v, time, false, Some((low, high)))
     }
 
     /// Frequency-domain adjoints already include internal flow equations.
     pub fn periodic_noise(&mut self, v: &[f64], time: f64) -> Result<crate::WhiteNoiseSample> {
         self.check_small_signal()?;
-        self.sample_noise(v, time, true)
+        self.sample_noise(v, time, true, None)
     }
 
     fn sample_noise(
@@ -2964,6 +2996,7 @@ impl OsdiArena {
         v: &[f64],
         time: f64,
         spectral: bool,
+        band: Option<(f64, f64)>,
     ) -> Result<crate::WhiteNoiseSample> {
         let desc = self.model();
         if !desc.noise_sources.is_empty() && !desc.typed_noise {
@@ -2997,13 +3030,50 @@ impl OsdiArena {
                 &self.scatter,
                 (!spectral).then(|| self.storage.values(self.model().layout.jac[0])),
                 &density,
+                !self.supports_bsim4_noise() && !self.lib.is_pinned_psp103(&desc.name),
                 params.as_ref().map(|(p, e)| (p.as_slice(), e.as_slice())),
             )?;
             if let Some((_, exponents)) = params {
                 sample.bsim4_channel = self.bsim4_channel_noise(&density, &exponents)?;
             }
             sample.drain_gate = self.drain_gate()?;
-            if !spectral && sample.drain_gate.is_some() {
+            if let Some((low, high)) = band {
+                let desc = self.model();
+                use crate::noise::NoiseTransfer::*;
+                let row = |n| {
+                    if n == GROUND {
+                        Ok(GROUND)
+                    } else {
+                        self.scatter.external_node(n as usize)
+                    }
+                };
+                let mut indices = Vec::new();
+                for s in &desc.noise {
+                    if matches!(s.transfer, Colored)
+                        || (matches!(s.transfer, Flicker) && desc.load_noise_params.is_none())
+                    {
+                        indices.push(s.index);
+                        sample.tables.push((
+                            row(s.nodes.node_1)?,
+                            row(s.nodes.node_2)?,
+                            Vec::new(),
+                        ));
+                    }
+                }
+                self.load_densities(high, &mut density, &mut logs)?;
+                let mut f = low;
+                loop {
+                    self.load_densities(f, &mut density, &mut logs)?;
+                    for (table, &i) in sample.tables.iter_mut().zip(&indices) {
+                        table.2.push(density[i]);
+                    }
+                    if indices.is_empty() || f >= high / 4. {
+                        break;
+                    }
+                    f = (f * 10f64.sqrt()).min(high / 4.);
+                }
+            }
+            if !spectral && band.is_none() && sample.drain_gate.is_some() {
                 return Err(OsdiError::UnsupportedFeature(
                     "TNOIMOD=2 requires signed frequency projection".into(),
                 ));

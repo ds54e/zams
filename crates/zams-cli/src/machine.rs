@@ -149,6 +149,7 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
             "--cmin requires a transient solve because capacitors carry no DC current".into(),
         );
     }
+    let lut = command == "dc" && has("--gm-id");
     let sweep = has("--sweep");
     let ie_report = has("--ie-report");
     let help = has("--help") || has("-h");
@@ -195,6 +196,10 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
             }
             if command == "cosim" && path.extension().is_some_and(|s| s == "events") {
                 result.extend(["--event-log".into(), file]);
+                continue;
+            }
+            if lut && path.extension().is_some_and(|s| s == "mat" || s == "npy") {
+                result.extend(["-o".into(), file]);
                 continue;
             }
             let flag = match (command.as_str(), FileKind::parse(path)?) {
@@ -281,7 +286,7 @@ fn token<'a>(j: &mut Json<'a>) -> Result<&'a str> {
     j.skip_value(80)?;
     Ok(s[..s.len() - j.rest().len()].trim_end())
 }
-fn object(text: &str) -> Result<Fields<'_>> {
+pub(crate) fn object(text: &str) -> Result<Fields<'_>> {
     let mut fields = Fields::new();
     let mut j = Json::new(text, "command report");
     j.object(|key, j| {
@@ -293,7 +298,7 @@ fn object(text: &str) -> Result<Fields<'_>> {
     }
     Ok(fields)
 }
-fn array(text: &str) -> Result<Vec<&str>> {
+pub(crate) fn array(text: &str) -> Result<Vec<&str>> {
     let mut j = Json::new(text, "result array");
     let items = j.array(token)?;
     if !j.rest().is_empty() {
@@ -379,6 +384,9 @@ fn table(
             .filter_map(|c| c.point)
             .collect();
         let priority = |i: usize| {
+            if names.last().is_some_and(|s| s == "verdict") && names.iter().any(|s| s == "spec") {
+                return rows[i].ends_with(r#""FAIL"]"#);
+            }
             failed.contains(&i)
                 || ["\"FAIL\"", "\"failed\"", "\"OPTIMISTIC\""]
                     .iter()

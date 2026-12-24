@@ -266,7 +266,7 @@ Qualification covers extracted SPICE cases from Magic and KLayout and a Zams DSP
 
 ## Recordings and restart
 
-- `sim --wave-out out.zwf` stores indexed XWF2 (requires `--probe` or a deck `.print`, `.save`, or `.probe` card; `.meas` alone selects no signals). `--wave-grid print` is the default; `accepted` includes initial bias and accepted solver endpoints (prefer in-deck `.meas tran` or `--wave-grid accepted` for tight crossing times). The grid also applies to `--raw-out`. [Query](cli.md#waveforms) returns samples. Zoom returns bounds and accepts an empty window.
+- `sim --wave-out out.zwf` stores indexed XWF2 (requires `--probe` or a deck `.print`, `.save`, or `.probe` card; `.meas` alone selects no signals). `--wave-grid print` is the default; `accepted` includes initial bias and accepted solver endpoints (prefer in-deck `.meas tran` or `--wave-grid accepted` for tight crossing times). The grid also applies to `--raw-out`. At an accepted switch event, RAW keeps the settled value and XWF2 records both sides of the discontinuity. [Query](cli.md#waveforms) returns samples. Zoom returns bounds and accepts an empty window.
 - Use `--raw-out out.raw` for SPICE3 binary plots, adding `--raw-ascii` for text. Direct `-o out.fst` requires a single transient trace. Use RAW for waveform plots and JSON for STB, XF and RF.
 - For one transient, `sim --save-state state.bin --save-at 1e-9` saves at the first accepted endpoint at or after the target. `--restart state.bin` emits samples strictly after it. Keep solver settings fixed.
 

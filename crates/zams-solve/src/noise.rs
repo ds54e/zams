@@ -70,8 +70,8 @@ pub(crate) fn wiener(seed: u64, source: u64, mut start: f64, end: f64) -> i128 {
 
 // Two corners per decade, down to 1e-9 fmax (well below the lowest
 // resolvable frequency even at the ten-million-cell horizon).
-const POLES: usize = 19;
-const LOG_STEP: f64 = std::f64::consts::LN_10 / 2.;
+pub(crate) const POLES: usize = 19;
+pub(crate) const LOG_STEP: f64 = std::f64::consts::LN_10 / 2.;
 static POLE: std::sync::LazyLock<[(f64, f64); POLES]> = std::sync::LazyLock::new(|| {
     std::array::from_fn(|j| {
         let r = (-LOG_STEP * j as f64).exp();
@@ -83,12 +83,12 @@ static POLE: std::sync::LazyLock<[(f64, f64); POLES]> = std::sync::LazyLock::new
 #[derive(Clone, Debug)]
 pub(crate) struct Bank {
     state: [f64; POLES],
-    weights: [f64; POLES],
+    pub(crate) weights: [f64; POLES],
     exp: f64,
 }
 
 impl Bank {
-    fn new(exp: f64, fmax: f64) -> crate::Result<Self> {
+    pub(crate) fn new(exp: f64, fmax: f64) -> crate::Result<Self> {
         NoiseCell::width(fmax)?;
         if !(0.0..2.0).contains(&exp) {
             return Err(crate::error("transient flicker requires 0 <= exponent < 2"));
@@ -179,6 +179,67 @@ impl Bank {
     }
 }
 
+pub(crate) struct ClockSources {
+    pub band: (f64, f64),
+    pub laws: Vec<(crate::Node, crate::Node, crate::PowerLaw)>,
+    pub pairs: Vec<(usize, zams_osdi::DrainGate)>,
+    pub tables: Vec<(u32, u32, Vec<f64>)>,
+}
+
+fn unresolved(s: impl Into<String>) -> crate::api::AmsError {
+    crate::api::AmsError::NoiseUnresolved(s.into())
+}
+
+impl Bank {
+    // Relative NNLS by cyclic coordinate descent. Each column is the
+    // exact sampled OU spectrum, normalized by the requested PSD.
+    fn fit(low: f64, high: f64, psd: &[f64]) -> crate::Result<Self> {
+        let mut bank = Self::new(1., high)?;
+        bank.weights.fill(0.);
+        if psd.iter().all(|&p| p == 0.) {
+            return Ok(bank);
+        }
+        if psd.contains(&0.) || low > high / 4. {
+            return Err(unresolved("no passive fit over transient noise band"));
+        }
+        let mut residual = vec![1.; psd.len()];
+        let mut f = low;
+        let rows: Vec<[f64; POLES]> = psd
+            .iter()
+            .map(|&p| {
+                let sin = (std::f64::consts::FRAC_PI_2 * f / high).sin();
+                f = (f * 10f64.sqrt()).min(high / 4.);
+                std::array::from_fn(|j| {
+                    let (a, s) = POLE[j];
+                    s * s / ((1. - a).powi(2) + 4. * a * sin * sin) / high / p
+                })
+            })
+            .collect();
+        for _ in 0..256 {
+            for j in 0..POLES {
+                let mut dot = 0.;
+                let mut norm = 0.;
+                for (r, row) in residual.iter().zip(&rows) {
+                    dot += r * row[j];
+                    norm += row[j] * row[j];
+                }
+                let delta = (dot / norm).max(-bank.weights[j]);
+                bank.weights[j] += delta;
+                for (r, row) in residual.iter_mut().zip(&rows) {
+                    *r -= delta * row[j];
+                }
+            }
+            if residual.iter().all(|r| (1. - r).log10().abs() <= 0.05) {
+                for w in &mut bank.weights {
+                    *w = w.sqrt();
+                }
+                return Ok(bank);
+            }
+        }
+        Err(unresolved("passive noise fit exceeds 0.5 dB"))
+    }
+}
+
 /// Held current and standardized OU states at the accepted cell boundary.
 #[derive(Clone, Debug)]
 pub(crate) struct NoiseCell {
@@ -192,6 +253,7 @@ pub(crate) struct NoiseCell {
     pub current: std::sync::Arc<[f64]>,
     pub max_c2: f64,
     pub banks: std::sync::Arc<[Bank]>,
+    pub fitted: std::sync::Arc<[Bank]>,
 }
 
 impl NoiseCell {
@@ -230,10 +292,23 @@ impl NoiseCell {
         }
     }
 
-    pub fn freeze(
+    #[cfg(test)]
+    fn freeze(
         circuit: &crate::Circuit,
         seed: u64,
         fmax: f64,
+        scale: f64,
+        time: f64,
+        x: &[f64],
+        held: Option<&Self>,
+    ) -> crate::Result<Self> {
+        Self::freeze_band(circuit, seed, (fmax, None, &[]), scale, time, x, held)
+    }
+
+    pub fn freeze_band(
+        circuit: &crate::Circuit,
+        seed: u64,
+        (fmax, stop, names): (f64, Option<f64>, &[String]),
         scale: f64,
         time: f64,
         x: &[f64],
@@ -257,6 +332,7 @@ impl NoiseCell {
                 scale,
                 current: vec![0.; x.len()].into(),
                 banks: Default::default(),
+                fitted: Default::default(),
                 max_c2: 0.,
             });
         }
@@ -272,25 +348,84 @@ impl NoiseCell {
         let mut current = vec![0.; x.len()];
         // One-sided PSD S gives Var[i] = S/(2*delta) = S*fmax.
         let amplitude = fmax.sqrt();
+        let low = stop.map_or(0., f64::recip).max(fmax * 1e-9).min(fmax);
+        let mut clock = ClockSources {
+            band: (low, fmax),
+            laws,
+            pairs: vec![],
+            tables: vec![],
+        };
         let max_c2 = circuit.scatter_white_noise(
             time,
             x,
             &sources,
-            Some(&mut laws),
+            Some(&mut clock),
             &mut current,
             |source, psd| (psd.sqrt() * amplitude) * normal(mix(key ^ mix(source))) * scale,
         )?;
         if held.is_some_and(|cell| {
-            cell.banks.len() != laws.len() || !(cell.index..=cell.index + 1).contains(&index)
+            cell.banks.len() != clock.laws.len()
+                || cell.fitted.len() != clock.tables.len()
+                || !(cell.index..=cell.index + 1).contains(&index)
         }) {
             return Err(crate::error(
                 "discontinuous transient flicker source history",
             ));
         }
+        let mut add = |n: u32, value: f64| {
+            if n != u32::MAX {
+                let row = circuit.residual_row(crate::Node(n as usize));
+                if row != crate::GROUND {
+                    current[row.0] += value;
+                }
+            }
+        };
+        for (i, pair) in clock.pairs {
+            let name = names.get(i).map_or("OSDI", String::as_str);
+            if std::f64::consts::TAU * fmax * pair.tau > 0.1 {
+                return Err(unresolved(format!(
+                    "TNOIMOD=2 instance {name} [{i}] tau={} s: lower fmax (2π fmax tau > 0.1)",
+                    pair.tau
+                )));
+            }
+            if held.is_none() {
+                eprintln!("warning: TNOIMOD=2 instance {name} [{i}] tau={} s, centered gate difference accurate up to {} Hz",pair.tau,fmax/10.);
+            }
+            let stream = mix(draw_seed ^ 0x434f_5252_454c_4154 ^ mix(i as u64));
+            let w = |k| normal(mix(stream ^ mix(k))) * amplitude * scale;
+            let d = pair.drain_amplitude * w(index);
+            let g = pair.gate_amplitude
+                * (pair.tau / width)
+                * (w(index + 1) - w(index.wrapping_sub(1)))
+                * 0.5;
+            add(pair.drain, d);
+            add(pair.gate, g);
+            add(pair.source, -d - g);
+        }
+        if !clock.tables.is_empty() && stop.is_none() {
+            return Err(crate::error(
+                "fitting a 1/f or tabulated noise source requires noise_stop",
+            ));
+        }
+        let mut fitted = Vec::new();
+        for (i, (p, n, psd)) in clock.tables.into_iter().enumerate() {
+            let mut bank = Bank::fit(low, fmax, &psd)?;
+            if let Some(cell) = held {
+                bank.state = cell.fitted[i].state;
+            }
+            let stream = mix(mix(draw_seed ^ 0x5441_424c_455f_4f55) ^ mix(i as u64));
+            let value = bank.sample(stream, index, held.map(|c| c.index)) * scale;
+            fitted.push(bank);
+            if p != n {
+                add(p, value);
+                add(n, -value);
+            }
+        }
+        let laws = clock.laws;
         let mut banks = Vec::with_capacity(laws.len());
         for (i, (p, n, law)) in laws.into_iter().enumerate() {
             if !law.pwr.is_finite() || law.pwr < 0. {
-                return Err(crate::error("invalid transient flicker power"));
+                return Err(unresolved("invalid transient flicker power"));
             }
             let mut bank = match held.map(|cell| &cell.banks[i]) {
                 Some(b) if b.exp == law.exp => b.clone(),
@@ -327,6 +462,7 @@ impl NoiseCell {
             scale,
             current: current.into(),
             banks: banks.into(),
+            fitted: fitted.into(),
             max_c2,
         })
     }

@@ -8,6 +8,8 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
+    NonMonotone,
+    CurvedBoundary,
     LowEss,
     WideCi,
     NoGradient,
@@ -18,6 +20,8 @@ pub enum Reason {
 impl Reason {
     pub fn label(self) -> &'static str {
         match self {
+            Self::NonMonotone => "non_monotone",
+            Self::CurvedBoundary => "curved_boundary",
             Self::LowEss => "low_ess",
             Self::WideCi => "wide_ci",
             Self::NoGradient => "no_gradient",
@@ -140,6 +144,12 @@ impl Proposal {
         // Check the whole pilot, including the forward half-space. Keep going
         // after a miss so a later solver failure still takes precedence.
         self.centers.push(x.clone());
+        self.audit(&x, value)
+    }
+
+    /// Check for failures outside the proposal's modeled half spaces.
+    pub fn audit(&self, x: &[f64], value: impl Fn(&[f64]) -> Option<f64>) -> Result<(), Reason> {
+        use Reason::*;
         let mut result = Ok(());
         let mut check = |z: &[f64]| {
             let Some(margin) = value(z).filter(|v| v.is_finite()) else {
@@ -262,7 +272,7 @@ impl Moments {
     }
 }
 
-fn beta(p: f64) -> f64 {
+pub fn beta(p: f64) -> f64 {
     let (mut lo, mut hi) = (0_f64, 39.);
     for _ in 0..64 {
         let mid = (lo + hi) * 0.5;

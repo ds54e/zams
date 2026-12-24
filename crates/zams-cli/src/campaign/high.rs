@@ -12,8 +12,8 @@ pub(super) const SCALES: [f64; 3] = [2., 3., 4.];
 pub(super) struct Sampling {
     pub proposal: Proposal,
     pub scaled: bool,
-    sites: DrawSites,
-    keys: Vec<u64>,
+    pub(super) sites: DrawSites,
+    pub(super) keys: Vec<u64>,
     lower: Option<Vec<Vec<f64>>>,
 }
 
@@ -55,27 +55,8 @@ impl Point<'_> {
         seed: u64,
         scaled: bool,
     ) -> Result<()> {
-        let ledger = DrawLedger::latent(Default::default());
-        let deck = self.plan.latent_trial(self.index, &ledger)?;
-        crate::sim::noise::reject_unsupported(&deck, "high-sigma")?;
-        let sites = ledger.sites();
-        let mut keys: Vec<_> = sites.labels.keys().copied().collect();
-        keys.sort_by_key(|k| &sites.labels[k]);
-        let mut proposal = Proposal::new(seed, keys.len());
-        let lower = if let Some(r) = sites.correlation(&keys) {
-            crate::spectre::statistics::cholesky(keys.len(), |i, j| r[i][j])
-                .ok_or("unsupported_distribution: invalid correlation")?
-                .into()
-        } else {
-            None
-        };
-        let mut sampling = Sampling {
-            proposal: Proposal::new(seed, keys.len()),
-            keys,
-            sites,
-            lower,
-            scaled,
-        };
+        let mut sampling = self.distribution(seed, scaled)?;
+        let mut proposal = Proposal::new(seed, sampling.keys.len());
         if sampling.unsupported() {
             proposal.veto = Some(Reason::UnsupportedDistribution);
         } else if !scaled {
@@ -137,11 +118,36 @@ impl Point<'_> {
         Ok(())
     }
 
-    fn adjoint(&self, sampling: &Sampling, x: &[f64], probe: &str) -> Result<Vec<f64>> {
+    pub(super) fn distribution(&self, seed: u64, scaled: bool) -> Result<Sampling> {
+        let ledger = DrawLedger::latent(Default::default());
+        let deck = self.plan.latent_trial(self.index, &ledger)?;
+        crate::sim::noise::reject_unsupported(&deck, "high-sigma")?;
+        let sites = ledger.sites();
+        let mut keys: Vec<_> = sites.labels.keys().copied().collect();
+        keys.sort_by_key(|k| &sites.labels[k]);
+
+        let lower = if let Some(r) = sites.correlation(&keys) {
+            crate::spectre::statistics::cholesky(keys.len(), |i, j| r[i][j])
+                .ok_or("unsupported_distribution: invalid correlation")?
+                .into()
+        } else {
+            None
+        };
+        Ok(Sampling {
+            proposal: Proposal::new(seed, keys.len()),
+            keys,
+            sites,
+            lower,
+            scaled,
+        })
+    }
+
+    pub(super) fn adjoint(&self, sampling: &Sampling, x: &[f64], probe: &str) -> Result<Vec<f64>> {
         let flags = &self.corner.flags;
         let command = match flags["--analysis"].as_str() {
             "dc" => "dcmatch",
             "tran" => "tranmatch",
+            "ac" if flags.contains_key("--extract") => "acmatch",
             _ => return Err("use paired AC".into()),
         };
         let ledger = sampling.inject(x);

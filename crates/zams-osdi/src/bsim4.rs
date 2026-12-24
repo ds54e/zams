@@ -112,7 +112,7 @@ impl OsdiArena {
     pub(super) fn bsim4_flicker_disabled(&mut self) -> bool {
         (self.lib.sha256() == Some(ARCHIVE_SHA256) || self.is_berkeley_bsim4())
             && self.supports_bsim4_noise()
-            && matches!(self.get_int_param(ParamScope::Model, "tnoimod"), Ok(0 | 1))
+            && matches!(self.get_int_param(ParamScope::Model, "tnoimod"), Ok(0..=2))
             && matches!(self.get_int_param(ParamScope::Model, "fnoimod"), Ok(0))
             && matches!(self.get_real_param(ParamScope::Model, "kf"), Ok(0.))
     }

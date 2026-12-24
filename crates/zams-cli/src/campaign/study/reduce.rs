@@ -132,7 +132,21 @@ pub(super) fn report(
     snapshots: &[Snapshot],
     readers: &[LedgerReader],
     dir: &Path,
+    manifest: &Path,
 ) -> Result<ExitCode> {
+    let layouts = s
+        .tests
+        .iter()
+        .map(|test| {
+            test.options
+                .get("--parasitics")
+                .map(|file| manifest.with_file_name(file).canonicalize())
+                .transpose()
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut matrix = Vec::new();
+    let columns="point,corner,temp_c,spec,min,max,trials,passed,yield,ci_lo,ci_hi,confidence,mean,sigma,cpk,worst_margin,unresolved,coverage,soa,layout,verdict";
+    let mut matrix_csv = format!("{columns}\n");
     let maps = storage::coordinates(snapshots)?;
     let mut overall = vec![Stats::default(); s.specs.len()];
     let mut worst = vec![None::<(u64, f64, usize)>; s.specs.len()];
@@ -213,7 +227,70 @@ pub(super) fn report(
             if worst[j].is_none_or(|old| score < old) {
                 worst[j] = Some(score)
             }
-            specs.push(format!("{{{}}}", v.json(l)));
+            let summary = format!("{{{}}}", v.json(l));
+            if crate::outcome::json() {
+                let fields = crate::machine::object(&summary)?;
+                let [lo, hi] = super::super::stop::interval(v.trials, v.passed, v.unresolved, 0.05);
+                let verdict = if v.passed + v.unresolved < v.trials {
+                    "FAIL"
+                } else if v.unresolved != 0 {
+                    "INCONCLUSIVE"
+                } else {
+                    "PASS"
+                };
+                let test = s
+                    .tests
+                    .iter()
+                    .position(|t| t.name == l.test)
+                    .ok_or("missing test")?;
+                let layout = match &layouts[test] {
+                    None => "schematic",
+                    Some(path) => snapshots[test].points[indices[test]]
+                        .files
+                        .iter()
+                        .find(|(p, _)| p == path)
+                        .map(|(_, hash)| hash.as_str())
+                        .ok_or("missing extraction fingerprint")?,
+                };
+                let row = |json| {
+                    let quote = |s: &str| crate::analysis::hb::quoted(s, json);
+                    let cell = |s: &str| {
+                        if !json && s == "null" {
+                            String::new()
+                        } else {
+                            s.to_owned()
+                        }
+                    };
+                    [
+                        i.to_string(),
+                        quote(&p.corner),
+                        p.temperature.to_string(),
+                        quote(&l.name),
+                        cell(&crate::json_number(l.min)),
+                        cell(&crate::json_number(l.max)),
+                        v.trials.to_string(),
+                        v.passed.to_string(),
+                        fields["yield"].into(),
+                        lo.to_string(),
+                        hi.to_string(),
+                        "0.95".into(),
+                        cell(fields["mean"]),
+                        cell(fields["sigma"]),
+                        cell(fields["cpk"]),
+                        cell(fields["worst_margin"]),
+                        v.unresolved.to_string(),
+                        ((v.trials - v.unresolved) as f64 / v.trials as f64).to_string(),
+                        quote("not_checked"),
+                        quote(layout),
+                        quote(verdict),
+                    ]
+                    .join(",")
+                };
+                matrix.push(format!("[{}]", row(true)));
+                matrix_csv.push_str(&row(false));
+                matrix_csv.push('\n');
+            }
+            specs.push(summary);
         }
         let metrics = s
             .tests
@@ -270,6 +347,20 @@ pub(super) fn report(
             .map_err(crate::outcome::output)?;
         crate::outcome::artifact(&path, &path, true).map_err(crate::outcome::output)?;
     }
-    writeln!(crate::outcome::stdout(), "{json}")?;
+    if crate::outcome::json() {
+        let path = dir.join("spec_matrix.csv");
+        zams_cli::publish::write_atomic_synced(&path, matrix_csv.as_bytes())
+            .map_err(crate::outcome::output)?;
+        crate::outcome::artifact(&path, &path, true).map_err(crate::outcome::output)?;
+        writeln!(
+            crate::outcome::stdout(),
+            r#"{},"runs":[{{"analysis":"spec_matrix","columns":[{}],"rows":[{}]}}]}}"#,
+            &json[..json.len() - 1],
+            crate::quoted_list(columns.split(',')),
+            matrix.join(",")
+        )?;
+    } else {
+        writeln!(crate::outcome::stdout(), "{json}")?;
+    }
     Ok(ExitCode::from(exit as u8))
 }

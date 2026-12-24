@@ -4,6 +4,7 @@ use crate::Result;
 use zams_solve::{AcScale, AcSweep, DcSweep};
 
 const MAX_POINTS: usize = 1_000_000;
+pub(crate) const MAX_LUT_POINTS: usize = 4_000_000;
 const MAX_TRAN_POINTS: usize = 100_000_000;
 
 pub(crate) fn points(kind: &str, count: usize) -> Result<()> {

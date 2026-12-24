@@ -194,6 +194,10 @@ pub struct Config {
     /// The clock supports white noise and power laws with 0 <= exponent < 2.
     /// None selects the white-only SpiceTrap Wiener increments.
     pub noise_fmax: Option<f64>,
+    /// Stop time for the lower edge of fitted OSDI noise spectra.
+    pub noise_stop: Option<f64>,
+    /// Flattened native instance names for noise diagnostics.
+    pub noise_names: Arc<[String]>,
     /// Nonnegative amplitude multiplier. Zero disables noise sampling.
     pub noise_scale: f64,
     /// Retain seeded band-limited cell boundaries even at zero amplitude.
@@ -233,6 +237,8 @@ impl Default for Config {
             observe_trajectory_hash: true,
             white_noise_seed: None,
             noise_fmax: None,
+            noise_stop: None,
+            noise_names: Arc::default(),
             noise_scale: 1.,
             keep_noise_clock: false,
             tral: None,
@@ -1760,8 +1766,15 @@ fn settle_events(
             seed.x_minus.clone()
         };
         if let Some((rng, fmax)) = clock.filter(|_| !hold_noise) {
-            let frozen =
-                NoiseCell::freeze(circuit, rng, fmax, config.noise_scale, t, &x, cell.as_ref())?;
+            let frozen = NoiseCell::freeze_band(
+                circuit,
+                rng,
+                (fmax, config.noise_stop, &config.noise_names),
+                config.noise_scale,
+                t,
+                &x,
+                cell.as_ref(),
+            )?;
             if circuit.has_algebraic_constraints() {
                 let jump = circuit.jump_with_current(
                     t,
@@ -5409,10 +5422,10 @@ impl Simulator {
             self.accepted = accepted;
             self.controller.noise_cell = cell;
         } else {
-            self.controller.noise_cell = Some(NoiseCell::freeze(
+            self.controller.noise_cell = Some(NoiseCell::freeze_band(
                 &self.circuit,
                 seed,
-                fmax,
+                (fmax, self.config.noise_stop, &self.config.noise_names),
                 self.config.noise_scale,
                 self.time,
                 &self.x,

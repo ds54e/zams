@@ -10,6 +10,7 @@ use std::io::Write as _;
 use std::{fs::File, io, ops::Range, path::Path};
 use zams_cli::xwf2::TreeSpan;
 
+mod adc;
 mod eye;
 mod four;
 pub(super) use four::spectral_delta;
@@ -220,7 +221,13 @@ pub(super) fn run(
         m.signals().map(|s| s.map(|s| Probe::new(s.label())))
     } else {
         let label = canonical_label(get("--probe")?.trim().to_owned());
-        [Some(Probe::new(label)), None]
+        [
+            Some(Probe::new(label)),
+            flags
+                .get("--strobe")
+                .or_else(|| flags.get("--input"))
+                .map(|s| Probe::new(canonical_label(s.clone()))),
+        ]
     };
     let mut wanted = vec!["time_s".to_owned()];
     for p in probes.iter().flatten() {
@@ -289,7 +296,23 @@ pub(super) fn run(
             crate::JSON_V1_PREFIX,
             quoted(name)
         )?;
+    } else if command == "linearity" || command == "fft" && flags.contains_key("--bin") {
+        adc::run(command, flags, &mut r, rows, inputs)?;
     } else if command == "fft" {
+        if flags.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "--wave-in"
+                    | "--probe"
+                    | "--run"
+                    | "--start"
+                    | "--end"
+                    | "--sample-rate"
+                    | "--threads"
+            )
+        }) {
+            return Err("ADC spectrum options require --bin".into());
+        }
         let rate = number("--sample-rate", get("--sample-rate")?)?;
         four::fft_report(&mut r, rows, inputs[1], get("--probe")?, rate)?;
     } else if command == "four" {

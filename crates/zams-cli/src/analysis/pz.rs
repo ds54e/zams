@@ -8,6 +8,7 @@ pub(super) const HELP: &str =
     "Find finite s-plane poles and zeros at the DC operating point (rad/s).
   --source NAME         Unit voltage or current source, or RF port
   --probe V(out[,ref])  Differential output voltage
+  --doublet-tol VALUE   Maximum relative pole-zero separation (default 0.2)
   --poles-only          Skip transfer zeros and the transfer check
 With no source or card, report circuit poles. Options override the deck readout.
   .pz V(out[,ref]) [SOURCE]
@@ -227,6 +228,22 @@ pub(super) fn run(
         }
     }
     result.gain = result.gain.map(|k| k * sign);
+    let tol = flags
+        .get("--doublet-tol")
+        .map_or(Ok(0.2), |s| crate::expr::scalar(s))?;
+    if tol < 0. {
+        return Err(crate::Exit::Usage.error("negative --doublet-tol"));
+    }
+    if mode == Mode::Both && crate::outcome::json() {
+        table.summaries.push((
+            "doublets",
+            format!(
+                r#"{{"point":{},"pairs":[{}]}}"#,
+                table.run,
+                doublets(&result, tol)
+            ),
+        ));
+    }
     report(table, result, mode)
 }
 
@@ -328,4 +345,50 @@ fn report(table: &mut Table, result: PoleZero, mode: Mode) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// For a simple pole p, the relative step residue is the residue of
+// H(s)/(s H(0)). Normalizing each factor cancels the fitted gain.
+fn doublets(result: &PoleZero, tol: f64) -> String {
+    use crate::json_number as n;
+    let mut candidates = vec![];
+    for (i, p) in result.poles.iter().enumerate() {
+        for (j, z) in result.zeros.iter().enumerate() {
+            let d = (*p - *z).abs() / p.abs().max(z.abs()).max(f64::MIN_POSITIVE);
+            if d <= tol {
+                candidates.push((d, i, j))
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut poles = vec![false; result.poles.len()];
+    let mut zeros = vec![false; result.zeros.len()];
+    let mut rows = vec![];
+    for (d, i, j) in candidates {
+        if poles[i] || zeros[j] {
+            continue;
+        }
+        poles[i] = true;
+        zeros[j] = true;
+        let p = result.poles[i];
+        let mut residue = 1.;
+        for z in &result.zeros {
+            residue *= (*z - p).abs() / z.abs()
+        }
+        for (k, q) in result.poles.iter().enumerate() {
+            if i != k {
+                residue *= q.abs() / (*q - p).abs()
+            }
+        }
+        let kind = if d == 0. { "cancelled" } else { "doublet" };
+        let complex = p.im != 0.;
+        let tau = n(Some(-1. / p.re));
+        let amplitude = n(Some(residue));
+        let omega = n(complex.then(|| p.abs()));
+        let q = n(complex.then(|| -p.abs() / (2. * p.re)));
+        rows.push(format!(
+            r#"{{"pole":{},"zero":{},"kind":"{kind}","separation":{d},"tau_s":{tau},"relative_step_residue":{amplitude},"omega_n_rad_s":{omega},"q":{q}}}"#,i+1,j+1
+        ));
+    }
+    rows.join(",")
 }

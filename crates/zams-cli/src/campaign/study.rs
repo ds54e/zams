@@ -55,6 +55,7 @@ fn path(base: &Path, name: &str) -> Result<String> {
 fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
     let mut flags = t.options.clone();
     for key in [
+        "--parasitics",
         "--sv",
         "--veryl",
         "--config",
@@ -351,7 +352,14 @@ fn execute(
         let run = |path: &Path, resume: bool| -> Result<()> {
             let mut campaign = Campaign::open(path, &fp, &points, resume)
                 .map_err(|e| campaign_error(e, resume))?;
-            solve(&mut campaign, &jobs, &fp.metric_names, s.runs, threads)?;
+            solve(
+                &mut campaign,
+                &jobs,
+                &fp.metric_names,
+                s.runs,
+                threads,
+                true,
+            )?;
             campaign.verify_inputs_unchanged()?;
             campaign.close().map_err(crate::outcome::output)
         };
@@ -459,7 +467,7 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
     if args.iter().any(|a| crate::help::is_help(a)) {
         writeln!(
             crate::outcome::stdout(),
-            "{HELP}\n\nUse study sim|pss|mc --help for corners and campaigns."
+            "{HELP}\n\nUse study sim|pss|mc --help for corners and campaigns.\nSee zams study corner --help for WCD and WCC extraction or replay."
         )?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -501,7 +509,7 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
                     if old != study {
                         storage::save(dir, &path, &src, &snapshots)?;
                     }
-                    return reduce::report(&study, &snapshots, &readers, dir);
+                    return reduce::report(&study, &snapshots, &readers, dir, &path);
                 }
             }
         }
@@ -567,7 +575,7 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
         )?;
         return Ok(ExitCode::SUCCESS);
     }
-    reduce::report(&s, &snapshots, &readers, dir)
+    reduce::report(&s, &snapshots, &readers, dir, &path)
 }
 fn stored(reader: &LedgerReader, p: usize, r: u64) -> Result<&Trial> {
     let n = CHUNK_TRIALS as u64;

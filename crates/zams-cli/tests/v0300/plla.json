@@ -1,0 +1,16 @@
+{
+    "n": 4,
+    "fref_hz": 12582000,
+    "icp_a": 0.0001,
+    "offsets_hz": [
+        10000,
+        100000,
+        1000000
+    ],
+    "limits": {
+        "min_phase_margin_deg": 89
+    },
+    "filter_deck": "pllf.sp",
+    "charge_pump_deck": "pllp.sp",
+    "vco_deck": "vc30.sp"
+}

@@ -42,6 +42,11 @@ Indexed recordings may use .zwf or .xwf2.
   four   FILE --probe LABEL --fundamental HZ [--harmonics N]
                                                    Project the last complete period
   fft    FILE --probe LABEL --sample-rate HZ       Transform a power-of-two block of uniform samples
+         [--bin K [--samples N] [--harmonics H] [--window rectangular|hann] [--osr M]
+          [--strobe L --threshold V --edge rising|falling] [--bins]
+          [--min-enob B] [--min-sndr DB] [--min-sfdr DB] [--max-thd DB]]
+  linearity FILE --probe LABEL --bits N [--method levels|transition|histogram]
+         [--input RAMP] [--fit endpoint|best] [--samples N] [--strobe L --threshold V --edge rising|falling]
   soa    FILE --probe LABEL --limit X               Report the sampled absolute peak as JSON
   import FILE --out FILE.zwf [--plot N]           Read RAW or PSF-ASCII (zero-based plot)
   export FILE --format csv|npy|raw|psfascii [--probe A,B] [--out FILE]
@@ -241,7 +246,34 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
             "--target-ber",
         ]),
         "four" => allowed.extend(["--fundamental", "--harmonics", "--no-prune"]),
-        "fft" => allowed.push("--sample-rate"),
+        "fft" => allowed.extend([
+            "--sample-rate",
+            "--bin",
+            "--samples",
+            "--harmonics",
+            "--window",
+            "--osr",
+            "--strobe",
+            "--threshold",
+            "--edge",
+            "--min-enob",
+            "--min-sndr",
+            "--min-sfdr",
+            "--max-thd",
+            "--bins",
+            "--threads",
+        ]),
+        "linearity" => allowed.extend([
+            "--bits",
+            "--method",
+            "--fit",
+            "--input",
+            "--samples",
+            "--threads",
+            "--strobe",
+            "--threshold",
+            "--edge",
+        ]),
         "soa" => allowed.extend(["--limit", "--no-prune"]),
         "diff" => allowed.extend(["--other", "--atol", "--rtol", "--format", "--cross"]),
         "query" => allowed.extend(["--out", "--format"]),
@@ -297,7 +329,10 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         return Err("missing signal name for --probe".into());
     }
     crate::outcome::phase(crate::Exit::Input);
-    if matches!(command, "meas" | "four" | "fft" | "soa" | "eye") {
+    if matches!(
+        command,
+        "meas" | "four" | "fft" | "linearity" | "soa" | "eye"
+    ) {
         return post::run(command, &flags, path, &window, run);
     }
     let run = run.unwrap_or(0);

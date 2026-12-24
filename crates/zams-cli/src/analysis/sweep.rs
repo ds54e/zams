@@ -65,6 +65,7 @@ struct Output {
     stable_orbit: bool,
     incomplete: bool,
     groups: Vec<String>,
+    summaries: BTreeMap<&'static str, Vec<String>>,
     info: Option<super::info::Report>,
     dc_samples: Vec<(f64, Vec<[f64; 2]>)>,
     measurements: Vec<crate::measure::Measurements>,
@@ -162,6 +163,9 @@ impl Output {
             }
         } else if point.error.is_none() && !self.dc_samples.is_empty() {
             return Err("DC measurement set changed during sweep".into());
+        }
+        for (key, value) in table.summaries {
+            self.summaries.entry(key).or_default().push(value);
         }
         if let Some(report) = table.info {
             if let Some(out) = &mut self.info {
@@ -269,6 +273,9 @@ impl Output {
                     .join(",");
                 crate::outcome::field("groups", format!("[{summaries}]"));
             }
+        }
+        for (key, values) in self.summaries {
+            crate::outcome::field(key, format!("[{}]", values.join(",")));
         }
         qualify_axes(&self.columns, &mut axes);
         let mut out = io::BufWriter::new(writer);

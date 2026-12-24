@@ -6,6 +6,13 @@ use raw::Sample::{Complex, Real};
 use std::{collections::BTreeSet, sync::Arc};
 use zams_solve::{AcSweep, Complex64, Node, GROUND};
 
+fn noise_error(e: zams_api::AmsError) -> Box<dyn std::error::Error> {
+    match e {
+        zams_api::AmsError::NoiseUnresolved(_) => e.into(),
+        _ => crate::outcome::execution(e),
+    }
+}
+
 fn write_noise(
     output: RawOutput<'_>,
     analysis: raw::RawAnalysis,
@@ -537,7 +544,7 @@ pub(super) fn run(
                 let limit = if group { usize::MAX } else { k };
                 let ranked = c
                     .ranked_noise_sweep(&freqs, output, source, limit, workers, &Backend::Auto)
-                    .map_err(crate::outcome::execution)?;
+                    .map_err(noise_error)?;
                 table.columns(
                     [
                         "frequency_hz",
@@ -584,7 +591,7 @@ pub(super) fn run(
             }
             let rows = c
                 .noise_sweep_with_workers(&freqs, output, source, workers, &Backend::Auto)
-                .map_err(crate::outcome::execution)?
+                .map_err(noise_error)?
                 .into_iter()
                 .map(|s| [s.frequency_hz, s.output_psd, s.input_psd])
                 .collect::<Vec<_>>();
@@ -622,6 +629,57 @@ pub(super) fn xf(
     let xf = c
         .xf_sweep_with_workers(&freqs, output, workers, &Backend::Auto)
         .map_err(crate::outcome::execution)?;
+    if let Some([a, b]) = acmatch::ratio(deck, flags)? {
+        let key = if flags.contains_key("--cmrr") {
+            "cmrr"
+        } else {
+            "psrr"
+        };
+        let paths = acmatch::weighted_paths(&xf, [&a, &b])?;
+        let (mut dc, mut worst, mut unity, mut previous) = (None, None, None, None::<(f64, f64)>);
+        for point in &xf.points {
+            let hz = point.frequency_hz;
+            let [num, den] = acmatch::gains(&paths, &point.gains).map(|z| z.abs());
+            let db = 20. * (den.log10() - num.log10());
+            if !db.is_finite() {
+                previous = None;
+                continue;
+            }
+            if hz == 0. {
+                dc = Some(db)
+            }
+            if worst.is_none_or(|(v, _)| db < v) {
+                worst = Some((db, hz))
+            }
+            if unity.is_none() {
+                if db == 0. {
+                    unity = Some(hz)
+                } else if let Some((f, v)) = previous {
+                    if v * db < 0. {
+                        let t = v / (v - db);
+                        unity = Some(if f > 0. && hz > 0. {
+                            f * (hz / f).powf(t)
+                        } else {
+                            f + t * (hz - f)
+                        });
+                    }
+                }
+            }
+            previous = Some((hz, db));
+        }
+        use crate::json_number as n;
+        table.summaries.push((
+            key,
+            format!(
+                r#"{{"point":{},"dc_db":{},"worst_db":{},"worst_hz":{},"unity_hz":{}}}"#,
+                table.run,
+                n(dc),
+                n(worst.map(|p| p.0)),
+                n(worst.map(|p| p.1)),
+                n(unity)
+            ),
+        ));
+    }
     xf_table(deck, xf, table)
 }
 

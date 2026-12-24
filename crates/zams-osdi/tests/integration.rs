@@ -105,8 +105,8 @@ fn fixtures() -> &'static Fixtures {
         }
         for (out, flag) in [
             ("negative_noise", "-DNEGATIVE_WHITE_PSD"),
-            ("signed_flicker", "-DFLICKER_POWER=-1e-15"),
-            ("infinite_flicker", "-DFLICKER_POWER=-INFINITY"),
+            ("signed_flicker", "-DSIGNED_FLICKER_POWER=-1e-15"),
+            ("infinite_flicker", "-DSIGNED_FLICKER_POWER=-INFINITY"),
             ("nan_noise", "-DBAD_WHITE_PSD"),
         ] {
             compile(&dir, "mock_resistor.c", out, &["-DVERSION_04", flag], true);
@@ -787,7 +787,7 @@ fn v5_noise_and_limiter_replay_are_bit_exact_across_threads() {
         // A valid subnormal frequency overflows the mock's 1/f source.
         assert!(matches!(
             a.noise_tape(&[2.], &[f64::from_bits(1)]),
-            Err(OsdiError::InvalidDescriptor(reason)) if reason.contains("PSD")
+            Err(OsdiError::NoiseDensity(reason)) if reason.contains("PSD")
         ));
         let restored = a.snapshot();
         assert_eq!(restored.epoch(), saved.epoch());
@@ -2977,7 +2977,7 @@ fn tape_uses_one_eval_per_device_and_restores_bias_on_load_error() {
         let before_error = arena.snapshot().epoch();
         assert!(matches!(
             arena.noise_tape(&[4.], &[f64::from_bits(1), 1.]),
-            Err(OsdiError::InvalidDescriptor(reason)) if reason.contains("PSD")
+            Err(OsdiError::NoiseDensity(reason)) if reason.contains("PSD")
         ));
         assert_eq!(arena.snapshot().epoch(), before_error);
         assert_eq!(arena.get_opvar("current").unwrap(), 0.003);

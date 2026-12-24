@@ -1,0 +1,343 @@
+//! Assemble the same nested DC solutions in MATLAB's L-fastest order.
+use super::*;
+use crate::{outcome, quoted, Exit};
+use std::{collections::BTreeSet, path::PathBuf};
+use zams_cli::publish;
+mod mat;
+
+const AXES: [&str; 4] = ["L", "VGS", "VDS", "VSB"];
+const FIELDS: [&str; 9] = ["ID", "GM", "GDS", "CGG", "VT", "VTH", "VDSAT", "JD", "FT"];
+type Row = [f64; FIELDS.len()];
+struct Lut {
+    axes: [Vec<f64>; 4],
+    data: Vec<Row>,
+    width: f64,
+    temp: f64,
+    nf: f64,
+    corner: String,
+    info: String,
+}
+
+fn mapping(flags: &Flags) -> Result<[String; 4]> {
+    let mut names = ["l", "vgs", "vds", "vsb"].map(String::from);
+    if let Some(s) = flags.get("--lut-axes") {
+        let mut used = BTreeSet::new();
+        for (i, pair) in s.split(',').enumerate() {
+            let (idx, value) = if let Some((axis, key)) = pair.split_once(['=', ':']) {
+                (
+                    AXES.iter()
+                        .position(|v| axis.eq_ignore_ascii_case(v))
+                        .ok_or_else(|| Exit::Usage.error("unknown LUT axis"))?,
+                    key,
+                )
+            } else {
+                (i, pair)
+            };
+            if idx >= 4 || value.is_empty() || !used.insert(idx) {
+                return Err(Exit::Usage.error("invalid --lut-axes"));
+            }
+            names[idx] = value.to_ascii_lowercase();
+        }
+    }
+    Ok(names)
+}
+fn axis(values: &mut Vec<f64>) -> Result<()> {
+    values.sort_by(f64::total_cmp);
+    values.dedup();
+    if values.len() < 2 || values.iter().any(|v| !v.is_finite()) {
+        return Err(Exit::Usage.error("pygmid needs at least two finite values on every axis"));
+    }
+    Ok(())
+}
+
+fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut> {
+    let flags = &src.flags;
+    let names = mapping(flags)?;
+    let (cards, rc) =
+        crate::deck::load_inputs(Path::new(&flags["--netlist"]), flags, false, Some("dc"))?;
+    let plan = DeckPlan::new(&cards, flags, rc)?;
+    let count = plan.template.point_count();
+    let mut axes: [Vec<f64>; 4] = Default::default();
+    let mut slices = vec![];
+    for i in 0..count {
+        let coords = plan.template.point_parameters(i)?;
+        let get = |j: usize| {
+            coords
+                .get(&names[j])
+                .copied()
+                .ok_or_else(|| Exit::Usage.error(format!("missing --set axis {}", names[j])))
+        };
+        let l = get(0)? * 1e6;
+        let body = get(3)?;
+        axes[0].push(l);
+        axes[3].push(body);
+        slices.push((l, body));
+    }
+    axis(&mut axes[0])?;
+    axis(&mut axes[3])?;
+    let mut lut = Lut {
+        axes,
+        data: vec![],
+        width: 0.,
+        temp: 0.,
+        nf: 0.,
+        corner: src.name.clone(),
+        info: String::new(),
+    };
+    let workers = threads(flags)?;
+    for (i, (l, body)) in slices.into_iter().enumerate() {
+        let mut deck = plan.point(i, &plan.models)?;
+        inputs.extend(deck.inputs.iter().cloned());
+        inputs.extend(deck.libraries.iter().cloned());
+        let Some(sweep @ SourceSweep::Nested { .. }) = dc_sweep(&deck, flags)? else {
+            return Err(Exit::Usage.error("LUT needs nested .dc VGS and VDS"));
+        };
+        sweep.set_start(&mut deck)?;
+        let SourceSweep::Nested { inner, outer } = sweep else {
+            unreachable!()
+        };
+        let reverse = inner.source.eq_ignore_ascii_case(&names[2]);
+        if flags.contains_key("--lut-axes")
+            && (!inner
+                .source
+                .eq_ignore_ascii_case(&names[if reverse { 2 } else { 1 }])
+                || !outer
+                    .source
+                    .eq_ignore_ascii_case(&names[if reverse { 1 } else { 2 }]))
+        {
+            return Err(Exit::Usage.error("LUT sources do not match .dc"));
+        }
+        let c = dc_circuit(&deck, workers)?;
+        let selected = flags
+            .get("--instance")
+            .map(|s| deck.element_name(s))
+            .transpose()?;
+        let native: Vec<_> = deck
+            .elements()
+            .iter()
+            .filter(|e| crate::deck::osdi_instance(&deck, e))
+            .collect();
+        let candidates: Vec<_> = deck
+            .elements()
+            .iter()
+            .filter(|e| {
+                (e.kind == 'm' || crate::deck::osdi_instance(&deck, e))
+                    && selected.is_none_or(|s| e.name.eq_ignore_ascii_case(s))
+            })
+            .collect();
+        let [e] = candidates.as_slice() else {
+            return Err(Exit::Usage.error("select one MOS with --instance"));
+        };
+        let index = native.iter().position(|d| d.name == e.name);
+        let polarity = op::model_polarity(&deck, e);
+        let attr = |key: &str| -> Result<Option<f64>> {
+            let args = &e.args[1..];
+            let value = args
+                .iter()
+                .rev()
+                .filter_map(|s| s.split_once('='))
+                .find(|(k, _)| *k == key)
+                .map(|p| p.1)
+                .or_else(|| {
+                    args.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .rev()
+                        .find(|p| p[0] == key)
+                        .map(|p| p[1].as_str())
+                });
+            value.map(crate::expr::scalar).transpose()
+        };
+        let m = attr("m")?.unwrap_or(1.);
+        let w = attr("w")?.ok_or("LUT requires explicit instance width")? * 1e6 * m;
+        let model = index
+            .and_then(|k| c.osdi_model_info(k))
+            .map(|info| info.name);
+        let family = model.map(op::ModelFamily::classify);
+        if let Some(length) = attr("l")? {
+            if (length * 1e6 - l).abs() > 1e-10 * l.abs() {
+                return Err("mapped L does not match device length".into());
+            }
+        }
+        let nf = attr("nf")?.unwrap_or(1.);
+        let temp = deck
+            .options
+            .get("temp")
+            .map_or(Ok(27.), |s| crate::expr::scalar(s))?
+            + 273.15;
+        if !(w.is_finite() && w > 0. && nf > 0. && temp > 0. && l > 0.) {
+            return Err("invalid LUT geometry or temperature".into());
+        }
+        if i == 0 {
+            lut.temp = temp;
+            lut.width = w;
+            lut.nf = nf;
+            let overlap = match family {
+                None => "included (MOS1 gate charge Jacobian)",
+                Some(op::ModelFamily::Bsim4Ecl) => "included (BSIM4 gate capacitance)",
+                Some(_) => "model dependent (native CGG)",
+            };
+            lut.info = format!("Zams {} CGG overlap: {overlap}", e.name);
+            let (vg, vd) = if reverse {
+                (&outer, &inner)
+            } else {
+                (&inner, &outer)
+            };
+            for (j, a) in [(1, vg), (2, vd)] {
+                lut.axes[j] = a
+                    .values()?
+                    .into_iter()
+                    .map(|x| (x * polarity) + 0.)
+                    .collect();
+                axis(&mut lut.axes[j])?;
+            }
+            let size = lut
+                .axes
+                .iter()
+                .fold(1usize, |n, a| n.saturating_mul(a.len()));
+            if size > crate::limits::MAX_LUT_POINTS
+                || lut.axes[0].len() * lut.axes[3].len() != count
+            {
+                return Err(
+                    Exit::Usage.error("LUT requires a rectangular grid of at most 4000000 points")
+                );
+            }
+            lut.data = vec![[f64::NAN; 9]; size];
+        }
+        if (w, temp, nf) != (lut.width, lut.temp, lut.nf) {
+            return Err("LUT width, temperature or finger count changed".into());
+        }
+        // Scale per-copy GM, GDS and CGG by m. Apply polarity only to
+        // voltages that the descriptor hasn't already normalized.
+        let mut keys = ["id", "gm", "gds", "cgg", "vth", "vdsat"];
+        let (small_signal_scale, vt_sign, sat_sign) = match family {
+            Some(op::ModelFamily::Psp103) => {
+                keys[5] = "vdss";
+                (m, 1., 1.)
+            }
+            Some(op::ModelFamily::Bsim4Ecl) => (1., 1., 1.),
+            _ if model.is_some_and(|name| name.eq_ignore_ascii_case("bsimsoi_va")) => (m, 1., 1.),
+            _ if model.is_some_and(|name| name.eq_ignore_ascii_case("bsimbulk")) => {
+                (m, polarity, 1.)
+            }
+            _ => (1., polarity, polarity),
+        };
+        let signals = if index.is_none() {
+            let labels = keys.map(|k| format!("@{}[{k}]", e.name));
+            Some(op::Signals::bind(
+                &deck,
+                &c,
+                &[],
+                &labels.each_ref().map(String::as_str),
+            )?)
+        } else {
+            None
+        };
+        nested_dc(
+            &deck,
+            &c,
+            &[],
+            &inner,
+            &outer,
+            &mut Table::default(),
+            |_, p| {
+                let (vg, vd) = if reverse {
+                    (p.outer, p.inner)
+                } else {
+                    (p.inner, p.outer)
+                };
+                let mut slot = 0;
+                for (axis, value) in lut
+                    .axes
+                    .iter()
+                    .zip([l, vg * polarity + 0., vd * polarity + 0., body])
+                    .rev()
+                {
+                    slot = slot * axis.len()
+                        + axis
+                            .binary_search_by(|v| v.total_cmp(&value))
+                            .map_err(|_| "changed LUT axis")?;
+                }
+                let mut values = [0.; 6];
+                if let Some(k) = index {
+                    // Request the physical drain current. PSP's ide refers
+                    // to the active drain of a single copy in reverse mode.
+                    for (v, opt) in values.iter_mut().zip(c.dc_opvars(k, &p.x, keys)?) {
+                        *v = opt.ok_or("missing MOS operating point field")?
+                    }
+                } else {
+                    signals.as_ref().unwrap().sample(&c, &p.x, &mut values)?
+                }
+                let [id, gm, gds, cgg, vt, vdsat] = values;
+                // MOS1 probes already normalize ID. Native models report signed ID.
+                let id = if index.is_some() { polarity * id } else { id };
+                let [gm, gds, cgg] = [gm, gds, cgg].map(|v| small_signal_scale * v);
+                let vt = vt_sign * vt;
+                let vdsat = sat_sign * vdsat;
+                let row = [id, gm, gds, cgg, vt, vt, vdsat, id / w, gm / (TAU * cgg)];
+                if !lut.data[slot][0].is_nan() || row.iter().any(|v| !v.is_finite()) {
+                    return Err("duplicate or nonfinite LUT sample".into());
+                }
+                lut.data[slot] = row;
+                Ok(())
+            },
+        )?;
+    }
+    if lut.data.iter().any(|r| r[0].is_nan()) {
+        return Err("incomplete LUT".into());
+    }
+    Ok(lut)
+}
+
+pub(super) fn run(flags: &Flags, corners: Vec<String>) -> Result<()> {
+    let path = Path::new(required(flags, "-o")?);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid output name")?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .ok_or("missing extension")?;
+    let mut inputs = BTreeSet::new();
+    if flags.contains_key("--op-info") {
+        return Err(Exit::Usage.error("LUT export does not accept --op-info"));
+    }
+    if outcome::json() {
+        outcome::report().threads = Some(threads(flags)?);
+    }
+    let mut files = vec![];
+    for (i, mut src) in campaign::parse_corners(flags, corners)?
+        .into_iter()
+        .enumerate()
+    {
+        if src.flags.contains_key("--corner") {
+            src.flags.insert("--campaign".into(), String::new());
+        }
+        let lut = collect(&src, &mut inputs)?;
+        let dest = if i == 0 {
+            path.to_owned()
+        } else {
+            path.with_file_name(format!("{stem}_{}.{ext}", src.name))
+        };
+        if ext == "mat" {
+            files.push((dest, mat::encode(&lut, stem)))
+        } else if ext == "npy" {
+            let (array, json) = mat::numpy(&lut);
+            files.push((dest.with_extension("axes.json"), json.into_bytes()));
+            files.push((dest, array));
+        } else {
+            return Err(Exit::Usage.error("expected .mat or .npy"));
+        }
+    }
+    for (path, _) in &files {
+        if inputs.contains(&publish::regular_output_path(path).map_err(outcome::output)?) {
+            return Err("LUT output aliases input".into());
+        }
+    }
+    for (path, data) in files {
+        publish::write_atomic_synced(&path, &data).map_err(outcome::output)?;
+        outcome::artifact(&path, &path, true).map_err(outcome::output)?;
+    }
+    Ok(())
+}

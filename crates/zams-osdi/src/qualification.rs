@@ -90,7 +90,8 @@ impl OsdiArena {
         })();
         self.restore(&start)?;
         result.map_err(|e| match e {
-            crate::OsdiError::InvalidDescriptor(reason) => crate::OsdiError::QualificationFailed {
+            crate::OsdiError::InvalidDescriptor(reason)
+            | crate::OsdiError::NoiseDensity(reason) => crate::OsdiError::QualificationFailed {
                 model: self.model().name.clone(),
                 reason,
             },

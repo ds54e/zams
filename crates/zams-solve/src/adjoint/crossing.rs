@@ -23,6 +23,12 @@ pub struct CrossingSpec {
     pub occurrence: usize,
 }
 
+pub(super) struct CrossingPoint {
+    pub time: f64,
+    /// Time shift whose linearized voltage reaches the local extremum.
+    pub headroom_s: f64,
+}
+
 impl CrossingSpec {
     /// First matching crossing of a single node.
     pub fn new(node: Node, threshold: f64, direction: CrossingDirection) -> Self {
@@ -324,9 +330,9 @@ impl AdjointTape {
         workers: usize,
     ) -> Result<TimingSensitivity> {
         let mut rhs = vec![vec![0.; self.injectable.len()]; self.biases.len()];
-        let mut time = self.seed_crossing(target, 1., &mut rhs)?;
+        let mut time = self.seed_crossing(target, 1., &mut rhs)?.time;
         if let Some(trigger) = trigger {
-            time -= self.seed_crossing(trigger, -1., &mut rhs)?;
+            time -= self.seed_crossing(trigger, -1., &mut rhs)?.time;
         }
         Ok(TimingSensitivity {
             time,
@@ -334,7 +340,12 @@ impl AdjointTape {
         })
     }
 
-    fn seed_crossing(&self, spec: &CrossingSpec, sign: f64, rhs: &mut [Vec<f64>]) -> Result<f64> {
+    pub(super) fn seed_crossing(
+        &self,
+        spec: &CrossingSpec,
+        sign: f64,
+        rhs: &mut [Vec<f64>],
+    ) -> Result<CrossingPoint> {
         if spec.occurrence == 0
             || !spec.threshold.is_finite()
             || spec.terms.is_empty()
@@ -412,11 +423,20 @@ impl AdjointTape {
                         }
                     }
                 }
-                return Ok(if u == 1. {
+                let time = if u == 1. {
                     self.biases[end].t
                 } else {
                     self.biases[end - 2].t + u * step.h
-                });
+                };
+                // Around the root, g(u+d) = slope*d + a*d². The voltage
+                // headroom to its vertex is slope²/(4|a|). Divide by the
+                // physical slew |slope|/h to compare directly with jitter.
+                let headroom_s = if p.a == 0. {
+                    f64::INFINITY
+                } else {
+                    0.25 * step.h * (slope / p.a).abs()
+                };
+                return Ok(CrossingPoint { time, headroom_s });
             }
         }
         Err(error("requested transient crossing not found"))

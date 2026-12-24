@@ -897,7 +897,8 @@ R2 out 0 1k
         );
     }
     let r = b.json(&[
-        "pnoise",
+        "pss",
+        "--pnoise",
         "--netlist",
         "deck.sp",
         "--osdi",

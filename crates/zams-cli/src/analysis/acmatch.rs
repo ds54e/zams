@@ -386,6 +386,16 @@ pub(super) fn report(
         };
         for mut p in points {
             merge(&mut p, None)?;
+            if let Some(gradient) = &mut table.campaign_gradient {
+                gradient.clear();
+                if p.polar.is_some() {
+                    let m = p.output.abs();
+                    let unit = Complex64::new(p.output.re / m, -p.output.im / m);
+                    let radial: Vec<_> = p.sensitivities.iter().map(|&v| (v * unit).re).collect();
+                    *gradient = dcmatch::components(&radial, draws.lower.as_deref());
+                }
+                continue;
+            }
             if let Some(rank) = &draws.rank {
                 magnitude_rank(table, rank, &p, draws.correlation.as_deref());
             } else {
@@ -509,25 +519,9 @@ pub(super) fn nominal_ratios(
     [num, den]: &Ratio,
     mut visit: impl FnMut(f64, Complex64, Complex64, Complex64, Option<IqImbalance>) -> Result<()>,
 ) -> Result<()> {
-    let weights = |path: &[Drive]| -> Result<Vec<_>> {
-        path.iter()
-            .map(|(source, weight)| {
-                let i = xf
-                    .sources
-                    .iter()
-                    .position(|s| s == source)
-                    .ok_or_else(|| format!("unknown XF source {source:?}"))?;
-                Ok((i, *weight))
-            })
-            .collect()
-    };
-    let paths = [weights(num)?, weights(den)?];
+    let paths = weighted_paths(&xf, [num, den])?;
     for point in xf.points {
-        let [a, b] = paths.each_ref().map(|path| {
-            path.iter().fold(Complex64::default(), |sum, &(i, w)| {
-                sum + point.gains[i] * w
-            })
-        });
+        let [a, b] = gains(&paths, &point.gains);
         let hz = point.frequency_hz;
         if b == Complex64::default() {
             return Err(format!("zero transfer denominator at {hz} Hz").into());
@@ -627,4 +621,27 @@ fn ratio_export_handles_each_optional_field_independently() {
         );
         assert_eq!(table.rows, expected);
     }
+}
+
+type Paths = [Vec<(usize, Complex64)>; 2];
+pub(super) fn weighted_paths(xf: &zams_solve::XfTable, [num, den]: [&[Drive]; 2]) -> Result<Paths> {
+    let weights = |path: &[Drive]| -> Result<Vec<_>> {
+        path.iter()
+            .map(|(source, weight)| {
+                let i = xf
+                    .sources
+                    .iter()
+                    .position(|s| s == source)
+                    .ok_or_else(|| format!("unknown XF source {source:?}"))?;
+                Ok((i, *weight))
+            })
+            .collect()
+    };
+    Ok([weights(num)?, weights(den)?])
+}
+pub(super) fn gains(paths: &Paths, values: &[Complex64]) -> [Complex64; 2] {
+    paths.each_ref().map(|path| {
+        path.iter()
+            .fold(Complex64::default(), |sum, &(i, w)| sum + values[i] * w)
+    })
 }

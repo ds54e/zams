@@ -54,7 +54,9 @@ With .option savecurrents, named branch currents supplement default or requested
   .trannoise fmax=HZ [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
   --noise-flicker      Include 1/f currents from causal Lorentzian banks (0 <= exponent < 2).
                        Use .trannoise flicker=yes or Spectre tran noiseflicker=yes with fmax.
-                       Sources include diode KF, typed flicker_noise and pinned PSP103 (swgeo=1).
+                       Sources include diode KF, typed flicker_noise, pinned PSP103 (swgeo=1),
+                       BSIM4 FNOIMOD=0 or 1 and fitted OSDI tables. TNOIMOD=2 requires
+                       2 pi fmax tau <= 0.1. Use gate noise only through fmax/10.
   --temp C[,C...]       Override SPICE operating temperatures in Celsius.
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
@@ -1509,6 +1511,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             if let Some((writer, _, _)) = &mut recording {
                 writer.start_run();
             }
+            let mut pending_raw = Vec::<f64>::new();
             let trajectory: Result<()> = (|| {
                 let mut output = |row: &[f64], incoming: bool| -> Result<()> {
                     let time = row[coords.len()];
@@ -1548,8 +1551,21 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                         writer.row(row).map_err(crate::outcome::output)?;
                     }
                     if let Some(plot) = &mut plot {
-                        plot.row(&row[coords.len()..])
-                            .map_err(crate::outcome::output)?;
+                        let sample = &row[coords.len()..];
+                        if accepted_grid {
+                            // Native waveforms retain both limits. SPICE3 readers
+                            // need one settled value per accepted timestamp.
+                            if pending_raw
+                                .first()
+                                .is_some_and(|&previous| previous != time)
+                            {
+                                plot.row(&pending_raw).map_err(crate::outcome::output)?;
+                            }
+                            pending_raw.clear();
+                            pending_raw.extend_from_slice(sample);
+                        } else {
+                            plot.row(sample).map_err(crate::outcome::output)?;
+                        }
                     }
                     recorded = true;
                     for output in &mut csv_outputs {
@@ -2098,7 +2114,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 }
                 Ok(())
             })();
-            if let Some(plot) = plot {
+            if let Some(mut plot) = plot {
+                if !pending_raw.is_empty() {
+                    plot.row(&pending_raw).map_err(crate::outcome::output)?;
+                }
                 plot.finish().map_err(crate::outcome::output)?;
             }
             trajectory?;

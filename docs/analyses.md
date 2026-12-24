@@ -41,6 +41,104 @@ For PSP103 the gm/Id table uses total drain current `ide` and saturation voltage
 
 See [margins and capacitances](../crates/zams-cli/examples/README.md#operating-margins-and-capacitance) for `op --info`.
 
+## Converter measurements
+
+Use `wave fft capture.zwf --probe code --sample-rate 1Meg --bin 13 --samples 1024 --json`
+for a coherent input tone at 13 cycles per record. The selected sample count
+must be a power of two from 8 through 1048576. The odd bin must be above DC
+and below Nyquist. Use `--samples` to skip a repeated endpoint. For clocked
+data add `--strobe 'v(clk)' --threshold 0.6 --edge rising` or select
+`falling`. Zams interpolates the probe at the edges and verifies the rate.
+
+The ADC and cosimulation paths share the harmonic folding and power sums.
+The default rectangular window includes harmonics through order 5.
+Use `--harmonics` to change this or `--window hann --osr 4` to measure
+the lowest quarter of the Nyquist band. The Hann lobes must fit in band.
+The results give `sndr_db` (cosimulation SINAD), `enob = (sndr_db - 1.76)/6.02`,
+`snr_db`, `sfdr_dbc` and `thd_dbc`. Set `--min-sndr`, `--min-enob`,
+`--min-sfdr` or `--max-thd` to populate the JSON checks. An undefined
+metric with a limit gives exit 5. Add `--bins` for spectral lines.
+Omitting `--bin` retains the ordinary FFT output.
+
+Use `wave linearity capture.zwf --probe 'v(dac)' --bits 11 --method levels`
+with one settled voltage per code in increasing code order. Select
+`--fit endpoint` (default) or `--fit best` for least squares. For
+`--method transition`, supply the internal transition voltages in order,
+or use an unsigned code probe and `--input 'v(ramp)'`. Zams bisects the
+sampled increasing ramp for each threshold and reports the midpoint of
+the bracketing samples. Ramp resolution limits the result. For
+`--method histogram`, supply unsigned codes from a full-scale sine.
+The 99% confidence target of 0.1 LSB needs at least
+`ceil(π/2 × 2^bits × (2.576/0.1)²)` samples. Short records give exit 5.
+All methods report maximum absolute DNL and INL in LSB, missing codes and
+monotonicity. The levels method also reports signed midscale DNL.
+A histogram measures code widths and cannot detect reordering.
+
+## Transient noise and clocked comparators
+
+These modes use a deterministic initial condition and a single `.tran`
+point. White noise is included by default. Add `--flicker` for power laws
+and optionally `--noise-fmax` for the top pole in Hz. Both meshes use the
+same pole frequencies. A change in sigma above 2% at half step gives exit 5.
+
+- `noise --netlist delay.sp --tdnoise --probe 'v(out)' --threshold .6 --direction rising`
+  reports jitter in seconds. Use `--trigger 'v(clk)' --trigger-threshold .6`
+  for delay jitter with correlated target and trigger. Each crossing is
+  inconclusive if its RMS voltage noise reaches the headroom to the
+  extremum of the local quadratic fit, even if the delay cancels the noise.
+- `noise --netlist hold.sp --probe 'v(hold)' --sample-phase 1n` measures
+  voltage sigma at 1 ns. For an RC tracking interval of duration t, the
+  variance is `(kT/C)(1 - exp(-2t/RC))`.
+- `noise --netlist latch.sp --comparator --source Vin --probe 'v(op,on)' --strobe 940p --regen-tau 100p --reference-v .9`
+  solves for the DC input that nulls the differential output at the strobe.
+  Offset is relative to the supplied reference, default 0 V. Input sigma
+  is output sigma divided by absolute adjoint gain. It must agree within
+  2% one regeneration time constant later. Choose the strobes within the
+  linear regeneration interval. Add `--sample-phase 200p --sample-probe 'v(hold)'`
+  for sampled noise. Add `--clock Vclk --held 0 --input 'v(vip)'` to
+  subtract the held-clock trace, integrate the signed input source current
+  difference and measure peak and residual voltage. The residual time
+  defaults to the transient stop and can be set with `--next-sample`.
+
+## Integer-N PLL noise
+
+Run `rf --pll-noise crates/zams-cli/tests/v0300/plla.json --json` from the
+repository root for a [three-deck example](../crates/zams-cli/tests/v0300/plla.json).
+Give a positive integer `n`, reference frequency `fref_hz`, pump current
+`icp_a` and increasing positive `offsets_hz` up to half the reference
+frequency. The grid defines the integration band. Bracket unity gain and
+sample corners densely for trapezoidal integration. Deck paths are relative
+to the spec. Each block accepts either a deck or one value per offset.
+
+| Block | Deck inputs and defaults | Table inputs |
+|---|---|---|
+| VCO | `vco_deck`, `control_source` Vctrl, `vco_probe` v(out) | scalar `kvco_hz_per_v`, `s_vco` in rad²/Hz |
+| Locked pump | `charge_pump_deck`, `pump_probe` Vsense (0 V branch) | `s_icp` in A²/Hz |
+| Filter | `filter_deck`, `filter_source` Itest injecting into `filter_probe` v(ctrl) | `z_ohm` as [real, imaginary] pairs, `s_vf` in V²/Hz |
+
+Optional `s_ref` and `s_div` arrays are one-sided phase densities in
+rad²/Hz at the phase detector. The VCO deck uses shooting phase noise and
+autonomous HB tuning sensitivity checked against a shooting difference
+within 1%. The pump uses time-average forced periodic noise. The filter
+uses the small-signal current transfer and output noise. Each spot gives
+the five output phase contributions, their sum and single-sideband
+`10 log10(S/2)` in dBc/Hz. RMS jitter divides integrated RMS phase by
+`2π n fref`. The optional `limits` object accepts `max_jitter_s`,
+`max_unity_gain_hz`, `min_phase_margin_deg` and `max_l_dbc_per_hz` (worst spot).
+The report uses the highest unity-gain frequency and the lowest phase
+margin across rising and falling crossings. A grid ending above unity or
+a unity-gain frequency above one tenth of the reference frequency gives exit 5.
+
+The [oracle scripts](../crates/zams-cli/tests/v0300/) take the Zams
+executable as their first argument. Set `ZAMS_OSDI_DIR` to the PDK bundle
+root. `bsim.py` requires NumPy, SciPy and ngspice-47. `probit.py` fits
+2,000 preamplifier decisions. `pdk.py` checks the StrongARM fixtures and
+reports the chopping errors. `sar.py` compares the noisy SG13G2 converter
+with a direct DFT of the recorded decisions. `pll.py` uses Icarus for an N=4 SG13G2 loop
+with a linear pump, coherent reference modulation and white device noise
+at 0.1 amplitude. The ring uses a transient tuning sweep and a shooting
+phase-noise table. The separate LC example exercises the HB cross-check.
+
 ## Linear analyses
 
 | Command | Setup | Interpretation |
@@ -122,6 +220,7 @@ zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42 
 
 - `mismatch` projects statistical draws around nominal conditions. Choose `dc` for bias, `ac` for phasors, `tran` for crossing time or delay, `stb` for margins or `hb` for harmonics. Use the mode's help. In transient mode set `--threshold` and optional `--trigger`. Signed sensitivities are in seconds and variance contributions in s².
 - `mc` samples trials. Choose op (default), dc, tran, ac, stb, hb or cosim. `--variation all|process|mismatch` controls Spectre statistics. `--seed` fixes trial draws. `--param-seed` overrides the deck seed. Use `--jobs` within the thread budget.
+- Spectre `dist=gauss` has no implicit cutoff. Use `truncate tr=4` to restrict the distribution to four standard deviations. Summary moments and quantiles use finite observations only.
 - Repeat `--spec` for limits with `<`, `<=`, `>` or `>=`. Summary yields are fractions of all requested trials, including failures and unresolved measurements in the denominator. `--min-yield` requires specs and takes a percentage from 0 through 100. Exit 1 if any corner misses joint yield, 2 for an invalid target.
 - `study sim --corner TT=tt.sp --corner SS=ss.sp --temp -40,27,125 --set vdd=1.6,1.8` sweeps named decks. Use `{corner}` in output paths to avoid collisions. `--json-out -` returns ordered `corners` with `name` and `runs`. For oscillator tuning use `study pss` with a probe and monotone `--vctrl` voltages. The default tuning source is Vctrl and signed gain is in Hz/V.
 

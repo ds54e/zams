@@ -2681,6 +2681,17 @@ impl SpiceDeck {
         Ok(())
     }
 
+    /// Replace a transient clock by its held reference voltage.
+    pub fn hold_voltage(&mut self, name: &str, volts: f64) -> Result<()> {
+        let e = self
+            .elements_mut()
+            .iter_mut()
+            .find(|e| e.kind == 'v' && e.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| error("unknown voltage clock"))?;
+        e.args = vec![volts.to_string()];
+        Ok(())
+    }
+
     pub fn set_dc_source(&mut self, name: &str, val: f64) -> Result<()> {
         self.set_source_bias(name, val, false)
     }

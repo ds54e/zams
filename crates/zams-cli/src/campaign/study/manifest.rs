@@ -165,7 +165,7 @@ fn test(j: &mut Json) -> Result<Test> {
             "analysis" => j.object(|key, j| {
                 match key {
                     "kind" => t.analysis = j.string()?,
-                    "period" | "sv" | "veryl" | "filelist" | "top" | "connect"
+                    "parasitics" | "period" | "sv" | "veryl" | "filelist" | "top" | "connect"
                     | "digital_backend" | "digital_bin" | "mode" | "tick" | "max_step"
                     | "config" => {
                         let flag = if key == "filelist" {
@@ -198,7 +198,9 @@ fn test(j: &mut Json) -> Result<Test> {
         return Err("invalid study test name, netlist, analysis or capture".into());
     }
     if t.options.keys().any(|k| {
-        if k == "--period" {
+        if k == "--parasitics" {
+            t.analysis == "cosim"
+        } else if k == "--period" {
             t.analysis != "pss"
         } else {
             t.analysis != "cosim"

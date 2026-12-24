@@ -710,90 +710,87 @@ pub(super) fn run(
         .filter(|e| osdi_instance(deck, e))
         .collect();
     let layouts: Vec<_> = native.iter().map(|_| OnceLock::new()).collect();
-    let sides = |i: u64| {
-        let (key, label) = ordered[i as usize];
-        let perturb = |delta| -> Result<(Changes, LoadedDeck)> {
-            let side = if let Some(mut z) = coordinates.clone() {
-                *z.entry(*key).or_default() += delta;
-                DrawLedger::latent(z)
-            } else {
-                DrawLedger::shifted(*key, delta)
-            };
-            let mut shifted = elaborate(&side)?;
-            let other = bind(&mut shifted, &side)?;
-            if let Some(name) = other
-                .keys()
-                .chain(hidden.keys())
-                .find(|k| other.get(*k) != hidden.get(*k))
+    let perturb = |group: &[usize], delta: f64| -> Result<(Changes, LoadedDeck)> {
+        let ids = group.iter().map(|&i| keys[i]);
+        let side = if let Some(mut z) = coordinates.clone() {
+            for key in ids {
+                *z.entry(key).or_default() += delta;
+            }
+            DrawLedger::latent(z)
+        } else {
+            DrawLedger::batch(ids, delta)
+        };
+        let mut shifted = elaborate(&side)?;
+        let other = bind(&mut shifted, &side)?;
+        if let Some(name) = other
+            .keys()
+            .chain(hidden.keys())
+            .find(|k| other.get(*k) != hidden.get(*k))
+        {
+            return Err(format!("draw changes topology or unsupported parameter at {name}").into());
+        }
+        if let Some(grid) = &dc {
+            fn axis(a: &DcSweep) -> (&str, f64, f64, f64) {
+                (&a.source, a.start, a.stop, a.step)
+            }
+            if deck.dc.as_ref().map(axis) != shifted.dc.as_ref().map(axis)
+                || deck.dc2.as_ref().map(axis) != shifted.dc2.as_ref().map(axis)
+                || deck.dc_list != shifted.dc_list
             {
+                return Err("draw changes DC sweep grid".into());
+            }
+            grid.set_start(&mut shifted)?;
+        }
+        if side.sites() != sites {
+            return Err("draw changes active statistical sites or correlation".into());
+        }
+        if command == "stbmatch"
+            && !lti::stb_probe(&shifted, flags)?.eq_ignore_ascii_case(readout.probe)
+        {
+            return Err("draw changes STB probe".into());
+        }
+        if let (Some(kind), Some(grid)) = (sweep, &frequencies) {
+            if !lti::sweep_override(flags) && &lti::prepare_sweep(&shifted, kind, flags)? != grid {
                 return Err(
-                    format!("draw changes topology or unsupported parameter at {name}").into(),
+                    format!("draw changes {} frequency grid", kind.to_ascii_uppercase()).into(),
                 );
             }
-            if let Some(grid) = &dc {
-                fn axis(a: &DcSweep) -> (&str, f64, f64, f64) {
-                    (&a.source, a.start, a.stop, a.step)
+        }
+        if let Some(grid) = &hb_grid {
+            if hbmatch::Grid::new(&shifted, flags)? != *grid {
+                return Err("draw changes HB frequency grid or harmonics".into());
+            }
+        }
+        if command == "tranmatch"
+            && (deck.tran != shifted.tran
+                || deck.ic != shifted.ic
+                || deck.tran_start != shifted.tran_start
+                || deck.transient_config()?.max_step != shifted.transient_config()?.max_step)
+        {
+            return Err("draw changes transient mesh or initial conditions".into());
+        }
+        let mut delta = changes(deck, &shifted, &layouts, command, drive_hz)?;
+        delta.paired |= startup;
+        if let Some(grid) = &dc {
+            // A sweep replaces the card bias but retains M. A zero
+            // start hides multiplier changes in the clamped source.
+            let varied = |source: &str| {
+                deck.current_multiplier(source) != shifted.current_multiplier(source)
+            };
+            delta.paired |= match grid {
+                SourceSweep::Single { source, .. } => varied(source),
+                SourceSweep::Nested { inner, outer } => {
+                    varied(&inner.source) || varied(&outer.source)
                 }
-                if deck.dc.as_ref().map(axis) != shifted.dc.as_ref().map(axis)
-                    || deck.dc2.as_ref().map(axis) != shifted.dc2.as_ref().map(axis)
-                    || deck.dc_list != shifted.dc_list
-                {
-                    return Err("draw changes DC sweep grid".into());
-                }
-                grid.set_start(&mut shifted)?;
-            }
-            if side.sites() != sites {
-                return Err("draw changes active statistical sites or correlation".into());
-            }
-            if command == "stbmatch"
-                && !lti::stb_probe(&shifted, flags)?.eq_ignore_ascii_case(readout.probe)
-            {
-                return Err("draw changes STB probe".into());
-            }
-            if let (Some(kind), Some(grid)) = (sweep, &frequencies) {
-                if !lti::sweep_override(flags)
-                    && &lti::prepare_sweep(&shifted, kind, flags)? != grid
-                {
-                    return Err(format!(
-                        "draw changes {} frequency grid",
-                        kind.to_ascii_uppercase()
-                    )
-                    .into());
-                }
-            }
-            if let Some(grid) = &hb_grid {
-                if hbmatch::Grid::new(&shifted, flags)? != *grid {
-                    return Err("draw changes HB frequency grid or harmonics".into());
-                }
-            }
-            if command == "tranmatch"
-                && (deck.tran != shifted.tran
-                    || deck.ic != shifted.ic
-                    || deck.tran_start != shifted.tran_start
-                    || deck.transient_config()?.max_step != shifted.transient_config()?.max_step)
-            {
-                return Err("draw changes transient mesh or initial conditions".into());
-            }
-            let mut delta = changes(deck, &shifted, &layouts, command, drive_hz)?;
-            delta.paired |= startup;
-            if let Some(grid) = &dc {
-                // A sweep replaces the card bias but retains M. A zero
-                // start hides multiplier changes in the clamped source.
-                let varied = |source: &str| {
-                    deck.current_multiplier(source) != shifted.current_multiplier(source)
-                };
-                delta.paired |= match grid {
-                    SourceSweep::Single { source, .. } => varied(source),
-                    SourceSweep::Nested { inner, outer } => {
-                        varied(&inner.source) || varied(&outer.source)
-                    }
-                };
-            }
-            Ok((delta, shifted))
-        };
+            };
+        }
+        Ok((delta, shifted))
+    };
+    let sides = |i: usize| -> std::result::Result<_, String> {
+        let label = ordered[i].1;
         let context = |e| format!("mismatch draw {label}: {e}");
-        let (minus, lo) = perturb(-h).map_err(context)?;
-        let (plus, hi) = perturb(h).map_err(context)?;
+        let (minus, lo) = perturb(&[i], -h).map_err(context)?;
+        let (plus, hi) = perturb(&[i], h).map_err(context)?;
         if !minus.paired && !plus.paired {
             return Ok(((minus, plus), None));
         }
@@ -853,18 +850,77 @@ pub(super) fn run(
             output: difference(hi.output, lo.output),
             numerator: difference(hi.numerator, lo.numerator),
         };
-        Ok((
-            (Changes::default(), Changes::default()),
-            Some((i as usize, diff)),
-        ))
+        Ok(((Changes::default(), Changes::default()), Some((i, diff))))
     };
-    let batches = mc::trial_batches(ordered.len() as u64, workers, |range| {
-        range
-            .map(sides)
-            .collect::<std::result::Result<Vec<_>, String>>()
+    // Only independent, scoped DC draws can share an elaboration. Keep
+    // columns in label order, including shadowed draws with no changed axis.
+    let owner = |i: usize| sites.device_owner.get(&keys[i]).map(String::as_str);
+    let inside = |name: &str, path: &str| {
+        name == path || name.strip_prefix(path).is_some_and(|s| s.starts_with('.'))
+    };
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in 0..keys.len() {
+        if command == "dcmatch"
+            && correlation.is_none()
+            && (coordinates.is_none() || flags.contains_key("--extract"))
+        {
+            if let Some(path) = owner(i) {
+                if let Some(group) = groups.iter_mut().find(|g| {
+                    g.iter()
+                        .all(|&j| owner(j).is_some_and(|p| !inside(p, path) && !inside(path, p)))
+                }) {
+                    group.push(i);
+                    continue;
+                }
+            }
+        }
+        groups.push(vec![i]);
+    }
+    let split = |group: &[usize], delta| {
+        let (changes, _) = perturb(group, delta).ok()?;
+        if changes.paired || !changes.drives.is_empty() {
+            return None;
+        }
+        let mut columns: Vec<_> = group.iter().map(|_| Changes::default()).collect();
+        for (axis, values) in changes.axes {
+            let name = match &axis {
+                Axis::Primitive(name) => name,
+                Axis::Native { instance, .. } => &native[*instance].name,
+            };
+            let index = group
+                .iter()
+                .position(|&i| inside(name, owner(i).unwrap()))?;
+            columns[index].axes.insert(axis, values);
+        }
+        Some(columns)
+    };
+    let batches = mc::trial_batches(groups.len() as u64, workers, |range| {
+        let mut rows = Vec::new();
+        for id in range {
+            let group = &groups[id as usize];
+            if group.len() > 1 {
+                if let (Some(lo), Some(hi)) = (split(group, -h), split(group, h)) {
+                    rows.extend(
+                        group
+                            .iter()
+                            .copied()
+                            .zip(lo.into_iter().zip(hi).map(|pair| (pair, None))),
+                    );
+                    continue;
+                }
+            }
+            // Paired solves, topology errors and ambiguous ownership need
+            // the complete single-draw path (including its diagnostics).
+            for &i in group {
+                rows.push((i, sides(i)?));
+            }
+        }
+        Ok::<_, String>(rows)
     })?;
     let c = nominal.map_or_else(|| deck.circuit(), Ok)?;
-    let (mut sides, paired): (Vec<_>, Vec<_>) = batches.into_iter().flatten().unzip();
+    let mut rows: Vec<_> = batches.into_iter().flatten().collect();
+    rows.sort_unstable_by_key(|r| r.0);
+    let (mut sides, paired): (Vec<_>, Vec<_>) = rows.into_iter().map(|r| r.1).unzip();
     if let Some(hz) = drive_hz {
         acmatch::resolve_drives(&c, hz, &mut sides)?;
     }

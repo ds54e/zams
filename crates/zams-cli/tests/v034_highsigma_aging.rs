@@ -153,7 +153,10 @@ fn nominal_laws_and_singular_correlations() {
     let deck = |law: &str, v: &str| {
         format!("simulator lang=spectre\nparameters a=0 b=0\nstatistics {{ process {{ {law} }} }}\nSource (out 0) vsource dc={v}\n")
     };
-    f.write("test.sp", &deck("vary a dist=gauss std=1", "a"));
+    f.write(
+        "test.sp",
+        &deck("vary a dist=gauss std=1 truncate tr=4", "a"),
+    );
     check(f.campaign("cut", "4", "128", "v(out) < 6", HIGH), false);
     assert_eq!(
         json::parse(&f.report("cut"))["points"].array()[0]["p_hat"].number(),
@@ -180,7 +183,7 @@ fn nominal_laws_and_singular_correlations() {
             "{report}"
         );
         assert_eq!(p["centers"].array()[0].at(1), 0.);
-        f.write("test.sp", &deck(&law, expr));
+        f.write("test.sp", &deck(&format!("{law} truncate tr=4"), expr));
         let bad = format!("bad{name}");
         check(f.campaign(&bad, "1", "16", "v(out) < 12", HIGH), false);
         assert!(f.report(&bad).contains("unsupported_distribution"));

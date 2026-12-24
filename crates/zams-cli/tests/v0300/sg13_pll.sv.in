@@ -1,0 +1,15 @@
+`timescale 1ps/1ps
+module pll(input wire feedback, output reg up = 0, down = 0);
+    reg refclk = 0;
+    @REFERENCE@
+    always @(posedge refclk) up <= 1;
+    integer count = 0;
+    always @(posedge feedback) count <= (count + 1) % 4;
+    wire divided = count == 3;
+    always @(posedge divided) down <= 1;
+    always @(posedge (up && down)) begin
+        #2;
+        up <= 0;
+        down <= 0;
+    end
+endmodule

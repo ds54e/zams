@@ -221,6 +221,7 @@ fn can_stand_alone(flag: &str) -> bool {
                 | "--blocker"
                 | "--load-pull"
                 | "--parallel-dc"
+                | "--auto-stop"
                 | "--verbose"
                 | "--verify-cold"
                 | "--strict-external-check"
@@ -260,6 +261,9 @@ fn can_stand_alone(flag: &str) -> bool {
                 | "--verify-ngspice"
                 | "--live"
                 | "--no-prune"
+                | "--bins"
+                | "--tdnoise"
+                | "--comparator"
         )
 }
 

@@ -6,6 +6,7 @@ use crate::disk_io::{invalid, Decoder, Encoder};
 use std::io::{Read, Write};
 
 // Indices are bounded by 1e7. Leave white-only images byte compatible.
+const HAS_FITTED: u64 = 1 << 61;
 const HAS_BANKS: u64 = 1 << 63;
 const HAS_PARENT_DRAW: u64 = 1 << 62;
 const LINE_HISTORY: u64 = u64::from_le_bytes(*b"TLINHST1");
@@ -143,6 +144,9 @@ impl Simulator {
             if let Some(cell) = &c.noise_cell {
                 let colored = !cell.banks.is_empty();
                 let mut tag = cell.index | if colored { HAS_BANKS } else { 0 };
+                if !cell.fitted.is_empty() {
+                    tag |= HAS_FITTED;
+                }
                 if cell.draw_seed != cell.seed {
                     tag |= HAS_PARENT_DRAW;
                 }
@@ -155,6 +159,12 @@ impl Simulator {
                 if colored {
                     w.word(cell.banks.len() as u64);
                     for bank in cell.banks.iter() {
+                        bank.encode(&mut w);
+                    }
+                }
+                if !cell.fitted.is_empty() {
+                    w.word(cell.fitted.len() as u64);
+                    for bank in cell.fitted.iter() {
                         bank.encode(&mut w);
                     }
                 }
@@ -455,7 +465,7 @@ impl Simulator {
             }
             if r.flag()? {
                 let tagged = r.word()?;
-                let index = tagged & !(HAS_BANKS | HAS_PARENT_DRAW);
+                let index = tagged & !(HAS_BANKS | HAS_PARENT_DRAW | HAS_FITTED);
                 let seed = self.config.noise_seed().ok_or_else(invalid)?;
                 let draw_seed = if tagged & HAS_PARENT_DRAW != 0 {
                     r.word()?
@@ -485,6 +495,11 @@ impl Simulator {
                         Arc::default()
                     },
                     fmax,
+                    fitted: if tagged & HAS_FITTED != 0 {
+                        crate::noise::Bank::decode(&mut r, fmax)?
+                    } else {
+                        Arc::default()
+                    },
                     scale: self.config.noise_scale,
                     current,
                     max_c2,

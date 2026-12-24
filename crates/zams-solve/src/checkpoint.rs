@@ -77,9 +77,9 @@ impl PortableCheckpoint {
             + slice(&self.qdot)
             + self.truncation.as_deref().map_or(0, slice)
             + self.tral.as_deref().map_or(0, slice)
-            + c.noise_cell
-                .as_ref()
-                .map_or(0, |cell| slice(&cell.current) + slice(&cell.banks))
+            + c.noise_cell.as_ref().map_or(0, |cell| {
+                slice(&cell.current) + slice(&cell.banks) + slice(&cell.fitted)
+            })
             + slice(&c.delta)
             + slice(&c.alternating)
             + c.previous.as_ref().map_or(0, |p| slice(&p.x) + slice(&p.q))

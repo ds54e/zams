@@ -282,6 +282,16 @@ pub fn classify(e: &(dyn std::error::Error + 'static)) -> Exit {
     if let Some(e) = e.downcast_ref::<CodedError>() {
         return e.exit;
     }
+    let mut cause = Some(e);
+    while let Some(err) = cause {
+        if matches!(
+            err.downcast_ref::<zams_api::AmsError>(),
+            Some(zams_api::AmsError::NoiseUnresolved(_))
+        ) {
+            return Exit::Inconclusive;
+        }
+        cause = err.source();
+    }
     if let Some(e) = e.downcast_ref::<CliError>() {
         return e.0;
     }
@@ -380,4 +390,22 @@ fn exit_rank_all_pairs() {
             assert_eq!(a.merge(b), if i >= 3 || i >= j { a } else { b });
         }
     }
+}
+
+pub fn limit(name: &str, kind: &'static str, value: Option<f64>, bound: f64, minimum: bool) {
+    let margin = value.map(|v| if minimum { v - bound } else { bound - v });
+    let status = match margin {
+        None => Exit::Inconclusive,
+        Some(m) if m < 0. => Exit::Fail,
+        _ => Exit::Ok,
+    };
+    let mut c = Check::new(name, kind, status);
+    c.value = value;
+    c.margin = margin;
+    if minimum {
+        c.min = Some(bound)
+    } else {
+        c.max = Some(bound)
+    }
+    check(c);
 }

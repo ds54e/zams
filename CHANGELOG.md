@@ -2,6 +2,14 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.30.0] - 2026-12-24
+
+This hybrid release bundles v0.29.0 and v0.30.0 in one binary.
+
+- **v0.29.0 variation and yield.** Search worst-case corners and distances, attribute mismatch, stop Monte Carlo campaigns sequentially and export pygmid lookup tables in MATLAB format. Transfer-function sweeps report CMRR and PSRR.
+- **v0.30.0 converters and noise.** Measure ADC spectra, INL and DNL, estimate comparator noise and crossing jitter with transient adjoints, run clocked OSDI noise and calculate integer-N PLL noise budgets.
+- **Simulation corrections.** Spectre Gaussian draws have no implicit four-sigma cutoff. Accepted-grid RAW files retain the settled sample at coincident timestamps. Monte Carlo moments and quantiles ignore nonfinite observations.
+
 ## [0.28.0] - 2026-12-24
 
 This hybrid release bundles v0.27.0, v0.27.1 and v0.28.0 in one binary. There is no standalone v0.27.0 binary.

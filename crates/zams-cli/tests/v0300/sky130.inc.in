@@ -1,0 +1,13 @@
+.options scale=1e-6
+pre_osdi "@ROOT@/osdi/bsim4_ecl.osdi"
+.include "@PDK@/models/parameters/lod.spice"
+.include "@PDK@/cells/nfet_01v8/sky130_fd_pr__nfet_01v8__tt.corner.spice"
+.include "@PDK@/cells/nfet_01v8/sky130_fd_pr__nfet_01v8__mismatch.corner.spice"
+.include "@PDK@/cells/pfet_01v8/sky130_fd_pr__pfet_01v8__tt.corner.spice"
+.include "@PDK@/cells/pfet_01v8/sky130_fd_pr__pfet_01v8__mismatch.corner.spice"
+.subckt nf d g s b
+Xm d g s b sky130_fd_pr__nfet_01v8 w=2 l=0.15 ad=0.6 as=0.6 pd=4.6 ps=4.6
+.ends
+.subckt pf d g s b
+Xm d g s b sky130_fd_pr__pfet_01v8 w=4 l=0.15 ad=1.2 as=1.2 pd=8.6 ps=8.6
+.ends

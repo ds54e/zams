@@ -176,9 +176,9 @@ impl Statistics {
             return Err(p.unexpected(w));
         }
         for (group, name, mut law, limit) in laws {
-            law.truncate = limit
-                .or_else(|| global.clone())
-                .unwrap_or_else(|| "4".into());
+            if let Some(limit) = limit.or_else(|| global.clone()) {
+                law.truncate = limit;
+            }
             let laws = self.laws.entry(name.clone()).or_default();
             let slot = if group == "process" {
                 &mut laws.process
@@ -259,6 +259,8 @@ impl<'a> Parser<'a> {
         if self.peek() == Some("tr") {
             self.expect("tr")?;
             self.expect("=")?;
+        } else if self.peek() == Some("=") {
+            self.expect("=")?;
         }
         let expr = expression(&self.value()?).map_err(|e| located(Some(loc), e))?;
         let parsed = crate::expr::Expr::parse(&expr)
@@ -329,7 +331,13 @@ impl<'a> Parser<'a> {
             dist,
             width,
             percent,
-            truncate: "4".into(),
+            // Negative limits select the unbounded normal in both draw paths.
+            truncate: if matches!(dist, Dist::Gauss) {
+                "-1"
+            } else {
+                "4"
+            }
+            .into(),
             origin,
         })
     }
@@ -416,6 +424,39 @@ impl Vary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gaussian_tails_require_explicit_truncation() -> Result<()> {
+        for (cut, bounded) in [("", false), ("truncate=4", true)] {
+            let mut lines = vec![Line {
+                text: format!("statistics {{ process {{ vary x dist=gauss std=1 {cut} }} }}"),
+                spice: false,
+                origin: SourceLine {
+                    file: std::path::Path::new("tail.scs").into(),
+                    line: 1,
+                },
+                inline: None,
+                primary: false,
+                outer: None,
+            }];
+            let stats = Statistics::take(&mut lines)?.unwrap();
+            let law = stats.laws("x").unwrap().process.as_ref().unwrap();
+            let mut max = 0_f64;
+            for run in 0..50_000 {
+                let z = Trial::new(&stats, Variation::Process).draw(
+                    "x",
+                    None,
+                    law,
+                    0.,
+                    DrawKey::new(42, run),
+                    &mut |rhs| Ok(rhs.parse()?),
+                )?;
+                max = max.max(z.abs());
+            }
+            assert_eq!(max <= 4., bounded, "{cut} max={max}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn lognormal_percent_has_the_same_log_width_at_device_and_resistor_scales() -> Result<()> {

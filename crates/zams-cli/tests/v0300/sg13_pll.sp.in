@@ -1,0 +1,27 @@
+Charge-pump PLL with a supply-tuned three-stage CMOS ring VCO
+.include "white.inc"
+.include "@DEVICES@"
+.option temp=27 tnom=27 reltol=1e-5 vntol=1e-8 abstol=1e-14 method=trap
+Idd 0 vdd 12
+Rdd vdd 0 0.1
+* Matched transconductance pump, 120 uA at 1.2 V
+Gpump 0 ctrl up down 100u
+Vbias bias 0 1.09
+Rfilter bias ctrl 2k
+Cfilter ctrl 0 500f
+* Unity-gain tuning buffer isolates the pump/filter from the ring supply.
+Gtune 0 rail ctrl 0 1
+Rrail rail 0 1
+* A NAND enable starts the ring from a defined DC logic state.
+Xpa x z rail rail pf
+Xpb x en rail rail pf
+Xna x z mid 0 nf
+Xnb mid en 0 0 nf
+Xy x y rail inv
+Xz y z rail inv
+Cx x 0 4f
+Cy y 0 4f
+Cz z 0 4f
+Ven en 0 PWL(0 0 15p 0 20p 1.2)
+.tran 2p 296000p
+.end

@@ -14082,6 +14082,13 @@ impl Circuit {
             cold_init: guess.is_none(),
             ..DcTerms::CLEAN
         };
+        // A previous point can leave limiter history in the native arenas.
+        // Recreate the numerical workspace for an explicitly cold device
+        // sweep, retaining switches and the requested worker budget. Warm
+        // continuation still uses the accepted history.
+        if terms.cold_init && swept.is_some() && self.traits().osdi {
+            *self = self.worker_without_probes(&[])?;
+        }
         self.with_dc_scratch(|c, scratch| {
             let mut x = c.dc_op_with_scratch(
                 t,

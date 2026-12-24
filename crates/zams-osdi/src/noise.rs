@@ -72,6 +72,7 @@ impl NoiseTape<'_> {
 pub(crate) enum NoiseTransfer {
     Flicker,
     Colored,
+    Unknown,
     Kcl,
     PspNoii,
     UnsupportedFlow,
@@ -99,7 +100,7 @@ impl Model {
         } else if self.noise.iter().any(|entry| {
             matches!(
                 entry.transfer,
-                NoiseTransfer::Flicker | NoiseTransfer::Colored
+                NoiseTransfer::Flicker | NoiseTransfer::Colored | NoiseTransfer::Unknown
             )
         }) {
             NoiseCapability::Colored
@@ -129,7 +130,7 @@ impl Model {
                 // A zero at the sampled frequency cannot rule out power elsewhere.
                 NOISE_TYPE_TABLE => NoiseTransfer::Colored,
                 // Unknown laws have no white-noise guarantee either.
-                _ => NoiseTransfer::Colored,
+                _ => NoiseTransfer::Unknown,
             };
             self.noise.push(NoiseEntry {
                 index,
@@ -141,14 +142,8 @@ impl Model {
         Ok(())
     }
 
-    pub(crate) fn pure_power_laws(&self) -> bool {
-        self.load_noise_params.is_some()
-            && self.noise.iter().all(|s| {
-                // Independent white KCL sources are sampled separately.
-                matches!(s.transfer, NoiseTransfer::Kcl)
-                    || (matches!(s.transfer, NoiseTransfer::Flicker)
-                        && matches!(self.white_transfer(&s.name, s.nodes), NoiseTransfer::Kcl))
-            })
+    pub(crate) fn kcl(&self, s: &NoiseEntry) -> bool {
+        matches!(self.white_transfer(&s.name, s.nodes), NoiseTransfer::Kcl)
     }
 
     fn white_transfer(&self, label: &str, nodes: OsdiNodePair) -> NoiseTransfer {
@@ -202,7 +197,8 @@ pub struct WhiteNoiseSample {
     pub has_nonzero_colored: bool,
     pub drain_gate: Option<DrainGate>,
     pub sources: Vec<WhiteNoiseSource>,
-    /// Pure typed KCL flicker descriptors, in declaration order. Entries
+    pub tables: Vec<(u32, u32, Vec<f64>)>,
+    /// Typed KCL flicker descriptors, in declaration order. Entries
     /// contain external positive and negative rows, 1 Hz power and exponent.
     pub power_laws: Vec<(u32, u32, f64, f64)>,
     /// Both BSIM4 channel laws from this same frozen operating point.
@@ -217,10 +213,11 @@ impl WhiteNoiseSample {
         scatter: &ScatterMap,
         jr: Option<&[f64]>,
         density: &[f64],
+        generic: bool,
         flicker_params: Option<(&[f64], &[f64])>,
     ) -> Result<Self> {
         let mut sample = Self::default();
-        let pure = desc.pure_power_laws();
+
         let mut direct = 0.;
         let mut correlated = None;
         for src in &desc.noise {
@@ -247,7 +244,7 @@ impl WhiteNoiseSample {
             };
             match transfer {
                 NoiseTransfer::Flicker => {
-                    if pure {
+                    if generic && desc.load_noise_params.is_some() && desc.kcl(src) {
                         let (p, e) =
                             flicker_params.ok_or_else(|| invalid("missing OSDI 1/f parameters"))?;
                         let (p, e) = (p[src.index].abs(), e[src.index]);
@@ -255,9 +252,10 @@ impl WhiteNoiseSample {
                             || !(0.0..2.0).contains(&e)
                             || (p - power).abs() > 1e-12 * p.max(power)
                         {
-                            return Err(invalid(
-                                "invalid OSDI 1/f power or exponent (requires 0 <= exponent < 2)",
-                            ));
+                            return Err(OsdiError::NoiseDensity(format!(
+                                "OSDI noise source {} has invalid 1/f power {p} or exponent {e} (requires 0 <= exponent < 2 and power matching the 1 Hz PSD {power})",
+                                src.index
+                            )));
                         }
                         let row = |i| {
                             if i == GROUND {
@@ -278,7 +276,7 @@ impl WhiteNoiseSample {
                     sample.has_nonzero_colored |= power != 0. || !zero_law;
                     continue;
                 }
-                NoiseTransfer::Colored => {
+                NoiseTransfer::Colored | NoiseTransfer::Unknown => {
                     sample.has_nonzero_colored = true;
                     continue;
                 }

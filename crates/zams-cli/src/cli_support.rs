@@ -273,6 +273,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--sp"
                     | "--spectrum"
                     | "--high-sigma"
+                    | "--auto-stop"
                     | "--scaled-sigma"
                     | "--resume"
                     | "--no-clobber"
@@ -298,6 +299,9 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--verify-ngspice"
                     | "--live"
                     | "--no-prune"
+                    | "--bins"
+                    | "--tdnoise"
+                    | "--comparator"
             ) {
             String::new()
         } else {

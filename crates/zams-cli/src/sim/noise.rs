@@ -187,6 +187,13 @@ impl LoadedDeck {
         }
         config.white_noise_seed = Some(seed.unwrap_or(0));
         config.noise_fmax = Some(fmax);
+        config.noise_stop = Some(stop);
+        config.noise_names = self
+            .elements()
+            .iter()
+            .filter(|e| crate::deck::osdi_instance(self, e))
+            .map(|e| self.display_name(&e.name).to_owned())
+            .collect();
         config.noise_scale = scale;
         Ok(config)
     }

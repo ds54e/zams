@@ -186,14 +186,23 @@ static void load_noise(void *inst, void *model, double freq, double *dst) {
     dst[1] = 1.e-15 / freq;
 #ifdef ZERO_COLORED_PSD
     dst[1] = 0.;
-#elif defined(FLICKER_POWER)
-    dst[1] = FLICKER_POWER / freq;
+#elif defined(SIGNED_FLICKER_POWER)
+    dst[1] = SIGNED_FLICKER_POWER / freq;
 #endif
 #ifdef BAND_COLORED_PSD
     if (freq != ((Model *)model)->r) dst[1] = 0.;
 #endif
+#ifdef BAD_COLORED_PSD
+    if (freq > 100.) dst[1] = -1.e-20;
+#endif
 #ifdef NEGATIVE_WHITE_PSD
     if (freq > 100.) dst[0] = -1.e-20;
+#endif
+#ifdef RUNTIME_BAD_EDGE
+    if(freq == 5e8) dst[1] = -1.e-20;
+#endif
+#ifdef NONPASSIVE_TABLE
+    dst[1] = 1.e-20 * freq;
 #endif
 #ifdef BAD_WHITE_PSD
     dst[0] = NAN;
@@ -202,10 +211,22 @@ static void load_noise(void *inst, void *model, double freq, double *dst) {
     dst[3] = 0.125 * i->bound;
     dst[4] = 0.125 * i->bound;
 }
-#if defined(ZERO_COLORED_PSD) || defined(FLICKER_POWER)
+// Signed models use the same sign in both callbacks. FLICKER_POWER
+// alone overrides only the law, leaving the measured 1 Hz PSD intact.
+#ifdef SIGNED_FLICKER_POWER
+#define FLICKER_POWER SIGNED_FLICKER_POWER
+#endif
+#if defined(ZERO_COLORED_PSD) || defined(FLICKER_POWER) || defined(FLICKER_EXPONENT)
+#define MOCK_NOISE_PARAMS
 static void load_noise_params(void *inst, void *model, double *power, double *exponent) {
     load_noise(inst, model, 1., power);
     for (size_t k=0; k<5; k++) exponent[k] = k==1 ? 1. : 0.;
+#ifdef FLICKER_POWER
+    power[1] = FLICKER_POWER;
+#endif
+#ifdef FLICKER_EXPONENT
+    exponent[1] = FLICKER_EXPONENT;
+#endif
 }
 #endif
 static void set_noise(OsdiDescriptor *d) {
@@ -217,6 +238,9 @@ static void set_noise(OsdiDescriptor *d) {
         NOISE_TYPE_WHITE, NOISE_TYPE_FLICKER, NOISE_TYPE_WHITE,
         NOISE_TYPE_WHITE, NOISE_TYPE_WHITE
     };
+#if defined(PASSIVE_TABLE) || defined(NONPASSIVE_TABLE)
+    types[1] = NOISE_TYPE_TABLE;
+#endif
 #ifdef COLORED_FLOW
     nodes[1].is_flow = true;
     for (size_t k=0; k<sizeof(src)/sizeof(src[0]); k++) {
@@ -227,7 +251,7 @@ static void set_noise(OsdiDescriptor *d) {
     d->num_noise_src = sizeof(src)/sizeof(src[0]);
     d->noise_source_type = types;
     d->load_noise = load_noise;
-#if defined(ZERO_COLORED_PSD) || defined(FLICKER_POWER)
+#ifdef MOCK_NOISE_PARAMS
     d->load_noise_params = load_noise_params;
 #endif
 }

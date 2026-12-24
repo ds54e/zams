@@ -9,6 +9,7 @@ use std::{env, thread};
 const HELP: &str =
     "Usage: zams study sim --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
        zams study mc --netlist FILE --analysis dc|ac|tran --runs N --seed N --campaign DIR [OPTIONS]
+       zams study corner --netlist FILE --analysis dc|ac|tran --extract wcd|wcc --spec LIMIT [OPTIONS]
        zams study pss --corner TT=tt.sp [--corner SS=ss.sp --corner FF=ff.sp]
            --probe 'v(out)' --vctrl V1,V2,... [--source Vctrl] [--period GUESS]
            [--start SEC] [--max-newton N] [--jobs N] [--threads N] [--osdi FILE] [--parasitics FILE]
@@ -86,8 +87,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let mut args = args.into_iter();
-    if args.as_slice().first().is_some_and(|s| s == "mc") {
-        return crate::analysis::campaign::run(args.skip(1));
+    if args
+        .as_slice()
+        .first()
+        .is_some_and(|s| s == "mc" || s == "corner")
+    {
+        return crate::analysis::campaign::run(args.as_slice()[0] == "corner", args.skip(1));
     }
     let analysis = if args.as_slice().first().is_some_and(|a| a.starts_with("--")) {
         "sim".to_owned()

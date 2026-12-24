@@ -118,7 +118,7 @@ struct DrawName {
 #[derive(Default)]
 pub(crate) struct DrawLedger {
     latent: Option<BTreeMap<u64, f64>>,
-    shift: Option<(u64, f64)>,
+    shift: BTreeMap<u64, f64>,
     names: RefCell<BTreeMap<u64, DrawName>>,
     sites: RefCell<DrawSites>,
 }
@@ -133,9 +133,16 @@ impl DrawLedger {
     pub(crate) fn coordinates(&self) -> Option<BTreeMap<u64, f64>> {
         self.latent.clone()
     }
+    #[cfg(test)]
     pub(crate) fn shifted(key: u64, value: f64) -> Self {
         Self {
-            shift: Some((key, value)),
+            shift: BTreeMap::from([(key, value)]),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn batch(keys: impl Iterator<Item = u64>, delta: f64) -> Self {
+        Self {
+            shift: keys.map(|k| (k, delta)).collect(),
             ..Self::default()
         }
     }
@@ -167,9 +174,7 @@ impl DrawLedger {
         if let Some(x) = &self.latent {
             return x.get(&key).copied().unwrap_or(0.);
         }
-        self.shift
-            .filter(|(id, _)| *id == key)
-            .map_or(0., |(_, z)| z)
+        self.shift.get(&key).copied().unwrap_or_default()
     }
 
     fn child(&self, parent: u64, key: u64, field: &str) {

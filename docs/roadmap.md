@@ -39,12 +39,16 @@ See the [release notes](../.github/release-notes/v0.24.0.md) for co-simulation, 
 
 See the [hybrid release notes](../.github/release-notes/v0.26.0.md) for the combined v0.25.0 and v0.26.0 features.
 
-## Current release candidate v0.28.0
+## Release v0.28.0
 
 See the [hybrid release notes](../.github/release-notes/v0.28.0.md) for the combined v0.27.0, v0.27.1 and v0.28.0 features.
 
-## v0.29.0 through v0.37.0 themes
+## Current release candidate v0.30.0
 
-- **Variation (`v0.29.0`–`v0.29.1`)** includes fast WCC/WCD, Auto-Stop MC, `pygmid` `.mat` LUTs, `compat --stat-scope`, 6T SRAM yield, discrete trim and scalar `from_test` chaining.
-- **Domain Verticals (`v0.30.0`–`v0.34.0`)**: all-OSDI `trannoise` + `wave fft`/linearity + comparator/PLL noise, PMIC switching stability (`stb --fra`, sparse Floquet, POP, event-aware PAC/PSTB, cumulative SOA windows), SG13G2 RFIC/PA with open-loop EVM/ACPR, spatial electro-thermal coupling + calibrated BTI/HCI aging, and 64-port passive-channel SI.
+See the [hybrid release notes](../.github/release-notes/v0.30.0.md) for v0.29.0 variation and yield tools and v0.30.0 converter and noise analyses.
+
+## v0.31.0 through v0.37.0 themes
+
+- Further variation work includes statistical scope checks, 6T SRAM yield, discrete trim and scalar `from_test` chaining.
+- Plans for v0.31.0 through v0.34.0 include PMIC switching stability (`stb --fra`, sparse Floquet, POP, event-aware PAC/PSTB, cumulative SOA windows), SG13G2 RFIC/PA with open-loop EVM/ACPR, spatial electro-thermal coupling + calibrated BTI/HCI aging, and 64-port passive-channel SI.
 - **Cross-Domain Signoff Trust & Power/Centering (`v0.35.0`–`v0.37.0`)**: frozen-state transient `ac`/`stb` (`tran --actimes` & CoSim snapshots), two-sided `--error-bars`, behavioral/RNM-vs-transistor PVT equivalence (`study equiv`), two-tier power-domain/brownout/reset verification (portable host monitor across all 5 backends + canary-gated SKY130 gate-level power pins; demand-gated `study faults`), and strictly spike-gated deterministic WCD centering (`study --center`).

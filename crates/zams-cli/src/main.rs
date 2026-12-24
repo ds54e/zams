@@ -32,6 +32,7 @@ mod measure;
 mod mtline;
 mod native;
 mod outcome;
+mod spectrum;
 use outcome::Exit;
 #[cfg(test)]
 #[path = "../tests/support/parser_cases.rs"]
@@ -141,7 +142,7 @@ fn run() -> Result<ExitCode> {
         if cmd == "study" {
             if rest
                 .first()
-                .is_some_and(|s| matches!(s.as_str(), "sim" | "mc" | "pss"))
+                .is_some_and(|s| matches!(s.as_str(), "sim" | "mc" | "pss" | "corner"))
             {
                 pvt::run(rest.to_vec())?;
                 return Ok(ExitCode::SUCCESS);

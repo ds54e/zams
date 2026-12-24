@@ -49,6 +49,8 @@ pub(super) const FLAGS: &[&str] = &[
 ];
 pub(super) const HELP: &str =
     "Usage: zams rf --netlist FILE --f1 HZ --rs OHM --rl OHM [--p1db] [--ip3 F2]
+Usage: zams rf --pll-noise SPEC.json [--threads N] [--osdi FILE]
+  Combine integer-N loop noise over the specified offset grid. See docs/analyses.md.
 Use a DC-biased two-port deck. The first selected RF port drives a single tone at F1.
 The second port measures differential load voltage. RS and RL replace the two port
 impedances and preserve their open-circuit DC biases. Input dBm is available source

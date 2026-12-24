@@ -3416,10 +3416,7 @@ fn public_ci_and_release_workflows_are_hermetic_and_pinned() {
                 .unwrap()
                 .split_once('@')
                 .unwrap_or_else(|| panic!("unpinned action in public-ci.yml: {uses}"));
-            assert!(
-                matches!(action, "actions/checkout" | "actions/cache"),
-                "public-ci.yml {action}"
-            );
+            assert!(matches!(action, "actions/checkout" | "actions/cache"));
             assert_eq!(sha.len(), 40, "public-ci.yml {action}");
             assert!(
                 sha.bytes().all(|c| c.is_ascii_hexdigit()),

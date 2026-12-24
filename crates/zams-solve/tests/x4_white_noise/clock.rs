@@ -686,6 +686,20 @@ fn bias_dependent_native_flicker_vanishing_at_cell_edges_rejects_clock() -> Resu
     ] {
         let mut cfg = clock(method, H);
         cfg.noise_fmax = fmax;
+        if fmax.is_some() {
+            // The first noise cell needs a finite band for the fitted spectrum.
+            let mut missing = Simulator::new(circuit.worker_clone()?, cfg.clone(), vec![], true)?;
+            assert!(missing
+                .advance(H)
+                .unwrap_err()
+                .to_string()
+                .contains("noise_stop"));
+            cfg.noise_stop = Some(64. * H);
+            let mut sim = Simulator::new(circuit.worker_clone()?, cfg, vec![], true)?;
+            sim.advance(H)?;
+            assert_eq!(sim.time, H);
+            continue;
+        }
         let check = |e: api::AmsError| assert!(e.to_string().contains("1/f"), "{e}");
         check(Simulator::new(circuit.worker_clone()?, cfg.clone(), vec![], true).unwrap_err());
         let mut sim = Simulator::new(

@@ -320,7 +320,12 @@ pub(super) fn render(
             overall.record(row.trial, limits);
         }
         solver_failures(i, local.failed, runs);
-        if !limits.is_empty() && local.trials > local.failed + local.assertions {
+        // Sequential campaigns already emitted a confidence-bound verdict.
+        // Zero observed passes alone cannot decide unresolved trials.
+        if !fp.settings.contains_key("min_yield")
+            && !limits.is_empty()
+            && local.trials > local.failed + local.assertions
+        {
             use crate::{outcome, Exit};
             let exit = if local.passed == 0 {
                 Exit::Fail

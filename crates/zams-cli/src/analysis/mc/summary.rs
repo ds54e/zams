@@ -72,7 +72,9 @@ impl Limit {
         )
     }
     pub fn passes(&self, values: &[u64]) -> bool {
-        let v = f64::from_bits(values[self.column]);
+        self.accepts(f64::from_bits(values[self.column]))
+    }
+    pub fn accepts(&self, v: f64) -> bool {
         v.is_finite() && (self.compare)(v, self.threshold)
     }
 }
@@ -116,14 +118,14 @@ impl Samples {
         // Score the original trial before dropping missing cells for quantiles.
         // An empty row is a failed solve. No limit can pass on that row.
         let eligible = if let Some(counts) = &mut self.states {
-            if let Some(Some(state)) = values.get(4) {
-                counts[*state as usize] += 1;
-                *state == 0.
+            if let Some(state) = values.get(4).copied().flatten().filter(|v| v.is_finite()) {
+                counts[state as usize] += 1;
+                state == 0.
             } else {
                 false
             }
         } else {
-            self.unresolved += u64::from(values.contains(&None));
+            self.unresolved += u64::from(values.iter().any(|v| v.is_none_or(|x| !x.is_finite())));
             true
         };
         let mut all = eligible;
@@ -133,14 +135,14 @@ impl Samples {
                     .get(limit.column)
                     .copied()
                     .flatten()
-                    .is_some_and(|v| (limit.compare)(v, limit.threshold));
+                    .is_some_and(|v| limit.accepts(v));
             limit.passed += u64::from(pass);
             all &= pass;
         }
         self.joint += u64::from(all);
         for (column, value) in self.columns.iter_mut().zip(values) {
-            if let Some(value) = value {
-                column.push(*value);
+            if let Some(value) = value.filter(|v| v.is_finite()) {
+                column.push(value);
             }
         }
     }
@@ -251,6 +253,15 @@ impl Samples {
 // Sum in trial order with Neumaier compensation. Scaling prevents overflow
 // even for opposite signs near MAX. Never add a +0 identity to constant -0.
 pub(in crate::analysis) fn statistics(values: &mut [f64]) -> [Option<f64>; 5] {
+    // Compact in trial order before computing compensated moments.
+    let mut count = 0;
+    for i in 0..values.len() {
+        if values[i].is_finite() {
+            values[count] = values[i];
+            count += 1;
+        }
+    }
+    let values = &mut values[..count];
     let Some(&first) = values.first() else {
         return [None; 5];
     };
@@ -306,6 +317,15 @@ pub(in crate::analysis) fn statistics(values: &mut [f64]) -> [Option<f64>; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonfinite_samples_do_not_poison_statistics() {
+        assert_eq!(
+            statistics(&mut [20., f64::NAN, f64::INFINITY, 0., f64::NEG_INFINITY]),
+            [10., 10., 1., 10., 19.].map(Some)
+        );
+        assert_eq!(statistics(&mut [f64::NAN, f64::INFINITY]), [None; 5]);
+    }
 
     #[test]
     fn exact_ranks_interpolation_and_empty_columns() {

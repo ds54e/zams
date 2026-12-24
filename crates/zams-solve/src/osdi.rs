@@ -124,6 +124,7 @@ pub(crate) fn is_fatal_osdi_error(error: &crate::api::AmsError) -> bool {
 
 pub(crate) fn native_error(e: zams_osdi::OsdiError) -> crate::api::AmsError {
     match e {
+        zams_osdi::OsdiError::NoiseDensity(msg) => crate::api::AmsError::NoiseUnresolved(msg),
         zams_osdi::OsdiError::EvalFailed { .. } => error(format!("{FATAL_PREFIX} {e}")),
         _ => error(format!("OSDI: {e}")),
     }
@@ -1504,7 +1505,7 @@ impl Circuit {
                 if arena.noise_capability() != zams_osdi::NoiseCapability::WhiteOnly
                     && !arena.supports_bsim4_noise()
                     && !Self::supports_psp_flicker(recipe, arena)?
-                    && !arena.supports_power_laws()
+                    && !arena.supports_clocked_noise()
                 {
                     arena
                         .require_white_noise_declarations()
@@ -1891,7 +1892,7 @@ impl Circuit {
         t: f64,
         x: &[f64],
         device_sources: &[(Node, Node, f64)],
-        mut flicker: Option<&mut Vec<(Node, Node, PowerLaw)>>,
+        mut flicker: Option<&mut crate::noise::ClockSources>,
         history: &mut [f64],
         draw: impl Fn(u64, f64) -> f64,
     ) -> Result<f64> {
@@ -1948,28 +1949,34 @@ impl Circuit {
             let mut arenas = native.pool.lock().unwrap();
             // Evaluate in independent arenas, then scatter in netlist order
             // so workers cannot change the order of floating-point additions.
-            arenas.sample_white_noise(native.workers, x, t)?;
+            arenas.sample_white_noise(native.workers, x, t, flicker.as_ref().map(|c| c.band))?;
             let Arenas { devices, noise, .. } = &mut *arenas;
             let samples = noise
                 .iter_mut()
                 .flat_map(|slot| slot.get_mut().unwrap().samples.drain(..));
             for (i, (arena, sample)) in devices.iter_mut().zip(samples).enumerate() {
-                if let Some(laws) = flicker
+                if let Some(clock) = flicker.as_mut() {
+                    if let Some(pair) = sample.drain_gate {
+                        clock.pairs.push((i, pair));
+                    }
+                    clock.tables.extend(sample.tables);
+                }
+                if let Some(clock) = flicker
                     .as_mut()
                     .filter(|_| arena.noise_capability() == zams_osdi::NoiseCapability::Colored)
                 {
                     if let Some(channel) = sample.bsim4_channel {
-                        laws.push(Self::bsim4_flicker(channel));
-                    } else if !sample.power_laws.is_empty() {
-                        laws.extend(Self::generic_flicker(sample.power_laws));
-                    } else {
+                        clock.laws.push(Self::bsim4_flicker(channel));
+                    } else if Self::supports_psp_flicker(&self.core.recipes[i].0, arena)? {
                         let local: Vec<_> = arena
                             .scatter()
                             .local_to_external
                             .iter()
                             .map(|&row| x[row as usize])
                             .collect();
-                        laws.extend(Self::psp_flicker(arena, &local)?);
+                        clock.laws.extend(Self::psp_flicker(arena, &local)?);
+                    } else {
+                        clock.laws.extend(Self::generic_flicker(sample.power_laws));
                     }
                 } else if sample.has_nonzero_colored {
                     return Err(error(format!(
@@ -5595,7 +5602,7 @@ struct NoiseTile<'a> {
 }
 
 impl NoiseTile<'_> {
-    fn evaluate(&mut self, x: &[f64], t: f64) -> Result<()> {
+    fn evaluate(&mut self, x: &[f64], t: f64, band: Option<(f64, f64)>) -> Result<()> {
         self.samples.clear();
         for arena in &mut *self.devices {
             self.local.clear();
@@ -5607,9 +5614,11 @@ impl NoiseTile<'_> {
                     .map(|&n| x[n as usize]),
             );
             self.samples.push(
-                arena
-                    .white_noise(&self.local, t)
-                    .map_err(|e| error(format!("{FATAL_PREFIX} {e}")))?,
+                match band {
+                    Some((lo, hi)) => arena.clocked_noise(&self.local, t, lo, hi),
+                    None => arena.white_noise(&self.local, t),
+                }
+                .map_err(native_error)?,
             );
         }
         Ok(())
@@ -5859,7 +5868,13 @@ impl Arenas {
         std::mem::take(&mut self.bsim4_hits)
     }
 
-    fn sample_white_noise(&mut self, workers: usize, x: &[f64], t: f64) -> Result<()> {
+    fn sample_white_noise(
+        &mut self,
+        workers: usize,
+        x: &[f64],
+        t: f64,
+        band: Option<(f64, f64)>,
+    ) -> Result<()> {
         let mut chunks = self.devices.chunks_mut(NOISE_DEVICES);
         self.noise.resize_with(chunks.len(), Mutex::default);
         let mut tiles: Vec<_> = std::mem::take(&mut self.noise)
@@ -5874,10 +5889,10 @@ impl Arenas {
         let result = if workers <= 1 || tiles.len() <= 1 {
             tiles
                 .iter_mut()
-                .try_for_each(|tile| tile.get_mut().unwrap().evaluate(x, t))
+                .try_for_each(|tile| tile.get_mut().unwrap().evaluate(x, t, band))
         } else {
             parallel_tile_ids(tiles.len(), workers, |i| {
-                tiles[i].lock().unwrap().evaluate(x, t)
+                tiles[i].lock().unwrap().evaluate(x, t, band)
             })
         };
         self.noise = tiles

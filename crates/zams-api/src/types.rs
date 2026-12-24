@@ -7,6 +7,7 @@ pub enum AmsError {
     UnstableProbeRemainder,
     /// Leading right and left multipliers could not be certified.
     FloquetUnresolved(String),
+    NoiseUnresolved(String),
     /// The forward jump needed a local charge group with no transpose yet.
     FloatingChargeGroupAdjoint,
     InvalidTime(&'static str),
@@ -31,6 +32,7 @@ impl fmt::Display for AmsError {
                 f,
                 "PSTB unstable probe remainder with both terminals grounded"
             ),
+            Self::NoiseUnresolved(msg) => write!(f, "noise unresolved: {msg}"),
             Self::FloquetUnresolved(msg) => write!(f, "Floquet stability undecidable: {msg}"),
             Self::FloatingChargeGroupAdjoint => write!(
                 f,

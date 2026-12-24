@@ -301,3 +301,31 @@ Blimit tank 0 I=-2u*v(tank)+1.3333333333333333u*v(tank)*v(tank)*v(tank)
         assert!((10. * (row[1] / 2.).log10() - db).abs() < 1e-12);
     }
 }
+
+#[test]
+fn accepted_hysteresis_raw_times_increase_strictly() {
+    let bench = Bench::new(
+        "switch
+V1 rail 0 1
+V2 gate 0 pwl(0 0 2 2 4 0)
+S1 rail out gate 0 sw1
+.model sw1 sw(ron=1k roff=1meg vt=0.9 vh=0.05)
+R1 out 0 1k
+.tran 0.125 4
+.end
+",
+    );
+    let out = bench.run(
+        "sim",
+        &["--probe", "v(out)", "--wave-grid", "accepted"],
+        &["--raw-out", "switch.raw"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let plots = parse(&fs::read(bench.0.join("switch.raw")).unwrap(), false);
+    let rows = &plots[0].rows;
+    assert!(rows.windows(2).all(|pair| pair[1][0] > pair[0][0]));
+    for (time, high) in [(0.95, true), (3.15, false)] {
+        let row = rows.iter().find(|r| (r[0] - time).abs() < 1e-10).unwrap();
+        assert_eq!(row[1] > 0.25, high);
+    }
+}

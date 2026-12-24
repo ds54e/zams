@@ -2,10 +2,14 @@
 #[path = "study.rs"]
 pub(crate) mod study;
 use std::io::Write as _;
+#[path = "corner.rs"]
+mod corner;
 #[path = "high.rs"]
 mod high;
 #[path = "report.rs"]
 mod report;
+#[path = "stop.rs"]
+mod stop;
 
 use super::{
     mc::{scalar::ScalarRequest, summary::Spec},
@@ -31,7 +35,10 @@ const HELP: &str = "Usage: zams study mc --netlist FILE [--corner NAME=FILE ...]
     --analysis dc|ac|tran [--probe 'v(out)'] --runs N --seed N
     [--variation all|mismatch|process] [--spec 'metric < 100p' ...]
     --campaign DIR [--resume] [--threads N] [--rank-top-k K]
+    [--auto-stop --min-yield P [--alpha 0.05]]
     [--high-sigma [--scaled-sigma]] [--threshold V [--trigger EXPR]]
+Auto-stop compares joint yield to P (0 < P < 1). Looks double from 64 to --runs.
+Use --alpha for the total error budget across all points (default 0.05).
 High-sigma uses fixed N defensive mixture IS. Scaled sigma is extrapolation only.
 For transient timing use one voltage probe and the crossing options of tranmatch.
 Each corner file is a SPICE include before the root deck's first card.
@@ -41,9 +48,9 @@ Matching .meas cards are also recorded. All specs must pass for joint yield.
 Resume verifies one stored chunk per point and reuses matching trials.
 Reports use population sigma. Worst point means lowest joint yield, then first index.";
 
-struct Corner {
-    name: String,
-    flags: Flags,
+pub(super) struct Corner {
+    pub(super) name: String,
+    pub(super) flags: Flags,
 }
 
 struct Point<'a> {
@@ -268,6 +275,7 @@ fn solve(
     metrics: &[String],
     runs: u64,
     threads: usize,
+    spot_check: bool,
 ) -> Result<()> {
     let chunks = runs.div_ceil(CHUNK_TRIALS as u64) as u32;
     let mut jobs = Vec::new();
@@ -280,8 +288,8 @@ fn solve(
         scheduled += chunks as usize;
         let index = i as u32;
         let reader = campaign.reader();
-        if let Some(id) =
-            select_spot_check_chunk(reader.point_chunks(index)).filter(|_| point.check_resume())
+        if let Some(id) = select_spot_check_chunk(reader.point_chunks(index))
+            .filter(|_| spot_check && point.check_resume())
         {
             if reader.chunk(index, id) != Some(point.chunk(id, metrics)?.as_slice()) {
                 return Err(CampaignError::Nondeterminism {
@@ -337,7 +345,7 @@ fn solve(
     Ok(())
 }
 
-fn parse_corners(flags: &Flags, corners: Vec<String>) -> Result<Vec<Corner>> {
+pub(super) fn parse_corners(flags: &Flags, corners: Vec<String>) -> Result<Vec<Corner>> {
     let mut names = BTreeSet::new();
     let mut sources = Vec::new();
     for pair in corners {
@@ -382,12 +390,16 @@ fn campaign_error(e: CampaignError, resume: bool) -> Box<dyn std::error::Error> 
     }
 }
 
-pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
+pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Result<()> {
     let mut specs = Vec::new();
     let mut corners = Vec::new();
     let Some(mut flags) = crate::parse_flags_with(
         args,
         &[
+            "--extract",
+            "--beta",
+            "--replay",
+            "--out",
             "--netlist",
             "--corner",
             "--temp",
@@ -400,6 +412,9 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             "--spec",
             "--campaign",
             "--resume",
+            "--auto-stop",
+            "--alpha",
+            "--min-yield",
             "--high-sigma",
             "--scaled-sigma",
             "--threshold",
@@ -422,8 +437,23 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         },
     )?
     else {
-        writeln!(std::io::stdout(), "{HELP}")?;
+        writeln!(
+            std::io::stdout(),
+            "{}",
+            if extract { corner::HELP } else { HELP }
+        )?;
         return Ok(());
+    };
+    let request = if extract {
+        Some(corner::Request::parse(&mut flags, &mut specs)?)
+    } else {
+        if ["--extract", "--beta", "--replay", "--out"]
+            .iter()
+            .any(|&s| flags.contains_key(s))
+        {
+            return Err("use study corner for extraction".into());
+        }
+        None
     };
     let dir = PathBuf::from(super::required(&flags, "--campaign")?);
     let resume = flags.remove("--resume").is_some();
@@ -441,11 +471,12 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     if flags
         .keys()
         .any(|k| super::tranmatch::FLAGS[1..].contains(&k.as_str()))
-        && !(timing && high && analysis == "tran" && flags.contains_key("--probe"))
+        && !(timing && (high || extract) && analysis == "tran" && flags.contains_key("--probe"))
     {
         return Err("timing requires --high-sigma --analysis tran --threshold and --probe".into());
     }
     let runs = super::count(&flags, "--runs")?;
+    let rule = stop::parse(&flags, high, &specs, runs)?;
     let seed = crate::integer::<u64>(super::required(&flags, "--seed")?)?;
     let threads = super::threads(&flags)?;
     let top = flags
@@ -547,6 +578,9 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         let n = metrics.len();
         limits.push(Spec::parse(spec)?.bind(&mut metrics, n, false)?);
     }
+    if let Some(request) = request {
+        return request.run(&points, &metrics, &specs, &limits, seed, threads);
+    }
     if high {
         settings.insert(
             "method".into(),
@@ -573,6 +607,9 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             );
         }
     }
+    if let Some(rule) = &rule {
+        rule.lock(&mut settings, &specs, points.len());
+    }
     let fp = CampaignFingerprint {
         binary_identity: binary_identity()?.into(),
         analysis_kind: analysis.clone(),
@@ -594,12 +631,18 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     }
     let mut ledger =
         Campaign::open(&dir, &fp, &fingerprints, resume).map_err(|e| campaign_error(e, resume))?;
-    solve(&mut ledger, &points, &fp.metric_names, runs, threads)?;
+    let (runs, metadata) = if let Some(rule) = rule {
+        rule.run(&mut ledger, &points, &fp.metric_names, threads, &limits)?
+    } else {
+        solve(&mut ledger, &points, &fp.metric_names, runs, threads, true)?;
+        (runs, String::new())
+    };
     let (csv, json, reason) = if high {
         report::high_sigma(ledger.reader(), &points, &fp, runs, &specs, &limits)?
     } else {
-        let (csv, json) =
+        let (csv, mut json) =
             report::render(ledger.reader(), &points, &fp, runs, &specs, &limits, top)?;
+        json.insert_str(1, &metadata);
         (csv, json, None)
     };
     ledger

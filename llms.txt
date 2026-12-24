@@ -1,14 +1,17 @@
-# Zams 0.28.0
+# Zams 0.30.0
 
 Read the linked task guide. Verify flags with `zams COMMAND --help` or [CLI help](docs/cli-help.txt). Check nested modes separately. Never invent flags.
 
-Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under https://raw.githubusercontent.com/ds54e/zams/v0.28.0/ and resolve relative links against the source URL.
+Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under https://raw.githubusercontent.com/ds54e/zams/v0.30.0/ and resolve relative links against the source URL.
 
 | Task | Read |
 | --- | --- |
 | Install Zams, run your own deck, parse JSON, validate a manifest, inspect waveforms | [CLI](docs/cli.md) |
 | Write SPICE or Spectre, extract RC, measure, export, reuse a transient | [Netlists](docs/netlists.md) |
 | Select analyses, RF, sensitivity, variation or yield | [Analyses](docs/analyses.md) |
+| Measure converter FFT, INL and DNL, comparator noise or PLL jitter | [Analyses](docs/analyses.md#converter-measurements) |
+| Search variation corners or configure sequential yield tests | [Campaigns](docs/schemas.md#sequential-joint-yield) |
+| Export pygmid lookup tables | [Device lookup tables](docs/limits.md#device-lookup-tables) |
 | Check crystal startup, trim an oscillator, measure phase noise or jitter | [Oscillators](docs/oscillators.md) |
 | Generate Liberty or IBIS files, verify timing views | [Cell characterization](crates/zams-cli/examples/characterization.md) |
 | Check frozen OpenSTA paths and write SDF | [Path signoff](docs/sta-paths.md) |

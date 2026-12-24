@@ -215,12 +215,24 @@ Leave `ZAMS_OSDI_BATCH` unset. The Berkeley BSIM4 adapter batches by default. Fo
   for inconclusive scans and prebuilt libraries without provenance. These
   libraries can load and may execute unreported hooks during qualification
   or Newton trials. Use only trusted models with independently verified behavior.
-- With `flicker=yes`, clocked transient noise and periodic spectra accept
-  independent white and flicker KCL sources in the same OSDI instance.
-  Flicker sources must declare finite power and `0 <= exponent < 2`
-  through `load_noise_params`. Signed flicker power uses its magnitude.
-  Table descriptors need model-specific support. The pinned
-  PSP103 and BSIM4 paths retain their existing source order.
+- With `flicker=yes`, clocked noise accepts typed OSDI 0.4 white and
+  flicker KCL currents together. Power laws with `0 <= exponent < 2`
+  use the existing 19 poles. Signed flicker with a declared power law
+  uses the magnitude of the power. Tables and flicker without parameters use a
+  separate nonnegative fit from `max(1/tstop, 1e-9 fmax)` to `fmax/4`.
+  Fit error above 0.5 dB gives exit 5. An invalid PSD at
+  qualification gives exit 3 and at runtime gives exit 5. Zero contributes
+  no noise. The pinned PSP103 and BSIM4 paths retain their source order.
+- Clocked BSIM4 supports FNOIMOD=1 and a centered gate difference for
+  TNOIMOD=2. Use frequencies through `fmax/10` and keep `2π fmax τ <= 0.1`.
+  The unclocked Wiener path refuses this pair. Crossing and terminal noise
+  adjoints give exit 5 for this pair and require smooth TR-BDF2 intervals.
+- Chopper qualification failed. The 1 MHz ideal square-wave test agreed
+  within 0.1 dB at 1 and 10 kHz, including mesh halving. The SKY130
+  pass-transistor fixture exceeded the predicted flicker plus measured
+  white floor by 26.7 and 18.4 dB, outside the 0.5 dB tolerance.
+  SG13G2 returned a negative runtime PSD. The dedicated chopper mode is
+  omitted. Sampled RC noise met the separate 1% kT/C requirement.
 - Driven periodic noise totals default to white sources. Zams warns when
   excluding model flicker. Use `--flicker` or `flicker=yes` on `.pnoise` or
   `.hbnoise` to include it. With model flicker, HB supports totals only.
@@ -323,3 +335,58 @@ CCS charge error above 1%, nonmonotone IBIS data or load-line error above
 ## EM and thermal signoff
 
 [Wire checks](emir.md) require original geometry, limits and a resolved transient to pass. Missing data gives `UNKNOWN` unless a violation proves `FAIL`.
+
+## Variation and device ranking
+
+WCD requires a smooth local boundary. A second region, a nonmonotone ray,
+a failed solve or insufficient confirmation can produce exit 5. Inspect
+`reason` for `unmodeled_region`, `non_monotone`, `curved_boundary` or a
+sampling diagnostic. WCC uses at most 32 updates and 160 deterministic
+sphere samples. A worse audit point makes the result inconclusive.
+These finite audits cannot prove global optimality.
+
+DC mismatch groups independent perturbations on disjoint device paths.
+Ambiguous changes and paired solves fall back to individual draws. Process
+and unowned draws remain separate. Campaign device ranking requires a DC
+or AC scalar probe and declines transient or process-only rankings. For
+10,000 independent trials, small differences in measured absolute
+correlation (about 0.04 or less) can reorder neighboring contributors.
+
+Sequential stopping applies to `study mc` with ordinary sampling.
+`--auto-stop` excludes `--high-sigma` and `--scaled-sigma`. See the
+[sequential yield contract](schemas.md#sequential-joint-yield).
+
+## Device lookup tables
+
+For a device with explicit width and length, drive gate and drain with the
+two nested DC sources. Sweep length and source-to-body bias via parameters.
+For example, use `.dc VG 0.6 1.2 0.3 VD 0.4 0.8 0.4`, `l={len}` and
+`VB 0 b {body}` with the source at ground.
+
+```sh
+zams dc --gm-id --netlist mos.sp --instance M1 --set len=500n,1u --set body=0,0.2 --lut-axes L=len,VGS=VG,VDS=VD,VSB=body -o nch.mat
+```
+
+Each of L, VGS, VDS and VSB needs at least two distinct values. Include
+zero VSB for pygmid's default. The combined grid is limited to 4,000,000
+samples per corner. The nested DC sweep retains its own point limit.
+Keep temperature, finger count and width fixed. Missing or nonfinite
+values prevent publication. Repeated `--corner NAME=FILE` options select
+SPICE includes. The first uses the requested path and later corners add
+their name before the extension, for example `nch_ss.mat`.
+
+The first variable is a MATLAB Level 5 struct named after the output stem,
+adjusted to form a valid identifier (for example, `nch-1.mat` gives `nch_1`).
+L varies fastest, followed by VGS, VDS and VSB. L and W are in micrometers
+and TEMP is in kelvin. W includes the instance multiplier (`w * m`).
+ID, VT, VTH and VDSAT follow the device polarity convention. A depletion
+NMOS can have negative VT and reverse bias can give negative ID.
+Use pygmid queries `ID_W`, `GM_GDS` and `CGG_W`.
+Compare FT against GM divided by 2π CGG at grid points, since interpolating
+the ratio and dividing interpolated values can differ. INFO describes CGG
+overlap treatment. The exporter accounts for the output conventions of
+BSIM4 ECL, PSP103, BSIM-BULK and BSIMSOI. For other native models, verify
+that ID, VT and VDSAT are signed and GM, GDS and CGG include the instance
+multiplier. Noise fields STH and SFL are absent, so `gamma()` and
+`fco()` are unavailable. With `-o nch.npy`, read the field-first float64
+array using the field order and axes in `nch.axes.json`.

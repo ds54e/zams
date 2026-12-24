@@ -102,3 +102,77 @@ Categories include `voltage_conflict`, `initial_condition`, `floating_node`,
 `undefined_parameter`, `missing_subcircuit`, `missing_source`, `include`,
 `output`, `syntax` and `input`. Use the status and category for automation. Diagnostic
 text and paths can vary across platforms.
+
+## Corner extraction and replay
+
+`study corner` writes `zams.corner/1` to `corner.json` or the path given by
+`--out`. With `--json`, read `summary.results` in point and spec order.
+Each entry records the input fingerprint, draw labels and independent
+standard-normal coordinates, radius `beta`, measured `value`, signed margin
+`g` (positive on the failing side), status and reason. Replay maps the labels
+back to the current draw sites and applies the same correlation transform.
+It recomputes the metric and margin and keeps the saved search verdict and
+reason. A saved FAIL exits 1 and a saved INCONCLUSIVE exits 5.
+Use the same deck, probes, analysis, variation mode and point grid.
+
+```sh
+zams study corner --netlist amp.sp --analysis dc --probe 'v(out)' --extract wcd --spec 'v(out) > 0.4' --json
+zams study corner --netlist amp.sp --analysis dc --probe 'v(out)' --replay corner.json --json
+zams study corner --netlist amp.sp --analysis dc --probe 'v(out)' --extract wcc --beta 3 --spec 'v(out) > 0.4' --json
+```
+
+WCD estimates distance to the nearest failure boundary. A nominal violation
+exits 1. Each spec has a separate proposal. Successful results include
+`beta_search`, `beta_is`, `beta_width`, `p_hat`, `ess` and `confirmation_runs`.
+The 4,096 confirmation trials use a separate seed. A result requires
+`abs(beta_search - beta_is) + beta_width / 2 <= 0.2` and passing all audits.
+WCC maximizes the signed margin on the requested sphere. A successful WCC
+status means the search passed its audit. Inspect the metric against its spec.
+
+## Sequential joint yield
+
+```sh
+zams study mc --netlist amp.sp --analysis dc --probe 'v(out)' --spec 'v(out) > 0.4' --runs 8192 --seed 29 --campaign results --auto-stop --min-yield 0.99 --alpha 0.05 --json
+```
+
+Both probabilities are fractions strictly between zero and one. The trial
+cap is `--runs`. Looks double from 64 and include the exact cap. Each point
+gets an equal share of alpha. At fraction t of the cap, cumulative spending
+is twice the upper normal tail at the two-sided critical value divided by
+the square root of t (Lan–DeMets O'Brien–Fleming spending). Each increment
+funds a two-sided Clopper–Pearson interval. Unresolved draws count against
+the lower bound and in favor of the upper bound.
+
+`summary.auto_stop.points` gives each point's decision look `n`, incremental
+`alpha`, counts, `ci_lo`, `ci_hi` and `verdict`. A point keeps its decision
+while the other points continue. The regular report uses the common final
+sample count. A yield below target exits 1. An undecided result at the cap
+exits 5. The confidence guarantee covers joint yield only. Descriptive mean,
+sigma and Cpk are marked `after_stopping`. Resume checks the rule, target,
+alpha, specs, point count and cap.
+
+## Study spec matrix
+
+`study run` and `study report` with `--json` add a `spec_matrix` table in
+`runs` and publish all rows in `spec_matrix.csv`. The stored `report.json`
+retains its existing format. Each point and spec has a row with limits,
+counts, yield, marginal 95% exact bounds, mean, population sigma, Cpk,
+worst margin and verdict. Coverage is the resolved fraction. SOA is
+`not_checked`. Layout is `schematic` or the SHA-256 of the extraction
+selected by the test's `analysis.parasitics` path relative to the manifest.
+
+## Small-signal summaries
+
+`ac --xf --psrr VDD,VP,VN` and `ac --xf --cmrr VP,VN` combine unit gains
+from the same sweep. In JSON, `summary.psrr` or `summary.cmrr` lists each
+point's `dc_db`, `worst_db`, `worst_hz` and first `unity_hz`. Rejection is
+20 log10 of the magnitude of differential gain divided by leakage. A zero
+leakage or missing crossing yields null. Include 0 Hz for a DC value.
+
+`ac --pz` lists `summary.doublets[].pairs` for transfer analyses. One-based
+indices refer to the displayed roots. Pairing is greedy by distance divided
+by the larger root magnitude, then pole and zero index. The default
+`--doublet-tol` is 0.2. Exact matches are `cancelled`. Each pair includes
+`tau_s` and the magnitude of the simple-pole step residue relative to DC
+gain. Complex poles also have `omega_n_rad_s` and `q`. Undefined values are
+null.

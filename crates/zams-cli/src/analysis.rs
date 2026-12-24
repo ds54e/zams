@@ -24,6 +24,7 @@ pub(crate) mod info;
 mod large_signal;
 mod loops;
 mod lti;
+mod lut;
 pub(crate) use lti::{ac_columns, fixed_grid, phasor_row};
 pub(crate) use lti::{noise_nodes, prepare_sweep};
 mod mc;
@@ -36,6 +37,8 @@ mod sp;
 mod sweep;
 pub(super) use sweep::qualify_axes;
 pub(crate) mod pex;
+mod pll_noise;
+mod tdnoise;
 mod tranmatch;
 pub(crate) mod wire;
 
@@ -131,7 +134,9 @@ Native OSDI decks default to device variables. .option savecurrents adds branch 
   --probe EXPR          Select signals for --raw-out.
   --devices             Select the native OSDI operating-point table.
   --instance NAME       Select one flattened native instance.";
-const GM_ID_HELP: &str = "Tabulate gm/|Id| and operating-point variables over the deck's .dc sweep.
+const GM_ID_HELP: &str = "For pygmid export use -o FILE.mat|FILE.npy [--corner NAME=FILE ...]
+  --lut-axes L=len,VGS=vg,VDS=vd,VSB=body   Map --set parameters and nested .dc sources
+Tabulate gm/|Id| and operating-point variables over the deck's .dc sweep.
   --instance NAME       Select one flattened instance (default all)
   --source NAME --start X --stop Y --step D   Override the deck sweep.";
 const AC_HELP: &str = "Linearize at the deck's DC operating point and solve its AC phasors.
@@ -143,6 +148,13 @@ const AC_HELP: &str = "Linearize at the deck's DC operating point and solve its 
 Without overrides, use the deck AC phasors and .ac frequency grid.";
 const NOISE_HELP: &str =
     "Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT count start stop.
+  --tdnoise --probe V(out) --threshold V [--direction rising|falling|either] [--occurrence N]
+            [--trigger V(clk) --trigger-threshold V --trigger-direction EDGE --trigger-occurrence N]
+  --sample-phase SEC --probe V(hold)   Sample terminal noise from a quiet initial state
+  --comparator --source Vin --probe V(p,n) --strobe SEC --regen-tau SEC [--reference-v V]
+            [--sample-phase SEC --sample-probe V(hold)]
+            [--clock Vclk --held V --input V(in) --next-sample SEC]
+  Transient modes use a .tran deck and accept --flicker [--noise-fmax HZ].
   --probe V(out[,ref])  Override the output voltage (output PSD in V²/Hz)
   --group-by instance|subckt|net   Aggregate source PSD by owner
   --top-k N            Report the N largest source contributions per frequency
@@ -226,6 +238,9 @@ Optionally sample a source using --source, --mean and --sigma. The DC sweep axis
   --jobs auto|N         MC workers within the thread budget (alias --workers)";
 
 pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
+    if command == "rf" && args.iter().any(|a| a == "--pll-noise") {
+        return pll_noise::run(args);
+    }
     if command == "sens"
         && args.iter().any(|a| a == "--design")
         && !args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
@@ -263,6 +278,11 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
         "hb" => args.iter().any(|a| a == "--envelope"),
         _ => false,
     };
+    let comparator = command == "noise" && args.iter().any(|a| a == "--comparator");
+    let time_noise = command == "noise"
+        && args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--sample-phase" | "--tdnoise"));
     let (help, specific): (_, &[&str]) = match command {
         "acmatch" => (
             acmatch::HELP,
@@ -331,17 +351,26 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
             ],
         ),
         "tf" => (TF_HELP, &[]),
-        "pz" => (pz::HELP, &["--source", "--probe", "--poles-only"]),
+        "pz" => (
+            pz::HELP,
+            &["--source", "--probe", "--poles-only", "--doublet-tol"],
+        ),
         "xf" => (
             "Sweep unit-source gains using .xf V(out[,ref]) LIN|DEC|OCT count start stop.
   --probe V(out[,ref])  Select the output voltage
   --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.
+  --psrr VDD,VP,VN | --cmrr VP,VN   Summarize rejection in dB with --json
 Each frequency lists complex gain, magnitude and phase in degrees for every source.",
-            &["--probe", "--start", "--stop", "--points", "--scale"],
+            &[
+                "--psrr", "--cmrr", "--probe", "--start", "--stop", "--points", "--scale",
+            ],
         ),
         "gm-id" => (
             GM_ID_HELP,
             &[
+                "-o",
+                "--lut-axes",
+                "--corner",
                 "--instance",
                 "--op-info",
                 "--source",
@@ -376,6 +405,42 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--noise-seed",
                 "--noise-flicker",
                 "--noise-scale",
+            ],
+        ),
+        "noise" if comparator => (
+            NOISE_HELP,
+            &[
+                "--comparator",
+                "--source",
+                "--probe",
+                "--strobe",
+                "--regen-tau",
+                "--reference-v",
+                "--sample-phase",
+                "--sample-probe",
+                "--clock",
+                "--held",
+                "--input",
+                "--next-sample",
+                "--flicker",
+                "--noise-fmax",
+            ],
+        ),
+        "noise" if time_noise => (
+            NOISE_HELP,
+            &[
+                "--tdnoise",
+                "--sample-phase",
+                "--probe",
+                "--threshold",
+                "--direction",
+                "--occurrence",
+                "--trigger",
+                "--trigger-threshold",
+                "--trigger-direction",
+                "--trigger-occurrence",
+                "--flicker",
+                "--noise-fmax",
             ],
         ),
         "noise" => (
@@ -486,7 +551,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         &[]
     };
     let mc_cosim = command == "mc" && args.windows(2).any(|w| w == ["--analysis", "cosim"]);
-    let supports_raw = !envelope
+    let supports_raw = !comparator
+        && !time_noise
+        && !envelope
         && !mc_cosim
         && matches!(
             command,
@@ -577,12 +644,17 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             })
             .collect();
     }
+    let mut corners = Vec::new();
     let gated = command == "mc" && args.iter().any(|s| s == "--min-yield");
     let mut specs = Vec::new();
     let Some(mut flags) = crate::parse_flags_with_inputs(
         args,
         &allowed,
         |key, value| {
+            if key == "--corner" {
+                corners.push(value.to_owned());
+                return true;
+            }
             if key != "--spec" {
                 return false;
             }
@@ -598,9 +670,15 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
     .map_err(|e| if gated { crate::usage_error(e) } else { e })?
     else {
         let mut out = crate::outcome::stdout();
+        let invocation = match command {
+            "gm-id" => "dc --gm-id",
+            "xf" => "ac --xf",
+            "pz" => "ac --pz",
+            other => other,
+        };
         writeln!(
             out,
-            "Usage: zams {command} --netlist FILE [OPTIONS]\n{help}\n{COMMON_HELP}"
+            "Usage: zams {invocation} --netlist FILE [OPTIONS]\n{help}\n{COMMON_HELP}"
         )?;
         if command == "op" {
             writeln!(out,"  --info oppoint|captab  Write zams.info/1 JSON with device margins or terminal capacitances
@@ -719,6 +797,13 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             return Err("STB shooting options require --periodic".into());
         }
     }
+    if command == "gm-id"
+        && (flags.contains_key("-o") || flags.contains_key("--lut-axes") || !corners.is_empty())
+    {
+        required(&flags, "--netlist")?;
+        crate::outcome::phase(crate::Exit::Input);
+        return lut::run(&flags, corners);
+    }
     run_flags(
         if envelope { "envlp" } else { command },
         flags,
@@ -746,6 +831,10 @@ fn json_format(flags: &Flags) -> Result<bool> {
 
 fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()> {
     groups::validate(&flags)?;
+    let transient_noise = command == "noise"
+        && ["--comparator", "--sample-phase", "--tdnoise"]
+            .iter()
+            .any(|k| flags.contains_key(*k));
     let budget = threads(&flags)?;
     if crate::outcome::json() {
         // MC parallelizes trials, each with a single solver worker.
@@ -812,6 +901,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         "mc" => mc_analysis.filter(|&a| a != "op").or(Some("dc")),
         "op" => Some("op"),
         "gm-id" => Some("dc"),
+        "noise" if transient_noise => Some("tran"),
         "sens" if transient_sens => Some("tran"),
         "sens" | "acmatch" | "dcmatch" | "hbmatch" => Some(command),
         "tranmatch" | "four" | "fft" => Some("tran"),
@@ -882,6 +972,16 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     }
     let grid = mismatch(command).then(crate::front::DrawLedger::default);
     let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref(), command)?;
+    if transient_noise {
+        if plan.template.point_count() != 1 {
+            return Err("transient noise adjoint requires a single deck point".into());
+        }
+        return tdnoise::run(
+            plan.point(0, &Default::default())?,
+            &flags,
+            threads(&flags)?,
+        );
+    }
     // Route stepped OP plots through the same ordered staging as DC.
     if command == "op" && plan.template.point_count() > 1 {
         if let Some(path) = flags.get("--raw-out") {
@@ -1264,6 +1364,7 @@ fn circuit(deck: &LoadedDeck) -> Result<Circuit> {
 pub(crate) struct Table {
     groups: Option<String>,
     pub(crate) stable_orbit: bool,
+    summaries: Vec<(&'static str, String)>,
     info: Option<info::Report>,
     pub(crate) json: bool,
     orbit_cache: Option<zams_solve::OrbitCache>,

@@ -19,6 +19,8 @@ pub use zams_osdi::ParamScope;
 mod cell;
 mod crossing;
 mod heatmap;
+mod noise;
+pub use noise::{NoiseOptions, TransientNoise};
 mod screening;
 pub use cell::Monodromy;
 pub use cell::{

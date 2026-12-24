@@ -54,6 +54,7 @@ pub enum OsdiError {
         index: usize,
         count: usize,
     },
+    NoiseDensity(String),
     EmptyNoiseGrid,
     /// The frequency at this zero-based index is non-finite or non-positive.
     InvalidNoiseFrequency {

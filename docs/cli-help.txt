@@ -1,7 +1,7 @@
-# Zams v0.28.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.30.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.28.0
+zams 0.30.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -92,7 +92,9 @@ With .option savecurrents, named branch currents supplement default or requested
   .trannoise fmax=HZ [seed=N] [scale=K] or Spectre tran noisefmax=HZ [noiseseed=N] [noisescale=K]
   --noise-flicker      Include 1/f currents from causal Lorentzian banks (0 <= exponent < 2).
                        Use .trannoise flicker=yes or Spectre tran noiseflicker=yes with fmax.
-                       Sources include diode KF, typed flicker_noise and pinned PSP103 (swgeo=1).
+                       Sources include diode KF, typed flicker_noise, pinned PSP103 (swgeo=1),
+                       BSIM4 FNOIMOD=0 or 1 and fitted OSDI tables. TNOIMOD=2 requires
+                       2 pi fmax tau <= 0.1. Use gate noise only through fmax/10.
   --temp C[,C...]       Override SPICE operating temperatures in Celsius.
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
@@ -283,6 +285,13 @@ AC plots store real and imaginary pairs, including the frequency scale.
 === zams noise --help (exit=0) ===
 Usage: zams noise --netlist FILE [OPTIONS]
 Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT count start stop.
+  --tdnoise --probe V(out) --threshold V [--direction rising|falling|either] [--occurrence N]
+            [--trigger V(clk) --trigger-threshold V --trigger-direction EDGE --trigger-occurrence N]
+  --sample-phase SEC --probe V(hold)   Sample terminal noise from a quiet initial state
+  --comparator --source Vin --probe V(p,n) --strobe SEC --regen-tau SEC [--reference-v V]
+            [--sample-phase SEC --sample-probe V(hold)]
+            [--clock Vclk --held V --input V(in) --next-sample SEC]
+  Transient modes use a .tran deck and accept --flicker [--noise-fmax HZ].
   --probe V(out[,ref])  Override the output voltage (output PSD in V²/Hz)
   --group-by instance|subckt|net   Aggregate source PSD by owner
   --top-k N            Report the N largest source contributions per frequency
@@ -420,6 +429,8 @@ Nonlinear replay can prove a violation. Without one the result is inconclusive.
 === zams rf --help (exit=0) ===
 Usage: zams rf --netlist FILE [OPTIONS]
 Usage: zams rf --netlist FILE --f1 HZ --rs OHM --rl OHM [--p1db] [--ip3 F2]
+Usage: zams rf --pll-noise SPEC.json [--threads N] [--osdi FILE]
+  Combine integer-N loop noise over the specified offset grid. See docs/analyses.md.
 Use a DC-biased two-port deck. The first selected RF port drives a single tone at F1.
 The second port measures differential load voltage. RS and RL replace the two port
 impedances and preserve their open-circuit DC biases. Input dBm is available source
@@ -912,6 +923,7 @@ Replay compares one zero-based trial, including its status and binary64 words.
 Exit 0 for pass, 1 for failed specs, 2 for usage, 3 for input and 5 for unresolved results.
 
 Use study sim|pss|mc --help for corners and campaigns.
+See zams study corner --help for WCD and WCC extraction or replay.
 
 === zams check --help (exit=0) ===
 Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]
@@ -1046,6 +1058,11 @@ Indexed recordings may use .zwf or .xwf2.
   four   FILE --probe LABEL --fundamental HZ [--harmonics N]
                                                    Project the last complete period
   fft    FILE --probe LABEL --sample-rate HZ       Transform a power-of-two block of uniform samples
+         [--bin K [--samples N] [--harmonics H] [--window rectangular|hann] [--osr M]
+          [--strobe L --threshold V --edge rising|falling] [--bins]
+          [--min-enob B] [--min-sndr DB] [--min-sfdr DB] [--max-thd DB]]
+  linearity FILE --probe LABEL --bits N [--method levels|transition|histogram]
+         [--input RAMP] [--fit endpoint|best] [--samples N] [--strobe L --threshold V --edge rising|falling]
   soa    FILE --probe LABEL --limit X               Report the sampled absolute peak as JSON
   import FILE --out FILE.zwf [--plot N]           Read RAW or PSF-ASCII (zero-based plot)
   export FILE --format csv|npy|raw|psfascii [--probe A,B] [--out FILE]
@@ -1235,6 +1252,7 @@ Explicit --osdi and pre_osdi libraries take precedence.
 === zams study sim --help (exit=0) ===
 Usage: zams study sim --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
        zams study mc --netlist FILE --analysis dc|ac|tran --runs N --seed N --campaign DIR [OPTIONS]
+       zams study corner --netlist FILE --analysis dc|ac|tran --extract wcd|wcc --spec LIMIT [OPTIONS]
        zams study pss --corner TT=tt.sp [--corner SS=ss.sp --corner FF=ff.sp]
            --probe 'v(out)' --vctrl V1,V2,... [--source Vctrl] [--period GUESS]
            [--start SEC] [--max-newton N] [--jobs N] [--threads N] [--osdi FILE] [--parasitics FILE]
@@ -1273,7 +1291,10 @@ Usage: zams study mc --netlist FILE [--corner NAME=FILE ...]
     --analysis dc|ac|tran [--probe 'v(out)'] --runs N --seed N
     [--variation all|mismatch|process] [--spec 'metric < 100p' ...]
     --campaign DIR [--resume] [--threads N] [--rank-top-k K]
+    [--auto-stop --min-yield P [--alpha 0.05]]
     [--high-sigma [--scaled-sigma]] [--threshold V [--trigger EXPR]]
+Auto-stop compares joint yield to P (0 < P < 1). Looks double from 64 to --runs.
+Use --alpha for the total error budget across all points (default 0.05).
 High-sigma uses fixed N defensive mixture IS. Scaled sigma is extrapolation only.
 For transient timing use one voltage probe and the crossing options of tranmatch.
 Each corner file is a SPICE include before the root deck's first card.
@@ -1286,6 +1307,7 @@ Reports use population sigma. Worst point means lowest joint yield, then first i
 === zams study pss --help (exit=0) ===
 Usage: zams study sim --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
        zams study mc --netlist FILE --analysis dc|ac|tran --runs N --seed N --campaign DIR [OPTIONS]
+       zams study corner --netlist FILE --analysis dc|ac|tran --extract wcd|wcc --spec LIMIT [OPTIONS]
        zams study pss --corner TT=tt.sp [--corner SS=ss.sp --corner FF=ff.sp]
            --probe 'v(out)' --vctrl V1,V2,... [--source Vctrl] [--period GUESS]
            [--start SEC] [--max-newton N] [--jobs N] [--threads N] [--osdi FILE] [--parasitics FILE]
@@ -1317,3 +1339,79 @@ outputs and inputs, including those of other corners.
 With sim --json-out -, the corners array contains a name and a runs array
 for each corner in order. A failed corner has no runs. Single-corner --profile
 keeps the native sim report for timing comparisons.
+
+=== zams study corner --help (exit=0) ===
+Usage: zams study corner --netlist FILE --analysis dc|ac|tran [--probe EXPR]
+    (--extract wcd|wcc --spec 'metric < limit' ... | --replay FILE)
+    [--beta 3] [--seed 0] [--threads N] [--out corner.json]
+Use --beta for the WCC sphere radius. WCD confirms each spec with 4096 independent IS trials.
+Supports the corner, temperature, parameter and variation options of study mc.
+
+=== zams dc --gm-id --help (exit=0) ===
+Usage: zams dc --gm-id --netlist FILE [OPTIONS]
+For pygmid export use -o FILE.mat|FILE.npy [--corner NAME=FILE ...]
+  --lut-axes L=len,VGS=vg,VDS=vd,VSB=body   Map --set parameters and nested .dc sources
+Tabulate gm/|Id| and operating-point variables over the deck's .dc sweep.
+  --instance NAME       Select one flattened instance (default all)
+  --source NAME --start X --stop Y --step D   Override the deck sweep.
+  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
+                       Selects the device table even with .option savecurrents.
+                       Use zams pdk inspect --osdi FILE to list declared outputs.
+  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+
+=== zams ac --xf --help (exit=0) ===
+Usage: zams ac --xf --netlist FILE [OPTIONS]
+Sweep unit-source gains using .xf V(out[,ref]) LIN|DEC|OCT count start stop.
+  --probe V(out[,ref])  Select the output voltage
+  --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.
+  --psrr VDD,VP,VN | --cmrr VP,VN   Summarize rejection in dB with --json
+Each frequency lists complex gain, magnitude and phase in degrees for every source.
+  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
+  --top MODULE          Select the top module in the typed VAMS source
+
+=== zams ac --pz --help (exit=0) ===
+Usage: zams ac --pz --netlist FILE [OPTIONS]
+Find finite s-plane poles and zeros at the DC operating point (rad/s).
+  --source NAME         Unit voltage or current source, or RF port
+  --probe V(out[,ref])  Differential output voltage
+  --doublet-tol VALUE   Maximum relative pole-zero separation (default 0.2)
+  --poles-only          Skip transfer zeros and the transfer check
+With no source or card, report circuit poles. Options override the deck readout.
+  .pz V(out[,ref]) [SOURCE]
+  analysis (out ref) pz [iprobe=SOURCE]
+  .pz IN+ IN- OUT+ OUT- vol|cur pol|zer|pz
+The port form drives V(IN+,IN-) or injects current into IN+ from IN-.
+Keep repeated roots and common factors. Gain is K in H(s) = K product(s-z)/product(s-p).
+max_relative_error compares this transfer with three independent XF samples.
+A summary row preserves gain for a transfer with no finite roots.
+  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Workers for deck points or independent solves, 1 through 256 (default 20).
+  --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
+  --top MODULE          Select the top module in the typed VAMS source
