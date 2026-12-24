@@ -322,3 +322,182 @@ fn repeated_surface_identifiers_do_not_depend_on_arrival_order() {
         order.reverse();
     }
 }
+
+// `zams study center` drives the same stepper through a frozen linear
+// surrogate. The plan below reproduces `setup()` with `Model`'s surface.
+fn center_plan(overrides: &[(&str, &str)]) -> String {
+    let mut fields = vec![
+        ("schema", r#""zams.center/1""#.to_owned()),
+        ("deck_sha256", format!(r#""{}""#, "d".repeat(64))),
+        ("spec_sha256", format!(r#""{}""#, "e".repeat(64))),
+        ("osdi_manifest_sha256", format!(r#""{}""#, "a".repeat(64))),
+        ("pdk_bundle_sha256", format!(r#""{}""#, "b".repeat(64))),
+        ("seed", "13".into()),
+        ("max_steps", "64".into()),
+        ("max_evals", "20".into()),
+        ("radius", "0.125".into()),
+        ("radius_min", "0.001".into()),
+        ("design_axes", r#"["M1.W","M1.L"]"#.into()),
+        ("initial", "[0.25,0.25]".into()),
+        ("grid_step", "[0.01,0.005]".into()),
+        ("bounds", "[[0.1,1.0],[0.1,1.0]]".into()),
+        (
+            "surfaces",
+            r#"[{"spec_name":"v\"out","surface_id":2,"beta":0.5,"gradient":[1,1]}]"#.into(),
+        ),
+        (
+            "envelope",
+            r#"{"nominal_g":0,"tangent":0.002,"distance":1,"sigma_n":0.25,"lsb":1}"#.into(),
+        ),
+    ];
+    for (key, value) in overrides {
+        match fields.iter_mut().find(|(k, _)| k == key) {
+            Some(slot) => slot.1 = (*value).into(),
+            None => fields.push((key, (*value).into())),
+        }
+    }
+    let body: Vec<_> = fields
+        .iter()
+        .map(|(k, v)| format!(r#""{k}":{v}"#))
+        .collect();
+    format!("{{{}}}", body.join(","))
+}
+
+struct CenterCli(std::path::PathBuf);
+impl CenterCli {
+    fn new(name: &str) -> Self {
+        let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("center-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn plan(&self, overrides: &[(&str, &str)]) -> &Self {
+        std::fs::write(self.0.join("plan.json"), center_plan(overrides)).unwrap();
+        self
+    }
+    fn run(&self, args: &[&str], code: i32) -> String {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{args:?}\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+    }
+}
+impl Drop for CenterCli {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn cli_center_help_lists_subcommand() {
+    let cli = CenterCli::new("help");
+    for args in [&["study", "--help"][..], &["study", "center", "--help"]] {
+        let help = cli.run(args, 0);
+        assert!(
+            help.contains("zams study center PLAN.json [--out FILE] [--json]"),
+            "{help}"
+        );
+    }
+}
+
+#[test]
+fn cli_center_pass_matches_core_report_bit_for_bit() {
+    let cli = CenterCli::new("pass");
+    cli.plan(&[]);
+    let expected = setup().run(&mut Model::default()).unwrap().json();
+    let text = cli.run(&["study", "center", "plan.json", "--out", "center.json"], 0);
+    assert_eq!(
+        text,
+        format!("{expected}\nPASS center.final_beta 2 IMPROVED\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(cli.0.join("center.json")).unwrap(),
+        expected
+    );
+    let json = cli.run(&["study", "center", "plan.json", "--json"], 0);
+    assert_eq!(json.lines().count(), 1, "{json}");
+    for needle in [
+        r#"{"schema":"zams.result/2","#,
+        r#""status":"PASS","exit_code":0"#,
+        &format!(r#""center":{expected}"#),
+        r#""name":"center.final_beta","kind":"center","status":"PASS""#,
+        r#""reason":"IMPROVED""#,
+    ] {
+        assert!(json.contains(needle), "missing {needle} in {json}");
+    }
+    // Repeated invocations are byte-identical.
+    assert_eq!(
+        cli.run(&["study", "center", "plan.json", "--json"], 0),
+        json
+    );
+}
+
+#[test]
+fn cli_center_budget_and_infeasible_outcomes() {
+    let cli = CenterCli::new("budget");
+    for (overrides, code, status, reason) in [
+        (&[("max_evals", "2")][..], 5, "INCONCLUSIVE", "LOW_BUDGET"),
+        (&[("max_steps", "1")], 5, "INCONCLUSIVE", "LOW_BUDGET"),
+        (
+            &[("envelope", r#"{"sigma_n":0.3,"lsb":1}"#)],
+            5,
+            "INCONCLUSIVE",
+            "SIGMA_N_EXCEEDED",
+        ),
+        (
+            &[("envelope", r#"{"nominal_g":1}"#)],
+            1,
+            "FAIL",
+            "NOMINAL_FAIL",
+        ),
+    ] {
+        let json = cli
+            .plan(overrides)
+            .run(&["study", "center", "plan.json", "--json"], code);
+        for needle in [
+            r#"{"schema":"zams.result/2","#.to_owned(),
+            format!(r#""status":"{status}","exit_code":{code}"#),
+            format!(r#""reason":"{reason}""#),
+        ] {
+            assert!(json.contains(&needle), "{overrides:?}: {needle} in {json}");
+        }
+        let text = cli.run(&["study", "center", "plan.json"], code);
+        assert_eq!(text, format!("{status} center.final_beta null {reason}\n"));
+    }
+    // Infeasible plans are input or usage errors before any evaluation.
+    for (overrides, code, reason) in [
+        (&[("initial", "[4,0.25]")][..], 3, "BOUNDS_VIOLATION"),
+        (&[("radius_min", "0.25")], 3, "BOUNDS_VIOLATION"),
+        (&[("design_axes", r#"["M1.nf","M1.L"]"#)], 2, "INVALID_AXIS"),
+        (&[("wcc", "true")], 2, "WCC_UNSUPPORTED"),
+    ] {
+        let json = cli
+            .plan(overrides)
+            .run(&["study", "center", "plan.json", "--json"], code);
+        assert!(json.contains(r#""status":"ERROR""#), "{json}");
+        assert!(json.contains(reason), "{overrides:?}: {json}");
+    }
+}
+
+#[test]
+fn cli_center_rejects_invalid_arguments() {
+    let cli = CenterCli::new("usage");
+    cli.plan(&[]);
+    cli.run(&["study", "center"], 2);
+    cli.run(&["study", "center", "plan.json", "--bogus"], 2);
+    cli.run(&["study", "center", "plan.json", "--out"], 2);
+    cli.run(&["study", "center", "missing.json"], 3);
+    std::fs::write(cli.0.join("plan.json"), r#"{"schema":"zams.center/2"}"#).unwrap();
+    cli.run(&["study", "center", "plan.json"], 3);
+    cli.plan(&[("extra", "1")])
+        .run(&["study", "center", "plan.json"], 3);
+}

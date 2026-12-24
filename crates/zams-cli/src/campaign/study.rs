@@ -12,6 +12,8 @@ use manifest::*;
 mod calc;
 #[path = "study/capture.rs"]
 mod capture;
+#[path = "study/center_cli.rs"]
+mod center_cli;
 #[path = "study/equiv.rs"]
 mod equiv;
 #[path = "study/equiv_cli.rs"]
@@ -28,11 +30,13 @@ use zams_cli::campaign::LedgerReader;
 const HELP: &str = "Usage: zams study run STUDY.json --out DIR [--resume] [--threads N]
        zams study branches MANIFEST --out DIR [--threads N] [--json]
        zams study pmic MANIFEST.json [--threads N] [--json]
+       zams study center PLAN.json [--out FILE] [--json]
        zams study report DIR [--specs FILE]
        zams study replay DIR --test T --point P --run R
 Run a zams.study/1 manifest with shared process and mismatch draws.
 Report reads locked captures without solving. Supply a spec array or revised manifest.
 Replay compares one zero-based trial, including its status and binary64 words.
+Center steps a zams.center/1 linearized WCD surrogate within its step and evaluation budget.
 Exit 0 for pass, 1 for failed specs, 2 for usage, 3 for input and 5 for unresolved results.";
 
 type Grids = Vec<Vec<f64>>;
@@ -486,6 +490,9 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
     };
     if cmd == "pmic" {
         return pmic::run(Path::new(input), rest);
+    }
+    if cmd == "center" {
+        return center_cli::run(Path::new(input), rest);
     }
     let allowed: &[&str] = match cmd.as_str() {
         "run" => &["--out", "--resume", "--threads"],
