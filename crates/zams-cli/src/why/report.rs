@@ -233,11 +233,8 @@ impl Report {
         .into_iter()
         .flat_map(|nodes| nodes.split(", "))
         .collect::<Vec<_>>();
-        let category = diagnosis(&lower).0;
-        let singular = lower.contains("singular") || lower.contains("ill-conditioned");
-        if (singular && matches!(category, "singular_matrix" | "convergence"))
-            || lower.contains("underdetermined jump state")
-        {
+        let (category, singular, gate_check) = classify(&lower);
+        if gate_check {
             self.locate_gates(deck, &floating);
             if self.floating_gate {
                 return;
@@ -455,6 +452,35 @@ impl Report {
     }
 }
 
+// Strip nested `file:line: ` prefixes, as `Report::frontend` does, so that
+// keywords inside a deck path never steer the diagnosis.
+fn strip_located(mut detail: &str) -> &str {
+    if detail.starts_with("dc solve at temp=") || detail.starts_with("DC solve at temp=") {
+        if let Some((_, rest)) = detail.split_once(": ") {
+            detail = rest;
+        }
+    }
+    while let Some((prefix, rest)) = detail.split_once(": ") {
+        match prefix.rsplit_once(':') {
+            Some((_, line)) if line.parse::<usize>().is_ok() => detail = rest,
+            _ => break,
+        }
+    }
+    detail
+}
+
+// Category of a lowercased live-solve error, whether it reports a singular
+// matrix and whether it warrants the floating-gate check. Only the
+// diagnostic text after any location counts.
+fn classify(lower: &str) -> (&'static str, bool, bool) {
+    let detail = strip_located(lower);
+    let category = diagnosis(detail).0;
+    let singular = detail.contains("singular") || detail.contains("ill-conditioned");
+    let gate_check = (singular && matches!(category, "singular_matrix" | "convergence"))
+        || detail.contains("underdetermined jump state");
+    (category, singular, gate_check)
+}
+
 impl Site {
     fn json(&self, rank: usize, category: &str, message: &str, fix: &str) -> String {
         let confidence = f64::from(self.confidence) / 100.;
@@ -476,5 +502,47 @@ impl Site {
             quoted(fix),
             quoted(&summary)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deck_path_keywords_do_not_steer_live_diagnosis() {
+        for (message, category) in [
+            (
+                "/tmp/singular_test/foo.sp:12: unknown parameter x",
+                "undefined_parameter",
+            ),
+            (
+                "/tmp/gmin_timestep_failed/a.sp:3: /tmp/newton/b.sp:7: unknown subcircuit amp",
+                "missing_subcircuit",
+            ),
+            (
+                r"c:\singular\nonfinite\deck.sp:4: resistance must be positive",
+                "invalid_passive",
+            ),
+            (
+                "dc solve at temp=27: /tmp/ill-conditioned/x.sp:9: unknown parameter w",
+                "undefined_parameter",
+            ),
+        ] {
+            assert_eq!(classify(message), (category, false, false), "{message}");
+        }
+        // Genuine diagnostics after a location still classify and gate-check.
+        assert_eq!(
+            classify("/tmp/ok/foo.sp:12: singular matrix at row 3"),
+            ("singular_matrix", true, true)
+        );
+        assert_eq!(
+            classify("structurally singular matrix"),
+            ("singular_matrix", true, true)
+        );
+        assert_eq!(
+            classify("timestep too small"),
+            ("convergence", false, false)
+        );
     }
 }
