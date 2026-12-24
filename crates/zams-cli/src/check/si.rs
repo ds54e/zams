@@ -1,24 +1,20 @@
-// The module is wired in by the v0.33 rebase; see HOOK_NOTE.md. Until then
-// the public surface is reachable only through the clean-room integration
-// tests, so the binary build must not treat it as dead code.
-#![allow(dead_code)]
-
 //! Signal-integrity mask and compliance verdicts for the v0.34.0 SI checker.
 //!
-//! The checker consumes two-sided interval measurements (`[lo, hi]`) and
+//! `zams check si` (see `si_run.rs`) reads the measurements and reports the
+//! verdicts. The checker consumes two-sided interval measurements (`[lo, hi]`) and
 //! compares them against one- or two-sided masks. The output is exit-code
 //! compatible with the v0.34.0 CLI contract:
 //!
 //! | Exit | Condition                                                            |
 //! |------|----------------------------------------------------------------------|
-//! | 0    | G3-confirmed PASS. The interval is strictly inside the mask.         |
+//! | 0    | G3-confirmed PASS. The interval is inside the closed mask.           |
 //! | 1    | G3-confirmed FAIL. The interval is strictly outside the mask.        |
 //! | 3    | Invalid input: non-finite bounds or an inverted interval or mask.    |
 //! | 5    | INCONCLUSIVE: the interval straddles a mask edge.                    |
 //!
 //! `zams.result/2` compatibility: each metric produces a [`Finding`] whose
-//! `name`, `status`, `value` and `limits` fields are the ones the outer
-//! envelope copies into `results` verbatim.
+//! `name`, `status`, `interval`, `mask` and `unit` fields are the ones the outer
+//! envelope copies into `summary.findings` verbatim.
 
 use std::fmt::Write as _;
 
@@ -41,11 +37,13 @@ impl Interval {
         Ok(Self { lo, hi })
     }
 
+    #[allow(dead_code)] // Used by the unit tests.
     /// Exact point value disguised as a zero-width interval.
     pub fn point(value: f64) -> Result<Self, SiError> {
         Self::new(value, value)
     }
 
+    #[allow(dead_code)] // Used by the unit tests.
     pub fn contains(&self, x: f64) -> bool {
         self.lo <= x && x <= self.hi
     }
@@ -171,8 +169,8 @@ pub struct Finding {
 }
 
 impl Finding {
-    /// Serialise as the JSON object the v2 envelope copies verbatim under
-    /// `results.<name>`. Keys sort alphabetically and floats round-trip.
+    /// Serialise as the JSON object the v2 envelope copies verbatim into
+    /// `summary.findings`. Keys sort alphabetically and floats round-trip.
     pub fn to_json(&self) -> String {
         let mut out = String::new();
         let _ = write!(
@@ -250,18 +248,6 @@ fn unrank(r: i32) -> i32 {
         1 => 5,
         _ => 0,
     }
-}
-
-/// Signal-integrity declaration carried by a check-manifest case. This is
-/// the shape consumed by the SI wiring; individual metrics are optional,
-/// but a declared metric is always graded under G3.
-#[derive(Clone, Debug, Default)]
-pub struct SiCase {
-    pub passivity: Option<Mask>,
-    pub tdr: Option<Mask>,
-    pub eye_height: Option<Mask>,
-    pub eye_width: Option<Mask>,
-    pub zmask: Option<Mask>,
 }
 
 /// Convenience builder that grades every declared metric and returns both

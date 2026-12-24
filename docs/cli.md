@@ -163,6 +163,26 @@ priority over INCONCLUSIVE (exit 5). A missing trajectory leaves dynamic
 checks inconclusive. An unresolved driven nonlinear peak on `sim --soa`
 also stays inconclusive unless a sample proves an excess.
 
+## Check signal-integrity masks
+
+Save measured intervals as `si.json`, then run `zams check si si.json --json`.
+
+```json
+{"schema_version":1,"measurements":[
+  {"name":"rx","metric":"eye_height","interval":[0.21,0.24],"mask":{"lower":0.2}},
+  {"name":"line","metric":"tdr","interval":[48.5,51.2],"mask":{"lower":45,"upper":55}}
+]}
+```
+
+The command grades supplied numbers and runs no simulation. Take eye values
+from `zams wave eye` and widen each one to `[lo, hi]` by its tolerance.
+Metrics are `passivity` (largest singular value), `tdr` and `zmask` in ohms,
+`eye_height` in volts and `eye_width` in seconds. `name` defaults to the
+metric and must be unique. An interval inside the inclusive mask passes. One
+wholly outside fails (exit 1). One that straddles an edge is INCONCLUSIVE
+(exit 5). Invalid files exit 3. Each JSON check reports the interval end with
+the smallest margin. `summary.findings` retains the full intervals and masks.
+
 ## Waveforms
 
 Start with [the RC example](netlists.md#standalone-rc-example). Windows are inclusive. `--run N` is zero-based.

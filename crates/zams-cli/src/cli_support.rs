@@ -108,7 +108,7 @@ pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
 
 impl DeckGrammar {
     pub fn positional(&self, cmd: &str, arg: &str) -> Option<&'static str> {
-        if cmd == "why" && arg == "convergence" {
+        if matches!((cmd, arg), ("why", "convergence") | ("check", "si")) {
             return None;
         }
         (self.commands.contains(&cmd) && !arg.starts_with('-')).then_some("--netlist")

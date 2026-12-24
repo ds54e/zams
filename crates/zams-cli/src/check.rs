@@ -21,6 +21,7 @@ use zams_solve::{
 
 mod erc;
 mod si;
+mod si_run;
 mod sta_paths;
 
 const HELP: &str = r#"Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]
@@ -44,6 +45,15 @@ The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--
   Compare frozen OpenSTA paths with standalone ngspice. Emit zams.sta_paths/1.
   Defaults require 100 distinct endpoints, a 1 ps maximum step and a 4 ns stop.
   --preset is incompatible with coupled SPEF signoff.
+       zams check si FILE.json [--json]
+  Grade measured signal-integrity intervals against masks. Runs no simulation.
+  {"schema_version":1,"measurements":[
+    {"name":"rx","metric":"eye_height","interval":[0.21,0.24],"mask":{"lower":0.2}}]}
+  metric        passivity (largest singular value), tdr or zmask (ohm),
+                eye_height (V) or eye_width (s). name defaults to metric.
+  interval      Measured [lo,hi] including tolerance. mask takes lower and/or upper.
+  PASS needs the whole interval inside the inclusive mask, FAIL the whole interval
+  outside. An interval straddling an edge is INCONCLUSIVE (exit 5).
 
 Qualify SPICE or Spectre decks in manifest order. Use schema_version 2.
 Each case needs a unique name and a netlist. Paths are relative to the manifest.
@@ -2135,6 +2145,9 @@ fn execute(plan: Plan) -> Result<Status> {
 // after execute has flushed the report and dropped all scratch/cache state.
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let json = args.iter().any(|a| a == "--json");
+    if args.first().is_some_and(|a| a == "si") {
+        return si_run::run(args[1..].to_vec());
+    }
     if args.iter().any(|a| a == "--erc") {
         return erc::run(args);
     }

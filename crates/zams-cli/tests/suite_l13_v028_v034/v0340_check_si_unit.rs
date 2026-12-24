@@ -1,14 +1,15 @@
-//! Unit tests for the v0.34.0 SI mask and compliance verdict machinery.
+//! Tests for the SI mask and compliance verdicts and for `zams check si`.
 //!
-//! `check::si` is private to the CLI binary, so this file includes it
-//! directly through a `#[path]` attribute. Keeping the include here means
-//! the integration-test file is the full oracle surface — no other wiring
-//! is required to run it.
+//! `check::si` is private to the CLI binary, so the unit tests include it
+//! directly through a `#[path]` attribute. The CLI tests run the binary.
 
 #[path = "../../src/check/si.rs"]
 mod si;
+#[path = "../support/char28.rs"]
+mod support;
 
 use si::{check_interval, fold_exit, Finding, Interval, Mask, SiBatch, Verdict};
+use support::Case;
 
 #[test]
 fn interval_rejects_non_finite_bounds() {
@@ -239,4 +240,148 @@ fn eye_mask_zero_height_fails_cleanly() {
     assert_eq!(check_interval(measured, mask), Verdict::Fail);
     let open = Interval::new(0.15, 0.2).unwrap();
     assert_eq!(check_interval(open, mask), Verdict::Pass);
+}
+
+/// Run `zams check si si.json` on `text` in a fresh directory.
+fn check_si(text: &str, flags: &[&str]) -> std::process::Output {
+    let dir = Case::new();
+    std::fs::write(dir.0.join("si.json"), text).unwrap();
+    zams(&dir, &[&["check", "si", "si.json"], flags].concat())
+}
+
+fn zams(dir: &Case, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&dir.0)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Require one well-formed `zams.result/2` document that matches the exit code.
+fn result_v2(out: &std::process::Output, code: i32, status: &str) -> String {
+    let text = String::from_utf8(out.stdout.clone()).unwrap();
+    assert_eq!(out.status.code(), Some(code), "{text}");
+    let mut json = zams_cli::cosim_config::reader::Json::new(&text, "result");
+    json.skip_value(16).unwrap();
+    assert!(json.rest().is_empty(), "{text}");
+    for field in [
+        r#""schema":"zams.result/2","command":"check""#.to_owned(),
+        format!(r#""status":"{status}","exit_code":{code},"#),
+    ] {
+        assert!(text.contains(&field), "missing {field} in {text}");
+    }
+    text
+}
+
+fn eye(interval: &str) -> String {
+    format!(
+        r#"{{"schema_version":1,"measurements":[
+        {{"metric":"tdr","interval":[48.5,51.5],"mask":{{"lower":45,"upper":55}}}},
+        {{"name":"rx","metric":"eye_height","interval":{interval},"mask":{{"lower":0.25}}}}]}}"#
+    )
+}
+
+#[test]
+fn cli_help_documents_check_si() {
+    let dir = Case::new();
+    let out = zams(&dir, &["check", "si", "--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("zams check si FILE.json [--json]"), "{help}");
+    assert_eq!(
+        help.as_bytes(),
+        zams(&dir, &["check", "--help"]).stdout.as_slice()
+    );
+}
+
+#[test]
+fn cli_pass_exits_zero_with_result_v2() {
+    let text = result_v2(&check_si(&eye("[0.5,0.75]"), &["--json"]), 0, "PASS");
+    for field in [
+        r#""failed":0"#,
+        r#""inconclusive":0"#,
+        r#""passed":2"#,
+        r#""total":2"#,
+        r#"{"interval":[0.5,0.75],"mask":{"lower":0.25,"upper":null},"name":"rx","status":"pass","unit":"V"}"#,
+        r#""name":"rx","kind":"si","status":"PASS","binding":true,"value":0.5,"unit":"V","min":0.25,"max":null,"margin":0.25"#,
+        r#""diagnostics":[]"#,
+    ] {
+        assert!(text.contains(field), "missing {field} in {text}");
+    }
+    let plain = check_si(&eye("[0.5,0.75]"), &[]);
+    assert_eq!(plain.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(plain.stdout).unwrap(),
+        "PASS tdr\nPASS rx\nPASS: 2 of 2 passed\n"
+    );
+}
+
+#[test]
+fn cli_fail_exits_one_with_diagnostic() {
+    let text = result_v2(&check_si(&eye("[0.0625,0.125]"), &["--json"]), 1, "FAIL");
+    for field in [
+        r#""code":"SI_MASK_VIOLATION","severity":"error","file":"si.json""#,
+        r#""object":"rx""#,
+        r#""value":0.0625,"unit":"V","min":0.25,"max":null,"margin":-0.1875"#,
+        "is outside mask [2.5e-1, inf] V",
+    ] {
+        assert!(text.contains(field), "missing {field} in {text}");
+    }
+    let plain = check_si(&eye("[0.0625,0.125]"), &[]);
+    assert_eq!(plain.status.code(), Some(1));
+    let plain = String::from_utf8(plain.stdout).unwrap();
+    assert!(plain.contains("FAIL rx [6.25e-2, 1.25e-1] V"), "{plain}");
+    assert!(plain.ends_with("FAIL: 1 of 2 passed\n"), "{plain}");
+}
+
+#[test]
+fn cli_straddling_interval_exits_five() {
+    let out = check_si(&eye("[0.125,0.5]"), &["--json"]);
+    let text = result_v2(&out, 5, "INCONCLUSIVE");
+    assert!(text.contains(r#""code":"SI_MASK_STRADDLED""#), "{text}");
+}
+
+#[test]
+fn cli_usage_errors_exit_two() {
+    let dir = Case::new();
+    std::fs::write(dir.0.join("si.json"), eye("[0.5,0.75]")).unwrap();
+    for args in [
+        &["check", "si", "--json"][..],
+        &["check", "si", "si.json", "--bogus", "--json"],
+        &["check", "si", "si.json", "si.json", "--json"],
+        &["check", "si", "si.json", "--erc", "--json"],
+    ] {
+        let text = result_v2(&zams(&dir, args), 2, "ERROR");
+        assert!(text.contains(r#""code":"USAGE""#), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn cli_invalid_input_exits_three() {
+    let missing = zams(&Case::new(), &["check", "si", "none.json", "--json"]);
+    result_v2(&missing, 3, "ERROR");
+    let entry = |body: &str| format!(r#"{{"schema_version":1,"measurements":[{body}]}}"#);
+    let tdr = r#"{"metric":"tdr","interval":[1,2],"mask":{"upper":3}}"#;
+    for (text, reason) in [
+        ("{".to_owned(), "SI measurements"),
+        (format!(r#"{{"measurements":[{tdr}]}}"#), "schema_version"),
+        (entry(tdr).replace(":1,\"m", ":2,\"m"), "schema_version"),
+        (entry(""), "nonempty measurements"),
+        (entry(&format!("{tdr},{tdr}")), "duplicate measurement name"),
+        (entry(&tdr.replace("tdr", "vswr")), "unknown SI metric"),
+        (entry(&tdr.replace("[1,2]", "[2,1]")), "inverted interval"),
+        (entry(&tdr.replace("[1,2]", "[1]")), "[lo, hi]"),
+        (
+            entry(&tdr.replace(r#""upper":3"#, "")),
+            "lower and/or upper",
+        ),
+        (
+            entry(&tdr.replace(r#""upper":3"#, r#""lower":4,"upper":3"#)),
+            "inverted mask",
+        ),
+    ] {
+        let out = result_v2(&check_si(&text, &["--json"]), 3, "ERROR");
+        assert!(out.contains(reason), "missing {reason} in {out}");
+        assert!(out.contains(r#""code":"INPUT""#), "{out}");
+    }
 }
