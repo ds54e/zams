@@ -130,6 +130,18 @@ With .option savecurrents, named branch currents supplement default or requested
   --json-out FILE|-    Write run statistics as JSON (use - for JSON-only stdout)
   --osdi FILE          Load model libraries in order (repeat or comma-separate)
   --flight-record FILE Write a binary step trace (.zfr) for reproducibility diagnostics
+  --error-bars 'NAME <= X[, ...]'
+                       Grade .meas tran results against limits with numerical error bars.
+                       Use NAME >= X or LO <= NAME <= HI for the other limits. Solve each
+                       sweep point again on a ladder that halves reltol and the maximum step.
+                       Exit 0 if every bar meets its limit, 1 if a bar misses it entirely,
+                       or 5 if a bar reaches the limit or a finer solve fails. JSON runs list
+                       error_bars with the rungs and a Richardson or bracket estimate.
+                       Bars estimate the converged value, so the main run can lie outside them.
+                       They exclude model error. Do not use them for free-running oscillators.
+                       TRAL is off for these runs, including the reported waveform.
+                       Requires --preset cx without --rc-fmax, noise, restart or --incremental.
+  --error-bars-depth N Solves per ladder, 2 through 7 (default 4)
   --verify-ngspice     Compare every emitted sample with ngspice
   --atol VALUE         Absolute verification tolerance (default 2e-3 V or 1e-9 A)
   --rtol VALUE         Relative verification tolerance (default 1e-3)

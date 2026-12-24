@@ -14,6 +14,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+use zams_cli::error_bars::{self, LadderConfig};
 use zams_cli::phase_counters::PhaseCounters;
 use zams_cli::publish;
 use zams_solve::incremental_cache::{
@@ -92,6 +93,18 @@ With .option savecurrents, named branch currents supplement default or requested
   --json-out FILE|-    Write run statistics as JSON (use - for JSON-only stdout)
   --osdi FILE          Load model libraries in order (repeat or comma-separate)
   --flight-record FILE Write a binary step trace (.zfr) for reproducibility diagnostics
+  --error-bars 'NAME <= X[, ...]'
+                       Grade .meas tran results against limits with numerical error bars.
+                       Use NAME >= X or LO <= NAME <= HI for the other limits. Solve each
+                       sweep point again on a ladder that halves reltol and the maximum step.
+                       Exit 0 if every bar meets its limit, 1 if a bar misses it entirely,
+                       or 5 if a bar reaches the limit or a finer solve fails. JSON runs list
+                       error_bars with the rungs and a Richardson or bracket estimate.
+                       Bars estimate the converged value, so the main run can lie outside them.
+                       They exclude model error. Do not use them for free-running oscillators.
+                       TRAL is off for these runs, including the reported waveform.
+                       Requires --preset cx without --rc-fmax, noise, restart or --incremental.
+  --error-bars-depth N Solves per ladder, 2 through 7 (default 4)
   --verify-ngspice     Compare every emitted sample with ngspice
   --atol VALUE         Absolute verification tolerance (default 2e-3 V or 1e-9 A)
   --rtol VALUE         Relative verification tolerance (default 1e-3)
@@ -254,6 +267,8 @@ fn parse_sim_flags(
             "--verify-ngspice",
             "--atol",
             "--rtol",
+            "--error-bars",
+            "--error-bars-depth",
         ],
     )
 }
@@ -743,6 +758,204 @@ fn output_collision_key(path: &Path) -> PathBuf {
     }
 }
 
+/// Limits and depth from `--error-bars`. The run supplies the base tolerances.
+struct ErrorBars {
+    specs: Vec<error_bars::Spec>,
+    depth: usize,
+}
+
+impl ErrorBars {
+    fn take(
+        flags: &mut std::collections::BTreeMap<String, String>,
+        preset: Preset,
+    ) -> Result<Option<Self>> {
+        let depth = flags.remove("--error-bars-depth");
+        let Some(text) = flags.remove("--error-bars") else {
+            if depth.is_some() {
+                return Err("--error-bars-depth requires --error-bars".into());
+            }
+            return Ok(None);
+        };
+        let specs =
+            error_bars::Spec::parse_list(&text, |s| crate::expr::measurement_scalar(s).ok())?;
+        let depth = match depth {
+            None => error_bars::DEFAULT_DEPTH,
+            Some(s) => crate::integer::<usize>(&s)
+                .ok()
+                .filter(|n| (error_bars::MIN_DEPTH..=error_bars::MAX_DEPTH).contains(n))
+                .ok_or_else(|| {
+                    format!(
+                        "--error-bars-depth requires an integer from {} through {}, got {s:?}",
+                        error_bars::MIN_DEPTH,
+                        error_bars::MAX_DEPTH
+                    )
+                })?,
+        };
+        // Reduced models and approximate bypass leave errors that the ladder
+        // cannot see. A resumed prefix would keep the original tolerances.
+        if preset != Preset::Cx {
+            return Err("--error-bars requires --preset cx".into());
+        }
+        for flag in ["--rc-fmax", "--restart", "--restore", "--incremental"] {
+            if flags.contains_key(flag) {
+                return Err(format!("--error-bars cannot be combined with {flag}").into());
+            }
+        }
+        // The latency radius is fixed, so its error would not shrink either.
+        if crate::on_off(flags, "--tral")? == Some(true) {
+            return Err("--error-bars requires --tral off".into());
+        }
+        flags.insert("--tral".into(), "off".into());
+        Ok(Some(Self { specs, depth }))
+    }
+
+    fn check_names(&self, deck: &LoadedDeck) -> Result<()> {
+        for spec in &self.specs {
+            if !deck
+                .measures
+                .iter()
+                .any(|m| m.analysis == "tran" && m.name.eq_ignore_ascii_case(&spec.name))
+            {
+                return Err(crate::Exit::Usage
+                    .error(format!("--error-bars: no .meas tran named {:?}", spec.name)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Solve the ladder for one sweep point, record its checks and return the
+    /// JSON entries. Rung 0 repeats the configuration of the main run.
+    fn grade(
+        &self,
+        deck: &mut LoadedDeck,
+        base: &zams_solve::Config,
+        cmin: Option<&String>,
+        stop: f64,
+        point: Option<usize>,
+    ) -> Result<String> {
+        let mut ladder = LadderConfig {
+            depth: self.depth,
+            reltol0: base.rtol,
+            max_step0: base.max_step,
+            ..Default::default()
+        };
+        let mut values = vec![Vec::new(); self.specs.len()];
+        let mut resolved = vec![true; self.specs.len()];
+        for k in 0..self.depth {
+            let mut config = base.clone();
+            config.rtol = ladder.reltol_at(k);
+            config.max_step = ladder.max_step_at(k);
+            // A fixed-step deck has equal bounds, so refine both.
+            config.min_step = config.min_step.min(config.max_step);
+            match solve_rung(deck, config, cmin, stop) {
+                Ok((readings, max_step)) => {
+                    if k == 0 {
+                        // Periodic sources can lower the configured ceiling.
+                        // Halve the step that was actually in effect.
+                        ladder.max_step0 = max_step;
+                    }
+                    for ((spec, values), resolved) in
+                        self.specs.iter().zip(&mut values).zip(&mut resolved)
+                    {
+                        let value = readings
+                            .resolved()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(&spec.name));
+                        match value {
+                            Some((_, v)) if *resolved => values.push(v),
+                            // Later values cannot fill a gap in the ladder.
+                            _ => *resolved = false,
+                        }
+                    }
+                }
+                Err(e) if k == 0 => return Err(e),
+                Err(e) => {
+                    let message = format!("--error-bars stopped at rung {k}: {e}");
+                    writeln!(io::stderr(), "warning: {message}")?;
+                    if crate::outcome::active() {
+                        crate::outcome::report().diagnostic(
+                            "ERROR_BARS_TRUNCATED",
+                            "warning",
+                            &message,
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        for (spec, values) in self.specs.iter().zip(&values) {
+            let grade = if values.is_empty() {
+                error_bars::GradeOutcome {
+                    exit_code: crate::Exit::Inconclusive as i32,
+                    reason_code: "MEASUREMENT_UNRESOLVED",
+                    status: None,
+                    spread: None,
+                }
+            } else {
+                error_bars::grade_bilateral(values, &ladder, &spec.limit, false)
+            };
+            let exit = crate::Exit::from_code(Some(grade.exit_code));
+            let mut check = crate::outcome::Check::new(&spec.name, "error_bars", exit);
+            check.value = values.last().copied();
+            (check.min, check.max) = spec.limit.bounds();
+            check.margin = grade.margin(&spec.limit);
+            check.point = point;
+            check.reason = Some(grade.reason_code.into());
+            crate::outcome::check(check);
+            let bar = grade.spread.map_or_else(String::new, |s| {
+                format!(" value in [{:e}, {:e}]", s.lo, s.hi)
+            });
+            writeln!(
+                io::stderr(),
+                "error_bars {}: {} {}{bar} depth={}/{}",
+                spec.name,
+                exit.status(true),
+                grade.status.map_or(grade.reason_code, |s| s.slug()),
+                values.len(),
+                self.depth
+            )?;
+            entries.push(grade.json(spec, &ladder, values));
+        }
+        Ok(entries.join(","))
+    }
+}
+
+/// Run one error-bar rung and return its readings and effective step ceiling.
+fn solve_rung(
+    deck: &mut LoadedDeck,
+    config: zams_solve::Config,
+    cmin: Option<&String>,
+    stop: f64,
+) -> Result<(crate::measure::Measurements, f64)> {
+    // Rebuild so native Newton bypass and transient LTE share this tolerance.
+    deck.options
+        .insert("reltol".into(), format!("{:e}", config.rtol));
+    let mut builder = deck.builder()?;
+    stamp_cmin(&mut builder, cmin)?;
+    let mut circuit = deck.finish_circuit(builder)?;
+    circuit.set_adapter_mode(zams_api::AdapterMode::Off)?;
+    let resistances = deck.resistances(&circuit)?;
+    let mut sim = start_transient(deck, circuit, config, &resistances)?;
+    let max_step = sim.config.max_step;
+    let mut readings = crate::measure::start(&deck.measures, "tran", &sim.circuit)?;
+    crate::measure::sample_state(&mut readings, 0., &sim.x);
+    let jumps = prepare_transient(&mut sim, deck, &resistances)?;
+    sim.with_mx_defect_governor(|sim| {
+        advance(
+            sim,
+            deck,
+            stop,
+            &jumps,
+            &resistances,
+            &mut readings,
+            |_, _, _, _| Ok(()),
+        )
+    })?;
+    let mut results = crate::measure::Measurements::default();
+    results.record(&readings);
+    Ok((results, max_step))
+}
+
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let Some(mut flags) = parse_sim_flags(args)? else {
         writeln!(io::stdout(), "{HELP}\n\n{}", crate::help::RAW_HELP)?;
@@ -757,6 +970,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let (solver_env, _) = check_solver_environment()?;
     let explicit_preset = flags.contains_key("--preset");
     let (preset, fmax, tral_defaults) = apply_preset(&mut flags)?;
+    let error_bars = ErrorBars::take(&mut flags, preset)?;
     let fast = match flags.remove("--accuracy").as_deref() {
         None => false,
         Some("fast") => true,
@@ -1060,6 +1274,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             {
                 return Err("captab cannot use mx or --rc-fmax".into());
             }
+            if let Some(bars) = &error_bars {
+                bars.check_names(&deck)?;
+            }
             preset.configure_deck(&mut deck, &flags)?;
             configure_accuracy(&mut deck, fast, preset == Preset::Mx)?;
             let assertion = crate::soa::assess(&deck, crate::soa::Scope::Point(point))?;
@@ -1361,7 +1578,16 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             let cold_worker = verify_cold
                 .then(|| circuit.worker_clone().map(|c| (c, config.clone())))
                 .transpose()?;
-            // Only the main simulation records. The infotimes and cold
+            let ladder_config = error_bars.as_ref().map(|_| config.clone());
+            if ladder_config
+                .as_ref()
+                .is_some_and(|c| c.noise_fmax.is_some() || c.white_noise_seed.is_some())
+            {
+                return Err(
+                    crate::Exit::Usage.error("--error-bars requires transient noise to be off")
+                );
+            }
+            // Only the main simulation records. The infotimes, ladder and cold
             // workers above copied the configuration without a path.
             config.flight_record_path = flags
                 .get("--flight-record")
@@ -2163,6 +2389,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 plot.finish().map_err(crate::outcome::output)?;
             }
             trajectory?;
+            if let (Some(bars), Some(config)) = (&error_bars, &ladder_config) {
+                let index = (!axes.is_empty()).then_some(point);
+                let entries = bars.grade(&mut deck, config, flags.get("--cmin"), stop, index)?;
+                if let Some(report) = reports.last_mut().filter(|_| json.is_some()) {
+                    // Append to the object that this point just completed.
+                    report.truncate(report.len() - 1);
+                    write!(report, r#","error_bars":[{entries}]}}"#)?;
+                }
+            }
         }
         Ok(())
     })();

@@ -1,7 +1,7 @@
 //! Clean-room integration tests for v0.35.0 T2 bilateral error-bars and MAP v4.
 use zams_cli::error_bars::{
     check_actimes_settled, grade_bilateral, ActimesSettlement, ErrorBarStatus, LadderConfig, Limit,
-    DEFAULT_DEPTH, MAX_DEPTH, MIN_DEPTH, STATUS_FAIL_VERIFIED, STATUS_INCONCLUSIVE_SPREAD,
+    Spec, DEFAULT_DEPTH, MAX_DEPTH, MIN_DEPTH, STATUS_FAIL_VERIFIED, STATUS_INCONCLUSIVE_SPREAD,
     STATUS_VERIFIED,
 };
 use zams_cli::map_v4::{
@@ -506,4 +506,251 @@ fn map_rejects_trailing_content() {
         }
         parse_schema(&format!("{root} \r\n\t")).expect("trailing whitespace");
     }
+}
+
+#[test]
+fn error_bar_specs_parse_inclusive_limits() {
+    let parse = |text: &str| Spec::parse_list(text, |s| s.parse().ok());
+    let specs = parse("a <= 1, b >= -2,0 <= c <= 3").unwrap();
+    let bounds: Vec<_> = specs
+        .iter()
+        .map(|s| (s.name.as_str(), s.limit.bounds()))
+        .collect();
+    assert_eq!(
+        bounds,
+        [
+            ("a", (None, Some(1.0))),
+            ("b", (Some(-2.0), None)),
+            ("c", (Some(0.0), Some(3.0))),
+        ]
+    );
+    for bad in [
+        "",
+        "a",
+        "a < 1",
+        "a <= x",
+        "a <= inf",
+        "3 <= a <= 1",
+        "a <= 1,",
+        "a <= 1 2",
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+// v(out) = 1 - exp(-t/tau) with tau = 1 us, driven through a 1 ns ramp.
+const RC: &str = "RC charge
+V1 in 0 PWL(0 0 1n 1)
+R1 in out 1k
+C1 out 0 1n
+.tran 20n 2u
+.meas tran vmid FIND v(out) AT=1u
+.meas tran vend FIND v(out) AT=2u
+.meas tran never WHEN v(out)=5
+.end
+";
+
+struct Bench(std::path::PathBuf);
+
+impl Bench {
+    fn new(name: &str) -> Self {
+        let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("error-bars-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn sim(&self, deck: &str, args: &[&str]) -> (i32, String, String) {
+        std::fs::write(self.0.join("rc.sp"), deck).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&self.0)
+            .args(["sim", "rc.sp"])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resolved_deck() -> String {
+    RC.replace(".meas tran never WHEN v(out)=5\n", "")
+}
+
+/// The first number after `"key":` in `text`.
+fn number(text: &str, key: &str) -> f64 {
+    let key = format!("\"{key}\":");
+    let tail = &text[text.find(&key).unwrap_or_else(|| panic!("{key} in {text}")) + key.len()..];
+    let end = tail.find([',', '}', ']']).unwrap();
+    tail[..end].parse().unwrap()
+}
+
+/// The run's `error_bars` array, which ends with the last entry's rungs.
+fn error_bars(doc: &str) -> &str {
+    let start = doc.find("\"error_bars\":[").expect(doc);
+    let tail = &doc[start..];
+    &tail[..tail.find("]}]").expect(doc) + 3]
+}
+
+#[test]
+fn sim_error_bars_pass_brackets_the_analytic_value() {
+    let bench = Bench::new("pass");
+    let (code, doc, err) = bench.sim(
+        &resolved_deck(),
+        &["--error-bars", "0.6 <= VMID <= 0.7, vend >= 800m", "--json"],
+    );
+    assert_eq!(code, 0, "{doc} {err}");
+    assert!(doc.contains(r#""schema":"zams.result/2""#) && doc.contains(r#""status":"PASS""#));
+    let bars = error_bars(&doc);
+    assert_eq!(bars.matches(r#""status":"verified""#).count(), 2, "{bars}");
+    assert_eq!(number(bars, "depth"), DEFAULT_DEPTH as f64);
+    let ramp = |t: f64| 1.0 - (-t).exp() * (0.001f64.exp() - 1.0) / 0.001;
+    let (first, second) = bars.split_at(bars.find(r#"{"name":"vend""#).unwrap());
+    for (entry, exact) in [(first, ramp(1.0)), (second, ramp(2.0))] {
+        let (lo, hi) = (number(entry, "lo"), number(entry, "hi"));
+        assert!(lo <= exact && exact <= hi, "{exact} outside [{lo}, {hi}]");
+        assert!(hi - lo < 1e-2, "[{lo}, {hi}]");
+    }
+    // Each rung halves both tolerances.
+    let rungs: Vec<_> = first.split(r#"{"reltol":"#).skip(1).collect();
+    assert_eq!(rungs.len(), DEFAULT_DEPTH);
+    for pair in rungs.windows(2) {
+        let reltol = |s: &str| s.split(',').next().unwrap().parse::<f64>().unwrap();
+        assert_eq!(reltol(pair[0]), 2.0 * reltol(pair[1]));
+        assert_eq!(
+            number(pair[0], "max_step"),
+            2.0 * number(pair[1], "max_step")
+        );
+    }
+    // Rung 0 repeats the main run.
+    assert_eq!(number(rungs[0], "value"), {
+        let metric = &doc[doc.find(r#"{"name":"vmid","value""#).expect(&doc)..];
+        number(metric, "value")
+    });
+    assert!(doc.contains(r#""kind":"error_bars""#));
+}
+
+#[test]
+fn sim_error_bars_fail_and_straddle_have_distinct_exits() {
+    let bench = Bench::new("fail");
+    let deck = resolved_deck();
+    let (code, doc, _) = bench.sim(&deck, &["--error-bars", "vmid <= 0.5", "--json"]);
+    assert_eq!(code, 1, "{doc}");
+    assert!(error_bars(&doc).contains(r#""status":"fail_verified","reason":"FAIL","exit_code":1"#));
+    assert!(doc.contains(r#""status":"FAIL""#));
+
+    // Put the limit inside the measured bar.
+    let value = number(error_bars(&doc), "value");
+    let spec = format!("vmid <= {value:e}");
+    let (code, doc, _) = bench.sim(&deck, &["--error-bars", &spec, "--json"]);
+    assert_eq!(code, 5, "{doc}");
+    assert!(error_bars(&doc).contains(r#""status":"inconclusive_spread""#));
+
+    // The text report has the same exit code and keeps the grade on stderr.
+    let (code, out, err) = bench.sim(&deck, &["--probe", "v(out)", "--error-bars", "vmid <= 0.5"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(out.starts_with("time_s,v(out)") && !out.contains("error_bars"));
+    assert!(
+        err.contains("error_bars vmid: FAIL fail_verified value in ["),
+        "{err}"
+    );
+}
+
+#[test]
+fn sim_error_bars_unresolved_measurement_is_inconclusive() {
+    let bench = Bench::new("unresolved");
+    let (code, doc, _) = bench.sim(RC, &["--error-bars", "never <= 1", "--json"]);
+    assert_eq!(code, 5, "{doc}");
+    let bars = &doc[doc.find("\"error_bars\":[").unwrap()..];
+    assert!(bars.contains(r#""status":null,"reason":"MEASUREMENT_UNRESOLVED""#));
+}
+
+#[test]
+fn sim_error_bars_grade_each_sweep_point() {
+    let bench = Bench::new("sweep");
+    let deck = resolved_deck()
+        .replace("R1 in out 1k", ".param r=1k\nR1 in out {r}")
+        .replace(".tran", ".step param r list 1k 4k\n.tran");
+    let (code, doc, _) = bench.sim(&deck, &["--error-bars", "vmid >= 0.5", "--json"]);
+    assert_eq!(code, 1, "{doc}");
+    assert_eq!(doc.matches("\"error_bars\":[").count(), 2);
+    assert_eq!(doc.matches(r#""status":"verified""#).count(), 1);
+    assert_eq!(doc.matches(r#""status":"fail_verified""#).count(), 1);
+}
+
+#[test]
+fn sim_error_bars_depth_sets_the_rung_count() {
+    let bench = Bench::new("depth");
+    for depth in [MIN_DEPTH, MAX_DEPTH] {
+        let n = depth.to_string();
+        let args = [
+            "--error-bars",
+            "vmid <= 0.7",
+            "--error-bars-depth",
+            &n,
+            "--json",
+        ];
+        let (code, doc, _) = bench.sim(&resolved_deck(), &args);
+        assert_eq!(code, 0, "{doc}");
+        assert_eq!(error_bars(&doc).matches("\"reltol\":").count(), depth);
+    }
+}
+
+#[test]
+fn sim_error_bars_reject_invalid_requests() {
+    let bench = Bench::new("usage");
+    let deck = resolved_deck();
+    let ok = "vmid <= 0.7";
+    for (args, message) in [
+        (
+            &["--error-bars", ok, "--error-bars-depth", "1"][..],
+            "2 through 7",
+        ),
+        (
+            &["--error-bars", ok, "--error-bars-depth", "8"],
+            "2 through 7",
+        ),
+        (
+            &["--error-bars", ok, "--error-bars-depth", "x"],
+            "2 through 7",
+        ),
+        (&["--error-bars-depth", "3"], "requires --error-bars"),
+        (&["--error-bars"], "missing value"),
+        (&["--error-bars", "vmid < 0.7"], "expected 'NAME <= X'"),
+        (&["--error-bars", "1 <= vmid <= 0"], "expected 'NAME <= X'"),
+        (&["--error-bars", "nope <= 1"], "no .meas tran named"),
+        (&["--error-bars", ok, "--preset", "mx"], "--preset cx"),
+        (&["--error-bars", ok, "--tral", "on"], "--tral off"),
+        (&["--error-bars", ok, "--rc-fmax", "1g"], "--rc-fmax"),
+        (&["--error-bars", ok, "--restart", "x"], "--restart"),
+        (
+            &["--error-bars", ok, "--noise-fmax", "1g"],
+            "noise to be off",
+        ),
+    ] {
+        let (code, _, err) = bench.sim(&deck, args);
+        assert_eq!(code, 2, "{args:?} {err}");
+        assert!(err.contains(message), "{args:?} {err}");
+        let (code, doc, _) = bench.sim(&deck, &[args, &["--json"]].concat());
+        assert_eq!(code, 2, "{args:?} {doc}");
+        assert!(doc.contains(r#""exit_code":2"#), "{args:?} {doc}");
+    }
+}
+
+#[test]
+fn sim_without_error_bars_adds_no_fields() {
+    let bench = Bench::new("absent");
+    let (code, doc, err) = bench.sim(&resolved_deck(), &["--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!doc.contains("error_bars") && doc.contains(r#""checks":[]"#));
+    assert!(!err.contains("error_bars"));
 }

@@ -109,6 +109,48 @@ impl Limit {
     }
 }
 
+/// One named measurement and its inclusive limit, from `zams sim --error-bars`.
+#[derive(Debug, Clone)]
+pub struct Spec {
+    pub name: String,
+    pub limit: Limit,
+}
+
+impl Spec {
+    /// Parse a comma-separated list of `NAME <= X`, `NAME >= X` and
+    /// `LO <= NAME <= HI`. The caller supplies the SPICE number syntax.
+    pub fn parse_list(
+        text: &str,
+        number: impl Fn(&str) -> Option<f64>,
+    ) -> Result<Vec<Self>, String> {
+        text.split(',').map(|s| Self::parse(s, &number)).collect()
+    }
+
+    fn parse(text: &str, number: &impl Fn(&str) -> Option<f64>) -> Result<Self, String> {
+        let invalid = || {
+            format!(
+                "invalid --error-bars {:?}, expected 'NAME <= X', 'NAME >= X' or 'LO <= NAME <= HI'",
+                text.trim()
+            )
+        };
+        let value = |s: &str| number(s).ok_or_else(invalid);
+        let words: Vec<_> = text.split_whitespace().collect();
+        let (name, limit) = match words[..] {
+            [name, "<=", hi] => (name, Limit::AtMost(value(hi)?)),
+            [name, ">=", lo] => (name, Limit::AtLeast(value(lo)?)),
+            [lo, "<=", name, "<=", hi] => (name, Limit::Range(value(lo)?, value(hi)?)),
+            _ => return Err(invalid()),
+        };
+        if !limit.is_valid() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            limit,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct NumericalSpread {
     pub lo: f64,
@@ -312,6 +354,78 @@ pub fn grade_bilateral(
             status: Some(ErrorBarStatus::InconclusiveSpread),
             spread: Some(spread),
         }
+    }
+}
+
+impl Limit {
+    /// The finite lower and upper bounds.
+    pub fn bounds(&self) -> (Option<f64>, Option<f64>) {
+        match *self {
+            Self::AtMost(hi) => (None, Some(hi)),
+            Self::AtLeast(lo) => (Some(lo), None),
+            Self::Range(lo, hi) => (Some(lo), Some(hi)),
+        }
+    }
+}
+
+impl GradeOutcome {
+    /// Distance from the worse edge of the bar to the limit, negative outside it.
+    pub fn margin(&self, limit: &Limit) -> Option<f64> {
+        let spread = self.spread?;
+        let (min, max) = limit.bounds();
+        [min.map(|l| spread.lo - l), max.map(|l| l - spread.hi)]
+            .into_iter()
+            .flatten()
+            .reduce(f64::min)
+            .filter(|m| m.is_finite())
+    }
+
+    /// The run's `error_bars` entry. `rungs` holds only the completed solves.
+    pub fn json(&self, spec: &Spec, config: &LadderConfig, rungs: &[f64]) -> String {
+        let number = |v: Option<f64>| {
+            v.filter(|v| v.is_finite())
+                .map_or_else(|| "null".to_owned(), |v| format!("{v:e}"))
+        };
+        let (min, max) = spec.limit.bounds();
+        let spread = self.spread;
+        let estimator = spread.map_or("null", |s| {
+            if s.richardson_used {
+                r#""richardson""#
+            } else {
+                r#""bracket""#
+            }
+        });
+        let values = rungs
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| {
+                format!(
+                    r#"{{"reltol":{:e},"max_step":{:e},"value":{}}}"#,
+                    config.reltol_at(k),
+                    config.max_step_at(k),
+                    number(Some(v))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"name":{},"status":{},"reason":"{}","exit_code":{},"min":{},"max":{},"value":{},"lo":{},"hi":{},"floor":{},"margin":{},"estimator":{estimator},"converged":{},"depth":{},"requested_depth":{},"rungs":[{values}]}}"#,
+            crate::quote_json(&spec.name),
+            self.status
+                .map_or_else(|| "null".to_owned(), |s| format!("\"{}\"", s.slug())),
+            self.reason_code,
+            self.exit_code,
+            number(min),
+            number(max),
+            number(rungs.last().copied()),
+            number(spread.map(|s| s.lo)),
+            number(spread.map(|s| s.hi)),
+            number(spread.map(|s| s.floor)),
+            number(self.margin(&spec.limit)),
+            spread.is_some_and(|s| s.converged),
+            rungs.len(),
+            config.depth,
+        )
     }
 }
 
