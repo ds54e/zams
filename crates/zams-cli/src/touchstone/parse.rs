@@ -123,15 +123,14 @@ impl Header {
 }
 
 // Count full complex matrices even when only one triangle is stored.
-const MAX_MATRIX_ELEMENTS: usize = 16_777_216;
+const MAX_MATRIX_ELEMENTS: usize = 16_000_000;
+const ELEMENT_LIMIT: &str = "Touchstone input exceeds 16,000,000 decoded complex entries";
 
 fn matrix_elements(records: usize, cells: usize) -> Result<usize> {
     records
         .checked_mul(cells)
         .filter(|&count| count <= MAX_MATRIX_ELEMENTS)
-        .ok_or_else(|| {
-            format!("Touchstone data exceeds {MAX_MATRIX_ELEMENTS} matrix elements").into()
-        })
+        .ok_or_else(|| ELEMENT_LIMIT.into())
 }
 
 // A file has one record shape, even when physical lines split or pack records.
@@ -513,8 +512,11 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples<'_>> {
         {
             return Err("missing [Two-Port Data Order]".into());
         }
-        if header.frequencies.is_none() {
-            return Err("missing [Number of Frequencies]".into());
+        let count = header
+            .frequencies
+            .ok_or("missing [Number of Frequencies]")?;
+        if count > MAX_MATRIX_ELEMENTS / (n * n) {
+            return Err(ELEMENT_LIMIT.into());
         }
         // [Reference] can follow [Mixed-Mode Order].
         if let Some(fields) = modes {
@@ -715,22 +717,36 @@ mod parity {
     }
 
     #[test]
+    fn decoded_matrix_limit_includes_the_last_complete_record() {
+        let cells = 32 * 32;
+        assert_eq!(matrix_elements(15_625, cells).unwrap(), 16_000_000);
+        assert!(matrix_elements(15_626, cells).is_err());
+        assert!(matrix_elements(MAX_MATRIX_ELEMENTS + 1, 1).is_err());
+        assert!(matrix_elements(usize::MAX, 4).is_err());
+    }
+
+    #[test]
     fn baseline_header_counts() {
         let mismatch = "Touchstone frequency count does not match data";
-        for (count, parse_error) in [
-            ("-1".to_owned(), Some("invalid digit found in string")),
+        for (count, parse_error, network_error) in [
+            (
+                "-1".to_owned(),
+                Some("invalid digit found in string"),
+                mismatch,
+            ),
             (
                 format!("{}0", usize::MAX),
                 Some("number too large to fit in target type"),
+                mismatch,
             ),
-            (usize::MAX.to_string(), None),
-            ("1000000000".to_owned(), None),
-            ("0".to_owned(), None),
+            (usize::MAX.to_string(), None, ELEMENT_LIMIT),
+            ("1000000000".to_owned(), None, ELEMENT_LIMIT),
+            ("0".to_owned(), None, mismatch),
         ] {
             reject(
                 &Y.replace("Frequencies] 2", &format!("Frequencies] {count}")),
                 2,
-                parse_error.unwrap_or(mismatch),
+                parse_error.unwrap_or(network_error),
             );
             reject(
                 &Z_UPPER.replace(
@@ -771,17 +787,19 @@ mod parity {
     #[test]
     fn touchstone_matrix_limit_counts_expanded_records() {
         let cells = 64 * 64;
-        assert_eq!(matrix_elements(4096, cells).unwrap(), MAX_MATRIX_ELEMENTS);
+        let records = MAX_MATRIX_ELEMENTS / cells;
+        assert_eq!(matrix_elements(records, cells).unwrap(), records * cells);
+        assert!(matrix_elements(records + 1, cells).is_err());
         assert!(matrix_elements(usize::MAX, cells).is_err());
         let mut header = Header::options("# Hz S RI", 64, true).unwrap();
         header.layout = Layout::Lower;
         let mut decoder = Decoder::new(header, "").unwrap();
         // Simulate the full frequency grid without allocating 256 MiB.
-        decoder.hz.resize(4096, 0.);
+        decoder.hz.resize(records, 0.);
         decoder.fields.resize(decoder.width, 0.);
         decoder.fields[0] = 1.;
         let error = decoder.record().unwrap_err().to_string();
-        assert!(error.contains("16777216 matrix elements"));
+        assert!(error.contains(ELEMENT_LIMIT));
         assert_eq!(decoder.scattering.capacity(), 0);
     }
 

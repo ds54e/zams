@@ -199,6 +199,20 @@ fn step_rejects_non_finite_time() {
 }
 
 #[test]
+fn ramp_preserves_feedthrough_and_modes_for_sub_ulp_rise() {
+    let gain = StepKernel::new(vec![], 0.5, 0.0).unwrap();
+    assert_eq!(gain.ramp(1.0, 1e-18).unwrap(), 0.5);
+    for kernel in [rc_kernel(1.0, 0.25), so_kernel(2.0, 0.4)] {
+        let step = kernel.step(1.0).unwrap();
+        assert!((kernel.ramp(1.0, 1e-18).unwrap() - step).abs() < 1e-15);
+    }
+    // A slow pole also needs a stable average when both p*t and p*tr are small.
+    let slow = rc_kernel(1e12, 0.0);
+    let expected = 0.75e-12 - (7.0 / 24.0) * 1e-24;
+    assert!((slow.ramp(1.0, 0.5).unwrap() - expected).abs() < 1e-27);
+}
+
+#[test]
 fn ramp_matches_step_for_zero_rise() {
     let k = rc_kernel(1e-9, 0.0);
     for &t in &[0.5e-9, 1e-9, 5e-9, 20e-9] {

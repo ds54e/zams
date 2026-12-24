@@ -87,16 +87,14 @@ fn step_kernel(pole: C, t: f64) -> C {
     }
 }
 
-/// `(exp(p·t) − 1)/p² − t/p` evaluated stably. Returns the complex kernel.
-fn ramp_kernel(pole: C, t: f64) -> C {
-    let x = C::new(pole.re * t, pole.im * t);
+/// Mean step kernel over [0, t]. Normalize before forming t² or dividing by t.
+fn mean_step(pole: C, t: f64) -> C {
+    let x = pole * t;
     if x.re.hypot(x.im) < SERIES_THRESHOLD {
-        // t² · (e^x − 1 − x)/x²
-        expm1mx_div_x2(x) * (t * t)
+        expm1mx_div_x2(x) * t
     } else {
-        // (e^x − 1 − x)/p² = ((e^x − 1)/p − t)/p
-        let num = cdiv(cexp(x) - C::new(1.0, 0.0), pole) - C::new(t, 0.0);
-        cdiv(num, pole)
+        let one = C::new(1.0, 0.0);
+        cdiv(cdiv(cexp(x) - one, x) - one, pole)
     }
 }
 
@@ -207,28 +205,34 @@ impl StepKernel {
         if tr == 0.0 {
             return self.step(t);
         }
-        let s_at = |tau: f64| -> f64 {
-            if tau < 0.0 {
-                return 0.0;
+        let tau = t - self.delay;
+        if tau <= 0.0 {
+            return Ok(0.0);
+        }
+        let duration = tau.min(tr);
+        let fraction = duration / tr;
+        let age = tau - duration;
+        // Average the step over [age, tau] using K(age + u) =
+        // K(age) + exp(p·age) K(u). This keeps the rise interval even
+        // when subtracting tr from tau rounds back to tau.
+        let average = |pole: C| {
+            let mean = mean_step(pole, duration);
+            if age == 0.0 {
+                mean
+            } else {
+                step_kernel(pole, age) + cmul(cexp(pole * age), mean)
             }
-            let mut acc = self.feedthrough * tau;
-            for mode in &self.modes {
-                match *mode {
-                    Mode::Real { pole, residue } => {
-                        let k = ramp_kernel(C::new(pole, 0.0), tau);
-                        acc += residue * k.re;
-                    }
-                    Mode::ConjugatePair { pole, residue } => {
-                        let k = ramp_kernel(pole, tau);
-                        let term = cmul(residue, k);
-                        acc += 2.0 * term.re;
-                    }
+        };
+        let mut y = self.feedthrough;
+        for mode in &self.modes {
+            match *mode {
+                Mode::Real { pole, residue } => y += residue * average(C::new(pole, 0.0)).re,
+                Mode::ConjugatePair { pole, residue } => {
+                    y += 2.0 * cmul(residue, average(pole)).re;
                 }
             }
-            acc
-        };
-        let tau = t - self.delay;
-        Ok((s_at(tau) - s_at(tau - tr)) / tr)
+        }
+        Ok(y * fraction)
     }
 
     /// Pulse response: unit step at `delay` minus unit step at `delay + width`.

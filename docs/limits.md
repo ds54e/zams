@@ -9,6 +9,7 @@
 | `MAP-SCHEMA-V3` | Old or misplaced connection fields | Follow the JSON Pointer diagnostics and use the [v3 map sections](cosim.md#pin-map) |
 | `unknown or removed solver environment override` | Unrecognized MX variable | Unset the named variable, even if its value is zero |
 | `invalid solver environment override` | Unsupported value | Unset the variable to restore the [default](#mx-solver-settings) |
+| `16,000,000 decoded complex entries` | Touchstone file too big | Reduce points |
 | `.tran exceeds point limit` | Stop divided by step exceeds 100 million | For a 200 µs stop use `.tran 2p 200u` or shorten the interval |
 | `checkpointed adjoint does not support --preset mx` | Unsupported sensitivity preset | Rerun `sens` with `--preset cx` |
 | `checkpointed adjoint requires memoryless OSDI devices` | Native state cannot replay | Remove the checkpoint budget and check full-tape eligibility on the same grid |

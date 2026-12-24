@@ -3009,6 +3009,78 @@ fn sp_step_touchstone_matches_closed_form_step_ramp_and_pulse() {
 }
 
 #[test]
+fn sp_step_usage_error_preserves_existing_json() {
+    let bench = Bench::new();
+    low_pass_s2p(&bench, "lp.s2p");
+    let path = bench.0.join("existing.json");
+    let original = b"{\"keep\":true}\r\n";
+    fs::write(&path, original).unwrap();
+    for json in [false, true] {
+        let mut args = vec!["lp.s2p", "--stop", "1n", "--out", "existing.json"];
+        if json {
+            args.push("--json");
+        }
+        let out = passive_step(&bench, &args);
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        if json {
+            let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+            assert_eq!(doc["schema"].string(), "zams.result/2");
+        } else {
+            assert!(out.stdout.is_empty());
+        }
+    }
+}
+
+#[test]
+fn sp_step_bounds_preview_and_preserves_exact_csv_stop() {
+    let bench = Bench::new();
+    low_pass_s2p(&bench, "lp.s2p");
+    let rows = csv(&success(passive_step(
+        &bench,
+        &["lp.s2p", "--stop", "0.7", "--points", "4"],
+    )));
+    assert_eq!(rows[3][0], 0.7);
+    let out = success(passive_step(
+        &bench,
+        &[
+            "lp.s2p", "--stop", "0.7", "--points", "101", "--out", "full.csv", "--json",
+        ],
+    ));
+    let doc = json::parse(&out);
+    let table = &doc["runs"].array()[0]["table"];
+    assert_eq!(table["total_rows"].number(), 101.);
+    assert_eq!(table["rows"].array().len(), 20);
+    let rows = csv(&bench.read("full.csv"));
+    assert_eq!(rows.len(), 101);
+    assert_eq!(rows[100][0], 0.7);
+}
+
+#[test]
+fn sp_step_rejects_misplaced_or_duplicate_json() {
+    let bench = Bench::new();
+    low_pass_s2p(&bench, "lp.s2p");
+    for args in [
+        &["lp.s2p", "--stop", "--json", "1n"][..],
+        &["--json", "lp.s2p", "--stop", "1n", "--json"],
+    ] {
+        assert_eq!(passive_step(&bench, args).status.code(), Some(2));
+    }
+}
+
+#[test]
+fn sp_step_rejects_excess_decoded_matrix_size() {
+    let bench = Bench::new();
+    fs::write(bench.0.join("big.s32p"), "[Version] 2.0\n# Hz S RI\n[Number of Ports] 32\n[Number of Frequencies] 15626\n[Matrix Format] Lower\n[Network Data]\n[End]\n").unwrap();
+    let out = passive_step(&bench, &["big.s32p", "--stop", "1n"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("16,000,000"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn sp_step_rejects_invalid_times_and_options_with_usage_exit() {
     let bench = Bench::new();
     low_pass_s2p(&bench, "lp.s2p");
@@ -3044,6 +3116,7 @@ fn sp_step_rejects_invalid_times_and_options_with_usage_exit() {
         &["lp.s2p", "--stop", "1n", "--entry", "0,1"],
         &["lp.s2p", "--stop", "1n", "--stop", "2n"],
         &["lp.s2p", "--stop", "1n", "--out", "lp.s2p"],
+        &["lp.s2p", "--stop", "1n", "--out", "-x.csv"],
         &["lp.s2p", "--stop", "1n", "--bogus", "1"],
         &["lp.s2p", "other.s2p", "--stop", "1n"],
         &["lp.txt", "--stop", "1n"],

@@ -3,7 +3,7 @@
 //! of one scattering entry with `zams_solve::passive::step`.
 use crate::outcome::{self, Exit};
 use crate::Result;
-use std::io::{Read as _, Write as _};
+use std::io::{BufWriter, Read as _, Write};
 use std::path::{Path, PathBuf};
 use zams_cli::quote_json as quoted;
 use zams_solve::passive::step::StepKernel;
@@ -59,9 +59,15 @@ fn port_index(value: &str) -> Option<usize> {
 }
 
 fn parse(args: &[String]) -> Result<Options> {
+    if args.iter().filter(|a| *a == "--json").count() > 1 {
+        return Err(usage("duplicate --json"));
+    }
     let mut input = None;
     let mut values: std::collections::BTreeMap<&str, &str> = Default::default();
     let mut iter = args.iter().map(String::as_str);
+    // handles() matched the command words. Keep subsequent flags in place
+    // so a --json in a value position cannot join two unrelated operands.
+    iter.find(|&word| word == "step");
     while let Some(arg) = iter.next() {
         if arg == "--json" {
             continue;
@@ -73,7 +79,7 @@ fn parse(args: &[String]) -> Result<Options> {
             };
             let value = iter
                 .next()
-                .filter(|v| !v.starts_with("--"))
+                .filter(|v| !v.starts_with('-'))
                 .ok_or_else(|| usage(format!("missing value for {flag}")))?;
             if values.insert(flag, value).is_some() {
                 return Err(usage(format!("duplicate {flag}")));
@@ -171,7 +177,34 @@ fn read_input(path: &Path) -> Result<(PathBuf, String, usize)> {
         .find(|n| ext == format!("s{n}p"))
         .ok_or_else(|| usage(format!("{}: expected .s1p through .s32p", path.display())))?;
     let canonical = crate::source_text::canonicalize_input(path).map_err(|e| fail(&e))?;
-    let meta = std::fs::metadata(&canonical).map_err(|e| fail(&e))?;
+    if !canonical.metadata().map_err(|e| fail(&e))?.is_file() {
+        return Err(fail(&"Touchstone input is not a regular file"));
+    }
+    let mut options = std::fs::File::options();
+    options.read(true);
+    // A FIFO can replace a regular file between metadata and open.
+    #[cfg(unix)]
+    {
+        use std::env::consts::{ARCH, OS};
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK differs across Unix ABIs. Only set known flag values.
+        let nonblock = match (OS, ARCH) {
+            ("linux", "mips" | "mips64" | "mips32r6" | "mips64r6") => 0x80,
+            ("linux", "sparc" | "sparc64") => 0x4000,
+            ("linux" | "android", _) => 0x800,
+            ("solaris" | "illumos", _) => 0x80,
+            ("freebsd" | "openbsd" | "netbsd" | "dragonfly", _) => 4,
+            _ if cfg!(target_vendor = "apple") => 4,
+            _ => {
+                return Err(fail(
+                    &"nonblocking Touchstone input unavailable on this Unix target",
+                ))
+            }
+        };
+        options.custom_flags(nonblock);
+    }
+    let file = options.open(&canonical).map_err(|e| fail(&e))?;
+    let meta = file.metadata().map_err(|e| fail(&e))?;
     if !meta.is_file() {
         return Err(fail(&"Touchstone input is not a regular file"));
     }
@@ -179,8 +212,8 @@ fn read_input(path: &Path) -> Result<(PathBuf, String, usize)> {
         return Err(fail(&"Touchstone input exceeds 256 MiB"));
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(&canonical)
-        .and_then(|f| f.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes))
+    file.take(MAX_INPUT_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| fail(&e))?;
     if bytes.len() as u64 > MAX_INPUT_BYTES {
         return Err(fail(&"Touchstone input exceeds 256 MiB"));
@@ -226,14 +259,7 @@ fn evaluate(kernel: &StepKernel, response: Response, t: f64) -> Result<f64> {
 }
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    // Skip the `sp step` words; `--json` may precede them.
-    let rest: Vec<_> = args
-        .iter()
-        .filter(|a| *a != "--json")
-        .skip(2)
-        .cloned()
-        .collect();
-    let options = parse(&rest)?;
+    let options = parse(args)?;
     outcome::phase(Exit::Input);
     let (canonical, text, ports) = read_input(&options.input)?;
     let dest = options
@@ -261,29 +287,51 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         Response::Pulse(_) => "pulse",
     };
     let column = format!("s{row}_{col}_{kind}");
-    let last = (options.points - 1) as f64;
-    let mut rows = Vec::with_capacity(options.points);
-    for k in 0..options.points {
-        // Exact at both ends; interior samples round once.
-        let t = options.stop * k as f64 / last;
-        let y = evaluate(&kernel, options.response, t).map_err(outcome::execution)?;
-        if !y.is_finite() {
-            return Err(outcome::execution(format!(
-                "non-finite {kind} response at t={t:e} s"
-            )));
+    let json = outcome::json();
+    let mut preview = Vec::new();
+    let mut stream = |mut csv: Option<&mut dyn Write>| -> Result<()> {
+        if let Some(writer) = &mut csv {
+            writeln!(writer, "time_s,{column}").map_err(outcome::output)?;
         }
-        rows.push((t, y));
-    }
-    let mut csv = format!("time_s,{column}\n");
-    for (t, y) in &rows {
-        csv.push_str(&format!("{t:e},{y:e}\n"));
-    }
+        let last = options.points - 1;
+        for i in 0..=last {
+            let t = if i == last {
+                options.stop
+            } else {
+                i as f64 / last as f64 * options.stop
+            };
+            let y = evaluate(&kernel, options.response, t).map_err(outcome::execution)?;
+            if !y.is_finite() {
+                return Err(outcome::execution(format!(
+                    "non-finite {kind} response at t={t:e} s"
+                )));
+            }
+            if let Some(writer) = &mut csv {
+                writeln!(writer, "{t:e},{y:e}").map_err(outcome::output)?;
+            }
+            if json && i < 20 {
+                preview.push(format!("[{t:e},{y:e}]"));
+            }
+        }
+        if let Some(writer) = csv {
+            writer.flush().map_err(outcome::output)?;
+        }
+        Ok(())
+    };
     outcome::phase(Exit::Output);
-    if let Some(dest) = &dest {
-        zams_cli::publish::write_atomic_synced(dest, csv.as_bytes()).map_err(outcome::output)?;
-        outcome::artifact(dest, dest, true).map_err(outcome::output)?;
+    if let Some(dest) = dest {
+        let mut staged =
+            crate::wave::raw::Destination::new(dest.clone()).map_err(outcome::output)?;
+        stream(Some(&mut staged.file))?;
+        staged.file.get_ref().sync_all().map_err(outcome::output)?;
+        staged.commit().map_err(outcome::output)?;
+        outcome::artifact(&dest, &dest, true).map_err(outcome::output)?;
+    } else if json {
+        stream(None)?;
+    } else {
+        stream(Some(&mut BufWriter::new(std::io::stdout().lock())))?;
     }
-    if outcome::json() {
+    if json {
         outcome::field("input", quoted(&options.input.to_string_lossy()));
         outcome::field("ports", ports.to_string());
         outcome::field("entry", format!("[{row},{col}]"));
@@ -295,21 +343,14 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         outcome::field("delay_s", format!("{:e}", kernel.delay()));
         outcome::field("dc_gain", format!("{:e}", kernel.dc_gain()));
         outcome::field("poles", model.pole_count().to_string());
-        let body = rows
-            .iter()
-            .map(|(t, y)| format!("[{t:e},{y:e}]"))
-            .collect::<Vec<_>>()
-            .join(",");
+        let body = preview.join(",");
         write!(
             outcome::stdout(),
-            r#"{{"columns":["time_s",{}],"rows":[{body}]}}"#,
-            quoted(&column)
+            r#"{{"columns":["time_s",{}],"rows":[{body}],"stream_count":{}}}"#,
+            quoted(&column),
+            options.points
         )
         .map_err(outcome::output)?;
-    } else if dest.is_none() {
-        std::io::stdout()
-            .write_all(csv.as_bytes())
-            .map_err(outcome::output)?;
     }
     Ok(())
 }

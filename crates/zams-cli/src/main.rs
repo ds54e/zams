@@ -386,7 +386,7 @@ fn main() -> ExitCode {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let (json, sim_csv) = machine::presentation_mode(&args);
-    let (files, reports) = if personality::detected() {
+    let (files, reports) = if personality::detected() || analysis::passive_step::handles(&args) {
         (false, Vec::new())
     } else {
         machine::capture_files(&args)
