@@ -65,14 +65,46 @@ Use these sections to migrate a flat map. Rename `timing_checks` to `setup_hold`
 | Section | Fields |
 | --- | --- |
 | `structure.ports` | `host`, `a2d`, `d2a`, `io`, `inout`, `acmi`, `a2d_real`, `d2a_real`, `io_real`, `io_udn` |
-| `structure` | `auto_connect`, `instance`, `portable_udn`, `sample_ps`, `timing_max_step_ps`, `islands`, `connectmodules`, `vams`, `power_rails`, `domains`, `rules` |
+| `structure` | `auto_connect`, `instance`, `portable_udn`, `sample_ps`, `timing_max_step_ps`, `islands`, `connectmodules`, `vams`, `power_rails`, `domains`, `rules`, `snapshots` |
 | `structure.captures` | `adc` |
 | `observe` | `rtl`, `probes` |
 | `checks` | `setup_hold`, `pulse`, `non_overlap`, `rnm_drift` |
 | `report` | `worst`, `report_only`, `jitter`, `adc_spectrum` |
+| `power_domains` | `rail`, `isolation`, `hysteresis_v`, `hysteresis_i`, `four_state` |
 <!-- end sections -->
 
 The solver identity `structure_sha256` includes the canonical structure and referenced file digests. The recording layout has a separate `observe_sha256`. Changing a check limit or report does not change the trajectory identity.
+
+## MAP v4
+
+Set `schema_version` to 4 to use `structure.snapshots` and the root array
+`power_domains`. All v3 fields keep their meaning. Changing only the version
+does not change `structure_sha256`.
+
+```json
+{"schema_version":4,
+ "structure":{"ports":{"a2d":[{"port":"a","node":"in"}]},
+              "snapshots":[{"t":2e-9,"probes":["in","V(vdd,in)"]}]},
+ "power_domains":[{"rail":"vdd"}]}
+```
+
+Each snapshot probe becomes a transient measurement, here `v(in)@2e-9` and
+`v(vdd,in)@2e-9`. Times are seconds, strictly increasing and no later than
+the transient stop. Qualify probes as `island.node` with several decks.
+
+A power domain names a live supply node. An unknown rail is an error, and
+DUT outputs cannot drive it. Cosim does not simulate isolation, hysteresis or
+four-state supplies. It rejects those settings instead of ignoring them.
+
+Invalid maps give exit 3 with one of these codes.
+
+| Code | Cause |
+| --- | --- |
+| `MAP_SCHEMA_TOO_NEW` | A v3 map uses a v4 section |
+| `MAP_UNKNOWN_KEY` | Unknown or misplaced field in a v4 map |
+| `MAP_INVALID` | Invalid snapshot or power domain value |
+| `BACKEND_UNSUPPORTED` | `isolation` or nonzero hysteresis |
+| `BACKEND_LACKS_4STATE_POWER` | `four_state` is true |
 
 ## RNM voltage drift
 

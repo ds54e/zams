@@ -339,7 +339,7 @@ fn port_discovery_rejects_an_unsupported_runner_banner() {
 fn connect_map_rejects_unknown_schema_and_runner_version_fields() {
     for (map, reason) in [
         (
-            LOGIC.replace("schema_version\":3", "schema_version\":4"),
+            LOGIC.replace("schema_version\":3", "schema_version\":5"),
             "MAP-SCHEMA-V3",
         ),
         (

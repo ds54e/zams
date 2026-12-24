@@ -1149,7 +1149,7 @@ Use --offline to reverify cached signatures with gpgv, or supply a trusted --sha
 === zams cosim --help map (exit=0) ===
 Connection-map schema for zams cosim --connect MAP.json
 
-Set schema_version to 3. For example
+Set schema_version to 3, or 4 to add snapshots and power_domains. For example
   {"schema_version":3,"structure":{"settings":{"vdd":"dd"},"sample_ps":1,
    "ports":{"d2a":[{"port":"dac","nodes":["b0","b1"]}],
             "a2d":[{"port":"cmp","node":"out"}]}},"observe":{"probes":["out","V(b0,b1)"]}}
@@ -1243,6 +1243,10 @@ Measurements
   power_rails    Array of {name, node, branch} with optional ref_node and island.
                  Measures delivered charge, energy and average power. Combine with
                  adc_spectrum for aperture-matched Walden and Schreier FoM.
+  snapshots      MAP v4. Array of {t, probes} under structure with increasing t in
+                 seconds. Reports each voltage as the measurement v(node)@t.
+  power_domains  MAP v4. Root array of {rail} naming live supply nodes that DUT outputs
+                 cannot drive. Isolation, nonzero hysteresis and four_state exit 3.
   setup_hold     Array of {name, data, clock} with optional setup_ps, hold_ps, clock_edge
                  and data_edge (rising|falling|both). Reports physical and
                  wire-visible slack on mapped bits. Limits bind unless report_only is true.

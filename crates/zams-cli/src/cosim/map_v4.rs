@@ -2,7 +2,9 @@
 //!
 //! `schema_version == 3` rejects the v4 keys `structure.snapshots` and
 //! `power_domains` so a v3 backend never silently ignores forward-dated inputs.
-//! `schema_version == 4` parses both while rejecting unknown keys.
+//! `schema_version == 4` parses both while rejecting unknown keys. The cosim
+//! loader shares the value parsers and capability gate, and owns every other
+//! section of a connection map.
 
 use crate::cosim_config::reader::Json;
 
@@ -187,19 +189,30 @@ fn parse_snapshot_point(j: &mut Json<'_>) -> Result<SnapshotPoint, Box<dyn std::
     Ok(SnapshotPoint { t, probes })
 }
 
+/// Parse the `structure.snapshots` array, requiring strictly increasing times.
+pub fn parse_snapshots(j: &mut Json<'_>) -> Result<Vec<SnapshotPoint>, Box<dyn std::error::Error>> {
+    let snapshots = j.array(parse_snapshot_point)?;
+    if snapshots.windows(2).any(|pair| pair[1].t <= pair[0].t) {
+        return Err("snapshots not strictly increasing".into());
+    }
+    Ok(snapshots)
+}
+
+/// Parse the root `power_domains` array.
+pub fn parse_power_domains(
+    j: &mut Json<'_>,
+) -> Result<Vec<PowerDomainDecl>, Box<dyn std::error::Error>> {
+    j.array(parse_power_domain)
+}
+
 fn parse_structure_v4(
     j: &mut Json<'_>,
     unknown: &mut bool,
 ) -> Result<StructureV4, Box<dyn std::error::Error>> {
     let mut snapshots: Vec<SnapshotPoint> = Vec::new();
-    let mut have_snapshots = false;
     j.object(|k, j| {
         match k {
-            "snapshots" => {
-                have_snapshots = true;
-                let list = j.array(parse_snapshot_point)?;
-                snapshots = list;
-            }
+            "snapshots" => snapshots = parse_snapshots(j)?,
             _ => {
                 *unknown = true;
                 j.skip_value(16)?;
@@ -207,17 +220,6 @@ fn parse_structure_v4(
         }
         Ok(())
     })?;
-    if have_snapshots {
-        let mut prev: Option<f64> = None;
-        for s in &snapshots {
-            if let Some(p) = prev {
-                if s.t <= p {
-                    return Err("snapshots not strictly increasing".into());
-                }
-            }
-            prev = Some(s.t);
-        }
-    }
     Ok(StructureV4 { snapshots })
 }
 
@@ -284,10 +286,7 @@ fn parse_v4(src: &str) -> ParseResult<MapV4> {
             "structure" => {
                 structure = parse_structure_v4(j, &mut unknown)?;
             }
-            "power_domains" => {
-                let list = j.array(parse_power_domain)?;
-                power_domains = list;
-            }
+            "power_domains" => power_domains = parse_power_domains(j)?,
             _ => {
                 unknown = true;
                 j.skip_value(16)?;

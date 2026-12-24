@@ -68,7 +68,7 @@ See the [map migration table](cosim-checks.md#map-migration) for the location of
 
 | Field | Contract |
 | --- | --- |
-| `schema_version` | Required integer 3. Older maps get a list of JSON Pointer moves with exit 3 |
+| `schema_version` | Required integer 3, or [4](cosim-checks.md#map-v4). Older maps get a list of JSON Pointer moves with exit 3 |
 | `sample_ps`, `probes` | Positive integer ps, default 1. List nodes or `V(node,ref)`. Uniform grid limit 10,000,000 rows |
 | `islands`, `instance` | [Map decks and extraction files](contract-v1.md#independent-analog-islands). Use `island.node`, one stop time and local probe pairs. Instance overrides top scope |
 | `d2a`, `a2d` | Arrays of objects with `port` and `node` or LSB-first `nodes` (SV right bound first). Probes use declared indices. DUT outputs drive analog, DUT inputs sense analog |

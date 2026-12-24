@@ -127,3 +127,125 @@ fn adc_capture_is_structural_even_without_spectrum_report() {
         run["summary"]["event_log_hash"].string()
     );
 }
+
+fn v4(structure: &str, roots: &str) -> String {
+    let map = MAP
+        .replace(r#""schema_version":3"#, r#""schema_version":4"#)
+        .replace(r#""ports":"#, &format!(r#"{structure}"ports":"#));
+    format!("{}{roots}}}", map.strip_suffix('}').unwrap())
+}
+
+#[test]
+fn map_v4_snapshots_and_power_domains_reach_the_run() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    let base = b.cosim(MAP, "icarus", &[], 0);
+    let bare = b.cosim(&v4("", ""), "icarus", &[], 0);
+    for key in ["structure_sha256", "event_log_hash"] {
+        assert_eq!(
+            base["summary"][key].string(),
+            bare["summary"][key].string(),
+            "{key}"
+        );
+    }
+    // The source ramps from 0 at 4 ps to 1 V at 5 ps.
+    let map = v4(
+        r#""snapshots":[{"t":2e-12,"probes":["a"]},{"t":4.5e-12,"probes":["a","V(vdd,a)"]},{"t":8e-12,"probes":["v(a)"]}],"#,
+        r#","power_domains":[{"rail":"vdd"}]"#,
+    );
+    let run = b.cosim(&map, "icarus", &[], 0);
+    for (name, want) in [
+        ("v(a)@2e-12", 0.),
+        ("v(a)@4.5e-12", 0.5),
+        ("v(vdd,a)@4.5e-12", 0.5),
+        ("v(a)@8e-12", 1.),
+    ] {
+        let got = run["runs"].array()[0]["results"][name].number();
+        assert!((got - want).abs() < 1e-6, "{name} {got}");
+    }
+}
+
+#[test]
+fn map_v4_snapshots_resolve_each_island() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    let run = |probe: &str, code| {
+        b.put("map.json", &format!(
+            r#"{{"schema_version":4,"structure":{{"islands":{{"x":"d.sp","y":{{"deck":"e.sp"}}}},"settings":{{"vdd":1}},"ports":{{"a2d":[{{"port":"a","node":"x.a"}}],"d2a":[{{"port":"q","node":"y.q"}}]}},"snapshots":[{{"t":4.5e-12,"probes":["x.a","{probe}"]}}]}},"power_domains":[{{"rail":"x.vdd"}}]}}"#
+        ));
+        b.run(
+            &[
+                "cosim",
+                "dut.sv",
+                "--top",
+                "dut",
+                "--connect",
+                "map.json",
+                "--digital-backend",
+                "icarus",
+                "--no-wave",
+            ],
+            code,
+        )
+    };
+    std::fs::copy(b.0.join("d.sp"), b.0.join("e.sp")).unwrap();
+    let out = run("V(y.vdd,y.q)", 0);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("x.v(a)@4.5e-12 = 5.0000"), "{text}");
+    assert!(text.contains("y.v(vdd,q)@4.5e-12 = 1.0000"), "{text}");
+    let out = run("V(x.vdd,y.q)", 3);
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(text.contains("crosses islands"), "{text}");
+}
+
+#[test]
+fn map_v4_errors_exit_with_a_reason() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    for (map, reason) in [
+        (v4("", r#","ghost":1"#), "MAP_UNKNOWN_KEY"),
+        (
+            extended(r#""power_domains":[{"rail":"vdd"}]"#),
+            "MAP_SCHEMA_TOO_NEW",
+        ),
+        (
+            v4(r#""snapshots":[{"t":1e-9,"probes":["a"]}],"#, ""),
+            "after the transient stop",
+        ),
+        (
+            v4(r#""snapshots":[{"t":1e-12,"probes":["ghost"]}],"#, ""),
+            "ghost",
+        ),
+        (v4("", r#","power_domains":[{"rail":"ghost"}]"#), "ghost"),
+        // The declaration protects the rail from DUT outputs.
+        (v4("", r#","power_domains":[{"rail":"q"}]"#), "supply rail"),
+        (
+            v4("", r#","power_domains":[{"rail":"vdd","four_state":true}]"#),
+            "BACKEND_LACKS_4STATE_POWER",
+        ),
+    ] {
+        b.put("map.json", &map);
+        let out = b.run(
+            &[
+                "cosim",
+                "d.sp",
+                "dut.sv",
+                "--top",
+                "dut",
+                "--connect",
+                "map.json",
+                "--digital-backend",
+                "icarus",
+            ],
+            3,
+        );
+        let s = String::from_utf8_lossy(&out.stderr);
+        assert!(s.contains(reason), "{reason}: {s}");
+    }
+}

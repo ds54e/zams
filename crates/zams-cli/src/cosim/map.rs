@@ -3,6 +3,7 @@ mod acmi;
 mod behavior;
 pub(super) mod schema;
 pub(super) use behavior::Transfer;
+mod v4;
 mod vams;
 use super::io::{DriveMode, IoModel, XEnable};
 use crate::{
@@ -832,6 +833,7 @@ pub(crate) struct Map {
     pub(super) adc_width: u32,
     pub(super) adc: Option<super::adc::Request>,
     pub(super) power_rails: Vec<PowerRail>,
+    snapshots: Vec<zams_cli::map_v4::SnapshotPoint>,
     pub(super) timing: Vec<super::timing::Request>,
     pub(super) d2a: Vec<Port>,
     pub(super) host: Vec<super::dtl::HostPort>,
@@ -917,6 +919,7 @@ impl Map {
         self.adc.is_some() && !self.power_rails.is_empty()
     }
 
+    /// Lower the supply meters and v4 snapshots to transient measurements.
     pub(super) fn add_rail_measures(
         &self,
         decks: &mut [(String, super::LoadedDeck)],
@@ -942,7 +945,7 @@ impl Map {
                 deck.measures.push(m);
             }
         }
-        Ok(())
+        self.add_snapshot_measures(decks)
     }
 
     #[cfg(test)]
@@ -1015,6 +1018,7 @@ impl Map {
             adc_width: 1,
             adc: None,
             power_rails: vec![],
+            snapshots: vec![],
             timing: vec![],
             d2a: vec![],
             host: vec![],
@@ -1154,6 +1158,8 @@ impl Map {
                     )?)
                 }
                 "power_rails" => map.power_rails = j.array(PowerRail::parse)?,
+                "snapshots" => map.snapshots = v4::snapshots(j)?,
+                "power_domains" => map.declared_rails.extend(v4::power_domains(j)?),
                 "probes" => map.probes = j.array(|j| j.string())?,
                 "d2a" => map.d2a = j.array(Port::parse)?,
                 "a2d_real" => map.a2d_real = j.array(RealSense::parse)?,
@@ -1534,6 +1540,7 @@ impl Map {
                 && map.capture.is_none()
                 && map.jitter.is_none()
                 && map.power_rails.is_empty()
+                && map.snapshots.is_empty()
         {
             return Err(
                 "require positive sample_ps and at least one mapped port or measurement".into(),
