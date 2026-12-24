@@ -91,6 +91,8 @@ jobs:
       - run: ./scripts/check_docs.sh
       - name: Test Linux ELF verification, OSDI archives and release signing
         run: python3 -m unittest scripts/tests/test_check_glibc_max.py scripts/tests/test_build_osdi_archive.py scripts/tests/test_sign_osdi_manifest.py scripts/tests/test_public_workflows.py
+      - name: Reject external tool calls that bypass the test oracles
+        run: python3 scripts/ci_mirror.py --lint-oracles --strict
       - run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 
   test:
@@ -133,11 +135,12 @@ jobs:
       - name: Test zams-cli (cli-0)
         if: matrix.leg == 'cli-0'
         run: |
-          cargo test --offline --locked -p zams-cli --lib \
+          cargo test --offline --locked -p zams-cli --lib --bins \
             --test suite_l3_frontend --test suite_l4_cli --test suite_l5_core --test suite_l6_pdk \
             --test suite_l7_v012 --test suite_l8_v013_v014 \
             --test cosim --test workflow --test v012_cosim_fst_vectors --test v0270_fst_surfer \
             --test v013_cross_backend_parity --test v013_runner_v2_host
+          cargo test --offline --locked -p zams-cli --doc
       - name: Test zams-cli (cli-1)
         if: matrix.leg == 'cli-1'
         run: |
@@ -347,12 +350,14 @@ jobs:
         if: matrix.leg == 'cli-0'
         shell: pwsh
         run: |
-          cargo test --offline --locked -p zams-cli --lib `
+          cargo test --offline --locked -p zams-cli --lib --bins `
             --test suite_l3_frontend --test suite_l4_cli --test suite_l5_core --test suite_l6_pdk `
             --test suite_l7_v012 --test suite_l8_v013_v014 `
             --test cosim --test workflow --test v012_cosim_fst_vectors --test v0270_fst_surfer `
             --test v013_cross_backend_parity --test v013_runner_v2_host `
             -- --test-threads=4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --offline --locked -p zams-cli --doc -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test zams-cli (cli-1) on Windows x64
         if: matrix.leg == 'cli-1'

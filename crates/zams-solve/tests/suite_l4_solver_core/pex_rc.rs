@@ -97,6 +97,9 @@ fn check_reduction(
 
 #[test]
 fn irregular_pex_and_active_mos() -> Result<()> {
+    if !crate::isolated::enter() {
+        return Ok(());
+    }
     let (edges, ports) = extraction();
     assert_eq!(ports.len(), 2001);
     check_reduction(N as usize + 2, &edges, &ports, 0, N as usize / 2)?;

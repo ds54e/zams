@@ -1,71 +1,103 @@
-//! Centralized detection of optional external tools for integration tests.
+//! Detection of optional external tools for integration tests.
 //!
-//! Each probe returns `Some(path)` when the tool is available. When absent:
-//! - `ZAMS_REQUIRE_<TOOL> == "1"` → panic (fail closed)
-//! - otherwise → return `None` so the caller can skip cleanly
+//! Each probe returns the executable to run. When the tool is absent it
+//! returns `None` so the caller can skip, unless `ZAMS_REQUIRE_<TOOL>=1`.
+//! A tool that is present but broken always panics.
 //!
-//! Results are cached per process via `OnceLock`.
+//! Results are cached per process.
 
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 
-fn probe_command(name: &str, flag: &str) -> bool {
-    Command::new(name)
-        .arg(flag)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok()
-}
+type Cached = OnceLock<Option<PathBuf>>;
 
-fn probe(name: &str, flag: &str, env_require: &str) -> Option<PathBuf> {
-    if probe_command(name, flag) {
-        return Some(PathBuf::from(name));
+/// Try every candidate before applying the `ZAMS_REQUIRE_*` policy.
+fn probe(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    flag: &str,
+    require: &[&str],
+) -> Option<PathBuf> {
+    let mut tried = Vec::new();
+    let mut broken = Vec::new();
+    for program in candidates {
+        match Command::new(&program).arg(flag).output() {
+            Ok(out) if out.status.success() => return Some(program),
+            Ok(out) => broken.push(format!("{}: {out:?}", program.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => broken.push(format!("{}: {e}", program.display())),
+        }
+        tried.push(program);
     }
-    assert!(
-        std::env::var(env_require).as_deref() != Ok("1"),
-        "{env_require}=1 but `{name}` not found on PATH",
-    );
-    eprintln!("oracle: `{name}` not found — skipping (set {env_require}=1 to fail)");
+    assert!(broken.is_empty(), "cannot run external tool: {broken:?}");
+    missing(&format!("{tried:?}"), require);
     None
 }
 
-pub fn ngspice() -> Option<PathBuf> {
-    static V: OnceLock<Option<PathBuf>> = OnceLock::new();
-    V.get_or_init(|| probe("ngspice", "--version", "ZAMS_REQUIRE_NGSPICE"))
-        .clone()
+fn missing(what: &str, require: &[&str]) {
+    for name in require {
+        assert!(
+            std::env::var(name).as_deref() != Ok("1"),
+            "{name}=1 but {what} not found"
+        );
+    }
+    eprintln!(
+        "oracle: {what} not found, skipping (set {}=1 to fail)",
+        require[0]
+    );
 }
 
-pub fn sta() -> Option<PathBuf> {
-    static V: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// ngspice on PATH, or the one shipped in the OSDI bundle.
+pub fn ngspice() -> Option<PathBuf> {
+    static V: Cached = OnceLock::new();
     V.get_or_init(|| {
-        probe("sta", "-version", "ZAMS_REQUIRE_STA")
-            .or_else(|| probe("opensta", "-version", "ZAMS_REQUIRE_STA"))
+        let bundled = zams_cli::env_compat::osdi_dir(None)
+            .ok()
+            .map(|dir| zams_cli::env_compat::bundled_ngspice(&dir));
+        probe(
+            [PathBuf::from("ngspice")].into_iter().chain(bundled),
+            "--version",
+            &["ZAMS_REQUIRE_NGSPICE"],
+        )
+    })
+    .clone()
+}
+
+/// OpenSTA, installed as either `sta` or `opensta`.
+pub fn sta() -> Option<PathBuf> {
+    static V: Cached = OnceLock::new();
+    V.get_or_init(|| {
+        probe(
+            ["sta", "opensta"].map(PathBuf::from),
+            "-version",
+            &["ZAMS_REQUIRE_STA", "ZAMS_REQUIRE_OPENSTA"],
+        )
     })
     .clone()
 }
 
 pub fn verilator() -> Option<PathBuf> {
-    static V: OnceLock<Option<PathBuf>> = OnceLock::new();
-    V.get_or_init(|| probe("verilator", "--version", "ZAMS_REQUIRE_VERILATOR"))
-        .clone()
+    static V: Cached = OnceLock::new();
+    V.get_or_init(|| {
+        probe(
+            [PathBuf::from("verilator")],
+            "--version",
+            &["ZAMS_REQUIRE_VERILATOR"],
+        )
+    })
+    .clone()
 }
 
 pub fn osdi_dir() -> Option<PathBuf> {
-    static V: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static V: Cached = OnceLock::new();
     V.get_or_init(|| {
-        if let Ok(dir) = zams_cli::env_compat::osdi_dir(None) {
-            if dir.is_dir() {
-                return Some(dir);
-            }
+        let dir = zams_cli::env_compat::osdi_dir(None)
+            .ok()
+            .filter(|dir| dir.is_dir());
+        if dir.is_none() {
+            missing("OSDI directory", &["ZAMS_REQUIRE_OSDI"]);
         }
-        assert!(
-            std::env::var("ZAMS_REQUIRE_OSDI").as_deref() != Ok("1"),
-            "ZAMS_REQUIRE_OSDI=1 but third_party/osdi not found",
-        );
-        eprintln!("oracle: osdi dir not found — skipping (set ZAMS_REQUIRE_OSDI=1 to fail)");
-        None
+        dir
     })
     .clone()
 }

@@ -1,6 +1,9 @@
 #![allow(clippy::duplicate_mod, clippy::duplicated_attributes, dead_code)]
 //! Consolidated integration test suite `suite_l5_version` (CI Overhaul).
 
+#[path = "support/isolated.rs"]
+mod isolated;
+
 #[path = "suite_l5_version/v011_issues_403_525.rs"]
 mod v011_issues_403_525;
 

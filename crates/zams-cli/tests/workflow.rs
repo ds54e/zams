@@ -1,6 +1,9 @@
 //! Exercise the installed CLI boundaries, including separate compiler and solver processes.
 #[path = "support/analysis_command.rs"]
 mod analysis_command;
+#[allow(dead_code)]
+#[path = "support/oracle.rs"]
+mod oracle;
 #[path = "support/result.rs"]
 mod result;
 use result::serial_provenance;
@@ -925,13 +928,7 @@ fn sim_samples_delayed_print_window_and_final_partial_interval() {
 }
 
 fn ngspice_available() -> bool {
-    if !zams_cli::env_compat::bundled_ngspice(&osdi_dir::osdi_dir()).is_file()
-        && Command::new("ngspice").arg("--version").output().is_err()
-    {
-        eprintln!("ngspice unavailable");
-        return false;
-    }
-    true
+    oracle::ngspice().is_some()
 }
 
 const FOLLOWER: &str = "unity gain

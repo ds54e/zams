@@ -1,10 +1,47 @@
 """Check the published release and CI workflows without a development checkout."""
+import contextlib
+import importlib.util
+import io
+import os
 from pathlib import Path
 import re
+import tempfile
 import unittest
 
 
 SCRIPTS = Path(__file__).resolve().parents[1]
+WORKFLOWS = SCRIPTS.parent / ".github/workflows"
+spec = importlib.util.spec_from_file_location("ci_mirror", SCRIPTS / "ci_mirror.py")
+ci_mirror = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ci_mirror)
+
+
+def workflow_jobs(text):
+    """Split a workflow into its jobs, keyed by job ID."""
+    parts = re.split(r"^  ([\w-]+):\n", text.split("\njobs:\n")[1], flags=re.MULTILINE)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def check_names(jobs):
+    """Expand one-dimensional matrices into GitHub check names."""
+    names = []
+    for job, body in jobs.items():
+        matrix = re.search(r"^      matrix:\n((?: {8}.*\n)+)", body, re.MULTILINE)
+        if not matrix:
+            names.append(job)
+            continue
+        axis = re.fullmatch(r" {8}\w+: \[(.+)\]\n", matrix[1])
+        assert axis, f"unsupported matrix in {job}"
+        names += [f"{job} ({value.strip()})" for value in axis[1].split(",")]
+    return names
+
+
+def leg_commands(job, leg):
+    """Cargo test commands of a matrix leg, with line continuations joined."""
+    steps = [step for step in re.split(r"^      - ", job, flags=re.MULTILINE)
+             if f"if: matrix.leg == '{leg}'\n" in step]
+    script = re.sub(r"[\\`]\n\s*", " ", "\n".join(steps))
+    return re.findall(r"cargo test .*", script)
 
 
 class PublicWorkflows(unittest.TestCase):
@@ -85,6 +122,91 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("docs_only_paths.txt", ci_text)
         self.assertIn("cancel-in-progress: ${{ github.event_name != 'push' }}", ci_text)
         self.assertIn("Add-MpPreference -ExclusionPath", ci_text)
+
+    def test_release_preflight_requires_every_public_ci_job(self):
+        jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
+        needs = re.search(r"needs: \[(.+)\]", jobs["ci-gate"])[1].split(", ")
+        self.assertCountEqual(needs, set(jobs) - {"ci-gate"})
+        release = workflow_jobs((WORKFLOWS / "release.yml").read_text())
+        listed = re.search(r"\$jobs \|\s*\[(.*?)\]\s*\| all\(", release["preflight"], re.DOTALL)
+        # ci-gate already rejects a failed docs or lint job.
+        expected = [name for name in check_names(jobs) if name not in ("docs", "lint")]
+        self.assertGreater(len(expected), 10)
+        self.assertCountEqual(re.findall(r'"([^"]+)"', listed[1]), expected)
+
+    def test_cli_legs_cover_every_target_once(self):
+        crate = SCRIPTS.parent / "crates/zams-cli"
+        targets = {path.stem for path in (crate / "tests").glob("*.rs")}
+        targets |= {path.parent.name for path in (crate / "tests").glob("*/main.rs")}
+        self.assertGreater(len(targets), 20)
+        jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
+        for job, rest in (("test", "solve"), ("test-windows", "remaining-workspace")):
+            with self.subTest(job=job):
+                first = leg_commands(jobs[job], "cli-0")
+                second = leg_commands(jobs[job], "cli-1")
+                self.assertEqual((len(first), len(second)), (2, 1))
+                for command in first + second:
+                    self.assertIn("--offline --locked -p zams-cli ", command)
+                # Any explicit target disables Cargo's default selection.
+                self.assertRegex(first[0], r" --lib\b")
+                self.assertRegex(first[0], r" --bins\b")
+                self.assertRegex(first[1], r" --doc\b")
+                selected = re.findall(r"--test (\w+)", " ".join(first + second))
+                self.assertCountEqual(selected, targets)
+                others = leg_commands(jobs[job], rest)
+                self.assertEqual(len(others), 1)
+                self.assertIn("--workspace --exclude zams-cli", others[0])
+                self.assertNotRegex(others[0].split(" -- ")[0], r" --(lib|bins|doc|tests?)\b")
+
+    def test_archive_smoke_expects_the_current_result_schema(self):
+        smoke = (SCRIPTS / "archive_smoke.py").read_text()
+        cli = (SCRIPTS.parent / "crates/zams-cli/src/sim/summary.rs").read_text()
+        schema = re.search(r"zams\.result/\d+", cli)[0]
+        self.assertEqual(re.findall(r"zams\.result/\d+", smoke), [schema])
+
+
+class CiMirror(unittest.TestCase):
+    def test_strict_lint_rejects_new_and_stale_calls(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            tests = Path(tmp)
+            (tests / "a.rs").write_text('Command::new(\n    "opensta",\n)')
+            self.assertEqual(ci_mirror.lint_oracles(True, tests, {"a.rs": 1}), 0)
+            self.assertEqual(ci_mirror.lint_oracles(True, tests, {}), 1)
+            self.assertEqual(ci_mirror.lint_oracles(False, tests, {}), 0)
+            self.assertEqual(ci_mirror.lint_oracles(True, tests, {"a.rs": 2}), 1)
+            self.assertEqual(ci_mirror.lint_oracles(True), 0)
+
+    def test_sterile_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tools, scratch, home = (Path(tmp) / name for name in ("bin", "scratch", "home"))
+            for directory in (tools, scratch):
+                directory.mkdir()
+            for name in ("sta", "opensta", "ngspice", "xezim", "verilator", "python3"):
+                (tools / name).write_text("")
+            base = {"PATH": str(tools), "XDG_CACHE_HOME": "x", "XDG_RUNTIME_DIR": "keep",
+                    "XEZIM_BIN": "x", "ZAMS_OSDI_DIR": "x", "ZAMS_REQUIRE_STA": "1",
+                    "RUSTUP_HOME": "explicit"}
+            env = ci_mirror.sterile_env(base, "ubuntu", str(scratch), home)
+            self.assertEqual(set(os.listdir(env["PATH"])), {"verilator", "python3"})
+            self.assertEqual(env["CARGO_HOME"], str(home / ".cargo"))
+            self.assertEqual(env["RUSTUP_HOME"], "explicit")
+            self.assertTrue(Path(env["HOME"]).is_relative_to(scratch))
+            self.assertEqual(env["XDG_RUNTIME_DIR"], "keep")
+            self.assertFalse([key for key in env if key.startswith(("ZAMS_", "XEZIM_"))])
+            self.assertNotIn("XDG_CACHE_HOME", env)
+
+    def test_windows_path_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tools, clean, scratch = (Path(tmp) / name for name in ("bin", "clean", "scratch"))
+            for directory in (tools, clean, scratch):
+                directory.mkdir()
+            for name in ("STA.EXE", "opensta.cmd", "sta.dll", "python.exe"):
+                (tools / name).write_text("")
+            path = ci_mirror.sterile_path(f"{tools};;{clean}", {"sta", "opensta"}, str(scratch),
+                                          pathsep=";", windows=True)
+            overlay, kept = path.split(";")
+            self.assertEqual(kept, str(clean))
+            self.assertEqual(set(os.listdir(overlay)), {"sta.dll", "python.exe"})
 
 
 if __name__ == "__main__":

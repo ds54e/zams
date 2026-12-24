@@ -1,6 +1,9 @@
 #![allow(clippy::duplicate_mod, clippy::duplicated_attributes, dead_code)]
 //! Consolidated integration test suite `suite_l4_solver_core` (CI Overhaul).
 
+#[path = "support/isolated.rs"]
+mod isolated;
+
 #[allow(dead_code)]
 #[path = "support/archived_deck.rs"]
 mod archived_deck;

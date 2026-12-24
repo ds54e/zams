@@ -67,7 +67,8 @@ fn parity() -> Result<()> {
     let path = std::env::temp_dir().join(format!(
         "zams-mx-{}-{}.ckpt",
         std::process::id(),
-        std::thread::current().name().unwrap()
+        // Module paths contain colons, which Windows forbids in file names.
+        std::thread::current().name().unwrap().replace("::", "-")
     ));
     writer.save_analog(File::create_new(&path)?)?;
     drop(writer);

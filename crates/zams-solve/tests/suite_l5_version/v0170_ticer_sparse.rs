@@ -79,6 +79,9 @@ fn grounded_through_wire_splits_shunt_only() -> Result<()> {
 
 #[test]
 fn fan_51200_checks_all_12800_ports_with_bounded_storage() -> Result<()> {
+    if !crate::isolated::enter() {
+        return Ok(());
+    }
     let (edges, ports) = fan(12_800);
     let start = Instant::now();
     let r = reduce(51_202, &edges, &ports, Some(0), 1e9, 0.01, 1)?;
