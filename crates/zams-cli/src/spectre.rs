@@ -4,6 +4,7 @@ mod alter;
 pub(crate) mod amsd;
 mod dcmatch;
 pub(crate) use dcmatch::MatchCard;
+mod fanout;
 mod front;
 mod input;
 pub(crate) use input::spice_alter_header;
@@ -882,6 +883,11 @@ impl Template {
             || cards.sampled_source.is_some()
             || guarded
             || lines.iter().any(sampling::needs_binding);
+        // Specialization can visit every instance. A view can replace a large
+        // cell, so in that case count only the specialized hierarchy.
+        if conditional && swaps.is_none() && deferred_views.is_none() {
+            fanout::check(&lines)?;
+        }
         let mut sampling = (conditional || cards.statistics.is_some())
             .then(|| sampling::Layout::new(&lines, dir, conditional, &sources))
             .transpose()?;
@@ -947,6 +953,7 @@ impl Template {
         rows: bool,
         use_waveform: bool,
     ) -> Result<Self> {
+        fanout::check(lines)?;
         let mut changed = false;
         let mut declarations = front::Declarations::new(lines)?;
         declarations.use_waveform = use_waveform;

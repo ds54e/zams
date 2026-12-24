@@ -264,6 +264,12 @@ struct ParsedLine {
     spectre_len: Option<usize>,
 }
 
+// A short chain of files that each include the next one twice grows
+// exponentially. Bound the lines replayed from files already read, charging
+// each repeated include for its own overhead even if the file is empty.
+const MAX_REPLAYED_LINES: usize = 1 << 24;
+const REPLAY_OVERHEAD: usize = 256;
+
 #[derive(Default)]
 struct IncludeCache<'a> {
     campaign: Option<&'a crate::cards::CampaignSources>,
@@ -328,6 +334,7 @@ struct Reader<'a> {
     flat: Flat,
     in_section_include: bool,
     cells: usize,
+    replayed: usize,
 }
 
 impl<'i> Reader<'i> {
@@ -349,6 +356,7 @@ impl<'i> Reader<'i> {
             flat: Flat::default(),
             in_section_include: false,
             cells: 0,
+            replayed: 0,
         }
     }
 
@@ -679,7 +687,17 @@ impl<'i> Reader<'i> {
                 path.display()
             )));
         }
+        let repeated = self.cache.files.contains_key(path);
         let source = self.cache.lines(path)?;
+        if repeated {
+            self.replayed += source.len() + REPLAY_OVERHEAD;
+            if self.replayed > MAX_REPLAYED_LINES {
+                return Err(error(format!(
+                    "repeated includes exceed the expansion limit of {MAX_REPLAYED_LINES} lines at {}",
+                    path.display()
+                )));
+            }
+        }
         self.inputs.insert(path.clone());
         let owner = !self.in_section_include && !spice && section.is_some();
         let start = self.flat.lines.len();
@@ -924,6 +942,25 @@ amsd {}"#;
             &mut BTreeSet::new(),
         )?;
         assert_eq!(flat.lines[0].text, "parameters x=2");
+        Ok(())
+    }
+
+    #[test]
+    fn exponential_include_chains_are_rejected() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let dir = &scratch.0;
+        for i in 0..40 {
+            let next = format!("include \"i{}.scs\"\n", i + 1);
+            std::fs::write(dir.join(format!("i{i}.scs")), next.repeat(2))?;
+        }
+        std::fs::write(dir.join("i40.scs"), "// empty\n")?;
+        let read = |src: &str| {
+            super::read(src, &dir.join("deck.scs"), dir, &mut BTreeSet::new()).map(|_| ())
+        };
+        let error = read("include \"i0.scs\"\n").unwrap_err().to_string();
+        assert!(error.contains("repeated includes exceed"), "{error}");
+        // Ordinary reuse of a shared file stays far below the limit.
+        read("include \"i30.scs\"\n")?;
         Ok(())
     }
 
