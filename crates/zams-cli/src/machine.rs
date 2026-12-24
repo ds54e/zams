@@ -68,6 +68,15 @@ pub fn presentation_mode(args: &[String]) -> (bool, bool) {
     (stdout, sim_csv)
 }
 
+// Keep presentation flags in the power-fsm input slot for the study parser.
+// In particular, a leading -o must never claim the next path as a report.
+fn power_fsm_input(args: &[String]) -> Option<usize> {
+    let mut words = args.iter().enumerate().filter(|(_, arg)| *arg != "--json");
+    let (_, command) = words.next()?;
+    let (i, sub) = words.next()?;
+    (command == "study" && sub == "power-fsm").then_some(i + 1)
+}
+
 // Discover destinations before parsing so even early usage errors replace
 // stale reports. Never publish over another argument naming the same input.
 pub fn capture_files(args: &[String]) -> (bool, Vec<std::path::PathBuf>) {
@@ -78,7 +87,11 @@ pub fn capture_files(args: &[String]) -> (bool, Vec<std::path::PathBuf>) {
     let mut capture = false;
     let mut reports = Vec::new();
     let batch = crate::batch_plan::handles(args);
+    let input = power_fsm_input(args);
     for (i, arg) in args.iter().enumerate() {
+        if input.is_some_and(|n| i == n || (i == n + 1 && args[n] == "--")) {
+            continue;
+        }
         let report =
             alias && (arg == "--json-out" || command == "wave" && arg == "--out" && format_json);
         let (value, position) = if report || presentation(command, arg) {
@@ -124,6 +137,17 @@ pub fn capture_files(args: &[String]) -> (bool, Vec<std::path::PathBuf>) {
 }
 
 pub fn prepare(args: &mut Vec<String>) -> Result<()> {
+    if let Some(i) = power_fsm_input(args) {
+        match args.get(i).map(String::as_str) {
+            Some("--") => {
+                if let Some(path) = args.get_mut(i + 1).filter(|p| p.starts_with('-')) {
+                    path.insert_str(0, "./");
+                }
+            }
+            Some("-o" | "--json") => return Err("expected power FSM input before flags".into()),
+            _ => (),
+        }
+    }
     if args.iter().filter(|a| *a == "--json").count() > 1 {
         return Err("duplicate --json".into());
     }

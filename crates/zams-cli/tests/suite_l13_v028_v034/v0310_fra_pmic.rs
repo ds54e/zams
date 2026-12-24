@@ -623,3 +623,110 @@ fn power_fsm_rejects_usage_collisions_and_bad_inputs() {
     b.run(&["study", "power-fsm", "missing.json"], 3);
     assert!(!b.0.join("t.ptl").exists());
 }
+
+#[test]
+fn power_fsm_requires_input_before_flags() {
+    let b = Bench::new("power-fsm-flags");
+    b.put("-weird.json", POWER_FSM);
+    for flag in ["--out", "--bogus", "-weird.json", "--"] {
+        b.run(&["study", "power-fsm", flag], 2);
+    }
+    for flag in ["--out", "--json", "-o"] {
+        b.run(&["study", "power-fsm", flag, "missing.json"], 2);
+    }
+    assert!(!b.0.join("missing.json").exists());
+    b.run(&["study", "power-fsm", "--", "-weird.json"], 0);
+    b.put("-o", POWER_FSM);
+    b.run(&["study", "power-fsm", "--", "-o"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn power_fsm_rejects_fifo_without_writer() {
+    use std::time::{Duration, Instant};
+    let b = Bench::new("power-fsm-fifo");
+    assert!(Command::new("mkfifo")
+        .arg(b.0.join("pipe"))
+        .status()
+        .unwrap()
+        .success());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&b.0)
+        .args(["study", "power-fsm", "pipe"])
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(3));
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("blocked opening FIFO");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn power_fsm_bounds_identifiers_and_projected_actions() {
+    let b = Bench::new("power-fsm-budget");
+    for name in ["core", "rst_n", "a"] {
+        b.put(
+            "long.json",
+            &POWER_FSM.replace(
+                &format!(r#""{name}""#),
+                &format!(r#""{}""#, "x".repeat(257)),
+            ),
+        );
+        b.run(&["study", "power-fsm", "long.json"], 3);
+    }
+    // Even a quiet rail must fit the worst-case clamp/release budget.
+    let ports = (0..4096)
+        .map(|i| format!(r#""p{i}":true"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let samples = (0..1000)
+        .map(|i| format!("[{i},0]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    b.put("many.json", &format!(r#"{{"schema":"zams.power_fsm/1","domains":[{{"name":"d","v_off":0.5,"v_rec":0.75,"v_on":1,"isolation":{{{ports}}}}}],"samples":[{samples}]}}"#));
+    b.run(&["study", "power-fsm", "many.json"], 3);
+}
+
+#[test]
+fn power_fsm_timeline_limits_apply_only_with_output() {
+    let b = Bench::new("power-fsm-timeline");
+    // All domains change on every tick. First exceed the entry limit,
+    // then exceed only the byte limit using long but valid names.
+    for (width, ticks) in [(4, 501), (256, 260)] {
+        let domains = (0..1000)
+            .map(|i| {
+                let name = format!("d{i:03}{}", "x".repeat(width - 4));
+                format!(r#"{{"name":"{name}","v_off":0.5,"v_rec":0.75,"v_on":1}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let samples = (0..ticks)
+            .map(|i| {
+                let rail = if i % 2 == 0 { ",1" } else { ",0" };
+                format!("[{i}{}]", rail.repeat(1000))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        b.put(
+            "large.json",
+            &format!(
+                r#"{{"schema":"zams.power_fsm/1","domains":[{domains}],"samples":[{samples}]}}"#
+            ),
+        );
+        b.run(&["study", "power-fsm", "large.json"], 0);
+        b.run(
+            &["study", "power-fsm", "large.json", "--out", "large.ptl"],
+            3,
+        );
+        assert!(!b.0.join("large.ptl").exists());
+    }
+}

@@ -16,6 +16,15 @@
 | `underdetermined jump state` | Startup leaves unconstrained storage | Check DC paths with `zams why --netlist ring.sp --analysis jump` and remove forced startup |
 | `Newton iteration limit` | Nonlinear solve failed | Run `zams why --netlist ring.sp --live` and inspect the reported sources |
 
+## Sampled power domains
+
+`zams study power-fsm` accepts regular files up to 64 MiB, 256-byte names,
+4,096 domains, 250,000 samples, 2,000,000 voltages and 65,536 ports total.
+Use `-- -weird.json` for a leading dash. Projected actions must fit
+8,000,000 even for quiet rails. Multiply samples by the sum of three per
+domain, two per isolation port and one per POR port. Only `--out` builds
+a timeline, limited to 500,000 entries and 64 MiB. Exceeding a limit exits 3.
+
 ## Typed Verilog-AMS
 
 `--typed-vams` needs discrete `transition` inputs, constant `idt` ICs

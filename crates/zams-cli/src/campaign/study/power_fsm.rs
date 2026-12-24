@@ -2,6 +2,8 @@
 //! check each domain's final state. All times are integer femtoseconds.
 use crate::outcome::{self, Check, Exit};
 use std::{
+    collections::BTreeMap,
+    fs,
     io::{Read, Write},
     path::Path,
     process::ExitCode,
@@ -12,6 +14,44 @@ use zams_solve::power_fsm::{
 };
 
 const MAX_INPUT: u64 = 64 << 20;
+const MAX_IDENT_LEN: usize = 256;
+const MAX_DOMAINS: usize = 4096;
+const MAX_SAMPLES: usize = 250_000;
+const MAX_VOLTAGES: usize = 2_000_000;
+const MAX_PORTS: usize = 65_536;
+const MAX_ACTIONS: usize = 8_000_000;
+const MAX_ENTRIES: usize = 500_000;
+const MAX_PTL_BYTES: usize = 64 << 20;
+
+fn charge(remaining: &mut usize, message: &'static str) -> crate::Result<()> {
+    *remaining = remaining.checked_sub(1).ok_or(message)?;
+    Ok(())
+}
+
+fn check_ident(name: &str) -> crate::Result<()> {
+    if name.len() > MAX_IDENT_LEN {
+        return Err("power FSM identifier exceeds 256 bytes".into());
+    }
+    Ok(())
+}
+
+// In one tick a domain can enter Ramp and On, assert POR, clamp and
+// unclamp every isolation port, and drain every pending POR release.
+fn check_actions(domains: &[Domain], samples: usize) -> crate::Result<()> {
+    let per_tick = domains.iter().try_fold(0usize, |total, d| {
+        total
+            .checked_add(3)?
+            .checked_add(d.config.isolation.len().checked_mul(2)?)?
+            .checked_add(d.config.por_release.len())
+    });
+    if per_tick
+        .and_then(|n| n.checked_mul(samples))
+        .is_none_or(|n| n > MAX_ACTIONS)
+    {
+        return Err("power FSM projected action limit exceeded".into());
+    }
+    Ok(())
+}
 
 struct Domain {
     name: String,
@@ -59,7 +99,7 @@ fn kernel(e: PowerError) -> Box<dyn std::error::Error> {
     exit.error(format!("power_fsm: {}", e.reason_code))
 }
 
-fn domain(j: &mut Json) -> crate::Result<Domain> {
+fn domain(j: &mut Json, ports_left: &mut usize) -> crate::Result<Domain> {
     let mut name = String::new();
     let mut expect = None;
     let [mut v_off, mut v_on, mut v_rec] = [None; 3];
@@ -80,8 +120,17 @@ fn domain(j: &mut Json) -> crate::Result<Domain> {
             "v_rec" => v_rec = Some(volts(j)?),
             "ramp_fs" => config.ramp_fs = femtoseconds(j)?,
             "t_min_dwell_fs" => config.t_min_dwell_fs = femtoseconds(j)?,
-            "por_release" => config.por_release = j.array(|j| j.string())?,
+            "por_release" => {
+                config.por_release = j.array(|j| {
+                    charge(ports_left, "power FSM port limit exceeded")?;
+                    let port = j.string()?;
+                    check_ident(&port)?;
+                    Ok(port)
+                })?
+            }
             "isolation" => j.object(|port, j| {
+                charge(ports_left, "power FSM port limit exceeded")?;
+                check_ident(port)?;
                 config.isolation.push((port.into(), j.boolean()?));
                 Ok(())
             })?,
@@ -93,6 +142,7 @@ fn domain(j: &mut Json) -> crate::Result<Domain> {
         }
         Ok(())
     })?;
+    check_ident(&name)?;
     if name.is_empty()
         || name.as_bytes()[0].is_ascii_digit()
         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -110,9 +160,7 @@ fn domain(j: &mut Json) -> crate::Result<Domain> {
     })
 }
 
-fn read_input(path: &Path) -> crate::Result<String> {
-    let file = std::fs::File::open(path)?;
-    let meta = file.metadata()?;
+fn check_file(path: &Path, meta: fs::Metadata) -> crate::Result<()> {
     if !meta.is_file() || meta.len() > MAX_INPUT {
         return Err(format!(
             "{}: expected a regular file of at most 64 MiB",
@@ -120,6 +168,32 @@ fn read_input(path: &Path) -> crate::Result<String> {
         )
         .into());
     }
+    Ok(())
+}
+
+fn read_input(path: &Path) -> crate::Result<String> {
+    check_file(path, fs::metadata(path)?)?;
+    let mut options = fs::File::options();
+    options.read(true);
+    // A FIFO can replace a regular file between metadata and open.
+    #[cfg(unix)]
+    {
+        use std::env::consts::{ARCH, OS};
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK differs across Unix ABIs. Only set known flag values.
+        let nonblock = match (OS, ARCH) {
+            ("linux", "mips" | "mips64" | "mips32r6" | "mips64r6") => 0x80,
+            ("linux", "sparc" | "sparc64") => 0x4000,
+            ("linux" | "android", _) => 0x800,
+            ("solaris" | "illumos", _) => 0x80,
+            ("freebsd" | "openbsd" | "netbsd" | "dragonfly", _) => 4,
+            _ if cfg!(target_vendor = "apple") => 4,
+            _ => return Err("nonblocking power FSM input unavailable on this Unix target".into()),
+        };
+        options.custom_flags(nonblock);
+    }
+    let file = options.open(path)?;
+    check_file(path, file.metadata()?)?;
     let mut bytes = Vec::new();
     file.take(MAX_INPUT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_INPUT {
@@ -147,18 +221,29 @@ pub(super) fn run(input: &Path, args: &[String], help: &str) -> crate::Result<Ex
     let mut schema = String::new();
     let mut domains = vec![];
     let mut samples: Vec<(u64, Vec<f64>)> = vec![];
+    let mut domains_left = MAX_DOMAINS;
+    let mut samples_left = MAX_SAMPLES;
+    let mut volts_left = MAX_VOLTAGES;
+    let mut ports_left = MAX_PORTS;
     json.object(|key, j| {
         match key {
             "schema" => schema = j.string()?,
-            "domains" => domains = j.array(domain)?,
+            "domains" => {
+                domains = j.array(|j| {
+                    charge(&mut domains_left, "power FSM domain limit exceeded")?;
+                    domain(j, &mut ports_left)
+                })?
+            }
             "samples" => {
                 samples = j.array(|j| {
+                    charge(&mut samples_left, "power FSM sample limit exceeded")?;
                     let mut t = None;
                     let mut v = vec![];
                     j.array(|j| {
                         if t.is_none() {
                             t = Some(femtoseconds(j)?);
                         } else {
+                            charge(&mut volts_left, "power FSM voltage limit exceeded")?;
                             v.push(volts(j)?);
                         }
                         Ok(())
@@ -180,10 +265,11 @@ pub(super) fn run(input: &Path, args: &[String], help: &str) -> crate::Result<Ex
     if !domains.iter().all(|d| names.insert(d.name.as_str())) {
         return Err("duplicate power domain name".into());
     }
+    check_actions(&domains, samples.len())?;
     let mut fsm =
         PowerFsm::new(domains.iter().map(|d| d.config.clone()).collect()).map_err(kernel)?;
     // Last state per (tick, domain) keeps the timeline strictly ordered.
-    let mut timeline = std::collections::BTreeMap::new();
+    let mut timeline = out.as_ref().map(|_| BTreeMap::new());
     let mut isolated = vec![false; domains.len()];
     let mut events = 0usize;
     for (t, v) in &samples {
@@ -191,7 +277,12 @@ pub(super) fn run(input: &Path, args: &[String], help: &str) -> crate::Result<Ex
             events += 1;
             match e.action {
                 Action::State(s) => {
-                    timeline.insert((e.at_fs, domains[e.domain].name.as_str()), s);
+                    if let Some(rows) = &mut timeline {
+                        rows.insert((e.at_fs, domains[e.domain].name.as_str()), s);
+                        if rows.len() > MAX_ENTRIES {
+                            return Err("power FSM timeline entry limit exceeded".into());
+                        }
+                    }
                 }
                 Action::Clamp(_, level) => isolated[e.domain] = level.is_some(),
                 Action::AssertPor | Action::ReleasePor(_) => (),
@@ -200,14 +291,22 @@ pub(super) fn run(input: &Path, args: &[String], help: &str) -> crate::Result<Ex
     }
     let states = fsm.states();
     let digest = power_state_digest(&states, &[], &isolated);
-    if let Some(dest) = &out {
-        outcome::phase(Exit::Output);
+    if let (Some(dest), Some(rows)) = (&out, timeline) {
         let mut ptl = String::from("#zams.ptl/1 tick_fs=1\n");
-        for ((t, name), s) in &timeline {
-            ptl += &format!("{t} {name} {}\n", label(*s));
+        for ((t, name), s) in rows {
+            let line = format!("{t} {name} {}\n", label(s));
+            if ptl
+                .len()
+                .checked_add(line.len())
+                .is_none_or(|n| n > MAX_PTL_BYTES)
+            {
+                return Err("power FSM timeline exceeds 64 MiB".into());
+            }
+            ptl.push_str(&line);
         }
         // The writer must stay readable by the strict timeline parser.
         parse_ptl(&ptl, 0..=u64::MAX).map_err(kernel)?;
+        outcome::phase(Exit::Output);
         zams_cli::publish::write_atomic_synced(dest, ptl.as_bytes()).map_err(outcome::output)?;
         outcome::artifact(dest, dest, true)?;
     }
@@ -245,4 +344,23 @@ pub(super) fn run(input: &Path, args: &[String], help: &str) -> crate::Result<Ex
         writeln!(w, "power_sha256 {digest} events={events}")?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_fsm_action_budget_counts_both_clamps_and_por_and_rejects_overflow() {
+        let mut j = Json::new(
+            r#"{"name":"d","v_off":0,"v_rec":0.5,"v_on":1,"isolation":{"a":true},"por_release":["b"]}"#,
+            "power FSM",
+        );
+        let mut ports = 2;
+        let domains = [domain(&mut j, &mut ports).unwrap()];
+        assert_eq!(ports, 0);
+        assert!(check_actions(&domains, MAX_ACTIONS / 6).is_ok());
+        assert!(check_actions(&domains, MAX_ACTIONS / 6 + 1).is_err());
+        assert!(check_actions(&domains, usize::MAX / 6 + 1).is_err());
+    }
 }

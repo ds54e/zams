@@ -501,6 +501,11 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
         return center_cli::run(Path::new(input), rest);
     }
     if cmd == "power-fsm" {
+        let (input, rest) = match input.as_str() {
+            "--" => rest.split_first().ok_or(HELP)?,
+            flag if flag.starts_with('-') => return Err(HELP.into()),
+            _ => (input, rest),
+        };
         return power_fsm::run(Path::new(input), rest, HELP);
     }
     let allowed: &[&str] = match cmd.as_str() {
