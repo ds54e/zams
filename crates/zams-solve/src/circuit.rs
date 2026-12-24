@@ -13249,6 +13249,7 @@ impl Circuit {
         self.source_corner(t)
             || self.line_history.iter().any(|h| h.corner(t))
             || self.next_segmented_break(t.next_down()) == Some(t)
+            || self.arrival_near(t)
     }
     fn source_corner(&self, t: f64) -> bool {
         self.fixed_source_corner(t) || self.transitions.iter().any(|tr| tr.is_corner(t))
@@ -13267,6 +13268,7 @@ impl Circuit {
         self.fixed_source_corner(t)
             || self.line_history.iter().any(|h| h.corner(t))
             || self.next_segmented_break(t.next_down()) == Some(t)
+            || self.arrival_near(t)
     }
     fn fixed_source_corner(&self, t: f64) -> bool {
         self.core
@@ -14468,8 +14470,52 @@ impl Circuit {
     pub(crate) fn isolated_source_break(&self, corner: f64, limit: f64) -> bool {
         self.next_source_break(corner).is_none_or(|t| t > limit)
             && self
-                .next_event_break(corner.next_down())
+                .next_exact_event(corner.next_down())
                 .is_none_or(|t| t > limit)
+    }
+
+    pub(crate) fn arrival_near(&self, t: f64) -> bool {
+        self.channels.iter().any(|c| c.arrival_near(t))
+    }
+
+    // Every event except arrivals that can share a nearby endpoint.
+    fn next_exact_event(&self, t: f64) -> Option<f64> {
+        self.next_drive_break(t)
+            .into_iter()
+            .chain(
+                self.channels
+                    .iter()
+                    .filter(|c| !c.merges_arrivals())
+                    .filter_map(|c| c.next_break(t)),
+            )
+            .chain(self.line_history.iter().filter_map(|h| h.next_break(t)))
+            .min_by(f64::total_cmp)
+    }
+
+    /// Next breakpoint for a step from `t`. A delayed n-port arrival within
+    /// roundoff of `t` is already behind it. One just before another stop or
+    /// `limit` moves there, instead of leaving a step of a few ulps.
+    pub(crate) fn next_step_break(&self, t: f64, limit: f64) -> Option<f64> {
+        if !self.channels.iter().any(|c| c.merges_arrivals()) {
+            return self.next_break(t);
+        }
+        let exact = self
+            .next_source_break(t)
+            .into_iter()
+            .chain(self.next_exact_event(t))
+            .min_by(f64::total_cmp);
+        let after = t + crate::passive::arrival_roundoff(t);
+        let arrival = self
+            .channels
+            .iter()
+            .filter(|c| c.merges_arrivals())
+            .filter_map(|c| c.next_break(after))
+            .min_by(f64::total_cmp);
+        let stop = exact.map_or(limit, |e| e.min(limit));
+        match arrival {
+            Some(a) if a <= stop && stop - a <= crate::passive::arrival_roundoff(stop) => Some(stop),
+            _ => exact.into_iter().chain(arrival).min_by(f64::total_cmp),
+        }
     }
 
     pub fn next_break(&self, t: f64) -> Option<f64> {

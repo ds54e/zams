@@ -749,6 +749,15 @@ impl WaveState {
             // short first step lies entirely in the constant prehistory.
             output.bias[i] = if end <= tau {
                 self.initial_output[i]
+            } else if hi <= self.time && h <= 1024. * f64::EPSILON * end {
+                // Rounding both shifted edges can empty or double a step of
+                // a few ulps. Average over the interval actually sampled.
+                if hi > lo {
+                    core.average_part(lo, hi, i, self.initial_output[i], hi - lo)
+                } else {
+                    core.at(hi)
+                        .map_or(self.initial_output[i], |k| core.cell(k).values[i])
+                }
             } else {
                 core.average_part(lo, hi.min(self.time), i, self.initial_output[i], h)
             };
@@ -947,6 +956,11 @@ impl WaveState {
         self.supplied_energy = energy;
         Ok(())
     }
+}
+
+/// Resolution of a sum of launch time and flight time.
+pub(crate) fn arrival_roundoff(t: f64) -> f64 {
+    8. * f64::EPSILON * t.abs()
 }
 
 /// The branch unknowns are incident waves. Power-wave states integrate joules
@@ -1174,6 +1188,21 @@ impl Channel {
             .min_by(f64::total_cmp)
     }
 
+    // Unequal delays place arrivals within roundoff of each other and of
+    // other stops. The trial resolves each front inside its step, so these
+    // corners can share one endpoint. Transport models need exact landings.
+    pub(crate) fn merges_arrivals(&self) -> bool {
+        !self.arrivals.is_empty()
+    }
+
+    pub(crate) fn arrival_near(&self, t: f64) -> bool {
+        self.merges_arrivals() && {
+            let slack = arrival_roundoff(t);
+            self.next_break((t - slack).next_down())
+                .is_some_and(|a| a <= t + slack)
+        }
+    }
+
     fn launch_corner(&mut self, t: f64, td: f64) {
         if self
             .corners
@@ -1245,7 +1274,9 @@ impl Channel {
             if source_corner {
                 self.launch_corner(time, self.arrivals[0]);
             }
-            while self.corners.front().is_some_and(|&t| t + tail < time) {
+            // Keep a front that this endpoint may have absorbed.
+            let expired = time - arrival_roundoff(time);
+            while self.corners.front().is_some_and(|&t| t + tail < expired) {
                 Arc::make_mut(&mut self.corners).pop_front();
             }
         } else if let Some(line) = self.state.model.through {
@@ -1783,6 +1814,24 @@ mod tests {
             channel.launch_corner(t, td);
         }
         assert!(channel.corners.iter().copied().eq([1., 1. + 8. * delta]));
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_mean_survives_steps_of_a_few_ulps() -> Result<()> {
+        // Shifting by half an ulp ties, so a one-ulp step rounds to zero or two.
+        let delay = 0.25 + 0.5 * f64::EPSILON;
+        let model = PassiveModel::from_modes(vec![0.1, delay], vec![0., 0., 0.5, 0.], vec![])?;
+        let mut state = WaveState::new(Arc::new(model));
+        for k in 1..=24 {
+            state.advance(f64::from(k) / 16., &[1., 0.])?;
+        }
+        // Rounding both ends of the delayed interval must not change its mean.
+        for ulps in [1, 1, 2, 3, 5, 7, 100, 1000] {
+            let end = f64::from_bits(state.time().to_bits() + ulps);
+            let y = state.advance(end, &[1., 0.])?;
+            assert!((y[1] - 0.5).abs() < 1e-12, "{ulps} ulps: {}", y[1]);
+        }
         Ok(())
     }
 

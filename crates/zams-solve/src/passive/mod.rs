@@ -44,8 +44,8 @@ mod segmented;
 pub(crate) use rlgc::LegacyLines;
 pub use rlgc::{DjordjevicSarkar, ModalLine, RlgcLine, RlgcModel};
 mod transient;
-pub(crate) use transient::Channel;
 pub use transient::WaveState;
+pub(crate) use transient::{arrival_roundoff, Channel};
 
 use crate::{error, Complex64 as C, Result};
 use std::f64::consts::TAU;

@@ -377,10 +377,8 @@ mod nport_simulation {
         };
         let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
         let (direct, modes) = (direct(n), modes(n));
-        // Keep the samples off the picosecond grid of delayed arrivals. An
-        // arrival within roundoff of a stop time leaves a last step of about
-        // 1e-26 s, whose endpoint wave is dominated by roundoff at any width.
-        for (round, end) in [2.0037e-10, 6.0037e-10].into_iter().enumerate() {
+        // Both stops fall on the picosecond grid of delayed arrivals.
+        for (round, end) in [2e-10, 6e-10].into_iter().enumerate() {
             sim.advance(end)?;
             for (i, &(port, _, z)) in ports.iter().enumerate() {
                 let k = i * n + last;
@@ -440,6 +438,62 @@ mod nport_simulation {
             .unwrap()
             .join()
             .unwrap()
+    }
+
+    // The end of the ramp reaches port 1 within a few ulps of a stop. An extra
+    // step of about 1e-26 s there used to report -0.041 instead of 0.081.
+    #[test]
+    fn delayed_arrival_within_roundoff_of_stop() -> Result<()> {
+        const GAIN: f64 = 0.081;
+        let delays = vec![2e-11, 8e-11];
+        let arrival = RISE + (delays[0] + delays[1]);
+        let model = Arc::new(PassiveModel::from_modes(
+            delays,
+            vec![0., 0., GAIN, 0.],
+            vec![],
+        )?);
+        for ulps in -4_i64..=4 {
+            let stop = f64::from_bits(arrival.to_bits().wrapping_add_signed(ulps));
+            let mut b = CircuitBuilder::new();
+            let [src, near, far] = ["src", "near", "far"].map(|name| b.node(name));
+            b.voltage(src, GROUND, Source::Pwl(vec![(0., 0.), (RISE, 2.)]));
+            b.resistor(src, near, 1.);
+            b.resistor(far, GROUND, 1.);
+            b.passive_nport(&[(near, GROUND, 1.), (far, GROUND, 1.)], model.clone())?;
+            let cfg = Config {
+                initial_step: STEP,
+                max_step: STEP,
+                adaptive: false,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+            // Continue past the stop: a bad endpoint also corrupts the
+            // following steps, and an arrival can lie just after it.
+            for (round, end) in [stop, stop + 0.5 * STEP, stop + 5. * STEP]
+                .into_iter()
+                .enumerate()
+            {
+                while sim.time < end {
+                    let (step, _) = sim.step(end)?;
+                    let h = step.end - step.start;
+                    assert!(h > 1e-20, "{ulps} ulps: {h:e} s step at {}", step.end);
+                    let want = GAIN * ((step.end - (arrival - RISE)) / RISE).clamp(0., 1.);
+                    let got = sim.voltage(far);
+                    assert!(
+                        (got - want).abs() < GAIN * STEP / RISE,
+                        "{ulps} ulps, {} s: {got} vs {want}",
+                        step.end
+                    );
+                }
+                assert_eq!(sim.time, end);
+                if round == 0 {
+                    let mut image = Vec::new();
+                    sim.save_analog(&mut image)?;
+                    sim.restart_analog(image.as_slice())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

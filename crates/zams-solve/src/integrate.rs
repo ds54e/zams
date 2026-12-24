@@ -5615,7 +5615,8 @@ impl Simulator {
         limit: f64,
         report: CrossingReport,
     ) -> Result<(DenseStep, Vec<Crossing>)> {
-        self.step_with_break(limit, self.circuit.next_break(self.time), report)
+        let next_break = self.circuit.next_step_break(self.time, limit);
+        self.step_with_break(limit, next_break, report)
     }
     fn step_with_break(
         &mut self,
@@ -5916,7 +5917,11 @@ impl Simulator {
             .min_by(f64::total_cmp);
         let mut cap = next_break.unwrap_or(limit).min(limit);
         if freezing {
-            cap = cap.min(self.circuit.next_break(self.time).unwrap_or(limit));
+            cap = cap.min(
+                self.circuit
+                    .next_step_break(self.time, limit)
+                    .unwrap_or(limit),
+            );
         }
         let cell_end = self
             .controller
@@ -6671,7 +6676,8 @@ impl Simulator {
             let merged_corner = cap != original_cap && end == cap;
             let smooth_end = !merged_corner
                 && end != cell_end
-                && self.circuit.next_break(self.time) != Some(end);
+                && self.circuit.next_break(self.time) != Some(end)
+                && !self.circuit.arrival_near(end);
             let mut assignments = vec![];
             let mut at_start = false;
             guards.try_update_memory(|g| {
@@ -6774,7 +6780,11 @@ impl Simulator {
                     force_restart = false;
                 }
                 bracket = None;
-                end = end.min(self.circuit.next_break(self.time).unwrap_or(end));
+                end = end.min(
+                    self.circuit
+                        .next_step_break(self.time, limit)
+                        .unwrap_or(end),
+                );
                 scratch.recycle_stage(&self.circuit, &self.config, s.stage);
                 continue 'retry;
             }

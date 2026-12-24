@@ -208,12 +208,18 @@ impl Channel {
                 self.corners = Arc::new(corners);
                 self.jumps = Arc::new(jumps);
             } else {
+                // Delayed n-ports keep fronts absorbed by the last endpoint.
+                let oldest = if self.arrivals.is_empty() {
+                    time
+                } else {
+                    time - super::arrival_roundoff(time)
+                };
                 for (queue, delay) in [(&mut self.corners, td), (&mut self.jumps, tail)] {
                     let count = r.count(8)?;
                     let mut launches = VecDeque::new();
                     for _ in 0..count {
                         let t = r.float()?;
-                        if !(t >= 0. && t <= time && t + delay >= time)
+                        if !(t >= 0. && t <= time && t + delay >= oldest)
                             || launches.back().is_some_and(|&prev| prev >= t)
                         {
                             return Err(invalid());
