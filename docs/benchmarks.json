@@ -2,6 +2,28 @@
   "schema_version": 1,
   "version": "0.15.2",
   "baseline": "0.15.1",
+  "post_layout": {
+    "version": "0.32.0",
+    "cpu": "Intel Core i5-13500",
+    "threads": {"zams": 20, "ngspice": 8},
+    "rc_mesh": {
+      "reltol": "1e-4",
+      "ngspice": {"wall_s": 139.88, "tran_s": 139.53},
+      "runs": [
+        {"preset": "ax", "wall_s": 20.08, "tran_s": 16.33, "wall_speedup": 6.97, "tran_speedup": 8.54, "rmse_mv": 0.002},
+        {"preset": "mx", "wall_s": 11.08, "tran_s": 7.53, "wall_speedup": 12.62, "tran_speedup": 18.53, "rmse_mv": 0.013}
+      ]
+    },
+    "sar_adc": {
+      "code": 947,
+      "edge_error_ps": -4.82,
+      "rmse_mv": 1.154,
+      "runs": [
+        {"reltol": "1e-4", "ngspice_s": 145.30, "wall_s": 68.45, "tran_s": 66.80, "wall_speedup": 2.12, "tran_speedup": 2.18},
+        {"reltol": "1e-3", "ngspice_s": 76.11, "wall_s": 48.09, "tran_s": 46.05, "wall_speedup": 1.58, "tran_speedup": 1.65}
+      ]
+    }
+  },
   "b01": {
     "deck": "b01_4conv.sp",
     "cpu": "Intel Core i5-13500",

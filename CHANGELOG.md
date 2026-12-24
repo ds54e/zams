@@ -2,6 +2,20 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.32.0] - 2026-12-25
+
+- **Waveform equivalence.** `zams study equiv` compares one signal from two recordings within voltage, time and glitch limits. RNM traces use zero-order hold, and `--autonomous metrics-only` compares period, jitter and harmonics of oscillators.
+- **Flight recorder.** `zams sim --flight-record FILE` writes a binary trace of every accepted step. [`scripts/flight_diff.py`](docs/verification.md#numerical-flight-recorder) reports the first step where two traces differ.
+- **Post-layout solving.** `--reduced-newton auto` enables passive reduction for large RC networks that fit its limits. Eligible symmetric AC systems and reduced passive interiors use LDLᵀ factors, with LU as the fallback for AC. Noise sweeps stream their solutions.
+- **Reduced-Newton cache.** Shared symbolic factors are no longer charged to every cached Schur system, the factor cache limit rises from 256 MiB to 1 GiB, and boundary right-hand sides are solved in parallel with identical bits at any thread count. A 35,344-node 2D RC-mesh PEX transient runs 18.53× faster than ngspice-47 KLU with mx (12.62× wall time, 13 µV RMSE) and 8.54× faster with ax (6.97× wall time, 2 µV RMSE).
+- **Extracted SAR ADC.** With `--preset ax --step-ladder on` at `reltol=1e-4`, a full-RC SKY130 11-bit SAR ADC transient takes 66.80 s against 145.30 s for ngspice-47 KLU, or 2.18× (2.12× wall time). The output code matches at 947, the edge error is −4.82 ps and the RMSE is 1.154 mV. Zams used 20 threads and ngspice used 8 in [both comparisons](docs/benchmarks.md#v0320-post-layout-transients).
+- **Solver overhead.** Linear RC stamps separate static matrix entries and pack indices into `u32`. Sparse LU partitions subtrees more widely and shares a bounded scatter-offset cache.
+- **Newton certification.** With ax, mx or `ZAMS_FAST_SOLVE=1`, direct transient corrections defer the weak-island and residual checks until convergence. No stage is accepted before they pass. A failed check restores checked solves for the rest of the stage. cx and DC keep every check.
+- **Transient presets.** mx evaluates the first step after the DC operating point without table approximation, which prevents the time step from collapsing. An explicit cx preset now prunes unobserved capacitor stubs that carry no current.
+- **Reliability.** Verilog-AMS elaboration stops at 1,048,576 module instances with `VAMS-ELAB018` instead of exhausting memory. Spectre and SPICE decks have matching limits on subcircuit instances, and repeated Spectre includes are bounded. Stepped `.op` tables without output signals are well formed. `zams why` ignores keywords in deck paths. Campaigns on Windows resolve an input again if it is replaced while being opened.
+- **Library cores without a CLI.** The source tree adds tested kernels for error bars, MAP v4 parsing, signal-integrity masks, design centering, power-domain state machines, 64-port Touchstone files, passive step responses and RF envelope metrics. No command uses them yet. Pin maps remain at `schema_version: 3`.
+- **Continuous integration.** Integration tests are consolidated into fewer binaries and the CI matrix is split into parallel jobs.
+
 ## [0.31.1] - 2026-12-25
 
 Patch release superseding the unpublished `v0.31.0` tag (whose release packaging job failed on a stale schema assertion in `scripts/archive_smoke.py`).

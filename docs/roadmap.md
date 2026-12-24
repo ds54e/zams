@@ -47,12 +47,19 @@ See the [hybrid release notes](../.github/release-notes/v0.28.0.md) for the comb
 
 See the [hybrid release notes](../.github/release-notes/v0.30.0.md) for v0.29.0 variation and yield tools and v0.30.0 converter and noise analyses.
 
-## Current release candidate v0.31.1
+## Release v0.31.1
 
 See the [release notes](../.github/release-notes/v0.31.1.md) for [PMIC studies and switching stability](pmic.md) and deterministic BSIM4 math.
 
-## v0.32.0 through v0.37.0 themes
+## Current release candidate v0.32.0
 
+See the [release notes](../.github/release-notes/v0.32.0.md) for waveform equivalence (`study equiv`), the [flight recorder](verification.md#numerical-flight-recorder), post-layout solver work and reliability corrections.
+
+This release also contains library cores for the themes planned through v0.37.0: envelope metrics, 64-port Touchstone and signal-integrity masks, error bars, MAP v4, power-domain state machines and centering. They have tests but no CLI.
+
+## v0.33.0 through v0.37.0 themes
+
+- Connect the v0.32.0 library cores to commands: two-sided `--error-bars`, `check si` for 64-port passive channels, MAP v4 snapshots and power domains, open-loop EVM/ACPR and WCD centering (`study --center`).
 - Further variation work includes statistical scope checks, 6T SRAM yield, discrete trim and scalar `from_test` chaining.
-- Plans for v0.32.0 through v0.34.0 include SG13G2 RFIC/PA with open-loop EVM/ACPR, spatial electro-thermal coupling + calibrated BTI/HCI aging, and 64-port passive-channel SI.
-- **Cross-Domain Signoff Trust & Power/Centering (`v0.35.0`–`v0.37.0`)**: frozen-state transient `ac`/`stb` (`tran --actimes` & CoSim snapshots), two-sided `--error-bars`, behavioral/RNM-vs-transistor PVT equivalence (`study equiv`), two-tier power-domain/brownout/reset verification (portable host monitor across all 5 backends + canary-gated SKY130 gate-level power pins; demand-gated `study faults`), and strictly spike-gated deterministic WCD centering (`study --center`).
+- Physical modeling includes SG13G2 RFIC/PA studies, spatial electro-thermal coupling and calibrated BTI/HCI aging.
+- **Cross-domain signoff**: frozen-state transient `ac`/`stb` (`tran --actimes` and co-simulation snapshots), PVT sweeps for `study equiv`, and two-tier power-domain, brownout and reset verification (portable host monitor across all 5 backends, canary-gated SKY130 gate-level power pins and demand-gated `study faults`).

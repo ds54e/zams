@@ -118,11 +118,11 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
+0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
 if not REQUIRED.issubset(headings) or len(re.findall(r"^## ", changelog, re.M)) != len(headings):
-    fail("expected all 37 releases through 0.31.1 and only stable CHANGELOG headings")
+    fail("expected all 38 releases through 0.32.0 and only stable CHANGELOG headings")
 for banned_cl in ("v0.3.0 (draft)", "in preparation", "still report 0.2.0"):
     if banned_cl in changelog or banned_cl in readme:
         fail(f"Stale draft phrase found in README/CHANGELOG: {banned_cl!r}")
@@ -436,12 +436,11 @@ data = json.loads(read("docs/benchmarks.json"))
 bench = docs["docs/benchmarks.md"]
 b01 = data["b01"]
 ng = b01["ngspice_47_klu_s"]
-# The last measured release and its baseline stay fixed until a new benchmark run.
+# The release comparison series and its baseline stay fixed until it is rerun.
 measured, baseline = data["version"], data["baseline"]
 if (measured, baseline) != ("0.15.2", "0.15.1") or set(ng) != {"1", "6", "12"}:
     fail("benchmark baseline/version mismatch")
-if (f"| Workload | Zams v{measured} | ngspice-47 | Speedup |" not in readme.splitlines()
-        or f"| Workload | v{baseline} | v{measured} | vs v{baseline} | Runs old/new | ngspice time and speedup |" not in bench.splitlines()
+if (f"| Workload | v{baseline} | v{measured} | vs v{baseline} | Runs old/new | ngspice time and speedup |" not in bench.splitlines()
         or f"Zams v{measured}," not in bench):
     fail("benchmark labels disagree with benchmarks.json")
 
@@ -492,17 +491,33 @@ for p in pairs:
         other = duration(p["ngspice_s"]) + " · " + other
     require_row([p["workload"], duration(old), duration(new), ratio(p["speedup"], old, new), count, other])
 
-# Compare the README by workload and baseline, including the displayed units.
-rows = [line.replace("**", "").replace("`", "").split("|")[2:5]
-        for line in readme.split("## Benchmarks\n")[1].split("\n## ")[0].splitlines()
-        if line.startswith("|") and "×" in line]
-expected_rows = []
-r = runs["mx", 6]
-expected_rows.append([f"{r['wall_s']:.2f} s", f"{ng['6']} s", f"{r['vs_same_threads']:.2f}×"])
-mult = next(p for p in pairs if p["workload"].startswith("Multiplier"))
-expected_rows.append([duration(mult["new_s"]), duration(mult["ngspice_s"]), f"{mult['vs_ngspice']:.2f}×"])
-if [[c.strip() for c in row] for row in rows] != expected_rows:
-    fail("README benchmark rows disagree with benchmarks.json")
+# Check the post-layout tables in both pages, including the displayed units.
+post = data["post_layout"]
+mesh, adc = post["rc_mesh"], post["sar_adc"]
+zt, nt = (f"{post['threads'][name]}T" for name in ("zams", "ngspice"))
+base = mesh["ngspice"]
+expected_rows = [[f"ngspice-47 KLU, {nt}", f"{base['wall_s']:.2f} s", f"{base['tran_s']:.2f} s", "1.00×", "1.00×", "Reference"]]
+for r in mesh["runs"]:
+    expected_rows.append([f"Zams {r['preset']}, {zt}", f"{r['wall_s']:.2f} s", f"{r['tran_s']:.2f} s",
+                          ratio(r["wall_speedup"], base["wall_s"], r["wall_s"]),
+                          ratio(r["tran_speedup"], base["tran_s"], r["tran_s"]), f"{r['rmse_mv']:.3f} mV"])
+for r in adc["runs"]:
+    expected_rows.append([r["reltol"], f"{r['ngspice_s']:.2f} s", f"{r['wall_s']:.2f} s", f"{r['tran_s']:.2f} s",
+                          ratio(r["wall_speedup"], r["ngspice_s"], r["wall_s"]),
+                          ratio(r["tran_speedup"], r["ngspice_s"], r["tran_s"])])
+edge = f"{adc['edge_error_ps']:.2f} ps".replace("-", "−")
+for page, title in (("README.md", "Benchmarks"), ("docs/benchmarks.md", f"v{post['version']} post-layout transients")):
+    _, found, rest = docs[page].partition(f"## {title}\n")
+    if not found:
+        fail(f"{page}: missing section {title}")
+    section = rest.split("\n## ")[0]
+    rows = [[c.strip() for c in line.replace("**", "").replace("`", "").split("|")[1:-1]]
+            for line in section.splitlines() if line.startswith("|") and "×" in line]
+    if rows != expected_rows:
+        fail(f"{page} post-layout rows disagree with benchmarks.json")
+    for value in (f"Zams v{post['version']}", post["cpu"], str(adc["code"]), edge, f"{adc['rmse_mv']} mV"):
+        if value not in section:
+            fail(f"{page} missing post-layout value {value}")
 
 q = data["qualification"]
 if (q["primitive"], q["design"], q["passed"], q["total"], q["skips"], q["ulp"]) != (450, 270, 720, 720, 0, 0):

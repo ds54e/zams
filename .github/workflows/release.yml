@@ -89,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-            echo "Expected a release tag such as v0.31.1 or v0.31.1-rc.1" >&2
+            echo "Expected a release tag such as v0.32.0 or v0.32.0-rc.1" >&2
             exit 1
           fi
           if [[ "$TARGET_OS" == "linux" ]]; then

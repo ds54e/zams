@@ -4,6 +4,27 @@
 
 Use [benchmarks.json](benchmarks.json) for unrounded comparison times in seconds. Divide baseline time by candidate time. Identify the workload, versions, preset, worker counts and measurement count whenever quoting a ratio.
 
+## v0.32.0 post-layout transients
+
+Zams v0.32.0 `--release` build with thin LTO, Intel Core i5-13500, CPU only. Zams used 20 threads and ngspice-47 KLU used 8. These are not equal-thread ratios. RMSE and edge error use the ngspice waveform as the reference. Both input decks are external.
+
+The 2D RC-mesh PEX deck has 35,344 nodes, 64 MOSFETs, 70,312 resistors and 70,500 capacitors. It runs for 20 ns at `reltol=1e-4`.
+
+| Simulator | Wall time | Transient time | Wall speedup | Transient speedup | `v(inv_16)` RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ngspice-47 KLU, 8T | 139.88 s | 139.53 s | 1.00× | 1.00× | Reference |
+| Zams `ax`, 20T | 20.08 s | 16.33 s | **6.97×** | **8.54×** | 0.002 mV |
+| Zams `mx`, 20T | 11.08 s | 7.53 s | **12.62×** | **18.53×** | 0.013 mV |
+
+The full-RC extracted SKY130 11-bit SAR ADC has 23,742 nodes and 606 BSIM4 OSDI devices. It runs for 200 ns with `--preset ax --step-ladder on`. This is a different deck from B01 below.
+
+| `reltol` | ngspice-47 KLU, 8T | Zams wall, 20T | Zams transient, 20T | Wall speedup | Transient speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `1e-4` | 145.30 s | 68.45 s | 66.80 s | **2.12×** | **2.18×** |
+| `1e-3` | 76.11 s | 48.09 s | 46.05 s | **1.58×** | **1.65×** |
+
+Each ADC row has one ngspice time, which is the baseline for both ratios. All runs return code 947. At `reltol=1e-4`, the `v(dv)` edge differs by −4.82 ps and the RMSE is 1.154 mV.
+
 ## B01 four-conversion SAR ADC
 
 Zams v0.15.2, external SKY130 11-bit SAR ADC PEX `b01_4conv.sp`, idle Intel Core i5-13500, production `bsim4_ecl.osdi` built for x86-64-v3 with `ZAMS_OSDI_MX_HOT_V1`. No profiling. The 6T placement used performance cores. The [ngspice-47 KLU + OpenMP baselines](../CHANGELOG.md#0100---2026-12-21) are 1T 591.49 s, 6T 432.36 s and 12T 493 s.
