@@ -4,7 +4,7 @@ use std::fs;
 
 #[test]
 fn all_port_counts_preserve_asymmetric_matrix_order_across_continuations() -> Result<()> {
-    for n in 1..=zams_solve::passive::MAX_PORTS {
+    for n in 1..=TOUCHSTONE_PORTS {
         let mut text = String::from("! Continuation lines have no frequency column\n# khZ S RI\n1");
         for k in 0..n * n {
             let index = if n == 2 { [0, 2, 1, 3][k] } else { k };
@@ -15,10 +15,59 @@ fn all_port_counts_preserve_asymmetric_matrix_order_across_continuations() -> Re
         }
         let data = parse::read(&text, n)?;
         assert_eq!(data.hz, [1e3]);
+        let independent = zams_solve::passive::touchstone64::parse_touchstone(&text, Some(n))?;
+        assert_eq!(independent.ports(), n);
+        assert_eq!(independent.samples()[0].s, data.scattering);
         for (k, z) in data.scattering.into_iter().enumerate() {
             assert_eq!(z, Z::new(k as f64, -(k as f64)));
         }
     }
+    let wide = format!("# Hz S RI\n1{}", " 0 0".repeat(65 * 65));
+    for n in [0, TOUCHSTONE_PORTS + 1] {
+        let e = parse::read(&wide, n).err().unwrap().to_string();
+        assert_eq!(e, "expected .s1p through .s64p");
+    }
+    Ok(())
+}
+
+#[test]
+fn canonical_64_port_v2_round_trip_is_bit_exact_and_fit_width_is_reported() -> Result<()> {
+    let n = TOUCHSTONE_PORTS;
+    let mut text =
+        format!("[Version] 2.0\n# GHz S MA R 75\n[Number of Ports] {n}\n[Number of Frequencies] 2\n[Network Data]\n");
+    for f in [1, 2] {
+        write!(&mut text, "{f}")?;
+        for k in 0..n * n {
+            let magnitude = if k % (n + 1) == 0 { 0.5 } else { 1e-3 };
+            write!(&mut text, " {magnitude} {}", (k * f) % 360)?;
+            if k % 4 == 3 {
+                text.push('\n');
+            }
+        }
+    }
+    text.push_str("[End]\n");
+    let data = parse::read(&text, n)?;
+    assert_eq!(data.hz, [1e9, 2e9]);
+    assert_eq!(data.references, vec![75.; n]);
+    let canonical = data.to_string();
+    let again = parse::read(&canonical, n)?;
+    assert_eq!(again.scattering, data.scattering);
+    assert_eq!(again.to_string(), canonical);
+    let independent = zams_solve::passive::touchstone64::parse_touchstone(&canonical, Some(n))?;
+    for (sample, matrix) in independent
+        .samples()
+        .iter()
+        .zip(data.scattering.chunks_exact(n * n))
+    {
+        assert_eq!(sample.s, matrix);
+    }
+
+    assert!(check_fit_ports(zams_solve::passive::MAX_PORTS).is_ok());
+    let e = check_fit_ports(33).err().unwrap().to_string();
+    assert_eq!(
+        e,
+        r#"nport causal fit supports at most 32 ports, got 33: {"code":"nport_ports","ports":33,"limit":32}"#
+    );
     Ok(())
 }
 

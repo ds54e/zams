@@ -153,6 +153,21 @@ pub(super) fn filename(token: &str, origin: &SourceLine) -> Result<PathBuf> {
 
 const PASSIVITY_TOL: f64 = 5e-4;
 
+/// Touchstone files are read and validated up to 64 ports. The causal
+/// passive macromodel is narrower, so wider networks fail after parsing.
+pub(super) const TOUCHSTONE_PORTS: usize = zams_solve::passive::touchstone64::MAX_PORTS;
+
+fn check_fit_ports(n: usize) -> Result<()> {
+    let limit = zams_solve::passive::MAX_PORTS;
+    if n > limit {
+        return Err(format!(
+            r#"nport causal fit supports at most {limit} ports, got {n}: {{"code":"nport_ports","ports":{n},"limit":{limit}}}"#
+        )
+        .into());
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(super) struct NonPassive {
     pub origin: SourceLine,
@@ -260,9 +275,9 @@ impl Cache {
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
-        let n = (1..=zams_solve::passive::MAX_PORTS)
+        let n = (1..=TOUCHSTONE_PORTS)
             .find(|n| ext == format!("s{n}p"))
-            .ok_or("expected .s1p through .s32p")?;
+            .ok_or("expected .s1p through .s64p")?;
         if terminals != 2 * n {
             return Err(format!("expected {n} terminal pairs, got {} terminals", terminals).into());
         }
@@ -275,6 +290,7 @@ impl Cache {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mut data = parse::read(&entry.key().1, n)?;
+                check_fit_ports(n)?;
                 let model = data
                     .fit(instance, lumped)?
                     .with_measured_band(*data.hz.last().unwrap())?;

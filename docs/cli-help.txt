@@ -789,6 +789,7 @@ Sweep differential power-wave ports at the deck's DC bias.
   --mixed-mode          Include differential/common waves for adjacent pairs in port order
   --touchstone FILE.sNp               Write network data for a single deck point
   --touchstone-format RI|MA|DB        Rectangular (default), magnitude or dB with degrees
+Touchstone nport inputs read .s1p through .s64p; causal fits take up to 32 ports.
 Touchstone nport inputs allow 5e-4 rounding above unity gain and up to 0.02 absolute
 imaginary part at DC. A passivity error includes a JSON object on stderr with
 frequency_hz, sigma_max and limit. A causal passive fit must meet -60 dB relative RMS.

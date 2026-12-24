@@ -394,8 +394,8 @@ fn port_fields<'a>(
 
 pub(super) fn read(text: &str, n: usize) -> Result<Samples<'_>> {
     // Only the validated extension determines the dimensions of the buffers.
-    if !(1..=zams_solve::passive::MAX_PORTS).contains(&n) {
-        return Err("expected .s1p through .s32p".into());
+    if !(1..=super::TOUCHSTONE_PORTS).contains(&n) {
+        return Err("expected .s1p through .s64p".into());
     }
     let mut lines = text
         .lines()

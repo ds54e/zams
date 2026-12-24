@@ -299,6 +299,56 @@ fn five_port_touchstone_wraps_each_matrix_row_after_four_pairs() {
 }
 
 #[test]
+fn wide_touchstone_exports_parse_independently_and_read_back_within_the_fit_width() {
+    for n in [8, 64] {
+        let bench = Bench::new();
+        let mut deck = format!("{n} ports\n.sp lin 1 1k 1k\nGx n{n} 0 n1 0 -0.001\n");
+        for k in 1..=n {
+            deck.push_str(&format!("P{k} n{k} 0\nR{k} n{k} 0 {}\n", 40 + k));
+        }
+        let file = format!("dut.s{n}p");
+        let rows = csv(&success(bench.run(
+            "dut.sp",
+            &deck,
+            &["--touchstone", &file],
+        )));
+        let data = zams_solve::passive::touchstone64::parse_touchstone(&bench.read(&file), Some(n))
+            .unwrap();
+        assert_eq!(data.references(), vec![50.; n]);
+        let [sample] = data.samples() else {
+            panic!("expected one frequency")
+        };
+        assert_eq!(sample.freq_hz, rows[0][0]);
+        let pairs: Vec<f64> = sample.s.iter().flat_map(|z| [z.re, z.im]).collect();
+        assert_eq!(pairs, rows[0][1..1 + 2 * n * n]);
+        assert!(sample.s[(n - 1) * n].abs() > 1e-3);
+
+        let mut readback = format!("{n} port readback\n.sp lin 1 1k 1k 0\nYdut");
+        for k in 1..=n {
+            readback.push_str(&format!(" n{k} 0"));
+        }
+        readback.push_str(&format!(" nport file=\"{file}\"\n"));
+        for k in 1..=n {
+            readback.push_str(&format!("P{k} n{k} 0\n"));
+        }
+        let out = bench.run("import.sp", &readback, &[]);
+        if n <= 32 {
+            let imported = csv(&success(out));
+            assert!(rms_db(&imported, &rows, 1..1 + 2 * n * n) <= -60.);
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success());
+            assert!(
+                stderr.contains(&format!(
+                    r#"{file}: nport causal fit supports at most 32 ports, got {n}: {{"code":"nport_ports","ports":{n},"limit":32}}"#
+                )),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_ports_and_conflicting_touchstone_outputs_fail_before_writing() {
     let bench = Bench::new();
     let deck = "test\nP1 a 0 z0=50\nP2 b 0 z0=75\nR1 a b 10\n.sp lin 1 1k 1k";
