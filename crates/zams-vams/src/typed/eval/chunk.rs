@@ -139,6 +139,9 @@ impl Vm<'_> {
                 }
                 Op::Voltage(p, n) => input(p).binary(Binary::Sub, input(n)),
                 Op::State(site) => input(Some(self.voltages + site)),
+                Op::Slot(i) => input(Some(self.slot_offset + i)),
+                Op::Transition(i) => input(Some(self.ramp_offset + i)),
+                Op::Time => self.time.into(),
                 Op::Delayed(site) => input(Some(self.delay_offset + site)),
                 Op::Laplace(_) => return None,
                 Op::Unary(op, arg) => {

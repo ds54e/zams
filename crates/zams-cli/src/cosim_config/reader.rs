@@ -94,6 +94,7 @@ impl IeOverrides {
 pub struct Json<'a> {
     input: &'a str,
     context: &'static str,
+    path: Vec<String>,
 }
 
 impl<'a> Json<'a> {
@@ -101,9 +102,13 @@ impl<'a> Json<'a> {
         Self {
             input: src.strip_prefix('\u{feff}').unwrap_or(src),
             context,
+            path: vec![],
         }
     }
 
+    pub fn pointer(&self) -> String {
+        format!("/{}", self.path.join("/"))
+    }
     pub fn rest(&mut self) -> &'a str {
         self.input = self.input.trim_start_matches([' ', '\t', '\r', '\n']);
         self.input
@@ -132,7 +137,9 @@ impl<'a> Json<'a> {
                 if keys.contains(&key) {
                     return Err(format!("duplicate {} field {key:?}", self.context).into());
                 }
+                self.path.push(key.replace('~', "~0").replace('/', "~1"));
                 field(&key, self)?;
+                self.path.pop();
                 keys.insert(key);
                 if self.eat('}') {
                     break;
@@ -147,7 +154,9 @@ impl<'a> Json<'a> {
         let mut values = vec![];
         if !self.eat(']') {
             loop {
+                self.path.push(values.len().to_string());
                 values.push(item(self)?);
+                self.path.pop();
                 if self.eat(']') {
                     break;
                 }

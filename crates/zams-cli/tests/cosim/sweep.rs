@@ -1,9 +1,9 @@
 use super::{success, xezim, Bench};
 use std::{fs, os::unix::fs::PermissionsExt};
 
-const MAP: &str = r#"{"islands":{"dac":"dac.sp","pvt":"pvt.scs"},
+const MAP: &str = r#"{"schema_version":3,"structure":{"islands":{"dac":"dac.sp","pvt":"pvt.scs"},"ports":{
     "a2d_real":[{"port":"sense","node":"pvt.out"}],
-    "d2a_real":[{"port":"drive","node":"dac.p","return":"n","r_ohm":100}]}"#;
+    "d2a_real":[{"port":"drive","node":"dac.p","return":"n","r_ohm":100}]}}}"#;
 
 const FLAGS: &[&str] = &[
     "cosim",
@@ -193,7 +193,7 @@ fn scalar_only_options_and_overflow_fail_before_compilation() {
         .join(",");
     b.put(
         "map.json",
-        &format!(r#"{{"islands":{{{islands}}},"a2d_real":[{{"node":"i0.p","port":"sense"}}]}}"#),
+        &format!(r#"{{"schema_version":3,"structure":{{"islands":{{{islands}}},"ports":{{"a2d_real":[{{"node":"i0.p","port":"sense"}}]}}}}}}"#),
     );
     let overflow = b.run(&[FLAGS, &["--sweep", "--sv-bin", "./missing-compiler"]].concat());
     assert!(!overflow.status.success() && overflow.stdout.is_empty());
@@ -206,7 +206,7 @@ fn scalar_only_options_and_overflow_fail_before_compilation() {
 #[test]
 fn scalar_sweep_rejects_axis_collision_and_discards_staged_rows_on_late_error() {
     let b = bench();
-    b.put("map.json", r#"{"a2d_real":[{"port":"sense","node":"out"}],"d2a_real":[{"port":"drive","node":"pad","r_ohm":100}]}"#);
+    b.put("map.json", r#"{"schema_version":3,"structure":{"ports":{"a2d_real":[{"port":"sense","node":"out"}],"d2a_real":[{"port":"drive","node":"pad","r_ohm":100}]}}}"#);
     let deck = "scalar sweep
 .param point=1
 Vout out 0 1

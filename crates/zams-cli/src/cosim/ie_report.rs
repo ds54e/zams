@@ -89,7 +89,7 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                 super::ports::infer(&flags, &includes, map.controller.as_ref(), pins)?;
             }
             let plan = boundary_table(&map);
-            let summary = (map.v2 || !map.auto_ports.is_empty())
+            let summary = (map.extended_ie || !map.auto_ports.is_empty())
                 .then(|| plan.iter().filter(|pin| pin.automatic(&map)).count());
             write_rows(
                 out,
@@ -621,14 +621,14 @@ mod tests {
         )?;
         fs::write(
             path("map.json"),
-            r#"{
+            r#"{"schema_version":3,"structure":{
             "domains":{"top.io":{"vdd":"io\"dd","vss":"ret"},"top.core":{"vdd":"vc","vss":"0"}},
-            "rules":{"rx":{"domain":"top.io","rhi":75}},
+            "rules":{"rx":{"domain":"top.io","rhi":75}},"ports":{
             "d2a":[{"port":"d","nodes":["b\\0","b\n1"]}],
             "a2d":[{"port":"s","node":"n","rule":"rx","rhi":65},
                    {"port":"f","node":"p","instance":"fixed","vss":"ret"}],
             "io":[{"out":"o","oe":"en","in":"i","node":"pad","instance":"top.io.pad"}]
-        }"#,
+        }}}"#,
         )?;
         let mut args = vec![
             "--connect".into(),
@@ -697,11 +697,11 @@ mod tests {
         fs::write(path("ie.json"), r#"{"ie_cards":{"*":{"vsup":"auto"}}}"#)?;
         fs::write(
             path("map.json"),
-            r#"{
-            "domains":{"top.io":{"vdd":"vi","vss":"0"},"core":{"vdd":"vc","vss":"0"}},
+            r#"{"schema_version":3,"structure":{
+            "domains":{"top.io":{"vdd":"vi","vss":"0"},"core":{"vdd":"vc","vss":"0"}},"ports":{
             "a2d":[{"port":"ok","node":"n","domain":"core"},
                    {"port":"bad","node":"p","instance":"top.io2","vss":"0"}]
-        }"#,
+        }}}"#,
         )?;
         for format in ["json", "table"] {
             let mut bytes = Vec::new();
@@ -733,7 +733,7 @@ mod tests {
     #[test]
     fn acmi_mixed_plan_pairs_each_split_pad_and_keeps_receiver_bit_order() -> Result<()> {
         let map = Map::parse(
-            r#"{
+            r#"{"schema_version":3,"structure":{"ports":{
             "io_udn":[{"port":"ee","node":"net"}],
             "io":[
                 {"out":"oz","oe":"ez","in":"iz","node":"pad_z"},
@@ -743,7 +743,7 @@ mod tests {
             "d2a_real":[{"port":"bias","node":"b","r_ohm":10}],
             "a2d":[{"port":"rx","nodes":["nz","na"]}],
             "d2a":[{"port":"tx","node":"d"}]
-        }"#,
+        }}}"#,
         )?;
         let plan = boundary_table(&map);
         assert_eq!(
@@ -815,8 +815,8 @@ mod tests {
         )?;
         fs::write(
             &map,
-            r#"{"a2d":[{"port":"rx","node":"a","instance":"top.X1.pad.rx"},
-                       {"port":"other","node":"b"}]}"#,
+            r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"rx","node":"a","instance":"top.X1.pad.rx"},
+                       {"port":"other","node":"b"}]}}}"#,
         )?;
         let mut args = vec![
             "--ie-report".into(),
@@ -872,12 +872,12 @@ mod tests {
         let file = dir.0.join("map.json");
         fs::write(
             &file,
-            r#"{
-            "rhi":100,"rlo":75,"low_ratio":0.2,"high_ratio":0.8,
+            r#"{"schema_version":3,"structure":{
             "rules":{"diff":{"rhi":80,"vdd":"avdd","vss":"agnd","ref_node":"neg",
-                             "vdiff_low":-0.1,"vdiff_high":0.1,"tx_ps":2}},
+                             "vdiff_low":-0.1,"vdiff_high":0.1,"tx_ps":2}},"settings":{
+            "rhi":100,"rlo":75,"low_ratio":0.2,"high_ratio":0.8},"ports":{
             "a2d":[{"port":"cmp","node":"pos","rule":"diff","rhi":60,"vdiff_high":0.25}]
-        }"#,
+        }}}"#,
         )?;
         let path = file.to_string_lossy().into_owned();
         for args in [
@@ -971,11 +971,11 @@ mod tests {
     #[test]
     fn acmi_plan_preserves_bit_order_and_groups_split_pins() -> Result<()> {
         let map = Map::parse(
-            r#"{
+            r#"{"schema_version":3,"structure":{"ports":{
             "io":[{"out":"o","oe":"enable","in":"i","node":"pad"}],
             "a2d":[{"port":"sense","node":"cmp"}],
             "d2a":[{"port":"bus","nodes":["z","a"]}]
-        }"#,
+        }}}"#,
         )?;
         let plan = boundary_table(&map);
         let [Boundary::L2E(lo, 0), Boundary::L2E(hi, 1), Boundary::E2L(sense, 0), Boundary::Bidir { out, oe, input, .. }] =
@@ -997,10 +997,10 @@ mod tests {
     #[test]
     fn acmi_real_pairs_and_eenet_arrays_keep_physical_boundaries() -> Result<()> {
         let map = Map::parse(
-            r#"{
+            r#"{"schema_version":3,"structure":{"ports":{
             "io_udn":[{"port":"ee","nodes":["p0","p1"]}],
             "io_real":[{"v_out":"v","r_out":"r","v_in":"sense","node":"p","return":"n"}]
-        }"#,
+        }}}"#,
         )?;
         let mut bytes = vec![];
         for row in boundary_table(&map) {
@@ -1028,11 +1028,11 @@ mod tests {
         let file = dir.0.join("map.json");
         fs::write(
             &file,
-            r#"{
+            r#"{"schema_version":3,"structure":{
             "islands":{"die":"missing.sp"},
-            "rules":{"rx":{"vdd":"dd","tx_ps":2}},
+            "rules":{"rx":{"vdd":"dd","tx_ps":2}},"ports":{
             "a2d":[{"port":"sense","node":"cmp","island":"die","rule":"rx"}]
-        }"#,
+        }}}"#,
         )?;
         let path = file.to_string_lossy().into_owned();
         let mut bytes = vec![];
@@ -1084,12 +1084,12 @@ mod tests {
         )?;
         fs::write(
             path("map.json"),
-            r#"{
-        "domains":{"core":{"vdd":"dd","vss":"ret"}},
+            r#"{"schema_version":3,"structure":{
+        "domains":{"core":{"vdd":"dd","vss":"ret"}},"ports":{
         "acmi":[{"port":"d","nodes":["d0","d1"]},{"port":"s","node":"sense"},
         {"out":"o","oe":"en","in":"i","node":"pad"},
         {"port":"bias","node":"b","r_ohm":30},{"port":"sample","node":"a"},
-        {"port":"ee","nodes":["x","y"]}]}"#,
+        {"port":"ee","nodes":["x","y"]}]}}}"#,
         )?;
         let mut args = vec![
             "--ie-report".into(),
@@ -1121,13 +1121,13 @@ mod tests {
         // N2E pads select the return rail even for absolute Norton sources.
         fs::write(
             path("map.json"),
-            r#"{
-            "domains":{"core":{"vdd":"vc","vss":"gc"},"io":{"vdd":"vi","vss":"0"}},
+            r#"{"schema_version":3,"structure":{
+            "domains":{"core":{"vdd":"vc","vss":"gc"},"io":{"vdd":"vi","vss":"0"}},"ports":{
             "acmi":[{"port":"d","nodes":["d0","d1"],"instance":"dut.core"},
                     {"port":"s","node":"sense","instance":"dut.io"},
                     {"out":"o","oe":"en","in":"i","node":"pad","domain":"io"},
                     {"port":"bias","node":"b"},{"port":"sample","node":"a"},
-                    {"port":"ee","domain":"io","nodes":["x","y"]}]}"#,
+                    {"port":"ee","domain":"io","nodes":["x","y"]}]}}}"#,
         )?;
         args.extend(["--format".into(), "json".into()]);
         let mut bytes = Vec::new();

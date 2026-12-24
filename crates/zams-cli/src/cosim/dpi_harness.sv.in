@@ -11,6 +11,7 @@ module zams_cosim_harness(input bit [1:0] request, output bit changed);
     longint grant;
     @TOP@ dut(@CONNECTIONS@);
     @BINDINGS@
+    @OBSERVER@
     assign changed = @WATCH@ != previous;
     bit checked;
 
@@ -45,6 +46,7 @@ module zams_cosim_harness(input bit [1:0] request, output bit changed);
             @REAL_DELIVER@
         end else if (request == 2) begin
             previous = @WATCH@;
+            @OBS_DPI@
             grant = zams_drive(zams_tick($time),
                 $sformatf("%b@CAPTURE_FORMAT@@REAL_FORMAT@@ADC_FORMAT@", @DRIVES@@CAPTURE_ARGS@@REAL_ARGS@@ADC_ARGS@));
         end

@@ -5203,7 +5203,7 @@ Vprobe p n 0
                 !noise.status.success()
                     && String::from_utf8_lossy(&noise.stderr).contains("lintnoi_typo")
             );
-            deck.write("map.json", r#"{"a2d":[{"port":"sense","node":"d"}]}"#);
+            deck.write("map.json", r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"sense","node":"d"}]}}}"#);
             for (card, flags) in [
                 ("", vec!["--noise-fmax", "1meg"]),
                 (".trannoise fmax=1meg", vec![]),

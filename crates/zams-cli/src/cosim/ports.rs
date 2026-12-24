@@ -1387,8 +1387,9 @@ pub(super) fn validate(
                 check_norton_calls(words)?;
                 reject_struct_conditionals(words, native_xezim)?;
             }
-            let validated = validate_ports(inputs, words, confirm_scales, top, map)?;
-            if matches!(backend, Backend::Verilator(_)) && map.v2 {
+            let mut validated = validate_ports(inputs, words, confirm_scales, top, map)?;
+            hierarchy::observe(words, top, &map.rtl, &mut validated.real)?;
+            if matches!(backend, Backend::Verilator(_)) && map.extended_ie && map.udn == 0 {
                 // A two-state pin carries only aval. The explicit DPI adapter
                 // assigns the matching mask in the selected, preprocessed top.
                 let modules = hierarchy::modules(words);
@@ -1596,10 +1597,10 @@ mod tests {
         use super::super::{harness, Mode, SvTick, Tick};
 
         let map = Map::parse(
-            r#"{
+            r#"{"schema_version":3,"structure":{"ports":{
                 "a2d_real":[{"port":"raw","node":"a"},{"port":"feedback","node":"b"}],
                 "d2a_real":[{"g_port":"g","j_port":"j","node":"c"}]
-            }"#,
+            }}}"#,
         )?;
         let src = "module model(output real j, input real feedback,
                                 output [63:0] g, input [63:0] raw); endmodule";
@@ -1636,10 +1637,10 @@ mod tests {
         use super::super::{harness, Mode, SvTick, Tick};
 
         let map = Map::parse(
-            r#"{
+            r#"{"schema_version":3,"structure":{"ports":{
                 "a2d_real":[{"port":"x","node":"a"}],
                 "d2a_real":[{"port":"y","r_ohm":10,"node":"b"}]
-            }"#,
+            }}}"#,
         )?;
         let src = "module model(input [63:0] x, output [63:0] y); endmodule";
         let ports = validate_ports(&[], &tokens(src), false, "model", &map)?;
@@ -1732,8 +1733,9 @@ mod tests {
 
     #[test]
     fn singleton_udn_keeps_subscript_and_floating_return() -> Result<()> {
-        let map =
-            Map::parse(r#"{"io_udn":[{"port":"p","nodes":["out"],"return":"ss","tr_ps":20}]}"#)?;
+        let map = Map::parse(
+            r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"p","nodes":["out"],"return":"ss","tr_ps":20}]}}}"#,
+        )?;
         let pin = &map.udn_ports()[0];
         assert_eq!(pin.port, "p[0]");
         assert_eq!(pin.reference.as_deref(), Some("ss"));

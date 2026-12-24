@@ -11,7 +11,7 @@ fn power_only_map_reports_differential_supply_power() {
     );
     b.put(
         "map.json",
-        r#"{"power_rails":[{"name":"load","node":"rail","ref_node":"ref","branch":"Vs"}]}"#,
+        r#"{"schema_version":3,"structure":{"power_rails":[{"name":"load","node":"rail","ref_node":"ref","branch":"Vs"}]}}"#,
     );
     let report = success(b.cosim("dut.sp", &[]));
     let power = report
@@ -40,7 +40,7 @@ run tran step=1p stop=8p"
         );
         b.put(
             "map.json",
-            r#"{"power_rails":[{"name":"load","node":"supply","ref_node":"reference","branch":"supply"}]}"#,
+            r#"{"schema_version":3,"structure":{"power_rails":[{"name":"load","node":"supply","ref_node":"reference","branch":"supply"}]}}"#,
         );
         let report = success(b.cosim("dut.scs", &[]));
         let energy: f64 = report
@@ -85,8 +85,8 @@ module sar(output reg drive=0); initial begin #13 drive=1; #18 drive=0; end endm
         );
         b.put(
             "map.json",
-            r#"{"d2a":[{"port":"drive","node":"pad"}],
-            "power_rails":[{"name":"load","node":"rail","ref_node":"ref","branch":"Vs"}]}"#,
+            r#"{"schema_version":3,"structure":{
+            "power_rails":[{"name":"load","node":"rail","ref_node":"ref","branch":"Vs"}],"ports":{"d2a":[{"port":"drive","node":"pad"}]}}}"#,
         );
         let args = [
             "--netlist",
@@ -174,7 +174,7 @@ fn power_only_voltage_traces_match_offline_exports() {
     );
     b.put(
         "map.json",
-        r#"{"power_rails":[{"name":"load","node":"vdd","branch":"Vdd"}],"probes":["vdd"]}"#,
+        r#"{"schema_version":3,"structure":{"power_rails":[{"name":"load","node":"vdd","branch":"Vdd"}]},"observe":{"probes":["vdd"]}}"#,
     );
     let pulse = b.cosim("dut.sp", &["--min-pulse-ps", "1"]);
     assert!(

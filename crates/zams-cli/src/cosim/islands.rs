@@ -26,7 +26,10 @@ pub(crate) fn paths(
         return Err("missing --netlist or connect map islands".into());
     }
     if paths.len() > 1 && flags.contains_key("--parasitics") {
-        return Err("--parasitics requires a single analog deck; extraction ownership is ambiguous across islands".into());
+        return Err("--parasitics requires a single analog deck; use a {deck, parasitics} entry for each extracted island".into());
+    }
+    if !map.island_parasitics.is_empty() && flags.contains_key("--parasitics") {
+        return Err("cannot combine --parasitics with island parasitics".into());
     }
     Ok(paths)
 }
@@ -38,7 +41,21 @@ pub(super) fn load_inputs(
     flags: &super::Flags,
     unmatched: &mut BTreeSet<String>,
 ) -> Result<crate::deck::Inputs> {
-    let load = |flags| crate::deck::load_cosim_inputs(path, flags, false, Some("tran"));
+    let extraction = map.island_parasitics.get(name);
+    let load = |flags: &super::Flags| {
+        if let Some(file) = extraction {
+            let mut local = flags.clone();
+            local.insert(
+                "--parasitics".into(),
+                file.to_str()
+                    .ok_or("non-UTF8 island extraction path")?
+                    .into(),
+            );
+            crate::deck::load_island_inputs(path, &local, name)
+        } else {
+            crate::deck::load_cosim_inputs(path, flags, false, Some("tran"))
+        }
+    };
     let Some(sets) = flags.get("--set").filter(|_| !map.islands.is_empty()) else {
         return load(flags);
     };

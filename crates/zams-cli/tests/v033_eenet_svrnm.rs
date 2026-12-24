@@ -58,7 +58,7 @@ impl Bench {
     fn pad(&self, body: &str) {
         self.put("model.sv",&format!("`timescale 1ps/1fs\nimport zams_norton_pkg::*;\nmodule dut(inout EEnet pad);\n{body}\nendmodule\n"));
         self.put("model.sp", "pad\nRp pad 0 100k\n.tran 1p 120p\n.end\n");
-        self.put("pins.json",r#"{"sample_ps":1,"io_udn":[{"port":"pad","node":"pad","delta_abs":0.00001}],"probes":["pad"]}"#);
+        self.put("pins.json",r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"io_udn":[{"port":"pad","node":"pad","delta_abs":0.00001}]}},"observe":{"probes":["pad"]}}"#);
     }
 }
 struct Wave(Reader<Cursor<Vec<u8>>>);
@@ -112,7 +112,7 @@ fn pad_draws_live_supply_current_in_the_same_settle() {
     let b = Bench::new();
     b.pad("assign pad = ee_supply(1, 1.0, 10.0, 0.0);");
     b.put("model.sp","supply\nVsrc src 0 PWL(0 1.8 4p 1.8 5p 1.7)\nRdd src rail 5\nIload pad 0 10m\nRp pad 0 1e9\n.tran 1p 12p\n.end\n");
-    b.put("pins.json",r#"{"schema_version":2,"sample_ps":1,"domains":{"io":{"vdd":"rail","vss":"0"}},"acmi":[{"port":"pad","node":"pad"}],"probes":["pad","rail"]}"#);
+    b.put("pins.json",r#"{"schema_version":3,"structure":{"sample_ps":1,"domains":{"io":{"vdd":"rail","vss":"0"}},"ports":{"acmi":[{"port":"pad","node":"pad"}]}},"observe":{"probes":["pad","rail"]}}"#);
     let syncs: &[&str] = if cfg!(unix) { &["sv", "vpi"] } else { &["sv"] };
     for &sync in syncs {
         let mut w = b.run("dut", &["--digital-backend", "icarus", "--sync", sync]);
@@ -125,7 +125,7 @@ fn pad_draws_live_supply_current_in_the_same_settle() {
         }
         assert!((pad[3] - pad[5] - 0.1).abs() < 1e-8);
     }
-    b.put("pins.json",r#"{"schema_version":2,"domains":{"one":{"vdd":"rail","vss":"0"},"two":{"vdd":"src","vss":"0"}},"acmi":[{"port":"pad","node":"pad"}]}"#);
+    b.put("pins.json",r#"{"schema_version":3,"structure":{"domains":{"one":{"vdd":"rail","vss":"0"},"two":{"vdd":"src","vss":"0"}},"ports":{"acmi":[{"port":"pad","node":"pad"}]}}}"#);
     let o = b.sim("dut", ICARUS);
     assert!(
         !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("ambiguous"),
@@ -287,7 +287,7 @@ module dut(input logic clk{inputs}, inout EEnet pad);
 endmodule"
         ),
     );
-    b.put("pins.json", &format!(r#"{{"sample_ps":500,{receivers},"io_udn":[{{"port":"pad","node":"pad"}}],"probes":["pad"]}}"#));
+    b.put("pins.json", &format!(r#"{{"schema_version":3,"structure":{{"sample_ps":500,"ports":{{{receivers},"io_udn":[{{"port":"pad","node":"pad"}}]}}}},"observe":{{"probes":["pad"]}}}}"#));
     let mut wave = b.run("dut", &[args, &["--mode", "sampled"]].concat());
     let pad = wave.column("v(pad)");
     assert_eq!(pad.len(), 51);
@@ -315,7 +315,7 @@ module dut(input {ty} mon, inout EEnet pad);
 endmodule"
         ),
     );
-    b.put("pins.json", &format!(r#"{{"sample_ps":1,"{kind}":[{{"port":"mon","node":"pad"}}],"io_udn":[{{"port":"pad","node":"pad"}}]}}"#));
+    b.put("pins.json", &format!(r#"{{"schema_version":3,"structure":{{"sample_ps":1,"ports":{{"{kind}":[{{"port":"mon","node":"pad"}}],"io_udn":[{{"port":"pad","node":"pad"}}]}}}}}}"#));
     live_vpi(|args| {
         let o = b.sim("dut", args);
         assert!(
@@ -544,7 +544,7 @@ fn stale_peers_stop_before_sense_and_checkpoint_rejects_v2() {
     );
     b.put(
         "pins.json",
-        r#"{"sample_ps":1,"d2a":[{"port":"d","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"d2a":[{"port":"d","node":"pad"}]}}}"#,
     );
     executable::write(&b.0.join("compiler"), "#!/bin/sh\nexec iverilog \"$@\"\n").unwrap();
     executable::write(
@@ -565,7 +565,7 @@ from pathlib import Path
 base=Path(os.environ["BENCH"])
 fault=os.environ["FAULT"]
 kind=os.environ["PEER"]
-v=b"ZAMS_COSIM_RUNNER_V3"
+v=b"ZAMS_COSIM_RUNNER_V4"
 offer=v+b" 07 1000 0 d:O:L:1:0000000000000000"
 reader=sys.stdin.buffer
 fd=1
@@ -828,7 +828,7 @@ fn eenet_checks_included_module_items_before_acmi_preprocessing() {
         for binding in ["io_udn", "acmi"] {
             b.put(
                 "pins.json",
-                &format!(r#"{{"{binding}":[{{"port":"pad","node":"pad"}}]}}"#),
+                &format!(r#"{{"schema_version":3,"structure":{{"ports":{{"{binding}":[{{"port":"pad","node":"pad"}}]}}}}}}"#),
             );
             let o = b.sim("dut", &["--digital-backend", "icarus", "-f", "extra.f"]);
             let err = String::from_utf8_lossy(&o.stderr);
@@ -851,7 +851,7 @@ fn electrical_replay_keeps_disabled_charge_and_driver_order() {
     for (first, second, threads) in [(a, b, "1"), (b, a, "20")] {
         let _ = fs::remove_file(bench.0.join("mid"));
         bench.pad(&format!("reg en=1; initial #53 en=0;\n{first}\n{second}"));
-        bench.put("pins.json",r#"{"sample_ps":1,"io_udn":[{"port":"pad","node":"pad","tr_ps":100,"delta_abs":0.00001}],"probes":["pad"]}"#);
+        bench.put("pins.json",r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"io_udn":[{"port":"pad","node":"pad","tr_ps":100,"delta_abs":0.00001}]}},"observe":{"probes":["pad"]}}"#);
         for opts in [
             ["--save-at", "53", "mid"].as_slice(),
             ["--restore", "mid"].as_slice(),
@@ -905,11 +905,11 @@ fn adc_strobe_and_code_are_ordinary_output_bindings() {
         "model.sv",
         "module dut(input clk,output ready,output [15:0] code); endmodule",
     );
-    b.put("pins.json",r#"{"a2d":[{"port":"clk","node":"clk"}],"adc_spectrum":{"code":"code","strobe":"ready","samples":64,"bin":15}}"#);
+    b.put("pins.json",r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"clk","node":"clk"}]},"captures":{"adc":{"code":"code","strobe":"ready"}}},"report":{"adc_spectrum":{"samples":64,"bin":15}}}"#);
     executable::write(&b.0.join("peer"),r#"#!/usr/bin/env python3
 import sys,struct,hashlib,math
 args=sys.argv[1:]
-v="ZAMS_COSIM_RUNNER_V3"
+v="ZAMS_COSIM_RUNNER_V4"
 if args==["--protocol"]:
     print(v)
     sys.exit()
@@ -980,7 +980,7 @@ fn mixed_electrical_coordinates_match_native_resolution_bit_for_bit() -> Result<
     for _ in 0..3 {
         bench.pad(&assignments.join("\n"));
         bench.put("model.sp", "mixed pad\nVsrc src 0 1.8\nRdd src rail 5\nVss vss 0 0.1\nRp pad vss 1k\n.tran 1p 20p\n.end\n");
-        bench.put("pins.json", r#"{"schema_version":2,"sample_ps":1,"domains":{"io":{"vdd":"rail","vss":"vss"}},"acmi":[{"port":"pad","node":"pad"}],"probes":["pad","rail"]}"#);
+        bench.put("pins.json", r#"{"schema_version":3,"structure":{"sample_ps":1,"domains":{"io":{"vdd":"rail","vss":"vss"}},"ports":{"acmi":[{"port":"pad","node":"pad"}]}},"observe":{"probes":["pad","rail"]}}"#);
         let mut wave = bench.run("dut", ICARUS);
         let events = fs::read_to_string(bench.0.join("cosim.events")).unwrap();
         let net = NortonNet::resolve(&drivers)?;
@@ -1036,7 +1036,7 @@ fn m35_1_sampled_protocol_transactors() {
         }
     }
     b.put("model.sp", &format!("{deck}.tran 500p 38n\n.end\n"));
-    b.put("pins.json", &format!(r#"{{"sample_ps":500,"a2d":[{{"port":"clk","node":"clk"}}],"io_udn":[{}],"probes":[{}]}}"#,bindings.join(","),probes.join(",")));
+    b.put("pins.json", &format!(r#"{{"schema_version":3,"structure":{{"sample_ps":500,"ports":{{"a2d":[{{"port":"clk","node":"clk"}}],"io_udn":[{}]}}}},"observe":{{"probes":[{}]}}}}"#,bindings.join(","),probes.join(",")));
     b.put(
         "model.sv",
         &format!(

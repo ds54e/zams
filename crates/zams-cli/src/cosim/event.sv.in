@@ -23,6 +23,7 @@ module zams_cosim_harness;
 
     @TOP@ dut(@CONNECTIONS@);
     @BINDINGS@
+    @OBSERVER@
 
     `ifdef ZAMS_VPI
     reg vpi_kick = 0;
@@ -75,10 +76,10 @@ module zams_cosim_harness;
         $display("\n@OFFER@");
         $fflush();
         if ($fscanf(stdin_fd, "%s", layout_sha) != 1 || layout_sha !== "@DIGEST@")
-            $fatal(1, "V3 layout digest mismatch");
-        $display("\nZAMS_COSIM_RUNNER_V3 @DIGEST@");
+            $fatal(1, "V4 layout digest mismatch");
+        $display("\nZAMS_COSIM_RUNNER_V4 @DIGEST@");
         $fflush();
-        $display("\nZAMS_COSIM_RENEW_V3");
+        $display("\nZAMS_COSIM_RENEW_V4");
         forever begin
             tick = $time / quantum_fs;
             changes = 0;
@@ -94,6 +95,7 @@ module zams_cosim_harness;
             @POST_CAPTURE@
             $strobe("\nZAMS_COSIM %0d %b@CAPTURE_FORMAT@@REAL_FORMAT@@ADC_FORMAT@", tick, @DRIVES@@CAPTURE_ARGS@@REAL_ARGS@@ADC_ARGS@);
             #1;
+            @OBS_FLUSH@
             $fflush();
             read_grant;
             if (tick == stop_tick) begin
@@ -114,6 +116,10 @@ module zams_cosim_harness;
                         end
                     join_any
                     disable await_arrival;
+                    // A blocking assignment can share the private deadline's
+                    // Active region. Finish it before choosing RENEW or OPEN
+                    // so replay is independent of simulator process order.
+                    if (grant < 0 && !drive_woke) #0;
                     waiting = grant < 0 && !drive_woke && @WATCH@ === strobed_drives;
                     if (waiting) begin
                         $display("\nZAMS_COSIM %0d RENEW", target_tick);

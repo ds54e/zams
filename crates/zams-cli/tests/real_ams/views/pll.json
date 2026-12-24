@@ -1,38 +1,47 @@
 {
-  "sample_ps": 10,
-  "tr_ps": 2,
-  "a2d": [
-    {
-      "port": "vco",
-      "node": "y"
-    }
-  ],
-  "d2a": [
-    {
-      "port": "up",
-      "node": "up"
+  "schema_version": 3,
+  "structure": {
+    "sample_ps": 10,
+    "settings": {
+      "tr_ps": 2
     },
-    {
-      "port": "dn",
-      "node": "dn"
+    "ports": {
+      "a2d": [
+        {
+          "port": "vco",
+          "node": "y"
+        }
+      ],
+      "d2a": [
+        {
+          "port": "up",
+          "node": "up"
+        },
+        {
+          "port": "dn",
+          "node": "dn"
+        }
+      ],
+      "d2a_real": [
+        {
+          "port": "model_out",
+          "node": "rn",
+          "r_ohm": 1
+        }
+      ],
+      "a2d_real": [
+        {
+          "port": "control",
+          "node": "vctrl",
+          "delta_abs": 5e-05
+        }
+      ]
     }
-  ],
-  "probes": [
-    "vctrl",
-    "y"
-  ],
-  "d2a_real": [
-    {
-      "port": "model_out",
-      "node": "rn",
-      "r_ohm": 1
-    }
-  ],
-  "a2d_real": [
-    {
-      "port": "control",
-      "node": "vctrl",
-      "delta_abs": 5e-05
-    }
-  ]
+  },
+  "observe": {
+    "probes": [
+      "vctrl",
+      "y"
+    ]
+  }
 }

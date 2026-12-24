@@ -9,7 +9,7 @@ pub const DEFAULT_TEMPERATURE_K: f64 = 300.15;
 pub(super) const K_OVER_Q: f64 = 1.380_649e-23 / 1.602_176_634e-19;
 
 /// Values of one oriented contribution `f + ddt(q)` and its two Jacobian rows.
-/// Columns follow [`TypedAnalogIr::nodes`], then idt states, then [`TypedAnalogIr::delay_taps`] outputs.
+/// Columns follow [`TypedAnalogIr::nodes`], then idt states, then [`TypedAnalogIr::delay_taps`] outputs, slots and ramps.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BranchValue {
     pub f: f64,
@@ -333,6 +333,9 @@ struct Vm<'a> {
     inputs: &'a [f64],
     voltages: usize,
     delay_offset: usize,
+    slot_offset: usize,
+    ramp_offset: usize,
+    time: f64,
     kelvin: f64,
 }
 
@@ -419,6 +422,9 @@ impl Vm<'_> {
                 }
                 Op::Voltage(p, n) => input(p).binary(Binary::Sub, input(n)),
                 Op::State(site) => input(Some(self.voltages + site)),
+                Op::Slot(i) => input(Some(self.slot_offset + i)),
+                Op::Transition(i) => input(Some(self.ramp_offset + i)),
+                Op::Time => self.time.into(),
                 Op::Laplace(_) => return Err(super::error(span, "unbound Laplace output")),
                 Op::Delayed(site) => input(Some(self.delay_offset + site)),
                 Op::Unary(op, arg) => registers[arg].unary(op),
@@ -451,7 +457,7 @@ impl Vm<'_> {
 
 impl TypedAnalogIr {
     /// Evaluates branches and auxiliary equations, including both Jacobians.
-    /// Supply node voltages followed by idt states and delayed outputs.
+    /// Supply inputs in [`TypedAnalogIr::input_count`] order.
     pub fn evaluate(&self, inputs: &[f64]) -> Result<Evaluation, Diagnostic> {
         self.evaluate_at_temperature(inputs, DEFAULT_TEMPERATURE_K)
     }
@@ -496,6 +502,9 @@ impl TypedAnalogIr {
             inputs,
             voltages: self.nodes.len(),
             delay_offset: self.nodes.len() + self.integrators.len(),
+            slot_offset: self.slot_offset(),
+            ramp_offset: self.slot_offset() + self.slots,
+            time: 0.,
             kelvin,
         })
     }
@@ -685,6 +694,28 @@ impl TypedAnalogIr {
         }
         Ok(result)
     }
+}
+
+pub(super) fn event_values(
+    ops: &[(Op, Span)],
+    voltages: &[f64],
+    slots: &[f64],
+    time: f64,
+    kelvin: f64,
+) -> Result<Vec<f64>, Diagnostic> {
+    let inputs = [voltages, slots].concat();
+    let vm = Vm {
+        inputs: &inputs,
+        voltages: voltages.len(),
+        slot_offset: voltages.len(),
+        delay_offset: inputs.len(),
+        ramp_offset: inputs.len(),
+        time,
+        kelvin,
+    };
+    let mut regs = vec![Dual::from(0.); ops.len()];
+    vm.run(ops, None, &mut regs, |_, x| x.fixed_limexp())?;
+    Ok(regs.iter().map(|r| r.value).collect())
 }
 
 #[cfg(test)]

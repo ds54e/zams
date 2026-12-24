@@ -11,11 +11,11 @@ Cdiff p n 25f
 .meas tran low_leak min i(Vcm)
 .end";
 
-const MAP: &str = r#"{
+const MAP: &str = r#"{"schema_version":3,"structure":{"ports":{
     "d2a_real":[{"node":"p","return":"n","port":"dac","r_ohm":50,"dc_v":0.25,"tr_ps":8}],
     "io_real":[{"node":"p","return":"n","g_out":"g","j_out":"j","v_in":"sense",
                 "dc_g":0,"dc_j":0,"tr_ps":4,"levels":[-0.05,0.35]}]
-}"#;
+}}}"#;
 
 fn bench() -> Bench {
     let b = Bench::new();
@@ -168,8 +168,12 @@ fn split_receiver_can_override_return_and_returns_are_local() {
     ] {
         b.put(
             "map.json",
-            &MAP.replacen('{', r#"{"islands":{"other":"other.sp"},"#, 1)
-                .replace(r#""return":"n""#, &format!(r#""return":"{ret}""#)),
+            &MAP.replacen(
+                r#""structure":{"#,
+                r#""structure":{"islands":{"other":"other.sp"},"#,
+                1,
+            )
+            .replace(r#""return":"n""#, &format!(r#""return":"{ret}""#)),
         );
         let failed = run(&b, "invalid", &[]);
         assert!(

@@ -113,6 +113,9 @@ pub(super) struct PadActivity {
 }
 
 impl PadActivity {
+    pub fn responded(self) -> bool {
+        self.changed && !self.unattributed
+    }
     pub fn drive_changed(&mut self, responded: bool) {
         self.changed = true;
         self.unattributed |= !responded;
@@ -166,10 +169,10 @@ impl PadWatch {
     }
 }
 
-// Runner-core's V3 line format, specialized to a known host binding list.
+// Runner-core's V4 line format, specialized to a known host binding list.
 // The CLI has no dependency on the standalone runner workspace. Check the
 // negotiated layout before expanding any lengths supplied by the child.
-pub(super) const PROTOCOL_V3: &str = "ZAMS_COSIM_RUNNER_V3";
+pub(super) const PROTOCOL_V4: &str = "ZAMS_COSIM_RUNNER_V4";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Binding {
@@ -179,7 +182,7 @@ pub(super) enum Binding {
     Ee(u64),
 }
 
-pub(super) struct RunnerV3 {
+pub(super) struct RunnerV4 {
     pub inputs: Vec<Binding>,
     pub offer: String,
     pub adc_indices: Option<[usize; 2]>,
@@ -195,8 +198,8 @@ pub(super) struct RunnerV3 {
 const MAX_LINE: usize = 64 * 1024 * 1024;
 fn write_frame(output: &mut impl Write, bytes: &[u8]) -> Result<()> {
     const HEX: &[u8] = b"0123456789abcdef";
-    let mut line = Vec::with_capacity(PROTOCOL_V3.len() + 2 + 2 * bytes.len());
-    line.extend(PROTOCOL_V3.as_bytes());
+    let mut line = Vec::with_capacity(PROTOCOL_V4.len() + 2 + 2 * bytes.len());
+    line.extend(PROTOCOL_V4.as_bytes());
     line.push(b' ');
     for &byte in bytes {
         line.push(HEX[usize::from(byte >> 4)]);
@@ -215,25 +218,25 @@ fn read_frame(input: &mut impl BufRead, expected: &str) -> Result<Vec<u8>> {
         .take(MAX_LINE as u64 + 1)
         .read_until(b'\n', &mut line)?;
     if line.is_empty() {
-        return Err(format!("V3 runner closed stdout (EOF awaiting {expected})").into());
+        return Err(format!("V4 runner closed stdout (EOF awaiting {expected})").into());
     }
     if line.pop() != Some(b'\n') {
-        return Err(format!("truncated or oversized V3 {expected} frame (missing LF)").into());
+        return Err(format!("truncated or oversized V4 {expected} frame (missing LF)").into());
     }
     let hex = line
-        .strip_prefix(PROTOCOL_V3.as_bytes())
+        .strip_prefix(PROTOCOL_V4.as_bytes())
         .and_then(|s| s.strip_prefix(b" "))
-        .ok_or_else(|| format!("protocol mismatch: expected {PROTOCOL_V3} {expected} frame"))?;
+        .ok_or_else(|| format!("protocol mismatch: expected {PROTOCOL_V4} {expected} frame"))?;
     fn digit(c: u8) -> Result<u8> {
         match c {
             b'0'..=b'9' => Ok(c - b'0'),
             b'a'..=b'f' => Ok(c - b'a' + 10),
-            _ => Err("expected lowercase hex in V3 frame".into()),
+            _ => Err("expected lowercase hex in V4 frame".into()),
         }
     }
     let (pairs, tail) = hex.as_chunks::<2>();
     if !tail.is_empty() {
-        return Err("truncated V3 hex byte".into());
+        return Err("truncated V4 hex byte".into());
     }
     pairs
         .iter()
@@ -245,13 +248,13 @@ fn frame_size(bindings: &[Binding]) -> Result<usize> {
     let mut size = 1 + 8 + 4;
     for binding in bindings {
         size += match binding {
-            Binding::Logic(0) => return Err("zero V3 logic width".into()),
+            Binding::Logic(0) => return Err("zero V4 logic width".into()),
             Binding::Logic(width) => 5 + 16 * width.div_ceil(64) as usize,
             Binding::Real => 9,
             Binding::Norton | Binding::Ee(_) => 41,
         };
-        if size > (MAX_LINE - PROTOCOL_V3.len() - 1) / 2 {
-            return Err("V3 frame too large".into());
+        if size > (MAX_LINE - PROTOCOL_V4.len() - 1) / 2 {
+            return Err("V4 frame too large".into());
         }
     }
     Ok(size)
@@ -260,12 +263,20 @@ fn frame_size(bindings: &[Binding]) -> Result<usize> {
 fn checked_word(bits: u64, conductance: bool) -> Result<u64> {
     let value = f64::from_bits(bits);
     if !value.is_finite() || (conductance && value < 0.) {
-        return Err("expected finite V3 binary64 and nonnegative Norton conductance".into());
+        return Err("expected finite V4 binary64 and nonnegative Norton conductance".into());
     }
     Ok(bits)
 }
 
-impl RunnerV3 {
+impl RunnerV4 {
+    pub(super) fn multi_island(&self) -> bool {
+        self.offer
+            .split_ascii_whitespace()
+            .nth(1)
+            .and_then(|s| u8::from_str_radix(s, 16).ok())
+            .is_some_and(|m| m & 16 != 0)
+    }
+
     pub(super) fn negotiate(
         &self,
         input: &mut impl BufRead,
@@ -279,8 +290,14 @@ impl RunnerV3 {
             let mut line = Vec::new();
             std::io::Read::take(&mut *input, expected.len() as u64 + 2)
                 .read_until(b'\n', &mut line)?;
+            if line.starts_with(b"ZAMS_COSIM_RUNNER_V3") {
+                return Err("COSIM-RUNNER-UPGRADE: digital peer speaks ZAMS_COSIM_RUNNER_V3 (Zams < 0.24), this host requires V4. Rebuild the runner.".into());
+            }
             if line.pop() != Some(b'\n') || line != expected.as_bytes() {
-                return Err("runner protocol mismatch: V3 layout or digest".into());
+                if expected == &self.offer && self.multi_island() {
+                    return Err("runner protocol mismatch: multi-island requires a v0.24+ V4 runner (capability 0x10)".into());
+                }
+                return Err("runner protocol mismatch: V4 layout or digest".into());
             }
             if expected == &self.offer {
                 writeln!(output, "{digest}")?;
@@ -295,7 +312,7 @@ impl RunnerV3 {
         let has_logic = self.inputs.iter().any(|b| matches!(b, Binding::Logic(_)));
         let mut bits = match (has_logic, logic) {
             (false, "0") => "".bytes().rev(),
-            (false, _) => return Err("invalid empty V3 sense placeholder".into()),
+            (false, _) => return Err("invalid empty V4 sense placeholder".into()),
             _ => logic.bytes().rev(),
         };
         let mut frame = Vec::with_capacity(frame_size(&self.inputs)?);
@@ -310,9 +327,9 @@ impl RunnerV3 {
                     let words = width.div_ceil(64) as usize;
                     let mut planes = vec![0u64; 2 * words];
                     for i in 0..width as usize {
-                        let bit = bits.next().ok_or("short V3 sense vector")?;
+                        let bit = bits.next().ok_or("short V4 sense vector")?;
                         if !b"01xz".contains(&bit) {
-                            return Err("invalid four-state V3 sense bit".into());
+                            return Err("invalid four-state V4 sense bit".into());
                         }
                         let mask = 1 << (i % 64);
                         if matches!(bit, b'1' | b'x') {
@@ -335,9 +352,9 @@ impl RunnerV3 {
                             frame.extend([0; 8]);
                             continue;
                         }
-                        let text = fields.next().ok_or("missing V3 sense word")?;
+                        let text = fields.next().ok_or("missing V4 sense word")?;
                         if text.len() != 16 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return Err("expected 16 hexadecimal digits for V3 sense word".into());
+                            return Err("expected 16 hexadecimal digits for V4 sense word".into());
                         }
                         let word = u64::from_str_radix(text, 16)?;
 
@@ -347,31 +364,80 @@ impl RunnerV3 {
             }
         }
         if bits.next().is_some() || fields.next().is_some() {
-            return Err("extra V3 sense data".into());
+            return Err("extra V4 sense data".into());
         }
         write_frame(output, &frame)
     }
 
-    pub(super) fn drive_frame(&self, input: &mut impl BufRead, tick: u64) -> Result<String> {
+    pub(super) fn resolve(&self, input: &mut impl BufRead) -> Result<Vec<Binding>> {
+        let n = self
+            .offer
+            .split_ascii_whitespace()
+            .filter(|s| s.starts_with('#'))
+            .count();
+        if n == 0 {
+            return Ok(vec![]);
+        }
+        let frame = read_frame(input, "Resolve")?;
+        if frame.len() != 5 + 10 * n
+            || frame[0] != b'P'
+            || u32::from_be_bytes(frame[1..5].try_into()?) as usize != n
+        {
+            return Err("invalid V4 Resolve frame".into());
+        }
+        frame[5..]
+            .as_chunks::<10>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                if u32::from_be_bytes(r[..4].try_into()?) as usize != i {
+                    return Err("invalid V4 Resolve index".into());
+                }
+                let width = u32::from_be_bytes(r[6..].try_into()?);
+                if r[4] != 0 {
+                    let reason = match r[4] {
+                        1 => "missing",
+                        2 => "ambiguous",
+                        3 => "array",
+                        4 => "unsupported type",
+                        _ => "bad status",
+                    };
+                    return Err(format!("observe.rtl[{i}]: {reason}").into());
+                }
+                match r[5] {
+                    b'L' if width > 0 => Ok(Binding::Logic(width)),
+                    b'R' if width == 64 => Ok(Binding::Real),
+                    _ => Err("invalid V4 Resolve type or width".into()),
+                }
+            })
+            .collect()
+    }
+    pub(super) fn drive_frame(
+        &self,
+        input: &mut impl BufRead,
+        tick: u64,
+        resolved: &[Binding],
+    ) -> Result<String> {
         use std::fmt::Write;
         let frame = read_frame(input, "Drive")?;
         let mut data = frame.as_slice();
         fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
             let (bytes, rest) = data
                 .split_first_chunk::<N>()
-                .ok_or("truncated V3 Drive frame")?;
+                .ok_or("truncated V4 Drive frame")?;
             *data = rest;
             Ok(*bytes)
         }
         if take(&mut data)? != *b"D" {
-            return Err("expected V3 Drive tag".into());
+            return Err("expected V4 Drive tag".into());
         }
         let actual = u64::from_be_bytes(take(&mut data)?);
         if actual != tick {
-            return Err(format!("V3 Drive tick mismatch: expected {tick}, got {actual}").into());
+            return Err(format!("V4 Drive tick mismatch: expected {tick}, got {actual}").into());
         }
         if u32::from_be_bytes(take(&mut data)?) as usize != self.outputs.len() {
-            return Err("V3 Drive port count mismatch".into());
+            return Err("V4 Drive port count mismatch".into());
         }
         let mut logic = Vec::new();
         let mut words = String::new();
@@ -381,20 +447,20 @@ impl RunnerV3 {
             match (binding, take(&mut data)?) {
                 (Binding::Logic(width), [b'L']) => {
                     if u32::from_be_bytes(take(&mut data)?) != width {
-                        return Err("V3 Drive logic width mismatch".into());
+                        return Err("V4 Drive logic width mismatch".into());
                     }
                     let start = logic.len();
                     let count = width.div_ceil(64) as usize;
                     let planes = data
                         .split_off(..16 * count)
-                        .ok_or("truncated V3 logic planes")?;
+                        .ok_or("truncated V4 logic planes")?;
                     let (mut aval, mut bval) = planes.split_at(8 * count);
                     for word in 0..count {
                         let a = u64::from_be_bytes(take(&mut aval)?);
                         let b = u64::from_be_bytes(take(&mut bval)?);
                         let used = (width as usize - 64 * word).min(64);
                         if used < 64 && (a | b) >> used != 0 {
-                            return Err("nonzero V3 logic padding".into());
+                            return Err("nonzero V4 logic padding".into());
                         }
                         for i in 0..used {
                             let index = ((a >> i) & 1) | (((b >> i) & 1) << 1);
@@ -439,11 +505,65 @@ impl RunnerV3 {
                         }
                     }
                 }
-                _ => return Err("V3 Drive port type mismatch".into()),
+                _ => return Err("V4 Drive port type mismatch".into()),
             }
         }
+        let mut obs = String::new();
+        if !resolved.is_empty() {
+            let [tag, flags] = take(&mut data)?;
+            let n = u32::from_be_bytes(take(&mut data)?);
+            if tag != b'O' || flags > 1 || n > 65536 {
+                return Err("invalid V4 OBS section".into());
+            }
+            write!(obs, "ZAMS_COSIM_OBS {tick} {flags} {n}")?;
+            let mut last = None;
+            for _ in 0..n {
+                let fs = u64::from_be_bytes(take(&mut data)?);
+                let idx = u32::from_be_bytes(take(&mut data)?) as usize;
+                if last.is_some_and(|prev| prev > (fs, idx)) {
+                    return Err("unordered V4 OBS".into());
+                }
+                last = Some((fs, idx));
+                write!(obs, " {fs}:{idx}:")?;
+                match (resolved.get(idx), take(&mut data)?) {
+                    (Some(Binding::Logic(width)), [b'L'])
+                        if u32::from_be_bytes(take(&mut data)?) == *width =>
+                    {
+                        let start = obs.len();
+                        let count = width.div_ceil(64) as usize;
+                        let planes = data.split_off(..16 * count).ok_or("short V4 OBS planes")?;
+                        let (mut a, mut b) = planes.split_at(8 * count);
+                        let mut bits = Vec::new();
+                        for word in 0..count {
+                            let a = u64::from_be_bytes(take(&mut a)?);
+                            let b = u64::from_be_bytes(take(&mut b)?);
+                            let used = (*width as usize - 64 * word).min(64);
+                            if used < 64 && (a | b) >> used != 0 {
+                                return Err("nonzero V4 OBS padding".into());
+                            }
+                            for i in 0..used {
+                                bits.push(
+                                    b"01zx"[(((a >> i) & 1) | (((b >> i) & 1) << 1)) as usize],
+                                );
+                            }
+                        }
+                        if start + bits.len() > MAX_LINE {
+                            return Err("oversized V4 OBS".into());
+                        }
+                        obs.extend(bits.into_iter().rev().map(char::from));
+                    }
+                    (Some(Binding::Real), [b'R']) => write!(
+                        obs,
+                        "r{:016x}",
+                        checked_word(u64::from_be_bytes(take(&mut data)?), false)?
+                    )?,
+                    _ => return Err("V4 OBS binding mismatch".into()),
+                }
+            }
+            obs.push('\n');
+        }
         if !data.is_empty() {
-            return Err("trailing V3 Drive bytes".into());
+            return Err("trailing V4 Drive bytes".into());
         }
         if self.adc_indices.is_some() {
             write!(words, " {} {}", adc[0], adc[1])?;
@@ -461,7 +581,7 @@ impl RunnerV3 {
             logic.insert(self.logic_width, b' ');
         }
         Ok(format!(
-            "ZAMS_COSIM {tick} {}{words}\n",
+            "{obs}ZAMS_COSIM {tick} {}{words}\n",
             std::str::from_utf8(&logic)?
         ))
     }
@@ -523,7 +643,7 @@ mod tests {
 #[test]
 fn shared_v3_golden() -> Result<()> {
     let cap = 1e-12_f64.to_bits();
-    let host = RunnerV3 {
+    let host = RunnerV4 {
         inputs: vec![],
         outputs: vec![Binding::Logic(129), Binding::Ee(cap)],
         offer: String::new(),
@@ -535,13 +655,13 @@ fn shared_v3_golden() -> Result<()> {
         period: None,
         udn: true,
     };
-    let golden = include_bytes!("v3.golden");
-    let line = host.drive_frame(&mut &golden[..], 42)?;
+    let golden = include_bytes!("v4.golden");
+    let line = host.drive_frame(&mut &golden[..], 42, &[])?;
     assert_eq!(line,format!("ZAMS_COSIM 42 x{}zx{} 3fd0000000000000 3fc0000000000000 3fe0000000000000 bff0000000000000 {cap:016x}\n","0".repeat(63),"0".repeat(63)));
     let mut changed = golden.to_vec();
     changed[golden.len() - 2] = b'0';
     assert!(host
-        .drive_frame(&mut &changed[..], 42)
+        .drive_frame(&mut &changed[..], 42, &[])
         .unwrap_err()
         .to_string()
         .contains("COSIM-EE-CAP"));

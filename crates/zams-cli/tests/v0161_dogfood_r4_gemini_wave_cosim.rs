@@ -221,9 +221,9 @@ Rq2 q2 0 1k
     );
     c.write(
         "pins.json",
-        r#"{
-  "vdd": "vdd",
-  "sample_ps": 1,
+        r#"{"schema_version":3,"structure":{
+  "sample_ps": 1,"settings":{
+  "vdd": "vdd"},"ports":{
   "a2d": [
     {
       "port": "clk",
@@ -239,14 +239,14 @@ Rq2 q2 0 1k
         "q2"
       ]
     }
-  ],
+  ]}},"observe":{
   "probes": [
     "clk",
     "q0",
     "q1",
     "q2"
   ]
-}"#,
+}}"#,
     );
     c.write(
         "dut.sv",
@@ -326,12 +326,12 @@ module dut(input logic a, output logic y); assign y = a; endmodule
     );
     c.write(
         "pins.json",
-        r#"{
+        r#"{"schema_version":3,"structure":{
   "islands": {
     "tx": "tx.sp",
     "rx": "rx.sp"
   },
-  "sample_ps": 1,
+  "sample_ps": 1,"ports":{
   "a2d": [
     {
       "port": "a",
@@ -345,11 +345,11 @@ module dut(input logic a, output logic y); assign y = a; endmodule
       "node": "rx.y",
       "vdd": "rx.vdd"
     }
-  ],
+  ]}},"observe":{
   "probes": [
     "rx.y"
   ]
-}"#,
+}}"#,
     );
     let args = &[
         "cosim",
@@ -414,9 +414,9 @@ Rq q 0 10k
     );
     c.write(
         "pins.json",
-        r#"{
-  "vdd": "vdd",
-  "sample_ps": 1,
+        r#"{"schema_version":3,"structure":{
+  "sample_ps": 1,"settings":{
+  "vdd": "vdd"},"ports":{
   "a2d": [
     {
       "port": "clk",
@@ -428,12 +428,12 @@ Rq q 0 10k
       "port": "q",
       "node": "q"
     }
-  ],
+  ]}},"observe":{
   "probes": [
     "clk",
     "q"
   ]
-}"#,
+}}"#,
     );
     c.write(
         "dut.sv",
@@ -708,9 +708,9 @@ Rq q 0 1k
     );
     c.write(
         "pins.json",
-        r#"{
-  "vdd": "vdd",
-  "sample_ps": 1,
+        r#"{"schema_version":3,"structure":{
+  "sample_ps": 1,"settings":{
+  "vdd": "vdd"},"ports":{
   "a2d": [
     {
       "port": "clk",
@@ -722,12 +722,12 @@ Rq q 0 1k
       "port": "q",
       "node": "q"
     }
-  ],
+  ]}},"observe":{
   "probes": [
     "clk",
     "q"
   ]
-}"#,
+}}"#,
     );
     c.write(
         "dut.sv",

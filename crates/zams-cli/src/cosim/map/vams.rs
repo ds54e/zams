@@ -59,6 +59,7 @@ impl Declaration {
                 &source,
                 &path,
                 Some(self.module.clone()),
+                "cosim",
             )?))
         } else {
             let ast = zams_vams::parse_vams(&source)
@@ -131,9 +132,10 @@ impl Map {
         Ok(())
     }
 
-    pub(in crate::cosim) fn checkpoint_key(&self, mut key: String) -> Result<String> {
-        if self.vams.is_empty() || key.is_empty() {
-            return Ok(key);
+    pub(super) fn include_vams_identity(&mut self) -> Result<()> {
+        let key = &mut self.source;
+        if self.vams.is_empty() {
+            return Ok(());
         }
         // Names are simple identifiers and hashes have fixed width. Keep declaration order.
         key.push_str("\nvams-1\n");
@@ -144,6 +146,6 @@ impl Map {
             };
             writeln!(key, "{} {kind} {} {}", b.island, b.hash, b.module)?;
         }
-        Ok(digest(key.as_bytes())?)
+        Ok(())
     }
 }

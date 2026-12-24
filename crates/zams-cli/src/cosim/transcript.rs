@@ -5,8 +5,8 @@ use crate::Result;
 
 // Overlong varints never occur in a legacy journal. The versioned journal
 // tags each frame so a control frame cannot be substituted for a public one.
-const FIXED_V3: &[u8] = b"\x80\0F3";
-const RENEW_V3: &[u8] = b"\x80\0R3";
+const FIXED_V4: &[u8] = b"\x80\0F3";
+const RENEW_V4: &[u8] = b"\x80\0R3";
 const MAX_EXCHANGES: u64 = 1 << 26;
 
 #[derive(Default)]
@@ -48,8 +48,8 @@ fn varint(mut value: u64, bytes: &mut Vec<u8>) {
 impl Wire {
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
-            pos: if bytes.starts_with(FIXED_V3) || bytes.starts_with(RENEW_V3) {
-                FIXED_V3.len()
+            pos: if bytes.starts_with(FIXED_V4) || bytes.starts_with(RENEW_V4) {
+                FIXED_V4.len()
             } else {
                 0
             },
@@ -72,15 +72,15 @@ impl Wire {
     pub fn enable_renewals(&mut self, fixed_slice: bool) {
         debug_assert!(self.bytes.is_empty());
         self.bytes
-            .extend(if fixed_slice { FIXED_V3 } else { RENEW_V3 });
+            .extend(if fixed_slice { FIXED_V4 } else { RENEW_V4 });
     }
 
     pub fn renewals(&self) -> bool {
-        self.fixed_slice() || self.bytes.starts_with(RENEW_V3)
+        self.fixed_slice() || self.bytes.starts_with(RENEW_V4)
     }
 
     pub fn fixed_slice(&self) -> bool {
-        self.bytes.starts_with(FIXED_V3)
+        self.bytes.starts_with(FIXED_V4)
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -415,7 +415,7 @@ mod tests {
             assert!(wire.verify("00", 1, false).is_err(), "cut {n}");
         }
         let mut unknown = journal.bytes;
-        unknown[RENEW_V3.len()] = 3;
+        unknown[RENEW_V4.len()] = 3;
         assert!(Wire::from_checkpoint(unknown)
             .verify("00", 1, false)
             .is_err());

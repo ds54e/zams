@@ -26,14 +26,14 @@ pub(super) struct Cards<'a> {
     pub defaults: &'a Settings,
     pub rules: &'a BTreeMap<String, Settings>,
     pub domains: &'a Domains,
-    pub v2: bool,
+    pub extended_ie: bool,
 }
 
 impl Cards<'_> {
     pub fn base(&self, scope: &str) -> Result<Electrical> {
         let card = self.config.map(|config| ie_for_scope(config, scope));
         self.defaults
-            .apply(Self::scoped(card), self.domains, self.v2)
+            .apply(Self::scoped(card), self.domains, self.extended_ie)
     }
 
     fn scoped(card: Option<IeCard>) -> Electrical {
@@ -147,11 +147,11 @@ impl Cards<'_> {
         name: &str,
         mut e: Electrical,
     ) -> Result<Electrical> {
-        e = self.defaults.apply(e, self.domains, self.v2)?;
+        e = self.defaults.apply(e, self.domains, self.extended_ie)?;
         if let Some(rule) = self.rule(binding, name)? {
-            e = rule.apply(e, self.domains, self.v2)?;
+            e = rule.apply(e, self.domains, self.extended_ie)?;
         }
-        binding.settings.apply(e, self.domains, self.v2)
+        binding.settings.apply(e, self.domains, self.extended_ie)
     }
 
     // Real ports borrow IE resistance through resolve() but never need a supply.
@@ -164,7 +164,7 @@ impl Cards<'_> {
         let (base, owners) =
             self.resolve(&port.binding, &port.name, &port.nodes, Some(sense), islands)?;
         let mut e = self.settings(&port.binding, &port.name, base.clone())?;
-        if (e.supply == Some(Supply::Auto) || self.v2 && e.supply.is_none())
+        if (e.supply == Some(Supply::Auto) || self.extended_ie && e.supply.is_none())
             && e.mapped != [true; 2]
             && !self.domains.is_empty()
         {
@@ -649,9 +649,9 @@ impl Pin {
         } else {
             (Electrical::default(), vec![])
         };
-        // A unique v2 domain also supplies defaults for inferred real pins.
+        // A unique domain with extended settings also supplies defaults for inferred real pins.
         // There is no rail lookup for real inputs or Norton arrays.
-        if cards.v2
+        if cards.extended_ie
             && cards.domains.len() == 1
             && cards.defaults.domain.is_none()
             && cards
@@ -752,12 +752,12 @@ mod tests {
         ]);
         let config =
             r#"{"ie_cards":{"top.a":{"rhi":10},"top.b.u":{"rhi":20},"custom":{"rhi":30}}}"#;
-        let src = r#"{
-            "islands":{"x":"first.sp","y":"second.sp"},
+        let src = r#"{"schema_version":3,"structure":{
+            "islands":{"x":"first.sp","y":"second.sp"},"ports":{
             "acmi":[{"port":"b.u.pin","island":"y","node":"p"},
                     {"port":"a.u.drive","island":"x","node":"q"},
                     {"port":"b.u.drive","island":"y","node":"q","instance":"custom"}],
-            "d2a":[{"port":"a.u.pin","island":"x","node":"p"}]}"#;
+            "d2a":[{"port":"a.u.pin","island":"x","node":"p"}]}}}"#;
         let map = Map::elaborate(src, &dir.0, Some(config), &flags, &[])?;
         for (index, island, rhi, r) in [(0, "x", 10., 10.), (1, "y", 20., 30.)] {
             let pin = &map.d2a[index];
@@ -782,15 +782,15 @@ mod tests {
         let config = r#"{"ie_cards":{
             "top.A":{"vsup":"auto","trise_ps":0,"rlo":70},
             "*":{"vsup":1.8,"rhi":120,"rlo":90,"tr_ps":8,"tx_ps":1}}}"#;
-        let src = r#"{
+        let src = r#"{"schema_version":3,"structure":{
             "instance":"top.A",
             "domains":{"top.A":{"vdd":"core","vss":"ret"},"io":{"vdd":"dd","vss":"0"}},
-            "rhi":100,
-            "rules":{"fast":{"rhi":80,"tfall_ps":4}},
+            "rules":{"fast":{"rhi":80,"tfall_ps":4}},"settings":{
+            "rhi":100},"ports":{
             "d2a":[{"port":"a","node":"a","rule":"fast","rhi":60},
                    {"port":"b","node":"b","instance":"top.A.child"}],
             "io":[{"out":"o","oe":"en","in":"i","node":"pad","domain":"io","rule":"fast"}]
-        }"#;
+        }}}"#;
         let map = Map::elaborate(src, Path::new("."), Some(config), &Flags::new(), &[])?;
         let a = &map.d2a[0].electrical;
         assert_eq!(a.supply, Some(Supply::Auto));
@@ -822,8 +822,8 @@ mod tests {
         )?;
         let deck = crate::deck::load_cosim_deck(&path, &Flags::new())?;
         let config = r#"{"ie_cards":{"*":{"vsup":1.8},"chip":{"vsup":"auto"}}}"#;
-        let src = r#"{"vss":"ret","io":[{"out":"o","oe":"en","in":"i","node":"pad"}],
-            "a2d":[{"port":"a","node":"pad","instance":"chip","vdd":"dd"}]}"#;
+        let src = r#"{"schema_version":3,"structure":{"settings":{"vss":"ret"},"ports":{"io":[{"out":"o","oe":"en","in":"i","node":"pad"}],
+            "a2d":[{"port":"a","node":"pad","instance":"chip","vdd":"dd"}]}}}"#;
         let map = Map::elaborate(src, &dir.0, Some(config), &Flags::new(), &[])?;
         let mut groups = [islands::Island::new("", &deck, &map, 0)?];
         let pins = islands::pins(&mut groups, &map)?;
@@ -847,13 +847,13 @@ mod tests {
         fs::write(&path, "domains\nVret ret 0 0.2\nVcore vc ret 0.9\nVio vi 0 1.8\nRpad pad 0 100\n.tran 1p 8p\n.end")?;
         let deck = crate::deck::load_cosim_deck(&path, &Flags::new())?;
         let config = r#"{"ie_cards":{"*":{"vsup":"auto"}}}"#;
-        let src = r#"{
+        let src = r#"{"schema_version":3,"structure":{
             "instance":"top.core.logic",
-            "domains":{"io":{"vdd":"vi","vss":"0"},"top.core":{"vdd":"vc","vss":"ret"}},
+            "domains":{"io":{"vdd":"vi","vss":"0"},"top.core":{"vdd":"vc","vss":"ret"}},"ports":{
             "d2a":[{"port":"drive","node":"pad"}],
             "a2d":[{"port":"sample","node":"pad","instance":"top.core"}],
             "io":[{"out":"o","oe":"en","in":"i","node":"pad","instance":"top.io.u"}]
-        }"#;
+        }}}"#;
         let map = Map::elaborate(src, &dir.0, Some(config), &Flags::new(), &[])?;
         let mut groups = [islands::Island::new("", &deck, &map, 0)?];
         let pins = islands::pins(&mut groups, &map)?;
@@ -875,19 +875,19 @@ mod tests {
     #[test]
     fn auto_fills_only_unmapped_rails_after_rule_and_pin_overrides() -> Result<()> {
         let config = r#"{"ie_cards":{"*":{"vsup":"auto"},"fixed":{"vsup":1.2}}}"#;
-        let src = r#"{
+        let src = r#"{"schema_version":3,"structure":{
             "domains":{"top":{"vdd":"vt","vss":"gt"},
                        "top.io":{"vdd":"vi","vss":"gi"},
                        "top.io.pad":{"vdd":"vp","vss":"gp"}},
             "instance":"top.io.pad.u",
-            "rules":{"force":{"domain":"top","vss":"g"},"custom":{"vdd":"vdd"}},
+            "rules":{"force":{"domain":"top","vss":"g"},"custom":{"vdd":"vdd"}},"ports":{
             "a2d":[{"port":"a","node":"a","vss":"0"},
                    {"port":"b","node":"b","instance":"top.io.pad2","rule":"custom"},
                    {"port":"c","node":"c","rule":"force","vdd":"vx"},
                    {"port":"d","node":"d","instance":"other","vdd":"vi"},
                    {"port":"e","node":"e","instance":"other","vdd":"vdd","vss":"0"},
                    {"port":"f","node":"f","instance":"fixed"}]
-        }"#;
+        }}}"#;
         let map = Map::elaborate(src, Path::new("."), Some(config), &Flags::new(), &[])?;
         let rails = map
             .a2d
@@ -910,13 +910,13 @@ mod tests {
 
     #[test]
     fn auto_uses_named_islands_and_qualified_rails_without_loading_decks() -> Result<()> {
-        let src = r#"{
+        let src = r#"{"schema_version":3,"structure":{
             "islands":{"a":"a.sp","b":"b.sp"},
-            "domains":{"a":{"vdd":"a.dd","vss":"0"},"io":{"vdd":"b.dd","vss":"b.ss"}},
+            "domains":{"a":{"vdd":"a.dd","vss":"0"},"io":{"vdd":"b.dd","vss":"b.ss"}},"ports":{
             "d2a":[{"port":"d","node":"n","island":"a"}],
             "a2d":[{"port":"s","nodes":["b.n0","b.n1"]},
                    {"port":"t","node":"n","island":"b","vdd_node":"dd"}]
-        }"#;
+        }}}"#;
         let map = Map::elaborate(src, Path::new("."), Some("{}"), &Flags::new(), &[])?;
         assert_eq!(map.d2a[0].electrical.rails, ["a.dd", "0"]);
         assert_eq!(map.a2d[0].electrical.rails, ["b.dd", "b.ss"]);
@@ -928,11 +928,11 @@ mod tests {
 
     #[test]
     fn auto_rejects_distinct_supplies_sharing_ground_aliases() {
-        let src = r#"{
-            "domains":{"a":{"vdd":"v1","vss":"0"},"b":{"vdd":"v2","vss":"gnd"}},
-            "vss":"0",
+        let src = r#"{"schema_version":3,"structure":{
+            "domains":{"a":{"vdd":"v1","vss":"0"},"b":{"vdd":"v2","vss":"gnd"}},"settings":{
+            "vss":"0"},"ports":{
             "a2d":[{"port":"sense","node":"n"}]
-        }"#;
+        }}}"#;
         let config = r#"{"ie_cards":{"*":{"vsup":"auto"}}}"#;
         let err = Map::elaborate(src, Path::new("."), Some(config), &Flags::new(), &[])
             .err()
@@ -943,12 +943,12 @@ mod tests {
 
     #[test]
     fn auto_compares_local_rail_aliases_and_preserves_spelling() -> Result<()> {
-        let src = r#"{
+        let src = r#"{"schema_version":3,"structure":{
             "islands":{"die":"one.sp","DIE":"two.sp"},
             "domains":{"a":{"vdd":"die.DD","vss":"GND"},"b":{"vdd":"dd","vss":"die.0"},
-                       "c":{"vdd":"DIE.dd","vss":"DIE.ret"}},
+                       "c":{"vdd":"DIE.dd","vss":"DIE.ret"}},"ports":{
             "a2d":[{"port":"sense","node":"die.n","vdd":"Dd"}]
-        }"#;
+        }}}"#;
         let map = Map::elaborate(src, Path::new("."), Some("{}"), &Flags::new(), &[])?;
         assert_eq!(map.a2d[0].electrical.rails, ["Dd", "GND"]);
         Ok(())
@@ -957,19 +957,19 @@ mod tests {
     #[test]
     fn auto_accepts_domain_aliases_but_rejects_incompatible_rails() -> Result<()> {
         let elaborate = |src| Map::elaborate(src, Path::new("."), Some("{}"), &Flags::new(), &[]);
-        let src = r#"{
-            "domains":{"a":{"vdd":"dd","vss":"g"},"b":{"vdd":"dd","vss":"g"}},
+        let src = r#"{"schema_version":3,"structure":{
+            "domains":{"a":{"vdd":"dd","vss":"g"},"b":{"vdd":"dd","vss":"g"}},"ports":{
             "a2d":[{"port":"s","node":"n"}]
-        }"#;
+        }}}"#;
         let map = elaborate(src)?;
         assert_eq!(map.a2d[0].electrical.rails, ["dd", "g"]);
 
         let err = elaborate(
-            r#"{
-            "domains":{"a":{"vdd":"da","vss":"ga"},"b":{"vdd":"db","vss":"gb"}},
-            "vdd":"unmatched",
+            r#"{"schema_version":3,"structure":{
+            "domains":{"a":{"vdd":"da","vss":"ga"},"b":{"vdd":"db","vss":"gb"}},"settings":{
+            "vdd":"unmatched"},"ports":{
             "a2d":[{"port":"sense","node":"n"}]
-        }"#,
+        }}}"#,
         )
         .err()
         .expect("neither return can be inferred")
@@ -998,7 +998,8 @@ mod tests {
             r#""port":"en","node":"p","r_ohm":20"#,
             r#""out":"en","oe":"bus","in":"a","node":"p""#,
         ] {
-            let src = format!(r#"{{"acmi":[{{{pin}}}]}}"#);
+            let src =
+                format!(r#"{{"schema_version":3,"structure":{{"ports":{{"acmi":[{{{pin}}}]}}}}}}"#);
             assert!(
                 Map::elaborate(&src, &dir.0, None, &flags, &[]).is_err(),
                 "{pin}"
@@ -1017,9 +1018,9 @@ mod tests {
         )?;
         let deck = crate::deck::load_cosim_deck(&path, &Flags::new())?;
         let map = Map::parse(
-            r#"{"io":[
+            r#"{"schema_version":3,"structure":{"ports":{"io":[
             {"out":"D","oe":"EN","in":"Q","node":"pad"},
-            {"out":"d","oe":"en","in":"q","node":"PAD"}]}"#,
+            {"out":"d","oe":"en","in":"q","node":"PAD"}]}}}"#,
         )?;
         let mut groups = [islands::Island::new("", &deck, &map, 0)?];
         let pins = islands::pins(&mut groups, &map)?;

@@ -1616,16 +1616,15 @@ pub(crate) fn apply_assignments(
 ) -> Result<bool> {
     let mut changed = false;
     for action in assignments {
-        let tr = Arc::make_mut(&mut circuit.transitions)
-            .get_mut(action.id.0)
-            .ok_or_else(|| error("unknown transition contribution"))?;
-        changed |= tr.drive(
-            time,
-            action.target.sample(x)?,
-            min_step,
-            initial,
-            action.source.as_ref(),
-        )?;
+        changed |= match action {
+            Assignment::Event { model, event } => {
+                circuit.fire_event(*model, *event, time, x, min_step, initial)?
+            }
+            Assignment::Drive { id, target, source } => Arc::make_mut(&mut circuit.transitions)
+                .get_mut(id.0)
+                .ok_or_else(|| error("unknown transition contribution"))?
+                .drive(time, target.sample(x)?, min_step, initial, source.as_ref())?,
+        };
     }
     Ok(changed)
 }
@@ -2031,6 +2030,7 @@ impl Simulator {
         // separate entry points that explicitly restore its accepted state.
         circuit.reject_bjt_delay()?;
         circuit = circuit.start_transient(config.uic)?;
+        guards.extend(circuit.typed_guards().cloned());
         config.check_noise_horizon(0.)?;
         config.check_norton_slope(&circuit)?;
         if config.noise_seed().is_some() && config.noise_fmax.is_none() {
@@ -2148,6 +2148,15 @@ impl Simulator {
                 if !asserted && g.initial_event().is_some() {
                     assignments.extend_from_slice(g.actions());
                 }
+            }
+            if iter == 0 {
+                circuit.schedule_events(&mut assignments, |e| {
+                    matches!(
+                        e,
+                        crate::vams::Trigger::Initial
+                            | crate::vams::Trigger::Timer { start: 0., .. }
+                    )
+                });
             }
             if !apply_assignments(&mut circuit, &assignments, &x, 0., config.min_step, true)?
                 && !switched
@@ -4750,10 +4759,10 @@ impl Simulator {
         let tral = c.finish_tral();
         drop(sampling);
         let lte = crate::profiling::Stage::Lte.enter();
-        // BE estimates error by embedded quadrature, outside the multistep
+        // BE and native TR-BDF2 use embedded quadrature outside the multistep
         // charge controller. Apply trtol once to acceptance and step growth.
         let budget = self.config.errpreset.budget()
-            * if method == Method::BackwardEuler {
+            * if !charge_control && matches!(method, Method::BackwardEuler | Method::TrBdf2) {
                 self.config.trtol.unwrap_or(1.)
             } else {
                 1.
@@ -6492,6 +6501,10 @@ impl Simulator {
             };
             drop(sampling);
             sample.circuit.accept_wave_step(&s, merged_corner)?;
+            if !self.circuit.event_bindings.is_empty() {
+                self.circuit
+                    .schedule_events(&mut assignments, |e| e.next_tick(self.time) == Some(end));
+            }
             let mut post = None;
             let line_jump = self.circuit.line_jump_arrives(end);
             let ramp_end = self
@@ -6874,6 +6887,25 @@ impl Simulator {
     /// Deliver FINAL_STEP at the accepted end of an analysis. Calls to
     /// step and advance may stop at intermediate communication points.
     pub fn finish_transient(&mut self) -> Result<()> {
+        let mut actions = vec![];
+        self.circuit
+            .schedule_events(&mut actions, |e| matches!(e, crate::vams::Trigger::Final));
+        if !actions.is_empty() {
+            let mut circuit = self.circuit.clone();
+            apply_assignments(
+                &mut circuit,
+                &actions,
+                &self.x,
+                self.time,
+                self.config.min_step,
+                false,
+            )?;
+            let previous = std::mem::replace(&mut self.circuit, circuit);
+            if let Err(e) = self.jump() {
+                self.circuit = previous;
+                return Err(e);
+            }
+        }
         if !self.circuit.native_final_step() {
             return Ok(());
         }
@@ -8669,7 +8701,7 @@ mod tests {
             let mut b = CircuitBuilder::new();
             let out = b.node("out");
             let id = b.transition_voltage(out, GROUND, -0., delay, 8., 4.)?;
-            let action = |value| Assignment {
+            let action = |value| Assignment::Drive {
                 id,
                 target: Target::Constant(value),
                 source: None,
@@ -8701,7 +8733,7 @@ mod tests {
             let mut b = CircuitBuilder::new();
             let out = b.node("out");
             let id = b.transition_voltage(out, GROUND, -0., delay, 8., 4.)?;
-            let action = |value| Assignment {
+            let action = |value| Assignment::Drive {
                 id,
                 target: Target::Constant(value),
                 source: None,

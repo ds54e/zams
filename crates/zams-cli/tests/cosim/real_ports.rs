@@ -30,11 +30,11 @@ endmodule"#
         for (mapping, json) in [
             (
                 "explicit",
-                r#"{"a2d_real":[{"port":"sense","node":"n"}],"d2a_real":[{"port":"drive","node":"a","r_ohm":10}]}"#,
+                r#"{"schema_version":3,"structure":{"ports":{"a2d_real":[{"port":"sense","node":"n"}],"d2a_real":[{"port":"drive","node":"a","r_ohm":10}]}}}"#,
             ),
             (
                 "acmi",
-                r#"{"acmi":[{"port":"sense","node":"n"},{"port":"drive","node":"a","r_ohm":10}]}"#,
+                r#"{"schema_version":3,"structure":{"ports":{"acmi":[{"port":"sense","node":"n"},{"port":"drive","node":"a","r_ohm":10}]}}}"#,
             ),
         ] {
             b.put("map.json", json);

@@ -73,7 +73,7 @@ fn i2c_arbitration_and_stretching_match_conductance_replay() {
 fn pad(b: &Bench, policies: &str, body: &str) {
     b.put(
         "map.json",
-        &format!(r#"{{"io":[{{"out":"o","oe":"e","in":"i","node":"p"{policies}}}]}}"#),
+        &format!(r#"{{"schema_version":3,"structure":{{"ports":{{"io":[{{"out":"o","oe":"e","in":"i","node":"p"{policies}}}]}}}}}}"#),
     );
     b.put(
         "dut.sv",
@@ -170,9 +170,9 @@ fn sampled_feedback_uses_the_period_and_each_shared_node_receiver() {
     );
     b.put(
         "map.json",
-        r#"{"sample_ps":3,"io":[
+        r#"{"schema_version":3,"structure":{"sample_ps":3,"ports":{"io":[
         {"out":"off","oe":"off_oe","in":"quiet","node":"p","vdd":"high"},
-        {"out":"o","oe":"e","in":"i","node":"p"}]}"#,
+        {"out":"o","oe":"e","in":"i","node":"p"}]}}}"#,
     );
     b.put(
         "pad.sp",
@@ -191,10 +191,10 @@ fn raw_inout_maps_fail_before_launch() {
     let b = Bench::new();
     pad(&b, "", "");
     for raw in [
-        r#"{"a2d":[{"port":"p","node":"p"}],"d2a":[{"port":"p","node":"p"}]}"#,
-        r#"{"inout":[{"port":"p","node":"p"}]}"#,
-        r#"{"io":[{"port":"p","node":"p"}]}"#,
-        r#"{"io":[{"out":"p","oe":"e","in":"p","node":"p"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"p","node":"p"}],"d2a":[{"port":"p","node":"p"}]}}}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"inout":[{"port":"p","node":"p"}]}}}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io":[{"port":"p","node":"p"}]}}}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io":[{"out":"p","oe":"e","in":"p","node":"p"}]}}}"#,
     ] {
         b.put("map.json", raw);
         let out = b.cosim(
@@ -224,7 +224,7 @@ fn physical_inout_in_one_legacy_direction_fails_before_launch() {
         for direction in ["d2a", "a2d"] {
             b.put(
                 "map.json",
-                &format!(r#"{{"{direction}":[{{"port":"p","node":"p"}}]}}"#),
+                &format!(r#"{{"schema_version":3,"structure":{{"ports":{{"{direction}":[{{"port":"p","node":"p"}}]}}}}}}"#),
             );
             let out = if declaration.starts_with('`') {
                 b.cosim("pad.sp", &["--sv-backend", "icarus"])
@@ -247,7 +247,10 @@ fn physical_inout_in_one_legacy_direction_fails_before_launch() {
 fn directive_validation_uses_the_selected_backend() {
     let b = Bench::new();
     pad(&b, "", "");
-    b.put("map.json", r#"{"a2d":[{"port":"p","node":"p"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"p","node":"p"}]}}}"#,
+    );
     b.put("dut.sv", "`ifdef AMS_XEZIM\nmodule sar(inout p); endmodule\n`else\nmodule sar(input p); endmodule\n`endif");
     // This peer implements only the Xezim preprocessing invocation.
     b.put(
@@ -278,7 +281,10 @@ echo 'module sar(inout p); endmodule'
 fn physical_inout_scan_respects_the_top_and_declaration_scope() {
     let b = Bench::new();
     pad(&b, "", "");
-    b.put("map.json", r#"{"d2a":[{"port":"p","node":"p"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"p","node":"p"}]}}}"#,
+    );
     b.put(
         "dut.sv",
         r#"module other(inout p); endmodule
@@ -304,9 +310,9 @@ fn unknown_enable_policy_and_push_pull_contention_on_legacy_probe() {
         assign a=1; assign b=0;
         initial begin ea=1; eb=1; #1 ea=1'bx; eb=1'bz; #1 ea=0; #1 eb=0; end endmodule",
     );
-    let map = r#"{"io":[{"out":"a","oe":"ea","in":"ia","node":"p","x_enable":"release"},
+    let map = r#"{"schema_version":3,"structure":{"ports":{"io":[{"out":"a","oe":"ea","in":"ia","node":"p","x_enable":"release"},
                         {"out":"b","oe":"eb","in":"ib","node":"p","x_enable":"drive"}],
-                  "a2d":[{"port":"probe","node":"p"}]}"#;
+                  "a2d":[{"port":"probe","node":"p"}]}}}"#;
     b.put("map.json", map);
     success(b.cosim("pad.sp", &["--wave-grid", "uniform"]));
     let mut w = b.wave("cosim.xwf2");
@@ -353,7 +359,7 @@ fn sub_ps_sampled_watchdog_breaks_the_chain_after_a_gap_over_one_ps() {
     pad(&b, "", "assign e=1; assign o=~i;");
     b.put(
         "map.json",
-        r#"{"sample_ps":2,"io":[{"out":"o","oe":"e","in":"i","node":"p"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":2,"ports":{"io":[{"out":"o","oe":"e","in":"i","node":"p"}]}}}"#,
     );
     b.put(
         "pad.sp",
@@ -403,7 +409,7 @@ fn mapped_directions_are_checked_before_launch() {
     for (mapping, actual, expected) in [("d2a", "input", "output"), ("a2d", "output", "input")] {
         b.put(
             "map.json",
-            &format!(r#"{{"{mapping}":[{{"port":"enable","node":"p"}}]}}"#),
+            &format!(r#"{{"schema_version":3,"structure":{{"ports":{{"{mapping}":[{{"port":"enable","node":"p"}}]}}}}}}"#),
         );
         for module in [
             format!("module sar({actual} enable); endmodule"),
@@ -418,7 +424,10 @@ fn mapped_directions_are_checked_before_launch() {
     }
     // An alias need not be a hierarchical name usable by the harness's
     // $bits check. Verify that a valid alias reaches peer launch.
-    b.put("map.json", r#"{"d2a":[{"port":"enable","node":"p"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"enable","node":"p"}]}}}"#,
+    );
     b.put(
         "dut.sv",
         "module sar(.enable({a,b})); output a,b; task t(input a); endtask endmodule",
@@ -433,7 +442,7 @@ fn mapped_directions_are_checked_before_launch() {
     );
     b.put(
         "map.json",
-        r#"{"d2a_real":[{"node":"p","port":"v","r_port":"r"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a_real":[{"node":"p","port":"v","r_port":"r"}]}}}"#,
     );
     reject(
         "module sar(output [63:0] v, input [63:0] r); endmodule",
@@ -442,7 +451,10 @@ fn mapped_directions_are_checked_before_launch() {
         "input",
         "output",
     );
-    b.put("map.json", r#"{"a2d_real":[{"node":"p","port":"sense"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"a2d_real":[{"node":"p","port":"sense"}]}}}"#,
+    );
     reject(
         "module sar(output [63:0] sense); endmodule",
         "sense",
@@ -461,7 +473,7 @@ fn valid_ansi_and_non_ansi_drivers_raise_a_grounded_pad() {
         let b = Bench::new();
         b.put("pad.sp", "pad\nVdd vdd 0 1\nRpad p 0 1k\n.tran 1p 5p\n.end");
         b.put("dut.sv", module);
-        b.put("map.json", r#"{"d2a":[{"port":"enable","node":"p"}],"a2d":[{"port":"sense","node":"p"}]}"#);
+        b.put("map.json", r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"enable","node":"p"}],"a2d":[{"port":"sense","node":"p"}]}}}"#);
         success(b.cosim("pad.sp", &[]));
         let mut wave = b.wave("cosim.xwf2");
         assert!(column(&mut wave, "v(p)").iter().all(|&v| v > 0.9));
@@ -493,15 +505,15 @@ Rload dd 0 1k
     );
     b.put(
         "map.json",
-        r#"{
+        r#"{"schema_version":3,"structure":{
         "islands":{"link":"link.sp","core":"core.sp"},
         "domains":{"pad":{"vdd":"link.dd","vss":"link.ss"}},
-        "rules":{"bus":{"domain":"pad","rlo":50,"rhi":50,"low_ratio":0.3,"high_ratio":0.7}},
+        "rules":{"bus":{"domain":"pad","rlo":50,"rhi":50,"low_ratio":0.3,"high_ratio":0.7}},"ports":{
         "io":[{"out":"dq_o","oe":"dq_oe","in":"dq_i","node":"link.dq","rule":"bus"}],
         "a2d":[{"port":"strobe","node":"core.clk","low_ratio":0.25,"high_ratio":0.5}],
-        "timing_checks":[{"name":"dq","data":"dq_i","clock":"strobe","report_only":true,"setup_ps":10,"hold_ps":5}],
         "d2a":[{"port":"echo","island":"core","node":"dd"}]
-    }"#,
+    }},"checks":{
+        "setup_hold":[{"name":"dq","data":"dq_i","clock":"strobe","report_only":true,"setup_ps":10,"hold_ps":5}]}}"#,
     );
     b.put(
         "dut.sv",
@@ -556,7 +568,10 @@ endmodule"#,
         let rise = (8f64 / 9. / 0.3).ln();
         let margins = [
             ("physical_setup", 49.5 - 16. * rise - 10.),
-            ("physical_hold", 50.5 + (16. / 9.) * rise - 5.),
+            (
+                "physical_hold",
+                50.5 + (16. / 9.) * (8f64 / 9. / 0.7).ln() - 5.,
+            ),
             ("wire_setup", 50. - 18. - 10.),
             ("wire_hold", 50. + 2. - 5.),
         ]
@@ -747,11 +762,11 @@ Rr ret 0 1k
         b.put(
             "map.json",
             &format!(
-                r#"{{
+                r#"{{"schema_version":3,"structure":{{
             "islands":{{"a":"a.sp","b":"b.sp"}},
             {extra}
-            "io":[{{"node":"{node}","out":"dq_o","oe":"dq_oe","in":"dq_i"}}]
-        }}"#
+            "ports":{{"io":[{{"node":"{node}","out":"dq_o","oe":"dq_oe","in":"dq_i"}}]}}
+        }}}}"#
             ),
         );
     };
@@ -764,7 +779,7 @@ Rr ret 0 1k
         ("a.RET", rule, "supply rail"),
         (
             "a.pad",
-            r#""domain":"bias","domains":{"bias":{"vdd":"a.aux","vss":"0"}},
+            r#""settings":{"domain":"bias"},"domains":{"bias":{"vdd":"a.aux","vss":"0"}},
                 "rules":{"invalid":{"vss":"b.ret"}},"#,
             "cross-island",
         ),
@@ -873,7 +888,7 @@ Rpull pin[2] vdd_in {rp}
     );
     b.put(
         "map.json",
-        "\u{feff}{\"io\":[{\"oe\":\"dq_oe\",\"in\":\"dq_i\",\"node\":\"dq\",\"out\":\"dq_o\"}]}",
+        "\u{feff}{\"schema_version\":3,\"structure\":{\"ports\":{\"io\":[{\"oe\":\"dq_oe\",\"in\":\"dq_i\",\"node\":\"dq\",\"out\":\"dq_o\"}]}}}",
     );
     let mut reference = None;
     for (style, header) in [
@@ -920,7 +935,7 @@ fn incomplete_or_ambiguous_split_declarations_fail_before_peer_launch() {
     b.put("pad.sp", "pad\nVdd vdd 0 1\nRpull vdd dq 1k\n.tran 1p 5p");
     b.put(
         "map.json",
-        r#"{"io":[{"out":"dq_o","oe":"dq_oe","in":"dq_i","node":"dq"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io":[{"out":"dq_o","oe":"dq_oe","in":"dq_i","node":"dq"}]}}}"#,
     );
     for (ports, expected) in [
         (

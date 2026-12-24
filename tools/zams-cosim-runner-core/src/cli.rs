@@ -5,6 +5,7 @@ pub(super) struct Bridge {
     pub(super) inputs: Vec<String>,
     pub(super) outputs: Vec<String>,
     pub(super) split: bool,
+    pub(super) multi_island: bool,
     pub(super) no_inputs: bool,
     pub(super) no_outputs: bool,
 }
@@ -35,6 +36,9 @@ pub(super) const HELP: &str =
   --quantum-fs N    Tick size (default 1000)
   --a2d SPEC        Bind input in Sense order (repeatable)
   --d2a SPEC        Bind output in Drive order (repeatable)
+  --multi-island    Request V4 multi-island delivery (bit 4)
+  --observe PATH    Observe a relative RTL path (repeatable)
+  --snapshot        Enable sealed state transfers
   --split           Capture logic before and after input delivery";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +72,8 @@ impl Engine {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Design {
     pub lang: Language,
+    pub observe: Vec<String>,
+    pub snapshot: bool,
     pub engine: Engine,
     pub top: String,
     pub sources: Vec<PathBuf>,
@@ -108,6 +114,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<(Design, &str, Bridge)> {
     let mut include_dirs = Vec::new();
     let mut defines = Vec::new();
     let mut lang = None;
+    let mut observe = Vec::new();
+    let mut snapshot = false;
     let mut engine = Engine::Auto;
     let mut top = None;
     let mut mode = None;
@@ -128,7 +136,14 @@ pub(super) fn parse(args: &[OsString]) -> Result<(Design, &str, Bridge)> {
         };
         if !matches!(
             flag,
-            "--a2d" | "--d2a" | "--sv-source" | "-I" | "--include-dir" | "-D" | "--define"
+            "--observe"
+                | "--a2d"
+                | "--d2a"
+                | "--sv-source"
+                | "-I"
+                | "--include-dir"
+                | "-D"
+                | "--define"
         ) && !seen.insert(flag)
         {
             return Err(format!("duplicate option {flag}").into());
@@ -147,6 +162,12 @@ pub(super) fn parse(args: &[OsString]) -> Result<(Design, &str, Bridge)> {
                 filelist::validate_define(value)?;
                 defines.push(value.to_owned());
             }
+            "--observe" => {
+                let path = next()?;
+                path.split('.').try_for_each(identifier)?;
+                observe.push(path.to_owned());
+            }
+            "--snapshot" => snapshot = true,
             "--top" => top = Some(next()?.to_owned()),
             "--sv-source" => sv_sources.push(PathBuf::from(next()?)),
             "--engine" => {
@@ -175,6 +196,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<(Design, &str, Bridge)> {
             "--no-a2d" => bridge.no_inputs = true,
             "--no-d2a" => bridge.no_outputs = true,
             "--split" => bridge.split = true,
+            "--multi-island" => bridge.multi_island = true,
             _ => return Err(format!("unknown option {flag}").into()),
         }
     }
@@ -214,6 +236,8 @@ pub(super) fn parse(args: &[OsString]) -> Result<(Design, &str, Bridge)> {
         return Err("SV preprocessing options require SV sources".into());
     }
     let design = Design {
+        observe,
+        snapshot,
         lang,
         engine,
         top,
@@ -318,5 +342,13 @@ pub fn run_stdio<B: crate::TypedBackend>(load: impl Fn(&Design) -> Result<B>) ->
     } else {
         Some(outputs.as_slice())
     };
-    crate::typed::run(backend, quantum, input_specs, output_specs, split)
+    crate::typed::run(
+        backend,
+        quantum,
+        input_specs,
+        output_specs,
+        split,
+        bridge.multi_island,
+        (&design.observe, design.snapshot, || load(&design)),
+    )
 }

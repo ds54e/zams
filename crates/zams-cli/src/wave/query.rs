@@ -11,6 +11,7 @@ use zams_cli::fst::{Kind, Writer};
 use zams_cli::xwf2::Reader;
 
 mod diff;
+mod events;
 mod exchange;
 mod post;
 mod summary;
@@ -22,6 +23,10 @@ Indexed recordings may use .zwf or .xwf2.
                                                    Compact JSON statistics for one run (default 8 signals)
   zoom   --wave-in FILE --probe LABEL --start SEC --end SEC [--run N]
                                                    Inspect a time interval
+  query  --events FILE.events [--observe FILE.observe] [--signal GLOB]...
+         [--dir a2d|d2a|a2d_real|d2a_real|observe] [--edge rising|falling|any]
+         [--start SEC] [--end SEC] [--json] [-o OUT.csv]
+                                                   Preview 20 rows in JSON or stream all as CSV
   query  FILE --probe A,B [--format csv|json] [--out FILE]
                                                    Read named signals, requiring samples
   diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N] [--format csv|json] [--cross LEVEL]
@@ -190,6 +195,9 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
     let command = args
         .next()
         .ok_or("missing wave command (see wave --help)")?;
+    if command == "query" && args.as_slice().iter().any(|a| a == "--events") {
+        return events::query(args);
+    }
     if command == "import" {
         return exchange::import(args);
     }

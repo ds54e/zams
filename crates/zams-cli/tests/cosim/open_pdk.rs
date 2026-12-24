@@ -185,7 +185,7 @@ impl Design {
         b.put(
             "map.json",
             &format!(
-                r#"{{"sample_ps":10,"probes":{probes:?},"acmi":[{}]}}"#,
+                r#"{{"schema_version":3,"structure":{{"sample_ps":10,"ports":{{"acmi":[{}]}}}},"observe":{{"probes":{probes:?}}}}}"#,
                 pins.join(",")
             ),
         );

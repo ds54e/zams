@@ -20,18 +20,18 @@ fn needs_portable(flags: &Flags) -> Result<bool> {
     };
     let text = fs::read_to_string(path)?;
     let (mut udn, mut acmi, mut portable) = (false, false, false);
-    Json::new(&text, "connect map").object(|key, j| {
-        match key {
-            "schema_version" => {
-                j.schema_version(&[1, 2])?;
-            }
+    for (key, value) in super::map::schema::parse(&text)
+        .map_err(|e| crate::outcome::input(format!("{path}: {e}")))?
+        .fields
+    {
+        let j = &mut Json::new(value, "connect map");
+        match key.as_str() {
             "portable_udn" => portable = j.boolean()?,
-            "io_udn" => udn = !j.array(|j| j.skip_value(8))?.is_empty(),
-            "acmi" => acmi = !j.array(|j| j.skip_value(8))?.is_empty(),
-            _ => j.skip_value(8)?,
+            "io_udn" => udn = !j.array(|j| j.skip_value(16))?.is_empty(),
+            "acmi" => acmi = !j.array(|j| j.skip_value(16))?.is_empty(),
+            _ => (),
         }
-        Ok(())
-    })?;
+    }
     if portable {
         return Ok(false);
     }

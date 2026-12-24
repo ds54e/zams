@@ -63,7 +63,8 @@ def check(zams, bundle, xezim):
     dut.write_text(dut.read_text().replace("@INPUT@", " ".join(points)).replace("@MEASURES@", "")
                    .replace("24200p", f"{1400*N}p"))
     pin_map = json.loads((FIXTURES / "sar_yield.json").read_text())
-    pin_map["adc_spectrum"] = dict(strobe="ready", code="trial", samples=N, bin=BIN)
+    pin_map["structure"]["captures"] = dict(adc=dict(strobe="ready", code="trial"))
+    pin_map["report"] = dict(adc_spectrum=dict(samples=N, bin=BIN))
     Path("map.json").write_text(json.dumps(pin_map))
     args = ["--osdi", bundle / "osdi/psp103.osdi",
             "--sv", FIXTURES / "sar_spectrum.sv", "--top", "sar_spectrum", "--connect", "map.json"]

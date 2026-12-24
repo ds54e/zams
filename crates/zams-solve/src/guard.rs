@@ -374,12 +374,21 @@ impl SsE2l {
         }
         layout.word(self.actions().len() as u64);
         for action in self.actions() {
-            layout.word(action.id.0 as u64);
-            match action.target {
-                crate::vams::Target::Constant(v) => params.word(v.to_bits()),
-                crate::vams::Target::Voltage(p, n) => {
-                    layout.bytes(b"sample V(p,n)");
-                    layout.nodes(&[p, n]);
+            use crate::vams::{Assignment, Target};
+            match *action {
+                Assignment::Event { model, event } => {
+                    layout.bytes(b"event");
+                    layout.words(&[model as u64, event as u64]);
+                }
+                Assignment::Drive { id, target, .. } => {
+                    layout.word(id.0 as u64);
+                    match target {
+                        Target::Constant(v) => params.word(v.to_bits()),
+                        Target::Voltage(p, n) => {
+                            layout.bytes(b"sample V(p,n)");
+                            layout.nodes(&[p, n]);
+                        }
+                    }
                 }
             }
         }
@@ -484,12 +493,16 @@ impl SsE2l {
         target: crate::vams::Target,
         source: Option<crate::SourceLine>,
     ) -> Result<()> {
+        self.add_action(crate::vams::Assignment::Drive { id, target, source })
+    }
+
+    pub(crate) fn add_action(&mut self, action: crate::vams::Assignment) -> Result<()> {
         if self.vams.is_none() {
             return Err(error("invalid VAMS event assignment"));
         }
         self.actions
             .get_or_insert_with(SnapshotData::default)
-            .push(crate::vams::Assignment { id, target, source });
+            .push(action);
         self.invasive = true;
         Ok(())
     }

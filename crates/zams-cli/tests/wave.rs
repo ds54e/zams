@@ -37,7 +37,14 @@ impl<const FLAT: bool> WaveFixture<FLAT> {
     }
     fn success(&self, args: &[&str]) -> Vec<u8> {
         let o = self.run(args);
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let status = if args[0] == "soa"
+            && String::from_utf8_lossy(&o.stdout).contains("\"violated\":true")
+        {
+            1
+        } else {
+            0
+        };
+        assert_eq!(o.status.code(), Some(status), "{args:?} {o:?}");
         o.stdout
     }
 }

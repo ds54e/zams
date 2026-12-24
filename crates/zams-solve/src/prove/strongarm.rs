@@ -123,7 +123,7 @@ impl StrongArmSar {
             crate::integrate::apply_assignments(
                 &mut sim.circuit,
                 &[(self.inputs[0], pos), (self.inputs[1], neg)].map(|(id, target)| {
-                    crate::vams::Assignment {
+                    crate::vams::Assignment::Drive {
                         id,
                         target: crate::vams::Target::Constant(target),
                         source: None,

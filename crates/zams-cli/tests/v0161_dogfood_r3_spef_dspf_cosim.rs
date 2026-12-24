@@ -388,7 +388,7 @@ fn connectmodule_drives_its_declared_high_and_low_rails() {
     let c = Case::new("CM test\nVdd vdd 0 1.8\nR1 out 0 1k\n.tran 1p 20p\n.end\n");
     c.write(
         "pins.json",
-        r#"{"schema_version":2,"auto_connect":false,"connectmodules":["cm.vams"],"d2a":[{"port":"out","node":"out","connectmodule":"L2E_c"}],"probes":["out"]}"#,
+        r#"{"schema_version":3,"structure":{"auto_connect":false,"connectmodules":["cm.vams"],"ports":{"d2a":[{"port":"out","node":"out","connectmodule":"L2E_c"}]}},"observe":{"probes":["out"]}}"#,
     );
     for (bit, low, expected) in [(1, 0., 1.), (1, -0.3, 1.), (0, -0.3, -0.25)] {
         c.write(
@@ -462,7 +462,7 @@ fn initial_norton_check_accepts_roundoff_but_rejects_a_different_bias() {
     for dc in [0.3, 0.301] {
         c.write(
             "pins.json",
-            &format!(r#"{{"sample_ps":5,"d2a_real":[{{"port":"v_o","r_ohm":1000.0,"node":"pad","dc_v":{dc}}}],"probes":["pad"]}}"#),
+            &format!(r#"{{"schema_version":3,"structure":{{"sample_ps":5,"ports":{{"d2a_real":[{{"port":"v_o","r_ohm":1000.0,"node":"pad","dc_v":{dc}}}]}}}},"observe":{{"probes":["pad"]}}}}"#),
         );
         if dc == 0.3 {
             close(probe(&c.success(&args), "v(pad)"), 0.15);
@@ -509,7 +509,7 @@ endmodule\n";
     let run = |backend: &str, bin: &str, entry: &str| {
         c.write(
             "pins.json",
-            &format!(r#"{{"sample_ps":5,"io_udn":[{{{entry},"node":"pad"}}],"probes":["pad"]}}"#),
+            &format!(r#"{{"schema_version":3,"structure":{{"sample_ps":5,"ports":{{"io_udn":[{{{entry},"node":"pad"}}]}}}},"observe":{{"probes":["pad"]}}}}"#),
         );
         let (flag, src) = if backend == "veryl" {
             ("--veryl", "dut.veryl")
@@ -598,7 +598,7 @@ endmodule\n",
     );
     c.write(
         "pins.json",
-        r#"{"sample_ps":5,"acmi":[{"port":"u_rc.vin","node":"in"},{"port":"u_rc.vout","node":"out"}],"probes":["in","out"]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":5,"ports":{"acmi":[{"port":"u_rc.vin","node":"in"},{"port":"u_rc.vout","node":"out"}]}},"observe":{"probes":["in","out"]}}"#,
     );
     let run = |backend: &str, bin: &str| {
         let out = c.success(&[
@@ -830,7 +830,7 @@ fn connectmodule_high_and_low_defaults_are_independent() {
         ("", "", 1, 1.5),
         ("", "", 0, -0.25),
     ] {
-        c.write("pins.json", &format!(r#"{{"schema_version":2,"auto_connect":false,"connectmodules":["cm.vams"],"d2a":[{{"port":"out","node":"out","connectmodule":"L2E_c"{pin}}}],"probes":["out"]}}"#));
+        c.write("pins.json", &format!(r#"{{"schema_version":3,"structure":{{"auto_connect":false,"connectmodules":["cm.vams"],"ports":{{"d2a":[{{"port":"out","node":"out","connectmodule":"L2E_c"{pin}}}]}}}},"observe":{{"probes":["out"]}}}}"#));
         let level = if high.is_empty() { "1.0" } else { "vsup" };
         c.write(
             "cm.vams",

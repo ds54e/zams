@@ -1,56 +1,65 @@
 {
-  "sample_ps": 50,
-  "rhi": 10,
-  "rlo": 10,
-  "tr_ps": 10,
-  "low_ratio": 0.28,
-  "high_ratio": 0.32,
-  "a2d": [
-    {
-      "port": "comp_out",
-      "node": "cmp"
-    }
-  ],
-  "d2a": [
-    {
-      "port": "dac_code",
-      "nodes": [
-        "b0",
-        "b1",
-        "b2",
-        "b3",
-        "b4",
-        "b5",
-        "b6",
-        "b7"
+  "schema_version": 3,
+  "structure": {
+    "sample_ps": 50,
+    "settings": {
+      "rhi": 10,
+      "rlo": 10,
+      "tr_ps": 10,
+      "low_ratio": 0.28,
+      "high_ratio": 0.32
+    },
+    "ports": {
+      "a2d": [
+        {
+          "port": "comp_out",
+          "node": "cmp"
+        }
+      ],
+      "d2a": [
+        {
+          "port": "dac_code",
+          "nodes": [
+            "b0",
+            "b1",
+            "b2",
+            "b3",
+            "b4",
+            "b5",
+            "b6",
+            "b7"
+          ]
+        },
+        {
+          "port": "sample",
+          "node": "sample"
+        }
+      ],
+      "d2a_real": [
+        {
+          "port": "model_out",
+          "node": "rn",
+          "r_ohm": 1
+        }
+      ],
+      "a2d_real": [
+        {
+          "port": "held",
+          "node": "hold",
+          "delta_abs": 5e-05
+        },
+        {
+          "port": "trial",
+          "node": "dac",
+          "delta_abs": 5e-05
+        }
       ]
-    },
-    {
-      "port": "sample",
-      "node": "sample"
     }
-  ],
-  "probes": [
-    "hold",
-    "dac"
-  ],
-  "d2a_real": [
-    {
-      "port": "model_out",
-      "node": "rn",
-      "r_ohm": 1
-    }
-  ],
-  "a2d_real": [
-    {
-      "port": "held",
-      "node": "hold",
-      "delta_abs": 5e-05
-    },
-    {
-      "port": "trial",
-      "node": "dac",
-      "delta_abs": 5e-05
-    }
-  ]
+  },
+  "observe": {
+    "probes": [
+      "hold",
+      "dac"
+    ]
+  }
 }

@@ -31,13 +31,14 @@ def prepare(bundle):
         "Gtune", "Vdd vdd 0 1.2\nRctrl ctrl 0 1g\nGtune"))
     Path("pll.sv").write_text((fixtures / "pll_jitter.sv").read_text())
     pins = json.loads((fixtures / "pll.json").read_text())
-    for pin in pins["d2a"]:
+    for pin in pins["structure"]["ports"]["d2a"]:
         pin["island"] = "pump"
-    pins["a2d"][0]["island"] = "ring"
-    pins.update(islands={"pump": "pump.sp", "ring": "vco.sp"},
+    pins["structure"]["ports"]["a2d"][0]["island"] = "ring"
+    pins["structure"]["islands"] = {"pump": "pump.sp", "ring": "vco.sp"}
+    pins["structure"]["ports"].update(
                 a2d_real=[dict(port="control", node="pump.ctrl", delta_abs=0.002)],
-                d2a_real=[dict(port="tune", node="ring.ctrl", r_ohm=1)],
-                jitter=dict(node="ring.y", threshold_v=0.54, period_ps=420, start_ps=2000))
+                d2a_real=[dict(port="tune", node="ring.ctrl", r_ohm=1)])
+    pins["report"] = dict(jitter=dict(node="ring.y", threshold_v=0.54, period_ps=420, start_ps=2000))
     Path("map.json").write_text(json.dumps(pins))
 
 

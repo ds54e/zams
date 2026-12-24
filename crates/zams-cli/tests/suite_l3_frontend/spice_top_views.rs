@@ -34,7 +34,10 @@ module dut(output reg drive);
 initial begin drive=0; #5 drive=1; end
 endmodule",
         );
-        project.write("map.json", r#"{"d2a":[{"port":"drive","node":"pad"}]}"#);
+        project.write(
+            "map.json",
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"drive","node":"pad"}]}}}"#,
+        );
         project
     }
 

@@ -283,7 +283,15 @@ fn psp103_level_shifter_and_ldo_droop() {
     for ext in ["events", "xwf2"] {
         assert!(b.bytes(&format!("cosim.{ext}")) == b.bytes(&format!("20.{ext}")));
     }
-    success(b.run(&["wave", "slice", "cosim.xwf2", "--out", "samples.csv"]));
+    success(b.run(&[
+        "wave",
+        "export",
+        "cosim.xwf2",
+        "--format",
+        "csv",
+        "--out",
+        "samples.csv",
+    ]));
     let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args(["-B", "-E", "-s"])
         .arg(fixture.fixtures.join("domains_replay.py"))
@@ -306,7 +314,15 @@ fn psp103_rnm_pll_ngspice47() {
     for ext in ["events", "xwf2"] {
         assert!(b.bytes(&format!("1.{ext}")) == b.bytes(&format!("20.{ext}")));
     }
-    success(b.run(&["wave", "slice", "1.xwf2", "--out", "samples.csv"]));
+    success(b.run(&[
+        "wave",
+        "export",
+        "1.xwf2",
+        "--format",
+        "csv",
+        "--out",
+        "samples.csv",
+    ]));
     let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .args(["-B", "-E", "-s"])
         .arg(fixture.fixtures.join("pll_rnm_replay.py"))

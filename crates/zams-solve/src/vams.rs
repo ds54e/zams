@@ -35,10 +35,16 @@ impl Target {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Assignment {
-    pub id: TransitionId,
-    pub target: Target,
-    pub source: Option<SourceLine>,
+pub(crate) enum Assignment {
+    Drive {
+        id: TransitionId,
+        target: Target,
+        source: Option<SourceLine>,
+    },
+    Event {
+        model: usize,
+        event: usize,
+    },
 }
 
 // Multiple event rounds at one input time can replace the same delayed edge.
@@ -355,6 +361,152 @@ pub(crate) fn cuts(p: crate::Quadratic, tol: f64, mut push: impl FnMut(f64)) {
     }
 }
 
+/// Immutable VM adapter. Persistent values live in the circuit's copy-on-write
+/// transition bank, alongside the transport ramps they control.
+pub trait EventEvaluator: std::fmt::Debug + Send + Sync {
+    fn fire(&self, event: usize, time: f64, x: &[f64], slots: &mut [f64]) -> Result<Vec<f64>>;
+}
+
+#[derive(Clone, Debug)]
+pub enum Trigger {
+    Frozen,
+    Initial,
+    Final,
+    Timer { start: f64, period: Option<f64> },
+    Guard(crate::SsE2l),
+}
+
+impl Trigger {
+    // Reconstruct from the epoch, never from the previous rounded tick.
+    pub(crate) fn next_tick(&self, t: f64) -> Option<f64> {
+        let Self::Timer { start, period } = *self else {
+            return None;
+        };
+        if t < start {
+            return Some(start);
+        }
+        let period = period?;
+        let k = ((t - start) / period).floor();
+        [k, k + 1., k + 2.]
+            .into_iter()
+            .map(|n| start + n * period)
+            .find(|u| u.is_finite() && *u > t)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EventBinding {
+    triggers: Vec<Trigger>,
+    slots: Vec<TransitionId>,
+    ramps: Vec<TransitionId>,
+    evaluator: std::sync::Arc<dyn EventEvaluator>,
+}
+
+impl crate::CircuitBuilder {
+    pub fn bind_events(
+        &mut self,
+        mut triggers: Vec<Trigger>,
+        slots: Vec<TransitionId>,
+        ramps: Vec<TransitionId>,
+        evaluator: std::sync::Arc<dyn EventEvaluator>,
+    ) -> Result<()> {
+        if slots
+            .iter()
+            .chain(&ramps)
+            .any(|id| id.0 >= self.transitions.len())
+        {
+            return Err(error("unknown event slot or transition"));
+        }
+        let model = self.event_bindings.len();
+        for (event, trigger) in triggers.iter_mut().enumerate() {
+            if let Trigger::Guard(g) = trigger {
+                g.add_action(Assignment::Event { model, event })?;
+            }
+        }
+        self.event_bindings.push(EventBinding {
+            triggers,
+            slots,
+            ramps,
+            evaluator,
+        });
+        Ok(())
+    }
+}
+
+impl crate::Circuit {
+    pub(crate) fn typed_guards(&self) -> impl Iterator<Item = &crate::SsE2l> {
+        self.event_bindings
+            .iter()
+            .flat_map(|b| b.triggers.iter())
+            .filter_map(|t| {
+                if let Trigger::Guard(g) = t {
+                    Some(g)
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub(crate) fn next_timer(&self, t: f64) -> Option<f64> {
+        self.event_bindings
+            .iter()
+            .flat_map(|b| b.triggers.iter())
+            .filter_map(|e| e.next_tick(t))
+            .min_by(f64::total_cmp)
+    }
+
+    pub(crate) fn schedule_events(
+        &self,
+        actions: &mut Vec<Assignment>,
+        due: impl Fn(&Trigger) -> bool,
+    ) {
+        for (model, b) in self.event_bindings.iter().enumerate() {
+            for (event, trigger) in b.triggers.iter().enumerate() {
+                if due(trigger) {
+                    actions.push(Assignment::Event { model, event });
+                }
+            }
+        }
+        // Preserve source order for coincident timers, above and cross.
+        actions.sort_by_key(|a| match *a {
+            Assignment::Event { model, event } => (model, event),
+            _ => (usize::MAX, 0),
+        });
+    }
+
+    pub(crate) fn fire_event(
+        &mut self,
+        model: usize,
+        event: usize,
+        time: f64,
+        x: &[f64],
+        min_step: f64,
+        initial: bool,
+    ) -> Result<bool> {
+        let b = &self.event_bindings[model];
+        let mut slots: Vec<_> = b
+            .slots
+            .iter()
+            .map(|id| self.transitions[id.0].target)
+            .collect();
+        let levels = b.evaluator.fire(event, time, x, &mut slots)?;
+        if levels.len() != b.ramps.len() || slots.iter().chain(&levels).any(|v| !v.is_finite()) {
+            return Err(error("invalid event outputs"));
+        }
+        let bank = std::sync::Arc::make_mut(&mut self.transitions);
+        let mut changed = false;
+        // A held slot is an ideal constant source. Its new value is projected
+        // at fixed charge, while transition() uses the physical ramp engine.
+        for (id, value) in b.slots.iter().zip(slots) {
+            changed |= bank[id.0].drive(time, value, min_step, true, None)?;
+        }
+        for (id, value) in b.ramps.iter().zip(levels) {
+            changed |= bank[id.0].drive(time, value, min_step, initial, None)?;
+        }
+        Ok(changed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +514,29 @@ mod tests {
         api::{AmsDriverHandle, AmsSignalId},
         cross, CircuitBuilder, Config, DenseStep, Method, Simulator, Source, Threshold, GROUND,
     };
+
+    #[test]
+    fn timer_ticks_are_epoch_relative_even_on_replay() {
+        let start = 7.1e-12;
+        let period = 13.7e-12;
+        let timer = Trigger::Timer {
+            start,
+            period: Some(period),
+        };
+        let mut t = 0.;
+        for k in 0..10000 {
+            let tick = start + f64::from(k) * period;
+            assert_eq!(timer.next_tick(t), Some(tick));
+            assert_eq!(timer.next_tick(tick.next_down()), Some(tick));
+            t = tick;
+        }
+        let once = Trigger::Timer {
+            start,
+            period: None,
+        };
+        assert_eq!(once.next_tick(0.), Some(start));
+        assert_eq!(once.next_tick(start), None);
+    }
 
     fn guard(node: Node, level: f64, kind: EventKind) -> crate::SsE2l {
         cross(

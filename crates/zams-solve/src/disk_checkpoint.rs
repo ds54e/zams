@@ -50,9 +50,9 @@ impl Simulator {
     pub const ANALOG_CHECKPOINT_MAGIC: &'static [u8; 8] = b"ZAMSCKP\0";
 
     fn disk_template(&self) -> Result<(PortableCheckpoint, Option<crate::TralImage>)> {
-        if !self.guards.is_empty()
+        if self.guards.len() != self.circuit.typed_guards().count()
             || !self.circuit.drivers.is_empty()
-            || !self.circuit.transitions.is_empty()
+            || (!self.circuit.transitions.is_empty() && self.circuit.event_bindings.is_empty())
             || !self.norton.is_empty()
             || !self.reports.is_empty()
         {
@@ -71,7 +71,15 @@ impl Simulator {
     /// in the same checksummed image as the numerical state.
     pub fn save_analog_with_context(&self, out: impl Write, context: &[u8]) -> Result<()> {
         let (cp, tral) = self.disk_template()?;
-        self.write_disk(out, context, &cp, tral.as_ref())
+        if self.circuit.event_bindings.is_empty() {
+            return self.write_disk(out, context, &cp, tral.as_ref());
+        }
+        let mut boundary = Encoder(Vec::new());
+        cp.encode_boundary(&mut boundary, &[])?;
+        let mut encoded = Encoder(Vec::new());
+        encoded.blob(&boundary.0);
+        encoded.0.extend(context);
+        self.write_disk(out, &encoded.0, &cp, tral.as_ref())
     }
 
     pub(crate) fn save_bridge_group(&self) -> Result<Vec<u8>> {
@@ -359,12 +367,18 @@ impl Simulator {
         input
             .read_to_end(&mut bytes)
             .map_err(|e| error(format!("reading analog checkpoint: {e}")))?;
-        self.read_disk(&bytes, restore, cp, |_, context| Ok(context.to_vec()))
+        let events = !self.circuit.event_bindings.is_empty();
+        self.read_disk(&bytes, restore, cp, |cp, context| {
+            let mut reader = Decoder(context);
+            if events {
+                cp.decode_boundary(reader.blob()?, &[], &mut Decoder(&[]))?;
+            }
+            Ok(reader.0.to_vec())
+        })
     }
 
     pub(crate) fn restart_verified_prefix(&mut self, bytes: &[u8]) -> Result<()> {
-        let (cp, _) = self.disk_template()?;
-        self.read_disk(bytes, Restore::VerifiedPrefix, cp, |_, _| Ok(()))
+        self.read_analog(bytes, Restore::VerifiedPrefix).map(drop)
     }
 
     pub(crate) fn restore_bridge_group(&mut self, bytes: &[u8], ramps: &mut Decoder) -> Result<()> {

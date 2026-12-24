@@ -324,7 +324,7 @@ fn sub_ps_deadline_and_crossing_cuts_resume_with_the_same_budget() {
         );
         b.put(
             "map.json",
-            r#"{"high_ratio":0.51,"a2d":[{"port":"sense","node":"in"}]}"#,
+            r#"{"schema_version":3,"structure":{"settings":{"high_ratio":0.51},"ports":{"a2d":[{"port":"sense","node":"in"}]}}}"#,
         );
         b.put("dut.sv", "module sar(input sense); endmodule");
         let common = ["--wave-grid", "adaptive"];
@@ -490,12 +490,12 @@ fn active_controller_profile_and_private_cuts_match_the_legacy_peer() {
     b.put("dut.sv", include_str!("../../benches/active_controller.sv"));
     b.put(
         "map.json",
-        r#"{"a2d":[{"port":"enable","node":"vdd"}],
-        "d2a":[{"port":"drive","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"enable","node":"vdd"}],
+        "d2a":[{"port":"drive","node":"pad"}]}}}"#,
     );
     // Suppress the generated peer's capability advertisement to exercise
     // the original numeric wire protocol and checkpoint encoding.
-    b.put("legacy", "#!/bin/sh\nset -eu\nsed '/ZAMS_COSIM_RENEW_V3/d' \"$4\" > legacy.sv\niverilog -g2012 -s \"$2\" -o legacy.vvp \"$3\" legacy.sv\nexec vvp -n legacy.vvp\n");
+    b.put("legacy", "#!/bin/sh\nset -eu\nsed '/ZAMS_COSIM_RENEW_V4/d' \"$4\" > legacy.sv\niverilog -g2012 -s \"$2\" -o legacy.vvp \"$3\" legacy.sv\nexec vvp -n legacy.vvp\n");
     fs::set_permissions(b.0.join("legacy"), fs::Permissions::from_mode(0o700)).unwrap();
     for grid in ["adaptive", "uniform"] {
         let execute = |tag: &str, extra: &[&str]| {
@@ -573,11 +573,11 @@ fn mid_norton_ramp_restore_preserves_every_sample_and_crossing() {
     );
     b.put(
         "map.json",
-        r#"{
+        r#"{"schema_version":3,"structure":{"ports":{
         "d2a":[{"port":"mark","node":"mark"}],
         "io_real":[{"node":"pad","g_out":"g","j_out":"j","v_in":"v",
                     "dc_g":0,"dc_j":0,"tr_ps":12,"levels":[0.4]}]
-    }"#,
+    }}}"#,
     );
     b.put(
         "dut.sv",

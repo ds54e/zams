@@ -101,11 +101,11 @@ fn m46_shared_draws_bit_identical_across_seven_analyses() {
     );
     f.write(
         "map.json",
-        r#"{"sample_ps":100,"d2a":[{"port":"d","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":100,"ports":{"d2a":[{"port":"d","node":"pad"}]}}}"#,
     );
     f.write("project.f", "-f child.f\n");
     f.write("child.f", "a.sv\n");
-    // A two-tick V3 peer keeps this gate runnable without a system HDL compiler.
+    // A two-tick V4 peer keeps this gate runnable without a system HDL compiler.
     #[cfg(unix)]
     let backend = {
         use std::os::unix::fs::PermissionsExt;
@@ -113,13 +113,13 @@ fn m46_shared_draws_bit_identical_across_seven_analyses() {
             "peer",
             r#"#!/bin/sh
 set -eu
-if [ "$1" = "--protocol" ]; then echo ZAMS_COSIM_RUNNER_V3; exit 0; fi
-echo 'ZAMS_COSIM_RUNNER_V3 07 1000 0 d:O:L:1:0000000000000000'
+if [ "$1" = "--protocol" ]; then echo ZAMS_COSIM_RUNNER_V4; exit 0; fi
+echo 'ZAMS_COSIM_RUNNER_V4 07 1000 0 d:O:L:1:0000000000000000'
 read -r digest
 echo "$digest"
 for tick in 0000000000000000 0000000000000064; do
     read -r senses
-    echo "ZAMS_COSIM_RUNNER_V3 44${tick}000000014c0000000100000000000000000000000000000000"
+    echo "ZAMS_COSIM_RUNNER_V4 44${tick}000000014c0000000100000000000000000000000000000000"
 done
 "#,
         );

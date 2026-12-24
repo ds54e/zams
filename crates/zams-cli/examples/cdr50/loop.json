@@ -1,11 +1,13 @@
 {
-  "low_ratio": 0.4, "high_ratio": 0.5,
-  "a2d": [
-    {"port":"pilot","node":"pilot"},
-    {"port":"data","node":"data"},
-    {"port":"feedback","node":"feedback"}
-  ],
-  "d2a": [{"port":"recovered","node":"recovered"}],
-  "jitter": {"node":"feedback","threshold_v":0.5,"edge":"rising",
-             "period_ps":20,"start_ps":4294946}
+  "schema_version": 3,
+  "structure": {
+    "settings": {"low_ratio": 0.4, "high_ratio": 0.5},
+    "ports": {
+      "a2d": [{"port": "pilot", "node": "pilot"}, {"port": "data", "node": "data"}, {"port": "feedback", "node": "feedback"}],
+      "d2a": [{"port": "recovered", "node": "recovered"}]
+    }
+  },
+  "report": {
+    "jitter": {"node": "feedback", "threshold_v": 0.5, "edge": "rising", "period_ps": 20, "start_ps": 4294946}
+  }
 }

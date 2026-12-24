@@ -174,6 +174,43 @@ fn reset_clocks(
     Ok(clocks)
 }
 
+// The simulator represents an instance array with a single child. Match
+// declarations by token before the analyzer releases its symbol table.
+fn instance_arrays(top: &Module) -> HashSet<String> {
+    fn visit(
+        module: &Module,
+        prefix: &str,
+        arrays: &HashSet<resource_table::TokenId>,
+        paths: &mut HashSet<String>,
+    ) {
+        for decl in &module.declarations {
+            let Declaration::Inst(inst) = decl else {
+                continue;
+            };
+            let path = format!("{prefix}{}.", inst.name);
+            if arrays.contains(&inst.token.beg.id) {
+                paths.insert(path);
+            } else if let Component::Module(child) = inst.component.as_ref() {
+                visit(child, &path, arrays, paths);
+            }
+        }
+    }
+    let arrays: HashSet<_> = veryl_analyzer::symbol_table::get_all()
+        .into_iter()
+        .filter_map(|s| match s.kind {
+            veryl_analyzer::symbol::SymbolKind::Instance(prop) if !prop.array.is_empty() => {
+                Some(s.token.id)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut paths = HashSet::new();
+    if !arrays.is_empty() {
+        visit(top, "", &arrays, &mut paths);
+    }
+    paths
+}
+
 pub fn load(design: &Design) -> Result<VerylBackend> {
     let use_jit = design.engine.use_jit(cfg!(all(
         target_arch = "x86_64",
@@ -210,6 +247,7 @@ pub fn load(design: &Design) -> Result<VerylBackend> {
         abstract_reset_sync: matches!(reset, ResetType::SyncHigh | ResetType::SyncLow),
         ..Default::default()
     };
+    let instance_arrays = instance_arrays(module);
     let ir = build_ir(&air, top, &config)?;
     // A restore loads the design again on this thread. Release both the
     // per-file parse trees and the analyzer's symbol registrations.
@@ -301,6 +339,7 @@ pub fn load(design: &Design) -> Result<VerylBackend> {
             .into());
     }
     Ok(VerylBackend {
+        instance_arrays,
         identity,
         outputs: vec![zams_cosim_runner_core::LogicVector::new(1, vec![0], vec![0])?; ports.len()],
         ports,

@@ -3,7 +3,10 @@ use super::vams_diagnostic;
 use crate::{devices::laplace::Transfer, Result};
 use std::{path::Path, sync::Arc};
 use zams_solve::{CircuitBuilder, Node, GROUND};
-use zams_vams::{Diagnostic, Span, TypedAnalogIr};
+use zams_vams::{
+    typed::{Capabilities, Trigger},
+    Diagnostic, Span, TypedAnalogIr,
+};
 
 pub(crate) struct TypedLaw {
     pub ir: Arc<TypedAnalogIr>,
@@ -12,13 +15,52 @@ pub(crate) struct TypedLaw {
 }
 
 impl TypedLaw {
-    pub fn compile(source: &str, path: &Path, top_module: Option<String>) -> Result<Self> {
+    pub fn compile(
+        source: &str,
+        path: &Path,
+        top_module: Option<String>,
+        analysis: &str,
+    ) -> Result<Self> {
         let options = zams_vams::ElaborateOptions {
             top_module,
             ..Default::default()
         };
-        let ir = zams_vams::compile_typed_vams_for_circuit(source, &options)
-            .map_err(|ds| super::vams_diagnostics(path, ds))?;
+        let refusal = |span: Span, construct: &str, cause: &str| {
+            let file = path.display();
+            let Span { line, col, .. } = span;
+            format!("UNSUPPORTED_VAMS {file}:{line}:{col} construct={construct} analysis={analysis} cause={cause}")
+        };
+        let ir = zams_vams::compile_typed_vams_for_circuit(source, &options).map_err(|ds| {
+            let mut message = String::new();
+            for d in &ds {
+                // Event diagnostics can point at an operator, a variable or
+                // the @ itself. Classify by cause, independent of the spelling.
+                if matches!(
+                    d.code,
+                    "VAMS-L006"
+                        | "VAMS-TYPE001"
+                        | "VAMS-TYPE004"
+                        | "VAMS-ELAB007"
+                        | "TABLE_MODEL_UNSUPPORTED"
+                ) {
+                    let token = source.get(d.span.start..d.span.end).unwrap_or_default();
+                    message.push_str(&refusal(d.span, token, d.code));
+                    message.push('\n');
+                }
+            }
+            message + &super::vams_diagnostics(path, ds)
+        })?;
+        let features = ir.capabilities().bits() & (Capabilities::EVENTS | Capabilities::TRANSITION);
+        if features != 0 && !matches!(analysis, "tran" | "cosim") {
+            for event in ir.events() {
+                let construct = match event.trigger {
+                    Trigger::Initial if ir.samples_initial_voltage() => "initial_step",
+                    Trigger::Crossing { above: true, .. } => "above",
+                    _ => continue,
+                };
+                return Err(refusal(event.span, construct, "VAMS-TYPE001").into());
+            }
+        }
         Self::new(ir, path)
     }
 
@@ -56,7 +98,8 @@ impl TypedLaw {
     pub fn dc_feedback_site(&self) -> Option<(Span, &'static str)> {
         self.ir
             .integrator_sites()
-            .next()
+            .zip(self.ir.integrator_ics())
+            .find_map(|(span, ic)| ic.is_none().then_some(span))
             .map(|s| (s, "idt"))
             .or_else(|| {
                 self.ir

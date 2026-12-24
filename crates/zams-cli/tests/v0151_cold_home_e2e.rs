@@ -201,7 +201,7 @@ fn icarus_display_bytes_and_executable_recording_replacement() {
     b.deck("Vdd vdd 0 1\nVclk clk 0 0\nRload pad 0 1k\n.tran 1p 3p");
     fs::write(
         b.0.join("map.json"),
-        r#"{"sample_ps":1,"a2d":[{"port":"clk","node":"clk"}],"d2a":[{"port":"q","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"a2d":[{"port":"clk","node":"clk"}],"d2a":[{"port":"q","node":"pad"}]}}}"#,
     )
     .unwrap();
     let wave = b.0.join("cosim.xwf2");

@@ -912,7 +912,7 @@ fn m44_cosim_rejects_unsupported_limits_before_starting_the_backend() {
     );
     b.write(
         "pins.json",
-        r#"{"d2a":[{"port":"p","node":"p"}],"probes":["vdd"]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"p","node":"p"}]}},"observe":{"probes":["vdd"]}}"#,
     );
     for check in [".biaschk", ".assert"] {
         b.write(

@@ -36,7 +36,38 @@ struct Flow<'a> {
     contributes: bool,
 }
 
+/// Only event assignments may supply a live-in value to the typed VM.
+pub(crate) fn event_variables<'a>(
+    blocks: impl IntoIterator<Item = &'a AnalogBlock>,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut todo: Vec<_> = blocks.into_iter().map(|b| (&b.body, false)).collect();
+    while let Some((stmt, event)) = todo.pop() {
+        match stmt {
+            AnalogStmt::Event { body, .. } => todo.push((body, true)),
+            AnalogStmt::Block { stmts, .. } => todo.extend(stmts.iter().map(|s| (s, event))),
+            AnalogStmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                todo.push((then_branch, event));
+                if let Some(b) = else_branch {
+                    todo.push((b, event));
+                }
+            }
+            AnalogStmt::For(header) => todo.push((&header.body, event)),
+            AnalogStmt::Assign { lhs, .. } if event => {
+                names.insert(lhs.clone());
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
 pub(crate) fn prepare(
+    persistent: &BTreeSet<String>,
     body: &mut AnalogStmt,
     variables: &Variables,
     params: Option<&Parameters>,
@@ -48,7 +79,7 @@ pub(crate) fn prepare(
         variables,
         params,
         remaining,
-        assigned: BTreeSet::new(),
+        assigned: persistent.clone(),
         reachable: true,
         event_writes: BTreeSet::new(),
         indices: BTreeMap::new(),
@@ -57,7 +88,10 @@ pub(crate) fn prepare(
     };
     flow.statement(body)?;
     if !flow.contributes {
-        if let Some((name, span)) = flow.first_write {
+        if let Some((name, span)) = flow
+            .first_write
+            .filter(|(name, _)| !persistent.contains(name))
+        {
             return Err(Diagnostic::error(
                 "VAMS-ELAB005",
                 span,
@@ -149,9 +183,8 @@ impl Flow<'_> {
                         );
                         return Ok(());
                     }
-                    // The separate event-driver backend initializes its
-                    // cross/above targets to zero. Standalone lint warns for
-                    // these, while continuous compilation requires a write.
+                    // Standalone lint warns about legacy driver live-ins.
+                    // Typed event slots are already in the assigned set.
                     let report = if self.params.is_none() && self.event_writes.contains(name) {
                         Diagnostic::warning
                     } else {
@@ -269,7 +302,7 @@ impl Flow<'_> {
                             self.read(period)?;
                         }
                     }
-                    AnalogEvent::InitialStep(_) | AnalogEvent::FinalStep(_) => {}
+                    AnalogEvent::InitialStep { .. } | AnalogEvent::FinalStep(_) => {}
                 }
                 if let Some(params) = self.params {
                     event.resolve_arguments(Some(params))?;
@@ -427,10 +460,14 @@ mod tests {
             let at = marked.find('|').unwrap();
             let src = marked.replace('|', "");
             let opts = Default::default();
-            for errors in [
-                compile_vams(&src, &opts).unwrap_err(),
-                compile_typed_vams(&src, &opts).unwrap_err(),
-            ] {
+            let mut cases = vec![compile_vams(&src, &opts).unwrap_err()];
+            if marked.contains(") x=1;") && marked.contains("@(") {
+                let ir = compile_typed_vams(&src, &opts).unwrap();
+                assert_eq!(ir.slot_count(), 1);
+            } else {
+                cases.push(compile_typed_vams(&src, &opts).unwrap_err());
+            }
+            for errors in cases {
                 let d = errors
                     .iter()
                     .find(|d| d.code == "VAMS-L006" && d.severity == Severity::Error)

@@ -215,7 +215,10 @@ module dut(inout wire p, spare, output wire seen);
     assign p = 1'bz;
     assign seen = p;
 endmodule"#;
-        let text = lower(src, r#"{"io":[{"port":"p","node":"pad"}]}"#)?;
+        let text = lower(
+            src,
+            r#"{"schema_version":3,"structure":{"ports":{"io":[{"port":"p","node":"pad"}]}}}"#,
+        )?;
         assert!(text.starts_with("module other(inout wire p); assign p = 0; endmodule"));
         assert!(text.contains("inout wire spare, output wire seen"));
         assert!(text.contains("timeunit 1ps;\nassign p__oe = (p__out !== 1'bz);"));
@@ -234,7 +237,7 @@ endmodule"#;
             "inout wire p, output p__oe",
         ] {
             let src = format!("module dut({decl}); endmodule");
-            let err = lower(&src, r#"{"inout":[{"port":"p","node":"pad"}]}"#).unwrap_err();
+            let err = lower(&src, r#"{"schema_version":3,"structure":{"ports":{"inout":[{"port":"p","node":"pad"}]}}}"#).unwrap_err();
             assert!(err.to_string().contains("COSIM-INOUT"), "{err}");
         }
     }
@@ -245,7 +248,7 @@ endmodule"#;
             assign p = norton_thv(en, f(a,b), en ? r : 0.0);
             assign p = norton_isrc(1, q.V);
             endmodule";
-        let map = r#"{"io_udn":[{"port":"q","node":"n"},{"port":"p","node":"m"}]}"#;
+        let map = r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"q","node":"n"},{"port":"p","node":"m"}]}}}"#;
         let text = lower(src, map)?;
         assert!(!text.contains("norton_net"));
         assert!(text.contains("zams_norton_pkg::norton_thv(en, f(a,b), en ? r : 0.0)"));
@@ -257,7 +260,8 @@ endmodule"#;
 
     #[test]
     fn raw_pad_redirects_escaped_drivers_and_checks_local_conflicts() -> Result<()> {
-        let map = r#"{"inout":[{"port":"pad","node":"p"}]}"#;
+        let map =
+            r#"{"schema_version":3,"structure":{"ports":{"inout":[{"port":"pad","node":"p"}]}}}"#;
         let text = lower(
             r"module other(output pad__oe); endmodule
             module dut(inout wire \pad ); assign \pad = 1'bz; endmodule",

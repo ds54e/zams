@@ -58,7 +58,7 @@ fn main() {
     let (mut prev,mut step,mut trial)=(false,0,0u8);
     for line in lines {
         let line=line.unwrap();
-        let sense=line.strip_prefix("ZAMS_COSIM_RUNNER_V3 53").unwrap();
+        let sense=line.strip_prefix("ZAMS_COSIM_RUNNER_V4 53").unwrap();
         let tick=&sense[..16];
         assert_eq!(&sense[16..24],"00000003");
         let mut bits=0u8;
@@ -82,7 +82,7 @@ fn main() {
         }
         prev = high;
         let drive = trial ^ u8::from(corrupt);
-        writeln!(out,"ZAMS_COSIM_RUNNER_V3 44{tick}000000014c00000003{drive:016x}0000000000000000").unwrap();
+        writeln!(out,"ZAMS_COSIM_RUNNER_V4 44{tick}000000014c00000003{drive:016x}0000000000000000").unwrap();
         out.flush().unwrap();
     }
 }

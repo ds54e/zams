@@ -251,7 +251,8 @@ impl Rnm {
 
     // Only count sealed, adjacent, exact two-cycles. Converging regulators
     // can change their drive on every delivery without repeating a state.
-    pub fn check_feedback(&mut self, tick: u64, gap: u64) -> Result<()> {
+    pub fn check_feedback(&mut self, tick: u64, gap: u64) -> Result<bool> {
+        let mut causal = false;
         for (sense, word, watch) in &mut self.feedback {
             // The host publishes V even for an open-loop driver. Keep its
             // checkpoint slot, but never count its data edges as feedback.
@@ -262,9 +263,11 @@ impl Rnm {
                 continue;
             };
             let drive = std::array::from_fn(|i| self.words[*word + i].1.unwrap_or_default());
-            let repeat = watch.last.is_some_and(|(last, v, d)| {
+            let changed = watch.last.is_some_and(|(last, v, d)| {
                 tick > last && tick - last <= gap && v != bits && d != drive
-            }) && watch.older.is_some_and(|(_, v, d)| v == bits && d == drive);
+            });
+            causal |= changed;
+            let repeat = changed && watch.older.is_some_and(|(_, v, d)| v == bits && d == drive);
             watch.repeats = if repeat { watch.repeats + 1 } else { 0 };
             if watch.repeats >= 32 {
                 return Err(format!(
@@ -276,7 +279,7 @@ impl Rnm {
             watch.older = watch.last;
             watch.last = Some((tick, bits, drive));
         }
-        Ok(())
+        Ok(causal)
     }
 
     pub fn reply(&self, frame: &mut String) -> Result<()> {

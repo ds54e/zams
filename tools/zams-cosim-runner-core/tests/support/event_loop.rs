@@ -2,7 +2,7 @@
 use std::io::BufReader;
 use std::process::{Command, Stdio};
 use std::time::Instant;
-use zams_cosim_runner_core::{layout, BridgeV3, FrameV3, LogicVector, PortValue};
+use zams_cosim_runner_core::{layout, BridgeV4, FrameV4, LogicVector, PortValue};
 
 pub fn benchmark(runner: &str, binary: &str, fixture: &str) {
     let n: u64 = std::env::var("ZAMS_COSIM_BENCH_N")
@@ -28,13 +28,13 @@ pub fn benchmark(runner: &str, binary: &str, fixture: &str) {
             &["clk:1".into(), "rst:1".into()],
             &["count:16".into()],
         );
-        let mut session = BridgeV3::connect(output, input, &offer).unwrap();
+        let mut session = BridgeV4::connect(output, input, &offer).unwrap();
         let logic = |width, v| PortValue::Logic(LogicVector::new(width, vec![v], vec![0]).unwrap());
         let mut hash = 0xcbf29ce484222325u64;
         let start = Instant::now();
         for tick in 0..n {
             session
-                .send(&FrameV3::Sense {
+                .send(&FrameV4::Sense {
                     tick,
                     values: vec![logic(1, tick % 2), logic(1, u64::from(tick == 0))],
                 })
@@ -42,7 +42,7 @@ pub fn benchmark(runner: &str, binary: &str, fixture: &str) {
             let drive = session.receive().unwrap().unwrap();
             assert_eq!(
                 drive,
-                FrameV3::Drive {
+                FrameV4::Drive {
                     tick,
                     values: vec![logic(16, tick.div_ceil(2) & 0xffff)]
                 }

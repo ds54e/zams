@@ -78,6 +78,7 @@ impl Session {
 
 pub(super) struct ScalarSink<'a> {
     pub timing: Vec<timing::Check>,
+    pub max_steps: Vec<f64>,
     pub aperture_energy: Option<adc::Energy>,
     pub jitter: Option<jitter::Meter>,
     pub adc: Option<adc::Aperture>,
@@ -144,6 +145,8 @@ impl ScalarSink<'_> {
         segment: &zams_solve::CommittedSegment<'_>,
         quantum: Tick,
     ) {
+        // Seals clip the public interval, not the underlying accepted step.
+        self.max_steps[group] = self.max_steps[group].max(segment.step.end - segment.step.start);
         if let Some(meter) = self.jitter.as_mut().filter(|m| m.group == group) {
             meter.segment(segment);
         }

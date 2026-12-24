@@ -39,7 +39,7 @@ impl Bench {
             "deck.sp",
             "initial edge\nVdd vdd 0 1\nVclk clk 0 0\nRload pad 0 1k\n.tran 1p 3p\n.end\n",
         );
-        b.write("map.json", r#"{"sample_ps":1,"a2d":[{"port":"clk","node":"clk"}],"d2a":[{"port":"q","node":"pad"}]}"#);
+        b.write("map.json", r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"a2d":[{"port":"clk","node":"clk"}],"d2a":[{"port":"q","node":"pad"}]}}}"#);
         b.write("top.sv", DUT);
         b
     }
@@ -123,7 +123,7 @@ endmodule"#,
 fn eof_before_termination_kills_hung_wrappers_and_reaps_each_protocol() {
     let b = Bench::new();
     for (protocol, reason) in [
-        ("offer", "EOF awaiting V3 layout"),
+        ("offer", "EOF awaiting V4 layout"),
         ("echo", "protocol mismatch"),
         ("sense", "EOF awaiting Drive"),
         ("end", "timed out waiting"),
@@ -133,7 +133,7 @@ fn eof_before_termination_kills_hung_wrappers_and_reaps_each_protocol() {
             &format!(
                 r#"#!/usr/bin/env python3
 import sys,os,time,struct
-v="ZAMS_COSIM_RUNNER_V3"
+v="ZAMS_COSIM_RUNNER_V4"
 if sys.argv[1]=="--protocol":
     print(v)
     sys.exit()

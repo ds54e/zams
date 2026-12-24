@@ -1,7 +1,29 @@
 {
-  "vdd": "vdd",
-  "rz": "inf",
-  "d2a": [{"port": "drive", "node": "vin"}],
-  "a2d": [{"port": "high", "node": "vin"}],
-  "io_udn": [{"port": "out", "node": "out"}]
+  "schema_version": 3,
+  "structure": {
+    "settings": {
+      "vdd": "vdd",
+      "rz": "inf"
+    },
+    "ports": {
+      "d2a": [
+        {
+          "port": "drive",
+          "node": "vin"
+        }
+      ],
+      "a2d": [
+        {
+          "port": "high",
+          "node": "vin"
+        }
+      ],
+      "io_udn": [
+        {
+          "port": "out",
+          "node": "out"
+        }
+      ]
+    }
+  }
 }

@@ -504,7 +504,7 @@ fn neon_02_norton_constructor_arity_is_checked_before_backend_launch() {
     let c = Case::new("Norton load\nVdd vdd 0 1.2\nR0 pad 0 1k\n.tran 1p 10p\n.end");
     c.write(
         "pins.json",
-        r#"{"io_udn":[{"port":"pad","node":"pad"}],"probes":["pad"]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad"}]}},"observe":{"probes":["pad"]}}"#,
     );
     for (name, args) in [
         ("norton_isrc", "1, 1e-3, 1000.0"),

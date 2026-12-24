@@ -19,7 +19,7 @@ fn config(seed: Option<u64>) -> Config {
 
 // The guard crosses on the outgoing side of the PWL corner. The RC load
 // carries resistor noise and provides a separate observable for replay.
-fn ramp(part: u32, seed: Option<u64>) -> Result<Simulator> {
+pub(super) fn ramp(part: u32, seed: Option<u64>) -> Result<Simulator> {
     let mut c = CircuitBuilder::new();
     let p = c.node("ramp");
     let v = c.node("load");
@@ -109,7 +109,7 @@ fn prefix_slice_budgets_all_groups_without_publishing() -> Result<()> {
     Ok(())
 }
 
-fn drive_high() -> BoundaryChange {
+pub(super) fn drive_high() -> BoundaryChange {
     BoundaryChange {
         slot: 9,
         value: AmsValue::scalar_1(),
@@ -278,7 +278,7 @@ fn noiseless_finite_stop_keeps_the_unbounded_natural_mesh() -> Result<()> {
     Ok(())
 }
 
-fn noise_island(part: u32, workers: usize) -> Result<Simulator> {
+pub(super) fn noise_island(part: u32, workers: usize) -> Result<Simulator> {
     let mut c = CircuitBuilder::new();
     let v = c.node("noise");
     c.resistor(v, GROUND, 1.);

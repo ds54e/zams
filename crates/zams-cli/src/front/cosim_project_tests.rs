@@ -10,8 +10,8 @@ fn project() -> Result<Scratch> {
     )?;
     fs::write(
         dir.0.join("map.json"),
-        r#"{"d2a_real":[{"port":"drive","node":"a","r_ohm":50}],
-            "d2a":[{"port":"flag","node":"b"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a_real":[{"port":"drive","node":"a","r_ohm":50}],
+            "d2a":[{"port":"flag","node":"b"}]}}}"#,
     )?;
     Ok(dir)
 }

@@ -8,11 +8,11 @@ const DECK: &str = include_str!("spice_top.sp");
 
 // ACMI infers the trial bus direction from the selected peer. In the
 // all-SPICE case the peer only observes the conversion.
-const LOGIC_MAP: &str = r#"{
-    "sample_ps":1, "low_ratio":0.48, "high_ratio":0.52, "rhi":50, "probes":["dac"],
+const LOGIC_MAP: &str = r#"{"schema_version":3,"structure":{
+    "sample_ps":1,"settings":{ "low_ratio":0.48, "high_ratio":0.52, "rhi":50},"ports":{
     "acmi":[{"port":"trial","nodes":["b0","b1","b2"]},
             {"port":"cmp","node":"cmp"},{"port":"ready","node":"vdd"}]
-}"#;
+}},"observe":{ "probes":["dac"]}}"#;
 
 struct Case {
     config: &'static str,
@@ -40,9 +40,9 @@ const SINGLE_SVRNM: Case = Case {
     sv: "module sar(input wire [2:0] trial, input wire cmp, output real drive);
              always @* drive = trial * 0.125;
          endmodule",
-    map: r#"{"sample_ps":1, "low_ratio":0.48, "high_ratio":0.52,
+    map: r#"{"schema_version":3,"structure":{"sample_ps":1,"settings":{ "low_ratio":0.48, "high_ratio":0.52},"ports":{
             "acmi":[{"port":"trial","nodes":["b0","b1","b2"]},
-                    {"port":"cmp","node":"cmp"},{"port":"drive","node":"dac","r_ohm":10}]}"#,
+                    {"port":"cmp","node":"cmp"},{"port":"drive","node":"dac","r_ohm":10}]}}}"#,
     gain: 0.98,
 };
 

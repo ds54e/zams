@@ -1,0 +1,45 @@
+    // These callbacks never participate in scheduling an exchange. A change
+    // during the one-fs ACK delay belongs to the following public frame.
+    reg [63:0] obs_time [0:65535];
+    reg [31:0] obs_idx [0:65535];
+    reg [1023:0] obs_value [0:65535];
+    integer obs_count = 0;
+    reg obs_overflow = 0;
+    task automatic obs_push(input integer idx, input [1023:0] value);
+        begin
+            if (obs_count == 65536) obs_overflow = 1;
+            else begin
+                obs_time[obs_count] = $time;
+                obs_idx[obs_count] = idx;
+                obs_value[obs_count] = value;
+                obs_count = obs_count + 1;
+            end
+        end
+    endtask
+    @CALLBACKS@
+    task automatic obs_flush(input time stamp);
+        integer i, n, j, width;
+        begin
+            n = 0;
+            for (i=0; i<obs_count; i=i+1)
+                if (obs_time[i] <= stamp * @QUANTUM_FS@) n = n+1;
+            $write("\nZAMS_COSIM_OBS %0d %0d %0d", stamp, obs_overflow, n);
+            for (i=0; i<n; i=i+1) begin
+                $write(" %0d:%0d:", obs_time[i], obs_idx[i]);
+                case (obs_idx[i])
+                    @WIDTHS@
+                    default: width = 0;
+                endcase
+                if (width == -1) $write("r%016h", obs_value[i][63:0]);
+                else for (j=width-1; j>=0; j=j-1) $write("%b", obs_value[i][j]);
+            end
+            $display("");
+            for (i=n; i<obs_count; i=i+1) begin
+                obs_time[i-n] = obs_time[i];
+                obs_idx[i-n] = obs_idx[i];
+                obs_value[i-n] = obs_value[i];
+            end
+            obs_count = obs_count - n;
+            obs_overflow = 0;
+        end
+    endtask

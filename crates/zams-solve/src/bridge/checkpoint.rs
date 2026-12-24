@@ -176,9 +176,7 @@ impl AnalogSolverBridge {
             let mut remaining = MAX_REPLAY_STEPS;
             for (g, tail) in self.groups.iter().zip(tails) {
                 let steps = g
-                    .sim
-                    .stats
-                    .accepted
+                    .accepted()
                     .checked_sub(g.anchor.state.stats.accepted)
                     .and_then(|n| n.checked_sub(u64::from(g.committed_dense.is_some())))
                     .ok_or_else(invalid)?;
@@ -437,13 +435,26 @@ impl Timeline {
         Ok(())
     }
 
+    // Only the disposable disk template sees the pre-split worker count.
+    // Both the nested image header and the Schur fingerprint bind this value.
+    fn disk_template(&self) -> Result<Simulator> {
+        let mut sim = self.sim.disk_replay(&self.anchor.state)?;
+        if let Some(total) = self.host_workers {
+            sim.config.osdi_workers = total;
+            if let crate::linear::Backend::Schur { num_workers, .. } = &mut sim.config.backend {
+                *num_workers = total;
+            }
+        }
+        Ok(sim)
+    }
+
     fn encode_checkpoint(&self, w: &mut Encoder) -> Result<&[(PhysTime, PhysTime)]> {
         let left = &self.anchor;
         w.time(left.at);
         w.word(self.committed_hash());
         // Both LU promotion and affine probe anchors belong to the sealed
         // mark. Leave the live lookahead caches intact.
-        let disk = self.sim.disk_replay(&left.state)?.save_bridge_group()?;
+        let disk = self.disk_template()?.save_bridge_group()?;
         w.blob(&disk);
         // A tag distinct from either legacy successor flag introduces the
         // historical limits only in images that actually need them.
@@ -516,8 +527,10 @@ impl Timeline {
         }
         let sealed_hash = r.word()?;
         let disk = r.blob()?;
-        let mut sim = self.sim.disk_replay(&self.anchor.state)?;
+        let mut sim = self.disk_template()?;
         sim.restore_bridge_group(disk, ramps)?;
+        sim.config.clone_from(&self.sim.config);
+        sim.circuit.set_osdi_workers(sim.config.osdi_workers);
         let anchor = Mark {
             at,
             state: sim.snapshot()?,
@@ -531,6 +544,7 @@ impl Timeline {
             anchor.clone(),
             VecDeque::new(),
         );
+        g.host_workers = self.host_workers;
         g.inputs.clone_from(&self.inputs);
         g.bindings.clone_from(&self.bindings);
         g.stop = stop;

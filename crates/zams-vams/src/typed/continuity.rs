@@ -100,9 +100,13 @@ impl TypedAnalogIr {
                     jump: signals[a].jump.or(signals[b].jump),
                 },
                 Op::Unary(_, a) | Op::LimExp { arg: a, .. } => signals[a],
-                Op::Constant(_) | Op::Temperature | Op::ThermalVoltage | Op::Guard { .. } => {
-                    Signal::default()
-                }
+                Op::Slot(_)
+                | Op::Transition(_)
+                | Op::Time
+                | Op::Constant(_)
+                | Op::Temperature
+                | Op::ThermalVoltage
+                | Op::Guard { .. } => Signal::default(),
             };
             signals[i] = signal;
         }

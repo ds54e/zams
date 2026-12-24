@@ -1,1 +1,14 @@
-{"d2a_real":[{"port":"level","node":"out","r_ohm":100}]}
+{
+  "schema_version": 3,
+  "structure": {
+    "ports": {
+      "d2a_real": [
+        {
+          "port": "level",
+          "node": "out",
+          "r_ohm": 100
+        }
+      ]
+    }
+  }
+}

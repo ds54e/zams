@@ -3,11 +3,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod ahead;
+#[cfg(test)]
+mod ahead_tests;
 mod checkpoint;
 #[cfg(test)]
 mod dense_tests;
 #[cfg(test)]
 mod eenet;
+mod lanes;
 #[cfg(test)]
 mod slice_tests;
 pub use checkpoint::BridgeCheckpoint;
@@ -209,6 +213,9 @@ struct InputRecord {
 }
 
 struct Timeline {
+    ahead: VecDeque<ahead::Ahead>,
+    quota: usize,
+    host_workers: Option<usize>,
     sim: Simulator,
     tick_sec: f64,
     origin: PhysTime,
@@ -285,6 +292,9 @@ impl Timeline {
         queue: VecDeque<Queued>,
     ) -> Self {
         Self {
+            ahead: VecDeque::new(),
+            quota: 8,
+            host_workers: None,
             committed_next: None,
             committed_dense: None,
             committed: anchor.at,
@@ -732,7 +742,11 @@ impl Timeline {
         fnv1a(hash, &self.committed.0.to_le_bytes())
     }
 
-    fn save(&mut self, dense: crate::DenseStep) -> Result<()> {
+    fn save(
+        &mut self,
+        dense: crate::DenseStep,
+        state: Option<Arc<crate::integrate::SimSnapshot>>,
+    ) -> Result<()> {
         // The committed anchor and post-input restart are pinned outside the
         // evictable mesh. At minimum capacity they may occupy the entire ring.
         let mesh_slots = self.capacity - 1 - usize::from(self.restart.is_some());
@@ -742,7 +756,10 @@ impl Timeline {
         }
         self.history.push_back(Mark {
             at: self.through,
-            state: self.sim.snapshot()?,
+            state: match state {
+                Some(s) => s,
+                None => self.sim.snapshot()?,
+            },
             dense: Some(Arc::new(dense)),
         });
         self.trim_history(mesh_slots);
@@ -819,35 +836,46 @@ impl Timeline {
     }
 
     fn try_step(&mut self, preview_bound: Option<PhysTime>) -> Result<()> {
-        // The newest retained mesh mark already holds the recovery state.
-        let limit = self.natural_step_limit(self.through);
-        let freezing = self.sim.time > 0. && self.sim.will_freeze_noise();
-        let trial = Self::observed_step(&self.bindings, &mut self.sim, limit)
-            .map_err(|cause| match preview_bound {
-                Some(before)
-                    if matches!(cause, AmsError::ProtocolViolation(_))
-                        && !crate::circuit::is_fatal_osdi_error(&cause) =>
-                {
-                    AmsError::LookaheadFailed {
-                        before: before.min(self.through),
-                        cause: Box::new(cause),
+        let mut state = None;
+        let freezing;
+        let trial = if let Some(step) = self.ahead.pop_front() {
+            debug_assert_eq!(step.from, self.through);
+            freezing = step.facts.started && step.facts.freeze;
+            state = Some(step.state);
+            self.queue_events(step.events, step.from, step.at)
+                .map(|events| (step.dense, events, step.at))
+        } else {
+            // The newest retained mesh mark already holds the recovery state.
+            let limit = self.natural_step_limit(self.through);
+            freezing = self.sim.time > 0. && self.sim.will_freeze_noise();
+            Self::observed_step(&self.bindings, &mut self.sim, limit)
+                .map_err(|cause| match preview_bound {
+                    Some(before)
+                        if matches!(cause, AmsError::ProtocolViolation(_))
+                            && !crate::circuit::is_fatal_osdi_error(&cause) =>
+                    {
+                        AmsError::LookaheadFailed {
+                            before: before.min(self.through),
+                            cause: Box::new(cause),
+                        }
                     }
-                }
-                _ => cause,
-            })
-            .and_then(|(dense, events)| {
-                let at = self.physical(self.sim.time)?;
-                if at <= self.through {
-                    return Err(error("step smaller than fixed-point resolution"));
-                }
-                let events = self.queue_events(events, self.through, at)?;
-                Ok((dense, events, at))
-            });
+                    _ => cause,
+                })
+                .and_then(|(dense, events)| {
+                    let at = self.physical(self.sim.time)?;
+                    if at <= self.through {
+                        return Err(error("step smaller than fixed-point resolution"));
+                    }
+                    let events = self.queue_events(events, self.through, at)?;
+                    Ok((dense, events, at))
+                })
+        };
         let (dense, mut events, at) = match trial {
             Ok(step) => step,
             Err(err) => {
                 let (mark, _) = self.bracket(self.through)?;
                 self.sim.restore(&mark.state)?;
+                self.clear_ahead();
                 return Err(err);
             }
         };
@@ -868,21 +896,16 @@ impl Timeline {
         }
         self.queue.extend(events);
         self.through = at;
-        self.save(dense)?;
+        self.save(dense, state)?;
         Ok(())
     }
     fn needs_outgoing_step(&self, at: PhysTime, searching: bool) -> bool {
         // An initial open/drain serves the initialized circuit before host drives.
         // Search may also need to complete a queued batch at an epoch source corner.
-        self.through == at
-            && self.stop.is_none_or(|stop| at < stop)
-            && (self.sim.will_freeze_noise()
-                || ((searching || self.sim.time > 0.)
-                    && (self.sim.circuit.is_corner(self.sim.time)
-                        || self
-                            .bindings
-                            .values()
-                            .any(|b| b.needs_outgoing_step(&self.sim)))))
+        self.through == at && self.stop.is_none_or(|stop| at < stop) && {
+            let facts = self.facts();
+            facts.freeze || ((searching || facts.started) && facts.outgoing)
+        }
     }
 
     fn advance_boundary(&mut self, at: PhysTime) -> Result<()> {
@@ -1046,7 +1069,8 @@ impl Timeline {
         replay
     }
     fn discard_after(&mut self, accepted: u64) {
-        let discarded = self.sim.stats.accepted - accepted;
+        let discarded = self.accepted() - accepted;
+        self.clear_ahead();
         if discarded > 0 {
             self.wasted += discarded;
             self.rollbacks += 1;
@@ -1185,6 +1209,7 @@ struct Sequence {
 /// solve). Independent groups can speculate separately; directed dependencies
 /// propagate invalidation from upstream to downstream checkpoints.
 pub struct AnalogSolverBridge {
+    lanes: Option<lanes::IslandLanes>,
     groups: Vec<Timeline>,
     prefix_store: Option<BoundaryPrefixStore>,
     downstream: Vec<Vec<usize>>,
@@ -1222,6 +1247,7 @@ impl AnalogSolverBridge {
             usize::MAX
         };
         Ok(Self {
+            lanes: None,
             prefix_store: None,
             groups: vec![Timeline::new(sim, tick_sec, capacity, origin)?],
             downstream: vec![vec![]],
@@ -1297,7 +1323,7 @@ impl AnalogSolverBridge {
     /// Inspect the mesh counters for a registered group.
     pub fn group_metrics(&self, group: usize) -> Option<GroupMetrics> {
         self.groups.get(group).map(|g| GroupMetrics {
-            accepted_steps: g.sim.stats.accepted,
+            accepted_steps: g.accepted(),
             committed_steps: g.anchor.state.stats.accepted,
             wasted_steps: g.wasted,
             replayed_steps: g.replayed_steps.load(Ordering::Relaxed),
@@ -1341,6 +1367,7 @@ impl AnalogSolverBridge {
         if at < self.phi {
             return Err(error("nonmonotone boundary advance"));
         }
+        self.prefetch(at)?;
         for g in &mut self.groups {
             g.advance_boundary(at)?;
         }
@@ -1427,6 +1454,21 @@ impl AnalogSolverBridge {
         }
         Ok(())
     }
+    /// Append the exact solution at the seal in island and unknown order.
+    /// Interior seals use the committed polynomial, never a speculative endpoint.
+    pub fn append_sealed_bits(&self, out: &mut Vec<u64>) {
+        for g in &self.groups {
+            if let Some(dense) = &g.committed_dense {
+                let u = g.fraction(g.committed, &g.anchor, dense);
+                out.extend(
+                    (0..dense.first.len()).map(|i| dense.node_at(crate::Node(i), u).to_bits()),
+                );
+            } else {
+                out.extend(g.anchor.observed_x().iter().map(|x| x.to_bits()));
+            }
+        }
+    }
+
     pub fn simulator(&self) -> &Simulator {
         &self.groups[0].sim
     }
@@ -1444,6 +1486,7 @@ impl AnalogSolverBridge {
             return Err(error("OSDI final_step requires a sealed endpoint"));
         }
         for group in &mut self.groups {
+            group.flush_ahead()?;
             group.sim.finish_transient()?;
         }
         Ok(())
@@ -1617,11 +1660,12 @@ impl AnalogSolverBridge {
 
     fn advance_to_seal(&mut self, phi: PhysTime) -> Result<()> {
         self.check_seal_time(phi)?;
+        self.prefetch(phi)?;
         for g in &mut self.groups {
             g.advance(phi)?;
             if phi > g.origin
                 && g.through == phi
-                && g.sim.will_freeze_noise()
+                && g.facts().freeze
                 && g.stop.is_none_or(|stop| phi < stop)
             {
                 g.advance_boundary(phi)?;
@@ -1683,12 +1727,9 @@ impl AnalogSolverBridge {
     /// the seal counts until its endpoint is committed. Queued events may lie
     /// before a mesh horizon; use prefix search to certify an event-free interval.
     pub fn lookahead_frontier(&self) -> impl ExactSizeIterator<Item = (PhysTime, u64)> + '_ {
-        self.groups.iter().map(|g| {
-            (
-                g.through,
-                g.sim.stats.accepted - g.anchor.state.stats.accepted,
-            )
-        })
+        self.groups
+            .iter()
+            .map(|g| (g.through, g.accepted() - g.anchor.state.stats.accepted))
     }
 
     pub fn event_hash(&self) -> u64 {
@@ -1875,6 +1916,9 @@ impl AnalogSolverBridge {
             return Err(error("stop before simulated horizon"));
         }
         for g in &mut self.groups {
+            if g.stop != Some(t) {
+                g.flush_ahead()?;
+            }
             g.set_stop(t);
         }
         Ok(())
@@ -2111,7 +2155,8 @@ impl AnalogSolverBridge {
             }
         }
         if upper == PhysTime(u128::MAX) {
-            for (active, g) in scope.iter_mut().zip(&self.groups) {
+            for (active, g) in scope.iter_mut().zip(&mut self.groups) {
+                g.flush_ahead()?;
                 if *active && g.perpetually_clear() {
                     *active = false
                 }
@@ -2144,6 +2189,12 @@ impl AnalogSolverBridge {
                 return Ok(PrefixSearch::Pending(self.groups[i].through.max(lower)));
             }
             budget -= 1;
+            if earliest.is_none() && upper != PhysTime(u128::MAX) && self.groups[i].ahead.is_empty()
+            {
+                if let Some(lanes) = &self.lanes {
+                    lanes.prefetch(&mut self.groups, upper, Some(scope))?;
+                }
+            }
             let group = &mut self.groups[i];
             let old = group.queue.len();
             // The selected group has the least active, unfinished horizon.
@@ -2167,7 +2218,7 @@ impl AnalogSolverBridge {
                         && budget > 0
                         && g.queue.len() < self.depth
                         && g.through < upper.min(g.stop.unwrap_or(upper))
-                        && g.sim.stats.accepted - g.anchor.state.stats.accepted < self.depth as u64
+                        && g.accepted() - g.anchor.state.stats.accepted < self.depth as u64
                     {
                         match g.try_step(Some(at)) {
                             Ok(()) => {}
@@ -2221,6 +2272,7 @@ impl AmsBridge for AnalogSolverBridge {
         if at < self.phi {
             return Err(error("nonmonotone open"));
         }
+        self.prefetch(at)?;
         for g in &mut self.groups {
             g.advance_boundary(at)?;
             if g.queue.front().is_some_and(|q| q.at < lower) {

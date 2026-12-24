@@ -1,6 +1,7 @@
 use super::{column, xezim, Bench};
 
-const MAP: &str = r#"{"io_udn":[{"port":"pad","node":"pad"}]}"#;
+const MAP: &str =
+    r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#;
 
 fn bench() -> Bench {
     let b = Bench::new();
@@ -47,7 +48,7 @@ endmodule"#,
     run("resume", &["--restore", "dac.ckpt"]);
     b.put(
         "map.json",
-        r#"{"io_real":[{"sense_port":"pad","node":"pad","g_port":"pad__g","j_port":"pad__j"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io_real":[{"sense_port":"pad","node":"pad","g_port":"pad__g","j_port":"pad__j"}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -183,7 +184,7 @@ fn struct_ternary_requires_known_native_xezim() {
     let Some(bin) = xezim::binary() else { return };
     reject_ternary(
         bin.to_str().unwrap(),
-        r#"{"portable_udn":true,"io_udn":[{"port":"pad","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"portable_udn":true,"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#,
     );
     if !supports_struct_ternaries(&bin) {
         reject_ternary(bin.to_str().unwrap(), MAP);
@@ -288,7 +289,7 @@ fn scalar_port_and_backend_guards_precede_launch() {
     }
     b.put(
         "map.json",
-        r#"{"io_udn":[{"port":"pad","node":"pad"}],"a2d_real":[{"port":"other","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad"}],"a2d_real":[{"port":"other","node":"pad"}]}}}"#,
     );
     for port in [
         "inout norton_net other",
@@ -330,8 +331,8 @@ fn mixed_ports_preserve_compensation_and_independent_host_voltages() {
     );
     b.put(
         "map.json",
-        r#"{"io_udn":[{"port":"pad","node":"pad"},{"port":"q","node":"q"}],
-        "io_real":[{"g_out":"g","j_out":"j","v_in":"v","node":"r"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad"},{"port":"q","node":"q"}],
+        "io_real":[{"g_out":"g","j_out":"j","v_in":"v","node":"r"}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -374,7 +375,7 @@ fn array_guards_before_launch() {
         );
         assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
     };
-    let map = r#"{"io_udn":[{"port":"pad","nodes":["pad","pad"]}]}"#;
+    let map = r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","nodes":["pad","pad"]}]}}}"#;
     for shape in [
         "",
         "[2]",
@@ -399,23 +400,25 @@ fn array_guards_before_launch() {
     let port = "inout norton_net pad[0:1]";
     reject(
         port,
-        r#"{"io_udn":[{"port":"pad","node":"pad","nodes":["pad","pad"]}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad","nodes":["pad","pad"]}]}}}"#,
     );
     reject(
         port,
-        r#"{"io_udn":[{"port":"pad","node":"pad"},{"port":"pad[0]","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad"},{"port":"pad[0]","node":"pad"}]}}}"#,
     );
     for nodes in [String::new(), vec![r#""pad""#; 257].join(",")] {
         reject(
             port,
-            &format!(r#"{{"io_udn":[{{"port":"pad","nodes":[{nodes}]}}]}}"#),
+            &format!(
+                r#"{{"schema_version":3,"structure":{{"ports":{{"io_udn":[{{"port":"pad","nodes":[{nodes}]}}]}}}}}}"#
+            ),
         );
     }
     for index in ["0", "2", "-1", "i"] {
         reject(
             port,
             &format!(
-                r#"{{"io_udn":[{{"port":"pad[0]","node":"pad"}},{{"port":"pad[{index}]","node":"pad"}}]}}"#
+                r#"{{"schema_version":3,"structure":{{"ports":{{"io_udn":[{{"port":"pad[0]","node":"pad"}},{{"port":"pad[{index}]","node":"pad"}}]}}}}}}"#
             ),
         );
     }
@@ -434,7 +437,7 @@ fn array_limit_readback_and_resolution() {
     b.put("dut.sp", &format!("{deck}.tran 1p 3p\n.end"));
     b.put(
         "map.json",
-        &format!(r#"{{"io_udn":[{{"port":"bus","nodes":{nodes:?}}},{{"port":"x","node":"x"}}]}}"#),
+        &format!(r#"{{"schema_version":3,"structure":{{"ports":{{"io_udn":[{{"port":"bus","nodes":{nodes:?}}},{{"port":"x","node":"x"}}]}}}}}}"#),
     );
     b.put(
         "dut.sv",
@@ -471,7 +474,7 @@ fn array_invalid_driver_reports_element() {
     let b = bench();
     b.put(
         "map.json",
-        r#"{"io_udn":[{"port":"p","nodes":["pad","pad"]}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"p","nodes":["pad","pad"]}]}}}"#,
     );
     b.put(
         "dut.sv",

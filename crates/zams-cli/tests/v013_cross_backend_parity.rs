@@ -1,4 +1,4 @@
-//! One sampled circuit for native SV, portable SV, DPI and typed runner V3.
+//! One sampled circuit for native SV, portable SV, DPI and typed runner V4.
 //! Each backend must match both the circuit solution and the runner-core recording.
 #![cfg(unix)]
 #![forbid(unsafe_code)]
@@ -51,8 +51,8 @@ fn mapping(backend: &str, portable: bool) -> String {
     };
     format!(
         r#"{{
-    "schema_version":2, "sample_ps":1, "portable_udn":{portable},
-    "vdd":"vdd", "r_on":4, "r_off":8, "tr_ps":0,
+    "schema_version":3,"structure":{{ "sample_ps":1, "portable_udn":{portable},
+    "settings":{{"vdd":"vdd", "r_on":4, "r_off":8, "tr_ps":0}},"ports":{{
     "a2d":[{{"port":"rx","nodes":["step","vdd","mid"],"x_policy":"x"}}],
     "d2a":[{{"port":"bus","nodes":["lo","hi","unknown","released"],"rz":"inf"}},
            {{"port":"leak","node":"finite"}}],
@@ -60,7 +60,7 @@ fn mapping(backend: &str, portable: bool) -> String {
     "d2a_real":[{{"port":"echo","node":"load","r_ohm":4}},
                 {{"port":"raw","node":"bits","r_ohm":4}}],
     {pad}
-}}"#
+}}}}}}"#
     )
 }
 
@@ -334,31 +334,33 @@ fn run(backend: &str, bin: &Path, sync: &str) -> Recording {
 }
 
 // Link the actual dependency-free runner-core in a temporary directory. Its
-// standalone DFF and this peer use the public V3 bridge
+// standalone DFF and this peer use the public V4 bridge
 // even on machines with no HDL toolchain or prebuilt Celox runner.
 const PEER: &str = r#"
 use std::{env, io};
 use zams_cosim_runner_core::{
-    BridgeV3, FrameV3, LogicVector, NortonNet, PortValue::*, ProtocolCapabilities,
-    Result, PROTOCOL_V3,
+    BridgeV4, FrameV4, LogicVector, NortonNet, PortValue::*, ProtocolCapabilities,
+    Result, PROTOCOL_V4,
 };
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args == ["--protocol"] {
-        println!("{PROTOCOL_V3}");
+        println!("{PROTOCOL_V4}");
         return Ok(());
     }
     for flag in ["--stdio", "sample:real", "pad__g,pad__j:norton_net"] {
         assert!(args.iter().any(|a| a == flag), "{args:?}");
     }
     let caps = ProtocolCapabilities {
-        checkpoint: false,
+        checkpoint: false, observe:false, snapshot:false,
+        multi_island: false,
         ..ProtocolCapabilities::FULL
     };
+    assert_eq!(caps.flags(), 0x07);
     let names=|flag:&str|args.windows(2).filter(|a|a[0]==flag).map(|a|a[1].clone()).collect::<Vec<_>>();
     let offer=zams_cosim_runner_core::layout::offer(args[args.iter().position(|x|x=="--quantum-fs").unwrap()+1].parse().unwrap(),false,&names("--a2d"),&names("--d2a"));
-    let mut bridge = BridgeV3::accept(io::stdin().lock(), io::stdout().lock(), &offer)?;
+    let mut bridge = BridgeV4::accept(io::stdin().lock(), io::stdout().lock(), &offer)?;
     assert_eq!(bridge.capabilities(), caps);
     for (tick, pad) in [0., -1., -1., -0.25, -0.25].into_iter().enumerate() {
         let tick = tick as u64;
@@ -366,7 +368,7 @@ fn main() -> Result<()> {
         let bits = if high { 0x3fe0000000000002 } else { 0x3ff0000000000001 };
         let sample = Real(f64::from_bits(bits));
         let aval = if high { 0b111 } else { 0b110 };
-        let sense = FrameV3::Sense {
+        let sense = FrameV4::Sense {
             tick,
             values: vec![
                 Logic(LogicVector::new(3, vec![aval], vec![0b100])?),
@@ -376,7 +378,7 @@ fn main() -> Result<()> {
         };
         assert_eq!(bridge.receive()?, Some(sense));
         let (g_eq, i_eq) = if high { (0.75, -0.25) } else { (0.25, -0.5) };
-        bridge.send(&FrameV3::Drive {
+        bridge.send(&FrameV4::Drive {
             tick,
             values: vec![
                 Logic(LogicVector::new(4, vec![aval], vec![0b1100])?),
@@ -519,7 +521,7 @@ fn celox_v2_zero_ulp() {
             Ok("1"),
             "celox-cosim is required"
         );
-        eprintln!("Skipping Celox V3. Set ZAMS_CELOX_RUNNER or install celox-cosim.");
+        eprintln!("Skipping Celox V4. Set ZAMS_CELOX_RUNNER or install celox-cosim.");
     }
 }
 
@@ -533,6 +535,6 @@ fn veryl_v2_zero_ulp() {
             Ok("1"),
             "veryl-cosim is required"
         );
-        eprintln!("Skipping Veryl V3. Set ZAMS_VERYL_RUNNER or install veryl-cosim.");
+        eprintln!("Skipping Veryl V4. Set ZAMS_VERYL_RUNNER or install veryl-cosim.");
     }
 }

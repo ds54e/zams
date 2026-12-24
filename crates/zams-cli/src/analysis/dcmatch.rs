@@ -631,7 +631,7 @@ pub(super) fn run(
     let plan = inputs
         .as_ref()
         .map(|(cards, rc)| {
-            DeckPlan::with_grid_ledger(cards, flags, rc.clone(), Some(&DrawLedger::default()))
+            DeckPlan::with_grid_ledger(cards, flags, rc.clone(), Some(&DrawLedger::default()), "dc")
         })
         .transpose()?;
     let bind = |d: &mut LoadedDeck, side: &DrawLedger| -> Result<HiddenWaves> {

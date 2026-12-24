@@ -64,7 +64,8 @@ def cross(rows, low, high):
 def replay(bundle, deck, pin_map, log, work=Path(".")):
     binary = bundle / "local/bin/ngspice"
     assert "ngspice-47" in subprocess.check_output([binary, "--version"], text=True).split()
-    pins = json.loads(pin_map.read_text())
+    structure = json.loads(pin_map.read_text())["structure"]
+    pins = structure | structure.get("settings", {}) | structure["ports"]
     assert pins["sample_ps"] == 1
     events = list(transitions(log))
     cards = []

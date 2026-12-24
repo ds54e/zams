@@ -82,6 +82,7 @@ pub struct Check {
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub margin: Option<f64>,
+    pub uncertainty: Option<f64>,
     pub unit: Option<&'static str>,
     pub point: Option<usize>,
     pub reason: Option<String>,
@@ -97,6 +98,7 @@ impl Check {
             min: None,
             max: None,
             margin: None,
+            uncertainty: None,
             unit: None,
             point: None,
             reason: None,
@@ -104,8 +106,11 @@ impl Check {
     }
     pub fn json(&self) -> String {
         use crate::json_number as n;
+        let uncertainty = self
+            .uncertainty
+            .map_or(String::new(), |u| format!(",\"uncertainty_s\":{u}"));
         format!(
-            r#"{{"name":{},"kind":{},"status":"{}","binding":{},"value":{},"unit":{},"min":{},"max":{},"margin":{},"point":{},"t_s":null,"object":null,"reason":{}}}"#,
+            r#"{{"name":{},"kind":{},"status":"{}","binding":{},"value":{},"unit":{},"min":{},"max":{},"margin":{},"point":{},"t_s":null,"object":null,"reason":{}{uncertainty}}}"#,
             quoted(&self.name),
             quoted(self.kind),
             self.exit.status(true),
@@ -185,6 +190,9 @@ pub fn phase(e: Exit) {
     }
 }
 pub fn classify(e: &(dyn std::error::Error + 'static)) -> Exit {
+    if e.to_string().contains("UNSUPPORTED_VAMS ") {
+        return Exit::Input;
+    }
     if let Some((stability, _)) = crate::orbit_diagnostic(&e.to_string()) {
         return if stability == "UNSTABLE" {
             Exit::Exec

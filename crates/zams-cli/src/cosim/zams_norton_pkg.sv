@@ -7,7 +7,7 @@
 `else
 // Scalar electrical net. Positive current flows into the mapped node.
 package zams_norton_pkg;
-  // RUNNER_V3 uses {aval,bval} per word, with bit zero in word zero.
+  // RUNNER_V4 uses {aval,bval} per word, with bit zero in word zero.
   // Keep both planes explicit for two-state simulators. Resolve equal-strength
   // drivers by collecting possible ones and zeros (X contributes to both,
   // Z contributes to neither). The operation is associative and commutative.

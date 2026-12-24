@@ -15,8 +15,7 @@ use std::{
 
 struct Bench(PathBuf);
 
-const LOGIC: &str =
-    r#"{"sample_ps":1,"a2d":[{"port":"d","node":"vdd"}],"d2a":[{"port":"y","node":"pad"}]}"#;
+const LOGIC: &str = r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"a2d":[{"port":"d","node":"vdd"}],"d2a":[{"port":"y","node":"pad"}]}}}"#;
 
 impl Bench {
     fn new(map: &str, script: &str) -> Self {
@@ -31,7 +30,7 @@ from pathlib import Path
 args = sys.argv[1:]
 with open("commands", "a") as log:
     print(" ".join(args), file=log)
-v3 = "ZAMS_COSIM_RUNNER_V3"
+v3 = "ZAMS_COSIM_RUNNER_V4"
 v1 = "ZAMS_COSIM_RUNNER_V1"
 if args[0] == "--emit-ports":
     if "VERSION" in os.environ:
@@ -176,7 +175,7 @@ fn four_state_129_bits_use_low_words_first_and_distinct_x_z_planes() {
             .join(",")
     };
     let map = format!(
-        r#"{{"sample_ps":1,"a2d":[{}],"d2a":[{}]}}"#,
+        r#"{{"schema_version":3,"structure":{{"sample_ps":1,"ports":{{"a2d":[{}],"d2a":[{}]}}}}}}"#,
         ports("a", true),
         ports("y", false)
     );
@@ -218,9 +217,9 @@ for t in range(4):
 #[test]
 fn binary64_replay_preserves_signed_zero_subnormals_max_and_payload_bits() {
     let b = Bench::new(
-        r#"{"sample_ps":1,"a2d_real":[{"port":"sample","node":"sample"}],
+        r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"a2d_real":[{"port":"sample","node":"sample"}],
         "d2a_real":[{"port":"mirror","node":"pad","r_ohm":1e308},
-                    {"port":"bits","node":"load","r_ohm":1e308}]}"#,
+                    {"port":"bits","node":"load","r_ohm":1e308}]}}}"#,
         r#"
 negotiate(2)
 assert "sample:real" in args and "bits:real" in args
@@ -271,8 +270,8 @@ for t,bits in enumerate([0x8000000000000000,1,0x7fefffffffffffff,0xbfd0123456789
 #[test]
 fn norton_pair_is_one_value_in_both_directions() {
     let b = Bench::new(
-        r#"{"sample_ps":1,"a2d_real":[{"port":"g_in","node":"sample"},{"port":"i_in","node":"vdd"}],
-    "d2a_real":[{"g_port":"g_out","j_port":"i_out","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"a2d_real":[{"port":"g_in","node":"sample"},{"port":"i_in","node":"vdd"}],
+    "d2a_real":[{"g_port":"g_out","j_port":"i_out","node":"pad"}]}}}"#,
         r#"
 negotiate(4)
 assert "g_in,i_in:norton_net" in args and "g_out,i_out:norton_net" in args
@@ -297,7 +296,7 @@ for t in range(4):
 #[test]
 fn io_udn_exchanges_voltage_and_native_norton_contribution() {
     let b = Bench::new(
-        r#"{"sample_ps":1,"io_udn":[{"port":"bias","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"io_udn":[{"port":"bias","node":"pad"}]}}}"#,
         r#"
 negotiate(6)
 assert "bias:real" in args and "bias__g,bias__j:norton_net" in args
@@ -315,10 +314,10 @@ for t in range(4):
 #[test]
 fn port_discovery_rejects_an_unsupported_runner_banner() {
     let b = Bench::new(
-        r#"{"schema_version":2,"auto_connect":true,"vdd":"vdd"}"#,
+        r#"{"schema_version":3,"structure":{"auto_connect":true,"settings":{"vdd":"vdd"}}}"#,
         "",
     );
-    for version in [None, Some("ZAMS_COSIM_RUNNER_V3")] {
+    for version in [None, Some("ZAMS_COSIM_RUNNER_V4")] {
         let mut cmd = b.command();
         cmd.env_remove("VERSION");
         if let Some(version) = version {
@@ -338,14 +337,16 @@ fn port_discovery_rejects_an_unsupported_runner_banner() {
 
 #[test]
 fn connect_map_rejects_unknown_schema_and_runner_version_fields() {
-    for (field, reason) in [
-        ("schema_version", "unsupported connect map schema_version"),
+    for (map, reason) in [
         (
-            "protocol_version",
-            "unknown connect field \"protocol_version\"",
+            LOGIC.replace("schema_version\":3", "schema_version\":4"),
+            "MAP-SCHEMA-V3",
+        ),
+        (
+            LOGIC.replacen('{', r#"{"protocol_version":3,"#, 1),
+            "/protocol_version",
         ),
     ] {
-        let map = LOGIC.replacen('{', &format!(r#"{{"{field}":3,"#), 1);
         let b = Bench::new(&map, "");
         failure(b.run(&[]), reason);
     }
@@ -364,7 +365,7 @@ fn fails_closed_on_version_capability_framing_and_child_errors() {
     for (script, reason) in [
         ("print(v1, '4301', flush=True)", "protocol mismatch"),
         ("send(b'C\\x00'); expect(b'R\\x01')", "protocol mismatch"),
-        ("sys.exit(9)", "EOF awaiting V3 layout"),
+        ("sys.exit(9)", "EOF awaiting V4 layout"),
         ("negotiate(1); input(); send(packet(b'D',0,bit(1))); input(); send(packet(b'D',3,bit(1))); sys.stdin.buffer.read(); sys.exit(9)", "exit status: 9"),
         ("send(b'C\\x10')", "protocol mismatch"),
         ("negotiate(1); input(); send(packet(b'D',0,b'R'+bytes(8)))", "type mismatch"),
@@ -404,11 +405,11 @@ mod boundary;
 
 #[test]
 fn typed_round_trip_preserves_every_bit_in_both_directions() -> Result<()> {
-    use boundary::{Binding::*, RunnerV3};
+    use boundary::{Binding::*, RunnerV4};
     let ports = vec![Logic(129), Real, Norton];
-    let host = RunnerV3 {
+    let host = RunnerV4 {
         inputs: ports.clone(),
-        offer: "ZAMS_COSIM_RUNNER_V3 07 1000 0".into(),
+        offer: "ZAMS_COSIM_RUNNER_V4 07 1000 0".into(),
         adc_indices: None,
         mapped_bits: 129,
         capture_bits: 129,
@@ -462,11 +463,11 @@ fn typed_round_trip_preserves_every_bit_in_both_directions() -> Result<()> {
         );
         assert_eq!(
             frame,
-            format!("ZAMS_COSIM_RUNNER_V3 53{payload}").as_bytes()
+            format!("ZAMS_COSIM_RUNNER_V4 53{payload}").as_bytes()
         );
-        let drive = format!("ZAMS_COSIM_RUNNER_V3 44{payload}");
+        let drive = format!("ZAMS_COSIM_RUNNER_V4 44{payload}");
         assert_eq!(
-            host.drive_frame(&mut drive.as_bytes(), u64::MAX)?,
+            host.drive_frame(&mut drive.as_bytes(), u64::MAX, &[])?,
             format!("ZAMS_COSIM {} {reply}\n", u64::MAX)
         );
     }

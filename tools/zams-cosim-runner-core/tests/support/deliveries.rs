@@ -1,11 +1,11 @@
-//! Run the existing edge and timing fixtures through the public V3 stream.
+//! Run the existing edge and timing fixtures through the public V4 stream.
 use std::{fmt::Write, process::Output};
-use zams_cosim_runner_core::{digest, FrameV3, LogicBit, LogicVector, PortValue};
+use zams_cosim_runner_core::{digest, FrameV4, LogicBit, LogicVector, PortValue};
 pub fn handshake(args: &str) -> (String, String) {
     let output = super::invoke(args, "");
     let offer = String::from_utf8(output.stdout).unwrap();
     assert!(
-        offer.starts_with("ZAMS_COSIM_RUNNER_V3 07 "),
+        offer.starts_with("ZAMS_COSIM_RUNNER_V4 07 "),
         "{args}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -86,7 +86,7 @@ pub fn execute(args: &str, stimulus: &str) -> Output {
             })
             .collect();
         times.push(tick);
-        FrameV3::Sense { tick, values }
+        FrameV4::Sense { tick, values }
             .write_line(&mut wire)
             .unwrap();
         tick = lines.next().unwrap().parse().unwrap();
@@ -99,7 +99,7 @@ pub fn execute(args: &str, stimulus: &str) -> Output {
     }
     for tick in times {
         writeln!(log, "ZAMS_COSIM {tick}").unwrap();
-        let Some(FrameV3::Drive { tick: got, values }) = FrameV3::read_line(&mut frames).unwrap()
+        let Some(FrameV4::Drive { tick: got, values }) = FrameV4::read_line(&mut frames).unwrap()
         else {
             break;
         };

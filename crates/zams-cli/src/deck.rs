@@ -1249,7 +1249,7 @@ pub(super) fn load_inputs(
     meters: bool,
     analysis: Option<&str>,
 ) -> Result<Inputs> {
-    load_inputs_with(path, flags, meters, analysis, false)
+    load_inputs_with(path, flags, meters, analysis, false, None)
 }
 
 pub(crate) fn load_cosim_inputs(
@@ -1258,7 +1258,15 @@ pub(crate) fn load_cosim_inputs(
     meters: bool,
     analysis: Option<&str>,
 ) -> Result<Inputs> {
-    load_inputs_with(path, flags, meters, analysis, true)
+    load_inputs_with(path, flags, meters, analysis, true, None)
+}
+
+pub(crate) fn load_island_inputs(
+    path: &Path,
+    flags: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<Inputs> {
+    load_inputs_with(path, flags, false, Some("tran"), true, Some(name))
 }
 
 fn load_inputs_with(
@@ -1267,6 +1275,7 @@ fn load_inputs_with(
     meters: bool,
     analysis: Option<&str>,
     check_ie_invariance: bool,
+    island: Option<&str>,
 ) -> Result<Inputs> {
     let periodic_stb = analysis == Some("stb") && flags.contains_key("--periodic");
     let sampled = match flags.get("--analysis").map(String::as_str) {
@@ -1277,7 +1286,9 @@ fn load_inputs_with(
         let path = Path::new(file)
             .canonicalize()
             .map_err(|e| format!("--parasitics {file}: {e}"))?;
-        let mut rc = if flags.contains_key("--spef") {
+        let mut rc = if let Some(name) = island {
+            crate::rc::Network::load_island(&path, name)
+        } else if flags.contains_key("--spef") {
             crate::rc::Network::load_wires(&path)
         } else if analysis == Some("sens") {
             crate::rc::Network::load_for_sens(&path)
@@ -1359,7 +1370,7 @@ impl<'a> DeckPlan<'a> {
         flags: &'a BTreeMap<String, String>,
         parasitics: Option<Arc<crate::rc::Network>>,
     ) -> Result<Self> {
-        Self::with_grid_ledger(cards, flags, parasitics, None)
+        Self::with_grid_ledger(cards, flags, parasitics, None, "tran")
     }
 
     pub fn with_grid_ledger(
@@ -1367,6 +1378,7 @@ impl<'a> DeckPlan<'a> {
         flags: &'a BTreeMap<String, String>,
         parasitics: Option<Arc<crate::rc::Network>>,
         grid: Option<&crate::front::DrawLedger>,
+        analysis: &str,
     ) -> Result<Self> {
         let spice_draws = cards.has_spice_draws();
         if flags.contains_key("--variation")
@@ -1421,7 +1433,12 @@ impl<'a> DeckPlan<'a> {
                 return Err("choose one of --typed-vams and --vams".into());
             }
             let source = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-            let law = TypedLaw::compile(&source, Path::new(path), flags.get("--top").cloned())?;
+            let law = TypedLaw::compile(
+                &source,
+                Path::new(path),
+                flags.get("--top").cloned(),
+                analysis,
+            )?;
             inputs.insert(Path::new(path).canonicalize()?);
             Some(Arc::new(law))
         } else {

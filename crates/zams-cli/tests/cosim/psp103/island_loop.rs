@@ -110,10 +110,10 @@ fn isolated_replay(b: &Bench, osdi: &Path, baseline: &str) {
     }
 
     b.put("dut.sv", &sv);
-    b.put("map.json", r#"{"islands":{"ldo":"ldo.sp"},"sample_ps":5,
+    b.put("map.json", r#"{"schema_version":3,"structure":{"islands":{"ldo":"ldo.sp"},"sample_ps":5,"ports":{
         "d2a":[{"port":"load","node":"ldo.load"}],
-        "a2d":[{"port":"good","node":"ldo.out","ref_node":"ref","vdiff_low":-0.02,"vdiff_high":-0.005}],
-        "probes":["ldo.gate"]}"#);
+        "a2d":[{"port":"good","node":"ldo.out","ref_node":"ref","vdiff_low":-0.02,"vdiff_high":-0.005}]}},"observe":{
+        "probes":["ldo.gate"]}}"#);
     let report = run(b, "isolated", osdi, "1", "uniform", &[]);
     let key = "island[ldo].accepted_steps";
     assert_eq!(count(&report, key), count(baseline, key));

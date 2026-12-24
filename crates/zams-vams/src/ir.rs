@@ -459,7 +459,7 @@ pub(crate) fn lower_stmt(
                     }
                 }
                 AnalogEvent::Timer { span, .. } => return Err(unsupported_event("timer", *span)),
-                AnalogEvent::InitialStep(span) => {
+                AnalogEvent::InitialStep { span, .. } => {
                     return Err(unsupported_event("initial_step", *span))
                 }
                 AnalogEvent::FinalStep(span) => return Err(unsupported_event("final_step", *span)),
@@ -587,7 +587,7 @@ pub(crate) fn lower_stmt(
 #[derive(Default)]
 pub(crate) struct EventValues {
     pub(crate) dir: i32,
-    time_tol: Option<f64>,
+    pub(crate) time_tol: Option<f64>,
     expr_tol: Option<f64>,
 }
 
@@ -638,7 +638,7 @@ impl AnalogEvent {
                 }
                 return Ok(EventValues::default());
             }
-            Self::InitialStep(_) | Self::FinalStep(_) => return Ok(EventValues::default()),
+            Self::InitialStep { .. } | Self::FinalStep(_) => return Ok(EventValues::default()),
         };
         Ok(EventValues {
             dir: resolve_direction(dir.filter(available), params)?,

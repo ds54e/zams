@@ -116,8 +116,8 @@ assign one_v=ee_abs(1,1.0,100.0,10e-15);
 assign mixed=ee_supply(0,0.5,100.0,10e-15);
 assign mixed=ee_abs(1,1.0,100.0,10e-15);
 endmodule",
-        r#"{"schema_version":2,"auto_connect":true,
-           "domains":{"split":{"vdd":"vdd","vss":"vss","r_off":100000}}}"#,
+        r#"{"schema_version":3,"structure":{"auto_connect":true,
+           "domains":{"split":{"vdd":"vdd","vss":"vss","r_off":100000}}}}"#,
     );
     let out = b.cosim(
         &[
@@ -155,7 +155,7 @@ R2 a 0 1k
     );
     b.dut(
         "module dut(input logic a,output logic y);assign y=~a;endmodule",
-        r#"{"vdd":"vdd","a2d":[{"port":"a","node":"a"}]}"#,
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{"a2d":[{"port":"a","node":"a"}]}}}"#,
     );
     let deck = b.read("a.sp");
     for card in [".assert", ".soa"] {
@@ -398,9 +398,9 @@ R2 c2 0 1k
         "module dut(input real vin_obs, output logic [2:0] cnt=3'd0);
             always @(vin_obs) cnt=cnt+3'd1;
          endmodule",
-        r#"{"vdd":"vdd",
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{
            "a2d_real":[{"port":"vin_obs","node":"in","levels":[0.5],"direction":"fall"}],
-           "d2a":[{"port":"cnt","nodes":["c0","c1","c2"]}]}"#,
+           "d2a":[{"port":"cnt","nodes":["c0","c1","c2"]}]}}}"#,
     );
     let probe = &["--probe", "d(cnt[0]),d(cnt[1]),d(cnt[2])"][..];
     let reference = b.cosim(&[IC, probe, &["--save-at", "5", "ic.ckp"]].concat());
@@ -454,7 +454,7 @@ fn parameterized_packed_indices_require_literal_bounds_826() {
             for span in ["[W:1]", "[0:W-1]", "[W-1:0]", "[0:4-1]"] {
                 b.dut(
                     &format!("module dut #(parameter int W=4)({dir} logic {span} bus); endmodule"),
-                    &format!(r#"{{"vdd":"vdd","{mapping}":[{{"port":"bus","nodes":["b0","b1","b2","b3"]}}]}}"#),
+                    &format!(r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":"vdd"}},"ports":{{"{mapping}":[{{"port":"bus","nodes":["b0","b1","b2","b3"]}}]}}}}}}"#),
                 );
                 let (_, err) = b.run(&[COSIM, &["--digital-backend", backend]].concat(), 3);
                 assert!(
@@ -483,7 +483,7 @@ fn packed_indices_survive_scalar_event_wave_and_vcd_paths_826() {
     ] {
         b.dut(
             &format!("module dut #(parameter A=4, W={default})(output logic {span} bus);assign bus=4'b0001;endmodule"),
-            r#"{"vdd":"vdd","d2a":[{"port":"bus","nodes":["b0","b1","b2","b3"]}]}"#,
+            r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{"d2a":[{"port":"bus","nodes":["b0","b1","b2","b3"]}]}}}"#,
         );
         let (_, err) = b.run(&[COSIM, IC].concat(), 3);
         assert!(err.contains("cannot resolve packed indices"), "{err}");
@@ -493,7 +493,7 @@ fn packed_indices_survive_scalar_event_wave_and_vcd_paths_826() {
         ("module dac #(parameter N=1)(input [N-1:0] d); endmodule
           module dut; wire [3:0] x=4'b0001; dac #(.N(4)) u(.d(x)); endmodule", "u.d"),
     ] {
-        b.dut(dut, &format!(r#"{{"vdd":"vdd","d2a":[{{"port":"{port}","nodes":["b0","b1","b2","b3"]}}]}}"#));
+        b.dut(dut, &format!(r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":"vdd"}},"ports":{{"d2a":[{{"port":"{port}","nodes":["b0","b1","b2","b3"]}}]}}}}}}"#));
         let (_, err) = b.run(&[COSIM, IC].concat(), 3);
         assert!(err.contains("literal integer bounds"), "{err}");
     }
@@ -501,7 +501,7 @@ fn packed_indices_survive_scalar_event_wave_and_vcd_paths_826() {
         let range = format!("[{left}:{right}]");
         b.dut(
             &format!("module dut(output logic {range} bus);assign bus=4'b1000;endmodule"),
-            r#"{"vdd":"vdd","d2a":[{"port":"bus","nodes":["b0","b1","b2","b3"]}]}"#,
+            r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{"d2a":[{"port":"bus","nodes":["b0","b1","b2","b3"]}]}}}"#,
         );
         let msb = format!("d(bus[{left}])");
         let lsb = format!("d(bus[{right}])");
@@ -571,7 +571,7 @@ fn logic() -> Bench {
         "module dut(input logic cmp,output logic [1:0] dac);
             assign dac=cmp?2'b10:2'b01;
          endmodule",
-        r#"{"vdd":"vdd","a2d":[{"port":"cmp","node":"in"}],"d2a":[{"port":"dac","nodes":["b0","b1"]}]}"#);
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{"a2d":[{"port":"cmp","node":"in"}],"d2a":[{"port":"dac","nodes":["b0","b1"]}]}}}"#);
     b.write(
         "dut.veryl",
         "module dut (cmp: input logic, dac: output logic<2>,) {
@@ -632,7 +632,7 @@ R1 out 0 1k
     );
     b.dut(
         "module dut(output logic y);assign y=1'b1;endmodule",
-        r#"{"vdd":"vdd","d2a":[{"port":"y","node":"out"}]}"#,
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{"d2a":[{"port":"y","node":"out"}]}}}"#,
     );
     let args = [IC, &["--probe", "v(out),v_mid"]].concat();
     let out = b.cosim(&[args.as_slice(), &["--no-wave"]].concat());

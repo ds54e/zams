@@ -58,7 +58,7 @@ fn failed_probes_and_unknown_port_banners_cannot_downgrade_to_v1() {
     .unwrap();
     fs::write(
         dir.join("map.json"),
-        r#"{"sample_ps":1,"d2a":[{"port":"y","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"d2a":[{"port":"y","node":"pad"}]}}}"#,
     )
     .unwrap();
     for (probe, version, status, extra) in [

@@ -33,7 +33,7 @@ fn simulate(b: &Bench, tag: &str, mode: &str, grid: &str, islands: &[&str]) {
     b.put(
         "inputs/map.json",
         &format!(
-            r#"{{{decks}"sample_ps":9,"d2a":[{}],"a2d":[{}]}}"#,
+            r#"{{"schema_version":3,"structure":{{{decks}"sample_ps":9,"ports":{{"d2a":[{}],"a2d":[{}]}}}}}}"#,
             drives.join(","),
             senses.join(",")
         ),
@@ -169,7 +169,7 @@ fn island_map_rejects_ambiguous_nodes_and_cross_island_rails() {
         b.put(
             "map.json",
             &format!(
-                r#"{{"islands":{{"one":"rc.sp","two":"rc.sp"}},"a2d":[{{"port":"a",{pin}}}]}}"#
+                r#"{{"schema_version":3,"structure":{{"islands":{{"one":"rc.sp","two":"rc.sp"}},"ports":{{"a2d":[{{"port":"a",{pin}}}]}}}}}}"#
             ),
         );
         let out = b.run(&[
@@ -199,7 +199,7 @@ fn hierarchical_node_and_named_island_require_an_unambiguous_owner() {
     let map = |pin: &str| {
         b.put(
             "map.json",
-            &format!(r#"{{"islands":{{"x1":"other.sp"}},"a2d":[{{"port":"a",{pin}}}]}}"#),
+            &format!(r#"{{"schema_version":3,"structure":{{"islands":{{"x1":"other.sp"}},"ports":{{"a2d":[{{"port":"a",{pin}}}]}}}}}}"#),
         )
     };
     map(r#""node":"x1.out""#);
@@ -260,7 +260,7 @@ run tran stop=10p",
     );
     b.put(
         "map.json",
-        r#"{"islands":{"x1":"other.sp"},"a2d":[{"port":"a","node":"x1.out"}]}"#,
+        r#"{"schema_version":3,"structure":{"islands":{"x1":"other.sp"},"ports":{"a2d":[{"port":"a","node":"x1.out"}]}}}"#,
     );
     let out = success(b.cosim_top(
         "main.sp",
@@ -299,7 +299,7 @@ run tran stop=10p",
     );
     b.put(
         "map.json",
-        r#"{"islands":{"x1":"other.sp"},"domains":{"core":{"vdd":"vdd","vss":"0"},"aux":{"vdd":"x1.vdd","vss":"0"}},"a2d":[{"port":"a","node":"x1.out"}]}"#,
+        r#"{"schema_version":3,"structure":{"islands":{"x1":"other.sp"},"domains":{"core":{"vdd":"vdd","vss":"0"},"aux":{"vdd":"x1.vdd","vss":"0"}},"ports":{"a2d":[{"port":"a","node":"x1.out"}]}}}"#,
     );
     let out = success(b.cosim_top(
         "main.sp",
@@ -335,7 +335,7 @@ run tran stop=10p",
     );
     b.put(
         "map.json",
-        r#"{"islands":{"x1":"other.sp"},"domains":{"core":{"vdd":"vdd","vss":"0"},"aux":{"vdd":"x1.vi","vss":"x1.ss"}},"a2d":[{"port":"a","island":"x1","node":"sig","vdd":"vi"}]}"#,
+        r#"{"schema_version":3,"structure":{"islands":{"x1":"other.sp"},"domains":{"core":{"vdd":"vdd","vss":"0"},"aux":{"vdd":"x1.vi","vss":"x1.ss"}},"ports":{"a2d":[{"port":"a","island":"x1","node":"sig","vdd":"vi"}]}}}"#,
     );
     let out = success(b.cosim_top(
         "main.sp",
@@ -373,7 +373,7 @@ fn parasitics_require_one_loaded_island() {
     b.put("dut.sv", "module dut(input a); endmodule");
     b.put(
         "map.json",
-        r#"{"islands":{"one":"one.sp"},"a2d":[{"port":"a","node":"one.out"}]}"#,
+        r#"{"schema_version":3,"structure":{"islands":{"one":"one.sp"},"ports":{"a2d":[{"port":"a","node":"one.out"}]}}}"#,
     );
     let args = ["--parasitics", "load.dspf"];
     let out = b.cosim_top("two.sp", "dut", &args);
@@ -391,7 +391,7 @@ fn parasitics_require_one_loaded_island() {
 fn fine_uniform_grid_is_batched_across_quiet_islands() {
     let b = Bench::new();
     b.put("dut.sv", "module dut(input a); endmodule");
-    b.put("map.json", r#"{"islands":{"a":"ramp.sp","b":"quiet.sp"},"sample_ps":1,"a2d":[{"port":"a","node":"a.vdd"}],"probes":["a.ramp","b.out"]}"#);
+    b.put("map.json", r#"{"schema_version":3,"structure":{"islands":{"a":"ramp.sp","b":"quiet.sp"},"sample_ps":1,"ports":{"a2d":[{"port":"a","node":"a.vdd"}]}},"observe":{"probes":["a.ramp","b.out"]}}"#);
     b.put(
         "ramp.sp",
         "ramp\nVdd vdd 0 1\nVr ramp 0 PWL(0 0 64n 1)\n.tran 9n 64n 0 9n",
@@ -424,7 +424,10 @@ fn a_supply_alias_on_the_first_pin_keeps_the_rail_column_name() {
         "deck.sp",
         "supplies\nVdd vdd 0 1\nR1 vdd 0 1k\n.tran 1p 10p\n.end",
     );
-    b.put("map.json", r#"{"a2d":[{"port":"zero","node":"gnd"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"zero","node":"gnd"}]}}}"#,
+    );
     b.put("dut.sv", "module dut(input zero); endmodule");
     success(b.cosim_top("deck.sp", "dut", &[]));
     assert_eq!(
@@ -482,7 +485,7 @@ endmodule",
         let fields =
             |f: &dyn Fn(&str) -> String| names.iter().map(|n| f(n)).collect::<Vec<_>>().join(",");
         format!(
-            r#"{{"islands":{{{}}},"sample_ps":10,"d2a":[{}],"a2d":[{}]}}"#,
+            r#"{{"schema_version":3,"structure":{{"islands":{{{}}},"sample_ps":10,"ports":{{"d2a":[{}],"a2d":[{}]}}}}}}"#,
             fields(&|n| format!(r#""{n}":"{n}.sp""#)),
             fields(&|n| format!(r#"{{"port":"{n}","node":"{n}.pad"}}"#)),
             fields(&|n| format!(r#"{{"port":"s{n}","node":"{n}.out"}}"#))
@@ -592,7 +595,7 @@ fn structural_report_distinguishes_implicit_rails_from_probes() {
         "b.sp",
         "ramped rail\nVdd 0 vdd PWL(0 -1 4p -1.2)\nRo out vdd 10\n.tran 1p 8p",
     );
-    let map = r#"{"islands":{"a":"a.sp","b":"b.sp"},"vss":"a.vss","a2d":[{"port":"sense","node":"a.a"}]}"#;
+    let map = r#"{"schema_version":3,"structure":{"islands":{"a":"a.sp","b":"b.sp"},"settings":{"vss":"a.vss"},"ports":{"a2d":[{"port":"sense","node":"a.a"}]}}}"#;
     b.put("map.json", map);
     let cold = success(named_run(&b, "cold", &[]));
     let report = success(named_run(&b, "inspect", &["--islands"]));
@@ -616,9 +619,13 @@ fn structural_report_distinguishes_implicit_rails_from_probes() {
         b.put(
             "map.json",
             &match origin {
-                "map" => map.replacen('{', r#"{"probes":["a.vdd"],"#, 1),
+                "map" => map.replacen('{', r#"{"observe":{"probes":["a.vdd"]},"#, 1),
                 "receiver" => map.replace("a.a", "a.vdd"),
-                "jitter" => map.replacen('{', r#"{"jitter":{"node":"a.vdd","period_ps":2},"#, 1),
+                "jitter" => map.replacen(
+                    '{',
+                    r#"{"report":{"jitter":{"node":"a.vdd","period_ps":2}},"#,
+                    1,
+                ),
                 _ => map.into(),
             },
         );
@@ -661,10 +668,10 @@ Rs solo 0 1k
 .meas tran delay trig v(m) val=1 rise=1 targ v(solo) val=1 rise=1
 .end",
     );
-    let map = r#"{"islands":{"one":"one.sp"},"a2d":[
+    let map = r#"{"schema_version":3,"structure":{"islands":{"one":"one.sp"},"ports":{"a2d":[
         {"port":"ratio","node":"p","vdd":"hi","vss":"lo"},
         {"port":"diff","node":"n","ref_node":"p","vdiff_low":-0.1,"vdiff_high":0.1},
-        {"port":"independent","node":"solo"}]}"#;
+        {"port":"independent","node":"solo"}]}}}"#;
     b.put("map.json", map);
     for (tag, flags) in [
         ("bare", &["--islands"][..]),
@@ -692,7 +699,7 @@ Rs solo 0 1k
         "map.json",
         &map.replacen(
             '{',
-            r#"{"jitter":{"node":"one.m","ref_node":"one.solo","period_ps":2},"#,
+            r#"{"report":{"jitter":{"node":"one.m","ref_node":"one.solo","period_ps":2}},"#,
             1,
         ),
     );
@@ -715,11 +722,11 @@ fn unqualified_domain_and_rule_rails_resolve_in_their_own_islands() {
     b.put("core.sp", "core\nVdd vc 0 1\nVout out 0 0.9\n.tran 1p 10p");
     b.put("io.sp", "io\nVdd vi 0 2\nVout out 0 0.2\n.tran 1p 10p");
     b.put("dut.sv", "module dut(input a, b); endmodule");
-    let map = r#"{"islands":{"core":"core.sp","io":"io.sp"},
+    let map = r#"{"schema_version":3,"structure":{"islands":{"core":"core.sp","io":"io.sp"},
         "domains":{"logic":{"vdd":"vc","vss":"0"}},
-        "rules":{"pad":{"vdd":"vi","vss":"0"}},
+        "rules":{"pad":{"vdd":"vi","vss":"0"}},"ports":{
         "a2d":[{"port":"a","node":"core.out","domain":"logic"},
-               {"port":"b","node":"io.out","rule":"pad"}]}"#;
+               {"port":"b","node":"io.out","rule":"pad"}]}}}"#;
     let run = |map: &str| {
         b.put("map.json", map);
         b.run(&[
@@ -759,11 +766,11 @@ module dut(input sense, output reg drive);
 initial begin drive=0; #4 drive=1; #5 drive=0; end
 endmodule",
     );
-    let map = r#"{"islands":{"Core":"core.sp","IO":"io.sp"},"sample_ps":1,
-        "domains":{"logic":{"vdd":"rail","vss":"0"}},
+    let map = r#"{"schema_version":3,"structure":{"islands":{"Core":"core.sp","IO":"io.sp"},"sample_ps":1,
+        "domains":{"logic":{"vdd":"rail","vss":"0"}},"ports":{
         "a2d":[{"port":"sense","node":"Core.out","domain":"logic"}],
-        "d2a":[{"port":"drive","node":"IO.rail"}],
-        "probes":["V(Core.ref)","v(Core.out,ref)"]}"#;
+        "d2a":[{"port":"drive","node":"IO.rail"}]}},"observe":{
+        "probes":["V(Core.ref)","v(Core.out,ref)"]}}"#;
     b.put("map.json", map);
     let flags = [
         "--probe",

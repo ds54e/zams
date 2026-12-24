@@ -99,14 +99,14 @@ fn run(backend: &str, bin: PathBuf, sync: &str) -> Vec<u8> {
         "map.json",
         &format!(
             r#"{{
-        "portable_udn":{portable},
+        "schema_version":3,"structure":{{"portable_udn":{portable},"ports":{{
         "a2d":[{{"port":"rx","nodes":{senses:?},"x_policy":"x"}}],
         "d2a":[{{"port":"bus","nodes":{nodes:?},"tr_ps":0}}],
         "a2d_real":[{{"port":"near_one","node":"vin"}}],
         "d2a_real":[{{"port":"echo","node":"a","r_ohm":10}},
                     {{"port":"raw","node":"b","r_ohm":10}}],
         {net}
-    }}"#
+    }}}}}}"#
         ),
     );
     put("dut.sv", &design(backend, portable));

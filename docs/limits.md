@@ -6,7 +6,7 @@
 | `legacy v1 check manifest` | Old qualification input | Set `"schema_version": 2` and convert tolerances to [unit-specific fields](cli.md#check-manifest-v2) |
 | `meas requires min/max or target with abs_tol and/or rel_tol` | Incomplete or mixed bound | Use `{"name":"delay","min":0,"max":1e-9}` for a delay in seconds |
 | `empty waveform window` | No sample in the query interval | Widen the bounds to a saved timestamp or use `wave zoom --wave-in FILE.zwf` with probe and bounds for a count |
-| `connect map schema_version 2 requires auto_connect, domains or v2 settings` | Plain legacy bindings tagged v2 | Remove the version field for [v1 defaults](cosim.md#pin-map) |
+| `MAP-SCHEMA-V3` | Old or misplaced connection fields | Follow the JSON Pointer diagnostics and use the [v3 map sections](cosim.md#pin-map) |
 | `unknown or removed solver environment override` | Unrecognized MX variable | Unset the named variable, even if its value is zero |
 | `invalid solver environment override` | Unsupported value | Unset the variable to restore the [default](#mx-solver-settings) |
 | `.tran exceeds point limit` | Stop divided by step exceeds 100 million | For a 200 µs stop use `.tran 2p 200u` or shorten the interval |
@@ -15,6 +15,12 @@
 | `incompatible charge and algebraic constraints` | Forced initial conditions conflict with ideal drives | Check for conflicting voltages. If a ring still fails, try the [pulse below](#transient-ic-and-uic-on-foundry-osdi-mos-circuits) |
 | `underdetermined jump state` | Startup leaves unconstrained storage | Check DC paths with `zams why --netlist ring.sp --analysis jump` and remove forced startup |
 | `Newton iteration limit` | Nonlinear solve failed | Run `zams why --netlist ring.sp --live` and inspect the reported sources |
+
+## Typed Verilog-AMS
+
+`--typed-vams` needs discrete `transition` inputs, constant `idt` ICs
+and bare `@(initial_step)`. OP/DC/AC freeze timers and crossings and
+reject `above` and startup voltage reads. `UNSUPPORTED_VAMS` exits 3.
 
 ## Transient `.ic` and `uic` on foundry OSDI MOS circuits
 
@@ -240,7 +246,7 @@ Leave `ZAMS_OSDI_BATCH` unset. The Berkeley BSIM4 adapter batches by default. Fo
 ## External digital controllers
 
 The [Veryl and Celox runners](cosim.md) execute zero-delay RTL and require
-`ZAMS_COSIM_RUNNER_V3`. Both support wide four-state logic, binary64
+`ZAMS_COSIM_RUNNER_V4`. Both support wide four-state logic, binary64
 carriers and Norton contributions. Celox accepts one direct scalar
 electrical driver per pad. See [EEnet bounds](cosim.md#supply-aware-eenet-pads).
 Raw bidirectional wires and VPI synchronization remain Xezim/Icarus

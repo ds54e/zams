@@ -27,9 +27,9 @@ module sar(input real unused, sample, output real drive,
 endmodule
 "#;
 
-const MAP: &str = r#"{
+const MAP: &str = r#"{"schema_version":3,"structure":{
   "instance":"top.Xcore.u",
-  "domains":{"top.Xcore":{"vdd":"dd","vss":"0"}},
+  "domains":{"top.Xcore":{"vdd":"dd","vss":"0"}},"ports":{
   "acmi":[
     {"port":"ee","node":"ee"},
     {"port":"sample","node":"analog_in"},
@@ -39,7 +39,7 @@ const MAP: &str = r#"{
     {"port":"rx","node":"dd"},
     {"port":"data","nodes":["bit0","bit1"]}
   ]
-}"#;
+}}}"#;
 
 #[test]
 fn mixed_acmi_matches_across_backends_and_worker_counts() {
@@ -144,9 +144,9 @@ run tran stop=6p"
     );
     // Neither domain is named after the island. Resolve unqualified rail
     // names using the deck that owns each bit, including the unnamed root.
-    let map = r#"{"islands":{"aux":"io.scs"},
-      "domains":{"core":{"vdd":"vcore","vss":"0"},"io":{"vdd":"vio","vss":"0"}},
-      "acmi":[{"port":"rx","nodes":["aux.sig","sig"],"instance":"top.cluster.u.pad"}]}"#;
+    let map = r#"{"schema_version":3,"structure":{"islands":{"aux":"io.scs"},
+      "domains":{"core":{"vdd":"vcore","vss":"0"},"io":{"vdd":"vio","vss":"0"}},"ports":{
+      "acmi":[{"port":"rx","nodes":["aux.sig","sig"],"instance":"top.cluster.u.pad"}]}}}"#;
     b.put("map.json", map);
     let report = || success(b.cosim("root.scs", &["--config", "cfg.json", "--ie-report"]));
     let first = report();
@@ -203,7 +203,7 @@ fn acmi_rejects_bad_shapes_before_printing_a_partial_report() {
         );
         b.put(
             "map.json",
-            &format!(r#"{{"acmi":[{{"port":"valid","node":"c"}},{{{pin}}}]}}"#),
+            &format!(r#"{{"schema_version":3,"structure":{{"ports":{{"acmi":[{{"port":"valid","node":"c"}},{{{pin}}}]}}}}}}"#),
         );
         let out = b.run(&[
             "cosim",
@@ -235,7 +235,13 @@ fn acmi_report_is_independent_of_object_order_and_keeps_pad_and_real_settings() 
     ];
     for format in ["table", "json"] {
         let report = |fields: &[&str]| {
-            b.put("map.json", &format!("{{{}}}", fields.join(",")));
+            b.put(
+                "map.json",
+                &format!(
+                    r#"{{"schema_version":3,"structure":{{"ports":{{{}}}}}}}"#,
+                    fields.join(",")
+                ),
+            );
             success(b.run(&[
                 "cosim",
                 "--ie-report",
@@ -286,8 +292,8 @@ run tran stop=5p"
     }
     b.put(
         "map.json",
-        r#"{"islands":{"aux":"b.scs"},
-      "acmi":[{"port":"pad","nodes":["aux.p","p"]}]}"#,
+        r#"{"schema_version":3,"structure":{"islands":{"aux":"b.scs"},"ports":{
+      "acmi":[{"port":"pad","nodes":["aux.p","p"]}]}}}"#,
     );
     b.put(
         "dut.sv",

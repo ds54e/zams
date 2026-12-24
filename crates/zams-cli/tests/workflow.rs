@@ -1700,6 +1700,44 @@ C1 out 0 1p
 }
 
 #[test]
+fn trbdf2_trtol_controls_rc_steps() {
+    let f = Fixture::new();
+    let run = |option: &str| {
+        fs::write(f.0.join("bench.sp"), format!(
+            "RC discharge\nR1 p 0 1k\nC1 p 0 1p\n.ic V(p)=1\n.options method=trbdf2 {option}\n.tran 1n 5n\n.end"
+        )).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&f.0)
+            .args([
+                "sim",
+                "--netlist",
+                "bench.sp",
+                "--probe",
+                "v(p)",
+                "--profile",
+            ])
+            .output()
+            .unwrap();
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{log}");
+        (
+            log_field(&log, "accepted=").parse::<u64>().unwrap(),
+            log_field(&log, "trajectory_hash=").to_owned(),
+        )
+    };
+    let default = run("");
+    assert_eq!(default, run("trtol=1.0"));
+    let tight = run("trtol=0.01");
+    let loose = run("trtol=7");
+    assert!(
+        tight.0 > default.0 && default.0 > loose.0,
+        "{tight:?} {default:?} {loose:?}"
+    );
+    assert_ne!(tight.1, default.1);
+    assert_ne!(loose.1, default.1);
+}
+
+#[test]
 fn mx_ringing_retries_without_probes_and_replays_across_workers() {
     let f = Fixture::new();
     // The first coarse Trap step crosses zero on this free discharge.

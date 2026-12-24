@@ -28,7 +28,8 @@ def main():
     assert "ngspice-47" in subprocess.check_output([binary, "--version"], text=True).split()
 
     log = list(transitions(Path(sys.argv[1])))
-    mapping = json.loads(Path("map.json").read_text())
+    structure = json.loads(Path("map.json").read_text())["structure"]
+    mapping = structure["settings"] | structure["ports"]
     cards = []
     released = 1 / mapping["rz"]
     for pin in mapping["io"]:

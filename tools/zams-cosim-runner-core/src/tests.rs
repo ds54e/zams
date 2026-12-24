@@ -93,7 +93,7 @@ fn protocol_probe_skips_loader_and_emit_ports_preserves_declaration_order() {
         panic!("probe loaded design")
     })
     .unwrap();
-    assert_eq!(out, b"ZAMS_COSIM_RUNNER_V3\n");
+    assert_eq!(out, b"ZAMS_COSIM_RUNNER_V4\n");
     for (args, lang) in [
         ("--lang sv --top Sar11", Language::Sv),
         ("--lang veryl -s Sar11", Language::Veryl),
@@ -1026,8 +1026,8 @@ fn truncated_private_renewal_never_opens_a_public_sample() {
 
 #[test]
 fn v1_remains_the_default_with_unchanged_framing() -> Result<()> {
-    assert_eq!(PROTOCOL, "ZAMS_COSIM_RUNNER_V3");
-    assert_eq!(sar("--protocol", "")?, "ZAMS_COSIM_RUNNER_V3\n");
+    assert_eq!(PROTOCOL, "ZAMS_COSIM_RUNNER_V4");
+    assert_eq!(sar("--protocol", "")?, "ZAMS_COSIM_RUNNER_V4\n");
     assert_eq!(
         sar(&EVENT.replace("--stop 17", "--stop 0"), "0000\n0\n")?,
         "ZAMS_COSIM 0\nZAMS_COSIM 0 000000000000 0 00000000000\n"
@@ -1036,7 +1036,7 @@ fn v1_remains_the_default_with_unchanged_framing() -> Result<()> {
         sar(PIPE, "save_state\n")?,
         "state 5a43523320636630363031323032303061613365340a32396133343363306635306339356139\n"
     );
-    assert!(sar(PIPE, "ZAMS_COSIM_RUNNER_V3 430f\n").is_err());
+    assert!(sar(PIPE, "ZAMS_COSIM_RUNNER_V4 430f\n").is_err());
     Ok(())
 }
 
@@ -1044,19 +1044,19 @@ mod v2 {
     use super::*;
     use ProtocolCapabilities as Caps;
 
-    fn line(frame: &FrameV3) -> Vec<u8> {
+    fn line(frame: &FrameV4) -> Vec<u8> {
         let mut bytes = Vec::new();
         frame.write_line(&mut bytes).unwrap();
         bytes
     }
 
-    fn round_trip(frame: FrameV3) -> FrameV3 {
+    fn round_trip(frame: FrameV4) -> FrameV4 {
         let bytes = frame.encode().unwrap();
-        assert_eq!(FrameV3::decode(&bytes).unwrap(), frame);
+        assert_eq!(FrameV4::decode(&bytes).unwrap(), frame);
         let wire = line(&frame);
         let mut input = wire.as_slice();
-        let decoded = FrameV3::read_line(&mut input).unwrap().unwrap();
-        assert!(FrameV3::read_line(&mut input).unwrap().is_none());
+        let decoded = FrameV4::read_line(&mut input).unwrap().unwrap();
+        assert!(FrameV4::read_line(&mut input).unwrap().is_none());
         assert_eq!(decoded, frame);
         assert_eq!(decoded.encode().unwrap(), bytes);
         assert_eq!(line(&decoded), wire);
@@ -1088,7 +1088,7 @@ mod v2 {
             }
             let bits = LogicVector::new(width, aval, bval.clone())?;
             assert_eq!(bits, LogicVector::from_veryl(width, veryl, bval)?);
-            let FrameV3::Sense { values, .. } = round_trip(FrameV3::Sense {
+            let FrameV4::Sense { values, .. } = round_trip(FrameV4::Sense {
                 tick: u64::MAX,
                 values: vec![PortValue::Logic(bits)],
             }) else {
@@ -1115,7 +1115,7 @@ mod v2 {
             g_eq: f64::from_bits(1),
             i_eq: -0.0,
         };
-        let frame = FrameV3::Drive {
+        let frame = FrameV4::Drive {
             tick: 42,
             values: vec![
                 PortValue::Real(-0.0),
@@ -1135,7 +1135,7 @@ mod v2 {
         assert_eq!(
             line(&frame),
             concat!(
-                "ZAMS_COSIM_RUNNER_V3 44",
+                "ZAMS_COSIM_RUNNER_V4 44",
                 "000000000000002a",
                 "00000006",
                 "528000000000000000",
@@ -1147,7 +1147,7 @@ mod v2 {
             )
             .as_bytes()
         );
-        let FrameV3::Drive { values, .. } = round_trip(frame) else {
+        let FrameV4::Drive { values, .. } = round_trip(frame) else {
             unreachable!()
         };
         use PortValue::{Norton, Real};
@@ -1178,7 +1178,7 @@ mod v2 {
     #[test]
     fn reject_invalid_analog_values_on_both_sides_of_codec() {
         let reject = |value: PortValue, field: usize, invalid: f64| {
-            let frame = FrameV3::Drive {
+            let frame = FrameV4::Drive {
                 tick: 0,
                 values: vec![value.clone()],
             };
@@ -1190,7 +1190,7 @@ mod v2 {
                 PortValue::Real(_) => PortValue::Real(0.0),
                 _ => PortValue::Norton(NortonNet::OPEN),
             };
-            let mut bytes = FrameV3::Drive {
+            let mut bytes = FrameV4::Drive {
                 tick: 0,
                 values: vec![valid],
             }
@@ -1198,7 +1198,7 @@ mod v2 {
             .unwrap();
             let offset = 1 + 8 + 4 + 1 + field * 8;
             bytes[offset..offset + 8].copy_from_slice(&invalid.to_be_bytes());
-            assert!(FrameV3::decode(&bytes).is_err());
+            assert!(FrameV4::decode(&bytes).is_err());
         };
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             reject(PortValue::Real(bad), 0, bad);
@@ -1237,7 +1237,7 @@ mod v2 {
 
     #[test]
     fn checkpoint_replays_the_exact_boundary_and_rejects_wrong_versions() -> Result<()> {
-        let state = CheckpointV3 {
+        let state = CheckpointV4 {
             tick: 123,
             sense: vec![
                 PortValue::Logic(LogicVector::new(65, vec![6, 1], vec![12, 1])?),
@@ -1254,19 +1254,19 @@ mod v2 {
                 PortValue::Real(f64::MAX),
             ],
         };
-        let checkpoint = FrameV3::Checkpoint(state.clone());
+        let checkpoint = FrameV4::Checkpoint(state.clone());
         let mut bytes = checkpoint.encode()?;
         assert_eq!(&bytes[..2], b"K\x03");
-        let FrameV3::Checkpoint(restored) = round_trip(checkpoint) else {
+        let FrameV4::Checkpoint(restored) = round_trip(checkpoint) else {
             unreachable!()
         };
-        let replay = |s: CheckpointV3| {
+        let replay = |s: CheckpointV4| {
             [
-                line(&FrameV3::Sense {
+                line(&FrameV4::Sense {
                     tick: s.tick,
                     values: s.sense,
                 }),
-                line(&FrameV3::Drive {
+                line(&FrameV4::Drive {
                     tick: s.tick,
                     values: s.drive,
                 }),
@@ -1274,10 +1274,10 @@ mod v2 {
         };
         assert_eq!(replay(state), replay(restored));
         for len in 0..bytes.len() {
-            assert!(FrameV3::decode(&bytes[..len]).is_err());
+            assert!(FrameV4::decode(&bytes[..len]).is_err());
         }
         bytes[1] = 2;
-        assert!(FrameV3::decode(&bytes).is_err());
+        assert!(FrameV4::decode(&bytes).is_err());
         Ok(())
     }
 
@@ -1294,10 +1294,10 @@ mod v2 {
         ] {
             let mut request = vec![];
             assert!(
-                BridgeV3::connect(format!("{bad}\n").as_bytes(), &mut request, &offer).is_err()
+                BridgeV4::connect(format!("{bad}\n").as_bytes(), &mut request, &offer).is_err()
             );
             assert!(request.is_empty());
-            assert!(BridgeV3::accept(format!("{bad}\n").as_bytes(), Vec::new(), &offer).is_err());
+            assert!(BridgeV4::accept(format!("{bad}\n").as_bytes(), Vec::new(), &offer).is_err());
         }
     }
 
@@ -1310,17 +1310,17 @@ mod v2 {
             assert_eq!(bits.bit(i), Some(b));
         }
         let values = vec![PortValue::Logic(bits)];
-        let sense = FrameV3::Sense {
+        let sense = FrameV4::Sense {
             tick: 7,
             values: values.clone(),
         };
-        let drive = FrameV3::Drive { tick: 7, values };
+        let drive = FrameV4::Drive { tick: 7, values };
         let input = [format!("{digest}\n").into_bytes(), line(&sense)].concat();
         let mut out = vec![];
-        let mut runner = BridgeV3::accept(input.as_slice(), &mut out, &offer)?;
+        let mut runner = BridgeV4::accept(input.as_slice(), &mut out, &offer)?;
         assert_eq!(runner.receive()?, Some(sense));
         runner.send(&drive)?;
-        let mut host = BridgeV3::connect(out.as_slice(), Vec::new(), &offer)?;
+        let mut host = BridgeV4::connect(out.as_slice(), Vec::new(), &offer)?;
         assert_eq!(host.receive()?, Some(drive));
         Ok(())
     }
@@ -1329,13 +1329,13 @@ mod v2 {
     fn negotiated_subset_applies_to_send_receive_and_checkpoints() -> Result<()> {
         let offer = layout::offer(1000, false, &[], &[]);
         let mut wire = format!("{}\n", digest(&offer)).into_bytes();
-        let bad = FrameV3::Checkpoint(CheckpointV3 {
+        let bad = FrameV4::Checkpoint(CheckpointV4 {
             tick: 0,
             sense: vec![],
             drive: vec![],
         });
         bad.write_line(&mut wire)?;
-        let mut runner = BridgeV3::accept(wire.as_slice(), Vec::new(), &offer)?;
+        let mut runner = BridgeV4::accept(wire.as_slice(), Vec::new(), &offer)?;
         assert!(runner.receive().is_err());
         assert!(runner.send(&bad).is_err());
         assert!(Caps::TWO_STATE_ONLY.negotiate(Caps::FULL).is_err());
@@ -1350,28 +1350,28 @@ mod v2 {
         assert!(LogicVector::new(65, vec![0, 0], vec![0, 2]).is_err());
         for bad in [
             "ZAMS_COSIM_RUNNER_V2 4300\n",
-            "ZAMS_COSIM_RUNNER_V3 4300",
-            "ZAMS_COSIM_RUNNER_V3 4300\r\n",
-            "ZAMS_COSIM_RUNNER_V3 430F\n",
-            "ZAMS_COSIM_RUNNER_V3 430\n",
-            "ZAMS_COSIM_RUNNER_V3  4300\n",
-            "ZAMS_COSIM_RUNNER_V3 4310\n",
-            "ZAMS_COSIM_RUNNER_V3 430000\n",
-            "ZAMS_COSIM_RUNNER_V3 ff\n",
+            "ZAMS_COSIM_RUNNER_V4 4300",
+            "ZAMS_COSIM_RUNNER_V4 4300\r\n",
+            "ZAMS_COSIM_RUNNER_V4 430F\n",
+            "ZAMS_COSIM_RUNNER_V4 430\n",
+            "ZAMS_COSIM_RUNNER_V4  4300\n",
+            "ZAMS_COSIM_RUNNER_V4 4310\n",
+            "ZAMS_COSIM_RUNNER_V4 430000\n",
+            "ZAMS_COSIM_RUNNER_V4 ff\n",
         ] {
-            assert!(FrameV3::read_line(&mut bad.as_bytes()).is_err(), "{bad:?}");
+            assert!(FrameV4::read_line(&mut bad.as_bytes()).is_err(), "{bad:?}");
         }
-        let mut bytes = FrameV3::Sense {
+        let mut bytes = FrameV4::Sense {
             tick: 0,
             values: vec![PortValue::Logic(LogicVector::new(1, vec![1], vec![1])?)],
         }
         .encode()?;
         *bytes.last_mut().unwrap() = 2;
-        assert!(FrameV3::decode(&bytes).is_err());
+        assert!(FrameV4::decode(&bytes).is_err());
         bytes[14..18].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(FrameV3::decode(&bytes).is_err());
+        assert!(FrameV4::decode(&bytes).is_err());
         bytes[9..13].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(FrameV3::decode(&bytes).is_err());
+        assert!(FrameV4::decode(&bytes).is_err());
         Ok(())
     }
 }
@@ -1458,21 +1458,30 @@ fn both_transports_fire_initial_edges_once_and_preserve_masks() -> Result<()> {
             (0, 0, 2),
         ];
         for (tick, (a, b, _)) in samples.into_iter().enumerate() {
-            FrameV3::Sense {
+            FrameV4::Sense {
                 tick: tick as u64,
                 values: vec![PortValue::Logic(LogicVector::new(1, vec![a], vec![b])?)],
             }
             .write_line(&mut input)?;
         }
         let mut out = Vec::new();
-        typed::run_stream(probe(), 1000, None, None, false, input.as_slice(), &mut out)?;
+        typed::run_stream(
+            probe(),
+            1000,
+            None,
+            None,
+            false,
+            false,
+            (&[], false, || Ok(probe())),
+            (input.as_slice(), &mut out),
+        )?;
         let mut frames = out
             .strip_prefix(format!("{offer}\n{hash}\n").as_bytes())
             .unwrap();
         for (tick, (_, _, expected)) in samples.into_iter().enumerate() {
             assert_eq!(
-                FrameV3::read_line(&mut frames)?,
-                Some(FrameV3::Drive {
+                FrameV4::read_line(&mut frames)?,
+                Some(FrameV4::Drive {
                     tick: tick as u64,
                     values: vec![PortValue::Logic(LogicVector::new(
                         2,
@@ -1522,7 +1531,7 @@ fn standalone_overflow_only_rejects_save_and_restore_restarts_history() -> Resul
 
 #[test]
 fn shared_v3_golden() -> Result<()> {
-    let frame = FrameV3::Drive {
+    let frame = FrameV4::Drive {
         tick: 42,
         values: vec![
             PortValue::Logic(LogicVector::new(
@@ -1543,7 +1552,36 @@ fn shared_v3_golden() -> Result<()> {
     frame.write_line(&mut bytes)?;
     assert_eq!(
         bytes,
-        include_bytes!("../../../crates/zams-cli/src/cosim/v3.golden")
+        include_bytes!("../../../crates/zams-cli/src/cosim/v4.golden")
     );
+    Ok(())
+}
+
+#[test]
+fn multi_island_requires_explicit_v3_opt_in() -> Result<()> {
+    let full = ProtocolCapabilities::FULL;
+    assert_eq!(full.flags(), 0x77);
+    let legacy = ProtocolCapabilities {
+        multi_island: false,
+        ..full
+    };
+    assert!(legacy
+        .negotiate(full)
+        .unwrap_err()
+        .to_string()
+        .contains("multi_island"));
+    assert_eq!(full.negotiate(legacy)?, legacy);
+    for (enabled, mask) in [(false, "07"), (true, "17")] {
+        let offer = layout::offer_with_islands(1000, false, &[], &[], enabled);
+        assert_eq!(offer, format!("{PROTOCOL_V4} {mask} 1000 0"));
+        let mut reply = vec![];
+        let input = format!("{}\n", digest(&offer));
+        let peer = BridgeV4::accept(input.as_bytes(), &mut reply, &offer)?;
+        assert_eq!(peer.capabilities().multi_island, enabled);
+        let mut request = vec![];
+        let other = layout::offer_with_islands(1000, false, &[], &[], !enabled);
+        assert!(BridgeV4::connect(reply.as_slice(), &mut request, &other).is_err());
+        assert!(request.is_empty());
+    }
     Ok(())
 }

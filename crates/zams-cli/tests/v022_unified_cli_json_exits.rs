@@ -331,12 +331,8 @@ Vc c 0 PWL(0 0 12p 0 20p 1)
 .end",
     );
     b.write("dut.sv", SV);
-    let version = if v2 {
-        r#""schema_version":2,"auto_connect":false,"#
-    } else {
-        ""
-    };
-    b.write("map.json",&format!(r#"{{{version}"low_ratio":0.25,"high_ratio":0.5,"a2d":[{{"port":"data","node":"d"}},{{"port":"clk","node":"c"}}],"timing_checks":[{{"name":"io","data":"data","clock":"clk"{limits}}}]}}"#));
+    let version = if v2 { r#""auto_connect":false,"# } else { "" };
+    b.write("map.json",&format!(r#"{{"schema_version":3,"structure":{{{version}"settings":{{"low_ratio":0.25,"high_ratio":0.5}},"ports":{{"a2d":[{{"port":"data","node":"d"}},{{"port":"clk","node":"c"}}]}}}},"checks":{{"setup_hold":[{{"name":"io","data":"data","clock":"clk"{limits}}}]}}}}"#));
     b
 }
 #[test]
@@ -347,7 +343,7 @@ fn cosim_limits_bind() {
             (r#","setup_ps":0"#, 0, 2),
             (r#","hold_ps":1"#, 1, 2),
             (r#","clock_edge":"falling","setup_ps":1"#, 5, 2),
-            (r#","setup_ps":1,"report_only":true"#, 0, 2),
+            (r#","hold_ps":1,"report_only":true"#, 0, 2),
         ] {
             let b = timing(v2, limits);
             for mode in [&[][..], &["--no-wave"], &["--incremental"], &["--sweep"]] {
@@ -366,7 +362,7 @@ fn cosim_limits_bind() {
 }
 #[test]
 fn presentation_flags_keep_cache_key() {
-    let b = timing(false, r#","setup_ps":1"#);
+    let b = timing(false, r#","hold_ps":1"#);
     b.run(&[COSIM, &["--incremental"]].concat(), 1);
     let j = b.doc(&[COSIM, &["--incremental", "-o", "hit.xwf2"]].concat(), 1);
     assert!(matches!(j["summary"]["cache_hit"], Json::True));

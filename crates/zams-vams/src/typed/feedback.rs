@@ -69,7 +69,12 @@ impl TypedAnalogIr {
         for (i, &(op, _)) in self.ops.iter().enumerate() {
             partials[i] = match op {
                 Op::Constant(k) => Partial::constant(Some(k)),
-                Op::Temperature | Op::ThermalVoltage | Op::Guard { .. } => Partial::constant(None),
+                Op::Slot(_)
+                | Op::Transition(_)
+                | Op::Time
+                | Op::Temperature
+                | Op::ThermalVoltage
+                | Op::Guard { .. } => Partial::constant(None),
                 Op::Voltage(p, n) => Partial {
                     value: (p == n).then_some(0.),
                     slope: Some(f64::from(p == Some(col)) - f64::from(n == Some(col))),
@@ -131,7 +136,7 @@ impl TypedAnalogIr {
         // Elaboration owns this check. Bound launch and output rows belong to the solver.
         debug_assert!(!self.laplace_bound);
         let origin = self.laplace_sites.iter().find(|s| s.denominator[0] == 0.);
-        if self.integrators.is_empty() && origin.is_none() {
+        if self.integrator_ics().all(|ic| ic.is_some()) && origin.is_none() {
             return Ok(());
         }
         let n = self.nodes.len();
@@ -139,7 +144,16 @@ impl TypedAnalogIr {
         // supplies one branch current in KCL. Collect like oriented laws.
         let mut voltage_rows = BTreeMap::new();
         let dc_inputs = self.input_count() + self.laplace_sites.len();
+
         let mut rows = vec![Row::new(); dc_inputs];
+        for (i, row) in rows
+            .iter_mut()
+            .enumerate()
+            .take(self.input_count())
+            .skip(self.slot_offset())
+        {
+            add(row, i, Some(1.));
+        }
         let mut stamps = Vec::new();
         for branch in &self.contributions {
             if branch.kind == AccessKind::Voltage {
@@ -165,7 +179,11 @@ impl TypedAnalogIr {
             }
         }
         for (i, eq) in self.integrators.iter().enumerate() {
-            stamps.push((n + i, eq.residual, 1.));
+            if eq.ic.is_some() {
+                add(&mut rows[n + i], n + i, Some(1.));
+            } else {
+                stamps.push((n + i, eq.residual, 1.));
+            }
         }
         for (i, site) in self.delay_taps.iter().enumerate() {
             // The DC limit of y(t) = u(t - td) is y - u = 0.

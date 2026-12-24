@@ -8,13 +8,13 @@ fn live_rail_divider_uses_one_split_pad_load_and_pin_overrides() {
         "module sar(output o, en, input i, diff); assign o = 1; assign en = 1; endmodule",
     );
     b.put("dut.sp", "loaded divider\nVlo low 0 0.75\nVss ss 0 0.2\nVhi raw 0 1.8\nRrail raw hi 20\nRpad p ss 1e12\n.tran 1p 10p\n.end");
-    b.put("map.json", r#"{
+    b.put("map.json", r#"{"schema_version":3,"structure":{ "rules":{"output":{"rhi":100,"domain":"low"},"differential":{"vdiff_low":0.1,"vdiff_high":0.3,"domain":"low"}},
+        "domains":{"high":{"vdd":"hi","vss":"ss"},"low":{"vdd":"low","vss":"0"}}
+    ,"settings":{
+        "rhi":50},"ports":{
         "io":[{"out":"o","oe":"en","in":"i","node":"p","rule":"output","domain":"high",
                "rhi":80,"pull_down_ohm":220}],
-        "a2d":[{"port":"diff","node":"p","ref_node":"low","rule":"differential","vdiff_high":0.2}],
-        "rhi":50, "rules":{"output":{"rhi":100,"domain":"low"},"differential":{"vdiff_low":0.1,"vdiff_high":0.3,"domain":"low"}},
-        "domains":{"high":{"vdd":"hi","vss":"ss"},"low":{"vdd":"low","vss":"0"}}
-    }"#);
+        "a2d":[{"port":"diff","node":"p","ref_node":"low","rule":"differential","vdiff_high":0.2}]}}}"#);
     success(b.cosim("dut.sp", &["--wave-grid", "uniform"]));
     let mut w = b.wave("cosim.xwf2");
     let r = 1. / (1. / 220. + 1e-12);
@@ -32,12 +32,12 @@ fn receiver_dwell_uvlo_and_differential_follow_independent_live_nodes() {
     let b = Bench::new();
     b.put("dut.sv", "module sar(input dwell, valid, diff); endmodule");
     b.put("dut.sp", "moving thresholds\nVdd dd 0 PWL(0 1 10p 1 12p 0.1 15p 0.1 17p 1)\nVp p 0 PWL(0 0 1p 1 2p 0 3p 0.5 5p 0.5 6p 1)\nVref n 0 PWL(0 0 7p 0 8p 1.3 17p 1.3 18p 0)\n.tran 0.2p 20p\n.end");
-    b.put("map.json", r#"{
+    b.put("map.json", r#"{"schema_version":3,"structure":{
        "domains":{"supply":{"vdd":"dd","vss":"0"}},
-       "rules":{"sense":{"domain":"supply","low_ratio":0.25,"high_ratio":0.75,"x_policy":"x","tx_x_ps":0.625}},
+       "rules":{"sense":{"domain":"supply","low_ratio":0.25,"high_ratio":0.75,"x_policy":"x","tx_x_ps":0.625}},"ports":{
        "a2d":[{"port":"dwell","node":"p","rule":"sense"},
               {"port":"valid","node":"dd","domain":"supply","min_span_v":0.4},
-              {"port":"diff","node":"p","domain":"supply","ref_node":"n","vdiff_low":-0.1,"vdiff_high":0.1}]}"#);
+              {"port":"diff","node":"p","domain":"supply","ref_node":"n","vdiff_low":-0.1,"vdiff_high":0.1}]}}}"#);
     success(b.cosim("dut.sp", &["--wave-grid", "adaptive"]));
     let log = String::from_utf8(b.bytes("cosim.events")).unwrap();
     let mut mesh = b.wave("cosim.xwf2");
@@ -143,7 +143,7 @@ fn rejects_conflicting_loads_invalid_parameters_and_unrelated_driven_rails() {
     ] {
         b.put(
             "map.json",
-            &format!(r#"{{"domains":{{"core":{{"vdd":"lo","vss":"0"}}}},{extra}}}"#),
+            &format!(r#"{{"schema_version":3,"structure":{{"domains":{{"core":{{"vdd":"lo","vss":"0"}}}},"ports":{{{extra}}}}}}}"#),
         );
         let out = b.cosim("dut.sp", &[]);
         assert!(
@@ -166,7 +166,7 @@ fn adaptive_checks_interior_validation_grid_and_fractional_source_corners() {
     ] {
         b.put(
             "map.json",
-            r#"{"sample_ps":10,"a2d":[{"port":"sense","node":"vdd"}]}"#,
+            r#"{"schema_version":3,"structure":{"sample_ps":10,"ports":{"a2d":[{"port":"sense","node":"vdd"}]}}}"#,
         );
         b.put("dut.sp", &format!("interior resistance\nVdd vdd 0 1\nVctrl ctrl 0 PWL(0 1 4.5p -1 8p 1)\nRbad vdd 0 {law}\n.tran 1p 20p\n.end"));
         let out = b.cosim("dut.sp", &["--wave-grid", "adaptive"]);
@@ -190,7 +190,7 @@ fn behavioral_resistance_ignores_the_preempted_end_of_a_dense_step() {
     );
     b.put(
         "map.json",
-        r#"{"sample_ps":10,"d2a":[{"port":"drive","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":10,"ports":{"d2a":[{"port":"drive","node":"pad"}]}}}"#,
     );
     // The low drive makes Rbad negative after 4.1 ps. The arrival at 4 ps
     // cuts the outstanding step and changes the load for the remaining time.
@@ -219,7 +219,7 @@ fn adaptive_vcd_orders_fractional_threshold_and_whole_ps_exchange() {
     );
     b.put(
         "map.json",
-        r#"{"a2d":[{"port":"i","node":"p","high_ratio":0.59}],"d2a":[{"port":"o","node":"q"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"i","node":"p","high_ratio":0.59}],"d2a":[{"port":"o","node":"q"}]}}}"#,
     );
     // At the 590 fs corner the fixed-point time reconstructs slightly earlier
     // from the mesh row's seconds. The exchange at 11 ps owns its settled row.
@@ -250,7 +250,7 @@ fn drive_rewind_records_the_clipped_rc_polynomial_and_preceding_latches() {
     let b = Bench::new();
     b.put(
         "map.json",
-        r#"{"sample_ps":1,"d2a":[{"port":"drive","node":"pad"}],"probes":["out"]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"d2a":[{"port":"drive","node":"pad"}]}},"observe":{"probes":["out"]}}"#,
     );
     let run = |name: &str, corner: &str, toggle: &str| {
         b.put("dut.sp", &format!("RC ramp\nVdd vdd 0 1\nRpad pad 0 1k\nVr in 0 PWL(0 0 {corner} 64p 1)\nR1 in out 100\nC1 out 0 200f\n.option method=be reltol=0.1 vntol=0.01\n.tran 100p 64p 0 8p\n.end"));
@@ -295,7 +295,7 @@ fn both_grids_reject_a_negative_cubic_between_drive_ticks() {
     b.put("dut.sv", "module sar(input sense); endmodule");
     b.put(
         "map.json",
-        r#"{"sample_ps":10,"a2d":[{"port":"sense","node":"vdd"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":10,"ports":{"a2d":[{"port":"sense","node":"vdd"}]}}}"#,
     );
     for law in [
         "1+32*v(x)*(v(x)-0.5)*(v(x)-1)",

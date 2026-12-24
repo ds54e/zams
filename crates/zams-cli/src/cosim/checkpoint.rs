@@ -236,6 +236,13 @@ impl Circuit<'_> {
         for check in &self.scalars.timing {
             check.save(&mut out);
         }
+        // Verification reruns the whole trajectory, including the prefix
+        // preceding a restore. Retain the accepted maxima for that prefix.
+        if !self.scalars.timing.is_empty() {
+            for step in &self.scalars.max_steps {
+                out.extend(step.to_le_bytes());
+            }
+        }
         if let Some(energy) = self.scalars.aperture_energy {
             out.extend(energy.sum.to_le_bytes());
             out.extend(energy.correction.to_le_bytes());
@@ -280,7 +287,7 @@ impl Circuit<'_> {
         for bit in &mut self.drives {
             *bit = Some(logic(&mut input)?);
         }
-        let frame = if self.scalars.adc.is_some() {
+        let frame = if self.capture {
             super::adc::split_frame(frame)?.0
         } else {
             frame
@@ -348,6 +355,14 @@ impl Circuit<'_> {
         }
         for check in &mut self.scalars.timing {
             check.restore(&mut input, self.sealed)?;
+        }
+        if !self.scalars.timing.is_empty() {
+            for step in &mut self.scalars.max_steps {
+                *step = f64::from_le_bytes(read_bytes(&mut input)?);
+                if !step.is_finite() || *step < 0. {
+                    return Err("invalid checkpoint timing step".into());
+                }
+            }
         }
         if saved_energy {
             let energy = super::adc::Energy {
@@ -419,7 +434,7 @@ fn load_state(mut bytes: Vec<u8>, events: impl io::BufRead) -> Result<Wire> {
         }
         bytes.drain(..OVERHEAD);
     } else {
-        return Err("unsupported pre-V3 digital checkpoint".into());
+        return Err("unsupported pre-V4 digital checkpoint".into());
     }
     Ok(Wire::from_checkpoint(bytes))
 }
@@ -427,6 +442,7 @@ fn load_state(mut bytes: Vec<u8>, events: impl io::BufRead) -> Result<Wire> {
 // Capture sealed solver state before reserve. The recording prefixes stay unchanged
 // until the resulting ACK completes the wire journal and fixes the image size.
 pub(super) struct Staged {
+    observe_sha256: String,
     dir: Scratch,
     out: File,
 }
@@ -449,7 +465,11 @@ impl Staged {
         out.write_all(key.as_bytes())?;
         blob(&mut out, &circuit.host_state(deliver, event_hash)?)?;
         blob(&mut out, circuit.bridge.checkpoint()?.as_bytes())?;
-        Ok(Self { dir, out })
+        Ok(Self {
+            dir,
+            out,
+            observe_sha256: circuit.observe_sha256.clone(),
+        })
     }
 
     pub fn publish(mut self, save: &Save, files: Recordings<'_>) -> Result<()> {
@@ -478,6 +498,8 @@ impl Staged {
         let mut snapshot = File::open(&image)?;
         let sealed = part(&mut snapshot, start..start + event_len)?;
         save_state(&mut self.out, BufReader::new(sealed), &save.wire)?;
+        // Keep the solver state and journal independent of the recording layout.
+        self.out.write_all(self.observe_sha256.as_bytes())?;
         let hash = digest(BufReader::new(File::open(&image)?))?;
         self.out.write_all(hash.as_bytes())?;
         super::publish::create_no_clobber(&image, &save.path)?;
@@ -485,11 +507,11 @@ impl Staged {
     }
 }
 
-// Three length-prefixed sections and the final ASCII digest follow the solver image.
+// Three length-prefixed sections and both ASCII digests follow the solver image.
 fn check_budget(header: u64, wave: u64, events: u64, wire: u64) -> Result<()> {
     [header, wave, events, wire]
         .into_iter()
-        .try_fold(MAX_IMAGE_BYTES - 3 * 8 - 64, |remaining, bytes| {
+        .try_fold(MAX_IMAGE_BYTES - 3 * 8 - 128, |remaining, bytes| {
             remaining.checked_sub(bytes)
         })
         .ok_or("cosim checkpoint exceeds 1 GiB")?;
@@ -497,6 +519,7 @@ fn check_budget(header: u64, wave: u64, events: u64, wire: u64) -> Result<()> {
 }
 
 pub(super) struct Replay {
+    observe_sha256: [u8; 64],
     image: File,
     key: [u8; 64],
     pub named_islands: bool,
@@ -578,9 +601,10 @@ impl Replay {
         let wave = section(&mut image, end)?;
         let events = section(&mut image, end)?;
         let journal = section(&mut image, end)?;
-        if journal.is_empty() || journal.end != end {
+        if journal.is_empty() || end - journal.end != 64 {
             return Err("invalid checkpoint transcript".into());
         }
+        let observe_sha256 = read_bytes(&mut image)?;
         let mut bytes = vec![];
         part(&mut image, journal)?.read_to_end(&mut bytes)?;
         let wire = load_state(bytes, BufReader::new(part(&mut image, events.clone())?))?;
@@ -589,6 +613,7 @@ impl Replay {
         let named_islands = read_bytes::<1>(&mut part(&mut image, host.clone())?)?[0] & 4 != 0;
         Ok(Self {
             image,
+            observe_sha256,
             key,
             named_islands,
             host,
@@ -600,7 +625,12 @@ impl Replay {
         })
     }
 
-    pub fn check_identity(&self, key: &str) -> RestoreResult<()> {
+    pub fn check_identity(&self, key: &str, observe: Option<&str>) -> RestoreResult<()> {
+        if observe.is_some_and(|s| s.as_bytes() != self.observe_sha256) {
+            return Err(RestoreError::Diverged(
+                "checkpoint observe_sha256 mismatch".into(),
+            ));
+        }
         if self.key != key.as_bytes() {
             return Err(RestoreError::Diverged(
                 "checkpoint format or configuration mismatch".into(),
@@ -641,7 +671,10 @@ impl Replay {
             &mut File::create(&path)?,
         )?;
         let mut reader = xwf2::Reader::open(File::open(path)?)?;
-        if reader.labels() != circuit.schema() || reader.run_count() != 1 {
+        if (circuit.recording && reader.labels() != circuit.schema())
+            || reader.run_count() != 1
+            || reader.labels().is_empty()
+        {
             return Err("checkpoint wave schema mismatch".into());
         }
         let rows = reader.rows();
@@ -679,7 +712,9 @@ impl Replay {
                     return Err("checkpoint wave time differs from recording grid".into());
                 }
                 previous = row[0];
-                wave.row(&row)?;
+                if circuit.recording {
+                    wave.row(&row)?;
+                }
             }
             start = end;
         }
@@ -711,7 +746,7 @@ mod tests {
     #[test]
     fn combined_prefixes_must_fit_with_journal_and_digest() {
         let wave = MAX_IMAGE_BYTES / 2;
-        let events = MAX_IMAGE_BYTES - wave - 100 - 24 - 64 - 10;
+        let events = MAX_IMAGE_BYTES - wave - 100 - 24 - 128 - 10;
         assert!(check_budget(100, wave, events, 10).is_ok());
         assert!(check_budget(100, wave, events, 11).is_err());
         assert!(check_budget(100, u64::MAX, events, 10).is_err());
@@ -725,7 +760,7 @@ mod tests {
         let event_path = dir.0.join("events");
         let events = File::create(&event_path)?;
         // Both prefixes fit individually. The additional waveform exceeds the budget.
-        events.set_len(MAX_IMAGE_BYTES - 3 * 8 - 64)?;
+        events.set_len(MAX_IMAGE_BYTES - 3 * 8 - 128)?;
         let mut log = EventLog {
             pending: None,
             out: Some(io::BufWriter::new(events)),
@@ -739,17 +774,21 @@ mod tests {
         let stage = Scratch::in_dir(&dir.0)?;
         let out = File::create(stage.0.join("image"))?;
         let image = out.try_clone()?;
-        let err = Staged { dir: stage, out }
-            .publish(
-                &save,
-                Recordings {
-                    wave: &mut wave,
-                    log: &mut log,
-                    wave_path: &dir.0.join("unavailable"),
-                    event_path: &event_path,
-                },
-            )
-            .unwrap_err();
+        let err = Staged {
+            dir: stage,
+            out,
+            observe_sha256: "0".repeat(64),
+        }
+        .publish(
+            &save,
+            Recordings {
+                wave: &mut wave,
+                log: &mut log,
+                wave_path: &dir.0.join("unavailable"),
+                event_path: &event_path,
+            },
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("exceeds 1 GiB"), "{err}");
         assert_eq!(image.metadata()?.len(), 0);
         assert!(!save.path.exists());

@@ -16,9 +16,9 @@ printf 'step\nstep rst_n=1 osc=1\nsave_state\nquit\n' |
 
 Pass the executable to Zams with `--digital-bin` if it is outside the
 executable search path. The [runner core](../zams-cosim-runner-core/README.md)
-defines the V3 stream.
+defines the V4 stream.
 
-Use [V3 transport](../../docs/cosim.md#runner-protocol-and-backend-parity) for four-state ports, real values and Norton pairs. Wide logic vectors preserve both planes across word boundaries.
+Use [V4 transport](../../docs/cosim.md#runner-protocol-and-backend-parity) for four-state ports, real values and Norton pairs. Wide logic vectors preserve both planes across word boundaries.
 For target support see [execution engines](../../docs/cosim.md#choose-an-execution-engine).
 
 Scalar clocks and asynchronous resets use four-state edge detection. Two-state inputs require known values.

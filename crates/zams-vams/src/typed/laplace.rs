@@ -148,7 +148,7 @@ impl TypedAnalogIr {
     ///
     /// After those pairs, allocate one branch current per distinct voltage branch
     /// in first-contribution order. The IR stamps both its KCL and KVL terms.
-    /// Binding an already bound partition or one without Laplace sites is a no-op.
+    /// Event and explicit-IC partitions also use these KVL rows without a filter.
     pub fn bind_laplace_sites<N>(
         mut self,
         mut nodes: Vec<N>,
@@ -160,7 +160,12 @@ impl TypedAnalogIr {
                 "expected one terminal per typed node",
             ));
         }
-        if self.laplace_bound || self.laplace_sites.is_empty() {
+        if self.laplace_bound
+            || (self.laplace_sites.is_empty()
+                && self.events.is_empty()
+                && self.ramps.is_empty()
+                && self.integrators.iter().all(|i| i.ic.is_none()))
+        {
             return Ok((self, nodes));
         }
         for (i, site) in self.laplace_sites.iter().enumerate() {
@@ -184,7 +189,7 @@ impl TypedAnalogIr {
             });
         }
         self.bind_voltage_branches(&mut nodes, allocate)?;
-        self.laplace_bound = true;
+        self.laplace_bound = !self.laplace_sites.is_empty();
         Ok((self, nodes))
     }
 

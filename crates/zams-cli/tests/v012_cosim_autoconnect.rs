@@ -69,15 +69,15 @@ impl Drop for Design {
 #[test]
 fn v2_domain_defaults_and_specific_v1_keys_are_order_independent() {
     let d = Design::new("output logic a, b", "Ra a 0 1k\nRb b 0 1k");
-    let map = r#"{"schema_version":2,"domain":"core","domains":{"core":{
+    let map = r#"{"schema_version":3,"structure":{"domains":{"core":{
         "vdd":"dd","vss":0,"mode":"logic","r_on":31,"r_off":2500,
-        "t_rise":2e-12,"t_fall":3e-12}},
+        "t_rise":2e-12,"t_fall":3e-12}},"settings":{"domain":"core"},"ports":{
         "d2a":[{"port":"b","node":"b","rhi":40,"rz":"inf"},
-               {"port":"a","node":"a","tfall_ps":4}]}"#;
+               {"port":"a","node":"a","tfall_ps":4}]}}}"#;
     let report = d.report(map, "json", true);
     let reordered = map
-        .replace(r#""schema_version":2,"domain":"core","#, "")
-        .replace(r#""d2a":"#, r#""domain":"core","schema_version":2,"d2a":"#);
+        .replace(r#""schema_version":3,"#, "")
+        .replace(r#""structure":"#, r#""schema_version": 3, "structure":"#);
     assert_eq!(report, d.report(&reordered, "json", true));
     let doc = json::parse(&report);
     assert_eq!(doc["connect_summary"]["explicit"].number(), 2.);
@@ -100,9 +100,9 @@ fn v2_domain_defaults_and_specific_v1_keys_are_order_independent() {
     assert!(table.contains("rz=inf r_off=2500"));
 }
 
-const AUTO: &str = r#"{"schema_version":2,"auto_connect":true,
-    "domains":{"core":{"vdd":1.2,"vss":"0","rz":"inf","r_on":80}},
-    "a2d":[{"port":"GND","node":"0"},{"port":"manual","node":"override"}]}"#;
+const AUTO: &str = r#"{"schema_version":3,"structure":{"auto_connect":true,
+    "domains":{"core":{"vdd":1.2,"vss":"0","rz":"inf","r_on":80}},"ports":{
+    "a2d":[{"port":"GND","node":"0"},{"port":"manual","node":"override"}]}}}"#;
 
 #[test]
 fn exact_case_bus_and_explicit_pins_have_reproducible_order() {
@@ -149,7 +149,7 @@ fn ambiguous_and_incomplete_buses_fail_as_one_sorted_diagnostic() {
         "output [1:0] bus, input unused",
         "Ra bus_0 0 1k\nRb bus[0] 0 1k",
     );
-    let map = r#"{"schema_version":2,"auto_connect":true}"#;
+    let map = r#"{"schema_version":3,"structure":{"auto_connect":true}}"#;
     let first = d.report(map, "json", false);
     d.ports("input unused, output [1:0] bus");
     d.deck("Rb bus[0] 0 1k\nRa bus_0 0 1k");
@@ -172,8 +172,8 @@ fn norton_and_wire_inouts_are_single_physical_pins() {
         "inout norton_net bias, inout wire pad",
         "R1 bias 0 1k\nR2 pad 0 1k",
     );
-    let map = r#"{"schema_version":2,"auto_connect":true,"vdd":"dd",
-        "acmi":[{"port":"bias","node":"bias","norton_net":true}]}"#;
+    let map = r#"{"schema_version":3,"structure":{"auto_connect":true,"settings":{"vdd":"dd"},"ports":{
+        "acmi":[{"port":"bias","node":"bias","norton_net":true}]}}}"#;
     let doc = json::parse(&d.report(map, "json", true));
     let rows = doc["boundaries"].array();
     assert_eq!(rows.len(), 2);
@@ -198,7 +198,7 @@ fn invalid_domain_defaults_and_noninteger_versions_are_rejected() {
         r#""norton_net":true,"mode":"logic""#,
     ] {
         let map = format!(
-            r#"{{"schema_version":2,"domains":{{"io":{{"vdd":"dd","vss":"0",{bad}}}}},"auto_connect":true}}"#
+            r#"{{"schema_version":3,"structure":{{"domains":{{"io":{{"vdd":"dd","vss":"0",{bad}}}}},"auto_connect":true}}}}"#
         );
         d.report(&map, "json", false);
     }
@@ -211,8 +211,8 @@ fn invalid_domain_defaults_and_noninteger_versions_are_rejected() {
 #[test]
 fn real_outputs_inherit_domain_resistance_and_check_mode() {
     let d = Design::new("output real bias", "R1 bias 0 1k");
-    let map = r#"{"schema_version":2,"auto_connect":true,
-        "domains":{"analog":{"vdd":1.8,"mode":"real","r_on":125}}}"#;
+    let map = r#"{"schema_version":3,"structure":{"auto_connect":true,
+        "domains":{"analog":{"vdd":1.8,"mode":"real","r_on":125}}}}"#;
     let doc = json::parse(&d.report(map, "json", true));
     let pin = &doc["boundaries"].array()[0];
     assert_eq!(pin["kind"].string(), "R2E");
@@ -237,9 +237,9 @@ fn released_outputs_are_open_or_form_a_finite_divider() {
     .unwrap();
     fs::write(
         d.0.join("map.json"),
-        r#"{"schema_version":2,"auto_connect":true,
-        "domains":{"io":{"vdd":"dd","r_off":1000}},
-        "d2a":[{"port":"p","node":"p","rz":"inf"}]}"#,
+        r#"{"schema_version":3,"structure":{"auto_connect":true,
+        "domains":{"io":{"vdd":"dd","r_off":1000}},"ports":{
+        "d2a":[{"port":"p","node":"p","rz":"inf"}]}}}"#,
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_zams"))

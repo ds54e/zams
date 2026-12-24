@@ -24,7 +24,7 @@ fn jitter_sine_floor_checkpoint_grids_ticks_and_mc() {
         "`timescale 1ps/1fs\nmodule dut(output reg drive=0); always #37 drive=~drive; endmodule",
     );
     b.put("dut.sp", "sub-tick clock\nVdd vdd 0 1\nRpad pad 0 1k\nVcm common 0 sin(0 0.4 2.4g)\nVbias bias common 0\nVclk clk bias sin(0 1 9.91g)\nRnoise diff clk 1k\n.tran 1p 4200p 0 2p\n.trannoise fmax=2g seed=54\n.end");
-    b.put("map.json", r#"{"sample_ps":250,"d2a":[{"port":"drive","node":"pad"}],"jitter":{"node":"diff","ref_node":"common","edge":"falling","threshold_v":0.13,"period_ps":100.908173562,"start_ps":60}}"#);
+    b.put("map.json", r#"{"schema_version":3,"structure":{"sample_ps":250,"ports":{"d2a":[{"port":"drive","node":"pad"}]}},"report":{"jitter":{"node":"diff","ref_node":"common","edge":"falling","threshold_v":0.13,"period_ps":100.908173562,"start_ps":60}}}"#);
     let simulate = |gain, opts: &[&str]| {
         let flags = [&["--noise-scale", gain][..], opts].concat();
         super::expect_code(mc(&b, "2", "2", &flags), if gain == "0" { 5 } else { 0 })
@@ -121,7 +121,10 @@ fn jitter_sine_floor_checkpoint_grids_ticks_and_mc() {
 fn jitter_short_aperture_is_unresolved_in_mc() {
     let b = Bench::new();
     b.put("dut.sv", "module dut; endmodule");
-    b.put("map.json", r#"{"jitter":{"node":"clk","period_ps":100}}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{},"report":{"jitter":{"node":"clk","period_ps":100}}}"#,
+    );
     b.put("dut.sp", "quiet input\nVclk clk 0 1\n.tran 1p 10p\n.end");
     let mc = super::expect_code(mc(&b, "1", "1", &[]), 5);
     assert!(mc.lines().nth(1).unwrap().starts_with("0,unresolved,0,0,"));
@@ -154,7 +157,7 @@ fn noiseless_floor_preserves_noise_cell_breakpoints() {
     b.put("dut.sv", "module dut; endmodule");
     b.put(
         "map.json",
-        r#"{"sample_ps":250,"jitter":{"node":"clk","threshold_v":0.13,"period_ps":100.908173562}}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":250},"report":{"jitter":{"node":"clk","threshold_v":0.13,"period_ps":100.908173562}}}"#,
     );
     b.put(
         "dut.sp",

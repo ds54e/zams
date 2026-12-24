@@ -343,8 +343,8 @@ pub(crate) fn elaborate_inner(
         terminal_code(typed.is_some()),
         opts.top_module.as_deref(),
     );
-    // Event-driver lint may warn about a retained value. Neither continuous
-    // backend has an event driver to supply that value.
+    // The typed pass supplies only declared event slots. All remaining
+    // uninitialized reads are errors in either compilation mode.
     for d in &mut diagnostics {
         if d.code == "VAMS-L006" {
             d.severity = Severity::Error;
@@ -1056,6 +1056,24 @@ impl<'a> ElabContext<'a> {
         // Their starting offset identifies the instance even for repeated cells.
         let instance = self.typed.as_ref().map_or(0, |ir| ir.contributions().len());
         let mut iteration_params = Parameters::new();
+        let blocks = || {
+            generate::items(
+                &m.analog_blocks,
+                &iterations,
+                |b| &b.analog_blocks,
+                |ab| ab.span,
+            )
+        };
+        let persistent = if typed {
+            crate::analog::event_variables(blocks().map(|(ab, _)| ab))
+        } else {
+            Default::default()
+        };
+        let slots = self
+            .typed
+            .as_mut()
+            .map(|ir| ir.allocate_slots(&persistent))
+            .unwrap_or_default();
         // All analog blocks (including generate iterations) in this module
         // share one unnamed branch per unoriented terminal pair.
         let mut unnamed = BTreeMap::new();
@@ -1068,12 +1086,7 @@ impl<'a> ElabContext<'a> {
                 map_node(name, parent_port_map, "")
             }
         };
-        for (ab, iteration) in generate::items(
-            &m.analog_blocks,
-            &iterations,
-            |b| &b.analog_blocks,
-            |ab| ab.span,
-        ) {
+        for (ab, iteration) in blocks() {
             let mut scope = emit_scope.for_iteration(iteration, &mut iteration_params);
             let generated_prefix = iteration.map(|it| it.flat(flat_prefix));
             if let Some(prefix) = &generated_prefix {
@@ -1081,6 +1094,7 @@ impl<'a> ElabContext<'a> {
             }
             let mut body = ab.body.clone();
             if let Err(d) = crate::analog::prepare(
+                &persistent,
                 &mut body,
                 &module.variables,
                 Some(scope.params),
@@ -1091,7 +1105,14 @@ impl<'a> ElabContext<'a> {
                 continue;
             }
             let result = if let Some(ir) = &mut self.typed {
-                ir.lower_stmt(&body, instance, &analog_branch, &self.typed_nodes, scope)
+                ir.lower_stmt(
+                    &slots,
+                    &body,
+                    instance,
+                    &analog_branch,
+                    &self.typed_nodes,
+                    scope,
+                )
             } else {
                 lower_stmt(
                     scope,

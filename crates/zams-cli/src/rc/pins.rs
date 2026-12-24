@@ -275,8 +275,49 @@ impl Network {
         Ok(())
     }
 
+    // Check owners before stamp() can create nodes. A pin that was rebound
+    // by the hierarchical loader also anchors its extracted net. Check RC
+    // components too: DSPF may omit *|NET, and a coupling capacitor alone
+    // cannot bind the foreign plate to the island.
+    fn check_island_nodes(&self, builder: &zams_solve::CircuitBuilder, island: &str) -> Result<()> {
+        let divider = self.divider.unwrap_or('/');
+        let bound: BTreeSet<_> = self.pins.iter().map(|p| p.net.as_str()).collect();
+        let unbound = |net: &str| format!("island {island:?}: unbound extraction net {net:?}");
+        for net in self.defined.0.keys().collect::<BTreeSet<_>>() {
+            if !bound.contains(net.as_str())
+                && !crate::front::is_spice_ground(net)
+                && self.dspf_ground.as_ref() != Some(net)
+                && builder.existing_node(net).is_none()
+                && builder
+                    .existing_node(&hierarchy_path(net, divider))
+                    .is_none()
+            {
+                return Err(unbound(net).into());
+            }
+        }
+        let mut roots = self.resistor_roots(&self.boundary_shorts);
+        let mut attached = vec![false; roots.len()];
+        let names = self.circuit_names();
+        for (i, name) in names.iter().enumerate() {
+            if crate::front::is_spice_ground(name) || builder.existing_node(name).is_some() {
+                attached[super::find(&mut roots, i as u32) as usize] = true;
+            }
+        }
+        for &(p, n, _) in self.resistors.iter().chain(&self.capacitors) {
+            for id in [p, n] {
+                if !attached[super::find(&mut roots, id) as usize] {
+                    return Err(unbound(names[id as usize]).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     // The CLI stamps additional devices outside the solver's flat deck.
     pub(crate) fn check_remaining_nodes(&self, builder: &zams_solve::CircuitBuilder) -> Result<()> {
+        if let Some(island) = &self.island {
+            self.check_island_nodes(builder, island)?;
+        }
         if let Some(net) = self
             .detached
             .iter()

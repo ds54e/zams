@@ -54,7 +54,7 @@ fn reject(args: &str, input: &str, reason: &str) -> String {
 
 #[test]
 fn protocol_and_interleaved_ports() {
-    assert_eq!(run("--protocol", ""), "ZAMS_COSIM_RUNNER_V3\n");
+    assert_eq!(run("--protocol", ""), "ZAMS_COSIM_RUNNER_V4\n");
     for args in [
         "--v2 --protocol",
         "--protocol-v2 --protocol",
@@ -353,11 +353,11 @@ fn bench_event_loop() {
 }
 
 fn assert_masked_reset_stops(args: &str, samples: &[(u64, u64, u64)], reason: &str) {
-    use zams_cosim_runner_core::{FrameV3, LogicVector, PortValue};
+    use zams_cosim_runner_core::{FrameV4, LogicVector, PortValue};
     let bit = |a, b| PortValue::Logic(LogicVector::new(1, vec![a], vec![b]).unwrap());
     let mut input = deliveries::handshake(args).0.into_bytes();
     for (tick, &(clk, reset, mask)) in samples.iter().enumerate() {
-        FrameV3::Sense {
+        FrameV4::Sense {
             tick: tick as u64,
             values: vec![bit(clk, 0), bit(reset, mask)],
         }
@@ -406,7 +406,7 @@ fn aliased_clock_stops_before_drive_on_unknown_reset_assertion() {
 
 #[test]
 fn typed_stream_preserves_masks_and_binary64_carriers() {
-    use zams_cosim_runner_core::{FrameV3, LogicVector, NortonNet, PortValue};
+    use zams_cosim_runner_core::{FrameV4, LogicVector, NortonNet, PortValue};
     let mut input = Vec::new();
     let mut output = Vec::new();
     for (tick, mask) in [(0, 0x3c), (17, 0)] {
@@ -421,13 +421,13 @@ fn typed_stream_preserves_masks_and_binary64_carriers() {
                 i_eq: -1.75,
             }),
         ];
-        FrameV3::Sense {
+        FrameV4::Sense {
             tick,
             values: values.clone(),
         }
         .write_line(&mut input)
         .unwrap();
-        FrameV3::Drive { tick, values }
+        FrameV4::Drive { tick, values }
             .write_line(&mut output)
             .unwrap();
     }
@@ -445,7 +445,7 @@ fn typed_stream_preserves_masks_and_binary64_carriers() {
 
 #[test]
 fn wide_veryl_keeps_planes_at_word_edges() {
-    use zams_cosim_runner_core::{FrameV3, LogicVector, PortValue};
+    use zams_cosim_runner_core::{FrameV4, LogicVector, PortValue};
     let args = "-s Wide words.veryl";
     let (request, reply) = deliveries::handshake(args);
     let mut input = request.into_bytes();
@@ -453,13 +453,13 @@ fn wide_veryl_keeps_planes_at_word_edges() {
     let values = vec![PortValue::Logic(
         LogicVector::new(129, vec![1 << 63, 0, 1], vec![1 << 63, 1, 1]).unwrap(),
     )];
-    FrameV3::Sense {
+    FrameV4::Sense {
         tick: 0,
         values: values.clone(),
     }
     .write_line(&mut input)
     .unwrap();
-    FrameV3::Drive { tick: 0, values }
+    FrameV4::Drive { tick: 0, values }
         .write_line(&mut expected)
         .unwrap();
     assert_eq!(

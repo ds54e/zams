@@ -508,7 +508,7 @@ endmodule\n",
   always_ff (clk, rst_n) { if_reset { q = 2'd0; } else { q = q + 2'd1; } }
 }\n",
     );
-    c.write("pins.json",r#"{"schema_version":1,"vdd":"vdd","sample_ps":1,"a2d":[{"port":"clk","node":"clk","x_policy":"x"},{"port":"rst_n","node":"rst_n","x_policy":"x"}],"d2a":[{"port":"q","nodes":["q0","q1"]}],"probes":["clk","q0","q1"]}"#);
+    c.write("pins.json",r#"{"schema_version":3,"structure":{"sample_ps":1,"settings":{"vdd":"vdd"},"ports":{"a2d":[{"port":"clk","node":"clk","x_policy":"x"},{"port":"rst_n","node":"rst_n","x_policy":"x"}],"d2a":[{"port":"q","nodes":["q0","q1"]}]}},"observe":{"probes":["clk","q0","q1"]}}"#);
     let reset = "4-state asynchronous reset
 Vdd vdd 0 1.2
 Vrst rst_n 0 PWL(0 0 3.8p 0 4.2p 1.2 14.8p 1.2 15.2p 0.6 24.8p 0.6 25.2p 0 30p 0)
@@ -590,7 +590,7 @@ Rp p 0 1k
     } else {
         ""
     };
-    c.write("pins.json", &format!(r#"{{"schema_version":1,"vdd":"vdd","sample_ps":1,"a2d":[{{"port":"clk","node":"clk"}},{clk2}{{"port":"rst_n","node":"rst_n","x_policy":"x"}}],"d2a":[{{"port":"q","node":"q"}},{{"port":"p","node":"p"}}],"probes":["clk","q","p"]}}"#));
+    c.write("pins.json", &format!(r#"{{"schema_version":3,"structure":{{"sample_ps":1,"settings":{{"vdd":"vdd"}},"ports":{{"a2d":[{{"port":"clk","node":"clk"}},{clk2}{{"port":"rst_n","node":"rst_n","x_policy":"x"}}],"d2a":[{{"port":"q","node":"q"}},{{"port":"p","node":"p"}}]}}}},"observe":{{"probes":["clk","q","p"]}}}}"#));
     c
 }
 
@@ -686,7 +686,7 @@ fn xezim_stdout_is_metrics_only_in_both_modes_and_transports() {
         "d.sv",
         "module d(input logic a, output logic y); assign y = a; endmodule\n",
     );
-    c.write("pins.json",r#"{"schema_version":1,"vdd":"vdd","sample_ps":1,"a2d":[{"port":"a","node":"a"}],"d2a":[{"port":"y","node":"y"}],"probes":["a","y"]}"#);
+    c.write("pins.json",r#"{"schema_version":3,"structure":{"sample_ps":1,"settings":{"vdd":"vdd"},"ports":{"a2d":[{"port":"a","node":"a"}],"d2a":[{"port":"y","node":"y"}]}},"observe":{"probes":["a","y"]}}"#);
     for sync in ["sv", "vpi"] {
         if sync == "vpi" && !cfg!(unix) {
             continue;

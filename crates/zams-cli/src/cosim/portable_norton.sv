@@ -3,7 +3,7 @@
 // Fixed-width DUT contributions for simulators without user-defined nettypes.
 // The host voltage is a separate input, never a term of either sum.
 package zams_norton_pkg;
-  // RUNNER_V3 uses {aval,bval} per word, with bit zero in word zero.
+  // RUNNER_V4 uses {aval,bval} per word, with bit zero in word zero.
   // Keep both planes explicit for two-state simulators. Resolve equal-strength
   // drivers by collecting possible ones and zeros (X contributes to both,
   // Z contributes to neither). The operation is associative and commutative.

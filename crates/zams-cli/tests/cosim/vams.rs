@@ -234,11 +234,11 @@ fn local_guard_zero_on_a_later_island_preserves_sv_sense_zero() {
     let b = bench();
     b.put(
         "models/map.json",
-        r#"{
+        r#"{"schema_version":3,"structure":{
         "islands": {"a": "island.sp", "z": "island.sp"},
-        "vams": [{"island": "z", "driver": "detect.vams", "module": "threshold"}],
-        "a2d": [{"port": "sense", "node": "a.vdd"}], "probes": ["z.flag"]
-    }"#,
+        "vams": [{"island": "z", "driver": "detect.vams", "module": "threshold"}],"ports":{
+        "a2d": [{"port": "sense", "node": "a.vdd"}]}},"observe":{ "probes": ["z.flag"]
+    }}"#,
     );
     b.put(
         "pulse.sv",

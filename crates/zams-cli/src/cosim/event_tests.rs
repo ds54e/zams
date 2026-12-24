@@ -12,7 +12,7 @@ fn scripted_host(backend: DigitalBackend) -> Result<()> {
     let dir = Scratch::new()?;
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cosim");
     let map = Map::parse(
-        r#"{"d2a":[{"port":"d","nodes":["p","q"]}],"a2d":[{"port":"sense","node":"n"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","nodes":["p","q"]}],"a2d":[{"port":"sense","node":"n"}]}}}"#,
     )?;
     let stop = SvTick(16);
     let wrapper = dir.0.join("harness.sv");
@@ -85,7 +85,7 @@ fn vpi_quiet_renewals_and_nba_preemption() -> Result<()> {
             ("--sv-bin".into(), exe.to_str().unwrap().into()),
         ]);
         let map = Map::parse(
-            r#"{"d2a":[{"port":"d","nodes":["p","q"]}],"a2d":[{"port":"sense","node":"n"}]}"#,
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","nodes":["p","q"]}],"a2d":[{"port":"sense","node":"n"}]}}}"#,
         )?;
         let runner = Session::new(&flags, map, 16. * PS, Clock::from_flags(&flags)?)?
             .prepare_sv(&flags, &[])?;
@@ -122,7 +122,7 @@ fn vpi_quiet_renewals_and_nba_preemption() -> Result<()> {
                 return Ok(());
             }
             if !banner {
-                assert_eq!(line, "ZAMS_COSIM_RENEW_V3");
+                assert_eq!(line, "ZAMS_COSIM_RENEW_V4");
                 banner = true;
             } else {
                 let (frame, answer) = script.next().ok_or("extra frame")?;
@@ -159,7 +159,9 @@ fn stateful_negotiation_retries_to_the_crossing_without_publishing_it() -> Resul
     fs::write(&netlist, "Stateful ramp\nVdd vdd 0 1\nVr n 0 PWL(0 0 30p 1)\n.model m mos4\nM1 vdd 0 0 0 m stateful_mode=1\n.tran 0.1p 32p\n.end\n")?;
     let flags = BTreeMap::from([("--osdi".into(), model.to_str().unwrap().to_owned())]);
     let deck = load_deck(&netlist, &flags)?;
-    let map = Map::parse(r#"{"high_ratio":0.51,"a2d":[{"port":"sense","node":"n"}]}"#)?;
+    let map = Map::parse(
+        r#"{"schema_version":3,"structure":{"settings":{"high_ratio":0.51},"ports":{"a2d":[{"port":"sense","node":"n"}]}}}"#,
+    )?;
     let stop = SvTick(32);
     let mut c = Circuit::new(
         vec![("", &deck, deck.transient_config()?)],
@@ -192,7 +194,9 @@ fn failed_private_renewal_advances_past_the_peer_tick() -> Result<()> {
     let path = dir.0.join("future_failure.sp");
     fs::write(&path, "future domain error\nVdd vdd 0 1\nVgate gate 0 PWL(0 0 8p 0 9p 1)\nBout out 0 V=sqrt(0.5-v(gate))\nR1 out 0 1k\n.tran 0.5p 16p")?;
     let deck = load_deck(&path, &BTreeMap::new())?;
-    let map = Map::parse(r#"{"a2d":[{"port":"sense","node":"vdd"}]}"#)?;
+    let map = Map::parse(
+        r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"sense","node":"vdd"}]}}}"#,
+    )?;
     let stop = SvTick(16);
     let mut c = Circuit::new(
         vec![("", &deck, deck.transient_config()?)],
@@ -226,7 +230,9 @@ fn quiet_islands_seal_in_dimension_budgeted_intervals() -> Result<()> {
     config.adaptive = false;
     config.initial_step = PS;
     config.max_step = PS;
-    let map = Map::parse(r#"{"a2d":[{"port":"sense","node":"a.vdd"}]}"#)?;
+    let map = Map::parse(
+        r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"sense","node":"a.vdd"}]}}}"#,
+    )?;
     let stop = SvTick(256);
     let mut circuit = Circuit::new(
         vec![("a", &deck, config.clone()), ("b", &deck, config)],
@@ -267,11 +273,11 @@ fn driver_reports_group_by_resolved_supply_pair() -> Result<()> {
     )?;
     let deck = load_deck(&netlist, &BTreeMap::new())?;
     let map = Map::parse(
-        r#"{
-        "domains":{"full":{"vdd":"dd","vss":"0"},"shifted":{"vdd":"dd","vss":"ss"}},
+        r#"{"schema_version":3,"structure":{
+        "domains":{"full":{"vdd":"dd","vss":"0"},"shifted":{"vdd":"dd","vss":"ss"}},"ports":{
         "d2a":[{"port":"a","node":"a","domain":"full"},
                {"port":"b","node":"b","domain":"shifted"},
-               {"port":"c","node":"c","vdd":"DD","vss":"GND"}]}"#,
+               {"port":"c","node":"c","vdd":"DD","vss":"GND"}]}}}"#,
     )?;
     let stop = SvTick(5);
     let mut circuit = Circuit::new(
@@ -309,7 +315,9 @@ fn scalar_trials_share_the_compiled_harness_and_start_with_fresh_latches() -> Re
         ("--sv-backend".into(), "icarus".into()),
         ("--probe".into(), "d(q),v(pad)".into()),
     ]);
-    let map = Map::parse(r#"{"d2a":[{"port":"q","node":"pad"}]}"#)?;
+    let map = Map::parse(
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"pad"}]}}}"#,
+    )?;
     let session = Session::new(&flags, map, 4e-12, Clock::from_flags(&flags)?)?;
     let mut backends = vec![flags];
     if let Some(bin) = xezim::binary() {
@@ -359,8 +367,8 @@ fn split_real_edits_keep_the_eight_round_limit_at_one_physical_time() -> Result<
     let deck = load_deck(&path, &BTreeMap::new())?;
     for tr in [0, 4] {
         let map = Map::parse(&format!(
-            r#"{{"io_real":[{{"node":"pad","v_out":"v","r_ohm":1,
-            "v_in":"rx","delta_abs":0.1,"tr_ps":{tr}}}]}}"#
+            r#"{{"schema_version":3,"structure":{{"ports":{{"io_real":[{{"node":"pad","v_out":"v","r_ohm":1,
+            "v_in":"rx","delta_abs":0.1,"tr_ps":{tr}}}]}}}}}}"#
         ))?;
         let mut c = Circuit::new(
             vec![("", &deck, deck.transient_config()?)],
@@ -445,7 +453,9 @@ fn delayed_sffm_a2d_crosses_at_the_carrier_start() -> Result<()> {
         "burst\nVdd vdd 0 1\nVfm n 0 SFFM(0 1 1G 0 1M 100p 0 90)\nR1 n 0 1k\n.tran 20p 150p",
     )?;
     let deck = load_deck(&path, &Flags::new())?;
-    let map = Map::parse(r#"{"a2d":[{"port":"sense","node":"n"}]}"#)?;
+    let map = Map::parse(
+        r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"sense","node":"n"}]}}}"#,
+    )?;
     let stop = SvTick(150);
     let mut c = Circuit::new(
         vec![("", &deck, deck.transient_config()?)],
@@ -468,7 +478,11 @@ fn delayed_sffm_a2d_crosses_at_the_carrier_start() -> Result<()> {
 
 // Drive the real VPI socket and session without compiling a simulator shim.
 fn vpi_peer(script: &str) -> Result<TrialResult> {
-    run_socket_peer(script, r#"{"d2a":[{"port":"d","nodes":["p"]}]}"#, "event")
+    run_socket_peer(
+        script,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","nodes":["p"]}]}}}"#,
+        "event",
+    )
 }
 
 fn run_socket_peer(script: &str, map: &str, mode: &str) -> Result<TrialResult> {
@@ -506,7 +520,7 @@ reader = os.fdopen(fd, "rb", closefd=False)
 def check(ok):
     if not ok:
         raise AssertionError("unexpected VPI exchange")
-banner = b"ZAMS_COSIM_RUNNER_V3\n"
+banner = b"ZAMS_COSIM_RUNNER_V4\n"
 sent=0
 def send(data):
     global sent
@@ -521,7 +535,7 @@ def send(data):
             os.write(fd,offer+b"\n")
             digest=reader.readline()
             check(digest.strip()==hashlib.sha256(offer).hexdigest().encode())
-            os.write(fd,b"ZAMS_COSIM_RUNNER_V3 "+digest)
+            os.write(fd,b"ZAMS_COSIM_RUNNER_V4 "+digest)
     if data:
         check(os.write(fd, data) == len(data))
 def request(body):
@@ -557,13 +571,13 @@ send(b"ZAMS_")
 time.sleep(2.6)
 send(b"COSIM_RUNNER_")
 time.sleep(2.6)
-send(b"V3\nZAMS_COSIM 0\n")
+send(b"V4\nZAMS_COSIM 0\n")
 check(reader.readline() == b"0\n")
 check(request("0 1") == 0)
 check(request("128") == 0)
 check(request("128 0") == 0)
 "#,
-        r#"{"sample_ps":128,"d2a":[{"port":"d","node":"p"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":128,"ports":{"d2a":[{"port":"d","node":"p"}]}}}"#,
         "sampled",
     )?;
     Ok(())
@@ -590,7 +604,7 @@ fn vpi_v1_trickling_open_times_out_before_newline() {
     let err = vpi_peer(
         r#"
 import time
-send(b"ZAMS_COSIM_RUNNER_V3\n")
+send(b"ZAMS_COSIM_RUNNER_V4\n")
 for part in [b"ZAMS_", b"COSIM ", b"0"]:
     send(part)
     time.sleep(2)
@@ -612,7 +626,7 @@ reader.read()
 
 const PRIVATE_GRANT: &str = r#"
 send(b"ZAMS_COSIM_RUNNER_")
-send(b"V3\nZAMS_COSIM_RENEW_V3\nZAMS_COSIM 0\n")
+send(b"V4\nZAMS_COSIM_RENEW_V4\nZAMS_COSIM 0\n")
 check(reader.readline() == b"0\n")
 # Preempt the initial lookahead to trigger shorter private grants.
 check(request("0 0") > 2)
@@ -656,7 +670,7 @@ fn vpi_v1_rejects_bad_framing_and_out_of_phase_renewals() {
     // Wait for the OPEN reply so EOF cannot race the banner handshake.
     let err = vpi_peer(
         r#"
-send(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM_RENEW_V3\n")
+send(b"ZAMS_COSIM_RUNNER_V4\nZAMS_COSIM_RENEW_V4\n")
 check(request("0") == 0)
 send(b"ZAMS_COSIM 0 1")
 "#,
@@ -667,22 +681,22 @@ send(b"ZAMS_COSIM 0 1")
     for (bytes, why) in [
         (
             r"ZAMS_COSIM_RUNNER_V2\n",
-            "invalid ZAMS_COSIM_RUNNER_V3 banner",
+            "invalid ZAMS_COSIM_RUNNER_V4 banner",
         ),
         (
-            r"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM 0 RENEW\r\n",
+            r"ZAMS_COSIM_RUNNER_V4\nZAMS_COSIM 0 RENEW\r\n",
             "invalid VPI frame",
         ),
         (
-            r"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM_RENEW_V3\nZAMS_COSIM_RENEW_V3\n",
+            r"ZAMS_COSIM_RUNNER_V4\nZAMS_COSIM_RENEW_V4\nZAMS_COSIM_RENEW_V4\n",
             "unexpected cosim renewal advertisement",
         ),
         (
-            r"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM 0 RENEW\n",
+            r"ZAMS_COSIM_RUNNER_V4\nZAMS_COSIM 0 RENEW\n",
             "unexpected private renewal",
         ),
         (
-            r"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM_RENEW_V3\nZAMS_COSIM 0\nZAMS_COSIM 0 RENEW\n",
+            r"ZAMS_COSIM_RUNNER_V4\nZAMS_COSIM_RENEW_V4\nZAMS_COSIM 0\nZAMS_COSIM 0 RENEW\n",
             "unexpected private renewal",
         ),
     ] {
@@ -691,7 +705,7 @@ send(b"ZAMS_COSIM 0 1")
     }
 }
 
-const PAD_MAP: &str = r#"{"sample_ps":64,"io_udn":[{"port":"pad","node":"p"}]}"#;
+const PAD_MAP: &str = r#"{"schema_version":3,"structure":{"sample_ps":64,"ports":{"io_udn":[{"port":"pad","node":"p"}]}}}"#;
 
 #[test]
 fn vpi_v1_sampled_pad_round_trips_fragmented_norton_words() -> Result<()> {
@@ -707,7 +721,7 @@ def voltage():
     line = reader.readline()
     check(len(line) == 19 and line.startswith(b"0 ") and line.endswith(b"\n"))
     return struct.unpack(">d", bytes.fromhex(line[2:-1].decode()))[0]
-send(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM 0\n")
+send(b"ZAMS_COSIM_RUNNER_V4\nZAMS_COSIM 0\n")
 check(voltage() == 0.)
 drive = b"ZAMS_COSIM 0 0 {:016x} {:016x}\n"
 for byte in drive:
@@ -746,7 +760,7 @@ fn vpi_v1_sampled_socket_rejects_malformed_pad_frames() {
     ] {
         let script = format!(
             r#"
-send(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM 0\n")
+send(b"ZAMS_COSIM_RUNNER_V4\nZAMS_COSIM 0\n")
 check(reader.readline().startswith(b"0 "))
 send(b"ZAMS_COSIM 0 {payload}\n")
 reader.read()
@@ -759,7 +773,7 @@ reader.read()
 
 #[test]
 fn vpi_v1_loopback_preserves_sampled_feedback_across_write_boundaries() -> Result<()> {
-    let map = r#"{"sample_ps":32,"d2a":[{"port":"drive","node":"p"}],"a2d":[{"port":"sense","node":"p"}]}"#;
+    let map = r#"{"schema_version":3,"structure":{"sample_ps":32,"ports":{"d2a":[{"port":"drive","node":"p"}],"a2d":[{"port":"sense","node":"p"}]}}}"#;
     let run = |fragmented: bool| {
         let script = format!(
             r#"
@@ -770,7 +784,7 @@ def transmit(data):
     else:
         send(data)
 
-transmit(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM 0\n")
+transmit(b"ZAMS_COSIM_RUNNER_V4\nZAMS_COSIM 0\n")
 for tick in range(0, 129, 32):
     # The loaded pad reflects the preceding DRIVE. Invert its sense each slot.
     sense = reader.readline()
@@ -798,14 +812,14 @@ fn vpi_v1_eof_before_final_ack_aborts_even_if_peer_stays_alive() {
     for (prefix, why) in [
         (
             r#"send(b"ZAMS_COSIM_RUNNER_")"#,
-            "missing ZAMS_COSIM_RUNNER_V3 banner",
+            "missing ZAMS_COSIM_RUNNER_V4 banner",
         ),
         (
-            r#"send(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM_RENEW_V3\n")"#,
+            r#"send(b"ZAMS_COSIM_RUNNER_V4\nZAMS_COSIM_RENEW_V4\n")"#,
             "EOF awaiting OPEN",
         ),
         (
-            r#"send(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM_RENEW_V3\n")
+            r#"send(b"ZAMS_COSIM_RUNNER_V4\nZAMS_COSIM_RENEW_V4\n")
 check(request("0") == 0)"#,
             "EOF awaiting DRIVE",
         ),
@@ -818,7 +832,7 @@ check(request("0") == 0)"#,
 
 #[test]
 fn vpi_v1_rejects_out_of_order_and_trailing_frames() {
-    let map = r#"{"sample_ps":128,"d2a":[{"port":"d","node":"p"}]}"#;
+    let map = r#"{"schema_version":3,"structure":{"sample_ps":128,"ports":{"d2a":[{"port":"d","node":"p"}]}}}"#;
     for (frames, tail, why) in [
         ("0 1", "", "expected OPEN"),
         ("0|0", "", "expected DRIVE"),
@@ -830,7 +844,7 @@ fn vpi_v1_rejects_out_of_order_and_trailing_frames() {
         let script = format!(
             r#"
 frames = b"".join(b"ZAMS_COSIM " + frame + b"\n" for frame in b"{frames}".split(b"|"))
-send(b"ZAMS_COSIM_RUNNER_V3\n" + frames + b"{tail}")
+send(b"ZAMS_COSIM_RUNNER_V4\n" + frames + b"{tail}")
 # Close after the final four replies even if a trailing partial
 # frame would otherwise leave both peers waiting for another byte.
 reader.read(8)
@@ -843,14 +857,14 @@ reader.read(8)
 
 #[test]
 fn vpi_v1_event_preemption_is_independent_of_packet_boundaries() -> Result<()> {
-    let map = r#"{"d2a":[{"port":"d","node":"p"}],"a2d":[{"port":"a","node":"p"},{"port":"b","node":"p"}]}"#;
+    let map = r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","node":"p"}],"a2d":[{"port":"a","node":"p"},{"port":"b","node":"p"}]}}}"#;
     let run = |chunk| {
         let script = format!(
             r#"
 def transmit(data):
     for start in range(0, len(data), {chunk}):
         send(data[start:start+{chunk}])
-transmit(b"ZAMS_COSIM_RUNNER_V3\nZAMS_COSIM_RENEW_V3\n")
+transmit(b"ZAMS_COSIM_RUNNER_V4\nZAMS_COSIM_RENEW_V4\n")
 tick = 0
 previous = 0
 while True:
@@ -896,7 +910,7 @@ fn vpi_v1_shim_rejects_short_or_whitespace_padded_real_replies() -> Result<()> {
         ("--sv-bin".into(), "iverilog".into()),
     ]);
     let map = Map::parse(
-        r#"{"sample_ps":1,"a2d_real":[{"port":"sense","node":"p"}],"d2a":[{"port":"q","node":"q"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":1,"ports":{"a2d_real":[{"port":"sense","node":"p"}],"d2a":[{"port":"q","node":"q"}]}}}"#,
     )?;
     let session = Session::new(&flags, map, PS, Clock::from_flags(&flags)?)?;
     let runner = session.prepare_sv(&flags, &[])?;
@@ -996,7 +1010,7 @@ fn vpi_merges_simultaneous_publications_by_slot_then_sequence() {
 #[test]
 fn frame_limit_includes_lf_and_distinguishes_partial_eof() -> Result<()> {
     // One drive bit makes UNSETTLED the longest legal payload.
-    let prefix = r#"send(b"ZAMS_COSIM_RUNNER_V3\n")
+    let prefix = r#"send(b"ZAMS_COSIM_RUNNER_V4\n")
 check(request("0") == 0)
 "#;
     for (suffix, why) in [
@@ -1026,7 +1040,7 @@ import time
 with open(__file__ + ".runs", "ab") as runs:
     run = runs.tell()
     runs.write(b"x")
-send(b"ZAMS_COSIM_RUNNER_V3\n")
+send(b"ZAMS_COSIM_RUNNER_V4\n")
 check(request("0") == 0)
 if run == 1:
     # Each fragment arrives inside the idle timeout. The full DRIVE
@@ -1046,7 +1060,7 @@ else:
 "#;
     let run = socket_trials(
         script,
-        r#"{"sample_ps":128,"d2a":[{"port":"d","node":"p"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":128,"ports":{"d2a":[{"port":"d","node":"p"}]}}}"#,
         "sampled",
     )?;
     let cold = run()?;
@@ -1069,7 +1083,9 @@ fn vpi_v1_replay_rejects_bad_grants_before_writing_any_bytes() -> Result<()> {
         ("--sync".into(), "vpi".into()),
         ("--sv-backend".into(), "icarus".into()),
     ]);
-    let map = Map::parse(r#"{"d2a":[{"port":"d","node":"p"}]}"#)?;
+    let map = Map::parse(
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","node":"p"}]}}}"#,
+    )?;
     let session = Session::new(&flags, map, 128. * PS, Clock::from_flags(&flags)?)?;
     let mut pipe = Vec::new();
     for bad in [
@@ -1099,9 +1115,9 @@ fn vpi_v1_replay_rejects_bad_grants_before_writing_any_bytes() -> Result<()> {
 }
 
 fn answer_layout(line: &str, reply: &mut Option<Box<dyn std::io::Write>>) -> Result<bool> {
-    if line.starts_with("ZAMS_COSIM_RUNNER_V3 07 ") {
+    if line.starts_with("ZAMS_COSIM_RUNNER_V4 07 ") {
         writeln!(reply.as_mut().unwrap(), "{}", layout_digest(line))?;
         return Ok(true);
     }
-    Ok(line.starts_with("ZAMS_COSIM_RUNNER_V3 "))
+    Ok(line.starts_with("ZAMS_COSIM_RUNNER_V4 "))
 }

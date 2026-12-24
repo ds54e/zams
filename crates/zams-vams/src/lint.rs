@@ -879,6 +879,11 @@ impl<'a, 'ctx> AnalogScope<'a, 'ctx> {
         cfg: LintConfig,
         diags: &mut Vec<Diagnostic>,
     ) {
+        let persistent = if self.terminal_code == "VAMS-TYPE001" {
+            crate::analog::event_variables(blocks)
+        } else {
+            Default::default()
+        };
         for block in blocks {
             self.dependencies.clear();
             // The standalone lint can already prove reads in ordinary blocks.
@@ -886,6 +891,7 @@ impl<'a, 'ctx> AnalogScope<'a, 'ctx> {
             if !self.variables.is_empty() && !matches!(block.body, AnalogStmt::Assign { .. }) {
                 let mut budget = crate::elab::MAX_GENERATED_ITEMS;
                 if let Err(d) = crate::analog::prepare(
+                    &persistent,
                     &mut block.body.clone(),
                     &self.variables,
                     None,
@@ -990,7 +996,7 @@ fn lint_analog_stmt(
                     check("timer start", Some(start));
                     check("timer period", period.as_ref());
                 }
-                AnalogEvent::InitialStep(_) | AnalogEvent::FinalStep(_) => {}
+                AnalogEvent::InitialStep { .. } | AnalogEvent::FinalStep(_) => {}
             }
             let guarded = in_event_guard
                 || matches!(event, AnalogEvent::Cross { .. } | AnalogEvent::Above { .. });

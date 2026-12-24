@@ -451,7 +451,10 @@ pub enum AnalogEvent {
         period: Option<Expr>,
         span: Span,
     },
-    InitialStep(Span),
+    InitialStep {
+        analyses: Vec<String>,
+        span: Span,
+    },
     FinalStep(Span),
 }
 

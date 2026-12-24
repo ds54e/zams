@@ -839,7 +839,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         flags.insert("control-radians".into(), String::new());
     }
     let grid = mismatch(command).then(crate::front::DrawLedger::default);
-    let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref())?;
+    let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref(), command)?;
     // Route stepped OP plots through the same ordered staging as DC.
     if command == "op" && plan.template.point_count() > 1 {
         if let Some(path) = flags.get("--raw-out") {

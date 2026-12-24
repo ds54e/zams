@@ -271,7 +271,7 @@ fn rejects_unsupported_syntax_and_invalid_derivative_forms_at_the_source() {
         assert_eq!(err.code, "VAMS-TYPE001", "{expr}: {err}");
         assert_eq!(&src[err.span.start..err.span.end], token, "{expr}");
     }
-    for stmt in ["@(cross(V(a))) ;", "sample = V(a);"] {
+    for stmt in ["@(cross(V(a))) I(a) <+ 1;", "sample = V(a);"] {
         let src = format!("module d(inout electrical a); analog {stmt} endmodule");
         assert!(
             compile_typed_vams(&src, &Default::default()).is_err(),
@@ -729,7 +729,7 @@ fn idt_and_delay_diagnostics_identify_the_call_and_reason() {
         ("I(a) <+ ddt(idt(V(a)));", "idt", "DC-singular"),
         ("I(a) <+ idt(V(a)) + idt(V(a));", "idt", "DC-singular"),
         ("I(a) <+ idt(V(a), 0, 1);", "idt", "one argument"),
-        ("I(a) <+ idt(V(a), 0);", "idt", "one argument"),
+        ("I(a) <+ idt(V(a), V(a));", "idt", "constant"),
         ("if (0) I(a) <+ idt(V(a));", "idt", "conditional"),
         ("if (idt(V(a))) I(a) <+ 0;", "idt", "conditional"),
         ("I(a) <+ 1 ? V(a) : idt(V(a));", "idt", "conditional"),

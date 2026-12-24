@@ -33,11 +33,11 @@ fn run(backend: &str, bin: &str) {
     );
     b.put(
         "map.json",
-        r#"{"islands":{"a":"left.sp","b":"right.sp"},
+        r#"{"schema_version":3,"structure":{"islands":{"a":"left.sp","b":"right.sp"},"ports":{
             "acmi":[{"port":"left.u.sense","island":"a","node":"n"},
                     {"port":"right.u.cmd","island":"b","node":"pad"},
                     {"port":"right.u.vout","island":"b","node":"n"},
-                    {"port":"left.u.vin","island":"a","node":"pad","r_ohm":10}]}"#,
+                    {"port":"left.u.vin","island":"a","node":"pad","r_ohm":10}]}}}"#,
     );
     for mode in ["event", "sampled"] {
         let wave = format!("{mode}.xwf2");

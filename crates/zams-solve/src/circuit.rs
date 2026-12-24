@@ -1182,7 +1182,8 @@ pub struct CircuitBuilder {
     pub(crate) lumped_channels: Vec<crate::passive::Channel>,
     pub(crate) lumped_states: usize,
     controlled_sources: usize,
-    transitions: Vec<crate::vams::Transition>,
+    pub(crate) event_bindings: Vec<crate::vams::EventBinding>,
+    pub(crate) transitions: Vec<crate::vams::Transition>,
     norton_ports: Vec<NortonPort>,
     rf_ports: Vec<RfPort>,
     tolerances: Option<[f64; 3]>,
@@ -3647,6 +3648,7 @@ impl CircuitBuilder {
             legacy_line_model: false,
             topology: Arc::new(()),
             transaction: Default::default(),
+            event_bindings: self.event_bindings.into(),
             transitions: self.transitions.into(),
             tral: None,
             hb_transient_control: None,
@@ -4061,16 +4063,18 @@ fn evaluate(
     local.clear();
     local.extend(dev.nodes().iter().map(|&i| voltage(x, i)));
     out.clear(local.len());
-    dev.evaluate(
-        &EvalPoint {
-            x: local,
-            time: t,
-            init_lim: mode.init,
-            enable_lim: mode.limit,
-            tran: mode.analysis == Analysis::Tran,
-        },
-        out,
-    )
+    let point = EvalPoint {
+        x: local,
+        time: t,
+        init_lim: mode.init,
+        enable_lim: mode.limit,
+        tran: mode.analysis == Analysis::Tran,
+    };
+    if mode.analysis == Analysis::Ac {
+        dev.evaluate_ac(&point, out)
+    } else {
+        dev.evaluate(&point, out)
+    }
 }
 /// Explicit CLI selection keeps experiments isolated even when tolerance
 /// overrides make the two reduced presets numerically indistinguishable.
@@ -4115,6 +4119,7 @@ pub struct Circuit {
     pub(crate) legacy_line_model: bool,
     transaction: Arc<std::sync::Mutex<()>>,
     pub(crate) topology: Arc<()>,
+    pub(crate) event_bindings: Arc<[crate::vams::EventBinding]>,
     pub(crate) transitions: Arc<[crate::vams::Transition]>,
     pub(crate) tral: Option<TralConfig>,
     // Analysis controls carried by a circuit taken from a simulator.
@@ -13749,6 +13754,7 @@ impl Circuit {
             .into_iter()
             .chain(self.norton_drives.iter().filter_map(|r| r.next_break(t)))
             .chain(self.transitions.iter().filter_map(|tr| tr.next_break(t)))
+            .chain(self.next_timer(t))
             .min_by(f64::total_cmp)
     }
 

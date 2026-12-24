@@ -14,6 +14,7 @@ use zams_cli::xwf2;
 pub(super) enum Format {
     Wave,
     Events,
+    Observe,
     Vcd,
     Fst,
 }
@@ -23,6 +24,7 @@ impl Format {
         match self {
             Self::Wave => "--wave-out",
             Self::Events => "--event-log",
+            Self::Observe => "--observe-out",
             Self::Vcd => "--vcd-out",
             Self::Fst => "--fst-out",
         }
@@ -34,6 +36,7 @@ impl Format {
         Ok(match self {
             Self::Wave => bytes.starts_with(xwf2::MAGIC),
             Self::Events => event_header(&bytes),
+            Self::Observe => bytes.starts_with(b"#zams.observe/1\n"),
             Self::Vcd => matches!(
                 bytes.split(u8::is_ascii_whitespace).next(),
                 Some(b"$timescale" | b"$date" | b"$version" | b"$comment" | b"$scope" | b"$var")
@@ -263,6 +266,7 @@ impl Output {
 pub(super) struct Recordings {
     wave: Output,
     events: Output,
+    observe: Option<Output>,
     vcd: Option<Output>,
     fst: Option<Output>,
     min_pulse: Option<String>,
@@ -304,6 +308,7 @@ impl Recordings {
                     .get("--event-log")
                     .map_or("cosim.events", String::as_str),
             )?,
+            observe: optional(Format::Observe)?,
             vcd: optional(Format::Vcd)?,
             fst: optional(Format::Fst)?,
             min_pulse,
@@ -335,6 +340,7 @@ impl Recordings {
     fn outputs(&self) -> impl Iterator<Item = &Output> {
         [&self.wave, &self.events]
             .into_iter()
+            .chain(&self.observe)
             .chain(&self.vcd)
             .chain(&self.fst)
     }
@@ -343,6 +349,9 @@ impl Recordings {
         self.wave.file()
     }
 
+    pub(super) fn observe(&self) -> Option<PathBuf> {
+        self.observe.as_ref().map(Output::file)
+    }
     pub(super) fn events(&self) -> PathBuf {
         self.events.file()
     }

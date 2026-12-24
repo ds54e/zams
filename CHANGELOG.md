@@ -2,6 +2,12 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.24.0] - 2026-12-24
+
+- **Co-simulation.** Upgrade companion runners to `ZAMS_COSIM_RUNNER_V4` and migrate pin maps to `schema_version: 3`. Older maps report the fields to move. Connect multiple analog islands and select analog and RTL signals for recording.
+- **Timing and events.** Use `--verify-timing` to repeat timing checks with finer steps. Inspect recorded transitions with `wave query --events`. Run supported Verilog-AMS event models without LLVM.
+- **Transient accuracy.** Built-in RC circuits using TR-BDF2 now honor `.options trtol`. Smaller values tighten the local error budget. Omitting the option preserves the default of 1.
+
 ## [0.23.0] - 2026-12-24
 
 - **M47.** Analyze high-Q crystal and MEMS oscillators with autonomous harmonic balance. Check startup, mode crossings and transverse stability with `--resonator` and `--fund-band`.

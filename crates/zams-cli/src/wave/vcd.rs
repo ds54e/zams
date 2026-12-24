@@ -148,7 +148,8 @@ struct Event {
     direction: Direction,
 }
 
-struct Events {
+pub(super) struct Events {
+    strict: bool,
     input: BufReader<File>,
     line: String,
     previous: PhysTime,
@@ -156,7 +157,78 @@ struct Events {
 }
 
 impl Events {
+    pub(super) fn open(event_file: &Path, strict: bool) -> Result<(Self, Tick)> {
+        let mut events = Events {
+            strict,
+            input: BufReader::new(File::open(event_file)?),
+            line: String::new(),
+            previous: PhysTime(0),
+            number: 0,
+        };
+        // Windows editors may prepend a UTF-8 BOM before the header or first event.
+        if events.input.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
+            if strict {
+                return Err("unexpected BOM in event log".into());
+            }
+            events.input.consume(3);
+        }
+        // A headerless recording uses the original 1 ps wire format.
+        let quantum = if events.input.fill_buf()?.first() == Some(&b'#') {
+            events.input.read_line(&mut events.line)?;
+            if strict && (events.line.contains('\r') || !events.line.ends_with('\n')) {
+                return Err("invalid event header termination".into());
+            }
+            events.number += 1;
+            match events.line.trim_end_matches(['\r', '\n']) {
+                "#tick_fs=1" => Tick::Fs1,
+                "#tick_fs=10" => Tick::Fs10,
+                "#tick_fs=100" => Tick::Fs100,
+                "#tick_fs=1000" => Tick::Ps,
+                _ => return Err("invalid cosim tick_fs header".into()),
+            }
+        } else {
+            Tick::Ps
+        };
+
+        Ok((events, quantum))
+    }
+    pub(super) fn record(&mut self) -> Result<Option<(PhysTime, &'static str, &str, String)>> {
+        let Some((at, pin, dir, value)) = self.read()? else {
+            return Ok(None);
+        };
+        let source = match (dir, value) {
+            (Direction::A2d, Value::Bit(_)) => "a2d",
+            (Direction::D2a, Value::Bit(_)) => "d2a",
+            (Direction::A2d, Value::Real(_)) => "a2d_real",
+            (Direction::D2a, Value::Real(_)) => "d2a_real",
+        };
+        Ok(Some((
+            at,
+            source,
+            pin,
+            match value {
+                Value::Bit(b) => b.to_string(),
+                Value::Real(v) => format!("{v:016x}"),
+            },
+        )))
+    }
+
     fn next(&mut self, pins: &BTreeMap<&str, usize>) -> Result<Option<Event>> {
+        let number = self.number + 1;
+        let Some((at, pin, direction, value)) = self.read()? else {
+            return Ok(None);
+        };
+        let col = *pins
+            .get(pin)
+            .ok_or_else(|| format!("unknown boundary pin {pin:?} at line {number}"))?;
+        Ok(Some(Event {
+            at,
+            col,
+            value,
+            direction,
+        }))
+    }
+    fn read(&mut self) -> Result<Option<(PhysTime, &str, Direction, Value)>> {
         self.line.clear();
         if self.input.read_line(&mut self.line)? == 0 {
             return Ok(None);
@@ -190,9 +262,14 @@ impl Events {
             _ => return Err(invalid().into()),
         };
         let pin = fields.next().ok_or_else(invalid)?;
-        let col = *pins
-            .get(pin)
-            .ok_or_else(|| format!("unknown boundary pin {pin:?} at line {}", self.number))?;
+        if self.strict
+            && (pin.is_empty()
+                || pin.contains(char::is_whitespace)
+                || self.line.contains(['\r', '\u{feff}'])
+                || !self.line.ends_with('\n'))
+        {
+            return Err(invalid().into());
+        }
         let value = match fields.next() {
             Some(s) if real => {
                 let bits = crate::cosim::rnm::hex64(s)?;
@@ -207,12 +284,7 @@ impl Events {
         if fields.next().is_some() {
             return Err(invalid().into());
         }
-        Ok(Some(Event {
-            at,
-            col,
-            value,
-            direction,
-        }))
+        Ok(Some((at, pin, direction, value)))
     }
 }
 
@@ -690,30 +762,7 @@ pub(super) fn export_with_layout(
     if r.run_count() != 1 || r.rows() == 0 {
         return Err("unified trace requires a single nonempty cosim run".into());
     }
-    let mut events = Events {
-        input: BufReader::new(File::open(event_file)?),
-        line: String::new(),
-        previous: PhysTime(0),
-        number: 0,
-    };
-    // Windows editors may prepend a UTF-8 BOM before the header or first event.
-    if events.input.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
-        events.input.consume(3);
-    }
-    // A headerless recording uses the original 1 ps wire format.
-    let quantum = if events.input.fill_buf()?.first() == Some(&b'#') {
-        events.input.read_line(&mut events.line)?;
-        events.number += 1;
-        match events.line.trim_end_matches(['\r', '\n']) {
-            "#tick_fs=1" => Tick::Fs1,
-            "#tick_fs=10" => Tick::Fs10,
-            "#tick_fs=100" => Tick::Fs100,
-            "#tick_fs=1000" => Tick::Ps,
-            _ => return Err("invalid cosim tick_fs header".into()),
-        }
-    } else {
-        Tick::Ps
-    };
+    let (mut events, quantum) = Events::open(event_file, false)?;
     let limit = limit.map(|s| pulse_limit(s, quantum)).transpose()?;
     let labels = r.labels().to_vec();
     let start = sample_time(window.0.unwrap_or(0.).max(0.), quantum)?;

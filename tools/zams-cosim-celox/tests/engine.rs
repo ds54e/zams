@@ -44,7 +44,7 @@ fn run(args: &str, input: &str) -> String {
 
 #[test]
 fn protocol_and_elaborated_ports() {
-    assert_eq!(run("--protocol", ""), "ZAMS_COSIM_RUNNER_V3\n");
+    assert_eq!(run("--protocol", ""), "ZAMS_COSIM_RUNNER_V4\n");
     for lang in ["veryl", "sv"] {
         assert_eq!(
             run(&format!("--emit-ports --top Sar --lang {lang} sar.{lang}"), ""),
@@ -247,10 +247,10 @@ fn unsupported_sources_and_internal_events_fail_before_emitting_ports() {
 fn plain_sv_and_mixed_checkpoints_keep_the_w1_identity() {
     assert_eq!(
         run_fixture("-s Word ports.sv", "save_state\n"),
-        "state 5a43523320633333633737646165613735663964360a32663139396164306563363534613462\n"
+        "state 5a43523320623363643337623136633739343437640a31353639383039623139656461383932\n"
     );
     assert_eq!(run_fixture(SV_TOP, "step\nsave_state\n"),
-        "outputs divided=0\nstate 5a43523320616633343734343664363230653861620a445249564520303020300a64636431383462343665613937353338\n");
+        "outputs divided=0\nstate 5a43523320653761633936633964396133613365630a445249564520303020300a63343138313138643662323130326666\n");
 }
 
 #[test]
@@ -549,5 +549,5 @@ fn bench_event_loop() {
     }
 }
 
-#[path = "engine/v3.rs"]
-mod v3;
+#[path = "engine/v4.rs"]
+mod v4;

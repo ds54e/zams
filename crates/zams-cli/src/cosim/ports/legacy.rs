@@ -63,7 +63,10 @@ mod tests {
         let dir = Scratch::new()?;
         let map = dir.0.join("map.json");
         let sv = dir.0.join("dut.sv");
-        fs::write(&map, r#"{"io_udn":[{"port":"pad","node":"out"}]}"#)?;
+        fs::write(
+            &map,
+            r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"out"}]}}}"#,
+        )?;
         fs::write(&sv, "module dut(inout EEnet pad); endmodule")?;
         let mut args = vec![
             "--ie-report".into(),

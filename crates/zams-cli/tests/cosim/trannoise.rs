@@ -61,7 +61,7 @@ fn mid_cell_restore_and_electrically_idle_wakeups_are_bit_exact() {
     let deck = "noisy RC\nVdd vdd 0 1\nVr ramp 0 PWL(0 0 8n 1)\nR1 pad out r='1k*(1+v(ramp))'\nC1 out 0 1p\n.tran 20p 8n 0 20p";
     b.put("dut.sp", deck);
     b.put("dut.sv", "`timescale 1ps/1ps\nmodule dut(output reg drive, input sense); initial begin drive=0; #1370 drive=1; #630 drive=0; #3350 drive=1; end endmodule");
-    b.put("map.json", r#"{"sample_ps":10,"d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"out"}]}"#);
+    b.put("map.json", r#"{"schema_version":3,"structure":{"sample_ps":10,"ports":{"d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"out"}]}}}"#);
     let flags = [
         "--noise-fmax",
         "500meg",
@@ -194,7 +194,7 @@ fn quiet_subtick_clock_coalesces_coincident_source_edges() {
     b.put("dut.sv", "module dut(input sense); endmodule");
     b.put(
         "map.json",
-        r#"{"sample_ps":10,"a2d":[{"port":"sense","node":"vdd"}],"probes":["out"]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":10,"ports":{"a2d":[{"port":"sense","node":"vdd"}]}},"observe":{"probes":["out"]}}"#,
     );
     b.put(
         "dut.sp",
@@ -231,7 +231,7 @@ fn noise_scale_multiplies_each_sample_and_flicker_fails_even_at_zero_gain() {
     b.put("dut.sv", "module dut(input sense); endmodule");
     b.put(
         "map.json",
-        r#"{"sample_ps":100,"a2d":[{"port":"sense","node":"vdd"}],"probes":["out"]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":100,"ports":{"a2d":[{"port":"sense","node":"vdd"}]}},"observe":{"probes":["out"]}}"#,
     );
     let deck = "white resistor\nVdd vdd 0 1\nR1 out 0 1k\n.tran 100p 8n\n.trannoise fmax=500meg";
     b.put("dut.sp", deck);
@@ -261,7 +261,7 @@ fn thermal_rc_variance_matches_kt_over_c() {
     b.put("dut.sv", "module dut(input sense); endmodule");
     b.put(
         "map.json",
-        r#"{"sample_ps":1000,"a2d":[{"port":"sense","node":"vdd"}],"probes":["out"]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":1000,"ports":{"a2d":[{"port":"sense","node":"vdd"}]}},"observe":{"probes":["out"]}}"#,
     );
     b.put("dut.sp", "thermal RC\nVdd vdd 0 1\nR1 out 0 1k\nC1 out 0 1p\n.tran 100p 4.2u\n.trannoise fmax=5g seed=5461");
     success(run(&b, "rc", &["--threads", "1"]));
@@ -316,7 +316,7 @@ module dut(output reg enable=0, input cmp);
     end
 endmodule"#,
     );
-    b.put("map.json", r#"{"sample_ps":2500,"d2a":[{"port":"enable","node":"clk","rhi":1,"rlo":1}],"a2d":[{"port":"cmp","node":"r","ref_node":"l","vdiff_low":-1e-12,"vdiff_high":1e-12}]}"#);
+    b.put("map.json", r#"{"schema_version":3,"structure":{"sample_ps":2500,"ports":{"d2a":[{"port":"enable","node":"clk","rhi":1,"rlo":1}],"a2d":[{"port":"cmp","node":"r","ref_node":"l","vdiff_low":-1e-12,"vdiff_high":1e-12}]}}}"#);
     let deck = |dv: f64| {
         format!(
             "{}\n.tran 1n 20.48u 0 1n\n.end",

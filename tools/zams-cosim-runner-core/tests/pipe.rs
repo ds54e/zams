@@ -62,7 +62,7 @@ fn standalone_checkpoint_continues_across_processes() {
 fn bad_sense_fails_with_diagnostic_only_on_stderr() {
     let result = child(&["-s", "Dff"], "ZAMS_COSIM_RUNNER_V2 5201\n");
     assert!(!result.status.success());
-    assert!(result.stdout.starts_with(b"ZAMS_COSIM_RUNNER_V3 07 "));
+    assert!(result.stdout.starts_with(b"ZAMS_COSIM_RUNNER_V4 07 "));
     assert!(String::from_utf8(result.stderr)
         .unwrap()
         .contains("digest mismatch"));

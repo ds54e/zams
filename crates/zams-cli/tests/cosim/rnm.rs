@@ -5,10 +5,10 @@ fn roundtrip(backend: &str, exe: &str) {
     b.put("exact.sp", "IEEE binary64\nVtiny tiny 0 5e-324\nVnext n 0 1.0000000000000002\nRa a 0 10\nRb b 0 10\n.tran 1p 12p\n.end\n");
     b.put(
         "map.json",
-        r#"{
+        r#"{"schema_version":3,"structure":{"ports":{
       "a2d_real":[{"port":"tiny","node":"tiny"},{"port":"near_one","node":"n"}],
       "d2a_real":[{"port":"v","r_port":"r","node":"a"},{"g_port":"g","j_port":"j","node":"b"}]
-    }"#,
+    }}}"#,
     );
     b.put(
         "dut.sv",
@@ -110,9 +110,9 @@ pub(super) fn mixed_fixture() -> Bench {
     );
     b.put(
         "map.json",
-        r#"{"sample_ps":4,"io":[{"node":"pad","out":"q","oe":"en","in":"d"}],
+        r#"{"schema_version":3,"structure":{"sample_ps":4,"ports":{"io":[{"node":"pad","out":"q","oe":"en","in":"d"}],
         "d2a_real":[{"node":"pad","g_port":"g","j_port":"j"}],
-        "a2d_real":[{"node":"pad","port":"sense","delta_abs":0.02}]}"#,
+        "a2d_real":[{"node":"pad","port":"sense","delta_abs":0.02}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -174,7 +174,7 @@ fn malformed_or_nonfinite_words_fail_before_publication() {
     b.put("pad.sp", "RNM peer\nRpad pad 0 50\n.tran 1p 4p\n.end\n");
     b.put(
         "map.json",
-        r#"{"d2a_real":[{"node":"pad","g_port":"g","j_port":"j"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a_real":[{"node":"pad","g_port":"g","j_port":"j"}]}}}"#,
     );
     b.put("dut.sv", "module sar(output [63:0] g,j); endmodule");
     for (words, error) in [
@@ -206,7 +206,7 @@ fn output_only_drive_has_no_echo_and_preserves_signed_zero() {
     b.put("drive.sp", "Drive only\nRpad pad 0 1\n.tran 1p 20p\n.end\n");
     b.put(
         "map.json",
-        r#"{"d2a_real":[{"node":"pad","port":"drive","r_ohm":1}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a_real":[{"node":"pad","port":"drive","r_ohm":1}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -241,11 +241,11 @@ fn dc_stamps_bias_the_first_sense_reply_and_follow_later_drives() {
     );
     b.put(
         "map.json",
-        r#"{
+        r#"{"schema_version":3,"structure":{"ports":{
         "d2a_real":[{"node":"a","port":"v","r_port":"r","dc_v":2,"dc_r_ohm":4},
                     {"node":"b","g_port":"g","j_port":"j","dc_g":0.5,"dc_j":-2}],
         "a2d_real":[{"node":"a","port":"va"},{"node":"b","port":"vb"}]
-    }"#,
+    }}}"#,
     );
     b.put(
         "dut.sv",
@@ -289,7 +289,7 @@ fn floating_dc_node_and_first_drive_mismatch_report_the_cause() {
     ] {
         b.put(
             "map.json",
-            &format!(r#"{{"d2a_real":[{{"node":"gate","port":"v","r_ohm":1{dc}}}]}}"#),
+            &format!(r#"{{"schema_version":3,"structure":{{"ports":{{"d2a_real":[{{"node":"gate","port":"v","r_ohm":1{dc}}}]}}}}}}"#),
         );
         let result = b.cosim("float.sp", &[]);
         if expected.is_empty() {
@@ -315,8 +315,8 @@ fn two_norton_drivers_share_a_load_and_release_independently() {
     );
     b.put(
         "map.json",
-        r#"{"d2a_real":[{"node":"pad","g_port":"g1","j_port":"j1"},
-        {"node":"pad","g_port":"g2","j_port":"j2"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a_real":[{"node":"pad","g_port":"g1","j_port":"j1"},
+        {"node":"pad","g_port":"g2","j_port":"j2"}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -373,7 +373,7 @@ endmodule"#,
 fn differential_levels_and_signed_slope_publish_voltage_at_the_physical_crossing() {
     let b = Bench::new();
     b.put("rx.sp", "Moving reference\nVref ref 0 PWL(0 0.25 8p 1.25)\nVdiff pad ref PWL(0 0 4p 1 8p -1)\n.tran 0.125p 8p\n.end");
-    b.put("map.json", r#"{"sample_ps":8,"a2d_real":[{"port":"rx","node":"pad","ref_node":"ref","levels":[0.125,0.375],"slope":-2.5e11},{"port":"single","node":"pad","ref_node":"ref","levels":[0.5]}]}"#);
+    b.put("map.json", r#"{"schema_version":3,"structure":{"sample_ps":8,"ports":{"a2d_real":[{"port":"rx","node":"pad","ref_node":"ref","levels":[0.125,0.375],"slope":-2.5e11},{"port":"single","node":"pad","ref_node":"ref","levels":[0.5]}]}}}"#);
     b.put("dut.sv", "module sar(input [63:0] rx, single); endmodule");
     for mode in ["event", "sampled"] {
         let events = format!("{mode}.events");
@@ -448,11 +448,11 @@ endmodule"#,
     );
     b.put(
         "map.json",
-        r#"{
+        r#"{"schema_version":3,"structure":{"ports":{
         "io_real":[{"node":"pad","g_out":"g","j_out":"j","v_in":"sense",
                     "ref_node":"ref","delta_abs":0.025,"dc_g":0.01,"dc_j":0.005,"tr_ps":8}],
         "d2a_real":[{"node":"pad","port":"v","r_port":"r","tr_ps":4}]
-    }"#,
+    }}}"#,
     );
     let mut peers = vec![("icarus", "iverilog".into())];
     peers.extend(super::xezim::binary().map(|p| ("xezim", p)));
@@ -542,10 +542,10 @@ fn filelist_native_real_roundtrip_preserves_binary64_and_packed_ports() {
     );
     b.put(
         "map.json",
-        r#"{
+        r#"{"schema_version":3,"structure":{"ports":{
         "a2d_real":[{"port":"sense","node":"n"}],
         "d2a_real":[{"port":"drive","r_port":"resistance","node":"a"}]
-    }"#,
+    }}}"#,
     );
     std::fs::create_dir(b.0.join("rtl")).unwrap();
     std::fs::create_dir(b.0.join("inc")).unwrap();

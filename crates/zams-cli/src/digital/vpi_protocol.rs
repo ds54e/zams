@@ -1,8 +1,8 @@
-//! V3 is a byte stream. Preserve each LF-terminated frame verbatim for replay.
+//! V4 is a byte stream. Preserve each LF-terminated frame verbatim for replay.
 //! The session owns tick ordering, grants and the meaning of X/Z and real values.
 use super::{read_peer_output, BufRead, PeerOutput, Read, Result};
 
-const BANNER: &[u8] = b"ZAMS_COSIM_RUNNER_V3\n";
+const BANNER: &[u8] = b"ZAMS_COSIM_RUNNER_V4\n";
 
 #[derive(Default)]
 pub(super) struct Banner {
@@ -20,13 +20,13 @@ impl Banner {
         if n == 0 {
             return Err(Error::new(
                 ErrorKind::UnexpectedEof,
-                "missing ZAMS_COSIM_RUNNER_V3 banner",
+                "missing ZAMS_COSIM_RUNNER_V4 banner",
             ));
         }
         if buf[..n] != remaining[..n] {
             return Err(Error::new(
                 ErrorKind::InvalidData,
-                "invalid ZAMS_COSIM_RUNNER_V3 banner",
+                "invalid ZAMS_COSIM_RUNNER_V4 banner",
             ));
         }
         self.used += n;
@@ -63,10 +63,10 @@ impl Schema {
 
     fn validate(self, raw: &str) -> std::result::Result<(), &'static str> {
         let line = raw.strip_suffix('\n').ok_or("missing LF")?;
-        if line.starts_with("ZAMS_COSIM_RUNNER_V3 ") {
+        if line.starts_with("ZAMS_COSIM_RUNNER_V4 ") {
             return Ok(());
         }
-        if self.event && line == "ZAMS_COSIM_RENEW_V3" {
+        if self.event && line == "ZAMS_COSIM_RENEW_V4" {
             return Ok(());
         }
         let body = line
@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn fragmented_banner_leaves_coalesced_frames_intact() -> Result<()> {
-        let frames = "ZAMS_COSIM_RENEW_V3\nZAMS_COSIM 0\nZAMS_COSIM 0 xz\nZAMS_COSIM 9 RENEW\n";
+        let frames = "ZAMS_COSIM_RENEW_V4\nZAMS_COSIM 0\nZAMS_COSIM 0 xz\nZAMS_COSIM 9 RENEW\n";
         let input = [BANNER, frames.as_bytes()].concat();
         for chunk in 1..=input.len() {
             let (first, rest) = input.split_at(chunk);
@@ -164,7 +164,7 @@ mod tests {
         for (mut input, kind) in [
             (&BANNER[..BANNER.len() - 1], ErrorKind::UnexpectedEof),
             (b"ZAMS_COSIM_VPI_V2\n".as_slice(), ErrorKind::InvalidData),
-            (b"ZAMS_COSIM_RUNNER_V3\r\n", ErrorKind::InvalidData),
+            (b"ZAMS_COSIM_RUNNER_V4\r\n", ErrorKind::InvalidData),
             (b"ZAMS_COSIM 0\n", ErrorKind::InvalidData),
         ] {
             let mut banner = Banner::default();
@@ -215,7 +215,7 @@ mod tests {
             ))
             .is_err());
         for bad in [
-            "ZAMS_COSIM_RENEW_V3\n",
+            "ZAMS_COSIM_RENEW_V4\n",
             "ZAMS_COSIM 1 RENEW\n",
             "ZAMS_COSIM 0 1\n",
             "ZAMS_COSIM 0\r\n",

@@ -204,7 +204,7 @@ mod tests {
             ("limexp()", "one argument", 0),
             ("pow(V(p))", "two arguments", 1),
             ("ddt()", "one argument", 0),
-            ("idt(1, 2)", "one argument", 2),
+            ("idt(1, 2, 3, 4, 5)", "one argument", 5),
             ("slew()", "one to three arguments", 0),
             ("slew(V(p), 1, -2, 3)", "one to three arguments", 4),
             ("transition(1, 2, 3, 4, 5)", "one to four arguments", 5),

@@ -95,10 +95,10 @@ endmodule\n",
     );
     case.write(
         "pins.json",
-        r#"{"vdd":"vdd","a2d":[{"port":"clk","node":"clk"}],
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"vdd"},"ports":{"a2d":[{"port":"clk","node":"clk"}],
         "a2d_real":[{"port":"ain","node":"ain","delta_abs":0.05}],
         "d2a":[{"port":"drv","node":"drv"}],
-        "d2a_real":[{"port":"sampled","r_ohm":1000.0,"node":"samp_out"}]}"#,
+        "d2a_real":[{"port":"sampled","r_ohm":1000.0,"node":"samp_out"}]}}}"#,
     );
     for mode in ["event", "sampled"] {
         for sync in ["sv", "vpi"] {
@@ -150,7 +150,7 @@ endmodule\n",
     );
     case.write(
         "pins.json",
-        r#"{"schema_version":2,"auto_connect":false,"io_udn":[{"port":"pad","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"auto_connect":false,"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#,
     );
     // A second host must be rejected by the common electrical allowlist,
     // before simulator launch, even on hosts without Xezim installed.
@@ -265,7 +265,7 @@ endmodule\n",
     );
     case.write(
         "pins.json",
-        &format!(r#"{{"vdd":"vdd","d2a":[{{"port":"y","nodes":{nodes:?}}}]}}"#),
+        &format!(r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":"vdd"}},"ports":{{"d2a":[{{"port":"y","nodes":{nodes:?}}}]}}}}}}"#),
     );
     let out = case.success(&[
         "cosim",
@@ -312,8 +312,8 @@ endmodule\n",
         "celox",
     ];
     for map in [
-        r#"{"schema_version":2,"auto_connect":true}"#,
-        r#"{"schema_version":2,"auto_connect":false,"acmi":[{"port":"ain","node":"ain"},{"port":"aout","node":"aout"}]}"#,
+        r#"{"schema_version":3,"structure":{"auto_connect":true}}"#,
+        r#"{"schema_version":3,"structure":{"auto_connect":false,"ports":{"acmi":[{"port":"ain","node":"ain"},{"port":"aout","node":"aout"}]}}}"#,
     ] {
         case.write("pins.json", map);
         let report = case.success(&[&args[..], &["--ie-report", "--format", "json"]].concat());
@@ -357,8 +357,8 @@ fn check_split_pad(backend: &str, source: &str) {
         ("fatal", 0.),
     ] {
         let map = format!(
-            r#"{{"vdd":"vdd","io":[{{"out":"o1","oe":"oe1","in":"i1",
-                "node":"p_io","x_enable":"{policy}"}}]}}"#
+            r#"{{"schema_version":3,"structure":{{"settings":{{"vdd":"vdd"}},"ports":{{"io":[{{"out":"o1","oe":"oe1","in":"i1",
+                "node":"p_io","x_enable":"{policy}"}}]}}}}}}"#
         );
         case.write("pins.json", &map);
         if policy == "fatal" {

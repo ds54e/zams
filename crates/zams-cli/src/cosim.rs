@@ -6,6 +6,7 @@ mod checkpoint;
 mod dpi;
 #[cfg(all(test, unix))]
 mod event_tests;
+mod feedback;
 mod filelist;
 pub(super) mod help;
 mod ie_report;
@@ -14,6 +15,7 @@ mod io;
 mod islands;
 mod jitter;
 mod layout;
+mod observe;
 mod output;
 mod timing;
 pub(crate) use islands::address;
@@ -226,13 +228,18 @@ impl Map {
                 source => outputs.extend(source.ports().map(|name| format!("{name}:real"))),
             }
         }
-        if let Some(adc) = &self.adc {
+        if let Some(adc) = &self.capture {
             outputs.extend([
                 format!("{}:1", adc.strobe),
                 format!("{}:{}", adc.code, self.adc_width),
             ]);
         }
-        layout::offer(quantum.fs(), !self.io.is_empty(), &inputs, &outputs)
+        let offer = if self.multi_island {
+            layout::offer_with_islands(quantum.fs(), !self.io.is_empty(), &inputs, &outputs, true)
+        } else {
+            layout::offer(quantum.fs(), !self.io.is_empty(), &inputs, &outputs)
+        };
+        layout::extensions(offer, &self.observe_paths(), false)
     }
 }
 fn layout_digest(offer: &str) -> String {
@@ -317,7 +324,7 @@ fn harness(
             r#"
                 $fatal(1, "COSIM-UDN-BACKEND: norton_net resolution failed");
             `ifndef ZAMS_VPI
-            else $display("\nZAMS_COSIM_UDN_V3");
+            else $display("\nZAMS_COSIM_UDN_V4");
             `endif
         "#,
         );
@@ -393,7 +400,7 @@ fn harness(
     }
     let real_count = watched_signals.len();
     let mut adc_args = String::new();
-    if let Some(adc) = &map.adc {
+    if let Some(adc) = &map.capture {
         writeln!(decl, "wire adc_strobe = dut.{};", adc.strobe).unwrap();
         writeln!(
             checks,
@@ -405,7 +412,7 @@ fn harness(
         write!(adc_args, ", adc_strobe, dut.{}", adc.code).unwrap();
         watched_signals.push("adc_strobe".into());
     }
-    let watched_width = d.max(1) + 64 * real_count + usize::from(map.adc.is_some());
+    let watched_width = d.max(1) + 64 * real_count + usize::from(map.capture.is_some());
     let watch = if watched_signals.is_empty() {
         "drives"
     } else {
@@ -422,6 +429,23 @@ fn harness(
     let split_only = |sv| if map.io.is_empty() { "" } else { sv };
     let early_real = map.design.get().is_some_and(|d| d.early_real);
     template
+        .replace("@OBSERVER@", &map.observer(real))
+        .replace(
+            "@OBS_FLUSH@",
+            if map.rtl.is_empty() {
+                ""
+            } else {
+                "obs_flush(tick);"
+            },
+        )
+        .replace(
+            "@OBS_DPI@",
+            if map.rtl.is_empty() {
+                ""
+            } else {
+                "obs_flush(zams_tick($time));"
+            },
+        )
         .replace(
             "@OPEN_DELAY@",
             if early_real {
@@ -464,7 +488,7 @@ fn harness(
         .replace("@REAL_ARGS@", &drive_args)
         .replace(
             "@ADC_FORMAT@",
-            if map.adc.is_some() { " %b %b" } else { "" },
+            if map.capture.is_some() { " %b %b" } else { "" },
         )
         .replace("@ADC_ARGS@", &adc_args)
         .replace("@READ_FORMAT@", &" %h".repeat(map.a2d_real.len()))
@@ -584,6 +608,9 @@ fn quiet_clock(
 
 struct Circuit<'a> {
     island_report: Vec<u8>,
+    capture: bool,
+    observe_sha256: String,
+    recording: bool,
     scalars: ScalarSink<'a>,
     rnm: Rnm,
     bridge: ConnectModuleBridge,
@@ -603,6 +630,7 @@ struct Circuit<'a> {
     io: Vec<Participant>,
     pad_count: usize,
     quantum: Tick,
+    detector: feedback::Detector,
     feedback_gap: RangeInclusive<u64>,
     generation: u64,
     sealed: SvTick,
@@ -765,6 +793,7 @@ impl<'a> Circuit<'a> {
             groups[group].guards.push(guard);
         }
         let mut scalars = ScalarSink {
+            max_steps: vec![0.; groups.len()],
             timing: map
                 .timing
                 .iter()
@@ -787,6 +816,7 @@ impl<'a> Circuit<'a> {
                         };
                         Ok(timing::Pin {
                             wire_only: is_oe(slot),
+                            transfer: transfers[slot],
                             group,
                             pad,
                             slot,
@@ -811,8 +841,16 @@ impl<'a> Circuit<'a> {
         let mut senses = vec![Logic::X; pads.len() - n];
         let mut solver: Option<AnalogSolverBridge> = None;
         let mut noisy = false;
+        // The checkpoint identity has already captured the host budget.
+        let total = decks.first().map_or(1, |d| d.2.osdi_workers);
+        let lanes = if named_islands {
+            groups.len().min(total).max(1)
+        } else {
+            1
+        };
         let mut prepared = Vec::with_capacity(groups.len());
         for (i, (mut group, (_, deck, mut config))) in groups.into_iter().zip(decks).enumerate() {
+            config.osdi_workers /= lanes;
             let report_rows = flags
                 .contains_key("--islands")
                 .then(|| group.probes().collect::<Vec<_>>());
@@ -959,6 +997,9 @@ impl<'a> Circuit<'a> {
             resistances.push(checks);
         }
         let mut solver = solver.ok_or("missing analog deck")?;
+        if lanes > 1 {
+            solver.set_island_budget(total)?;
+        }
         let mut step_budget = STEP_BUDGET;
         let mut reservation_ticks = u64::MAX;
         if mode == Mode::Event {
@@ -1000,6 +1041,9 @@ impl<'a> Circuit<'a> {
         voltages.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(Self {
             island_report,
+            capture: map.capture.is_some(),
+            observe_sha256: map.observe_sha256.clone(),
+            recording: !flags.contains_key("--no-wave"),
             scalars,
             rnm,
             bridge,
@@ -1019,6 +1063,7 @@ impl<'a> Circuit<'a> {
             io,
             pad_count: watched_nodes.len(),
             quantum,
+            detector: feedback::Detector::default(),
             feedback_gap: if quantum == Tick::Ps && mode == Mode::Sampled {
                 // The legacy sampled protocol counts consecutive full periods.
                 map.sample_ps..=map.sample_ps
@@ -1239,7 +1284,7 @@ impl<'a> Circuit<'a> {
     }
 
     fn check_feedback(&mut self, tick: SvTick, result: &Settlement) -> Result<()> {
-        self.rnm.check_feedback(tick.0, *self.feedback_gap.end())?;
+        let ee = self.rnm.check_feedback(tick.0, *self.feedback_gap.end())?;
         for (pin, &(activity, before)) in self.io.iter_mut().zip(&result.feedback) {
             let watch = &mut pin.receiver;
             if watch.sealed(
@@ -1258,7 +1303,7 @@ impl<'a> Circuit<'a> {
                 .into());
             }
         }
-        Ok(())
+        self.check_recurrence(tick, result, ee)
     }
 
     fn poll(&mut self, cap: SvTick, depth: usize) -> std::result::Result<Certification, AmsError> {
@@ -1878,6 +1923,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--wave-out",
         "--wave",
         "--event-log",
+        "--observe-out",
         "--wave-grid",
         "--max-step",
         "--noise-seed",
@@ -1896,6 +1942,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--incremental-dir",
         "--prefix-time",
         "--verify-cold",
+        "--verify-timing",
     ];
     options.extend(DECK_FLAGS);
     options.extend(SV_FLAGS);
@@ -1906,7 +1953,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let save = checkpoint::save_option(&mut args)?;
     let mut include_dirs = Vec::new();
     let args = args.into_iter().flat_map(|arg| {
-        let switch = matches!(arg.as_str(), "--incremental" | "--verify-cold");
+        let switch = matches!(
+            arg.as_str(),
+            "--incremental" | "--verify-cold" | "--verify-timing"
+        );
         std::iter::once(arg).chain(switch.then(|| "on".to_owned()))
     });
     let Some(mut flags) = parse_flags_with_inputs(
@@ -1952,6 +2002,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--wave-out",
             "--wave-grid",
             "--event-log",
+            "--observe-out",
             "--vcd-out",
             "--fst-out",
             "--min-pulse-ps",
@@ -1969,6 +2020,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--wave-out",
             "--wave-grid",
             "--event-log",
+            "--observe-out",
             "--vcd-out",
             "--fst-out",
             "--min-pulse-ps",
@@ -1995,17 +2047,59 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if !flags.contains_key("--no-wave") {
         session.check_wave_grid()?;
     }
+    let verify = flags.contains_key("--verify-timing");
+    if verify && (session.map.timing.is_empty() || session.map.timing_max_step.is_none()) {
+        return Err("--verify-timing requires checks and structure.timing_max_step_ps".into());
+    }
     // Protect source paths, including nested HDL inputs, before inspecting
     // port declarations or starting a backend.
     let mut recording = CliRecording::new(&flags, save, profile, &session, &decks, &include_dirs)?;
     session.prepare_vector_labels(&flags, &include_dirs)?;
-    let scalars = if flags.contains_key("--incremental") {
+    let mut scalars = if flags.contains_key("--incremental") {
         incremental::run(&session, &decks, &flags, &include_dirs, recording)?
     } else {
         let trial = session.bind(&decks, &flags, recording.save.is_some(), 0)?;
         let runner = session.prepare_sv(&flags, &include_dirs)?;
         session.run(&runner, trial, Some(&mut recording))?
     };
+    crate::outcome::field(
+        "structure_sha256",
+        crate::quoted(&session.map.structure_sha256),
+    );
+    crate::outcome::field("observe_sha256", crate::quoted(&session.map.observe_sha256));
+    if verify {
+        let mut fine = flags.clone();
+        fine.remove("--restore");
+        let trial = session.bind_with_steps(&decks, &fine, false, 0, Some(&scalars.max_steps))?;
+        let peer = session.prepare_sv(&fine, &include_dirs)?;
+        let reference = session.run(&peer, trial, None)?;
+        for check in &mut scalars.checks {
+            if let Some(other) = reference
+                .checks
+                .iter()
+                .find(|c| c.name == check.name && c.kind == check.kind && c.min.is_some())
+            {
+                if let Some((a, b)) = check.margin.zip(other.margin) {
+                    let uncertainty = (a - b).abs();
+                    check.uncertainty = Some(uncertainty);
+                    if !crate::outcome::json() {
+                        writeln!(
+                            crate::outcome::stdout(),
+                            "{}_uncertainty_s = {uncertainty:.17e}",
+                            check.name
+                        )?;
+                    }
+                    if a.abs() <= uncertainty {
+                        check.exit = crate::Exit::Inconclusive;
+                        check.reason = Some("slack within timing uncertainty".into());
+                    }
+                } else if check.margin != other.margin || check.exit != other.exit {
+                    check.exit = crate::Exit::Inconclusive;
+                    check.reason = Some("capture changed at half step".into());
+                }
+            }
+        }
+    }
     scalars.verdicts(None);
     if crate::outcome::json() {
         let values = scalars
@@ -2043,7 +2137,7 @@ impl Clock {
     pub(crate) fn from_flags(flags: &Flags) -> Result<Self> {
         controller::validate(flags)?;
         let quantum = Tick::parse(flags.get("--tick").map_or("1ps", String::as_str))?;
-        // V3 controllers have their own framed transport, with no SV ACK
+        // V4 controllers have their own framed transport, with no SV ACK
         // delay. Legacy --sv-backend cmd wrappers still run the SV harness.
         let framed = controller::requested(flags);
         let default_sync = if quantum == Tick::Fs1
@@ -2123,6 +2217,15 @@ impl Session {
             }
         };
         let Clock { quantum, mut vpi } = clock;
+        if !map.rtl.is_empty() && vpi {
+            if quantum == Tick::Fs1 {
+                return Err("RTL observation requires --sync sv and is incompatible with --tick 1fs (requires VPI)".into());
+            }
+            if flags.get("--sync").is_some_and(|s| s == "vpi") {
+                return Err("RTL observation requires --sync sv".into());
+            }
+            vpi = false;
+        }
         if map.udn != 0 && map.controller.is_none() {
             let backend = Backend::select(flags)?;
             map.portable_udn |= matches!(
@@ -2140,7 +2243,7 @@ impl Session {
                 map.portable_udn = true;
             }
         }
-        if map.adc.is_some() && mode == Mode::Sampled {
+        if map.capture.is_some() && mode == Mode::Sampled {
             return Err("adc_spectrum requires --mode event to observe every strobe edge".into());
         }
         let adaptive = match flags.get("--wave-grid").map(String::as_str) {
@@ -2237,7 +2340,7 @@ impl Session {
             drives: width(&map.d2a),
             split: !map.io.is_empty(),
             real_out: map.d2a_real.iter().flat_map(|p| p.source.ports()).count(),
-            adc: map.adc.is_some(),
+            adc: map.capture.is_some(),
         }
     }
 
@@ -2342,6 +2445,12 @@ impl Session {
             ..
         } = &design.ports;
         let verilator = matches!(backend, Backend::Verilator(_));
+        if verilator && !map.rtl.is_empty() {
+            crate::outcome::field(
+                "observe_logic",
+                crate::quoted("two-state (Verilator, X/Z unavailable)"),
+            );
+        }
         let template = if verilator {
             include_str!("cosim/dpi_harness.sv.in")
         } else {
@@ -2369,7 +2478,7 @@ impl Session {
                         format!("-DOFFER=\"{}\"", map.peer_offer(quantum)),
                         format!("-DDIGEST=\"{}\"", layout_digest(&map.peer_offer(quantum))),
                         format!("-DEVENT={}", u8::from(schema.event)),
-                        map.adc.as_ref().map_or_else(
+                        map.capture.as_ref().map_or_else(
                             || "-UADC_CODE".into(),
                             |adc| format!("-DADC_CODE=\"zams_cosim_harness.dut.{}\"", adc.code),
                         ),
@@ -2551,6 +2660,7 @@ impl CliRecording {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct TrialResult {
+    max_steps: Vec<f64>,
     pub checks: Vec<crate::outcome::Check>,
     pub counters: Option<PhaseCounters>,
     jitter: Option<jitter::Statistics>,
@@ -2605,6 +2715,17 @@ impl Session {
         save: bool,
         run: u64,
     ) -> Result<Trial<'a>> {
+        self.bind_with_steps(decks, flags, save, run, None)
+    }
+
+    fn bind_with_steps<'a>(
+        &self,
+        decks: &'a [(String, LoadedDeck)],
+        flags: &Flags,
+        save: bool,
+        run: u64,
+        coarse_steps: Option<&[f64]>,
+    ) -> Result<Trial<'a>> {
         let Self {
             ref map,
             end,
@@ -2627,6 +2748,23 @@ impl Session {
         let mut keys = Vec::new();
         for (name, deck) in decks {
             let mut config = configure(deck, flags, end)?;
+            if let Some(cap) = map.timing_max_step {
+                config.max_step = config.max_step.min(cap);
+            }
+            if let Some(steps) = coarse_steps {
+                // Refine each island independently. Adaptive stepping can keep
+                // the entire coarse mesh well below even the deck's limit.
+                let used = steps[inputs.len()];
+                if used > 0. {
+                    config.max_step = config.max_step.min(used);
+                }
+                config.max_step *= 0.5;
+                if config.max_step < config.min_step {
+                    return Err(
+                        "--verify-timing would require a step below the solver minimum".into(),
+                    );
+                }
+            }
             config.white_noise_seed = config
                 .white_noise_seed
                 .map(|base| crate::sim::noise::trial_seed(base, run));
@@ -2638,7 +2776,7 @@ impl Session {
             if save || replay.is_some() {
                 keys.push(checkpoint::identity(
                     deck,
-                    &map.source,
+                    &map.structure_sha256,
                     mode,
                     adaptive,
                     &config,
@@ -2658,12 +2796,15 @@ impl Session {
             1 => keys.pop().unwrap(),
             _ => crate::compile::digest(keys.concat().as_bytes())?,
         };
-        let mut key = map.checkpoint_key(key)?;
+        let mut key = key;
         if self.vpi && !key.is_empty() {
             key = crate::compile::digest(format!("sync=vpi\n{key}").as_bytes())?;
         }
         if let Some(prefix) = &replay {
-            prefix.check_identity(&key)?;
+            prefix.check_identity(
+                &key,
+                (!flags.contains_key("--no-wave")).then_some(map.observe_sha256.as_str()),
+            )?;
         }
         let floor = if map.jitter.is_some()
             && inputs
@@ -2735,6 +2876,8 @@ fn exchange(
     let files = recording.as_ref().and_then(|r| r.files.as_ref());
     let wave_file = files.map(output::Recordings::wave);
     let event_file = files.map(output::Recordings::events);
+    let mut observations = observe::Log::new(map, files.and_then(output::Recordings::observe))
+        .map_err(crate::outcome::output)?;
     let mut wave = wave_file
         .as_ref()
         .map(|p| xwf2::Writer::new(File::create(p)?, &circuit.schema()))
@@ -2821,7 +2964,11 @@ fn exchange(
     let offer = map.peer_offer(quantum);
     let digest = layout_digest(&offer);
     let mut handshake = if external { 2 } else { 0 };
-    let limit = session.frame_limit().max(offer.len() + 2).max(100);
+    let limit = if map.rtl.is_empty() {
+        session.frame_limit().max(offer.len() + 2).max(100)
+    } else {
+        64 * 1024 * 1024
+    };
     let scalar_only = recording.is_none();
     let mute = session.vpi && replay.is_some();
     let mut need_canary = map.udn != 0 && !session.vpi;
@@ -2889,17 +3036,24 @@ fn exchange(
         } else {
             raw.len() - line.len()
         };
+        if line.starts_with("ZAMS_COSIM_RUNNER_V3") {
+            return Err(crate::digital::upgrade("SV peer"));
+        }
+        if let Some(obs) = line.strip_prefix("ZAMS_COSIM_OBS ") {
+            pending_blank = b"";
+            return observations.frame(obs, quantum.fs());
+        }
         if line.starts_with("ZAMS_COSIM_RUNNER_") {
             if handshake == 0 && line == offer {
                 let pipe = reply.as_mut().ok_or("cosim handshake pipe closed")?;
                 writeln!(pipe, "{digest}")?;
                 pipe.flush()?;
                 handshake = 1;
-            } else if handshake == 1 && line.strip_prefix("ZAMS_COSIM_RUNNER_V3 ") == Some(&digest)
+            } else if handshake == 1 && line.strip_prefix("ZAMS_COSIM_RUNNER_V4 ") == Some(&digest)
             {
                 handshake = 2;
             } else {
-                return Err("runner protocol mismatch: expected V3 layout and digest".into());
+                return Err("runner protocol mismatch: expected V4 layout and digest".into());
             }
             pending_blank = b"";
             return Ok(());
@@ -2907,7 +3061,7 @@ fn exchange(
         if session.vpi && raw.len() > session.frame_limit() {
             return Err("SV protocol line exceeds frame size limit".into());
         }
-        if need_canary && line == "ZAMS_COSIM_UDN_V3" {
+        if need_canary && line == "ZAMS_COSIM_UDN_V4" {
             need_canary = false;
             pending_blank = b"";
             return Ok(());
@@ -2915,7 +3069,7 @@ fn exchange(
         if handshake != 2 && line.starts_with("ZAMS_COSIM") {
             return Err("runner protocol mismatch before first Sense".into());
         }
-        if line == "ZAMS_COSIM_RENEW_V3" {
+        if line == "ZAMS_COSIM_RENEW_V4" {
             if mode != Mode::Event || advertised || awaiting_drives || ipc_exchanges != 0 {
                 return Err("unexpected cosim renewal advertisement".into());
             }
@@ -2949,6 +3103,9 @@ fn exchange(
             None
         };
         let tick: u64 = time.parse()?;
+        if drives.is_none() {
+            observations.open(tick)?;
+        }
         // Validate live ordering before sampling the ADC or changing any
         // latches. A replayed prefix has already been checked by the journal.
         if witness.is_none() && !renewal {
@@ -2964,11 +3121,13 @@ fn exchange(
         }
         // Rebuild the aperture from the replayed DRIVE prefix as well. The
         // checkpoint transcript verifies the original frame, including the ADC.
-        let drives = match (&mut circuit.scalars.adc, drives) {
-            (Some(adc), Some(bits)) if awaiting_drives && !renewal && bits != "UNSETTLED" => {
+        let drives = match (&map.capture, drives) {
+            (Some(_), Some(bits)) if awaiting_drives && !renewal && bits != "UNSETTLED" => {
                 let (pins, strobe, code) = adc::split_frame(bits)?;
                 if !floor_only {
-                    adc.observe(tick, strobe, code)?;
+                    if let Some(adc) = &mut circuit.scalars.adc {
+                        adc.observe(tick, strobe, code)?;
+                    }
                 }
                 Some(pins)
             }
@@ -3230,12 +3389,14 @@ fn exchange(
         let drive_width = width(&map.d2a);
         let mut renewal = String::with_capacity(40);
         runner.exchange_wire_lines(scalar_only, false, limit, |output, reply| {
-            if external {
+            if external
+                && !matches!(&output,PeerOutput::Line(line) if line.starts_with("ZAMS_COSIM_OBS "))
+            {
                 controller::validate_frame(
                     output.controller_frame()?,
                     drive_width,
                     !map.io.is_empty(),
-                    map.adc.is_some(),
+                    map.capture.is_some(),
                 )?;
             }
             handle(output, reply)?;
@@ -3267,6 +3428,9 @@ fn exchange(
     // that context and the transport's typed error for callers.
     let finished: Result<TrialResult> = (|| {
         result.map_err(|mut error| {
+            if !map.rtl.is_empty() && ipc_exchanges == 0 {
+                return crate::outcome::input(format!("observation elaboration: {error}"));
+            }
             if let (Some(range), Some(eof)) =
                 (&allowed, error.downcast_mut::<crate::digital::PeerEof>())
             {
@@ -3284,13 +3448,27 @@ fn exchange(
         }
         profile.switch(Phase::GridSealRecord);
         circuit.bridge.solver_mut().finish_transient()?;
-        let checks = circuit
+        observations.finish()?;
+        for check in &mut circuit.scalars.timing {
+            check.finish();
+        }
+        let mut checks: Vec<_> = circuit
             .scalars
             .timing
             .iter()
             .flat_map(|t| t.verdicts(quantum))
             .collect();
+        if observations.overflow {
+            let mut check = crate::outcome::Check::new(
+                "observe_overflow",
+                "observe",
+                crate::Exit::Inconclusive,
+            );
+            check.reason = Some("more than 65536 raw observations in a frame".into());
+            checks.push(check);
+        }
         let mut scalars = TrialResult {
+            max_steps: std::mem::take(&mut circuit.scalars.max_steps),
             checks,
             counters: starts.map(|starts| {
                 let mut counts = PhaseCounters::default();
@@ -3346,11 +3524,29 @@ fn exchange(
         }
     }
     let scalars = finished?;
+    if !map.rtl.is_empty() {
+        let hash = format!("{:016x}", observations.hash);
+        if crate::outcome::json() {
+            crate::outcome::field("observe_log_hash", crate::quoted(&hash));
+        } else {
+            writeln!(out, "observe_log_hash={hash}")?;
+        }
+    }
     let lte_rejections = (0..decks.len())
         .map(|i| circuit.bridge.solver().group(i).unwrap().stats.lte_rejected)
         .sum();
     profile.report(out, lte_rejections)?;
     if crate::outcome::json() && !matches!(recording.mode, RecordingMode::Verify) {
+        if !circuit.scalars.timing.is_empty() {
+            let details = circuit
+                .scalars
+                .timing
+                .iter()
+                .map(|t| t.details(quantum, map.worst))
+                .collect::<Vec<_>>()
+                .join(",");
+            crate::outcome::field("timing", format!("[{details}]"));
+        }
         let metrics = circuit.bridge.solver().metrics();
         for (name, value) in [
             ("ipc_exchanges", ipc_exchanges),
@@ -3455,7 +3651,7 @@ fn exchange(
 mod tests {
     use super::*;
 
-    const SAR_MAP: &str = r#"{"adc_spectrum":{"code":"d","strobe":"dv","samples":256,"bin":31}}"#;
+    const SAR_MAP: &str = r#"{"schema_version":3,"structure":{"captures":{"adc":{"code":"d","strobe":"dv"}}},"report":{"adc_spectrum":{"samples":256,"bin":31}}}"#;
 
     #[test]
     fn embedded_ie_follows_the_analog_island_without_external_config() -> Result<()> {
@@ -3470,8 +3666,8 @@ mod tests {
         let flags = Flags::from([("--connect".into(), connect.display().to_string())]);
         fs::write(
             &connect,
-            r#"{"islands":{"core":"core.scs","io":"io.scs"},
-                "d2a":[{"port":"a","node":"io.p"},{"port":"b","island":"core","node":"p"}]}"#,
+            r#"{"schema_version":3,"structure":{"islands":{"core":"core.scs","io":"io.scs"},"ports":{
+                "d2a":[{"port":"a","node":"io.p"},{"port":"b","island":"core","node":"p"}]}}}"#,
         )?;
         let (map, _) = standalone(&flags, &[])?;
         assert_eq!(map.d2a[0].electrical.ie.model.rhi, 90.);
@@ -3479,8 +3675,8 @@ mod tests {
 
         fs::write(
             &connect,
-            r#"{"islands":{"core":"core.scs","io":"io.scs"},
-                "d2a":[{"port":"bus","nodes":["io.p","core.p"]}]}"#,
+            r#"{"schema_version":3,"structure":{"islands":{"core":"core.scs","io":"io.scs"},"ports":{
+                "d2a":[{"port":"bus","nodes":["io.p","core.p"]}]}}}"#,
         )?;
         let err = standalone(&flags, &[])
             .err()
@@ -3504,7 +3700,7 @@ mod tests {
         )?;
         fs::write(
             &connect,
-            r#"{"islands":{"die":"die.sp"},"a2d":[{"port":"rx","node":"die.out"}]}"#,
+            r#"{"schema_version":3,"structure":{"islands":{"die":"die.sp"},"ports":{"a2d":[{"port":"rx","node":"die.out"}]}}}"#,
         )?;
         let flags = Flags::from([
             ("--config".into(), config.display().to_string()),
@@ -3630,10 +3826,10 @@ mod tests {
     #[test]
     fn wrapper_converts_native_real_only_at_the_dut_boundary() -> Result<()> {
         let map = Map::parse(
-            r#"{
+            r#"{"schema_version":3,"structure":{"ports":{
             "a2d_real":[{"port":"sense","node":"a"}],
             "d2a_real":[{"port":"drive","r_port":"resistance","node":"b"}]
-        }"#,
+        }}}"#,
         )?;
         let real = BTreeSet::from(["sense".into(), "drive".into()]);
         for mode in [Mode::Sampled, Mode::Event] {
@@ -3715,9 +3911,9 @@ mod tests {
             dir.0.join("law.va"),
             "module m(inout electrical a,ctrl); analog I(a) <+ V(ctrl)*idt(V(a)); endmodule",
         )?;
-        let source = r#"{"islands":{"die":"loop.sp"},
-            "vams":[{"island":"die","typed":"law.va","top":"m"}],
-            "d2a_real":[{"node":"ctrl","port":"v","r_ohm":1,"dc_v":1}]}"#;
+        let source = r#"{"schema_version":3,"structure":{"islands":{"die":"loop.sp"},
+            "vams":[{"island":"die","typed":"law.va","top":"m"}],"ports":{
+            "d2a_real":[{"node":"ctrl","port":"v","r_ohm":1,"dc_v":1}]}}}"#;
         let mut deck = crate::deck::load_cosim_deck(&file, &Flags::new())?;
         let map = Map::parse_at(source, &dir.0)?;
         map.attach_laws("die", &mut deck);
@@ -3748,10 +3944,10 @@ mod tests {
             )?;
         }
         let map = Map::parse_at(
-            r#"{"islands":{"die":"die.sp"},
+            r#"{"schema_version":3,"structure":{"islands":{"die":"die.sp"},
             "vams":[{"island":"die","driver":"a.va","module":"m"},
-                    {"island":"die","driver":"b.va","module":"m"}],
-            "a2d":[{"port":"sense","node":"a"}]}"#,
+                    {"island":"die","driver":"b.va","module":"m"}],"ports":{
+            "a2d":[{"port":"sense","node":"a"}]}}}"#,
             &dir.0,
         )?;
         let deck = crate::deck::load_cosim_deck(&file, &Flags::new())?;
@@ -3778,10 +3974,10 @@ mod tests {
         )?;
         let deck = crate::deck::load_cosim_deck(&file, &Flags::new())?;
         let map = Map::parse(
-            r#"{"a2d":[{"port":"data","node":"a"},{"port":"clk","node":"b"}],
-            "io":[{"out":"o","oe":"enable","in":"sense","node":"pad"}],
-            "timing_checks":[{"name":"rx","data":"data","clock":"clk"},
-                             {"name":"tx","data":"enable","clock":"clk","setup_ps":0,"hold_ps":0}]}"#,
+            r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"data","node":"a"},{"port":"clk","node":"b"}],
+            "io":[{"out":"o","oe":"enable","in":"sense","node":"pad"}]}},"checks":{
+            "setup_hold":[{"name":"rx","data":"data","clock":"clk"},
+                             {"name":"tx","data":"enable","clock":"clk","setup_ps":0,"hold_ps":0}]}}"#,
         )?;
         let mut c = test_island(&deck, &map)?;
         let report = String::from_utf8(c.island_report)?;

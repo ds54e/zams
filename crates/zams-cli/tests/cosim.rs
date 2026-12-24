@@ -291,8 +291,8 @@ Rpull (dd pin) resistor r=1000
 run tran stop=22p step=1p",
     );
     b.put("supply.pwl", "0 2.2\n10p 1.2\n20p 2.2\n");
-    b.put("map.json",r#"{"sample_ps":4,"vdd":"dd","vss":"ss","low_ratio":0.4,"high_ratio":0.5,"rhi":40,"rlo":80,"rz":1000000,
-      "a2d":[{"port":"cmp","node":"fixed"}],"d2a":[{"port":"pin","node":"pin"}]}"#);
+    b.put("map.json",r#"{"schema_version":3,"structure":{"sample_ps":4,"settings":{"vdd":"dd","vss":"ss","low_ratio":0.4,"high_ratio":0.5,"rhi":40,"rlo":80,"rz":1000000},"ports":{
+      "a2d":[{"port":"cmp","node":"fixed"}],"d2a":[{"port":"pin","node":"pin"}]}}}"#);
     b.put(
         "dut.sv",
         "`timescale 1ps/1ps
@@ -343,7 +343,7 @@ fn wide_four_state_reply_and_nonblocking_sample_order() {
     b.put(
         "map.json",
         &format!(
-            r#"{{"a2d":[{{"port":"sense","nodes":[{}]}}],"d2a":[{{"port":"q","node":"q"}}]}}"#,
+            r#"{{"schema_version":3,"structure":{{"ports":{{"a2d":[{{"port":"sense","nodes":[{}]}}],"d2a":[{{"port":"q","node":"q"}}]}}}}}}"#,
             nodes.join(",")
         ),
     );
@@ -403,7 +403,7 @@ fn inverter(b: &Bench) {
         "inverter.cir",
         "inverter\nVdd vdd 0 1\nVin input 0 PWL(0 0 1p 0 2p 1)\nRload pad 0 1k\n.tran 1p 3p\n.end",
     );
-    b.put("map.json", r#"{"a2d":[{"port":"cmp","node":"input"},{"port":"rail","node":"VDD"},{"port":"zero","node":"gnd"}],"d2a":[{"port":"drv","node":"pad"}]}"#);
+    b.put("map.json", r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"cmp","node":"input"},{"port":"rail","node":"VDD"},{"port":"zero","node":"gnd"}],"d2a":[{"port":"drv","node":"pad"}]}}}"#);
     b.put("dut.sv", "`timescale 1ps/1fs\nmodule sar(input cmp,rail,zero, output drv); assign drv = ~cmp; initial $write(\"DUT startup\"); endmodule");
 }
 
@@ -659,8 +659,8 @@ fn wire_and_norton_net_pulse() -> Bench {
     );
     b.put(
         "map.json",
-        r#"{"sample_ps":4,"io_udn":[{"port":"bias","node":"b"}],
-           "io":[{"port":"pad","node":"p","rhi":5,"tr_ps":0}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":4,"ports":{"io_udn":[{"port":"bias","node":"b"}],
+           "io":[{"port":"pad","node":"p","rhi":5,"tr_ps":0}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -1021,7 +1021,7 @@ fn deck_options_reach_loader_and_supply_aliases_cannot_be_driven() {
     for pad in ["GND", "Vdd", "input"] {
         b.put(
             "map.json",
-            &format!(r#"{{"vss":"input","d2a":[{{"port":"drv","node":"{pad}"}}]}}"#),
+            &format!(r#"{{"schema_version":3,"structure":{{"settings":{{"vss":"input"}},"ports":{{"d2a":[{{"port":"drv","node":"{pad}"}}]}}}}}}"#),
         );
         let out = b.cosim("inverter.cir", &[]);
         assert!(!out.status.success());
@@ -1048,7 +1048,10 @@ module sar(input cmp,rail,zero, output pad);
     assign pad = drv;
 endmodule",
     );
-    b.put("map.json", r#"{"d2a":[{"port":"pad","node":"pad"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"pad","node":"pad"}]}}}"#,
+    );
     success(b.cosim("inverter.cir", &["--wave-grid", "uniform"]));
     let mut w = b.wave("cosim.xwf2");
     assert_eq!(column(&mut w, "d(pad)"), [0., 1., 1., 0.]);
@@ -1148,7 +1151,7 @@ fn rejects_negative_behavioral_resistance_between_sv_samples() {
     b.put("dut.sv", "module sar(input wire sense); endmodule");
     b.put(
         "map.json",
-        r#"{"sample_ps":10,"a2d":[{"port":"sense","node":"vdd"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":10,"ports":{"a2d":[{"port":"sense","node":"vdd"}]}}}"#,
     );
     b.put("corner.sp", "interior corner\nVdd vdd 0 1\nVctrl ctrl 0 PWL(0 1 4.49p 1 4.5p -1 8p 1)\nRbad vdd 0 r='1k*v(ctrl)'\n.tran 1p 20p");
     let out = b.cosim("corner.sp", &[]);
@@ -1164,7 +1167,7 @@ fn rejects_negative_behavioral_resistance_between_sv_samples() {
 #[test]
 fn early_drives_discard_bounded_work_as_stop_increases() {
     let b = Bench::new();
-    b.put("map.json", r#"{"sample_ps":100,"a2d":[{"port":"ready","node":"vdd"}],"d2a":[{"port":"d","node":"pad"}]}"#);
+    b.put("map.json", r#"{"schema_version":3,"structure":{"sample_ps":100,"ports":{"a2d":[{"port":"ready","node":"vdd"}],"d2a":[{"port":"d","node":"pad"}]}}}"#);
     b.put(
         "dut.sv",
         "`timescale 1ps/1fs
@@ -1211,7 +1214,7 @@ fn speculative_failure_yields_to_an_earlier_drive() {
     b.put("future.sp", "future invalid load\nVdd vdd 0 1\nRload pad 0 1k\nBload pad 0 I=if(time>=8p&&v(pad)<0.5,sqrt(-1),0)\n.tran 1p 16p");
     b.put(
         "map.json",
-        r#"{"d2a":[{"port":"d","node":"pad"}],"a2d":[{"port":"ready","node":"vdd"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","node":"pad"}],"a2d":[{"port":"ready","node":"vdd"}]}}}"#,
     );
     let dut = "`timescale 1ps/1fs
 module sar(input ready, output reg d = 0);
@@ -1257,7 +1260,7 @@ fn ten_ps_nba_clock_captures_new_sense_at_event_deadline() {
         "ramp.sp",
         "ramp\nVdd vdd 0 1\nVin in 0 PWL(0 0 10p 0.5 20p 1)\nRload pad 0 1k\n.tran 1p 20p",
     );
-    b.put("map.json", r#"{"high_ratio":0.5,"a2d":[{"port":"sense","node":"in"}],"d2a":[{"port":"q","node":"pad"}]}"#);
+    b.put("map.json", r#"{"schema_version":3,"structure":{"settings":{"high_ratio":0.5},"ports":{"a2d":[{"port":"sense","node":"in"}],"d2a":[{"port":"q","node":"pad"}]}}}"#);
     b.put(
         "dut.sv",
         "`timescale 1ps/1fs
@@ -1311,7 +1314,7 @@ fn interrupted_rc_prediction_matches_analytic_crossings_and_sampled_replay() {
     );
     b.put(
         "map.json",
-        r#"{"d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"out"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"out"}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -1385,7 +1388,7 @@ fn event_ack_delivers_jump_then_reserves_stop_and_closes_the_pipe() {
     b.put("dut.sv", "module sar(output d, input s); endmodule");
     b.put(
         "map.json",
-        r#"{"d2a":[{"port":"d","node":"pad"}],"a2d":[{"port":"s","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","node":"pad"}],"a2d":[{"port":"s","node":"pad"}]}}}"#,
     );
     b.put(
         "peer",
@@ -1466,9 +1469,11 @@ fn mode_selects_the_recording_grid() {
     inverter(&b);
     b.put(
         "map.json",
-        &String::from_utf8(b.bytes("map.json"))
-            .unwrap()
-            .replacen('{', r#"{"sample_ps":2,"#, 1),
+        &String::from_utf8(b.bytes("map.json")).unwrap().replacen(
+            r#""structure":{"#,
+            r#""structure":{"sample_ps":2,"#,
+            1,
+        ),
     );
     for (mode, expected) in [("event", "adaptive"), ("sampled", "uniform")] {
         for grid in ["default", expected] {
@@ -1500,7 +1505,7 @@ fn uniform_preflight_counts_the_terminal_partial_period_before_launch() {
     b.put("dut.sv", "module sar(input sense); endmodule");
     b.put(
         "map.json",
-        r#"{"sample_ps":2,"a2d":[{"port":"sense","node":"missing"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":2,"ports":{"a2d":[{"port":"sense","node":"missing"}]}}}"#,
     );
     for (stop, diagnostic) in [
         ("19999998p", "unknown analog node"),
@@ -1560,7 +1565,7 @@ fn uniform_profile_probes_and_offline_vcd_share_one_recording() {
 
     b.put(
         "map.json",
-        &map.replacen('{', r#"{"probes":["err","in","VDD","ERR"],"#, 1),
+        &map.replacen('{', r#"{"observe":{"probes":["err","in","VDD","ERR"]},"#, 1),
     );
     success(b.cosim(
         "dut.sp",
@@ -1596,7 +1601,7 @@ fn uniform_profile_probes_and_offline_vcd_share_one_recording() {
 
     b.put(
         "map.json",
-        &map.replacen('{', r#"{"probes":["missing"],"#, 1),
+        &map.replacen('{', r#"{"observe":{"probes":["missing"]},"#, 1),
     );
     let out = b.cosim("dut.sp", &[]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown analog node"));
@@ -1606,7 +1611,10 @@ fn uniform_profile_probes_and_offline_vcd_share_one_recording() {
 fn pulse_failure_leaves_all_cosim_destinations_unpublished() {
     let b = Bench::new();
     b.put("dut.sv", "`timescale 1ps/1fs\nmodule sar(output reg q=0); initial begin #1 q=1; #1 q=0; end endmodule");
-    b.put("map.json", r#"{"d2a":[{"port":"q","node":"pad"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"pad"}]}}}"#,
+    );
     b.put(
         "dut.sp",
         "pulse\nVdd vdd 0 1\nRpad pad 0 1k\n.tran 1p 4p\n.end",
@@ -1651,7 +1659,7 @@ fn icarus_native_real_acmi_closed_loop() {
     );
     b.put(
         "map.json",
-        r#"{"acmi":[{"port":"drive","node":"pad","r_ohm":10},{"port":"sense","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"acmi":[{"port":"drive","node":"pad","r_ohm":10},{"port":"sense","node":"pad"}]}}}"#,
     );
 
     for mode in ["event", "sampled"] {
@@ -1753,7 +1761,7 @@ fn ie_report_resolves_manifest_and_library_relative_to_config() {
     );
     b.put(
         "map.json",
-        r#"{"d2a":[{"port":"drive","node":"pad","instance":"U"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"drive","node":"pad","instance":"U"}]}}}"#,
     );
 
     let manifest = success(b.run(&["cosim", "--ie-report", "sub/Veryl.toml"]));
@@ -1783,7 +1791,7 @@ fn solver_overrides_match_deck_settings_and_preserve_default_tran() {
     let b = Bench::new();
     b.put(
         "map.json",
-        r#"{"sample_ps":1000,"a2d":[{"port":"sense","node":"out"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":1000,"ports":{"a2d":[{"port":"sense","node":"out"}]}}}"#,
     );
     b.put("dut.sv", "module sar(input sense); endmodule");
     let run = |name: &str, tran: &str, preset: &str, flags: &[&str]| {
@@ -1833,7 +1841,7 @@ fn long_mixed_timescale(backend: &str, exe: &str) {
     );
     b.put(
         "map.json",
-        r#"{"sample_ps":21000000000001,"d2a":[{"port":"drive","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":21000000000001,"ports":{"d2a":[{"port":"drive","node":"pad"}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -1913,7 +1921,10 @@ fn only_unit_dependent_delays_require_a_dut_timebase() {
         "pad.sp",
         "Timing preflight\nVdd vdd 0 1\nRpad pad 0 1k\n.tran 1p 4p\n.end",
     );
-    b.put("map.json", r#"{"d2a":[{"port":"q","node":"pad"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"q","node":"pad"}]}}}"#,
+    );
     let mut peers = vec![("icarus", "iverilog".into())];
     peers.extend(xezim::binary().map(|p| ("xezim", p)));
     for (backend, bin) in peers {
@@ -1964,8 +1975,8 @@ Vtriangle hidden 0 PWL(0 0 3p 0 4p 3 5p 0)
     );
     b.put(
         "map.json",
-        r#"{"sample_ps":8,"a2d":[{"port":"rail","node":"vdd"}],
-        "d2a_real":[{"port":"word","node":"pad","r_ohm":1}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":8,"ports":{"a2d":[{"port":"rail","node":"vdd"}],
+        "d2a_real":[{"port":"word","node":"pad","r_ohm":1}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -2069,7 +2080,7 @@ endmodule",
     );
     b.put(
         "map.json",
-        r#"{"d2a":[{"port":"rst_n","node":"rst"},{"port":"drive","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"rst_n","node":"rst"},{"port":"drive","node":"pad"}]}}}"#,
     );
     let output = success(b.cosim("dut.sp", &[]));
     let results: std::collections::BTreeMap<_, _> =
@@ -2115,7 +2126,10 @@ Rpad pad 0 1k
         "`timescale 1ns/1fs
 module sar(output reg drive); initial begin drive=0; #3 drive=1; end endmodule",
     );
-    b.put("map.json", r#"{"d2a":[{"port":"drive","node":"pad"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"drive","node":"pad"}]}}}"#,
+    );
     let output = success(b.cosim("dut.sp", &[]));
     let readings: std::collections::BTreeMap<_, _> =
         output.lines().filter_map(|l| l.split_once(" = ")).collect();
@@ -2167,8 +2181,8 @@ fn strict_continuous_receiver_checks_the_mapped_return() {
         assign q = V(a) > 1;
     endconnectmodule";
     b.put("rx.vams", rx);
-    let map = r#"{"islands":{"die":"die.sp"},
-        "a2d":[{"port":"sense","nodes":["die.lo","die.hi"],"vss":"ss"}]}"#;
+    let map = r#"{"schema_version":3,"structure":{"islands":{"die":"die.sp"},"ports":{
+        "a2d":[{"port":"sense","nodes":["die.lo","die.hi"],"vss":"ss"}]}}}"#;
     for ss in ["ss", "die.ss", "unknown.gnd"] {
         b.put("map.json", &map.replace(r#""ss""#, &format!(r#""{ss}""#)));
         let out = fixed_receiver_report(&b);
@@ -2190,8 +2204,8 @@ fn strict_continuous_receiver_checks_the_mapped_return() {
 fn mixed_behavioral_receiver_checks_nominal_and_mapped_returns() {
     let b = Bench::new();
     b.put("fixed.cfg", "amsd { ie vsup=2 }");
-    let map = r#"{"connectmodules":["rx.vams"],"rules":{"input":{"vss":"ss"}},
-        "a2d":[{"port":"sense","node":"a","rule":"input","connectmodule":"rx"}]}"#;
+    let map = r#"{"schema_version":3,"structure":{"connectmodules":["rx.vams"],"rules":{"input":{"vss":"ss"}},"ports":{
+        "a2d":[{"port":"sense","node":"a","rule":"input","connectmodule":"rx"}]}}}"#;
     let rx = "connectmodule rx(input electrical a, output logic q);
         parameter real vsup=2, vss=0;
         analog begin
@@ -2233,8 +2247,8 @@ fn behavioral_receiver_respects_equality_at_both_thresholds() {
     b.put("dut.sv", "module sar(input [1:0] sense); endmodule");
     b.put(
         "map.json",
-        r#"{"connectmodules":["rx.vams"],
-        "a2d":[{"port":"sense","nodes":["lo","hi"],"connectmodule":"rx"}]}"#,
+        r#"{"schema_version":3,"structure":{"connectmodules":["rx.vams"],"ports":{
+        "a2d":[{"port":"sense","nodes":["lo","hi"],"connectmodule":"rx"}]}}}"#,
     );
     b.put("fixed.cfg", "amsd { ie vsup=1 }");
     // A strict guard holds the initial unknown (wave code 2) at equality.
@@ -2318,13 +2332,13 @@ fn behavioral_connectmodules_dispatch_at_startup_and_on_crossings() {
     );
     b.put(
         "map.json",
-        r#"{
+        r#"{"schema_version":3,"structure":{
         "connectmodules":["custom.vams"],
-        "rules":{"send":{"connectmodule":"tx","rhi":500}},
+        "rules":{"send":{"connectmodule":"tx","rhi":500}},"ports":{
         "a2d":[{"port":"cmp","node":"input","connectmodule":"rx"},
                {"port":"rail","node":"VDD"},{"port":"zero","node":"gnd"}],
         "d2a":[{"port":"drv","node":"pad","rule":"send","rhi":1000,"tr_ps":0}]
-    }"#,
+    }}}"#,
     );
     let report = success(b.run(&["cosim", "--ie-report", "--connect", "map.json"]));
     let tx = report
@@ -2420,8 +2434,8 @@ fn raw_wire_and_portable_eenet_are_bit_exact_across_backends_and_checkpoints() {
     );
     b.put(
         "map.json",
-        r#"{"portable_udn":true,"acmi":[{"port":"pad","node":"p","rlo":5,"tr_ps":0},
-                                        {"port":"bias","node":"q"}]}"#,
+        r#"{"schema_version":3,"structure":{"portable_udn":true,"ports":{"acmi":[{"port":"pad","node":"p","rlo":5,"tr_ps":0},
+                                        {"port":"bias","node":"q"}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -2579,9 +2593,9 @@ Ry y 0 1k
     );
     b.put(
         "map.json",
-        r#"{"a2d":[{"port":"clk","node":"clk"},{"port":"rst_n","node":"rst_n"},
+        r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"clk","node":"clk"},{"port":"rst_n","node":"rst_n"},
                    {"port":"din","node":"rst_n"}],
-            "d2a":[{"port":"q","node":"q"},{"port":"y","node":"y"}]}"#,
+            "d2a":[{"port":"q","node":"q"},{"port":"y","node":"y"}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -2697,8 +2711,8 @@ fn celox_preprocessed_three_level_hierarchy_restores_the_same_wave() {
     // Inference and execution both require the two headers and both defines.
     b.put(
         "map.json",
-        r#"{"acmi":[{"port":"clk","node":"clk"},{"port":"rst_n","node":"rst_n"},
-        {"port":"din","node":"rst_n"},{"port":"q","node":"q"},{"port":"y","node":"y"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"acmi":[{"port":"clk","node":"clk"},{"port":"rst_n","node":"rst_n"},
+        {"port":"din","node":"rst_n"},{"port":"q","node":"q"},{"port":"y","node":"y"}]}}}"#,
     );
     for dir in ["rtl", "rtl/inc", "user headers"] {
         fs::create_dir(b.0.join(dir)).unwrap();
@@ -2904,9 +2918,9 @@ Xctrl clk rst cmp b0 sar
     b.put("Veryl.toml", "[project]\nname='feedback'\nversion='0.1.0'");
     b.put(
         "map.json",
-        r#"{"low_ratio":0.48,"high_ratio":0.52,"acmi":[
+        r#"{"schema_version":3,"structure":{"settings":{"low_ratio":0.48,"high_ratio":0.52},"ports":{"acmi":[
         {"port":"cmp","node":"cmp"},{"port":"clk","node":"clk"},
-        {"port":"rst","node":"rst"},{"port":"trial","nodes":["b0","b1","b2"]}]}"#,
+        {"port":"rst","node":"rst"},{"port":"trial","nodes":["b0","b1","b2"]}]}}}"#,
     );
     b.put(
         "sar.sv",
@@ -3216,7 +3230,10 @@ fn digital_options_validate_before_loading_the_deck() {
 fn external_runner_precedence_and_missing_diagnostic() {
     let b = Bench::new();
     b.put("sar.veryl", "module sar {}");
-    b.put("map.json", r#"{"acmi":[{"port":"cmp","node":"cmp"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"acmi":[{"port":"cmp","node":"cmp"}]}}}"#,
+    );
     let args = [
         "cosim",
         "--ie-report",
@@ -3480,11 +3497,11 @@ exec "$MOCK" "$@"
 #[cfg(unix)]
 const HANDSHAKE: &str = r#"
 for file do :; done
-offer=$(grep -o 'ZAMS_COSIM_RUNNER_V3 07 [^"]*' "$file")
+offer=$(grep -o 'ZAMS_COSIM_RUNNER_V4 07 [^"]*' "$file")
 echo "$offer"
 read -r digest
 test "$digest" = "$(printf %s "$offer"|sha256sum|cut -d' ' -f1)" || exit 1
-echo "ZAMS_COSIM_RUNNER_V3 $digest"
+echo "ZAMS_COSIM_RUNNER_V4 $digest"
 "#;
 #[cfg(unix)]
 fn handshaking_peer(script: &str) -> String {

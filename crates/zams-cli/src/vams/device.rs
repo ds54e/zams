@@ -25,15 +25,13 @@ impl TypedDevice {
     /// simulator checkpoints their charges and any positive-duration taps.
     pub fn supports_checkpoint(ir: &TypedAnalogIr) -> bool {
         let caps = ir.capabilities();
+        if caps.contains(Capabilities::CHECKPOINT) {
+            return true;
+        }
         if caps.bits() & (Capabilities::PIECEWISE | Capabilities::IDT) != 0 {
             return false;
         }
-        caps.bits()
-            & (Capabilities::CHECKPOINT
-                | Capabilities::MEMORYLESS
-                | Capabilities::DDT
-                | Capabilities::ABSDELAY)
-            != 0
+        caps.bits() & (Capabilities::MEMORYLESS | Capabilities::DDT | Capabilities::ABSDELAY) != 0
     }
 
     /// Supply one circuit node per entry in `ir.nodes()`. The implicit
@@ -118,14 +116,33 @@ impl TypedDevice {
             }
         }
         if let Some(site) = ir.integrator_sites().next() {
-            let builder = builder.ok_or_else(|| {
+            let builder = builder.as_deref_mut().ok_or_else(|| {
                 Diagnostic::error(
                     "VAMS-BIND001",
                     site,
                     "use TypedDevice::bind to allocate idt auxiliary unknowns",
                 )
             })?;
-            nodes.extend(ir.integrator_sites().map(|_| builder.aux_unknown()));
+            nodes.extend(ir.integrator_ics().map(|ic| {
+                let node = builder.aux_unknown();
+                if let Some(ic) = ic {
+                    // Q = state is linear. Expose its unit slope to the solver's
+                    // bias-limited LTE control, even without other capacitors.
+                    builder.capacitor(node, GROUND, 1.);
+                    builder.ic(node, ic);
+                }
+                node
+            }));
+        }
+        if ir.capabilities().bits() & (Capabilities::EVENTS | Capabilities::TRANSITION) != 0 {
+            let b = builder.ok_or_else(|| {
+                Diagnostic::error(
+                    "VAMS-BIND001",
+                    Span::default(),
+                    "use TypedDevice::bind to allocate event slots",
+                )
+            })?;
+            super::events::bind(b, &ir, &mut nodes, kelvin)?;
         }
         let ground = nodes.len();
         if ir.uses_reference() || ir.integrator_sites().len() > 0 {
@@ -133,9 +150,13 @@ impl TypedDevice {
         }
         let m = nodes.len();
         let mut charge_pattern = Vec::new();
-        if ir.capabilities().contains(Capabilities::DDT) {
+        if ir.integrator_ics().any(|ic| ic.is_none()) || ir.has_branch_charge() {
             charge_pattern.resize(m * m, false);
-            for r in ir.nodes().len()..ground {
+            for (i, ic) in ir.integrator_ics().enumerate() {
+                if ic.is_some() {
+                    continue;
+                }
+                let r = ir.nodes().len() + i;
                 charge_pattern[r * m + r] = true;
                 charge_pattern[ground * m + r] = true;
             }
@@ -279,11 +300,19 @@ impl DeviceEval for TypedDevice {
         self.has_nonlinear_charge() && self.charge_pattern[row * self.nodes.len() + col]
     }
 
+    fn evaluate_ac(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
+        self.stamp(point, out, false)
+    }
     fn evaluate(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
+        self.stamp(point, out, !point.tran)
+    }
+}
+impl TypedDevice {
+    fn stamp(&self, point: &EvalPoint<'_>, out: &mut LocalStamp, dc: bool) -> EvalFlags {
         let m = self.nodes.len();
         let ground = self.ir.input_count();
         out.clear(m);
-        let Ok(values) = self
+        let Ok(mut values) = self
             .ir
             .evaluate_at_temperature(&point.x[..ground], self.kelvin)
         else {
@@ -296,6 +325,23 @@ impl DeviceEval for TypedDevice {
             return EvalFlags::default();
         };
         let voltage_count = self.ir.nodes().len();
+        for (i, (value, ic)) in values
+            .integrators
+            .iter_mut()
+            .zip(self.ir.integrator_ics())
+            .enumerate()
+        {
+            if let Some(ic) = ic {
+                // The linear capacitor already supplies Q and its Jacobian.
+                value.q = 0.;
+                value.dq_dv.fill(0.);
+                if dc {
+                    value.f = point.x[voltage_count + i] - ic;
+                    value.df_dv.fill(0.);
+                    value.df_dv[voltage_count + i] = 1.;
+                }
+            }
+        }
         let mut stamp = |r: usize, sign: f64, value: &BranchValue| {
             out.f[r] += sign * value.f;
             out.q[r] += sign * value.q;

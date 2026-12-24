@@ -44,6 +44,9 @@ fn identity(
     // models and the wire clock. Add the build and effective solver policy
     // for each island, and the ordered digital compilation inputs.
     let mut key = format!("cosim-prefix-1\n{}", trial.key);
+    if !flags.contains_key("--no-wave") {
+        key.push_str(&session.map.observe_sha256);
+    }
     for i in 0..trial.decks.len() {
         let sim = trial.circuit.bridge.solver().group(i).unwrap();
         let inputs = PrefixInputs::default().with_solver_mode("cosim");
@@ -76,6 +79,7 @@ fn digital_identity(
                 | "--prefix-time"
                 | "--wave-out"
                 | "--event-log"
+                | "--observe-out"
                 | "--fst-out"
                 | "--vcd-out"
                 | "--profile"
@@ -172,7 +176,10 @@ pub(super) fn run(
     trial.key.clone_from(&key);
     if path.is_file() {
         match Replay::load(&path, session.vpi).and_then(|image| {
-            image.check_identity(&key)?;
+            image.check_identity(
+                &key,
+                (!flags.contains_key("--no-wave")).then_some(session.map.observe_sha256.as_str()),
+            )?;
             Ok(image)
         }) {
             Ok(image) => trial.replay = Some(image),

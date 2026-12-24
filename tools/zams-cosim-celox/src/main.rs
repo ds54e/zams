@@ -1,7 +1,7 @@
 //! Zero-delay Celox peer. Both transports share the same elaboration,
 //! combinational settling and simultaneous edge dispatch.
 mod sources;
-mod v3;
+mod v4;
 
 use celox::{
     AddrLookupError, DomainKind, Edge, EventHandle, PortTypeKind, RuntimeEvent, Severity,

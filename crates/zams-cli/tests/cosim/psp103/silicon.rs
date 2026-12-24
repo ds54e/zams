@@ -181,8 +181,8 @@ impl Suite {
 fn psp103_dual_ldo_three_configs() {
     Suite {
         deck: include_str!("dual_ldo.sp"),
-        map: r#"{"sample_ps":1,"low_ratio":0.4,"high_ratio":0.5,"probes":["main","aux"],
-                 "acmi":[{"port":"request","node":"request"},{"port":"load","node":"load"}]}"#,
+        map: r#"{"schema_version":3,"structure":{"sample_ps":1,"settings":{"low_ratio":0.4,"high_ratio":0.5},"ports":{
+                 "acmi":[{"port":"request","node":"request"},{"port":"load","node":"load"}]}},"observe":{"probes":["main","aux"]}}"#,
         inputs: &[("request", "request")],
         output: "load",
         peers: [
@@ -214,9 +214,9 @@ fn psp103_dual_ldo_three_configs() {
 fn psp103_charge_pump_pll_three_configs() {
     Suite {
         deck: include_str!("charge_pump_pll.sp"),
-        map: r#"{"sample_ps":1,"low_ratio":0.4,"high_ratio":0.5,"probes":["ctrl","rail"],
+        map: r#"{"schema_version":3,"structure":{"sample_ps":1,"settings":{"low_ratio":0.4,"high_ratio":0.5},"ports":{
                  "acmi":[{"port":"refclk","node":"ref"},{"port":"feedback","node":"feedback"},
-                         {"port":"phase","node":"phase"}]}"#,
+                         {"port":"phase","node":"phase"}]}},"observe":{"probes":["ctrl","rail"]}}"#,
         inputs: &[("refclk", "ref"), ("feedback", "feedback")],
         output: "phase",
         peers: [

@@ -1872,13 +1872,26 @@ impl<'a> Parser<'a> {
                 }
             }
             "initial_step" => {
+                let mut analyses = Vec::new();
                 if self.eat(&TokenKind::LParen) {
-                    while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+                    loop {
+                        let TokenKind::StringLit(analysis) = self.peek_kind() else {
+                            self.errors.push(Diagnostic::error(
+                                "VAMS-PAR013",
+                                self.peek().span,
+                                "initial_step expects a quoted analysis name",
+                            ));
+                            return None;
+                        };
+                        analyses.push(analysis.clone());
                         self.bump();
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
                     }
-                    self.expect(&TokenKind::RParen, "')'");
+                    self.expect(&TokenKind::RParen, "')'")?;
                 }
-                AnalogEvent::InitialStep(span)
+                AnalogEvent::InitialStep { analyses, span }
             }
             "final_step" => {
                 if self.eat(&TokenKind::LParen) {

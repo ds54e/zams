@@ -326,7 +326,7 @@ fn amsd_library_overrides_reach_mapped_pins() {
     .unwrap();
     fs::write(
         dir.join("map.json"),
-        r#"{"d2a":[{"port":"out","node":"pad","instance":"top.U.pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"out","node":"pad","instance":"top.U.pad"}]}}}"#,
     )
     .unwrap();
     let run = |module: &str| {

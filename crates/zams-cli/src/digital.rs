@@ -275,14 +275,25 @@ fn report_selection(flags: &BTreeMap<String, String>, selection: &str) -> std::i
     Ok(())
 }
 
+pub(super) fn upgrade(path: &str) -> Box<dyn std::error::Error> {
+    let runner = if path.contains("veryl") {
+        "veryl"
+    } else {
+        "celox"
+    };
+    crate::outcome::input(format!("COSIM-RUNNER-UPGRADE: {path} speaks ZAMS_COSIM_RUNNER_V3 (Zams < 0.24), this host requires V4. Rebuild with cargo install --locked --path tools/zams-cosim-{runner}"))
+}
 pub(super) fn runner_probe(program: &Path) -> Result<()> {
     let out = Command::new(program)
         .arg("--protocol")
         .output()
         .map_err(|e| start_error(program, e))?;
-    if !out.status.success() || out.stdout != b"ZAMS_COSIM_RUNNER_V3\n" {
+    if out.stdout.starts_with(b"ZAMS_COSIM_RUNNER_V3") {
+        return Err(upgrade(&program.display().to_string()));
+    }
+    if !out.status.success() || out.stdout != b"ZAMS_COSIM_RUNNER_V4\n" {
         return Err(format!(
-            "runner protocol mismatch: {} --protocol expected ZAMS_COSIM_RUNNER_V3, got {:?} ({})",
+            "runner protocol mismatch: {} --protocol expected ZAMS_COSIM_RUNNER_V4, got {:?} ({})",
             program.display(),
             String::from_utf8_lossy(&out.stdout),
             out.status
@@ -303,7 +314,7 @@ pub(super) fn auto_controller(
             "COSIM-BACKEND-MISSING: install zams-{name} beside zams from the {} companion archive or put zams-{name} or {name} on PATH",
             std::env::consts::OS
         ))?;
-    report_selection(flags, &format!("{backend} (protocol v3)"))?;
+    report_selection(flags, &format!("{backend} (protocol v4)"))?;
     Ok(program)
 }
 
@@ -711,13 +722,13 @@ impl PeerOutput<'_> {
             .strip_suffix('\n')
             .filter(|s| s.bytes().all(|b| matches!(b, b' '..=b'~')))
             .ok_or("expected a printable ASCII controller frame ending in LF")?;
-        if line == "ZAMS_COSIM_UDN_V3" {
+        if line == "ZAMS_COSIM_UDN_V4" {
             // Only the negotiated typed adapter can signal Norton readiness.
             return Ok(line);
         }
         Ok(line
             .strip_prefix("ZAMS_COSIM ")
-            .ok_or("invalid controller frame header: protocol mismatch (expected V3 adapter)")?)
+            .ok_or("invalid controller frame header: protocol mismatch (expected V4 adapter)")?)
     }
 }
 

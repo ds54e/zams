@@ -1,6 +1,7 @@
 //! Schema-directed JSON reader for the pin map. The schema has bounded nesting.
 mod acmi;
 mod behavior;
+pub(super) mod schema;
 pub(super) use behavior::Transfer;
 mod vams;
 use super::io::{DriveMode, IoModel, XEnable};
@@ -132,13 +133,13 @@ impl Domain {
         Ok(settings)
     }
 
-    fn finish(settings: Settings, v2: bool) -> Result<Self> {
+    fn finish(settings: Settings, extended_ie: bool) -> Result<Self> {
         Ok(Self {
             rails: [
                 settings.vdd.ok_or("domain requires vdd")?,
                 settings
                     .vss
-                    .or_else(|| v2.then(|| "0".into()))
+                    .or_else(|| extended_ie.then(|| "0".into()))
                     .ok_or("domain requires vss")?,
             ],
             volts: settings.volts,
@@ -175,16 +176,16 @@ struct Parameters {
 }
 
 impl Parameters {
-    fn apply(&self, e: &mut Electrical, v2: bool) -> Result<()> {
+    fn apply(&self, e: &mut Electrical, extended_ie: bool) -> Result<()> {
         if let Some(r) = self.on {
             e.ie.model.rhi = r;
             e.ie.model.rlo = r;
         }
         if let Some(r) = self.off {
             e.ie.r_off = Some(r);
-            // In v1 this field was independent of logic Z. The v2 shorthand
+            // In v1 this field was independent of logic Z. The extended shorthand
             // sets a finite release unless this layer supplies a specific rz.
-            if v2 {
+            if extended_ie {
                 e.ie.model.rz = r;
             }
         }
@@ -286,7 +287,7 @@ struct Differential {
 
 #[derive(Default, Clone)]
 struct Settings {
-    v2_syntax: bool,
+    extended_syntax: bool,
     module: Option<String>,
     domain: Option<String>,
     vdd: Option<String>,
@@ -305,7 +306,7 @@ impl Settings {
             "vdiff_high" => self.differential.high = Some(j.finite()?),
             "domain" => self.domain = Some(j.string()?),
             "vdd" if !j.rest().starts_with('"') => {
-                self.v2_syntax = true;
+                self.extended_syntax = true;
                 let volts = j.finite()?;
                 if volts <= 0. || self.vdd.replace(String::new()).is_some() {
                     return Err("vdd requires one positive voltage or rail name".into());
@@ -313,7 +314,7 @@ impl Settings {
                 self.volts = Some(volts);
             }
             "vss" if !j.rest().starts_with('"') => {
-                self.v2_syntax = true;
+                self.extended_syntax = true;
                 if j.finite()? != 0. || self.vss.replace("0".into()).is_some() {
                     return Err("vss requires ground (0) or a rail name".into());
                 }
@@ -361,15 +362,15 @@ impl Settings {
                 }
             }
             _ => {
-                self.v2_syntax |= key == "rz" && j.rest().starts_with('"');
+                self.extended_syntax |= key == "rz" && j.rest().starts_with('"');
                 return self.params.ie.field(key, j);
             }
         }
-        self.v2_syntax = true;
+        self.extended_syntax = true;
         Ok(())
     }
 
-    fn apply(&self, mut e: Electrical, domains: &Domains, v2: bool) -> Result<Electrical> {
+    fn apply(&self, mut e: Electrical, domains: &Domains, extended_ie: bool) -> Result<Electrical> {
         if let Some(name) = &self.domain {
             let domain = domains
                 .get(name)
@@ -387,7 +388,7 @@ impl Settings {
             e.rails[1].clone_from(ss);
             e.mapped[1] = true;
         }
-        self.params.apply(&mut e, v2)?;
+        self.params.apply(&mut e, extended_ie)?;
         if let Some(name) = &self.differential.reference {
             e.differential.reference = Some(name.clone());
         }
@@ -596,7 +597,7 @@ impl RealDrive {
             Ok(())
         })?;
         if let Some(sense) = receiver.filter(|_| udn) {
-            // V3 can carry a resolved Norton pair directly. A separate
+            // V4 can carry a resolved Norton pair directly. A separate
             // input for the sensed voltage is optional for drive-only RTL.
             if let Some((g, j)) = sense.port.as_deref().and_then(|s| s.split_once(',')) {
                 if g_port.is_some() || j_port.is_some() {
@@ -794,15 +795,27 @@ fn pair_nodes(drive: RealDrive, mut fields: SenseFields) -> Result<Vec<(RealDriv
     Ok(vec![(drive, sense)])
 }
 
+pub(super) struct Capture {
+    pub strobe: String,
+    pub code: String,
+}
 pub(crate) struct Map {
     pub(super) controller_ranges: BTreeMap<String, (i128, i128)>,
     pub(super) design: std::sync::OnceLock<super::SvDesign>,
+    pub(super) capture: Option<Capture>,
+    pub(super) rtl: Vec<(String, String)>,
+    pub(super) timing_max_step: Option<f64>,
+    pub(super) worst: usize,
+    pub(super) observe_sha256: String,
+    pub(super) structure_sha256: String,
     pub(super) controller: Option<super::controller::Controller>,
     vams: Vec<vams::Binding>,
     pub(super) source: String,
-    pub(super) v2: bool,
+    pub(super) extended_ie: bool,
     pub(super) auto_ports: BTreeSet<String>,
     pub(super) islands: BTreeMap<String, String>,
+    pub(super) multi_island: bool,
+    pub(super) island_parasitics: BTreeMap<String, std::path::PathBuf>,
     // Each scalar UDN occupies one trailing Norton drive and voltage sense.
     pub(super) udn: usize,
     pub(super) portable_udn: bool,
@@ -966,15 +979,25 @@ impl Map {
         let mut auto_connect = None;
         let mut declarations = Vec::new();
         let mut files = Vec::new();
+        let doc = schema::parse(src)?;
+        let mut report_only = false;
         let mut map = Self {
             controller_ranges: BTreeMap::new(),
             design: Default::default(),
+            capture: None,
+            rtl: vec![],
+            timing_max_step: None,
+            worst: 5,
+            observe_sha256: super::layout_digest(&format!("zams.observe/1\0{}", doc.observe)),
+            structure_sha256: String::new(),
             controller: None,
-            source: src.into(),
-            v2: false,
+            source: format!("zams.structure/1\0{}", doc.structure),
+            extended_ie: false,
             auto_ports: BTreeSet::new(),
             vams: vec![],
             islands: BTreeMap::new(),
+            multi_island: false,
+            island_parasitics: BTreeMap::new(),
             udn: 0,
             portable_udn: false,
             udn_shapes: BTreeMap::new(),
@@ -999,11 +1022,58 @@ impl Map {
         let mut wires = Vec::new();
         let mut real_entries = Vec::new();
         let mut udn_entries = Vec::new();
-        let mut json = Json::new(src, "connect map");
-        json.object(|key, j| {
+        for (key, value) in doc.fields {
+            let j = &mut Json::new(value, "connect map");
+            let key = key.as_str();
             match key {
-                // Maps without a version retain legacy v1 semantics.
-                "schema_version" => map.v2 = j.schema_version(&[1, 2])? == 2,
+                "timing_max_step_ps" => {
+                    let step = j.finite()? * crate::PS;
+                    if step <= 0. {
+                        return Err("timing_max_step_ps must be positive".into());
+                    }
+                    map.timing_max_step = Some(step);
+                }
+                "worst" => {
+                    map.worst = j.number()?.parse()?;
+                    if map.worst > 5 {
+                        return Err("report.worst must be at most 5".into());
+                    }
+                }
+                "report_only" => report_only = j.boolean()?,
+                "rtl" => {
+                    let mut names = BTreeSet::new();
+                    map.rtl = j.array(|j| {
+                        let (mut name, mut path) = (None, None);
+                        j.object(|k, j| match k {
+                            "name" => j.pin_name(&mut name),
+                            "path" => j.pin_name(&mut path),
+                            _ => Err(format!("unknown rtl field {k}").into()),
+                        })?;
+                        let name = name.ok_or("missing observe name")?;
+                        let path = path.ok_or("missing observe path")?;
+                        identifier(&name)?;
+                        port_path(&path)?;
+                        if !names.insert(name.clone()) {
+                            return Err(format!("duplicate observe name {name}").into());
+                        }
+                        Ok((name, path))
+                    })?;
+                }
+                "adc" => {
+                    let (mut code, mut strobe) = (None, None);
+                    j.object(|k, j| match k {
+                        "code" => j.pin_name(&mut code),
+                        "strobe" => j.pin_name(&mut strobe),
+                        _ => Err(format!("unknown adc capture field {k}").into()),
+                    })?;
+                    let capture = Capture {
+                        code: code.ok_or("adc requires code")?,
+                        strobe: strobe.ok_or("adc requires strobe")?,
+                    };
+                    port_path(&capture.code)?;
+                    port_path(&capture.strobe)?;
+                    map.capture = Some(capture);
+                }
                 "auto_connect" => auto_connect = Some(j.boolean()?),
                 "instance" => instance = Some(acmi::instance(j)?),
                 "acmi" => automatic = j.array(acmi::Pin::parse)?,
@@ -1012,16 +1082,40 @@ impl Map {
                 "islands" => {
                     j.object(|name, j| {
                         identifier(name)?;
-                        let path = j.string()?;
-                        if path.is_empty() {
+                        let path = if j.rest().starts_with('{') {
+                            let mut deck = None;
+                            j.object(|key, j| {
+                                match key {
+                                    "deck" => deck = Some(j.string()?),
+                                    "parasitics" => {
+                                        let file = j.string()?;
+                                        if file.trim().is_empty() {
+                                            return Err(format!(
+                                                "empty parasitics path for island {name:?}"
+                                            )
+                                            .into());
+                                        }
+                                        map.island_parasitics.insert(name.into(), dir.join(file));
+                                    }
+                                    _ => {
+                                        return Err(format!(
+                                            "unknown island {name:?} field {key:?}"
+                                        )
+                                        .into())
+                                    }
+                                }
+                                Ok(())
+                            })?;
+                            deck.ok_or_else(|| format!("missing deck for island {name:?}"))?
+                        } else {
+                            j.string()?
+                        };
+                        if path.trim().is_empty() {
                             return Err(format!("empty deck path for island {name:?}").into());
                         }
                         map.islands.insert(name.to_owned(), path);
                         Ok(())
                     })?;
-                    if map.islands.is_empty() {
-                        return Err("islands requires at least one named deck".into());
-                    }
                 }
                 "domains" => j.object(|name, j| {
                     domains.insert(name.to_owned(), Domain::parse(j)?);
@@ -1034,9 +1128,18 @@ impl Map {
                     Ok(())
                 })?,
                 "sample_ps" => map.sample_ps = j.number()?.parse()?,
-                "timing_checks" => map.timing = j.array(timing_check)?,
+                "setup_hold" | "pulse" | "non_overlap" => {
+                    map.timing.extend(j.array(|j| timing_check(j, key))?)
+                }
                 "jitter" => map.jitter = Some(jitter(j)?),
-                "adc_spectrum" => map.adc = Some(adc_spectrum(j)?),
+                "adc_spectrum" => {
+                    map.adc = Some(adc_spectrum(
+                        j,
+                        map.capture
+                            .as_ref()
+                            .ok_or("adc_spectrum requires structure.captures.adc")?,
+                    )?)
+                }
                 "power_rails" => map.power_rails = j.array(PowerRail::parse)?,
                 "probes" => map.probes = j.array(|j| j.string())?,
                 "d2a" => map.d2a = j.array(Port::parse)?,
@@ -1050,10 +1153,12 @@ impl Map {
                 "a2d" => map.a2d = j.array(Port::parse)?,
                 _ => defaults.field(key, j)?,
             }
-            Ok(())
-        })?;
-        if !json.rest().is_empty() {
-            return Err("trailing data after connect map".into());
+            if !j.rest().is_empty() {
+                return Err(format!("trailing data in {key}").into());
+            }
+        }
+        for req in &mut map.timing {
+            req.report_only |= report_only;
         }
         let mut udn_pairs = Vec::new();
         let mut real_pairs = Vec::new();
@@ -1071,23 +1176,21 @@ impl Map {
         }
         // Preserve array order within io, then inout, then inferred pads.
         split.extend(wires);
-        // A version tag alone must not reinterpret a legacy map. Check the
-        // parsed declarations before loading decks, independent of key order.
-        let mut settings = std::iter::once(&defaults)
-            .chain(rules.values())
-            .chain(map.d2a.iter().chain(&map.a2d).map(|p| &p.binding.settings))
-            .chain(split.iter().map(|p| &p.binding.settings))
-            .chain(automatic.iter().map(acmi::Pin::settings));
-        if map.v2 && auto_connect.is_none() && domains.is_empty() && !settings.any(|s| s.v2_syntax)
-        {
-            return Err(
-                "connect map schema_version 2 requires auto_connect, domains or v2 settings".into(),
-            );
-        }
+        // Implicit supplies and release semantics apply to maps using extended IE settings.
+        map.extended_ie = auto_connect.is_some()
+            || domains
+                .values()
+                .any(|d| d.vss.is_none() || d.extended_syntax)
+            || std::iter::once(&defaults)
+                .chain(rules.values())
+                .chain(map.d2a.iter().chain(&map.a2d).map(|p| &p.binding.settings))
+                .chain(split.iter().map(|p| &p.binding.settings))
+                .chain(automatic.iter().map(acmi::Pin::settings))
+                .any(|s| s.extended_syntax);
         let auto_connect = auto_connect.unwrap_or(false);
         let domains = domains
             .into_iter()
-            .map(|(name, settings)| Ok((name, Domain::finish(settings, map.v2)?)))
+            .map(|(name, settings)| Ok((name, Domain::finish(settings, map.extended_ie)?)))
             .collect::<Result<Domains>>()?;
         map.vams = declarations
             .into_iter()
@@ -1101,6 +1204,9 @@ impl Map {
             || !map.d2a.is_empty()
             || !map.a2d.is_empty();
         let decks = load(&map, needs_ie)?;
+        // An explicitly mapped second deck opts the host into V4 bit 4,
+        // independently of the worker count (including an extra --netlist).
+        map.multi_island = decks.len() > 1 || map.islands.len() > 1;
         map.controller = super::controller::resolve(
             flags,
             includes,
@@ -1151,7 +1257,7 @@ impl Map {
             defaults: &defaults,
             rules: &rules,
             domains: &domains,
-            v2: map.v2,
+            extended_ie: map.extended_ie,
         };
         if auto_connect {
             let mut ports = acmi::discover(flags, includes, map.controller.as_ref())?;
@@ -1229,7 +1335,7 @@ impl Map {
             map.declared_rails.push(e.declared_rails());
         }
         for settings in rules.values() {
-            let rule = settings.apply(base.clone(), &domains, map.v2)?;
+            let rule = settings.apply(base.clone(), &domains, map.extended_ie)?;
             if settings.vdd.is_some() || settings.vss.is_some() {
                 map.declared_rails.push(rule.declared_rails());
             }
@@ -1259,7 +1365,7 @@ impl Map {
                 }
             }
         }
-        // V3 carries widths only. Recover literal SV declarations from
+        // V4 carries widths only. Recover literal SV declarations from
         // the selected top when the controller owns the compilation.
         if map.controller.is_some()
             && !flags.contains_key("--veryl")
@@ -1279,7 +1385,7 @@ impl Map {
                 }
             }
         }
-        if let Some(adc) = &map.adc {
+        if let Some(adc) = &map.capture {
             for source in super::sv_files(flags, includes)?.sources {
                 let src = std::fs::read_to_string(source)?;
                 let words = super::ports::tokens(&src);
@@ -1408,7 +1514,7 @@ impl Map {
                 && map.a2d.is_empty()
                 && map.d2a_real.is_empty()
                 && map.a2d_real.is_empty()
-                && map.adc.is_none()
+                && map.capture.is_none()
                 && map.jitter.is_none()
                 && map.power_rails.is_empty()
         {
@@ -1451,11 +1557,30 @@ impl Map {
                 return Err(format!("duplicate SV port {name:?}").into());
             }
         }
+        for file in map
+            .islands
+            .values()
+            .map(|f| dir.join(f))
+            .chain(map.island_parasitics.values().cloned())
+        {
+            if file.is_file() {
+                map.source
+                    .push_str(&crate::compile::digest(std::fs::File::open(file)?)?);
+            }
+        }
+        map.include_vams_identity()?;
+        map.structure_sha256 = super::layout_digest(&map.source);
         Ok(map)
     }
 }
 
-fn timing_check(j: &mut Json<'_>) -> Result<super::timing::Request> {
+fn timing_check(j: &mut Json<'_>, kind: &str) -> Result<super::timing::Request> {
+    use super::timing::Kind;
+    let kind = match kind {
+        "pulse" => Kind::Pulse,
+        "non_overlap" => Kind::NonOverlap,
+        _ => Kind::SetupHold,
+    };
     let (mut name, mut data, mut clock) = (None, None, None);
     let (mut setup, mut hold) = (None, None);
     let mut report_only = false;
@@ -1463,12 +1588,21 @@ fn timing_check(j: &mut Json<'_>) -> Result<super::timing::Request> {
     j.object(|key, j| {
         match key {
             "name" => name = Some(j.string()?),
-            "data" => data = Some(j.string()?),
-            "clock" => clock = Some(j.string()?),
-            "setup_ps" => setup = Some(j.nonnegative()?),
-            "hold_ps" => hold = Some(j.nonnegative()?),
+            "a" if kind == Kind::NonOverlap => data = Some(j.string()?),
+            "b" if kind == Kind::NonOverlap => clock = Some(j.string()?),
+            "non_overlap_ps" if kind == Kind::NonOverlap => {
+                setup = Some(j.nonnegative()?);
+                hold = setup;
+            }
+            "signal" | "pin" | "port" if kind == Kind::Pulse => data = Some(j.string()?),
+            "high_ps" | "min_high_ps" if kind == Kind::Pulse => setup = Some(j.nonnegative()?),
+            "low_ps" | "min_low_ps" if kind == Kind::Pulse => hold = Some(j.nonnegative()?),
+            "data" if kind == Kind::SetupHold => data = Some(j.string()?),
+            "clock" if kind == Kind::SetupHold => clock = Some(j.string()?),
+            "setup_ps" if kind == Kind::SetupHold => setup = Some(j.nonnegative()?),
+            "hold_ps" if kind == Kind::SetupHold => hold = Some(j.nonnegative()?),
             "report_only" => report_only = j.boolean()?,
-            "clock_edge" | "data_edge" => {
+            "clock_edge" | "data_edge" if kind == Kind::SetupHold => {
                 let dir = match j.string()?.as_str() {
                     "rising" => Some(true),
                     "falling" => Some(false),
@@ -1481,13 +1615,23 @@ fn timing_check(j: &mut Json<'_>) -> Result<super::timing::Request> {
                     data_edge = dir;
                 }
             }
-            _ => return Err(format!("unknown timing_checks field {key:?}").into()),
+            _ => return Err(format!("unknown timing check field {key:?}").into()),
         }
         Ok(())
     })?;
     let name = name.ok_or("timing check requires name")?;
     identifier(&name)?;
+    if kind != Kind::SetupHold {
+        if setup.is_none() && hold.is_none() {
+            return Err("missing timing limit".into());
+        }
+        clock_edge = None;
+        if kind == Kind::Pulse {
+            clock.clone_from(&data)
+        }
+    }
     Ok(super::timing::Request {
+        kind,
         name,
         pins: [
             data.ok_or("timing check requires data")?,
@@ -1538,14 +1682,12 @@ fn jitter(j: &mut Json<'_>) -> Result<super::jitter::Request> {
     })
 }
 
-fn adc_spectrum(j: &mut Json<'_>) -> Result<super::adc::Request> {
-    let (mut code, mut strobe, mut samples, mut bin) = (None, None, None, None);
+fn adc_spectrum(j: &mut Json<'_>, capture: &Capture) -> Result<super::adc::Request> {
+    let (mut samples, mut bin) = (None, None);
     let mut harmonics = 5;
     let (mut signed, mut osr, mut hann) = (false, 1, None);
     j.object(|key, j| {
         match key {
-            "code" => code = Some(j.string()?),
-            "strobe" => strobe = Some(j.string()?),
             "samples" => samples = Some(j.number()?.parse()?),
             "bin" => bin = Some(j.number()?.parse()?),
             "harmonics" => harmonics = j.number()?.parse()?,
@@ -1563,8 +1705,8 @@ fn adc_spectrum(j: &mut Json<'_>) -> Result<super::adc::Request> {
         Ok(())
     })?;
     let request = super::adc::Request {
-        code: code.ok_or("adc_spectrum requires code")?,
-        strobe: strobe.ok_or("adc_spectrum requires strobe")?,
+        code: capture.code.clone(),
+        strobe: capture.strobe.clone(),
         samples: samples.ok_or("adc_spectrum requires samples")?,
         bin: bin.ok_or("adc_spectrum requires bin")?,
         harmonics,
@@ -1755,7 +1897,7 @@ mod tests {
             r#""rules":{"out":{"r_off":10}},"d2a":[{"port":"p","node":"n","rule":"out"}]"#,
             r#""inout":[{"port":"p","node":"n","r_on":20}]"#,
         ] {
-            assert!(Map::parse(&format!(r#"{{{fields},"schema_version":2}}"#))?.v2);
+            assert!(Map::parse(&format!(r#"{{{fields},"schema_version":2}}"#)).is_err());
         }
         Ok(())
     }
@@ -1764,11 +1906,11 @@ mod tests {
     fn released_conductance_uses_explicit_rz_then_domain_off_resistance() -> Result<()> {
         use zams_vams::connect::RailDrive;
         let map = Map::parse(
-            r#"{"schema_version":2,
-            "domain":"io","domains":{"io":{"vdd":"dd","vss":"0","r_off":2000,"r_on":31}},
+            r#"{"schema_version":3,"structure":{"domains":{"io":{"vdd":"dd","vss":"0","r_off":2000,"r_on":31}},"settings":{
+            "domain":"io"},"ports":{
             "d2a":[{"port":"hi_z","node":"a","rz":"inf"},
                    {"port":"finite","node":"b"},
-                   {"port":"override_r","node":"c","r_off":9,"rz":1000}]}"#,
+                   {"port":"override_r","node":"c","r_off":9,"rz":1000}]}}}"#,
         )?;
         for (pin, expected) in map.d2a.iter().zip([0_f64, 0.0005, 0.001]) {
             let model = &pin.electrical.ie.model;
@@ -1850,8 +1992,8 @@ mod tests {
         let src = "connectmodule tx(input logic d, output electrical a);
                    parameter real vsup=1.8; endconnectmodule";
         let config = r#"amsd { ie source="io.vams" connectmodule=tx }"#;
-        let map = r#"{"islands":{"a":"a.sp","b":"b.sp"},
-                      "d2a":[{"port":"d","node":"pad","island":"a"}]}"#;
+        let map = r#"{"schema_version":3,"structure":{"islands":{"a":"a.sp","b":"b.sp"},"ports":{
+                      "d2a":[{"port":"d","node":"pad","island":"a"}]}}}"#;
         std::fs::write(module, src)?;
         let digest = crate::compile::digest(src.as_bytes())?;
         let flags = crate::cosim::Flags::new();
@@ -1879,17 +2021,19 @@ mod tests {
 
     #[test]
     fn connect_map_keeps_legacy_defaults_and_rule_priority() -> Result<()> {
-        let map = Map::parse(r#"{"d2a":[{"port":"d","node":"n"}]}"#)?;
+        let map = Map::parse(
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","node":"n"}]}}}"#,
+        )?;
         let pin = &map.d2a[0].electrical;
         assert_eq!(pin.rails, ["vdd", "0"]);
         assert_eq!(pin.ie, IeParams::default());
 
         let map = Map::parse(
-            r#"{
-            "rhi":100, "rlo":80, "tr_ps":10,
-            "rules":{"output":{"rhi":75,"trise_ps":12,"tfall_ps":5}},
+            r#"{"schema_version":3,"structure":{
+            "rules":{"output":{"rhi":75,"trise_ps":12,"tfall_ps":5}},"settings":{
+            "rhi":100, "rlo":80, "tr_ps":10},"ports":{
             "d2a":[{"port":"d","node":"n","rule":"output","rhi":60,"tfall_ps":2}]
-        }"#,
+        }}}"#,
         )?;
         let p = map.d2a[0].electrical.ie;
         assert_eq!((p.model.rhi, p.model.rlo), (60., 80.));
@@ -1900,7 +2044,9 @@ mod tests {
     #[test]
     fn native_configuration_fields_remain_invalid_in_connect_maps() {
         for field in [r#""views":{}"#, r#""ie_cards":{}"#, r#""vsup":"auto""#] {
-            let src = format!(r#"{{"d2a":[{{"port":"d","node":"n"}}],{field}}}"#);
+            let src = format!(
+                r#"{{"schema_version":3,"structure":{{"ports":{{"d2a":[{{"port":"d","node":"n"}}]}},"settings":{{{field}}}}}}}"#
+            );
             let error = Map::parse(&src).err().expect("unexpected map extension");
             assert!(error.to_string().contains("unknown connect field"));
         }
@@ -1910,7 +2056,7 @@ mod tests {
     fn floating_io_real_senses_against_its_return_unless_overridden() -> Result<()> {
         for (reference, expected) in [("", "n"), (r#","ref_node":"0""#, "0")] {
             let map = Map::parse(&format!(
-                r#"{{"io_real":[{{"node":"p","v_in":"sense","v_out":"drive","r_ohm":50{reference},"return":"n"}}]}}"#
+                r#"{{"schema_version":3,"structure":{{"ports":{{"io_real":[{{"node":"p","v_in":"sense","v_out":"drive","r_ohm":50{reference},"return":"n"}}]}}}}}}"#
             ))?;
             assert_eq!(map.a2d_real[0].reference.as_deref(), Some(expected));
             assert_eq!(map.d2a_real[0].return_node.as_deref(), Some("n"));
@@ -1946,8 +2092,9 @@ mod tests {
             r#""dc_g":-1,"dc_j":0"#,
             r#""dc_g":1,"dc_j":1e400"#,
         ] {
-            let json =
-                format!(r#"{{"d2a_real":[{{"node":"pad","port":"v","r_port":"r",{fields}}}]}}"#);
+            let json = format!(
+                r#"{{"schema_version":3,"structure":{{"ports":{{"d2a_real":[{{"node":"pad","port":"v","r_port":"r",{fields}}}]}}}}}}"#
+            );
             assert!(Map::parse(&json).is_err(), "{fields}");
         }
     }
@@ -1955,9 +2102,9 @@ mod tests {
     #[test]
     fn real_and_udn_maps_reject_blank_nodes_including_later_elements() {
         for json in [
-            r#"{"d2a_real":[{"port":"p","node":" ","r_ohm":10}]}"#,
-            r#"{"a2d_real":[{"port":"q","node":""}]}"#,
-            r#"{"io_udn":[{"port":"p","nodes":["p"," "]}]}"#,
+            r#"{"schema_version":3,"structure":{"ports":{"d2a_real":[{"port":"p","node":" ","r_ohm":10}]}}}"#,
+            r#"{"schema_version":3,"structure":{"ports":{"a2d_real":[{"port":"q","node":""}]}}}"#,
+            r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"p","nodes":["p"," "]}]}}}"#,
         ] {
             let err = Map::parse(json).err().unwrap();
             assert!(err.to_string().contains("node"), "{err}");
@@ -1977,7 +2124,7 @@ mod tests {
         for width in [0, 64, 65] {
             let nodes = vec![r#""n""#; width].join(",");
             let src = format!(
-                r#"{{"d2a":[{{"port":"bus","nodes":[{nodes}]}},{{"port":"q","node":"n"}}]}}"#
+                r#"{{"schema_version":3,"structure":{{"ports":{{"d2a":[{{"port":"bus","nodes":[{nodes}]}},{{"port":"q","node":"n"}}]}}}}}}"#
             );
             let result = Map::elaborate(&src, &dir.0, None, &flags, &[]);
             match width {

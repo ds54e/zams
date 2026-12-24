@@ -369,7 +369,7 @@ fn check_runner_ports(a: &str, y: &str) {
     let case = Case::new(&format!("pins\nVdd vdd 0 1\nVa {a} 0 1\nRy {y} 0 1k\nR0 data_0 0 1k\nR1 data_1 0 1k\n.tran 1p 4p\n.end\n"));
     case.write(
         "map.json",
-        r#"{"schema_version":2,"auto_connect":true,"vdd":"vdd"}"#,
+        r#"{"schema_version":3,"structure":{"auto_connect":true,"settings":{"vdd":"vdd"}}}"#,
     );
     case.write(
         "dut.sv",
@@ -462,11 +462,10 @@ fn cosim_verilator_rejects_unadapted_four_state_release() {
         case.write(
             "map.json",
             &format!(
-                r#"{{
-            "schema_version":2, "domain":"core",
-            "domains":{{"core":{{"vdd":"vdd",{settings}}}}},
+                r#"{{"schema_version":3,"structure":{{
+            "domains":{{"core":{{"vdd":"vdd",{settings}}}}},"settings":{{ "domain":"core"}},"ports":{{
             "d2a":[{{"port":"y","node":"y"}}]
-        }}"#
+        }}}}}}"#
             ),
         );
         case.write("dut.sv", &format!(
@@ -476,11 +475,10 @@ fn cosim_verilator_rejects_unadapted_four_state_release() {
     }
     case.write(
         "map.json",
-        r#"{
-        "schema_version":2, "vdd":1,
+        r#"{"schema_version":3,"structure":{"settings":{ "vdd":1},"ports":{
         "a2d":[{"port":"a","node":"vdd","x_policy":"x"}],
         "d2a":[{"port":"y","node":"y"}]
-    }"#,
+    }}}"#,
     );
     case.write(
         "dut.sv",

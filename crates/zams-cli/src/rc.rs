@@ -47,6 +47,7 @@ fn literal(name: &str, divider: char) -> Cow<'_, str> {
 
 enum Import<'a> {
     Parasitics,
+    Island,
     Sensitivity,
     Wire,
     Inspect,
@@ -101,6 +102,7 @@ impl DefinedNets {
 #[derive(Default)]
 pub struct Network {
     defined: DefinedNets,
+    island: Option<String>,
     labels: Option<DspfLabels>,
     pub(crate) wires: Option<WireMap>,
     names: std::sync::Arc<zams_solve::NameArena>,
@@ -372,6 +374,11 @@ impl Network {
     }
     pub fn load(path: &Path) -> Result<Self> {
         Self::read(path, Import::Parasitics)
+    }
+    pub(crate) fn load_island(path: &Path, name: &str) -> Result<Self> {
+        let mut net = Self::read(path, Import::Island)?;
+        net.island = Some(name.into());
+        Ok(net)
     }
     pub(crate) fn load_for_sens(path: &Path) -> Result<Self> {
         Self::read(path, Import::Sensitivity)
@@ -645,7 +652,7 @@ impl Network {
             && net.boundary_shorts.is_empty()
             && spef_state.shorts.is_empty()
             // A host deck can still bind the formals of a fully reduced subcircuit.
-            && (formals.is_empty() || !matches!(import, Import::Parasitics | Import::Sensitivity | Import::Wire))
+            && (formals.is_empty() || !matches!(import, Import::Parasitics | Import::Island | Import::Sensitivity | Import::Wire))
         {
             return Err(format!("{}:{}: no RC records", path.display(), count.max(1)).into());
         }
@@ -656,7 +663,7 @@ impl Network {
             ordered.push(id);
         }
         net.formal_ports = subckt_seen.then_some(ordered);
-        if !matches!(import, Import::Wire) {
+        if !matches!(import, Import::Wire | Import::Island) {
             net.defined = DefinedNets::default();
         }
         if !spef {
@@ -731,14 +738,18 @@ impl Network {
             return Ok(());
         };
         if !crate::front::is_spice_ground(ground) && self.driven_return(ground, cards, source)? {
-            let import = if self.wires.is_some() {
+            let import = if self.island.is_some() {
+                Import::Island
+            } else if self.wires.is_some() {
                 Import::Wire
             } else if cards.sens_rc.is_some() {
                 Import::Sensitivity
             } else {
                 Import::Parasitics
             };
-            *self = Self::read_with_return(path, import, Some(ground))?;
+            let mut rebound = Self::read_with_return(path, import, Some(ground))?;
+            rebound.island = self.island.take();
+            *self = rebound;
             if cards.sens_rc.is_some() {
                 cards.sens_rc = crate::deck::SensRc::from_network(path, self).map(Into::into);
             }

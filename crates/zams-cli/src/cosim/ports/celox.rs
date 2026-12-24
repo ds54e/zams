@@ -1,4 +1,4 @@
-//! Celox V3 binds unidirectional top-level ports. Adapt literal ANSI tops
+//! Celox V4 binds unidirectional top-level ports. Adapt literal ANSI tops
 //! in a scratch copy, keeping the original map names in reports and recordings.
 use super::{
     boundary, check_ports, hierarchy, lower, tokens, BTreeMap, BTreeSet, Map, Mappings, Result,
@@ -257,7 +257,9 @@ mod tests {
 
     #[test]
     fn only_direct_norton_drivers_without_inline_pad_reads_are_lowered() -> Result<()> {
-        let map = Map::parse(r#"{"io_udn":[{"port":"pad","node":"pad"}]}"#)?;
+        let map = Map::parse(
+            r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#,
+        )?;
         let lower = |body: &str| {
             let src = format!("module d(inout norton_net pad); {body} endmodule");
             lower_source(&src, "d", &map, &mut BTreeMap::new())
@@ -277,7 +279,9 @@ mod tests {
 
     #[test]
     fn portless_stub_top_gets_a_new_port_list() -> Result<()> {
-        let map = Map::parse(r#"{"d2a":[{"port":"u.vin","node":"in"}]}"#)?;
+        let map = Map::parse(
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"u.vin","node":"in"}]}}}"#,
+        )?;
         for top in ["module d;", "module d();"] {
             let src = format!(
                 "module stub(input logic vin); endmodule

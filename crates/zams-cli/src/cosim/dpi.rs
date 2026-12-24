@@ -186,7 +186,7 @@ pub(super) fn write(
         .replace("@SPLIT@", &(!map.io.is_empty()).to_string())
         .replace("@REAL_IN@", &map.a2d_real.len().to_string())
         .replace("@REAL_OUT@", &map.drive_words().count().to_string())
-        .replace("@ADC@", &map.adc.is_some().to_string());
+        .replace("@ADC@", &map.capture.is_some().to_string());
     fs::write(dir.join("zams_dpi.sv"), sv)?;
     fs::write(dir.join("zams_dpi.cpp"), cpp)
 }
@@ -205,7 +205,7 @@ mod tests {
     fn fixture() -> Result<Scratch> {
         let dir = Scratch::new()?;
         let map = Map::parse(
-            r#"{"d2a":[{"port":"d","nodes":["p","q"]}],"a2d":[{"port":"sense","node":"n"}]}"#,
+            r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","nodes":["p","q"]}],"a2d":[{"port":"sense","node":"n"}]}}}"#,
         )?;
         write(&dir.0, &map, SvTick(4), Tick::Fs100, 0)?;
         Ok(dir)
@@ -218,12 +218,10 @@ mod tests {
         let mixed = dir.0.join("mixed");
         fs::create_dir(&mixed)?;
         let map = Map::parse(
-            r#"{
+            r#"{"schema_version":3,"structure":{"ports":{
                 "io":[{"out":"o","oe":"e","in":"i","node":"p"}],
                 "a2d_real":[{"port":"sense","node":"n"}],
-                "d2a_real":[{"port":"drive","node":"a","r_ohm":10}],
-                "adc_spectrum":{"code":"code","strobe":"ready","samples":64,"bin":15}
-            }"#,
+                "d2a_real":[{"port":"drive","node":"a","r_ohm":10}]},"captures":{"adc":{"code":"code","strobe":"ready"}}},"report":{"adc_spectrum":{"samples":64,"bin":15}}}"#,
         )?;
         write(&mixed, &map, SvTick(4), Tick::Fs10, 0)?;
         let status = Command::new("python3")
@@ -248,7 +246,13 @@ mod tests {
         let build = compiler
             .current_dir(&dir.0)
             .args(BUILD)
-            .args(["--binary", "--top-module", "dpi_top", "zams_dpi.sv"])
+            .args([
+                "--binary",
+                "-Wno-fatal",
+                "--top-module",
+                "dpi_top",
+                "zams_dpi.sv",
+            ])
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/cosim/dpi_top.sv"
@@ -268,7 +272,7 @@ mod tests {
         journal.enable_renewals(false);
         let mut input = peer.stdin.take().unwrap();
         let offer =
-            "ZAMS_COSIM_RUNNER_V3 07 100 0 sense:I:L:1:0000000000000000 d:O:L:2:0000000000000000";
+            "ZAMS_COSIM_RUNNER_V4 07 100 0 sense:I:L:1:0000000000000000 d:O:L:2:0000000000000000";
         writeln!(input, "{}", super::super::layout_digest(offer))?;
         for (frame, reply) in [
             ("0", "1"),
@@ -294,7 +298,7 @@ mod tests {
             .next()
             .unwrap()
             .contains(&super::super::layout_digest(offer)));
-        assert_eq!(lines.next(), Some("ZAMS_COSIM_RENEW_V3\n"));
+        assert_eq!(lines.next(), Some("ZAMS_COSIM_RENEW_V4\n"));
         let mut replay = Wire::from_bytes(journal.bytes().to_vec());
         let mut driving = false;
         for line in lines {

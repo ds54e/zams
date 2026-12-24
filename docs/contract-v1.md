@@ -158,32 +158,73 @@ rows per group, at most 16 MiB of label bytes). Reject invalid lengths,
 offsets, encodings and checksum mismatches. Readers also accept `XWF2FNV!`
 without the metadata checksum and `XWF2END!` without any checksums.
 
-## RUNNER_V3 wire protocol
+## Independent analog islands
+
+Give each island a deck path or a deck with its own extraction. Both paths
+resolve relative to the connection map. This example applies extra wiring
+only to the core.
+
+```json
+{
+  "schema_version": 3,
+  "structure": {"islands": {
+    "core": {"deck": "core.sp", "parasitics": "core.spef"},
+    "io": "io.sp"
+  },
+  "ports": {"d2a": [{"port": "enable", "node": "core.en"}],
+            "a2d": [{"port": "ready", "node": "io.out"}]}}
+}
+```
+
+All decks must have the same transient stop. An extracted net must bind in
+its own deck. Use global `--parasitics` only with one deck and no extraction
+in the map. Include the same extraction files when restoring a checkpoint.
+
+The host distributes `--threads N` across independent islands first, then
+assigns each solver an equal share of the remaining capacity. For example,
+four islands at eight threads each get two solver workers. At one thread
+the islands advance serially. The bridge always retires the earliest
+unfinished island first and uses map name order to break ties. Digital
+feedback can discard private steps without publishing their events.
+Keep the same thread budget across save and restore.
+
+A sustained exact recurrence of up to 16 exchanges can indicate feedback.
+The host reports `COSIM-OSC` for repeated causal pad feedback. Ordinary
+ports can also repeat under an external clock, so they produce one warning.
+The recurrence history starts empty after restore.
+
+## RUNNER_V4 wire protocol
 
 External cmd, Veryl and Celox runners must answer `--protocol` with exactly
-`ZAMS_COSIM_RUNNER_V3`, LF and exit status zero. The host invokes `--stdio`
+`ZAMS_COSIM_RUNNER_V4`, LF and exit status zero. The host invokes `--stdio`
 with `--quantum-fs N` and ordered bindings. Keep logs on stderr and flush
 each line. All peers use the following canonical ASCII layout offer.
 
 ```text
-ZAMS_COSIM_RUNNER_V3 07 1000 0 pad:I:R:64:0000000000000000 up,dn,g,j,c:O:N:320:3d719799812dea11
+ZAMS_COSIM_RUNNER_V4 07 1000 0 pad:I:R:64:0000000000000000 up,dn,g,j,c:O:N:320:3d719799812dea11
 ```
 
 Separate fields with one space. The capability mask 07 includes four-state
-logic (01), binary64 (02) and electrical contributions (04). Next come
+logic (01), binary64 (02) and electrical contributions (04). A host with
+multiple analog decks requests `--multi-island` from the external runner.
+The corresponding offer uses `17` (0x07 plus 0x10). Add 0x20 for
+observation and 0x40 for snapshot support. Reject all other bits.
+The digest includes the exact mask. Next come
 the decimal tick size in femtoseconds and split flag (0 or 1). Each input,
 then each output, contributes `name:direction:kind:width:C` in binding order.
 C is the fixed capacitance in farads as 16 lowercase binary64 hex digits,
 zero for other ports. A group of carrier names uses commas.
 
-The host checks the whole line and replies with the lowercase SHA-256 hex
-digest of the offer excluding LF. The runner verifies and echoes the digest.
+With observation enabled, append one `#index:hexpath` field per UTF-8
+path in zero-based order. The host checks the whole line and replies
+with the lowercase SHA-256 hex digest of the offer excluding LF.
+The runner verifies and echoes the digest.
 SV and DPI harnesses and the VPI shim prefix the echo with
-`ZAMS_COSIM_RUNNER_V3 ` to separate it from DUT output. The VPI socket also
+`ZAMS_COSIM_RUNNER_V4 ` to separate it from DUT output. The VPI socket also
 starts with the version on its own line. Every message ends with LF.
-Any disagreement aborts before Sense. Old checkpoint images are incompatible.
+Any disagreement aborts before Sense. Island scheduling keeps the sealed bridge image format unchanged.
 
-Stdio data lines start with `ZAMS_COSIM_RUNNER_V3 `, followed by two
+Stdio data lines start with `ZAMS_COSIM_RUNNER_V4 `, followed by two
 lowercase hex digits per payload byte and LF. The host limits incoming
 data lines to 64 MiB before LF. Multibyte fields are **big-endian**.
 Tags are single ASCII bytes before hex encoding.
@@ -195,6 +236,19 @@ Tags are single ASCII bytes before hex encoding.
 2. Start at tick zero. Advance to the next event deadline or sample period,
    capped at the stop tick. After the last Drive the host closes stdin
    and expects EOF on stdout and a successful process exit.
+
+With observation, the runner first sends `P`, a u32 count and entries of
+u32 index, u8 status, L or R and u32 width. A failed resolution aborts
+before Sense. Each Drive ends with `O`, u8 flags (bit zero for overflow),
+u32 count and records of u64 absolute fs, u32 index and a typed value.
+The first frame includes the baseline. Later frames cover the interval
+after the previous tick through the current tick, ordered by time and index.
+
+At a sealed tick, snapshot request `W` carries a u64 tick. Reply `w` and
+restore request `X` carry the tick, u8 kind (1 native Celox, 2 Veryl replay),
+32-byte engine identity, u32 part, u32 parts, u32 byte count, payload and
+its SHA-256 digest. Restore reply `x` carries the tick and a u8 status.
+The host checkpoint command continues to use its sealed journal.
 
 | Value tag | Payload after tag |
 | --- | --- |

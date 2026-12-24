@@ -212,7 +212,7 @@ fn measurement_only_reruns_distinguish_event_logs_from_empty_files() {
     );
     b.put(
         "map.json",
-        r#"{"power_rails":[{"name":"load","node":"rail","branch":"Vs"}]}"#,
+        r#"{"schema_version":3,"structure":{"power_rails":[{"name":"load","node":"rail","branch":"Vs"}]}}"#,
     );
     let no_wave = [INPUTS, &["--no-wave"]].concat();
     let report = b.success(&no_wave);
@@ -390,7 +390,7 @@ fn overview_and_map_reference_are_separate() {
         "d2a_real",
         "io_udn",
         "adc_spectrum",
-        "timing_checks",
+        "setup_hold",
     ] {
         assert!(!usage.contains(field));
         assert!(schema.contains(field));

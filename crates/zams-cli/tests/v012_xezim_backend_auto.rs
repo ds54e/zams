@@ -254,11 +254,11 @@ fn veryl_and_mixed_use_only_their_controller() {
         );
         assert!(i.calls().is_empty());
         for (runner, extra, version) in [
-            (format!("bin/{name}-cosim"), &[][..], 3),
+            (format!("bin/{name}-cosim"), &[][..], 4),
             (
                 format!("zams-{name}-cosim"),
                 &["--digital-backend", "auto"],
-                3,
+                4,
             ),
         ] {
             i.tool(&runner, &format!(r#"if [ "$1" = --protocol ]; then echo ZAMS_COSIM_RUNNER_V{version}; exit 0; fi"#));
@@ -283,7 +283,7 @@ fn one_fs_uses_portable_norton_ports_before_vpi_launch() {
     fs::write(i.0.join("sar.cir"), "pad\nRp pad 0 4\n.tran 1p 12p\n.end\n").unwrap();
     fs::write(
         i.0.join("map.json"),
-        r#"{"io_udn":[{"port":"pad","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#,
     )
     .unwrap();
     // A struct-valued conditional is legal only for the native representation.
@@ -306,7 +306,7 @@ endmodule"#,
     for key in ["io_udn", "acmi"] {
         fs::write(
             i.0.join("map.json"),
-            format!(r#"{{"{key}":[{{"port":"pad","node":"pad"}}]}}"#),
+            format!(r#"{{"schema_version":3,"structure":{{"ports":{{"{key}":[{{"port":"pad","node":"pad"}}]}}}}}}"#),
         )
         .unwrap();
         let error = i.run(&[
@@ -324,7 +324,7 @@ endmodule"#,
     }
     fs::write(
         i.0.join("map.json"),
-        r#"{"io_udn":[{"port":"pad","node":"pad"}],"portable_udn":true}"#,
+        r#"{"schema_version":3,"structure":{"portable_udn":true,"ports":{"io_udn":[{"port":"pad","node":"pad"}]}}}"#,
     )
     .unwrap();
     let error = i.run(&["-f", "rtl.f", "--tick", "1fs", "--sync", "vpi"]);

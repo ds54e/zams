@@ -25,10 +25,10 @@ fn v060_ie_report_json_and_amsd_agree_on_inheritance_and_boundary_order() {
     b.put("views.amsd", AMSD);
     b.put(
         "map.json",
-        r#"{
+        r#"{"schema_version":3,"structure":{"ports":{
         "d2a":[{"port":"drive","nodes":["a","b"],"instance":"top.core.pad.child"}],
         "a2d":[{"port":"sense","node":"c","instance":"top.io"}]
-    }"#,
+    }}}"#,
     );
     let report = |format: &str, config: &str| {
         let standalone = success(b.run(&["cosim", "--ie-report", config, "--format", format]));

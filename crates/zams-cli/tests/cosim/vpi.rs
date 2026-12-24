@@ -142,8 +142,8 @@ fn high_time_word_four_states_and_negative_zero() {
     );
     b.put(
         "map.json",
-        r#"{"sample_ps":5000000,"d2a":[{"node":"p","port":"q"}],
-        "d2a_real":[{"node":"n","port":"drive","r_ohm":1}]}"#,
+        r#"{"schema_version":3,"structure":{"sample_ps":5000000,"ports":{"d2a":[{"node":"p","port":"q"}],
+        "d2a_real":[{"node":"n","port":"drive","r_ohm":1}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -250,8 +250,8 @@ fn event_glitches_and_64_bit_timer_carry() {
     );
     b.put(
         "map.json",
-        r#"{"d2a":[{"node":"p","port":"q"}],
-        "d2a_real":[{"node":"n","port":"drive","r_ohm":1}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"node":"p","port":"q"}],
+        "d2a_real":[{"node":"n","port":"drive","r_ohm":1}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -341,7 +341,7 @@ endmodule"#,
         );
         b.put(
             "map.json",
-            r#"{"io":[{"out":"o","oe":"e","in":"i","node":"p"}]}"#,
+            r#"{"schema_version":3,"structure":{"ports":{"io":[{"out":"o","oe":"e","in":"i","node":"p"}]}}}"#,
         );
         b.put(
             "dut.sv",
@@ -439,7 +439,10 @@ fn socket_bench() -> Bench {
         "dut.sv",
         "`timescale 1ps/1fs\nmodule sar(output wire d); assign d = 0; endmodule",
     );
-    b.put("map.json", r#"{"d2a":[{"port":"d","node":"p"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"d","node":"p"}]}}}"#,
+    );
     executable::write(&b.0.join("compiler"), "#!/bin/sh\nexec iverilog \"$@\"\n").unwrap();
     b
 }
@@ -463,12 +466,12 @@ def send(data):
     check(os.write(fd, data) == len(data))
 def handshake():
     import hashlib
-    offer=b"ZAMS_COSIM_RUNNER_V3 07 1000 0 d:O:L:1:0000000000000000"
+    offer=b"ZAMS_COSIM_RUNNER_V4 07 1000 0 d:O:L:1:0000000000000000"
     send(b"ZAMS_COSIM_RUNNER_")
-    send(b"V3\n"+offer+b"\n")
+    send(b"V4\n"+offer+b"\n")
     digest=reader.readline()
     check(digest.strip()==hashlib.sha256(offer).hexdigest().encode())
-    send(b"ZAMS_COSIM_RUNNER_V3 "+digest)
+    send(b"ZAMS_COSIM_RUNNER_V4 "+digest)
 def reply():
     line = reader.readline()
     check(line.endswith(b"\n"))
@@ -506,7 +509,7 @@ fn v060_unix_socket_vpi_v1_private_renewals_preserve_public_events_and_wave() {
             r#"
 renew = {advertise}
 handshake()
-ad = b"ZAMS_COSIM_RENEW_V3\n" if renew else b""
+ad = b"ZAMS_COSIM_RENEW_V4\n" if renew else b""
 send(ad + b"ZAMS_COSIM 0\nZAMS_COSIM 0 0\n")
 check(reply() == 0)
 check(reply() > 2)
@@ -553,17 +556,17 @@ fn v060_unix_socket_vpi_v1_rejects_bad_banner_renewals_and_truncated_drive() {
         (
             r#"send(b"ZAMS_COSIM_VPI_V2\n")
 reader.read()"#,
-            "invalid ZAMS_COSIM_RUNNER_V3 banner",
+            "invalid ZAMS_COSIM_RUNNER_V4 banner",
         ),
         (
             r#"handshake()
-send(b"ZAMS_COSIM_RENEW_V3\nZAMS_COSIM_RENEW_V3\n")
+send(b"ZAMS_COSIM_RENEW_V4\nZAMS_COSIM_RENEW_V4\n")
 reader.read()"#,
             "unexpected cosim renewal advertisement",
         ),
         (
             r#"handshake()
-send(b"ZAMS_COSIM_RENEW_V3\nZAMS_COSIM 0\nZAMS_COSIM 0 0\n")
+send(b"ZAMS_COSIM_RENEW_V4\nZAMS_COSIM 0\nZAMS_COSIM 0 0\n")
 check(reply() == 0 and reply() > 2)
 send(b"ZAMS_COSIM 2\nZAMS_COSIM 2 1\n")
 check(reply() == 0)

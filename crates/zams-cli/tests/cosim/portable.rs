@@ -18,7 +18,7 @@ endmodule"#;
     for key in ["io", "inout", "acmi"] {
         b.put(
             "map.json",
-            &format!(r#"{{"{key}":[{{"port":"pad","node":"pad","rlo":5,"tr_ps":0}}]}}"#),
+            &format!(r#"{{"schema_version":3,"structure":{{"ports":{{"{key}":[{{"port":"pad","node":"pad","rlo":5,"tr_ps":0}}]}}}}}}"#),
         );
         let stdout = b.recording("dut.sp", "sar", key, &["--wave-grid", "uniform"]);
         assert!(
@@ -35,7 +35,7 @@ endmodule"#;
 
     b.put(
         "map.json",
-        r#"{"io":[{"out":"pad__out","oe":"pad__oe","in":"pad","node":"pad","rlo":5,"tr_ps":0}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io":[{"out":"pad__out","oe":"pad__oe","in":"pad","node":"pad","rlo":5,"tr_ps":0}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -63,7 +63,7 @@ fn portable_array_matches_native_norton_words_and_restart() {
     b.put("dut.sp", "pads\nRp p 0 4\nRq q 0 1\n.tran 1p 12p\n.end\n");
     b.put(
         "map.json",
-        r#"{"io_udn":[{"port":"pad","nodes":["p","q"]}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","nodes":["p","q"]}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -133,7 +133,10 @@ endmodule"#,
 fn portable_invalid_active_drivers_cannot_publish() {
     let b = Bench::new();
     b.put("dut.sp", "pad\nRp p 0 4\n.tran 1p 12p\n.end\n");
-    b.put("map.json", r#"{"acmi":[{"port":"pad","node":"p"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"acmi":[{"port":"pad","node":"p"}]}}}"#,
+    );
     for drive in [
         "norton_isrc(1'bx,1.0)",
         "norton_thv(1,1.0,0.0)",
@@ -164,7 +167,7 @@ fn inout_wire_drives_both_levels_and_tracks_external_edges_while_released() {
     );
     b.put(
         "map.json",
-        r#"{"io":[{"port":"pad","node":"p","rhi":5,"rlo":5,"tr_ps":0}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io":[{"port":"pad","node":"p","rhi":5,"rlo":5,"tr_ps":0}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -220,7 +223,10 @@ fn portable_scalar_eenet_matches_packed_io_real_through_partial_and_full_release
         "dut.sp",
         "bias\nVref ref 0 1\nRbias ref p 4\n.tran 1p 9p\n.end\n",
     );
-    b.put("map.json", r#"{"io_udn":[{"port":"pad","node":"p"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"io_udn":[{"port":"pad","node":"p"}]}}}"#,
+    );
     b.put(
         "dut.sv",
         r#"`timescale 1ps/1fs
@@ -251,7 +257,7 @@ endmodule"#,
 
     b.put(
         "map.json",
-        r#"{"io_real":[{"sense_port":"pad","node":"p","g_port":"pad__g","j_port":"pad__j"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"io_real":[{"sense_port":"pad","node":"p","g_port":"pad__g","j_port":"pad__j"}]}}}"#,
     );
     b.put(
         "dut.sv",

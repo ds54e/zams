@@ -4,7 +4,8 @@ use std::process::ExitCode;
 use veryl_simulator::ir::{Event, Value, VarId};
 use veryl_simulator::{output_buffer, Simulator, IR_WALK_STACK_BYTES};
 use zams_cosim_runner_core::{
-    run_stdio, DigitalBackend, Direction, Edges, Logic, LogicVector, Port, Result, TypedBackend,
+    run_stdio, DigitalBackend, Direction, Edges, Logic, LogicVector, Port, PortValue, Resolution,
+    Result, TypedBackend,
 };
 
 enum Trigger {
@@ -45,6 +46,7 @@ impl Input {
 }
 
 struct VerylBackend {
+    instance_arrays: std::collections::HashSet<String>,
     identity: String,
     ports: Vec<Port>,
     inputs: Vec<Input>,
@@ -178,6 +180,87 @@ impl DigitalBackend for VerylBackend {
 }
 
 impl TypedBackend for VerylBackend {
+    fn resolve(&self, path: &str) -> Resolution {
+        // get_var unwraps VarPath and silently picks the first array element or match.
+        fn collect(
+            module: &veryl_simulator::ir::ModuleVariables,
+            path: &str,
+            found: &mut Vec<Resolution>,
+        ) {
+            if let Some((head, tail)) = path.split_once('.') {
+                for child in module.children() {
+                    if child.name.to_string() == head {
+                        collect(&child, tail, found);
+                    }
+                }
+            }
+            for var in module
+                .variables
+                .values()
+                .filter(|v| v.path.to_string() == path)
+            {
+                found.push(Resolution {
+                    status: if var.r#type.is_array() || var.current_values.len() != 1 {
+                        3
+                    } else if var.width == 0 || var.r#type.is_string() {
+                        4
+                    } else {
+                        0
+                    },
+                    kind: b'L',
+                    width: var.width as u32,
+                });
+            }
+        }
+        if path
+            .match_indices('.')
+            .any(|(i, _)| self.instance_arrays.contains(&path[..=i]))
+        {
+            return Resolution {
+                status: 2,
+                kind: b'L',
+                width: 0,
+            };
+        }
+        let mut found = Vec::new();
+        if path
+            .split('.')
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            collect(&self.simulator.ir.module_variables, path, &mut found);
+        }
+        if found.len() == 1 {
+            return found.pop().unwrap();
+        }
+        Resolution {
+            status: if found.is_empty() { 1 } else { 2 },
+            kind: b'L',
+            width: 0,
+        }
+    }
+    fn observe(&mut self, path: &str) -> Result<PortValue> {
+        let r = self.resolve(path);
+        if r.status != 0 {
+            return Err("invalid Veryl observation".into());
+        }
+        let v = self.simulator.get_var(path).ok_or("missing Veryl signal")?;
+        let mut a = vec![0; r.width.div_ceil(64) as usize * 8];
+        let mut b = a.clone();
+        v.write_payload_to_bytes(&mut a);
+        v.write_mask_xz_to_bytes(&mut b);
+        let plane = |x: &[u8]| {
+            x.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|w| u64::from_le_bytes(*w))
+                .collect()
+        };
+        Ok(PortValue::Logic(LogicVector::from_veryl(
+            r.width,
+            plane(&a),
+            plane(&b),
+        )?))
+    }
     fn settle_typed(
         &mut self,
         levels: &[LogicVector],

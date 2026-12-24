@@ -335,13 +335,13 @@ mod tests {
                 end
             endconnectmodule";
         std::fs::write(&path, src)?;
-        let json = r#"{
-            "connectmodules":["cells.vams"], "rhi":75,
-            "rules":{"out":{"connectmodule":"inv","rhi":60,"trise_ps":5}},
+        let json = r#"{"schema_version":3,"structure":{
+            "connectmodules":["cells.vams"],
+            "rules":{"out":{"connectmodule":"inv","rhi":60,"trise_ps":5}},"settings":{ "rhi":75},"ports":{
             "d2a":[{"port":"a","node":"p","rule":"out","rhi":40,"trise_ps":0},
                    {"port":"b","node":"r","rule":"out","connectmodule":"buf1"}],
             "a2d":[{"port":"q","node":"p","connectmodule":"sense","low_ratio":0.25}]
-        }"#;
+        }}}"#;
         let map = Map::parse_at(json, &dir.0)?;
         let a = &map.d2a[0].electrical;
         assert_eq!((a.ie.model.rhi, a.ie.model.rlo), (40., 90.));
@@ -368,7 +368,7 @@ mod tests {
     fn invalid_modules_never_fall_back_to_builtin() -> Result<()> {
         let dir = Scratch::new()?;
         let path = dir.0.join("cells.vams");
-        let json = r#"{"connectmodules":["cells.vams"],"a2d":[{"port":"q","node":"p","connectmodule":"tx"}]}"#;
+        let json = r#"{"schema_version":3,"structure":{"connectmodules":["cells.vams"],"ports":{"a2d":[{"port":"q","node":"p","connectmodule":"tx"}]}}}"#;
         for (body, reason) in [
             ("V(a) <+ d;", "direction"),
             ("V(a) <+ d; assign a = d;", "continuous assignments"),

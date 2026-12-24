@@ -29,6 +29,17 @@ def fail(msg: str) -> None:
     print(f"check_docs FAIL: {msg}", file=sys.stderr)
     sys.exit(1)
 
+# Generate the map reference from the shared parser's section table.
+import ast
+schema = Path("crates/zams-cli/src/cosim/map/schema.rs").read_text()
+sections = ast.literal_eval("[" + schema.split(" = &[", 1)[1].split("];", 1)[0].replace("&[", "[") + "]")
+table = ["| Section | Fields |", "| --- | --- |"]
+for path, fields in sections:
+    table.append(f"| `{path.replace('/', '.')}` | " + ", ".join(f"`{key}`" for key in fields) + " |")
+reference = "\n".join(table)
+if reference not in Path("docs/cosim-checks.md").read_text():
+    fail("Update the connection map reference in docs/cosim-checks.md to match\n" + reference)
+
 # G7. Release parity and the existing dependency, workflow and source checks.
 ver = None
 for manifest in ("crates/zams-cli/Cargo.toml", "Cargo.toml"):
@@ -107,11 +118,11 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
+0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
 if not REQUIRED.issubset(headings) or len(re.findall(r"^## ", changelog, re.M)) != len(headings):
-    fail("expected all 31 releases through 0.23.0 and only stable CHANGELOG headings")
+    fail("expected all 32 releases through 0.24.0 and only stable CHANGELOG headings")
 for banned_cl in ("v0.3.0 (draft)", "in preparation", "still report 0.2.0"):
     if banned_cl in changelog or banned_cl in readme:
         fail(f"Stale draft phrase found in README/CHANGELOG: {banned_cl!r}")
@@ -627,9 +638,10 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     check_manifest(5, "INCONCLUSIVE")
 
     pins = {"d2a": [{"port": "p", "node": "p"}]}
-    for patch, code in [({}, 0), ({"schema_version": 1}, 0), ({"schema_version": 2}, 3),
-                        ({"schema_version": 2, "auto_connect": False}, 0)]:
-        (work / "pins.json").write_text(json.dumps({**pins, **patch}))
+    for config, code in [(pins, 3), (dict(pins, schema_version=1), 3),
+                         (dict(pins, schema_version=2, auto_connect=False), 3),
+                         (dict(schema_version=3, structure=dict(ports=pins)), 0)]:
+        (work / "pins.json").write_text(json.dumps(config))
         run("cosim", "--ie-report", "--connect", "pins.json", code=code)
 
     smoke = Path("tests/pdk_qual/tier_a_manifest.json").resolve()

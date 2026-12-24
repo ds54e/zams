@@ -10,7 +10,10 @@
 //! With an explicit temperature, `$vt(T)` follows the value and derivatives of T.
 //! Additive white and flicker noise on current branches have separate small-signal expressions.
 //! Each unconditional `idt(u)` reads an auxiliary state with residual `-u` and
-//! charge equal to the state. Feedback must determine its DC operating point.
+//! charge equal to the state. Feedback determines its DC operating point
+//! unless an explicit constant initial condition fixes the state instead.
+//! Event programs read committed slots. Their register writes run only at
+//! solver landings, separately from current and charge evaluation.
 //! An unconditional `absdelay(u, td)` with positive constant duration reads a
 //! solver-owned delayed output. Its launch contribution supplies -u and the
 //! analytic derivatives. Zero duration lowers directly to u.
@@ -26,6 +29,8 @@ pub(crate) mod constant;
 mod continuity;
 mod diagnostics;
 mod eval;
+mod events;
+pub use events::{EventProgram, TransitionSite, Trigger};
 mod feedback;
 mod laplace;
 pub(crate) use diagnostics::arity;
@@ -65,6 +70,10 @@ impl Capabilities {
     pub const ABSDELAY: u32 = 1 << 8;
     /// The partition contains a solver-owned Laplace transfer function.
     pub const LAPLACE: u32 = 1 << 9;
+    /// The partition includes accepted-step event programs.
+    pub const EVENTS: u32 = 1 << 10;
+    /// The partition reads solver-owned piecewise linear ramps.
+    pub const TRANSITION: u32 = 1 << 11;
 
     pub fn bits(self) -> u32 {
         self.0
@@ -236,6 +245,9 @@ enum Op {
     },
     Voltage(Option<usize>, Option<usize>),
     State(usize),
+    Slot(usize),
+    Transition(usize),
+    Time,
     Delayed(usize),
     Laplace(usize),
     Unary(Unary, usize),
@@ -266,6 +278,9 @@ impl Op {
             | Self::ThermalVoltage
             | Self::Temperature
             | Self::Voltage(..)
+            | Self::Slot(_)
+            | Self::Transition(_)
+            | Self::Time
             | Self::State(_)
             | Self::Delayed(_)
             | Self::Laplace(_) => ([0; 3], 0),
@@ -348,6 +363,8 @@ struct Scope<'a> {
     instance: usize,
     map: &'a crate::elab::BranchResolver<'a>,
     variables: &'a crate::analog::Variables,
+    slots: &'a BTreeMap<String, usize>,
+    in_event: bool,
     locals: &'a RefCell<BTreeMap<String, Parts>>,
     nodes: &'a NodeIndex,
     params: &'a Parameters,
@@ -396,6 +413,9 @@ pub struct TypedAnalogIr {
     noise_rows: Vec<NoiseRow>,
     flicker_rows: Vec<NoiseRow>,
     integrators: Vec<Integrator>,
+    slots: usize,
+    events: Vec<EventProgram>,
+    ramps: Vec<TransitionSite>,
     delay_taps: Vec<DelayTapSite>,
     laplace_sites: Vec<LaplaceSite>,
     laplace_bound: bool,
@@ -407,6 +427,7 @@ pub struct TypedAnalogIr {
 #[derive(Clone, Copy, Debug)]
 struct Integrator {
     residual: usize,
+    ic: Option<f64>,
     state: usize,
     span: Span,
 }
@@ -433,6 +454,9 @@ impl Default for TypedAnalogIr {
             noise_rows: Vec::new(),
             flicker_rows: Vec::new(),
             integrators: Vec::new(),
+            slots: 0,
+            events: vec![],
+            ramps: vec![],
             delay_taps: Vec::new(),
             laplace_sites: Vec::new(),
             laplace_bound: false,
@@ -640,6 +664,14 @@ impl std::fmt::Debug for TypedAnalogIr {
                 .collect();
             law.field("laplace_sites", &sites);
         }
+        if self.slots > 0 || !self.events.is_empty() || !self.ramps.is_empty() {
+            law.field("slots", &self.slots)
+                .field("events", &self.events)
+                .field("ramps", &self.ramps);
+        }
+        if self.integrators.iter().any(|r| r.ic.is_some()) {
+            law.field("ic", &self.integrator_ics().collect::<Vec<_>>());
+        }
         law.finish()
     }
 }
@@ -762,15 +794,24 @@ impl TypedAnalogIr {
         Ok((self, nodes))
     }
 
-    /// Node voltages followed by idt states and delayed output values.
+    /// Node voltages, idt states, delay outputs, event slots and transition outputs.
     pub fn input_count(&self) -> usize {
+        self.slot_offset() + self.slots + self.ramps.len()
+    }
+    fn slot_offset(&self) -> usize {
         self.nodes.len() + self.integrators.len() + self.delay_taps.len()
+    }
+    pub fn integrator_ics(&self) -> impl Iterator<Item = Option<f64>> + '_ {
+        self.integrators.iter().map(|s| s.ic)
+    }
+
+    /// Charge contributed directly to branches, excluding private idt rows.
+    pub fn has_branch_charge(&self) -> bool {
+        self.contributions.iter().any(|row| row.q.is_some())
     }
 
     pub fn capabilities(&self) -> Capabilities {
-        let mut bits = if !self.integrators.is_empty()
-            || self.contributions.iter().any(|row| row.q.is_some())
-        {
+        let mut bits = if !self.integrators.is_empty() || self.has_branch_charge() {
             Capabilities::DDT
         } else if self.delay_taps.is_empty() && self.laplace_sites.is_empty() {
             Capabilities::MEMORYLESS
@@ -786,6 +827,20 @@ impl TypedAnalogIr {
         if !self.integrators.is_empty() {
             bits |= Capabilities::IDT;
         }
+        if !self.events.is_empty() {
+            bits |= Capabilities::EVENTS;
+        }
+        if !self.ramps.is_empty() {
+            bits |= Capabilities::TRANSITION;
+        }
+        if bits & (Capabilities::EVENTS | Capabilities::TRANSITION) != 0 {
+            bits &= !Capabilities::MEMORYLESS;
+        }
+        if bits & (Capabilities::EVENTS | Capabilities::TRANSITION | Capabilities::IDT) != 0
+            && self.integrator_ics().all(|ic| ic.is_some())
+        {
+            bits |= Capabilities::CHECKPOINT;
+        }
         if self.limiter_count > 0 {
             bits |= Capabilities::LIMEXP;
         }
@@ -795,6 +850,8 @@ impl TypedAnalogIr {
         // Smooth current/charge stamps replay their analytic Jacobians at any bias.
         if bits
             & (Capabilities::PIECEWISE
+                | Capabilities::EVENTS
+                | Capabilities::TRANSITION
                 | Capabilities::IDT
                 | Capabilities::ABSDELAY
                 | Capabilities::LAPLACE)
@@ -827,10 +884,12 @@ impl TypedAnalogIr {
         let solver_features = Capabilities::TRAL | Capabilities::ADJOINT | Capabilities::CHECKPOINT;
         let mut local = self.capabilities().bits()
             & !(solver_features
+                | Capabilities::EVENTS
+                | Capabilities::TRANSITION
                 | Capabilities::PIECEWISE
                 | Capabilities::IDT
                 | Capabilities::LIMEXP);
-        let expected = if self.laplace_bound {
+        let expected = if self.laplace_bound || !self.events.is_empty() || !self.ramps.is_empty() {
             local &= !Capabilities::LAPLACE;
             0
         } else {
@@ -983,6 +1042,9 @@ impl TypedAnalogIr {
                     }
                     Op::Select { cond, yes, no } => depends[cond] || depends[yes] || depends[no],
                     Op::Voltage(p, n) => p != n && (p == col || n == col),
+                    Op::Time => false,
+                    Op::Slot(i) => col == Some(self.slot_offset() + i),
+                    Op::Transition(i) => col == Some(self.slot_offset() + self.slots + i),
                     Op::State(site) => col == Some(self.nodes.len() + site),
                     Op::Laplace(site) => depends[self.laplace_sites[site].input],
                     Op::Delayed(site) => {
@@ -1020,18 +1082,22 @@ impl TypedAnalogIr {
 
     pub(crate) fn lower_stmt(
         &mut self,
+        slots: &BTreeMap<String, usize>,
         stmt: &AnalogStmt,
         instance: usize,
         map: &crate::elab::BranchResolver<'_>,
         nodes: &NodeIndex,
         bindings: crate::ir::EmitScope<'_>,
     ) -> Result<(), Diagnostic> {
+        let locals = self.slot_locals(slots, bindings.variables);
         self.statement(
             stmt,
             Scope {
                 instance,
                 variables: bindings.variables,
-                locals: &RefCell::default(),
+                slots,
+                in_event: false,
+                locals: &locals,
                 map,
                 nodes,
                 params: bindings.params,
@@ -1052,6 +1118,9 @@ impl TypedAnalogIr {
                 }
             }
             AnalogStmt::Contribute { lhs, rhs, .. } => {
+                if scope.in_event {
+                    return Err(error(lhs.span, "event bodies require assignments"));
+                }
                 let ((positive, negative), name_offset) = scope.terminals(lhs)?;
                 if positive == negative {
                     crate::elab::check_shorted_branch(lhs, rhs, scope.params)?;
@@ -1086,6 +1155,18 @@ impl TypedAnalogIr {
                 ));
             }
             AnalogStmt::Assign { lhs, rhs, span } => {
+                if scope.in_event && !scope.slots.contains_key(lhs) {
+                    return Err(error(
+                        *span,
+                        "event assignment requires a persistent variable",
+                    ));
+                }
+                if !scope.in_event && scope.slots.contains_key(lhs) {
+                    return Err(error(
+                        *span,
+                        "event state may only be assigned in event bodies",
+                    ));
+                }
                 let mut value = self.lower_expr(
                     rhs,
                     Scope {
@@ -1120,10 +1201,7 @@ impl TypedAnalogIr {
                     scope,
                 )?;
             }
-            AnalogStmt::Event { event, span, .. } => {
-                event.resolve_arguments(Some(scope.params))?;
-                return Err(error(*span, "unsupported analog event"));
-            }
+            AnalogStmt::Event { event, body, span } => self.event(event, body, *span, scope)?,
         }
         Ok(())
     }
@@ -1685,6 +1763,9 @@ impl TypedAnalogIr {
             ("$temperature", []) => {
                 return Ok(Parts::scalar(self.emit(Op::Temperature, span), true))
             }
+            ("$abstime", []) if scope.in_event => {
+                return Ok(Parts::scalar(self.emit(Op::Time, span), false))
+            }
             ("$abstime", []) => {
                 return Err(error(
                     span,
@@ -1699,7 +1780,7 @@ impl TypedAnalogIr {
                 format!("{name} is unsupported in a noise power expression or exponent"),
             ));
         }
-        if stateful && scope.conditional {
+        if stateful && (scope.conditional || scope.in_event) {
             return Err(error(
                 span,
                 format!("{name} inside a conditional branch or condition is unsupported"),
@@ -1726,8 +1807,7 @@ impl TypedAnalogIr {
             ("slew", _) => crate::ir::validate_slew(args, span, scope.params)
                 .map_err(|d| error(d.span, d.message))?,
             ("transition", _) => {
-                crate::ir::transition_timing(args, span, scope.params)
-                    .map_err(|d| error(d.span, d.message))?;
+                return self.transition(args, span, scope);
             }
             _ => {}
         }
@@ -1760,20 +1840,30 @@ impl TypedAnalogIr {
                 return Ok(Parts::scalar(arg, constant));
             }
             "idt" => {
-                let [arg] = args else {
-                    let message = arity("idt(u)", "exactly one argument", args.len());
+                let [arg, rest @ ..] = args else {
                     return Err(error(
                         span,
-                        format!(
-                            "{message}. Initial conditions and reset arguments are unsupported"
-                        ),
+                        "idt requires one argument or an initial condition",
                     ));
+                };
+                let ic = match rest {
+                    [] => None,
+                    [ic] => {
+                        let value = fold_constant(ic, scope.params)
+                            .map_err(|_| error(span, "idt initial condition must be constant"))?;
+                        Some(value.value)
+                    }
+                    _ => return Err(error(
+                        span,
+                        "idt accepts one argument or an initial condition. Reset is unsupported",
+                    )),
                 };
                 let u = self.lower_expr(arg, scope)?.scalar_arg(span)?;
                 let residual = self.emit(Op::Unary(Unary::Neg, u), span);
                 let state = self.emit(Op::State(self.integrators.len()), span);
                 self.integrators.push(Integrator {
                     residual,
+                    ic,
                     state,
                     span,
                 });
@@ -2006,7 +2096,13 @@ impl TypedAnalogIr {
                         _ => return Err(error(loc, "piecewise expression inside ddx")),
                     }
                 }
-                Op::LimExp { .. } | Op::State(_) | Op::Delayed(_) | Op::Laplace(_) => {
+                Op::Slot(_)
+                | Op::Transition(_)
+                | Op::Time
+                | Op::LimExp { .. }
+                | Op::State(_)
+                | Op::Delayed(_)
+                | Op::Laplace(_) => {
                     unreachable!("rejected while lowering ddx")
                 }
                 Op::PowSlope(..) => unreachable!("nested ddx is rejected"),

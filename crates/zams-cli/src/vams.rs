@@ -2,6 +2,7 @@
 //! frontend AST retains event bodies and assignment order. All transient
 //! state lives in the simulator, including delayed ramps during rollback.
 mod device;
+mod events;
 pub use device::TypedDevice;
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};

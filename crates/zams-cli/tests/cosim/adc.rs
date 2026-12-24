@@ -11,7 +11,7 @@ const INPUT: &[&str] = &[
     "--connect",
     "map.json",
 ];
-const MAP: &str = r#"{"adc_spectrum":{"code":"code","strobe":"ready","samples":64,"bin":15}}"#;
+const MAP: &str = r#"{"schema_version":3,"structure":{"captures":{"adc":{"code":"code","strobe":"ready"}}},"report":{"adc_spectrum":{"samples":64,"bin":15}}}"#;
 
 fn bench() -> (Bench, String) {
     let b = Bench::new();
@@ -59,7 +59,7 @@ fn sky130_sar(codes: &[u16]) -> Bench {
     );
     b.put(
         "map.json",
-        r#"{"adc_spectrum":{"code":"d","strobe":"dv","samples":256,"bin":31}}"#,
+        r#"{"schema_version":3,"structure":{"captures":{"adc":{"code":"d","strobe":"dv"}}},"report":{"adc_spectrum":{"samples":256,"bin":31}}}"#,
     );
     let mut sv = String::from(
         "`timescale 1ps/1fs\nmodule dut(output reg dv, output reg [10:0] d);\ninitial begin dv=0;\n",
@@ -489,8 +489,8 @@ end endmodule",
         b.put(
             "map.json",
             &format!(
-                r#"{{"adc_spectrum":{{"samples":{N},"bin":{BIN},
-            "code":"code","strobe":"ready","signed":true,"osr":{osr}}}}}"#
+                r#"{{"schema_version":3,"structure":{{"captures":{{"adc":{{
+            "code":"code","strobe":"ready"}}}}}},"report":{{"adc_spectrum":{{"samples":{N},"bin":{BIN},"signed":true,"osr":{osr}}}}}}}"#
             ),
         );
 
@@ -574,8 +574,8 @@ Rload rail 0 1k
         b.put(
             "map.json",
             &MAP.replace(
-                r#""adc_spectrum""#,
-                r#""power_rails":[{"name":"core","node":"rail","branch":"Vs"}],"adc_spectrum""#,
+                r#""captures""#,
+                r#""power_rails":[{"name":"core","node":"rail","branch":"Vs"}],"captures""#,
             )
             .replace(
                 r#""bin":15"#,

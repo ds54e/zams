@@ -87,7 +87,7 @@ const DRIVER: &str = "`timescale 1ps/1ps
 module dut(output reg q);
   initial begin q = 1'bz; #2 q = 1; end
 endmodule";
-const MAP: &str = r#"{"vdd":"dd","d2a":[{"port":"q","node":"pad"}]}"#;
+const MAP: &str = r#"{"schema_version":3,"structure":{"settings":{"vdd":"dd"},"ports":{"d2a":[{"port":"q","node":"pad"}]}}}"#;
 
 #[test]
 fn capacitor_only_pad_starts_released_then_charges() {
@@ -115,7 +115,7 @@ fn shared_pad_has_two_released_paths_in_parallel() {
         &deck,
         "module dut(output wire a, b); assign a = 1'bz; assign b = 1'bz; endmodule",
         "dut",
-        r#"{"vdd":"dd","d2a":[{"port":"a","node":"pad"},{"port":"b","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"settings":{"vdd":"dd"},"ports":{"d2a":[{"port":"a","node":"pad"},{"port":"b","node":"pad"}]}}}"#,
     )
     .unwrap();
     let pad = run.column("v(pad)");

@@ -18,6 +18,7 @@ module zams_cosim_harness;
 
     @TOP@ dut(@CONNECTIONS@);
     @BINDINGS@
+    @OBSERVER@
 
     always @(@WATCH@) begin
         if ($time == tick * quantum_fs) begin
@@ -49,8 +50,8 @@ module zams_cosim_harness;
         $display("\n@OFFER@");
         $fflush();
         if ($fscanf(stdin_fd, "%s", layout_sha) != 1 || layout_sha !== "@DIGEST@")
-            $fatal(1, "V3 layout digest mismatch");
-        $display("\nZAMS_COSIM_RUNNER_V3 @DIGEST@");
+            $fatal(1, "V4 layout digest mismatch");
+        $display("\nZAMS_COSIM_RUNNER_V4 @DIGEST@");
         $fflush();
         `endif
         forever begin
@@ -77,6 +78,7 @@ module zams_cosim_harness;
             if (delay_ticks > period_ticks) delay_ticks = period_ticks;
             // Let the postponed strobe run before blocking on the ACK.
             #1;
+            @OBS_FLUSH@
             `ifndef ZAMS_VPI
             $fflush();
             if ($fscanf(stdin_fd, "%b", reply) != 1)

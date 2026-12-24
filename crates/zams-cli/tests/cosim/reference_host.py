@@ -31,12 +31,12 @@ def run(close_before=None):
 
     def read():
         for line in peer.stdout:
-            if line.startswith("ZAMS_COSIM_RUNNER_V3 07 "):
+            if line.startswith("ZAMS_COSIM_RUNNER_V4 07 "):
                 import hashlib
                 digest=hashlib.sha256(line.strip().encode()).hexdigest()
                 print(digest,file=peer.stdin,flush=True)
                 assert peer.stdout.readline()=="\n"
-                assert peer.stdout.readline().strip()=="ZAMS_COSIM_RUNNER_V3 "+digest
+                assert peer.stdout.readline().strip()=="ZAMS_COSIM_RUNNER_V4 "+digest
             if line.startswith("ZAMS_COSIM "):
                 frames.put(line.rstrip())
         frames.put("EOF")

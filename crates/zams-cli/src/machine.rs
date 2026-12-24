@@ -143,6 +143,7 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
     let alias = aliases(&command, &sub);
     let format_json = args.windows(2).any(|p| p == ["--format", "json"]);
     let mut json_out = false;
+    let event_query = command == "wave" && sub == "query" && has("--events");
     let sweep = has("--sweep");
     let ie_report = has("--ie-report");
     let help = has("--help") || has("-h");
@@ -198,6 +199,7 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
                 ("cosim", FileKind::Vcd) => "--vcd-out",
                 ("cosim", FileKind::Fst) => "--fst-out",
                 ("cosim" | "sim" | "tran", FileKind::Zwf) => "--wave-out",
+                ("wave", FileKind::Csv) if event_query => "--out",
                 ("wave", _) if sub != "query" => "--out",
                 (_, FileKind::Raw) => "--raw-out",
                 (
@@ -347,7 +349,13 @@ fn unit(label: &str) -> String {
     };
     quoted(unit)
 }
-fn table(columns: &str, rows: &str, bounded: bool, report: &Outcome) -> Result<String> {
+fn table(
+    columns: &str,
+    rows: &str,
+    bounded: bool,
+    report: &Outcome,
+    stream_count: Option<usize>,
+) -> Result<String> {
     let names = Json::new(columns, "columns").array(|j| j.string())?;
     let cols = names
         .iter()
@@ -355,8 +363,8 @@ fn table(columns: &str, rows: &str, bounded: bool, report: &Outcome) -> Result<S
         .collect::<Vec<_>>()
         .join(",");
     let rows = array(rows)?;
-    let total = rows.len();
-    let truncated = bounded && total > 20;
+    let total = stream_count.unwrap_or(rows.len());
+    let truncated = total > rows.len() || bounded && total > 20;
     let data = if truncated {
         let failed: BTreeSet<_> = report
             .checks
@@ -370,9 +378,9 @@ fn table(columns: &str, rows: &str, bounded: bool, report: &Outcome) -> Result<S
                     .iter()
                     .any(|s| rows[i].contains(s))
         };
-        (0..total)
+        (0..rows.len())
             .filter(|&i| priority(i))
-            .chain((0..total).filter(|&i| !priority(i)))
+            .chain((0..rows.len()).filter(|&i| !priority(i)))
             .take(20)
             .map(|i| rows[i])
             .collect::<Vec<_>>()
@@ -419,7 +427,13 @@ fn run(
         }
     }
     let table = match (fields.remove("columns"), fields.remove("rows")) {
-        (Some(cols), Some(rows)) => table(cols, rows, bounded, report)?,
+        (Some(cols), Some(rows)) => table(
+            cols,
+            rows,
+            bounded,
+            report,
+            fields.remove("stream_count").map(str::parse).transpose()?,
+        )?,
         _ => "null".into(),
     };
     fields.remove("index");

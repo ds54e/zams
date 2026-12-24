@@ -3,7 +3,7 @@
 ## Do this first
 
 1. Verify the matching [companion runner archive](#install-prebuilt-companion-runners) against SHA256SUMS. On Linux install `zams-xezim` beside `zams`. Alternatively install Icarus (`iverilog` and `vvp`), including on native Windows.
-2. In an empty POSIX shell directory, paste the block below. It creates the complete SPICE load, SystemVerilog driver and v2 pin map. No PDK is needed.
+2. In an empty POSIX shell directory, paste the block below. It creates the complete SPICE load, SystemVerilog driver and v3 pin map. No PDK is needed.
 3. Check `v(pad)` for **1.0 V**. The Norton source drives 1.2 V through 200 Ω into 1 kΩ. The other pins test release resistance.
 
 ```sh
@@ -29,11 +29,15 @@ SV
 
 cat > pins.json <<'JSON'
 {
-  "schema_version": 2,
-  "auto_connect": true,
-  "domains": {"io": {"vdd": "vdd", "r_off": 1000}},
-  "d2a": [{"port": "p", "node": "p", "rz": "inf"}],
-  "io_udn": [{"port": "pad", "node": "pad"}]
+  "schema_version": 3,
+  "structure": {
+    "auto_connect": true,
+    "domains": {"io": {"vdd": "vdd", "r_off": 1000}},
+    "ports": {
+      "d2a": [{"port": "p", "node": "p", "rz": "inf"}],
+      "io_udn": [{"port": "pad", "node": "pad"}]
+    }
+  }
 }
 JSON
 
@@ -60,29 +64,33 @@ Initial DC Norton coefficients must match within `1e-15 + 1e-12 * max(abs(declar
 
 `zams cosim --connect pins.json` reads one JSON object. Run `zams cosim --help map` for port arrays and [check the parser](../crates/zams-cli/src/cosim/map.rs) for version rules. Map version, runner protocol and [check manifest](cli.md#check-manifest-v2) are independent.
 
+See the [map migration table](cosim-checks.md#map-migration) for the location of each field.
+
 | Field | Contract |
 | --- | --- |
-| `schema_version` | Integer 1 (default) or 2. Version 2 requires `auto_connect` (even false), nonempty `domains` or v2 settings |
+| `schema_version` | Required integer 3. Older maps get a list of JSON Pointer moves with exit 3 |
 | `sample_ps`, `probes` | Positive integer ps, default 1. List nodes or `V(node,ref)`. Uniform grid limit 10,000,000 rows |
-| `islands`, `instance` | Map island names to map-relative decks with equal stop time. Qualify nodes as `island.node`. Keep differential probes within one island. Instance overrides top scope |
-| `d2a`, `a2d` | Arrays of `port` and `node` or LSB-first `nodes` (SV right bound first). Probes use declared indices. Outputs drive analog, inputs sense analog |
+| `islands`, `instance` | [Map decks and extraction files](contract-v1.md#independent-analog-islands). Use `island.node`, one stop time and local probe pairs. Instance overrides top scope |
+| `d2a`, `a2d` | Arrays of objects with `port` and `node` or LSB-first `nodes` (SV right bound first). Probes use declared indices. DUT outputs drive analog, DUT inputs sense analog |
 | `acmi`, `io`, `inout` | Infer crossings from HDL with `acmi`. Split pads use `out`, `oe`, `in` and `node`. A scalar raw inout wire uses `port` and `node` |
 | `d2a_real`, `a2d_real` | Drive a node using `port` with `r_ohm` or `r_port`, or `g_port` with `j_port`. Sense with `port` and `node`, optionally `ref_node` and `delta_abs` or `delta_rel` |
 | `io_real`, `io_udn` | Real pairs use `v_in` with `v_out` and resistance or `g_out` and `j_out`. Map a `norton_net` using `port` and `node` or `nodes` (up to 256) |
 | `domains`, `rules` | Objects keyed by name. Select `domain` or `rule` on a pin. Name `vdd` and `vss` rails explicitly to disambiguate. Defaults without domains are `vdd` and `0` |
-| v2 settings | Numeric `vdd` (positive volts), numeric `vss` (0), `r_on`, `r_off` (positive finite Ω), `t_rise`, `t_fall` (seconds), `mode` (auto, logic, real, norton_net) or boolean `norton_net`, string `rz` such as `"inf"` |
+| electrical settings | Numeric `vdd` (positive volts), numeric `vss` (0), `r_on`, `r_off` (positive finite Ω), `t_rise`, `t_fall` (seconds), `mode` (auto, logic, real, norton_net) or boolean `norton_net`, string `rz` such as `"inf"` |
 | `auto_connect` | Boolean, default false. For automatic matching use a single deck with resolvable digital port names |
 | `connectmodules`, `vams` | Array of map-relative Verilog-AMS paths for named connectmodules. `vams` entries take `island` with `typed` and `top` or `driver` and `module` |
-| `timing_checks` | See [binding limits and report-only checks](cosim-checks.md) |
-| Measurement inputs | `jitter` with `node` and `period_ps`, `adc_spectrum` with `code`, `strobe`, `samples` and coherent odd `bin`, `power_rails` array with `name`, `node` and `branch` |
+| `checks.setup_hold`, `checks.pulse`, `checks.non_overlap` | See [binding limits and report-only checks](cosim-checks.md) |
+| Measurement inputs | `jitter` with `node` and `period_ps`, `structure.captures.adc` with `code` and `strobe`, `report.adc_spectrum` with `samples` and coherent odd `bin`, `power_rails` array with `name`, `node` and `branch` |
 
-Map at least one port or measurement. A manual v1 example follows.
+Map at least one port or measurement. Here is a manual map.
 
 ```json
-{"vdd":"dd","sample_ps":1,"d2a":[{"port":"dac","nodes":["b0","b1"]}],"a2d":[{"port":"cmp","node":"out"}],"probes":["out"]}
+{"schema_version":3,"structure":{"settings":{"vdd":"dd"},"sample_ps":1,
+ "ports":{"d2a":[{"port":"dac","nodes":["b0","b1"]}],"a2d":[{"port":"cmp","node":"out"}]}},
+ "observe":{"probes":["out"]}}
 ```
 
-Some keys also parse with the default v1 semantics. In particular, v1 keeps `r_off` independent of logic Z. Use `"schema_version": 2` for the finite-release behavior above. A more specific `rz` overrides release resistance. Keep `trise_ps` and `tfall_ps` in picoseconds.
+A more specific `rz` overrides release resistance. Keep `trise_ps` and `tfall_ps` in picoseconds.
 
 ## Optional auto-connect
 
@@ -136,7 +144,7 @@ Select the compiler with `--digital-bin PATH`.
 
 Verilator DPI uses two-state pins. A literal `1'bz` or `1'bx` can become
 zero before the analog bridge sees it. Use Xezim or Icarus for native
-four-state logic. With a schema v2 map, Zams rejects logic outputs with
+four-state logic. With extended electrical settings, Zams rejects logic outputs with
 explicit `rz` or `r_off` and inputs with `x_policy: "x"` unless the top
 module provides the corresponding DPI adapter.
 
@@ -150,17 +158,16 @@ assignments in the preprocessed top. The design supplies the mask values.
 
 ## Runner protocol and backend parity
 
-All peers use [ZAMS_COSIM_RUNNER_V3](contract-v1.md#runner_v3-wire-protocol).
-Both sides verify capabilities, tick size,
-split mode, ordered ports, widths and capacitances using a SHA-256 digest.
-Failed probes stop the run. Regenerate old checkpoints.
+All peers use [ZAMS_COSIM_RUNNER_V4](contract-v1.md#runner_v4-wire-protocol).
+Both peers verify the layout digest before Sense. Multiple decks require a
+v0.24-compatible runner with capability `0x10`.
 
 | Backend | Four-state logic (`0/1/X/Z`) | `wreal`/real | Norton contributions |
 | --- | --- | --- | --- |
 | Xezim | SV logic | SV real or packed binary64 | Native nettype with SV sync, portable lowering with VPI |
 | Icarus VPI | VPI logic vectors | Binary64 words | Portable lowering |
-| Celox | V3 logic vectors | SV real or packed binary64 | V3 conductance and current pair, or one direct scalar SV driver |
-| Veryl | V3 wide logic vectors | Packed 64-bit carriers | V3 pair of packed 64-bit carriers |
+| Celox | V4 logic vectors | SV real or packed binary64 | V4 conductance and current pair, or one direct scalar SV driver |
+| Veryl | V4 wide logic vectors | Packed 64-bit carriers | V4 pair of packed 64-bit carriers |
 
 For Celox and Veryl, a scalar `io_udn` entry with `"port":"pad"` binds the
 voltage input `pad` and the conductance and current outputs `pad__g` and
@@ -389,9 +396,9 @@ Verilator separately.
 In GitHub Actions, opt in to install companion runners with the CLI.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.23.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.24.0
   with:
-    version: v0.23.0
+    version: v0.24.0
     cosim-runners: 'true'
 ```
 

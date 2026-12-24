@@ -1,11 +1,18 @@
 {
-  "islands": {"filter": "island.sp", "detector": "island.sp"},
-  "vams": [
-    {"island": "filter", "typed": "filter.va", "top": "lowpass"},
-    {"island": "detector", "driver": "detect.vams", "module": "threshold"}
-  ],
-  "rhi": 1, "rlo": 1, "low_ratio": 0.25, "high_ratio": 0.5,
-  "d2a": [{"port": "drive", "nodes": ["filter.pad", "detector.pad"]}],
-  "a2d": [{"port": "sense", "node": "filter.out"}, {"port": "flag", "node": "detector.flag"}],
-  "probes": ["filter.flag", "detector.out"]
+  "schema_version": 3,
+  "structure": {
+    "islands": {"filter": "island.sp", "detector": "island.sp"},
+    "vams": [
+      {"island": "filter", "typed": "filter.va", "top": "lowpass"},
+      {"island": "detector", "driver": "detect.vams", "module": "threshold"}
+    ],
+    "settings": {"rhi": 1, "rlo": 1, "low_ratio": 0.25, "high_ratio": 0.5},
+    "ports": {
+      "d2a": [{"port": "drive", "nodes": ["filter.pad", "detector.pad"]}],
+      "a2d": [{"port": "sense", "node": "filter.out"}, {"port": "flag", "node": "detector.flag"}]
+    }
+  },
+  "observe": {
+    "probes": ["filter.flag", "detector.out"]
+  }
 }

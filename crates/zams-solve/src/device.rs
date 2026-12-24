@@ -439,6 +439,10 @@ pub trait DeviceEval: Send + Sync {
     fn charge_conserving_terminals(&self) -> bool {
         true
     }
+    /// Small-signal linearization at the solved DC bias.
+    fn evaluate_ac(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
+        self.evaluate(point, out)
+    }
     fn evaluate(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags;
     /// Visit exponential junctions for cold DC initialization, in anode,
     /// cathode, saturation current and effective thermal voltage order.

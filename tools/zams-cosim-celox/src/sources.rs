@@ -175,10 +175,10 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
     let mixed = design.lang == Language::Mixed;
     // These tags identify the elaborated design independently of the journal version.
     if mixed {
-        hash.update(b"celox-0.16.1-mixed-v1");
+        hash.update(b"celox-0.17.0-mixed-v1");
         hash.update(&[u8::from(project.is_some())]);
     } else {
-        hash.update(b"celox-0.16.1-interpreter-v1");
+        hash.update(b"celox-0.17.0-interpreter-v1");
     }
     let (paths, metadata) = if let Some(path) = project {
         let manifest = read(&path)?;
@@ -234,6 +234,14 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
         };
         if let Some(metadata) = &metadata {
             builder = builder.with_metadata(metadata.clone());
+        }
+        for path in &design.observe {
+            let mut names = path.split('.');
+            let var = names.next_back().unwrap();
+            builder = builder.live_signal(
+                names.map(|n| (n.to_owned(), 0)).collect(),
+                vec![var.to_owned()],
+            );
         }
         builder.four_state(true)
     };

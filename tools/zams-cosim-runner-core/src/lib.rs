@@ -15,19 +15,19 @@ mod portable_sha;
 mod standalone;
 mod typed;
 mod wire;
-pub mod wire_v3;
+pub mod wire_v4;
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-pub use bridge::{digest, BridgeV3};
+pub use bridge::{digest, BridgeV4};
 pub use cli::{run_stdio, Design, Engine, Language, PROTOCOL};
 #[cfg(test)]
 use event_fixture::run;
 pub use typed::TypedBackend;
-pub use wire_v3::{
-    CheckpointV3, FrameV3, LogicBit, LogicVector, NortonNet, PortValue, ProtocolCapabilities,
-    PROTOCOL_V3,
+pub use wire_v4::{
+    CheckpointV4, FrameV4, LogicBit, LogicVector, NortonNet, Observation, PortValue,
+    ProtocolCapabilities, Resolution, Snapshot, PROTOCOL_V4,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

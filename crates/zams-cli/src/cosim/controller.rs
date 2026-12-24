@@ -4,7 +4,7 @@
 //! override the grouping in wire order. Logic consumes mapped bits low
 //! first, so three consecutive 64, 64 and 1 bit entries can bind data.
 use super::{
-    io::{Binding, RunnerV3},
+    io::{Binding, RunnerV4},
     Flags, Mode, PreparedSv, Result, Scratch, Session,
 };
 use crate::{
@@ -42,7 +42,7 @@ fn validate_vector(fields: &str, width: usize) -> Result<()> {
         || (width == 0 && bits != "0")
         || !bits.bytes().all(|b| b"01xz".contains(&b))
     {
-        return Err("invalid V3 controller vector".into());
+        return Err("invalid V4 controller vector".into());
     }
     Ok(())
 }
@@ -51,7 +51,7 @@ pub(super) fn validate_senses(bits: &str, width: usize) -> Result<()> {
     validate_vector(bits, width)
 }
 pub(super) fn validate_frame(frame: &str, width: usize, split: bool, adc: bool) -> Result<()> {
-    if frame == "ZAMS_COSIM_UDN_V3" {
+    if frame == "ZAMS_COSIM_UDN_V4" {
         return Ok(());
     }
     let (tick, fields) = frame
@@ -322,10 +322,13 @@ impl Controller {
             return Err(format!("controller interface: {diagnostic}").into());
         }
         let declaration = String::from_utf8(output.stdout)?;
+        if declaration.contains("// ZAMS_COSIM_RUNNER_V3") {
+            return Err(digital::upgrade(&self.program.display().to_string()));
+        }
         if declaration
             .lines()
             .filter_map(|l| l.strip_prefix("// ZAMS_COSIM_RUNNER_"))
-            .any(|v| v != "V3")
+            .any(|v| v != "V4")
         {
             return Err("controller interface protocol mismatch".into());
         }
@@ -342,7 +345,7 @@ impl Controller {
             self.interface()?;
         }
         digital::runner_probe(&self.program)?;
-        self.prepare_v3(session)
+        self.prepare_v4(session)
     }
 }
 
@@ -360,7 +363,7 @@ impl Write for Capture {
     }
 }
 
-impl digital::HostProtocol for RunnerV3 {
+impl digital::HostProtocol for RunnerV4 {
     // OPEN and grant stay local. The scheduler also services private renewals
     // before returning the next public grant. Only Sense/Drive cross the pipe.
     fn exchange(
@@ -376,21 +379,29 @@ impl digital::HostProtocol for RunnerV3 {
             }
             Ok(())
         }
-        expect(&mut input, "V3 layout")?;
-        self.negotiate(&mut input, &mut output)?;
+        // A pre-v0.24 runner can reject --multi-island before writing
+        // anything. Let negotiation diagnose that as a capability mismatch.
+        if !self.multi_island() {
+            expect(&mut input, "V4 layout")?;
+        }
+        self.negotiate(&mut input, &mut output)
+            .map_err(crate::outcome::input)?;
+        let resolved = self.resolve(&mut input).map_err(crate::outcome::input)?;
         let capture = Capture::default();
         let mut reply: Reply = Some(Box::new(capture.clone()));
         let mut deliver = |line: &str| -> Result<()> { handle(PeerOutput::Line(line), &mut reply) };
         if self.udn {
             // No SV nettype resolver is involved. The successful typed
             // handshake supplies the scheduler's Norton readiness signal.
-            deliver("ZAMS_COSIM_UDN_V3\n")?;
+            deliver("ZAMS_COSIM_UDN_V4\n")?;
         }
         let mut dispatch = |line: &str| -> Result<String> {
-            deliver(line)?;
+            for part in line.split_inclusive('\n') {
+                deliver(part)?;
+            }
             let mut bytes = capture.0.take();
             if bytes.pop() != Some(b'\n') {
-                return Err("missing V3 scheduler reply".into());
+                return Err("missing V4 scheduler reply".into());
             }
             Ok(String::from_utf8(bytes)?)
         };
@@ -399,7 +410,7 @@ impl digital::HostProtocol for RunnerV3 {
             let senses = dispatch(&format!("ZAMS_COSIM {tick}\n"))?;
             self.sense(&mut output, tick, &senses)?;
             expect(&mut input, "Drive")?;
-            let frame = self.drive_frame(&mut input, tick)?;
+            let frame = self.drive_frame(&mut input, tick, &resolved)?;
             let grant = dispatch(&frame)?;
             if tick == self.stop {
                 break;
@@ -409,13 +420,13 @@ impl digital::HostProtocol for RunnerV3 {
                 None => grant.parse()?,
             };
             if next <= tick || next > self.stop {
-                return Err(format!("invalid V3 deadline {next} at tick {tick}").into());
+                return Err(format!("invalid V4 deadline {next} at tick {tick}").into());
             }
             tick = next;
         }
         drop(output);
         if !input.fill_buf()?.is_empty() {
-            return Err("unexpected V3 runner output after final Drive".into());
+            return Err("unexpected V4 runner output after final Drive".into());
         }
         Ok(())
     }
@@ -460,7 +471,7 @@ fn bindings(
             .ok_or("expected PORT:WIDTH, PORT:real or G,I:norton_net")?;
         let binding = match kind {
             "real" => {
-                words = words.checked_sub(1).ok_or("extra V3 real binding")?;
+                words = words.checked_sub(1).ok_or("extra V4 real binding")?;
                 Binding::Real
             }
             k if k.starts_with("ee=") => {
@@ -477,17 +488,17 @@ fn bindings(
                 let (g, i) = name.split_once(',').ok_or("expected G,I:norton_net")?;
                 super::map::identifier(g)?;
                 super::map::identifier(i)?;
-                words = words.checked_sub(2).ok_or("extra V3 Norton binding")?;
+                words = words.checked_sub(2).ok_or("extra V4 Norton binding")?;
                 Binding::Norton
             }
             _ => {
                 let width: u32 = kind.parse()?;
                 if width == 0 {
-                    return Err("zero V3 logic width".into());
+                    return Err("zero V4 logic width".into());
                 }
                 logic = logic
                     .checked_sub(width as usize)
-                    .ok_or("V3 binding exceeds mapped logic width")?;
+                    .ok_or("V4 binding exceeds mapped logic width")?;
                 Binding::Logic(width)
             }
         };
@@ -499,7 +510,7 @@ fn bindings(
     }
     if logic != 0 || words != 0 {
         return Err(format!(
-            "incomplete V3 {option} bindings: {logic} bits and {words} real words left"
+            "incomplete V4 {option} bindings: {logic} bits and {words} real words left"
         )
         .into());
     }
@@ -507,7 +518,7 @@ fn bindings(
 }
 
 impl Controller {
-    fn prepare_v3(&self, session: &Session) -> Result<PreparedSv> {
+    fn prepare_v4(&self, session: &Session) -> Result<PreparedSv> {
         let map = &session.map;
         if map.io.iter().any(|model| model.raw) {
             return Err("external controller requires split IO bindings".into());
@@ -569,7 +580,7 @@ impl Controller {
             map.d2a_real.iter().flat_map(|p| p.source.ports()).count(),
         )?;
         let mut adc_indices = None;
-        if let Some(adc) = &map.adc {
+        if let Some(adc) = &map.capture {
             let interface = self.interface()?;
             let words = super::ports::tokens(&interface);
             let mut indices = [0; 2];
@@ -619,12 +630,21 @@ impl Controller {
                 .map(|p| p[1].to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
         };
-        let offer = super::layout::offer(
+        let offer = super::layout::offer_with_islands(
             session.quantum.fs(),
             !map.io.is_empty(),
             &names("--a2d"),
             &names("--d2a"),
+            map.multi_island,
         );
+        let paths = map.observe_paths();
+        for path in &paths {
+            args.extend(["--observe".into(), path.into()]);
+        }
+        let offer = super::layout::extensions(offer, &paths, false);
+        if map.multi_island {
+            args.push("--multi-island".into());
+        }
         if !map.io.is_empty() {
             args.push("--split".into());
             // The two extra snapshots contain logic only, in binding order.
@@ -650,7 +670,7 @@ impl Controller {
             args,
             session.stop_fs(),
         )?;
-        Ok(peer.with_protocol(RunnerV3 {
+        Ok(peer.with_protocol(RunnerV4 {
             inputs,
             outputs,
             offer,

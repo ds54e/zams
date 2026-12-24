@@ -42,7 +42,7 @@ fn bench() -> Bench {
     b.put("dut.sv", SV);
     b.put(
         "map.json",
-        r#"{"d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"die"}]}"#,
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"die"}]}}}"#,
     );
     b
 }
@@ -87,7 +87,7 @@ run tran stop=10p",
     b.put("config.json", r#"{"ie_cards":{"*":{"rhi":200}}}"#);
     b.put(
         "map.json",
-        r#"{"instance":"top","d2a":[{"port":"drive","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"instance":"top","ports":{"d2a":[{"port":"drive","node":"pad"}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -140,7 +140,7 @@ run tran stop=10p",
     );
     b.put(
         "map.json",
-        r#"{"instance":"top","d2a":[{"port":"drive","node":"pad"}]}"#,
+        r#"{"schema_version":3,"structure":{"instance":"top","ports":{"d2a":[{"port":"drive","node":"pad"}]}}}"#,
     );
     b.put(
         "dut.sv",
@@ -408,7 +408,7 @@ fn cosim_startup_and_protocol_failures_are_trial_local() {
     ] {
         b.put(
             "map.json",
-            &format!(r#"{{"d2a_real":[{{"port":"v","node":"gate","r_ohm":1{dc}}}]}}"#),
+            &format!(r#"{{"schema_version":3,"structure":{{"ports":{{"d2a_real":[{{"port":"v","node":"gate","r_ohm":1{dc}}}]}}}}}}"#),
         );
         let output = mc(&b, "4", "4", &["--probe", "r(v)"]);
         let errors = String::from_utf8_lossy(&output.stderr);
@@ -552,8 +552,8 @@ Supply (vdd 0) vsource dc=1
     b.put("load.sp", "load island\nVdd vdd 0 1\nR1 pad out 1k\nC1 out 0 10f\n.tran 1p 80p\n.meas tran miss when v(out)=2 rise=1");
     b.put(
         "map.json",
-        r#"{"islands":{"src":"source.scs","load":"load.sp"},"sample_ps":3,
-        "d2a":[{"port":"drive","node":"load.pad"}],"a2d":[{"port":"sense","node":"src.die"}]}"#,
+        r#"{"schema_version":3,"structure":{"islands":{"src":"source.scs","load":"load.sp"},"sample_ps":3,"ports":{
+        "d2a":[{"port":"drive","node":"load.pad"}],"a2d":[{"port":"sense","node":"src.die"}]}}}"#,
     );
     let flags = &[
         "--sv",
@@ -767,7 +767,7 @@ fn qualified_source_checks_hierarchical_and_island_owners() {
             ".subckt cell p\nVbias p 0 0.25\n.ends\nX1 voltage cell\n.end",
         ),
     );
-    b.put("map.json", r#"{"islands":{"x1":"die.sp"},"d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"die"}]}"#);
+    b.put("map.json", r#"{"schema_version":3,"structure":{"islands":{"x1":"die.sp"},"ports":{"d2a":[{"port":"drive","node":"pad"}],"a2d":[{"port":"sense","node":"die"}]}}}"#);
     let flags = [
         "--source",
         "x1.vbias",

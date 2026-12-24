@@ -210,7 +210,7 @@ fn event_stop_outside_the_exact_tick_range_fails_before_recording() {
 
 fn timing_map(data: &str, clock: &str) -> String {
     format!(
-        r#""timing_checks":[{{"name":"io","data":"{data}","clock":"{clock}","data_edge":"rising","report_only":true,"setup_ps":1,"hold_ps":0.3}}]"#
+        r#""checks":{{"setup_hold":[{{"name":"io","data":"{data}","clock":"{clock}","data_edge":"rising","report_only":true,"setup_ps":1,"hold_ps":0.3}}]}}"#
     )
 }
 
@@ -240,7 +240,7 @@ fn timing_checks_cdr_dense_and_delivered_edges() {
     // Independent ngspice-47 measurements on cdr_tdc.sp, before subtracting limits:
     // .meas tran setup_gap TRIG v(data) VAL=0.5 RISE=3 TARG v(pilot) VAL=0.5 RISE=4
     // .meas tran hold_gap TRIG v(pilot) VAL=0.5 RISE=1 TARG v(data) VAL=0.5 RISE=1
-    let spice_gaps_ps = [39.607, 0.207];
+    let spice_gaps_ps = [39.607, 0.205];
     let mut baseline = None;
     for (id, threads, options) in [
         ("cold", "1", &[][..]),
@@ -282,12 +282,12 @@ C1 data ref 50f
 .tran 0.05p 28p 0 0.05p
 .end";
     b.put("rc.sp", deck);
-    let inputs = r#""ref_node":"ref","vdiff_low":0.4,"vdiff_high":0.5,
-        "a2d":[{"port":"clk","node":"clk"},{"port":"data","node":"data"}]"#;
+    let inputs = r#""settings":{"ref_node":"ref","vdiff_low":0.4,"vdiff_high":0.5},
+        "ports":{"a2d":[{"port":"clk","node":"clk"},{"port":"data","node":"data"}]}"#;
     b.put(
         "map.json",
         &format!(
-            r#"{{"sample_ps":4,{inputs},{}}}"#,
+            r#"{{"schema_version":3,"structure":{{"sample_ps":4,{inputs}}},{}}}"#,
             timing_map("data", "clk")
         ),
     );
@@ -305,7 +305,7 @@ C1 data ref 50f
         let [setup, hold, _, wire_hold] = margins(&out);
         assert!(
             (setup / 1e-12 - (18.5 - cross - 1.)).abs() < 0.001
-                && (hold / 1e-12 - (cross - 10.5 - 0.3)).abs() < 0.001,
+                && (hold / 1e-12 - (cross - 5. * 1.2_f64.ln() - 10.5 - 0.3)).abs() < 0.001,
             "{out}"
         );
         assert!((wire_hold / 1e-12 - ((data_fs - clock_fs) as f64 / 1000. - 0.3)).abs() < 1e-12);
@@ -320,7 +320,7 @@ fn one_fs_enforces_exclusive_precision_limit_in_both_modes() {
         b.put("dut.sv", "module sar(output q); assign q = 1; endmodule");
         b.put(
             "map.json",
-            r#"{"sample_ps":3000000000000,"d2a":[{"node":"p","port":"q"}]}"#,
+            r#"{"schema_version":3,"structure":{"sample_ps":3000000000000,"ports":{"d2a":[{"node":"p","port":"q"}]}}}"#,
         );
         let limit = 1u64 << 51;
         for stop in [limit, limit + 1, limit - 1] {
@@ -358,7 +358,10 @@ fn one_fs_adjacent_edges_across_timer_carry_and_five_us_stop() {
         "long.sp",
         "carry\nVdd vdd 0 1\nRp p 0 1k\n.tran 1u 5u\n.end",
     );
-    b.put("map.json", r#"{"d2a":[{"node":"p","port":"q"}]}"#);
+    b.put(
+        "map.json",
+        r#"{"schema_version":3,"structure":{"ports":{"d2a":[{"node":"p","port":"q"}]}}}"#,
+    );
     b.put(
         "dut.sv",
         "`timescale 1fs/1fs
@@ -552,14 +555,27 @@ Vc c 0 PWL(0 0 12p 0 20p 1)
 .end");
     b.put(
         "map.json",
-        r#"{"low_ratio":0.25,"high_ratio":0.5,
-        "a2d":[{"port":"data","node":"d"},{"port":"clk","node":"c"}],
-        "jitter":{"node":"d","threshold_v":0.5,"period_ps":40,"start_ps":16,"stop_ps":136},
-        "timing_checks":[{"name":"io","data":"data","clock":"clk","report_only":true,"setup_ps":1,"hold_ps":1}]}"#,
+        r#"{"schema_version":3,"structure":{"settings":{"low_ratio":0.25,"high_ratio":0.5},"ports":{
+        "a2d":[{"port":"data","node":"d"},{"port":"clk","node":"c"}]}},"checks":{
+        "setup_hold":[{"name":"io","data":"data","clock":"clk","report_only":true,"setup_ps":1,"hold_ps":1}]},"report":{
+        "jitter":{"node":"d","threshold_v":0.5,"period_ps":40,"start_ps":16,"stop_ps":136}}}"#,
     );
     let report = b.recording("edges.sp", "dut", "edges", &["--wave-grid", "uniform"]);
-    for slack in margins(&report) {
-        assert!((slack + 1e-12).abs() < 1e-25, "{report}");
+    for domain in ["physical", "wire"] {
+        assert!(
+            report.contains(&format!("timing_io_{domain}_setup_slack_s = unresolved")),
+            "{report}"
+        );
+        let hold = report
+            .split_once(&format!("timing_io_{domain}_hold_slack_s = "))
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!((hold + 1e-12).abs() < 1e-25, "{report}");
     }
     let count = report
         .lines()

@@ -1,4 +1,4 @@
-//! RUNNER_V3 values over the existing OPEN/DRIVE transport. The VPI shim
+//! RUNNER_V4 values over the existing OPEN/DRIVE transport. The VPI shim
 //! spells its 32-bit vector words MSB first and sends binary64 as hex.
 use super::{map::Source, rnm, width, Map, Mode, Session};
 use crate::Result;
@@ -72,7 +72,7 @@ impl Session {
         let map = &self.map;
         let copies = if map.io.is_empty() { 1 } else { 3 };
         let words = map.drive_words().count();
-        let adc = if map.adc.is_some() { 56 } else { 0 };
+        let adc = if map.capture.is_some() { 56 } else { 0 };
         let payload = copies * width(&map.d2a).max(1) + 17 * words + adc;
         if !self.vpi {
             // The pipe also carries ordinary DUT messages and can use CRLF.
@@ -270,12 +270,12 @@ mod tests {
     fn runner_v2_drive_layout_keeps_udn_pairs_after_real_ports() -> Result<()> {
         use DriveWord::*;
         let map = Map::parse(
-            r#"{
+            r#"{"schema_version":3,"structure":{"ports":{
                 "d2a_real":[{"node":"a","port":"v","r_port":"r"},
                             {"node":"b","g_port":"g","j_port":"j"},
                             {"node":"c","port":"volts","r_ohm":1}],
                 "io_udn":[{"port":"pads","nodes":["p","q"]}]
-            }"#,
+            }}}"#,
         )?;
         assert_eq!(
             map.drive_words().collect::<Vec<_>>(),
@@ -330,7 +330,7 @@ mod tests {
     fn pipe_replay_rejects_malformed_words_before_writing() -> Result<()> {
         use crate::cosim::{Clock, Flags, Map};
         let map = Map::parse(
-            r#"{"a2d":[{"port":"p","nodes":["a","b"]}],"a2d_real":[{"port":"r","node":"c"}]}"#,
+            r#"{"schema_version":3,"structure":{"ports":{"a2d":[{"port":"p","nodes":["a","b"]}],"a2d_real":[{"port":"r","node":"c"}]}}}"#,
         )?;
         let flags = Flags::new();
         let session = Session::new(&flags, map, 10. * crate::PS, Clock::from_flags(&flags)?)?;

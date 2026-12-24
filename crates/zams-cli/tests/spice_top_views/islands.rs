@@ -105,16 +105,16 @@ fn project() -> Project {
     }
     p.write(
         "map.json",
-        r#"{
+        r#"{"schema_version":3,"structure":{
         "islands":{"ldo":"dut.sp","io":"sstl.sp","adc":"sar.sp","pll":"pll.sp"},
-        "sample_ps":1,
+        "sample_ps":1,"ports":{
         "d2a":[{"port":"enable","node":"ldo.pad"},
                {"port":"data","node":"io.pad","vdd":"vdd","vss":"0"},
                {"port":"trial","node":"adc.pad"},
                {"port":"up","island":"pll","node":"pad"}],
         "a2d":[{"port":"good","node":"ldo.main"}],
         "d2a_real":[{"port":"msb","node":"adc.rnm","r_ohm":10,"dc_v":0}]
-    }"#,
+    }}}"#,
     );
     fs::create_dir_all(p.0.join("rtl lists/include")).unwrap();
     p.write(
