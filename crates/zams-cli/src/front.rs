@@ -9664,6 +9664,9 @@ impl<'a> Expansion<'a> {
         {
             return Err("instance multiplier m must be finite and positive".into());
         }
+        if !self.collecting_temperature {
+            self.seed.audit_scope(&scope, &defaults, &b.name);
+        }
         let scope_key = self.seed.named(&scope.path);
         if let Some(trial) = self.statistics {
             self.bind_statistics(

@@ -993,6 +993,11 @@ Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--j
 
 The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
 
+       zams check scope DECK [--variation process|mismatch|both] [--seed N] [--json]
+  Audit active element values and sibling draw sharing without solving the circuit.
+  Check both families by default (seed 0). Global SPICE parameters count as process,
+  local draws as mismatch. Exit 1 for silent draws or broken instance scoping.
+
        zams check --erc DECK [--rules LIST] [--threads N] [--json] [--osdi PATH]
   --rules LIST  Comma-separated floating_gate,level_shifter,bulk_diode,dyn_highz,
                 dyn_dcpath,dyn_floatdcpath,dyn_nodecap,slew (default all).

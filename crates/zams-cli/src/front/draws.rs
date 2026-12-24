@@ -72,6 +72,25 @@ impl<'a> DrawKey<'a> {
         Some(self.1?.record(self.0, DrawKind::Statistic))
     }
 
+    pub(super) fn audit_scope(self, scope: &super::Scope, defaults: &super::Defs, cell: &str) {
+        let Some(audit) = self.1.and_then(|ledger| ledger.audit.as_ref()) else {
+            return;
+        };
+        let mut audit = audit.borrow_mut();
+        audit
+            .instances
+            .entry(scope.path.clone())
+            .or_insert_with(|| (cell.into(), scope.multiplier));
+        for name in scope.overrides.keys() {
+            if defaults
+                .get(name)
+                .is_some_and(|rhs| super::statistical_expression(rhs))
+            {
+                audit.shadowed.insert((scope.path.clone(), name.clone()));
+            }
+        }
+    }
+
     pub(crate) fn injected(self) -> bool {
         self.1.is_some_and(|l| l.latent.is_some())
     }
@@ -113,10 +132,19 @@ struct DrawName {
     parent: u64,
 }
 
+/// Extra evidence collected only during the scope check's discovery pass.
+#[derive(Default)]
+pub(crate) struct ScopeAudit {
+    pub instances: BTreeMap<String, (String, f64)>,
+    pub shadowed: std::collections::BTreeSet<(String, String)>,
+    pub statistics: BTreeMap<u64, String>,
+}
+
 /// Owned by one elaboration. All references to a sampled parameter see the
 /// same standardized coordinate, including re-evaluation during elaboration.
 #[derive(Default)]
 pub(crate) struct DrawLedger {
+    audit: Option<RefCell<ScopeAudit>>,
     latent: Option<BTreeMap<u64, f64>>,
     shift: BTreeMap<u64, f64>,
     names: RefCell<BTreeMap<u64, DrawName>>,
@@ -124,6 +152,17 @@ pub(crate) struct DrawLedger {
 }
 
 impl DrawLedger {
+    pub(crate) fn auditing() -> Self {
+        Self {
+            audit: Some(RefCell::default()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn evidence(self) -> (DrawSites, ScopeAudit) {
+        (self.sites.into_inner(), self.audit.unwrap().into_inner())
+    }
+
     pub(crate) fn latent(x: BTreeMap<u64, f64>) -> Self {
         Self {
             latent: Some(x),
@@ -161,6 +200,14 @@ impl DrawLedger {
             let root = &names[&site.root].field;
             // SPICE expressions start with the instance or declaring scope.
             // Spectre keys are (mismatch, path, parameter) or (process, parameter).
+            if let Some(audit) = &self.audit {
+                if matches!(kind, DrawKind::Statistic) {
+                    audit
+                        .borrow_mut()
+                        .statistics
+                        .insert(key, site.field.clone());
+                }
+            }
             let owner = match kind {
                 DrawKind::Expression => Some(root),
                 DrawKind::Statistic if root == "mismatch" => Some(&names[&site.parent].field),
@@ -209,7 +256,7 @@ pub(crate) struct DrawSites {
     // Sparse by draw key. Global and process draws have no owning device.
     pub(crate) device_owner: BTreeMap<u64, String>,
     unsupported: bool,
-    edges: BTreeMap<(u64, u64), f64>,
+    pub(crate) edges: BTreeMap<(u64, u64), f64>,
 }
 
 impl DrawSites {

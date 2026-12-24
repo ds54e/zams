@@ -200,7 +200,7 @@ fn grouped(mut args: Vec<String>) -> Vec<String> {
         return args;
     };
     let sub = rest.first().map(String::as_str).unwrap_or("");
-    if cmd == "why" && sub == "pex" {
+    if (cmd == "why" && sub == "pex") || (cmd == "check" && check::scope_mode(rest)) {
         return args;
     }
     let target = match (cmd.as_str(), sub) {

@@ -1,0 +1,328 @@
+use super::*;
+use crate::{front::DrawLedger, outcome, Exit};
+
+pub(super) fn run(args: impl Iterator<Item = String>) -> Result<()> {
+    let Some(flags) = crate::parse_flags_with_inputs(
+        args,
+        &["--seed", "--variation", "--json"],
+        |_, _| false,
+        |_| Ok("deck"),
+    )
+    .map_err(crate::usage_error)?
+    else {
+        writeln!(io::stdout(), "{HELP}")?;
+        return Ok(());
+    };
+    let path = flags
+        .get("deck")
+        .ok_or_else(|| Exit::Usage.error("check scope requires DECK"))?;
+    let seed = flags
+        .get("--seed")
+        .map_or(Ok(0), |s| s.parse::<u64>())
+        .map_err(|_| Exit::Usage.error("--seed requires an unsigned integer"))?;
+    let mode = flags.get("--variation").map_or("both", String::as_str);
+    if !matches!(mode, "both" | "process" | "mismatch") {
+        return Err(Exit::Usage.error("--variation requires process, mismatch or both"));
+    }
+    audit(Path::new(path), seed, mode).map_err(outcome::input_source)
+}
+
+fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
+    input(path)?;
+    let mut flags = BTreeMap::from([("--param-seed".into(), seed.to_string())]);
+    let (cards, rc) = deck::load_inputs(path, &flags, false, None)?;
+    if mode != "both" && cards.statistics.is_some() {
+        flags.insert("--variation".into(), mode.into());
+    }
+    let plan = deck::DeckPlan::new(&cards, &flags, rc)?;
+    let mut checks = Vec::new();
+    let mut active_sites = 0;
+    for point in 0..plan.template.point_count() {
+        let ledger = DrawLedger::auditing();
+        let base = plan.frozen_trial(point, &ledger)?;
+        let (sites, scopes) = ledger.evidence();
+        let mut rows = BTreeMap::<(&str, String), Finding>::new();
+        let selected = |kind: &str| mode == "both" || mode == kind;
+        let family = |key: &u64| {
+            if scopes.statistics.contains_key(key) {
+                if sites.labels[key].starts_with("process.") {
+                    "process"
+                } else {
+                    "mismatch"
+                }
+            } else if sites.device_owner.contains_key(key) {
+                "mismatch"
+            } else {
+                "process"
+            }
+        };
+        if sites.labels.is_empty() && scopes.shadowed.is_empty() && devices(&base).is_empty() {
+            return Err("deck contains no active elements".into());
+        }
+        // Keep the other coordinates off their means. Two zero-centered
+        // factors in a product would otherwise both look unused.
+        let coordinates: BTreeMap<_, _> = sites
+            .labels
+            .keys()
+            .filter(|key| selected(family(key)))
+            .map(|&key| {
+                (
+                    key,
+                    -0.25 - 0.25 * crate::front::DrawKey::new(key, 1).uniform(),
+                )
+            })
+            .collect();
+        let base = if coordinates.is_empty() {
+            base
+        } else {
+            plan.latent_trial(point, &DrawLedger::latent(coordinates.clone()))?
+        };
+        let elements = devices(&base);
+        for (path, name) in &scopes.shadowed {
+            let kind = if path.is_empty() {
+                "process"
+            } else {
+                "mismatch"
+            };
+            if selected(kind) {
+                rows.entry((kind, qualified(path, name)))
+                    .or_default()
+                    .reason = Some("shadowed by parameter override".into());
+            }
+        }
+
+        // Perturb exactly one standardized coordinate. Moving every draw at
+        // once would let a live draw mask dead ones on the very same device.
+        for &key in coordinates.keys() {
+            let owner = sites.device_owner.get(&key).map_or("", String::as_str);
+            let kind = family(&key);
+            let name = scopes.statistics.get(&key).unwrap_or(&sites.labels[&key]);
+            let row = rows.entry((kind, name.clone())).or_default();
+            let mut probe = coordinates.clone();
+            probe.insert(
+                key,
+                0.5 + 0.5 * crate::front::DrawKey::new(key, 2).uniform(),
+            );
+            let side = plan.latent_trial(point, &DrawLedger::latent(probe))?;
+            let other = devices(&side);
+            let changed = elements
+                .iter()
+                .filter_map(|(&name, value)| (other.get(name) != Some(value)).then_some(name))
+                .chain(other.keys().copied().filter(|n| !elements.contains_key(n)))
+                .collect::<BTreeSet<_>>();
+            if changed.is_empty() {
+                continue;
+            }
+            active_sites += 1;
+            row.active += 1;
+            row.elements.extend(changed.iter().map(|s| s.to_string()));
+            if kind == "mismatch" {
+                if let Some((_, m)) = scopes.instances.get(owner).filter(|(_, m)| *m > 1.) {
+                    row.reason = Some(format!(
+                        "{owner} m={m} collapses parallel copies into one mismatch draw"
+                    ));
+                }
+                if sites.edges.iter().any(|(&(a, b), &cc)| {
+                    a == key
+                        && cc == 1.
+                        && sites.device_owner.get(&a) != sites.device_owner.get(&b)
+                        && scopes.statistics.get(&a) == scopes.statistics.get(&b)
+                }) {
+                    row.reason = Some(format!(
+                        "{owner} shares a perfectly correlated mismatch draw"
+                    ));
+                }
+            }
+            if let Some(reason) = sibling_error(kind, &scopes.instances, &elements, &changed) {
+                row.reason = Some(reason);
+            }
+        }
+        for ((kind, name), row) in rows {
+            let mut check = row.check(kind, name);
+            if plan.template.point_count() > 1 {
+                check.point = Some(point);
+            }
+            checks.push(check);
+        }
+    }
+    emit(checks, mode, seed, active_sites)
+}
+
+fn qualified(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        name.into()
+    } else {
+        format!("{path}.{name}")
+    }
+}
+
+#[derive(Default)]
+struct Finding {
+    active: usize,
+    elements: BTreeSet<String>,
+    reason: Option<String>,
+}
+impl Finding {
+    fn check(self, kind: &'static str, name: String) -> outcome::Check {
+        let reason = self.reason.or_else(|| {
+            (self.active == 0).then(|| "unused or shadowed draw (no active element changes)".into())
+        });
+        let mut check = outcome::Check::new(
+            name,
+            kind,
+            if reason.is_some() {
+                Exit::Fail
+            } else {
+                Exit::Ok
+            },
+        );
+        check.value = Some(self.active as f64);
+        check.unit = Some("active_sites");
+        check.object = (!self.elements.is_empty())
+            .then(|| self.elements.into_iter().collect::<Vec<_>>().join(", "));
+        check.reason = reason;
+        check
+    }
+}
+
+fn emit(checks: Vec<outcome::Check>, mode: &str, seed: u64, active_sites: usize) -> Result<()> {
+    let process = checks.iter().filter(|c| c.kind == "process").count();
+    let mismatch = checks.len() - process;
+    let failed = checks.iter().filter(|c| c.exit == Exit::Fail).count();
+    let declared = checks.len();
+    let active = checks.iter().filter(|c| c.value != Some(0.)).count();
+    outcome::field(
+        "stat_scope",
+        format!(
+            r#"{{"variation":"{mode}","seed":{seed},"declared":{declared},"process":{process},"mismatch":{mismatch},"active":{active},"active_sites":{active_sites},"failed":{failed}}}"#
+        ),
+    );
+    if !outcome::json() {
+        writeln!(
+            io::stdout(),
+            "Statistical scope ({mode}, seed {seed})   {declared} checked, {failed} failed"
+        )?;
+        writeln!(
+            io::stdout(),
+            "STATUS  FAMILY    SITES  PARAMETER                ELEMENTS / DIAGNOSIS"
+        )?;
+    }
+    for c in checks {
+        if !outcome::json() {
+            writeln!(
+                io::stdout(),
+                "{:<6}  {:<8}  {:>5}  {:<23}  {}",
+                c.exit.status(true),
+                c.kind,
+                c.value.unwrap_or_default(),
+                c.name,
+                c.reason
+                    .as_ref()
+                    .or(c.object.as_ref())
+                    .map_or("", String::as_str)
+            )?;
+        }
+        outcome::check(c);
+    }
+    Ok(())
+}
+
+// Compare only devices and their referenced models. The top-level parameter
+// map, measurements and unused model cards are not evidence of variation.
+#[derive(PartialEq)]
+enum Device<'a> {
+    Primitive(
+        &'a [String],
+        f64,
+        Option<zams_solve::Complex64>,
+        Option<&'a zams_solve::ModelCard>,
+    ),
+    Extra(&'a crate::devices::Extra),
+}
+
+fn devices(deck: &LoadedDeck) -> BTreeMap<&str, Device<'_>> {
+    use crate::devices::Extra;
+    let mut result = BTreeMap::new();
+    for e in deck.elements() {
+        let model = e.args.first().and_then(|name| deck.models.get(name));
+        result.insert(
+            deck.probe_name(&e.name),
+            Device::Primitive(&e.args, e.multiplier, e.ac, model),
+        );
+    }
+    for (extra, _) in &deck.extra {
+        let name = match extra {
+            Extra::Mos1(_, _, name, _) | Extra::Resistor(name, ..) | Extra::Mutual(name, ..) => {
+                name
+            }
+            _ => match extra.branch_name() {
+                Some(n) => n,
+                None => continue,
+            },
+        };
+        result.insert(deck.probe_name(name), Device::Extra(extra));
+    }
+    result
+}
+
+// A process coordinate should move corresponding elements together. An
+// instance mismatch coordinate must not move its sibling's copy as well.
+fn sibling_error(
+    kind: &str,
+    instances: &BTreeMap<String, (String, f64)>,
+    elements: &BTreeMap<&str, Device<'_>>,
+    changed: &BTreeSet<&str>,
+) -> Option<String> {
+    let parent = |s: &str| s.rfind('.').unwrap_or(0);
+    for &name in changed {
+        for (split, _) in name.match_indices('.') {
+            let (path, tail) = name.split_at(split);
+            let Some((cell, _)) = instances.get(path) else {
+                continue;
+            };
+            for (peer, (other, _)) in instances {
+                if peer.is_empty()
+                    || peer == path
+                    || other != cell
+                    || peer[..parent(peer)] != path[..parent(path)]
+                {
+                    continue;
+                }
+                let target = format!("{peer}{tail}");
+                if !elements.contains_key(target.as_str()) {
+                    continue;
+                }
+                let shared = changed.contains(target.as_str());
+                if kind == "process" && !shared {
+                    return Some(format!(
+                        "process draw reaches {name} but is shadowed at {target}"
+                    ));
+                }
+                if kind == "mismatch" && shared {
+                    return Some(format!("mismatch draw shared by {name} and {target}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn nested_siblings_use_the_same_parent_and_cell() {
+    let instances = BTreeMap::from([
+        ("p.a".into(), ("pair".into(), 1.)),
+        ("p.b".into(), ("pair".into(), 1.)),
+        ("p.c".into(), ("other".into(), 1.)),
+        ("q.b".into(), ("pair".into(), 1.)),
+    ]);
+    let elements = ["p.a.r", "p.b.r", "p.c.r", "q.b.r"]
+        .map(|name| (name, Device::Primitive(&[], 1., None, None)))
+        .into_iter()
+        .collect();
+    let both = BTreeSet::from(["p.a.r", "p.b.r"]);
+    let one = BTreeSet::from(["p.a.r"]);
+    assert!(sibling_error("process", &instances, &elements, &both).is_none());
+    assert!(sibling_error("process", &instances, &elements, &one).is_some());
+    assert!(sibling_error("mismatch", &instances, &elements, &both).is_some());
+    assert!(sibling_error("mismatch", &instances, &elements, &one).is_none());
+}

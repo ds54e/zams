@@ -24,6 +24,16 @@ mod si;
 mod si_channel;
 mod si_run;
 mod sta_paths;
+mod stat_scope;
+
+pub(super) fn scope_mode(args: &[String]) -> bool {
+    args.first().is_some_and(|s| s == "scope")
+        && (!Path::new("scope").is_file()
+            || args.get(1).is_some_and(|s| !s.starts_with('-'))
+            || args
+                .iter()
+                .any(|s| matches!(s.as_str(), "--variation" | "--seed")))
+}
 
 const HELP: &str = r#"Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]
        zams check --netlist FILE [--analysis tran|dc|ac|noise] [--probe EXPR] [--golden-csv FILE]
@@ -31,6 +41,11 @@ const HELP: &str = r#"Usage: zams check --manifest FILE [--threads N] [--determi
                   [--determinism-threads 1,4] [--preset cx|ax|mx] [--json] [--osdi PATH]
 
 The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
+
+       zams check scope DECK [--variation process|mismatch|both] [--seed N] [--json]
+  Audit active element values and sibling draw sharing without solving the circuit.
+  Check both families by default (seed 0). Global SPICE parameters count as process,
+  local draws as mismatch. Exit 1 for silent draws or broken instance scoping.
 
        zams check --erc DECK [--rules LIST] [--threads N] [--json] [--osdi PATH]
   --rules LIST  Comma-separated floating_gate,level_shifter,bulk_diode,dyn_highz,
@@ -2172,6 +2187,9 @@ fn execute(plan: Plan) -> Result<Status> {
 // Keep check-specific exit codes here,
 // after execute has flushed the report and dropped all scratch/cache state.
 pub(super) fn run(args: Vec<String>) -> Result<()> {
+    if args.first().is_some_and(|s| s == "scope") {
+        return stat_scope::run(args.into_iter().skip(1));
+    }
     let json = args.iter().any(|a| a == "--json");
     if args.first().is_some_and(|a| a == "si") {
         return si_run::run(args[1..].to_vec());

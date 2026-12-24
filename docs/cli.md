@@ -131,6 +131,16 @@ electrical node to ground and changes the circuit. Look for `CMIN_ADDED` and
 `provenance.cmin` in JSON. The doctor never adds capacitance automatically.
 Capacitors carry no DC current, so `op` and `dc` reject this option.
 
+Before a Monte Carlo run, use `zams check scope circuit.sp --json` to see which
+elements each draw changes. Select `--variation process`, `mismatch` or `both`
+(the default), and use `--seed N` to repeat a probe. Global SPICE parameters
+count as process draws and local draws as mismatch. The audit perturbs one
+draw at a time at each sweep point without solving the circuit. A passing
+probe confirms an element change, but cannot guarantee a nonzero spread in
+a particular measurement. Check `summary.stat_scope` for counts and `checks`
+for affected elements or failure reasons. Exit 1 flags silent draws, broken
+sibling sharing or parallel copies sharing one mismatch draw through `m=`.
+
 Run `zams check --erc circuit.sp --json` for all eight rules. For a DC deck
 select `--rules floating_gate,level_shifter,bulk_diode`. The static checks
 use DC connectivity, propagation of high levels through PMOS pull-ups and

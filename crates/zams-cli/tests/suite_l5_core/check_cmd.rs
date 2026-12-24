@@ -696,3 +696,124 @@ fn incremental_sweep_matches_sim_and_respects_prefix_overrides() {
     assert!(changed.contains(r#""cache_hit":false"#));
     assert_eq!(checkpoints(&dir).len(), 4);
 }
+
+const SCOPE_PAIR: &str = "simulator lang=spectre
+statistics { process { vary dv dist=gauss std=1 } mismatch { vary dv dist=gauss std=1 } }
+parameters dv=0
+subckt cell (p)
+drive (p 0) vsource dc=dv
+ends
+A (a) cell
+B (b) cell
+";
+
+#[test]
+fn stat_scope_reports_shared_process_and_independent_mismatch() {
+    let dir = Fixture::new();
+    dir.write("pair.scs", SCOPE_PAIR);
+    let args = ["scope", "pair.scs", "--seed", "42", "--json"];
+    let result = dir.check(&args, 0);
+    assert_eq!(dir.check(&args, 0), result);
+    let doc = json::parse(&result);
+    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["status"].string(), "PASS");
+    let summary = &doc["summary"]["stat_scope"];
+    assert_eq!(summary["process"].number(), 1.);
+    assert_eq!(summary["mismatch"].number(), 1.);
+    assert_eq!(summary["active_sites"].number(), 3.);
+    assert_eq!(doc["checks"].array().len(), 2);
+    for mode in ["process", "mismatch"] {
+        let text = dir.check(&["scope", "pair.scs", "--variation", mode, "--json"], 0);
+        assert_eq!(json::parse(&text)["checks"].array().len(), 1);
+    }
+}
+
+#[test]
+fn stat_scope_isolates_dead_and_overridden_draws() {
+    let dir = Fixture::new();
+    let pair = "pair
+.param shared=agauss(1000,10,1)
+.subckt cell p params: delta=agauss(0,1,1)
+r1 p 0 {shared+delta}
+.ends
+xa a cell
+xb b cell
+.end
+";
+    dir.write(
+        "product.sp",
+        "product\n.param a=agauss(0,1,1) b=agauss(0,1,1)\nv1 x 0 {a*b}\n.end\n",
+    );
+    dir.check(&["scope", "product.sp"], 0);
+    dir.write("pair.sp", pair);
+    assert!(dir.check(&["scope", "pair.sp"], 0).contains("shared"));
+    dir.write(
+        "unused.sp",
+        &pair.replace(".end\n", ".param unused=gauss(1,0.1,1)\n.end\n"),
+    );
+    let text = dir.check(&["scope", "unused.sp", "--json"], 1);
+    let doc = json::parse(&text);
+    assert_eq!(doc["status"].string(), "FAIL");
+    assert_eq!(doc["summary"]["stat_scope"]["failed"].number(), 1.);
+    assert!(text.contains("unused"));
+    dir.write(
+        "override.sp",
+        &pair.replace("xb b cell", "xb b cell delta=0"),
+    );
+    let text = dir.check(&["scope", "override.sp"], 1);
+    assert!(
+        text.contains("delta") && text.contains("shadowed"),
+        "{text}"
+    );
+}
+
+#[test]
+fn stat_scope_rejects_collapsed_mismatch_and_partial_process_shadowing() {
+    let dir = Fixture::new();
+    dir.write(
+        "shared.scs",
+        &SCOPE_PAIR.replace(
+            "parameters dv",
+            "statistics { correlate dev=[A B] param=[dv] cc=1 }\nparameters dv",
+        ),
+    );
+    assert!(dir
+        .check(&["scope", "shared.scs"], 1)
+        .contains("correlated"));
+    dir.write(
+        "parallel.scs",
+        &SCOPE_PAIR.replace("A (a) cell", "A (a) cell m=4"),
+    );
+    assert!(dir.check(&["scope", "parallel.scs"], 1).contains("m=4"));
+    dir.check(&["scope", "parallel.scs", "--variation", "process"], 0);
+    dir.write(
+        "partial.sp",
+        "pair
+.param bias=agauss(1,0.1,1)
+.subckt cell p
+v1 p 0 {bias}
+.ends
+xa a cell
+xb b cell bias=2
+.end
+",
+    );
+    let text = dir.check(&["scope", "partial.sp"], 1);
+    assert!(text.contains("bias") && text.contains("xb"), "{text}");
+}
+
+#[test]
+fn stat_scope_preserves_positional_scope_and_classifies_errors() {
+    let dir = Fixture::new();
+    dir.write("scope", DIVIDER);
+    assert!(dir.check(&["scope"], 0).contains("COMPLETED scope"));
+    dir.check(&["scope", "--json"], 0);
+    dir.check(&["scope", "divider.sp", "--variation", "foo"], 2);
+    dir.check(&["scope", "divider.sp", "--seed", "-1"], 2);
+    dir.check(&["scope", "absent.sp"], 3);
+    dir.check(&["scope", "."], 3);
+    dir.write("empty.sp", "");
+    dir.check(&["scope", "empty.sp"], 3);
+    dir.write("broken.sp", "invalid\nR1 x 0 {unknown}\n.end\n");
+    dir.check(&["scope", "broken.sp", "--json"], 3);
+}
