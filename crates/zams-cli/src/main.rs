@@ -225,8 +225,10 @@ fn grouped(mut args: Vec<String>) -> Vec<String> {
     } else {
         1
     };
+    let si = args[0] == "check" && check_si(&args[1..]);
     if let Some(flag) = args
         .get(index)
+        .filter(|_| !si)
         .and_then(|arg| DECK_GRAMMAR.positional(&args[0], arg))
     {
         args.insert(index, flag.into());

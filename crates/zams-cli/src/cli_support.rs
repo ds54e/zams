@@ -108,7 +108,7 @@ pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
 
 impl DeckGrammar {
     pub fn positional(&self, cmd: &str, arg: &str) -> Option<&'static str> {
-        if matches!((cmd, arg), ("why", "convergence") | ("check", "si")) {
+        if matches!((cmd, arg), ("why", "convergence")) {
             return None;
         }
         (self.commands.contains(&cmd) && !arg.starts_with('-')).then_some("--netlist")
@@ -124,6 +124,23 @@ impl DeckGrammar {
                         .any(|hint| ext.eq_ignore_ascii_case(hint))
                 })
     }
+}
+
+/// Whether `zams check <rest>` names the `si` subcommand rather than a deck
+/// file literally called `si`. A second positional (the SI report) or a help
+/// request always selects the subcommand; otherwise an existing regular file
+/// `si` keeps its historical meaning as a positional deck.
+pub(crate) fn check_si(rest: &[String]) -> bool {
+    let Some((first, tail)) = rest.split_first() else {
+        return false;
+    };
+    if first != "si" {
+        return false;
+    }
+    let help = tail.iter().any(|a| a == "--help" || a == "-h");
+    let report = tail.iter().any(|a| !a.starts_with('-'))
+        && tail.iter().all(|a| !a.starts_with('-') || a == "--json");
+    help || report || !Path::new(first).is_file()
 }
 
 pub(crate) fn deck_name(name: &str) -> bool {

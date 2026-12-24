@@ -4,7 +4,11 @@ use crate::{
     outcome::{self, Check, Exit, Located},
     Result,
 };
-use std::{collections::BTreeSet, io::Write, path::Path};
+use std::{
+    collections::BTreeSet,
+    io::{Read, Write},
+    path::Path,
+};
 use zams_cli::cosim_config::reader::Json;
 
 /// Supported metrics and the unit in which each is declared and reported.
@@ -75,8 +79,8 @@ fn measurement(j: &mut Json<'_>) -> Result<Measurement> {
     })?;
     let (metric, unit) = metric.ok_or("missing metric")?;
     let name = name.unwrap_or_else(|| metric.to_owned());
-    if name.trim().is_empty() {
-        return Err("expected a nonempty measurement name".into());
+    if name.trim().is_empty() || name.contains(char::is_control) {
+        return Err("expected a nonempty measurement name without control characters".into());
     }
     Ok(Measurement {
         name,
@@ -145,6 +149,28 @@ fn check(f: &Finding) -> Check {
     c
 }
 
+/// Largest SI measurement file accepted; real batches are a few kilobytes.
+const MAX_SI_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read a regular file of at most [`MAX_SI_BYTES`] into one string.
+fn read(path: &Path) -> Result<String> {
+    let cannot =
+        |e: &dyn std::fmt::Display| outcome::input(format!("cannot read {}: {e}", path.display()));
+    let file = super::input(path).map_err(|e| outcome::input(e.to_string()))?;
+    let len = file.metadata().map_err(|e| cannot(&e))?.len();
+    if len > MAX_SI_BYTES {
+        return Err(cannot(&format!("file exceeds {MAX_SI_BYTES} bytes")));
+    }
+    let mut text = String::new();
+    file.take(MAX_SI_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| cannot(&e))?;
+    if text.len() as u64 > MAX_SI_BYTES {
+        return Err(cannot(&format!("file exceeds {MAX_SI_BYTES} bytes")));
+    }
+    Ok(text)
+}
+
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let Some(flags) =
         crate::parse_flags_with_inputs(args, &["--json"], |_, _| false, |_| Ok("FILE.json"))?
@@ -158,8 +184,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             .ok_or("check si requires FILE.json (see --help)")?,
     );
     outcome::phase(Exit::Input);
-    let text = std::io::read_to_string(super::input(path)?)
-        .map_err(|e| outcome::input(format!("cannot read {}: {e}", path.display())))?;
+    let text = read(path)?;
     let mut json = Json::new(&text, "SI measurements");
     let batch = document(&mut json)
         .map_err(|e| outcome::input(format!("{}: {}: {e}", path.display(), json.pointer())))?;

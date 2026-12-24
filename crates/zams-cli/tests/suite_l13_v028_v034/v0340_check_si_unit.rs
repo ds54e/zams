@@ -385,3 +385,67 @@ fn cli_invalid_input_exits_three() {
         assert!(out.contains(r#""code":"INPUT""#), "{out}");
     }
 }
+
+#[test]
+fn cli_positional_deck_named_si_still_checks_the_deck() {
+    let dir = Case::new();
+    let deck = "RC\nV1 in 0 PULSE(0 1 0 1n 1n 1u 2u)\nR1 in out 1k\nC1 out 0 1n\n.tran 10n 100n\n.print tran v(out)\n.end\n";
+    std::fs::write(dir.0.join("si"), deck).unwrap();
+    let positional = zams(&dir, &["check", "si", "--json"]);
+    let text = String::from_utf8(positional.stdout.clone()).unwrap();
+    assert!(!text.contains(r#""code":"USAGE""#), "{text}");
+    assert!(
+        text.contains(r#""cases":[{"name":"si","status":"COMPLETED""#),
+        "{text}"
+    );
+    let explicit = zams(&dir, &["check", "--netlist", "si", "--json"]);
+    assert_eq!(positional.status.code(), explicit.status.code(), "{text}");
+    // A second positional still selects the SI subcommand unambiguously.
+    std::fs::write(dir.0.join("si.json"), eye("[0.5,0.75]")).unwrap();
+    for args in [
+        &["check", "si", "si.json", "--json"][..],
+        &["check", "si", "--json", "si.json"],
+    ] {
+        let text = result_v2(&zams(&dir, args), 0, "PASS");
+        assert!(text.contains(r#""kind":"si""#), "{args:?}: {text}");
+    }
+    let help = zams(&dir, &["check", "si", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8(help.stdout)
+        .unwrap()
+        .contains("zams check si FILE.json [--json]"));
+}
+
+#[test]
+fn cli_rejects_non_regular_and_oversized_si_files() {
+    let dir = Case::new();
+    std::fs::create_dir(dir.0.join("dir.json")).unwrap();
+    let text = result_v2(
+        &zams(&dir, &["check", "si", "dir.json", "--json"]),
+        3,
+        "ERROR",
+    );
+    assert!(text.contains("not a regular file: dir.json"), "{text}");
+    let big = std::fs::File::create(dir.0.join("big.json")).unwrap();
+    big.set_len(64 * 1024 * 1024 + 1).unwrap();
+    let text = result_v2(
+        &zams(&dir, &["check", "si", "big.json", "--json"]),
+        3,
+        "ERROR",
+    );
+    assert!(
+        text.contains("cannot read big.json: file exceeds"),
+        "{text}"
+    );
+}
+
+#[test]
+fn cli_rejects_control_characters_in_measurement_names() {
+    let body = r#"{"schema_version":1,"measurements":[{"name":"rx\u0007","metric":"tdr","interval":[1,2],"mask":{"upper":3}}]}"#;
+    let out = result_v2(&check_si(body, &["--json"]), 3, "ERROR");
+    assert!(out.contains("without control characters"), "{out}");
+    assert!(
+        out.contains("si.json: "),
+        "parse error names the file: {out}"
+    );
+}
