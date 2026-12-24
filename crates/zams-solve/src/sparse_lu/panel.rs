@@ -159,6 +159,14 @@ impl FlatSolvePlan {
 }
 
 impl PanelPattern {
+    #[cfg(test)]
+    pub(super) fn remove_scatter_cache(&mut self) -> usize {
+        for col in &mut self.cols {
+            col.scatter = NONE;
+        }
+        std::mem::take(&mut self.scatter).len()
+    }
+
     pub fn len(&self) -> usize {
         self.cols.len()
     }

@@ -6,7 +6,7 @@ use crate::linear::{parallel, parallel_chunks, parallel_jobs, workers_for};
 
 // Budget branch and block solves in rows, and cheaper coupling sums in
 // terms. The 512-row batches and 256-term segments retain their layout.
-const ROWS_PER_LANE: usize = 4096;
+const ROWS_PER_LANE: usize = 1024;
 const BATCH_ROWS: usize = 512;
 const SEGMENT_TERMS: usize = 256;
 // The solution permutation costs about a nanosecond per row. Waking the

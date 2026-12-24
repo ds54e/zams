@@ -237,7 +237,7 @@ impl Branches {
         }
         // Link each previously separate component to its next pivot.
         // Stop before a large component would serialize the other branches.
-        let grain = (n / 32).max(128);
+        let grain = (n / 16).max(128);
         let mut ancestor = vec![NONE; n];
         let mut parent = vec![NONE; n];
         let mut size = vec![1; n];
@@ -261,7 +261,7 @@ impl Branches {
                 break;
             }
         }
-        if cut < n / 2 {
+        if cut < n / 3 {
             return None;
         }
         // Pack small roots together. Reverse traversal assigns every child
@@ -312,12 +312,17 @@ impl Branches {
     }
 }
 
+// Shared across all blocks of a symbolic factor. Four million u16 offsets
+// hold 8 MB of data, excluding spare Vec capacity.
+const MAX_SCATTER_CACHE_ENTRIES: usize = 4_000_000;
+const OFFSETS_PER_BUDGET_SLOT: usize = 16;
+
 // Conservative simultaneous storage estimate on 64-bit hosts. Reserve space
 // for permutations, panels, solve schedules and scratch per column, plus CSC,
 // scatter maps, scales and input copies per structural slot. Each additional
-// factor slot can retain row/source indices, up to 32 bytes of product offsets,
-// successor and triangular schedules, numeric values and pivoted fallback
-// storage. Count the diagonal only once, as in static_sizes and GpLu.
+// factor slot budgets 32 bytes for the shared offset cache plus row/source
+// indices, successor and triangular schedules, numeric values and pivoted
+// fallback storage. Count the diagonal once, as in static_sizes and GpLu.
 pub(crate) const LU_BYTES: u64 = 16 << 30;
 pub(crate) fn storage_slots(bytes: u64, n: usize, nnz: usize) -> usize {
     let fixed = (n as u64)
@@ -436,6 +441,9 @@ impl Symbolic {
         let mut sources = vec![zero_slot; n];
         let mut local_slot = vec![0u16; n];
         let mut products = Vec::new();
+        let cache_limit =
+            MAX_SCATTER_CACHE_ENTRIES.min(limit.saturating_mul(OFFSETS_PER_BUDGET_SLOT));
+        let mut total_cached = 0usize;
         let mut panels = 0usize;
         let mut seen = vec![NONE; n];
         let mut sizes = (n, n);
@@ -480,7 +488,11 @@ impl Symbolic {
                 // column by construction. Index only the touched rows.
                 // Local offsets fit even when the whole factor exceeds 64K.
                 products.clear();
-                let mut cache_offsets = rows.len() <= u16::MAX as usize + 1;
+                let column_limit = rows
+                    .len()
+                    .saturating_mul(256)
+                    .min(cache_limit.saturating_sub(total_cached));
+                let mut cache_offsets = column_limit != 0 && rows.len() <= u16::MAX as usize + 1;
                 if cache_offsets && diagonal != 0 {
                     for (slot, &row) in rows.iter().enumerate() {
                         local_slot[row] = slot as u16;
@@ -489,13 +501,16 @@ impl Symbolic {
                         let (l, p) = position[u];
                         let pred = levels[l][p / WIDTH].column(p % WIDTH);
                         let lower = &pred.rows[pred.diagonal + 1..];
-                        // Bound scatter storage to 32 bytes per factor entry.
-                        if products.len() + lower.len() > 16 * rows.len() {
+                        // A column needs a complete map or a row search.
+                        if products.len().saturating_add(lower.len()) > column_limit {
                             cache_offsets = false;
                             break;
                         }
                         products.extend(lower.iter().map(|&i| local_slot[i]));
                     }
+                }
+                if cache_offsets {
+                    total_cached = total_cached.saturating_add(products.len());
                 }
                 sizes.0 += rows.len() - diagonal - 1;
                 sizes.1 += diagonal;
@@ -4603,6 +4618,58 @@ mod tests {
     }
 
     #[test]
+    fn bounded_scatter_refactor_matches_uncached_bits() -> Result<()> {
+        // Each block fits separately, but together they exceed the cache.
+        // Even the largest column fits the per-column allowance.
+        const WIDTH: usize = 192;
+        let a = dense_blocks([WIDTH, WIDTH].into_iter());
+        let matched: Vec<_> = (0..a.n).collect();
+        let build = || {
+            let mut plan = Symbolic::build(&a, &matched);
+            plan.compact = None; // Exercise panel scatter in both runs.
+            plan
+        };
+        let mut reference = build();
+        let entries: usize = reference
+            .levels
+            .iter_mut()
+            .flatten()
+            .map(|panel| Arc::get_mut(panel).unwrap().remove_scatter_cache())
+            .sum();
+        let largest_column = WIDTH * (WIDTH - 1) / 2;
+        assert!(entries <= MAX_SCATTER_CACHE_ENTRIES);
+        assert!(MAX_SCATTER_CACHE_ENTRIES - entries < largest_column);
+
+        let mut uncached = HelixLu::from_newton_plan(Arc::new(reference), 1);
+        let mut bounded = HelixLu::from_newton_plan(Arc::new(build()), 1);
+        let mut values = Vec::new();
+        for j in 0..a.n {
+            for &i in &a.row_idx[a.column(j)] {
+                values.push(if i == j {
+                    32.
+                } else {
+                    -0.003 * ((i + j) % 17 + 1) as f64
+                });
+            }
+        }
+        uncached.factor(&values)?;
+        bounded.factor(&values)?;
+        for value in &mut values {
+            *value += 0.001;
+        }
+        assert_eq!(uncached.refactor(&values)?, RefactorStatus::Reused);
+        assert_eq!(bounded.refactor(&values)?, RefactorStatus::Reused);
+        assert_eq!(factors(&bounded), factors(&uncached));
+        let mut x = vec![1.; a.n];
+        let mut y = x.clone();
+        let mut work = vec![0.; a.n];
+        bounded.solve(&mut x, &mut work);
+        uncached.solve(&mut y, &mut work);
+        assert!(x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits()));
+        Ok(())
+    }
+
+    #[test]
     fn parallel_scatter_and_threshold_refactors_match_serial_bits() -> Result<()> {
         // Keep n above the u32 compact limit so this exercises panel scatter.
         // The first predecessor skips row 3, while the next scatters into
@@ -4741,7 +4808,8 @@ mod tests {
         let mut many = HelixLu::analyze_pattern(&pattern, None, 20)?;
         let plan = &one.symbolic;
         let branches = plan.branches.as_ref().unwrap();
-        assert!(branches.levels.len() >= 20);
+        // The 10,240 branch nodes pack into groups of 640.
+        assert_eq!(branches.levels.len(), 16);
         assert!(branches.levels.iter().any(|&d| d > 1));
         assert_eq!(plan.off_count, 2);
         // Flatten the same symbolic columns for an independent serial
