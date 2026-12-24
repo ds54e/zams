@@ -754,3 +754,105 @@ fn sim_without_error_bars_adds_no_fields() {
     assert!(!doc.contains("error_bars") && doc.contains(r#""checks":[]"#));
     assert!(!err.contains("error_bars"));
 }
+
+#[test]
+fn sim_error_bars_reject_autonomous_decks() {
+    let bench = Bench::new("autonomous");
+    let deck = resolved_deck().replace(".tran", ".hb auto 1meg 5\n.tran");
+    let args = ["--error-bars", "vmid <= 1, vend <= 1"];
+    let (code, doc, err) = bench.sim(&deck, &[&args[..], &["--json"]].concat());
+    assert_eq!(code, 3, "{doc} {err}");
+    let bars = r#""status":null,"reason":"ERROR_BARS_UNSUPPORTED_AUTONOMOUS","exit_code":3"#;
+    assert_eq!(doc.matches(bars).count(), 2, "{doc}");
+    // No rung is solved for a deck that cannot be graded.
+    assert_eq!(doc.matches(r#""rungs":[]"#).count(), 2, "{doc}");
+    let (code, _, err) = bench.sim(&deck, &args);
+    assert_eq!(code, 3, "{err}");
+    // A forced HB card does not make the deck autonomous.
+    let (code, doc, _) = bench.sim(
+        &deck.replace("auto ", ""),
+        &[&args[..], &["--json"]].concat(),
+    );
+    assert_eq!(code, 0, "{doc}");
+}
+
+#[test]
+fn sim_error_bars_measure_on_the_selected_wave_grid() {
+    // A resistive deck projects print samples but not accepted ones, so the
+    // two grids measure different values between solver steps.
+    let deck = "Resistive divider
+V1 in 0 SIN(0 1 1meg)
+R1 in out 1k
+R2 out 0 1k
+.tran 10n 2u
+.meas tran at FIND v(out) AT=0.3331u
+.meas tran top MAX v(out)
+.end
+";
+    let bench = Bench::new("grid");
+    let run = |grid: &str| {
+        let (code, doc, err) = bench.sim(
+            deck,
+            &[
+                "--wave-out",
+                "wave",
+                "--wave-grid",
+                grid,
+                "--error-bars",
+                "at <= 1, top <= 1",
+                "--json",
+            ],
+        );
+        assert_eq!(code, 0, "{doc} {err}");
+        ["at", "top"].map(|name| {
+            let main = number(&doc[doc.find("\"measurements\":{").unwrap()..], name);
+            let bars = error_bars(&doc);
+            let entry = &bars[bars.find(&format!(r#"{{"name":"{name}""#)).unwrap()..];
+            let rung = &entry[entry.find("\"rungs\":[").unwrap()..];
+            assert_eq!(number(rung, "value"), main, "{grid} {name}");
+            main
+        })
+    };
+    let (print, accepted) = (run("print"), run("accepted"));
+    assert_ne!(print[0], accepted[0]);
+    assert_ne!(print[1], accepted[1]);
+}
+
+#[test]
+fn sim_error_bars_report_nonfinite_measurements_as_divergence() {
+    let bench = Bench::new("nonfinite");
+    let deck = resolved_deck().replace(
+        ".end\n",
+        ".meas tran pole PARAM='1/(vmid-vmid)'\n.meas tran after PARAM='pole+1'\n.end\n",
+    );
+    for name in ["pole", "after"] {
+        let spec = format!("{name} <= 1");
+        let (code, doc, err) = bench.sim(&deck, &["--error-bars", &spec, "--json"]);
+        assert_eq!(code, 4, "{doc} {err}");
+        let bars = error_bars(&doc);
+        assert!(
+            bars.contains(r#""status":null,"reason":"LADDER_DIVERGED","exit_code":4"#),
+            "{bars}"
+        );
+        assert_eq!(bars.matches(r#""value":null}"#).count(), DEFAULT_DEPTH);
+        let (code, _, err) = bench.sim(&deck, &["--error-bars", &spec]);
+        assert_eq!(code, 4, "{err}");
+        assert!(err.contains("LADDER_DIVERGED") && !err.contains("NaN"));
+    }
+}
+
+#[test]
+fn error_bar_specs_reject_duplicate_names() {
+    let parse = |text: &str| Spec::parse_list(text, |s| s.parse().ok());
+    for text in ["a <= 1, a >= 0", "a <= 1, b <= 1, A <= 1"] {
+        let err = parse(text).unwrap_err();
+        assert!(err.contains("more than once"), "{err}");
+    }
+    let bench = Bench::new("duplicate");
+    let args = ["--error-bars", "vmid <= 0.7, VMID >= 0.6"];
+    for extra in [&[][..], &["--json"]] {
+        let (code, out, err) = bench.sim(&resolved_deck(), &[&args[..], extra].concat());
+        assert_eq!(code, 2, "{out} {err}");
+        assert!(err.contains("more than once"), "{err}");
+    }
+}

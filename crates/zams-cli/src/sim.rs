@@ -98,10 +98,12 @@ With .option savecurrents, named branch currents supplement default or requested
                        Use NAME >= X or LO <= NAME <= HI for the other limits. Solve each
                        sweep point again on a ladder that halves reltol and the maximum step.
                        Exit 0 if every bar meets its limit, 1 if a bar misses it entirely,
-                       or 5 if a bar reaches the limit or a finer solve fails. JSON runs list
-                       error_bars with the rungs and a Richardson or bracket estimate.
+                       or 5 if a bar reaches the limit or a finer solve fails. Exit 4 if a
+                       measurement is not finite. JSON runs list error_bars with the rungs
+                       and a Richardson or bracket estimate. Name each measurement once.
                        Bars estimate the converged value, so the main run can lie outside them.
                        They exclude model error. Do not use them for free-running oscillators.
+                       A deck with an autonomous HB card is rejected with exit 3.
                        TRAL is off for these runs, including the reported waveform.
                        Requires --preset cx without --rc-fmax, noise, restart or --incremental.
   --error-bars-depth N Solves per ladder, 2 through 7 (default 4)
@@ -824,15 +826,21 @@ impl ErrorBars {
     }
 
     /// Solve the ladder for one sweep point, record its checks and return the
-    /// JSON entries. Rung 0 repeats the configuration of the main run.
+    /// JSON entries. Rung 0 repeats the configuration of the main run, and
+    /// `accepted_grid` makes every rung measure on the main run's samples.
     fn grade(
         &self,
         deck: &mut LoadedDeck,
         base: &zams_solve::Config,
         cmin: Option<&String>,
         stop: f64,
+        accepted_grid: bool,
         point: Option<usize>,
     ) -> Result<String> {
+        // Phase drift makes the rungs of an oscillator incomparable, so the
+        // grader rejects such decks. Do not solve a ladder for them.
+        let autonomous = deck.rf.hb_autonomous;
+        let rungs = if autonomous { 0 } else { self.depth };
         let mut ladder = LadderConfig {
             depth: self.depth,
             reltol0: base.rtol,
@@ -841,13 +849,13 @@ impl ErrorBars {
         };
         let mut values = vec![Vec::new(); self.specs.len()];
         let mut resolved = vec![true; self.specs.len()];
-        for k in 0..self.depth {
+        for k in 0..rungs {
             let mut config = base.clone();
             config.rtol = ladder.reltol_at(k);
             config.max_step = ladder.max_step_at(k);
             // A fixed-step deck has equal bounds, so refine both.
             config.min_step = config.min_step.min(config.max_step);
-            match solve_rung(deck, config, cmin, stop) {
+            match solve_rung(deck, config, cmin, stop, accepted_grid) {
                 Ok((readings, max_step)) => {
                     if k == 0 {
                         // Periodic sources can lower the configured ceiling.
@@ -858,10 +866,12 @@ impl ErrorBars {
                         self.specs.iter().zip(&mut values).zip(&mut resolved)
                     {
                         let value = readings
-                            .resolved()
-                            .find(|(name, _)| name.eq_ignore_ascii_case(&spec.name));
+                            .iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(&spec.name))
+                            .and_then(|(_, value)| *value);
                         match value {
-                            Some((_, v)) if *resolved => values.push(v),
+                            // The grader reports non-finite values as divergence.
+                            Some(v) if *resolved => values.push(v),
                             // Later values cannot fill a gap in the ladder.
                             _ => *resolved = false,
                         }
@@ -884,7 +894,7 @@ impl ErrorBars {
         }
         let mut entries = Vec::new();
         for (spec, values) in self.specs.iter().zip(&values) {
-            let grade = if values.is_empty() {
+            let grade = if values.is_empty() && !autonomous {
                 error_bars::GradeOutcome {
                     exit_code: crate::Exit::Inconclusive as i32,
                     reason_code: "MEASUREMENT_UNRESOLVED",
@@ -892,7 +902,7 @@ impl ErrorBars {
                     spread: None,
                 }
             } else {
-                error_bars::grade_bilateral(values, &ladder, &spec.limit, false)
+                error_bars::grade_bilateral(values, &ladder, &spec.limit, autonomous)
             };
             let exit = crate::Exit::from_code(Some(grade.exit_code));
             let mut check = crate::outcome::Check::new(&spec.name, "error_bars", exit);
@@ -902,7 +912,10 @@ impl ErrorBars {
             check.point = point;
             check.reason = Some(grade.reason_code.into());
             crate::outcome::check(check);
-            let bar = grade.spread.map_or_else(String::new, |s| {
+            let bar = grade
+                .spread
+                .filter(|s| s.lo.is_finite() && s.hi.is_finite());
+            let bar = bar.map_or_else(String::new, |s| {
                 format!(" value in [{:e}, {:e}]", s.lo, s.hi)
             });
             writeln!(
@@ -920,13 +933,17 @@ impl ErrorBars {
     }
 }
 
+/// Measurement names with their values, or `None` where unresolved.
+type RungValues = Vec<(String, Option<f64>)>;
+
 /// Run one error-bar rung and return its readings and effective step ceiling.
 fn solve_rung(
     deck: &mut LoadedDeck,
     config: zams_solve::Config,
     cmin: Option<&String>,
     stop: f64,
-) -> Result<(crate::measure::Measurements, f64)> {
+    accepted_grid: bool,
+) -> Result<(RungValues, f64)> {
     // Rebuild so native Newton bypass and transient LTE share this tolerance.
     deck.options
         .insert("reltol".into(), format!("{:e}", config.rtol));
@@ -940,10 +957,15 @@ fn solve_rung(
     let mut readings = crate::measure::start(&deck.measures, "tran", &sim.circuit)?;
     crate::measure::sample_state(&mut readings, 0., &sim.x);
     let jumps = prepare_transient(&mut sim, deck, &resistances)?;
+    let projection = if accepted_grid {
+        Projection::Accepted
+    } else {
+        measurement_projection(deck, &sim)
+    };
     sim.with_mx_defect_governor(|sim| {
-        advance(
+        advance_with_projection(
             sim,
-            deck,
+            &projection,
             stop,
             &jumps,
             &resistances,
@@ -951,9 +973,11 @@ fn solve_rung(
             |_, _, _, _| Ok(()),
         )
     })?;
-    let mut results = crate::measure::Measurements::default();
-    results.record(&readings);
-    Ok((results, max_step))
+    let values = crate::measure::graded_values(&readings)
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
+    Ok((values, max_step))
 }
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
@@ -2391,7 +2415,14 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             trajectory?;
             if let (Some(bars), Some(config)) = (&error_bars, &ladder_config) {
                 let index = (!axes.is_empty()).then_some(point);
-                let entries = bars.grade(&mut deck, config, flags.get("--cmin"), stop, index)?;
+                let entries = bars.grade(
+                    &mut deck,
+                    config,
+                    flags.get("--cmin"),
+                    stop,
+                    accepted_grid,
+                    index,
+                )?;
                 if let Some(report) = reports.last_mut().filter(|_| json.is_some()) {
                     // Append to the object that this point just completed.
                     report.truncate(report.len() - 1);

@@ -135,10 +135,12 @@ With .option savecurrents, named branch currents supplement default or requested
                        Use NAME >= X or LO <= NAME <= HI for the other limits. Solve each
                        sweep point again on a ladder that halves reltol and the maximum step.
                        Exit 0 if every bar meets its limit, 1 if a bar misses it entirely,
-                       or 5 if a bar reaches the limit or a finer solve fails. JSON runs list
-                       error_bars with the rungs and a Richardson or bracket estimate.
+                       or 5 if a bar reaches the limit or a finer solve fails. Exit 4 if a
+                       measurement is not finite. JSON runs list error_bars with the rungs
+                       and a Richardson or bracket estimate. Name each measurement once.
                        Bars estimate the converged value, so the main run can lie outside them.
                        They exclude model error. Do not use them for free-running oscillators.
+                       A deck with an autonomous HB card is rejected with exit 3.
                        TRAL is off for these runs, including the reported waveform.
                        Requires --preset cx without --rc-fmax, noise, restart or --incremental.
   --error-bars-depth N Solves per ladder, 2 through 7 (default 4)

@@ -1708,6 +1708,39 @@ impl Accumulator<'_> {
     }
 }
 
+/// Final readings in declaration order for numerical grading. `None` is a
+/// measurement that never resolved. A non-finite result stays non-finite, as
+/// does a PARAM that depends on one, so callers can tell the two apart.
+pub(crate) fn graded_values<'a>(readings: &'a [Reading]) -> Vec<(&'a str, Option<f64>)> {
+    let mut out: Vec<(&str, Option<f64>)> = Vec::with_capacity(readings.len());
+    for reading in readings {
+        let acc = &reading.accumulator;
+        // This also publishes the scalar read by later PARAM measurements.
+        let value = acc.value().or_else(|| {
+            if acc.invalid_time.is_some() {
+                return None;
+            }
+            if let Some(raw) = acc.raw_value() {
+                return Some(raw);
+            }
+            let Kind::Param(_, names) = &acc.spec.kind else {
+                return None;
+            };
+            let scope = acc.spec.name.rsplit_once('.').map(|(scope, _)| scope);
+            names
+                .iter()
+                .any(|name| {
+                    let key = scope.map_or_else(|| name.clone(), |s| format!("{s}.{name}"));
+                    out.iter()
+                        .any(|(n, v)| *n == key && v.is_some_and(|v| !v.is_finite()))
+                })
+                .then_some(f64::NAN)
+        });
+        out.push((reading.name(), value));
+    }
+    out
+}
+
 pub fn start<'a>(specs: &'a [Measure], analysis: &str, c: &Circuit) -> Result<Vec<Reading<'a>>> {
     start_readings(specs, analysis, Some(c))
 }

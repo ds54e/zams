@@ -119,11 +119,26 @@ pub struct Spec {
 impl Spec {
     /// Parse a comma-separated list of `NAME <= X`, `NAME >= X` and
     /// `LO <= NAME <= HI`. The caller supplies the SPICE number syntax.
+    /// Names are case-insensitive and each may appear only once.
     pub fn parse_list(
         text: &str,
         number: impl Fn(&str) -> Option<f64>,
     ) -> Result<Vec<Self>, String> {
-        text.split(',').map(|s| Self::parse(s, &number)).collect()
+        let mut specs: Vec<Self> = Vec::new();
+        for item in text.split(',') {
+            let spec = Self::parse(item, &number)?;
+            if specs
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&spec.name))
+            {
+                return Err(format!(
+                    "--error-bars lists measurement {:?} more than once, use 'LO <= NAME <= HI' for two limits",
+                    spec.name
+                ));
+            }
+            specs.push(spec);
+        }
+        Ok(specs)
     }
 
     fn parse(text: &str, number: &impl Fn(&str) -> Option<f64>) -> Result<Self, String> {
