@@ -1031,7 +1031,7 @@ M1 d g 0 0 nch l=1u w=1u
         fs::remove_file(fixture.pdk.0.join("mid.inc"))?;
         fs::remove_file(fixture.pdk.0.join("leaf.inc"))?;
         let mut cards = Cards::default();
-        cards.append(&parsed, &mut vec![root], &mut cache)?;
+        cards.append(&parsed, &mut vec![root], &mut cache, None)?;
         assert_eq!(cards.lines.len(), 2);
         assert_eq!(cache.bins.len(), 2);
         // A fresh load must validate the paths again.

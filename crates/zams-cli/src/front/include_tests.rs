@@ -374,3 +374,64 @@ fn ordinary_include_reuse_stays_within_the_replay_limit() -> Result<()> {
     assert!(crate::cards::replay_budget(1, usize::MAX).is_err());
     Ok(())
 }
+
+#[test]
+fn sibling_instances_share_include_replay_budget() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("root.sp");
+    std::fs::write(dir.0.join("leaf.inc"), "* empty\n")?;
+    for instances in ["Xa out cell", "Xa out cell\nXb out cell"] {
+        std::fs::write(
+            &path,
+            format!("title\n.subckt cell p\n.if 1\n.endif\n.include leaf.inc\nR1 p 0 1k\n.ends\nV1 out 0 1\n{instances}\n"),
+        )?;
+        let mut cards = Cards::load(&path)?;
+        // Leave room for first visits only. The forward scan and the
+        // source-order replay of one site must share a single charge.
+        cards.replay.used = crate::spectre::MAX_REPLAYED_LINES;
+        let result = Template::new(&cards, 0)
+            .and_then(|template| template.elaborate(0, &mut BTreeSet::new()).map(|_| ()));
+        if instances.contains("Xb") {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("repeated includes exceed"), "{error}");
+        } else {
+            result?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn eager_sections_and_deferred_trees_charge_by_target() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("root.sp");
+    std::fs::write(
+        dir.0.join("models.lib"),
+        ".lib slow\n.param a=1\n.endl\n.lib fast\n.param b=2\n.endl\n",
+    )?;
+    std::fs::write(&path, "title\n.lib models.lib slow\n.lib models.lib fast\n")?;
+    let cards = Cards::load(&path)?;
+    assert_eq!(cards.replay.used, 0);
+
+    let mut cache = IncludeCache::default();
+    let mut cold = ExpansionReplay::default();
+    let mut warm = ExpansionReplay::default();
+    for (i, name) in ["a.inc", "b.inc"].iter().enumerate() {
+        std::fs::write(dir.0.join(name), ".lib models.lib SLOW\n")?;
+        let line = SpiceLine {
+            text: format!(".include {name}"),
+            source: Some(SourceLine {
+                file: path.clone().into(),
+                line: i + 1,
+            }),
+        };
+        for replay in [&mut cold, &mut warm] {
+            cache.select(&line, replay)?;
+            assert_eq!(
+                replay.budget.used,
+                i * (crate::spectre::REPLAY_OVERHEAD + 1)
+            );
+        }
+    }
+    Ok(())
+}

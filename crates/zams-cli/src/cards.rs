@@ -29,8 +29,14 @@ pub(crate) type IncludePaths = BTreeMap<IncludeSite, Vec<IncludeTarget>>;
 /// Charge a repeated include for its lines and its own overhead. A short
 /// chain of files that each include the next one twice grows exponentially.
 pub(crate) fn replay_budget(used: usize, lines: usize) -> Result<usize> {
-    use crate::spectre::{MAX_REPLAYED_LINES, REPLAY_OVERHEAD};
-    let used = used.saturating_add(lines).saturating_add(REPLAY_OVERHEAD);
+    check_replay(
+        used.saturating_add(lines)
+            .saturating_add(crate::spectre::REPLAY_OVERHEAD),
+    )
+}
+
+fn check_replay(used: usize) -> Result<usize> {
+    use crate::spectre::MAX_REPLAYED_LINES;
     if used > MAX_REPLAYED_LINES {
         return Err(format!(
             "repeated includes exceed the expansion limit of {MAX_REPLAYED_LINES} lines"
@@ -38,6 +44,41 @@ pub(crate) fn replay_budget(used: usize, lines: usize) -> Result<usize> {
         .into());
     }
     Ok(used)
+}
+
+// A tree's first visit to each target is free locally, but may be a
+// repeat in the enclosing expansion. Keep those costs for cache hits.
+#[derive(Clone, Default)]
+pub(crate) struct IncludeReplay {
+    targets: Arc<BTreeMap<IncludeTarget, usize>>,
+    pub(crate) used: usize,
+    pub(crate) exceeded: bool,
+}
+
+impl IncludeReplay {
+    fn visit(&mut self, target: &IncludeTarget, lines: usize) -> Result<()> {
+        if Arc::make_mut(&mut self.targets)
+            .insert(target.clone(), lines)
+            .is_some()
+        {
+            self.charge(lines)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn charge(&mut self, lines: usize) -> Result<()> {
+        self.used = replay_budget(self.used, lines).inspect_err(|_| self.exceeded = true)?;
+        Ok(())
+    }
+
+    pub(crate) fn merge(&mut self, tree: &Self) -> Result<()> {
+        self.used = check_replay(self.used.saturating_add(tree.used))
+            .inspect_err(|_| self.exceeded = true)?;
+        for (target, &lines) in tree.targets.iter() {
+            self.visit(target, lines)?;
+        }
+        Ok(())
+    }
 }
 
 // Only the active suffix starting at the repeated target forms the cycle.
@@ -119,7 +160,7 @@ pub struct Cards {
     // Native elaboration keeps the first card of each literal run here.
     // Its source location identifies the remaining borrowed physical lines.
     pub lines: Vec<SpiceLine>,
-    pub(crate) replayed: usize,
+    pub(crate) replay: IncludeReplay,
     pub(crate) stream_rc: bool,
     pub(crate) rc_runs: BTreeMap<IncludeSite, (Arc<String>, std::ops::Range<usize>)>,
     pub(crate) full_lines: OnceLock<Vec<SpiceLine>>,
@@ -1008,7 +1049,7 @@ fn spice_function_header(
             invocation,
             ..Default::default()
         };
-        let result = cards.append(&parsed, &mut vec![(path.to_owned(), None)], cache);
+        let result = cards.append(&parsed, &mut vec![(path.to_owned(), None)], cache, None);
         // Nested libraries and PDK paths need the same section-aware reader
         // as direct ones. Otherwise a solver re-read loses the resolved edges.
         needs_spice |= cache.sections.iter().any(|((_, section), parsed)| {
@@ -1191,14 +1232,18 @@ impl Cards {
     }
 
     /// Read a selected include in the directory of the physical card.
-    pub fn included(include: &Include<'_>, cache: &mut CardCache) -> Result<Self> {
+    pub fn included(
+        include: &Include<'_>,
+        cache: &mut CardCache,
+        replay: &mut IncludeReplay,
+    ) -> Result<Self> {
         let origin = include.origin;
         let mut cards = Self {
             include_paths: Some(IncludePaths::new()),
             ..Self::default()
         };
         let mut stack = vec![(origin.file.to_path_buf(), None)];
-        cards.read_include(include, &mut stack, cache)?;
+        cards.read_include(include, &mut stack, cache, Some(replay))?;
         commercial::lower(&mut cards)?;
         parasitics::lower(&mut cards.lines)?;
         if let Some(sources) = &cache.control_sources {
@@ -1388,7 +1433,7 @@ impl Cards {
                     line: 1,
                 },
             };
-            cards.read_include(&include, &mut vec![(path.clone(), None)], &mut cache)?;
+            cards.read_include(&include, &mut vec![(path.clone(), None)], &mut cache, None)?;
         }
         let read = cards.read_root(&path, &mut cache);
         if corner.is_some() && !cards.spectre.is_empty() {
@@ -1524,6 +1569,7 @@ impl Cards {
         include: &Include<'_>,
         stack: &mut Vec<IncludeTarget>,
         cache: &mut CardCache,
+        mut expansion: Option<&mut IncludeReplay>,
     ) -> Result<()> {
         let (path, _) = &include.target;
         let origin = include.origin;
@@ -1537,7 +1583,7 @@ impl Cards {
         if let Some(paths) = &mut self.campaign_includes {
             paths.push(path.clone());
         }
-        let repeated = !self.inputs.insert(path.clone());
+        self.inputs.insert(path.clone());
         // Cache each selected tree once, including nested eager sections.
         // Always re-read and hash its source before consulting disk.
         let publish = cache.campaign.is_none()
@@ -1562,7 +1608,7 @@ impl Cards {
                 selection,
             ) {
                 // An earlier include can fail before this file's syntax error.
-                self.append(&parsed, stack, cache)?;
+                self.append(&parsed, stack, cache, expansion)?;
                 return Err(error);
             }
             let parsed = Arc::new(parsed);
@@ -1579,12 +1625,18 @@ impl Cards {
                 ).into());
             }
         }
-        if repeated {
-            self.replayed = replay_budget(self.replayed, parsed.line_count())
+        let lines = parsed.line_count();
+        for replay in expansion
+            .as_deref_mut()
+            .into_iter()
+            .chain([&mut self.replay])
+        {
+            replay
+                .visit(&include.target, lines)
                 .map_err(|e| format!("{origin}: {e} at {}", path.display()))?;
         }
         let start = self.lines.len();
-        self.append(&parsed, stack, cache)?;
+        self.append(&parsed, stack, cache, expansion)?;
         if include.confined {
             // This range includes eager descendants and .control commands.
             // Deferred directives must carry the same policy into later passes.
@@ -1611,6 +1663,7 @@ impl Cards {
         parsed: &ParsedCards,
         stack: &mut Vec<IncludeTarget>,
         cache: &mut CardCache,
+        mut expansion: Option<&mut IncludeReplay>,
     ) -> Result<()> {
         if !parsed.literals.is_empty() {
             Arc::make_mut(&mut cache.literals)
@@ -1658,7 +1711,12 @@ impl Cards {
                 }
                 Action::Stitch(request) => self.stitches.push(request.clone()),
                 Action::Include(edge) => {
-                    self.read_include(&edge.resolve(&mut cache.sourcepath)?, stack, cache)?;
+                    self.read_include(
+                        &edge.resolve(&mut cache.sourcepath)?,
+                        stack,
+                        cache,
+                        expansion.as_deref_mut(),
+                    )?;
                 }
                 Action::Deferred(site) => {
                     self.defer_controls = true;
@@ -1901,7 +1959,7 @@ impl Cards {
             cache.bins = Arc::new(parsed.bins);
             self.lines = parsed.lines;
         } else {
-            self.append(&parsed, &mut vec![(path.to_owned(), None)], cache)?;
+            self.append(&parsed, &mut vec![(path.to_owned(), None)], cache, None)?;
         }
         result?;
         // Card-indexed rewrites and guarded sections need the complete

@@ -2,8 +2,8 @@
 //! Each invocation retains its SPICE instance name and local model namespace.
 use crate::{
     cards::{
-        lowercase, split, CardCache, Cards, Directive, Include, IncludePaths, IncludeSite,
-        IncludeTarget,
+        lowercase, split, CardCache, Cards, Directive, Include, IncludePaths, IncludeReplay,
+        IncludeSite, IncludeTarget,
     },
     deck::{DcList, LibraryRequest},
     devices::Extra,
@@ -70,6 +70,7 @@ type IncludeSites = Vec<(IncludeSite, Rc<ParsedInclude>)>;
 type IncludeKey = (Arc<Path>, String, bool);
 
 struct ParsedInclude {
+    replay: IncludeReplay,
     lines: Arc<[SpiceLine]>,
     control_sites: BTreeSet<IncludeSite>,
     params: Parameters,
@@ -100,6 +101,26 @@ fn conditional_cycle(
     None
 }
 
+// Each expansion visits a cached tree once at its original cost. Later
+// selections replay its flattened lines, including in sibling instances.
+#[derive(Default)]
+struct ExpansionReplay {
+    files: HashSet<*const ParsedInclude>,
+    budget: IncludeReplay,
+}
+
+impl ExpansionReplay {
+    fn cached(&mut self, line: &SpiceLine, file: &Rc<ParsedInclude>) -> Result<Rc<ParsedInclude>> {
+        if self.files.insert(Rc::as_ptr(file)) {
+            self.budget.merge(&file.replay)
+        } else {
+            self.budget.charge(file.lines.len())
+        }
+        .map_err(|e| located(line, e))?;
+        Ok(file.clone())
+    }
+}
+
 // The directive lookup avoids filesystem work on repeated instances. The
 // target lookup also shares syntax across callers and alternate spellings.
 #[derive(Default)]
@@ -107,12 +128,14 @@ struct IncludeCache {
     directives: BTreeMap<IncludeKey, Rc<ParsedInclude>>,
     files: BTreeMap<(IncludeTarget, bool), Rc<ParsedInclude>>,
     syntax: CardCache,
+    eager: IncludeReplay,
 }
 
 impl IncludeCache {
     fn for_cards(cards: &Cards) -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
             syntax: cards.preloaded.clone(),
+            eager: cards.replay.clone(),
             ..Default::default()
         }))
     }
@@ -120,6 +143,7 @@ impl IncludeCache {
     fn parsed(&self, cards: Cards) -> Result<Rc<ParsedInclude>> {
         let block = Block::indexed(&mut cards.lines.iter(), None, &self.syntax.bins)?;
         Ok(Rc::new(ParsedInclude {
+            replay: cards.replay,
             parameters_only: block.lines.is_empty() && block.children.is_empty(),
             used_random_draw: block.used_random_draw,
             params: block.params,
@@ -130,7 +154,16 @@ impl IncludeCache {
         }))
     }
 
+    #[cfg(test)]
     fn load(&mut self, line: &SpiceLine) -> Result<Rc<ParsedInclude>> {
+        self.select(line, &mut ExpansionReplay::default())
+    }
+
+    fn select(
+        &mut self,
+        line: &SpiceLine,
+        replay: &mut ExpansionReplay,
+    ) -> Result<Rc<ParsedInclude>> {
         let origin = line.source.as_ref().ok_or("missing include origin")?;
         let key = (
             origin.file.clone(),
@@ -138,19 +171,20 @@ impl IncludeCache {
             self.syntax.sourcepath.confined(origin),
         );
         if let Some(file) = self.directives.get(&key) {
-            return Ok(file.clone());
+            return replay.cached(line, file);
         }
         let include = Include::search(&line.text, origin, &self.syntax.sourcepath)?;
         let target = (include.target.clone(), include.confined);
         let file = if let Some(file) = self.files.get(&target) {
             // A different caller may close a cycle through an eager child.
             if file.inputs.contains(origin.file.as_ref()) {
-                Cards::included(&include, &mut self.syntax)?;
+                Cards::included(&include, &mut self.syntax, &mut replay.budget)?;
             }
-            file.clone()
+            replay.cached(line, file)?
         } else {
-            let cards = Cards::included(&include, &mut self.syntax)?;
+            let cards = Cards::included(&include, &mut self.syntax, &mut replay.budget)?;
             let file = self.parsed(cards)?;
+            replay.files.insert(Rc::as_ptr(&file));
             self.files.insert(target, file.clone());
             file
         };
@@ -4662,7 +4696,7 @@ impl<'a> ControlSelection<'a> {
     }
 }
 
-// Replay state belongs to one selection, never to a cached include.
+// Guard and declaration state is local to one selection.
 #[derive(Default)]
 struct Selection<'a> {
     statistics: Option<&'a Trial<'a>>,
@@ -4672,9 +4706,6 @@ struct Selection<'a> {
     alter_functions: BTreeSet<String>,
     control: crate::cards::ControlState,
     grid: Option<GridGuards>,
-    // Files already selected here, and the lines replayed from them.
-    files: HashSet<*const ParsedInclude>,
-    replayed: usize,
 }
 
 impl Selection<'_> {
@@ -7858,6 +7889,7 @@ struct Expansion<'a> {
     active: Vec<(*const (), String)>,
     inputs: BTreeSet<PathBuf>,
     includes: IncludeSites,
+    include_replay: Option<ExpansionReplay>,
     include_cache: Rc<RefCell<IncludeCache>>,
     model_cache: Option<ModelCache>,
 }
@@ -8714,7 +8746,7 @@ impl<'a> Expansion<'a> {
     // Discover its winning definitions in a scratch point. Only the definitions
     // and their origins survive, never guard caches, inputs or control state.
     fn discover_alter(
-        &self,
+        &mut self,
         block: &Block<'_>,
         coordinates: &Env,
         defaults: &Parameters,
@@ -8722,6 +8754,7 @@ impl<'a> Expansion<'a> {
         selection: &Selection,
     ) -> Result<Parameters> {
         let mut scratch = Expansion {
+            include_replay: self.include_replay.take(),
             seed: self.seed,
             sources: self.sources.clone(),
             include_cache: self.include_cache.clone(),
@@ -8759,6 +8792,7 @@ impl<'a> Expansion<'a> {
             &block.cli_params,
             &mut state,
         )?;
+        self.include_replay = scratch.include_replay;
         params.retain(|name| {
             names.contains(name)
                 && !state
@@ -8859,19 +8893,24 @@ impl<'a> Expansion<'a> {
 
     fn load_include(&mut self, line: &SpiceLine) -> Result<Rc<ParsedInclude>> {
         let mut cache = self.include_cache.borrow_mut();
+        let accounting = self.include_replay.get_or_insert_with(|| ExpansionReplay {
+            budget: cache.eager.clone(),
+            ..Default::default()
+        });
         let Some(replay) = &mut self.spectre_hierarchy else {
-            return cache.load(line);
+            return cache.select(line, accounting);
         };
         let origin = line.source.as_ref().ok_or("missing include origin")?;
         let key = (origin.file.clone(), line.text.clone(), false);
         if let Some(file) = cache.directives.get(&key) {
-            return Ok(file.clone());
+            return accounting.cached(line, file);
         }
         let mut cards = Cards::default();
         cards.lines = replay
             .include(split(&line.text).1.parse()?, &mut cards.inputs)
             .map_err(|e| located(line, e))?;
         let file = cache.parsed(cards)?;
+        accounting.files.insert(Rc::as_ptr(&file));
         cache.directives.insert(key, file.clone());
         Ok(file)
     }
@@ -9085,14 +9124,18 @@ impl<'a> Expansion<'a> {
                 match self.load_include(line) {
                     // The effective override may disable this guard. Report
                     // file errors only if the replay really selects the site.
-                    Err(_) if state.discovering_alter => continue,
+                    Err(_)
+                        if state.discovering_alter
+                            && !self
+                                .include_replay
+                                .as_ref()
+                                .is_some_and(|r| r.budget.exceeded) =>
+                    {
+                        continue
+                    }
                     result => result?,
                 }
             };
-            if !state.files.insert(Rc::as_ptr(&file)) {
-                state.replayed = crate::cards::replay_budget(state.replayed, file.lines.len())
-                    .map_err(|e| located(line, e))?;
-            }
             selected.push((key.clone(), file.clone()));
             self.includes.push((key, file.clone()));
             self.inputs.extend(file.inputs.iter().cloned());
@@ -9175,6 +9218,7 @@ impl<'a> Expansion<'a> {
                 hierarchy_warnings: self.hierarchy_warnings,
                 layout: self.layout.as_ref().map(|l| BoundLayout::new(l.fold)),
                 include_cache: self.include_cache.clone(),
+                include_replay: self.include_replay.take(),
                 model_cache: self.model_cache.as_ref().map(|_| ModelCache::default()),
                 root_params: self.root_params.as_ref().map(|_| Env::new()),
                 sources: std::mem::take(&mut self.sources),
