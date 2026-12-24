@@ -17,7 +17,7 @@ use zams_solve::{
 
 pub(super) const MAX_IMAGE_BYTES: u64 = 1 << 30;
 const VPI_SYNC: &[u8; 9] = b"sync=vpi\n";
-const MAGIC: &[u8] = b"ZAMSCOSIMCKP3";
+const MAGIC: &[u8] = b"ZAMSCOSIMCKP4";
 
 type RestoreResult<T> = std::result::Result<T, RestoreError>;
 
@@ -210,7 +210,7 @@ impl Circuit<'_> {
         for &bit in &self.drives {
             out.push(digit(bit.ok_or("uninitialized drive at checkpoint")?) as u8);
         }
-        out.extend(self.senses.iter().map(|&bit| digit(bit) as u8));
+        out.extend(self.inputs().map(|bit| digit(bit) as u8));
         for pin in &self.io {
             let watch = &pin.receiver;
             if extended {
@@ -303,7 +303,7 @@ impl Circuit<'_> {
         if !matches {
             return Err("checkpoint drive latch differs from final DRIVE".into());
         }
-        for bit in &mut self.senses {
+        for bit in self.senses.iter_mut().chain(&mut self.host.bits) {
             *bit = logic(&mut input)?;
         }
         for pin in &mut self.io {
@@ -472,13 +472,26 @@ impl Staged {
         })
     }
 
-    pub fn publish(mut self, save: &Save, files: Recordings<'_>) -> Result<()> {
+    #[cfg(test)]
+    fn publish(self, save: &Save, files: Recordings<'_>) -> Result<()> {
+        self.publish_branch(save, files, &[])
+    }
+
+    pub fn publish_branch(
+        mut self,
+        save: &Save,
+        files: Recordings<'_>,
+        branch: &[u8],
+    ) -> Result<()> {
         files.log.out.as_mut().ok_or("missing event log")?.flush()?;
         let mut events = File::open(files.event_path)?;
         let wave_len = files.wave.snapshot_len();
         let event_len = events.metadata()?.len();
         check_budget(
-            self.out.stream_position()?,
+            self.out
+                .stream_position()?
+                .checked_add(8 + branch.len() as u64)
+                .ok_or("branch section overflow")?,
             wave_len,
             event_len,
             (OVERHEAD + save.wire.bytes().len()) as u64,
@@ -498,6 +511,7 @@ impl Staged {
         let mut snapshot = File::open(&image)?;
         let sealed = part(&mut snapshot, start..start + event_len)?;
         save_state(&mut self.out, BufReader::new(sealed), &save.wire)?;
+        blob(&mut self.out, branch)?;
         // Keep the solver state and journal independent of the recording layout.
         self.out.write_all(self.observe_sha256.as_bytes())?;
         let hash = digest(BufReader::new(File::open(&image)?))?;
@@ -507,7 +521,7 @@ impl Staged {
     }
 }
 
-// Three length-prefixed sections and both ASCII digests follow the solver image.
+// Header budget includes the framed branch. Three other length-prefixed sections and both ASCII digests follow the solver image.
 fn check_budget(header: u64, wave: u64, events: u64, wire: u64) -> Result<()> {
     [header, wave, events, wire]
         .into_iter()
@@ -519,6 +533,7 @@ fn check_budget(header: u64, wave: u64, events: u64, wire: u64) -> Result<()> {
 }
 
 pub(super) struct Replay {
+    pub cut: super::branch::Cut,
     observe_sha256: [u8; 64],
     image: File,
     key: [u8; 64],
@@ -548,6 +563,9 @@ fn part(image: &mut File, range: Range<u64>) -> Result<io::Take<&mut File>> {
 }
 
 impl Replay {
+    pub fn snapshot(&self) -> PathBuf {
+        self.temp.0.join("image")
+    }
     pub fn load(path: &Path, vpi: bool) -> RestoreResult<Self> {
         // Replay can take arbitrarily long. Keep the exact file whose digest
         // was verified, even if the caller edits the original in place.
@@ -587,7 +605,9 @@ impl Replay {
         }
         image.rewind()?;
         if read_bytes::<{ MAGIC.len() }>(&mut image)? != MAGIC {
-            return Err("checkpoint format or configuration mismatch".into());
+            return Err(
+                "checkpoint format or configuration mismatch; regenerate a CKP4 image".into(),
+            );
         }
         if vpi && read_bytes::<{ VPI_SYNC.len() }>(&mut image)? != *VPI_SYNC {
             return Err("checkpoint sync mismatch (expected sync=vpi)".into());
@@ -601,10 +621,17 @@ impl Replay {
         let wave = section(&mut image, end)?;
         let events = section(&mut image, end)?;
         let journal = section(&mut image, end)?;
-        if journal.is_empty() || end - journal.end != 64 {
+        let branch = section(&mut image, end)?;
+        if journal.is_empty()
+            || end - branch.end != 64
+            || branch.end - branch.start > 16 * 1024 * 1024
+        {
             return Err("invalid checkpoint transcript".into());
         }
         let observe_sha256 = read_bytes(&mut image)?;
+        let mut metadata = Vec::new();
+        part(&mut image, branch)?.read_to_end(&mut metadata)?;
+        let cut = super::branch::Cut::decode(&metadata)?;
         let mut bytes = vec![];
         part(&mut image, journal)?.read_to_end(&mut bytes)?;
         let wire = load_state(bytes, BufReader::new(part(&mut image, events.clone())?))?;
@@ -613,6 +640,7 @@ impl Replay {
         let named_islands = read_bytes::<1>(&mut part(&mut image, host.clone())?)?[0] & 4 != 0;
         Ok(Self {
             image,
+            cut,
             observe_sha256,
             key,
             named_islands,
@@ -665,6 +693,14 @@ impl Replay {
             word(&mut header)?,
             self.wire.last_drives(),
         )?;
+        self.cut.validate(circuit, tick)?;
+        let mut meters = self.cut.drift.as_slice();
+        for m in &mut circuit.rnm.meters {
+            m.restore(&mut meters)?;
+        }
+        if !meters.is_empty() {
+            return Err("unexpected drift state".into());
+        }
         let path = self.temp.0.join("prefix.xwf2");
         io::copy(
             &mut part(&mut self.image, self.wave.clone())?,

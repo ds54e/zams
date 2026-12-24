@@ -38,6 +38,8 @@ Recordings and results
   --min-pulse-ps WIDTH            Reject shorter completed boundary pulses
   --save-at T_PS FILE             Save a new checkpoint at or after T_PS
   --restore FILE                  Resume from a saved checkpoint
+  --branch-stim FILE              Replay #zams.dtl/1 host inputs after the actual cut (or zero)
+  --held-drive                    With --restore, hold digital drives through analog stop
   --incremental                   Reuse a verified coupled prefix (single run)
   --incremental-dir DIR           Cache directory (default .zams/cosim)
   --prefix-time SEC               First sealed boundary at or after SEC (default halfway)
@@ -65,6 +67,7 @@ Keep islands, domains, rules, connectmodules, power_rails, vams, auto_connect,
 instance, portable_udn, sample_ps and timing_max_step_ps under structure.
 Use observe.probes for analog nodes and observe.rtl for an array of {name,path}.
 Paths are relative to the DUT. Observations never schedule exchanges.
+Use checks.rnm_drift with {port,max_v} to bound peak absolute DUT voltage error.
 Use checks.setup_hold, checks.pulse ({name,signal,high_ps,low_ps}) and
 checks.non_overlap ({name,a,b,non_overlap_ps}). Report options belong in report
 (worst up to 5, report_only, jitter, adc_spectrum).
@@ -80,6 +83,7 @@ Decks, timing and scope
   instance       Override the --top scope for the map or a logic binding.
 
 Port arrays
+  host           Digital input with port, width and MSB-first init string (0/1/x/z).
   d2a, a2d       Bind DUT outputs to analog drives and DUT inputs to receivers.
                  Use port and either node or nodes (LSB first). Port paths are
                  relative to --top, including real and inferred bindings.

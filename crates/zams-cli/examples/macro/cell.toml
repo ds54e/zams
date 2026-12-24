@@ -1,0 +1,9 @@
+netlist="inv.sp"
+slews_ps=[20,40]
+loads_ff=[10,20]
+[macro]
+name="Mac"
+supplies=["vdd:1","aux:0.8"]
+pins=["a:input:vdd","y:output:vdd"]
+states=["0","1"]
+arcs=["a:y:0"]

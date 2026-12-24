@@ -4,6 +4,7 @@ mod engine;
 mod external;
 mod ibis;
 mod liberty;
+mod macro_cell;
 mod oracle;
 mod sequential;
 mod spec;
@@ -11,7 +12,7 @@ mod spice;
 mod sv;
 mod verify;
 
-use crate::Result;
+use crate::{Exit, Result};
 pub(super) use oracle::segment_crossing;
 pub(super) use spec::Spec;
 use std::{fs, path::Path};
@@ -30,15 +31,46 @@ Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
   --format text|json       Report status or a zams.char/1 envelope
   --audit                  Include raw measurements in the JSON report
   --cold                   Build every point from scratch
+  --sta-context FILE       Check macro slew, load and arrival from OpenSTA JSON
   --strict-external-check  Require a clean OpenSTA or ibischk5 validation";
 
 #[derive(Default)]
+struct Checks {
+    exit: Exit,
+    messages: Vec<String>,
+}
+impl Checks {
+    fn check(&mut self, code: Exit, message: String) {
+        self.exit = self.exit.merge(code);
+        self.messages.push(message)
+    }
+    fn limit(&mut self, max: Option<f64>, value: f64, radius: f64, label: &str) {
+        if let Some(limit) = max {
+            if value + radius > limit {
+                self.check(
+                    if value - radius > limit {
+                        Exit::Fail
+                    } else {
+                        Exit::Inconclusive
+                    },
+                    format!("{label} {value:e} +/- {radius:e} exceeds {limit:e}"),
+                );
+            }
+        }
+    }
+}
+#[derive(Default)]
 struct Report {
+    checks: Checks,
+    models: Vec<macro_cell::Model>,
+    leakage: Vec<f64>,
+    sta: Vec<String>,
     text: String,
     grid: Vec<verify::Timing>,
     ccs: Option<&'static str>,
     fallbacks: usize,
     audit: Vec<String>,
+    hidden: Vec<String>,
     warnings: Vec<String>,
     pin_charges: Vec<String>,
 }
@@ -51,6 +83,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut args = args.iter().map(String::as_str);
     let (mut input, mut out, mut threads, mut format) = (None, None, 1, "text");
     let (mut cold, mut audit, mut strict) = (false, false, false);
+    let mut context = None;
     let mut views = None;
     let mut tick = None;
     let mut seen = std::collections::BTreeSet::new();
@@ -68,6 +101,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 input = Some((flag, value()?))
             }
             "--tick" => tick = Some(value()?),
+            "--sta-context" => context = Some(Path::new(value()?)),
             "--views" => views = Some(Path::new(value()?)),
             "--out" => out = Some(value()?),
             "--threads" => threads = value()?.parse::<usize>()?,
@@ -97,8 +131,27 @@ pub fn run(args: &[String]) -> Result<()> {
         .ok_or("invalid output name")?;
     crate::outcome::phase(crate::Exit::Input);
     let source = fs::read_to_string(path)?;
+    let mut diagnostic = String::new();
     let result = (|| -> Result<_> {
         let mut spec = Spec::parse(&source, Path::new(path), ibis)?;
+        if (spec.mac.is_some() && verify) || context.is_some() && spec.mac.is_none() {
+            return Err("macro and STA context require --liberty [macro]".into());
+        }
+        let point = context
+            .map(|p| -> Result<_> {
+                if p.canonicalize()? == dest {
+                    return Err("output overwrites context".into());
+                }
+                external::Context::parse(&fs::read_to_string(p)?, &spec)
+            })
+            .transpose()?;
+        if spec.min_slack.is_some() && point.as_ref().and_then(|p| p.required).is_none() {
+            return Err("min_slack_ps requires STA required_ps".into());
+        }
+        if spec.mac.is_some() {
+            spec.slews.sort_by(f64::total_cmp);
+            spec.loads.sort_by(f64::total_cmp);
+        }
         spec.threads = threads;
         spec.cold = cold;
         spec.audit = audit;
@@ -121,19 +174,45 @@ pub fn run(args: &[String]) -> Result<()> {
                 },
             ));
         }
-        let report = if ibis {
+        let mut report = if ibis {
             ibis::generate(&spec, filename)?
         } else {
+            crate::outcome::phase(crate::Exit::Exec);
             liberty::generate(&spec)?
         };
         for warning in &report.warnings {
             let _ = writeln!(std::io::stderr(), "char: warning: {warning}");
         }
-        let check = external::validate(&report.text, ibis, filename, strict)?;
+        let check =
+            match external::validate(&report.text, ibis, filename, strict || point.is_some()) {
+                Ok(tool) => tool,
+                Err(e) if crate::outcome::classify(e.as_ref()) == Exit::Inconclusive => {
+                    report.checks.check(Exit::Inconclusive, e.to_string());
+                    "NOT_CHECKED"
+                }
+                Err(e) => return Err(e),
+            };
+        if let Some(m) = &spec.mac {
+            if check != "NOT_CHECKED" {
+                external::recompute(&spec, m, &mut report, check, point)?;
+            }
+        }
+        if report.checks.exit != Exit::Ok {
+            diagnostic = format!(
+                r#""measurements":[{}],"sta":[{}],"hidden":[{}],"external_check":"{check}","#,
+                report.audit.join(","),
+                report.sta.join(","),
+                report.hidden.join(",")
+            );
+            return Err(report.checks.exit.error(report.checks.messages.join(", ")));
+        }
+
         let payload = format!(
-            r#"{{"energy_unit":"J","fallback_builds":{},"cold":{cold},"external_check":"{check}","warnings":[{}],"pin_charges":[{}],"measurements":[{}]}}"#,
+            r#"{{"energy_unit":"J","fallback_builds":{},"cold":{cold},"external_check":"{check}","warnings":[{}],"sta":[{}],"hidden":[{}],"pin_charges":[{}],"measurements":[{}]}}"#,
             report.fallbacks,
             crate::quoted_list(&report.warnings),
+            report.sta.join(","),
+            report.hidden.join(","),
             report.pin_charges.join(","),
             report.audit.join(",")
         );
@@ -149,9 +228,16 @@ pub fn run(args: &[String]) -> Result<()> {
                 } else {
                     ""
                 };
-                error = format!(r#"{{{field}"error":{}}}"#, crate::quoted(&e.to_string()));
+                error = format!(
+                    r#"{{{field}{diagnostic}"error":{}}}"#,
+                    crate::quoted(&e.to_string())
+                );
                 let status = if !verify {
-                    Status::Error
+                    match crate::outcome::classify(e.as_ref()) {
+                        Exit::Inconclusive => Status::Inconclusive,
+                        Exit::Fail => Status::Fail,
+                        _ => Status::Error,
+                    }
                 } else if e.is::<std::io::Error>() {
                     Status::Inconclusive
                 } else {

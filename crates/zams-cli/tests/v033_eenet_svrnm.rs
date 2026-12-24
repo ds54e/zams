@@ -882,7 +882,7 @@ fn electrical_replay_keeps_disabled_charge_and_driver_order() {
     // The V2-era envelope used CKP1. Recompute the outer hash to prove that
     // version rejection is independent of file-integrity checking.
     let mut image = fs::read(bench.0.join("mid")).unwrap();
-    assert!(image.starts_with(b"ZAMSCOSIMCKP3"));
+    assert!(image.starts_with(b"ZAMSCOSIMCKP4"));
     image[b"ZAMSCOSIMCKP".len()] = b'1';
     image.truncate(image.len() - 64);
     use zams_cli::pdk_install::{hex, sha256_bytes};

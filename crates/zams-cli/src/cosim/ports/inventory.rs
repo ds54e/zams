@@ -126,7 +126,7 @@ pub(crate) fn infer_single_top<'a>(words: &[&'a str]) -> Result<&'a str> {
     ).into())
 }
 
-fn literal_path(token: &str) -> Option<PathBuf> {
+pub(in crate::cosim) fn literal_path(token: &str) -> Option<PathBuf> {
     let mut chars = token
         .strip_prefix('"')?
         .strip_suffix('"')?

@@ -247,7 +247,14 @@ impl Peer {
         };
         schema.read_frames(reader, limit, |output| {
             frames.received()?;
-            handle(output, &mut reply)?;
+            handle(output, &mut reply).inspect_err(|err| {
+                // A held cut intentionally omits the pending ACK. Stop the
+                // owned shim before closing its socket so it never sees EOF.
+                if err.is::<crate::cosim::held::Detached>() {
+                    let _ = self.child.0.kill();
+                    let _ = self.child.0.wait();
+                }
+            })?;
             frames.handled(reply.is_none());
             Ok(())
         })?;

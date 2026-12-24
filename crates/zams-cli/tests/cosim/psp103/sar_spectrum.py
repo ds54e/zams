@@ -43,7 +43,7 @@ def vpi_parity(command, xezim, work, expected):
                 report = run([*command, "--sync", "vpi", "--threads", str(threads),
                               "--sv-backend", reader, "--sv-bin", exe, *cut,
                               "--wave", wave, "--event-log", events], ".")
-                assert checkpoint.read_bytes().startswith(b"ZAMSCOSIMCKP3sync=vpi\n")
+                assert checkpoint.read_bytes().startswith(b"ZAMSCOSIMCKP4sync=vpi\n")
                 assert signature(report, wave, events) == expected, stem
 
 

@@ -1231,7 +1231,7 @@ pub(super) struct Validated {
     pub real: BTreeSet<String>,
 }
 
-fn inspect_sources<T>(
+pub(super) fn inspect_sources<T>(
     sources: &[PathBuf],
     backend: &Backend,
     include_args: &[std::ffi::OsString],
@@ -1444,6 +1444,9 @@ fn validate_ports(
     let mut mapped = BTreeMap::new();
     for pin in &map.d2a {
         mapped.insert(pin.name.as_str(), ("d2a", "output", pin.nodes.len()));
+    }
+    for p in &map.host {
+        mapped.insert(p.name.as_str(), ("host", "input", p.init.len()));
     }
     for pin in &map.a2d {
         mapped.insert(pin.name.as_str(), ("a2d", "input", pin.nodes.len()));

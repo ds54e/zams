@@ -153,7 +153,7 @@ fn bad_image_is_rebuilt_and_scalar_only_replay_keeps_recordings_private() {
     let dir = b.0.join(".zams/cosim");
     let path = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
     let image = fs::read(&path).unwrap();
-    assert!(image.starts_with(b"ZAMSCOSIMCKP3"));
+    assert!(image.starts_with(b"ZAMSCOSIMCKP4"));
     for tag in [b"ZAMSBRCKP1".as_slice(), b"ZAMSCKP\0", b"ZAMSWF2\0"] {
         assert!(image.windows(tag.len()).any(|s| s == tag));
     }

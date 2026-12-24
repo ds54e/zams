@@ -2,6 +2,14 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.28.0] - 2026-12-24
+
+This hybrid release bundles v0.27.0, v0.27.1 and v0.28.0 in one binary. There is no standalone v0.27.0 binary.
+
+- **v0.27.0 co-simulation.** CKP4 records the requested and actual checkpoint ticks. Regenerate older checkpoints with `cosim --save-at PS FILE`. Use `--held-drive` to continue analog simulation with fixed digital drives, check RNM voltage drift and export scoped FST waveforms for GTKWave and Surfer.
+- **v0.27.1 branch studies.** Supply a digital stimulus timeline (DTL) with `--branch-stim` or run multiple timelines from a shared checkpoint with `zams study branches`.
+- **v0.28.0 macro cell characterization, Phase 1.** Measure state-dependent leakage and hidden internal power, then check Liberty timing with OpenSTA 3.1.0. DFF and latch clock energy integration starts at 3.5 stimulus periods to exclude the preceding data transition. Charge measurement windows are unchanged.
+
 ## [0.26.0] - 2026-12-24
 
 This hybrid release bundles the v0.25.0 work into v0.26.0. There is no separate v0.25.0 binary.

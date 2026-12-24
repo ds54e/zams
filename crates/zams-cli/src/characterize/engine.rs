@@ -30,6 +30,7 @@ pub struct Trace {
     pub output: Wave,
     pub current: Wave,
     pub energy: f64,
+    pub initial_power: f64,
     pub charge: [f64; 2],
 }
 
@@ -151,6 +152,7 @@ impl<'a> Bench<'a> {
         let c = self.circuit(v, inputs, fixture)?;
         let Window {
             start,
+            energy_from,
             mid,
             stop,
             step,
@@ -158,7 +160,7 @@ impl<'a> Bench<'a> {
         } = window;
         let y = c.node(self.cell.output()).unwrap();
         let meter = c.branch("vmeter");
-        let [_, energy, _] = Measure::rail_window("rail", "vdd", "0", "vrail", start, stop);
+        let [_, energy, _] = Measure::rail_window("rail", "vdd", "0", "vrail", energy_from, stop);
         let charge = |a, b| {
             let [q, _, _] = Measure::rail_window(
                 "gate",
@@ -178,7 +180,16 @@ impl<'a> Bench<'a> {
         let mut sim = self.simulator(c, step)?;
         let mut output = vec![];
         let mut current = vec![];
+        let rail = sim.circuit.branch("vrail").unwrap();
+        let mut initial_power = -v * sim.voltage(rail);
+        let mut previous = 0.;
         loop {
+            if sim.time > previous && previous < energy_from {
+                let power = -v * sim.voltage(rail);
+                let fraction = ((energy_from - previous) / (sim.time - previous)).min(1.);
+                initial_power += fraction * (power - initial_power);
+            }
+            previous = sim.time;
             output.push((sim.time, sim.voltage(y)));
             if let Some(n) = meter {
                 current.push((sim.time, sim.voltage(n)));
@@ -202,6 +213,7 @@ impl<'a> Bench<'a> {
         Ok(Trace {
             output,
             current,
+            initial_power,
             energy: readings[0].finish()?.1,
             charge: [readings[1].finish()?.1, readings[2].finish()?.1],
         })
@@ -211,6 +223,7 @@ impl<'a> Bench<'a> {
 #[derive(Clone, Copy)]
 pub struct Window {
     pub start: f64,
+    pub energy_from: f64,
     pub mid: f64,
     pub stop: f64,
     pub step: f64,
@@ -221,6 +234,7 @@ impl Window {
     pub fn ramp(s: &Spec, ramp: f64, pin: usize) -> Self {
         Self {
             start: 0.,
+            energy_from: 0.,
             mid: ramp,
             stop: 1.5 * ramp + s.settle,
             step: s.step.min(ramp / 24.),
@@ -237,6 +251,24 @@ pub fn sweep<T: Sync, U: Send>(
     jobs: &[T],
     solve: impl Fn(&mut Bench, &T) -> Result<U> + Sync,
 ) -> Result<(Vec<U>, usize)> {
+    sweep_with(
+        spec,
+        cell.name,
+        jobs,
+        || Bench::new(spec, cell),
+        solve,
+        |b| b.fallbacks,
+    )
+}
+
+pub(super) fn sweep_with<T: Sync, U: Send, B>(
+    spec: &Spec,
+    name: &str,
+    jobs: &[T],
+    init: impl Fn() -> Result<B> + Sync,
+    solve: impl Fn(&mut B, &T) -> Result<U> + Sync,
+    fallbacks: impl Fn(&B) -> usize + Sync,
+) -> Result<(Vec<U>, usize)> {
     use std::{
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -251,20 +283,25 @@ pub fn sweep<T: Sync, U: Send>(
         let mut workers = vec![];
         for _ in 0..count {
             let (send, next, solve) = (send.clone(), &next, &solve);
+            let (init, fallbacks) = (&init, &fallbacks);
             workers.push(thread::Builder::new().spawn_scoped(
                 scope,
                 move || -> std::result::Result<usize, String> {
-                    let mut bench = Bench::new(spec, cell).map_err(|e| e.to_string())?;
+                    let mut bench = init().map_err(|e| e.to_string())?;
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(job) = jobs.get(i) else { break };
-                        let value = solve(&mut bench, job)
-                            .map_err(|e| format!("{} point {i}: {e}", cell.name));
+                        let value = solve(&mut bench, job).map_err(|e| {
+                            (
+                                crate::outcome::classify(e.as_ref()),
+                                format!("{name} point {i}: {e}"),
+                            )
+                        });
                         if send.send((i, value)).is_err() {
                             break;
                         }
                     }
-                    Ok(bench.fallbacks)
+                    Ok(fallbacks(&bench))
                 },
             )?);
         }
@@ -280,7 +317,7 @@ pub fn sweep<T: Sync, U: Send>(
         Ok((
             results
                 .into_iter()
-                .map(|(_, r)| r)
+                .map(|(_, r)| r.map_err(|(code, message)| code.error(message)))
                 .collect::<std::result::Result<Vec<_>, _>>()?,
             fallbacks,
         ))

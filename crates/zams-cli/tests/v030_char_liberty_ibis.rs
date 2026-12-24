@@ -948,8 +948,8 @@ fn flat_sequential(name: &str, rise: bool, block: &str) -> f64 {
     let mut load_charge = 0.;
     let mut leak = 0.;
     for (end, data, clock, bit, periods) in [
-        (2.25, !rise, false, !rise, 0.75),
-        (3.8, rise, false, !rise, 1.),
+        (2.25, !rise, false, !rise, 0.),
+        (3.5, rise, false, !rise, 0.5),
         (7., rise, true, rise, 3.),
         (9., !rise, true, rise, 0.),
     ] {
@@ -961,7 +961,7 @@ fn flat_sequential(name: &str, rise: bool, block: &str) -> f64 {
             let current = -sim.voltage(supply);
             let output = sim.voltage(q);
             sim.step(end * p).unwrap();
-            if time >= 2.25 * p && time < 7. * p {
+            if time >= 3.5 * p && time < 7. * p {
                 load_charge += 10e-15 * (sim.voltage(q) - output);
                 energy += (sim.time - time) * 0.5 * (current - sim.voltage(supply));
             }
@@ -1001,7 +1001,7 @@ fn settled_sequential_leakage_and_internal_energy_match_flat_spice() {
         assert!((0.0..0.01).contains(&avg));
         for (rise, edge) in [(true, "rise_power"), (false, "fall_power")] {
             let expected = flat_sequential(name, rise, block);
-            let actual = table(block, edge)[0] * 1e-12;
+            let actual = table(block.split_once("pin (q)").unwrap().1, edge)[0] * 1e-12;
             assert!(
                 actual > 0. && (expected - actual).abs() < 0.02 * expected.abs(),
                 "{name} {edge}: {expected} vs {actual}"

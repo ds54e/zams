@@ -201,7 +201,12 @@ impl ScalarSink<'_> {
                 Probe::Digital(i) if i < circuit.drives.len() => {
                     logic_number(circuit.drives[i].unwrap())
                 }
-                Probe::Digital(i) => logic_number(circuit.senses[i - circuit.drives.len()]),
+                Probe::Digital(i) => logic_number(
+                    circuit
+                        .inputs()
+                        .nth(i - circuit.drives.len())
+                        .ok_or("unknown digital probe")?,
+                ),
                 Probe::Real(i) => circuit.rnm.values().nth(i).ok_or("unknown RNM probe")??,
             };
             values.push((label, Some(value)));

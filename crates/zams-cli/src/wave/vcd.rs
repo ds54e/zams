@@ -137,6 +137,7 @@ pub(crate) fn sample_time(s: f64, quantum: Tick) -> Result<PhysTime> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Direction {
+    Host,
     A2d,
     D2a,
 }
@@ -197,6 +198,7 @@ impl Events {
             return Ok(None);
         };
         let source = match (dir, value) {
+            (Direction::Host, _) => "host",
             (Direction::A2d, Value::Bit(_)) => "a2d",
             (Direction::D2a, Value::Bit(_)) => "d2a",
             (Direction::A2d, Value::Real(_)) => "a2d_real",
@@ -255,6 +257,7 @@ impl Events {
         }
         self.previous = at;
         let (direction, real) = match fields.next() {
+            Some("host") if at.0 as u64 == 0 => (Direction::Host, false),
             Some("a2d") => (Direction::A2d, false),
             Some("a2d_real") => (Direction::A2d, true),
             Some("d2a") if at.0 as u64 == 0 => (Direction::D2a, false),

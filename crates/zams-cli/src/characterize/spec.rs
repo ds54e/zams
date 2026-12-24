@@ -1,5 +1,6 @@
 use super::{
     cells::{cell, Cell},
+    macro_cell::MacroSpec,
     Result,
 };
 use std::{
@@ -10,6 +11,10 @@ use std::{
 #[derive(Clone)]
 pub struct Spec {
     pub cells: Vec<Cell>,
+    pub(super) mac: Option<MacroSpec>,
+    pub max_leakage: Option<f64>,
+    pub max_hidden: Option<f64>,
+    pub min_slack: Option<f64>,
     pub deck: Option<PathBuf>,
     pub slews: Vec<f64>,
     pub loads: Vec<f64>,
@@ -26,14 +31,14 @@ pub struct Spec {
     pub audit: bool,
 }
 
-fn string(s: &str) -> Result<&str> {
+pub(super) fn string(s: &str) -> Result<&str> {
     s.strip_prefix('"')
         .and_then(|v| v.strip_suffix('"'))
         .filter(|v| !v.is_empty() && !v.contains(['"', '\\']))
         .ok_or_else(|| format!("expected simple quoted string, got {s}").into())
 }
 
-fn list(s: &str) -> Result<Vec<&str>> {
+pub(super) fn list(s: &str) -> Result<Vec<&str>> {
     let v = s
         .strip_prefix('[')
         .and_then(|v| v.strip_suffix(']'))
@@ -45,7 +50,7 @@ fn list(s: &str) -> Result<Vec<&str>> {
         .collect())
 }
 
-fn number(s: &str) -> Result<f64> {
+pub(super) fn number(s: &str) -> Result<f64> {
     let n: f64 = s.parse()?;
     if !n.is_finite() {
         return Err("non-finite characterization parameter".into());
@@ -66,17 +71,36 @@ fn grid(s: &str, unit: f64, min: f64) -> Result<Vec<f64>> {
 }
 
 impl Spec {
-    // Deliberately small flat TOML subset. Reject unsupported fields so a
+    // Deliberately small TOML subset. Reject unsupported fields so a
     // misspelled parameter cannot silently select a default corner.
     pub fn parse(text: &str, path: &Path, ibis: bool) -> Result<Self> {
         let mut fields = BTreeMap::new();
+        let mut section = None;
         for (_, line) in crate::config_lines(text) {
+            if line == "[macro]" && section.is_none() && !ibis {
+                section = Some(BTreeMap::new());
+                continue;
+            }
             let (k, v) = line.split_once('=').ok_or("expected key = value")?;
-            if fields.insert(k.trim(), v.trim()).is_some() {
+            if section
+                .as_mut()
+                .unwrap_or(&mut fields)
+                .insert(k.trim(), v.trim())
+                .is_some()
+            {
                 return Err(format!("duplicate field {k}").into());
             }
         }
-        let mut names = if let Some(v) = fields.remove("cells") {
+        let mac = section.map(MacroSpec::parse).transpose()?;
+        let max_leakage = fields.remove("max_leakage_w").map(number).transpose()?;
+        let max_hidden = fields.remove("max_hidden_j").map(number).transpose()?;
+        let min_slack = fields.remove("min_slack_ps").map(number).transpose()?;
+        if ibis && (max_leakage.is_some() || max_hidden.is_some() || min_slack.is_some()) {
+            return Err("power and STA limits require --liberty".into());
+        }
+        let mut names = if mac.is_some() {
+            vec![]
+        } else if let Some(v) = fields.remove("cells") {
             list(v)?
         } else {
             vec![fields
@@ -96,10 +120,15 @@ impl Spec {
             .remove("netlist")
             .map(|s| Ok::<_, Box<dyn std::error::Error>>(path.parent().unwrap().join(string(s)?)))
             .transpose()?;
-        if deck.is_some() && cells.len() != 1 {
+        if (deck.is_some() && cells.len() != 1 && mac.is_none()) || mac.is_some() && deck.is_none()
+        {
             return Err("netlist requires one cell".into());
         }
-        let v = number(fields.remove("vdd").unwrap_or("1.0"))?;
+        let v = if let Some(m) = &mac {
+            m.nominal()
+        } else {
+            number(fields.remove("vdd").unwrap_or("1.0"))?
+        };
         let mut rails = [v; 3];
         let mut comp = 0.;
         let mut bias = None;
@@ -161,6 +190,10 @@ impl Spec {
         }
         let spec = Self {
             cells,
+            mac,
+            max_leakage,
+            max_hidden,
+            min_slack,
             deck,
             loads,
             slews,

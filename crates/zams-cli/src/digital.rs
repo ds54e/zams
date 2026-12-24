@@ -867,6 +867,29 @@ fn finish(mut child: Child, result: Result<()>) -> Result<()> {
 }
 
 impl PreparedSv {
+    pub(super) fn checkpoint_command(&self) -> Result<String> {
+        let path = &self.program.path;
+        let resolved = if path.components().count() == 1 {
+            on_path(&path.to_string_lossy()).unwrap_or_else(|| path.clone())
+        } else {
+            path.clone()
+        };
+        let engine = if resolved.is_file() {
+            crate::compile::digest(std::io::BufReader::new(std::fs::File::open(resolved)?))?
+        } else {
+            path.display().to_string()
+        };
+        let private = self._dir.0.to_string_lossy();
+        let args = self
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().replace(private.as_ref(), "<scratch>"))
+            .collect::<Vec<_>>();
+        Ok(format!("{engine} {args:?}"))
+    }
+}
+
+impl PreparedSv {
     pub(super) fn with_protocol(mut self, runner: impl HostProtocol + 'static) -> Self {
         self.program.runner = Some(std::sync::Arc::new(runner));
         self

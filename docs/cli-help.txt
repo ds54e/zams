@@ -1,7 +1,7 @@
-# Zams v0.26.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.28.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.26.0
+zams 0.28.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -396,6 +396,7 @@ Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
   --format text|json       Report status or a zams.char/1 envelope
   --audit                  Include raw measurements in the JSON report
   --cold                   Build every point from scratch
+  --sta-context FILE       Check macro slew, load and arrival from OpenSTA JSON
   --strict-external-check  Require a clean OpenSTA or ibischk5 validation
 
 === zams emir --help (exit=0) ===
@@ -814,6 +815,8 @@ Recordings and results
   --min-pulse-ps WIDTH            Reject shorter completed boundary pulses
   --save-at T_PS FILE             Save a new checkpoint at or after T_PS
   --restore FILE                  Resume from a saved checkpoint
+  --branch-stim FILE              Replay #zams.dtl/1 host inputs after the actual cut (or zero)
+  --held-drive                    With --restore, hold digital drives through analog stop
   --incremental                   Reuse a verified coupled prefix (single run)
   --incremental-dir DIR           Cache directory (default .zams/cosim)
   --prefix-time SEC               First sealed boundary at or after SEC (default halfway)
@@ -900,6 +903,7 @@ Usage: zams mismatch dc|ac|tran|stb|hb --netlist FILE [OPTIONS]
 
 === zams study --help (exit=0) ===
 Usage: zams study run STUDY.json --out DIR [--resume] [--threads N]
+       zams study branches MANIFEST --out DIR [--threads N] [--json]
        zams study report DIR [--specs FILE]
        zams study replay DIR --test T --point P --run R
 Run a zams.study/1 manifest with shared process and mismatch draws.
@@ -1102,6 +1106,7 @@ Keep islands, domains, rules, connectmodules, power_rails, vams, auto_connect,
 instance, portable_udn, sample_ps and timing_max_step_ps under structure.
 Use observe.probes for analog nodes and observe.rtl for an array of {name,path}.
 Paths are relative to the DUT. Observations never schedule exchanges.
+Use checks.rnm_drift with {port,max_v} to bound peak absolute DUT voltage error.
 Use checks.setup_hold, checks.pulse ({name,signal,high_ps,low_ps}) and
 checks.non_overlap ({name,a,b,non_overlap_ps}). Report options belong in report
 (worst up to 5, report_only, jitter, adc_spectrum).
@@ -1117,6 +1122,7 @@ Decks, timing and scope
   instance       Override the --top scope for the map or a logic binding.
 
 Port arrays
+  host           Digital input with port, width and MSB-first init string (0/1/x/z).
   d2a, a2d       Bind DUT outputs to analog drives and DUT inputs to receivers.
                  Use port and either node or nodes (LSB first). Port paths are
                  relative to --top, including real and inferred bindings.

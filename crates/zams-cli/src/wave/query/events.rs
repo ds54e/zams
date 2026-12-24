@@ -125,7 +125,7 @@ pub(super) fn query(mut args: impl Iterator<Item = String>) -> Result<()> {
         || !matches!(edge, "rising" | "falling" | "any")
         || !matches!(
             dir,
-            None | Some("a2d" | "d2a" | "a2d_real" | "d2a_real" | "observe")
+            None | Some("host" | "a2d" | "d2a" | "a2d_real" | "d2a_real" | "observe")
         )
     {
         return Err("invalid event query direction, edge or window".into());

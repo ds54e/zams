@@ -475,7 +475,7 @@ fn matrix(design: Design, checkpoint: bool) {
                 let image = format!("{tag}.ckpt");
                 let saved = run(&tag, writer, threads, &["--save-at", design.cut, &image]);
                 parity(&b, &tag, &saved, &cold);
-                assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP3sync=vpi\n"));
+                assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP4sync=vpi\n"));
                 let reader = peers[1 - i];
                 let id = format!("{tag}-on-{}", reader.0);
                 let resumed = run(&id, reader, threads, &["--restore", &image]);

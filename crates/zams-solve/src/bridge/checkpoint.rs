@@ -66,7 +66,29 @@ impl BridgeCheckpoint {
     }
 }
 
+/// Immutable, shareable cut. Each continuation owns its own compatible solver.
+#[derive(Clone, Debug)]
+pub struct BranchPort {
+    pub image: std::sync::Arc<BridgeCheckpoint>,
+    pub at: PhysTime,
+    pub rollbacks: u64,
+}
+
+impl BranchPort {
+    pub fn restore_into(&self, solver: &mut AnalogSolverBridge) -> Result<()> {
+        solver.restore_checkpoint(&self.image)
+    }
+}
+
 impl AnalogSolverBridge {
+    pub fn branch_port(&self) -> Result<BranchPort> {
+        Ok(BranchPort {
+            image: self.capture_checkpoint(true)?.into(),
+            at: self.pinned_time(),
+            rollbacks: self.metrics().rollback_count,
+        })
+    }
+
     // Bind host routing independently of the per-group circuit fingerprints.
     fn routing_hash(&self) -> u64 {
         let mut h = crate::fingerprint::Digest::new();
@@ -128,6 +150,12 @@ impl AnalogSolverBridge {
     /// For a finite poll depth the image also records the speculative mesh
     /// horizons. Up to 65,536 steps beyond the sealed intervals can be replayed.
     pub fn checkpoint(&self) -> Result<BridgeCheckpoint> {
+        self.capture_checkpoint(self.depth != usize::MAX)
+    }
+
+    // Branches must retain speculative work even under unbounded polling:
+    // a later stimulus charges discarded steps against that horizon.
+    fn capture_checkpoint(&self, preserve_lookahead: bool) -> Result<BridgeCheckpoint> {
         if self
             .groups
             .iter()
@@ -166,7 +194,7 @@ impl AnalogSolverBridge {
                 return Err(error("bridge checkpoint exceeds image-size limit"));
             }
         }
-        if self.depth != usize::MAX {
+        if preserve_lookahead {
             let with_stops = tails.iter().any(|tail| !tail.is_empty());
             w.0.extend(if with_stops {
                 LOOKAHEAD_STOPS

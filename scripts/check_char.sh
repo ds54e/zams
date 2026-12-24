@@ -6,7 +6,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 bin=${1:-"$root/target/release/zams"}
 input=${2:-"$root/crates/zams-cli/examples"}
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf -- "${tmp:?}"' EXIT
 
 compare() {
     local mode=$1 spec=$2 name=$3
@@ -29,7 +29,32 @@ TOML
     compare --liberty "$tmp/inv.toml" "$name"
 }
 
-if [[ "$input" == --verify-views ]]; then
+if [[ "$input" == --macro ]]; then
+    spec="$root/crates/zams-cli/examples/macro/cell.toml"
+    echo '{"slew_ps":30,"load_ff":15,"arrival_ps":0}' >"$tmp/context.json"
+    cp "$root/crates/zams-cli/examples/macro/inv.sp" "$tmp/inv.sp"
+    sed 's/20,40/40,20/;s/10,20/20,10/' "$spec" >"$tmp/reversed.toml"
+    for threads in 1 4 12 20; do
+        for mode in warm cold; do
+            args=("$spec")
+            if [[ "$mode" == cold ]]; then args=("$tmp/reversed.toml" --cold); fi
+            stem="$tmp/$mode-$threads"
+            "$bin" char --liberty "${args[@]}" --threads "$threads" --out "$stem.lib" \
+                --sta-context "$tmp/context.json" --strict-external-check --audit --format json >"$stem.json"
+            cmp "$tmp/warm-1.lib" "$stem.lib"
+            python3 - "$tmp/warm-1.json" "$stem.json" <<'PYTHON'
+import json, struct, sys
+def bits(path):
+    with open(path) as f:
+        report = json.load(f, parse_float=lambda x: struct.pack(">d", float(x)))
+    payload = report["payload"]
+    return payload["measurements"], payload["sta"]
+if bits(sys.argv[1]) != bits(sys.argv[2]):
+    sys.exit("raw macro measurements differ")
+PYTHON
+        done
+    done
+elif [[ "$input" == --verify-views ]]; then
     cat > "$tmp/inv.sp" <<'SPICE'
 * Meyer inverter
 .model n nmos level=1 vto=0.32 kp=200u tox=5n

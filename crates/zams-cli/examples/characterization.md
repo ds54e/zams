@@ -69,7 +69,7 @@ to each rail. At each supply corner, the disabled pad current magnitude
 must be at most 1% of the corresponding enabled drive for both data states
 at 25%, 50% and 75% of VDD.
 The validator runs before publication when available. Add
-`--strict-external-check` to require OpenSTA (`sta` or `opensta`) or
+`--strict-external-check` to require OpenSTA 3.1.0 (`sta` or `opensta`) or
 `ibischk5` on PATH. A validator error or warning leaves the previous file intact.
 
 Use `--cold` to rebuild every point. The `--format json` report uses
@@ -81,6 +81,65 @@ change, C1, C2 and input charge. The `pin_charges` array reports the mean
 charge used for each scalar input capacitance in coulombs. Output and meter
 arrays alternate time and sample. IBIS bias rows contain the pulldown, pullup, ground clamp and
 power clamp currents per corner. Waveform arrays alternate time and voltage.
+
+## Conditional input power and macros
+
+The input pin's rise and fall tables contain signed supply energy for
+transitions that leave the output unchanged. Each condition fixes the
+other inputs and, for storage cells, the stored bit. PAD enable transitions
+are reported as `not_characterized`. A DFF clock rise that captures new
+data has zero input energy because the output arc accounts for it.
+
+The data and capture edges occur at three and four stimulus periods.
+The clock supply and load integrals start halfway between those edges.
+The charge measurement still starts at 2.25 periods. The residual rail
+power at the split, integrated over half a period, must fit in 0.01 fJ.
+For passive tables the half spread between extreme loads plus the change
+at 1.5 times the settling window must fit in 3% of the larger of absolute
+energy and 2% of input capacitance times supply voltage squared. A failed
+point is retried once at half step.
+
+Try the [two-supply inverter](macro/cell.toml) from this directory.
+
+```sh
+zams char --liberty macro/cell.toml --out macro.lib --strict-external-check
+echo '{"slew_ps":30,"load_ff":15,"arrival_ps":2}' > point.json
+zams char --liberty macro/cell.toml --out macro.lib --sta-context point.json --format json --audit
+```
+
+Put the netlist, time grid and optional limits before the single `[macro]`
+section. Use SPICE ground 0. The Liberty ground name is vss. The first
+supply sets nominal voltage. List supplies as `name:volts` and signal pins
+as `name:input:supply` or `name:output:supply`. State strings give one bit
+per input in declaration order. For a supply-only deck omit pins, states
+and arcs. A transition pair such as `a:y:01` starts with a low, holds the
+second input high, and measures both directions. Declare both endpoints.
+Use a complete truth table for timing since Zams derives output functions
+from DC levels. Each input and starting state selects one output. An
+unchanged output selects a passive table. Dynamic energy sums all rails
+and is attributed to the characterized pin's supply.
+
+Each DC state reports rail watts, total supply watts and separate input
+watts. Set `nom_temperature` in Celsius to override the deck temperature.
+Macro `gmin` defaults to 1e-12 S. A second solve uses one tenth of that
+value. A change above 1% makes the measurement inconclusive.
+
+OpenSTA 3.1.0 reads the final Liberty bytes. For each declared transition
+pair it checks power at 0.1 transitions/ns and 50% duty, and checks both
+delays and output slews on switching arcs. The default probe uses the
+smallest grid coordinates. A context selects one in-range point for all
+arcs and requires OpenSTA. To extract one from a trusted design, run
+`scripts/sta_macro.sh macro.lib top.v top.sdc top u/a u/y > point.json`
+from the repository root. The script executes the SDC in OpenSTA.
+Use `scripts/check_char.sh /path/to/zams --macro` to compare cold and warm
+Liberty bytes and binary64 readings at 1, 4, 12 and 20 workers.
+
+Optional top-level limits are `max_leakage_w`, `max_hidden_j` and
+`min_slack_ps`. For slack, include `required_ps` in the context. Slack
+equals required time minus input arrival and arc delay. A definite
+violation exits 1. An interval crossing a limit exits 5. Invalid input
+exits 3, a failed solve or rejected library exits 4, and publication
+failure exits 6. Failed checks preserve the previous library.
 
 ## Verify timing views
 

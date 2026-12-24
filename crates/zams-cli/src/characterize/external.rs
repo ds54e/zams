@@ -15,7 +15,7 @@ pub fn validate(text: &str, ibis: bool, name: &str, strict: bool) -> Result<&'st
     if !ibis {
         fs::write(
             stage.0.join("read.tcl"),
-            "read_liberty cell.lib\nputs ZAMSCHAR_LOADED\nexit\n",
+            "read_liberty cell.lib\nputs \"ZAMSCHAR_LOADED [get_name [get_libs *]] [llength [get_lib_cells */*]]\"\nexit\n",
         )?;
     }
     let programs = if ibis {
@@ -24,6 +24,25 @@ pub fn validate(text: &str, ibis: bool, name: &str, strict: bool) -> Result<&'st
         &["sta", "opensta"][..]
     };
     for &program in programs {
+        if !ibis {
+            match Command::new(program)
+                .current_dir(&stage.0)
+                .env("HOME", &stage.0)
+                .arg("-version")
+                .output()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(v)
+                    if v.status.success()
+                        && String::from_utf8_lossy(&v.stdout).trim() == "3.1.0"
+                        && v.stderr.is_empty() => {}
+                _ => {
+                    return Err(
+                        crate::Exit::Inconclusive.error("required validator must be OpenSTA 3.1.0")
+                    )
+                }
+            }
+        }
         let mut cmd = Command::new(program);
         cmd.current_dir(&stage.0);
         if ibis {
@@ -48,13 +67,14 @@ pub fn validate(text: &str, ibis: bool, name: &str, strict: bool) -> Result<&'st
         });
         if !output.status.success()
             || diagnostic
-            || !log.contains(if ibis {
-                "File Passed"
+            || if ibis {
+                !log.contains("File Passed")
             } else {
-                "ZAMSCHAR_LOADED"
-            })
+                let expected = format!("ZAMSCHAR_LOADED zams {}", text.matches("  cell (").count());
+                !log.lines().any(|line| line == expected)
+            }
         {
-            return Err(format!("{program} rejected output\n{log}").into());
+            return Err(crate::Exit::Exec.error(format!("{program} rejected output\n{log}")));
         }
         return Ok(program);
     }
@@ -64,13 +84,15 @@ pub fn validate(text: &str, ibis: bool, name: &str, strict: bool) -> Result<&'st
         "OpenSTA (sta or opensta)"
     };
     if strict {
-        return Err(format!("required validator {missing} not found").into());
+        return Err(
+            crate::Exit::Inconclusive.error(format!("required validator {missing} not found"))
+        );
     }
     let _ = writeln!(
         std::io::stderr(),
-        "char: {missing} unavailable, external validation skipped"
+        "char: {missing} unavailable, NOT_CHECKED"
     );
-    Ok("unavailable")
+    Ok("NOT_CHECKED")
 }
 
 pub(super) fn finite(token: &str) -> Result<f64> {
@@ -487,4 +509,215 @@ pub(super) fn consumption(
     }
     let report = format!(r#"{{"ccs":"{status}","probes":[{}]}}"#, evidence.join(","));
     Ok((status, report))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Context {
+    slew: f64,
+    load: f64,
+    arrival: f64,
+    pub required: Option<f64>,
+}
+impl Context {
+    pub fn parse(src: &str, s: &Spec) -> Result<Self> {
+        let mut j = zams_cli::cosim_config::reader::Json::new(src, "STA context");
+        let (mut slew, mut load, mut arrival, mut required) = (None, None, None, None);
+        j.object(|key, j| {
+            let dest = match key {
+                "slew_ps" => &mut slew,
+                "load_ff" => &mut load,
+                "arrival_ps" => &mut arrival,
+                "required_ps" => &mut required,
+                _ => return Err(format!("unknown context field {key}").into()),
+            };
+            *dest = Some(j.finite()?);
+            Ok(())
+        })?;
+        let slew = slew.ok_or("missing slew_ps")? * 1e-12;
+        let load = load.ok_or("missing load_ff")? * 1e-15;
+        let outside = |axis: &[f64], x| axis.iter().all(|&v| v > x) || axis.iter().all(|&v| v < x);
+        if !j.rest().is_empty()
+            || outside(&s.slews, slew)
+            || outside(&s.loads, load)
+            || s.mac.as_ref().is_none_or(|m| m.arcs.is_empty())
+        {
+            return Err("invalid or out-of-range STA context".into());
+        }
+        Ok(Self {
+            slew,
+            load,
+            arrival: arrival.ok_or("missing arrival_ps")?,
+            required,
+        })
+    }
+}
+
+fn interpolate(axis: &[f64], x: f64, f: impl Fn(usize) -> f64) -> f64 {
+    let b = axis.partition_point(|&v| v < x);
+    if b == 0 || x == axis[b] {
+        return f(b);
+    }
+    let a = b - 1;
+    f(a) + (x - axis[a]) / (axis[b] - axis[a]) * (f(b) - f(a))
+}
+
+fn instance_power(log: &str) -> Result<(f64, f64)> {
+    let power_row = log
+        .lines()
+        .find(|l| l.ends_with(" u"))
+        .ok_or("missing STA power")?;
+    let values = power_row
+        .split_whitespace()
+        .take(4)
+        .map(finite)
+        .collect::<Result<Vec<_>>>()?;
+    if values.len() != 4 {
+        return Err("short STA power row".into());
+    }
+    let (power, leakage) = (values[0], values[2]);
+    Ok((power, leakage))
+}
+
+fn sta_point(stage: &crate::Scratch, tool: &str, mut tcl: String) -> Result<String> {
+    tcl.push_str("report_power -instances u -digits 12\nputs ROUNDTRIP_COMPLETE\nexit\n");
+    fs::write(stage.0.join("point.tcl"), tcl)?;
+    let log = run(stage, tool, &["-exit", "point.tcl"])?;
+    if !log.lines().any(|l| l == "ROUNDTRIP_COMPLETE") {
+        return Err("STA roundtrip incomplete".into());
+    }
+    Ok(log)
+}
+
+pub(super) fn recompute(
+    s: &Spec,
+    m: &super::macro_cell::MacroSpec,
+    report: &mut super::Report,
+    tool: &str,
+    context: Option<Context>,
+) -> Result<()> {
+    let point = context.unwrap_or(Context {
+        slew: s.slews[0],
+        load: s.loads[0],
+        arrival: 0.,
+        required: None,
+    });
+    let stage = crate::Scratch::new()?;
+    fs::write(stage.0.join("cell.lib"), &report.text)?;
+    let mut ports = vec![];
+    let mut connections = vec![];
+    for (i, p) in m.pins.iter().enumerate() {
+        ports.push(format!(
+            "{} p{i}",
+            if p.output { "output" } else { "input" }
+        ));
+        connections.push(format!(".{}(p{i})", p.name));
+    }
+    fs::write(
+        stage.0.join("top.v"),
+        format!(
+            "module top({}); {} u({}); endmodule\n",
+            ports.join(","),
+            m.name,
+            connections.join(",")
+        ),
+    )?;
+    const LINK: &str = "read_liberty cell.lib\nread_verilog top.v\nlink_design top\n";
+    // Static-only macros have no timing path. Exercise their state tables
+    // directly with zero transition density, including supply-only cells.
+    if report.models.is_empty() {
+        for (state, &watts) in m.states.iter().zip(&report.leakage) {
+            let mut tcl = LINK.to_owned();
+            for (i, duty) in state.chars().enumerate() {
+                writeln!(
+                    tcl,
+                    "set_power_activity -input_ports [get_ports p{i}] -density 0 -duty {duty}"
+                )?;
+            }
+            let (_, actual) = instance_power(&sta_point(&stage, tool, tcl)?)?;
+            if (actual - watts).abs() > 1e-12_f64.max(watts.abs() * 2e-5) {
+                return Err(format!("STA leakage mismatch {actual:e} vs {watts:e}").into());
+            }
+            report
+                .sta
+                .push(format!(r#"{{"state":"{state}","static_w":{actual:?}}}"#));
+        }
+    }
+    for model in &report.models {
+        let a = model.arc;
+        let mut tcl = LINK.to_owned();
+        for (i, bit) in m.states[a.before].bytes().enumerate() {
+            if i == a.input {
+                writeln!(tcl,"set_input_transition {} p{i}\nset_power_activity -input_ports [get_ports p{i}] -density 0.1 -duty 0.5",point.slew*1e9)?;
+            } else {
+                let duty = bit - b'0';
+                writeln!(tcl,"set_case_analysis {duty} p{i}\nset_power_activity -input_ports [get_ports p{i}] -density 0 -duty {duty}")?;
+            }
+        }
+        writeln!(tcl, "set_load {} p{}", point.load * 1e12, a.output)?;
+        if !model.hidden {
+            for edge in ["rise", "fall"] {
+                writeln!(tcl,"report_checks -unconstrained -from p{} -{edge}_to p{} -fields {{slew input_pin capacitance}} -digits 15 -no_line_splits",a.input,a.output)?;
+            }
+        }
+        let log = sta_point(&stage, tool, tcl)?;
+        // The text report exposes more digits than report_checks -format json.
+        let mut paths = log
+            .lines()
+            .filter(|l| l.contains(&format!(" u/{} (", m.pins[a.output].name)));
+        let mut expected = 0.;
+        let mut arrivals = vec![];
+        let check = |got: f64, want: f64, tol: f64| -> Result<()> {
+            if !got.is_finite()
+                || !want.is_finite()
+                || (got - want).abs() > tol.max(want.abs() * 2e-5)
+            {
+                return Err(format!("STA mismatch {got:e} vs {want:e}").into());
+            }
+            Ok(())
+        };
+        for grid in &model.samples {
+            let read = |field: fn(&super::macro_cell::Sample) -> f64| {
+                interpolate(&s.slews, point.slew, |i| {
+                    if model.hidden {
+                        field(&grid[i])
+                    } else {
+                        interpolate(&s.loads, point.load, |j| {
+                            field(&grid[i * s.loads.len() + j])
+                        })
+                    }
+                })
+            };
+            expected += read(|p| p.energy) * 0.5e8;
+            if !model.hidden {
+                let line = paths.next().ok_or("missing STA path")?;
+                let row = line
+                    .split_whitespace()
+                    .take(4)
+                    .map(finite)
+                    .collect::<Result<Vec<_>>>()?;
+                if row.len() != 4 {
+                    return Err("short STA path".into());
+                }
+                check(row[0], point.load * 1e12, 1e-9)?;
+                check(row[1], read(|p| p.slew) * 1e9, 1e-8)?;
+                check(row[2], read(|p| p.delay) * 1e9, 1e-8)?;
+                check(row[3], row[2], 1e-8)?;
+                let arrival = point.arrival + row[3] * 1e3;
+                arrivals.push(arrival);
+                if let Some(required) = point.required {
+                    report.checks.limit(
+                        s.min_slack.map(|t| -t),
+                        arrival - required,
+                        row[3].abs() * 1e3 * f64::from(f32::EPSILON),
+                        "negative slack ps",
+                    );
+                }
+            }
+        }
+        let (power, leakage) = instance_power(&log)?;
+        check(leakage, model.leakage, 1e-12)?;
+        check(power, expected, 1e-12)?;
+        report.sta.push(format!(r#"{{"input":"{}","output":"{}","slew_ps":{:?},"load_ff":{:?},"arrival_ps":{arrivals:?},"leakage_w":{leakage:?},"internal_w":{power:?},"expected_w":{expected:?}}}"#,m.pins[a.input].name,m.pins[a.output].name,point.slew*1e12,point.load*1e15));
+    }
+    Ok(())
 }

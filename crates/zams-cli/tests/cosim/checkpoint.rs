@@ -64,7 +64,7 @@ fn matrix(b: &Bench, target: &str, common: &[&str]) {
             &cold,
         );
         let bytes = b.bytes(&state);
-        assert!(bytes.starts_with(b"ZAMSCOSIMCKP3"));
+        assert!(bytes.starts_with(b"ZAMSCOSIMCKP4"));
         assert!(bytes.windows(10).any(|w| w == b"ZAMSBRCKP1"));
         for (backend, exe) in &backends {
             let dest = format!("{backend}-{threads}");
@@ -357,7 +357,7 @@ fn sub_ps_deadline_and_crossing_cuts_resume_with_the_same_budget() {
 // Replace one section and re-sign the envelope so restore exercises semantic
 // checks on otherwise well-framed, checksum-valid test images.
 fn section_range(image: &[u8], section: usize) -> std::ops::Range<usize> {
-    let mut offset = b"ZAMSCOSIMCKP3".len() + 64;
+    let mut offset = b"ZAMSCOSIMCKP4".len() + 64;
     for i in 0..=section {
         let size = u64::from_le_bytes(image[offset..offset + 8].try_into().unwrap()) as usize;
         let start = offset + 8;
@@ -626,7 +626,7 @@ endmodule"#,
                 "{saved:?}"
             );
             parity(&b, &tag, &success(saved), &cold);
-            assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP3"));
+            assert!(b.bytes(&image).starts_with(b"ZAMSCOSIMCKP4"));
             let (reader, bin) = &peers[(idx + 1) % peers.len()];
             let flags = [
                 "--threads",

@@ -2,12 +2,16 @@
 mod adc;
 mod backend;
 use backend::Backend;
+mod branch;
 mod checkpoint;
 mod dpi;
+mod drift;
+mod dtl;
 #[cfg(all(test, unix))]
 mod event_tests;
 mod feedback;
 mod filelist;
+mod held;
 pub(super) mod help;
 mod ie_report;
 mod incremental;
@@ -17,6 +21,7 @@ mod jitter;
 mod layout;
 mod observe;
 mod output;
+pub(crate) mod stim;
 mod timing;
 pub(crate) use islands::address;
 mod map;
@@ -215,6 +220,7 @@ impl Map {
                 .collect::<Vec<_>>()
         };
         let mut inputs = logic(&self.a2d);
+        inputs.extend(self.host.iter().map(|p| p.spec()));
         inputs.extend(self.a2d_real.iter().map(|s| format!("{}:real", s.port)));
         let mut outputs = logic(&self.d2a);
         for d in &self.d2a_real {
@@ -277,7 +283,8 @@ fn harness(
         }
     }
     let d = width(&map.d2a);
-    let a = width(&map.a2d);
+    map.connect_host(&mut connections, &mut checks);
+    let a = map.input_width();
     let mut decl = String::new();
     let mut drive_args = String::new();
     let mut watched_signals = Vec::new();
@@ -627,6 +634,7 @@ struct Circuit<'a> {
     transfers: Vec<map::Transfer>,
     drives: Vec<Option<Logic>>,
     senses: Vec<Logic>,
+    host: stim::Host,
     io: Vec<Participant>,
     pad_count: usize,
     quantum: Tick,
@@ -792,6 +800,7 @@ impl<'a> Circuit<'a> {
             guard.min_span = e.min_span;
             groups[group].guards.push(guard);
         }
+        let host = stim::Host::new(&map.host, &mut labels);
         let mut scalars = ScalarSink {
             max_steps: vec![0.; groups.len()],
             timing: map
@@ -799,7 +808,7 @@ impl<'a> Circuit<'a> {
                 .iter()
                 .map(|req| {
                     timing::Check::bind(req, quantum, |name| {
-                        let slot = labels
+                        let slot = labels[..pads.len()]
                             .iter()
                             .position(|label| label == name)
                             .ok_or_else(|| format!("unknown timing check port {name:?}"))?;
@@ -1014,7 +1023,11 @@ impl<'a> Circuit<'a> {
             solver.set_speculation_depth(64);
             solver.set_post_crossing_prefetch(false);
         }
-        if mode == Mode::Event || scalars.active() || resistances.iter().any(|r| !r.is_empty()) {
+        if !rnm.meters.is_empty()
+            || mode == Mode::Event
+            || scalars.active()
+            || resistances.iter().any(|r| !r.is_empty())
+        {
             for i in 0..resistances.len() {
                 solver.enable_dense_stream(i)?;
             }
@@ -1056,6 +1069,7 @@ impl<'a> Circuit<'a> {
             cross_island_rollbacks: 0,
             noisy,
             voltages,
+            host,
             labels,
             transfers,
             drives: vec![None; n],
@@ -1076,7 +1090,9 @@ impl<'a> Circuit<'a> {
     }
 
     fn needs_dense(&self) -> bool {
-        self.scalars.active() || self.resistances.iter().any(|r| !r.is_empty())
+        !self.rnm.meters.is_empty()
+            || self.scalars.active()
+            || self.resistances.iter().any(|r| !r.is_empty())
     }
 
     fn sample_seal(&mut self) -> Result<()> {
@@ -1130,7 +1146,7 @@ impl<'a> Circuit<'a> {
         }
         let mut row = vec![0.; 1 + self.voltages.len()];
         row.extend(self.drives.iter().map(|v| logic_number(v.unwrap())));
-        row.extend(self.senses.iter().copied().map(logic_number));
+        row.extend(self.inputs().map(logic_number));
         for value in self.rnm.values() {
             row.push(value?);
         }
@@ -1139,10 +1155,10 @@ impl<'a> Circuit<'a> {
 
     fn sense_bits(&self, frame: &mut String) -> Result<()> {
         frame.clear();
-        if self.senses.is_empty() {
+        if self.senses.is_empty() && self.host.bits.is_empty() {
             frame.push('0');
         } else {
-            frame.extend(self.senses.iter().rev().copied().map(digit));
+            frame.extend(self.inputs().rev().map(digit));
         }
         self.rnm.reply(frame)
     }
@@ -1407,6 +1423,7 @@ impl<'a> Circuit<'a> {
                 Ok(self.bridge.solver().group_voltage_at(i, at, node)?)
             })?;
         }
+        self.rnm.latch_drift(Some(tick.0 == 0));
         self.sealed = tick;
         self.sample_seal()
     }
@@ -1429,7 +1446,7 @@ impl<'a> Circuit<'a> {
             self.drives
                 .iter()
                 .map(|v| v.unwrap())
-                .chain(self.senses.iter().copied())
+                .chain(self.inputs())
                 .map(logic_number),
         );
         for value in self.rnm.values() {
@@ -1451,6 +1468,7 @@ fn logic_number(v: Logic) -> f64 {
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Cause {
+    Stim,
     Startup,
     Digital,
     Crossing,
@@ -1937,6 +1955,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--fst-out",
         "--min-pulse-ps",
         "--threads",
+        "--branch-stim",
+        "--held-drive",
         "--restore",
         "--incremental",
         "--incremental-dir",
@@ -1955,7 +1975,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let args = args.into_iter().flat_map(|arg| {
         let switch = matches!(
             arg.as_str(),
-            "--incremental" | "--verify-cold" | "--verify-timing"
+            "--incremental" | "--verify-cold" | "--verify-timing" | "--held-drive"
         );
         std::iter::once(arg).chain(switch.then(|| "on".to_owned()))
     });
@@ -1980,6 +2000,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     };
     add_defines(&mut flags, definitions)?;
+    stim::validate(&flags, save.is_some())?;
+    held::validate(&flags, save.is_some())?;
     incremental::validate(&flags, save.is_some())?;
     for (alias, key) in [
         ("--wave", "--wave-out"),
@@ -2059,8 +2081,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         incremental::run(&session, &decks, &flags, &include_dirs, recording)?
     } else {
         let trial = session.bind(&decks, &flags, recording.save.is_some(), 0)?;
-        let runner = session.prepare_sv(&flags, &include_dirs)?;
-        session.run(&runner, trial, Some(&mut recording))?
+        stim::run(&session, &flags, &include_dirs, trial, &mut recording)?
     };
     crate::outcome::field(
         "structure_sha256",
@@ -2178,7 +2199,7 @@ impl Clock {
                 }
                 let supported = cfg!(unix) && !pipe_only;
                 if let ("auto", Some(path)) = (sync, flags.get("--restore")) {
-                    supported && checkpoint::uses_vpi(path)?
+                    supported && checkpoint::uses_vpi(path).map_err(crate::outcome::input)?
                 } else {
                     supported
                 }
@@ -2484,7 +2505,7 @@ impl Session {
                         ),
                         format!("-DQUANTUM={}", quantum.fs()),
                         format!("-DDRIVES={}", schema.drives),
-                        format!("-DSENSES={}", width(&map.a2d)),
+                        format!("-DSENSES={}", map.input_width()),
                         format!("-DSPLIT={}", u8::from(schema.split)),
                         format!("-DREAL_IN={}", map.a2d_real.len()),
                         format!("-DREAL_OUT={}", schema.real_out),
@@ -2606,6 +2627,8 @@ enum RecordingMode {
 }
 
 pub(crate) struct CliRecording {
+    held_drive: bool,
+    peer: Option<branch::Peer>,
     requested: bool,
     files: Option<output::Recordings>,
     save: Option<checkpoint::Save>,
@@ -2645,6 +2668,10 @@ impl CliRecording {
             )?)
         };
         Ok(Self {
+            held_drive: flags.contains_key("--held-drive"),
+            peer: (save.is_some() || flags.contains_key("--incremental"))
+                .then(|| branch::Peer::new(session, flags, include_dirs))
+                .transpose()?,
             requested: files.is_some(),
             files,
             save,
@@ -2806,7 +2833,7 @@ impl Session {
                 (!flags.contains_key("--no-wave")).then_some(map.observe_sha256.as_str()),
             )?;
         }
-        let floor = if map.jitter.is_some()
+        let mut floor = if map.jitter.is_some()
             && inputs
                 .iter()
                 .any(|(_, _, c)| c.noise_fmax.is_some() && c.noise_scale != 0.)
@@ -2828,7 +2855,8 @@ impl Session {
         } else {
             None
         };
-        let circuit = Circuit::new(inputs, map, stop, mode, quantum, named_islands, flags)?;
+        let mut circuit = Circuit::new(inputs, map, stop, mode, quantum, named_islands, flags)?;
+        stim::bind(self, flags, replay.as_ref(), &mut circuit, floor.as_mut())?;
         Ok(Trial {
             count_phases: flags.contains_key("--phase-counters"),
             floor,
@@ -2868,6 +2896,7 @@ fn exchange(
         mut replay,
         ..
     } = trial;
+    let mut cut = replay.as_ref().map(|r| r.cut.clone());
     let starts = trial.count_phases.then(|| {
         (0..decks.len())
             .map(|i| crate::sim::TransientStart::capture(circuit.bridge.solver().group(i).unwrap()))
@@ -2972,7 +3001,7 @@ fn exchange(
     let scalar_only = recording.is_none();
     let mute = session.vpi && replay.is_some();
     let mut need_canary = map.udn != 0 && !session.vpi;
-    let mut answer = String::with_capacity(circuit.senses.len().max(21));
+    let mut answer = String::with_capacity(map.input_width().max(21));
     let mut xezim_revision = false;
     let mut handle = |output: PeerOutput, reply: &mut Option<Box<dyn Write>>| -> Result<()> {
         let mut dut = |bytes: &[u8], whole_line: bool| -> Result<()> {
@@ -3136,7 +3165,7 @@ fn exchange(
         if let (Some(prefix), Some(answer)) = (&replay, &witness) {
             if !prefix.wire.done() {
                 if external && !awaiting_drives && !renewal {
-                    controller::validate_senses(answer, circuit.senses.len())?;
+                    controller::validate_senses(answer, map.input_width())?;
                 }
                 if !(awaiting_drives || renewal) || !defer(answer)? {
                     session.send_replay_reply(
@@ -3176,6 +3205,7 @@ fn exchange(
             }
             grant = circuit.reserve(stop, Cause::Stop, Some((tick, slice)))?;
             profile.switch(Phase::SvWaitIo);
+            grant = circuit.host.clamp(tick, grant);
             let ack = grant.ack(&mut answer);
             if let Some(save) = &mut save {
                 save.wire.record(frame, ending, ack)?;
@@ -3234,10 +3264,23 @@ fn exchange(
                 }
                 result.deliver_next
             };
+            if replay.is_some() && recording.as_ref().is_some_and(|r| r.held_drive) {
+                replay = None;
+                allowed = None;
+                ipc_exchanges += 1;
+                return Err(held::Detached.into());
+            }
             let staged = save
                 .as_ref()
                 .filter(|s| tick >= s.target)
                 .map(|s| {
+                    cut = Some(
+                        recording
+                            .as_ref()
+                            .and_then(|r| r.peer.as_ref())
+                            .ok_or("missing checkpoint peer")?
+                            .cut(runner, s.target, &circuit)?,
+                    );
                     checkpoint::Staged::capture(
                         &s.path,
                         &key,
@@ -3246,6 +3289,7 @@ fn exchange(
                         deliver_next,
                         log.hash,
                     )
+                    .map_err(crate::outcome::output)
                 })
                 .transpose()?;
             let deadline = match mode {
@@ -3283,37 +3327,32 @@ fn exchange(
                 }
             };
             profile.switch(Phase::SvWaitIo);
-            let ack = match mode {
-                Mode::Sampled => "0",
-                Mode::Event => deadline
-                    .unwrap_or(Grant::new(stop, Cause::Stop))
-                    .ack(&mut answer),
-            };
             if let Some(expected) = witness {
                 *causes.entry(Cause::Replay).or_default() += 1;
-                if expected != ack {
-                    return Err(format!(
-                        "at {} expected ACK {expected:?}, computed {ack:?}",
-                        quantum.display(tick)
-                    )
-                    .into());
-                }
+                stim::verify(deadline, mode, stop, &expected, tick, quantum)?;
             }
+            let deadline = deadline.map(|g| circuit.host.clamp(tick, g));
+            let ack = stim::ack(deadline, mode, stop, &mut answer);
             if let Some(save) = &mut save {
                 save.wire.record(frame, ending, ack)?;
             }
             if let Some(staged) = staged {
-                staged.publish(
-                    &save.take().unwrap(),
-                    checkpoint::Recordings {
-                        wave: wave.as_mut().ok_or("missing checkpoint wave")?,
-                        log: &mut log,
-                        wave_path: wave_file.as_deref().ok_or("missing checkpoint wave path")?,
-                        event_path: event_file
-                            .as_deref()
-                            .ok_or("missing checkpoint event path")?,
-                    },
-                )?;
+                staged
+                    .publish_branch(
+                        &save.take().unwrap(),
+                        checkpoint::Recordings {
+                            wave: wave.as_mut().ok_or("missing checkpoint wave")?,
+                            log: &mut log,
+                            wave_path: wave_file
+                                .as_deref()
+                                .ok_or("missing checkpoint wave path")?,
+                            event_path: event_file
+                                .as_deref()
+                                .ok_or("missing checkpoint event path")?,
+                        },
+                        &cut.as_ref().ok_or("missing cut")?.encode(),
+                    )
+                    .map_err(crate::outcome::output)?;
                 if recording
                     .as_ref()
                     .is_some_and(|r| matches!(r.mode, RecordingMode::Publish))
@@ -3362,9 +3401,11 @@ fn exchange(
             circuit.observe(&events, &mut log)?;
             interval = row.map(|row| (row, events));
             profile.switch(Phase::SvWaitIo);
+            circuit.host.open(tick, &mut log)?;
             circuit.sense_bits(&mut answer)?;
+            circuit.rnm.latch_drift(None);
             if external {
-                controller::validate_senses(&answer, circuit.senses.len())?;
+                controller::validate_senses(&answer, map.input_width())?;
             }
             if let Some(save) = &mut save {
                 save.wire.record(frame, ending, &answer)?;
@@ -3407,6 +3448,12 @@ fn exchange(
             }
             Ok(())
         })
+    };
+    let result = match result {
+        Err(e) if e.is::<held::Detached>() => {
+            held::advance(session, &mut circuit, wave.as_mut(), &mut log)
+        }
+        other => other,
     };
     if need_canary {
         return Err(format!(
@@ -3458,6 +3505,12 @@ fn exchange(
             .iter()
             .flat_map(|t| t.verdicts(quantum))
             .collect();
+        drift::report(
+            map,
+            &circuit.rnm.meters,
+            &mut checks,
+            recording.is_some().then_some(&mut *out),
+        )?;
         if observations.overflow {
             let mut check = crate::outcome::Check::new(
                 "observe_overflow",
@@ -3536,6 +3589,10 @@ fn exchange(
         .map(|i| circuit.bridge.solver().group(i).unwrap().stats.lte_rejected)
         .sum();
     profile.report(out, lte_rejections)?;
+    circuit.host.report(&causes, out)?;
+    if let Some(cut) = cut {
+        cut.report(circuit.bridge.solver().metrics().rollback_count, out)?;
+    }
     if crate::outcome::json() && !matches!(recording.mode, RecordingMode::Verify) {
         if !circuit.scalars.timing.is_empty() {
             let details = circuit
@@ -3880,9 +3937,9 @@ mod tests {
             ("--sv-backend".into(), "icarus".into()),
             ("--restore".into(), file.to_string_lossy().into_owned()),
         ]);
-        fs::write(&file, b"ZAMSCOSIMCKP3abcdef123sync=vpi\n")?;
+        fs::write(&file, b"ZAMSCOSIMCKP4abcdef123sync=vpi\n")?;
         assert!(!Clock::from_flags(&flags)?.vpi);
-        fs::write(&file, b"ZAMSCOSIMCKP3sync=vpi\n")?;
+        fs::write(&file, b"ZAMSCOSIMCKP4sync=vpi\n")?;
         assert!(Clock::from_flags(&flags)?.vpi);
         Ok(())
     }

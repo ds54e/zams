@@ -229,6 +229,100 @@ fn combinational(b: &mut Bench, j: Probe) -> Result<(Trace, Window)> {
     ))
 }
 
+#[derive(Clone, Copy)]
+struct Hidden {
+    pin: usize,
+    mask: usize,
+    q: Option<bool>,
+    edges: [bool; 2],
+}
+
+fn hidden_arcs(c: Cell) -> Vec<Hidden> {
+    let mut arcs = vec![];
+    for State { mask, q } in states(c) {
+        for pin in 0..c.pins.len() {
+            let bit = 1 << pin;
+            if mask & bit != 0 {
+                continue;
+            }
+            let mut edges = [true; 2];
+            if let Some(q) = q {
+                let capture = pin == 1 && q != (mask & 1 != 0);
+                if c.name == "LATCH" && (capture || pin == 0 && mask & 2 != 0) {
+                    continue;
+                }
+                edges[0] = !capture;
+            } else if c.name == "PAD" {
+                if pin != 0 || mask != 0 {
+                    continue;
+                }
+            } else if (c.logic)(mask) != (c.logic)(mask | bit) {
+                continue;
+            }
+            arcs.push(Hidden {
+                pin,
+                mask,
+                q,
+                edges,
+            });
+        }
+    }
+    arcs
+}
+
+fn hidden_energy(
+    b: &mut Bench,
+    h: Hidden,
+    rise: bool,
+    slew: f64,
+    leaks: &[Leakage],
+    cap: f64,
+) -> Result<(f64, f64)> {
+    let s = b.spec;
+    let v = s.rails[0];
+    let ramp = s.ramp(slew);
+    let bit = 1 << h.pin;
+    let before = h.mask | if rise { 0 } else { bit };
+    let after = before ^ bit;
+    let (inputs, w) = if let Some(q) = h.q {
+        let (inputs, w) = sequential::hidden(b, h.pin, before, q, ramp);
+        (inputs.to_vec(), w)
+    } else {
+        let mut inputs = b.static_inputs(before, v);
+        inputs[h.pin] = Source::Pwl(b.edge(ramp, ramp, v, rise));
+        (inputs, Window::ramp(s, ramp, h.pin))
+    };
+    let low = s.loads.iter().copied().reduce(f64::min).unwrap();
+    let high = s.loads.iter().copied().reduce(f64::max).unwrap();
+    let mut measure = |load, extra, step| -> Result<f64> {
+        let stop = w.stop + extra;
+        let t = b.transient(v, &inputs, Fixture::Load(load), Window { stop, step, ..w })?;
+        Ok(t.energy
+            - lookup(leaks, before, h.q).rail * (w.mid - w.energy_from)
+            - lookup(leaks, after, h.q).rail * (stop - w.mid))
+    };
+    for step in [w.step, w.step / 2.] {
+        let a = measure(low, 0., step)?;
+        let b = if high == low {
+            a
+        } else {
+            measure(high, 0., step)?
+        };
+        let extended = measure(low, 0.5 * s.settle, step)?;
+        let center = (a + b) * 0.5;
+        let radius = (a - b).abs() * 0.5 + (a - extended).abs();
+        if radius <= 0.03 * center.abs().max(0.02 * cap * v * v) {
+            return Ok((center, radius));
+        }
+        if step != w.step {
+            return Err(crate::Exit::Inconclusive.error(format!(
+                "unsettled hidden energy or load dependence: {a:e}, {b:e}, extended {extended:e} J"
+            )));
+        }
+    }
+    unreachable!()
+}
+
 // DFF data and PAD enable have no propagation arc.
 fn extra_charge(b: &mut Bench, pin: usize, slew: f64, load: f64, leaks: &[Leakage]) -> Result<f64> {
     let v = b.spec.rails[0];
@@ -295,14 +389,20 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
     } else {
         j.masks()
     };
-    let mut leak = 0.;
-    let mut gate = [0.; 2];
-    let mut accumulate = |i: usize, state: &Leakage, dt: f64| {
-        leak += state.rail * dt;
-        gate[i] += state.gate[j.arc.pin] * dt;
-    };
     let initial = lookup(leaks, before, seq.then_some(!j.rise));
     let final_state = lookup(leaks, after, seq.then_some(j.rise));
+    // Bound residual energy through the half-period before capture to 0.01 fJ.
+    if clock_arc && (t.initial_power - initial.rail).abs() * (w.mid - w.energy_from) > 1e-17 {
+        return Err(crate::Exit::Inconclusive.error(format!(
+            "unsettled data edge at clock energy boundary: {} vs {} W",
+            t.initial_power, initial.rail
+        )));
+    }
+    let leak = initial.rail * (w.mid - w.energy_from) + final_state.rail * (w.stop - w.mid);
+    let mut gate = [0.; 2];
+    let mut accumulate = |i: usize, state: &Leakage, dt: f64| {
+        gate[i] += state.gate[j.arc.pin] * dt;
+    };
     if clock_arc {
         // The data edge precedes the clock edge by one period.
         let data = 0.75 * w.mid;
@@ -340,7 +440,23 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
         )
         .into());
     }
-    let internal = t.energy - leak - if j.rise { j.load * v * dv } else { 0. };
+    // Only remove the load charge delivered inside the energy window.
+    // The earlier CCS trace can still include conditioning feedthrough.
+    let energy_swing = if clock_arc {
+        let i = t.output.partition_point(|p| p.0 < w.energy_from);
+        let (a, x) = t.output[i - 1];
+        let (b, y) = t.output[i];
+        t.output.last().unwrap().1 - (x + (y - x) * (w.energy_from - a) / (b - a))
+    } else {
+        dv
+    };
+    let internal = t.energy
+        - leak
+        - if j.rise {
+            j.load * v * energy_swing
+        } else {
+            0.
+        };
     let audit = if s.audit {
         let raw = [
             j.slew,
@@ -390,7 +506,7 @@ fn numbers(v: impl Iterator<Item = f64>) -> String {
         .join(", ")
 }
 
-fn table(
+pub(super) fn table(
     out: &mut String,
     kind: &str,
     template: &str,
@@ -458,8 +574,12 @@ fn constraints(out: &mut String, s: &Spec, c: Cell, load: f64, slews: &[f64]) ->
     Ok(n)
 }
 
-fn library(s: &Spec, slews: &[f64], loads: &[f64]) -> String {
-    let mut out=format!("library (zams) {{\n  delay_model : table_lookup;\n  time_unit : \"1ns\";\n  voltage_unit : \"1V\";\n  current_unit : \"1mA\";\n  leakage_power_unit : \"1nW\";\n  capacitive_load_unit (1,pf);\n  nom_voltage : {0};\n  voltage_map (VDD, {0});\n  slew_derate_from_library : {1};\n",s.rails[0],s.derate);
+pub(super) fn library(s: &Spec, slews: &[f64], loads: &[f64]) -> String {
+    let mut out=format!("library (zams) {{\n  delay_model : table_lookup;\n  time_unit : \"1ns\";\n  voltage_unit : \"1V\";\n  current_unit : \"1mA\";\n  leakage_power_unit : \"1nW\";\n  capacitive_load_unit (1,pf);\n  nom_voltage : {};\n",s.rails[0]);
+    if s.mac.is_none() {
+        writeln!(out, "  voltage_map (VDD, {});", s.rails[0]).unwrap();
+    }
+    writeln!(out, "  slew_derate_from_library : {};", s.derate).unwrap();
     for edge in ["rise", "fall"] {
         writeln!(out,"  input_threshold_pct_{edge} : 50;\n  output_threshold_pct_{edge} : 50;\n  slew_lower_threshold_pct_{edge} : {};\n  slew_upper_threshold_pct_{edge} : {};",s.lo*100.,s.hi*100.).unwrap();
     }
@@ -490,6 +610,7 @@ fn library(s: &Spec, slews: &[f64], loads: &[f64]) -> String {
     ] {
         writeln!(out,"  {group}_template ({name}) {{\n    variable_1 : {v1};\n    variable_2 : {v2};\n    index_1 (\"{a}\");\n    index_2 (\"{index}\");\n  }}").unwrap();
     }
+    writeln!(out, r#"  power_lut_template (passive) {{ variable_1 : input_transition_time; index_1 ("{a}"); }}"#).unwrap();
     out.push_str("  output_current_template (ccs) {\n    variable_1 : input_net_transition;\n    variable_2 : total_output_net_capacitance;\n    variable_3 : time;\n  }\n");
     out
 }
@@ -505,6 +626,9 @@ pub fn generate(s: &Spec) -> Result<Report> {
         {
             return Err("nonmonotone rounded Liberty axis".into());
         }
+    }
+    if let Some(m) = &s.mac {
+        return super::macro_cell::generate(s, m);
     }
     let mut report = Report {
         text: library(s, &slews, &loads),
@@ -522,6 +646,7 @@ pub fn generate(s: &Spec) -> Result<Report> {
         )
         .unwrap();
         for l in &leaks {
+            report.checks.limit(s.max_leakage, l.power, 0., "leakage W");
             let mut condition = when(c, l.state.mask, None);
             if let Some(q) = l.state.q {
                 condition.push_str(if q { " & iq" } else { " & !iq" });
@@ -684,6 +809,43 @@ pub fn generate(s: &Spec) -> Result<Report> {
             writeln!(out, "      capacitance : {cap:.14e};").unwrap();
             if pin == "clk" {
                 out.push_str("      clock : true;\n");
+            }
+            for h in hidden_arcs(c).into_iter().filter(|h| h.pin == i) {
+                let mut condition = when(c, h.mask, Some(i));
+                if let Some(q) = h.q {
+                    condition.push_str(if q { " & iq" } else { " & !iq" });
+                }
+                writeln!(out, "      internal_power () {{ when : \"{condition}\";").unwrap();
+                for (k, name) in ["rise_power", "fall_power"].into_iter().enumerate() {
+                    let (values, n) = sweep(s, c, &slews, |b, &slew| {
+                        if !h.edges[k] {
+                            return Ok((0., 0.));
+                        }
+                        hidden_energy(b, h, k == 0, slew, &leaks, cap * 1e-12)
+                    })?;
+                    report.fallbacks += n;
+                    table(
+                        out,
+                        name,
+                        "passive",
+                        slews.len(),
+                        values.iter().map(|p| p.0 * 1e12),
+                    );
+                    for &(value, radius) in &values {
+                        report.checks.limit(s.max_hidden, value, radius, "hidden J");
+                    }
+                    if s.audit {
+                        for (&slew, &(energy, radius)) in slews.iter().zip(&values) {
+                            report.hidden.push(format!(r#"{{"cell":"{}","pin":"{pin}","when":"{condition}","edge":"{name}","slew":{slew:?},"energy":{energy:?},"radius":{radius:?}}}"#,c.name));
+                        }
+                    }
+                }
+                out.push_str("      }\n");
+            }
+            if c.name == "PAD" && pin == "en" {
+                report
+                    .warnings
+                    .push("PAD en three-state power not_characterized".into());
             }
             if pin == "d" {
                 report.fallbacks += constraints(out, s, c, *loads.last().unwrap(), &slews)?;

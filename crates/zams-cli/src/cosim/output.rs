@@ -80,7 +80,7 @@ fn event_header(bytes: &[u8]) -> bool {
         Some(_) => return false,
         None => time,
     };
-    matches!(direction, "a2d" | "d2a" | "a2d_real" | "d2a_real")
+    matches!(direction, "host" | "a2d" | "d2a" | "a2d_real" | "d2a_real")
         && tick.bytes().all(|c| c.is_ascii_digit())
         && tick.parse::<u64>().is_ok()
 }
@@ -323,7 +323,10 @@ impl Recordings {
             }
         }
         if files.outputs().any(|f| f.prior.is_some()) {
-            let inputs = digital_inputs(flags, include_dirs, None)?;
+            let mut inputs = digital_inputs(flags, include_dirs, None)?;
+            if let Some(path) = flags.get("--branch-stim") {
+                inputs.insert(Path::new(path).canonicalize()?);
+            }
             for file in files.outputs() {
                 if inputs
                     .iter()
@@ -409,6 +412,15 @@ pub(super) fn digital_inputs(
     include_dirs: &[PathBuf],
     manifest: Option<&Path>,
 ) -> Result<BTreeSet<PathBuf>> {
+    source_inputs(flags, include_dirs, manifest, true)
+}
+
+pub(super) fn source_inputs(
+    flags: &Flags,
+    include_dirs: &[PathBuf],
+    manifest: Option<&Path>,
+    protect_outputs: bool,
+) -> Result<BTreeSet<PathBuf>> {
     let mut inputs = BTreeSet::new();
     if let Some(manifest) = manifest {
         inputs.extend(zams_vams::VerylProject::source_files(manifest)?);
@@ -442,7 +454,9 @@ pub(super) fn digital_inputs(
     }
     let project = sv_files(flags, include_dirs)?;
     let mut dirs = project.includes;
-    dirs.push(PathBuf::from("."));
+    if protect_outputs {
+        dirs.push(PathBuf::from("."));
+    }
     dirs.extend(
         project
             .sources
@@ -465,7 +479,9 @@ pub(super) fn digital_inputs(
             if !include
                 && !prefix.strip_suffix('(').is_some_and(|s| {
                     let s = s.trim_end();
-                    s.ends_with("$readmemh") || s.ends_with("$readmemb") || s.ends_with("$fopen")
+                    s.ends_with("$readmemh")
+                        || s.ends_with("$readmemb")
+                        || (protect_outputs && s.ends_with("$fopen"))
                 })
             {
                 continue;

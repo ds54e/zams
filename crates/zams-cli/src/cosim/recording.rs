@@ -32,6 +32,9 @@ impl Circuit<'_> {
     ) -> Result<()> {
         let quantum = self.quantum;
         let mut observe = |group: usize, segment: &CommittedSegment<'_>| -> Result<()> {
+            for meter in &mut self.rnm.meters {
+                meter.sample(group, segment, events)?;
+            }
             self.resistances[group].check_segment(segment)?;
             self.scalars.sample_segment(group, segment, quantum);
             Ok(())
@@ -51,7 +54,11 @@ impl Circuit<'_> {
         let mut changes = events.iter().peekable();
         let mut emit = |time, row_at, values: &[f64]| -> Result<()> {
             while let Some(event) = changes.next_if(|e| e.at <= row_at) {
-                let index = event.slot as usize - self.drives.len();
+                // RNM slots follow the analog senses. Host latches exist only in the row.
+                let mut index = event.slot as usize - self.drives.len();
+                if index >= self.senses.len() {
+                    index += self.host.bits.len();
+                }
                 row[sense_offset + index] = match &event.drive.value {
                     AmsValue::Norton { j, .. } => *j,
                     v => logic_number(Logic::from_value(v)?),

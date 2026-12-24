@@ -14,7 +14,7 @@ mod eenet;
 mod lanes;
 #[cfg(test)]
 mod slice_tests;
-pub use checkpoint::BridgeCheckpoint;
+pub use checkpoint::{BranchPort, BridgeCheckpoint};
 mod norton_net;
 pub use norton_net::{norton_sum, NortonDriver, NortonNet};
 mod norton;

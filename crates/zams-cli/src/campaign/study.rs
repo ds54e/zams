@@ -1,6 +1,8 @@
 //! Shared-draw studies with raw capture ledgers and read-only reduction.
 use super::*;
 use zams_cli::cosim_config::reader::Json;
+#[path = "study/branches.rs"]
+mod branches;
 #[path = "study/manifest.rs"]
 mod manifest;
 use manifest::*;
@@ -18,6 +20,7 @@ use storage::{Location, Snapshot};
 use zams_cli::campaign::LedgerReader;
 
 const HELP: &str = "Usage: zams study run STUDY.json --out DIR [--resume] [--threads N]
+       zams study branches MANIFEST --out DIR [--threads N] [--json]
        zams study report DIR [--specs FILE]
        zams study replay DIR --test T --point P --run R
 Run a zams.study/1 manifest with shared process and mismatch draws.
@@ -448,6 +451,11 @@ fn revised(mut original: Study, src: &str) -> Result<Study> {
     Ok(original)
 }
 pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
+    if let [cmd, rest @ ..] = args {
+        if cmd == "branches" {
+            return branches::run(rest);
+        }
+    }
     if args.iter().any(|a| crate::help::is_help(a)) {
         writeln!(
             crate::outcome::stdout(),

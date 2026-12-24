@@ -34,7 +34,7 @@ fn split_real(mode: &str) {
                     &[&options[..], &backend, &flags].concat(),
                 );
                 if sync == "vpi" {
-                    assert!(b.bytes(&id).starts_with(b"ZAMSCOSIMCKP3sync=vpi\n"));
+                    assert!(b.bytes(&id).starts_with(b"ZAMSCOSIMCKP4sync=vpi\n"));
                 }
                 let other = if sync == "sv" { "vpi" } else { "sv" };
                 let reject = ["--sync", other, "--restore", &id];

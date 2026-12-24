@@ -6,7 +6,8 @@ const SECTIONS: &[(&str, &[&str])] = &[
     (
         "structure/ports",
         &[
-            "a2d", "d2a", "io", "inout", "acmi", "a2d_real", "d2a_real", "io_real", "io_udn",
+            "host", "a2d", "d2a", "io", "inout", "acmi", "a2d_real", "d2a_real", "io_real",
+            "io_udn",
         ],
     ),
     (
@@ -27,7 +28,10 @@ const SECTIONS: &[(&str, &[&str])] = &[
     ),
     ("structure/captures", &["adc"]),
     ("observe", &["rtl", "probes"]),
-    ("checks", &["setup_hold", "pulse", "non_overlap"]),
+    (
+        "checks",
+        &["setup_hold", "pulse", "non_overlap", "rnm_drift"],
+    ),
     (
         "report",
         &["worst", "report_only", "jitter", "adc_spectrum"],

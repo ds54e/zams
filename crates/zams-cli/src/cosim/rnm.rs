@@ -26,6 +26,7 @@ struct Feedback {
 }
 #[derive(Clone)]
 pub(super) struct Rnm {
+    pub meters: Vec<super::drift::Meter>,
     feedback: Vec<(usize, usize, Feedback)>,
     first: usize,
     udn_words: usize,
@@ -42,6 +43,12 @@ impl Rnm {
         first: usize,
         mut receivers: Receivers<'a>,
     ) -> Result<(Self, Vec<(usize, NortonPortId)>)> {
+        for name in map.rnm_drift.keys() {
+            if !map.a2d_real.iter().any(|s| &s.port == name) {
+                return Err(format!("unknown rnm_drift receiver {name}").into());
+            }
+        }
+        let mut meters = vec![];
         let mut ports = vec![];
         let mut senses = Vec::new();
         let first_udn_sense = map.a2d_real.len() - map.udn;
@@ -73,6 +80,13 @@ impl Rnm {
                 sense.slope,
             )?;
             ports.push((i, id));
+            meters.push(super::drift::Meter::new(
+                i,
+                first + index,
+                [node, reference],
+                sense,
+                map.rnm_drift.get(&sense.port).copied(),
+            ));
             senses.push((sense.port.clone(), None));
         }
         let mut drives = Vec::new();
@@ -175,6 +189,7 @@ impl Rnm {
         Ok((
             Self {
                 first,
+                meters,
                 feedback,
                 udn_words: map.d2a_real[first_udn..]
                     .iter()
@@ -212,6 +227,19 @@ impl Rnm {
             solver.bind_norton_port_with_mode(group, index.try_into()?, port, driver, mode)?;
         }
         Ok(())
+    }
+
+    pub fn latch_drift(&mut self, seal: Option<bool>) {
+        for (m, (_, bits)) in self.meters.iter_mut().zip(&self.senses) {
+            if let Some(bits) = bits {
+                let v = f64::from_bits(*bits);
+                if let Some(first) = seal {
+                    m.seal(v, first);
+                } else {
+                    m.reply(v);
+                }
+            }
+        }
     }
 
     pub fn columns(&self) -> impl Iterator<Item = String> + '_ {

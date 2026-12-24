@@ -28,6 +28,7 @@ pub fn condition(b: &Bench, mask: usize, q: bool, ramp: f64) -> ([Source; 2], Wi
     };
     let w = Window {
         start: 2.25 * period,
+        energy_from: 2.25 * period,
         mid,
         stop: mid + ramp / 2. + b.spec.settle,
         step: step(b, ramp),
@@ -51,9 +52,9 @@ pub fn settled(b: &mut Bench, mask: usize, q: bool) -> Result<(Circuit, Vec<f64>
     let target = if q { v } else { 0. };
     for level in [sim.voltage(out), voltage(&x, out)] {
         if (level - target).abs() > 0.01 * v {
-            return Err(
-                format!("unsettled Q={level} V for mask {mask}, expected {target} V").into(),
-            );
+            return Err(crate::Exit::Inconclusive.error(format!(
+                "unsettled Q={level} V for mask {mask}, expected {target} V"
+            )));
         }
     }
     Ok((sim.circuit, x))
@@ -95,6 +96,7 @@ impl Capture {
         clk.extend(b.edge(target, cr, v, !latch || probe.is_none()));
         let window = Window {
             start: 2.25 * period,
+            energy_from: 3.5 * period,
             mid: target,
             stop: target + period + s.settle,
             step: step(b, cr.min(dr)),
@@ -140,4 +142,41 @@ impl Capture {
         }
         Ok(edges)
     }
+}
+
+// Prepare Q independently of the starting data. With clk high, change
+// data after capture, so a falling edge can also see d != iq on a DFF.
+pub fn hidden(b: &Bench, pin: usize, before: usize, q: bool, ramp: f64) -> ([Source; 2], Window) {
+    let v = b.spec.rails[0];
+    let p = (4. * ramp).max(b.spec.settle * 0.5);
+    let mut clk = b.edge(p, ramp, v, true);
+    if before & 2 == 0 {
+        clk.extend(b.edge(2. * p, ramp, v, false));
+    }
+    let high = before & 1 != 0;
+    let mut data = vec![];
+    if high != q {
+        data.extend(b.edge(3. * p, ramp, v, high));
+    }
+    if pin == 0 {
+        data.extend(b.edge(4. * p, ramp, v, !high));
+    } else {
+        clk.extend(b.edge(4. * p, ramp, v, before & 2 == 0));
+    }
+    let d = if data.is_empty() {
+        Source::Dc(if high { v } else { 0. })
+    } else {
+        Source::Pwl(data)
+    };
+    (
+        [d, Source::Pwl(clk)],
+        Window {
+            start: 3.5 * p,
+            energy_from: 3.5 * p,
+            mid: 4. * p,
+            stop: 4. * p + ramp / 2. + b.spec.settle,
+            step: step(b, ramp),
+            pin,
+        },
+    )
 }

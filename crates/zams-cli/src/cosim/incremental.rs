@@ -218,6 +218,8 @@ pub(super) fn run(
     let files = recording.files.unwrap();
     let verified = if flags.contains_key("--verify-cold") {
         let mut cold = CliRecording {
+            peer: None,
+            held_drive: false,
             requested: false,
             files: Some(private()?),
             save: None,

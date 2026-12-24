@@ -165,7 +165,7 @@ pub(super) fn write(
 ) -> std::io::Result<()> {
     let planes = PLANES
         .replace("@D@", &width(&map.d2a).saturating_sub(1).to_string())
-        .replace("@A@", &width(&map.a2d).saturating_sub(1).to_string());
+        .replace("@A@", &map.input_width().saturating_sub(1).to_string());
     let mut sv = include_str!("dpi.sv.in")
         .replace("endpackage", &format!("{planes}endpackage"))
         .replace("@QUANTUM@", &quantum.fs().to_string())
@@ -182,7 +182,7 @@ pub(super) fn write(
         .replace("@STOP@", &stop.0.to_string())
         .replace("@PERIOD@", &period.to_string())
         .replace("@DRIVES@", &width(&map.d2a).to_string())
-        .replace("@SENSES@", &width(&map.a2d).to_string())
+        .replace("@SENSES@", &map.input_width().to_string())
         .replace("@SPLIT@", &(!map.io.is_empty()).to_string())
         .replace("@REAL_IN@", &map.a2d_real.len().to_string())
         .replace("@REAL_OUT@", &map.drive_words().count().to_string())

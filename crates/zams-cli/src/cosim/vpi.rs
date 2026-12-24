@@ -119,7 +119,7 @@ impl Session {
         }
         let mut fields = answer.split(' ');
         let bits = fields.next().unwrap();
-        let senses = width(&self.map.a2d);
+        let senses = self.map.input_width();
         if (senses == 0 && bits != "0") || bits.len() != senses.max(1) {
             return Err("invalid replay sense vector".into());
         }

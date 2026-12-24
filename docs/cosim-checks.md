@@ -64,12 +64,87 @@ Use these sections to migrate a flat map. Rename `timing_checks` to `setup_hold`
 <!-- map sections -->
 | Section | Fields |
 | --- | --- |
-| `structure.ports` | `a2d`, `d2a`, `io`, `inout`, `acmi`, `a2d_real`, `d2a_real`, `io_real`, `io_udn` |
+| `structure.ports` | `host`, `a2d`, `d2a`, `io`, `inout`, `acmi`, `a2d_real`, `d2a_real`, `io_real`, `io_udn` |
 | `structure` | `auto_connect`, `instance`, `portable_udn`, `sample_ps`, `timing_max_step_ps`, `islands`, `connectmodules`, `vams`, `power_rails`, `domains`, `rules` |
 | `structure.captures` | `adc` |
 | `observe` | `rtl`, `probes` |
-| `checks` | `setup_hold`, `pulse`, `non_overlap` |
+| `checks` | `setup_hold`, `pulse`, `non_overlap`, `rnm_drift` |
 | `report` | `worst`, `report_only`, `jitter`, `adc_spectrum` |
 <!-- end sections -->
 
 The solver identity `structure_sha256` includes the canonical structure and referenced file digests. The recording layout has a separate `observe_sha256`. Changing a check limit or report does not change the trajectory identity.
+
+## RNM voltage drift
+
+For a real receiver named `sense`, declare
+`"checks":{"rnm_drift":[{"port":"sense","max_v":0.002}]}`.
+The meter evaluates the differential voltage at both ends and any interior
+extremum of each sealed quadratic. It compares that voltage with the solver
+publication (`internal_v`) and the word delivered at the last OPEN (`dut_v`).
+The latter includes any delay until the next digital tick. A declared limit
+applies to the absolute DUT peak in volts. A peak interval wholly at or below
+the limit passes, an interval wholly above fails with exit 1, and an interval
+straddling the limit gives exit 5. Undeclared ports report `NOT_CHECKED`.
+
+## Checkpoint probes
+
+Regenerate older images with `cosim --save-at PS FILE`. CKP4 records both
+the requested tick and the first sealed exchange at or after it. Multiply
+by `branch.tick_fs` for femtoseconds. The branch rollback count excludes
+the prefix. Plain `--restore FILE` permits HDL suffix edits and replays
+the HDL prefix from time zero. Only the analog prefix is skipped.
+
+Add `--held-drive` to restore to stop digital execution at the cut.
+The analog solver continues to transient stop with the existing logic
+and RNM drive targets. Crossings still appear in the event log.
+
+## Branch timelines
+
+Declare each host input in the parent map before saving the CKP4 image.
+For example, add `"host":[{"port":"sel","width":2,"init":"00"}]` under
+`structure.ports`. Host inputs have no analog node. The DUT can use them
+to control its outputs. They follow all analog receivers in the sense bus.
+
+Use `cosim --branch-stim FILE` with the original inputs and options.
+For a 1 ps clock and a cut at tick 20, a timeline can contain
+
+```text
+#zams.dtl/1 tick_fs=1000
+21 sel 01
+48 sel 10
+```
+
+The header must match the wire clock. Each subsequent line gives a decimal
+tick, a host port name and an exact-width MSB-first word of 0, 1, x or z.
+Two-state peers accept only 0 and 1. Sort strictly by tick then port name.
+Ticks must be after the actual cut (zero for a cold run), through stop
+inclusive, and on the sample grid in sampled mode. Repeating a held value
+still schedules an exchange and contributes zero to `effective_edges`.
+A header alone requests no changes. Combining a timeline with `--save-at`,
+`--sweep`, `--incremental` or `--held-drive` gives exit 2. A timeline
+with `--restore` also requires the saved peer digest, including HDL and
+literal ROM inputs, to match.
+
+Use `zams study branches study.json --out results --threads 4 --json` to
+run several timelines from one image. Resolve input files relative to the
+manifest. Use the same cosim options as the parent, with string values.
+
+```json
+{
+  "schema": "zams.branches/1",
+  "checkpoint": "parent.ckp",
+  "cosim": {"--netlist":"dut.sp","--sv":"dut.sv","--top":"dut","--connect":"map.json"},
+  "branches": [{"name":"baseline","stim":"empty.dtl"},{"name":"alternate","stim":"change.dtl"}]
+}
+```
+
+Each name selects a new working directory under the output directory.
+Use distinct names made of ASCII letters, digits, dots, underscores or
+hyphens, with no leading dot. Use literal relative HDL output paths
+within that directory. Each worker writes `result.json`, `stderr.log`
+and its own recordings. Rows follow manifest order even if a peer dies.
+For a multi-island parent, include its original `--threads` value in the
+manifest cosim options because CKP4 stores the per-island worker count.
+Save with one thread for maximum fan-out. Every branch prepares a peer
+and replays HDL from zero, so the time saved depends on the cost of the
+analog prefix.

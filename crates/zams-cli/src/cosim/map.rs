@@ -822,6 +822,8 @@ pub(crate) struct Map {
     // Zero denotes a scalar. A one-element array retains its subscript.
     pub(super) udn_shapes: BTreeMap<String, usize>,
     pub(super) d2a_real: Vec<RealDrive>,
+    pub(super) drift_report_only: bool,
+    pub(super) rnm_drift: BTreeMap<String, f64>,
     pub(super) a2d_real: Vec<RealSense>,
     pub(super) declared_rails: Vec<[Option<String>; 2]>,
     pub(super) sample_ps: u64,
@@ -832,6 +834,7 @@ pub(crate) struct Map {
     pub(super) power_rails: Vec<PowerRail>,
     pub(super) timing: Vec<super::timing::Request>,
     pub(super) d2a: Vec<Port>,
+    pub(super) host: Vec<super::dtl::HostPort>,
     pub(super) a2d: Vec<Port>,
     /// Split entries occupy the tails of d2a (out, oe) and a2d (in).
     pub(super) io: Vec<IoModel>,
@@ -1002,6 +1005,8 @@ impl Map {
             portable_udn: false,
             udn_shapes: BTreeMap::new(),
             d2a_real: vec![],
+            drift_report_only: false,
+            rnm_drift: BTreeMap::new(),
             a2d_real: vec![],
             declared_rails: Vec::new(),
             sample_ps: 1,
@@ -1012,6 +1017,7 @@ impl Map {
             power_rails: vec![],
             timing: vec![],
             d2a: vec![],
+            host: vec![],
             a2d: vec![],
             io: vec![],
         };
@@ -1128,6 +1134,13 @@ impl Map {
                     Ok(())
                 })?,
                 "sample_ps" => map.sample_ps = j.number()?.parse()?,
+                "rnm_drift" => {
+                    for (port, limit) in j.array(super::drift::request)? {
+                        if map.rnm_drift.insert(port, limit).is_some() {
+                            return Err("duplicate rnm_drift port".into());
+                        }
+                    }
+                }
                 "setup_hold" | "pulse" | "non_overlap" => {
                     map.timing.extend(j.array(|j| timing_check(j, key))?)
                 }
@@ -1150,6 +1163,7 @@ impl Map {
                 "io_udn" => udn_entries = j.array(|j| parse_pair(j, true))?,
                 "io" => split = j.array(|j| Split::parse(j, false))?,
                 "inout" => wires = j.array(|j| Split::parse(j, true))?,
+                "host" => map.host = j.array(super::dtl::HostPort::parse)?,
                 "a2d" => map.a2d = j.array(Port::parse)?,
                 _ => defaults.field(key, j)?,
             }
@@ -1157,6 +1171,7 @@ impl Map {
                 return Err(format!("trailing data in {key}").into());
             }
         }
+        map.drift_report_only = report_only;
         for req in &mut map.timing {
             req.report_only |= report_only;
         }
@@ -1267,6 +1282,7 @@ impl Map {
                 .iter()
                 .chain(&map.a2d)
                 .map(|p| p.name.as_str())
+                .chain(map.host.iter().map(|p| p.name.as_str()))
                 .chain(
                     split
                         .iter()
@@ -1511,6 +1527,7 @@ impl Map {
         }
         if map.sample_ps == 0
             || map.d2a.is_empty()
+                && map.host.is_empty()
                 && map.a2d.is_empty()
                 && map.d2a_real.is_empty()
                 && map.a2d_real.is_empty()
@@ -1548,6 +1565,7 @@ impl Map {
             .a2d
             .iter()
             .map(|p| &p.name)
+            .chain(map.host.iter().map(|p| &p.name))
             .chain(map.a2d_real.iter().map(|p| &p.port))
         {
             if outputs.contains(name) {

@@ -24,6 +24,7 @@ use std::{
 use zams_vams::VerylProject;
 
 pub(super) struct Controller {
+    pub(super) backend: String,
     pub(super) companion: bool,
     single_celox_sv: bool,
     check_processes: bool,
@@ -190,6 +191,7 @@ pub(super) fn resolve<'a>(
         _ => digital::program(flags, legacy_env, default)?,
     };
     Ok(Some(Controller {
+        backend: backend.to_owned(),
         companion: matches!(backend, "celox" | "veryl"),
         check_processes,
         single_celox_sv: backend == "celox"
@@ -439,7 +441,7 @@ fn bindings(
     args: &mut Vec<OsString>,
     option: &str,
     specs: Option<&str>,
-    ports: &[super::Port],
+    (ports, host): (&[super::Port], &[super::dtl::HostPort]),
     aliases: &BTreeMap<String, String>,
     real: Vec<String>,
     real_words: usize,
@@ -455,10 +457,11 @@ fn bindings(
                     p.nodes.len()
                 )
             })
+            .chain(host.iter().map(|p| p.spec()))
             .chain(real)
             .collect(),
     };
-    let mut logic = super::width(ports);
+    let mut logic = super::width(ports) + host.iter().map(|p| p.init.len()).sum::<usize>();
     let mut words = real_words;
     let mut result = Vec::new();
     for spec in names {
@@ -550,7 +553,7 @@ impl Controller {
             &mut args,
             "--a2d",
             self.inputs.as_deref(),
-            &map.a2d,
+            (&map.a2d, &map.host),
             &aliases,
             map.a2d_real
                 .iter()
@@ -574,7 +577,7 @@ impl Controller {
             &mut args,
             "--d2a",
             self.outputs.as_deref(),
-            &map.d2a,
+            (&map.d2a, &[]),
             &aliases,
             real,
             map.d2a_real.iter().flat_map(|p| p.source.ports()).count(),
