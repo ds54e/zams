@@ -402,7 +402,7 @@ fn expression(s: &str) -> Result<String> {
             return Err(error(format!("unsupported Spectre expression {s}")));
         }
     }
-    Ok(out)
+    Ok(crate::expr::spectre_grouping(out))
 }
 
 struct Params(BTreeMap<String, String>);
@@ -523,7 +523,7 @@ fn source(p: &mut Params) -> Result<String> {
     if p.0.contains_key("mag") || p.0.contains_key("phase") {
         waveform.push_str(&format!(
             " ac {{{}}} {{{}}}",
-            p.optional("mag", "1")?,
+            p.optional("mag", "0")?,
             p.optional("phase", "0")?
         ));
     }
@@ -881,6 +881,36 @@ fn lower(
 mod tests {
     use super::super::parse_spice_str;
     use super::Result;
+    #[test]
+    fn spectre_s4a_parameter_precedence() -> Result<()> {
+        let c = crate::parse_netlist(
+            "simulator lang=spectre
+parameters a=2**3**2 b=-2**2 c=(2==1<1)
+va (na 0) vsource dc=a
+vb (nb 0) vsource dc=b
+vc (nc 0) vsource dc=c",
+        )?;
+        let x = c.dc(0., &crate::linear::Backend::Auto)?;
+        assert_eq!(
+            ["na", "nb", "nc"].map(|n| x[c.node(n).unwrap().0]),
+            [512., 4., 0.]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_s4b_standalone_phase_is_zero_volts() -> Result<()> {
+        let c = crate::parse_netlist(
+            "simulator lang=spectre
+drive (out 0) vsource dc=0 phase=90
+reference (isolated 0) vsource mag=1",
+        )?;
+        let v = c.node("out").unwrap().0;
+        let ac =
+            c.map_ac_frequencies(&[1e3], None, 1, &crate::linear::Backend::Auto, |p| p.x[v])?;
+        assert_eq!(ac[0], Default::default());
+        Ok(())
+    }
 
     #[test]
     fn mixed_spice_models_bind_by_master_and_preserve_instance_names() -> Result<()> {

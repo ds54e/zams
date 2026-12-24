@@ -144,11 +144,17 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
     let format_json = args.windows(2).any(|p| p == ["--format", "json"]);
     let mut json_out = false;
     let event_query = command == "wave" && sub == "query" && has("--events");
+    if matches!(command.as_str(), "op" | "dc") && has("--cmin") {
+        return Err(
+            "--cmin requires a transient solve because capacitors carry no DC current".into(),
+        );
+    }
     let sweep = has("--sweep");
     let ie_report = has("--ie-report");
     let help = has("--help") || has("-h");
     let native = matches!(command.as_str(), "demo" | "check" | "compat")
-        || command == "why" && (has("--live") || has("--spec"))
+        || command == "why"
+            && (matches!(sub.as_str(), "pex" | "convergence") || has("--live") || has("--spec"))
         || command == "wave" && sub == "summary"
         || command == "sens" && (has("--design") || has("--spef"));
     let mut result = Vec::new();
@@ -538,9 +544,11 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
         .chain(corner_checks)
         .collect::<Vec<_>>()
         .join(",");
+    let extra = entries(r.provenance.iter().map(|(k, v)| (k, v.as_str())));
+    let sep = if extra.is_empty() { "" } else { "," };
     let summary = entries(summary.iter().map(|(k, v)| (k, v.as_str())));
     Ok(format!(
-        r#"{{"schema":"zams.result/2","command":{},"status":"{}","exit_code":{},"provenance":{{"zams_version":"{}","threads":{}}},"summary":{{{summary}}},"runs":[{}],"total_rows":{total_rows},"truncated":{truncated},"checks":[{checks}],"diagnostics":[{}],"artifacts":[{}]}}"#,
+        r#"{{"schema":"zams.result/2","command":{},"status":"{}","exit_code":{},"provenance":{{"zams_version":"{}","threads":{}{sep}{extra}}},"summary":{{{summary}}},"runs":[{}],"total_rows":{total_rows},"truncated":{truncated},"checks":[{checks}],"diagnostics":[{}],"artifacts":[{}]}}"#,
         quoted(command),
         r.exit.status(checked),
         r.exit as u8,

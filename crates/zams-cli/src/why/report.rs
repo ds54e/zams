@@ -11,6 +11,8 @@ use zams_solve::SourceLine;
 #[derive(Default)]
 pub(super) struct Report {
     pub enabled: bool,
+    pub doctor: bool,
+    pub circuit: Option<zams_solve::Circuit>,
     pub netlist: PathBuf,
     pub lines: Vec<zams_solve::SpiceLine>,
     pub behaviors: BehaviorChecks,

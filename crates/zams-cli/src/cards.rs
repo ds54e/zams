@@ -71,6 +71,8 @@ pub(crate) struct Invocation {
 
 #[derive(Default)]
 pub struct Cards {
+    pub stitched: crate::rc::stitch::Origins,
+    pub stitches: Vec<crate::rc::stitch::Request>,
     pub(crate) invocation: Invocation,
     pub(crate) sets: Vec<ParameterOverride>,
     pub(crate) sens_rc: Option<Arc<crate::deck::SensRc>>,
@@ -1636,6 +1638,7 @@ impl Cards {
                         self.lines.extend(lines);
                     }
                 }
+                Action::Stitch(request) => self.stitches.push(request.clone()),
                 Action::Include(edge) => {
                     self.read_include(&edge.resolve(&mut cache.sourcepath)?, stack, cache)?;
                 }
@@ -2103,6 +2106,7 @@ enum Action {
         start: usize,
         end: usize,
     },
+    Stitch(crate::rc::stitch::Request),
     Include(EagerInclude),
     Deferred(IncludeSite),
     Control(ControlBlock, bool),
@@ -2115,7 +2119,10 @@ impl ParsedCards {
         !self.lines.is_empty()
             || self.actions.iter().any(|(_, action)| match action {
                 Action::Control(block, _) => !block.cards.is_empty(),
-                Action::Include(..) | Action::Deferred(_) | Action::RcRun { .. } => true,
+                Action::Stitch(_)
+                | Action::Include(..)
+                | Action::Deferred(_)
+                | Action::RcRun { .. } => true,
             })
     }
 
@@ -2366,6 +2373,12 @@ impl ParsedCards {
                 ".opton" if invocation.sequential => {
                     self.lines.push(card(format!(".option {args}")));
                 }
+                ".dspf_include" => self.record(Action::Stitch(crate::rc::stitch::Request::card(
+                    args,
+                    dir,
+                    source(),
+                    conditional_depth > 0 || !subckts.openings.is_empty(),
+                )?)),
                 _ if is_include(&cmd) || is_bare_include(&cmd, args) => {
                     if conditional_depth > 0 || !subckts.openings.is_empty() {
                         self.record(Action::Deferred((file.clone(), i + 1)));

@@ -382,6 +382,7 @@ fn evaluate(
         check_models(entries, dialect, deck::LoadedDeck::builtin_model_type);
         return Err(e);
     }
+    crate::rc::stitch::substitute(&mut cards, flags)?;
     if batch && controls.is_some() {
         crate::batch_plan::select_control(&mut cards)?;
     }
@@ -808,6 +809,9 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         .err()
         .and_then(|e| e.downcast_ref::<crate::touchstone::NonPassive>());
     if let Err(e) = &result {
+        if e.is::<crate::outcome::CodedError>() {
+            crate::outcome::report().record_error(e.as_ref());
+        }
         let issue = failure(&path, &e.to_string());
         if let Some(entry) = entries
             .iter_mut()

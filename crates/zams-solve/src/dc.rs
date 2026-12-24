@@ -1011,6 +1011,138 @@ impl Circuit {
             && self.channels.is_empty()
     }
 
+    /// Fixed seed order. Do not retain an N by dimension array of guesses.
+    pub fn dc_search_seeds(&self, count: usize) -> impl Iterator<Item = Option<Vec<f64>>> + '_ {
+        let mut base = self.core.init.clone();
+        let mut free = vec![false; base.len()];
+        for &i in &self.core.dc_voltage_rows {
+            free[i] = self.core.representative(Node(i)) == Node(i);
+        }
+        let (mut lo, mut hi) = (0_f64, 0_f64);
+        for (law, index) in self.startup_voltage_sources() {
+            let (_, _, p, n, _) = self.core.linear_branches[law.voltage_term];
+            if let Some((rail, sign)) = circuit_components::grounded_rail(p, n) {
+                let v = sign * self.source_value(DcTerms::CLEAN, index, 0., false);
+                base[rail.0] = v;
+                free[rail.0] = false;
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if lo == hi {
+            hi = 1.;
+        }
+        let mut pairs = Vec::new();
+        if let Ok(blocks) = self.dc_blocks() {
+            for block in blocks {
+                let mut rows: Vec<_> = block.iter().map(|&(_, i)| i).filter(|&i| free[i]).collect();
+                rows.sort_unstable();
+                for pair in rows.windows(2).take(count.saturating_sub(pairs.len())) {
+                    pairs.push((pair[0], pair[1]));
+                }
+            }
+        }
+        // Each free voltage has a distinct prime base in the Halton fill.
+        let mut primes = Vec::new();
+        let mut candidate = 2_usize;
+        for _ in free.iter().filter(|&&v| v) {
+            while primes
+                .iter()
+                .take_while(|&&p| p * p <= candidate)
+                .any(|&p| candidate.is_multiple_of(p))
+            {
+                candidate += 1;
+            }
+            primes.push(candidate);
+            candidate += 1;
+        }
+        (0..count).map(move |k| {
+            if k == 0 {
+                return None;
+            }
+            let mut x = base.clone();
+            for ((_, v), &prime) in x
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, _)| free[*i])
+                .zip(&primes)
+            {
+                *v = match k {
+                    1 => 0.,
+                    2 => {
+                        if hi == 0. {
+                            lo
+                        } else {
+                            hi
+                        }
+                    }
+                    _ if (k - 3) / 2 < pairs.len() => 0.5 * (hi + lo),
+                    _ => {
+                        // Start at a fixed offset to avoid clustering near
+                        // the lower rail for high-dimensional early samples.
+                        let mut index = k - 2 - 2 * pairs.len() + 997;
+                        let mut weight = 1.;
+                        let mut fraction = 0.;
+                        while index > 0 {
+                            weight /= prime as f64;
+                            fraction += weight * (index % prime) as f64;
+                            index /= prime;
+                        }
+                        lo + (hi - lo) * fraction
+                    }
+                };
+            }
+            if k >= 3 {
+                if let Some(&(i, j)) = pairs.get((k - 3) / 2) {
+                    (x[i], x[j]) = if k % 2 == 1 { (lo, hi) } else { (hi, lo) };
+                }
+            }
+            Some(x)
+        })
+    }
+
+    /// Public electrical names survive the addition of a virtual probe,
+    /// even though its extra voltage and branch change the MNA ordering.
+    pub fn named_voltages(&self) -> impl Iterator<Item = (&str, Node)> {
+        self.core.names.iter().map(|(name, &n)| (name, n))
+    }
+
+    pub fn named_branches(&self) -> impl Iterator<Item = (&str, Node)> {
+        self.core
+            .branches
+            .iter()
+            .map(|(name, &n)| (name.as_str(), n))
+    }
+
+    pub fn same_dc_root(&self, a: &[f64], b: &[f64]) -> bool {
+        let [rel, _, abs] = self.newton_tolerances();
+        a.len() == self.core.init.len()
+            && a.len() == b.len()
+            && a.iter().zip(b).enumerate().all(|(i, (a, b))| {
+                (a - b).abs()
+                    <= 10. * (self.storage_state_atol(i, abs) + rel * a.abs().max(b.abs()))
+            })
+    }
+
+    /// Re-evaluate the unlimited full-strength equations, then remove the
+    /// constant -1 sign per branch constraint from the MNA determinant.
+    pub fn dc_root_sign(&self, x: &[f64]) -> Result<i8> {
+        self.validate_dc_guess(x, "dc search")?;
+        let mut w = self.workspace.lock().unwrap();
+        let mut flow = FlowScratch::default();
+        self.terminal_balance_locked(0., x, DcTerms::CLEAN, false, w.native.as_mut(), &mut flow)?;
+        if !self.dc_converged(0., x, DcTerms::CLEAN, &mut w, ResidualCheck::Standard) {
+            return Err(error("DC root failed residual check"));
+        }
+        drop(w);
+        let sign = crate::sparse_lu::determinant_sign(&self.jacobians(0., x)?.0).unwrap_or(0);
+        Ok(if self.core.kvl.len().is_multiple_of(2) {
+            sign
+        } else {
+            -sign
+        })
+    }
+
     fn dc_blocks(&self) -> Result<&Blocks> {
         self.core
             .plans
@@ -1310,6 +1442,15 @@ impl Circuit {
         }
     }
 
+    /// All public nodes in components without a DC reference.
+    pub fn unreferenced_nodes(&self) -> Vec<&str> {
+        let mut sets = circuit_components::Components::new(0);
+        self.dc_voltage_components(false, None, &mut sets);
+        let reference = sets.root(self.core.init.len());
+        self.named_nodes()
+            .filter_map(|(name, n)| (sets.root(n.0) != reference).then_some(name))
+            .collect()
+    }
     fn unreferenced_names(&self, sets: &mut circuit_components::Components) -> Option<String> {
         let reference = sets.root(self.core.init.len());
         let names: Vec<_> = self
@@ -1509,20 +1650,23 @@ impl Circuit {
         } else {
             DcSearch::new(self, t, backend, terms, &stop)
         };
-        if let Some(cache) = self.dcop_cache.as_ref().filter(|_| terms.cold_init) {
-            return cache.get_or_solve(self, t, terms, backend, || {
+        let result = if let Some(cache) = self.dcop_cache.as_ref().filter(|_| terms.cold_init) {
+            cache.get_or_solve(self, t, terms, backend, || {
                 self.dc_attempt(guess, &search, prev_bias, scratch, true)
-            });
-        }
-        let result = self.dc_attempt(guess, &search, prev_bias, scratch, !warm);
-        if warm && result.as_ref().is_err_and(|e| !is_fatal_osdi_error(e)) {
-            // Only restart initialization and nodesets after exhausting the
-            // warm portfolio. Never reset the accepted switch configuration.
-            search.resume()?;
-            search.terms.cold_init = true;
-            return self.dc_attempt(&self.core.init, &search, None, scratch, true);
-        }
-        result
+            })
+        } else {
+            let result = self.dc_attempt(guess, &search, prev_bias, scratch, !warm);
+            if warm && result.as_ref().is_err_and(|e| !is_fatal_osdi_error(e)) {
+                // Only restart initialization and nodesets after exhausting the
+                // warm portfolio. Never reset the accepted switch configuration.
+                search.resume()?;
+                search.terms.cold_init = true;
+                self.dc_attempt(&self.core.init, &search, None, scratch, true)
+            } else {
+                result
+            }
+        };
+        result.inspect(|_| self.clear_dc_failure())
     }
 
     fn dc_attempt(
@@ -1588,7 +1732,15 @@ impl Circuit {
         // On a reducible MNA pattern settle upstream SCCs before downstream loads.
         // A failed local tangent can still be recovered by the full-system paths.
         let direct_newton = |x: &[f64]| {
-            let mut result = self.dc_newton(t, x, backend, terms, stop);
+            let mut result = if self.doctor.is_some() {
+                self.dc_newton_traced(t, x, backend, terms, stop)
+                    .map_err(|(failure, iterate)| {
+                        self.record_direct_failure(t, iterate, terms);
+                        failure.cause
+                    })
+            } else {
+                self.dc_newton(t, x, backend, terms, stop)
+            };
             if let Err(cause) = &mut result {
                 // SCC work can overwrite the failed tangent.
                 self.describe_dc_tangent(cause);
@@ -1661,7 +1813,7 @@ impl Circuit {
         // The first native sweep point has no preceding bias. Try a short
         // shunt ladder in the caller's arenas before cloning models.
         if cold_sweep {
-            let warm = search.warm_start(guess, terms);
+            let warm = self.record_stage("warm_start", || search.warm_start(guess, terms));
             if let Ok(root) = warm {
                 self.workspace.lock().unwrap().dc_stats.stage = 1;
                 return Ok(root);
@@ -1681,9 +1833,28 @@ impl Circuit {
         };
         let plan = backend.limited_workers(inner_workers);
         let run = |worker: &Circuit, index: usize, stop: &AtomicBool, start: Instant, terms| {
+            let before = worker.doctor.as_ref().map(|_| worker.dc_stats().iterations);
             let mut search = DcSearch::new(worker, t, &plan, terms, stop);
             let root = search.lane(guess, index, deferred_cold_scc);
             let elapsed = start.elapsed();
+            if let Some(before) = before {
+                let attempt = RecoveryAttempt {
+                    stage: ["gmin", "sources", "pta", "arclength", "scc"][index % 5],
+                    lane: Some(index),
+                    seed_variant: index / 5,
+                    reached: search.reached,
+                    iterations: worker.dc_stats().iterations.saturating_sub(before),
+                    success: root.is_ok(),
+                    worst: worker.failed_rows().into_iter().next(),
+                };
+                self.doctor
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .pending
+                    .insert(index, attempt);
+            }
             let mut w = self.workspace.lock().unwrap();
             let stats = &mut w.dc_stats.candidates[index];
             stats.attempts += 1;
@@ -1711,7 +1882,10 @@ impl Circuit {
                 crate::linear::parallel(&mut candidates, count, 1, |offset, slot| {
                     if !stops[offset].load(Ordering::Relaxed) {
                         let start = Instant::now();
-                        let result = self.worker_clone().and_then(|worker| {
+                        let result = self.worker_clone().and_then(|mut worker| {
+                            if self.doctor.is_some() {
+                                worker.enable_convergence_trace();
+                            }
                             worker.set_osdi_workers(inner_workers);
                             run(&worker, next + offset, &stops[offset], start, terms).map(
                                 |(root, steps)| {
@@ -1775,6 +1949,13 @@ impl Circuit {
                         }
                         _ => None,
                     };
+                    if let Some(trace) = &self.doctor {
+                        let mut trace = trace.lock().unwrap();
+                        if let Some(mut item) = trace.pending.remove(&index) {
+                            item.success = candidate.is_some();
+                            trace.attempts.push(item);
+                        }
+                    }
                     if let Some((root, steps, iterations, (factors, refactors))) = candidate {
                         let mut w = self.workspace.lock().unwrap();
                         w.dc_stats.steps = steps;
@@ -1798,7 +1979,7 @@ impl Circuit {
             // A warm sweep still has a cold restart. Only after that
             // portfolio also fails may a zero-source ramp choose a root.
             if last_attempt {
-                match self.nested_dc(t, backend, terms, history) {
+                match self.record_stage("nested", || self.nested_dc(t, backend, terms, history)) {
                     Ok(root) => return Ok(root),
                     Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                     Err(_) => (), // Preserve the original portfolio diagnostic.
@@ -1811,9 +1992,9 @@ impl Circuit {
                     let recovery =
                         DcSearch::with_history(self, t, backend, terms, stop, history.clone());
                     let result = if stage == 7 {
-                        recovery.implicit_ptc(guess)
+                        self.record_stage("implicit_ptc", || recovery.implicit_ptc(guess))
                     } else {
-                        recovery.latch_scc(guess)
+                        self.record_stage("latch_scc", || recovery.latch_scc(guess))
                     };
                     self.native_restore(history)?;
                     match result {
@@ -1860,6 +2041,7 @@ struct DcSearch<'a> {
     stop: &'a AtomicBool,
     workers: usize,
     steps: DcSteps,
+    reached: Option<f64>,
     bordered_pivots: usize,
 }
 
@@ -1892,6 +2074,7 @@ impl<'a> DcSearch<'a> {
             stop,
             workers,
             steps: DcSteps::default(),
+            reached: None,
             bordered_pivots: 0,
         }
     }
@@ -2219,6 +2402,7 @@ impl<'a> DcSearch<'a> {
     }
 
     fn reduce_gmin(&mut self, mut x: Vec<f64>, mut g: f64, terms: DcTerms) -> Result<Vec<f64>> {
+        self.reached = Some(g);
         // Count the initial probe if the anchor is already in the probe range.
         let probe_decade = |g: f64| (g <= 1e-6).then(|| (-g.log10()).floor());
         let mut last_probe_decade = probe_decade(g);
@@ -2285,6 +2469,7 @@ impl<'a> DcSearch<'a> {
                 Err(e) => return Err(e),
             };
             if let Some(y) = accepted {
+                self.reached = Some(next);
                 self.steps.gmin += 1;
                 self.circuit
                     .workspace
@@ -2312,6 +2497,7 @@ impl<'a> DcSearch<'a> {
         let mut alpha = 0.;
         let terms = DcTerms { g, ..self.terms };
         let mut x = self.newton(seed, DcTerms { alpha, ..terms })?;
+        self.reached = Some(0.);
         let mut ramp = Ramp::new(step, 1e-6, 0.5);
         for attempt in 0..2048 {
             let next = (alpha + ramp.step).min(1.);
@@ -2325,6 +2511,7 @@ impl<'a> DcSearch<'a> {
                 &mut ramp,
                 attempted,
             )? {
+                self.reached = Some(next);
                 self.steps.sources += 1;
                 self.circuit
                     .workspace
@@ -2894,6 +3081,7 @@ impl<'a> DcSearch<'a> {
                 accepted(param);
                 x = y;
                 lambda = param;
+                self.reached = Some(param);
                 tangent = direction;
                 ds = (1.4 * ds).min(0.5);
                 continue;

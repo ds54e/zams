@@ -9,6 +9,7 @@ pub struct WireTrace {
     integral: f64,
     square: f64,
     pub peak: f64,
+    pub peak_time: f64,
     pub drop_v: f64,
 }
 impl Circuit {
@@ -31,6 +32,7 @@ impl Circuit {
                     integral: 0.,
                     square: 0.,
                     peak: 0.,
+                    peak_time: 0.,
                     drop_v: 0.,
                 }
             })
@@ -98,14 +100,39 @@ impl WireTrace {
         let linear = (q.b + q.a) / 2.;
         self.integral += dt * mean;
         self.square += dt * (mean * mean + linear * linear / 3. + q.a * q.a / 180.);
-        self.peak = self
-            .peak
-            .max(peak(q, current(&step.last)))
-            .max(current(right).abs());
+        let vertex = -0.5 * q.b / q.a;
+        self.sample(step.start, q.c);
+        if vertex > 0. && vertex < 1. {
+            self.sample(step.time_at(vertex), q.at(vertex));
+        }
+        self.sample(step.end, current(&step.last));
+        self.sample(step.end, current(right));
         for end in [self.p, self.n] {
             self.drop_v = self.drop_v.max(peak_voltage(step, right, pad, end));
         }
     }
+    fn sample(&mut self, time: f64, current: f64) {
+        if current.abs() > self.peak || (current.abs() == self.peak && time < self.peak_time) {
+            self.peak = current.abs();
+            self.peak_time = time;
+        }
+    }
+
+    /// Any observed current excess is binding. For IR drop prefer the
+    /// complete replay to coarse interpolation of a ringing package.
+    pub fn merge_replay(&mut self, fine: &Self, replay: &PeakReplay, refined_moments: bool) {
+        self.sample(fine.peak_time, fine.peak);
+        if replay.capped {
+            self.drop_v = self.drop_v.max(fine.drop_v);
+            return;
+        }
+        self.drop_v = fine.drop_v;
+        if refined_moments {
+            self.integral = fine.integral;
+            self.square = fine.square;
+        }
+    }
+
     pub fn moments(&self, duration: f64) -> (f64, f64) {
         // Roundoff in either integral can push a constant current above
         // its own peak. Enforce the physical bounds only on finite results.
@@ -116,6 +143,89 @@ impl WireTrace {
         } else {
             (avg, rms)
         }
+    }
+}
+
+pub struct PeakReplay {
+    pub steps: usize,
+    pub capped: bool,
+}
+
+impl Simulator {
+    /// Follow a private, continuous trajectory so package energy excited by
+    /// a narrow pulse persists after its enclosing coarse step. Report only
+    /// accepted substeps, including the right limit of each switching event.
+    pub fn replay_peaks(
+        &self,
+        stop: f64,
+        visit: impl FnMut(&DenseStep, &[f64]) -> crate::Result<()>,
+    ) -> crate::Result<PeakReplay> {
+        self.with_isolated_replay(self.snapshot()?.as_ref(), &mut None, |sim| {
+            sim.refine_steps(stop, visit)
+        })
+    }
+
+    pub(crate) fn refine_steps(
+        &mut self,
+        stop: f64,
+        mut visit: impl FnMut(&DenseStep, &[f64]) -> crate::Result<()>,
+    ) -> crate::Result<PeakReplay> {
+        // Count rejected trials too. A discontinuity must not exhaust the
+        // entire replay budget by repeatedly bisecting one tiny interval.
+        const MAX_TRIALS: usize = 32_768;
+        const MAX_BISECTIONS: usize = 32;
+        // Small package oscillations can persist below the voltage split
+        // threshold after the channel stops switching.
+        if self.circuit.has_inductors() {
+            let spacing = ((stop - self.time) / 1024.).max(self.config.min_step);
+            self.config.max_step = self.config.max_step.min(spacing);
+        }
+        let mut trials = 0;
+        let mut steps = 0;
+        let floor = self.config.min_step.max((stop - self.time) * 1e-10);
+        while self.time < stop {
+            let left = self.snapshot()?;
+            let mut limit = stop;
+            let mut splits = 0;
+            loop {
+                if trials == MAX_TRIALS {
+                    return Ok(PeakReplay {
+                        steps,
+                        capped: true,
+                    });
+                }
+                trials += 1;
+                let (step, _) = self.step(limit)?;
+                let mid = step.time_at(0.5);
+                let staged = matches!(
+                    step.method,
+                    crate::Method::TrBdf2 | crate::Method::Trapezoidal
+                );
+                if mid > step.start + floor
+                    && mid < step.end
+                    && (self.circuit.split_peak_step(&step.first, &step.last)
+                        || staged && self.circuit.split_peak_step(&step.first, &step.stage))
+                {
+                    if splits == MAX_BISECTIONS {
+                        return Ok(PeakReplay {
+                            steps,
+                            capped: true,
+                        });
+                    }
+                    splits += 1;
+                    self.restore(&left)?;
+                    limit = mid;
+                    continue;
+                }
+                visit(&step, &self.x)?;
+                steps += 1;
+                break;
+            }
+        }
+        Ok(PeakReplay {
+            steps,
+            capped: false,
+        })
     }
 }
 

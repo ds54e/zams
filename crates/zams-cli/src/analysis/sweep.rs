@@ -64,6 +64,7 @@ pub(crate) fn qualify_axes(columns: &[String], axes: &mut [String]) {
 struct Output {
     stable_orbit: bool,
     incomplete: bool,
+    groups: Vec<String>,
     info: Option<super::info::Report>,
     dc_samples: Vec<(f64, Vec<[f64; 2]>)>,
     measurements: Vec<crate::measure::Measurements>,
@@ -173,6 +174,7 @@ impl Output {
         } else if self.info.is_some() {
             return Err("inconsistent sweep info".into());
         }
+        self.groups.extend(table.groups);
         self.measurements.extend(table.measurements);
         let (before, after) = table.diagnostics.split_at(table.columns_at);
         let mut err = io::stderr().lock();
@@ -253,6 +255,20 @@ impl Output {
     ) -> Result<()> {
         if let Some(report) = self.info {
             return report.write(writer);
+        }
+        // Point buffers are committed in sweep order, independent of worker completion.
+        match self.groups.as_slice() {
+            [] => (),
+            [single] => crate::outcome::field("groups", single.clone()),
+            runs => {
+                let summaries = runs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, groups)| format!(r#"{{"index":{index},"groups":{groups}}}"#))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                crate::outcome::field("groups", format!("[{summaries}]"));
+            }
         }
         qualify_axes(&self.columns, &mut axes);
         let mut out = io::BufWriter::new(writer);

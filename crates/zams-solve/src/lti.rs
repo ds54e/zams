@@ -15,6 +15,29 @@ pub use port::PortPoint;
 mod pole_zero;
 pub use pole_zero::PoleZero;
 
+type GroupKeys<'a> = dyn FnMut(&[Arc<str>]) -> std::result::Result<Vec<String>, String> + 'a;
+struct NoiseGroups {
+    names: Vec<Arc<str>>,
+    slot: Vec<usize>,
+}
+impl NoiseGroups {
+    fn new(keys: Vec<String>) -> Self {
+        let mut map = std::collections::BTreeMap::new();
+        for key in &keys {
+            map.insert(key, 0);
+        }
+        let names = map
+            .iter_mut()
+            .enumerate()
+            .map(|(i, (key, index))| {
+                *index = i;
+                Arc::from(key.as_str())
+            })
+            .collect();
+        let slot = keys.iter().map(|key| map[key]).collect();
+        Self { names, slot }
+    }
+}
 pub(super) struct BiasNoise {
     pub(super) p: Node,
     pub(super) n: Node,
@@ -160,6 +183,11 @@ impl DelayStamp {
             values[k] += phase * g;
         }
     }
+}
+
+pub struct FeedbackBias {
+    pub x: Vec<f64>,
+    pub pinned: Vec<bool>,
 }
 
 pub(super) struct FrozenMatrix {
@@ -867,6 +895,39 @@ impl Circuit {
         workers: usize,
         backend: &Backend,
     ) -> Result<Vec<RankedNoisePoint>> {
+        self.noise_sweep_by(frequencies, output, source, top_k, workers, backend, None)
+    }
+    /// Resolve all source labels once, before parallel frequency assembly.
+    pub fn grouped_noise_sweep(
+        &self,
+        frequencies: &[f64],
+        output: (Node, Node),
+        source: &str,
+        workers: usize,
+        backend: &Backend,
+        mut keys: impl FnMut(&[Arc<str>]) -> std::result::Result<Vec<String>, String>,
+    ) -> Result<Vec<RankedNoisePoint>> {
+        self.noise_sweep_by(
+            frequencies,
+            output,
+            source,
+            usize::MAX,
+            workers,
+            backend,
+            Some(&mut keys),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn noise_sweep_by(
+        &self,
+        frequencies: &[f64],
+        output: (Node, Node),
+        source: &str,
+        top_k: usize,
+        workers: usize,
+        backend: &Backend,
+        mut group: Option<&mut GroupKeys<'_>>,
+    ) -> Result<Vec<RankedNoisePoint>> {
         self.validate_noise_sweep(frequencies, workers)?;
         let input = self.drive_rows(source)?;
         let selector = self.output_selector(output)?;
@@ -874,11 +935,13 @@ impl Circuit {
             return Err(error("noise output and reference nodes must be distinct"));
         }
         self.with_phase_sweep(backend, |circuit, bias, matrix| {
+            let ranking = top_k != 0 || group.is_some();
+            let mut groups = None;
             let mut labels = Vec::new();
-            let sources = circuit.noise_at_bias(bias, (top_k != 0).then_some(&mut labels))?;
+            let sources = circuit.noise_at_bias(bias, ranking.then_some(&mut labels))?;
 
             // A scalar total needs no persistent native table or source labels.
-            let scalar = frequencies.len() == 1 && top_k == 0;
+            let scalar = frequencies.len() == 1 && !ranking;
             let mut rows = Vec::new();
             let mut result = Vec::with_capacity(frequencies.len());
             let mut sweep = matrix.frequency_sweep(workers)?;
@@ -902,12 +965,12 @@ impl Circuit {
                     for (instance, tape) in native.iter().enumerate() {
                         for (src, (name, p, n)) in tape.sources().iter().enumerate() {
                             rows.push((circuit.noise_tape_row(*p), circuit.noise_tape_row(*n)));
-                            if top_k != 0 {
+                            if ranking {
                                 labels.push(format!("osdi[{instance}].{name}[{src}]").into());
                             }
                         }
                     }
-                    if top_k != 0 {
+                    if ranking {
                         for (i, t) in native.iter().enumerate() {
                             if t.drain_gate.is_some() {
                                 labels.push(format!("osdi[{i}].corl").into());
@@ -918,6 +981,15 @@ impl Circuit {
                         );
                     }
                 }
+                if let Some(keys) = group.take() {
+                    let keys = keys(&labels).map_err(error)?;
+                    if keys.len() != labels.len() {
+                        return Err(error("missing noise group keys"));
+                    }
+                    groups = Some(NoiseGroups::new(keys));
+                }
+                let (names, slots) = groups.as_ref()
+                    .map_or((&labels, None), |g| (&g.names, Some(&g.slot)));
                 result.extend(sweep.run(
                     chunk,
                     || Ok(NoiseAdjointScratch::new(selector.len())),
@@ -926,12 +998,23 @@ impl Circuit {
                         let h = scratch.solve(lu, matrix.noise_tails(hz), &selector, work)?;
                         let transfer =
                             |p, n| noise_weight(h, p).difference(noise_weight(h, n)).power();
-                        let mut contributions = Vec::new();
+                        let mut contributions: Vec<_> = if slots.is_some() {
+                            (0..names.len()).map(|i| (i, 0.)).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let mut next = 0;
+                        let mut add = |value: f64| {
+                            if let Some(slots) = slots {
+                                contributions[slots[next]].1 += value;
+                                next += 1;
+                            } else if ranking {
+                                contributions.push((contributions.len(), value));
+                            }
+                        };
                         let mut contribute = |p, n, density| {
                             let power = transfer(p, n).weighted(density).value();
-                            if top_k != 0 {
-                                contributions.push((contributions.len(), power));
-                            }
+                            add(power);
                             power
                         };
                         let mut power: f64 = sources
@@ -970,9 +1053,7 @@ impl Circuit {
                         };
                         for pair in native.iter().filter_map(|t| t.drain_gate) {
                             let p = circuit.pair_transfer(pair, h, hz).norm2();
-                            if top_k != 0 {
-                                contributions.push((contributions.len(), p));
-                            }
+                            add(p);
                             power += p;
                         }
                         for (channel, s) in circuit.channels.iter().zip(scattering) {
@@ -981,9 +1062,7 @@ impl Circuit {
                                 .iter()
                                 .map(|m| wave_transfer(h, &channel.waves, m).norm2())
                                 .sum::<f64>();
-                            if top_k != 0 {
-                                contributions.push((contributions.len(), channel_power));
-                            }
+                            add(channel_power);
                             power += channel_power;
                         }
                         let gain2 = transfer(input.0, input.1);
@@ -1009,6 +1088,14 @@ impl Circuit {
                             contributions.truncate(top_k);
                         }
                         contributions.sort_unstable_by(rank);
+                        if slots.is_some() {
+                            let residual = power - contributions.iter().map(|x| x.1).sum::<f64>();
+                            let bound = (next + 1) as f64 * 8. * f64::EPSILON
+                                * power.max(f64::MIN_POSITIVE);
+                            if residual.abs() > bound || !residual.is_finite() {
+                                return Err(error("grouped noise exceeds rounding bound"));
+                            }
+                        }
                         Ok(RankedNoisePoint {
                             point: NoisePoint {
                                 frequency_hz: hz,
@@ -1017,7 +1104,7 @@ impl Circuit {
                             },
                             contributors: contributions
                                 .into_iter()
-                                .map(|(i, psd)| (labels[i].clone(), psd))
+                                .map(|(i, psd)| (names[i].clone(), psd))
                                 .collect(),
                         })
                     },
@@ -1359,6 +1446,16 @@ impl Circuit {
         self.core.kvl.iter().any(|law| {
             let (_, _, a, b, _) = self.core.linear_branches[law.voltage_term];
             law.row != probe && law.is_voltage_source && (a == terminal || b == terminal)
+        })
+    }
+
+    /// DC operating point and ideal supplies excluded from the signal graph.
+    pub fn feedback_bias(&self) -> Result<FeedbackBias> {
+        self.with_lti(&Backend::Auto, |c, bias, _| {
+            Ok(FeedbackBias {
+                x: bias.to_vec(),
+                pinned: c.pinned_supplies(bias.len()),
+            })
         })
     }
 

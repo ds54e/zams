@@ -1250,6 +1250,8 @@ impl<'a> Elaborator<'a> {
                         .map_err(|e| at(super::parameter_error("m", &expr, e)))?;
                     multiplier = combined_multiplier(multiplier, local).map_err(at)?;
                 }
+                deck.instance_cells
+                    .insert(scope.qualify(cmd, &deck.expansion.paths), sub.clone());
                 let child = Scope {
                     source_steps: Definitions::new(),
                     multiplier,

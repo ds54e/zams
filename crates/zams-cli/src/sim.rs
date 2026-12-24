@@ -59,6 +59,8 @@ With .option savecurrents, named branch currents supplement default or requested
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE    Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --vams FILE          Compile and load a module instantiated by the deck
   --typed-vams FILE    Bind the selected analog top to same-named deck nodes in process.
                        Supports ddt(q), closed-loop idt(u), and constant-duration absdelay(u, td).
@@ -76,6 +78,7 @@ With .option savecurrents, named branch currents supplement default or requested
                        Not for timing signoff or sub-10 fF nodes where edges can shift by tens of ps.
                        Explicit .options chgtol and trtol take precedence.
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
+  --cmin F             Add F farads to ground per named node (transient only).
   --threads auto|N     Analog solver worker budget, 1 through 256 (default 1). Auto uses up to 8 CPUs.
   --verbose            Report transient and reduction statistics on stderr
   --profile            Report effective solver options, work counts, stage times and trajectory hash on stderr
@@ -236,6 +239,7 @@ fn parse_sim_flags(
             "--chord-depth",
             "--tral",
             "--tral-certify",
+            "--cmin",
             "--threads",
             "--profile",
             "--verbose",
@@ -1092,7 +1096,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             let mut drives = std::collections::BTreeMap::new();
             // Stamping sets up and qualifies model instances before the final build.
             let qualify_start = profile.then(Instant::now);
-            let builder = deck.builder_with_drives(&mut drives)?;
+            let mut builder = deck.builder_with_drives(&mut drives)?;
+            stamp_cmin(&mut builder, flags.get("--cmin"))?;
             if let Some(start) = qualify_start {
                 timings.qualify = start.elapsed();
             }
@@ -1294,7 +1299,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 .then(|| load(false))
                 .transpose()?;
                 let worker = match &full {
-                    Some(d) => d.circuit()?,
+                    Some(d) => {
+                        let mut builder = d.builder()?;
+                        stamp_cmin(&mut builder, flags.get("--cmin"))?;
+                        d.finish_circuit(builder)?
+                    }
                     None => circuit.worker_clone()?,
                 };
                 let report = crate::analysis::info::transient(
@@ -2201,6 +2210,73 @@ impl<W: Write> TransientCsv<W> {
     }
 }
 
+// Common voltages and time coordinates fit an exact fixed-width conversion.
+// With 53 significand bits, m * 5^k fits in u128 through k = 32. The
+// remaining power of two gives one round-to-nearest-even operation. Leave
+// exceptional values and exponents outside this window to the formatter.
+fn append_scientific(line: &mut String, value: f64) {
+    const POW5: [u128; 33] = {
+        let mut a = [1; 33];
+        let mut i = 1;
+        while i < a.len() {
+            a[i] = a[i - 1] * 5;
+            i += 1;
+        }
+        a
+    };
+    let bits = value.abs().to_bits();
+    let e = (bits >> 52) as i32 - 1023;
+    if !(-49..=48).contains(&e) {
+        write!(line, "{value:.17e}").unwrap();
+        return;
+    }
+    let m = (bits & ((1 << 52) - 1)) | (1 << 52);
+    // floor(e log10(2)) for this exponent range. The significand
+    // can lift the decimal exponent by one.
+    let mut exp = (e * 78913) >> 18;
+    let scaled = |exp: i32| {
+        let k = 17 - exp;
+        (u128::from(m) * POW5[k as usize], 52 - e - k)
+    };
+    let (mut num, mut shift) = scaled(exp);
+    if num >> shift >= 1_000_000_000_000_000_000 {
+        exp += 1;
+        (num, shift) = scaled(exp);
+    }
+    let high = (num >> shift) as u64;
+    let half = 1u128 << (shift - 1);
+    let low = num & (2 * half - 1);
+    let mut digits = high + u64::from(low > half || (low == half && high & 1 == 1));
+    if digits == 1_000_000_000_000_000_000 {
+        digits /= 10;
+        exp += 1;
+    }
+    let mut out = [b'0'; 23];
+    for d in out[2..19].iter_mut().rev() {
+        *d += (digits % 10) as u8;
+        digits /= 10;
+    }
+    out[0] += digits as u8;
+    out[1] = b'.';
+    out[19] = b'e';
+    let mut n = 20;
+    if exp < 0 {
+        out[n] = b'-';
+        n += 1;
+        exp = -exp;
+    }
+    if exp >= 10 {
+        out[n] = b'1';
+        n += 1;
+        exp -= 10;
+    }
+    out[n] += exp as u8;
+    if value.is_sign_negative() {
+        line.push('-');
+    }
+    line.push_str(std::str::from_utf8(&out[..=n]).unwrap());
+}
+
 pub(super) fn append_csv_fields(line: &mut String, values: &[f64]) {
     for value in values {
         // The first field is always printed, even for a missing coordinate.
@@ -2210,7 +2286,7 @@ pub(super) fn append_csv_fields(line: &mut String, values: &[f64]) {
                 continue;
             }
         }
-        write!(line, "{value:.17e}").unwrap();
+        append_scientific(line, *value);
     }
 }
 
@@ -2392,6 +2468,7 @@ fn advance_with_projection(
                 Landing::Regular
             },
         )?;
+        sim.recycle_step(step);
     }
     sim.finish_transient()?;
     Ok(())
@@ -2770,6 +2847,34 @@ impl<R: BufRead> Reference<R> {
         }
         Ok(&self.values)
     }
+}
+
+pub(crate) fn stamp_cmin(
+    builder: &mut zams_solve::CircuitBuilder,
+    value: Option<&String>,
+) -> Result<()> {
+    let Some(value) = value else { return Ok(()) };
+    let f = crate::number("--cmin", value).map_err(crate::usage_error)?;
+    if f <= 0. || !f.is_finite() {
+        return Err(crate::Exit::Usage.error("--cmin requires positive finite farads"));
+    }
+    let nodes = builder.add_cmin(f);
+    let total = f * nodes as f64;
+    if !total.is_finite() {
+        return Err(crate::Exit::Usage.error("--cmin total capacitance overflow"));
+    }
+    let msg = format!("Added {f:e} F to ground on {nodes} named nodes ({total:e} F total)");
+    let mut r = crate::outcome::report();
+    if r.provenance.contains_key("cmin") {
+        return Ok(());
+    }
+    writeln!(std::io::stderr(), "warning: CMIN_ADDED {msg}")?;
+    r.diagnostic("CMIN_ADDED", "warning", &msg);
+    r.provenance.insert(
+        "cmin".into(),
+        format!(r#"{{"f_per_node":{f:e},"nodes":{nodes},"total_f":{total:e}}}"#),
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3188,6 +3293,41 @@ mod tests {
             labels,
             ["sweep_time_s_3", "sweep_time_s_2", "sweep_time_s", "time_s"]
         );
+    }
+
+    #[test]
+    fn scientific_csv_matches_exact_rounding() {
+        let check = |value: f64| {
+            let mut line = String::new();
+            append_scientific(&mut line, value);
+            assert_eq!(line, format!("{value:.17e}"), "{:x}", value.to_bits());
+        };
+        let mut state = 0x7d3b_a123_8ad1_f352_u64;
+        for e in -51..=51 {
+            let base = ((1023 + e) as u64) << 52;
+            check(f64::from_bits(base));
+            check(f64::from_bits(base - 1));
+            for _ in 0..256 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                check(f64::from_bits(base | (state & 0x800f_ffff_ffff_ffff)));
+            }
+        }
+        for e in -17..=17 {
+            let value = 10_f64.powi(e);
+            check(value.next_down());
+            check(value);
+            check(value.next_up());
+        }
+        for value in [
+            0.,
+            -0.,
+            f64::INFINITY,
+            f64::NAN,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+        ] {
+            check(value);
+        }
     }
 
     #[test]

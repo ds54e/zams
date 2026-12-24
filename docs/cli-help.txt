@@ -1,7 +1,7 @@
-# Zams v0.24.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.26.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.24.0
+zams 0.26.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -97,6 +97,8 @@ With .option savecurrents, named branch currents supplement default or requested
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE    Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --vams FILE          Compile and load a module instantiated by the deck
   --typed-vams FILE    Bind the selected analog top to same-named deck nodes in process.
                        Supports ddt(q), closed-loop idt(u), and constant-duration absdelay(u, td).
@@ -114,6 +116,7 @@ With .option savecurrents, named branch currents supplement default or requested
                        Not for timing signoff or sub-10 fF nodes where edges can shift by tens of ps.
                        Explicit .options chgtol and trtol take precedence.
   --errpreset PRESET   Override .option errpreset (liberal 4x, moderate 1x, conservative 0.25x LTE budget)
+  --cmin F             Add F farads to ground per named node (transient only).
   --threads auto|N     Analog solver worker budget, 1 through 256 (default 1). Auto uses up to 8 CPUs.
   --verbose            Report transient and reduction statistics on stderr
   --profile            Report effective solver options, work counts, stage times and trajectory hash on stderr
@@ -176,6 +179,8 @@ Native OSDI decks default to device variables. .option savecurrents adds branch 
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --info oppoint|captab  Write zams.info/1 JSON with device margins or terminal capacitances
@@ -194,6 +199,9 @@ Native OSDI decks default to device variables. .option savecurrents adds branch 
 Usage: zams dc --netlist FILE [OPTIONS]
 Solve the deck's .dc sweep, or a single operating point if absent.
   --threads auto|N      Worker budget, 1 through 256 (default 20).
+  --all-op              Search for distinct DC roots at one bias (non-exhaustive).
+  --seeds N             Independent starts for --all-op (default 25).
+  --max-ops N           Fail if more than N roots are found.
   --parallel-dc [on|off] Use workers for independent deck points or within one solve
                        (default on). Off limits the entire analysis to one worker.
                        Source biases stay in order to preserve continuation and hysteresis.
@@ -212,6 +220,8 @@ Nested tables list outer_value (SRC2), then inner_value (SRC1). Each .temp runs 
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
@@ -250,6 +260,8 @@ Without overrides, use the deck AC phasors and .ac frequency grid.
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
@@ -272,6 +284,7 @@ AC plots store real and imaginary pairs, including the frequency scale.
 Usage: zams noise --netlist FILE [OPTIONS]
 Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT count start stop.
   --probe V(out[,ref])  Override the output voltage (output PSD in V²/Hz)
+  --group-by instance|subckt|net   Aggregate source PSD by owner
   --top-k N            Report the N largest source contributions per frequency
   --source NAME        Refer input PSD to this source (V²/Hz or A²/Hz)
   --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.
@@ -280,6 +293,8 @@ Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT coun
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
@@ -291,7 +306,10 @@ Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT coun
 === zams stb --help (exit=0) ===
 Usage: zams stb --netlist FILE [OPTIONS]
 Measure directed double-injection loop gain using .stb Vprobe LIN|DEC|OCT count start stop.
-  Single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
+  --loops              Find feedback paths and measure bidirectional Tian margins.
+  --max-loops N        Limit automatic probes (default 32). Omitted loops exit 5.
+  --tian               Use bidirectional gain with a manual probe.
+  By default single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
   --probe Vprobe       Select a zero-volt source inserted in series with the loop
   --periodic --period T  Shoot the forced orbit on the deck's .tran mesh (T in seconds).
                        Report bidirectional Tian sideband-0 margins and discrete closed-loop Floquet multipliers.
@@ -318,6 +336,8 @@ its frequency, with phase margin in degrees or gain margin in dB. Empty margins 
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
@@ -353,6 +373,8 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --top-k N             Show the N largest contributors per point in descending order.
@@ -381,6 +403,7 @@ Usage: zams emir --netlist FILE --parasitics FILE --pad NODE --limits FILE [OPTI
        zams emir --netlist FILE --thermal-audit [--osdi FILE]
 Emit zams.emir/1 JSON for original SPEF or DSPF segments. Only PASS exits zero.
 Use .tran for RMS and peak currents. DC alone cannot certify wires.
+Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --spef, --dspf   Aliases for --parasitics FILE
   --ground NODE    Measure ground bounce at NODE relative to 0
   --rth-wire K/W   Report one-way Joule temperature rise (also --wire-rth)
@@ -390,7 +413,8 @@ Use .tran for RMS and peak currents. DC alone cannot certify wires.
   --osdi FILE      Load a trusted model library
   --threads N      Solver workers (default 20)
   --reduction none Preserve original segments (only supported mode)
-  --json           JSON is always emitted
+  --peak-basis refined  Grade observed nonlinear peaks without certifying time resolution
+  --json           Emit zams.result/2 with located segment checks
 
 === zams rf --help (exit=0) ===
 Usage: zams rf --netlist FILE [OPTIONS]
@@ -459,6 +483,8 @@ and 2 F1. A .tran or .sp analysis card is optional.
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
 Carrier envelopes: zams rf --engine envlp or zams hb --envelope
@@ -531,6 +557,7 @@ their contributions to the integrated period variance (default K=5). coverage
 is the fraction of attributed variance shown. others_variance_s2 sums omitted
 devices (the full variance for totals alone). Zero variance has full coverage.
 Use --top-k 0 for totals alone. These diffusion results require white noise.
+Use --group-by instance|subckt|net for white autonomous shooting or forced HB PNoise.
 With --flicker both engines report linearized SSB and one-sided phase_psd
 and flicker_phase_psd in rad^2/Hz at positive offsets. HB also supports
 jitter and rankings with flicker. Startup options follow autonomous PSS.
@@ -648,6 +675,7 @@ phases are cosine-referenced to source time zero, and THD is in percent.
                   --pac, an AC card can also supply the frequency grid.
   --pxf [HZ]      Unit-source gains from HZ + h*FUND to output HZ (Spectre hbxf).
   --pnoise [HZ]   Time-averaged single-sided output PSD (Spectre hbnoise).
+                  --group-by instance|subckt|net groups forced white PNoise.
                   --source NAME refers noise to a unit input at --sideband H (default 0).
                   --top-k K ranks device and input sideband pairs, with omitted PSD.
                   An unreferenced --sideband filters the ranking, including FFT bins
@@ -681,6 +709,8 @@ and negative probe grids. Total PNoise also supports DC and half harmonics.
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
 Carrier envelopes: zams rf --engine envlp or zams hb --envelope
@@ -734,6 +764,8 @@ and null in JSON. For a noiseless DUT with forward gain, Gamma_opt is reported a
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
@@ -853,6 +885,8 @@ Optionally sample a source using --source, --mean and --sigma. The DC sweep axis
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
   --phase-counters     Include aggregate phase_counters in JSON, or on stderr for CSV.
@@ -883,6 +917,15 @@ Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--j
 
 The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
 
+       zams check --erc DECK [--rules LIST] [--threads N] [--json] [--osdi PATH]
+  --rules LIST  Comma-separated floating_gate,level_shifter,bulk_diode,dyn_highz,
+                dyn_dcpath,dyn_floatdcpath,dyn_nodecap,slew (default all).
+  --g-min S     Minimum path conductance (1n). --i-min A sets the current limit (1m).
+  --t-min SEC   Minimum duration (1n). The solver takes steps at most half this long.
+  --cap-min F --cap-max F      Node capacitance limits (0 to 1n).
+  --slew-min SEC --slew-max SEC  10–90% transition limits (0 to 10n).
+  --vdd V       Full swing for slew (default highest source level).
+  --node NAME   Limit high impedance, capacitance and slew checks to this node.
        zams check --sta-paths FILE.json [--min-paths N] [--sdf FILE] [--threads N]
                   [--max-step SEC] [--stop SEC] [--json] [--osdi PATH]
   Compare frozen OpenSTA paths with standalone ngspice. Emit zams.sta_paths/1.
@@ -947,6 +990,11 @@ Exit 0 for supported decks, 1 for unsupported input, 2 for unreadable decks.
 
 === zams why --help (exit=0) ===
 Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live [--json]]
+       zams why pex DECK --parasitics FILE --spec EXPR [--top-nets K] [--pair A,B]... [--json]
+  pex         Diagnose a .meas, settling, UGBW, PM, GM or f_0 limit with paired extractions.
+       zams why convergence DECK [--analysis dc|tran] [--threads N] [--cmin F] [--json]
+  convergence  Rank failed residuals and source discontinuities and trace recovery.
+               --cmin explicitly adds shunt capacitance in transient only.
        zams why DECK --spec SPEC [--parasitics FILE] [--top N] [--json]
   --spec      Rank extracted wires for a probe or AC FIND measurement, optionally with
               a limit such as 'vm(out) >= 0.9'. Uses the same wire options as sens --spef.

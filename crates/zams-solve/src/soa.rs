@@ -53,17 +53,31 @@ impl Stress {
         .then_some(t))
     }
 
-    fn endpoints(self, sim: &Simulator, step: &DenseStep, peak: &mut SoaPeak) -> Result<()> {
+    fn endpoints(self, right: &[f64], step: &DenseStep, peak: &mut SoaPeak) -> Result<()> {
         peak.observe(step.start, self.value(&step.first), self.2)?;
         peak.observe(step.end, self.value(&step.last), self.2)?;
         // A switch landing can have distinct left and right limits.
-        peak.observe(sim.time, self.value(&sim.x), self.2)
+        peak.observe(step.end, self.value(right), self.2)
     }
 }
 
 struct Monitor {
     stress: Stress,
     peak: SoaPeak,
+}
+
+impl Monitor {
+    fn observe_step(&mut self, step: &DenseStep, right: &[f64]) -> Result<()> {
+        self.stress.endpoints(right, step, &mut self.peak)?;
+        if matches!(step.method, Method::TrBdf2 | Method::Trapezoidal) {
+            self.peak.observe(
+                step.time_at(step.middle),
+                self.stress.value(&step.stage),
+                self.stress.2,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl Simulator {
@@ -124,15 +138,41 @@ impl Simulator {
             peak.observe(self.time, stress.value(&self.x), signed)?;
             monitors.push(Monitor { stress, peak });
         }
-        if monitors.iter().any(|m| !m.peak.time_resolved) {
-            let cap = (stop - self.time) / if driven { 4096. } else { 1024. };
-            let mark = self.snapshot()?;
-            self.with_isolated_replay(&mark, &mut None, |refined| {
-                refined.peaks_on_mesh(&mut monitors, stop, cap, &mut |_| Ok(()))
-            })?;
+        // A DC-only deck can also move away from its initial bias. Keep
+        // the component analysis authoritative for independent driven islands.
+        let check_motion = stop > self.time
+            && self.circuit.traits().nonlinear()
+            && !self.circuit.has_driven_nonlinearity(self.time);
+        let mark = (opaque || driven || check_motion)
+            .then(|| self.snapshot())
+            .transpose()?;
+        if let Some(mark) = &mark {
+            if monitors.iter().any(|m| !m.peak.time_resolved) {
+                let cap = (stop - self.time) / if driven { 4096. } else { 1024. };
+                self.with_isolated_replay(mark, &mut None, |refined| {
+                    refined.peaks_on_mesh(&mut monitors, stop, cap, &mut |_| Ok(()))
+                })?;
+            }
         }
-        // A capped replay can miss samples on the original adaptive mesh.
-        self.peaks_on_mesh(&mut monitors, stop, f64::INFINITY, &mut accepted)?;
+        let active = self.peaks_on_mesh(&mut monitors, stop, f64::INFINITY, &mut accepted)?;
+        if let Some(mark) = mark.filter(|_| driven || (check_motion && active)) {
+            if !driven {
+                let fixed = self.circuit.prescribed_stresses();
+                for m in &mut monitors {
+                    m.peak.time_resolved &= fixed(m.stress.0, m.stress.1);
+                }
+            }
+            if monitors.iter().any(|m| !m.peak.time_resolved) {
+                self.with_isolated_replay(&mark, &mut None, |sim| {
+                    sim.refine_steps(stop, |step, right| {
+                        for m in &mut monitors {
+                            m.observe_step(step, right)?;
+                        }
+                        Ok(())
+                    })
+                })?;
+            }
+        }
         Ok(monitors.into_iter().map(|m| m.peak).collect())
     }
 
@@ -142,7 +182,9 @@ impl Simulator {
         stop: f64,
         cap: f64,
         accepted: &mut dyn FnMut(&DenseStep) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let initial = self.x.clone();
+        let mut active = false;
         let mut scratch = None;
         let periodic_limit = self.circuit.max_source_step();
         while self.time < stop {
@@ -169,16 +211,16 @@ impl Simulator {
             }
             let (step, _) = self.step(stop.min(self.time + cap))?;
             accepted(&step)?;
+            if !active && self.circuit.traits().nonlinear() {
+                let changed = |x: &[f64]| self.circuit.nonlinear_stress(&initial, x);
+                active = changed(&self.x)
+                    || changed(&step.last)
+                    || matches!(step.method, Method::TrBdf2 | Method::Trapezoidal)
+                        && changed(&step.stage);
+            }
             for m in monitors.iter_mut() {
                 m.peak.time_resolved &= limit >= floor;
-                m.stress.endpoints(self, &step, &mut m.peak)?;
-                if matches!(step.method, Method::TrBdf2 | Method::Trapezoidal) {
-                    m.peak.observe(
-                        step.time_at(step.middle),
-                        m.stress.value(&step.stage),
-                        m.stress.2,
-                    )?;
-                }
+                m.observe_step(&step, &self.x)?;
             }
 
             // A nonlinear clamp can turn a smooth drive into a narrow
@@ -222,14 +264,14 @@ impl Simulator {
                 })?;
             }
         }
-        Ok(())
+        Ok(active)
     }
 
     fn observe_to(&mut self, boundary: f64, monitors: &mut [Monitor]) -> Result<()> {
         while self.time < boundary {
             let (step, _) = self.step(boundary)?;
             for m in monitors.iter_mut() {
-                m.stress.endpoints(self, &step, &mut m.peak)?;
+                m.stress.endpoints(&self.x, &step, &mut m.peak)?;
             }
         }
         Ok(())

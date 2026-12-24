@@ -345,7 +345,9 @@ pub(super) fn run(
         }
         return diff_stb::run(deck, &freqs, pair, workers, table);
     }
-    let (c, typed_noise) = if command == "noise" && flags.contains_key("--top-k") {
+    let (c, typed_noise) = if command == "noise"
+        && (flags.contains_key("--top-k") || flags.contains_key("--group-by"))
+    {
         deck.noise_circuit()?
     } else {
         (circuit(deck)?, None)
@@ -418,7 +420,7 @@ pub(super) fn run(
                     .map(str::to_owned),
             )?;
             let mut first = true;
-            StabilityTrace::default().directed_batch(&c, &freqs, probe, workers, |hz, row| {
+            let emit = |hz, row: [Option<f64>; 8]| {
                 if first && row[0].is_some_and(|re| re < 0.) {
                     eprintln!("warning: negative real loop gain at {hz} Hz. Check for reversed probe {probe} (positive terminal on return, negative on drive) before interpreting margins.");
                 }
@@ -428,7 +430,18 @@ pub(super) fn run(
                     samples.push([Real(hz), Complex(row[0].unwrap(), row[1].unwrap())]);
                 }
                 table.numeric_row(std::iter::once(Some(hz)).chain(row));
-            }).map_err(crate::outcome::execution)?;
+            };
+            let mut trace = StabilityTrace::default();
+            if flags.contains_key("--tian") {
+                trace.batch(
+                    &freqs,
+                    |grid| c.stb_sweep_with_workers(grid, probe, workers, &Backend::Auto),
+                    emit,
+                )
+            } else {
+                trace.directed_batch(&c, &freqs, probe, workers, emit)
+            }
+            .map_err(crate::outcome::execution)?;
             if let Some(file) = output_file {
                 write_stb(file, &samples)?;
             }
@@ -454,6 +467,63 @@ pub(super) fn run(
                 .as_ref()
                 .filter(|_| !flags.contains_key("--probe"));
             let output = noise_nodes(&c, &(p, n), origin)?;
+            if let Some(mode) = flags.get("--group-by") {
+                let ranked = c.grouped_noise_sweep(
+                    &freqs,
+                    output,
+                    source,
+                    workers,
+                    &Backend::Auto,
+                    |ids| {
+                        let sources: Vec<_> = ids.iter().map(|id| (id.clone(), 0.)).collect();
+                        let names = noise_names(deck, &c, typed_noise.as_ref(), &sources)
+                            .map_err(|e| e.to_string())?;
+                        let native: Vec<_> = deck
+                            .elements()
+                            .iter()
+                            .filter(|e| crate::deck::osdi_instance(deck, e))
+                            .collect();
+                        Ok(ids
+                            .iter()
+                            .map(|id| {
+                                let osdi = id
+                                    .strip_prefix("osdi[")
+                                    .and_then(|s| s.split_once(']'))
+                                    .and_then(|(i, _)| i.parse::<usize>().ok())
+                                    .and_then(|i| native.get(i));
+                                let name = osdi.map_or_else(
+                                    || {
+                                        names
+                                            .get(id)
+                                            .map_or_else(|| deck.display_name(id), |x| &x.name)
+                                    },
+                                    |e| deck.display_name(&e.name),
+                                );
+                                groups::key(deck, mode, name)
+                            })
+                            .collect())
+                    },
+                )?;
+                let mut grouped = groups::Spectrum::default();
+                let mut samples = Vec::new();
+                for row in ranked {
+                    let p = row.point;
+                    samples.push([p.frequency_hz, p.output_psd, p.input_psd]);
+                    grouped.add(
+                        p.frequency_hz,
+                        format!("{},{},{}", p.frequency_hz, p.output_psd, p.input_psd),
+                        p.output_psd,
+                        row.contributors
+                            .into_iter()
+                            .map(|(id, v)| (id.to_string(), v)),
+                    );
+                }
+                grouped.write(table, "frequency_hz,output_psd,input_psd")?;
+                if let Some(file) = output_file {
+                    write_noise(file, raw::RawAnalysis::noise(deck, source), &samples)?;
+                }
+                return Ok(());
+            }
             if flags.contains_key("--top-k") {
                 let k = usize::try_from(count(flags, "--top-k")?)?;
                 // A group can win even if none of its sources is in the top K.

@@ -76,6 +76,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         args,
         &[
             "--netlist",
+            "--cmin",
             "--probe",
             "--limit",
             "--aging",
@@ -85,6 +86,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--osdi",
             "--param-seed",
             "--parasitics",
+            "--threads",
         ],
         |flag, value| {
             match flag {
@@ -98,6 +100,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     else {
         writeln!(crate::outcome::stdout(),
             "Usage: zams sim --soa --netlist FILE [--probe EXPR --limit X]... [--typed-vams FILE [--top MODULE]]
+Use --threads N to set the solver worker budget.
 Use .assert EXPR LIMIT for mandatory checks (also max=V or min=V).
 --aging FILE --thermal-history FILE compares fresh and aged stresses.
 BTI recovery is unmodeled. See docs/reliability.md for parameters and units.
@@ -111,6 +114,10 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
     if probes.len() != limits.len() {
         return Err("soa requires one --limit per --probe".into());
     }
+    let workers = flags
+        .contains_key("--threads")
+        .then(|| crate::analysis::threads(&flags))
+        .transpose()?;
     crate::outcome::phase(crate::Exit::Input);
     let deck = load_transient_deck(
         Path::new(flags.get("--netlist").ok_or("missing --netlist")?),
@@ -135,6 +142,8 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
             flags
                 .get("--thermal-history")
                 .ok_or("missing --thermal-history")?,
+            flags.get("--cmin"),
+            workers,
         );
     }
     if flags.contains_key("--thermal-history") {
@@ -143,7 +152,16 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
     if requested.is_empty() {
         return Err("expected .soa, .assert or --probe and --limit".into());
     }
-    let (report, failed) = evaluate(&deck, deck.circuit()?, &requested, None, Scope::Point(0))?;
+    let mut builder = deck.builder()?;
+    crate::sim::stamp_cmin(&mut builder, flags.get("--cmin"))?;
+    let (report, failed) = evaluate(
+        &deck,
+        deck.finish_circuit(builder)?,
+        &requested,
+        None,
+        workers,
+        Scope::Point(0),
+    )?;
     writeln!(crate::outcome::stdout(), "{report}")?;
     verdict(failed)
 }
@@ -211,7 +229,7 @@ pub(super) fn assess(deck: &LoadedDeck, scope: Scope) -> Result<Option<(bool, St
         let circuit = deck.circuit()?;
         validate_assertions(deck, &circuit, deck.tran.is_some())?;
         crate::sim::noise::reject_unsupported(deck, ".assert")?;
-        let (report, failed) = evaluate(deck, circuit, &deck.soa, None, scope)?;
+        let (report, failed) = evaluate(deck, circuit, &deck.soa, None, None, scope)?;
         if let Err(error) = verdict(failed) {
             match scope {
                 // Direct analyses keep collecting outputs and all binding checks.
@@ -233,7 +251,14 @@ pub(super) fn assess(deck: &LoadedDeck, scope: Scope) -> Result<Option<(bool, St
 
 pub(super) fn batch(deck: &LoadedDeck, point: usize) -> Result<String> {
     crate::sim::noise::reject_unsupported(deck, ".soa")?;
-    let (report, failed) = evaluate(deck, deck.circuit()?, &deck.soa, None, Scope::Batch(point))?;
+    let (report, failed) = evaluate(
+        deck,
+        deck.circuit()?,
+        &deck.soa,
+        None,
+        None,
+        Scope::Batch(point),
+    )?;
     if let Err(error) = verdict(failed) {
         let _ = writeln!(std::io::stderr(), "{error}\n{report}");
     }
@@ -245,6 +270,7 @@ fn evaluate<'a>(
     c: Circuit,
     monitors: &'a [Monitor],
     mut aging: Option<&mut aging::Exposure>,
+    workers: Option<usize>,
     scope: Scope,
 ) -> Result<(String, Option<(&'a Monitor, Exit)>)> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
@@ -269,7 +295,11 @@ fn evaluate<'a>(
     }
     let resistances = deck.resistances(&c)?;
     let dc_start = !deck.uic && resistances.is_empty();
-    let mut sim = crate::sim::start_transient(deck, c, deck.transient_config()?, &resistances)
+    let mut config = deck.transient_config()?;
+    if let Some(n) = workers {
+        config.osdi_workers = n;
+    }
+    let mut sim = crate::sim::start_transient(deck, c, config, &resistances)
         .map_err(crate::outcome::execution)?;
     // The solver owns the SOA step loop. Check its underlying trajectory
     // before reporting peaks, then replay from the same initial state.

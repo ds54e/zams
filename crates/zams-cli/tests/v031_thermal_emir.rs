@@ -300,7 +300,7 @@ fn check_cmos_shoot_through(input: &str, stop: &str) {
     )
     .unwrap();
     // The thresholds overlap by only 0.1 mV.
-    for (max_step, expected) in [("", "UNKNOWN"), (" 0 1p", "FAIL")] {
+    for (max_step, expected) in [("", "FAIL"), (" 0 1p", "FAIL")] {
         let deck = format!(
             "CMOS shoot-through
 Vdd pad 0 1

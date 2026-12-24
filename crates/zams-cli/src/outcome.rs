@@ -62,8 +62,44 @@ impl std::fmt::Display for CliError {
     }
 }
 impl std::error::Error for CliError {}
+#[derive(Debug)]
+pub struct CodedError {
+    pub exit: Exit,
+    pub code: &'static str,
+    pub file: String,
+    pub line: usize,
+    pub object: String,
+    pub hint: &'static str,
+    pub message: String,
+}
+impl std::fmt::Display for CodedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}: {}: {} ({})",
+            self.file, self.line, self.code, self.message, self.hint
+        )
+    }
+}
+impl std::error::Error for CodedError {}
+pub fn context(prefix: String, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    match e.downcast::<CodedError>() {
+        Ok(mut e) => {
+            e.message = format!("{prefix}: {}", e.message);
+            e
+        }
+        Err(e) => input(format!("{prefix}: {e}")),
+    }
+}
 pub fn output(e: impl ToString) -> Box<dyn std::error::Error> {
     Exit::Output.error(e)
+}
+pub fn input_source(e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    if e.is::<CodedError>() {
+        e
+    } else {
+        input(e)
+    }
 }
 pub fn input(e: impl ToString) -> Box<dyn std::error::Error> {
     Exit::Input.error(e)
@@ -85,6 +121,8 @@ pub struct Check {
     pub uncertainty: Option<f64>,
     pub unit: Option<&'static str>,
     pub point: Option<usize>,
+    pub object: Option<String>,
+    pub t_s: Option<f64>,
     pub reason: Option<String>,
 }
 impl Check {
@@ -101,6 +139,8 @@ impl Check {
             uncertainty: None,
             unit: None,
             point: None,
+            object: None,
+            t_s: None,
             reason: None,
         }
     }
@@ -110,7 +150,7 @@ impl Check {
             .uncertainty
             .map_or(String::new(), |u| format!(",\"uncertainty_s\":{u}"));
         format!(
-            r#"{{"name":{},"kind":{},"status":"{}","binding":{},"value":{},"unit":{},"min":{},"max":{},"margin":{},"point":{},"t_s":null,"object":null,"reason":{}{uncertainty}}}"#,
+            r#"{{"name":{},"kind":{},"status":"{}","binding":{},"value":{},"unit":{},"min":{},"max":{},"margin":{},"point":{},"t_s":{},"object":{},"reason":{}{uncertainty}}}"#,
             quoted(&self.name),
             quoted(self.kind),
             self.exit.status(true),
@@ -121,10 +161,37 @@ impl Check {
             n(self.max),
             n(self.margin),
             self.point.map_or("null".into(), |v| v.to_string()),
+            n(self.t_s),
+            self.object.as_deref().map_or("null".into(), quoted),
             self.reason.as_deref().map_or("null".into(), quoted)
         )
     }
 }
+#[derive(Default)]
+pub struct Located<'a> {
+    pub file: Option<&'a std::path::Path>,
+    pub line: Option<usize>,
+    pub object: Option<&'a str>,
+    pub t_s: Option<f64>,
+    pub hint: Option<&'a str>,
+}
+
+impl<'a> Located<'a> {
+    pub fn new(
+        source: Option<&'a zams_solve::SourceLine>,
+        object: &'a str,
+        t_s: Option<f64>,
+    ) -> Self {
+        Self {
+            file: source.map(|s| s.file.as_ref()),
+            line: source.map(|s| s.line),
+            object: Some(object),
+            t_s,
+            hint: None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Outcome {
     pub exit: Exit,
@@ -132,6 +199,7 @@ pub struct Outcome {
     pub diagnostics: Vec<String>,
     pub artifacts: Vec<String>,
     pub fields: std::collections::BTreeMap<String, String>,
+    pub provenance: std::collections::BTreeMap<String, String>,
     pub threads: Option<usize>,
     pub body: Vec<u8>,
     pub sim_csv: bool,
@@ -145,7 +213,18 @@ impl Outcome {
         self.diagnostic("INTERNAL", "error", "internal command panic");
     }
     pub fn diagnostic(&mut self, code: &str, severity: &str, message: &str) {
-        self.diagnostics.push(format!(r#"{{"code":{},"severity":{},"file":null,"line":null,"object":null,"t_s":null,"message":{},"hint":null}}"#,quoted(code),quoted(severity),quoted(message)));
+        self.diagnostic_at(code, severity, Located::default(), message);
+    }
+    pub fn diagnostic_at(&mut self, code: &str, severity: &str, loc: Located<'_>, message: &str) {
+        self.diagnostics.push(format!(r#"{{"code":{},"severity":{},"file":{},"line":{},"object":{},"t_s":{},"message":{},"hint":{}}}"#,quoted(code),quoted(severity), loc.file.map_or("null".into(),|p|quoted(&p.to_string_lossy())),loc.line.map_or("null".into(),|v|v.to_string()), loc.object.map_or("null".into(),quoted),crate::json_number(loc.t_s),quoted(message),loc.hint.map_or("null".into(),quoted)));
+    }
+    pub fn record_error(&mut self, e: &(dyn std::error::Error + 'static)) {
+        if let Some(e) = e.downcast_ref::<CodedError>() {
+            self.exit = self.exit.merge(e.exit);
+            self.diagnostics.push(format!(r#"{{"code":{},"severity":"error","file":{},"line":{},"object":{},"t_s":null,"message":{},"hint":{}}}"#,quoted(e.code),quoted(&e.file),e.line,quoted(&e.object),quoted(&e.message),quoted(e.hint)));
+        } else {
+            self.record(classify(e), &e.to_string());
+        }
     }
     pub fn record(&mut self, exit: Exit, message: &str) {
         self.exit = self.exit.merge(exit);
@@ -199,6 +278,9 @@ pub fn classify(e: &(dyn std::error::Error + 'static)) -> Exit {
         } else {
             Exit::Inconclusive
         };
+    }
+    if let Some(e) = e.downcast_ref::<CodedError>() {
+        return e.exit;
     }
     if let Some(e) = e.downcast_ref::<CliError>() {
         return e.0;

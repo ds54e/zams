@@ -74,7 +74,7 @@ fn check_offsets(n: usize, ptr: &[usize], slots: usize) -> Result<()> {
 
 impl CscPattern {
     /// Strongly connected components under a simultaneous row/column permutation.
-    pub(crate) fn diagonal_blocks(&self) -> Vec<Vec<usize>> {
+    pub fn diagonal_blocks(&self) -> Vec<Vec<usize>> {
         ordering::btf(self, &(0..self.n).collect::<Vec<_>>())
     }
 
@@ -954,6 +954,40 @@ impl<T> Columns<T> {
 /// Immutable triangular solves. Retain the shared ordering and numeric
 /// factors, releasing all scatter, pivot-search and refactor storage.
 pub(crate) struct StoredLu(GpLu);
+
+/// Sign only, without forming a potentially overflowing product.
+pub(crate) fn determinant_sign(matrix: &Matrix) -> Result<i8> {
+    let map = CscPattern::from_matrix(matrix)?;
+    let mut values = vec![0.; matrix.nnz()];
+    let rows = (0..matrix.dim()).flat_map(|i| matrix.row(i));
+    for (slot, &(_, value)) in map.csr_to_csc.into_iter().zip(rows) {
+        values[slot] = value;
+    }
+    let mut lu = GpLu::analyze(&map.pattern)?;
+    lu.factor(&values)?;
+    let mut negative = lu.u_diag.iter().filter(|v| v.is_sign_negative()).count();
+    for perm in [
+        &lu.symbolic.col_perm,
+        &lu.symbolic.original_row,
+        &lu.row_perm,
+    ] {
+        let mut visited = vec![false; perm.len()];
+        for i in 0..perm.len() {
+            if visited[i] {
+                continue;
+            }
+            // A cycle of length k is k-1 transpositions.
+            visited[i] = true;
+            let mut j = perm[i];
+            while j != i {
+                visited[j] = true;
+                negative += 1;
+                j = perm[j];
+            }
+        }
+    }
+    Ok(if negative.is_multiple_of(2) { 1 } else { -1 })
+}
 
 impl GpLu {
     pub(crate) fn into_stored(mut self) -> StoredLu {

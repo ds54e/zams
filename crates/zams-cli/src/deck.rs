@@ -250,6 +250,9 @@ pub(crate) enum TransientProbes {
 pub(super) struct LoadedDeck {
     pub info: Option<crate::analysis::info::Request>,
     pub selected_cells: Vec<crate::front::BinCell>,
+    pub instance_cells: BTreeMap<String, String>,
+    pub stitched: crate::rc::stitch::Origins,
+    pub rc_range: std::sync::OnceLock<std::ops::Range<usize>>,
     pub saves: crate::cards::SaveSet,
     pub base: SpiceDeck,
     /// Library verification, PDK resolution and loading during elaboration.
@@ -1086,7 +1089,8 @@ impl LoadedDeck {
         )?;
         if let Some(rc) = &self.parasitics {
             rc.check_remaining_nodes(&b)?;
-            rc.stamp(&mut b);
+            let range = rc.stamp(&mut b);
+            let _ = self.rc_range.set(range);
         }
         if let Some(rc) = &self.sens_rc {
             rc.stamp_ties(&mut b);
@@ -1222,6 +1226,7 @@ fn single_point(
 }
 
 pub(super) struct DeckPlan<'a> {
+    stitched: &'a crate::rc::stitch::Origins,
     requested: String,
     pub saves: crate::cards::SaveSet,
     pub template: crate::front::Template<'a>,
@@ -1285,7 +1290,7 @@ fn load_inputs_with(
     let (mut network, extraction, sens_rc) = if let Some(file) = flags.get("--parasitics") {
         let path = Path::new(file)
             .canonicalize()
-            .map_err(|e| format!("--parasitics {file}: {e}"))?;
+            .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), Box::new(e)))?;
         let mut rc = if let Some(name) = island {
             crate::rc::Network::load_island(&path, name)
         } else if flags.contains_key("--spef") {
@@ -1295,7 +1300,7 @@ fn load_inputs_with(
         } else {
             crate::rc::Network::load(&path)
         }
-        .map_err(|e| format!("--parasitics {file}: {e}"))?;
+        .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), e))?;
         let sens_rc = SensRc::from_network(&path, &mut rc);
         (Some(rc), Some(path), sens_rc.map(Arc::new))
     } else {
@@ -1333,6 +1338,7 @@ fn load_inputs_with(
     } else {
         load()?
     };
+    crate::rc::stitch::substitute(&mut cards, flags)?;
     apply_overrides(&mut cards, flags)?;
     cards.hb_spectrum = analysis == Some("hb")
         && !flags.contains_key("--resonator")
@@ -1348,11 +1354,13 @@ fn load_inputs_with(
         .any(|key| flags.contains_key(*key));
     // Only Spectre readout cards can implicitly select a sideband ranking.
     if cards.spectre.is_empty() {
-        cards.meter_native_lines &=
-            flags.contains_key("--top-k") || flags.contains_key("--sideband");
+        cards.meter_native_lines &= flags.contains_key("--top-k")
+            || flags.contains_key("--group-by")
+            || flags.contains_key("--sideband");
     }
     if let (Some(rc), Some(path)) = (&mut network, &extraction) {
         rc.bind_ground(path, &mut cards, flags.get("--source").map(String::as_str))?;
+        rc.prepare_import(path, flags, &cards)?;
     }
     if network.as_ref().is_some_and(|rc| rc.needs_binding()) {
         cards.spice_lines()?;
@@ -1459,6 +1467,7 @@ impl<'a> DeckPlan<'a> {
             None
         };
         Ok(Self {
+            stitched: &cards.stitched,
             requested: match (cards.invocation.command, cards.analysis.as_deref()) {
                 (Some("compat"), _) => flags
                     .get("--analysis")
@@ -1815,6 +1824,8 @@ impl<'a> DeckPlan<'a> {
         }
         self.check_support(&deck, &rf, &extra, uic)?;
         let mut router = router;
+        let mut instance_cells = std::mem::take(&mut deck.instance_cells);
+        instance_cells.append(&mut router.instance_cells);
         let selected_cells = std::mem::take(&mut router.selected_cells);
         router.bind(&mut deck, &loaded_libraries)?;
         // Share only the immutable network fits. Each trial still builds
@@ -1859,6 +1870,9 @@ impl<'a> DeckPlan<'a> {
         let mut loaded = LoadedDeck {
             info,
             selected_cells,
+            instance_cells,
+            stitched: self.stitched.clone(),
+            rc_range: Default::default(),
             saves: {
                 let mut saves = self.saves.clone();
                 for (label, origin) in scoped_saves {

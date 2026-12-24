@@ -77,6 +77,8 @@ upper (top out) resistor r=r
 lower (out 0) resistor r=r
 ```
 
+Spectre source parameters `mag` and `pacmag` default to zero. A phase alone supplies no excitation. In Spectre expressions, `2**3**2` evaluates to 512, `-2**2` to 4 and `2==1<1` to 0. SPICE keeps left-associative powers.
+
 See [Spectre and HSPICE examples](../crates/zams-cli/examples/commercial.md).
 
 ### Deck compatibility
@@ -249,6 +251,18 @@ The [statistical divider](../crates/zams-cli/examples/divider.scs) gives both le
 From the example directory, `zams dc --netlist route.sp --parasitics route.spef --probe 'i(vsrc)'` gives −0.5 mA. The [SPEF](../crates/zams-cli/examples/route.spef) maps `*1|*2:*3` to a nested pin. Its 1 kΩ series segment doubles the original resistance. Preserve the divider, delimiter, units, name map and port connections.
 
 `--parasitics FILE` also stamps DSPF RC networks. Each SPEF `*D_NET` or DSPF `*|NET` must have a unique canonical name after expansion. Put parallel resistors in the same block. For standalone reduction check `zams pdk rc --help`.
+
+### DSPF device ownership
+
+With `--parasitics FILE` the deck owns devices and the extraction supplies RC. Check warnings for ignored devices and missing instance pins. The `emir --dspf` alias keeps this behavior.
+
+Use `zams dc inv.sp --dspf inv.dspf --probe 'v(out)'` to take devices and RC from one flat DSPF cell. Alternatively put `.dspf_include "inv.dspf" cell=inv` in the deck, relative to the declaring file. Add `inst=xtop.x3` for one occurrence. Repeat cards for separate targets. Plain `.include` retains SPICE semantics.
+
+Port names and order must agree. Keep the model, parameter and function declarations in the schematic. Include the complete device body in the DSPF Instance Section and identify terminal taps with `*|I`. Include schematic passives and sources with matching values and parameters. Keep extracted RC branches before the Instance Section. A named `*|GROUND_NET` connects extracted RC to node 0 unless it names a formal port or a driven global return. As with `--parasitics`, a resistor to ground alone or in parallel with a current source does not establish a voltage drive. Use numeric MOS geometry and unit scale. Finger suffixes such as `@2` are folded for the width check, which sums W × NF × M. List extraction-only dummies explicitly, for example `allow_extra=md1,md2`. Ownership, geometry, connectivity and dialect errors produce `STITCH-001` through `STITCH-007` and exit 3.
+
+`--collapse-shorts` contracts eligible taps below 1 µΩ, with a cumulative limit of 1 µΩ per connected component. Check `collapsed_count` and `max_component_ohm`. Analyses requiring the original segments reject this option with `STITCH-008`.
+
+Qualification covers extracted SPICE cases from Magic and KLayout and a Zams DSPF round trip derived from OpenRCX SPEF. Commercial DSPF coverage uses synthetic dialect fixtures only.
 
 ## Recordings and restart
 

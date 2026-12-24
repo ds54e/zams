@@ -351,3 +351,17 @@ fn successful_ngspice_exit_still_requires_klu_and_wave_data() {
         );
     }
 }
+
+#[test]
+fn small_decks_cannot_overwrite_the_seal() {
+    let bench = Bench::new();
+    for arg in ["--tier-b", "--verify", "--repeats", "--warmup"] {
+        let mut cmd = bench.command();
+        cmd.args(["--small-decks", arg]);
+        if matches!(arg, "--repeats" | "--warmup") {
+            cmd.arg("2");
+        }
+        assert!(!cmd.status().unwrap().success());
+        assert!(!bench.0.join("results").exists());
+    }
+}

@@ -638,7 +638,7 @@ impl Expr {
 
     // A discontinuous operand can jump across a comparison threshold even
     // when its value at the bias is well away from that threshold.
-    fn is_continuous_expr(&self) -> bool {
+    pub(crate) fn is_continuous_expr(&self) -> bool {
         match self {
             Self::Neg(x) | Self::Table(_, x) => x.is_continuous_expr(),
             Self::Op(op, a, b) => {

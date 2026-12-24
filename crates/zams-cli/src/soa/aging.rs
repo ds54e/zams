@@ -33,7 +33,10 @@ fn thermal(
     device: &str,
     path: &str,
     stop: f64,
+    cmin: Option<&String>,
 ) -> Result<(Circuit, ThermalHistory)> {
+    let mut builder = deck.builder()?;
+    crate::sim::stamp_cmin(&mut builder, cmin)?;
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("--thermal-history {path}: {e}"))?;
     let mut rows = text.lines().filter(|l| !l.trim().is_empty());
@@ -58,7 +61,6 @@ fn thermal(
         if power < 0. {
             return Err("invalid power_W".into());
         }
-        let mut builder = deck.builder()?;
         let name = format!("__aging_die_{device}");
         if builder.existing_node(&name).is_some() {
             return Err("thermal node collision".into());
@@ -91,7 +93,7 @@ fn thermal(
         data.push((finite("time_s", time)?, finite("temperature_K", temp)?));
     }
     let history = ThermalHistory::from_samples(device, device, "K", stop, data)?;
-    Ok((deck.circuit()?, history))
+    Ok((deck.finish_circuit(builder)?, history))
 }
 
 #[derive(Debug)]
@@ -163,6 +165,8 @@ pub(super) fn run(
     monitors: &[Monitor],
     path: &str,
     history: &str,
+    cmin: Option<&String>,
+    workers: Option<usize>,
 ) -> Result<()> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     let text = std::fs::read_to_string(path)?;
@@ -240,7 +244,7 @@ pub(super) fn run(
         .and_then(|name| deck.models.get(name))
         .ok_or("missing aging MOS model")?;
     let sign = delvto_sign(card, mos.kind, polarity)?;
-    let (fresh, history) = thermal(&deck, device, history, stop)?;
+    let (fresh, history) = thermal(&deck, device, history, stop, cmin)?;
     let pin = |i: usize| fresh.node(&mos.nodes[i]).ok_or("missing aging terminal");
     let voltage = (pin(if hci { 0 } else { 1 })?, pin(2)?);
     let current = current
@@ -264,16 +268,20 @@ pub(super) fn run(
         fresh,
         monitors,
         Some(&mut exposure),
+        workers,
         super::Scope::Point(0),
     )?;
     let (d, delta) = exposure.damage.lifetime(lifetime, exposure.law.n)?;
     let shift = sign * delta;
     deck.age_threshold(device, shift)?;
+    let mut aged = deck.builder()?;
+    crate::sim::stamp_cmin(&mut aged, cmin)?;
     let (after, aged_bad) = evaluate(
         &deck,
-        deck.circuit()?,
+        deck.finish_circuit(aged)?,
         monitors,
         None,
+        workers,
         super::Scope::Point(1),
     )?;
     let resolved = exposure.time_resolved;

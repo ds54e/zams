@@ -9,7 +9,7 @@ pub const FAILURE_CAPACITY: usize = 8;
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TopFive {
     // Descending magnitude, then ascending unknown / storage index.
-    entries: [(usize, f64); 5],
+    pub(crate) entries: [(usize, f64); 5],
 }
 
 impl TopFive {

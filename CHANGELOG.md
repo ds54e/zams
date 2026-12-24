@@ -2,6 +2,15 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.26.0] - 2026-12-24
+
+This hybrid release bundles the v0.25.0 work into v0.26.0. There is no separate v0.25.0 binary.
+
+- **v0.25.0 performance and extraction.** M58 reduces overhead on small decks. Stitch hierarchical DSPF parasitics, group noise contributions with `--group-by` and trace extraction problems with `why pex`.
+- **v0.26.0 diagnostics.** Use `why convergence` to investigate solver failures and `check --erc` (M71) to find static and transient electrical rule violations.
+- **v0.26.0 analysis.** Search for multiple operating points with `dc --all-op` (M72) and inspect feedback paths with `stb --loops` (M73). Nonlinear EM/IR and SOA checks refine transient steps to capture short shoot-through peaks.
+- **v0.26.0 Spectre compatibility.** Phase alone supplies zero AC or PAC magnitude. Spectre powers associate right, unary signs bind before powers and relational operators bind before equality. SPICE keeps its existing rules.
+
 ## [0.24.0] - 2026-12-24
 
 - **Co-simulation.** Upgrade companion runners to `ZAMS_COSIM_RUNNER_V4` and migrate pin maps to `schema_version: 3`. Older maps report the fields to move. Connect multiple analog islands and select analog and RTL signals for recording.

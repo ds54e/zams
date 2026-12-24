@@ -6920,6 +6920,15 @@ impl Simulator {
         Ok(())
     }
 
+    /// Return the owned midpoint after all dense-output observers finish.
+    /// Endpoints can still be shared with snapshots or other step handles.
+    pub fn recycle_step(&mut self, step: DenseStep) {
+        if step.stage.len() == self.x.len() {
+            self.scratch
+                .recycle_stage(&self.circuit, &self.config, step.stage);
+        }
+    }
+
     pub fn advance(&mut self, end: f64) -> Result<Vec<Crossing>> {
         if !end.is_finite() || end < self.time {
             return Err(error("invalid transient horizon"));
@@ -6927,9 +6936,7 @@ impl Simulator {
         let mut out = vec![];
         while self.time < end {
             let (step, events) = self.step(end)?;
-            // No dense output escapes advance. Reuse its midpoint on the next step.
-            self.scratch
-                .recycle_stage(&self.circuit, &self.config, step.stage);
+            self.recycle_step(step);
             out.extend(events);
         }
         Ok(out)

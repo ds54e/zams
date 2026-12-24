@@ -89,6 +89,18 @@ impl Matrix {
                 .all(|(a, b)| a.iter().map(|e| e.0).eq(b.iter().map(|e| e.0)))
     }
 
+    // Refresh a cached snapshot including the rank certificate. Copy the
+    // coordinates too, so no pattern assumption survives a topology change.
+    pub(crate) fn refresh_stamp(&mut self, other: &Self) {
+        if let (Some(dst), Some(src)) = (&mut self.flat, &other.flat) {
+            dst.entries.clone_from(&src.entries);
+            dst.offsets.clone_from(&src.offsets);
+            dst.rank_stamp = src.rank_stamp.clone();
+        } else {
+            *self = other.clone();
+        }
+    }
+
     pub(crate) fn copy_values(&mut self, other: &Self) {
         debug_assert!(self.same_pattern(other));
         if let Some(flat) = &mut self.flat {
@@ -269,7 +281,7 @@ impl Matrix {
         let workers = self.product_workers(workers);
         parallel_chunks(out, 4 * CHUNK_ROWS, workers, |start, rows| {
             for (i, value) in rows.iter_mut().enumerate() {
-                *value = self.row(start + i).iter().map(|&(j, v)| v * x[j]).sum();
+                *value = self.boundary_product(start + i, x);
             }
         })
     }
@@ -1455,6 +1467,110 @@ impl RowScale {
     }
 }
 
+// With a single RHS we can eliminate it alongside the matrix. Only take
+// this route when a row permutation proves strong diagonal dominance.
+// Otherwise return the unmodified system to the ordinary guarded LU.
+impl Matrix {
+    pub(crate) fn dominant_step(&self, b: &[f64], x: &mut Vec<f64>) -> Option<Metrics> {
+        match self.dim() {
+            1 => self.eliminate::<1>(b, x),
+            2 => self.eliminate::<2>(b, x),
+            3 => self.eliminate::<3>(b, x),
+            4 => self.eliminate::<4>(b, x),
+            5 => self.eliminate::<5>(b, x),
+            6 => self.eliminate::<6>(b, x),
+            7 => self.eliminate::<7>(b, x),
+            8 => self.eliminate::<8>(b, x),
+            _ => None,
+        }
+    }
+
+    fn eliminate<const N: usize>(&self, b: &[f64], x: &mut Vec<f64>) -> Option<Metrics> {
+        let factor = crate::profiling::Stage::Factor.enter();
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let phase = crate::profiling::Phase::Factor.enter();
+        let mut lu = [[0.; N]; N];
+        let mut divisor = [0.; N];
+        let mut rhs = [0.; N];
+        for (row, &v) in self.rows().zip(b) {
+            let mut col = 0;
+            let mut peak = 0.;
+            let mut sum = 0.;
+            for &(j, a) in row {
+                sum += a.abs();
+                if a.abs() > peak {
+                    peak = a.abs();
+                    col = j;
+                }
+            }
+            // In scaled units the largest entry is in [1,2), the
+            // remaining absolute row sum is at most 1/4 of that entry
+            // (allow 1/3 for rounding). Distinct columns thus give
+            // ||B||inf < 3, ||inv(B)||inf <= 3/2 by the maximum
+            // component of Bx. Even the 1-norm condition is < 5 N².
+            // In original units |row sum| >= 2 peak / 3 also rules
+            // out a weak reference in every component.
+            if !peak.is_normal() || !sum.is_finite() || sum > 1.25 * peak || divisor[col] != 0. {
+                return None;
+            }
+            let RowScale::Multiply(scale) = RowScale::from_max(peak) else {
+                return None;
+            };
+            divisor[col] = row_divisor(peak);
+            rhs[col] = v * scale;
+            for &(j, a) in row {
+                lu[col][j] = a * scale;
+            }
+        }
+        for k in 0..N {
+            let diag = lu[k][k];
+            if !(0.5..=4.).contains(&diag.abs()) {
+                return None;
+            }
+            let pivot = diag.abs() * divisor[k];
+            for i in k + 1..N {
+                let a = lu[i][k];
+                // Require a unique winner in the original units and a
+                // bounded scaled multiplier. Ties use Dense::numeric.
+                if !(a.abs() <= diag.abs() && a.abs() * divisor[i] < pivot) {
+                    return None;
+                }
+                let m = a / diag;
+                lu[i][k] = m;
+                for j in k + 1..N {
+                    lu[i][j] -= m * lu[k][j];
+                }
+                rhs[i] -= m * rhs[k];
+            }
+        }
+        let nnz = lu.iter().flatten().filter(|&&a| a != 0.).count();
+        drop(factor);
+        #[cfg(any(test, feature = "profiling-counters"))]
+        drop(phase);
+        let start = Instant::now();
+        let _solve = crate::profiling::Stage::Solve.enter();
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _phase = crate::profiling::Phase::Solve.enter();
+        for i in (0..N).rev() {
+            for j in i + 1..N {
+                rhs[i] -= lu[i][j] * rhs[j];
+            }
+            rhs[i] /= lu[i][i];
+        }
+        if !all_finite(&rhs) || !self.residual_passes(&rhs, b, 1) {
+            return None;
+        }
+        x.clear();
+        x.extend_from_slice(&rhs);
+        Some(Metrics {
+            structural_nnz: self.nnz(),
+            factor_nnz: nnz,
+            rail_solve: start.elapsed(),
+            ..Default::default()
+        })
+    }
+}
+
 const DENSE_PIVOT_TOL: f64 = 1e-3;
 
 enum DenseOrder {
@@ -1638,24 +1754,44 @@ impl Dense {
                 .iter()
                 .map(|&i| RowScale::new(self.row_divisors[i]).apply(b[i])),
         );
-        self.triangular_solve(&mut x);
+        Self::triangular_solve(self.n, &self.lu, &mut x);
         x
     }
 
     // PB = LU. Apply B⁻¹ or B⁻ᵀ without scaling an already scaled probe.
     fn solve_scaled(&self, x: &mut [f64], transpose: bool, work: &mut [f64]) {
-        let n = self.n;
+        // The inverse-norm estimator calls both orientations several times
+        // per factor. Expose short, fixed loop bounds to the compiler without
+        // changing any pivot, probe or subtraction order.
+        match self.n {
+            1 => self.solve_probe(1, x, transpose, work),
+            2 => self.solve_probe(2, x, transpose, work),
+            3 => self.solve_probe(3, x, transpose, work),
+            4 => self.solve_probe(4, x, transpose, work),
+            5 => self.solve_probe(5, x, transpose, work),
+            6 => self.solve_probe(6, x, transpose, work),
+            7 => self.solve_probe(7, x, transpose, work),
+            8 => self.solve_probe(8, x, transpose, work),
+            n => self.solve_probe(n, x, transpose, work),
+        }
+    }
+
+    #[inline(always)]
+    fn solve_probe(&self, n: usize, x: &mut [f64], transpose: bool, work: &mut [f64]) {
+        let lu = &self.lu[..n * n];
+        let x = &mut x[..n];
+        let work = &mut work[..n];
         if transpose {
             for i in 0..n {
                 let mut v = x[i];
                 for (j, &w) in work[..i].iter().enumerate() {
-                    v -= self.lu[j * n + i] * w;
+                    v -= lu[j * n + i] * w;
                 }
-                work[i] = v / self.lu[i * n + i];
+                work[i] = v / lu[i * n + i];
             }
             for i in (0..n).rev() {
                 for j in i + 1..n {
-                    work[i] -= self.lu[j * n + i] * work[j];
+                    work[i] -= lu[j * n + i] * work[j];
                 }
                 x[self.piv[i]] = work[i];
             }
@@ -1664,22 +1800,22 @@ impl Dense {
             for (v, &i) in x.iter_mut().zip(&self.piv) {
                 *v = work[i];
             }
-            self.triangular_solve(x);
+            Self::triangular_solve(n, lu, x);
         }
     }
 
-    fn triangular_solve(&self, x: &mut [f64]) {
-        let n = self.n;
+    #[inline(always)]
+    fn triangular_solve(n: usize, lu: &[f64], x: &mut [f64]) {
         for i in 0..n {
             for j in 0..i {
-                x[i] -= self.lu[i * n + j] * x[j]
+                x[i] -= lu[i * n + j] * x[j]
             }
         }
         for i in (0..n).rev() {
             for j in i + 1..n {
-                x[i] -= self.lu[i * n + j] * x[j]
+                x[i] -= lu[i * n + j] * x[j]
             }
-            x[i] /= self.lu[i * n + i]
+            x[i] /= lu[i * n + i]
         }
     }
 }
@@ -5200,6 +5336,89 @@ fn constraint_back_substitution(
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+
+    #[test]
+    fn dominant_step_matches_guarded_lu_under_row_permutation() -> Result<()> {
+        for n in 1..=8 {
+            let mut a = Matrix::new(n);
+            for i in 0..n {
+                let col = n - i - 1;
+                a.add(i, col, if i % 2 == 0 { 2. } else { -0.5 });
+                if n > 1 {
+                    a.add(i, (col + 1) % n, -0.03125);
+                }
+            }
+            a.freeze();
+            let dense = Dense::factor(&a, false)?;
+            for b in [vec![-0.; n], (1..=n).map(|i| i as f64).collect()] {
+                let mut x = Vec::new();
+                let metrics = a.dominant_step(&b, &mut x).unwrap();
+                assert_eq!(
+                    metrics.factor_nnz,
+                    dense.lu.iter().filter(|&&v| v != 0.).count()
+                );
+                let expected = dense.solve_into(&b, vec![]);
+                assert!(x
+                    .iter()
+                    .zip(expected)
+                    .all(|(v, w)| v.to_bits() == w.to_bits()));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dominant_step_defers_uncertain_rank_and_pivot_order() {
+        let mut x = vec![42.];
+        // Dependent and nearly dependent rows, repeated dominant
+        // column, tied unscaled pivot, singular row, invalid input.
+        for rows in [
+            [[1., -1.], [-1., 1.]],
+            [[1., -1.], [-1., 1_f64.next_up()]],
+            [[1., 0.], [1., 0.125]],
+            [[1., 0.], [1., 8.]],
+            [[1., 0.], [0., 0.]],
+            [[1., f64::NAN], [0., 1.]],
+        ] {
+            let mut a = Matrix::new(2);
+            for (i, row) in rows.into_iter().enumerate() {
+                for (j, value) in row.into_iter().enumerate() {
+                    a.add(i, j, value);
+                }
+            }
+            assert!(a.dominant_step(&[0., 0.], &mut x).is_none());
+            assert_eq!(x, [42.]);
+        }
+    }
+
+    #[test]
+    fn dense_tied_last_pivot_replays_after_scratch_reuse() -> Result<()> {
+        let n = DENSE_MAX;
+        let mut a = Matrix::new(n);
+        for i in 0..n {
+            a.add(i, i, 1.);
+        }
+        a.add(1, 0, -1.);
+        a.add(2, 0, 1.);
+        a.add(0, 1, 1.);
+        a.add(0, 2, -1.);
+        let mut b = vec![-0.; n];
+        b[0] = 1.;
+        let apply = |f: &Dense| {
+            assert_eq!(f.piv[0], 2);
+            f.solve_into(&b, vec![])
+                .into_iter()
+                .map(f64::to_bits)
+                .collect::<Vec<_>>()
+        };
+        let mut f = Dense::factor(&a, false)?;
+        let expected = apply(&f);
+        f.refactor(&a, DenseOrder::Guarded)?;
+        assert_eq!(apply(&f), expected);
+        let fresh = f.factor_ordered(&a, DenseOrder::Guarded)?;
+        assert_eq!(apply(&fresh), expected);
+        Ok(())
+    }
 
     fn constrained_solution_markowitz(
         equations: Vec<(BTreeMap<usize, f64>, f64, f64)>,

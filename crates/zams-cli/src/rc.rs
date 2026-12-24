@@ -4,10 +4,11 @@
 mod pex;
 mod pins;
 pub(crate) mod slice;
+pub(crate) mod stitch;
 pub(crate) use pins::PinBindings;
 mod provenance;
 mod reduction;
-pub(crate) use provenance::WireMap;
+pub(crate) use provenance::{Selection, WireMap};
 
 use crate::{expr::scalar, Result};
 use std::{
@@ -103,6 +104,8 @@ impl DefinedNets {
 pub struct Network {
     defined: DefinedNets,
     island: Option<String>,
+    ignored_devices: bool,
+    resistor_owners: Vec<(usize, String)>,
     labels: Option<DspfLabels>,
     pub(crate) wires: Option<WireMap>,
     names: std::sync::Arc<zams_solve::NameArena>,
@@ -220,7 +223,8 @@ impl Network {
             && self.circuit_names() == other.circuit_names()
     }
 
-    pub fn stamp(&self, b: &mut CircuitBuilder) {
+    pub fn stamp(&self, b: &mut CircuitBuilder) -> std::ops::Range<usize> {
+        let start = b.resistor_count();
         b.reserve_rc(
             self.names.len(),
             self.resistors.len(),
@@ -264,6 +268,7 @@ impl Network {
                 b.capacitor(nodes[p as usize], nodes[n as usize], c);
             }
         }
+        start..b.resistor_count()
     }
     pub(crate) fn take_dspf_branches(&mut self) -> Option<impl Iterator<Item = DspfBranch<'_>>> {
         let labels = self.labels.take()?;
@@ -572,6 +577,7 @@ impl Network {
                     .iter()
                     .any(|tag| cmd.eq_ignore_ascii_case(tag))
                 {
+                    net.ignored_devices |= cmd.starts_with(['M', 'm', 'X', 'x']);
                     continue;
                 }
                 instances = false;
@@ -663,7 +669,7 @@ impl Network {
             ordered.push(id);
         }
         net.formal_ports = subckt_seen.then_some(ordered);
-        if !matches!(import, Import::Wire | Import::Island) {
+        if !matches!(import, Import::Wire | Import::Island | Import::Parasitics) {
             net.defined = DefinedNets::default();
         }
         if !spef {
@@ -678,11 +684,6 @@ impl Network {
                 }
             }
             net.resolve_ground(reduction)?;
-            net.resolve_aliases(false);
-            // Reduction still needs the original branch indices for net ownership.
-            if !reduction {
-                net.boundary_shorts.retain(|(p, n)| p != n);
-            }
         }
         if spef {
             net.divider = Some(spef_state.divider.unwrap_or('/'));
@@ -737,7 +738,9 @@ impl Network {
         let Some(ground) = self.dspf_ground.as_deref() else {
             return Ok(());
         };
-        if !crate::front::is_spice_ground(ground) && self.driven_return(ground, cards, source)? {
+        if !crate::front::is_spice_ground(ground)
+            && Self::driven_return(ground, cards, source, &self.pins)?
+        {
             let import = if self.island.is_some() {
                 Import::Island
             } else if self.wires.is_some() {
@@ -760,10 +763,10 @@ impl Network {
     // Top-level actuals and explicitly global returns can reach the
     // extracted node. An X pin has no direction in a SPICE header.
     fn driven_return(
-        &self,
         ground: &str,
         cards: &crate::cards::Cards,
         source: Option<&str>,
+        top_level_pins: &[pins::Pin],
     ) -> Result<bool> {
         use crate::cards::{lowercase, positional_pair, split};
         use crate::front::is_spice_ground;
@@ -799,8 +802,7 @@ impl Network {
             .collect();
         // A load terminal moved onto a DSPF tap no longer leads directly
         // from the named return to the supply on the far side of the load.
-        let tapped: BTreeSet<_> = self
-            .pins
+        let tapped: BTreeSet<_> = top_level_pins
             .iter()
             .filter(|pin| pin.net == ground)
             .map(|pin| pin.instance.as_str())
@@ -914,6 +916,11 @@ impl Network {
             }
         }
         self.dspf_ground = ground;
+        self.resolve_aliases(false);
+        // Reduction still needs the original branch indices for net ownership.
+        if !reduction {
+            self.boundary_shorts.retain(|(p, n)| p != n);
+        }
         Ok(())
     }
 }
@@ -1085,7 +1092,7 @@ fn dspf_record<'a>(
                 in_field = false;
                 continue;
             }
-            '\\' if rest.starts_with(['$', ';', '\\']) => {
+            '\\' if rest.starts_with(['$', ';', '\\', '[', ']']) => {
                 decoded.push_str(&s[start..i]);
                 start = i + 1;
                 chars.next();
@@ -1157,6 +1164,8 @@ fn dspf(s: &str, owner: &mut Option<String>, net: &mut Network, line: u64) -> Re
             net.name_bytes = net.name_bytes.saturating_add(name.len() + cap.len());
             layout.begin(&name, cap);
         }
+        net.resistor_owners
+            .push((net.resistors.len(), name.clone()));
         *owner = Some(name);
         return Ok(());
     }
@@ -1957,6 +1966,8 @@ impl Spef {
                     map.owner = owner.into();
                 }
                 self.owner = owner.to_ascii_lowercase();
+                net.resistor_owners
+                    .push((net.resistors.len(), self.owner.clone()));
                 net.defined.define("*D_NET", &self.owner, fields[0].1)?;
                 self.cap_total = spef_value(
                     w.next().ok_or("missing *D_NET total capacitance")?,

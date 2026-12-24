@@ -80,6 +80,8 @@ pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
         "rf",
         "mc",
         "why",
+        "why convergence",
+        "check --erc",
         "soa",
         "tf",
         "gm-id",
@@ -106,6 +108,9 @@ pub(crate) const DECK_GRAMMAR: DeckGrammar = DeckGrammar {
 
 impl DeckGrammar {
     pub fn positional(&self, cmd: &str, arg: &str) -> Option<&'static str> {
+        if cmd == "why" && arg == "convergence" {
+            return None;
+        }
         (self.commands.contains(&cmd) && !arg.starts_with('-')).then_some("--netlist")
     }
     fn bare(&self, name: &str) -> bool {
@@ -227,7 +232,9 @@ pub(crate) fn parse_flags_with_inputs(
                 continue;
             }
         }
-        if !allowed.contains(&flag.as_str()) {
+        let extraction = allowed.contains(&"--parasitics")
+            && matches!(flag.as_str(), "--collapse-shorts" | "--dspf");
+        if !extraction && !allowed.contains(&flag.as_str()) {
             return Err(format!("unknown option {flag}").into());
         }
         if flag == "--islands" {
@@ -251,7 +258,9 @@ pub(crate) fn parse_flags_with_inputs(
         let value = if bare_mode
             || matches!(
                 flag.as_str(),
-                "--values"
+                "--collapse-shorts"
+                    | "--erc"
+                    | "--values"
                     | "--raw-ascii"
                     | "--thermal-audit"
                     | "--json"
@@ -275,6 +284,9 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--envelope"
                     | "--adaptive"
                     | "--periodic"
+                    | "--all-op"
+                    | "--loops"
+                    | "--tian"
                     | "--flicker"
                     | "--noise-flicker"
                     | "--uic"
@@ -295,7 +307,8 @@ pub(crate) fn parse_flags_with_inputs(
         };
         // Resolve once so input tracking and the RC reader agree on the
         // physical file. CLI operands are relative to the invocation directory.
-        let value = if matches!(flag.as_str(), "--netlist" | "--parasitics") && value.contains('\\')
+        let value = if matches!(flag.as_str(), "--netlist" | "--parasitics" | "--dspf")
+            && value.contains('\\')
         {
             crate::cards::deck_name(Path::new("."), &value).into_owned()
         } else {

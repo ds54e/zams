@@ -57,6 +57,7 @@ their contributions to the integrated period variance (default K=5). coverage
 is the fraction of attributed variance shown. others_variance_s2 sums omitted
 devices (the full variance for totals alone). Zero variance has full coverage.
 Use --top-k 0 for totals alone. These diffusion results require white noise.
+Use --group-by instance|subckt|net for white autonomous shooting or forced HB PNoise.
 With --flicker both engines report linearized SSB and one-sided phase_psd
 and flicker_phase_psd in rad^2/Hz at positive offsets. HB also supports
 jitter and rankings with flicker. Startup options follow autonomous PSS.
@@ -338,6 +339,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             "--readout",
             "--flicker",
             "--top-k",
+            "--group-by",
             "--jitter-band",
             "--allan",
             "--sens",
@@ -353,6 +355,14 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         )?;
         return Ok(());
     };
+    crate::analysis::groups::validate(&flags)?;
+    if flags.contains_key("--group-by")
+        && (flags.get("--engine").is_some_and(|s| s == "hb") == flags.contains_key("--autonomous"))
+    {
+        return Err(crate::outcome::input(
+            "--group-by unsupported for forced shooting or autonomous HB PNoise",
+        ));
+    }
     let get = |k: &str| flags.get(k).ok_or_else(|| format!("missing {k}"));
     let auto = flags.contains_key("--autonomous");
     let hybrid = auto && flags.contains_key("--poincare");
@@ -401,8 +411,8 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
                 crate::analysis::hb::period_estimate(&mut flags)?;
                 return crate::analysis::hb_pnoise(flags);
             }
-            let deck =
-                load_deck(Path::new(get("--netlist")?), &flags).map_err(crate::outcome::input)?;
+            let deck = load_deck(Path::new(get("--netlist")?), &flags)
+                .map_err(crate::outcome::input_source)?;
             return crate::analysis::hb::pss(&deck, flags);
         }
         Some("hb") if cmd == "pss" && !flags.contains_key("--period") => {
@@ -443,7 +453,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         }
         let options = autonomous::Options::parse(&flags)?;
         let deck = load_transient_deck(Path::new(get("--netlist")?), &flags)
-            .map_err(crate::outcome::input)?;
+            .map_err(crate::outcome::input_source)?;
         require_dc_start(&deck, cmd)?;
         let (orbit, output) = options.shoot(&deck).map_err(crate::outcome::execution)?;
         let swing = autonomous::swing(&orbit, output);
@@ -460,7 +470,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     let period = forced_period(get("--period")?)?;
     let start = autonomous::start(&flags)?;
     let mut deck = load_forced_deck(Path::new(get("--netlist")?), &flags, cmd)
-        .map_err(crate::outcome::input)?;
+        .map_err(crate::outcome::input_source)?;
     require_dc_start(&deck, cmd)?;
     if !deck.nports.is_empty() {
         let k = deck.rf.hb.map_or(9, |(_, k)| k);

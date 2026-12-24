@@ -75,7 +75,7 @@ fn inclusive_endpoint_keeps_spike_in_query_soa_and_diff() {
         "--end",
         "7n",
     ]);
-    assert_eq!(soa.status.code(), Some(1));
+    assert_eq!(soa.status.code(), Some(1), "{soa:?}");
     let soa = String::from_utf8(soa.stdout).unwrap();
     assert!(
         soa.contains("\"peak_abs\":1,") && soa.contains("\"violated\":true"),

@@ -569,6 +569,39 @@ fn stored(reader: &LedgerReader, p: usize, r: u64) -> Result<&Trial> {
         .ok_or_else(|| "missing requested trial".into())
 }
 
+pub(in crate::analysis) fn settling(deck: &crate::deck::LoadedDeck, flags: &Flags) -> Result<f64> {
+    use crate::probe_core::voltage_difference;
+    let scalar =
+        |k: &str, default: f64| flags.get(k).map_or(Ok(default), |v| crate::expr::scalar(v));
+    let cap = Capture {
+        initial: scalar("--initial", 0.)?,
+        target: scalar("--target", 1.)?,
+        start: scalar("--start", 0.)?,
+        bits: flags.get("--bits").map_or(Ok(8), |v| crate::integer(v))?,
+        ..Capture::default()
+    };
+    let stop = deck.tran.ok_or("missing .tran")?.1;
+    if !(1..=52).contains(&cap.bits)
+        || cap.initial == cap.target
+        || !(0. ..stop).contains(&cap.start)
+    {
+        return Err("invalid settling window, target or bits".into());
+    }
+    let c = deck.circuit()?;
+    let pair = deck.resolve_pair(flags.get("--probe").ok_or("settling requires --probe")?, &c)?;
+    let r = deck.resistances(&c)?;
+    let (config, _) = crate::sim::measurement_config(deck, &c, flags, stop)?;
+    let mut sim = crate::sim::start_transient(deck, c, config, &r)?;
+    let jumps = crate::sim::prepare_transient(&mut sim, deck, &r)?;
+    r.advance(&mut sim, cap.start)?;
+    let mut settling = calc::Settling::new(&cap, voltage_difference(&sim.x, pair));
+    crate::sim::advance(&mut sim, deck, stop, &jumps, &r, &mut [], |sim, _, _, _| {
+        settling.sample(sim.time, voltage_difference(&sim.x, pair));
+        Ok(())
+    })?;
+    Ok(settling.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

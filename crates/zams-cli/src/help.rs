@@ -213,7 +213,8 @@ fn can_stand_alone(flag: &str) -> bool {
     crate::sim::is_switch(flag)
         || matches!(
             flag,
-            "--pac"
+            "--collapse-shorts"
+                | "--pac"
                 | "--pxf"
                 | "--pnoise"
                 | "--nf"
@@ -245,6 +246,9 @@ fn can_stand_alone(flag: &str) -> bool {
                 | "--envelope"
                 | "--adaptive"
                 | "--periodic"
+                | "--all-op"
+                | "--loops"
+                | "--tian"
                 | "--flicker"
                 | "--noise-flicker"
                 | "--uic"

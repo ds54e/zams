@@ -125,7 +125,17 @@ impl Models {
                 "tc2r" if resistor => "tc2",
                 "r" if resistor => "r",
                 k @ ("l" | "w" | "scale" | "m" | "tc1" | "tc2") => k,
-                _ => return Err(format!("unsupported {cmd} parameter {field}").into()),
+                _ => {
+                    return Err(format!(
+                        "unsupported {cmd} parameter {field}{}",
+                        if field.starts_with('$') {
+                            "; use .dspf_include for DSPF"
+                        } else {
+                            ""
+                        }
+                    )
+                    .into())
+                }
             };
             if field == "r" && behavioral_resistance(&expr) {
                 law = Some(expr);

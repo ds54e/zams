@@ -169,3 +169,85 @@ fn snapshot_pins_the_full_gear_stencil_across_wraps() -> Result<()> {
     assert_eq!(run(&mut sim)?, expected);
     Ok(())
 }
+
+#[path = "../tests/support/small_decks.rs"]
+mod small;
+
+#[test]
+fn warmed_step_loop_allocates_nothing() -> Result<()> {
+    use crate::circuit::workspace_tests::ALLOCATIONS;
+    for (name, deck) in [
+        ("chain", small::chain(48, false)),
+        ("ladder", small::chain(48, true)),
+        ("ring", small::RING.into()),
+    ] {
+        let c = crate::parse_netlist(&deck)?;
+        for method in METHODS {
+            let h = 2f64.powi(-41);
+            let config = Config {
+                method,
+                spd_ldlt: name == "ladder",
+                initial_step: h,
+                max_step: h,
+                osdi_workers: 1,
+                ..Default::default()
+            };
+            let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            let mut run = |n| -> Result<()> {
+                for _ in 0..n {
+                    let (step, _) = sim.step(1e-8)?;
+                    sim.recycle_step(step);
+                }
+                Ok(())
+            };
+            run(512)?;
+            ALLOCATIONS.set(Some(0));
+            let result = run(256);
+            let count = ALLOCATIONS.take().unwrap();
+            result?;
+            assert_eq!(count, 0, "{name} {method:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn breakpoint_and_switch_allocation_budgets() -> Result<()> {
+    use crate::circuit::workspace_tests::ALLOCATIONS;
+    let c = crate::parse_netlist(
+        "V1 ctl 0 PWL(0 0 2n 1 4n 0)
+Vdd dd 0 1
+R1 dd cap 1k
+C1 cap 0 1p
+S1 cap 0 ctl 0 500 1meg 0.5 0.05",
+    )?;
+    let mut sim = Simulator::new(
+        c,
+        Config {
+            initial_step: 1e-11,
+            max_step: 1e-11,
+            ..Default::default()
+        },
+        vec![],
+        true,
+    )?;
+    sim.advance(1e-9)?;
+    let mut switched = false;
+    while sim.time < 2e-9 {
+        let start = sim.time;
+        ALLOCATIONS.set(Some(0));
+        let result = sim.step(2e-9);
+        let count = ALLOCATIONS.take().unwrap();
+        let (step, _) = result?;
+        if start < 1.1e-9 && step.end >= 1.1e-9 {
+            assert!(count <= 512, "switch {count}");
+            switched = true;
+        }
+        if step.end == 2e-9 {
+            assert!(count <= 128, "breakpoint {count}");
+        }
+        sim.recycle_step(step);
+    }
+    assert!(switched);
+    Ok(())
+}

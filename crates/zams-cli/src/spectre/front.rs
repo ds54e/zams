@@ -393,9 +393,13 @@ impl SweepSources {
     }
 }
 
+pub(super) fn expression(s: &str) -> Result<String> {
+    normalize_literals(s).map(zams_solve::expr::spectre_grouping)
+}
+
 // Only convert numeric literals. Parameter names (including embedded digits)
 // and quoted OSDI string parameters must reach the lexical evaluator intact.
-pub(super) fn expression(s: &str) -> Result<String> {
+fn normalize_literals(s: &str) -> Result<String> {
     let mut out = String::new();
     let mut rest = s;
     while !rest.is_empty() {
@@ -568,7 +572,7 @@ impl Params {
         if !self.contains("pacmag") && !self.contains("pacphase") {
             return Ok(None);
         }
-        let mag = self.optional("pacmag", "1")?;
+        let mag = self.optional("pacmag", "0")?;
         let phase = self.optional("pacphase", "0")?;
         Ok(Some(format!("mag={mag} phase={phase}")))
     }
@@ -1424,7 +1428,8 @@ impl Declarations {
                     if *field == "=" || fields.get(i + 1) == Some(&"=") {
                         card.push_str(field);
                     } else {
-                        card.push_str(&expression(field)?);
+                        // The native elaborator joins the fields before grouping operators.
+                        card.push_str(&normalize_literals(field)?);
                     }
                 }
                 Ok(Some((false, card)))
@@ -1993,7 +1998,7 @@ impl Declarations {
                 let ac = if p.0.contains_key("mag") || p.0.contains_key("phase") {
                     format!(
                         " AC {} {}",
-                        p.optional("mag", "1")?,
+                        p.optional("mag", "0")?,
                         p.optional("phase", "0")?
                     )
                 } else {
@@ -2183,6 +2188,14 @@ fn prbs(p: &mut Params) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spectre_s4b_pacphase_defaults_to_zero_magnitude() -> Result<()> {
+        let mut p = Params::read(&["pacphase", "=", "90"])?;
+        let phasor = p.pac_phasor()?.unwrap();
+        assert!(phasor.starts_with("mag=0 "), "{phasor}");
+        Ok(())
+    }
 
     #[test]
     fn spectre_ground_reference_and_formal_have_distinct_scopes() -> Result<()> {

@@ -15,6 +15,8 @@ mod predictive;
 mod report;
 #[path = "../compile/sha256.rs"]
 mod sha256;
+#[path = "bench/small.rs"]
+mod small;
 #[path = "bench/vacask.rs"]
 mod vacask;
 
@@ -31,6 +33,7 @@ use zams_cli::phase_counters::PhaseCounters;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const HELP: &str = "zams-bench [--out DIR] [--format json|csv|markdown] [--tier-b] [--verify]
+  --small-decks  Run only the Python 3 small-deck gate in fresh DIR/small (1 warmup, >=5 repeats)
   --phase-counters   Include sim phase counters in transient case JSON
   --warmup N    Discard N initial timings (default 0, release seal 1)
   --repeats M   Measure M runs, M > 0 (default 1, release seal 3)
@@ -168,6 +171,7 @@ fn benchmark() -> Result<()> {
     let mut format = String::from("markdown");
     let mut warmup = 0usize;
     let mut repeats = 1usize;
+    let mut small_decks = false;
     let mut tier_b = false;
     let mut phase_counters = false;
     let mut verify = false;
@@ -204,6 +208,7 @@ fn benchmark() -> Result<()> {
                     repeats = count;
                 }
             }
+            "--small-decks" => small_decks = true,
             "--tier-b" => tier_b = true,
             "--phase-counters" => phase_counters = true,
             "--verify" => verify = true,
@@ -216,6 +221,20 @@ fn benchmark() -> Result<()> {
     warmup
         .checked_add(repeats)
         .ok_or("--warmup + --repeats overflow")?;
+    if small_decks {
+        if tier_b
+            || verify
+            || phase_counters
+            || seen.contains("--format")
+            || (seen.contains("--warmup") && warmup != 1)
+            || (seen.contains("--repeats") && repeats < 5)
+        {
+            return Err(
+                "use --small-decks with --out, one warmup and at least five repeats".into(),
+            );
+        }
+        return small::benchmark(&out, repeats.max(5));
+    }
     if verify {
         report::verify(&out)?;
         writeln!(std::io::stdout(), "Verified status.sha256")?;

@@ -74,3 +74,70 @@ impl Drop for Bench {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+pub struct Fixture(pub PathBuf);
+impl Fixture {
+    pub fn new(deck: &str) -> Self {
+        let dir = test_dir::create("wave-a");
+        fs::write(dir.join("test.sp"), deck).unwrap();
+        Self(dir)
+    }
+    pub fn run(&self, args: &[&str], exit: i32) -> String {
+        let r = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .args(args)
+            .current_dir(&self.0)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&r.stderr);
+        let out = String::from_utf8(r.stdout).unwrap();
+        assert_eq!(r.status.code(), Some(exit), "{args:?} {err} {out}");
+        assert!(
+            !err.contains("osdi[") && !out.contains("osdi["),
+            "{args:?} {err} {out}"
+        );
+        out
+    }
+    pub fn deterministic(&self, args: &[&str], exit: i32) -> json::Json {
+        let mut baseline = None;
+        for n in ["1", "4", "12"] {
+            let mut argv = args.to_vec();
+            argv.extend(["--threads", n, "--json"]);
+            let text = self.run(&argv, exit);
+            let doc = json::parse(&text);
+            assert_eq!(doc["exit_code"].number(), exit as f64);
+            assert_eq!(
+                doc["provenance"]["threads"].number(),
+                n.parse::<f64>().unwrap()
+            );
+            // contract-v1 excludes provenance. Compare every byte except the worker count.
+            let text = text.replacen(&format!("\"threads\":{n}"), "\"threads\":1", 1);
+            if let Some(first) = &baseline {
+                assert_eq!(first, &text, "{argv:?}");
+            } else {
+                baseline = Some(text)
+            }
+        }
+        json::parse(&baseline.unwrap())
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[cfg(unix)]
+pub fn native(body: &str) -> Fixture {
+    let f = Fixture::new(body);
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../zams-osdi/tests/osdi_mock/mock_mos4.c");
+    assert!(Command::new("cc")
+        .args(["-shared", "-fPIC"])
+        .arg(src)
+        .args(["-lm", "-o"])
+        .arg(f.0.join("mos.osdi"))
+        .status()
+        .unwrap()
+        .success());
+    f
+}

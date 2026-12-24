@@ -21,6 +21,7 @@ pub(super) struct FactorCaches {
     pub(super) linear_hits: u64,
     pub(super) mutual_key: Option<LinearKey>,
     linear: LinearSlots,
+    spd_work: Vec<f64>,
     // Promotion survives numeric cache invalidation, separately for jump
     // projection and ordinary Newton matrices.
     pub(super) dense_promoted: [bool; 2],
@@ -326,7 +327,10 @@ struct LinearStamp {
 #[derive(Debug, Default)]
 struct LinearSlot {
     spd: Option<ldl::Factor>,
+    spd_storage: Vec<f64>,
     stamp: Option<Box<LinearStamp>>,
+    // Invalidated on a coefficient miss. Never consulted by lookup.
+    spare: Option<Box<LinearStamp>>,
     // The selected slot lends its LU to sparse[0] for ordinary Newton dispatch.
     lu: Option<CachedNewtonLu>,
     linear: Option<Box<CachedLinearLu>>,
@@ -500,16 +504,17 @@ impl Workspace {
             Ok(None) => return None,
             Err(e) => return Some(Err(e.clone())),
         };
-        self.sparse.linear.current_mut().spd = plan.factor(a);
+        let slot = self.sparse.linear.current_mut();
+        slot.spd = plan.factor(a, std::mem::take(&mut slot.spd_storage));
         self.timing.lu_factor_time += start.elapsed();
         let start = Instant::now();
-        let result = self
-            .sparse
-            .linear
-            .current()
-            .spd
-            .as_ref()?
-            .solve(a, &self.rhs, self.workers);
+        let result = self.sparse.linear.current().spd.as_ref()?.solve(
+            a,
+            &self.rhs,
+            self.workers,
+            self.newton_scratch.take_iterate(),
+            &mut self.sparse.spd_work,
+        );
         self.timing.lu_solve_time += start.elapsed();
         if let Some((x, m, eta)) = result {
             self.sparse.spd_hits += 1;
@@ -572,8 +577,10 @@ impl Workspace {
         let slot = cache.linear.current_mut();
         slot.touched = true;
         if !slot.matches(&key) {
-            slot.stamp = None;
-            slot.spd = None;
+            slot.spare = slot.stamp.take();
+            if let Some(old) = slot.spd.take() {
+                slot.spd_storage = old.into_data();
+            }
             // A different k can round to the same G + kC. Still require
             // a numeric update before it can become a certified slot.
             slot.refresh = true;
@@ -613,10 +620,16 @@ impl Workspace {
         if stored {
             let slot = self.sparse.linear.current_mut();
             slot.refresh = false;
-            slot.stamp = Some(Box::new(LinearStamp {
-                key,
-                matrix: a.clone(),
-            }));
+            slot.stamp = Some(if let Some(mut stamp) = slot.spare.take() {
+                stamp.key = key;
+                stamp.matrix.refresh_stamp(a);
+                stamp
+            } else {
+                Box::new(LinearStamp {
+                    key,
+                    matrix: a.clone(),
+                })
+            });
         }
     }
 
@@ -644,7 +657,13 @@ impl Workspace {
         let start = Instant::now();
         let _stage = crate::profiling::Stage::Solve.enter();
         if let Some(f) = &cache.linear.current().spd {
-            let result = f.solve(a, &self.rhs, self.workers);
+            let result = f.solve(
+                a,
+                &self.rhs,
+                self.workers,
+                self.newton_scratch.take_iterate(),
+                &mut cache.spd_work,
+            );
             self.timing.lu_solve_time += start.elapsed();
             if let Some((x, mut metrics, eta)) = result {
                 cache.max_spd_error = cache.max_spd_error.max(eta);

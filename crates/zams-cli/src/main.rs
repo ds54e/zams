@@ -25,6 +25,7 @@ mod four;
 )]
 mod front;
 mod help;
+mod inventory;
 mod limits;
 mod machine;
 mod measure;
@@ -193,6 +194,9 @@ fn grouped(mut args: Vec<String>) -> Vec<String> {
         return args;
     };
     let sub = rest.first().map(String::as_str).unwrap_or("");
+    if cmd == "why" && sub == "pex" {
+        return args;
+    }
     let target = match (cmd.as_str(), sub) {
         ("mismatch", "dc") => "dcmatch",
         ("mismatch", "ac") => "acmatch",
@@ -336,7 +340,7 @@ fn result_output() -> io::Result<Box<dyn io::Write>> {
 }
 
 fn usage_error(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
-    if error.is::<outcome::CliError>() {
+    if error.is::<outcome::CliError>() || error.is::<outcome::CodedError>() {
         error
     } else {
         Exit::Usage.error(error)
@@ -344,7 +348,7 @@ fn usage_error(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> 
 }
 
 fn input_error<T>(_: &'static str, error: Box<dyn std::error::Error>, _: bool) -> Result<T> {
-    Err(outcome::input(error))
+    Err(outcome::input_source(error))
 }
 
 fn orbit_diagnostic(message: &str) -> Option<(&'static str, &'static str)> {
@@ -429,7 +433,7 @@ fn main() -> ExitCode {
                 report.exit = report.exit.merge(exit);
                 report.diagnostic(reason, "error", &e.to_string());
             } else {
-                report.record(exit, &e.to_string());
+                report.record_error(e.as_ref());
             }
         }
         Err(_) => {

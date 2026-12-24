@@ -33,6 +33,10 @@ zams char --ibis pad.toml --out pad.ibs --format json
 | `sim` | `.tran`, optional `--probe` list, `--wave-out run.zwf`, `--json-out stats.json` | Print grid through stop time, measurements and solver statistics |
 | `sim --soa` | Monitor pairs such as `--probe 'v(out)' --limit 1.2` | Stress during the solve. For saved samples use `wave soa` |
 
+Use `zams dc --all-op latch.sp --seeds 25 --json` at a single bias without a sweep. After the ordinary solve the search tries zero, supply, differential block seeds and a deterministic low-discrepancy sequence. It merges roots within ten Newton tolerances on every unknown. Check `summary.coverage` for failed seeds and roots seen once. The search is non-exhaustive. Add `--max-ops 1` to fail when the search finds multiple roots.
+
+The Jacobian sign includes a polarity correction for voltage constraints. A negative sign flags an unstable candidate. A positive sign leaves instability possible (`not_excluded`). The `dead_zone` activity label means all measured voltage-source currents are within ten current tolerances of zero. Check the voltages to distinguish intentional latch states from a failed startup.
+
 For PSP103 the gm/Id table uses total drain current `ide` and saturation voltage `vdss`. Keep the model's current polarity. A missing device variable can produce an empty CSV field. Check [model bindings](pdk.md) before comparing devices.
 
 See [margins and capacitances](../crates/zams-cli/examples/README.md#operating-margins-and-capacitance) for `op --info`.
@@ -45,6 +49,10 @@ See [margins and capacitances](../crates/zams-cli/examples/README.md#operating-m
 | `noise` | `.noise V(out) Vin dec 10 1 1meg` or override `--probe 'v(out)' --source Vin` and frequency grid | Output PSD in V²/Hz. Input PSD in V²/Hz or A²/Hz according to source |
 | `stb` | Insert zero-volt series source Vprobe and `.stb Vprobe DEC 20 1 1meg` | Directed double injection. Missing crossing leaves the corresponding margin empty |
 | `stb --periodic --period T` | Forced TR-BDF2 orbit. Full spectrum through 64 MNA unknowns, then eight leading roots with Arnoldi residuals. Dense fallback through 512 | Check Tian sideband-zero margins and closed-loop Floquet multipliers. Marginal or growing modes coupled to the grounded probe invalidate it |
+
+Use `zams stb --loops amp.sp --json` for automatic Tian probes. The search looks for cycles through E/G voltage controls, MOS gates (including OSDI M and N instances) and BJT bases at the operating point. Feedback controls at one node share a probe, including a MOS gate and the input of a voltage buffer. MOS gates linked through passive components, including capacitors, can share a probe even when their drains are separate. Capacitors between two driven outputs can provide Miller compensation, so the search excludes them when grouping inputs and retains them in the measured circuit. The probe splits a shared gate or the common feed to individual gate impedances, including parallel bypass capacitors. If a passive path still connects the feed to a gate around the probe, or the gate network has no common break, the group is reported under `not_analyzed`. Passive meshes alone yield no probes. Behavioral sources, current controls and passive feedback paths from drain to source or collector to emitter are reported as unsupported. Hidden device controls can still leave loops undiscovered. The frequency grid comes from CLI overrides, `.stb`, `.ac` or 1 Hz to 1 THz with 100 intervals per decade. Null margins indicate missing crossings. `--max-loops` defaults to 32. Skipped probes appear under `not_analyzed` and give exit 5.
+
+Each probe leaves companion loops closed. Individual margins cannot establish overall stability. For a manual comparison use `stb --tian --probe Vtest` with a zero-volt series source in either orientation and the same sweep. Both use (Y12 + Y21) / (Y11 + Y22).
 
 All `.meas ac` operations use continuous `vp()` and `ip()` in degrees, including `FIND`, extrema and `WHEN` or `TRIG`/`TARG` thresholds. Phase starts at the principal angle, follows shortest arcs and restarts after zero phasors. Keep adjacent phase changes below 180°.
 
@@ -141,3 +149,21 @@ Include transitions and long runs.
 ## EM and IR drop
 
 Use [`zams emir`](emir.md) for wire currents, pad drop and ground bounce. Add `--thermal-audit` for DC device power balance.
+
+## Noise ownership
+
+Use `zams noise amp.sp --group-by subckt --json -o all.csv` with a `.noise` sweep. Choose `instance` for the enclosing instance path (top-level devices keep their names), `subckt` for the original master or `(top)`, or `net` for the extracted resistor owner. Device noise stays in `(devices)` in net mode.
+
+The solver retains the original total. `residual_psd` gives the difference between that total and the sum of all groups. JSON `summary.groups` ranks up to 20 groups by trapezoidal integration over frequency. A single frequency uses its PSD directly. For multiple parameter points, `summary.groups` contains one entry per point in sweep order. Each entry has a zero-based `index` and its own ranked `groups` array. CSV stdout and the output file contain every frequency and group. Omit `--top-k` when grouping.
+
+The same grouping applies to forced single-tone HB white noise and autonomous shooting white phase noise. Shooting reports linear single-sideband PSD alongside the carrier and level in dBc/Hz. Grouping rejects flicker, forced shooting, two-tone HB and autonomous HB.
+
+## Diagnose an extracted limit
+
+Run `zams why pex path.sp --parasitics path.dspf --spec 'td < 50p' --top-nets 5 --json -o blame.json` with a deck that defines `.meas tran td`. Use a named AC measurement or a stability metric (`ugbw`, `pm`, `gm`) with the corresponding sweep. For `settling`, supply `--probe 'v(out)'` and optionally `--initial`, `--target`, `--bits` and `--start`. Defaults are 0 to 1 V, 8 bits and time zero. For `f_0`, use an oscillator startup transient and `--probe 'v(tank)'`, or select `--engine hb` with a frequency estimate.
+
+Each solve evaluates the entire metric. The schematic and full extraction cost two solves. A passing extraction ends there. Otherwise the screen uses RC magnitude including coupling, or an adjoint from the full solve for DC voltage and single-signal AC measurements. For a net with only capacitance, the RC screen estimates resistance from the median positive net resistance in the extraction. If all nets are capacitive, it ranks by capacitance. Repeat `--pair A,B` to keep differential nets together. Each selected net or pair costs two more solves. The final solve removes all selected nets together.
+
+- `loo` is the full metric minus the metric without that group. `aoi` is the metric with just that group minus the schematic metric. Their difference measures interaction. Opposite signs or a contribution near zero on only one side indicate masking.
+- `EXPLAINED` means the joint removal leaves at most 30% of the absolute shift. A larger residual gives `PARTIAL` and exit 5. Unresolved measurements and an indistinguishable shift give `INCONCLUSIVE` and exit 5.
+- The spec check is informational. Inspect `summary.schematic_fails` and the spec check separately. A successful diagnosis can describe a failed circuit.

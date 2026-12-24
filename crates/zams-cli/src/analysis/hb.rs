@@ -45,6 +45,7 @@ pub(super) const FLAGS: &[&str] = &[
     "--pnoise",
     "--flicker",
     "--top-k",
+    "--group-by",
     "--spectrum",
     "--report",
     "--frequency",
@@ -134,6 +135,7 @@ phases are cosine-referenced to source time zero, and THD is in percent.
                   --pac, an AC card can also supply the frequency grid.
   --pxf [HZ]      Unit-source gains from HZ + h*FUND to output HZ (Spectre hbxf).
   --pnoise [HZ]   Time-averaged single-sided output PSD (Spectre hbnoise).
+                  --group-by instance|subckt|net groups forced white PNoise.
                   --source NAME refers noise to a unit input at --sideband H (default 0).
                   --top-k K ranks device and input sideband pairs, with omitted PSD.
                   An unreferenced --sideband filters the ranking, including FFT bins
@@ -318,6 +320,9 @@ pub(super) fn run(
     table.stable_orbit = !auto;
     if !auto && (flags.contains_key("--fund-band") || flags.contains_key("--resonator")) {
         return Err("--fund-band and --resonator require autonomous HB".into());
+    }
+    if flags.contains_key("--group-by") && (auto || qp || mode != "--pnoise") {
+        return Err(crate::outcome::input("--group-by requires forced single-tone HB white PNoise; QP and autonomous HB unsupported"));
     }
     let output = super::raw_output(deck, flags)?;
     if output.is_some() && !(mode == "--spectrum" || (auto && mode == "--pnoise")) {

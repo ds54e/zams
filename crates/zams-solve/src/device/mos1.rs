@@ -219,6 +219,11 @@ impl Mos1 {
         }
     }
 
+    /// Signed distance to cutoff, including body effect and reverse operation.
+    pub(crate) fn overdrive(&self, x: &[f64]) -> f64 {
+        self.bias(&self.terminals.map(|n| crate::voltage(x, n))).u
+    }
+
     // Threshold and d(Vgs - Von)/dVbs in the active source orientation.
     fn threshold(&self, vbs: f64) -> (f64, f64) {
         if self.gamma == 0. {
@@ -866,7 +871,7 @@ impl DeviceEval for Mos1 {
         for (i, isat) in [0, 2].into_iter().zip(self.saturation_currents()) {
             let a = self.sign() * (old[3] - old[i]);
             let b = self.sign() * (new[3] - new[i]);
-            if isat > 0. && b > a {
+            if isat > 0. && b - a > 2. * vt {
                 let critical = super::junction_critical(isat, vt);
                 fraction = fraction.min((pnjlim(b, a, vt, critical) - a) / (b - a));
             }
@@ -949,6 +954,58 @@ impl Mos1 {
         }
     }
 
+    #[inline]
+    fn resist(&self, x: &[f64], b: Bias, channel: (f64, f64, f64)) -> ([f64; 4], [f64; 16]) {
+        let mut f = [0.; 4];
+        let mut jf = [0.; 16];
+        let sign = self.sign();
+        let Bias { d, s, body, u, .. } = b;
+        if u > 0. {
+            let (channel, gm, gds) = channel;
+            let gmb = gm * body;
+            f[d] = sign * channel;
+            f[s] = -f[d];
+            for (j, df) in [(d, gds), (1, gm), (s, -(gds + gm + gmb)), (3, gmb)] {
+                jf[4 * d + j] = df;
+                jf[4 * s + j] = -df;
+            }
+        }
+
+        // Junctions stay on their physical terminals even in inverse mode.
+        let vt = K_OVER_Q * self.kelvin();
+        // The entire stamp is multiplied below. GMIN is a single shunt per junction.
+        let gmin = self.gmin / self.multiplier;
+        for (i, isat) in [0, 2].into_iter().zip(self.saturation_currents()) {
+            let v = sign * (x[3] - x[i]);
+            let (current, conductance) = if v <= -3. * vt {
+                (-isat, 0.)
+            } else if v == 0. && isat > 0. {
+                // A source tied to its bulk has exp(0) = 1 exactly.
+                (isat * v, isat / vt)
+            } else {
+                let (_, current, g) = diode_tangent(v, isat, vt);
+                (current, g)
+            };
+            f[i] -= sign * (current + gmin * v);
+            pair(&mut jf, i, 3, conductance + gmin);
+        }
+        f[3] = -(f[0] + f[2]);
+        (f, jf)
+    }
+
+    #[inline]
+    pub(crate) fn resist_only(&self, x: &[f64; 4]) -> ([f64; 4], [f64; 16]) {
+        debug_assert!(!self.has_nonlinear_charge());
+        let bias = self.bias(x);
+        let (mut f, mut jf) = self.resist(x, bias, self.channel(bias.u, bias.vds));
+        if self.multiplier != 1. {
+            for v in f.iter_mut().chain(&mut jf) {
+                *v *= self.multiplier;
+            }
+        }
+        (f, jf)
+    }
+
     fn stamp_bias(
         &self,
         x: &[f64],
@@ -967,17 +1024,9 @@ impl Mos1 {
             body,
             u,
         } = b;
-        if u > 0. {
-            let (channel, gm, gds) = channel;
-            let gmb = gm * body;
-            out.f[d] = sign * channel;
-            out.f[s] = -out.f[d];
-            for (j, df) in [(d, gds), (1, gm), (s, -(gds + gm + gmb)), (3, gmb)] {
-                out.jf[4 * d + j] = df;
-                out.jf[4 * s + j] = -df;
-            }
-        }
-
+        let (f, jf) = self.resist(x, b, channel);
+        out.f.copy_from_slice(&f);
+        out.jf.copy_from_slice(&jf);
         if self.cox != 0. {
             if tran || self.ac_charge_integrable() {
                 self.gate_charge(x, (d, s), von, body, out);
@@ -998,25 +1047,12 @@ impl Mos1 {
             pair(&mut out.jq, 1, i, cap);
         }
 
-        // Junctions stay on their physical terminals even in inverse mode.
-        let vt = K_OVER_Q * self.kelvin();
-        // The entire stamp is multiplied below. GMIN is a single shunt per junction.
-        let gmin = self.gmin / self.multiplier;
-        for (i, isat) in [0, 2].into_iter().zip(self.saturation_currents()) {
+        for i in [0, 2] {
             let v = sign * (x[3] - x[i]);
-            let (current, conductance) = if v <= -3. * vt {
-                (-isat, 0.)
-            } else {
-                let (_, current, g) = diode_tangent(v, isat, vt);
-                (current, g)
-            };
-            out.f[i] -= sign * (current + gmin * v);
-            pair(&mut out.jf, i, 3, conductance + gmin);
             let (q, cap) = depletion(v, self.cj, self.mj, self.pb, 0.5);
             out.q[i] -= sign * q;
             pair(&mut out.jq, i, 3, cap);
         }
-        out.f[3] = -(out.f[0] + out.f[2]);
         out.q[3] = -(out.q[0] + out.q[1] + out.q[2]);
         out.scale(self.multiplier);
         // Invalid operations may choose different NaN signs and payloads

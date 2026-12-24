@@ -177,7 +177,7 @@ pub struct DevicePoint {
     pub headroom: f64,
 }
 
-fn stamp(dev: &dyn DeviceEval, x: &[f64]) -> LocalStamp {
+pub(super) fn stamp(dev: &dyn DeviceEval, x: &[f64]) -> LocalStamp {
     let mut out = LocalStamp::default();
     evaluate(
         dev,

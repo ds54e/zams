@@ -5005,3 +5005,33 @@ fn spectre_ac_vector_expressions_use_the_same_grid_as_literals() {
     };
     assert_eq!(ac("base + 1, 2 * base"), ac("1001 2k"));
 }
+
+#[test]
+fn spectre_s4a_power_and_comparison_precedence() {
+    let deck = "simulator lang=spectre
+parameters a=2**3**2 b=-2**2 c=(2==1<1)
+drive (out 0) vsource dc=a+b*10+c
+op1 dc";
+    let args = ["--probe", "v(out)"];
+    let reference = success(run("dc", &deck.replace("a+b*10+c", "552"), &args));
+    assert_eq!(success(run("dc", deck, &args)), reference);
+    let spaced = deck.replace("**", " ** ").replace("==", " == ");
+    assert_eq!(success(run("dc", &spaced, &args)), reference);
+    // A source with AC fields takes the CLI's direct SPICE lowering path.
+    let direct = deck.replace("a+b*10+c", "2**3**2+10*(-2**2)+(2==1<1) mag=1");
+    assert_eq!(success(run("dc", &direct, &args)), reference);
+}
+
+#[test]
+fn spectre_s4b_phase_alone_does_not_drive_ac() {
+    let deck = "simulator lang=spectre
+drive (out 0) vsource dc=0 phase=90
+reference (isolated 0) vsource dc=0 mag=1
+sweep1 ac freq=1k";
+    let args = ["--probe", "v(out)"];
+    let zero = deck.replace(" phase=90", "");
+    assert_eq!(
+        success(run("ac", deck, &args)),
+        success(run("ac", &zero, &args))
+    );
+}

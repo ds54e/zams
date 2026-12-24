@@ -37,6 +37,12 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
     }
     let flicker = noise::flicker(&deck, flags, "pnoise", false)?;
     let mut table = crate::analysis::Table::for_flags(flags)?;
+    let grouping = flags.get("--group-by");
+    if grouping.is_some() && flicker {
+        return Err(crate::outcome::input(
+            "--group-by unsupported for flicker phase noise",
+        ));
+    }
     if flicker {
         let (orbit, _) = options.shoot(&deck)?;
         table.phase_spectrum(orbit.period.recip(), &offsets, |df| {
@@ -48,10 +54,56 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
     let (orbit, probe) = options.shoot_circuit(&deck, circuit.clone())?;
     let diffusion = orbit.phase_diffusion()?;
     let variance = diffusion.c * orbit.period;
-    let (ranked, coverage, others) = rank(k, variance, || {
-        let mut models = noise::load(&deck, &mut circuit, typed)?;
-        contributions(&circuit, &orbit, probe, &mut models)
-    })?;
+    let (ranked, coverage, others) = rank(
+        if grouping.is_some() { usize::MAX } else { k },
+        variance,
+        || {
+            let mut models = noise::load(&deck, &mut circuit, typed)?;
+            contributions(&circuit, &orbit, probe, &mut models)
+        },
+    )?;
+    if let Some(mode) = grouping {
+        let mut grouped = crate::analysis::groups::Spectrum::default();
+        for offset in offsets {
+            let level = diffusion.l_dbc_per_hz(offset)?;
+            let total = 10f64.powf(level / 10.);
+            if !total.is_finite() {
+                return Err(crate::outcome::input(
+                    "grouped phase noise requires positive offsets",
+                ));
+            }
+            let db = if table.json && !level.is_finite() {
+                "null".into()
+            } else {
+                format!("{level:.15e}")
+            };
+            grouped.add(
+                offset,
+                format!(
+                    "{offset:.15e},{db},{:.15e},{:.15e},{:.15e},{total}",
+                    diffusion.f0_hz,
+                    diffusion.c,
+                    variance.sqrt()
+                ),
+                total,
+                ranked.iter().map(|(name, v)| {
+                    (
+                        crate::analysis::groups::key(&deck, mode, name),
+                        if variance == 0. {
+                            0.
+                        } else {
+                            v / variance * total
+                        },
+                    )
+                }),
+            );
+        }
+        grouped.write(
+            &mut table,
+            "offset_hz,l_dbc_per_hz,f0_hz,diffusion_s,sigma_dT_s,output_psd",
+        )?;
+        return table.write(out);
+    }
     table.columns("offset_hz,l_dbc_per_hz,f0_hz,diffusion_s,sigma_dT_s,rank,device,period_variance_s2,coverage,others_variance_s2"
         .split(',').map(String::from))?;
     for offset in offsets {

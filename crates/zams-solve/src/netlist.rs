@@ -2010,6 +2010,7 @@ pub struct StbSweep {
 }
 #[derive(Clone, Debug, Default)]
 pub struct SpiceDeck {
+    pub instance_cells: BTreeMap<String, String>,
     /// Select before building a circuit. Source phasors and analysis cards
     /// alone do not identify the solve that will use it.
     pub series_branch_mode: crate::SeriesBranchMode,
@@ -2598,6 +2599,16 @@ impl SpiceDeck {
             keep
         });
         deck
+    }
+
+    /// Rewire a terminal on a flattened copy for a virtual loop probe.
+    pub fn split_loop_pin(&mut self, index: usize, pin: usize, port: &str) -> Result<String> {
+        let node = self
+            .elements_mut()
+            .get_mut(index)
+            .and_then(|device| device.nodes.get_mut(pin))
+            .ok_or_else(|| error("invalid loop pin"))?;
+        Ok(std::mem::replace(node, port.into()))
     }
 
     fn elements_mut(&mut self) -> &mut [SpiceElement] {

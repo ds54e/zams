@@ -1,0 +1,881 @@
+//! Electrical rule checks over elaborated devices and accepted transient steps.
+use crate::{
+    deck,
+    inventory::{self, Part},
+    outcome::{self, Check, Exit, Located},
+    Result,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    path::Path,
+};
+use zams_solve::{voltage, Circuit, DenseStep, MosType, SourceLine};
+
+const RULES: [&str; 8] = [
+    "floating_gate",
+    "level_shifter",
+    "bulk_diode",
+    "dyn_highz",
+    "dyn_dcpath",
+    "dyn_floatdcpath",
+    "dyn_nodecap",
+    "slew",
+];
+const GATE: usize = 0;
+const LEVEL: usize = 1;
+const BULK: usize = 2;
+const HIGHZ: usize = 3;
+const PATH: usize = 4;
+const FLOAT_PATH: usize = 5;
+const CAP: usize = 6;
+const SLEW: usize = 7;
+struct Limits {
+    g: f64,
+    i: f64,
+    t: f64,
+    cap: [f64; 2],
+    slew: [f64; 2],
+    vdd: f64,
+    node: Option<String>,
+}
+struct Report {
+    rules: BTreeMap<usize, Check>,
+    hits: BTreeMap<(usize, String), Check>,
+}
+impl Report {
+    fn unknown(&mut self, rule: usize, why: &str) {
+        if let Some(check) = self.rules.get_mut(&rule) {
+            check.exit = check.exit.merge(Exit::Inconclusive);
+            if check.reason.is_none() {
+                check.reason = Some(why.into());
+            }
+        }
+    }
+    fn missing(&mut self, rule: usize, p: &Part, quantity: &str) {
+        if !self.rules.contains_key(&rule) {
+            return;
+        }
+        let message = format!("{} lacks {quantity} for {}", p.name, RULES[rule]);
+        if self.rules[&rule].reason.is_none() {
+            outcome::report().diagnostic_at(
+                RULES[rule],
+                "warning",
+                Located::new(p.loc, p.name, None),
+                &message,
+            );
+        }
+        self.unknown(rule, &message);
+    }
+    fn fail(
+        &mut self,
+        rule: usize,
+        object: &str,
+        loc: Option<&SourceLine>,
+        time: f64,
+        measure: (f64, [f64; 2], &'static str),
+    ) {
+        let Some(check) = self.rules.get_mut(&rule) else {
+            return;
+        };
+        check.exit = Exit::Fail;
+        let (value, [min, max], unit) = measure;
+        let key = (rule, object.to_owned());
+        if self.hits.contains_key(&key) {
+            return;
+        }
+        let mut hit = Check::new(
+            format!("{}({object})", RULES[rule]),
+            RULES[rule],
+            Exit::Fail,
+        );
+        hit.t_s = Some(time);
+        hit.object = Some(object.into());
+        hit.value = Some(value);
+        hit.min = min.is_finite().then_some(min);
+        hit.max = max.is_finite().then_some(max);
+        hit.margin = Some((value - min).min(max - value));
+        hit.unit = Some(unit);
+        let msg = format!(
+            "{} on {object} at {time:e} s ({value:e} {unit})",
+            RULES[rule]
+        );
+        outcome::report().diagnostic_at(
+            RULES[rule],
+            "error",
+            Located::new(loc, object, Some(time)),
+            &msg,
+        );
+        hit.reason = Some(msg);
+        self.hits.insert(key, hit);
+    }
+    fn slew_interval(
+        &mut self,
+        parts: &[Part],
+        name: &str,
+        start: f64,
+        end: f64,
+        bounds: [f64; 2],
+        complete: bool,
+    ) {
+        let duration = end - start;
+        if duration > bounds[1] || complete && duration < bounds[0] {
+            self.fail(
+                SLEW,
+                name,
+                origin(parts, name),
+                start,
+                (duration, bounds, "s"),
+            );
+        } else if !complete {
+            self.unknown(
+                SLEW,
+                &format!("Incomplete transition on {name} during .tran"),
+            );
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        outcome::field("violations", self.hits.len().to_string());
+        for c in self.rules.into_values().chain(self.hits.into_values()) {
+            if !outcome::json() {
+                writeln!(
+                    outcome::stdout(),
+                    "{} {} {}",
+                    c.exit.status(true),
+                    c.name,
+                    c.reason.as_deref().unwrap_or("")
+                )?;
+            }
+            outcome::check(c);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn run(args: Vec<String>) -> Result<()> {
+    let Some(f) = crate::parse_flags_with_inputs(
+        args,
+        &[
+            "--erc",
+            "--netlist",
+            "--rules",
+            "--rule",
+            "--threads",
+            "--osdi",
+            "--json",
+            "--parasitics",
+            "--g-min",
+            "--i-min",
+            "--t-min",
+            "--cap-min",
+            "--cap-max",
+            "--slew-min",
+            "--slew-max",
+            "--node",
+            "--vdd",
+        ],
+        |_, _| false,
+        |arg| {
+            crate::DECK_GRAMMAR
+                .positional("check --erc", arg)
+                .ok_or_else(|| "missing deck".into())
+        },
+    )?
+    else {
+        writeln!(outcome::stdout(), "{}", super::HELP)?;
+        return Ok(());
+    };
+    if f.contains_key("--rules") && f.contains_key("--rule") {
+        return Err("use --rules once".into());
+    }
+    let mut report = Report {
+        rules: BTreeMap::new(),
+        hits: BTreeMap::new(),
+    };
+    let list = f
+        .get("--rules")
+        .or_else(|| f.get("--rule"))
+        .cloned()
+        .unwrap_or_else(|| RULES.join(","));
+    for name in list.split(',') {
+        let i = RULES
+            .iter()
+            .position(|v| *v == name)
+            .ok_or_else(|| format!("unknown ERC rule {name}"))?;
+        report.rules.insert(i, Check::new(name, "erc", Exit::Ok));
+    }
+    let number = |key: &str, default: f64| -> Result<f64> {
+        let v = f.get(key).map_or(Ok(default), |v| crate::number(key, v))?;
+        if !v.is_finite() || v < 0. {
+            return Err(format!("{key} requires a finite nonnegative value").into());
+        }
+        Ok(v)
+    };
+    let mut l = Limits {
+        g: number("--g-min", 1e-9)?,
+        i: number("--i-min", 1e-3)?,
+        t: number("--t-min", 1e-9)?,
+        cap: [number("--cap-min", 0.)?, number("--cap-max", 1e-9)?],
+        slew: [number("--slew-min", 0.)?, number("--slew-max", 1e-8)?],
+        vdd: number("--vdd", 0.)?,
+        node: f.get("--node").map(|v| v.to_ascii_lowercase()),
+    };
+    if l.t * 0.5 == 0.
+        || l.cap[1] < l.cap[0]
+        || l.slew[1] < l.slew[0]
+        || f.contains_key("--vdd") && l.vdd == 0.
+    {
+        return Err("invalid ERC duration, limits or supply".into());
+    }
+    let workers = if f.contains_key("--threads") {
+        crate::analysis::threads(&f)?
+    } else {
+        1
+    };
+    let path = Path::new(f.get("--netlist").ok_or("missing --netlist")?);
+    outcome::phase(Exit::Input);
+    let deck = if report.rules.keys().any(|&i| i >= BULK) {
+        deck::load_transient_deck(path, &f)?
+    } else {
+        deck::load_deck(path, &f)?
+    };
+    let c = deck.circuit()?;
+    if c.initial().is_empty() {
+        return Err("ERC requires circuit elements".into());
+    }
+    if l.node.as_ref().is_some_and(|s| c.node(s).is_none()) {
+        return Err("unknown ERC node".into());
+    }
+    c.set_osdi_workers(workers);
+    let parts = inventory::parts(&deck, Some(&c));
+    let mut rails = BTreeMap::from([("0", 0.)]);
+    let mut domains = rails.clone();
+    for p in &parts {
+        if p.kind == 'v' && p.pins.len() >= 2 && p.pins[1] == "0" {
+            if let Some(v) = c.source_bias(p.name, 0., false) {
+                rails.insert(p.pins[0], v);
+                domains.insert(p.pins[0], c.source_high(p.name).unwrap_or(v));
+            }
+        }
+    }
+    if l.vdd == 0. {
+        l.vdd = domains.values().copied().fold(0., f64::max);
+    }
+    for (k, v) in [
+        ("t_min", l.t),
+        ("i_min", l.i),
+        ("g_min", l.g),
+        ("cap_min", l.cap[0]),
+        ("cap_max", l.cap[1]),
+        ("slew_min", l.slew[0]),
+        ("slew_max", l.slew[1]),
+        ("vdd", l.vdd),
+        ("bulk_limit", 0.3),
+    ] {
+        outcome::field(k, crate::json_number(Some(v)));
+    }
+    static_checks(&parts, &c, &rails, domains, &mut report);
+    let dynamic = report.rules.keys().any(|&i| i >= HIGHZ);
+    let need_bias = parts.iter().any(|p| {
+        p.kind == 'm'
+            && p.pins
+                .iter()
+                .enumerate()
+                .any(|(i, n)| i != 1 && !rails.contains_key(n))
+    });
+    if need_bias && report.rules.contains_key(&BULK) {
+        let solved = c
+            .worker_clone()
+            .map_err(crate::outcome::execution)
+            .and_then(|mut worker| {
+                deck.resistances(&worker)?
+                    .operating_point(&mut worker, 0., None, None)
+            });
+        match solved {
+            Ok(x) => bulk_checks(
+                &parts,
+                &c,
+                0.,
+                |s| c.node(s).map(|id| voltage(&x, id)),
+                &mut report,
+            ),
+            Err(e) => report.unknown(BULK, &format!("No operating point: {e}")),
+        }
+    }
+    let transient_bulk = deck.tran.is_some()
+        && report.rules.contains_key(&BULK)
+        && parts.iter().any(|p| p.kind == 'm');
+    if dynamic || transient_bulk {
+        let run = || -> Result<()> {
+            let (_, stop) = deck.tran.ok_or("dynamic ERC requires a .tran trajectory")?;
+            let mut config = deck.transient_config()?;
+            config.osdi_workers = workers;
+            if stop < l.t {
+                for i in HIGHZ..=FLOAT_PATH {
+                    report.unknown(i, "The .tran interval is shorter than --t-min");
+                }
+            }
+            config.max_step = config.max_step.min(l.t / 2.);
+            config.initial_step = config.initial_step.min(config.max_step);
+            outcome::field("max_step", crate::json_number(Some(config.max_step)));
+            let resistance = deck.resistances(&c)?;
+            let mut sim = crate::sim::start_transient(&deck, c, config, &resistance)?;
+            let mut monitor = Monitor::default();
+            monitor.observe(&parts, &sim, None, &l, &mut report)?;
+            while sim.time < stop {
+                let (step, _) = sim.step(stop)?;
+                resistance.check_endpoint(&sim, &step)?;
+                monitor.slew(&step, &parts, &sim.circuit, &l, &mut report);
+                monitor.observe(&parts, &sim, Some(&step), &l, &mut report)?;
+            }
+            monitor.finish_slew(&sim, &parts, &l, &mut report);
+            Ok(())
+        };
+        if let Err(e) = run() {
+            let first = if transient_bulk { BULK } else { HIGHZ };
+            for i in first..RULES.len() {
+                report.unknown(i, &format!("No complete trajectory: {e}"));
+            }
+        }
+    }
+    report.finish()
+}
+
+type Graph<'a> = BTreeMap<&'a str, Vec<&'a str>>;
+fn reach<'a>(graph: &Graph<'a>, start: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str> {
+    let mut todo: Vec<_> = start.into_iter().collect();
+    let mut visited = BTreeSet::new();
+    while let Some(node) = todo.pop() {
+        if visited.insert(node) {
+            if let Some(next) = graph.get(node) {
+                todo.extend(next);
+            }
+        }
+    }
+    visited
+}
+fn link<'a>(edges: &mut Graph<'a>, a: &'a str, b: &'a str) {
+    edges.entry(a).or_default().push(b);
+    edges.entry(b).or_default().push(a);
+}
+fn bulk_checks(
+    parts: &[Part],
+    c: &Circuit,
+    t: f64,
+    read: impl Fn(&str) -> Option<f64>,
+    out: &mut Report,
+) {
+    let models: Vec<_> = c.mos_models().collect();
+    for p in parts.iter().filter(|p| p.kind == 'm' && p.pins.len() >= 4) {
+        if p.native.is_some() {
+            out.missing(BULK, p, "junction polarity");
+            continue;
+        }
+        let sign = if models[p.index].kind == MosType::Pmos {
+            -1.
+        } else {
+            1.
+        };
+        for pin in [0, 2] {
+            if let (Some(b), Some(d)) = (read(p.pins[3]), read(p.pins[pin])) {
+                let bias = sign * (b - d);
+                if bias > 0.3 {
+                    out.fail(
+                        BULK,
+                        p.name,
+                        p.loc,
+                        t,
+                        (bias, [f64::NEG_INFINITY, 0.3], "V"),
+                    );
+                }
+            }
+        }
+    }
+}
+fn static_checks<'a>(
+    parts: &[Part<'a>],
+    c: &Circuit,
+    rails: &BTreeMap<&str, f64>,
+    mut domains: BTreeMap<&'a str, f64>,
+    out: &mut Report,
+) {
+    let mut graph = Graph::new();
+    let models: Vec<_> = c.mos_models().collect();
+    let mut drivers = vec![];
+    for p in parts {
+        if p.native.is_some() {
+            out.missing(LEVEL, p, "PMOS threshold");
+            if p.kind != 'm' {
+                out.missing(GATE, p, "gate identity");
+                out.missing(BULK, p, "junction polarity");
+            }
+        }
+        if p.pins.len() < 2 {
+            continue;
+        }
+        match p.kind {
+            'v' | 'r' | 'l' | 'd' | 's' | 'w' | 'e' | 'h' => link(&mut graph, p.pins[0], p.pins[1]),
+            'm' if p.pins.len() >= 4 => {
+                link(&mut graph, p.pins[0], p.pins[2]);
+                if p.native.is_none() && models[p.index].kind == MosType::Pmos {
+                    drivers.push((p.pins[2], p.pins[0]));
+                }
+            }
+            'q' => {
+                for &pin in &p.pins[1..] {
+                    link(&mut graph, p.pins[0], pin);
+                }
+            }
+            _ => (),
+        }
+        if matches!(p.kind, 'r' | 'l' | 's' | 'w') {
+            drivers.extend([(p.pins[0], p.pins[1]), (p.pins[1], p.pins[0])]);
+        }
+    }
+    let grounded = reach(&graph, ["0"]);
+    // A current law sensing its own output can act as a conductance.
+    // The static topology cannot certify its incremental slope.
+    let uncertain = reach(
+        &graph,
+        parts
+            .iter()
+            .filter(|p| p.kind == 'b' && p.law.as_ref().is_some_and(|e| !e.independent(true)))
+            .flat_map(|p| p.pins.iter().copied())
+            .filter(|n| !grounded.contains(n)),
+    );
+    let floating = c.unreferenced_nodes();
+    // Propagate high levels from supply pins through pull-ups and passive nets.
+    loop {
+        let mut changed = false;
+        for &(a, b) in &drivers {
+            if let Some(&v) = domains.get(a) {
+                if !rails.contains_key(b) && v > domains.get(b).copied().unwrap_or(0.) {
+                    domains.insert(b, v);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for p in parts.iter().filter(|p| p.kind == 'm' && p.pins.len() >= 4) {
+        let gate = p.pins[1];
+        if !grounded.contains(gate) || floating.contains(&gate) {
+            if uncertain.contains(gate) {
+                out.missing(GATE, p, "a known DC path through a behavioral law");
+            } else {
+                out.fail(GATE, p.name, p.loc, 0., (0., [1., f64::INFINITY], "path"));
+            }
+        }
+        if p.native.is_some() || gate == "0" {
+            continue;
+        }
+        let model = models[p.index];
+        if model.kind != MosType::Pmos {
+            continue;
+        }
+        match (domains.get(gate), domains.get(p.pins[2])) {
+            (Some(&driver), Some(&receiver)) => {
+                let drop = receiver - driver;
+                if driver > 0. && drop > model.vth.abs() {
+                    out.fail(
+                        LEVEL,
+                        p.name,
+                        p.loc,
+                        0.,
+                        (drop, [f64::NEG_INFINITY, model.vth.abs()], "V"),
+                    );
+                }
+            }
+            _ => out.missing(LEVEL, p, "resolved supply domain"),
+        }
+    }
+    bulk_checks(parts, c, 0., |s| rails.get(s).copied(), out);
+}
+
+struct Transition {
+    rising: bool,
+    start: f64,
+    inferred_from: Option<(zams_solve::Node, f64)>,
+}
+
+#[derive(Default)]
+struct Monitor {
+    since: BTreeMap<(usize, String), f64>,
+    transitions: BTreeMap<String, Transition>,
+}
+// Use the same terminal reductions as info captab, so a private drain or
+// Meyer rate row contributes to the public pin. For charge laws outside
+// captab, use the complete transient Jacobian instead.
+fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>> {
+    if parts
+        .iter()
+        .any(|p| p.kind == 'd' || p.kind == 'c' && p.law.is_some())
+    {
+        return Ok(c.node_capacitances(t, x)?);
+    }
+    let mut values = vec![0.; x.len()];
+    for &(p, n, cap) in c.fixed_capacitors() {
+        if p != n {
+            for pin in [p, n] {
+                if pin != zams_solve::GROUND {
+                    values[pin.0] += cap;
+                }
+            }
+        }
+    }
+    let mut mos = c.mos1_points(x);
+    for p in parts {
+        let caps = if let Some(i) = p.native {
+            if t > 0. && c.osdi_model_info(i).is_some_and(|info| info.uses_abstime) {
+                return Err(
+                    format!("{} lacks time-dependent terminal capacitances", p.name).into(),
+                );
+            }
+            c.osdi_caps(i, x)
+        } else if p.kind == 'm' {
+            mos.next().ok_or("missing MOS1 stamp")?.map(|p| p.caps)
+        } else if p.kind == 'q' {
+            c.bjt_point(p.index, x).map(|p| p.caps)
+        } else {
+            continue;
+        };
+        let caps = caps.map_err(|e| format!("{}: {e}", p.name))?;
+        for (i, &pin) in caps.nodes.iter().enumerate() {
+            if pin == zams_solve::GROUND {
+                continue;
+            }
+            for (j, &other) in caps.nodes.iter().enumerate() {
+                if pin == other {
+                    values[pin.0] += caps.c[i * caps.nodes.len() + j];
+                }
+            }
+        }
+    }
+    Ok(values)
+}
+
+fn origin<'a>(parts: &[Part<'a>], node: &str) -> Option<&'a SourceLine> {
+    parts
+        .iter()
+        .find(|p| p.pins.contains(&node))
+        .and_then(|p| p.loc)
+}
+impl Limits {
+    fn selected(&self, node: &str) -> bool {
+        self.node.as_ref().is_none_or(|n| n == node)
+    }
+}
+
+impl Monitor {
+    fn observe(
+        &mut self,
+        parts: &[Part],
+        sim: &zams_solve::Simulator,
+        step: Option<&DenseStep>,
+        l: &Limits,
+        out: &mut Report,
+    ) -> Result<()> {
+        let (c, x, t) = (&sim.circuit, sim.x.as_ref(), sim.time);
+        if out.rules.contains_key(&BULK) {
+            bulk_checks(parts, c, t, |s| c.node(s).map(|id| voltage(x, id)), out);
+        }
+        if out.rules.contains_key(&CAP) {
+            match node_caps(parts, c, x, t) {
+                Ok(caps) => {
+                    for (name, node) in c.named_nodes().filter(|(s, _)| l.selected(s)) {
+                        let value = caps[node.0];
+                        if !value.is_finite() {
+                            out.unknown(CAP, &format!("No finite capacitance on {name}"))
+                        } else if value < l.cap[0] || value > l.cap[1] {
+                            out.fail(CAP, name, origin(parts, name), t, (value, l.cap, "F"));
+                        }
+                    }
+                }
+                Err(e) => out.unknown(CAP, &e.to_string()),
+            }
+        }
+        if !out.rules.keys().any(|i| (HIGHZ..=FLOAT_PATH).contains(i)) {
+            return Ok(());
+        }
+        let active = Self::active(parts, c, x, t, l, out);
+        // A hit can start or end between accepted samples. Bracket changes on
+        // the dense step instead of rounding the duration to two mesh points.
+        let crossing = |key: &(usize, String), entering: bool, out: &mut Report| {
+            let Some(step) = step else { return t };
+            let mut bias = vec![0.; x.len()];
+            let mut lo = 0.;
+            let mut hi = 1.;
+            for _ in 0..44 {
+                let mid = 0.5 * (lo + hi);
+                for (i, v) in bias.iter_mut().enumerate() {
+                    *v = step.node_at(zams_solve::Node(i), mid);
+                }
+                let state = Self::active(parts, c, &bias, step.time_at(mid), l, out);
+                if state.contains(key) == entering {
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+            }
+            step.time_at(hi)
+        };
+        let duration = |key: &(usize, String), start: f64, end: f64, out: &mut Report| {
+            if end - start >= l.t {
+                let loc = if key.0 == HIGHZ {
+                    origin(parts, &key.1)
+                } else {
+                    parts.iter().find(|p| p.name == key.1).and_then(|p| p.loc)
+                };
+                out.fail(key.0, &key.1, loc, start, (end - start, [0., l.t], "s"));
+            }
+        };
+        self.since.retain(|key, start| {
+            if active.contains(key) {
+                return true;
+            }
+            duration(key, *start, crossing(key, false, out), out);
+            false
+        });
+        for key in active {
+            let start = *self
+                .since
+                .entry(key.clone())
+                .or_insert_with(|| crossing(&key, true, out));
+            duration(&key, start, t, out);
+        }
+        Ok(())
+    }
+
+    fn active(
+        parts: &[Part],
+        c: &Circuit,
+        x: &[f64],
+        t: f64,
+        l: &Limits,
+        out: &mut Report,
+    ) -> BTreeSet<(usize, String)> {
+        let mut uncertain = vec![];
+        let mut rails = BTreeSet::from(["0"]);
+        let mut conducting = Graph::new();
+        let mut forward = Graph::new();
+        let mut reverse = Graph::new();
+        let mut paths = vec![];
+        for (p, s) in parts.iter().zip(inventory::sample(parts, c, x, t, true)) {
+            if p.pins.len() < 2 {
+                continue;
+            }
+            let a = p.pins[0];
+            let b = if matches!(p.kind, 'm' | 'q') && p.pins.len() > 2 {
+                p.pins[2]
+            } else {
+                p.pins[1]
+            };
+            if p.kind == 'c' {
+                // Displacement current cannot establish a DC path.
+                continue;
+            }
+            if matches!(p.kind, 'v' | 'e' | 'h') {
+                link(&mut conducting, a, b);
+                if a == "0" || b == "0" {
+                    // Ground-referenced drives are path endpoints. A series
+                    // source, including a zero-volt sensor, is a path edge.
+                    rails.extend([a, b]);
+                    continue;
+                }
+            } else if p.native.is_some() && s.conductance.is_none_or(|g| !g.is_finite()) {
+                uncertain.extend(p.pins.iter().copied());
+                for i in HIGHZ..=FLOAT_PATH {
+                    out.missing(i, p, "terminal conductance");
+                }
+                continue;
+            } else if s.conductance.is_some_and(|g| g > l.g) {
+                link(&mut conducting, a, b);
+            }
+
+            // Positive terminal currents enter the element. Match each to
+            // outgoing terminals, including base and body paths. Control
+            // pins on a two-terminal source carry no output current.
+            let count = if matches!(p.kind, 'm' | 'q') {
+                p.pins.len()
+            } else {
+                2
+            };
+            let Some(currents) = s
+                .currents
+                .get(..count)
+                .filter(|v| v.iter().all(|i| i.is_finite()))
+            else {
+                out.missing(PATH, p, "terminal current");
+                out.missing(FLOAT_PATH, p, "terminal current");
+                continue;
+            };
+            for (&from, &input) in p.pins.iter().zip(currents) {
+                if input <= l.i {
+                    continue;
+                }
+                for (&to, &output) in p.pins.iter().zip(currents) {
+                    if output < -l.i && from != to {
+                        forward.entry(from).or_default().push(to);
+                        reverse.entry(to).or_default().push(from);
+                        paths.push((from, to, p));
+                    }
+                }
+            }
+        }
+        let driven_nodes = reach(&conducting, ["0"]);
+        let uncertain = reach(&conducting, uncertain);
+        let mut active = BTreeSet::new();
+        for (name, _) in c.named_nodes() {
+            if l.selected(name) && !uncertain.contains(name) && !driven_nodes.contains(name) {
+                active.insert((HIGHZ, name.to_owned()));
+            }
+        }
+        // Require both a supplying and a sinking rail. A charging load alone
+        // does not form a static path between two supplies.
+        let volts = |s: &str| c.node(s).map_or(0., |n| voltage(x, n));
+        // A series supply delivering power can also feed a local load
+        // returning to its lower terminal. Its own current runs uphill, so
+        // a separate path back is still required. A meter adds no rails.
+        for &(from, to, p) in &paths {
+            if matches!(p.kind, 'v' | 'e' | 'h') && volts(from) < volts(to) {
+                rails.extend([from, to]);
+            }
+        }
+        for &source in &rails {
+            let downstream = reach(&forward, [source]);
+            let upstream = reach(
+                &reverse,
+                rails.iter().copied().filter(|s| volts(s) < volts(source)),
+            );
+            for &(a, b, p) in &paths {
+                if downstream.contains(a) && upstream.contains(b) {
+                    active.insert((PATH, p.name.to_owned()));
+                    if p.kind == 'm'
+                        && !uncertain.contains(p.pins[1])
+                        && !driven_nodes.contains(p.pins[1])
+                    {
+                        active.insert((FLOAT_PATH, p.name.to_owned()));
+                    }
+                }
+            }
+        }
+        active
+    }
+
+    fn finish_slew(
+        &self,
+        sim: &zams_solve::Simulator,
+        parts: &[Part],
+        l: &Limits,
+        out: &mut Report,
+    ) {
+        for (name, edge) in &self.transitions {
+            if let Some((node, initial)) = edge.inferred_from {
+                // Neither threshold was observed. Do not turn small bias
+                // fluctuations into a digital edge solely because time passed.
+                if (voltage(&sim.x, node) - initial).abs() < 0.01 * l.vdd {
+                    continue;
+                }
+            }
+            out.slew_interval(parts, name, edge.start, sim.time, l.slew, false);
+        }
+    }
+
+    fn slew(
+        &mut self,
+        step: &DenseStep,
+        parts: &[Part],
+        c: &Circuit,
+        l: &Limits,
+        out: &mut Report,
+    ) {
+        if !out.rules.contains_key(&SLEW) {
+            return;
+        }
+        if l.vdd <= 0. {
+            out.unknown(SLEW, "No positive swing reference. Supply --vdd.");
+            return;
+        }
+        for (name, node) in c.named_nodes().filter(|(n, _)| l.selected(n)) {
+            // Split the dense quadratic at its vertex so each bracket is monotone.
+            let at = |u| step.node_at(node, u);
+            let (y0, ym, y1) = (at(0.), at(0.5), at(1.));
+            let (low, high) = (0.1 * l.vdd, 0.9 * l.vdd);
+            let a = 2. * (y1 + y0 - 2. * ym);
+            let vertex = (a + y0 - y1) / (2. * a);
+            let mut cuts = vec![0.];
+            if vertex > 0. && vertex < 1. {
+                cuts.push(vertex);
+            }
+            cuts.push(1.);
+            for w in cuts.windows(2) {
+                let (u, v) = (w[0], w[1]);
+                let (left, right) = (at(u), at(v));
+                let rising = right > left;
+                let (entry, exit) = if rising { (low, high) } else { (high, low) };
+                // A node initially inside the band can be held before it
+                // moves. Infer only monotone excursions. Keep an observed
+                // entry through reversals until the signal leaves the band.
+                if (right - left).abs() > c.newton_tolerances()[2]
+                    && (left == entry || (low < left && left < high))
+                    && self
+                        .transitions
+                        .get(name)
+                        .is_none_or(|edge| edge.inferred_from.is_some() && edge.rising != rising)
+                {
+                    self.transitions.insert(
+                        name.into(),
+                        Transition {
+                            rising,
+                            start: step.time_at(u),
+                            inferred_from: (left != entry).then_some((node, left)),
+                        },
+                    );
+                }
+                for (start, target) in [(true, entry), (false, exit)] {
+                    if !(if rising {
+                        left < target && target <= right
+                    } else {
+                        left > target && target >= right
+                    }) {
+                        continue;
+                    }
+                    let (mut lo, mut hi) = (u, v);
+                    for _ in 0..52 {
+                        let mid = (lo + hi) * 0.5;
+                        if (at(mid) < target) == rising {
+                            lo = mid
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    let t = step.time_at(hi);
+                    if start {
+                        self.transitions.insert(
+                            name.into(),
+                            Transition {
+                                rising,
+                                start: t,
+                                inferred_from: None,
+                            },
+                        );
+                    } else if let Some(edge) = self.transitions.remove(name) {
+                        if edge.rising == rising {
+                            out.slew_interval(
+                                parts,
+                                name,
+                                edge.start,
+                                t,
+                                l.slew,
+                                edge.inferred_from.is_none(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

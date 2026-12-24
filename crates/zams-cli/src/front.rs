@@ -4313,6 +4313,10 @@ pub(super) fn terminal_fields(s: &str) -> impl Iterator<Item = &str> + Clone {
         .filter(|s| !s.is_empty())
 }
 
+pub(super) fn checked_header(s: &str) -> Result<(Vec<String>, Defs)> {
+    parse_header(s, str::to_ascii_lowercase, true)
+}
+
 pub(super) fn header(s: &str) -> Result<(Vec<String>, Defs)> {
     parse_header(s, str::to_ascii_lowercase, false)
 }
@@ -7294,6 +7298,7 @@ struct RoutedCard {
 #[derive(Default)]
 pub(super) struct ModelRouter {
     pub selected_cells: Vec<BinCell>,
+    pub instance_cells: BTreeMap<String, String>,
     #[cfg(test)]
     wrapper_hits: usize,
     #[cfg(test)]
@@ -7843,7 +7848,7 @@ pub(super) fn is_spice_ground(name: &str) -> bool {
 
 // Only selected cards contribute. Ground aliases are already bound to node
 // zero in every scope and never require a second expansion pass.
-fn global_nodes(lines: &[SpiceLine]) -> BTreeSet<String> {
+pub(super) fn global_nodes(lines: &[SpiceLine]) -> BTreeSet<String> {
     lines
         .iter()
         .filter_map(|line| {
@@ -8293,7 +8298,15 @@ impl<'a> Expansion<'a> {
                 return Err(format!("{cmd}: m must be finite and positive").into());
             }
             if let Some(key) = params.keys().next() {
-                return Err(format!("unsupported {cmd} parameter {key}").into());
+                return Err(format!(
+                    "unsupported {cmd} parameter {key}{}",
+                    if key.starts_with('$') {
+                        "; use .dspf_include for DSPF"
+                    } else {
+                        ""
+                    }
+                )
+                .into());
             }
             let delta = temp - scope.tnom;
             let factor = 1. + delta * (tc1 + delta * tc2);
@@ -10534,6 +10547,9 @@ impl<'a> Expansion<'a> {
                             }
                         }
                     }
+                    self.router
+                        .instance_cells
+                        .insert(path.to_string(), sub.to_string());
                     self.serial += 1;
                     let id = format!("__zams_instance_{}", self.serial);
                     let mut definition =

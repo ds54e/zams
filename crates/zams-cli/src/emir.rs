@@ -122,7 +122,7 @@ fn audit(c: &zams_solve::Circuit) -> Result<(Status, String)> {
     Ok((status, format!(r#""thermal":[{}]"#, rows.join(","))))
 }
 
-fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
+fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Status, String)> {
     let path = Path::new(
         flags
             .get("--netlist")
@@ -231,11 +231,13 @@ fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
     let mut bounce = 0_f64;
     let mut resolved = false;
     let mut dc = None;
+    let mut grade_refined = false;
     if let Some((_, stop)) = deck.tran {
         crate::sim::noise::reject_unsupported(&deck, "emir")?;
         let mut config = deck.transient_config()?;
         config.osdi_workers = workers;
         config.backend = Backend::Auto;
+        let refinement = c.peak_refinement();
         // Halve the *observed* maximum step, since a source bandwidth
         // cap can be much smaller than the deck's requested print step.
         let empty = traces.clone();
@@ -249,9 +251,34 @@ fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
                 crate::sim::start_transient(&deck, c.clone(), config.clone(), &resistances)?;
             traces.clone_from(&empty);
             bounce = 0.;
+            let mut replay = None;
+            if let Some(method) = refinement {
+                let mut fine = traces.clone();
+                let result = sim.replay_peaks(stop, |step, right| {
+                    for trace in &mut fine {
+                        trace.observe(step, right, pad);
+                    }
+                    bounce =
+                        bounce.max(zams_solve::emir::peak_voltage(step, right, ground, GROUND));
+                    Ok(())
+                })?;
+                let count = result.steps;
+                write!(out, r#""refinement_capped":{},"#, result.capped)?;
+                grade_refined = flags.contains_key("--peak-basis") && count > 0 && !result.capped;
+                replay = Some((result, fine));
+                if grade_refined {
+                    write!(out, r#""peak_basis":"refined","#)?;
+                    crate::outcome::report()
+                        .provenance
+                        .insert("peak_basis".into(), crate::quoted("refined"));
+                }
+                write!(out, r#""refinement":"{method}","refined_steps":{count},"#)?;
+            }
+            let mut steps = 0;
             resolved = stop > 0.;
             let mut widest = 0_f64;
             while sim.time < stop {
+                steps += 1;
                 resolved &= sim.emir_time_resolved();
                 let (step, _) = sim.step(sim.emir_step_limit(stop))?;
                 widest = widest.max(step.end - step.start);
@@ -268,6 +295,12 @@ fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
                 bounce = bounce.max(zams_solve::emir::peak_voltage(
                     &step, &sim.x, ground, GROUND,
                 ));
+            }
+            if let Some((result, fine)) = replay {
+                for (coarse, refined) in traces.iter_mut().zip(fine) {
+                    coarse.merge_replay(&refined, &result, grade_refined);
+                }
+                write!(out, r#""accepted_steps":{steps},"#)?;
             }
             if !resolved {
                 break;
@@ -338,7 +371,7 @@ fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
         let dt = rms
             .zip(rth)
             .map(|(i, k)| tile + i * i * r * (1. + tc * tile) * k);
-        let valid = resolved
+        let valid = (resolved || grade_refined)
             && drop.is_some_and(f64::is_finite)
             && bounce.is_finite()
             && dt.is_none_or(f64::is_finite);
@@ -348,6 +381,48 @@ fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
             interval_verdict([avg, rms, peak], max, valid, uncertainty[idx])
         };
         status = combine(status, s);
+        if s == Status::Unknown {
+            *unresolved += 1;
+        }
+        if crate::outcome::json() && s == Status::Fail {
+            for ((metric, current), limit) in ["avg", "rms", "peak"]
+                .into_iter()
+                .zip([avg, rms, peak])
+                .zip(max)
+            {
+                let Some((i, l)) = current.zip(limit) else {
+                    continue;
+                };
+                if !i.is_finite() || i.abs() <= l {
+                    continue;
+                }
+                let object = format!("{}/{}", seg.net_name, seg.segment_id);
+                let mut check = crate::outcome::Check::new(
+                    format!("{object}.{metric}"),
+                    "emir",
+                    crate::Exit::Fail,
+                );
+                check.object = Some(object.clone());
+                check.value = Some(i.abs());
+                check.unit = Some("A");
+                check.max = Some(l);
+                check.margin = Some(l - i.abs());
+                check.t_s = (metric == "peak").then_some(trace.peak_time);
+                crate::outcome::report().diagnostic_at(
+                    "EM_LIMIT",
+                    "error",
+                    crate::outcome::Located {
+                        file: Some(std::path::Path::new(&map.file)),
+                        line: usize::try_from(seg.line).ok(),
+                        object: Some(&object),
+                        t_s: check.t_s,
+                        hint: None,
+                    },
+                    &format!("{metric} current exceeds segment limit"),
+                );
+                crate::outcome::check(check);
+            }
+        }
         if idx > 0 {
             out.push(',');
         }
@@ -399,6 +474,7 @@ pub(super) fn run(args: Vec<String>) -> Result<ExitCode> {
             "--thermal-audit",
             "--json",
             "--reduction",
+            "--peak-basis",
         ],
     )?
     else {
@@ -408,6 +484,7 @@ pub(super) fn run(args: Vec<String>) -> Result<ExitCode> {
        zams emir --netlist FILE --thermal-audit [--osdi FILE]
 Emit zams.emir/1 JSON for original SPEF or DSPF segments. Only PASS exits zero.
 Use .tran for RMS and peak currents. DC alone cannot certify wires.
+Nonlinear replay can prove a violation. Without one the result is inconclusive.
   --spef, --dspf   Aliases for --parasitics FILE
   --ground NODE    Measure ground bounce at NODE relative to 0
   --rth-wire K/W   Report one-way Joule temperature rise (also --wire-rth)
@@ -417,15 +494,20 @@ Use .tran for RMS and peak currents. DC alone cannot certify wires.
   --osdi FILE      Load a trusted model library
   --threads N      Solver workers (default 20)
   --reduction none Preserve original segments (only supported mode)
-  --json           JSON is always emitted"
+  --peak-basis refined  Grade observed nonlinear peaks without certifying time resolution
+  --json           Emit zams.result/2 with located segment checks"
         )?;
         return Ok(ExitCode::SUCCESS);
     };
+    if flags.get("--peak-basis").is_some_and(|v| v != "refined") {
+        return Err("--peak-basis requires refined".into());
+    }
     flags.insert("--spef".into(), String::new());
     let workers = crate::analysis::threads(&flags)?.min(20);
     crate::outcome::phase(crate::Exit::Input);
-    let (status, payload) = analyze(&flags, workers).unwrap_or_else(|e| {
-        crate::outcome::report().record(crate::outcome::classify(e.as_ref()), &e.to_string());
+    let mut unresolved = 0;
+    let (status, payload) = analyze(&flags, workers, &mut unresolved).unwrap_or_else(|e| {
+        crate::outcome::report().record_error(e.as_ref());
         (
             Status::Unknown,
             format!(r#"{{"reason":{}}}"#, quoted(&e.to_string())),
@@ -434,7 +516,7 @@ Use .tran for RMS and peak currents. DC alone cannot certify wires.
     let report =
         crate::deterministic_report("zams.emir/1", "emir", None, workers, status, &payload)?;
     writeln!(crate::outcome::stdout(), "{report}")?;
-    crate::outcome::check(crate::outcome::Check::new(
+    let mut aggregate = crate::outcome::Check::new(
         "emir",
         "limits",
         match status {
@@ -442,7 +524,11 @@ Use .tran for RMS and peak currents. DC alone cannot certify wires.
             Status::Fail => crate::Exit::Fail,
             _ => crate::Exit::Inconclusive,
         },
-    ));
+    );
+    if unresolved > 0 {
+        aggregate.reason = Some(format!("{unresolved} inconclusive segments"));
+    }
+    crate::outcome::check(aggregate);
     Ok(ExitCode::SUCCESS)
 }
 

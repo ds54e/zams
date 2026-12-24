@@ -11,15 +11,18 @@ use zams_solve::linear::Backend;
 use zams_solve::{voltage, Circuit, DcSweep};
 
 mod acmatch;
+mod all_op;
 #[path = "campaign/run.rs"]
 pub(crate) mod campaign;
 mod dcmatch;
 mod envelope;
 mod grid;
+pub(crate) mod groups;
 pub(super) mod hb;
 mod hbmatch;
 pub(crate) mod info;
 mod large_signal;
+mod loops;
 mod lti;
 pub(crate) use lti::{ac_columns, fixed_grid, phasor_row};
 pub(crate) use lti::{noise_nodes, prepare_sweep};
@@ -32,6 +35,7 @@ pub(super) mod sens;
 mod sp;
 mod sweep;
 pub(super) use sweep::qualify_axes;
+pub(crate) mod pex;
 mod tranmatch;
 pub(crate) mod wire;
 
@@ -96,10 +100,15 @@ const COMMON_HELP: &str =
   --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
   --param-seed N       Seed for Gaussian deck parameters (default 0)
   --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --dspf FILE          Replace one matching SPICE cell with its DSPF devices and RC
+  --collapse-shorts    Collapse sub-microohm RC taps within a 1 microohm component budget
   --osdi FILE           Load model libraries in order (repeat or comma-separate)
   --format csv|json     Output on stdout (default csv). JSON contains columns and rows.";
 const DC_HELP: &str = "Solve the deck's .dc sweep, or a single operating point if absent.
   --threads auto|N      Worker budget, 1 through 256 (default 20).
+  --all-op              Search for distinct DC roots at one bias (non-exhaustive).
+  --seeds N             Independent starts for --all-op (default 25).
+  --max-ops N           Fail if more than N roots are found.
   --parallel-dc [on|off] Use workers for independent deck points or within one solve
                        (default on). Off limits the entire analysis to one worker.
                        Source biases stay in order to preserve continuation and hysteresis.
@@ -135,12 +144,16 @@ Without overrides, use the deck AC phasors and .ac frequency grid.";
 const NOISE_HELP: &str =
     "Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT count start stop.
   --probe V(out[,ref])  Override the output voltage (output PSD in V²/Hz)
+  --group-by instance|subckt|net   Aggregate source PSD by owner
   --top-k N            Report the N largest source contributions per frequency
   --source NAME        Refer input PSD to this source (V²/Hz or A²/Hz)
   --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.";
 const STB_HELP: &str =
     "Measure directed double-injection loop gain using .stb Vprobe LIN|DEC|OCT count start stop.
-  Single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
+  --loops              Find feedback paths and measure bidirectional Tian margins.
+  --max-loops N        Limit automatic probes (default 32). Omitted loops exit 5.
+  --tian               Use bidirectional gain with a manual probe.
+  By default single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
   --probe Vprobe       Select a zero-volt source inserted in series with the loop
   --periodic --period T  Shoot the forced orbit on the deck's .tran mesh (T in seconds).
                        Report bidirectional Tian sideband-0 margins and discrete closed-loop Floquet multipliers.
@@ -340,6 +353,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "dc" => (
             DC_HELP,
             &[
+                "--all-op",
+                "--seeds",
+                "--max-ops",
                 "--parallel-dc",
                 "--probe",
                 "--instance",
@@ -365,7 +381,14 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "noise" => (
             NOISE_HELP,
             &[
-                "--probe", "--source", "--start", "--stop", "--points", "--scale", "--top-k",
+                "--probe",
+                "--source",
+                "--start",
+                "--stop",
+                "--points",
+                "--scale",
+                "--top-k",
+                "--group-by",
             ],
         ),
         "hb" | "rf" if envelope => (envelope::HELP, envelope::FLAGS),
@@ -388,6 +411,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             &[
                 "--probe",
                 "--diff-probes",
+                "--loops",
+                "--max-loops",
+                "--tian",
                 "--periodic",
                 "--period",
                 "--method",
@@ -667,7 +693,20 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
     if command == "dc" && flags.contains_key("--probe") && flags.contains_key("--op-info") {
         return Err("dc cannot combine --probe and --op-info".into());
     }
+    if !flags.contains_key("--all-op")
+        && (flags.contains_key("--seeds") || flags.contains_key("--max-ops"))
+    {
+        return Err("--seeds and --max-ops require --all-op".into());
+    }
     if command == "stb" {
+        if flags.contains_key("--max-loops") && !flags.contains_key("--loops") {
+            return Err("--max-loops requires --loops".into());
+        }
+        if flags.contains_key("--tian")
+            && (flags.contains_key("--diff-probes") || flags.contains_key("--periodic"))
+        {
+            return Err("--tian requires a single probe".into());
+        }
         if flags.contains_key("--periodic") {
             required(&flags, "--period")?;
             if flags.contains_key("--diff-probes") {
@@ -706,6 +745,7 @@ fn json_format(flags: &Flags) -> Result<bool> {
 }
 
 fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()> {
+    groups::validate(&flags)?;
     let budget = threads(&flags)?;
     if crate::outcome::json() {
         // MC parallelizes trials, each with a single solver worker.
@@ -786,16 +826,18 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         if let Some(file) = flags.get("--parasitics").filter(|_| transient_sens) {
             // The ordinary tran loader stamps anonymous RCs. Keep the extracted
             // branches as sensitivity parameters while elaborating transient drives.
-            let extraction = Path::new(file)
-                .canonicalize()
-                .map_err(|e| format!("--parasitics {file}: {e}"))?;
+            let extraction = Path::new(file).canonicalize().map_err(|e| {
+                crate::outcome::context(format!("--parasitics {file}"), Box::new(e))
+            })?;
             let mut rc = crate::rc::Network::load_for_sens(&extraction)
-                .map_err(|e| format!("--parasitics {file}: {e}"))?;
+                .map_err(|e| crate::outcome::context(format!("--parasitics {file}"), e))?;
             let sens_rc = crate::deck::SensRc::from_network(&extraction, &mut rc).map(Into::into);
             let mut cards = crate::cards::Cards::load_with_options(
                 path, meters, analysis, false, None, false, sens_rc,
             )?;
+            crate::rc::stitch::substitute(&mut cards, &flags)?;
             rc.bind_ground(&extraction, &mut cards, None)?;
+            rc.prepare_import(&extraction, &flags, &cards)?;
             if rc.needs_binding() {
                 cards.spice_lines()?;
             }
@@ -859,6 +901,17 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         && !transient_sens
     {
         plan.line_domain = crate::mtline::Domain::Frequency;
+    }
+    if flags.contains_key("--all-op") || flags.contains_key("--loops") {
+        if plan.template.point_count() != 1 {
+            return Err("search requires a single deck point".into());
+        }
+        let deck = plan.point(0, &plan.models)?;
+        crate::outcome::phase(crate::Exit::Usage);
+        if flags.contains_key("--all-op") {
+            return all_op::run(&deck, &flags, dc_workers.unwrap());
+        }
+        return loops::run(deck, &flags, budget);
     }
     if flags.contains_key("--touchstone") && plan.template.point_count() != 1 {
         return Err("a Touchstone file requires a single deck point".into());
@@ -1209,6 +1262,7 @@ fn circuit(deck: &LoadedDeck) -> Result<Circuit> {
 // Stage the table until every point succeeds, including a failed late corner.
 #[derive(Default)]
 pub(crate) struct Table {
+    groups: Option<String>,
     pub(crate) stable_orbit: bool,
     info: Option<info::Report>,
     pub(crate) json: bool,

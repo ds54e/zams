@@ -60,6 +60,7 @@ The v0.12.0 SKY130, GF180MCU and SG13G2 regression passed 720/720 (450 primitive
 
 ## Published evidence
 
+- [M58 small decks](m58-small-decks.md)
 - [v0.6.0 sealed report](status.md), [case results and hashes](status.json), [host timings](timings.json) and [seal](status.sha256). The 60 open-PDK circuits use typical corners and 27 °C. The sampled DC/transient voltage bound is 2 mV. AC and noise use separate frequency metrics.
 - [v0.5.2 sealed subsystems](subsystems.md), [machine results](subsystems.json) and [seal](subsystems.sha256).
 

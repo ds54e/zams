@@ -27,6 +27,7 @@ pub(crate) struct WireMap {
     pub records: Vec<ParasiticProvenance>,
     pub reduction: Option<(Pullback, Vec<(u32, u32)>)>,
     pub(super) owner: String,
+    raw_roots: HashMap<String, String>,
     cap_indices: Vec<usize>,
     layers: HashMap<u64, String>,
 }
@@ -63,6 +64,7 @@ impl WireMap {
             records: Vec::new(),
             reduction: None,
             owner: String::new(),
+            raw_roots: HashMap::new(),
             cap_indices: Vec::new(),
             layers: HashMap::new(),
         }
@@ -133,27 +135,34 @@ impl WireMap {
         }
         // Preserve protected separators in the report. Decoding them as
         // plain hierarchy separators would merge distinct extraction names.
-        let display = |name: &str| escape(name, divider).into_owned();
         let owner = |id: u32| {
-            let name = owners[id as usize]
+            owners[id as usize]
                 .as_deref()
-                .unwrap_or_else(|| names[id as usize].split(delimiter).next().unwrap());
-            display(name)
+                .unwrap_or_else(|| names[id as usize].split(delimiter).next().unwrap())
         };
         for p in &mut self.records {
             let (i, j) = p.endpoints;
             p.endpoints = (canonical(i), canonical(j));
             let (a, b) = p.endpoints;
-            p.net_name = if p.net_name.is_empty() {
+            let raw = if p.net_name.is_empty() {
                 owner(if Some(a) == ground { j } else { i })
             } else {
-                display(&p.net_name)
+                &p.net_name
             };
+            let display = escape(raw, divider);
+            // Counterfactuals reconnect removed wires to the electrical root.
+            // Retain the inverse mapping only when escaping changes its name.
+            if p.kind == "R" && display != raw {
+                self.raw_roots
+                    .entry(display.to_string())
+                    .or_insert_with(|| raw.to_owned());
+            }
+            p.net_name = display.into_owned();
             if p.kind != "R" && Some(a) != ground && Some(b) != ground {
                 p.kind = "C_cc";
                 p.aggressor_net = [j, i]
                     .into_iter()
-                    .map(owner)
+                    .map(|id| escape(owner(id), divider).into_owned())
                     .find(|other| !other.eq_ignore_ascii_case(&p.net_name));
             }
             if !p.layer.is_empty() {
@@ -251,5 +260,149 @@ impl Network {
                 .collect();
             Ok((0, interior))
         }
+    }
+}
+
+pub(crate) enum Selection<'a> {
+    Removed(&'a [String]),
+    Only(&'a [String]),
+}
+impl Network {
+    /// Rebuild from the imported graph, never from a previous experiment.
+    /// Unused arena entries allocate no solver unknowns (see stamp).
+    pub(crate) fn select(&self, which: Selection<'_>) -> Result<Self> {
+        let map = self
+            .wires
+            .as_ref()
+            .ok_or("selection needs wire provenance")?;
+        // Wire reports and CLI selections use escaped names. Pins and the
+        // electrical node arena retain the lexer's protected separators.
+        let divider = self.divider.unwrap_or('/');
+        let has = |names: &[String], s: &str| names.iter().any(|key| key.eq_ignore_ascii_case(s));
+        let keep = |s: &str| match which {
+            Selection::Removed(names) => !has(names, s),
+            Selection::Only(names) => has(names, s),
+        };
+        let mut out = Self {
+            names: self.names.clone(),
+            divider: self.divider,
+            dspf_ground: self.dspf_ground.clone(),
+            hierarchical_owners: self.hierarchical_owners.clone(),
+            formal_ports: self.formal_ports.clone(),
+            ports: self.ports.clone(),
+            ..Self::default()
+        };
+        // Preserve the exact stamped sequence for the full selection, including
+        // SPEF alias resolution and any self-branches kept by the importer.
+        if map
+            .records
+            .iter()
+            .all(|p| keep(&p.net_name) && p.aggressor_net.as_deref().is_none_or(keep))
+            && self.pins.iter().all(|p| keep(&escape(&p.net, divider)))
+        {
+            out.resistors.clone_from(&self.resistors);
+            out.capacitors.clone_from(&self.capacitors);
+            out.boundary_shorts.clone_from(&self.boundary_shorts);
+            out.pins.clone_from(&self.pins);
+            out.literal_names.clone_from(&self.literal_names);
+            out.circuit_aliases.clone_from(&self.circuit_aliases);
+            out.detached.clone_from(&self.detached);
+            return Ok(out);
+        }
+        if !map
+            .records
+            .iter()
+            .any(|p| keep(&p.net_name) || p.aggressor_net.as_deref().is_some_and(keep))
+        {
+            return Ok(out);
+        }
+        let mut roots = HashMap::new();
+        for p in &map.records {
+            if p.kind == "R" && !keep(&p.net_name) {
+                let raw = map
+                    .raw_roots
+                    .get(&p.net_name)
+                    .unwrap_or(&p.net_name)
+                    .as_str();
+                for node in [p.endpoints.0, p.endpoints.1] {
+                    roots.insert(node, raw);
+                }
+            }
+        }
+        for p in &self.pins {
+            if keep(&escape(&p.net, divider)) {
+                out.pins.push(p.clone());
+            } else {
+                roots.insert(p.node, p.net.as_str());
+            }
+        }
+        let names = self.extraction_names();
+        for p in &map.records {
+            let owner = keep(&p.net_name);
+            let include = match (&which, &p.aggressor_net) {
+                (_, None) => owner,
+                (Selection::Only(_), Some(b)) => owner || keep(b),
+                (Selection::Removed(_), Some(b)) => owner && keep(b),
+            };
+            if !include {
+                continue;
+            }
+            let mut endpoint = |node: u32| -> Result<u32> {
+                if names[node as usize] == "0" {
+                    return Ok(node);
+                }
+                if let Some(name) = roots.get(&node) {
+                    return out.id(name);
+                }
+                if let Some((name, _)) = names[node as usize].split_once(':') {
+                    let display = escape(name, divider);
+                    if !keep(&display)
+                        && p.aggressor_net
+                            .as_ref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&display))
+                    {
+                        return out.id(name);
+                    }
+                }
+                Ok(node)
+            };
+            let a = endpoint(p.endpoints.0)?;
+            let b = endpoint(p.endpoints.1)?;
+            if a != b && p.nominal_value > 0. {
+                out.add(p.kind == "R", a, b, p.nominal_value)?;
+            }
+        }
+        out.boundary_shorts.extend(
+            self.boundary_shorts
+                .iter()
+                .copied()
+                .filter(|(p, n)| !roots.contains_key(p) && !roots.contains_key(n)),
+        );
+        out.map_pin_names()?;
+        out.index_detached_roots();
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selection_identities_and_coupling_roots() -> Result<()> {
+        let scratch = crate::Scratch::new()?;
+        let path = scratch.0.join("pair.dspf");
+        std::fs::write(&path,"*|NET a 0\n*|I (R1:P R1 P B)\nRa a R1:P 10\nCc R1:P b:1 1p\n*|NET b 0\nRb b b:1 20\nCb b:1 0 2p")?;
+        let network = Network::load_wires(&path)?;
+        let all = ["a".to_string(), "b".to_string()];
+        let empty = network.select(Selection::Only(&[]))?;
+        assert!(empty.same_stamps(&network.select(Selection::Removed(&all))?));
+        assert!(empty.resistors.is_empty() && empty.capacitors.is_empty() && empty.pins.is_empty());
+        assert!(network.same_stamps(&network.select(Selection::Only(&all))?));
+        let keep = network.select(Selection::Only(&all[..1]))?;
+        assert_eq!(keep.capacitors.len(), 1);
+        assert_eq!(keep.capacitors[0].1, *keep.names.get("b").unwrap());
+        let removed = network.select(Selection::Removed(&all[1..]))?;
+        assert!(removed.capacitors.is_empty());
+        Ok(())
     }
 }

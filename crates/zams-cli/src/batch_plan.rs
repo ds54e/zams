@@ -163,6 +163,7 @@ fn batch_cards(path: &Path) -> Result<Cards> {
         ..Default::default()
     };
     Cards::load_root(&mut cards, path, Some("tran"), None)?;
+    crate::rc::stitch::substitute(&mut cards, &Default::default())?;
     Ok(cards)
 }
 pub(crate) fn validate(mut cards: Cards, path: &Path) -> Result<()> {

@@ -40,6 +40,8 @@ separately from `solver_failures`. Both prevent a trial passing joint yield.
 Reports include the solved metrics. The command exits nonzero after publishing
 the reports, including on resume.
 
+Nonlinear switching can hide a peak even with capacitors or inductors present. SOA replays switching intervals separately. A measured excess fails. A response without a time-resolution bound stays inconclusive even after refinement. Directly imposed voltages with known forcing retain their source resolution checks.
+
 Run `zams sim --soa --netlist stress.sp --aging law.txt --thermal-history die.csv` for one MOS instance in a single transient. The following synthetic coefficients illustrate the file format only. Supply calibrated values and validity bounds for the device.
 
 ```text

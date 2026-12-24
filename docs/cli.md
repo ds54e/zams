@@ -10,7 +10,7 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.24.0
+  tag=v0.26.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -26,10 +26,10 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
 
 If needed, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or use the full binary path.
 
-- On Windows (`x86_64`), get `zams-v0.24.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.24.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
+- On Windows (`x86_64`), get `zams-v0.26.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.26.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
 - On Apple silicon, verify `zams-<tag>-macos-aarch64.tar.gz` (CLI only) against `SHA256SUMS` with `shasum -a 256` before extracting `zams`.
 - Build from source with `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
-- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.24.0`.
+- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.26.0`.
 
 ## Do this first
 
@@ -41,7 +41,7 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.24.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out`, `--plot-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check [CLI help](cli-help.txt) and nested help (`zams mismatch dc --help`).
+Expect `zams 0.26.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out`, `--plot-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check [CLI help](cli-help.txt) and nested help (`zams mismatch dc --help`).
 
 `sim --threads` takes 1–256 (default 1) or `auto` (up to 8 CPUs). `--profile` shows `sim threads=N`.
 
@@ -89,7 +89,7 @@ files, for example `-o out.zwf -o out.json`. Stdout tables show up to 20 rows.
 
 ## Check manifest v2
 
-Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.24.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
+Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.26.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
 
 ```json
 {
@@ -114,6 +114,54 @@ Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divid
 | Limits | Only tighten defaults. `max_abs_v` 0.002 V, current tolerance max(1 nA, 1% of reference) capped by optional `max_abs_a`, `max_abs_db` 0.1 dB, `max_abs_deg` 1° wrapped, `max_noise_pct` 1% |
 
 Use corresponding analysis CSV columns for references. For AC use full CSV or a probe with magnitude or magnitude_db and/or phase_deg. Noise uses PSD columns. For worker comparisons, `--determinism-threads 1,4` requires identical CSV hashes. A smoke run without assertions is COMPLETED. A violated assertion or an unresolved measurement with a manifest bound is FAIL. An undecidable assertion or missing comparison evidence can produce INCONCLUSIVE. In JSON, each FAIL or INCONCLUSIVE case includes a `diagnostics` array. For a measurement violation, `failed_measurement` gives the name, value and applicable bounds or target and tolerance. For simulation errors inspect `zams why --netlist circuit.sp --live`. Static `why` alone can report findings and still exit 0.
+
+## Diagnose convergence and check electrical rules
+
+Run `zams why convergence circuit.sp --json` to replay the active solves. A failed
+solve exits 4. In `summary`, inspect `causes` for ranked elements and source
+lines, `residuals` for up to five rows at or above tolerance, and
+`recovery` for the ordered Newton and continuation attempts. The doctor checks
+behavioral thresholds one control at a time around the failed bias. A jump,
+slope break, pole or domain boundary is evidence to inspect. A failure before
+Newton can have no numerical rows.
+
+To try a transient shunt explicitly, use `zams sim circuit.sp --cmin 1f` or
+`zams why convergence circuit.sp --cmin 1f`. This adds 1 fF from each named
+electrical node to ground and changes the circuit. Look for `CMIN_ADDED` and
+`provenance.cmin` in JSON. The doctor never adds capacitance automatically.
+Capacitors carry no DC current, so `op` and `dc` reject this option.
+
+Run `zams check --erc circuit.sp --json` for all eight rules. For a DC deck
+select `--rules floating_gate,level_shifter,bulk_diode`. The static checks
+use DC connectivity, propagation of high levels through PMOS pull-ups and
+passive nets, and the 0.3 V body junction limit. When rail voltages alone
+cannot determine junction bias, ERC also tries an operating point. With
+`.tran`, `bulk_diode` also checks bias at accepted transient steps.
+
+The other five rules need a completed `.tran`. ERC limits transient steps to
+half of `--t-min`. The three duration checks bracket changes on dense output
+and return INCONCLUSIVE if the run is shorter than `--t-min`.
+`dyn_highz` checks connectivity to a drive above `--g-min`.
+`dyn_dcpath` follows currents above `--i-min` between rails, including
+through series voltage sources, controlled sources and transistor terminals.
+Unavailable current data makes the path checks inconclusive unless a known
+path already proves a violation.
+`dyn_floatdcpath` checks for a high-impedance gate controlling a device on
+such a path. `dyn_nodecap` checks capacitance at sampled biases. `slew`
+checks rising and falling 10–90% transitions against the specified swing.
+For edges that start inside the band or remain unfinished at the stop
+time, the observed duration is a lower bound. It fails if it exceeds
+`--slew-max` and otherwise leaves the rule inconclusive. If neither
+threshold is observed, ERC requires a monotone excursion of at least
+1% of the swing to distinguish a partial edge from small bias ripple.
+Use `--node out` to select a net for high impedance, capacitance and slew.
+See [check help](cli-help.txt) for units and defaults.
+
+Each rule has a binding check. The first violation per object includes its
+time and a diagnostic with the source location. FAIL exits 1 and takes
+priority over INCONCLUSIVE (exit 5). A missing trajectory leaves dynamic
+checks inconclusive. An unresolved driven nonlinear peak on `sim --soa`
+also stays inconclusive unless a sample proves an excess.
 
 ## Waveforms
 

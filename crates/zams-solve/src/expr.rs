@@ -70,6 +70,78 @@ pub fn infix(rest: &mut &str, min: u8, control: bool) -> Option<(&'static str, u
     Some((op, prec + 1))
 }
 
+/// Make Spectre binding explicit before handing normalized literals to SPICE.
+/// Unary signs bind above power, powers associate right, and comparisons
+/// bind above equality. Keep ordinary sums and products flat.
+pub fn spectre_grouping(input: String) -> String {
+    if !input.contains("**") && !input.contains("==") && !input.contains("!=") {
+        return input;
+    }
+    let mut out = String::with_capacity(input.len());
+    // Each pending group ends at a weaker operator in the same scope.
+    let mut groups = Vec::new();
+    let mut depth = 0usize;
+    let mut operand = true;
+    let mut rest = input.as_str();
+    while !rest.is_empty() {
+        let start = rest;
+        let ch = rest.as_bytes()[0];
+        if ch.is_ascii_whitespace() {
+            rest = &rest[1..];
+        } else if operand && matches!(ch, b'+' | b'-' | b'!') {
+            out.push('(');
+            groups.push((depth, 8));
+            rest = &rest[1..];
+        } else if ch == b'(' || ch == b'{' {
+            depth += 1;
+            operand = true;
+            rest = &rest[1..];
+        } else if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'.' {
+            let numeric = ch.is_ascii_digit() || ch == b'.';
+            let n = rest
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.'))
+                .count();
+            rest = &rest[n..];
+            if numeric && start[..n].ends_with(['e', 'E']) && rest.starts_with(['+', '-']) {
+                rest = &rest[1..];
+            }
+            operand = false;
+        } else {
+            let (op, prec) = match crate::expr::infix(&mut rest, 0, false) {
+                Some((op @ ("==" | "!="), _)) => (op, 3),
+                Some((op @ ("<" | ">" | "<=" | ">="), _)) => (op, 4),
+                Some((op, rhs)) => (op, rhs - 1),
+                None => {
+                    let end = rest.chars().next().unwrap().len_utf8();
+                    rest = &rest[end..];
+                    (&start[..end], 0)
+                }
+            };
+            while groups
+                .last()
+                .is_some_and(|&(level, min)| level == depth && prec < min)
+            {
+                out.push(')');
+                groups.pop();
+            }
+            out.push_str(op);
+            if matches!(op, "**" | "==" | "!=") {
+                out.push('(');
+                groups.push((depth, if op == "**" { 7 } else { 4 }));
+            }
+            operand = !matches!(op, ")" | "}");
+            if !operand {
+                depth = depth.saturating_sub(1);
+            }
+            continue;
+        }
+        out.push_str(&start[..start.len() - rest.len()]);
+    }
+    out.extend(std::iter::repeat_n(')', groups.len()));
+    out
+}
+
 pub fn unary(name: &str) -> Option<fn(f64) -> f64> {
     Some(match name {
         "+" => |x| x,

@@ -109,9 +109,13 @@ exit 1
             .args(extra)
             .output()
             .unwrap();
+        let diagnostic = if version == 3 {
+            "COSIM-RUNNER-UPGRADE"
+        } else {
+            "protocol mismatch"
+        };
         assert!(
-            !out.status.success()
-                && String::from_utf8_lossy(&out.stderr).contains("protocol mismatch"),
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(diagnostic),
             "{probe}: {out:?}"
         );
         assert!(!dir.join("unexpected").exists());

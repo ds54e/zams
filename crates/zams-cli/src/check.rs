@@ -19,6 +19,7 @@ use zams_solve::{
     Node, Simulator,
 };
 
+mod erc;
 mod sta_paths;
 
 const HELP: &str = r#"Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]
@@ -28,6 +29,15 @@ const HELP: &str = r#"Usage: zams check --manifest FILE [--threads N] [--determi
 
 The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
 
+       zams check --erc DECK [--rules LIST] [--threads N] [--json] [--osdi PATH]
+  --rules LIST  Comma-separated floating_gate,level_shifter,bulk_diode,dyn_highz,
+                dyn_dcpath,dyn_floatdcpath,dyn_nodecap,slew (default all).
+  --g-min S     Minimum path conductance (1n). --i-min A sets the current limit (1m).
+  --t-min SEC   Minimum duration (1n). The solver takes steps at most half this long.
+  --cap-min F --cap-max F      Node capacitance limits (0 to 1n).
+  --slew-min SEC --slew-max SEC  10–90% transition limits (0 to 10n).
+  --vdd V       Full swing for slew (default highest source level).
+  --node NAME   Limit high impedance, capacitance and slew checks to this node.
        zams check --sta-paths FILE.json [--min-paths N] [--sdf FILE] [--threads N]
                   [--max-step SEC] [--stop SEC] [--json] [--osdi PATH]
   Compare frozen OpenSTA paths with standalone ngspice. Emit zams.sta_paths/1.
@@ -981,7 +991,8 @@ impl Case {
             Some(probe) => Ok(Some(probe.clone())),
             None if analysis == Analysis::Noise => Ok(None),
             None => Ok(Some(
-                default_probes(&self.netlist, osdi, analysis).map_err(crate::outcome::input)?,
+                default_probes(&self.netlist, osdi, analysis)
+                    .map_err(crate::outcome::input_source)?,
             )),
         }
     }
@@ -1612,6 +1623,23 @@ fn simulate(
         && output.status.code() != Some(5)
         && results.assertion_failure.is_none()
     {
+        // An explicit probe or golden selection skips default_probes. On an
+        // input failure recover structured deck diagnostics before falling
+        // back to the child's text, without reloading successful runs.
+        if output.status.code() == Some(crate::Exit::Input as i32) {
+            let mode = if analysis == Analysis::Tran {
+                "tran"
+            } else {
+                command
+            };
+            if let Err(e) =
+                deck::load_inputs(Path::new(&flags["--netlist"]), flags, false, Some(mode))
+            {
+                if e.is::<crate::outcome::CodedError>() {
+                    return Err(e);
+                }
+            }
+        }
         let workers = &flags["--threads"];
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         return Err(crate::Exit::from_code(output.status.code()).error(format!(
@@ -2026,8 +2054,8 @@ fn execute(plan: Plan) -> Result<Status> {
         ) {
             // Preserve each case's explanation and continue the manifest.
             // A child error still takes precedence over any verdict.
-            if let Some(error) = e.downcast_ref::<crate::outcome::CliError>() {
-                crate::outcome::report().record(error.0, &e.to_string());
+            if e.is::<crate::outcome::CliError>() || e.is::<crate::outcome::CodedError>() {
+                crate::outcome::report().record_error(e.as_ref());
             }
             report.inconclusive = Some(e.to_string());
         }
@@ -2106,6 +2134,9 @@ fn execute(plan: Plan) -> Result<Status> {
 // after execute has flushed the report and dropped all scratch/cache state.
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let json = args.iter().any(|a| a == "--json");
+    if args.iter().any(|a| a == "--erc") {
+        return erc::run(args);
+    }
     if args.iter().any(|a| a == "--sta-paths") {
         return sta_paths::run(args);
     }

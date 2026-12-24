@@ -31,13 +31,16 @@ See the [release notes](../.github/release-notes/v0.22.0.md) for the CLI migrati
 
 [Oscillator analyses](oscillators.md) cover high-Q resonators, trim, phase noise, switched circuits and pulling.
 
-## Current release candidate v0.24.0
+## Release v0.24.0
 
 See the [release notes](../.github/release-notes/v0.24.0.md) for co-simulation, Verilog-AMS events and transient step control.
 
-## v0.25.0 through v0.37.0 themes
+## Current release candidate v0.26.0
 
-- **CoSim, PEX Speed & Defect Hunting (`v0.25.0`–`v0.26.0`)**: small-deck parity `>= 1.0x ngspice-47`, hierarchical DSPF, parasitic blame (`why pex`), `compat --abi` and `.option scale` conflict checks, convergence diagnostics, dynamic ERC with gross-current leakage audit, all-OP, automatic loop stability, nonlinear EM/IR and AC PDN masks.
+See the [hybrid release notes](../.github/release-notes/v0.26.0.md) for the combined v0.25.0 and v0.26.0 features.
+
+## v0.27.0 through v0.37.0 themes
+
 - **Save/Restart Branching, OpenSTA & Variation (`v0.27.0`–`v0.29.1`)**: joint `CKP4` save/restart + host-driven dynamic test loading (`--branch-stim`), RNM drift, Surfer FST, OpenSTA 3.1.0 macro timing and supply-energy Liberty hidden power, fast WCC/WCD, Auto-Stop MC, `pygmid` `.mat` LUTs, `compat --stat-scope`, 6T SRAM yield, discrete trim and scalar `from_test` chaining.
 - **Domain Verticals (`v0.30.0`–`v0.34.0`)**: all-OSDI `trannoise` + `wave fft`/linearity + comparator/PLL noise, PMIC switching stability (`stb --fra`, sparse Floquet, POP, event-aware PAC/PSTB, cumulative SOA windows), SG13G2 RFIC/PA with open-loop EVM/ACPR, spatial electro-thermal coupling + calibrated BTI/HCI aging, and 64-port passive-channel SI.
 - **Cross-Domain Signoff Trust & Power/Centering (`v0.35.0`–`v0.37.0`)**: frozen-state transient `ac`/`stb` (`tran --actimes` & CoSim snapshots), two-sided `--error-bars`, behavioral/RNM-vs-transistor PVT equivalence (`study equiv`), two-tier power-domain/brownout/reset verification (portable host monitor across all 5 backends + canary-gated SKY130 gate-level power pins; demand-gated `study faults`), and strictly spike-gated deterministic WCD centering (`study --center`).

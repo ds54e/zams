@@ -17,7 +17,7 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "build_osdi_archive.py"
-ARCHIVE = "zams-osdi-bundle-v0.24.0-linux-x86_64.tar.gz"
+ARCHIVE = "zams-osdi-bundle-v0.26.0-linux-x86_64.tar.gz"
 
 
 class MachOExportTests(unittest.TestCase):
@@ -102,7 +102,7 @@ class OsdiArchiveTests(unittest.TestCase):
         (self.source / "unrelated.osdi").write_bytes(b"unrelated")
         for name in self.files:
             os.utime(self.source / name, (123, 123))
-        first = self.build("first", "--verify-reproducible", "--version", "v0.24.0")
+        first = self.build("first", "--verify-reproducible", "--version", "v0.26.0")
         for name in self.files:
             os.utime(self.source / name, (1700000000, 1700000000))
             (self.source / name).chmod(0o755)
@@ -163,7 +163,7 @@ class OsdiArchiveTests(unittest.TestCase):
         manifest = json.loads(data)
         entries = manifest.pop("entries")
         self.assertEqual(manifest, {"schema": "zams.osdi-bundle/1", "target": "linux-x86_64",
-                                    "version": "v0.24.0"})
+                                    "version": "v0.26.0"})
         self.assertEqual([e["name"] for e in entries], sorted(self.files))
         for item in entries:
             self.assertEqual(set(item), {"name", "size_bytes", "sha256", "license", "upstream_source"})
@@ -277,7 +277,7 @@ class OsdiArchiveTests(unittest.TestCase):
 
     def test_rejects_invalid_inputs(self):
         self.build("dist", "--target", "../escape", error="invalid target")
-        self.build("dist", "--version", "v0.24.0/../../escape", error="invalid version")
+        self.build("dist", "--version", "v0.26.0/../../escape", error="invalid version")
         notice = self.source / "NOTICE"
         notice.write_bytes(b"")
         self.build(error="empty file")

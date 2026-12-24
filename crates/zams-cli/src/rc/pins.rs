@@ -58,6 +58,7 @@ fn instance_path<'a>(name: &'a str, divider: char, roots: &BTreeSet<String>) -> 
     component(name, divider)
 }
 
+#[derive(Clone)]
 pub(super) struct Pin {
     pub node: u32,
     pub instance: String,
@@ -114,6 +115,18 @@ impl Network {
             for (p, n) in &mut self.boundary_shorts {
                 *p = canonical(*p);
                 *n = canonical(*n);
+            }
+        }
+        if spef {
+            let mut kept = 0;
+            let mut start = 0;
+            for (end, _) in &mut self.resistor_owners {
+                kept += self.resistors[start..*end]
+                    .iter()
+                    .filter(|&&(p, n, _)| p == n || canonical(p) != canonical(n))
+                    .count();
+                start = *end;
+                *end = kept;
             }
         }
         for branches in [&mut self.resistors, &mut self.capacitors] {

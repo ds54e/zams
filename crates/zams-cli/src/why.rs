@@ -6,13 +6,20 @@ use std::io::Write as _;
 use std::path::Path;
 use zams_solve::{linear::Backend, Config, ConstraintAnalysis};
 
+mod doctor;
 mod live;
 mod report;
+mod scan;
 
 type Flags = std::collections::BTreeMap<String, String>;
 type Parasitics = Option<std::sync::Arc<crate::rc::Network>>;
 
 const HELP: &str = "Usage: zams why --netlist FILE [--analysis dc|initial-dc|tran|jump] [--time SEC] [--live [--json]]
+       zams why pex DECK --parasitics FILE --spec EXPR [--top-nets K] [--pair A,B]... [--json]
+  pex         Diagnose a .meas, settling, UGBW, PM, GM or f_0 limit with paired extractions.
+       zams why convergence DECK [--analysis dc|tran] [--threads N] [--cmin F] [--json]
+  convergence  Rank failed residuals and source discontinuities and trace recovery.
+               --cmin explicitly adds shunt capacitance in transient only.
        zams why DECK --spec SPEC [--parasitics FILE] [--top N] [--json]
   --spec      Rank extracted wires for a probe or AC FIND measurement, optionally with
               a limit such as 'vm(out) >= 0.9'. Uses the same wire options as sens --spef.
@@ -39,6 +46,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         writeln!(crate::outcome::stdout(), "{HELP}")?;
         return Ok(());
     }
+    if args.first().is_some_and(|s| s == "pex") {
+        return crate::analysis::pex::run(args.into_iter().skip(1));
+    }
+    if args.first().is_some_and(|s| s == "convergence") {
+        return doctor::run(args.into_iter().skip(1).collect());
+    }
     if args.iter().any(|a| a == "--spec") {
         return crate::analysis::wire::run(args);
     }
@@ -56,6 +69,8 @@ fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
             "--analysis",
             "--time",
             "--live",
+            "--threads",
+            "--cmin",
             "--json",
             "--format",
             "--param-seed",
@@ -67,12 +82,29 @@ fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
             "--module",
         ],
         |_, _| false,
-        |_| Ok("--netlist"),
+        |arg| {
+            crate::DECK_GRAMMAR
+                .positional(
+                    if report.doctor {
+                        "why convergence"
+                    } else {
+                        "why"
+                    },
+                    arg,
+                )
+                .ok_or_else(|| "missing deck".into())
+        },
     )?
     else {
         writeln!(crate::outcome::stdout(), "{HELP}")?;
         return Ok(());
     };
+    if !report.doctor && (flags.contains_key("--threads") || flags.contains_key("--cmin")) {
+        return Err("--threads and --cmin require why convergence".into());
+    }
+    if flags.contains_key("--threads") {
+        crate::analysis::threads(&flags)?;
+    }
     if flags.get("--format").is_some_and(|s| s != "json") {
         return Err("--format requires json".into());
     }
@@ -83,7 +115,10 @@ fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
     report.netlist = path.to_owned();
     let live = flags.contains_key("--live");
     let requested = flags.get("--analysis").map(String::as_str);
-    let schedule = live && matches!(requested, None | Some("dc")) && !flags.contains_key("--time");
+    let schedule = live
+        && !flags.contains_key("--cmin")
+        && matches!(requested, None | Some("dc"))
+        && !flags.contains_key("--time");
     let mode = if schedule || requested == Some("dc") {
         Some("dc")
     } else {
@@ -331,7 +366,17 @@ fn inspect(
     report: &mut report::Report,
 ) -> Result<()> {
     report.behaviors.clear();
-    inspect_deck(deck, flags, solve, time, report).inspect_err(|err| {
+    let result = inspect_deck(deck, flags, solve, time, report);
+    if report.doctor {
+        let c = report.circuit.take();
+        doctor::publish(
+            deck,
+            c.as_ref(),
+            result.as_ref().err().map(|e| e.to_string()),
+        )?;
+        return result;
+    }
+    result.inspect_err(|err| {
         if report.enabled {
             report.locate(deck, &err.to_string());
         }
@@ -372,6 +417,12 @@ fn inspect_deck(
     if live {
         deck.check_passive_resistors(|_| true)?;
     }
+    if flags.contains_key("--cmin")
+        && (analysis != ConstraintAnalysis::Transient || deck.tran.is_none())
+    {
+        return Err(crate::Exit::Usage
+            .error("--cmin requires .tran because capacitors carry no DC current"));
+    }
     let observer = report
         .enabled
         .then_some(crate::devices::Observer::Nonfinite(&mut report.behaviors));
@@ -391,12 +442,20 @@ fn inspect_deck(
         _ => return Err("--driver-vams and --module must be supplied together".into()),
     };
     deck.stamp_typed(&mut builder, false, false)?;
+    crate::sim::stamp_cmin(&mut builder, flags.get("--cmin"))?;
     let mut c = if analysis == ConstraintAnalysis::Dc {
         deck.finish_circuit_at(builder, t)?
     } else {
         deck.finish_circuit(builder)?
     };
     if live {
+        if report.doctor {
+            if flags.contains_key("--threads") {
+                c.set_osdi_workers(crate::analysis::threads(flags)?);
+            }
+            c.enable_convergence_trace();
+            report.circuit = Some(c.clone());
+        }
         live::validate_outputs(deck, &c, solve)?;
         // DC ignores startup clamps. Qualify explicit ICs against the initial
         // voltage laws as well before declaring the deck healthy.
@@ -457,12 +516,19 @@ fn inspect_deck(
             ConstraintAnalysis::Transient => {
                 let mut config = deck.transient_config()?;
                 config.uic = deck.uic;
+                if flags.contains_key("--threads") {
+                    config.osdi_workers = crate::analysis::threads(flags)?;
+                }
                 let mut sim = if deck.uic {
                     zams_solve::Simulator::new(c, config, guards, false)?
                 } else {
                     resistances.start(c, config, guards)?
                 };
-                resistances.advance(&mut sim, t)?;
+                let advanced = resistances.advance(&mut sim, t);
+                if report.doctor && advanced.is_err() {
+                    report.circuit = Some(sim.circuit.clone());
+                }
+                advanced?;
             }
             ConstraintAnalysis::Jump => {
                 // Start from clamped DC or the strict UIC projection. Later

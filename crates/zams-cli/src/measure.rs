@@ -856,11 +856,13 @@ pub(super) fn transient_step(
                 let (mut part, _) = sim.step(left)?;
                 if part.end == left {
                     part.end = step.end;
+                    sim.recycle_step(step);
                     step = part;
                     break;
                 }
                 sample_readings(readings, &part, sim, &settled, false, grid, jumps)?;
                 observe_part(sim, &part, readings)?;
+                sim.recycle_step(part);
             }
             sim.restore(&after)?;
         }

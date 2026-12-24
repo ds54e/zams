@@ -20,6 +20,7 @@ pub(crate) struct Plan {
     panels: Vec<Panel>,
     rows: Vec<u32>,
     slots: usize,
+    scalar_tree: bool,
 }
 
 #[derive(Debug)]
@@ -172,6 +173,7 @@ impl Plan {
             rails,
             order,
             inverse,
+            scalar_tree: panels.iter().all(|p| p.end - p.start <= 2),
             panels,
             rows,
             slots,
@@ -186,10 +188,10 @@ impl Plan {
         counts
     }
 
-    pub(crate) fn factor(self: &Arc<Self>, a: &Matrix) -> Option<Factor> {
+    pub(crate) fn factor(self: &Arc<Self>, a: &Matrix, mut data: Vec<f64>) -> Option<Factor> {
         for i in 0..a.dim() {
             for &(j, v) in a.row(i) {
-                if !v.is_finite() || (i != j && v.to_bits() != a.get(j, i).to_bits()) {
+                if !v.is_finite() || (i != j && v.to_bits() != entry(a, j, i).to_bits()) {
                     return None;
                 }
             }
@@ -201,24 +203,24 @@ impl Plan {
                 return None;
             }
         }
-        let mut data = Vec::new();
+        data.clear();
         data.try_reserve_exact(self.slots).ok()?;
         data.resize(self.slots, 0.);
         let threshold = schur_warning_threshold(a.dim());
         // With at most one later neighbor per vertex, a scalar pivot
         // changes only the parent diagonal. No scatter map or update lists.
-        if self.panels.iter().all(|p| p.end - p.start <= 2) {
+        if self.scalar_tree {
             for (p, &i) in self.panels.iter().zip(&self.order) {
-                data[p.offset] = a.get(i, i);
+                data[p.offset] = entry(a, i, i);
             }
             for (p, &i) in self.panels.iter().zip(&self.order) {
                 let d = data[p.offset];
-                if !(d.is_finite() && d > 0. && d > threshold * a.get(i, i)) {
+                if !(d.is_finite() && d > 0. && d > threshold * entry(a, i, i)) {
                     return None;
                 }
                 if p.end - p.start == 2 {
                     let parent = self.rows[p.start + 1] as usize;
-                    let v = a.get(i, self.order[parent]);
+                    let v = entry(a, i, self.order[parent]);
                     let l = v / d;
                     if !l.is_finite() {
                         return None;
@@ -341,16 +343,51 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     )
 }
 
+// Short rows predominate in tree factors. Keep the same missing-entry
+// and signed-zero semantics as Matrix::get, including for asymmetric stamps.
+#[inline]
+fn entry(a: &Matrix, i: usize, j: usize) -> f64 {
+    match a.row(i) {
+        [x, y, z] => {
+            if y.0 == j {
+                y.1
+            } else if x.0 == j {
+                x.1
+            } else if z.0 == j {
+                z.1
+            } else {
+                0.
+            }
+        }
+        [x, y] => {
+            if x.0 == j {
+                x.1
+            } else if y.0 == j {
+                y.1
+            } else {
+                0.
+            }
+        }
+        _ => a.get(i, j),
+    }
+}
+
 impl Factor {
+    pub(crate) fn into_data(self) -> Vec<f64> {
+        self.data
+    }
+
     #[cfg(test)]
     pub(crate) fn exchange_pivot(&mut self, d: f64) -> f64 {
         std::mem::replace(&mut self.data[0], d)
     }
 
-    fn apply(&self, a: &Matrix, b: &[f64]) -> Vec<f64> {
+    fn apply(&self, a: &Matrix, b: &[f64], mut x: Vec<f64>, work: &mut Vec<f64>) -> Vec<f64> {
         let p = &self.plan;
-        let mut x = vec![0.; a.dim()];
-        let mut y: Vec<_> = p.order.iter().map(|&i| b[i]).collect();
+        x.resize(a.dim(), 0.);
+        work.clear();
+        work.extend(p.order.iter().map(|&i| b[i]));
+        let y = work.as_mut_slice();
         for &(node, branch, sign) in &p.rails {
             x[node] = sign * b[branch];
             for &(j, v) in a.row(node) {
@@ -360,54 +397,72 @@ impl Factor {
                 }
             }
         }
-        for panel in &p.panels {
-            let w = panel.width as usize;
-            let col = panel.col as usize;
-            let rows = &p.rows[panel.start..panel.end];
-            let data = &self.data[panel.offset..];
-            if w == 1 {
+        if p.scalar_tree {
+            // Same panel order and arithmetic as the general width-one
+            // loops below. At most one parent reads each unscaled pivot.
+            for (col, panel) in p.panels.iter().enumerate() {
                 let v = y[col];
-                for (&r, &l) in rows[1..].iter().zip(&data[1..]) {
-                    y[r as usize] -= l * v;
+                if panel.end - panel.start == 2 {
+                    y[p.rows[panel.start + 1] as usize] -= self.data[panel.offset + 1] * v;
                 }
-                y[col] = v / data[0];
-                continue;
+                y[col] = v / self.data[panel.offset];
             }
-            // Stream L by rows. Keep the unscaled forward solution in
-            // the diagonal block until its last off-diagonal use.
-            for (i, &r) in rows.iter().enumerate() {
-                let mut v = y[r as usize];
-                let end = i.min(w);
-                for (&l, &z) in data[i * w..i * w + end].iter().zip(&y[col..col + end]) {
-                    v -= l * z;
+            for (col, panel) in p.panels.iter().enumerate().rev() {
+                if panel.end - panel.start == 2 {
+                    y[col] -= self.data[panel.offset + 1] * y[p.rows[panel.start + 1] as usize];
                 }
-                y[r as usize] = v;
+                x[p.order[col]] = y[col];
             }
-            for j in 0..w {
-                y[col + j] /= data[j * (w + 1)];
-            }
-        }
-        for panel in p.panels.iter().rev() {
-            let w = panel.width as usize;
-            let col = panel.col as usize;
-            let rows = &p.rows[panel.start..panel.end];
-            let data = &self.data[panel.offset..];
-            if w == 1 {
-                let mut v = y[col];
-                for (&r, &l) in rows[1..].iter().zip(&data[1..]) {
-                    v -= l * y[r as usize];
+        } else {
+            for panel in &p.panels {
+                let w = panel.width as usize;
+                let col = panel.col as usize;
+                let rows = &p.rows[panel.start..panel.end];
+                let data = &self.data[panel.offset..];
+                if w == 1 {
+                    let v = y[col];
+                    for (&r, &l) in rows[1..].iter().zip(&data[1..]) {
+                        y[r as usize] -= l * v;
+                    }
+                    y[col] = v / data[0];
+                    continue;
                 }
-                y[col] = v;
-                x[p.order[col]] = v;
-                continue;
-            }
-            for j in (0..w).rev() {
-                let mut v = y[col + j];
-                for (i, &r) in rows.iter().enumerate().skip(j + 1) {
-                    v -= data[i * w + j] * y[r as usize];
+                // Stream L by rows. Keep the unscaled forward solution in
+                // the diagonal block until its last off-diagonal use.
+                for (i, &r) in rows.iter().enumerate() {
+                    let mut v = y[r as usize];
+                    let end = i.min(w);
+                    for (&l, &z) in data[i * w..i * w + end].iter().zip(&y[col..col + end]) {
+                        v -= l * z;
+                    }
+                    y[r as usize] = v;
                 }
-                y[col + j] = v;
-                x[p.order[col + j]] = v;
+                for j in 0..w {
+                    y[col + j] /= data[j * (w + 1)];
+                }
+            }
+            for panel in p.panels.iter().rev() {
+                let w = panel.width as usize;
+                let col = panel.col as usize;
+                let rows = &p.rows[panel.start..panel.end];
+                let data = &self.data[panel.offset..];
+                if w == 1 {
+                    let mut v = y[col];
+                    for (&r, &l) in rows[1..].iter().zip(&data[1..]) {
+                        v -= l * y[r as usize];
+                    }
+                    y[col] = v;
+                    x[p.order[col]] = v;
+                    continue;
+                }
+                for j in (0..w).rev() {
+                    let mut v = y[col + j];
+                    for (i, &r) in rows.iter().enumerate().skip(j + 1) {
+                        v -= data[i * w + j] * y[r as usize];
+                    }
+                    y[col + j] = v;
+                    x[p.order[col + j]] = v;
+                }
             }
         }
         for &(node, branch, sign) in &p.rails {
@@ -427,13 +482,15 @@ impl Factor {
         a: &Matrix,
         b: &[f64],
         workers: usize,
+        buffer: Vec<f64>,
+        work: &mut Vec<f64>,
     ) -> Option<(Vec<f64>, Metrics, f64)> {
-        let mut x = self.apply(a, b);
+        let mut x = self.apply(a, b, buffer, work);
         let mut check = a.ldl_residual(&x, b, workers);
         if check.0 > 1e-13 || check.1 > RELATIVE_LIMIT {
             let mut r = vec![0.; a.dim()];
             a.compensated_residual(&x, b, &mut r);
-            for (v, d) in x.iter_mut().zip(self.apply(a, &r)) {
+            for (v, d) in x.iter_mut().zip(self.apply(a, &r, Vec::new(), work)) {
                 *v += d;
             }
             check = a.ldl_residual(&x, b, workers);

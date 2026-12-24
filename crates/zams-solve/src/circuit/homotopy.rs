@@ -70,6 +70,9 @@ impl Circuit {
                 Ok(y) => {
                     x = y;
                     alpha = next;
+                    if let Some(trace) = &self.doctor {
+                        trace.lock().unwrap().reached = Some(alpha);
+                    }
                     steps.sources += 1;
                     steps.gmin += reductions;
                     if alpha == 1. {

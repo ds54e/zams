@@ -425,6 +425,7 @@ impl ParsedCards {
         for (index, action) in &self.actions {
             out.number(*index);
             match action {
+                Action::Stitch(_) => return None,
                 Action::RcRun {
                     first, start, end, ..
                 } => {

@@ -361,6 +361,13 @@ pub(super) fn run(
     rf: bool,
 ) -> Result<()> {
     let flicker = devices::flicker(deck, flags, "hbnoise", false)?;
+    let grouping = flags.get("--group-by");
+    if grouping.is_some() && flicker {
+        return Err(crate::outcome::input(
+            "--group-by unsupported for flicker HB PNoise",
+        ));
+    }
+    let mut grouped = super::super::groups::Spectrum::default();
     let tolerance = truncation_tolerance(flags)?;
     let (fund, k) = prepare(deck, flags)?;
     let card = deck.rf.hb_readouts.get("hbnoise");
@@ -396,7 +403,8 @@ pub(super) fn run(
         return Err("maxsideband exceeds HB order".into());
     }
     let filter = h.filter(|_| reference.is_none());
-    let ranked = top.is_some_and(|v| v > 0) || filter.is_some() || limit.is_some();
+    let ranked =
+        grouping.is_some() || top.is_some_and(|v| v > 0) || filter.is_some() || limit.is_some();
     if flicker && (ranked || rf) {
         return Err("flicker PNoise does not support sideband filtering or noise figure".into());
     }
@@ -427,6 +435,11 @@ pub(super) fn run(
     };
     let typed_name = typed.as_ref().map(|t| t.name.clone());
     let use_models = devices::use_model_noise(&circuit, flicker);
+    if grouping.is_some() && use_models {
+        return Err(crate::outcome::input(
+            "--group-by unsupported for HB model flicker",
+        ));
+    }
     if use_models && (ranked || rf) {
         return Err(
             "PNoise with model flicker supports totals only, without ranking or sideband filters"
@@ -469,7 +482,9 @@ pub(super) fn run(
             "others_psd",
         ])
     }
-    table.columns(columns.into_iter().map(str::to_owned))?;
+    if grouping.is_none() {
+        table.columns(columns.iter().copied().map(str::to_owned))?;
+    }
     let kelvin = deck
         .options
         .get("temp")
@@ -581,6 +596,22 @@ pub(super) fn run(
             }
             (vec![row], total)
         };
+        if let Some(mode) = grouping {
+            if filter.is_some() {
+                return Err(crate::outcome::input(
+                    "--group-by requires all noise sidebands",
+                ));
+            }
+            grouped.add(
+                hz,
+                base_rows[0].clone(),
+                total,
+                powers
+                    .into_iter()
+                    .map(|((owner, _), v)| (super::super::groups::key(deck, mode, &owner.name), v)),
+            );
+            continue;
+        }
         let suffixes = ranking(
             powers,
             top,
@@ -593,6 +624,9 @@ pub(super) fn run(
                 table.row(&format!("{row}{suffix}"));
             }
         }
+    }
+    if grouping.is_some() {
+        grouped.write(table, &columns.join(","))?;
     }
     Ok(())
 }
