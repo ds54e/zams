@@ -775,6 +775,202 @@ fn envelope_cubic_port_mixer_keeps_cross_quadrature_terms() {
     }
 }
 
+fn cubic_metrics(iq: &str, flags: &[&str]) -> Output {
+    let args = [
+        "--engine",
+        "envlp",
+        "--pin-dbm",
+        "-5",
+        "--rs",
+        "40",
+        "--rl",
+        "80",
+        "--harmonics",
+        "3",
+        "--dtau",
+        "2u",
+        "--iq",
+        iq,
+    ];
+    run("cubic.sp", &[&args[..], flags].concat())
+}
+
+// Two tones at bins +/-2 of 16. The cubic adds IM3 at bins +/-6.
+fn two_tone() -> Vec<f64> {
+    (0..16)
+        .map(|n| (std::f64::consts::TAU * n as f64 / 8. + 0.3).cos())
+        .collect()
+}
+
+fn iq_rows(x: &[f64]) -> String {
+    let rows: Vec<_> = x.iter().map(|x| format!("{x},0")).collect();
+    rows.join(";")
+}
+
+const CHANNEL: [&str; 2] = ["--channel", "156250,156250"];
+
+#[test]
+fn envelope_metrics_match_cubic_closed_form() {
+    let x = two_tone();
+    let a = 0.5 * (8. * 40. * 1e-3 * 10f64.powf(-0.5)).sqrt();
+    // The mixer test above derives this peak fundamental.
+    let y: Vec<_> = x
+        .iter()
+        .map(|x| a * x * (2. - 4.5 * (a * x).powi(2)))
+        .collect();
+    let dot = |u: &[f64], v: &[f64]| u.iter().zip(v).map(|(u, v)| u * v).sum::<f64>();
+    let rho2 = dot(&x, &y).powi(2) / (dot(&x, &x) * dot(&y, &y));
+    let gains: Vec<_> = x
+        .iter()
+        .zip(&y)
+        .map(|(x, y)| 20. * (y / x).log10())
+        .collect();
+    let fund = a * (2. - 4.5 * 0.75 * a * a) / 2.;
+    let im3 = 4.5 * a.powi(3) / 8.;
+    let acpr = 10. * (im3 * im3 / (2. * fund * fund)).log10();
+    let expected = [
+        ("evm_rms_percent", 100. * ((1. - rho2) / rho2).sqrt()),
+        ("gain", dot(&x, &y) / dot(&x, &x)),
+        ("gain_phase_deg", 0.),
+        (
+            "am_am_db",
+            gains.iter().copied().fold(f64::MIN, f64::max)
+                - gains.iter().copied().fold(f64::MAX, f64::min),
+        ),
+        ("am_pm_deg", 0.),
+        ("acpr_lower_dbc", acpr),
+        ("acpr_upper_dbc", acpr),
+        ("acpr_worst_dbc", acpr),
+        ("obw_uncertainty_hz", 31250.),
+    ];
+    let args = [&CHANNEL[..], &["--report", "summary", "--format", "json"]].concat();
+    let out = cubic_metrics(&iq_rows(&x), &args);
+    assert!(out.status.success(), "{out:?}");
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let rows = report["rows"].array();
+    assert_eq!(rows.len(), 1);
+    let csv = cubic_metrics(&iq_rows(&x), &args[..4]);
+    let csv = String::from_utf8(csv.stdout).unwrap();
+    let names: Vec<_> = csv.lines().next().unwrap().split(',').collect();
+    assert_eq!(csv.lines().count(), 2);
+    for (name, value) in expected {
+        let i = names.iter().position(|n| *n == name).unwrap();
+        assert!((rows[0].at(i) - value).abs() < 1e-6, "{name} {value} {csv}");
+    }
+
+    // Prepended samples and the drive-off samples do not enter the curve.
+    let padded = [&[0., 0.7][..], &x, &[0.]].concat();
+    let out = cubic_metrics(&iq_rows(&padded), &["--skip", "2", "--report", "am"]);
+    assert!(out.status.success(), "{out:?}");
+    let csv = String::from_utf8(out.stdout).unwrap();
+    let mut lines = csv.lines();
+    assert_eq!(
+        lines.next(),
+        Some("time_s,probe,input,output,gain,phase_deg")
+    );
+    for (n, (x, y)) in x.iter().zip(&y).enumerate() {
+        let row: Vec<_> = lines.next().unwrap().rsplitn(5, ',').collect();
+        let at = |i: usize| row[i].parse::<f64>().unwrap();
+        assert!((at(3) - x.abs()).abs() < 1e-12);
+        assert!((at(2) - y.abs()).abs() < 1e-9);
+        assert!((at(1) - y / x).abs() < 1e-7);
+        assert!(at(0).abs() < 1e-6);
+        let time: f64 = csv
+            .lines()
+            .nth(n + 1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((time - 2e-6 * (n + 2) as f64).abs() < 1e-15);
+    }
+    assert_eq!(lines.next(), None);
+}
+
+#[test]
+fn envelope_metric_limits_set_checks_and_exit_status() {
+    let iq = iq_rows(&two_tone());
+    let plain = cubic_metrics(&iq, &[]);
+    assert!(plain.status.success(), "{plain:?}");
+    for (evm, acpr, code) in [("5", "-20", 0), ("0.1", "-20", 1), ("5", "-90", 1)] {
+        let limits = [&CHANNEL[..], &["--max-evm", evm, "--max-acpr", acpr]].concat();
+        // Limits alone retain the envelope table.
+        let out = cubic_metrics(&iq, &limits);
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(out.stdout, plain.stdout);
+        let out = cubic_metrics(&iq, &[&limits[..], &["--json"]].concat());
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert_eq!(report["schema"].string(), "zams.result/2");
+        assert_eq!(
+            report["status"].string(),
+            if code == 0 { "PASS" } else { "FAIL" }
+        );
+        let metrics = &report["summary"]["envelope_metrics"].array()[0];
+        let checks = report["checks"].array();
+        assert_eq!(checks.len(), 2);
+        for check in checks {
+            let name = check["name"].string();
+            let value = check["value"].number();
+            assert_eq!(value, metrics[name].number());
+            let status = if value > check["max"].number() {
+                "FAIL"
+            } else {
+                "PASS"
+            };
+            assert_eq!(check["status"].string(), status, "{name}");
+        }
+    }
+}
+
+#[test]
+fn envelope_metrics_reject_unusable_records_before_output() {
+    let off_grid = ["--channel", "100k,200k"];
+    let wide = ["--channel", "156250,250k"];
+    for (iq, flags, message) in [
+        ("1,0;0,1", &["--report", "wide"][..], "full, summary or am"),
+        ("1,0;0,1", &["--max-acpr", "-30"], "--channel"),
+        ("1,0;0,1", &["--max-evm", "-1"], "nonnegative"),
+        ("1,0;0,1", &["--max-evm", "NaN"], "non-finite"),
+        (
+            "1,0;0,1",
+            &["--report", "summary", "--skip", "1"],
+            "two samples",
+        ),
+        ("1,0;0,1;1,1", &["--channel", "1,1"], "bin width"),
+        (&iq_rows(&two_tone()), &off_grid, "31250 Hz bin width"),
+        (&iq_rows(&two_tone()), &wide, "adjacent channels"),
+        (
+            "1,0;0,1;1,1;1,0;0,1",
+            &["--channel", "100k,100k"],
+            "power of two",
+        ),
+        ("0,0;0,0", &["--report", "summary"], "drive gain is zero"),
+        ("0,0;1,0", &["--report", "am"], "two nonzero"),
+    ] {
+        let out = cubic_metrics(iq, flags);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(message),
+            "{message}: {out:?}"
+        );
+    }
+    let args = [
+        "--adaptive",
+        "--stop",
+        "12u",
+        "--pwl",
+        "0,1",
+        "--report",
+        "summary",
+    ];
+    let out = envelope_cli("hb", &args);
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("uniform samples"));
+}
+
 #[test]
 fn envelope_iq_rejects_a_seventeenth_harmonic_aliased_to_dc() {
     // K=1 has 17 Newton phases. T17(cos(theta)) is one at every one.

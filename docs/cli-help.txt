@@ -543,6 +543,17 @@ A two-port deck without a SIN drive uses port 1 at --pin-dbm P (default 0 dBm).
 --rs and --rl override port impedances. --probe V(p[,n]) or I(branch) selects
 the output (default port 2 voltage). Each time lists DC then peak cosine phasors
 for harmonics 1..K in volts or amps. time_s is slow time in seconds.
+  --report full|summary|am   Default full. Summary gives one row of modulation metrics per deck
+                             point. Am lists input, output, gain and phase at each driven sample.
+  --channel BW,OFFSET        Adjacent channel power (ACPR) in dBc. BW and OFFSET are in Hz and
+                             must be multiples of 1/(N*dtau) for a power-of-two N samples.
+  --skip N                   Exclude the first N samples from every metric (default 0).
+  --max-evm PCT --max-acpr DBC   Exit 1 above an RMS EVM or worst-side ACPR limit.
+Metrics compare the probe's fundamental with the drive I+jQ on uniform samples. EVM removes
+one fitted complex gain. Gain is in volts or amps per unit drive, with phase relative to a sine
+carrier. am_am_db and am_pm_deg are peak-to-peak gain and phase variation. ACPR and 99 percent
+occupied bandwidth treat the samples as one period, without a window or receive filter.
+With --json, the summary contains envelope_metrics and limits appear in checks.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
@@ -772,6 +783,17 @@ A two-port deck without a SIN drive uses port 1 at --pin-dbm P (default 0 dBm).
 --rs and --rl override port impedances. --probe V(p[,n]) or I(branch) selects
 the output (default port 2 voltage). Each time lists DC then peak cosine phasors
 for harmonics 1..K in volts or amps. time_s is slow time in seconds.
+  --report full|summary|am   Default full. Summary gives one row of modulation metrics per deck
+                             point. Am lists input, output, gain and phase at each driven sample.
+  --channel BW,OFFSET        Adjacent channel power (ACPR) in dBc. BW and OFFSET are in Hz and
+                             must be multiples of 1/(N*dtau) for a power-of-two N samples.
+  --skip N                   Exclude the first N samples from every metric (default 0).
+  --max-evm PCT --max-acpr DBC   Exit 1 above an RMS EVM or worst-side ACPR limit.
+Metrics compare the probe's fundamental with the drive I+jQ on uniform samples. EVM removes
+one fitted complex gain. Gain is in volts or amps per unit drive, with phase relative to a sine
+carrier. am_am_db and am_pm_deg are peak-to-peak gain and phase variation. ACPR and 99 percent
+occupied bandwidth treat the samples as one period, without a window or receive filter.
+With --json, the summary contains envelope_metrics and limits appear in checks.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source

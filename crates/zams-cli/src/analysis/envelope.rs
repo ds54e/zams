@@ -1,6 +1,7 @@
 //! Driven slow-time HB, with a common complex gain on the deck carrier.
 mod iq;
 mod linear;
+mod metrics;
 mod modulation;
 
 use super::{hb, large_signal, required, Flags, LoadedDeck, Result, Table};
@@ -30,6 +31,11 @@ pub(super) const FLAGS: &[&str] = &[
     "--pin-dbm",
     "--rs",
     "--rl",
+    "--report",
+    "--skip",
+    "--channel",
+    "--max-evm",
+    "--max-acpr",
 ];
 
 pub(super) const HELP: &str = "Carrier envelopes: zams rf --engine envlp or zams hb --envelope
@@ -54,7 +60,18 @@ All deck SIN carriers share the gain I+jQ (unit sine becomes I*sin + Q*cos).
 A two-port deck without a SIN drive uses port 1 at --pin-dbm P (default 0 dBm).
 --rs and --rl override port impedances. --probe V(p[,n]) or I(branch) selects
 the output (default port 2 voltage). Each time lists DC then peak cosine phasors
-for harmonics 1..K in volts or amps. time_s is slow time in seconds.";
+for harmonics 1..K in volts or amps. time_s is slow time in seconds.
+  --report full|summary|am   Default full. Summary gives one row of modulation metrics per deck
+                             point. Am lists input, output, gain and phase at each driven sample.
+  --channel BW,OFFSET        Adjacent channel power (ACPR) in dBc. BW and OFFSET are in Hz and
+                             must be multiples of 1/(N*dtau) for a power-of-two N samples.
+  --skip N                   Exclude the first N samples from every metric (default 0).
+  --max-evm PCT --max-acpr DBC   Exit 1 above an RMS EVM or worst-side ACPR limit.
+Metrics compare the probe's fundamental with the drive I+jQ on uniform samples. EVM removes
+one fitted complex gain. Gain is in volts or amps per unit drive, with phase relative to a sine
+carrier. am_am_db and am_pm_deg are peak-to-peak gain and phase variation. ACPR and 99 percent
+occupied bandwidth treat the samples as one period, without a window or receive filter.
+With --json, the summary contains envelope_metrics and limits appear in checks.";
 
 enum Mesh {
     Uniform(f64),
@@ -120,6 +137,10 @@ pub(super) fn run(
     }
     let (fund, k) = hb::prepare(deck, flags)?;
     let mesh = Mesh::read(flags, fund, card)?;
+    let options = metrics::Options::read(flags)?;
+    if options.is_some() && matches!(mesh, Mesh::Adaptive(..)) {
+        return Err("envelope metrics require uniform samples, not --adaptive".into());
+    }
     let (dt, max_step) = match mesh {
         Mesh::Uniform(dt) => (dt, dt),
         Mesh::Adaptive(_, opt) => (opt.initial_step, opt.max_step),
@@ -185,6 +206,9 @@ pub(super) fn run(
         (trace.times, gains, trace.points, Some(trace.work))
     } else {
         let gains = modulation.samples(flags, dt, limit)?;
+        if let Some(options) = &options {
+            options.check_record(gains.len(), dt)?;
+        }
         let traits = circuit.traits();
         let (trace, work) = if !(traits.nl_charge || traits.nl_static || traits.osdi) {
             let (trace, work) = linear::solve(&circuit, fund, k, dt, &gains)?;
@@ -221,25 +245,36 @@ pub(super) fn run(
         writeln!(table.diagnostics, "envlp outer_steps={outer_steps} rejected_steps={rejected_steps} hb_linear_solves={hb_linear_solves}")?;
     }
     let resistances = deck.resistances(&circuit)?;
-    table.columns(
-        [
-            "time_s",
-            "drive_i",
-            "drive_q",
-            "probe",
-            "harmonic",
-            "frequency_hz",
-            "real",
-            "imag",
-            "amplitude",
-            "phase_deg",
-        ]
-        .map(String::from),
-    )?;
+    let full = options
+        .as_ref()
+        .is_none_or(|o| o.report == metrics::Report::Full);
+    if full {
+        table.columns(
+            [
+                "time_s",
+                "drive_i",
+                "drive_q",
+                "probe",
+                "harmonic",
+                "frequency_hz",
+                "real",
+                "imag",
+                "amplitude",
+                "phase_deg",
+            ]
+            .map(String::from),
+        )?;
+    }
     let probe = hb::quoted(&label, table.json);
     let mut first = true;
-    for ((frame, gain), time) in trace.iter().zip(gains).zip(times) {
+    let mut output = Vec::new();
+    for ((frame, &gain), time) in trace.iter().zip(&gains).zip(times) {
         resistances.check_hb(frame)?;
+        if options.is_some() {
+            // A unit sine has the cosine phasor -j. Remove it to align with I+jQ.
+            let z = hb::differential(&frame.harmonics[1], p, n) * 2.;
+            output.push(Z::new(-z.im, z.re));
+        }
         for (h, block) in frame.harmonics.iter().enumerate() {
             let z = hb::differential(block, p, n) * if h == 0 { 1. } else { 2. };
             let (amp, phase) = if h == 0 {
@@ -249,6 +284,9 @@ pub(super) fn run(
             };
             if !amp.is_finite() {
                 return Err("non-finite envelope readout".into());
+            }
+            if !full {
+                continue;
             }
             let (open, close) = table.delimiters(first);
             writeln!(
@@ -263,6 +301,11 @@ pub(super) fn run(
             )?;
             first = false;
         }
+    }
+    if let Some(options) = &options {
+        options
+            .measure(dt, &gains, &output)?
+            .write(options, &probe, table, rows)?;
     }
     Ok(())
 }
