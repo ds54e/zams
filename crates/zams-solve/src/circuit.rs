@@ -8766,8 +8766,8 @@ struct Workspace {
     condensed_probes: bool,
     restored_probes: bool,
     interior_newton: bool,
-    // Permit unchecked corrections in the first direct Full Newton
-    // iterations. Cleared for the rest of a stage that fails certification.
+    // Stage-wide permission to defer direct Newton, chord and defect checks.
+    // A failed certificate revokes it until the next stage.
     interior_full_newton: bool,
     #[cfg(test)]
     certificates: Certificates,
@@ -10408,11 +10408,7 @@ impl Workspace {
         drop(assembly);
         let elapsed = start.elapsed();
         let mut y = self.newton_scratch.take_iterate();
-        let policy = if self.fast_solve {
-            RankPolicy::InteriorNewton
-        } else {
-            RankPolicy::Strict
-        };
+        let policy = self.chord_rank_policy();
         let Some(Ok(mut metrics)) = self.direct_solve(k, &mut y, policy) else {
             self.newton_scratch.recycle(y);
             return Ok(None);
@@ -10452,9 +10448,19 @@ impl Workspace {
         Ok(Some((y, metrics, norm)))
     }
 
+    // Chords and their defect estimates also require explicit fast mode.
+    fn chord_rank_policy(&self) -> RankPolicy {
+        if self.interior_full_newton && self.fast_solve {
+            RankPolicy::InteriorNewton
+        } else {
+            RankPolicy::Strict
+        }
+    }
+
     // Estimate the charge defect with the last direct tangent, even for a
     // partially latent circuit. Never apply this correction to the candidate.
-    // None means there was no matching tangent and no solve to count.
+    // None means the tangent was unavailable or failed certification,
+    // so there was no defect solve to count.
     fn check_defect(
         &mut self,
         eq: Equation,
@@ -10477,18 +10483,18 @@ impl Workspace {
         let Equation::Transient(k, history) = eq else {
             return None;
         };
+        // A second RHS on the same LU consumes or replaces its candidate.
+        // Certify the correction that produced y before estimating the defect.
+        if !self.certify_full_newton(eq) {
+            return None;
+        }
         let native = self.native.as_ref().unwrap();
         for (i, rhs) in self.rhs.iter_mut().enumerate() {
             let stored = k * (sample.builtin_charge[i] + native.q[i]);
             *rhs = history.get(i).copied().unwrap_or(0.) - stored - sample.flow[i];
         }
         let mut delta = self.newton_scratch.take_iterate();
-        // Only fast solves may reuse the interior policy for this estimate.
-        let policy = if self.fast_solve {
-            RankPolicy::InteriorNewton
-        } else {
-            RankPolicy::Strict
-        };
+        let policy = self.chord_rank_policy();
         let solved = if let Some(lu) = dense {
             let _solve = crate::profiling::Stage::Solve.enter();
             let result = lu.solve_checked_into(&self.matrix, &self.rhs, std::mem::take(&mut delta));
@@ -10561,18 +10567,21 @@ impl Workspace {
     /// failure use checked solves for the remainder of this stage and let
     /// Newton continue, so that a singular tangent reports its own error.
     fn certify_full_newton(&mut self, eq: Equation) -> bool {
+        let Some(lu) = self.sparse.sparse[0]
+            .as_mut()
+            .and_then(|lu| lu.factorization.sparse_numeric())
+            .filter(|lu| lu.has_pending())
+        else {
+            return true;
+        };
         let a = eq.matrix(&self.matrix, &self.projection, self.floating.as_ref());
-        let workers = self.workers;
         // This is deferred linear-solve work. Report it with the solve.
         let start = Instant::now();
         let _stage = crate::profiling::Stage::Solve.enter();
-        let certified = self.sparse.sparse[0]
-            .as_mut()
-            .and_then(|lu| lu.factorization.sparse_numeric())
-            .is_none_or(|lu| {
-                let result = lu.certify_pending(a, workers, RankPolicy::NonlinearNewton);
-                matches!(result, Ok(true))
-            });
+        let certified = matches!(
+            lu.certify_pending(a, self.workers, RankPolicy::NonlinearNewton),
+            Ok(true)
+        );
         self.timing.lu_solve_time += start.elapsed();
         #[cfg(test)]
         let certified = self.certificates.record(certified);

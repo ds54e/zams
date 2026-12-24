@@ -2601,6 +2601,12 @@ impl SparseFactor {
         Ok(())
     }
 
+    pub(crate) fn has_pending(&self) -> bool {
+        // Numeric invalidation can erase an owed correction. Certification
+        // must still run and reject it even when the replay buffer is empty.
+        self.uncertified || !self.csc_candidate.is_empty()
+    }
+
     pub(crate) fn discard_pending(&mut self) {
         self.uncertified = false;
         self.csc_candidate.clear();

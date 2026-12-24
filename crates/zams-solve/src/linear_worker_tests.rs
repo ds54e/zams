@@ -4113,15 +4113,17 @@ fn certify_pending_rejects_deferred_failures_at_convergence() -> Result<()> {
 
         // The isolated pair solves cleanly but has no resolved reference.
         let (a, values) = directed_weak_pair(-0.);
-        let mut f = Factorization::symbolic_sparse(&a, workers, &OnceLock::new())?;
-        let lu = f.sparse_numeric().unwrap();
-        lu.factor_csc(&values)?;
-        lu.solve_csc_deferred(&a, &values, &[2., 1., 0.], workers, &mut x)?;
-        assert_eq!(lu.csc_warning, None);
-        let result = lu.certify_pending(&a, workers, RankPolicy::Strict);
-        assert_eq!(lu.csc_warning, Some(true));
-        assert!(!matches!(result, Ok(true)), "{result:?}");
-        assert!(lu.csc_candidate.is_empty());
+        for policy in [RankPolicy::Strict, newton] {
+            let mut f = Factorization::symbolic_sparse(&a, workers, &OnceLock::new())?;
+            let lu = f.sparse_numeric().unwrap();
+            lu.factor_csc(&values)?;
+            lu.solve_csc_deferred(&a, &values, &[2., 1., 0.], workers, &mut x)?;
+            assert_eq!(lu.csc_warning, None);
+            let result = lu.certify_pending(&a, workers, policy);
+            assert_eq!(lu.csc_warning, Some(true));
+            assert!(!matches!(result, Ok(true)), "{policy:?}: {result:?}");
+            assert!(lu.csc_candidate.is_empty());
+        }
     }
     Ok(())
 }

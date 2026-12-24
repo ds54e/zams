@@ -2367,6 +2367,64 @@ mod tests {
     }
 
     #[test]
+    fn defect_must_certify_the_pending_newton_correction_first() -> Result<()> {
+        let c = limiter_bank()?;
+        let history = [1280. / 32768.];
+        let (x, report) = c
+            .factored_stage(1., &[-0.], 1., &history, &Backend::Sparse, &mut None)
+            .map_err(|e| e.cause)?;
+        let mut w = c.workspace.lock().unwrap();
+        let eq = Equation::Transient(1., &history);
+        let balance = report.balance.unwrap();
+        for fast in [false, true] {
+            // A strict defect would discard the candidate, a fast one
+            // would replace it. Neither may run after a rejected correction.
+            w.fast_solve = fast;
+            w.interior_full_newton = true;
+            w.rhs.fill(1.);
+            w.direct_solve(1., &mut Vec::new(), RankPolicy::InteriorNewton)
+                .unwrap()?;
+            w.certificates.inject = 1;
+            let rejected = w.certificates.rejected;
+            assert_eq!(w.check_defect(eq, &balance, &x, |_, _, _| true), None);
+            assert_eq!(w.certificates.rejected, rejected + 1);
+            assert_eq!(w.rhs, [1.]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_certificate_disables_fast_chords_and_defects_for_stage() -> Result<()> {
+        let c = limiter_bank()?;
+        let history = [1280. / 32768.];
+        let (x, report) = c
+            .factored_stage(1., &[-0.], 1., &history, &Backend::Sparse, &mut None)
+            .map_err(|e| e.cause)?;
+        let mut w = c.workspace.lock().unwrap();
+        let eq = Equation::Transient(1., &history);
+        w.fast_solve = true;
+        w.interior_full_newton = true;
+        assert_eq!(w.chord_rank_policy(), RankPolicy::InteriorNewton);
+        w.direct_solve(1., &mut Vec::new(), RankPolicy::InteriorNewton)
+            .unwrap()?;
+        w.certificates.inject = 1;
+        assert!(!w.certify_full_newton(eq));
+        assert_eq!(w.chord_rank_policy(), RankPolicy::Strict);
+        assert_eq!(
+            eq.rank_policy(true, w.interior_full_newton, Some(1)),
+            RankPolicy::NonlinearNewton
+        );
+        let balance = report.balance.unwrap();
+        assert_eq!(w.check_defect(eq, &balance, &x, |_, _, _| true), Some(true));
+        // A checked defect leaves no certificate or timing work behind.
+        let elapsed = w.timing.lu_solve_time;
+        assert!(w.certify_full_newton(eq));
+        assert_eq!(w.timing.lu_solve_time, elapsed);
+        assert_eq!(w.chord_rank_policy(), RankPolicy::Strict);
+        Ok(())
+    }
+
+    #[test]
     fn certified_sparse_chord_uses_the_checked_defect_once() -> Result<()> {
         let c = limiter_bank()?;
         let history = [1280. / 32768.];
