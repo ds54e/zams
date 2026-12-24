@@ -30,6 +30,15 @@ pub struct Report {
 }
 
 impl Report {
+    pub(super) fn invalid() -> Self {
+        Self {
+            reason: "TUBE_USAGE_INVALID",
+            time_axes_identical: false,
+            events: [0; 2],
+            covered: [false; 2],
+        }
+    }
+
     pub fn exit(&self) -> u8 {
         match self.reason {
             "PASS" => 0,
@@ -221,12 +230,7 @@ fn covers(a: Trace<'_>, b: Trace<'_>, l: Limits, sa: &[bool], sb: &[bool]) -> bo
 }
 
 pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional: bool) -> Report {
-    let mut r = Report {
-        reason: "TUBE_USAGE_INVALID",
-        time_axes_identical: false,
-        events: [0; 2],
-        covered: [false; 2],
-    };
+    let mut r = Report::invalid();
     if !bidirectional
         || !a.valid()
         || !b.valid()

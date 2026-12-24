@@ -395,3 +395,208 @@ fn cli_reports_scoped_json_and_process_status() {
     assert!(!metrics.contains("a_to_b"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[path = "../../../zams-solve/tests/support/json.rs"]
+mod json;
+#[path = "../support/test_dir.rs"]
+mod test_dir;
+
+use json::Json;
+use std::{fs, path::Path};
+
+fn pvt_fixture() -> std::path::PathBuf {
+    let dir = test_dir::create("equiv-pvt");
+    fs::create_dir(dir.join("data")).unwrap();
+    let write = |name: &str, x: Trace<'_>| {
+        let mut w = Writer::new(
+            File::create(dir.join("data").join(name)).unwrap(),
+            &["time_s".into(), "out".into()],
+        )
+        .unwrap();
+        for (&t, &v) in x.t.iter().zip(x.v) {
+            w.row(&[t * 1e-9, v]).unwrap();
+        }
+        w.finish().unwrap();
+    };
+    write("flat", FLAT);
+    write("pulse", PULSE);
+    let t: Vec<_> = (0..41).map(f64::from).collect();
+    let v: Vec<_> = (0..41).map(|i| [0., 1., 0., -1.][i % 4]).collect();
+    write("clock", Trace { t: &t, v: &v });
+    dir
+}
+
+fn equiv_command(dir: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
+    cmd.current_dir(dir).args([
+        "study",
+        "equiv",
+        "--epsilon-v",
+        "1mV",
+        "--delta-t",
+        "1ns",
+        "--glitch-min-width",
+        "10ps",
+        "--glitch-min-amp",
+        "5mV",
+    ]);
+    cmd
+}
+
+fn pvt(dir: &Path, input: &str, extra: &[&str], exit: i32) -> Json {
+    fs::write(dir.join("data/pvt.json"), input).unwrap();
+    let output = equiv_command(dir)
+        .args(["--pvt", "data/pvt.json"])
+        .args(extra)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(exit), "{output:?}");
+    json::parse(std::str::from_utf8(&output.stdout).unwrap())
+}
+
+#[test]
+fn pvt_preserves_manifest_order_metadata_and_metrics_mode() {
+    let dir = pvt_fixture();
+    let input = r#"{"corners":[
+        {"name":"TT","process":"tt","voltage_v":1.8,"temp_c":27,"a":"flat","b":"flat"},
+        {"name":"SS","process":"ss","voltage_v":1.6,"temp_c":125,"a":"pulse","b":"pulse"},
+        {"name":"FF","process":"ff","voltage_v":2,"temp_c":-40,"a":"clock","b":"clock"}
+    ]}"#;
+    let report = pvt(&dir, input, &[], 0);
+    let r = &report["study_equiv"];
+    assert_eq!(r["mode"].string(), "tube");
+    assert_eq!(
+        r["claim"].string(),
+        "correlation within declared stimulus only"
+    );
+    assert_eq!(r["reason_code"].string(), "PASS");
+    let s = &r["pvt_summary"];
+    assert_eq!(s["total"].number(), 3.);
+    assert_eq!(s["passed"].number(), 3.);
+    assert_eq!(s["failed"].number(), 0.);
+    assert_eq!(s["inconclusive"].number(), 0.);
+    assert!(matches!(s["worst_corner"], Json::Null));
+    let corners = r["corners"].array();
+    assert_eq!(corners.len(), 3);
+    for (c, (name, v, t)) in
+        corners
+            .iter()
+            .zip([("TT", 1.8, 27.), ("SS", 1.6, 125.), ("FF", 2., -40.)])
+    {
+        assert_eq!(c["name"].string(), name);
+        assert_eq!(c["process"].string(), name.to_lowercase());
+        assert_eq!(c["voltage_v"].number(), v);
+        assert_eq!(c["temp_c"].number(), t);
+        assert_eq!(c["reason_code"].string(), "PASS");
+        assert!(matches!(c["time_axes_identical"], Json::True));
+        assert!(matches!(c["a_to_b"], Json::True));
+    }
+    let metrics = pvt(
+        &dir,
+        r#"{"corners":[{"name":"osc","a":"clock","b":"clock"}]}"#,
+        &["--autonomous", "metrics-only"],
+        0,
+    );
+    assert_eq!(metrics["study_equiv"]["mode"].string(), "metrics-only");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pvt_rolls_up_the_first_most_severe_result_and_finishes_the_sweep() {
+    let dir = pvt_fixture();
+    let input = r#"{"corners":[
+        {"name":"TT","a":"flat","b":"flat"},
+        {"name":"SS","a":"flat","b":"pulse"},
+        {"name":"FF","a":"pulse","b":"pulse"}
+    ]}"#;
+    let report = pvt(&dir, input, &[], 1);
+    let r = &report["study_equiv"];
+    assert_eq!(r["reason_code"].string(), "UNMATCHED_GLITCH");
+    assert_eq!(r["pvt_summary"]["worst_corner"].string(), "SS");
+    assert_eq!(r["pvt_summary"]["failed"].number(), 1.);
+    assert_eq!(r["pvt_summary"]["passed"].number(), 2.);
+    assert!(matches!(
+        r["corners"].array()[1]["time_axes_identical"],
+        Json::False
+    ));
+    let mixed = input.replace(
+        r#""FF""#,
+        r#""missing","a":"absent","b":"flat"},{"name":"FF""#,
+    );
+    let report = pvt(&dir, &mixed, &["--rnm-side", "b"], 3);
+    let r = &report["study_equiv"];
+    assert_eq!(r["reason_code"].string(), "TUBE_USAGE_INVALID");
+    assert_eq!(r["pvt_summary"]["worst_corner"].string(), "missing");
+    assert_eq!(r["pvt_summary"]["inconclusive"].number(), 1.);
+    assert_eq!(r["corners"].array()[3]["reason_code"].string(), "PASS");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pvt_rejects_conflicts_bad_schema_and_nonregular_inputs() {
+    let dir = pvt_fixture();
+    let valid = r#"{"corners":[{"name":"x","a":"flat","b":"flat"}]}"#;
+    let invalid = |input, extra: &[&str]| {
+        let r = pvt(&dir, input, extra, 3);
+        assert_eq!(
+            r["study_equiv"]["reason_code"].string(),
+            "TUBE_USAGE_INVALID"
+        );
+    };
+    for flag in ["--a", "--b"] {
+        invalid(valid, &[flag, "data/flat"]);
+    }
+    for input in [
+        r#"{"corners":[]}"#,
+        r#"{"corners":[{"name":"x","a":"flat","b":"flat"},{"name":"x","a":"flat","b":"flat"}]}"#,
+        r#"{"corners":[{"name":"","a":"flat","b":"flat"}]}"#,
+        r#"{"corners":[{"name":"x","a":"flat","b":"flat","extra":0}]}"#,
+        r#"{"corners":[{"name":"x","a":"flat","b":"flat","\u0061":"flat"}]}"#,
+        r#"{"corners":[{"name":"x","a":"flat","b":"flat"}],"extra":0}"#,
+        r#"{"corners":[{"name":"x","a":"flat","b":"."}]}"#,
+    ] {
+        invalid(input, &[]);
+    }
+    let long = valid.replace('x', &"x".repeat(257));
+    invalid(&long, &[]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn pvt_and_single_pair_reject_fifos_without_a_writer() {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let dir = pvt_fixture();
+    assert!(Command::new("mkfifo")
+        .arg(dir.join("pipe"))
+        .status()
+        .unwrap()
+        .success());
+    for args in [&["--pvt", "pipe"][..], &["--a", "data/flat", "--b", "pipe"]] {
+        let mut child = equiv_command(&dir)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(5) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("blocked opening FIFO");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(
+            json::parse(std::str::from_utf8(&out.stdout).unwrap())["study_equiv"]["reason_code"]
+                .string(),
+            "TUBE_USAGE_INVALID"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
