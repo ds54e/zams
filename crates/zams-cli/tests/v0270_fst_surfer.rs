@@ -22,15 +22,23 @@ fn trace(dir: &Path) {
     w.finish().unwrap();
 }
 
-fn gtk(dir: &Path) -> String {
-    let gtk = [
+fn gtk(dir: &Path) -> Option<String> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let Some(gtk) = [
         "/usr/share/verilator/include/gtkwave",
         "/usr/local/share/verilator/include/gtkwave",
     ]
     .into_iter()
     .map(Path::new)
-    .find(|p| p.join("fstapi.c").is_file())
-    .expect("install Verilator with fstapi");
+    .find(|p| p.join("fstapi.c").is_file()) else {
+        if std::env::var("CI").is_ok() || std::env::var("ZAMS_REQUIRE_FSTAPI").as_deref() == Ok("1")
+        {
+            panic!("install Verilator with fstapi");
+        }
+        return None;
+    };
     let reader = dir.join("reader");
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/v0270_fst_surfer/reader.c");
     assert!(Command::new("cc")
@@ -54,7 +62,7 @@ fn gtk(dir: &Path) -> String {
         .output()
         .unwrap();
     assert!(out.status.success());
-    String::from_utf8(out.stdout).unwrap()
+    Some(String::from_utf8(out.stdout).unwrap())
 }
 
 fn transitions(s: &str) -> Vec<&str> {
@@ -67,11 +75,12 @@ fn transitions(s: &str) -> Vec<&str> {
 fn fstapi_decodes_every_transition() {
     let dir = test_dir::create("four-state");
     trace(&dir);
-    let output = gtk(&dir);
-    assert_eq!(
-        transitions(&output),
-        transitions("0 1 x\n0 2 10xz\n7 1 z\n7 2 0110\n19 1 1\n19 2 z01x\n28 1 0\n28 2 1010")
-    );
+    if let Some(output) = gtk(&dir) {
+        assert_eq!(
+            transitions(&output),
+            transitions("0 1 x\n0 2 10xz\n7 1 z\n7 2 0110\n19 1 1\n19 2 z01x\n28 1 0\n28 2 1010")
+        );
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -103,6 +112,9 @@ for handle, name, width in [(1, "q", 1), (2, "bus", 4)]:
         String::from_utf8_lossy(&out.stderr)
     );
     let decoded = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(transitions(&decoded), transitions(&gtk(&dir)));
+    assert_eq!(
+        transitions(&decoded),
+        transitions(&gtk(&dir).expect("install Verilator with fstapi"))
+    );
     fs::remove_dir_all(dir).unwrap();
 }
