@@ -505,6 +505,14 @@ impl Circuit {
         Ok(terms)
     }
 
+    /// Validate a driven single-tone deck without computing the bias or orbit.
+    pub fn check_hb_drive(&self, f0: f64, k: usize) -> Result<()> {
+        if let Some(control) = self.hb_transient_control {
+            return Err(error(format!("harmonic balance does not support {control}")));
+        }
+        self.hb_forcing(f0, k)
+    }
+
     fn hb_forcing(&self, f0: f64, k: usize) -> Result<()> {
         driven_grid(self.core.has_behavioral_sources, f0, k, 1)?;
         self.hb_drives([f0], [k])?;

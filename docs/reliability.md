@@ -5,7 +5,7 @@
 For a synthetic standard normal, use a deck with `V1 out 0 {agauss(0,1,1)}` and `R1 out 0 1k`. Put a title on the first line. Run the following in the directory containing the deck.
 
 ```sh
-zams pvt mc --high-sigma --netlist normal.sp --analysis dc --probe 'v(out)' \
+zams study mc --high-sigma --netlist normal.sp --analysis dc --probe 'v(out)' \
   --spec 'v(out) < 6' --runs 4096 --seed 34 --threads 4 --campaign rare
 ```
 

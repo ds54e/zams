@@ -77,12 +77,16 @@ impl<'a> Pending<'a> {
         let Some((path, _, deck)) = self.0.filter(|&(_, time, _)| sim.time >= time) else {
             return Ok(());
         };
-        let stage = Scratch::in_dir(path.parent().ok_or("missing checkpoint directory")?)?;
+        let stage = Scratch::in_dir(path.parent().ok_or("missing checkpoint directory")?)
+            .map_err(crate::outcome::output)?;
         let tmp = stage.0.join("state");
         let mut context = deck.startup_identity(&sim.circuit)?;
         context.extend(measure::checkpoint::encode(readings)?);
-        sim.save_analog_with_context(fs::File::create(&tmp)?, &context)?;
-        zams_cli::publish::replace_regular(&tmp, path)?;
+        sim.save_analog_with_context(
+            fs::File::create(&tmp).map_err(crate::outcome::output)?,
+            &context,
+        )?;
+        zams_cli::publish::replace_regular(&tmp, path).map_err(crate::outcome::output)?;
         let _ = writeln!(
             std::io::stderr(),
             "saved analog checkpoint at {:.17e} s",

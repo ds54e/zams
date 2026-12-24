@@ -19,13 +19,13 @@ fn write_noise(
     let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
     let mut plot = raw::noise_plot("Zams noise", output.encoding, &[], &rows);
     plot.analysis = analysis;
-    Ok(raw::write_raw_plots_atomic(output.path, &[plot])?)
+    raw::write_raw_plots_atomic(output.path, &[plot]).map_err(crate::outcome::output)
 }
 
 fn write_stb(output: RawOutput<'_>, points: &[[raw::Sample; 2]]) -> Result<()> {
     let rows: Vec<_> = points.iter().map(|row| row.as_slice()).collect();
     let plot = raw::stb_plot("Zams stability", output.encoding, &rows);
-    Ok(raw::write_raw_plots_atomic(output.path, &[plot])?)
+    raw::write_raw_plots_atomic(output.path, &[plot]).map_err(crate::outcome::output)
 }
 
 pub(super) fn sweep_override(flags: &Flags) -> bool {
@@ -228,7 +228,7 @@ fn noise_names(
     for e in deck.elements() {
         let element = || Contributor::element(deck.display_name(&e.name).to_owned());
         let count = match e.kind {
-            'q' => 1,
+            'q' | 'j' => 1,
             'r' if e.args.first().is_some_and(|arg| arg == "table") => 1,
             'd' => {
                 let index = diode;
@@ -331,7 +331,12 @@ pub(super) fn run(
     if flags.contains_key("--periodic") {
         return periodic_stb(deck, flags, table, workers, &freqs);
     }
-    if let Some(pair) = flags.get("--diff-probes") {
+    let pair = deck
+        .stb
+        .as_ref()
+        .filter(|s| command == "stb" && s.probe.contains(','))
+        .map(|s| &s.probe);
+    if let Some(pair) = flags.get("--diff-probes").or(pair) {
         if raw_output(deck, flags)?.is_some() {
             return Err("--raw-out requires a single STB probe".into());
         }
@@ -350,40 +355,31 @@ pub(super) fn run(
         "ac" => {
             let (probes, nodes) = table.waveform_probes(deck, &c, flags, raw::Analysis::Ac)?;
             let mut measures = crate::measure::start(&deck.measures, "ac", &c)?;
-            let points = c.map_ac_frequencies(
-                &freqs,
-                flags
-                    .get("--source")
-                    .map(|s| deck.element_name(s))
-                    .transpose()?,
-                workers,
-                &Backend::Auto,
-                |point| {
-                    (
-                        phasor_row(point.frequency_hz, nodes[0].phasor(|n| ac_value(&point, n))),
-                        nodes[1..]
-                            .iter()
-                            .map(|signal| signal.phasor(|n| ac_value(&point, n)))
-                            .collect::<Vec<_>>(),
-                        crate::measure::ac_readings(&point, &measures),
-                    )
-                },
-            )?;
-            let mut columns = vec!["frequency_hz".to_owned()];
-            for probe in &probes {
-                let suffix = if probes.len() == 1 {
-                    String::new()
-                } else {
-                    format!("({probe})")
-                };
-                columns.extend([
-                    format!("real({probe})"),
-                    format!("imag({probe})"),
-                    format!("magnitude{suffix}"),
-                    format!("phase_deg{suffix}"),
-                ]);
-            }
-            table.columns(columns)?;
+            let points = c
+                .map_ac_frequencies(
+                    &freqs,
+                    flags
+                        .get("--source")
+                        .map(|s| deck.element_name(s))
+                        .transpose()?,
+                    workers,
+                    &Backend::Auto,
+                    |point| {
+                        (
+                            phasor_row(
+                                point.frequency_hz,
+                                nodes[0].phasor(|n| ac_value(&point, n)),
+                            ),
+                            nodes[1..]
+                                .iter()
+                                .map(|signal| signal.phasor(|n| ac_value(&point, n)))
+                                .collect::<Vec<_>>(),
+                            crate::measure::ac_readings(&point, &measures),
+                        )
+                    },
+                )
+                .map_err(crate::outcome::execution)?;
+            table.columns(ac_columns(&probes))?;
             let mut fields = Vec::with_capacity(1 + 4 * probes.len());
             let mut pairs = Vec::new();
             for (row, additional, readings) in points {
@@ -413,6 +409,7 @@ pub(super) fn run(
         }
         "stb" => {
             let probe = stb_probe(deck, flags)?;
+            c.validate_stb_probe(probe)?;
             let output_file = raw_output(deck, flags)?;
             let mut samples = Vec::new();
             table.columns(
@@ -431,7 +428,7 @@ pub(super) fn run(
                     samples.push([Real(hz), Complex(row[0].unwrap(), row[1].unwrap())]);
                 }
                 table.numeric_row(std::iter::once(Some(hz)).chain(row));
-            })?;
+            }).map_err(crate::outcome::execution)?;
             if let Some(file) = output_file {
                 write_stb(file, &samples)?;
             }
@@ -464,12 +461,13 @@ pub(super) fn run(
                     && (typed_noise.is_some()
                         || c.mos1_noise_indices().next().is_some()
                         || deck.elements().iter().any(|e| {
-                            matches!(e.kind, 'q' | 'd')
+                            matches!(e.kind, 'q' | 'j' | 'd')
                                 || (e.kind == 'r' && e.args.first().is_some_and(|a| a == "table"))
                         }));
                 let limit = if group { usize::MAX } else { k };
-                let ranked =
-                    c.ranked_noise_sweep(&freqs, output, source, limit, workers, &Backend::Auto)?;
+                let ranked = c
+                    .ranked_noise_sweep(&freqs, output, source, limit, workers, &Backend::Auto)
+                    .map_err(crate::outcome::execution)?;
                 table.columns(
                     [
                         "frequency_hz",
@@ -515,7 +513,8 @@ pub(super) fn run(
                 return Ok(());
             }
             let rows = c
-                .noise_sweep_with_workers(&freqs, output, source, workers, &Backend::Auto)?
+                .noise_sweep_with_workers(&freqs, output, source, workers, &Backend::Auto)
+                .map_err(crate::outcome::execution)?
                 .into_iter()
                 .map(|s| [s.frequency_hz, s.output_psd, s.input_psd])
                 .collect::<Vec<_>>();
@@ -532,7 +531,12 @@ pub(super) fn run(
     }
 }
 
-pub(super) fn xf(deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) -> Result<()> {
+pub(super) fn xf(
+    deck: &LoadedDeck,
+    flags: &Flags,
+    table: &mut Table,
+    workers: usize,
+) -> Result<()> {
     let card = deck.rf.xf.as_ref();
     let [p, n] = if let Some(probe) = flags.get("--probe") {
         crate::rf::voltage_nodes(probe)?
@@ -541,12 +545,14 @@ pub(super) fn xf(deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: us
             .0
             .clone()
     };
-    let freqs = prepare_sweep(&deck, "xf", flags)?;
-    let c = circuit(&deck)?;
+    let freqs = prepare_sweep(deck, "xf", flags)?;
+    let c = circuit(deck)?;
     deck.resistances(&c)?.check_implicit_dc(&c)?;
     let output = zams_solve::SensOutput::Voltage(p, n).resolve(&c)?;
-    let xf = c.xf_sweep_with_workers(&freqs, output, workers, &Backend::Auto)?;
-    xf_table(&deck, xf, table)
+    let xf = c
+        .xf_sweep_with_workers(&freqs, output, workers, &Backend::Auto)
+        .map_err(crate::outcome::execution)?;
+    xf_table(deck, xf, table)
 }
 
 fn xf_table(deck: &LoadedDeck, xf: zams_solve::XfTable, table: &mut Table) -> Result<()> {
@@ -640,7 +646,9 @@ fn periodic_stb(
     }
     let circuit = circuit(deck)?;
     let resistances = deck.resistances(&circuit)?;
-    let sim = resistances.start(circuit, config, vec![])?;
+    let sim = resistances
+        .start(circuit, config, vec![])
+        .map_err(crate::outcome::execution)?;
     let orbit = crate::periodic::shoot(&sim, period, flags, &resistances)?;
     let linear_mutual = is_linear_mutual(deck, &sim.circuit);
     let mut report = orbit.pstb_with_workers(
@@ -1156,7 +1164,25 @@ impl StabilityTrace {
     }
 }
 
-fn phasor_row(hz: f64, z: Complex64) -> [f64; 5] {
+pub(crate) fn ac_columns(probes: &[impl std::fmt::Display]) -> Vec<String> {
+    let mut columns = vec!["frequency_hz".to_owned()];
+    for probe in probes {
+        let suffix = if probes.len() == 1 {
+            String::new()
+        } else {
+            format!("({probe})")
+        };
+        columns.extend([
+            format!("real({probe})"),
+            format!("imag({probe})"),
+            format!("magnitude{suffix}"),
+            format!("phase_deg{suffix}"),
+        ]);
+    }
+    columns
+}
+
+pub(crate) fn phasor_row(hz: f64, z: Complex64) -> [f64; 5] {
     [hz, z.re, z.im, z.abs(), z.im.atan2(z.re).to_degrees()]
 }
 

@@ -13,6 +13,7 @@ impl Deck {
 
     fn run(&self, cmd: &str, args: &[&str]) -> Result<String, String> {
         let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .args(matches!(cmd, "four" | "fft").then_some("wave"))
             .args([cmd, "--netlist"])
             .arg(&self.0)
             .args(args)
@@ -80,7 +81,7 @@ Bout out 0 V=v(in)+0.12*v(in)^2+0.4*v(in)^3
         assert!(rows[7][5] <= 0.01, "clean sine THD {}%", rows[7][5]);
     }
     let report = json::parse(&deck.run("sim", &["--json-out", "-"]).unwrap());
-    let spectra = report["four"].array();
+    let spectra = report["runs"].array()[0]["four"].array();
     assert_eq!(spectra.len(), 2);
     assert_eq!(spectra[0]["probe"].string(), "v(out,ref)");
     assert_eq!(spectra[1]["probe"].string(), "i(vin)");
@@ -361,7 +362,7 @@ R1 out 0 1
         close(fundamental.at(5), -90.);
     }
     let report = json::parse(&deck.run("sim", &["--json-out", "-"]).unwrap());
-    let fundamental = &report["four"].array()[0]["harmonics"].array()[1];
+    let fundamental = &report["runs"].array()[0]["four"].array()[0]["harmonics"].array()[1];
     close(fundamental["amplitude"].number(), 0.5e-6);
     close(fundamental["phase_deg"].number(), -90.);
 }
@@ -587,9 +588,9 @@ V2 out a PWL(0 0 .16666666666666666 1 .3333333333333333 0 .5 1 .6666666666666666
             .unwrap()
     };
     let serial = run("1");
-    assert_eq!(serial, run("20"));
+    assert_eq!(serial, crate::result::serial_provenance(&run("20")));
     let table = json::parse(&serial);
-    let h1 = &table["four"].array()[0]["harmonics"].array()[1];
+    let h1 = &table["runs"].array()[0]["four"].array()[0]["harmonics"].array()[1];
     close(h1["amplitude"].number(), 1e-7);
     close(h1["phase_deg"].number(), -90.);
 }

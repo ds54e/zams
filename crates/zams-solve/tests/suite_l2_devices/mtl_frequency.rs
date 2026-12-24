@@ -235,6 +235,8 @@ fn sg13g2_lna_against_refined_ngspice47_debye_ladder() -> Result<()> {
         return Ok(());
     }
     let mut deck = parse_spice_str(include_str!("../support/rlgc/mtl-lna.sp"), Some(&root))?;
+    // Match the SP front end: evaluate the line directly on the frequency grid.
+    deck.frequency_lines = true;
     deck.libraries.push(root.join("osdi/psp103.osdi"));
     let mut b = unsafe { deck.circuit_builder()? };
     for (name, bias) in [("in", 0.8), ("out", 0.)] {

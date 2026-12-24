@@ -1,5 +1,6 @@
 //! Native Zams waveform queries and trace exports.
 mod layout;
+pub(crate) mod npy;
 mod query;
 pub(crate) mod raw;
 pub(crate) mod vcd;
@@ -31,7 +32,7 @@ pub(super) fn zoom(mut args: Vec<String>) -> crate::Result<()> {
         crate::parse_flags(args, &["--wave-in", "--probe", "--start", "--end", "--run"])?
     else {
         writeln!(
-            std::io::stdout(),
+            crate::outcome::stdout(),
             "Usage: zams wave zoom FILE.zwf --probe LABEL --start SEC --end SEC [--run N]"
         )?;
         return Ok(());
@@ -50,14 +51,14 @@ pub(super) fn zoom(mut args: Vec<String>) -> crate::Result<()> {
         crate::number("--end", get("--end")?)?,
     )?;
     let bounds = reader.min_max(column, range.clone())?;
-    writeln!(std::io::stdout(), "samples,min,max")?;
+    writeln!(crate::outcome::stdout(), "samples,min,max")?;
     match bounds {
         Some((min, max)) => writeln!(
-            std::io::stdout(),
+            crate::outcome::stdout(),
             "{},{min:.17e},{max:.17e}",
             range.end - range.start
         )?,
-        None => writeln!(std::io::stdout(), "{},,", range.end - range.start)?,
+        None => writeln!(crate::outcome::stdout(), "{},,", range.end - range.start)?,
     }
     Ok(())
 }

@@ -1,4 +1,7 @@
 // Standalone OSDI host so call-count deltas come only from PSP103.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "osdi_0_4.h"
 #include <assert.h>
 #include <dlfcn.h>

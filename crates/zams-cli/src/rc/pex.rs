@@ -1,5 +1,5 @@
 //! Run the large qualification on its own for a process-wide peak RSS.
-//! cargo test --release -p zams-cli --bin zams rc::pex::qualify_100k -- --exact --nocapture
+//! cargo test --release -p zams-cli --bin zams pdk rc::pex::qualify_100k -- --exact --nocapture
 #[path = "../../../zams-solve/tests/support/pex_mesh.rs"]
 mod pex_mesh;
 

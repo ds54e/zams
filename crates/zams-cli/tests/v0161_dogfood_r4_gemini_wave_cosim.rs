@@ -143,7 +143,7 @@ R2 p 0 1k
         "sim.zwf",
     ]);
     for wave in ["trace.zwf", "sim.zwf"] {
-        let rows = c.ok(&["wave", "slice", wave, "--probe", "v(p)"]);
+        let rows = c.ok(&["wave", "query", wave, "--probe", "v(p)"]);
         assert_eq!(rows.lines().count(), 102);
         assert_eq!(rows.lines().nth(1), Some("0,10"));
         for op in ["MAX v(p)", "FIND v(p) AT=0"] {
@@ -605,7 +605,7 @@ R1 a 0 1k
         close(runs[1]["results"]["h1(v(a))"].number(), 1.);
     }
     assert_eq!(
-        c.ok(&["wave", "slice", "tf.zwf", "--probe", "v(a)"])
+        c.ok(&["wave", "query", "tf.zwf", "--probe", "v(a)"])
             .lines()
             .count(),
         202

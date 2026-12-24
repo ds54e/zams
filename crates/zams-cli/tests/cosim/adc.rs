@@ -319,7 +319,17 @@ fn adc_spectrum_rejects_unknowns_and_bad_apertures() {
             assert!(!out.status.success(), "{backend} accepted {error}");
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(stderr.contains(error), "{backend}: {stderr}");
-            assert!(!b.0.join("cosim.xwf2").exists() && !b.0.join("cosim.events").exists());
+            assert_eq!(
+                b.0.join("cosim.xwf2").exists(),
+                b.0.join("cosim.events").exists()
+            );
+            if b.0.join("cosim.xwf2").exists() {
+                assert_eq!(out.status.code(), Some(4));
+                assert!(b.wave("cosim.xwf2").rows() > 0);
+                for path in ["cosim.xwf2", "cosim.events"] {
+                    std::fs::remove_file(b.0.join(path)).unwrap();
+                }
+            }
         }
     }
 }
@@ -348,7 +358,7 @@ endmodule",
             "--threads",
             threads,
         ];
-        success(b.run(&[&args[..], INPUT].concat()))
+        super::expect_code(b.run(&[&args[..], INPUT].concat()), 5)
     };
     let csv = run("1");
     assert_eq!(csv.matches(",unresolved,,,,,").count(), 2, "{csv}");

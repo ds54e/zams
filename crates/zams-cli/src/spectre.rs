@@ -70,31 +70,25 @@ fn fields(s: &str) -> Result<Vec<&str>> {
 // Check masters even when the structural reader never selects the statement.
 pub(crate) fn check_master(text: &str, declared: impl Fn(&str) -> bool) -> Result<()> {
     let (cmd, args) = split(text);
-    if split(args).0 == "pss" || cmd == "pss" && !args.starts_with('(') {
+    if (split(args).0 == "pss" || cmd == "pss" && !args.starts_with('('))
+        && !args.replace(' ', "").contains("harms=")
+    {
         return Err("unsupported Spectre analysis pss".into());
     }
-    if matches!(
-        cmd,
-        "simulator"
-            | "global"
-            | "parameters"
-            | "inline"
-            | "subckt"
-            | "ends"
-            | "model"
-            | "include"
-            | "ic"
-            | "nodeset"
-            | "save"
-            | "statistics"
-            | "vary"
-            | "correlate"
-            | "alter"
-            | "altergroup"
-    ) || matches!(
-        split(args).0,
-        "options" | "sweep" | "alter" | "altergroup" | "altergroup{"
-    ) || args.ends_with('{')
+    use crate::cards::vocabulary::*;
+    if lookup(
+        cmd.trim_end_matches('{'),
+        Dialect::Spectre,
+        Scope::Statement,
+    )
+    .is_some()
+        || lookup(
+            split(args).0.trim_end_matches('{'),
+            Dialect::Spectre,
+            Scope::Named,
+        )
+        .is_some()
+        || args.ends_with('{')
         || matches!(cmd, "{" | "}")
     {
         return Ok(());
@@ -111,6 +105,47 @@ pub(crate) fn check_master(text: &str, declared: impl Fn(&str) -> bool) -> Resul
         return Err(format!("unknown or unsupported Spectre master {master}").into());
     }
     Ok(())
+}
+
+// Lower embedded SPICE before handing the mixed hierarchy to the solver.
+// Keep native metadata and the physical origin of every expanded vector.
+fn lower_spice(lines: &mut Vec<input::Line>, inputs: &mut BTreeSet<PathBuf>) -> Result<bool> {
+    let ac = lines.iter().find_map(|line| {
+        let (cmd, args) = split(&line.text);
+        (line.spice && cmd.eq_ignore_ascii_case(".ac")).then(|| args.to_owned())
+    });
+    let mut expanded = vec![];
+    let mut changed = false;
+    for (index, line) in lines.iter_mut().enumerate().filter(|(_, l)| l.spice) {
+        if !line.text.starts_with(['.', 'v', 'V', 'i', 'I']) {
+            continue;
+        }
+        let mut card = SpiceLine {
+            text: line.text.clone(),
+            source: Some(line.origin.clone()),
+        };
+        if let Some(sources) =
+            crate::cards::commercial::lower_card(&mut card, ac.as_deref(), inputs)?
+        {
+            expanded.push((index, sources));
+        }
+        crate::front::analysis_cards::compat_options(&mut card)?;
+        if line.text != card.text {
+            line.text = card.text;
+            changed = true;
+        }
+    }
+    changed |= !expanded.is_empty();
+    for (i, sources) in expanded.into_iter().rev() {
+        let origin = lines[i].origin.clone();
+        lines.splice(
+            i..=i,
+            sources
+                .into_iter()
+                .map(|s| input::Line::directive(s.text, origin.clone())),
+        );
+    }
+    Ok(changed)
 }
 
 fn is_parameters(text: &str) -> bool {
@@ -357,6 +392,7 @@ struct SpAnalysis {
 }
 
 pub struct Template {
+    info: InfoCards,
     pub(super) epoch: Option<usize>,
     variant_by_point: Vec<usize>,
     // Later control plots can cover a subset of the Cartesian grid.
@@ -450,11 +486,25 @@ impl Template {
             &mut cards.inputs,
             BTreeMap::new(),
             cards.preloaded.campaign.as_deref(),
-            cards.invocation.command == Some("compat"),
+            cards.invocation.sequential || cards.invocation.command == Some("compat"),
         )?;
         cards.control.present = flat.control.present;
         if let Some(inventory) = flat.conditions.inventory.take() {
             cards.original_cards = inventory;
+            if cards.invocation.sequential {
+                // Check syntax independently of branch selection. Values and
+                // device identities still bind in the selected environment.
+                for card in &cards.original_cards {
+                    let line = &card.line;
+                    let (name, args) = split(&line.text);
+                    if name.eq_ignore_ascii_case(".model") {
+                        crate::front::validate_model(line, args)?;
+                    } else if !card.spice && split(args).0 == "pss" {
+                        check_master(&line.text, |_| false)
+                            .map_err(|e| crate::front::located(line, e))?;
+                    }
+                }
+            }
         }
         if flat.conditions.path.is_empty() {
             cards.cosim_config = merge_config(cards.cosim_config.take(), flat.amsd.take())?;
@@ -480,7 +530,7 @@ impl Template {
         // Batch needs the analysis kind before lowering sources or selecting
         // sweep rows. Expand overlays once, then bind each declaration in
         // its own environment, just as a single-analysis command would.
-        if crate::batch_plan::sequential()
+        if cards.invocation.sequential
             && flat.conditions.path.is_empty()
             && !flat.control.present
             && (flat.lines.iter().any(|l| !l.spice)
@@ -492,8 +542,8 @@ impl Template {
                 .iter()
                 .any(|l| l.spice && split(&l.text).0.eq_ignore_ascii_case(".four"))
         {
-            let mut compile = |epoch, lines: Vec<input::Line>| {
-                alter::batch_analyses(&lines, |mut run, kind, selected| {
+            let mut compile = |epoch, lines: &[input::Line]| {
+                alter::batch_analyses(lines, |mut run, kind, selected| {
                     let mut point = crate::cards::Cards {
                         analysis: Some(kind.into()),
                         cosim_config: cards.cosim_config.clone(),
@@ -519,14 +569,28 @@ impl Template {
             };
             if has_alters {
                 alter::epochs(flat, None, None, |index, lines, _| {
-                    compile(Some(index), lines)
+                    compile(Some(index), &lines)
                 })?;
             } else {
-                compile(None, flat.lines)?;
+                compile(None, &flat.lines)?;
+                if cards.spectre_batch.is_empty() {
+                    Self::read_lines(flat.lines, dir, None, None, wanted, false, cards)?;
+                }
             }
             return Ok(true);
         }
         if !flat.conditions.path.is_empty() {
+            if cards.invocation.sequential && !flat.control.present {
+                alter::batch_analyses(&flat.lines, |mut kind, _, lines| {
+                    if kind == crate::cards::Analysis::Dc
+                        && lines.iter().any(|l| !l.spice && split(&l.text).1 == "dc")
+                    {
+                        kind = crate::cards::Analysis::Op
+                    }
+                    cards.structural_analyses.push(kind);
+                    Ok(())
+                })?;
+            }
             structural::compile(src, path, dir, wanted, flat, &runs, cards)?;
         } else if runs.len() > 1 {
             for (plot, lines) in input::plots(flat.lines, &runs) {
@@ -586,11 +650,62 @@ impl Template {
         if epoch.is_none() {
             parameters::validate(&lines)?;
         }
-        let mut saved = false;
+        let mut saved = lower_spice(&mut lines, &mut cards.inputs)?;
         let mut depth = sweep::ScopeDepth::default();
         for line in &mut lines {
             let top = depth.top_level(line);
             let (cmd, args) = split(&line.text);
+            if !line.spice && split(args).0 == "options" {
+                let mut opts = front::Params::read(&fields(split(args).1)?)?.0;
+                use crate::cards::vocabulary::*;
+                for key in ["rforce", "pivrel"] {
+                    if let Some(v) = opts.remove(key) {
+                        if !number(&v).is_ok_and(|v| v > 0. && v.is_finite()) {
+                            return Err(format!(
+                                "{}: {key} must be finite and positive",
+                                line.origin
+                            )
+                            .into());
+                        }
+                        if lookup(key, Dialect::Spectre, Scope::Option)
+                            .is_some_and(|r| r.disposition == Disposition::Advisory)
+                        {
+                            crate::front::warn_option_once(
+                                cards,
+                                format!("{}: {key} has no Zams solver equivalent", line.origin),
+                            );
+                        }
+                    }
+                }
+                if let Some(mode) = opts.remove("save") {
+                    match mode.as_str() {
+                        "all" | "allpub" => {
+                            for key in ["op", "dc", "tran", "ac", "hb", "pss"] {
+                                cards
+                                    .saves
+                                    .entry(key.into())
+                                    .or_default()
+                                    .control_save("allv", &line.origin);
+                            }
+                        }
+                        "selected" => {}
+                        _ => return Err(format!("{}: unsupported save={mode}", line.origin).into()),
+                    }
+                }
+                line.text = if opts.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "{cmd} options {}",
+                        opts.iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                };
+                saved = true;
+                continue;
+            }
             if line.spice || cmd != "save" {
                 continue;
             }
@@ -598,18 +713,23 @@ impl Template {
                 return Err(format!("{}: expected top-level save NODE ...", line.origin).into());
             }
             for node in args.split_whitespace() {
-                if node.contains([':', '=', '*', '(', ')', ',']) {
-                    return Err(format!(
-                        "{}: unsupported save selector {node}, specify a node name",
-                        line.origin
-                    )
-                    .into());
-                }
-                for analysis in ["dc", "op", "ac", "tran"] {
-                    cards.saves.entry(analysis.into()).or_default().insert(
-                        format!("v({})", node.to_ascii_lowercase()),
-                        format!("{}: save", line.origin),
-                    );
+                let signal = if let Some(branch) =
+                    node.strip_suffix(":p").or_else(|| node.strip_suffix(":1"))
+                {
+                    format!("i({branch})")
+                } else if node == "*" {
+                    "allv".into()
+                } else if node.contains([':', '=', '*', '(', ')', ',']) {
+                    return Err(format!("{}: unsupported save selector {node}", line.origin).into());
+                } else {
+                    format!("v({node})")
+                };
+                for analysis in ["dc", "op", "ac", "tran", "hb", "pss"] {
+                    cards
+                        .saves
+                        .entry(analysis.into())
+                        .or_default()
+                        .control_save(&signal, &line.origin);
                 }
             }
             line.text.clear();
@@ -750,7 +870,14 @@ impl Template {
         }
         // A sampled source belongs to one instance, even when multiple
         // instances share its declaration. Bind it during specialization.
-        let conditional = swaps.is_some()
+        let spice_hierarchy = lines.iter().any(|l| {
+            let (cmd, args) = split(&l.text);
+            l.spice
+                && (crate::cards::commercial::hierarchy_option(cmd, args)
+                    || cmd.eq_ignore_ascii_case(".subckt"))
+        });
+        let conditional = spice_hierarchy
+            || swaps.is_some()
             || scoped_global
             || cards.sampled_source.is_some()
             || guarded
@@ -760,6 +887,9 @@ impl Template {
             .transpose()?;
         if let Some(layout) = &mut sampling {
             layout.hierarchy.campaign = cards.preloaded.campaign.clone();
+            if spice_hierarchy || guarded {
+                layout.hierarchy.warnings = Some(cards.option_warnings.clone());
+            }
             layout.hierarchy.swaps = swaps;
             layout.hierarchy.deferred_views = deferred_views;
         }
@@ -786,35 +916,6 @@ impl Template {
             });
             changed = true;
         }
-        let mut depth = sweep::ScopeDepth::default();
-        let mut selected = Vec::with_capacity(lines.len());
-        for line in lines {
-            let top = depth.top_level(&line);
-            let (name, args) = split(&line.text);
-            if !line.spice && name == "save" && top {
-                let signals = crate::front::comma_fields(args)?;
-                if signals.is_empty() {
-                    return Err(format!("{}: missing save signals", line.origin).into());
-                }
-                for analysis in ["op", "dc", "tran", "ac"] {
-                    let set = cards.saves.entry(analysis.into()).or_default();
-                    for signal in &signals {
-                        if let Some(branch) = signal
-                            .strip_suffix(":p")
-                            .or_else(|| signal.strip_suffix(":1"))
-                        {
-                            set.control_save(&format!("i({branch})"), &line.origin);
-                        } else {
-                            set.control_save(signal, &line.origin);
-                        }
-                    }
-                }
-                changed = true;
-                continue;
-            }
-            selected.push(line);
-        }
-        let lines = selected;
         let mut template = Self::compile_lines(
             &lines,
             &mut cards.inputs,
@@ -865,6 +966,18 @@ impl Template {
         let mut device_lines = std::borrow::Cow::Borrowed(lines);
         let shadowed_dc = declarations.shadowed_dc(lines)?;
         for (index, line) in lines.iter().enumerate() {
+            if !line.spice {
+                if let Some(text) =
+                    front::behavior(&line.text, |name| declarations.declared(index, name))
+                        .map_err(|e| located(Some(&line.origin), e))?
+                {
+                    device_lines.to_mut()[index] =
+                        input::Line::directive(text, line.origin.clone());
+                    spice_devices.insert(index);
+                    changed = true;
+                    continue;
+                }
+            }
             if shadowed_dc.contains(&index) {
                 changed = true;
                 continue;
@@ -1120,9 +1233,11 @@ impl Template {
                     origins.push(None);
                     spice = true;
                 }
-                text.push_str(&params);
-                text.push('\n');
-                origins.push(Some(line.origin.clone()));
+                for param in params.lines() {
+                    text.push_str(param);
+                    text.push('\n');
+                    origins.push(Some(line.origin.clone()));
+                }
             }
         }
         let compile = |src: &str| compile_solver(src, dir, &origins);
@@ -1179,6 +1294,7 @@ impl Template {
             noise_origin,
             measurements,
             four,
+            info: declarations.info,
             startup: declarations.startup,
             spice_devices: (!spice_devices.is_empty())
                 .then(|| sampling::Hierarchy::new(&device_lines, Some(&spice_devices)))
@@ -1731,6 +1847,63 @@ fn remap(origins: &[Option<SourceLine>], err: impl Display) -> Box<dyn std::erro
         }
     }
     error(s)
+}
+
+#[derive(Default)]
+struct InfoCards {
+    cards: BTreeMap<String, crate::analysis::info::Kind>,
+    grid: Option<(String, Option<String>)>,
+}
+
+impl Template {
+    pub(crate) fn bind_info(
+        &self,
+        deck: &mut SpiceDeck,
+        command: Option<&str>,
+    ) -> Result<Option<crate::analysis::info::Request>> {
+        let cards = &self.info.cards;
+        if cards.is_empty() && self.info.grid.is_none() {
+            return Ok(None);
+        }
+        let mut times = vec![];
+        let target = if let Some((tag, name)) = &self.info.grid {
+            if command != Some("sim") {
+                return Err("infotimes requires sim --info-out".into());
+            }
+            let grid = grid_model(deck, tag, "infotimes")?.ok_or("missing infotimes grid")?;
+            if !grid.strings.is_empty() {
+                return Err("non-numeric infotimes".into());
+            }
+            let stop = deck.tran.ok_or("infotimes requires tran")?.1;
+            for (_, t) in grid.numeric {
+                if !t.is_finite() || t.is_sign_negative() || t > stop {
+                    return Err(format!("infotimes {t} outside [0, {stop}]").into());
+                }
+                times.push(t);
+            }
+            times.sort_by(f64::total_cmp);
+            times.dedup();
+            name.as_ref()
+        } else {
+            if command != Some("op") {
+                return Err("info requires op or sim with tran infotimes".into());
+            }
+            None
+        };
+        let kind = match target {
+            Some(name) => *cards
+                .get(name)
+                .ok_or_else(|| format!("unresolved infoname {name}"))?,
+            None => *cards
+                .values()
+                .next()
+                .ok_or("infotimes requires an info card")?,
+        };
+        if cards.len() != 1 {
+            return Err("multiple info cards cannot share one report".into());
+        }
+        Ok(Some(crate::analysis::info::Request { kind, times }))
+    }
 }
 
 #[cfg(test)]

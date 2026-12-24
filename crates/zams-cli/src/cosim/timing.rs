@@ -9,7 +9,8 @@ pub(super) struct Request {
     pub name: String,
     pub pins: [String; 2], // data, clock
     pub edges: [Option<bool>; 2],
-    pub limits_ps: [f64; 2], // setup, hold
+    pub limits_ps: [Option<f64>; 2],
+    pub report_only: bool, // setup, hold
 }
 
 fn labels(name: &str) -> impl Iterator<Item = String> + '_ {
@@ -84,7 +85,8 @@ impl History {
 pub(super) struct Check {
     name: String,
     signals: [Signal; 2],
-    limits: [PhysTime; 2],
+    limits: [Option<PhysTime>; 2],
+    binding: bool,
     physical: History,
     wire: History,
     pending: Vec<(PhysTime, usize)>,
@@ -104,7 +106,11 @@ impl Check {
         Ok(Self {
             name: req.name.clone(),
             signals: [signal(0)?, signal(1)?],
-            limits: [limit(req.limits_ps[0])?, limit(req.limits_ps[1])?],
+            limits: [
+                req.limits_ps[0].map(limit).transpose()?,
+                req.limits_ps[1].map(limit).transpose()?,
+            ],
+            binding: !req.report_only,
             physical: Default::default(),
             wire: Default::default(),
             pending: vec![],
@@ -202,11 +208,43 @@ impl Check {
 
     pub fn report(&self, tick: Tick) -> impl Iterator<Item = (String, Option<f64>)> + '_ {
         labels(&self.name).zip([&self.physical, &self.wire].into_iter().flat_map(move |h| {
-            h.gap
-                .into_iter()
-                .zip(self.limits)
-                .map(move |(gap, limit)| gap.map(|g| g.diff_sec(limit, tick.seconds())))
+            h.gap.into_iter().zip(self.limits).map(move |(gap, limit)| {
+                gap.map(|g| g.diff_sec(limit.unwrap_or(PhysTime(0)), tick.seconds()))
+            })
         }))
+    }
+
+    pub fn verdicts(&self, tick: Tick) -> Vec<crate::outcome::Check> {
+        use crate::{outcome::Check, Exit};
+        let mut checks = Vec::new();
+        for (domain, h) in [("physical", &self.physical), ("wire", &self.wire)] {
+            if domain == "physical" && self.wire_only() {
+                continue;
+            }
+            for (i, kind) in ["setup", "hold"].into_iter().enumerate() {
+                let Some(limit) = self.limits[i] else {
+                    continue;
+                };
+                let gap = h.gap[i];
+                let exit = match gap {
+                    Some(g) if g < limit => Exit::Fail,
+                    Some(_) => Exit::Ok,
+                    None => Exit::Inconclusive,
+                };
+                let mut check =
+                    Check::new(format!("{}_{}_{}", self.name, domain, kind), kind, exit);
+                check.binding = self.binding;
+                check.unit = Some("s");
+                check.value = gap.map(|g| g.diff_sec(PhysTime(0), tick.seconds()));
+                check.min = Some(limit.diff_sec(PhysTime(0), tick.seconds()));
+                check.margin = gap.map(|g| g.diff_sec(limit, tick.seconds()));
+                if gap.is_none() {
+                    check.reason = Some("no qualifying edge pair".into())
+                }
+                checks.push(check);
+            }
+        }
+        checks
     }
 
     pub fn save(&self, out: &mut Vec<u8>) {

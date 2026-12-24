@@ -282,7 +282,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ecl_probe_rejects_signals_and_fatal_setup() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = env::temp_dir().join(format!("zams-probe-test-{}", std::process::id()));
         fs::create_dir(&dir)?;
         let exe = dir.join("vacask");
@@ -296,8 +295,7 @@ mod tests {
             "kill -TERM $$",
             "echo 'Fatal error during setup' >&2; exit 1",
         ] {
-            fs::write(&exe, format!("#!/bin/sh\nulimit -c 0\n{failure}\n"))?;
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+            crate::executable::write(&exe, &format!("#!/bin/sh\nulimit -c 0\n{failure}\n"))?;
             let error = probe_ecl(&work, &exe, "bsim4_ecl.osdi").unwrap_err();
             assert!(
                 error.to_string().contains("ECL compatibility probe"),

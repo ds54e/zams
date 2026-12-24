@@ -118,18 +118,14 @@ fn analysis(line: &Line, cells: &BTreeSet<String>) -> Option<&'static str> {
     if kind.eq_ignore_ascii_case("op") {
         return Some("dc");
     }
-    [
-        "dc", "dcmatch", "acmatch", "hbmatch", "tran", "ac", "sp", "stb", "tf", "xf", "pz", "hb",
-        "noise", "pac", "hbac", "hbxf", "hbnoise", "pnoise", "qpac", "qpxf", "sens",
-    ]
-    .into_iter()
-    .find(|k| {
-        if line.spice {
-            kind.eq_ignore_ascii_case(k)
-        } else {
-            kind == *k
-        }
-    })
+    use crate::cards::vocabulary::*;
+    let lower = kind.to_ascii_lowercase();
+    let row = lookup(
+        if line.spice { &lower } else { kind },
+        Dialect::Spectre,
+        Scope::Card,
+    )?;
+    Some(row.name)
 }
 
 pub(super) fn native_analysis<'a>(words: &[&'a str]) -> Option<&'a str> {
@@ -139,8 +135,16 @@ pub(super) fn native_analysis<'a>(words: &[&'a str]) -> Option<&'a str> {
         [_, "tf", rest @ ..] if Params::read(rest).is_ok() => "tf",
         words if let Some(i) = super::front::frequency_analysis(words) => words[i],
         w if let Some(i) = super::dcmatch::keyword(w) => w[i],
-        [_, "envlp", ..] => "envlp",
-        [_, kind @ ("dc" | "op" | "tran" | "hb" | "pac" | "sens"), ..] => kind,
+        [_, kind, ..]
+            if crate::cards::vocabulary::lookup(
+                kind,
+                crate::cards::vocabulary::Dialect::Spectre,
+                crate::cards::vocabulary::Scope::Card,
+            )
+            .is_some() =>
+        {
+            kind
+        }
         _ => return None,
     })
 }
@@ -224,13 +228,26 @@ pub(super) fn batch_analyses(
     if let Some((open, _)) = scope.sweep {
         return Err(format!("{open}: missing closing brace for sweep").into());
     }
+    let mut carrier = None;
     for (i, opening, kind, run) in selected {
+        if matches!(kind, "hb" | "pss") {
+            carrier = Some(i);
+        }
+        let dependency = matches!(kind, "pnoise" | "hbnoise" | "hbxf")
+            .then_some(carrier)
+            .flatten();
         let closing = opening
             .and_then(|_| (i + 1..lines.len()).find(|&j| !lines[j].spice && lines[j].text == "}"));
         let selected = lines
             .iter()
             .enumerate()
-            .filter(|(j, _)| common[*j] || *j == i || Some(*j) == opening || Some(*j) == closing)
+            .filter(|(j, _)| {
+                common[*j]
+                    || Some(*j) == dependency
+                    || *j == i
+                    || Some(*j) == opening
+                    || Some(*j) == closing
+            })
             .map(|(_, l)| l.clone())
             .collect();
         emit(run, kind, selected)?;

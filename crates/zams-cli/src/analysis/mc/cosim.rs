@@ -155,6 +155,18 @@ impl Batch<'_> {
                     };
                     let (values, hashes) = match result {
                         Ok(r) => {
+                            if crate::outcome::json() {
+                                let count = r
+                                    .checks
+                                    .iter()
+                                    .filter(|c| c.exit == crate::Exit::Fail)
+                                    .count();
+                                let mut report = crate::outcome::report();
+                                let field =
+                                    report.fields.entry("map_violations".into()).or_default();
+                                *field = (field.parse::<usize>().unwrap_or_default() + count)
+                                    .to_string();
+                            }
                             if let (Some(counts), Some(trial)) = (&mut writer.counters, r.counters)
                             {
                                 counts.merge(trial);
@@ -356,6 +368,7 @@ pub(in crate::analysis) fn scalar_sweep(
             )?;
             let trial = batch.session.bind(&decks, flags, false, 0)?;
             let result = batch.session.run(&batch.runner, trial, None)?;
+            result.verdicts(Some(point));
             if result
                 .values
                 .iter()

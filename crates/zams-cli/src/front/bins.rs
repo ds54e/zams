@@ -372,7 +372,7 @@ impl Card {
         let (_, args) = split(&line.text);
         let name = split(args).0;
         let (kind, params) = model_parts(args);
-        if ["npn", "pnp", "sw", "csw", "w", "d"]
+        if ["npn", "pnp", "njf", "pjf", "sw", "csw", "w", "d"]
             .iter()
             .any(|k| kind.eq_ignore_ascii_case(k))
         {

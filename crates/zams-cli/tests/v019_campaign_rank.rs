@@ -1,4 +1,6 @@
 //! Gate C7. Exercise the production CLI, including elaboration and projection.
+#[path = "support/analysis_command.rs"]
+mod analysis_command;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -14,7 +16,8 @@ fn run(analysis: &str, deck: &str, probe: &str, options: &[&str]) -> String {
     fs::write(dir.join(file), deck).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&dir)
-        .args([analysis, "--netlist", file, "--probe", probe])
+        .args(analysis_command::args(analysis))
+        .args(["--netlist", file, "--probe", probe])
         .args(options)
         .output()
         .unwrap();

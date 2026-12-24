@@ -41,8 +41,10 @@ impl Fixture {
             .current_dir(&self.0)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let j = json::parse(std::str::from_utf8(&output.stdout).unwrap());
+        assert_eq!(j["exit_code"].number(), 3.);
+        assert!(!j["diagnostics"].array().is_empty());
     }
 
     fn check(&self, cases: &str, expected: &[&str], flags: &[&str]) -> Json {
@@ -73,6 +75,10 @@ impl Fixture {
         // as a distinct, non-numeric sentinel.
         let text = std::str::from_utf8(&output.stdout).unwrap();
         let report = json::parse(&text.replace(":null", r#":"null""#));
+        let Json::Object(mut envelope) = report else {
+            panic!("{text}")
+        };
+        let report = envelope.remove("summary").unwrap();
         assert_eq!(report["failed"].number(), failed as f64, "{output:?}");
         assert_eq!(
             matches!(report["passed"], Json::True),

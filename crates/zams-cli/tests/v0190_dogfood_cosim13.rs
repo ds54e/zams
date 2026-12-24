@@ -56,7 +56,10 @@ impl Bench {
     fn check(&self, args: &[&str], status: &str, code: i32) -> json::Json {
         let text = self.run(&[&["check", "--json"][..], args].concat(), code).0;
         let result = json::parse(&text);
-        assert_eq!(result["cases"].array()[0]["status"].string(), status);
+        assert_eq!(
+            result["summary"]["cases"].array()[0]["status"].string(),
+            status
+        );
         result
     }
 }
@@ -175,7 +178,7 @@ R2 a 0 1k
                 "2",
             ],
         ] {
-            let (_, err) = b.run(&[args, IC, &["--probe", "v(x)"]].concat(), 1);
+            let (_, err) = b.run(&[args, IC, &["--probe", "v(x)"]].concat(), 3);
             assert!(err.contains(card) && err.contains("unsupported"), "{err}");
         }
     }
@@ -188,8 +191,8 @@ fn assertions_require_a_transient_in_op_dc_and_compat_813() {
             "V1 out 0 5\nR1 out 0 1k\n{card}\n.assert v(out) 1.2"
         ));
         assert!(b.run(&["a.sp"], 3).1.contains(".assert"));
-        assert!(b.run(&[mode, "--netlist", "a.sp"], 1).1.contains(".assert"));
-        let text = b.run(&["compat", "a.sp", "--json"], 1).0;
+        assert!(b.run(&[mode, "--netlist", "a.sp"], 3).1.contains(".assert"));
+        let text = b.run(&["compat", "a.sp", "--json"], 3).0;
         assert!(
             text.contains("unsupported") && text.contains("requires .tran"),
             "{text}"
@@ -208,7 +211,7 @@ fn assertions_require_a_transient_in_op_dc_and_compat_813() {
                         "--probe",
                         "v(out)"
                     ],
-                    1
+                    3
                 )
                 .1
                 .contains(".assert"));
@@ -222,7 +225,7 @@ fn campaign_persists_failed_assertions_and_high_sigma_counts_solved_trials_814()
         "V1 out 0 {agauss(1,0.1,1)}\nR1 out 0 1k\n.tran 1n 10n\n.assert v(out) max=1.15",
     );
     let base = &[
-        "pvt",
+        "study",
         "mc",
         "--netlist",
         "a.sp",
@@ -298,7 +301,7 @@ fn check_distinguishes_violation_from_unknown_815() {
     let b = Bench::new(FAIL);
     let result = b.check(DIRECT, "FAIL", 1);
     assert!(matches!(
-        result["cases"].array()[0]["soa"]["violated"],
+        result["summary"]["cases"].array()[0]["soa"]["violated"],
         json::Json::True
     ));
     let unknown = Bench::new(
@@ -310,7 +313,7 @@ Bopaque x 0 v=exp(-1e24*(time-2.345n)^2)
     );
     let result = unknown.check(DIRECT, "INCONCLUSIVE", 5);
     assert!(matches!(
-        result["cases"].array()[0]["soa"]["violated"],
+        result["summary"]["cases"].array()[0]["soa"]["violated"],
         json::Json::Null
     ));
 }
@@ -351,7 +354,7 @@ fn compat_checks_monitor_sweep_transfer_and_fourier_bindings_818() {
         ".four 1k v(b)",
     ] {
         let b = Bench::new(&format!("V1 a 0 1\nR1 a b 1k\nR2 b 0 1k\n{card}"));
-        let text = b.run(&["compat", "a.sp"], 1).0;
+        let text = b.run(&["compat", "a.sp"], 3).0;
         assert!(
             text.contains(&format!("unsupported {}", card.lines().last().unwrap())),
             "{text}"
@@ -453,7 +456,7 @@ fn parameterized_packed_indices_require_literal_bounds_826() {
                     &format!("module dut #(parameter int W=4)({dir} logic {span} bus); endmodule"),
                     &format!(r#"{{"vdd":"vdd","{mapping}":[{{"port":"bus","nodes":["b0","b1","b2","b3"]}}]}}"#),
                 );
-                let (_, err) = b.run(&[COSIM, &["--digital-backend", backend]].concat(), 1);
+                let (_, err) = b.run(&[COSIM, &["--digital-backend", backend]].concat(), 3);
                 assert!(
                     err.contains("COSIM-WIDTH")
                         && err.contains("dut.bus")
@@ -482,7 +485,7 @@ fn packed_indices_survive_scalar_event_wave_and_vcd_paths_826() {
             &format!("module dut #(parameter A=4, W={default})(output logic {span} bus);assign bus=4'b0001;endmodule"),
             r#"{"vdd":"vdd","d2a":[{"port":"bus","nodes":["b0","b1","b2","b3"]}]}"#,
         );
-        let (_, err) = b.run(&[COSIM, IC].concat(), 1);
+        let (_, err) = b.run(&[COSIM, IC].concat(), 3);
         assert!(err.contains("cannot resolve packed indices"), "{err}");
     }
     for (dut, port) in [
@@ -491,7 +494,7 @@ fn packed_indices_survive_scalar_event_wave_and_vcd_paths_826() {
           module dut; wire [3:0] x=4'b0001; dac #(.N(4)) u(.d(x)); endmodule", "u.d"),
     ] {
         b.dut(dut, &format!(r#"{{"vdd":"vdd","d2a":[{{"port":"{port}","nodes":["b0","b1","b2","b3"]}}]}}"#));
-        let (_, err) = b.run(&[COSIM, IC].concat(), 1);
+        let (_, err) = b.run(&[COSIM, IC].concat(), 3);
         assert!(err.contains("literal integer bounds"), "{err}");
     }
     for (left, right) in [(0, 3), (4, 1)] {

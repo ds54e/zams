@@ -513,6 +513,7 @@ pub(crate) fn sample_hierarchy<'a>(
     let mut expansion = Expansion {
         seed: key,
         statistics: trial,
+        hierarchy_warnings: layout.warnings.as_deref(),
         spectre_hierarchy: Some(Replay::new(layout)),
         ..Default::default()
     };

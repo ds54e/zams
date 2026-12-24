@@ -37,7 +37,7 @@ impl Fixture {
     fn command(&self, dir: &str, runs: usize, threads: usize) -> Command {
         let mut cmd = Command::new(ZAMS);
         cmd.current_dir(&self.0).args([
-            "pvt",
+            "study",
             "mc",
             "--campaign",
             dir,
@@ -110,9 +110,18 @@ impl Fixture {
 }
 
 fn success(cmd: &mut Command) -> String {
+    expect_exit(cmd, 0)
+}
+
+// At least one corner of this grid has zero joint yield under SPEC.
+fn zero_yield_corner(cmd: &mut Command) -> String {
+    expect_exit(cmd, 1)
+}
+
+fn expect_exit(cmd: &mut Command, code: i32) -> String {
     let output = cmd.output().unwrap();
     let err = String::from_utf8(output.stderr).unwrap();
-    assert!(output.status.success(), "{cmd:?}: {err}");
+    assert_eq!(output.status.code(), Some(code), "{cmd:?}: {err}");
     err
 }
 
@@ -146,7 +155,7 @@ fn c1_byte_identical_at_one_four_and_eight_threads() {
     let f = Fixture::new();
     for workers in [1, 4, 8] {
         let dir = workers.to_string();
-        success(f.grid(&dir, 1024, workers).args(SPEC));
+        zero_yield_corner(f.grid(&dir, 1024, workers).args(SPEC));
         f.compare("1", &dir);
         let ledger = f.ledger(&dir);
         let chunks = sorted(&ledger);
@@ -156,6 +165,11 @@ fn c1_byte_identical_at_one_four_and_eight_threads() {
     let report = f.json("1");
     assert_eq!(report["overall"]["trials"].number(), 8192.);
     assert_eq!(report["points"].array().len(), 8);
+    assert!(report["points"]
+        .array()
+        .iter()
+        .any(|point| point["yield"].number() == 0.));
+    assert!(report["overall"]["yield"].number() > 0.);
     let mut coords = std::collections::BTreeSet::new();
     for p in report["points"].array() {
         let metric = &p["metrics"].array()[0];
@@ -188,9 +202,9 @@ fn c2_sigkill_during_append_and_resume_with_different_workers() {
     assert_eq!(child.wait().unwrap().signal(), Some(9));
     assert!(!f.0.join("crash/report.json").exists());
     let partial = f.ledger("crash");
-    success(f.grid("clean", 1024, 4).args(SPEC));
+    zero_yield_corner(f.grid("clean", 1024, 4).args(SPEC));
     assert!(partial.len() < f.ledger("clean").len());
-    let log = success(f.grid("crash", 1024, 8).args(SPEC).arg("--resume"));
+    let log = zero_yield_corner(f.grid("crash", 1024, 8).args(SPEC).arg("--resume"));
     eprintln!("SIGKILL resume {log}");
     assert!(log.contains("reused_chunks=") && !log.contains("reused_chunks=0 "));
     f.compare("clean", "crash");
@@ -200,19 +214,19 @@ fn c2_sigkill_during_append_and_resume_with_different_workers() {
 #[test]
 fn c3_extend_rescore_and_invalidate_a_single_corner() {
     let f = Fixture::new();
-    success(f.grid("out", 64, 4).args(SPEC));
+    zero_yield_corner(f.grid("out", 64, 4).args(SPEC));
     let before = f.ledger("out");
-    let log = success(f.grid("out", 128, 1).args(SPEC).arg("--resume"));
+    let log = zero_yield_corner(f.grid("out", 128, 1).args(SPEC).arg("--resume"));
     assert!(
         log.contains("solved_chunks=32 reused_chunks=32 spot_checks=8"),
         "{log}"
     );
     let extended = f.ledger("out");
     assert!(extended.starts_with(&before));
-    success(f.grid("fresh", 128, 8).args(SPEC));
+    zero_yield_corner(f.grid("fresh", 128, 8).args(SPEC));
     f.compare("out", "fresh");
     let tighter = ["--spec", "v(out) < 790m"];
-    let log = success(f.grid("out", 128, 8).args(tighter).arg("--resume"));
+    let log = zero_yield_corner(f.grid("out", 128, 8).args(tighter).arg("--resume"));
     assert!(
         log.contains("solved_chunks=0 reused_chunks=64 spot_checks=8"),
         "{log}"
@@ -222,7 +236,7 @@ fn c3_extend_rescore_and_invalidate_a_single_corner() {
         f.json("out")["overall"]["yield"].number() < f.json("fresh")["overall"]["yield"].number()
     );
     fs::write(f.0.join("ss.sp"), ".param rtop=1200\n").unwrap();
-    let log = success(f.grid("out", 128, 4).args(tighter).arg("--resume"));
+    let log = zero_yield_corner(f.grid("out", 128, 4).args(tighter).arg("--resume"));
     assert!(
         log.contains(
             "solved_chunks=32 reused_chunks=32 spot_checks=4 invalidated_points=[4, 5, 6, 7]"
@@ -236,7 +250,7 @@ fn c3_extend_rescore_and_invalidate_a_single_corner() {
     for chunk in &records[32..] {
         assert!(word(&chunk[36..]) >= 4);
     }
-    success(f.grid("edited", 128, 1).args(tighter));
+    zero_yield_corner(f.grid("edited", 128, 1).args(tighter));
     f.compare("out", "edited");
 }
 
@@ -335,7 +349,8 @@ Rbot out 0 2k
     )
     .unwrap();
     let args = ["--analysis", "dc", "--probe", "v(out)"];
-    success(f.command("out", 16, 1).args(args));
+    expect_exit(f.command("out", 16, 1).args(args), 4);
+    expect_exit(f.command("out", 16, 4).args(args).arg("--resume"), 4);
     // The standalone MC engine assigns one independent range per draw.
     let isolated = Command::new(ZAMS)
         .current_dir(&f.0)
@@ -418,7 +433,7 @@ Rbot out 0 2k
 #[test]
 fn spot_check_detects_one_ulp_even_with_a_valid_checksum() {
     let f = Fixture::new();
-    success(f.grid("out", 32, 1).args(SPEC));
+    zero_yield_corner(f.grid("out", 32, 1).args(SPEC));
     let mut ledger = f.ledger("out");
     let record = &mut ledger[HEADER..];
     record[FRAME + 3] ^= 1;

@@ -15,7 +15,7 @@ guard for driven HB and QPHB. [Event-driven Poincaré shooting](../bench/m41.md)
 supports per-instance power and cycle energy. See the [release notes](../.github/release-notes/v0.20.0.md)
 for the 16 corrections after v0.19.0.
 
-## Current release candidate v0.21.0
+## Shipped release v0.21.0
 
 Mixed-signal timing signoff (`M42`/`M43`), all 13 post-release corrections
 from `v0.20.0` (`#847`–`#859`), and five release-wide numerical trust gates
@@ -23,9 +23,13 @@ from `v0.20.0` (`#847`–`#859`), and five release-wide numerical trust gates
 witnesses, interval-based limit checks, preflight backend capability gates,
 and adversarial regression controls).
 
-## v0.22.0 through v0.37.0 themes
+## Current release candidate v0.22.0
 
-- **Core CLI, PDK & Oscillators (`v0.22.0`–`v0.23.0`)**: unified `zams.result/2` JSON envelope, strict exit codes `0–6`, `zams study` campaigns, Python-free Open-PDK onboarding, `argv[0]` `ngspice` mode, `.npy` export, and high-Q oscillator HB/phase-noise/Q-factor signoff.
+See the [release notes](../.github/release-notes/v0.22.0.md) for the CLI migration, study workflows and model interoperability.
+
+## v0.23.0 through v0.37.0 themes
+
+- **Oscillators (`v0.23.0`)** include high-Q oscillator HB, phase noise and Q-factor signoff.
 - **CoSim, PEX Speed & Defect Hunting (`v0.24.0`–`v0.26.0`)**: multi-island CoSim (`RUNNER_V4`, `MAP` v3), zero-LLVM VAMS events, small-deck parity `>= 1.0x ngspice-47`, hierarchical DSPF, parasitic blame (`why pex`), `compat --abi` and `.option scale` conflict checks, convergence diagnostics, dynamic ERC with gross-current leakage audit, all-OP, automatic loop stability, nonlinear EM/IR and AC PDN masks.
 - **Save/Restart Branching, OpenSTA & Variation (`v0.27.0`–`v0.29.1`)**: joint `CKP4` save/restart + host-driven dynamic test loading (`--branch-stim`), RNM drift, Surfer FST, OpenSTA 3.1.0 macro timing and supply-energy Liberty hidden power, fast WCC/WCD, Auto-Stop MC, `pygmid` `.mat` LUTs, `compat --stat-scope`, 6T SRAM yield, discrete trim and scalar `from_test` chaining.
 - **Domain Verticals (`v0.30.0`–`v0.34.0`)**: all-OSDI `trannoise` + `wave fft`/linearity + comparator/PLL noise, PMIC switching stability (`stb --fra`, sparse Floquet, POP, event-aware PAC/PSTB, cumulative SOA windows), SG13G2 RFIC/PA with open-loop EVM/ACPR, spatial electro-thermal coupling + calibrated BTI/HCI aging, and 64-port passive-channel SI.

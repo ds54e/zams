@@ -13,7 +13,7 @@
 - **Analog meets digital.** Co-simulate SystemVerilog or Veryl controllers with transistor-level circuits.
 - **Fits your workflow.** Draw in Xschem, view waveforms in GTKWave or Surfer, and run RF and Monte Carlo analyses.
 
-Zams v0.21.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+Zams v0.22.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
 ## Benchmarks
 

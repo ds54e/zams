@@ -144,12 +144,12 @@ impl State {
         {
             return Err("invalid output filename".into());
         }
-        let prior = std::mem::replace(&mut plan.failure, Failure::Output);
+        let prior = std::mem::replace(&mut plan.failure, Exit::Output);
         let path = control::destination(
             &env::current_dir()?.canonicalize()?,
             file,
             &plan.inputs,
-            cmd == "write" && plan.options.output.is_some(),
+            cmd == "write" && !plan.options.output.is_empty(),
         )?;
         plan.failure = prior;
         if cmd == "write" {
@@ -225,13 +225,18 @@ impl State {
                 });
             }
         }
-        if let Some((kind, redirect)) = &plan.options.output {
+        if let Some((kind, redirect)) = plan
+            .options
+            .output
+            .iter()
+            .find(|(k, _)| *k == FileKind::Raw)
+        {
             if *kind == FileKind::Raw {
                 plot.file = redirect.clone();
                 plot.append = p.output > 0;
                 plots[p.output] = plot;
             }
-        } else {
+        } else if plan.options.output.is_empty() {
             plots.push(plot)
         }
         Ok(())

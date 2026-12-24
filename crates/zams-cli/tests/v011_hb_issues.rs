@@ -76,7 +76,7 @@ fn issue_419_completed_startup_preserves_the_entire_pss_waveform() {
 #[test]
 fn issue_419_pnoise_uses_the_final_bias_even_when_it_differs_from_startup() {
     let mut args = PSS.to_vec();
-    args[0] = "pnoise";
+    args.insert(1, "--pnoise");
     args.extend(["--frequency", "100k"]);
     for (baseline, startup) in [
         ("", KICK),

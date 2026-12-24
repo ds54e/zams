@@ -330,7 +330,7 @@ fn assert_startup_rejected(src: &str, expected: &str) {
     ] {
         let out = run(src, &args);
         let error = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{args:?}: {error}");
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {error}");
         assert!(out.stdout.is_empty(), "{args:?}");
         assert!(
             error.contains("transient sens") && error.contains(expected),

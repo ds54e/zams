@@ -37,6 +37,7 @@ impl<'a> NetworkFile<'a> {
                 .map(String::as_str)
                 .unwrap_or("RI"),
         )?;
+        zams_cli::publish::regular_output_path(path).map_err(crate::outcome::output)?;
         let ext = format!("s{n}p");
         if !path
             .extension()
@@ -58,10 +59,15 @@ impl<'a> NetworkFile<'a> {
         header: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
         points: impl IntoIterator<Item = (f64, &'p [Vec<Complex64>])>,
     ) -> Result<()> {
-        let path = self.path;
-        let stage = crate::Scratch::in_dir(path.parent().ok_or("missing output directory")?)?;
+        let path =
+            zams_cli::publish::regular_output_path(self.path).map_err(crate::outcome::output)?;
+        let stage = crate::Scratch::in_dir(path.parent().ok_or("missing output directory")?)
+            .map_err(crate::outcome::output)?;
         let tmp = stage.0.join("network");
-        let mut out = BufWriter::with_capacity(64 * 1024, File::create(&tmp)?);
+        let mut out = BufWriter::with_capacity(
+            64 * 1024,
+            File::create(&tmp).map_err(crate::outcome::output)?,
+        );
         header(&mut out)?;
         let encoding = self.encoding;
         writeln!(out, "# HZ S {} R {}", encoding.name(), self.z0)?;
@@ -88,7 +94,8 @@ impl<'a> NetworkFile<'a> {
         }
         out.flush()?;
         drop(out);
-        Ok(std::fs::rename(tmp, path)?)
+        std::fs::rename(tmp, &path).map_err(crate::outcome::output)?;
+        crate::outcome::artifact(&path, &path, true).map_err(crate::outcome::output)
     }
 }
 

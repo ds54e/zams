@@ -1329,7 +1329,7 @@ Cload out 0 20f",
         )
         .unwrap();
         let out = b.cli("dc", &b.bsim4(), "v(out)");
-        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.status.code(), Some(3));
         let error = String::from_utf8_lossy(&out.stderr);
         assert!(
             error.contains("sky130.lib.spice:")
@@ -1667,7 +1667,11 @@ fn mc_tran_replay(
         write(bench, &frozen);
         success(bench.cli_with("sim", lib, "v(draw)", &["--json-out", "sim.json"]));
         let report = fs::read_to_string(bench.0.join("sim.json")).unwrap();
-        let sim = json::parse(&report)["measurements"]["sample"].number();
+        let result = json::parse(&report);
+        assert_eq!(result["schema"].string(), "zams.result/2");
+        let runs = result["runs"].array();
+        assert_eq!(runs.len(), 1);
+        let sim = runs[0]["measurements"]["sample"].number();
         bench.reference(
             &frozen,
             ng_lib,

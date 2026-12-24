@@ -242,6 +242,8 @@ fn installed(data: &Json) -> Option<Bench> {
         .absolute_path()
         .unwrap()
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/osdi"));
+    // Check both bundle roots before verifying the pins, as in v012_pdk_matrix.
+    let mut files = Vec::new();
     for (name, digest) in inputs(data) {
         let root = if name.starts_with("osdi/") {
             &bundle
@@ -258,6 +260,9 @@ fn installed(data: &Json) -> Option<Bench> {
             eprintln!("Skipping live public designs, missing {}", path.display());
             return None;
         }
+        files.push((path, digest));
+    }
+    for (path, digest) in files {
         assert_eq!(
             OsdiLibrary::file_sha256(&path).unwrap(),
             digest.string(),

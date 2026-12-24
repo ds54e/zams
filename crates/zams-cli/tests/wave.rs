@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use zams_cli::xwf2::Writer;
 
+#[path = "support/result.rs"]
+mod result;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -65,7 +67,8 @@ fn invalid_wave_inputs_fail_with_a_single_diagnostic_and_no_report() {
         let check = |file, flags: &[&str], reason: &str| {
             let out = f.run(&[&[cmd, file][..], flags].concat());
             let err = String::from_utf8(out.stderr).unwrap();
-            assert_eq!(out.status.code(), Some(1), "{err}");
+            let code = if reason == "missing --probe" { 2 } else { 3 };
+            assert_eq!(out.status.code(), Some(code), "{err}");
             assert!(out.stdout.is_empty());
             assert_eq!(err.lines().count(), 1, "{err}");
             assert!(err.starts_with(&format!("zams: [wave {cmd}] ")), "{err}");
@@ -99,7 +102,7 @@ fn valid_wave_measurements_and_query_keep_exact_values() {
     w.finish().unwrap();
     assert_eq!(
         f.success(&["query", "a", "--probe", "V(OUT)"]),
-        f.success(&["slice", "a", "--probe", "v(out)"])
+        f.success(&["query", "a", "--probe", "v(out)"])
     );
     assert_eq!(
         f.success(&["eye", "a", "--probe", "rail", "--ui", "1"]),
@@ -175,6 +178,7 @@ fn wave_and_zoom_resolve_spice_probes_case_insensitively() {
         let output = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&f.0)
             .args([
+                "wave",
                 "zoom",
                 "--wave-in",
                 "a",
@@ -197,7 +201,7 @@ fn wave_and_zoom_resolve_spice_probes_case_insensitively() {
     );
     let expected = b"time_s,v(out),i(Vsrc)\n0,0,2\n1,1,0\n";
     assert_eq!(
-        f.success(&["slice", "a", "--probe", "V(OUT),I(VSRC)"]),
+        f.success(&["query", "a", "--probe", "V(OUT),I(VSRC)"]),
         expected
     );
     assert_eq!(
@@ -212,10 +216,10 @@ fn wave_and_zoom_resolve_spice_probes_case_insensitively() {
         expected
     );
     assert_eq!(
-        f.success(&["slice", "a", "--probe", "V(A,B)"]),
+        f.success(&["query", "a", "--probe", "V(A,B)"]),
         b"time_s,\"v(a,b)\"\n0,3\n1,2\n"
     );
-    assert!(!f.run(&["slice", "a", "--probe", "bias"]).status.success());
+    assert!(!f.run(&["query", "a", "--probe", "bias"]).status.success());
 }
 
 #[test]
@@ -232,13 +236,13 @@ X1 in sub
 .end";
     let probe = "V(X1.MID)";
     f.record_accepted(deck, probe);
-    let report = f.post(&["soa", "a.xwf2", "--probe", probe, "--limit", "0.5"]);
+    let report = f.post_exit(&["soa", "a.xwf2", "--probe", probe, "--limit", "0.5"], 1);
     assert_eq!(report["probe"].string(), "v(x1.mid)");
     assert!((report["peak_abs"].number() - 1.).abs() < 1e-9);
     assert!(matches!(report["violated"], json::Json::True));
     assert_eq!(
-        f.success(&["slice", "a.xwf2", "--probe", probe]),
-        f.success(&["slice", "a.xwf2", "--probe", "v(x1.mid)"])
+        f.success(&["query", "a.xwf2", "--probe", probe]),
+        f.success(&["query", "a.xwf2", "--probe", "v(x1.mid)"])
     );
 }
 
@@ -254,21 +258,24 @@ fn wave_keeps_case_distinct_island_probes_separate() {
     w.row(&[1., 3., 7., 0.]).unwrap();
     w.finish().unwrap();
     for (probe, peak) in [("v(plant.out)", 7.), ("V(Plant.OUT)", 3.)] {
-        let report = f.post(&["soa", "a", "--probe", probe, "--limit", "4"]);
+        let report = f.post_exit(
+            &["soa", "a", "--probe", probe, "--limit", "4"],
+            i32::from(peak > 4.),
+        );
         assert_eq!(report["value"].number(), peak);
     }
     let ambiguous = f.run(&["soa", "a", "--probe", "V(PLANT.OUT)", "--limit", "4"]);
     assert!(!ambiguous.status.success());
     assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("ambiguous waveform column"));
     assert!(!f
-        .run(&["slice", "a", "--probe", "V(plant.ref)"])
+        .run(&["query", "a", "--probe", "V(plant.ref)"])
         .status
         .success());
     let card = ".MEAS tran delta FIND V(plant.out, Plant.out) AT=1";
     let report = f.post(&["meas", "a", "--meas", card]);
     assert_eq!(report["measurements"]["delta"].number(), 4.);
     assert_eq!(
-        f.success(&["slice", "a", "--probe", "V(plant.out),V(Plant.out)"]),
+        f.success(&["query", "a", "--probe", "V(plant.out),V(Plant.out)"]),
         b"time_s,v(plant.out),v(Plant.out)\n0,5,2\n1,7,3\n"
     );
 }
@@ -285,14 +292,18 @@ fn slice_and_export_preserve_window_endpoints_and_runs() {
     }
     w.finish().unwrap();
     assert_eq!(
-        f.success(&["slice", "a", "--run", "1", "--start", "1", "--end", "1"]),
+        f.success(&["export", "a", "--format", "csv", "--run", "1", "--start", "1", "--end", "1"]),
         b"step,time_s,v(out),\"x,y\"\n2,1,1,4\n2,1,2,4\n"
     );
     assert_eq!(
         f.success(&[
-            "slice",
+            "export",
+            "--format",
+            "csv",
             "--wave-in",
             "a",
+            "--run",
+            "0",
             "--start",
             "3",
             "--probe",
@@ -320,10 +331,10 @@ fn slice_and_export_preserve_window_endpoints_and_runs() {
         b"run,step,time_s,v(out)\n0,1,2,3\n1,2,2,3\n"
     );
     for args in [
-        vec!["slice", "a", "--out", "a"],
-        vec!["slice", "a", "--run", "2"],
-        vec!["slice", "a", "--end", "NaN"],
-        vec!["slice", "a", "--probe", "absent"],
+        vec!["export", "a", "--format", "csv", "--out", "a"],
+        vec!["export", "a", "--format", "csv", "--run", "2"],
+        vec!["export", "a", "--format", "csv", "--end", "NaN"],
+        vec!["query", "a", "--probe", "absent"],
         vec!["export", "a", "--format", "vcd"],
     ] {
         assert!(!f.run(&args).status.success(), "{args:?}");
@@ -588,10 +599,18 @@ impl Fixture {
 
     /// Compare the complete round-trippable report, including signed zeros.
     fn post(&self, args: &[&str]) -> json::Json {
-        let pruned = self.success(args);
+        self.post_exit(args, 0)
+    }
+    fn post_exit(&self, args: &[&str], code: i32) -> json::Json {
+        let run = |args: &[&str]| {
+            let output = self.run(args);
+            assert_eq!(output.status.code(), Some(code), "{args:?} {output:?}");
+            output.stdout
+        };
+        let pruned = run(args);
         let mut scan = args.to_vec();
         scan.push("--no-prune");
-        assert_eq!(pruned, self.success(&scan), "{args:?}");
+        assert_eq!(pruned, run(&scan), "{args:?}");
         let report = json::parse(std::str::from_utf8(&pruned).unwrap());
         assert_eq!(report["schema_version"].number(), 1.);
         report
@@ -612,7 +631,7 @@ Vout out 0 PWL(0 2 2u 10)
     );
     let online = f.record_accepted(&deck, "v(out),v(clk)");
     let replay = f.post(&["meas", "a.xwf2", "--meas", card]);
-    for report in [online, replay] {
+    for report in [&online["runs"].array()[0], &replay] {
         assert!((report["measurements"]["captured"].number() - 4.).abs() < 1e-12);
     }
 }
@@ -676,6 +695,7 @@ fn check_accepted_measurements(deck: &str, probes: &str, cards: &[(&str, &str, f
         deck.push_str(&format!(".meas tran {name} {op}\n"));
     }
     let online = f.record_accepted(&deck, probes);
+    let online = &online["runs"].array()[0];
     for &(name, op, expected) in cards {
         let card = format!(".measure tran {name} {op}");
         let replay = f.post(&["meas", "a.xwf2", "--meas", &card]);
@@ -749,6 +769,7 @@ fn offline_matches_online_measurements_on_accepted_endpoints() {
     }
     deck.push_str(".end\n");
     let online = f.record_accepted(&deck, "v(out),v(ref),i(vin)");
+    let online = &online["runs"].array()[0];
     for card in cards {
         let name = card.split_whitespace().nth(1).unwrap();
         let post = f.post(&["meas", "a.xwf2", "--meas", &format!(".meas {card}")]);
@@ -771,7 +792,8 @@ Bload in 0 I=1m*v(in)^2
 .meas tran power avg p(in,v1)
 .end";
     let online = f.record_accepted(deck, "v(in),i(v1)");
-    let csv = String::from_utf8(f.success(&["slice", "a.xwf2"])).unwrap();
+    let online = &online["runs"].array()[0];
+    let csv = String::from_utf8(f.success(&["export", "a.xwf2", "--format", "csv"])).unwrap();
     let mut lines = csv.lines();
     assert_eq!(lines.next(), Some("time_s,v(in),i(v1)"));
     let rows: Vec<[f64; 3]> = lines
@@ -1060,7 +1082,10 @@ fn post_pruning_skips_payload_io() {
         vec!["meas", "wave", "--meas", "tran trough min v(out)"],
         vec!["four", "wave", "--probe", "v(out)", "--fundamental", "0.01"],
     ] {
-        f.success(&args);
+        assert_eq!(
+            f.run(&args).status.code(),
+            Some(i32::from(args[0] == "soa"))
+        );
         let mut scan = args.clone();
         scan.push("--no-prune");
         assert!(!f.run(&scan).status.success(), "{args:?}");
@@ -1177,7 +1202,10 @@ fn post_queries_require_a_run_and_canonicalize_differential_probe_names() {
     ] {
         let r = f.run(&args);
         assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("--run"));
-        let r = f.post(&[&args[..], &["--run", "1"]].concat());
+        let r = f.post_exit(
+            &[&args[..], &["--run", "1"]].concat(),
+            i32::from(args[0] == "soa"),
+        );
         if key != "measurements" {
             assert_eq!(r["probe"].string(), "v(p,n)");
         }
@@ -1450,7 +1478,8 @@ fn unified_vcd_preserves_sub_fs_event_order_and_checks_q64_edges() {
             && err.contains(&format!("from {ps}.5 to {ps}.50024414062499999994")),
         "{err}"
     );
-    assert!(!f.0.join("failed.vcd").exists());
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(f.0.join("failed.vcd")).unwrap(), vcd);
     assert_eq!(String::from_utf8(run(&[]).stdout).unwrap(), vcd);
 
     for invalid in [
@@ -1697,7 +1726,8 @@ fn delayed_carriers_record_both_limits_on_and_between_print_points() {
         );
         for grid in ["print", "accepted"] {
             f.record_grid(&deck, "v(fm),v(am)", grid);
-            let csv = String::from_utf8(f.success(&["slice", "a.xwf2"])).unwrap();
+            let csv =
+                String::from_utf8(f.success(&["export", "a.xwf2", "--format", "csv"])).unwrap();
             let rows: Vec<Vec<f64>> = csv
                 .lines()
                 .skip(1)
@@ -1768,6 +1798,7 @@ R1 out 0 1k
             String::from_utf8_lossy(&sim.stderr)
         );
         let online = json::parse(std::str::from_utf8(&sim.stdout).unwrap());
+        let online = &online["runs"].array()[0];
         assert!((online["measurements"]["hit"].number() - 1.).abs() < 1e-12);
         for card in cards {
             let name = card.split_whitespace().nth(1).unwrap();
@@ -1961,7 +1992,7 @@ simulator lang=spice
                 "--threads",
                 threads,
                 "--wave-out",
-                threads,
+                "trace.zwf",
                 "--probe",
                 probe,
                 "--json-out",
@@ -1970,7 +2001,9 @@ simulator lang=spice
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
-        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        fs::rename(f.0.join("trace.zwf"), f.0.join(threads)).unwrap();
+        let report = &doc["runs"].array()[0];
         assert_eq!(report["four"].array()[0]["probe"].string(), "i(supply)");
         assert!((report["measurements"]["branch"].number() + 0.001).abs() < 1e-8);
         assert!((report["measurements"]["voltage"].number() - 0.5).abs() < 1e-10);
@@ -1986,7 +2019,8 @@ simulator lang=spice
         ]);
         assert_eq!(spectrum["probe"].string(), "i(supply)");
         assert!((spectrum["harmonics"].array()[1]["amplitude"].number() - 0.001).abs() < 1e-6);
-        (out.stdout, out.stderr, fs::read(f.0.join(threads)).unwrap())
+        let stdout = result::serial_provenance(std::str::from_utf8(&out.stdout).unwrap());
+        (stdout, out.stderr, fs::read(f.0.join(threads)).unwrap())
     };
     assert_eq!(run("1", "i(v__supply)"), run("20", "i(supply)"));
     f.success(&["diff", "1", "20"]);

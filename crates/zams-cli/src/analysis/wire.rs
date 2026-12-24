@@ -282,6 +282,25 @@ fn report(
                 ">" => value > *t,
                 _ => value >= *t,
             };
+            let mut check = crate::outcome::Check::new(
+                &objective.label,
+                "objective",
+                if pass {
+                    crate::Exit::Ok
+                } else {
+                    crate::Exit::Fail
+                },
+            );
+            check.point = Some(index);
+            check.value = Some(value);
+            check.margin = Some(if op.starts_with('<') {
+                check.max = Some(*t);
+                t - value
+            } else {
+                check.min = Some(*t);
+                value - t
+            });
+            crate::outcome::check(check);
             if json {
                 write!(
                     out,
@@ -342,7 +361,7 @@ fn report(
         }
         out.push('\n');
     }
-    write!(std::io::stdout(), "{out}")?;
+    write!(crate::outcome::stdout(), "{out}")?;
     Ok(())
 }
 
@@ -423,6 +442,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
         return Err("--rc-fmax requires a positive band edge".into());
     }
     let mut deck = crate::deck::load_deck(&path, &flags)?;
+    crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
     let obj = objective(&deck, &flags)?;
     let mut rc = deck.parasitics.take().ok_or("missing wire extraction")?;
     let map = rc.wires.as_ref().ok_or("missing wire provenance")?;

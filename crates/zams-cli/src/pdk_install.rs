@@ -1,6 +1,6 @@
 //! Install prebuilt OSDI bundles. Supply the archive
 //! SHA-256 from a trusted source. A bundle contains a root `manifest.json` with
-//! schema `zams.osdi-bundle/1`, a target, and an `entries` array. Each entry
+//! schema `zams.osdi-bundle/1` or `zams.osdi-bundle/2`, a target, and an `entries` array. Each entry
 //! gives a `name` or relative `path` and a 64-hex `sha256`. If both are
 //! supplied, the name must be the final component of the path.
 //!
@@ -70,6 +70,9 @@ pub struct OsdiBundleEntry {
     pub size_bytes: Option<u64>,
     pub license: Option<String>,
     pub upstream_source: Option<String>,
+    pub osdi_minor: Option<u32>,
+    pub noise_typed: Option<bool>,
+    pub noise_laws: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,6 +80,8 @@ pub struct OsdiBundleManifest {
     pub schema: String,
     pub version: Option<String>,
     pub target: String,
+    pub kit: Option<Kit>,
+    pub engines: Vec<String>,
     pub entries: Vec<OsdiBundleEntry>,
 }
 
@@ -104,6 +109,7 @@ fn metadata_string(json: &mut Json<'_>, key: &str) -> Result<String> {
 }
 
 fn parse_entry(json: &mut Json<'_>) -> Result<OsdiBundleEntry> {
+    let (mut osdi_minor, mut noise_typed, mut noise_laws) = (None, None, None);
     let (mut name, mut path, mut sha256) = (None, None, None);
     let (mut size_bytes, mut license, mut upstream_source) = (None, None, None);
     json.object(|key, json| {
@@ -112,6 +118,9 @@ fn parse_entry(json: &mut Json<'_>) -> Result<OsdiBundleEntry> {
             "path" => path = Some(json.string()?),
             "sha256" => sha256 = Some(json.string()?),
             "size_bytes" => size_bytes = Some(json.number()?.parse::<u64>()?),
+            "osdi_minor" => osdi_minor = Some(json.number()?.parse()?),
+            "noise_typed" => noise_typed = Some(json.boolean()?),
+            "noise_laws" => noise_laws = Some(json.array(|j| metadata_string(j, "noise law"))?),
             "license" => license = Some(metadata_string(json, key)?),
             "upstream_source" => upstream_source = Some(metadata_string(json, key)?),
             _ => return Err(format!("unknown OSDI entry field {key:?}").into()),
@@ -123,9 +132,7 @@ fn parse_entry(json: &mut Json<'_>) -> Result<OsdiBundleEntry> {
         .ok_or("missing OSDI name or path")?;
     check_relative(&path)?;
     let basename = path.rsplit('/').next().unwrap();
-    if !(engine_file(basename) || matches!(basename, "LICENSE" | "NOTICE"))
-        || name.as_deref().is_some_and(|n| n != basename)
-    {
+    if name.as_deref().is_some_and(|n| n != basename) {
         return Err(format!("unexpected OSDI entry or inconsistent name for {path:?}").into());
     }
     let sha256 = sha256.ok_or("missing OSDI sha256")?;
@@ -137,6 +144,9 @@ fn parse_entry(json: &mut Json<'_>) -> Result<OsdiBundleEntry> {
         size_bytes,
         license,
         upstream_source,
+        osdi_minor,
+        noise_typed,
+        noise_laws,
     })
 }
 
@@ -144,12 +154,16 @@ impl OsdiBundleManifest {
     pub fn parse(src: &str) -> Result<Self> {
         let mut json = Json::new(src, "OSDI manifest");
         let (mut schema, mut target, mut entries) = (None, None, None);
+        let (mut kit, mut index, mut engines) = (None, None, None);
         let mut version = None;
         json.object(|key, json| {
             match key {
                 "schema" => schema = Some(json.string()?),
                 "version" => version = Some(metadata_string(json, key)?),
                 "target" => target = Some(json.string()?),
+                "kit" => kit = Some(json.string()?),
+                "index" => index = Some(json.string()?),
+                "engines" => engines = Some(json.array(|j| j.string())?),
                 "entries" => entries = Some(json.array(parse_entry)?),
                 _ => return Err(format!("unknown OSDI manifest field {key:?}").into()),
             }
@@ -159,36 +173,131 @@ impl OsdiBundleManifest {
             return Err("trailing data in OSDI manifest".into());
         }
         let schema = schema.ok_or("missing OSDI schema")?;
-        if schema != "zams.osdi-bundle/1" {
+        let v2 = schema == "zams.osdi-bundle/2";
+        if !v2 && schema != "zams.osdi-bundle/1" {
             return Err(format!("unsupported OSDI schema {schema:?}").into());
         }
         let target = target.ok_or("missing OSDI target")?;
-        if !matches!(
-            target.as_str(),
-            "linux-x86_64"
-                | "linux-aarch64"
-                | "windows-x86_64"
-                | "aarch64-apple-darwin"
-                | "macos-aarch64"
-        ) {
+        let cards = v2 && target == "any";
+        if !cards
+            && !matches!(
+                target.as_str(),
+                "linux-x86_64"
+                    | "linux-aarch64"
+                    | "windows-x86_64"
+                    | "aarch64-apple-darwin"
+                    | "macos-aarch64"
+            )
+        {
             return Err(format!("unsupported OSDI target {target:?}").into());
         }
         let entries = entries.ok_or("missing OSDI entries")?;
-        let names: BTreeSet<_> = entries.iter().map(|e| e.name.as_str()).collect();
-        if names.len() != entries.len() {
-            return Err("duplicate OSDI entry".into());
+        let mut names = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        let mut actual = BTreeSet::new();
+        for entry in &entries {
+            let name = entry.name.as_str();
+            let path = entry.path.to_str().unwrap();
+            if !paths.insert(path.to_ascii_lowercase()) || (!cards && !names.insert(name)) {
+                return Err("duplicate OSDI entry".into());
+            }
+            let engine = engine_file(name);
+            if cards {
+                if !path.is_ascii()
+                    || !(matches!(name, "LICENSE" | "NOTICE")
+                        || matches!(
+                            entry
+                                .path
+                                .extension()
+                                .and_then(|v| v.to_str())
+                                .map(str::to_ascii_lowercase)
+                                .as_deref(),
+                            Some(
+                                "spice"
+                                    | "sp"
+                                    | "inc"
+                                    | "lib"
+                                    | "model"
+                                    | "mod"
+                                    | "corner"
+                                    | "ngspice"
+                                    | "pm"
+                            )
+                        ))
+                {
+                    return Err(format!("unexpected card entry {path}").into());
+                }
+            } else if engine {
+                actual.insert(name.trim_end_matches(".osdi"));
+            } else if !matches!(name, "LICENSE" | "NOTICE") {
+                return Err(format!("unexpected OSDI entry {path}").into());
+            }
+            if v2 && engine {
+                if entry.osdi_minor.is_none()
+                    || entry.noise_typed.is_none()
+                    || entry.noise_laws.is_none()
+                {
+                    return Err(format!("missing engine capabilities for {name}").into());
+                }
+            } else if entry.osdi_minor.is_some()
+                || entry.noise_typed.is_some()
+                || entry.noise_laws.is_some()
+            {
+                return Err("engine metadata requires a v2 engine entry".into());
+            }
         }
-        if !REQUIRED.iter().all(|model| names.contains(model)) {
-            return Err(format!(
-                "expected exactly one entry for each of {}",
-                REQUIRED.join(", ")
-            )
-            .into());
-        }
+        let kit = if cards {
+            let k = [Kit::Sky130, Kit::Gf180, Kit::Sg13]
+                .into_iter()
+                .find(|k| kit.as_deref() == Some(k.name()))
+                .ok_or("missing or invalid card kit")?;
+            let expected = k.index().unwrap();
+            if index.as_deref().is_some_and(|s| s != expected)
+                || !entries.iter().any(|e| e.path == Path::new(expected))
+            {
+                return Err(
+                    format!("missing or unexpected index for {k}: expected {expected}").into(),
+                );
+            }
+            actual.insert(k.engine().filename().trim_end_matches(".osdi"));
+            Some(k)
+        } else {
+            if kit.is_some() || index.is_some() {
+                return Err("kit metadata requires target any".into());
+            }
+            None
+        };
+        let engines = if v2 {
+            let engines = engines.ok_or("missing declared engines")?;
+            let declared = engines
+                .iter()
+                .map(|s| s.strip_suffix(".osdi").unwrap_or(s))
+                .collect::<BTreeSet<_>>();
+            // SG13G2 may also declare its optional HBT engine.
+            let vbic = VBIC.trim_end_matches(".osdi");
+            if kit == Some(Kit::Sg13) && declared.contains(vbic) {
+                actual.insert(vbic);
+            }
+            if declared != actual || engines.len() != actual.len() || engines.is_empty() {
+                return Err("declared engines do not match entries or kit dependencies".into());
+            }
+            engines
+        } else {
+            if engines.is_some() || !REQUIRED.iter().all(|model| names.contains(model)) {
+                return Err(format!(
+                    "expected exactly one entry for each of {}",
+                    REQUIRED.join(", ")
+                )
+                .into());
+            }
+            actual.into_iter().map(str::to_owned).collect()
+        };
         Ok(Self {
             schema,
             version,
             target,
+            kit,
+            engines,
             entries,
         })
     }
@@ -343,7 +452,7 @@ fn extract(stage: &Path) -> Result<PathBuf> {
             _ => return Err(format!("symlink or unsupported archive member {name:?}").into()),
         };
         check_relative(path)?;
-        if !seen.insert(path) {
+        if !seen.insert(path.to_ascii_lowercase()) {
             return Err(format!("duplicate archive member {name:?}").into());
         }
     }
@@ -591,6 +700,7 @@ pub fn probe_library(path: &Path, digest: &str) -> Result<()> {
 pub fn probe_library_with_diagnostics(path: &Path, digest: &str, structured: bool) -> Result<()> {
     check_digest(digest)?;
     let mut command = Command::new(std::env::current_exe()?);
+    command.env("ZAMS_NGSPICE_COMPAT", "native");
     command.arg("__osdi-probe").arg(path).arg(digest);
     if !structured {
         command.arg("--text");
@@ -622,6 +732,7 @@ pub fn probe_library_with_diagnostics(path: &Path, digest: &str, structured: boo
 pub fn probe_engine(path: &Path, digest: &str) -> Result<(String, Option<String>)> {
     let output = run_probe(
         Command::new(std::env::current_exe()?)
+            .env("ZAMS_NGSPICE_COMPAT", "native")
             .arg("__pdk-probe")
             .arg(path)
             .arg(digest),
@@ -640,7 +751,14 @@ fn probe_bundle(root: &Path, manifest: &OsdiBundleManifest) -> Result<()> {
     check_host(manifest)?;
     for entry in &manifest.entries {
         if engine_file(&entry.name) {
-            probe_engine(&root.join(&entry.path), &entry.sha256)?;
+            let (abi, _) = probe_engine(&root.join(&entry.path), &entry.sha256)?;
+            if entry.osdi_minor.is_some_and(|m| abi != format!("0.{m}")) {
+                return Err(format!(
+                    "declared osdi_minor disagrees with ABI {abi} for {}",
+                    entry.name
+                )
+                .into());
+            }
         }
     }
     Ok(())
@@ -767,6 +885,8 @@ fn repair_generation(dest: &Path, digest: &str, payload: &Path) -> Result<()> {
 enum InstallMode<'a> {
     DataOnly,
     Native {
+        kit: Option<Kit>,
+        explicit_dest: bool,
         cache: Option<&'a Path>,
         signed: Option<&'a SignedRelease>,
     },
@@ -789,7 +909,37 @@ fn install(
 
     let payload = extract(&stage.0)?;
     let manifest = verify_bundle(&payload, Layout::Archive)?;
-    if let InstallMode::Native { cache, signed } = mode {
+    if let InstallMode::Native {
+        cache,
+        signed,
+        kit,
+        explicit_dest,
+    } = mode
+    {
+        if kit.is_some() && kit != manifest.kit {
+            return Err("archive does not match requested PDK kit".into());
+        }
+        if let Some(kit) = manifest.kit {
+            if signed.is_some() {
+                return Err("card archives require a trusted digest".into());
+            }
+            let mut store = ModelStore::open(explicit_dest.then_some(dest))?;
+            if explicit_dest {
+                if !store.is_archive() {
+                    return Err("install the host engine archive at --dest first".into());
+                }
+                store.local_cache = Some(dest.join("pdk"));
+            }
+            let engine = store.require_engine(kit)?;
+            // Cards are data only. Do not probe a library or switch the host generation.
+            let stage = Stage::new(&store.cache()?)?;
+            let tree = stage.0.join("cards");
+            crate::pdk_cards::copy_tree(&payload, kit.index().unwrap(), &tree, kit)?;
+            if let Some(cache) = cache {
+                cache_archive(&archive, cache, &digest)?;
+            }
+            return crate::pdk_cards::publish(&store, kit, &engine.digest, &tree);
+        }
         if let Some(release) = signed {
             for entry in &manifest.entries {
                 entry.check_release_license()?;
@@ -799,7 +949,7 @@ fn install(
                 .as_deref()
                 .ok_or("missing signed version")?;
             if release.name != format!("zams-osdi-bundle-{version}-{}.tar.gz", manifest.target)
-                || manifest.entries.len() != 5
+                || manifest.entries.len() != manifest.engines.len() + 2
             {
                 return Err(
                     "OSDI_RELEASE_MISMATCH: signed filename does not match manifest".into(),
@@ -837,7 +987,9 @@ fn install(
         // Never trust an existing directory solely because of its name.
         let verified = verify_bundle(&installed, Layout::Installed);
         if verified.as_ref().ok() == Some(&manifest) {
-            activate(dest, &digest)?;
+            if manifest.kit.is_none() {
+                activate(dest, &digest)?;
+            }
             return Ok(installed);
         }
         // Only the native CLI has validated the replacement on this host.
@@ -860,7 +1012,9 @@ fn install(
     } else {
         fs::rename(payload, &installed).at(&installed)?;
     }
-    activate(dest, &digest)?;
+    if manifest.kit.is_none() {
+        activate(dest, &digest)?;
+    }
     Ok(installed)
 }
 
@@ -927,7 +1081,15 @@ fn download(url: &str, archive: &Path) -> Result<()> {
 mod signed;
 use signed::SignedRelease;
 
-fn install_from_args(args: &[&str]) -> Result<PathBuf> {
+/// Validate CLI options before reading archives or signed metadata.
+pub fn prepare_install<'a>(args: &[&'a str]) -> Result<impl FnOnce() -> Result<PathBuf> + 'a> {
+    prepare_kit_install(args, None)
+}
+
+pub fn prepare_kit_install<'a>(
+    args: &[&'a str],
+    kit: Option<Kit>,
+) -> Result<impl FnOnce() -> Result<PathBuf> + 'a> {
     let (mut sums, mut sig) = (None, None);
     let (mut archive, mut url, mut digest, mut dest) = (None, None, None, None);
     let (mut cache, mut offline) = (None, false);
@@ -949,84 +1111,110 @@ fn install_from_args(args: &[&str]) -> Result<PathBuf> {
         };
         let value = args
             .next()
-            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .filter(|v| !v.is_empty() && !v.starts_with('-'))
             .ok_or_else(|| format!("missing value for {flag}"))?;
         if slot.replace(value).is_some() {
             return Err(format!("duplicate install option {flag}").into());
         }
     }
     let paths = ZamsPaths::from_env()?;
+    let explicit_dest = dest.is_some();
     let dest = paths.install_root(dest.map(Path::new))?;
     let cache = paths
         .cache_dir(cache.map(Path::new))
         .map(|dir| dir.join("archives"));
-    let signed = match (sums, sig, digest) {
-        (None, None, Some(_)) => None,
-        (Some(s), Some(t), None) => Some(SignedRelease::verify(
-            &dest,
-            archive.or(url),
-            Some((s, t)),
-            None,
-        )?),
-        (None, None, None) if offline => Some(SignedRelease::verify(
-            &dest,
-            archive.or(url),
-            None,
-            cache.as_deref().ok(),
-        )?),
+    match (archive, url) {
+        (Some(_), Some(_)) => return Err("choose either --from-archive or --url".into()),
+        (None, None) if !offline => {
+            return Err("specify one of --from-archive, --url or --offline".into())
+        }
+        _ => {}
+    }
+    let metadata = match (sums, sig, digest) {
+        (None, None, Some(value)) => {
+            check_digest(value)?;
+            None
+        }
+        (Some(s), Some(t), None) => Some(Some((s, t))),
+        (None, None, None) if offline => Some(None),
         _ => return Err("archive install requires --sha256 HEX or --sums FILE --sig FILE".into()),
     };
-    let digest = digest
-        .or_else(|| signed.as_ref().map(|s| s.digest.as_str()))
-        .unwrap();
-    check_digest(digest)?;
-    let save = InstallMode::Native {
-        signed: signed.as_ref(),
-        cache: cache.as_deref().ok(),
-    };
-    match (archive.map(Path::new), url) {
-        (Some(_), Some(_)) => Err("choose either --from-archive or --url".into()),
-        (Some(path), None) if !offline || exists_without_following(path)? => {
-            install(&dest, digest, save, |archive| copy_archive(path, archive))
-        }
-        _ if offline => {
-            let cached = cache
-                .map_err(|e| format!("offline cache: {e}"))?
-                .join(digest.to_ascii_lowercase());
-            install(
-                &dest,
-                digest,
-                InstallMode::Native {
-                    cache: None,
-                    signed: signed.as_ref(),
-                },
-                |archive| {
-                    copy_archive(&cached, archive)
-                        .map_err(|e| format!("offline cache {}: {e}", cached.display()).into())
-                },
-            )
-        }
-        (None, Some(url)) => install(&dest, digest, save, |archive| download(url, archive)),
-        _ => Err("specify one of --from-archive, --url or --offline".into()),
+    if kit.is_some() && explicit_dest && !dest.join("current").is_file() {
+        return Err("--dest must name an installed host engine archive".into());
     }
+    Ok(move || {
+        let signed = metadata
+            .map(|files| {
+                SignedRelease::verify(
+                    &dest,
+                    archive.or(url),
+                    files,
+                    if files.is_none() {
+                        cache.as_deref().ok()
+                    } else {
+                        None
+                    },
+                )
+            })
+            .transpose()?;
+        let digest = digest
+            .or_else(|| signed.as_ref().map(|s| s.digest.as_str()))
+            .unwrap();
+        let save = InstallMode::Native {
+            kit,
+            explicit_dest,
+            signed: signed.as_ref(),
+            cache: cache.as_deref().ok(),
+        };
+        match (archive.map(Path::new), url) {
+            (Some(path), None) if !offline || exists_without_following(path)? => {
+                install(&dest, digest, save, |archive| copy_archive(path, archive))
+            }
+            _ if offline => {
+                let cached = cache
+                    .map_err(|e| format!("offline cache: {e}"))?
+                    .join(digest.to_ascii_lowercase());
+                install(
+                    &dest,
+                    digest,
+                    InstallMode::Native {
+                        kit,
+                        explicit_dest,
+                        cache: None,
+                        signed: signed.as_ref(),
+                    },
+                    |archive| {
+                        copy_archive(&cached, archive)
+                            .map_err(|e| format!("offline cache {}: {e}", cached.display()).into())
+                    },
+                )
+            }
+            (None, Some(url)) => install(&dest, digest, save, |archive| download(url, archive)),
+            _ => unreachable!("validated install source"),
+        }
+    })
 }
 
 /// Handle the arguments following `pdk install` for prebuilt bundles.
-/// Print the verified directory on success and return status 2 on any failure.
+/// Return 2 for invalid arguments, 3 for rejected input and 6 for output errors.
 /// Requires the `zams` executable's private probe entry point in the calling
 /// binary. Library clients can stage data with [`install_bundle_from_archive`].
 pub fn run_install(args: &[&str]) -> ExitCode {
-    match install_from_args(args) {
+    let mut status = 2;
+    match prepare_install(args).and_then(|install| {
+        status = 3;
+        install()
+    }) {
         Ok(path) => match writeln!(io::stdout(), "{}", path.display()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 let _ = writeln!(io::stderr(), "zams: {e}");
-                ExitCode::FAILURE
+                ExitCode::from(6)
             }
         },
         Err(error) => {
             let _ = writeln!(io::stderr(), "zams: pdk install: {error}");
-            ExitCode::from(2)
+            ExitCode::from(status)
         }
     }
 }
@@ -1096,7 +1284,7 @@ impl Engine {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kit {
     Bsim4Ecl,
     Sky130,
@@ -1191,6 +1379,7 @@ pub struct ModelStore {
     paths: ZamsPaths,
     bundle: PathBuf,
     archive: Option<OsdiBundleManifest>,
+    local_cache: Option<PathBuf>,
 }
 
 impl ModelStore {
@@ -1220,8 +1409,16 @@ impl ModelStore {
                 None,
             ),
         };
+        // An explicitly targeted card install lives alongside the host
+        // generations so doctor and simulation select it with the same root.
+        let local_cache = archive
+            .as_ref()
+            .and_then(|_| bundle.parent())
+            .map(|root| root.join("pdk"))
+            .filter(|dir| dir.symlink_metadata().is_ok_and(|m| m.is_dir()));
         Ok(Self {
             paths,
+            local_cache,
             bundle,
             archive,
         })
@@ -1247,6 +1444,9 @@ impl ModelStore {
     }
 
     pub fn cache(&self) -> Result<PathBuf> {
+        if let Some(dir) = &self.local_cache {
+            return Ok(dir.clone());
+        }
         Ok(self.paths.cache_dir(None)?.join("pdk"))
     }
 
@@ -1255,7 +1455,14 @@ impl ModelStore {
     }
 
     pub fn cards(&self, kit: Kit) -> Result<Option<PathBuf>> {
-        let base = self.cache()?;
+        // A destination-specific kit takes precedence without hiding other
+        // kits previously staged in the shared cache.
+        if let Some(base) = &self.local_cache {
+            if let Some(key) = Receipt::read(base, kit)?.and_then(|entry| entry.cards) {
+                return Ok(Some(base.join(key)));
+            }
+        }
+        let base = self.paths.cache_dir(None)?.join("pdk");
         Ok(Receipt::read(&base, kit)?
             .and_then(|entry| entry.cards)
             .map(|key| base.join(key)))
@@ -1309,7 +1516,36 @@ impl ModelStore {
         }))
     }
 
+    pub fn declared_missing(&self, engine: Engine) -> bool {
+        self.archive
+            .as_ref()
+            .is_some_and(|m| m.schema == "zams.osdi-bundle/2")
+            && !self.has_archive_engine(engine)
+    }
+    pub fn metadata(&self, engine: Engine) -> Option<&OsdiBundleEntry> {
+        self.archive
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|e| e.name == engine.filename())
+    }
+    pub fn require_engine(&self, kit: Kit) -> Result<EngineFile> {
+        let file = self.engine(kit.engine())?.ok_or_else(|| {
+            format!(
+                "MODEL_UNAVAILABLE: {kit} requires {}",
+                kit.engine().filename()
+            )
+        })?;
+        if sha256_file(&file.path)? != file.digest {
+            return Err(format!("PDK SHA-256 mismatch for {}", file.path.display()).into());
+        }
+        Ok(file)
+    }
+
     pub fn engine(&self, engine: Engine) -> Result<Option<EngineFile>> {
+        if self.declared_missing(engine) {
+            return Ok(None);
+        }
         // A card-only install may have copied the former generation into
         // the cache. Never let that copy pin readers after a current switch.
         if let Some(file) = self.archive_engine(engine)? {

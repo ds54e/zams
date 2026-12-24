@@ -1,15 +1,13 @@
-//! Shared summary for the deck and demo entry points. Legacy command reports
-//! have their own stable schemas and exit statuses.
+//! Deck and demo run data for the shared result writer.
 use crate::quoted;
 use std::fmt::Write;
-use std::io::Write as _;
-use std::process::ExitCode;
 
 #[derive(Default)]
 pub(crate) struct Run {
     pub analysis: &'static str,
     pub points: usize,
     pub soa: String,
+    pub table: crate::analysis::Table,
     pub measurements: crate::measure::Measurements,
     pub coordinates: std::collections::BTreeMap<String, f64>,
     pub results: Vec<(String, f64)>,
@@ -19,6 +17,8 @@ pub(crate) struct Report {
     pub command: &'static str,
     pub input: Option<String>,
     pub batch: bool,
+    pub orbit_solves: usize,
+    pub warnings: Vec<String>,
     pub runs: Vec<Run>,
     pub diagnostics: Vec<String>,
 }
@@ -46,6 +46,8 @@ impl Report {
             command,
             input: None,
             batch: false,
+            orbit_solves: 0,
+            warnings: vec![],
             runs: vec![],
             diagnostics: vec![],
         }
@@ -53,7 +55,7 @@ impl Report {
 
     pub fn json(&self) -> String {
         let mut out = format!(
-            r#"{{"schema":"zams.result/1","zams_version":"{}","command":{},"inputs":[{}],"effective":{{"batch":{}}},"runs":["#,
+            r#"{{"zams_version":"{}","command":{},"inputs":[{}],"effective":{{"batch":{}}},"runs":["#,
             zams_cli::json_envelope::PACKAGE_VERSION,
             quoted(self.command),
             self.input.as_deref().map(quoted).unwrap_or_default(),
@@ -73,17 +75,40 @@ impl Report {
             out.push_str(&run.measurements.json());
             out.push_str(r#"},"coordinates":"#);
             write_numbers(&mut out, &run.coordinates);
-            if !run.soa.is_empty() {
-                write!(out, r#","soa":{}"#, run.soa).unwrap();
-            }
             if !run.results.is_empty() {
                 out.push_str(r#","results":"#);
                 write_numbers(&mut out, run.results.iter().map(|(k, v)| (k, v)));
             }
+            if !run.soa.is_empty() {
+                write!(out, r#","soa":{}"#, run.soa).unwrap();
+            }
+            let (columns, rows) = run.table.result();
+            if run.table.json && !columns.is_empty() {
+                write!(
+                    out,
+                    r#","columns":[{}],"rows":[{rows}]"#,
+                    crate::quoted_list(columns)
+                )
+                .unwrap();
+            }
+            if run.analysis == "pss" {
+                out.push_str(r#","method":"hb""#);
+            }
             out.push('}');
         }
-        let diagnostics = crate::quoted_list(&self.diagnostics);
-        write!(out, r#"],"diagnostics":[{diagnostics}]}}"#).unwrap();
+        out.push(']');
+        if self.orbit_solves > 0 {
+            write!(out, r#","orbit_solves":{}"#, self.orbit_solves).unwrap();
+        }
+        if !self.warnings.is_empty() {
+            write!(
+                out,
+                r#","warnings":[{}]"#,
+                crate::quoted_list(&self.warnings)
+            )
+            .unwrap();
+        }
+        out.push('}');
         out
     }
 
@@ -104,27 +129,4 @@ impl Report {
         }
         text
     }
-
-    pub fn failure(
-        &mut self,
-        status: Failure,
-        err: &dyn std::fmt::Display,
-        json: bool,
-        out: &mut impl std::io::Write,
-    ) -> crate::Result<ExitCode> {
-        let _ = writeln!(std::io::stderr(), "zams: {err}");
-        if json {
-            self.diagnostics.push(err.to_string());
-            writeln!(out, "{}", self.json())?;
-        }
-        Ok(ExitCode::from(status as u8))
-    }
-}
-
-// Success is 0. Existing commands use 1 for general failures and failed checks.
-pub(crate) enum Failure {
-    Usage = 2,
-    Deck = 3,
-    Solve = 4,
-    Output = 5,
 }

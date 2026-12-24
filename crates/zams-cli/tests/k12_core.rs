@@ -9,7 +9,10 @@ use std::process::{Command, Output};
 
 fn success(run: Output) -> String {
     assert!(
-        run.status.success(),
+        run.status.code()
+            == Some(i32::from(
+                String::from_utf8_lossy(&run.stdout).contains(r#""violated":true"#)
+            )),
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
@@ -19,7 +22,11 @@ fn success(run: Output) -> String {
 fn run(command: &str, path: &Path, args: &[&str]) -> String {
     success(
         Command::new(env!("CARGO_BIN_EXE_zams"))
-            .arg(command)
+            .args(if command == "soa" {
+                vec!["sim", "--soa"]
+            } else {
+                vec![command]
+            })
             .arg("--netlist")
             .arg(path)
             .args(args)
@@ -85,7 +92,7 @@ fn soa_cards_and_cli_pairs_match_single_probe_reports_in_order() {
         vec!["--probe", "i(vrail)", "--limit", "-1"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_zams"))
-            .args(["soa", "--netlist"])
+            .args(["sim", "--soa", "--netlist"])
             .arg(&deck)
             .args(args)
             .output()
@@ -123,7 +130,10 @@ fn coarse_transient_reports_sine_peak_and_rms() {
     assert!((soa["peak_abs"].number() - 1.).abs() < 1e-5);
     let report = json::parse(&run("sim", &deck, &["--json-out", "-"]));
     assert!(
-        (report["measurements"]["rms_out"].number() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-4
+        (report["runs"].array()[0]["measurements"]["rms_out"].number()
+            - std::f64::consts::FRAC_1_SQRT_2)
+            .abs()
+            < 1e-4
     );
 }
 

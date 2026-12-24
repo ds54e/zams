@@ -64,7 +64,7 @@ fn inclusive_endpoint_keeps_spike_in_query_soa_and_diff() {
     ]);
     assert_eq!(query.lines().count(), 2);
     assert!(query.trim().ends_with(",1"), "{query}");
-    let soa = c.success(&[
+    let soa = c.run(&[
         "wave",
         "soa",
         "spike.zwf",
@@ -75,6 +75,8 @@ fn inclusive_endpoint_keeps_spike_in_query_soa_and_diff() {
         "--end",
         "7n",
     ]);
+    assert_eq!(soa.status.code(), Some(1));
+    let soa = String::from_utf8(soa.stdout).unwrap();
     assert!(
         soa.contains("\"peak_abs\":1,") && soa.contains("\"violated\":true"),
         "{soa}"
@@ -242,7 +244,8 @@ fn sweep_csv_keeps_run_and_time_headers_unique() {
 fn sampled_pnoise_rejects_unbounded_white_feedthrough_at_any_mesh_size() {
     let c = Case::new("");
     let args = [
-        "pnoise",
+        "pss",
+        "--pnoise",
         "--netlist",
         "dut.sp",
         "--period",
@@ -403,7 +406,8 @@ fn sampled_rc(elements: &str, probe: &str, bounded: bool) {
     ] {
         let deck = format!("sampled\n{sources}\n{elements}\n.tran 10n 2u\n.end\n");
         let out = Case::new(&deck).run(&[
-            "pnoise",
+            "pss",
+            "--pnoise",
             "--netlist",
             "dut.sp",
             "--period",

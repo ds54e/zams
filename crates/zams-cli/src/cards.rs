@@ -1,5 +1,8 @@
 //! Expand file-relative SPICE includes and selected library sections.
+pub(crate) mod commercial;
 mod control;
+pub(crate) mod vocabulary;
+pub(crate) use vocabulary::Analysis;
 pub(crate) mod disk;
 mod parasitics;
 mod pdk_path;
@@ -8,7 +11,7 @@ use crate::{
     front::{bins, parameters, psp},
     Result,
 };
-pub(crate) use control::{Analysis, ControlBlock, ControlState, Directive};
+pub(crate) use control::{ControlBlock, ControlState, Directive};
 use std::io::Write as _;
 use std::{
     borrow::Cow,
@@ -60,21 +63,10 @@ pub(crate) struct ParameterOverride {
 }
 
 /// Reader decisions shared by deck parsing, control replay and sweep selection.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Invocation {
     pub(crate) sequential: bool,
     pub(crate) command: Option<&'static str>,
-}
-
-impl Default for Invocation {
-    fn default() -> Self {
-        static COMMAND: std::sync::LazyLock<Option<String>> =
-            std::sync::LazyLock::new(|| std::env::args_os().nth(1)?.into_string().ok());
-        Self {
-            sequential: crate::batch_plan::sequential(),
-            command: COMMAND.as_deref(),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -106,6 +98,7 @@ pub struct Cards {
     pub(crate) original_cards: Vec<crate::compat::Card>,
     pub statistics: Option<Arc<crate::spectre::statistics::Statistics>>,
     pub spectre: Vec<crate::spectre::Template>,
+    pub(crate) structural_analyses: Vec<Analysis>,
     pub(crate) spectre_batch: Vec<(Analysis, Cards)>,
     // Native elaboration keeps the first card of each literal run here.
     // Its source location identifies the remaining borrowed physical lines.
@@ -115,7 +108,7 @@ pub struct Cards {
     pub(crate) full_lines: OnceLock<Vec<SpiceLine>>,
     pub(crate) mixed_functions: bool,
     pub(crate) mixed_option_origins: BTreeMap<String, SourceLine>,
-    pub(crate) option_warnings: std::sync::Mutex<BTreeSet<String>>,
+    pub(crate) option_warnings: Arc<std::sync::Mutex<BTreeSet<String>>>,
     pub(crate) control: ControlState,
     pub(crate) control_blocks: Vec<(usize, SourceLine)>,
     pub(crate) defer_controls: bool,
@@ -481,7 +474,7 @@ impl SaveSet {
                     labels.push(label.to_ascii_lowercase());
                 }
             })?;
-            for key in ["tran", "dc", "ac", "op", "noise"] {
+            for key in ["tran", "dc", "ac", "op", "noise", "hb", "pss"] {
                 if !analysis.is_empty() && !analysis.eq_ignore_ascii_case(key) {
                     continue;
                 }
@@ -686,6 +679,10 @@ pub(crate) fn parse_signals(
             return Err("empty probe between separators".into());
         }
         for label in crate::front::tokens(group)? {
+            if let Some(label) = commercial::mos_signal(label)? {
+                emit(&label);
+                continue;
+            }
             // ngspice also accepts device parameters and built-in vectors.
             if label.eq_ignore_ascii_case("all")
                 || [
@@ -967,9 +964,10 @@ fn spice_function_header(
             || cmd.eq_ignore_ascii_case(".control")
             || matches!(lowercase(cmd).as_ref(), ".print" | ".save" | ".probe")
             || (matches!(lowercase(cmd).as_ref(), ".option" | ".options")
-                && args
-                    .split_whitespace()
-                    .any(|a| a.eq_ignore_ascii_case("savecurrent")));
+                && args.split_whitespace().any(|a| {
+                    vocabulary::spice(&a.to_ascii_lowercase(), vocabulary::Scope::Option)
+                        == Some(vocabulary::Disposition::BareFlag)
+                }));
         if is_include(cmd) || is_bare_include(cmd, args) {
             includes = true;
             needs_spice |= has_sourcepath || pdk_path::has_variable(args);
@@ -1151,7 +1149,9 @@ impl Cards {
         self.periodic_stb
             || matches!(
                 self.analysis.as_deref(),
-                None | Some("tran" | "four" | "hb" | "hbmatch" | "envlp")
+                None | Some(
+                    "tran" | "four" | "hb" | "pss" | "hbxf" | "pnoise" | "hbmatch" | "envlp"
+                )
             )
     }
 
@@ -1182,6 +1182,7 @@ impl Cards {
         };
         let mut stack = vec![(origin.file.to_path_buf(), None)];
         cards.read_include(include, &mut stack, cache)?;
+        commercial::lower(&mut cards)?;
         parasitics::lower(&mut cards.lines)?;
         if let Some(sources) = &cache.control_sources {
             cards.lines = cards.control_declarations(sources);
@@ -1390,6 +1391,7 @@ impl Cards {
         }
         read?;
         cards.lines.retain(|line| !line.text.starts_with(OUTPUT));
+        commercial::lower(cards)?;
         parasitics::lower(&mut cards.lines)?;
         cards.control.finish()?;
         if !cards.lines.iter().any(|l| is_include(split(&l.text).0)) {

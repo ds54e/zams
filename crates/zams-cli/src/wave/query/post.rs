@@ -284,7 +284,7 @@ pub(super) fn run(
         }
         let (name, value) = reading.finish()?;
         writeln!(
-            std::io::stdout(),
+            crate::outcome::stdout(),
             "{{{}\"measurements\":{{{}:{value:.17e}}}}}",
             crate::JSON_V1_PREFIX,
             quoted(name)
@@ -314,7 +314,16 @@ pub(super) fn run(
             return Err("SOA limit must be nonnegative".into());
         }
         let (t, value) = peak(&mut r, rows, inputs[1], prune)?;
-        writeln!(std::io::stdout(), "{{{}\"sampled_grid\": true,\"probe\":{},\"time_s\":{t},\"value\":{value},\"peak_abs\":{},\"limit\":{limit},\"violated\":{}}}",
+        crate::outcome::check(crate::outcome::Check::new(
+            &probes[0].as_ref().unwrap().label,
+            "soa",
+            if value.abs() > limit {
+                crate::Exit::Fail
+            } else {
+                crate::Exit::Ok
+            },
+        ));
+        writeln!(crate::outcome::stdout(), "{{{}\"sampled_grid\": true,\"probe\":{},\"time_s\":{t},\"value\":{value},\"peak_abs\":{},\"limit\":{limit},\"violated\":{}}}",
             crate::JSON_V1_PREFIX, quoted(&probes[0].as_ref().unwrap().label), value.abs(), value.abs() > limit)?;
     }
     Ok(())

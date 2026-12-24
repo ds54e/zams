@@ -210,7 +210,7 @@ fn event_stop_outside_the_exact_tick_range_fails_before_recording() {
 
 fn timing_map(data: &str, clock: &str) -> String {
     format!(
-        r#""timing_checks":[{{"name":"io","data":"{data}","clock":"{clock}","data_edge":"rising","setup_ps":1,"hold_ps":0.3}}]"#
+        r#""timing_checks":[{{"name":"io","data":"{data}","clock":"{clock}","data_edge":"rising","report_only":true,"setup_ps":1,"hold_ps":0.3}}]"#
     )
 }
 
@@ -555,7 +555,7 @@ Vc c 0 PWL(0 0 12p 0 20p 1)
         r#"{"low_ratio":0.25,"high_ratio":0.5,
         "a2d":[{"port":"data","node":"d"},{"port":"clk","node":"c"}],
         "jitter":{"node":"d","threshold_v":0.5,"period_ps":40,"start_ps":16,"stop_ps":136},
-        "timing_checks":[{"name":"io","data":"data","clock":"clk","setup_ps":1,"hold_ps":1}]}"#,
+        "timing_checks":[{"name":"io","data":"data","clock":"clk","report_only":true,"setup_ps":1,"hold_ps":1}]}"#,
     );
     let report = b.recording("edges.sp", "dut", "edges", &["--wave-grid", "uniform"]);
     for slack in margins(&report) {

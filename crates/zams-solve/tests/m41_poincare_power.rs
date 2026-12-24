@@ -625,8 +625,9 @@ Slo mid 0 sense ref swm on
             );
         }
     }
-    // A unit multiplier blocks waveform output too. An underresolved
-    // energy audit must expose its residual and withhold the CSV.
+    // An ideal voltage/inductor loop fails topology checks before shooting.
+    // Use conserved charge for a unit multiplier that reaches the solver.
+    // An underresolved energy audit must also withhold the CSV.
     for (deck, option, diagnostic) in [
         (
             "neutral inductor
@@ -634,6 +635,16 @@ V1 input 0 1
 R1 input 0 1
 L1 loop 0 1
 V2 loop 0 0
+.tran 40n 100u uic
+.end",
+            &["--probe", "v(input)"][..],
+            "VOLTAGE_INDUCTOR_LOOP",
+        ),
+        (
+            "neutral capacitor
+V1 input 0 1
+R1 input 0 1
+C1 isolated 0 1u
 .tran 40n 100u uic
 .end",
             &["--probe", "v(input)"][..],

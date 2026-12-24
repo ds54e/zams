@@ -11,16 +11,15 @@ pub(crate) const DISTO: &str =
 // Xschem decks sometimes use the singular spelling as a display flag.
 // Strip only the bare flag, preserving real savecurrents assignments.
 pub(crate) fn compat_options(line: &mut SpiceLine) -> Result<()> {
+    use crate::cards::vocabulary::{spice, Disposition, Scope};
     let (cmd, args) = split(&line.text);
-    if !(cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options"))
-        || !args.to_ascii_lowercase().contains("savecurrent")
-    {
+    if !(cmd.eq_ignore_ascii_case(".option") || cmd.eq_ignore_ascii_case(".options")) {
         return Ok(());
     }
     let fields = comma_fields(args).map_err(|e| located(line, e))?;
     let mut keep = Vec::new();
     for (i, field) in fields.iter().enumerate() {
-        if field.eq_ignore_ascii_case("savecurrent")
+        if spice(&field.to_ascii_lowercase(), Scope::Option) == Some(Disposition::BareFlag)
             && keep.last() != Some(&"=")
             && fields.get(i + 1) != Some(&"=")
         {

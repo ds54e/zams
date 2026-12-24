@@ -263,7 +263,8 @@ D1 a 0 dm
     for mut args in [
         vec!["hb", "--probe", "v(a)", "--pnoise", "1e3"],
         vec![
-            "pnoise",
+            "pss",
+            "--pnoise",
             "--probe",
             "v(a)",
             "--period",

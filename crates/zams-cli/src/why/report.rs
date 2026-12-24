@@ -332,7 +332,9 @@ impl Report {
             {
                 self.add(loc, &element.name, 99);
             }
-            if lower.contains("invalid circuit data") && matches!(element.kind, 'd' | 'q' | 'm') {
+            if lower.contains("invalid circuit data")
+                && matches!(element.kind, 'd' | 'q' | 'j' | 'm')
+            {
                 self.add(loc, &element.name, 60);
             }
         }

@@ -10,7 +10,7 @@ use std::{
 
 struct Point {
     table: Table,
-    error: Option<String>,
+    error: Option<(crate::Exit, String)>,
 }
 
 // RAW headers are local to a plot. For stdout retain the numeric fields
@@ -59,10 +59,12 @@ pub(crate) fn qualify_axes(columns: &[String], axes: &mut [String]) {
     }
 }
 
-// Keep the formatted rows in their point buffers until all points succeed.
+// Commit in sweep order, including the solved prefix of a failed bias sweep.
 #[derive(Default)]
 struct Output {
     stable_orbit: bool,
+    incomplete: bool,
+    info: Option<super::info::Report>,
     dc_samples: Vec<(f64, Vec<[f64; 2]>)>,
     measurements: Vec<crate::measure::Measurements>,
     counters: Option<PhaseCounters>,
@@ -141,6 +143,13 @@ impl Output {
     fn commit(&mut self, point: Point) -> Result<()> {
         let mut table = point.table;
         self.stable_orbit |= table.stable_orbit;
+        // A DC source sweep may have produced rows before its last solve failed.
+        let partial = point
+            .error
+            .as_ref()
+            .is_some_and(|(code, _)| *code == crate::Exit::Exec)
+            && (!table.rows.is_empty()
+                || table.waveform_rows.as_ref().is_some_and(|v| !v.is_empty()));
         if let Some(sample) = table.dc_sample.take().filter(|_| point.error.is_none()) {
             if self.dc_samples.len() != sample.offset {
                 return Err("DC measurement set changed during sweep".into());
@@ -153,6 +162,17 @@ impl Output {
         } else if point.error.is_none() && !self.dc_samples.is_empty() {
             return Err("DC measurement set changed during sweep".into());
         }
+        if let Some(report) = table.info {
+            if let Some(out) = &mut self.info {
+                out.merge(report)?;
+            } else if self.columns.is_empty() {
+                self.info = Some(report);
+            } else {
+                return Err("inconsistent sweep info".into());
+            }
+        } else if self.info.is_some() {
+            return Err("inconsistent sweep info".into());
+        }
         self.measurements.extend(table.measurements);
         let (before, after) = table.diagnostics.split_at(table.columns_at);
         let mut err = io::stderr().lock();
@@ -163,6 +183,10 @@ impl Output {
             }
         }
         err.write_all(before)?;
+        if let Some((code, error)) = point.error.as_ref().filter(|_| !partial) {
+            err.write_all(after)?;
+            return Err(code.error(error));
+        }
         if let Some(values) = table.waveform_rows {
             let positions = self.waveform_positions(table.columns);
             self.waveform_rows.push(WaveformRows {
@@ -176,9 +200,6 @@ impl Output {
             return Err("inconsistent sweep output columns".into());
         }
         err.write_all(after)?;
-        if let Some(error) = point.error {
-            return Err(error.into());
-        }
         if !self.raw.is_empty() {
             let mut plots = table.raw.ok_or("missing RAW plot")?.finish()?;
             if let Some(op) = table.op_raw {
@@ -207,6 +228,9 @@ impl Output {
             // the ordered diagnostics copied above.
             self.rows.push(table.rows);
         }
+        if let Some((code, error)) = point.error {
+            return Err(code.error(error));
+        }
         Ok(())
     }
 
@@ -227,6 +251,9 @@ impl Output {
         envelope_files: impl Iterator<Item = std::path::PathBuf>,
         writer: impl io::Write,
     ) -> Result<()> {
+        if let Some(report) = self.info {
+            return report.write(writer);
+        }
         qualify_axes(&self.columns, &mut axes);
         let mut out = io::BufWriter::new(writer);
         if json {
@@ -309,7 +336,8 @@ impl Output {
             writeln!(io::stderr(), "phase_counters={}", counts.stderr_json())?;
         }
         out.flush()?;
-        raw::Destination::publish_all(self.raw)?;
+        raw::Destination::publish_prefix(self.raw, !self.incomplete)
+            .map_err(crate::outcome::output)?;
         crate::measure::status(
             self.measurements
                 .iter()
@@ -401,11 +429,13 @@ pub(super) fn run(
     let mut paths = BTreeSet::new();
     let mut output = Output::default();
     for request in requests.iter().chain(op_requests.iter()) {
-        let path = crate::output_path(request.file.as_ref())?;
+        let path = crate::output_path(request.file.as_ref()).map_err(crate::outcome::output)?;
         if !paths.insert(path.clone()) {
             return Err(format!("duplicate output {}", path.display()).into());
         }
-        output.raw.push(raw::Destination::new(path)?);
+        output
+            .raw
+            .push(raw::Destination::new(path).map_err(crate::outcome::output)?);
     }
     let axes = if command == "mc" {
         plan.template.scalar_axes()
@@ -462,8 +492,8 @@ pub(super) fn run(
                 writeln!(table.diagnostics, "sweep {i} {:?}", deck.coordinates)?;
             }
             // MC must check the actual sampled circuit, not its schema deck.
-            if plan.transient && command != "mc" {
-                crate::soa::check_assertions(&deck)?;
+            if command != "mc" {
+                crate::soa::check_assertions(&deck, crate::soa::Scope::Point(i))?;
             }
             if mismatch {
                 let probe = if command == "stbmatch" {
@@ -512,16 +542,26 @@ pub(super) fn run(
         });
         Point {
             table,
-            error: result.err().map(|e| e.to_string()),
+            error: result
+                .err()
+                .map(|e| (crate::outcome::classify(e.as_ref()), e.to_string())),
         }
     };
 
-    if outer <= 1 {
-        for i in 0..count {
-            output.commit(point(i, &plan.models))?;
-        }
+    let result = if outer <= 1 {
+        (0..count).try_for_each(|i| output.commit(point(i, &plan.models)))
     } else {
-        run_parallel(count, outer, point, &mut output)?;
+        run_parallel(count, outer, point, &mut output)
+    };
+    if let Err(error) = result {
+        if matches!(command, "op" | "dc")
+            && crate::outcome::classify(error.as_ref()) == crate::Exit::Exec
+            && (!output.rows.is_empty() || !output.waveform_rows.is_empty())
+        {
+            output.incomplete = true;
+            output.finish(axes, json, std::iter::empty(), writer)?;
+        }
+        return Err(error);
     }
     let envelope_files = envelope_dir
         .iter()

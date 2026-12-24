@@ -2,6 +2,7 @@
 use crate::{pnjlim, Node};
 pub use zams_api::noise::NoiseCapability;
 mod bjt;
+pub(crate) mod jfet;
 pub use bjt::{Bjt, BjtModel, BjtType};
 mod diode_charge;
 pub(crate) use diode_charge::{

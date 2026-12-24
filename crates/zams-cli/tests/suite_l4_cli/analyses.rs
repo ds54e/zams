@@ -37,7 +37,8 @@ fn dc_operating_point_and_sweep_follow_the_deck() {
     assert_eq!(op, "v(out)\n2\n");
     let output = success(run("dc", "divider.sp", "i(Vbias)", &["--format", "json"]));
     let data = json::parse(&output);
-    assert_eq!(data["columns"].array()[1].string(), "i(vbias)");
+    let data = &data["runs"].array()[0]["table"];
+    assert_eq!(data["columns"].array()[1]["name"].string(), "i(vbias)");
     let rows = data["rows"].array();
     assert_eq!(rows.len(), 5);
     for (row, source) in rows.iter().zip([0.3, 0.2, 0.1, 0., -0.1]) {
@@ -319,9 +320,9 @@ fn swept_rc_measurements_match_charge_decay_and_restart_each_corner() {
     for (i, run) in runs.iter().enumerate() {
         let r = [1000., 2000., 1000.][i / 2];
         let temp = [-20., 80.][i % 2];
-        assert_eq!(run["parameters"]["resistance"].number(), r);
-        assert_eq!(run["parameters"]["temp"].number(), temp);
-        assert_eq!(run["step"].number(), i as f64);
+        assert_eq!(run["coordinates"]["resistance"].number(), r);
+        assert_eq!(run["coordinates"]["temp"].number(), temp);
+        assert_eq!(run["index"].number(), i as f64);
         let tau = r * 1e-6;
         let initial = 1. + temp / 100.;
         let voltage = |t: f64| initial * (-t / tau).exp();
@@ -346,7 +347,7 @@ fn swept_rc_measurements_match_charge_decay_and_restart_each_corner() {
 #[test]
 fn critically_damped_rlc_matches_forced_response_and_slew() {
     let report = sim_report("k4_rlc.sp");
-    let m = &report["measurements"];
+    let m = &report["runs"].array()[0]["measurements"];
     close(m["final_cross"].number(), 5. * TAU / 12. - 0.1, 1e-6);
     let t = 2.075_f64;
     close(
@@ -378,7 +379,7 @@ fn parallel_rc_branch_currents_follow_analytic_source_derivatives() {
         ("ex", down - up, up / 0.1 - down / 0.2),
     ] {
         close(
-            report["measurements"][name].number(),
+            report["runs"].array()[0]["measurements"][name].number(),
             -value / 2. - 0.02 * slope,
             5e-5,
         );
@@ -482,7 +483,17 @@ fn raw_output_keeps_analysis_reports_and_rejects_conflicting_paths() {
             "v(out)",
             &[&args[..], &["--raw-out", raw]].concat(),
         ));
-        assert_eq!(actual, expected);
+        if cmd == "dc" {
+            // The result also records the newly published RAW artifact.
+            assert_eq!(
+                actual.split_once(r#","artifacts":"#).unwrap().0,
+                expected.split_once(r#","artifacts":"#).unwrap().0
+            );
+            let report = json::parse(&actual);
+            assert_eq!(report["artifacts"].array().len(), 1);
+        } else {
+            assert_eq!(actual, expected);
+        }
         assert!(std::fs::read(&path).unwrap().starts_with(b"Title: "));
     }
     let input = dir.join("input.sp");

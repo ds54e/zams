@@ -4,8 +4,8 @@ mod expr;
 mod flow;
 mod output;
 use super::*;
-pub(crate) use expr::check_expression;
 use expr::Vector;
+pub(crate) use expr::{check_expression, check_vector_list};
 pub(crate) use flow::alter_args;
 pub(super) use output::RawSchema;
 use std::rc::Rc;
@@ -653,9 +653,17 @@ impl State {
         }
         Ok(())
     }
-    fn measure(&mut self, args: &str, report: &mut Report, group_start: usize) -> Result<()> {
+    fn measure(
+        &mut self,
+        args: &str,
+        report: &mut Report,
+        group_start: usize,
+        failure: &mut Exit,
+    ) -> Result<()> {
         let p = &self.plots[&self.current];
         let (target, body) = cards::split(args);
+        // Plot selection is a deck error even after an earlier solve.
+        *failure = Exit::Input;
         if p.source.is_none() {
             return Err("meas must follow run or a matching analysis".into());
         }
@@ -682,6 +690,7 @@ impl State {
                 })?
                 .clone()
         };
+        *failure = Exit::Exec;
         let saved = self.current.clone();
         for name in self.sweep_plots(&selected) {
             self.current = name;
@@ -880,13 +889,21 @@ impl State {
                     self.current = "const".into()
                 }
             }
-            "meas" | "measure" => self.measure(args, report, self.group_start)?,
+            "meas" | "measure" => {
+                self.measure(args, report, self.group_start, &mut plan.failure)?
+            }
             "wrdata" | "write" => {
                 let append = self.append;
                 let current = self.current.clone();
                 for name in self.sweep_plots(&current) {
                     self.current = name;
-                    self.output(&cmd.to_ascii_lowercase(), args, plan, plots)?;
+                    self.output(&cmd.to_ascii_lowercase(), args, plan, plots)
+                        .inspect_err(|err| {
+                            if cmd.eq_ignore_ascii_case("wrdata") && err.is::<expr::UnknownVector>()
+                            {
+                                plan.failure = Exit::Input;
+                            }
+                        })?;
                     self.append = true;
                 }
                 self.current = current;
@@ -897,6 +914,78 @@ impl State {
         }
         Ok(())
     }
+}
+
+pub(crate) fn select_control(cards: &mut Cards) -> Result<()> {
+    let skipped = flow::Flow::select(&mut cards.control.program)?;
+    if !skipped.is_empty() {
+        cards
+            .lines
+            .retain(|line| !site(line).is_some_and(|s| skipped.contains(&s)));
+    }
+    Ok(())
+}
+
+// Follow the batch dispatch table without creating plots, solving the
+// circuit or opening output files. Only apply edits known before a solve.
+pub(super) fn validate(
+    plan: &mut BatchPlan,
+    lines: &[SpiceLine],
+    report: &mut Report,
+    plots: &mut Vec<Plot>,
+) -> Result<()> {
+    let program = std::mem::take(&mut plan.cards.control.program);
+    let mut vm = State::new(plan.options.batch, &program);
+    let mut active = 0..0;
+    if plan.dispatch.is_empty() {
+        active = 0..plan.steps.len();
+        for i in active.clone() {
+            plan.execute_step(i, lines, report, plots, Some(&mut vm))?;
+        }
+    }
+    let mut dynamic_plot = false;
+    for (origin, text) in &program {
+        let (cmd, args) = cards::split(text);
+        if let Some(range) = plan
+            .dispatch
+            .get(&(origin.file.clone(), origin.line))
+            .cloned()
+        {
+            active = range;
+            dynamic_plot = false;
+            for i in active.clone() {
+                plan.execute_step(i, lines, report, plots, Some(&mut vm))?;
+            }
+            continue;
+        }
+        let cmd = cmd.to_ascii_lowercase();
+        let error = |why: &str| format!("{origin}: .control {text}: {why}");
+        match cmd.as_str() {
+            "quit" => break,
+            "foreach" if cards::split(args).1.is_empty() => {
+                return Err(error("foreach requires values").into());
+            }
+            "setplot" | "destroy" => dynamic_plot = true,
+            "meas" | "measure" if !dynamic_plot => {
+                let target = cards::split(args).0;
+                let group = active
+                    .clone()
+                    .map(|i| (i, plan.steps[i].analysis.name(), i));
+                if !target.contains('$') && measurement_plot(target, group).is_none() {
+                    return Err(error("meas must follow run or a matching analysis").into());
+                }
+            }
+            "reset" => vm.edits.reset(),
+            "alter" | "alterparam" | "altermod" => {
+                let (_, _, rhs) = alter_args(args).map_err(|e| error(&e.to_string()))?;
+                if !args.contains('$') && crate::expr::scalar(rhs.trim()).is_ok() {
+                    vm.alter(&cmd, args).map_err(|e| error(&e.to_string()))?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn execute(
@@ -932,7 +1021,9 @@ pub(super) fn execute(
         }
         let mut execute = || -> Result<()> {
             if cmd.eq_ignore_ascii_case("let") {
-                return vm.let_binding(args);
+                return vm
+                    .let_binding(args)
+                    .inspect_err(|_| plan.failure = Exit::Input);
             }
             let expanded = vm.expand(args)?;
             let args = expanded.as_str();

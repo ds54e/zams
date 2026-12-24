@@ -634,7 +634,9 @@ pub(super) fn run(
     if qphb && hb_harmonics.is_none() {
         return qp::run(sweep, flags, table, f2, powers, summary);
     }
-    let gain = sweep.reference_gain(f1)?;
+    let gain = sweep
+        .reference_gain(f1)
+        .map_err(crate::outcome::execution)?;
     let mut p1db = None;
     let mut iip3 = None;
     let mut previous_im3: Option<(f64, f64)> = None;
@@ -644,7 +646,7 @@ pub(super) fn run(
         let pac = f2.filter(|_| iip3.is_none());
         let (pout, im3) = sweep
             .measure(pin, pac)
-            .map_err(|e| format!("RF sweep at {pin} dBm: {e}"))?;
+            .map_err(|e| crate::outcome::execution(format!("RF sweep at {pin} dBm: {e}")))?;
         let linear = gain + pin;
         if let Some(im3) = im3.filter(|_| (pout - linear).abs() <= 0.05) {
             if let Some((last_pin, last_im3)) = previous_im3 {
@@ -662,7 +664,9 @@ pub(super) fn run(
             // Bisect the first observed gain crossing in input dBm.
             while hi - lo > 0.02 {
                 let mid = f64::midpoint(lo, hi);
-                let (p, _) = sweep.measure(mid, None)?;
+                let (p, _) = sweep
+                    .measure(mid, None)
+                    .map_err(crate::outcome::execution)?;
                 if p <= gain + mid - 1. {
                     hi = mid;
                 } else {
@@ -670,7 +674,13 @@ pub(super) fn run(
                 }
             }
             let at = f64::midpoint(lo, hi);
-            p1db = Some((at, sweep.measure(at, None)?.0));
+            p1db = Some((
+                at,
+                sweep
+                    .measure(at, None)
+                    .map_err(crate::outcome::execution)?
+                    .0,
+            ));
         }
         if (!compression || p1db.is_some()) && (f2.is_none() || iip3.is_some()) {
             break;

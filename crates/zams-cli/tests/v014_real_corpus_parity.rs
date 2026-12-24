@@ -522,7 +522,7 @@ fn why_locates_corpus_faults_and_repaired_decks_solve() {
         let probe = case["probes"].string().split(',').next().unwrap();
         for args in [&["why", "--live"][..], &[command, "--probe", probe]] {
             let failure = zams(dir, args);
-            assert_eq!(failure.status.code(), Some(1), "{id} {args:?}: {failure:?}");
+            assert_eq!(failure.status.code(), Some(4), "{id} {args:?}: {failure:?}");
             assert!(failure.stdout.is_empty(), "{id} {args:?}: {failure:?}");
             let message = String::from_utf8(failure.stderr).unwrap();
             assert!(message.contains(cause), "{id} {args:?}: {message}");

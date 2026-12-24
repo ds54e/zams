@@ -15,8 +15,78 @@ def sha(path):
 
 
 def fingerprint(base, paths):
-    rows = [(str(p.relative_to(base)), sha(p)) for p in sorted(paths) if p.is_file()]
+    rows = [(p.relative_to(base).as_posix(), sha(p)) for p in sorted(paths) if p.is_file()]
     return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
+def stage_tree(base, target, index, overlay=False):
+    """Preserve the relative include closure. Never glob alternative pinouts."""
+    base = base.resolve(strict=True)
+    pending = [base / index]
+    include = re.compile(r"""^\s*(\.inc(?:lude)?|include|\.lib)\s+(?:"([^"]+)"|'([^']+)'|([^\s;]+))(.*)$""", re.I)
+    seen = set()
+    while pending:
+        path = pending.pop()
+        rel = path.relative_to(base)
+        if rel in seen:
+            continue
+        seen.add(rel)
+        data = path.read_bytes()
+        if overlay and rel.name == "sky130_fd_pr__nfet_05v0_nvt.pm3.spice":
+            data = data.replace(b'include "sky130_fd_pr__esd_nfet_05v0_nvt.pm3"',
+                                b'.include "../esd_nfet_05v0_nvt/sky130_fd_pr__esd_nfet_05v0_nvt.pm3.spice"')
+        if overlay and rel.as_posix() == index:
+            # Explicit four-terminal bipolar models omitted by the legacy index.
+            def bipolar(match):
+                corner = {"ss": "s", "ff": "f"}.get(match[1].lower(), "t")
+                return (match[0] + "\n* Zams bipolar overlay\n"
+                        '.include "../cells/cap_var_hvt/sky130_fd_pr__cap_var_hvt.model.spice"\n'
+                        f'.include "../cells/npn_05v5/sky130_fd_pr__npn_05v5__{corner}.corner.spice"\n'
+                        '.include "../cells/pnp_05v5/sky130_fd_pr__pnp_05v5_W3p40L3p40.model.spice"')
+            data = re.sub(r"(?im)^\.lib[ \t]+(tt|ss|sf|fs|ff)\b", bipolar, data.decode()).encode()
+        out = target / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(data)
+        for n, line in enumerate(data.decode().splitlines(), 1):
+            m = include.match(line)
+            if not m or (m[1].lower() == ".lib" and not re.split(r"[;$]", m[5])[0].strip()):
+                continue
+            operand = Path(m[2] or m[3] or m[4])
+            child = Path(os.path.normpath(path.parent / operand))
+            if (operand.is_absolute() or base not in child.parents or not child.is_file()
+                    or child.resolve() != child):
+                raise ValueError(f"{path}:{n}: missing or unsafe include {operand}")
+            pending.append(child)
+
+
+def package(kit, src, archive, overlay):
+    import gzip
+    import io
+    import tarfile
+    import tempfile
+    index, engine = {"sky130": ("models/sky130.lib.spice", "bsim4_ecl"),
+                     "gf180mcu": ("sm141064.ngspice", "bsim4_ecl"),
+                     "sg13g2": ("cornerMOSlv.lib", "psp103")}[kit]
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp)
+        stage_tree(src, target, index, overlay)
+        entries = [{"path": p.relative_to(target).as_posix(), "sha256": sha(p),
+                    "size_bytes": p.stat().st_size} for p in sorted(target.rglob("*")) if p.is_file()]
+        manifest = dict(schema="zams.osdi-bundle/2", target="any", kit=kit,
+                        engines=[engine], index=index, entries=entries)
+        with archive.open("wb") as stream, gzip.GzipFile(filename="", mode="wb", fileobj=stream, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w") as tar:
+                for name in ["manifest.json"] + [e["path"] for e in entries]:
+                    data = json.dumps(manifest, sort_keys=True).encode() if name == "manifest.json" else (target / name).read_bytes()
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+    print(sha(archive), archive.name)
+
+
+if sys.argv[1] == "--pack":
+    package(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), "--bipolar-overlay" in sys.argv[5:])
+    sys.exit(0)
 
 
 if sys.argv[1] == "--verify-cards":
@@ -194,34 +264,6 @@ def build():
     return sha(dest)
 
 
-def sky_cards(path, cells):
-    # Certification trees omit most devices referenced by all.spice. Keep
-    # global cards (including their continuation lines) verbatim, and only
-    # follow includes belonging to the staged families. LOD is staged once
-    # at the start of each corner, also for older indexes without all.spice.
-    include = re.compile(r"""^\s*\.inc(?:lude)?\s+(?:"([^"]+)"|'([^']+)'|([^\s;]+))""", re.I)
-    keep = False
-    for line in path.read_text().splitlines():
-        words = line.partition(";")[0].lower().split()
-        if not words or words[0].startswith("*"):
-            continue
-        if words[0].startswith("+"):
-            if keep:
-                yield line
-            continue
-        keep = words[0] in (".option", ".options", ".param", ".func", ".temp", ".global")
-        match = include.match(line)
-        if match:
-            operand = Path(next(group for group in match.groups() if group is not None))
-            if operand == Path("all.spice") and path.name != "all.spice":
-                yield from sky_cards(path.parent / operand, cells)
-                continue
-            parts = operand.parts
-            keep = len(parts) == 4 and parts[:2] == ("..", "cells") and parts[2] in cells
-        if keep or words[0] in (".lib", ".endl"):
-            yield line
-
-
 def stage_cards():
     if kit == "asap7":
         asap7_inputs("asap7/", cards)
@@ -247,45 +289,7 @@ def stage_cards():
         index = src / "models/sky130.lib.spice"
         if not index.is_file():
             return
-        # The certification bundle contains only these two cell families.
-        cells = ("nfet_01v8", "pfet_01v8")
-        for cell in cells:
-            folder = Path("cells", cell)
-            (cards / folder).mkdir(parents=True)
-            for p in (src / folder).glob("*.spice"):
-                shutil.copyfile(p, cards / folder / p.name)
-        (cards / "models").mkdir()
-        shutil.copyfile(src / "models/parameters/lod.spice", cards / "models/lod.spice")
-        sections = {}
-        active = None
-        globals_ = []
-        for line in sky_cards(index, cells):
-            words = line.partition(";")[0].lower().split()
-            if len(words) == 2 and words[0] == ".lib":
-                active = words[1]
-                sections.setdefault(active, [])
-            elif words[:1] == [".endl"]:
-                active = None
-            elif active:
-                sections[active].append(line)
-            else:
-                globals_.append(line)
-        corners = ("tt", "ss", "ff", "sf", "fs")
-        if not any(corner in sections for corner in corners):
-            sys.exit(f"{index}: no supported SKY130 .lib corners")
-        with (cards / "models/sky130.lib.spice").open("w") as out:
-            for corner in corners:
-                if corner not in sections:
-                    continue
-                out.write(f".lib {corner}\n.include lod.spice\n")
-                for line in globals_ + sections[corner]:
-                    out.write(line + "\n")
-                out.write(f".endl {corner}\n")
-        for cell in cells:
-            for suffix in ("tt.corner", "tt.pm3", "mismatch.corner"):
-                path = cards / "cells" / cell / f"sky130_fd_pr__{cell}__{suffix}.spice"
-                if not path.is_file():
-                    sys.exit(f"{src}: missing {path.name}")
+        stage_tree(src, cards, "models/sky130.lib.spice")
 
 
 try:

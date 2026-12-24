@@ -1785,20 +1785,15 @@ pub(crate) fn deck_flags(flags: &Flags) -> Flags {
 }
 
 fn prepare_decks(decks: &mut [(String, LoadedDeck)], map: &Map) -> Result<f64> {
+    for (_, deck) in decks.iter() {
+        crate::soa::reject_cosim_assertions(deck)?;
+    }
     map.add_rail_measures(decks)?;
     let tran = decks
         .iter()
         .find_map(|(_, deck)| deck.tran)
         .ok_or("cosim requires a transient stop time")?;
     for (name, deck) in decks {
-        // The standalone SOA replay has no digital drives or rollback
-        // history. It cannot certify the coupled trajectory.
-        if deck.soa.iter().any(|m| m.assertion) {
-            return Err(".assert is unsupported in cosim (including MC trials)".into());
-        }
-        if !deck.soa.is_empty() {
-            return Err(".soa is unsupported in cosim (including MC trials)".into());
-        }
         if deck.uic {
             return Err("cosim requires DC initialization and does not support UIC".into());
         }
@@ -1860,7 +1855,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             args = report;
         }
-        return ie_report::run(&args, &mut std::io::stdout().lock());
+        crate::outcome::phase(crate::Exit::Input);
+        return ie_report::run(&args, &mut crate::outcome::stdout());
     }
     const INCLUDE_FLAGS: &[&str] = &["--sv-include", "--include-dir", "-I"];
     let mut options = vec![
@@ -1869,7 +1865,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--vcd",
         "--fst",
         "--sweep",
-        "--format",
         "--tick",
         "--mode",
         "--sync",
@@ -1931,7 +1926,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         input_role,
     )?
     else {
-        writeln!(std::io::stdout(), "{}", help::USAGE)?;
+        writeln!(crate::outcome::stdout(), "{}", help::USAGE)?;
         return Ok(());
     };
     add_defines(&mut flags, definitions)?;
@@ -1987,11 +1982,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         return crate::analysis::cosim_sweep(&flags, &include_dirs);
     }
-    if flags.contains_key("--format") {
-        return Err("--format requires --sweep".into());
-    }
     let profile = Profile::new(flags.contains_key("--profile"));
     let clock = Clock::from_flags(&flags)?;
+    if !flags.contains_key("--connect") && !flags.contains_key("--config") {
+        return Err("missing --connect".into());
+    }
+    crate::outcome::phase(crate::Exit::Input);
     let (map, mut decks) = standalone(&flags, &include_dirs)?;
     let end = prepare_decks(&mut decks, &map)?;
     let session = Session::new(&flags, map, end, clock)?;
@@ -2010,7 +2006,22 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         let runner = session.prepare_sv(&flags, &include_dirs)?;
         session.run(&runner, trial, Some(&mut recording))?
     };
-    write_scalars(&mut std::io::stdout().lock(), scalars.values)
+    scalars.verdicts(None);
+    if crate::outcome::json() {
+        let values = scalars
+            .values
+            .iter()
+            .map(|(name, v)| format!("{}:{}", crate::quoted(name), crate::json_number(*v)))
+            .collect::<Vec<_>>()
+            .join(",");
+        writeln!(
+            crate::outcome::stdout(),
+            r#"{{"runs":[{{"results":{{{values}}}}}]}}"#
+        )?;
+        Ok(())
+    } else {
+        write_scalars(&mut crate::outcome::stdout(), scalars.values)
+    }
 }
 
 fn write_scalars(out: &mut impl Write, values: Vec<(String, Option<f64>)>) -> Result<()> {
@@ -2273,6 +2284,39 @@ impl Session {
         }))
     }
 
+    /// Bind the actual peer toolchain as well as the ordered HDL project.
+    pub(crate) fn study_inputs(&self, flags: &Flags) -> Result<Vec<PathBuf>> {
+        let controller = self.map.controller.as_ref();
+        let manifest = controller.and_then(|c| c.veryl_manifest());
+        let mut inputs = output::digital_inputs(flags, &[], manifest.as_deref())?;
+        inputs.extend(sv_files(flags, &[])?.filelists);
+        let program = if let Some(ctrl) = controller {
+            ctrl.program.clone()
+        } else {
+            match Backend::select(flags)? {
+                Backend::Sv(DigitalBackend::Icarus(bin)) => {
+                    inputs.insert(
+                        crate::digital::vvp_sibling(&bin)
+                            .or_else(|| crate::digital::on_path("vvp"))
+                            .ok_or("missing vvp")?,
+                    );
+                    bin
+                }
+                Backend::Sv(DigitalBackend::Xezim(bin) | DigitalBackend::Cmd(bin))
+                | Backend::Verilator(bin) => bin,
+            }
+        };
+        let bin = if program.components().count() == 1 {
+            crate::digital::on_path(program.to_str().ok_or("invalid runner path")?)
+                .ok_or("missing digital runner")?
+        } else {
+            program
+        };
+        inputs.retain(|p| p.is_file());
+        inputs.insert(bin);
+        Ok(inputs.into_iter().collect())
+    }
+
     pub(crate) fn prepare_sv(&self, flags: &Flags, include_dirs: &[PathBuf]) -> Result<PreparedSv> {
         let Self {
             ref map,
@@ -2413,6 +2457,9 @@ impl Session {
         mut trial: Trial<'_>,
         recording: Option<&mut CliRecording>,
     ) -> Result<TrialResult> {
+        if recording.is_some() {
+            crate::outcome::phase(crate::Exit::Exec);
+        }
         let mut floor = None;
         if let Some(circuit) = trial.floor.take() {
             let companion = Trial {
@@ -2432,11 +2479,13 @@ impl Session {
             }
             quiet.jitter
         });
+        let start = result.values.len();
         if let Some(measured) = &result.jitter {
             result
                 .values
                 .extend(measured.report(floor.as_ref().unwrap_or(measured)));
         }
+        result.unresolved(start..result.values.len());
         Ok(result)
     }
 }
@@ -2448,6 +2497,7 @@ enum RecordingMode {
 }
 
 pub(crate) struct CliRecording {
+    requested: bool,
     files: Option<output::Recordings>,
     save: Option<checkpoint::Save>,
     profile: Option<Profile>,
@@ -2486,6 +2536,7 @@ impl CliRecording {
             )?)
         };
         Ok(Self {
+            requested: files.is_some(),
             files,
             save,
             profile: Some(profile),
@@ -2500,11 +2551,41 @@ impl CliRecording {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct TrialResult {
+    pub checks: Vec<crate::outcome::Check>,
     pub counters: Option<PhaseCounters>,
     jitter: Option<jitter::Statistics>,
     pub values: Vec<(String, Option<f64>)>,
     pub trajectory_hash: u64,
     pub event_hash: u64,
+}
+
+impl TrialResult {
+    pub(crate) fn verdicts(&self, point: Option<usize>) {
+        for mut check in self.checks.iter().cloned() {
+            check.point = point;
+            if check.exit != crate::Exit::Ok {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{}: {}{}",
+                    check.name,
+                    check.exit.status(true),
+                    if check.binding { "" } else { " (report only)" }
+                );
+            }
+            crate::outcome::check(check);
+        }
+    }
+    fn unresolved(&mut self, range: std::ops::Range<usize>) {
+        for (name, value) in &self.values[range] {
+            if value.is_none() {
+                self.checks.push(crate::outcome::Check::new(
+                    name,
+                    "measurement",
+                    crate::Exit::Inconclusive,
+                ));
+            }
+        }
+    }
 }
 
 pub(crate) struct Trial<'a> {
@@ -2673,8 +2754,8 @@ fn exchange(
     // into the retry, and a failed cold check never reports staged hashes.
     let mut staged = Vec::new();
     let out: &mut dyn Write = match recording.as_ref().map(|r| &r.mode) {
-        Some(RecordingMode::Stage(Some(_))) => &mut staged,
-        Some(RecordingMode::Publish | RecordingMode::Stage(None)) => &mut stdout,
+        Some(RecordingMode::Stage(Some(_))) if !crate::outcome::json() => &mut staged,
+        Some(RecordingMode::Publish | RecordingMode::Stage(_)) => &mut stdout,
         Some(RecordingMode::Verify) | None => &mut discard,
     };
     out.write_all(&std::mem::take(&mut circuit.island_report))?;
@@ -3184,55 +3265,113 @@ fn exchange(
     }
     // Only the scheduler knows the outstanding deadline. Preserve both
     // that context and the transport's typed error for callers.
-    result.map_err(|mut error| {
-        if let (Some(range), Some(eof)) =
-            (&allowed, error.downcast_mut::<crate::digital::PeerEof>())
-        {
-            eof.at = Some(quantum.display(*range.end()));
-        }
-        error
-    })?;
-    out.write_all(pending_blank)?;
-    if let Some(range) = allowed {
-        return Err(format!(
-            "SV stopped before exchange at {}",
-            quantum.display(*range.end())
-        )
-        .into());
-    }
-    profile.switch(Phase::GridSealRecord);
-    circuit.bridge.solver_mut().finish_transient()?;
-    let scalars = TrialResult {
-        counters: starts.map(|starts| {
-            let mut counts = PhaseCounters::default();
-            for (i, start) in starts.into_iter().enumerate() {
-                counts.merge(start.counts(circuit.bridge.solver().group(i).unwrap()));
+    let finished: Result<TrialResult> = (|| {
+        result.map_err(|mut error| {
+            if let (Some(range), Some(eof)) =
+                (&allowed, error.downcast_mut::<crate::digital::PeerEof>())
+            {
+                eof.at = Some(quantum.display(*range.end()));
             }
-            counts
-        }),
-        jitter: circuit.scalars.jitter.take().map(|meter| meter.stats),
-        values: if floor_only {
-            Vec::new()
-        } else {
-            ScalarSink::finish(&mut circuit, map.adc_fom(), decks)?
-        },
-        trajectory_hash: circuit.bridge.solver().committed_trajectory_hash(),
-        event_hash: log.hash,
-    };
+            error
+        })?;
+        out.write_all(pending_blank)?;
+        if let Some(range) = allowed {
+            return Err(format!(
+                "SV stopped before exchange at {}",
+                quantum.display(*range.end())
+            )
+            .into());
+        }
+        profile.switch(Phase::GridSealRecord);
+        circuit.bridge.solver_mut().finish_transient()?;
+        let checks = circuit
+            .scalars
+            .timing
+            .iter()
+            .flat_map(|t| t.verdicts(quantum))
+            .collect();
+        let mut scalars = TrialResult {
+            checks,
+            counters: starts.map(|starts| {
+                let mut counts = PhaseCounters::default();
+                for (i, start) in starts.into_iter().enumerate() {
+                    counts.merge(start.counts(circuit.bridge.solver().group(i).unwrap()));
+                }
+                counts
+            }),
+            jitter: circuit.scalars.jitter.take().map(|meter| meter.stats),
+            values: if floor_only {
+                Vec::new()
+            } else {
+                ScalarSink::finish(&mut circuit, map.adc_fom(), decks)?
+            },
+            trajectory_hash: circuit.bridge.solver().committed_trajectory_hash(),
+            event_hash: log.hash,
+        };
+        if !floor_only {
+            scalars.unresolved(0..scalars.values.len() - 4 * circuit.scalars.timing.len());
+        }
+        Ok(scalars)
+    })();
     let Some(recording) = recording else {
-        return Ok(scalars);
+        return finished;
     };
-    if recording.files.is_some() {
-        wave.ok_or("missing recording wave")?.finish()?;
-        log.out.take().ok_or("missing event log")?.flush()?;
-        if matches!(recording.mode, RecordingMode::Publish) {
-            recording.files.take().unwrap().publish()?;
+    if recording.files.is_some()
+        && (finished.is_ok() || circuit.sealed.0 > 0)
+        && !matches!(
+            finished
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<checkpoint::RestoreError>()),
+            Some(checkpoint::RestoreError::Diverged(_))
+        )
+    {
+        wave.ok_or("missing recording wave")?
+            .finish()
+            .map_err(crate::outcome::output)?;
+        log.out
+            .take()
+            .ok_or("missing event log")?
+            .flush()
+            .map_err(crate::outcome::output)?;
+        if recording.requested
+            && (matches!(recording.mode, RecordingMode::Publish)
+                || (finished.is_err() && matches!(recording.mode, RecordingMode::Stage(_))))
+        {
+            recording
+                .files
+                .take()
+                .unwrap()
+                .publish_prefix(finished.is_ok())?;
         }
     }
+    let scalars = finished?;
     let lte_rejections = (0..decks.len())
         .map(|i| circuit.bridge.solver().group(i).unwrap().stats.lte_rejected)
         .sum();
     profile.report(out, lte_rejections)?;
+    if crate::outcome::json() && !matches!(recording.mode, RecordingMode::Verify) {
+        let metrics = circuit.bridge.solver().metrics();
+        for (name, value) in [
+            ("ipc_exchanges", ipc_exchanges),
+            ("peak_history", peak_history as u64),
+            ("rollback_count", metrics.rollback_count),
+            ("committed_steps", metrics.committed_steps),
+            ("wasted_steps", metrics.wasted_steps),
+            ("replayed_steps", metrics.replayed_steps),
+        ] {
+            crate::outcome::field(name, value.to_string());
+        }
+        crate::outcome::field(
+            "committed_trajectory_hash",
+            crate::quoted(&format!("{:016x}", scalars.trajectory_hash)),
+        );
+        crate::outcome::field(
+            "event_log_hash",
+            crate::quoted(&format!("{:016x}", scalars.event_hash)),
+        );
+        return Ok(scalars);
+    }
     if map.udn != 0 {
         let mut audit = zams_solve::Conservation::default();
         for i in 0..decks.len() {
@@ -3478,7 +3617,7 @@ mod tests {
     #[test]
     fn cosim_cli_option_errors_golden() {
         for (args, expected) in [
-            (["--format", "json"], "--format requires --sweep"),
+            (["--format", "json"], "unknown option --format"),
             (["--sync", "bad"], "--sync requires sv, vpi or auto"),
         ] {
             assert_eq!(
@@ -3642,7 +3781,7 @@ mod tests {
             r#"{"a2d":[{"port":"data","node":"a"},{"port":"clk","node":"b"}],
             "io":[{"out":"o","oe":"enable","in":"sense","node":"pad"}],
             "timing_checks":[{"name":"rx","data":"data","clock":"clk"},
-                             {"name":"tx","data":"enable","clock":"clk"}]}"#,
+                             {"name":"tx","data":"enable","clock":"clk","setup_ps":0,"hold_ps":0}]}"#,
         )?;
         let mut c = test_island(&deck, &map)?;
         let report = String::from_utf8(c.island_report)?;
@@ -3665,6 +3804,11 @@ mod tests {
         }
         let slack: Vec<_> = check.report(Tick::Ps).map(|(_, v)| v).collect();
         assert_eq!(slack, [None, None, Some(2e-12), Some(1e-12)]);
+        let checks = check.verdicts(Tick::Ps);
+        assert_eq!(checks.len(), 2);
+        assert!(checks
+            .iter()
+            .all(|c| c.exit == crate::Exit::Ok && c.name.contains("wire")));
         Ok(())
     }
 

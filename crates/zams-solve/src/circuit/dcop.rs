@@ -257,3 +257,41 @@ impl DcopCache {
         Ok(x)
     }
 }
+
+/// Small batch-local cache. Distinct layouts (including the private noise
+/// readout) must never share coefficients, even for the same drive.
+#[derive(Default)]
+pub struct OrbitCache {
+    entries: Vec<(Key, u64, usize, crate::HarmonicBalance)>,
+    solves: usize,
+    context: Arc<[u8]>,
+}
+impl OrbitCache {
+    pub fn set_context(&mut self, context: &[u8]) {
+        self.context = context.into();
+    }
+    pub fn solves(&self) -> usize {
+        self.solves
+    }
+    pub fn solve(&mut self, c: &Circuit, fund: f64, k: usize) -> Result<crate::HarmonicBalance> {
+        let key = Key::new(c, 0., DcTerms::CLEAN, &Backend::Sparse, &self.context);
+        if let Some(key) = &key {
+            if let Some((_, _, _, hb)) = self
+                .entries
+                .iter()
+                .find(|(other, f, n, _)| key == other && *f == fund.to_bits() && *n == k)
+            {
+                return Ok(hb.clone());
+            }
+        }
+        self.solves += 1;
+        let hb = c.harmonic_balance(fund, k)?;
+        if let Some(key) = key {
+            if self.entries.len() == 8 {
+                self.entries.remove(0);
+            }
+            self.entries.push((key, fund.to_bits(), k, hb.clone()));
+        }
+        Ok(hb)
+    }
+}

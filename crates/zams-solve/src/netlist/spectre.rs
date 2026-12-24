@@ -664,10 +664,21 @@ fn lower(
                 ("temp", "temp"),
                 ("tnom", "tnom"),
                 ("gmin", "gmin"),
+                ("scale", "scale"),
             ] {
                 if let Some(v) = p.0.remove(spectre) {
                     opts.push(format!("{spice}={{{}}}", expression(&v)?));
                 }
+            }
+            if let Some(v) = p.0.remove("currents") {
+                opts.push(
+                    match v.as_str() {
+                        "all" => "savecurrents=true",
+                        "none" => "savecurrents=false",
+                        _ => return Err(error("expected currents=all or none")),
+                    }
+                    .into(),
+                );
             }
             p.finish()?;
             directive(".options", opts.join(" "))
@@ -733,11 +744,9 @@ fn lower(
                     let m = p.optional("m", "1")?;
                     (*kind, format!("{{{value}}} m={{{m}}}"))
                 }
-                Some(Master::Builtin(b'j')) => {
-                    return Err(error(format!("unsupported SPICE JFET model {master}")));
-                }
                 Some(Master::Builtin(kind)) => {
                     let allowed: &[&str] = match kind {
+                        b'j' => &["area", "m", "temp", "dtemp"],
                         b'd' | b'q' => &["area", "m"],
                         b'c' => &["c", "cap", "l", "w", "scale", "m", "dtemp", "tc1", "tc2"],
                         _ => &[],
@@ -746,7 +755,7 @@ fn lower(
                         b'q' => matches!(nodes.len(), 3 | 4),
                         b's' => nodes.len() == 4,
                         // The third W operand names the controlling branch.
-                        b'w' => nodes.len() == 3,
+                        b'w' | b'j' => nodes.len() == 3,
                         b'o' => matches!(nodes.len(), 4 | 8 | 12 | 16),
                         _ => nodes.len() == 2,
                     };

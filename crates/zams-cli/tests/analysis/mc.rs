@@ -14,28 +14,36 @@ impl Deck {
     }
 
     fn run(&self, command: &str, args: &[&str]) -> String {
-        self.report(command, args, false)
+        self.report(command, args, success)
     }
 
-    fn report(&self, command: &str, args: &[&str], failed: bool) -> String {
-        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
-            .current_dir(&self.0)
-            .args([command, "--netlist", "dut.sp"])
-            .args(args)
-            .output()
-            .unwrap();
-        if failed {
-            failed_report(output)
-        } else {
-            success(output)
-        }
+    fn report(
+        &self,
+        command: &str,
+        args: &[&str],
+        check: fn(std::process::Output) -> String,
+    ) -> String {
+        check(
+            Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&self.0)
+                .args(matches!(command, "four" | "fft").then_some("wave"))
+                .args([command, "--netlist", "dut.sp"])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
     }
 
     fn mc(&self, analysis: &str, args: &[&str]) -> String {
-        self.mc_report(analysis, args, false)
+        self.mc_report(analysis, args, success)
     }
 
-    fn mc_report(&self, analysis: &str, args: &[&str], failed: bool) -> String {
+    fn mc_report(
+        &self,
+        analysis: &str,
+        args: &[&str],
+        check: fn(std::process::Output) -> String,
+    ) -> String {
         let run = |threads| {
             self.report(
                 "mc",
@@ -44,13 +52,18 @@ impl Deck {
                     args,
                 ]
                 .concat(),
-                failed,
+                check,
             )
         };
         let serial = run("1");
         assert_eq!(serial, run("20"));
         serial
     }
+}
+
+fn unresolved_report(output: std::process::Output) -> String {
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
 }
 
 fn failed_report(output: std::process::Output) -> String {
@@ -150,7 +163,9 @@ Vdraw draw 0 {{r}}
         let sim = json::parse(&d.run("sim", &["--json-out", "-"]));
         assert_eq!(
             time.to_bits(),
-            sim["measurements"]["half"].number().to_bits()
+            sim["runs"].array()[0]["measurements"]["half"]
+                .number()
+                .to_bits()
         );
         max_analytic = max_analytic.max((time / expected - 1.).abs());
         if live {
@@ -313,7 +328,7 @@ R1 in 0 1k
 .meas tran peak max v(in)
 .end",
     );
-    let json = d.mc("tran", &["--format", "json"]);
+    let json = d.mc_report("tran", &["--format", "json"], unresolved_report);
     assert_eq!(json.matches("\"unresolved\",null,1]").count(), 8, "{json}");
 }
 
@@ -368,7 +383,7 @@ Rcheck draw draw r='1k*(v(draw)-0.25)'
     let args = [
         "--source", "Vdraw", "--mean", "0.5", "--sigma", "1", "--seed", "123",
     ];
-    let csv = d.mc_report("tran", &args, true);
+    let csv = d.mc_report("tran", &args, failed_report);
     assert_eq!(
         csv.lines().next().unwrap(),
         "run,source_value,status,hit,selected"
@@ -395,11 +410,15 @@ Rcheck draw draw r='1k*(v(draw)-0.25)'
     }
     assert_eq!(counts.iter().sum::<usize>(), 8);
     assert!(counts.iter().all(|v| *v > 0), "{csv}");
-    let json = d.mc_report("tran", &[&args[..], &["--format", "json"]].concat(), true);
+    let json = d.mc_report(
+        "tran",
+        &[&args[..], &["--format", "json"]].concat(),
+        failed_report,
+    );
     assert!(json.contains("\"failed\",null,null") && json.contains("\"unresolved\","));
 
     d.write("inconsistent ideal sources\nVa out 0 0\nVb out 0 1\n.tran 1n 10n\n.end");
-    let singular = d.mc_report("tran", &["--probe", "v(out)"], true);
+    let singular = d.mc_report("tran", &["--probe", "v(out)"], failed_report);
     assert_eq!(singular.lines().count(), 9);
     for (i, row) in singular.lines().skip(1).enumerate() {
         assert_eq!(row, format!("{i},failed,"));
@@ -453,7 +472,15 @@ R1 out 0 1k
 .meas ac db find vdb(out) at={frequency}
 .end"
         ));
-        let csv = d.mc_report("ac", &[], frequency == 0);
+        let csv = d.mc_report(
+            "ac",
+            &[],
+            if frequency == 0 {
+                failed_report
+            } else {
+                success
+            },
+        );
         assert_eq!(csv.lines().count(), 9);
         for (i, row) in csv.lines().skip(1).enumerate() {
             if frequency == 0 {
@@ -499,7 +526,7 @@ Vprobe p n 0
     for (i, row) in csv.lines().skip(1).enumerate() {
         assert_eq!(row, format!("{i},ok,{expected}"));
     }
-    let gm = d.mc("stb", &["--probe", "gain_margin_db"]);
+    let gm = d.mc_report("stb", &["--probe", "gain_margin_db"], unresolved_report);
     for (i, row) in gm.lines().skip(1).enumerate() {
         assert_eq!(row, format!("{i},unresolved,"));
     }
@@ -562,7 +589,7 @@ fn noisy_rc_replays_frozen_trials_and_fourier_spectra() {
         let state = base.wrapping_add(run.wrapping_mul(0x9e3779b97f4a7c15));
         d.write(&deck(fields[2], base ^ mix(base) ^ mix(state)));
         let report = json::parse(&d.run("sim", &["--json-out", "-"]));
-        let rms = report["measurements"]["power"].number();
+        let rms = report["runs"].array()[0]["measurements"]["power"].number();
         assert!(rms > 0.);
         assert_eq!(rms, fields[4].parse::<f64>().unwrap());
         let trace = d.run("sim", &["--probe", "v(out)"]);
@@ -577,7 +604,9 @@ fn noisy_rc_replays_frozen_trials_and_fourier_spectra() {
             .unwrap();
         assert_eq!(last, fields[3].parse::<f64>().unwrap());
         if fields[0] == "0" {
-            let expected = report["four"].array()[0]["harmonics"].array()[1]["amplitude"].number();
+            let expected = report["runs"].array()[0]["four"].array()[0]["harmonics"].array()[1]
+                ["amplitude"]
+                .number();
             for (cmd, tolerance) in [("four", 1e-14), ("fft", 1e-3)] {
                 let table = json::parse(&d.run(cmd, &["--format", "json"]));
                 let amplitude = table["rows"].array()[1].at(4);
@@ -608,7 +637,7 @@ fn clamped_current_find_rms_and_crossing_follow_held_cells() {
     let level = (cells[0] + cells[1]) / 2.;
     d.write(&format!("{base}\n.meas tran inside find i(vs) at=1.000000001n\n.meas tran boundary find i(vs) at=1n\n.meas tran rmsval rms i(vs)\n.meas tran hit when i(vs)={level:e} td=0.9n\n.end"));
     let report = json::parse(&d.run("sim", &["--json-out", "-"]));
-    let m = &report["measurements"];
+    let m = &report["runs"].array()[0]["measurements"];
     assert_eq!(m["inside"].number(), cells[1]);
     assert_eq!(m["boundary"].number(), cells[0]);
     assert_eq!(m["hit"].number(), 1e-9);
@@ -979,7 +1008,11 @@ Vtap tap 0 2
                 "--report",
                 report,
             ],
-            report == "summary",
+            if report == "summary" {
+                failed_report
+            } else {
+                success
+            },
         )
     };
     let rows = run("full", "1");

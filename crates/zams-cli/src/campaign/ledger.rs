@@ -3,9 +3,10 @@
 //! length and digest), point digest, point index, chunk ID and trial count.
 //! SHA-256 covers the entire record up to the digest, including framing.
 //!
-//! A trial has a status byte (0 success, 1 solver failure), optional failure
-//! code (i32) and length-prefixed UTF-8 message, then a metric count and raw
-//! u64 words. Both message length and metric count are u16.
+//! Trial status is 0 for success, 1 for solver failure, 2 for a violated
+//! assertion and 3 for an unresolved assertion. Only 1 carries a failure
+//! code (i32). All failures carry a length-prefixed UTF-8 diagnostic. A metric
+//! count and raw u64 words follow. Length and metric count are u16.
 use super::{CampaignError, CampaignFingerprint, PointFingerprint, Result, CHUNK_TRIALS};
 use crate::pdk_install::sha256_bytes;
 use std::{
@@ -28,9 +29,9 @@ const MAX_RECORD: usize =
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrialStatus {
     Ok,
+    AssertionFailed(String),
+    AssertionUnknown(String),
     SolverFailed { code: i32, message: String },
-    AssertionViolated,
-    AssertionUnknown,
 }
 
 /// Bitwise equality deliberately distinguishes signed zero and NaN payloads.
@@ -53,6 +54,26 @@ pub struct LedgerReader {
 }
 
 impl LedgerReader {
+    /// Validate a snapshot without starting a writer or repairing a torn tail.
+    pub fn read_only(
+        dir: &Path,
+        fp: &CampaignFingerprint,
+        points: &[PointFingerprint],
+    ) -> Result<Self> {
+        let stored = super::check_manifest(
+            &std::fs::read_to_string(dir.join("campaign.json"))?,
+            fp,
+            points.len(),
+        )?;
+        if stored.iter().zip(points).any(|(s, p)| *s != p.hex()) {
+            return Err(CampaignError::FingerprintChanged("point digest".into()));
+        }
+        let mut header = MAGIC_VERSION.to_vec();
+        header.extend(fp.digest());
+        let file = File::open(dir.join("trials.zlg"))?;
+        Ok(replay(&file, false, &header, points, fp.metric_names.len())?.0)
+    }
+
     pub fn chunk(&self, point_index: u32, chunk_id: u32) -> Option<&[Trial]> {
         self.chunks.get(&(point_index, chunk_id)).map(Vec::as_slice)
     }
@@ -99,23 +120,24 @@ fn encode(
     bytes.extend(id.to_le_bytes());
     bytes.extend((trials.len() as u16).to_le_bytes());
     for trial in trials {
-        match &trial.status {
-            TrialStatus::Ok => bytes.push(0),
-            TrialStatus::AssertionViolated => bytes.push(2),
-            TrialStatus::AssertionUnknown => bytes.push(3),
-            TrialStatus::SolverFailed { code, message } => {
-                let len = u16::try_from(message.len())
-                    .map_err(|_| CampaignError::InvalidChunk("solver message too long"))?;
-                bytes.push(1);
-                bytes.extend(code.to_le_bytes());
-                bytes.extend(len.to_le_bytes());
-                bytes.extend(message.as_bytes());
-            }
+        let (tag, code, message) = match &trial.status {
+            TrialStatus::Ok => (0, None, None),
+            TrialStatus::SolverFailed { code, message } => (1, Some(*code), Some(message)),
+            TrialStatus::AssertionFailed(message) => (2, None, Some(message)),
+            TrialStatus::AssertionUnknown(message) => (3, None, Some(message)),
+        };
+        bytes.push(tag);
+        if let Some(code) = code {
+            bytes.extend(code.to_le_bytes());
+        }
+        if let Some(message) = message {
+            let len = u16::try_from(message.len())
+                .map_err(|_| CampaignError::InvalidChunk("trial message too long"))?;
+            bytes.extend(len.to_le_bytes());
+            bytes.extend(message.as_bytes());
         }
         let count = trial.metric_bits.len();
-        if count != metrics
-            && !(count == 0 && matches!(trial.status, TrialStatus::SolverFailed { .. }))
-        {
+        if count != metrics && !(count == 0 && trial.status != TrialStatus::Ok) {
             return Err(CampaignError::InvalidChunk("wrong metric count"));
         }
         bytes.extend((count as u16).to_le_bytes());
@@ -146,6 +168,14 @@ struct Chunk {
     trials: Vec<Trial>,
 }
 
+fn read_message(src: &mut &[u8]) -> io::Result<String> {
+    let len = u16::from_le_bytes(take(src)?) as usize;
+    let message = src.split_off(..len).ok_or(io::ErrorKind::UnexpectedEof)?;
+    std::str::from_utf8(message)
+        .map(str::to_owned)
+        .map_err(|_| invalid("invalid solver message"))
+}
+
 /// Parse independently of the length word. In particular a length bit flip
 /// extending an earlier record past EOF must not look like a torn append.
 fn decode(bytes: &[u8], declared: usize, metrics: usize) -> io::Result<Chunk> {
@@ -161,23 +191,16 @@ fn decode(bytes: &[u8], declared: usize, metrics: usize) -> io::Result<Chunk> {
     for _ in 0..count {
         let status = match take(&mut src)? {
             [0] => TrialStatus::Ok,
-            [2] => TrialStatus::AssertionViolated,
-            [3] => TrialStatus::AssertionUnknown,
-            [1] => {
-                let code = i32::from_le_bytes(take(&mut src)?);
-                let len = u16::from_le_bytes(take(&mut src)?) as usize;
-                let message = src.split_off(..len).ok_or(io::ErrorKind::UnexpectedEof)?;
-                let message =
-                    std::str::from_utf8(message).map_err(|_| invalid("invalid solver message"))?;
-                TrialStatus::SolverFailed {
-                    code,
-                    message: message.to_owned(),
-                }
-            }
+            [1] => TrialStatus::SolverFailed {
+                code: i32::from_le_bytes(take(&mut src)?),
+                message: read_message(&mut src)?,
+            },
+            [2] => TrialStatus::AssertionFailed(read_message(&mut src)?),
+            [3] => TrialStatus::AssertionUnknown(read_message(&mut src)?),
             _ => return Err(invalid("invalid trial status")),
         };
         let n = u16::from_le_bytes(take(&mut src)?) as usize;
-        if n != metrics && !(n == 0 && matches!(status, TrialStatus::SolverFailed { .. })) {
+        if n != metrics && !(n == 0 && status != TrialStatus::Ok) {
             return Err(invalid("invalid metric count"));
         }
         let mut metric_bits = Vec::with_capacity(n);
@@ -238,6 +261,7 @@ fn contains_later_record(bytes: &[u8]) -> bool {
 /// framing, checksum and duplicate checks.
 fn replay(
     file: &File,
+    recover: bool,
     header: &[u8],
     points: &[PointFingerprint],
     metrics: usize,
@@ -321,6 +345,12 @@ fn replay(
         offset += len as u64;
     }
     if offset != size {
+        if !recover {
+            return Err(CampaignError::Corrupt {
+                offset,
+                reason: "incomplete tail in read-only campaign".into(),
+            });
+        }
         file.set_len(offset)?;
         file.sync_data()?;
     }
@@ -386,7 +416,7 @@ impl Writer {
             // Windows requires write access to truncate a torn tail. The caller
             // holds the campaign lock across recovery and the append-only reopen.
             let recovery_file = OpenOptions::new().read(true).write(true).open(path)?;
-            replay(&recovery_file, &header, points, metrics)?
+            replay(&recovery_file, true, &header, points, metrics)?
         } else {
             (LedgerReader::default(), 0)
         };

@@ -6,7 +6,7 @@ Run from the repository root. Expect two 1 V divider outputs at 2 V input and ga
 
 ```sh
 cd crates/zams-cli/examples
-zams dc --netlist divider.sp --probe 'v(out)' --format json
+zams dc --netlist divider.sp --probe 'v(out)' --json
 zams ac --netlist laplace_filter.sp --probe 'v(out)'
 ```
 
@@ -34,6 +34,8 @@ zams char --ibis pad.toml --out pad.ibs --format json
 | `sim --soa` | Monitor pairs such as `--probe 'v(out)' --limit 1.2` | Stress during the solve. For saved samples use `wave soa` |
 
 For PSP103 the gm/Id table uses total drain current `ide` and saturation voltage `vdss`. Keep the model's current polarity. A missing device variable can produce an empty CSV field. Check [model bindings](pdk.md) before comparing devices.
+
+See [margins and capacitances](../crates/zams-cli/examples/README.md#operating-margins-and-capacitance) for `op --info`.
 
 ## Linear analyses
 
@@ -120,7 +122,7 @@ zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42 
 - `mismatch` projects statistical draws around nominal conditions. Choose `dc` for bias, `ac` for phasors, `tran` for crossing time or delay, `stb` for margins or `hb` for harmonics. Use the mode's help. In transient mode set `--threshold` and optional `--trigger`. Signed sensitivities are in seconds and variance contributions in s².
 - `mc` samples trials. Choose op (default), dc, tran, ac, stb, hb or cosim. `--variation all|process|mismatch` controls Spectre statistics. `--seed` fixes trial draws. `--param-seed` overrides the deck seed. Use `--jobs` within the thread budget.
 - Repeat `--spec` for limits with `<`, `<=`, `>` or `>=`. Summary yields are fractions of all requested trials, including failures and unresolved measurements in the denominator. `--min-yield` requires specs and takes a percentage from 0 through 100. Exit 1 if any corner misses joint yield, 2 for an invalid target.
-- `pvt sim --corner TT=tt.sp --corner SS=ss.sp --temp -40,27,125 --set vdd=1.6,1.8` sweeps named decks. Use `{corner}` in output paths to avoid collisions. `--json-out -` returns ordered `corners` with `name` and `runs`. For oscillator tuning use `pvt pss` with a probe and monotone `--vctrl` voltages. The default tuning source is Vctrl and signed gain is in Hz/V.
+- `study sim --corner TT=tt.sp --corner SS=ss.sp --temp -40,27,125 --set vdd=1.6,1.8` sweeps named decks. Use `{corner}` in output paths to avoid collisions. `--json-out -` returns ordered `corners` with `name` and `runs`. For oscillator tuning use `pvt pss` with a probe and monotone `--vctrl` voltages. The default tuning source is Vctrl and signed gain is in Hz/V.
 
 ## Statistical eyes
 

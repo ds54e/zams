@@ -391,7 +391,7 @@ fn fails_closed_on_version_capability_framing_and_child_errors() {
     ] {
         let peer = Bench::new(LOGIC, script);
         failure(peer.run(&[]), reason);
-        assert!(!peer.0.join("cosim.events").exists());
+        assert_eq!(peer.0.join("cosim.events").exists(),reason=="exit status: 9","{reason}");
     }
 }
 

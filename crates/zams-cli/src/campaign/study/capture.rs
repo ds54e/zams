@@ -1,0 +1,435 @@
+use super::*;
+use crate::{
+    analysis::{acmatch, lti},
+    deck::LoadedDeck,
+    probe_core::{ac_difference, voltage_difference},
+};
+use zams_solve::linear::Backend;
+
+fn dc_grid(deck: &LoadedDeck) -> Result<Vec<f64>> {
+    if let Some(list) = &deck.dc_list {
+        Ok(list.values.clone())
+    } else if let Some(axis) = &deck.dc {
+        crate::limits::dc(axis, None)?;
+        Ok(axis.values()?)
+    } else {
+        Err("level capture requires a DC sweep".into())
+    }
+}
+
+fn device(deck: &LoadedDeck, c: &Capture) -> Result<f64> {
+    let name = deck.element_name(&c.probe)?;
+    let element = deck
+        .elements()
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| format!("unknown device {name}"))?;
+    crate::expr::scalar(element.args.first().ok_or("missing device value")?)
+}
+
+fn ratio(deck: &LoadedDeck, c: &Capture) -> Result<acmatch::Ratio> {
+    acmatch::ratio(
+        deck,
+        &Flags::from([(format!("--{}", c.kind), c.drives.clone())]),
+    )?
+    .ok_or_else(|| "missing ratio drives".into())
+}
+impl Test {
+    pub fn grids(&self, deck: &LoadedDeck) -> Result<Grids> {
+        let a = self.analysis.as_str();
+        let circuit = deck.circuit()?;
+        let mut grids = Vec::new();
+        for c in &self.capture {
+            let kind = c.kind.as_str();
+            let mut g = Vec::new();
+            if kind == "device" {
+                device(deck, c)?;
+            } else if kind == "measure" {
+                if a != "cosim"
+                    && !deck
+                        .measures
+                        .iter()
+                        .any(|m| m.analysis == a && m.name.eq_ignore_ascii_case(&c.probe))
+                {
+                    return Err(format!("unknown measurement {}", c.probe).into());
+                }
+            } else {
+                if matches!(a, "dc" | "ac" | "pss" | "tran") {
+                    deck.resolve_pair(&c.probe, &circuit)?;
+                }
+                match a {
+                    "stb" | "ac" | "noise" => {
+                        g = if c.grid.is_empty() {
+                            lti::prepare_sweep(deck, a, &Flags::new())?
+                        } else {
+                            c.grid.clone()
+                        };
+                        if g.is_empty()
+                            || g.iter().any(|v| *v <= 0.)
+                            || g.windows(2).any(|p| p[0] >= p[1])
+                        {
+                            return Err("invalid frequency grid".into());
+                        }
+                        if matches!(kind, "cmrr" | "psrr") {
+                            ratio(deck, c)?;
+                        }
+                        if a == "stb"
+                            && (!lti::STB_COLUMNS.contains(&c.probe.as_str()) || deck.stb.is_none())
+                        {
+                            return Err("expected STB column and .stb".into());
+                        }
+                        if a == "noise"
+                            && (deck.noise.is_none()
+                                || !matches!(c.probe.as_str(), "input_psd" | "output_psd"))
+                        {
+                            return Err("expected input_psd or output_psd and .noise".into());
+                        }
+                        for calc in self
+                            .calc
+                            .iter()
+                            .filter(|x| x.input == c.name && x.op == "mask")
+                        {
+                            let (lo, hi) = (g[0], g[g.len() - 1]);
+                            g.extend(
+                                calc.mask
+                                    .iter()
+                                    .map(|p| p[0])
+                                    .filter(|&f| lo <= f && f <= hi),
+                            );
+                            g.sort_by(f64::total_cmp);
+                            g.dedup();
+                        }
+                    }
+                    "pss" => {
+                        crate::periodic::forced_period(
+                            self.options.get("--period").ok_or("missing PSS period")?,
+                        )?;
+                    }
+                    "dc" if kind == "levels" => {
+                        g = dc_grid(deck)?;
+                    }
+                    "tran" => {
+                        let (dt, end) = deck.tran.ok_or("missing .tran")?;
+                        if kind == "settling" && c.start >= end {
+                            return Err("empty settling window".into());
+                        }
+                        if matches!(kind, "samples" | "strobe") {
+                            let step = c.step.unwrap_or(dt);
+                            g = (0..c.n).map(|i| step.mul_add(i as f64, c.start)).collect();
+                            if g[g.len() - 1] > end.next_up() || g.windows(2).any(|p| p[0] >= p[1])
+                            {
+                                return Err("invalid strobe times".into());
+                            }
+                            *g.last_mut().unwrap() = g[g.len() - 1].min(end);
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            grids.push(g);
+        }
+        self.validate_grids(&grids)?;
+        Ok(grids)
+    }
+
+    pub fn validate_grids(&self, grids: &Grids) -> Result<usize> {
+        if self.capture.len() != grids.len() {
+            return Err("wrong capture grid count".into());
+        }
+        let mut total = 0;
+        for (c, g) in self.capture.iter().zip(grids) {
+            let width = c.width(g);
+            total += width;
+            if width == 0 || total > u16::MAX as usize {
+                return Err("capture must fit 65535 words per trial".into());
+            }
+            for calc in self.calc.iter().filter(|x| x.input == c.name) {
+                calc.validate(c, g)?;
+                if calc.index.is_some_and(|i| i >= width) {
+                    return Err("invalid sample index".into());
+                }
+            }
+        }
+        Ok(total)
+    }
+}
+
+impl Job<'_> {
+    fn analog(&self, mut deck: LoadedDeck, run: u64) -> Result<Vec<f64>> {
+        let t = self.test;
+        let a = t.analysis.as_str();
+        let flags = &self.bench.corner.flags;
+        if a == "dc" {
+            deck.set_dc_start()?
+        }
+        let mut values = Vec::new();
+        for (cap, g) in t.capture.iter().zip(&self.grids) {
+            let kind = cap.kind.as_str();
+            let probe = &cap.probe;
+            if kind == "device" {
+                values.push(device(&deck, cap)?);
+                continue;
+            }
+            let mut c = deck.circuit()?;
+            c.set_osdi_workers(1);
+            let r = deck.resistances(&c)?;
+            if kind == "measure" || a == "dc" && kind == "scalar" {
+                let mut options = flags.clone();
+                options.remove("--probe");
+                if kind == "scalar" {
+                    options.insert("--probe".into(), probe.clone());
+                }
+                let mut request = ScalarRequest::new(a, &deck, &options)?;
+                if a == "dc" {
+                    request.dc_grid(&self.plans[0], self.index)?
+                }
+                let bound = request.bind(&deck, &c)?;
+                let names = request.labels(&deck);
+                let result = request.solve(&deck, c, bound, run, None, &mut None)?;
+                let i = if kind == "scalar" {
+                    0
+                } else {
+                    names
+                        .iter()
+                        .position(|n| n.eq_ignore_ascii_case(probe))
+                        .ok_or("missing measurement")?
+                };
+                values.push(result[i].unwrap_or(f64::NAN));
+                continue;
+            }
+            match a {
+                "dc" => {
+                    if dc_grid(&deck)? != *g {
+                        return Err("draw changed level sweep".into());
+                    }
+                    let pair = deck.resolve_pair(probe, &c)?;
+                    let source = deck
+                        .dc_list
+                        .as_ref()
+                        .map(|s| &s.source)
+                        .or_else(|| deck.dc.as_ref().map(|s| &s.source))
+                        .ok_or("missing DC sweep")?;
+                    let (mut prev, mut prev_bias) = (None, None);
+                    for &v in g {
+                        let bias = Some(deck.source_bias(source, v));
+                        let x = r.operating_point_with_prev_bias(
+                            &mut c,
+                            0.,
+                            prev.as_deref(),
+                            bias,
+                            prev_bias,
+                        )?;
+                        deck.check_swept_bias(&c, &x)?;
+                        values.push(voltage_difference(&x, pair));
+                        prev = Some(x);
+                        prev_bias = bias.map(|(_, v)| v);
+                    }
+                }
+                "tran" => {
+                    let (_, stop) = deck.tran.ok_or("missing .tran")?;
+                    let pair = deck.resolve_pair(probe, &c)?;
+                    let (mut config, _) = crate::sim::measurement_config(&deck, &c, flags, stop)?;
+                    config.osdi_workers = 1;
+                    let mut sim = crate::sim::start_transient(&deck, c, config, &r)?;
+                    let jumps = crate::sim::prepare_transient(&mut sim, &deck, &r)?;
+                    if kind == "settling" {
+                        r.advance(&mut sim, cap.start)?;
+                        let mut settling =
+                            calc::Settling::new(cap, voltage_difference(&sim.x, pair));
+                        crate::sim::advance(
+                            &mut sim,
+                            &deck,
+                            stop,
+                            &jumps,
+                            &r,
+                            &mut [],
+                            |sim, _, _, _| {
+                                settling.sample(sim.time, voltage_difference(&sim.x, pair));
+                                Ok(())
+                            },
+                        )?;
+                        values.push(settling.finish());
+                    } else {
+                        // Advance to each aperture. No interpolation across source edges.
+                        for &at in if g.is_empty() {
+                            std::slice::from_ref(&stop)
+                        } else {
+                            g.as_slice()
+                        } {
+                            r.advance(&mut sim, at)?;
+                            values.push(voltage_difference(&sim.x, pair));
+                        }
+                    }
+                }
+                "pss" => {
+                    let period = crate::periodic::forced_period(&flags["--period"])?;
+                    let config = crate::periodic::forced_config(&deck, period, flags)?;
+                    let pair = deck.resolve_pair(probe, &c)?;
+                    let sim = r.start(c, config, vec![])?;
+                    let orbit = crate::periodic::shoot(&sim, period, flags, &r)?;
+                    let (_, x) = orbit.samples().last().ok_or("empty orbit")?;
+                    values.push(voltage_difference(x, pair));
+                }
+                "ac" => {
+                    r.check_implicit_dc(&c)?;
+                    let pair = deck.resolve_pair(probe, &c)?;
+                    if matches!(kind, "cmrr" | "psrr") {
+                        let xf = c.xf_sweep_with_workers(g, pair, 1, &Backend::Auto)?;
+                        acmatch::nominal_ratios(xf, &ratio(&deck, cap)?, |_, q, _, _, _| {
+                            values.extend([q.re, q.im]);
+                            Ok(())
+                        })?;
+                    } else {
+                        let z = c.map_ac_frequencies(g, None, 1, &Backend::Auto, |p| {
+                            ac_difference(&p, pair)
+                        })?;
+                        if kind == "scalar" {
+                            values.push(z.last().ok_or("empty AC sweep")?.abs())
+                        } else {
+                            values.extend(z.iter().flat_map(|z| [z.re, z.im]))
+                        }
+                    }
+                }
+                "stb" => {
+                    r.check_implicit_dc(&c)?;
+                    let field = lti::STB_COLUMNS
+                        .iter()
+                        .position(|x| *x == probe)
+                        .ok_or("unknown STB column")?;
+                    let mut value = None;
+                    let card = deck.stb.as_ref().ok_or("missing .stb")?;
+                    lti::StabilityTrace::default().directed_batch(
+                        &c,
+                        g,
+                        &card.probe,
+                        1,
+                        |_, row| {
+                            if field < 4 || value.is_none() {
+                                value = row[field]
+                            }
+                        },
+                    )?;
+                    values.push(value.unwrap_or(f64::NAN));
+                }
+                "noise" => {
+                    r.check_implicit_dc(&c)?;
+                    let card = deck.noise.as_ref().ok_or("missing .noise")?;
+                    let pair = lti::noise_nodes(&c, &card.output, deck.rf.noise_origin.as_ref())?;
+                    let points =
+                        c.noise_sweep_with_workers(g, pair, &card.input, 1, &Backend::Auto)?;
+                    let mut psd = points.iter().map(|p| {
+                        if probe == "input_psd" {
+                            p.input_psd
+                        } else {
+                            p.output_psd
+                        }
+                    });
+                    if kind == "scalar" {
+                        values.push(psd.next_back().ok_or("empty PSD")?)
+                    } else {
+                        values.extend(psd)
+                    }
+                }
+                _ => return Err("unknown analysis".into()),
+            }
+        }
+        Ok(values)
+    }
+    fn simulate(&self, run: u64) -> Result<Trial> {
+        let mut decks = self
+            .plans
+            .iter()
+            .zip(&self.bench.inputs)
+            .map(|(plan, (name, _))| {
+                let index = if plan.template.point_count() == 1 {
+                    0
+                } else {
+                    self.index
+                };
+                let deck = plan.point_for_run(index, run, &ModelCache::default())?;
+                if deck
+                    .inputs
+                    .iter()
+                    .chain(&deck.libraries)
+                    .any(|p| !self.inputs.contains(p))
+                {
+                    return Err("draw changed study input dependencies".into());
+                }
+                Ok((name.clone(), deck))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let values = if let Some((settings, runner)) = &self.peer {
+            for (_, deck) in &decks {
+                crate::soa::reject_cosim_assertions(deck)
+                    .map_err(crate::analysis::mc::TrialInputError)?;
+            }
+            self.cosim(settings, runner, decks, run)?
+        } else {
+            let deck = decks.remove(0).1;
+            if let Some(trial) = assertion_failure(&deck)? {
+                return Ok(trial);
+            }
+            self.analog(deck, run)?
+        };
+        Ok(Trial {
+            status: TrialStatus::Ok,
+            metric_bits: values.into_iter().map(f64::to_bits).collect(),
+        })
+    }
+
+    fn cosim(
+        &self,
+        settings: &Session,
+        runner: &crate::digital::PreparedSv,
+        mut decks: Vec<(String, LoadedDeck)>,
+        run: u64,
+    ) -> Result<Vec<f64>> {
+        let flags = &self.bench.corner.flags;
+        let session = settings.for_decks(&mut decks)?;
+        if session.end != settings.end {
+            return Err("draw changed cosim stop time".into());
+        }
+        let trial = session.bind(&decks, flags, false, run)?;
+        let result = session.run(runner, trial, None)?;
+        self.test
+            .capture
+            .iter()
+            .map(|c| {
+                if c.kind == "device" {
+                    return device(&decks[0].1, c);
+                }
+                result
+                    .values
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(&c.probe))
+                    .map(|(_, v)| v.unwrap_or(f64::NAN))
+                    .ok_or_else(|| format!("unknown cosim scalar {}", c.probe).into())
+            })
+            .collect()
+    }
+    pub fn trial(&self, run: u64) -> Result<Trial> {
+        match self.simulate(run) {
+            Ok(trial) => Ok(trial),
+            Err(e) if fatal_error(e.as_ref()) || e.is::<crate::digital::PeerStartError>() => Err(e),
+            Err(e) => Ok(Trial {
+                status: TrialStatus::SolverFailed {
+                    code: 1,
+                    message: e.to_string(),
+                },
+                metric_bits: vec![],
+            }),
+        }
+    }
+}
+
+impl Work for Job<'_> {
+    fn check_resume(&self) -> bool {
+        false
+    }
+    fn chunk(&self, id: u32, _: &[String]) -> Result<Vec<Trial>> {
+        let first = u64::from(id) * CHUNK_TRIALS as u64;
+        (first..first + CHUNK_TRIALS as u64)
+            .map(|run| self.trial(run))
+            .collect()
+    }
+}

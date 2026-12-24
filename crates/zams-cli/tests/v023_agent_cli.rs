@@ -32,7 +32,10 @@ fn envelope_preserves_structured_data_and_records_reproducible_inputs() {
         let data = json::parse(&text);
         assert_eq!(data["schema_version"].string(), "zams.envelope/1");
         assert_eq!(data["schema"].string(), report.schema);
-        assert_eq!(data["zams_version"].string(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            data["zams_version"].string(),
+            zams_cli::json_envelope::PACKAGE_VERSION
+        );
         assert_eq!(data["status"].string(), label);
         assert_eq!(data["units"]["voltage"].string(), "V");
         assert_eq!(data["units"]["time"].string(), "s");
@@ -67,9 +70,10 @@ fn legacy_json_keeps_command_specific_statuses() {
             .args(args)
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.status.code(), Some(3));
         let data = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(data["schema_version"].number(), 1.);
-        assert_eq!(data["status"].string(), status);
+        assert_eq!(data["schema"].string(), "zams.result/2");
+        assert_eq!(data["status"].string(), "ERROR");
+        assert_eq!(data["summary"]["status"].string(), status);
     }
 }

@@ -3,7 +3,9 @@
 For a single SPICE point with top-level parameters, use
 `zams sens amp.sp --design width,length,ibias --probe 'v(out);i(vdd)'`.
 Each column in the JSON envelope gives absolute derivatives in probe order.
-The envelope status is UNKNOWN because this command does not check limits.
+The envelope status is UNKNOWN because the derivatives have no pass/fail criteria.
+The requested design point must still satisfy any `.assert` or `.biaschk`
+cards, which require a `.tran` analysis.
 Use `--values` for the same metrics without differentiation. Supply operating
 conditions with repeated `--set NAME=VALUE` and `--temp C`.
 Spaces around names are ignored, as in `--design 'll, w1'`. A bare

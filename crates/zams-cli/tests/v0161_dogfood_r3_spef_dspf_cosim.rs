@@ -358,7 +358,7 @@ fn pdk_inspect_limits_structured_errors_to_json_mode() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success()
-                && out.stdout.is_empty()
+                && (out.stdout.is_empty() != options.contains(&"--json"))
                 && err.contains("cannot load OSDI library"),
             "{out:?}"
         );
@@ -699,13 +699,20 @@ fn dspf_zero_bias_return_follows_dc_tf_and_ac_excitation() {
     close(column(&cli, "v(r2:1)"), -1.2 / 3002.);
     let dc = run("DC 0", ".dc Vss -1.2 0 1.2", "dc", &probe);
     close(column(&dc, "v(r2:1)"), -1.2 / 3002.);
-    let tf = run("0", ".tf v(r2:1) Vss", "tf", &[]);
+    let tf = run("0", ".tf v(r2:1) Vss", "dc", &["--tf"]);
     close(column(&tf, "gain"), 1001. / 3002.);
     let ac = run("0 AC 1", ".ac lin 1 1 1", "ac", &probe);
     close(column(&ac, "real(v(r2:1))"), 1001. / 3002.);
     // A zero-biased source inside a cell may itself be the TF input.
     c.write("dut.sp", "Global TF\n.global vss\nVdd in 0 1.2\n.subckt bias p\nVlocal vss 0 0\n.ends\nXbias in bias\nR1 in out 1k\nR2 out 0 1k\n.tf v(r2:1) Xbias.Vlocal\n.end\n");
-    let tf = c.success(&["tf", "--netlist", "dut.sp", "--parasitics", "p.dspf"]);
+    let tf = c.success(&[
+        "dc",
+        "--tf",
+        "--netlist",
+        "dut.sp",
+        "--parasitics",
+        "p.dspf",
+    ]);
     close(column(&tf, "gain"), 1001. / 3002.);
 }
 

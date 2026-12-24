@@ -473,10 +473,13 @@ fn doctor_lists_missing_berkeley_outputs_and_rebuild_command() {
 fn launcher_and_opt_in_shim_accept_stock_argument_lists() {
     let b = Bench::new("V1 d 0 1\nR1 d 0 1k\n.op");
     fs::rename(b.0.join("test.sp"), b.0.join("my deck.sp")).unwrap();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/xschem");
     let link = b.0.join("linked ngspice");
-    std::os::unix::fs::symlink(root.join("bin/ngspice"), &link).unwrap();
-    for program in [root.join("zams-ngspice"), root.join("bin/ngspice"), link] {
+    let copy = b.0.join("NGSPICE.EXE");
+    let hard = b.0.join("zams-ngspice");
+    fs::copy(ZAMS, &copy).unwrap();
+    fs::hard_link(&copy, &hard).unwrap();
+    std::os::unix::fs::symlink(&copy, &link).unwrap();
+    for program in [copy, hard, link] {
         for args in [
             &["-b", "-r", "chosen file.raw", "my deck.sp"][..],
             &["--batch", "my deck.sp"],
@@ -490,13 +493,13 @@ fn launcher_and_opt_in_shim_accept_stock_argument_lists() {
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
-            let err = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(err.contains("batch mode"), args.contains(&"-a"), "{err}");
-            let file = b.0.join(if args.contains(&"-r") {
-                "chosen file.raw"
-            } else {
-                "my deck.raw"
-            });
+            assert!(out.stderr.is_empty());
+            if !args.contains(&"-r") {
+                assert!(!b.0.join("my deck.raw").exists());
+                assert!(String::from_utf8_lossy(&out.stdout).contains("op"));
+                continue;
+            }
+            let file = b.0.join("chosen file.raw");
             assert!(fs::read(&file).unwrap().starts_with(b"Title: "));
             fs::remove_file(file).unwrap();
         }

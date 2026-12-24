@@ -1,3 +1,5 @@
+#[path = "support/analysis_command.rs"]
+mod analysis_command;
 #[path = "../../zams-solve/tests/support/json.rs"]
 mod json;
 #[path = "support/test_dir.rs"]
@@ -23,7 +25,8 @@ impl Bench {
         fs::write(self.0.join(file), deck).unwrap();
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&self.0)
-            .args([analysis, "--netlist", file])
+            .args(analysis_command::args(analysis))
+            .args(["--netlist", file])
             .args(args)
             .output()
             .unwrap()

@@ -1857,7 +1857,7 @@ impl Measurements {
 
 pub(crate) fn status(unresolved: bool) -> Result<()> {
     if unresolved {
-        return Err("one or more measurements did not resolve".into());
+        return Err(crate::Exit::Inconclusive.error("one or more measurements did not resolve"));
     }
     Ok(())
 }

@@ -14,6 +14,9 @@ mod osdi_dir;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
+#[path = "support/result.rs"]
+mod result;
+
 #[path = "suite_l4_cli/analyses.rs"]
 mod analyses;
 #[path = "suite_l4_cli/autonomous_pnoise.rs"]
@@ -250,11 +253,12 @@ mod rf_periodic {
             let serial = self.run(args, "1");
             let parallel = self.run(args, "20");
             for out in [&serial, &parallel] {
-                assert_eq!(
-                    out.status.code(),
-                    Some(if success { 0 } else { 1 }),
-                    "{args:?} {out:?}"
-                );
+                if success {
+                    assert_eq!(out.status.code(), Some(0), "{args:?} {out:?}");
+                } else {
+                    assert!(matches!(out.status.code(), Some(2..=4)), "{args:?} {out:?}");
+                }
+                assert_eq!(serial.status.code(), parallel.status.code());
                 assert!(
                     !String::from_utf8_lossy(&out.stderr).contains("panicked"),
                     "{out:?}"
@@ -441,7 +445,7 @@ Iin 0 out SIN(0 1m 1meg)
             let (s, c) = (w * row[0]).sin_cos();
             assert!((row[1] - 0.5 * (s - x * c) / (1. + x * x)).abs() < 1e-5);
         }
-        let noise = b.report(&[&["pnoise", "--period", "1u"][..], &common].concat());
+        let noise = b.report(&[&["pss", "--pnoise", "--period", "1u"][..], &common].concat());
         // The mock's white PSD is 1e-18*(1+v²). Sum its period average
         // with the extracted resistor's Johnson noise before the RC filter.
         let density = 1e-18 * (1. + 0.125 / (1. + x * x)) + 4. * 1.380649e-23 * 300.15 / 1e3;
@@ -470,7 +474,7 @@ Iin 0 out SIN(0 1m 1meg)
             b.write(&format!("{corner}.dspf"), "Cextra quiet 0 1p\n");
         }
         let args = [
-            "pvt",
+            "study",
             "pss",
             "--corner",
             "81={corner}.sp",
@@ -521,7 +525,7 @@ Iin 0 out SIN(0 1m 1meg)
             "--probe",
             "v(a)",
         ];
-        let noise = ["pnoise", "--netlist", "test.sp", "--period", "1n"];
+        let noise = ["pss", "--pnoise", "--netlist", "test.sp", "--period", "1n"];
         let stb = ["stb", "--netlist", "test.sp", "--diff-probes", "Vp,Vn"];
         for (args, card, reason) in [
             (&pss[..], "I1 a 0 PWL(0 0 1)", "independent source"),
@@ -735,7 +739,8 @@ C1 out 0 1n
         );
         let run = |fmt| {
             bench.report(&[
-                "pnoise",
+                "pss",
+                "--pnoise",
                 "--netlist",
                 "rc.sp",
                 "--engine",

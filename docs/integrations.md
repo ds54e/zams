@@ -2,7 +2,7 @@
 
 ## Do this first
 
-1. From the checkout, put `zams` on PATH and run `export PATH="$PWD/integrations/xschem:$PATH"`. Start Xschem from this shell.
+1. Put `zams` on PATH and run `ln -s "$(command -v zams)" "$HOME/.local/bin/zams-ngspice"` with `~/.local/bin` on PATH. Start Xschem from this shell.
 2. Add `source {/path/to/zams/integrations/xschem/xschem.tcl}` after PDK setup in `xschemrc`, replacing the path. Restart Xschem.
 3. Select **Simulation and Waves → Zams batch**. The menu runs `zams-ngspice -b` on the generated netlist.
 4. Test without a PDK using `zams-ngspice -b examples/xschem/transient.spice`. Open `transient.raw` in the working directory and plot `v(out)`. Expect about 0.63 V at 1 µs.
@@ -12,27 +12,23 @@
 
 Run inside the container where Xschem can see the checkout and model files. Use the same PATH and data home for both GUI and shell. On Windows use WSL2 Ubuntu 24.04 for this workflow.
 
-The [launcher](../integrations/xschem/zams-ngspice) passes `-b FILE`,
-`--batch FILE` and Xschem’s `-b -r "$n.raw" "$N"` to the batch parser.
-It accepts `-i "$N" -a` and `"$N" -a` as batch runs and prints a note on
-stderr. There is no interactive prompt. It sets `ZAMS_NGSPICE_COMPAT=1`
-for that run. It looks for `zams` on `PATH`, then beside the launcher.
-Set `ZAMS_BIN` to an absolute executable path to override both. Redirect logs with
-`>run.log 2>&1`. The launcher rejects `-o` and `--out` because they have
-different meanings in ngspice and Zams.
+A copy or link whose filename contains `ngspice` (case insensitive) enables
+batch compatibility. Use `zams-ngspice -b -r out.raw -o run.log deck.sp`.
+Omit the deck or use `-` to read stdin. Use `-o /dev/null` (Windows `-o NUL`)
+to discard logs. The RAW path accepts any extension. Without `-r`, use a deck `write` command
+to save a waveform. Xschem's `-i FILE -a` runs in batch mode. Native
+`zams deck.sp -o out.raw` continues to write a waveform.
 
 ### Use the stock ngspice command
 
-For a project that invokes `ngspice` by name, prepend the optional shim
-directory for just the process that needs it. Run from the checkout.
+For projects that call `ngspice` by name, limit the PATH change to Xschem
+or CACE so verification can still find the reference simulator.
 
 ```sh
-PATH="$PWD/integrations/xschem/bin:$PATH" xschem
+tools=$(mktemp -d)
+ln -s "$(command -v zams)" "$tools/ngspice"
+PATH="$tools:$PATH" xschem
 ```
-
-The same prefix works with CACE. The shim calls the launcher and leaves
-`/usr/bin/ngspice` and the parent shell unchanged. Keep the system ngspice
-on the normal path when comparing results.
 
 Xschem reads SPICE RAW. For Surfer, export a transient in FST format with
 `zams -b -o x.fst circuit.sp` directly.

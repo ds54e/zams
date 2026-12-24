@@ -18,9 +18,10 @@ mod envelope;
 mod grid;
 pub(super) mod hb;
 mod hbmatch;
+pub(crate) mod info;
 mod large_signal;
 mod lti;
-pub(crate) use lti::fixed_grid;
+pub(crate) use lti::{ac_columns, fixed_grid, phasor_row};
 pub(crate) use lti::{noise_nodes, prepare_sweep};
 mod mc;
 mod network_file;
@@ -69,12 +70,12 @@ fn raw_output<'a>(deck: &LoadedDeck, flags: &'a Flags) -> Result<Option<RawOutpu
     if !deck.coordinates.is_empty() {
         return Err("--raw-out requires a single deck point for this analysis".into());
     }
-    let dest = crate::output_path(path)?;
+    let dest = zams_cli::publish::regular_output_path(path).map_err(crate::outcome::output)?;
     if deck.inputs.contains(&dest) {
         return Err(format!("output would overwrite input {}", path.display()).into());
     }
     if let Some(other) = flags.get("--touchstone") {
-        if crate::output_path(Path::new(other))? == dest {
+        if crate::output_path(Path::new(other)).map_err(crate::outcome::output)? == dest {
             return Err("duplicate RAW and Touchstone output".into());
         }
     }
@@ -299,7 +300,15 @@ pub(super) fn run(command: &str, args: Vec<String>) -> Result<()> {
         ),
         "op" => (
             OP_HELP,
-            &["--devices", "--instance", "--op-info", "--probe"],
+            &[
+                "--devices",
+                "--instance",
+                "--op-info",
+                "--probe",
+                "--info",
+                "--headroom-min",
+                "--top-k",
+            ],
         ),
         "tf" => (TF_HELP, &[]),
         "pz" => (pz::HELP, &["--source", "--probe", "--poles-only"]),
@@ -549,11 +558,16 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
     )
     .map_err(|e| if gated { crate::usage_error(e) } else { e })?
     else {
-        let mut out = std::io::stdout().lock();
+        let mut out = crate::outcome::stdout();
         writeln!(
             out,
             "Usage: zams {command} --netlist FILE [OPTIONS]\n{help}\n{COMMON_HELP}"
         )?;
+        if command == "op" {
+            writeln!(out,"  --info oppoint|captab  Write zams.info/1 JSON with device margins or terminal capacitances
+  --headroom-min V     Flag margins below V (oppoint)
+  --top-k N            Limit ranked margins or net pairs")?;
+        }
         if matches!(command, "op" | "gm-id" | "dc") {
             writeln!(out, "  --op-info            Include model, descriptor, OSDI version, descriptor size and output count.
                        Selects the device table even with .option savecurrents.
@@ -666,7 +680,8 @@ pub(super) fn hb_pnoise(mut flags: Flags) -> Result<()> {
 }
 
 pub(super) fn cosim_sweep(flags: &Flags, include_dirs: &[std::path::PathBuf]) -> Result<()> {
-    mc::cosim::scalar_sweep(flags, json_format(flags)?, include_dirs)
+    crate::outcome::phase(crate::Exit::Input);
+    mc::cosim::scalar_sweep(flags, crate::outcome::json(), include_dirs)
 }
 
 fn json_format(flags: &Flags) -> Result<bool> {
@@ -678,6 +693,14 @@ fn json_format(flags: &Flags) -> Result<bool> {
 }
 
 fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()> {
+    let budget = threads(&flags)?;
+    if crate::outcome::json() {
+        // MC parallelizes trials, each with a single solver worker.
+        crate::outcome::report().threads = Some(if command == "mc" { 1 } else { budget });
+    }
+    if command == "op" {
+        flags.insert("info command".into(), "op".into());
+    }
     let dc_workers = if command == "dc" {
         let parallel = crate::on_off(&flags, "--parallel-dc")?.unwrap_or(true);
         let budget = threads(&flags)?;
@@ -735,6 +758,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         "dc" | "ac" | "stb" | "sp" | "noise" | "tf" | "xf" | "pz" | "hb" => Some(command),
         _ => None,
     };
+    crate::outcome::phase(crate::Exit::Input);
     let meters = possible_hb_noise || (flags.contains_key("--nf") && flags.contains_key("--top-k"));
     let (mut cards, parasitics) =
         if let Some(file) = flags.get("--parasitics").filter(|_| transient_sens) {
@@ -759,6 +783,11 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         } else {
             crate::deck::load_inputs(path, &flags, meters, analysis)?
         };
+    cards.invocation.command = match command {
+        "dc" => Some("dc"),
+        "stbmatch" | "tranmatch" => Some("mismatch"),
+        _ => None,
+    };
     cards.scalar_dc = mc_analysis == Some("dc");
     if matches!(command, "dc" | "gm-id") {
         // A standalone source list is the deck's DC sweep. Let dc_sweep
@@ -768,7 +797,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
         }
     }
     let mc_transient = mc_analysis == Some("tran");
-    let requests = if matches!(command, "dc" | "ac") {
+    let mut requests = if matches!(command, "dc" | "ac") {
         let outputs = crate::sim::control::requests(&cards, &flags)?;
         // Active destinations are already checked by sweep::run. Carry
         // existing, overridden declarations through guarded includes too.
@@ -789,6 +818,17 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     }
     let grid = mismatch(command).then(crate::front::DrawLedger::default);
     let mut plan = DeckPlan::with_grid_ledger(&cards, &flags, parasitics, grid.as_ref())?;
+    // Route stepped OP plots through the same ordered staging as DC.
+    if command == "op" && plan.template.point_count() > 1 {
+        if let Some(path) = flags.get("--raw-out") {
+            requests.push(raw::Request {
+                file: path.into(),
+                format: raw::Format::Raw(flags.contains_key("--raw-ascii")),
+                vectors: Vec::new(),
+                target: raw::Target::Op,
+            });
+        }
+    }
     let shooting = command == "rf" && flags.get("--engine").is_none_or(|s| s == "shooting");
     if !matches!(command, "four" | "fft" | "tranmatch")
         && !shooting
@@ -841,7 +881,7 @@ pub(super) fn line_pnoise(deck: &LoadedDeck, mut flags: Flags, period: f64) -> R
     flags.insert("--fund".into(), period.recip().to_string());
     let mut table = Table::for_flags(&flags)?;
     hb::run(deck, &flags, &mut table, threads(&flags)?)?;
-    table.write(std::io::stdout().lock())
+    table.write(crate::outcome::stdout())
 }
 
 fn run_point(
@@ -860,7 +900,10 @@ fn run_point(
         return four_table(deck, flags, table, command == "fft");
     }
     if command == "hb" {
-        if flags.contains_key("--engine") && deck.rf.hb_readouts.contains_key("pnoise") {
+        if (flags.contains_key("--engine")
+            || (flags.contains_key("--pnoise") && !deck.rf.hb_readouts.contains_key("hbnoise")))
+            && deck.rf.hb_readouts.contains_key("pnoise")
+        {
             promote_pnoise_card(&mut deck);
         }
         return hb::run(&deck, flags, table, frequency_workers);
@@ -886,7 +929,7 @@ fn run_point(
         return pz::run(&deck, flags, table, grid_workers);
     }
     if command == "xf" {
-        return lti::xf(deck, flags, table, grid_workers);
+        return lti::xf(&deck, flags, table, grid_workers);
     }
     if command == "ac" && flags.contains_key("control-radians") {
         for m in &mut deck.measures {
@@ -896,7 +939,15 @@ fn run_point(
     if matches!(command, "ac" | "noise" | "stb") {
         return lti::run(command, &deck, flags, table, grid_workers);
     }
+    if command == "op" {
+        if let Some(request) = info::op_request(&deck, flags)? {
+            return info::op(&deck, flags, table, request);
+        }
+    }
     if command == "op" && flags.contains_key("--raw-out") {
+        if !table.requests.is_empty() {
+            return dc(deck, flags, table, frequency_workers);
+        }
         return op::write_raw(deck, command, flags, table, frequency_workers);
     }
     if command == "dc" && (flags.contains_key("--probe") || !table.requests.is_empty()) {
@@ -1137,7 +1188,9 @@ fn circuit(deck: &LoadedDeck) -> Result<Circuit> {
 #[derive(Default)]
 pub(crate) struct Table {
     pub(crate) stable_orbit: bool,
+    info: Option<info::Report>,
     pub(crate) json: bool,
+    orbit_cache: Option<zams_solve::OrbitCache>,
     screening_limit: Option<usize>,
     // Capture the final sweep point, the scalar used by MC probes.
     campaign_gradient: Option<Vec<f64>>,
@@ -1408,7 +1461,9 @@ fn open_dc_port(deck: &LoadedDeck, c: &Circuit, source: &str) -> Option<bool> {
 pub(super) fn transfer(deck: &LoadedDeck, c: &Circuit) -> Result<zams_solve::TransferFunction> {
     let tf = deck.tf.as_ref().ok_or("tf requires a .tf card")?;
     deck.resistances(c)?.check_implicit_dc(c)?;
-    let mut result = c.dc_transfer_function(&tf.output, &tf.input, &Backend::Auto)?;
+    let mut result = c
+        .dc_transfer_function(&tf.output, &tf.input, &Backend::Auto)
+        .map_err(crate::outcome::execution)?;
     if c.branch(&tf.input).is_some() && open_dc_port(deck, c, &tf.input) == Some(true) {
         result.r_in = f64::INFINITY;
         if matches!(&tf.output, zams_solve::SensOutput::Current(name) if name.eq_ignore_ascii_case(&tf.input))
@@ -1669,7 +1724,9 @@ fn nested_dc(
     let columns = deck.solver_axis(inner);
     let rows = deck.solver_axis(outer);
     let result = c.dc_sweep_nested(&columns, &rows, &Backend::Auto);
-    let mut points = resistances.sweep_result(result, c)?;
+    let mut points = resistances
+        .sweep_result(result, c)
+        .map_err(crate::outcome::execution)?;
     // This fresh circuit runs the whole grid inside one solver call. Only
     // the OSDI histogram spans all biases in that call.
     if let Some(counts) = &mut table.counters {
@@ -1816,6 +1873,7 @@ fn dc_bias(
     counted_dc(c, counters, |c| {
         resistances.operating_point(c, 0., None, None)
     })
+    .map_err(crate::outcome::execution)
 }
 
 fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) -> Result<()> {
@@ -1911,7 +1969,7 @@ fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) ->
             let mut rows = Vec::with_capacity(values.len() * width);
             let mut measurements = crate::measure::start(&deck.measures, "dc", &c)?;
             let resistances = deck.resistances(&c)?;
-            single_dc(
+            let result = single_dc(
                 &deck,
                 &mut c,
                 &resistances,
@@ -1924,12 +1982,12 @@ fn dc(mut deck: LoadedDeck, flags: &Flags, table: &mut Table, workers: usize) ->
                     crate::measure::sample_state(&mut measurements, value, x);
                     Ok(())
                 },
-            )?;
-            table.measure(&measurements)?;
+            );
             for row in rows.chunks_exact_mut(width) {
                 emit(table, row)?;
             }
-            Ok(())
+            result?;
+            table.measure(&measurements)
         }
     }
 }
@@ -1968,7 +2026,7 @@ pub(super) fn single_dc(
                     })
                 },
             )
-            .map_err(|e| format!("DC solve at {source}={value}: {e}"))?;
+            .map_err(|e| crate::outcome::execution(format!("DC solve at {source}={value}: {e}")))?;
         deck.check_swept_bias(c, x)?;
         observe(value, x, c)?;
     }
@@ -2014,7 +2072,9 @@ fn worker_count(key: &str, value: &str) -> Result<usize> {
         .ok()
         .filter(|n| (1..=MAX_THREADS).contains(n))
         .ok_or_else(|| {
-            format!("{key} requires an integer from 1 through {MAX_THREADS} or auto").into()
+            crate::Exit::Usage.error(format!(
+                "{key} requires an integer from 1 through {MAX_THREADS} or auto"
+            ))
         })
 }
 
@@ -2041,6 +2101,70 @@ fn mc_workers(flags: &Flags) -> Result<usize> {
     } else {
         jobs
     })
+}
+
+impl Table {
+    fn orbit(
+        &mut self,
+        c: &Circuit,
+        fund: f64,
+        k: usize,
+    ) -> zams_solve::Result<zams_solve::HarmonicBalance> {
+        match &mut self.orbit_cache {
+            Some(cache) => cache.solve(c, fund, k),
+            None => c.harmonic_balance(fund, k),
+        }
+    }
+    pub(crate) fn batch(json: bool) -> Self {
+        Self {
+            json,
+            ..Default::default()
+        }
+    }
+    pub(crate) fn result(&self) -> (&[String], &str) {
+        (&self.columns, &self.rows)
+    }
+    pub(crate) fn sample(&mut self, values: impl IntoIterator<Item = f64>) {
+        if self.json {
+            self.numeric_row(values.into_iter().map(|v| v.is_finite().then_some(v)));
+        }
+    }
+}
+pub(crate) fn embedded(
+    deck: &LoadedDeck,
+    c: &Circuit,
+    kind: crate::cards::Analysis,
+    workers: usize,
+    cache: &mut zams_solve::OrbitCache,
+    table: &mut Table,
+) -> Result<usize> {
+    use crate::cards::Analysis::*;
+    let mut flags = Flags::new();
+    match kind {
+        Stb => lti::run("stb", deck, &flags, table, workers)?,
+        Xf => lti::xf(deck, &flags, table, workers)?,
+        Hb | Pss | Pnoise | Hbxf => {
+            table.orbit_cache = Some(std::mem::take(cache));
+            let result = if matches!(kind, Hb | Pss) {
+                flags.insert("--spectrum".into(), String::new());
+                let labels = deck.saves.selected(deck, c);
+                if labels.is_empty() {
+                    return Err("missing HB output".into());
+                }
+                // Each projection uses the same orbit and the standalone spectrum columns.
+                labels.into_iter().try_for_each(|label| {
+                    flags.insert("--probe".into(), label);
+                    hb::run(deck, &flags, table, workers)
+                })
+            } else {
+                hb::run(deck, &flags, table, workers)
+            };
+            *cache = table.orbit_cache.take().unwrap();
+            result?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(table.rows.lines().count())
 }
 
 #[cfg(test)]

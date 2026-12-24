@@ -29,7 +29,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         ],
     )?
     else {
-        writeln!(std::io::stdout(), "Usage: zams check-bin --netlist FILE --instance NAME --axis l|w --length M --width M --step M --bias NODE=V,... [--drain D --gate G --charges D,G,S,B] [--rtol X --gm-atol S --charge-atol C] [--osdi FILE]\nLength, width and step are in metres. Elaborates the SPICE deck at two top-level l,w parameter values in deck units, probing the selected OSDI instance at the supplied descriptor-node bias.")?;
+        writeln!(crate::outcome::stdout(), "Usage: zams pdk check-bin --netlist FILE --instance NAME --axis l|w --length M --width M --step M --bias NODE=V,... [--drain D --gate G --charges D,G,S,B] [--rtol X --gm-atol S --charge-atol C] [--osdi FILE]\nLength, width and step are in metres. Elaborates the SPICE deck at two top-level l,w parameter values in deck units, probing the selected OSDI instance at the supplied descriptor-node bias.")?;
         return Ok(());
     };
     let required = |key| {
@@ -81,7 +81,9 @@ pub fn run(args: Vec<String>) -> Result<()> {
         .split(',')
         .map(str::trim)
         .collect();
-    let mut cards = Cards::load(Path::new(required("--netlist")?))?;
+    let path = Path::new(required("--netlist")?);
+    crate::outcome::phase(crate::Exit::Input);
+    let mut cards = Cards::load(path)?;
     cards.materialize_runs();
     cards.spice_lines()?;
     let geometry = cards.lines.len();
@@ -162,6 +164,6 @@ pub fn run(args: Vec<String>) -> Result<()> {
     check_bin_boundary(axis, length, width, step, tolerance, |l, w| {
         sample(l, w).map_err(|e| OsdiError::InvalidDescriptor(e.to_string()))
     })?;
-    writeln!(std::io::stdout(), "instance={instance} axis={axis:?} length_m={length:e} width_m={width:e} step_m={step:e} passed=true")?;
+    writeln!(crate::outcome::stdout(), "instance={instance} axis={axis:?} length_m={length:e} width_m={width:e} step_m={step:e} passed=true")?;
     Ok(())
 }

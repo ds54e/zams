@@ -17,6 +17,7 @@ const KB: f64 = 1.380649e-23;
 const TEMP: f64 = 300.15;
 
 fn run(deck: &str, network: Option<&str>, args: &[&str]) -> Output {
+    let envelope = args.contains(&"--json");
     let dir = test_dir::create("rf-periodic-qual");
     fs::write(dir.join("test.sp"), deck).unwrap();
     if let Some(data) = network {
@@ -26,14 +27,13 @@ fn run(deck: &str, network: Option<&str>, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&dir)
             .args(args)
-            .args([
-                "--netlist",
-                "test.sp",
-                "--format",
-                "json",
-                "--threads",
-                threads,
-            ])
+            .args(
+                (!envelope)
+                    .then_some(["--format", "json"])
+                    .into_iter()
+                    .flatten(),
+            )
+            .args(["--netlist", "test.sp", "--threads", threads])
             .output()
             .unwrap()
     };
@@ -44,7 +44,12 @@ fn run(deck: &str, network: Option<&str>, args: &[&str]) -> Output {
     assert_eq!(serial.status, parallel.status, "{args:?}");
     assert_eq!(serial.stderr, parallel.stderr, "{args:?}");
     assert!(
-        serial.stdout == parallel.stdout,
+        if envelope {
+            String::from_utf8_lossy(&serial.stdout).replace(r#""threads":1"#, r#""threads":4"#)
+                == String::from_utf8_lossy(&parallel.stdout)
+        } else {
+            serial.stdout == parallel.stdout
+        },
         "{args:?} changed between 1T and 4T"
     );
     serial
@@ -264,7 +269,8 @@ fn check_mixer_noise(deck: &str, expected: impl Fn(f64) -> f64) {
         let t = report(
             deck,
             &[
-                "pnoise",
+                "pss",
+                "--pnoise",
                 "--engine",
                 engine,
                 "--period",
@@ -365,13 +371,18 @@ Bpump 0 out I=0.004*v(out)*v(lo)^2
 .hb 1meg 9
 .end",
         None,
-        &["hb", "--pnoise", "100k", "--probe", "v(out)"],
+        &["hb", "--json", "--pnoise", "100k", "--probe", "v(out)"],
     );
     assert_eq!(out.status.code(), Some(4));
     let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-    assert_eq!(report["stability"].string(), "UNSTABLE");
-    assert_eq!(report["reason_code"].string(), "DRIVEN_ORBIT_UNSTABLE");
-    assert!(report["rows"].array().is_empty());
+    assert_eq!(report["summary"]["stability"].string(), "UNSTABLE");
+    assert_eq!(
+        report["summary"]["reason_code"].string(),
+        "DRIVEN_ORBIT_UNSTABLE"
+    );
+    assert!(report["runs"].array()[0]["table"]["rows"]
+        .array()
+        .is_empty());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("unstable orbit") && err.contains("Floquet"),
@@ -932,7 +943,8 @@ Bxfer a out I=0.003*max(-v(clk),0)^2*(v(a)-v(out))
         let pac = report(
             deck,
             &[
-                "pac",
+                "pss",
+                "--pac",
                 "--source",
                 "Vin",
                 "--probe",

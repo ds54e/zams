@@ -161,7 +161,12 @@ hang()
         let err = failure(b.run("cmd", &args));
         assert!(now.elapsed() < Duration::from_secs(5), "{protocol:?} {err}");
         assert!(err.contains(reason), "{protocol:?} {err}");
-        assert!(!b.0.join("cosim.xwf2").exists());
+        // Only the final timeout occurs after completed digital ticks.
+        assert_eq!(
+            b.0.join("cosim.xwf2").exists(),
+            protocol == "end",
+            "{protocol}"
+        );
     }
 }
 

@@ -68,7 +68,10 @@ fn digital_identity(
     for (name, value) in flags {
         if !matches!(
             name.as_str(),
-            "--incremental-dir"
+            "--json"
+                | "-o"
+                | "--out"
+                | "--incremental-dir"
                 | "--verify-cold"
                 | "--prefix-time"
                 | "--wave-out"
@@ -100,7 +103,8 @@ fn matches_cold(
     fn bits((label, value): &(String, Option<f64>)) -> (&str, Option<u64>) {
         (label.as_str(), value.map(f64::to_bits))
     }
-    Ok(a.trajectory_hash == b.trajectory_hash
+    Ok(a.checks == b.checks
+        && a.trajectory_hash == b.trajectory_hash
         && a.event_hash == b.event_hash
         && a.values.iter().map(bits).eq(b.values.iter().map(bits))
         && file_digest(&files.wave())? == file_digest(&cold.wave())?
@@ -207,6 +211,7 @@ pub(super) fn run(
     let files = recording.files.unwrap();
     let verified = if flags.contains_key("--verify-cold") {
         let mut cold = CliRecording {
+            requested: false,
             files: Some(private()?),
             save: None,
             profile: None,
@@ -230,11 +235,13 @@ pub(super) fn run(
     if !flags.contains_key("--no-wave") {
         files.publish()?;
     }
+    crate::outcome::field("cache_hit", hit.to_string());
+    crate::outcome::field("verify_cold_0_ulp", verified.to_owned());
     if !hit {
-        fs::rename(pending, path)?;
+        fs::rename(pending, path).map_err(crate::outcome::output)?;
     }
     if let RecordingMode::Stage(Some(buffer)) = recording.mode {
-        std::io::stdout().lock().write_all(&buffer)?;
+        crate::outcome::stdout().write_all(&buffer)?;
     }
     let _ = writeln!(
         std::io::stderr(),

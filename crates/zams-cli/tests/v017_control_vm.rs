@@ -1,4 +1,7 @@
 //! Exercise the real batch entry point in isolated CACE-style run directories.
+#[allow(dead_code)]
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -25,6 +28,37 @@ impl Bench {
                 .output()
                 .unwrap(),
         )
+    }
+    // The failed command may not publish its destination. Earlier completed
+    // commands retain their outputs, marked incomplete for the whole deck.
+    fn interrupted(&self, deck: &str, prior: Option<&str>) -> String {
+        let out = self
+            .command(deck)
+            .args(["-b", "bench.sp", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert_eq!(report["schema"].string(), "zams.result/2");
+        assert_eq!(
+            report["exit_code"].number(),
+            f64::from(out.status.code().unwrap())
+        );
+        let files = report["artifacts"].array();
+        assert!(files
+            .iter()
+            .all(|a| matches!(a["complete"], json::Json::False)));
+        if let Some(name) = prior {
+            assert!(
+                files
+                    .iter()
+                    .any(|a| std::path::Path::new(a["path"].string()).ends_with(name)),
+                "{files:?}"
+            );
+        } else {
+            assert!(files.is_empty());
+        }
+        String::from_utf8(out.stderr).unwrap()
     }
     fn read(&self, file: &str) -> String {
         fs::read_to_string(self.0.join(file)).unwrap()
@@ -295,13 +329,17 @@ fn escapes_shell_and_unknown_vectors_fail_with_provenance() {
     for cmd in commands {
         let input =
             format!("* invalid\nV1 x 0 1\n.control\nop\necho good > prior\n{cmd}\n.endc\n.end");
-        let out = b.command(&input).args(["-b", "bench.sp"]).output().unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success() && stderr.contains("bench.sp:6:"),
-            "{cmd}: {stderr}"
-        );
-        assert!(!path.exists() && !b.0.join("bad").exists() && !b.0.join("prior").exists());
+        let executed = !cmd.starts_with("shell ");
+        let stderr = b.interrupted(&input, executed.then_some("prior"));
+        assert!(stderr.contains("bench.sp:6:"), "{cmd}: {stderr}");
+        assert!(!path.exists() && !b.0.join("bad").exists());
+        assert_eq!(b.read("bench.sp"), input);
+        if executed {
+            assert_eq!(b.read("prior"), "good\n");
+            fs::remove_file(b.0.join("prior")).unwrap();
+        } else {
+            assert!(!b.0.join("prior").exists());
+        }
     }
 }
 
@@ -387,12 +425,15 @@ fn control_errors_do_not_publish_partial_results() {
     ] {
         let b = Bench::new();
         let deck = format!("* error\nV1 x 0 1\n.control\nop\necho ok > staged\n{cmd}\n.endc\n.end");
-        let out = b.command(&deck).args(["-b", "bench.sp"]).output().unwrap();
-        assert!(
-            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("bench.sp:"),
-            "{cmd}: {out:?}"
-        );
-        assert!(!b.0.join("staged").exists() && !b.0.join("bad").exists());
+        let executed = !cmd.starts_with("if ") && !cmd.starts_with("while ");
+        let err = b.interrupted(&deck, executed.then_some("staged"));
+        assert!(err.contains("bench.sp:"), "{cmd}: {err}");
+        assert!(!b.0.join("bad").exists());
+        if executed {
+            assert_eq!(b.read("staged"), "ok\n");
+        } else {
+            assert!(!b.0.join("staged").exists());
+        }
     }
 }
 
@@ -728,8 +769,9 @@ fn invalid_raw_labels_are_located_and_all_outputs_stay_unpublished() {
     let b = Bench::new();
     fs::write(b.0.join("a.raw"), "old").unwrap();
     for expr in ["v(y)*2", "-y", "-i(V1)", "vdb(y)", "db(v(y))", "v(y) y"] {
-        let err = b.fail(&format!(
-            "* write
+        let err = b.interrupted(
+            &format!(
+                "* write
 V1 y 0 ac 1
 .control
 ac lin 2 1 2
@@ -738,10 +780,13 @@ echo yes > staged
 write z.raw {expr}
 .endc
 .end"
-        ));
+            ),
+            Some("a.raw"),
+        );
         assert!(err.contains("bench.sp:7:") && err.contains("RAW"), "{err}");
-        assert_eq!(b.read("a.raw"), "old");
-        assert!(!b.0.join("staged").exists() && !b.0.join("z.raw").exists());
+        assert!(fs::read(b.0.join("a.raw")).unwrap().starts_with(b"Title: "));
+        assert_eq!(b.read("staged"), "yes\n");
+        assert!(!b.0.join("z.raw").exists());
     }
 }
 
@@ -907,10 +952,15 @@ echo $&ratio > check
 #[test]
 fn repeated_small_transients_hit_the_total_plot_limit() {
     let b = Bench::new();
-    let err = b.fail("* bounded\nV1 x 0 1\n.control\nwhile 1\ntran 1n 2n\nend\n.endc\n.end");
+    let err = b.interrupted(
+        "* bounded\nV1 x 0 1\n.control\nwhile 1\ntran 1n 2n\nend\n.endc\n.end",
+        Some("bench.raw"),
+    );
     assert!(
         err.contains("control plot, sample or output limit"),
         "{err}"
     );
-    assert!(!b.0.join("bench.raw").exists());
+    assert!(fs::read(b.0.join("bench.raw"))
+        .unwrap()
+        .starts_with(b"Title: "));
 }

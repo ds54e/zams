@@ -2,6 +2,30 @@
 
 Run these commands from this directory with `zams` on your path. The first three circuits use built-in analog devices. The SAR uses Xezim (`zams-xezim`) or Icarus Verilog (`iverilog` and `vvp`). Pass `--no-clobber` if you want Zams to refuse replacing an existing recording path.
 
+See [Spectre and HSPICE decks](commercial.md) for multi-analysis runs and bisection.
+
+## Operating margins and capacitance
+
+```sh
+zams op margins.sp --info oppoint --headroom-min 0.25 --top-k 1
+zams op margins.sp --info captab
+```
+
+Both commands emit `zams.info/1` JSON. In [this sweep](margins.sp) the worst margin for `xamp.m1` is 0.2 V at point 1, where the gate voltage is 1.2 V. The first command flags it as below the requested minimum. Missing margins rank first and have a reason in `status`. The `cutoff` list and worst devices per hierarchy prefix cover the full sweep even when you limit the ranking. For bipolar devices the margin is the reverse bias of the intrinsic base-collector junction.
+
+Read `caps.c` in row-major `caps.pins` order, including tied pins. The charge law gives signed ∂Qi/∂Vj in farads. MOS transfer capacitances use the opposite sign. Here `cgd_F` is zero and `cdg_F` is 3.2 fF. Meyer entries describe the simulated reciprocal rate law. `Schur1` denotes first-order elimination of internal variables with temperature held fixed.
+
+In `pairs`, `total` is `-device_ij + fixed_C + pex_Cc + pex_Cg`. Use `total_ji` for the other direction. With `--parasitics FILE`, pairs rank by absolute change from the schematic. The change includes the device bias shift, extracted coupling and extracted ground capacitance (`ground`, also called `pex_Cg`). Use the full extraction for `captab` and omit `--preset mx` and `--rc-fmax`.
+
+For exact transient samples, use a named Spectre info card and pass `--info-out samples.json` to `zams sim`. For example, replace the transient card in a Spectre deck with these two lines.
+
+```text
+tr tran step=1n stop=4n infotimes=[0 1n 1.675321n 4n] infoname=sample
+sample info what=oppoint where=rawfile
+```
+
+The inspector solves each requested time in a separate worker. Use one info card per report. Positive sample times require models independent of absolute time.
+
 ## RF mixer sidebands
 
 Run `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k` with the [HB interface](../../../docs/analyses.md#rf).
@@ -46,6 +70,8 @@ The SystemVerilog controller tries one DAC bit at a time and reads the analog co
 | [Verilog-AMS connectrules](../../../docs/cosim.md#verilog-ams-connectrules-and-cycle-checks) | `zams pdk compile pad.vams --top top` | The manifest lists one logic-to-electrical boundary. Requires OpenVAF. |
 
 ## Workflow guides
+
+- [Multi-test studies and waveform exchange](study.md)
 
 - [SPICE and Spectre front-end guide](../../../docs/netlists.md)
 - [Co-simulation guide](../../../docs/cosim.md)

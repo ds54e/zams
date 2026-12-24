@@ -9,6 +9,7 @@ docs/analyses.md
 docs/benchmarks.md
 docs/cli.md
 docs/contract-v1.md
+docs/cosim-checks.md
 docs/cosim.md
 docs/design-sensitivity.md
 docs/emir.md

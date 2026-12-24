@@ -1839,39 +1839,9 @@ fn checked_deck(mut deck: SpiceDeck, needs_flat: bool, cards: &Cards) -> Result<
     Ok(deck)
 }
 
+use crate::cards::vocabulary::{spice, Disposition, Scope as VocabularyScope};
 pub(super) fn solver_option(name: &str) -> bool {
-    matches!(
-        name,
-        "post"
-            | "accurate"
-            | "probe"
-            | "ingold"
-            | "plotwinsize"
-            | "maxord"
-            | "savecurrents"
-            | "temp"
-            | "tnom"
-            | "scale"
-            | "reltol"
-            | "epsmin"
-            | "inilim"
-            | "abstol"
-            | "vntol"
-            | "gmin"
-            | "rshunt"
-            | "cshunt"
-            | "defw"
-            | "itl1"
-            | "method"
-            | "errpreset"
-            | "trtol"
-            | "chgtol"
-            | "switch"
-            | "trannoise_fmax"
-            | "trannoise_seed"
-            | "trannoise_scale"
-            | "trannoise_flicker"
-    )
+    spice(name, VocabularyScope::Option) == Some(Disposition::Configure)
 }
 
 fn warn_unknown_option(cards: &Cards, name: &str, origin: Option<&SourceLine>) {
@@ -1879,13 +1849,12 @@ fn warn_unknown_option(cards: &Cards, name: &str, origin: Option<&SourceLine>) {
     warn_option_once(cards, warning);
 }
 
-fn warn_option_once(cards: &Cards, warning: String) {
-    if cards
-        .option_warnings
-        .lock()
-        .unwrap()
-        .insert(warning.clone())
-    {
+pub(crate) fn warn_option_once(cards: &Cards, warning: String) {
+    record_warning(&cards.option_warnings, warning);
+}
+
+fn record_warning(warnings: &std::sync::Mutex<BTreeSet<String>>, warning: String) {
+    if warnings.lock().unwrap().insert(warning.clone()) {
         let _ = writeln!(std::io::stderr(), "warning: {warning}");
     }
 }
@@ -2009,7 +1978,10 @@ pub(super) fn validate_bjt_noise(deck: &zams_solve::SpiceDeck) -> Result<()> {
             if model.numeric.iter().any(|(k, x)| k == "kf" && *x != 0.) {
                 return Err(located_at(
                     e.location.as_ref(),
-                    format!("{}: unsupported BJT flicker noise (kf, af)", e.name),
+                    format!(
+                        "{}: unsupported periodic or transient BJT flicker noise (kf, af)",
+                        e.name
+                    ),
                 )
                 .into());
             }
@@ -2047,7 +2019,7 @@ fn visit_options<'s>(
     while let Some((&name, tail)) = rest.split_first() {
         let key = name.to_ascii_lowercase();
         let known = solver_option(&key)
-            || matches!(key.as_str(), "rseries" | "wnflag" | "res2dw" | "=")
+            || matches!(key.as_str(), "rseries" | "=")
             || key.starts_with("trannoise_");
         if key.contains("==")
             || (known && tail.first().is_some_and(|field| field.starts_with("==")))
@@ -2093,7 +2065,7 @@ pub(super) fn check_option_names(line: &SpiceLine) -> Result<()> {
     let fields = comma_fields(split(&line.text).1)?;
     let mut unknown = Vec::new();
     visit_options(line, &fields, |key, _, _| {
-        if !solver_option(&key) && !matches!(key.as_str(), "wnflag" | "res2dw") {
+        if spice(&key, VocabularyScope::Option).is_none() {
             unknown.push(key);
         }
         Ok(())
@@ -2125,24 +2097,7 @@ fn compatibility_cards(lines: &mut Vec<SpiceLine>, cards: &Cards) -> Result<Opti
                             );
                             warn_option_once(cards, warning);
                         }
-                    } else if matches!(
-                        key.as_str(),
-                        "klu"
-                            | "parser"
-                            | "warn"
-                            | "acct"
-                            | "noacct"
-                            | "list"
-                            | "node"
-                            | "opts"
-                            | "nopage"
-                            | "sparse"
-                            | "itl4"
-                            | "numdgt"
-                            | "pivtol"
-                            | "gminsteps"
-                            | "interp"
-                    ) {
+                    } else if spice(&key, VocabularyScope::Option) == Some(Disposition::Advisory) {
                         warnings.insert(key, line.source.clone());
                     } else {
                         return Err(unknown_option(line, &key));
@@ -2158,19 +2113,16 @@ fn compatibility_cards(lines: &mut Vec<SpiceLine>, cards: &Cards) -> Result<Opti
                 }
             }
             ".dc" | "dc" => dc = line.source.clone(),
-            ".width" | ".plot" => {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "warning: {}",
-                    located(line, format!("ignoring {cmd}"))
-                );
+            name if name.strip_prefix('.').is_some_and(|s| {
+                spice(s, VocabularyScope::Card) == Some(Disposition::Advisory)
+            }) =>
+            {
+                warn_option_once(cards, located(line, format!("ignoring {cmd}")));
                 line.text.clear();
             }
             ".csparam" => return Err(located(line, "unsupported .csparam directive").into()),
-            name if name.starts_with(['a', 'j']) => {
-                return Err(
-                    located(line, format!("{cmd}: XSPICE/JFET devices are unsupported")).into(),
-                )
+            name if name.starts_with('a') => {
+                return Err(located(line, format!("{cmd}: XSPICE devices are unsupported")).into())
             }
             _ => {}
         }
@@ -2432,6 +2384,7 @@ impl<'a> Template<'a> {
                     specialize = true;
                 }
             }
+            solver_only |= depth > 0 && c == ".param" || c == ".subckt" && args.contains('=');
             nested_current |= depth > 0 && c.starts_with('i');
             if !specialize && args.contains('=') {
                 let call = c.starts_with('x') && !multiplied_call;
@@ -2454,7 +2407,7 @@ impl<'a> Template<'a> {
                 || c.starts_with(['w', 'y'])
                 || matches!(
                     c.as_ref(),
-                    ".sp" | ".pz" | ".xf" | ".hb" | ".hbnoise" | ".pnoise" | ".data" | ".trannoise" | ".control"
+                    ".sp" | ".pz" | ".xf" | ".hb" | ".hbnoise" | ".hbxf" | ".pnoise" | ".data" | ".trannoise" | ".control"
                 )
                 || (c == ".dc"
                     && (split(args).0.starts_with(['r', 'R'])
@@ -2475,6 +2428,7 @@ impl<'a> Template<'a> {
                 || (matches!(c.as_ref(), ".option" | ".options")
                     && args.to_ascii_lowercase().contains("scale")
                     && !take_options(args, &["scale"])?.0.is_empty())
+                || crate::cards::commercial::hierarchy_option(&c, args)
                 || has_front_flag(&c, args)
                 || (c.starts_with('m')
                     && args
@@ -2484,7 +2438,7 @@ impl<'a> Template<'a> {
                         }))
                 // Resolve scoped saves and noise cards once per active instance.
                 || (depth > 0 && (matches!(c.as_ref(), ".noise" | ".save") || !temperature_options(&c, args)?.is_empty()))
-                || (c.starts_with(['c', 'd', 'q', 'l', 'i']) && args.contains('='));
+                || (c.starts_with(['c', 'd', 'j', 'q', 'l', 'i']) && args.contains('='));
             solver_only |= c.starts_with('r') && args.contains('=');
             match c.as_ref() {
                 ".subckt" => {
@@ -3457,6 +3411,7 @@ impl<'a> Template<'a> {
             }
         };
         let mut data = Expansion {
+            hierarchy_warnings: Some(&self.cards.option_warnings),
             statistics,
             seed: key,
             waves: Some(&self.cards.waves),
@@ -3696,11 +3651,9 @@ impl<'a> Template<'a> {
             Some("dc" | "op" | "dcmatch") => SeriesBranchMode::Dc,
             _ => SeriesBranchMode::Standard,
         };
-        if matches!(
-            self.cards.analysis.as_deref(),
-            Some("noise" | "pnoise" | "hbnoise")
-        ) || (self.cards.analysis.as_deref() == Some("tran")
-            && deck.options.contains_key("trannoise_fmax"))
+        if matches!(self.cards.analysis.as_deref(), Some("pnoise" | "hbnoise"))
+            || (self.cards.analysis.as_deref() == Some("tran")
+                && deck.options.contains_key("trannoise_fmax"))
             || (self.cards.analysis.as_deref() == Some("hb")
                 && ["hbnoise", "pnoise"].iter().any(|key| {
                     data.rf
@@ -5188,7 +5141,7 @@ impl<'a> Block<'a> {
             )),
             ".op" | ".dc" | ".tf" | ".ac" | ".noise" | ".stb" | ".tran" | ".temp" | ".sens"
             | ".four" | ".soa" | ".assert" | ".sp" | ".pz" | ".xf" | ".hb" | ".hbnoise"
-            | ".pnoise" | ".trannoise" => Some(cmd),
+            | ".hbxf" | ".pnoise" | ".trannoise" => Some(cmd),
             _ if !cmd.starts_with('.') && cmd != "pre_osdi" => Some(cmd),
             _ => None,
         }
@@ -6971,7 +6924,7 @@ fn numeric_bits<'a>(values: impl Iterator<Item = (&'a String, &'a f64)>) -> Vec<
 }
 
 fn materializes_local_tnom(kind: &str) -> bool {
-    ["d", "npn", "pnp"]
+    ["d", "npn", "pnp", "njf", "pjf"]
         .iter()
         .any(|k| kind.eq_ignore_ascii_case(k))
 }
@@ -7301,7 +7254,7 @@ fn model_operand<'a>(
     args: &'a str,
     bjt_areas: Option<&BTreeSet<String>>,
 ) -> Result<Option<&'a str>> {
-    let Some(kind @ (b'm' | b'n' | b'd' | b'q' | b's' | b'o')) =
+    let Some(kind @ (b'm' | b'n' | b'd' | b'j' | b'q' | b's' | b'o')) =
         cmd.as_bytes().first().map(u8::to_ascii_lowercase)
     else {
         return Ok(None);
@@ -7313,6 +7266,7 @@ fn model_operand<'a>(
     }
     Ok(match kind {
         b'd' => pos.get(2),
+        b'j' => pos.get(3),
         b's' => pos.get(4),
         b'q' if params.is_empty() || params[0].eq_ignore_ascii_case("m") => match pos {
             [_, _, _, model, _]
@@ -7823,6 +7777,8 @@ fn group_values_with<'a>(
 
 #[derive(Default)]
 struct Expansion<'a> {
+    hierarchy_warnings: Option<&'a std::sync::Mutex<BTreeSet<String>>>,
+    parhier_global: Option<bool>,
     layout: Option<Box<BoundLayout>>,
     views: Option<Box<views::Resolver>>,
     control: Option<ControlSelection<'a>>,
@@ -9173,6 +9129,7 @@ impl<'a> Expansion<'a> {
         {
             *self = Self {
                 globals,
+                hierarchy_warnings: self.hierarchy_warnings,
                 layout: self.layout.as_ref().map(|l| BoundLayout::new(l.fold)),
                 include_cache: self.include_cache.clone(),
                 model_cache: self.model_cache.as_ref().map(|_| ModelCache::default()),
@@ -9218,6 +9175,9 @@ impl<'a> Expansion<'a> {
                 definition.clone_from(&scope.definition);
             }
         }
+        let injected_temper = self.temperature.is_some()
+            && !scope.overrides.contains_key("temper")
+            && !b.params.defs.contains_key("temper");
         if let Some(temp) = self.temperature {
             scope.overrides.insert("temper".into(), temp);
         }
@@ -9239,6 +9199,40 @@ impl<'a> Expansion<'a> {
         // and conditional selection this same pass sees the effective cards.
         let mut defaults = Cow::Borrowed(&b.params.defs);
         let mut origins = Cow::Borrowed(&b.params.origins);
+        if !outer.is_empty() && (self.parhier_global.is_some() || self.hierarchy_warnings.is_some())
+        {
+            for name in defaults
+                .keys()
+                .chain(scope.overrides.keys())
+                .cloned()
+                .collect::<BTreeSet<_>>()
+            {
+                // The caller environment includes intermediate instances, even
+                // for a cell whose definition lives at the top level.
+                if let Some(value) = scope.env.get(&name) {
+                    match self.parhier_global {
+                        Some(true) => {
+                            scope.overrides.insert(name, *value);
+                        }
+                        None if name == "temper" && injected_temper => (),
+                        None => {
+                            let warning = format!(
+                                "{}: parameter {name} collides with global binding, using local value (set parhier explicitly)",
+                                scope.path
+                            );
+                            record_warning(
+                                self.hierarchy_warnings.unwrap(),
+                                located_at(
+                                    origins.get(&name).and_then(|origin| origin.as_ref()),
+                                    warning,
+                                ),
+                            );
+                        }
+                        Some(false) => {}
+                    }
+                }
+            }
+        }
         // Only a formal's own RHS can read the hidden parent binding. Other
         // dependencies (including forward references) remain local.
         for name in &b.self_defaults {
@@ -9650,8 +9644,19 @@ impl<'a> Expansion<'a> {
         if let Some(config) = b.deferred_views {
             self.views = Some(Box::new(views::Resolver::new(config)?));
         }
+        // Hoist the selected setting before descending into any instance,
+        // including calls physically preceding an option or its include.
         for line in lines {
-            let cmd = split(&line.text).0;
+            let (cmd, args) = split(&line.text);
+            if crate::cards::commercial::hierarchy_option(cmd, args) {
+                if !outer.is_empty() {
+                    return Err(located(line, "parhier requires top level").into());
+                }
+                self.parhier_global = Some(
+                    crate::cards::commercial::global_precedence(args)
+                        .map_err(|e| located(line, e))?,
+                );
+            }
             if cmd.starts_with(['x', 'X']) {
                 scope.instances.insert(
                     if self.spectre_hierarchy.is_some() {
@@ -10160,7 +10165,7 @@ impl<'a> Expansion<'a> {
                         crate::rf::voltage_label(pins.map(|n| scope.probe_node(&n, &self.globals)))
                     });
                 }
-                ".hbnoise" | ".pnoise" => {
+                ".hbnoise" | ".hbxf" | ".pnoise" => {
                     let fields = tokens(a)?;
                     let [output, scale, count, start, stop, rest @ ..] = fields.as_slice() else {
                         return Err(located(
@@ -10739,7 +10744,7 @@ impl<'a> Expansion<'a> {
                 }
                 ".option" | ".options" => {
                     let (options, remaining) =
-                        take_options(a, &["scale", "temp", "tnom", "wnflag", "res2dw"])
+                        take_options(a, &["scale", "temp", "tnom", "wnflag", "res2dw", "parhier"])
                             .map_err(|e| located(l, e))?;
                     let flag = |name: &str, expr: &str| {
                         scope

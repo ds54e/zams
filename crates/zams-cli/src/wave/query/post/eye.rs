@@ -571,7 +571,7 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
     if !width.is_finite() || !pp.is_finite() || !rms.is_finite() {
         return Err("eye width or jitter exceeds the finite time range".into());
     }
-    writeln!(std::io::stdout(), "{{{}\"probe\":{},\"ui\":{ui},\"phase\":{phase},\"threshold\":{threshold},\"crossings\":{},\"eye_width\":{width},\"eye_height\":{height},\"jitter_pp\":{pp},\"jitter_rms\":{rms}{extra}}}", crate::JSON_V1_PREFIX, quoted(label), eye.arrivals)?;
+    writeln!(crate::outcome::stdout(), "{{{}\"probe\":{},\"ui\":{ui},\"phase\":{phase},\"threshold\":{threshold},\"crossings\":{},\"eye_width\":{width},\"eye_height\":{height},\"jitter_pp\":{pp},\"jitter_rms\":{rms}{extra}}}", crate::JSON_V1_PREFIX, quoted(label), eye.arrivals)?;
     Ok(())
 }
 

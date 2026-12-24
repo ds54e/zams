@@ -37,7 +37,7 @@ impl Fixture {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(exit), "{args:?} {output:?}");
-        if exit == 2 {
+        if matches!(exit, 2 | 3) {
             assert!(output.stdout.is_empty(), "{output:?}");
             return String::from_utf8(output.stderr).unwrap();
         }
@@ -135,7 +135,7 @@ fn v1_requires_an_explicit_migration_before_running() {
         "cases.json",
         r#"{"cases":[{"name":"legacy","netlist":"divider.sp"}],"schema_version":1}"#,
     );
-    let message = dir.check(MANIFEST, 2);
+    let message = dir.check(MANIFEST, 3);
     assert!(
         message.contains("v1")
             && message.contains("migrate")

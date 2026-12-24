@@ -33,6 +33,9 @@ pub use sweep::{AcPoint, AcScale, AcSweep, DcPoint, NestedDcPoint, TransferFunct
 
 #[path = "circuit/capacitance.rs"]
 mod capacitance;
+#[path = "circuit/terminal.rs"]
+mod terminal;
+pub use terminal::{CapLaw, DevicePoint, Reduction, TerminalCaps};
 #[path = "circuit_components.rs"]
 mod circuit_components;
 pub use circuit_components::{
@@ -1302,8 +1305,8 @@ impl CircuitBuilder {
         self.diodes.reserve(counts.diodes);
         self.diode_instances.reserve(counts.diodes);
         self.bjts.reserve(counts.bjts);
-        self.devices.reserve(counts.bjts + counts.mos);
-        self.damping_devices.reserve(counts.bjts + counts.mos);
+        self.devices.reserve(counts.bjts + counts.jfets + counts.mos);
+        self.damping_devices.reserve(counts.bjts + counts.jfets + counts.mos);
         self.sens_devices
             .reserve(counts.elements - counts.bjts - counts.resistors - counts.capacitors);
     }
@@ -2595,6 +2598,52 @@ impl CircuitBuilder {
         self.devices.push(Device(d));
         self.devices.len() - 1
     }
+
+    pub(crate) fn netlist_jfet(
+        &mut self,
+        nodes: [Node; 3],
+        card: &crate::ModelCard,
+        params: &[&str],
+        m: f64,
+        (temp, tnom): (f64, f64),
+    ) -> Result<()> {
+        let mut area = 1.;
+        let mut local = None;
+        let mut dt = 0.;
+        for pair in params.chunks(2) {
+            let [key, v] = pair else {
+                return Err(error("missing JFET parameter value"));
+            };
+            let v = crate::expr::number(v)?;
+            match *key {
+                "area" => area = v,
+                "temp" => local = Some(v),
+                "dtemp" => dt = v,
+                "off" => {}
+                "vds" | "vgs" if nodes[2] == crate::GROUND => {
+                    self.spice_ic(nodes[usize::from(*key == "vgs")], v)
+                }
+                "vds" | "vgs" => {
+                    return Err(error(
+                        "JFET ic requires a grounded source, use .ic for floating terminals",
+                    ))
+                }
+                _ => return Err(error("invalid JFET parameter")),
+            }
+        }
+        let gmin = self.gmin.unwrap_or(Self::DEFAULT_GMIN);
+        let jf = crate::device::jfet::Jfet::new(
+            nodes,
+            card,
+            (area, m),
+            (local.unwrap_or(temp + dt) + 273.15, tnom),
+            gmin,
+            || self.private_node(),
+        )?;
+        self.register_device(None, Arc::new(jf), true);
+        Ok(())
+    }
+
     /// Register a BJT and return its index in BJT assembly order.
     pub fn bjt(&mut self, bjt: Bjt) -> usize {
         self.diffusion_nodes.extend(bjt.diffusion_terminals());
@@ -2604,7 +2653,7 @@ impl CircuitBuilder {
         self.bjts.len() - 1
     }
     pub(crate) fn netlist_bjt(&mut self, bjt: Bjt, multiplier: f64) -> Result<()> {
-        let bjt = bjt.parallel(multiplier)?;
+        let mut bjt = bjt.parallel(multiplier)?;
         // Noiseless leakage across each intrinsic junction, inside RB/RC/RE.
         let gmin = self.gmin.unwrap_or(Self::DEFAULT_GMIN);
         let g = bjt.junction_gmin(gmin);
@@ -2620,6 +2669,7 @@ impl CircuitBuilder {
                 }
             }
         }
+        bjt.netlist_leakage = g;
         self.bjt(bjt);
         Ok(())
     }
@@ -2630,7 +2680,7 @@ impl CircuitBuilder {
     /// Register a level-one MOS and expose its physical W/L in meters.
     pub fn named_mos1(&mut self, name: &str, m: Mos1) -> usize {
         let temp = self.temp_c.or(m.tnom).or(self.tnom).unwrap_or(27.);
-        self.named_mos1_at(name, m, temp, None, 0, 0)
+        self.named_mos1_at(name, m, temp, None, 0, [0; 2])
     }
 
     pub(crate) fn named_mos1_at(
@@ -2640,7 +2690,7 @@ impl CircuitBuilder {
         temp: f64,
         gate: Option<Arc<MeyerGate>>,
         series_count: usize,
-        junctions: usize,
+        junctions: [usize; 2],
     ) -> usize {
         m.tnom = m.tnom.or(self.tnom);
         if m.apply_temperature(temp).is_err() {
@@ -2657,7 +2707,8 @@ impl CircuitBuilder {
         let end = self.resistors.len();
         let stamps = sens::Mos1Stamps {
             channel,
-            junctions,
+            junctions: junctions.iter().sum(),
+            drain_junctions: junctions[0],
             series: end - series_count..end,
         };
         self.sens_devices

@@ -120,7 +120,8 @@ fn pnoise_average_resistor() {
         ));
         let csv = c.csv(
             &[
-                "pnoise",
+                "pss",
+                "--pnoise",
                 "--netlist",
                 "dut.sp",
                 "--period",
@@ -175,7 +176,7 @@ fn mc_hb_hd_null() {
             k,
             "--harmonic",
         ];
-        let csv = c.csv(&[&common[..], &["1,2"]].concat(), 0);
+        let csv = c.csv(&[&common[..], &["1,2"]].concat(), 5);
         for row in 0..2 {
             assert_eq!(cell(&csv, row, "status"), "unresolved");
             close(number(&csv, row, "h1_mag"), 0., 1e-15);
@@ -200,7 +201,7 @@ fn mc_hb_hd_null() {
                 &["2", "--spec", "h2_mag > 0.2", "--min-yield", "100"],
             ]
             .concat(),
-            0,
+            5,
         );
         assert_eq!(number(&absolute, 0, "passed"), 2.);
     }
@@ -510,7 +511,8 @@ fn periodic_noise_mos1_diagnostic() {
     for args in [
         [&hb[..], &["--pnoise", "100k"]].concat(),
         vec![
-            "pnoise",
+            "pss",
+            "--pnoise",
             "--netlist",
             "dut.sp",
             "--period",

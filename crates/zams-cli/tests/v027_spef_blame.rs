@@ -42,6 +42,14 @@ Rterm agg 0 310
 .end
 ";
 
+fn summary(text: &str) -> Json {
+    let Json::Object(mut doc) = json::parse(text) else {
+        panic!("expected report")
+    };
+    assert_eq!(doc["schema"].string(), "zams.result/2");
+    doc.remove("summary").unwrap()
+}
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -53,13 +61,21 @@ impl Fixture {
         fs::write(self.0.join(file), text).unwrap();
     }
     fn run(&self, args: &[&str]) -> String {
+        self.expect(args, 0)
+    }
+    fn expect(&self, args: &[&str], code: i32) -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_zams"))
             .args(args)
             .current_dir(&self.0)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{args:?}: {out:?}");
-        String::from_utf8(out.stdout).unwrap()
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        let report = String::from_utf8(out.stdout).unwrap();
+        if let Some(pair) = args.windows(2).find(|p| p[0] == "--threads") {
+            report.replacen(&format!(r#""threads":{}}}"#, pair[1]), r#""threads":1}"#, 1)
+        } else {
+            report
+        }
     }
     fn fails(&self, args: &[&str]) {
         let out = Command::new(env!("CARGO_BIN_EXE_zams"))
@@ -67,7 +83,12 @@ impl Fixture {
             .current_dir(&self.0)
             .output()
             .unwrap();
-        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert_eq!(
+            doc["exit_code"].number(),
+            f64::from(out.status.code().unwrap())
+        );
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("non-differentiable"),
             "{out:?}"
@@ -208,7 +229,7 @@ fn central_differences_and_exhaustive_top_ten() {
                     args.extend(["--rc-fmax", "100k"]);
                 }
                 let text = f.run(&args);
-                let result = json::parse(&text);
+                let result = summary(&text);
                 assert_eq!(result["eliminated"].number(), f64::from(mode != "none"));
                 assert!(
                     (result["value"].number() - reference[j]).abs() < 1e-11,
@@ -287,7 +308,7 @@ R10 in out 70 // connects M12:G to m7/q
 R11 in out 80 // M11
 ",
     );
-    let result = json::parse(&f.run(&["sens", "route.sp", "--spef", "--json"]));
+    let result = summary(&f.run(&["sens", "route.sp", "--spef", "--json"]));
     let rows = result["culprits"].array();
     assert_eq!(rows.len(), 12);
     for row in rows {
@@ -340,13 +361,14 @@ Rterm out 0 1k
             "--format",
             "json",
         ]));
-        let result = json::parse(&f.run(&["why", "route.sp", "--spec", "ph > -1", "--json"]));
+        let code = i32::from(!radians);
+        let result = summary(&f.expect(&["why", "route.sp", "--spec", "ph > -1", "--json"], code));
         assert_eq!(result["value"].number(), ac["measurements"]["ph"].number());
         assert!(matches!(
             (&result["pass"], radians),
             (Json::True, true) | (Json::False, false)
         ));
-        let human = f.run(&["why", "route.sp", "--spec", "ph > -1"]);
+        let human = f.expect(&["why", "route.sp", "--spec", "ph > -1"], code);
         let verdict = if radians { "PASS" } else { "FAIL" };
         assert!(human.contains(&format!(",{verdict},")), "{human}");
 
@@ -370,16 +392,19 @@ fn why_spec_measurement_and_non_differentiable_readouts() {
     let f = Fixture::new();
     f.extraction(true);
     f.write("route.sp",&DECK.replace(".sens v(out) DC",".ac lin 1 500meg 500meg\n.meas ac gain find vm(out) at=500meg\n.meas ac peak max vm(out)"));
-    let text = f.run(&[
-        "why",
-        "route.sp",
-        "--spec",
-        "gain >= 0.9",
-        "--top",
-        "3",
-        "--json",
-    ]);
-    let j = json::parse(&text);
+    let text = f.expect(
+        &[
+            "why",
+            "route.sp",
+            "--spec",
+            "gain >= 0.9",
+            "--top",
+            "3",
+            "--json",
+        ],
+        1,
+    );
+    let j = summary(&text);
     assert!(matches!(j["pass"], Json::False));
     assert_eq!(j["culprits"].array().len(), 3);
     assert!((j["value"].number() - forward(false, 0, 0.)[1]).abs() < 1e-12);
@@ -421,7 +446,7 @@ fn zero_ulp_across_worker_budgets() {
                 }
                 let result = f.run(&args);
                 assert_eq!(
-                    json::parse(&result)["eliminated"].number(),
+                    summary(&result)["eliminated"].number(),
                     f64::from(mode != "none")
                 );
                 assert_eq!(first.get_or_insert_with(|| result.clone()), &result);
@@ -441,7 +466,7 @@ fn portable_formal_return_keeps_segments_and_cites_reloaded_cards() {
         f.run(&["pdk", "rc", "--netlist", src, "--reduce", dest]);
         fs::remove_file(f.0.join(src)).unwrap();
         let exported = fs::read_to_string(f.0.join(dest)).unwrap();
-        let report = json::parse(&f.run(&[
+        let report = summary(&f.run(&[
             "why",
             "route.sp",
             "--spec",
@@ -476,7 +501,7 @@ fn repeated_dspf_export_replays_original_segments_without_the_source() {
         let f = Fixture::new();
         f.extraction(spef);
         let source = if spef { "route.spef" } else { "route.dspf" };
-        let direct = json::parse(&f.run(&[
+        let direct = summary(&f.run(&[
             "sens",
             "route.sp",
             "--spef",
@@ -502,7 +527,7 @@ fn repeated_dspf_export_replays_original_segments_without_the_source() {
                 "1e-4",
             ]);
             fs::remove_file(f.0.join(src)).unwrap();
-            let reloaded = json::parse(&f.run(&[
+            let reloaded = summary(&f.run(&[
                 "why",
                 "route.sp",
                 "--spec",
@@ -542,7 +567,7 @@ fn hundred_thousand_parameters_and_stable_ties() {
         writeln!(s, "R_M4_{i} in out 5meg\nC{i} out 0 1f").unwrap();
     }
     f.write("route.dspf", &s);
-    let result = json::parse(&f.run(&["sens", "route.sp", "--spef", "--top", "10", "--json"]));
+    let result = summary(&f.run(&["sens", "route.sp", "--spef", "--top", "10", "--json"]));
     let g = 50_001. / 5e6;
     let v = g / (g + 1. / 220.);
     assert!((result["value"].number() - v).abs() < 1e-11);
@@ -568,7 +593,7 @@ Ebuf sense 0 out 0 2
 ",
     );
     f.write("route.dspf", "*|NET wire 0\nR1 in x 1k\nR2 x out 1k\n");
-    let result = json::parse(&f.run(&[
+    let result = summary(&f.run(&[
         "sens",
         "route.sp",
         "--spef",
@@ -648,7 +673,7 @@ fn schur_ladder_dc_and_ac_sensitivities_at_scale() {
             if hz != 0. {
                 args.extend(["--start", "1k"]);
             }
-            let result = json::parse(&f.run(&args));
+            let result = summary(&f.run(&args));
             assert_eq!(result["eliminated"].number(), (stages - 1) as f64);
             let rows = result["culprits"].array();
             assert_eq!(rows.len(), 10);
@@ -754,7 +779,7 @@ fn compare_forward_cost(stages: usize, mode: &str) {
             let text = f.run(&args);
             let seconds = start.elapsed().as_secs_f64();
             if rank {
-                assert_eq!(json::parse(&text)["culprits"].array().len(), 10);
+                assert_eq!(summary(&text)["culprits"].array().len(), 10);
             }
             seconds
         };
@@ -810,7 +835,7 @@ fn ticer_block_and_global_pivots_share_parallel_fill() {
     };
     let serial = sample("1");
     assert_eq!(serial, sample("20"));
-    let result = json::parse(&serial);
+    let result = summary(&serial);
     assert_eq!(result["eliminated"].number(), 2499.);
     let rows = result["culprits"].array();
     assert_eq!(rows.len(), 2501);

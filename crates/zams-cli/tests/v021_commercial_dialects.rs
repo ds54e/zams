@@ -685,44 +685,56 @@ fn verify_report(text: &str, dialect: &str, src: &str) {
     let mut lines = std::collections::BTreeSet::new();
     let mut saw_dialect = false;
     let mut saw_ignores = false;
-    json.object(|key, j| {
-        match key {
-            "schema_version" => assert_eq!(j.number()?, "1"),
-            "dialect" => {
-                assert_eq!(j.string()?, dialect);
-                saw_dialect = true;
-            }
-            "status" => assert_eq!(j.string()?, "supported", "{text}"),
-            "silent_ignores" => {
-                assert_eq!(j.number()?, "0");
-                saw_ignores = true;
-            }
-            "unsupported_count" => assert_eq!(j.number()?, "0"),
-            "supported_idioms" => assert!(!j.array(|v| v.string())?.is_empty()),
-            "cards" => {
-                j.array(|v| {
-                    let mut status = String::new();
-                    v.object(|k, f| {
-                        match k {
-                            "line" => {
-                                lines.insert(f.number()?.parse::<usize>()?);
+    let mut schema = None;
+    json.object(|key, field| match key {
+        "schema" => {
+            schema = Some(field.string()?);
+            Ok(())
+        }
+        "exit_code" => {
+            assert_eq!(field.number()?, "0");
+            Ok(())
+        }
+        "summary" => field.object(|key, j| {
+            match key {
+                "dialect" => {
+                    assert_eq!(j.string()?, dialect);
+                    saw_dialect = true;
+                }
+                "status" => assert_eq!(j.string()?, "supported", "{text}"),
+                "silent_ignores" => {
+                    assert_eq!(j.number()?, "0");
+                    saw_ignores = true;
+                }
+                "unsupported_count" => assert_eq!(j.number()?, "0"),
+                "supported_idioms" => assert!(!j.array(|v| v.string())?.is_empty()),
+                "cards" => {
+                    j.array(|v| {
+                        let mut status = String::new();
+                        v.object(|k, f| {
+                            match k {
+                                "line" => {
+                                    lines.insert(f.number()?.parse::<usize>()?);
+                                }
+                                "status" => status = f.string()?,
+                                "diagnostic" => assert!(f.string()?.is_empty()),
+                                "suggestion" | "file" | "card" => assert!(!f.string()?.is_empty()),
+                                _ => panic!("unexpected card field {k}"),
                             }
-                            "status" => status = f.string()?,
-                            "diagnostic" => assert!(f.string()?.is_empty()),
-                            "suggestion" | "file" | "card" => assert!(!f.string()?.is_empty()),
-                            _ => panic!("unexpected card field {k}"),
-                        }
+                            Ok(())
+                        })?;
+                        assert_eq!(status, "supported");
                         Ok(())
                     })?;
-                    assert_eq!(status, "supported");
-                    Ok(())
-                })?;
+                }
+                _ => panic!("unexpected report field {key}"),
             }
-            _ => panic!("unexpected report field {key}"),
-        }
-        Ok(())
+            Ok(())
+        }),
+        _ => field.skip_value(64),
     })
     .unwrap();
+    assert_eq!(schema.as_deref(), Some("zams.result/2"));
     assert!(json.rest().is_empty() && saw_dialect && saw_ignores);
     for (line, statement) in src.lines().enumerate() {
         if !statement.starts_with('*') && statement != ".end" {
@@ -962,7 +974,7 @@ fn rejected_inputs_are_located_and_never_run() {
             .output()
             .unwrap();
         let json = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(out.status.code(), Some(1), "{src} {json}");
+        assert_eq!(out.status.code(), Some(3), "{src} {json}");
         assert!(
             json.contains(r#""silent_ignores":0"#)
                 && json.contains(reason)
@@ -1088,7 +1100,7 @@ D1 a 0 good
 D2 x 0 good
 .endif
 .end",
-        1,
+        3,
     );
     for line in [4, 5, 8, 9, 14] {
         assert!(
@@ -1112,7 +1124,7 @@ if (0) { bad2 (x 0) nonexistent }
 subckt unused (x)
   d (x 0) ghost
 ends unused",
-        1,
+        3,
     );
     for line in [4, 5, 6, 10, 12] {
         assert!(
@@ -1151,7 +1163,7 @@ C8 x 0 1p missingc2
 .model sheet r (rsh=10)
 .param cv=1p rv=1k
 .end",
-        1,
+        3,
     );
     for (line, name) in [
         (4, "nosuchr"),
@@ -1201,7 +1213,7 @@ fn compat_checks_output_operands_and_preserves_error_sites() {
         let report = compat_report(
             &path,
             &format!("* site\n.param esr=0\nV1 x 0 1\n{card}\n.tran 1u 2m\n.end"),
-            1,
+            3,
         );
         assert!(
             report.contains(&format!("sites.sp:4 unsupported {card}")),
@@ -1224,7 +1236,7 @@ V1 x 0 1
 .save v(p)
 .ends
 .end",
-        1,
+        3,
     );
     for line in [4, 5, 6, 7, 10] {
         assert!(
@@ -1243,7 +1255,7 @@ C1 x 0 1u Rser={esr}
 .ic v(absent)=1
 .meas tran m find v(missing) at=1u
 .end",
-        1,
+        3,
     );
     for line in 4..=7 {
         assert!(
@@ -1256,12 +1268,13 @@ C1 x 0 1u Rser={esr}
         "* output\n.save v(x)\n+ v(nonexist)",
     )
     .unwrap();
-    let report = compat_report(&path, "* include\nV1 x 0 1\n.include outputs.inc\n.end", 1);
+    let report = compat_report(&path, "* include\nV1 x 0 1\n.include outputs.inc\n.end", 3);
     assert!(report.contains("outputs.inc:2 unsupported"), "{report}");
     compat_report(
         &path,
         "* valid
 V1 x 0 1
+.tran 1u 2m
 .probe v(x) i(V1)
 .save v(x,0)
 .tran 1u 2m
@@ -1279,7 +1292,7 @@ V1 x 0 1
 fn ltspice_behavioral_differences_are_explicit_and_dialect_specific() {
     let dir = test_dir::create("compat-laws");
     let laws = "* sources\nV1 x 0 0.25\nB1 a 0 V=V(x)^2\nB2 b 0 V=1+IF(V(x),2,3)\nB3 c 0 V=if(V(x)>0.5,2,3)\n.end";
-    let report = compat_report(&dir.join("laws.net"), laws, 1);
+    let report = compat_report(&dir.join("laws.net"), laws, 3);
     assert!(
         report.contains(":3 unsupported")
             && report.contains("XOR")
@@ -1309,7 +1322,7 @@ R2 x 0 R=if(V(x)>0.5,1k,2k)
 .func pick(x) {if(double(x)>0.5,1,2)}
 .func nested(x) {if(x>0.5,if(x,1,2),3)}
 .end";
-    let report = compat_report(&dir.join("laws.net"), laws, 1);
+    let report = compat_report(&dir.join("laws.net"), laws, 3);
     for line in [3, 4, 7, 8, 9, 13] {
         assert!(
             report.contains(&format!("laws.net:{line} unsupported")),
@@ -1381,7 +1394,7 @@ fn check_ltspice_laws(cards: &[(&str, &str)], safe: &str) {
     let dir = test_dir::create("compat-expressions");
     let deck = |card: &str| format!("* expressions\nV1 a 0 0.25\n{card}\n.end");
     for &(card, reason) in cards {
-        let report = compat_report(&dir.join("laws.net"), &deck(card), 1);
+        let report = compat_report(&dir.join("laws.net"), &deck(card), 3);
         assert!(
             report.contains("laws.net:3 unsupported") && report.contains(reason),
             "{report}"
@@ -1405,7 +1418,7 @@ fn touchstone_passivity_allows_six_digit_rounding_only() {
     .unwrap();
     compat_report(&path, deck, 0);
     fs::write(&data, "# Hz S RI R 50\n1e6 0 0 1.001 0 1.001 0 0 0\n").unwrap();
-    let report = compat_report(&path, deck, 1);
+    let report = compat_report(&path, deck, 3);
     assert!(
         report.contains("NPORT_NON_PASSIVE") && report.contains("1.001"),
         "{report}"

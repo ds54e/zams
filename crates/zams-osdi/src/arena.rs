@@ -2273,6 +2273,25 @@ impl OsdiArena {
         v: &[f64],
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
+        self.read_opvars(v, names, true)
+    }
+
+    /// The inspector treats unavailable and non-finite scalar outputs alike.
+    /// Keep the strict DC table's existing error on a non-finite result.
+    pub fn info_opvars<const N: usize>(
+        &mut self,
+        v: &[f64],
+        names: [&str; N],
+    ) -> Result<[Option<f64>; N]> {
+        self.read_opvars(v, names, false)
+    }
+
+    fn read_opvars<const N: usize>(
+        &mut self,
+        v: &[f64],
+        names: [&str; N],
+        strict: bool,
+    ) -> Result<[Option<f64>; N]> {
         if self.bsim4_without_outputs() {
             return self.bsim4_opvars(v, names);
         }
@@ -2305,10 +2324,11 @@ impl OsdiArena {
                     .is_some_and(|p| p.flags & PARA_KIND_MASK == PARA_KIND_OPVAR)
                 {
                     let value = self.get_opvar(name)?;
-                    if !value.is_finite() {
+                    if value.is_finite() {
+                        *dst = Some(value);
+                    } else if strict {
                         return Err(invalid(format!("non-finite opvar {name}")));
                     }
-                    *dst = Some(value);
                 } else if let Some(i) = pins.iter().position(|&s| s == name) {
                     *dst = currents.map(|pins| pins[i]);
                 }
@@ -2775,7 +2795,10 @@ impl OsdiArena {
                 || (desc.name.eq_ignore_ascii_case("r3_cmc")
                     && desc.noise_sources[source].0 == "body 1/f noise")
             {
-                *p = p.abs();
+                // Keep the native sign bit on zero for bitwise noise replay.
+                if *p < 0. {
+                    *p = -*p;
+                }
             }
             if !p.is_finite() || *p < 0. {
                 return Err(invalid(format!(

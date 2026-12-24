@@ -15,7 +15,7 @@ fixtures = root / "tests/schema_v1"
 
 def report(command, deck, *flags):
     def run(fmt, threads):
-        result = subprocess.run([cli, command, "--netlist", deck, *flags, "--format", fmt,
+        result = subprocess.run([cli, *(("mismatch", command[:-5]) if command.endswith("match") else (command,)), "--netlist", deck, *flags, "--format", fmt,
                                  "--threads", str(threads)], capture_output=True)
         assert result.returncode == 0, (result.args, result.stderr)
         return result.stdout

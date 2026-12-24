@@ -26,14 +26,18 @@ mod four;
 mod front;
 mod help;
 mod limits;
+mod machine;
 mod measure;
 mod mtline;
 mod native;
+mod outcome;
+use outcome::Exit;
 #[cfg(test)]
 #[path = "../tests/support/parser_cases.rs"]
 mod parser_cases;
 mod pdk;
 mod periodic;
+mod personality;
 mod probe_core;
 mod pvt;
 mod rc;
@@ -85,6 +89,15 @@ fn run() -> Result<ExitCode> {
             _ => message.into(),
         }
     })?;
+    if personality::detected()
+        && !matches!(
+            args.first().map(String::as_str),
+            Some("pdk" | "__pdk-probe" | "__osdi-probe")
+        )
+    {
+        return personality::dispatch(&args);
+    }
+    machine::prepare(&mut args)?;
     if let [cmd, path, digest, options @ ..] = args.as_slice() {
         if cmd == "__osdi-probe" && (options.is_empty() || options == ["--text"]) {
             let result = front::ModelRouter::load_libraries_with_diagnostics(
@@ -122,7 +135,18 @@ fn run() -> Result<ExitCode> {
         return batch_plan::run(&args);
     }
     help::normalize(&mut args)?;
+    help::reject_retired(&args)?;
     if let [cmd, rest @ ..] = args.as_slice() {
+        if cmd == "study" {
+            if rest
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "sim" | "mc" | "pss"))
+            {
+                pvt::run(rest.to_vec())?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            return analysis::campaign::study::run(rest);
+        }
         if cmd == "compat" {
             return compat::run(rest);
         }
@@ -135,7 +159,15 @@ fn run() -> Result<ExitCode> {
             }
             if rest.first().is_some_and(|s| s.starts_with('-')) {
                 let flags = rest.iter().map(String::as_str).collect::<Vec<_>>();
-                return Ok(zams_cli::pdk_install::run_install(&flags));
+                let install =
+                    zams_cli::pdk_install::prepare_install(&flags).map_err(usage_error)?;
+                let path = install().map_err(outcome::input)?;
+                if outcome::json() {
+                    outcome::field("installed", quoted(&path.to_string_lossy()));
+                } else {
+                    writeln!(io::stdout(), "{}", path.display()).map_err(outcome::output)?;
+                }
+                return Ok(ExitCode::SUCCESS);
             }
         }
     }
@@ -150,33 +182,7 @@ fn run() -> Result<ExitCode> {
     if args.first().is_some_and(|s| s == "emir") {
         return emir::run(args.split_off(1));
     }
-    // Sweep writers reserve stdout before native callbacks are enabled.
-    // Keep an independent handle for refusal reports, without re-reading argv.
-    let json = args.windows(2).any(|p| p == ["--format", "json"]);
-    #[cfg(unix)]
-    let report = {
-        use std::os::fd::AsFd;
-        json.then(|| {
-            io::stdout()
-                .as_fd()
-                .try_clone_to_owned()
-                .map(std::fs::File::from)
-        })
-        .transpose()?
-    };
-    #[cfg(not(unix))]
-    let report = json.then(io::stdout);
-    if let Err(e) = dispatch(args) {
-        if let (Some(mut out), Some((stability, reason))) =
-            (report, orbit_diagnostic(&e.to_string()))
-        {
-            writeln!(
-                out,
-                r#"{{{JSON_V1_PREFIX}"columns":[],"rows":[],"stability":"{stability}","reason_code":"{reason}"}}"#
-            )?;
-        }
-        return Err(e);
-    }
+    dispatch(args)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -209,11 +215,16 @@ fn grouped(mut args: Vec<String>) -> Vec<String> {
         args[0] = mode.into();
         args.remove(i + 1);
     }
+    let index = if args[0] == "pss" && args.get(1).is_some_and(|s| s == "--poincare") {
+        2
+    } else {
+        1
+    };
     if let Some(flag) = args
-        .get(1)
+        .get(index)
         .and_then(|arg| DECK_GRAMMAR.positional(&args[0], arg))
     {
-        args.insert(1, flag.into());
+        args.insert(index, flag.into());
     }
     args
 }
@@ -273,10 +284,13 @@ fn dispatch(args: Vec<String>) -> Result<()> {
         Some("sim" | "tran") => sim::run(args.collect()),
         Some("wave") => wave::run(args.collect()),
         Some("zoom") => wave::zoom(args.collect()),
-        Some("pvt") => pvt::run(args.collect()),
         None => Err("missing subcommand (see --help)".into()),
         Some("--version" | "-V") => {
-            writeln!(io::stdout(), "zams {}", env!("CARGO_PKG_VERSION"))?;
+            writeln!(
+                io::stdout(),
+                "zams {}",
+                zams_cli::json_envelope::PACKAGE_VERSION
+            )?;
             Ok(())
         }
         Some("--help" | "-h") => {
@@ -291,7 +305,7 @@ fn dispatch(args: Vec<String>) -> Result<()> {
 // before any worker can load a native model.
 // OSDI display callbacks (and native stdio at process exit) then go to stderr.
 #[cfg(unix)]
-fn result_output() -> io::Result<std::fs::File> {
+fn reserve_stdout() -> io::Result<std::fs::File> {
     use std::io::Write as _;
     use std::os::fd::{AsFd, AsRawFd};
     unsafe extern "C" {
@@ -309,41 +323,30 @@ fn result_output() -> io::Result<std::fs::File> {
 }
 
 #[cfg(not(unix))]
-fn result_output() -> io::Result<io::Stdout> {
+fn reserve_stdout() -> io::Result<io::Stdout> {
     Ok(io::stdout())
 }
 
-#[derive(Debug)]
-struct UsageError(Box<dyn std::error::Error>);
-
-impl std::fmt::Display for UsageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+fn result_output() -> io::Result<Box<dyn io::Write>> {
+    if outcome::json() {
+        Ok(Box::new(outcome::stdout()))
+    } else {
+        Ok(Box::new(reserve_stdout()?))
     }
 }
-
-impl std::error::Error for UsageError {}
 
 fn usage_error(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
-    Box::new(UsageError(error))
-}
-
-// Input failures happen before a command can build its normal report.
-fn input_error<T>(
-    command: &'static str,
-    error: Box<dyn std::error::Error>,
-    json: bool,
-) -> Result<T> {
-    if json {
-        let mut report = result_envelope::Report::new(command);
-        report.diagnostics.push(error.to_string());
-        writeln!(io::stdout(), "{}", report.json())?;
+    if error.is::<outcome::CliError>() {
+        error
+    } else {
+        Exit::Usage.error(error)
     }
-    Err(usage_error(error))
 }
 
-// Sweep and MC workers cross a string error boundary. Preserve the solver's
-// diagnostic code there and keep the ordinary table envelope for JSON.
+fn input_error<T>(_: &'static str, error: Box<dyn std::error::Error>, _: bool) -> Result<T> {
+    Err(outcome::input(error))
+}
+
 fn orbit_diagnostic(message: &str) -> Option<(&'static str, &'static str)> {
     if message.contains("[hb_input reason=StabilityUndecidable]")
         || message.contains("UNDECIDABLE growth resolution budget exhausted")
@@ -366,28 +369,83 @@ fn orbit_diagnostic(message: &str) -> Option<(&'static str, &'static str)> {
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(code) => code,
-        Err(e) => {
-            if e.downcast_ref::<io::Error>()
-                .is_some_and(|err| err.kind() == io::ErrorKind::BrokenPipe)
+    let args: Vec<_> = env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let (json, sim_csv) = machine::presentation_mode(&args);
+    let (files, reports) = if personality::detected() {
+        (false, Vec::new())
+    } else {
+        machine::capture_files(&args)
+    };
+    let threads = args
+        .windows(2)
+        .find(|p| p[0] == "--threads")
+        .and_then(|p| p[1].parse().ok());
+    outcome::start(json || files, threads);
+    outcome::report().sim_csv = sim_csv;
+    outcome::report().json_files = reports;
+    let mut writer = if outcome::json() && !sim_csv {
+        match reserve_stdout() {
+            Ok(w) => Some(w),
+            Err(_) => return ExitCode::from(6),
+        }
+    } else {
+        None
+    };
+    let command = if batch_plan::handles(&args) {
+        "batch"
+    } else {
+        args.iter()
+            .find(|a| *a != "--json")
+            .map_or("zams", String::as_str)
+    };
+    match std::panic::catch_unwind(run) {
+        Ok(Ok(code)) => {
+            let mut r = outcome::report();
+            if code != ExitCode::SUCCESS {
+                let exit = (1..=6).find(|&n| ExitCode::from(n) == code).map(i32::from);
+                r.exit = r.exit.merge(Exit::from_code(exit));
+            }
+        }
+        Ok(Err(e)) => {
+            let exit = outcome::classify(e.as_ref());
+            if !e
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
             {
-                return ExitCode::FAILURE;
+                let _ = writeln!(io::stderr(), "zams: {e}");
             }
-            // stderr may share the same closed pipe as stdout.
-            let _ = writeln!(io::stderr(), "zams: {e}");
-            if let Some((stability, _)) = orbit_diagnostic(&e.to_string()) {
-                return if stability == "UNSTABLE" {
-                    ExitCode::from(4)
-                } else {
-                    ExitCode::from(5)
-                };
-            }
-            if e.is::<UsageError>() {
-                ExitCode::from(2)
+            let mut report = outcome::report();
+            if let Some((stability, reason)) = orbit_diagnostic(&e.to_string()) {
+                if report.body.is_empty() && matches!(command, "hb" | "pss") {
+                    report
+                        .body
+                        .extend_from_slice(br#"{"runs":[{"columns":[],"rows":[]}]}"#);
+                }
+                report.fields.insert("stability".into(), quoted(stability));
+                report.fields.insert("reason_code".into(), quoted(reason));
+                report.exit = report.exit.merge(exit);
+                report.diagnostic(reason, "error", &e.to_string());
             } else {
-                ExitCode::FAILURE
+                report.record(exit, &e.to_string());
+            }
+        }
+        Err(_) => {
+            outcome::report().internal_failure();
+        }
+    }
+    if outcome::json() {
+        let doc = machine::finish(command);
+        if let Some(out) = writer.as_mut().filter(|_| json) {
+            if let Err(e) = writeln!(out, "{doc}").and_then(|_| out.flush()) {
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    let _ = writeln!(io::stderr(), "zams: {e}");
+                }
+                return ExitCode::from(6);
             }
         }
     }
+    ExitCode::from(outcome::report().exit as u8)
 }

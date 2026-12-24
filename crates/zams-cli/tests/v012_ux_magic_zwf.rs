@@ -43,7 +43,7 @@ fn native_wave_and_checkpoint_require_the_zams_headers() {
     let path = dir.join("rail.zwf");
     let mut wave = fs::read(&path).unwrap();
     assert_eq!(&wave[..8], b"ZAMSWF2\0");
-    let slice = ["wave", "slice", "rail.zwf", "--probe", "v(x)"];
+    let slice = ["wave", "query", "rail.zwf", "--probe", "v(x)"];
     let trace = run(&slice);
     assert!(
         trace.status.success() && !trace.stdout.is_empty(),

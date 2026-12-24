@@ -15,14 +15,14 @@ cli, bundle = (Path(arg).resolve() for arg in sys.argv[1:])
 example = Path(__file__).resolve().parents[2] / "examples/hbmatch.scs"
 
 
-def both(deck, *args, command="hbmatch", error=None):
+def both(deck, *args, command="hbmatch", error=None, code=0):
     def run(n):
-        p = subprocess.run([cli, command, "--netlist", deck, "--threads", str(n), *args],
+        p = subprocess.run([cli, *(("mismatch", command[:-5]) if command.endswith("match") else (command,)), "--netlist", deck, "--threads", str(n), *args],
                            capture_output=True)
         if error:
             assert p.returncode and not p.stdout and error in p.stderr.decode(), p
         else:
-            assert p.returncode == 0, p.stderr.decode()
+            assert p.returncode == code, p.stderr.decode()
         return p.stdout
     one = run(1)
     assert one == run(20), (command, args)
@@ -95,7 +95,7 @@ V2 b 0 SIN({2+z} {1+z} 1k)
     deck.write_text(body.replace("+z", ""))
     unused, = rows(deck, *args)
     assert unused["nominal_imag"] == -.5 and unused["sigma_db"] == unused["rms"] == 0
-    trials = rows(deck, *args, "--analysis", "hb", "--runs", "3", "--harmonic", "1,2", command="mc")
+    trials = rows(deck, *args, "--analysis", "hb", "--runs", "3", "--harmonic", "1,2", command="mc", code=5)
     assert all(t["status"] == "unresolved" and t["h1_imag"] == -.5 and t["h2_hd_dbc"] is None
                for t in trials)
 

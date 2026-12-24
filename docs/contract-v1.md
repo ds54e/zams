@@ -1,19 +1,7 @@
-# Zams v1.0 compatibility contract
+# Current CLI and JSON reference
 
-Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
-
-This document defines the public interfaces for the 1.x line. Use
-`zams --version` to identify a build. Select a decoder by the command and
-the format version in its output. The package version, JSON schema, waveform
-format, runner protocol and model ABI evolve independently.
-
-Before 1.0, public interfaces may change between releases. Pin the Zams version for reproducible integrations.
-
-Within 1.x, existing documented invocations retain their meaning. New commands
-and options can be added. Incompatible changes to field types, units, ordering
-of table columns, or wire layouts require a new format version. Human summaries,
-help wording, diagnostic prose, timings, private `__` commands, solver caches
-and checkpoint internals are outside this contract.
+Pin the package version for automation. The result schema, input formats,
+waveforms, runner protocol and model ABI have separate version identifiers.
 
 ## CLI commands
 
@@ -38,15 +26,15 @@ to a file. Keep stderr separate for diagnostics.
 | `-b` / `--batch` | Batch RAW output defaults to the deck stem plus `.raw`. An explicit `-r` overrides deck writes. |
 | `sim`, `op`, `dc`, `ac` | Run a transient, operating point, DC sweep or frequency sweep. Use `sim --soa`, `dc --tf`, `dc --gm-id`, `ac --xf` or `ac --pz` for the corresponding specialized analysis. |
 | `noise`, `stb`, `sens`, `sp` | Compute noise spectra, stability margins, sensitivities or S-parameters. |
-| `rf`, `hb`, `pss`, `pac`, `pnoise` | Run RF characterization, harmonic balance or periodic steady-state, AC and noise analyses. |
+| `rf`, `hb`, `pss`, `pss --pac`, `pss --pnoise` | Run RF characterization, harmonic balance or periodic steady-state, AC and noise analyses. |
 | `cosim` | Couple a deck to a digital design. Supply the connection map with `--connect`. See `zams cosim --help map`. |
 | `mc`, `mismatch dc\|ac\|tran\|stb\|hb` | Run seeded Monte Carlo trials or estimate mismatch. A yield gate takes `--spec` and `--min-yield PERCENT` in the range 0–100. |
-| `pvt [sim]`, `pvt pss`, `pvt mc` | Run ordered corners, oscillator tuning or a persistent campaign. Use `--campaign DIR` and add `--resume` to reuse verified trials. |
+| `study sim`, `study pss`, `study mc` | Run ordered corners, oscillator tuning or a persistent campaign. Use `--campaign DIR` and add `--resume` to reuse verified trials. |
 | `check` | Compare golden data, measurements or determinism with `check --manifest FILE` or `check --netlist FILE`. |
 | `compat DECK [--json]` | Detect SPICE, Spectre, HSPICE or LTspice syntax and check sweep points without solving. Use trusted decks because validation can load native model libraries. |
 | `why DECK` | Inspect conflicting drivers and singularities. Add `--live` to run the selected solves and `--live --json` for ranked diagnostics. |
 | `wave summary FILE.zwf [--json]` | Summarize one run as JSON. Use `--signals`, `--max-signals`, `--run`, `--from` and `--to` to select signals and samples. Add `--json` for JSON errors. |
-| `wave` | Other operations include `slice`, `query`, `zoom`, `diff`, `find`, `eye`, `meas`, `four`, `fft`, `soa` and `export`. Export supports CSV, RAW, VCD and FST. VCD export requires `--events`. |
+| `wave` | Other operations include `query`, `zoom`, `diff`, `find`, `eye`, `meas`, `four`, `fft`, `soa` and `export`. Export supports CSV, RAW, VCD and FST. VCD export requires `--events`. |
 | `pdk` | Use `install`, `rollback`, `doctor` and `inspect` for model management, or `compile`, `check-bin` and `rc` for compilation, bin checks and parasitics. |
 
 Standalone `op`, `dc`, `sim`, `ac`, `noise`, `stb`, `sp`, `hb` and non-cosim
@@ -55,95 +43,72 @@ binary. Add `--raw-ascii` for a text Values section.
 
 ## Exit codes
 
-Read the process status even when a report was written. Interpret the code in
-the context of the invocation.
+| Code | Status | Meaning |
+| --- | --- | --- |
+| 0 | COMPLETED or PASS | Completed without binding checks or all binding checks passed |
+| 1 | FAIL | A declared limit failed, including negative timing slack or OPTIMISTIC |
+| 2 | ERROR | Usage or command configuration error |
+| 3 | ERROR | Invalid or missing input, including an unsupported contract |
+| 4 | ERROR | Solve or execution failure, including a proven unstable driven HB orbit |
+| 5 | INCONCLUSIVE | Unresolved measurement, untriggered check, UNKNOWN stability, OUT_OF_TABLE, UNEXERCISED or PARTIAL |
+| 6 | ERROR | Could not write or publish output |
 
-| Code | Deck or batch invocation | Other commands |
-| ---: | --- | --- |
-| 0 | All runs finished without reported errors | Success, including help, version and a completed smoke check |
-| 1 | Results published with diagnostics, for example an unresolved measurement | General failure, unknown command, failed assertion, missed MC yield target or failed bundle verification by doctor |
-| 2 | Invalid deck invocation or missing operand | Invalid check configuration, invalid MC yield gate, archive install error or invalid PVT output paths |
-| 3 | Input, deck loading, override or planning error | No general meaning assigned |
-| 4 | Execution or solve failure | No general meaning assigned |
-| 5 | Output publication failure | `check` was inconclusive because required evidence was unavailable |
-
-For `check`, any `FAIL` takes precedence over `INCONCLUSIVE`. A case run without
-a qualification assertion can be `COMPLETED`. If every case is `COMPLETED`,
-`check` reports `passed: false` and exits with code 0. Require `PASS` when
-evidence of qualification is needed. Ordinary subcommand argument errors can
-return 1. Do not treat every nonzero code as a solver error.
+The first error outranks all verdicts. A failure outranks an inconclusive
+result. Informational metrics and report-only checks do not change the exit.
+Inspect the individual checks even after a failure.
 
 ## Versioned JSON schemas
 
-JSON is UTF-8. Match keys by name and preserve array order. A missing optional
-field, a JSON `null` and numeric zero are distinct. Reject unsupported schema
-versions before interpreting data. For extensible reports, tolerate extra
-fields. For tables, check column names, units and row width against the
-requested analysis. The [schema v1 corpus](../crates/zams-cli/tests/schema_v1/README.md)
-contains per-analysis fixtures.
+Pass `--json` to any command for one UTF-8 `zams.result/2` document on
+stdout, including on errors. Keep stderr separate. A closed output pipe
+returns 6 and cannot receive the document.
 
-The shared JSON writer uses `schema_version: "zams.envelope/1"` and a separate
-command `schema` ID. It records `zams_version`, `status` (`PASS`, `FAIL`, `UNKNOWN`,
-`INCONCLUSIVE` or `ERROR`), SI `units`, `provenance` (command, input name and
-SHA-256 when available, threads and deterministic mode) and a `payload` object.
-The existing commands below retain their flat layouts and status vocabularies.
+| Field | How to read it |
+| --- | --- |
+| `schema`, `command`, `status`, `exit_code` | Check the schema and compare the integer code with the process exit. |
+| `provenance` | Package version and solver worker count. MC uses one solver worker per independent trial. Exclude provenance when comparing thread counts. |
+| `summary` | Command-specific counts, observations and details, such as `cases` for check. |
+| `runs` | Analysis, zero-based index, coordinates, metrics and optional table. |
+| `checks` | Individual verdicts with a binding flag. An unavailable value or margin is null. |
+| `diagnostics` | Code, severity, file, line, object, time in seconds (`t_s`), message and hint. Unknown details are null. |
+| `artifacts` | Path, format, bytes, SHA-256 and completeness of published files. A report excludes its own digest. |
 
 ### Deck and demo results
 
-`zams DECK --json`, `-o report.json` and `zams demo --json` use
-`"schema":"zams.result/1"`. The following example illustrates a successful
-operating point.
-
-```json
-{
-  "schema": "zams.result/1",
-  "zams_version": "1.0.0",
-  "command": "batch",
-  "inputs": ["divider.sp"],
-  "effective": {"batch": false},
-  "runs": [{"analysis": "op", "points": 1, "measurements": {}, "coordinates": {}}],
-  "diagnostics": []
-}
+```sh
+zams demo --json
+zams circuit.sp --json -o all.csv -o all.json
 ```
 
-`command` is `batch` for a deck, including a bare deck, or `demo` for the
-built-in example. `effective.batch` records batch mode. Each run has an
-analysis name, point count, measurement map and sweep coordinates. An optional
-`results` map holds named scalars. Unresolved measurements are null. On deck
-errors, `--json` can still return this envelope with diagnostic strings and
-an empty or partial `runs` array.
+Read `runs[i].table.columns` as ordered name and unit pairs. The unit
+`degC` denotes Celsius, `1` denotes dimensionless and null means unknown.
+Keep null measurements distinct from zero. Stdout shows up to 20 runs and 20 rows per table, with failed points first when truncated. Read `total_rows` and
+`truncated` at the document and table levels before using a preview. Checks cover every point.
 
 ### Command reports
 
-See the [CLI JSON contracts](schemas.md) for field definitions, selection
-rules and failure responses for compatibility checks, summaries and live solves.
+A violated `.assert` fails its Monte Carlo trial. The trial stays in the
+yield denominator, including on campaign resume. Both `study run` and
+`study report` count assertion violations against joint yield. A `study mc`
+point with specified limits and zero joint yield fails the campaign.
+Any solver failure in `study mc` gives exit 4, even if other trials pass.
+An unresolved measurement gives exit 5 unless a higher-priority verdict applies.
 
-| Producer | Version and content |
-| --- | --- |
-| Analysis `--format json`, `cosim --sweep --format json`, `wave query --format json` | `schema_version: 1` with ordered `columns` and `rows`. Each row is an array in column order. Missing numeric cells use null and appear blank in CSV. |
-| `sim --json-out -` | `schema_version: 1` with a transient summary including `tstop`, `t_last` and analysis statistics, or a `runs` array for steps. With `--json-out FILE`, stdout retains the waveform. PVT groups runs by named `corners`. |
-| `sim --soa` | One monitor object with `schema_version: 1` or an ordered array of such objects. |
-| `check --json` | `schema_version: 1`, boolean `passed`, counts `total`, `failed`, `completed` and ordered `cases`. Each case carries `name`, `status`, `max_abs_error`, `determinism_0_ulp`, `csv_sha256` and `wall_s`. FAIL and INCONCLUSIVE cases include `diagnostics`. Unavailable evidence can be null. An unreadable manifest returns `zams.result/1` and exits 2. |
-| `compat DECK --json` | `schema_version: 1` with dialect and per-card diagnostics. A `supported` report exits 0 and an `unsupported` report exits 1. An unreadable root deck returns `zams.result/1` and exits 2. |
-| `wave summary FILE.zwf --json` | `schema: zams.wave_summary/1` and `schema_version: 1` with `status: PASS`, axis bounds, point count and signal statistics on success or `status: ERROR` and `error` on failure (exit 1). |
-| `why DECK --live --json` | `schema: zams.why/1` and `schema_version: 1` with `status` and ranked `causes`. Only `pass` exits 0. Both `fail` and `refusal` exit 1. |
-| `pdk doctor --format json` | `schema: zams.pdk_doctor/1` and `schema_version: 1`. Read `ok`, `status` (`pass` or `fail`), `tools` and `pdks`. A full inventory includes `models`, `osdi_dir` and `cache_dir`. Failures include `error` and `hint`. Early failures can omit the inventory. Legacy discovery can return exit 0 with `ok: false`. |
-| `pvt mc --campaign DIR` | `report.json` has `schema: zams.campaign/1` and `schema_version: 1`, with `analysis`, `seed`, `variation`, `runs`, `specs`, ordered `points`, `overall` and `worst_point`. |
+For `op`, `dc`, `sim` and `wave query`, `--format json` and `--json-out FILE|-` also select this schema. A named JSON file contains the full result, including errors.
 
-Campaign points identify the zero-based index, corner, temperature and
-overrides. Points and totals report trials, solver failures, passes, joint
-yield as a fraction, per-spec counts and yields, and metrics with count, mean,
-population sigma, min, max and p05/p50/p95. Undefined statistics are null.
-The first point with the lowest joint yield is the worst point. The campaign
-manifest and trial ledger are resume state. Use the report for interchange.
+Use distinct paths when repeating `-o` or `--out`. Deck output formats
+include RAW, CSV, ZWF, FST, VCD and JSON. Plain CSV stdout and file tables
+retain all rows. Completed plots and committed samples from an interrupted
+run can have `complete: false`. See [co-simulation checks](cosim-checks.md)
+and [command-specific fields](schemas.md).
 
 ### Input documents
 
 * A `check` manifest uses `schema_version: 2` for extended comparison and
   measurement rules. Each ordered case needs a unique `name` and a `netlist`.
   Resolve paths relative to the manifest. `check` rejects `schema_version: 1`
-  manifests with exit code 2 and the message `migrate to schema_version 2`.
-  The output report stays at v1.
+  manifests with exit code 3 and the message `migrate to schema_version 2`.
+  The output report uses `zams.result/2`.
 * A cosim connection map can use v1 for explicit ports or v2 for features such
   as `auto_connect` and domains. Its version is independent of the runner.
 * An archive's root `manifest.json` has `schema: zams.osdi-bundle/1`, a
@@ -331,24 +296,3 @@ archive, supply its trusted digest to `zams pdk install --from-archive FILE
 Run `zams pdk doctor --format json` after installing. Use `zams pdk rollback`
 to switch back to a previous installation. Digital tools, model cards and
 native engines have their own availability requirements.
-
-## Migration from v0.15.x
-
-1. Record `zams --version` and run `zams demo --json`. Keep existing
-   positional or `--netlist` scripts. For grouped spellings, `tran` maps to
-   `sim`, `tf` to `dc --tf`, `pz` to `ac --pz`, `dcmatch` to `mismatch dc`
-   and `rc` to `pdk rc`. The original spellings remain accepted.
-2. Keep table readers on `--format json` and transient summary readers on
-   `--json-out`. When switching to bare decks use `--json` and iterate
-   `runs`. Allow the additional named schema on doctor and campaign reports.
-   Distinguish missing evidence from failed comparisons in CI.
-3. Recheck nested includes, library sections and PWL data using paths
-   relative to the containing file. Quote paths containing spaces. Keep old
-   XWF2 files and read their footer markers before assuming checksum coverage.
-4. Verify the host target and reinstall matching engines when moving
-   platforms. Qualify 0.5 extensions per analysis. For external runners,
-   start with `auto`, verify the typed exchange and pin `v2` when required.
-5. Keep baseline results and compare a representative deck with
-   `zams check --manifest checks.json --json`. Start a new campaign directory
-   if the binary or inputs changed. Resume checks fingerprints and replays
-   a stored chunk per point.

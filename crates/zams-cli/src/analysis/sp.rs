@@ -257,18 +257,20 @@ fn scattering(deck: &LoadedDeck, grid: &[f64], workers: usize) -> Result<Vec<Por
         })
         .collect();
     for (j, (name, _, _, root)) in ports.iter().enumerate() {
-        let column = c.map_ac_frequencies(grid, Some(name), workers, &Backend::Auto, |point| {
-            ports
-                .iter()
-                .enumerate()
-                .map(|(i, &(_, p, n, out_root))| {
-                    let v = crate::probe_core::ac_difference(&point, (p, n))
-                        * root.recip()
-                        * out_root.recip();
-                    v - (Z::new(f64::from(i == j), 0.) - v)
-                })
-                .collect::<Vec<_>>()
-        })?;
+        let column = c
+            .map_ac_frequencies(grid, Some(name), workers, &Backend::Auto, |point| {
+                ports
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(_, p, n, out_root))| {
+                        let v = crate::probe_core::ac_difference(&point, (p, n))
+                            * root.recip()
+                            * out_root.recip();
+                        v - (Z::new(f64::from(i == j), 0.) - v)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .map_err(crate::outcome::execution)?;
         for (point, column) in points.iter_mut().zip(column) {
             for (row, s) in point.s.iter_mut().zip(column) {
                 if !s.is_finite() {
@@ -335,7 +337,8 @@ pub(super) fn run(
     let (points, margins): (Vec<_>, Vec<_>) = if n == 2 {
         let c = circuit(deck)?;
         deck.resistances(&c)?.check_implicit_dc(&c)?;
-        c.two_port_sweep(&grid, workers, report_noise, &Backend::Auto)?
+        c.two_port_sweep(&grid, workers, report_noise, &Backend::Auto)
+            .map_err(crate::outcome::execution)?
             .into_iter()
             .unzip()
     } else {
@@ -433,7 +436,7 @@ pub(super) fn run(
             .collect();
         let rows: Vec<_> = samples.iter().map(Vec::as_slice).collect();
         let plot = raw::sp_plot("Zams S parameters", file.encoding, n, &rows);
-        raw::write_raw_plots_atomic(file.path, &[plot])?;
+        raw::write_raw_plots_atomic(file.path, &[plot]).map_err(crate::outcome::output)?;
     }
     Ok(())
 }

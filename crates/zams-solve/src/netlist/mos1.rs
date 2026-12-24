@@ -65,6 +65,7 @@ impl ModelCard {
                 }
                 "lambda" => m.lambda = v,
                 "cox" => m.cox = v,
+                "xqc" => m.xqc = v,
                 "cgso" => m.cgso = v,
                 "cgdo" => m.cgdo = v,
                 "cgbo" => m.cgbo = v,
@@ -200,7 +201,7 @@ impl ModelCard {
         }
         let mut gate = None;
         let mut series_count = 0;
-        let mut junctions = 0;
+        let mut junctions = [0; 2];
         if spice {
             for (i, key, squares) in [(0, "rd", "nrd"), (2, "rs", "nrs")] {
                 let count = params.get(squares).copied().unwrap_or(1.);
@@ -248,7 +249,7 @@ impl ModelCard {
                     } else {
                         [pin, b]
                     };
-                    junctions += 1;
+                    junctions[usize::from(perimeter == "ps")] += 1;
                     builder.register_diode_charge(crate::device::DiodeCharge::mos_junction(
                         nodes,
                         copies,

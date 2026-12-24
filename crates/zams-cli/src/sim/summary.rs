@@ -48,7 +48,13 @@ pub(crate) fn read<'a>(
         _ => j.skip_value(64),
     };
     json.object(|key, j| {
-        if key == "runs" {
+        if key == "schema" {
+            if j.string()? != "zams.result/2" {
+                return Err("unexpected sim schema version".into());
+            }
+            versioned = true;
+            Ok(())
+        } else if key == "runs" {
             let start = j.rest();
             // The wrapper owns the version. Check any explicit run tag too.
             summary.points = j.array(|j| j.object(&mut field))?.len();

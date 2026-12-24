@@ -6,7 +6,7 @@ if [[ -n ${CARGO_TARGET_DIR:-} && $CARGO_TARGET_DIR != /* ]]; then
   export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"
 fi
 
-version=0.21.0
+version=0.22.0
 
 # The public export checks the same pinned version without a live bundle.
 release_target() {

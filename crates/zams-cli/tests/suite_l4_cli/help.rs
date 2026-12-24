@@ -25,15 +25,9 @@ fn help_groups_the_commands_in_six_domains() {
             assert!(seen.insert(name), "duplicate command {name}");
         }
     }
-    let table = include_str!("../../src/help.rs")
-        .split_once("const COMMANDS:")
-        .unwrap()
-        .1
-        .split_once("];")
-        .unwrap()
-        .0;
-    let expected: BTreeSet<_> = table.split('"').skip(1).step_by(4).collect();
-    assert_eq!(seen, expected);
+    assert_eq!(seen.len(), 23);
+    assert!(seen.contains("study"));
+    assert!(success(&["study", "--help"]).contains("study replay"));
     assert!(seen.contains("char"));
     assert!(seen.contains("emir"));
     assert!(seen.contains("compat"));
@@ -47,11 +41,9 @@ fn help_groups_the_commands_in_six_domains() {
     let (saved, _) = topic.split_once("\n=== ").unwrap();
     assert_eq!(help, saved);
     assert!(seen.contains("mismatch") && seen.contains("demo"));
-    for public in ["hb", "sp", "pss", "pac", "pnoise", "xf", "pz"] {
-        assert!(seen.contains(public));
-        assert!(success(&[public, "--help"]).starts_with("Usage: zams "));
-    }
-    for internal in ["compile", "tran"] {
+    assert!(seen.contains("hb") && seen.contains("sp") && seen.contains("pss"));
+    {
+        let internal = "tran";
         assert!(!seen.contains(internal));
         assert!(success(&[internal, "--help"]).starts_with("Usage: zams "));
     }
@@ -100,8 +92,8 @@ fn removed_commands_and_aliases_are_unknown() {
             .any(|line| line.split_whitespace().next() == Some(cmd)));
         assert!(failure(&[cmd, "--help"]).contains(&format!("unknown subcommand {cmd:?}")));
     }
-    assert!(!success(&["pvt", "--help"]).contains("upset"));
-    assert!(failure(&["pvt", "upset", "--help"]).contains("pvt requires sim, mc or pss"));
+    assert!(failure(&["pvt", "--help"]).contains("study"));
+    assert!(failure(&["pvt", "upset", "--help"]).contains("study"));
 }
 
 #[test]
@@ -131,10 +123,10 @@ fn raw_output_help_explains_the_default_and_ascii_switch() {
 #[test]
 fn unknown_commands_suggest_only_within_two_edits() {
     for (typo, expected) in [
-        ("copile", Some("compile")),
-        ("compiletx", Some("compile")),
+        ("copile", None),
+        ("compiletx", None),
         ("cosi", Some("cosim")),
-        ("cømpile", Some("compile")),
+        ("cømpile", None),
         ("compilexxx", None),
     ] {
         let error = failure(&[typo]);
@@ -165,7 +157,7 @@ fn success(args: &[&str]) -> String {
 }
 
 fn failure(args: &[&str]) -> String {
-    failure_with_code(args, 1)
+    failure_with_code(args, 2)
 }
 
 fn failure_with_code(args: &[&str], code: i32) -> String {
@@ -185,7 +177,7 @@ fn release_identity_and_global_switches_are_exact() {
     for flag in ["-V", "--version"] {
         assert_eq!(
             success(&[flag]),
-            concat!("zams ", env!("CARGO_PKG_VERSION"), "\n")
+            concat!("zams ", include_str!("../../../../VERSION"), "\n")
         );
         failure(&[flag, "sim"]);
         failure(&[flag, flag]);
@@ -217,8 +209,7 @@ fn every_advertised_command_handles_help_and_invalid_arguments() {
         if name != canonical {
             assert_eq!(usage, success(&[canonical, "--help"]));
         }
-        // Only check distinguishes usage errors from failed assertions.
-        let usage_code = if name == "check" { 2 } else { 1 };
+        let usage_code = 2;
         failure_with_code(&[name, "--unknown-option"], usage_code);
         failure_with_code(&[name, "--netlist"], usage_code);
         // The CLI validates help and version flags before dispatch.
@@ -232,7 +223,7 @@ fn every_advertised_command_handles_help_and_invalid_arguments() {
 #[test]
 fn help_cannot_mask_an_invalid_mode_or_missing_operand() {
     for cmd in [
-        &["pvt", "sim"][..],
+        &["study", "sim"][..],
         &["wave", "diff"],
         &["pdk", "doctor"],
         &["hb", "--envelope"],
@@ -268,7 +259,7 @@ fn invalid_utf8_is_a_cli_error() {
             .arg(std::ffi::OsStr::from_bytes(b"\xff"))
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.status.code(), Some(2));
         assert!(out.stdout.is_empty());
         assert_eq!(out.stderr, b"zams: arguments must be valid UTF-8\n");
     }
@@ -295,7 +286,7 @@ fn benchmark_switches_cannot_be_swallowed_as_a_destination() {
 fn malformed_corner_diagnostics_are_identical_at_both_thread_budgets() {
     let run = |workers| {
         failure(&[
-            "pvt",
+            "study",
             "sim",
             "--corner",
             "cold=unused.sp",

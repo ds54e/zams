@@ -285,6 +285,7 @@ impl Recordings {
         }
         let create = |format: Format, name: &str| {
             Output::new(format, name, flags.contains_key("--no-clobber"))
+                .map_err(crate::outcome::output)
         };
         let optional = |format: Format| {
             flags
@@ -353,7 +354,7 @@ impl Recordings {
         let writer = |output: &Output| File::create(output.file()).map(BufWriter::new);
         let mut vcd = self.vcd.as_ref().map(writer).transpose()?;
         let fst = self.fst.as_ref().map(writer).transpose()?;
-        let mut recording = xwf2::Reader::open(File::open(self.wave())?)?;
+        let mut recording = xwf2::Reader::open(File::open(&self.wave.path)?)?;
         let cols: Vec<_> = (0..recording.labels().len()).collect();
         vcd::export(
             vcd::Outputs {
@@ -362,21 +363,30 @@ impl Recordings {
             },
             &mut recording,
             &cols,
-            &self.events(),
+            &self.events.path,
             self.min_pulse.as_deref(),
             (None, None),
         )
     }
 
     pub(super) fn publish(self) -> Result<()> {
-        // All writers and conversion readers must be closed before rename on Windows.
-        self.stage_traces()?;
+        self.publish_prefix(true)
+    }
+    pub(super) fn publish_prefix(self, complete: bool) -> Result<()> {
+        self.publish_files(complete).map_err(crate::outcome::output)
+    }
+    fn publish_files(self, complete: bool) -> Result<()> {
         for file in self.outputs() {
             file.recheck()?;
         }
         self.wave.publish()?;
-        for file in self.outputs().skip(1) {
+        crate::outcome::artifact(&self.wave.path, &self.wave.path, complete)?;
+        self.events.publish_after_wave(&self.wave.path)?;
+        crate::outcome::artifact(&self.events.path, &self.events.path, complete)?;
+        self.stage_traces()?;
+        for file in self.outputs().skip(2) {
             file.publish_after_wave(&self.wave.path)?;
+            crate::outcome::artifact(&file.path, &file.path, complete)?;
         }
         Ok(())
     }

@@ -29,19 +29,18 @@ const COMMANDS: &[(&str, &str)] = &[
         "Check PDN wire currents, voltage drops and self-heating",
     ),
     ("rf", "Analyze compression, intercepts and load pull"),
-    ("hb", "Solve driven or autonomous harmonic balance"),
+    (
+        "pss",
+        "Solve periodic steady state or select --pac or --pnoise",
+    ),
+    ("hb", "Solve harmonic balance and sideband analyses"),
     ("sp", "Compute scattering parameters"),
-    ("pss", "Find a periodic steady state"),
-    ("pac", "Compute periodic small-signal conversion"),
-    ("pnoise", "Compute periodic noise spectra"),
-    ("xf", "Compute small-signal transfer functions"),
-    ("pz", "Find poles and zeros"),
     ("cosim", "Run analog and digital simulation together"),
     ("mc", "Run seeded Monte Carlo trials"),
     ("mismatch", "Estimate mismatch for dc, ac, tran, stb or hb"),
     (
-        "pvt",
-        "Run simulations across process, voltage and temperature corners",
+        "study",
+        "Run corners, Monte Carlo campaigns or multi-test studies",
     ),
     ("check", "Check golden waveforms and determinism"),
     ("compat", "Check SPICE and Spectre dialect compatibility"),
@@ -51,7 +50,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "wave",
-        "Run wave summary, query, diff, export, four, fft or zoom on .zwf files",
+        "Run wave summary, query, diff, import, export, four, fft or zoom on .zwf files",
     ),
     (
         "pdk",
@@ -59,32 +58,53 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
-const INTERNAL: &[&str] = &[
-    "tran",
-    "gm-id",
-    "tf",
-    "soa",
-    "acmatch",
-    "tranmatch",
-    "stbmatch",
-    "hbmatch",
-    "dcmatch",
-    "compile",
-    "check-bin",
-    "rc",
-    "zoom",
-    "four",
-    "fft",
+pub const RETIRED: &[(&str, &str)] = &[
+    ("pvt", "study"),
+    ("gm-id", "dc --gm-id"),
+    ("tf", "dc --tf"),
+    ("xf", "ac --xf"),
+    ("pz", "ac --pz"),
+    ("soa", "sim --soa"),
+    ("pac", "pss --pac"),
+    ("pnoise", "pss --pnoise"),
+    ("acmatch", "mismatch ac"),
+    ("tranmatch", "mismatch tran"),
+    ("stbmatch", "mismatch stb"),
+    ("hbmatch", "mismatch hb"),
+    ("dcmatch", "mismatch dc"),
+    ("compile", "pdk compile"),
+    ("check-bin", "pdk check-bin"),
+    ("rc", "pdk rc"),
+    ("zoom", "wave zoom"),
+    ("four", "wave four"),
+    ("fft", "wave fft"),
+    ("wave slice", "wave query"),
 ];
+
+pub fn reject_retired(args: &[String]) -> crate::Result<()> {
+    let Some(command) = args.first() else {
+        return Ok(());
+    };
+    let name = if command == "wave" && args.get(1).is_some_and(|s| s == "slice") {
+        "wave slice"
+    } else {
+        command
+    };
+    if let Some((_, replacement)) = RETIRED.iter().find(|(old, _)| *old == name) {
+        return Err(format!("retired command {name:?}. Use zams {replacement} instead.").into());
+    }
+    Ok(())
+}
 
 pub fn usage() -> String {
     let mut text = String::from(
         "Usage: zams COMMAND [OPTIONS]
-Usage: zams <deck.sp> [--json] [-o FILE]
+Usage: zams <deck.sp> [--json] [-o FILE] [--threads N] (1..20, default 1)
 Usage: zams -b [-r FILE.raw] <deck.sp>
 Zams circuit and mixed-signal simulator
 Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle energy.
   --accuracy fast  Loose SPICE-class charge floor (chgtol=1e-14, trtol=7 on cx/ax, not for timing signoff)
+  --json         Emit one zams.result/2 document, including on errors
   -h, --help     Show help
   -V, --version  Print the Zams version
 ",
@@ -105,7 +125,7 @@ Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle 
         writeln!(text, "  {name:<10} {description}").unwrap();
     }
     text.push_str("\nRun zams COMMAND --help for arguments.\n\
-        Decks print summaries and measurements. Use -o/--out for raw, fst, zwf, vcd, csv or json.\n\
+        Decks print summaries and measurements. Repeat -o/--out for raw, fst, zwf, vcd, csv, npy or json.\n\
         With -b/--batch, -r overrides deck writes. The default is <deck-stem>.raw.\n\
         Use --raw-out FILE.raw with op, dc, sim, ac, noise, stb, sp, hb or non-cosim mc for SPICE3 binary output. Add --raw-ascii for text.");
     text
@@ -151,7 +171,7 @@ pub fn normalize(args: &mut Vec<String>) -> crate::Result<()> {
         .map(String::as_str)
         .peekable();
     let mut topic = vec![cmd.clone()];
-    if matches!(cmd.as_str(), "wave" | "pdk" | "pvt" | "mismatch") {
+    if matches!(cmd.as_str(), "wave" | "pdk" | "study" | "mismatch") {
         if let Some(mode) = operands.next_if(|s| !s.starts_with('-')) {
             topic.push(mode.into());
         }
@@ -176,6 +196,8 @@ pub fn normalize(args: &mut Vec<String>) -> crate::Result<()> {
 
 pub fn mode(command: &str, flag: &str) -> Option<&'static str> {
     match (command, flag) {
+        ("pss", "--pac") => Some("pac"),
+        ("pss", "--pnoise") => Some("pnoise"),
         ("sim", "--soa") => Some("soa"),
         ("dc", "--tf") => Some("tf"),
         ("dc", "--gm-id") => Some("gm-id"),
@@ -257,7 +279,7 @@ pub fn unknown(input: &str) -> String {
     let closest = COMMANDS
         .iter()
         .map(|&(name, _)| name)
-        .chain(INTERNAL.iter().copied())
+        .chain(["tran"])
         .filter(|name| name.len().abs_diff(length) <= 2)
         .map(|name| (edit_distance(input, name), name))
         .filter(|&(distance, _)| distance <= 2)
@@ -275,5 +297,6 @@ pub const INSTALL: &str =
        zams pdk rollback [--dest DIR]
        zams pdk doctor [--format text|json] [--dest DIR]
        zams pdk install {sg13g2,sky130,gf180mcu,bsim4-ecl,vbic,asap7} [--from DIR]
-Use a trusted archive digest. Install and doctor load native engines to verify the OSDI ABI.
+       zams pdk install {sky130,gf180mcu,sg13g2} (--from-archive FILE | --offline) [--sha256 HEX]
+Use a trusted digest. Host archives probe engines. Portable card archives load no code.
 Use --offline to reverify cached signatures with gpgv, or supply a trusted --sha256 digest.";

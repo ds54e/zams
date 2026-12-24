@@ -248,6 +248,7 @@ pub(crate) enum TransientProbes {
 }
 
 pub(super) struct LoadedDeck {
+    pub info: Option<crate::analysis::info::Request>,
     pub selected_cells: Vec<crate::front::BinCell>,
     pub saves: crate::cards::SaveSet,
     pub base: SpiceDeck,
@@ -971,6 +972,8 @@ impl LoadedDeck {
                 | "sw"
                 | "csw"
                 | "npn"
+                | "njf"
+                | "pjf"
                 | "pnp"
                 | "ltra"
                 | "mtl"
@@ -1171,10 +1174,17 @@ pub(super) fn load_cosim_deck(path: &Path, flags: &BTreeMap<String, String>) -> 
 pub(super) fn load_forced_deck(
     path: &Path,
     flags: &BTreeMap<String, String>,
-    noise_analysis: bool,
+    command: &str,
 ) -> Result<LoadedDeck> {
-    let meters = noise_analysis && flags.contains_key("--top-k");
-    load_single_deck(path, flags, meters, Some("tran"))
+    let meters = command == "pnoise" && flags.contains_key("--top-k");
+    let (mut cards, parasitics) = load_inputs(path, flags, meters, Some("tran"))?;
+    cards.invocation.command = match command {
+        "pss" => Some("pss"),
+        "pnoise" => Some("pnoise"),
+        "pac" => Some("pac"),
+        _ => None,
+    };
+    single_point(cards, flags, parasitics)
 }
 
 pub(super) fn load_transient_deck(
@@ -1191,6 +1201,13 @@ pub(crate) fn load_single_deck(
     analysis: Option<&str>,
 ) -> Result<LoadedDeck> {
     let (cards, parasitics) = load_inputs(path, flags, meters, analysis)?;
+    single_point(cards, flags, parasitics)
+}
+fn single_point(
+    cards: crate::cards::Cards,
+    flags: &BTreeMap<String, String>,
+    parasitics: Option<Arc<crate::rc::Network>>,
+) -> Result<LoadedDeck> {
     let plan = DeckPlan::new(&cards, flags, parasitics)?;
     if plan.template.point_count() != 1 {
         return Err("this command requires a single deck point".into());
@@ -1498,6 +1515,34 @@ impl<'a> DeckPlan<'a> {
             })
     }
 
+    pub(super) fn validate_models(&self, i: usize, point: &LoadedDeck) -> Result<()> {
+        // Check the analyses actually declared at this point, including
+        // conditional cards, without solving or drawing random values.
+        if point.rf.hb_readouts.contains_key("pnoise")
+            || point
+                .rf
+                .hb_readouts
+                .get("hbnoise")
+                .is_some_and(|r| r.flicker != Some(false))
+        {
+            crate::front::validate_bjt_noise(point)?;
+        }
+        if point.rf.hb_readouts.contains_key("pnoise")
+            || point.options.contains_key("trannoise_fmax")
+        {
+            crate::periodic::noise::validate_models(point)?;
+        }
+        if self.statistics.is_some()
+            || self
+                .template
+                .spectre_at(i)?
+                .is_some_and(|t| t.statistics.is_some())
+        {
+            self.frozen_trial(i, &crate::front::DrawLedger::default())?;
+        }
+        Ok(())
+    }
+
     /// Campaign adjoints must perturb the same draw families sampled by MC.
     pub fn frozen_trial(
         &self,
@@ -1721,6 +1766,15 @@ impl<'a> DeckPlan<'a> {
                 str::to_owned,
             )?);
         }
+        let info = spectre
+            .map(|t| {
+                t.bind_info(
+                    &mut deck,
+                    self.flags.get("info command").map(String::as_str),
+                )
+            })
+            .transpose()?
+            .flatten();
         let mut grids = spectre
             .map(|t| t.frequency_grids(&mut deck, &mut rf))
             .transpose()?
@@ -1771,6 +1825,7 @@ impl<'a> DeckPlan<'a> {
         deck.capacitor_ic = startup.capacitors;
         deck.frequency_lines = self.line_domain == crate::mtline::Domain::Frequency;
         let mut loaded = LoadedDeck {
+            info,
             selected_cells,
             saves: {
                 let mut saves = self.saves.clone();

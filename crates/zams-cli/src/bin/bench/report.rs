@@ -559,7 +559,7 @@ impl Report {
             .join(",\n      ");
         let ok = self.passed(faults);
         let seed = mismatch::SEED;
-        let zams_version = env!("CARGO_PKG_VERSION");
+        let zams_version = zams_cli::json_envelope::PACKAGE_VERSION;
         let warmup = self.warmup;
         let repeats = self.repeats;
         let cases = self
@@ -829,7 +829,7 @@ mod tests {
         let parsed = json::parse(&data);
         let provenance = &parsed["provenance"];
         for (key, value) in [
-            ("zams_version", env!("CARGO_PKG_VERSION")),
+            ("zams_version", zams_cli::json_envelope::PACKAGE_VERSION),
             ("captured_date", "2026-01-02"),
             ("host_cpu", "Example CPU 3.0 GHz"),
             ("os", "Linux 6.8"),

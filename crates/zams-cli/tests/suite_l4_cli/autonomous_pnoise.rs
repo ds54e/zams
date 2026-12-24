@@ -6,7 +6,7 @@ use std::{
 
 fn run(deck: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_zams"))
-        .args(["pnoise", "--autonomous", "--netlist"])
+        .args(["pss", "--pnoise", "--autonomous", "--netlist"])
         .arg(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/analysis")
@@ -147,7 +147,7 @@ fn psp103_ranks_white_devices_and_rejects_nonzero_flicker() {
         let path = dir.join("lc.sp");
         fs::write(&path, deck.replace("@MODEL@", model.to_str().unwrap())).unwrap();
         Command::new(env!("CARGO_BIN_EXE_zams"))
-            .args(["pnoise", "--autonomous", "--netlist"])
+            .args(["pss", "--pnoise", "--autonomous", "--netlist"])
             .arg(path)
             .args(["--probe", "v(x)", "--frequency", "1meg", "--top-k", k])
             .output()

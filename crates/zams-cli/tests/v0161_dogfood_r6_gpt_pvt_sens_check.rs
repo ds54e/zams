@@ -30,7 +30,7 @@ impl Fixture {
         self.write("cases.json", manifest);
         let (out, err) = self.run(&["check", "--manifest", "cases.json", "--json"], 1);
         let report = json::parse(&out.replace(":null", r#":"null""#));
-        let statuses = report["cases"]
+        let statuses = report["summary"]["cases"]
             .array()
             .iter()
             .map(|case| case["status"].string())
@@ -94,7 +94,7 @@ Y1 a 0 nport file="A.s1p"
         let run = |path, code| {
             f.run(
                 &[
-                    "pvt",
+                    "study",
                     "sim",
                     "--corner",
                     "A=a.sp",
@@ -161,7 +161,7 @@ By 0 y I=1u*(1-v(x)*v(x)-v(y)*v(y))*v(y)+.006283185307179586*v(x)*(1+50u*v(c)+.3
         f.write("fexact.sp", &deck.replace("5n 20u", grid));
         let (out, _) = f.run(
             &[
-                "pvt",
+                "study",
                 "pss",
                 "--corner",
                 "A=fexact.sp",
@@ -199,7 +199,7 @@ R1 a 0 1000 tc1=.01
     for temp in ["50", "50,60"] {
         let (out, _) = f.run(
             &[
-                "pvt",
+                "study",
                 "sim",
                 "--corner",
                 "A=ttall.sp",
@@ -503,7 +503,7 @@ fn pvt_missing_nport_is_local_to_its_corner() {
     );
     let (_, err) = f.run(
         &[
-            "pvt",
+            "study",
             "sim",
             "--corner",
             "B=b.sp",
@@ -516,11 +516,14 @@ fn pvt_missing_nport_is_local_to_its_corner() {
             "--json-out",
             "{corner}.json",
         ],
-        1,
+        3,
     );
     assert!(err.contains("[B]") && err.contains("missing.s1p"), "{err}");
     assert!(f.0.join("A.json").is_file());
-    assert!(!f.0.join("B.json").exists());
+    for (name, code) in [("A", 0.), ("B", 3.)] {
+        let doc = json::parse(&fs::read_to_string(f.0.join(format!("{name}.json"))).unwrap());
+        assert_eq!(doc["exit_code"].number(), code);
+    }
 }
 
 #[test]
@@ -568,7 +571,7 @@ By 0 y I=1u*(1-v(x)*v(x)-v(y)*v(y))*v(y)+.006283185307179586*v(x)*(1+.1*v(c)*v(c
         f.write("curve.sp", netlist);
         let (out, _) = f.run(
             &[
-                "pvt",
+                "study",
                 "pss",
                 "--corner",
                 "A=curve.sp",

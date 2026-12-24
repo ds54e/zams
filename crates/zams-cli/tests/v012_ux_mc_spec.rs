@@ -252,6 +252,11 @@ fn rejects_invalid_specs_and_worker_counts_before_output() {
     }
 }
 
+fn unresolved(output: Output) -> String {
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
 #[test]
 fn missing_conditional_measurement_keeps_other_specs_aligned() {
     let deck = "conditional measurement
@@ -272,10 +277,10 @@ V1 in 0 {z}
         "--format",
         "json",
     ];
-    let text = report(mc(deck, &args), true);
+    let text = unresolved(mc(deck, &args));
     assert_eq!(
         text,
-        report(mc(deck, &[&args[..], &["--analysis", "op"]].concat()), true)
+        unresolved(mc(deck, &[&args[..], &["--analysis", "op"]].concat()))
     );
     let table = json::parse(&text);
     let missing = field(&table, "unresolved");
@@ -309,12 +314,7 @@ const EXCLUSIVE_ARGS: &[&str] = &[
 
 #[test]
 fn disjoint_conditional_measurements_cannot_jointly_pass() {
-    let run = |jobs| {
-        report(
-            mc(EXCLUSIVE, &[EXCLUSIVE_ARGS, &["--jobs", jobs]].concat()),
-            true,
-        )
-    };
+    let run = |jobs| unresolved(mc(EXCLUSIVE, &[EXCLUSIVE_ARGS, &["--jobs", jobs]].concat()));
     let text = run("1");
     assert_eq!(text, run("8"));
     let table = json::parse(&text);
@@ -329,7 +329,7 @@ fn disjoint_conditional_measurements_cannot_jointly_pass() {
 #[test]
 fn mc_raw_keeps_conditional_spec_columns_in_trial_order() {
     let dir = test_dir::create("mc-spec-raw");
-    let summary = report(mc(EXCLUSIVE, EXCLUSIVE_ARGS), true);
+    let summary = unresolved(mc(EXCLUSIVE, EXCLUSIVE_ARGS));
     let export = |jobs: &str, flag: &str| {
         let path = dir.join(format!("trials-{jobs}.raw"));
         let args = [
@@ -337,7 +337,7 @@ fn mc_raw_keeps_conditional_spec_columns_in_trial_order() {
             &["--jobs", jobs, flag, path.to_str().unwrap()],
         ]
         .concat();
-        assert_eq!(report(mc(EXCLUSIVE, &args), true), summary);
+        assert_eq!(unresolved(mc(EXCLUSIVE, &args)), summary);
         fs::read(path).unwrap()
     };
     let bytes = export("1", "--raw-out");

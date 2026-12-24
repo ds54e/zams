@@ -153,10 +153,10 @@ R1 x 0 1k
 .dc V1 3 4 1
 .end",
     );
-    let out = c.run(&["why", "dut.sp", "--live", "--json"], 1);
+    let out = c.run(&["why", "dut.sp", "--live", "--json"], 4);
     let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-    assert_eq!(report["status"].string(), "fail");
-    let cause = &report["causes"].array()[0];
+    assert_eq!(report["summary"]["status"].string(), "fail");
+    let cause = &report["summary"]["causes"].array()[0];
     assert_eq!(cause["category"].string(), "missing_source");
     assert_eq!(cause["location"]["line"].number(), 4.);
     c.write(
@@ -177,9 +177,9 @@ R1 x 0 1k
 .dc V1 3 4 1
 .end",
     );
-    let out = c.run(&["why", "dut.sp", "--live", "--json"], 1);
+    let out = c.run(&["why", "dut.sp", "--live", "--json"], 4);
     let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-    let cause = &report["causes"].array()[0];
+    let cause = &report["summary"]["causes"].array()[0];
     assert_eq!(cause["category"].string(), "missing_source");
     assert_eq!(cause["location"]["line"].number(), 4.);
     assert!(cause["summary"].string().contains("vmissing"));
@@ -198,9 +198,9 @@ Vhot x 0 2
 .dc V1 3 4 1
 .end",
     );
-    let out = c.run(&["why", "dut.sp", "--live", "--json"], 1);
+    let out = c.run(&["why", "dut.sp", "--live", "--json"], 4);
     let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-    let cause = &report["causes"].array()[0];
+    let cause = &report["summary"]["causes"].array()[0];
     assert_eq!(cause["category"].string(), "voltage_conflict");
     assert!(cause["summary"].string().contains("temp=50"));
 }
@@ -230,7 +230,7 @@ B1 y 0 V=1/(v(x)-1)
                 "--report",
                 report,
             ],
-            1,
+            4,
         );
         let rows = json::parse(std::str::from_utf8(&out.stdout).unwrap());
         assert!(String::from_utf8_lossy(&out.stderr).contains("MC solver failures: 2"));
@@ -270,7 +270,10 @@ R1 x 0 1k
         "--format",
         "json",
     ]));
-    assert_eq!(report["measurements"]["at50"].number(), 50.);
+    assert_eq!(
+        report["runs"].array()[0]["measurements"]["at50"].number(),
+        50.
+    );
 }
 
 #[test]
@@ -300,7 +303,7 @@ R2 out 0 1k
     ];
     let csv = c.ok(&args);
     assert_eq!(csv, "run,status,v(out),first\n0,ok,0.25,0.5\n");
-    c.ok(&[&["pvt"][..], &args, &["--campaign", "results"]].concat());
+    c.ok(&[&["study"][..], &args, &["--campaign", "results"]].concat());
     let report = json::parse(&c.read("results/report.json"));
     let points = report["points"].array();
     assert_eq!(points.len(), 1);
@@ -335,7 +338,7 @@ R1 x 0 1k
         "--json",
     ];
     let report = json::parse(&c.ok(&args));
-    let result = &report["cases"].array()[0];
+    let result = &report["summary"]["cases"].array()[0];
     assert_eq!(result["status"].string(), "PASS");
     assert_eq!(result["max_abs_error"].number(), 0.);
     c.write(
@@ -361,11 +364,11 @@ R1 (x 0) resistor r=1k
 ic x=2
 tr tran stop=5n step=1n",
     );
-    let out = c.run(&["why", "ic.scs", "--live", "--json"], 1);
+    let out = c.run(&["why", "ic.scs", "--live", "--json"], 4);
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(!text.contains("translated-spectre"), "{text}");
     let report = json::parse(&text);
-    let causes = report["causes"].array();
+    let causes = report["summary"]["causes"].array();
     assert_eq!(causes.len(), 2);
     for (cause, line) in causes.iter().zip([7., 4.]) {
         assert!(cause["location"]["file"].string().ends_with("ic.scs"));
@@ -535,7 +538,7 @@ endmodule"
                     "v(pad)",
                     "--no-wave",
                 ],
-                1,
+                3,
             );
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(err.contains(name) && err.contains("arguments"), "{err}");
@@ -567,14 +570,14 @@ R1 x 0 1k
             let out = c.run(&["dut.sp", "--json"], 3);
             let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
             assert!(report["runs"].array().is_empty(), "{out:?}");
-            let message = report["diagnostics"].array()[0].string();
+            let message = report["diagnostics"].array()[0]["message"].string();
             assert!(
                 message.contains("waveform") && message.contains(".step param"),
                 "{out:?}"
             );
-            let compat = c.run(&["compat", "dut.sp", "--json"], 1);
+            let compat = c.run(&["compat", "dut.sp", "--json"], 3);
             let report = json::parse(std::str::from_utf8(&compat.stdout).unwrap());
-            assert_eq!(report["status"].string(), "unsupported");
+            assert_eq!(report["summary"]["status"].string(), "unsupported");
         }
     }
     let c = Case::new(
@@ -596,7 +599,7 @@ R1 x 0 1k
         "dut.sp",
         "File bias\nV1 x 0 PWL FILE=wave.txt\nR1 x 0 1k\n.step V1 list 1 2\n.tran 1n 2n\n.end",
     );
-    let out = c.run(&["sim", "--netlist", "dut.sp", "--probe", "v(x)"], 1);
+    let out = c.run(&["sim", "--netlist", "dut.sp", "--probe", "v(x)"], 3);
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot .step waveform"));
 }
@@ -650,12 +653,18 @@ R2 b 0 1k
     for args in [
         &["query", "trace.zwf", "--probe", "v(b)", "--format", "json"][..],
         &["query", "trace.zwf", "--probe", "v(b)", "--format", "csv"],
-        &["slice", "trace.zwf"],
+        &["query", "trace.zwf", "--probe", "v(b)"],
         &["export", "trace.zwf", "--format", "csv"],
     ] {
-        let out = c.run(&[&["wave"], args].concat(), 1);
+        let out = c.run(&[&["wave"], args].concat(), 3);
         assert!(String::from_utf8_lossy(&out.stderr).contains("invalid XWF2"));
-        assert!(out.stdout.is_empty(), "{out:?}");
+        if args.contains(&"json") {
+            let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+            assert_eq!(doc["exit_code"].number(), 3.);
+            assert!(doc["runs"].array().is_empty());
+        } else {
+            assert!(out.stdout.is_empty(), "{out:?}");
+        }
     }
 }
 
@@ -721,7 +730,7 @@ run
 .end"
         ));
         for args in [&["dut.sp"][..], &["-b", "dut.sp"]] {
-            let out = c.run(args, 5);
+            let out = c.run(args, 6);
             assert!(String::from_utf8_lossy(&out.stderr).contains("missing/out.raw"));
         }
     }

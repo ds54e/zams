@@ -42,7 +42,7 @@ impl Fixture {
         extra: &[&str],
     ) -> Output {
         let mut args = vec![
-            "pvt",
+            "study",
             "mc",
             "--campaign",
             name,
@@ -203,6 +203,9 @@ fn no_false_pass_when_failure_region_cannot_solve() {
     ] {
         f.write("test.sp",&format!("failure region\n.param x=agauss(0,1,1)\nV1 out 0 {{x}}\nR1 out 0 1k\n{extra}\n.end"));
         let out = f.campaign(name, "4", "256", "v(out) < 6", HIGH);
+        if name == "singular" {
+            assert_eq!(out.status.code(), Some(4), "{out:?}");
+        }
         check(out, false);
         let report = f.report(name);
         let j = json::parse(&report);
@@ -351,7 +354,7 @@ C1 out 0 1p
     );
     let center = |dir: &str, analysis: &str, limit: &str, extra: &[&str]| {
         let mut args = vec![
-            "pvt",
+            "study",
             "mc",
             "--high-sigma",
             "--netlist",
@@ -492,7 +495,7 @@ fn off_axis_campaigns_never_verify_a_single_lobe() {
             let name = format!("{case}-{seed}");
             check(
                 f.run(&[
-                    "pvt",
+                    "study",
                     "mc",
                     "--campaign",
                     &name,

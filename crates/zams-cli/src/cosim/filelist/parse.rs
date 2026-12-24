@@ -7,6 +7,7 @@ use std::{
 
 #[derive(Default, Debug)]
 pub(crate) struct FileList {
+    pub filelists: Vec<PathBuf>,
     pub sources: Vec<PathBuf>,
     pub includes: Vec<PathBuf>,
     pub defines: Vec<String>,
@@ -30,6 +31,7 @@ impl FileList {
         }
         let src = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let src = src.strip_prefix('\u{feff}').unwrap_or(&src);
+        self.filelists.push(path.clone());
         stack.push(path.clone());
         let base = path.parent().ok_or("filelist has no parent directory")?;
         for (index, line) in src.lines().enumerate() {

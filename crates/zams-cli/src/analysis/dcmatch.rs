@@ -44,6 +44,7 @@ impl Axis {
         &self,
         nominal: f64,
         loading: f64,
+        relative_step: f64,
         deck: &LoadedDeck,
         native: &[&zams_solve::SpiceElement],
     ) -> Result<Option<DcMismatchParameter>> {
@@ -81,7 +82,7 @@ impl Axis {
                 instance: *instance,
                 scope,
                 name: name.clone(),
-                step: nominal.abs().max(loading.abs()) * f64::EPSILON.cbrt(),
+                step: nominal.abs().max(loading.abs()) * relative_step,
             }
             .into()
         }))
@@ -867,6 +868,14 @@ pub(super) fn run(
     if let Some(hz) = drive_hz {
         acmatch::resolve_drives(&c, hz, &mut sides)?;
     }
+    // HB uses fourth-order Richardson extrapolation. Its optimal relative
+    // step is larger than for a centered second-order difference, avoiding
+    // cancellation in small charge projections on the two phase grids.
+    let relative_step = if hb_grid.is_some() {
+        f64::EPSILON.powf(0.2)
+    } else {
+        f64::EPSILON.cbrt()
+    };
     for (minus, plus) in sides {
         let mut minus = minus.axes;
         let mut column = Vec::new();
@@ -878,7 +887,7 @@ pub(super) fn run(
                     indices.entry(axis.clone())
                 {
                     let index = axis
-                        .parameter(nominal, weight, deck, &native)?
+                        .parameter(nominal, weight, relative_step, deck, &native)?
                         .map(|parameter| {
                             parameters.push(parameter);
                             parameters.len() - 1
@@ -1002,9 +1011,10 @@ impl ScalarPoint<'_> {
         if self.seed.solution.is_some() {
             self.circuit.seed_switch_state(&self.seed.switches)?;
         }
-        let x =
-            self.circuit
-                .operating_point(self.seed.solution.as_deref(), bias, &Backend::Auto)?;
+        let x = self
+            .circuit
+            .operating_point(self.seed.solution.as_deref(), bias, &Backend::Auto)
+            .map_err(crate::outcome::execution)?;
         self.seed.switches = self.circuit.switch_state_snapshot();
         Ok(self.seed.solution.insert(x))
     }
@@ -1160,13 +1170,15 @@ fn scalar_report(
         (bias.operating_value(deck, readout.probe)?, None)
     } else {
         let c = bias.circuit;
-        let result = c.dc_mismatch_projected(
-            deck.resolve_pair(readout.probe, &c)?,
-            &draws.parameters,
-            &draws.columns,
-            correlation,
-            &Backend::Auto,
-        )?;
+        let result = c
+            .dc_mismatch_projected(
+                deck.resolve_pair(readout.probe, &c)?,
+                &draws.parameters,
+                &draws.columns,
+                correlation,
+                &Backend::Auto,
+            )
+            .map_err(crate::outcome::execution)?;
         (result.output, Some(result))
     };
     if draws.paired.is_empty() {

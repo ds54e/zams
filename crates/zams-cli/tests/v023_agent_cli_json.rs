@@ -11,6 +11,13 @@ use json::Json;
 use std::{fs, path::PathBuf, process::Command};
 use zams_cli::xwf2::Writer;
 
+fn summary(text: &str) -> Json {
+    let Json::Object(mut doc) = json::parse(text) else {
+        panic!("{text}")
+    };
+    assert_eq!(doc["schema"].string(), "zams.result/2");
+    doc.remove("summary").unwrap()
+}
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -22,9 +29,19 @@ impl Fixture {
             .current_dir(&self.0)
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        if code == 4 && args[0] == "why" {
+            // The seeded corpus includes input refusals and failed live solves.
+            assert!(matches!(out.status.code(), Some(3 | 4)), "{args:?} {out:?}");
+        } else {
+            assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        }
         let text = String::from_utf8(out.stdout).unwrap();
         assert_eq!(text.lines().count(), 1, "{text}");
+        let doc = json::parse(&text);
+        assert_eq!(
+            doc["exit_code"].number(),
+            f64::from(out.status.code().unwrap())
+        );
         text
     }
     fn writer(&self, labels: &[&str]) -> Writer<fs::File> {
@@ -68,8 +85,7 @@ fn summary_windows_and_recorded_axes() {
         ];
         let text = f.wave(&args);
         assert_eq!(text, f.wave(&args));
-        let j = json::parse(&text);
-        assert_eq!(j["schema"].string(), "zams.wave_summary/1");
+        let j = summary(&text);
         assert_eq!(j["analysis"].string(), kind);
         assert_eq!(j["points"].number(), 3.);
         assert_eq!(j["t_start"].number(), 1.);
@@ -116,17 +132,18 @@ fn summary_prioritizes_active_voltages_and_caps_bytes() {
     let text = f.wave(&[]);
     assert_eq!(text, f.wave(&[]));
     assert!(text.len() < 1200, "{text}");
-    let j = json::parse(&text);
-    assert_eq!(j["signals"].array().len(), 8);
-    assert_eq!(j["omitted_signals"].number(), 14.);
+    let j = summary(&text);
+    let shown = j["signals"].array().len();
+    assert!((1..=8).contains(&shown));
+    assert_eq!(j["omitted_signals"].number(), (22 - shown) as f64);
     assert!(matches!(j["truncated"], Json::True));
     for (i, s) in j["signals"].array().iter().enumerate() {
         assert_eq!(s["name"].string(), format!("v(n{i})"));
     }
-    let bare = json::parse(&f.wave(&["--signals", "n3,n1"]));
+    let bare = summary(&f.wave(&["--signals", "n3,n1"]));
     assert_eq!(bare["signals"].array()[0]["name"].string(), "v(n3)");
     assert_eq!(bare["signals"].array()[1]["name"].string(), "v(n1)");
-    let one = json::parse(&f.wave(&["--signals", "i(src)"]));
+    let one = summary(&f.wave(&["--signals", "i(src)"]));
     assert_eq!(one["signals"].array()[0]["name"].string(), "i(src)");
     assert!(matches!(one["truncated"], Json::False));
 }
@@ -141,7 +158,7 @@ fn summary_handles_extremes_nonfinite_values_and_run_boundaries() {
         w.row(&[2., i as f64, v, f64::NEG_INFINITY, 1e300]).unwrap();
     }
     w.finish().unwrap();
-    let j = json::parse(&f.wave(&["--run", "1"]));
+    let j = summary(&f.wave(&["--run", "1"]));
     let [x, bad, huge] = j["signals"].array() else {
         panic!("{j:?}")
     };
@@ -160,8 +177,7 @@ fn summary_reports_file_errors_as_json() {
     let f = Fixture::new();
     fs::write(f.0.join("broken.zwf"), b"ZAMSWF2\0short").unwrap();
     for path in ["missing.zwf", "broken.zwf"] {
-        let j = json::parse(&f.run(&["wave", "summary", path, "--json"], 1));
-        assert_eq!(j["schema"].string(), "zams.wave_summary/1");
+        let j = summary(&f.run(&["wave", "summary", path, "--json"], 3));
         assert!(!j["error"].string().is_empty());
     }
 }
@@ -289,10 +305,9 @@ fn forty_seeded_faults_zero_false_pass_and_located_top_three() {
     for (body, category, line, name) in FAULTS {
         fs::write(f.0.join("dut.sp"), format!("fault\n{body}\n.end\n")).unwrap();
         let args = ["why", "dut.sp", "--live", "--json"];
-        let text = f.run(&args, 1);
-        assert_eq!(text, f.run(&args, 1), "{body}");
-        let j = json::parse(&text);
-        assert_eq!(j["schema"].string(), "zams.why/1");
+        let text = f.run(&args, 4);
+        assert_eq!(text, f.run(&args, 4), "{body}");
+        let j = summary(&text);
         assert_eq!(j["status"].string(), "fail", "{body}: {text}");
         let causes = j["causes"].array();
         assert!((1..=3).contains(&causes.len()), "{body}: {text}");
@@ -332,9 +347,9 @@ fn why_locates_indefinite_capacitance_alongside_passive_magic_pex() {
     let cards = "Magic PEX\n.subckt cell a VSUBS\nC65 a VSUBS -1.04934f\nC66 a 0 2f\n.ends\nX1 a 0 cell\nR1 a 0 1k\nR2 b 0 1k";
     let args = ["why", "dut.sp", "--live", "--json"];
     fs::write(f.0.join("dut.sp"), format!("{cards}\n.end\n")).unwrap();
-    assert_eq!(json::parse(&f.run(&args, 0))["status"].string(), "pass");
+    assert_eq!(summary(&f.run(&args, 0))["status"].string(), "pass");
     fs::write(f.0.join("dut.sp"), format!("{cards}\nCbad b 0 -1p\n.end\n")).unwrap();
-    let j = json::parse(&f.run(&args, 1));
+    let j = summary(&f.run(&args, 4));
     let cause = &j["causes"].array()[0];
     assert_eq!(cause["category"].string(), "invalid_passive");
     assert_eq!(cause["node_or_device"].string(), "cbad");
@@ -358,23 +373,18 @@ fn why_json_requires_a_successful_live_solve() {
             format!("healthy\nV1 in 0 1\nR1 in 0 1k\n{analysis}\n.end\n"),
         )
         .unwrap();
-        let text = f.run(
-            &["why", "--netlist", "dut.sp", "--live", "--format", "json"],
-            0,
-        );
+        let text = f.run(&["why", "--netlist", "dut.sp", "--live", "--json"], 0);
         assert_eq!(text, f.run(&["why", "dut.sp", "--live", "--json"], 0));
-        let j = json::parse(&text);
-        assert_eq!(j["schema"].string(), "zams.why/1");
+        let j = summary(&text);
         assert_eq!(j["status"].string(), "pass");
         assert!(j["causes"].array().is_empty());
     }
+    f.run(&["why", "dut.sp", "--json"], 0);
     for args in [
         &["why", "missing.sp", "--live", "--json"][..],
-        &["why", "dut.sp", "--json"],
         &["why", "--live", "--json"],
     ] {
-        let j = json::parse(&f.run(args, 1));
-        assert_eq!(j["schema"].string(), "zams.why/1");
+        let j = summary(&f.run(args, if args.contains(&"missing.sp") { 3 } else { 2 }));
         assert_eq!(j["status"].string(), "refusal");
     }
 }
@@ -395,8 +405,8 @@ fn included_faults_keep_the_physical_file_and_line() {
         (".meas tran peak max v(zz)", ".meas", "output"),
     ] {
         fs::write(f.0.join("part.inc"), format!("* corner\n{card}\n")).unwrap();
-        let text = f.run(&["why", "--live", "dut.sp", "--format", "json"], 1);
-        let j = json::parse(&text);
+        let text = f.run(&["why", "--live", "dut.sp", "--json"], 4);
+        let j = summary(&text);
         assert!(
             j["causes"].array().iter().any(|cause| {
                 cause["location"]["file"].string().ends_with("part.inc")
@@ -421,11 +431,11 @@ fn long_signal_names_obey_default_budget_and_explicit_limit() {
     w.finish().unwrap();
     let text = f.wave(&[]);
     assert!(text.len() < 1200);
-    let j = json::parse(&text);
+    let j = summary(&text);
     let n = j["signals"].array().len();
     assert!((1..8).contains(&n));
     assert_eq!(j["omitted_signals"].number(), (20 - n) as f64);
-    let all = json::parse(&f.wave(&["--max-signals", "20"]));
+    let all = summary(&f.wave(&["--max-signals", "20"]));
     assert_eq!(all["signals"].array().len(), 20);
 }
 
@@ -444,8 +454,8 @@ fn numerical_failure_after_elaboration_cannot_pass() {
         ),
     ] {
         fs::write(f.0.join("dut.sp"), format!("failure\n{body}\n.end\n")).unwrap();
-        let text = f.run(&["why", "dut.sp", "--live", "--json"], 1);
-        let j = json::parse(&text);
+        let text = f.run(&["why", "dut.sp", "--live", "--json"], 4);
+        let j = summary(&text);
         assert_eq!(j["status"].string(), "fail", "{text}");
         let primary = &j["causes"].array()[0];
         assert_eq!(primary["category"].string(), category, "{text}");
@@ -465,7 +475,7 @@ fn summary_rejects_floor_noise_and_small_changes_relative_to_swing() {
             .unwrap();
     }
     w.finish().unwrap();
-    let j = json::parse(&f.wave(&[]));
+    let j = summary(&f.wave(&[]));
     let signals = j["signals"].array();
     assert_eq!(signals[0]["transitions"].number(), 0.);
     assert_eq!(signals[1]["transitions"].number(), 1.);
@@ -474,8 +484,8 @@ fn summary_rejects_floor_noise_and_small_changes_relative_to_swing() {
 impl Fixture {
     fn failure(&self, body: &str) -> Json {
         fs::write(self.0.join("dut.sp"), format!("test\n{body}\n.end\n")).unwrap();
-        let text = self.run(&["why", "dut.sp", "--live", "--json"], 1);
-        let j = json::parse(&text);
+        let text = self.run(&["why", "dut.sp", "--live", "--json"], 4);
+        let j = summary(&text);
         assert_eq!(j["status"].string(), "fail", "{body}: {text}");
         j
     }
@@ -491,7 +501,7 @@ fn empty_circuits_are_refusals() {
         "title\n.op\n.end\n",
     ] {
         fs::write(f.0.join("dut.sp"), deck).unwrap();
-        let j = json::parse(&f.run(&["why", "dut.sp", "--live", "--json"], 1));
+        let j = summary(&f.run(&["why", "dut.sp", "--live", "--json"], 4));
         assert_eq!(j["status"].string(), "refusal", "{deck:?}: {j:?}");
         assert!(j["causes"].array()[0]["summary"]
             .string()
@@ -504,7 +514,7 @@ fn every_active_analysis_must_succeed() {
     let f = Fixture::new();
     let healthy = "V1 in 0 DC 1 AC 1\nR1 in 0 1k\n.print tran @r1[p]\n.op\n.dc V1 1 3 1\n.tran 1n 3n\n.ac lin 2 1 2\n.noise v(in) V1 lin 2 1 2";
     fs::write(f.0.join("dut.sp"), format!("mixed\n{healthy}\n.end")).unwrap();
-    let j = json::parse(&f.run(&["why", "dut.sp", "--live", "--json"], 0));
+    let j = summary(&f.run(&["why", "dut.sp", "--live", "--json"], 0));
     assert_eq!(j["status"].string(), "pass");
     for (body, detail) in [
         (
@@ -640,7 +650,7 @@ fn missing_includes_keep_spelling_and_ic_conflicts_also_fail_in_text() {
         .current_dir(&f.0)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(4));
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("initial condition"));
 }

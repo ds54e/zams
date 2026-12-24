@@ -113,7 +113,8 @@ fn port_bias(deck: &LoadedDeck, pins: &[String; 2]) -> Result<f64> {
     let (p, n) = SensOutput::Voltage(p, n).resolve(&original)?;
     let bias = deck
         .resistances(&original)?
-        .operating_point(&mut original, 0., None, None)?;
+        .operating_point(&mut original, 0., None, None)
+        .map_err(crate::outcome::execution)?;
     Ok(voltage_difference(&bias, (p, n)))
 }
 
@@ -165,7 +166,8 @@ impl Input {
             // supplies no current, even with other bias sources present.
             let x = deck
                 .resistances(&circuit)?
-                .operating_point(&mut circuit, 0., None, None)?;
+                .operating_point(&mut circuit, 0., None, None)
+                .map_err(crate::outcome::execution)?;
             if x[branch.0] != 0. {
                 return Err(error);
             }
@@ -210,7 +212,9 @@ pub(super) fn run(
         None => return Err("pz --source requires --probe V(out[,ref]) or a .pz card".into()),
     };
     deck.resistances(&c)?.check_implicit_dc(&c)?;
-    let mut result = c.pole_zero_with_workers(drive, output, workers)?;
+    let mut result = c
+        .pole_zero_with_workers(drive, output, workers)
+        .map_err(crate::outcome::execution)?;
     if mode == Mode::Poles {
         if let Some((rank, bound)) = passive_rc_order(deck, &c, input) {
             // A rounded residual pivot in a floating capacitor component

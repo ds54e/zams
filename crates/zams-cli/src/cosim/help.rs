@@ -21,6 +21,8 @@ Digital simulation
   --tick 1ps|100fs|10fs|1fs   Exchange quantum (default 1ps, 1fs uses VPI or runner V3)
 
 Recordings and results
+  --json                          Emit one zams.result/2 document on stdout
+  -o FILE, --out FILE             Repeat for .zwf/.xwf2, .events, .fst, .vcd or .json
   --wave-out FILE, --wave FILE    XWF2 waveform (default cosim.xwf2)
   --event-log FILE                Transitions (default cosim.events)
   --wave-grid adaptive|uniform    Default adaptive in event mode, uniform in sampled
@@ -43,7 +45,7 @@ Analog simulation and reporting
   --set NAME=VALUE[,VALUE...]   Override a SPICE parameter (repeatable)
                  Use ISLAND.NAME for one island, NAME for all matching islands.
   --temp C[,C...]               Override SPICE temperature in degrees Celsius
-  --sweep [--format csv|json]   Scalar results at each deck corner
+  --sweep [--json]               Scalar results at each deck corner
   --islands [report]  --profile  --threads N (1..256)
   --max-step SEC  --errpreset liberal|moderate|conservative
   --noise-fmax HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
@@ -133,9 +135,9 @@ Measurements
   power_rails    Array of {name, node, branch} with optional ref_node and island.
                  Measures delivered charge, energy and average power. Combine with
                  adc_spectrum for aperture-matched Walden and Schreier FoM.
-  timing_checks  Array of {name, data, clock} with setup_ps, hold_ps, clock_edge
+  timing_checks  Array of {name, data, clock} with optional setup_ps, hold_ps, clock_edge
                  and data_edge (rising|falling|both). Reports physical and
-                 wire-visible slack on mapped bits.
+                 wire-visible slack on mapped bits. Limits bind unless report_only is true.
 
 Inspect bindings with zams cosim --ie-report --connect MAP.json --sv dut.sv --top MODULE.
 See docs/cosim.md for electrical parameters and worked examples."#;

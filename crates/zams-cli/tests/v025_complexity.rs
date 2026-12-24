@@ -56,7 +56,7 @@ mod complexity {
 
     // Write diagnostics to disk so a long cycle trace cannot fill a pipe.
     // Kill a stalled child even if the original quadratic behavior returns.
-    fn measure(path: &Path, code: i32, expected: &str, timeout: Duration) -> Duration {
+    fn measure(path: &Path, expected: &str, timeout: Duration) -> Duration {
         let log = path.with_extension("log");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
         cmd.arg(path).stderr(fs::File::create(&log).unwrap());
@@ -75,7 +75,7 @@ mod complexity {
         };
         let elapsed = start.elapsed();
         let stderr = fs::read_to_string(log).unwrap();
-        assert_eq!(status.code(), Some(code), "{path:?}: {stderr}");
+        assert_eq!(status.code(), Some(3), "{path:?}: {stderr}");
         assert!(stderr.contains(expected), "{path:?}: {stderr}");
         elapsed
     }
@@ -97,23 +97,20 @@ mod complexity {
     fn rejection_ladders() {
         let _guard = SERIAL.lock().unwrap();
         let dir = Scratch::new();
-        for (file, code, message, limit_ms) in [
+        for (file, message, limit_ms) in [
             (
                 "nested.scs",
-                3,
                 ":66: subcircuit definition nesting exceeds maximum depth 64",
                 200,
             ),
             (
                 "nested.sp",
-                3,
                 ":130: subcircuit definition depth exceeds limit of 128",
                 1000,
             ),
-            ("continuations.sp", 3, "expression syntax near", 1000),
+            ("continuations.sp", "expression syntax near", 1000),
             (
                 "cycle.sp",
-                4,
                 ".param dependency cycle",
                 if cfg!(debug_assertions) { 3000 } else { 1000 },
             ),
@@ -131,7 +128,7 @@ mod complexity {
                 };
                 fs::write(&path, deck).unwrap();
                 // Median excludes a single cold start or scheduler outlier.
-                let mut times = [(); 3].map(|_| measure(&path, code, message, timeout));
+                let mut times = [(); 3].map(|_| measure(&path, message, timeout));
                 times.sort();
                 let elapsed = times[1];
                 eprintln!("{file} n={n}: {elapsed:?}");

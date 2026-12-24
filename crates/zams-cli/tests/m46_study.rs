@@ -1,0 +1,717 @@
+//! Exercise the public study boundary, including the actual stored f64 words.
+#[allow(dead_code)]
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use json::Json;
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+};
+use zams_cli::xwf2::Reader;
+
+struct Case(PathBuf);
+impl Drop for Case {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl Case {
+    fn new() -> Self {
+        Self(test_dir::create("m46"))
+    }
+    fn write(&self, file: &str, data: impl AsRef<[u8]>) {
+        fs::write(self.0.join(file), data).unwrap()
+    }
+    fn bytes(&self, file: &str) -> Vec<u8> {
+        fs::read(self.0.join(file)).unwrap()
+    }
+    fn invoke(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn check(&self, args: &[&str], code: i32) -> Output {
+        let result = self.invoke(args);
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&result.stderr),
+            String::from_utf8_lossy(&result.stdout)
+        );
+        result
+    }
+    fn run(&self, manifest: &str, dir: &str, code: i32) -> Json {
+        self.write("study.json", manifest);
+        let out = self.check(&["study", "run", "study.json", "--out", dir], code);
+        json::parse(std::str::from_utf8(&out.stdout).unwrap())
+    }
+    fn ledgers(&self, dir: &str, name: &str) -> [Vec<u8>; 2] {
+        ["campaign.json", "trials.zlg"]
+            .map(|file| self.bytes(&format!("{dir}/tests/{name}/{file}")))
+    }
+}
+const DECK: &str = "study
+.subckt cell in out
+Ra in out {agauss(1000,10,1)}
+Rb out 0 {agauss(1000,20,1)}
+.ends
+Vin in 0 DC 1 AC 1
+Xdut in out cell
+Vdd vdd 0 1
+Rpad pad 0 1k
+C1 out 0 1p
+.ac lin 2 100 200
+.noise V(out) Vin lin 2 100 200
+.tran 10p 100p
+.end
+";
+
+fn manifest(tests: &str, specs: &str, runs: usize) -> String {
+    format!(
+        r#"{{"schema":"zams.study/1","seed":7,"runs":{runs},"variation":"all","dut":"xdut","corners":[],"temps":[],"sets":{{}},"tests":[{tests}],"specs":[{specs}]}}"#
+    )
+}
+fn records(mut ledger: &[u8]) -> Vec<Vec<u8>> {
+    assert_eq!(&ledger[..4], b"ZLG\0");
+    ledger = &ledger[40..];
+    let mut frames = vec![];
+    while !ledger.is_empty() {
+        let n = u32::from_le_bytes(ledger[..4].try_into().unwrap()) as usize;
+        frames.push(ledger[..n].to_vec());
+        ledger = &ledger[n..];
+    }
+    frames.sort_by_key(|r| r[36..44].to_vec());
+    frames
+}
+
+#[test]
+fn m46_shared_draws_bit_identical_across_seven_analyses() {
+    let f = Case::new();
+    f.write("a.sp", DECK);
+    f.write("stb.sp",DECK.replace(".end\n","Rp p 0 1k\nRn n 0 1k\nE1 a 0 n 0 1\nR1 a b 1k\nC2 b 0 1u\nGforward p 0 b 0 8m\nVprobe p n 0\n.stb Vprobe lin 4 100 400\n.end\n"));
+    f.write(
+        "a.sv",
+        "`timescale 1ps/1ps\nmodule driver(output wire d); assign d=1'b0; endmodule\n",
+    );
+    f.write(
+        "map.json",
+        r#"{"sample_ps":100,"d2a":[{"port":"d","node":"pad"}]}"#,
+    );
+    f.write("project.f", "-f child.f\n");
+    f.write("child.f", "a.sv\n");
+    // A two-tick V3 peer keeps this gate runnable without a system HDL compiler.
+    #[cfg(unix)]
+    let backend = {
+        use std::os::unix::fs::PermissionsExt;
+        f.write(
+            "peer",
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = "--protocol" ]; then echo ZAMS_COSIM_RUNNER_V3; exit 0; fi
+echo 'ZAMS_COSIM_RUNNER_V3 07 1000 0 d:O:L:1:0000000000000000'
+read -r digest
+echo "$digest"
+for tick in 0000000000000000 0000000000000064; do
+    read -r senses
+    echo "ZAMS_COSIM_RUNNER_V3 44${tick}000000014c0000000100000000000000000000000000000000"
+done
+"#,
+        );
+        fs::set_permissions(f.0.join("peer"), fs::Permissions::from_mode(0o700)).unwrap();
+        r#","digital_backend":"cmd","digital_bin":"peer""#
+    };
+    #[cfg(not(unix))]
+    let backend = "";
+    let names = ["dc", "ac", "stb", "noise", "tran", "pss", "cosim"];
+    let tests=names.map(|name|{
+        let deck=if name=="stb"{"stb.sp"}else{"a.sp"};
+        let probe=match name{"stb"=>"magnitude","noise"=>"output_psd",_=>"v(out)"};
+        let analysis=match name{
+            "pss"=>r#"{"kind":"pss","period":"100p"}"#.into(),
+            "cosim"=>format!(r#"{{"kind":"cosim","top":"driver","filelist":"project.f","connect":"map.json","mode":"sampled"{backend}}}"#),
+            _=>format!(r#""{name}""#)
+        };
+        format!(r#"{{"name":"{name}","analysis":{analysis},"netlist":"{deck}","capture":[{{"kind":"device","probe":"xdut.ra"}},{{"kind":"device","probe":"xdut.rb"}},"{probe}"],"calc":[]}}"#)
+    });
+    let study = manifest(
+        &tests.join(","),
+        r#"{"name":"bias","test":"dc","calc":"v(out)","min":0}"#,
+        32,
+    );
+    f.write("study.json", &study);
+    let mut reference = None;
+    for threads in ["1", "4", "8", "20"] {
+        f.check(
+            &[
+                "study",
+                "run",
+                "study.json",
+                "--out",
+                threads,
+                "--threads",
+                threads,
+            ],
+            0,
+        );
+        let mut draws = vec![];
+        let all = names.map(|name| {
+            let frames = records(&f.ledgers(threads, name)[1]);
+            assert_eq!(frames.len(), 2);
+            let mut observed = vec![];
+            for frame in &frames {
+                let mut row = &frame[46..frame.len() - 32];
+                for _ in 0..16 {
+                    assert_eq!(&row[..3], &[0, 3, 0]);
+                    observed.push(row[3..19].to_vec());
+                    row = &row[27..];
+                }
+                assert!(row.is_empty());
+            }
+            assert_ne!(observed[0], observed[1]);
+            if draws.is_empty() {
+                draws = observed
+            } else {
+                assert_eq!(draws, observed, "{name} {threads}")
+            }
+            frames
+        });
+        let result = (
+            all,
+            f.bytes(&format!("{threads}/report.json")),
+            f.bytes(&format!("{threads}/report.csv")),
+        );
+        assert_eq!(reference.get_or_insert_with(|| result.clone()), &result);
+    }
+    for file in ["child.f", "a.sv", "map.json", "peer"] {
+        if file == "peer" && !cfg!(unix) {
+            continue;
+        }
+        let old = f.bytes(file);
+        f.write(file, [&old[..], b" "].concat());
+        f.check(&["study", "report", "1"], 3);
+        f.write(file, old);
+    }
+    f.write(
+        "stb.sp",
+        String::from_utf8(f.bytes("stb.sp"))
+            .unwrap()
+            .replace("Xdut", "Xtwin"),
+    );
+    let bad = f.check(&["study", "run", "study.json", "--out", "bad"], 3);
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("draw site"));
+    assert!(!f.0.join("bad/tests").exists());
+}
+
+#[test]
+fn m46_shared_draws_include_global_parameters() {
+    let f = Case::new();
+    let deck = DECK
+        .replace(".subckt", ".param g1=agauss(1000,10,1)\n.subckt")
+        .replace("{agauss(1000,10,1)}", "{g1}");
+    f.write("a.sp", &deck);
+    f.write("b.sp", &deck);
+    let tests = ["a", "b"].map(|name| format!(
+        r#"{{"name":"{name}","analysis":"dc","netlist":"{name}.sp","capture":[{{"kind":"device","probe":"xdut.ra"}}],"calc":[]}}"#
+    ));
+    let src = manifest(
+        &tests.join(","),
+        r#"{"name":"r","test":"a","calc":"xdut.ra","min":0}"#,
+        2,
+    );
+    f.run(&src, "shared", 0);
+    assert_eq!(
+        records(&f.ledgers("shared", "a")[1]),
+        records(&f.ledgers("shared", "b")[1])
+    );
+    f.write("b.sp", deck.replace("g1", "g2"));
+    let bad = f.check(&["study", "run", "study.json", "--out", "bad"], 3);
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("draw site"));
+    assert!(!f.0.join("bad/tests").exists());
+}
+
+fn tone() -> String {
+    let samples = (0..=256)
+        .map(|k| {
+            let p = std::f64::consts::TAU * f64::from(k) / 256.;
+            let v = 1. + (61. * p).sin() + 0.001 * (183. * p).cos();
+            format!("{k}n {v:e}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("tone\n.subckt cell in\nR1 in 0 1k\n.ends\nXdut in cell\nV1 in 0 PWL({samples})\n.tran 1n 256n\n.end\n")
+}
+const SPECTRUM: &str = r#"{"name":"tone","analysis":"tran","netlist":"tone.sp","capture":[{"name":"x","kind":"samples","probe":"v(in)","n":256}],"calc":[{"name":"hd","op":"thd","bin":61,"window":"rect"}]}"#;
+const DISTORTION: &str = r#"{"name":"d","test":"tone","calc":"hd","max":-59}"#;
+
+#[test]
+fn m46_spec_and_calc_edits_never_solve_or_mutate() {
+    let f = Case::new();
+    f.write("tone.sp", tone());
+    f.write("tt.sp", ".param unused=1\n");
+    let tests = format!(
+        r#"{SPECTRUM},{{"name":"bias","analysis":"dc","netlist":"tone.sp","capture":["v(in)"],"calc":[]}}"#
+    );
+    let src =
+        manifest(&tests, DISTORTION, 2).replace(r#""corners":[]"#, r#""corners":["TT=tt.sp"]"#);
+    f.run(&src, "out", 0);
+    let bytes = || ["tone", "bias"].map(|name| f.ledgers("out", name));
+    let before = bytes();
+    let lock = f.bytes("out/study.lock.json");
+    f.write(
+        "out/study.lock.json",
+        String::from_utf8(lock.clone())
+            .unwrap()
+            .replace(r#""temp":27"#, r#""temp":28"#),
+    );
+    f.check(&["study", "report", "out"], 3);
+    assert_eq!(before, bytes());
+    f.write("out/study.lock.json", lock);
+    f.write("study.json", src.replace("rect", "hann"));
+    f.write(
+        "specs.json",
+        format!("[{}]", DISTORTION.replace("-59", "-61")),
+    );
+    let out = f.check(&["study", "report", "out", "--specs", "specs.json"], 1);
+    let err = String::from_utf8_lossy(&out.stderr);
+    for counter in ["elaborations=0", "solves=0", "spot_checks=0"] {
+        assert!(err.contains(counter), "{err}")
+    }
+    assert_eq!(before, bytes());
+    f.write("tt.sp", ".param unused=2\n");
+    f.check(&["study", "report", "out"], 3);
+    assert_eq!(before, bytes());
+    f.write("tt.sp", ".param unused=1\n");
+    let resume = ["study", "run", "study.json", "--out", "out", "--resume"];
+    let result = f.check(&resume, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr)
+            .matches("solved_chunks=0")
+            .count(),
+        2
+    );
+    assert_eq!(before, bytes());
+    f.write(
+        "study.json",
+        src.replace(r#""n":256"#, r#""n":256,"step":"1n""#),
+    );
+    let result = f.check(&resume, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr)
+            .matches("solved_chunks=1")
+            .count(),
+        1
+    );
+    assert_eq!(before[1], bytes()[1]);
+    let ledger = "out/tests/tone/trials.zlg";
+    let mut torn = f.bytes(ledger);
+    torn.push(0);
+    f.write(ledger, &torn);
+    f.check(&["study", "report", "out"], 3);
+    assert_eq!(torn, f.bytes(ledger));
+    f.check(&resume, 0);
+    torn.pop();
+    assert_eq!(torn, f.bytes(ledger));
+    // A clean truncation at a chunk boundary also needs a real resume.
+    f.write(ledger, &torn[..40]);
+    f.check(&resume, 0);
+    assert_eq!(torn, f.bytes(ledger));
+}
+
+#[test]
+fn m46_failed_trials_never_inflate_cpk_or_yield() {
+    let f = Case::new();
+    let deck = "quarter
+Vdraw draw 0 {agauss(0.5,1,1)}
+Rcheck draw draw r='1k*(v(draw)+1.5)'
+.subckt cell in out
+Ra in out 1k
+Rb out 0 2k
+.ends
+Xdut draw out cell
+.end
+";
+    f.write("a.sp", deck);
+    let test = r#"{"name":"bias","analysis":"dc","netlist":"a.sp","capture":["v(out)"],"calc":[]}"#;
+    let limit = r#"{"name":"x","test":"bias","calc":"v(out)","min":-10}"#;
+    let initial = f.run(&manifest(test, limit, 16), "out", 5);
+    assert_eq!(initial["overall"]["passed"].number(), 15.);
+    assert_eq!(initial["points"].array()[0]["solver_failed"].number(), 1.);
+    let replay = f.check(
+        &[
+            "study", "replay", "out", "--test", "bias", "--point", "0", "--run", "1",
+        ],
+        0,
+    );
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("SolverFailed"));
+    // Inject an unresolved binary64 in the otherwise good run 0, preserving
+    // valid framing and checksum. Run 1 remains a real solver failure.
+    let path = "out/tests/bias/trials.zlg";
+    let mut ledger = f.bytes(path);
+    let start = 40 + 46 + 3;
+    ledger[start..start + 8].copy_from_slice(&f64::NAN.to_le_bytes());
+    let end = ledger.len() - 32;
+    let digest = zams_cli::pdk_install::sha256_bytes(&ledger[40..end]);
+    ledger[end..].copy_from_slice(&digest);
+    f.write(path, &ledger);
+    let result = f.check(&["study", "report", "out"], 5);
+    let report = json::parse(std::str::from_utf8(&result.stdout).unwrap());
+    assert_eq!(report["overall"]["joint_yield"].number(), 14. / 16.);
+    let spec = &report["overall"]["specs"].array()[0];
+    assert_eq!(spec["trials"].number(), 16.);
+    assert_eq!(spec["unresolved"].number(), 2.);
+    assert!(matches!(spec["cpk"], Json::Null));
+    assert!(spec["cpk_reason"].string().contains("failed"));
+    let mismatch = f.check(
+        &[
+            "study", "replay", "out", "--test", "bias", "--point", "0", "--run", "0",
+        ],
+        1,
+    );
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("trial mismatch"));
+    f.write("a.sp", deck.replace("v(draw)+1.5", "v(draw)+10"));
+    let clean = f.run(&manifest(test, limit, 16), "clean", 0);
+    let st = &clean["overall"]["specs"].array()[0];
+    let expected = (st["mean"].number() + 10.) / (3. * st["sigma"].number() * (16f64 / 15.).sqrt());
+    assert!((st["cpk"].number() - expected).abs() < 1e-12);
+    f.write("a.sp", deck.replace("{agauss(0.5,1,1)}", "1"));
+    for (n, reason) in [(1, "n < 2"), (3, "zero variance")] {
+        let r = f.run(&manifest(test, limit, n), &n.to_string(), 0);
+        let spec = &r["overall"]["specs"].array()[0];
+        assert!(matches!(spec["cpk"], Json::Null));
+        assert_eq!(spec["cpk_reason"].string(), reason);
+    }
+}
+
+#[test]
+fn m46_calculator_oracles_and_refusals() {
+    let f = Case::new();
+    f.write("tone.sp", tone());
+    let spectrum=SPECTRUM.replace(r#""window":"rect"}"#,r#""window":"rect"},{"name":"noise","op":"sndr","bin":61},{"name":"spur","op":"sfdr","bin":61},{"name":"bits","op":"enob","bin":61}"#);
+    let specs = ["hd", "noise", "spur", "bits"]
+        .map(|calc| format!(r#"{{"name":"{calc}","test":"tone","calc":"{calc}","min":-100}}"#));
+    let s = manifest(&spectrum, &specs.join(","), 1);
+    let r = f.run(&s, "tones", 0);
+    for (spec, expected) in
+        r["overall"]["specs"]
+            .array()
+            .iter()
+            .zip([-60., 60., 60., (60. - 1.76) / 6.02])
+    {
+        assert!((spec["mean"].number() - expected).abs() < 1e-6, "{spec:?}");
+    }
+    for bad in [
+        s.replace(":61", ":60"),
+        s.replace(":61", ":61.125"),
+        s.replace(":61", ":3").replace("rect", "bh4"),
+    ] {
+        f.write("study.json", bad);
+        f.check(&["study", "run", "study.json", "--out", "invalid"], 3);
+    }
+    f.write(
+        "a.sp",
+        "bow
+.subckt cell in out
+Ra in out 1k
+.ends
+Xdut in z cell
+Rz z 0 1k
+Vin in 0 0
+Blevel out 0 V=v(in)+0.1*v(in)*(3-v(in))
+.dc Vin 0 3 1
+.end
+",
+    );
+    let ladder = r#"{"name":"dac","analysis":"dc","netlist":"a.sp","capture":[{"kind":"levels","probe":"v(out)"}],"calc":[{"name":"ep","op":"inl","bits":2},{"name":"bf","op":"inl","bits":2,"fit":"best-fit"},{"name":"dn","op":"dnl","bits":2}]}"#;
+    let limits = ["ep", "bf", "dn"]
+        .map(|c| format!(r#"{{"name":"{c}","test":"dac","calc":"{c}","max":1}}"#));
+    let r = f.run(&manifest(ladder, &limits.join(","), 1), "ladder", 0);
+    for (spec, expected) in r["overall"]["specs"].array().iter().zip([0.2, 0.1, 0.2]) {
+        assert!((spec["mean"].number() - expected).abs() < 1e-9, "{spec:?}");
+    }
+    f.write(
+        "gain.sp",
+        "gain
+.subckt cell out
+Ra out 0 1k
+.ends
+Xdut out cell
+Vp p 0 DC 0 AC 1
+Vn n 0 0
+Vdd dd 0 1
+E1 a 0 p 0 1.005
+E2 b a n 0 -0.995
+E3 out b dd 0 0.001
+.ac lin 2 100 200
+.end
+",
+    );
+    for (op, drives, db) in [("cmrr", "Vp,Vn", 40.), ("psrr", "Vdd,Vp,Vn", 60.)] {
+        let test = format!(
+            r#"{{"name":"amp","analysis":"ac","netlist":"gain.sp","capture":[{{"kind":"{op}","probe":"v(out)","drives":"{drives}"}}],"calc":[{{"op":"{op}","name":"db"}}]}}"#
+        );
+        let spec = r#"{"name":"rejection","test":"amp","calc":"db","min":1}"#;
+        let r = f.run(&manifest(&test, spec, 1), op, 0);
+        assert!((r["overall"]["specs"].array()[0]["mean"].number() - db).abs() < 1e-9);
+    }
+    f.write(
+        "step.sp",
+        "step
+.subckt cell in
+R1 in 0 1k
+.ends
+Xdut in cell
+V1 in 0 PWL(0 0 10n 1 92n 1 94n 0.8 98n 1)
+.tran 1n 100n
+.end
+",
+    );
+    let settling = r#"{"name":"step","analysis":"tran","netlist":"step.sp","capture":[{"kind":"settling","probe":"v(in)","bits":3,"initial":0,"final":1}],"calc":[]}"#;
+    let r = f.run(
+        &manifest(
+            settling,
+            r#"{"name":"time","test":"step","calc":"v(in)","max":1}"#,
+            1,
+        ),
+        "late",
+        5,
+    );
+    assert_eq!(r["points"].array()[0]["unresolved"].number(), 1.);
+    f.write("a.sp", DECK);
+    let mask = r#"{"name":"psd","analysis":"noise","netlist":"a.sp","capture":[{"kind":"psd","probe":"output_psd","unit":"V^2/Hz"}],"calc":[{"name":"margin","op":"mask","unit":"V^2/Hz","mask":[[100,-150],[150,-160],[200,-150]]}]}"#;
+    let src = manifest(
+        mask,
+        r#"{"name":"noise","test":"psd","calc":"margin","min":0}"#,
+        1,
+    );
+    f.run(&src, "mask", 0);
+    assert_eq!(records(&f.ledgers("mask", "psd")[1])[0][47], 3);
+    let before = f.ledgers("mask", "psd");
+    f.write("study.json", src.replace("[150,-160],", ""));
+    for _ in 0..2 {
+        let out = f.check(
+            &["study", "run", "study.json", "--out", "mask", "--resume"],
+            0,
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("solved_chunks=0 spot_checks=0"));
+        assert_eq!(before, f.ledgers("mask", "psd"));
+    }
+    f.write("study.json", src.replace("[100,", "[101,"));
+    f.check(&["study", "run", "study.json", "--out", "gap"], 3);
+}
+
+#[test]
+fn m46_psf_keywords_in_labels_and_titles_round_trip() {
+    let f = Case::new();
+    let psf = r#"HEADER
+"title" "tb_STRUCTURE PSF-XL"
+TYPE
+"real" FLOAT DOUBLE
+SWEEP
+"time" "real"
+TRACE
+"v(xSTRUCT.a)" "real"
+"v(PSF-XL)" "real"
+"PSFXL" "real"
+VALUE
+"time" 0
+"v(xSTRUCT.a)" 1
+"v(PSF-XL)" 2
+"PSFXL" 3
+END
+"#;
+    f.write("in.psf", psf);
+    f.check(&["wave", "import", "in.psf", "--out", "in.zwf"], 0);
+    f.check(
+        &[
+            "wave", "export", "in.zwf", "--format", "psfascii", "--out", "out.psf",
+        ],
+        0,
+    );
+    f.check(&["wave", "import", "out.psf", "--out", "out.zwf"], 0);
+    assert_eq!(f.bytes("in.zwf"), f.bytes("out.zwf"));
+    for keyword in ["PSF-XL", "PSFXL", r#""PSFversion" "PSF-XL""#] {
+        f.write(
+            "in.psf",
+            psf.replace("HEADER", &format!("HEADER\n{keyword}")),
+        );
+        let bad = f.invoke(&["wave", "import", "in.psf", "--out", "bad.zwf"]);
+        assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("PSF-XL"));
+    }
+}
+
+#[test]
+fn m46_raw_psf_hostile_round_trip() {
+    let f = Case::new();
+    let header=b"Title: words\nPlotname: AC\nFlags: complex\nNo. Variables: 2\nNo. Points: 2\nVariables:\n0 frequency frequency\n1 v(out) voltage\nBinary:\n";
+    let words = [
+        0.,
+        -0.,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+        1.,
+        0.,
+        f64::from_le_bytes(*b"Binary:\n"),
+        f64::from_le_bytes(*b"Title: x"),
+    ];
+    let mut raw = header.to_vec();
+    raw.extend(words.iter().flat_map(|x| x.to_le_bytes()));
+    let import = ["wave", "import", "a.raw", "--out", "a.zwf"];
+    for n in 0..raw.len() {
+        f.write("a.raw", &raw[..n]);
+        assert!(!f.invoke(&import).status.success(), "prefix {n}");
+        assert!(!f.0.join("a.zwf").exists());
+    }
+    let ascii=b"Title: tran\nFlags: real\nNo. Variables: 2\nNo. Points: 2\nVariables:\n0 time time\n1 x voltage\nValues:\n0 0\n -0\n1 1\n 5e-324\n";
+    raw.extend(ascii);
+    f.write("a.raw", raw);
+    f.check(&import, 0);
+    f.check(
+        &[
+            "wave", "export", "a.zwf", "--format", "psfascii", "--out", "a.psf",
+        ],
+        0,
+    );
+    f.check(&["wave", "import", "a.psf", "--out", "b.zwf"], 0);
+    assert_eq!(f.bytes("a.zwf"), f.bytes("b.zwf"));
+    let mut r = Reader::open(fs::File::open(f.0.join("b.zwf")).unwrap()).unwrap();
+    assert_eq!(&r.labels()[2..], ["real(v(out))", "imag(v(out))"]);
+    for i in 0..4 {
+        for (j, v) in r.samples(i, 0..2).unwrap().iter().enumerate() {
+            assert_eq!(v.to_bits(), words[4 * j + i].to_bits())
+        }
+    }
+    f.check(
+        &["wave", "import", "a.raw", "--out", "b.zwf", "--plot", "1"],
+        0,
+    );
+    let mut r = Reader::open(fs::File::open(f.0.join("b.zwf")).unwrap()).unwrap();
+    assert_eq!(r.labels(), ["time_s", "x"]);
+    assert_eq!(
+        r.samples(1, 0..2)
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        [(-0.0f64).to_bits(), 1]
+    );
+    let grouped = b"HEADER\nTYPE\n\"s\" FLOAT DOUBLE PROP(\n\"units\" \"s\"\n)\n\"z\" COMPLEX DOUBLE\nSWEEP\n\"time\" \"s\"\nTRACE\n\"V\" GROUP 2\n\"a\" \"s\"\n\"b\" \"z\"\nVALUE\n\"time\" 0\n\"V\"\n-0\n(5e-324 -0)\nEND\n";
+    f.write("a.raw", grouped);
+    f.check(&import, 0);
+    let mut group = Reader::open(fs::File::open(f.0.join("a.zwf")).unwrap()).unwrap();
+    assert_eq!(group.labels(), ["time_s", "a", "real(b)", "imag(b)"]);
+    assert_eq!(group.samples(2, 0..1).unwrap()[0].to_bits(), 1);
+    let valid = f.bytes("a.zwf");
+    for bytes in [ascii.as_slice(), grouped.as_slice()] {
+        for n in 0..bytes.len() {
+            f.write("a.raw", &bytes[..n]);
+            assert!(!f.invoke(&import).status.success(), "prefix {n}");
+        }
+        assert_eq!(f.bytes("a.zwf"), valid);
+    }
+    for (data, reason) in [
+        ("PSF-XL\n".into(), "PSF-XL"),
+        ("HEADER\nTYPE\n\"t\" STRUCT (\n".into(), "STRUCT"),
+        ("\0\u{1}\u{2}".into(), "binary PSF"),
+        (
+            String::from_utf8_lossy(ascii).replace("real", "real fastaccess"),
+            "fastaccess",
+        ),
+        (
+            String::from_utf8_lossy(ascii).replace("Points: 2", "Points: 18446744073709551615"),
+            "256 MiB",
+        ),
+    ] {
+        f.write("a.raw", data);
+        let result = f.invoke(&import);
+        assert!(
+            !result.status.success() && String::from_utf8_lossy(&result.stderr).contains(reason),
+            "{result:?}"
+        );
+        assert_eq!(valid, f.bytes("a.zwf"));
+    }
+}
+
+#[test]
+fn study_assertions_reduce_joint_yield_on_run_resume_and_report() {
+    let f = Case::new();
+    f.write(
+        "a.sp",
+        DECK.replace(".end\n", ".assert v(in) max=0.5\n.end\n"),
+    );
+    let test = r#"{"name":"bias","analysis":"dc","netlist":"a.sp","capture":["v(out)"],"calc":[]}"#;
+    let limit = r#"{"name":"x","test":"bias","calc":"v(out)","min":-10}"#;
+    let initial = f.run(&manifest(test, limit, 4), "out", 1);
+    let resumed = f.check(
+        &["study", "run", "study.json", "--out", "out", "--resume"],
+        1,
+    );
+    let replay = f.check(&["study", "report", "out"], 1);
+    for doc in [
+        initial,
+        json::parse(std::str::from_utf8(&resumed.stdout).unwrap()),
+        json::parse(std::str::from_utf8(&replay.stdout).unwrap()),
+    ] {
+        assert_eq!(doc["overall"]["joint_yield"].number(), 0.);
+        assert_eq!(doc["points"].array()[0]["solver_failed"].number(), 0.);
+    }
+}
+
+#[test]
+fn transient_assertions_match_across_study_workers() {
+    let f = Case::new();
+    f.write(
+        "a.sp",
+        DECK.replace(".end\n", ".assert v(out) max=0.5\n.end\n"),
+    );
+    let test =
+        r#"{"name":"swing","analysis":"tran","netlist":"a.sp","capture":["v(out)"],"calc":[]}"#;
+    let limit = r#"{"name":"positive","test":"swing","calc":"v(out)","min":0}"#;
+    // Exercise twelve chunks and a partial final chunk. Padding must never
+    // enter the checks or the joint yield denominator.
+    const RUNS: usize = 193;
+    f.write("study.json", manifest(test, limit, RUNS));
+    let mut baseline = None;
+    for threads in ["1", "4", "12"] {
+        let out = f.check(
+            &[
+                "study",
+                "run",
+                "study.json",
+                "--out",
+                threads,
+                "--threads",
+                threads,
+                "--json",
+            ],
+            1,
+        );
+        let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert_eq!(doc["status"].string(), "FAIL");
+        let checks = doc["checks"].array();
+        let mut failed = Vec::new();
+        for check in checks {
+            assert_eq!(check["status"].string(), "FAIL");
+            if check["kind"].string() == "assert" {
+                assert!(check["name"].string().contains("swing"));
+                failed.push(check["point"].number() as usize);
+            }
+        }
+        assert_eq!(checks.len(), failed.len() + 1);
+        assert!(!failed.is_empty() && failed.len() < RUNS);
+        assert!(failed.windows(2).all(|p| p[0] < p[1]));
+        assert!(failed.last().unwrap() < &RUNS);
+        let overall = &doc["summary"]["overall"];
+        assert_eq!(
+            overall["joint_yield"].number(),
+            (RUNS - failed.len()) as f64 / RUNS as f64
+        );
+        let result = (failed, f.bytes(&format!("{threads}/report.json")));
+        assert_eq!(&result, baseline.get_or_insert_with(|| result.clone()));
+    }
+}

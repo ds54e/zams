@@ -1,8 +1,8 @@
-# Zams 0.21.0
+# Zams 0.22.0
 
 Read the linked task guide. Verify flags with `zams COMMAND --help` or [CLI help](docs/cli-help.txt). Check nested modes separately. Never invent flags.
 
-Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under https://raw.githubusercontent.com/ds54e/zams/main/ and resolve relative links against the source URL.
+Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under https://raw.githubusercontent.com/ds54e/zams/v0.22.0/ and resolve relative links against the source URL.
 
 | Task | Read |
 | --- | --- |
@@ -24,16 +24,17 @@ Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under 
 
 ## Invocation rules
 
-- See [all 27 commands](docs/cli.md#27-primary-commands), including `char`, `emir`, `hb`, `sp`, `pss`, `pac`, `pnoise`, `xf` and `pz`. Use `sens --design` for design gradients.
-- Use `mismatch dc`, `pdk compile`, `pdk rc`, `pdk check-bin`, `wave four`, `wave fft`, `wave soa`, `dc --gm-id` and `sim --soa` for nested modes. Match companion runner versions with `--version`.
-- Run `zams deck.sp` with `--json` for measurements or `-o out.zwf`, `-o out.fst` or `-o out.raw` for waves. Exit codes are 0 success, 1 unresolved measurements/diagnostics, 2 usage, 3 deck, 4 solve, 5 write.
+- See [all 23 commands](docs/cli.md#23-primary-commands), including `char` and `emir`. Use `sens --design` for design gradients.
+- Use `mismatch dc`, `pdk compile`, `pdk rc`, `pdk check-bin`, `wave four`, `wave fft`, `wave soa`, `dc --gm-id`, `sim --soa`, `pss --pac` or `pss --pnoise`. Use `study sim|pss|mc` for corners and campaigns.
+- Run `zams deck.sp` with `--json` for measurements or `-o out.zwf`, `-o out.fst`, `-o out.raw` or `-o out.npy` for waves. Exit codes are 0 success, 1 failed check, 2 usage, 3 input, 4 execution, 5 inconclusive or unresolved, 6 publication.
 - For `sim --wave-out`, `--plot-out` or `--verify-ngspice`, pass `--probe 'v(out)'` unless `.print`, `.save` or `.probe` selects signals. `.meas` alone selects none.
-- `check` exits 0 for PASS or COMPLETED (smoke only), 1 FAIL, 2 input, 5 INCONCLUSIVE. Inspect status. `--manifest` requires `"schema_version": 2`.
+- `check` exits 0 for PASS or COMPLETED (smoke only), 1 FAIL, 2 usage, 3 input, 5 INCONCLUSIVE. Inspect status. `--manifest` requires `"schema_version": 2`.
 - `pins.json` defaults to v1. V2 requires `auto_connect`, nonempty `domains` or v2 settings such as finite release via `r_off`.
-- `demo --json` and direct deck JSON use `zams.result/1`. Versioned command reports use `"schema_version": 1`. Check the output switch.
+- Use `--json` on every command for one [zams.result/2](docs/contract-v1.md) document, even on failure. Read `status`, `exit_code`, `checks`, `diagnostics` and `runs[].table`. Stdout shows up to 20 runs and 20 rows per table. Repeat `-o` for full deck outputs. CSV stdout is complete.
+- Co-simulation timing limits bind when supplied. Set `report_only` per check for observation. Recordings survive failed limits. See [check rules](docs/cosim-checks.md).
 - `wave query FILE.zwf` errors on empty windows. `wave zoom --wave-in FILE.zwf` accepts them and emits `samples,min,max`. For crossings prefer `.meas tran` on accepted steps. `wave find` interpolates stored samples. Use `sim --wave-grid accepted` to store solver steps.
 - SystemVerilog `cosim` tries Xezim then Icarus. Defaults are `cosim.xwf2` and `cosim.events`. Use `--wave-out` to rename and `--no-clobber` to prevent replacement. Checkpoints are create-only.
-- Use trusted OSDI inputs. No OSDI bundle is published yet. Named kits need Python.
+- Use trusted OSDI inputs. Archive installs need no Python. Signed installs require `gpgv` and release pins. Named kits use prebuilt engines and Rust card verification.
 - Batch `.control` executes `run`, `write`, `wrdata` and `meas`. Honor `.save` and check paths.
 - For OSDI `.ic` and `uic`, inspect fallback warnings and [startup limits](docs/limits.md#osdi-transient-and-thermal-limits-in-v0160). Nonzero node ICs trigger private-node bias before charge initialization. Startup can recover from failed clamp releases, floating charge groups and some first-step Newton failures. Inverters can still fail after a tiny first step. A ring may need a [short pulse](docs/limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits).
 - Use distinct regular output and checkpoint files. Avoid symlinks and FIFOs.

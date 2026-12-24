@@ -1,3 +1,0 @@
-#!/bin/sh
-shim=$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null) || shim=$0
-exec "$(dirname "$shim")/../zams-ngspice" "$@"

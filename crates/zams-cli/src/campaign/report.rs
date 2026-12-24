@@ -10,15 +10,8 @@ use crate::{
     front::DrawLedger,
     quoted,
 };
-use std::fmt::Write;
+use std::{fmt::Write, io::Write as _};
 use zams_cli::campaign::LedgerReader;
-
-pub(super) struct Reports {
-    pub csv: String,
-    pub json: String,
-    pub inconclusive: Option<&'static str>,
-    pub assertion_failed: bool,
-}
 
 fn ranking(
     point: &Point,
@@ -106,11 +99,36 @@ fn rank_json(result: Ranking, top: usize) -> String {
     format!(r#"{{{status},"devices":[{}]}}"#, rows.join(","))
 }
 
+pub(super) fn assertion(trial: &Trial, point: usize, run: u64, runs: u64, test: Option<&str>) {
+    use crate::{outcome, Exit};
+    let (exit, message) = match &trial.status {
+        TrialStatus::AssertionFailed(message) => (Exit::Fail, message),
+        TrialStatus::AssertionUnknown(message) => (Exit::Inconclusive, message),
+        _ => return,
+    };
+    let mut name = format!("point {point}");
+    if let Some(test) = test {
+        write!(name, " {test}").unwrap();
+    }
+    let _ = writeln!(std::io::stderr(), "{name} trial {run}: {message}");
+    let mut check = outcome::Check::new(format!("{name} .assert"), "assert", exit);
+    check.point = Some(point * runs as usize + run as usize);
+    outcome::check(check);
+}
+
+fn solver_failures(point: usize, failed: u64, runs: u64) {
+    if failed != 0 {
+        let reason = format!("point {point}: MC solver failures: {failed} of {runs}");
+        let _ = writeln!(std::io::stderr(), "{reason}");
+        crate::outcome::report().record(crate::Exit::Exec, &reason);
+    }
+}
+
 struct Samples {
+    assertions: u64,
+    unknown: u64,
     trials: u64,
     failed: u64,
-    violations: u64,
-    unknown: u64,
     passed: u64,
     specs: Vec<u64>,
     columns: Vec<Vec<f64>>,
@@ -119,10 +137,10 @@ struct Samples {
 impl Samples {
     fn new(width: usize, specs: usize) -> Self {
         Self {
+            assertions: 0,
+            unknown: 0,
             trials: 0,
             failed: 0,
-            violations: 0,
-            unknown: 0,
             passed: 0,
             specs: vec![0; specs],
             columns: vec![Vec::new(); width],
@@ -131,14 +149,16 @@ impl Samples {
 
     fn record(&mut self, trial: &Trial, limits: &[Limit]) {
         self.trials += 1;
-        match trial.status {
-            TrialStatus::SolverFailed { .. } => {
+        if trial.status != TrialStatus::Ok {
+            if matches!(trial.status, TrialStatus::SolverFailed { .. }) {
                 self.failed += 1;
+            } else {
+                self.assertions += 1;
+                self.unknown += u64::from(matches!(trial.status, TrialStatus::AssertionUnknown(_)));
+            }
+            if trial.metric_bits.is_empty() {
                 return;
             }
-            TrialStatus::AssertionViolated => self.violations += 1,
-            TrialStatus::AssertionUnknown => self.unknown += 1,
-            TrialStatus::Ok => (),
         }
         let mut joint = trial.status == TrialStatus::Ok;
         for (limit, passed) in limits.iter().zip(&mut self.specs) {
@@ -184,9 +204,15 @@ impl Samples {
             (String::new(), "overall,,,".into())
         };
         let fraction = |n: u64| n as f64 / self.trials as f64;
-        let (violations, unknown) = (self.violations, self.unknown);
         let (runs, failed, passed, yield_fraction) =
             (self.trials, self.failed, self.passed, fraction(self.passed));
+        let violations = self.assertions - self.unknown;
+        write!(
+            json,
+            r#""assertion_failures":{violations},"assertion_unknown":{},"#,
+            self.unknown
+        )
+        .unwrap();
         let specs = self
             .specs
             .iter()
@@ -194,7 +220,7 @@ impl Samples {
             .collect::<Vec<_>>()
             .join(",");
         write!(json,
-            r#""assertion_failures":{violations},"assertion_unknown":{unknown},"trials":{runs},"solver_failures":{failed},"passed":{passed},"yield":{yield_fraction},"specs":[{specs}],"metrics":["#).unwrap();
+            r#""trials":{runs},"solver_failures":{failed},"passed":{passed},"yield":{yield_fraction},"specs":[{specs}],"metrics":["#).unwrap();
         for (i, (name, values)) in names.iter().zip(&mut self.columns).enumerate() {
             let [mean, sigma, p05, p50, p95] = statistics(values);
             let count = values.len();
@@ -243,7 +269,7 @@ impl Samples {
                 }
             }
             json.push('}');
-            writeln!(csv, ",{violations},{unknown}").unwrap();
+            writeln!(csv, ",{violations},{}", self.unknown).unwrap();
         }
         Ok(format!("{{{json}]}}"))
     }
@@ -257,7 +283,7 @@ pub(super) fn render(
     specs: &[String],
     limits: &[Limit],
     top: Option<u64>,
-) -> Result<Reports> {
+) -> Result<(String, String)> {
     let names = &fp.metric_names;
     let top = top.map(|n| n as usize);
     let mut csv = "point_index,corner,temperature,overrides,trials,solver_failures,passed,yield,metric,count,mean,sigma,min,max,p05,p50,p95".to_owned();
@@ -289,8 +315,23 @@ pub(super) fn render(
                 .next()
                 .filter(|row| row.point_index as usize == i && row.trial_index == run)
                 .ok_or("incomplete campaign ledger")?;
+            assertion(row.trial, i, run, runs, None);
             local.record(row.trial, limits);
             overall.record(row.trial, limits);
+        }
+        solver_failures(i, local.failed, runs);
+        if !limits.is_empty() && local.trials > local.failed + local.assertions {
+            use crate::{outcome, Exit};
+            let exit = if local.passed == 0 {
+                Exit::Fail
+            } else {
+                Exit::Ok
+            };
+            let mut check = outcome::Check::new("joint yield", "spec", exit);
+            check.point = Some(i);
+            check.value = Some(local.passed as f64 / runs as f64);
+            check.unit = Some("1");
+            outcome::check(check);
         }
         worst = worst.min((local.passed, i));
         if i != 0 {
@@ -300,12 +341,7 @@ pub(super) fn render(
     }
     let total = overall.emit(&mut csv, None, names, None)?;
     writeln!(json, r#"],"overall":{total},"worst_point":{}}}"#, worst.1).unwrap();
-    Ok(Reports {
-        csv,
-        json,
-        inconclusive: None,
-        assertion_failed: overall.violations != 0 || overall.unknown != 0,
-    })
+    Ok((csv, json))
 }
 
 // Exactly three scales. Subtract the first row to eliminate the intercept.
@@ -336,14 +372,13 @@ pub(super) fn high_sigma(
     runs: u64,
     specs: &[String],
     limits: &[Limit],
-) -> Result<Reports> {
+) -> Result<(String, String, Option<&'static str>)> {
     use zams_solve::high_sigma::{Moments, Reason};
     let scaled = points[0].sampling.as_ref().unwrap().scaled;
     let method = &fp.settings["method"];
     let mut csv = "point_index,method,status,reason,p_hat,solver_failures,assertion_failures,assertion_unknown\n".to_string();
     let mut rows = Vec::new();
     let mut veto = None;
-    let mut assertion_failed = false;
     let mut trials = reader
         .collect_ordered()
         .into_iter()
@@ -360,44 +395,46 @@ pub(super) fn high_sigma(
             continue;
         }
         let mut joint = Moments::default();
-        let (mut violations, mut unknown) = (0usize, 0usize);
         let mut marginal: Vec<_> = limits.iter().map(|_| Moments::default()).collect();
         let mut bins = [[0_usize; 3]; 3];
+        // The estimator also counts unresolved assertions as unknown draws.
+        // Only actual solver failures warrant an execution error.
+        let mut solver_failed = 0;
+        let mut violations = 0_u64;
+        let mut unknown = 0_u64;
         for run in 0..runs {
             let trial = trials
                 .next()
                 .filter(|r| r.point_index as usize == i && r.trial_index == run)
                 .ok_or("incomplete high-sigma ledger")?
                 .trial;
-            let solved = !matches!(trial.status, TrialStatus::SolverFailed { .. });
-            let failed = match trial.status {
-                TrialStatus::AssertionViolated => {
-                    violations += 1;
-                    Some(true)
-                }
-                TrialStatus::AssertionUnknown => {
-                    unknown += 1;
-                    None
-                }
-                TrialStatus::SolverFailed { .. } => None,
-                TrialStatus::Ok => Some(limits.iter().any(|l| !l.passes(&trial.metric_bits))),
-            };
+            assertion(trial, i, run, runs, None);
+            solver_failed += u64::from(matches!(trial.status, TrialStatus::SolverFailed { .. }));
+            let violated = matches!(trial.status, TrialStatus::AssertionFailed(_));
+            violations += u64::from(violated);
+            unknown += u64::from(matches!(trial.status, TrialStatus::AssertionUnknown(_)));
+            let known = trial.status == TrialStatus::Ok || violated;
+            let failed =
+                known.then(|| violated || limits.iter().any(|l| !l.passes(&trial.metric_bits)));
             let (_, w) = sampling.draw(run);
             joint.record(w, failed);
             for (m, l) in marginal.iter_mut().zip(limits) {
-                m.record(w, solved.then(|| !l.passes(&trial.metric_bits)));
+                m.record(
+                    w,
+                    (!trial.metric_bits.is_empty()).then(|| !l.passes(&trial.metric_bits)),
+                );
             }
             let bin = &mut bins[run as usize % 3];
             bin[0] += 1;
             bin[1] += usize::from(failed == Some(true));
-            bin[2] += usize::from(failed.is_none());
+            bin[2] += usize::from(!known);
         }
-        assertion_failed |= violations != 0 || unknown != 0;
+        solver_failures(i, solver_failed, runs);
         let estimate = joint.estimate(prop.veto);
-        let failures = joint.failures - unknown;
+        let failures = joint.failures;
         let (probability, reason, detail) = if scaled {
             let rates = bins.map(|[n, k, _]| k as f64 / n as f64);
-            let fit = extrapolate(rates).filter(|_| joint.failures == 0 && prop.veto.is_none());
+            let fit = extrapolate(rates).filter(|_| failures == 0 && prop.veto.is_none());
             let probability = fit.map(|[a, _, c]| (a - c).exp()).filter(|v| *v <= 1.);
             let reason = if failures > 0 {
                 Reason::SolverFailures
@@ -445,20 +482,16 @@ pub(super) fn high_sigma(
         } else {
             "verified"
         };
-        let why = if unknown > 0 {
-            Some("assertion_unknown")
-        } else {
-            reason.map(Reason::label)
-        };
+        let why = reason.map(Reason::label);
         veto = veto.or(why);
         let probability = number(probability);
         writeln!(
             csv,
-            "{i},{method},{status},{},{probability},{failures},{violations},{unknown}",
+            "{i},{method},{status},{},{probability},{solver_failed},{violations},{unknown}",
             why.unwrap_or("")
         )
         .unwrap();
-        rows.push(format!(r#"{{"point_index":{i},"corner":{},"temperature":{},"status":"{status}","reason":{},"p_hat":{probability},"solver_failures":{failures},"assertion_failures":{violations},"assertion_unknown":{unknown},{detail}}}"#,quoted(&p.corner.name),p.temperature,why.map_or_else(||"null".into(),quoted)));
+        rows.push(format!(r#"{{"point_index":{i},"corner":{},"temperature":{},"status":"{status}","reason":{},"p_hat":{probability},"solver_failures":{solver_failed},"assertion_failures":{violations},"assertion_unknown":{unknown},{detail}}}"#,quoted(&p.corner.name),p.temperature,why.map_or_else(||"null".into(),quoted)));
     }
     let specs = crate::quoted_list(specs);
     let status = if veto.is_some() {
@@ -472,10 +505,5 @@ pub(super) fn high_sigma(
         fp.base_seed,
         rows.join(",")
     );
-    Ok(Reports {
-        csv,
-        json,
-        inconclusive: veto,
-        assertion_failed,
-    })
+    Ok((csv, json, veto))
 }

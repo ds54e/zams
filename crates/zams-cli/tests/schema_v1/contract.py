@@ -81,21 +81,56 @@ def check_csv(data, table):
             compare(actual, "" if expected is None else expected, f"csv.rows[{i}].{name}")
 
 
-def run(argv, error=None):
-    result = subprocess.run([sys.argv[1], *argv], capture_output=True, timeout=30)
+def run(argv, error=None, *, exit_code=0):
+    groups = {
+        "dcmatch": ["mismatch", "dc"], "stbmatch": ["mismatch", "stb"],
+        "acmatch": ["mismatch", "ac"], "tranmatch": ["mismatch", "tran"],
+        "hbmatch": ["mismatch", "hb"], "gm-id": ["dc", "--gm-id"],
+        "tf": ["dc", "--tf"], "xf": ["ac", "--xf"], "pz": ["ac", "--pz"],
+        "soa": ["sim", "--soa"], "pac": ["pss", "--pac"],
+        "pnoise": ["pss", "--pnoise"], "fft": ["wave", "fft"], "four": ["wave", "four"],
+    }
+    command = [*groups.get(argv[0], [argv[0]]), *argv[1:]]
+    result = subprocess.run([sys.argv[1], *command], capture_output=True, timeout=30)
     if error is not None:
-        assert result.returncode == 1 and result.stdout == b"", result
+        assert result.returncode in (2, 3, 4), result
+        if argv[0] == "dc" and "json" in argv:
+            document = parse(result.stdout)
+            assert document["schema"] == "zams.result/2"
+            assert document["exit_code"] == result.returncode
+        else:
+            assert not result.stdout, result
         assert result.stderr.decode().splitlines()[-1] == f"zams: {error}", result
     else:
-        assert result.returncode == 0, result
+        assert result.returncode == exit_code, result
         assert result.stdout.endswith(b"\n"), result
     return result.stdout
+
+
+def unified(report):
+    document = parse(report)
+    assert document["schema"] == "zams.result/2" and document["exit_code"] == 0
+    assert not document["truncated"]
+    del document["provenance"]["threads"]
+    return document
+
+
+def table_fields(document):
+    run, = document["runs"]
+    table = run["table"]
+    assert table["total_rows"] == len(table["rows"]) and not table["truncated"]
+    result = {"columns": [c["name"] for c in table["columns"]], "rows": table["rows"]}
+    for field in ("measurements", "measurement_runs"):
+        if field in run:
+            result[field] = run[field]
+    return result
 
 
 def check(case):
     argv = case["argv"]
     if argv[0] == "soa":
-        actual = parse(run(argv))
+        monitors = case["json"] if isinstance(case["json"], list) else [case["json"]]
+        actual = parse(run(argv, exit_code=int(any(m["violated"] for m in monitors))))
         compare(actual, case["json"], "json")
         for monitor in actual if isinstance(actual, list) else [actual]:
             assert monitor["schema_version"] == 1
@@ -105,9 +140,31 @@ def check(case):
     budgets = (None,) if argv[0] in ("four", "fft", "sens") else ("1", "20")
     for threads in budgets:
         args = argv if threads is None else [*argv, "--threads", threads]
-        report = run([*args, *flag])
-        actual = parse(report)
-        assert actual["schema_version"] == 1
+        expected = case.get("json", {}).copy()
+        unresolved = argv[0] == "mc" and any("unresolved" in row for row in expected["rows"])
+        code = 5 if unresolved else 0
+        if argv[0] in ("cosim", "op", "dc", "tf", "gm-id", "sim"):
+            report = unified(run([*args, *(["--json"] if argv[0] == "cosim" else flag)]))
+            assert expected.pop("schema_version") == 1
+            if transient:
+                runs = []
+                for item in report["runs"]:
+                    row = item.copy()
+                    assert row.pop("analysis") == "tran"
+                    assert row.pop("index") == len(runs)
+                    assert row.pop("table") is None
+                    row.pop("metrics")
+                    coords = row.pop("coordinates")
+                    if coords:
+                        row["parameters"] = coords
+                    runs.append(row)
+                actual = {"runs": runs} if "runs" in expected else runs[0]
+            else:
+                actual = table_fields(report)
+        else:
+            report = run([*args, *flag], exit_code=code)
+            actual = parse(report)
+            assert actual["schema_version"] == 1
         if "orbit_samples" in case:
             # Check the complete large waveforms against CSV, plus their
             # independent period, swing and endpoint constraints.
@@ -121,17 +178,18 @@ def check(case):
             assert math.isclose(max(volts) - min(volts), case["swing_v"], rel_tol=1e-3)
             assert abs(volts[-1] - volts[0]) < 1e-6
         else:
-            compare(actual, case["json"], "json")
-        default = run(args)
+            compare(actual, expected, "json")
+        default = run(args, exit_code=code)
         if transient:
             check_csv(default, case["waveform"])
             with tempfile.TemporaryDirectory() as tmp:
                 dest = Path(tmp, "report.json")
                 assert run([*args, "--json-out", dest]) == default
-                assert dest.read_bytes() == report
+                compare(unified(dest.read_bytes()), report, "report")
         else:
             check_csv(default, actual)
-            assert run([*args, "--format", "csv"]) == default
+            if argv[0] != "cosim":
+                assert run([*args, "--format", "csv"], exit_code=code) == default
         if threads != "20":
             serial = report, default
         else:
@@ -144,9 +202,7 @@ def check_gm_id(library):
     for selection, devices in (([], ["mp", "mn"]), (["--instance", "MP"], ["mp"])):
         args = ["gm-id", "--netlist", "gm_id.sp", "--osdi", library, *selection]
         report = run([*args, "--format", "json"])
-        table = parse(report)
-        assert set(table) == {"schema_version", "columns", "rows"}
-        compare(table["schema_version"], 1.0, "schema_version")
+        table = table_fields(unified(report))
         compare(table["columns"], columns, "columns")
         expected = [[gate, dev] for gate in (1.0, 0.0, 0.75) for dev in devices]
         compare([row[:2] for row in table["rows"]], expected, "biases")

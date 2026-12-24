@@ -1,4 +1,4 @@
-use super::{evaluate, quoted, LoadedDeck, Monitor, Result};
+use super::{evaluate, quoted, verdict, LoadedDeck, Monitor, Result};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use zams_solve::{
@@ -259,22 +259,40 @@ pub(super) fn run(
         current,
         damage: Damage::default(),
     };
-    let (before, bad) = evaluate(&deck, fresh, monitors, Some(&mut exposure))?;
+    let (before, bad) = evaluate(
+        &deck,
+        fresh,
+        monitors,
+        Some(&mut exposure),
+        super::Scope::Point(0),
+    )?;
     let (d, delta) = exposure.damage.lifetime(lifetime, exposure.law.n)?;
     let shift = sign * delta;
     deck.age_threshold(device, shift)?;
-    let (after, aged_bad) = evaluate(&deck, deck.circuit()?, monitors, None)?;
+    let (after, aged_bad) = evaluate(
+        &deck,
+        deck.circuit()?,
+        monitors,
+        None,
+        super::Scope::Point(1),
+    )?;
     let resolved = exposure.time_resolved;
     let status = if resolved { "resolved" } else { "UNKNOWN" };
     writeln!(
-        std::io::stdout(),
+        crate::outcome::stdout(),
         r#"{{"schema":"zams.aging/1","device":{},"mechanism":"{mechanism}","note":"BTI recovery is unmodeled","time_resolved":{resolved},"status":"{status}","damage":{d},"delvto":{shift},"fresh":{before},"aged":{after}}}"#,
         quoted(device)
     )?;
     if !resolved {
-        return Err("aging damage UNKNOWN: unresolved transient drive".into());
+        return Err(
+            crate::Exit::Inconclusive.error("aging damage UNKNOWN: unresolved transient drive")
+        );
     }
-    bad.max(aged_bad).check()
+    verdict(
+        bad.filter(|(_, e)| *e == crate::Exit::Fail)
+            .or(aged_bad)
+            .or(bad),
+    )
 }
 
 #[cfg(test)]

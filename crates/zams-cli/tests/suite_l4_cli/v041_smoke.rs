@@ -239,7 +239,16 @@ R.load tap.v 0 1k
             ),
         );
         let reduce = |n, file| {
-            let out = bench.run(&["rc", "--netlist", spef, "--reduce", file, "--threads", n]);
+            let out = bench.run(&[
+                "pdk",
+                "rc",
+                "--netlist",
+                spef,
+                "--reduce",
+                file,
+                "--threads",
+                n,
+            ]);
             assert!(out.status.success(), "{out:?}");
             (out, fs::read(bench.0.join(file)).unwrap())
         };
@@ -314,6 +323,7 @@ module beta; alpha back(); endmodule";
 
     let compile = |top| {
         let args = [
+            "pdk",
             "compile",
             vams,
             "--top",

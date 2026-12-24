@@ -228,7 +228,7 @@ fn sibling(name: &str) -> Option<PathBuf> {
         .find(|path| executable(path))
 }
 
-fn on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn on_path(name: &str) -> Option<PathBuf> {
     let name = env_compat::executable_path(name);
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|dir| dir.join(&name))
@@ -236,7 +236,7 @@ fn on_path(name: &str) -> Option<PathBuf> {
         .and_then(|path| std::path::absolute(path).ok())
 }
 
-fn vvp_sibling(compiler: &Path) -> Option<PathBuf> {
+pub(crate) fn vvp_sibling(compiler: &Path) -> Option<PathBuf> {
     compiler
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())

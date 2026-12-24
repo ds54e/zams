@@ -12,7 +12,7 @@ pub(crate) use provenance::WireMap;
 use crate::{expr::scalar, Result};
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
 use zams_solve::CircuitBuilder;
@@ -2189,6 +2189,64 @@ impl Spef {
 }
 pub fn run(args: Vec<String>) -> Result<()> {
     reduction::run(args)
+}
+
+impl Network {
+    /// Collapse extraction taps only for reporting. The DC solve retains R.
+    pub(crate) fn cap_owners(
+        &self,
+        schematic: &zams_solve::Circuit,
+    ) -> Result<BTreeMap<String, String>> {
+        let names = self.circuit_names();
+        let mut parent: Vec<_> = (0..names.len() as u32).collect();
+        let mut ids = BTreeMap::new();
+        for (i, &name) in names.iter().enumerate() {
+            if let Some(other) = ids.insert(name, i as u32) {
+                parent[i] = other;
+            }
+        }
+        for (p, n) in self
+            .boundary_shorts
+            .iter()
+            .copied()
+            .chain(self.resistors.iter().map(|&(p, n, _)| (p, n)))
+        {
+            let a = find(&mut parent, p);
+            let b = find(&mut parent, n);
+            parent[a as usize] = b;
+        }
+        let mut roots = BTreeMap::new();
+        for (i, &name) in names.iter().enumerate() {
+            if let Some(node) = schematic.node(name) {
+                let root = find(&mut parent, i as u32);
+                if let Some((old, first)) = roots.insert(root, (node, name)) {
+                    if old != node {
+                        return Err(format!(
+                            "PEX resistance component joins schematic nets {first} and {name}"
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        for (i, &name) in names.iter().enumerate() {
+            roots
+                .entry(find(&mut parent, i as u32))
+                .or_insert((zams_solve::GROUND, name));
+        }
+        Ok(names
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| (name.into(), roots[&find(&mut parent, i as u32)].1.into()))
+            .collect())
+    }
+
+    pub(crate) fn capacitances(&self) -> impl Iterator<Item = (&str, &str, f64)> {
+        let names = self.circuit_names();
+        self.capacitors
+            .iter()
+            .map(move |&(p, n, c)| (names[p as usize], names[n as usize], c))
+    }
 }
 
 #[cfg(test)]

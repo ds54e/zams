@@ -57,11 +57,11 @@ pub(super) fn run(corners: &[super::Corner], jobs: usize) -> Result<()> {
     }
 
     writeln!(
-        std::io::stdout(),
+        crate::outcome::stdout(),
         "corner,vctrl_v,f0_hz,swing_vpp,amplitude_v,kvco_hz_per_v"
     )?;
     for rows in curves {
-        write!(std::io::stdout(), "{rows}")?;
+        write!(crate::outcome::stdout(), "{rows}")?;
     }
     Ok(())
 }

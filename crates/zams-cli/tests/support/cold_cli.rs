@@ -1,4 +1,6 @@
 //! A private working directory and empty data roots for each black-box test.
+#[path = "analysis_command.rs"]
+mod analysis_command;
 mod test_dir;
 use std::{
     env, fs,
@@ -19,7 +21,10 @@ impl Bench {
 
     pub fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zams"));
-        cmd.current_dir(&self.0).args(args).env_clear();
+        cmd.current_dir(&self.0)
+            .args(analysis_command::args(args[0]))
+            .args(&args[1..])
+            .env_clear();
         // Retain tool discovery and Windows runtime paths only.
         for key in ["PATH", "SystemRoot", "PATHEXT", "TEMP", "TMP"] {
             if let Some(value) = env::var_os(key) {

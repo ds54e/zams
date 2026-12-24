@@ -244,14 +244,13 @@ pub(crate) fn validate_models(deck: &LoadedDeck) -> Result<()> {
             })
         });
     if let Some((name, location)) = builtin {
-        return Err(crate::front::located_at(
+        return Err(crate::outcome::input(crate::front::located_at(
             location,
             format!(
                 "{}: built-in level-1 MOS (MOS1) does not support periodic or transient noise",
                 deck.display_name(name)
             ),
-        )
-        .into());
+        )));
     }
     Ok(())
 }

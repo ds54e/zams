@@ -445,6 +445,7 @@ impl PinBindings<'_> {
             b'x' => formals.ok_or("missing extraction cell ports")?.len(),
             b'y' => crate::touchstone::spice_args(args)?.pins.len(),
             b'm' | b'n' => mos_terminals(args)?,
+            b'j' => 3,
             b'q' => {
                 let mut fields = crate::front::grouped_fields(args, true)?;
                 if let Some(group) = fields
@@ -533,6 +534,7 @@ impl PinBindings<'_> {
             } else {
                 let labels: &[&str] = match kind {
                     b'm' | b'n' => &["d", "g", "s", "b"],
+                    b'j' => &["d", "g", "s"],
                     b'q' => &["c", "b", "e", "s"],
                     b'd' => &["a", "k"],
                     b'e' | b'g' | b's' => &["p", "n", "cp", "cn"],

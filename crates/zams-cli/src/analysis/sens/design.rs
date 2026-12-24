@@ -146,15 +146,18 @@ impl Request<'_> {
             if keys.is_some() {
                 return Err("UIC requires paired forward solves".into());
             }
-            zams_solve::Simulator::new(c, config, vec![], false)?
+            zams_solve::Simulator::new(c, config, vec![], false)
+                .map_err(crate::outcome::execution)?
         } else {
-            deck.resistances(&c)?.start(c, config, vec![])?
+            deck.resistances(&c)?
+                .start(c, config, vec![])
+                .map_err(crate::outcome::execution)?
         };
         if let Some(axes) = axes {
             let recording = AdjointTape::record(&mut sim, stop);
             work.accepted += sim.stats.accepted;
             work.rejected += sim.stats.rejected;
-            let tape = recording?;
+            let tape = recording.map_err(crate::outcome::execution)?;
             let mut names = Vec::new();
             let mut params = Vec::new();
             for (name, param) in axes.labels.into_iter().zip(axes.params) {
@@ -270,9 +273,11 @@ impl Request<'_> {
                     .cloned()
                     .map(AcMismatchParameter::Primitive)
                     .collect();
-                c.stb_mismatch(&grid, probe, &params, &[vec![(0, 1.)]], None, backend)?
+                c.stb_mismatch(&grid, probe, &params, &[vec![(0, 1.)]], None, backend)
+                    .map_err(crate::outcome::execution)?
             } else {
-                c.stb_values(&grid, probe, backend)?
+                c.stb_values(&grid, probe, backend)
+                    .map_err(crate::outcome::execution)?
             };
             return self
                 .probes
@@ -306,17 +311,26 @@ impl Request<'_> {
         let plain = |v| (v, Column::new());
         let start = Instant::now();
         let values = match self.analysis {
-            "dc" if grad => table(c.dc_design(&pairs, backend)?, false),
+            "dc" if grad => table(
+                c.dc_design(&pairs, backend)
+                    .map_err(crate::outcome::execution)?,
+                false,
+            ),
             "dc" => {
                 let x = deck
                     .resistances(&c)?
-                    .operating_point(&mut c, 0., None, None)?;
+                    .operating_point(&mut c, 0., None, None)
+                    .map_err(crate::outcome::execution)?;
                 Ok(pairs
                     .iter()
                     .map(|&(p, n)| plain(voltage(&x, p) - voltage(&x, n)))
                     .collect())
             }
-            "ac" if grad => table(c.ac_design(self.frequency()?, &pairs, backend)?, true),
+            "ac" if grad => table(
+                c.ac_design(self.frequency()?, &pairs, backend)
+                    .map_err(crate::outcome::execution)?,
+                true,
+            ),
             "ac" => Ok(c
                 .map_ac_frequencies(&[self.frequency()?], None, self.workers, backend, |pt| {
                     let v = |n: Node| {
@@ -330,7 +344,8 @@ impl Request<'_> {
                         .iter()
                         .map(|&(p, n)| plain((v(p) - v(n)).abs()))
                         .collect()
-                })?
+                })
+                .map_err(crate::outcome::execution)?
                 .remove(0)),
             "noise" if pairs.len() == 1 => {
                 let source = self
@@ -339,7 +354,8 @@ impl Request<'_> {
                     .ok_or("expected --source for noise")?;
                 if grad {
                     table(
-                        c.noise_sensitivity(&[self.frequency()?], pairs[0], None, backend)?,
+                        c.noise_sensitivity(&[self.frequency()?], pairs[0], None, backend)
+                            .map_err(crate::outcome::execution)?,
                         false,
                     )
                 } else {
@@ -350,7 +366,8 @@ impl Request<'_> {
                             source,
                             self.workers,
                             backend,
-                        )?[0]
+                        )
+                        .map_err(crate::outcome::execution)?[0]
                             .output_psd,
                     )])
                 }
@@ -648,10 +665,10 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         return Err("expected --probe".into());
     };
     req.probes = probe.split(';').map(str::trim).collect();
-    if req.analysis == "tran" && deck.soa.iter().any(|m| m.assertion) {
-        eprintln!("warning: sens --design skips .assert checks. Run sim --soa to enforce limits.");
-    }
     work.nanos[0] = start.elapsed().as_nanos();
+    // Only the requested design point is subject to deck limits. Perturbed
+    // points are internal to the derivative calculation.
+    crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
     let mut variables = Vec::new();
     let mut keys = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -785,6 +802,6 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         Status::Unknown,
         &payload,
     )?;
-    writeln!(std::io::stdout(), "{report}")?;
+    writeln!(crate::outcome::stdout(), "{report}")?;
     Ok(())
 }

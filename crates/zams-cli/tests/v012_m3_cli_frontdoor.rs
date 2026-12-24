@@ -67,9 +67,15 @@ fn success(output: Output) -> String {
 
 fn envelope(text: &str) -> json::Json {
     let report = json::parse(text);
-    assert_eq!(report["schema"].string(), "zams.result/1");
-    assert_eq!(report["zams_version"].string(), env!("CARGO_PKG_VERSION"));
-    assert!(matches!(report["effective"], json::Json::Object(_)));
+    assert_eq!(report["schema"].string(), "zams.result/2");
+    assert_eq!(
+        report["provenance"]["zams_version"].string(),
+        zams_cli::json_envelope::PACKAGE_VERSION
+    );
+    assert!(matches!(
+        report["summary"]["effective"],
+        json::Json::Object(_)
+    ));
     assert!(report["diagnostics"].array().is_empty());
     assert!(!report["runs"].array().is_empty());
     report
@@ -90,9 +96,9 @@ fn public_help_is_exact_and_works_before_or_after_operands() {
     assert_eq!(
         commands,
         [
-            "demo", "sim", "op", "dc", "ac", "noise", "stb", "sens", "char", "emir", "rf", "hb",
-            "sp", "pss", "pac", "pnoise", "xf", "pz", "cosim", "mc", "mismatch", "pvt", "check",
-            "compat", "why", "wave", "pdk"
+            "demo", "sim", "op", "dc", "ac", "noise", "stb", "sens", "char", "emir", "rf", "pss",
+            "hb", "sp", "cosim", "mc", "mismatch", "study", "check", "compat", "why", "wave",
+            "pdk"
         ]
     );
     let sim = b.run(&["sim", "--help"]);
@@ -132,7 +138,10 @@ fn grouped_modes_keep_the_existing_analysis_handlers() {
         ("ac", "--xf", "xf"),
         ("ac", "--pz", "pz"),
     ] {
-        assert_eq!(b.run(&[group, mode, "-h"]), b.run(&[command, "--help"]));
+        assert_eq!(b.run(&[group, mode, "-h"]), b.run(&[group, mode, "--help"]));
+        let retired = b.command().args([command, "--help"]).output().unwrap();
+        assert_eq!(retired.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&retired.stderr).contains(&format!("{group} {mode}")));
     }
     fs::write(
         b.0.join("draw.sp"),
@@ -143,7 +152,14 @@ fn grouped_modes_keep_the_existing_analysis_handlers() {
     assert!(table.contains("variance,sigma") && table.contains("variation"));
     assert_eq!(
         table,
-        b.run(&["dcmatch", "--netlist", "draw.sp", "--probe", "v(out)"])
+        b.run(&[
+            "mismatch",
+            "dc",
+            "--netlist",
+            "draw.sp",
+            "--probe",
+            "v(out)"
+        ])
     );
 }
 
@@ -154,7 +170,7 @@ fn demo_solves_the_divider_and_rc_in_memory() {
     assert!(text.contains("RC") && text.contains("divider") && text.contains(".meas"));
     let report = envelope(&b.run(&["demo", "--json"]));
     assert_eq!(report["command"].string(), "demo");
-    assert!(report["inputs"].array().is_empty());
+    assert!(report["summary"]["inputs"].array().is_empty());
     let runs = report["runs"].array();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0]["measurements"]["divider_v"].number(), 1.);
@@ -169,7 +185,7 @@ fn summary_and_batch_fallback_are_distinct() {
     let text = b.run(&["case.sp"]);
     assert!(text.contains(".meas last = 1.") && text.lines().count() < 5);
     let report = envelope(&b.run(&["case.sp", "--json"]));
-    assert_eq!(report["inputs"].array()[0].string(), "case.sp");
+    assert_eq!(report["summary"]["inputs"].array()[0].string(), "case.sp");
     let run = &report["runs"].array()[0];
     assert_eq!(run["points"].number(), 10001.);
     assert_eq!(run["measurements"]["last"].number(), 1.);
@@ -232,7 +248,12 @@ fn append_preserves_previous_bytes_and_late_failures_leave_them_untouched() {
     assert_eq!(out.status.code(), Some(4));
     let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
     assert!(!report["diagnostics"].array().is_empty());
-    assert_eq!(fs::read(file).unwrap(), pair);
+    // The failed second plot cannot discard the already committed OP.
+    assert_eq!(fs::read(file).unwrap(), before);
+    assert!(matches!(
+        report["artifacts"].array()[0]["complete"],
+        json::Json::False
+    ));
 }
 
 #[test]
@@ -332,12 +353,12 @@ fn deck_extensions_and_structured_errors() {
     assert!(b.run(&["a.scs"]).contains("tran"));
     for (args, code) in [
         (&["missing.sp", "--json"][..], 3),
-        (&["case.sp", "--json", "-r", "case.sp"][..], 5),
+        (&["case.sp", "--json", "-r", "case.sp"][..], 6),
     ] {
         let out = b.command().args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(code));
         let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(report["schema"].string(), "zams.result/1");
+        assert_eq!(report["schema"].string(), "zams.result/2");
         assert!(!report["diagnostics"].array().is_empty());
     }
     assert!(b.text("case.sp").contains(".op"));
@@ -348,9 +369,8 @@ fn deck_extensions_and_structured_errors() {
 fn xschem_launcher_forwards_raw_first_arguments() {
     let b = Bench::new();
     b.deck(".op\n.tran 1n 3n");
-    let launcher = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../integrations/xschem/zams-ngspice");
-    // With -b first the existing shell shim only accepts one deck argument.
+    let launcher = b.0.join("zams-ngspice");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_zams"), &launcher).unwrap();
     success(
         Command::new(launcher)
             .env("ZAMS_BIN", env!("CARGO_BIN_EXE_zams"))

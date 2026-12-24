@@ -1457,15 +1457,17 @@ impl Map {
 
 fn timing_check(j: &mut Json<'_>) -> Result<super::timing::Request> {
     let (mut name, mut data, mut clock) = (None, None, None);
-    let (mut setup, mut hold) = (0., 0.);
+    let (mut setup, mut hold) = (None, None);
+    let mut report_only = false;
     let (mut data_edge, mut clock_edge) = (None, Some(true));
     j.object(|key, j| {
         match key {
             "name" => name = Some(j.string()?),
             "data" => data = Some(j.string()?),
             "clock" => clock = Some(j.string()?),
-            "setup_ps" => setup = j.nonnegative()?,
-            "hold_ps" => hold = j.nonnegative()?,
+            "setup_ps" => setup = Some(j.nonnegative()?),
+            "hold_ps" => hold = Some(j.nonnegative()?),
+            "report_only" => report_only = j.boolean()?,
             "clock_edge" | "data_edge" => {
                 let dir = match j.string()?.as_str() {
                     "rising" => Some(true),
@@ -1493,6 +1495,7 @@ fn timing_check(j: &mut Json<'_>) -> Result<super::timing::Request> {
         ],
         edges: [data_edge, clock_edge],
         limits_ps: [setup, hold],
+        report_only,
     })
 }
 

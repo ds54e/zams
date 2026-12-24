@@ -214,7 +214,7 @@ hb1 hb fund=1M harms=3
     for invalid in [false, true] {
         if invalid {
             b.write(file, &b.read(file).replace("param=rval", "param=dc"));
-            b.run(&["dc", "--netlist", file], 1);
+            b.run(&["dc", "--netlist", file], 3);
         }
         for (args, lines) in [
             (&["ac", "--netlist", file, "--probe", "v(out)"][..], 3),
@@ -285,8 +285,8 @@ R1 in 0 foo
 ]}
 "#,
     );
-    let result = b.json(&["check", "--manifest", "m.json", "--json"], 1);
-    let cases = result["cases"].array();
+    let result = b.json(&["check", "--manifest", "m.json", "--json"], 3);
+    let cases = result["summary"]["cases"].array();
     assert_eq!(cases.len(), 4);
     for (case, (status, reason)) in cases.iter().zip([
         ("FAIL", ".meas vm = "),
@@ -350,17 +350,19 @@ write out.raw v(out)
 fn issue_793_missing_files_are_json_input_errors() {
     let b = Bench::new();
     for (args, file, code) in [
-        (&["compat", "nofile.sp", "--json"][..], "nofile.sp", 2),
+        (&["compat", "nofile.sp", "--json"][..], "nofile.sp", 3),
         (
             &["check", "--manifest", "nofile.json", "--json"],
             "nofile.json",
-            2,
+            3,
         ),
         (&["nofile.sp", "--json"], "nofile.sp", 3),
     ] {
         let r = b.json(args, code);
-        assert_eq!(r["schema"].string(), "zams.result/1");
-        assert!(r["diagnostics"].array()[0].string().contains(file));
+        assert_eq!(r["schema"].string(), "zams.result/2");
+        assert!(r["diagnostics"].array()[0]["message"]
+            .string()
+            .contains(file));
         assert!(r["runs"].array().is_empty());
     }
 }
@@ -428,14 +430,16 @@ dcop dc
             &["sim", "--netlist", "mos1_trannoise.sp", "--probe", "v(d)"][..],
         ),
         (
-            "bjt_kf_noise.sp",
-            "unsupported BJT flicker noise (kf, af)",
-            &["noise", "--netlist", "bjt_kf_noise.sp"][..],
-        ),
-        (
             "mos1_pnoise.sp",
             "MOS1) does not support periodic or transient noise",
-            &["pnoise", "--netlist", "mos1_pnoise.sp", "--period", "1u"],
+            &[
+                "pss",
+                "--pnoise",
+                "--netlist",
+                "mos1_pnoise.sp",
+                "--period",
+                "1u",
+            ],
         ),
         (
             "spectre_stat.scs",
@@ -451,15 +455,17 @@ dcop dc
             ],
         ),
     ] {
-        assert!(b.run(args, 1).1.contains(reason));
-        assert!(b.run(&["compat", file], 1).0.contains(reason));
-        let r = b.json(&["compat", file, "--json"], 1);
-        assert_eq!(r["status"].string(), "unsupported");
-        assert!(r["cards"]
+        assert!(b.run(args, 3).1.contains(reason));
+        assert!(b.run(&["compat", file], 3).0.contains(reason));
+        let r = b.json(&["compat", file, "--json"], 3);
+        assert_eq!(r["summary"]["status"].string(), "unsupported");
+        assert!(r["summary"]["cards"]
             .array()
             .iter()
             .any(|c| c["diagnostic"].string().contains(reason)));
     }
+    b.run(&["noise", "--netlist", "bjt_kf_noise.sp"], 0);
+    b.run(&["compat", "bjt_kf_noise.sp"], 0);
     for (file, card) in [
         ("bjt_kf_noise.sp", ".noise"),
         ("mos1_pnoise.sp", ".pnoise"),
@@ -508,7 +514,7 @@ R2 out 0 1k
         ])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.status.code(), Some(6), "{output:?}");
     assert!(String::from_utf8(output.stdout)
         .unwrap()
         .contains("sweep 0"));
@@ -517,7 +523,7 @@ R2 out 0 1k
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let out = b.command().args(args).stdout(writer).output().unwrap();
-        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(out.status.code(), Some(6), "{out:?}");
         assert!(out.stderr.is_empty(), "{out:?}");
     }
     b.write("warning.sp", "* warnings\n.option savecurrent\nV1 in 0 1\nR1 in out 1k\nC1 out 0 1p ic=0.2\n.tran 1n 2n\n.end\n");
@@ -556,7 +562,7 @@ R2 out 0 1k
                 .unwrap();
             let out = b.command().args(args).stdout(full).output().unwrap();
             let err = String::from_utf8(out.stderr).unwrap();
-            assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+            assert_eq!(out.status.code(), Some(6), "{args:?}: {err}");
             assert!(
                 err.contains("zams: ") && err.contains("os error 28") && !err.contains("panicked"),
                 "{err}"
@@ -603,7 +609,8 @@ fn issue_797_early_reader_cannot_mask_a_failed_command() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    // The writer can finish before grep closes the pipe, or observe EPIPE.
+    assert!(matches!(out.status.code(), Some(1 | 6)), "{out:?}");
     for args in [
         &["check", "--manifest", "m.json"][..],
         &["compat", "bad.sp"],
@@ -621,7 +628,7 @@ fn issue_797_early_reader_cannot_mask_a_failed_command() {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let out = b.command().args(args).stdout(writer).output().unwrap();
-        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(out.status.code(), Some(6), "{out:?}");
         assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
     }
 }
@@ -687,9 +694,9 @@ write alter_op2.raw v(out)
         ("ctrl_alter_let.sp", "v(out) * 2", "@r1[bogus]", "bogus"),
     ] {
         b.write("invalid.sp", &b.read(file).replace(old, new));
-        let r = b.json(&["compat", "invalid.sp", "--json"], 1);
+        let r = b.json(&["compat", "invalid.sp", "--json"], 3);
         assert!(
-            r["cards"]
+            r["summary"]["cards"]
                 .array()
                 .iter()
                 .any(|c| c["diagnostic"].string().contains(missing)),
@@ -748,7 +755,7 @@ R2 out 0 1k
                 n,
                 "--profile",
             ],
-            i32::from(n == "257"),
+            if n == "257" { 2 } else { 0 },
         );
         if n == "257" {
             assert!(err.contains("--threads requires an integer from 1 through 256 or auto"));

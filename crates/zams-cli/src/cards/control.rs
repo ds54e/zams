@@ -158,20 +158,7 @@ impl ControlState {
     }
 }
 
-/// One vocabulary for dot cards, control commands and native batch analyses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Analysis {
-    Op,
-    Dc,
-    Ac,
-    Noise,
-    Sp,
-    Tran,
-    Tf,
-    Sens,
-    Four,
-}
-
+use super::{vocabulary, Analysis};
 #[derive(Clone, Copy)]
 pub(crate) enum Directive {
     Execute(Analysis),
@@ -183,25 +170,17 @@ pub(crate) enum Directive {
 }
 impl Directive {
     pub fn parse(name: &str) -> Self {
-        use Analysis::*;
-        match lowercase(name.trim_start_matches('.')).as_ref() {
-            "op" => Self::Execute(Op),
-            "dc" => Self::Execute(Dc),
-            "ac" => Self::Execute(Ac),
-            "noise" => Self::Execute(Noise),
-            "sp" => Self::Execute(Sp),
-            "tran" => Self::Execute(Tran),
-            "tf" => Self::Execute(Tf),
-            "sens" => Self::Execute(Sens),
-            "four" | "fourier" => Self::Execute(Four),
+        use vocabulary::{Disposition, Scope};
+        let name = lowercase(name.trim_start_matches('.'));
+        match name.as_ref() {
             "meas" | "measure" => Self::Measure,
             "control" => Self::Marker,
             "run" => Self::Run,
-            "xf" | "pz" | "stb" | "hb" | "pss" | "pac" | "pnoise" | "hbnoise" | "hbac" | "pxf"
-            | "envlp" | "disto" | "fft" | "mc" | "dcmatch" | "acmatch" | "tranmatch"
-            | "stbmatch" | "hbmatch" => Self::Reject,
-            // The front end validates all other device and configuration cards.
-            _ => Self::Configure,
+            _ => match vocabulary::spice(&name, Scope::Card) {
+                Some(Disposition::Execute(k)) => Self::Execute(k),
+                Some(Disposition::Reject(_)) => Self::Reject,
+                _ => Self::Configure,
+            },
         }
     }
 
@@ -227,7 +206,7 @@ fn analysis(name: &str) -> bool {
         | Directive::Marker => false,
         Directive::Execute(_) => true,
         // These commands also have a standalone reader outside batch mode.
-        Directive::Reject => matches!(lowercase(name).as_ref(), "xf" | "pz" | "stb" | "hb"),
+        Directive::Reject => name.eq_ignore_ascii_case("pz"),
     }
 }
 
@@ -671,7 +650,12 @@ fn solver_settings(args: &str, set: bool, invocation: Invocation) -> Result<(Str
                 settings.push((key.into_owned(), Some((*v).to_owned())));
             }
             ("sqrnoise", [_]) if invocation.sequential => settings.push((key.into_owned(), None)),
-            ("savecurrent", [_]) => solver.push("savecurrent"),
+            (name, [flag])
+                if super::vocabulary::spice(name, super::vocabulary::Scope::Option)
+                    == Some(super::vocabulary::Disposition::BareFlag) =>
+            {
+                solver.push(*flag)
+            }
             ("filetype", [_, "=", kind]) => {
                 let (kind, tail) = super::file_arg(kind)?;
                 if !tail.is_empty() || !matches!(lowercase(kind).as_ref(), "ascii" | "binary") {
@@ -700,9 +684,7 @@ fn solver_settings(args: &str, set: bool, invocation: Invocation) -> Result<(Str
             {
                 return Err(format!("invalid maxord={order}: expected 1 or 2").into());
             }
-            (name, _)
-                if crate::front::solver_option(name) || matches!(name, "wnflag" | "res2dw") =>
-            {
+            (name, _) if crate::front::solver_option(name) => {
                 if setting.len() == 1 && !matches!(name, "savecurrents" | "trannoise_flicker") {
                     return Err(format!("missing {key} option value").into());
                 }

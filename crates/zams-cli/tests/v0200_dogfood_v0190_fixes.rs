@@ -170,7 +170,7 @@ endmodule
                 "--digital-backend",
                 "verilator",
             ],
-            1,
+            3,
         );
         assert!(err.contains("two-state") && err.contains(reason), "{err}");
     }
@@ -246,7 +246,7 @@ R1 a 0 1k
 ",
     );
     for path in ["absent/file.raw", "absent/file.json", "absent/file.zwf"] {
-        let (_, err) = b.run(&["a.sp", "-o", path], 5);
+        let (_, err) = b.run(&["a.sp", "-o", path], 6);
         assert!(err.contains(path), "{err}");
     }
 }
@@ -396,7 +396,7 @@ Imax=1 A
             if hci {
                 // A second drain load invalidates the ammeter proof.
                 b.write("a.sp", &deck.replace(".end", "Rload d 0 10k\n.end"));
-                assert!(b.run(&aged, 1).0.contains(r#""time_resolved":false"#));
+                assert!(b.run(&aged, 5).0.contains(r#""time_resolved":false"#));
             }
         }
     }
@@ -539,10 +539,10 @@ R1 b 0 1k
         ),
     ] {
         let b = Bench::new(deck);
-        let (out, _) = b.run(&["compat", "a.sp", "--analysis", analysis, "--json"], 1);
+        let (out, _) = b.run(&["compat", "a.sp", "--analysis", analysis, "--json"], 3);
         let j = json::parse(&out);
-        assert_eq!(j["status"].string(), "unsupported");
-        assert_eq!(j["unsupported_count"].number(), 1.);
+        assert_eq!(j["summary"]["status"].string(), "unsupported");
+        assert_eq!(j["summary"]["unsupported_count"].number(), 1.);
         assert!(out.contains(&format!(r#""element":"{name}","analysis":"{analysis}""#)));
     }
 }
@@ -558,7 +558,7 @@ fn transmission_line_support_for_sens_and_pz() {
             "* cable\nV1 src 0 AC 1\nRsrc src a 50\n{line}\nRload b 0 50\n.end\n"
         ));
         let refused = |analysis: &str| {
-            let (out, _) = b.run(&["compat", "a.sp", "--analysis", analysis, "--json"], 1);
+            let (out, _) = b.run(&["compat", "a.sp", "--analysis", analysis, "--json"], 3);
             assert!(out.contains(&format!(
                 r#""code":"TLINE_UNSUPPORTED","element":"{name}","analysis":"{analysis}""#
             )), "{out}");
@@ -567,7 +567,7 @@ fn transmission_line_support_for_sens_and_pz() {
         let sens = ["sens", "a.sp", "--probe", "v(b)", "--start", "6e8"];
         if name == "t1" {
             refused("sens");
-            let (_, err) = b.run(&sens, 1);
+            let (_, err) = b.run(&sens, 3);
             assert!(err.contains("TLINE_UNSUPPORTED"), "{err}");
         } else {
             b.ok(&["compat", "a.sp", "--analysis", "sens"]);
@@ -662,7 +662,7 @@ R1 a 0 1k
     ] {
         b.write("gold.csv", s);
         assert_eq!(
-            json::parse(&b.run(&args, code).0)["cases"].array()[0]["status"].string(),
+            json::parse(&b.run(&args, code).0)["summary"]["cases"].array()[0]["status"].string(),
             status
         );
     }
@@ -683,7 +683,7 @@ R1 a 0 1k
     let mut args = vec!["sens", "a.sp", "--analysis", "tran", "--probe", "v(a)"];
     assert!(b.run(&args, 1).1.contains(".assert violated"));
     args.extend(["--design", "drive"]);
-    assert!(b.run(&args, 0).1.contains("skips .assert"));
+    assert!(b.run(&args, 1).1.contains(".assert violated"));
 }
 
 #[test]
@@ -711,6 +711,7 @@ fn issue_845_companion_versions_match_cli() {
     let b = Bench::new("");
     let out = b.ok(&["--version"]);
     let version = out.trim().strip_prefix("zams ").unwrap();
+    assert_eq!(version, include_str!("../../../VERSION"));
     for manifest in [
         include_str!("../../../tools/zams-cosim-runner-core/Cargo.toml"),
         include_str!("../../../tools/zams-cosim-celox/Cargo.toml"),
@@ -720,15 +721,19 @@ fn issue_845_companion_versions_match_cli() {
             .lines()
             .find_map(|line| line.strip_prefix("version = "))
             .unwrap();
-        assert_eq!(declared.trim_matches('"'), version);
+        assert_eq!(declared.trim_matches('"'), env!("CARGO_PKG_VERSION"));
     }
 }
 
 #[test]
 fn issue_846_thread_help_matches_limit() {
     let b = Bench::new("");
-    for cmd in ["check", "cosim", "pvt"] {
-        let help = b.ok(&[cmd, "--help"]);
+    for cmd in [
+        &["check", "--help"][..],
+        &["cosim", "--help"],
+        &["study", "sim", "--help"],
+    ] {
+        let help = b.ok(cmd);
         assert!(help
             .lines()
             .any(|line| line.contains("--threads") && line.contains("1..256")));

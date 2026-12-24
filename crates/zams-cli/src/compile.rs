@@ -14,7 +14,7 @@ use std::process::Command;
 use zams_solve::{fnv1a, FNV_OFFSET};
 use zams_vams::{compile_vams_for_osdi, ElaborateOptions};
 
-const HELP: &str = "Usage: zams compile FILE.vams [--cache-dir DIR] [--top MODULE]
+const HELP: &str = "Usage: zams pdk compile FILE.vams [--cache-dir DIR] [--top MODULE]
   --vams FILE   Alternative to the positional input
   --cache-dir DIR      Overrides ZAMS_CACHE_DIR (default: zams/osdi under XDG_CACHE_HOME, Windows LOCALAPPDATA or ~/.cache)
   --openvaf-bin FILE   Select the compiler (overrides ZAMS_OPENVAF_BIN)
@@ -282,11 +282,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         ],
     )?
     else {
-        writeln!(std::io::stdout(), "{HELP}")?;
+        writeln!(crate::outcome::stdout(), "{HELP}")?;
         return Ok(());
     };
     writeln!(
-        std::io::stdout(),
+        crate::outcome::stdout(),
         "{}",
         tool_path(&build_cached(&flags, true)?.path).display()
     )?;

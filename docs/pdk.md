@@ -2,6 +2,9 @@
 
 ## Do this first
 
+For prebuilt models, start with [installed models](#installed-models). The
+following tools are for maintainers building the libraries.
+
 1. Build locally on Linux x86_64. Archive signing still uses test keys.
 2. Install Bash, curl, tar, Git, SHA-256 tools, the OpenVAF LLVM runtime, a C toolchain with an ELF linker, make, readline development headers and Python 3.9+.
 3. Build from source in a writable directory. Setup verifies [pinned inputs](../scripts/osdi-inputs.sha256). Rerun `--check-only` to check files and hashes without downloading.
@@ -21,16 +24,47 @@ Load only trusted native libraries. Follow [SECURITY.md](../SECURITY.md) and ret
 
 ## Installed models
 
+Install a trusted engine archive first. Then run
+`zams pdk install sky130 --from-archive zams-pdk-sky130.tar.gz`.
+The three portable kits use [embedded SHA-256 pins](../crates/zams-cli/pdk/archives.lock).
+Supply `--sha256 HEX` for another trusted build. Reinstall a pinned kit
+with `zams pdk install sky130 --offline`. Extraction needs tar and gzip.
+Installation and doctor require no Python, compiler or OpenVAF.
+With the pinned tarball beside the executable, `zams pdk install sky130`
+finds it by name. For a server, use `zams pdk install sky130 --url "$url"`.
+
+The `zams.osdi-bundle/2` host manifest lists `engines` by filename stem.
+Every engine entry includes `osdi_minor` (integer), `noise_typed` (boolean)
+and `noise_laws` (array of strings). The list must match the engines present.
+A BSIM4-only target supports SKY130 and GF180MCU. SG13G2 needs `psp103`
+and optionally `vbic_1p3` for HBTs. A missing required engine gives
+`MODEL_UNAVAILABLE` and exit 3, even if an old engine remains cached.
+
+Portable archives use the same schema with `target` set to `any`, a
+`kit`, an `index`, the required `engines` and per-file `entries` containing
+`path`, `sha256` and optional `size_bytes`. These install cards without
+probing native code or changing the active engine generation.
+Maintainers can run `python3.12 crates/zams-cli/pdk/stage.py --pack sky130 ROOT zams-pdk-sky130.tar.gz --bipolar-overlay`
+on a broad tree. The overlay supplies missing four-terminal bipolar models,
+the HVT varactor and the corrected ESD include. It uses typical bipolar
+parameters for mixed MOS corners. Omit the overlay on a complete index.
+For GF180MCU, pass the directory containing `sm141064.ngspice` to
+`stage.py --pack gf180mcu ROOT zams-pdk-gf180mcu.tar.gz`. For SG13G2,
+use `stage.py --pack sg13g2 ROOT zams-pdk-sg13g2.tar.gz` with the directory
+containing `cornerMOSlv.lib`. Compare the printed hashes with the lock file.
+
 | Input | Command | Dependencies and effect |
 | --- | --- | --- |
 | Trusted local archive | `zams pdk install --from-archive "$archive" --sha256 "$digest"` | Python-free. Verify archive bytes with Rust SHA-256 and extract with system tar |
 | Trusted remote archive | `zams pdk install --url "$url" --sha256 "$digest"` | Python-free. Also needs curl. Supply the digest independently |
-| Named kit | `zams pdk install sg13g2 --from "$ZAMS_OSDI_DIR"` | Offline Python staging. Also supports sky130, gf180mcu, bsim4-ecl, vbic and asap7 |
+| Named kit | `zams pdk install sg13g2 --from "$ZAMS_OSDI_DIR"` | Offline Rust staging of prebuilt models. Also supports sky130, gf180mcu, bsim4-ecl, vbic and asap7 |
 | Diagnose | `zams pdk doctor --format json` | Inspect `tools` and `pdks` separately for missing engines, cards or digest failures |
 
 Each run selects one generation under
 `$XDG_DATA_HOME/zams/osdi` (normally `~/.local/share/zams/osdi`).
-Install, doctor and rollback accept `--dest DIR`. The `current` and
+Install, doctor and rollback accept `--dest DIR`. For a custom root, pass
+`--dest DIR` to both archive installs. Cards go under `DIR/pdk`. Set
+`ZAMS_OSDI_DIR` to the absolute root for simulation. The `current` and
 `previous` pointers are regular SHA-256 files. Reinstall to repair them.
 
 Archive targets are `linux-x86_64`, `linux-aarch64`, `windows-x86_64` and
@@ -76,18 +110,28 @@ Named installation without `--from` looks for `$ZAMS_OSDI_DIR`, then `third_part
 ### Offline checksum sidecars
 
 - For a prebuilt library in `osdi/` or at bundle root, supply a root `pdk_manifest.json` with exactly one matching `osdi_libraries` entry (`file` basename and `sha256`), or an adjacent `<model>.osdi.sha256` containing just 64 hexadecimal digits. If both exist, both must match.
-- Distribute cached Berkeley libraries with `bsim4_ecl.osdi.sources.sha256` beside them. The digest covers the adapter C file, shim header, preparation script and upstream hash list. A mismatch triggers an offline rebuild even with preserved timestamps. Older bundles fall back to checkout timestamps and any prior source digest cached for identical library bytes.
-- Rebuilding BSIM4 requires Python 3.9+, a C99 compiler, ELF linker, pinned `osdi.h` and `tarballs/ngspice-47.tar.gz` on Linux. For SG13G2 the offline builder verifies OpenVAF-R, `psp103.va` and its includes against the embedded `osdi-inputs.sha256` before cache reuse or compilation.
+- Use the maintainer toolchain to rebuild stale engines before distribution. The installer only consumes prebuilt engines.
 
 ## Bind cards and engines
 
 | Kit | Deck selection | Engine and scope |
 | --- | --- | --- |
 | [ASAP7](../crates/zams-cli/pdk/ASAP7.md) | `.lib asap7 tt` | BSIM-CMG, predictive, not silicon-correlated |
-| SKY130 | `.lib sky130 tt` | `bsim4_ecl.osdi` for nfet_01v8 and pfet_01v8. Use `.options scale=1u` for dimensions given in micrometres |
+| SKY130 | `.lib sky130 tt` | `bsim4_ecl.osdi` for 1.8 V, LVT, HVT and 5 V MOS. The broad tree also includes bipolar, poly resistor and MIM cards. Use `.options scale=1u` for dimensions given in micrometres |
 | GF180MCU | `.lib gf180mcu typical` | `bsim4_ecl.osdi` for binned 3.3 V MOS |
 | IHP SG13G2 | `.lib sg13g2 mos_tt` | `psp103.osdi`, PSP103VA. Check channel `ids` versus terminal `ide` |
 | ISHI-kai OpenRule1um | External NMOS/PMOS cards with `LEVEL=8` | Supply `bsim3v3.osdi` separately. [Illustrative inverter](../examples/xschem/openrule1um_bsim3v3_inv.spice) |
+
+For the GF180MCU typical corner, set `.param fnoicor=0` before the
+`.lib` line unless your design settings already provide that noise selector.
+For SKY130 sheet resistors that specify a width correction on each side,
+use `.options res2dw=1`.
+
+The SKY130 `res_high_po_0p35` model has a known small-signal difference.
+At 27 °C in TT with `l=2` and 1 V bias, Zams gives 363.32 µS at 1 kHz,
+matching ngspice-47’s DC slope. Its AC result is 370.52 µS because
+ngspice-47 reverses the sign of `d/dx pow(x,3)` for `x<0`. It also
+omits the poly thermal noise that Zams includes.
 
 `$PDK_ROOT` points to the PDK installation and `$PDK` names the kit. For example, `.lib "$PDK_ROOT/$PDK/libs.tech/ngspice/sky130.lib.spice" tt` selects local cards. Local files take precedence over kit shortcuts. Explicit `--osdi FILE` or deck `pre_osdi` takes precedence over automatic engine selection. Use `zams pdk inspect --osdi FILE` to list native outputs and `zams op --netlist FILE --op-info` to check the actual binding. For Verilog-AMS see [connectrules](cosim.md#verilog-ams-connectrules-and-cycle-checks).
 

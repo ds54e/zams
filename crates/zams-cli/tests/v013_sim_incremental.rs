@@ -249,7 +249,7 @@ fn verify_cold_rejects_a_one_ulp_prefix_error_with_a_valid_checksum() {
         "{failure:?}"
     );
     assert!(stderr(&failure).contains("verify_cold_0_ulp=false"));
-    assert!(failure.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failure.stdout).contains(r#""status":"ERROR""#));
 }
 
 #[test]

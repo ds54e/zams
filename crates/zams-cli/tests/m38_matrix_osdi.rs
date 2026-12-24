@@ -95,7 +95,7 @@ fn pss_nport_pulse_reports_truncation() {
             "{err}"
         );
     }
-    let pac = b.ok("pac --period 1u --probe v(out) --frequency 123k --harmonics 7");
+    let pac = b.ok("pss --pac --period 1u --probe v(out) --frequency 123k --harmonics 7");
     let row = numbers(&pac);
     assert!((row[3] - 5. / 6.).abs() < 1e-12 && (row[5] - row[3]).abs() < 1e-12);
 }
@@ -149,8 +149,8 @@ fn shooting_accepts_constant_pwl_supply() {
     b.write("deck.sp", &src);
     for (analysis, cmd) in [
         ("pss", "pss --probe v(out)"),
-        ("pac", "pac --probe v(out) --frequency 123k"),
-        ("pnoise", "pnoise --probe v(out) --frequency 123k"),
+        ("pac", "pss --pac --probe v(out) --frequency 123k"),
+        ("pnoise", "pss --pnoise --probe v(out) --frequency 123k"),
         ("pstb", "stb --periodic"),
     ] {
         let compat = b.run(&format!(
@@ -167,7 +167,7 @@ fn shooting_accepts_constant_pwl_supply() {
     for cmd in [
         "hb",
         "pss --period 1u",
-        "pnoise --period 1u --frequency 123k",
+        "pss --pnoise --period 1u --frequency 123k",
     ] {
         let out = b.run(&format!("{cmd} --netlist deck.sp --probe v(out)"));
         assert!(
@@ -387,10 +387,13 @@ fn compat_matrix_equals_execution() {
         ("stbmatch", "mismatch stb"),
         ("hb", "hb --probe v(out)"),
         ("pss", "pss --period 1u --probe v(out)"),
-        ("pac", "pac --period 1u --frequency 123k --probe v(out)"),
+        (
+            "pac",
+            "pss --pac --period 1u --frequency 123k --probe v(out)",
+        ),
         (
             "pnoise",
-            "pnoise --period 1u --frequency 123k --probe v(out)",
+            "pss --pnoise --period 1u --frequency 123k --probe v(out)",
         ),
     ];
     let mut misses = Vec::new();
@@ -568,7 +571,7 @@ fn signed_install_rejects_substitution() {
     }
     let archive = concat!(
         "zams-osdi-bundle-v",
-        env!("CARGO_PKG_VERSION"),
+        include_str!("../../../VERSION"),
         "-linux-x86_64.tar.gz"
     );
     b.write(archive, "fixture");

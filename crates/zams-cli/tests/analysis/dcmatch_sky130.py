@@ -28,7 +28,7 @@ def run(*args, cwd=None):
     return result.stdout
 
 def both(cmd, *opts):
-    args = [cli, cmd, "--netlist", "dut.scs", "--osdi", library, *opts]
+    args = [cli, *(("mismatch", cmd[:-5]) if cmd.endswith("match") else (cmd,)), "--netlist", "dut.scs", "--osdi", library, *opts]
     with ThreadPoolExecutor(max_workers=2) as pool:
         serial, parallel = pool.map(lambda n: run(*args, "--threads", n), ("1", "20"))
     assert serial == parallel, cmd

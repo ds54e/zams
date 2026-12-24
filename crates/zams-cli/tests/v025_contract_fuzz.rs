@@ -17,16 +17,14 @@ fn rejects_unknown_malformed_and_duplicate_input_versions() {
         "null",
         r#"2,"schema_version":1"#,
     ] {
-        for (args, fields, code) in [
+        for (args, fields) in [
             (
                 &["check", "--manifest", "input.json", "--json"][..],
                 r#""cases":[{"name":"a","netlist":"a.sp"}]"#,
-                2,
             ),
             (
                 &["cosim", "--ie-report", "--connect", "input.json"],
                 r#""auto_connect":false,"d2a":[{"port":"p","node":"p"}]"#,
-                1,
             ),
         ] {
             fs::write(
@@ -39,7 +37,7 @@ fn rejects_unknown_malformed_and_duplicate_input_versions() {
                 .args(args)
                 .output()
                 .unwrap();
-            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            assert_eq!(out.status.code(), Some(3), "{out:?}");
             assert!(
                 String::from_utf8_lossy(&out.stderr).contains("schema_version"),
                 "{out:?}"

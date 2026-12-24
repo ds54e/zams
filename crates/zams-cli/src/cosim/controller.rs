@@ -27,7 +27,7 @@ pub(super) struct Controller {
     pub(super) companion: bool,
     single_celox_sv: bool,
     check_processes: bool,
-    program: PathBuf,
+    pub(super) program: PathBuf,
     source_args: Vec<OsString>,
     top: String,
     inputs: Option<String>,

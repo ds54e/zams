@@ -40,7 +40,12 @@ impl Destination {
         })
     }
 
-    pub fn publish_all(mut outputs: Vec<Self>) -> Result<()> {
+    pub(crate) fn commit(self) -> Result<()> {
+        drop(self.file);
+        Ok(fs::rename(self.stage.0.join("plots.raw"), self.path)?)
+    }
+
+    pub fn publish_prefix(mut outputs: Vec<Self>, complete: bool) -> Result<()> {
         // A run-specific request may have missed every point. Check the
         // entire batch before replacing even the first destination.
         for output in &mut outputs {
@@ -51,7 +56,8 @@ impl Destination {
         }
         for output in outputs {
             drop(output.file);
-            fs::rename(output.stage.0.join("plots.raw"), output.path)?;
+            fs::rename(output.stage.0.join("plots.raw"), &output.path)?;
+            crate::outcome::artifact(&output.path, &output.path, complete)?;
         }
         Ok(())
     }

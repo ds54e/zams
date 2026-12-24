@@ -7,6 +7,7 @@ pub mod fst;
 pub mod json_envelope;
 pub mod numeric;
 mod paths;
+pub mod pdk_cards;
 pub mod pdk_install;
 pub mod phase_counters;
 pub mod publish;

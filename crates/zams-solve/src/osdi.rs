@@ -1984,6 +1984,26 @@ impl Circuit {
         x: &[f64],
         names: [&str; N],
     ) -> Result<[Option<f64>; N]> {
+        self.read_opvars(instance, x, names, true)
+    }
+
+    /// Like dc_opvars, with nulls for non-finite optional scalar outputs.
+    pub fn info_opvars<const N: usize>(
+        &self,
+        instance: usize,
+        x: &[f64],
+        names: [&str; N],
+    ) -> Result<[Option<f64>; N]> {
+        self.read_opvars(instance, x, names, false)
+    }
+
+    fn read_opvars<const N: usize>(
+        &self,
+        instance: usize,
+        x: &[f64],
+        names: [&str; N],
+        strict: bool,
+    ) -> Result<[Option<f64>; N]> {
         if x.len() != self.core.init.len() {
             return Err(error("DC opvar bias has the wrong dimension"));
         }
@@ -2003,7 +2023,12 @@ impl Circuit {
             .iter()
             .map(|&row| x[row as usize])
             .collect();
-        arena.dc_opvars(&local, names).map_err(native_error)
+        if strict {
+            arena.dc_opvars(&local, names)
+        } else {
+            arena.info_opvars(&local, names)
+        }
+        .map_err(native_error)
     }
 
     /// PSP103 exports vdss and ide (total drain current). Its polarity-normalized
@@ -7020,16 +7045,19 @@ struct StrictDevice {
 
 impl StrictDevice {
     fn berkeley(info: zams_osdi::ModelInfo<'_>) -> bool {
+        // prepare_bsim4_ecl.py appends seven ngspice readouts after the
+        // original correlation slots. Accept only the two known layouts.
+        let mut tail = info.opvars.iter().rev().map(|v| v.name.as_str());
+        let readouts = [
+            "ng_cgdo", "ng_cgso", "ng_cgg", "ng_vbs", "ng_vds", "ng_vgs", "ng_id",
+        ];
+        if tail.clone().take(readouts.len()).eq(readouts) {
+            tail.by_ref().take(readouts.len()).for_each(drop);
+        }
         info.version == zams_osdi::AbiVersion::V0_4
             && info.name == "bsim4_ecl"
             && !info.uses_abstime
-            && info
-                .opvars
-                .iter()
-                .rev()
-                .take(4)
-                .map(|v| v.name.as_str())
-                .eq(["corl_mode", "corl_tau", "corl_g", "corl_d"])
+            && tail.take(4).eq(["corl_mode", "corl_tau", "corl_g", "corl_d"])
     }
 
     // Only the configured toolchain can attest to the adapter's state layout.
@@ -15604,8 +15632,12 @@ mod tests {
                     reduced_newton: true,
                     ..bsim4_config(h)
                 };
-                let b = Simulator::new(c.clone(), config.clone(), vec![], true)?;
+                let mut b = Simulator::new(c.clone(), config.clone(), vec![], true)?;
                 let mut a = Simulator::new(c, config, vec![], true)?;
+                // Cold starts isolate native arenas. Explicitly exercise a
+                // sibling workspace on the same freshly initialized pool.
+                assert!(!Arc::ptr_eq(&bsim4_pool(&a), &bsim4_pool(&b)));
+                b.circuit.workspace = a.circuit.fresh_workspace();
                 assert!(!Arc::ptr_eq(&a.circuit.workspace, &b.circuit.workspace));
                 let shared = bsim4_pool(&a);
                 assert!(Arc::ptr_eq(&shared, &bsim4_pool(&b)));

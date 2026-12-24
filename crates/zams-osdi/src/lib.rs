@@ -18,6 +18,7 @@
 //! at the same bias for periodic and clocked noise evaluation.
 pub mod abi;
 mod arena;
+pub use arena::opvars::PinStamp;
 pub mod binning;
 mod error;
 mod library;

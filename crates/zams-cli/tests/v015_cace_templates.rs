@@ -153,8 +153,11 @@ fn measurement(log: &str, name: &str) -> f64 {
 fn batch_launcher_reproduces_the_transient_export() {
     use std::fmt::Write;
 
-    let launcher = Path::new(CACE).join("../xschem/zams-ngspice");
-    let batch = run(Command::new(launcher).env("ZAMS_BIN", ZAMS).arg("-b"));
+    let dir = test_dir::create("cace batch");
+    let launcher = dir.join("zams-ngspice");
+    std::os::unix::fs::symlink(ZAMS, &launcher).unwrap();
+    let batch = run(Command::new(launcher).arg("-b"));
+    fs::remove_dir_all(dir).unwrap();
     let direct = run(Command::new(ZAMS).args(["sim", "--netlist"]));
     // The control block exports .tran before running AC.
     assert_eq!(batch.0, direct.0, "transient wrdata must match at 0 ULP");

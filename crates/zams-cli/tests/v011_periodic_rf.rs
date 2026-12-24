@@ -1,4 +1,6 @@
 //! Differential forced shooting (#393) and RF-port conversion gain (#481).
+#[path = "support/analysis_command.rs"]
+mod analysis_command;
 use std::{
     f64::consts::TAU,
     fs,
@@ -20,7 +22,8 @@ fn run(deck: &str, args: &[&str]) -> Output {
     fs::write(dir.join(name), deck).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_zams"))
         .current_dir(&dir)
-        .args(args)
+        .args(analysis_command::args(args[0]))
+        .args(&args[1..])
         .args(["--netlist", name, "--format", "json"])
         .output()
         .unwrap();

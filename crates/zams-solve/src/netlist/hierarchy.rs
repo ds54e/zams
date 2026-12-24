@@ -1008,7 +1008,17 @@ impl<'a> Elaborator<'a> {
                 let mut params = model_params(rest)?;
                 let native = !matches!(
                     card.model_type.as_str(),
-                    "d" | "c" | "r" | "res" | "sw" | "csw" | "npn" | "pnp" | "ltra" | "mtl"
+                    "d" | "c"
+                        | "r"
+                        | "res"
+                        | "sw"
+                        | "csw"
+                        | "npn"
+                        | "pnp"
+                        | "njf"
+                        | "pjf"
+                        | "ltra"
+                        | "mtl"
                 );
                 let bounds = if native {
                     Bin::take_bounds(name, &mut params, &scope)
@@ -1045,7 +1055,7 @@ impl<'a> Elaborator<'a> {
                     } else if (card.is_mos1()
                         || matches!(
                             card.model_type.as_str(),
-                            "d" | "npn" | "pnp" | "c" | "r" | "res"
+                            "d" | "npn" | "pnp" | "njf" | "pjf" | "c" | "r" | "res"
                         ))
                         && card.value("tnom").is_none()
                     {
@@ -1057,6 +1067,8 @@ impl<'a> Elaborator<'a> {
                     card.mos1_model([crate::GROUND; 4], crate::CircuitBuilder::DEFAULT_GMIN)
                         .map_err(|e| super::located(source.as_ref(), e))?;
                 }
+                card.validate_jfet()
+                    .map_err(|e| super::located(source.as_ref(), e))?;
                 if super::BjtType::from_model(&card.model_type).is_some() {
                     card.bjt_model()
                         .map_err(|e| super::located(source.as_ref(), e))?;
@@ -1280,6 +1292,7 @@ fn primitive_card(card: &Card) -> bool {
             | b'g'
             | b'd'
             | b'q'
+            | b'j'
             | b's'
             | b'n'
             | b'm'
@@ -1700,6 +1713,18 @@ fn card(
                 sweep,
             });
         }
+        (".stb" | "stb", [positive, negative, scale, fields @ ..])
+            if negative.starts_with(['v', 'V']) =>
+        {
+            deck.stb = Some(super::StbSweep {
+                probe: format!(
+                    "{},{}",
+                    scope.probe(positive, &deck.expansion.paths),
+                    scope.probe(negative, &deck.expansion.paths)
+                ),
+                sweep: frequency_sweep(scale, fields, scope)?,
+            });
+        }
         (".stb" | "stb", [probe, scale, fields @ ..]) => {
             deck.stb = Some(super::StbSweep {
                 probe: scope.probe(probe, &deck.expansion.paths),
@@ -2072,6 +2097,8 @@ fn primitive(
     let count = match kind {
         b's' | b't' | b'e' | b'g' => 4,
         b'o' => w.len().saturating_sub(1),
+        b'j' if grouped.is_none_or(|n| n == 3) && w.len() >= 4 => 3,
+        b'j' => return Err(error("JFET requires D G S model")),
         b'q' => super::bjt_pin_count(
             w,
             grouped,
@@ -2290,6 +2317,17 @@ fn primitive(
                 return Err(error(format!("unknown inline parameter {k}")));
             }
         }
+        (b'j', [model, rest @ ..]) => {
+            e.push(
+                scope
+                    .model(model)
+                    .map_err(|_| error(format!("unknown JFET model {model}")))?
+                    .into(),
+            );
+            let (params, copies) = super::jfet_args(rest, m, |v| scope.num(v))?;
+            e.extend(params);
+            m = copies;
+        }
         (b'q', [model, area] | [model, _, "=", area]) => {
             e.push(scope.model(model)?.into());
             e.push(
@@ -2373,12 +2411,13 @@ fn primitive(
     // A bare diode must retain its implicit thermal voltage until stamping.
     // Exporters must write its separate multiplier. Named diodes carry M in args.
     // Resolve switch defaults and line models per instance at stamp time.
-    let multiplier =
-        if matches!(kind, b'i' | b'q' | b's' | b't' | b'o') || (kind == b'd' && e.is_empty()) {
-            m
-        } else {
-            1.
-        };
+    let multiplier = if matches!(kind, b'i' | b'j' | b'q' | b's' | b't' | b'o')
+        || (kind == b'd' && e.is_empty())
+    {
+        m
+    } else {
+        1.
+    };
     Ok((
         SpiceElement {
             location: source.cloned(),

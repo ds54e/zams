@@ -36,7 +36,7 @@ Static inspection exits successfully after reporting its findings. A failed live
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| crate::help::is_help(a)) {
-        writeln!(std::io::stdout(), "{HELP}")?;
+        writeln!(crate::outcome::stdout(), "{HELP}")?;
         return Ok(());
     }
     if args.iter().any(|a| a == "--spec") {
@@ -70,7 +70,7 @@ fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
         |_| Ok("--netlist"),
     )?
     else {
-        writeln!(std::io::stdout(), "{HELP}")?;
+        writeln!(crate::outcome::stdout(), "{HELP}")?;
         return Ok(());
     };
     if flags.get("--format").is_some_and(|s| s != "json") {
@@ -89,7 +89,11 @@ fn execute(args: Vec<String>, report: &mut report::Report) -> Result<()> {
     } else {
         live.then_some("tran")
     };
+    crate::outcome::phase(crate::Exit::Input);
     let (mut cards, parasitics) = load_inputs(path, &flags, false, mode)?;
+    if live {
+        crate::outcome::phase(crate::Exit::Exec);
+    }
     // Diagnostic replay rewrites the analysis cards and may report any site.
     cards.materialize_runs();
     let result = if schedule {
@@ -165,7 +169,10 @@ fn evaluate(
     };
     inspect(&mut deck, flags, Solve::Selected(analysis), time, report)?;
     if live && !report.enabled {
-        writeln!(std::io::stdout(), "Live {analysis:?} solve completed.")?;
+        writeln!(
+            crate::outcome::stdout(),
+            "Live {analysis:?} solve completed."
+        )?;
     }
     Ok(())
 }
@@ -497,26 +504,26 @@ fn inspect_deck(
         ConstraintAnalysis::Jump | ConstraintAnalysis::Transient => c.transient_path_witness(),
     };
     let conflict = c.ideal_constraint_conflict(t, analysis);
-    writeln!(std::io::stdout(), "{analysis:?} at t={t} s")?;
+    writeln!(crate::outcome::stdout(), "{analysis:?} at t={t} s")?;
     if let Some(names) = &floating {
         writeln!(
-            std::io::stdout(),
+            crate::outcome::stdout(),
             "singular matrix: no DC path to ground at {names}"
         )?;
     }
     if let Some(detail) = &structural {
         writeln!(
-            std::io::stdout(),
+            crate::outcome::stdout(),
             "{detail}\n{}",
             c.structural_origins(detail, pattern, t)
         )?;
     }
     if let Some(detail) = &conflict {
-        writeln!(std::io::stdout(), "{detail}")?;
+        writeln!(crate::outcome::stdout(), "{detail}")?;
     }
     if floating.is_none() && structural.is_none() && conflict.is_none() {
         writeln!(
-            std::io::stdout(),
+            crate::outcome::stdout(),
             "No structural or ideal-conflict witness found."
         )?;
     }

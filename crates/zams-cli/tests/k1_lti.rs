@@ -1,3 +1,5 @@
+#[path = "support/analysis_command.rs"]
+mod analysis_command;
 #[path = "k1_lti/diff_stb.rs"]
 mod diff_stb;
 #[path = "support/osdi_dir.rs"]
@@ -47,7 +49,8 @@ impl Bench {
         fs::write(self.0.join("test.sp"), body).unwrap();
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&self.0)
-            .args([cmd, "--netlist", "test.sp"])
+            .args(analysis_command::args(cmd))
+            .args(["--netlist", "test.sp"])
             .args(flags)
             .output()
             .unwrap()
@@ -230,7 +233,8 @@ fn frequency_worker_limits_apply_to_noise_and_stability() {
         for workers in ["0", "257", "many"] {
             let out = Command::new(env!("CARGO_BIN_EXE_zams"))
                 .current_dir(&bench.0)
-                .args([command, "--netlist", "test.sp", "--threads", workers])
+                .args(analysis_command::args(command))
+                .args(["--netlist", "test.sp", "--threads", workers])
                 .output()
                 .unwrap();
             assert!(!out.status.success());

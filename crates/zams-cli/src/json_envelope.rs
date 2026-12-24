@@ -7,8 +7,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// First field of a version-one JSON report or standalone telemetry object.
 pub const JSON_V1_PREFIX: &str = r#""schema_version":1,"#;
 pub const SCHEMA_VERSION: &str = "zams.envelope/1";
-pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
-const UNITS: &str = r#"{"time":"s","frequency":"Hz","voltage":"V","current":"A","resistance":"ohm","capacitance":"F","inductance":"H","power":"W","temperature":"K"}"#;
+pub const PACKAGE_VERSION: &str = include_str!("../../../VERSION");
+const UNITS: &str = r#"{"time":"s","frequency":"Hz","voltage":"V","current":"A","resistance":"ohm","capacitance":"F","inductance":"H","power":"W","temperature":"degC"}"#;
 
 /// Shared fields for flat v1 reports. Preserve command-specific status
 /// labels (including why's refusal) and compat's numeric-only schema.

@@ -1,0 +1,746 @@
+//! Shared-draw studies with raw capture ledgers and read-only reduction.
+use super::*;
+use zams_cli::cosim_config::reader::Json;
+#[path = "study/manifest.rs"]
+mod manifest;
+use manifest::*;
+#[path = "study/calc.rs"]
+mod calc;
+#[path = "study/capture.rs"]
+mod capture;
+#[path = "study/reduce.rs"]
+mod reduce;
+#[path = "study/storage.rs"]
+mod storage;
+use crate::{cosim::Session, quoted};
+use std::{fs, process::ExitCode};
+use storage::{Location, Snapshot};
+use zams_cli::campaign::LedgerReader;
+
+const HELP: &str = "Usage: zams study run STUDY.json --out DIR [--resume] [--threads N]
+       zams study report DIR [--specs FILE]
+       zams study replay DIR --test T --point P --run R
+Run a zams.study/1 manifest with shared process and mismatch draws.
+Report reads locked captures without solving. Supply a spec array or revised manifest.
+Replay compares one zero-based trial, including its status and binary64 words.
+Exit 0 for pass, 1 for failed specs, 2 for usage, 3 for input and 5 for unresolved results.";
+
+type Grids = Vec<Vec<f64>>;
+struct Bench {
+    deck_flags: Flags,
+    corner: Corner,
+    inputs: Vec<(String, crate::deck::Inputs)>,
+    session: Option<Session>,
+}
+struct Job<'a> {
+    test: &'a Test,
+    bench: &'a Bench,
+    plans: &'a [DeckPlan<'a>],
+    index: usize,
+    grids: Grids,
+    inputs: BTreeSet<PathBuf>,
+    peer: Option<(Session, crate::digital::PreparedSv)>,
+}
+
+fn path(base: &Path, name: &str) -> Result<String> {
+    Ok(base
+        .join(name)
+        .to_str()
+        .ok_or("non-UTF8 input path")?
+        .to_owned())
+}
+fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
+    let mut flags = t.options.clone();
+    for key in [
+        "--sv",
+        "--veryl",
+        "--config",
+        "--connect",
+        "-f",
+        "--digital-bin",
+    ] {
+        if let Some(v) = flags.get_mut(key) {
+            *v = path(base, v)?
+        }
+    }
+    flags.insert("--netlist".into(), path(base, &t.netlist)?);
+    flags.insert("--campaign".into(), String::new());
+    flags.insert("--analysis".into(), t.analysis.clone());
+    flags.insert("--param-seed".into(), s.seed.to_string());
+    flags.insert("--threads".into(), "1".into());
+    if s.variation != "all" {
+        flags.insert("--variation".into(), s.variation.clone());
+    }
+    if !s.temps.is_empty() {
+        flags.insert(
+            "--temp".into(),
+            s.temps
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    for (key, values) in &s.sets {
+        crate::collect_override(
+            &mut flags,
+            "--set".into(),
+            &format!("{key}={}", values.join(",")),
+        )?;
+    }
+    let corners = s
+        .corners
+        .iter()
+        .map(|pair| {
+            let (name, file) = pair.split_once('=').ok_or("expected NAME=FILE corner")?;
+            Ok(format!("{name}={}", path(base, file)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut benches = Vec::new();
+    for mut corner in parse_corners(&flags, corners)? {
+        let flags = &mut corner.flags;
+        let mut deck_flags = flags.clone();
+        deck_flags.remove("--top");
+        let (inputs, session) = if t.analysis == "cosim" {
+            let probes = t
+                .capture
+                .iter()
+                .filter(|c| c.kind == "scalar")
+                .map(|c| c.probe.as_str())
+                .collect::<Vec<_>>();
+            if !probes.is_empty() {
+                flags.insert("--probe".into(), probes.join(","));
+            }
+            let clock = crate::cosim::Clock::from_flags(flags)?;
+            let (map, inputs) = crate::cosim::read_project(
+                flags,
+                &[],
+                &deck_flags,
+                |island, (cards, rc), map, needs| {
+                    let config = cards.cosim_config.clone();
+                    let probe = if needs {
+                        let plan = DeckPlan::new(&cards, &deck_flags, rc.clone())?;
+                        let deck = plan.nominal_point(0, &plan.models)?;
+                        Some(deck.node_probe(island, |name, builder| {
+                            map.bind_drivers(name, builder, 0)?;
+                            Ok(())
+                        })?)
+                    } else {
+                        None
+                    };
+                    Ok(((cards, rc), config, probe))
+                },
+            )?;
+            let session = Session::new(flags, map, clock.quantum.seconds(), clock)?;
+            (inputs, Some(session))
+        } else {
+            let analysis = if t.analysis == "pss" {
+                "tran"
+            } else {
+                &t.analysis
+            };
+            let (mut cards, rc) = crate::deck::load_inputs(
+                Path::new(&flags["--netlist"]),
+                flags,
+                false,
+                Some(analysis),
+            )?;
+            cards.scalar_dc = analysis == "dc";
+            (vec![(String::new(), (cards, rc))], None)
+        };
+        benches.push(Bench {
+            deck_flags,
+            corner,
+            inputs,
+            session,
+        });
+    }
+    Ok(benches)
+}
+
+type Sites = BTreeMap<u64, String>;
+fn prepare<'a>(
+    s: &Study,
+    t: &'a Test,
+    b: &'a Bench,
+    plans: &'a [DeckPlan<'a>],
+    index: usize,
+    sites: &mut Option<Sites>,
+) -> Result<(Job<'a>, Location)> {
+    let mut decks = vec![];
+    let mut inputs = BTreeSet::new();
+    let mut libraries = Vec::new();
+    let mut found = Sites::new();
+    let prefix = format!("{}.", s.dut);
+    let mut has_dut = false;
+    for (plan, (name, _)) in plans.iter().zip(&b.inputs) {
+        let at = if plan.template.point_count() == 1 {
+            0
+        } else {
+            index
+        };
+        let ledger = crate::front::DrawLedger::default();
+        let deck = plan.frozen_trial(at, &ledger)?;
+        let draws = ledger.sites();
+        has_dut |= draws
+            .device_owner
+            .values()
+            .any(|owner| owner == &s.dut || owner.starts_with(&prefix));
+        has_dut |= deck.element_names().any(|e| e.starts_with(&prefix));
+        // Global parameters and process draws can feed the DUT without
+        // having a device owner. Compare their keys across benches too.
+        found.extend(draws.labels);
+        inputs.extend(deck.inputs.iter().cloned());
+        libraries.extend(deck.libraries.iter().cloned());
+        decks.push((name.clone(), deck));
+    }
+    if !has_dut || sites.as_ref().is_some_and(|expected| *expected != found) {
+        return Err(format!(
+            "{}: missing DUT {} or differing draw site keys: {found:?}",
+            t.name, s.dut
+        )
+        .into());
+    }
+    sites.get_or_insert(found);
+    let deck = &decks[0].1;
+    let temperature = deck
+        .options
+        .get("temp")
+        .map_or(Ok(27.), |v| crate::expr::scalar(v))?;
+    let mut overrides = BTreeMap::new();
+    for ((_, (source, _)), (_, deck)) in b.inputs.iter().zip(&decks) {
+        for set in &source.sets {
+            overrides.insert(set.name.clone(), set.initial.to_string());
+        }
+        for (key, value) in &deck.coordinates {
+            if key != "temp"
+                && !plans[0]
+                    .template
+                    .dc_curve(index)?
+                    .is_some_and(|(axis, _)| key == axis)
+            {
+                overrides.insert(key.clone(), value.to_string());
+            }
+        }
+    }
+    let (_, (source, _)) = &b.inputs[0];
+    let mut files = ordered_inputs(&b.corner, source, &inputs, &libraries)?;
+    let grids = t.grids(deck)?;
+    let flags = &b.corner.flags;
+    if let Some(session) = &b.session {
+        files.extend(session.study_inputs(flags)?);
+    }
+    let fp =
+        PointFingerprint::compute(&files, &libraries, &b.corner.name, temperature, &overrides)?;
+    for (_, (source, _)) in &b.inputs {
+        source.verify_campaign_sources(&fp)?;
+    }
+    let location = Location {
+        corner: b.corner.name.clone(),
+        temperature,
+        overrides,
+        files: fp.input_hashes().to_vec(),
+        libraries: libraries.len(),
+    };
+    let peer = if let Some(settings) = &b.session {
+        let session = settings.for_decks(&mut decks)?;
+        session.bind(&decks, flags, false, 0)?;
+        let runner = session.prepare_sv(flags, &[])?;
+        Some((session, runner))
+    } else {
+        None
+    };
+    inputs.extend(libraries);
+    Ok((
+        Job {
+            test: t,
+            bench: b,
+            plans,
+            index,
+            grids,
+            inputs,
+            peer,
+        },
+        location,
+    ))
+}
+
+struct Replay<'a> {
+    name: &'a str,
+    point: usize,
+    run: u64,
+    result: &'a mut Option<Trial>,
+    grids: &'a Grids,
+}
+
+fn execute(
+    s: &Study,
+    base: &Path,
+    dir: &Path,
+    resume: bool,
+    threads: usize,
+    replay: Option<Replay>,
+) -> Result<Vec<Snapshot>> {
+    let tests = s
+        .tests
+        .iter()
+        .filter(|t| replay.as_ref().is_none_or(|r| r.name == t.name))
+        .collect::<Vec<_>>();
+    let benches = tests
+        .iter()
+        .map(|t| load(s, t, base))
+        .collect::<Result<Vec<_>>>()?;
+    let plans = benches
+        .iter()
+        .flatten()
+        .map(|b| {
+            b.inputs
+                .iter()
+                .map(|(_, (cards, rc))| DeckPlan::new(cards, &b.deck_flags, rc.clone()))
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut plans = plans.iter();
+    let mut batches = vec![];
+    let mut snapshots = vec![];
+    let mut sites = None;
+    let mut words = 0u64;
+    // Finish cross-test validation before the first campaign is opened.
+    for (test, benches) in tests.iter().zip(&benches) {
+        let mut jobs = vec![];
+        let mut snapshot = Snapshot::default();
+        for b in benches {
+            let p = plans.next().unwrap();
+            let indices = p[0].template.scalar_points()?;
+            crate::limits::trials(jobs.len() + indices.len(), s.runs)?;
+            for index in indices {
+                let (job, location) = prepare(s, test, b, p, index, &mut sites)?;
+                if jobs.is_empty() {
+                    snapshot.grids = job.grids.clone()
+                } else if snapshot.grids != job.grids {
+                    return Err("capture grid differs across points".into());
+                }
+                let width = test.validate_grids(&job.grids)?;
+                words += width as u64 * s.runs.next_multiple_of(CHUNK_TRIALS as u64);
+                if words > 1 << 26 {
+                    return Err("study exceeds 2^26 capture words".into());
+                }
+                jobs.push(job);
+                snapshot.points.push(location);
+            }
+        }
+        snapshots.push(snapshot);
+        batches.push(jobs);
+    }
+    storage::coordinates(&snapshots)?;
+    if let Some(r) = replay {
+        let job = batches[0].get_mut(r.point).ok_or("unknown point")?;
+        job.grids.clone_from(r.grids);
+        *r.result = Some(job.trial(r.run)?);
+        return Ok(snapshots);
+    }
+    fs::create_dir_all(dir.join("tests")).map_err(crate::outcome::output)?;
+    for ((test, jobs), snapshot) in tests.iter().zip(batches).zip(&snapshots) {
+        let path = dir.join("tests").join(&test.name);
+        let fp = snapshot.fingerprint(s, test)?;
+        let points = snapshot.verify()?;
+        let existing = resume && path.join("campaign.json").exists();
+        let run = |path: &Path, resume: bool| -> Result<()> {
+            let mut campaign = Campaign::open(path, &fp, &points, resume)
+                .map_err(|e| campaign_error(e, resume))?;
+            solve(&mut campaign, &jobs, &fp.metric_names, s.runs, threads)?;
+            campaign.verify_inputs_unchanged()?;
+            campaign.close().map_err(crate::outcome::output)
+        };
+        match run(&path, existing) {
+            Err(e)
+                if existing
+                    && matches!(
+                        e.downcast_ref::<CampaignError>(),
+                        Some(CampaignError::FingerprintChanged(_))
+                    ) =>
+            {
+                // Capture schema changes require a fresh campaign. Keep the
+                // previous one intact until the replacement has been synced.
+                for entry in fs::read_dir(&path)? {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_file()
+                        || !matches!(
+                            entry.file_name().to_str(),
+                            Some("trials.zlg" | "campaign.json" | ".campaign.lock")
+                        )
+                    {
+                        return Err("cannot replace a campaign containing unrelated files".into());
+                    }
+                }
+                let stage = crate::Scratch::in_dir(path.parent().unwrap())?;
+                let new = stage.0.join("new");
+                run(&new, false)?;
+                let old = stage.0.join("old");
+                fs::rename(&path, &old)?;
+                if let Err(e) = fs::rename(new, &path) {
+                    fs::rename(old, &path)?;
+                    return Err(e.into());
+                }
+            }
+            result => result?,
+        }
+    }
+    Ok(snapshots)
+}
+
+fn same_inputs(a: &Study, b: &Study) -> bool {
+    a.seed == b.seed
+        && a.runs == b.runs
+        && a.variation == b.variation
+        && a.dut == b.dut
+        && a.temps == b.temps
+        && a.corners == b.corners
+        && a.sets == b.sets
+        && a.tests.len() == b.tests.len()
+        && a.tests.iter().zip(&b.tests).all(|(a, b)| {
+            a.name == b.name
+                && a.netlist == b.netlist
+                && a.analysis == b.analysis
+                && a.capture == b.capture
+                && a.options == b.options
+        })
+}
+
+fn revised(mut original: Study, src: &str) -> Result<Study> {
+    let mut j = Json::new(src, "study specs");
+    if j.rest().starts_with('[') {
+        original.specs = limits(&mut j)?;
+    } else {
+        let mut full = false;
+        let mut extra = false;
+        let mut specs = None;
+        j.object(|k, j| {
+            match k {
+                "schema" => {
+                    full = true;
+                    j.string()?;
+                }
+                "specs" => specs = Some(limits(j)?),
+                _ => {
+                    extra = true;
+                    j.skip_value(16)?
+                }
+            }
+            Ok(())
+        })?;
+        if full {
+            let updated = Study::parse(src)?;
+            if !same_inputs(&original, &updated) {
+                return Err("study inputs or captures changed, use study run --resume".into());
+            }
+            return Ok(updated);
+        }
+        if extra {
+            return Err("unknown specs field".into());
+        }
+        original.specs = specs.ok_or("missing specs")?;
+    }
+    if !j.rest().is_empty() {
+        return Err("trailing data after study specs".into());
+    }
+    original.validate_specs()?;
+    Ok(original)
+}
+pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
+    if args.iter().any(|a| crate::help::is_help(a)) {
+        writeln!(
+            crate::outcome::stdout(),
+            "{HELP}\n\nUse study sim|pss|mc --help for corners and campaigns."
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let [cmd, input, rest @ ..] = args else {
+        return Err(HELP.into());
+    };
+    let allowed: &[&str] = match cmd.as_str() {
+        "run" => &["--out", "--resume", "--threads"],
+        "report" => &["--specs"],
+        "replay" => &["--test", "--point", "--run"],
+        _ => return Err(HELP.into()),
+    };
+    let flags = crate::parse_flags(rest.iter().cloned(), allowed)?.ok_or(HELP)?;
+    let get = |k| flags.get(k).ok_or_else(|| format!("missing {k}"));
+    let dir = Path::new(if cmd == "run" { get("--out")? } else { input });
+    crate::outcome::phase(crate::Exit::Input);
+    let (path, mut s, snapshots) = if cmd == "run" {
+        let path = Path::new(input).canonicalize()?;
+        let src = fs::read_to_string(&path)?;
+        let study = Study::parse(&src)?;
+        let resume = flags.contains_key("--resume");
+        if !resume && dir.join("study.lock.json").exists() {
+            return Err("study exists, use --resume".into());
+        }
+        let threads = crate::analysis::threads(&flags)?;
+        if resume && dir.join("study.lock.json").exists() {
+            let (previous, old, snapshots) = storage::read(dir)?;
+            // Reuse the exact solved grids even when a revised mask drops
+            // breakpoints. A new unsolved frequency needs a capture edit.
+            if path == previous && same_inputs(&old, &study) {
+                if let Some(readers) = storage::complete_readers(dir, &study, &snapshots)? {
+                    for t in &study.tests {
+                        writeln!(
+                            std::io::stderr(),
+                            "study {}: solved_chunks=0 spot_checks=0",
+                            t.name
+                        )?;
+                    }
+                    if old != study {
+                        storage::save(dir, &path, &src, &snapshots)?;
+                    }
+                    return reduce::report(&study, &snapshots, &readers, dir);
+                }
+            }
+        }
+        let snapshots = execute(&study, path.parent().unwrap(), dir, resume, threads, None)?;
+        storage::save(dir, &path, &src, &snapshots)?;
+        (path, study, snapshots)
+    } else {
+        storage::read(dir)?
+    };
+    if cmd == "report" {
+        if path.exists() {
+            s = revised(s, &fs::read_to_string(&path)?)?;
+        }
+        if let Some(specs) = flags.get("--specs") {
+            s = revised(s, &fs::read_to_string(specs)?)?;
+        }
+        writeln!(
+            std::io::stderr(),
+            "study: elaborations=0 solves=0 solved_chunks=0 spot_checks=0"
+        )?;
+    }
+    let readers = storage::readers(dir, &s, &snapshots)?;
+    if cmd == "replay" {
+        let name = get("--test")?;
+        let i = s
+            .tests
+            .iter()
+            .position(|t| t.name == *name)
+            .ok_or("unknown test")?;
+        let point = crate::integer(get("--point")?)?;
+        let run = crate::integer(get("--run")?)?;
+        if run >= s.runs || point >= snapshots[i].points.len() {
+            return Err("invalid replay coordinates".into());
+        }
+        let trial = stored(&readers[i], point, run)?;
+        let mut result = None;
+        execute(
+            &s,
+            path.parent().ok_or("missing study path")?,
+            dir,
+            false,
+            1,
+            Some(Replay {
+                name,
+                point,
+                run,
+                result: &mut result,
+                grids: &snapshots[i].grids,
+            }),
+        )?;
+        if result.as_ref() != Some(trial) {
+            writeln!(
+                std::io::stderr(),
+                "study replay: trial mismatch for {name} point {point} run {run}"
+            )?;
+            return Ok(ExitCode::FAILURE);
+        }
+        writeln!(
+            crate::outcome::stdout(),
+            "replay matched status={:?} words={}",
+            trial.status,
+            trial.metric_bits.len()
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    reduce::report(&s, &snapshots, &readers, dir)
+}
+fn stored(reader: &LedgerReader, p: usize, r: u64) -> Result<&Trial> {
+    let n = CHUNK_TRIALS as u64;
+    reader
+        .chunk(p as u32, (r / n) as u32)
+        .and_then(|chunk| chunk.get((r % n) as usize))
+        .ok_or_else(|| "missing requested trial".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn spectrum_folds_harmonics_without_integer_differencing() -> Result<()> {
+        let x = (0..256)
+            .map(|k| {
+                let p = f64::from(k) * std::f64::consts::TAU / 256.;
+                4. + 0.25 * (61. * p).sin() + 0.00025 * (73. * p).cos()
+            })
+            .collect::<Vec<_>>();
+        let mut c = Calc {
+            bin: 61,
+            harmonics: 5,
+            ..Default::default()
+        };
+        let capture = Capture {
+            kind: "samples".into(),
+            ..Default::default()
+        };
+        for window in ["rect", "hann", "bh4"] {
+            c.window = window.into();
+            for (op, db) in [
+                ("sndr", 60.),
+                ("sfdr", 60.),
+                ("thd", -60.),
+                ("enob", (60. - 1.76) / 6.02),
+            ] {
+                c.op = op.into();
+                assert!((c.evaluate(&capture, &[], &x)? - db).abs() <= 1e-6);
+            }
+        }
+        c.bin = 3;
+        assert!(c.validate(&capture, &x).is_err());
+        c.bin = 60;
+        assert!(c.validate(&capture, &x).is_err());
+        Ok(())
+    }
+    #[test]
+    fn adc_dnl_uses_only_widths_between_transitions() -> Result<()> {
+        let cap = Capture {
+            kind: "levels".into(),
+            ..Default::default()
+        };
+        let mut c = Calc {
+            op: "dnl".into(),
+            mode: "adc".into(),
+            lsb: 1.,
+            bits: 3,
+            ..Default::default()
+        };
+        for (lo, hi, offset) in [(-2, 10, 0.), (0, 7, 0.5)] {
+            let grid = (lo * 64..=hi * 64)
+                .map(|i| f64::from(i) / 64.)
+                .collect::<Vec<_>>();
+            let codes = grid
+                .iter()
+                .map(|v| (v + offset).floor().clamp(0., 7.))
+                .collect::<Vec<_>>();
+            for fit in ["endpoint", "best-fit"] {
+                c.fit = fit.into();
+                for index in [None, Some(1), Some(6)] {
+                    c.index = index;
+                    c.validate(&cap, &grid)?;
+                    let error = c.evaluate(&cap, &grid, &codes)?;
+                    assert!(error.abs() <= 1e-9, "{fit} {lo}..{hi} {index:?}: {error}");
+                }
+                for index in [0, 7] {
+                    c.index = Some(index);
+                    assert!(c.validate(&cap, &grid).is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adc_missing_code_and_compensated_ladder() -> Result<()> {
+        let cap = Capture {
+            kind: "levels".into(),
+            ..Default::default()
+        };
+        let mut c = Calc {
+            op: "dnl".into(),
+            mode: "adc".into(),
+            lsb: 1.,
+            bits: 2,
+            fit: "endpoint".into(),
+            index: Some(2),
+            ..Default::default()
+        };
+        let grid = (0..=256).map(|i| f64::from(i) / 64.).collect::<Vec<_>>();
+        let x = grid
+            .iter()
+            .map(|&v| {
+                if v < 1. {
+                    0.
+                } else if v < 2. {
+                    1.
+                } else {
+                    3.
+                }
+            })
+            .collect::<Vec<_>>();
+        c.validate(&cap, &grid)?;
+        assert_eq!(c.evaluate(&cap, &grid, &x)?, -1.);
+        assert!(c.validate(&cap, &[0., 0.02]).is_err());
+        c.mode = "dac".into();
+        c.fit = "best-fit".into();
+        c.index = None;
+        c.bits = 10;
+        let x = (0..1024)
+            .map(|i| 1e6 + f64::from(i) / 1024.)
+            .collect::<Vec<_>>();
+        for op in ["inl", "dnl"] {
+            c.op = op.into();
+            assert!(c.evaluate(&cap, &[], &x)?.abs() <= 1e-9);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn settling_reentry_and_null_rejection() -> Result<()> {
+        let c = Capture {
+            bits: 1,
+            start: 1.,
+            target: 1.,
+            ..Default::default()
+        };
+        let mut samples = vec![(1., 0.), (2., 1.), (4., 1.5), (6., 1.), (11., 1.)];
+        let settle = |samples: &[(f64, f64)]| {
+            let mut s = calc::Settling::new(&c, samples[0].1);
+            for &(t, v) in &samples[1..] {
+                s.sample(t, v)
+            }
+            s.finish()
+        };
+        assert_eq!(settle(&samples), 4.);
+        samples.extend([(12., 0.), (13., 1.)]);
+        assert!(settle(&samples).is_nan());
+        for op in ["psrr", "cmrr"] {
+            let calc = Calc {
+                op: op.into(),
+                ..Default::default()
+            };
+            assert_eq!(calc.evaluate(&c, &[], &[0., 0.001])?, 60.);
+            assert!(calc.evaluate(&c, &[], &[-0., 0.])?.is_nan());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn log_mask_requires_solved_breakpoints_and_units() -> Result<()> {
+        let c = Capture {
+            kind: "psd".into(),
+            unit: "V^2/Hz".into(),
+            ..Default::default()
+        };
+        let mut calc = Calc {
+            op: "mask".into(),
+            unit: c.unit.clone(),
+            mask: vec![[1., -60.], [100., -40.]],
+            ..Default::default()
+        };
+        let g = [1., 10., 100.];
+        calc.validate(&c, &g)?;
+        assert!((calc.evaluate(&c, &g, &[1e-7, 1e-5, 1e-6])?).abs() < 1e-10);
+        calc.mask.insert(1, [2., -50.]);
+        assert!(calc.validate(&c, &g).is_err());
+        calc.mask.remove(1);
+        calc.unit = "dBc/Hz".into();
+        assert!(calc.validate(&c, &g).is_err());
+        Ok(())
+    }
+}

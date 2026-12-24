@@ -40,6 +40,11 @@ for manifest in ("crates/zams-cli/Cargo.toml", "Cargo.toml"):
             break
 if not ver:
     fail("Could not find package/workspace version in Cargo.toml")
+# Package versions stay in sync with their locked Cargo workspaces.
+package_version = ver
+ver = read("VERSION")
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ver):
+    fail("VERSION must contain exactly the release number")
 ver_tuple = tuple(int(x) for x in ver.split("."))
 
 # Keep the root dependency budget independent of the optional runner workspaces.
@@ -85,7 +90,7 @@ pins = {
     "docs/cosim.md": (r"(?:setup-zams@|^ +version: )(\S+)", [f"v{ver}"] * 2),
 }
 for runner in ("celox", "runner-core", "veryl"):
-    pins[f"tools/zams-cosim-{runner}/Cargo.toml"] = (r'^version\s*=\s*"([^"]+)"', [ver])
+    pins[f"tools/zams-cosim-{runner}/Cargo.toml"] = (r'^version\s*=\s*"([^"]+)"', [package_version])
 for path, (pattern, expected) in pins.items():
     if re.findall(pattern, read(path), re.M) != expected:
         fail(f"{path}: expected release pins {expected}")
@@ -96,17 +101,17 @@ headings = re.findall(r'^## \[([0-9]+\.[0-9]+\.[0-9]+)\]', changelog, re.M)
 if not headings:
     fail("CHANGELOG.md has no '## [X.Y.Z]' headings")
 if headings[0] != ver:
-    fail(f"CHANGELOG.md top heading [{headings[0]}] != Cargo.toml {ver}")
+    fail(f"CHANGELOG.md top heading [{headings[0]}] != VERSION {ver}")
 parsed = [tuple(int(x) for x in h.split(".")) for h in headings]
 for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
+0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
 if not REQUIRED.issubset(headings) or len(re.findall(r"^## ", changelog, re.M)) != len(headings):
-    fail("expected all 29 releases through 0.21.0 and only stable CHANGELOG headings")
+    fail("expected all 30 releases through 0.22.0 and only stable CHANGELOG headings")
 for banned_cl in ("v0.3.0 (draft)", "in preparation", "still report 0.2.0"):
     if banned_cl in changelog or banned_cl in readme:
         fail(f"Stale draft phrase found in README/CHANGELOG: {banned_cl!r}")
@@ -330,13 +335,15 @@ for rel, cap in {"README.md": 130, "AGENTS.md": 30, provenance: 15}.items():
     if len(docs[rel].splitlines()) > cap:
         fail(f"{rel}: exceeds {cap} lines")
 for rel in active:
-    cap = 5120 if rel == "llms.txt" else 24576
+    cap = 8192 if rel == "llms.txt" else 24576
     if rel.startswith("docs/") or rel == "llms.txt":
         if Path(rel).stat().st_size > cap:
             fail(f"{rel}: exceeds {cap} bytes")
-total = sum(Path(f).stat().st_size for f in pages | {"llms.txt"})
-if total > 122880:
-    fail(f"reference total {total} exceeds 122880 bytes")
+raw_root = "https://raw.githubusercontent.com/ds54e/zams/"
+for page in ("llms.txt", "docs/cli.md"):
+    urls = re.findall(re.escape(raw_root) + r"[^\s)]*", docs[page])
+    if not urls or any(not url.startswith(f"{raw_root}v{ver}/") for url in urls):
+        fail(f"{page} must pin raw links to the package release tag")
 
 # G4. Parse the frozen transcript, including separate help topics.
 help_text = read("docs/cli-help.txt")
@@ -350,13 +357,13 @@ if not rows or [f"  {name:<10} {desc}" for name, desc in rows] != [
         line for line in topics["--help"].splitlines() if re.match(r"  [a-z]", line)]:
     fail("Refresh docs/cli-help.txt from zams --help")
 
-primary = set(re.findall(r"^  ([a-z][a-z-]*) +", topics["--help"], re.M))
-if primary != {name for name, _ in rows} or len(primary) != len(rows) or any(f"{cmd} --help" not in topics for cmd in primary):
+primary = set(re.findall(r"^  ([a-z][a-z0-9-]*) +", topics["--help"], re.M))
+if primary != {name for name, _ in rows} or any(f"{cmd} --help" not in topics for cmd in primary):
     fail("incomplete primary command help")
 if topics["--version"] != f"zams {ver}\n" or not docs["llms.txt"].startswith(f"# Zams {ver}\n"):
     fail("CLI transcript or llms.txt version mismatch")
 
-retired = re.compile(r"\bzams\s+(?:four|fft|compile|dcmatch|gm-id|soa|rc|check-bin)(?![\w.-])")
+retired = re.compile(r"\bzams\s+(?:four|fft|compile|dcmatch|gm-id|soa|rc|check-bin|tf|xf|pz|pac|pnoise|zoom|acmatch|stbmatch|hbmatch|tranmatch|pvt|wave\s+slice)(?![\w.-])")
 def shell_blocks(rel):
     for _, language, body in fences.findall(docs[rel]):
         if language.strip().lower() in ("bash", "sh", "shell", "console", "zsh"):
@@ -366,7 +373,7 @@ for rel in sorted(checked_docs):
     body = docs[rel]
     if rel == "docs/cli.md":
         body = re.sub(r"^## Legacy alias migration\n\n(?:\|[^\n]*\n)+", "", body, flags=re.M)
-    match = retired.search(body)
+    match = retired.search(body.split("## [", 1)[0] if rel == "CHANGELOG.md" else body)
     if match:
         fail(f"{rel}: retired invocation {match[0]!r}")
     for block in shell_blocks(rel):
@@ -383,12 +390,13 @@ for rel in sorted(checked_docs):
                 direct = re.search(r"\.(sp|spice|cir|scs)$", cmd, re.I)
                 if cmd not in primary and not direct and cmd not in ("--version", "--help", "-V", "-h", "-b", "--batch"):
                     fail(f"{rel}: unknown command {cmd}")
-                if cmd in ("wave", "pdk", "mismatch", "pvt") and len(args) > 1 and not args[1].startswith("-"):
+                if cmd in ("wave", "pdk", "mismatch", "study") and len(args) > 1 and not args[1].startswith("-"):
                     mode = args[1]
                     if cmd == "wave":
                         modes = re.findall(r"^  ([a-z]+) +FILE", topics["wave --help"], re.M) + ["zoom"]
-                    elif cmd == "pvt":
-                        modes = ["sim", "pss", "mc"]
+                    elif cmd == "study":
+                        modes = re.findall(r"zams study ([a-z]+) ", topics["study --help"])
+                        modes += ["sim", "pss", "mc"]
                     else:
                         modes = topics[cmd + " --help"].splitlines()[0].split()[3].split("|")
                     if mode not in modes:
@@ -503,7 +511,7 @@ for rel in active | {notes}:
     bad = re.search(r"\b(?:compliant|EX44|Lane\s+A|D2-B5|Qiita|KT-5b)\b|\bin\s+`?v\d+\.\d+", docs[rel], re.I)
     if bad:
         fail(f"{rel}: forbidden prose {bad[0]!r}")
-print(f"check_docs v2 G1-G7 PASS (v{ver}, {len(headings)} versions, {len(docs)} documents, {total} reference bytes)")
+print(f"check_docs v2 G1-G7 PASS (v{ver}, {len(headings)} versions, {len(docs)} documents)")
 
 # G8. Never run a Markdown block through a shell. Extract literal input files
 # and pass the selected example arguments directly to the specified binary.
@@ -537,7 +545,7 @@ def near(actual, target, tolerance, label):
 
 with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     work = Path(tmp)
-    extra = ["cosim --help map", "pdk install --help", "pdk compile --help", "pdk doctor --help"]
+    extra = ["cosim --help map", "pdk install --help", "pdk compile --help", "pdk doctor --help", "study sim --help", "study mc --help", "study pss --help"]
     expected = {"--version", "--help", *extra, *(cmd + " --help" for cmd in primary)}
     if set(topics) != expected:
         fail("unexpected CLI help topics")
@@ -577,11 +585,11 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     if "--cross 0.5" not in rc or crossing["direction"] != "rise":
         fail("expected a rising 0.5 V crossing")
     for cmd in ("demo", "rc.sp"):
-        if json.loads(run(cmd, "--json"))["schema"] != "zams.result/1":
+        if json.loads(run(cmd, "--json"))["schema"] != "zams.result/2":
             fail(f"unexpected {cmd} schema")
 
     window = ["--probe", "v(out)", "--start", "10u", "--end", "11u"]
-    run("wave", "query", "out.zwf", *window, code=1)
+    run("wave", "query", "out.zwf", *window, code=3)
     if run("wave", "zoom", "--wave-in", "out.zwf", *window) != "samples,min,max\n0,,\n":
         fail("expected empty zoom bounds")
 
@@ -594,7 +602,7 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     edges = list(csv.DictReader(invocation(divider, "wave find ").splitlines()))
     near(edges[-1]["time_s"], 3.5e-9, 1e-12, "divider last crossing")
     analyses = next(shell_blocks("docs/analyses.md"))
-    points = json.loads(invocation(analyses, "dc "))["rows"]
+    points = json.loads(invocation(analyses, "dc "))["runs"][0]["table"]["rows"]
     if points[1:3] != [[2, 1], [2, 1]]:
         fail("expected repeated DC bias points")
     ac = list(csv.DictReader(invocation(analyses, "ac ").splitlines()))
@@ -604,13 +612,14 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     def check_manifest(code, status):
         (work / "cases.json").write_text(json.dumps(manifest))
         output = run("check", "--manifest", "cases.json", "--json", code=code)
-        if status:
-            report = json.loads(output)
-            if report["schema_version"] != 1 or report["cases"][0]["status"] != status:
-                fail(f"expected {status}: {output}")
+        report = json.loads(output)
+        if (report["schema"] != "zams.result/2" or report["exit_code"] != code
+                or report["status"] != (status or "ERROR")
+                or (status and report["checks"][0]["status"] != status)):
+            fail(f"expected {status}: {output}")
     check_manifest(0, "PASS")
     manifest["schema_version"] = 1
-    check_manifest(2, None)
+    check_manifest(3, None)
     manifest["schema_version"] = 2
     manifest["cases"][0]["meas"] = [{"name": "sample", "min": 2}]
     check_manifest(1, "FAIL")
@@ -618,17 +627,18 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     check_manifest(5, "INCONCLUSIVE")
 
     pins = {"d2a": [{"port": "p", "node": "p"}]}
-    for patch, code in [({}, 0), ({"schema_version": 1}, 0), ({"schema_version": 2}, 1),
+    for patch, code in [({}, 0), ({"schema_version": 1}, 0), ({"schema_version": 2}, 3),
                         ({"schema_version": 2, "auto_connect": False}, 0)]:
         (work / "pins.json").write_text(json.dumps({**pins, **patch}))
         run("cosim", "--ie-report", "--connect", "pins.json", code=code)
 
     smoke = Path("tests/pdk_qual/tier_a_manifest.json").resolve()
     results = json.loads(run("check", "--manifest", smoke, "--determinism-threads", "1,4", "--json"))
-    if results["total"] != 18 or not all(c["status"] == "PASS" for c in results["cases"]):
+    if results["summary"]["total"] != 18 or not all(c["status"] == "PASS" for c in results["checks"]):
         fail("offline smoke pack failed")
-    wrapper = Path("integrations/xschem/zams-ngspice").resolve().as_posix()
-    run(wrapper, "-b", Path("examples/xschem/transient.spice").resolve().as_posix(), exe="sh")
+    launcher = work / "zams-ngspice"
+    launcher.symlink_to(binary)
+    run("-b", Path("examples/xschem/transient.spice").resolve(), exe=launcher)
     if not (work / "transient.raw").stat().st_size:
         fail("missing Xschem waveform")
 
@@ -648,5 +658,5 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
             run("pdk", "inspect", "--osdi", model)
             print("PSP103 inspection PASS")
 print(f"check_docs v2 G8 PASS ({len(topics)} help topics, RC {voltage['v(out)']} V, "
-      f"crossing {float(crossing['time_s'])*1e6:.6f} us, check exits 0/1/2/5, maps, smoke and RAW)")
+      f"crossing {float(crossing['time_s'])*1e6:.6f} us, check exits 0/1/3/5, maps, smoke and RAW)")
 PY

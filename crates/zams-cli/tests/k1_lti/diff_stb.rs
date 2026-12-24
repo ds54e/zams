@@ -279,7 +279,7 @@ Gn rn 0 dn 0 6m
     assert_eq!(success(bench.output(&file, "stb", &args)), expected);
     fs::write(bench.0.join("probe.txt"), "0 1\n1 0\n").unwrap();
     let rejected = bench.output(&file, "stb", &args);
-    assert_eq!(rejected.status.code(), Some(1));
+    assert_eq!(rejected.status.code(), Some(3));
     assert!(rejected.stdout.is_empty());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("zero-volt probe"));
     for name in ["Vp", "Vn"] {

@@ -119,14 +119,48 @@ impl Declarations {
         circuit: &Circuit,
     ) -> Result<()> {
         let mut bindings = BTreeSet::new();
+        let mut strings = BTreeSet::new();
         let signals = std::cell::OnceCell::new();
+        let selected = || {
+            signals.get_or_init(|| {
+                deck.saves
+                    .selected(deck, circuit)
+                    .into_iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect()
+            })
+        };
         for (origin, text) in program {
             let (cmd, args) = split(text);
             let args = args.to_ascii_lowercase();
             let located = |e: Box<dyn std::error::Error>| format!("{origin}: .control {text}: {e}");
             match cmd.to_ascii_lowercase().as_str() {
+                "foreach" => {
+                    strings.insert(split(&args).0.to_owned());
+                }
+                "set" => {
+                    let fields = front::comma_fields(&args).map_err(located)?;
+                    strings.extend(
+                        front::parameters::assignment_keys(&fields).map(|(_, key)| key.to_owned()),
+                    );
+                }
+                "unset" => {
+                    for key in args.split_whitespace() {
+                        strings.remove(key);
+                    }
+                }
                 "alter" => {
-                    let (target, _, _) = crate::batch_plan::alter_args(&args).map_err(located)?;
+                    let (target, _, rhs) = crate::batch_plan::alter_args(&args).map_err(located)?;
+                    if let Some(key) = rhs.trim().strip_prefix('$') {
+                        if !key.is_empty()
+                            && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                            && !strings.contains(key)
+                            && key != "curplot"
+                        {
+                            check_vector(key, &bindings, selected(), deck, circuit)
+                                .map_err(located)?;
+                        }
+                    }
                     if !target.contains('$') && !self.scopes[0].devices.contains(target) {
                         return Err(located(format!("unknown alter target {target}").into()).into());
                     }
@@ -137,20 +171,22 @@ impl Declarations {
                         .ok_or_else(|| located("expected let NAME = expression".into()))?;
                     // Runtime string substitutions depend on loop and plot state.
                     if !rhs.contains('$') {
-                        let signals = signals.get_or_init(|| {
-                            deck.saves
-                                .selected(deck, circuit)
-                                .into_iter()
-                                .map(|s| s.to_ascii_lowercase())
-                                .collect()
-                        });
                         crate::batch_plan::check_expression(rhs, |key| {
-                            check_vector(unqualify(key), &bindings, signals, deck, circuit)
+                            check_vector(unqualify(key), &bindings, selected(), deck, circuit)
                         })
                         .map_err(located)?;
                     }
                     let name = name.split_once('[').map_or(name, |(base, _)| base);
                     bindings.insert(unqualify(name.trim()).to_owned());
+                }
+                "wrdata" => {
+                    let (_, vectors) = crate::cards::file_arg(&args).map_err(located)?;
+                    if vectors != "all" && !vectors.contains('$') {
+                        crate::batch_plan::check_vector_list(vectors, |key| {
+                            check_vector(unqualify(key), &bindings, selected(), deck, circuit)
+                        })
+                        .map_err(located)?;
+                    }
                 }
                 "unlet" => {
                     for name in args.split_whitespace() {
@@ -284,7 +320,7 @@ impl Declarations {
         match kind {
             b'r' | b'c' if ltspice || scoped => {}
             b'l' if ltspice => {}
-            b'd' | b'm' | b'n' | b'q' | b's' | b'w' | b'o' | b'x' => {}
+            b'd' | b'm' | b'n' | b'j' | b'q' | b's' | b'w' | b'o' | b'x' => {}
             b'b' | b'c' | b'e' | b'f' | b'g' | b'h' | b'i' | b'k' | b'l' | b'p' | b'r' | b't'
             | b'v' | b'y' => return Ok(()),
             _ if !kind.is_ascii_alphabetic() => return Ok(()),
@@ -319,7 +355,13 @@ impl Declarations {
                 .get(pins..)
                 .and_then(|values| self.passive_model(scope, kind, values, assignments)),
             b'r' | b'c' | b'l' => None,
+            b'd' if pos.len() == pins + 2
+                && pos[pins..].iter().all(|v| crate::expr::scalar(v).is_ok()) =>
+            {
+                None
+            }
             b'd' => pos.get(pins).copied(),
+            b'j' => pos.get(if pins == 1 { 1 } else { 3 }).copied(),
             b's' => pos.get(if pins == 1 { 1 } else { 4 }).copied(),
             b'w' => fields
                 .windows(3)

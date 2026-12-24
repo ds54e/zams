@@ -45,7 +45,9 @@ pub(super) fn drive_coordinates(
 ) -> Result<BTreeMap<String, f64>> {
     let parameters: Vec<_> = names.into_iter().map(Parameter::Primitive).collect();
     let ground = (zams_solve::GROUND, zams_solve::GROUND);
-    let basis = c.ac_mismatch(&[hz], ground, &parameters, &[&[][..]], None, &Backend::Auto)?;
+    let basis = c
+        .ac_mismatch(&[hz], ground, &parameters, &[&[][..]], None, &Backend::Auto)
+        .map_err(crate::outcome::execution)?;
     Ok(basis.parameters.into_iter().collect())
 }
 
@@ -159,14 +161,16 @@ pub(super) fn stability(
             })
         })
     } else {
-        let mut r = c.stb_mismatch(
-            grid,
-            probe,
-            &parameters,
-            &draws.columns,
-            correlation,
-            &Backend::Auto,
-        )?;
+        let mut r = c
+            .stb_mismatch(
+                grid,
+                probe,
+                &parameters,
+                &draws.columns,
+                correlation,
+                &Backend::Auto,
+            )
+            .map_err(crate::outcome::execution)?;
         // The mismatch solver starts at the requested grid. Recover the
         // phase branch at its refined crossing without changing derivatives.
         if let (Some(unity), Some(pm)) = (&r.unity_gain_hz, &mut r.phase_margin_deg) {
@@ -323,7 +327,9 @@ pub(super) fn report(
                 Ok(())
             };
         if parameters.is_empty() {
-            let xf = c.xf_sweep_with_workers(grid, pair, workers, &Backend::Auto)?;
+            let xf = c
+                .xf_sweep_with_workers(grid, pair, workers, &Backend::Auto)
+                .map_err(crate::outcome::execution)?;
             return nominal_ratios(xf, &[num, den], |hz, q, a, b, iq| {
                 emit(
                     nominal(hz, q, draws.labels.len()),
@@ -337,14 +343,16 @@ pub(super) fn report(
             excitation,
             output: pair,
         });
-        let result = c.ac_ratio_mismatch(
-            grid,
-            paths,
-            &parameters,
-            &draws.columns,
-            draws.correlation.as_deref(),
-            &Backend::Auto,
-        )?;
+        let result = c
+            .ac_ratio_mismatch(
+                grid,
+                paths,
+                &parameters,
+                &draws.columns,
+                draws.correlation.as_deref(),
+                &Backend::Auto,
+            )
+            .map_err(crate::outcome::execution)?;
         for p in result.points {
             emit(p.ratio, p.numerator, p.denominator.output, p.iq)?;
         }
@@ -362,7 +370,8 @@ pub(super) fn report(
             c.map_ac_frequencies(frequencies, None, workers, &Backend::Auto, |p| {
                 let output = crate::probe_core::ac_difference(&p, pair);
                 nominal(p.frequency_hz, output, draws.labels.len())
-            })?
+            })
+            .map_err(crate::outcome::execution)?
         } else {
             c.ac_mismatch(
                 frequencies,
@@ -371,7 +380,8 @@ pub(super) fn report(
                 &draws.columns,
                 draws.correlation.as_deref(),
                 &Backend::Auto,
-            )?
+            )
+            .map_err(crate::outcome::execution)?
             .points
         };
         for mut p in points {
@@ -434,7 +444,9 @@ pub(super) fn outputs(
     ratio: Option<&Ratio>,
 ) -> Result<PairedValues> {
     if let Some(paths) = ratio {
-        let xf = c.xf_sweep_with_workers(grid, pair, 1, &Backend::Auto)?;
+        let xf = c
+            .xf_sweep_with_workers(grid, pair, 1, &Backend::Auto)
+            .map_err(crate::outcome::execution)?;
         let mut values = PairedValues {
             output: Vec::with_capacity(grid.len()),
             numerator: Vec::with_capacity(grid.len()),
@@ -446,9 +458,11 @@ pub(super) fn outputs(
         })?;
         return Ok(values);
     }
-    let output = c.map_ac_frequencies(grid, None, 1, &Backend::Auto, |p| {
-        crate::probe_core::ac_difference(&p, pair)
-    })?;
+    let output = c
+        .map_ac_frequencies(grid, None, 1, &Backend::Auto, |p| {
+            crate::probe_core::ac_difference(&p, pair)
+        })
+        .map_err(crate::outcome::execution)?;
     Ok(PairedValues {
         output,
         ..Default::default()
@@ -490,7 +504,7 @@ fn statistics(p: &mut AcMismatchPoint, lower: Option<&[Vec<f64>]>) -> Result<()>
     Ok(())
 }
 
-fn nominal_ratios(
+pub(super) fn nominal_ratios(
     xf: zams_solve::XfTable,
     [num, den]: &Ratio,
     mut visit: impl FnMut(f64, Complex64, Complex64, Complex64, Option<IqImbalance>) -> Result<()>,

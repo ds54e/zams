@@ -252,7 +252,7 @@ pub fn run_stdio<B: crate::TypedBackend>(load: impl Fn(&Design) -> Result<B>) ->
     }
     if let [arg] = rest.as_slice() {
         if arg == "--version" || arg == "-V" {
-            println!("{}", env!("CARGO_PKG_VERSION"));
+            println!("{}", include_str!("../../../VERSION"));
             return Ok(());
         }
         if arg == "--protocol" {

@@ -2,7 +2,7 @@ name: Set up Zams
 description: Install a specific Linux, macOS or Windows Zams release and verify its SHA-256 checksum
 inputs:
   version:
-    description: Exact release tag, e.g. v0.21.0
+    description: Exact release tag, e.g. v0.22.0
     required: true
   sha256:
     description: Optional trusted SHA-256 digest for the CLI archive
@@ -23,7 +23,7 @@ runs:
       run: |
         set -euo pipefail
         if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-          echo "Expected a release tag such as v0.21.0" >&2
+          echo "Expected a release tag such as v0.22.0" >&2
           exit 1
         fi
         case "$RUNNER_OS-$RUNNER_ARCH" in
@@ -36,10 +36,6 @@ runs:
             bin="zams"
             ;;
           macOS-ARM64)
-            if [[ "$COSIM_RUNNERS" == true ]]; then
-              echo "No macOS companion runner archive is published" >&2
-              exit 1
-            fi
             asset="zams-$TAG-macos-aarch64.tar.gz"
             bin="zams"
             ;;
@@ -75,6 +71,10 @@ runs:
         download_verified "$asset" "$PIN"
         if [[ "$COSIM_RUNNERS" == "true" ]]; then
           companion="zams-cosim-runners-${asset#zams-}"
+          if [[ "$RUNNER_OS" == macOS ]] && ! awk -v file="$companion" '$2 == file {found=1} END {exit !found}' SHA256SUMS; then
+            echo "No macOS companion runner archive listed for $TAG" >&2
+            exit 1
+          fi
           download_verified "$companion" ""
         fi
         mkdir bin
@@ -91,13 +91,18 @@ runs:
         expected_ver="${TAG#v}"
         expected_ver="${expected_ver%%-*}"
         test "$("bin/$bin" --version | tr -d '\r')" = "zams $expected_ver"
+        IFS=. read -r major minor patch <<< "$expected_ver"
+        expected=ZAMS_COSIM_RUNNER_V3
+        if (( 10#$major > 0 || 10#$minor >= 24 )); then
+          expected=ZAMS_COSIM_RUNNER_V4
+        fi
         if [[ "$COSIM_RUNNERS" == "true" ]]; then
           for runner in zams-veryl-cosim zams-celox-cosim; do
             entry="$runner${bin#zams}"
             extract_binary "$companion" "$entry"
             proto=$("bin/$entry" --protocol) || exit 1
             case "$proto" in
-              ZAMS_COSIM_RUNNER_V3) ;;
+              "$expected") ;;
               *) echo "Unexpected runner protocol from $entry: $proto" >&2; exit 1 ;;
             esac
           done

@@ -105,7 +105,9 @@ C2 q 0 100p
         }
         c.run(&args)
     };
-    let slice = c.ok(&["wave", "slice", "acc.zwf"]);
+    let slice = c.ok(&[
+        "wave", "query", "acc.zwf", "--probe", "v(a)", "--format", "csv",
+    ]);
     let t64 = slice.lines().nth(64).unwrap().split_once(',').unwrap().0;
     for out in [
         fft("trace.zwf", "1e9", None),

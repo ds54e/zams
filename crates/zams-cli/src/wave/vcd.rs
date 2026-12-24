@@ -217,6 +217,44 @@ impl Events {
 }
 
 #[derive(Default)]
+struct Pulses {
+    narrowest: Option<PhysTime>,
+    violations: u64,
+    examples: Vec<String>,
+}
+impl Pulses {
+    fn verdict(self, limit: PhysTime, tick: Tick) {
+        use crate::{outcome, Exit};
+        let exit = if self.violations != 0 {
+            Exit::Fail
+        } else if self.narrowest.is_none() {
+            Exit::Inconclusive
+        } else {
+            Exit::Ok
+        };
+        let mut check = outcome::Check::new("min_pulse", "min_pulse", exit);
+        check.unit = Some("s");
+        check.value = self
+            .narrowest
+            .map(|t| t.diff_sec(PhysTime(0), tick.seconds()));
+        check.min = Some(limit.diff_sec(PhysTime(0), tick.seconds()));
+        check.margin = self.narrowest.map(|t| t.diff_sec(limit, tick.seconds()));
+        if self.narrowest.is_none() {
+            check.reason = Some("no complete pulse".into());
+        }
+        outcome::field("pulse_violations", self.violations.to_string());
+        outcome::field(
+            "pulse_examples",
+            format!("[{}]", crate::quoted_list(&self.examples)),
+        );
+        for msg in self.examples {
+            let _ = writeln!(std::io::stderr(), "{msg}");
+        }
+        outcome::check(check);
+    }
+}
+
+#[derive(Default)]
 struct Pin {
     direction: Option<Direction>,
     value: Option<Value>,
@@ -230,6 +268,7 @@ impl Pin {
         name: &str,
         limit: Option<PhysTime>,
         quantum: Tick,
+        pulses: &mut Pulses,
     ) -> Result<()> {
         if self
             .direction
@@ -244,15 +283,14 @@ impl Pin {
         if let (Some(Value::Bit(old @ ('0' | '1'))), Value::Bit('0' | '1')) = (self.value, e.value)
         {
             if let (Some(start), Some(limit)) = (self.edge, limit) {
-                if e.at.0 - start.0 < limit.0 {
-                    let polarity = if old == '1' { "high" } else { "low" };
-                    return Err(format!(
-                        "{name} {polarity} pulse below --min-pulse-ps from {} to {} ({} fs ticks)",
-                        decimal_ticks(start),
-                        decimal_ticks(e.at),
-                        quantum.fs()
-                    )
-                    .into());
+                let width = PhysTime(e.at.0 - start.0);
+                pulses.narrowest = Some(pulses.narrowest.map_or(width, |v| v.min(width)));
+                if width < limit {
+                    pulses.violations += 1;
+                    if pulses.examples.len() < 20 {
+                        let polarity = if old == '1' { "high" } else { "low" };
+                        pulses.examples.push(format!("{name} {polarity} pulse below --min-pulse-ps from {} to {} ({} fs ticks)",decimal_ticks(start),decimal_ticks(e.at),quantum.fs()));
+                    }
                 }
             }
             self.edge = Some(e.at);
@@ -505,6 +543,7 @@ impl Trace<'_> {
 }
 
 struct Signals<'a> {
+    pulses: Pulses,
     quantum: Tick,
     labels: &'a [String],
     selected: Vec<bool>,
@@ -527,6 +566,7 @@ impl<'a> Signals<'a> {
             selected[col] = col != time;
         }
         let mut signals = Self {
+            pulses: Default::default(),
             quantum,
             labels,
             selected,
@@ -579,6 +619,7 @@ impl<'a> Signals<'a> {
             &self.labels[col],
             limit.filter(|_| self.selected[col]),
             self.quantum,
+            &mut self.pulses,
         )?;
         if let Some(t) = trace.as_mut().filter(|_| self.selected[col]) {
             t.change(event.at, col, event.value)?;
@@ -750,6 +791,9 @@ pub(super) fn export_with_layout(
             t.sinks.time(fs)?;
         }
         t.sinks.finish()?;
+    }
+    if let Some(limit) = limit {
+        signals.pulses.verdict(limit, quantum);
     }
     Ok(())
 }

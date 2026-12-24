@@ -25,8 +25,8 @@ zams pss --poincare --netlist FILE --period T [--probe 'v(out)' | --power-breakd
 zams pss --autonomous --netlist FILE --probe 'v(out)' [--period GUESS] [--start SEC]
 zams pss --autonomous --engine hb --netlist FILE --probe 'v(out)' --fund F --harmonics K [--cross-check]
 HB returns one period starting at the positive cosine phase of the probe fundamental.
-zams pac --netlist FILE --period T --probe 'v(out)' --frequency HZ [--source NAME] [--sideband K]
-zams pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ...] [--readout average|sampled]
+zams pss --pac --netlist FILE --period T --probe 'v(out)' --frequency HZ [--source NAME] [--sideband K]
+zams pss --pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ...] [--readout average|sampled]
   Sampled readout requires bandwidth limiting before sampling. Direct white noise
   feedthrough gives an unbounded alias sum. Use average for the unfolded spectrum.
   --flicker includes cyclostationary 1/f noise from diode KF, typed flicker_noise
@@ -40,7 +40,7 @@ RMS must be at most 1% of its AC RMS.
 All three commands accept --format csv|json and --threads 1..256.
 For autonomous PSS or PNoise, --engine hb selects harmonic balance.
 
-zams pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
+zams pss --pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
 Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz, and full-band
 one-period RMS jitter sigma_dT = sqrt(c*T) in seconds. Devices are ranked by
 their contributions to the integrated period variance (default K=5). coverage
@@ -319,7 +319,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     }
     let Some(mut flags) = parse_flags(args, &allowed)? else {
         writeln!(
-            std::io::stdout(),
+            crate::outcome::stdout(),
             "Usage: zams {cmd} --netlist FILE [OPTIONS]\n\n{HELP}"
         )?;
         return Ok(());
@@ -349,7 +349,8 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
                 crate::analysis::hb::period_estimate(&mut flags)?;
                 return crate::analysis::hb_pnoise(flags);
             }
-            let deck = load_deck(Path::new(get("--netlist")?), &flags)?;
+            let deck =
+                load_deck(Path::new(get("--netlist")?), &flags).map_err(crate::outcome::input)?;
             return crate::analysis::hb::pss(&deck, flags);
         }
         Some("hb") => (),
@@ -373,12 +374,13 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     }
     if flags.contains_key("--autonomous") {
         if cmd == "pnoise" {
-            return phase_noise::run(&flags, std::io::stdout().lock());
+            return phase_noise::run(&flags, crate::outcome::stdout());
         }
         let options = autonomous::Options::parse(&flags)?;
-        let deck = load_transient_deck(Path::new(get("--netlist")?), &flags)?;
+        let deck = load_transient_deck(Path::new(get("--netlist")?), &flags)
+            .map_err(crate::outcome::input)?;
         require_dc_start(&deck, cmd)?;
-        let (orbit, output) = options.shoot(&deck)?;
+        let (orbit, output) = options.shoot(&deck).map_err(crate::outcome::execution)?;
         let swing = autonomous::swing(&orbit, output);
         writeln!(std::io::stderr(),
             "period_s={:.15e} f0_hz={:.15e} swing_pp={swing:.15e} amplitude={:.15e} newton_iterations={} scaled_closure={:.8e}",
@@ -392,7 +394,8 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     }
     let period = forced_period(get("--period")?)?;
     let start = autonomous::start(&flags)?;
-    let mut deck = load_forced_deck(Path::new(get("--netlist")?), &flags, cmd == "pnoise")?;
+    let mut deck = load_forced_deck(Path::new(get("--netlist")?), &flags, cmd)
+        .map_err(crate::outcome::input)?;
     require_dc_start(&deck, cmd)?;
     if !deck.nports.is_empty() {
         let k = deck.rf.hb.map_or(9, |(_, k)| k);
@@ -431,12 +434,14 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     let mut config = forced_config(&deck, period, &flags)?;
     config.osdi_workers = shooting_workers(&flags)?;
     let (circuit, typed_noise) = if cmd == "pnoise" {
-        deck.noise_circuit()?
+        deck.noise_circuit().map_err(crate::outcome::input)?
     } else {
-        (deck.circuit()?, None)
+        (deck.circuit().map_err(crate::outcome::input)?, None)
     };
     let resistances = deck.resistances(&circuit)?;
-    let mut sim = resistances.start(circuit, config, vec![])?;
+    let mut sim = resistances
+        .start(circuit, config, vec![])
+        .map_err(crate::outcome::execution)?;
     let probe = flags
         .get("--probe")
         .or_else(|| {
@@ -454,7 +459,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         0.
     };
     resistances.advance(&mut sim, start)?;
-    let orbit = shoot(&sim, period, &flags, &resistances)?;
+    let orbit = shoot(&sim, period, &flags, &resistances).map_err(crate::outcome::execution)?;
     orbit.require_stable()?;
     if let Some((k, tail)) = orbit.hb_report() {
         writeln!(
@@ -542,7 +547,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             }
         }
     }
-    table.write(std::io::stdout().lock())
+    table.write(crate::outcome::stdout())
 }
 
 pub(crate) fn write_pss(
@@ -561,7 +566,7 @@ pub(crate) fn write_pss(
     for (time, value) in samples {
         table.row_fmt(format_args!("{time:.15e},{value:.15e}"));
     }
-    table.write(std::io::stdout().lock())
+    table.write(crate::outcome::stdout())
 }
 
 pub(super) fn shooting_workers(flags: &BTreeMap<String, String>) -> Result<usize> {
@@ -686,7 +691,8 @@ fn event_pss(flags: &BTreeMap<String, String>) -> Result<()> {
     let deck = load_transient_deck(
         Path::new(flags.get("--netlist").ok_or("missing --netlist")?),
         flags,
-    )?;
+    )
+    .map_err(crate::outcome::input)?;
     let mut config = forced_config(&deck, period, flags)?;
     // A hysteretic converter may have no DC switch word. The first
     // section landing establishes its post-jump state before shooting.
@@ -694,9 +700,14 @@ fn event_pss(flags: &BTreeMap<String, String>) -> Result<()> {
     config.osdi_workers = shooting_workers(flags)?;
     let circuit = deck.circuit()?;
     let resistances = deck.resistances(&circuit)?;
-    let mut sim = resistances.start(circuit, config, vec![])?;
-    resistances.advance(&mut sim, autonomous::start(flags)?)?;
-    let orbit = PeriodicOrbit::shoot_events(&sim, shooting_options(&sim, period, flags)?, section)?;
+    let mut sim = resistances
+        .start(circuit, config, vec![])
+        .map_err(crate::outcome::execution)?;
+    resistances
+        .advance(&mut sim, autonomous::start(flags)?)
+        .map_err(crate::outcome::execution)?;
+    let orbit = PeriodicOrbit::shoot_events(&sim, shooting_options(&sim, period, flags)?, section)
+        .map_err(crate::outcome::execution)?;
     for o in [&orbit.coarse, &orbit.refined] {
         resistances.check_orbit(o.samples())?;
     }
@@ -711,17 +722,19 @@ fn event_pss(flags: &BTreeMap<String, String>) -> Result<()> {
             "residual={:e} refined_residual={:e}",
             a.residual, b.residual
         );
-        println!("# positive into electrical terminals, flow_j=sum_k integral(v_k f_k dt), charge_j=sum_k integral(v_k dq_k), total_j=flow_j+charge_j, avg_w=total_j/period_s");
-        println!("instance,flow_j,charge_j,total_j,avg_w");
+        let mut out = crate::outcome::stdout();
+        writeln!(out,"# positive into electrical terminals, flow_j=sum_k integral(v_k f_k dt), charge_j=sum_k integral(v_k dq_k), total_j=flow_j+charge_j, avg_w=total_j/period_s")?;
+        writeln!(out, "instance,flow_j,charge_j,total_j,avg_w")?;
         for row in a.rows {
             let mut name = row.instance;
             if name.contains([',', '"']) {
                 name = format!("\"{}\"", name.replace('"', "\"\""));
             }
-            println!(
+            writeln!(
+                out,
                 "{name},{:.15e},{:.15e},{:.15e},{:.15e}",
                 row.flow_j, row.charge_j, row.total_j, row.avg_w
-            );
+            )?;
         }
         Ok(())
     } else {

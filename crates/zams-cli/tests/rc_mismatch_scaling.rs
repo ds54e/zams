@@ -1,4 +1,4 @@
-//! Linux release gate using GNU time (`/usr/bin/time`) and the IHP PSP103 bundle.
+//! Linux release gate using GNU time or Python resource and the IHP PSP103 bundle.
 //! Set `ZAMS_OSDI_DIR` to the bundle root and run the scaling tests on an idle 20-thread host.
 //! `cargo test --release -p zams-cli --test rc_mismatch_scaling -- --ignored --nocapture --test-threads=1`
 #![cfg(target_os = "linux")]
@@ -76,8 +76,27 @@ impl Fixture {
         let mos = self.mos;
         // GNU time gets the child's Linux peak RSS via wait4, including setup/DC.
         // Each run execs a fresh zams so the high-water marks are independent.
-        let result = Command::new("/usr/bin/time")
-            .args(["-f", "peak_kib=%M", env!("CARGO_BIN_EXE_zams"), "sim"])
+        let mut timer = if std::path::Path::new("/usr/bin/time").is_file() {
+            let mut cmd = Command::new("/usr/bin/time");
+            cmd.args(["-f", "peak_kib=%M"]);
+            cmd
+        } else {
+            // A fresh interpreter has just one child, so RUSAGE_CHILDREN
+            // reports the same peak RSS in KiB on minimal Linux images.
+            let mut cmd = Command::new("python3");
+            cmd.args([
+                "-I",
+                "-B",
+                "-c",
+                r#"import resource, subprocess, sys
+status = subprocess.call(sys.argv[1:])
+print("peak_kib=", resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, sep="", file=sys.stderr)
+sys.exit(status)"#,
+            ]);
+            cmd
+        };
+        let result = timer
+            .args([env!("CARGO_BIN_EXE_zams"), "sim"])
             .current_dir(&self.dir)
             .args([
                 "--netlist",

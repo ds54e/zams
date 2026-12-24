@@ -52,6 +52,43 @@ impl Flow {
             stack: vec![],
         })
     }
+    // Check both arms of data-dependent branches. Literal predicates
+    // are known before solving, so do not bind analyses in the other arm.
+    pub fn select(program: &mut Vec<(SourceLine, String)>) -> Result<BTreeSet<cards::IncludeSite>> {
+        let flow = Self::compile(program)?;
+        let mut skipped = vec![false; program.len()];
+        let mut pc = 0;
+        while let Some((_, text)) = program.get(pc) {
+            let (cmd, args) = cards::split(text);
+            if cmd.eq_ignore_ascii_case("if") || cmd.eq_ignore_ascii_case("while") {
+                if let Ok(value) = crate::expr::scalar(args) {
+                    let target = flow.target[pc];
+                    if value == 0. {
+                        skipped[pc + 1..target].fill(true);
+                        pc = target;
+                    } else if cards::split(&program[target].1)
+                        .0
+                        .eq_ignore_ascii_case("else")
+                    {
+                        skipped[target + 1..flow.target[target]].fill(true);
+                    }
+                }
+            }
+            pc += 1;
+        }
+        let mut index = 0;
+        let mut sites = BTreeSet::new();
+        program.retain(|(origin, _)| {
+            let skip = skipped[index];
+            index += 1;
+            if skip {
+                sites.insert((origin.file.clone(), origin.line));
+            }
+            !skip
+        });
+        Ok(sites)
+    }
+
     pub fn next(
         &mut self,
         pc: usize,

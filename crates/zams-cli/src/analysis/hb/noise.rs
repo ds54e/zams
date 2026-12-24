@@ -439,7 +439,7 @@ pub(super) fn run(
         devices::load(deck, &mut circuit, typed)?
     };
     circuit.set_osdi_workers(workers);
-    let hb = circuit.harmonic_balance(fund, k)?;
+    let hb = table.orbit(&circuit, fund, k)?;
     deck.resistances(&circuit)?.check_hb(&hb)?;
     let units = psd_units(label);
     let mut columns = vec!["frequency_hz", "output_psd", "units", "half_band_psd"];

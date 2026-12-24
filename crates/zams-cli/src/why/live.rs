@@ -128,7 +128,7 @@ pub(super) fn run(
     }
     if !report.enabled {
         for name in completed {
-            writeln!(std::io::stdout(), "Live {name} solve completed.")?;
+            writeln!(crate::outcome::stdout(), "Live {name} solve completed.")?;
         }
     }
     Ok(())

@@ -1,4 +1,5 @@
 //! Sign off a frozen set of externally selected paths against standalone ngspice.
+use std::io::Write as _;
 mod circuit;
 mod input;
 mod measure;
@@ -265,7 +266,7 @@ fn execute(opts: Options) -> Result<Status> {
             .chain(models)
             .any(|path| path.canonicalize().is_ok_and(|p| p == target))
         {
-            return Err("--sdf would overwrite a signoff input".into());
+            return Err(crate::Exit::Usage.error("--sdf would overwrite a signoff input"));
         }
     }
     let mut hashes = d.hashes.clone();
@@ -304,7 +305,7 @@ fn execute(opts: Options) -> Result<Status> {
         ));
     }
     if let Some(file) = opts.flags.get("--sdf") {
-        sdf.write(file, &d.top)?;
+        sdf.write(file, &d.top).map_err(crate::outcome::output)?;
     }
     let input_error = design
         .as_ref()
@@ -339,21 +340,23 @@ fn execute(opts: Options) -> Result<Status> {
         },
         payload: &payload,
     };
-    println!("{}", report.json()?);
+    writeln!(crate::outcome::stdout(), "{}", report.json()?)?;
     Ok(status)
 }
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
-    match parse(args).and_then(|o| o.map(execute).transpose()) {
-        Ok(None) => println!("{}", super::HELP),
-        Ok(Some(Status::Pass)) => (),
-        Ok(Some(Status::Fail)) => std::process::exit(1),
-        Ok(Some(_)) => std::process::exit(5),
-        Err(e) => {
-            eprintln!("zams: {e}");
-            std::process::exit(2)
-        }
-    }
+    let Some(options) = parse(args)? else {
+        println!("{}", super::HELP);
+        return Ok(());
+    };
+    crate::outcome::phase(crate::Exit::Input);
+    let status = execute(options)?;
+    let exit = match status {
+        Status::Pass => crate::Exit::Ok,
+        Status::Fail => crate::Exit::Fail,
+        _ => crate::Exit::Inconclusive,
+    };
+    crate::outcome::check(crate::outcome::Check::new("sta_paths", "agreement", exit));
     Ok(())
 }
 

@@ -1,4 +1,6 @@
 //! Issue #448. Statistical SIN offsets through the CLI's draw projection.
+#[path = "support/analysis_command.rs"]
+mod analysis_command;
 use std::{
     fs,
     process::{Command, Output},
@@ -36,7 +38,10 @@ fn run(deck: &str, cmd: &str, args: &[&str]) -> Output {
     };
     fs::write(dir.join(name), deck).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_zams"));
-    command.current_dir(&dir).args([cmd, "--netlist", name]);
+    command
+        .current_dir(&dir)
+        .args(analysis_command::args(cmd))
+        .args(["--netlist", name]);
     if cmd != "stbmatch" {
         command.args(["--probe", "v(out)"]);
     }

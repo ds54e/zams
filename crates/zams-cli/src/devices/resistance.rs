@@ -352,7 +352,8 @@ impl Resistances {
     /// Some small-signal APIs solve the DC bias internally.
     pub fn check_implicit_dc(&self, circuit: &Circuit) -> Result<()> {
         if !self.laws.is_empty() {
-            self.operating_point(&mut circuit.worker_clone()?, 0., None, None)?;
+            self.operating_point(&mut circuit.worker_clone()?, 0., None, None)
+                .map_err(crate::outcome::execution)?;
         }
         Ok(())
     }

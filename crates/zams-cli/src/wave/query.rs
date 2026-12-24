@@ -1,7 +1,7 @@
 use super::layout::{Layout, TraceLayout};
 use super::raw::validate_raw_name;
 use super::{vcd, WRITE_BUFFER_BYTES};
-use crate::{cosim::Tick, number, output_path, parse_flags, Result, Scratch};
+use crate::{cosim::Tick, number, parse_flags, Result, Scratch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -11,6 +11,7 @@ use zams_cli::fst::{Kind, Writer};
 use zams_cli::xwf2::Reader;
 
 mod diff;
+mod exchange;
 mod post;
 mod summary;
 type Recording = Reader<File>;
@@ -21,7 +22,6 @@ Indexed recordings may use .zwf or .xwf2.
                                                    Compact JSON statistics for one run (default 8 signals)
   zoom   --wave-in FILE --probe LABEL --start SEC --end SEC [--run N]
                                                    Inspect a time interval
-  slice  FILE [--probe A,B] [--out FILE]           Write the selected rows as CSV
   query  FILE --probe A,B [--format csv|json] [--out FILE]
                                                    Read named signals, requiring samples
   diff   FILE OTHER [--probe A,B] [--atol N] [--rtol N] [--format csv|json] [--cross LEVEL]
@@ -38,8 +38,9 @@ Indexed recordings may use .zwf or .xwf2.
                                                    Project the last complete period
   fft    FILE --probe LABEL --sample-rate HZ       Transform a power-of-two block of uniform samples
   soa    FILE --probe LABEL --limit X               Report the sampled absolute peak as JSON
-  export FILE --format csv|raw [--probe A,B] [--out FILE]
-                                                   Stream CSV or ngspice binary RAW
+  import FILE --out FILE.zwf [--plot N]           Read RAW or PSF-ASCII (zero-based plot)
+  export FILE --format csv|npy|raw|psfascii [--probe A,B] [--out FILE]
+                                                   Stream CSV, ngspice binary RAW or PSF-ASCII
   export FILE --format fst --out FILE.fst [--run N]
                                                    Export one time_s run at 1 fs
   export FILE --format vcd|fst --events FILE.events [--min-pulse-ps WIDTH] [--out FILE]
@@ -47,7 +48,7 @@ Indexed recordings may use .zwf or .xwf2.
 
 Summary accepts inclusive --from and --to bounds. Use --json to include JSON errors.
 --start SEC and --end SEC are inclusive. --run N selects a zero-based sweep run.
-Slice, query and find default to run 0. Diff and CSV/RAW export default to all runs (one RAW plot per run).
+Query and find default to run 0. Diff and CSV/RAW export default to all runs (one RAW plot per run).
 Multi-run CSV includes the zero-based run and sweep coordinates, even with --probe.
 FST requires --run for multi-run recordings and a file destination.
 VCD/FST --trace-layout scoped|flat defaults to scoped (cosim.analog and cosim.digital,
@@ -189,6 +190,9 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
     let command = args
         .next()
         .ok_or("missing wave command (see wave --help)")?;
+    if command == "import" {
+        return exchange::import(args);
+    }
     if command == "summary" {
         return summary::run(args.collect());
     }
@@ -202,7 +206,7 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
         {
             return format!("[wave {command}] empty or truncated XWF2 recording").into();
         }
-        format!("[wave {command}] {err}").into()
+        crate::outcome::classify(err.as_ref()).error(format!("[wave {command}] {err}"))
     })
 }
 
@@ -233,7 +237,6 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         "soa" => allowed.extend(["--limit", "--no-prune"]),
         "diff" => allowed.extend(["--other", "--atol", "--rtol", "--format", "--cross"]),
         "query" => allowed.extend(["--out", "--format"]),
-        "slice" => allowed.push("--out"),
         "export" => allowed.extend([
             "--format",
             "--out",
@@ -243,7 +246,7 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         ]),
         "find" => allowed.push("--cross"),
         "-h" | "--help" => {
-            writeln!(std::io::stdout(), "{HELP}")?;
+            writeln!(crate::outcome::stdout(), "{HELP}")?;
             return Ok(());
         }
         _ => return Err(format!("unknown wave command {command:?}").into()),
@@ -259,7 +262,7 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         }
     }
     let Some(flags) = parse_flags(named.into_iter().chain(args), &allowed)? else {
-        writeln!(std::io::stdout(), "{HELP}")?;
+        writeln!(crate::outcome::stdout(), "{HELP}")?;
         return Ok(());
     };
     let get = |flag| flags.get(flag).ok_or_else(|| format!("missing {flag}"));
@@ -285,6 +288,7 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
     if matches!(command, "eye" | "fft" | "query") && get("--probe")?.trim().is_empty() {
         return Err("missing signal name for --probe".into());
     }
+    crate::outcome::phase(crate::Exit::Input);
     if matches!(command, "meas" | "four" | "fft" | "soa" | "eye") {
         return post::run(command, &flags, path, &window, run);
     }
@@ -293,8 +297,8 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
     if run >= r.run_count() {
         return Err(format!("unknown waveform run {run}").into());
     }
-    let mut stdout = io::stdout().lock();
-    if matches!(command, "slice" | "query" | "export") {
+    let mut stdout = crate::outcome::stdout();
+    if matches!(command, "query" | "export") {
         return export(&mut stdout, &mut r, &flags, &window, run, command, path);
     }
     let mut out = BufWriter::new(stdout);
@@ -360,11 +364,13 @@ fn export(
     if events.is_none() && (is_vcd || limit.is_some()) {
         return Err("VCD export and --min-pulse-ps require --events".into());
     }
+    let npy = flags.get("--format").is_some_and(|f| f == "npy");
+    let psf = flags.get("--format").is_some_and(|f| f == "psfascii");
     let raw = command == "export"
         && match flags.get("--format").ok_or("missing --format")?.as_str() {
-            "csv" | "vcd" | "fst" => false,
+            "csv" | "npy" | "vcd" | "fst" | "psfascii" => false,
             "raw" => true,
-            _ => return Err("--format requires csv, raw, fst or vcd".into()),
+            _ => return Err("--format requires csv, npy, raw, psfascii, fst or vcd".into()),
         };
     let runs = if command == "export" && !flags.contains_key("--run") {
         0..r.run_count()
@@ -375,9 +381,17 @@ fn export(
     let mut cols = columns(r, flags.get("--probe"))?;
     // Projected sweep CSV needs all axes preceding time_s, even when
     // the probe list omits them. Other projections start with time alone.
-    if raw || is_fst || flags.contains_key("--probe") {
-        let time = r.time_column()?;
-        let prefix = if multi_csv { 0..=time } else { time..=time };
+    if raw || is_fst || psf || flags.contains_key("--probe") {
+        let time = if raw || is_fst {
+            r.time_column()?
+        } else {
+            r.time_column().unwrap_or(0)
+        };
+        let prefix = if multi_csv || npy {
+            0..=time
+        } else {
+            time..=time
+        };
         cols.retain(|c| !prefix.contains(c));
         cols.splice(..0, prefix);
     }
@@ -420,7 +434,60 @@ fn export(
             json,
             ..RowBuffer::default()
         };
+        if npy {
+            let multi = runs.end - runs.start > 1;
+            let axes = if multi { csv_coordinates(r)? } else { vec![] };
+            let mut names = if multi {
+                vec!["run".to_string()]
+            } else {
+                vec![]
+            };
+            names.extend(
+                cols.iter()
+                    .map(|&c| axes.get(c).unwrap_or(&r.labels()[c]).clone()),
+            );
+            let mut ranges = vec![];
+            let mut count = 0u64;
+            for run in runs.clone() {
+                let range = window.sampled_rows(r, run)?;
+                count = count
+                    .checked_add(range.end - range.start)
+                    .ok_or("too many rows")?;
+                ranges.push((run, range));
+            }
+            super::npy::header(w, &names, names.len(), count)?;
+            for (run, range) in ranges {
+                let mut start = range.start;
+                while start < range.end {
+                    let end = range
+                        .end
+                        .min(r.block_end(start))
+                        .min(start.saturating_add(((1 << 20) / cols.len()).max(1) as u64));
+                    let data = cols
+                        .iter()
+                        .map(|&c| r.samples(c, start..end))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    for i in 0..(end - start) as usize {
+                        super::npy::row(
+                            w,
+                            multi
+                                .then_some(run as f64)
+                                .into_iter()
+                                .chain(data.iter().map(|v| v[i])),
+                        )?;
+                    }
+                    start = end;
+                }
+            }
+            w.flush()?;
+            return Ok(());
+        }
         for run in runs.clone() {
+            if psf {
+                let rows = window.sampled_rows(r, run)?;
+                exchange::export(w, r, &cols, rows)?;
+                continue;
+            }
             if multi_csv {
                 buffer.run_prefix = format!("{run},");
             }
@@ -470,17 +537,25 @@ fn export(
         w.flush()?;
         Ok(())
     };
+    if command == "export" && crate::outcome::json() {
+        crate::outcome::field("format", crate::quoted(&flags["--format"]));
+        if dest.is_none() {
+            return write(&mut io::sink());
+        }
+    }
     if let Some(dest) = dest {
-        let dest = output_path(Path::new(dest))?;
+        let dest = zams_cli::publish::regular_output_path(Path::new(dest))
+            .map_err(crate::outcome::output)?;
         if dest == path.canonicalize()? {
             return Err("output would overwrite input waveform".into());
         }
         if events.map(Path::canonicalize).transpose()?.as_ref() == Some(&dest) {
             return Err("output would overwrite input event log".into());
         }
-        let stage = Scratch::in_dir(dest.parent().ok_or("missing output directory")?)?;
+        let stage = Scratch::in_dir(dest.parent().ok_or("missing output directory")?)
+            .map_err(crate::outcome::output)?;
         let temp = stage.0.join("export");
-        let mut file = File::create(&temp)?;
+        let mut file = File::create(&temp).map_err(crate::outcome::output)?;
         if is_fst {
             let file = BufWriter::new(file);
             if let Some(events) = events {
@@ -504,7 +579,8 @@ fn export(
             write(&mut file)?;
             drop(file);
         }
-        fs::rename(temp, dest)?;
+        fs::rename(temp, &dest).map_err(crate::outcome::output)?;
+        crate::outcome::artifact(&dest, &dest, true).map_err(crate::outcome::output)?;
     } else if !raw && !is_vcd {
         // Publish CSV and JSON only after all selected blocks pass validation.
         // Spool to disk to bound memory for large recordings.

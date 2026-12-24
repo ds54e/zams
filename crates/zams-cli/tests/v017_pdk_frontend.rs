@@ -458,10 +458,7 @@ fn bjt_flicker_is_only_required_by_noise() {
     assert!(Deck::new(body).current().is_finite());
     let noise = format!("{body}\n.noise V(b) V1 lin 1 1k 1k");
     assert!(Deck::new(&noise).current().is_finite());
-    let err = Deck::new(&noise).run("noise", false).1;
-    for key in ["test.sp:4:", "flicker", "kf", "af"] {
-        assert!(err.contains(key), "{err}");
-    }
+    Deck::new(&noise).run("noise", true);
     Deck::new(&noise.replace("kf=1p", "kf=0")).run("noise", true);
 }
 
@@ -517,8 +514,8 @@ fn unsupported_cards_have_actionable_locations() {
             "M1 a a 0 0 m l=1u w=1u\n.model m psp103va",
             "zams pdk install sg13g2",
         ),
-        ("a1 a 0 adc_bridge", "XSPICE/JFET devices are unsupported"),
-        ("j1 a a 0 jj", "XSPICE/JFET devices are unsupported"),
+        ("a1 a 0 adc_bridge", "XSPICE devices are unsupported"),
+        ("j1 a a 0 jj", "JFET model"),
         (".csparam result=42", "unsupported .csparam"),
     ] {
         let log = Deck::new(&format!("V1 a 0 1\n{body}")).run("dc", false).1;

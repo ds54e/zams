@@ -60,7 +60,7 @@ Vbias b 0 1
             for run in 0..runs {
                 let csv = cli(&[
                     "wave",
-                    "slice",
+                    "query",
                     "out.xwf",
                     "--probe",
                     "v(x)",

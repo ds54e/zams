@@ -83,6 +83,7 @@ With .option savecurrents, named branch currents supplement default or requested
   --phase-counters     Include transient phase_counters per run in JSON, or on stderr without
                        --json-out. Counts OSDI Newton iterations, cached sparse LU factors and refactors,
                        last-step fill-in (extra factor nonzeros) and LTE rejections.
+  --info-out FILE      Write zams.info/1 JSON for Spectre tran infotimes and infoname
   --json-out FILE|-    Write run statistics as JSON (use - for JSON-only stdout)
   --osdi FILE          Load model libraries in order (repeat or comma-separate)
   --verify-ngspice     Compare every emitted sample with ngspice
@@ -239,6 +240,7 @@ fn parse_sim_flags(
             "--profile",
             "--verbose",
             "--phase-counters",
+            "--info-out",
             "--json-out",
             "--verify-ngspice",
             "--atol",
@@ -730,6 +732,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         )?;
         return Ok(());
     };
+    flags.insert("info command".into(), "sim".into());
     let (solver_env, _) = check_solver_environment()?;
     let (preset, fmax, tral_defaults) = apply_preset(&mut flags)?;
     let fast = match flags.remove("--accuracy").as_deref() {
@@ -813,11 +816,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let current_atol = tolerance("--atol", 1e-9)?;
     let rtol = tolerance("--rtol", 1e-3)?;
     let json = flags.get("--json-out").map(String::as_str);
-    let mut result =
-        io::BufWriter::with_capacity(crate::wave::WRITE_BUFFER_BYTES, crate::result_output()?);
+    // A named --json-out keeps the ordinary CSV stream on stdout.
+    let sim_csv = crate::outcome::active() && crate::outcome::report().sim_csv;
+    let writer: Box<dyn Write> = if sim_csv {
+        Box::new(crate::reserve_stdout()?)
+    } else {
+        crate::result_output()?
+    };
+    let mut result = io::BufWriter::with_capacity(crate::wave::WRITE_BUFFER_BYTES, writer);
     let profile = flags.contains_key("--profile");
     let verbose = profile || flags.contains_key("--verbose");
     let load_start = profile.then(Instant::now);
+    crate::outcome::phase(crate::Exit::Input);
     let (cards, parasitics) = crate::deck::load_inputs(path, &flags, false, Some("tran"))?;
     let card_outputs = cards.saves_for("tran");
     let card_probes = card_outputs
@@ -930,10 +940,16 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         destinations.push(p.clone());
         Ok(p)
     };
+    crate::outcome::phase(crate::Exit::Output);
     let json_path = json
         .filter(|&s| s != "-")
         .map(|s| dest(publish::regular_output_path(Path::new(s))?))
         .transpose()?;
+    let info_path = flags
+        .get("--info-out")
+        .map(|s| dest(publish::regular_output_path(Path::new(s))?))
+        .transpose()?;
+    let mut info_report: Option<crate::analysis::info::Report> = None;
     let save_state = flags
         .get("--save-state")
         .map(|s| dest(publish::regular_output_path(Path::new(s))?))
@@ -952,33 +968,60 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     let mut probes = Vec::new();
     let mut recording = None;
-    let mut csv = (json != Some("-") && destination.is_none() && raw.is_empty())
-        .then(|| TransientCsv::new(&mut result));
+    let csv_paths = if crate::outcome::active() {
+        std::mem::take(&mut crate::outcome::report().csv_files)
+    } else {
+        Vec::new()
+    };
+    let mut csv_files = csv_paths
+        .iter()
+        .map(|p| raw::Destination::new(dest(publish::regular_output_path(p)?)?))
+        .collect::<Result<Vec<_>>>()?;
+    let mut csv_outputs = csv_files
+        .iter_mut()
+        .map(|d| TransientCsv::new(&mut d.file))
+        .collect::<Vec<_>>();
+    let mut csv = ((sim_csv || json != Some("-"))
+        && destination.is_none()
+        && raw.is_empty()
+        && csv_outputs.is_empty())
+    .then(|| TransientCsv::new(&mut result));
     let mut coordinate_json = String::new();
     let mut reports = Vec::new();
     let mut unresolved = false;
-    let mut assertions = crate::soa::Verdict::Pass;
     let mut osdi_warnings = std::collections::BTreeSet::new();
     let mut ticer_notice_emitted = false;
     let mut bandwidth_warned = false;
     let mut condense_notice_emitted = false;
     let mut delay_notice_emitted = false;
-    for point in 0..plan.template.point_count() {
-        let mut timings = StartupTimings::default();
-        let point_start = profile.then(Instant::now);
-        let mut deck = plan.point(point, &plan.models)?;
-        preset.configure_deck(&mut deck, &flags)?;
-        configure_accuracy(&mut deck, fast, preset == Preset::Mx)?;
-        let (soa, verdict) = crate::soa::assess(&deck, false)?;
-        if verdict != crate::soa::Verdict::Pass {
-            writeln!(io::stderr(), "{soa}")?;
-            assertions = assertions.max(verdict);
-        }
-        let mut reduced_fmax = None;
-        if fold || fmax.is_some() {
-            let stats = plan.template.take_optimizations(point)?;
-            if fold && verbose {
-                writeln!(io::stderr(),
+    let mut recorded = false;
+    let execution: Result<()> = (|| {
+        for point in 0..plan.template.point_count() {
+            crate::outcome::phase(crate::Exit::Input);
+            let mut timings = StartupTimings::default();
+            let point_start = profile.then(Instant::now);
+            let mut deck = plan.point(point, &plan.models)?;
+            if deck.info.is_some() != info_path.is_some() {
+                return Err(
+                    "Spectre info with tran infotimes requires --info-out and vice versa".into(),
+                );
+            }
+            if deck
+                .info
+                .as_ref()
+                .is_some_and(|r| r.kind == crate::analysis::info::Kind::Captab)
+                && (preset == Preset::Mx || fmax.is_some())
+            {
+                return Err("captab cannot use mx or --rc-fmax".into());
+            }
+            preset.configure_deck(&mut deck, &flags)?;
+            configure_accuracy(&mut deck, fast, preset == Preset::Mx)?;
+            let assertion = crate::soa::assess(&deck, crate::soa::Scope::Point(point))?;
+            let mut reduced_fmax = None;
+            if fold || fmax.is_some() {
+                let stats = plan.template.take_optimizations(point)?;
+                if fold && verbose {
+                    writeln!(io::stderr(),
                     "fold_count={} cap_mim={}->{} mos_fold_count={} parallel_caps={} floating_stubs={}",
                     stats.caps + stats.mos + stats.parallel_caps,
                     stats.cap_count,
@@ -987,828 +1030,896 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     stats.parallel_caps,
                     stats.floating_stubs
                 )?;
-            }
-            if let Some(hz) = fmax {
-                if stats.eliminated > 0 {
-                    reduced_fmax = Some(hz);
-                } else if flags.contains_key("--rc-fmax") && !ticer_notice_emitted {
-                    writeln!(
-                        io::stderr(),
-                        "warning: --rc-fmax eliminated 0 nodes at sweep point {} ({hz:e} Hz)",
-                        point + 1
-                    )?;
-                    ticer_notice_emitted = true;
                 }
-                if let Some(rc) = stats.network {
-                    deck.parasitics = Some(std::sync::Arc::new(rc));
-                }
-                if verbose {
-                    writeln!(
-                        io::stderr(),
-                        "ticer fmax={hz:e} reduction_count={} rc_branches={}->{}",
-                        stats.eliminated,
-                        stats.branches.0,
-                        stats.branches.1
-                    )?;
+                if let Some(hz) = fmax {
+                    if stats.eliminated > 0 {
+                        reduced_fmax = Some(hz);
+                    } else if flags.contains_key("--rc-fmax") && !ticer_notice_emitted {
+                        writeln!(
+                            io::stderr(),
+                            "warning: --rc-fmax eliminated 0 nodes at sweep point {} ({hz:e} Hz)",
+                            point + 1
+                        )?;
+                        ticer_notice_emitted = true;
+                    }
+                    if let Some(rc) = stats.network {
+                        deck.parasitics = Some(std::sync::Arc::new(rc));
+                    }
+                    if verbose {
+                        writeln!(
+                            io::stderr(),
+                            "ticer fmax={hz:e} reduction_count={} rc_branches={}->{}",
+                            stats.eliminated,
+                            stats.branches.0,
+                            stats.branches.1
+                        )?;
+                    }
                 }
             }
-        }
-        for warning in deck.osdi_warnings(true) {
-            if osdi_warnings.insert(warning.clone()) {
-                writeln!(io::stderr(), "{warning}")?;
+            for warning in deck.osdi_warnings(true) {
+                if osdi_warnings.insert(warning.clone()) {
+                    writeln!(io::stderr(), "{warning}")?;
+                }
             }
-        }
-        if let Some(start) = point_start {
-            // Charge shared input and plan work only to the first sweep point.
-            timings.osdi_load = deck.osdi_load;
-            timings.parse = shared_parse.take().unwrap_or_default()
-                + start.elapsed().saturating_sub(deck.osdi_load);
-        }
-        if let Some(p) = destinations.iter().find(|p| {
-            if FOLD_OUTPUT_CASE {
-                let key = output_collision_key(p);
-                deck.inputs
+            if let Some(start) = point_start {
+                // Charge shared input and plan work only to the first sweep point.
+                timings.osdi_load = deck.osdi_load;
+                timings.parse = shared_parse.take().unwrap_or_default()
+                    + start.elapsed().saturating_sub(deck.osdi_load);
+            }
+            if let Some(p) = destinations.iter().find(|p| {
+                if FOLD_OUTPUT_CASE {
+                    let key = output_collision_key(p);
+                    deck.inputs
+                        .iter()
+                        .any(|input| output_collision_key(input) == key)
+                } else {
+                    deck.inputs.contains(*p)
+                }
+            }) {
+                return Err(format!("output would overwrite input {}", p.display()).into());
+            }
+            let mut drives = std::collections::BTreeMap::new();
+            // Stamping sets up and qualifies model instances before the final build.
+            let qualify_start = profile.then(Instant::now);
+            let builder = deck.builder_with_drives(&mut drives)?;
+            if let Some(start) = qualify_start {
+                timings.qualify = start.elapsed();
+            }
+            let build_start = profile.then(Instant::now);
+            let mut circuit = deck.finish_circuit(builder)?;
+            let (dt, stop) = deck.tran.ok_or("missing .tran")?;
+            if !stop.is_finite() || !dt.is_finite() {
+                return Err("expected a finite .tran interval and stop time".into());
+            }
+            // Warn at the first affected sweep point, before initialization can fail.
+            if let Some(hz) = reduced_fmax.filter(|_| !bandwidth_warned) {
+                let min_edge = circuit.min_source_edge_time_before(stop);
+                let bandwidth = 0.35 / min_edge;
+                if bandwidth > hz {
+                    writeln!(io::stderr(), "warning: minimum PULSE/PWL rise/fall time t_edge={min_edge:.6e} s implies bandwidth {bandwidth:.6e} Hz (0.35 / t_edge), above TICER fmax={hz:.6e} Hz")?;
+                    bandwidth_warned = true;
+                }
+            }
+            if preset == Preset::Mx {
+                circuit.tighten_initial_dc();
+            }
+            if let Some(start) = build_start {
+                timings.build = start.elapsed();
+            }
+            control::check_bindings(&cards, &deck, &circuit)?;
+            let stage = raw.first().map(|dest| dest.stage.0.clone());
+            // A sweep shares one CSV/XWF header. RAW computes its defaults from
+            // each point independently and can add fields for named writes.
+            let mut signals = if explicit_probes {
+                let mut selected = cli_probes.clone();
+                for (probe, _) in deck.saved_currents(&circuit) {
+                    if matches!(probe, Probe::Current(_)) && !cli_probes.contains(&probe) {
+                        selected.push(probe);
+                    }
+                }
+                selected
+            } else if card_outputs.requested() || deck.save_currents() {
+                card_outputs
+                    .selected(&deck, &circuit)
                     .iter()
-                    .any(|input| output_collision_key(input) == key)
+                    .map(|s| Probe::waveform(s))
+                    .collect::<Result<_>>()?
+            } else if crate::outcome::json()
+                && raw.is_empty()
+                && (!csv_outputs.is_empty() || flags.contains_key("--wave-out"))
+            {
+                raw::defaults(&deck, &circuit)
             } else {
-                deck.inputs.contains(*p)
+                Vec::new()
+            };
+            let mut plot = None;
+            if !raw.is_empty() {
+                let (plots, selected) = raw::Plots::start(
+                    &requests,
+                    raw.iter_mut().map(|dest| &mut dest.file),
+                    point,
+                    &deck,
+                    &circuit,
+                    raw::Analysis::Tran,
+                    signals,
+                )?;
+                signals = selected;
+                plot = Some(plots);
             }
-        }) {
-            return Err(format!("output would overwrite input {}", p.display()).into());
-        }
-        let mut drives = std::collections::BTreeMap::new();
-        // Stamping sets up and qualifies model instances before the final build.
-        let qualify_start = profile.then(Instant::now);
-        let builder = deck.builder_with_drives(&mut drives)?;
-        if let Some(start) = qualify_start {
-            timings.qualify = start.elapsed();
-        }
-        let build_start = profile.then(Instant::now);
-        let mut circuit = deck.finish_circuit(builder)?;
-        let (dt, stop) = deck.tran.ok_or("missing .tran")?;
-        if !stop.is_finite() || !dt.is_finite() {
-            return Err("expected a finite .tran interval and stop time".into());
-        }
-        // Warn at the first affected sweep point, before initialization can fail.
-        if let Some(hz) = reduced_fmax.filter(|_| !bandwidth_warned) {
-            let min_edge = circuit.min_source_edge_time_before(stop);
-            let bandwidth = 0.35 / min_edge;
-            if bandwidth > hz {
-                writeln!(io::stderr(), "warning: minimum PULSE/PWL rise/fall time t_edge={min_edge:.6e} s implies bandwidth {bandwidth:.6e} Hz (0.35 / t_edge), above TICER fmax={hz:.6e} Hz")?;
-                bandwidth_warned = true;
+            if point > 0 && (plot.is_none() || recording.is_some()) && probes != signals {
+                return Err("inconsistent sweep output columns".into());
             }
-        }
-        if preset == Preset::Mx {
-            circuit.tighten_initial_dc();
-        }
-        if let Some(start) = build_start {
-            timings.build = start.elapsed();
-        }
-        control::check_bindings(&cards, &deck, &circuit)?;
-        let stage = raw.first().map(|dest| dest.stage.0.clone());
-        // A sweep shares one CSV/XWF header. RAW computes its defaults from
-        // each point independently and can add fields for named writes.
-        let mut signals = if explicit_probes {
-            let mut selected = cli_probes.clone();
-            for (probe, _) in deck.saved_currents(&circuit) {
-                if matches!(probe, Probe::Current(_)) && !cli_probes.contains(&probe) {
-                    selected.push(probe);
-                }
-            }
-            selected
-        } else if card_outputs.requested() || deck.save_currents() {
-            card_outputs
-                .selected(&deck, &circuit)
+            probes = signals;
+            let mut transforms = Vec::with_capacity(probes.len());
+            let nodes = probes
                 .iter()
-                .map(|s| Probe::waveform(s))
-                .collect::<Result<_>>()?
-        } else {
-            Vec::new()
-        };
-        let mut plot = None;
-        if !raw.is_empty() {
-            let (plots, selected) = raw::Plots::start(
-                &requests,
-                raw.iter_mut().map(|dest| &mut dest.file),
-                point,
-                &deck,
-                &circuit,
-                raw::Analysis::Tran,
-                signals,
-            )?;
-            signals = selected;
-            plot = Some(plots);
-        }
-        if point > 0 && (plot.is_none() || recording.is_some()) && probes != signals {
-            return Err("inconsistent sweep output columns".into());
-        }
-        probes = signals;
-        let mut transforms = Vec::with_capacity(probes.len());
-        let nodes = probes
-            .iter()
-            .map(|probe| {
-                let label = probe.to_string();
-                let raw::BoundSignal(p, n, law) = raw::bind_signal(&deck, &circuit, &label)
-                    .map_err(|e| card_outputs.error(&label, e))?;
-                transforms.push(law);
-                Ok((p, n))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if point == 0 {
-            labels.extend(probes.iter().map(ToString::to_string));
-            if probes.is_empty() {
-                csv = None;
-            }
-        }
-        if let Some((file, stage, path)) = destination.take() {
-            // The recording has no deck alias table. Persist the same public
-            // branch names that online .four reports while the mapping is available.
-            for (label, probe) in labels[axes.len() + 1..].iter_mut().zip(&probes) {
-                if let Probe::Current(name) = probe {
-                    *label = format!("i({})", deck.probe_name(deck.element_name(name)?));
+                .map(|probe| {
+                    let label = probe.to_string();
+                    let raw::BoundSignal(p, n, law) = raw::bind_signal(&deck, &circuit, &label)
+                        .map_err(|e| card_outputs.error(&label, e))?;
+                    transforms.push(law);
+                    Ok((p, n))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if point == 0 {
+                labels.extend(probes.iter().map(ToString::to_string));
+                if probes.is_empty() {
+                    csv = None;
                 }
             }
-            recording = Some((zams_cli::xwf2::Writer::new(file, &labels)?, stage, path));
-        }
-        let coords: Vec<_> = axes
-            .iter()
-            .map(|k| deck.coordinates.get(k).copied().unwrap_or(f64::NAN))
-            .collect();
-        coordinate_json.clear();
-        for (key, value) in axes.iter().zip(&coords).filter(|(_, v)| v.is_finite()) {
-            if !coordinate_json.is_empty() {
-                coordinate_json.push(',');
+            if let Some((file, stage, path)) = destination.take() {
+                // The recording has no deck alias table. Persist the same public
+                // branch names that online .four reports while the mapping is available.
+                for (label, probe) in labels[axes.len() + 1..].iter_mut().zip(&probes) {
+                    if let Probe::Current(name) = probe {
+                        *label = format!("i({})", deck.probe_name(deck.element_name(name)?));
+                    }
+                }
+                recording = Some((zams_cli::xwf2::Writer::new(file, &labels)?, stage, path));
             }
-            zams_cli::append_json_string(&mut coordinate_json, key);
-            write!(coordinate_json, ":{value:e}")?;
-        }
-        if !axes.is_empty() && (verbose || !deck.measures.is_empty() || !deck.four.is_empty()) {
-            writeln!(io::stderr(), "sweep {point} {{{coordinate_json}}}")?;
-        }
-        if probes.is_empty()
-            && ((!plan.template.has_control_output()
-                && !cards.control.display
-                && !deck.measures.iter().any(|m| m.analysis == "tran")
-                && deck.four.is_empty()
-                && save_state.is_none()
-                && !flags.contains_key("--restart"))
-                || verify
-                || flags.contains_key("--wave-out")
-                || plot.is_some())
-        {
-            if deck.save_currents() {
-                return Err(".option savecurrents: no named branch currents available".into());
+            let coords: Vec<_> = axes
+                .iter()
+                .map(|k| deck.coordinates.get(k).copied().unwrap_or(f64::NAN))
+                .collect();
+            coordinate_json.clear();
+            for (key, value) in axes.iter().zip(&coords).filter(|(_, v)| v.is_finite()) {
+                if !coordinate_json.is_empty() {
+                    coordinate_json.push(',');
+                }
+                zams_cli::append_json_string(&mut coordinate_json, key);
+                write!(coordinate_json, ":{value:e}")?;
             }
-            return Err("missing --probe".into());
-        }
-        let mut config = deck.noise_config(&circuit, &flags, stop)?;
-        config.reduced_newton = reduced_newton;
-        circuit.set_adapter_mode(match preset {
-            Preset::Cx => zams_api::AdapterMode::Off,
-            Preset::Ax => zams_api::AdapterMode::Ax,
-            Preset::Mx => zams_api::AdapterMode::Mx,
-        })?;
-        circuit.set_reduced_preset(preset.configure_steps(&mut config, solver_env));
-        config.tral = Some(TralConfig::default());
-        let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;
-        let flicker = deck.flicker_enabled(&flags)?;
-        if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
-            let kind = if flicker { "white + flicker" } else { "white" };
-            writeln!(
-                io::stderr(),
-                "transient {kind} noise seed={seed} fmax={fmax:e} delta={:e} scale={:e}",
-                0.5 / fmax,
-                config.noise_scale
-            )?;
-        }
-        if verify && config.noise_fmax.is_some() {
-            return Err("--verify-ngspice compares deterministic transient samples and requires noise to be off".into());
-        }
-        let reference_lines = verify
-            .then(|| {
-                plan.template
-                    .reference_lines(point, &cards, &mut Default::default())
-            })
-            .transpose()?;
-        config.condense = condense.unwrap_or(config.condense);
-        config.step_ladder = step_ladder;
-        if flags.get("--step-ladder").is_some_and(|v| v == "sqrt2") {
-            config.step_ladder_policy = zams_solve::StepLadder::Sqrt2;
-        }
-        // Resolve MX per sweep point from assembled instances. Older Berkeley
-        // adapters support native bypass even without a checkpointable layout.
-        let native_mx = preset == Preset::Mx
-            && (0..)
-                .map_while(|i| circuit.osdi_model_info(i))
-                .any(|model| model.name.eq_ignore_ascii_case("bsim4_ecl"));
-        config.chord_depth = chord_depth.unwrap_or(if native_mx { 2 } else { config.chord_depth });
-        config.tral = requested_tral
-            .unwrap_or(supports_tral && !native_mx)
-            .then_some(TralConfig {
-                certify,
-                ..tral_defaults
-            });
-        if certify && config.tral.is_none() {
-            return Err("--tral-certify requires --tral on".into());
-        }
-        // The CLI extracts UIC before parsing the solver deck. A time-zero
-        // restart still needs its first-step policy, just like a fresh worker.
-        config.uic = deck.uic;
-        config.osdi_workers = workers;
-        // Checkpoints already mark an unobserved prefix as incomplete.
-        config.observe_trajectory_hash = profile || verify || cache_dir.is_some();
-        let cold_worker = verify_cold
-            .then(|| circuit.worker_clone().map(|c| (c, config.clone())))
-            .transpose()?;
-        let resistances = deck.resistances(&circuit)?;
-        if point == 0 {
-            if let Some(start) = load_start {
+            if !axes.is_empty() && (verbose || !deck.measures.is_empty() || !deck.four.is_empty()) {
+                writeln!(io::stderr(), "sweep {point} {{{coordinate_json}}}")?;
+            }
+            if probes.is_empty()
+                && ((!plan.template.has_control_output()
+                    && !cards.control.display
+                    && !crate::outcome::json()
+                    && !deck.measures.iter().any(|m| m.analysis == "tran")
+                    && deck.four.is_empty()
+                    && info_path.is_none()
+                    && save_state.is_none()
+                    && !flags.contains_key("--restart"))
+                    || verify
+                    || flags.contains_key("--wave-out")
+                    || plot.is_some())
+            {
+                if deck.save_currents() {
+                    return Err(".option savecurrents: no named branch currents available".into());
+                }
+                return Err(crate::Exit::Usage.error("missing --probe"));
+            }
+            let mut config = deck.noise_config(&circuit, &flags, stop)?;
+            config.reduced_newton = reduced_newton;
+            circuit.set_adapter_mode(match preset {
+                Preset::Cx => zams_api::AdapterMode::Off,
+                Preset::Ax => zams_api::AdapterMode::Ax,
+                Preset::Mx => zams_api::AdapterMode::Mx,
+            })?;
+            circuit.set_reduced_preset(preset.configure_steps(&mut config, solver_env));
+            config.tral = Some(TralConfig::default());
+            let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;
+            let flicker = deck.flicker_enabled(&flags)?;
+            if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
+                let kind = if flicker { "white + flicker" } else { "white" };
                 writeln!(
                     io::stderr(),
-                    "profile deck_s={:.9}",
-                    start.elapsed().as_secs_f64()
+                    "transient {kind} noise seed={seed} fmax={fmax:e} delta={:e} scale={:e}",
+                    0.5 / fmax,
+                    config.noise_scale
                 )?;
             }
-        }
-        let ((mut sim, saved), initialization) = timed(profile, "initialization", || {
-            if let Some(path) = flags.get("--restart") {
-                let (sim, context) = deck.restart(circuit, config, Path::new(path))?;
-                Ok((sim, Some(context)))
-            } else {
-                Ok((start_transient(&deck, circuit, config, &resistances)?, None))
+            if verify && config.noise_fmax.is_some() {
+                return Err("--verify-ngspice compares deterministic transient samples and requires noise to be off".into());
             }
-        })?;
-        if profile {
-            let dc = sim.circuit.dc_stats();
-            let portfolio = dc
-                .portfolio_index
-                .map_or_else(|| "none".to_owned(), |i| i.to_string());
-            let (factors, refactors) = sim.circuit.sparse_calls();
-            writeln!(io::stderr(),
+            let reference_lines = verify
+                .then(|| {
+                    plan.template
+                        .reference_lines(point, &cards, &mut Default::default())
+                })
+                .transpose()?;
+            config.condense = condense.unwrap_or(config.condense);
+            config.step_ladder = step_ladder;
+            if flags.get("--step-ladder").is_some_and(|v| v == "sqrt2") {
+                config.step_ladder_policy = zams_solve::StepLadder::Sqrt2;
+            }
+            // Resolve MX per sweep point from assembled instances. Older Berkeley
+            // adapters support native bypass even without a checkpointable layout.
+            let native_mx = preset == Preset::Mx
+                && (0..)
+                    .map_while(|i| circuit.osdi_model_info(i))
+                    .any(|model| model.name.eq_ignore_ascii_case("bsim4_ecl"));
+            config.chord_depth =
+                chord_depth.unwrap_or(if native_mx { 2 } else { config.chord_depth });
+            config.tral = requested_tral
+                .unwrap_or(supports_tral && !native_mx)
+                .then_some(TralConfig {
+                    certify,
+                    ..tral_defaults
+                });
+            if certify && config.tral.is_none() {
+                return Err("--tral-certify requires --tral on".into());
+            }
+            // The CLI extracts UIC before parsing the solver deck. A time-zero
+            // restart still needs its first-step policy, just like a fresh worker.
+            config.uic = deck.uic;
+            config.osdi_workers = workers;
+            // Checkpoints already mark an unobserved prefix as incomplete.
+            config.observe_trajectory_hash = profile || verify || cache_dir.is_some();
+            if let Some(request) = &deck.info {
+                // AX can fold both the devices and the extraction. Preserve
+                // the main simulation and inspect the original physical pins.
+                let load = |extracted| -> Result<LoadedDeck> {
+                    let mut reference =
+                        crate::analysis::info::reference(&flags, point, true, extracted)?;
+                    preset.configure_deck(&mut reference, &flags)?;
+                    configure_accuracy(&mut reference, fast, preset == Preset::Mx)?;
+                    Ok(reference)
+                };
+                let full = fold.then(|| load(true)).transpose()?;
+                let schematic = (request.kind == crate::analysis::info::Kind::Captab
+                    && flags.contains_key("--parasitics"))
+                .then(|| load(false))
+                .transpose()?;
+                let worker = match &full {
+                    Some(d) => d.circuit()?,
+                    None => circuit.worker_clone()?,
+                };
+                let report = crate::analysis::info::transient(
+                    full.as_ref().unwrap_or(&deck),
+                    point,
+                    request,
+                    worker,
+                    config.clone(),
+                    stop,
+                    schematic.as_ref(),
+                )?;
+                if let Some(out) = &mut info_report {
+                    out.merge(report)?;
+                } else {
+                    info_report = Some(report);
+                }
+            }
+            let cold_worker = verify_cold
+                .then(|| circuit.worker_clone().map(|c| (c, config.clone())))
+                .transpose()?;
+            let resistances = deck.resistances(&circuit)?;
+            if point == 0 {
+                if let Some(start) = load_start {
+                    writeln!(
+                        io::stderr(),
+                        "profile deck_s={:.9}",
+                        start.elapsed().as_secs_f64()
+                    )?;
+                }
+            }
+            crate::outcome::phase(crate::Exit::Exec);
+            let ((mut sim, saved), initialization) = timed(profile, "initialization", || {
+                if let Some(path) = flags.get("--restart") {
+                    let (sim, context) = deck
+                        .restart(circuit, config, Path::new(path))
+                        .map_err(crate::outcome::input)?;
+                    Ok((sim, Some(context)))
+                } else {
+                    Ok((start_transient(&deck, circuit, config, &resistances)?, None))
+                }
+            })?;
+            if profile {
+                let dc = sim.circuit.dc_stats();
+                let portfolio = dc
+                    .portfolio_index
+                    .map_or_else(|| "none".to_owned(), |i| i.to_string());
+                let (factors, refactors) = sim.circuit.sparse_calls();
+                writeln!(io::stderr(),
                 "profile dc stage={} portfolio_index={portfolio} iterations={} gmin_steps={} cutbacks={} iters={} init_factors={factors} init_refactors={refactors}",
                 dc.stage, dc.iterations, dc.steps.gmin, dc.steps.cutbacks, dc.iterations,
             )?;
-        }
-        // Initialization can disable TRAL for an individual sweep point.
-        let tral_enabled = sim.config.tral.is_some();
-        if certify && !tral_enabled {
-            return Err("--tral-certify on requires TRAL, which is disabled for circuits with delay history".into());
-        }
-        if requested_tral == Some(true) && !tral_enabled && !delay_notice_emitted {
-            writeln!(
-                io::stderr(),
-                "--tral on requested, but delay history disables TRAL for this circuit"
-            )?;
-            delay_notice_emitted = true;
-        }
-        if sim.config.condense && tral_enabled && !condense_notice_emitted {
-            writeln!(io::stderr(), "With --condense on, private OSDI row condensation is inactive while TRAL is enabled (passive condensation remains active)")?;
-            condense_notice_emitted = true;
-        }
-        let solve_print_rows =
-            !accepted_grid && !nodes.is_empty() && project_algebraic(&deck, &sim);
-        let projection = if accepted_grid {
-            Projection::Accepted
-        } else if solve_print_rows {
-            Projection::Writer
-        } else {
-            measurement_projection(&deck, &sim)
-        };
-        let recording_wave = recording.is_some() || plot.is_some();
-        let identity;
-        let mut cache = if let Some(root) = cache_dir.as_deref() {
-            identity = format!(
+            }
+            // Initialization can disable TRAL for an individual sweep point.
+            let tral_enabled = sim.config.tral.is_some();
+            if certify && !tral_enabled {
+                return Err("--tral-certify on requires TRAL, which is disabled for circuits with delay history".into());
+            }
+            if requested_tral == Some(true) && !tral_enabled && !delay_notice_emitted {
+                writeln!(
+                    io::stderr(),
+                    "--tral on requested, but delay history disables TRAL for this circuit"
+                )?;
+                delay_notice_emitted = true;
+            }
+            if sim.config.condense && tral_enabled && !condense_notice_emitted {
+                writeln!(io::stderr(), "With --condense on, private OSDI row condensation is inactive while TRAL is enabled (passive condensation remains active)")?;
+                condense_notice_emitted = true;
+            }
+            let solve_print_rows =
+                !accepted_grid && !nodes.is_empty() && project_algebraic(&deck, &sim);
+            let projection = if accepted_grid {
+                Projection::Accepted
+            } else if solve_print_rows {
+                Projection::Writer
+            } else {
+                measurement_projection(&deck, &sim)
+            };
+            let recording_wave = recording.is_some() || plot.is_some();
+            let identity;
+            let mut cache = if let Some(root) = cache_dir.as_deref() {
+                identity = format!(
                 "zams/sim/v2 {:?} {:?} {probes:?} {nodes:?} {coords:?} {accepted_grid} {recording_wave} {solve_print_rows} {:?}",
                 deck.tran, deck.tran_start, deck.measures
             );
-            Some(RollingCache::new(
-                Path::new(root),
-                &deck,
-                identity.as_bytes(),
-                stop,
-            )?)
-        } else {
-            None
-        };
-        let mut measurements = crate::measure::start(&deck.measures, "tran", &sim.circuit)?;
-        let width = 1 + 8 * (1 + probes.len());
-        let mut rows = Vec::new();
-        if let Some(cache) = &mut cache {
-            rows = cache.resume(&mut sim, &deck, &four, &mut measurements, width)?;
-        }
-        let hit = cache.is_some() && sim.time > 0.;
-        if hit {
-            resistances.check(sim.time, &sim.x)?;
-        } else if let Some(saved) = saved {
-            if sim.time > stop {
-                return Err("checkpoint is after tstop".into());
-            }
-            resistances.check(sim.time, &sim.x)?;
-            for r in &four {
-                r.check_restart(sim.time)?;
-            }
-            crate::measure::checkpoint::restore(&mut measurements, &saved)?;
-        } else {
-            crate::measure::sample_state(&mut measurements, 0., &sim.x);
-        }
-        let mut pending = checkpoint::Pending::new(
-            &deck,
-            save_state.as_deref(),
-            flags.get("--save-at").map(String::as_str),
-            sim.time,
-            stop,
-        )?;
-        pending.save(&sim, &measurements)?;
-        let run_reference =
-            |sim: &Simulator, lines: &[zams_solve::SpiceLine], times: &[(f64, bool)]| {
-                let hierarchy = crate::front::ReferenceHierarchy::new(lines)?;
-                let expressions = probes
-                    .iter()
-                    .zip(&nodes)
-                    .map(|(probe, &(p, n))| {
-                        if let Some((pos, neg)) = differential(probe) {
-                            let a = Probe::Voltage(pos.into())
-                                .ngspice_expression(&deck, p, &hierarchy)?;
-                            let b = Probe::Voltage(neg.into())
-                                .ngspice_expression(&deck, n, &hierarchy)?;
-                            Ok(format!("({a}-{b})"))
-                        } else {
-                            probe.ngspice_expression(&deck, p, &hierarchy)
-                        }
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                ng_waveform(
+                Some(RollingCache::new(
+                    Path::new(root),
                     &deck,
-                    sim,
-                    &cards,
-                    lines,
-                    &expressions,
-                    flags.get("--osdi-dir").map(Path::new),
-                    times,
-                )
-            };
-        let compare = |time: f64, values: &[f64], expected: &[f64]| -> Result<()> {
-            for ((&value, &expected), probe) in values.iter().zip(expected).zip(&probes) {
-                let atol = match probe {
-                    Probe::Voltage(_) => voltage_atol,
-                    Probe::Current(_) => current_atol,
-                    Probe::Device(label) if label.starts_with("i(") => current_atol,
-                    Probe::Device(_) => voltage_atol,
-                };
-                if !expected.is_finite() || (value - expected).abs() > atol + rtol * expected.abs()
-                {
-                    return Err(format!("ngspice mismatch at {time:e} s: {probe} solver={value:e} ngspice={expected:e}").into());
-                }
-            }
-            Ok(())
-        };
-        // Adaptive endpoints are known only after the run. Keep their times for
-        // ngspice breakpoints and spool the (potentially wide) rows beside the
-        // staged recording. Print-grid verification can still stream directly.
-        let mut times = Vec::new();
-        let mut staged = None;
-        let mut reference = None;
-        if let Some(lines) = &reference_lines {
-            if accepted_grid {
-                let stage = recording
-                    .as_ref()
-                    .map(|(_, stage, _)| &stage.0)
-                    .or(stage.as_ref())
-                    .ok_or("missing waveform destination")?;
-                let path = stage.join("accepted");
-                staged = Some((io::BufWriter::new(fs::File::create(&path)?), path));
+                    identity.as_bytes(),
+                    stop,
+                )?)
             } else {
-                reference = Some(run_reference(&sim, lines, &[])?);
+                None
+            };
+            let mut measurements = crate::measure::start(&deck.measures, "tran", &sim.circuit)?;
+            let width = 1 + 8 * (1 + probes.len());
+            let mut rows = Vec::new();
+            if let Some(cache) = &mut cache {
+                rows = cache.resume(&mut sim, &deck, &four, &mut measurements, width)?;
             }
-        }
-        let mut csv_started = false;
-        if !verify_cold {
-            if let Some(csv) = &mut csv {
-                csv.start_run(&labels, &coords)?;
-                csv_started = true;
-            }
-        }
-        let mut drive_inputs = Vec::new();
-        let laws: Vec<_> = nodes
-            .iter()
-            .map(|(p, n)| (drives.get(p), drives.get(n)))
-            .collect();
-        if let Some((writer, _, _)) = &mut recording {
-            writer.start_run();
-        }
-        let mut output = |row: &[f64], incoming: bool| -> Result<()> {
-            let time = row[coords.len()];
-            let values = &row[coords.len() + 1..];
-            for (probe, value) in probes.iter().zip(values) {
-                if !value.is_finite() {
-                    return Err(format!("non-finite {probe} at {time:e} s").into());
+            let hit = cache.is_some() && sim.time > 0.;
+            if hit {
+                resistances.check(sim.time, &sim.x)?;
+            } else if let Some(saved) = saved {
+                if sim.time > stop {
+                    return Err("checkpoint is after tstop".into());
                 }
-            }
-            if let Some(r) = &mut reference {
-                // ngspice starts UIC output at its first positive step.
-                // Keep our initial state in the recording even in this mode.
-                if time != 0. || !deck.uic {
-                    compare(time, values, r.sample_side(time, incoming)?)?;
+                resistances.check(sim.time, &sim.x)?;
+                for r in &four {
+                    r.check_restart(sim.time)?;
                 }
-            } else if let Some((file, _)) = &mut staged {
-                // Accepted rows at a discontinuity are emitted in order:
-                // incoming first, then the settled value at the same time.
-                if let Some((previous, side)) = times.last_mut() {
-                    if *previous == time && time > 0. {
-                        *side = true;
+                crate::measure::checkpoint::restore(&mut measurements, &saved)?;
+            } else {
+                crate::measure::sample_state(&mut measurements, 0., &sim.x);
+            }
+            let mut pending = checkpoint::Pending::new(
+                &deck,
+                save_state.as_deref(),
+                flags.get("--save-at").map(String::as_str),
+                sim.time,
+                stop,
+            )?;
+            pending.save(&sim, &measurements)?;
+            let run_reference =
+                |sim: &Simulator, lines: &[zams_solve::SpiceLine], times: &[(f64, bool)]| {
+                    let hierarchy = crate::front::ReferenceHierarchy::new(lines)?;
+                    let expressions = probes
+                        .iter()
+                        .zip(&nodes)
+                        .map(|(probe, &(p, n))| {
+                            if let Some((pos, neg)) = differential(probe) {
+                                let a = Probe::Voltage(pos.into())
+                                    .ngspice_expression(&deck, p, &hierarchy)?;
+                                let b = Probe::Voltage(neg.into())
+                                    .ngspice_expression(&deck, n, &hierarchy)?;
+                                Ok(format!("({a}-{b})"))
+                            } else {
+                                probe.ngspice_expression(&deck, p, &hierarchy)
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    ng_waveform(
+                        &deck,
+                        sim,
+                        &cards,
+                        lines,
+                        &expressions,
+                        flags.get("--osdi-dir").map(Path::new),
+                        times,
+                    )
+                };
+            let compare = |time: f64, values: &[f64], expected: &[f64]| -> Result<()> {
+                for ((&value, &expected), probe) in values.iter().zip(expected).zip(&probes) {
+                    let atol = match probe {
+                        Probe::Voltage(_) => voltage_atol,
+                        Probe::Current(_) => current_atol,
+                        Probe::Device(label) if label.starts_with("i(") => current_atol,
+                        Probe::Device(_) => voltage_atol,
+                    };
+                    if !expected.is_finite()
+                        || (value - expected).abs() > atol + rtol * expected.abs()
+                    {
+                        return Err(format!("ngspice mismatch at {time:e} s: {probe} solver={value:e} ngspice={expected:e}").into());
                     }
                 }
-                times.push((time, incoming));
-                for value in values {
-                    file.write_all(&value.to_le_bytes())?;
+                Ok(())
+            };
+            // Adaptive endpoints are known only after the run. Keep their times for
+            // ngspice breakpoints and spool the (potentially wide) rows beside the
+            // staged recording. Print-grid verification can still stream directly.
+            let mut times = Vec::new();
+            let mut staged = None;
+            let mut reference = None;
+            if let Some(lines) = &reference_lines {
+                if accepted_grid {
+                    let stage = recording
+                        .as_ref()
+                        .map(|(_, stage, _)| &stage.0)
+                        .or(stage.as_ref())
+                        .ok_or("missing waveform destination")?;
+                    let path = stage.join("accepted");
+                    staged = Some((io::BufWriter::new(fs::File::create(&path)?), path));
+                } else {
+                    reference = Some(run_reference(&sim, lines, &[])?);
                 }
             }
-            if let Some(csv) = &mut csv {
-                if !csv_started {
+            for output in &mut csv_outputs {
+                output
+                    .start_run(&labels, &coords)
+                    .map_err(crate::outcome::output)?
+            }
+            let mut csv_started = false;
+            if !verify_cold {
+                if let Some(csv) = &mut csv {
                     csv.start_run(&labels, &coords)?;
                     csv_started = true;
                 }
-                csv.sample(&row[coords.len()..])?;
             }
+            let mut drive_inputs = Vec::new();
+            let laws: Vec<_> = nodes
+                .iter()
+                .map(|(p, n)| (drives.get(p), drives.get(n)))
+                .collect();
             if let Some((writer, _, _)) = &mut recording {
-                writer.row(row)?;
+                writer.start_run();
             }
-            if let Some(plot) = &mut plot {
-                plot.row(&row[coords.len()..])?;
-            }
-            Ok(())
-        };
-        let endpoint = |row: &mut [f64], time: f64, state: &[f64]| {
-            let mut changed = row[coords.len()] != time;
-            row[coords.len()] = time;
-            for ((value, &(p, n)), law) in row[coords.len() + 1..]
-                .iter_mut()
-                .zip(&nodes)
-                .zip(&transforms)
-            {
-                let next = law.value(voltage_difference(state, (p, n)));
-                changed |= *value != next;
-                *value = next;
-            }
-            changed
-        };
-        let grid = PrintGrid::new(deck.tran_start, dt, stop);
-        let cursor = || {
-            let mut row = vec![0.; coords.len() + 1 + probes.len()];
-            row[..coords.len()].copy_from_slice(&coords);
-            SampleCursor {
-                row,
-                index: grid.first_index(),
-                last_sample: None,
-            }
-        };
-        let mut actual = cursor();
-        let output_rows = |rows: &[u8],
-                           row: &mut [f64],
-                           output: &mut dyn FnMut(&[f64], bool) -> Result<()>|
-         -> Result<()> {
-            for record in rows.chunks_exact(width) {
-                for (value, bytes) in row[coords.len()..]
-                    .iter_mut()
-                    .zip(record[1..].as_chunks::<8>().0)
-                {
-                    *value = f64::from_le_bytes(*bytes);
-                }
-                output(row, record[0] != 0)?;
-            }
-            Ok(())
-        };
-        let capture = |rows: &mut Vec<u8>, row: &[f64], incoming: bool| -> Result<()> {
-            if (rows.len() + width) as u64 > MAX_PREFIX_BYTES {
-                return Err("incremental waveform exceeds 256 MiB".into());
-            }
-            rows.push(u8::from(incoming));
-            for value in &row[coords.len()..] {
-                rows.extend(value.to_le_bytes());
-            }
-            Ok(())
-        };
-        // Manual restart emits only the suffix. Automatic resume replays
-        // the saved rows, including both limits of a modulation jump.
-        if hit && !verify_cold {
-            output_rows(&rows, &mut actual.row, &mut output)?;
-        }
-        let mut emit = |rows: &mut Vec<u8>, row: &[f64], incoming| -> Result<()> {
-            if cache_dir.is_some() {
-                capture(rows, row, incoming)?;
-            }
-            if !verify_cold {
-                output(row, incoming)?;
-            }
-            Ok(())
-        };
-        if hit || flags.contains_key("--restart") {
-            actual.last_sample = Some(sim.time);
-        }
-        // Waveform recordings include the initial state. Standalone probe
-        // queries keep their requested print times, as used by zams check.
-        let include_initial = accepted_grid || (recording_wave && deck.tran_start == 0.);
-        if include_initial {
-            endpoint(&mut actual.row, sim.time, &sim.x);
-            if actual.last_sample.is_none() {
-                emit(&mut rows, &actual.row, false)?;
-            }
-            actual.last_sample = Some(sim.time);
-        }
-        let jumps = prepare_transient(&mut sim, &deck, &resistances)?;
-        let four_initial = (!four.is_empty()).then(|| sim.snapshot()).transpose()?;
-        let print_time = |index, sim: &Simulator| grid.time(index, &sim.config, &jumps);
-        let print_stop = grid.end(&sim.config);
-        if !accepted_grid && sim.time == print_stop && print_stop < stop {
-            endpoint(&mut actual.row, stop, &sim.x);
-            emit(&mut rows, &actual.row, false)?;
-            actual.last_sample = Some(stop);
-        }
-        if !accepted_grid && sim.time > 0. && sim.time >= print_time(actual.index, &sim) {
-            // Locate the first unprinted point using the writer's exact arithmetic.
-            let (mut lo, mut hi) = (actual.index, u64::MAX);
-            while lo < hi {
-                let m = lo + (hi - lo) / 2;
-                if print_time(m, &sim) <= sim.time {
-                    lo = m + 1;
-                } else {
-                    hi = m;
-                }
-            }
-            actual.index = lo;
-        }
-        let mut sample = |sim: &Simulator,
-                          step: &zams_solve::DenseStep,
-                          landing: Landing,
-                          readings: &mut [crate::measure::Reading],
-                          cursor: &mut SampleCursor,
-                          emit: &mut dyn FnMut(&[f64], bool) -> Result<()>|
-         -> Result<()> {
-            let SampleCursor {
-                row,
-                index,
-                last_sample,
-            } = cursor;
-            if accepted_grid {
-                for (time, state) in crate::measure::accepted_samples(step, sim) {
-                    if endpoint(row, time, state) {
-                        let incoming = landing == Landing::ModulationJump
-                            && time == step.end
-                            && std::ptr::eq(state, &*step.last);
-                        emit(row, incoming)?;
+            let trajectory: Result<()> = (|| {
+                let mut output = |row: &[f64], incoming: bool| -> Result<()> {
+                    let time = row[coords.len()];
+                    let values = &row[coords.len() + 1..];
+                    for (probe, value) in probes.iter().zip(values) {
+                        if !value.is_finite() {
+                            return Err(format!("non-finite {probe} at {time:e} s").into());
+                        }
                     }
-                }
-                *last_sample = Some(step.end);
-                return Ok(());
-            }
-            let mut peaks = solve_print_rows.then(|| Peaks::start(readings, step));
-            // CSV is a point query on the requested grid. Wave files
-            // also describe the segments between those points.
-            let record_jump = recording_wave
-                && landing == Landing::ModulationJump
-                && step.end >= deck.tran_start
-                && nodes.iter().any(|&(p, n)| {
-                    voltage_difference(&step.last, (p, n)) != voltage_difference(&sim.x, (p, n))
-                });
-            while *last_sample != Some(stop) {
-                let (time, label) = grid.sample(*index, &sim.config, &jumps);
-                if record_jump && time >= step.end {
-                    endpoint(row, step.end, &step.last);
-                    emit(row, true)?;
-                    endpoint(row, step.end, &sim.x);
-                    emit(row, false)?;
-                    *last_sample = Some(step.end);
-                    // The right limit replaces a coincident print sample.
-                    if time == step.end {
-                        *index += 1;
+                    if let Some(r) = &mut reference {
+                        // ngspice starts UIC output at its first positive step.
+                        // Keep our initial state in the recording even in this mode.
+                        if time != 0. || !deck.uic {
+                            compare(time, values, r.sample_side(time, incoming)?)?;
+                        }
+                    } else if let Some((file, _)) = &mut staged {
+                        // Accepted rows at a discontinuity are emitted in order:
+                        // incoming first, then the settled value at the same time.
+                        if let Some((previous, side)) = times.last_mut() {
+                            if *previous == time && time > 0. {
+                                *side = true;
+                            }
+                        }
+                        times.push((time, incoming));
+                        for value in values {
+                            file.write_all(&value.to_le_bytes())?;
+                        }
                     }
-                    break;
-                }
-                if time > step.end {
-                    break;
-                }
-                let sample = PrintSample::at(
-                    sim,
-                    step,
-                    time,
-                    landing == Landing::ModulationJump,
-                    solve_print_rows.then_some(&resistances),
-                )?;
-                if let (Some(peaks), PrintSample::State(state)) = (&mut peaks, &sample) {
-                    if time != step.end {
-                        peaks.sample(time, state);
+                    if let Some(csv) = &mut csv {
+                        if !csv_started {
+                            csv.start_run(&labels, &coords)?;
+                            csv_started = true;
+                        }
+                        csv.sample(&row[coords.len()..])?;
                     }
-                }
-                row[coords.len()] = label;
-                for (((value, &(p, n)), &(pos, neg)), law) in row[coords.len() + 1..]
-                    .iter_mut()
-                    .zip(&nodes)
-                    .zip(&laws)
-                    .zip(&transforms)
-                {
-                    let a = sample.node(p, pos.map(|d| (d, &mut drive_inputs)));
-                    let b = sample.node(n, neg.map(|d| (d, &mut drive_inputs)));
-                    *value = law.value(a - b);
-                }
-                emit(row, false)?;
-                *last_sample = Some(label);
-                if label == stop {
-                    break;
-                }
-                *index += 1;
-            }
-            if let Some(peaks) = peaks {
-                peaks.finish(step, sim);
-            }
-            Ok(())
-        };
-        let export_counters = flags.contains_key("--phase-counters");
-        let initial_counts = (profile || export_counters).then(|| {
-            (
-                TransientStart::capture(&sim),
-                sim.stats.accepted,
-                sim.stats.rejected,
-                sim.stats.rejection_reasons,
-            )
-        });
-        let start_time = sim.time;
-        let mut previous_time = start_time;
-        let (mut dt_min, mut dt_max, mut lte_peak) = (f64::INFINITY, 0_f64, 0_f64);
-        let mut dt_hit_max_step = 0_u64;
-        let solve = |sim: &mut Simulator| {
-            advance_with_projection(
-                sim,
-                &projection,
-                stop,
-                &jumps,
-                &resistances,
-                &mut measurements,
-                |sim, step, measurements, landing| {
-                    for r in &mut four {
-                        r.observe(step);
+                    if let Some((writer, _, _)) = &mut recording {
+                        writer.row(row).map_err(crate::outcome::output)?;
                     }
-                    if landing != Landing::Replay && profile {
-                        // A modulation landing can replace the observed
-                        // dense segment with the tail of a replay.
-                        let h = sim.time - previous_time;
-                        dt_hit_max_step +=
-                            u64::from(hit_max_step(previous_time, sim.time, sim.config.max_step));
-                        previous_time = sim.time;
-                        dt_min = dt_min.min(h);
-                        dt_max = dt_max.max(h);
-                        lte_peak = lte_peak.max(sim.stats.last_lte);
+                    if let Some(plot) = &mut plot {
+                        plot.row(&row[coords.len()..])
+                            .map_err(crate::outcome::output)?;
                     }
-                    sample(
-                        sim,
-                        step,
-                        landing,
-                        measurements,
-                        &mut actual,
-                        &mut |row, incoming| emit(&mut rows, row, incoming),
-                    )?;
-                    if landing != Landing::Replay {
-                        pending.save(sim, measurements)?;
+                    recorded = true;
+                    for output in &mut csv_outputs {
+                        output
+                            .sample(&row[coords.len()..])
+                            .map_err(crate::outcome::output)?;
                     }
-                    if let Some(cache) = cache.as_mut().filter(|_| !verify_cold) {
-                        cache.observe(sim, landing, measurements, &four, &rows)?;
-                    }
-                    Ok(())
-                },
-            )
-        };
-        let ((), transient) = timed(profile, "transient", || sim.with_mx_defect_governor(solve))?;
-        let SampleCursor {
-            mut row,
-            last_sample,
-            ..
-        } = actual;
-        if let Some((circuit, config)) = cold_worker {
-            let mut cold = start_transient(&deck, circuit, config, &resistances)?;
-            let mut readings = crate::measure::start(&deck.measures, "tran", &cold.circuit)?;
-            crate::measure::sample_state(&mut readings, 0., &cold.x);
-            // Publish only from this independent run when verifying. A bad
-            // restored sample or solver state must never seed later entries.
-            let mut compared = 0;
-            let mut buffer = Vec::with_capacity(width);
-            let mut compare_row =
-                |compared: &mut usize, row: &[f64], incoming: bool| -> Result<()> {
-                    buffer.clear();
-                    capture(&mut buffer, row, incoming)?;
-                    if !rows[*compared..].starts_with(&buffer) {
-                        return Err(COLD_MISMATCH.into());
-                    }
-                    *compared += width;
                     Ok(())
                 };
-            let mut expected = cursor();
-            if include_initial {
-                endpoint(&mut expected.row, cold.time, &cold.x);
-                compare_row(&mut compared, &expected.row, false)?;
-            }
-            let cold_jumps = prepare_transient(&mut cold, &deck, &resistances)?;
-            cold.with_mx_defect_governor(|cold| {
-                advance_with_projection(
-                    cold,
-                    &projection,
-                    stop,
-                    &cold_jumps,
-                    &resistances,
-                    &mut readings,
-                    |sim, step, readings, landing| {
-                        sample(
+                let endpoint = |row: &mut [f64], time: f64, state: &[f64]| {
+                    let mut changed = row[coords.len()] != time;
+                    row[coords.len()] = time;
+                    for ((value, &(p, n)), law) in row[coords.len() + 1..]
+                        .iter_mut()
+                        .zip(&nodes)
+                        .zip(&transforms)
+                    {
+                        let next = law.value(voltage_difference(state, (p, n)));
+                        changed |= *value != next;
+                        *value = next;
+                    }
+                    changed
+                };
+                let grid = PrintGrid::new(deck.tran_start, dt, stop);
+                let cursor = || {
+                    let mut row = vec![0.; coords.len() + 1 + probes.len()];
+                    row[..coords.len()].copy_from_slice(&coords);
+                    SampleCursor {
+                        row,
+                        index: grid.first_index(),
+                        last_sample: None,
+                    }
+                };
+                let mut actual = cursor();
+                let output_rows = |rows: &[u8],
+                                   row: &mut [f64],
+                                   output: &mut dyn FnMut(&[f64], bool) -> Result<()>|
+                 -> Result<()> {
+                    for record in rows.chunks_exact(width) {
+                        for (value, bytes) in row[coords.len()..]
+                            .iter_mut()
+                            .zip(record[1..].as_chunks::<8>().0)
+                        {
+                            *value = f64::from_le_bytes(*bytes);
+                        }
+                        output(row, record[0] != 0)?;
+                    }
+                    Ok(())
+                };
+                let capture = |rows: &mut Vec<u8>, row: &[f64], incoming: bool| -> Result<()> {
+                    if (rows.len() + width) as u64 > MAX_PREFIX_BYTES {
+                        return Err("incremental waveform exceeds 256 MiB".into());
+                    }
+                    rows.push(u8::from(incoming));
+                    for value in &row[coords.len()..] {
+                        rows.extend(value.to_le_bytes());
+                    }
+                    Ok(())
+                };
+                // Manual restart emits only the suffix. Automatic resume replays
+                // the saved rows, including both limits of a modulation jump.
+                if hit && !verify_cold {
+                    output_rows(&rows, &mut actual.row, &mut output)?;
+                }
+                let mut emit = |rows: &mut Vec<u8>, row: &[f64], incoming| -> Result<()> {
+                    if cache_dir.is_some() {
+                        capture(rows, row, incoming)?;
+                    }
+                    if !verify_cold {
+                        output(row, incoming)?;
+                    }
+                    Ok(())
+                };
+                if hit || flags.contains_key("--restart") {
+                    actual.last_sample = Some(sim.time);
+                }
+                // Waveform recordings include the initial state. Standalone probe
+                // queries keep their requested print times, as used by zams check.
+                let include_initial = accepted_grid || (recording_wave && deck.tran_start == 0.);
+                if include_initial {
+                    endpoint(&mut actual.row, sim.time, &sim.x);
+                    if actual.last_sample.is_none() {
+                        emit(&mut rows, &actual.row, false)?;
+                    }
+                    actual.last_sample = Some(sim.time);
+                }
+                let jumps = prepare_transient(&mut sim, &deck, &resistances)?;
+                let four_initial = (!four.is_empty()).then(|| sim.snapshot()).transpose()?;
+                let print_time = |index, sim: &Simulator| grid.time(index, &sim.config, &jumps);
+                let print_stop = grid.end(&sim.config);
+                if !accepted_grid && sim.time == print_stop && print_stop < stop {
+                    endpoint(&mut actual.row, stop, &sim.x);
+                    emit(&mut rows, &actual.row, false)?;
+                    actual.last_sample = Some(stop);
+                }
+                if !accepted_grid && sim.time > 0. && sim.time >= print_time(actual.index, &sim) {
+                    // Locate the first unprinted point using the writer's exact arithmetic.
+                    let (mut lo, mut hi) = (actual.index, u64::MAX);
+                    while lo < hi {
+                        let m = lo + (hi - lo) / 2;
+                        if print_time(m, &sim) <= sim.time {
+                            lo = m + 1;
+                        } else {
+                            hi = m;
+                        }
+                    }
+                    actual.index = lo;
+                }
+                let mut sample = |sim: &Simulator,
+                                  step: &zams_solve::DenseStep,
+                                  landing: Landing,
+                                  readings: &mut [crate::measure::Reading],
+                                  cursor: &mut SampleCursor,
+                                  emit: &mut dyn FnMut(&[f64], bool) -> Result<()>|
+                 -> Result<()> {
+                    let SampleCursor {
+                        row,
+                        index,
+                        last_sample,
+                    } = cursor;
+                    if accepted_grid {
+                        for (time, state) in crate::measure::accepted_samples(step, sim) {
+                            if endpoint(row, time, state) {
+                                let incoming = landing == Landing::ModulationJump
+                                    && time == step.end
+                                    && std::ptr::eq(state, &*step.last);
+                                emit(row, incoming)?;
+                            }
+                        }
+                        *last_sample = Some(step.end);
+                        return Ok(());
+                    }
+                    let mut peaks = solve_print_rows.then(|| Peaks::start(readings, step));
+                    // CSV is a point query on the requested grid. Wave files
+                    // also describe the segments between those points.
+                    let record_jump = recording_wave
+                        && landing == Landing::ModulationJump
+                        && step.end >= deck.tran_start
+                        && nodes.iter().any(|&(p, n)| {
+                            voltage_difference(&step.last, (p, n))
+                                != voltage_difference(&sim.x, (p, n))
+                        });
+                    while *last_sample != Some(stop) {
+                        let (time, label) = grid.sample(*index, &sim.config, &jumps);
+                        if record_jump && time >= step.end {
+                            endpoint(row, step.end, &step.last);
+                            emit(row, true)?;
+                            endpoint(row, step.end, &sim.x);
+                            emit(row, false)?;
+                            *last_sample = Some(step.end);
+                            // The right limit replaces a coincident print sample.
+                            if time == step.end {
+                                *index += 1;
+                            }
+                            break;
+                        }
+                        if time > step.end {
+                            break;
+                        }
+                        let sample = PrintSample::at(
                             sim,
                             step,
-                            landing,
-                            readings,
-                            &mut expected,
-                            &mut |row, incoming| compare_row(&mut compared, row, incoming),
+                            time,
+                            landing == Landing::ModulationJump,
+                            solve_print_rows.then_some(&resistances),
                         )?;
-                        if let Some(cache) = &mut cache {
-                            cache.observe(sim, landing, readings, &four, &rows[..compared])?;
+                        if let (Some(peaks), PrintSample::State(state)) = (&mut peaks, &sample) {
+                            if time != step.end {
+                                peaks.sample(time, state);
+                            }
                         }
-                        Ok(())
-                    },
-                )
-            })?;
-            if compared != rows.len()
-                || verify_cold_equivalence(&cold, &sim).is_err()
-                || crate::measure::checkpoint::encode(&readings)?
-                    != crate::measure::checkpoint::encode(&measurements)?
-            {
-                return Err(COLD_MISMATCH.into());
-            }
-            output_rows(&rows, &mut row, &mut output)?;
-        }
-        if profile {
-            let r = sim.ringing_profile();
-            writeln!(io::stderr(),
+                        row[coords.len()] = label;
+                        for (((value, &(p, n)), &(pos, neg)), law) in row[coords.len() + 1..]
+                            .iter_mut()
+                            .zip(&nodes)
+                            .zip(&laws)
+                            .zip(&transforms)
+                        {
+                            let a = sample.node(p, pos.map(|d| (d, &mut drive_inputs)));
+                            let b = sample.node(n, neg.map(|d| (d, &mut drive_inputs)));
+                            *value = law.value(a - b);
+                        }
+                        emit(row, false)?;
+                        *last_sample = Some(label);
+                        if label == stop {
+                            break;
+                        }
+                        *index += 1;
+                    }
+                    if let Some(peaks) = peaks {
+                        peaks.finish(step, sim);
+                    }
+                    Ok(())
+                };
+                let export_counters = flags.contains_key("--phase-counters");
+                let initial_counts = (profile || export_counters).then(|| {
+                    (
+                        TransientStart::capture(&sim),
+                        sim.stats.accepted,
+                        sim.stats.rejected,
+                        sim.stats.rejection_reasons,
+                    )
+                });
+                let start_time = sim.time;
+                let mut previous_time = start_time;
+                let (mut dt_min, mut dt_max, mut lte_peak) = (f64::INFINITY, 0_f64, 0_f64);
+                let mut dt_hit_max_step = 0_u64;
+                let solve = |sim: &mut Simulator| {
+                    advance_with_projection(
+                        sim,
+                        &projection,
+                        stop,
+                        &jumps,
+                        &resistances,
+                        &mut measurements,
+                        |sim, step, measurements, landing| {
+                            for r in &mut four {
+                                r.observe(step);
+                            }
+                            if landing != Landing::Replay && profile {
+                                // A modulation landing can replace the observed
+                                // dense segment with the tail of a replay.
+                                let h = sim.time - previous_time;
+                                dt_hit_max_step += u64::from(hit_max_step(
+                                    previous_time,
+                                    sim.time,
+                                    sim.config.max_step,
+                                ));
+                                previous_time = sim.time;
+                                dt_min = dt_min.min(h);
+                                dt_max = dt_max.max(h);
+                                lte_peak = lte_peak.max(sim.stats.last_lte);
+                            }
+                            sample(
+                                sim,
+                                step,
+                                landing,
+                                measurements,
+                                &mut actual,
+                                &mut |row, incoming| emit(&mut rows, row, incoming),
+                            )?;
+                            if landing != Landing::Replay {
+                                pending.save(sim, measurements)?;
+                            }
+                            if let Some(cache) = cache.as_mut().filter(|_| !verify_cold) {
+                                cache.observe(sim, landing, measurements, &four, &rows)?;
+                            }
+                            Ok(())
+                        },
+                    )
+                };
+                let ((), transient) =
+                    timed(profile, "transient", || sim.with_mx_defect_governor(solve))?;
+                let SampleCursor {
+                    mut row,
+                    last_sample,
+                    ..
+                } = actual;
+                if let Some((circuit, config)) = cold_worker {
+                    let mut cold = start_transient(&deck, circuit, config, &resistances)?;
+                    let mut readings =
+                        crate::measure::start(&deck.measures, "tran", &cold.circuit)?;
+                    crate::measure::sample_state(&mut readings, 0., &cold.x);
+                    // Publish only from this independent run when verifying. A bad
+                    // restored sample or solver state must never seed later entries.
+                    let mut compared = 0;
+                    let mut buffer = Vec::with_capacity(width);
+                    let mut compare_row =
+                        |compared: &mut usize, row: &[f64], incoming: bool| -> Result<()> {
+                            buffer.clear();
+                            capture(&mut buffer, row, incoming)?;
+                            if !rows[*compared..].starts_with(&buffer) {
+                                return Err(COLD_MISMATCH.into());
+                            }
+                            *compared += width;
+                            Ok(())
+                        };
+                    let mut expected = cursor();
+                    if include_initial {
+                        endpoint(&mut expected.row, cold.time, &cold.x);
+                        compare_row(&mut compared, &expected.row, false)?;
+                    }
+                    let cold_jumps = prepare_transient(&mut cold, &deck, &resistances)?;
+                    cold.with_mx_defect_governor(|cold| {
+                        advance_with_projection(
+                            cold,
+                            &projection,
+                            stop,
+                            &cold_jumps,
+                            &resistances,
+                            &mut readings,
+                            |sim, step, readings, landing| {
+                                sample(
+                                    sim,
+                                    step,
+                                    landing,
+                                    readings,
+                                    &mut expected,
+                                    &mut |row, incoming| compare_row(&mut compared, row, incoming),
+                                )?;
+                                if let Some(cache) = &mut cache {
+                                    cache.observe(
+                                        sim,
+                                        landing,
+                                        readings,
+                                        &four,
+                                        &rows[..compared],
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                        )
+                    })?;
+                    if compared != rows.len()
+                        || verify_cold_equivalence(&cold, &sim).is_err()
+                        || crate::measure::checkpoint::encode(&readings)?
+                            != crate::measure::checkpoint::encode(&measurements)?
+                    {
+                        return Err(COLD_MISMATCH.into());
+                    }
+                    output_rows(&rows, &mut row, &mut output)?;
+                }
+                if profile {
+                    let r = sim.ringing_profile();
+                    writeln!(io::stderr(),
                 "profile ringing suspects={} probe_pairs={} direct_retries={} damps={} gear_lte_rejects={} trap_lte_rejects={}",
                 r.suspects, r.probe_pairs, r.direct_retries, r.damps, r.gear_lte_rejects, r.trap_lte_rejects,
             )?;
-            writeln!(io::stderr(),
+                    writeln!(io::stderr(),
                 "profile ringing_reasons ring_high_lte_only={} ring_significant_crossing={} ring_charge_defect={} ring_crossing_and_defect={} ring_diffusion={} ring_first_after_gear={} ring_repeat_same_row={} ring_retry_h_ratio={} ring_retry_newton_iters={} ring_retry_refactors={} predicted_gear={} ring_seeded={}",
                 r.ring_high_lte_only, r.ring_significant_crossing, r.ring_charge_defect,
                 r.ring_crossing_and_defect, r.ring_diffusion, r.ring_first_after_gear,
                 r.ring_repeat_same_row, r.ring_retry_h_ratio_sum / r.ring_gear_retries.max(1) as f64,
                 r.ring_retry_newton_iters, r.ring_retry_refactors, r.predicted_gear, r.ring_seeded,
             )?;
-            if preset == Preset::Mx {
-                let [le1, to4, to16, to64, gt64] = r.ring_arrivals;
-                writeln!(io::stderr(),
+                    if preset == Preset::Mx {
+                        let [le1, to4, to16, to64, gt64] = r.ring_arrivals;
+                        writeln!(io::stderr(),
                     "profile mx_crossings ring_arrival_le1={le1} ring_arrival_1_4={to4} ring_arrival_4_16={to16} ring_arrival_16_64={to64} ring_arrival_gt64={gt64} ring_soft_damps={}",
                     r.ring_soft_damps,
                 )?;
-            }
-        }
-        if let Some(plot) = plot {
-            plot.finish()?;
-        }
-        let mut diagnostics = String::new();
-        if let Some(cache) = cache {
-            if cache.saved > 0 {
-                cache.candidates()?;
-            }
-            let saved = cache.saved;
-            let verified = if verify_cold { "true" } else { "null" };
-            writeln!(io::stderr(), "incremental cache_hit={hit} prefix_time={start_time:e} checkpoints_saved={saved} verify_cold_0_ulp={verified}")?;
-            write!(
-                diagnostics,
-                r#","cache_hit":{hit},"prefix_time":{start_time:e},"checkpoints_saved":{saved},"verify_cold_0_ulp":{verified}"#
-            )?;
-        }
-        if let Some((init, accepted, rejected, initial_reasons)) = initial_counts {
-            let counts = init.counts(&sim);
-            if export_counters {
-                if json.is_some() {
-                    write!(diagnostics, r#","phase_counters":{}"#, counts.json())?;
-                } else {
-                    writeln!(io::stderr(), "phase_counters={}", counts.stderr_json())?;
+                    }
                 }
-            }
-            if let Some(elapsed) = transient {
-                timings.solve = initialization.unwrap_or_default() + elapsed;
-                let record = timings.json();
-                writeln!(io::stderr(), "startup_timings={record}")?;
-                if json.is_some() {
-                    write!(diagnostics, r#","startup_timings":{record}"#)?;
-                }
-                // Native backends publish their own in_c_bypass_hits and
-                // in_c_cutoff_hits on the timing read when available.
-                let stats = sim.circuit.newton_timing();
-                if preset != Preset::Cx {
-                    writeln!(
-                        io::stderr(),
-                        "profile requested_v_bypass={:e}",
-                        preset.v_bypass()
+                let mut diagnostics = String::new();
+                if let Some(cache) = cache {
+                    if cache.saved > 0 {
+                        cache.candidates()?;
+                    }
+                    let saved = cache.saved;
+                    let verified = if verify_cold { "true" } else { "null" };
+                    writeln!(io::stderr(), "incremental cache_hit={hit} prefix_time={start_time:e} checkpoints_saved={saved} verify_cold_0_ulp={verified}")?;
+                    write!(
+                        diagnostics,
+                        r#","cache_hit":{hit},"prefix_time":{start_time:e},"checkpoints_saved":{saved},"verify_cold_0_ulp":{verified}"#
                     )?;
                 }
-                let latency = sim.tral_stats();
-                let reduced = if sim.config.reduced_newton {
-                    " reduced_newton=true"
-                } else {
-                    ""
-                };
-                writeln!(io::stderr(),
+                if let Some((init, accepted, rejected, initial_reasons)) = initial_counts {
+                    let counts = init.counts(&sim);
+                    if export_counters {
+                        if json.is_some() {
+                            write!(diagnostics, r#","phase_counters":{}"#, counts.json())?;
+                        } else {
+                            writeln!(io::stderr(), "phase_counters={}", counts.stderr_json())?;
+                        }
+                    }
+                    if let Some(elapsed) = transient {
+                        timings.solve = initialization.unwrap_or_default() + elapsed;
+                        let record = timings.json();
+                        writeln!(io::stderr(), "startup_timings={record}")?;
+                        if json.is_some() {
+                            write!(diagnostics, r#","startup_timings":{record}"#)?;
+                        }
+                        // Native backends publish their own in_c_bypass_hits and
+                        // in_c_cutoff_hits on the timing read when available.
+                        let stats = sim.circuit.newton_timing();
+                        if preset != Preset::Cx {
+                            writeln!(
+                                io::stderr(),
+                                "profile requested_v_bypass={:e}",
+                                preset.v_bypass()
+                            )?;
+                        }
+                        let latency = sim.tral_stats();
+                        let reduced = if sim.config.reduced_newton {
+                            " reduced_newton=true"
+                        } else {
+                            ""
+                        };
+                        writeln!(io::stderr(),
                     "profile solver condense={} step_ladder={} chord_depth={} tral_enabled={tral_enabled} tral_certify={} condensed_rows={} condense_fallbacks={} certify_evals={} defect_wakes={}{reduced}",
                     sim.config.condense,
                     if sim.config.step_ladder_policy == zams_solve::StepLadder::Sqrt2 {
@@ -1821,17 +1932,17 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     latency.certify_evals,
                     latency.defect_wakes,
                 )?;
-                if stats.condense_reduce_time > Duration::ZERO
-                    || stats.condense_expand_time > Duration::ZERO
-                {
-                    writeln!(
-                        io::stderr(),
-                        "profile condense condense_reduce_s={:.9} condense_expand_s={:.9}",
-                        stats.condense_reduce_time.as_secs_f64(),
-                        stats.condense_expand_time.as_secs_f64(),
-                    )?;
-                }
-                writeln!(io::stderr(),
+                        if stats.condense_reduce_time > Duration::ZERO
+                            || stats.condense_expand_time > Duration::ZERO
+                        {
+                            writeln!(
+                                io::stderr(),
+                                "profile condense condense_reduce_s={:.9} condense_expand_s={:.9}",
+                                stats.condense_reduce_time.as_secs_f64(),
+                                stats.condense_expand_time.as_secs_f64(),
+                            )?;
+                        }
+                        writeln!(io::stderr(),
                     "profile accepted={} rejected={} newton_iterations={} osdi_residual_passes={} chord_solves={} sparse_factors={} sparse_refactors={}",
                     sim.stats.accepted - accepted,
                     sim.stats.rejected - rejected,
@@ -1841,79 +1952,80 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     counts.lu_factorizations,
                     counts.lu_refactorizations,
                 )?;
-                // Match the rejected count above even when resuming a checkpoint.
-                let mut reasons = sim.stats.rejection_reasons;
-                reasons.newton -= initial_reasons.newton;
-                reasons.lte -= initial_reasons.lte;
-                reasons.bound_step -= initial_reasons.bound_step;
-                reasons.ringing -= initial_reasons.ringing;
-                reasons.other -= initial_reasons.other;
-                writeln!(io::stderr(), "profile rejection_reasons {reasons}")?;
-                let steps = sim.stats.accepted - accepted;
-                let dt_mean = (sim.time - start_time) / steps.max(1) as f64;
-                writeln!(io::stderr(),
+                        // Match the rejected count above even when resuming a checkpoint.
+                        let mut reasons = sim.stats.rejection_reasons;
+                        reasons.newton -= initial_reasons.newton;
+                        reasons.lte -= initial_reasons.lte;
+                        reasons.bound_step -= initial_reasons.bound_step;
+                        reasons.ringing -= initial_reasons.ringing;
+                        reasons.other -= initial_reasons.other;
+                        writeln!(io::stderr(), "profile rejection_reasons {reasons}")?;
+                        let steps = sim.stats.accepted - accepted;
+                        let dt_mean = (sim.time - start_time) / steps.max(1) as f64;
+                        writeln!(io::stderr(),
                     "profile dt_min={:.6e} dt_mean={dt_mean:.6e} dt_max={dt_max:.6e} max_step={:.6e} dt_hit_max_step={dt_hit_max_step} lte_peak={lte_peak:.6e} lte_rejected={} damping_steps={} reltol={:e} method={:?} errpreset={:?}",
                     dt_min.min(dt_max), sim.config.max_step, reasons.lte, sim.stats.damping_steps - init.damping, sim.config.rtol,
                     sim.config.method, sim.config.errpreset,
                 )?;
-                let digest = sim
-                    .trajectory_digest()
-                    .map_or_else(|| "unavailable".to_owned(), |hash| format!("{hash:016x}"));
-                writeln!(
-                    io::stderr(),
-                    "sim threads={workers} transient_s={:.9} trajectory_hash={digest}",
-                    elapsed.as_secs_f64()
-                )?;
-            }
-        }
-        let t_last = verify_endpoint(last_sample, stop)?;
-
-        if let (Some((mut file, path)), Some(lines)) = (staged, &reference_lines) {
-            file.flush()?;
-            drop(file);
-            let mut reader = io::BufReader::new(fs::File::open(path)?);
-            let mut reference = run_reference(&sim, lines, &times)?;
-            let values = &mut row[coords.len() + 1..];
-            for (time, incoming) in times {
-                for value in &mut *values {
-                    let mut bytes = [0; 8];
-                    reader.read_exact(&mut bytes)?;
-                    *value = f64::from_le_bytes(bytes);
-                }
-                compare(time, values, reference.sample_side(time, incoming)?)?;
-            }
-        }
-        let stats = sim.tral_stats();
-        let latent_hits = stats.latent_hits;
-        let active_evals = stats.active_evals;
-        let mut outcomes = crate::measure::Measurements::default();
-        outcomes.record(&measurements);
-        outcomes.report(io::stderr().lock())?;
-        unresolved |= outcomes.diagnostics().next().is_some();
-        let measures = outcomes.fields();
-        let mut spectra = Vec::new();
-        if let Some(initial) = four_initial {
-            for r in four {
-                let s = sim.with_mx_defect_governor(|sim| r.finish(sim, &initial))?;
-                writeln!(
-                    io::stderr(),
-                    ".four {} at {} Hz, THD = {:.10}%",
-                    s.label,
-                    s.hz,
-                    s.thd
-                )?;
-                let mut harmonics = Vec::new();
-                for (k, hz, amplitude, phase) in s.harmonics() {
-                    writeln!(
-                        io::stderr(),
-                        "  {k} {hz:e} Hz  {amplitude:e}  {phase:e} deg"
-                    )?;
-                    if json.is_some() {
-                        harmonics.push(format!(r#"{{"harmonic":{k},"frequency_hz":{hz},"amplitude":{amplitude},"phase_deg":{phase}}}"#));
+                        let digest = sim.trajectory_digest().map_or_else(
+                            || "unavailable".to_owned(),
+                            |hash| format!("{hash:016x}"),
+                        );
+                        writeln!(
+                            io::stderr(),
+                            "sim threads={workers} transient_s={:.9} trajectory_hash={digest}",
+                            elapsed.as_secs_f64()
+                        )?;
                     }
                 }
-                if json.is_some() {
-                    spectra.push(format!(
+                let t_last = verify_endpoint(last_sample, stop)?;
+
+                if let (Some((mut file, path)), Some(lines)) = (staged, &reference_lines) {
+                    file.flush()?;
+                    drop(file);
+                    let mut reader = io::BufReader::new(fs::File::open(path)?);
+                    let mut reference = run_reference(&sim, lines, &times)?;
+                    let values = &mut row[coords.len() + 1..];
+                    for (time, incoming) in times {
+                        for value in &mut *values {
+                            let mut bytes = [0; 8];
+                            reader.read_exact(&mut bytes)?;
+                            *value = f64::from_le_bytes(bytes);
+                        }
+                        compare(time, values, reference.sample_side(time, incoming)?)?;
+                    }
+                }
+                let stats = sim.tral_stats();
+                let latent_hits = stats.latent_hits;
+                let active_evals = stats.active_evals;
+                let mut outcomes = crate::measure::Measurements::default();
+                outcomes.record(&measurements);
+                outcomes.report(io::stderr().lock())?;
+                unresolved |= outcomes.diagnostics().next().is_some();
+                let measures = outcomes.fields();
+                let mut spectra = Vec::new();
+                if let Some(initial) = four_initial {
+                    for r in four {
+                        let s = sim.with_mx_defect_governor(|sim| r.finish(sim, &initial))?;
+                        writeln!(
+                            io::stderr(),
+                            ".four {} at {} Hz, THD = {:.10}%",
+                            s.label,
+                            s.hz,
+                            s.thd
+                        )?;
+                        let mut harmonics = Vec::new();
+                        for (k, hz, amplitude, phase) in s.harmonics() {
+                            writeln!(
+                                io::stderr(),
+                                "  {k} {hz:e} Hz  {amplitude:e}  {phase:e} deg"
+                            )?;
+                            if json.is_some() {
+                                harmonics.push(format!(r#"{{"harmonic":{k},"frequency_hz":{hz},"amplitude":{amplitude},"phase_deg":{phase}}}"#));
+                            }
+                        }
+                        if json.is_some() {
+                            spectra.push(format!(
                         r#"{{"probe":{},"fundamental_hz":{},"thd_percent":{},"harmonics":[{}]}}"#,
                         crate::quoted(&s.label),
                         s.hz,
@@ -1924,57 +2036,89 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                         },
                         harmonics.join(",")
                     ));
+                        }
+                    }
                 }
-            }
-        }
-        if json.is_some() {
-            let four = if spectra.is_empty() {
-                String::new()
-            } else {
-                format!(r#","four":[{}]"#, spectra.join(","))
-            };
-            let mut metadata = if axes.is_empty() {
-                String::new()
-            } else {
-                format!(",\"step\":{point},\"parameters\":{{{coordinate_json}}}")
-            };
-            if verdict != crate::soa::Verdict::Pass {
-                let resolved = verdict == crate::soa::Verdict::Violated;
-                write!(
-                    metadata,
-                    r#","assertion_failure":{{"resolved":{resolved},"soa":{soa}}}"#
-                )?;
-            }
-            if flicker {
-                write!(
-                    metadata,
-                    r#","trannoise":{{"flicker":true,"fmax_hz":{},"seed":{},"scale":{}}}"#,
-                    sim.config.noise_fmax.unwrap(),
-                    sim.config.white_noise_seed.unwrap(),
-                    sim.config.noise_scale
-                )?;
-            }
-            let schema = if axes.is_empty() {
-                crate::JSON_V1_PREFIX
-            } else {
-                ""
-            };
-            reports.push(format!(
+                if json.is_some() {
+                    let four = if spectra.is_empty() {
+                        String::new()
+                    } else {
+                        format!(r#","four":[{}]"#, spectra.join(","))
+                    };
+                    let mut metadata = if axes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"step\":{point},\"parameters\":{{{coordinate_json}}}")
+                    };
+                    if let Some((resolved, soa)) = &assertion {
+                        write!(
+                            metadata,
+                            r#","assertion_failure":{{"resolved":{resolved},"soa":{soa}}}"#
+                        )?;
+                    }
+                    if flicker {
+                        write!(
+                            metadata,
+                            r#","trannoise":{{"flicker":true,"fmax_hz":{},"seed":{},"scale":{}}}"#,
+                            sim.config.noise_fmax.unwrap(),
+                            sim.config.white_noise_seed.unwrap(),
+                            sim.config.noise_scale
+                        )?;
+                    }
+                    let schema = if axes.is_empty() {
+                        crate::JSON_V1_PREFIX
+                    } else {
+                        ""
+                    };
+                    reports.push(format!(
                 "{{{schema}\"tstop\":{stop:e},\"t_last\":{t_last:e},\"tral_enabled\":{tral_enabled},\"latent_hits\":{latent_hits},\"active_evals\":{active_evals}{metadata}{diagnostics}{measures}{four}}}"
             ));
+                }
+                if verbose {
+                    writeln!(io::stderr(), "sim tstop={stop:e} t_last={t_last:e} tral_enabled={tral_enabled} latent_hits={latent_hits} active_evals={active_evals}")?;
+                }
+                Ok(())
+            })();
+            if let Some(plot) = plot {
+                plot.finish().map_err(crate::outcome::output)?;
+            }
+            trajectory?;
         }
-        if verbose {
-            writeln!(io::stderr(), "sim tstop={stop:e} t_last={t_last:e} tral_enabled={tral_enabled} latent_hits={latent_hits} active_evals={active_evals}")?;
-        }
-    }
+        Ok(())
+    })();
+    let complete = execution.is_ok();
+    let error = execution
+        .err()
+        .map(|e| crate::outcome::classify(e.as_ref()).error(e));
+    crate::outcome::phase(crate::Exit::Output);
     if let Some(csv) = csv {
         csv.out.flush()?;
     }
-    if let Some((writer, stage, path)) = recording {
-        writer.finish()?;
-        publish::replace_regular(&stage.0.join("wave"), &path)?;
+    if complete
+        || (recorded
+            && !verify_cold
+            && error
+                .as_ref()
+                .is_some_and(|e| crate::outcome::classify(e.as_ref()) == crate::Exit::Exec))
+    {
+        if let Some((writer, stage, path)) = recording {
+            writer.finish()?;
+            publish::replace_regular(&stage.0.join("wave"), &path)?;
+            crate::outcome::artifact(&path, &path, complete)?;
+        }
+        raw.extend(csv_files);
+        raw::Destination::publish_prefix(raw, complete)?;
     }
-    raw::Destination::publish_all(raw)?;
+    if let Some(err) = error {
+        return Err(err);
+    }
+
+    if let (Some(path), Some(report)) = (info_path, info_report) {
+        let stage = Scratch::in_dir(path.parent().ok_or("missing output directory")?)?;
+        let file = stage.0.join("info.json");
+        report.write(fs::File::create(&file)?)?;
+        publish::replace_regular(&file, &path)?;
+    }
     if json.is_some() {
         let report = if axes.is_empty() {
             format!("{}\n", reports[0])
@@ -1990,12 +2134,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             let report_path = stage.0.join("report.json");
             fs::write(&report_path, report)?;
             publish::replace_regular(&report_path, &dest)?;
+        } else if sim_csv {
+            crate::outcome::stdout().write_all(report.as_bytes())?;
         } else {
             result.write_all(report.as_bytes())?;
             result.flush()?;
         }
     }
-    assertions.check()?;
     crate::measure::status(unresolved)
 }
 

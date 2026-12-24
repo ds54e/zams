@@ -23,7 +23,7 @@ def run(*args):
 
 
 def both(cmd, *args, deck=dut):
-    args = (cli, cmd, "--netlist", deck, *args)
+    args = (cli, *(("mismatch", cmd[:-5]) if cmd.endswith("match") else (cmd,)), "--netlist", deck, *args)
     one = run(*args, "--threads", "1")
     assert one == run(*args, "--threads", "20"), cmd
     return one
@@ -91,7 +91,7 @@ gain acmatch output=V(out,0) freq=pole
 }"""))
     assert [(r["pole"], r["frequency_hz"]) for r in report()] == [(1000,1000)]*2 + [(2000,2000)]*2
     dut.write_text(example.read_text().replace(spread, "gain out acmatch freq=r"))
-    bad = subprocess.run([cli, "acmatch", "--netlist", dut], capture_output=True, text=True)
+    bad = subprocess.run([cli, "mismatch", "ac", "--netlist", dut], capture_output=True, text=True)
     assert bad.returncode and not bad.stdout and "draw changes AC frequency grid" in bad.stderr
     # One shared AC magnitude, one independent quadrature draw at a transfer null.
     dut.write_text("""simulator lang=spectre

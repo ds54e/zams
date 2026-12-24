@@ -96,8 +96,16 @@ impl Drop for Bench {
     }
 }
 fn success(out: Output) -> String {
-    assert!(
-        out.status.success(),
+    // A requested scalar without a value must still preserve the numeric
+    // output of the other channels. Timing metrics can be nonbinding.
+    let unresolved = String::from_utf8_lossy(&out.stdout).contains(" = unresolved")
+        && String::from_utf8_lossy(&out.stderr).contains(": INCONCLUSIVE");
+    expect_code(out, if unresolved { 5 } else { 0 })
+}
+fn expect_code(out: Output, code: i32) -> String {
+    assert_eq!(
+        out.status.code(),
+        Some(code),
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
@@ -1237,8 +1245,8 @@ endmodule";
     // Without the correcting drive, the committed advance must still fail.
     b.put("dut.sv", &dut.replace("#4 d <= 1", "#4 d <= 0"));
     let out = b.cosim("future.sp", &[]);
-    assert!(!out.status.success());
-    assert!(!b.0.join("cosim.xwf2").exists());
+    assert_eq!(out.status.code(), Some(4));
+    assert!(b.wave("cosim.xwf2").rows() > 0);
 }
 
 #[test]
@@ -1612,9 +1620,13 @@ fn pulse_failure_leaves_all_cosim_destinations_unpublished() {
         args.extend(trace_args);
         let out = b.cosim("dut.sp", &args);
         assert!(!out.status.success());
+        assert_eq!(out.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&out.stderr).contains("d(q) high pulse"));
-        for file in ["cosim.xwf2", "cosim.events", "failed.vcd", "failed.fst"] {
-            assert!(!b.0.join(file).exists());
+        for file in ["cosim.xwf2", "cosim.events"]
+            .into_iter()
+            .chain(args.iter().copied().filter(|a| a.starts_with("failed.")))
+        {
+            assert!(!b.bytes(file).is_empty());
         }
     }
     success(b.cosim("dut.sp", &["--min-pulse-ps", "1"]));

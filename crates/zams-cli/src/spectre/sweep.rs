@@ -245,8 +245,8 @@ fn take_tables(
     let mut scope = ScopeDepth::default();
     let mut iter = std::mem::take(lines).into_iter();
     while let Some(line) = iter.next() {
-        let (name, tail) = split(&line.text);
-        if line.spice || tail.trim_end_matches('{').trim() != "paramset" || !tail.ends_with('{') {
+        let (name, _) = split(&line.text);
+        if line.spice || !crate::cards::vocabulary::table_header(&line.text) {
             scope.top_level(&line);
             ordinary.push(line);
             continue;

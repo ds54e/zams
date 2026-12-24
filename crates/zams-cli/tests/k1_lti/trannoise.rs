@@ -553,7 +553,7 @@ fn white_transient_rejects_compact_and_foundry_diode_kf_before_output() {
                 |deck: &str| b.output(deck, "sim", &["--probe", "v(out)", "--threads", workers]);
             for switch in ["flicker=no", "flicker=no scale=0", ""] {
                 let out = run(&format!("{body} {switch}"));
-                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                assert_eq!(out.status.code(), Some(3), "{out:?}");
                 assert!(out.stdout.is_empty());
                 let err = String::from_utf8(out.stderr).unwrap();
                 assert!(err.contains("1/f") && err.contains("KF"), "{err}");

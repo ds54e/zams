@@ -258,7 +258,7 @@ fn invalid_raw_output_preserves_existing_files() {
     fs::write(&stage, b"busy").unwrap();
     for options in [
         &["--raw-out", "previous.raw"][..],
-        &["-o", "results.csv"],
+        &["-o", "results.invalid"],
         &["--raw-out", "test.sp"],
         &["--raw-out", "one.raw", "-o", "two.raw"],
         &["--raw-out"],

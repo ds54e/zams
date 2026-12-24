@@ -369,7 +369,7 @@ fn corrupt_archive_is_rejected_before_even_listing_with_tar() {
     // These bytes cannot be listed by tar. The digest error must win.
     let error = f.failure(&digest);
     assert!(error.contains("archive SHA-256 mismatch"), "{error}");
-    assert_eq!(run_install(&f.install_args(&digest)), ExitCode::from(2));
+    assert_eq!(run_install(&f.install_args(&digest)), ExitCode::from(3));
     assert_eq!(fs::read_dir(&f.dest).unwrap().count(), 0);
 }
 
@@ -621,7 +621,7 @@ fn relative_zams_overrides_fail_before_publication() {
         for mut command in [
             f.archive_command(&digest),
             f.cli(&["pdk", "doctor"]),
-            f.cli(&["compile", "load.vams"]),
+            f.cli(&["pdk", "compile", "load.vams"]),
             f.cli(&["op", "--netlist", "dut.sp"]),
             f.cli(&["pdk", "install", "gf180mcu", "--from", "."]),
         ] {
@@ -686,7 +686,7 @@ fn cold_archive_binds_native_engine_and_selects_generation_compiler() {
     .unwrap();
     fs::write(f.root.join("load.vams"), "module load(inout electrical a, inout electrical b); analog begin I(a,b) <+ 1e-3 * V(a,b); end endmodule").unwrap();
     let result = success(
-        f.cli(&["compile", "load.vams"])
+        f.cli(&["pdk", "compile", "load.vams"])
             .env("XDG_CACHE_HOME", "rel"),
     );
     assert!(Path::new(result.trim())
@@ -768,9 +768,23 @@ fn sky130_stages_foundry_globals_and_only_available_cells() {
     fs::create_dir_all(models.join("parameters")).unwrap();
     fs::write(models.join("parameters/lod.spice"), "* LOD\n").unwrap();
     let globals = ".option scale=1.0u\n.param\n+ offset=1e-9\n";
-    fs::write(models.join("all.spice"), format!("{globals}.include \"parameters/lod.spice\"\n.include \"../cells/absent/model.spice\"\n")).unwrap();
+    fs::write(
+        models.join("all.spice"),
+        format!("{globals}.include \"parameters/lod.spice\"\n"),
+    )
+    .unwrap();
     let mut lines = String::new();
-    for cell in ["nfet_01v8", "pfet_01v8"] {
+    for cell in [
+        "nfet_01v8",
+        "pfet_01v8",
+        "nfet_01v8_lvt",
+        "pfet_01v8_hvt",
+        "nfet_g5v0d10v5",
+        "npn_05v5",
+        "pnp_05v5",
+        "res_high_po",
+        "cap_mim_m3",
+    ] {
         let dir = f.src.join("cells").join(cell);
         fs::create_dir_all(&dir).unwrap();
         let prefix = format!("sky130_fd_pr__{cell}__");
@@ -801,12 +815,17 @@ fn sky130_stages_foundry_globals_and_only_available_cells() {
             .arg(&stage)
             .args(["sky130", "bsim4_ecl.osdi", "."]),
     );
+    assert!(stage.join("cards/models/parameters/lod.spice").is_file());
+    assert_eq!(
+        fs::read(stage.join("cards/models/all.spice")).unwrap(),
+        fs::read(models.join("all.spice")).unwrap()
+    );
     let index = fs::read_to_string(stage.join("cards/models/sky130.lib.spice"))
         .unwrap()
         .replace("\r\n", "\n");
     assert_eq!(
         index,
-        format!(".lib tt\n.include lod.spice\n{lines}{globals}.endl tt\n")
+        format!(".lib tt\n{lines}.INCLUDE 'all.spice' ; globals\n.endl tt\n")
     );
 }
 
@@ -880,7 +899,7 @@ fn signed_metadata_policy_rejects_spice_in_text() {
 fn signed_install_reverifies_offline_cache() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::native();
-    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let version = concat!("v", include_str!("../../../VERSION"));
     let filename = format!(
         "zams-osdi-bundle-{version}-{}.tar.gz",
         engine_bundle::host()

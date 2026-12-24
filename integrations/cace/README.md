@@ -10,7 +10,9 @@ uses an ideal transconductor, a single output pole and a fixed bias current.
 It needs no PDK or CACE installation.
 
 ```sh
-export PATH="$PWD/integrations/xschem:$PATH"
+tools=$(mktemp -d)
+ln -s "$(command -v zams)" "$tools/zams-ngspice"
+export PATH="$tools:$PATH"
 deck="$PWD/integrations/cace/ota_tb.spice"
 work=$(mktemp -d)
 mkdir "$work/tran" "$work/dc" "$work/ac"
@@ -20,8 +22,8 @@ mkdir "$work/tran" "$work/dc" "$work/ac"
 cat "$work/ac/measures.log"
 ```
 
-The [launcher](../xschem/zams-ngspice) maps `-b FILE` to `zams sim --netlist FILE`
-for the transient step. Run DC and AC separately. Each run writes `ota.dat`
+The link selects Zams batch mode for the transient step.
+Run DC and AC separately. Each run writes `ota.dat`
 in its working directory. Keep a separate directory per analysis and corner.
 The bench sets `wr_singlescale` and `numdgt=17` for deterministic, headerless
 `wrdata` tables. Leave probe and waveform overrides off.

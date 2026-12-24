@@ -207,7 +207,7 @@ fn mos_extension<'a>(info: ModelInfo<'_>, param: &'a str) -> Option<&'a str> {
 
 // The extension distinguishes a positive, below-threshold gate drive
 // from cutoff. Use voltages in the active source orientation.
-fn region(drive: f64, overdrive: f64, margin: f64) -> f64 {
+pub(super) fn region(drive: f64, overdrive: f64, margin: f64) -> f64 {
     if overdrive <= 0. {
         if drive <= 0. {
             0.
@@ -294,37 +294,83 @@ impl MosProbe {
 }
 
 fn mos_region(c: &Circuit, index: usize, x: &[f64], polarity: f64) -> Result<f64> {
-    let [vgs, vds, vth, vdsat, vgt, vsat, ng_gs, ng_ds] = c.dc_opvars(
-        index,
-        x,
-        [
-            "vgs", "vds", "vth", "vdsat", "vgt", "vsat", "ng_vgs", "ng_vds",
-        ],
-    )?;
+    let values = c.dc_opvars(index, x, MARGIN_KEYS)?;
+    let m = mos_margins(c, index, polarity, values);
+    if m.reversed.is_none() {
+        return Err("region requires vds".into());
+    }
+    if values[0].or(values[6]).is_none() {
+        return Err("region requires vgs".into());
+    }
+    if m.overdrive.is_none() {
+        return Err("region requires vth".into());
+    }
+    m.region
+        .ok_or_else(|| "region requires vdsat or vsat".into())
+}
+
+pub(super) fn model_polarity(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> f64 {
+    let model = &deck.models[&e.args[0]];
+    let default = if model.model_type.contains("pmos") {
+        -1.
+    } else {
+        1.
+    };
+    model
+        .numeric
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "type")
+        .map_or(default, |(_, value)| *value)
+}
+
+pub(super) struct Margins {
+    pub region: Option<f64>,
+    pub reversed: Option<bool>,
+    pub overdrive: Option<f64>,
+    pub headroom: Option<f64>,
+    pub psp: bool,
+}
+
+pub(super) const MARGIN_KEYS: [&str; 8] = [
+    "vgs", "vds", "vth", "vdsat", "vgt", "vsat", "ng_vgs", "ng_vds",
+];
+
+pub(super) fn mos_margins(
+    c: &Circuit,
+    index: usize,
+    polarity: f64,
+    values: [Option<f64>; 8],
+) -> Margins {
+    let [vgs, vds, vth, vdsat, vgt, vsat, ng_gs, ng_ds] = values;
     // Berkeley VON is normalized even on older engines whose terminal
     // voltages are raw. A depletion threshold retains its negative sign.
     let sign = if vgt.is_some() { 1. } else { polarity };
-    let ds = ng_ds
-        .or_else(|| vds.map(|v| sign * v))
-        .ok_or("region requires vds")?;
+    let ds = ng_ds.or_else(|| vds.map(|v| sign * v));
     let drive = ng_gs
         .or_else(|| vgs.map(|v| sign * v))
-        .ok_or("region requires vgs")?
-        - ds.min(0.);
-    let overdrive = match vgt {
-        Some(v) => v,
-        None => {
-            let vt = vth.ok_or("region requires vth")?;
-            let berkeley = ng_gs.is_some()
-                || c.osdi_model_info(index)
-                    .is_some_and(|info| ModelFamily::classify(info.name) == ModelFamily::Bsim4Ecl);
-            drive - if berkeley { vt } else { sign * vt }
-        }
-    };
-    let margin = vsat
-        .or_else(|| vdsat.map(|sat| ds.abs() - sat.abs()))
-        .ok_or("region requires vdsat or vsat")?;
-    Ok(region(drive, overdrive, margin))
+        .zip(ds)
+        .map(|(gs, ds)| gs - ds.min(0.));
+    let berkeley = ng_gs.is_some()
+        || c.osdi_model_info(index)
+            .is_some_and(|info| ModelFamily::classify(info.name) == ModelFamily::Bsim4Ecl);
+    let overdrive = vgt.or_else(|| {
+        drive
+            .zip(vth)
+            .map(|(d, vt)| d - if berkeley { vt } else { sign * vt })
+    });
+    let headroom = vsat.or_else(|| ds.zip(vdsat).map(|(ds, sat)| ds.abs() - sat.abs()));
+    let region = drive
+        .zip(overdrive)
+        .zip(headroom)
+        .map(|((d, u), h)| region(d, u, h));
+    Margins {
+        region,
+        reversed: ds.map(|d| d < 0.),
+        overdrive,
+        headroom,
+        psp: vsat.is_some(),
+    }
 }
 
 // ngspice prefixes flattened X-device paths with the leaf device letter.
@@ -333,7 +379,7 @@ pub(crate) fn raw_device_name(deck: &LoadedDeck, name: &str) -> String {
     let name = deck.probe_name(name).to_ascii_lowercase();
     if name.starts_with('x') {
         if let Some((_, leaf)) = name.rsplit_once('.') {
-            if let Some(letter @ ('m' | 'n' | 'q')) = leaf.chars().next() {
+            if let Some(letter @ ('m' | 'n' | 'q' | 'j')) = leaf.chars().next() {
                 return format!("{letter}.{name}");
             }
         }
@@ -582,18 +628,7 @@ impl Signals {
             }
         }
         if param == "region" {
-            let model = &deck.models[&e.args[0]];
-            let default = if model.model_type.contains("pmos") {
-                -1.
-            } else {
-                1.
-            };
-            let polarity = model
-                .numeric
-                .iter()
-                .rev()
-                .find(|(key, _)| key == "type")
-                .map_or(default, |(_, value)| *value);
+            let polarity = model_polarity(deck, e);
             self.polarity.insert(index, polarity);
         }
         let info = c
@@ -897,7 +932,8 @@ pub(crate) fn write_raw(
         signals: &names,
         rows: &rows,
     };
-    raw::write_raw_plots_atomic(output.path, &[plot])?;
+    raw::write_raw_plots_atomic(output.path, &[plot]).map_err(crate::outcome::output)?;
+    crate::outcome::artifact(output.path, output.path, true).map_err(crate::outcome::output)?;
     Ok(())
 }
 
@@ -1060,32 +1096,32 @@ fn biases(
         Some(SourceSweep::Single { source, values, .. }) => {
             let resistances = deck.resistances(&c)?;
             let mut measures = crate::measure::start(specs, "dc", &c)?;
-            let mut previous = None;
-            let mut prev_bias = None;
-            for value in values {
-                let bias = deck.source_bias(&source, value);
-                let x = super::counted_dc(&mut c, &mut table.counters, |c| {
-                    resistances.operating_point_with_prev_bias(
-                        c,
-                        0.,
-                        previous.as_deref(),
-                        Some(bias),
-                        prev_bias,
-                    )
-                })?;
-                deck.check_swept_bias(&c, &x)?;
-                emit(table, &c, &x, &[value])?;
-                crate::measure::sample_state(&mut measures, value, &x);
-                previous = Some(x);
-                prev_bias = Some(bias.1);
-            }
+            // Saved signals must use the same prediction history as explicit
+            // probes and batch output, including nonlinear continuation.
+            let mut counters = table.counters.take();
+            let result = super::single_dc(
+                deck,
+                &mut c,
+                &resistances,
+                &source,
+                &values,
+                &mut counters,
+                |value, x, circuit| {
+                    emit(table, circuit, x, &[value])?;
+                    crate::measure::sample_state(&mut measures, value, x);
+                    Ok(())
+                },
+            );
+            table.counters = counters;
+            result?;
             table.measure(&measures)?;
         }
         None => {
             let resistances = deck.resistances(&c)?;
             let x = super::counted_dc(&mut c, &mut table.counters, |c| {
                 resistances.operating_point(c, 0., None, None)
-            })?;
+            })
+            .map_err(crate::outcome::execution)?;
             deck.check_swept_bias(&c, &x)?;
             emit(table, &c, &x, &[])?;
             super::measure_dc_bias(specs, &c, &x, table)?;

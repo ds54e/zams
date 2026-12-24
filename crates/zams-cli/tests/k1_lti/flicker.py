@@ -11,6 +11,8 @@ tests = Path(__file__).resolve().parents[1]
 
 
 def run(deck, *args, error=None):
+    if args[0] == "pnoise":
+        args = ("pss", "--pnoise", *args[1:])
     Path("bench.sp").write_text(deck)
     p = subprocess.run([zams, *args, "--netlist", "bench.sp"], capture_output=True, text=True)
     if error:
@@ -124,7 +126,7 @@ t tran step=1u stop=16.384m noisefmax=500k noiseseed=31 noiseflicker=yes"""
     tail = run(spice, *args, "--threads", "20", "--restart", "state").splitlines()[1:]
     assert tail and tail == trace.splitlines()[-len(tail):]
     report = json.loads(run(spice, *args, "--json-out", "-"))
-    assert report["trannoise"] == dict(seed=31, scale=1, fmax_hz=500000, flicker=True)
+    assert report["runs"][0]["trannoise"] == dict(seed=31, scale=1, fmax_hz=500000, flicker=True)
     x = [float(row["v(out)"]) for row in csv.DictReader(trace.splitlines())]
 
     # For S(f)=A/f the variance of increments grows by 2 A ln(10) per decade.

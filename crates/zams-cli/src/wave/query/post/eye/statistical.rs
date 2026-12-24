@@ -284,7 +284,7 @@ pub(super) fn run(
         reports.push(format!(r#"{{"threshold":{},"eye_width":{width_s},"eye_height":{height},"peak_distortion_height":{bound},"peak_distortion_width":{peak_s}}}"#,lo+threshold*dv));
     }
     writeln!(
-        std::io::stdout(),
+        crate::outcome::stdout(),
         r#"{{{}"mode":"statistical","levels":{levels},"ui":{ui},"phase":{phase},"symbols":{},"target_ber":{ber},"eyes":[{}]}}"#,
         crate::JSON_V1_PREFIX,
         codes.len(),

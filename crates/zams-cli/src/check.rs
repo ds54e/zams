@@ -980,13 +980,16 @@ impl Case {
         match &self.probe {
             Some(probe) => Ok(Some(probe.clone())),
             None if analysis == Analysis::Noise => Ok(None),
-            None => Ok(Some(default_probes(&self.netlist, osdi, analysis)?)),
+            None => Ok(Some(
+                default_probes(&self.netlist, osdi, analysis).map_err(crate::outcome::input)?,
+            )),
         }
     }
 }
 
 #[derive(Default)]
 struct Measurements {
+    missing_measurement: bool,
     points: usize,
     assertion_failure: Option<(bool, String)>,
     unresolved: BTreeSet<String>,
@@ -998,7 +1001,7 @@ impl Measurements {
         self.values.entry(name.to_owned()).or_default().push(value);
     }
 
-    // Read sim --json-out so scalar results are independent of the selected
+    // Read sim --json so scalar results are independent of the selected
     // waveform probes, print grid and diagnostic text.
     fn transient(&mut self, text: &str) -> Result<()> {
         let summary = sim::summary::read(text, |j| {
@@ -1278,11 +1281,12 @@ impl<'a> Run<'a> {
                 .iter()
                 .map(|k| deck.coordinates.get(k).copied().unwrap_or(f64::NAN))
                 .collect();
-            let (soa, verdict) = crate::soa::assess(&deck, false)?;
-            if verdict == crate::soa::Verdict::Violated {
-                self.results.assertion_failure = Some((true, soa));
-            } else if verdict == crate::soa::Verdict::Unknown {
-                self.results.assertion_failure.get_or_insert((false, soa));
+            if let Some((violated, soa)) =
+                crate::soa::assess(&deck, crate::soa::Scope::Point(point))?
+            {
+                if violated || self.results.assertion_failure.is_none() {
+                    self.results.assertion_failure = Some((violated, soa));
+                }
             }
             self.point(&deck, flags, &probes, &coords, &mut csv)?;
         }
@@ -1576,6 +1580,7 @@ fn simulate(
 ) -> Result<Measurements> {
     let command = analysis.command();
     let mut sim = Command::new(std::env::current_exe()?);
+    sim.env("ZAMS_NGSPICE_COMPAT", "native");
     sim.arg(command);
     for (key, value) in flags {
         sim.args([key, value]);
@@ -1587,34 +1592,37 @@ fn simulate(
         // alongside the CSV, which remains the sole input to the digest.
         sim.arg("--raw-out").arg(path.with_extension("raw"));
     }
-    sim.stdout(File::create(path)?);
     let mut results = Measurements::default();
-    let summary = path.with_extension("json");
+    // Qualification always reads the complete file, even when the JSON
+    // preview omits rows. Preserve the formatted grid used by sim.
     if analysis == Analysis::Tran {
-        sim.arg("--json-out").arg(&summary);
+        sim.arg("-o")
+            .arg(path)
+            .arg("--json-out")
+            .arg(path.with_extension("json"));
+    } else {
+        sim.stdout(File::create(path)?);
     }
     let output = sim.output()?;
     io::stderr().write_all(&output.stderr)?;
-    // Only a published result can turn a nonzero exit into evidence.
-    if output.status.success() || output.status.code() == Some(1) {
-        if analysis == Analysis::Tran && summary.is_file() {
-            results.transient(&fs::read_to_string(summary)?)?;
-        } else if measure && analysis != Analysis::Tran {
-            results.sweep(&output.stderr, analysis)?;
-        }
+    if analysis == Analysis::Tran && matches!(output.status.code(), Some(0 | 1 | 5)) {
+        results.transient(&fs::read_to_string(path.with_extension("json"))?)?;
     }
     if !output.status.success()
+        && output.status.code() != Some(5)
         && results.assertion_failure.is_none()
-        && results.unresolved.is_empty()
     {
         let workers = &flags["--threads"];
         let diagnostic = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
+        return Err(crate::Exit::from_code(output.status.code()).error(format!(
             "{command} with {workers} thread(s) failed ({}): {}",
             output.status,
             diagnostic.trim()
-        )
-        .into());
+        )));
+    }
+    results.missing_measurement = output.status.code() == Some(5);
+    if measure && analysis != Analysis::Tran {
+        results.sweep(&output.stderr, analysis)?;
     }
     Ok(results)
 }
@@ -1667,7 +1675,7 @@ impl Report {
     ) -> Result<()> {
         let analysis = case.checks.analysis;
         let bounds = &case.checks.meas;
-        input(&case.netlist)?;
+        input(&case.netlist).map_err(crate::outcome::input)?;
         let probe = case.selection(analysis, osdi)?;
         let scratch = Scratch::new()?;
         let path = scratch.0.join("wave.csv");
@@ -1704,6 +1712,9 @@ impl Report {
                 self.cache_hit = Some(run.hit);
             } else {
                 run.results = simulate(analysis, &flags, &path, !bounds.is_empty())?;
+            }
+            if run.results.missing_measurement {
+                self.inconclusive = Some("one or more measurements did not resolve".into());
             }
             run.results.check(bounds, self);
             let mut csv = BufReader::new(File::open(&path)?);
@@ -1918,7 +1929,7 @@ fn parse(args: Vec<String>) -> Result<Option<Plan>> {
                     return Err(format!("{key} must be set per case with --manifest").into());
                 }
             }
-            manifest(Path::new(path))?
+            manifest(Path::new(path)).map_err(crate::outcome::input)?
         }
         (None, Some(path)) => vec![Case {
             name: Path::new(path)
@@ -1964,7 +1975,11 @@ fn parse(args: Vec<String>) -> Result<Option<Plan>> {
         }
         case.prefix_time = prefix_time.or(case.prefix_time);
     }
-    validate(&cases)?;
+    if flags.contains_key("--manifest") {
+        validate(&cases).map_err(crate::outcome::input)?;
+    } else {
+        validate(&cases)?;
+    }
     let store = if incremental {
         let dir = flags
             .get("--cache-dir")
@@ -2009,6 +2024,11 @@ fn execute(plan: Plan) -> Result<Status> {
             store.as_ref(),
             verify_cold,
         ) {
+            // Preserve each case's explanation and continue the manifest.
+            // A child error still takes precedence over any verdict.
+            if let Some(error) = e.downcast_ref::<crate::outcome::CliError>() {
+                crate::outcome::report().record(error.0, &e.to_string());
+            }
             report.inconclusive = Some(e.to_string());
         }
         let wall_s = start.elapsed().as_secs_f64();
@@ -2023,6 +2043,16 @@ fn execute(plan: Plan) -> Result<Status> {
             Status::Pass => (),
             // Retain the summary's count of unsuccessful cases.
             Status::Fail | Status::Inconclusive => failed += 1,
+        }
+        if status != Status::Completed {
+            let exit = match status {
+                Status::Fail => crate::Exit::Fail,
+                Status::Inconclusive => crate::Exit::Inconclusive,
+                _ => crate::Exit::Ok,
+            };
+            let mut check = crate::outcome::Check::new(name, "qualification", exit);
+            check.reason = reason.clone();
+            crate::outcome::check(check);
         }
         let status = status.label();
         if json {
@@ -2090,7 +2120,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     match execute(plan)? {
         Status::Completed | Status::Pass => Ok(()),
-        Status::Fail => Err("one or more qualification assertions failed".into()),
-        Status::Inconclusive => std::process::exit(5),
+        Status::Fail => Err(crate::Exit::Fail.error("one or more qualification assertions failed")),
+        Status::Inconclusive => Ok(()),
     }
 }

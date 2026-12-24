@@ -1,13 +1,13 @@
 //! Deck analyses, sequential control execution and staged publication.
-//! All solves and measurements complete before any destination is published.
+//! Only finished plots and committed samples are eligible for publication.
 use crate::{
     cards::{self, Analysis, Cards, Directive, IncludeSite},
     deck::{DeckPlan, LoadedDeck},
-    measure, output_path,
-    result_envelope::{Failure, Report, Run},
+    measure, outcome, output_path,
+    result_envelope::{Report, Run},
     sim::control,
     wave::raw::{self, Encoding, Format, RawAnalysis, RawPlot, Request, Sample, Target},
-    Result, Scratch,
+    Exit, Result, Scratch,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,25 +18,23 @@ use std::{
 };
 use zams_solve::{linear::Backend, Circuit, Complex64, DcopCache, SpiceLine};
 
+mod bisection;
 #[path = "control_vm/mod.rs"]
 mod control_vm;
-pub(crate) use control_vm::{alter_args, check_expression};
+pub(crate) use control_vm::{alter_args, check_expression, check_vector_list, select_control};
 
 pub(crate) use crate::cli_support::deck_name;
 
-// The shared card reader also serves single-analysis commands. Only the
-// batch front door executes programs, so keep native validation strict.
-pub(crate) fn sequential() -> bool {
-    let first = env::args_os().nth(1).and_then(|s| s.into_string().ok());
-    first.is_some_and(|s| handles(&[s]))
-}
 fn compat() -> bool {
     env::var_os("ZAMS_NGSPICE_COMPAT").is_some_and(|v| v == "1")
 }
 
 pub fn handles(args: &[String]) -> bool {
-    let Some(first) = args.iter().find(|a| !crate::help::is_help(a)) else {
-        return false;
+    let Some(first) = args
+        .iter()
+        .find(|a| !crate::help::is_help(a) && *a != "--json")
+    else {
+        return args.iter().any(|a| a == "--json");
     };
     !matches!(first.as_str(), "--version" | "-V")
         && (compat()
@@ -49,38 +47,18 @@ pub fn handles(args: &[String]) -> bool {
             || first.starts_with("-o"))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FileKind {
-    Raw,
-    Data,
-    Csv,
-    Zwf,
-    Fst,
-    Vcd,
-    Json,
-}
-
-impl FileKind {
-    fn parse(file: &Path) -> Result<Self> {
-        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
-        Ok(match ext.to_ascii_lowercase().as_str() {
-            "raw" => Self::Raw,
-            "csv" => Self::Csv,
-            "zwf" => Self::Zwf,
-            "fst" => Self::Fst,
-            "vcd" => Self::Vcd,
-            "json" => Self::Json,
-            _ => return Err("expected -o FILE.raw|.csv|.zwf|.fst|.vcd|.json".into()),
-        })
-    }
-}
+use crate::machine::FileKind;
 
 #[derive(Default, Clone)]
 struct Options {
+    workers: Option<usize>,
+    validate: bool,
+    json: bool,
+
     fast: bool,
     batch: bool,
     file: PathBuf,
-    output: Option<(FileKind, PathBuf)>,
+    output: Vec<(FileKind, PathBuf)>,
     ascii: bool,
     overrides: BTreeMap<String, String>,
 }
@@ -99,7 +77,13 @@ impl Options {
         while let Some(arg) = args.next() {
             match arg {
                 "-b" | "--batch" => opts.batch = true,
-                "--json" => {}
+                "--json" => opts.json = true,
+                "--threads" => {
+                    let n = args.next().ok_or("missing --threads")?.parse::<usize>()?;
+                    if !(1..=20).contains(&n) || opts.workers.replace(n).is_some() {
+                        return Err("expected --threads 1..=20 once".into());
+                    }
+                }
                 "--accuracy" => {
                     if args.next() != Some("fast") {
                         return Err("--accuracy requires fast".into());
@@ -136,9 +120,11 @@ impl Options {
                     } else {
                         FileKind::parse(&file)?
                     };
-                    if opts.output.replace((kind, file)).is_some() {
-                        return Err("specify only one of -r and -o/--out".into());
+                    if file == Path::new("-") || opts.output.iter().any(|(_, other)| *other == file)
+                    {
+                        return Err("duplicate or invalid output path".into());
                     }
+                    opts.output.push((kind, file));
                 }
                 _ if arg.starts_with('-') => {
                     return Err(format!("unknown batch option {arg}").into())
@@ -154,6 +140,41 @@ impl Options {
     }
 }
 
+pub fn log_conflict(path: &Path, log: &Path) -> bool {
+    if path.canonicalize().is_ok_and(|p| p == log) {
+        return true;
+    }
+    if !log.exists() {
+        return false;
+    }
+    let mut cards = Cards::default();
+    let _ = Cards::load_root(&mut cards, path, Some("tran"), None);
+    cards.inputs.contains(log)
+}
+
+fn batch_cards(path: &Path) -> Result<Cards> {
+    let mut cards = Cards {
+        invocation: cards::Invocation {
+            sequential: true,
+            command: None,
+        },
+        stream_rc: true,
+        analysis: Some("tran".into()),
+        ..Default::default()
+    };
+    Cards::load_root(&mut cards, path, Some("tran"), None)?;
+    Ok(cards)
+}
+pub(crate) fn validate(mut cards: Cards, path: &Path) -> Result<()> {
+    cards.invocation.command = None;
+    let opts = Options {
+        file: path.into(),
+        validate: true,
+        ..Default::default()
+    };
+    let mut plan = BatchPlan::build(cards, &opts)?;
+    plan.execute(&mut Report::new("batch"), &mut Vec::new())
+}
 pub fn run(args: &[String]) -> Result<ExitCode> {
     if args.iter().any(|a| crate::help::is_help(a)) {
         writeln!(std::io::stdout(), "{}", crate::help::usage())?;
@@ -161,61 +182,71 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     }
     // Keep native model messages off the result channel, as sim does.
     let mut out = crate::result_output()?;
-    let json = args.iter().any(|a| a == "--json");
     let mut report = Report::new("batch");
-    let opts = match Options::parse(args) {
-        Ok(opts) => opts,
-        Err(e) => return report.failure(Failure::Usage, &e, json, &mut out),
-    };
+    let opts = Options::parse(args)?;
+    let mut paths = BTreeSet::new();
+    for (_, file) in &opts.output {
+        if let Ok(path) = output_path(file) {
+            if !paths.insert(path) {
+                return Err("duplicate output path".into());
+            }
+        }
+    }
+    outcome::phase(Exit::Input);
     report.input = Some(opts.file.display().to_string());
     report.batch = opts.batch;
-    let plan = Cards::load_with_line_meters(&opts.file, false, Some("tran"), false).and_then(
-        |mut cards| {
-            if cards.spectre_batch.is_empty() {
-                crate::deck::apply_overrides(&mut cards, &opts.overrides)?;
-            } else {
-                for (_, point) in &mut cards.spectre_batch {
-                    crate::deck::apply_overrides(point, &opts.overrides)?;
-                }
-            }
-            BatchPlan::build(cards, &opts)
-        },
-    );
-    let mut plan = match plan {
-        Ok(plan) => plan,
-        Err(e) => return report.failure(Failure::Deck, &e, json, &mut out),
-    };
-    let mut plots = vec![];
-    if let Err(e) = plan.execute(&mut report, &mut plots) {
-        let detail = e.to_string();
-        let failure = if detail.contains(".param dependency cycle") {
-            Failure::Solve
+    let plan = batch_cards(&opts.file).and_then(|mut cards| {
+        if cards.spectre_batch.is_empty() {
+            crate::deck::apply_overrides(&mut cards, &opts.overrides)?;
         } else {
-            plan.failure
-        };
-        return report.failure(failure, &detail, json, &mut out);
+            for (_, point) in &mut cards.spectre_batch {
+                crate::deck::apply_overrides(point, &opts.overrides)?;
+            }
+        }
+        BatchPlan::build(cards, &opts)
+    });
+    let mut plan = plan?;
+    // Before the plan exists, the common failure reporter owns -o JSON.
+    // Once built, stage reports with all the other deck artifacts.
+    outcome::report().json_files.clear();
+    let mut plots = vec![];
+    let result = plan.execute(&mut report, &mut plots);
+    let complete = result.is_ok();
+    if let Err(e) = result {
+        let exit = e
+            .downcast_ref::<outcome::CliError>()
+            .map_or(plan.failure, |e| e.0);
+        outcome::report().record(exit, &e.to_string());
+        let _ = writeln!(std::io::stderr(), "zams: {e}");
+        plots.retain(|p| !p.samples.is_empty() || p.data.is_some());
     }
-    if let Err(e) = publish(&mut plots, &opts, &report, &plan.inputs, &plan.text) {
-        let detail = match &opts.output {
-            Some((_, path)) => format!("failed to write '{}': {e}", path.display()),
-            None => e.to_string(),
-        };
-        return report.failure(Failure::Output, &detail, json, &mut out);
+    for message in &report.diagnostics {
+        outcome::report().record(Exit::Inconclusive, message);
+        writeln!(std::io::stderr(), "zams: {message}")?;
     }
-    if json {
+    for message in &report.warnings {
+        outcome::report().diagnostic("WARNING", "warning", message);
+    }
+    outcome::phase(Exit::Output);
+    if let Err(e) = publish(
+        &mut plots,
+        &opts,
+        &report,
+        &plan.inputs,
+        &plan.text,
+        complete,
+    ) {
+        outcome::report().artifacts.clear();
+        outcome::report().record(Exit::Output, &e.to_string());
+        let _ = writeln!(std::io::stderr(), "zams: {e}");
+    }
+    if opts.json {
         writeln!(out, "{}", report.json())?;
     } else {
         out.write_all(&plan.console)?;
         write!(out, "{}", report.summary())?;
     }
-    for reason in &report.diagnostics {
-        writeln!(std::io::stderr(), "zams: {reason}")?;
-    }
-    Ok(if report.diagnostics.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    Ok(ExitCode::SUCCESS)
 }
 
 pub fn demo(cards: Cards) -> Result<Report> {
@@ -243,7 +274,7 @@ enum SinkCapability {
 impl FileKind {
     fn capability(self) -> SinkCapability {
         match self {
-            Self::Raw | Self::Csv | Self::Json => SinkCapability::Table,
+            Self::Raw | Self::Csv | Self::Npy | Self::Json => SinkCapability::Table,
             Self::Data => SinkCapability::ControlData,
             Self::Zwf => SinkCapability::TimeSeries,
             Self::Fst | Self::Vcd => SinkCapability::SingleTrace,
@@ -256,13 +287,28 @@ impl Analysis {
         match self {
             Self::Op | Self::Tf | Self::Sens => AxisKind::Scalar,
             Self::Dc => AxisKind::Bias,
-            Self::Ac | Self::Sp | Self::Noise | Self::Four => AxisKind::Frequency,
+            Self::Stb
+            | Self::Xf
+            | Self::Hb
+            | Self::Pss
+            | Self::Pnoise
+            | Self::Hbxf
+            | Self::Ac
+            | Self::Sp
+            | Self::Noise
+            | Self::Four => AxisKind::Frequency,
             Self::Tran => AxisKind::Time,
         }
     }
 
     fn name(self) -> &'static str {
         match self {
+            Self::Stb => "stb",
+            Self::Xf => "xf",
+            Self::Hb => "hb",
+            Self::Pss => "pss",
+            Self::Pnoise => "pnoise",
+            Self::Hbxf => "hbxf",
             Self::Tf => "tf",
             Self::Sens => "sens",
             Self::Four => "four",
@@ -292,8 +338,9 @@ struct AnalysisPlan {
 }
 
 struct BatchPlan {
+    search: Option<bisection::Search>,
     // Elaboration is deferred until each analysis and sweep point executes.
-    failure: Failure,
+    failure: Exit,
     options: Options,
     text: BTreeMap<PathBuf, control_vm::Text>,
     console: Vec<u8>,
@@ -304,6 +351,7 @@ struct BatchPlan {
     directives: Vec<Directive>,
     alter_start: usize,
     dcop: DcopCache,
+    orbits: zams_solve::OrbitCache,
     flags: BTreeMap<String, String>,
     inputs: BTreeSet<PathBuf>,
 }
@@ -352,6 +400,7 @@ fn measurement_plot<T>(
 
 impl BatchPlan {
     fn build(mut cards: Cards, opts: &Options) -> Result<Self> {
+        let search = bisection::Search::take(&mut cards.lines)?;
         let mut steps: Vec<AnalysisPlan> = vec![];
         let mut sites = BTreeMap::new();
         let mut dispatch = BTreeMap::new();
@@ -469,7 +518,11 @@ impl BatchPlan {
                 }
             }
             if !found {
-                return Err(format!(".meas {analysis} requires a matching analysis").into());
+                return Err(crate::front::located(
+                    &cards.lines[index],
+                    format!(".meas {analysis} requires a matching analysis"),
+                )
+                .into());
             }
         }
         for (kind, mut point) in cards.spectre_batch.drain(..) {
@@ -481,7 +534,14 @@ impl BatchPlan {
             steps.push(step);
         }
         // Structural and scripted decks retain a shared template.
-        if !cards.spectre.is_empty() {
+        if !cards.structural_analyses.is_empty() {
+            steps.extend(
+                cards
+                    .structural_analyses
+                    .iter()
+                    .map(|&kind| AnalysisPlan::new(kind, 0)),
+            );
+        } else if !cards.spectre.is_empty() && cards.control.present {
             let source = crate::source_text::SourceText::load(&opts.file)?.text()?;
             for line in source.lines() {
                 let (head, tail) = cards::split(cards::physical_card(line, None));
@@ -508,10 +568,11 @@ impl BatchPlan {
             }
         }
         if steps.is_empty() && cards.control.program.is_empty() {
-            return Err(
-                "no analysis declared (expected .op, .dc, .ac, .noise, .tran, .tf, .sens or .four)"
-                    .into(),
+            crate::front::warn_option_once(
+                &cards,
+                "no analysis declared, computing the operating point".into(),
             );
+            steps.push(AnalysisPlan::new(Analysis::Op, 0));
         }
         let windows: Vec<_> = steps
             .iter()
@@ -523,11 +584,14 @@ impl BatchPlan {
             match step.analysis {
                 Analysis::Tran => window = Some(step.index),
                 Analysis::Four => {
-                    step.window = Some(
-                        window
-                            .or_else(|| windows.first().copied())
-                            .ok_or(".four requires a .tran analysis")?,
-                    );
+                    step.window =
+                        Some(window.or_else(|| windows.first().copied()).ok_or_else(|| {
+                            let reason = ".four requires a .tran analysis";
+                            cards.lines.get(step.index).map_or_else(
+                                || reason.to_owned(),
+                                |line| crate::front::located(line, reason),
+                            )
+                        })?);
                 }
                 Analysis::Op
                 | Analysis::Ac
@@ -535,7 +599,13 @@ impl BatchPlan {
                 | Analysis::Tf
                 | Analysis::Noise
                 | Analysis::Sp
-                | Analysis::Sens => (),
+                | Analysis::Sens
+                | Analysis::Stb
+                | Analysis::Xf
+                | Analysis::Hb
+                | Analysis::Pss
+                | Analysis::Pnoise
+                | Analysis::Hbxf => (),
             }
         }
         Self::bind_outputs(&cards, opts, &mut steps, &sites)?;
@@ -567,7 +637,7 @@ impl BatchPlan {
             }
         }
         Ok(Self {
-            failure: Failure::Deck,
+            failure: Exit::Input,
             options: opts.clone(),
             text: Default::default(),
             console: vec![],
@@ -577,7 +647,9 @@ impl BatchPlan {
             steps,
             directives,
             alter_start,
+            search,
             dcop: DcopCache::new(),
+            orbits: Default::default(),
             flags: opts.overrides.clone(),
             fast: opts.fast,
         })
@@ -593,11 +665,13 @@ impl BatchPlan {
         let writes = if scripted {
             vec![]
         } else {
-            control::batch_writes(cards, opts.output.is_some())?
+            control::batch_writes(cards, !opts.output.is_empty())?
         };
         let mut output = opts.output.clone();
         if opts.batch
-            && output.is_none()
+            && !crate::personality::detected()
+            && crate::personality::batch_log().is_none()
+            && output.is_empty()
             && !cards.control.program.iter().any(|(_, text)| {
                 let (cmd, args) = cards::split(text);
                 cmd.eq_ignore_ascii_case("write") && !args.is_empty()
@@ -607,7 +681,7 @@ impl BatchPlan {
                 .any(|w| matches!(w.request.format, Format::Raw(_)))
         {
             let name = opts.file.file_name().ok_or("missing deck filename")?;
-            output = Some((FileKind::Raw, Path::new(name).with_extension("raw")));
+            output.push((FileKind::Raw, Path::new(name).with_extension("raw")));
         }
         for mut write in writes {
             let index = write
@@ -620,7 +694,11 @@ impl BatchPlan {
                 Format::Data(_) => FileKind::Data,
                 Format::Raw(ascii) => {
                     *ascii |= opts.ascii;
-                    if let Some((kind, file)) = &output {
+                    if let Some((kind, file)) = output
+                        .iter()
+                        .find(|(k, _)| *k == FileKind::Raw)
+                        .or(output.first())
+                    {
                         if *kind != FileKind::Raw {
                             continue;
                         }
@@ -639,9 +717,16 @@ impl BatchPlan {
                 append: write.append,
             });
         }
-        if let Some((kind, file)) = output.filter(|(kind, _)| *kind != FileKind::Json) {
+        for (kind, file) in output
+            .into_iter()
+            .filter(|(kind, _)| *kind != FileKind::Json)
+        {
             for (i, step) in steps.iter_mut().enumerate() {
-                if step.writes.iter().any(|d| d.kind == kind) {
+                if step
+                    .writes
+                    .iter()
+                    .any(|d| d.kind == kind && d.request.file == file)
+                {
                     continue;
                 }
                 step.writes.push(Destination {
@@ -660,8 +745,19 @@ impl BatchPlan {
     }
 
     fn execute(&mut self, report: &mut Report, plots: &mut Vec<Plot>) -> Result<()> {
-        let lines = std::mem::take(&mut self.cards.lines);
+        let mut lines = std::mem::take(&mut self.cards.lines);
+        if let Some(search) = self.search.take() {
+            if self.steps.len() != 1 || !self.cards.control.program.is_empty() {
+                return Err("bisection requires one analysis".into());
+            }
+            if !self.options.validate {
+                return search.solve(self, &mut lines, report, plots);
+            }
+        }
         if !self.cards.control.program.is_empty() {
+            if self.options.validate {
+                return control_vm::validate(self, &lines, report, plots);
+            }
             return control_vm::execute(self, &lines, report, plots);
         }
         for i in 0..self.steps.len() {
@@ -678,7 +774,7 @@ impl BatchPlan {
         plots: &mut Vec<Plot>,
         mut vm: Option<&mut control_vm::State>,
     ) -> Result<()> {
-        self.failure = Failure::Deck;
+        self.failure = Exit::Input;
         if let Some(state) = &mut vm {
             state.begin_step();
         }
@@ -701,29 +797,62 @@ impl BatchPlan {
             self.cards = *point;
             self.cards.lines.splice(..0, lines.iter().cloned());
         } else {
-            let separate_tran = !matches!(kind, Analysis::Tran | Analysis::Four)
-                && self.steps.iter().any(|s| s.analysis == Analysis::Tran);
+            let carrier = if matches!(kind, Analysis::Pnoise | Analysis::Hbxf) {
+                self.directives[..step.index]
+                    .iter()
+                    .rposition(|d| matches!(d, Directive::Execute(Analysis::Hb | Analysis::Pss)))
+            } else {
+                None
+            };
             self.cards.lines = lines
                 .iter()
                 .enumerate()
-                // A mixed deck runs its monitors on the transient step.
-                .filter(|(_, line)| {
-                    !separate_tran
-                        || !crate::cards::split(&line.text)
-                            .0
-                            .eq_ignore_ascii_case(".assert")
-                })
                 .filter(|(i, _)| match self.directives[*i] {
                     Directive::Execute(replacement) if *i >= self.alter_start => {
                         replacement == kind
                             || (replacement == Analysis::Tran && step.window.is_some())
                     }
-                    directive => step.includes(*i, directive),
+                    directive => carrier == Some(*i) || step.includes(*i, directive),
                 })
                 .map(|(_, l)| l.clone())
                 .collect();
         }
+        let mut monte = None;
         if spice {
+            for line in &mut self.cards.lines {
+                if cards::split(&line.text).0.eq_ignore_ascii_case(".pss") {
+                    let (args, harms) =
+                        cards::take_scalar_option(cards::split(&line.text).1, "harms")?;
+                    let k = harms
+                        .ok_or_else(|| crate::front::located(line, ".pss requires harms=1..31"))?;
+                    line.text = format!(".hb {args} harmonics={k}");
+                }
+                if !matches!(Directive::line(&line.text), Directive::Execute(_)) {
+                    continue;
+                }
+                let (before, count) = cards::take_scalar_option(&line.text, "monte")?;
+                if let Some(count) = count {
+                    let n = count
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| {
+                            crate::front::located(line, "expected monte=N, N positive")
+                        })?;
+                    if monte.replace(n).is_some() {
+                        return Err(crate::front::located(line, "duplicate monte").into());
+                    }
+                    let mut body = before.trim();
+                    if body.to_ascii_lowercase().ends_with(" sweep") {
+                        body = body[..body.len() - 6].trim();
+                    }
+                    line.text = if body.eq_ignore_ascii_case(".dc") {
+                        ".op".into()
+                    } else {
+                        body.into()
+                    };
+                }
+            }
             self.cards.rows = crate::rows::hspice(&mut self.cards.lines, Some(analysis))?;
         }
         if let Some(state) = &vm {
@@ -739,11 +868,12 @@ impl BatchPlan {
             None
         };
         let kind = if kind == Analysis::Dc
-            && self
-                .cards
-                .rows
-                .as_ref()
-                .is_some_and(|rows| rows.standalone_dc_table)
+            && (monte.is_some() && self.cards.lines.iter().any(|l| l.text == ".op")
+                || self
+                    .cards
+                    .rows
+                    .as_ref()
+                    .is_some_and(|rows| rows.standalone_dc_table))
         {
             Analysis::Op
         } else {
@@ -751,6 +881,15 @@ impl BatchPlan {
         };
         let mut plan = DeckPlan::new(&self.cards, &self.flags, None)?;
         plan.saves = self.cards.saves_for(kind.name());
+        if kind == Analysis::Op
+            && !plan.saves.requested()
+            && !self
+                .steps
+                .iter()
+                .any(|s| s.analysis == Analysis::Dc && s.index != step.index)
+        {
+            plan.saves = self.cards.saves_for("dc");
+        }
         if !matches!(kind, Analysis::Tran | Analysis::Four) {
             plan.line_domain = crate::mtline::Domain::Frequency;
         }
@@ -762,6 +901,8 @@ impl BatchPlan {
         {
             return Err("VCD and FST require one transient trace, use ZWF for a sweep".into());
         }
+        let trials = monte.unwrap_or(1);
+        crate::limits::trials(plan.template.point_count(), trials)?;
         let mut next = 0;
         while next < plan.template.point_count() {
             let point = next;
@@ -769,132 +910,201 @@ impl BatchPlan {
                 Some(axis) => plan.template.inner_axis_len(point, axis)?,
                 None => 1,
             };
-            self.failure = Failure::Deck;
-            let mut deck = plan.point(point, &plan.models)?;
-            if let Some(axis) = &rebuild {
-                deck.coordinates.remove(axis);
-            }
-            if matches!(kind, Analysis::Tran | Analysis::Four) {
-                crate::sim::configure_accuracy(&mut deck, self.fast, false)?;
-            }
-            let mut soa = String::new();
-            if kind == Analysis::Tran {
-                let (records, verdict) = crate::soa::assess(&deck, true)?;
-                soa = records;
-                if let Err(e) = verdict.check() {
-                    report.diagnostics.push(e.to_string());
+            for trial in 0..trials {
+                self.failure = Exit::Input;
+                let mut deck = if monte.is_some() {
+                    let mut die = plan.point_for_run(point, trial, &plan.models)?;
+                    die.coordinates.insert("monte".into(), trial as f64);
+                    die
+                } else {
+                    plan.point(point, &plan.models)?
+                };
+                if let Some(axis) = &rebuild {
+                    deck.coordinates.remove(axis);
                 }
-            }
-            // Batch reads the solver directly, without a scalar stream adapter.
-            deck.transient_probes =
-                (kind == Analysis::Tran).then_some(crate::deck::TransientProbes::Batch);
-            self.inputs.extend(deck.inputs.iter().cloned());
-            if kind == Analysis::Dc {
-                if let Some(axis) = &deck.dc {
-                    crate::limits::dc(axis, deck.dc2.as_ref())?;
+                if matches!(kind, Analysis::Tran | Analysis::Four) {
+                    crate::sim::configure_accuracy(&mut deck, self.fast, false)?;
                 }
-                if rebuild.is_none() {
-                    deck.set_dc_start().map_err(|e| {
-                        lines.get(step.index).map_or_else(
-                            || e.to_string(),
-                            |line| crate::front::located(line, format!("{}: {e}", line.text)),
-                        )
-                    })?;
+                // Batch reads the solver directly, without a scalar stream adapter.
+                deck.transient_probes =
+                    (kind == Analysis::Tran).then_some(crate::deck::TransientProbes::Batch);
+                self.inputs.extend(deck.inputs.iter().cloned());
+                if kind == Analysis::Dc {
+                    if let Some(axis) = &deck.dc {
+                        crate::limits::dc(axis, deck.dc2.as_ref())?;
+                    }
+                    if rebuild.is_none() {
+                        deck.set_dc_start().map_err(|e| {
+                            lines.get(step.index).map_or_else(
+                                || e.to_string(),
+                                |line| crate::front::located(line, format!("{}: {e}", line.text)),
+                            )
+                        })?;
+                    }
                 }
-            }
-            let mut circuit = deck.circuit()?;
-            if matches!(kind, Analysis::Tran | Analysis::Four) {
-                self.dcop.clear();
-            } else if self.steps.len() > 1 {
-                attach_dcop(&mut self.dcop, &deck, &mut circuit);
-            }
-            if kind == Analysis::Ac && vm.as_ref().map_or(self.options.batch, |v| v.radians) {
-                for m in &mut deck.measures {
-                    m.phase_radians();
+                if self.options.validate {
+                    plan.validate_models(point, &deck)?;
+                } else if kind == Analysis::Tran && deck.options.contains_key("trannoise_fmax") {
+                    crate::periodic::noise::validate_models(&deck)?;
                 }
-            }
-            if vm.is_some() {
-                prune_stale_saves(&mut deck, &circuit);
-            }
-            control::check_bindings(&self.cards, &deck, &circuit)?;
-            check_analysis_bindings(kind, &deck, &circuit)?;
-            let readings = measure::start(&deck.measures, analysis, &circuit)?;
-            let mut run = Run {
-                soa,
-                analysis: kind.name(),
-                coordinates: deck.coordinates.clone(),
-                ..Run::default()
-            };
-            if step.writes.is_empty()
-                && deck.saves.requested()
-                && matches!(
-                    kind,
-                    Analysis::Op | Analysis::Dc | Analysis::Ac | Analysis::Tran
-                )
-            {
-                let labels = deck.saves.selected(&deck, &circuit);
-                if kind != Analysis::Ac {
-                    crate::analysis::op::Signals::bind(
+                if kind == Analysis::Pnoise && deck.rf.hb_readouts.contains_key("pnoise") {
+                    crate::analysis::promote_pnoise_card(&mut deck);
+                }
+                let mut circuit = deck.circuit()?;
+                if matches!(kind, Analysis::Tran | Analysis::Four) {
+                    self.dcop.clear();
+                } else if self.steps.len() > 1
+                    && !matches!(
+                        kind,
+                        Analysis::Hb | Analysis::Pss | Analysis::Pnoise | Analysis::Hbxf
+                    )
+                {
+                    attach_dcop(&mut self.dcop, &deck, &mut circuit);
+                }
+                if kind == Analysis::Ac && vm.as_ref().map_or(self.options.batch, |v| v.radians) {
+                    for m in &mut deck.measures {
+                        m.phase_radians();
+                    }
+                }
+                if vm.is_some() {
+                    prune_stale_saves(&mut deck, &circuit);
+                }
+                control::check_bindings(&self.cards, &deck, &circuit)?;
+                check_analysis_bindings(kind, &deck, &circuit).map_err(|e| {
+                    if kind == Analysis::Tf {
+                        let origin = self
+                            .cards
+                            .lines
+                            .iter()
+                            .find(|line| {
+                                crate::cards::split(&line.text)
+                                    .0
+                                    .eq_ignore_ascii_case(".tf")
+                            })
+                            .and_then(|line| line.source.as_ref());
+                        return crate::front::located_at(origin, format!(".tf: {e}")).into();
+                    }
+                    e
+                })?;
+                let mut soa = String::new();
+                if !deck.soa.is_empty() {
+                    crate::soa::validate_assertions(
                         &deck,
                         &circuit,
-                        &[],
-                        &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+                        self.steps.iter().any(|s| s.analysis == Analysis::Tran),
                     )?;
-                } else {
-                    for label in labels {
-                        raw::bind_ac(&deck, &circuit, &label)
-                            .map_err(|e| deck.saves.error(&label, e))?;
+                    if !self.options.validate && matches!(kind, Analysis::Tran | Analysis::Four) {
+                        self.failure = Exit::Exec;
+                        soa = crate::soa::batch(&deck, report.runs.len())?;
+                        self.failure = Exit::Input;
                     }
                 }
-            }
-            let start = plots.len();
-            for dest in &step.writes {
-                let mut plot = Plot::new(dest, kind, &deck, &circuit, report.runs.len(), point)?;
-                if let Some(state) = &vm {
-                    // Capture filetype at run time, including for implicit -r plots.
-                    if state.ascii && dest.kind == FileKind::Raw {
-                        plot.encoding = Encoding::Ascii;
+                let readings = measure::start(&deck.measures, analysis, &circuit)?;
+                let mut run = Run {
+                    soa,
+                    analysis: kind.name(),
+                    table: crate::analysis::Table::batch(
+                        self.options.json
+                            || self
+                                .options
+                                .output
+                                .iter()
+                                .any(|(k, _)| *k == FileKind::Json),
+                    ),
+                    coordinates: deck.coordinates.clone(),
+                    ..Run::default()
+                };
+                if step.writes.is_empty()
+                    && deck.saves.requested()
+                    && matches!(
+                        kind,
+                        Analysis::Op | Analysis::Dc | Analysis::Ac | Analysis::Tran
+                    )
+                {
+                    let labels = deck.saves.selected(&deck, &circuit);
+                    if kind != Analysis::Ac {
+                        crate::analysis::op::Signals::bind(
+                            &deck,
+                            &circuit,
+                            &[],
+                            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+                        )?;
+                    } else {
+                        for label in labels {
+                            raw::bind_ac(&deck, &circuit, &label)
+                                .map_err(|e| deck.saves.error(&label, e))?;
+                        }
                     }
-                    plot.append |= start > 0;
                 }
-                plots.push(plot);
-            }
-            let mut selected = vec![];
-            if let Some(state) = &mut vm {
-                selected = deck.saves.selected(&deck, &circuit);
-                plots.push(state.capture(&deck, &circuit, kind, report.runs.len(), &selected)?);
-                state.reserve_plots(&plots[start..], &deck)?;
-            }
-            self.failure = Failure::Solve;
-            solve(
-                &deck,
-                circuit,
-                kind,
-                readings,
-                &mut plots[start..],
-                &mut run,
-                SolveContext {
-                    plan: &plan,
-                    rebuild: rebuild.as_deref().map(|axis| (axis, point..next)),
-                    workers: vm.as_ref().map_or(1, |s| s.workers),
-                },
-            )?;
-
-            report
-                .diagnostics
-                .extend(run.measurements.diagnostics().map(str::to_owned));
-            if let Some(state) = &mut vm {
-                state.account_samples(&plots[start..])?;
-                state.store(
-                    plots.pop().unwrap(),
+                if self.options.validate {
+                    continue;
+                }
+                let start = plots.len();
+                for dest in &step.writes {
+                    let mut plot =
+                        Plot::new(dest, kind, &deck, &circuit, report.runs.len(), point)?;
+                    if let Some(state) = &vm {
+                        // Capture filetype at run time, including for implicit -r plots.
+                        if state.ascii && dest.kind == FileKind::Raw {
+                            plot.encoding = Encoding::Ascii;
+                        }
+                        plot.append |= start > 0;
+                    }
+                    plots.push(plot);
+                }
+                let mut selected = vec![];
+                if let Some(state) = &mut vm {
+                    selected = deck.saves.selected(&deck, &circuit);
+                    plots.push(state.capture(
+                        &deck,
+                        &circuit,
+                        kind,
+                        report.runs.len(),
+                        &selected,
+                    )?);
+                    state.reserve_plots(&plots[start..], &deck)?;
+                }
+                self.failure = Exit::Exec;
+                solve(
                     &deck,
-                    &run,
-                    report.runs.len(),
-                    start,
-                    selected,
-                );
+                    circuit,
+                    kind,
+                    readings,
+                    &mut plots[start..],
+                    &mut run,
+                    SolveContext {
+                        plan: &plan,
+                        orbits: &mut self.orbits,
+                        rebuild: rebuild.as_deref().map(|axis| (axis, point..next)),
+                        workers: self
+                            .options
+                            .workers
+                            .unwrap_or_else(|| vm.as_ref().map_or(1, |s| s.workers)),
+                    },
+                )?;
+
+                report
+                    .diagnostics
+                    .extend(run.measurements.diagnostics().map(str::to_owned));
+                if let Some(state) = &mut vm {
+                    state.account_samples(&plots[start..])?;
+                    state.store(
+                        plots.pop().unwrap(),
+                        &deck,
+                        &run,
+                        report.runs.len(),
+                        start,
+                        selected,
+                    );
+                }
+                report.orbit_solves = self.orbits.solves();
+                for warning in self.cards.option_warnings.lock().unwrap().iter() {
+                    if !report.warnings.contains(warning) {
+                        report.warnings.push(warning.clone())
+                    }
+                }
+                report.runs.push(run);
             }
-            report.runs.push(run);
         }
         Ok(())
     }
@@ -925,6 +1135,46 @@ fn rewrite_sp_ports(lines: &mut [SpiceLine]) -> Result<()> {
 // Resolve them for each elaborated point while failures still identify the deck.
 fn check_analysis_bindings(kind: Analysis, deck: &LoadedDeck, circuit: &Circuit) -> Result<()> {
     match kind {
+        Analysis::Hb | Analysis::Pss | Analysis::Pnoise | Analysis::Hbxf => {
+            let (fund, k) = deck
+                .rf
+                .hb
+                .ok_or("driven periodic analysis requires a preceding HB or PSS carrier")?;
+            if deck.rf.hb_autonomous || deck.rf.fund2.is_some() {
+                return Err("embedded HB and PSS require a driven single-tone carrier".into());
+            }
+            circuit.check_hb_drive(fund, k)?;
+            let readout = match kind {
+                Analysis::Pnoise => Some("hbnoise"),
+                Analysis::Hbxf => Some("hbxf"),
+                _ => None,
+            };
+            if let Some(key) = readout {
+                let probe = deck
+                    .rf
+                    .hb_readouts
+                    .get(key)
+                    .and_then(|c| c.probe.as_ref())
+                    .ok_or("missing periodic output")?;
+                deck.resolve_pair(probe, circuit)?;
+                crate::analysis::prepare_sweep(deck, key, &BTreeMap::new())?;
+            } else {
+                for signal in deck.saves.selected(deck, circuit) {
+                    deck.resolve_pair(&signal, circuit)
+                        .map_err(|e| deck.saves.error(&signal, e))?;
+                }
+            }
+        }
+        Analysis::Stb => {
+            let stb = deck.stb.as_ref().ok_or("missing .stb sweep")?;
+            for name in stb.probe.split(',') {
+                circuit.xf_source(name)?;
+            }
+        }
+        Analysis::Xf => {
+            let ([p, n], _) = deck.rf.xf.as_ref().ok_or("missing .xf sweep")?;
+            zams_solve::SensOutput::Voltage(p.clone(), n.clone()).resolve(circuit)?;
+        }
         Analysis::Four => {
             let (_, stop) = deck.tran.ok_or(".four requires .tran")?;
             for request in &deck.four {
@@ -949,6 +1199,10 @@ fn check_analysis_bindings(kind: Analysis, deck: &LoadedDeck, circuit: &Circuit)
 }
 
 fn attach_dcop(dcop: &mut DcopCache, deck: &LoadedDeck, circuit: &mut Circuit) {
+    dcop.set_context(&context(deck));
+    dcop.attach(circuit);
+}
+fn context(deck: &LoadedDeck) -> Vec<u8> {
     // Coordinates include the .alter ordinal. Keep unused
     // parameters distinct even when the stamps are identical.
     let mut context = Vec::new();
@@ -960,8 +1214,7 @@ fn attach_dcop(dcop: &mut DcopCache, deck: &LoadedDeck, circuit: &mut Circuit) {
             context.extend(value.to_le_bytes());
         }
     }
-    dcop.set_context(&context);
-    dcop.attach(circuit);
+    context
 }
 
 fn prune_stale_saves(deck: &mut LoadedDeck, circuit: &Circuit) {
@@ -997,6 +1250,7 @@ fn prune_stale_saves(deck: &mut LoadedDeck, circuit: &Circuit) {
 }
 
 struct SolveContext<'a> {
+    orbits: &'a mut zams_solve::OrbitCache,
     rebuild: Option<(&'a str, std::ops::Range<usize>)>,
     plan: &'a DeckPlan<'a>,
     workers: usize,
@@ -1012,10 +1266,22 @@ fn solve<'a>(
     SolveContext {
         plan,
         workers,
+        orbits,
         rebuild,
     }: SolveContext,
 ) -> Result<()> {
+    circuit.set_osdi_workers(workers);
     match kind {
+        Analysis::Stb
+        | Analysis::Xf
+        | Analysis::Hb
+        | Analysis::Pss
+        | Analysis::Pnoise
+        | Analysis::Hbxf => {
+            orbits.set_context(&context(deck));
+            run.points =
+                crate::analysis::embedded(deck, &circuit, kind, workers, orbits, &mut run.table)?;
+        }
         Analysis::Tf => {
             let tf = crate::analysis::transfer(deck, &circuit)?;
             run.points = 1;
@@ -1113,6 +1379,30 @@ fn solve<'a>(
         }
         Analysis::Op | Analysis::Dc => {
             let resistances = deck.resistances(&circuit)?;
+            let labels = if run.table.json {
+                deck.saves.selected(deck, &circuit)
+            } else {
+                Vec::new()
+            };
+            let selected = labels.iter().map(String::as_str).collect::<Vec<_>>();
+            let mut signals = if selected.is_empty() {
+                crate::analysis::op::Signals::default()
+            } else {
+                crate::analysis::op::Signals::bind(deck, &circuit, &[], &selected)?
+            };
+            let mut values = vec![0.; signals.names.len()];
+            let axes = if kind == Analysis::Op {
+                vec![]
+            } else if deck.dc2.is_some() {
+                vec!["source_value", "outer_value"]
+            } else {
+                vec!["source_value"]
+            };
+            run.table.columns(
+                axes.into_iter()
+                    .map(String::from)
+                    .chain(signals.names.iter().cloned()),
+            )?;
             let mut sample = |readings: &mut [measure::Reading],
                               axes: &[f64],
                               x: &[f64],
@@ -1121,6 +1411,14 @@ fn solve<'a>(
              -> Result<()> {
                 crate::measure::sample_state(readings, axes.first().copied().unwrap_or(0.), x);
                 run.points += 1;
+
+                if run.table.json && !values.is_empty() {
+                    if let Some(point) = point {
+                        signals = crate::analysis::op::Signals::bind(point, c, &[], &selected)?;
+                    }
+                    signals.sample(c, x, &mut values)?;
+                    run.table.sample(axes.iter().chain(&values).copied());
+                }
                 for plot in &mut *plots {
                     if let Some(point) = point {
                         // MOS thresholds and resistor laws belong to this temperature.
@@ -1241,7 +1539,11 @@ fn solve<'a>(
                 &Backend::Auto,
             )?;
             run.points = points.len();
+            run.table
+                .columns(["frequency_hz", "output_psd", "input_psd"].map(String::from))?;
             for point in points {
+                run.table
+                    .sample([point.frequency_hz, point.output_psd, point.input_psd]);
                 for plot in &mut *plots {
                     // SPICE RAW uses amplitude densities. Tabular outputs
                     // follow the standalone noise command's power spectra.
@@ -1260,8 +1562,25 @@ fn solve<'a>(
             let points =
                 circuit.map_ac_frequencies(&freqs, None, workers, &Backend::Auto, |p| p)?;
             run.points = points.len();
+            let labels = if run.table.json {
+                deck.saves.selected(deck, &circuit)
+            } else {
+                Vec::new()
+            };
+            let nodes = labels
+                .iter()
+                .map(|label| raw::bind_ac(deck, &circuit, label))
+                .collect::<Result<Vec<_>>>()?;
+            run.table.columns(crate::analysis::ac_columns(&labels))?;
             for point in points {
                 let read = |n| crate::probe_core::ac_value(&point, n);
+                run.table.sample(
+                    std::iter::once(point.frequency_hz).chain(nodes.iter().flat_map(|n| {
+                        crate::analysis::phasor_row(point.frequency_hz, n.phasor(read))
+                            .into_iter()
+                            .skip(1)
+                    })),
+                );
                 for m in &mut *readings {
                     m.record_ac(point.frequency_hz, m.at_ac(&point));
                 }
@@ -1306,6 +1625,14 @@ impl Plot {
         point: usize,
     ) -> Result<Self> {
         let (analysis, layout) = match kind {
+            Analysis::Stb
+            | Analysis::Xf
+            | Analysis::Hb
+            | Analysis::Pss
+            | Analysis::Pnoise
+            | Analysis::Hbxf => {
+                return Err(format!("use --json for embedded {}", kind.name()).into())
+            }
             Analysis::Tf => (RawAnalysis::Tf, None),
             Analysis::Four => (RawAnalysis::Four, None),
             Analysis::Sens => (
@@ -1448,7 +1775,7 @@ impl Plot {
         }
     }
 
-    fn rows(&self) -> impl Iterator<Item = &[Sample]> {
+    fn rows(&self) -> impl ExactSizeIterator<Item = &[Sample]> {
         self.samples
             .chunks_exact(self.labels.len() + self.axes().len())
     }
@@ -1508,15 +1835,26 @@ fn publish(
     report: &Report,
     inputs: &BTreeSet<PathBuf>,
     text: &BTreeMap<PathBuf, control_vm::Text>,
+    complete: bool,
 ) -> Result<()> {
     let root = env::current_dir()?.canonicalize()?;
     let cli = opts
         .output
-        .as_ref()
-        .map(|(_, f)| output_path(f))
-        .transpose()?;
+        .iter()
+        .map(|(_, f)| {
+            output_path(f)
+                .map_err(|e| Exit::Output.error(format!("failed to write '{}': {e}", f.display())))
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    if cli.len() != opts.output.len() {
+        return Err("duplicate output path".into());
+    }
+    let log = crate::personality::batch_log();
     let checked = |file: &Path| -> Result<PathBuf> {
         let path = output_path(file)?;
+        if log.as_ref() == Some(&path) {
+            return Err("ngspice log conflicts with deck output".into());
+        }
         if inputs.contains(&path) {
             return Err(format!("output would overwrite input {}", file.display()).into());
         }
@@ -1526,7 +1864,7 @@ fn publish(
         Ok(path)
     };
     let recheck = |path: &Path| -> Result<()> {
-        if cli.as_deref() != Some(path) {
+        if !cli.contains(path) {
             let resolved = control::destination(
                 &root,
                 path.to_str().ok_or("invalid output path")?,
@@ -1555,9 +1893,7 @@ fn publish(
     let mut staged = vec![];
     for (file, data) in text {
         let path = checked(file)?;
-        if files.contains_key(&path)
-            || matches!(&opts.output,Some((FileKind::Json,f)) if checked(f)?==path)
-        {
+        if files.contains_key(&path) || cli.contains(&path) {
             return Err("conflicting text and waveform destinations".into());
         }
         recheck(&path)?;
@@ -1566,15 +1902,6 @@ fn publish(
             std::io::copy(&mut fs::File::open(&path)?, &mut dest.file)?;
         }
         dest.file.write_all(&data.bytes)?;
-        staged.push((path, dest));
-    }
-    if let Some((FileKind::Json, file)) = &opts.output {
-        let path = checked(file)?;
-        if files.contains_key(&path) {
-            return Err("conflicting JSON and waveform destinations".into());
-        }
-        let mut dest = raw::Destination::new(path.clone())?;
-        writeln!(dest.file, "{}", report.json())?;
         staged.push((path, dest));
     }
     for (path, group) in files {
@@ -1591,6 +1918,39 @@ fn publish(
                 for plot in group {
                     out.write_all(&plot.wrdata()?)?;
                 }
+            }
+            FileKind::Npy => {
+                let schema = |plot: &Plot| {
+                    let mut axes: Vec<_> = plot.coordinates.keys().cloned().collect();
+                    let mut names: Vec<_> = plot.axes().iter().map(|s| s.to_string()).collect();
+                    names.extend(plot.labels.iter().cloned());
+                    crate::analysis::qualify_axes(&names, &mut axes);
+                    let complex = matches!(
+                        plot.analysis,
+                        RawAnalysis::Ac | RawAnalysis::Sp(_) | RawAnalysis::Sens(true)
+                    );
+                    axes.extend(names);
+                    let prefix = axes.len() - if complex { plot.labels.len() } else { 0 };
+                    (axes, prefix)
+                };
+                let layout = schema(group[0]);
+                let mut count = 0u64;
+                for plot in &group {
+                    if schema(plot) != layout || plot.analysis != group[0].analysis {
+                        return Err("mixed schemas require separate NPY files".into());
+                    }
+                    count = count
+                        .checked_add(plot.rows().len() as u64)
+                        .ok_or("too many rows")?;
+                }
+                let mut w = BufWriter::new(out);
+                crate::wave::npy::header(&mut w, &layout.0, layout.1, count)?;
+                for plot in group {
+                    plot.numeric_rows(|row| {
+                        crate::wave::npy::row(&mut w, plot.coordinates.values().chain(row).copied())
+                    })?;
+                }
+                w.flush()?;
             }
             FileKind::Csv => {
                 // Form the union once. A mixed deck may change both axes and
@@ -1690,12 +2050,29 @@ fn publish(
         }
         staged.push((path, dest));
     }
+    for (path, dest) in &mut staged {
+        dest.file.flush()?;
+        outcome::artifact(path, &dest.stage.0.join("plots.raw"), complete)?;
+    }
+    for (_, file) in opts.output.iter().filter(|(k, _)| *k == FileKind::Json) {
+        let path = checked(file)?;
+        if staged.iter().any(|(f, _)| f == &path) {
+            return Err("conflicting JSON and waveform destinations".into());
+        }
+        let mut dest = raw::Destination::new(path.clone())?;
+        writeln!(
+            dest.file,
+            "{}",
+            crate::machine::render("batch", &report.json(), &outcome::report(), false)?
+        )?;
+        staged.push((path, dest));
+    }
     publish_staged(staged, recheck)
 }
 
 // Flush the entire batch before the first rename. Keep the old inode of
 // each replaced file until even the last rename has succeeded.
-fn publish_staged(
+pub(crate) fn publish_staged(
     mut outputs: Vec<(PathBuf, raw::Destination)>,
     recheck: impl Fn(&Path) -> Result<()>,
 ) -> Result<()> {
@@ -1718,7 +2095,7 @@ fn publish_staged(
             } else {
                 None
             };
-            raw::Destination::publish_all(vec![dest])?;
+            dest.commit()?;
             published.push((path, backup));
         }
         Ok(())

@@ -61,7 +61,7 @@ fn compile_uses_only_the_zams_openvaf_override() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zams"));
     command
         .current_dir(&dir)
-        .args(["compile", "load.vams"])
+        .args(["pdk", "compile", "load.vams"])
         .env("ZAMS_OSDI_DIR", dir.join("test-bundle"))
         .env("XEZIM_OPENVAF_BIN", dir.join("legacy-compiler"))
         .env_remove("ZAMS_OPENVAF_BIN");

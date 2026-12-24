@@ -7,7 +7,13 @@ fn run(command: &str, fixture: &str, args: &[&str]) -> std::process::Output {
         .join("tests/analysis")
         .join(fixture);
     Command::new(env!("CARGO_BIN_EXE_zams"))
-        .arg(command)
+        .arg("pss")
+        .args(match command {
+            "pac" => vec!["--pac"],
+            "pnoise" => vec!["--pnoise"],
+            "pss" => vec![],
+            _ => unreachable!(),
+        })
         .arg("--netlist")
         .arg(deck)
         .args(["--period", "1", "--probe", "v(out)"])

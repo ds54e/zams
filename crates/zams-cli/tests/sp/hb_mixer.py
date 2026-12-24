@@ -50,7 +50,7 @@ powers = [float(row["contributor_psd"]) for row in noise]
 pairs = {(row["contributor"], int(row["sideband"])) for row in noise}
 assert powers == sorted(powers, reverse=True) and len(pairs) == len(noise)
 assert {("n1", -1), ("yfilter", 0)} <= pairs and abs(sum(powers)/total - 1) < 2e-12
-shoot, = csv.DictReader(analysis("pnoise", "shoot.sp", "--period", str(1/f0)).splitlines())
+shoot, = csv.DictReader(analysis("pss", "shoot.sp", "--pnoise", "--period", str(1/f0)).splitlines())
 noise_db = 10 * math.log10(total / float(shoot["output_psd"]))
 
 # Central difference of the cosine probe. Four pump periods contain five output cycles.

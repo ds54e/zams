@@ -45,7 +45,7 @@ struct Report {
 
 pub fn run(args: &[String]) -> Result<()> {
     if args == ["--help"] {
-        writeln!(std::io::stdout(), "{HELP}")?;
+        writeln!(crate::outcome::stdout(), "{HELP}")?;
         return Ok(());
     }
     let mut args = args.iter().map(String::as_str);
@@ -89,11 +89,13 @@ pub fn run(args: &[String]) -> Result<()> {
     {
         return Err(HELP.into());
     }
-    let dest = regular_output_path(Path::new(out.ok_or("missing --out")?))?;
+    let dest = regular_output_path(Path::new(out.ok_or("missing --out")?))
+        .map_err(crate::outcome::output)?;
     let filename = dest
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("invalid output name")?;
+    crate::outcome::phase(crate::Exit::Input);
     let source = fs::read_to_string(path)?;
     let result = (|| -> Result<_> {
         let mut spec = Spec::parse(&source, Path::new(path), ibis)?;
@@ -170,20 +172,21 @@ pub fn run(args: &[String]) -> Result<()> {
         None
     };
     if let Ok((_, report)) = &result {
-        write_atomic_synced(&dest, report.text.as_bytes())?;
+        write_atomic_synced(&dest, report.text.as_bytes()).map_err(crate::outcome::output)?;
+        crate::outcome::artifact(&dest, &dest, true).map_err(crate::outcome::output)?;
     }
     if let Some(json) = json {
-        writeln!(std::io::stdout(), "{json}")?;
+        writeln!(crate::outcome::stdout(), "{json}")?;
     } else if let Ok((_, report)) = &result {
         if let Some(ccs) = report.ccs {
             writeln!(
-                std::io::stdout(),
+                crate::outcome::stdout(),
                 "PASS ccs: {ccs} (nominal rail)\nWrote {}",
                 dest.display()
             )?;
         } else {
             writeln!(
-                std::io::stdout(),
+                crate::outcome::stdout(),
                 "Wrote {} ({} fallback builds)",
                 dest.display(),
                 report.fallbacks

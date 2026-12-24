@@ -165,6 +165,7 @@ pub struct SensitivityPoint {
 pub(super) struct Mos1Stamps {
     pub channel: usize,
     pub junctions: usize,
+    pub drain_junctions: usize,
     pub series: std::ops::Range<usize>,
 }
 

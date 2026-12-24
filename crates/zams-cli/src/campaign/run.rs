@@ -1,4 +1,6 @@
 //! CLI bridge to the library's single-writer campaign ledger.
+#[path = "study.rs"]
+pub(crate) mod study;
 use std::io::Write as _;
 #[path = "high.rs"]
 mod high;
@@ -24,7 +26,7 @@ use zams_cli::campaign::{
     PointFingerprint, StartMode, Trial, TrialStatus, CHUNK_TRIALS,
 };
 
-const HELP: &str = "Usage: zams pvt mc --netlist FILE [--corner NAME=FILE ...]
+const HELP: &str = "Usage: zams study mc --netlist FILE [--corner NAME=FILE ...]
     [--temp -40,27,125] [--set NAME=VALUE[,VALUE...] ...]
     --analysis dc|ac|tran [--probe 'v(out)'] --runs N --seed N
     [--variation all|mismatch|process] [--spec 'metric < 100p' ...]
@@ -57,29 +59,55 @@ struct Point<'a> {
     sampling: Option<high::Sampling>,
 }
 
+fn ordered_inputs(
+    corner: &Corner,
+    source: &crate::cards::Cards,
+    inputs: &BTreeSet<PathBuf>,
+    libraries: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    // Keep the root and corner first, independent of their filesystem names.
+    let mut files = Vec::new();
+    let mut remaining = inputs.clone();
+    for key in ["--netlist", "--corner"] {
+        if let Some(path) = corner.flags.get(key) {
+            let path = PathBuf::from(path);
+            remaining.remove(&path.canonicalize()?);
+            files.push(path);
+        }
+    }
+    // Preserve the loader's first-use order for nested SPICE includes.
+    for path in source.campaign_includes.iter().flatten() {
+        if remaining.remove(path) {
+            files.push(path.clone());
+        }
+    }
+    files.extend(remaining.into_iter().filter(|p| !libraries.contains(p)));
+    Ok(files)
+}
+// Both study modes must persist the same verdict for a sampled deck. Do
+// not emit checks here: a worker may be solving padding or a spot check.
+fn assertion_failure(deck: &crate::deck::LoadedDeck) -> Result<Option<Trial>> {
+    let Err(e) = crate::soa::check_assertions(deck, crate::soa::Scope::Campaign) else {
+        return Ok(None);
+    };
+    let status = match crate::outcome::classify(e.as_ref()) {
+        crate::Exit::Fail => TrialStatus::AssertionFailed(e.to_string()),
+        crate::Exit::Inconclusive => TrialStatus::AssertionUnknown(e.to_string()),
+        crate::Exit::Exec => TrialStatus::SolverFailed {
+            code: 4,
+            message: e.to_string(),
+        },
+        _ => return Err(super::mc::TrialInputError(e).into()),
+    };
+    Ok(Some(Trial {
+        status,
+        metric_bits: Vec::new(),
+    }))
+}
+
 impl Point<'_> {
     fn fingerprint(&self) -> Result<PointFingerprint> {
-        // Keep the root and corner first, independent of their filesystem names.
-        let mut files = Vec::new();
-        let mut remaining = self.inputs.clone();
-        for key in ["--netlist", "--corner"] {
-            if let Some(path) = self.corner.flags.get(key) {
-                let path = PathBuf::from(path);
-                remaining.remove(&path.canonicalize()?);
-                files.push(path);
-            }
-        }
-        // Preserve the loader's first-use order for nested SPICE includes.
-        for path in self.source.campaign_includes.iter().flatten() {
-            if remaining.remove(path) {
-                files.push(path.clone());
-            }
-        }
-        files.extend(
-            remaining
-                .into_iter()
-                .filter(|p| !self.libraries.contains(p)),
-        );
+        let files = ordered_inputs(self.corner, self.source, &self.inputs, &self.libraries)?;
         let fingerprint = PointFingerprint::compute(
             &files,
             &self.libraries,
@@ -123,28 +151,24 @@ impl Point<'_> {
         if deck.inputs != self.inputs || deck.libraries != self.libraries {
             return Err("MC draw changed campaign input dependencies".into());
         }
+        // Check the sampled transient bias before changing the DC source.
+        let assertion = assertion_failure(&deck)?;
+        if let Some(trial) = assertion.as_ref() {
+            if matches!(trial.status, TrialStatus::SolverFailed { .. })
+                || self.corner.flags.contains_key("--threshold")
+            {
+                return Ok(assertion.unwrap());
+            }
+        }
         if self.corner.flags["--analysis"] == "dc" {
             deck.set_dc_start()?;
         }
-        // Preserve the scalar values for statistics, individual specs and
-        // the high-sigma pilot even when a mandatory monitor fails.
-        let status = if self.corner.flags["--analysis"] == "tran" {
-            match crate::soa::assess(&deck, false)?.1 {
-                crate::soa::Verdict::Pass => TrialStatus::Ok,
-                crate::soa::Verdict::Violated => TrialStatus::AssertionViolated,
-                crate::soa::Verdict::Unknown => TrialStatus::AssertionUnknown,
-            }
-        } else {
-            TrialStatus::Ok
-        };
         let request = &self.request;
         let labels = request.labels(&deck);
         let circuit = deck.circuit()?;
         circuit.set_osdi_workers(1);
         if self.corner.flags.contains_key("--threshold") {
-            let mut trial = self.timing(&deck, circuit)?;
-            trial.status = status;
-            return Ok(trial);
+            return self.timing(&deck, circuit);
         }
         let bound = request.bind(&deck, &circuit)?;
         // Loading, elaboration and binding errors above are fatal. Only the
@@ -172,11 +196,28 @@ impl Point<'_> {
             bits[i] = value.unwrap_or(f64::NAN).to_bits();
         }
         Ok(Trial {
-            status,
+            status: assertion.map_or(TrialStatus::Ok, |t| t.status),
             metric_bits: bits,
         })
     }
+}
 
+trait Work: Sync {
+    fn supported(&self) -> bool {
+        true
+    }
+    fn check_resume(&self) -> bool {
+        true
+    }
+    fn chunk(&self, id: u32, metrics: &[String]) -> Result<Vec<Trial>>;
+}
+impl Work for Point<'_> {
+    fn supported(&self) -> bool {
+        !self
+            .sampling
+            .as_ref()
+            .is_some_and(high::Sampling::unsupported)
+    }
     fn chunk(&self, id: u32, metrics: &[String]) -> Result<Vec<Trial>> {
         let first = u64::from(id) * CHUNK_TRIALS as u64;
         (first..first + CHUNK_TRIALS as u64)
@@ -223,7 +264,7 @@ fn fatal_error(mut error: &(dyn std::error::Error + 'static)) -> bool {
 // backpressure and disconnects workers on the first fatal error.
 fn solve(
     campaign: &mut Campaign,
-    points: &[Point],
+    points: &[impl Work],
     metrics: &[String],
     runs: u64,
     threads: usize,
@@ -233,17 +274,15 @@ fn solve(
     let mut checks = 0;
     let mut scheduled = 0;
     for (i, point) in points.iter().enumerate() {
-        if point
-            .sampling
-            .as_ref()
-            .is_some_and(high::Sampling::unsupported)
-        {
+        if !point.supported() {
             continue;
         }
         scheduled += chunks as usize;
         let index = i as u32;
         let reader = campaign.reader();
-        if let Some(id) = select_spot_check_chunk(reader.point_chunks(index)) {
+        if let Some(id) =
+            select_spot_check_chunk(reader.point_chunks(index)).filter(|_| point.check_resume())
+        {
             if reader.chunk(index, id) != Some(point.chunk(id, metrics)?.as_slice()) {
                 return Err(CampaignError::Nondeterminism {
                     point_index: index,
@@ -317,6 +356,30 @@ fn parse_corners(flags: &Flags, corners: Vec<String>) -> Result<Vec<Corner>> {
         });
     }
     Ok(sources)
+}
+
+// A resumed ledger is also an input. Preserve structured fingerprint and
+// corruption errors for the resume path, including study replacement.
+fn campaign_error(e: CampaignError, resume: bool) -> Box<dyn std::error::Error> {
+    use std::io::ErrorKind;
+    match &e {
+        // A fresh campaign owns its destination. Refusing to overwrite an
+        // existing path is a publication failure even before the first write.
+        CampaignError::AlreadyExists(_) => crate::outcome::output(e),
+        CampaignError::Io(io)
+            if !resume
+                || matches!(
+                    io.kind(),
+                    ErrorKind::PermissionDenied
+                        | ErrorKind::ReadOnlyFilesystem
+                        | ErrorKind::StorageFull
+                        | ErrorKind::QuotaExceeded
+                ) =>
+        {
+            crate::outcome::output(e)
+        }
+        _ => Box::new(e),
+    }
 }
 
 pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
@@ -400,6 +463,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     crate::limits::trials(sources.len(), runs)?;
     // The existing SPICE frontend expands temperature lists and repeated
     // --set axes as a Cartesian product, also honoring native deck sweeps.
+    crate::outcome::phase(crate::Exit::Input);
     let cards = sources
         .iter()
         .map(|src| {
@@ -525,23 +589,28 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     if !resume {
         if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).map_err(crate::outcome::output)?;
         }
     }
-    let mut ledger = Campaign::open(&dir, &fp, &fingerprints, resume)?;
+    let mut ledger =
+        Campaign::open(&dir, &fp, &fingerprints, resume).map_err(|e| campaign_error(e, resume))?;
     solve(&mut ledger, &points, &fp.metric_names, runs, threads)?;
-    let reports = if high {
+    let (csv, json, reason) = if high {
         report::high_sigma(ledger.reader(), &points, &fp, runs, &specs, &limits)?
     } else {
-        report::render(ledger.reader(), &points, &fp, runs, &specs, &limits, top)?
+        let (csv, json) =
+            report::render(ledger.reader(), &points, &fp, runs, &specs, &limits, top)?;
+        (csv, json, None)
     };
-    ledger.publish_reports(&reports.csv, &reports.json)?;
-    ledger.close()?;
-    if reports.assertion_failed {
-        return Err("campaign .assert violated or UNKNOWN (see report.json)".into());
+    ledger
+        .publish_reports(&csv, &json)
+        .map_err(crate::outcome::output)?;
+    if crate::outcome::json() {
+        writeln!(crate::outcome::stdout(), "{json}")?;
     }
-    if let Some(reason) = reports.inconclusive {
-        return Err(format!("inconclusive: {reason}").into());
+    ledger.close().map_err(crate::outcome::output)?;
+    if let Some(reason) = reason {
+        return Err(crate::Exit::Inconclusive.error(format!("inconclusive: {reason}")));
     }
     Ok(())
 }

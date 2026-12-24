@@ -1,3 +1,8 @@
+#[path = "support/analysis_command.rs"]
+mod analysis_command;
+#[path = "support/result.rs"]
+mod result;
+use result::serial_provenance;
 #[cfg(unix)]
 use std::path::Path;
 use std::{
@@ -8,6 +13,9 @@ use std::{
 
 #[path = "front/behavioral.rs"]
 mod behavioral;
+#[allow(dead_code)]
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -27,7 +35,8 @@ impl Deck {
     fn run_netlist(&self, name: &str, cmd: &str, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&self.0)
-            .args([cmd, "--netlist", name])
+            .args(analysis_command::args(cmd))
+            .args(["--netlist", name])
             .args(args)
             .output()
             .unwrap()
@@ -39,12 +48,27 @@ impl Drop for Deck {
     }
 }
 fn output(run: Output) -> String {
-    assert!(
-        run.status.success(),
+    let body = String::from_utf8_lossy(&run.stdout);
+    let code = if body.contains(r#""violated":true"#) {
+        1
+    } else if body.contains(r#""violated":null"#) {
+        5
+    } else {
+        0
+    };
+    assert_eq!(
+        run.status.code(),
+        Some(code),
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
     String::from_utf8(run.stdout).unwrap()
+}
+fn assert_input_error(output: &Output) {
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let doc = json::parse(std::str::from_utf8(&output.stdout).unwrap());
+    assert_eq!(doc["exit_code"].number(), 3.);
+    assert!(doc["runs"].array().is_empty());
 }
 fn close(a: f64, b: f64, tol: f64) {
     assert!((a - b).abs() <= tol, "{a} != {b}");
@@ -97,7 +121,7 @@ fn check_depth_error(src: &str, expected: &str) {
     let run = |threads| {
         let result = deck.run("dc", &["--probe", "v(out)", "--threads", threads]);
         let err = String::from_utf8_lossy(&result.stderr);
-        assert_eq!(result.status.code(), Some(1), "{threads} threads: {err}");
+        assert_eq!(result.status.code(), Some(3), "{threads} threads: {err}");
         assert!(result.stdout.is_empty(), "{threads} threads: {result:?}");
         assert!(err.contains(expected), "{threads} threads: {err}");
         result.stderr
@@ -546,10 +570,23 @@ Rpath in out {8+temp}
             "v(out)", "--format", "json",
         ],
     ));
-    assert_eq!(
-        single.trim(),
-        "{\"schema_version\":1,\"columns\":[\"temp\",\"source_value\",\"v(out)\"],\"rows\":[[0,1,25]\n,[8,1,49]\n],\"measurement_runs\":[{\"index\":0,\"measurements\":{\"first\":2.5e1}},{\"index\":1,\"measurements\":{\"first\":4.9e1}}]}"
-    );
+    let doc = json::parse(&single);
+    let run = &doc["runs"].array()[0];
+    let table = &run["table"];
+    let names = table["columns"]
+        .array()
+        .iter()
+        .map(|c| c["name"].string())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["temp", "source_value", "v(out)"]);
+    let rows = table["rows"].array();
+    let measured = run["measurement_runs"].array();
+    assert_eq!((rows.len(), measured.len()), (2, 2));
+    for (i, temp, value) in [(0, 0., 25.), (1, 8., 49.)] {
+        assert_eq!([0, 1, 2].map(|j| rows[i].at(j)), [temp, 1., value]);
+        assert_eq!(measured[i]["index"].number(), i as f64);
+        assert_eq!(measured[i]["measurements"]["first"].number(), value);
+    }
 }
 
 #[test]
@@ -573,10 +610,21 @@ tf V(0,out) Vdrive
 fn open_transfer_ports_have_valid_csv_and_json_outputs() {
     let deck = Deck::new("open\nV1 in 0 1\n.tf I(V1) V1");
     assert_eq!(output(deck.run("tf", &[])), "gain,rin,rout\n0,inf,inf\n");
-    assert_eq!(
-        output(deck.run("tf", &["--format", "json"])).trim(),
-        "{\"schema_version\":1,\"columns\":[\"gain\",\"rin\",\"rout\"],\"rows\":[[0,null,null]\n]}"
-    );
+    let doc = json::parse(&output(deck.run("tf", &["--format", "json"])));
+    let table = &doc["runs"].array()[0]["table"];
+    let names = table["columns"]
+        .array()
+        .iter()
+        .map(|c| c["name"].string())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["gain", "rin", "rout"]);
+    assert_eq!(table["rows"].array().len(), 1);
+    let row = &table["rows"].array()[0];
+    assert_eq!(row.at(0), 0.);
+    assert!(matches!(
+        row.array()[1..],
+        [json::Json::Null, json::Json::Null]
+    ));
 }
 
 #[test]
@@ -803,6 +851,7 @@ C2 x p 6e-14
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&deck.0)
             .args([
+                "pdk",
                 "rc",
                 "--netlist",
                 "original.dspf",
@@ -1918,7 +1967,7 @@ fn zoom_reads_compressed_sweep_runs() {
             .current_dir(&d.0)
             .args([
                 "wave",
-                "slice",
+                "query",
                 "sweep.wave",
                 "--probe",
                 "v(x)",
@@ -1947,6 +1996,7 @@ fn zoom_reads_compressed_sweep_runs() {
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&d.0)
             .args([
+                "wave",
                 "zoom",
                 "--wave-in",
                 "sweep.wave",
@@ -2491,7 +2541,7 @@ __attribute__((constructor)) static void outputs(void) {
             2
         );
         let rows = output(one);
-        assert_eq!(rows, output(many));
+        assert_eq!(rows, serial_provenance(&output(many)));
         assert_eq!(
             rows.matches(r#""rm","resistor_2","0.5",400,1"#).count(),
             18,
@@ -3881,7 +3931,7 @@ tr tran step=1n stop=10n skipdc=yes",
         let pvt = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&deck.0)
             .args([
-                "pvt",
+                "study",
                 "pss",
                 "--corner",
                 &format!("TT={file}"),
@@ -4697,7 +4747,7 @@ Vd d 0 .4",
         let serial = run("1");
         let parallel = run("20");
         assert_eq!(parallel.stderr, serial.stderr);
-        assert_eq!(output(parallel), output(serial));
+        assert_eq!(serial_provenance(&output(parallel)), output(serial));
     }
 }
 
@@ -4733,7 +4783,11 @@ R2 out 0 500",
             let serial = run("1");
             let parallel = run("20");
             assert_eq!(parallel.stderr, serial.stderr, "{cmd} {format}");
-            assert_eq!(output(parallel), output(serial), "{cmd} {format}");
+            assert_eq!(
+                serial_provenance(&output(parallel)),
+                output(serial),
+                "{cmd} {format}"
+            );
         }
     }
 }
@@ -4806,7 +4860,7 @@ fn sky130_tt_reports_the_unbundled_cell_at_its_include_line() {
     );
     let run = d.run("dc", &["--probe", "v(in)"]);
     let err = String::from_utf8_lossy(&run.stderr);
-    assert_eq!(run.status.code(), Some(1), "{err}");
+    assert_eq!(run.status.code(), Some(3), "{err}");
     assert!(run.stdout.is_empty());
     let missing =
         d.0.join("cells/nfet_01v8_lvt/sky130_fd_pr__nfet_01v8_lvt__tt.corner.spice");
@@ -5892,9 +5946,9 @@ C1 out 0 1p
         };
         let reference = run(&dot, "1");
         assert!(!reference.is_empty());
-        assert_eq!(run(&dot, "20"), reference);
+        assert_eq!(serial_provenance(&run(&dot, "20")), reference);
         for threads in ["1", "20"] {
-            assert_eq!(run(&schematic, threads), reference);
+            assert_eq!(serial_provenance(&run(&schematic, threads)), reference);
         }
     }
     for path in ["rc.raw", "rc.dat"] {
@@ -5919,7 +5973,7 @@ meas tran peak MAX v(x)
             ));
             let run = deck.run("sim", &["--json-out", "-"]);
             let err = String::from_utf8_lossy(&run.stderr);
-            assert!(!run.status.success() && run.stdout.is_empty());
+            assert_input_error(&run);
             assert!(
                 err.contains(&format!(
                     "test.sp:6: unsupported .control command: {}",
@@ -5945,10 +5999,7 @@ fn control_rejects_edits_and_loops_before_reporting_measurements() {
             ));
             let out = deck.run("sim", &["--json-out", "-"]);
             let err = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                !out.status.success() && out.stdout.is_empty(),
-                "{header}: {edit}"
-            );
+            assert_input_error(&out);
             assert!(
                 err.contains(&format!("test.sp:5: unsupported .control command: {edit}")),
                 "{err}"
@@ -5983,7 +6034,7 @@ fn control_rejects_state_changes_at_the_physical_line() {
             &format!(".control\n* comment\ntran 1p 2p\n  {cmd}\n.endc"),
         );
         let out = deck.run("sim", &["--probe", "v(out)"]);
-        assert_eq!(out.status.code(), Some(1), "{cmd}");
+        assert_eq!(out.status.code(), Some(3), "{cmd}");
         assert!(out.stdout.is_empty());
         let err = String::from_utf8(out.stderr).unwrap();
         assert!(
@@ -6003,7 +6054,7 @@ fn control_rejects_state_changes_at_the_physical_line() {
 
     let mixed = Deck::new("simulator lang=spectre\nsimulator lang=spice\nV1 out 0 1\n.control\ntran 1p 2p\nlet gain = v(out)\nplot gain\nmeas tran peak max gain\n.endc");
     let out = mixed.run("sim", &["--probe", "v(out)"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(out.stdout.is_empty());
     assert!(
@@ -7443,10 +7494,12 @@ R1 out 0 1k
     assert!(!run.status.success());
     assert!(String::from_utf8_lossy(&run.stderr).contains("measurement zero did not resolve"));
     let mc = |threads| {
-        output(deck.run(
+        let run = deck.run(
             "mc",
             &["--analysis", "ac", "--runs", "4", "--threads", threads],
-        ))
+        );
+        assert_eq!(run.status.code(), Some(5));
+        String::from_utf8(run.stdout).unwrap()
     };
     let csv = mc("1");
     assert_eq!(csv, mc("20"));
@@ -7531,7 +7584,8 @@ fn dc_secant_propagates_native_fatal_evaluation() {
     for threads in ["1", "20"] {
         let run = d.run("dc", &["--probe", "v(in)", "--threads", threads]);
         let err = String::from_utf8_lossy(&run.stderr);
-        assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
+        assert_eq!(run.status.code(), Some(4));
+        assert_eq!(run.stdout, b"source_value,v(in)\n0,0\n1,1\n");
         assert!(
             err.contains("DC solve at vin=2") && err.contains("EvalFailed"),
             "{err}"
@@ -8772,6 +8826,7 @@ Eread sense 0 din<3> 0 1
             Command::new(env!("CARGO_BIN_EXE_zams"))
                 .current_dir(&d.0)
                 .args([
+                    "pdk",
                     "rc",
                     "--netlist",
                     "route.spef",
@@ -8884,6 +8939,7 @@ Rload load 0 1k",
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&d.0)
             .args([
+                "pdk",
                 "rc",
                 "--netlist",
                 "tap.spef",
@@ -9304,11 +9360,12 @@ V1 x 0 2
 .end",
     );
     let json = output(deck.run("sim", &["--probe", "v(x)", "--json-out", "-"]));
-    let runs: Vec<_> = json.split(r#""tstop":"#).skip(1).collect();
+    let doc = json::parse(&json);
+    let runs = doc["runs"].array();
     assert_eq!(runs.len(), 4, "{json}");
     for (i, run) in runs.iter().enumerate() {
-        assert!(run.starts_with(["1e-9,", "2e-9,"][i % 2]), "{run}");
-        assert!(run.contains(&format!(r#""alter":{}e0"#, i / 2)), "{run}");
+        assert_eq!(run["tstop"].number(), [1e-9, 2e-9][i % 2]);
+        assert_eq!(run["coordinates"]["alter"].number(), (i / 2) as f64);
     }
 }
 
@@ -9339,7 +9396,7 @@ meas tran rms rms v(x)
             let b = run("20");
             let log = String::from_utf8_lossy(&a.stderr).into_owned();
             assert_eq!(a.stderr, b.stderr);
-            assert_eq!(output(a), output(b));
+            assert_eq!(output(a), serial_provenance(&output(b)));
             for (key, expected) in [
                 ("sample", &[1., 3.][..]), ("rate", &[1e9, 1e9]), ("area", &[8e-9]),
                 ("mean", &[2.]), ("rms", &[(16_f64 / 3.).sqrt()]),
@@ -9727,7 +9784,7 @@ X.2 p cell gain={scale}
 .endl typ",
     );
     let run = |threads| output(deck.run("sim", &["--json-out", "-", "--threads", threads]));
-    assert_eq!(run("1"), run("20"));
+    assert_eq!(run("1"), serial_provenance(&run("20")));
     let csv = output(deck.run("four", &["--harmonics", "1"]));
     for (alter, gain) in [(0, 1.), (1, 2.)] {
         for (probe, expected) in [
@@ -9763,7 +9820,7 @@ C1 a b 1p
     let d = Deck::new(circuit);
     let run = d.run("sim", &["--probe", "v(b)"]);
     let log = String::from_utf8_lossy(&run.stderr).into_owned();
-    assert_eq!(run.status.code(), Some(1), "{log}");
+    assert_eq!(run.status.code(), Some(5), "{log}");
     assert!(log.contains("measurement initial did not resolve"), "{log}");
     let csv = String::from_utf8(run.stdout).unwrap();
     let (t, v) = csv.lines().nth(1).unwrap().split_once(',').unwrap();
@@ -10460,7 +10517,7 @@ Vg g 0 1
         (
             "sim",
             &["--probe", "v(d)", "--json-out", "-"][..],
-            "{\"schema_version\":1,",
+            r#"{"schema":"zams.result/2","#,
         ),
         ("sim", &["--probe", "v(d)"], "time_s,v(d)\n"),
         ("dc", &["--probe", "v(d)"], "v(d)\n0.2\n"),
@@ -10830,7 +10887,7 @@ fn oscillator_loaders_select_the_single_transient_data_row() {
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&deck.0)
             .args([
-                "pvt",
+                "study",
                 "pss",
                 "--corner",
                 "TT=test.sp",

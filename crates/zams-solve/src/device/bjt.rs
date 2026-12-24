@@ -69,8 +69,10 @@ pub struct BjtModel {
     tnf1: f64,
     tnf2: f64,
     tnr1: f64,
+    tnr2: f64,
     tne1: f64,
     tikf1: f64,
+    tikf2: f64,
     tlevc: f64,
     cte: f64,
     ctc: f64,
@@ -136,8 +138,10 @@ impl Default for BjtModel {
             tnf1: 0.,
             tnf2: 0.,
             tnr1: 0.,
+            tnr2: 0.,
             tne1: 0.,
             tikf1: 0.,
+            tikf2: 0.,
             tlevc: 0.,
             cte: 0.,
             ctc: 0.,
@@ -192,8 +196,10 @@ impl BjtModel {
             "tnf1"
                 | "tnf2"
                 | "tnr1"
+                | "tnr2"
                 | "tne1"
                 | "tikf1"
+                | "tikf2"
                 | "tbf1"
                 | "tbf2"
                 | "tbr1"
@@ -261,14 +267,28 @@ impl BjtModel {
             "tbr1" => &mut self.tbr.get_or_insert([0.; 2])[0],
             "tbr2" => &mut self.tbr.get_or_insert([0.; 2])[1],
             "ptf" => &mut self.ptf,
-            "cbep" | "cbcp" | "ccsp" if value == 0. => return Ok(()),
+            // SKY130 names the standard depletion law explicitly. TIS
+            // coefficients only apply to TLEV=3, which we do not accept.
+            "dcap" if value == 2. => return Ok(()),
+            "tis1" | "tis2" if value.is_finite() => return Ok(()),
+            "cbep" | "cbcp" | "ccsp" | "tlev" | "ibc" | "gap1" | "gap2" | "cts" | "tvjs"
+            | "tise1" | "tisc1" | "tnc1" | "tiss1" | "tvaf1" | "tvar1" | "tikr1" | "tns1"
+            | "tirb1" | "tmjc1" | "tmje1" | "tmjs1" | "ttf1" | "titf1" | "ttr1" | "tise2"
+            | "tisc2" | "tne2" | "tnc2" | "tiss2" | "tvaf2" | "tvar2" | "tikr2" | "tns2"
+            | "tirb2" | "tmjc2" | "tmje2" | "tmjs2" | "ttf2" | "titf2" | "ttr2"
+                if value == 0. =>
+            {
+                return Ok(())
+            }
             "nkf" => &mut self.nkf,
             "iss" => &mut self.iss,
             "ns" => &mut self.ns,
             "tnf1" => &mut self.tnf1,
             "tnf2" => &mut self.tnf2,
+            "tnr2" => &mut self.tnr2,
             "tnr1" => &mut self.tnr1,
             "tne1" => &mut self.tne1,
+            "tikf2" => &mut self.tikf2,
             "tikf1" => &mut self.tikf1,
             "tlevc" => &mut self.tlevc,
             "cte" => &mut self.cte,
@@ -320,6 +340,7 @@ impl BjtModel {
 pub struct Bjt {
     nodes: Vec<Node>,
     external: [usize; 3],
+    pub(crate) netlist_leakage: f64,
     kelvin: f64,
     isat_bc: f64,
     multiplier: f64,
@@ -329,6 +350,23 @@ pub struct Bjt {
 }
 
 impl Bjt {
+    // CircuitBuilder stamps these shunts separately from DeviceEval.
+    pub(crate) fn add_netlist_leakage(&self, g: &mut [f64]) {
+        let n = self.nodes.len();
+        for (i, j) in [(1, 2), (1, 0), (self.substrate_terminal(), 3)] {
+            g[i * n + i] += self.netlist_leakage;
+            g[j * n + j] += self.netlist_leakage;
+            g[i * n + j] -= self.netlist_leakage;
+            g[j * n + i] -= self.netlist_leakage;
+        }
+    }
+    pub(crate) fn external_pins(&self) -> [usize; 4] {
+        let [c, b, e] = self.external;
+        [c, b, e, 3]
+    }
+    pub(crate) fn polarity(&self) -> f64 {
+        self.kind.sign()
+    }
     // The first three rows are intrinsic even when series resistors
     // move the external terminals to additional rows.
     pub(crate) fn diffusion_terminals(&self) -> impl Iterator<Item = Node> {
@@ -434,10 +472,10 @@ impl Bjt {
         // Emission temperature coefficients change the voltage law, not
         // the nominal coefficient in the leakage saturation-current law.
         model.nf *= 1. + dt * (model.tnf1 + model.tnf2 * dt);
-        model.nr *= 1. + model.tnr1 * dt;
+        model.nr *= 1. + (model.tnr1 + model.tnr2 * dt) * dt;
         model.ne *= 1. + model.tne1 * dt;
         if model.ikf.is_finite() {
-            model.ikf *= 1. + model.tikf1 * dt;
+            model.ikf *= 1. + (model.tikf1 + model.tikf2 * dt) * dt;
             super::positive_parameter("BJT", "temperature-scaled ikf", model.ikf)?;
         }
         for emission in [model.nf, model.nr, model.ne, model.ns] {
@@ -501,6 +539,7 @@ impl Bjt {
         Ok(Self {
             nodes,
             external,
+            netlist_leakage: 0.,
             kelvin,
             isat_bc,
             multiplier: 1.,
@@ -849,12 +888,20 @@ fn crowding(ratio: f64) -> (f64, f64) {
 
 impl DeviceEval for Bjt {
     fn noise_capability(&self) -> crate::NoiseCapability {
-        crate::NoiseCapability::WhiteOnly
+        if self.model.kf == 0. {
+            crate::NoiseCapability::WhiteOnly
+        } else {
+            crate::NoiseCapability::Colored
+        }
     }
     fn checkpoint_fingerprint(&self) -> Option<u64> {
         let mut h = crate::fingerprint::Digest::new();
         let m = self.model;
         h.bytes(b"Bjt");
+        if m.kf != 0. {
+            h.bytes(b"flicker");
+            h.numbers(&[m.kf, m.af]);
+        }
         h.numbers(&[
             self.kind.sign(),
             self.vt,
@@ -921,13 +968,27 @@ impl DeviceEval for Bjt {
     }
 
     fn white_noise_sources(&self, bias: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
-        if self.model.kf != 0. {
-            return Err(error(format!(
-                "unsupported BJT flicker noise (kf={}, af={})",
-                self.model.kf, self.model.af
-            )));
-        }
         Ok(self.white_noise(bias))
+    }
+    fn model_flicker(&self) -> bool {
+        true
+    }
+    fn flicker_noise_sources(&self, bias: &[f64]) -> Result<Vec<(Node, Node, super::PowerLaw)>> {
+        if self.model.kf == 0. {
+            return Ok(vec![]);
+        }
+        let mut stamp = LocalStamp::default();
+        self.stamp_intrinsic(bias, &mut stamp);
+        stamp.f[self.substrate_terminal()] += stamp.f[3];
+        let ib = stamp.f[1].abs().max(1e-38);
+        let pwr = self.multiplier
+            * self.model.kf
+            * crate::detmath::exp(self.model.af * crate::detmath::log(ib));
+        Ok(vec![(
+            self.nodes[1],
+            self.nodes[2],
+            super::PowerLaw { pwr, exp: 1. },
+        )])
     }
 
     fn nodes(&self) -> &[Node] {

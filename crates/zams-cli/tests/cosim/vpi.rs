@@ -123,7 +123,11 @@ endmodule"
                     String::from_utf8_lossy(&out.stderr).contains("COSIM-OSC"),
                     "{out:?}"
                 );
-                assert!(!b.0.join("w64").exists() && !b.0.join("e64").exists());
+                assert_eq!(out.status.code(), Some(4));
+                assert_eq!(b.0.join("w64").exists(), b.0.join("e64").exists());
+                if b.0.join("w64").exists() {
+                    assert!(b.wave("w64").rows() > 0);
+                }
             }
         }
     }
@@ -319,7 +323,13 @@ endmodule"#,
                 !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(message),
                 "{out:?}"
             );
-            assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+            assert_eq!(out.status.code(), Some(4));
+            if path == "inverter.cir" {
+                // No committed interval before the peer oscillated.
+                assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+            } else {
+                assert!(b.0.join("cosim.events").exists() && b.wave("cosim.xwf2").rows() > 0);
+            }
         };
         check(
             "inverter.cir",
@@ -575,8 +585,15 @@ send(b"ZAMS_COSIM 0 1")"#,
             !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(why),
             "{out:?}"
         );
-        for path in ["bad.xwf2", "bad.events"] {
-            assert!(!b.0.join(path).exists(), "published {path} after {why}");
+        assert_eq!(
+            b.0.join("bad.xwf2").exists(),
+            b.0.join("bad.events").exists()
+        );
+        if b.0.join("bad.xwf2").exists() {
+            assert!(b.wave("bad.xwf2").rows() > 0, "empty prefix after {why}");
+            for path in ["bad.xwf2", "bad.events"] {
+                std::fs::remove_file(b.0.join(path)).unwrap();
+            }
         }
     }
 }

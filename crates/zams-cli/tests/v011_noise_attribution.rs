@@ -143,7 +143,8 @@ fn autonomous_pnoise_groups_period_variance_before_cutoff() {
     let bench = Bench::new(include_str!("analysis/leeson_rlc.sp"));
     bench.typed("tank", "0.0");
     let args = [
-        "pnoise",
+        "pss",
+        "--pnoise",
         "--autonomous",
         "--probe",
         "v(tank)",

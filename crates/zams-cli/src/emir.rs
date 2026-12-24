@@ -123,7 +123,11 @@ fn audit(c: &zams_solve::Circuit) -> Result<(Status, String)> {
 }
 
 fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
-    let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
+    let path = Path::new(
+        flags
+            .get("--netlist")
+            .ok_or_else(|| crate::Exit::Usage.error("missing --netlist"))?,
+    );
     if !flags.contains_key("--parasitics")
         && (!flags.contains_key("--thermal-audit")
             || [
@@ -138,10 +142,12 @@ fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
             .iter()
             .any(|&key| flags.contains_key(key)))
     {
-        return Err("wire checks require --parasitics FILE (SPEF or DSPF)".into());
+        return Err(
+            crate::Exit::Usage.error("wire checks require --parasitics FILE (SPEF or DSPF)")
+        );
     }
     if flags.get("--reduction").is_some_and(|s| s != "none") {
-        return Err("EM requires --reduction none".into());
+        return Err(crate::Exit::Usage.error("EM requires --reduction none"));
     }
     let deck = crate::deck::load_deck(path, flags)?;
     let input = |key: &str| flags.get(key).map(|s| crate::number(key, s)).transpose();
@@ -397,7 +403,7 @@ pub(super) fn run(args: Vec<String>) -> Result<ExitCode> {
     )?
     else {
         writeln!(
-            std::io::stdout(),
+            crate::outcome::stdout(),
             "Usage: zams emir --netlist FILE --parasitics FILE --pad NODE --limits FILE [OPTIONS]
        zams emir --netlist FILE --thermal-audit [--osdi FILE]
 Emit zams.emir/1 JSON for original SPEF or DSPF segments. Only PASS exits zero.
@@ -417,7 +423,9 @@ Use .tran for RMS and peak currents. DC alone cannot certify wires.
     };
     flags.insert("--spef".into(), String::new());
     let workers = crate::analysis::threads(&flags)?.min(20);
+    crate::outcome::phase(crate::Exit::Input);
     let (status, payload) = analyze(&flags, workers).unwrap_or_else(|e| {
+        crate::outcome::report().record(crate::outcome::classify(e.as_ref()), &e.to_string());
         (
             Status::Unknown,
             format!(r#"{{"reason":{}}}"#, quoted(&e.to_string())),
@@ -425,14 +433,17 @@ Use .tran for RMS and peak currents. DC alone cannot certify wires.
     });
     let report =
         crate::deterministic_report("zams.emir/1", "emir", None, workers, status, &payload)?;
-    writeln!(std::io::stdout(), "{report}")?;
-    Ok(if status == Status::Pass {
-        ExitCode::SUCCESS
-    } else if status == Status::Inconclusive {
-        ExitCode::from(5)
-    } else {
-        ExitCode::FAILURE
-    })
+    writeln!(crate::outcome::stdout(), "{report}")?;
+    crate::outcome::check(crate::outcome::Check::new(
+        "emir",
+        "limits",
+        match status {
+            Status::Pass => crate::Exit::Ok,
+            Status::Fail => crate::Exit::Fail,
+            _ => crate::Exit::Inconclusive,
+        },
+    ));
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

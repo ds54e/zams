@@ -28,14 +28,14 @@ def check(deck, probe, expected, reference, *options, nominal_rtol=1e-7):
     Path("dut.sp").write_text(deck)
     base = ["--netlist", "dut.sp", "--probe", probe, *options]
     def both(cmd, *args):
-        one = run(cli, cmd, *base, "--threads", "1", *args)
-        assert one == run(cli, cmd, *base, "--threads", "20", *args)
+        one = run(cli, *(("mismatch", cmd[:-5]) if cmd.endswith("match") else (cmd,)), *base, "--threads", "1", *args)
+        assert one == run(cli, *(("mismatch", cmd[:-5]) if cmd.endswith("match") else (cmd,)), *base, "--threads", "20", *args)
         return one
     data = json.loads(both("dcmatch", "--format", "json", "--h", str(h)))
     rows = [dict(zip(data["columns"], row)) for row in data["rows"]]
     assert [r["draw"] for r in rows] == sorted(expected), rows
     assert rows == [dict(zip(data["columns"], r)) for r in json.loads(
-        run(cli, "dcmatch", *base, "--param-seed", "779", "--format", "json"))["rows"]]
+        run(cli, "mismatch", "dc", *base, "--param-seed", "779", "--format", "json"))["rows"]]
     sigma = rows[0]["sigma"]
     assert math.isclose(sigma ** 2, sum(r["contribution"] for r in rows), rel_tol=1e-12)
     max_error = 0.
@@ -133,7 +133,7 @@ corners sweep param=rho values=[-1 0 1] {
 """
     Path("named.scs").write_text(deck)
     def report(*options):
-        args = [cli, "dcmatch", "--netlist", "named.scs", "--format", "json", *options]
+        args = [cli, "mismatch", "dc", "--netlist", "named.scs", "--format", "json", *options]
         serial = run(*args, "--threads", "1")
         assert serial == run(*args, "--threads", "20")
         data = json.loads(serial)
@@ -189,7 +189,7 @@ offset out dcmatch
 model nch.2 nmos vto=.46 wmin=1u wmax=2u lmin=0 lmax=2u"""
     Path("named.scs").write_text(mos.replace("model nch nmos vto=.45 kp=.0001", bins)
                                .replace("w=2u", "w=bias*1.25u"))
-    bad = subprocess.run([cli, "dcmatch", "--netlist", "named.scs"], capture_output=True, text=True)
+    bad = subprocess.run([cli, "mismatch", "dc", "--netlist", "named.scs"], capture_output=True, text=True)
     assert bad.returncode and not bad.stdout and "auxiliary device" in bad.stderr, bad
 
 
@@ -221,7 +221,7 @@ def rejects_changes():
         (".step param bias list {1+z} 2\nR1 in out {bias}", "sweep coordinates"),
     ]:
         Path("dut.sp").write_text(f"changing deck\n.param z=agauss(0,1,1)\nV1 in 0 1\n{body}\n.end\n")
-        out = subprocess.run([cli, "dcmatch", "--netlist", "dut.sp", "--probe", "v(out)"],
+        out = subprocess.run([cli, "mismatch", "dc", "--netlist", "dut.sp", "--probe", "v(out)"],
                              capture_output=True, text=True)
         assert out.returncode and not out.stdout and message in out.stderr, out
 
@@ -257,7 +257,7 @@ Xn d g 0 0 sg13_lv_nmos w=2u l=0.34u mm_ok=1
     # A later width assignment shadows the draw on the same OSDI slot.
     Path("models", wrapper).write_text(original.replace("ngcon=2", "ngcon=2 w=2u"))
     Path("dut.sp").write_text(body.replace(str(models / corner), f"models/{corner}") + ".end\n")
-    data = json.loads(run(cli, "dcmatch", "--netlist", "dut.sp", "--probe", "i(vd)",
+    data = json.loads(run(cli, "mismatch", "dc", "--netlist", "dut.sp", "--probe", "i(vd)",
                           "--osdi", lib, "--format", "json"))
     slopes = {row[0]: row[data["columns"].index("sensitivity")] for row in data["rows"]}
     assert slopes["xn.nsg13_lv_nmos.w.[0]"] == 0 and slopes["xn.nsg13_lv_nmos.l.[0]"] != 0

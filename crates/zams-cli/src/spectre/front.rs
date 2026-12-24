@@ -188,26 +188,8 @@ pub(super) fn bind_ground_formals(lines: &mut [Line]) -> Result<Option<String>> 
 }
 
 pub(super) fn primitive(master: &str) -> bool {
-    matches!(
-        master,
-        "resistor"
-            | "capacitor"
-            | "inductor"
-            | "vsource"
-            | "isource"
-            | "diode"
-            | "port"
-            | "iprobe"
-            | "tline"
-            | "mtline"
-            | "nport"
-            | "vcvs"
-            | "vccs"
-            | "ccvs"
-            | "cccs"
-            | "svcvs"
-            | "svccs"
-    )
+    use crate::cards::vocabulary::*;
+    lookup(master, Dialect::Spectre, Scope::Master).is_some()
 }
 
 // Ordinary dotted models without geometry bounds are exact names only.
@@ -799,6 +781,7 @@ pub(super) fn model_name(line: &Line) -> Option<&str> {
 }
 
 pub(super) struct Declarations {
+    pub(super) info: super::InfoCards,
     pub(super) use_waveform: bool,
     scopes: Vec<Scope>,
     globals: BTreeSet<String>,
@@ -1074,6 +1057,7 @@ impl Declarations {
             envlp_tags: Vec::new(),
             hb_tags: Vec::new(),
             pac_sources: BTreeMap::new(),
+            info: Default::default(),
             grid_card: None,
             startup: Default::default(),
             sp: None,
@@ -1523,8 +1507,51 @@ impl Declarations {
                 }
                 spice(card)
             }
+            [name, "info", args @ ..] => {
+                if !self.top_level(index) {
+                    return Err("info requires top level".into());
+                }
+                let mut p = Params::read(args)?;
+                let what = p.raw("what")?;
+                let kind = crate::analysis::info::Kind::parse(what.trim_matches('"'))?;
+                if let Some(to) = p.0.remove("where") {
+                    if !matches!(to.as_str(), "rawfile" | "screen") {
+                        return Err("unsupported info where destination".into());
+                    }
+                }
+                p.finish()?;
+                if self
+                    .info
+                    .cards
+                    .insert(name.to_ascii_lowercase(), kind)
+                    .is_some()
+                {
+                    return Err(format!("duplicate info {name}").into());
+                }
+                spice("* info".into())
+            }
             [name, "tran", args @ ..] => {
                 let mut p = Params::read(args)?;
+                let timed = p.contains("infotimes") || p.contains("infoname");
+                let mut times = None;
+                if timed {
+                    let values = p.vector("infotimes")?;
+                    if values.is_empty() || self.info.grid.is_some() {
+                        return Err("empty or duplicate infotimes".into());
+                    }
+                    let target =
+                        p.0.remove("infoname")
+                            .map(|s| s.trim_matches('"').to_ascii_lowercase());
+                    let tag = self.grid_name("infotimes");
+                    self.info.grid = Some((tag.clone(), target));
+                    let fields = values
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, v)| format!("t{i}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    times = Some(format!(".model {tag} grid {fields}"));
+                }
                 let skipdc = p.0.remove("skipdc");
                 self.startup.spectre(skipdc.as_deref(), &line.origin)?;
                 let mut noise = Vec::new();
@@ -1551,8 +1578,14 @@ impl Declarations {
                 }
                 if !noise.is_empty() {
                     self.grid_card = Some(format!(".options {}", noise.join(" ")));
-                } else if skipdc.is_none() {
+                } else if skipdc.is_none() && !timed {
                     return Ok(None);
+                }
+                if let Some(times) = times {
+                    self.grid_card = Some(match self.grid_card.take() {
+                        Some(noise) => format!("{noise}\n{times}"),
+                        None => times,
+                    });
                 }
                 // Leave time expressions and defaults to the native tran translator.
                 Ok(Some((false, format!("{name} tran {}", p.assignments()))))
@@ -1582,10 +1615,19 @@ impl Declarations {
                 p.finish()?;
                 spice(model)
             }
-            [_, "hb", rest @ ..] => {
+            [_, kind @ ("hb" | "pss"), rest @ ..] => {
                 let mut p = Params::analysis(rest)?;
+                if *kind == "pss" && (!p.contains("harms") || p.contains("oscprobe")) {
+                    return Err(
+                        "unsupported Spectre analysis pss: expected driven fund and harms=1..31"
+                            .into(),
+                    );
+                }
                 let (fund, fund2) = p.hb_operand(&["fund", "fundfreqs"])?;
                 let (k, k2) = p.hb_operand(&["harmonics", "harms", "maxharms"])?;
+                if *kind == "pss" && fund2.is_some() {
+                    return Err("pss requires a single driven fundamental".into());
+                }
                 if fund2.is_none() && k2.is_some() {
                     return Err("two harmonic orders require two HB tones".into());
                 }
@@ -1929,7 +1971,7 @@ impl Declarations {
                 let combined = p.contains("dc")
                     && matches!(
                         p.0.get("type").map(String::as_str),
-                        Some("sine" | "pulse" | "pwl" | "pwlfile")
+                        Some("sine" | "pulse" | "pwl" | "pwlfile" | "prbs")
                     );
                 let multiplier = if *master == "isource" && p.contains("m") {
                     format!(" m={}", p.expr("m")?)
@@ -1937,6 +1979,7 @@ impl Declarations {
                     String::new()
                 };
                 if !combined
+                    && !p.0.get("type").is_some_and(|s| s == "prbs")
                     && multiplier.is_empty()
                     && !["mag", "phase", "file", "wave", "pacmag", "pacphase"]
                         .iter()
@@ -1963,6 +2006,7 @@ impl Declarations {
                     }
                 }
                 let mut wave = match ty.as_str() {
+                    "prbs" => prbs(&mut p)?,
                     "dc" => p.optional("dc", "0")?,
                     "pwl" | "pwlfile" if p.0.contains_key("file") => {
                         let points = files.load(&p.raw("file")?, &line.origin, inputs, true)?;
@@ -2028,6 +2072,112 @@ impl Declarations {
             _ => Ok(None),
         }
     }
+}
+
+pub(super) fn behavior(text: &str, declared: impl Fn(&str) -> bool) -> Result<Option<String>> {
+    if !text.contains("bsource") && !text.contains("relay") {
+        return Ok(None);
+    }
+    let words = tokens(text)?;
+    let [name, group, master @ ("bsource" | "relay"), rest @ ..] = words.as_slice() else {
+        return Ok(None);
+    };
+    if declared(master) {
+        return Ok(None);
+    }
+    let pins = group
+        .trim_matches(['(', ')'])
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let mut p = Params::read(rest)?;
+    let name = if name.starts_with(['b', 'B']) {
+        name.to_string()
+    } else {
+        format!("B{name}")
+    };
+    let card = match (master.to_owned(), pins.as_slice()) {
+        ("bsource", [a, b]) => {
+            let kind = if p.contains("v") { "v" } else { "i" };
+            let expr = p.raw(kind)?;
+            let expr = expr.trim_matches(['"', '\'', '{', '}']);
+            format!("{name} {a} {b} {kind}={{{expr}}}")
+        }
+        ("relay", [a, b, c, d]) => {
+            let mut get = |key, default| p.0.remove(key).map_or(Ok(default), |s| number(&s));
+            let lo = get("vt1", 0.)?;
+            let hi = get("vt2", lo + 1.)?;
+            let open = get("ropen", f64::INFINITY)?;
+            let closed = get("rclosed", 1.)?;
+            if lo == hi || open <= 0. || closed <= 0. {
+                return Err("invalid relay thresholds or resistances".into());
+            }
+            // Cubic conductance with zero derivative on both plateaus.
+            let x = format!("min(1,max(0,(v({c},{d})-({lo}))/({})))", hi - lo);
+            format!(
+                "{name} {a} {b} i={{v({a},{b})*({}+({})*({x})*({x})*(3-2*({x})))}}",
+                open.recip(),
+                closed.recip() - open.recip()
+            )
+        }
+        _ => return Err("expected two bsource pins or four relay pins".into()),
+    };
+    p.finish()?;
+    Ok(Some(card))
+}
+
+fn prbs(p: &mut Params) -> Result<String> {
+    let order =
+        p.0.remove("order")
+            .unwrap_or_else(|| "7".into())
+            .parse::<u32>()?;
+    let tap = match order {
+        7 => 6,
+        9 => 5,
+        11 => 9,
+        15 => 14,
+        20 => 17,
+        23 => 18,
+        31 => 28,
+        _ => return Err("unsupported PRBS order".into()),
+    };
+    let mask = (1u32 << order) - 1;
+    let mut state = p.0.remove("seed").map_or(Ok(mask), |v| v.parse::<u32>())?;
+    if state == 0 || state > mask {
+        return Err("invalid PRBS seed".into());
+    }
+    let count =
+        p.0.remove("nbits")
+            .or_else(|| p.0.remove("numbits"))
+            .map_or(Ok(mask as usize), |s| s.parse::<usize>())?;
+    // Reserve the wrap edge as well as the requested pattern before allocating.
+    crate::limits::points("PRBS PWL", count.saturating_add(1).saturating_mul(2))?;
+    if count == 0 {
+        return Err("PRBS requires a positive bit count".into());
+    }
+    let period = if p.contains("period") {
+        number(&p.raw("period")?)?
+    } else {
+        number(&p.raw("bitrate")?)?.recip()
+    };
+    let mut get = |key, default| p.0.remove(key).map_or(Ok(default), |s| number(&s));
+    let levels = [get("val0", 0.)?, get("val1", 1.)?];
+    let bits = (0..count)
+        .map(|_| {
+            let high = state >> (order - 1);
+            let feedback = (high ^ (state >> (tap - 1))) & 1;
+            state = ((state << 1) | feedback) & mask;
+            b'0' + high as u8
+        })
+        .collect::<Vec<_>>();
+    crate::cards::commercial::pattern(
+        &bits,
+        levels,
+        get("delay", 0.)?,
+        period,
+        get("rise", 0.)?,
+        get("fall", 0.)?,
+        true,
+    )
 }
 
 #[cfg(test)]

@@ -56,18 +56,18 @@ pub(super) fn run(
     }
     let circuit = deck.finish_circuit(builder)?;
     deck.resistances(&circuit)?.check_implicit_dc(&circuit)?;
-    // An empty sweep runs the solver's STB probe checks (including the
-    // waveform at t=0 and branch users) without requiring a single-leg gain.
     for probe in probes {
-        circuit.stb_sweep_with_workers(&[], probe, workers, &Backend::Auto)?;
+        circuit.validate_stb_probe(probe)?;
     }
 
     // Only retain return voltage, drive voltage and branch current per leg.
     let solve = |frequencies: &[f64]| {
         let sweep = |source: &str| {
-            circuit.map_ac_frequencies(frequencies, Some(source), workers, &Backend::Auto, |ac| {
-                [terminals[0], terminals[1], branches].map(|nodes| nodes.map(|n| ac.x[n.0]))
-            })
+            circuit
+                .map_ac_frequencies(frequencies, Some(source), workers, &Backend::Auto, |ac| {
+                    [terminals[0], terminals[1], branches].map(|nodes| nodes.map(|n| ac.x[n.0]))
+                })
+                .map_err(crate::outcome::execution)
         };
         let excite = |[plus, minus]: [&str; 2]| -> Result<_> { Ok([sweep(plus)?, sweep(minus)?]) };
         let voltage = excite(probes)?;

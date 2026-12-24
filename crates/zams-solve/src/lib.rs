@@ -19,7 +19,7 @@ mod circuit {
     pub mod checkpoint_sens;
     #[path = "circuit/dcop.rs"]
     mod dcop;
-    pub use dcop::DcopCache;
+    pub use dcop::{DcopCache, OrbitCache};
     #[path = "circuit/homotopy.rs"]
     mod homotopy;
     pub mod incremental_cache;

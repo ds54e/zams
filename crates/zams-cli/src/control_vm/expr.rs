@@ -245,7 +245,7 @@ fn log(z: Z) -> Z {
 }
 
 #[derive(Debug)]
-struct UnknownVector(String);
+pub(super) struct UnknownVector(String);
 impl std::fmt::Display for UnknownVector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -370,6 +370,20 @@ pub(crate) fn check_expression(s: &str, check: impl Fn(&str) -> Result<()>) -> R
     parser.expr(0, false)?;
     if !parser.s.trim().is_empty() {
         return Err(format!("unexpected expression suffix {}", parser.s).into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_vector_list(s: &str, check: impl Fn(&str) -> Result<()>) -> Result<()> {
+    let mut parser = Parser {
+        context: Context::Check(&check),
+        s,
+        depth: 0,
+        before_colon: false,
+    };
+    while !parser.s.is_empty() {
+        parser.expr(0, false)?;
+        parser.s = parser.s.trim_start().trim_start_matches(',').trim_start();
     }
     Ok(())
 }

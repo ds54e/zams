@@ -60,7 +60,7 @@ fn pvt_cartesian_sweep_is_ordered_and_bit_exact() {
     let run = |n| {
         f.run(
             &[
-                "pvt",
+                "study",
                 "sim",
                 "--corner",
                 "TT=dut.sp",
@@ -97,8 +97,8 @@ fn pvt_cartesian_sweep_is_ordered_and_bit_exact() {
         for (i, row) in runs.iter().enumerate() {
             let temp = [-40., 27., 125.][i / 2];
             let supply = [1., 2.][i % 2];
-            assert_eq!(row["parameters"]["temp"].number(), temp);
-            assert_eq!(row["parameters"]["supply"].number(), supply);
+            assert_eq!(row["coordinates"]["temp"].number(), temp);
+            assert_eq!(row["coordinates"]["supply"].number(), supply);
             assert_eq!(
                 row["measurements"]["level"].number(),
                 temp + supply + 10. + process
@@ -125,7 +125,10 @@ fn scalar_overrides_replace_deck_axes_and_reject_bad_values() {
             0,
         )
         .0;
-    assert_eq!(json::parse(&sim)["measurements"]["level"].number(), 36.5);
+    assert_eq!(
+        json::parse(&sim)["runs"].array()[0]["measurements"]["level"].number(),
+        36.5
+    );
     let dc = f
         .run(
             &[&["dc", "dut.sp", "--probe", "v(out)"][..], &flags].concat(),
@@ -147,8 +150,11 @@ fn scalar_overrides_replace_deck_axes_and_reject_bad_values() {
         ("--set", "x=Inf"),
         ("--set", "x=1\n.end"),
     ] {
-        let (out, err) = f.run(&["sim", "dut.sp", key, value, "--json-out", "-"], 1);
-        assert!(out.is_empty() && err.contains(key), "{err}");
+        let (out, err) = f.run(&["sim", "dut.sp", key, value, "--json-out", "-"], 3);
+        assert!(
+            json::parse(&out)["exit_code"].number() == 3. && err.contains(key),
+            "{err}"
+        );
     }
 }
 
@@ -157,7 +163,7 @@ fn set_uses_spice_scalars_and_requires_a_parameter_or_reference() {
     let f = Fixture::new("supply\nV1 out 0 {vdd}\nR1 out 0 1k\n.end");
     let run = |pair: &str, code| f.run(&["dc", "dut.sp", "--set", pair, "--probe", "v(out)"], code);
     for literal in ["1000a", "1A"] {
-        let (out, err) = run(&format!("vdd={literal}"), 1);
+        let (out, err) = run(&format!("vdd={literal}"), 3);
         assert!(
             out.is_empty()
                 && err.contains("--set")
@@ -184,7 +190,7 @@ fn set_uses_spice_scalars_and_requires_a_parameter_or_reference() {
         "dut.sp",
         "supply\n.param vdd=1\nV1 vddd 0 {vdd}\nR1 vddd out 1k\nR2 out 0 1k\n.end",
     );
-    let (out, err) = run("vddd=5", 1);
+    let (out, err) = run("vddd=5", 3);
     assert!(
         out.is_empty() && err.contains("--set") && err.contains("vddd"),
         "{err}"
@@ -273,7 +279,7 @@ V1 out 0 0
         "dc", "dut.sp", "--probe", "v(out)", "--set", "mode=0,1", "--set", "gain=3",
     ];
     assert_eq!(f.run(&args, 0).0, "mode,v(out)\n0,0\n1,3\n");
-    let (out, err) = f.run(&[&args[..], &["--set", "bogus=3"]].concat(), 1);
+    let (out, err) = f.run(&[&args[..], &["--set", "bogus=3"]].concat(), 3);
     assert!(
         out.is_empty() && err.contains("unknown --set parameter \"bogus\""),
         "{err}"
@@ -285,7 +291,7 @@ fn set_rejects_analysis_and_source_keywords_as_parameters() {
     let f = Fixture::new(include_str!("schema_v1/bridge.sp"));
     for name in ["lin", "dc", "ac"] {
         let pair = format!("{name}=1,2");
-        let (out, err) = f.run(&["ac", "dut.sp", "--set", &pair, "--probe", "v(a)"], 1);
+        let (out, err) = f.run(&["ac", "dut.sp", "--set", &pair, "--probe", "v(a)"], 3);
         assert!(
             out.is_empty() && err.contains(&format!("unknown --set parameter {name:?}")),
             "{err}"
@@ -315,7 +321,7 @@ fn set_recognizes_only_selected_include_declarations_and_expressions() {
         0,
     );
     assert_eq!(out, "trim,v(out)\n3,5\n4,6\n");
-    let (_, err) = f.run(&["dc", "dut.sp", "--set", "inactive=2"], 1);
+    let (_, err) = f.run(&["dc", "dut.sp", "--set", "inactive=2"], 3);
     assert!(
         err.contains("unknown --set parameter \"inactive\""),
         "{err}"
@@ -533,7 +539,7 @@ fn oversized_grids_fail_before_expansion() {
         );
         let (out, err) = f.run(
             &[&[cmd, "dut.sp", "--probe", "v(out)"][..], extra].concat(),
-            1,
+            if cmd == "mc" && card.is_empty() { 2 } else { 3 },
         );
         assert!(
             out.is_empty() && err.len() < 512 && err.contains("point limit"),
@@ -554,7 +560,7 @@ fn live_dc_rejects_oversized_ranges_and_lists_before_solving() {
             "dut.sp",
             &format!("bounded\nV1 out 0 1\nV2 b 0 0\nR1 out 0 1k\n.dc V1 {sweep}\n.end"),
         );
-        let (out, err) = f.run(&["why", "--live", "--netlist", "dut.sp"], 1);
+        let (out, err) = f.run(&["why", "--live", "--netlist", "dut.sp"], 4);
         assert!(
             out.is_empty() && err.contains("point limit"),
             "{}",

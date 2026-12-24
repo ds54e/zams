@@ -25,7 +25,7 @@ impl SignedRelease {
         };
         let name = format!(
             "zams-osdi-bundle-v{}-{target}.tar.gz",
-            env!("CARGO_PKG_VERSION")
+            crate::json_envelope::PACKAGE_VERSION
         );
         Self::verify_named(name, dest, source, files, cache)
     }
@@ -127,6 +127,8 @@ fn authenticated_historical_fixture_reaches_extraction() -> Result<()> {
         &dir.0,
         &signed.digest,
         super::InstallMode::Native {
+            kit: None,
+            explicit_dest: true,
             cache: None,
             signed: Some(&signed),
         },

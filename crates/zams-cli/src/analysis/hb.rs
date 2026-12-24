@@ -399,7 +399,9 @@ pub(super) fn run(
     circuit.set_osdi_workers(workers);
     let orbit = if qp {
         let (first, second) = tones(deck, flags)?;
-        let quasiperiodic = circuit.harmonic_balance_qp(first, second, qp_lattice(deck, flags)?)?;
+        let quasiperiodic = circuit
+            .harmonic_balance_qp(first, second, qp_lattice(deck, flags)?)
+            .map_err(crate::outcome::execution)?;
         deck.resistances(&circuit)?.check_qp(&quasiperiodic)?;
         if mode == "--spectrum" {
             return qp_spectrum(&quasiperiodic, p, n, &label, table, output);
@@ -413,15 +415,27 @@ pub(super) fn run(
                 harmonics(key, flags.get(key).map_or("1", String::as_str), k)
             })
             .transpose()?;
-        let periodic = circuit.harmonic_balance(fund, k).map_err(|e| {
-            let message = e.to_string();
-            if harmonics.is_some() && message.contains("harmonic truncation") {
-                format!("{message}, {}", sensitivity::order_hint(k + 1))
-            } else {
-                message
-            }
-        })?;
+        let periodic = table
+            .orbit(&circuit, fund, k)
+            .map_err(|e| {
+                let message = e.to_string();
+                if harmonics.is_some() && message.contains("harmonic truncation") {
+                    format!("{message}, {}", sensitivity::order_hint(k + 1))
+                } else {
+                    message
+                }
+            })
+            .map_err(crate::outcome::execution)?;
         deck.resistances(&circuit)?.check_hb(&periodic)?;
+        if mode == "--spectrum" {
+            // DrivenSystem::checked_orbit has certified this orbit before publication.
+            crate::outcome::field("stability", crate::quoted("STABLE"));
+            crate::outcome::check(crate::outcome::Check::new(
+                "driven HB",
+                "stability",
+                crate::Exit::Ok,
+            ));
+        }
         if let Some(harmonics) = harmonics {
             // Use normalized coefficients even for positive harmonics, as in Y_h.
             let reference = periodic
@@ -468,7 +482,7 @@ fn write_phase_noise(output: RawOutput<'_>, table: &Table, flags: &Flags) -> Res
     }
     let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
     let plot = raw::pnoise_plot("Zams periodic phase noise", output.encoding, &rows);
-    Ok(raw::write_raw_plots_atomic(output.path, &[plot])?)
+    raw::write_raw_plots_atomic(output.path, &[plot]).map_err(crate::outcome::output)
 }
 
 pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
@@ -531,7 +545,7 @@ fn write_orbit(
     let label = label.replace(' ', "");
     let signals = [label.as_str()];
     let plot = raw::pss_plot("Zams periodic steady state", Binary, &signals, &rows);
-    raw::write_raw_plots_atomic(path, &[plot])?;
+    raw::write_raw_plots_atomic(path, &[plot]).map_err(crate::outcome::output)?;
     Ok(waveform)
 }
 
@@ -549,7 +563,7 @@ fn write_spectrum(
     let label = label.replace(' ', "");
     let probes = [label.as_str()];
     let plot = raw::hb_plot("Zams harmonic balance", output.encoding, &probes, &rows);
-    Ok(raw::write_raw_plots_atomic(output.path, &[plot])?)
+    raw::write_raw_plots_atomic(output.path, &[plot]).map_err(crate::outcome::output)
 }
 
 fn spectrum(

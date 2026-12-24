@@ -147,7 +147,7 @@ fn gate(template: &str, name: &str, volts: [f64; 3], source: &str, mesh: (f64, f
     fs::write(dir.0.join("x.spef"), "*SPEF \"IEEE 1481-1998\"\n*C_UNIT 1 FF\n*R_UNIT 1 OHM\n*D_NET x 1e-12\n*CAP\n1 x 1e-12\n*END\n").unwrap();
     let mut cmd = cli(&dir.0);
     cmd.args([
-        "pvt",
+        "study",
         "pss",
         "--osdi",
         "bundle/osdi/psp103.osdi",
@@ -286,7 +286,7 @@ fn rejects_unresolved_oscillation_and_duplicate_voltages() {
     );
     let out = cli(dir)
         .args([
-            "pvt",
+            "study",
             "pss",
             "--probe",
             "v(out)",

@@ -67,9 +67,9 @@ run ac freq=10M"""
     ramp = "recorded ramp\nV1 out 0 PWL(0 0 1u 1)\n.tran 10n 1u\n.end"
     solve("sim", ramp, "--probe", "v(out)", "--wave-out", "ramp.xwf2")
     for args in [
-        ("zoom", "--wave-in", "ramp.xwf2", "--start", "0", "--end", "1e-6"),
+        ("wave", "zoom", "--wave-in", "ramp.xwf2", "--start", "0", "--end", "1e-6"),
         ("wave", "find", "ramp.xwf2", "--cross", "0.5"),
-        ("wave", "slice", "ramp.xwf2"),
+        ("wave", "query", "ramp.xwf2"),
         ("wave", "export", "ramp.xwf2", "--format", "csv"),
     ]:
         reference = run(*args, "--probe", "v(out)")
@@ -122,8 +122,8 @@ C1 p 0 1n
 .meas tran last find i(V1) at=10u"""
     assert abs(transient(ramp)["last"] + 125e-6) < 1e-15
 
-    # The ramp ends before the first output sample. Explicit FROM=0 still
-    # includes it, even when the measures precede the parameterized .tran.
+    # TSTART clips the measurement window, including an explicit FROM=0.
+    # Check the ramp separately with output starting at zero.
     delayed = """delayed output
 .param start=1.75n seed=2m
 V1 in 0 PWL(0 0 1n 1 5n 1)
@@ -136,6 +136,8 @@ L1 out 0 1u IC={-seed}
 .tran .5n 5n {start}"""
     values = transient(delayed, "--probe", "i(l1)")
     assert values["low"] == values["mean"] == 1
+    assert values["early"] == values["full"] == 1
+    values = transient(delayed.replace("{start}", "0"), "--probe", "i(l1)")
     assert values["early"] == 0 and abs(values["full"] - 0.9) < 1e-14
 
     def dc(options, follower, node):
@@ -165,15 +167,17 @@ D1 out 0 dx
     for a, b in zip("abc", "bca"):
         ring += f"B{a} 0 {a} I=0.003*V(clk)*V({a})\nR{a} {a} 0 1k\nC{a} {a} 0 1n\nRr{a} {a} {b} 2k\n"
     ring += ".tran 5n 10u"
-    seam = ("--seam", "c,a", "--cells", "2")
-    for command, args in [("floquet", seam), ("pss", ("--probe", "v(a)"))]:
+    ring = ring.replace("Ra a 0", "Vprobe a tap 0\nRa tap 0")
+    periodic = ("--periodic", "--probe", "Vprobe", "--start", "1000")
+    for command, args in [("stb", periodic), ("pss", ("--probe", "v(a)"))]:
         rejected = run(ring, command, *args, "--period", "0.5u", error="forcing does not repeat")
         assert not rejected.stdout
         run(ring, command, *args, "--period", "1u")
     for cycles in (1, 2, 0.5):
         deck = ring if cycles >= 1 else ring.replace("SIN(0 1 1meg)", "0")
-        rows = run(deck, "floquet", *seam, "--period", f"{cycles}u").stdout.splitlines()
-        assert abs(float(rows[1].split(",")[3]) - math.exp(-cycles)) < 1e-5
+        rows = run(deck, "stb", *periodic, "--period", f"{cycles}u").stdout.splitlines()
+        leading = next(row for row in rows if "floquet_multiplier" in row)
+        assert abs(float(leading.split(",")[4]) - math.exp(-cycles)) < 1e-5
 
     for count in (0, 10, 200):
         line = "T1 tx 0 rx 0 z0=50 td=2n"
@@ -199,7 +203,7 @@ R1 rx 0 50
 .meas tran arrival when v(rx)=0.25 rise=1"""
             measured = transient(deck, "--probe", "v(rx)", restart=True)
             assert measured["peak"] == 0.5 and abs(measured["arrival"] - 2.9e-9) < 1e-21
-            soa = json.loads(run(deck, "soa", "--probe", "v(rx)", "--limit", "0.52").stdout)
+            soa = json.loads(run(deck, "sim", "--soa", "--probe", "v(rx)", "--limit", "0.52").stdout)
             assert soa["peak_abs"] == 0.5 and soa["violated"] is False
 
 

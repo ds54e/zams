@@ -353,7 +353,7 @@ fn write_report(
     }
     out.flush()?;
     if mismatch {
-        return Err("waveform difference exceeds tolerance".into());
+        return Err(crate::Exit::Fail.error("waveform difference exceeds tolerance"));
     }
     Ok(())
 }

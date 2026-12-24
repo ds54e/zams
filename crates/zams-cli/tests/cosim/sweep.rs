@@ -183,8 +183,9 @@ fn scalar_only_options_and_overflow_fail_before_compilation() {
     }
     let ordinary = b.run(FLAGS);
     assert!(String::from_utf8_lossy(&ordinary.stderr).contains("--sweep"));
-    let json = success(b.run(&[FLAGS, &["--sweep", "--format", "json"]].concat()));
-    assert!(json.starts_with(r#"{"schema_version":1,"columns":["dac.load","pvt.corners""#));
+    let json = success(b.run(&[FLAGS, &["--sweep", "--json"]].concat()));
+    assert!(json.starts_with(r#"{"schema":"zams.result/2""#));
+    assert!(json.contains(r#""columns":[{"name":"dac.load","unit":null},{"name":"pvt.corners""#));
     assert!(json.contains(r#"],"rows":[[100,0,0.5,80,"#));
     let islands = (0..usize::BITS)
         .map(|i| format!(r#""i{i}":"dac.sp""#))
@@ -227,7 +228,7 @@ Rpad pad 0 1k
     ] {
         b.put("dut.sp", &deck);
         for format in ["csv", "json"] {
-            let out = b.run(&[
+            let mut args = vec![
                 "cosim",
                 "--sweep",
                 "--netlist",
@@ -238,10 +239,13 @@ Rpad pad 0 1k
                 "dut",
                 "--connect",
                 "map.json",
-                "--format",
-                format,
-            ]);
-            assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+            ];
+            if format == "json" {
+                args.push("--json");
+            }
+            let out = b.run(&args);
+            assert!(!out.status.success());
+            assert_eq!(out.stdout.is_empty(), format == "csv", "{out:?}");
             assert!(
                 String::from_utf8_lossy(&out.stderr).contains(error),
                 "{out:?}"

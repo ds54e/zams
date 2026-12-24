@@ -9,11 +9,11 @@ import sys
 import tempfile
 
 
-def run(*args, error=None, stale=None, **overrides):
+def run(*args, error=None, code=3, stale=None, **overrides):
     result = subprocess.run([sys.argv[1], *args], cwd=work, capture_output=True,
                             env={**env, **overrides})
     if error:
-        assert result.returncode == 1 and not result.stdout and error in result.stderr, result
+        assert result.returncode == code and not result.stdout and error in result.stderr, result
     else:
         assert result.returncode == 0, result
     if stale is not None:
@@ -64,10 +64,34 @@ def check_sky130_cards(engine):
         assert install("sky130", "--from", root) == engine
         entry = doctor()["sky130"]
         assert entry["installed"]
-        assert Path(entry["library"]).read_text() == f".lib tt\n.include lod.spice\n{includes}.endl tt\n"
+        assert Path(entry["library"]).read_bytes() == index.read_bytes()
     index.write_text("* no supported corners\n")
     run("pdk", "install", "sky130", "--from", bundle, error=b"no supported")
     assert doctor()["sky130"]["installed"]
+
+
+def sky130_bundle(bundle):
+    # The certification bundle ships two cell families with the full foundry
+    # index. Check rejection first, then stage the same TT subset as Gate 3.
+    tree = Path("pdk_models/sky130-models")
+    index = tree / "models/sky130.lib.spice"
+    text = (bundle / index).read_text()
+    if "/nfet_01v8_lvt/" not in text or (bundle / tree / "cells/nfet_01v8_lvt").exists():
+        return bundle
+    run("pdk", "install", "sky130", "--from", bundle,
+        error=b"missing PDK include ../cells/nfet_01v8_lvt/")
+    staged = work / "sky130-bundle"
+    shutil.copytree(bundle / tree, staged / tree)
+    (staged / "osdi").mkdir()
+    for name in ("bsim4_ecl.osdi", "bsim4_ecl.osdi.sha256"):
+        shutil.copyfile(bundle / "osdi" / name, staged / "osdi" / name)
+    tt = text.split(".lib tt\n", 1)[1].split(".endl", 1)[0]
+    cards = [line for line in tt.splitlines() if "/nfet_01v8/" in line or "/pfet_01v8/" in line]
+    assert len(cards) == 4, cards
+    (staged / index).write_text("\n".join([
+        ".lib tt", ".include parameters/lod.spice", *cards, ".endl tt", "",
+    ]))
+    return staged
 
 
 def check_gf180mcu_cards(engine):
@@ -122,7 +146,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert Path(json.loads(report)["osdi_dir"]) == package / "third_party/osdi"
     assert not any(entry["installed"] for entry in doctor().values())
     assert not cache.exists() and b"sg13g2" in run("pdk", "doctor")
-    run("pdk", "install", "unknown", error=b"Usage")
+    run("pdk", "install", "unknown", error=b"Usage", code=2)
     run("pdk", "install", "sg13g2", "--from", work, error=b"psp103")
     src = work / "bsim4_ecl.osdi"
     subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-I", "../../../zams-osdi/tests/osdi_mock",
@@ -143,7 +167,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for malformed in ["{", '{"osdi_libraries":null}',
                       '{"osdi_libraries": [], "osdi_libraries": [' + json.dumps(entry) + ']}']:
         manifest.write_text(malformed)
-        run("pdk", "install", *args, error=b"SHA-256")
+        run("pdk", "install", *args, error=b"PDK manifest")
     assert not doctor()["bsim4-ecl"]["installed"]
     manifest.write_text(json.dumps({"osdi_libraries": [entry]}))
     path = install(*args)
@@ -151,22 +175,16 @@ with tempfile.TemporaryDirectory() as tmp:
     run("pdk", "install", *args, error=b"SHA-256")
     manifest.unlink()
     sidecar.write_text(digest + "\n")
+    # The native installer checks the engine bytes, independent of builder
+    # timestamps and legacy source receipts. It never invokes a compiler.
     sources = src.with_suffix(".osdi.sources.sha256")
-    cached_sources = path.with_suffix(".osdi.sources.sha256")
-    adapter = cached_sources.read_text()
-    assert len(bytes.fromhex(adapter)) == 32
-    # Stale content must be detected even with the original timestamps.
-    for record in (sources, cached_sources):
-        record.write_text("0" * 64)
-        run("pdk", "install", *args, error=b"ngspice-47.tar.gz")
-        record.unlink()
-    assert install(*args) == path and cached_sources.read_text() == adapter
+    sources.write_text("0" * 64)
     fresh = src.stat()
-    # Public tarballs normalize builder source mtimes to the Unix epoch.
     os.utime(src, ns=(fresh.st_atime_ns, -1_000_000_000))
-    run("pdk", "install", *args, error=b"ngspice-47.tar.gz")
-    sources.write_text(adapter + "\n")
-    assert install(*args) == path
+    assert install(*args, CC="unavailable", PATH="") == path
+    src.write_bytes(b"broken")
+    run("pdk", "install", *args, error=b"SHA-256")
+    src.write_bytes(path.read_bytes())
     sources.unlink()
     os.utime(src, ns=(fresh.st_atime_ns, fresh.st_mtime_ns))
     stamp = path.stat().st_mtime_ns
@@ -191,12 +209,12 @@ with tempfile.TemporaryDirectory() as tmp:
     dut.write_text(original)
     installed_sum = path.with_suffix(".osdi.sha256")
     installed_sum.unlink()
-    run(*dc, error=b"SHA-256")
+    run(*dc, error=b"SHA-256", code=3)
     assert not doctor()["bsim4-ecl"]["installed"]
     installed_sum.write_text(digest)
     path.write_bytes(b"broken")
     assert not doctor()["bsim4-ecl"]["installed"]
-    run(*dc, error=b"SHA-256")
+    run(*dc, error=b"SHA-256", code=3)
     run(*dc, "--osdi", src)
     manifest.unlink()
     assert install(*args) == path
@@ -210,29 +228,19 @@ with tempfile.TemporaryDirectory() as tmp:
         env.update(ZAMS_OSDI_DIR=str(bundle))
         cache = work / "real"
         env.update(ZAMS_CACHE_DIR=str(cache))
+        unavailable = str(work / "unavailable")
         source = bundle / "ihp_sg13g2/psp103"
         if source.is_dir():
             private = shutil.copytree(source, work / "psp103")
-            compiler = str(bundle / "bin/openvaf-r")
-            sg = ("sg13g2", "--from", private)
-            run("pdk", "install", *sg, ZAMS_OPENVAF_BIN=str(src), error=b"SHA-256")
-            built = install(*sg, ZAMS_OPENVAF_BIN=compiler)
-            assert install(*sg, ZAMS_OPENVAF_BIN=compiler) == built
-            (private / "PSP103_module.include").write_text("changed")
-            run("pdk", "install", *sg, ZAMS_OPENVAF_BIN=compiler, error=b"SHA-256")
-        psp = install("sg13g2")
-        # A valid but stale prebuilt must give way to the pinned offline build.
-        if (bundle / "tarballs/ngspice-47.tar.gz").is_file() and (bundle / "osdi.h").is_file():
-            for name in ("osdi.h", "tarballs"):
-                (work / name).symlink_to(bundle.resolve() / name)
-            sources.write_text("0" * 64)
-            rebuilt = install(*args)
-            assert rebuilt.parent.name != digest
-            assert rebuilt.with_suffix(".osdi.sources.sha256").read_text() == adapter
-            assert install(*args, CC="unavailable") == rebuilt
-        bsim = install("sky130", "--from", bundle)
+            run("pdk", "install", "sg13g2", "--from", private,
+                ZAMS_OPENVAF_BIN="unavailable", error=b"ZAMS_OPENVAF_BIN must be an absolute path", code=2)
+            run("pdk", "install", "sg13g2", "--from", private,
+                ZAMS_OPENVAF_BIN=unavailable, error=b"missing prebuilt")
+        psp = install("sg13g2", "--from", bundle, ZAMS_OPENVAF_BIN=unavailable)
+        sky = sky130_bundle(bundle)
+        bsim = install("sky130", "--from", sky)
         assert install("bsim4-ecl", CC="unavailable") == bsim
-        assert install("sky130", "--from", bundle / "pdk_models/sky130-models") == bsim
+        assert install("sky130", "--from", sky / "pdk_models/sky130-models") == bsim
         env.update(ZAMS_OSDI_DIR=str(work / "absent"))
         pdks = doctor()
         for kit in ("sg13g2", "sky130", "bsim4-ecl"):

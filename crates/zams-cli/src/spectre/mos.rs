@@ -62,6 +62,7 @@ pub(super) fn device(
             "tox" => return Err("MOS1 tox must be positive and cannot be combined with cox".into()),
             "lambda" => m.lambda = *x,
             "cox" => m.cox = *x,
+            "xqc" => m.xqc = *x,
             "cgso" => m.cgso = *x,
             "cgdo" => m.cgdo = *x,
             "cgbo" => m.cgbo = *x,

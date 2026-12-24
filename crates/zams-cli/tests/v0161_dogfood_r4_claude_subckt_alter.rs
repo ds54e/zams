@@ -4,6 +4,9 @@ use std::{
     path::PathBuf,
     process::{Command, Output},
 };
+#[allow(dead_code)]
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -288,10 +291,17 @@ R1 a b 2k
         assert_eq!(data.matches("op  1 point").count(), 1, "{data}");
     }
     let data = deck.run(&["--json"]).0;
-    assert!(
-        data.contains(r#""analysis":"op","points":1,"measurements":{},"coordinates":{"alter":1}"#),
-        "{data}"
-    );
+    let report = json::parse(&data);
+    let ops: Vec<_> = report["runs"]
+        .array()
+        .iter()
+        .filter(|r| r["analysis"].string() == "op")
+        .collect();
+    assert_eq!(ops.len(), 1);
+    let op = ops[0];
+    assert_eq!(op["coordinates"]["alter"].number(), 1.);
+    assert_eq!(op["points"].number(), 1.);
+    assert!(matches!(&op["measurements"], json::Json::Object(m) if m.is_empty()));
 }
 
 #[test]

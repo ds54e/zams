@@ -222,7 +222,7 @@ def signoff(zams, example, bundle, xezim):
                 assert re.search(rf"^{key}=[0-9a-f]{{16}}$", proc.stdout, re.M), (name, key)
             codes = [s for s in report if s.startswith("CTDSM ")]
             if baseline is None:
-                subprocess.run([zams, "wave", "slice", wave, "--out", "samples.csv"], check=True)
+                subprocess.run([zams, "wave", "export", wave, "--format", "csv", "--out", "samples.csv"], check=True)
                 check(bundle, log, report)
                 baseline = wave.read_bytes(), log.read_bytes(), metrics, codes
             assert wave.read_bytes() == baseline[0], f"{name} waveform differs"

@@ -40,6 +40,26 @@ with tempfile.TemporaryDirectory() as tmp:
         args = [zams, "rf", "--engine", "hb", "--netlist", "hb.sp", "--osdi", osdi,
                 "--load-pull", f"{g.real},{g.imag}", "--harmonic-loads", ";".join(loads),
                 "--pin-dbm", "-10", "--threads"]
+        # Discrete reflections alone cannot establish Floquet stability.
+        unknown = subprocess.run([*args, "1"], capture_output=True, text=True, cwd=tmp)
+        assert unknown.returncode == 5 and not unknown.stdout, unknown
+        assert "StabilityUndecidable" in unknown.stderr, unknown
+
+        # Give HB the broadband series reactances explicitly. The remaining
+        # load at port 2 is real and constant at every harmonic.
+        gamma = (zl.real - z0) / (zl.real + z0)
+        flat = ";".join(f"{h}:{gamma},0" for h in range(2, k + 1))
+        (path / "tuned.sp").write_text(stage + f"""P1 gate 0 port=1 dc={vbias}
+Lt drain a {xl / (math.tau * f0)}
+Ct a b {1 / (math.tau * f0 * xc)}
+Rb b 0 1e12
+P2 b 0 port=2
+.hb {f0} {k}
+.end
+""")
+        args = [zams, "rf", "--engine", "hb", "--netlist", "tuned.sp", "--osdi", osdi,
+                "--load-pull", f"{gamma},0", "--harmonic-loads", flat,
+                "--pin-dbm", "-10", "--threads"]
         serial = subprocess.check_output([*args, "1"], text=True, cwd=tmp)
         assert serial == subprocess.check_output([*args, "20"], text=True, cwd=tmp)
         row, = csv.DictReader(serial.splitlines())

@@ -263,9 +263,9 @@ mod robustness {
                         message: "no convergence Δ".into(),
                     }
                 } else if i == 2 {
-                    TrialStatus::AssertionViolated
+                    TrialStatus::AssertionFailed("limit exceeded".into())
                 } else if i == 3 {
-                    TrialStatus::AssertionUnknown
+                    TrialStatus::AssertionUnknown("missing metric".into())
                 } else {
                     TrialStatus::Ok
                 },
@@ -383,7 +383,7 @@ mod robustness {
                     reject_record(data, reason);
                 }
             }
-            // 0 is success, 1 is a solver error and 2/3 are assertion verdicts.
+            // Tags 2 and 3 record failed and unresolved assertions.
             if byte > 3 {
                 let mut data = ledger.clone();
                 data[STATUS] = byte;
@@ -391,7 +391,12 @@ mod robustness {
             }
         }
         let mut data = ledger;
-        let message = STATUS + (CHUNK_TRIALS - 1) * 11 + 1 + 4 + 2;
+        // Assertion records carry variable-length messages before the solver failure.
+        let needle = "no convergence Δ".as_bytes();
+        let message = data
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
         data[message] = 0xff;
         reject_record(data, "invalid solver message");
     }
@@ -497,7 +502,7 @@ mod contract {
         let d = &dir.0;
         fs::write(d.join("deck.sp"), DIVIDER).unwrap();
         fs::write(d.join("short.sp"), "short\nV1 a 0 1\nV2 a 0 2\n.op\n.end\n").unwrap();
-        run(d, &["unknown"], 1);
+        run(d, &["unknown"], 2);
         run(d, &["check", "--bogus"], 2);
         run(d, &["mc", "--min-yield", "bogus"], 2);
         for (args, code) in [
@@ -505,10 +510,10 @@ mod contract {
             (&["--json"], 2),
             (&["absent.sp", "--json"], 3),
             (&["short.sp", "--json"], 4),
-            (&["deck.sp", "--json", "-o", "absent/data.csv"], 5),
+            (&["deck.sp", "--json", "-o", "absent/data.csv"], 6),
         ] {
             let j = json::parse(&run(d, args, code));
-            assert_eq!(j["schema"].string(), "zams.result/1");
+            assert_eq!(j["schema"].string(), "zams.result/2");
             assert_eq!(j["command"].string(), "batch");
             assert_eq!(j["diagnostics"].array().is_empty(), code == 0);
             if code == 0 {
@@ -518,7 +523,7 @@ mod contract {
         let doctor = json::parse(&run(
             d,
             &["pdk", "doctor", "--format", "json", "--dest", "missing"],
-            1,
+            3,
         ));
         assert_eq!(doctor["schema"].string(), "zams.pdk_doctor/1");
         assert_eq!(doctor["schema_version"].number(), 1.);
@@ -527,7 +532,7 @@ mod contract {
         run(
             d,
             &[
-                "pvt",
+                "study",
                 "mc",
                 "--campaign",
                 "run",
@@ -560,8 +565,9 @@ mod contract {
             &["dc", "deck.sp", "--probe", "v(out)", "--format", "json"],
             0,
         ));
-        assert_eq!(table["schema_version"].number(), 1.);
-        assert_eq!(table["columns"].array()[0].string(), "v(out)");
+        assert_eq!(table["schema"].string(), "zams.result/2");
+        let table = &table["runs"].array()[0]["table"];
+        assert_eq!(table["columns"].array()[0]["name"].string(), "v(out)");
         assert_eq!(table["rows"].array()[0].array()[0].number(), 1.);
 
         fs::write(d.join("deck.sp"), DIVIDER.replace(".op", ".dc V1 0 2 2")).unwrap();
@@ -581,8 +587,11 @@ mod contract {
             let output = run(d, &["check", "--manifest", "check.json", "--json"], code);
             // The test reader lacks null, used by check for unevaluated gates.
             let report = json::parse(&output.replace(":null", r#":"null""#));
-            assert_eq!(report["schema_version"].number(), 1.);
-            assert_eq!(report["cases"].array()[0]["status"].string(), status);
+            assert_eq!(report["schema"].string(), "zams.result/2");
+            assert_eq!(
+                report["summary"]["cases"].array()[0]["status"].string(),
+                status
+            );
         }
     }
 

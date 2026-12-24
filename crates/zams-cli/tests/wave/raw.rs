@@ -178,7 +178,7 @@ fn transient_plots_follow_xwf_samples_on_both_grids() {
                 ])
             );
             let csv = String::from_utf8(f.success(&[
-                "slice",
+                "query",
                 "trace",
                 "--run",
                 &run.to_string(),

@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 use std::{
@@ -198,7 +201,8 @@ fn em_unknown_never_pass() {
         let expected = match case {
             "pass" | "dspf" | "branch" => "PASS",
             "violation" => "FAIL",
-            _ => "UNKNOWN",
+            "file" | "NaN" => "ERROR",
+            _ => "INCONCLUSIVE",
         };
         let report = run(
             &dir,
@@ -219,18 +223,15 @@ fn em_unknown_never_pass() {
             ],
             expected == "PASS",
         );
-        zams_cli::json_envelope::validate_versions(&report, "zams.emir/1").unwrap();
-        assert_eq!(
-            report
-                .split("\"status\":\"")
-                .nth(1)
-                .unwrap()
-                .split('"')
-                .next()
-                .unwrap(),
-            expected,
-            "{case} {report}"
-        );
+        let doc = json::parse(&report);
+        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["status"].string(), expected, "{case} {report}");
+        let limit = if expected == "ERROR" {
+            "INCONCLUSIVE"
+        } else {
+            expected
+        };
+        assert_eq!(doc["checks"].array()[0]["status"].string(), limit);
         if case == "unresolved" {
             assert!(report.contains("\"time_resolved\":false"));
         }
@@ -241,7 +242,9 @@ fn em_unknown_never_pass() {
             assert!(report.contains("\"i_avg_a\":0.001,"));
         }
         if case == "pass" || case == "dspf" {
-            assert!(report.contains("\"width_m\":0.000002,\"length_m\":0.000003"));
+            assert!(
+                report.contains("\"width_m\":0.000002") && report.contains("\"length_m\":0.000003")
+            );
             assert!(report.contains("\"delta_t_k\":2.001"));
             let alias = if case == "pass" { "--spef" } else { "--dspf" };
             let with_alias = run(
@@ -259,6 +262,7 @@ fn em_unknown_never_pass() {
                     "100",
                     "--tile-k",
                     "2",
+                    "--json",
                 ],
                 true,
             );

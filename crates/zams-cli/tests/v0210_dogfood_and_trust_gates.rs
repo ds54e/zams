@@ -29,7 +29,17 @@ fn ok(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 fn deterministic(deck: &str, args: &str) -> Output {
-    let invoke = |n| run(deck, &format!("{args} --threads {n}"));
+    let invoke = |n| {
+        let mut output = run(deck, &format!("{args} --threads {n}"));
+        if args.contains("--json") {
+            // Provenance records the requested worker count.
+            output.stdout = String::from_utf8(output.stdout)
+                .unwrap()
+                .replacen(&format!(r#""threads":{n}}}"#), r#""threads":1}"#, 1)
+                .into_bytes();
+        }
+        output
+    };
     let first = invoke(1);
     for n in [4, 12] {
         assert_eq!(first, invoke(n), "{args} workers={n}");
@@ -153,13 +163,13 @@ C2 x 0 1p
 fn g1_lossless_is_inconclusive_with_empty_json_table() {
     let out = deterministic(
         "LC\nI1 0 out SIN(0 1m 1meg)\nC1 out 0 1n\nL1 out 0 1u\n.end",
-        "hb a.sp --fund 1meg --probe v(out) --format json",
+        "hb a.sp --fund 1meg --probe v(out) --json",
     );
     assert_eq!(out.status.code(), Some(5), "{out:?}");
     let j = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-    assert_eq!(j["stability"].string(), "UNKNOWN");
-    assert_eq!(j["reason_code"].string(), "StabilityUndecidable");
-    assert!(j["rows"].array().is_empty());
+    assert_eq!(j["summary"]["stability"].string(), "UNKNOWN");
+    assert_eq!(j["summary"]["reason_code"].string(), "StabilityUndecidable");
+    assert!(j["runs"].array()[0]["table"]["rows"].array().is_empty());
 }
 #[test]
 fn g5_stable_diode_and_class_ab() {
@@ -185,9 +195,12 @@ R1 out 0 10k
     ] {
         let out = ok(deterministic(
             d,
-            "hb a.sp --fund 1meg --probe v(out) --format json",
+            "hb a.sp --fund 1meg --probe v(out) --json",
         ));
-        assert_eq!(json::parse(&out)["stability"].string(), "STABLE");
+        assert_eq!(
+            json::parse(&out)["runs"].array()[0]["stability"].string(),
+            "STABLE"
+        );
     }
 }
 #[test]
@@ -273,20 +286,25 @@ C1 out 0 1n
 #[test]
 fn issue_852_forced_wave_and_pac_refuse_lambda_2_46() {
     let d = LATCH.replace("10p", "1n");
-    for cmd in ["pss", "pac --frequency 123k --source Iin"] {
+    for cmd in ["pss", "pss --pac --frequency 123k --source Iin"] {
         unstable(run(
             &d,
             &format!("{cmd} --netlist a.sp --period 1u --probe v(out)"),
         ));
         let json_out = run(
             &d,
-            &format!("{cmd} --netlist a.sp --period 1u --probe v(out) --format json"),
+            &format!("{cmd} --netlist a.sp --period 1u --probe v(out) --json"),
         );
         assert_eq!(json_out.status.code(), Some(4), "{json_out:?}");
         let report = json::parse(std::str::from_utf8(&json_out.stdout).unwrap());
-        assert_eq!(report["stability"].string(), "UNSTABLE");
-        assert_eq!(report["reason_code"].string(), "DRIVEN_ORBIT_UNSTABLE");
-        assert!(report["rows"].array().is_empty());
+        assert_eq!(report["summary"]["stability"].string(), "UNSTABLE");
+        assert_eq!(
+            report["summary"]["reason_code"].string(),
+            "DRIVEN_ORBIT_UNSTABLE"
+        );
+        assert!(report["runs"].array()[0]["table"]["rows"]
+            .array()
+            .is_empty());
     }
 }
 #[test]
@@ -507,7 +525,10 @@ fn issue_859_complementary_contacts_and_active_low_model() {
 #[test]
 fn public_periodic_help_and_equals_preset() {
     let help = ok(run("", "--help"));
-    for command in ["hb", "sp", "pss", "pac", "pnoise", "xf", "pz"] {
+    for mode in ["--pac", "--pnoise", "--xf", "--pz"] {
+        assert!(help.contains(mode));
+    }
+    for command in ["hb", "sp", "pss", "ac"] {
         assert!(help.contains(&format!("\n  {command} ")));
     }
     let deck = "linear\nVin in 0 1\nR1 in out 1k\nC1 out 0 1p\n.tran 1n 10n\n.end";
@@ -555,16 +576,21 @@ Lseries mid out 1u
 #[test]
 fn issue_852_integration_damping_cannot_certify_a_lossless_pair() {
     let deck = "LC\nI1 0 out SIN(0 1m 1meg)\nC1 out 0 1n\nL1 out 0 1u\n.tran 1n 1u\n.end";
-    for cmd in ["pss", "pac --frequency 123k --source I1"] {
-        let args = format!("{cmd} --netlist a.sp --period 1u --probe v(out) --format json");
+    for cmd in ["pss", "pss --pac --frequency 123k --source I1"] {
+        let args = format!("{cmd} --netlist a.sp --period 1u --probe v(out) --json");
         let out = deterministic(deck, &args);
         assert_eq!(out.status.code(), Some(5), "{out:?}");
         let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(report["stability"].string(), "UNKNOWN");
-        assert!(report["rows"].array().is_empty());
+        assert_eq!(report["summary"]["stability"].string(), "UNKNOWN");
+        assert!(report["runs"].array()[0]["table"]["rows"]
+            .array()
+            .is_empty());
         let damped = deck.replace(".end", "R1 out 0 1k\n.end");
         let stable = ok(deterministic(&damped, &args));
-        assert_eq!(json::parse(&stable)["stability"].string(), "STABLE");
+        assert_eq!(
+            json::parse(&stable)["runs"].array()[0]["stability"].string(),
+            "STABLE"
+        );
     }
 }
 
@@ -582,16 +608,19 @@ Dx y 0 dm
 .tran 20n 1u
 .end";
     for cmd in [
-        "pss --netlist a.sp --period 1u --probe v(out) --format json",
-        "pac --netlist a.sp --period 1u --frequency 123k --source Vin --probe v(out) --format json",
-        "pnoise --netlist a.sp --period 1u --frequency 123k --probe v(out) --format json",
+        "pss --netlist a.sp --period 1u --probe v(out) --json",
+        "pss --pac --netlist a.sp --period 1u --frequency 123k --source Vin --probe v(out) --json",
+        "pss --pnoise --netlist a.sp --period 1u --frequency 123k --probe v(out) --json",
     ] {
         let out = run(fast_nl, cmd);
         assert_eq!(out.status.code(), Some(4), "{cmd}: {out:?}");
         let j = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert_eq!(j["stability"].string(), "UNSTABLE");
-        assert_eq!(j["reason_code"].string(), "DRIVEN_ORBIT_UNSTABLE");
-        assert!(j["rows"].array().is_empty());
+        assert_eq!(j["summary"]["stability"].string(), "UNSTABLE");
+        assert_eq!(
+            j["summary"]["reason_code"].string(),
+            "DRIVEN_ORBIT_UNSTABLE"
+        );
+        assert!(j["runs"].array()[0]["table"]["rows"].array().is_empty());
     }
     let coarse_latch = "cross-coupled inverters
 Vdd dd 0 1.8
@@ -609,14 +638,14 @@ C2 x 0 1p
 .tran 8n 1u
 .end";
     for cmd in [
-        "pss --netlist a.sp --period 1u --probe v(out) --format json",
-        "pac --netlist a.sp --period 1u --frequency 123k --source I1 --probe v(out) --format json",
+        "pss --netlist a.sp --period 1u --probe v(out) --json",
+        "pss --pac --netlist a.sp --period 1u --frequency 123k --source I1 --probe v(out) --json",
     ] {
         let out = run(coarse_latch, cmd);
         assert!(matches!(out.status.code(), Some(4 | 5)), "{cmd}: {out:?}");
         let j = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-        assert!(j["rows"].array().is_empty());
-        assert_ne!(j["stability"].string(), "STABLE");
+        assert!(j["runs"].array()[0]["table"]["rows"].array().is_empty());
+        assert_ne!(j["summary"]["stability"].string(), "STABLE");
     }
     let lc_inert = "lc
 I1 0 out sin(0 1m 1meg)
@@ -631,14 +660,14 @@ Dx y 0 dm
     let lc_driven = lc_inert.replace("Vx x 0 -1", "Vx x 0 sin(0.6 0.1 1meg)");
     for deck in [lc_inert, lc_driven.as_str()] {
         for cmd in [
-            "pss --netlist a.sp --period 1u --probe v(out) --format json",
-            "pnoise --netlist a.sp --period 1u --frequency 123k --probe v(out) --format json",
+            "pss --netlist a.sp --period 1u --probe v(out) --json",
+            "pss --pnoise --netlist a.sp --period 1u --frequency 123k --probe v(out) --json",
         ] {
             let out = run(deck, cmd);
             assert_eq!(out.status.code(), Some(5), "{cmd}: {out:?}");
             let j = json::parse(std::str::from_utf8(&out.stdout).unwrap());
-            assert_eq!(j["stability"].string(), "UNKNOWN");
-            assert!(j["rows"].array().is_empty());
+            assert_eq!(j["summary"]["stability"].string(), "UNKNOWN");
+            assert!(j["runs"].array()[0]["table"]["rows"].array().is_empty());
         }
     }
     let fast_lin = "fast
@@ -650,7 +679,7 @@ G1 out 0 out 0 -1251m
 .end";
     let out = run(
         fast_lin,
-        "pnoise --netlist a.sp --period 1u --frequency 123k --probe v(out)",
+        "pss --pnoise --netlist a.sp --period 1u --frequency 123k --probe v(out)",
     );
     assert_eq!(out.status.code(), Some(4), "{out:?}");
     assert!(out.stdout.is_empty());
@@ -662,11 +691,11 @@ I2 0 out sin(0 1u 1.1meg)
     );
     let out = run(
         &qp_grow,
-        "hb a.sp --tones 1meg,1.1meg --probe v(out) --pnoise 100k --format json",
+        "hb a.sp --tones 1meg,1.1meg --probe v(out) --pnoise 100k --json",
     );
     assert_eq!(out.status.code(), Some(4), "{out:?}");
     assert_eq!(
-        json::parse(std::str::from_utf8(&out.stdout).unwrap())["reason_code"].string(),
+        json::parse(std::str::from_utf8(&out.stdout).unwrap())["summary"]["reason_code"].string(),
         "DRIVEN_ORBIT_UNSTABLE"
     );
 }
@@ -708,12 +737,12 @@ Q1 z m a qm
         (
             "hub_r",
             r_deck,
-            "hb --netlist a.sp --fund 1meg --harmonics 15 --probe v(b) --format json",
+            "hb --netlist a.sp --fund 1meg --harmonics 15 --probe v(b) --json",
         ),
         (
             "hub_q",
             hub_deck,
-            "hb --netlist a.sp --fund 1e8 --harmonics 8 --probe v(a,z) --format json",
+            "hb --netlist a.sp --fund 1e8 --harmonics 8 --probe v(a,z) --json",
         ),
     ] {
         let out = run(deck, args);
@@ -745,8 +774,8 @@ Bx x 0 I=-1*v(clk)*v(x)\n.tran 1n 1u\n.end\n",
     );
     for args in [
         "pss --netlist a.sp --period 1u --probe v(n1)",
-        "pac --netlist a.sp --period 1u --frequency 1meg --probe v(n1)",
-        "pnoise --netlist a.sp --period 1u --frequency 1k --probe v(n1)",
+        "pss --pac --netlist a.sp --period 1u --frequency 1meg --probe v(n1)",
+        "pss --pnoise --netlist a.sp --period 1u --frequency 1k --probe v(n1)",
     ] {
         let out = run(&lad17, args);
         assert!(

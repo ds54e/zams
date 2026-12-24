@@ -24,7 +24,7 @@ impl Fixture {
     fn run(&self, corners: &[&str], flags: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&self.0)
-            .args(["pvt", "sim"])
+            .args(["study", "sim"])
             .args(corners)
             .args(flags)
             .output()
@@ -117,7 +117,10 @@ fn all_output_options_and_cross_option_collisions_are_checked() {
         "--out",
         "--save-state",
     ] {
-        f.reject(BOTH, &[flag, "shared"]);
+        f.reject(
+            BOTH,
+            &[flag, if flag == "-o" { "shared.raw" } else { "shared" }],
+        );
     }
     f.reject(
         &["--corner", "a=TT.sp", "--corner", "b=SS.sp"],

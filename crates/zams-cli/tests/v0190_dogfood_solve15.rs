@@ -108,7 +108,7 @@ V1 x 0 PULSE(0 1 0 20p 20p 980p 2n)
         }
     }
     assert!(b
-        .eye(&["--rj", "70p", "--target-ber", "1e-20"], 1)
+        .eye(&["--rj", "70p", "--target-ber", "1e-20"], 3)
         .contains("precision"));
 }
 
@@ -238,7 +238,7 @@ Ren en 0 100k
         &[
             "char", "--ibis", "buf.toml", "--out", "buf.ibs", "--format", "json",
         ],
-        1,
+        3,
     );
     assert!(
         err.contains("enable") && err.contains("high-impedance"),
@@ -277,7 +277,7 @@ V1 x 0 PULSE(0 1 10n 20p 20p 99980p 200n)
 .end
 "#,
     );
-    let err = b.eye(&["--target-ber", "1e-6"], 1);
+    let err = b.eye(&["--target-ber", "1e-6"], 3);
     assert!(err.contains("64") && err.contains("found 2"), "{err}");
 }
 
@@ -380,7 +380,7 @@ peak = "11 mA/um"
             "--tile-k",
             "-500",
         ],
-        1,
+        3,
     );
     assert!(format!("{out}{err}").contains("--tile-k"));
 }
@@ -458,7 +458,7 @@ C1 out 0 1u
         "mixed.sp",
         &inverter.replace(".end", ".assert i(VDD) 5\n.end"),
     );
-    let (out, _) = b.run(&["sim", "--soa", "--netlist", "mixed.sp"], 1);
+    let (out, _) = b.run(&["sim", "--soa", "--netlist", "mixed.sp"], 5);
     let reports = json::parse(&out);
     assert!(matches!(reports.array()[0]["violated"], json::Json::False));
     assert!(matches!(reports.array()[1]["violated"], json::Json::Null));
@@ -475,7 +475,7 @@ C1 out 0 1u
             "unbounded.sp",
             &rectifier.replace(".tran", &format!("{extra}\n.tran")),
         );
-        let (out, _) = b.run(&["sim", "--soa", "--netlist", "unbounded.sp"], 1);
+        let (out, _) = b.run(&["sim", "--soa", "--netlist", "unbounded.sp"], 5);
         assert!(
             matches!(json::parse(&out)["violated"], json::Json::Null),
             "{out}"
@@ -488,7 +488,10 @@ C1 out 0 1u
             "tight.sp",
             &rectifier.replace("max=100", &format!("max={limit}")),
         );
-        let (out, _) = b.run(&["sim", "--soa", "--netlist", "tight.sp"], 1);
+        let (out, _) = b.run(
+            &["sim", "--soa", "--netlist", "tight.sp"],
+            if verdict == "true" { 1 } else { 5 },
+        );
         assert!(out.contains(&format!(r#""violated":{verdict}"#)), "{out}");
     }
 }
@@ -520,14 +523,14 @@ MP out in vdd vdd p w=200u l=1u
         ("RX out x 1k\nCX x 0 1p", "null"),
     ] {
         b.write("soa_false_safe.sp", &deck.replace("{load}", load));
-        let (out, _) = b.run(&["sim", "--soa", "--netlist", "soa_false_safe.sp"], 1);
+        let code = if verdict == "true" { 1 } else { 5 };
+        let (out, _) = b.run(&["sim", "--soa", "--netlist", "soa_false_safe.sp"], code);
         let expected = format!(r#""violated":{verdict}"#);
         assert!(out.contains(&expected), "{load}: {out}");
         // A solved transient retains the evidence and reports a diagnostic (#820).
-        let (direct, err) = b.run(&["soa_false_safe.sp"], 1);
+        let (direct, err) = b.run(&["soa_false_safe.sp"], code);
         assert!(direct.contains(&expected), "{load}: {direct}");
         assert!(err.contains(".assert"), "{err}");
-        let code = if verdict == "true" { 1 } else { 5 };
         let (check, _) = b.run(&["check", "--json", "--netlist", "soa_false_safe.sp"], code);
         assert!(check.contains(&expected), "{load}: {check}");
     }
@@ -545,14 +548,15 @@ MP out in vdd vdd p w=200u l=1u
             "active.sp",
             &active.replace(".tran 1u", &format!(".tran {step}")),
         );
-        let (out, _) = b.run(&["sim", "--soa", "--netlist", "active.sp"], 1);
+        let code = if step == "1u" { 5 } else { 1 };
+        let (out, _) = b.run(&["sim", "--soa", "--netlist", "active.sp"], code);
         let report = json::parse(&out);
         assert!(
             matches!(report["violated"], json::Json::Null | json::Json::True),
             "{out}"
         );
         if step == "1u" {
-            let (direct, _) = b.run(&["active.sp"], 1);
+            let (direct, _) = b.run(&["active.sp"], code);
             assert!(
                 direct.contains(r#""violated":null"#) || direct.contains(r#""violated":true"#),
                 "{direct}"
@@ -571,7 +575,7 @@ MP out in vdd vdd p w=200u l=1u
     for (probe, code, verdict) in [
         ("v(vdd) 1.1", 0, "false"),
         ("v(in) 7", 0, "false"),
-        ("v(out) 1.5", 1, "null"),
+        ("v(out) 1.5", 5, "null"),
     ] {
         b.write("stress.sp", &pulsed.replace("i(VDD) 500n", probe));
         let (out, _) = b.run(&["sim", "--soa", "--netlist", "stress.sp"], code);
@@ -619,7 +623,7 @@ R1 out 0 1k
         let dir = format!("t{k}");
         b.run(
             &[
-                "pvt",
+                "study",
                 "mc",
                 "--high-sigma",
                 "--netlist",

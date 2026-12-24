@@ -1,4 +1,6 @@
 //! Exercise Spectre card translation through the same CLI as the reference decks.
+#[path = "../support/analysis_command.rs"]
+mod analysis_command;
 #[path = "drop_in.rs"]
 mod drop_in;
 
@@ -15,7 +17,8 @@ fn run(command: &str, deck: &str, args: &[&str]) -> Output {
     ));
     fs::write(&path, deck).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_zams"))
-        .args([command, "--netlist"])
+        .args(analysis_command::args(command))
+        .args(["--netlist"])
         .arg(&path)
         .args(args)
         .output()
@@ -3965,7 +3968,7 @@ fn comma_only_statements_report_the_source_line_in_both_languages() {
             let src = format!("simulator lang=spectre\n{prefix}{command}\n");
             let output = run("dc", &src, &["--probe", "v(a)"]);
             let message = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.code(), Some(1), "{message}");
+            assert_eq!(output.status.code(), Some(3), "{message}");
             assert!(
                 message.contains(&format!(":{line}: expected a statement")),
                 "{message}"
@@ -4580,13 +4583,17 @@ R1 (out 0) resistor r=1k
 t1 tran stop=2n step=1n
 simulator lang=spice
 .soa v(out) {vmax}";
-    let reference = success(run(
+    let violation = |out: Output| {
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let reference = violation(run(
         "soa",
         "control\nV1 out 0 1\nR1 out 0 1k\n.tran 1n 2n\n.soa v(out) 0.5\n.end",
         &[],
     ));
     assert!(reference.contains("\"violated\":true"));
-    assert_eq!(success(run("soa", deck, &[])), reference);
+    assert_eq!(violation(run("soa", deck, &[])), reference);
 }
 
 #[test]

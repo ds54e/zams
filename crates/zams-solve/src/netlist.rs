@@ -949,6 +949,47 @@ fn stamp_diode<'a>(
     Ok(())
 }
 
+fn jfet_args(
+    mut fields: &[&str],
+    mut m: f64,
+    eval: impl Fn(&str) -> Result<f64>,
+) -> Result<(Vec<String>, f64)> {
+    let mut args = vec![];
+    let mut seen = std::collections::BTreeSet::new();
+    while !fields.is_empty() {
+        let key = fields[0].to_ascii_lowercase();
+        let (key, value, rest) = match fields {
+            [_, "=", value, rest @ ..] => (key.as_str(), *value, rest),
+            [_, rest @ ..] if key == "off" => ("off", "1", rest),
+            [value, rest @ ..] if seen.is_empty() => ("area", *value, rest),
+            _ => return Err(error("invalid JFET instance parameters")),
+        };
+        if !seen.insert(key.to_string()) {
+            return Err(error(format!("duplicate JFET parameter {key}")));
+        }
+        fields = rest;
+        let v = eval(value)?;
+        match key {
+            "m" => m = hierarchy::combined_multiplier(m, v)?,
+            "ic" => {
+                let Some((vgs, tail)) = fields.split_first() else {
+                    return Err(error("JFET ic requires vds,vgs"));
+                };
+                args.extend([
+                    "vds".into(),
+                    v.to_string(),
+                    "vgs".into(),
+                    eval(vgs)?.to_string(),
+                ]);
+                fields = tail;
+            }
+            "area" | "temp" | "dtemp" | "off" => args.extend([key.into(), v.to_string()]),
+            _ => return Err(error(format!("unknown JFET instance parameter {key}"))),
+        }
+    }
+    Ok((args, m))
+}
+
 // Strip M before resolving the optional substrate and positional AREA.
 fn bjt_fields<'a>(
     fields: &[&'a str],
@@ -1027,6 +1068,7 @@ pub(crate) struct SpiceCounts {
     pub switches: usize,
     pub branch_controls: usize,
     pub diodes: usize,
+    pub jfets: usize,
     pub bjts: usize,
     pub mos: usize,
 }
@@ -1055,6 +1097,7 @@ impl SpiceCounts {
                 self.branch_controls += 1;
             }
             'd' => self.diodes += 1,
+            'j' => self.jfets += 1,
             'q' => self.bjts += 1,
             'm' | 'n' => self.mos += 1,
             _ => return,
@@ -1144,7 +1187,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut b = CircuitBuilder::new();
     let file: std::sync::Arc<Path> = std::sync::Arc::from(Path::new("<input>"));
     let mut ic = vec![];
-    let grouped_cards = ['q', 't', 'o', 'd', 'c', 'r', 'l', 'e', 'g', 'f', 'h'];
+    let grouped_cards = ['j', 'q', 't', 'o', 'd', 'c', 'r', 'l', 'e', 'g', 'f', 'h'];
     let mut control = false;
     let lines: Vec<_> = input
         .lines()
@@ -1248,7 +1291,18 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             let name = card.numeric_parameter(&key)?;
             let val = if matches!(
                 card.model_type.as_str(),
-                "ltra" | "mtl" | "r" | "res" | "c" | "d" | "npn" | "pnp" | "csw" | "sw"
+                "ltra"
+                    | "mtl"
+                    | "r"
+                    | "res"
+                    | "c"
+                    | "d"
+                    | "njf"
+                    | "pjf"
+                    | "npn"
+                    | "pnp"
+                    | "csw"
+                    | "sw"
             ) {
                 eval(&value).map_err(|e| parameter_error(name, &value, e))?
             } else {
@@ -1258,6 +1312,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 card.numeric.push((name.into(), val));
             }
         }
+        card.validate_jfet()?;
         if BjtType::from_model(kind).is_some() {
             card.bjt_model()?;
         }
@@ -1497,6 +1552,15 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     let gain = eval(g)?;
                     let source = BranchControl::gain(&mut b, w[0], (p, n), gain, k == b'h')?;
                     branch_controls.push((source, *control, location.clone()));
+                }
+                (b'j', [source, model, rest @ ..]) => {
+                    let s = b.node_at(source, Some(&location));
+                    let (params, m) = jfet_args(rest, 1., eval)?;
+                    let refs = params.iter().map(String::as_str).collect::<Vec<_>>();
+                    let card = models
+                        .get(model)
+                        .ok_or_else(|| error(format!("unknown JFET model {model}")))?;
+                    b.netlist_jfet([p, n, s], card, &refs, m, (temp, tnom))?;
                 }
                 (b'q', _) => {
                     let (fields, multiplier) = bjt_fields(&w[1..], 1., eval)?;
@@ -1778,6 +1842,14 @@ impl ModelCard {
                 }
                 ("LTRA", key)
             }
+            "njf" | "pjf" => (
+                "JFET",
+                match key {
+                    "vt0" => "vto",
+                    "tref" => "tnom",
+                    _ => key,
+                },
+            ),
             "npn" | "pnp" => ("BJT", if key == "tref" { "tnom" } else { key }),
             _ => return Ok(key),
         };
@@ -1785,6 +1857,33 @@ impl ModelCard {
             return Err(error(format!("duplicate {kind} model parameter {key}")));
         }
         Ok(key)
+    }
+
+    fn validate_jfet(&self) -> Result<()> {
+        if matches!(self.model_type.as_str(), "njf" | "pjf") {
+            for (k, v) in &self.numeric {
+                let valid = match k.as_str() {
+                    "level" if *v != 1. => {
+                        return Err(error(format!(
+                            "unsupported JFET level={v}, expected level 1"
+                        )))
+                    }
+                    "level" | "vto" | "tcv" | "vtotc" | "bex" | "betatce" | "xti" | "af" | "b"
+                    | "lambda" => true,
+                    "nlev" => matches!(*v, 0. | 1. | 2.),
+                    "tnom" => *v > -273.15,
+                    "pb" | "n" => *v > 0.,
+                    "beta" | "rd" | "rs" | "is" | "cgd" | "cgs" | "kf" | "fc" | "eg" => *v >= 0.,
+                    _ => false,
+                };
+                if !valid || !v.is_finite() {
+                    return Err(error(format!(
+                        "invalid or unsupported JFET model parameter {k}={v}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn bjt_model(&self) -> Result<BjtModel> {
@@ -2337,7 +2436,9 @@ impl SpiceDeck {
     /// # Safety
     /// The native-library contract of `build_circuit` applies.
     pub unsafe fn element_circuit(&self, element: &SpiceElement) -> Result<Circuit> {
-        let min_nodes = if matches!(element.kind, 's' | 'q' | 't' | 'o' | 'e' | 'g') {
+        let min_nodes = if element.kind == 'j' {
+            3
+        } else if matches!(element.kind, 's' | 'q' | 't' | 'o' | 'e' | 'g') {
             4
         } else {
             2
@@ -2939,6 +3040,20 @@ impl SpiceDeck {
                         let source = BranchControl::gain(b, name, (p, n), number(g)?, kind == 'h')
                             .map_err(|e| located(loc, e))?;
                         branch_controls.push((source, control.to_string(), loc.cloned()));
+                    }
+                    ('j', [model, params @ ..]) => {
+                        let card = self
+                            .models
+                            .get(*model)
+                            .ok_or_else(|| error(format!("unknown JFET model {model}")))?;
+                        b.netlist_jfet(
+                            [p, n, element.nodes[2]],
+                            card,
+                            params,
+                            element.multiplier,
+                            (temp, tnom),
+                        )
+                        .map_err(|e| located(loc, e))?;
                     }
                     ('q', [model, args @ ..]) if args.len() <= 1 => {
                         let card = self

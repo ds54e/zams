@@ -194,7 +194,7 @@ fn check_models(entries: &mut [Entry], dialect: &str, known: impl Fn(&str) -> bo
         {
             continue;
         }
-        if !matches!(ty.as_str(), "w" | "nmos" | "pmos")
+        if !matches!(ty.as_str(), "w" | "nmos" | "pmos" | "njf" | "pjf")
             && !known(&ty)
             && zams_cli::pdk_install::Engine::for_card(&ty, &[]).is_none()
         {
@@ -211,7 +211,14 @@ fn validate_outputs(
 ) -> Result<()> {
     if cmd == "save" {
         for node in args.split_whitespace() {
-            point.resolve(&deck::Probe::Voltage(node.to_ascii_lowercase()), circuit)?;
+            if node == "*" {
+                continue;
+            }
+            if let Some(name) = node.strip_suffix(":p").or_else(|| node.strip_suffix(":1")) {
+                point.resolve(&deck::Probe::Current(name.to_ascii_lowercase()), circuit)?;
+            } else {
+                point.resolve(&deck::Probe::Voltage(node.to_ascii_lowercase()), circuit)?;
+            }
         }
         return Ok(());
     }
@@ -251,13 +258,15 @@ fn evaluate(
     });
     // A native template can fail during loading, after branch selection.
     // Keep the original inventory available for independent diagnostics.
-    let analysis = tran.then_some("tran");
+    let batch = flags.is_empty();
+    let analysis = (tran || batch).then_some("tran");
     let mut cards = crate::cards::Cards {
         stream_rc: true,
         analysis: analysis.map(str::to_owned),
         ..Default::default()
     };
     cards.invocation.command = Some("compat");
+    cards.invocation.sequential = batch;
     let read = crate::cards::Cards::load_root(&mut cards, path, analysis, None);
     for line in &cards.lines {
         if let Some(origin) = &line.source {
@@ -277,7 +286,22 @@ fn evaluate(
         inventory::Declarations::new(inventory().map(|(spice, text, _)| (spice, text)));
     let mut outputs = Vec::new();
     let mut parasitics = Sites::new();
+    let mut language = None;
+    let mut in_table = false;
     for (index, (spice, text, source)) in inventory().enumerate() {
+        // A disabled SPICE include arm still has its own language markers.
+        if split(text).0 == "simulator" {
+            language = match split(text).1.replace(' ', "").as_str() {
+                "lang=spectre" => Some(false),
+                "lang=spice" => Some(true),
+                _ => None,
+            };
+        }
+        let spice = if dialect == "spectre" && spice && !text.starts_with('.') {
+            language.unwrap_or(spice)
+        } else {
+            spice
+        };
         let card = Card {
             spice,
             line: SpiceLine {
@@ -303,7 +327,18 @@ fn evaluate(
         if ltspice && cmd.starts_with(['c', 'l', 'v']) && args.contains('=') {
             parasitics.insert((origin.file.clone(), origin.line));
         }
+        // The sweep reader validates column names and row values. They
+        // are data, even when a value happens to spell a device master.
+        let table_row = !card.spice && in_table;
+        if !card.spice {
+            in_table = if in_table {
+                text.trim() != "}"
+            } else {
+                crate::cards::vocabulary::table_header(text)
+            };
+        }
         let mut issue = match cmd.as_str() {
+            _ if table_row => None,
             ".probe" | ".save" | ".print" | ".ic" | ".nodeset" | ".four" | ".meas" | ".measure" => {
                 declarations
                     .check_references(index, &cmd, args)
@@ -311,17 +346,16 @@ fn evaluate(
                     .map(|e| front::located(line, e))
             }
             ".option" | ".options" => front::check_option_names(line).err().map(|e| e.to_string()),
+            ".model" if split(split(args).1).0.eq_ignore_ascii_case("opt") => None,
             ".model" => front::validate_model(line, args)
                 .err()
                 .map(|e| e.to_string()),
-            ".plot" | ".width" => Some(format!(
-                "{origin}: {cmd} controls unsupported listing output, use --probe"
-            )),
-            ".ac" | ".alter" | ".control" | ".data" | ".dc" | ".else" | ".elseif" | ".end"
-            | ".endc" | ".enddata" | ".endif" | ".endl" | ".ends" | ".func" | ".global" | ".hb"
-            | ".hbnoise" | ".if" | ".inc" | ".include" | ".lib" | ".noise" | ".op" | ".param"
-            | ".params" | ".pnoise" | ".pz" | ".sens" | ".soa" | ".assert" | ".sp" | ".stb"
-            | ".step" | ".subckt" | ".temp" | ".tf" | ".tran" | ".trannoise" | ".xf" => None,
+            _ if cmd.strip_prefix('.').is_some_and(|s| {
+                crate::cards::vocabulary::spice(s, crate::cards::vocabulary::Scope::Card).is_some()
+            }) =>
+            {
+                None
+            }
             _ if cmd.starts_with('.')
                 && cmd.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic) =>
             {
@@ -348,6 +382,34 @@ fn evaluate(
         check_models(entries, dialect, deck::LoadedDeck::builtin_model_type);
         return Err(e);
     }
+    if batch && controls.is_some() {
+        crate::batch_plan::select_control(&mut cards)?;
+    }
+    use crate::cards::{Analysis, Directive};
+    // A flat deck can be checked at the original card sites before the
+    // batch planner filters outputs by analysis. Multi-analysis decks need
+    // the planner to separate their independent requests first.
+    let mut analyses = 0;
+    let needs_plan = !cards.spectre_batch.is_empty()
+        || !cards.structural_analyses.is_empty()
+        || cards
+            .lines
+            .iter()
+            .any(|line| match Directive::line(&line.text) {
+                Directive::Execute(Analysis::Four) => false,
+                Directive::Execute(_) if language.is_some() => true,
+                Directive::Execute(_) => {
+                    analyses += 1;
+                    analyses > 1
+                }
+                Directive::Run | Directive::Reject => true,
+                _ => crate::cards::split(&line.text)
+                    .0
+                    .eq_ignore_ascii_case(".assert"),
+            });
+    if batch && cards.control.program.is_empty() && needs_plan {
+        return crate::batch_plan::validate(cards, path);
+    }
     // Collect independent errors from flat SPICE decks. Recovery uses only
     // this in-memory inventory. Never run or publish a repaired deck.
     loop {
@@ -363,31 +425,7 @@ fn evaluate(
                         parasitics.contains(&(site.file.clone(), site.line))
                     })?;
                 }
-                // Check the analyses actually declared at this point, including
-                // conditional cards, without solving or drawing random values.
-                if point.noise.is_some()
-                    || point.rf.hb_readouts.contains_key("pnoise")
-                    || point
-                        .rf
-                        .hb_readouts
-                        .get("hbnoise")
-                        .is_some_and(|r| r.flicker != Some(false))
-                {
-                    front::validate_bjt_noise(&point)?;
-                }
-                if point.rf.hb_readouts.contains_key("pnoise")
-                    || point.options.contains_key("trannoise_fmax")
-                {
-                    crate::periodic::noise::validate_models(&point)?;
-                }
-                if cards.statistics.is_some()
-                    || plan
-                        .template
-                        .spectre_at(i)?
-                        .is_some_and(|t| t.statistics.is_some())
-                {
-                    plan.frozen_trial(i, &front::DrawLedger::default())?;
-                }
+                plan.validate_models(i, &point)?;
                 let circuit = point.circuit()?;
                 if let Some(declarations) = &controls {
                     declarations.check_control(&cards.control.program, &point, &circuit)?;
@@ -530,6 +568,11 @@ fn evaluate(
             entries[index].issue = issue.issue;
         }
     }
+    // Keep the per-card diagnostics above for programs and implicit OP
+    // decks, then require the same schedulable plan as direct execution.
+    if batch {
+        crate::batch_plan::validate(cards, path)?;
+    }
     Ok(())
 }
 
@@ -656,6 +699,7 @@ fn idioms(card: &str, spectre: bool, set: &mut BTreeSet<String>) {
             Some(b'd') => "diode",
             Some(b'm') => "MOS",
             Some(b'q') => "BJT",
+            Some(b'j') => "JFET",
             _ => return,
         };
         set.insert(primitive.into());
@@ -714,7 +758,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     }
     let (file, json) = match args.as_slice() {
         [flag] if crate::help::is_help(flag) => {
-            writeln!(io::stdout(), "{HELP}")?;
+            writeln!(crate::outcome::stdout(), "{HELP}")?;
             return Ok(ExitCode::SUCCESS);
         }
         [file] if !file.starts_with('-') => (file, false),
@@ -803,7 +847,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     } else {
         "unsupported"
     };
-    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut out = io::BufWriter::new(crate::outcome::stdout());
     if json {
         let list = crate::quoted_list(&supported);
         let header = v1_header(None, status);
@@ -833,6 +877,6 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     Ok(if count == 0 && silent == 0 {
         ExitCode::SUCCESS
     } else {
-        ExitCode::FAILURE
+        ExitCode::from(3)
     })
 }

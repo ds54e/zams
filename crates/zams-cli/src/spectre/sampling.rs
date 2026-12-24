@@ -95,6 +95,7 @@ pub(crate) struct Layout {
 }
 
 pub(crate) struct Hierarchy {
+    pub(crate) warnings: Option<std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>>,
     pub(super) campaign: Option<std::sync::Arc<crate::cards::CampaignSources>>,
     pub(crate) swaps: Option<front::views::Swaps>,
     pub(crate) deferred_views: Option<Box<front::views::Config>>,
@@ -116,6 +117,7 @@ impl Hierarchy {
                 declarations.cell(index, master)
             })?;
         Ok(Self {
+            warnings: None,
             campaign: None,
             swaps: None,
             deferred_views: None,
@@ -187,7 +189,9 @@ impl Hierarchy {
             } else if line.spice {
                 if cmd.starts_with(['x', 'X']) {
                     format!("x{}", line.text)
-                } else if (selected.is_none() && spice_inductor(line))
+                } else if (selected.is_none()
+                    && (spice_inductor(line)
+                        || crate::cards::commercial::hierarchy_option(cmd, args)))
                     || [
                         ".subckt", ".ends", ".param", ".if", ".elseif", ".else", ".endif",
                     ]
@@ -295,6 +299,7 @@ impl<'a> Replay<'a> {
         let directive = self.card(index)?;
         let mut lines =
             super::input::selected_include(directive, inputs, self.layout.campaign.as_deref())?;
+        super::lower_spice(&mut lines, inputs)?;
         for line in &mut lines {
             let replacement = if line.spice {
                 self.layout.sources.lower(&line.text, false)

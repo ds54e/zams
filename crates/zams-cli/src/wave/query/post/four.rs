@@ -64,7 +64,7 @@ pub(super) fn fft_report(
     let bins =
         fft_bins(r, rows, signal, false)?.ok_or("non-finite FFT sample, excursion or result")?;
     let scale = 1. / n as f64;
-    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut out = io::BufWriter::new(crate::outcome::stdout());
     write!(
         out,
         "{{{}\"probe\":{},\"sample_rate_hz\":{rate},\"bins\":[",
@@ -271,7 +271,7 @@ pub(super) fn report(
         bins,
         (maximum - minimum).min(f64::MAX),
     )?;
-    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut out = io::BufWriter::new(crate::outcome::stdout());
     write!(
         out,
         "{{{}\"probe\":{},\"fundamental_hz\":{hz},\"thd_percent\":{},\"harmonics\":[",

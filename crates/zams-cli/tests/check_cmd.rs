@@ -45,9 +45,21 @@ impl Fixture {
     }
 
     fn reject(&self, args: &[&str]) {
-        let result = self.invoke(&[&["check"], args].concat(), 2);
+        let code = if args.first() == Some(&"--manifest") || args.contains(&"missing.osdi") {
+            3
+        } else {
+            2
+        };
+        let result = self.invoke(&[&["check"], args].concat(), code);
         let err = String::from_utf8(result.stderr).unwrap();
-        assert!(result.stdout.is_empty(), "{args:?} {err}");
+        if args.contains(&"--json") {
+            assert_eq!(
+                json::parse(std::str::from_utf8(&result.stdout).unwrap())["exit_code"].number(),
+                f64::from(code)
+            );
+        } else {
+            assert!(result.stdout.is_empty(), "{args:?} {err}");
+        }
         assert!(
             err.starts_with("zams: ") && !err.contains("sim tstop="),
             "{args:?} {err}"
@@ -103,10 +115,10 @@ fn single_deck_default_probes_and_bad_probe() {
     assert!(output.contains("COMPLETED divider") && output.contains("csv_sha256="));
     let output = dir.check(
         &["--netlist", "divider.sp", "--probe", "v(unknown)", "--json"],
-        5,
+        3,
     );
-    assert!(output.contains(r#""passed":false,"total":1,"failed":1"#));
-    assert!(output.contains(r#""status":"INCONCLUSIVE""#));
+    assert!(output.contains(r#""status":"ERROR""#));
+    assert!(output.contains("unknown"));
     assert!(output.contains(r#""csv_sha256":null"#));
 }
 
@@ -188,8 +200,8 @@ fn determinism_matches_sim_csv_sha256_and_json_schema() {
     );
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with(r#"{"schema_version":1,"#));
-    let report = json::parse(&text);
+    assert!(text.starts_with(r#"{"schema":"zams.result/2","#));
+    let report = &json::parse(&text)["summary"];
     assert!(matches!(report["passed"], Json::True));
     assert_eq!(report["total"].number(), 1.);
     assert_eq!(report["failed"].number(), 0.);
@@ -235,7 +247,7 @@ fn golden_columns_align_by_name_and_report_the_largest_error() {
         .concat(),
         1,
     );
-    let report = json::parse(&text);
+    let report = &json::parse(&text)["summary"];
     assert!(matches!(report["passed"], Json::False));
     assert_eq!(report["failed"].number(), 1.);
     let case = &report["cases"].array()[0];
@@ -333,12 +345,26 @@ run tran step=1n stop=2n
     );
     let args = ["--manifest", "cases/list.json", "--threads", "2", "--json"];
     let text = dir.check(&args, 0);
-    assert!(text.contains(r#""passed":true,"total":2,"failed":0,"completed":1"#));
+    let summary = &json::parse(&text)["summary"];
+    assert!(matches!(summary["passed"], Json::True));
+    assert_eq!(
+        (
+            summary["total"].number(),
+            summary["failed"].number(),
+            summary["completed"].number()
+        ),
+        (2., 0., 1.)
+    );
     assert!(text.find(r#""name":"z""#).unwrap() < text.find(r#""name":"a\"b""#).unwrap());
     assert!(text.contains(r#""max_abs_error":null,"determinism_0_ulp":null"#));
     dir.write("cases/tt.csv", "time_s,v(out)\n1e-9,1.1\n2e-9,1\n");
     let text = dir.check(&args, 1);
-    assert!(text.contains(r#""passed":false,"total":2,"failed":1"#));
+    let summary = &json::parse(&text)["summary"];
+    assert!(matches!(summary["passed"], Json::False));
+    assert_eq!(
+        (summary["total"].number(), summary["failed"].number()),
+        (2., 1.)
+    );
     assert!(text.contains(r#""name":"z","status":"FAIL""#));
     assert!(text.contains(r#""name":"a\"b","status":"COMPLETED""#));
 }
@@ -389,9 +415,16 @@ fn manifest_rejects_invalid_later_cases_before_running_any() {
         {"name":"reference","netlist":"divider.sp","golden_csv":"missing.csv"}
     ]}"#,
     );
-    let text = dir.check(&args, 5);
+    let text = dir.check(&args, 3);
     assert!(text.contains(r#""name":"valid","status":"PASS""#));
-    assert_eq!(text.matches("INCONCLUSIVE").count(), 2);
+    assert_eq!(
+        json::parse(&text)["summary"]["cases"]
+            .array()
+            .iter()
+            .filter(|c| c["status"].string() == "INCONCLUSIVE")
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -520,7 +553,7 @@ fn incremental_manifest_midpoint_and_explicit_cut_preserve_full_golden_csv() {
     assert_eq!(first.matches(r#""cache_hit":true"#).count(), 1);
     assert_eq!(checkpoints(&dir).len(), 4);
     let second = dir.check(&args, 0);
-    let report = json::parse(&second);
+    let report = &json::parse(&second)["summary"];
     for case in report["cases"].array() {
         assert!(matches!(case["cache_hit"], Json::True));
         assert!(matches!(case["verify_cold_0_ulp"], Json::True));

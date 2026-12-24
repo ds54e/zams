@@ -2,6 +2,22 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.22.0] - 2026-12-24
+
+- **M44–M46.** Validate commercial decks, inspect operating margins and capacitances, and run reproducible [multi-test studies](crates/zams-cli/examples/study.md).
+- **Interoperability.** Install portable `zams.osdi-bundle/2` archives, stage supported PDKs without Python, simulate built-in JFETs, use ngspice batch mode and export NumPy arrays.
+- **#844.** Invalid check manifests now produce one JSON error document and exit 3 with `--json`.
+
+### CLI migration
+
+| Earlier interface | Current interface |
+| --- | --- |
+| Write error 5, unresolved measurements 1 | Output errors 6, inconclusive 5, failed checks 1, usage 2, input 3, execution 4 |
+| `zams.result/1` and command-specific JSON | `--json` emits `zams.result/2` with `summary`, `runs[].table`, `checks`, structured diagnostics and artifacts |
+| `pvt`, top-level `pac` and `pnoise` | `study sim/pss/mc`, `pss --pac` and `pss --pnoise` |
+| Top-level analysis aliases and `wave slice` | Grouped commands and `wave query` or `wave export`. The `tran` alias remains |
+| Informational map limits | Declared timing checks bind by default. Editing a map to add `report_only` invalidates its checkpoints |
+
 ## [0.21.0] - 2026-12-24
 
 - **M42 · Timing views.** [`char --verify-views`](crates/zams-cli/examples/characterization.md#verify-timing-views) compares ngspice, OpenSTA and Icarus SystemVerilog measurements at nominal and reduced supplies. A separate nominal-rail check perturbs Liberty output currents to distinguish OpenSTA `ccs_ceff` consumption from NLDM fallback. Check the report’s `ccs` field even when the timing comparisons pass. Receiver capacitance consumption remains unverified.

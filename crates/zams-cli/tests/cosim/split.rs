@@ -117,7 +117,8 @@ fn feedback_watchdog_counts_sealed_reversals_and_ignores_a_clock() {
             !out.status.success() && err.contains("COSIM-OSC: i at 32 ps"),
             "{out:?}"
         );
-        assert!(!b.0.join("cosim.events").exists() && !b.0.join("cosim.xwf2").exists());
+        assert_eq!(out.status.code(), Some(4));
+        assert!(b.0.join("cosim.events").is_file() && b.wave("cosim.xwf2").rows() > 0);
         b.put("dut.sv", "`timescale 1ps/1fs\nmodule sar(output reg o=1, output e,input i); assign e=1; always #1 o=~o; endmodule");
         success(b.cosim("pad.sp", &["--mode", mode]));
         b.put("dut.sv", "`timescale 1ps/1fs\nmodule sar(output reg o=1, output e,input i); assign e=1; always #1 o<=~o; endmodule");
@@ -498,7 +499,7 @@ Rload dd 0 1k
         "rules":{"bus":{"domain":"pad","rlo":50,"rhi":50,"low_ratio":0.3,"high_ratio":0.7}},
         "io":[{"out":"dq_o","oe":"dq_oe","in":"dq_i","node":"link.dq","rule":"bus"}],
         "a2d":[{"port":"strobe","node":"core.clk","low_ratio":0.25,"high_ratio":0.5}],
-        "timing_checks":[{"name":"dq","data":"dq_i","clock":"strobe","setup_ps":10,"hold_ps":5}],
+        "timing_checks":[{"name":"dq","data":"dq_i","clock":"strobe","report_only":true,"setup_ps":10,"hold_ps":5}],
         "d2a":[{"port":"echo","island":"core","node":"dd"}]
     }"#,
     );

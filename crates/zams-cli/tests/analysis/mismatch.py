@@ -14,7 +14,7 @@ def report(deck, cmd, *args, error=None):
         path = Path(tmp, "test.sp")
         path.write_text(deck + ".end\n")
         def run(n):
-            p = subprocess.run([cli, cmd, "--netlist", path, "--format", "json",
+            p = subprocess.run([cli, *(("mismatch", cmd[:-5]) if cmd.endswith("match") else (cmd,)), "--netlist", path, "--format", "json",
                                 "--threads", str(n), *args], capture_output=True)
             if error:
                 assert p.returncode and not p.stdout and error in p.stderr.decode(), p

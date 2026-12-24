@@ -1404,6 +1404,21 @@ impl Circuit {
         Ok((branch, p, n, waveform))
     }
 
+    /// Check the DC STB probe and its branch users without solving for a bias.
+    pub fn validate_stb_probe(&self, probe: &str) -> Result<()> {
+        self.dc_stability_probe(probe).map(|_| ())
+    }
+
+    fn dc_stability_probe(&self, probe: &str) -> Result<(Node, Node, Node)> {
+        let (branch, p, n, waveform) = self.stability_probe(probe)?;
+        if waveform.value(0.) != 0. {
+            return Err(error(
+                "STB requires a zero-volt probe between distinct non-ground ports",
+            ));
+        }
+        Ok((branch, p, n))
+    }
+
     fn loop_gain(
         &self,
         frequencies: &[f64],
@@ -1413,12 +1428,7 @@ impl Circuit {
         directed: bool,
     ) -> Result<Vec<StabilityPoint>> {
         self.reject_osdi_delay()?;
-        let (branch, p, n, waveform) = self.stability_probe(probe)?;
-        if waveform.value(0.) != 0. {
-            return Err(error(
-                "STB requires a zero-volt probe between distinct non-ground ports",
-            ));
-        }
+        let (branch, p, n) = self.dc_stability_probe(probe)?;
         self.with_lti(backend, |_, _, matrix| {
             matrix.parallel_sweep(frequencies, workers, |hz, lu, work| {
                 // In a reciprocal RLC network Y12 = Y21 identically. Avoid

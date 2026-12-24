@@ -11,13 +11,13 @@ const SCHEMA: &str = "zams.wave_summary/1";
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let json = args.iter().any(|a| a == "--json");
     match summarize(args) {
-        Ok(Some(report)) => writeln!(std::io::stdout(), "{report}")?,
-        Ok(None) => writeln!(std::io::stdout(), "{}", super::HELP)?,
+        Ok(Some(report)) => writeln!(crate::outcome::stdout(), "{report}")?,
+        Ok(None) => writeln!(crate::outcome::stdout(), "{}", super::HELP)?,
         Err(e) => {
             if json {
                 let header = v1_header(Some(SCHEMA), Status::Error.label());
                 writeln!(
-                    std::io::stdout(),
+                    crate::outcome::stdout(),
                     r#"{{{header},"error":{}}}"#,
                     quoted(&e.to_string())
                 )?;
@@ -61,6 +61,7 @@ fn summarize(args: Vec<String>) -> Result<Option<String>> {
         start: bound("--from")?,
         end: bound("--to")?,
     };
+    crate::outcome::phase(crate::Exit::Input);
     let mut r = Recording::open(File::open(path)?)?;
     // XWF2 has column names, not analysis metadata. Like wave query, ignore
     // sweep coordinates preceding the independent variable.
@@ -149,7 +150,8 @@ fn summarize(args: Vec<String>) -> Result<Option<String>> {
             omitted != 0
         );
         // Include the line terminator. An explicit limit opts out of the byte cap.
-        if limit.is_some() || report.len() + 1 < 1200 || items.is_empty() {
+        let overhead = if crate::outcome::json() { 240 } else { 0 };
+        if limit.is_some() || report.len() + overhead + 1 < 1200 || items.is_empty() {
             return Ok(Some(report));
         }
         items.pop();

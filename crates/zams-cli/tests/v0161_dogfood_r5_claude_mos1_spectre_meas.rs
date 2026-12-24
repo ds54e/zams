@@ -1,6 +1,9 @@
 //! Round 5 regressions. Numerical SPICE references use ngspice-47.
 use std::{fs, path::PathBuf, process::Command};
 
+#[allow(dead_code)]
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -488,13 +491,14 @@ R1 a 0 1k
 .end
 ",
     );
-    let log = deck.run(&["-o", "wave.csv"]);
+    let report = json::parse(&deck.run(&["--json", "-o", "wave.csv"]));
+    let m = &report["runs"].array()[0]["measurements"];
     let csv = fs::read_to_string(deck.0.parent().unwrap().join("wave.csv")).unwrap();
     assert_eq!(csv.lines().next(), Some("time_s,v(a),i(v1)"));
-    close(measure(&log, "p"), -0.0005, 1e-8);
-    close(measure(&log, "pa"), (3_f64 / 8.).sqrt() * 1e-3, 1e-8);
-    close(measure(&log, "px"), 1., 1e-5);
-    close(measure(&log, "f"), 2.5, 1e-6);
+    close(m["p"].number(), -0.0005, 1e-8);
+    close(m["pa"].number(), (3_f64 / 8.).sqrt() * 1e-3, 1e-8);
+    close(m["px"].number(), 1., 1e-5);
+    close(m["f"].number(), 2.5, 1e-6);
 }
 
 #[test]

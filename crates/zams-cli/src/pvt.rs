@@ -7,17 +7,17 @@ use std::process::Command;
 use std::{env, thread};
 
 const HELP: &str =
-    "Usage: zams pvt [sim] --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
-       zams pvt mc --netlist FILE --analysis dc|ac|tran --runs N --seed N --campaign DIR [OPTIONS]
-       zams pvt pss --corner TT=tt.sp [--corner SS=ss.sp --corner FF=ff.sp]
+    "Usage: zams study sim --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]
+       zams study mc --netlist FILE --analysis dc|ac|tran --runs N --seed N --campaign DIR [OPTIONS]
+       zams study pss --corner TT=tt.sp [--corner SS=ss.sp --corner FF=ff.sp]
            --probe 'v(out)' --vctrl V1,V2,... [--source Vctrl] [--period GUESS]
            [--start SEC] [--max-newton N] [--jobs N] [--threads N] [--osdi FILE] [--parasitics FILE]
            [--typed-vams FILE [--top MODULE]]
 {corner} in flag values and deck paths expands to the corner name.
 For sim and pss, --threads (1..256) controls solver workers per job.
-For mc, --threads controls independent trials. See zams pvt mc --help.
+For mc, --threads controls independent trials. See zams study mc --help.
 For rare failures add --high-sigma and --spec. Use --scaled-sigma for extrapolation only.
-pvt pss runs autonomous shooting at each voltage of the named DC voltage source
+study pss runs autonomous shooting at each voltage of the named DC voltage source
 (default Vctrl). Supply distinct, monotone voltages in volts. The output CSV
 includes peak-to-peak swing, half-swing amplitude and signed df/dV in Hz/V.
 K_VCO uses a local three-voltage quadratic fit (one-sided at the endpoints),
@@ -74,7 +74,7 @@ pub(crate) fn parse_corner(val: &str, names: &mut BTreeSet<String>) -> Result<(S
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
-        writeln!(io::stdout(), "{HELP}")?;
+        writeln!(crate::outcome::stdout(), "{HELP}")?;
         return Ok(());
     }
     let mut args = args.into_iter();
@@ -86,13 +86,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     } else {
         args.next()
             .filter(|s| matches!(s.as_str(), "sim" | "pss"))
-            .ok_or("pvt requires sim, mc or pss")?
+            .ok_or("study requires sim, mc or pss")?
     };
     if matches!(
         args.as_slice().first().map(String::as_str),
         Some("--help" | "-h")
     ) {
-        writeln!(io::stdout(), "{HELP}")?;
+        writeln!(crate::outcome::stdout(), "{HELP}")?;
         return Ok(());
     }
     let mut jobs = None;
@@ -113,7 +113,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                         .ok_or("--jobs requires a positive integer")?,
                 );
             }
-            "--jobs" | "--netlist" => return Err(format!("unexpected {arg} in pvt").into()),
+            "--jobs" | "--netlist" => return Err(format!("unexpected {arg} in study").into()),
             "--autonomous" if analysis == "pss" => common.push((arg, String::new())),
             flag if analysis == "pss" && flag.starts_with("--vctrl=") => {
                 let (_, volts) = flag.split_once('=').unwrap();
@@ -145,7 +145,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
     }
     if corners.is_empty() {
-        return Err("pvt requires at least one --corner".into());
+        return Err("study requires at least one --corner".into());
     }
     // Bound the Cartesian product before replicating common options per corner.
     let mut temperatures = 0usize;
@@ -172,31 +172,54 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
         })
         .collect();
-    // main maps ordinary analysis failures to status 1. Report invalid
-    // destinations as usage errors here, before starting any workers.
-    if let Err(e) = check_output_paths(&analysis, &corners) {
-        writeln!(io::stderr(), "zams: {e}")?;
-        std::process::exit(2);
-    }
+    check_output_paths(&analysis, &corners)?;
     let jobs = jobs.unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from));
     if analysis == "pss" {
         return tuning::run(&corners, jobs);
     }
     let executable = env::current_exe()?;
-    let execute = |corner: &Corner| {
-        Command::new(&executable)
-            .args([&analysis, "--netlist", &corner.file])
-            .args(corner.args())
-            .output()
-    };
     let json = corners.iter().all(|c| c.value("--json-out") == Some("-"));
+    // A child's stdout is a preview. Assemble the study from complete
+    // reports before applying the parent invocation's own row limit.
+    let scratch = json
+        .then(crate::Scratch::new)
+        .transpose()
+        .map_err(crate::outcome::output)?;
+    let execute = |corner: &Corner| -> io::Result<_> {
+        let mut child = Command::new(&executable);
+        child.env("ZAMS_NGSPICE_COMPAT", "native");
+        child
+            .args([&analysis, "--netlist", &corner.file])
+            .args(corner.args());
+        if let Some(dir) = &scratch {
+            let path = dir.0.join(format!("{}.json", corner.name));
+            let mut output = child
+                .arg("-o")
+                .arg(&path)
+                .stdout(std::process::Stdio::null())
+                .output()?;
+            if matches!(output.status.code(), Some(0 | 1 | 5)) {
+                output.stdout = std::fs::read(path)?;
+            }
+            Ok(output)
+        } else {
+            child
+                .args(crate::outcome::json().then_some("--json"))
+                .output()
+        }
+    };
     let profile = corners[0].value("--profile").is_some();
-    let grouped = json && !(profile && corners.len() == 1);
+    let grouped = json && (crate::outcome::json() || !profile || corners.len() != 1);
     let mut legacy = Vec::new();
     if grouped {
-        write!(io::stdout(), "{{{}\"corners\":[", crate::JSON_V1_PREFIX)?;
+        write!(
+            crate::outcome::stdout(),
+            "{{{}\"corners\":[",
+            crate::JSON_V1_PREFIX
+        )?;
     }
     let mut failed = Vec::new();
+    let mut exit = crate::Exit::Ok;
     for batch in corners.chunks(jobs) {
         thread::scope(|scope| -> Result<()> {
             let runs: Vec<_> = batch
@@ -206,21 +229,26 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             for (corner, run) in batch.iter().zip(runs) {
                 let name = &corner.name;
                 let output = run.join().map_err(|_| "corner worker panicked")??;
-                let report = (json && output.status.success())
-                    .then(|| std::str::from_utf8(&output.stdout))
-                    .transpose()?
-                    .map(str::trim);
+                let report = (json
+                    && matches!(output.status.code(), Some(0 | 1 | 5))
+                    && !output.stdout.is_empty())
+                .then(|| std::str::from_utf8(&output.stdout))
+                .transpose()?
+                .map(str::trim);
                 let summary = report
                     .map(|text| crate::sim::summary::read(text, |j| j.skip_value(8)))
                     .transpose()
                     .map_err(|e| format!("corner {name}: {e}"))?;
                 if grouped {
                     if name != &corners[0].name {
-                        write!(io::stdout(), ",")?;
+                        write!(crate::outcome::stdout(), ",")?;
                     }
                     print_corner(name, report, summary.and_then(|s| s.runs))?;
                     // Profile consumers also look up timings by corner name.
-                    if profile && !matches!(name.as_str(), "corners" | "schema_version") {
+                    if profile
+                        && !crate::outcome::json()
+                        && !matches!(name.as_str(), "corners" | "schema_version")
+                    {
                         legacy.push(format!(
                             "{}:{}",
                             crate::quoted(name),
@@ -229,9 +257,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     }
                 } else {
                     if !json && (output.status.success() || !output.stdout.is_empty()) {
-                        writeln!(io::stdout(), "[{name}]")?;
+                        writeln!(crate::outcome::stdout(), "[{name}]")?;
                     }
-                    io::stdout().write_all(&output.stdout)?;
+                    crate::outcome::stdout().write_all(&output.stdout)?;
                 }
                 if !output.stderr.is_empty() {
                     let message = String::from_utf8_lossy(&output.stderr);
@@ -243,6 +271,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     }
                 }
                 if !output.status.success() {
+                    exit = exit.merge(crate::Exit::from_code(output.status.code()));
                     failed.push(name.clone());
                 }
             }
@@ -250,31 +279,40 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         })?;
     }
     if grouped {
-        write!(io::stdout(), "]")?;
+        write!(crate::outcome::stdout(), "]")?;
         for field in legacy {
-            write!(io::stdout(), ",{field}")?;
+            write!(crate::outcome::stdout(), ",{field}")?;
         }
-        writeln!(io::stdout(), "}}")?;
+        writeln!(crate::outcome::stdout(), "}}")?;
     }
     if failed.is_empty() {
         Ok(())
     } else {
-        Err(format!("failed corners: {}", failed.join(", ")).into())
+        Err(exit.error(format!("failed corners: {}", failed.join(", "))))
     }
 }
 
-// sim emits either a single report or a schema-v1 wrapper around a step
-// array. Forward the array verbatim so a sweep is never nested as one run.
+// Forward the run array verbatim so a sweep is never nested as one run.
 fn print_corner(name: &str, report: Option<&str>, runs: Option<&str>) -> io::Result<()> {
-    write!(io::stdout(), "{{\"name\":{},\"runs\":", crate::quoted(name))?;
+    write!(
+        crate::outcome::stdout(),
+        "{{\"name\":{},\"runs\":",
+        crate::quoted(name)
+    )?;
     let Some(text) = report else {
-        write!(io::stdout(), "[],\"failed\":true}}")?;
+        write!(crate::outcome::stdout(), "[],\"failed\":true}}")?;
         return Ok(());
     };
     if let Some(runs) = runs {
-        write!(io::stdout(), "{runs}}}")?;
+        write!(crate::outcome::stdout(), "{runs}")?;
+        if crate::outcome::json() {
+            let checks =
+                crate::machine::checks(text).map_err(|e| io::Error::other(e.to_string()))?;
+            write!(crate::outcome::stdout(), r#","checks":{checks}"#)?;
+        }
+        write!(crate::outcome::stdout(), "}}")?;
     } else {
-        write!(io::stdout(), "[{text}]}}")?;
+        write!(crate::outcome::stdout(), "[{text}]}}")?;
     }
     Ok(())
 }

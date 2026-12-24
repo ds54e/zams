@@ -219,7 +219,7 @@ Vprobe p n 0
         .replace("0 n 1000", "0 n {agauss(1000,1,1)}")
         .replace("40 1k", "40 2meg");
     case.write("late.sp", &late);
-    let csv = case.success(&["stbmatch", "--netlist", "late.sp"]);
+    let csv = case.success(&["mismatch", "stb", "--netlist", "late.sp"]);
     let pm = csv
         .lines()
         .find(|line| line.contains("phase_margin_deg"))

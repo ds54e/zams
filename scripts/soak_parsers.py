@@ -41,7 +41,7 @@ def case(rng, index, wave):
             data[offset:offset+4] = rng.getrandbits(32).to_bytes(4, "little")
         else:
             data[rng.randrange(len(data))] ^= 1 << rng.randrange(8)
-        return ["wave", "slice", name], bytes(data)
+        return ["wave", "export", "--format", "csv", name], bytes(data)
 
     prefix, cards, suffix = CARDS[kind]
     line = rng.choice(cards)
@@ -52,7 +52,7 @@ def case(rng, index, wave):
         line = line[:pos] + token + line[pos+rng.randrange(3):]
     if rng.randrange(3) == 0:
         line = line[:rng.randrange(len(line)+1)]
-    args = ["rc", "--netlist", name] if kind in ("spef", "dspf") else [name, "--json"]
+    args = ["pdk","rc", "--netlist", name] if kind in ("spef", "dspf") else [name, "--json"]
     return args, (prefix + line + suffix).encode()
 
 

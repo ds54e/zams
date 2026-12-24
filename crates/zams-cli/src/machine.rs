@@ -1,0 +1,693 @@
+//! Translate presentation options before command parsing, then assemble one
+//! validated document. Keep numeric tokens verbatim (in particular u64 hashes).
+use crate::wave::raw::Destination;
+use crate::{
+    outcome::{self, Outcome},
+    quoted, Exit, Result,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::Path;
+use zams_cli::cosim_config::reader::Json;
+use zams_cli::publish::regular_output_path;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileKind {
+    Raw,
+    Data,
+    Csv,
+    Npy,
+    Zwf,
+    Fst,
+    Vcd,
+    Json,
+}
+
+impl FileKind {
+    pub(crate) fn parse(file: &Path) -> Result<Self> {
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+        Ok(match ext.to_ascii_lowercase().as_str() {
+            "raw" => Self::Raw,
+            "csv" => Self::Csv,
+            "npy" => Self::Npy,
+            "zwf" | "xwf2" => Self::Zwf,
+            "fst" => Self::Fst,
+            "vcd" => Self::Vcd,
+            "json" => Self::Json,
+            _ => return Err("expected -o FILE.raw|.csv|.npy|.zwf|.xwf2|.fst|.vcd|.json".into()),
+        })
+    }
+}
+
+fn presentation(command: &str, flag: &str) -> bool {
+    flag == "-o" || flag == "--out" && !matches!(command, "study" | "wave" | "char" | "pdk")
+}
+
+// Only these public aliases select the unified result. Other --format
+// options (e.g. wave export) describe the artifact itself.
+fn aliases(command: &str, sub: &str) -> bool {
+    matches!(command, "op" | "dc" | "sim" | "tran") || command == "wave" && sub == "query"
+}
+
+pub fn presentation_mode(args: &[String]) -> (bool, bool) {
+    let explicit = args.iter().any(|a| a == "--json");
+    let mut words = args.iter().filter(|a| *a != "--json").map(String::as_str);
+    let command = words.next().unwrap_or_default();
+    if explicit || !aliases(command, words.next().unwrap_or_default()) {
+        return (explicit, false);
+    }
+    let file = |key: &str| args.windows(2).find(|p| p[0] == key).map(|p| p[1].as_str());
+    let json_out = file("--json-out");
+    let format = file("--format") == Some("json");
+    let stdout = json_out == Some("-")
+        || format && (command != "wave" || file("--out").is_none_or(|s| s == "-"));
+    let sim_csv = matches!(command, "sim" | "tran")
+        && json_out.is_some()
+        && !stdout
+        && !args.iter().any(|a| presentation(command, a));
+    (stdout, sim_csv)
+}
+
+// Discover destinations before parsing so even early usage errors replace
+// stale reports. Never publish over another argument naming the same input.
+pub fn capture_files(args: &[String]) -> (bool, Vec<std::path::PathBuf>) {
+    let mut words = args.iter().filter(|a| *a != "--json").map(String::as_str);
+    let command = words.next().unwrap_or_default();
+    let alias = aliases(command, words.next().unwrap_or_default());
+    let format_json = args.windows(2).any(|p| p == ["--format", "json"]);
+    let mut capture = false;
+    let mut reports = Vec::new();
+    let batch = crate::batch_plan::handles(args);
+    for (i, arg) in args.iter().enumerate() {
+        let report =
+            alias && (arg == "--json-out" || command == "wave" && arg == "--out" && format_json);
+        let (value, position) = if report || presentation(command, arg) {
+            let Some(file) = args.get(i + 1) else {
+                continue;
+            };
+            (file.as_str(), i + 1)
+        } else if batch {
+            let Some(file) = arg
+                .strip_prefix("--out=")
+                .or_else(|| arg.strip_prefix("-o"))
+            else {
+                continue;
+            };
+            (file, i)
+        } else {
+            continue;
+        };
+        let path = Path::new(value);
+        let kind = if report {
+            FileKind::Json
+        } else {
+            let Ok(kind) = FileKind::parse(path) else {
+                continue;
+            };
+            kind
+        };
+        capture |= matches!(kind, FileKind::Csv | FileKind::Json);
+        if kind != FileKind::Json || value.starts_with('-') || value.trim().is_empty() {
+            continue;
+        }
+        if let Ok(key) = regular_output_path(path) {
+            if !args
+                .iter()
+                .enumerate()
+                .any(|(j, a)| j != position && Path::new(a).canonicalize().is_ok_and(|v| v == key))
+            {
+                reports.push(key);
+            }
+        }
+    }
+    (capture, reports)
+}
+
+pub fn prepare(args: &mut Vec<String>) -> Result<()> {
+    if args.iter().filter(|a| *a == "--json").count() > 1 {
+        return Err("duplicate --json".into());
+    }
+    if crate::batch_plan::handles(args) {
+        return Ok(());
+    }
+    let Some(command) = args.iter().find(|a| *a != "--json").cloned() else {
+        return Ok(());
+    };
+    let sub = args
+        .iter()
+        .filter(|a| *a != "--json")
+        .nth(1)
+        .cloned()
+        .unwrap_or_default();
+    let has = |key: &str| args.iter().any(|a| a == key);
+    let alias = aliases(&command, &sub);
+    let format_json = args.windows(2).any(|p| p == ["--format", "json"]);
+    let mut json_out = false;
+    let sweep = has("--sweep");
+    let ie_report = has("--ie-report");
+    let help = has("--help") || has("-h");
+    let native = matches!(command.as_str(), "demo" | "check" | "compat")
+        || command == "why" && (has("--live") || has("--spec"))
+        || command == "wave" && sub == "summary"
+        || command == "sens" && (has("--design") || has("--spef"));
+    let mut result = Vec::new();
+    let mut paths = BTreeSet::new();
+    let mut files = BTreeSet::new();
+    let mut iter = std::mem::take(args).into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--json" {
+            continue;
+        }
+        if alias && arg == "--format" && format_json && matches!(command.as_str(), "sim" | "tran") {
+            if iter.next().as_deref() != Some("json") {
+                return Err("expected --format json".into());
+            }
+            continue;
+        }
+        let report_file =
+            alias && (arg == "--json-out" || command == "wave" && arg == "--out" && format_json);
+        if report_file && std::mem::replace(&mut json_out, true) {
+            return Err("duplicate JSON output".into());
+        }
+        if report_file || presentation(&command, &arg) {
+            let file = iter
+                .next()
+                .filter(|s| !s.starts_with('-') || report_file && s == "-")
+                .ok_or("missing output file")?;
+            if file == "-" {
+                continue;
+            }
+            let path = Path::new(&file);
+            let key = regular_output_path(path).map_err(outcome::output)?;
+            if !paths.insert(key.clone()) {
+                return Err("duplicate output path".into());
+            }
+            if report_file {
+                files.insert(key);
+                continue;
+            }
+            if command == "cosim" && path.extension().is_some_and(|s| s == "events") {
+                result.extend(["--event-log".into(), file]);
+                continue;
+            }
+            let flag = match (command.as_str(), FileKind::parse(path)?) {
+                (_, FileKind::Json) => {
+                    files.insert(key);
+                    continue;
+                }
+                ("cosim", FileKind::Vcd) => "--vcd-out",
+                ("cosim", FileKind::Fst) => "--fst-out",
+                ("cosim" | "sim" | "tran", FileKind::Zwf) => "--wave-out",
+                ("wave", _) if sub != "query" => "--out",
+                (_, FileKind::Raw) => "--raw-out",
+                (
+                    "sim" | "tran" | "op" | "dc" | "ac" | "noise" | "stb" | "sens" | "rf" | "pss"
+                    | "hb" | "sp" | "mc" | "mismatch" | "wave" | "cosim",
+                    FileKind::Csv,
+                ) if command != "cosim" || sweep => {
+                    files.insert(key.clone());
+                    outcome::report().csv_files.push(key);
+                    continue;
+                }
+                _ => {
+                    return Err(
+                        format!("unsupported output extension for {command}: {file}").into(),
+                    )
+                }
+            };
+            result.extend([flag.into(), file]);
+        } else {
+            result.push(arg)
+        }
+    }
+    if !files.is_empty()
+        && result.iter().any(|a| {
+            Path::new(a)
+                .canonicalize()
+                .is_ok_and(|p| files.contains(&p))
+        })
+    {
+        outcome::report().json_files.clear();
+        return Err("output would overwrite input".into());
+    }
+    *args = result;
+    if !outcome::json() || help {
+        return Ok(());
+    }
+    let has = |key: &str| args.iter().any(|a| a == key);
+    if native && !has("--format") {
+        args.push("--json".into())
+    } else if (matches!(command.as_str(), "sim" | "tran") && !has("--soa")
+        || command == "study" && sub == "sim")
+        && !has("--json-out")
+    {
+        args.extend(["--json-out".into(), "-".into()]);
+    } else if !has("--format")
+        && !has("--power-breakdown")
+        && (matches!(
+            command.as_str(),
+            "op" | "dc"
+                | "ac"
+                | "noise"
+                | "stb"
+                | "sens"
+                | "rf"
+                | "pss"
+                | "hb"
+                | "sp"
+                | "mc"
+                | "mismatch"
+                | "char"
+        ) || command == "pdk" && matches!(sub.as_str(), "inspect" | "doctor")
+            || command == "wave" && matches!(sub.as_str(), "query" | "diff")
+            || command == "cosim" && ie_report)
+    {
+        args.extend(["--format".into(), "json".into()]);
+    }
+    Ok(())
+}
+
+type Fields<'a> = BTreeMap<String, &'a str>;
+fn token<'a>(j: &mut Json<'a>) -> Result<&'a str> {
+    let s = j.rest();
+    j.skip_value(80)?;
+    Ok(s[..s.len() - j.rest().len()].trim_end())
+}
+fn object(text: &str) -> Result<Fields<'_>> {
+    let mut fields = Fields::new();
+    let mut j = Json::new(text, "command report");
+    j.object(|key, j| {
+        fields.insert(key.into(), token(j)?);
+        Ok(())
+    })?;
+    if !j.rest().is_empty() {
+        return Err("trailing command output".into());
+    }
+    Ok(fields)
+}
+fn array(text: &str) -> Result<Vec<&str>> {
+    let mut j = Json::new(text, "result array");
+    let items = j.array(token)?;
+    if !j.rest().is_empty() {
+        return Err("trailing array data".into());
+    }
+    Ok(items)
+}
+fn entries<'a>(fields: impl IntoIterator<Item = (&'a String, &'a str)>) -> String {
+    fields
+        .into_iter()
+        .map(|(k, v)| format!("{}:{v}", quoted(k)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+fn unit(label: &str) -> String {
+    let name = label.to_ascii_lowercase();
+    let unit = match name.as_str() {
+        "temp" | "temper" | "temperature" | "temperature_c" | "temp_c" => "degC",
+        "time"
+        | "time_s"
+        | "tstop"
+        | "t_last"
+        | "period"
+        | "period_s"
+        | "integrated_rms_jitter_s"
+        | "diffusion_s" => "s",
+        "frequency" | "freq" | "frequency_hz" | "unity_gain_hz" | "phase_crossing_hz"
+        | "carrier_hz" | "f0_hz" | "f1_hz" | "f2_hz" | "fundamental_hz" | "input_hz"
+        | "output_hz" | "input_signed_hz" | "output_signed_hz" | "jitter_hi_hz"
+        | "jitter_lo_hz" | "offset_hz" | "pump_hz" => "Hz",
+        "gm_s" | "gds_s" if label.ends_with("_S") => "S",
+        "gm_over_id_per_v" => "1/V",
+        "vth_v" | "vdsat_v" => "V",
+        "cgg_f" => "F",
+        "rn_ohm" => "ohm",
+        "id_a" => "A",
+        "thd_percent" => "%",
+        "real_rad_s" | "imag_rad_s" => "rad/s",
+        "l_dbc_per_hz" => "dBc/Hz",
+        "phase_deg" | "phase_margin_deg" | "sigma_phase_deg" | "iq_phase_error_deg" => "deg",
+        "gain_db"
+        | "gain_margin_db"
+        | "nf_db"
+        | "nfmin_db"
+        | "sigma_db"
+        | "iq_gain_db"
+        | "blocker_gain_db"
+        | "blocker_compression_db" => "dB",
+        "input_dbm" | "pin_dbm" | "iip3_dbm" | "oip3_dbm" => "dBm",
+        "p_avail_w" | "p_dc_w" | "p_in_w" | "p_out_hb_w" | "p_out_pred_w" | "p_out_w" | "avg_w" => {
+            "W"
+        }
+        "flow_j" | "charge_j" | "total_j" => "J",
+        "run" | "point" | "index" | "step" | "harmonic" | "alter" | "count" | "trial" | "yield"
+        | "passed" => "1",
+        s if s.starts_with("v(") && s.ends_with(')') => "V",
+        s if s.starts_with("i(") && s.ends_with(')') => "A",
+        _ => return "null".into(),
+    };
+    quoted(unit)
+}
+fn table(columns: &str, rows: &str, bounded: bool, report: &Outcome) -> Result<String> {
+    let names = Json::new(columns, "columns").array(|j| j.string())?;
+    let cols = names
+        .iter()
+        .map(|s| format!(r#"{{"name":{},"unit":{}}}"#, quoted(s), unit(s)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let rows = array(rows)?;
+    let total = rows.len();
+    let truncated = bounded && total > 20;
+    let data = if truncated {
+        let failed: BTreeSet<_> = report
+            .checks
+            .iter()
+            .filter(|c| c.exit == Exit::Fail)
+            .filter_map(|c| c.point)
+            .collect();
+        let priority = |i: usize| {
+            failed.contains(&i)
+                || ["\"FAIL\"", "\"failed\"", "\"OPTIMISTIC\""]
+                    .iter()
+                    .any(|s| rows[i].contains(s))
+        };
+        (0..total)
+            .filter(|&i| priority(i))
+            .chain((0..total).filter(|&i| !priority(i)))
+            .take(20)
+            .map(|i| rows[i])
+            .collect::<Vec<_>>()
+            .join(",")
+    } else {
+        rows.join(",")
+    };
+    Ok(format!(
+        r#"{{"columns":[{cols}],"rows":[{data}],"total_rows":{total},"truncated":{truncated}}}"#
+    ))
+}
+fn run(
+    command: &str,
+    index: usize,
+    mut fields: Fields<'_>,
+    bounded: bool,
+    report: &Outcome,
+) -> Result<String> {
+    fields.remove("schema_version");
+    let analysis = quoted(if command == "sim" || command == "tran" {
+        "tran"
+    } else {
+        command
+    });
+    let analysis = fields.remove("analysis").unwrap_or(&analysis);
+    let coords = fields
+        .remove("coordinates")
+        .or_else(|| fields.remove("parameters"))
+        .unwrap_or("{}");
+    let mut metrics = Vec::new();
+    for key in ["measurements", "results"] {
+        if let Some(data) = fields.get(key) {
+            for (name, value) in object(data)? {
+                let u = if key == "measurements" {
+                    "null".into()
+                } else {
+                    unit(&name)
+                };
+                metrics.push(format!(
+                    r#"{{"name":{},"value":{value},"unit":{u}}}"#,
+                    quoted(&name)
+                ));
+            }
+        }
+    }
+    let table = match (fields.remove("columns"), fields.remove("rows")) {
+        (Some(cols), Some(rows)) => table(cols, rows, bounded, report)?,
+        _ => "null".into(),
+    };
+    fields.remove("index");
+    fields.remove("metrics");
+    fields.remove("table");
+    let other = entries(fields.iter().map(|(k, v)| (k, *v)));
+    let sep = if other.is_empty() { "" } else { "," };
+    Ok(format!(
+        r#"{{"analysis":{analysis},"index":{index},"coordinates":{coords},"metrics":[{}],"table":{table}{sep}{other}}}"#,
+        metrics.join(",")
+    ))
+}
+pub fn checks(text: &str) -> Result<&str> {
+    Ok(object(text)?.get("checks").copied().unwrap_or("[]"))
+}
+
+pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<String> {
+    let text = body.trim();
+    let mut runs = Vec::new();
+    let mut corner_checks = Vec::new();
+    let mut failed = BTreeSet::new();
+    let mut summary = r.fields.clone();
+    if text.starts_with('{') {
+        let mut fields = object(text)?;
+        if let Some(payload) = fields.get("payload").filter(|p| p.starts_with('{')) {
+            fields = object(payload)?;
+        }
+        fields.remove("schema_version");
+        fields.remove("schema");
+        fields.remove("command");
+        fields.remove("provenance");
+        fields.remove("zams_version");
+        if command == "study" && fields.contains_key("corners") {
+            for corner in array(fields.remove("corners").unwrap())? {
+                let corner = object(corner)?;
+                if let (Some(name), Some(items)) = (corner.get("name"), corner.get("runs")) {
+                    // Child point numbers are local to the corner. Rebase
+                    // them before ranking failures in the combined report.
+                    if let Some(checks) = corner.get("checks") {
+                        for check in array(checks)? {
+                            let mut check = object(check)?;
+                            let index;
+                            if let Some(local) = check.get("point").filter(|p| **p != "null") {
+                                let point = runs.len() + local.parse::<usize>()?;
+                                if check.get("status") == Some(&r#""FAIL""#) {
+                                    failed.insert(point);
+                                }
+                                index = point.to_string();
+                                check.insert("point".into(), &index);
+                            }
+                            corner_checks.push(format!(
+                                "{{{}}}",
+                                entries(check.iter().map(|(k, v)| (k, *v)))
+                            ));
+                        }
+                    }
+                    for item in array(items)? {
+                        let mut data = object(item)?;
+                        data.insert("corner".into(), name);
+                        runs.push(run("sim", runs.len(), data, bounded, r)?);
+                    }
+                }
+            }
+        }
+        if let Some(data) = fields.get("runs").filter(|d| d.starts_with('[')).copied() {
+            fields.remove("runs");
+            for item in array(data)? {
+                runs.push(run(command, runs.len(), object(item)?, bounded, r)?)
+            }
+        } else if fields.contains_key("columns") && fields.contains_key("rows")
+            || fields.contains_key("tstop")
+        {
+            runs.push(run(command, 0, std::mem::take(&mut fields), bounded, r)?)
+        }
+        for (k, v) in fields {
+            summary.insert(k, v.into());
+        }
+    } else if text.starts_with('[') && array(text).is_ok() {
+        summary.insert("items".into(), text.into());
+    } else if !text.is_empty() {
+        summary.insert("text".into(), quoted(text));
+    }
+    let total_rows = runs.len();
+    let truncated = bounded && total_rows > 20;
+    if truncated {
+        failed.extend(
+            r.checks
+                .iter()
+                .filter(|c| c.exit == Exit::Fail)
+                .filter_map(|c| c.point),
+        );
+        let mut indexed: Vec<_> = runs.into_iter().enumerate().collect();
+        indexed.sort_by_key(|(i, _)| !failed.contains(i));
+        runs = indexed.into_iter().take(20).map(|(_, run)| run).collect();
+    }
+    let mut checks: Vec<_> = r.checks.iter().collect();
+    checks.sort_by_key(|c| (c.point, &c.name, c.kind));
+    let checked = !corner_checks.is_empty() || r.checks.iter().any(|c| c.binding);
+    let checks = checks
+        .into_iter()
+        .map(|c| c.json())
+        .chain(corner_checks)
+        .collect::<Vec<_>>()
+        .join(",");
+    let summary = entries(summary.iter().map(|(k, v)| (k, v.as_str())));
+    Ok(format!(
+        r#"{{"schema":"zams.result/2","command":{},"status":"{}","exit_code":{},"provenance":{{"zams_version":"{}","threads":{}}},"summary":{{{summary}}},"runs":[{}],"total_rows":{total_rows},"truncated":{truncated},"checks":[{checks}],"diagnostics":[{}],"artifacts":[{}]}}"#,
+        quoted(command),
+        r.exit.status(checked),
+        r.exit as u8,
+        zams_cli::json_envelope::PACKAGE_VERSION,
+        r.threads.unwrap_or(1),
+        runs.join(","),
+        r.diagnostics.join(","),
+        r.artifacts.join(",")
+    ))
+}
+// Use the original number tokens and CSV quoting rules, including in
+// column labels such as v(out,ref). Never derive a file from the preview.
+fn csv(text: &str) -> Result<String> {
+    fn line(out: &mut String, row: &str) -> Result<()> {
+        for (i, token) in array(row)?.into_iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            if token.starts_with('"') {
+                let s = Json::new(token, "CSV string").string()?;
+                if s.contains([',', '"', '\r', '\n']) {
+                    out.push('"');
+                    out.push_str(&s.replace('"', "\"\""));
+                    out.push('"');
+                } else {
+                    out.push_str(&s);
+                }
+            } else if token != "null" {
+                out.push_str(token);
+            }
+        }
+        out.push('\n');
+        Ok(())
+    }
+    let fields = object(text)?;
+    let mut out = String::new();
+    line(
+        &mut out,
+        fields.get("columns").ok_or("missing CSV columns")?,
+    )?;
+    for row in array(fields.get("rows").ok_or("missing CSV rows")?)? {
+        line(&mut out, row)?;
+    }
+    Ok(out)
+}
+
+fn publish(command: &str, text: &str) -> Result<()> {
+    let (csv_files, json_files) = {
+        let mut r = outcome::report();
+        (
+            std::mem::take(&mut r.csv_files),
+            std::mem::take(&mut r.json_files),
+        )
+    };
+    let mut staged = vec![];
+    let exit = outcome::report().exit;
+    let complete = exit != Exit::Exec;
+    if !csv_files.is_empty()
+        && (matches!(exit, Exit::Ok | Exit::Fail | Exit::Inconclusive)
+            || (exit == Exit::Exec && matches!(command, "op" | "dc") && !text.is_empty()))
+    {
+        let data = csv(text)?;
+        for path in csv_files {
+            let path = regular_output_path(&path)?;
+            let mut dest = Destination::new(path.clone())?;
+            dest.file.write_all(data.as_bytes())?;
+            dest.file.flush()?;
+            outcome::artifact(&path, &dest.stage.0.join("plots.raw"), complete)?;
+            staged.push((path, dest));
+        }
+    }
+    if !json_files.is_empty() {
+        let doc = render(command, text, &outcome::report(), false)?;
+        for path in json_files {
+            let path = regular_output_path(&path)?;
+            let mut dest = Destination::new(path.clone())?;
+            writeln!(dest.file, "{doc}")?;
+            staged.push((path, dest));
+        }
+    }
+    crate::batch_plan::publish_staged(staged, |p| {
+        if regular_output_path(p)? != p {
+            return Err("output path changed".into());
+        }
+        Ok(())
+    })
+}
+
+pub fn finish(command: &str) -> String {
+    let (bytes, exit, artifacts) = {
+        let mut r = outcome::report();
+        (std::mem::take(&mut r.body), r.exit, r.artifacts.len())
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    if exit != Exit::Output {
+        if let Err(e) = publish(command, &text) {
+            let mut r = outcome::report();
+            r.artifacts.truncate(artifacts);
+            r.record(Exit::Output, &e.to_string());
+            let _ = writeln!(std::io::stderr(), "zams: {e}");
+        }
+    }
+    let mut r = outcome::report();
+    render(command, &text, &r, true).unwrap_or_else(|e| {
+        r.record(Exit::Exec, &e.to_string());
+        render(command, "", &r, true).expect("empty report")
+    })
+}
+
+#[test]
+fn panic_discards_unfinished_output() {
+    let mut r = Outcome::default();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.body.extend_from_slice(b"{");
+        panic!("test command panic")
+    }));
+    if result.is_err() {
+        r.internal_failure();
+    }
+    let doc = render("sim", std::str::from_utf8(&r.body).unwrap(), &r, true).unwrap();
+    let fields = object(&doc).unwrap();
+    assert_eq!(fields["exit_code"], "4");
+    assert!(fields["diagnostics"].contains("INTERNAL"));
+}
+
+#[test]
+fn truncation_never_hides_a_failure() {
+    let mut r = Outcome::default();
+    let mut check = outcome::Check::new("last", "assert", Exit::Fail);
+    check.point = Some(9999);
+    r.exit = r.exit.merge(check.exit);
+    r.checks.push(check);
+    let rows = (0..10000)
+        .map(|i| format!("[{i}]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let doc = render(
+        "dc",
+        &format!(r#"{{"columns":["temperature"],"rows":[{rows}]}}"#),
+        &r,
+        true,
+    )
+    .unwrap();
+    assert!(doc.contains(r#""unit":"degC""#));
+    assert!(doc.contains(r#""exit_code":1"#));
+    assert!(doc.contains(r#""rows":[[9999],[0]"#));
+    assert!(doc.contains(r#"[18]],"total_rows":10000,"truncated":true"#));
+}
+
+#[test]
+fn explicit_units_do_not_guess_parameter_suffixes() {
+    for (name, expected) in [
+        ("l_dbc_per_hz", Some("dBc/Hz")),
+        ("real_rad_s", Some("rad/s")),
+        ("v(out)_count", None),
+        ("gain_s", None),
+        ("v(x.out)", Some("V")),
+        ("temp", Some("degC")),
+        ("f0_hz", Some("Hz")),
+        ("rn_ohm", Some("ohm")),
+    ] {
+        assert_eq!(unit(name), expected.map_or("null".into(), quoted));
+    }
+}

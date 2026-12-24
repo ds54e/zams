@@ -30,6 +30,25 @@ zams wave query out.zwf --probe 'v(out)' --start 1u --end 1u
 zams wave find out.zwf --probe 'v(out)' --cross 0.5
 ```
 
+## NumPy output
+
+Use `zams deck.sp -o out.npy` or `zams wave export out.zwf --format npy --out out.npy`.
+Read a trace with `numpy.load("out.npy", allow_pickle=False)["v(out)"]`.
+Files use packed little-endian NumPy v1 records. Sweep coordinates and axes
+come first. AC signals are complex doubles, other fields are real doubles.
+Noise is power spectral density. Wave exports preserve stored real fields.
+Separate analyses with different schemas into different files.
+
+## Junction FETs
+
+Use `J1 d g s channel area=2 m=3` with
+`.model channel NJF(level=1 vto=-2 beta=1m lambda=0.01 cgs=5p cgd=3p)`.
+NJF and PJF support operating point, DC, AC, transient and small-signal
+noise. Area scales device geometry and M counts parallel devices. Supply
+`temp` in Celsius or `dtemp` as an offset. Instance `ic=vds,vgs` requires
+a grounded source. Use node `.ic` for floating sources. Sensitivity and
+level 2 are unsupported.
+
 ## Input grammar
 
 Start a SPICE file with a title. Use `0` for ground, `*` for a comment line, `+` for continuation and `.end` to finish. Write element name, ordered nodes, then value or model and parameters. A source current is positive from its first node to its second. Use `X` for a subcircuit instance and keep its terminal order identical to `.subckt`.
@@ -57,6 +76,8 @@ bias (top 0) vsource dc=1
 upper (top out) resistor r=r
 lower (out 0) resistor r=r
 ```
+
+See [Spectre and HSPICE examples](../crates/zams-cli/examples/commercial.md).
 
 ### Deck compatibility
 
@@ -232,7 +253,7 @@ From the example directory, `zams dc --netlist route.sp --parasitics route.spef 
 ## Recordings and restart
 
 - `sim --wave-out out.zwf` stores indexed XWF2 (requires `--probe` or a deck `.print`, `.save`, or `.probe` card; `.meas` alone selects no signals). `--wave-grid print` is the default; `accepted` includes initial bias and accepted solver endpoints (prefer in-deck `.meas tran` or `--wave-grid accepted` for tight crossing times). The grid also applies to `--raw-out`. [Query](cli.md#waveforms) returns samples. Zoom returns bounds and accepts an empty window.
-- Use `--raw-out out.raw` for SPICE3 binary plots, adding `--raw-ascii` for text. Direct `-o out.fst` requires a single transient trace. Choose RAW for multiple analyses.
+- Use `--raw-out out.raw` for SPICE3 binary plots, adding `--raw-ascii` for text. Direct `-o out.fst` requires a single transient trace. Use RAW for waveform plots and JSON for STB, XF and RF.
 - For one transient, `sim --save-state state.bin --save-at 1e-9` saves at the first accepted endpoint at or after the target. `--restart state.bin` emits samples strictly after it. Keep solver settings fixed.
 
 ### XWF2 file layout

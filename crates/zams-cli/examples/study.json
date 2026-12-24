@@ -1,0 +1,25 @@
+{
+  "schema": "zams.study/1",
+  "seed": 7,
+  "runs": 32,
+  "variation": "all",
+  "dut": "xdut",
+  "corners": [],
+  "temps": [27, 85],
+  "sets": {"supply": [0.95, 1.05]},
+  "tests": [
+    {
+      "name": "bias", "netlist": "study.sp", "analysis": "dc",
+      "capture": ["v(out)"], "calc": []
+    },
+    {
+      "name": "gain", "netlist": "study.sp", "analysis": "ac",
+      "capture": [{"name": "response", "kind": "complex", "probe": "v(out)"}],
+      "calc": [{"name": "gain_db", "op": "db", "input": "response"}]
+    }
+  ],
+  "specs": [
+    {"name": "midpoint", "test": "bias", "calc": "v(out)", "min": 0.4, "max": 0.6},
+    {"name": "passband", "test": "gain", "calc": "gain_db", "min": -7, "max": -5}
+  ]
+}

@@ -910,6 +910,10 @@ fn channel4(beta: Quad, lambda: Quad, u: Quad, vds: Quad) -> [Quad; 3] {
 }
 
 impl Mos1 {
+    pub(crate) fn op_bias(&self, x: &[f64]) -> (usize, f64, f64, f64) {
+        let b = self.bias(x);
+        (b.d, b.von + b.u, b.u, b.vds)
+    }
     fn bias(&self, x: &[f64]) -> Bias {
         let sign = self.sign();
         let vds = sign * (x[0] - x[2]);

@@ -1,0 +1,293 @@
+//! One invocation owns the result stream. Command writers can still stream
+//! CSV directly when no machine report was requested.
+use crate::{quoted, Result};
+use std::io::{self, Write};
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Exit {
+    #[default]
+    Ok = 0,
+    Fail = 1,
+    Usage = 2,
+    Input = 3,
+    Exec = 4,
+    Inconclusive = 5,
+    Output = 6,
+}
+impl Exit {
+    pub fn from_code(code: Option<i32>) -> Self {
+        match code {
+            Some(0) => Self::Ok,
+            Some(1) => Self::Fail,
+            Some(2) => Self::Usage,
+            Some(3) => Self::Input,
+            Some(5) => Self::Inconclusive,
+            Some(6) => Self::Output,
+            _ => Self::Exec,
+        }
+    }
+    pub fn merge(self, other: Self) -> Self {
+        let rank = |e| match e {
+            Self::Ok => 0,
+            Self::Inconclusive => 1,
+            Self::Fail => 2,
+            _ => 3,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+    pub fn status(self, checked: bool) -> &'static str {
+        match self {
+            Self::Ok if checked => "PASS",
+            Self::Ok => "COMPLETED",
+            Self::Fail => "FAIL",
+            Self::Inconclusive => "INCONCLUSIVE",
+            _ => "ERROR",
+        }
+    }
+    pub fn error(self, message: impl ToString) -> Box<dyn std::error::Error> {
+        Box::new(CliError(self, message.to_string()))
+    }
+}
+#[derive(Debug)]
+pub struct CliError(pub Exit, String);
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for CliError {}
+pub fn output(e: impl ToString) -> Box<dyn std::error::Error> {
+    Exit::Output.error(e)
+}
+pub fn input(e: impl ToString) -> Box<dyn std::error::Error> {
+    Exit::Input.error(e)
+}
+pub fn execution(e: impl ToString) -> Box<dyn std::error::Error> {
+    Exit::Exec.error(e)
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub struct Check {
+    pub name: String,
+    pub kind: &'static str,
+    pub binding: bool,
+    pub exit: Exit,
+    pub value: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub margin: Option<f64>,
+    pub unit: Option<&'static str>,
+    pub point: Option<usize>,
+    pub reason: Option<String>,
+}
+impl Check {
+    pub fn new(name: impl Into<String>, kind: &'static str, exit: Exit) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            exit,
+            binding: true,
+            value: None,
+            min: None,
+            max: None,
+            margin: None,
+            unit: None,
+            point: None,
+            reason: None,
+        }
+    }
+    pub fn json(&self) -> String {
+        use crate::json_number as n;
+        format!(
+            r#"{{"name":{},"kind":{},"status":"{}","binding":{},"value":{},"unit":{},"min":{},"max":{},"margin":{},"point":{},"t_s":null,"object":null,"reason":{}}}"#,
+            quoted(&self.name),
+            quoted(self.kind),
+            self.exit.status(true),
+            self.binding,
+            n(self.value),
+            self.unit.map_or("null".into(), quoted),
+            n(self.min),
+            n(self.max),
+            n(self.margin),
+            self.point.map_or("null".into(), |v| v.to_string()),
+            self.reason.as_deref().map_or("null".into(), quoted)
+        )
+    }
+}
+#[derive(Default)]
+pub struct Outcome {
+    pub exit: Exit,
+    pub checks: Vec<Check>,
+    pub diagnostics: Vec<String>,
+    pub artifacts: Vec<String>,
+    pub fields: std::collections::BTreeMap<String, String>,
+    pub threads: Option<usize>,
+    pub body: Vec<u8>,
+    pub sim_csv: bool,
+    pub json_files: Vec<std::path::PathBuf>,
+    pub csv_files: Vec<std::path::PathBuf>,
+}
+impl Outcome {
+    pub fn internal_failure(&mut self) {
+        self.exit = Exit::Exec;
+        self.body.clear();
+        self.diagnostic("INTERNAL", "error", "internal command panic");
+    }
+    pub fn diagnostic(&mut self, code: &str, severity: &str, message: &str) {
+        self.diagnostics.push(format!(r#"{{"code":{},"severity":{},"file":null,"line":null,"object":null,"t_s":null,"message":{},"hint":null}}"#,quoted(code),quoted(severity),quoted(message)));
+    }
+    pub fn record(&mut self, exit: Exit, message: &str) {
+        self.exit = self.exit.merge(exit);
+        let code = match exit {
+            Exit::Fail => "FAIL",
+            Exit::Usage => "USAGE",
+            Exit::Input if message.contains("MODEL_UNAVAILABLE:") => "MODEL_UNAVAILABLE",
+            Exit::Input => "INPUT",
+            Exit::Exec => "EXECUTION",
+            Exit::Output => "OUTPUT",
+            Exit::Inconclusive => "INCONCLUSIVE",
+            Exit::Ok => return,
+        };
+        self.diagnostic(code, "error", message)
+    }
+}
+struct Invocation {
+    json: bool,
+    phase: Mutex<Exit>,
+    report: Mutex<Outcome>,
+}
+static INVOCATION: OnceLock<Invocation> = OnceLock::new();
+pub fn start(json: bool, threads: Option<usize>) {
+    let _ = INVOCATION.set(Invocation {
+        json,
+        phase: Mutex::new(Exit::Usage),
+        report: Mutex::new(Outcome {
+            threads,
+            ..Default::default()
+        }),
+    });
+}
+pub fn active() -> bool {
+    INVOCATION.get().is_some()
+}
+pub fn json() -> bool {
+    INVOCATION.get().is_some_and(|s| s.json)
+}
+pub fn phase(e: Exit) {
+    if let Some(s) = INVOCATION.get() {
+        *s.phase.lock().unwrap_or_else(|e| e.into_inner()) = e;
+    }
+}
+pub fn classify(e: &(dyn std::error::Error + 'static)) -> Exit {
+    if let Some((stability, _)) = crate::orbit_diagnostic(&e.to_string()) {
+        return if stability == "UNSTABLE" {
+            Exit::Exec
+        } else {
+            Exit::Inconclusive
+        };
+    }
+    if let Some(e) = e.downcast_ref::<CliError>() {
+        return e.0;
+    }
+    if e.downcast_ref::<crate::cosim::TrialCircuitError>()
+        .is_some_and(|e| e.numerical())
+    {
+        return Exit::Exec;
+    }
+    if e.downcast_ref::<io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::StorageFull
+                | io::ErrorKind::WriteZero
+                | io::ErrorKind::QuotaExceeded
+        )
+    }) {
+        return Exit::Output;
+    }
+    let phase = INVOCATION.get().map_or(Exit::Usage, |s| {
+        *s.phase.lock().unwrap_or_else(|e| e.into_inner())
+    });
+    if phase == Exit::Usage && e.is::<io::Error>() {
+        Exit::Input
+    } else {
+        phase
+    }
+}
+pub fn report() -> std::sync::MutexGuard<'static, Outcome> {
+    INVOCATION
+        .get()
+        .expect("CLI initialized")
+        .report
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+pub fn check(check: Check) {
+    if INVOCATION.get().is_none() {
+        return;
+    }
+    let mut r = report();
+    if check.binding {
+        r.exit = r.exit.merge(check.exit);
+    }
+    if json() {
+        r.checks.push(check);
+    }
+}
+pub fn field(key: &str, value: String) {
+    if json() {
+        report().fields.insert(key.into(), value);
+    }
+}
+pub fn artifact(path: &std::path::Path, source: &std::path::Path, complete: bool) -> Result<()> {
+    if json() {
+        let bytes = source.metadata()?.len();
+        let hash = zams_cli::pdk_install::sha256_file(source)?;
+        let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("data");
+        report().artifacts.push(format!(
+            r#"{{"path":{},"format":{},"bytes":{bytes},"sha256":"{hash}","complete":{complete}}}"#,
+            quoted(&path.to_string_lossy()),
+            quoted(ext)
+        ));
+    }
+    Ok(())
+}
+
+pub struct Writer;
+pub fn stdout() -> Writer {
+    Writer
+}
+impl Write for Writer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if json() {
+            report().body.extend_from_slice(data);
+            Ok(data.len())
+        } else {
+            io::stdout().write(data)
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if json() {
+            Ok(())
+        } else {
+            io::stdout().flush()
+        }
+    }
+}
+
+#[test]
+fn exit_rank_all_pairs() {
+    use Exit::*;
+    let all = [Ok, Inconclusive, Fail, Usage, Input, Exec, Output];
+    for (i, &a) in all.iter().enumerate() {
+        for (j, &b) in all.iter().enumerate() {
+            assert_eq!(a.merge(b), if i >= 3 || i >= j { a } else { b });
+        }
+    }
+}

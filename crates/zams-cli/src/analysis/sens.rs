@@ -117,7 +117,9 @@ pub(crate) fn solve(
                 .ok_or("noise sensitivity requires .noise or --probe")?
                 .resolve_output(c)?
         };
-        return Ok(c.noise_sensitivity(&grid, output, None, &Backend::Auto)?);
+        return c
+            .noise_sensitivity(&grid, output, None, &Backend::Auto)
+            .map_err(crate::outcome::execution);
     }
     let grid = ac
         .then(|| lti::prepare_sweep(deck, "sens", flags))
@@ -130,9 +132,11 @@ pub(crate) fn solve(
         resolve_output(deck, c)?
     };
     let result = if let Some(grid) = grid {
-        c.ac_sensitivity(&grid, output, &Backend::Auto)?
+        c.ac_sensitivity(&grid, output, &Backend::Auto)
+            .map_err(crate::outcome::execution)?
     } else {
-        c.dc_sensitivity(output, &Backend::Auto)?
+        c.dc_sensitivity(output, &Backend::Auto)
+            .map_err(crate::outcome::execution)?
     };
     Ok(result)
 }
@@ -376,7 +380,10 @@ fn transient(
         return Err("no supported transient sensitivity parameters".into());
     }
     let has_mos1 = c.transient_mos1_names().next().is_some();
-    let mut sim = deck.resistances(&c)?.start(c, config, vec![])?;
+    let mut sim = deck
+        .resistances(&c)?
+        .start(c, config, vec![])
+        .map_err(crate::outcome::execution)?;
     let (gradients, used) = if request.schedule.is_some() || has_mos1 {
         // MOS1 model axes use the terminal adjoint's own full-tape path
         // (all accepted stages retained, no checkpoint replay).
@@ -385,19 +392,24 @@ fn transient(
             .unwrap_or(CheckpointSchedule::new(usize::MAX)?);
         let result = checkpointed_transient_sensitivity_with_mos1(
             &mut sim, stop, output, &params, schedule, &mos1,
-        )?;
+        )
+        .map_err(crate::outcome::execution)?;
         (
             result.gradients,
             request.schedule.map_or(0, |_| result.peak_checkpoints),
         )
     } else {
-        let tape = AdjointTape::record(&mut sim, stop)?;
+        let tape = AdjointTape::record(&mut sim, stop).map_err(crate::outcome::execution)?;
         let mut objective = vec![vec![0.; sim.x.len()]; tape.samples().len()];
         *objective
             .last_mut()
             .and_then(|row| row.get_mut(output.0))
             .ok_or("invalid transient sensitivity output")? = 1.;
-        (tape.stage_gradient(&objective, &params, workers)?, 0)
+        (
+            tape.stage_gradient(&objective, &params, workers)
+                .map_err(crate::outcome::execution)?,
+            0,
+        )
     };
     // The number of accepted steps (and thus the peak) can vary by sweep point.
     let metadata = table.json.then_some("checkpoints_used");

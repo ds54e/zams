@@ -415,6 +415,25 @@ impl Drop for Scratch {
 }
 
 pub(crate) fn ngspice_binary(explicit: Option<&Path>) -> Result<PathBuf> {
+    let candidate = find_ngspice(explicit)?;
+    if candidate.canonicalize()? == env::current_exe()?.canonicalize()?
+        || std::process::Command::new(&candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| {
+                [out.stdout, out.stderr].iter().any(|b| {
+                    String::from_utf8_lossy(b)
+                        .to_ascii_lowercase()
+                        .contains("zams ")
+                })
+            })
+    {
+        return Err("ngspice verification requires an independent simulator, found Zams".into());
+    }
+    Ok(candidate)
+}
+
+fn find_ngspice(explicit: Option<&Path>) -> Result<PathBuf> {
     let bundled = env_compat::bundled_ngspice(&osdi_dir(explicit)?);
     if bundled.is_file() || explicit.is_some() || env_compat::OSDI_DIR.get().is_some() {
         return bundled

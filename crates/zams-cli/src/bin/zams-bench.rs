@@ -1,6 +1,9 @@
 //! Public benchmarks. Build both executables with scripts/zams-bench.sh.
 #[path = "bench/corpus.rs"]
 mod corpus;
+#[cfg(all(test, unix))]
+#[path = "../../tests/support/executable.rs"]
+mod executable;
 #[cfg(test)]
 #[path = "../../../zams-solve/tests/support/json.rs"]
 mod json;

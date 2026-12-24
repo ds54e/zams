@@ -73,7 +73,7 @@ Initial DC Norton coefficients must match within `1e-15 + 1e-12 * max(abs(declar
 | v2 settings | Numeric `vdd` (positive volts), numeric `vss` (0), `r_on`, `r_off` (positive finite Ω), `t_rise`, `t_fall` (seconds), `mode` (auto, logic, real, norton_net) or boolean `norton_net`, string `rz` such as `"inf"` |
 | `auto_connect` | Boolean, default false. For automatic matching use a single deck with resolvable digital port names |
 | `connectmodules`, `vams` | Array of map-relative Verilog-AMS paths for named connectmodules. `vams` entries take `island` with `typed` and `top` or `driver` and `module` |
-| `timing_checks` | Array of `name`, `data` and `clock` objects. Set `setup_ps`, `hold_ps` and rising or falling `clock_edge` and `data_edge` |
+| `timing_checks` | See [binding limits and report-only checks](cosim-checks.md) |
 | Measurement inputs | `jitter` with `node` and `period_ps`, `adc_spectrum` with `code`, `strobe`, `samples` and coherent odd `bin`, `power_rails` array with `name`, `node` and `branch` |
 
 Map at least one port or measurement. A manual v1 example follows.
@@ -389,9 +389,9 @@ Verilator separately.
 In GitHub Actions, opt in to install companion runners with the CLI.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.21.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.22.0
   with:
-    version: v0.21.0
+    version: v0.22.0
     cosim-runners: 'true'
 ```
 

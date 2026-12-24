@@ -1,5 +1,7 @@
 //! Cross-command regressions for the v0.15.1 CLI execution plan.
 #![forbid(unsafe_code)]
+#[path = "support/analysis_command.rs"]
+mod analysis_command;
 #[path = "support/test_dir.rs"]
 mod test_dir;
 use std::{fs, path::PathBuf, process::Command};
@@ -22,7 +24,8 @@ impl Bench {
         let output = Command::new(env!("CARGO_BIN_EXE_zams"))
             .current_dir(&self.0)
             .env_remove("ZAMS_NGSPICE_COMPAT")
-            .args(args)
+            .args(analysis_command::args(args[0]))
+            .args(&args[1..])
             .output()
             .unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
@@ -151,9 +154,10 @@ fn ordered_batch_executes_transfer_sensitivity_and_fourier() {
         "{result}"
     );
     assert_eq!(b.text("case.raw").matches("Plotname:").count(), 5);
+    b.deck("* stability\nV1 in out 0\nR1 in 0 1k\nR2 out 0 1k\n.stb v1 lin 1 1 1");
+    b.ok(&["case.ckt"]);
     for bad in [
         ".pz out 0 in 0 vol pz",
-        ".stb v1 lin 1 1 1",
         ".control\nac lin 1 1 1\nmeas tran bad max v(out)\n.endc",
     ] {
         b.deck(&format!("{DIVIDER}\n.op\n{bad}"));

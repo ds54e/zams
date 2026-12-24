@@ -1,6 +1,6 @@
 use crate::deck::load_transient_deck;
 use crate::deck::LoadedDeck;
-use crate::{number, parse_flags_with, quoted, Result};
+use crate::{number, parse_flags_with, quoted, Exit, Result};
 use std::io::Write as _;
 use std::path::Path;
 use zams_solve::{Circuit, SoaPeak};
@@ -15,10 +15,10 @@ enum Kind {
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Monitor {
-    pub probe: String,
-    pub origin: Option<zams_solve::SourceLine>,
+    pub(super) probe: String,
     limit: f64,
-    pub assertion: bool,
+    pub(super) assertion: bool,
+    pub(super) origin: Option<zams_solve::SourceLine>,
     kind: Kind,
 }
 
@@ -37,9 +37,9 @@ impl Monitor {
         }
         Ok(Self {
             probe,
-            origin: None,
             limit,
             assertion,
+            origin: None,
             kind,
         })
     }
@@ -96,8 +96,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         },
     )?
     else {
-        writeln!(std::io::stdout(),
-            "Usage: zams soa --netlist FILE [--probe EXPR --limit X]... [--typed-vams FILE [--top MODULE]]
+        writeln!(crate::outcome::stdout(),
+            "Usage: zams sim --soa --netlist FILE [--probe EXPR --limit X]... [--typed-vams FILE [--top MODULE]]
 Use .assert EXPR LIMIT for mandatory checks (also max=V or min=V).
 --aging FILE --thermal-history FILE compares fresh and aged stresses.
 BTI recovery is unmodeled. See docs/reliability.md for parameters and units.
@@ -111,6 +111,7 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
     if probes.len() != limits.len() {
         return Err("soa requires one --limit per --probe".into());
     }
+    crate::outcome::phase(crate::Exit::Input);
     let deck = load_transient_deck(
         Path::new(flags.get("--netlist").ok_or("missing --netlist")?),
         &flags,
@@ -142,63 +143,110 @@ One monitor prints a JSON object. Multiple monitors print an ordered JSON array.
     if requested.is_empty() {
         return Err("expected .soa, .assert or --probe and --limit".into());
     }
-    let (report, failed) = evaluate(&deck, deck.circuit()?, &requested, None)?;
-    writeln!(std::io::stdout(), "{report}")?;
-    failed.check()
+    let (report, failed) = evaluate(&deck, deck.circuit()?, &requested, None, Scope::Point(0))?;
+    writeln!(crate::outcome::stdout(), "{report}")?;
+    verdict(failed)
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Verdict {
-    #[default]
-    Pass,
-    Unknown,
-    Violated,
-}
-
-#[derive(Debug)]
-pub(super) struct AssertionError(&'static str);
-
-impl std::fmt::Display for AssertionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+fn verdict(failed: Option<(&Monitor, Exit)>) -> Result<()> {
+    if let Some((assertion, exit)) = failed {
+        return Err(exit.error(crate::front::located_at(
+            assertion.origin.as_ref(),
+            ".assert violated or UNKNOWN",
+        )));
     }
+    Ok(())
 }
 
-impl std::error::Error for AssertionError {}
+#[derive(Clone, Copy)]
+pub(super) enum Scope {
+    Point(usize),
+    Batch(usize),
+    Trial(usize),
+    // Campaign workers also solve padding, pilot and spot-check trials.
+    // Only the ordered ledger reduction may publish their verdicts.
+    Campaign,
+}
 
-impl Verdict {
-    pub fn check(self) -> Result<()> {
-        match self {
-            Self::Pass => Ok(()),
-            Self::Unknown => Err(AssertionError(".assert UNKNOWN").into()),
-            Self::Violated => Err(AssertionError(".assert violated").into()),
+pub(super) fn validate_assertions(
+    deck: &LoadedDeck,
+    circuit: &Circuit,
+    has_tran: bool,
+) -> Result<()> {
+    for monitor in deck.soa.iter().filter(|m| m.assertion) {
+        let origin = monitor.origin.as_ref();
+        if !has_tran {
+            return Err(
+                crate::front::located_at(origin, ".assert or .biaschk requires .tran").into(),
+            );
+        }
+        deck.resolve_pair(&monitor.probe, circuit)
+            .map_err(|e| crate::front::located_at(origin, e))?;
+    }
+    Ok(())
+}
+
+pub(super) fn reject_cosim_assertions(deck: &LoadedDeck) -> Result<()> {
+    // A standalone transient would omit feedback from the digital engine.
+    if let Some(monitor) = deck.soa.first() {
+        let card = if monitor.assertion {
+            ".assert or .biaschk"
+        } else {
+            ".soa"
+        };
+        return Err(Exit::Input.error(crate::front::located_at(
+            monitor.origin.as_ref(),
+            format!("{card} is unsupported in cosim on coupled waveforms"),
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn check_assertions(deck: &LoadedDeck, scope: Scope) -> Result<()> {
+    assess(deck, scope).map(drop)
+}
+
+pub(super) fn assess(deck: &LoadedDeck, scope: Scope) -> Result<Option<(bool, String)>> {
+    if deck.soa.iter().any(|m| m.assertion) {
+        let circuit = deck.circuit()?;
+        validate_assertions(deck, &circuit, deck.tran.is_some())?;
+        crate::sim::noise::reject_unsupported(deck, ".assert")?;
+        let (report, failed) = evaluate(deck, circuit, &deck.soa, None, scope)?;
+        if let Err(error) = verdict(failed) {
+            match scope {
+                // Direct analyses keep collecting outputs and all binding checks.
+                Scope::Point(_) | Scope::Batch(_) => {
+                    let _ = writeln!(std::io::stderr(), "{error}\n{report}");
+                    return Ok(Some((failed.unwrap().1 == Exit::Fail, report)));
+                }
+                // The trial writer emits diagnostics in trial order.
+                Scope::Trial(_) => {
+                    let exit = crate::outcome::classify(error.as_ref());
+                    return Err(exit.error(format!("{error}\n{report}")));
+                }
+                Scope::Campaign => return Err(error),
+            }
         }
     }
+    Ok(None)
 }
 
-pub(super) fn assess(deck: &LoadedDeck, advisory: bool) -> Result<(String, Verdict)> {
-    if deck.soa.iter().any(|m| advisory || m.assertion) {
-        crate::sim::noise::reject_unsupported(deck, ".assert/.soa")?;
-        evaluate(deck, deck.circuit()?, &deck.soa, None)
-    } else {
-        Ok((String::new(), Verdict::Pass))
+pub(super) fn batch(deck: &LoadedDeck, point: usize) -> Result<String> {
+    crate::sim::noise::reject_unsupported(deck, ".soa")?;
+    let (report, failed) = evaluate(deck, deck.circuit()?, &deck.soa, None, Scope::Batch(point))?;
+    if let Err(error) = verdict(failed) {
+        let _ = writeln!(std::io::stderr(), "{error}\n{report}");
     }
+    Ok(report)
 }
 
-pub(super) fn check_assertions(deck: &LoadedDeck) -> Result<()> {
-    let (report, verdict) = assess(deck, false)?;
-    if verdict != Verdict::Pass {
-        let _ = writeln!(std::io::stderr(), "{report}");
-    }
-    verdict.check()
-}
-
-fn evaluate(
+fn evaluate<'a>(
     deck: &LoadedDeck,
     c: Circuit,
-    monitors: &[Monitor],
+    monitors: &'a [Monitor],
     mut aging: Option<&mut aging::Exposure>,
-) -> Result<(String, Verdict)> {
+    scope: Scope,
+) -> Result<(String, Option<(&'a Monitor, Exit)>)> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
     let mut pairs = monitors
         .iter()
@@ -221,7 +269,8 @@ fn evaluate(
     }
     let resistances = deck.resistances(&c)?;
     let dc_start = !deck.uic && resistances.is_empty();
-    let mut sim = crate::sim::start_transient(deck, c, deck.transient_config()?, &resistances)?;
+    let mut sim = crate::sim::start_transient(deck, c, deck.transient_config()?, &resistances)
+        .map_err(crate::outcome::execution)?;
     // The solver owns the SOA step loop. Check its underlying trajectory
     // before reporting peaks, then replay from the same initial state.
     if !resistances.is_empty() {
@@ -233,19 +282,20 @@ fn evaluate(
         sim.peak_soa_batch(
             &pairs.iter().map(|&(p, n, _)| (p, n)).collect::<Vec<_>>(),
             stop,
-        )?
+        )
     } else {
         sim.peak_soa_with(&pairs, stop, |step| {
             if let Some(a) = aging.as_mut() {
                 a.accept(step)?;
             }
             Ok(())
-        })?
-    };
+        })
+    }
+    .map_err(crate::outcome::execution)?;
     if let Some(a) = aging {
         a.time_resolved = peaks[monitors.len()..].iter().all(|p| p.time_resolved);
     }
-    let mut failed = Verdict::Pass;
+    let mut failed = None;
     let reports = monitors
         .iter()
         .zip(peaks)
@@ -262,12 +312,32 @@ fn evaluate(
             if m.kind == Kind::Min {
                 peak.value = -peak.value;
             }
-            if m.assertion {
-                if m.exceeds(peak.value) {
-                    failed = Verdict::Violated;
-                } else if !peak.time_resolved && !bounded {
-                    failed = failed.max(Verdict::Unknown);
-                }
+            let exit = if m.exceeds(peak.value) {
+                crate::Exit::Fail
+            } else if (!peak.time_resolved && !bounded) || !peak.value.is_finite() {
+                crate::Exit::Inconclusive
+            } else {
+                crate::Exit::Ok
+            };
+            let mut check = crate::outcome::Check::new(
+                &m.probe,
+                if m.assertion { "assert" } else { "soa" },
+                exit,
+            );
+            check.binding = m.assertion || !matches!(scope, Scope::Batch(_));
+            check.unit = Some(if m.probe.starts_with('i') { "A" } else { "V" });
+            check.value = Some(peak.value);
+            if m.kind == Kind::Min {
+                check.min = Some(m.limit)
+            } else {
+                check.max = Some(m.limit)
+            }
+            if m.assertion && exit != Exit::Ok && (failed.is_none() || exit == Exit::Fail) {
+                failed = Some((m, exit));
+            }
+            if let Scope::Point(i) | Scope::Batch(i) | Scope::Trial(i) = scope {
+                check.point = Some(i);
+                crate::outcome::check(check);
             }
             m.report(peak, bounded)
         })

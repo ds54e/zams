@@ -570,7 +570,10 @@ Supply (vdd 0) vsource dc=1
         "12",
     ];
     let cold = success(b.run(&[&["cosim"][..], flags].concat()));
-    let csv = success(b.run(&[&["mc", "--analysis", "cosim", "--runs", "8"][..], flags].concat()));
+    let csv = super::expect_code(
+        b.run(&[&["mc", "--analysis", "cosim", "--runs", "8"][..], flags].concat()),
+        5,
+    );
     let rows = csv
         .lines()
         .skip(1)

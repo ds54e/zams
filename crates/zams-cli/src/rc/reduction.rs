@@ -11,7 +11,7 @@ use zams_solve::ticer::{reduce, Branch, Edge, Verification};
 
 const INLINE_REDUCTION_RTOL: f64 = 1e-4;
 
-const HELP: &str = "Usage: zams rc --netlist FILE.dspf|FILE.spef [--reduce OUT.dspf [OPTIONS]]
+const HELP: &str = "Usage: zams pdk rc --netlist FILE.dspf|FILE.spef [--reduce OUT.dspf [OPTIONS]]
 Without --reduce, report node, resistor and capacitor counts.
 
   --reduce FILE.dspf  Write a port-preserving reduced extraction
@@ -489,7 +489,7 @@ pub(super) fn merge_parallel(edges: &mut Vec<Edge>) {
 }
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
-    run_to(args, std::io::stdout())
+    run_to(args, crate::outcome::stdout())
 }
 
 fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
@@ -513,7 +513,7 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
         if let Some(option) = flags.keys().find(|key| *key != "--netlist") {
             return Err(format!("{option} requires --reduce").into());
         }
-        let n = Network::read(path, Import::Inspect)?;
+        let n = Network::read(path, Import::Inspect).map_err(crate::outcome::input)?;
         // Aliases retain their spelling for lookup, but share an electrical node.
         let aliases = n.aliases.iter().filter(|(id, target)| id != target).count();
         writeln!(

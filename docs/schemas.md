@@ -1,10 +1,7 @@
 # Agent CLI JSON contracts
 
-Each report is one UTF-8 JSON object followed by a newline on stdout. Read
-stderr separately for human diagnostics. Verify the command and its numeric
-`schema_version` or exact `schema` string before reading fields. A change to a
-field's meaning or type requires a new schema version. Consumers should ignore
-additional fields. See the [v1 contract](contract-v1.md) for other commands.
+Use [zams.result/2](contract-v1.md) with `--json`. Command-specific fields below
+are under `summary`. Read the top-level status and exit code first.
 
 ## Deck compatibility
 
@@ -13,10 +10,10 @@ zams compat amplifier.scs --json
 ```
 
 Use trusted decks. Checking sweep points can load native OSDI libraries.
-The report uses `schema_version: 1`. Its `dialect` is `spectre`, `hspice`,
+The `dialect` is `spectre`, `hspice`,
 `ltspice` or `spice`. A `status` of `supported` (exit 0) means validation
-succeeded without solving. An `unsupported` report exits 1. An unreadable
-root deck exits 2 with a `zams.result/1` error report containing an empty
+succeeded without solving. An `unsupported` report exits 3. An unreadable
+root deck exits 3 with a `zams.result/2` error report containing an empty
 `runs` array and a diagnostic naming the file.
 
 `supported_idioms` lists recognized features. `unsupported_count` counts
@@ -33,11 +30,8 @@ zams wave summary out.zwf --json
 zams wave summary out.zwf --signals 'v(in),v(out)' --from 1u --to 4u --max-signals 2 --json
 ```
 
-The report includes `schema_version: 1` and `status` (`PASS` on success or `ERROR` on failure).
-The input is an indexed Zams recording (`.zwf` or `.xwf2`). RAW is an export
-format. Summary emits JSON by default. Use `--json` to receive JSON on errors
-too. Exit 1 returns `error` and `schema` for invalid files, unknown signals,
-invalid options or empty windows. Exit 0 returns the following fields.
+The input is an indexed Zams recording. Invalid options exit 2.
+Invalid recordings and empty windows exit 3. On success, read these fields.
 
 | Field | Meaning |
 | --- | --- |
@@ -80,7 +74,7 @@ zams why deck.sp --live --json
 zams why --netlist deck.sp --analysis tran --time 2u --live --format json
 ```
 
-Both JSON flags emit `schema_version: 1` alongside `schema: zams.why/1`.
+Use the common JSON result for live diagnostics.
 By default a live run executes every
 active `.op`, `.dc`, `.tran`, `.ac` and `.noise` analysis. With none of these
 cards, it solves the DC operating point. Use `--analysis` to select one
@@ -91,8 +85,8 @@ return `refusal`. Static text inspection alone cannot establish a pass.
 | `status` | Exit | Meaning |
 | --- | --- | --- |
 | `pass` | 0 | All requested solves completed. `causes` is empty. |
-| `fail` | 1 | The deck failed to elaborate, violated a constraint or failed a solve. |
-| `refusal` | 1 | Input, usage, unsupported analysis or resource limits blocked the requested check. |
+| `fail` | 3 or 4 | The deck failed to elaborate, violated a constraint or failed a solve. |
+| `refusal` | 2 or 3 | Input, usage, unsupported analysis or resource limits blocked the requested check. |
 
 On failure or refusal, `causes` contains one to three entries, in rank order.
 Each entry has an integer `rank` starting at 1, a `category`, a numeric

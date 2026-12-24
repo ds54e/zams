@@ -2,7 +2,7 @@
 
 ## Install
 
-Linux binaries for `x86_64` and `aarch64` require `glibc 2.28+` (Ubuntu 20.04+, Debian 10+, RHEL 8+, or AlmaLinux 8+). This installer checks the archive’s SHA-256 before extraction. `ZAMS_INSTALL_DIR` defaults to `$HOME/.local/bin`.
+Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 10+, RHEL 8+, or AlmaLinux 8+). The installer verifies SHA-256 before extraction. `ZAMS_INSTALL_DIR` defaults to `$HOME/.local/bin`.
 
 ```bash
 (
@@ -10,7 +10,7 @@ Linux binaries for `x86_64` and `aarch64` require `glibc 2.28+` (Ubuntu 20.04+, 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.21.0
+  tag=v0.22.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -24,11 +24,12 @@ Linux binaries for `x86_64` and `aarch64` require `glibc 2.28+` (Ubuntu 20.04+, 
 )
 ```
 
-If `zams` is not found afterwards, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or invoke the full binary path. Windows (`x86_64`): download `zams-v0.21.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.21.0), verify with `Get-FileHash`, extract `zams.exe`, and add its folder to `PATH`.
+If needed, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or use the full binary path.
 
-On Apple silicon, download `zams-<tag>-macos-aarch64.tar.gz` (CLI only). Check `shasum -a 256` against `SHA256SUMS` before extracting `zams`.
-
-To build from source, run `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`. GitHub Actions: [`.github/actions/setup-zams/action.yml`](../.github/actions/setup-zams/action.yml) with `version: v0.21.0`.
+- On Windows (`x86_64`), get `zams-v0.22.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.22.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
+- On Apple silicon, verify `zams-<tag>-macos-aarch64.tar.gz` (CLI only) against `SHA256SUMS` with `shasum -a 256` before extracting `zams`.
+- Build from source with `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
+- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.22.0`.
 
 ## Do this first
 
@@ -40,23 +41,23 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.21.0` and a 1 V divider. Use `zams my_circuit.sp --json` for machine-readable output. For `sim` with `--wave-out`, `--plot-out` or `--verify-ngspice`, pass `--probe 'v(out)'` unless `.print`, `.save` or `.probe` selects signals. `.meas` alone selects none. Check [CLI help](cli-help.txt) and nested commands such as `zams mismatch dc --help`. Some banners use legacy names.
+Expect `zams 0.22.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out`, `--plot-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check [CLI help](cli-help.txt) and nested help (`zams mismatch dc --help`).
 
-`sim --threads` accepts 1–256 (default 1) or `auto` for up to 8 CPUs. `--profile` reports the budget as `sim threads=N`.
+`sim --threads` takes 1–256 (default 1) or `auto` (up to 8 CPUs). `--profile` shows `sim threads=N`.
 
-`zams sim --step-ladder sqrt2` uses two steps per octave and promotes one level after three accepted steps in a row with normalized error at most 0.28. Error checks and breakpoints still apply. Fixed linear circuits, including RLC networks and controlled or floating voltage sources, can reuse sparse LU when the integration coefficient matches exactly. Keep the same policy on restart. The default follows `--reduced-newton`. Use `--step-ladder on` for eight levels per octave.
+`zams sim --step-ladder sqrt2` uses two levels per octave and advances after three consecutive accepted steps with normalized error ≤0.28. Error checks and breakpoints still apply. Fixed linear circuits (including RLC networks and controlled or floating voltage sources) can reuse sparse LU for identical integration coefficients. Keep the policy on restart. The default follows `--reduced-newton`. Use `--step-ladder on` for eight levels per octave.
 
-## 27 primary commands
+## 23 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
 | Verify installation | `demo` | In-memory divider and RC |
 | Bias and time | `op`, `dc` (`--tf`, `--gm-id`), `sim` (`--soa`) | [Deck syntax and outputs](netlists.md) |
-| Linearize and drive | `ac` (`--xf`, `--pz`), `xf`, `pz`, `noise`, `stb`, `rf`, `sp` | [Analyses](analyses.md) |
-| Periodic and harmonic analyses | `hb`, `pss`, `pac`, `pnoise` | [Analyses](analyses.md) |
+| Linearize and drive | `ac` (`--xf`, `--pz`), `noise`, `stb`, `rf`, `pss` (`--pac`, `--pnoise`), `hb`, `sp` | [Analyses](analyses.md) |
 | Characterize cells | `char` | [Liberty and IBIS](analyses.md#cell-characterization) |
 | Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
-| Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `pvt` | [Variation and yield](analyses.md#variation-and-yield) |
+| Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `study sim/pss/mc` | [Variation and yield](analyses.md#variation-and-yield) |
+| Share Monte Carlo draws | `study` | [Study examples](../crates/zams-cli/examples/study.md) |
 | Couple domains | `cosim` | [HDL and pins](cosim.md) |
 | Diagnose and compare | `compat`, `why`, `check` | [Dialect compatibility](netlists.md#deck-compatibility), static inspection, live solve, reference comparison |
 | Process recordings | `wave` | [Offline queries](#waveforms) |
@@ -64,7 +65,7 @@ Expect `zams 0.21.0` and a 1 V divider. Use `zams my_circuit.sp --json` for mach
 
 Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote probes such as `'v(out),i(Vin)'` to protect parentheses. Direct `zams circuit.sp` runs the deck analyses in order. Use `zams -b -r plots.raw circuit.sp` for batch output.
 
-See the [v1.0 compatibility contract](contract-v1.md) and [agent JSON contracts](schemas.md) for `zams wave summary FILE.zwf --json` and `zams why DECK --live --json`.
+See the [current CLI and JSON reference](contract-v1.md) and [agent JSON contracts](schemas.md) for `zams wave summary FILE.zwf --json` and `zams why DECK --live --json`.
 
 ## Presets and accuracy
 
@@ -80,22 +81,15 @@ With adaptive reduced Newton and no noise, mx scales the step ceiling by six. It
 
 ## Output schemas and exits
 
-| Invocation | JSON contract | Exit codes |
-| --- | --- | --- |
-| `zams demo --json`, `zams circuit.sp --json` | `"schema": "zams.result/1"` with `zams_version`, `command`, `inputs`, `effective.batch`, `runs`, `diagnostics` | Direct deck returns 0 success, 2 usage, 3 deck, 4 solve, 5 output write |
-| `zams op --netlist bias.sp --format json` and analysis tables | `"schema_version": 1` with ordered `columns` and `rows` | Generally 0 success or 1 failure. Check the selected mode |
-| `zams sim --netlist rc.sp --json-out -` | Version 1 report, stepped output wraps `runs`. A file destination retains CSV on stdout | Check status even if results exist |
-| `zams check --manifest cases.json --json` | Version 1 summary with `passed`, `total`, `failed`, `cases`. Unmeasured gates are null | 0 PASS or COMPLETED, 1 FAIL, 2 usage/input, 5 INCONCLUSIVE |
-| `zams check --sta-paths paths.json --sdf measured.sdf` | [Frozen OpenSTA paths](sta-paths.md) with standalone ngspice gates, `zams.sta_paths/1` | 0 PASS, 1 FAIL, 2 usage/input, 5 INCONCLUSIVE |
-| `mc --min-yield` | Summary with `min_yield_pct` | 1 below target, 2 invalid target |
-
-Direct runs contain `analysis`, `points`, `measurements` and `coordinates`. Missing measurements can leave nulls and a nonzero exit after output. Match table columns by name and unit. Never interpret null as zero. See the [report fixtures](../crates/zams-cli/tests/schema_v1/README.md).
-
-If `compat --json` cannot read the root deck or `check --json` cannot read the manifest, the command exits 2 and writes a `zams.result/1` report with the file error in `diagnostics`.
+Use `--json` for [zams.result/2 and the exit table](contract-v1.md#exit-codes).
+The document includes structured diagnostics on failure. Read the ordered
+columns and rows under `runs[].table`. Repeat `-o` on a deck for complete
+files, for example `-o out.zwf -o out.json`. Stdout tables show up to 20 rows.
+[OpenSTA path checks](sta-paths.md) report timing separately from agreement.
 
 ## Check manifest v2
 
-Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/main/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
+Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.22.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
 
 ```json
 {
@@ -113,7 +107,7 @@ Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divid
 
 | Level | Fields and constraints |
 | --- | --- |
-| Root | Required integer `schema_version` 2 and nonempty `cases` array. Optional `grid_mode` and `prefix_time` defaults. Missing version or v1 exits 2 |
+| Root | Required integer `schema_version` 2 and nonempty `cases` array. Optional `grid_mode` and `prefix_time` defaults. Missing version or v1 exits 3 |
 | Case | Unique `name` and `netlist` required. Paths relative to manifest. Optional `analysis` (tran default, dc, ac, noise), `probe` string, `preset`, `golden_csv`, `grid_mode`, `meas`, applicable limits and `prefix_time` in seconds |
 | Measurement | For tran, dc or ac give `name` and one or both inclusive `min`/`max`, or `target` with `abs_tol` and/or `rel_tol`. Error bound = absolute tolerance + relative tolerance × absolute target. Apply at every matching point |
 | Grid | `strict` by default. `interpolate` or `pwl` uses both sets of breakpoints. The reference must cover the candidate |
@@ -128,7 +122,6 @@ Start with [the RC example](netlists.md#standalone-rc-example). Windows are incl
 | After `zams wave` | Result |
 | --- | --- |
 | `query out.zwf --probe 'v(out)' --start 1u --end 1u` | Sample rows, error on empty selection. `--format json` gives columns and rows |
-| `slice out.zwf --out rows.csv` | Selected rows, optional probe list |
 | `zoom --wave-in out.zwf --probe 'v(out)' --start 0 --end 1u` | `samples,min,max`. An empty interval returns `0,,` |
 | `find out.zwf --probe 'v(out)' --cross 0.5` | Crossings linearly interpolated between stored samples. For timing, prefer deck `.meas tran` (accepted solver steps) or record with `sim --wave-grid accepted` |
 | `diff out.zwf ref.zwf --atol 1e-6 --rtol 0` | Equal grids required. Default tolerances zero. Explicit `--format json` adds crossing and spectral metrics |
@@ -139,7 +132,7 @@ Start with [the RC example](netlists.md#standalone-rc-example). Windows are incl
 | `soa out.zwf --probe 'v(out)' --limit 1` | Absolute peak monitor JSON |
 | `eye link.zwf --probe 'v(rx)' --ui 1e-9 --cdr pll` | NRZ eye and jitter JSON. Clock recovery needs at least 64 qualifying transitions |
 
-Slice, query and find default to run 0. Diff and CSV/RAW export default to all runs. Specify a run for multi-run meas, four, fft or soa. For diagnostics see [limits](limits.md).
+Query and find default to run 0. Diff and CSV/RAW export default to all runs. Specify a run for multi-run meas, four, fft or soa. For diagnostics see [limits](limits.md).
 
 `wave fft` checks each selected timestamp interval against the supplied positive sample rate in Hz. It rejects nonuniform spacing and mismatched rates before emitting bins. For adaptive traces, use `wave four` or record on a uniform print grid. Select a power of two between 2 and 2²⁴ samples. A flat trace or a nonfinite sample produces a diagnostic. The JSON `bins` array runs from signed DC through Nyquist with peak amplitudes and cosine-reference phases in degrees.
 

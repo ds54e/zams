@@ -226,3 +226,73 @@ impl OsdiArena {
         })
     }
 }
+
+/// Isothermal AC Jacobians, in physical pin order followed by private slots.
+/// The external node numbers retain ties and ground, the matrices do not.
+pub struct PinStamp {
+    pub pins: Vec<String>,
+    pub nodes: Vec<u32>,
+    pub g: Vec<f64>,
+    pub c: Vec<f64>,
+}
+
+impl OsdiArena {
+    pub fn pin_stamp(&mut self, bias: &[f64]) -> Result<PinStamp> {
+        use crate::SlotClass;
+        let count = self.scatter.terminals.len().min(self.model().terminals);
+        let mut ports: Vec<_> = (0..count)
+            .filter(|&i| self.model().node_class[i] != SlotClass::Thermal)
+            .collect();
+        let mut pins: Vec<_> = ports
+            .iter()
+            .map(|&i| self.node_names()[i].clone())
+            .collect();
+        if let Ok(roles) = self.lib.mos_roles(&self.model().name)
+            && roles.dgsb.iter().all(|i| ports.contains(i))
+        {
+            ports.sort_by_key(|i| roles.dgsb.iter().position(|p| p == i).unwrap_or(4));
+            pins = ports
+                .iter()
+                .map(|&i| self.node_names()[i].clone())
+                .collect();
+            for (p, name) in pins.iter_mut().zip(["d", "g", "s", "b"]) {
+                *p = name.into();
+            }
+        }
+        let nodes = ports.iter().map(|&i| self.scatter.terminals[i]).collect();
+        self.separate_pins(bias, |a, v| {
+            let mut order = vec![usize::MAX; v.len()];
+            for (p, &i) in ports.iter().enumerate() {
+                let slot = order
+                    .get_mut(a.scatter.node_mapping[i] as usize)
+                    .ok_or_else(|| invalid("grounded descriptor pin"))?;
+                if *slot != usize::MAX {
+                    return Err(invalid("collapsed descriptor pins"));
+                }
+                *slot = p;
+            }
+            let mut n = ports.len();
+            for (slot, class) in order.iter_mut().zip(&a.scatter.slot_class) {
+                if *slot == usize::MAX
+                    && !matches!(class, SlotClass::Thermal | SlotClass::SmallSignal)
+                {
+                    *slot = n;
+                    n += 1;
+                }
+            }
+            let ac = a.eval(v, 0., ANALYSIS_AC)?;
+            let mut g = vec![0.; n * n];
+            let mut c = vec![0.; n * n];
+            for (k, &(row, col)) in ac.scatter.jacobian.iter().enumerate() {
+                if let (Some(&i), Some(&j)) = (order.get(row as usize), order.get(col as usize))
+                    && i < n
+                    && j < n
+                {
+                    g[i * n + j] += ac.jr[k];
+                    c[i * n + j] += ac.jq[k];
+                }
+            }
+            Ok(PinStamp { pins, nodes, g, c })
+        })
+    }
+}

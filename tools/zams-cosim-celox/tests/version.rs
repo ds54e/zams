@@ -11,7 +11,7 @@ fn runner_metadata_without_design() {
         String::from_utf8(out.stdout).unwrap()
     };
     for arg in ["-V", "--version"] {
-        assert_eq!(run(arg).trim(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(run(arg).trim(), include_str!("../../../VERSION"));
     }
     let help = run("--help");
     for flag in ["-I", "-D", "-f", "--lang"] {

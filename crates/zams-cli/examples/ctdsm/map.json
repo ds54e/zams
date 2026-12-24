@@ -9,5 +9,5 @@
   "adc_spectrum": {"strobe":"ready","code":"code","samples":32,"bin":3,
                    "harmonics":2,"osr":2,"window":"hann"},
   "power_rails": [{"name":"latch","island":"adc","node":"vdd","branch":"Vdd"}],
-  "timing_checks": [{"name":"decision","data":"cmp","clock":"capture","setup_ps":20,"hold_ps":20}]
+  "timing_checks": [{"name":"decision","data":"cmp","clock":"capture","report_only":true,"setup_ps":20,"hold_ps":20}]
 }

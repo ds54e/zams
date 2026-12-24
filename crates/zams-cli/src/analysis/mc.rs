@@ -73,14 +73,14 @@ impl Batches {
                 rows: std::slice::from_ref(row),
             })
             .collect();
-        Ok(raw::mc_multi_plot(file.path, &trials)?)
+        raw::mc_multi_plot(file.path, &trials).map_err(crate::outcome::output)
     }
 }
 
 // A sampled input can fail before the solver starts. Keep these diagnostics
 // trial-local in full reports. A summary must account for every unsolved die.
 #[derive(Debug)]
-pub(super) struct TrialInputError(Box<dyn std::error::Error>);
+pub(super) struct TrialInputError(pub(super) Box<dyn std::error::Error>);
 
 impl std::fmt::Display for TrialInputError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -100,6 +100,7 @@ struct Writer<'a> {
     metrics: &'a [String],
     positions: Option<Vec<usize>>,
     counters: Option<PhaseCounters>,
+    first_trial: usize,
     trial_prefix: Option<String>,
     report: Report,
     failures: u64,
@@ -200,25 +201,41 @@ impl Writer<'_> {
             .get(1 + usize::from(draw.is_some()))
             .is_some_and(|key| key == "status");
         let (status, values) = match result {
-            Ok(values) if values.contains(&None) => ("unresolved", values),
+            Ok(values) if values.contains(&None) => {
+                let mut check = crate::outcome::Check::new(
+                    "unresolved measurement",
+                    "measure",
+                    crate::Exit::Inconclusive,
+                );
+                check.point = Some(self.first_trial + run as usize);
+                crate::outcome::check(check);
+                ("unresolved", values)
+            }
             Ok(values) => ("ok", values),
             Err(e) => {
                 if crate::orbit_diagnostic(&e.to_string()).is_some() {
                     return Err(format!("MC run {run}: {e}"));
                 }
-                let assertion = e.is::<crate::soa::AssertionError>();
-                if assertion {
-                    self.assertions.fetch_add(1, Ordering::Relaxed);
-                } else if matches!(self.report, Report::Summary(_)) || !e.is::<TrialInputError>() {
-                    self.failures += 1;
-                } else if !status_column {
-                    // Compact OP rows have no status field to report an invalid draw.
-                    return Err(format!("MC run {run}: {e}"));
+                // Binding assertions already contributed their verdict.
+                let assertion = matches!(
+                    crate::outcome::classify(e.as_ref()),
+                    crate::Exit::Fail | crate::Exit::Inconclusive
+                );
+                if !assertion {
+                    if matches!(self.report, Report::Summary(_)) || !e.is::<TrialInputError>() {
+                        self.failures += 1;
+                    } else if !status_column {
+                        // Compact OP rows have no status field to report an invalid draw.
+                        return Err(format!("MC run {run}: {e}"));
+                    }
                 }
                 writeln!(self.diagnostics, "MC run {run}: {e}").map_err(|e| e.to_string())?;
-                // Assertion checks completed a solve but gated the scalar
-                // measurements. Count those cells as unresolved in summaries.
-                let cells = if assertion { self.metrics.len() } else { 0 };
+                let cells = if assertion {
+                    self.assertions.fetch_add(1, Ordering::Relaxed);
+                    self.metrics.len()
+                } else {
+                    0
+                };
                 ("failed", vec![None; cells])
             }
         };
@@ -283,25 +300,25 @@ impl Spool {
 
     // Report failures only after every corner's summary has been published.
     pub(super) fn status(&self) -> Result<()> {
-        let failed = self.failures.load(Ordering::Relaxed);
         let assertions = self.assertions.load(Ordering::Relaxed);
         if assertions > 0 {
-            let mut message = format!("MC failed or unknown assertions: {assertions}");
-            if failed > 0 {
-                message.push_str(&format!(", MC solver failures: {failed}"));
-            }
-            return Err(message.into());
+            let _ = writeln!(
+                std::io::stderr(),
+                "MC failed or unknown assertions: {assertions}"
+            );
         }
+        let failed = self.failures.load(Ordering::Relaxed);
         if failed > 0 {
-            return Err(format!("MC solver failures: {failed}").into());
+            return Err(crate::outcome::execution(format!(
+                "MC solver failures: {failed}"
+            )));
         }
         if let Some(target) = self.min_yield_pct {
             let missed = self.below_target.load(Ordering::Relaxed);
             if missed > 0 {
-                return Err(format!(
+                return Err(crate::Exit::Fail.error(format!(
                     "MC joint yield below --min-yield {target}% at {missed} corner(s)"
-                )
-                .into());
+                )));
             }
         }
         Ok(())
@@ -343,6 +360,7 @@ impl Spool {
                 metrics,
                 positions: None,
                 counters: table.counters.as_ref().map(|_| PhaseCounters::default()),
+                first_trial: table.run * runs as usize,
                 trial_prefix: None,
                 first: true,
                 failures: 0,
@@ -395,11 +413,21 @@ impl Spool {
         }
         if let Some(samples) = samples {
             let passed = samples.write(table, metrics, runs, failed, self.min_yield_pct)?;
-            if self
-                .min_yield_pct
-                .is_some_and(|target| 100. * passed as f64 / (runs as f64) < target)
-            {
-                self.below_target.fetch_add(1, Ordering::Relaxed);
+            if let Some(target) = self.min_yield_pct {
+                let actual = 100. * passed as f64 / (runs as f64);
+                let verdict = if actual < target {
+                    self.below_target.fetch_add(1, Ordering::Relaxed);
+                    crate::Exit::Fail
+                } else {
+                    crate::Exit::Ok
+                };
+                let mut check = crate::outcome::Check::new("joint yield", "min_yield", verdict);
+                check.point = Some(point);
+                check.min = Some(target);
+                check.unit = Some("%");
+                check.value = Some(actual);
+                check.margin = Some(actual - target);
+                crate::outcome::check(check);
             }
         }
         self.failures.fetch_add(failed, Ordering::Relaxed);
@@ -573,9 +601,16 @@ pub(super) fn run(
     };
     // When only the independent DC source varies, keep its zero-valued
     // card and pass the replacement directly to the operating point.
-    let fixed = !plan.resample_params
+    // A transient limit uses the sampled source card before set_dc_start
+    // replaces it. Do not cache a deck with the sweep start written into it.
+    let dc_limits = analysis == "dc" && !deck.soa.is_empty();
+    let fixed = !dc_limits
+        && !plan.resample_params
         && (source.is_none()
-            || (unswept(&deck) && deck.typed.is_empty() && deck.libraries.is_empty()))
+            || (unswept(&deck)
+                && deck.typed.is_empty()
+                && deck.libraries.is_empty()
+                && deck.soa.is_empty()))
         && (analysis != "dc" || deck.set_dc_start().is_ok());
     let batches = spool.batches(
         point,
@@ -593,8 +628,10 @@ pub(super) fn run(
             let mut reusable = None;
             for i in trials {
                 let draw = sampled(i);
+                let scope = crate::soa::Scope::Trial(batch.first_trial + i as usize);
                 let mut build = || -> Result<_> {
                     if fixed {
+                        crate::soa::check_assertions(&deck, scope)?;
                         let bias = draw.map(|(name, value)| deck.source_bias(name, value));
                         return Ok((None, template.build(&deck, false)?.0, bias));
                     }
@@ -620,6 +657,7 @@ pub(super) fn run(
                     if let Some((name, value)) = draw {
                         set_sample(&mut die, name, value).map_err(TrialInputError)?;
                     }
+                    crate::soa::check_assertions(&die, scope)?;
                     if analysis == "dc" {
                         die.set_dc_start().map_err(TrialInputError)?;
                     }
@@ -642,14 +680,7 @@ pub(super) fn run(
                                 } else {
                                     bias
                                 };
-                                let checked = if analysis == "tran" {
-                                    crate::soa::check_assertions(die)
-                                } else {
-                                    Ok(())
-                                };
-                                checked.and_then(|()| {
-                                    request.solve(die, c, bound, i, bias, &mut batch.counters)
-                                })
+                                request.solve(die, c, bound, i, bias, &mut batch.counters)
                             }
                             Err(e) if plan.resample_params => {
                                 batch.binding_error = true;
@@ -657,7 +688,7 @@ pub(super) fn run(
                             }
                             Err(e) => return Err(format!("MC run {i}: {e}")),
                         };
-                        if !plan.resample_params {
+                        if !plan.resample_params && !dc_limits {
                             reusable = sample;
                         }
                         result

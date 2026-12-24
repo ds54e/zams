@@ -7,28 +7,24 @@ From the repository root, add the launcher to the environment that starts
 Xschem. In IIC-OSIC-TOOLS, run these commands inside the container.
 
 ```sh
-export PATH="$PWD/integrations/xschem:$PATH"
+tools=$(mktemp -d)
+ln -s "$(command -v zams)" "$tools/zams-ngspice"
+export PATH="$tools:$PATH"
 zams-ngspice --version
 zams-ngspice -b examples/xschem/transient.spice
 ```
-
-The launcher uses `ZAMS_BIN` if set, then looks for `zams` on `PATH`, then
-beside the launcher. Set `ZAMS_BIN` to an absolute executable path to choose
-a specific build. The system `ngspice` stays available.
 
 Append the line in [xschemrc.example](xschemrc.example) to your existing
 `xschemrc`, adjusting the path to the [Tcl hook](../../integrations/xschem/xschem.tcl).
 Restart Xschem and select **Zams batch** in **Simulation and Waves**.
 The hook leaves the current simulator selected until you change it.
 
-The launcher maps `-b FILE` to `zams sim --netlist FILE` and sets
-`ZAMS_NGSPICE_COMPAT=1` for the child process. Include a `.tran` card and
+Include a `.tran` card and
 a `.control` block with `run` and `write`, as in [transient.spice](transient.spice).
 Open `transient.raw` in the simulation working directory to compare the input
 pulse with the capacitor voltage. The same deck runs with `zams sim --netlist
 examples/xschem/transient.spice` or `ngspice -b examples/xschem/transient.spice`.
-Use shell redirection for logs. The launcher rejects `-o` and `--out` because
-ngspice and Zams use them for different output types.
+With the link, `-o FILE` captures the log and `-r FILE` selects the RAW path.
 
 ## ISHI-kai OpenRule1um-style inverter
 
