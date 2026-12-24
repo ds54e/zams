@@ -15,10 +15,10 @@ pub const MAX_DATA_BYTES: u64 = 256 * 1024 * 1024;
 /// Fails with [`io::ErrorKind::InvalidInput`] for anything but a regular file
 /// and [`io::ErrorKind::FileTooLarge`] above the limit. Errors omit the path.
 ///
-/// The type is checked before opening, since opening a named pipe blocks until
-/// a writer appears. The check on the open handle catches a path replaced in
-/// between, except by a pipe with no writer: std has no portable nonblocking
-/// open to close that window.
+/// The type is checked before opening, since opening a device can have side
+/// effects, and again on the open handle in case the path was replaced in
+/// between. The open is nonblocking on Unix, so a named pipe swapped in with no
+/// writer reaches the second check instead of hanging.
 pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     let too_large = || {
         io::Error::new(
@@ -39,7 +39,7 @@ pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<
         Ok(())
     };
     check(fs::metadata(path)?)?;
-    let file = File::open(path)?;
+    let file = open_nonblocking(path)?;
     check(file.metadata()?)?;
     // One extra byte detects growth, and files such as /proc report no length.
     let mut bytes = Vec::new();
@@ -49,6 +49,32 @@ pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<
         return Err(too_large());
     }
     Ok(bytes)
+}
+
+/// Open for reading without waiting for the writer of a named pipe.
+///
+/// The flag has no effect on reads from regular files.
+fn open_nonblocking(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::env::consts::{ARCH, OS};
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK differs across Unix ABIs and std does not export it.
+        let nonblock = match (OS, ARCH) {
+            ("linux", "mips" | "mips64" | "mips32r6" | "mips64r6") => 0x80,
+            ("linux", "sparc" | "sparc64") => 0x4000,
+            ("linux" | "android", _) => 0x800,
+            ("solaris" | "illumos", _) => 0x80,
+            ("freebsd" | "openbsd" | "netbsd" | "dragonfly", _) => 4,
+            _ if cfg!(target_vendor = "apple") => 4,
+            // A guessed value could set another flag. Open normally instead.
+            _ => 0,
+        };
+        options.custom_flags(nonblock);
+    }
+    options.open(path)
 }
 
 /// [`read_bounded_regular_file`] for UTF-8 text, for callers that add the path.
@@ -331,6 +357,28 @@ mod tests {
         symlink("/dev/zero", dir.join("device")).unwrap();
         assert_eq!(read_input_text(&dir.join("file"), 2).unwrap(), "{}");
         let error = read_input_text(&dir.join("device"), 2).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Calls the open directly, as if the pipe replaced a file after the first
+    // type check. A blocking open would hang, so wait for it on a thread.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn pipe_swapped_in_before_open_does_not_block() {
+        let dir = scratch("fifo");
+        let pipe = dir.join("plan.json");
+        let status = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(status.unwrap().success());
+        let (send, receive) = std::sync::mpsc::channel();
+        let path = pipe.clone();
+        std::thread::spawn(move || send.send(open_nonblocking(&path)));
+        let file = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("open blocked on a pipe without a writer")
+            .unwrap();
+        assert!(!file.metadata().unwrap().is_file());
+        let error = read_bounded_regular_file(&pipe, 4).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         fs::remove_dir_all(dir).unwrap();
     }
