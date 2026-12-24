@@ -58,6 +58,7 @@ struct Job<'a> {
     plans: &'a [DeckPlan<'a>],
     index: usize,
     grids: Grids,
+    params: storage::Parameters,
     inputs: BTreeSet<PathBuf>,
     peer: Option<(Session, crate::digital::PreparedSv)>,
 }
@@ -108,6 +109,11 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
             "--set".into(),
             &format!("{key}={}", values.join(",")),
         )?;
+    }
+    // Register the targets through --set for the frozen validation deck.
+    // The trial always replaces these nominal values before rendering.
+    for name in t.params.keys() {
+        crate::collect_override(&mut flags, "--set".into(), &format!("{name}=1"))?;
     }
     let corners = s
         .corners
@@ -231,7 +237,9 @@ fn prepare<'a>(
     let mut overrides = BTreeMap::new();
     for ((_, (source, _)), (_, deck)) in b.inputs.iter().zip(&decks) {
         for set in &source.sets {
-            overrides.insert(set.name.clone(), set.initial.to_string());
+            if !t.params.contains_key(&set.name) {
+                overrides.insert(set.name.clone(), set.initial.to_string());
+            }
         }
         for (key, value) in &deck.coordinates {
             if key != "temp"
@@ -279,6 +287,7 @@ fn prepare<'a>(
             plans,
             index,
             grids,
+            params: Default::default(),
             inputs,
             peer,
         },
@@ -292,6 +301,7 @@ struct Replay<'a> {
     run: u64,
     result: &'a mut Option<Trial>,
     grids: &'a Grids,
+    params: storage::Parameters,
 }
 
 fn execute(
@@ -344,7 +354,8 @@ fn execute(
                     return Err("capture grid differs across points".into());
                 }
                 let width = test.validate_grids(&job.grids)?;
-                words += width as u64 * s.runs.next_multiple_of(CHUNK_TRIALS as u64);
+                words += (width + test.params.len()) as u64
+                    * s.runs.next_multiple_of(CHUNK_TRIALS as u64);
                 if words > 1 << 26 {
                     return Err("study exceeds 2^26 capture words".into());
                 }
@@ -355,19 +366,30 @@ fn execute(
         snapshots.push(snapshot);
         batches.push(jobs);
     }
-    storage::coordinates(&snapshots)?;
+    let maps = storage::coordinates(&snapshots)?;
     if let Some(r) = replay {
         let job = batches[0].get_mut(r.point).ok_or("unknown point")?;
         job.grids.clone_from(r.grids);
+        job.params = r.params;
         *r.result = Some(job.trial(r.run)?);
         return Ok(snapshots);
     }
     // An oversized lock must not cost a solve or leave campaigns behind.
     storage::lock(path, src, &snapshots)?;
     fs::create_dir_all(dir.join("tests")).map_err(crate::outcome::output)?;
-    for ((test, jobs), snapshot) in tests.iter().zip(batches).zip(&snapshots) {
+    let chained = tests.iter().any(|t| !t.params.is_empty());
+    let mut readers = Vec::new();
+    for ((test, mut jobs), snapshot) in tests.iter().zip(batches).zip(&snapshots) {
         let path = dir.join("tests").join(&test.name);
-        let fp = snapshot.fingerprint(s, test)?;
+        let params = snapshot
+            .points
+            .iter()
+            .map(|point| storage::parameters(s, test, point, &snapshots, &maps, &readers))
+            .collect::<Result<Vec<_>>>()?;
+        let fp = snapshot.fingerprint(s, test, &params)?;
+        for (job, values) in jobs.iter_mut().zip(params) {
+            job.params = values;
+        }
         let points = snapshot.verify()?;
         let existing = resume && path.join("campaign.json").exists();
         let run = |path: &Path, resume: bool| -> Result<()> {
@@ -417,6 +439,9 @@ fn execute(
             }
             result => result?,
         }
+        if chained {
+            readers.push(LedgerReader::read_only(&path, &fp, &points)?);
+        }
     }
     Ok(snapshots)
 }
@@ -430,12 +455,17 @@ fn same_inputs(a: &Study, b: &Study) -> bool {
         && a.corners == b.corners
         && a.sets == b.sets
         && a.tests.len() == b.tests.len()
+        && a.tests
+            .iter()
+            .flat_map(|t| t.params.values())
+            .all(|binding| binding.calculator(a) == binding.calculator(b))
         && a.tests.iter().zip(&b.tests).all(|(a, b)| {
             a.name == b.name
                 && a.netlist == b.netlist
                 && a.analysis == b.analysis
                 && a.capture == b.capture
                 && a.options == b.options
+                && a.params == b.params
         })
 }
 
@@ -606,6 +636,14 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
                 run,
                 result: &mut result,
                 grids: &snapshots[i].grids,
+                params: storage::parameters(
+                    &s,
+                    &s.tests[i],
+                    &snapshots[i].points[point],
+                    &snapshots,
+                    &storage::coordinates(&snapshots)?,
+                    &readers,
+                )?,
             }),
         )?;
         if result.as_ref() != Some(trial) {

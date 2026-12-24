@@ -18,6 +18,7 @@ pub(super) struct Test {
     pub netlist: String,
     pub analysis: String,
     pub options: Flags,
+    pub params: BTreeMap<String, Binding>,
     pub capture: Vec<Capture>,
     pub calc: Vec<Calc>,
 }
@@ -155,6 +156,38 @@ fn calculator(j: &mut Json) -> Result<Calc> {
     })?;
     Ok(c)
 }
+#[derive(Debug, PartialEq)]
+pub(super) struct Binding {
+    pub from_test: String,
+    pub calc: String,
+}
+
+impl Binding {
+    pub fn calculator<'a>(&self, study: &'a Study) -> Option<&'a Calc> {
+        study
+            .tests
+            .iter()
+            .find(|t| t.name == self.from_test)
+            .and_then(|t| t.calc.iter().find(|c| c.name == self.calc))
+    }
+}
+
+fn binding(j: &mut Json) -> Result<Binding> {
+    let (mut from_test, mut calc) = (None, None);
+    j.object(|key, j| {
+        match key {
+            "from_test" => from_test = Some(j.string()?),
+            "calc" => calc = Some(j.string()?),
+            _ => return Err(format!("unknown study parameter field {key}").into()),
+        }
+        Ok(())
+    })?;
+    Ok(Binding {
+        from_test: from_test.ok_or("missing from_test")?,
+        calc: calc.ok_or("missing from_test calc")?,
+    })
+}
+
 fn test(j: &mut Json) -> Result<Test> {
     let mut t = Test::default();
     j.object(|k, j| {
@@ -176,6 +209,17 @@ fn test(j: &mut Json) -> Result<Test> {
                         t.options.insert(flag, scalar(j)?);
                     }
                     _ => return Err(format!("unknown analysis field {key}").into()),
+                }
+                Ok(())
+            })?,
+            "params" => j.object(|name, j| {
+                if name.len() > 128
+                    || !crate::front::parameters::ordinary_parameter(name)
+                    || t.params
+                        .insert(name.to_ascii_lowercase(), binding(j)?)
+                        .is_some()
+                {
+                    return Err(format!("invalid or duplicate study parameter {name:?}").into());
                 }
                 Ok(())
             })?,
@@ -338,9 +382,62 @@ impl Study {
             return Err("empty or duplicate test name".into());
         }
         crate::limits::trials(s.tests.len(), s.runs)?;
+        if s.tests.iter().any(|t| !t.params.is_empty()) {
+            s.order_dependencies()?;
+        }
         s.validate_specs()?;
         Ok(s)
     }
+    // Kahn's algorithm with manifest order as the tie breaker.
+    fn order_dependencies(&mut self) -> Result<()> {
+        let indices: BTreeMap<_, _> = self
+            .tests
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.name.as_str(), i))
+            .collect();
+        let mut pending = Vec::new();
+        let mut consumers = vec![vec![]; self.tests.len()];
+        let mut ready = BTreeSet::new();
+        for (i, t) in self.tests.iter().enumerate() {
+            pending.push(t.params.len());
+            if t.params.is_empty() {
+                ready.insert(i);
+            }
+            for (name, b) in &t.params {
+                if self.sets.contains_key(name) {
+                    return Err(format!("parameter {name} also defined in sets").into());
+                }
+                let &source = indices
+                    .get(b.from_test.as_str())
+                    .ok_or_else(|| format!("unknown from_test {}", b.from_test))?;
+                if source == i {
+                    return Err(format!("{} references itself", t.name).into());
+                }
+                // Every Calc reduces a capture to one f64. Raw captures can be vectors.
+                if !self.tests[source].calc.iter().any(|c| c.name == b.calc) {
+                    return Err(format!("unknown from_test calc {}.{}", b.from_test, b.calc).into());
+                }
+                consumers[source].push(i);
+            }
+        }
+        let mut ordered = Vec::new();
+        while let Some(i) = ready.pop_first() {
+            ordered.push(std::mem::take(&mut self.tests[i]));
+            for &next in &consumers[i] {
+                pending[next] -= 1;
+                if pending[next] == 0 {
+                    ready.insert(next);
+                }
+            }
+        }
+        if ordered.len() != self.tests.len() {
+            return Err("cycle in from_test dependencies".into());
+        }
+        self.tests = ordered;
+        Ok(())
+    }
+
     pub fn validate_specs(&self) -> Result<()> {
         let mut names = BTreeSet::new();
         for l in &self.specs {
@@ -355,6 +452,35 @@ impl Study {
                 return Err(format!("invalid or duplicate spec {}", l.name).into());
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_test_orders_multiple_inputs_and_rejects_set_collisions() -> Result<()> {
+        let src = r#"{"schema":"zams.study/1","seed":1,"runs":1,"dut":"xdut",
+            "tests":[
+              {"name":"load","analysis":"dc","netlist":"b.sp","capture":["v(y)"],
+               "params":{"_a":{"from_test":"left","calc":"x"},
+                         "B2":{"from_test":"right","calc":"x"}}},
+              {"name":"right","analysis":"dc","netlist":"a.sp","capture":["v(x)"],
+               "calc":[{"name":"x","op":"value"}]},
+              {"name":"left","analysis":"dc","netlist":"a.sp","capture":["v(x)"],
+               "calc":[{"name":"x","op":"value"}]}
+            ]}"#;
+        let s = Study::parse(src)?;
+        assert!(s
+            .tests
+            .iter()
+            .map(|t| t.name.as_str())
+            .eq(["right", "left", "load"]));
+        assert!(s.tests[2].params.contains_key("b2"));
+        assert!(Study::parse(&src.replace(r#""tests":"#, r#""sets":{"b2":1},"tests":"#)).is_err());
+        assert!(Study::parse(&src.replace(r#""calc":"x""#, r#""calc":"v(x)""#)).is_err());
         Ok(())
     }
 }

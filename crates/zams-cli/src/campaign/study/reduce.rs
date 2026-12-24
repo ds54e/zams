@@ -101,7 +101,11 @@ impl Stats {
     }
 }
 
-fn evaluate<'a>(test: &'a Test, grids: &Grids, trial: &Trial) -> Result<BTreeMap<&'a str, f64>> {
+pub(super) fn evaluate<'a>(
+    test: &'a Test,
+    grids: &Grids,
+    trial: &Trial,
+) -> Result<BTreeMap<&'a str, f64>> {
     let mut results = BTreeMap::new();
     if trial.status != TrialStatus::Ok {
         return Ok(results);
@@ -331,8 +335,25 @@ pub(super) fn report(
         })
         .collect::<Vec<_>>();
     let trials = s.runs * points.len() as u64;
+    let mut dependencies = Vec::new();
+    for t in &s.tests {
+        for (name, b) in &t.params {
+            dependencies.push(format!(
+                r#"{{"test":{},"param":{},"from_test":{},"calc":{}}}"#,
+                quoted(&t.name),
+                quoted(name),
+                quoted(&b.from_test),
+                quoted(&b.calc)
+            ));
+        }
+    }
+    let provenance = if dependencies.is_empty() {
+        String::new()
+    } else {
+        format!(r#","dependencies":[{}]"#, dependencies.join(","))
+    };
     let json = format!(
-        r#"{{"schema":"zams.study.report/1","overall":{{"trials":{trials},"passed":{total},"joint_yield":{},"worst_point":{},"specs":[{}]}},"points":[{}]}}"#,
+        r#"{{"schema":"zams.study.report/1","overall":{{"trials":{trials},"passed":{total},"joint_yield":{},"worst_point":{},"specs":[{}]}},"points":[{}]{provenance}}}"#,
         total as f64 / trials as f64,
         worst_point.1,
         specs.join(","),

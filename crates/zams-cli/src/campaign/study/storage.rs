@@ -106,17 +106,79 @@ impl Location {
         Ok(fp)
     }
 }
+pub(super) type Parameters = BTreeMap<String, Vec<f64>>;
+
+// Resolve by physical coordinates, never by ledger append order. Include the
+// padded tail because the campaign writes and reuses complete chunks.
+pub(super) fn parameters(
+    s: &Study,
+    t: &Test,
+    point: &Location,
+    snapshots: &[Snapshot],
+    maps: &[BTreeMap<String, usize>],
+    readers: &[LedgerReader],
+) -> Result<Parameters> {
+    let mut params = Parameters::new();
+    if t.params.is_empty() {
+        return Ok(params);
+    }
+    let key = point.coordinate();
+    for (name, b) in &t.params {
+        let i = s
+            .tests
+            .iter()
+            .position(|u| u.name == b.from_test)
+            .ok_or("unknown from_test")?;
+        let p = maps[i][&key];
+        let mut values = Vec::new();
+        for run in 0..s.runs.next_multiple_of(CHUNK_TRIALS as u64) {
+            let trial = stored(&readers[i], p, run).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "missing from_test trial")
+            })?;
+            let results = reduce::evaluate(&s.tests[i], &snapshots[i].grids, trial)?;
+            values.push(results.get(b.calc.as_str()).copied().unwrap_or(f64::NAN));
+        }
+        params.insert(name.clone(), values);
+    }
+    Ok(params)
+}
+
 impl Snapshot {
     pub fn verify(&self) -> Result<Vec<PointFingerprint>> {
         self.points.iter().map(Location::verify).collect()
     }
-    pub fn fingerprint(&self, s: &Study, t: &Test) -> Result<CampaignFingerprint> {
+    pub fn fingerprint(
+        &self,
+        s: &Study,
+        t: &Test,
+        params: &[Parameters],
+    ) -> Result<CampaignFingerprint> {
         let width = t.validate_grids(&self.grids)?;
         let (_, mut settings) = crate::sim::check_solver_environment()?;
         settings.insert("capture".into(), format!("{:?}", t.capture));
         settings.insert("grid".into(), format!("{:?}", self.grids));
         settings.insert("options".into(), format!("{:?}", t.options));
         settings.insert("dut".into(), s.dut.clone());
+        if !t.params.is_empty() {
+            for (name, b) in &t.params {
+                settings.insert(
+                    format!("from_test.{name}"),
+                    format!("{b:?} {:?}", b.calculator(s)),
+                );
+            }
+            // Bind each point to the exact binary64 inputs used by every trial.
+            let mut hashes = Vec::new();
+            for point in params {
+                for values in point.values() {
+                    let bytes = values
+                        .iter()
+                        .flat_map(|x| x.to_le_bytes())
+                        .collect::<Vec<_>>();
+                    hashes.extend(sha256_bytes(&bytes));
+                }
+            }
+            settings.insert("from_test_sha256".into(), hex(&sha256_bytes(&hashes)));
+        }
         Ok(CampaignFingerprint {
             binary_identity: binary_identity()?.into(),
             analysis_kind: t.analysis.clone(),
@@ -231,16 +293,19 @@ pub(super) fn readers(dir: &Path, s: &Study, snapshots: &[Snapshot]) -> Result<V
         .iter()
         .map(Snapshot::verify)
         .collect::<Result<Vec<_>>>()?;
-    s.tests
-        .iter()
-        .zip(snapshots)
-        .zip(points)
-        .map(|((test, snapshot), points)| {
-            let fp = snapshot.fingerprint(s, test)?;
-            let path = dir.join("tests").join(&test.name);
-            Ok(LedgerReader::read_only(&path, &fp, &points)?)
-        })
-        .collect()
+    let maps = coordinates(snapshots)?;
+    let mut readers = vec![];
+    for ((test, snapshot), points) in s.tests.iter().zip(snapshots).zip(points) {
+        let params = snapshot
+            .points
+            .iter()
+            .map(|point| parameters(s, test, point, snapshots, &maps, &readers))
+            .collect::<Result<Vec<_>>>()?;
+        let fp = snapshot.fingerprint(s, test, &params)?;
+        let path = dir.join("tests").join(&test.name);
+        readers.push(LedgerReader::read_only(&path, &fp, &points)?);
+    }
+    Ok(readers)
 }
 
 // Only skip campaign recovery if every requested chunk is present. A

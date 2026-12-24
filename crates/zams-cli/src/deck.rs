@@ -1648,6 +1648,32 @@ impl<'a> DeckPlan<'a> {
         key: crate::front::DrawKey,
         cache: &ModelCache,
     ) -> Result<LoadedDeck> {
+        self.build_with_params(index, variation, key, cache, &[])
+    }
+
+    pub(crate) fn study_trial(
+        &self,
+        index: usize,
+        run: u64,
+        params: &[(String, f64)],
+    ) -> Result<LoadedDeck> {
+        self.build_with_params(
+            index,
+            Some(self.variation),
+            self.template.draw_key(run),
+            &ModelCache::default(),
+            params,
+        )
+    }
+
+    fn build_with_params(
+        &self,
+        index: usize,
+        variation: Option<crate::spectre::statistics::Variation>,
+        key: crate::front::DrawKey,
+        cache: &ModelCache,
+        params: &[(String, f64)],
+    ) -> Result<LoadedDeck> {
         let spectre = self.template.spectre_at(index)?;
         let dc_values = spectre.and_then(|t| t.dc_values.clone());
         let stats = variation
@@ -1665,12 +1691,13 @@ impl<'a> DeckPlan<'a> {
                     }
                     _ => (None, None),
                 };
-            let deck = self.template.elaborate_sample(
+            let deck = self.template.elaborate_with_params(
                 index,
                 key,
                 &mut inputs,
                 stats.as_ref(),
                 sampled.as_ref().zip(coordinates),
+                params,
             )?;
             Ok((sampled, deck, inputs))
         };

@@ -3453,9 +3453,21 @@ impl<'a> Template<'a> {
         statistics: Option<&Trial>,
         sampled: Option<(&crate::spectre::Template, Env)>,
     ) -> Result<(ParsedDeck, Env)> {
+        self.elaborate_with_params(index, key, inputs, statistics, sampled, &[])
+    }
+
+    pub(super) fn elaborate_with_params(
+        &self,
+        index: usize,
+        key: DrawKey,
+        inputs: &mut BTreeSet<PathBuf>,
+        statistics: Option<&Trial>,
+        sampled: Option<(&crate::spectre::Template, Env)>,
+        params: &[(String, f64)],
+    ) -> Result<(ParsedDeck, Env)> {
         if let (case, point, Some(alter)) = self.case(index)? {
             let (deck, mut coordinates) =
-                case.elaborate_sample(point, key, inputs, statistics, sampled)?;
+                case.elaborate_with_params(point, key, inputs, statistics, sampled, params)?;
             coordinates.insert("alter".into(), alter as f64);
             return Ok((deck, coordinates));
         }
@@ -3469,6 +3481,20 @@ impl<'a> Template<'a> {
                 (None, coordinates, temperature)
             }
         };
+        // A study scalar has the same precedence as a swept --set at
+        // this point. Only bind targets validated during deck preparation.
+        if !params.is_empty() {
+            let Body::Specialized { root, .. } = &self.body else {
+                return Err("study params require a SPICE deck".into());
+            };
+            for (name, value) in params {
+                if !root.cli_params.contains(name)
+                    || coordinates.insert(name.clone(), *value).is_some()
+                {
+                    return Err(format!("invalid study parameter override {name}").into());
+                }
+            }
+        }
         let mut data = Expansion {
             hierarchy_warnings: Some(&self.cards.option_warnings),
             statistics,

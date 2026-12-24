@@ -14,6 +14,14 @@ The report goes to stdout and `results/report.json`. The point summary also goes
 
 Use one `zams.study/1` manifest. Resolve input paths relative to its directory. Set `variation` to `all`, `process` or `mismatch`. Give each corner as `"TT=tt.sp"` or `{"name":"TT","file":"tt.sp"}`. Each file is included before the first deck card. Empty corners use the base deck. Temperatures are degrees Celsius and the values in each set axis form a Cartesian product. Use distinct test names made of letters, digits, underscores and hyphens. Keep the same DUT instance path and all draw sites across benches, including the names of global random parameters. The solver uses one seed and run number across analyses. High-sigma proposals are unsupported.
 
+To drive a SPICE parameter from another test, add a named calculator such as `"calc":[{"name":"v_bias","op":"value","input":"v(out)"}]` to the bias test. Add this field to a downstream test whose deck declares `.param vref=1`.
+
+```json
+"params": {"vref": {"from_test": "bias", "calc": "v_bias"}}
+```
+
+Tests run in dependency order. Each parameter takes the calculator result for the same corner, temperature, set values and run. A failed trial or nonfinite result blocks the dependent trial. Parameter names are case-insensitive SPICE identifiers of up to 128 characters and cannot also appear in `sets`. Use `run --resume` after changing a binding or a calculator used by another test. The report lists bindings under `dependencies`.
+
 Change limits or calculator settings in the manifest and run `zams study report results`. To score another set of limits use `--specs FILE` with a JSON array of specs, an object containing `specs`, or a complete revised manifest. Each spec needs at least one inclusive limit. A scalar capture can be referenced directly in `calc`. Report verifies the locked paths, content hashes and coordinates before opening read-only ledgers. It can also use the stored manifest when the original is absent.
 
 Use `zams study run study.json --out results --resume` after changing inputs or adding captures. The campaign in each `tests/NAME` directory stores raw words, up to 65,535 per trial and 2^26 per study including padding to 16 trials. Each test has a fixed capture grid. A capture change rebuilds that test. Keep `study.lock.json` with the campaigns.

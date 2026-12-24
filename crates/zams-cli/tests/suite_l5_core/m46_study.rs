@@ -748,3 +748,163 @@ fn transient_assertions_match_across_study_workers() {
         assert_eq!(&result, baseline.get_or_insert_with(|| result.clone()));
     }
 }
+
+const CHAIN: &str = r#"
+{"name":"load","analysis":"dc","netlist":"load.sp",
+ "params":{"Vref":{"from_test":"bias","calc":"v_bias"}},
+ "capture":["v(copy)"],"calc":[{"name":"output","op":"value"}]},
+{"name":"bias","analysis":"dc","netlist":"bias.sp",
+ "capture":["v(out)"],"calc":[{"name":"v_bias","op":"value"}]}"#;
+
+fn chain_decks(f: &Case, deck: &str) {
+    f.write("bias.sp", deck);
+    f.write(
+        "load.sp",
+        deck.replace("Vdd vdd 0 1", ".param vref=9\nVcopy copy 0 {2*vref}"),
+    );
+}
+
+#[test]
+fn from_test_joins_corners_and_temperatures_and_invalidates_resume() {
+    let f = Case::new();
+    let divider = DECK
+        .replace("{agauss(1000,10,1)}", "1k")
+        .replace("{agauss(1000,20,1)}", "1k")
+        .replace("DC 1 AC", "DC {supply+temp} AC");
+    chain_decks(&f, &divider);
+    f.write("lo.sp", ".param supply=2\n");
+    f.write("hi.sp", ".param supply=4\n");
+    let study = manifest(CHAIN, "", 1)
+        .replace(r#""corners":[]"#, r#""corners":["lo=lo.sp","hi=hi.sp"]"#)
+        .replace(r#""temps":[]"#, r#""temps":[10,20]"#);
+    let report = f.run(&study, "out", 0);
+    assert_eq!(report["dependencies"].array()[0]["param"].string(), "vref");
+    assert_eq!(report["points"].array().len(), 4);
+    for point in report["points"].array() {
+        let c = &point["coordinate"];
+        let supply = if c["corner"].string() == "lo" { 2. } else { 4. };
+        let expected = supply + c["temp"].number();
+        let metrics = point["metrics"].array();
+        assert_eq!(metrics[0]["mean"].number(), expected / 2.);
+        assert_eq!(metrics[1]["mean"].number(), expected);
+    }
+    let old = f.ledgers("out", "load");
+    let resume = ["study", "run", "study.json", "--out", "out", "--resume"];
+    f.check(&resume, 0);
+    assert_eq!(old, f.ledgers("out", "load"));
+    f.write(
+        "study.json",
+        study.replace(r#""v_bias","op":"value""#, r#""v_bias","op":"db""#),
+    );
+    f.check(&["study", "report", "out"], 3);
+    f.check(&resume, 0);
+    assert_ne!(old[1], f.ledgers("out", "load")[1]);
+    f.check(
+        &[
+            "study", "replay", "out", "--test", "load", "--point", "2", "--run", "0",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn from_test_uses_each_monte_carlo_draw_across_chunks() {
+    let f = Case::new();
+    chain_decks(&f, DECK);
+    f.write("study.json", manifest(CHAIN, "", 19));
+    f.check(
+        &[
+            "study",
+            "run",
+            "study.json",
+            "--out",
+            "out",
+            "--threads",
+            "2",
+        ],
+        0,
+    );
+    let words = |name| {
+        records(&f.ledgers("out", name)[1])
+            .into_iter()
+            .flat_map(|frame| {
+                frame[46..frame.len() - 32]
+                    .as_chunks::<11>()
+                    .0
+                    .iter()
+                    .map(|row| {
+                        assert_eq!(&row[..3], &[0, 1, 0]);
+                        f64::from_le_bytes(row[3..].try_into().unwrap())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .take(19)
+            .collect::<Vec<_>>()
+    };
+    let bias = words("bias");
+    assert_eq!(bias.len(), 19);
+    assert_ne!(bias[0], bias[1]);
+    assert_eq!(
+        words("load"),
+        bias.iter().map(|x| 2. * x).collect::<Vec<_>>()
+    );
+    f.check(
+        &[
+            "study", "replay", "out", "--test", "load", "--point", "0", "--run", "17",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn from_test_unresolved_scalar_blocks_downstream() {
+    let f = Case::new();
+    chain_decks(&f, &DECK.replace("DC 1 AC", "DC 0 AC"));
+    let study = manifest(
+        &CHAIN.replace(r#""v_bias","op":"value""#, r#""v_bias","op":"db""#),
+        "",
+        2,
+    );
+    let report = f.run(&study, "out", 5);
+    assert_eq!(report["points"].array()[0]["solver_failed"].number(), 2.);
+    let replay = f.check(
+        &[
+            "study", "replay", "out", "--test", "load", "--point", "0", "--run", "1",
+        ],
+        0,
+    );
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("unresolved from_test"));
+}
+
+#[test]
+fn from_test_invalid_graph_and_schema_fail_before_campaign_creation() {
+    let f = Case::new();
+    chain_decks(&f, DECK);
+    for invalid in [
+        CHAIN.replace(
+            r#""name":"bias""#,
+            r#""name":"bias","params":{"x":{"from_test":"load","calc":"output"}}"#,
+        ),
+        CHAIN.replace(r#""from_test":"bias""#, r#""from_test":"load""#),
+        CHAIN.replace(r#""from_test":"bias""#, r#""from_test":"missing""#),
+        CHAIN.replace(r#""calc":"v_bias""#, r#""calc":"missing""#),
+        CHAIN.replace("Vref", "1bad"),
+        CHAIN.replace("Vref", "bad-name"),
+        CHAIN.replace("Vref", ""),
+        CHAIN.replace("Vref", &"x".repeat(129)),
+        CHAIN.replace(
+            r#""Vref":"#,
+            r#""vref":{"from_test":"bias","calc":"v_bias"},"Vref":"#,
+        ),
+        CHAIN.replace(
+            r#""Vref":"#,
+            r#""Vref":{"from_test":"bias","calc":"v_bias"},"Vref":"#,
+        ),
+        CHAIN.replace(r#""calc":"v_bias""#, r#""calc":"v_bias","extra":1"#),
+        CHAIN.replace(r#","calc":"v_bias""#, ""),
+    ] {
+        f.write("study.json", manifest(&invalid, "", 2));
+        f.check(&["study", "run", "study.json", "--out", "out"], 3);
+        assert!(!f.0.join("out").exists());
+    }
+}

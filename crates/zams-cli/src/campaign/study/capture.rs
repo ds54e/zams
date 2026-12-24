@@ -336,6 +336,17 @@ impl Job<'_> {
         Ok(values)
     }
     fn simulate(&self, run: u64) -> Result<Trial> {
+        let mut params = Vec::new();
+        for (name, values) in &self.params {
+            let value = values[run as usize];
+            if !value.is_finite() {
+                let b = &self.test.params[name];
+                return Err(
+                    format!("unresolved from_test {}.{} for {name}", b.from_test, b.calc).into(),
+                );
+            }
+            params.push((name.clone(), value));
+        }
         let mut decks = self
             .plans
             .iter()
@@ -346,7 +357,7 @@ impl Job<'_> {
                 } else {
                     self.index
                 };
-                let deck = plan.point_for_run(index, run, &ModelCache::default())?;
+                let deck = plan.study_trial(index, run, &params)?;
                 if deck
                     .inputs
                     .iter()
