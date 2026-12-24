@@ -67,6 +67,18 @@ pub fn read_input_text(path: &Path, max_bytes: u64) -> io::Result<String> {
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
 }
 
+/// Reject a generated file of `len` bytes that [`MAX_DATA_BYTES`] readers
+/// would refuse. Call this before writing, so no output becomes unreadable.
+pub fn check_data_size(name: &str, len: usize) -> io::Result<()> {
+    if len as u64 > MAX_DATA_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("{name}: serialized size {len} exceeds {MAX_DATA_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve an input that another process may replace at any time.
 ///
 /// Windows canonicalization opens the file, then asks for the path of that
@@ -281,6 +293,22 @@ mod tests {
         let error = read_bounded_regular_string(&path, 4).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn generated_size_guard_matches_the_reader_limit() {
+        let limit = MAX_DATA_BYTES as usize;
+        assert_eq!(limit, 256 * 1024 * 1024);
+        for len in [0, limit] {
+            check_data_size("study.lock.json", len).unwrap();
+        }
+        for len in [limit + 1, usize::MAX] {
+            let error = check_data_size("study.lock.json", len).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+            let text = error.to_string();
+            assert!(text.starts_with("study.lock.json: "), "{text}");
+            assert!(text.contains("exceeds 268435456 bytes"), "{text}");
+        }
     }
 
     // These files report a zero length, so only the bounded read can stop them.

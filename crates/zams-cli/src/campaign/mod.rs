@@ -294,9 +294,18 @@ impl Campaign {
                 }
             }
         }
+        // Check the size before creating the ledger, so a rejected creation
+        // leaves only the lock and can be retried.
+        let updated = if !resume || !invalidated.is_empty() {
+            let text = manifest(fp, points);
+            crate::source_text::check_data_size("campaign.json", text.len())?;
+            Some(text)
+        } else {
+            None
+        };
         let writer = ledger::Writer::open(&ledger, fp, points, resume)?;
-        if !resume || !invalidated.is_empty() {
-            publish::write_atomic_synced(&path, manifest(fp, points).as_bytes())?;
+        if let Some(text) = updated {
+            publish::write_atomic_synced(&path, text.as_bytes())?;
         }
         Ok(Self {
             directory: dir.to_owned(),
