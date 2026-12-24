@@ -15,7 +15,10 @@ use std::sync::Arc;
 
 // G and C are immutable within a workspace, so k's bits complete the passive key.
 const CACHE_SLOTS: usize = 512;
+// Keep partition eligibility independent of the per-workspace factor LRU.
 const CACHE_BYTES: usize = 256 * 1024 * 1024;
+const FACTOR_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+const PAR_MIN_COLUMN_ROWS: usize = 512;
 const PAR_MIN_INTERIOR_ROWS: usize = 2_048;
 
 // Bump when the passive border policy changes the partition or fallback.
@@ -210,7 +213,7 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                 .inspect_err(|_| self.stats.fallbacks += 1)?;
             self.cached_bytes += system.bytes();
             self.cache.push((key, system));
-            self.evict_to(CACHE_BYTES);
+            self.evict_to(FACTOR_CACHE_BYTES);
         }
         Ok(&self.cache.last().unwrap().1.h)
     }
@@ -236,6 +239,19 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
     fn build_system(&mut self, k: f64) -> Result<System> {
         let mut timer = PhaseTimer::<TIMED>::start();
         let mut results: Vec<_> = self.blocks.iter().map(|_| None).collect();
+        // Dispatch on one axis only. Keep balanced components factoring in
+        // parallel. For a dominant block with more columns than partitions,
+        // spend the otherwise idle worker budget on its boundary solves.
+        let lanes = self.partitions.len();
+        let by_column = lanes == 1
+            || (lanes < self.workers
+                && self.blocks.iter().any(|b| {
+                    b.range.len() > self.order.len() / 2
+                        && b.range.len() >= PAR_MIN_COLUMN_ROWS
+                        && b.sparse.as_ref().is_some_and(|p| p.spd.is_some())
+                        && b.ib.chunk_by(|a, b| a.i == b.i).nth(lanes).is_some()
+                }));
+        let column_workers = if by_column { self.workers } else { 1 };
         let mut plans = &mut self.blocks[..];
         let mut output = &mut results[..];
         let jobs = self.partitions.iter().map(|range| {
@@ -244,12 +260,16 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                 take_prefix(&mut output, range.len()),
             )
         });
-        parallel_jobs(jobs, self.partitions.len(), |(blocks, results)| {
-            for (block, result) in blocks.iter_mut().zip(results) {
-                *result = Some(block.build(k)?);
-            }
-            Ok(())
-        })?;
+        parallel_jobs(
+            jobs,
+            if by_column { 1 } else { lanes },
+            |(blocks, results)| {
+                for (block, result) in blocks.iter_mut().zip(results) {
+                    *result = Some(block.build(k, column_workers)?);
+                }
+                Ok(())
+            },
+        )?;
         timer.record(&mut self.stats.schur_solve_ns);
 
         // Workers never update shared boundary entries. Merge complete
@@ -783,7 +803,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
             let base = project_passive(&system.h, &self.pattern)?;
             self.passive.cached_bytes += base.capacity() * size_of::<f64>();
             system.csc = Some(base);
-            self.passive.evict_to(CACHE_BYTES);
+            self.passive.evict_to(FACTOR_CACHE_BYTES);
         }
         let base = self.passive.cache.last().unwrap().1.csc.as_ref().unwrap();
         // A failed bind or gather can leave a partially updated stamp.
@@ -962,8 +982,9 @@ struct System {
 
 impl System {
     fn bytes(&self) -> usize {
-        // Charge even shared solve layouts in full: eviction must never
-        // depend on Arc counts, job scheduling or later rematching.
+        // CompiledInterior owns the fixed SPD plan for the workspace lifetime.
+        // Its packed numeric factor is already in values. Sparse plans can be
+        // rematched, so charge those in full, independent of Arc counts.
         size_of::<(u64, Self)>()
             + self.h.frozen_bytes()
             + self.blocks.capacity() * size_of::<Numeric>()
@@ -978,7 +999,6 @@ impl System {
                     size_of_val(&*b.values)
                         + match &b.factor {
                             InteriorFactor::Sparse(p) => p.bytes(),
-                            InteriorFactor::Spd(p) => p.bytes(),
                             _ => 0,
                         }
                 })
@@ -1039,7 +1059,7 @@ impl Block {
         Ok(())
     }
 
-    fn build(&mut self, k: f64) -> Result<Built> {
+    fn build(&mut self, k: f64, workers: usize) -> Result<Built> {
         let n = self.range.len();
         // The LDL layout is fixed by the symbolic plan. Reserve its tail
         // up front so packing the factor need not relocate the stamps.
@@ -1059,18 +1079,8 @@ impl Block {
             values.push(stamp.value(k)?);
         }
         let factor = InteriorFactor::new(self, &mut values)?;
-        let mut small = [0.; 6];
-        let mut large;
-        let scratch = if n <= 2 {
-            &mut small[..3 * n]
-        } else {
-            large = vec![0.; 3 * n];
-            &mut large[..]
-        };
-        let (rhs, rest) = scratch.split_at_mut(n);
-        let (x, work) = rest.split_at_mut(n);
         let mut corrections = Vec::new();
-        let mut append = |j, x: &[f64]| {
+        let append = |corrections: &mut Vec<Entry>, j, x: &[f64]| {
             for (i, row) in groups(&self.bi, &values[self.bi_slots.clone()]) {
                 let v = dot(row, x);
                 if v != 0. {
@@ -1084,43 +1094,79 @@ impl Block {
             let (_, ws) = compiled.spd.as_mut().unwrap();
             let ii = &values[..self.ii.len()];
             let columns: Vec<_> = columns.collect();
-            let (batches, tail) = columns.as_chunks::<4>();
-            for batch in batches {
-                let rows = ws.rhs4_mut();
-                rows.fill([0.; 4]);
-                for (lane, &(_, (edges, col))) in batch.iter().enumerate() {
-                    for (edge, &v) in edges.iter().zip(col) {
-                        if v != 0. {
-                            rows[edge.j][lane] = v;
+            let lanes = workers.min(columns.len());
+            if n >= PAR_MIN_COLUMN_ROWS && lanes > 1 {
+                // Each lane owns a contiguous column range. Share only the
+                // factored workspace and concatenate in original column order.
+                let ws = &*ws;
+                let mut parts = vec![Vec::new(); lanes];
+                parallel_jobs(parts.iter_mut().enumerate(), lanes, |(lane, part)| {
+                    let start = columns.len() * lane / lanes;
+                    let end = columns.len() * (lane + 1) / lanes;
+                    let mut scratch = vec![0.; 2 * n];
+                    let (rhs, x) = scratch.split_at_mut(n);
+                    for &(j, column) in &columns[start..end] {
+                        fill_rhs(rhs, column);
+                        x.copy_from_slice(rhs);
+                        plan.apply_into(ws, x)
+                            .map_err(|_| error("invalid passive LDL workspace"))?;
+                        check_interior(&compiled.matrix, ii, x, rhs)?;
+                        append(part, j, x);
+                    }
+                    Ok(())
+                })?;
+                corrections = parts.concat();
+            } else {
+                let mut scratch = vec![0.; 2 * n];
+                let (rhs, x) = scratch.split_at_mut(n);
+                let (batches, tail) = columns.as_chunks::<4>();
+                for batch in batches {
+                    let rows = ws.rhs4_mut();
+                    rows.fill([0.; 4]);
+                    for (lane, &(_, (edges, col))) in batch.iter().enumerate() {
+                        for (edge, &v) in edges.iter().zip(col) {
+                            if v != 0. {
+                                rows[edge.j][lane] = v;
+                            }
                         }
                     }
-                }
-                plan.apply_multi4(ws)
-                    .map_err(|_| error("invalid passive LDL workspace"))?;
-                // Recreate each sparse RHS for the original residual check.
-                // Emit corrections column-first, exactly as for scalar solves.
-                for (lane, &(j, column)) in batch.iter().enumerate() {
-                    fill_rhs(rhs, column);
-                    for (dst, row) in x.iter_mut().zip(ws.rhs4_mut()) {
-                        *dst = row[lane];
+                    plan.apply_multi4(ws)
+                        .map_err(|_| error("invalid passive LDL workspace"))?;
+                    // Recreate each sparse RHS for the original residual check.
+                    // Emit corrections column-first, exactly as for scalar solves.
+                    for (lane, &(j, column)) in batch.iter().enumerate() {
+                        fill_rhs(rhs, column);
+                        for (dst, row) in x.iter_mut().zip(ws.rhs4_mut()) {
+                            *dst = row[lane];
+                        }
+                        check_interior(&compiled.matrix, ii, x, rhs)?;
+                        append(&mut corrections, j, x);
                     }
-                    check_interior(&compiled.matrix, ii, x, rhs)?;
-                    append(j, x);
                 }
-            }
-            for &(j, column) in tail {
-                fill_rhs(rhs, column);
-                x.copy_from_slice(rhs);
-                plan.apply_into(ws, x)
-                    .map_err(|_| error("invalid passive LDL workspace"))?;
-                check_interior(&compiled.matrix, ii, x, rhs)?;
-                append(j, x);
+                for &(j, column) in tail {
+                    fill_rhs(rhs, column);
+                    x.copy_from_slice(rhs);
+                    plan.apply_into(ws, x)
+                        .map_err(|_| error("invalid passive LDL workspace"))?;
+                    check_interior(&compiled.matrix, ii, x, rhs)?;
+                    append(&mut corrections, j, x);
+                }
             }
         } else {
+            let mut small = [0.; 6];
+            let mut large;
+            let scratch = if n <= 2 {
+                &mut small[..3 * n]
+            } else {
+                large = vec![0.; 3 * n];
+                &mut large[..]
+            };
+            let (rhs, rest) = scratch.split_at_mut(n);
+            let (x, work) = rest.split_at_mut(n);
             for (j, column) in columns {
                 fill_rhs(rhs, column);
                 factor.solve(self, &values, rhs, x, work)?;
-                append(j, x);
+                append(&mut corrections, j, x);
             }
         }
         Ok(Built {
@@ -1325,6 +1371,39 @@ mod tests {
         a.add(j, j, v);
         a.add(i, j, -v);
         a.add(j, i, -v);
+    }
+
+    #[test]
+    fn spd_block_boundary_columns_are_zero_ulp_at_eight_workers() -> Result<()> {
+        // Uneven lane ranges and a scalar tail after four serial batches.
+        const PORTS: usize = 17;
+        const N: usize = 1024;
+        let mut g = Matrix::new(PORTS + N);
+        let mut c = Matrix::new(g.dim());
+        for i in PORTS..g.dim() {
+            if i > PORTS {
+                branch(&mut g, i - 1, i, 1. + (i % 7) as f64 * 0.03);
+            }
+            c.add(i, i, 0.001);
+        }
+        for j in 0..PORTS {
+            branch(&mut g, j, PORTS + j * N / PORTS, 0.7 + j as f64 * 0.02);
+            branch(&mut c, j, PORTS + N - 1 - j * N / PORTS, 0.13);
+        }
+        let mut schur = PassiveSchur::new(g, c, PORTS, 8)?;
+        let block = &mut schur.blocks[0];
+        let mut build = |workers| -> Result<_> {
+            let built = block.build(0.375, workers)?;
+            assert!(matches!(built.numeric.factor, InteriorFactor::Spd(_)));
+            assert_eq!(built.corrections.len(), PORTS * PORTS);
+            Ok(built
+                .corrections
+                .into_iter()
+                .map(|(i, j, v)| (i, j, v.to_bits()))
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(build(1)?, build(8)?);
+        Ok(())
     }
 
     #[test]
@@ -1764,6 +1843,7 @@ mod tests {
     #[test]
     fn passive_cache_charges_numeric_storage_and_shared_plans_deterministically() -> Result<()> {
         assert_eq!(CACHE_BYTES, 256 << 20);
+        assert_eq!(FACTOR_CACHE_BYTES, 1 << 30);
         let mut reference = None;
         for workers in [1, 4, 8] {
             let (g, c) = partition(8, 2048);
@@ -1810,6 +1890,10 @@ mod tests {
             schur.cached_bytes
         );
         assert!(numeric <= 25 << 20);
+        assert_eq!(
+            schur.cached_bytes,
+            size_of::<(u64, System)>() + system.h.frozen_bytes() + numeric
+        );
         Ok(())
     }
 

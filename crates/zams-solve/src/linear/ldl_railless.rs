@@ -273,18 +273,6 @@ impl LdlWorkspace {
 }
 
 impl Plan {
-    pub(crate) fn bytes(&self) -> usize {
-        size_of::<Self>()
-            + size_of::<usize>()
-                * (self.sources.capacity()
-                    + 2 * self.swaps.capacity()
-                    + self.a_col_ptr.capacity()
-                    + self.a_row_idx.capacity()
-                    + self.parent.capacity()
-                    + self.l_col_ptr.capacity()
-                    + self.l_row_idx.capacity())
-    }
-
     pub(crate) fn solve_packed(&self, packed: &[f64], rhs: &mut [f64]) {
         let (l, d) = packed.split_at(self.factor_nnz());
         solve_single(self, l, d, rhs);
