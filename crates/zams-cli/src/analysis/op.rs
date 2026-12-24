@@ -937,6 +937,14 @@ pub(crate) fn write_raw(
     Ok(())
 }
 
+// The coordinate prefix ends in a separator. Without any signal columns
+// that would leave a dangling comma, which is not valid JSON.
+fn trim_empty_prefix(table: &mut Table) {
+    if table.columns.is_empty() && table.prefix.ends_with(',') {
+        table.prefix.pop();
+    }
+}
+
 pub(super) fn table(
     deck: &LoadedDeck,
     command: &str,
@@ -973,6 +981,7 @@ pub(super) fn table(
             &labels.iter().map(String::as_str).collect::<Vec<_>>(),
         )?;
         table.columns(axes.chain(signals.names.iter().cloned()))?;
+        trim_empty_prefix(table);
         let mut values = vec![0.; signals.names.len()];
         return biases(deck, c, specs, sweep, table, |table, c, x, coordinates| {
             signals.sample(c, x, &mut values)?;
@@ -994,6 +1003,7 @@ pub(super) fn table(
         let probes = crate::wave::raw::defaults(deck, &c);
         let nodes = deck.resolve_probes(&probes, &c)?;
         table.columns(probes.iter().map(ToString::to_string))?;
+        trim_empty_prefix(table);
         return biases(deck, c, specs, None, table, |table, _, x, _| {
             let values = nodes.iter().map(|&n| zams_solve::voltage(x, n));
             if values.clone().any(|v| !v.is_finite()) {
@@ -1285,5 +1295,35 @@ mod tests {
             r#"[0.75,"m,\"p\"\\x",null,null,null,null,0,1,-0,null]
 ,[0.75,"mn",-0.004,0.0001,null,null,null,null,null,null]"#,
         )
+    }
+
+    #[test]
+    fn stepped_op_without_signals_keeps_rows_well_formed() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("op.sp");
+        for body in [
+            "R1 0 0 {k}",
+            "I1 0 out {k}\nR1 out 0 1k\n.control\nsave alli\nop\n.endc",
+        ] {
+            std::fs::write(
+                &path,
+                format!("empty\n.param k=1\n.step param k list 1 2\n{body}\n.op\n.end\n"),
+            )?;
+            let flags = super::super::Flags::new();
+            let (cards, rc) = crate::deck::load_inputs(&path, &flags, false, Some("op"))?;
+            let plan = super::super::DeckPlan::new(&cards, &flags, rc)?;
+            for (json, expected) in [(false, "1\n"), (true, "[1]\n")] {
+                let deck = plan.point(0, &plan.models)?;
+                let mut out = Table {
+                    json,
+                    ..Default::default()
+                };
+                out.prefix = out.coordinate_prefix(&plan.template.axes(), &deck.coordinates);
+                table(&deck, "op", &flags, None, &mut out, 1)?;
+                assert!(out.columns.is_empty(), "{body}");
+                assert_eq!(out.rows, expected, "{body}");
+            }
+        }
+        Ok(())
     }
 }
