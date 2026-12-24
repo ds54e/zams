@@ -2,6 +2,12 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.31.1] - 2026-12-25
+
+Patch release superseding the unpublished `v0.31.0` tag (whose release packaging job failed on a stale schema assertion in `scripts/archive_smoke.py`).
+
+- **Release packaging.** Update `scripts/archive_smoke.py` to expect `zams.result/2` from `zams demo --json` so cross-platform release archives verify and publish cleanly.
+
 ## [0.31.0] - 2026-12-24
 
 - **PMIC studies.** Run supply rejection, load and line steps, soft start, short circuit and safe operating area checks from a manifest. Measure peak power and time beyond stress limits.

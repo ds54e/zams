@@ -47,9 +47,9 @@ See the [hybrid release notes](../.github/release-notes/v0.28.0.md) for the comb
 
 See the [hybrid release notes](../.github/release-notes/v0.30.0.md) for v0.29.0 variation and yield tools and v0.30.0 converter and noise analyses.
 
-## Current release candidate v0.31.0
+## Current release candidate v0.31.1
 
-See the [release notes](../.github/release-notes/v0.31.0.md) for [PMIC studies and switching stability](pmic.md) and deterministic BSIM4 math.
+See the [release notes](../.github/release-notes/v0.31.1.md) for [PMIC studies and switching stability](pmic.md) and deterministic BSIM4 math.
 
 ## v0.32.0 through v0.37.0 themes
 

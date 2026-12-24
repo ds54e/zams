@@ -1,7 +1,7 @@
-# Zams v0.31.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.31.1 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.31.0
+zams 0.31.1
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]

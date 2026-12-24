@@ -63,7 +63,7 @@ def smoke(binary, work, home):
     version = run("--version").stdout.strip()
     if not re.fullmatch(r"zams \d+\.\d+\.\d+", version):
         raise SystemExit(f"Unexpected version: {version}")
-    if json.loads(run("demo", "--json").stdout)["schema"] != "zams.result/1":
+    if json.loads(run("demo", "--json").stdout)["schema"] != "zams.result/2":
         raise SystemExit("Unexpected demo schema")
 
     for drive, violation in (("PWL(0 -5 1u 6 2u 6)", True), ("0", False)):

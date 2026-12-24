@@ -3087,11 +3087,11 @@ dependencies = [
 
 [[package]]
 name = "zams-cosim-runner-core"
-version = "0.31.0"
+version = "0.31.1"
 
 [[package]]
 name = "zams-cosim-veryl"
-version = "0.31.0"
+version = "0.31.1"
 dependencies = [
  "veryl-analyzer",
  "veryl-metadata",
