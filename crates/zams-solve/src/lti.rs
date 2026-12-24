@@ -448,6 +448,11 @@ impl FrozenMatrix {
         if plan.factor_into(&values, &mut ws).is_err() {
             return Ok(None);
         }
+        // Same stability gate as the sweep: no pivot search means a large
+        // multiplier amplifies rounding error the LU would have avoided.
+        if ws.max_multiplier() > LDL_SWEEP_MAX_MULTIPLIER {
+            return Ok(None);
+        }
         let mut x = rhs.to_vec();
         if plan.apply_into(&ws, &mut x).is_err() {
             return Ok(None);
@@ -605,6 +610,20 @@ impl FrozenMatrix {
         workers: usize,
         project: &(impl Fn(&mut AcPoint) -> T + Sync),
     ) -> Result<Option<Vec<T>>> {
+        self.ldl_ac_sweep_replaying(budget, frequencies, rhs, workers, project, &|_| true)
+    }
+
+    /// `replays(hz)` false treats the unbuffered second solve at `hz` as
+    /// diverged; tests use it to exercise the LU fallback for that point.
+    fn ldl_ac_sweep_replaying<T: Send>(
+        &self,
+        budget: usize,
+        frequencies: &[f64],
+        rhs: &[Z],
+        workers: usize,
+        project: &(impl Fn(&mut AcPoint) -> T + Sync),
+        replays: &(impl Fn(f64) -> bool + Sync),
+    ) -> Result<Option<Vec<T>>> {
         let Some(plan) = self.complex_sym_plan() else {
             return Ok(None);
         };
@@ -685,9 +704,20 @@ impl FrozenMatrix {
             for (i, &hz) in grid.iter().enumerate() {
                 let row = if buffered { i * n } else { 0 };
                 let x = &mut lane.solved[row..row + n];
-                // The first pass already accepted this very computation.
-                if !buffered && !solve(&mut lane.ws, &mut lane.values, hz, x) {
-                    return Err(error(format!("AC solution at {hz} Hz did not repeat")));
+                // The first pass already accepted this very computation. Should
+                // it ever not repeat, earlier points of this lane are already
+                // projected, so solve just this one with a fresh complex LU
+                // rather than abort the sweep or project any point twice.
+                if !buffered
+                    && !(solve(&mut lane.ws, &mut lane.values, hz, x) && replays(hz))
+                {
+                    let mut lu = self.lane(self.symbolic.workspace(&self.pattern)?);
+                    self.factor_at(&mut lu, hz)?;
+                    x.copy_from_slice(rhs);
+                    lu.lu.solve(x, &mut lu.work);
+                    if !x.iter().all(|z| z.is_finite()) {
+                        return Err(error(format!("non-finite AC solution at {hz} Hz")));
+                    }
                 }
                 point.frequency_hz = hz;
                 point.x.clear();
@@ -938,8 +968,6 @@ impl Circuit {
         Ok(rhs)
     }
 
-    /// Solve DC and positive normal frequencies in input order.
-    /// Supply a nonzero deck AC excitation or name a source to override
     /// Probe which complex factor path the symmetry of this circuit's AC
     /// Jacobian admits, without actually running a sweep. Passive RC/RLC blocks
     /// without asymmetric transconductance or scattering return `Ldl`;
@@ -978,6 +1006,8 @@ impl Circuit {
         })
     }
 
+    /// Solve DC and positive normal frequencies in input order.
+    /// Supply a nonzero deck AC excitation or name a source to override
     /// deck excitations with one unit phasor. The callback owns each solution.
     /// Use [`Self::map_ac_frequencies_ref`] for projections that can borrow it.
     pub fn map_ac_frequencies<T: Send>(
@@ -2161,6 +2191,85 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn unbuffered_ldl_second_pass_divergence_falls_back_to_lu_per_point() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut deck = String::from("I1 0 n0 AC 1\n");
+        for i in 0..40 {
+            let j = i + 1;
+            deck += &format!("R{i} n{i} n{j} 10\nC{i} n{j} 0 1p\nG{i} n{j} 0 n{j} 0 1e-4\n");
+        }
+        let c = parse_netlist(&deck)?;
+        let rhs = c.ac_rhs(None)?;
+        let grid = test_grid();
+        let bad = grid[5];
+        c.with_lti(&Backend::Auto, |_, _, matrix| {
+            let lu = matrix.parallel_sweep(&grid, 1, |_, lu, work| {
+                let mut x = rhs.clone();
+                lu.solve(&mut x, work);
+                Ok(x)
+            })?;
+            let clean = matrix
+                .ldl_ac_sweep_within(0, &grid, &rhs, 1, &|p: &mut AcPoint| p.x.clone())?
+                .expect("LDL applies");
+            for workers in [1, 3, 20] {
+                let calls = AtomicUsize::new(0);
+                let points = matrix
+                    .ldl_ac_sweep_replaying(
+                        0,
+                        &grid,
+                        &rhs,
+                        workers,
+                        &|p: &mut AcPoint| {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            p.x.clone()
+                        },
+                        &|hz| hz != bad,
+                    )?
+                    .expect("a diverged replay must not abort the sweep");
+                assert_eq!(calls.into_inner(), grid.len(), "{workers}T");
+                for (i, (&hz, x)) in grid.iter().zip(&points).enumerate() {
+                    if hz == bad {
+                        for (a, b) in x.iter().zip(&lu[i]) {
+                            assert!((*a - *b).abs() <= 1e-12 * b.abs(), "{a:?} vs {b:?}");
+                        }
+                    } else {
+                        assert_eq!(*x, clean[i], "{workers}T, point {i}");
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn symmetric_single_point_solve_declines_unstable_multipliers() -> Result<()> {
+        // A source row beside a weakly loaded node: the same circuit the sweep
+        // gate leaves to LU. The single-point path must decline it as well.
+        let mut deck = String::from("V1 in 0 AC 1\nRs in n0 1k\n");
+        for i in 0..40 {
+            let j = i + 1;
+            deck += &format!("R{i} n{i} n{j} 10\nC{i} n{j} 0 1p\nRg{i} n{j} 0 10k\n");
+        }
+        let c = parse_netlist(&deck)?;
+        c.with_lti(&Backend::Auto, |_, _, matrix| {
+            assert!(matrix.is_complex_symmetric_candidate());
+            Ok(())
+        })?;
+        for hz in test_grid() {
+            assert!(c.ac_solve_symmetric(hz, None, &Backend::Auto)?.is_none(), "{hz} Hz");
+        }
+        // A stable passive ladder still takes the fast path.
+        let mut deck = String::from("I1 0 n0 AC 1\n");
+        for i in 0..40 {
+            let j = i + 1;
+            deck += &format!("R{i} n{i} n{j} 10\nC{i} n{j} 0 1p\nRg{i} n{j} 0 10k\n");
+        }
+        let c = parse_netlist(&deck)?;
+        assert!(c.ac_solve_symmetric(1e6, None, &Backend::Auto)?.is_some());
+        Ok(())
     }
 
     fn noise_bits(p: NoisePoint) -> [u64; 3] {
