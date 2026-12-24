@@ -23,6 +23,12 @@ const MAX_INCLUDE_DEPTH: usize = 128;
 const PACK_THRESHOLD: usize = 256;
 const MAX_DEFINITION_DEPTH: usize = 64;
 const MAX_EXPANSION_DEPTH: usize = 256;
+// Depth alone does not bound a flattened deck: a few hundred bytes of
+// binary fanout reach 2^30 leaves. Budget the total work instead. The
+// element cap sits well above flat multi-million element PEX decks, and the
+// call cap above transistor-level designs with wrapped PDK devices.
+const MAX_SUBCIRCUIT_CALLS: usize = 1 << 20;
+const MAX_FLAT_ELEMENTS: usize = 1 << 26;
 
 #[derive(Default)]
 struct Block {
@@ -926,6 +932,8 @@ impl SpiceTemplate {
             compact,
             globals: &self.globals,
             compiler: Compiler::default(),
+            calls: 0,
+            elements: 0,
         };
         expansion.expand(&mut deck, &self.root, scope)?;
         if deck.expansion.is_empty() {
@@ -942,6 +950,8 @@ struct Elaborator<'a> {
     compact: bool,
     globals: &'a BTreeSet<String>,
     compiler: Compiler,
+    calls: usize,
+    elements: usize,
 }
 
 struct Call<'a> {
@@ -951,6 +961,16 @@ struct Call<'a> {
 }
 
 impl<'a> Elaborator<'a> {
+    fn charge(&mut self, n: usize) -> Result<()> {
+        self.elements = self.elements.saturating_add(n);
+        if self.elements > MAX_FLAT_ELEMENTS {
+            return Err(error(format!(
+                "subcircuit expansion exceeds maximum of {MAX_FLAT_ELEMENTS} flattened elements"
+            )));
+        }
+        Ok(())
+    }
+
     fn enter(
         &self,
         deck: &mut SpiceDeck,
@@ -1134,6 +1154,7 @@ impl<'a> Elaborator<'a> {
             };
             if let Some(rc) = &first.rc {
                 current.remaining = rest;
+                self.charge(rc.len())?;
                 if self.compact && scope.multiplier == 1. && !rc.models(scope) {
                     self.compiler.emit_rc(deck, scope, first, rc, globals)?;
                 } else {
@@ -1149,6 +1170,7 @@ impl<'a> Elaborator<'a> {
             // contiguous primitive run has one ordered template per parameter point.
             if self.compact && scope.prefix != 0 && primitive_card(first) {
                 let n = 1 + rest.iter().take_while(|c| primitive_card(c)).count();
+                self.charge(n)?;
                 self.compiler.emit(deck, scope, &remaining[..n], globals)?;
                 current.remaining = &remaining[n..];
                 continue;
@@ -1219,6 +1241,12 @@ impl<'a> Elaborator<'a> {
                         "recursive subcircuit cycle at {cmd} ({sub})"
                     ))));
                 }
+                self.calls += 1;
+                if self.calls > MAX_SUBCIRCUIT_CALLS {
+                    return Err(at(error(format!(
+                        "subcircuit expansion exceeds maximum of {MAX_SUBCIRCUIT_CALLS} instance calls at {cmd} ({sub})"
+                    ))));
+                }
                 if parents.len() >= MAX_EXPANSION_DEPTH {
                     return Err(at(error(format!(
                         "subcircuit expansion at {cmd} ({sub}) exceeds maximum depth {MAX_EXPANSION_DEPTH}"
@@ -1270,8 +1298,10 @@ impl<'a> Elaborator<'a> {
                 };
                 active.push(self.enter(deck, inner, child)?);
             } else if explicit {
+                self.charge(1).map_err(at)?;
                 element(deck, scope, cmd, *kind, &w, globals, source.as_ref()).map_err(at)?;
             } else {
+                self.charge(1).map_err(at)?;
                 card(deck, scope, cmd, &w, globals, source.as_ref())
                     .map_err(|e| at(error(format!("{cmd} {args}: {e}"))))?;
             }
@@ -2775,6 +2805,43 @@ Mfixed d g GND 0 GF180MCU_FD_PR__{alias}.01 l=2 w={{width}} nf=2"
             let err = parse_spice_str(&deck, None).unwrap_err().to_string();
             assert!(err.contains(&format!("<input>:{line}: {reason}")), "{err}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn binary_subcircuit_fanout_is_bounded_by_total_calls() -> Result<()> {
+        // 30 levels of two calls each stays far below the depth limit but
+        // would flatten to 2^30 leaves without a total-call budget.
+        let mut text = String::from("bomb\nV1 a 0 1\nXtop a 0 c0\n");
+        for i in 0..30 {
+            writeln!(
+                text,
+                ".subckt c{i} p n\nXa p n c{}\nXb p n c{}\n.ends",
+                i + 1,
+                i + 1
+            )
+            .unwrap();
+        }
+        text.push_str(".subckt c30 p n\nR1 p n 1k\n.ends\n");
+        let err = parse_spice_str(&text, None).unwrap_err().to_string();
+        assert!(
+            err.contains("subcircuit expansion exceeds maximum of"),
+            "{err}"
+        );
+        // A modest legitimate fanout (2^10 leaves) still flattens.
+        let mut ok = String::from("fanout\nV1 a 0 1\nXtop a 0 c0\n");
+        for i in 0..10 {
+            writeln!(
+                ok,
+                ".subckt c{i} p n\nXa p n c{}\nXb p n c{}\n.ends",
+                i + 1,
+                i + 1
+            )
+            .unwrap();
+        }
+        ok.push_str(".subckt c10 p n\nR1 p n 1k\n.ends\n");
+        let deck = parse_spice_str(&ok, None)?;
+        assert_eq!(deck.elements().len(), 1 + (1 << 10));
         Ok(())
     }
 
