@@ -495,9 +495,63 @@ fn cli_center_rejects_invalid_arguments() {
     cli.run(&["study", "center"], 2);
     cli.run(&["study", "center", "plan.json", "--bogus"], 2);
     cli.run(&["study", "center", "plan.json", "--out"], 2);
-    cli.run(&["study", "center", "missing.json"], 3);
+    let json = cli.run(&["study", "center", "missing.json", "--json"], 3);
+    assert!(json.contains("missing.json"), "{json}");
     std::fs::write(cli.0.join("plan.json"), r#"{"schema":"zams.center/2"}"#).unwrap();
     cli.run(&["study", "center", "plan.json"], 3);
     cli.plan(&[("extra", "1")])
         .run(&["study", "center", "plan.json"], 3);
+}
+
+#[test]
+fn cli_center_preserves_plan_on_output_collision() {
+    let cli = CenterCli::new("collision");
+    cli.plan(&[]);
+    std::fs::create_dir(cli.0.join("sub")).unwrap();
+    for out in ["plan.json", "sub/../plan.json"] {
+        let json = cli.run(&["study", "center", "plan.json", "--out", out, "--json"], 3);
+        assert!(json.contains("overwrite center plan"), "{json}");
+        assert_eq!(
+            std::fs::read_to_string(cli.0.join("plan.json")).unwrap(),
+            center_plan(&[])
+        );
+    }
+}
+
+#[test]
+fn cli_center_rejects_invalid_surfaces_as_input() {
+    let cli = CenterCli::new("surfaces");
+    for (surfaces, reason) in [
+        ("[]", "surfaces"),
+        (
+            r#"[{"spec_name":"v","surface_id":1,"beta":1,"gradient":[1]}]"#,
+            "gradient",
+        ),
+        (
+            r#"[{"spec_name":"v","surface_id":1,"beta":1,"gradient":[1,2,3]}]"#,
+            "gradient",
+        ),
+    ] {
+        let json = cli
+            .plan(&[("surfaces", surfaces)])
+            .run(&["study", "center", "plan.json", "--json"], 3);
+        assert!(
+            json.contains("plan.json") && json.contains(reason),
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn cli_center_requires_bounded_regular_plan_file() {
+    let cli = CenterCli::new("files");
+    std::fs::create_dir(cli.0.join("dir.json")).unwrap();
+    std::fs::File::create(cli.0.join("large.json"))
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    for (path, reason) in [("dir.json", "regular file"), ("large.json", "64 MiB")] {
+        let json = cli.run(&["study", "center", path, "--json"], 3);
+        assert!(json.contains(path) && json.contains(reason), "{json}");
+    }
 }

@@ -6,6 +6,7 @@
 //! tangent and noise vetoes still apply exactly as they would to a live oracle.
 use super::*;
 use crate::outcome::{self, Check, Exit};
+use std::io::Read;
 use zams_cli::campaign::center::{
     Budget, CenterFreeze, CenterOracle, CenterReport, CenterSurface, Evaluation, Failure,
     TrustRegionStepper,
@@ -154,12 +155,48 @@ fn parse(src: &str) -> Result<Plan> {
             return Err(format!("center plan is missing {key}").into());
         }
     }
+    if surfaces.is_empty() {
+        return Err("center plan surfaces must not be empty".into());
+    }
+    let dimensions = f.design_axes.len();
+    for (i, surface) in surfaces.iter().enumerate() {
+        if surface.gradient.len() != dimensions {
+            return Err(format!(
+                "surfaces[{i}].gradient has {} entries, expected {dimensions} (one per design axis)",
+                surface.gradient.len()
+            )
+            .into());
+        }
+    }
     Ok(Plan {
         freeze: f,
         wcc,
         surfaces,
         envelope,
     })
+}
+
+fn read_plan(input: &Path) -> Result<Plan> {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    const TOO_LARGE: &str = "center plan exceeds 64 MiB";
+
+    // Check before opening so a named pipe cannot block waiting for a writer.
+    let metadata = input.metadata()?;
+    if !metadata.is_file() {
+        return Err("expected a regular file for the center plan".into());
+    }
+    if metadata.len() > MAX_BYTES {
+        return Err(TOO_LARGE.into());
+    }
+    // Allow one extra byte to detect growth without parsing a truncated plan.
+    let mut src = String::new();
+    let len = fs::File::open(input)?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut src)?;
+    if len as u64 > MAX_BYTES {
+        return Err(TOO_LARGE.into());
+    }
+    parse(&src)
 }
 
 fn failure(e: Failure) -> Result<Check> {
@@ -185,7 +222,18 @@ fn success(r: &CenterReport) -> Check {
 pub(super) fn run(input: &Path, args: &[String]) -> Result<ExitCode> {
     let flags = crate::parse_flags(args.iter().cloned(), &["--out"])?.ok_or(HELP)?;
     outcome::phase(Exit::Input);
-    let plan = parse(&fs::read_to_string(input)?)?;
+    let plan = read_plan(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let output = if let Some(out) = flags.get("--out").map(Path::new) {
+        let dest = zams_cli::publish::regular_output_path(out).map_err(outcome::output)?;
+        let source = crate::source_text::canonicalize_input(input)
+            .map_err(|e| format!("{}: {e}", input.display()))?;
+        if dest == source {
+            return Err(format!("--out would overwrite center plan {}", input.display()).into());
+        }
+        Some((out, dest))
+    } else {
+        None
+    };
     let stepper = TrustRegionStepper {
         freeze: plan.freeze.clone(),
         wcc: plan.wcc,
@@ -193,14 +241,13 @@ pub(super) fn run(input: &Path, args: &[String]) -> Result<ExitCode> {
     outcome::phase(Exit::Exec);
     let check = match stepper.run(&mut Surrogate { plan: &plan }) {
         Ok(report) => {
-            if let Some(out) = flags.get("--out") {
-                let out = Path::new(out);
+            if let Some((out, dest)) = output {
                 let mut bytes = Vec::new();
                 report
                     .write(&mut bytes)
                     .map_err(|_| outcome::output("write"))?;
-                zams_cli::publish::write_atomic_synced(out, &bytes).map_err(outcome::output)?;
-                outcome::artifact(out, out, true)?;
+                zams_cli::publish::write_atomic_synced(&dest, &bytes).map_err(outcome::output)?;
+                outcome::artifact(out, &dest, true)?;
             }
             outcome::field("center", report.json());
             if !outcome::json() {
