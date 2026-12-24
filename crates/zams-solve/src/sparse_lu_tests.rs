@@ -135,6 +135,18 @@ fn fill_limit_drops_only_the_offending_factors() -> Result<()> {
 }
 
 #[test]
+fn displaced_budget_counts_cleared_storage() {
+    let previous = DISPLACED.take();
+    let mut old = Box::<VerificationScratch>::default();
+    old.reciprocal.reserve(VERIFY_ENTRIES);
+    old.bind(&Matrix::new(1));
+    let live = displace(old, &Matrix::new(2));
+    assert!(live.matches(&Matrix::new(2)));
+    assert!(DISPLACED.take().is_empty());
+    DISPLACED.set(previous);
+}
+
+#[test]
 fn zero_flips_return_to_their_own_verification_graph() -> Result<()> {
     let plan = |a: &Matrix| {
         with_verification(a, |scratch| {

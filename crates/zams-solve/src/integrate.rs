@@ -606,6 +606,15 @@ pub struct RingingProfile {
     pub ring_seeded: u64,
 }
 
+// Preserve the first tie, including the first NaN, which outranks any number.
+fn worst_defect(worst: (usize, f64), next: (usize, f64)) -> (usize, f64) {
+    if next.1 > worst.1 || (next.1.is_nan() && !worst.1.is_nan()) {
+        next
+    } else {
+        worst
+    }
+}
+
 // Private to this simulator. No snapshot or replay inherits work in progress.
 // Every buffer is overwritten before use, including after a failed trial.
 #[derive(Debug, Default)]
@@ -4272,10 +4281,19 @@ impl Simulator {
             .transpose()?;
         let cell = self.controller.noise_cell.as_ref();
         let mut max_c_igid_squared = cell.map_or(0., |c| c.max_c2);
+        // An auxiliary solve can end at the same time as the adopted step
+        // (Euler refinement), or round to it even for a midpoint.
+        enum StageRole {
+            Auxiliary,
+            Endpoint,
+        }
+        use StageRole::{Auxiliary, Endpoint};
         let recording = self.flight_record.enabled();
+        scratch.stage_defect = (0, 0.);
         let mut final_k = None;
         let final_history = &mut scratch.defect_history;
-        let mut stage = |time,
+        let mut stage = |role,
+                         time,
                          base: &[f64],
                          prediction: Option<&[f64]>,
                          k,
@@ -4323,9 +4341,7 @@ impl Simulator {
             } else {
                 c.project_floating_history(history, &[]);
             }
-            // A refined Euler step solves its endpoint twice. The first
-            // solution is the accepted one. Otherwise keep the last.
-            if recording && time == end && (method != Method::BackwardEuler || final_k.is_none()) {
+            if recording && matches!(role, Endpoint) {
                 final_k = Some(k);
                 refill(final_history, history.iter().copied());
             }
@@ -4460,11 +4476,11 @@ impl Simulator {
                 refill(buffer, (0..q.len()).map(|i| trap_row(i, k)));
             }
         };
-        let mut tr = |frac: f64| {
+        let mut tr = |role, frac: f64| {
             let k = 2. / (h * frac);
             trap_history(&mut scratch.history, k);
             let hist = &mut scratch.history;
-            stage(t + h * frac, &first, None, k, hist, 2., &mut None)
+            stage(role, t + h * frac, &first, None, k, hist, 2., &mut None)
         };
         let history = self.controller.previous.as_ref();
         // A corner invalidates the preceding launch slope. A forced Euler
@@ -4556,7 +4572,8 @@ impl Simulator {
                 {
                     c.arm_stage_tangent();
                 }
-                let (mid, report) = stage(tm, &first, guess, k, history, 2., &mut factors)?;
+                let (mid, report) =
+                    stage(Auxiliary, tm, &first, guess, k, history, 2., &mut factors)?;
                 if factors.is_some() && (c.traits().nonlinear() || !c.factor_reusable(tm, end)) {
                     factors = None;
                 }
@@ -4611,7 +4628,8 @@ impl Simulator {
                 {
                     c.arm_stage_tangent();
                 }
-                let (last, report) = stage(end, &mid, guess, k, history, 1., &mut factors)?;
+                let (last, report) =
+                    stage(Endpoint, end, &mid, guess, k, history, 1., &mut factors)?;
                 (GAMMA, mid, last, report)
             }
             Method::SpiceTrap | Method::Gear2 => {
@@ -4620,7 +4638,7 @@ impl Simulator {
                     && self.config.noise_seed().is_none()
                     && ramp_pads.clone().next().is_some()
                 {
-                    ramp_mid = Some(c.midpoint_state(tr(0.5)?));
+                    ramp_mid = Some(c.midpoint_state(tr(Auxiliary, 0.5)?));
                     c.native_restore(&sample.native)?;
                 }
                 // At the mesh floor, Trap integrates the dense current chord
@@ -4628,7 +4646,7 @@ impl Simulator {
                 // overshoot. For h > 2*tau retain the damped Euler restart.
                 let mut trap = None;
                 if switched && at_floor && !force_restart && !c.traits().nonlinear() {
-                    let (candidate, report) = tr(1.)?;
+                    let (candidate, report) = tr(Endpoint, 1.)?;
                     c.flow_into(end, &candidate, &mut scratch.residual)?;
                     let flow = &scratch.residual.r;
                     let mut decaying = false;
@@ -4752,6 +4770,7 @@ impl Simulator {
                             c.arm_stage_tangent();
                         }
                         stage(
+                            Endpoint,
                             end,
                             if release_ic { &first } else { &self.x },
                             guess,
@@ -4794,7 +4813,7 @@ impl Simulator {
                 (0.5, mid, last, report)
             }
             Method::Trapezoidal => {
-                let mid = c.midpoint_state(tr(0.5)?);
+                let mid = c.midpoint_state(tr(Auxiliary, 0.5)?);
                 if c.stateful() || c.tral.is_some() {
                     if self.config.adaptive {
                         c.flow_into(t + 0.5 * h, &mid, &mut scratch.residual)?;
@@ -4802,14 +4821,14 @@ impl Simulator {
                     }
                     c.native_restore(&sample.native)?;
                 }
-                let (last, report) = tr(1.)?;
+                let (last, report) = tr(Endpoint, 1.)?;
                 (0.5, mid, last, report)
             }
             Method::BackwardEuler => {
                 let tm = t + 0.5 * h;
                 let half = if self.config.adaptive && (c.stateful() || c.tral.is_some()) {
                     let history = refill(&mut scratch.history, q.iter().map(|q| 2. * q / h));
-                    let half = stage(tm, &first, None, 2. / h, history, 1., &mut None)?;
+                    let half = stage(Auxiliary, tm, &first, None, 2. / h, history, 1., &mut None)?;
                     let mid = c.midpoint_state(half);
                     c.flow_into(tm, &mid, &mut scratch.residual)?;
                     sampled_midpoint = true;
@@ -4820,7 +4839,8 @@ impl Simulator {
                 };
                 let hist = refill(&mut scratch.history, q.iter().map(|v| v / h));
                 let corrected = self.adaptive_analog() && c.euler_ramp_history(t, end, hist);
-                let (last, report) = stage(end, &first, None, 1. / h, hist, 1., &mut None)?;
+                let (last, report) =
+                    stage(Endpoint, end, &first, None, 1. / h, hist, 1., &mut None)?;
                 let mid = if let Some(mid) = half {
                     mid
                 } else if self.config.adaptive {
@@ -4829,7 +4849,16 @@ impl Simulator {
                         c.euler_ramp_history(t, tm, history);
                     }
                     let mut factors = None;
-                    let half = stage(tm, &first, None, 2. / h, history, 1., &mut factors)?;
+                    let half = stage(
+                        Auxiliary,
+                        tm,
+                        &first,
+                        None,
+                        2. / h,
+                        history,
+                        1.,
+                        &mut factors,
+                    )?;
                     if corrected {
                         // Only passive RLC steps get a ramp correction. Both halves
                         // share a matrix, but the second starts with Q(mid) and
@@ -4837,8 +4866,16 @@ impl Simulator {
                         let (mid, mid_report) = half;
                         c.stage_history(tm, &mid, mid_report, history, None, |_, q| 2. * q / h)?;
                         c.euler_ramp_history(tm, end, history);
-                        let (fine, fine_report) =
-                            stage(end, &mid, None, 2. / h, history, 1., &mut factors)?;
+                        let (fine, fine_report) = stage(
+                            Auxiliary,
+                            end,
+                            &mid,
+                            None,
+                            2. / h,
+                            history,
+                            1.,
+                            &mut factors,
+                        )?;
                         c.stage_history(end, &fine, fine_report, history, None, |_, q| q)?;
                         c.recycle_solution(fine);
                         refined_charge = Some(&*history);
@@ -4885,10 +4922,7 @@ impl Simulator {
                 .zip(&scratch.defect_history)
                 .map(|((f, q), history)| (f + (k * q - history)).abs())
                 .enumerate()
-                .fold(
-                    (0, 0.),
-                    |worst, (i, r)| if r > worst.1 { (i, r) } else { worst },
-                );
+                .fold((0, 0.), worst_defect);
         }
         if self.config.method == Method::SpiceTrap && self.adaptive_analog() {
             c.recover_plate_currents(t..end, &first, &mut mid, &mut last, &mut endpoint.flow);
@@ -5617,7 +5651,11 @@ impl Simulator {
                     max_res_row: row.min(u32::MAX as usize) as u32,
                     max_res_bits: defect.to_bits(),
                     lte_bits: self.stats.last_lte.to_bits(),
-                    state_hash: self.trajectory_hash,
+                    // A missing checkpoint prefix invalidates the full digest.
+                    // Still observe each accepted state without inventing a prefix.
+                    state_hash: self
+                        .trajectory_digest()
+                        .unwrap_or_else(|| hash_state(FNV_OFFSET, self.time, &self.x)),
                 });
                 self.check_flight_record(written);
             }

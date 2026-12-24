@@ -239,6 +239,39 @@ mod tests {
     }
 
     #[test]
+    fn resumed_trace_hashes_states_without_a_checkpoint_digest() -> Result<()> {
+        let mut source = rc(crate::Config {
+            observe_trajectory_hash: false,
+            ..Default::default()
+        })?;
+        source.step(1e-9)?;
+        let mut image = Vec::new();
+        source.save_analog(&mut image)?;
+        let path = unique_path("unobserved");
+        let mut resumed = rc(crate::Config {
+            flight_record_path: Some(path.clone()),
+            ..Default::default()
+        })?;
+        resumed.restart_analog(&image[..])?;
+        let mut expected = Vec::new();
+        for _ in 0..2 {
+            resumed.step(1e-9)?;
+            assert_eq!(resumed.trajectory_digest(), None);
+            expected.push(crate::integrate::hash_state(
+                crate::FNV_OFFSET,
+                resumed.time,
+                &resumed.x,
+            ));
+        }
+        resumed.finish_flight_record();
+        let data = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_ne!(expected[0], expected[1]);
+        assert_eq!([word(&data, 40), word(&data, 88)], expected[..]);
+        Ok(())
+    }
+
+    #[test]
     fn checkpoint_and_snapshot_restores_keep_one_recorder() -> Result<()> {
         let path = unique_path("restore");
         let mut sim = rc(crate::Config {

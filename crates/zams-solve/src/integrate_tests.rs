@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn trapezoidal_defect_captures_rounded_endpoint() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("trap-rounded-{}.zfr", std::process::id()));
+    let config = Config {
+        method: Method::Trapezoidal,
+        adaptive: false,
+        initial_step: 0.03,
+        max_step: 1.,
+        flight_record_path: Some(path.clone()),
+        ..Default::default()
+    };
+    let circuit = crate::parse_netlist("I1 0 out PWL(0 0 1 1)\nR1 out 0 1\nC1 out 0 1")?;
+    let mut sim = Simulator::new(circuit, config, vec![], true)?;
+    sim.step(0.03)?;
+    let end = 0.29;
+    assert_ne!(sim.time + (end - sim.time), end);
+    sim.scratch.defect_history.clear();
+    sim.scratch.stage_defect = (usize::MAX, f64::NAN);
+    sim.trial(end, Method::Trapezoidal, false, false, &[])
+        .map_err(|e| e.diagnose(&sim.circuit))?;
+    assert_eq!(sim.scratch.defect_history, sim.scratch.history);
+    assert!(sim.scratch.stage_defect.1 < 1e-14);
+    drop(sim);
+    std::fs::remove_file(path).unwrap();
+    Ok(())
+}
+
+#[test]
+fn first_nan_dominates_stage_defects() {
+    let (row, value) = [1., f64::NAN, f64::INFINITY, f64::NAN]
+        .into_iter()
+        .enumerate()
+        .fold((0, 0.), worst_defect);
+    assert_eq!(row, 1);
+    assert!(value.is_nan());
+}
+
+#[test]
 fn uic_escape_requires_convergence_and_a_strict_4096_fold_cut() {
     let mut start = UicStart {
         h_first: 4096.,

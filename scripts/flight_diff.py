@@ -46,7 +46,7 @@ def hex_f64(bits):
 def check_record(path, i, record):
     for key in ("t_bits", "dt_bits", "max_res_bits", "lte_bits"):
         value = f64(record[key])
-        if not math.isfinite(value) or value < 0:
+        if not math.isfinite(value) or value < 0 or (key == "dt_bits" and value == 0):
             raise BadTrace(f"{path}: corrupt record {i}: {key} is {hex_f64(record[key])}")
     if record["method"] >= len(METHODS):
         raise BadTrace(f"{path}: corrupt record {i}: unknown method {record['method']}")
@@ -120,6 +120,7 @@ def self_test():
         ("one empty", good, b"", 2, "empty trace", "IDENTICAL"),
         ("truncated", good[:47], good[:47], 2, "not a multiple of 48", "IDENTICAL"),
         ("torn tail", good, good[:-1], 2, "not a multiple of 48", "IDENTICAL"),
+        ("all zeros", bytes(48), bytes(48), 2, "corrupt record 0: dt_bits", "IDENTICAL"),
         ("all ones", b"\xff" * 48, b"\xff" * 48, 2, "corrupt record 0", "IDENTICAL"),
         ("prefix first", good, diverged, 1, "DIVERGENCE at step 2", "matching steps"),
         ("length only", good, good[:96], 1, "after 2 matching steps", "at step"),

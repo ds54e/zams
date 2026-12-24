@@ -534,29 +534,40 @@ fn with_verification<T>(a: &Matrix, run: impl FnOnce(&mut VerificationScratch) -
 // for storage bound to the new graph. All displaced graphs together stay
 // within the entry budget of a single one.
 #[cold]
-fn displace(old: Box<VerificationScratch>, a: &Matrix) -> Box<VerificationScratch> {
+fn displace(mut old: Box<VerificationScratch>, a: &Matrix) -> Box<VerificationScratch> {
     let mut saved = DISPLACED.take();
     let hit = saved
         .iter()
         .position(|graph| graph.matches(a))
         .map(|at| saved.remove(at));
+    // Per-call workspaces belong to the live solver, regardless of graph.
+    let lanes = std::mem::take(&mut old.lanes);
+    let reference = std::mem::take(&mut old.reference);
     saved.insert(0, *old);
     let mut entries = 0;
     let keep = saved
         .iter()
         .take(DISPLACED_GRAPHS)
         .take_while(|graph| {
-            entries += graph.indices.len() + graph.fill;
+            // Rebinding clears vectors but can retain a much larger allocation.
+            entries += graph.indices.capacity()
+                + graph.offsets.capacity()
+                + graph.reciprocal.capacity()
+                + graph.ends.capacity()
+                + graph.fill;
             entries <= VERIFY_ENTRIES
         })
         .count();
     let evicted = saved.drain(keep..).next_back();
     DISPLACED.set(saved);
-    Box::new(hit.unwrap_or_else(|| {
+    let mut live = hit.unwrap_or_else(|| {
         let mut scratch = evicted.unwrap_or_default();
         scratch.bind(a);
         scratch
-    }))
+    });
+    live.lanes = lanes;
+    live.reference = reference;
+    Box::new(live)
 }
 
 // Bind the reciprocal row offsets once. Eligibility still depends on the

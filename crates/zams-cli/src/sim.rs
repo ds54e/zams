@@ -1352,7 +1352,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             // workers above copied the configuration without a path.
             config.flight_record_path = flags
                 .get("--flight-record")
-                .map(|path| flight_record_path(path, point, plan.template.point_count()));
+                .map(|path| flight_record_path(path, point, plan.template.point_count()))
+                .transpose()?;
             let resistances = deck.resistances(&circuit)?;
             if point == 0 {
                 if let Some(start) = load_start {
@@ -2391,18 +2392,21 @@ pub(super) enum Landing {
 
 // One trace per sweep point, as in run.p0.zfr and run.p1.zfr. A single run
 // writes exactly the requested file.
-fn flight_record_path(path: &str, point: usize, points: usize) -> std::path::PathBuf {
+fn flight_record_path(path: &str, point: usize, points: usize) -> Result<std::path::PathBuf> {
     let path = Path::new(path);
+    let stem = path
+        .file_stem()
+        .ok_or("--flight-record requires a file name")?;
     if points <= 1 {
-        return path.into();
+        return Ok(path.into());
     }
-    let mut name = path.file_stem().unwrap_or_default().to_owned();
+    let mut name = stem.to_owned();
     name.push(format!(".p{point}"));
     if let Some(extension) = path.extension() {
         name.push(".");
         name.push(extension);
     }
-    path.with_file_name(name)
+    Ok(path.with_file_name(name))
 }
 
 pub(super) fn start_transient(
@@ -2943,6 +2947,19 @@ pub(crate) fn stamp_cmin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flight_paths_require_a_file_name() -> Result<()> {
+        for path in ["", ".", "..", "/", "dir/.."] {
+            assert!(flight_record_path(path, 0, 2).is_err());
+        }
+        assert_eq!(
+            flight_record_path("run.zfr", 1, 2)?,
+            Path::new("run.p1.zfr")
+        );
+        assert_eq!(flight_record_path("run", 0, 1)?, Path::new("run"));
+        Ok(())
+    }
 
     #[test]
     fn case_insensitive_keys_cover_input_and_output_collisions() {
