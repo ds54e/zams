@@ -134,7 +134,10 @@ pub(super) fn bind(
     }
     if let Some(path) = path {
         let s = Arc::new(HostStim::parse(
-            &fs::read_to_string(path)?,
+            &crate::source_text::read_input_text(
+                Path::new(path),
+                crate::source_text::MAX_DATA_BYTES,
+            )?,
             &session.map.host,
             session.quantum.fs(),
             replay.map_or(0, |r| r.cut.actual),

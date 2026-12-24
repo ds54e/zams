@@ -1328,8 +1328,11 @@ fn load_inputs_with(
         let config_path = Path::new(file)
             .canonicalize()
             .map_err(|e| format!("--config {file}: {e}"))?;
-        let src =
-            std::fs::read_to_string(&config_path).map_err(|e| format!("--config {file}: {e}"))?;
+        let src = crate::source_text::read_bounded_regular_string(
+            &config_path,
+            crate::source_text::MAX_CONFIG_BYTES,
+        )
+        .map_err(|e| format!("--config {file}: {e}"))?;
         let config = crate::front::views::parse_file(&src, &config_path)
             .map_err(|e| format!("--config {file}: {e}"))?;
         let mut cards = crate::spectre::load_with_config(config, load)?;

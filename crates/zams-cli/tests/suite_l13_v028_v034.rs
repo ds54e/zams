@@ -66,3 +66,6 @@ mod v0351_study_equiv_kernel;
 
 #[path = "suite_l13_v028_v034/v0370_center_core.rs"]
 mod v0370_center_core;
+
+#[path = "suite_l13_v028_v034/v0370_bounded_io.rs"]
+mod v0370_bounded_io;

@@ -207,7 +207,10 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
     let mut traces = c.wire_traces(&edges);
     drop(edges);
     let limits = match flags.get("--limits") {
-        Some(file) => parse_limits(&std::fs::read_to_string(file)?)?,
+        Some(file) => parse_limits(&crate::source_text::read_input_text(
+            Path::new(file),
+            crate::source_text::MAX_CONFIG_BYTES,
+        )?)?,
         None => Limits::new(),
     };
     let thresholds: Vec<_> = records

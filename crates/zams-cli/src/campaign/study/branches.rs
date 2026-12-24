@@ -170,7 +170,10 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         image,
         mut options,
         branches,
-    } = Plan::parse(&fs::read_to_string(&manifest)?, base)?;
+    } = Plan::parse(
+        &crate::source_text::read_input_text(&manifest, crate::source_text::MAX_CONFIG_BYTES)?,
+        base,
+    )?;
     let snapshot = stim::Image::load(image.to_str().ok_or("invalid checkpoint path")?)?;
     // Older named-island images store workers per island. Their identity
     // also binds the original total, which the manifest can supply.

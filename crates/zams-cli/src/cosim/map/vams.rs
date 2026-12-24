@@ -51,8 +51,11 @@ impl Declaration {
     pub(super) fn load(self, map: &Map, dir: &Path) -> Result<Binding> {
         check_island(&map.islands, Some(&self.island))?;
         let path = dir.join(self.path);
-        let source =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let source = crate::source_text::read_bounded_regular_string(
+            &path,
+            crate::source_text::MAX_CONFIG_BYTES,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
         let hash = digest(source.as_bytes())?;
         let model = if self.typed {
             Model::Typed(Arc::new(TypedLaw::compile(

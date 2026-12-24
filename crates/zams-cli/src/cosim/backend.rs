@@ -18,7 +18,10 @@ fn needs_portable(flags: &Flags) -> Result<bool> {
     let Some(path) = flags.get("--connect") else {
         return Ok(false);
     };
-    let text = fs::read_to_string(path)?;
+    let text = crate::source_text::read_input_text(
+        std::path::Path::new(path),
+        crate::source_text::MAX_CONFIG_BYTES,
+    )?;
     let (mut udn, mut acmi, mut portable) = (false, false, false);
     for (key, value) in super::map::schema::parse(&text)
         .map_err(|e| crate::outcome::input(format!("{path}: {e}")))?

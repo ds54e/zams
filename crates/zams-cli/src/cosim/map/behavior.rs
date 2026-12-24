@@ -60,7 +60,11 @@ pub(super) fn load(
     let mut modules = BTreeMap::new();
     for file in files {
         let path = dir.join(file);
-        let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let src = crate::source_text::read_bounded_regular_string(
+            &path,
+            crate::source_text::MAX_CONFIG_BYTES,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
         let ast =
             zams_vams::parse_vams(&src).map_err(|ds| crate::deck::vams_diagnostics(&path, ds))?;
         key.push('\0');

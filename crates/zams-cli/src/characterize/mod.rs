@@ -130,7 +130,8 @@ pub fn run(args: &[String]) -> Result<()> {
         .and_then(|s| s.to_str())
         .ok_or("invalid output name")?;
     crate::outcome::phase(crate::Exit::Input);
-    let source = fs::read_to_string(path)?;
+    let source =
+        crate::source_text::read_input_text(Path::new(path), crate::source_text::MAX_CONFIG_BYTES)?;
     let mut diagnostic = String::new();
     let result = (|| -> Result<_> {
         let mut spec = Spec::parse(&source, Path::new(path), ibis)?;
@@ -142,7 +143,10 @@ pub fn run(args: &[String]) -> Result<()> {
                 if p.canonicalize()? == dest {
                     return Err("output overwrites context".into());
                 }
-                external::Context::parse(&fs::read_to_string(p)?, &spec)
+                external::Context::parse(
+                    &crate::source_text::read_input_text(p, crate::source_text::MAX_CONFIG_BYTES)?,
+                    &spec,
+                )
             })
             .transpose()?;
         if spec.min_slack.is_some() && point.as_ref().and_then(|p| p.required).is_none() {

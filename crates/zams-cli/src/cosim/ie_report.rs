@@ -5,7 +5,7 @@ use super::{
     read_map, Map, Result,
 };
 use crate::front::views::{self, Config, View};
-use std::{collections::BTreeSet, fs, io::Write, path::Path};
+use std::{collections::BTreeSet, io::Write, path::Path};
 use zams_cli::cosim_config::{IeParams, Supply};
 use zams_cli::{quote_json, JSON_V1_PREFIX};
 use zams_solve::GuardPolicy;
@@ -65,7 +65,11 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
     let format = format.unwrap_or(Format::Table);
     match config_path {
         Some(path) if flags.is_empty() && includes.is_empty() => {
-            let src = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let src = crate::source_text::read_bounded_regular_string(
+                Path::new(path),
+                crate::source_text::MAX_CONFIG_BYTES,
+            )
+            .map_err(|e| format!("{path}: {e}"))?;
             let config =
                 views::parse_file(&src, Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
             write_config(out, &config, format)
@@ -568,6 +572,7 @@ mod tests {
     use super::*;
     use crate::Scratch;
     use std::collections::BTreeMap;
+    use std::fs;
     use zams_cli::cosim_config::reader::Json;
 
     // Read back the complete document, including string escapes and numeric

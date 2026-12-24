@@ -313,7 +313,8 @@ fn prebuilt(root: &Path, name: &str) -> Result<Option<EngineFile>> {
     let manifest = root.join("pdk_manifest.json");
     let sidecar = path.with_added_extension("sha256");
     if manifest.symlink_metadata().is_ok() {
-        let src = fs::read_to_string(&manifest)?;
+        let src =
+            crate::source_text::read_input_text(&manifest, crate::source_text::MAX_CONFIG_BYTES)?;
         let mut reader = Json::new(&src, "PDK manifest");
         let mut hashes = vec![];
         reader.object(|key, j| {

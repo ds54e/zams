@@ -396,7 +396,7 @@ pub(super) fn run(path: &Path, args: &[String]) -> Result<ExitCode> {
     let flags = crate::parse_flags(args.iter().cloned(), &["--threads"])?.ok_or(HELP)?;
     let workers = crate::periodic::shooting_workers(&flags)?;
     outcome::phase(Exit::Input);
-    let src = fs::read_to_string(path)?;
+    let src = crate::source_text::read_input_text(path, crate::source_text::MAX_CONFIG_BYTES)?;
     let mut json = Json::new(&src, "PMIC");
     let mut tests = vec![];
     let mut schema = String::new();

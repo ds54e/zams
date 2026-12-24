@@ -249,7 +249,10 @@ fn stats(mut gaps: Vec<(f64, &str)>) -> String {
     )
 }
 fn execute(opts: Options) -> Result<Status> {
-    let text = fs::read_to_string(&opts.file)?;
+    let text = crate::source_text::read_input_text(
+        Path::new(&opts.file),
+        crate::source_text::MAX_DATA_BYTES,
+    )?;
     let d = Dump::parse(&text, Path::new(&opts.file).parent().unwrap())?;
     if let Some(output) = opts.flags.get("--sdf") {
         let target = crate::output_path(Path::new(output))?;

@@ -1,9 +1,71 @@
-//! A single decoding boundary for snapshots and bounded streaming readers.
+//! A single decoding boundary for snapshots and bounded input readers.
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
+
+/// Largest hand-written plan, map, spec or config accepted.
+pub const MAX_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest generated table, lock or dump read into memory at once.
+pub const MAX_DATA_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Read a regular file of at most `max_bytes`, following symlinks.
+///
+/// Fails with [`io::ErrorKind::InvalidInput`] for anything but a regular file
+/// and [`io::ErrorKind::FileTooLarge`] above the limit. Errors omit the path.
+///
+/// The type is checked before opening, since opening a named pipe blocks until
+/// a writer appears. The check on the open handle catches a path replaced in
+/// between, except by a pipe with no writer: std has no portable nonblocking
+/// open to close that window.
+pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("file exceeds {max_bytes} bytes"),
+        )
+    };
+    let check = |meta: fs::Metadata| {
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ));
+        }
+        if meta.len() > max_bytes {
+            return Err(too_large());
+        }
+        Ok(())
+    };
+    check(fs::metadata(path)?)?;
+    let file = File::open(path)?;
+    check(file.metadata()?)?;
+    // One extra byte detects growth, and files such as /proc report no length.
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// [`read_bounded_regular_file`] for UTF-8 text, for callers that add the path.
+pub fn read_bounded_regular_string(path: &Path, max_bytes: u64) -> io::Result<String> {
+    String::from_utf8(read_bounded_regular_file(path, max_bytes)?).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
+}
+
+/// [`read_bounded_regular_string`] with the path in the error, kind unchanged.
+pub fn read_input_text(path: &Path, max_bytes: u64) -> io::Result<String> {
+    read_bounded_regular_string(path, max_bytes)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
 
 /// Resolve an input that another process may replace at any time.
 ///
@@ -18,7 +80,7 @@ use std::{
 /// maps it to its recorded input, and the hash check before each append
 /// reports the edit. Never cache the result here: a retargeted symlink must
 /// still show up as a changed dependency. A real deletion remains an error.
-pub(crate) fn canonicalize_input(path: &Path) -> io::Result<PathBuf> {
+pub fn canonicalize_input(path: &Path) -> io::Result<PathBuf> {
     if cfg!(windows) {
         resolve_live(path, Path::canonicalize)
     } else {
@@ -51,7 +113,7 @@ fn ntfs_deleted(path: &Path) -> bool {
     names.next().is_some() && names.next() == Some("$Deleted")
 }
 
-pub(crate) struct SourceText<R = BufReader<File>> {
+pub struct SourceText<R = BufReader<File>> {
     reader: R,
     first: bool,
 }
@@ -190,5 +252,58 @@ mod tests {
         ] {
             assert!(!ntfs_deleted(Path::new(path)), "{path}");
         }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("zams-source-text-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bounded_read_enforces_the_exact_limit_and_file_type() {
+        let dir = scratch("limit");
+        let path = dir.join("plan.json");
+        fs::write(&path, "abcd").unwrap();
+        assert_eq!(read_bounded_regular_file(&path, 4).unwrap(), b"abcd");
+        assert_eq!(read_bounded_regular_file(&path, u64::MAX).unwrap(), b"abcd");
+        let error = read_bounded_regular_file(&path, 3).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(error.to_string(), "file exceeds 3 bytes");
+        let error = read_bounded_regular_file(&dir, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let missing = dir.join("missing.json");
+        let error = read_input_text(&missing, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("missing.json: "), "{error}");
+        fs::write(&path, b"\xff").unwrap();
+        let error = read_bounded_regular_string(&path, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // These files report a zero length, so only the bounded read can stop them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_read_does_not_trust_the_reported_length() {
+        let path = Path::new("/proc/self/status");
+        assert_eq!(fs::metadata(path).unwrap().len(), 0);
+        let error = read_bounded_regular_file(path, 8).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_read_follows_links_to_files_but_not_to_devices() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("links");
+        fs::write(dir.join("plan.json"), "{}").unwrap();
+        symlink("plan.json", dir.join("file")).unwrap();
+        symlink("/dev/zero", dir.join("device")).unwrap();
+        assert_eq!(read_input_text(&dir.join("file"), 2).unwrap(), "{}");
+        let error = read_input_text(&dir.join("device"), 2).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

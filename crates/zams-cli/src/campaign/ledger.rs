@@ -61,7 +61,10 @@ impl LedgerReader {
         points: &[PointFingerprint],
     ) -> Result<Self> {
         let stored = super::check_manifest(
-            &std::fs::read_to_string(dir.join("campaign.json"))?,
+            &crate::source_text::read_input_text(
+                &dir.join("campaign.json"),
+                crate::source_text::MAX_DATA_BYTES,
+            )?,
             fp,
             points.len(),
         )?;

@@ -12,6 +12,10 @@ mod event_fixture;
 pub mod layout;
 #[path = "../../../crates/zams-cli/src/portable_sha.rs"]
 mod portable_sha;
+// The shared filelist parser reads through this module.
+#[allow(dead_code)]
+#[path = "../../../crates/zams-cli/src/source_text.rs"]
+mod source_text;
 mod standalone;
 mod typed;
 mod wire;

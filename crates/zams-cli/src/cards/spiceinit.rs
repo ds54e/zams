@@ -3,7 +3,7 @@
 use super::{file_arg, lowercase, pdk_path, split, Result, SourceLine, SpiceLine};
 use std::io::Write as _;
 use std::{
-    env, fs,
+    env,
     path::{Path, PathBuf},
 };
 use zams_cli::{
@@ -136,7 +136,11 @@ impl Startup {
             return Ok(init);
         };
         let dir = file.parent().unwrap();
-        let src = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let src = crate::source_text::read_bounded_regular_string(
+            &file,
+            crate::source_text::MAX_CONFIG_BYTES,
+        )
+        .map_err(|e| format!("{}: {e}", file.display()))?;
         for (i, raw) in src.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with(['*', '#']) {

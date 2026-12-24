@@ -534,7 +534,7 @@ impl OsdiBundleEntry {
 }
 
 fn read_manifest(file: &Path) -> Result<OsdiBundleManifest> {
-    let json = fs::read_to_string(file).at(file)?;
+    let json = crate::source_text::read_input_text(file, crate::source_text::MAX_CONFIG_BYTES)?;
     OsdiBundleManifest::parse(&json).map_err(|e| format!("{}: {e}", file.display()).into())
 }
 

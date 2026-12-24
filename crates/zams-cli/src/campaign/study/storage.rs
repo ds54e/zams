@@ -185,7 +185,10 @@ pub(super) fn save(dir: &Path, path: &Path, src: &str, snapshots: &[Snapshot]) -
 }
 
 pub(super) fn read(dir: &Path) -> Result<(PathBuf, Study, Vec<Snapshot>)> {
-    let text = fs::read_to_string(dir.join("study.lock.json"))?;
+    let text = crate::source_text::read_input_text(
+        &dir.join("study.lock.json"),
+        crate::source_text::MAX_DATA_BYTES,
+    )?;
     let mut j = Json::new(&text, "study lock");
     let (mut path, mut src, mut digest, mut schema) =
         (PathBuf::new(), String::new(), String::new(), String::new());

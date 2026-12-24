@@ -523,8 +523,11 @@ impl Overrides {
                 if !path.is_file() {
                     return Err(format!("{}: expected a regular VAMS file", path.display()).into());
                 }
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let text = crate::source_text::read_bounded_regular_string(
+                    &path,
+                    crate::source_text::MAX_CONFIG_BYTES,
+                )
+                .map_err(|e| format!("{}: {e}", path.display()))?;
                 let ast = zams_vams::parse_vams(&text)
                     .map_err(|d| format!("{}: {}", path.display(), diagnostics(d)))?;
                 // Fold declared overrides first, including any dependent defaults.

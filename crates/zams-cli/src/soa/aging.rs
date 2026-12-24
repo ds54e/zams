@@ -37,8 +37,11 @@ fn thermal(
 ) -> Result<(Circuit, ThermalHistory)> {
     let mut builder = deck.builder()?;
     crate::sim::stamp_cmin(&mut builder, cmin)?;
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("--thermal-history {path}: {e}"))?;
+    let text = crate::source_text::read_bounded_regular_string(
+        std::path::Path::new(path),
+        crate::source_text::MAX_DATA_BYTES,
+    )
+    .map_err(|e| format!("--thermal-history {path}: {e}"))?;
     let mut rows = text.lines().filter(|l| !l.trim().is_empty());
     let header = rows.next().ok_or("missing thermal history header")?;
     if header == "device,ambient_K,rth_K/W,cth_J/K,power_W" {
@@ -169,7 +172,10 @@ pub(super) fn run(
     workers: Option<usize>,
 ) -> Result<()> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
-    let text = std::fs::read_to_string(path)?;
+    let text = crate::source_text::read_input_text(
+        std::path::Path::new(path),
+        crate::source_text::MAX_CONFIG_BYTES,
+    )?;
     let mut args = BTreeMap::new();
     for line in text
         .lines()

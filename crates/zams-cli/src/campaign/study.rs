@@ -506,7 +506,7 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
     crate::outcome::phase(crate::Exit::Input);
     let (path, mut s, snapshots) = if cmd == "run" {
         let path = Path::new(input).canonicalize()?;
-        let src = fs::read_to_string(&path)?;
+        let src = crate::source_text::read_input_text(&path, crate::source_text::MAX_CONFIG_BYTES)?;
         let study = Study::parse(&src)?;
         let resume = flags.contains_key("--resume");
         if !resume && dir.join("study.lock.json").exists() {
@@ -541,10 +541,19 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
     };
     if cmd == "report" {
         if path.exists() {
-            s = revised(s, &fs::read_to_string(&path)?)?;
+            s = revised(
+                s,
+                &crate::source_text::read_input_text(&path, crate::source_text::MAX_CONFIG_BYTES)?,
+            )?;
         }
         if let Some(specs) = flags.get("--specs") {
-            s = revised(s, &fs::read_to_string(specs)?)?;
+            s = revised(
+                s,
+                &crate::source_text::read_input_text(
+                    Path::new(specs),
+                    crate::source_text::MAX_CONFIG_BYTES,
+                )?,
+            )?;
         }
         writeln!(
             std::io::stderr(),

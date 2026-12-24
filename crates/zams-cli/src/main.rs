@@ -49,7 +49,6 @@ mod rows;
 mod scaled;
 mod sim;
 mod soa;
-mod source_text;
 mod spectre;
 mod touchstone;
 #[path = "bin/bench/vacask/deck.rs"]
@@ -65,6 +64,7 @@ use std::process::ExitCode;
 pub use std::{collections::BTreeSet, process::Command};
 use zams_cli::env_compat::{self, osdi_dir};
 use zams_cli::numeric::integer;
+use zams_cli::source_text;
 use zams_cli::{quote_json as quoted, JSON_V1_PREFIX};
 use zams_solve::SpiceDeck;
 

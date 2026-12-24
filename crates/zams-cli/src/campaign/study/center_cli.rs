@@ -6,7 +6,6 @@
 //! tangent and noise vetoes still apply exactly as they would to a live oracle.
 use super::*;
 use crate::outcome::{self, Check, Exit};
-use std::io::Read;
 use zams_cli::campaign::center::{
     Budget, CenterFreeze, CenterOracle, CenterReport, CenterSurface, Evaluation, Failure,
     TrustRegionStepper,
@@ -177,25 +176,18 @@ fn parse(src: &str) -> Result<Plan> {
 }
 
 fn read_plan(input: &Path) -> Result<Plan> {
-    const MAX_BYTES: u64 = 64 * 1024 * 1024;
-    const TOO_LARGE: &str = "center plan exceeds 64 MiB";
+    use crate::source_text::{read_bounded_regular_string, MAX_CONFIG_BYTES};
+    use std::io::ErrorKind;
 
-    // Check before opening so a named pipe cannot block waiting for a writer.
-    let metadata = input.metadata()?;
-    if !metadata.is_file() {
-        return Err("expected a regular file for the center plan".into());
-    }
-    if metadata.len() > MAX_BYTES {
-        return Err(TOO_LARGE.into());
-    }
-    // Allow one extra byte to detect growth without parsing a truncated plan.
-    let mut src = String::new();
-    let len = fs::File::open(input)?
-        .take(MAX_BYTES + 1)
-        .read_to_string(&mut src)?;
-    if len as u64 > MAX_BYTES {
-        return Err(TOO_LARGE.into());
-    }
+    let src = read_bounded_regular_string(input, MAX_CONFIG_BYTES).map_err(
+        |e| -> Box<dyn std::error::Error> {
+            match e.kind() {
+                ErrorKind::InvalidInput => "expected a regular file for the center plan".into(),
+                ErrorKind::FileTooLarge => "center plan exceeds 64 MiB".into(),
+                _ => e.into(),
+            }
+        },
+    )?;
     parse(&src)
 }
 

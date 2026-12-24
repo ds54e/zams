@@ -283,7 +283,11 @@ impl Campaign {
                 };
                 return Err(CampaignError::Manifest(reason.into()));
             }
-            let previous = check_manifest(&fs::read_to_string(&path)?, fp, points.len())?;
+            let previous = check_manifest(
+                &crate::source_text::read_input_text(&path, crate::source_text::MAX_DATA_BYTES)?,
+                fp,
+                points.len(),
+            )?;
             for (i, (old, new)) in previous.iter().zip(points).enumerate() {
                 if *old != new.hex() {
                     invalidated.push(i as u32);

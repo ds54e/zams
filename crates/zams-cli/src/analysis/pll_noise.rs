@@ -330,7 +330,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     }
     let path = Path::new(required(&flags, "--pll-noise")?);
     outcome::phase(Exit::Input);
-    let mut spec = Spec::parse(&std::fs::read_to_string(path)?)?;
+    let mut spec = Spec::parse(&crate::source_text::read_input_text(
+        path,
+        crate::source_text::MAX_CONFIG_BYTES,
+    )?)?;
     spec.decks(path.parent().unwrap_or(Path::new(".")), &flags)?;
     spec.report()
 }

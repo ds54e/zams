@@ -1725,11 +1725,18 @@ fn read_map(
     let path = flags.get("--connect").ok_or("missing --connect")?;
     let config_path = flags.get("--config").map(Path::new);
     let config = config_path
-        .map(|file| fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display())))
+        .map(|file| {
+            crate::source_text::read_bounded_regular_string(
+                file,
+                crate::source_text::MAX_CONFIG_BYTES,
+            )
+            .map_err(|e| format!("{}: {e}", file.display()))
+        })
         .transpose()?;
     let connect = Path::new(path).canonicalize()?;
     let dir = connect.parent().unwrap();
-    let map_text = fs::read_to_string(&connect)?;
+    let map_text =
+        crate::source_text::read_input_text(&connect, crate::source_text::MAX_CONFIG_BYTES)?;
     Map::elaborate_with(
         &map_text,
         dir,

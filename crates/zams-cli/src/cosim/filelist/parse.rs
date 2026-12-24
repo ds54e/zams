@@ -1,9 +1,6 @@
 //! Ordered, simulator-independent subset of HDL project filelists.
 use crate::Result;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(Default, Debug)]
 pub(crate) struct FileList {
@@ -29,7 +26,11 @@ impl FileList {
                 format!("recursive or too deeply nested filelist {}", path.display()).into(),
             );
         }
-        let src = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let src = crate::source_text::read_bounded_regular_string(
+            &path,
+            crate::source_text::MAX_CONFIG_BYTES,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
         let src = src.strip_prefix('\u{feff}').unwrap_or(&src);
         self.filelists.push(path.clone());
         stack.push(path.clone());

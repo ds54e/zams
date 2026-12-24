@@ -238,6 +238,22 @@ fn input(path: &Path) -> io::Result<File> {
         .map_err(|e| io::Error::new(e.kind(), format!("cannot open {}: {e}", path.display())))
 }
 
+/// Read a manifest or measurement file of at most 64 MiB.
+fn input_text(path: &Path) -> io::Result<String> {
+    use io::ErrorKind::{InvalidInput, NotADirectory, NotFound};
+    crate::source_text::read_bounded_regular_string(path, crate::source_text::MAX_CONFIG_BYTES)
+        .map_err(|e| {
+            let file = path.display();
+            let reason = match e.kind() {
+                NotFound | NotADirectory | InvalidInput => {
+                    format!("missing input file or not a regular file: {file}")
+                }
+                _ => format!("cannot read {file}: {e}"),
+            };
+            io::Error::new(e.kind(), reason)
+        })
+}
+
 fn prefix_seconds(time: f64) -> Result<f64> {
     if !time.is_finite() || time <= 0. {
         return Err("prefix_time must be finite and positive".into());
@@ -275,8 +291,7 @@ fn manifest_case(json: &mut Json<'_>, base: &Path) -> Result<Case> {
 
 fn manifest(path: &Path) -> Result<Vec<Case>> {
     let base = path.parent().unwrap_or(Path::new("."));
-    let text = io::read_to_string(input(path)?)
-        .map_err(|e| io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display())))?;
+    let text = input_text(path)?;
     let mut json = Json::new(&text, "check manifest");
     let mut cases = Vec::new();
     let mut prefix_time = None;
