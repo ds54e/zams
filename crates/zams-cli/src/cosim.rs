@@ -2749,7 +2749,7 @@ fn exchange(
         hash: FNV_OFFSET,
     };
     let mut discard = std::io::sink();
-    let mut stdout = std::io::stdout();
+    let mut stdout = crate::outcome::stdout();
     // Keep each attempt private so a divergent replay cannot leak output
     // into the retry, and a failed cold check never reports staged hashes.
     let mut staged = Vec::new();

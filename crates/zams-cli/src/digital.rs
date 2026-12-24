@@ -268,7 +268,7 @@ fn report_selection(flags: &BTreeMap<String, String>, selection: &str) -> std::i
     // Keep checkpoint diagnostics identical across peers. A profiled run
     // records the selection with the other key=value fields on stdout.
     if flags.contains_key("--profile") {
-        writeln!(std::io::stdout(), "auto_backend={selection}")?;
+        writeln!(crate::outcome::stdout(), "auto_backend={selection}")?;
     } else {
         let _ = writeln!(std::io::stderr(), "zams: auto-selected {selection}");
     }
