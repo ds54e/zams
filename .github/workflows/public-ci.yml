@@ -73,6 +73,19 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Install Rust 1.100.0
         run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt && rustup default 1.100.0
+      - name: Cache Cargo registry and target/debug
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-${{ hashFiles('Cargo.lock', 'crates/zams-solve/src/**', 'crates/zams-osdi/src/**', 'crates/zams-vams/src/**', 'crates/zams-detmath/src/**', 'crates/zams-api/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
       - run: ./scripts/check_docs.sh
@@ -94,6 +107,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc iverilog verilator zlib1g-dev
           test -f /usr/share/verilator/include/gtkwave/fstapi.c
+      - name: Cache Cargo registry and target/debug
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-${{ hashFiles('Cargo.lock', 'crates/zams-solve/src/**', 'crates/zams-osdi/src/**', 'crates/zams-vams/src/**', 'crates/zams-detmath/src/**', 'crates/zams-api/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-
       - run: cargo fetch --locked
       - run: cargo test --offline --locked --workspace
 
@@ -182,6 +208,19 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Cache Cargo registry and target/debug
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-${{ hashFiles('Cargo.lock', 'crates/zams-solve/src/**', 'crates/zams-osdi/src/**', 'crates/zams-vams/src/**', 'crates/zams-detmath/src/**', 'crates/zams-api/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-
       - name: Build and test the native ARM64 CLI
         run: |
           set -euo pipefail
@@ -251,6 +290,20 @@ jobs:
         run: |
           & 'C:\msys64\usr\bin\pacman.exe' -S --noconfirm mingw-w64-ucrt-x86_64-iverilog
           'C:\msys64\ucrt64\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Cache Cargo registry and target/debug
+        if: matrix.leg != 'static-release-smoke'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-${{ hashFiles('Cargo.lock', 'crates/zams-solve/src/**', 'crates/zams-osdi/src/**', 'crates/zams-vams/src/**', 'crates/zams-detmath/src/**', 'crates/zams-api/src/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.leg || 'default' }}-1.100.0-
       - name: Fetch locked dependencies
         shell: pwsh
         run: |
