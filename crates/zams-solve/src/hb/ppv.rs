@@ -15,10 +15,31 @@ pub struct HbAdjoint {
     pub normalization_error: f64,
     /// df0/dp per declared DC source value (before multiplication), in Hz/V or Hz/A.
     pub source_sensitivities: BTreeMap<String, f64>,
+    /// Absolute frequency correction from the independent residual, with a roundoff floor.
+    pub df_unc_hz: f64,
+    /// Largest transverse multiplier magnitude and its distance below one.
+    pub transverse_radius: f64,
+    pub transverse_margin: f64,
     frequency_hz: f64,
 }
 
 impl HbAdjoint {
+    pub fn q_eff(&self) -> f64 {
+        std::f64::consts::PI / -self.transverse_radius.ln()
+    }
+
+    /// Require both a part per billion and a thousandth of the linewidth.
+    pub fn check_frequency(&self) -> Result<()> {
+        let limit = self.frequency_hz * 1e-9_f64.min(1e-3 / self.q_eff());
+        if self.df_unc_hz > limit {
+            return Err(error(format!(
+                "unresolved HB frequency: df_unc_hz={} exceeds {limit}",
+                self.df_unc_hz
+            )));
+        }
+        Ok(())
+    }
+
     /// df0/dp for a parameter with known partial derivative of the physical
     /// HB residual (flow + dQ/dt - drive) at fixed state and frequency.
     /// Supply its DC through K coefficients in the orbit's Fourier convention.
@@ -63,7 +84,18 @@ fn bordered_transpose(jacs: &[Jacobian], b: &[Vec<Z>], x: &[Vec<Z>], omega: f64)
     let dim = x[0].len();
     let order = bordered_order(k, dim)?;
     let size = order - 1;
-    let mut matrix = Matrix::new(order);
+    let mut matrix = harmonic_transpose(jacs, k, omega, false);
+    let (slot, tangent) = phase_border(x)?;
+    matrix.add(slot, size, tangent.recip());
+    for (i, v) in pack(b).into_iter().enumerate() {
+        matrix.add(size, i, v);
+    }
+    Ok(matrix)
+}
+
+fn harmonic_transpose(jacs: &[Jacobian], k: usize, omega: f64, charge: bool) -> Matrix {
+    let dim = jacs[0].0.dim();
+    let mut matrix = Matrix::new((2 * k + 1) * dim + 1);
     let re = |h: usize| (2 * h).saturating_sub(1) * dim;
     for row in 0..dim {
         let cols: BTreeSet<_> = jacs
@@ -82,7 +114,13 @@ fn bordered_transpose(jacs: &[Jacobian], b: &[Vec<Z>], x: &[Vec<Z>], omega: f64)
             let g = coefficients(false);
             let c = coefficients(true);
             for h in 0..=k {
-                let coeff = |index: usize| g[index] + Z::new(0., h as f64 * omega) * c[index];
+                let coeff = |index: usize| {
+                    if charge {
+                        c[index]
+                    } else {
+                        g[index] + Z::new(0., h as f64 * omega) * c[index]
+                    }
+                };
                 for l in 0..=k {
                     let plus = coeff((h + g.len() - l) % g.len());
                     let minus = if l == 0 { Z::default() } else { coeff(h + l) };
@@ -102,13 +140,11 @@ fn bordered_transpose(jacs: &[Jacobian], b: &[Vec<Z>], x: &[Vec<Z>], omega: f64)
             }
         }
     }
-    let (slot, tangent) = phase_border(x)?;
-    matrix.add(slot, size, tangent.recip());
-    for (i, v) in pack(b).into_iter().enumerate() {
-        matrix.add(size, i, v);
-    }
-    Ok(matrix)
+    matrix
 }
+
+#[path = "deflated.rs"]
+mod deflated;
 
 fn phase_border(x: &[Vec<Z>]) -> Result<(usize, f64)> {
     let dim = x[0].len();
@@ -241,13 +277,42 @@ impl Circuit {
             cache.as_ref().unwrap().result.clone()
         };
         result
-            .get_or_init(|| self.compute_adjoint(orbit, bias).map(Arc::new))
+            .get_or_init(|| self.compute_adjoint(orbit, bias, false).map(Arc::new))
             .clone()
     }
 
-    fn compute_adjoint(&self, orbit: &HarmonicBalance, bias: Vec<f64>) -> Result<HbAdjoint> {
+    pub(super) fn autonomous_system(
+        &self,
+        bias: Vec<f64>,
+        omega: f64,
+        k: usize,
+        n: usize,
+    ) -> Result<System> {
+        let dim = self.core.init.len();
+        let mut circuit = self.hb_biased_worker(bias)?;
+        let dc_drive = circuit.take_hb_dc_drive();
+        circuit.hb_instantaneous();
+        Ok(System {
+            drive_bin: 1,
+            load: None,
+            workers: circuit.into_phase_workers(n)?,
+            omega,
+            n,
+            dc_drive,
+            drive: vec![vec![Z::default(); dim]],
+            waves: vec![vec![]; k + 1],
+        })
+    }
+
+    pub(super) fn compute_adjoint(
+        &self,
+        orbit: &HarmonicBalance,
+        bias: Vec<f64>,
+        refine_margin: bool,
+    ) -> Result<HbAdjoint> {
         let x = &orbit.harmonics;
         let k = x.len().saturating_sub(1);
+        self.check_lumped_band(orbit.frequency_hz, k as f64 * orbit.frequency_hz)?;
         let omega = TAU * orbit.frequency_hz;
         let dim = self.core.init.len();
         if !(1..=MAX_HARMONICS).contains(&k)
@@ -263,21 +328,9 @@ impl Circuit {
         }
         bordered_order(k, dim)?;
         let n = 2 * pac::conversion_grid(k);
-        let mut circuit = self.hb_biased_worker(bias)?;
-        let dc_drive = circuit.take_hb_dc_drive();
-        circuit.hb_instantaneous();
-        let system = System {
-            drive_bin: 1,
-            load: None,
-            workers: circuit.into_phase_workers(n)?,
-            omega,
-            n,
-            dc_drive,
-            drive: vec![vec![Z::default(); dim]],
-            waves: vec![vec![]; k + 1],
-        };
+        let system = self.autonomous_system(bias, omega, k, n)?;
         let mut b = vec![vec![Z::default(); dim]; n / 2 + 1];
-        let e = system.evaluate_grid(x, 0., SampleMode::Newton, n, n / 2, Some(&mut b))?;
+        let mut e = system.evaluate_grid(x, 0., SampleMode::Newton, n, n / 2, Some(&mut b))?;
         if scaled_peak(&e.residual, &e.scale, &e.roundoff, omega, 1e-6) > 1. {
             return Err(error("unresolved autonomous HB orbit residual"));
         }
@@ -288,10 +341,11 @@ impl Circuit {
                 "unresolved autonomous HB orbit residual on coprime grid",
             ));
         }
-        stability::check_autonomous(
+        let mesh = stability::check_autonomous(
             &e.jacobians,
             &self.capacitor_shunts(),
             orbit.frequency_hz,
+            refine_margin,
             |theta| {
                 let mut state: Vec<_> = x[0].iter().map(|z| z.re).collect();
                 for (h, band) in x.iter().enumerate().skip(1) {
@@ -304,12 +358,25 @@ impl Circuit {
             },
         )?;
         // Preserve the established rounding of small high-Q reference
-        // problems. Larger systems never assemble the coupled matrix.
-        let (v1, mu) = if bordered_order(k, dim)? <= 128 {
+        // problems. Unresolved pairs also need the assembled pencil.
+        let deflate = matches!(mesh, stability::AutonomousMesh::UnresolvedPair);
+        if deflate && bordered_order(k, dim)? > 2048 {
+            return Err(error(
+                "autonomous transverse Floquet deflation exceeds order limit",
+            ));
+        }
+        let (v1, mu) = if bordered_order(k, dim)? <= 128 || deflate {
             let matrix = bordered_transpose(&e.jacobians, &b[..=k], x, omega)?;
             let mut rhs = vec![0.; matrix.dim()];
             *rhs.last_mut().unwrap() = 1.;
-            let (mut w, _) = crate::linear::solve(&matrix, &rhs, &Backend::Sparse)?;
+            let (mut w, _) =
+                crate::linear::solve(&matrix, &rhs, &Backend::Sparse).map_err(|e| {
+                    if deflate {
+                        error(format!("undecidable transverse Floquet phase border: {e}"))
+                    } else {
+                        e
+                    }
+                })?;
             let mu = w.pop().unwrap();
             let mut v1 = unpack(&w, dim);
             // Packed transpose weights multiply Re/Im once. Parseval counts each
@@ -319,7 +386,7 @@ impl Circuit {
             }
             (v1, mu)
         } else {
-            iterative_adjoint(&system, e.jacobians, &b[..=k], x)?
+            iterative_adjoint(&system, std::mem::take(&mut e.jacobians), &b[..=k], x)?
         };
         if !mu.is_finite() || mu.abs() > 1e-9 {
             return Err(error(format!(
@@ -346,6 +413,13 @@ impl Circuit {
             }
             normalization_error = normalization_error.max((norm - 1.).abs());
         }
+        let (transverse_radius, transverse_margin) = match mesh {
+            stability::AutonomousMesh::Resolved(r) => (r, 1. - r),
+            stability::AutonomousMesh::UnresolvedPair => {
+                deflated::certify(&e.jacobians, x, &v1, &b[..=k], orbit.frequency_hz)
+                    .map_err(|e| error(format!("autonomous transverse Floquet deflation: {e}")))?
+            }
+        };
         let mut source_sensitivities = BTreeMap::new();
         for (name, source) in &self.core.named_sources {
             let (p, n) = self.source_rows(source.index);
@@ -358,13 +432,19 @@ impl Circuit {
                 .map_err(|_| error("non-finite HB source sensitivity"))?;
             source_sensitivities.insert(name.clone(), df);
         }
-        Ok(HbAdjoint {
+        let mut adjoint = HbAdjoint {
+            df_unc_hz: 0.,
             harmonics: v1,
+            transverse_radius,
+            transverse_margin,
             mu,
             normalization_error,
             source_sensitivities,
             frequency_hz: orbit.frequency_hz,
-        })
+        };
+        adjoint.df_unc_hz = adjoint.frequency_sensitivity(&check.residual[..=k])?.abs()
+            + 32. * f64::EPSILON * orbit.frequency_hz;
+        Ok(adjoint)
     }
 
     /// Free-running white timing diffusion. Use [PhaseDiffusion::l_dbc_per_hz]
@@ -373,6 +453,14 @@ impl Circuit {
     /// Use [Self::hb_auto_pnoise_at] for the linearized spectrum including flicker.
     pub fn hb_auto_pnoise(&self, orbit: &HarmonicBalance) -> Result<PhaseDiffusion> {
         self.require_white_declarations("autonomous HB PNoise", true)?;
+        // A reversing junction needs product integration of |I| on both
+        // grids. Reuse the same quadrature as its signed sideband powers.
+        if !self.core.diodes.is_empty() {
+            return Ok(PhaseDiffusion {
+                c: self.hb_auto_frequency_noise(orbit)?.h0 * 0.5,
+                f0_hz: orbit.frequency_hz,
+            });
+        }
         let ppv = self.cached_adjoint(orbit)?;
         let average = |n, shift| -> Result<f64> {
             let states = synthesize(&shifted_harmonics(&orbit.harmonics, shift), n);
@@ -403,8 +491,12 @@ impl Circuit {
         if !c.is_finite() || !check.is_finite() || (c - check).abs() > 1e-8 * c.max(check) {
             return Err(error("unresolved autonomous HB white noise average"));
         }
+        let em =
+            self.lumped_phase_power(orbit.frequency_hz, 0., ppv.harmonics.len() - 1, |k, row| {
+                ppv.harmonics[k][row.0]
+            })?;
         Ok(PhaseDiffusion {
-            c,
+            c: c + 0.5 * em,
             f0_hz: orbit.frequency_hz,
         })
     }

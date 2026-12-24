@@ -1,6 +1,8 @@
 //! Fixed-path transient adjoint. Clock decisions are sampled on the left of
 //! each edge. A controlled switch lands on its voltage guard in the simulator.
 mod ledger;
+mod timing;
+use timing::Timing;
 mod monodromy;
 pub use ledger::{DefectEvaluator, ErrorLedger, LedgerWindow, Uncertified};
 pub use monodromy::Monodromy;
@@ -83,12 +85,14 @@ struct Point {
     x: Arc<[f64]>,
 }
 
+#[derive(Clone)]
 struct Guard {
     event: usize,
     normal: Vec<(Node, f64)>,
     resolution: f64,
 }
 
+#[derive(Clone)]
 struct Step {
     // A prescribed slope change can project the algebraic current at fixed
     // charge. The preceding window must retain its incoming endpoint.
@@ -626,7 +630,7 @@ impl CellTape {
         };
         let mut pool = LuTemplatePool::new();
         let mut initial =
-            self.reverse_with_pool(objective, expected, &mut visit, None, &mut pool)?;
+            self.reverse_with_pool(objective, expected, &mut visit, None, None, &mut pool)?;
         if self.initial_dc && !params.is_empty() {
             let dc = pool.initial_dc(&first.circuit, first.start.t, &first.start.x)?;
             let zeros = vec![0.; initial.len()];
@@ -659,6 +663,7 @@ impl CellTape {
             expected,
             visit,
             ledger,
+            None,
             &mut LuTemplatePool::new(),
         )
     }
@@ -669,6 +674,7 @@ impl CellTape {
         expected: &CellPath,
         visit: &mut Visitor<'_>,
         mut ledger: Option<&mut ledger::Accumulator<'_>>,
+        mut timing: Option<&mut Timing>,
         pool: &mut LuTemplatePool,
     ) -> Result<Vec<f64>> {
         self.check_path(expected)?;
@@ -678,10 +684,16 @@ impl CellTape {
             return Err(error("invalid cell tape terminal objective").into());
         }
         let mut rhs = objective.to_vec();
-        let mut time_bar = 0.;
+        let mut time_bar = match &timing {
+            Some(Timing::Section { time_seed, .. }) => *time_seed,
+            _ => 0.,
+        };
         let mut event_bars = vec![0.; self.path.events.len()];
         for (i, segment) in self.segments.iter().enumerate().rev() {
             if let Some(post) = self.segments.get(i + 1) {
+                if let Some(Timing::Phase(trace)) = &mut timing {
+                    trace.outgoing(post, &rhs)?;
+                }
                 reverse_jump(
                     segment,
                     post,
@@ -705,7 +717,7 @@ impl CellTape {
                     step,
                     &mut rhs,
                     (&mut time_bar, &mut event_bars),
-                    (visit, ledger.as_deref_mut()),
+                    (visit, ledger.as_deref_mut(), timing.as_deref_mut()),
                     pool,
                 )?;
                 // The next BDF2 step also depends directly on this left endpoint.
@@ -1099,6 +1111,19 @@ fn guard_velocity(
     stages: &[Stage],
     work: &mut [f64],
 ) -> Result<(Vec<f64>, f64)> {
+    let v = endpoint_velocity(biases, stages, work);
+    let rate: f64 = g
+        .normal
+        .iter()
+        .map(|&(node, a)| a * crate::voltage(&v, node))
+        .sum();
+    if !rate.is_finite() || rate.abs() * h <= 8. * g.resolution {
+        return Err(CellError::Grazing(g.event));
+    }
+    Ok((v, rate))
+}
+
+fn endpoint_velocity(biases: &[Bias], stages: &[Stage], work: &mut [f64]) -> Vec<f64> {
     // Schur complement of the bordered system [R_x R_tau; g_x 0].
     // Eliminate all implicit stages (including the intermediate TR stage)
     // to obtain v = -R_x^-1 R_tau and the discrete crossing rate g_x v.
@@ -1115,16 +1140,7 @@ fn guard_velocity(
         stage.lu.solve(&mut v, work);
         velocity.push(v);
     }
-    let v = velocity.pop().unwrap();
-    let rate: f64 = g
-        .normal
-        .iter()
-        .map(|&(node, a)| a * crate::voltage(&v, node))
-        .sum();
-    if !rate.is_finite() || rate.abs() * h <= 8. * g.resolution {
-        return Err(CellError::Grazing(g.event));
-    }
-    Ok((v, rate))
+    velocity.pop().unwrap()
 }
 
 fn apply_guard_border(
@@ -1135,7 +1151,7 @@ fn apply_guard_border(
     downstream: f64,
     rhs: &mut [f64],
     work: &mut [f64],
-) -> Result<()> {
+) -> Result<(f64, Vec<f64>)> {
     let (v, rate) = guard_velocity(g, h, biases, stages, work)?;
     let multiplier = (downstream + dot(rhs, &v)) / rate;
     for &(node, a) in &g.normal {
@@ -1143,8 +1159,14 @@ fn apply_guard_border(
             rhs[node.0] -= multiplier * a;
         }
     }
-    Ok(())
+    Ok((multiplier, v))
 }
+
+type ReverseVisitors<'a, 'b, 'c, 'd> = (
+    &'a mut Visitor<'b>,
+    Option<&'a mut ledger::Accumulator<'c>>,
+    Option<&'a mut Timing<'d>>,
+);
 
 fn reverse_step(
     segment: &Segment,
@@ -1152,7 +1174,7 @@ fn reverse_step(
     step: &Step,
     rhs: &mut Vec<f64>,
     (time_bar, event_bars): (&mut f64, &mut [f64]),
-    (visit, mut ledger): (&mut Visitor<'_>, Option<&mut ledger::Accumulator<'_>>),
+    (visit, mut ledger, mut timing): ReverseVisitors<'_, '_, '_, '_>,
     pool: &mut LuTemplatePool,
 ) -> Result<Option<(Vec<f64>, f64)>> {
     let c = &segment.circuit;
@@ -1168,7 +1190,7 @@ fn reverse_step(
     let (biases, stages) = linearize_step_with_pool(c, &points, step, h, |m| m, pool)?;
     let mut work = vec![0.; n];
     if let Some(g) = &step.guard {
-        apply_guard_border(
+        let (multiplier, velocity) = apply_guard_border(
             g,
             h,
             &biases,
@@ -1177,6 +1199,13 @@ fn reverse_step(
             rhs,
             &mut work,
         )?;
+        match &mut timing {
+            Some(Timing::Phase(trace)) => {
+                trace.incoming(g, &step.end, rhs, &velocity, multiplier)?
+            }
+            Some(Timing::Section { weights, .. }) => weights[g.event] = multiplier,
+            None => {}
+        }
     }
     let count = points.len();
     let mut bars = vec![vec![0.; n]; count];
@@ -1209,6 +1238,9 @@ fn reverse_step(
                 weights[j].1[i] += hist.charge * l;
             }
         }
+    }
+    if let Some(Timing::Phase(trace)) = timing {
+        trace.interval(start, step, &weights)?;
     }
     for (p, (wf, wq)) in points.into_iter().zip(weights) {
         if p.t < segment.start.t {

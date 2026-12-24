@@ -1,6 +1,6 @@
 //! Floquet test on the supplied Fourier orbit. Propagate charge perturbations
 //! so algebraic voltages and branch currents do not introduce unit multipliers.
-use super::{parallel, Circuit, HarmonicBalance, Jacobian, Z};
+use super::{parallel, AutoHbDiagnostic, Circuit, HarmonicBalance, Jacobian, Z};
 use crate::{
     api::AmsError,
     error,
@@ -1013,12 +1013,21 @@ fn autonomous_multipliers(
     Ok((phase, roots))
 }
 
+// A pair unresolved by time stepping is eligible for spectral deflation
+// only when both meshes isolate it and bound every other root strictly.
+#[derive(Debug)]
+pub(super) enum AutonomousMesh {
+    Resolved(f64),
+    UnresolvedPair,
+}
+
 pub(super) fn check_autonomous(
     samples: &[Jacobian],
     shunts: &[Option<f64>],
     f0: f64,
+    refine_margin: bool,
     sample: impl Fn(f64) -> Result<Jacobian>,
-) -> Result<()> {
+) -> Result<AutonomousMesh> {
     let rows = charge_rows(samples);
     if rows.is_empty() {
         return Err(error("empty autonomous Floquet charge dimension"));
@@ -1030,16 +1039,15 @@ pub(super) fn check_autonomous(
     let one = Z::new(1., 0.);
     // Coprime refinements sample different phases. Stream both implicit
     // stages so refinement does not retain a mesh of dense Jacobians.
-    while count < 4096 {
+    loop {
         count = 2 * count + 1;
         let (phase, transverse) = spectrum(count)?;
         let roundoff = 32. * f64::EPSILON * count as f64;
         let phase_error = (phase - previous.0).abs() * 2. + roundoff;
         let (lower, upper) = radius_bounds(&previous.1, &transverse, 2., roundoff);
         if lower >= 1. {
-            return Err(error(
-                "unstable transverse Floquet multiplier on autonomous HB orbit",
-            ));
+            return Err(AutoHbDiagnostic::Squegging
+                .error("unstable transverse Floquet multiplier on autonomous HB orbit"));
         }
         // Resolve a single real +1 multiplier separately from every other
         // multiplier, including a second neutral or nearly neutral mode.
@@ -1049,7 +1057,35 @@ pub(super) fn check_autonomous(
             && phase_offset <= phase_error + 1e-9
             && upper + phase_offset + phase_error < 1.
         {
-            return Ok(());
+            let radius = transverse.iter().map(|z| z.abs()).fold(0., f64::max);
+            // Resolving the sign of a small gap can leave percent-level
+            // error in its value. Refine a reported margin further, without
+            // changing where an unresolved pair goes to HB deflation.
+            if !refine_margin || upper - lower <= 1e-3 * (1. - radius) || count >= 8192 {
+                return Ok(AutonomousMesh::Resolved(radius));
+            }
+            previous = (phase, transverse);
+            continue;
+        }
+        if count >= 4096 {
+            // O(N^-2) phase lag can turn the two slow real roots into a
+            // complex conjugate pair. Never discard a third near-unit root.
+            let outside = |phase: Z, roots: &[Z], n: usize| {
+                let near = |z: Z| (z - one).abs() <= 128. / (n as f64).powi(2);
+                let rest: Vec<_> = roots.iter().copied().filter(|&z| !near(z)).collect();
+                (near(phase) && rest.len() + 1 == roots.len()).then_some(rest)
+            };
+            if let (Some(a), Some(b)) = (
+                outside(previous.0, &previous.1, count / 2),
+                outside(phase, &transverse, count),
+            ) {
+                if radius_bounds(&a, &b, 2., roundoff).1 < 1. {
+                    return Ok(AutonomousMesh::UnresolvedPair);
+                }
+            }
+            if count >= 16384 {
+                break;
+            }
         }
         previous = (phase, transverse);
     }
@@ -2833,7 +2869,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(wave.to_string().contains("dense dimension limit"), "{wave}");
-        let auto = check_autonomous(&samples, &[None; 65], 1., |_| {
+        let auto = check_autonomous(&samples, &[None; 65], 1., false, |_| {
             Err(error("sampled autonomous pencil"))
         })
         .unwrap_err();

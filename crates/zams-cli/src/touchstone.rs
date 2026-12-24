@@ -176,13 +176,14 @@ impl std::error::Error for NonPassive {}
 
 #[derive(Clone)]
 struct Network {
+    lumped: bool,
     references: Vec<f64>,
     model: Arc<PassiveModel>,
 }
 
 // The extension supplies the port count in v1. Hash the decoded source within
 // that namespace, so aliases share a fit and same-path edits invalidate it.
-type FitKey = (usize, Arc<String>, bool);
+type FitKey = (usize, Arc<String>, bool, bool);
 #[derive(Default)]
 pub(super) struct Cache(Mutex<HashMap<FitKey, Network>>);
 
@@ -199,6 +200,7 @@ impl Cache {
         instance: Instance,
         inputs: &mut BTreeSet<PathBuf>,
         sources: Option<&crate::cards::CampaignSources>,
+        lumped: bool,
     ) -> Result<Bound> {
         if !instance.multiplier.is_finite() || instance.multiplier <= 0. {
             return Err(format!(
@@ -211,13 +213,15 @@ impl Cache {
         let canonical = path
             .canonicalize()
             .map_err(|e| format!("{}: {}: {e}", instance.origin, path.display()))?;
-        let mut network = self.load(&instance, &canonical, sources).map_err(|e| {
-            if e.is::<NonPassive>() {
-                e
-            } else {
-                format!("{}: {}: {e}", instance.origin, path.display()).into()
-            }
-        })?;
+        let mut network = self
+            .load(&instance, &canonical, sources, lumped)
+            .map_err(|e| {
+                if e.is::<NonPassive>() {
+                    e
+                } else {
+                    format!("{}: {}: {e}", instance.origin, path.display()).into()
+                }
+            })?;
         // Parallel copies multiply the entire admittance matrix. Dividing
         // all reference impedances by M achieves this with the same S matrix.
         // Only this instance's references change, leaving the fit shared.
@@ -248,6 +252,7 @@ impl Cache {
         instance: &Instance,
         canonical: &Path,
         sources: Option<&crate::cards::CampaignSources>,
+        lumped: bool,
     ) -> Result<Network> {
         let path = &instance.file;
         let terminals = instance.pins.len();
@@ -267,15 +272,19 @@ impl Cache {
             None => Arc::new(crate::source_text::SourceText::load(canonical)?.text()?),
         };
         let mut entries = self.0.lock().unwrap();
-        let network = match entries.entry((n, text, instance.clip)) {
+        let network = match entries.entry((n, text, instance.clip, lumped)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mut data = parse::read(&entry.key().1, n)?;
+                let model = data
+                    .fit(instance, lumped)?
+                    .with_measured_band(*data.hz.last().unwrap())?;
+                if lumped {
+                    model.check_lumped_realization(&data.hz)?;
+                }
                 let network = Network {
-                    model: Arc::new(
-                        data.fit(instance)?
-                            .with_measured_band(*data.hz.last().unwrap())?,
-                    ),
+                    lumped,
+                    model: Arc::new(model),
                     references: data.references,
                 };
                 entry.insert(network)
@@ -308,6 +317,11 @@ impl Bound {
             .zip(&self.network.references)
             .map(|([p, n], &r)| (builder.node(p), builder.node(n), r))
             .collect::<Vec<_>>();
+        if self.network.lumped {
+            return builder
+                .passive_nport_lumped(&ports, self.network.model.clone())
+                .map_err(|e| format!("{}: {e}", self.origin).into());
+        }
         builder.record_nport(&self.name, &self.origin);
         crate::rf::stamp_channel(
             builder,
@@ -473,7 +487,7 @@ impl Samples<'_> {
         Ok(())
     }
 
-    fn fit(&mut self, instance: &Instance) -> Result<PassiveModel> {
+    fn fit(&mut self, instance: &Instance, lumped: bool) -> Result<PassiveModel> {
         self.check_samples(instance)?;
         let n = self.references.len();
         let raw = self.scattering.clone();
@@ -603,6 +617,13 @@ impl Samples<'_> {
             if order > 64 || order > 2 * (hz.len() - 1) {
                 continue;
             }
+            if lumped && order * n > 64 {
+                return Err(
+                    "zero-delay lumped nport fit cannot meet the residual limit within 64 states"
+                        .into(),
+                );
+            }
+            let mut needs_delay = false;
             for delays in [None, Some(zero.as_slice())]
                 .into_iter()
                 .skip(usize::from(undelayed))
@@ -611,6 +632,13 @@ impl Samples<'_> {
                     Ok(model) => {
                         let residual = score(&model);
                         if residual <= gate {
+                            if lumped && model.delays() != zero {
+                                // Try the same order with both planes at zero.
+                                // A resolved delay must not be hidden in extra
+                                // poles, even when the file has rounded samples.
+                                needs_delay = true;
+                                continue;
+                            }
                             causal?;
                             return Ok(model);
                         }
@@ -621,6 +649,9 @@ impl Samples<'_> {
                     }
                     Err(e) => last_error = Some(e),
                 }
+            }
+            if needs_delay {
+                return Err("lumped nport requires zero delay".into());
             }
         }
         if least.is_finite() {

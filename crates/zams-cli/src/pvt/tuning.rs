@@ -1,3 +1,4 @@
+mod trim;
 use crate::{
     deck::{load_transient_deck, Probe},
     expr::scalar,
@@ -26,6 +27,18 @@ fn parse(corner: &super::Corner) -> Result<BTreeMap<String, String>> {
             "--source",
             "--vctrl",
             "--autonomous",
+            "--trim",
+            "--engine",
+            "--fit-order",
+            "--ref-temp",
+            "--bits",
+            "--code-param",
+            "--band",
+            "--major-carry-only",
+            "--fund",
+            "--harmonics",
+            "--initial-amplitude",
+            "--cross-check",
         ],
     )?
     .ok_or_else(|| "unexpected PVT help option".into())
@@ -37,6 +50,7 @@ pub(super) fn run(corners: &[super::Corner], jobs: usize) -> Result<()> {
         .iter()
         .map(|corner| Ok((corner, parse(corner)?)))
         .collect::<Result<Vec<_>>>()?;
+    let header = trim::header(&plans[0].1)?;
     let mut curves = Vec::with_capacity(corners.len());
     for batch in plans.chunks(jobs) {
         thread::scope(|scope| -> Result<()> {
@@ -56,10 +70,18 @@ pub(super) fn run(corners: &[super::Corner], jobs: usize) -> Result<()> {
         })?;
     }
 
-    writeln!(
-        crate::outcome::stdout(),
-        "corner,vctrl_v,f0_hz,swing_vpp,amplitude_v,kvco_hz_per_v"
-    )?;
+    if crate::outcome::json() && plans[0].1.contains_key("--trim") {
+        let mut table = crate::analysis::Table::default();
+        table.json = true;
+        table.columns(header.split(',').map(String::from))?;
+        for rows in curves {
+            for row in rows.lines() {
+                table.row(row);
+            }
+        }
+        return table.write(crate::outcome::stdout());
+    }
+    writeln!(crate::outcome::stdout(), "{header}")?;
     for rows in curves {
         write!(crate::outcome::stdout(), "{rows}")?;
     }
@@ -67,9 +89,12 @@ pub(super) fn run(corners: &[super::Corner], jobs: usize) -> Result<()> {
 }
 
 fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<String> {
+    if flags.contains_key("--trim") {
+        return trim::curve(flags, name, file);
+    }
     let mut options = autonomous::Options::parse(flags)?;
     if !matches!(options.probe, Probe::Voltage(_)) {
-        return Err("pvt pss requires a voltage probe".into());
+        return Err("study pss requires a voltage probe".into());
     }
     let volts = flags
         .get("--vctrl")
@@ -84,7 +109,7 @@ fn curve(flags: &BTreeMap<String, String>, name: &str, file: &str) -> Result<Str
     }
     let source = flags.get("--source").map_or("Vctrl", String::as_str);
     let mut deck = load_transient_deck(Path::new(file), flags)?;
-    crate::periodic::require_dc_start(&deck, "pvt pss")?;
+    crate::periodic::require_dc_start(&deck, "study pss")?;
     let source = deck.element_name(source)?.to_owned();
     if !deck.elements().iter().any(|e| {
         e.kind == 'v'

@@ -2578,6 +2578,28 @@ impl SpiceDeck {
         Ok(())
     }
 
+    /// Independent, flattened deck with the named primitives removed.
+    /// Keep AC metadata indexed by the new declaration order.
+    pub fn without_elements(&self, names: &[&str]) -> Self {
+        let mut deck = self.clone();
+        deck.elements_mut();
+        deck.ac_sources.clear();
+        let mut kept = 0;
+        let mut index = 0;
+        deck.elements.retain(|e| {
+            let keep = !names.iter().any(|name| name.eq_ignore_ascii_case(&e.name));
+            if keep {
+                if let Some(polar) = self.ac_polar(index) {
+                    deck.ac_sources.insert(kept, polar);
+                }
+                kept += 1;
+            }
+            index += 1;
+            keep
+        });
+        deck
+    }
+
     fn elements_mut(&mut self) -> &mut [SpiceElement] {
         if !self.expansion.is_empty() {
             self.elements = self.flat_view.take().unwrap_or_else(|| self.flatten());

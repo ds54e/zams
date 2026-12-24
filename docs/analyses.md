@@ -69,9 +69,10 @@ With a 1 MHz LO, `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k` giv
 | Load-pull | `rf --engine hb --load-pull '0;0.4;-0.4' --pin-dbm 0` needs a DC bias path (tuner open at DC). Distinguish accepted and available power |
 | SP | `zams sp --netlist ports.sp` with `P1 in 0 port=1 z0=50 dc=0` and `.sp DEC 10 1meg 1gig`. For pumped ports use `rf --engine hb --hot-s --pin-dbm P` |
 | PSS | `pss --netlist osc.sp --autonomous --probe 'v(out)' --period 1e-9` guesses the period. Omit `--autonomous` for a known period |
-| PAC | `pac --netlist mixer.sp --period 1e-6 --probe 'v(out)' --frequency 1e5 --sideband 1` |
-| PNOISE | `pnoise --netlist mixer.sp --period 1e-6 --probe 'v(out)' --frequency 1e5 --readout average` or `sampled`. Driven totals default to white noise. Add `--flicker` or set `flicker=yes` on `.pnoise` or `.hbnoise` |
+| PAC | `pss --pac --netlist mixer.sp --period 1e-6 --probe 'v(out)' --frequency 1e5 --sideband 1` |
+| PNOISE | `pss --pnoise --netlist mixer.sp --period 1e-6 --probe 'v(out)' --frequency 1e5 --readout average` or `sampled`. Driven totals default to white noise. Add `--flicker` or set `flicker=yes` on `.pnoise` or `.hbnoise` |
 | Envelope | `rf --engine envlp` with one carrier and `--am`, `--pulse`, `--pwl` or `--iq`. Use `--dtau` ≥ two periods or `--adaptive --stop SEC` |
+| Crystal | `hb --autonomous --fund-band 9meg,11meg --resonator Lm,Rm,Cm --probe 'v(x)'` checks startup and full-circuit stability |
 
 Driven HB, QPHB, forced PSS and PAC reject growing Floquet modes. Proven unstable orbits exit 4 (`DRIVEN_ORBIT_UNSTABLE`) and unresolved stability exits 5. JSON tables contain `stability`, `reason_code` and no result rows. Event shooting refines steps to resolve rapid continuous growth before accepting a stable return.
 
@@ -81,15 +82,7 @@ For HB IP3 choose at least two harmonics and avoid overlapping sidebands. For sh
 
 ### Event shooting and cycle energy
 
-Run `zams pss --poincare --netlist buck.sp --period 10u --probe 'v(out)'`
-on a fixed BE or TR-BDF2 mesh. For autonomous operation use `--section 0,high`
-for switch zero turning on or `0,low` for off. Land within four estimated
-periods. Both grids must pass Floquet stability.
-
-Use `--power-breakdown` for signed energy CSV (positive into devices).
-Both grids must balance to 0.1% of delivered energy. Rows must agree to
-0.1% of their largest component plus one millionth of delivered energy.
-Reduce the maximum step on failure. Zero on-resistance is unsupported.
+See [event shooting and cycle energy](oscillators.md#event-shooting-and-cycle-energy) for `pss --poincare` and `--power-breakdown`. The [oscillator guide](oscillators.md) covers HB trim, phase noise, Allan deviation, yield, threshold jitter, EM tanks and pulling.
 
 ## Sensitivity
 
@@ -122,7 +115,7 @@ zams mc --analysis dc --netlist divider.scs --probe 'v(out)' --runs 8 --seed 42 
 - `mismatch` projects statistical draws around nominal conditions. Choose `dc` for bias, `ac` for phasors, `tran` for crossing time or delay, `stb` for margins or `hb` for harmonics. Use the mode's help. In transient mode set `--threshold` and optional `--trigger`. Signed sensitivities are in seconds and variance contributions in s².
 - `mc` samples trials. Choose op (default), dc, tran, ac, stb, hb or cosim. `--variation all|process|mismatch` controls Spectre statistics. `--seed` fixes trial draws. `--param-seed` overrides the deck seed. Use `--jobs` within the thread budget.
 - Repeat `--spec` for limits with `<`, `<=`, `>` or `>=`. Summary yields are fractions of all requested trials, including failures and unresolved measurements in the denominator. `--min-yield` requires specs and takes a percentage from 0 through 100. Exit 1 if any corner misses joint yield, 2 for an invalid target.
-- `study sim --corner TT=tt.sp --corner SS=ss.sp --temp -40,27,125 --set vdd=1.6,1.8` sweeps named decks. Use `{corner}` in output paths to avoid collisions. `--json-out -` returns ordered `corners` with `name` and `runs`. For oscillator tuning use `pvt pss` with a probe and monotone `--vctrl` voltages. The default tuning source is Vctrl and signed gain is in Hz/V.
+- `study sim --corner TT=tt.sp --corner SS=ss.sp --temp -40,27,125 --set vdd=1.6,1.8` sweeps named decks. Use `{corner}` in output paths to avoid collisions. `--json-out -` returns ordered `corners` with `name` and `runs`. For oscillator tuning use `study pss` with a probe and monotone `--vctrl` voltages. The default tuning source is Vctrl and signed gain is in Hz/V.
 
 ## Statistical eyes
 

@@ -1634,6 +1634,16 @@ impl Circuit {
         bias: &[f64],
         flicker: bool,
     ) -> Result<Vec<crate::floquet::NoiseSource>> {
+        self.periodic_noise_ids(t, bias, flicker, None)
+    }
+
+    pub(super) fn periodic_noise_ids(
+        &self,
+        t: f64,
+        bias: &[f64],
+        flicker: bool,
+        mut ids: Option<&mut Vec<Arc<str>>>,
+    ) -> Result<Vec<crate::floquet::NoiseSource>> {
         use crate::floquet::{NoiseSource, NoiseSpectrum};
         if self
             .core
@@ -1652,16 +1662,17 @@ impl Circuit {
                 "explicit flicker sources require --flicker or flicker=yes",
             ));
         }
-        let mut sources = self.hb_local_noise(bias, flicker)?;
+        let mut sources = self.hb_local_noise(bias, flicker, ids.as_deref_mut())?;
         let workspace = self.workspace.lock().unwrap();
         let Some(native) = &workspace.native else {
             return Ok(sources);
         };
-        for ((recipe, _), arena) in self
+        for (instance, ((recipe, _), arena)) in self
             .core
             .recipes
             .iter()
             .zip(&mut native.pool.lock().unwrap().devices)
+            .enumerate()
         {
             let local: Vec<_> = arena
                 .scatter()
@@ -1671,12 +1682,24 @@ impl Circuit {
                 .collect();
             let sample = arena.periodic_noise(&local, t).map_err(native_error)?;
             if let Some(pair) = sample.drain_gate {
+                if let Some(ids) = &mut ids {
+                    ids.push(format!("osdi[{instance}].corl").into())
+                }
                 sources.push(NoiseSource {
                     rows: Vec::new(),
                     spectrum: NoiseSpectrum::DrainGate(pair),
                 });
             }
             for white in sample.sources {
+                if let Some(ids) = &mut ids {
+                    ids.push(
+                        format!(
+                            "osdi[{instance}].{}[{}]",
+                            white.name, white.descriptor_index
+                        )
+                        .into(),
+                    )
+                }
                 sources.push(NoiseSource {
                     rows: white
                         .rows
@@ -1697,6 +1720,9 @@ impl Circuit {
             }
             if let Some(channel) = sample.bsim4_channel {
                 let (p, n, law) = Self::bsim4_flicker(channel);
+                if let Some(ids) = &mut ids {
+                    ids.push(format!("osdi[{instance}].flicker[0]").into())
+                }
                 sources.push(NoiseSource::between(p, n, NoiseSpectrum::PowerLaw(law)));
                 continue;
             }
@@ -1707,7 +1733,10 @@ impl Circuit {
             } else {
                 return Err(error("unsupported colored HB OSDI noise"));
             };
-            for (p, n, law) in laws {
+            for (j, (p, n, law)) in laws.into_iter().enumerate() {
+                if let Some(ids) = &mut ids {
+                    ids.push(format!("osdi[{instance}].flicker[{j}]").into())
+                }
                 sources.push(NoiseSource::between(p, n, NoiseSpectrum::PowerLaw(law)));
             }
         }

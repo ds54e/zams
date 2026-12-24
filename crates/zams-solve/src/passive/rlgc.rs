@@ -858,7 +858,7 @@ impl PassiveModel {
     }
     pub fn fit_band_hz(&self) -> Option<f64> {
         if self.rlgc.is_none() {
-            return self.sample_band;
+            return self.sample_band.map(|(_, max)| max);
         }
         match self.rlgc.as_ref()?.transient {
             Transient::Rational { band_hz } => Some(band_hz),

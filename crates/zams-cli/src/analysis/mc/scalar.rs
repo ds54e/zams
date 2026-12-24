@@ -9,6 +9,7 @@ pub(in crate::analysis) struct ScalarRequest<'a> {
     probes: Vec<Probe>,
     stb_field: usize,
     hb: Option<hbmatch::Grid>,
+    oscillator: Option<(f64, f64)>,
     pub(super) dc_row: Option<crate::front::DcRow<'a>>,
     pub(super) rebuilt: Option<(&'a DeckPlan<'a>, &'a str, std::ops::Range<usize>)>,
 }
@@ -61,7 +62,23 @@ impl<'a> ScalarRequest<'a> {
             _ => {}
         }
         let mut hb = None;
-        if analysis == "hb" {
+        let mut oscillator = None;
+        if analysis == "hb" && flags.contains_key("--autonomous") {
+            if deck.rf.fund2.is_some()
+                || flags.contains_key("--harmonic")
+                || flags.contains_key("--sens-harmonics")
+            {
+                return Err("autonomous MC requires single-tone HB without selected bins".into());
+            }
+            let (fund, _) = hb::prepare(deck, flags)?;
+            let max = flags
+                .get("--max-swing")
+                .map_or(Ok(f64::INFINITY), |v| crate::expr::scalar(v))?;
+            if max <= 0. {
+                return Err("--max-swing requires positive volts".into());
+            }
+            oscillator = Some((fund, max));
+        } else if analysis == "hb" {
             required(flags, "--probe")?;
             let grid = hbmatch::Grid::new(deck, flags)?;
             for (i, h) in grid.bins.iter().enumerate() {
@@ -94,12 +111,18 @@ impl<'a> ScalarRequest<'a> {
             probes,
             stb_field,
             hb,
+            oscillator,
             dc_row: None,
             rebuilt: None,
         })
     }
 
     pub(in crate::analysis) fn labels(&self, deck: &LoadedDeck) -> Vec<String> {
+        if self.oscillator.is_some() {
+            return ["f0_hz", "f0_ppm", "amplitude_v", "df_unc_hz", "osc_state"]
+                .map(String::from)
+                .to_vec();
+        }
         if let Some(grid) = &self.hb {
             let mut labels = Vec::new();
             for &h in &grid.bins {
@@ -142,6 +165,15 @@ impl<'a> ScalarRequest<'a> {
         deck: &'d LoadedDeck,
         c: &Circuit,
     ) -> Result<(Vec<Node>, Vec<Reading<'d>>)> {
+        if self.oscillator.is_some() {
+            let label = self
+                .flags
+                .get("--probe")
+                .or(deck.rf.osc_probe.as_ref())
+                .ok_or("missing --probe")?;
+            hb::parse_signal(deck, label)?.nodes(c)?;
+            return Ok((vec![], vec![]));
+        }
         if self.hb.is_some() {
             let (p, n) = deck.resolve_pair(required(self.flags, "--probe")?, c)?;
             return Ok((vec![p, n], Vec::new()));
@@ -162,6 +194,39 @@ impl<'a> ScalarRequest<'a> {
         bias: Option<(&str, f64)>,
         counters: &mut Option<PhaseCounters>,
     ) -> Result<Vec<Option<f64>>> {
+        if let Some((reference, maximum)) = self.oscillator {
+            use zams_solve::AutoHbDiagnostic as Diagnostic;
+            let bad = |state| vec![None, None, None, None, Some(state)];
+            let sample = || -> Result<_> {
+                let (_, orbit, probe) =
+                    hb::autonomous::solve(deck, &c, self.flags, 1, &mut std::io::sink())?;
+                let adj = c.hb_auto_adjoint(&orbit)?;
+                adj.check_frequency()?;
+                let amplitude = hb::autonomous::amplitude(&orbit, probe);
+                if amplitude > maximum {
+                    return Ok(bad(3.));
+                }
+                let hz = orbit.frequency_hz;
+                Ok(vec![
+                    Some(hz),
+                    Some(1e6 * (hz - reference) / reference),
+                    Some(amplitude),
+                    Some(adj.df_unc_hz),
+                    Some(0.),
+                ])
+            };
+            return sample().or_else(|e| {
+                match e
+                    .downcast_ref::<zams_api::AmsError>()
+                    .and_then(Diagnostic::from_error)
+                {
+                    Some(Diagnostic::NoStart) => Ok(bad(1.)),
+                    Some(Diagnostic::WrongMode) => Ok(bad(2.)),
+                    Some(Diagnostic::Squegging) => Ok(bad(4.)),
+                    _ => Err(e),
+                }
+            });
+        }
         if let Some(grid) = &self.hb {
             if *grid != hbmatch::Grid::new(deck, self.flags)? {
                 return Err("MC draw changes HB grid".into());

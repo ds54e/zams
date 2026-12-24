@@ -306,7 +306,9 @@ impl PeriodicOrbit {
 mod arnoldi;
 pub(crate) use arnoldi::{checked_multipliers, projected_values, Spectrum};
 mod events;
+mod hybrid;
 pub use events::EventOrbit;
+pub use hybrid::{HybridEvent, HybridInterval, HybridOrbit, ThresholdNoise};
 
 // Smooth forced analyses share the same implicit stage factors in both directions.
 #[path = "monodromy.rs"]

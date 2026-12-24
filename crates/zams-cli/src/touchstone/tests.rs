@@ -127,6 +127,7 @@ fn cache_shares_aliases_and_refits_changed_contents() -> Result<()> {
             },
             &mut inputs,
             None,
+            false,
         )
     };
     let first = bind(&path)?;

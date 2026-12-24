@@ -34,6 +34,15 @@ impl PeriodicOrbit {
     /// Solve on the configured fixed mesh and again at half the maximum step.
     /// For an autonomous section, period is an estimate for the search horizon.
     pub fn shoot_events(sim: &Simulator, cfg: Shooting, section: Section) -> Result<EventOrbit> {
+        Self::event_pair(sim, cfg, section, false).map(|p| p.0)
+    }
+
+    pub(super) fn event_pair(
+        sim: &Simulator,
+        cfg: Shooting,
+        section: Section,
+        strobe: bool,
+    ) -> Result<(EventOrbit, Option<CellTape>)> {
         if 0.5 * sim.config.max_step < sim.config.min_step
             || !cfg.period.is_finite()
             || cfg.period <= 0.
@@ -51,23 +60,23 @@ impl PeriodicOrbit {
         let mut solve = |factor: f64| -> Result<_> {
             sim.with_isolated_replay(&mark, &mut None, |s| {
                 s.prepare_event_shooting(factor);
-                Ok(shoot_grid(s, cfg, &section, &mut iterations))
+                Ok(shoot_grid(s, cfg, &section, &mut iterations, strobe))
             })?
         };
         // Refine both grids together. A local RHP mode only limits h,
         // never the verdict on the full cycle.
         let mut factor = 1.;
-        let (coarse, multipliers, refined, refined_multipliers) = loop {
+        let (coarse, multipliers, refined, refined_multipliers, a, b) = loop {
             let h = sim.config.max_step * factor;
             if factor < 1. / 1024. || h * 0.5 < sim.config.min_step {
                 return Err(error("UNDECIDABLE growth resolution budget exhausted").into());
             }
             if sim.circuit.growth_resolved(sim.time, &sim.x, h)? {
-                let (a, ma) = solve(factor)?;
+                let (a, ma, ta) = solve(factor)?;
                 if growth_resolved(&a)? {
-                    let (b, mb) = solve(0.5 * factor)?;
+                    let (b, mb, tb) = solve(0.5 * factor)?;
                     if growth_resolved(&b)? {
-                        break (a, ma, b, mb);
+                        break (a, ma, b, mb, ta, tb);
                     }
                 }
             }
@@ -75,13 +84,22 @@ impl PeriodicOrbit {
         };
         refined.tape.check_path(coarse.path())?;
         stability(&multipliers, &refined_multipliers, coarse.tape.step_count())?;
-        Ok(EventOrbit {
-            coarse,
-            refined,
-            multipliers,
-            refined_multipliers,
-            newton_iterations: iterations,
-        })
+        if let (Some(a), Some(b)) = (&a, &b) {
+            b.check_path(a.path())?;
+            if (coarse.period / refined.period - 1.).abs() > 1e-3 {
+                return Err(error("hybrid shooting periods disagree on refined mesh").into());
+            }
+        }
+        Ok((
+            EventOrbit {
+                coarse,
+                refined,
+                multipliers,
+                refined_multipliers,
+                newton_iterations: iterations,
+            },
+            b,
+        ))
     }
 }
 
@@ -141,7 +159,8 @@ fn shoot_grid(
     cfg: Shooting,
     section: &Section,
     iterations: &mut usize,
-) -> Result<(PeriodicOrbit, Vec<Complex64>)> {
+    strobe: bool,
+) -> Result<(PeriodicOrbit, Vec<Complex64>, Option<CellTape>)> {
     let tol = WarmStart {
         period: cfg.period,
         max_periods: 1,
@@ -243,7 +262,27 @@ fn shoot_grid(
             )?;
             if trial.orbit.closure_error <= 1. && dx.iter().all(|d| d.abs() <= 1.) {
                 let values = trial.map.event_multipliers()?;
-                return Ok((trial.orbit, values));
+                // T is eliminated by landing on the section in each Newton trial.
+                // Move the seam to an existing interior mesh point so that the
+                // final time is independent of the last guard in the PPV solve.
+                let tape = if strobe {
+                    let t = trial.orbit.tape.interior_strobe()?;
+                    let fixed = sim.with_isolated_replay(&mark, &mut None, |s| {
+                        s.x = x.clone();
+                        s.advance(t)?;
+                        Ok(CellTape::record(
+                            s,
+                            t + trial.orbit.period,
+                            &[],
+                            |_, _| vec![],
+                        ))
+                    })??;
+                    fixed.check_path(trial.orbit.path())?;
+                    Some(fixed)
+                } else {
+                    None
+                };
+                return Ok((trial.orbit, values, tape));
             }
             if corrections >= cfg.max_newton {
                 return Err(error(format!(

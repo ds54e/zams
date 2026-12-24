@@ -329,7 +329,7 @@ fn reference_samples(
     let mut roundoff = vec![(0_f64, 0_f64); dim];
     if mode != SampleMode::LineSearch {
         for h in 1..x.len() {
-            system.add_branch_magnitudes(&x[h], &mut scale[h]);
+            system.add_branch_magnitudes(h, &x[h], &mut scale[h]);
             for (floor, &s) in roundoff.iter_mut().zip(&scale[h]) {
                 floor.0 += 16. * f64::EPSILON * s;
             }

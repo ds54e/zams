@@ -52,6 +52,7 @@ pub(super) enum SidebandAnalysis {
     Probe,
     Noise,
     Scattering,
+    Autonomous,
 }
 
 pub(super) struct PreparedConversion {
@@ -192,6 +193,17 @@ impl Circuit {
         self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Probe)
     }
 
+    /// Signed transfer table as in hb_pxf, with the orbit certified
+    /// against a single neutral phase mode instead of a periodic drive.
+    pub fn hb_auto_pxf(
+        &self,
+        orbit: &HarmonicBalance,
+        f_out: f64,
+        output: (Node, Node),
+    ) -> Result<XfTable> {
+        self.hb_transfers(orbit, f_out, output, SidebandAnalysis::Autonomous)
+    }
+
     /// Signed source gains for attribution of time-averaged HB noise. Unlike
     /// [Self::hb_pxf], these act on a single covariance grid, so conjugate
     /// overlap at DC and multiples of half the pump frequency is valid.
@@ -300,15 +312,21 @@ impl Circuit {
         {
             return Err(error("invalid HB conversion orbit or frequency"));
         }
-        self.hb_forcing(f0, k)?;
+        let mut local = if matches!(analysis, SidebandAnalysis::Autonomous) {
+            self.cached_adjoint(orbit)?;
+            self.hb_biased_worker(self.autonomous_bias()?)?
+        } else {
+            self.hb_forcing(f0, k)?;
+            self.worker_clone()?
+        };
         let n = conversion_grid(k);
-        let mut local = self.worker_clone()?;
         if !local.osdi_periodic_memoryless() {
             return Err(error("HB conversion requires memoryless OSDI instances"));
         }
         local.hb_instantaneous();
-        if !matches!(analysis, SidebandAnalysis::Noise) {
+        if matches!(analysis, SidebandAnalysis::Probe | SidebandAnalysis::Scattering) {
             // Callers can supply or edit Fourier coefficients directly.
+            // Autonomous PXF certifies the neutral phase mode via cached_adjoint above.
             super::stability::driven(self, orbit, &local)?;
         }
         // Offset by an irrational fraction of the coarse spacing. Aliasing

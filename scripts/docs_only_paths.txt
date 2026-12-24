@@ -18,6 +18,7 @@ docs/integrations.md
 docs/limits.md
 docs/linux-release.md
 docs/netlists.md
+docs/oscillators.md
 docs/pdk.md
 docs/provenance.md
 docs/reliability.md

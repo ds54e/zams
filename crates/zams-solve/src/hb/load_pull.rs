@@ -19,10 +19,11 @@ pub(super) struct Boundary {
     kcl: [Node; 2],
     branch: usize,
     z0: f64,
+    pub(super) clamp: bool,
 }
 
 impl Boundary {
-    fn new(circuit: &Circuit, nodes: [Node; 2], z0: f64) -> Result<Self> {
+    pub(super) fn new(circuit: &Circuit, nodes: [Node; 2], z0: f64) -> Result<Self> {
         let branch = circuit.core.init.len();
         if nodes[0] == nodes[1] || nodes.iter().any(|&n| n != GROUND && n.0 >= branch) {
             return Err(error("load pull requires two distinct allocated terminals"));
@@ -37,6 +38,7 @@ impl Boundary {
             kcl: nodes.map(|n| circuit.residual_row(n)),
             branch,
             z0,
+            clamp: false,
         })
     }
 
@@ -115,9 +117,35 @@ impl Boundary {
         }
     }
 
+    // The resonator carries no DC, a prescribed fundamental, and V/Zm
+    // at higher harmonics. Normalize all three equations in amperes.
+    pub(super) fn arm(self, terms: &mut Vec<WaveTerm>, h: usize, admittance: Z) {
+        terms.clear();
+        terms.push((self.branch, self.branch, ONE));
+        if h == 0 {
+            return;
+        }
+        for ((node, row), sign) in self.nodes.into_iter().zip(self.kcl).zip([1., -1.]) {
+            if row != GROUND {
+                terms.push((row.0, self.branch, Z::new(sign, 0.)));
+            }
+            if h > 1 && node != GROUND {
+                terms.push((self.branch, node.0, admittance * -sign));
+            }
+        }
+    }
+
     // Use the uncancelled wave amplitudes for the row scale even at an exact
     // short/open. At either endpoint one of the two coefficients is zero.
-    pub(super) fn add_scale(self, block: &[Z], scale: &mut [f64]) {
+    pub(super) fn add_scale(self, h: usize, block: &[Z], scale: &mut [f64]) {
+        if self.clamp {
+            // The exact wave stamps already scale the terminated harmonics.
+            // In particular no port voltage belongs in the current constraint.
+            if h == 1 {
+                scale[self.branch] = block[self.branch].abs();
+            }
+            return;
+        }
         let norm = self.z0.max(1.);
         let [p, n] = self
             .nodes
@@ -126,7 +154,7 @@ impl Boundary {
             (block[self.branch].abs() * (self.z0 / norm)).max((p - n).abs() / norm);
     }
 
-    fn blocks(self, g: &Matrix, count: usize) -> Result<Blocks> {
+    pub(super) fn blocks(self, g: &Matrix, count: usize) -> Result<Blocks> {
         let mut pattern = Matrix::new(g.dim() + 1);
         for i in 0..g.dim() {
             for &(j, _) in g.row(i) {
@@ -137,6 +165,15 @@ impl Boundary {
         self.stamp(&mut border, Some(Z::default()));
         for (i, j, _) in border {
             pattern.add(i, j, 1.);
+        }
+        if self.clamp {
+            for row in self.kcl {
+                for col in self.nodes {
+                    if row != GROUND && col != GROUND {
+                        pattern.add(row.0, col.0, 1.);
+                    }
+                }
+            }
         }
         Blocks::new(&pattern, count)
     }
@@ -299,4 +336,20 @@ impl Circuit {
             load_current,
         })
     }
+}
+
+#[test]
+fn current_clamp_scale_is_independent_of_port_voltage() {
+    let nodes = [Node(0), GROUND];
+    let load = Boundary {
+        nodes,
+        kcl: nodes,
+        branch: 1,
+        z0: 50.,
+        clamp: true,
+    };
+    let block = [Z::new(1e9, 0.), Z::new(3e-12, 4e-12)];
+    let mut scale = [0., 1e-11];
+    load.add_scale(1, &block, &mut scale);
+    assert_eq!(scale[1], block[1].abs());
 }

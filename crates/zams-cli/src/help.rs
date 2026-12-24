@@ -127,6 +127,7 @@ Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle 
     text.push_str("\nRun zams COMMAND --help for arguments.\n\
         Decks print summaries and measurements. Repeat -o/--out for raw, fst, zwf, vcd, csv, npy or json.\n\
         With -b/--batch, -r overrides deck writes. The default is <deck-stem>.raw.\n\
+        Use hb --autonomous --fund-band LO,HI --resonator Lm,Rm,Cm for a crystal or MEMS series arm.\n\
         Use --raw-out FILE.raw with op, dc, sim, ac, noise, stb, sp, hb or non-cosim mc for SPICE3 binary output. Add --raw-ascii for text.");
     text
 }
@@ -250,6 +251,7 @@ fn can_stand_alone(flag: &str) -> bool {
                 | "--autonomous"
                 | "--poincare"
                 | "--power-breakdown"
+                | "--major-carry-only"
                 | "--cross-check"
                 | "--verify-ngspice"
                 | "--live"

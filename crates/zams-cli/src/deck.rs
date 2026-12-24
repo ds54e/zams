@@ -1324,6 +1324,7 @@ fn load_inputs_with(
     };
     apply_overrides(&mut cards, flags)?;
     cards.hb_spectrum = analysis == Some("hb")
+        && !flags.contains_key("--resonator")
         && ![
             "--sens",
             "--pnoise",
@@ -1783,6 +1784,18 @@ impl<'a> DeckPlan<'a> {
             grids.insert("ac".into(), grid);
         }
         rf.order_ports(self.use_sp_ports)?;
+        if self.flags.contains_key("--vswr") {
+            let name = self.flags.get("--load-port").ok_or("missing --load-port")?;
+            rf.oscillator_load = Some(
+                rf.ports
+                    .iter()
+                    .position(|p| {
+                        p.name.eq_ignore_ascii_case(name)
+                            || p.number.is_some_and(|n| n.to_string() == *name)
+                    })
+                    .ok_or_else(|| format!("unknown load port {name}"))?,
+            );
+        }
         self.check_support(&deck, &rf, &extra, uic)?;
         let mut router = router;
         let selected_cells = std::mem::take(&mut router.selected_cells);
@@ -1794,10 +1807,12 @@ impl<'a> DeckPlan<'a> {
         } else {
             &cache.networks
         };
+        let lumped = self.flags.contains_key("--autonomous")
+            || rf.hb_autonomous && matches!(self.requested.as_str(), "hb" | "pss" | "pnoise");
         let nports = rf
             .nports
             .drain(..)
-            .map(|instance| networks.bind(instance, &mut inputs, self.campaign_sources))
+            .map(|instance| networks.bind(instance, &mut inputs, self.campaign_sources, lumped))
             .collect::<Result<_>>()?;
         // File sources are registered directly with named_current, outside
         // SpiceDeck. Their nominal samples and phasors already include M.

@@ -174,6 +174,13 @@ HB takes one --probe v(p), v(p,n) or i(branch), --fund HZ and --harmonics K (or 
                        hN_mag and, for N >= 2, hN_hd_dbc relative to the fundamental.
                        HD is unresolved when the carrier is below numerical resolution.
                        Sampling a SIN source changes its offset and preserves its tone.
+  --autonomous         Select free-running HB. Supply an HB card or --fund HZ,
+                       --harmonics K and --probe V(node). Optional --band LO,HI
+                       and --initial-amplitude V control the resonance search.
+  --max-swing V        Maximum allowed half peak-to-peak voltage. osc_state is
+                       0 ok, 1 no_start, 2 wrong_mode, 3 overdrive or 4 squegging.
+                       Only state 0 contributes measurements or passes specs.
+                       Unresolved solves count as failed and cause a nonzero exit.
 An absent measurement or crossing gives unresolved; solver errors give failed. Missing scalars
 are empty in CSV and null in JSON.
 Cosim requires --top MODULE --connect MAP and a design from --sv FILE, -f PROJECT.f or --veryl FILE.
@@ -400,6 +407,10 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "mc" => (
             MC_HELP,
             &[
+                "--autonomous",
+                "--max-swing",
+                "--band",
+                "--initial-amplitude",
                 "--uic",
                 "--probe",
                 "--source",
@@ -503,7 +514,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             &[]
         },
         if command == "hbmatch"
-            || (command == "mc" && args.windows(2).any(|w| w == ["--analysis", "hb"]))
+            || (command == "mc"
+                && (args.windows(2).any(|w| w == ["--analysis", "hb"])
+                    || args.iter().any(|a| a == "--autonomous")))
         {
             &["--fund", "--harmonics", "--harmonic", "--sens-harmonics"][..]
         } else {
@@ -710,9 +723,18 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     };
     if command == "mc" {
         crate::limits::trials(1, count(&flags, "--runs")?)?;
-        flags
+        let auto = flags.contains_key("--autonomous");
+        let analysis = flags
             .entry("--analysis".into())
-            .or_insert_with(|| "op".into());
+            .or_insert_with(|| if auto { "hb" } else { "op" }.into());
+        if (auto && analysis != "hb")
+            || (!auto
+                && ["--max-swing", "--initial-amplitude", "--band"]
+                    .iter()
+                    .any(|k| flags.contains_key(*k)))
+        {
+            return Err("oscillator MC requires --autonomous and --analysis hb".into());
+        }
         if let Some(seed) = flags.get("--seed").cloned() {
             flags.entry("--param-seed".into()).or_insert(seed);
         }

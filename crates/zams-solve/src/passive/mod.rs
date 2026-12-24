@@ -21,6 +21,7 @@
 //! Simulator snapshots share delay cells. Each branch prunes its history at
 //! the longest reference-plane delay behind its accepted time.
 mod fit;
+mod lumped;
 pub const MAX_PORTS: usize = 32;
 mod linalg;
 mod modal_bound;
@@ -76,7 +77,7 @@ pub struct Mode {
 
 #[derive(Clone, Debug)]
 pub struct PassiveModel {
-    sample_band: Option<f64>,
+    sample_band: Option<(f64, f64)>,
     delays: Vec<f64>,
     direct: Vec<f64>,
     modes: Vec<Mode>,
@@ -203,7 +204,7 @@ impl PassiveModel {
         delays: Option<&[f64]>,
     ) -> Result<Self> {
         let mut model = fit::fit(ports, hz, samples, poles, delays, None, None)?;
-        model.sample_band = hz.last().copied();
+        model.sample_band = Some((hz[0], hz[hz.len() - 1]));
         Ok(model)
     }
 
@@ -212,7 +213,11 @@ impl PassiveModel {
         if !hz.is_finite() || hz < 0. {
             return Err(error("invalid Touchstone band"));
         }
-        self.sample_band = Some(self.sample_band.map_or(hz, |f| f.min(hz)));
+        let (min, max) = self.sample_band.unwrap_or((0., hz));
+        if hz < min {
+            return Err(error("Touchstone upper limit below first sample"));
+        }
+        self.sample_band = Some((min, max.min(hz)));
         Ok(self)
     }
 
@@ -228,16 +233,16 @@ impl PassiveModel {
         score: impl Fn(&Self) -> f64,
     ) -> Result<Self> {
         let mut model = fit::fit(ports, hz, samples, poles, delays, None, Some(&score))?;
-        model.sample_band = hz.last().copied();
+        model.sample_band = Some((hz[0], hz[hz.len() - 1]));
         Ok(model)
     }
 
-    /// Mark a static measured model with its last sampled frequency.
+    /// Mark a static model measured at a single frequency.
     pub fn with_sample_band(mut self, hz: f64) -> Result<Self> {
         if !hz.is_finite() || hz < 0. || self.rlgc.is_some() || self.sample_band.is_some() {
             return Err(error("invalid measured bandwidth"));
         }
-        self.sample_band = Some(hz);
+        self.sample_band = Some((hz, hz));
         Ok(self)
     }
     /// Reference-plane delays. For dispersive RLGC lines these split the

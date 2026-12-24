@@ -65,6 +65,7 @@ pub struct Deck {
     pub lines: Vec<crate::mtline::Line>,
     /// Replace the second analyzed port with the HB solver's DC-blocked load.
     pub load_pull: bool,
+    pub oscillator_load: Option<usize>,
     pub native_line_meters: bool,
     /// Elaborated voltage source names reserved for native line noise measurements.
     pub line_meter_sources: BTreeSet<String>,
@@ -209,7 +210,7 @@ impl Deck {
     pub fn stamp(&self, builder: &mut CircuitBuilder) -> Result<()> {
         for (i, port) in self.ports.iter().enumerate() {
             let [p, n] = port.pins.each_ref().map(|n| builder.node(n));
-            if self.load_pull && i == 1 {
+            if self.load_pull && i == 1 || self.oscillator_load == Some(i) {
                 if port.dc != 0. {
                     return Err("load-pull output is DC-blocked; provide bias in the deck".into());
                 }

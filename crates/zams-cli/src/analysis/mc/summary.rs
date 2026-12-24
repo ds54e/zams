@@ -80,16 +80,18 @@ impl Limit {
 pub(super) struct Samples {
     limits: Vec<Limit>,
     joint: u64,
+    states: Option<[u64; 5]>,
     unresolved: u64,
     source: Option<Vec<f64>>,
     columns: Vec<Vec<f64>>,
 }
 
 impl Samples {
-    pub fn new(width: usize, limits: &[Limit]) -> Self {
+    pub fn new(width: usize, limits: &[Limit], autonomous: bool) -> Self {
         Self {
             limits: limits.to_vec(),
             joint: 0,
+            states: autonomous.then_some([0; 5]),
             unresolved: 0,
             source: None,
             columns: vec![Vec::new(); width],
@@ -113,14 +115,25 @@ impl Samples {
         }
         // Score the original trial before dropping missing cells for quantiles.
         // An empty row is a failed solve. No limit can pass on that row.
-        self.unresolved += u64::from(values.contains(&None));
-        let mut all = true;
+        let eligible = if let Some(counts) = &mut self.states {
+            if let Some(Some(state)) = values.get(4) {
+                counts[*state as usize] += 1;
+                *state == 0.
+            } else {
+                false
+            }
+        } else {
+            self.unresolved += u64::from(values.contains(&None));
+            true
+        };
+        let mut all = eligible;
         for limit in &mut self.limits {
-            let pass = values
-                .get(limit.column)
-                .copied()
-                .flatten()
-                .is_some_and(|v| (limit.compare)(v, limit.threshold));
+            let pass = eligible
+                && values
+                    .get(limit.column)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|v| (limit.compare)(v, limit.threshold));
             limit.passed += u64::from(pass);
             all &= pass;
         }
@@ -135,6 +148,11 @@ impl Samples {
     pub fn append(&mut self, other: Self) {
         self.unresolved += other.unresolved;
         self.joint += other.joint;
+        if let (Some(counts), Some(batch)) = (&mut self.states, other.states) {
+            for (count, n) in counts.iter_mut().zip(batch) {
+                *count += n;
+            }
+        }
         for (limit, batch) in self.limits.iter_mut().zip(other.limits) {
             limit.known |= batch.known;
             limit.passed += batch.passed;
@@ -202,7 +220,16 @@ impl Samples {
             columns.push(label.into());
             fields.push(Some(value));
         }
-        if !self.limits.is_empty() {
+        if let Some(counts) = self.states {
+            for (state, n) in ["ok", "no_start", "wrong_mode", "overdrive", "squegging"]
+                .into_iter()
+                .zip(counts)
+            {
+                columns.push(format!("osc_{state}_count"));
+                fields.push(Some(n as f64));
+            }
+        }
+        if !self.limits.is_empty() || self.states.is_some() {
             for (i, limit) in self.limits.iter().enumerate() {
                 let prefix = format!("spec_{}", i + 1);
                 columns.extend([format!("{prefix}_passed"), format!("{prefix}_yield")]);

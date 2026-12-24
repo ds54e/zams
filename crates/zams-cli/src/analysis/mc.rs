@@ -26,6 +26,7 @@ pub(super) struct Spool {
     directory: crate::Scratch,
     workers: usize,
     summary: bool,
+    autonomous: bool,
     raw: bool,
     specs: Vec<summary::Spec>,
     failures: AtomicU64,
@@ -98,6 +99,7 @@ enum Report {
 struct Writer<'a> {
     table: &'a Table,
     metrics: &'a [String],
+    autonomous: bool,
     positions: Option<Vec<usize>>,
     counters: Option<PhaseCounters>,
     first_trial: usize,
@@ -201,7 +203,7 @@ impl Writer<'_> {
             .get(1 + usize::from(draw.is_some()))
             .is_some_and(|key| key == "status");
         let (status, values) = match result {
-            Ok(values) if values.contains(&None) => {
+            Ok(values) if !self.autonomous && values.contains(&None) => {
                 let mut check = crate::outcome::Check::new(
                     "unresolved measurement",
                     "measure",
@@ -287,6 +289,7 @@ impl Spool {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             raw: flags.contains_key("--raw-out") || flags.contains_key("-o"),
+            autonomous: flags.contains_key("--autonomous"),
             summary: hb::summary::requested(flags)? || !specs.is_empty(),
             specs,
             failures: AtomicU64::default(),
@@ -354,6 +357,7 @@ impl Spool {
                     .map_err(|e| e.to_string())
             };
             let mut writer = Writer {
+                autonomous: self.autonomous,
                 table,
                 raw_width: if self.raw { metrics.len() } else { 0 },
                 samples: Vec::new(),
@@ -366,7 +370,11 @@ impl Spool {
                 failures: 0,
                 assertions: &self.assertions,
                 report: if self.summary {
-                    Report::Summary(summary::Samples::new(metrics.len(), &limits))
+                    Report::Summary(summary::Samples::new(
+                        metrics.len(),
+                        &limits,
+                        self.autonomous,
+                    ))
                 } else {
                     Report::Rows(file(path.clone())?)
                 },

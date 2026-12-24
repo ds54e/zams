@@ -1228,19 +1228,29 @@ impl Circuit {
         &self,
         bias: &[f64],
         model_flicker: bool,
+        mut ids: Option<&mut Vec<Arc<str>>>,
     ) -> Result<Vec<crate::floquet::NoiseSource>> {
         use crate::floquet::{NoiseSource, NoiseSpectrum};
         let mut sources = Vec::new();
-        for s in self.bias_sources(bias, None, model_flicker)? {
+        // Assign identity before dropping phase-silent densities.
+        let mut labels = Vec::new();
+        let local = self.bias_sources(bias, ids.is_some().then_some(&mut labels), model_flicker)?;
+        for (i, s) in local.into_iter().enumerate() {
             let white = if s.flicker.exp == 0. {
                 s.density(1.)?
             } else {
                 s.white
             };
             if white != 0. {
+                if let Some(ids) = &mut ids {
+                    ids.push(labels[i].clone())
+                }
                 sources.push(NoiseSource::between(s.p, s.n, NoiseSpectrum::White(white)));
             }
             if s.flicker.exp != 0. {
+                if let Some(ids) = &mut ids {
+                    ids.push(labels[i].clone())
+                }
                 sources.push(NoiseSource::between(
                     s.p,
                     s.n,

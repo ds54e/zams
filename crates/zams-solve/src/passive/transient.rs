@@ -1067,6 +1067,9 @@ impl Channel {
         self.state.model.delay_window().map(|(td, _)| td)
     }
     pub(crate) fn measured_through(&self) -> Option<f64> {
+        self.measured_band().map(|(_, max)| max)
+    }
+    pub(super) fn measured_band(&self) -> Option<(f64, f64)> {
         self.state.model.sample_band
     }
     pub(crate) fn fit_band_hz(&self) -> Option<f64> {
@@ -1076,6 +1079,7 @@ impl Channel {
         if let Some(limit) = self
             .original_model
             .sample_band
+            .map(|(_, max)| max)
             .filter(|&f| hz.max(pulse_band) > f)
         {
             return Err(error(format!("out-of-band nport transient: source bandwidth exceeds Touchstone fmax {limit:e} Hz")));

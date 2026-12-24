@@ -1,7 +1,8 @@
 //! Harmonic balance on the fully assembled deck.
-mod autonomous;
+pub(crate) mod autonomous;
 mod conversion;
 mod noise;
+mod oscillator;
 mod phase_noise;
 mod sensitivity;
 pub(super) use sensitivity::harmonics;
@@ -24,6 +25,9 @@ pub(super) const FLAGS: &[&str] = &[
     "--touchstone",
     "--touchstone-format",
     "--autonomous",
+    "--band",
+    "--ppv-out",
+    "--allan",
     "--sens",
     "--sens-harmonics",
     "--jitter-band",
@@ -31,6 +35,8 @@ pub(super) const FLAGS: &[&str] = &[
     "--initial-amplitude",
     "--probe",
     "--fund",
+    "--fund-band",
+    "--resonator",
     "--tones",
     "--fund2",
     "--harmonics",
@@ -65,17 +71,39 @@ pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(
                   --touchstone-format RI|MA|DB selects the representation (default RI).
   --autonomous    Find a free-running oscillator with a DC supply and a voltage probe.
                   --fund estimates the frequency (search band 0.9 to 1.1 times FUND).
+                  --band LO,HI overrides the resonance search range in Hz.
                   The probe fundamental has positive cosine phase at time zero.
+  --ppv-out FILE  Write the timing PPV on a uniform phase grid (CSV). KCL rows use
+                  s/C and rad/C. KVL rows use 1/V and rad/(V s).
+  --autonomous --pxf FM[,FM...]  Carrier AM and PM per unit source at positive
+                  modulation offsets below f0/2. Use --source NAME to select a drive.
                   .hb auto FUND K [V(p[,n])] or Spectre hb fund=F harms=K oscprobe=p
                   selects autonomous HB. CLI probe and grid options override card values.
+  --fund-band LO,HI  Search this autonomous frequency interval in Hz. Without --fund,
+                  use the geometric mean. An explicit --fund must lie in the band.
+  --resonator Lm,Rm,Cm  Open a series motional arm across the autonomous probe.
+                  Supply deck element names. Report detuning, current, startup,
+                  pulling and the largest full-circuit transverse Floquet magnitude.
+                  All readouts scan from the thermal seed to 64 times the first
+                  crossing current. The scan can miss crossings beyond this
+                  range or too close together for the adaptive grid to resolve.
+                  Startup times measure 10% and 90% of peak arm current from the
+                  thermal seed. Slow bias poles select coupled BDF2 automatically.
+                  --spectrum returns the probe harmonics. --pnoise also checks
+                  full-circuit transverse stability before computing phase noise.
   --autonomous --pnoise [DF[,DF...]]  SSB phase noise at offsets in Hz, with one-period
                   RMS jitter in seconds. Alternatively use --frequency or an offset sweep.
                   White diffusion is the default. With --flicker, report linearized phase
-                  and flicker PSD (rad^2/Hz) at positive offsets, without diffusion or jitter.
+                  and flicker PSD (rad^2/Hz) at positive offsets.
+  --top-k K       Rank autonomous phase PSD by source and signed sideband (default 0).
+  --allan TAU,... Report fractional-frequency Allan deviation at averaging times
+                  in seconds of at least ten periods. Includes folded noise.
   --jitter-band LO,HI  Integrate twice the linear SSB spectrum over this offset band in Hz,
                   divide the RMS phase by 2*pi*f0, and report seconds. Defaults to the
                   offset span. A lower limit below the oscillator linewidth emits a warning.
                   A single offset without a band leaves integrated jitter empty.
+                  Flicker jitter requires an explicit band with LO > 0 and at most
+                  0.1 rad^2 of integrated flicker phase variance.
   --sens SOURCE[,SOURCE...]  Report signed df0/dp for named DC sources (Hz/V or Hz/A).
                   Use alone with --autonomous or alongside its --pnoise readout.
   --sens V(n)|V(p,n)|I(vsrc)  For driven single-tone HB, differentiate the normalized
@@ -88,7 +116,7 @@ pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(
                   dB derivative.
   --initial-amplitude V  Starting peak probe voltage for the HB amplitude search (default 20 mV).
   --cross-check   Verify autonomous HB frequency and harmonics by TR-BDF2 shooting
-                  with limits of 0.1% in frequency, 1% in fundamental amplitude and 0.5 dB
+                  with Richardson and mesh limits min(0.001, 0.1/Q_eff), 1% in amplitude and 0.5 dB
                   for resolved higher harmonics. Report the phase multiplier and transverse radius.
   --fund HZ       Override the fundamental frequency in the HB card.
   --tones F1,F2   Two-tone spectrum on the |k1|+|k2| <= K lattice (default K=5).
@@ -288,12 +316,21 @@ pub(super) fn run(
     }
     let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
     table.stable_orbit = !auto;
+    if !auto && (flags.contains_key("--fund-band") || flags.contains_key("--resonator")) {
+        return Err("--fund-band and --resonator require autonomous HB".into());
+    }
     let output = super::raw_output(deck, flags)?;
     if output.is_some() && !(mode == "--spectrum" || (auto && mode == "--pnoise")) {
         return Err("--raw-out requires an HB spectrum or autonomous phase noise".into());
     }
     if flags.contains_key("--flicker") && mode != "--pnoise" {
         return Err("--flicker requires HB PNoise".into());
+    }
+    if !auto && (flags.contains_key("--ppv-out") || flags.contains_key("--band")) {
+        return Err("--ppv-out and --band require autonomous HB".into());
+    }
+    if flags.contains_key("--allan") && !(auto && mode == "--pnoise") {
+        return Err("--allan requires autonomous HB PNoise".into());
     }
     if mode == "--sp" {
         if auto || qp {
@@ -330,10 +367,13 @@ pub(super) fn run(
         return Err("two-tone HB is incompatible with autonomous single-tone HB [hb_input reason=ToneCount]".into());
     }
     if auto {
+        if mode == "--pxf" {
+            return autonomous::pxf(deck, flags, table, workers);
+        }
         if matches!(mode, "--pnoise" | "--sens") {
-            phase_noise::run(deck, flags, table, workers, mode == "--pnoise")?;
+            let samples = phase_noise::run(deck, flags, table, workers, mode == "--pnoise")?;
             if let Some(output) = output {
-                write_phase_noise(output, table, flags)?;
+                write_phase_noise(output, samples)?;
             }
             return Ok(());
         }
@@ -350,6 +390,13 @@ pub(super) fn run(
             .any(|key| flags.contains_key(*key))
         {
             return Err("these options are incompatible with autonomous single-tone HB".into());
+        }
+        if flags.contains_key("--resonator")
+            && !flags.contains_key("--spectrum")
+            && !summary
+            && output.is_none()
+        {
+            return autonomous::report(deck, flags, workers, table);
         }
         let (label, hb, (p, n)) = autonomous::solve(
             deck,
@@ -459,33 +506,33 @@ pub(super) fn run(
     }
 }
 
-// The phase report retains round-trip precision in its leading numeric
-// fields. Source sensitivities repeat those fields for each source.
-fn write_phase_noise(output: RawOutput<'_>, table: &Table, flags: &Flags) -> Result<()> {
-    let repeats = flags.get("--sens").map_or(1, |s| s.split(',').count());
-    let explicit_psd = table.columns.get(3).is_some_and(|s| s == "phase_psd");
-    let mut samples = Vec::new();
-    for row in table.rows.lines().step_by(repeats) {
-        let mut fields = row.trim_start_matches([',', '[']).split(',');
-        let hz = fields.next().ok_or("missing phase noise offset")?.parse()?;
-        let db = match fields.next().ok_or("missing phase noise level")? {
-            "null" => f64::NEG_INFINITY,
-            level => level.parse()?,
-        };
-        let psd = if explicit_psd {
-            fields.nth(1).ok_or("missing phase PSD")?.parse()?
-        } else {
-            // L(df) is half the one-sided phase PSD.
-            2. * 10f64.powf(db / 10.)
-        };
-        samples.push([Sample::Real(hz), Sample::Real(psd), Sample::Real(db)]);
-    }
+// The solver emits one sample per offset before expanding the report
+// by sensitivity source, averaging time and contributor.
+fn write_phase_noise(output: RawOutput<'_>, samples: Vec<[f64; 3]>) -> Result<()> {
+    let samples: Vec<_> = samples
+        .into_iter()
+        .map(|row| row.map(Sample::Real))
+        .collect();
     let rows: Vec<_> = samples.iter().map(|row| row.as_slice()).collect();
     let plot = raw::pnoise_plot("Zams periodic phase noise", output.encoding, &rows);
     raw::write_raw_plots_atomic(output.path, &[plot]).map_err(crate::outcome::output)
 }
 
 pub(crate) fn pss(deck: &LoadedDeck, mut flags: Flags) -> Result<()> {
+    if [
+        "--vswr",
+        "--load-port",
+        "--points",
+        "--inject",
+        "--inject-amps",
+        "--inject-hz",
+    ]
+    .iter()
+    .any(|k| flags.contains_key(*k))
+    {
+        period_estimate(&mut flags)?;
+        return oscillator::run(deck, &flags);
+    }
     let Some(path) = super::raw_output(deck, &flags)?.map(|file| file.path.to_owned()) else {
         return autonomous::pss(deck, flags);
     };
@@ -798,7 +845,7 @@ pub(super) fn parse_signal(deck: &LoadedDeck, label: &str) -> Result<Signal> {
 
 fn frequencies(deck: &LoadedDeck, flags: &Flags, mode: &str, analysis: &str) -> Result<Vec<f64>> {
     Ok(if let Some(value) = frequency_argument(flags, mode)? {
-        if mode == "--pnoise" {
+        if matches!(mode, "--pnoise" | "--pxf") {
             return value.split(',').map(|v| scalar(v.trim())).collect();
         }
         vec![scalar(value)?]

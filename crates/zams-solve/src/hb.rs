@@ -34,7 +34,10 @@ mod hot_port;
 pub use hot_port::{HbSpBand, HbSpFullPoint, HbSpPlan, HbSpPoint, HotPortPoint};
 #[path = "hb/auto.rs"]
 mod auto;
-pub use auto::AutoHb;
+pub use auto::{AutoHb, AutoHbDiagnostic};
+#[path = "hb/resonator.rs"]
+mod resonator;
+pub use resonator::{ResonatorPoint, ResonatorReport};
 #[path = "hb/ppv.rs"]
 mod ppv;
 pub use ppv::HbAdjoint;
@@ -52,12 +55,16 @@ pub use sensitivity::{HbMismatch, HbMismatchParameter, HbMismatchPoint};
 mod stability;
 #[path = "hb/tangent.rs"]
 mod tangent;
-pub use pnoise::{HbCrossNoisePoint, HbNoisePoint, HbPhaseNoisePoint};
+pub use pnoise::{
+    HbCrossNoisePoint, HbFrequencyNoise, HbNoisePart, HbNoisePoint, HbPhaseNoisePoint,
+};
 pub(super) use ppv::AdjointCache;
 pub use qp::{qp_zero_drive_iip3, CertifiedQp, QpHarmonicBalance, QpLattice, QpOptions};
 pub(super) use stability::Certificate;
 
 const MAX_HARMONICS: usize = 31;
+// Private refinement for a refused differential MOS oscillator only.
+const REFINED_HARMONICS: usize = 255;
 // Even with extra sampling, stay within the largest default K=31 grid.
 const MAX_COLLOCATION: usize = (4 * MAX_HARMONICS).next_power_of_two();
 // A sharply varying junction conductance couples the whole harmonic
@@ -893,7 +900,7 @@ impl DrivenSystem {
         let drive = &system.drive[bin - system.drive_bin];
         let forcing = harmonic_rhs(drive, &system.waves[bin], tone, amplitude);
         let mut scales = vec![0.; tone.len()];
-        system.add_branch_magnitudes(tone, &mut scales);
+        system.add_branch_magnitudes(bin, tone, &mut scales);
         let mut balanced = true;
         for (row, ((r, rhs), extra)) in residual.iter_mut().zip(forcing).zip(scales).enumerate() {
             let (scale, tolerance) = match self.devices.linear_rows.get(row) {
@@ -1026,8 +1033,8 @@ impl PhaseSamples {
         if mode != SampleMode::LineSearch {
             let (g, c) = circuit.transient_jacobians(0., s)?;
             let k = self.scale.len() - 2; // DC and the omitted-harmonic scale
-            let mut flow_ac = [0.; MAX_HARMONICS];
-            let mut charge_ac = [0.; MAX_HARMONICS];
+            let mut flow_ac = [0.; REFINED_HARMONICS];
+            let mut charge_ac = [0.; REFINED_HARMONICS];
             for (i, (f_floor, q_floor)) in self.roundoff[..g.dim()].iter_mut().enumerate() {
                 let magnitude =
                     |row: &[(usize, f64)]| row.iter().map(|&(j, v)| (v * s[j]).abs()).sum::<f64>();
@@ -1093,10 +1100,10 @@ impl System {
 
     // Matched port and load conductances can cancel in the assembled matrix.
     // Their individual currents still set the roundoff scale for this harmonic.
-    fn add_branch_magnitudes(&self, block: &[Z], scale: &mut [f64]) {
+    fn add_branch_magnitudes(&self, h: usize, block: &[Z], scale: &mut [f64]) {
         let voltage = |node: super::Node| block.get(node.0).copied().unwrap_or_default();
         if let Some(load) = self.load {
-            load.add_scale(block, scale);
+            load.add_scale(h, block, scale);
         }
         let circuit = &self.workers[0];
         for &(p, n, c, d, g) in &circuit.core.linear_branches {
@@ -1156,8 +1163,8 @@ impl System {
         }
         let mut roundoff = vec![(0_f64, 0_f64); dim];
         if mode != SampleMode::LineSearch {
-            for (block, harmonic_scale) in x[1..].iter().zip(&mut scale[1..]) {
-                self.add_branch_magnitudes(block, harmonic_scale);
+            for (i, (block, harmonic_scale)) in x[1..].iter().zip(&mut scale[1..]).enumerate() {
+                self.add_branch_magnitudes(i + 1, block, harmonic_scale);
                 for (floor, &s) in roundoff.iter_mut().zip(harmonic_scale.iter()) {
                     floor.0 += 16. * f64::EPSILON * s;
                 }

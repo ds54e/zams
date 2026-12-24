@@ -1,4 +1,6 @@
 //! Phase spectra, white diffusion, band-limited timing jitter and DC-source pulling.
+#[path = "allan.rs"]
+mod allan;
 use super::{
     autonomous, quoted, scalar, Circuit, Flags, HarmonicBalance, LoadedDeck, Result, Table,
 };
@@ -83,7 +85,7 @@ pub(super) fn run(
     table: &mut Table,
     workers: usize,
     pnoise: bool,
-) -> Result<()> {
+) -> Result<Vec<[f64; 3]>> {
     for key in [
         "--tones",
         "--fund2",
@@ -98,21 +100,19 @@ pub(super) fn run(
             .into());
         }
     }
-    if let Some(k) = flags.get("--top-k") {
-        if !pnoise || crate::integer::<usize>(k)? != 0 {
-            return Err("autonomous HB PNoise supports totals only (--top-k 0)".into());
-        }
+    let top = flags
+        .get("--top-k")
+        .map_or(Ok(0), |v| crate::integer::<usize>(v))?;
+    if !pnoise
+        && (flags.contains_key("--frequency")
+            || lti::sweep_override(flags)
+            || flags.contains_key("--top-k"))
+    {
+        return Err("an offset grid or --top-k requires --pnoise".into());
     }
-    if !pnoise && (flags.contains_key("--frequency") || lti::sweep_override(flags)) {
-        return Err("an offset grid requires --pnoise".into());
-    }
-
-    let flicker = pnoise && crate::periodic::noise::flicker(deck, flags, "hbnoise")?;
-    if flicker && (flags.contains_key("--jitter-band") || flags.contains_key("--sens")) {
-        return Err("flicker phase spectra do not support --jitter-band or --sens".into());
-    }
-    let circuit = deck.circuit()?;
-    let grid = if pnoise {
+    let flicker = pnoise && crate::periodic::noise::flicker(deck, flags, "hbnoise", true)?;
+    let (circuit, typed) = deck.noise_circuit()?;
+    if pnoise {
         if !flicker {
             crate::periodic::noise::validate_hb(deck, &circuit)?;
         }
@@ -123,18 +123,24 @@ pub(super) fn run(
                 "autonomous HB PNoise does not support input references or sideband limits".into(),
             );
         }
-        let grid = offsets(deck, flags)?;
-        let band = jitter_band(flags, &grid)?;
-        Some((grid, band))
-    } else {
-        None
-    };
+    }
     let (_, hb, _) = autonomous::solve(deck, &circuit, flags, workers, &mut table.diagnostics)?;
     let f0 = hb.frequency_hz;
-    if let (true, Some((offsets, _))) = (flicker, &grid) {
-        return table.phase_spectrum(f0, offsets, |df| circuit.hb_auto_pnoise_at(&hb, df));
-    }
-    let mut columns = if pnoise {
+    let mut columns = if !pnoise {
+        vec!["f0_hz"]
+    } else if flicker {
+        let mut cols = vec![
+            "offset_hz",
+            "l_dbc_per_hz",
+            "f0_hz",
+            "phase_psd",
+            "flicker_phase_psd",
+        ];
+        if flags.contains_key("--jitter-band") {
+            cols.extend(["jitter_lo_hz", "jitter_hi_hz", "integrated_rms_jitter_s"])
+        }
+        cols
+    } else {
         vec![
             "offset_hz",
             "l_dbc_per_hz",
@@ -145,8 +151,6 @@ pub(super) fn run(
             "jitter_hi_hz",
             "integrated_rms_jitter_s",
         ]
-    } else {
-        vec!["f0_hz"]
     };
     let suffixes = if let Some(list) = flags.get("--sens") {
         columns.extend(["source", "df0_dp", "units"]);
@@ -154,41 +158,171 @@ pub(super) fn run(
     } else {
         vec![String::new()]
     };
+    if flags.contains_key("--allan") {
+        columns.extend(["tau_s", "sigma_y"])
+    }
+    if top > 0 {
+        columns.extend([
+            "rank",
+            "contributor",
+            "kind",
+            "sideband",
+            "phase_psd_part",
+            "others_psd",
+        ])
+    }
     table.columns(columns.into_iter().map(str::to_owned))?;
-    let Some((grid, band)) = grid else {
+    let mut samples = Vec::new();
+    if !pnoise {
         for fields in suffixes {
-            table.row(&format!("{f0}{fields}"));
+            table.row(&format!("{f0}{fields}"))
         }
-        return Ok(());
+        return Ok(samples);
+    }
+    let grid = offsets(deck, flags)?;
+    let band =
+        jitter_band(flags, &grid)?.filter(|_| !flicker || flags.contains_key("--jitter-band"));
+    let model = if flicker {
+        if band.is_some() || flags.contains_key("--allan") {
+            circuit.hb_auto_frequency_noise(&hb)?
+        } else {
+            Default::default()
+        }
+    } else {
+        let noise = circuit.hb_auto_pnoise(&hb)?;
+        zams_solve::HbFrequencyNoise {
+            h0: 2. * noise.c,
+            laws: Vec::new(),
+        }
     };
-    let noise = circuit.hb_auto_pnoise(&hb)?;
+    let noise = PhaseDiffusion {
+        c: model.h0 / 2.,
+        f0_hz: f0,
+    };
     let period_jitter = noise.c.sqrt() / f0.sqrt();
     if !period_jitter.is_finite() {
         return Err("non-finite HB period jitter".into());
     }
     let limits = if let Some((lo, hi)) = band {
-        format!(
-            "{lo},{hi},{}",
+        let rms = if flicker {
+            allan::jitter(&model, f0, lo, hi, &mut table.diagnostics)?
+        } else {
             integrated_jitter(&noise, lo, hi, &mut table.diagnostics)?
-        )
+        };
+        format!(",{lo},{hi},{rms}")
+    } else if flicker {
+        String::new()
     } else if table.json {
-        "null,null,null".into()
+        ",null,null,null".into()
     } else {
-        ",,".into()
+        ",,,".into()
+    };
+    let taus = if let Some(list) = flags.get("--allan") {
+        list.split(',')
+            .map(|s| {
+                let tau = scalar(s.trim())?;
+                Ok(format!(",{tau},{}", allan::deviation(&model, f0, tau)?))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        vec![String::new()]
+    };
+    let white = if !flicker && top > 0 {
+        circuit.hb_auto_white_parts(&hb)?
+    } else {
+        vec![]
     };
     for df in grid {
-        let db = noise.l_dbc_per_hz(df)?;
+        let (db, total, details, parts) = if flicker {
+            let (p, parts) = if top > 0 {
+                circuit.hb_auto_pnoise_parts(&hb, df)?
+            } else {
+                (circuit.hb_auto_pnoise_at(&hb, df)?, Vec::new())
+            };
+            (
+                p.l_dbc_per_hz,
+                p.phase_psd,
+                format!("{},{}", p.phase_psd, p.flicker_phase_psd),
+                parts,
+            )
+        } else {
+            let db = noise.l_dbc_per_hz(df)?;
+            (
+                db,
+                2. * 10_f64.powf(db / 10.),
+                format!("{},{period_jitter}", noise.c),
+                Vec::new(),
+            )
+        };
+        let ranks = if top > 0 {
+            let mut powers = std::collections::BTreeMap::new();
+            for part in parts.iter().chain(&white) {
+                let name = typed
+                    .as_ref()
+                    .map_or(part.contributor.as_ref(), |t| t.label(&part.contributor));
+                let psd = if flicker {
+                    part.power * (f0 / df).powi(2)
+                } else if model.h0 == 0. {
+                    0.
+                } else {
+                    part.power / model.h0 * total
+                };
+                *powers
+                    .entry((deck.display_name(name), part.kind, part.sideband))
+                    .or_default() += psd;
+            }
+            ranking(powers, top, total, table.json)?
+        } else {
+            vec![String::new()]
+        };
+        samples.push([df, total, db]);
         let level = if table.json && db == f64::NEG_INFINITY {
             "null".into()
         } else {
             db.to_string()
         };
-        let prefix = format!("{df},{level},{f0},{},{period_jitter},{limits}", noise.c);
+        let prefix = format!("{df},{level},{f0},{details}{limits}");
         for fields in &suffixes {
-            table.row(&format!("{prefix}{fields}"));
+            for tau in &taus {
+                for rank in &ranks {
+                    table.row(&format!("{prefix}{fields}{tau}{rank}"))
+                }
+            }
         }
     }
-    Ok(())
+    Ok(samples)
+}
+
+fn ranking(
+    powers: std::collections::BTreeMap<(&str, &str, i32), f64>,
+    top: usize,
+    total: f64,
+    json: bool,
+) -> Result<Vec<String>> {
+    let mut parts: Vec<_> = powers.into_iter().filter(|(_, p)| *p != 0.).collect();
+    parts.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let sum = parts.iter().map(|p| p.1).sum::<f64>();
+    if !sum.is_finite() || !total.is_finite() || (sum - total).abs() > 1e-8 * total {
+        return Err(format!("unresolved phase PSD attribution: {sum:e} vs {total:e}").into());
+    }
+    if parts.is_empty() {
+        let empty = if json { "null" } else { "" };
+        return Ok(vec![format!(",{empty},{empty},{empty},{empty},0,0")]);
+    }
+    let others = parts.iter().skip(top).map(|p| p.1).sum::<f64>();
+    Ok(parts
+        .into_iter()
+        .take(top)
+        .enumerate()
+        .map(|(i, ((label, kind, r), power))| {
+            format!(
+                ",{},{},{},{r},{power},{others}",
+                i + 1,
+                quoted(label, json),
+                quoted(kind, json)
+            )
+        })
+        .collect())
 }
 
 fn sensitivity_fields(

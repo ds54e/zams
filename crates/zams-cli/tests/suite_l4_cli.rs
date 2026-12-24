@@ -836,3 +836,6 @@ C1 out 0 1n
         assert!(lines.next().is_none());
     }
 }
+
+#[path = "suite_l4_cli/m49.rs"]
+mod m49;

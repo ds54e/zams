@@ -10,6 +10,33 @@ use crate::device::shot_noise;
 use crate::floquet::NoiseSource;
 use crate::{error, Node, PowerLaw, Result};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// A single stationary input translated by a signed multiple of the carrier.
+#[derive(Debug)]
+pub struct HbNoisePart {
+    pub contributor: Arc<str>,
+    pub kind: &'static str,
+    pub sideband: i32,
+    /// Fractional-frequency PSD, before phase integration.
+    pub power: f64,
+    pub exponent: f64,
+}
+
+/// One-sided near-carrier fractional frequency PSD, h0 + sum(h_a / f^a).
+#[derive(Debug, Default)]
+pub struct HbFrequencyNoise {
+    pub h0: f64,
+    pub laws: Vec<(f64, f64)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Projection {
+    Total,
+    Ranked,
+    Baseband,
+}
+
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
 /// Time-averaged PSD and its sideband truncation diagnostic.
@@ -38,7 +65,10 @@ impl HbCrossNoisePoint {
         if power.iter().flatten().flatten().any(|z| !z.is_finite()) {
             return Err(error(diagnostic));
         }
-        Ok(Self { output_psd: power[0], half_band_psd: power[1] })
+        Ok(Self {
+            output_psd: power[0],
+            half_band_psd: power[1],
+        })
     }
 }
 
@@ -206,7 +236,7 @@ impl Circuit {
         orbit: &HarmonicBalance,
         hz: f64,
         [a, b]: [(Node, Node); 2],
-        sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
+        mut sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
     ) -> Result<HbCrossNoisePoint> {
         if !hz.is_finite() || hz < 0. || !orbit.frequency_hz.recip().is_finite() {
             return Err(error("invalid HB PNoise frequency or orbit period"));
@@ -238,17 +268,26 @@ impl Circuit {
         }
         let k = orbit.harmonics.len() - 1;
         let dim = self.core.init.len();
-        let mut bands = self.project_noise(orbit, hz, &adjoints, sources)?;
+        let mut bands =
+            self.project_noise(orbit, hz, &adjoints, Projection::Total, |t, x, _| {
+                sources(t, x)
+            })?;
 
         for (j, fh) in system.frequencies().enumerate() {
-            self.add_channel_noise(fh, j.abs_diff(k) <= k / 2, &mut bands, |gain, i, row, amplitude| {
-                let h = match &adjoints[i % adjoints.len()] {
-                    Adjoint::Constant(h) if j == k => h[row.0],
-                    Adjoint::Constant(_) => return,
-                    Adjoint::Sidebands(bins) => bins[j * dim + row.0].into(),
-                };
-                gain.add_scaled(h.conj(), amplitude);
-            })?;
+            self.add_channel_noise(
+                fh,
+                j.abs_diff(k) <= k / 2,
+                &mut bands,
+                None,
+                |gain, i, row, amplitude| {
+                    let h = match &adjoints[i % adjoints.len()] {
+                        Adjoint::Constant(h) if j == k => h[row.0],
+                        Adjoint::Constant(_) => return,
+                        Adjoint::Sidebands(bins) => bins[j * dim + row.0].into(),
+                    };
+                    gain.add_scaled(h.conj(), amplitude);
+                },
+            )?;
         }
         HbCrossNoisePoint::from_bands(&bands, "non-finite HB PNoise spectrum")
     }
@@ -256,10 +295,20 @@ impl Circuit {
     // Each Bosma mode is coherent across wave rows. At negative frequency
     // conjugate the noise amplitudes before applying the readout adjoint.
     fn add_channel_noise(
-        &self, hz: f64, half: bool, bands: &mut [Band; 2],
+        &self,
+        hz: f64,
+        half: bool,
+        bands: &mut [Band; 2],
+        ranked_sideband: Option<i32>,
         mut project: impl FnMut(&mut ComplexSum, usize, Node, Z),
     ) -> Result<()> {
-        for channel in self.channels.iter() {
+        for (index, channel) in self
+            .channels
+            .iter()
+            .chain(self.lumped_channels())
+            .enumerate()
+        {
+            let mut contribution = Covariance::default();
             let scattering = channel.scattering(hz.abs())?;
             for mode in channel.noise_modes(&scattering, self.core.temperature)? {
                 let gains = std::array::from_fn(|i| {
@@ -273,9 +322,76 @@ impl Circuit {
                 if half {
                     bands[1].white.add_mode(gains);
                 }
+                if ranked_sideband.is_some() {
+                    contribution.add_mode(gains);
+                }
+            }
+            if let Some(sideband) = ranked_sideband {
+                bands[0].parts.push(HbNoisePart {
+                    contributor: format!("nport[{index}]").into(),
+                    kind: "thermal",
+                    sideband,
+                    power: contribution.powers()[0],
+                    exponent: 0.,
+                });
             }
         }
         Ok(())
+    }
+
+    // Complex PPV coefficients use the positive exponential convention.
+    // Contract lambda^H N at signed frequencies before squaring each mode.
+    pub(crate) fn lumped_phase_power(
+        &self,
+        f0: f64,
+        offset: f64,
+        order: usize,
+        coefficient: impl FnMut(usize, Node) -> Z,
+    ) -> Result<f64> {
+        Ok(self
+            .lumped_phase_band(f0, offset, order, false, coefficient)?
+            .white
+            .powers()[0])
+    }
+
+    fn lumped_phase_band(
+        &self,
+        f0: f64,
+        offset: f64,
+        order: usize,
+        ranked: bool,
+        mut coefficient: impl FnMut(usize, Node) -> Z,
+    ) -> Result<Band> {
+        if self.lumped_channels().is_empty() {
+            return Ok(Band::default());
+        }
+        self.check_lumped_band(f0, order as f64 * f0 + offset)?;
+        let mut bands = Default::default();
+        for j in 0..=2 * order {
+            let hz = (j as f64 - order as f64) * f0 + offset;
+            // Each wave row is shared by all modes. A shooting coefficient
+            // requires a full time integral, so compute it once per band.
+            let mut rows = BTreeMap::new();
+            let sideband = ranked.then_some(j as i32 - order as i32);
+            self.add_channel_noise(
+                hz,
+                false,
+                &mut bands,
+                sideband,
+                |gain, _, row, amplitude| {
+                    let v = *rows
+                        .entry(row.0)
+                        .or_insert_with(|| coefficient(j.abs_diff(order), row));
+                    gain.add_product(if j < order { v } else { v.conj() }, amplitude);
+                },
+            )?;
+        }
+        let power = bands[0].white.powers()[0];
+        if !power.is_finite() {
+            return Err(error("nonfinite lumped nport noise"));
+        }
+        let [full, _] = bands;
+        Ok(full)
     }
 
     /// PPV phase noise with all device sources. Integrating the fractional
@@ -289,6 +405,69 @@ impl Circuit {
         if !offset_hz.is_finite() || offset_hz <= 0. {
             return Err(error("expected positive HB phase noise offset"));
         }
+        self.phase_point(orbit, offset_hz, Projection::Total)
+            .map(|(point, _)| point)
+    }
+
+    /// The same spectrum as hb_auto_pnoise_at, plus source powers in S_y.
+    pub fn hb_auto_pnoise_parts(
+        &self,
+        orbit: &HarmonicBalance,
+        offset_hz: f64,
+    ) -> Result<(HbPhaseNoisePoint, Vec<HbNoisePart>)> {
+        if !offset_hz.is_finite() || offset_hz <= 0. {
+            return Err(error("expected positive HB phase noise offset"));
+        }
+        self.phase_point(orbit, offset_hz, Projection::Ranked)
+    }
+
+    /// DC coefficients retain their exponents. Other translations see
+    /// the stationary density at the corresponding carrier harmonic.
+    pub fn hb_auto_frequency_noise(&self, orbit: &HarmonicBalance) -> Result<HbFrequencyNoise> {
+        let band = self.phase_band(orbit, 0., Projection::Baseband)?;
+        let mut result = HbFrequencyNoise {
+            h0: band.white.powers()[0],
+            laws: Vec::new(),
+        };
+        for part in band.parts {
+            if part.sideband == 0 && part.exponent != 0. {
+                if !(0.0..2.).contains(&part.exponent) {
+                    return Err(error("expected 0 < flicker exponent < 2"));
+                }
+                result.laws.push((part.exponent, part.power));
+            } else {
+                result.h0 += part.power
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn hb_auto_white_parts(&self, orbit: &HarmonicBalance) -> Result<Vec<HbNoisePart>> {
+        self.require_white_declarations("autonomous HB PNoise", true)?;
+        Ok(self.phase_band(orbit, 0., Projection::Ranked)?.parts)
+    }
+
+    fn phase_point(
+        &self,
+        orbit: &HarmonicBalance,
+        offset_hz: f64,
+        projection: Projection,
+    ) -> Result<(HbPhaseNoisePoint, Vec<HbNoisePart>)> {
+        let full = self.phase_band(orbit, offset_hz, projection)?;
+        let gain = orbit.frequency_hz / offset_hz;
+        let point = HbPhaseNoisePoint::from_psd(
+            HbPhaseNoisePoint::scale_power(full.total()[0][0].re, gain),
+            HbPhaseNoisePoint::scale_power(full.colored.powers()[0], gain),
+        )?;
+        Ok((point, full.parts))
+    }
+
+    fn phase_band(
+        &self,
+        orbit: &HarmonicBalance,
+        offset_hz: f64,
+        projection: Projection,
+    ) -> Result<Band> {
         let ppv = self.cached_adjoint(orbit)?;
         let h = &ppv.harmonics;
         let lambda = h[1..]
@@ -298,15 +477,25 @@ impl Circuit {
             .map(|z| z.conj())
             .chain(h.iter().flatten().copied())
             .collect();
-        let [full, _] =
-            self.project_noise(orbit, offset_hz, &[Adjoint::Sidebands(lambda)], |t, x| {
-                self.periodic_device_noise(t, x)
-            })?;
-        let gain = orbit.frequency_hz / offset_hz;
-        HbPhaseNoisePoint::from_psd(
-            HbPhaseNoisePoint::scale_power(full.total()[0][0].re, gain),
-            HbPhaseNoisePoint::scale_power(full.colored.powers()[0], gain),
-        )
+        let [mut full, _] = self.project_noise(
+            orbit,
+            offset_hz,
+            &[Adjoint::Sidebands(lambda)],
+            projection,
+            |t, x, ids| self.periodic_noise_ids(t, x, true, ids),
+        )?;
+        let em = self.lumped_phase_band(
+            orbit.frequency_hz,
+            offset_hz,
+            h.len() - 1,
+            projection == Projection::Ranked,
+            |k, row| h[k][row.0],
+        )?;
+        // Include EM power once in the white floor, and expose its signed
+        // sidebands only in ranked reports (baseband parts are power laws).
+        full.white.diagonal[0] += em.white.powers()[0];
+        full.parts.extend(em.parts);
+        Ok(full)
     }
 
     fn project_noise(
@@ -314,7 +503,8 @@ impl Circuit {
         orbit: &HarmonicBalance,
         hz: f64,
         adjoints: &[Adjoint],
-        mut sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
+        projection: Projection,
+        mut sources: impl FnMut(f64, &[f64], Option<&mut Vec<Arc<str>>>) -> Result<Vec<NoiseSource>>,
     ) -> Result<[Band; 2]> {
         let k = orbit.harmonics.len() - 1;
         let dim = self.core.init.len();
@@ -342,39 +532,59 @@ impl Circuit {
                     shots.entry((diode.p, diode.n)).or_default().push(shot);
                 }
             }
-            let mut project =
-                |i: usize, rows: &[(Node, f64)], amplitude: f64, mut trace: Option<&mut Trace>| {
-                    for (j, band) in bands.iter_mut().enumerate() {
-                        let gains = std::array::from_fn(|a| {
-                            let w = &weights[j][a % adjoints.len()];
-                            let mut gain = ComplexSum::default();
-                            let mut magnitude = 0.;
-                            for &(node, weight) in rows {
-                                let h = w(self.residual_row(node), i);
-                                gain.add_scaled(h, Z::new(weight, 0.));
-                                magnitude += h.value().abs() * weight.abs();
-                            }
-                            band.floor[usize::from(trace.is_some())][a] +=
-                                (32. * f64::EPSILON * magnitude * amplitude).powi(2);
-                            gain.value() * amplitude
-                        });
-                        if let Some(samples) = trace.as_deref_mut() {
-                            for (samples, gain) in samples[j].iter_mut().zip(gains) {
-                                samples.push(gain);
-                            }
-                        } else {
-                            band.white.add_mode(gains.map(Z::conj));
+            let record = projection == Projection::Ranked && n == m;
+            let mut white = BTreeMap::<Arc<str>, Vec<Z>>::new();
+            let mut pair_ids = Vec::new();
+            let mut law_ids = Vec::new();
+            let mut project = |i: usize,
+                               rows: &[(Node, f64)],
+                               amplitude: f64,
+                               mut trace: Option<&mut Trace>,
+                               id: Option<&Arc<str>>| {
+                for (j, band) in bands.iter_mut().enumerate() {
+                    let gains = std::array::from_fn(|a| {
+                        let w = &weights[j][a % adjoints.len()];
+                        let mut gain = ComplexSum::default();
+                        let mut magnitude = 0.;
+                        for &(node, weight) in rows {
+                            let h = w(self.residual_row(node), i);
+                            gain.add_scaled(h, Z::new(weight, 0.));
+                            magnitude += h.value().abs() * weight.abs();
                         }
+                        band.floor[usize::from(trace.is_some())][a] +=
+                            (32. * f64::EPSILON * magnitude * amplitude).powi(2);
+                        gain.value() * amplitude
+                    });
+                    if let Some(samples) = trace.as_deref_mut() {
+                        for (samples, gain) in samples[j].iter_mut().zip(gains) {
+                            samples.push(gain);
+                        }
+                    } else {
+                        if j == 0 && record {
+                            let trace = white
+                                .entry(id.unwrap().clone())
+                                .or_insert_with(|| vec![Z::default(); n]);
+                            trace[i] = gains[0];
+                        }
+                        band.white.add_mode(gains.map(Z::conj));
                     }
-                };
+                }
+            };
             for (i, bias) in states.iter().enumerate() {
                 let t = ((i as f64 + shift) / n as f64) / orbit.frequency_hz;
                 let mut index = 0;
                 let mut pair_index = 0;
-                for source in sources(t, bias)? {
+                let mut ids = Vec::new();
+                let capture = record || (projection == Projection::Baseband && i == 0 && n == m);
+                let local = sources(t, bias, capture.then_some(&mut ids))?;
+                for (position, source) in local.into_iter().enumerate() {
+                    let id = ids.get(position);
                     if let Some(pair) = source.pair(dim)? {
                         if i == 0 {
                             pairs.push(Vec::new());
+                            if record {
+                                pair_ids.push(id.unwrap().clone());
+                            }
                         }
                         let gains = std::array::from_fn(|j| {
                             std::array::from_fn(|a| {
@@ -393,6 +603,9 @@ impl Circuit {
                     }
                     let (amplitude, trace) = if let Some(law) = source.power_law(dim)? {
                         if i == 0 && n == m {
+                            if capture {
+                                law_ids.push(id.unwrap().clone())
+                            }
                             laws.push((
                                 law.exp,
                                 source.rows.iter().map(|r| r.0).collect::<Vec<_>>(),
@@ -413,14 +626,28 @@ impl Circuit {
                         let density = source.white_density(dim)?;
                         if let [(p, 1.), (n, -1.)] = source.rows.as_slice() {
                             if shots.get_mut(&(*p, *n)).is_some_and(|group| {
-                                group.iter_mut().any(|shot| shot.take(i, density))
+                                group.iter_mut().any(|shot| {
+                                    if !shot.take(i, density) {
+                                        return false;
+                                    }
+                                    if record {
+                                        shot.ids.push(id.unwrap().clone())
+                                    }
+                                    true
+                                })
                             }) {
                                 continue;
                             }
                         }
                         (density.sqrt(), None)
                     };
-                    project(i, &source.rows, amplitude, trace.map(|id| &mut traces[id]));
+                    project(
+                        i,
+                        &source.rows,
+                        amplitude,
+                        trace.map(|id| &mut traces[id]),
+                        id,
+                    );
                 }
                 if index != laws.len() || pair_index != pairs.len() {
                     return Err(error("inconsistent HB power-law source count"));
@@ -429,10 +656,35 @@ impl Circuit {
             for ((p, n), group) in shots {
                 for shot in group {
                     let weights = shot.weights(&shifted);
-                    for i in shot.matched {
+                    for (j, i) in shot.matched.into_iter().enumerate() {
                         let density = shot_noise(shot.current[i]) * weights[i];
-                        project(i, &[(p, 1.), (n, -1.)], density.sqrt(), None);
+                        project(
+                            i,
+                            &[(p, 1.), (n, -1.)],
+                            density.sqrt(),
+                            None,
+                            shot.ids.get(j),
+                        );
                     }
+                }
+            }
+            // Parseval includes Nyquist exactly once for white sources.
+            // The samples above include the junction product weights.
+            for (id, mut trace) in white {
+                fft(&mut trace, false);
+                for (bin, gain) in trace.into_iter().enumerate() {
+                    let r = if bin <= n / 2 {
+                        bin as i32
+                    } else {
+                        bin as i32 - n as i32
+                    };
+                    bands[0].parts.push(HbNoisePart {
+                        contributor: id.clone(),
+                        kind: "white",
+                        sideband: r,
+                        power: gain.norm2(),
+                        exponent: 0.,
+                    });
                 }
             }
             for band in &mut bands {
@@ -443,7 +695,7 @@ impl Circuit {
             }
             // Apply the instantaneous gate pole before summing over phase.
             // Each translated input drives both branches coherently.
-            for samples in pairs {
+            for (index, samples) in pairs.into_iter().enumerate() {
                 let limit = (n / 2) as i32;
                 for r in -limit..=limit {
                     let f = hz + f64::from(r) * orbit.frequency_hz;
@@ -462,12 +714,40 @@ impl Circuit {
                         let gains = gains.map(ComplexSum::value);
                         band.white.add_mode(gains);
                         band.pair_modes.push(gains);
+                        if record && j == 0 {
+                            band.parts.push(HbNoisePart {
+                                contributor: pair_ids[index].clone(),
+                                kind: "drain_gate",
+                                sideband: r,
+                                power: gains[0].norm2(),
+                                exponent: 0.,
+                            });
+                        }
                     }
                 }
             }
-            for (mut trace, &(exp, _)) in traces.into_iter().zip(&laws) {
-                for (bins, band) in trace.iter_mut().zip(&mut bands) {
-                    band.fold(bins, exp, hz, orbit.frequency_hz, offset)?;
+            for (index, (mut trace, &(exp, _))) in traces.into_iter().zip(&laws).enumerate() {
+                for (j, (bins, band)) in trace.iter_mut().zip(&mut bands).enumerate() {
+                    let start = band.modes.len();
+                    band.fold(
+                        bins,
+                        exp,
+                        hz,
+                        orbit.frequency_hz,
+                        offset,
+                        projection == Projection::Baseband,
+                    )?;
+                    if j == 0 && n == m && projection != Projection::Total {
+                        for (bin, gain) in band.modes[start..].iter().enumerate() {
+                            band.parts.push(HbNoisePart {
+                                contributor: law_ids[index].clone(),
+                                kind: "flicker",
+                                sideband: bin as i32 - (n / 2) as i32,
+                                power: gain[0].norm2(),
+                                exponent: exp,
+                            });
+                        }
+                    }
                 }
             }
             Ok(bands)
@@ -493,6 +773,7 @@ struct JunctionShot<'a> {
     diode: &'a Diode,
     current: Vec<f64>,
     matched: Vec<usize>,
+    ids: Vec<Arc<str>>,
 }
 
 impl<'a> JunctionShot<'a> {
@@ -505,6 +786,7 @@ impl<'a> JunctionShot<'a> {
             diode,
             current,
             matched: Vec::new(),
+            ids: Vec::new(),
         })
     }
 
@@ -584,6 +866,7 @@ type Trace = [[Vec<Z>; 2]; 2];
 
 #[derive(Default)]
 struct Band {
+    parts: Vec<HbNoisePart>,
     white: Covariance,
     colored: Covariance,
     // Power-law amplitudes in source order, then signed frequency order.
@@ -648,6 +931,7 @@ impl Band {
         hz: f64,
         f0: f64,
         offset: f64,
+        baseband: bool,
     ) -> Result<()> {
         let n = bins[0].len();
         // DFT of sqrt(pwr) bᵀ λ gives the conjugated transfer
@@ -663,7 +947,11 @@ impl Band {
                 self.modes.push([Z::default(); 2]);
                 continue;
             }
-            let f = (hz + f64::from(r) * f0).abs();
+            let f = if baseband && r == 0 {
+                1.
+            } else {
+                (hz + f64::from(r) * f0).abs()
+            };
             let law = PowerLaw {
                 pwr: 1.,
                 exp: exp * 0.5,

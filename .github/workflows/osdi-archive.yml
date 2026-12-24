@@ -7,7 +7,7 @@ on:
         description: Release version for the archive and manifest
         required: true
         type: string
-        default: v0.22.0
+        default: v0.23.0
       run_macos:
         description: Build macOS ARM64 models (required for release comparison)
         type: boolean

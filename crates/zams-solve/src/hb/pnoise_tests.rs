@@ -1826,7 +1826,7 @@ fn noise_transfers_and_cross_psd_four_way_zero_ulp() -> Result<()> {
                     }
                 }
                 let mut band = Band::default();
-                band.fold(&mut bins, 1., hz, F0, 0.)?;
+                band.fold(&mut bins, 1., hz, F0, 0., false)?;
                 psds.push(band.total());
             }
             for (n, shift) in [(m, 0.), (m + 1, FRAC_1_SQRT_2)] {

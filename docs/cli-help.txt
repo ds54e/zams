@@ -1,7 +1,7 @@
-# Zams v0.22.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.23.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.22.0
+zams 0.23.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -52,6 +52,7 @@ Waveforms and models:
 Run zams COMMAND --help for arguments.
 Decks print summaries and measurements. Repeat -o/--out for raw, fst, zwf, vcd, csv, npy or json.
 With -b/--batch, -r overrides deck writes. The default is <deck-stem>.raw.
+Use hb --autonomous --fund-band LO,HI --resonator Lm,Rm,Cm for a crystal or MEMS series arm.
 Use --raw-out FILE.raw with op, dc, sim, ac, noise, stb, sp, hb or non-cosim mc for SPICE3 binary output. Add --raw-ascii for text.
 
 === zams demo --help (exit=0) ===
@@ -496,8 +497,15 @@ zams pss --poincare --netlist FILE --period T [--probe 'v(out)' | --power-breakd
   For autonomous operation use --section INDEX,high or INDEX,low (zero-based
   switch index). T estimates the period. Search up to 4T for each landing.
   --power-breakdown selects signed electrical cycle energy CSV instead of waveform.
+zams pss [--pnoise] --autonomous --poincare --netlist FILE --period GUESS [--section INDEX,high]
+  Default section 0,high. Use --threshold-noise S1=VRMS@BWHZ,... for independent
+  samples. PSS reports guard sensitivities without --probe. PNoise takes --frequency DF[,DF...].
+  With threshold noise, sigma_dT_s includes independent samples at each end
+  of the selected period. diffusion_s describes long-term timing variance.
 zams pss --autonomous --netlist FILE --probe 'v(out)' [--period GUESS] [--start SEC]
 zams pss --autonomous --engine hb --netlist FILE --probe 'v(out)' --fund F --harmonics K [--cross-check]
+  Add --vswr S --load-port P --points N or --inject P,N --inject-amps A --inject-hz F
+  for a load sweep or a weak fundamental injection spectrum.
 HB returns one period starting at the positive cosine phase of the probe fundamental.
 zams pss --pac --netlist FILE --period T --probe 'v(out)' --frequency HZ [--source NAME] [--sideband K]
 zams pss --pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ...] [--readout average|sampled]
@@ -513,24 +521,29 @@ the .hb card order or 9. Shooting options are unavailable. The omitted drive
 RMS must be at most 1% of its AC RMS.
 All three commands accept --format csv|json and --threads 1..256.
 For autonomous PSS or PNoise, --engine hb selects harmonic balance.
+Use --fund-band LO,HI to set the search band in Hz and --resonator Lm,Rm,Cm
+to name the series motional elements across the voltage probe.
 
 zams pss --pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
 Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz, and full-band
-one-period RMS jitter sigma_dT = sqrt(c*T) in seconds. Devices are ranked by
+one-period RMS jitter sigma_dT in seconds (sqrt(c*T) without threshold noise). Devices are ranked by
 their contributions to the integrated period variance (default K=5). coverage
 is the fraction of attributed variance shown. others_variance_s2 sums omitted
 devices (the full variance for totals alone). Zero variance has full coverage.
 Use --top-k 0 for totals alone. These diffusion results require white noise.
 With --flicker both engines report linearized SSB and one-sided phase_psd
-and flicker_phase_psd in rad^2/Hz at positive offsets, without linewidth,
-jitter or rankings. Startup options are the same as for autonomous PSS.
+and flicker_phase_psd in rad^2/Hz at positive offsets. HB also supports
+jitter and rankings with flicker. Startup options follow autonomous PSS.
 
 For autonomous HB PNoise, add --engine hb and supply --fund HZ (or --period T)
 and --harmonics K, or use an autonomous HB card. --frequency accepts a list
 of offsets. --start/--stop select an offset sweep in this mode. --jitter-band
 LO,HI sets the RMS timing jitter integration limits in Hz (default offset span).
 --sens Vtune,Vdd adds signed df0/dp in Hz/V for tuning and supply voltages.
-HB returns totals. Use --flicker for declared colored sources.
+HB defaults to totals. Use --top-k K to rank white and flicker sidebands.
+--flicker includes declared colored sources. Flicker jitter requires LO > 0.
+--allan TAU,... reports Allan deviation for averaging times of at least ten periods.
+--ppv-out FILE exports the HB timing adjoint. --band LO,HI sets the search band in Hz.
 
 Use --osdi FILE to load a native model library, --parasitics FILE for extracted RC,
 and --typed-vams FILE [--top MODULE] for a typed current law.
@@ -572,17 +585,39 @@ Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF po
                   --touchstone-format RI|MA|DB selects the representation (default RI).
   --autonomous    Find a free-running oscillator with a DC supply and a voltage probe.
                   --fund estimates the frequency (search band 0.9 to 1.1 times FUND).
+                  --band LO,HI overrides the resonance search range in Hz.
                   The probe fundamental has positive cosine phase at time zero.
+  --ppv-out FILE  Write the timing PPV on a uniform phase grid (CSV). KCL rows use
+                  s/C and rad/C. KVL rows use 1/V and rad/(V s).
+  --autonomous --pxf FM[,FM...]  Carrier AM and PM per unit source at positive
+                  modulation offsets below f0/2. Use --source NAME to select a drive.
                   .hb auto FUND K [V(p[,n])] or Spectre hb fund=F harms=K oscprobe=p
                   selects autonomous HB. CLI probe and grid options override card values.
+  --fund-band LO,HI  Search this autonomous frequency interval in Hz. Without --fund,
+                  use the geometric mean. An explicit --fund must lie in the band.
+  --resonator Lm,Rm,Cm  Open a series motional arm across the autonomous probe.
+                  Supply deck element names. Report detuning, current, startup,
+                  pulling and the largest full-circuit transverse Floquet magnitude.
+                  All readouts scan from the thermal seed to 64 times the first
+                  crossing current. The scan can miss crossings beyond this
+                  range or too close together for the adaptive grid to resolve.
+                  Startup times measure 10% and 90% of peak arm current from the
+                  thermal seed. Slow bias poles select coupled BDF2 automatically.
+                  --spectrum returns the probe harmonics. --pnoise also checks
+                  full-circuit transverse stability before computing phase noise.
   --autonomous --pnoise [DF[,DF...]]  SSB phase noise at offsets in Hz, with one-period
                   RMS jitter in seconds. Alternatively use --frequency or an offset sweep.
                   White diffusion is the default. With --flicker, report linearized phase
-                  and flicker PSD (rad^2/Hz) at positive offsets, without diffusion or jitter.
+                  and flicker PSD (rad^2/Hz) at positive offsets.
+  --top-k K       Rank autonomous phase PSD by source and signed sideband (default 0).
+  --allan TAU,... Report fractional-frequency Allan deviation at averaging times
+                  in seconds of at least ten periods. Includes folded noise.
   --jitter-band LO,HI  Integrate twice the linear SSB spectrum over this offset band in Hz,
                   divide the RMS phase by 2*pi*f0, and report seconds. Defaults to the
                   offset span. A lower limit below the oscillator linewidth emits a warning.
                   A single offset without a band leaves integrated jitter empty.
+                  Flicker jitter requires an explicit band with LO > 0 and at most
+                  0.1 rad^2 of integrated flicker phase variance.
   --sens SOURCE[,SOURCE...]  Report signed df0/dp for named DC sources (Hz/V or Hz/A).
                   Use alone with --autonomous or alongside its --pnoise readout.
   --sens V(n)|V(p,n)|I(vsrc)  For driven single-tone HB, differentiate the normalized
@@ -595,7 +630,7 @@ Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF po
                   dB derivative.
   --initial-amplitude V  Starting peak probe voltage for the HB amplitude search (default 20 mV).
   --cross-check   Verify autonomous HB frequency and harmonics by TR-BDF2 shooting
-                  with limits of 0.1% in frequency, 1% in fundamental amplitude and 0.5 dB
+                  with Richardson and mesh limits min(0.001, 0.1/Q_eff), 1% in amplitude and 0.5 dB
                   for resolved higher harmonics. Report the phase multiplier and transverse radius.
   --fund HZ       Override the fundamental frequency in the HB card.
   --tones F1,F2   Two-tone spectrum on the |k1|+|k2| <= K lattice (default K=5).
@@ -774,6 +809,13 @@ HB takes one --probe v(p), v(p,n) or i(branch), --fund HZ and --harmonics K (or 
                        hN_mag and, for N >= 2, hN_hd_dbc relative to the fundamental.
                        HD is unresolved when the carrier is below numerical resolution.
                        Sampling a SIN source changes its offset and preserves its tone.
+  --autonomous         Select free-running HB. Supply an HB card or --fund HZ,
+                       --harmonics K and --probe V(node). Optional --band LO,HI
+                       and --initial-amplitude V control the resonance search.
+  --max-swing V        Maximum allowed half peak-to-peak voltage. osc_state is
+                       0 ok, 1 no_start, 2 wrong_mode, 3 overdrive or 4 squegging.
+                       Only state 0 contributes measurements or passes specs.
+                       Unresolved solves count as failed and cause a nonzero exit.
 An absent measurement or crossing gives unresolved; solver errors give failed. Missing scalars
 are empty in CSV and null in JSON.
 Cosim requires --top MODULE --connect MAP and a design from --sv FILE, -f PROJECT.f or --veryl FILE.
@@ -1136,10 +1178,18 @@ study pss runs autonomous shooting at each voltage of the named DC voltage sourc
 includes peak-to-peak swing, half-swing amplitude and signed df/dV in Hz/V.
 K_VCO uses a local three-voltage quadratic fit (one-sided at the endpoints),
 or the secant for a two-voltage sweep.
+For cold HB trim use study pss --engine hb --trim tcxo|vcxo|dco with --probe,
+--fund HZ and --harmonics K or an HB card. --period can replace --fund.
+  tcxo   --temp C,... [--ref-temp 25] [--fit-order 1] fits ppm at order 1..5
+         using at least order+2 temperatures.
+  vcxo   --source Vctrl --vctrl V,... checks the adjoint gain within 1% of df/dV.
+  dco    --code-param NAME --bits 10..14 --band LO,HI scans every code.
+         --major-carry-only checks binary carries and leaves monotonic null.
+--initial-amplitude V sets the seed. --cross-check adds a shooting comparison.
 --temp C[,C...] overrides SPICE temperature in Celsius (repeat or comma-separate).
 --set NAME=VALUE overrides a SPICE parameter. Repeat for other names.
 For sim, use comma-separated values to sweep, e.g. --temp -40,27,125 --set vdd=1.6,1.8.
-For pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
+For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.
@@ -1179,10 +1229,18 @@ study pss runs autonomous shooting at each voltage of the named DC voltage sourc
 includes peak-to-peak swing, half-swing amplitude and signed df/dV in Hz/V.
 K_VCO uses a local three-voltage quadratic fit (one-sided at the endpoints),
 or the secant for a two-voltage sweep.
+For cold HB trim use study pss --engine hb --trim tcxo|vcxo|dco with --probe,
+--fund HZ and --harmonics K or an HB card. --period can replace --fund.
+  tcxo   --temp C,... [--ref-temp 25] [--fit-order 1] fits ppm at order 1..5
+         using at least order+2 temperatures.
+  vcxo   --source Vctrl --vctrl V,... checks the adjoint gain within 1% of df/dV.
+  dco    --code-param NAME --bits 10..14 --band LO,HI scans every code.
+         --major-carry-only checks binary carries and leaves monotonic null.
+--initial-amplitude V sets the seed. --cross-check adds a shooting comparison.
 --temp C[,C...] overrides SPICE temperature in Celsius (repeat or comma-separate).
 --set NAME=VALUE overrides a SPICE parameter. Repeat for other names.
 For sim, use comma-separated values to sweep, e.g. --temp -40,27,125 --set vdd=1.6,1.8.
-For pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
+For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.

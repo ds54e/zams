@@ -10,11 +10,12 @@ pub(crate) use hb::continue_from;
 #[cfg(test)]
 pub(crate) use hb::fft;
 pub use hb::{
-    qp_zero_drive_iip3, AutoHb, CertifiedQp, EnvelopeOptions, EnvelopeTrace, EnvelopeWork,
-    HarmonicBalance, HbAdjoint, HbCrossNoisePoint, HbInputDiagnostic, HbMismatch,
-    HbMismatchParameter, HbMismatchPoint, HbNewtonDiagnostic, HbNewtonFailure, HbNoisePoint,
-    HbPacPlan, HbPacStats, HbPhaseNoisePoint, HbSpBand, HbSpFullPoint, HbSpPlan, HbSpPoint, HotPortPoint, LoadPullPoint,
-    QpHarmonicBalance, QpLattice, QpOptions,
+    qp_zero_drive_iip3, AutoHb, AutoHbDiagnostic, CertifiedQp, EnvelopeOptions, EnvelopeTrace,
+    EnvelopeWork, HarmonicBalance, HbAdjoint, HbCrossNoisePoint, HbFrequencyNoise,
+    HbInputDiagnostic, HbMismatch, HbMismatchParameter, HbMismatchPoint, HbNewtonDiagnostic,
+    HbNewtonFailure, HbNoisePart, HbNoisePoint, HbPacPlan, HbPacStats, HbPhaseNoisePoint,
+    HbSpBand, HbSpFullPoint, HbSpPlan, HbSpPoint, HotPortPoint, LoadPullPoint, QpHarmonicBalance,
+    QpLattice, QpOptions, ResonatorPoint, ResonatorReport,
 };
 #[path = "lti.rs"]
 mod lti;
@@ -1178,6 +1179,8 @@ pub struct CircuitBuilder {
     tlines: Vec<Line>,
     delay_taps: Vec<DelayTap>,
     channels: Vec<crate::passive::Channel>,
+    pub(crate) lumped_channels: Vec<crate::passive::Channel>,
+    pub(crate) lumped_states: usize,
     controlled_sources: usize,
     transitions: Vec<crate::vams::Transition>,
     norton_ports: Vec<NortonPort>,
@@ -2113,7 +2116,7 @@ impl CircuitBuilder {
         Ok(self.add_channel(waves, 1., model))
     }
 
-    fn scattering_port(
+    pub(crate) fn scattering_port(
         &mut self,
         p: Node,
         n: Node,
@@ -3569,6 +3572,7 @@ impl CircuitBuilder {
                 .chain(self.delay_taps.iter().map(|tap| tap.td))
                 .chain(self.channels.iter().filter_map(|c| c.flight_time()))
                 .fold(f64::INFINITY, f64::min),
+            lumped_channels: self.lumped_channels,
             wave_rows: self.channels.iter().map(|c| c.waves.clone()).collect(),
             controlled_sources: self.controlled_sources,
             norton_ports: self.norton_ports,
@@ -3809,6 +3813,7 @@ struct Core {
     delay_taps: Vec<DelayTap>,
     line_bound: f64,
     wave_rows: Vec<Arc<[Node]>>,
+    lumped_channels: Vec<crate::passive::Channel>,
     controlled_sources: usize,
     norton_ports: Vec<NortonPort>,
     layouts: Arc<[osdi::BoundLayout]>,
@@ -10555,6 +10560,9 @@ fn contact(a: &mut Matrix, p: Node, n: Node, g: f64, conserve: bool) {
     }
 }
 impl Circuit {
+    pub(crate) fn lumped_channels(&self) -> &[crate::passive::Channel] {
+        &self.core.lumped_channels
+    }
     pub(crate) fn residual_row(&self, row: Node) -> Node {
         self.core.representative(row)
     }

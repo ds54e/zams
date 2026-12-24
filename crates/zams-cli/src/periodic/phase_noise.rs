@@ -28,8 +28,14 @@ pub(super) fn run(flags: &BTreeMap<String, String>, out: impl Write) -> Result<(
     if offsets.iter().any(|f| !f.is_finite() || *f < 0.) {
         return Err("phase noise offsets must be nonnegative and finite".into());
     }
-    let k: usize = flags.get("--top-k").map_or(Ok(5), |s| crate::integer(s))?;
-    let flicker = noise::flicker(&deck, flags, "pnoise")?;
+    let default_k = if deck.nports.is_empty() { 5 } else { 0 };
+    let k: usize = flags
+        .get("--top-k")
+        .map_or(Ok(default_k), |s| crate::integer(s))?;
+    if k != 0 && !deck.nports.is_empty() {
+        return Err("lumped nport phase noise supports totals only (--top-k 0)".into());
+    }
+    let flicker = noise::flicker(&deck, flags, "pnoise", false)?;
     let mut table = crate::analysis::Table::for_flags(flags)?;
     if flicker {
         let (orbit, _) = options.shoot(&deck)?;

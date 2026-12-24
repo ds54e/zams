@@ -44,6 +44,7 @@ mod lumped;
 mod netlist;
 mod noise;
 mod norton_ramp;
+pub mod oscillator;
 use norton_ramp::NortonRamp;
 pub mod passive;
 mod postmortem;

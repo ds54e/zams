@@ -1664,6 +1664,8 @@ impl AutonomousOrbit {
         let waveform: Vec<_> = coarse.steps.iter().map(|s| s.state[p]).collect();
         drop(coarse);
         let (fine, fine_iters, swing) = solve(fine_cfg, seed, coarse_period)?;
+        sim.circuit
+            .check_lumped_band(fine.period.recip(), fine.period.recip())?;
         let freq_error = (fine.period / coarse_period - 1.).abs();
         let mut wave_error = 0_f64;
         for (a, b) in waveform
@@ -1797,7 +1799,7 @@ impl AutonomousOrbit {
             // reverse already integrated a constant current through both stages.
             variance += power / (2. * (step.end - step.start));
         }
-        let c = variance / shot.period;
+        let c = variance / shot.period + 0.5 * self.lumped_phase_power(0.)?;
         if !c.is_finite() {
             return Err(error("non-finite phase diffusion"));
         }

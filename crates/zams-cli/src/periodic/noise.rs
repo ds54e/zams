@@ -15,6 +15,7 @@ pub(crate) fn flicker(
     deck: &LoadedDeck,
     flags: &BTreeMap<String, String>,
     analysis: &str,
+    autonomous_hb: bool,
 ) -> Result<bool> {
     let cli = flags.contains_key("--flicker");
     let card = deck.rf.hb_readouts.get(analysis);
@@ -29,10 +30,11 @@ pub(crate) fn flicker(
     let enabled = cli || card.is_some_and(|c| c.flicker == Some(true));
     if enabled {
         validate_models(deck)?;
-        if flags
-            .get("--top-k")
-            .map_or(Ok(0), |k| crate::integer::<usize>(k))?
-            != 0
+        if !autonomous_hb
+            && flags
+                .get("--top-k")
+                .map_or(Ok(0), |k| crate::integer::<usize>(k))?
+                != 0
         {
             return Err("flicker PNoise supports totals only (--top-k 0)".into());
         }

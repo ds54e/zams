@@ -2,6 +2,12 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.23.0] - 2026-12-24
+
+- **M47.** Analyze high-Q crystal and MEMS oscillators with autonomous harmonic balance. Check startup, mode crossings and transverse stability with `--resonator` and `--fund-band`.
+- **M48.** Fit TCXO drift, verify VCXO tuning gain and measure DCO linearity with `study pss --engine hb --trim`. Report oscillator yield, phase-noise contributions, jitter and Allan deviation.
+- **M49.** Use event shooting to distinguish single-period jitter from long-term diffusion. Include measured tank noise, sweep load mismatch and predict weak injection locking.
+
 ## [0.22.0] - 2026-12-24
 
 - **M44–M46.** Validate commercial decks, inspect operating margins and capacitances, and run reproducible [multi-test studies](crates/zams-cli/examples/study.md).

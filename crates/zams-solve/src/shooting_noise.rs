@@ -15,20 +15,36 @@ impl ShootingMesh {
         probe: (Node, Node),
         sources: &[NoiseSource],
     ) -> Result<()> {
-        let n = self.initial.len();
+        self.circuit.check_white_guard(
+            self.start,
+            &self.initial,
+            &[(probe.0, 1.), (probe.1, -1.)],
+            sources,
+        )
+    }
+}
+
+impl Circuit {
+    pub(crate) fn check_white_guard(
+        &self,
+        t: f64,
+        x: &[f64],
+        normal: &[(Node, f64)],
+        sources: &[NoiseSource],
+    ) -> Result<()> {
+        let n = x.len();
         let mut injections = Vec::new();
         for source in sources {
             if let Some(pair) = source.pair(n)? {
                 // In the high-frequency limit drain and induced gate are in
                 // quadrature, so neither real transfer can cancel the other.
-                let common = self.circuit.noise_tape_row(pair.source);
+                let common = self.noise_tape_row(pair.source);
                 for (row, active) in [
                     (pair.drain, pair.drain_amplitude > 0.),
                     (pair.gate, pair.gate_amplitude > 0. && pair.tau > 0.),
                 ] {
                     if active {
-                        injections
-                            .push(vec![(self.circuit.noise_tape_row(row), 1.), (common, -1.)]);
+                        injections.push(vec![(self.noise_tape_row(row), 1.), (common, -1.)]);
                     }
                 }
             } else if matches!(source.spectrum, NoiseSpectrum::White(p) if p > 0.) {
@@ -37,7 +53,7 @@ impl ShootingMesh {
                     source
                         .rows
                         .iter()
-                        .map(|&(i, w)| (self.circuit.residual_row(i), w))
+                        .map(|&(i, w)| (self.residual_row(i), w))
                         .collect(),
                 );
             }
@@ -45,14 +61,12 @@ impl ShootingMesh {
         if injections.is_empty() {
             return Ok(());
         }
-        let (g, c) = self
-            .circuit
-            .transient_jacobians(self.start, &self.initial)?;
-        let nodes = self.circuit.high_frequency_nodes();
+        let (g, c) = self.transient_jacobians(t, x)?;
+        let nodes = self.high_frequency_nodes();
         let unbounded = |reason| {
             error(format!("sampled PNoise cannot exclude unbounded direct white noise feedthrough ({reason}). Model a bandwidth limit before sampling or use --readout average"))
         };
-        let direct = white_feedthrough(&g, &c, nodes, probe, &mut injections)
+        let direct = white_feedthrough(&g, &c, nodes, normal, &mut injections)
             .map_err(|e| unbounded(e.to_string()))?;
         if direct {
             return Err(unbounded("nonzero high-frequency transfer".into()));
@@ -65,7 +79,7 @@ fn white_feedthrough(
     g: &Matrix,
     c: &Matrix,
     nodes: Option<Vec<Node>>,
-    probe: (Node, Node),
+    normal: &[(Node, f64)],
     injections: &mut [Vec<(Node, f64)>],
 ) -> Result<bool> {
     let n = g.dim();
@@ -93,16 +107,19 @@ fn white_feedthrough(
     let required = dim;
     let map: Vec<_> = (0..n).map(|i| index(Node(i), &mut dim)).collect();
     let at = |pin: Node| map.get(pin.0).copied().unwrap_or(GROUND);
-    let probe = (at(probe.0), at(probe.1));
-    if probe.0 == probe.1 || required == 0 {
+    if required == 0 {
         return Ok(false);
     }
     let count = if general { 2 * dim } else { dim };
     let mut equations = vec![(BTreeMap::new(), 0., 0.); count];
-    for (pin, sign) in [(probe.0, 1.), (probe.1, -1.)] {
+    for &(node, sign) in normal {
+        let pin = at(node);
         if pin != GROUND {
-            equations[pin.0].1 = sign;
+            equations[pin.0].1 += sign;
         }
+    }
+    if equations.iter().all(|e| e.1 == 0.) {
+        return Ok(false);
     }
     for (i, &r) in map.iter().enumerate() {
         if r == GROUND {
@@ -574,7 +591,61 @@ impl<'a> Projection<'a> {
     }
 }
 
+impl Circuit {
+    pub(crate) fn shooting_noise_order(
+        &self,
+        f0: f64,
+        offset: f64,
+        intervals: usize,
+    ) -> Result<usize> {
+        // White diffusion requires the entire mesh fold. Never reduce it
+        // to fit the measurement, even when the carrier itself is in band.
+        let order = intervals.saturating_sub(1) / 2;
+        if offset == 0. {
+            return Ok(order);
+        }
+        // Positive-offset spectra use symmetric pairs. Reserve room for
+        // the upper sideband, including at least the carrier pair.
+        self.check_lumped_band(f0, f0 + offset)?;
+        let limit = self
+            .lumped_channels()
+            .iter()
+            .filter_map(|c| c.measured_through())
+            .fold(f64::INFINITY, f64::min);
+        Ok(order.min(((limit - offset) / f0).floor() as usize))
+    }
+}
+
 impl AutonomousOrbit {
+    pub(super) fn lumped_phase_power(&self, offset: f64) -> Result<f64> {
+        let channels = self.circuit.lumped_channels();
+        if channels.is_empty() {
+            return Ok(0.);
+        }
+        let shot = &self.fine;
+        let f0 = shot.period.recip();
+        let order = self
+            .circuit
+            .shooting_noise_order(f0, offset, shot.steps.len())?;
+        let weights = self.phase_weights()?;
+        // Integrate the PPV at the actual three TR-BDF2 abscissae. The
+        // trapezoidal stage contributes the same weight at both ends.
+        self.circuit
+            .lumped_phase_power(f0, offset, order, |k, row| {
+                let mut sum = ComplexSum::default();
+                let phase_at = |t| phase(-(k as f64) * f0, t - shot.steps[0].start);
+                for (step, w) in shot.steps.iter().rev().zip(weights) {
+                    let mid = step.middle.as_ref().unwrap().time;
+                    sum.add_product(
+                        phase_at(step.start) + phase_at(mid),
+                        Complex64::new(w.tr[row.0], 0.),
+                    );
+                    sum.add_product(phase_at(step.end), Complex64::new(w.end[row.0], 0.));
+                }
+                sum.value() * f0
+            })
+    }
+
     /// Linearized one-sided phase noise at a positive offset, including device
     /// flicker. A nonzero mean PPV projection of a 1/f source gives a 1/f³
     /// contribution. Unlike [Self::phase_diffusion], this has no linewidth cutoff.
@@ -598,7 +669,13 @@ impl AutonomousOrbit {
         // Convert integrated timing to fractional frequency (divide by T),
         // then integrate to phase with amplitude gain f0 / offset.
         let (thermal, flicker) = projection.fold(offset_hz, 0.)?;
-        shooting_phase_noise(shot.period, offset_hz, thermal, flicker)
+        let em = self.lumped_phase_power(offset_hz)?;
+        shooting_phase_noise(
+            shot.period,
+            offset_hz,
+            thermal + em * shot.period * shot.period,
+            flicker,
+        )
     }
 }
 
@@ -643,7 +720,13 @@ mod tests {
             for (weight, direct) in [(-1., false), (0., true), (1., true)] {
                 let mut injections = [vec![(Node(0), 1.), (Node(1), weight)]];
                 assert_eq!(
-                    white_feedthrough(&g, &c, None, probe, &mut injections)?,
+                    white_feedthrough(
+                        &g,
+                        &c,
+                        None,
+                        &[(probe.0, 1.), (probe.1, -1.)],
+                        &mut injections
+                    )?,
                     direct
                 );
             }

@@ -360,7 +360,7 @@ pub(super) fn run(
     label: &str,
     rf: bool,
 ) -> Result<()> {
-    let flicker = devices::flicker(deck, flags, "hbnoise")?;
+    let flicker = devices::flicker(deck, flags, "hbnoise", false)?;
     let tolerance = truncation_tolerance(flags)?;
     let (fund, k) = prepare(deck, flags)?;
     let card = deck.rf.hb_readouts.get("hbnoise");
@@ -648,7 +648,7 @@ pub(super) fn qp(
         zams_solve::QpLattice::Diamond { order } => order,
         zams_solve::QpLattice::Box { k1_max, k2_max } => k1_max.max(k2_max),
     };
-    let flicker = devices::flicker(deck, flags, "hbnoise")?;
+    let flicker = devices::flicker(deck, flags, "hbnoise", false)?;
     if flags.contains_key("--source")
         || flags.contains_key("--sideband")
         || flags.get("--top-k").is_some_and(|s| s != "0")

@@ -22,10 +22,18 @@ study pss runs autonomous shooting at each voltage of the named DC voltage sourc
 includes peak-to-peak swing, half-swing amplitude and signed df/dV in Hz/V.
 K_VCO uses a local three-voltage quadratic fit (one-sided at the endpoints),
 or the secant for a two-voltage sweep.
+For cold HB trim use study pss --engine hb --trim tcxo|vcxo|dco with --probe,
+--fund HZ and --harmonics K or an HB card. --period can replace --fund.
+  tcxo   --temp C,... [--ref-temp 25] [--fit-order 1] fits ppm at order 1..5
+         using at least order+2 temperatures.
+  vcxo   --source Vctrl --vctrl V,... checks the adjoint gain within 1% of df/dV.
+  dco    --code-param NAME --bits 10..14 --band LO,HI scans every code.
+         --major-carry-only checks binary carries and leaves monotonic null.
+--initial-amplitude V sets the seed. --cross-check adds a shooting comparison.
 --temp C[,C...] overrides SPICE temperature in Celsius (repeat or comma-separate).
 --set NAME=VALUE overrides a SPICE parameter. Repeat for other names.
 For sim, use comma-separated values to sweep, e.g. --temp -40,27,125 --set vdd=1.6,1.8.
-For pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
+For shooting pss, supply scalar overrides and use --vctrl for the voltage sweep. Remaining options
 are passed to the analysis. Results are grouped in the supplied corner order.
 Use {corner} in output paths. Each file must be distinct from all other
 outputs and inputs, including those of other corners.
@@ -114,7 +122,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 );
             }
             "--jobs" | "--netlist" => return Err(format!("unexpected {arg} in study").into()),
-            "--autonomous" if analysis == "pss" => common.push((arg, String::new())),
+            "--autonomous" | "--major-carry-only" | "--cross-check" if analysis == "pss" => {
+                common.push((arg, String::new()))
+            }
             flag if analysis == "pss" && flag.starts_with("--vctrl=") => {
                 let (_, volts) = flag.split_once('=').unwrap();
                 common.push(("--vctrl".into(), volts.into()));

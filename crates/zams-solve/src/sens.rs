@@ -945,6 +945,14 @@ fn dc_solve_many(
 }
 
 impl Circuit {
+    /// Resolve a netlist switch into its zero-based event guard index.
+    pub fn switch_index(&self, name: &str) -> Option<usize> {
+        self.core.sens_devices.iter().find_map(|(label, device)| match device {
+            Device::Switch(i) if name.eq_ignore_ascii_case(label) => Some(*i),
+            _ => None,
+        })
+    }
+
     pub(super) fn geometry_stencils(
         &self,
         index: usize,

@@ -473,9 +473,15 @@ fn poincare_cli() -> std::path::PathBuf {
     let cli = std::env::current_exe()
         .unwrap()
         .ancestors()
-        .find(|p| p.ends_with("debug") || p.ends_with("release"))
+        .find(|p| p.ends_with("debug") || p.ends_with("release") || p.ends_with("release-fast"))
         .unwrap()
         .join(format!("zams{}", std::env::consts::EXE_SUFFIX));
+    // A wrapper-defined profile is unavailable to nested Cargo invocations.
+    // Use the CLI built alongside this test in the same workspace run.
+    if cli.parent().unwrap().ends_with("release-fast") {
+        assert!(cli.is_file(), "build zams-cli alongside the solver tests");
+        return cli;
+    }
     let mut cargo = std::process::Command::new(env!("CARGO"));
     cargo.current_dir(root).args([
         "build",

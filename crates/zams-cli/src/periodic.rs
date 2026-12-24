@@ -1,6 +1,7 @@
 //! Periodic shooting analyses on a SPICE transient deck.
 use std::io::Write as _;
 pub(super) mod autonomous;
+mod hybrid;
 pub(crate) mod noise;
 mod phase_noise;
 use crate::probe_core::voltage_difference;
@@ -22,8 +23,15 @@ zams pss --poincare --netlist FILE --period T [--probe 'v(out)' | --power-breakd
   For autonomous operation use --section INDEX,high or INDEX,low (zero-based
   switch index). T estimates the period. Search up to 4T for each landing.
   --power-breakdown selects signed electrical cycle energy CSV instead of waveform.
+zams pss [--pnoise] --autonomous --poincare --netlist FILE --period GUESS [--section INDEX,high]
+  Default section 0,high. Use --threshold-noise S1=VRMS@BWHZ,... for independent
+  samples. PSS reports guard sensitivities without --probe. PNoise takes --frequency DF[,DF...].
+  With threshold noise, sigma_dT_s includes independent samples at each end
+  of the selected period. diffusion_s describes long-term timing variance.
 zams pss --autonomous --netlist FILE --probe 'v(out)' [--period GUESS] [--start SEC]
 zams pss --autonomous --engine hb --netlist FILE --probe 'v(out)' --fund F --harmonics K [--cross-check]
+  Add --vswr S --load-port P --points N or --inject P,N --inject-amps A --inject-hz F
+  for a load sweep or a weak fundamental injection spectrum.
 HB returns one period starting at the positive cosine phase of the probe fundamental.
 zams pss --pac --netlist FILE --period T --probe 'v(out)' --frequency HZ [--source NAME] [--sideband K]
 zams pss --pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ...] [--readout average|sampled]
@@ -39,24 +47,29 @@ the .hb card order or 9. Shooting options are unavailable. The omitted drive
 RMS must be at most 1% of its AC RMS.
 All three commands accept --format csv|json and --threads 1..256.
 For autonomous PSS or PNoise, --engine hb selects harmonic balance.
+Use --fund-band LO,HI to set the search band in Hz and --resonator Lm,Rm,Cm
+to name the series motional elements across the voltage probe.
 
 zams pss --pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
 Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz, and full-band
-one-period RMS jitter sigma_dT = sqrt(c*T) in seconds. Devices are ranked by
+one-period RMS jitter sigma_dT in seconds (sqrt(c*T) without threshold noise). Devices are ranked by
 their contributions to the integrated period variance (default K=5). coverage
 is the fraction of attributed variance shown. others_variance_s2 sums omitted
 devices (the full variance for totals alone). Zero variance has full coverage.
 Use --top-k 0 for totals alone. These diffusion results require white noise.
 With --flicker both engines report linearized SSB and one-sided phase_psd
-and flicker_phase_psd in rad^2/Hz at positive offsets, without linewidth,
-jitter or rankings. Startup options are the same as for autonomous PSS.
+and flicker_phase_psd in rad^2/Hz at positive offsets. HB also supports
+jitter and rankings with flicker. Startup options follow autonomous PSS.
 
 For autonomous HB PNoise, add --engine hb and supply --fund HZ (or --period T)
 and --harmonics K, or use an autonomous HB card. --frequency accepts a list
 of offsets. --start/--stop select an offset sweep in this mode. --jitter-band
 LO,HI sets the RMS timing jitter integration limits in Hz (default offset span).
 --sens Vtune,Vdd adds signed df0/dp in Hz/V for tuning and supply voltages.
-HB returns totals. Use --flicker for declared colored sources.
+HB defaults to totals. Use --top-k K to rank white and flicker sidebands.
+--flicker includes declared colored sources. Flicker jitter requires LO > 0.
+--allan TAU,... reports Allan deviation for averaging times of at least ten periods.
+--ppv-out FILE exports the HB timing adjoint. --band LO,HI sets the search band in Hz.
 
 Use --osdi FILE to load a native model library, --parasitics FILE for extracted RC,
 and --typed-vams FILE [--top MODULE] for a typed current law.
@@ -289,15 +302,30 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     if matches!(cmd, "pss" | "pnoise") {
         allowed.extend([
             "--autonomous",
+            "--poincare",
+            "--threshold-noise",
+            "--section",
             "--engine",
             "--fund",
+            "--fund-band",
+            "--resonator",
             "--harmonics",
             "--cross-check",
+            "--ppv-out",
+            "--band",
             "--initial-amplitude",
         ]);
     }
     if cmd == "pss" {
-        allowed.extend(["--poincare", "--power-breakdown", "--section"]);
+        allowed.extend([
+            "--power-breakdown",
+            "--vswr",
+            "--load-port",
+            "--points",
+            "--inject",
+            "--inject-amps",
+            "--inject-hz",
+        ]);
     }
     if cmd != "pss" {
         allowed.push("--frequency");
@@ -311,6 +339,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             "--flicker",
             "--top-k",
             "--jitter-band",
+            "--allan",
             "--sens",
             "--stop",
             "--points",
@@ -325,8 +354,31 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         return Ok(());
     };
     let get = |k: &str| flags.get(k).ok_or_else(|| format!("missing {k}"));
+    let auto = flags.contains_key("--autonomous");
+    let hybrid = auto && flags.contains_key("--poincare");
+    if (flags.contains_key("--threshold-noise")
+        || cmd == "pnoise" && flags.contains_key("--poincare"))
+        && (!hybrid || flags.contains_key("--power-breakdown"))
+    {
+        return Err("threshold noise and event PNoise require --autonomous --poincare without --power-breakdown".into());
+    }
+    if cmd == "pss"
+        && [
+            "--vswr",
+            "--load-port",
+            "--points",
+            "--inject",
+            "--inject-amps",
+            "--inject-hz",
+        ]
+        .iter()
+        .any(|k| flags.contains_key(*k))
+        && (!auto || flags.get("--engine").is_none_or(|s| s != "hb"))
+    {
+        return Err("load and injection options require --autonomous --engine hb".into());
+    }
     if flags.contains_key("--poincare") || flags.contains_key("--power-breakdown") {
-        return event_pss(&flags);
+        return event_pss(&flags, cmd == "pnoise");
     }
     if flags.contains_key("--section") {
         return Err("--section requires --poincare".into());
@@ -353,12 +405,18 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
                 load_deck(Path::new(get("--netlist")?), &flags).map_err(crate::outcome::input)?;
             return crate::analysis::hb::pss(&deck, flags);
         }
+        Some("hb") if cmd == "pss" && !flags.contains_key("--period") => {
+            return Err("pss --engine hb requires --autonomous or a forced nport --period".into());
+        }
         Some("hb") => (),
         None | Some("shooting") => (),
         _ => return Err("--engine requires hb or shooting".into()),
     }
     if [
         "--jitter-band",
+        "--ppv-out",
+        "--allan",
+        "--band",
         "--sens",
         "--stop",
         "--points",
@@ -366,10 +424,17 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         "--cross-check",
         "--initial-amplitude",
         "--fund",
+        "--fund-band",
+        "--resonator",
     ]
     .iter()
     .any(|k| flags.contains_key(*k))
     {
+        if flags.get("--engine").is_some_and(|s| s == "hb") {
+            return Err(
+                "these harmonic balance options require --autonomous with --engine hb".into(),
+            );
+        }
         return Err("harmonic balance options require --engine hb".into());
     }
     if flags.contains_key("--autonomous") {
@@ -408,7 +473,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     }
     let get = |k: &str| flags.get(k).ok_or_else(|| format!("missing {k}"));
     let card = deck.rf.hb_readouts.get("pnoise");
-    let flicker = cmd == "pnoise" && noise::flicker(&deck, &flags, "pnoise")?;
+    let flicker = cmd == "pnoise" && noise::flicker(&deck, &flags, "pnoise", false)?;
     if cmd == "pnoise"
         && (!deck.rf.lines.is_empty()
             || deck.elements().iter().any(|e| matches!(e.kind, 'o' | 't')))
@@ -648,12 +713,17 @@ pub(super) fn shoot(
     Ok(orbit)
 }
 
-fn event_pss(flags: &BTreeMap<String, String>) -> Result<()> {
+fn event_pss(flags: &BTreeMap<String, String>, pnoise: bool) -> Result<()> {
     use zams_solve::{adjoint::GuardId, floquet::PeriodicOrbit, Logic};
     if flags.get("--engine").is_some_and(|s| s != "shooting")
         || [
             "--harmonics",
             "--fund",
+            "--band",
+            "--fund-band",
+            "--resonator",
+            "--ppv-out",
+            "--allan",
             "--initial-amplitude",
             "--cross-check",
         ]
@@ -682,10 +752,9 @@ fn event_pss(flags: &BTreeMap<String, String>) -> Result<()> {
             },
         ))
     } else {
-        if flags.contains_key("--autonomous") {
-            return Err("autonomous event shooting requires --section INDEX,high|low".into());
-        }
-        None
+        flags
+            .contains_key("--autonomous")
+            .then_some((GuardId::Switch(0), Logic::High))
     };
     let period = forced_period(flags.get("--period").ok_or("missing --period")?)?;
     let deck = load_transient_deck(
@@ -696,6 +765,13 @@ fn event_pss(flags: &BTreeMap<String, String>) -> Result<()> {
     let mut config = forced_config(&deck, period, flags)?;
     // A hysteretic converter may have no DC switch word. The first
     // section landing establishes its post-jump state before shooting.
+    let hybrid = flags.contains_key("--autonomous") && !power;
+    if hybrid {
+        config.max_step = config.max_step.min(period / 2048.);
+        config.initial_step = config.max_step;
+        config.atol = config.atol.min(1e-12);
+        config.rtol = config.rtol.min(1e-9);
+    }
     config.uic = deck.uic;
     config.osdi_workers = shooting_workers(flags)?;
     let circuit = deck.circuit()?;
@@ -706,6 +782,16 @@ fn event_pss(flags: &BTreeMap<String, String>) -> Result<()> {
     resistances
         .advance(&mut sim, autonomous::start(flags)?)
         .map_err(crate::outcome::execution)?;
+    if hybrid {
+        return hybrid::run(
+            &deck,
+            flags,
+            pnoise,
+            &sim,
+            shooting_options(&sim, period, flags)?,
+            section.unwrap(),
+        );
+    }
     let orbit = PeriodicOrbit::shoot_events(&sim, shooting_options(&sim, period, flags)?, section)
         .map_err(crate::outcome::execution)?;
     for o in [&orbit.coarse, &orbit.refined] {

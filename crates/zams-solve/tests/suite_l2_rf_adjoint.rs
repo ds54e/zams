@@ -50,6 +50,8 @@ mod hb_sensitivity;
 mod k14_sens;
 #[path = "suite_l2_rf_adjoint/kt8_adjoint.rs"]
 mod kt8_adjoint;
+#[path = "suite_l2_rf_adjoint/m49.rs"]
+mod m49;
 #[path = "suite_l2_rf_adjoint/oscillator_matrix.rs"]
 mod oscillator_matrix;
 #[path = "suite_l2_rf_adjoint/periodic_osdi.rs"]

@@ -45,6 +45,34 @@ impl ProbeClamp {
     }
 }
 
+/// Machine-readable outcomes. Unclassified errors are unresolved solves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoHbDiagnostic {
+    NoStart,
+    WrongMode,
+    InitialAmplitude,
+    Squegging,
+}
+
+impl AutoHbDiagnostic {
+    pub(super) fn error(self, message: &str) -> crate::api::AmsError {
+        error(format!("{message} [auto_hb reason={self:?}]"))
+    }
+
+    pub fn from_error(err: &crate::api::AmsError) -> Option<Self> {
+        let crate::api::AmsError::ProtocolViolation(message) = err else {
+            return None;
+        };
+        match message.split_once("[auto_hb reason=")?.1.split_once(']')?.0 {
+            "NoStart" => Some(Self::NoStart),
+            "WrongMode" => Some(Self::WrongMode),
+            "InitialAmplitude" => Some(Self::InitialAmplitude),
+            "Squegging" => Some(Self::Squegging),
+            _ => None,
+        }
+    }
+}
+
 impl Probe {
     fn merged(self, i: usize) -> usize {
         if i == self.p {
@@ -184,7 +212,14 @@ impl Probe {
         slope
     }
 
-    fn seed(self, jac: &Jacobian, band: (f64, f64), blocks: &mut Blocks) -> Result<Seed> {
+    fn seeds(
+        self,
+        jac: &Jacobian,
+        band: (f64, f64),
+        blocks: &mut Blocks,
+        first_active: bool,
+    ) -> Result<Vec<Seed>> {
+        let mut seeds: Vec<Seed> = Vec::new();
         // The DC pencil is constant throughout the resonance scan. Gather
         // it once, without averaging away a signed zero. Newton replaces
         // these entries with the phase mean before factoring any band.
@@ -227,21 +262,28 @@ impl Probe {
                 let omega = a + (b - a) * 0.5;
                 let y = sample(blocks, omega, &mut shape)?;
                 let slope = self.susceptance_slope(jac, &blocks.factors[0].lu, omega, &shape);
-                if y.re < 0. && slope.is_finite() && slope > 0. && y.im.abs() <= 1e-9 * slope {
-                    return Ok(Seed {
+                if slope.is_finite()
+                    && slope > 0.
+                    && y.im.abs() <= 1e-9 * slope
+                    && seeds
+                        .last()
+                        .is_none_or(|s| (omega - s.omega).abs() > 8. * f64::EPSILON * omega)
+                {
+                    seeds.push(Seed {
                         omega,
                         g: y.re,
                         slope,
-                        shape,
+                        shape: shape.clone(),
                     });
+                    if first_active && y.re < 0. {
+                        break;
+                    }
                 }
             }
             lo = hi;
             left = right;
         }
-        Err(error(
-            "no negative-conductance DC probe susceptance zero in the frequency band",
-        ))
+        Ok(seeds)
     }
 }
 
@@ -271,6 +313,10 @@ struct Oscillator {
     seed: Seed,
     probe: Probe,
     band: (f64, f64),
+}
+
+fn truncated(e: &crate::api::AmsError) -> bool {
+    matches!(e,crate::api::AmsError::ProtocolViolation(s) if s.starts_with("autonomous harmonic truncation"))
 }
 
 impl Oscillator {
@@ -480,8 +526,8 @@ impl Oscillator {
         let mut workspace = OscillatorWorkspace::default();
         x = self.newton(x, Stage::Ladder { half }, blocks, &mut workspace)?;
         if x[1][p].re >= 0. {
-            return Err(error(
-                "initial probe amplitude exceeds the negative-conductance region",
+            return Err(AutoHbDiagnostic::InitialAmplitude.error(
+                "unresolved: initial probe amplitude exceeds the negative-conductance region",
             ));
         }
         let mut ratio = 2.;
@@ -574,7 +620,35 @@ impl Oscillator {
                         x = self.newton(x, stage, blocks, workspace)?;
                     }
                     self.check_kurokawa(&x, blocks, workspace)?;
-                    return self.verify_orbit(&x, stage);
+                    let result = self.verify_orbit(&x, stage);
+                    if result.as_ref().is_err_and(truncated)
+                        && self.probe.n != GROUND
+                        && !self.system.workers[0].core.mos1_group.is_empty()
+                    {
+                        // Resolve the nonsmooth MOS cutoff tail on a larger
+                        // internal basis before projecting the requested bins.
+                        let original = self.system.n;
+                        let refined = (|| {
+                            let order = REFINED_HARMONICS;
+                            self.system.n = (4 * order).next_power_of_two();
+                            self.system.waves.resize_with(order + 1, Vec::new);
+                            blocks.extend(order)?;
+                            x.resize(order + 1, vec![Z::default(); x[0].len()]);
+                            let y = self.newton(x, stage, blocks, workspace)?;
+                            self.check_kurokawa(&y, blocks, workspace)?;
+                            self.verify_orbit(&y, stage)
+                        })();
+                        self.system.n = original;
+                        self.system.waves.truncate(k + 1);
+                        if refined.as_ref().is_err_and(is_fatal_osdi_error) {
+                            return refined;
+                        }
+                        if let Ok(mut orbit) = refined {
+                            orbit.harmonics.truncate(k + 1);
+                            return Ok(orbit);
+                        }
+                    }
+                    return result;
                 }
                 Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                 Err(e) => {
@@ -613,7 +687,24 @@ impl Oscillator {
         let e = self
             .system
             .evaluate_grid(&physical, 0., SampleMode::Verify, n, n / 2, None)?;
-        let defect = scaled_peak(&e.residual, &e.scale, &e.roundoff, self.system.omega, 1e-6);
+        let defect = if x.len() > MAX_HARMONICS + 1 {
+            e.residual
+                .iter()
+                .enumerate()
+                .map(|(h, row)| {
+                    let scale = &e.scale[if h == 0 { 0 } else { x.len() }];
+                    scaled_block_peak(
+                        row,
+                        scale,
+                        &e.roundoff,
+                        h as f64 * self.system.omega,
+                        VERIFY_RTOL,
+                    )
+                })
+                .fold(0., f64::max)
+        } else {
+            scaled_peak(&e.residual, &e.scale, &e.roundoff, self.system.omega, 1e-6)
+        };
         if defect > 1. {
             return Err(error(format!(
                 "autonomous harmonic truncation at K={} (scaled defect {defect:e})",
@@ -790,6 +881,23 @@ impl Circuit {
         &self,
         options: AutoHb,
     ) -> Result<(HarmonicBalance, usize)> {
+        self.solve_auto(options, None)
+    }
+
+    /// Require one starting mode, at the resonance nearest the requested
+    /// nominal frequency. A passive target cannot be replaced by a spur.
+    pub fn harmonic_balance_auto_mode(
+        &self,
+        options: AutoHb,
+        nominal_hz: f64,
+    ) -> Result<HarmonicBalance> {
+        if !nominal_hz.is_finite() || nominal_hz <= 0. {
+            return Err(error("invalid nominal frequency"));
+        }
+        self.solve_auto(options, Some(nominal_hz)).map(|v| v.0)
+    }
+
+    fn solve_auto(&self, options: AutoHb, target: Option<f64>) -> Result<(HarmonicBalance, usize)> {
         let k = options.harmonics;
         let samples = collocation_size(k)?;
         let (lo, hi) = options.frequency_band_hz;
@@ -812,7 +920,8 @@ impl Circuit {
         let probe = Probe { p: p.0, n };
         for (name, source) in &self.core.named_sources {
             if !matches!(self.core.sources[source.index].2, Source::Dc(_)) {
-                let _ = writeln!(std::io::stderr(),
+                let _ = writeln!(
+                    std::io::stderr(),
                     "autonomous HB: holding {name} at terminal DC bias {:e}",
                     bias[source.index]
                 );
@@ -825,7 +934,75 @@ impl Circuit {
         // Larger bases start with the fundamental to limit Krylov work.
         let first = if k <= 7 { k } else { 1 };
         let mut blocks = Blocks::with_probe(&jac.0, first + 1, Some(probe))?;
-        let seed = probe.seed(&jac, band, &mut blocks)?;
+        let retry_peer = |shape: &[Z], original, spent| {
+            if n == GROUND && !is_fatal_osdi_error(&original) {
+                let peer = self
+                    .core
+                    .names
+                    .iter()
+                    .filter(|&(_, &v)| {
+                        v != p && voltage(v) && shape.get(v.0).is_some_and(|z| z.abs() > 1e-8)
+                    })
+                    .max_by(|a, b| shape[a.1 .0].abs().total_cmp(&shape[b.1 .0].abs()));
+                if let Some((name, &other)) = peer {
+                    if let Ok((mut orbit, count)) = self.solve_auto(
+                        AutoHb {
+                            probe: (p, other),
+                            ..options
+                        },
+                        target,
+                    ) {
+                        let z = orbit.harmonics[1][p.0];
+                        if z.abs() > 0. {
+                            orbit.harmonics =
+                                shifted_harmonics(&orbit.harmonics, -z.im.atan2(z.re));
+                            orbit.harmonics[1][p.0] = Z::new(z.abs(), 0.);
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "autonomous HB: differential peer {name}"
+                            );
+                            return Ok((orbit, count + spent));
+                        }
+                    }
+                }
+            }
+            Err(original)
+        };
+        let mut seeds = probe.seeds(&jac, band, &mut blocks, target.is_none())?;
+        if let Some(target) = target {
+            let distance = |s: &Seed| (s.omega - TAU * target).abs();
+            let active = seeds.iter().filter(|s| s.g < 0.).count();
+            if active > 1
+                || (active == 1
+                    && seeds
+                        .iter()
+                        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                        .is_some_and(|s| s.g >= 0.))
+            {
+                return Err(AutoHbDiagnostic::WrongMode.error("competing autonomous HB resonances"));
+            }
+            if seeds.is_empty()
+                && probe
+                    .seeds(&jac, (band.0 / 4., band.1 * 4.), &mut blocks, true)?
+                    .iter()
+                    .any(|s| s.g < 0.)
+            {
+                return Err(
+                    AutoHbDiagnostic::WrongMode.error("active resonance outside requested band")
+                );
+            }
+        }
+        let Some(index) = seeds.iter().position(|s| s.g < 0.) else {
+            let err = AutoHbDiagnostic::NoStart
+                .error("no negative-conductance DC probe susceptance zero in the frequency band");
+            if target.is_none() {
+                if let Some(passive) = seeds.last() {
+                    return retry_peer(&passive.shape, err, 0);
+                }
+            }
+            return Err(err);
+        };
+        let seed = seeds.swap_remove(index);
         let system = System {
             drive_bin: 1,
             load: None,
@@ -848,10 +1025,17 @@ impl Circuit {
                 let retry = if first == 1 { k } else { 1 };
                 blocks.factors.truncate(retry + 1);
                 blocks.extend(retry)?;
-                oscillator.orbit(dc, retry, half, &mut blocks)?
+                oscillator.orbit(dc, retry, half, &mut blocks)
             }
-            result => result?,
+            result => result,
         };
+        let orbit = match orbit {
+            Err(e) if truncated(&e) => {
+                return retry_peer(&oscillator.seed.shape, e, blocks.linear_solves)
+            }
+            other => other?,
+        };
+        self.check_lumped_band(orbit.frequency_hz, k as f64 * orbit.frequency_hz)?;
         Ok((orbit, blocks.linear_solves))
     }
 }

@@ -281,6 +281,7 @@ pub(crate) fn parse_flags_with_inputs(
                     | "--autonomous"
                     | "--poincare"
                     | "--power-breakdown"
+                    | "--major-carry-only"
                     | "--cross-check"
                     | "--verify-ngspice"
                     | "--live"

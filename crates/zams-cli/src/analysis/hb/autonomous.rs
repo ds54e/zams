@@ -18,13 +18,60 @@ fn is_autonomous_hb_retryable(error: &AmsError) -> bool {
             || s == "periodic GMRES failed to converge")
 }
 
-pub(super) fn solve(
+pub(crate) fn solve(
     deck: &LoadedDeck,
     circuit: &Circuit,
     flags: &Flags,
     workers: usize,
     diagnostics: &mut impl Write,
 ) -> Result<(String, HarmonicBalance, Probe)> {
+    let (label, options, fund) = setup(deck, circuit, flags, workers)?;
+    let probe = options.probe;
+    let hb = if flags.contains_key("--resonator") {
+        resonator(deck, circuit, options, flags, workers, false)?.orbit
+    } else {
+        let attempt = |options| {
+            if flags.contains_key("--trim")
+                || flags.contains_key("--runs")
+                || flags.contains_key("--band")
+            {
+                circuit.harmonic_balance_auto_mode(options, fund)
+            } else {
+                circuit.harmonic_balance_auto(options)
+            }
+        };
+        let mut result = attempt(options);
+        // Changing the starting point shifts the doubling ladder and hence its
+        // Newton brackets. This matters near very narrow crystal resonances.
+        let mut eighths = 0;
+        for _ in 0..16 {
+            let Err(e) = &result else { break };
+            if zams_solve::AutoHbDiagnostic::from_error(e)
+                == Some(zams_solve::AutoHbDiagnostic::InitialAmplitude)
+            {
+                eighths += 8;
+            } else if !flags.contains_key("--initial-amplitude") && is_autonomous_hb_retryable(e) {
+                eighths += 1;
+            } else {
+                break;
+            }
+            result = attempt(AutoHb {
+                initial_amplitude: options.initial_amplitude * 2_f64.powf(-f64::from(eighths) / 8.),
+                ..options
+            });
+        }
+        result?
+    };
+    check(deck, circuit, flags, diagnostics, &hb, probe)?;
+    Ok((label, hb, probe))
+}
+
+fn setup(
+    deck: &LoadedDeck,
+    circuit: &Circuit,
+    flags: &Flags,
+    workers: usize,
+) -> Result<(String, AutoHb, f64)> {
     let label = flags
         .get("--probe")
         .or(deck.rf.osc_probe.as_ref())
@@ -32,41 +79,302 @@ pub(super) fn solve(
         .ok_or("missing --probe")?
         .to_ascii_lowercase();
     crate::rf::voltage_nodes(&label)?;
-    let (fund, harmonics) = prepare(deck, flags)?;
+    if flags.contains_key("--band") && flags.contains_key("--fund-band") {
+        return Err("choose one of --band or --fund-band".into());
+    }
+    let search = if flags.contains_key("--band") {
+        "--band"
+    } else {
+        "--fund-band"
+    };
+    let band = flags
+        .get(search)
+        .map(|value| -> Result<_> {
+            let (a, b) = value
+                .split_once(',')
+                .ok_or_else(|| format!("{search} requires LO,HI"))?;
+            let (lo, hi) = (super::scalar(a.trim())?, super::scalar(b.trim())?);
+            if !(lo > 0. && lo < hi && hi.is_finite()) {
+                return Err(format!("{search} requires finite 0 < LO < HI").into());
+            }
+            Ok((lo, hi))
+        })
+        .transpose()?;
+    // Mode selection keeps the card's nominal frequency. A crystal search
+    // uses the geometric center of the requested interval by default.
+    let mut grid = flags.clone();
+    if let Some((lo, hi)) = band {
+        if search == "--fund-band" {
+            grid.entry("--fund".into())
+                .or_insert_with(|| (lo.sqrt() * hi.sqrt()).to_string());
+        } else if deck.rf.hb.is_none() {
+            grid.entry("--fund".into())
+                .or_insert_with(|| (lo + 0.5 * (hi - lo)).to_string());
+        }
+    }
+    let (fund, harmonics) = prepare(deck, &grid)?;
+    if search == "--fund-band"
+        && flags.contains_key("--fund")
+        && band.is_some_and(|(lo, hi)| !(lo..=hi).contains(&fund))
+    {
+        return Err("explicit --fund must lie inside --fund-band LO,HI".into());
+    }
     let probe = parse_signal(deck, &label)?.nodes(circuit)?;
     circuit.set_osdi_workers(workers);
     let options = AutoHb {
         probe,
-        frequency_band_hz: (0.9 * fund, 1.1 * fund),
+        frequency_band_hz: band.unwrap_or((0.9 * fund, 1.1 * fund)),
         harmonics,
         initial_amplitude: flags
             .get("--initial-amplitude")
             .map_or(Ok(0.02), |s| crate::expr::scalar(s))?,
     };
-    let mut result = circuit.harmonic_balance_auto(options);
-    // Changing the starting point shifts the doubling ladder and hence its
-    // Newton brackets. This matters near very narrow crystal resonances.
-    if !flags.contains_key("--initial-amplitude") {
-        for step in 1..=16 {
-            if !result.as_ref().is_err_and(is_autonomous_hb_retryable) {
-                break;
-            }
-            result = circuit.harmonic_balance_auto(AutoHb {
-                initial_amplitude: options.initial_amplitude * 2_f64.powf(-f64::from(step) / 8.),
-                ..options
-            });
-        }
-    }
-    let hb = result?;
-    deck.resistances(circuit)?.check_auto_hb(&hb)?;
+    Ok((label, options, fund))
+}
+
+fn check(
+    deck: &LoadedDeck,
+    circuit: &Circuit,
+    flags: &Flags,
+    diagnostics: &mut impl Write,
+    hb: &HarmonicBalance,
+    probe: Probe,
+) -> Result<()> {
+    deck.resistances(circuit)?.check_auto_hb(hb)?;
     if flags.contains_key("--cross-check") {
+        // The historical shooting tolerance is wider than the full
+        // amplitude margin of a high-Q mode. Require the independent HB
+        // certificate as well when cross-checking a named motional arm.
+        if flags.contains_key("--resonator") {
+            circuit.hb_auto_adjoint(hb)?;
+        }
+        let strict = flags.contains_key("--resonator") || flags.contains_key("--fund-band");
         writeln!(
             diagnostics,
             "{}",
-            cross_check(deck, circuit.clone(), &hb, probe)?
+            cross_check(deck, circuit.clone(), hb, probe, strict)?
         )?;
     }
-    Ok((label, hb, probe))
+    if let Some(path) = flags.get("--ppv-out") {
+        let dest = zams_cli::publish::regular_output_path(std::path::Path::new(path))
+            .map_err(crate::outcome::output)?;
+        if !deck.coordinates.is_empty() || deck.inputs.contains(&dest) {
+            return Err("--ppv-out requires one deck point and a distinct output".into());
+        }
+        if let Some(raw) = super::super::raw_output(deck, flags)? {
+            if crate::output_path(raw.path)? == dest {
+                return Err("duplicate RAW and PPV output".into());
+            }
+        }
+        let adj = circuit.hb_auto_adjoint(hb)?;
+        let mut bytes = Vec::new();
+        writeln!(bytes, "theta_rad,row,ppv,omega0_ppv")?;
+        let n = hb.pnoise_sample_count();
+        for i in 0..n {
+            let t = i as f64 / n as f64;
+            let mut values: Vec<_> = adj.harmonics[0].iter().map(|v| v.re).collect();
+            for (k, block) in adj.harmonics.iter().enumerate().skip(1) {
+                let (s, c) = (TAU * k as f64 * t).sin_cos();
+                for (v, z) in values.iter_mut().zip(block) {
+                    *v += 2. * (c * z.re - s * z.im)
+                }
+            }
+            for (row, v) in values.into_iter().enumerate() {
+                let omega_v = TAU * hb.frequency_hz * v;
+                if !omega_v.is_finite() {
+                    return Err("non-finite PPV".into());
+                }
+                writeln!(bytes, "{},{row},{v},{omega_v}", TAU * t)?;
+            }
+        }
+        zams_cli::publish::write_atomic_synced(&dest, &bytes).map_err(crate::outcome::output)?;
+        crate::outcome::artifact(&dest, &dest, true).map_err(crate::outcome::output)?;
+    }
+    Ok(())
+}
+
+fn resonator(
+    deck: &LoadedDeck,
+    full: &Circuit,
+    options: AutoHb,
+    flags: &Flags,
+    workers: usize,
+    report: bool,
+) -> Result<zams_solve::ResonatorPoint> {
+    if flags.contains_key("--initial-amplitude") {
+        return Err(
+            "--resonator uses a thermal current seed, incompatible with --initial-amplitude".into(),
+        );
+    }
+    let names: Vec<_> = flags["--resonator"]
+        .split(',')
+        .map(|s| deck.element_name(s.trim()))
+        .collect::<Result<_>>()?;
+    if names.len() != 3 {
+        return Err("--resonator requires three element names Lm,Rm,Cm".into());
+    }
+    let mut pins = [[GROUND; 2]; 3];
+    for ((pair, &name), kind) in pins.iter_mut().zip(&names).zip(['l', 'r', 'c']) {
+        let e = deck
+            .elements()
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name) && e.kind == kind)
+            .ok_or_else(|| format!("--resonator expected a {kind} element named {name}"))?;
+        for (v, s) in pair.iter_mut().zip(&e.nodes) {
+            *v = full
+                .node(s)
+                .ok_or_else(|| format!("unknown resonator terminal {s}"))?;
+        }
+    }
+    let base = deck.without_elements(&names);
+    let open = deck.finish_circuit(deck.builder_from(&base)?)?;
+    open.set_osdi_workers(workers);
+    Ok(full.harmonic_balance_resonator(&open, options, pins, report)?)
+}
+
+pub(super) fn report(
+    deck: &LoadedDeck,
+    flags: &Flags,
+    workers: usize,
+    table: &mut super::Table,
+) -> Result<()> {
+    let circuit = deck.circuit()?;
+    let (_, options, _) = setup(deck, &circuit, flags, workers)?;
+    let point = resonator(deck, &circuit, options, flags, workers, true)?;
+    check(
+        deck,
+        &circuit,
+        flags,
+        &mut table.diagnostics,
+        &point.orbit,
+        options.probe,
+    )?;
+    let r = point.report.unwrap();
+    writeln!(
+        table.diagnostics,
+        "thermal_seed_a={:.15e} impedance_residual_ohm={:.15e}",
+        r.seed_a, r.defect_ohm
+    )?;
+    let f = point.orbit.frequency_hz;
+    let a = r.arm_current_a;
+    let esr = r.esr_ohm;
+    let sf = -r.neg_r_start_ohm / esr;
+    let power = 0.5 * a * a * esr * 1e6;
+    let mode = if r.coupled { "coupled" } else { "quasistatic" };
+    let mode = if table.json {
+        crate::quoted(mode)
+    } else {
+        mode.to_owned()
+    };
+    table.columns(
+        [
+            "f0_hz",
+            "detuning_ppm",
+            "arm_current_a",
+            "neg_r_start_ohm",
+            "neg_r_ohm",
+            "esr_ohm",
+            "sf",
+            "p_xtal_uw",
+            "pull_ppm_per_pf",
+            "t_start_s",
+            "t_90_s",
+            "envelope",
+            "mu2_abs",
+            "one_minus_mu2",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    )?;
+    table.row(&format!(
+        "{f},{},{a},{},{},{esr},{sf},{power},{},{},{},{mode},{},{}",
+        r.detuning_ppm,
+        r.neg_r_start_ohm,
+        r.neg_r_ohm,
+        r.pull_ppm_per_pf,
+        r.t_start_s,
+        r.t_90_s,
+        r.mu2_abs,
+        r.one_minus_mu2
+    ));
+    Ok(())
+}
+
+pub(super) fn pxf(
+    deck: &LoadedDeck,
+    flags: &Flags,
+    table: &mut super::Table,
+    workers: usize,
+) -> Result<()> {
+    if ["--sideband", "--top-k", "--noise-truncation-tol"]
+        .iter()
+        .any(|k| flags.contains_key(*k))
+    {
+        return Err("autonomous PXF uses the carrier pair only".into());
+    }
+    let circuit = deck.circuit()?;
+    let (_, hb, probe) = solve(deck, &circuit, flags, workers, &mut table.diagnostics)?;
+    let y = hb.resolved_carrier(probe).ok_or("unresolved PXF carrier")?;
+    let source = flags
+        .get("--source")
+        .or_else(|| deck.rf.hb_readouts.get("hbxf")?.source.as_ref())
+        .map(|s| deck.element_name(s))
+        .transpose()?;
+    table.columns(
+        [
+            "offset_hz",
+            "f0_hz",
+            "source",
+            "input_unit",
+            "am_real",
+            "am_imag",
+            "am_mag",
+            "pm_real",
+            "pm_imag",
+            "pm_mag",
+            "fm_pm_hz",
+        ]
+        .map(String::from),
+    )?;
+    let k = hb.harmonics.len() - 1;
+    for fm in super::frequencies(deck, flags, "--pxf", "hbxf")? {
+        let f0 = hb.frequency_hz;
+        if !(fm > 0. && fm < f0 / 2.) {
+            return Err("autonomous PXF requires 0 < offset < f0/2".into());
+        }
+        let upper = circuit.hb_auto_pxf(&hb, f0 + fm, probe)?;
+        let lower = circuit.hb_auto_pxf(&hb, f0 - fm, probe)?;
+        let mut found = false;
+        for (i, s) in upper.sources.iter().enumerate() {
+            if source.is_some_and(|v| !super::source_matches(deck, s, v)) {
+                continue;
+            }
+            found = true;
+            let (name, unit) = super::source_name(deck, s);
+            let name = super::quoted(name, table.json);
+            let u = upper.points[k - 1].gains[i] / y;
+            let l = (lower.points[k - 1].gains[i] / y).conj();
+            let am = (u + l) * 0.5;
+            let pm = (u - l) * Complex64::new(0., -0.5);
+            if !am.abs().is_finite() || !(fm * pm.abs()).is_finite() {
+                return Err("non-finite autonomous PXF".into());
+            }
+            table.row(&format!(
+                "{fm},{f0},{name},\"{unit}\",{},{},{},{},{},{},{}",
+                am.re,
+                am.im,
+                am.abs(),
+                pm.re,
+                pm.im,
+                pm.abs(),
+                fm * pm.abs()
+            ));
+        }
+        if !found {
+            return Err("unknown autonomous PXF source".into());
+        }
+    }
+    Ok(())
 }
 
 fn series(bins: &[Complex64], phase: f64) -> f64 {
@@ -77,6 +385,12 @@ fn series(bins: &[Complex64], phase: f64) -> f64 {
             let (s, c) = (TAU * h as f64 * phase).sin_cos();
             sum + 2. * (c * z.re - s * z.im)
         })
+}
+
+pub(crate) fn amplitude(hb: &HarmonicBalance, probe: Probe) -> f64 {
+    let bins = coefficients(hb, probe);
+    let n = (16 * hb.fft_size).max(256);
+    0.5 * crate::probe_core::peak_to_peak((0..n).map(|i| series(&bins, i as f64 / n as f64)))
 }
 
 fn coefficients(hb: &HarmonicBalance, (p, n): Probe) -> Vec<Complex64> {
@@ -196,6 +510,7 @@ fn cross_check(
     circuit: Circuit,
     hb: &HarmonicBalance,
     probe: Probe,
+    strict: bool,
 ) -> Result<String> {
     // The shooting section constrains one voltage. The spectral comparison
     // always uses the requested differential voltage.
@@ -236,12 +551,31 @@ fn cross_check(
             }
         }
     }
-    let (orbit, tolerance) = shot.map_err(|e| format!("HB cross-check shooting: {e}"))?;
-    deck.resistances(&circuit)?.check_orbit(orbit.samples())?;
+    let (mut orbit, mut tolerance) = shot.map_err(|e| format!("HB cross-check shooting: {e}"))?;
+    // Recompute both meshes and the return map when the estimated
+    // linewidth demands finer time resolution than the initial shot.
+    let (phase_mu, radius, q_eff, limit, richardson, relative, mesh) = loop {
+        deck.resistances(&circuit)?.check_orbit(orbit.samples())?;
+        let (phase_mu, radius) = floquet(circuit.clone(), &orbit, strict)?;
+        let fine = orbit.period.recip();
+        let correction = (fine - orbit.coarse_period.recip()) / 3.;
+        let richardson = fine + correction;
+        let relative = (hb.frequency_hz / richardson - 1.).abs();
+        let mesh = correction.abs() / hb.frequency_hz;
+        let q_eff = std::f64::consts::PI / -radius.ln();
+        let limit = 1e-3_f64.min(0.1 / q_eff);
+        if relative <= limit && mesh <= limit {
+            break (phase_mu, radius, q_eff, limit, richardson, relative, mesh);
+        }
+        let count = orbit.samples().count() - 1;
+        if mesh <= limit || count >= 32768 || radius >= 1. {
+            return Err(format!("unresolved HB/shooting frequency: Richardson error {relative:e}, mesh error {mesh:e}, limit {limit:e}").into());
+        }
+        (orbit, tolerance) = shoot(&circuit, hb, largest, (4 * count).min(32768))?;
+    };
     let (freq_error, fundamental_error, worst_db) =
         compare_spectrum(hb, &orbit, probe, amplitude(largest), tolerance)?;
-    let (phase_mu, radius) = floquet(circuit, &orbit)?;
-    Ok(format!("shooting_f0_hz={:.15e} relative_frequency_error={freq_error:e} relative_fundamental_error={fundamental_error:e} max_harmonic_error_db={worst_db:e} floquet_phase_re={:e} floquet_phase_im={:e} floquet_transverse_radius={radius:e}",orbit.period.recip(),phase_mu.re,phase_mu.im))
+    Ok(format!("shooting_f0_hz={:.15e} relative_frequency_error={freq_error:e} relative_fundamental_error={fundamental_error:e} max_harmonic_error_db={worst_db:e} floquet_phase_re={:e} floquet_phase_im={:e} floquet_transverse_radius={radius:e} richardson_f0_hz={richardson:e} richardson_relative_error={relative:e} mesh_relative_error={mesh:e} q_eff={q_eff:e} frequency_limit={limit:e}",orbit.period.recip(),phase_mu.re,phase_mu.im))
 }
 
 fn compare_spectrum(
@@ -310,7 +644,7 @@ fn harmonic_error_db(
     Ok(db)
 }
 
-fn floquet(circuit: Circuit, orbit: &AutonomousOrbit) -> Result<(Complex64, f64)> {
+fn floquet(circuit: Circuit, orbit: &AutonomousOrbit, strict: bool) -> Result<(Complex64, f64)> {
     let count = orbit.samples().count() - 1;
     // Record the return map on the converged shooting orbit, at its refined
     // period and step. Exactly one multiplier represents free phase.
@@ -349,11 +683,19 @@ fn floquet(circuit: Circuit, orbit: &AutonomousOrbit) -> Result<(Complex64, f64)
     let phase_mu = multipliers.remove(neutral);
     let radius = multipliers.iter().map(|z| z.abs()).fold(0., f64::max);
     if distance(phase_mu) > 1e-3
-        || radius >= 1. + 1e-6
+        || radius >= if strict { 1. } else { 1. + 1e-6 }
         || !phase_mu.is_finite()
         || multipliers.iter().any(|z| !z.is_finite())
     {
-        return Err(format!("autonomous Floquet check failed: phase multiplier {phase_mu:?}, transverse radius {radius:e}").into());
+        let check = if strict {
+            "autonomous transverse Floquet"
+        } else {
+            "autonomous Floquet"
+        };
+        return Err(format!(
+            "{check} check failed: phase multiplier {phase_mu:?}, transverse radius {radius:e}"
+        )
+        .into());
     }
     Ok((phase_mu, radius))
 }

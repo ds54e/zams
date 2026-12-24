@@ -18,14 +18,14 @@ pub struct EnvelopeWork {
 
 type Samples = Vec<Vec<f64>>;
 
-struct ChargeHistory {
+pub(super) struct ChargeHistory {
     previous: Samples,
     // q[n-1] - q[n-2], at the very same carrier phases.
     difference: Samples,
 }
 
 impl ChargeHistory {
-    fn stationary(system: &System, x: &Spectrum, n: usize) -> Result<Self> {
+    pub(super) fn stationary(system: &System, x: &Spectrum, n: usize) -> Result<Self> {
         let previous = charge_samples(system, x, n)?;
         let difference = vec![vec![0.; x[0].len()]; n];
         Ok(Self {
@@ -34,7 +34,7 @@ impl ChargeHistory {
         })
     }
 
-    fn advance(&mut self, next: Samples) {
+    pub(super) fn advance(&mut self, next: Samples) {
         for ((d, &q), &p) in self
             .difference
             .iter_mut()
@@ -75,28 +75,25 @@ fn add_bdf_jacobian((g, c): &mut Jacobian, alpha: f64) -> Result<()> {
     Ok(())
 }
 
-fn charge_samples(system: &System, x: &Spectrum, n: usize) -> Result<Samples> {
-    let batches = sample_grid(
-        &system.workers,
-        &synthesize(x, n),
-        Vec::new(),
-        |worker, s, batch| {
-            batch.push(worker.charges(s)?);
-            Ok(())
-        },
-    )?;
+pub(super) fn charge_samples(system: &System, x: &Spectrum, n: usize) -> Result<Samples> {
+    let mut states = vec![vec![0.; system.workers[0].core.init.len()]; n];
+    synthesize_into(x, &mut states, &mut vec![Z::default(); n]);
+    let batches = sample_grid(&system.workers, &states, Vec::new(), |worker, s, batch| {
+        batch.push(worker.charges(s)?);
+        Ok(())
+    })?;
     Ok(batches.into_iter().flatten().collect())
 }
 
-struct Step<'a> {
-    driven: &'a DrivenSystem,
-    previous: &'a [Vec<Z>],
-    older: &'a [Vec<Z>],
-    last_drive_gain: f64,
-    history: &'a ChargeHistory,
+pub(super) struct Step<'a> {
+    pub(super) driven: &'a DrivenSystem,
+    pub(super) previous: &'a [Vec<Z>],
+    pub(super) older: &'a [Vec<Z>],
+    pub(super) last_drive_gain: f64,
+    pub(super) history: &'a ChargeHistory,
     // Slow derivative = alpha * (q[n] - q[n-1]) - beta * (q[n-1] - q[n-2]).
-    alpha: f64,
-    beta: f64,
+    pub(super) alpha: f64,
+    pub(super) beta: f64,
 }
 
 impl Step<'_> {
@@ -125,7 +122,10 @@ impl Step<'_> {
             add_bdf_jacobian(jacobian, self.alpha)?;
         }
         let mut e = system.balance_samples(x, gain, highest, None, samples, grid)?;
-        let dc: Vec<_> = x[0].iter().map(|v| v.re).collect();
+        let dc: Vec<_> = x[0][..self.driven.devices.linear_rows.len()]
+            .iter()
+            .map(|v| v.re)
+            .collect();
         // An affine flow law may have a constant offset. Evaluate its DC
         // term at X0 alone so no projection of the carrier enters that bin.
         let (flow, _, _) = system.workers[0].terminal_balance(0., &dc, DcTerms::CLEAN, true)?;
@@ -221,6 +221,13 @@ impl Step<'_> {
                 let b = ((previous - self.older[h][j]) * cap) * self.beta;
                 value += a - b;
                 scale += a.abs() + b.abs();
+            }
+            if system.load.is_some() {
+                for &(i, j, y) in &system.waves[h] {
+                    if i == row {
+                        value += y * state[j];
+                    }
+                }
             }
             r[row] = value;
             e.scale[h][row] = e.scale[h][row].max(scale);

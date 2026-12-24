@@ -12,8 +12,13 @@ fn crystal_q_100000_cards_spectrum_and_pss() {
     let wp = ws * (1_f64 + cm / c0).sqrt();
     let x = wp * lm - 1. / (wp * cm);
     let loss = rm / (rm * rm + x * x);
-    let circuit = format!("Quartz\nCm j 0 {cm:e}\nC0 x 0 {c0:e}\nRm i j {rm:e}\nLm x i {lm:e}\nBnl x 0 I=-{:e}*v(x)+{:e}*v(x)*v(x)*v(x)\n",
-        2. * loss, 4. * loss / 3.);
+    // At gain 2 the mean incremental conductance at unit amplitude is
+    // zero. Damp the common charge mode while keeping the 1 V fundamental.
+    let gain = 3.;
+    // Ground Rm so shooting resolves its small drop directly, without
+    // subtracting the large internal voltages of the series arm.
+    let circuit = format!("Quartz\nCm x i {cm:e}\nC0 x 0 {c0:e}\nRm j 0 {rm:e}\nLm i j {lm:e}\nBnl x 0 I=-{:e}*v(x)+{:e}*v(x)*v(x)*v(x)\n",
+        gain * loss, 4. * (gain - 1.) * loss / 3.);
     let bench = Bench::new();
     let deck = format!("{circuit}.param freq=10meg\n.hb auto fund={{freq}} harmonics=7 probe=v(x)");
     let serial = success(bench.analysis("hb", "xtal.sp", &deck, &["--threads", "1"]));

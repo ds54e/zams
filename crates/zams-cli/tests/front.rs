@@ -3942,7 +3942,7 @@ tr tran step=1n stop=10n skipdc=yes",
             ])
             .output()
             .unwrap();
-        reject("pvt pss", pvt);
+        reject("study pss", pvt);
     }
 }
 

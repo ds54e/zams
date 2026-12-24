@@ -608,3 +608,46 @@ fn one_adjoint_for_vco_gain_and_supply_pushing() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn high_q_amplitude_margin_and_silent_charge_modes() -> Result<()> {
+    let omega = TAU * 1e9;
+    let cap = 1e-12;
+    let q = 1e7;
+    let loss = omega * cap / q;
+    let build = |pole: Option<f64>| {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("tank");
+        b.capacitor(p, GROUND, cap);
+        b.inductor(p, GROUND, 1. / (omega * omega * cap));
+        b.resistor(p, GROUND, 1. / loss);
+        b.device(Box::new(Cubic {
+            node: p,
+            linear: -2. * loss,
+            cubic: 4. * loss / 3.,
+        }));
+        if let Some(rate) = pole {
+            let z = b.node("silent");
+            b.capacitor(z, GROUND, cap);
+            if rate != 0. {
+                b.vccs(z, GROUND, z, GROUND, -rate * cap);
+            }
+        }
+        Ok::<_, zams_api::AmsError>((b.build()?, p))
+    };
+    let (c, p) = build(None)?;
+    let mut orbit = c.harmonic_balance_auto(options(p, omega, 7))?;
+    let adjoint = c.hb_auto_adjoint(&orbit)?;
+    let expected = -(-TAU / q).exp_m1();
+    assert!((adjoint.transverse_margin / expected - 1.).abs() < 0.001);
+    // Supply the exact zero waveform to bypass any singular DC bias solve.
+    for row in &mut orbit.harmonics {
+        row.push(Complex64::default());
+    }
+    for pole in [0., 1e-8 * orbit.frequency_hz, 0.1 * orbit.frequency_hz] {
+        let (unstable, _) = build(Some(pole))?;
+        let err = unstable.hb_auto_adjoint(&orbit).unwrap_err();
+        assert!(err.to_string().contains("transverse Floquet"), "{err}");
+    }
+    Ok(())
+}
