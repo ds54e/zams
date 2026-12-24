@@ -139,7 +139,9 @@ pub(super) fn run(
     let mesh = Mesh::read(flags, fund, card)?;
     let options = metrics::Options::read(flags)?;
     if options.is_some() && matches!(mesh, Mesh::Adaptive(..)) {
-        return Err("envelope metrics require uniform samples, not --adaptive".into());
+        return Err(
+            crate::Exit::Usage.error("envelope metrics require uniform samples, not --adaptive")
+        );
     }
     let (dt, max_step) = match mesh {
         Mesh::Uniform(dt) => (dt, dt),

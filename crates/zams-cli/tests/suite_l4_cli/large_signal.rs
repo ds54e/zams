@@ -972,6 +972,35 @@ fn envelope_metrics_reject_unusable_records_before_output() {
 }
 
 #[test]
+fn envelope_metric_flag_errors_are_usage_errors() {
+    let iq = iq_rows(&two_tone());
+    for (flags, code) in [
+        (&["--report", "wide"][..], 2),
+        (&["--max-acpr", "-30"], 2),
+        (&["--channel", "156250"], 2),
+        (&["--max-evm", "-1"], 2),
+        (&["--skip", "x"], 2),
+        // The record, not the flags, rejects an off-grid channel.
+        (&["--channel", "100k,200k"], 3),
+    ] {
+        let out = cubic_metrics(&iq, flags);
+        assert_eq!(out.status.code(), Some(code), "{flags:?} {out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+    }
+    let args = [
+        "--adaptive",
+        "--stop",
+        "12u",
+        "--pwl",
+        "0,1",
+        "--max-evm",
+        "5",
+    ];
+    let out = envelope_cli("hb", &args);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+#[test]
 fn envelope_iq_rejects_a_seventeenth_harmonic_aliased_to_dc() {
     // K=1 has 17 Newton phases. T17(cos(theta)) is one at every one.
     let out = run(

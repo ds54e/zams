@@ -46,7 +46,12 @@ fn metric<T>(result: std::result::Result<T, MetricError>) -> Result<T> {
 
 impl Options {
     /// Return no options when the envelope table was requested without metrics.
+    /// Every failure here depends on flags alone, so it is a usage error.
     pub(super) fn read(flags: &Flags) -> Result<Option<Self>> {
+        Self::parse(flags).map_err(|e| Exit::Usage.error(e))
+    }
+
+    fn parse(flags: &Flags) -> Result<Option<Self>> {
         let report = if flags.get("--report").is_some_and(|s| s == "am") {
             Report::Am
         } else if summary::requested(flags)
@@ -142,10 +147,24 @@ impl Options {
             .map(|(i, (&a, &b))| ((i + self.skip) as f64 * dt, (a, b)))
             .unzip();
         let (a, b): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-        let am = if a.len() < 2 {
-            Vec::new()
-        } else {
-            on.into_iter().zip(metric(am_am_pm(&a, &b))?).collect()
+        // Only an explicit AM/PM report requires the curve. Otherwise an
+        // undefined point leaves the AM/PM fields empty beside EVM and ACPR.
+        let curve = match a.len() {
+            0 | 1 => Err(None),
+            _ => am_am_pm(&a, &b).map_err(Some),
+        };
+        let am = match curve {
+            Ok(points) => on.into_iter().zip(points).collect(),
+            Err(None) if self.report == Report::Am => {
+                return Err("--report am requires at least two nonzero drive samples".into())
+            }
+            Err(Some(e))
+                if self.report == Report::Am
+                    || !matches!(e, MetricError::ZeroGain | MetricError::ZeroReference) =>
+            {
+                return metric(Err(e))
+            }
+            Err(_) => Vec::new(),
         };
         let n = x.len();
         let (mut obw, mut acpr) = (None, None);
@@ -266,9 +285,6 @@ impl Metrics {
                 writeln!(rows, "{close}")?;
             }
             Report::Am => {
-                if self.am.is_empty() {
-                    return Err("--report am requires at least two nonzero drive samples".into());
-                }
                 table.columns(
                     ["time_s", "probe", "input", "output", "gain", "phase_deg"].map(String::from),
                 )?;
@@ -298,5 +314,51 @@ impl Metrics {
         gate("evm_rms_percent", "%", fields[0].1, options.max_evm);
         gate("acpr_worst_dbc", "dBc", fields[8].1, options.max_acpr);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(report: Report) -> Options {
+        Options {
+            report,
+            skip: 0,
+            channel: None,
+            max_evm: Some(50.),
+            max_acpr: None,
+        }
+    }
+
+    // A probe sample at exactly zero output leaves AM/PM undefined.
+    const DRIVE: [Z; 3] = [Z::new(1., 0.); 3];
+    const PROBE: [Z; 3] = [Z::new(1., 0.), Z::new(0., 0.), Z::new(1., 0.)];
+
+    #[test]
+    fn undefined_am_pm_keeps_evm_available() {
+        for report in [Report::Summary, Report::Full] {
+            let m = options(report).measure(1e-6, &DRIVE, &PROBE).unwrap();
+            assert!(m.am.is_empty());
+            let fields = m.fields();
+            let evm = fields[0].1.unwrap();
+            assert!(evm.is_finite() && evm > 0., "{evm}");
+            assert_eq!(fields[1].0, "evm_peak_percent");
+            assert!(fields[1].1.is_some());
+            for name in ["am_am_db", "am_pm_deg"] {
+                let (_, value) = fields.iter().find(|f| f.0 == name).unwrap();
+                assert_eq!(json_number(*value), "null", "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn am_report_requires_a_defined_curve() {
+        let am = options(Report::Am);
+        let e = am.measure(1e-6, &DRIVE, &PROBE).err().unwrap();
+        assert!(e.to_string().contains("no carrier output"), "{e}");
+        let off = [Z::new(0., 0.), Z::new(1., 0.), Z::new(0., 0.)];
+        let e = am.measure(1e-6, &off, &off).err().unwrap();
+        assert!(e.to_string().contains("two nonzero"), "{e}");
     }
 }
