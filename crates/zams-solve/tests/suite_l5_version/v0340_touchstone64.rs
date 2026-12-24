@@ -580,6 +580,61 @@ mod nport_simulation {
         Ok(())
     }
 
+    // The TR stage of TR-BDF2 enters the accepted charge. Moving its delayed
+    // wave for LTE control must not move the endpoint: replaying the accepted
+    // mesh without step control has to give the same capacitor voltage.
+    #[test]
+    fn tr_bdf2_error_control_keeps_the_physical_stage() -> Result<()> {
+        const GAIN: f64 = 0.081;
+        const END: f64 = 4e-10;
+        const CAP: f64 = 2e-11;
+        let build = |delays: [f64; 2], step: f64, adaptive: bool| -> Result<_> {
+            let model = PassiveModel::from_modes(delays.to_vec(), vec![0., 0., GAIN, 0.], vec![])?;
+            let mut b = CircuitBuilder::new();
+            let [src, near, far] = ["src", "near", "far"].map(|name| b.node(name));
+            b.voltage(src, GROUND, Source::Pwl(vec![(0., 0.), (RISE, 2.)]));
+            b.resistor(src, near, 1.);
+            b.resistor(far, GROUND, 1.);
+            b.capacitor(far, GROUND, CAP);
+            b.passive_nport(&[(near, GROUND, 1.), (far, GROUND, 1.)], Arc::new(model))?;
+            let cfg = Config {
+                initial_step: step,
+                max_step: step,
+                method: Method::TrBdf2,
+                adaptive,
+                ..Default::default()
+            };
+            Ok((Simulator::new(b.build()?, cfg, vec![], true)?, far))
+        };
+        for delays in [[2e-11, 8e-11], [1e-10, 0.], [0., 1e-10]] {
+            for step in [STEP, 0.83 * STEP] {
+                let (mut sim, far) = build(delays, step, true)?;
+                let (mut replay, _) = build(delays, END, false)?;
+                let (mut fine, _) = build(delays, STEP / 40., false)?;
+                while sim.time < END {
+                    sim.step(END)?;
+                    let end = sim.time;
+                    replay.step(end)?;
+                    assert_eq!(replay.time, end);
+                    fine.advance(end)?;
+                    let got = sim.voltage(far);
+                    let want = replay.voltage(far);
+                    assert!(
+                        (got - want).abs() < 1e-12,
+                        "{delays:?}, {step:e} s, {end}: {got} vs {want}"
+                    );
+                    let error = (got - fine.voltage(far)).abs();
+                    // Launches are held, which delays them by up to one step.
+                    assert!(
+                        error < 0.5 * GAIN * step / RISE,
+                        "{delays:?}, {step:e} s, {end}: off by {error}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn port_limit_is_sixty_four() {
         assert_eq!(MAX_PORTS, 64);

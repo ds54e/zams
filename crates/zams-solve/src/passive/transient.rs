@@ -736,6 +736,123 @@ impl WaveState {
         }
         t
     }
+    // Bias and gain of the wave entering the core from port j on one subcell.
+    fn core_input(&self, input: &Window<'_>, left: f64, right: f64, j: usize) -> (f64, f64) {
+        let tau = self.model.delays[j];
+        // Compare right edges in the unshifted clock, including the
+        // exact representable landing at t+tau.
+        if right <= tau {
+            (self.initial_input[j], 0.)
+        } else if left >= self.time + tau {
+            (0., 1.)
+        } else {
+            let t = (left - tau) + (right - left) * 0.5;
+            let bias = input
+                .at(t)
+                .map_or(self.initial_input[j], |k| input.cell(k).values[j]);
+            (bias, 0.)
+        }
+    }
+
+    // Change of the modal states from the accepted time to `until`, with the
+    // incident waves held. Subcells after that time must not contribute.
+    fn modal_change(&self, full: &Trial, until: f64) -> Vec<C> {
+        let n = self.model.ports();
+        let held = &self.last_input;
+        if until >= full.end {
+            return (0..self.states.len())
+                .map(|s| full.states[s] + full.slopes[s] * held[s % n] - self.states[s])
+                .collect();
+        }
+        let mut states = self.states.to_vec();
+        let input = self.input.read();
+        let mut left = self.time;
+        for &(right, _) in &full.subcells {
+            if left >= until {
+                break;
+            }
+            // The input is constant on each subcell, so a clipped one keeps it.
+            let dt = right.min(until) - left;
+            for j in 0..n {
+                let (bias, gain) = self.core_input(&input, left, right, j);
+                let u = bias + gain * held[j];
+                for (k, m) in self.model.modes.iter().enumerate() {
+                    let inv = C::new(1., 0.) / (C::new(1., 0.) - m.pole * (0.5 * dt));
+                    let force = inv * (-m.pole.re * 0.5 * dt);
+                    let x = &mut states[k * n + j];
+                    *x = (*x * inv + force * u) * 2. - *x;
+                }
+            }
+            left = right;
+        }
+        for (x, &old) in states.iter_mut().zip(self.states.iter()) {
+            *x -= old;
+        }
+        states
+    }
+
+    // For each output, whether a delayed step meets several level changes along
+    // one active path. Changes on different paths are counted separately:
+    // each path is resolved once the step fits its own launch mesh.
+    fn crossed_levels(&self, end: f64) -> Vec<bool> {
+        let input = self.input.read();
+        // Launch k ends at edges[k + 1]. The first edge follows prehistory.
+        let mut edges = Vec::with_capacity(input.ends().len() + 1);
+        edges.push(0.);
+        edges.extend_from_slice(input.ends());
+        (0..self.model.ports())
+            .map(|i| self.crosses_levels(&input, &edges, end, i))
+            .collect()
+    }
+    fn crosses_levels(&self, input: &Window<'_>, edges: &[f64], end: f64, i: usize) -> bool {
+        let model = &self.model;
+        let n = model.ports();
+        let (lo, hi) = (self.time - model.delays[i], end - model.delays[i]);
+        // Edges rounded together sample a single level.
+        if hi <= lo {
+            return false;
+        }
+        // A level starting at the left edge is a change too: the accepted
+        // endpoint precedes it. Shift both edges alike to absorb roundoff,
+        // so a step on the launch mesh meets exactly one change.
+        let slack = arrival_roundoff(end);
+        let (lo, hi) = (lo - slack, hi - slack);
+        let several = |tau: f64, changed: &dyn Fn(usize) -> bool| {
+            let first = edges.partition_point(|&t| t + tau < lo);
+            (first..edges.len())
+                .take_while(|&k| edges[k] + tau < hi)
+                .filter(|&k| changed(k))
+                .nth(1)
+                .is_some()
+        };
+        let mut modal = false;
+        for (j, &tau) in model.delays.iter().enumerate() {
+            let k = i * n + j;
+            let pole = model.modes.iter().any(|m| m.residue[k] != C::default());
+            modal |= pole;
+            if !pole && model.direct[k] == 0. {
+                continue;
+            }
+            let level = |k: usize| {
+                if k < input.ends().len() {
+                    input.cell(k).values[j]
+                } else {
+                    self.last_input[j]
+                }
+            };
+            let changed = |k: usize| {
+                let old = k.checked_sub(1).map_or(self.initial_input[j], level);
+                old != level(k)
+            };
+            if several(tau, &changed) {
+                return true;
+            }
+        }
+        // Local modes also relax between launches, and their output is held
+        // over each accepted step before it enters the output delay.
+        modal && several(0., &|_| true)
+    }
+
     fn trial(&self, end: f64, endpoints: bool) -> Trial {
         if endpoints && self.model.local_resonator() {
             return self.resonant_trial(end);
@@ -799,19 +916,8 @@ impl WaveState {
             let dt = right - left;
             let mut bias = vec![0.; n];
             let mut gain = vec![0.; n];
-            for (j, &tau) in model.delays.iter().enumerate() {
-                // Compare right edges in the unshifted clock, including the
-                // exact representable landing at t+tau.
-                if right <= tau {
-                    bias[j] = self.initial_input[j];
-                } else if left >= self.time + tau {
-                    gain[j] = 1.;
-                } else {
-                    let t = (left - tau) + dt * 0.5;
-                    bias[j] = input
-                        .at(t)
-                        .map_or(self.initial_input[j], |k| input.cell(k).values[j]);
-                }
+            for j in 0..n {
+                (bias[j], gain[j]) = self.core_input(&input, left, right, j);
             }
             let mut cell = Affine::zero(n);
             for (i, row) in model.direct.chunks_exact(n).enumerate() {
@@ -953,12 +1059,18 @@ impl WaveState {
             self.input.push(self.time, trial.end, incident)?;
             let max_delay = self.model.delays.iter().copied().fold(0., f64::max);
             let cutoff = trial.end - max_delay;
+            // LTE control follows each launch until it leaves the output delay.
+            let launched = if matches!(trial.rule, WaveRule::Projected) {
+                cutoff - max_delay - arrival_roundoff(trial.end)
+            } else {
+                cutoff
+            };
             if matches!(trial.rule, WaveRule::Linear) {
                 self.input
                     .prune_launches(self.model.static_flight().unwrap_or(max_delay), trial.end);
                 self.core.prune_launches(max_delay, trial.end);
             } else {
-                self.input.prune(cutoff);
+                self.input.prune(launched);
                 self.core.prune(cutoff);
             }
         }
@@ -1092,60 +1204,61 @@ impl Channel {
     // the chord however short the step, and LTE control cannot converge. Below
     // the launch mesh the stored wave has no curvature to resolve: move its
     // midpoint onto the chord. Longer steps still see changes between launches.
-    pub(crate) fn correct_midpoint_rhs(&self, mid: f64, end: f64, rhs: &mut [f64]) {
+    // This is only for error estimation. A stage that enters the accepted
+    // endpoint must keep its prescribed wave. Return whether the RHS changed.
+    pub(crate) fn correct_midpoint_rhs(&self, mid: f64, end: f64, rhs: &mut [f64]) -> bool {
         let state = &self.state;
         if self.arrivals.is_empty() || self.steady || mid <= state.time || mid >= end {
-            return;
+            return false;
         }
         let full = self.at(end);
         let half = self.at(mid);
-        let fraction = (mid - state.time) / (end - state.time);
-        let mut paths: Vec<_> = state.model.delays.to_vec();
-        paths.push(0.);
-        paths.sort_by(f64::total_cmp);
-        paths.dedup();
+        let n = self.waves.len();
+        let h = end - state.time;
+        let fraction = (mid - state.time) / h;
         // Hold the incident waves to isolate the prescribed part.
         let right = full.output.eval(&state.last_input);
         let sample = half.output.eval(&state.last_input);
         // Modes in this step still relax on a curve: h^2 y'' from the change
         // in their rate. It vanishes with h, so keep it in the LTE sample.
-        let bend = |i: usize| {
-            let n = self.waves.len();
-            let h = end - state.time;
-            let modes = state.model.modes.iter().enumerate();
+        let bend = |i: usize, change: &[C]| {
+            let modes = state.model.modes.iter().zip(change.chunks_exact(n));
             modes
-                .map(|(k, m)| {
+                .map(|(m, change)| {
                     let mult = if m.pole.im == 0. { 1. } else { 2. };
-                    let change = |j: usize| {
-                        let s = k * n + j;
-                        full.states[s] + full.slopes[s] * state.last_input[j] - state.states[s]
-                    };
-                    let sum =
-                        (0..n).fold(C::default(), |y, j| y + m.residue[i * n + j] * change(j));
+                    let row = &m.residue[i * n..(i + 1) * n];
+                    let sum = row
+                        .iter()
+                        .zip(change)
+                        .fold(C::default(), |y, (&r, &x)| y + r * x);
                     mult * h * (m.pole * sum).re
                 })
                 .sum::<f64>()
         };
-        let core = state.core.read();
-        let ends = core.ends();
+        let crossed = state.crossed_levels(end);
+        let mut corrected = false;
+        let mut cached: Option<(f64, Vec<C>)> = None;
         for (i, &delay) in state.model.delays.iter().enumerate() {
-            let lo = state.time - delay;
             let hi = end - delay;
-            if hi <= 0. {
+            if hi <= 0. || crossed[i] {
                 continue;
             }
-            // A step within the launch mesh meets one level per input path.
-            let old = ends.partition_point(|&t| t < hi) - ends.partition_point(|&t| t <= lo);
-            let new = full.subcells.iter().filter(|(t, _)| *t < hi).count();
-            if usize::from(lo < 0.) + old + new <= paths.len() {
-                let left = state.last_output[i];
-                let mut target = left + fraction * (right[i] - left);
-                if hi > state.time {
-                    target -= 0.5 * fraction * (1. - fraction) * bend(i);
-                }
-                rhs[self.waves[i].0] += sample[i] - target;
+            let left = state.last_output[i];
+            let mut target = left + fraction * (right[i] - left);
+            if hi > state.time && !state.model.modes.is_empty() {
+                // The output delay hides the core after end - delay.
+                let change = match cached.take() {
+                    Some((t, change)) if t == hi => change,
+                    _ => state.modal_change(&full, hi),
+                };
+                target -= 0.5 * fraction * (1. - fraction) * bend(i, &change);
+                cached = Some((hi, change));
             }
+            let shift = sample[i] - target;
+            rhs[self.waves[i].0] += shift;
+            corrected |= shift != 0.;
         }
+        corrected
     }
 
     pub(crate) fn needs_delay_resolution(&self) -> bool {
@@ -2075,6 +2188,152 @@ mod tests {
             let expected = if k <= 11 { t - 3. } else { -(t - 3.) };
             assert_eq!(y[1], 0.5 * expected);
         }
+        Ok(())
+    }
+
+    // Accept a projected step to `end` that stores the given launch levels.
+    fn launch(channel: &mut Channel, end: f64, levels: &[f64]) -> Result<()> {
+        let trial = channel.state.trial(end, true);
+        assert!(matches!(trial.rule, WaveRule::Projected));
+        // The stored level is (old + 2 u) / 3.
+        let u: Vec<_> = levels
+            .iter()
+            .zip(channel.state.last_input.iter())
+            .map(|(v, old)| (3. * v - old) / 2.)
+            .collect();
+        channel.state.commit(&trial, &u)?;
+        channel.clear_cache();
+        Ok(())
+    }
+
+    fn delayed_channel(
+        delays: Vec<f64>,
+        direct: Vec<f64>,
+        modes: Vec<crate::passive::Mode>,
+    ) -> Result<Channel> {
+        let n = delays.len();
+        let model = PassiveModel::from_modes(delays, direct, modes)?;
+        let mut channel = Channel::new((0..n).map(Node).collect(), 1., Arc::new(model));
+        channel.initialize(true, &vec![0.; n]);
+        Ok(channel)
+    }
+
+    // Distance of the prescribed midpoint wave from the chord, and the shift
+    // applied to its row for LTE control.
+    fn midpoint(channel: &Channel, h: f64, i: usize) -> (f64, f64) {
+        let state = &channel.state;
+        let (mid, end) = (state.time + 0.5 * h, state.time + h);
+        let wave = |t| channel.at(t).output.eval(&state.last_input)[i];
+        let excursion = wave(mid) - 0.5 * (state.last_output[i] + wave(end));
+        let mut rhs = vec![0.; channel.waves.len()];
+        let corrected = channel.correct_midpoint_rhs(mid, end, &mut rhs);
+        assert_eq!(corrected, rhs.iter().any(|&v| v != 0.));
+        (excursion, rhs[i])
+    }
+
+    #[test]
+    fn midpoint_keeps_a_short_bipolar_excursion_on_one_active_path() -> Result<()> {
+        const CELL: f64 = 1. / 16.;
+        // Only S21 is active. The other ports merely add distinct delays.
+        for n in [2, 5] {
+            let mut delays: Vec<_> = (0..n).map(|k| 0.3 * k as f64).collect();
+            delays[1] = 1.;
+            let mut direct = vec![0.; n * n];
+            direct[n] = 0.5;
+            let mut channel = delayed_channel(delays, direct, vec![])?;
+            for k in 1..=23 {
+                let level = match k {
+                    9 => 1.,
+                    10 => -1.,
+                    _ => 0.,
+                };
+                let mut u = vec![0.; n];
+                u[0] = level;
+                launch(&mut channel, f64::from(k) * CELL, &u)?;
+                // The first level arrives at 1.5, and the second at 1.5625.
+                if k == 23 {
+                    // One quiet cell, then both levels in the same step.
+                    let (excursion, shift) = midpoint(&channel, 3. * CELL, 1);
+                    assert!(excursion.abs() > 0.1, "{excursion}");
+                    assert_eq!(shift, 0.);
+                }
+            }
+            launch(&mut channel, 1.5, &vec![0.; n])?;
+            // Exactly the two opposite levels: their mean is zero.
+            assert_eq!(channel.at(1.5 + 2. * CELL).output.bias[1], 0.);
+            let (excursion, shift) = midpoint(&channel, 2. * CELL, 1);
+            assert!(excursion.abs() > 0.5, "{excursion}");
+            assert_eq!(shift, 0.);
+            // A step on the launch mesh sees one level and moves to the chord.
+            for h in [CELL, 0.5 * CELL] {
+                let (excursion, shift) = midpoint(&channel, h, 1);
+                assert!(excursion.abs() > 0.1);
+                assert!((excursion - shift).abs() < 1e-15);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn midpoint_curvature_excludes_inputs_hidden_by_the_output_delay() -> Result<()> {
+        const H: f64 = 0.25;
+        let mode = crate::passive::Mode {
+            pole: C::new(-8., 0.),
+            residue: [0., 0., 0.5, 0.].map(|v| C::new(v, 0.)).to_vec(),
+        };
+        let mut channel = delayed_channel(vec![1., 0.5 * H], vec![0.; 4], vec![mode])?;
+        // Launch a step that enters the core at 2 + 0.75 H.
+        let edge = 1. + 0.75 * H;
+        for k in 1..=32 {
+            let t = f64::from(k) / 16.;
+            let level = if t > edge { 1. } else { 0. };
+            launch(&mut channel, t, &[level, 0.])?;
+        }
+        assert_eq!(channel.state.time, 2.);
+        // The mode has moved by the end of the step, but its output has not.
+        let end = channel.at(2. + H);
+        assert!(end.states[0].re > 0.1);
+        assert_eq!(end.output.bias[1], 0.);
+        assert_eq!(midpoint(&channel, H, 1), (0., 0.));
+        // The partial recursion ends on the accepted one.
+        let state = &channel.state;
+        let full = state.modal_change(&end, end.end);
+        let near = state.modal_change(&end, end.end.next_down());
+        assert!((full[0] - near[0]).abs() < 1e-12);
+        assert!(state
+            .modal_change(&end, 2. + 0.5 * H)
+            .iter()
+            .all(|z| *z == C::default()));
+        Ok(())
+    }
+
+    #[test]
+    fn midpoint_survives_collapsed_shifted_endpoints() -> Result<()> {
+        // Shifting by half an ulp ties, so a one-ulp step can round to zero.
+        let delay = 0.25 + 0.5 * f64::EPSILON;
+        let mut channel = delayed_channel(vec![0.1, delay], vec![0., 0., 0.5, 0.], vec![])?;
+        for k in 1..=24 {
+            launch(&mut channel, f64::from(k) / 16., &[f64::from(k % 3), 0.])?;
+        }
+        let mut collapsed = 0;
+        for _ in 0..4 {
+            let t = channel.state.time;
+            for ulps in 1..=24 {
+                let end = t + f64::from(ulps) * f64::EPSILON;
+                if end - delay <= t - delay {
+                    collapsed += 1;
+                    assert_eq!(channel.state.crossed_levels(end), [false; 2]);
+                }
+                let mut rhs = [0.; 2];
+                for k in 0..=ulps {
+                    let mid = t + f64::from(k) * f64::EPSILON;
+                    channel.correct_midpoint_rhs(mid, end, &mut rhs);
+                }
+                assert!(rhs.iter().all(|v| v.is_finite()));
+            }
+            launch(&mut channel, t + f64::EPSILON, &[1., 0.])?;
+        }
+        assert!(collapsed > 0);
         Ok(())
     }
 }

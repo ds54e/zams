@@ -4308,12 +4308,15 @@ impl Simulator {
         let cell = self.controller.noise_cell.as_ref();
         let mut max_c_igid_squared = cell.map_or(0., |c| c.max_c2);
         // An auxiliary solve can end at the same time as the adopted step
-        // (Euler refinement), or round to it even for a midpoint.
+        // (Euler refinement), or round to it even for a midpoint. An
+        // intermediate stage enters the accepted endpoint, unlike an
+        // auxiliary one that only serves LTE control and dense output.
         enum StageRole {
             Auxiliary,
+            Intermediate,
             Endpoint,
         }
-        use StageRole::{Auxiliary, Endpoint};
+        use StageRole::{Auxiliary, Endpoint, Intermediate};
         let recording = self.flight_record.enabled();
         scratch.stage_defect = (0, 0.);
         let mut final_k = None;
@@ -4576,6 +4579,7 @@ impl Simulator {
         let mut refined_charge = None;
         let mut sampled_midpoint = false;
         let mut dense_rate = None;
+        let mut observed_stage = None;
         let (m, mut mid, mut last, report) = match method {
             Method::TrBdf2 => {
                 let k = 2. / (GAMMA * h);
@@ -4604,8 +4608,25 @@ impl Simulator {
                 {
                     c.arm_stage_tangent();
                 }
-                let (mid, report) =
-                    stage(Auxiliary, tm, &first, guess, k, history, 2., &mut factors)?;
+                let (mid, report) = stage(
+                    Intermediate,
+                    tm,
+                    &first,
+                    guess,
+                    k,
+                    history,
+                    2.,
+                    &mut factors,
+                )?;
+                if self.config.adaptive && c.channels.iter().any(|p| p.needs_delay_resolution()) {
+                    // The stage has added its noise and feedthrough terms.
+                    let mut rhs = history.to_vec();
+                    let mut corrected = false;
+                    for channel in c.channels.iter() {
+                        corrected |= channel.correct_midpoint_rhs(tm, end, &mut rhs);
+                    }
+                    observed_stage = corrected.then_some((tm, k, rhs));
+                }
                 if factors.is_some() && (c.traits().nonlinear() || !c.factor_reusable(tm, end)) {
                     factors = None;
                 }
@@ -5033,6 +5054,24 @@ impl Simulator {
         let tral = c.finish_tral();
         drop(sampling);
         let lte = crate::profiling::Stage::Lte.enter();
+        // Estimate the error from a separate solution with the delayed jumps
+        // on their chord. The accepted endpoint and dense output keep the
+        // physical TR stage.
+        let observed = if let Some((time, k, rhs)) = observed_stage {
+            c.native_restore(&sample.native)?;
+            let circuit = startup.as_ref().map_or(c, |(circuit, _)| circuit);
+            let backend = &self.config.backend;
+            let solved = circuit
+                .factored_stage(time, &mid, k, &rhs, backend, &mut None)
+                .map_err(|failure| TrialFailure::newton(time, false, failure))?;
+            let x = c.midpoint_state(solved);
+            c.flow_into(time, &x, &mut scratch.residual)?;
+            c.native_restore(&endpoint.native)?;
+            sampled_midpoint = true;
+            Some(x)
+        } else {
+            None
+        };
         // BE and native TR-BDF2 use embedded quadrature outside the multistep
         // charge controller. Apply trtol once to acceptance and step growth.
         let budget = self.config.errpreset.budget()
@@ -5054,6 +5093,7 @@ impl Simulator {
         let (raw_error, lte_failure) = if !self.config.adaptive {
             (0., None)
         } else {
+            let mid = observed.as_ref().unwrap_or(&mid);
             let wm = 1. / (6. * m * (1. - m));
             let we = (2. - 3. * m) / (6. * (1. - m));
             let w0 = 1. - wm - we;
@@ -5072,7 +5112,7 @@ impl Simulator {
             let ports = c
                 .port_quadrature_errors(
                     end,
-                    [&first, &mid, &last],
+                    [&first, mid, &last],
                     [w0 - first_weight, we - last_weight],
                     self.config.atol,
                     self.config.rtol,
@@ -5129,7 +5169,7 @@ impl Simulator {
             // Bound interpolation error directly: a guard can cross inside
             // one step, irrespective of the integrated charge error.
             let pads = ramp_pads.map(|i| {
-                let sample = ramp_mid.as_ref().unwrap_or(&mid)[i];
+                let sample = ramp_mid.as_ref().unwrap_or(mid)[i];
                 let chord = first[i] + m * (last[i] - first[i]);
                 let tol = c.state_atol(i, self.config.atol)
                     + self.config.rtol * first[i].abs().max(last[i].abs());
@@ -5389,7 +5429,7 @@ impl Simulator {
                     {
                         self.second_trap_charge_lte(
                             end,
-                            [&mid, &last],
+                            [mid, &last],
                             &endpoint.native,
                             &mut scratch.bias,
                         )?
@@ -5425,7 +5465,7 @@ impl Simulator {
                 // Embed a third-order quadrature of F through the three stage samples.
                 // Normalize the charge defect in units of the row's charge tolerance.
                 if !sampled_midpoint {
-                    c.flow_into(t + h * m, &mid, &mut scratch.residual)?;
+                    c.flow_into(t + h * m, mid, &mut scratch.residual)?;
                     c.native_restore(&endpoint.native)?;
                 }
                 let fm = &scratch.residual.r;
