@@ -256,6 +256,29 @@ impl Window<'_> {
             + (hi - prev.end) * self.cell(b).values[port];
         pre + sum / h
     }
+
+    // Stored part of the mean over a delayed step, up to the accepted time.
+    // Both shifted edges are rounded, so their distance can differ from the
+    // step. Weight stored and new cells by the interval actually sampled, or
+    // a constant wave would change level.
+    fn delayed_part(&self, (lo, hi): (f64, f64), now: f64, port: usize, initial: f64) -> f64 {
+        if hi > lo {
+            self.average_part(lo, hi.min(now), port, initial, hi - lo)
+        } else {
+            // The edges rounded together, at or before the current time.
+            self.at(hi).map_or(initial, |k| self.cell(k).values[port])
+        }
+    }
+}
+
+// Share of a delayed step that samples the wave launched after now. It
+// complements Window::delayed_part, which covers a collapsed interval alone.
+fn new_part((lo, hi): (f64, f64), now: f64) -> f64 {
+    if hi > lo {
+        (hi - now).max(0.) / (hi - lo)
+    } else {
+        0.
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -464,15 +487,10 @@ impl WaveState {
             } else if !endpoints {
                 // WaveState::advance holds the launch constant on each cell
                 // and returns the mean received wave over the current cell.
-                gain = ((h - delay) / h).max(0.);
+                let shifted = (self.time - delay, end - delay);
+                gain = new_part(shifted, self.time);
                 for (j, b) in bias.iter_mut().enumerate() {
-                    *b = input.average_part(
-                        self.time - delay,
-                        (end - delay).min(self.time),
-                        j,
-                        self.initial_input[j],
-                        h,
-                    );
+                    *b = input.delayed_part(shifted, self.time, j, self.initial_input[j]);
                 }
             } else if end > self.time + delay {
                 gain = ((end - (self.time + delay)) / h).clamp(0., 1.);
@@ -557,6 +575,7 @@ impl WaveState {
             }
         }
         let core = self.core.read();
+        let shifted = (self.time - line.td, end - line.td);
         for i in 0..2 {
             launch.gain[1 + i] = transmission;
             let j = 1 - i;
@@ -566,17 +585,15 @@ impl WaveState {
             } else if endpoints {
                 core.endpoint(end - line.td, i, initial)
             } else {
-                core.average_part(
-                    self.time - line.td,
-                    (end - line.td).min(self.time),
-                    i,
-                    initial,
-                    h,
-                )
+                core.delayed_part(shifted, self.time, i, initial)
             };
         }
         // A public WaveState step can exceed the whole flight time.
-        let overlap = ((h - line.td) / h).max(0.);
+        let overlap = if endpoints {
+            ((h - line.td) / h).max(0.)
+        } else {
+            new_part(shifted, self.time)
+        };
         let cross = overlap * transmission;
         // Eliminate the reference junction: (I + rho S)y = (rho I + S)u + bias.
         let a = 1. + rho * reflection;
@@ -748,15 +765,8 @@ impl WaveState {
             // short first step lies entirely in the constant prehistory.
             output.bias[i] = if end <= tau {
                 self.initial_output[i]
-            } else if hi > lo {
-                // Both shifted edges are rounded, so their distance can differ
-                // from the step. Weight stored and new cells by the interval
-                // actually sampled, or a constant wave would change level.
-                core.average_part(lo, hi.min(self.time), i, self.initial_output[i], hi - lo)
             } else {
-                // The edges rounded together, at or before the current time.
-                core.at(hi)
-                    .map_or(self.initial_output[i], |k| core.cell(k).values[i])
+                core.delayed_part((lo, hi), self.time, i, self.initial_output[i])
             };
             // Preserve true wave discontinuities across both delay operators.
             // Averages at a coarse mesh edge would smear the wave backwards
@@ -1945,6 +1955,96 @@ mod tests {
             let end = 1.5 + f64::from(ulps) * f64::EPSILON;
             let y = state.clone().advance(end, &[1., 0.])?;
             assert_eq!(y[1], 0.5, "{ulps} ulps");
+        }
+        Ok(())
+    }
+
+    // The same through gain realized as one transport tap, and as a
+    // dispersive line with and without a pole and a reference mismatch.
+    fn through_waves(td: f64) -> Result<[(&'static str, WaveState); 3]> {
+        let direct = vec![0., 0.5, 0.5, 0.];
+        let line = |mismatch, dc, modes| {
+            let through = Through { td, mismatch, dc };
+            PassiveModel::realize(
+                vec![td * 0.5; 2],
+                direct.clone(),
+                modes,
+                Some(through),
+                None,
+            )
+        };
+        let mode = crate::passive::Mode {
+            pole: C::new(-1., 0.),
+            residue: [0., 0.25, 0.25, 0.].map(|v| C::new(v, 0.)).to_vec(),
+        };
+        let transport = PassiveModel::from_modes(vec![td * 0.5; 2], direct.clone(), vec![])?;
+        assert!(transport.transport_taps().is_some());
+        let settle = |model| -> Result<WaveState> {
+            let mut state = WaveState::steady(Arc::new(model), &[1., 0.]);
+            for k in 1..=24 {
+                state.advance(f64::from(k) / 16., &[1., 0.])?;
+            }
+            Ok(state)
+        };
+        Ok([
+            ("transport", settle(transport)?),
+            ("dispersive", settle(line(0., 0.5, vec![])?)?),
+            ("mismatched", settle(line(0.25, 0.75, vec![mode])?)?),
+        ])
+    }
+
+    fn through_mean_stays_constant(td: f64, steps: &[u32], kind: usize) -> Result<()> {
+        let (name, state) = &through_waves(td)?[kind];
+        for &ulps in steps {
+            let mut state = state.clone();
+            let expected = state.last_output.clone();
+            // Two steps cover both tie directions.
+            for _ in 0..2 {
+                let end = state.time() + f64::from(ulps) * f64::EPSILON;
+                let y = state.advance(end, &[1., 0.])?;
+                for (y, want) in y.iter().zip(expected.iter()) {
+                    assert!(
+                        (y - want).abs() <= 8. * f64::EPSILON,
+                        "{name}: delay {td:e}, step {ulps} ulps: {y} instead of {want}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transport_mean_weights_the_sampled_interval() -> Result<()> {
+        let steps: Vec<_> = (1..=24).collect();
+        for quarter_ulps in 1..=48 {
+            let td = 0.25 * f64::from(quarter_ulps) * f64::EPSILON;
+            through_mean_stays_constant(td, &steps, 0)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dispersive_mean_weights_the_sampled_interval() -> Result<()> {
+        let steps: Vec<_> = (1..=24).collect();
+        for quarter_ulps in 1..=48 {
+            let td = 0.25 * f64::from(quarter_ulps) * f64::EPSILON;
+            through_mean_stays_constant(td, &steps, 1)?;
+            through_mean_stays_constant(td, &steps, 2)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transport_mean_of_stored_launches_uses_the_shifted_width() -> Result<()> {
+        let steps = [1, 3, 1023, 1024, 1025, 1537, 4097, 1 << 20 | 1];
+        through_mean_stays_constant(0.25 + 0.5 * f64::EPSILON, &steps, 0)
+    }
+
+    #[test]
+    fn dispersive_mean_of_stored_launches_uses_the_shifted_width() -> Result<()> {
+        let steps = [1, 3, 1023, 1024, 1025, 1537, 4097, 1 << 20 | 1];
+        for kind in [1, 2] {
+            through_mean_stays_constant(0.25 + 0.5 * f64::EPSILON, &steps, kind)?;
         }
         Ok(())
     }
