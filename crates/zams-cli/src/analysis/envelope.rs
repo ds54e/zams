@@ -136,13 +136,14 @@ pub(super) fn run(
         deck.rf.hb = Some(card.grid);
     }
     let (fund, k) = hb::prepare(deck, flags)?;
-    let mesh = Mesh::read(flags, fund, card)?;
+    // Flag conflicts are usage errors, so check them before the mesh values.
     let options = metrics::Options::read(flags)?;
-    if options.is_some() && matches!(mesh, Mesh::Adaptive(..)) {
+    if options.is_some() && (flags.contains_key("--adaptive") || card.is_some()) {
         return Err(
             crate::Exit::Usage.error("envelope metrics require uniform samples, not --adaptive")
         );
     }
+    let mesh = Mesh::read(flags, fund, card)?;
     let (dt, max_step) = match mesh {
         Mesh::Uniform(dt) => (dt, dt),
         Mesh::Adaptive(_, opt) => (opt.initial_step, opt.max_step),

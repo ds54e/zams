@@ -83,7 +83,11 @@ impl Options {
                 let (width, offset) = s
                     .split_once(',')
                     .ok_or("--channel requires BW,OFFSET in Hz")?;
-                Ok((scalar(width.trim())?, scalar(offset.trim())?))
+                let (width, offset) = (scalar(width.trim())?, scalar(offset.trim())?);
+                if !(width > 0. && offset >= width) {
+                    return Err("--channel BW,OFFSET requires OFFSET >= BW > 0".into());
+                }
+                Ok((width, offset))
             })
             .transpose()?;
         let skip = flags

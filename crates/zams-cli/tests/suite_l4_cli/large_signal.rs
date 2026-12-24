@@ -978,6 +978,8 @@ fn envelope_metric_flag_errors_are_usage_errors() {
         (&["--report", "wide"][..], 2),
         (&["--max-acpr", "-30"], 2),
         (&["--channel", "156250"], 2),
+        (&["--channel", "0,1"], 2),
+        (&["--channel", "2,1"], 2),
         (&["--max-evm", "-1"], 2),
         (&["--skip", "x"], 2),
         // The record, not the flags, rejects an off-grid channel.
@@ -998,6 +1000,11 @@ fn envelope_metric_flag_errors_are_usage_errors() {
     ];
     let out = envelope_cli("hb", &args);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
+    // The metric conflict takes precedence over the invalid adaptive mesh.
+    let out = envelope_cli("hb", &["--adaptive", "--iq", "1,0;0,1", "--max-evm", "5"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("uniform samples"));
 }
 
 #[test]
