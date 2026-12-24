@@ -40,9 +40,6 @@ mod v0250_noise_groupby;
 #[path = "suite_l12_v023_v027/v0250_why_pex.rs"]
 mod v0250_why_pex;
 
-#[path = "suite_l12_v023_v027/v025_complexity.rs"]
-mod v025_complexity;
-
 #[path = "suite_l12_v023_v027/v025_contract_and_robustness.rs"]
 mod v025_contract_and_robustness;
 

@@ -1,6 +1,8 @@
+//! Wall-clock complexity ladders. Keep this a separate test binary: Cargo runs
+//! binaries one at a time, so no unrelated test competes for the CPU.
 use std::{fs, path::Path, process::Command};
 
-#[path = "../support/test_dir.rs"]
+#[path = "support/test_dir.rs"]
 mod test_dir;
 
 struct Scratch(std::path::PathBuf);
@@ -82,7 +84,7 @@ mod complexity {
 
     #[test]
     fn spectre_accepts_64_levels() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = Scratch::new();
         let path = dir.0.join("limit.scs");
         fs::write(&path, nested(64, true)).unwrap();
@@ -95,7 +97,7 @@ mod complexity {
 
     #[test]
     fn rejection_ladders() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = Scratch::new();
         for (file, message, limit_ms) in [
             (

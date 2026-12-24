@@ -150,7 +150,7 @@ jobs:
             --test v012_gui_observable_raw --test v012_gui_op_dc_raw \
             --test v014_pdk_install --test v014_raw_all_analyses --test v014_real_corpus_osdi \
             --test v015_b01_multirate_profile --test v020_cross_os_paths --test v020_pdk_install_doctor \
-            --test v0240_runner_v4 --test v032_finfet_gan_osdi
+            --test v0240_runner_v4 --test v025_complexity --test v032_finfet_gan_osdi
 
   cosim-runners:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -369,7 +369,7 @@ jobs:
             --test v012_gui_observable_raw --test v012_gui_op_dc_raw `
             --test v014_pdk_install --test v014_raw_all_analyses --test v014_real_corpus_osdi `
             --test v015_b01_multirate_profile --test v020_cross_os_paths --test v020_pdk_install_doctor `
-            --test v0240_runner_v4 --test v032_finfet_gan_osdi `
+            --test v0240_runner_v4 --test v025_complexity --test v032_finfet_gan_osdi `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test remaining workspace crates on Windows x64
