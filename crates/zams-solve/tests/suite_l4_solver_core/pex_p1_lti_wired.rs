@@ -102,8 +102,10 @@ fn lti_ac_dispatcher_falls_back_to_lu_on_active_transconductance() {
 fn lti_ac_solve_symmetric_matches_ac_sweep_within_1e_minus_12() {
     // Passive RC mesh through both paths — dispatcher-chosen LDLᵀ vs the
     // canonical complex LU — must agree to `< 1e-12` on every node.
+    // Drive with a current source: a voltage source row beside the 1 mS node
+    // `in` needs a multiplier of 1000, which the stability gate leaves to LU.
     let c = parse_netlist(
-        "V1 in 0 AC 1\nR1 in a 1k\nR2 a b 2k\nR3 b c 1k\nR4 c 0 500\n\
+        "I1 0 in AC 1\nR1 in a 1k\nR2 a b 2k\nR3 b c 1k\nR4 c 0 500\n\
          C1 a 0 1p\nC2 b 0 2p\nC3 c 0 1p\nC4 a b 500f\nC5 b c 500f",
     )
     .expect("parse");
@@ -160,10 +162,11 @@ fn lti_ac_solve_symmetric_returns_none_on_asymmetric_gm() {
 fn lti_ac_ldl_fallback_projects_each_frequency_once() {
     use std::sync::Mutex;
     // At low frequency node `in` has only a 2e-19 S diagonal, which cannot
-    // eliminate the unit entries of the source row.
+    // eliminate the unit entries of the source row. At high frequency C1
+    // grounds `in` with several siemens, so every multiplier stays small.
     // The ladder makes the system large enough for the sweep to try LDLᵀ.
     let mut deck =
-        String::from("V1 in 0 AC 1\nR1 in 0 1e19\nR2 in a 1e19\nR3 a 0 1k\nC1 in a 1u\n");
+        String::from("V1 in 0 AC 1\nR1 in 0 1e19\nR2 in a 1e19\nR3 a 0 1k\nC1 in 0 1u\n");
     for i in 0..40 {
         let from = if i == 0 { "a".into() } else { format!("t{i}") };
         deck += &format!("Rt{i} {from} t{} 1k\nCt{i} t{} 0 1p\n", i + 1, i + 1);
