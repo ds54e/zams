@@ -735,7 +735,6 @@ impl WaveState {
             }
             return self.delayed_trial(end);
         }
-        let h = end - self.time;
         let model = &self.model;
         let n = model.ports();
         let mut output = Affine::zero(n);
@@ -749,17 +748,15 @@ impl WaveState {
             // short first step lies entirely in the constant prehistory.
             output.bias[i] = if end <= tau {
                 self.initial_output[i]
-            } else if hi <= self.time && h <= 1024. * f64::EPSILON * end {
-                // Rounding both shifted edges can empty or double a step of
-                // a few ulps. Average over the interval actually sampled.
-                if hi > lo {
-                    core.average_part(lo, hi, i, self.initial_output[i], hi - lo)
-                } else {
-                    core.at(hi)
-                        .map_or(self.initial_output[i], |k| core.cell(k).values[i])
-                }
+            } else if hi > lo {
+                // Both shifted edges are rounded, so their distance can differ
+                // from the step. Weight stored and new cells by the interval
+                // actually sampled, or a constant wave would change level.
+                core.average_part(lo, hi.min(self.time), i, self.initial_output[i], hi - lo)
             } else {
-                core.average_part(lo, hi.min(self.time), i, self.initial_output[i], h)
+                // The edges rounded together, at or before the current time.
+                core.at(hi)
+                    .map_or(self.initial_output[i], |k| core.cell(k).values[i])
             };
             // Preserve true wave discontinuities across both delay operators.
             // Averages at a coarse mesh edge would smear the wave backwards
@@ -834,7 +831,13 @@ impl WaveState {
                 }
             }
             for (i, &tau) in model.delays.iter().enumerate() {
-                let fraction = ((end - tau).min(right) - (self.time - tau).max(left)).max(0.) / h;
+                // Same sampled interval as the stored part above. A collapsed
+                // one already took its whole value from history.
+                let (lo, hi) = (self.time - tau, end - tau);
+                if hi <= lo {
+                    continue;
+                }
+                let fraction = (hi.min(right) - lo.max(left)).max(0.) / (hi - lo);
                 output.bias[i] += fraction * cell.bias[i];
                 for j in 0..n {
                     output.gain[i * n + j] += fraction * cell.gain[i * n + j];
@@ -1892,6 +1895,56 @@ mod tests {
             let end = f64::from_bits(state.time().to_bits() + ulps);
             let y = state.advance(end, &[1., 0.])?;
             assert!((y[1] - 0.5).abs() < 1e-12, "{ulps} ulps: {}", y[1]);
+        }
+        Ok(())
+    }
+
+    // A constant wave through one delay, accepted up to t = 1.5.
+    fn constant_wave(delay: f64) -> Result<WaveState> {
+        let model = PassiveModel::from_modes(vec![0., delay], vec![0., 0., 0.5, 0.], vec![])?;
+        let mut state = WaveState::steady(Arc::new(model), &[1., 0.]);
+        for k in 1..=24 {
+            state.advance(f64::from(k) / 16., &[1., 0.])?;
+        }
+        Ok(state)
+    }
+
+    #[test]
+    fn delayed_mean_is_exact_when_history_and_new_cells_overlap() -> Result<()> {
+        // Both shifted edges tie away from t = 1.5: two stored ulps and two
+        // new ones cover a step of only three.
+        let mut state = constant_wave(1.5 * f64::EPSILON)?;
+        let y = state.advance(1.5 + 3. * f64::EPSILON, &[1., 0.])?;
+        assert_eq!(y[1], 0.5);
+        // Sweep every split, including edges that round together.
+        for half_ulps in 1..=24 {
+            let delay = 0.5 * f64::from(half_ulps) * f64::EPSILON;
+            let state = constant_wave(delay)?;
+            for ulps in 1..=24 {
+                let mut state = state.clone();
+                // Two steps cover both tie directions.
+                for _ in 0..2 {
+                    let end = state.time() + f64::from(ulps) * f64::EPSILON;
+                    let y = state.advance(end, &[1., 0.])?;
+                    assert!(
+                        (y[1] - 0.5).abs() <= 2. * f64::EPSILON,
+                        "delay {half_ulps}/2 ulps, step {ulps} ulps: {}",
+                        y[1]
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_mean_has_no_step_size_cutoff() -> Result<()> {
+        // The shifted interval is 1536 ulps wide for a step of 1537.
+        let state = constant_wave(0.25 + 0.5 * f64::EPSILON)?;
+        for ulps in [1, 1023, 1024, 1025, 1537, 4097, 1 << 20 | 1] {
+            let end = 1.5 + f64::from(ulps) * f64::EPSILON;
+            let y = state.clone().advance(end, &[1., 0.])?;
+            assert_eq!(y[1], 0.5, "{ulps} ulps");
         }
         Ok(())
     }

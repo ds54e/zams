@@ -232,7 +232,7 @@ pub(super) fn fit(
     if !(1..=super::MAX_PORTS).contains(&n)
         || hz.len() < 2
         || order > 2 * hz.len() - 2
-        || data.len() != hz.len() * n * n
+        || hz.len().checked_mul(n * n) != Some(data.len())
         || data.iter().any(|z| !z.is_finite())
         || hz
             .iter()
