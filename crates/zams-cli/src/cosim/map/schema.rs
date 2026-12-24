@@ -169,13 +169,8 @@ pub(in crate::cosim) fn parse(text: &str) -> Result<Document<'_>> {
             "observe" => doc.observe = canonical(&mut j, 32)?,
             _ => (),
         }
-        let code = if v4 {
-            REASON_MAP_UNKNOWN_KEY
-        } else {
-            "MAP-SCHEMA-V3"
-        };
         collect(
-            code,
+            v4,
             &root,
             &mut Json::new(src, "connect map"),
             &mut doc.fields,
@@ -205,16 +200,31 @@ fn too_new(path: &str) -> Box<dyn std::error::Error> {
 }
 
 fn collect<'a>(
-    code: &str,
+    v4: bool,
     parent: &str,
     j: &mut Json<'a>,
     fields: &mut BTreeMap<String, &'a str>,
 ) -> Result<()> {
     j.object(|k, j| {
         if parent == "structure" && matches!(k, "settings" | "ports" | "captures") {
-            return collect(code, &format!("structure/{k}"), j, fields);
+            return collect(v4, &format!("structure/{k}"), j, fields);
+        }
+        // Only the version-checked root declaration may enter the flat field map.
+        if k == "power_domains" {
+            let path = format!("/{parent}/{k}");
+            if !v4 {
+                return Err(too_new(&path));
+            }
+            return Err(crate::outcome::input(format!(
+                "{REASON_MAP_UNKNOWN_KEY}: misplaced {path}, expected /power_domains"
+            )));
         }
         if section(k) != parent {
+            let code = if v4 {
+                REASON_MAP_UNKNOWN_KEY
+            } else {
+                "MAP-SCHEMA-V3"
+            };
             return Err(format!(
                 "{code}: unknown connect field /{parent}/{k}, expected /{}/{k}",
                 section(k)

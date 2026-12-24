@@ -8,7 +8,7 @@ use crate::{
     cosim::{islands, NodeProbe},
     measure::Measure,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use zams_cli::map_v4::{
     self, Capabilities, MapV4, SnapshotPoint, StructureV4, REASON_BACKEND_UNSUPPORTED,
     REASON_MAP_INVALID,
@@ -27,6 +27,9 @@ fn read<T>(
 ) -> Result<T> {
     parse(j).map_err(|e| {
         let path = j.pointer();
+        if let Some(reason) = e.downcast_ref::<map_v4::ParseError>() {
+            return crate::outcome::input(format!("{reason}: {root}{path}"));
+        }
         invalid(format!("{root}{}: {e}", path.trim_end_matches('/')))
     })
 }
@@ -101,6 +104,16 @@ impl Map {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut columns: Vec<HashSet<_>> = decks
+            .iter()
+            .map(|(_, deck)| {
+                deck.measures
+                    .iter()
+                    .filter(|m| m.analysis == "tran")
+                    .map(|m| m.name.to_ascii_lowercase())
+                    .collect()
+            })
+            .collect();
         let stop = decks.iter().find_map(|(_, deck)| deck.tran).map(|t| t.1);
         for (i, point) in self.snapshots.iter().enumerate() {
             if let Some(stop) = stop.filter(|&stop| point.t > stop) {
@@ -112,17 +125,13 @@ impl Map {
             for (k, label) in point.probes.iter().enumerate() {
                 let (owner, measure) = snapshot(decks, &nodes, point.t, label)
                     .map_err(|e| invalid(format!("/structure/snapshots/{i}/probes/{k}: {e}")))?;
-                let measures = &mut decks[owner].1.measures;
-                if measures
-                    .iter()
-                    .any(|m| m.analysis == "tran" && m.name.eq_ignore_ascii_case(&measure.name))
-                {
+                if !columns[owner].insert(measure.name.to_ascii_lowercase()) {
                     return Err(invalid(format!(
                         "/structure/snapshots/{i}/probes/{k}: duplicate column {:?}",
                         measure.name
                     )));
                 }
-                measures.push(measure);
+                decks[owner].1.measures.push(measure);
             }
         }
         Ok(())
@@ -225,8 +234,59 @@ mod tests {
     }
 
     #[test]
+    fn v3_settings_cannot_bypass_the_power_domains_gate() {
+        let e = error(3, r#","settings":{"power_domains":[{"rail":"vdd"}]}"#, "");
+        assert!(
+            e.contains("MAP_SCHEMA_TOO_NEW") && e.contains("/structure/settings/power_domains"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn v4_root_cannot_overwrite_nested_power_domains() {
+        for parent in [
+            "structure",
+            "structure/settings",
+            "structure/ports",
+            "structure/captures",
+            "observe",
+            "checks",
+            "report",
+        ] {
+            let nested = parent.split('/').rev().fold(
+                r#""power_domains":[{"rail":"lost"}]"#.to_owned(),
+                |body, key| format!(r#""{key}":{{{body}}}"#),
+            );
+            for root in ["", r#","power_domains":[{"rail":"vdd"}]"#] {
+                let src = format!(r#"{{"schema_version":4,{nested}{root}}}"#);
+                let e = Map::parse(&src)
+                    .err()
+                    .expect("accepted nested power_domains")
+                    .to_string();
+                assert!(
+                    e.contains("MAP_UNKNOWN_KEY")
+                        && e.contains(&format!("/{parent}/power_domains")),
+                    "{e}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn invalid_v4_sections_name_the_reason_and_location() {
         for (structure, roots, reason, path) in [
+            (
+                r#","snapshots":[{"t":1,"probes":["a"],"ghost":1}]"#,
+                "",
+                "MAP_UNKNOWN_KEY",
+                "/structure/snapshots/0/ghost",
+            ),
+            (
+                "",
+                r#","power_domains":[{"rail":"vdd","ghost":1}]"#,
+                "MAP_UNKNOWN_KEY",
+                "/power_domains/0/ghost",
+            ),
             ("", r#","ghost":1"#, "MAP_UNKNOWN_KEY", "/ghost"),
             (r#","ghost":1"#, "", "MAP_UNKNOWN_KEY", "/structure/ghost"),
             (

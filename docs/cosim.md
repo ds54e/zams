@@ -64,11 +64,11 @@ Initial DC Norton coefficients must match within `1e-15 + 1e-12 * max(abs(declar
 
 `zams cosim --connect pins.json` reads one JSON object. Run `zams cosim --help map` for port arrays and [check the parser](../crates/zams-cli/src/cosim/map.rs) for version rules. Map version, runner protocol and [check manifest](cli.md#check-manifest-v2) are independent.
 
-See the [map migration table](cosim-checks.md#map-migration) for the location of each field.
+See [field locations](cosim-checks.md#map-migration). Only v4 allows root `power_domains`.
 
 | Field | Contract |
 | --- | --- |
-| `schema_version` | Required integer 3, or [4](cosim-checks.md#map-v4). Older maps get a list of JSON Pointer moves with exit 3 |
+| `schema_version` | Integer 3 or [4](cosim-checks.md#map-v4). Older maps exit 3 with JSON Pointer moves |
 | `sample_ps`, `probes` | Positive integer ps, default 1. List nodes or `V(node,ref)`. Uniform grid limit 10,000,000 rows |
 | `islands`, `instance` | [Map decks and extraction files](contract-v1.md#independent-analog-islands). Use `island.node`, one stop time and local probe pairs. Instance overrides top scope |
 | `d2a`, `a2d` | Arrays of objects with `port` and `node` or LSB-first `nodes` (SV right bound first). Probes use declared indices. DUT outputs drive analog, DUT inputs sense analog |

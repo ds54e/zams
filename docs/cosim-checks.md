@@ -78,7 +78,9 @@ The solver identity `structure_sha256` includes the canonical structure and refe
 ## MAP v4
 
 Set `schema_version` to 4 to use `structure.snapshots` and the root array
-`power_domains`. All v3 fields keep their meaning. Changing only the version
+`power_domains`. Both versions reject nested `power_domains`, including in
+`structure.settings`, even when the root array is present.
+All v3 fields keep their meaning. Changing only the version
 does not change `structure_sha256`.
 
 ```json
@@ -91,6 +93,8 @@ does not change `structure_sha256`.
 Each snapshot probe becomes a transient measurement, here `v(in)@2e-9` and
 `v(vdd,in)@2e-9`. Times are seconds, strictly increasing and no later than
 the transient stop. Qualify probes as `island.node` with several decks.
+Column names must be unique within each deck, ignoring ASCII case, including
+existing transient measurements.
 
 A power domain names a live supply node. An unknown rail is an error, and
 DUT outputs cannot drive it. Cosim does not simulate isolation, hysteresis or
@@ -101,7 +105,7 @@ Invalid maps give exit 3 with one of these codes.
 | Code | Cause |
 | --- | --- |
 | `MAP_SCHEMA_TOO_NEW` | A v3 map uses a v4 section |
-| `MAP_UNKNOWN_KEY` | Unknown or misplaced field in a v4 map |
+| `MAP_UNKNOWN_KEY` | Unknown or misplaced v4 field, including keys inside snapshot and power domain entries |
 | `MAP_INVALID` | Invalid snapshot or power domain value |
 | `BACKEND_UNSUPPORTED` | `isolation` or nonzero hysteresis |
 | `BACKEND_LACKS_4STATE_POWER` | `four_state` is true |

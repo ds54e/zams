@@ -47,6 +47,14 @@ pub struct ParseError {
     pub reason_code: &'static str,
 }
 
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason_code)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
 pub type ParseResult<T> = Result<T, ParseError>;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -134,13 +142,16 @@ fn parse_v3(src: &str) -> ParseResult<MapV4> {
                 too_new_hit = true;
                 j.skip_value(16).map_err(|_| "bad value")?;
             }
-            "structure" => {
+            "structure" | "observe" | "checks" | "report" => {
                 j.object(|sk, sj| {
-                    if sk == "snapshots" {
-                        too_new_hit = true;
+                    too_new_hit |= sk == "power_domains" || (k == "structure" && sk == "snapshots");
+                    if k == "structure" && matches!(sk, "settings" | "ports" | "captures") {
+                        return sj.object(|field, value| {
+                            too_new_hit |= field == "power_domains";
+                            value.skip_value(16)
+                        });
                     }
-                    sj.skip_value(16).map_err(|_| "bad value")?;
-                    Ok(())
+                    sj.skip_value(16)
                 })?;
             }
             _ => {
@@ -160,7 +171,6 @@ fn parse_v3(src: &str) -> ParseResult<MapV4> {
 fn parse_snapshot_point(j: &mut Json<'_>) -> Result<SnapshotPoint, Box<dyn std::error::Error>> {
     let mut t: Option<f64> = None;
     let mut probes: Option<Vec<String>> = None;
-    let mut unknown = false;
     j.object(|k, j| {
         match k {
             "t" => t = Some(j.finite()?),
@@ -168,16 +178,10 @@ fn parse_snapshot_point(j: &mut Json<'_>) -> Result<SnapshotPoint, Box<dyn std::
                 let list = j.array(|j| j.string())?;
                 probes = Some(list);
             }
-            _ => {
-                unknown = true;
-                j.skip_value(16)?;
-            }
+            _ => return Err(unknown_key().into()),
         }
         Ok(())
     })?;
-    if unknown {
-        return Err("unknown key in snapshot point".into());
-    }
     let t = t.ok_or("missing snapshot.t")?;
     let probes = probes.ok_or("missing snapshot.probes")?;
     if !t.is_finite() {
@@ -229,7 +233,6 @@ fn parse_power_domain(j: &mut Json<'_>) -> Result<PowerDomainDecl, Box<dyn std::
     let mut hv: Option<f64> = None;
     let mut hi: Option<f64> = None;
     let mut four_state = false;
-    let mut unknown = false;
     j.object(|k, j| {
         match k {
             "rail" => rail = Some(j.string()?),
@@ -237,16 +240,10 @@ fn parse_power_domain(j: &mut Json<'_>) -> Result<PowerDomainDecl, Box<dyn std::
             "hysteresis_v" => hv = Some(j.finite()?),
             "hysteresis_i" => hi = Some(j.finite()?),
             "four_state" => four_state = j.boolean()?,
-            _ => {
-                unknown = true;
-                j.skip_value(16)?;
-            }
+            _ => return Err(unknown_key().into()),
         }
         Ok(())
     })?;
-    if unknown {
-        return Err("unknown key in power domain".into());
-    }
     let rail = rail.ok_or("missing power_domain.rail")?;
     if !is_identifier(&rail) {
         return Err("invalid power_domain.rail identifier".into());
@@ -297,7 +294,10 @@ fn parse_v4(src: &str) -> ParseResult<MapV4> {
     if unknown {
         return Err(unknown_key());
     }
-    outcome.map_err(|_| invalid())?;
+    outcome.map_err(|e| {
+        e.downcast::<ParseError>()
+            .map_or_else(|_| invalid(), |e| *e)
+    })?;
     Ok(MapV4 {
         schema_version: 4,
         structure,

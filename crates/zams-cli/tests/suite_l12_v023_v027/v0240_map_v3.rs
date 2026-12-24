@@ -209,6 +209,10 @@ fn map_v4_errors_exit_with_a_reason() {
     }
     let b = Bench::new();
     for (map, reason) in [
+        (
+            v4(r#""snapshots":[{"t":1e-12,"probes":["a","V(a)"]}],"#, ""),
+            "duplicate column",
+        ),
         (v4("", r#","ghost":1"#), "MAP_UNKNOWN_KEY"),
         (
             extended(r#""power_domains":[{"rail":"vdd"}]"#),

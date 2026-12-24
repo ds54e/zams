@@ -268,10 +268,15 @@ fn map_v3_rejects_snapshots_as_too_new() {
 
 #[test]
 fn map_v3_rejects_power_domains_as_too_new() {
-    let src = r#"{"schema_version":3,"power_domains":[{"rail":"vdd"}]}"#;
-    let err = parse_schema(src).unwrap_err();
-    assert_eq!(err.exit_code, 3);
-    assert_eq!(err.reason_code, REASON_MAP_SCHEMA_TOO_NEW);
+    for src in [
+        r#"{"schema_version":3,"power_domains":[{"rail":"vdd"}]}"#,
+        r#"{"schema_version":3,"structure":{"settings":{"power_domains":[]}}}"#,
+        r#"{"schema_version":3,"observe":{"power_domains":[]}}"#,
+    ] {
+        let err = parse_schema(src).unwrap_err();
+        assert_eq!(err.exit_code, 3);
+        assert_eq!(err.reason_code, REASON_MAP_SCHEMA_TOO_NEW);
+    }
 }
 
 #[test]
@@ -311,6 +316,18 @@ fn map_v4_rejects_unknown_root_key() {
     let err = parse_schema(src).unwrap_err();
     assert_eq!(err.exit_code, 3);
     assert_eq!(err.reason_code, REASON_MAP_UNKNOWN_KEY);
+}
+
+#[test]
+fn map_v4_rejects_unknown_nested_keys() {
+    for src in [
+        r#"{"schema_version":4,"structure":{"snapshots":[{"t":0,"probes":["a"],"ghost":1}]}}"#,
+        r#"{"schema_version":4,"power_domains":[{"rail":"vdd","ghost":1}]}"#,
+    ] {
+        let err = parse_schema(src).unwrap_err();
+        assert_eq!(err.exit_code, 3);
+        assert_eq!(err.reason_code, REASON_MAP_UNKNOWN_KEY);
+    }
 }
 
 #[test]
