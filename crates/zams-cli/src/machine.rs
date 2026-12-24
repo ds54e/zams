@@ -256,7 +256,6 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
     {
         args.extend(["--json-out".into(), "-".into()]);
     } else if !has("--format")
-        && !has("--power-breakdown")
         && (matches!(
             command.as_str(),
             "op" | "dc"

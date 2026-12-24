@@ -662,7 +662,27 @@ impl Circuit {
             return Ok(true);
         }
         if rows.len() > MAX_DENSE_ORDER {
-            return Err(error("event growth pencil exceeds dense limit"));
+            // Bound Re(s) < 0.5/h without forming a dense step matrix.
+            // Shifting G by 0.5 C/h moves the growth threshold to zero.
+            // Reverse negative flux rows in both matrices so the energy
+            // test sees positive inductances. Row signs leave poles intact.
+            let (g, c) = pencil;
+            let mut shifted = Matrix::new(x.len());
+            let mut storage = Matrix::new(x.len());
+            for i in 0..x.len() {
+                let sign = if c.get(i, i) < 0. { -1. } else { 1. };
+                for &(j, v) in g.row(i) {
+                    shifted.add(i, j, sign * v);
+                }
+                for &(j, v) in c.row(i) {
+                    storage.add(i, j, sign * v);
+                }
+            }
+            shifted.add_scaled(&storage, 0.5 / h);
+            let pinned = self.pinned_supplies(x.len());
+            let remaining = uncertified_blocks(&[(shifted, storage)], &pinned, 0.)?;
+            // Purely algebraic diagonal blocks carry no finite poles.
+            return Ok(remaining.iter().flatten().all(|i| rows.binary_search(i).is_err()));
         }
         let mut step = StepScratch::new(x.len(), rows.len(), 0);
         let mut alpha = h.recip();
@@ -2795,6 +2815,26 @@ mod tests {
                 assert!(err.to_string().contains("non-decaying"), "{err}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_event_growth_requires_a_resolved_step() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        for i in 0..=MAX_DENSE_ORDER {
+            let node = b.node(&format!("x{i}"));
+            b.capacitor(node, GROUND, 1.);
+            b.resistor(node, GROUND, 1.);
+            if i == MAX_DENSE_ORDER {
+                b.vccs(GROUND, node, node, GROUND, 2.);
+            }
+        }
+        let circuit = b.build()?;
+        let x = vec![0.; MAX_DENSE_ORDER + 1];
+        // The last branch has a pole at +1. Coarse implicit propagation
+        // alone could make it appear stable.
+        assert!(!circuit.growth_resolved(0., &x, 4.)?);
+        assert!(circuit.growth_resolved(0., &x, 0.25)?);
         Ok(())
     }
 

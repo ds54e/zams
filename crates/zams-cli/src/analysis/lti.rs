@@ -1,4 +1,5 @@
 mod diff_stb;
+mod fra;
 use super::*;
 use crate::probe_core::ac_value;
 use crate::{deck::TypedNoise, periodic::noise::Contributor};
@@ -335,6 +336,9 @@ pub(super) fn run(
     workers: usize,
 ) -> Result<()> {
     let freqs = prepare_sweep(deck, command, flags)?;
+    if flags.contains_key("--fra") {
+        return fra::run(deck, flags, table, workers, &freqs);
+    }
     if flags.contains_key("--periodic") {
         return periodic_stb(deck, flags, table, workers, &freqs);
     }
@@ -777,28 +781,50 @@ fn periodic_stb(
     let sim = resistances
         .start(circuit, config, vec![])
         .map_err(crate::outcome::execution)?;
-    let orbit = crate::periodic::shoot(&sim, period, flags, &resistances)?;
-    let linear_mutual = is_linear_mutual(deck, &sim.circuit);
-    let mut report = orbit.pstb_with_workers(
-        if linear_mutual { &[] } else { frequencies },
-        probe,
-        workers,
-    )?;
+    let (points, multipliers) = if sim.circuit.has_discrete_switches() {
+        let orbit = crate::periodic::shoot_event(&sim, period, flags, &resistances)?;
+        let report = orbit
+            .pstb_with_workers(frequencies, probe, workers)
+            .map_err(crate::periodic::event_error)?;
+        writeln!(
+            table.diagnostics,
+            "event PSTB max mesh change={:e}, deflated power-norm estimate={:?}",
+            report.error_estimates.into_iter().fold(0., f64::max),
+            orbit.remainder_estimate
+        )?;
+        (report.points, orbit.refined_multipliers)
+    } else {
+        let orbit = crate::periodic::shoot(&sim, period, flags, &resistances)?;
+        let linear_mutual = is_linear_mutual(deck, &sim.circuit);
+        let mut report = orbit.pstb_with_workers(
+            if linear_mutual { &[] } else { frequencies },
+            probe,
+            workers,
+        )?;
 
-    if linear_mutual {
-        let max_hz = frequencies.iter().copied().fold(0., f64::max);
-        let mut previous = None;
-        for (time, _) in orbit.samples() {
-            if previous.is_some_and(|t| max_hz * (time - t) >= 0.5) {
-                return Err("PAC sideband exceeds the orbit mesh Nyquist limit".into());
+        if linear_mutual {
+            let max_hz = frequencies.iter().copied().fold(0., f64::max);
+            let mut previous = None;
+            for (time, _) in orbit.samples() {
+                if previous.is_some_and(|t| max_hz * (time - t) >= 0.5) {
+                    return Err("PAC sideband exceeds the orbit mesh Nyquist limit".into());
+                }
+                previous = Some(time);
             }
-            previous = Some(time);
+            report.points =
+                sim.circuit
+                    .stb_sweep_with_workers(frequencies, probe, workers, &Backend::Auto)?;
         }
-        report.points =
-            sim.circuit
-                .stb_sweep_with_workers(frequencies, probe, workers, &Backend::Auto)?;
-    }
 
+        if !report.complete {
+            writeln!(
+                table.diagnostics,
+                "Floquet complete=false, leading eight only, right/left residuals {:?}",
+                report.residuals
+            )?;
+        }
+        (report.points, report.multipliers)
+    };
     table.columns(
         ["record", "frequency_hz", "real", "imag", "magnitude"]
             .into_iter()
@@ -808,7 +834,7 @@ fn periodic_stb(
     let mut trace = StabilityTrace::default();
     let output_file = raw_output(deck, flags)?;
     let mut samples = Vec::new();
-    for point in report.points {
+    for point in points {
         let fields = trace.sample(point.frequency_hz, point.return_ratio)?;
         if output_file.is_some() {
             let gain = point.return_ratio;
@@ -824,14 +850,7 @@ fn periodic_stb(
     // Include algebraic (zero) modes, even for a sweep without any crossings.
     let missing = table.missing();
     let margin_fields = [missing; 5].join(",");
-    if !report.complete {
-        writeln!(
-            table.diagnostics,
-            "Floquet complete=false, leading eight only, right/left residuals {:?}",
-            report.residuals
-        )?;
-    }
-    for mu in &report.multipliers {
+    for mu in &multipliers {
         table.row(&format!(
             "\"floquet_multiplier\",{missing},{},{},{},{margin_fields}",
             mu.re,
@@ -841,7 +860,7 @@ fn periodic_stb(
     }
     writeln!(table.diagnostics,
         "warning: scalar Tian sideband-0 phase margin alone cannot establish LPTV stability. Floquet multipliers are discrete on the shooting mesh. Closed-loop Floquet |mu_max|={}",
-        report.multipliers[0].abs())?;
+        multipliers[0].abs())?;
     if let Some(file) = output_file {
         write_stb(file, &samples)?;
     }

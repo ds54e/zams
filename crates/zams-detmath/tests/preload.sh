@@ -41,6 +41,7 @@ if [ -f "$model" ]; then
             exit 1
         fi
     done
+    # atan and log1p are BSIM4-only imports: don't require them for PSP103.
     if [ "${1:-}" = memcheck ]; then
         LD_PRELOAD="$lib" memcheck "$tmp/psp103" "$model"
     fi

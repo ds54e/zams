@@ -250,6 +250,7 @@ fn can_stand_alone(flag: &str) -> bool {
                 | "--all-op"
                 | "--loops"
                 | "--tian"
+                | "--fra"
                 | "--flicker"
                 | "--noise-flicker"
                 | "--uic"

@@ -1,0 +1,19 @@
+{
+  "schema": "zams.pmic/1",
+  "tests": [
+    {
+      "kind": "psrr", "name": "supply", "netlist": "feedback.sp",
+      "source": "Vin", "probe": "v(out)", "period": "1u",
+      "frequencies": ["10k", "100k"], "limits": {"min_db": 6}
+    },
+    {
+      "kind": "soa", "name": "input", "netlist": "feedback.sp",
+      "devices": [
+        {"name": "supply", "voltage": "v(in)", "current": "i(Vin)",
+         "max_v": 13, "max_i": 12, "max_w": 144},
+        {"name": "choke", "voltage": "v(sw,out)", "current": "i(L1)",
+         "max_v": 15, "max_i": 12}
+      ]
+    }
+  ]
+}

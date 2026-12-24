@@ -23,9 +23,10 @@ mod noise;
 pub use noise::{NoiseOptions, TransientNoise};
 mod screening;
 pub use cell::Monodromy;
+pub(crate) use cell::Tone;
 pub use cell::{
     CellError, CellPath, CellTape, DefectEvaluator, ErrorLedger, Event, GuardId, LedgerWindow,
-    Uncertified,
+    TiePolicy, Uncertified,
 };
 pub use crossing::{CrossingDirection, CrossingSpec, TimingSensitivity};
 pub(crate) use screening::normal_tail;

@@ -5,12 +5,14 @@
     clippy::needless_late_init
 )]
 
+mod atan;
 mod exp;
 mod exp2;
 mod log;
+mod log1p;
 mod pow;
 
-pub(super) use {exp2::exp2, log::log, pow::pow};
+pub(super) use {atan::atan, exp2::exp2, log::log, log1p::log1p, pow::pow};
 
 pub(super) fn exp(x: f64) -> f64 {
     exp::exp::<false>(x)

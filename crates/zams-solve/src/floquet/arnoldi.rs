@@ -77,12 +77,11 @@ enum Selection {
     Full,
     TopEight,
     CheckedTopEight,
-    TopEightWithConjugates,
 }
 
 // The event map is real. QR can reverse a pair's order between meshes,
 // or interleave other modes of the same modulus. Match each member once.
-fn keep_conjugates(values: &mut Vec<Complex64>) {
+pub(super) fn keep_conjugates(values: &mut Vec<Complex64>) {
     if values.len() <= 8 {
         return;
     }
@@ -119,7 +118,6 @@ fn leading(h: Vec<Vec<Complex64>>, spectrum: Selection) -> Result<Vec<Complex64>
     match spectrum {
         Selection::Full => (),
         Selection::TopEight | Selection::CheckedTopEight => values.truncate(8),
-        Selection::TopEightWithConjugates => keep_conjugates(&mut values),
     }
     Ok(values)
 }
@@ -136,14 +134,15 @@ impl Monodromy {
         })
     }
 
-    pub(super) fn event_multipliers(&self) -> Result<Vec<Complex64>> {
+    pub(super) fn event_multipliers(&self) -> Result<(Vec<Complex64>, Option<f64>)> {
         let n = self.dimension();
-        let (m, spectrum) = if n <= 256 {
-            (n, Selection::Full)
-        } else {
-            (64, Selection::TopEightWithConjugates)
-        };
-        Ok(arnoldi(n, n, m, spectrum, |v| self.apply(v))?.values)
+        if n > 256 {
+            return self.clustered();
+        }
+        Ok((
+            arnoldi(n, n, n, Selection::Full, |v| self.apply(v))?.values,
+            None,
+        ))
     }
 }
 

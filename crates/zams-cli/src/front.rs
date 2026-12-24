@@ -8523,17 +8523,21 @@ impl<'a> Expansion<'a> {
             }
             _ => return Err("expected .soa PROBE LIMIT or .soa PROBE limit=LIMIT".into()),
         };
-        let signal = crate::probe_core::Signal::parse(
-            &probe.to_ascii_lowercase(),
-            "tran",
-            &|n| scope.probe_node(n, &self.globals),
-            &|b| scope.path_to(b),
-        )?;
-        if let Some(layout) = self.layout.as_mut().filter(|layout| layout.fold) {
-            layout.outputs.signal(&signal.label(), str::to_owned);
+        let mut labels = vec![];
+        for term in probe.split('*') {
+            let signal = crate::probe_core::Signal::parse(
+                &term.to_ascii_lowercase(),
+                "tran",
+                &|n| scope.probe_node(n, &self.globals),
+                &|b| scope.path_to(b),
+            )?;
+            if let Some(layout) = self.layout.as_mut().filter(|layout| layout.fold) {
+                layout.outputs.signal(&signal.label(), str::to_owned);
+            }
+            labels.push(signal.label());
         }
         let mut monitor = crate::soa::Monitor::card(
-            signal.label(),
+            labels.join("*"),
             scope.value(limit, self.seed.named(&scope.path).named(args))?,
             assertion,
             kind,

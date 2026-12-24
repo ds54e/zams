@@ -164,8 +164,12 @@ impl super::DeckPlan<'_> {
                     ("pz", 't' | 'o') | ("sens" | "pss" | "pac", 't')
                 )
             };
-            let events = analysis == "pss"
-                && (flags.contains_key("--poincare") || flags.contains_key("--power-breakdown"));
+            // Forced PAC automatically selects event shooting on a transient
+            // mesh. Keep refusing switches for HB and decks without a mesh.
+            let events = (analysis == "pac" && forced && !hb && deck.tran.is_some())
+                || (analysis == "pss"
+                    && (flags.contains_key("--poincare")
+                        || flags.contains_key("--power-breakdown")));
             let check_switches =
                 matches!(analysis, "hb" | "hbmatch" | "pss" | "pac" | "pnoise") && !events;
             if analysis == "pz" {

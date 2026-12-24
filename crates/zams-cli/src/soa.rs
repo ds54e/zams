@@ -22,6 +22,28 @@ pub(super) struct Monitor {
     kind: Kind,
 }
 
+pub(crate) fn stress(
+    deck: &LoadedDeck,
+    c: &Circuit,
+    probe: &str,
+    limit: f64,
+) -> Result<zams_solve::SoaStress> {
+    let (a, times) = if let Some((v, i)) = probe.split_once('*') {
+        if !v.to_ascii_lowercase().starts_with("v(") || !i.to_ascii_lowercase().starts_with("i(") {
+            return Err("power stress requires v(p,n)*i(branch)".into());
+        }
+        (v, Some(deck.resolve_pair(i, c)?))
+    } else {
+        (probe, None)
+    };
+    Ok(zams_solve::SoaStress {
+        pair: deck.resolve_pair(a, c)?,
+        times,
+        limit,
+        signed: false,
+    })
+}
+
 impl Monitor {
     pub fn new(probe: String, limit: f64) -> Result<Self> {
         Self::card(probe, limit, false, "limit")
@@ -105,8 +127,8 @@ Use .assert EXPR LIMIT for mandatory checks (also max=V or min=V).
 --aging FILE --thermal-history FILE compares fresh and aged stresses.
 BTI recovery is unmodeled. See docs/reliability.md for parameters and units.
 Use .soa EXPR LIMIT cards or override them with command-line pairs in order.
-EXPR is v(p,n), v(p) or i(branch). Each limit applies to the absolute peak
-over .tran in volts or amperes. Only a peak strictly above its limit violates.
+EXPR is v(p,n), v(p), i(branch) or v(p,n)*i(branch). Limits apply to the absolute
+peak in V, A or W. --json checks include peak t_s and dwell_s above the limit. Only a peak strictly above its limit violates.
 One monitor prints a JSON object. Multiple monitors print an ordered JSON array."
         )?;
         return Ok(());
@@ -198,7 +220,7 @@ pub(super) fn validate_assertions(
                 crate::front::located_at(origin, ".assert or .biaschk requires .tran").into(),
             );
         }
-        deck.resolve_pair(&monitor.probe, circuit)
+        stress(deck, circuit, &monitor.probe, monitor.limit)
             .map_err(|e| crate::front::located_at(origin, e))?;
     }
     Ok(())
@@ -277,20 +299,25 @@ fn evaluate<'a>(
     let mut pairs = monitors
         .iter()
         .map(|m| {
-            let (p, n) = deck.resolve_pair(&m.probe, &c)?;
-            Ok(if m.kind == Kind::Min {
-                (n, p, true)
-            } else {
-                (p, n, m.kind == Kind::Max)
-            })
+            let mut spec = stress(deck, &c, &m.probe, m.limit)?;
+            spec.signed = m.kind != Kind::Absolute;
+            if m.kind == Kind::Min {
+                spec.pair = (spec.pair.1, spec.pair.0);
+                spec.limit = -m.limit;
+            }
+            Ok(spec)
         })
         .collect::<Result<Vec<_>>>()?;
     // Resolution belongs to the stress trajectory even without .assert.
     // Keep these internal peaks out of the requested monitor reports.
     if let Some(a) = &aging {
-        pairs.push((a.voltage.0, a.voltage.1, false));
-        if let Some((p, n)) = a.current {
-            pairs.push((p, n, false));
+        for pair in std::iter::once(a.voltage).chain(a.current) {
+            pairs.push(zams_solve::SoaStress {
+                pair,
+                times: None,
+                limit: f64::INFINITY,
+                signed: false,
+            });
         }
     }
     let resistances = deck.resistances(&c)?;
@@ -308,32 +335,29 @@ fn evaluate<'a>(
         resistances.advance(&mut sim, stop)?;
         sim.restore(&initial)?;
     }
-    let peaks = if aging.is_none() && pairs.iter().all(|p| !p.2) {
-        sim.peak_soa_batch(
-            &pairs.iter().map(|&(p, n, _)| (p, n)).collect::<Vec<_>>(),
-            stop,
-        )
-    } else {
-        sim.peak_soa_with(&pairs, stop, |step| {
+    let peaks = sim
+        .soa_stresses(&pairs, stop, |step| {
             if let Some(a) = aging.as_mut() {
                 a.accept(step)?;
             }
             Ok(())
         })
-    }
-    .map_err(crate::outcome::execution)?;
+        .map_err(crate::outcome::execution)?;
     if let Some(a) = aging {
-        a.time_resolved = peaks[monitors.len()..].iter().all(|p| p.time_resolved);
+        a.time_resolved = peaks[monitors.len()..].iter().all(|p| p.peak.time_resolved);
     }
     let mut failed = None;
     let reports = monitors
         .iter()
         .zip(peaks)
         .zip(pairs)
-        .map(|((m, mut peak), (p, n, _))| {
+        .map(|((m, reading), spec)| {
+            let mut peak = reading.peak;
+            let (p, n) = spec.pair;
             // A rail bound can settle a loose limit without claiming that the
             // sampled peak itself is resolved (e.g. for aging calculations).
             let bounded = !peak.time_resolved
+                && spec.times.is_none()
                 && dc_start
                 && sim
                     .circuit
@@ -355,7 +379,16 @@ fn evaluate<'a>(
                 exit,
             );
             check.binding = m.assertion || !matches!(scope, Scope::Batch(_));
-            check.unit = Some(if m.probe.starts_with('i') { "A" } else { "V" });
+            check.t_s = Some(peak.time);
+            check.dwell = Some(reading.dwell_s);
+            check.object = Some(m.probe.clone());
+            check.unit = Some(if m.probe.contains('*') {
+                "W"
+            } else if m.probe.to_ascii_lowercase().starts_with('i') {
+                "A"
+            } else {
+                "V"
+            });
             check.value = Some(peak.value);
             if m.kind == Kind::Min {
                 check.min = Some(m.limit)

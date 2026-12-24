@@ -51,11 +51,18 @@ impl Exit {
         }
     }
     pub fn error(self, message: impl ToString) -> Box<dyn std::error::Error> {
-        Box::new(CliError(self, message.to_string()))
+        self.error_with_hint(message, None)
+    }
+    pub fn error_with_hint(
+        self,
+        message: impl ToString,
+        hint: Option<&'static str>,
+    ) -> Box<dyn std::error::Error> {
+        Box::new(CliError(self, message.to_string(), hint))
     }
 }
 #[derive(Debug)]
-pub struct CliError(pub Exit, String);
+pub struct CliError(pub Exit, String, Option<&'static str>);
 impl std::fmt::Display for CliError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.1)
@@ -123,6 +130,7 @@ pub struct Check {
     pub point: Option<usize>,
     pub object: Option<String>,
     pub t_s: Option<f64>,
+    pub dwell: Option<f64>,
     pub reason: Option<String>,
 }
 impl Check {
@@ -141,6 +149,7 @@ impl Check {
             point: None,
             object: None,
             t_s: None,
+            dwell: None,
             reason: None,
         }
     }
@@ -150,7 +159,7 @@ impl Check {
             .uncertainty
             .map_or(String::new(), |u| format!(",\"uncertainty_s\":{u}"));
         format!(
-            r#"{{"name":{},"kind":{},"status":"{}","binding":{},"value":{},"unit":{},"min":{},"max":{},"margin":{},"point":{},"t_s":{},"object":{},"reason":{}{uncertainty}}}"#,
+            r#"{{"name":{},"kind":{},"status":"{}","binding":{},"value":{},"unit":{},"min":{},"max":{},"margin":{},"point":{},"t_s":{},"object":{},"reason":{}{uncertainty}{}}}"#,
             quoted(&self.name),
             quoted(self.kind),
             self.exit.status(true),
@@ -163,7 +172,9 @@ impl Check {
             self.point.map_or("null".into(), |v| v.to_string()),
             n(self.t_s),
             self.object.as_deref().map_or("null".into(), quoted),
-            self.reason.as_deref().map_or("null".into(), quoted)
+            self.reason.as_deref().map_or("null".into(), quoted),
+            self.dwell
+                .map_or_else(String::new, |v| format!(",\"dwell_s\":{}", n(Some(v))))
         )
     }
 }
@@ -223,10 +234,17 @@ impl Outcome {
             self.exit = self.exit.merge(e.exit);
             self.diagnostics.push(format!(r#"{{"code":{},"severity":"error","file":{},"line":{},"object":{},"t_s":null,"message":{},"hint":{}}}"#,quoted(e.code),quoted(&e.file),e.line,quoted(&e.object),quoted(&e.message),quoted(e.hint)));
         } else {
-            self.record(classify(e), &e.to_string());
+            self.record_cli_error(classify(e), e);
         }
     }
     pub fn record(&mut self, exit: Exit, message: &str) {
+        self.record_with_hint(exit, message, None);
+    }
+    pub fn record_cli_error(&mut self, exit: Exit, error: &(dyn std::error::Error + 'static)) {
+        let hint = error.downcast_ref::<CliError>().and_then(|e| e.2);
+        self.record_with_hint(exit, &error.to_string(), hint);
+    }
+    fn record_with_hint(&mut self, exit: Exit, message: &str, hint: Option<&str>) {
         self.exit = self.exit.merge(exit);
         let code = match exit {
             Exit::Fail => "FAIL",
@@ -238,7 +256,15 @@ impl Outcome {
             Exit::Inconclusive => "INCONCLUSIVE",
             Exit::Ok => return,
         };
-        self.diagnostic(code, "error", message)
+        self.diagnostic_at(
+            code,
+            "error",
+            Located {
+                hint,
+                ..Default::default()
+            },
+            message,
+        )
     }
 }
 struct Invocation {
@@ -271,6 +297,11 @@ pub fn phase(e: Exit) {
 pub fn classify(e: &(dyn std::error::Error + 'static)) -> Exit {
     if e.to_string().contains("UNSUPPORTED_VAMS ") {
         return Exit::Input;
+    }
+    // A measured Floquet violation is a failed check even when its
+    // diagnostic also carries the generic unstable-orbit reason code.
+    if matches!(e.downcast_ref::<CliError>(), Some(CliError(Exit::Fail, ..))) {
+        return Exit::Fail;
     }
     if let Some((stability, _)) = crate::orbit_diagnostic(&e.to_string()) {
         return if stability == "UNSTABLE" {

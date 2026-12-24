@@ -146,7 +146,7 @@ phase-noise table. The separate LC example exercises the HB cross-check.
 | `ac` | Deck phasors and `.ac` or unit excitation `--source Vin`. Choose `--start HZ` alone or add `--stop HZ --points N --scale log` | Complex voltage or current. `--xf` selects transfer functions and `--pz` poles and zeros |
 | `noise` | `.noise V(out) Vin dec 10 1 1meg` or override `--probe 'v(out)' --source Vin` and frequency grid | Output PSD in V²/Hz. Input PSD in V²/Hz or A²/Hz according to source |
 | `stb` | Insert zero-volt series source Vprobe and `.stb Vprobe DEC 20 1 1meg` | Directed double injection. Missing crossing leaves the corresponding margin empty |
-| `stb --periodic --period T` | Forced TR-BDF2 orbit. Full spectrum through 64 MNA unknowns, then eight leading roots with Arnoldi residuals. Dense fallback through 512 | Check Tian sideband-zero margins and closed-loop Floquet multipliers. Marginal or growing modes coupled to the grounded probe invalidate it |
+| `stb --periodic --period T` | Forced TR-BDF2 orbit. For smooth circuits, full spectrum through 64 MNA unknowns, then eight leading roots with Arnoldi residuals. Dense fallback through 512 | Check Tian sideband-zero margins and closed-loop Floquet multipliers. Marginal or growing modes coupled to the grounded probe invalidate it |
 
 Use `zams stb --loops amp.sp --json` for automatic Tian probes. The search looks for cycles through E/G voltage controls, MOS gates (including OSDI M and N instances) and BJT bases at the operating point. Feedback controls at one node share a probe, including a MOS gate and the input of a voltage buffer. MOS gates linked through passive components, including capacitors, can share a probe even when their drains are separate. Capacitors between two driven outputs can provide Miller compensation, so the search excludes them when grouping inputs and retains them in the measured circuit. The probe splits a shared gate or the common feed to individual gate impedances, including parallel bypass capacitors. If a passive path still connects the feed to a gate around the probe, or the gate network has no common break, the group is reported under `not_analyzed`. Passive meshes alone yield no probes. Behavioral sources, current controls and passive feedback paths from drain to source or collector to emitter are reported as unsupported. Hidden device controls can still leave loops undiscovered. The frequency grid comes from CLI overrides, `.stb`, `.ac` or 1 Hz to 1 THz with 100 intervals per decade. Null margins indicate missing crossings. `--max-loops` defaults to 32. Skipped probes appear under `not_analyzed` and give exit 5.
 
@@ -189,6 +189,18 @@ For HB IP3 choose at least two harmonics and avoid overlapping sidebands. For sh
 ### Event shooting and cycle energy
 
 See [event shooting and cycle energy](oscillators.md#event-shooting-and-cycle-energy) for `pss --poincare` and `--power-breakdown`. The [oscillator guide](oscillators.md) covers HB trim, phase noise, Allan deviation, yield, threshold jitter, EM tanks and pulling.
+
+Run `zams pss --poincare --netlist buck.sp --period 10u --probe 'v(out)'`
+on a fixed BE or TR-BDF2 mesh. For autonomous operation use `--section 0,high`
+for switch zero turning on or `0,low` for off. Land within four estimated
+periods. Both grids must pass Floquet stability.
+
+Use `--power-breakdown` for signed energy CSV or JSON (positive into devices).
+Both grids must balance to 0.1% of delivered energy. Rows must agree to
+0.1% of their largest component plus one millionth of delivered energy.
+Reduce the maximum step on failure. Zero on-resistance is unsupported.
+
+See [Switching converters and PMIC checks](pmic.md) for stepped-sine FRA, event PAC and PSTB, and PMIC manifests.
 
 ## Sensitivity
 

@@ -1,9 +1,10 @@
-# Deterministic math for PSP103
+# Deterministic math for PSP103 and BSIM4
 
-This cdylib supplies the five unversioned binary64 C functions imported by
-OpenVAF's PSP103 model. On Linux, build it from the workspace root and opt in when launching
-the OSDI host. This example uses the default Cargo target directory and the
-StrongARM deck from a local OSDI bundle.
+This cdylib supplies the seven unversioned binary64 C functions imported by
+OpenVAF's PSP103 and BSIM4 OSDI models (`exp`, `exp2`, `floor`, `log`, `pow`,
+plus `atan` and `log1p` for BSIM4). On Linux, build it from the workspace root
+and opt in when launching the OSDI host. This example uses the default Cargo
+target directory and the StrongARM deck from a local OSDI bundle.
 
 ```sh
 cargo build --offline --release -p zams-detmath
@@ -18,8 +19,9 @@ the handle alive, then load the model. If the host links libm at startup, use
 `LD_PRELOAD` to establish the symbol order before the host starts.
 
 On Windows x64 MSVC, the same Cargo build produces `zams_detmath.dll`.
-Callers can resolve `exp`, `exp2`, `floor`, `log` and `pow` by name from its
-handle. Loading the DLL does not redirect existing Windows CRT imports.
+Callers can resolve `exp`, `exp2`, `floor`, `log`, `pow`, `atan` and `log1p`
+by name from its handle. Loading the DLL does not redirect existing Windows
+CRT imports.
 
 The kernels assume IEEE 754 round-to-nearest, ties-to-even with gradual underflow.
 They return canonical quiet NaNs and preserve signed zeros where required. The
@@ -50,9 +52,9 @@ the exports directly. It checks signed zeros and subnormal results bit for
 bit on 1 and 20 threads, including the call totals when counters are enabled.
 
 The optional `call-counts` feature exports
-`uint64_t zams_detmath_calls(uint32_t index)`. Indices 0 through 4 correspond to
-`exp`, `exp2`, `floor`, `log` and `pow`. The loader test uses counter deltas to
-verify each function's binding.
+`uint64_t zams_detmath_calls(uint32_t index)`. Indices 0 through 6 correspond to
+`exp`, `exp2`, `floor`, `log`, `pow`, `atan` and `log1p`. The loader test uses
+counter deltas to verify each function's binding.
 
 When `third_party/osdi/osdi/psp103.osdi` is present, the suite also starts a
 libm-linked host with `LD_PRELOAD`, initializes `PSP103VA` with junctions enabled,

@@ -21,6 +21,7 @@ docs/m58-small-decks.md
 docs/netlists.md
 docs/oscillators.md
 docs/pdk.md
+docs/pmic.md
 docs/provenance.md
 docs/reliability.md
 docs/roadmap.md

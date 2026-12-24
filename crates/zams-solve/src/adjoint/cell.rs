@@ -6,6 +6,7 @@ use timing::Timing;
 mod monodromy;
 pub use ledger::{DefectEvaluator, ErrorLedger, LedgerWindow, Uncertified};
 pub use monodromy::Monodromy;
+pub(crate) use monodromy::Tone;
 
 use super::{factor, stage_history, Bias, History, LuTemplatePool, ParamSpec, ScopedParam};
 use crate::{
@@ -51,8 +52,11 @@ pub struct CellPath {
     pub events: Vec<Event>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum CellError {
+    Unstable(crate::Complex64, f64),
+    Undecidable(crate::Complex64, f64),
+    AmbiguousTie(usize),
     /// First differing or ambiguous event, indexed in forward order.
     PathChanged(usize),
     /// The guard crossing is unresolved at this event.
@@ -69,6 +73,22 @@ impl From<AmsError> for CellError {
 impl fmt::Display for CellError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Unstable(v, d) | Self::Undecidable(v, d) => {
+                let status = if matches!(self, Self::Unstable(..)) {
+                    "UNSTABLE"
+                } else {
+                    "UNDECIDABLE"
+                };
+                write!(
+                    f,
+                    "{status} lambda={:.10e}{:+.10e}i delta={d:e}",
+                    v.re, v.im
+                )
+            }
+            Self::AmbiguousTie(i) => write!(
+                f,
+                "coincident guards at event {i} have unresolved order, add dead time"
+            ),
             Self::PathChanged(i) => write!(f, "path changed at event {i}"),
             Self::Grazing(i) => write!(f, "grazing at event {i}"),
             Self::SingularProjection => write!(f, "singular jump projection"),
@@ -85,8 +105,25 @@ struct Point {
     x: Arc<[f64]>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TiePolicy {
+    Strict,
+    // Preserve all decisions but share a mesh point at coincident guards.
+    Commuting,
+}
+
+#[derive(Clone)]
+struct Tie {
+    event: usize,
+    normal: Vec<(Node, f64)>,
+    // Change from turning just this contact. Pinned ties need no correction
+    // unless the PAC drive separates their times.
+    change: Option<(Vec<f64>, Vec<f64>)>,
+}
+
 #[derive(Clone)]
 struct Guard {
+    ties: Vec<Tie>,
     event: usize,
     normal: Vec<(Node, f64)>,
     resolution: f64,
@@ -227,7 +264,17 @@ impl CellTape {
         clocks: &[f64],
         mut drive: impl FnMut(usize, &Simulator) -> Vec<(usize, bool)>,
     ) -> Result<Self> {
-        Self::record_inner(sim, until, clocks, &mut drive, false, None)
+        Self::record_with(sim, until, clocks, &mut drive, TiePolicy::Strict)
+    }
+
+    pub fn record_with(
+        sim: &mut Simulator,
+        until: f64,
+        clocks: &[f64],
+        mut drive: impl FnMut(usize, &Simulator) -> Vec<(usize, bool)>,
+        policy: TiePolicy,
+    ) -> Result<Self> {
+        Self::record_inner(sim, until, clocks, &mut drive, false, None, policy)
     }
 
     /// Stop on the right side of the next specified autonomous landing.
@@ -237,6 +284,16 @@ impl CellTape {
         until: f64,
         id: GuardId,
         level: Logic,
+    ) -> Result<Self> {
+        Self::section_with(sim, until, id, level, TiePolicy::Strict)
+    }
+
+    pub(crate) fn section_with(
+        sim: &mut Simulator,
+        until: f64,
+        id: GuardId,
+        level: Logic,
+        policy: TiePolicy,
     ) -> Result<Self> {
         if !sim.circuit.autonomous_after(sim.time) || !matches!(level, Logic::High | Logic::Low) {
             return Err(error("section requires autonomous forcing and a binary edge").into());
@@ -248,6 +305,7 @@ impl CellTape {
             &mut |_, _| vec![],
             false,
             Some(Event::Guard { id, level }),
+            policy,
         )
     }
 
@@ -303,6 +361,7 @@ impl CellTape {
         drive: &mut impl FnMut(usize, &Simulator) -> Vec<(usize, bool)>,
         ledger: bool,
         section: Option<Event>,
+        policy: TiePolicy,
     ) -> Result<Self> {
         if !until.is_finite()
             || until <= sim.time
@@ -342,7 +401,7 @@ impl CellTape {
         for (tick, end) in clocks.iter().copied().chain([until]).enumerate() {
             while sim.time < end {
                 let index = tape.path.events.len();
-                moving_start = tape.record_step(sim, end, moving_start, ledger)?;
+                moving_start = tape.record_step(sim, end, moving_start, ledger, policy)?;
                 if let Some(target) = &section {
                     if tape.path.events[index..].contains(target) {
                         if !tape.segments.iter().rev().take(2).any(|seg| {
@@ -373,6 +432,7 @@ impl CellTape {
         end: f64,
         moving_start: bool,
         ledger: bool,
+        policy: TiePolicy,
     ) -> Result<bool> {
         let segment = self.segments.last_mut().unwrap();
         let c = &segment.circuit;
@@ -393,7 +453,7 @@ impl CellTape {
         if left_guards.iter().any(|g| g.grazing(&s, sim.config.atol)) {
             return Err(CellError::Grazing(index));
         }
-        let (guard, observed) = landing(c, sim, &s, edges, index)?;
+        let (guard, observed) = landing(c, sim, &s, edges, index, policy)?;
         let jumped = !sim.circuit.same_devices(c);
         let fixed = s.end == end || c.is_corner(s.end);
         if (jumped && guard.is_none()) || (fixed && guard.is_some()) {
@@ -678,6 +738,15 @@ impl CellTape {
         pool: &mut LuTemplatePool,
     ) -> Result<Vec<f64>> {
         self.check_path(expected)?;
+        if let Some(g) = self
+            .segments
+            .iter()
+            .flat_map(|seg| &seg.steps)
+            .filter_map(|s| s.guard.as_ref())
+            .find(|g| !g.ties.is_empty())
+        {
+            return Err(CellError::AmbiguousTie(g.event));
+        }
         if objective.len() != self.segments[0].start.x.len()
             || !objective.iter().all(|v| v.is_finite())
         {
@@ -737,16 +806,94 @@ impl CellTape {
     }
 }
 
+// For independent contacts the two saltation products agree if each
+// leaves the other guard and rate unchanged and their flow jumps add.
+// Check both intermediate projections, including algebraic outputs (PAC).
+fn commuting_change(
+    c: &Circuit,
+    sim: &Simulator,
+    s: &DenseStep,
+    first: usize,
+    second: usize,
+) -> Result<Option<(Vec<f64>, Vec<f64>)>> {
+    use crate::sparse_lu::SparseLuBackend;
+    let t = s.end;
+    let left = &s.last;
+    let state = |c: &Circuit, x: &[f64]| -> Result<_> {
+        let f = c.flow(t, x)?;
+        let (m, rows) = c.jump_linearization(t, x)?;
+        let (ft, qt) = time_partials(c, &Point { t, x: x.into() }, t - s.start)?;
+        let mut v = ft;
+        for i in rows {
+            v[i] = qt[i] + f[i];
+        }
+        factor(&m)?.solve(&mut v, &mut vec![0.; x.len()]);
+        Ok((f, v))
+    };
+    let (base, velocity) = state(c, left)?;
+    let mut dx: Vec<_> = sim.x.iter().zip(left.iter()).map(|(r, l)| r - l).collect();
+    let mut df: Vec<_> = sim
+        .circuit
+        .flow(t, &sim.x)?
+        .iter()
+        .zip(&base)
+        .map(|(r, l)| r - l)
+        .collect();
+    let mut scale_x = vec![0.; left.len()];
+    let mut scale_f = scale_x.clone();
+    let mut change = None;
+    for (i, j) in [(first, second), (second, first)] {
+        let mut mid = c.clone();
+        mid.runtime_switch_mut(i).on = !c.switches[i].on;
+        let x = mid.solve_consistent_ic_at_jump(t, left, &sim.config.backend)?;
+        let (f, v) = state(&mid, &x)?;
+        let (p, n) = c.switches[j].discrete_control().unwrap();
+        let g = |x: &[f64]| crate::voltage(x, p) - crate::voltage(x, n);
+        if (g(&x) - g(left)).abs() > 1e-10 * (1. + g(left).abs())
+            || (g(&v) - g(&velocity)).abs() > 1e-8 * g(&velocity).abs()
+        {
+            return Ok(None);
+        }
+        let mut xdiff = vec![];
+        let mut fdiff = vec![];
+        for k in 0..x.len() {
+            let a = x[k] - left[k];
+            let b = f[k] - base[k];
+            dx[k] -= a;
+            df[k] -= b;
+            scale_x[k] += a.abs();
+            scale_f[k] += b.abs();
+            xdiff.push(a);
+            fdiff.push(b);
+        }
+        change = Some((xdiff, fdiff));
+    }
+    if dx
+        .iter()
+        .zip(scale_x)
+        .chain(df.iter().zip(scale_f))
+        .any(|(d, a)| d.abs() > 1e-10 * (1. + a))
+    {
+        return Ok(None);
+    }
+    Ok(change)
+}
+
 fn landing(
     c: &Circuit,
     sim: &Simulator,
     s: &DenseStep,
     edges: Vec<crate::Crossing>,
     index: usize,
+    policy: TiePolicy,
 ) -> Result<(Option<Guard>, Vec<Event>)> {
-    let mut guard = None;
+    let mut guard: Option<Guard> = None;
     let mut observed = vec![];
-    if edges.windows(2).any(|w| w[0].time == w[1].time) {
+    let pinned = |normal: &[(Node, f64)]| {
+        let pins = c.pinned_supplies(s.first.len());
+        normal.iter().all(|(p, _)| *p == GROUND || pins[p.0])
+    };
+    if policy == TiePolicy::Strict && edges.windows(2).any(|w| w[0].time == w[1].time) {
         return Err(CellError::PathChanged(index));
     }
     for edge in edges {
@@ -766,8 +913,7 @@ fn landing(
                         .into_iter()
                         .any(|u| 2. * p.a * u + p.b > 0. && s.time_at(u) == edge.time)
             });
-            if guard.is_some()
-                || recovery
+            if recovery
                 || (edge.time - s.end).abs() > 1e-12 * (s.end - s.start)
                 || g.tx != 0.
                 || !matches!(edge.value, Logic::High | Logic::Low)
@@ -789,11 +935,27 @@ fn landing(
                 }
                 _ => return Err(error("cell tape requires an affine landing guard").into()),
             }
-            guard = Some(Guard {
-                event: index + observed.len(),
-                normal,
-                resolution: sim.config.atol,
-            });
+            let event = index + observed.len();
+            if let Some(g) = &mut guard {
+                if policy == TiePolicy::Strict {
+                    return Err(CellError::PathChanged(index));
+                }
+                if !pinned(&g.normal) || !pinned(&normal) {
+                    return Err(CellError::AmbiguousTie(event));
+                }
+                g.ties.push(Tie {
+                    event,
+                    normal,
+                    change: None,
+                });
+            } else {
+                guard = Some(Guard {
+                    event,
+                    normal,
+                    resolution: sim.config.atol,
+                    ties: vec![],
+                });
+            }
         }
         observed.push(Event::Guard {
             id,
@@ -802,7 +964,7 @@ fn landing(
     }
 
     let mut surface = None;
-    let pinned = sim.event_shooting.then(|| c.pinned_supplies(s.last.len()));
+
     for (i, sw) in c.switches.iter().enumerate() {
         let Some((p, n)) = sw.discrete_control() else {
             continue;
@@ -823,8 +985,11 @@ fn landing(
             // the same affine surface. Retain both decisions in the path.
             // The transient root finder stops within eight absolute-time
             // ulps. On a long run the corresponding voltage can exceed atol.
-            let rounding = (if sim.event_shooting { 64. } else { 8. })
-                * f64::EPSILON
+            let rounding = (if policy == TiePolicy::Strict {
+                8.
+            } else {
+                (sim.stats.accepted as f64 + 1.).max(1024.)
+            }) * f64::EPSILON
                 * s.end.abs()
                 * (2. * poly.a + poly.b).abs()
                 / (s.end - s.start);
@@ -837,23 +1002,55 @@ fn landing(
             {
                 return Err(CellError::PathChanged(index + observed.len()));
             }
-            if guard.is_some() {
-                // Grounded independent reference sources have zero
-                // perturbation. Compare normals after eliminating them.
+            if let Some(g) = &mut guard {
+                // Independent references have zero perturbation in the autonomous
+                // solve. Keep distinct normals for PAC, which may drive a reference.
                 let equivalent = surface.is_some_and(|(a, b, _)| {
-                    pinned.as_ref().is_some_and(|fixed| {
+                    sim.event_shooting && {
+                        let fixed = c.pinned_supplies(s.last.len());
                         let free = |v: Node| if v == GROUND || fixed[v.0] { GROUND } else { v };
                         [free(a), free(b)] == [free(p), free(n)]
                             || [free(a), free(b)] == [free(n), free(p)]
-                    })
+                    }
                 });
-                if !equivalent && surface != Some((p, n, level)) && surface != Some((n, p, -level))
+                if !(equivalent && policy == TiePolicy::Strict)
+                    && surface != Some((p, n, level))
+                    && surface != Some((n, p, -level))
                 {
-                    return Err(CellError::PathChanged(index + observed.len()));
+                    let event = index + observed.len();
+                    if policy == TiePolicy::Strict {
+                        return Err(CellError::PathChanged(event));
+                    }
+                    let normal = vec![(p, 1.), (n, -1.)];
+                    let change = if equivalent || (pinned(&g.normal) && pinned(&normal)) {
+                        None
+                    } else if let Event::Guard {
+                        id: GuardId::Switch(first),
+                        ..
+                    } = observed[g.event - index]
+                    {
+                        if !g.ties.is_empty() {
+                            return Err(CellError::AmbiguousTie(event));
+                        }
+                        Some(
+                            commuting_change(c, sim, s, first, i)
+                                .ok()
+                                .flatten()
+                                .ok_or(CellError::AmbiguousTie(event))?,
+                        )
+                    } else {
+                        return Err(CellError::AmbiguousTie(event));
+                    };
+                    g.ties.push(Tie {
+                        event,
+                        normal,
+                        change,
+                    });
                 }
             } else {
                 surface = Some((p, n, level));
                 guard = Some(Guard {
+                    ties: vec![],
                     event: index + observed.len(),
                     normal: vec![(p, 1.), (n, -1.)],
                     resolution: sim.config.atol,

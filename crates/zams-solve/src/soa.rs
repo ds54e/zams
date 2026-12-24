@@ -27,42 +27,129 @@ impl SoaPeak {
 }
 
 #[derive(Clone, Copy)]
-struct Stress(Node, Node, bool);
+pub struct SoaStress {
+    pub pair: (Node, Node),
+    pub times: Option<(Node, Node)>,
+    pub signed: bool,
+    pub limit: f64,
+}
 
-impl Stress {
-    fn value(self, x: &[f64]) -> f64 {
-        voltage(x, self.0) - voltage(x, self.1)
+pub struct SoaReading {
+    pub peak: SoaPeak,
+    pub dwell_s: f64,
+}
+
+// Isolate real roots on [0,1] between successive derivative roots.
+// A product of two quadratic dense outputs has up to four crossings.
+fn evaluate(c: &[f64], u: f64) -> f64 {
+    c.iter().rev().fold(0., |p, a| p * u + a)
+}
+fn roots(c: &[f64]) -> Vec<f64> {
+    if c.len() <= 1 {
+        return vec![];
     }
+    if c.last() == Some(&0.) {
+        return roots(&c[..c.len() - 1]);
+    }
+    if c.len() == 2 {
+        let u = -c[0] / c[1];
+        return if u > 0. && u < 1. { vec![u] } else { vec![] };
+    }
+    let mut result = vec![];
+    let mut left = 0.;
+    for right in roots(&derivative(c)).into_iter().chain([1.]) {
+        let a = evaluate(c, left);
+        let b = evaluate(c, right);
+        if a == 0. && left > 0. {
+            result.push(left);
+        }
+        if a != 0. && b != 0. && a.is_sign_negative() != b.is_sign_negative() {
+            let (mut l, mut r) = (left, right);
+            for _ in 0..55 {
+                let m = 0.5 * (l + r);
+                if evaluate(c, m).is_sign_negative() == a.is_sign_negative() {
+                    l = m;
+                } else {
+                    r = m;
+                }
+            }
+            result.push(0.5 * (l + r));
+        }
+        left = right;
+    }
+    result
+}
+fn derivative(c: &[f64]) -> Vec<f64> {
+    c.iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, a)| *a * i as f64)
+        .collect()
+}
 
-    fn candidate(self, s: &DenseStep, middle: f64, peak: SoaPeak) -> Result<Option<f64>> {
-        let poly = Quadratic::through(self.value(&s.first), middle, self.value(&s.last), s.middle);
-        if ![poly.a, poly.b, poly.c].iter().all(|v| v.is_finite()) {
+impl SoaStress {
+    fn value(self, x: &[f64]) -> f64 {
+        let read = |(p, n)| voltage(x, p) - voltage(x, n);
+        read(self.pair) * self.times.map_or(1., read)
+    }
+    fn dense(self, s: &DenseStep, middle: &[f64], peak: SoaPeak) -> Result<(Vec<f64>, f64)> {
+        let poly = |(p, n)| {
+            let read = |x: &[f64]| voltage(x, p) - voltage(x, n);
+            let q = Quadratic::through(read(&s.first), read(middle), read(&s.last), s.middle);
+            [q.c, q.b, q.a]
+        };
+        let a = poly(self.pair);
+        let c = if let Some(pair) = self.times {
+            let mut c = vec![0.; 5];
+            for (j, b) in poly(pair).iter().enumerate() {
+                for (i, v) in a.iter().enumerate() {
+                    c[i + j] += v * b;
+                }
+            }
+            c
+        } else {
+            a.to_vec()
+        };
+        if c.iter().any(|v| !v.is_finite()) {
             return Err(error("non-finite SOA dense polynomial"));
         }
-        let u = -0.5 * poly.b / poly.a;
-        let t = s.time_at(u);
-        Ok((u > 0.
-            && u < 1.
-            && t > s.start
-            && t < s.end
-            && (if self.2 {
-                poly.at(u) > peak.value
-            } else {
-                poly.at(u).abs() > peak.value.abs()
-            }))
-        .then_some(t))
+        let score = |x: f64| if self.signed { x } else { x.abs() };
+        let candidates = roots(&derivative(&c))
+            .into_iter()
+            .filter(|&u| score(evaluate(&c, u)) > score(peak.value))
+            .map(|u| s.time_at(u))
+            .filter(|&t| t > s.start && t < s.end)
+            .collect();
+        let mut cuts = vec![0., 1.];
+        if self.limit.is_finite() {
+            let mut shifted = c.clone();
+            shifted[0] = c[0] - self.limit;
+            cuts.extend(roots(&shifted));
+            if !self.signed {
+                shifted[0] = c[0] + self.limit;
+                cuts.extend(roots(&shifted));
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        let fraction: f64 = cuts
+            .windows(2)
+            .filter(|w| score(evaluate(&c, 0.5 * (w[0] + w[1]))) > self.limit)
+            .map(|w| w[1] - w[0])
+            .sum();
+        Ok((candidates, fraction * (s.end - s.start)))
     }
 
     fn endpoints(self, right: &[f64], step: &DenseStep, peak: &mut SoaPeak) -> Result<()> {
-        peak.observe(step.start, self.value(&step.first), self.2)?;
-        peak.observe(step.end, self.value(&step.last), self.2)?;
+        peak.observe(step.start, self.value(&step.first), self.signed)?;
+        peak.observe(step.end, self.value(&step.last), self.signed)?;
         // A switch landing can have distinct left and right limits.
-        peak.observe(step.end, self.value(right), self.2)
+        peak.observe(step.end, self.value(right), self.signed)
     }
 }
 
 struct Monitor {
-    stress: Stress,
+    stress: SoaStress,
+    dwell_s: f64,
     peak: SoaPeak,
 }
 
@@ -73,7 +160,7 @@ impl Monitor {
             self.peak.observe(
                 step.time_at(step.middle),
                 self.stress.value(&step.stage),
-                self.stress.2,
+                self.stress.signed,
             )?;
         }
         Ok(())
@@ -111,10 +198,39 @@ impl Simulator {
         stop: f64,
         mut accepted: impl FnMut(&DenseStep) -> Result<()>,
     ) -> Result<Vec<SoaPeak>> {
+        let specs: Vec<_> = probes
+            .iter()
+            .map(|&(p, n, signed)| SoaStress {
+                pair: (p, n),
+                times: None,
+                signed,
+                limit: f64::INFINITY,
+            })
+            .collect();
+        Ok(self
+            .soa_stresses(&specs, stop, &mut accepted)?
+            .into_iter()
+            .map(|m| m.peak)
+            .collect())
+    }
+
+    /// Dwell uses only the primary accepted path. Private refinements
+    /// and replays contribute verified peaks without double counting time.
+    pub fn soa_stresses(
+        &mut self,
+        probes: &[SoaStress],
+        stop: f64,
+        mut accepted: impl FnMut(&DenseStep) -> Result<()>,
+    ) -> Result<Vec<SoaReading>> {
         let invalid = |v: Node| v != GROUND && v.0 >= self.x.len();
         if !stop.is_finite()
             || stop < self.time
-            || probes.iter().any(|&(p, n, _)| invalid(p) || invalid(n))
+            || probes.iter().any(|s| {
+                s.limit.is_nan()
+                    || std::iter::once(s.pair)
+                        .chain(s.times)
+                        .any(|(p, n)| invalid(p) || invalid(n))
+            })
         {
             return Err(error("invalid SOA interval or monitor node"));
         }
@@ -128,15 +244,24 @@ impl Simulator {
         let opaque = stop > self.time && self.circuit.has_opaque_time_law();
         let prescribed = driven.then(|| self.circuit.prescribed_stresses());
         let mut monitors = Vec::with_capacity(probes.len());
-        for &(p, n, signed) in probes {
-            let stress = Stress(p, n, signed);
+        for &stress in probes {
+            let signed = stress.signed;
             let mut peak = SoaPeak {
                 time: self.time,
                 value: stress.value(&self.x),
-                time_resolved: !opaque && prescribed.as_ref().is_none_or(|fixed| fixed(p, n)),
+                time_resolved: !opaque
+                    && prescribed.as_ref().is_none_or(|fixed| {
+                        std::iter::once(stress.pair)
+                            .chain(stress.times)
+                            .all(|(p, n)| fixed(p, n))
+                    }),
             };
             peak.observe(self.time, stress.value(&self.x), signed)?;
-            monitors.push(Monitor { stress, peak });
+            monitors.push(Monitor {
+                stress,
+                peak,
+                dwell_s: 0.,
+            });
         }
         // A DC-only deck can also move away from its initial bias. Keep
         // the component analysis authoritative for independent driven islands.
@@ -154,12 +279,18 @@ impl Simulator {
                 })?;
             }
         }
+        // Refinement contributes peaks, but dwell belongs to the primary mesh.
+        for m in &mut monitors {
+            m.dwell_s = 0.;
+        }
         let active = self.peaks_on_mesh(&mut monitors, stop, f64::INFINITY, &mut accepted)?;
         if let Some(mark) = mark.filter(|_| driven || (check_motion && active)) {
             if !driven {
                 let fixed = self.circuit.prescribed_stresses();
                 for m in &mut monitors {
-                    m.peak.time_resolved &= fixed(m.stress.0, m.stress.1);
+                    m.peak.time_resolved &= std::iter::once(m.stress.pair)
+                        .chain(m.stress.times)
+                        .all(|(p, n)| fixed(p, n));
                 }
             }
             if monitors.iter().any(|m| !m.peak.time_resolved) {
@@ -173,7 +304,13 @@ impl Simulator {
                 })?;
             }
         }
-        Ok(monitors.into_iter().map(|m| m.peak).collect())
+        Ok(monitors
+            .into_iter()
+            .map(|m| SoaReading {
+                peak: m.peak,
+                dwell_s: m.dwell_s,
+            })
+            .collect())
     }
 
     fn peaks_on_mesh(
@@ -204,7 +341,7 @@ impl Simulator {
                     )?;
                     for m in monitors.iter_mut() {
                         m.peak
-                            .observe(sim.time, m.stress.value(&sim.x), m.stress.2)?;
+                            .observe(sim.time, m.stress.value(&sim.x), m.stress.signed)?;
                     }
                     Ok(())
                 })?;
@@ -244,24 +381,25 @@ impl Simulator {
                 };
             let middle = half.as_deref().unwrap_or(&step.stage);
             for m in monitors.iter_mut() {
-                let Some(t) = m.stress.candidate(&step, m.stress.value(middle), m.peak)? else {
-                    continue;
-                };
-                self.with_isolated_replay(&left, &mut scratch, |sim| {
-                    // Split the longer side to avoid a nearly zero DAE step
-                    // when the vertex is within a few ulps of the midpoint.
-                    let split = if t < midpoint {
-                        t + 0.5 * (step.end - t)
-                    } else if t > midpoint {
-                        step.start + 0.5 * (t - step.start)
-                    } else {
-                        t
-                    };
-                    for boundary in [split.min(t), split.max(t), step.end] {
-                        sim.observe_to(boundary, std::slice::from_mut(m))?;
-                    }
-                    Ok(())
-                })?;
+                let (candidates, dwell) = m.stress.dense(&step, middle, m.peak)?;
+                m.dwell_s += dwell;
+                for t in candidates {
+                    self.with_isolated_replay(&left, &mut scratch, |sim| {
+                        // Split the longer side to avoid a nearly zero DAE step
+                        // when the vertex is within a few ulps of the midpoint.
+                        let split = if t < midpoint {
+                            t + 0.5 * (step.end - t)
+                        } else if t > midpoint {
+                            step.start + 0.5 * (t - step.start)
+                        } else {
+                            t
+                        };
+                        for boundary in [split.min(t), split.max(t), step.end] {
+                            sim.observe_to(boundary, std::slice::from_mut(m))?;
+                        }
+                        Ok(())
+                    })?;
+                }
             }
         }
         Ok(active)

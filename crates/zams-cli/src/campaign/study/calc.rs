@@ -296,6 +296,9 @@ pub(super) struct Settling<'a> {
 impl<'a> Settling<'a> {
     pub fn new(c: &'a Capture, first: f64) -> Self {
         let band = (c.target - c.initial).abs() * 2f64.powi(-(c.bits as i32 + 1));
+        Self::with_band(c, first, band)
+    }
+    pub fn with_band(c: &'a Capture, first: f64, band: f64) -> Self {
         Self {
             capture: c,
             band,

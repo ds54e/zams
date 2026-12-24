@@ -5307,12 +5307,17 @@ impl Simulator {
         }
     }
 
-    pub(crate) fn prepare_event_shooting(&mut self, factor: f64) {
-        self.event_shooting = true;
+    pub(crate) fn set_replay_step(&mut self, h: f64) {
+        self.config.max_step = h;
+        self.config.initial_step = h;
+        // A replay inherits the snapshot's proposal, even on a fixed mesh.
+        self.controller.next_h = h;
+    }
+
+    pub(crate) fn prepare_event_shooting(&mut self, factor: f64, snap_endpoints: bool) {
         self.config.adaptive = false;
-        self.config.max_step *= factor;
-        self.config.initial_step = self.config.max_step;
-        self.controller.next_h = self.config.max_step;
+        self.event_shooting = snap_endpoints;
+        self.set_replay_step(self.config.max_step * factor);
     }
 
     pub(crate) fn prepare_forced_shooting(&mut self, end: f64) {
@@ -6388,7 +6393,11 @@ impl Simulator {
             // A rounded endpoint can fall a few ulps before a threshold.
             // Leave room to isolate the crossing on the next step instead
             // of forming a charge difference across that tiny interval.
-            let slack = (64. * f64::EPSILON * end).min(0.01 * h);
+            let slack = if self.event_shooting {
+                self.endpoint_roundoff(end, h).min(0.01 * h)
+            } else {
+                (64. * f64::EPSILON * end).min(0.01 * h)
+            };
             let mut near_switch = false;
             for (i, sw) in self.circuit.switches.iter().enumerate() {
                 if let Some((p, n)) = sw.discrete_control() {
@@ -6549,7 +6558,7 @@ impl Simulator {
                         // rounded control lies just behind the surface.
                         let (p, n) = sw.discrete_control().unwrap();
                         let v = s.node_at(p, 1.) - s.node_at(n, 1.);
-                        sw.hysteresis = sw.hysteresis.max((v - sw.threshold).abs());
+                        sw.hysteresis = sw.hysteresis.max((v - sw.threshold).abs().next_up());
                     }
                 }
                 let changed = apply_assignments(

@@ -1,12 +1,18 @@
 //! Fixed-path Newton solves on one isolated strobe snapshot per mesh.
 use super::*;
-use crate::{adjoint::GuardId, Logic};
+use crate::{
+    adjoint::{GuardId, TiePolicy},
+    Logic,
+};
 use std::sync::Arc;
 
 type Section = Option<(GuardId, Logic)>;
 
 /// Only constructed after both closed cycles pass the stability gate.
 pub struct EventOrbit {
+    /// Larger of the two deflated power-norm estimates. None for a full spectrum.
+    pub remainder_estimate: Option<f64>,
+    pub(super) forced: bool,
     pub coarse: PeriodicOrbit,
     pub refined: PeriodicOrbit,
     pub multipliers: Vec<Complex64>,
@@ -22,11 +28,16 @@ struct Trial {
     endpoint: Arc<[f64]>,
 }
 
-fn record(sim: &mut Simulator, period: f64, section: &Section) -> Result<CellTape> {
+fn record(
+    sim: &mut Simulator,
+    period: f64,
+    section: &Section,
+    policy: TiePolicy,
+) -> Result<CellTape> {
     if let Some((id, level)) = section {
-        CellTape::record_to_section(sim, sim.time + 4. * period, id.clone(), *level)
+        CellTape::section_with(sim, sim.time + 4. * period, id.clone(), *level, policy)
     } else {
-        CellTape::record(sim, sim.time + period, &[], |_, _| vec![])
+        CellTape::record_with(sim, sim.time + period, &[], |_, _| vec![], policy)
     }
 }
 
@@ -59,24 +70,24 @@ impl PeriodicOrbit {
         let mut iterations = 0;
         let mut solve = |factor: f64| -> Result<_> {
             sim.with_isolated_replay(&mark, &mut None, |s| {
-                s.prepare_event_shooting(factor);
+                s.prepare_event_shooting(factor, !strobe);
                 Ok(shoot_grid(s, cfg, &section, &mut iterations, strobe))
             })?
         };
         // Refine both grids together. A local RHP mode only limits h,
         // never the verdict on the full cycle.
         let mut factor = 1.;
-        let (coarse, multipliers, refined, refined_multipliers, a, b) = loop {
+        let (coarse, multipliers, refined, refined_multipliers, a, b, ra, rb) = loop {
             let h = sim.config.max_step * factor;
             if factor < 1. / 1024. || h * 0.5 < sim.config.min_step {
                 return Err(error("UNDECIDABLE growth resolution budget exhausted").into());
             }
             if sim.circuit.growth_resolved(sim.time, &sim.x, h)? {
-                let (a, ma, ta) = solve(factor)?;
+                let (a, ma, ta, ra) = solve(factor)?;
                 if growth_resolved(&a)? {
-                    let (b, mb, tb) = solve(0.5 * factor)?;
+                    let (b, mb, tb, rb) = solve(0.5 * factor)?;
                     if growth_resolved(&b)? {
-                        break (a, ma, b, mb, ta, tb);
+                        break (a, ma, b, mb, ta, tb, ra, rb);
                     }
                 }
             }
@@ -92,6 +103,8 @@ impl PeriodicOrbit {
         }
         Ok((
             EventOrbit {
+                forced: section.is_none(),
+                remainder_estimate: ra.zip(rb).map(|(x, y)| x.max(y)),
                 coarse,
                 refined,
                 multipliers,
@@ -122,13 +135,19 @@ fn growth_resolved(orbit: &PeriodicOrbit) -> Result<bool> {
 }
 
 fn stability(coarse: &[Complex64], fine: &[Complex64], steps: usize) -> Result<()> {
-    if coarse.is_empty() || coarse.len() != fine.len() {
+    if coarse.is_empty() || fine.is_empty() {
         return Err(error("incomplete Floquet spectrum").into());
     }
     let mut uncertain = None;
     // Match in the complex plane so conjugate pairs may reverse sort order.
     let mut remaining = fine.to_vec();
     for &a in coarse {
+        if remaining.is_empty() {
+            if a.abs() >= 0.95 {
+                return Err(CellError::Undecidable(a, 1.));
+            }
+            break;
+        }
         let i = (0..remaining.len())
             .min_by(|&i, &j| {
                 (remaining[i] - a)
@@ -139,20 +158,24 @@ fn stability(coarse: &[Complex64], fine: &[Complex64], steps: usize) -> Result<(
         let b = remaining.swap_remove(i);
         let delta = (8. * f64::EPSILON * steps as f64).max((a - b).abs());
         for v in [a, b] {
-            let report = || format!("lambda={:.10e}{:+.10e}i delta={delta:e}", v.re, v.im);
             if v.abs() > 1. + delta {
-                return Err(error(format!("UNSTABLE {}", report())).into());
+                return Err(CellError::Unstable(v, delta));
             }
             if v.abs() >= 1. - delta && uncertain.is_none() {
-                uncertain = Some(report())
+                uncertain = Some(CellError::Undecidable(v, delta))
             }
         }
     }
+    if let Some(&v) = remaining.iter().find(|z| z.abs() >= 0.95) {
+        return Err(CellError::Undecidable(v, 1.));
+    }
     if let Some(msg) = uncertain {
-        return Err(error(format!("UNDECIDABLE {msg}")).into());
+        return Err(msg);
     }
     Ok(())
 }
+
+type GridSolution = (PeriodicOrbit, Vec<Complex64>, Option<CellTape>, Option<f64>);
 
 fn shoot_grid(
     sim: &mut Simulator,
@@ -160,7 +183,12 @@ fn shoot_grid(
     section: &Section,
     iterations: &mut usize,
     strobe: bool,
-) -> Result<(PeriodicOrbit, Vec<Complex64>, Option<CellTape>)> {
+) -> Result<GridSolution> {
+    let policy = if strobe {
+        TiePolicy::Strict
+    } else {
+        TiePolicy::Commuting
+    };
     let tol = WarmStart {
         period: cfg.period,
         max_periods: 1,
@@ -169,7 +197,7 @@ fn shoot_grid(
     };
     let mut periods = 0;
     if section.is_some() {
-        record(sim, cfg.period, section)?;
+        record(sim, cfg.period, section, policy)?;
         periods += 1;
     } else {
         if sim.time == 0. && sim.circuit.needs_pulse_startup() {
@@ -185,7 +213,7 @@ fn shoot_grid(
     for fallback in 0..=4 {
         if fallback > 0 {
             if section.is_some() {
-                record(sim, cfg.period, section)?;
+                record(sim, cfg.period, section, policy)?;
             } else {
                 sim.advance(sim.time + cfg.period)?;
             }
@@ -198,7 +226,7 @@ fn shoot_grid(
             sim.with_isolated_replay(&mark, &mut scratch, |s| {
                 s.x = x.clone();
                 Ok((|| -> Result<Trial> {
-                    let tape = record(s, cfg.period, section)?;
+                    let tape = record(s, cfg.period, section, policy)?;
                     if let Some(path) = expected {
                         tape.check_path(path)?;
                     }
@@ -261,7 +289,7 @@ fn shoot_grid(
                 },
             )?;
             if trial.orbit.closure_error <= 1. && dx.iter().all(|d| d.abs() <= 1.) {
-                let values = trial.map.event_multipliers()?;
+                let (values, estimate) = trial.map.event_multipliers()?;
                 // T is eliminated by landing on the section in each Newton trial.
                 // Move the seam to an existing interior mesh point so that the
                 // final time is independent of the last guard in the PPV solve.
@@ -282,7 +310,7 @@ fn shoot_grid(
                 } else {
                     None
                 };
-                return Ok((trial.orbit, values, tape));
+                return Ok((trial.orbit, values, tape, estimate));
             }
             if corrections >= cfg.max_newton {
                 return Err(error(format!(

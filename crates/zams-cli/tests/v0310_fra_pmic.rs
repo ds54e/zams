@@ -1,0 +1,545 @@
+use std::{fs, path::PathBuf, process::Command};
+use zams_solve::{linear::Backend, Complex64 as Z, XfSource};
+
+const LOOP: &str = "Bilateral two-port
+Rp p 0 1k
+Rn n 0 2k
+Cp p 0 10n
+Ccross p n 2n
+Gforward p 0 n 0 5m
+Greverse n 0 p 0 0.8m
+Vprobe p n 0
+Eret localret 0 p 0 0.25
+Edrv localdrv 0 n 0 0.5
+.stb Vprobe lin 3 1k 100k
+.end";
+const FEEDBACK: &str = include_str!("../../../scripts/pmic/feedback.sp");
+const POWER: &str = "power product
+Vin in 0 PWL(0 0 1u 1)
+Vtap in x 0
+R1 x 0 1
+Vref ref 0 1
+.tran 100n 1u
+.end";
+struct Bench(PathBuf);
+impl Bench {
+    fn new(name: &str) -> Self {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("pmic-{name}-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn put(&self, file: &str, text: &str) {
+        fs::write(self.0.join(file), text).unwrap();
+    }
+    fn run(&self, args: &[&str], code: i32) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{args:?} {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
+    }
+}
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn ratio(actual: Z, reference: Z, db: f64, deg: f64) {
+    let r = actual / reference;
+    assert!(
+        (20. * r.abs().log10()).abs() < db && r.im.atan2(r.re).to_degrees().abs() < deg,
+        "{actual:?} vs {reference:?}"
+    );
+}
+fn row(line: &str) -> Vec<f64> {
+    line.split(',').map(|v| v.parse().unwrap()).collect()
+}
+
+#[test]
+fn loaded_four_terminal_fra_matches_xf_tian_and_directed_stb() {
+    let b = Bench::new("loop");
+    b.put("loop.sp", LOOP);
+    let run = |n| {
+        b.run(
+            &[
+                "stb",
+                "--fra",
+                "--netlist",
+                "loop.sp",
+                "--threads",
+                n,
+                "--ret-ref",
+                "localret",
+                "--drv-ref",
+                "localdrv",
+            ],
+            0,
+        )
+    };
+    let table = run("1");
+    for n in ["2", "4", "8", "12", "20"] {
+        assert_eq!(table, run(n));
+    }
+    let parsed = zams_solve::parse_spice_str(LOOP, None).unwrap();
+    // SAFETY: local fixture contains only built-in controlled sources and RC stamps.
+    let c = unsafe { parsed.build_circuit() }.unwrap();
+    let grid = [1000., 50500., 100000.];
+    let xf = |name, reference| {
+        let pair = (
+            c.probe_node(name).unwrap(),
+            c.probe_node(reference).unwrap(),
+        );
+        c.xf_sweep(&grid, pair, &Backend::Auto).unwrap()
+    };
+    let (a, d) = (xf("p", "localret"), xf("n", "localdrv"));
+    let k = a
+        .sources
+        .iter()
+        .position(|v| matches!(v,XfSource::Voltage(s) if s.eq_ignore_ascii_case("vprobe")))
+        .unwrap();
+    let tian = c.stb_sweep(&grid, "vprobe", &Backend::Auto).unwrap();
+    let directed = c
+        .directed_stb_sweep(&grid, "vprobe", &Backend::Auto)
+        .unwrap();
+    assert_eq!(table.lines().count(), 4);
+    for (i, line) in table.lines().skip(1).enumerate() {
+        let r = row(line);
+        ratio(
+            Z::new(r[1], r[2]),
+            a.points[i].gains[k] * -1. / d.points[i].gains[k],
+            0.05,
+            0.3,
+        );
+        ratio(Z::new(r[3], r[4]), tian[i].return_ratio, 0.05, 0.3);
+        ratio(Z::new(r[5], r[6]), directed[i].return_ratio, 0.05, 0.3);
+    }
+}
+
+#[test]
+fn wide_lti_fra_resets_step_per_tone() {
+    use std::time::{Duration, Instant};
+    let b = Bench::new("wide");
+    let deck = LOOP
+        .replace("10n", "10p")
+        .replace("2n", "2p")
+        .replace("lin 3 1k 100k", "dec 1 1k 100meg");
+    b.put("wide.sp", &deck);
+    // Bound the regression itself: replaying 1 kHz at the 100 MHz step takes minutes.
+    let start = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&b.0)
+        .args(["stb", "--fra", "--netlist", "wide.sp", "--threads", "1"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() >= Duration::from_secs(5) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("1 kHz to 100 MHz FRA exceeded 5 s");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(table.lines().count(), 7);
+    for (i, line) in table.lines().skip(1).enumerate() {
+        let r = row(line);
+        let hz = 1e3 * 10_f64.powi(i as i32);
+        assert!((r[0] / hz - 1.).abs() < 1e-12);
+        // Exact two-port admittance, including the 2 pF bridge.
+        let w = std::f64::consts::TAU * hz;
+        let y11 = Z::new(1e-3, w * 12e-12);
+        let y12 = Z::new(5e-3, -w * 2e-12);
+        let y21 = Z::new(0.8e-3, -w * 2e-12);
+        let y22 = Z::new(0.5e-3, w * 2e-12);
+        ratio(Z::new(r[1], r[2]), (y12 + y22) / (y11 + y21), 0.05, 0.3);
+        ratio(Z::new(r[3], r[4]), (y12 + y21) / (y11 + y22), 0.05, 0.3);
+    }
+}
+
+#[test]
+fn switched_fra_lands_on_aligned_dead_time_edges() {
+    let b = Bench::new("dead-time");
+    for h in ["2.5", "5", "10"] {
+        b.put(
+            "dead.sp",
+            &format!(
+                "Dead-time buck with regulated input
+Vbias bias 0 12
+Ereg in bias ctrl 0 -1
+Vprobe out ctrl 0
+Rctrl ctrl 0 1k
+Vg g 0 pulse(0 1 90n 20n 20n 460n 1u)
+Vh h 0 pulse(1 0 70n 20n 20n 500n 1u)
+Shi in sw g 0 sm off
+Slo sw 0 h 0 sm on
+.model sm sw(ron=0.02 roff=1meg vt=0.5 vh=0)
+D1 0 sw dm
+.model dm d(is=1n rs=10m)
+L1 sw out 10u
+C1 out 0 1u
+Rload out 0 2
+.tran {h}n 100u
+.end"
+            ),
+        );
+        let table = b.run(
+            &[
+                "stb",
+                "--fra",
+                "--netlist",
+                "dead.sp",
+                "--period",
+                "1u",
+                "--probe",
+                "Vprobe",
+                "--start",
+                "100k",
+                "--fra-volts",
+                "20m",
+                "--fra-amps",
+                "2m",
+            ],
+            0,
+        );
+        let r = row(table.lines().nth(1).unwrap());
+        // ngspice-47, Gear at 0.25 ns, 100–120 us DFT with 10 mV and 1 mA injections.
+        ratio(
+            Z::new(r[1], r[2]),
+            Z::new(-0.07490166, -0.08256649),
+            0.5,
+            3.,
+        );
+        ratio(
+            Z::new(r[3], r[4]),
+            Z::new(-0.07580328, -0.08155846),
+            0.5,
+            3.,
+        );
+    }
+}
+
+#[test]
+fn ambiguous_switch_order_reports_dead_time_hint() {
+    let b = Bench::new("tie");
+    b.put(
+        "tie.sp",
+        "Order-dependent contacts with identical sensor filters
+V1 input 0 pulse(0 1 100n 100n 100n 400n 1u)
+R1 input a 1k
+C1 a 0 50p
+R2 input b 1k
+C2 b 0 50p
+V2 supply 0 1
+S1 supply x a 0 m off
+S2 x 0 b 0 m off
+Rx x 0 1k
+.model m sw(ron=1 roff=1meg vt=.5 vh=0)
+.tran 13n 100u
+.end",
+    );
+    let report = b.run(
+        &[
+            "pss",
+            "--poincare",
+            "--netlist",
+            "tie.sp",
+            "--period",
+            "1u",
+            "--probe",
+            "v(x)",
+            "--json",
+        ],
+        5,
+    );
+    assert!(report.contains(r#""hint":"Add dead time"#), "{report}");
+}
+
+#[test]
+fn switched_fra_sweep_is_identical_across_workers() {
+    let b = Bench::new("parallel");
+    b.put("buck.sp", FEEDBACK);
+    let sweep = |workers| {
+        b.run(
+            &[
+                "stb",
+                "--fra",
+                "--netlist",
+                "buck.sp",
+                "--period",
+                "1u",
+                "--probe",
+                "Vprobe",
+                "--start",
+                "100k",
+                "--stop",
+                "400k",
+                "--points",
+                "4",
+                "--scale",
+                "lin",
+                "--fra-volts",
+                "20m",
+                "--threads",
+                workers,
+            ],
+            0,
+        )
+    };
+    let table = sweep("1");
+    assert_eq!(table.lines().count(), 5);
+    for workers in ["2", "4", "8", "12", "20"] {
+        assert_eq!(table, sweep(workers));
+    }
+}
+
+#[test]
+fn switched_fra_coherent_window_and_alias_rejection() {
+    let b = Bench::new("switch");
+    b.put("buck.sp", FEEDBACK);
+    // Qualified stepped sine, see scripts/pmic/oracle.py.
+    for (f, re, im) in [
+        ("10k", 0.10974018, -0.03563877),
+        ("100k", -0.01867087, -0.01999532),
+        ("400k", -0.00181605, -0.00037272),
+        ("450k", -0.00144804, -0.00026042),
+    ] {
+        let s = b.run(
+            &[
+                "stb",
+                "--fra",
+                "--netlist",
+                "buck.sp",
+                "--period",
+                "1u",
+                "--probe",
+                "Vprobe",
+                "--start",
+                f,
+                "--fra-volts",
+                "20m",
+            ],
+            0,
+        );
+        let r = row(s.lines().nth(1).unwrap());
+        ratio(Z::new(r[1], r[2]), Z::new(re, im), 0.5, 3.);
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&b.0)
+        .args([
+            "stb",
+            "--fra",
+            "--netlist",
+            "buck.sp",
+            "--period",
+            "1u",
+            "--probe",
+            "Vprobe",
+            "--start",
+            "500k",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success() && String::from_utf8_lossy(&output.stderr).contains("0.45"));
+}
+
+#[test]
+fn half_amplitude_refuses_large_signal_gain() {
+    let b = Bench::new("nonlinear");
+    b.put(
+        "d.sp",
+        &LOOP.replace("Rp p", "D1 p 0 dtest\n.model dtest d(is=1p)\nRp p"),
+    );
+    let report = b.run(
+        &[
+            "stb",
+            "--fra",
+            "--netlist",
+            "d.sp",
+            "--start",
+            "1k",
+            "--fra-volts",
+            "5",
+            "--json",
+        ],
+        5,
+    );
+    assert!(report.contains("INCONCLUSIVE") && report.contains("fra_linearity"));
+}
+
+#[test]
+fn switched_pac_selects_event_shooting_on_a_transient_mesh() {
+    let b = Bench::new("pac");
+    b.put("buck.sp", include_str!("../../../scripts/pmic/buck.sp"));
+    let args = [
+        "pss",
+        "--pac",
+        "--netlist",
+        "buck.sp",
+        "--period",
+        "1u",
+        "--source",
+        "Vctrl",
+        "--probe",
+        "v(out)",
+        "--frequency",
+        "100k",
+    ];
+    let automatic = b.run(&args, 0);
+    assert!(automatic.contains("error_estimate"));
+    let mut explicit = args.to_vec();
+    explicit.push("--poincare");
+    assert_eq!(automatic, b.run(&explicit, 0));
+}
+
+#[test]
+fn pcm_slope_crosses_minus_one_with_typed_checks() {
+    let b = Bench::new("pcm");
+    for m in [0., 0.05, 0.099, 0.101, 0.2, 0.3] {
+        b.put(
+            "pcm.sp",
+            &format!(
+                "peak-current buck
+Vin in 0 10
+Vout out 0 pwl(0 0 1n 6)
+Vsense mid aux 0
+Hsen sense 0 Vsense 1
+L1 aux out 10u
+Vref ref 0 pwl(0 -1.6 1u -1.6 1.001u 8 1.002u {} 9u {} 10u -1.6) r=0
+Shi in mid ref sense swm off
+Slo mid 0 sense ref swm on
+.model swm sw(ron=0.0001 roff=1e8 vt=0 vh=4)
+.tran 40n 100u
+.end",
+                -1.6 + 5.998 * m,
+                -1.6 - 2. * m
+            ),
+        );
+        let report = b.run(
+            &[
+                "pss",
+                "--poincare",
+                "--power-breakdown",
+                "--netlist",
+                "pcm.sp",
+                "--period",
+                "10u",
+                "--start",
+                "10u",
+                "--json",
+            ],
+            i32::from(m < 0.1),
+        );
+        assert!(report.contains("\"kind\":\"floquet\""));
+        let lambda: f64 = report
+            .split_once("lambda=")
+            .unwrap()
+            .1
+            .split('+')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((lambda + (0.6 - m) / (0.4 + m)).abs() < 0.001);
+        assert_eq!(report.contains("avg_w"), m > 0.1);
+    }
+    // A floating capacitor conserves charge without an invalid voltage/inductor loop.
+    b.put(
+        "neutral.sp",
+        "neutral\nV1 in 0 1\nC1 isolated 0 1u\n.tran 50n 100u uic\n.end",
+    );
+    let report = b.run(
+        &[
+            "pss",
+            "--poincare",
+            "--netlist",
+            "neutral.sp",
+            "--period",
+            "10u",
+            "--probe",
+            "v(in)",
+            "--json",
+        ],
+        5,
+    );
+    assert!(report.contains("INCONCLUSIVE") && report.contains("lambda="));
+}
+
+fn field(text: &str, name: &str) -> f64 {
+    text.split_once(&format!("\"{name}\":"))
+        .unwrap()
+        .1
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+#[test]
+fn product_peak_is_verified_and_dwell_excludes_replays() {
+    let b = Bench::new("power");
+    b.put(
+        "stress.sp",
+        &POWER.replace(".tran", ".soa v(ref,x)*i(Vtap) 0.2\n.tran"),
+    );
+    let report = b.run(&["sim", "--soa", "--netlist", "stress.sp", "--json"], 1);
+    let checks = report.split_once("\"checks\":[").unwrap().1;
+    assert!((field(checks, "t_s") - 5e-7).abs() < 1e-14);
+    assert!((field(checks, "value") - 0.25).abs() < 1e-9);
+    assert!((field(checks, "dwell_s") - 0.2f64.sqrt() * 1e-6).abs() < 1e-14);
+}
+
+#[test]
+fn pmic_suite_reports_devices_steps_startup_fault_and_psrr() {
+    let b = Bench::new("study");
+    b.put(
+        "soft.sp",
+        "startup\nVin in 0 1\nR1 in out 1k\nC1 out 0 1n\n.tran 10n 20u\n.end",
+    );
+    b.put("fault.sp","fault\nVin in 0 1\nR1 in out 1k\nC1 out 0 1n\nVg g 0 pulse(0 1 1u 10n 10n 2u 50u)\nS1 out 0 g 0 m off\n.model m sw(ron=10 roff=1e9 vt=0.5 vh=0)\n.tran 10n 20u\n.end");
+    b.put("power.sp", POWER);
+    b.put("buck.sp", FEEDBACK);
+    b.put("pmic.json",r#"{"schema":"zams.pmic/1","tests":[
+{"name":"bias","kind":"psrr","netlist":"soft.sp","probe":"v(out)","source":"Vin","frequencies":[10000,100000],"limits":{"min_db":0}},
+{"name":"sw","kind":"psrr","netlist":"buck.sp","probe":"v(out)","source":"Vin","period":"1u","frequencies":[10000]},
+{"name":"start","kind":"soft_start","netlist":"soft.sp","probe":"v(out)","current":"i(Vin)","target":1,"band":0.01,"limits":{"max_drop_v":0.001,"max_inrush_a":0.01,"max_regulation_s":"6u"}},
+{"name":"line","kind":"line_step","netlist":"fault.sp","probe":"v(out)","target":1,"band":0.01},
+{"name":"load","kind":"load_step","netlist":"fault.sp","probe":"v(out)","target":1,"band":0.01},
+{"name":"fault","kind":"short_circuit","netlist":"fault.sp","probe":"v(out)","current":"i(Vin)","target":1,"band":0.01,"start":"1u","release":"3u"},
+{"name":"stress","kind":"soa","netlist":"power.sp","devices":[{"name":"Q1","voltage":"v(ref,x)","current":"i(Vtap)","max_v":1.1,"max_i":1.1,"max_w":0.2},{"name":"Q2","voltage":"v(x)","max_v":1.5}]}]}"#);
+    let run = |n| {
+        b.run(&["study", "pmic", "pmic.json", "--threads", n, "--json"], 1)
+            .replace(&format!("\"threads\":{n}"), "\"threads\":1")
+    };
+    let report = run("1");
+    for n in ["2", "4", "8", "12", "20"] {
+        assert_eq!(run(n), report);
+    }
+    for name in [
+        "max_foldback_a",
+        "max_recovery_s",
+        "max_inrush_a",
+        "max_drop_v",
+        "max_undershoot_v",
+        "max_settling_s",
+        "dwell_s",
+        "min_db@10000Hz",
+        "Q1",
+        "Q2",
+    ] {
+        assert!(report.contains(name), "{report}");
+    }
+    assert_eq!(report.matches("\"status\":\"FAIL\"").count(), 2, "{report}");
+    assert!(!report.contains("INCONCLUSIVE"), "{report}");
+}

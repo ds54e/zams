@@ -1,7 +1,7 @@
-# Zams v0.30.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.31.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.30.0
+zams 0.31.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -320,6 +320,11 @@ Measure directed double-injection loop gain using .stb Vprobe LIN|DEC|OCT count 
   --tian               Use bidirectional gain with a manual probe.
   By default single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
   --probe Vprobe       Select a zero-volt source inserted in series with the loop
+  --fra                Single-tone closed-loop FRA. Probe points from return to drive.
+  --ret-ref NODE --drv-ref NODE  Kelvin references for voltage ratio (both default 0)
+  --fra-volts V --fra-amps A     Peak injection amplitudes (defaults 1m and 1u)
+  --linearity-tol X    Relative complex change allowed at half drive (default 0.01)
+                       Use --period T and .tran for switching, f = p/(qT) <= 0.45/T.
   --periodic --period T  Shoot the forced orbit on the deck's .tran mesh (T in seconds).
                        Report bidirectional Tian sideband-0 margins and discrete closed-loop Floquet multipliers.
                        In the LTI limit Tian gain is (Y12+Y21)/(Y11+Y22), so reverse
@@ -534,7 +539,7 @@ zams pss --poincare --netlist FILE --period T [--probe 'v(out)' | --power-breakd
   Use a fixed BE or TR-BDF2 .tran mesh. Both grids must pass Floquet stability.
   For autonomous operation use --section INDEX,high or INDEX,low (zero-based
   switch index). T estimates the period. Search up to 4T for each landing.
-  --power-breakdown selects signed electrical cycle energy CSV instead of waveform.
+  --power-breakdown reports signed electrical cycle energy (CSV or --json).
 zams pss [--pnoise] --autonomous --poincare --netlist FILE --period GUESS [--section INDEX,high]
   Default section 0,high. Use --threshold-noise S1=VRMS@BWHZ,... for independent
   samples. PSS reports guard sensitivities without --probe. PNoise takes --frequency DF[,DF...].
@@ -594,7 +599,10 @@ The waveform defaults to CSV on stdout. Frequency, peak-to-peak swing and amplit
 (half the swing, in probe units) are on stderr.
 
 Forced probes accept v(p), v(p,n) or i(branch).
-For forced analyses use a smooth forced circuit, a .tran mesh, and --method be|trbdf2 (default TR-BDF2
+PAC automatically uses event shooting for discrete switches. --poincare selects
+it explicitly. error_estimate is the absolute complex change under mesh refinement.
+Other forced analyses require smooth forcing unless --poincare is selected.
+Use a .tran mesh and --method be|trbdf2 (default TR-BDF2
 unless the deck specifies a method). --start SEC advances the initial strobe past
 startup. --max-newton N limits shooting corrections (default 10).
 PAC --source NAME applies a unit phasor to that source alone. RF ports use
@@ -915,6 +923,7 @@ Usage: zams mismatch dc|ac|tran|stb|hb --netlist FILE [OPTIONS]
 === zams study --help (exit=0) ===
 Usage: zams study run STUDY.json --out DIR [--resume] [--threads N]
        zams study branches MANIFEST --out DIR [--threads N] [--json]
+       zams study pmic MANIFEST.json [--threads N] [--json]
        zams study report DIR [--specs FILE]
        zams study replay DIR --test T --point P --run R
 Run a zams.study/1 manifest with shared process and mismatch draws.

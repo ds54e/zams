@@ -1459,6 +1459,7 @@ impl Circuit {
         })
     }
 
+    pub(crate) fn passive_loop(&self)->bool { self.core.passive_rlc }
     pub(crate) fn pinned_supplies(&self, dim: usize) -> Vec<bool> {
         // The small-signal voltage at an ideal grounded supply is zero.
         // Its KCL only determines the supply current. Keep the connection

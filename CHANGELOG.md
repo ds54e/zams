@@ -2,6 +2,12 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.31.0] - 2026-12-24
+
+- **PMIC studies.** Run supply rejection, load and line steps, soft start, short circuit and safe operating area checks from a manifest. Measure peak power and time beyond stress limits.
+- **Switching stability.** Compare stepped-sine FRA with event-aware PAC and PSTB on a periodic operating point (POP). Clustered Floquet analysis checks critical modes on two meshes.
+- **BSIM4 reproducibility.** The optional deterministic math library adds pure Rust `atan` and `log1p` for OSDI models.
+
 ## [0.30.0] - 2026-12-24
 
 This hybrid release bundles v0.29.0 and v0.30.0 in one binary.

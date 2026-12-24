@@ -12732,6 +12732,13 @@ impl Circuit {
         &mut core.sources
     }
 
+    // FRA runs on private replays. An additive RHS needs no new MNA
+    // unknowns or breakpoints because the sine starts at zero.
+    pub(crate) fn add_test_tone(&mut self, row: Node, tone: Source) {
+        self.edit_sources();
+        Arc::make_mut(&mut self.core).sources.push((row, GROUND, tone));
+    }
+
     // Change only the AC swing on a private replay. Keep pulse edges and
     // sinusoidal bias, frequency and phase identical to the target strobe.
     pub(crate) fn scale_drive(&mut self, gain: f64) -> bool {
@@ -17095,6 +17102,10 @@ impl Circuit {
         self.capture_event_failure(t, &seed.x_minus);
         Err(error("switch iteration limit"))
     }
+    pub fn has_discrete_switches(&self) -> bool {
+        self.switches.iter().any(|s| s.discrete_control().is_some())
+    }
+
     pub(crate) fn update_switches(&mut self, x: &[f64]) -> bool {
         let mut changed = false;
         self.finish_input_edit();

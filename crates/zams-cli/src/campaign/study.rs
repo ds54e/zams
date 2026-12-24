@@ -5,6 +5,8 @@ use zams_cli::cosim_config::reader::Json;
 mod branches;
 #[path = "study/manifest.rs"]
 mod manifest;
+#[path = "study/pmic.rs"]
+mod pmic;
 use manifest::*;
 #[path = "study/calc.rs"]
 mod calc;
@@ -21,6 +23,7 @@ use zams_cli::campaign::LedgerReader;
 
 const HELP: &str = "Usage: zams study run STUDY.json --out DIR [--resume] [--threads N]
        zams study branches MANIFEST --out DIR [--threads N] [--json]
+       zams study pmic MANIFEST.json [--threads N] [--json]
        zams study report DIR [--specs FILE]
        zams study replay DIR --test T --point P --run R
 Run a zams.study/1 manifest with shared process and mismatch draws.
@@ -474,6 +477,9 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
     let [cmd, input, rest @ ..] = args else {
         return Err(HELP.into());
     };
+    if cmd == "pmic" {
+        return pmic::run(Path::new(input), rest);
+    }
     let allowed: &[&str] = match cmd.as_str() {
         "run" => &["--out", "--resume", "--threads"],
         "report" => &["--specs"],

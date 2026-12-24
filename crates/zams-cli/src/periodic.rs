@@ -22,7 +22,7 @@ zams pss --poincare --netlist FILE --period T [--probe 'v(out)' | --power-breakd
   Use a fixed BE or TR-BDF2 .tran mesh. Both grids must pass Floquet stability.
   For autonomous operation use --section INDEX,high or INDEX,low (zero-based
   switch index). T estimates the period. Search up to 4T for each landing.
-  --power-breakdown selects signed electrical cycle energy CSV instead of waveform.
+  --power-breakdown reports signed electrical cycle energy (CSV or --json).
 zams pss [--pnoise] --autonomous --poincare --netlist FILE --period GUESS [--section INDEX,high]
   Default section 0,high. Use --threshold-noise S1=VRMS@BWHZ,... for independent
   samples. PSS reports guard sensitivities without --probe. PNoise takes --frequency DF[,DF...].
@@ -82,7 +82,10 @@ The waveform defaults to CSV on stdout. Frequency, peak-to-peak swing and amplit
 (half the swing, in probe units) are on stderr.
 
 Forced probes accept v(p), v(p,n) or i(branch).
-For forced analyses use a smooth forced circuit, a .tran mesh, and --method be|trbdf2 (default TR-BDF2
+PAC automatically uses event shooting for discrete switches. --poincare selects
+it explicitly. error_estimate is the absolute complex change under mesh refinement.
+Other forced analyses require smooth forcing unless --poincare is selected.
+Use a .tran mesh and --method be|trbdf2 (default TR-BDF2
 unless the deck specifies a method). --start SEC advances the initial strobe past
 startup. --max-newton N limits shooting corrections (default 10).
 PAC --source NAME applies a unit phasor to that source alone. RF ports use
@@ -332,7 +335,13 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         allowed.push("--frequency");
     }
     if cmd == "pac" {
-        allowed.extend(["--source", "--sideband", "--harmonics", "--engine"]);
+        allowed.extend([
+            "--poincare",
+            "--source",
+            "--sideband",
+            "--harmonics",
+            "--engine",
+        ]);
     }
     if cmd == "pnoise" {
         allowed.extend([
@@ -387,7 +396,9 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     {
         return Err("load and injection options require --autonomous --engine hb".into());
     }
-    if flags.contains_key("--poincare") || flags.contains_key("--power-breakdown") {
+    if (cmd == "pss" || cmd == "pnoise")
+        && (flags.contains_key("--poincare") || flags.contains_key("--power-breakdown"))
+    {
         return event_pss(&flags, cmd == "pnoise");
     }
     if flags.contains_key("--section") {
@@ -534,6 +545,45 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
         0.
     };
     resistances.advance(&mut sim, start)?;
+    if cmd == "pac" && (sim.circuit.has_discrete_switches() || flags.contains_key("--poincare")) {
+        let hz = scalar(get("--frequency")?)?;
+        let k = flags
+            .get("--sideband")
+            .map_or(Ok(0), |s| crate::integer::<i32>(s))?;
+        let drive = drive(
+            "PAC",
+            &deck,
+            &sim.circuit,
+            sim.x.len(),
+            flags.get("--source").map(String::as_str),
+        )?;
+        let orbit = shoot_event(&sim, period, &flags, &resistances)?;
+        let response = orbit.pac(hz, &drive.rhs, output, k).map_err(event_error)?;
+        let mut table = crate::analysis::Table::for_flags(&flags)?;
+        table.columns(
+            [
+                "input_hz",
+                "sideband",
+                "output_hz",
+                "real",
+                "imag",
+                "strobe_real",
+                "strobe_imag",
+                "error_estimate",
+            ]
+            .map(String::from),
+        )?;
+        table.row_fmt(format_args!(
+            "{hz:.15e},{k},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e}",
+            hz + f64::from(k) / period,
+            response.sideband.re,
+            response.sideband.im,
+            response.strobe.re,
+            response.strobe.im,
+            response.error_estimate
+        ));
+        return table.write(crate::outcome::stdout());
+    }
     let orbit = shoot(&sim, period, &flags, &resistances).map_err(crate::outcome::execution)?;
     orbit.require_stable()?;
     if let Some((k, tail)) = orbit.hb_report() {
@@ -689,7 +739,7 @@ pub(super) fn forced_config(
     Ok(config)
 }
 
-fn shooting_options(
+pub(crate) fn shooting_options(
     sim: &Simulator,
     period: f64,
     flags: &BTreeMap<String, String>,
@@ -723,6 +773,56 @@ pub(super) fn shoot(
     Ok(orbit)
 }
 
+pub(crate) fn shoot_event(
+    sim: &Simulator,
+    period: f64,
+    flags: &BTreeMap<String, String>,
+    resistances: &crate::devices::resistance::Resistances,
+) -> Result<zams_solve::floquet::EventOrbit> {
+    let orbit = zams_solve::floquet::PeriodicOrbit::shoot_events(
+        sim,
+        shooting_options(sim, period, flags)?,
+        None,
+    )
+    .map_err(event_error)?;
+    for o in [&orbit.coarse, &orbit.refined] {
+        resistances.check_orbit(o.samples())?;
+    }
+    lambda_check(orbit.refined_multipliers[0], crate::outcome::Exit::Ok);
+    Ok(orbit)
+}
+
+fn lambda_check(v: Complex64, exit: crate::outcome::Exit) {
+    let mut check = crate::outcome::Check::new("lambda", "floquet", exit);
+    check.value = Some(v.abs());
+    check.max = Some(1.);
+    check.margin = Some(1. - v.abs());
+    check.reason = Some(format!("lambda={:.15e}{:+.15e}i", v.re, v.im));
+    crate::outcome::check(check);
+}
+
+pub(crate) fn event_error(e: zams_solve::adjoint::CellError) -> Box<dyn std::error::Error> {
+    use crate::outcome::Exit;
+    use zams_solve::adjoint::CellError::*;
+    let exit = match &e {
+        Unstable(v, _) => {
+            lambda_check(*v, Exit::Fail);
+            Exit::Fail
+        }
+        Undecidable(v, _) => {
+            lambda_check(*v, Exit::Inconclusive);
+            Exit::Inconclusive
+        }
+        AmbiguousTie(_)
+        | Grazing(_)
+        | PathChanged(_)
+        | Solver(zams_api::AmsError::FloquetUnresolved(_)) => Exit::Inconclusive,
+        _ => Exit::Exec,
+    };
+    let hint = matches!(e, AmbiguousTie(_)).then_some("Add dead time between switching events.");
+    exit.error_with_hint(e, hint)
+}
+
 fn event_pss(flags: &BTreeMap<String, String>, pnoise: bool) -> Result<()> {
     use zams_solve::{adjoint::GuardId, floquet::PeriodicOrbit, Logic};
     if flags.get("--engine").is_some_and(|s| s != "shooting")
@@ -745,9 +845,6 @@ fn event_pss(flags: &BTreeMap<String, String>, pnoise: bool) -> Result<()> {
     let power = flags.contains_key("--power-breakdown");
     if power && flags.contains_key("--probe") {
         return Err("--probe and --power-breakdown select mutually exclusive outputs".into());
-    }
-    if power && flags.get("--format").is_some_and(|s| s != "csv") {
-        return Err("--power-breakdown requires CSV".into());
     }
     let section = if let Some(spec) = flags.get("--section") {
         let (index, level) = spec
@@ -803,36 +900,44 @@ fn event_pss(flags: &BTreeMap<String, String>, pnoise: bool) -> Result<()> {
         );
     }
     let orbit = PeriodicOrbit::shoot_events(&sim, shooting_options(&sim, period, flags)?, section)
-        .map_err(crate::outcome::execution)?;
+        .map_err(event_error)?;
     for o in [&orbit.coarse, &orbit.refined] {
         resistances.check_orbit(o.samples())?;
     }
     let v = orbit.multipliers[0];
+    lambda_check(v, crate::outcome::Exit::Ok);
     eprintln!(
         "STABLE lambda={:.10e}{:+.10e}i period_s={:.15e} newton_iterations={} scaled_closure={:e}",
         v.re, v.im, orbit.coarse.period, orbit.newton_iterations, orbit.coarse.closure_error
     );
+    if let Some(estimate) = orbit.remainder_estimate {
+        eprintln!("deflated power-norm estimate={estimate:e}");
+        crate::outcome::field("floquet_remainder_estimate", estimate.to_string());
+    }
     if power {
         let (a, b) = orbit.power_breakdown()?;
         eprintln!(
             "residual={:e} refined_residual={:e}",
             a.residual, b.residual
         );
-        let mut out = crate::outcome::stdout();
-        writeln!(out,"# positive into electrical terminals, flow_j=sum_k integral(v_k f_k dt), charge_j=sum_k integral(v_k dq_k), total_j=flow_j+charge_j, avg_w=total_j/period_s")?;
-        writeln!(out, "instance,flow_j,charge_j,total_j,avg_w")?;
+        let mut table = crate::analysis::Table::for_flags(flags)?;
+        if !table.json {
+            writeln!(crate::outcome::stdout(),"# positive into electrical terminals, flow_j=sum_k integral(v_k f_k dt), charge_j=sum_k integral(v_k dq_k), total_j=flow_j+charge_j, avg_w=total_j/period_s")?;
+        }
+        table.columns(["instance", "flow_j", "charge_j", "total_j", "avg_w"].map(String::from))?;
         for row in a.rows {
             let mut name = row.instance;
-            if name.contains([',', '"']) {
+            if table.json {
+                name = crate::quoted(&name);
+            } else if name.contains([',', '"']) {
                 name = format!("\"{}\"", name.replace('"', "\"\""));
             }
-            writeln!(
-                out,
+            table.row_fmt(format_args!(
                 "{name},{:.15e},{:.15e},{:.15e},{:.15e}",
                 row.flow_j, row.charge_j, row.total_j, row.avg_w
-            )?;
+            ));
         }
-        Ok(())
+        table.write(crate::outcome::stdout())
     } else {
         let probe = flags.get("--probe").ok_or("missing --probe")?;
         let pair = deck.resolve_pair(probe, &sim.circuit)?;

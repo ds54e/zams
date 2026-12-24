@@ -1,4 +1,4 @@
-use super::{exp, exp2, floor, log, pow};
+use super::{atan, exp, exp2, floor, log, log1p, pow};
 
 const NAN: u64 = 0x7ff8_0000_0000_0000;
 
@@ -231,6 +231,120 @@ fn pow_odd_exponents_across_the_significand_word_boundary() {
             assert_eq!(pow(-0.5, y).to_bits(), limit.to_bits(), "y={y}");
             assert_eq!(pow(-2., -y).to_bits(), limit.to_bits(), "y={y}");
         }
+    }
+}
+
+#[test]
+fn atan_binades_and_reduction_boundaries() {
+    // Every reduction boundary used by the fdlibm kernel, including id=-1 cutoff.
+    let boundaries: [f64; 6] = [
+        f64::from_bits(0x3e40_0000_0000_0000), // 2^-27 tiny cutoff
+        0.4375,
+        0.6875,
+        1.1875,
+        2.4375,
+        f64::from_bits(0x4410_0000_0000_0000), // 2^66 saturation cutoff
+    ];
+    for b in boundaries {
+        for x in [b.next_down(), b, b.next_up()] {
+            for v in [x, -x] {
+                check_ulp("atan", &[v], atan(v), v.atan());
+            }
+        }
+    }
+    // A reproducible mantissa sample per binade, both signs, excluding infinities.
+    let fraction = (1_u64 << 52) - 1;
+    let mut state = 0x9e37_79b1_7f4a_7c15_u64;
+    for exponent in 0..0x7ff {
+        for i in 0..6 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mantissa = match i {
+                0 => 0,
+                1 => 1,
+                2 => fraction,
+                _ => state >> 12,
+            };
+            let x = f64::from_bits(exponent << 52 | mantissa);
+            for v in [x, -x] {
+                check_ulp("atan", &[v], atan(v), v.atan());
+            }
+        }
+    }
+    // Infinities map exactly to ±pi/2 and NaN input yields a canonical NaN.
+    assert_eq!(
+        atan(f64::INFINITY).to_bits(),
+        std::f64::consts::FRAC_PI_2.to_bits()
+    );
+    assert_eq!(
+        atan(f64::NEG_INFINITY).to_bits(),
+        (-std::f64::consts::FRAC_PI_2).to_bits()
+    );
+    for payload in [1_u64, 1 << 51] {
+        let nan = f64::from_bits(f64::INFINITY.to_bits() | payload);
+        // The wrapper in lib.rs rewrites NaN outputs to canonical bits; this
+        // check hits the raw kernel so we only require NaN-ness here.
+        assert!(atan(nan).is_nan());
+        assert!(atan(-nan).is_nan());
+    }
+}
+
+#[test]
+fn log1p_binades_and_cancellation_region() {
+    // Sign bits must survive at and across the zero-return cutoff.
+    assert_eq!(log1p(0.0).to_bits(), 0);
+    assert_eq!(log1p(-0.0).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(log1p(-1.0), f64::NEG_INFINITY);
+    assert_eq!(log1p(f64::INFINITY), f64::INFINITY);
+
+    // Tiny magnitudes return x bit-for-bit, including every subnormal leading bit.
+    for bit in 0..52 {
+        for mantissa in [1_u64 << bit, (2_u64 << bit) - 1] {
+            let x = f64::from_bits(mantissa);
+            assert_eq!(log1p(x).to_bits(), x.to_bits());
+            assert_eq!(log1p(-x).to_bits(), (-x).to_bits());
+        }
+    }
+
+    // Cancellation region around zero: log1p(x) must stay within 1 ULP of the
+    // mathematically correct value even though 1 + x loses low bits.
+    let mut state = 0x243f_6a88_85a3_08d3_u64;
+    for exponent in 0x380..0x3ff {
+        for i in 0..6 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mantissa = match i {
+                0 => 0,
+                1 => (1_u64 << 52) - 1,
+                _ => state >> 12,
+            };
+            let x = f64::from_bits(exponent << 52 | mantissa);
+            for v in [x, -x] {
+                check_ulp("log1p", &[v], log1p(v), v.ln_1p());
+            }
+        }
+    }
+
+    // Full binade sweep over |x| >= 1/4, up to and including huge positives.
+    let mut state = 0xb7e1_5162_8aed_2a6a_u64;
+    for exponent in 0x3fd..0x7ff {
+        for i in 0..6 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mantissa = match i {
+                0 => 0,
+                1 => (1_u64 << 52) - 1,
+                _ => state >> 12,
+            };
+            let x = f64::from_bits(exponent << 52 | mantissa);
+            check_ulp("log1p", &[x], log1p(x), x.ln_1p());
+            if x < 1.0 {
+                // -1 < -x < 0: finite input, finite result.
+                check_ulp("log1p", &[-x], log1p(-x), (-x).ln_1p());
+            }
+        }
+    }
+
+    // x < -1 produces NaN at the kernel level (wrapper canonicalizes).
+    for x in [(-1.0_f64).next_down(), -1.5, -2.0, f64::NEG_INFINITY] {
+        assert!(log1p(x).is_nan(), "log1p({x}) should be NaN");
     }
 }
 

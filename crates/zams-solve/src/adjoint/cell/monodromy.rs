@@ -3,7 +3,11 @@ use super::*;
 use crate::floquet::{Boundary, Phases};
 use crate::sparse_lu::SparseLuBackend;
 
+use crate::Complex64 as Z;
+use std::f64::consts::TAU;
+
 struct TangentStage {
+    forcing: Vec<(f64, f64)>,
     lu: GpLu,
     parents: Vec<(usize, Matrix)>,
     left_time: Vec<f64>,
@@ -12,7 +16,15 @@ struct TangentStage {
     ramps: Vec<(usize, usize, f64)>,
 }
 
+struct CrossingTime {
+    event: usize,
+    normal: Vec<(Node, f64)>,
+    rate: f64,
+    pinned: bool,
+}
+
 struct Landing {
+    ties: Vec<CrossingTime>,
     event: usize,
     normal: Vec<(Node, f64)>,
     velocity: Vec<f64>,
@@ -27,11 +39,16 @@ enum EndTime {
 }
 
 struct TangentStep {
+    start: Point,
+    end: Point,
     stages: Vec<TangentStage>,
     end_time: EndTime,
 }
 
 struct Jump {
+    t: f64,
+    flow_row: Vec<Option<usize>>,
+    corrections: Vec<(usize, Vec<f64>, Vec<f64>)>,
     lu: GpLu,
     charge: Matrix,
     time: Vec<f64>,
@@ -101,7 +118,21 @@ impl TangentStep {
         let n = biases[0].f.dim();
         let end_time = if let Some(g) = &step.guard {
             let (velocity, rate) = guard_velocity(g, h, &biases, &stages, &mut vec![0.; n])?;
+            let mut ties = vec![];
+            for tie in &g.ties {
+                let rate = normal_product(&tie.normal, &velocity);
+                if !rate.is_finite() || rate.abs() * h <= 8. * g.resolution {
+                    return Err(CellError::Grazing(tie.event));
+                }
+                ties.push(CrossingTime {
+                    event: tie.event,
+                    normal: tie.normal.clone(),
+                    rate,
+                    pinned: tie.change.is_none(),
+                });
+            }
             EndTime::Landing(Landing {
+                ties,
                 event: g.event,
                 normal: g.normal.clone(),
                 velocity,
@@ -119,7 +150,11 @@ impl TangentStep {
             let mut ramps = vec![];
             ramp_columns(segment, points[k + 1].t, h, 1., &mut ramps);
             let mut parents = vec![];
+            let mut forcing = vec![(points[k + 1].t, 1.)];
             for term in stage.history {
+                if term.flow != 0. {
+                    forcing.push((biases[term.parent].t, term.flow));
+                }
                 let b = &biases[term.parent];
                 let mut rhs = Matrix::new(n);
                 for i in 0..n {
@@ -133,6 +168,7 @@ impl TangentStep {
             }
             let [left_time, right_time, _] = stage.time;
             factors.push(TangentStage {
+                forcing,
                 lu: stage.lu,
                 parents,
                 left_time,
@@ -141,12 +177,21 @@ impl TangentStep {
             });
         }
         Ok(Self {
+            start: start.clone(),
+            end: step.end.clone(),
             stages: factors,
             end_time,
         })
     }
 
-    fn apply(&self, x: Vec<f64>, time: &mut f64, events: &mut [f64], work: &mut [f64]) -> Vec<f64> {
+    fn apply(
+        &self,
+        x: Vec<f64>,
+        time: &mut f64,
+        events: &mut [f64],
+        work: &mut [f64],
+        mut tone: Option<&mut Tone>,
+    ) -> Result<Vec<f64>> {
         let mut end = match self.end_time {
             EndTime::FromStart => *time,
             EndTime::FromEvent(i) => events[i],
@@ -161,17 +206,50 @@ impl TangentStep {
             for &(row, event, a) in &stage.ramps {
                 rhs[row] -= a * events[event];
             }
+            if let Some(tone) = tone.as_ref() {
+                for &(t, w) in &stage.forcing {
+                    let z = tone.phase(t) * w;
+                    for (r, &b) in rhs.iter_mut().zip(tone.drive) {
+                        *r += tone.part(z * b);
+                    }
+                }
+            }
             stage.lu.solve(&mut rhs, work);
             states.push(rhs);
         }
         let mut out = states.pop().unwrap();
         if let EndTime::Landing(g) = &self.end_time {
             end = -normal_product(&g.normal, &out) / g.rate;
+            for tie in &g.ties {
+                let dt = -normal_product(&tie.normal, &out) / tie.rate;
+                if tie.pinned
+                    && tone.is_some()
+                    && (dt - end).abs() > 1e-10 * dt.abs().max(end.abs())
+                {
+                    return Err(CellError::AmbiguousTie(tie.event));
+                }
+                events[tie.event] = dt;
+            }
             subtract_scaled(&mut out, &g.velocity, -end);
             events[g.event] = end;
         }
+        if let Some(tone) = &mut tone {
+            // Differentiate h/2 (y0 exp(-jwt0) + y1 exp(-jwt1)) on
+            // each smooth interval. Adjacent intervals use opposite
+            // limits at a jump, yielding (y- - y+) delta_t.
+            let h = self.end.t - self.start.t;
+            for (p, dx, dt) in [(&self.start, &states[0], *time), (&self.end, &out, end)] {
+                let phase = tone.read_phase(p.t) * 0.5;
+                let measure = Z::new(end - *time, -tone.omega * h * dt);
+                for (sum, &node) in tone.integrals.iter_mut().zip(tone.nodes) {
+                    *sum += phase
+                        * (measure * crate::voltage(&p.x, node)
+                            + Z::new(h * crate::voltage(dx, node), 0.));
+                }
+            }
+        }
         *time = end;
-        out
+        Ok(out)
     }
 }
 
@@ -269,6 +347,23 @@ impl Jump {
             .filter_map(|(i, e, a)| flow_row[i].map(|r| (r, e, a)))
             .collect();
         Ok(Self {
+            t: right.t,
+            flow_row,
+            corrections: pre
+                .steps
+                .last()
+                .and_then(|s| s.guard.as_ref())
+                .into_iter()
+                .flat_map(|g| &g.ties)
+                .filter_map(|tie| {
+                    let (change, flow) = tie.change.as_ref()?;
+                    let mut delta = vec![0.; dim];
+                    for &i in &rows {
+                        delta[i] = flow[i];
+                    }
+                    Some((tie.event, delta, change.clone()))
+                })
+                .collect(),
             lu: factor(&projection).map_err(|_| CellError::SingularProjection)?,
             charge,
             time,
@@ -277,7 +372,41 @@ impl Jump {
     }
 }
 
+pub(crate) struct Tone<'a> {
+    pub start: f64,
+    pub hz: f64,
+    pub omega: f64,
+    pub imaginary: bool,
+    pub drive: &'a [Z],
+    pub nodes: &'a [Node],
+    pub integrals: Vec<Z>,
+}
+impl Tone<'_> {
+    fn phase(&self, t: f64) -> Z {
+        let (s, c) = (TAU * self.hz * (t - self.start)).sin_cos();
+        Z::new(c, s)
+    }
+    fn part(&self, z: Z) -> f64 {
+        if self.imaginary {
+            z.im
+        } else {
+            z.re
+        }
+    }
+    fn read_phase(&self, t: f64) -> Z {
+        let (s, c) = (-self.omega * (t - self.start)).sin_cos();
+        if self.imaginary {
+            Z::new(-s, c)
+        } else {
+            Z::new(c, s)
+        }
+    }
+}
+
 impl CellTape {
+    pub(crate) fn initial_circuit(&self) -> &Circuit {
+        &self.segments[0].circuit
+    }
     pub fn monodromy(&self, boundary: Boundary<'_>) -> Result<Monodromy> {
         let n = self.segments[0].start.x.len();
         let phases = match boundary {
@@ -331,6 +460,14 @@ impl Monodromy {
 
     /// Return the state tangent and directional return-time derivative dT/dx · v.
     pub fn apply_with_time(&self, v: &[f64]) -> Result<(Vec<f64>, f64)> {
+        self.propagate(v, None)
+    }
+
+    pub(crate) fn propagate(
+        &self,
+        v: &[f64],
+        mut tone: Option<&mut Tone>,
+    ) -> Result<(Vec<f64>, f64)> {
         if v.len() != self.n || v.iter().any(|a| !a.is_finite()) {
             return Err(error("invalid monodromy perturbation").into());
         }
@@ -340,12 +477,32 @@ impl Monodromy {
         let mut time = 0.;
         for op in &self.ops {
             x = match op {
-                Op::Step(step) => step.apply(x, &mut time, &mut events, &mut work),
+                Op::Step(step) => {
+                    step.apply(x, &mut time, &mut events, &mut work, tone.as_deref_mut())?
+                }
                 Op::Jump(jump) => {
                     let mut rhs = jump.charge.product(&x);
                     subtract_scaled(&mut rhs, &jump.time, time);
                     for &(row, event, a) in &jump.ramps {
                         rhs[row] -= a * events[event];
+                    }
+                    if let Some(tone) = tone.as_ref() {
+                        let z = tone.phase(jump.t);
+                        for (row, &b) in jump.flow_row.iter().zip(tone.drive) {
+                            if let Some(i) = row {
+                                rhs[*i] += tone.part(z * b);
+                            }
+                        }
+                    }
+                    for (event, flow, change) in &jump.corrections {
+                        let delta = events[*event] - time;
+                        subtract_scaled(&mut rhs, flow, -delta);
+                        if let Some(tone) = &mut tone {
+                            let z = tone.read_phase(jump.t) * delta;
+                            for (sum, &node) in tone.integrals.iter_mut().zip(tone.nodes) {
+                                *sum -= z * crate::voltage(change, node);
+                            }
+                        }
                     }
                     jump.lu.solve(&mut rhs, &mut work);
                     rhs
@@ -356,5 +513,82 @@ impl Monodromy {
             return Err(error("non-finite Floquet tangent").into());
         }
         Ok((x, time))
+    }
+}
+
+impl Monodromy {
+    /// Reverse the factored operations, including the shared time and
+    /// persistent ramp origins. No columns of the period map are assembled.
+    pub fn apply_transpose(&self, v: &[f64]) -> Result<Vec<f64>> {
+        if v.len() != self.n || v.iter().any(|a| !a.is_finite()) {
+            return Err(error("invalid monodromy covector").into());
+        }
+        let mut x = v.to_vec();
+        let mut work = vec![0.; self.n];
+        let mut events = vec![0.; self.events];
+        let mut time = 0.;
+        for op in self.ops.iter().rev() {
+            match op {
+                Op::Jump(jump) => {
+                    jump.lu.solve_transpose(&mut x, &mut work);
+                    time -= dot(&x, &jump.time);
+                    for &(row, event, a) in &jump.ramps {
+                        events[event] -= a * x[row];
+                    }
+                    for (event, flow, _) in &jump.corrections {
+                        let weight = dot(&x, flow);
+                        events[*event] += weight;
+                        time -= weight;
+                    }
+                    let mut pre = vec![0.; self.n];
+                    transpose_add(&mut pre, &jump.charge, &x, 1.);
+                    x = pre;
+                }
+                Op::Step(step) => {
+                    let mut end = time;
+                    time = 0.;
+                    if let EndTime::Landing(g) = &step.end_time {
+                        let weight = (end + events[g.event] + dot(&g.velocity, &x)) / g.rate;
+                        for &(node, a) in &g.normal {
+                            if node != GROUND {
+                                x[node.0] -= a * weight;
+                            }
+                        }
+                        for tie in &g.ties {
+                            for &(node, a) in &tie.normal {
+                                if node != GROUND {
+                                    x[node.0] -= a * events[tie.event] / tie.rate;
+                                }
+                            }
+                        }
+                        end = 0.;
+                    }
+                    let mut states = vec![vec![0.; self.n]; step.stages.len()];
+                    states.push(x);
+                    for stage in step.stages.iter().rev() {
+                        let mut y = states.pop().unwrap();
+                        stage.lu.solve_transpose(&mut y, &mut work);
+                        time -= dot(&y, &stage.left_time);
+                        end -= dot(&y, &stage.right_time);
+                        for &(row, event, a) in &stage.ramps {
+                            events[event] -= a * y[row];
+                        }
+                        for (j, m) in &stage.parents {
+                            transpose_add(&mut states[*j], m, &y, 1.);
+                        }
+                    }
+                    match step.end_time {
+                        EndTime::FromStart => time += end,
+                        EndTime::FromEvent(i) => events[i] += end,
+                        _ => (),
+                    }
+                    x = states.pop().unwrap();
+                }
+            }
+        }
+        if x.iter().any(|a| !a.is_finite()) {
+            return Err(error("non-finite transposed monodromy").into());
+        }
+        Ok(x)
     }
 }

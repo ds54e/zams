@@ -167,6 +167,11 @@ const STB_HELP: &str =
   --tian               Use bidirectional gain with a manual probe.
   By default single-probe stb uses directed gain (Y12-Y21)/(Y11+Y22+2Y21).
   --probe Vprobe       Select a zero-volt source inserted in series with the loop
+  --fra                Single-tone closed-loop FRA. Probe points from return to drive.
+  --ret-ref NODE --drv-ref NODE  Kelvin references for voltage ratio (both default 0)
+  --fra-volts V --fra-amps A     Peak injection amplitudes (defaults 1m and 1u)
+  --linearity-tol X    Relative complex change allowed at half drive (default 0.01)
+                       Use --period T and .tran for switching, f = p/(qT) <= 0.45/T.
   --periodic --period T  Shoot the forced orbit on the deck's .tran mesh (T in seconds).
                        Report bidirectional Tian sideband-0 margins and discrete closed-loop Floquet multipliers.
                        In the LTI limit Tian gain is (Y12+Y21)/(Y11+Y22), so reverse
@@ -480,6 +485,12 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
                 "--max-loops",
                 "--tian",
                 "--periodic",
+                "--fra",
+                "--fra-volts",
+                "--fra-amps",
+                "--ret-ref",
+                "--drv-ref",
+                "--linearity-tol",
                 "--period",
                 "--method",
                 "--max-newton",
@@ -785,14 +796,32 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         {
             return Err("--tian requires a single probe".into());
         }
+        let fra = flags.contains_key("--fra");
+        if !fra
+            && [
+                "--fra-volts",
+                "--fra-amps",
+                "--ret-ref",
+                "--drv-ref",
+                "--linearity-tol",
+            ]
+            .iter()
+            .any(|k| flags.contains_key(*k))
+        {
+            return Err("FRA inputs require --fra".into());
+        }
+        if fra && (flags.contains_key("--diff-probes") || flags.contains_key("--raw-out")) {
+            return Err("--fra requires one series probe and CSV or JSON output".into());
+        }
         if flags.contains_key("--periodic") {
             required(&flags, "--period")?;
             if flags.contains_key("--diff-probes") {
                 return Err("--periodic requires a single series probe".into());
             }
-        } else if ["--period", "--method", "--max-newton"]
-            .iter()
-            .any(|k| flags.contains_key(*k))
+        } else if !fra
+            && ["--period", "--method", "--max-newton"]
+                .iter()
+                .any(|k| flags.contains_key(*k))
         {
             return Err("STB shooting options require --periodic".into());
         }
@@ -997,6 +1026,7 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     if !matches!(command, "four" | "fft" | "tranmatch")
         && !shooting
         && !flags.contains_key("--periodic")
+        && !flags.contains_key("--fra")
         && !mc_transient
         && !transient_sens
     {

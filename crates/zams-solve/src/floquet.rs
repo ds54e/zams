@@ -304,9 +304,12 @@ impl PeriodicOrbit {
 }
 
 mod arnoldi;
+mod krylov_schur;
 pub(crate) use arnoldi::{checked_multipliers, projected_values, Spectrum};
+mod event_pac;
 mod events;
 mod hybrid;
+pub use event_pac::{EventPacPoint, EventPstbReport};
 pub use events::EventOrbit;
 pub use hybrid::{HybridEvent, HybridInterval, HybridOrbit, ThresholdNoise};
 

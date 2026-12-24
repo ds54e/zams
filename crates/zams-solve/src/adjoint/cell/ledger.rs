@@ -78,8 +78,25 @@ impl DefectEvaluator {
             return Err(error("invalid ledger objective, support or replay"));
         }
         let result = (|| -> super::Result<ErrorLedger> {
-            let tape = CellTape::record_inner(nominal, until, clocks, &mut drive, true, None)?;
-            let path = CellTape::record_inner(replay, until, clocks, &mut drive, true, None)?.path;
+            let tape = CellTape::record_inner(
+                nominal,
+                until,
+                clocks,
+                &mut drive,
+                true,
+                None,
+                super::TiePolicy::Strict,
+            )?;
+            let path = CellTape::record_inner(
+                replay,
+                until,
+                clocks,
+                &mut drive,
+                true,
+                None,
+                super::TiePolicy::Strict,
+            )?
+            .path;
             tape.check_path(&path)?;
             let value = dot(objective, &nominal.x);
             let checked = dot(objective, &replay.x);
@@ -130,6 +147,7 @@ impl DefectEvaluator {
             Err(CellError::SingularProjection) => {
                 Ok(ErrorLedger::Uncertified(Uncertified::SingularProjection))
             }
+            Err(e) => Err(crate::error(e.to_string())),
         }
     }
 }

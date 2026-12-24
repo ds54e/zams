@@ -69,7 +69,7 @@ fn scalar(j: &mut Json) -> Result<String> {
         Ok(j.number()?.into())
     }
 }
-fn value(j: &mut Json) -> Result<f64> {
+pub(super) fn value(j: &mut Json) -> Result<f64> {
     let x = crate::expr::scalar(&scalar(j)?)?;
     if !x.is_finite() {
         return Err("nonfinite study value".into());
