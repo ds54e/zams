@@ -26,6 +26,20 @@ pub(crate) type IncludeTarget = (PathBuf, Option<String>);
 pub(crate) type IncludeSite = (Arc<Path>, usize);
 pub(crate) type IncludePaths = BTreeMap<IncludeSite, Vec<IncludeTarget>>;
 
+/// Charge a repeated include for its lines and its own overhead. A short
+/// chain of files that each include the next one twice grows exponentially.
+pub(crate) fn replay_budget(used: usize, lines: usize) -> Result<usize> {
+    use crate::spectre::{MAX_REPLAYED_LINES, REPLAY_OVERHEAD};
+    let used = used.saturating_add(lines).saturating_add(REPLAY_OVERHEAD);
+    if used > MAX_REPLAYED_LINES {
+        return Err(format!(
+            "repeated includes exceed the expansion limit of {MAX_REPLAYED_LINES} lines"
+        )
+        .into());
+    }
+    Ok(used)
+}
+
 // Only the active suffix starting at the repeated target forms the cycle.
 // Keep enough of each path to distinguish identically named files.
 pub(crate) fn include_cycle(stack: &[IncludeTarget], next: &IncludeTarget) -> Option<String> {
@@ -105,6 +119,7 @@ pub struct Cards {
     // Native elaboration keeps the first card of each literal run here.
     // Its source location identifies the remaining borrowed physical lines.
     pub lines: Vec<SpiceLine>,
+    pub(crate) replayed: usize,
     pub(crate) stream_rc: bool,
     pub(crate) rc_runs: BTreeMap<IncludeSite, (Arc<String>, std::ops::Range<usize>)>,
     pub(crate) full_lines: OnceLock<Vec<SpiceLine>>,
@@ -1522,7 +1537,7 @@ impl Cards {
         if let Some(paths) = &mut self.campaign_includes {
             paths.push(path.clone());
         }
-        self.inputs.insert(path.clone());
+        let repeated = !self.inputs.insert(path.clone());
         // Cache each selected tree once, including nested eager sections.
         // Always re-read and hash its source before consulting disk.
         let publish = cache.campaign.is_none()
@@ -1563,6 +1578,10 @@ impl Cards {
                     path.display(), path.display()
                 ).into());
             }
+        }
+        if repeated {
+            self.replayed = replay_budget(self.replayed, parsed.line_count())
+                .map_err(|e| format!("{origin}: {e} at {}", path.display()))?;
         }
         let start = self.lines.len();
         self.append(&parsed, stack, cache)?;
@@ -2111,6 +2130,18 @@ enum Action {
 }
 
 impl ParsedCards {
+    // Lines this file adds itself, without its nested includes.
+    fn line_count(&self) -> usize {
+        let runs = self.actions.iter().map(|(_, action)| match action {
+            Action::RcRun {
+                src, start, end, ..
+            } => src[*start..*end].lines().count(),
+            Action::Control(block, _) => block.cards.len(),
+            _ => 0,
+        });
+        self.lines.len() + runs.sum::<usize>()
+    }
+
     // For an unselected file these are exactly the effective unsectioned
     // cards. Includes and control commands can contribute without a line.
     fn has_content(&self) -> bool {

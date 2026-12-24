@@ -7,7 +7,7 @@ pub(crate) use dcmatch::MatchCard;
 mod fanout;
 mod front;
 mod input;
-pub(crate) use input::spice_alter_header;
+pub(crate) use input::{spice_alter_header, MAX_REPLAYED_LINES, REPLAY_OVERHEAD};
 mod laplace;
 mod mos;
 mod mtline;

@@ -319,3 +319,58 @@ V1 out 0 0
     assert_eq!(output(deck, ".if 1\n.param bot=4k\n.endif")?, 0.);
     Ok(())
 }
+
+// Each file includes the next one twice, 2^30 includes of the last in all.
+#[test]
+fn exponential_include_chains_are_rejected_in_both_spice_readers() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let write = |name: String, body: String| std::fs::write(dir.0.join(name), body);
+    for i in 0..30 {
+        let next = |kind| format!(".include {kind}{}.inc\n", i + 1).repeat(2);
+        write(format!("eager{i}.inc"), next("eager"))?;
+        write(
+            format!("late{i}.inc"),
+            format!(".if 1\n{}.endif\n", next("late")),
+        )?;
+    }
+    write("eager30.inc".into(), "* leaf\n".into())?;
+    write("late30.inc".into(), "* leaf\n".into())?;
+    let path = dir.0.join("deck.sp");
+    for (kind, card) in [
+        ("eager", ".include eager0.inc"),
+        ("late", ".if 1\n.include late0.inc\n.endif"),
+    ] {
+        std::fs::write(&path, format!("title\nV1 out 0 1\nR1 out 0 1k\n{card}\n"))?;
+        let error = parse_spice_file(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("repeated includes exceed the expansion limit of 16777216 lines"),
+            "{error}"
+        );
+        // Name the include card that passed the limit.
+        let (origin, _) = error.split_once(": ").unwrap();
+        let (file, line) = origin.rsplit_once(':').unwrap();
+        let name = Path::new(file).file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(kind), "{error}");
+        assert!(line.parse::<usize>()? > 0, "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_include_reuse_stays_within_the_replay_limit() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    std::fs::write(dir.0.join("deck.inc"), "* shared\n")?;
+    let path = dir.0.join("deck.sp");
+    let shared = ".include deck.inc\n".repeat(2000);
+    std::fs::write(
+        &path,
+        format!("title\nV1 out 0 1\nR1 out 0 1k\n{shared}.if 1\n{shared}.endif\n"),
+    )?;
+    parse_spice_file(&path)?;
+    let limit = crate::spectre::MAX_REPLAYED_LINES;
+    let last = limit - crate::spectre::REPLAY_OVERHEAD;
+    assert_eq!(crate::cards::replay_budget(0, last)?, limit);
+    assert!(crate::cards::replay_budget(0, last + 1).is_err());
+    assert!(crate::cards::replay_budget(1, usize::MAX).is_err());
+    Ok(())
+}

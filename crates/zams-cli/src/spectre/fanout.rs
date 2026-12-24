@@ -4,10 +4,8 @@ use super::{
     input::Line,
     parameters::Guards,
 };
-use crate::{cards::split, Result};
+use crate::{cards::split, front::MAX_INSTANCES, Result};
 use std::collections::BTreeMap;
-
-const MAX_INSTANCES: usize = 1 << 20;
 
 #[derive(Default)]
 struct Cell<'a> {
@@ -170,6 +168,28 @@ mod tests {
             );
             assert!(error.starts_with("deck.scs:"), "{error}");
         }
+    }
+
+    // The static count skips guarded calls, so the expansion itself must stop.
+    #[test]
+    fn guarded_calls_with_varying_parameters_are_rejected() {
+        let mut src = String::from(
+            "simulator lang=spectre\nsubckt c0 (a b)\nparameters q0=1\nr1 (a b) resistor r=1k\nends c0\n",
+        );
+        // Distinct names avoid a collision warning per instance.
+        for i in 1..=30 {
+            let c = i - 1;
+            src += &format!(
+                "subckt c{i} (a b)\nparameters q{i}=1\nif (q{i}>0) {{\nx1 (a b) c{c} q{c}=q{i}+1\nx2 (a b) c{c} q{c}=q{i}+2\n}}\nends c{i}\n"
+            );
+        }
+        src += "x0 (a 0) c30\nv1 (a 0) vsource dc=1\no1 dc\n";
+        let error = load(&src).unwrap_err().to_string();
+        assert!(
+            error.ends_with("expansion limit of 1048576 subcircuit instances"),
+            "{error}"
+        );
+        assert!(error.starts_with("deck.scs:"), "{error}");
     }
 
     #[test]

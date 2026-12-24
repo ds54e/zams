@@ -1206,6 +1206,7 @@ pub(super) fn check_paths(config: &Config, root: &super::Block<'_>, spectre: boo
 
     let mut resolver = Resolver::new(config)?;
     let mut pending = vec![(String::new(), vec![root], 0)];
+    let mut instances = 0;
     while let Some((parent, frames, depth)) = pending.pop() {
         let mut seen = BTreeMap::new();
         let block = frames.last().unwrap();
@@ -1275,6 +1276,14 @@ pub(super) fn check_paths(config: &Config, root: &super::Block<'_>, spectre: boo
                     Selection::Unavailable => continue,
                 };
             if config.searches_cells() || resolver.parents.contains_key(&prefix) {
+                instances += 1;
+                if instances > super::MAX_INSTANCES {
+                    return Err(super::located(
+                        line,
+                        format!("{prefix}: {}", super::instance_limit_error()),
+                    )
+                    .into());
+                }
                 // Siblings see their declaring scope, not the caller's private definitions.
                 let mut next = frames[..=index].to_vec();
                 next.push(selected);
@@ -1308,6 +1317,30 @@ mod tests {
             .filter(|e| e.kind == 'r')
             .map(|e| Ok((e.nodes[0].clone(), crate::expr::scalar(&e.args[0])?)))
             .collect()
+    }
+
+    #[test]
+    fn exponential_trees_with_view_bindings_are_rejected() -> Result<()> {
+        let mut src = String::from(".subckt c0 p\nR1 p 0 10\n.ends\n");
+        for i in 1..=30 {
+            let c = i - 1;
+            src += &format!(".subckt c{i} p\nX1 p c{c}\nX2 p c{c}\n.ends\n");
+        }
+        let cards = crate::cards::Cards {
+            lines: spice(&(src + "X0 a c30")),
+            cosim_config: Some(parse(
+                "config c; design chip; cell c0 liblist rtl spice; endconfig",
+            )?),
+            ..Default::default()
+        };
+        let walk = check_spice(cards.cosim_config.as_ref().unwrap(), &cards.lines);
+        for error in [walk.err().unwrap(), resistances(&cards).unwrap_err()] {
+            assert!(
+                error.to_string().contains("expansion limit of 1048576"),
+                "{error}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

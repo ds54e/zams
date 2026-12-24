@@ -267,8 +267,8 @@ struct ParsedLine {
 // A short chain of files that each include the next one twice grows
 // exponentially. Bound the lines replayed from files already read, charging
 // each repeated include for its own overhead even if the file is empty.
-const MAX_REPLAYED_LINES: usize = 1 << 24;
-const REPLAY_OVERHEAD: usize = 256;
+pub(crate) const MAX_REPLAYED_LINES: usize = 1 << 24;
+pub(crate) const REPLAY_OVERHEAD: usize = 256;
 
 #[derive(Default)]
 struct IncludeCache<'a> {

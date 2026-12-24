@@ -4672,6 +4672,9 @@ struct Selection<'a> {
     alter_functions: BTreeSet<String>,
     control: crate::cards::ControlState,
     grid: Option<GridGuards>,
+    // Files already selected here, and the lines replayed from them.
+    files: HashSet<*const ParsedInclude>,
+    replayed: usize,
 }
 
 impl Selection<'_> {
@@ -4760,6 +4763,8 @@ type AlterCalls<'a> = BTreeMap<String, Option<&'a str>>;
 // selection. A top-level X call can itself contain 128 nested instances.
 const MAX_DEFINITION_DEPTH: usize = 128;
 const MAX_INSTANCE_DEPTH: usize = 129;
+// Depth alone does not bound a hierarchy that calls each cell twice.
+pub(crate) const MAX_INSTANCES: usize = 1 << 20;
 
 pub(crate) fn check_definition_depth(depth: usize) -> Result<()> {
     if depth >= MAX_DEFINITION_DEPTH {
@@ -4772,6 +4777,10 @@ pub(crate) fn check_definition_depth(depth: usize) -> Result<()> {
 
 fn instance_depth_error() -> String {
     format!("subcircuit instance depth exceeds limit of {MAX_INSTANCE_DEPTH}")
+}
+
+pub(crate) fn instance_limit_error() -> String {
+    format!("hierarchy exceeds the expansion limit of {MAX_INSTANCES} subcircuit instances")
 }
 
 // Resolve unqualified CoSim overrides with the same parameter and source
@@ -7841,6 +7850,8 @@ struct Expansion<'a> {
     soa: Vec<crate::soa::Monitor>,
     globals: BTreeSet<String>,
     serial: u64,
+    // The instance limit ends every pass, even one that defers other errors.
+    exhausted: bool,
     seed: DrawKey<'a>,
     // Only X calls enter this path. Re-rendering a block after include or
     // function selection is still the same invocation.
@@ -9078,6 +9089,10 @@ impl<'a> Expansion<'a> {
                     result => result?,
                 }
             };
+            if !state.files.insert(Rc::as_ptr(&file)) {
+                state.replayed = crate::cards::replay_budget(state.replayed, file.lines.len())
+                    .map_err(|e| located(line, e))?;
+            }
             selected.push((key.clone(), file.clone()));
             self.includes.push((key, file.clone()));
             self.inputs.extend(file.inputs.iter().cloned());
@@ -10567,6 +10582,10 @@ impl<'a> Expansion<'a> {
                     self.router
                         .instance_cells
                         .insert(path.to_string(), sub.to_string());
+                    if self.serial >= MAX_INSTANCES as u64 {
+                        self.exhausted = true;
+                        return Err(call_error(instance_limit_error()).into());
+                    }
                     self.serial += 1;
                     let id = format!("__zams_instance_{}", self.serial);
                     let mut definition =
@@ -10615,6 +10634,7 @@ impl<'a> Expansion<'a> {
                     self.active.pop();
                     let multiplier = match result {
                         Ok(multiplier) => multiplier,
+                        Err(e) if self.exhausted => return Err(e),
                         Err(e) => {
                             let error = located(l, e);
                             if let Some(includes) = checkpoint {

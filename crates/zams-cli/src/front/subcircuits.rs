@@ -39,6 +39,21 @@ struct Cell<'a> {
     done: bool,
     // Longest chain of calls below this cell, including shared descendants.
     depth: usize,
+    // Instances below this cell, counting shared descendants per call.
+    instances: usize,
+}
+
+impl Cell<'_> {
+    // Add one call to a finished cell, reporting the call that passes the limit.
+    fn count_call(&mut self, call: usize, depth: usize, below: usize) -> Option<String> {
+        self.depth = self.depth.max(depth + 1);
+        self.instances = self.instances.saturating_add(below).saturating_add(1);
+        (self.instances > MAX_INSTANCES).then(|| {
+            let line = self.calls[call];
+            let cmd = lowercase(split(&line.text).0);
+            located(line, format!("{cmd}: {}", instance_limit_error()))
+        })
+    }
 }
 
 // Follow declaration parents, innermost first, independent of call order.
@@ -261,7 +276,7 @@ impl ReferenceHierarchy {
     }
 }
 
-// Check reachable calls before either recursive elaborator starts expanding
+// Check reachable calls, their depth and their total count before either recursive elaborator starts expanding
 // instances. Leave instance-dependent guards and late binding to Expansion::render.
 pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
     let Some(mut cells) = index_calls(lines, None)? else {
@@ -272,19 +287,22 @@ pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
     // The native reader also expands recursively. Remember the first depth
     // violation, but finish the iterative walk so a cycle takes precedence.
     let mut too_deep = None;
+    let mut too_many = None;
     let mut path = vec![(0usize, Cow::Borrowed(""), 0usize)];
     while let Some((scope, _, next)) = path.last_mut() {
         let cell = &mut cells[*scope];
         let Some(&line) = cell.calls.get(*next) else {
             cell.active = None;
             cell.done = true;
-            let depth = cell.depth;
+            let (depth, below) = (cell.depth, cell.instances);
             path.pop();
-            if let Some(&(parent, _, _)) = path.last() {
-                cells[parent].depth = cells[parent].depth.max(depth + 1);
+            if let Some(&(parent, _, next)) = path.last() {
+                let error = cells[parent].count_call(next - 1, depth, below);
+                too_many = too_many.or(error);
             }
             continue;
         };
+        let call = *next;
         *next += 1;
         let (cmd, args) = split(&line.text);
         let error = |message: String| located(line, format!("{}: {message}", lowercase(cmd)));
@@ -309,13 +327,15 @@ pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
             too_deep = Some(error(instance_depth_error()));
         }
         if cells[child].done {
-            cells[parent].depth = cells[parent].depth.max(cells[child].depth + 1);
+            let (depth, below) = (cells[child].depth, cells[child].instances);
+            let error = cells[parent].count_call(call, depth, below);
+            too_many = too_many.or(error);
         } else {
             cells[child].active = Some(path.len());
             path.push((child, sub, 0));
         }
     }
-    if let Some(error) = too_deep {
+    if let Some(error) = too_deep.or(too_many) {
         return Err(error.into());
     }
     Ok(())
@@ -757,5 +777,81 @@ Xlast k wrapper",
             1,
         );
         check_error(&guarded, 4096 * 3 + 8, reason)
+    }
+}
+
+#[cfg(test)]
+mod fanout_tests {
+    use super::*;
+
+    // Each level calls the previous one twice, 2^(levels+1)-1 instances in all.
+    fn tree(levels: usize, guard: bool) -> String {
+        let mut src = String::from("title\nV1 a 0 1\n.subckt c0 a b q0=1\nR1 a b 1k\n.ends\n");
+        for i in 1..=levels {
+            let c = i - 1;
+            // Distinct names avoid a collision warning per instance.
+            let (open, close) = if guard {
+                (format!(".if (q{i}>0)\n"), ".endif\n")
+            } else {
+                Default::default()
+            };
+            src += &format!(
+                ".subckt c{i} a b q{i}=1\n{open}x1 a b c{c} q{c}={{q{i}+1}}\nX2 a b C{c} q{c}={{q{i}+2}}\n{close}.ends\n"
+            );
+        }
+        src + &format!("x0 a 0 c{levels}\n")
+    }
+
+    fn load(src: &str) -> Result<SpiceDeck> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("deck.sp");
+        std::fs::write(&path, src)?;
+        parse_spice_file(&path)
+    }
+
+    fn check(src: &str) -> Result<()> {
+        let lines: Vec<_> = src
+            .lines()
+            .skip(1)
+            .map(|text| SpiceLine {
+                text: text.into(),
+                source: None,
+            })
+            .collect();
+        check_calls(&lines)
+    }
+
+    #[test]
+    fn exponential_subckt_trees_are_rejected() {
+        // Guards depend on each instance, so only expansion can count them.
+        for guard in [false, true] {
+            let error = load(&tree(30, guard)).unwrap_err().to_string();
+            assert!(
+                error.ends_with(
+                    "x2: hierarchy exceeds the expansion limit of 1048576 subcircuit instances"
+                ),
+                "{error}"
+            );
+            assert_eq!(error.matches("deck.sp:").count(), 1, "{error}");
+        }
+    }
+
+    #[test]
+    fn instance_limit_is_exact_and_ignores_uncalled_cells() -> Result<()> {
+        // A tree of 2^20-1 instances leaves room for exactly one more.
+        let src = tree(19, false);
+        check(&src)?;
+        check(&format!("{src}x1 a 0 c0\n"))?;
+        assert!(check(&format!("{src}x1 a 0 c0\nx2 a 0 c0\n")).is_err());
+        check(&tree(30, false).replace("x0 a 0 c30\n", "x0 a 0 c3\n"))?;
+        load(&tree(8, true))?;
+        Ok(())
+    }
+
+    #[test]
+    fn cycles_take_precedence_over_the_instance_limit() {
+        let src = tree(30, false).replace("R1 a b 1k\n", "R1 a b 1k\nx1 a b c30\n");
+        let error = check(&src).unwrap_err().to_string();
+        assert!(error.contains("recursive subcircuit cycle"), "{error}");
     }
 }
