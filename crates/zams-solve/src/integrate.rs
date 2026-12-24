@@ -1613,6 +1613,28 @@ impl HashJob {
     }
 }
 
+// Only accepted stages may change the reduced Newton fallback streak.
+// Roll it back on every retry, including event cuts, and on terminal errors.
+struct TrialFallbacks<'a> {
+    circuit: &'a Circuit,
+    saved: u8,
+    accepted: bool,
+}
+
+impl TrialFallbacks<'_> {
+    fn accept(mut self) {
+        self.accepted = true;
+    }
+}
+
+impl Drop for TrialFallbacks<'_> {
+    fn drop(&mut self) {
+        if !self.accepted {
+            self.circuit.set_reduced_failures(self.saved);
+        }
+    }
+}
+
 struct Trial {
     hashed: Option<(Arc<[f64]>, u64)>,
     floating_group: bool,
@@ -6201,7 +6223,11 @@ impl Simulator {
                 prediction = Prediction::History;
             }
             scratch.stage_iterations = 0;
-            let reduced_failures = self.circuit.reduced_failures();
+            let fallbacks = TrialFallbacks {
+                circuit: &self.circuit,
+                saved: self.circuit.reduced_failures(),
+                accepted: false,
+            };
             let trial =
                 self.trial_with_scratch(end, method, force_restart, seed, &device_noise, scratch);
             if let Some(before) = ring_refactors.take() {
@@ -6239,7 +6265,7 @@ impl Simulator {
                     // Discard failed pivots and native stamp deltas before retry.
                     self.circuit.reset_trial_caches(true);
                     // Neither its fallbacks nor its successes were accepted.
-                    self.circuit.set_reduced_failures(reduced_failures);
+                    drop(fallbacks);
                     e.record(&mut self.stats.failures, h);
                     // A predictor can cross a cutoff even at the minimum step.
                     // Retry once from the accepted bias (or the TR stage), keeping
@@ -6730,6 +6756,7 @@ impl Simulator {
                 continue;
             }
             if cut == self.time && (at_start || !switch_landing.is_empty()) {
+                drop(fallbacks);
                 self.commit_left(at_start.then_some(&s), &switch_landing, &mut initial_events)?;
                 // A zero-time switch or guard assignment can change the accepted bias.
                 if self.config.noise_seed().is_some() {
@@ -6891,6 +6918,7 @@ impl Simulator {
             // right limit for a jump and publish the post-accept snapshot.
             let endpoint = post.as_mut().map_or(&mut sample, |(accepted, _)| accepted);
             endpoint.circuit.native_accept(end, &mut endpoint.native)?;
+            fallbacks.accept();
             let native_corner = endpoint.circuit.native_events()
                 && endpoint
                     .native

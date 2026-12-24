@@ -30,21 +30,26 @@ fn simulator(deck: &str, ax: bool, workers: usize, h: f64) -> Result<Simulator> 
 
 // The hashes pin the reduced arithmetic. Check it independently against the
 // full, unreduced matrix so that a new hash cannot hide a wrong waveform.
-fn assert_tracks_unreduced(sim: &Simulator, body: &str, stop: f64, h: f64) -> Result<()> {
+fn assert_tracks_unreduced(sim: &mut Simulator, body: &str, stop: f64, h: f64) -> Result<()> {
     let mut full = simulator(body, false, 1, h)?;
-    full.advance(stop)?;
-    let worst = sim
-        .x
-        .iter()
-        .zip(&*full.x)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0., f64::max);
-    // The largest difference is 6e-12, in the RC chain.
-    assert!(
-        worst < 2e-11,
-        "reduced and full solutions differ by {worst:e}"
-    );
-    Ok(())
+    loop {
+        assert_eq!(sim.time, full.time);
+        assert_eq!(sim.x.len(), full.x.len());
+        for (row, (a, b)) in sim.x.iter().zip(&*full.x).enumerate() {
+            assert!(
+                (a - b).abs() < 2e-11,
+                "t={:e}, row {row}: reduced {a:e}, full {b:e}",
+                sim.time
+            );
+        }
+        if sim.time == stop {
+            return Ok(());
+        }
+        for run in [&mut *sim, &mut full] {
+            let (step, _) = run.step(stop)?;
+            run.recycle_step(step);
+        }
+    }
 }
 
 #[test]
@@ -79,7 +84,7 @@ fn pex_baselines() -> Result<()> {
         let (_, body) = deck.split_once('\n').unwrap();
         let (body, _) = body.split_once(".tran").unwrap();
         let mut sim = simulator(body, true, 1, h)?;
-        sim.advance(stop)?;
+        assert_tracks_unreduced(&mut sim, body, stop, h)?;
         assert_eq!(sim.circuit.newton_timing().condensed_rows, rows);
         assert_eq!(
             sim.trajectory_hash,
@@ -87,7 +92,6 @@ fn pex_baselines() -> Result<()> {
             "{}",
             deck.lines().next().unwrap()
         );
-        assert_tracks_unreduced(&sim, body, stop, h)?;
     }
     Ok(())
 }
@@ -123,13 +127,13 @@ fn fanout(nets: &[usize]) -> String {
 fn at_cap() -> Result<()> {
     let deck = fanout(&[256]);
     let mut sim = simulator(&deck, true, 1, 1e-10)?;
-    sim.advance(2e-10)?;
+    assert_tracks_unreduced(&mut sim, &deck, 2e-10, 1e-10)?;
     assert_eq!(sim.circuit.newton_timing().condensed_rows, 256);
     assert_eq!(sim.stats.last_linear.structural_nnz, 66_053);
     // The 256-row interior uses the symmetric LDL factor since 44381e2c.
     // Forcing LU restores the hash of b5910187.
     assert_eq!(sim.trajectory_hash, 0xc529_6812_4a91_bd17);
-    assert_tracks_unreduced(&sim, &deck, 2e-10, 1e-10)
+    Ok(())
 }
 
 #[test]

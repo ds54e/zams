@@ -3092,6 +3092,41 @@ fn adaptive_rejection_keeps_the_accepted_reduced_streak() -> Result<()> {
 }
 
 #[test]
+fn lte_retries_only_count_the_accepted_reduced_fallback() -> Result<()> {
+    use crate::{Config, Method, Simulator};
+    let mut b = CircuitBuilder::new();
+    always_rejected_island(&mut b);
+    let out = b.node("out");
+    b.current(GROUND, out, Source::Pwl(vec![(0., 11.), (1., -3.)]));
+    b.resistor(out, GROUND, 1.);
+    b.capacitor(out, GROUND, 1.);
+    let config = Config {
+        method: Method::Gear2,
+        backend: Backend::Sparse,
+        initial_step: 1.,
+        max_step: 1.,
+        rtol: 1e-7,
+        reduced_newton: true,
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+    let mark = sim.snapshot()?;
+    let mut replay = sim.replay(&mark)?;
+    for run in [&mut sim, &mut replay] {
+        let before = run.circuit.newton_timing().condense_fallbacks;
+        run.step(1.)?;
+        assert!(run.stats.lte_rejected > 0);
+        assert_eq!(run.stats.rejected, run.stats.lte_rejected);
+        let fallbacks = run.circuit.newton_timing().condense_fallbacks - before;
+        assert_eq!(fallbacks, run.stats.lte_rejected + 1);
+        let w = run.circuit.workspace.lock().unwrap();
+        assert_eq!((w.reduced_failures, w.reduced_ineligible), (1, None));
+    }
+    assert_eq!(sim.trajectory_hash, replay.trajectory_hash);
+    Ok(())
+}
+
+#[test]
 fn reduced_shape_is_observed_before_the_border_budget_declines() -> Result<()> {
     const PORTS: usize = 192;
     const N: usize = 8192;

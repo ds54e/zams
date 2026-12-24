@@ -451,10 +451,12 @@ fn ladder_longer_than_configured_is_rejected_before_any_tolerance() {
             ..default_config()
         };
         for len in [depth + 1, 64, 65, 66, 1000] {
-            let out = grade_bilateral(&vec![1.0; len], &cfg, &Limit::AtMost(2.0), false);
-            assert_eq!(out.exit_code, 3, "{len} values for {depth} rungs");
-            assert_eq!(out.reason_code, "LADDER_DEPTH_EXCEEDED");
-            assert!(out.status.is_none() && out.spread.is_none());
+            for value in [1.0, f64::NAN, f64::INFINITY] {
+                let out = grade_bilateral(&vec![value; len], &cfg, &Limit::AtMost(2.0), false);
+                assert_eq!(out.exit_code, 3, "{len} values for {depth} rungs");
+                assert_eq!(out.reason_code, "LADDER_DEPTH_EXCEEDED");
+                assert!(out.status.is_none() && out.spread.is_none());
+            }
         }
     }
 }

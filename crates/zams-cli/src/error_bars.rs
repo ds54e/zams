@@ -208,6 +208,17 @@ pub fn grade_bilateral(
         };
     }
     let depth = rung_values.len();
+    // Tolerances exist only for configured rungs. `reltol_at` shifts by the
+    // rung index, so a longer ladder must not reach it.
+    if depth > config.depth || depth > u64::BITS as usize {
+        return GradeOutcome {
+            exit_code: 3,
+            reason_code: "LADDER_DEPTH_EXCEEDED",
+            status: None,
+            spread: None,
+        };
+    }
+
     if depth == 0 || rung_values.iter().any(|v| !v.is_finite()) {
         return GradeOutcome {
             exit_code: 4,
@@ -221,17 +232,6 @@ pub fn grade_bilateral(
                 depth,
                 richardson_used: false,
             }),
-        };
-    }
-
-    // Tolerances exist only for configured rungs. `reltol_at` shifts by the
-    // rung index, so a longer ladder must not reach it.
-    if depth > config.depth {
-        return GradeOutcome {
-            exit_code: 3,
-            reason_code: "LADDER_DEPTH_EXCEEDED",
-            status: None,
-            spread: None,
         };
     }
 
