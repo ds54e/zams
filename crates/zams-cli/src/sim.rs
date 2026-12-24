@@ -98,8 +98,9 @@ With .option savecurrents, named branch currents supplement default or requested
 Native model paths in the deck and on the command line must point to trusted libraries.
 
 Transient solver options (omit on|off to enable a switch)
-  --preset cx|ax|mx        cx preserves defaults. ax and mx fold parallel devices,
-                           prune floating capacitor stubs and enable reduced Newton.
+  --preset cx|ax|mx        cx preserves defaults. Every preset prunes unobserved
+                           zero-current floating capacitor stubs. ax and mx also
+                           fold parallel devices and enable reduced Newton.
                            ax defaults to TRAL off. mx selects SpiceTrap, liberal
                            LTE, reltol at least 2.5e-4 and TICER at 10 GHz. It scales
                            the deck max step by 6 for adaptive reduced Newton without noise.
@@ -858,8 +859,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     // DeckPlan only passes annotated extractions to the pin binder.
     // Inline TICER also needs the ordinary DSPF/SPEF branches.
-    let optimizations = (fold || fmax.is_some())
-        .then(|| crate::front::TransientOptions::new(fold, fmax, workers, parasitics.clone()));
+    // Every preset drops exact zero-current capacitor stubs. cx folds nothing.
+    let mut options = crate::front::TransientOptions::new(fold, fmax, workers, parasitics.clone());
     let mut plan = DeckPlan::new(&cards, &flags, parasitics)?;
     let mut shared_parse = load_start.map(|start| start.elapsed());
     let supports_tral = plan
@@ -902,32 +903,30 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         requests,
         declared: mut destinations,
     } = control::requests(&cards, &flags)?;
-    if let Some(mut options) = optimizations {
-        if preset == Preset::Mx {
-            // Lumping changes the circuit that auto inspects, so it needs
-            // an explicit request.
-            options.enable_mx_lumping(reduced_newton, profile);
-        }
-        let mut protected = Vec::new();
-        for probe in cli_probes.iter().chain(&card_probes) {
-            if let Some((p, n)) = differential(probe) {
-                protected.extend([Probe::Voltage(p.into()), Probe::Voltage(n.into())]);
-            } else {
-                protected.push(probe.clone());
-            }
-        }
-        for (_, name, _) in &cards.control.bindings {
-            protected.push(Probe::Voltage(name.clone()));
-        }
-        options.protect_outputs(
-            &protected,
-            card_outputs.has_wildcards() || (!requests.is_empty() && !explicit_probes),
-        );
-        if flags.contains_key("--noise-fmax") || plan.typed_ir().is_some() {
-            options.preserve_all();
-        }
-        plan.template.enable_optimizations(options)?;
+    if preset == Preset::Mx {
+        // Lumping changes the circuit that auto inspects, so it needs
+        // an explicit request.
+        options.enable_mx_lumping(reduced_newton, profile);
     }
+    let mut protected = Vec::new();
+    for probe in cli_probes.iter().chain(&card_probes) {
+        if let Some((p, n)) = differential(probe) {
+            protected.extend([Probe::Voltage(p.into()), Probe::Voltage(n.into())]);
+        } else {
+            protected.push(probe.clone());
+        }
+    }
+    for (_, name, _) in &cards.control.bindings {
+        protected.push(Probe::Voltage(name.clone()));
+    }
+    options.protect_outputs(
+        &protected,
+        card_outputs.has_wildcards() || (!requests.is_empty() && !explicit_probes),
+    );
+    if flags.contains_key("--noise-fmax") || plan.typed_ir().is_some() {
+        options.preserve_all();
+    }
+    plan.template.enable_optimizations(options)?;
     let accepted_grid = match flags.get("--wave-grid").map(String::as_str) {
         Some(_) if !flags.contains_key("--wave-out") && requests.is_empty() => {
             return Err("--wave-grid requires --wave-out or --raw-out".into())
@@ -1051,42 +1050,41 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             configure_accuracy(&mut deck, fast, preset == Preset::Mx)?;
             let assertion = crate::soa::assess(&deck, crate::soa::Scope::Point(point))?;
             let mut reduced_fmax = None;
-            if fold || fmax.is_some() {
-                let stats = plan.template.take_optimizations(point)?;
-                if fold && verbose {
-                    writeln!(io::stderr(),
-                    "fold_count={} cap_mim={}->{} mos_fold_count={} parallel_caps={} floating_stubs={}",
-                    stats.caps + stats.mos + stats.parallel_caps,
-                    stats.cap_count,
-                    stats.cap_count - stats.caps,
-                    stats.mos,
-                    stats.parallel_caps,
-                    stats.floating_stubs
-                )?;
+            let stats = plan.template.take_optimizations(point)?;
+            let pruned = stats.floating_stubs != 0;
+            if fold && verbose {
+                writeln!(io::stderr(),
+                "fold_count={} cap_mim={}->{} mos_fold_count={} parallel_caps={} floating_stubs={}",
+                stats.caps + stats.mos + stats.parallel_caps,
+                stats.cap_count,
+                stats.cap_count - stats.caps,
+                stats.mos,
+                stats.parallel_caps,
+                stats.floating_stubs
+            )?;
+            }
+            if let Some(hz) = fmax {
+                if stats.eliminated > 0 {
+                    reduced_fmax = Some(hz);
+                } else if flags.contains_key("--rc-fmax") && !ticer_notice_emitted {
+                    writeln!(
+                        io::stderr(),
+                        "warning: --rc-fmax eliminated 0 nodes at sweep point {} ({hz:e} Hz)",
+                        point + 1
+                    )?;
+                    ticer_notice_emitted = true;
                 }
-                if let Some(hz) = fmax {
-                    if stats.eliminated > 0 {
-                        reduced_fmax = Some(hz);
-                    } else if flags.contains_key("--rc-fmax") && !ticer_notice_emitted {
-                        writeln!(
-                            io::stderr(),
-                            "warning: --rc-fmax eliminated 0 nodes at sweep point {} ({hz:e} Hz)",
-                            point + 1
-                        )?;
-                        ticer_notice_emitted = true;
-                    }
-                    if let Some(rc) = stats.network {
-                        deck.parasitics = Some(std::sync::Arc::new(rc));
-                    }
-                    if verbose {
-                        writeln!(
-                            io::stderr(),
-                            "ticer fmax={hz:e} reduction_count={} rc_branches={}->{}",
-                            stats.eliminated,
-                            stats.branches.0,
-                            stats.branches.1
-                        )?;
-                    }
+                if let Some(rc) = stats.network {
+                    deck.parasitics = Some(std::sync::Arc::new(rc));
+                }
+                if verbose {
+                    writeln!(
+                        io::stderr(),
+                        "ticer fmax={hz:e} reduction_count={} rc_branches={}->{}",
+                        stats.eliminated,
+                        stats.branches.0,
+                        stats.branches.1
+                    )?;
                 }
             }
             for warning in deck.osdi_warnings(true) {
@@ -1317,7 +1315,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     configure_accuracy(&mut reference, fast, preset == Preset::Mx)?;
                     Ok(reference)
                 };
-                let full = fold.then(|| load(true)).transpose()?;
+                let full = (fold || pruned).then(|| load(true)).transpose()?;
                 let schematic = (request.kind == crate::analysis::info::Kind::Captab
                     && flags.contains_key("--parasitics"))
                 .then(|| load(false))

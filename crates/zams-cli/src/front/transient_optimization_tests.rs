@@ -382,6 +382,48 @@ Crail in 0 1p";
 }
 
 #[test]
+fn cx_prunes_only_exact_floating_cap_stubs() -> Result<()> {
+    // cx (fold off) keeps parallel caps, MOS cards, probed, IC and
+    // current-observed stubs. Only an unobserved degree-one leaf goes.
+    let src = ".model nch nmos level=1
+V1 in 0 1
+Ma in in 0 0 nch l=150n
+Mb in in 0 0 nch l=150n
+Cpar1 in 0 1p
+Cpar2 in 0 2p
+Cdead in stub 1p
+Cseen in seen 1p
+Cinit in init 1p ic=1
+Ccur in cur 1p
+Cleft in mid 1p
+Cright mid 0 1p";
+    let probes = [
+        crate::deck::Probe::parse("v(seen)")?,
+        crate::deck::Probe::parse("i(ccur)")?,
+    ];
+    let (deck, stats) = optimized_point(src, &probes, false, false)?;
+    assert_eq!(
+        (
+            stats.caps,
+            stats.mos,
+            stats.parallel_caps,
+            stats.floating_stubs
+        ),
+        (0, 0, 0, 1)
+    );
+    let names: Vec<_> = deck.elements().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["v1", "ma", "mb", "cpar1", "cpar2", "cseen", "cinit", "ccur", "cleft", "cright"]
+    );
+    // An .ic card keeps every stub, as in the folding presets.
+    let (deck, stats) = optimized_point(&format!("{src}\n.ic v(stub)=0"), &probes, false, false)?;
+    assert_eq!(stats.floating_stubs, 0);
+    assert!(deck.elements().iter().any(|e| e.name == "cdead"));
+    Ok(())
+}
+
+#[test]
 fn floating_cap_prune_preserves_declared_and_measured_nodes() -> Result<()> {
     for guard in [
         ".ic v(tap)=1",

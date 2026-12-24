@@ -1107,7 +1107,8 @@ impl BoundLayout {
         lines: &mut [SpiceLine],
         indices: &HashMap<String, usize>,
         passives: &mut Vec<(&zams_solve::SpiceElement, f64)>,
-        prune: bool,
+        merge: bool,
+        prune: Option<&BTreeSet<String>>,
     ) -> (usize, usize) {
         let mut first = HashMap::new();
         let mut merged = 0;
@@ -1119,7 +1120,7 @@ impl BoundLayout {
             let (p, n) = (&e.nodes[0], &e.nodes[1]);
             let pair = if p < n { (p, n) } else { (n, p) };
             let j = *first.entry(pair).or_insert(i);
-            if i == j {
+            if i == j || !merge {
                 continue;
             }
             let (keep, sum) = &mut passives[j];
@@ -1149,7 +1150,7 @@ impl BoundLayout {
         }
         drop(first);
         let mut pruned = 0;
-        if prune {
+        if let Some(currents) = prune {
             // Count every incident terminal after merging. A degree-one
             // endpoint on a C has exactly zero conductance. Even a very
             // high resistance would have made it ineligible.
@@ -1173,7 +1174,11 @@ impl BoundLayout {
             };
             for &(e, _) in passives.iter().filter(|(e, _)| e.kind == 'c') {
                 let line = &mut lines[indices[&e.name]];
-                if line.text.is_empty() {
+                // An initial condition or a current probe observes the stub.
+                if line.text.is_empty()
+                    || deck.capacitor_ic.contains_key(&e.name)
+                    || currents.contains(&e.name)
+                {
                     continue;
                 }
                 let (p, n) = (e.nodes[0].as_str(), e.nodes[1].as_str());
@@ -1476,13 +1481,15 @@ impl BoundLayout {
             protected
         });
         self.outputs.nodes.append(&mut self.ports);
-        let mut fold = options.fold
-            && !self.mismatch
+        // Every preset may drop an exact zero-current capacitor stub. Only
+        // folding presets merge, fold MOS or MiM cards.
+        let mut prune = !self.mismatch
             && deck.ic.is_empty()
             && !deck
                 .parameters
                 .get("mc_mm_switch")
                 .is_some_and(|x| *x != 0.);
+        let mut fold = options.fold && prune;
         let mut stack = vec![""];
         let mut indices = HashMap::new();
         let mut bodies = HashMap::new();
@@ -1510,7 +1517,10 @@ impl BoundLayout {
                     }
                     parameters.entry(scope).or_default().push(args.to_owned());
                 }
-                ".ic" | ".sens" | ".noise" | ".pnoise" | ".trannoise" => fold = false,
+                ".ic" | ".sens" | ".noise" | ".pnoise" | ".trannoise" => {
+                    fold = false;
+                    prune = false;
+                }
                 name if name.starts_with(['x', 'm', 'c', 'r']) => {
                     let leaf = zams_solve::escape_spice_name(name);
                     let path = *stack.last().unwrap();
@@ -1537,7 +1547,7 @@ impl BoundLayout {
                 &options.outputs.currents,
             );
         }
-        if fold || options.fmax.is_some() {
+        if fold || prune || options.fmax.is_some() {
             let mut passives = Vec::new();
             let mut has_resistors = false;
             if let Some(rc) = extraction.filter(|_| options.fmax.is_some()) {
@@ -1590,7 +1600,7 @@ impl BoundLayout {
                 self.outputs.nodes.extend(e.nodes.iter().cloned());
             }
             self.outputs.nodes.extend(global_nodes(lines));
-            if fold {
+            if fold || prune {
                 // A separately stamped extraction can connect an apparent
                 // leaf through an alias or port outside the host deck.
                 (stats.parallel_caps, stats.floating_stubs) = self.fold_linear_caps(
@@ -1598,7 +1608,8 @@ impl BoundLayout {
                     lines,
                     &indices,
                     &mut passives,
-                    extraction.is_none(),
+                    fold,
+                    (prune && extraction.is_none()).then_some(&options.outputs.currents),
                 );
             }
             let Some(fmax) = options.fmax else {
