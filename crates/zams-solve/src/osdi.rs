@@ -505,6 +505,16 @@ impl Circuit {
         Ok(())
     }
 
+    /// The step leaving an exact DC operating point keeps exact device
+    /// evaluation. Its history charge was solved without the transient
+    /// preset, so an MX charge at the first endpoint would inject dQ/h.
+    pub(crate) fn native_exact_step(&self, exact: bool) {
+        let w = self.workspace.lock().unwrap();
+        if let Some(native) = w.native.as_ref() {
+            native.pool.lock().unwrap().exact_step = exact;
+        }
+    }
+
     pub(crate) fn native_final_step(&self) -> bool {
         self.core.osdi_final_step
     }
@@ -4806,7 +4816,7 @@ impl ReducedDevicePlan {
         let flags = stamp_flags(
             mode,
             arenas.bsim4_preset,
-            arenas.taylor_sample_stage == Some(stage),
+            arenas.exact(arenas.taylor_sample_stage == Some(stage)),
             false,
         );
         let pass = (flags & (abi::EVAL_BYPASS_AX | abi::EVAL_BYPASS_MX) != 0).then(|| {
@@ -5744,6 +5754,8 @@ pub(super) struct Arenas {
     shadow: Option<Box<shadow::Shadow>>,
     // Both reduced and full stamps use the same preset for this pool.
     bsim4_preset: u32,
+    // Suppress the preset for the first step after an exact DC point.
+    exact_step: bool,
     // Native counters follow the pool even when a retry restores history.
     bsim4_hits: Bsim4Hits,
     bsim4_lanes: Option<Vec<Bsim4Batch>>,
@@ -5785,6 +5797,10 @@ impl Arenas {
             .filter(|(_, arena)| arena.has_mx_bypass_layout())
     }
 
+    fn exact(&self, exact: bool) -> bool {
+        exact || self.exact_step
+    }
+
     pub(super) fn configured(devices: Vec<OsdiArena>, mode: zams_api::AdapterMode) -> Self {
         let mut arenas = Self::new(devices);
         arenas.bsim4_preset = bsim4_preset(mode);
@@ -5795,6 +5811,7 @@ impl Arenas {
         Self {
             shadow: None,
             bsim4_preset: 0,
+            exact_step: false,
             bsim4_hits: Bsim4Hits::default(),
             bsim4_lanes: None,
             reduced_reference: Default::default(),
@@ -9630,7 +9647,12 @@ impl Native {
                 }
             }
         }
-        let flags = stamp_flags(mode, arenas.bsim4_preset, exact || reduced_replay, retry);
+        let flags = stamp_flags(
+            mode,
+            arenas.bsim4_preset,
+            arenas.exact(exact || reduced_replay),
+            retry,
+        );
         let mut counter_pass = None;
         if flags & (abi::EVAL_BYPASS_AX | abi::EVAL_BYPASS_MX) != 0 {
             if self.colors.is_some() {
@@ -10236,6 +10258,27 @@ mod tests {
             }
         }
         assert_eq!(stamp_flags(mode, 0, false, false), native);
+    }
+
+    #[test]
+    fn first_step_after_exact_dc_suppresses_bsim4_preset() {
+        let mode = EvalMode {
+            limit: true,
+            ..EvalMode::SAMPLE
+        };
+        let native = abi::ANALYSIS_TRAN | abi::ENABLE_LIM;
+        let mut arenas = Arenas::configured(Vec::new(), zams_api::AdapterMode::Mx);
+        let flags = |a: &Arenas| stamp_flags(mode, a.bsim4_preset, a.exact(false), false);
+        assert_eq!(flags(&arenas), native | abi::EVAL_BYPASS_MX);
+        arenas.exact_step = true;
+        assert_eq!(flags(&arenas), native);
+        // The SAMPLE charge at the DC point uses the same exact law.
+        assert_eq!(
+            stamp_flags(EvalMode::SAMPLE, arenas.bsim4_preset, arenas.exact(false), false),
+            abi::ANALYSIS_TRAN
+        );
+        arenas.exact_step = false;
+        assert_eq!(flags(&arenas), native | abi::EVAL_BYPASS_MX);
     }
 
     #[test]

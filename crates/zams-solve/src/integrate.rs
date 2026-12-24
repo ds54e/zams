@@ -2292,7 +2292,11 @@ impl Simulator {
             circuit.initialize_lines(dc, &x);
         }
         circuit.native_boundary(&x, None)?;
-        let mut accepted = Accepted::sample(&circuit, 0., x.clone())?;
+        // The DC history charge and the first step use the same exact law.
+        circuit.native_exact_step(dc);
+        let accepted = Accepted::sample(&circuit, 0., x.clone());
+        circuit.native_exact_step(false);
+        let mut accepted = accepted?;
         accepted.initial_dc = dc;
         let norton: Vec<_> = circuit
             .norton_ports()
@@ -5640,10 +5644,12 @@ impl Simulator {
         self.circuit.condense = self.config.condense;
         self.circuit.reduced_newton = self.config.reduced_newton;
         self.circuit.native_step_origin(Some(self.time))?;
+        self.circuit.native_exact_step(self.at_initial_dc());
         let prior_rejected = self.stats.rejected;
         let mut scratch = std::mem::take(&mut self.scratch);
         let mut result = self.step_locked(limit, next_break, report, &mut scratch);
         self.scratch = scratch;
+        self.circuit.native_exact_step(false);
         self.circuit.native_step_origin(None)?;
         if let Err(cause) = &mut result {
             self.circuit.clear_stage_tangent();
