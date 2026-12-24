@@ -143,6 +143,21 @@ fn four_state_noop_and_sample_grid() {
 }
 #[test]
 fn verilator_binary_replay() {
+    match std::process::Command::new("verilator")
+        .arg("--version")
+        .output()
+    {
+        Ok(out) => assert!(out.status.success()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            assert_ne!(
+                std::env::var("ZAMS_REQUIRE_VERILATOR").as_deref(),
+                Ok("1"),
+                "ZAMS_REQUIRE_VERILATOR=1 but verilator not found"
+            );
+            return;
+        }
+        Err(e) => panic!("failed to probe verilator: {e}"),
+    }
     parity(&fixture(), &["--sv-backend", "verilator"]);
 }
 
@@ -179,11 +194,22 @@ fn sar_branch_agrees_with_ngspice_47() {
     }
     deck.push_str(".options reltol=1e-8\n.tran 0.01p 48p\n.meas tran falling when v(cmp)=0.48 fall=1\n.meas tran rising when v(cmp)=0.52 rise=1\n.meas tran msb find v(cmp) at=20p\n.meas tran mid find v(cmp) at=30p\n.end\n");
     b.put("oracle.sp", deck);
-    let output = std::process::Command::new("ngspice")
+    let output = match std::process::Command::new("ngspice")
         .current_dir(&b.0)
         .args(["-b", "oracle.sp"])
         .output()
-        .unwrap();
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            assert_ne!(
+                std::env::var("ZAMS_REQUIRE_NGSPICE").as_deref(),
+                Ok("1"),
+                "ZAMS_REQUIRE_NGSPICE=1 but ngspice not found"
+            );
+            return;
+        }
+        Err(e) => panic!("failed to spawn ngspice: {e}"),
+    };
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(output.status.success(), "{text}");
     let measure = |name: &str| {

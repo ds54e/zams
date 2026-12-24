@@ -105,11 +105,22 @@ fn sar_logged_drives_replay_in_ngspice_47() {
         ".options reltol=1e-8\n.tran 0.01p 48p\n.meas tran edge when v(cmp)=0.48 fall=1\n.end\n",
     );
     b.put("oracle.sp", oracle);
-    let output = Command::new("ngspice")
+    let output = match Command::new("ngspice")
         .current_dir(&b.0)
         .args(["-b", "oracle.sp"])
         .output()
-        .unwrap();
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            assert_ne!(
+                std::env::var("ZAMS_REQUIRE_NGSPICE").as_deref(),
+                Ok("1"),
+                "ZAMS_REQUIRE_NGSPICE=1 but ngspice not found"
+            );
+            return;
+        }
+        Err(e) => panic!("failed to spawn ngspice: {e}"),
+    };
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(output.status.success(), "{text}");
     let expected = text

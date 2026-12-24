@@ -39,6 +39,18 @@ fn conditional_group_counts() {
 
 #[test]
 fn ngspice_signed_rail_only() {
+    match Command::new("ngspice").arg("--version").output() {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            assert_ne!(
+                std::env::var("ZAMS_REQUIRE_NGSPICE").as_deref(),
+                Ok("1"),
+                "ZAMS_REQUIRE_NGSPICE=1 but ngspice not found"
+            );
+            return;
+        }
+        Err(e) => panic!("failed to probe ngspice: {e}"),
+    }
     let dir = Case::new();
     let body = "* NAND
 .model n nmos level=1 vto=0.32 kp=200u

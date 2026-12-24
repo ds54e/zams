@@ -426,8 +426,9 @@ fn live_controller_checkpoint_binds_the_sealed_journal() -> Result<()> {
     let tag = image.windows(4).position(|w| w == b"\x80\0D3").unwrap();
     let event = image.windows(5).position(|w| w == b"\ta2d\t").unwrap();
     // Exercise the inner checks after recomputing the outer file digest.
-    // The observation and file digests follow the digital state.
-    let last_state_byte = image.len() - 2 * 64 - 1;
+    // The length prefix right before D3 spans the digital envelope and state.
+    let state_len = u64::from_le_bytes(image[tag - 8..tag].try_into().unwrap()) as usize;
+    let last_state_byte = tag + state_len - 1;
     for offset in [event + 1, tag + 4, tag + 8, last_state_byte] {
         let mut damaged = image[..image.len() - 64].to_vec();
         damaged[offset] ^= 1;

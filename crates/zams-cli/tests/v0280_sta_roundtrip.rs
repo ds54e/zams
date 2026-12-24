@@ -3,6 +3,22 @@ mod support;
 use std::{fs, process::Command};
 use support::Case;
 const SPEC: &str = include_str!("../examples/macro/cell.toml");
+fn opensta_available() -> bool {
+    for name in ["sta", "opensta"] {
+        match Command::new(name).arg("-version").output() {
+            Ok(o) if o.status.success() => return true,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("cannot probe {name}: {e}"),
+        }
+    }
+    assert_ne!(
+        std::env::var("ZAMS_REQUIRE_OPENSTA").as_deref(),
+        Ok("1"),
+        "ZAMS_REQUIRE_OPENSTA=1 but sta/opensta not found"
+    );
+    false
+}
 fn fixture() -> Case {
     let dir = Case::new();
     fs::write(
@@ -14,6 +30,9 @@ fn fixture() -> Case {
 }
 #[test]
 fn opensta_design_feedback_and_determinism() {
+    if !opensta_available() {
+        return;
+    }
     let dir = fixture();
     let (lib, _) = dir.run(SPEC, &["--strict-external-check"]);
     fs::write(
@@ -114,6 +133,9 @@ fn validator_requires_version_clean_log_and_real_measurements() {
 
 #[test]
 fn opensta_input_energy_uses_iq_duty_and_extrapolates() {
+    if !opensta_available() {
+        return;
+    }
     let dir = Case::new();
     fs::write(dir.0.join("iq.lib"), include_str!("support/char28/iq.lib")).unwrap();
     fs::write(

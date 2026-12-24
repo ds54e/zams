@@ -1389,7 +1389,7 @@ pub(super) fn validate(
             }
             let mut validated = validate_ports(inputs, words, confirm_scales, top, map)?;
             hierarchy::observe(words, top, &map.rtl, &mut validated.real)?;
-            if matches!(backend, Backend::Verilator(_)) && map.extended_ie && map.udn == 0 {
+            if matches!(backend, Backend::Verilator(_)) {
                 // A two-state pin carries only aval. The explicit DPI adapter
                 // assigns the matching mask in the selected, preprocessed top.
                 let modules = hierarchy::modules(words);

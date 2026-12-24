@@ -154,7 +154,7 @@ endmodule
             "sense_four_state",
         ),
     ] {
-        b.write("v.json",&format!(r#"{{"schema_version":2,"domains":{{"io":{{"vdd":"vdd"}}}},{pins},"io_udn":[{{"port":"pad","node":"pad"}}]}}"#));
+        b.write("v.json",&format!(r#"{{"schema_version":3,"structure":{{"domains":{{"io":{{"vdd":"vdd","vss":"0"}}}},"ports":{{{pins},"io_udn":[{{"port":"pad","node":"pad"}}]}}}}}}"#));
         let (_, err) = b.run(
             &[
                 "cosim",

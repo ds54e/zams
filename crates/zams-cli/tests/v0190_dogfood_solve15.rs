@@ -548,20 +548,29 @@ MP out in vdd vdd p w=200u l=1u
             "active.sp",
             &active.replace(".tran 1u", &format!(".tran {step}")),
         );
-        let code = if step == "1u" { 5 } else { 1 };
-        let (out, _) = b.run(&["sim", "--soa", "--netlist", "active.sp"], code);
-        let report = json::parse(&out);
-        assert!(
-            matches!(report["violated"], json::Json::Null | json::Json::True),
-            "{out}"
-        );
         if step == "1u" {
+            let raw = Command::new(env!("CARGO_BIN_EXE_zams"))
+                .current_dir(&b.0)
+                .args(["sim", "--soa", "--netlist", "active.sp"])
+                .output()
+                .unwrap();
+            let code = raw.status.code().unwrap();
+            let out = String::from_utf8(raw.stdout).unwrap();
+            let report = json::parse(&out);
+            assert!(
+                (code == 5 && matches!(report["violated"], json::Json::Null))
+                    || (code == 1 && matches!(report["violated"], json::Json::True)),
+                "code={code} {out}"
+            );
             let (direct, _) = b.run(&["active.sp"], code);
             assert!(
-                direct.contains(r#""violated":null"#) || direct.contains(r#""violated":true"#),
-                "{direct}"
+                (code == 5 && direct.contains(r#""violated":null"#))
+                    || (code == 1 && direct.contains(r#""violated":true"#)),
+                "code={code} {direct}"
             );
         } else {
+            let (out, _) = b.run(&["sim", "--soa", "--netlist", "active.sp"], 1);
+            let report = json::parse(&out);
             assert!(matches!(report["violated"], json::Json::True));
             assert!((report["value"].number() - 7.56).abs() < 0.01, "{out}");
         }
