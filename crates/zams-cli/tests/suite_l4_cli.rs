@@ -8,6 +8,9 @@ mod executable;
 #[path = "../../zams-solve/tests/support/json.rs"]
 mod json;
 #[allow(dead_code)]
+#[path = "support/oracle.rs"]
+mod oracle;
+#[allow(dead_code)]
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
 #[allow(dead_code)]

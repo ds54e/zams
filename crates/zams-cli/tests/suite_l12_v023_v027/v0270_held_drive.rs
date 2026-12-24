@@ -66,6 +66,9 @@ fn rc_holds_at_the_actual_exchange() {
 #[test]
 fn sar_logged_drives_replay_in_ngspice_47() {
     use std::process::Command;
+    let Some(ngspice) = crate::oracle::ngspice() else {
+        return;
+    };
     let b = Bench::new();
     let deck = include_str!("../cosim/sar.cir");
     b.put("dut.sp", deck);
@@ -105,22 +108,11 @@ fn sar_logged_drives_replay_in_ngspice_47() {
         ".options reltol=1e-8\n.tran 0.01p 48p\n.meas tran edge when v(cmp)=0.48 fall=1\n.end\n",
     );
     b.put("oracle.sp", oracle);
-    let output = match Command::new("ngspice")
+    let output = Command::new(&ngspice)
         .current_dir(&b.0)
         .args(["-b", "oracle.sp"])
         .output()
-    {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            assert_ne!(
-                std::env::var("ZAMS_REQUIRE_NGSPICE").as_deref(),
-                Ok("1"),
-                "ZAMS_REQUIRE_NGSPICE=1 but ngspice not found"
-            );
-            return;
-        }
-        Err(e) => panic!("failed to spawn ngspice: {e}"),
-    };
+        .unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(output.status.success(), "{text}");
     let expected = text

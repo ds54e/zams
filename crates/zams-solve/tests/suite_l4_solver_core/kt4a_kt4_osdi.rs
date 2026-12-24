@@ -637,7 +637,7 @@ fn kt4_psp103_ring11_all_9_pvt_and_rollback() {
 
 #[test]
 fn tier2_rejects_missing_bundle() {
-    tier2::assert_missing_bundle_fails("tier2_rollback");
+    tier2::assert_missing_bundle_fails("kt4a_kt4_osdi::tier2_rollback");
 }
 
 #[test]

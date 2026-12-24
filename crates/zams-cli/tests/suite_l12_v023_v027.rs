@@ -1,6 +1,9 @@
 #![allow(clippy::duplicate_mod, clippy::duplicated_attributes, dead_code)]
 //! Consolidated integration test suite `suite_l12_v023_v027` (CI Overhaul).
 
+#[path = "support/oracle.rs"]
+mod oracle;
+
 #[path = "suite_l12_v023_v027/v023_agent_cli.rs"]
 mod v023_agent_cli;
 

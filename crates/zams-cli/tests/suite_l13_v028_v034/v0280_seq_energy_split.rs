@@ -111,19 +111,10 @@ fn data_plus_clock_matches_unsplit_supply() {
 
 #[test]
 fn live_ngspice_clock_and_data_sum() {
+    let Some(ngspice) = crate::oracle::ngspice() else {
+        return;
+    };
     use std::{fs, process::Command};
-    match Command::new("ngspice").arg("--version").output() {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            assert_ne!(
-                std::env::var("ZAMS_REQUIRE_NGSPICE").as_deref(),
-                Ok("1"),
-                "ZAMS_REQUIRE_NGSPICE=1 but ngspice not found"
-            );
-            return;
-        }
-        Err(e) => panic!("failed to probe ngspice: {e}"),
-    }
     let dir = Case::new();
     for (name, stages) in [
         ("LATCH", "xs d q clk bar vdd store"),
@@ -154,7 +145,7 @@ cl q 0 10f
                     1 - up
                 );
                 fs::write(dir.0.join("oracle.sp"), deck).unwrap();
-                let answer = Command::new("ngspice")
+                let answer = Command::new(&ngspice)
                     .current_dir(&dir.0)
                     .args(["-n", "-b", "oracle.sp"])
                     .output()

@@ -95,7 +95,7 @@ fn experimental_mx_controllers_prevent_prefix_reuse() -> Result<()> {
     assert!(std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "experimental_mx_controllers_prevent_prefix_reuse"
+            "v013_incremental_cache::experimental_mx_controllers_prevent_prefix_reuse"
         ])
         .env("ZAMS_TEST_PREFIX_BASELINE", key.as_hex())
         .env(

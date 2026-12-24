@@ -6,8 +6,6 @@
 //!
 //! Results are cached per process via `OnceLock`.
 
-#![allow(dead_code)]
-
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;

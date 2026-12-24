@@ -119,7 +119,9 @@ fn pdn_1m_5m_uic() {
         if n > 1_000_000 && std::env::var_os("M36_LARGE").is_none() {
             continue;
         }
-        assert!(child("pdn_1m_5m_uic", n, 1, true)[1] <= 32. * 1024. * 1024.);
+        assert!(
+            child(std::thread::current().name().unwrap(), n, 1, true)[1] <= 32. * 1024. * 1024.
+        );
     }
 }
 
@@ -135,7 +137,12 @@ fn rc_mesh_ldlt_ab_speedup() {
         let mut trials = [vec![], vec![]];
         for i in 0..3 {
             for mode in [i % 2, 1 - i % 2] {
-                trials[mode].push(child("rc_mesh_ldlt_ab_speedup", 200_000, w, mode == 1));
+                trials[mode].push(child(
+                    std::thread::current().name().unwrap(),
+                    200_000,
+                    w,
+                    mode == 1,
+                ));
             }
         }
         let [lu, spd] = trials.each_mut().map(|runs| {

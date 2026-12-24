@@ -1,6 +1,9 @@
 #![allow(clippy::duplicate_mod, clippy::duplicated_attributes, dead_code)]
 //! Consolidated integration test suite `suite_l13_v028_v034` (CI Overhaul).
 
+#[path = "support/oracle.rs"]
+mod oracle;
+
 #[path = "suite_l13_v028_v034/v0280_exit_contract.rs"]
 mod v0280_exit_contract;
 

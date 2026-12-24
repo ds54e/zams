@@ -544,7 +544,7 @@ fn existing_directory_requires_resume_and_lock_excludes_writers_until_drop() {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "existing_directory_requires_resume_and_lock_excludes_writers_until_drop",
+            "v019_campaign_ledger::existing_directory_requires_resume_and_lock_excludes_writers_until_drop",
             "--nocapture",
         ])
         .env(CHILD_DIR, &f.dir)

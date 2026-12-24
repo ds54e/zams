@@ -412,7 +412,7 @@ mod robustness {
                 .arg(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "robustness::repaired_checksums_and_allocation_guards",
+                    "v025_contract_and_robustness::robustness::repaired_checksums_and_allocation_guards",
                 ])
                 .env("TORTURE_RLIMIT", "1")
                 .output()

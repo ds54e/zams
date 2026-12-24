@@ -5,7 +5,8 @@ if [[ $# != 6 ]]; then
     echo "usage: $0 library.lib design.v constraints.sdc top instance/input instance/output" >&2
     exit 2
 fi
-[[ $(sta -version) == 3.1.0 ]] || exit 5
+sta=${STA_BIN:-$(command -v sta || command -v opensta)} || exit 5
+[[ $("$sta" -version) == 3.1.0 ]] || exit 5
 stage=$(mktemp -d)
 trap 'rm -f -- "$stage/report" "$stage/run.tcl" "$stage/log"; rmdir -- "$stage"' EXIT
 export LIBFILE=$1 DESIGNFILE=$2 SDCFILE=$3 TOPCELL=$4 INPIN=$5 OUTPIN=$6 REPORTFILE=$stage/report
@@ -17,7 +18,7 @@ read_sdc $::env(SDCFILE)
 report_checks -unconstrained -through [get_pins $::env(INPIN)] -through [get_pins $::env(OUTPIN)] -fields {slew input_pin capacitance} -digits 17 -no_line_splits > $::env(REPORTFILE)
 puts CONTEXT_COMPLETE
 TCL
-HOME="$stage" sta -exit "$stage/run.tcl" >"$stage/log" 2>&1 || { cat "$stage/log" >&2; exit 4; }
+HOME="$stage" "$sta" -exit "$stage/run.tcl" >"$stage/log" 2>&1 || { cat "$stage/log" >&2; exit 4; }
 if grep -Eiq 'warning|error|fatal' "$stage/log" || ! grep -qx CONTEXT_COMPLETE "$stage/log"; then
     cat "$stage/log" >&2
     exit 4

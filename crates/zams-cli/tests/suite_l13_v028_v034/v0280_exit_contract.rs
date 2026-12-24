@@ -66,13 +66,7 @@ fn hidden_limit_and_slack_guards() {
     )
     .unwrap();
     let spec = include_str!("../../examples/macro/cell.toml");
-    let has_sta = ["sta", "opensta"].iter().any(|name| {
-        matches!(
-            std::process::Command::new(name).arg("-version").output(),
-            Ok(o) if o.status.success()
-        )
-    });
-    if has_sta {
+    if crate::oracle::sta().is_some() {
         let point = dir.0.join("point.json");
         fs::write(
             point,
@@ -89,12 +83,6 @@ fn hidden_limit_and_slack_guards() {
             Some(1),
             "{}",
             String::from_utf8_lossy(&out.stderr)
-        );
-    } else {
-        assert_ne!(
-            std::env::var("ZAMS_REQUIRE_OPENSTA").as_deref(),
-            Ok("1"),
-            "ZAMS_REQUIRE_OPENSTA=1 but sta/opensta not found"
         );
     }
     let undeclared = spec.replace("input:vdd", "input:unknown");

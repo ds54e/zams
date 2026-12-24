@@ -161,7 +161,12 @@ pub(super) fn compare() -> Result<()> {
     // Isolate the process-wide peak from the other integration tests.
     if std::env::var_os("M40_ISOLATED").is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "qp_kill_rule", "--nocapture", "--test-threads=1"])
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env("M40_ISOLATED", "1")
             .status()
             .unwrap();

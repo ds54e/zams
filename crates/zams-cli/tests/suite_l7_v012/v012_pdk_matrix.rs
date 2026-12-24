@@ -244,7 +244,7 @@ fn required_missing_bundle_fails() {
     let missing = Path::new(env!("CARGO_TARGET_TMPDIR")).join("v012-missing-bundle");
     for variable in ["ZAMS_OSDI_DIR", "ZAMS_TIER3_DIR"] {
         let out = Command::new(env::current_exe().unwrap())
-            .args(["--exact", "real_pdk_matrix", "--nocapture"])
+            .args(["--exact", "v012_pdk_matrix::real_pdk_matrix", "--nocapture"])
             .env("ZAMS_REQUIRE_PDK_BUNDLES", "1")
             .env(variable, &missing)
             .output()

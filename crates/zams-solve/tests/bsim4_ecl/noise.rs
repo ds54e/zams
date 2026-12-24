@@ -229,7 +229,7 @@ fn sky130_bench(tag: &str) -> std::io::Result<Option<(Bench, PathBuf)>> {
 
 #[test]
 fn missing_sky130_cards_skip_only_when_optional() {
-    let test = "noise::bsim4_ecl_sky130_ngspice47_1t_20t_zero_ulp";
+    let test = "bsim4_ecl::noise::bsim4_ecl_sky130_ngspice47_1t_20t_zero_ulp";
     let empty = native::build_dir();
     let out = Command::new(std::env::current_exe().unwrap())
         .env_remove("ZAMS_REQUIRE_PDK_BUNDLES")
@@ -363,7 +363,7 @@ fn bsim4_clocked_noise_parallel_replay() -> Result<()> {
 
 #[test]
 fn tier2_rejects_missing_bundle() {
-    tier2::assert_missing_bundle_fails("noise::tier2_berkeley_offline");
+    tier2::assert_missing_bundle_fails("bsim4_ecl::noise::tier2_berkeley_offline");
 }
 
 #[test]

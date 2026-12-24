@@ -504,7 +504,7 @@ fn only_an_absent_default_bundle_skips_live_certification() {
 
 #[test]
 fn tier2_rejects_missing_and_legacy_bundles() {
-    let test = "rf::sky130_lna";
+    let test = "pdk_certification::rf::sky130_lna";
     tier2::assert_missing_bundle_fails(test);
     let b = Bench::scratch();
     tier2::assert_rejected(test, &b.0, "missing bundle input");
@@ -532,7 +532,11 @@ fn certification_rejects_missing_manifest_and_hash_mismatch_in_selected_bundle()
     let run = || {
         Command::new(std::env::current_exe().unwrap())
             .env("ZAMS_OSDI_DIR", &b.0)
-            .args(["--exact", "gate1::bsim4_zero_bias_junctions", "--nocapture"])
+            .args([
+                "--exact",
+                "pdk_certification::gate1::bsim4_zero_bias_junctions",
+                "--nocapture",
+            ])
             .output()
             .unwrap()
     };

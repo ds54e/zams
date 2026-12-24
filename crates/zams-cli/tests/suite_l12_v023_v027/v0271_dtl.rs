@@ -143,26 +143,17 @@ fn four_state_noop_and_sample_grid() {
 }
 #[test]
 fn verilator_binary_replay() {
-    match std::process::Command::new("verilator")
-        .arg("--version")
-        .output()
-    {
-        Ok(out) => assert!(out.status.success()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            assert_ne!(
-                std::env::var("ZAMS_REQUIRE_VERILATOR").as_deref(),
-                Ok("1"),
-                "ZAMS_REQUIRE_VERILATOR=1 but verilator not found"
-            );
-            return;
-        }
-        Err(e) => panic!("failed to probe verilator: {e}"),
+    if crate::oracle::verilator().is_none() {
+        return;
     }
     parity(&fixture(), &["--sv-backend", "verilator"]);
 }
 
 #[test]
 fn sar_branch_agrees_with_ngspice_47() {
+    let Some(ngspice) = crate::oracle::ngspice() else {
+        return;
+    };
     let b = fixture();
     b.put("steps", "#zams.dtl/1 tick_fs=1000\n21 sel 01\n");
     b.ok("saved", &["--save-at", "19", "image"]);
@@ -194,22 +185,11 @@ fn sar_branch_agrees_with_ngspice_47() {
     }
     deck.push_str(".options reltol=1e-8\n.tran 0.01p 48p\n.meas tran falling when v(cmp)=0.48 fall=1\n.meas tran rising when v(cmp)=0.52 rise=1\n.meas tran msb find v(cmp) at=20p\n.meas tran mid find v(cmp) at=30p\n.end\n");
     b.put("oracle.sp", deck);
-    let output = match std::process::Command::new("ngspice")
+    let output = std::process::Command::new(&ngspice)
         .current_dir(&b.0)
         .args(["-b", "oracle.sp"])
         .output()
-    {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            assert_ne!(
-                std::env::var("ZAMS_REQUIRE_NGSPICE").as_deref(),
-                Ok("1"),
-                "ZAMS_REQUIRE_NGSPICE=1 but ngspice not found"
-            );
-            return;
-        }
-        Err(e) => panic!("failed to spawn ngspice: {e}"),
-    };
+        .unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(output.status.success(), "{text}");
     let measure = |name: &str| {

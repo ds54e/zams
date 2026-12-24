@@ -83,21 +83,27 @@ def run_sterile(profile: str) -> int:
     env["CARGO_TARGET_DIR"] = os.path.expanduser("~/zams-work/shared-target")
     env["CARGO_INCREMENTAL"] = "0"
 
-    # Prevent ngspice/sta from being found
-    path_dirs = env.get("PATH", "").split(":")
-    sterile_path = []
-    blocked_basenames = set(EXTERNAL_TOOLS) - set(cfg["allow_bins"])
-    for d in path_dirs:
-        keep = True
-        for blocked in blocked_basenames:
-            if os.path.isfile(os.path.join(d, blocked)):
-                keep = False
-                break
-        if keep:
-            sterile_path.append(d)
-    env["PATH"] = ":".join(sterile_path)
-
     with tempfile.TemporaryDirectory(prefix="ci_mirror_") as tmpdir:
+        # Prevent blocked tools from being found without stripping entire
+        # directories (which would also remove python3, cargo, etc.).
+        path_dirs = env.get("PATH", "").split(":")
+        blocked_basenames = set(EXTERNAL_TOOLS) - set(cfg["allow_bins"])
+        sterile_path = []
+        for d in path_dirs:
+            has_blocked = any(os.path.isfile(os.path.join(d, b)) for b in blocked_basenames)
+            if not has_blocked:
+                sterile_path.append(d)
+            else:
+                overlay = os.path.join(tmpdir, "overlay-" + d.replace("/", "_"))
+                os.makedirs(overlay, exist_ok=True)
+                for entry in os.listdir(d):
+                    if entry not in blocked_basenames:
+                        src = os.path.join(d, entry)
+                        dst = os.path.join(overlay, entry)
+                        if not os.path.exists(dst):
+                            os.symlink(src, dst)
+                sterile_path.append(overlay)
+        env["PATH"] = ":".join(sterile_path)
         env["HOME"] = tmpdir
         env["TMPDIR"] = tmpdir
 

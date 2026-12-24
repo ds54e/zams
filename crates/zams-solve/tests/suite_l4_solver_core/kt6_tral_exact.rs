@@ -182,7 +182,7 @@ pre_osdi "C:\checkout\third_party\osdi\model.osdi"
 
 #[test]
 fn tier2_rejects_missing_bundle() {
-    tier2::assert_missing_bundle_fails("tier2_gate1_chain");
+    tier2::assert_missing_bundle_fails("kt6_tral_exact::tier2_gate1_chain");
 }
 
 // Keep the manual --ignored benchmark and opt in at runtime for release CI.
@@ -1001,7 +1001,7 @@ fn gate_10k_mos_dc_workers() {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "gate_10k_mos_dc_workers",
+                "kt6_tral_exact::gate_10k_mos_dc_workers",
                 "--ignored",
                 "--nocapture",
             ])
