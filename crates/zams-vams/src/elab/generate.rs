@@ -6,6 +6,10 @@ use super::*;
 // children. Count empty bodies too, so a huge empty loop never needs walking.
 pub(crate) const MAX_GENERATED_ITEMS: i64 = 65_536;
 
+// Repeated instantiation multiplies at every level, so a short acyclic source
+// can describe billions of instances without any generate loop.
+pub(super) const MAX_INSTANCES: usize = 1 << 20;
+
 #[derive(Clone, Copy)]
 pub(super) struct Iteration<'a> {
     block: &'a GenerateFor,
@@ -565,6 +569,28 @@ mod tests {
         endmodule",
             &[2147483646., 2147483647.],
         );
+    }
+
+    #[test]
+    fn ordinary_instance_fanout_is_bounded_across_the_hierarchy() {
+        // Each level doubles the instance count: 2^22 - 2 below the top.
+        let levels = 21;
+        let mut src = String::from("module m0; endmodule\n");
+        for i in 1..=levels {
+            let child = i - 1;
+            src += &format!("module m{i}; m{child} a(); m{child} b(); endmodule\n");
+        }
+        let errors = compile_typed_vams(&src, &Default::default()).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let d = &errors[0];
+        assert_eq!((d.severity, d.code), (Severity::Error, "VAMS-ELAB018"));
+        assert!(d.message.contains("1048576 module instances"), "{d}");
+        // A shallower tree of the same shape stays within the budget.
+        let opts = crate::ElaborateOptions {
+            top_module: Some("m10".into()),
+            ..Default::default()
+        };
+        compile_typed_vams(&src, &opts).unwrap();
     }
 
     #[test]

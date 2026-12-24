@@ -313,7 +313,8 @@ impl Disciplines<'_> {
 /// Named generate-for blocks support instances and analog blocks, with constant
 /// 32-bit bounds, `<` or `<=`, and a positive increment. An initially false condition
 /// produces no items. Expansion is limited to 65,536 generated items across the
-/// hierarchy, counting each empty iteration as one item.
+/// hierarchy, counting each empty iteration as one item. The flattened hierarchy
+/// is limited to 1,048,576 module instances below the top.
 pub fn elaborate(
     file: &SourceFile,
     opts: &ElaborateOptions,
@@ -462,6 +463,7 @@ pub(crate) fn elaborate_inner(
         typed,
         typed_nodes: NodeIndex::default(),
         remaining_generated: MAX_GENERATED_ITEMS,
+        remaining_instances: generate::MAX_INSTANCES,
         structure: generate::Structure::default(),
         integers: &integers,
         modules: &modules,
@@ -750,6 +752,7 @@ struct ElabContext<'a> {
     typed: Option<&'a mut TypedAnalogIr>,
     typed_nodes: NodeIndex,
     remaining_generated: i64,
+    remaining_instances: usize,
     structure: generate::Structure,
     integers: &'a IntegerHelpers,
     modules: &'a Modules<'a>,
@@ -1206,6 +1209,22 @@ impl<'a> ElabContext<'a> {
                 ));
                 continue;
             };
+
+            let Some(remaining) = self.remaining_instances.checked_sub(1) else {
+                self.diagnostics.push(Diagnostic::error(
+                    "VAMS-ELAB018",
+                    inst.span,
+                    format!(
+                        "instance '{}' exceeds the expansion limit of {} module instances",
+                        inst.instance_name,
+                        generate::MAX_INSTANCES
+                    ),
+                ));
+                // The design is already rejected. Do not visit the rest.
+                pending.clear();
+                return;
+            };
+            self.remaining_instances = remaining;
 
             let generated_hier = iteration.map(|it| it.hier(&hier_prefix));
             let parent_hier = generated_hier.as_deref().unwrap_or(&hier_prefix);
