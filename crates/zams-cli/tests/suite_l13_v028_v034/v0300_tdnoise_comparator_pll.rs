@@ -1,0 +1,269 @@
+#[path = "../v0300/mod.rs"]
+mod v0300;
+use v0300::*;
+
+#[test]
+fn finite_tracking_time_ktc() {
+    let b = Bench::new();
+    for c in [100e-15_f64, 1e-12] {
+        let rc = c * 1000.;
+        b.write(
+            "a.sp",
+            &format!(
+                "* hold\nR1 hold 0 1k\nC1 hold 0 {c}\n.tran {} {} 0 {}\n.end\n",
+                rc / 100.,
+                10. * rc,
+                rc / 100.
+            ),
+        );
+        for n in [0.5_f64, 10.] {
+            let s = b.run(
+                &[
+                    "noise",
+                    "--netlist",
+                    "a.sp",
+                    "--sample-phase",
+                    &(n * rc).to_string(),
+                    "--probe",
+                    "v(hold)",
+                    "--json",
+                ],
+                0,
+            );
+            let expected = (1.380649e-23 * 300.15 / c * (1. - (-2. * n).exp())).sqrt();
+            assert!((value(&s, "sigma_v") / expected - 1.).abs() < 0.01);
+        }
+    }
+}
+#[test]
+fn clock_and_offset() {
+    let b = Bench::new();
+    let deck = "* preamplifier
+Vin in 0 0
+Voff ref 0 .004
+G1 0 out in ref .01
+R1 out 0 1k
+C1 out 0 100f
+Vclk clk 0 pulse(0 1 50p 20p 20p 1n 2n)
+.tran 1p 2n 0 1p
+.end";
+    b.write("a.sp", deck);
+    let s = b.run(
+        &[
+            "noise",
+            "--comparator",
+            "--netlist",
+            "a.sp",
+            "--source",
+            "Vin",
+            "--probe",
+            "v(out)",
+            "--strobe",
+            "1n",
+            "--regen-tau",
+            "100p",
+            "--clock",
+            "Vclk",
+            "--held",
+            "0",
+            "--input",
+            "v(in)",
+            "--json",
+        ],
+        0,
+    );
+    assert!((value(&s, "offset_v") - 0.004).abs() < 1e-10);
+    assert!((value(&s, "input_sigma_v") / 20.357e-6 - 1.).abs() < 0.01);
+    assert_eq!(value(&s, "kickback_charge_c"), 0.);
+    b.write(
+        "a.sp",
+        &deck.replace("Vin in 0 0", "Vin in 0 pulse(0 1 50p 20p 20p 1n 2n)"),
+    );
+    let args = [
+        "noise",
+        "--netlist",
+        "a.sp",
+        "--tdnoise",
+        "--probe",
+        "v(out)",
+        "--threshold",
+        "5",
+        "--json",
+    ];
+    let s = b.run(&args, 0);
+    assert!((value(&s, "jitter_s") / 3.945e-15 - 1.).abs() < 0.01);
+    let s = b.run(&[&args[..], &["--trigger", "v(out)"]].concat(), 0);
+    assert_eq!(value(&s, "jitter_s"), 0.);
+}
+#[test]
+fn integer_n_deck_budget_and_invalid_fraction() {
+    let b = Bench::new();
+    let spec = include_str!("../v0300/plla.json");
+    b.write("a.json", spec);
+    for f in ["vc30.sp", "pllf.sp", "pllp.sp"] {
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/v0300")
+                .join(f),
+            b.0.join(f),
+        )
+        .unwrap();
+    }
+    let args = ["rf", "--pll-noise", "a.json", "--json"];
+    let mut prior = None;
+    for n in ["1", "4", "8", "12", "20"] {
+        let s = b.run(&[&args[..], &["--threads", n]].concat(), 0);
+        let jitter = value(&s, "rms_jitter_s");
+        assert!((value(&s, "phase_margin_deg") - 90.).abs() < 1e-10);
+        assert!((value(&s, "kvco_hz_per_v") / 24.67652e6 - 1.).abs() < 1e-5);
+        assert_eq!(*prior.get_or_insert(jitter), jitter);
+    }
+    b.write("a.json", &spec.replace("\"n\": 4", "\"n\": 4.5"));
+    b.run(&args, 3);
+}
+#[test]
+fn loop_bandwidth_guard() {
+    let b = Bench::new();
+    b.write("a.json",r#"{"n":4,"fref_hz":1000000,"icp_a":0.001,"kvco_hz_per_v":1e7,"offsets_hz":[1e4,5e5],"z_ohm":[[1000,0],[1000,0]],"s_icp":[0,0],"s_vco":[0,0],"s_vf":[0,0]}"#);
+    let s = b.run(&["rf", "--pll-noise", "a.json", "--json"], 5);
+    assert!(s.contains("fref/10"));
+}
+
+#[test]
+fn multiple_unity_crossings_use_highest_frequency_and_lowest_margin() {
+    let b = Bench::new();
+    let args = ["rf", "--pll-noise", "a.json", "--json"];
+    // G = -j Z * 100 kHz / f. Only the rising crossing has the
+    // minimum 45-degree margin. Choose |G(f)| = 3 at that lobe.
+    let spec = |f: f64, final_gain: f64| {
+        let z = 3. * f / (std::f64::consts::SQRT_2 * 1e5);
+        format!(
+            r#"{{"n":1,"fref_hz":2e7,"icp_a":1,"kvco_hz_per_v":{},
+        "offsets_hz":[1e5,2e5,{f},{}],"z_ohm":[[2,0],[1,-1],[{z},-{z}],[{},0]],
+        "s_icp":[0,0,0,0],"s_vco":[0,0,0,0],"s_vf":[0,0,0,0]}}"#,
+            std::f64::consts::TAU * 1e5,
+            2. * f,
+            2. * f * final_gain / 1e5
+        )
+    };
+    b.write("a.json", &spec(6e5, 1. / 3.));
+    let s = b.run(&args, 0);
+    assert!((value(&s, "unity_gain_hz") / 6e5 - 2f64.sqrt()).abs() < 1e-12);
+    assert!((value(&s, "phase_margin_deg") - 45.).abs() < 1e-10);
+    b.write("a.json", &spec(3e6, 1. / 3.));
+    let s = b.run(&args, 5);
+    assert!(s.contains("INCONCLUSIVE") && s.contains("fref/10"));
+
+    // The grid can also end above unity without a final falling crossing.
+    b.write("a.json", &spec(3e6, 2.));
+    let s = b.run(&args, 5);
+    assert!(s.contains("fref/10"));
+}
+
+#[test]
+fn sine_crossing_requires_headroom_for_noise() {
+    let b = Bench::new();
+    // Independent RC noise gives about 0.2 mV rms at the sine peak.
+    b.write(
+        "a.sp",
+        "* sine\nV1 in 0 sin(0 1 1g)\nR1 ref 0 1k\nC1 ref 0 100f\n.tran 1p 1n 0 1p\n.end\n",
+    );
+    let args = [
+        "noise",
+        "--netlist",
+        "a.sp",
+        "--tdnoise",
+        "--probe",
+        "v(in,ref)",
+        "--json",
+        "--threshold",
+    ];
+    let s = b.run(&[&args[..], &["0.99995"]].concat(), 5);
+    assert!(s.contains("INCONCLUSIVE") && s.contains("grazing"), "{s}");
+    // Even perfect cancellation in the delay cannot restore a missed edge.
+    let s = b.run(
+        &[&args[..], &["0.99995", "--trigger", "v(in,ref)"]].concat(),
+        5,
+    );
+    assert!(s.contains("grazing"));
+    // At 0.5 V the rising crossing is at T/12 with slope omega*cos(pi/6).
+    let sigma = (1.380649e-23_f64 * 300.15 / 100e-15 * (1. - (-2_f64 * 10. / 12.).exp())).sqrt();
+    let expected = sigma / (std::f64::consts::TAU * 1e9 * 0.75_f64.sqrt());
+    let mut prior = None;
+    for n in ["1", "4", "12"] {
+        let s = b.run(&[&args[..], &["0.5", "--threads", n]].concat(), 0);
+        let jitter = value(&s, "jitter_s");
+        assert!((jitter / expected - 1.).abs() < 0.01, "{s}");
+        assert_eq!(*prior.get_or_insert(jitter.to_bits()), jitter.to_bits());
+    }
+}
+
+#[test]
+fn grazing_and_flicker() {
+    let b = Bench::new();
+    b.write(
+        "a.sp",
+        "* grazing\nV1 in 0 PWL(0 -1n 1n 1n)\nR1 in 0 1k\n.tran 1p 1n 0 1p\n.end\n",
+    );
+    let s = b.run(
+        &[
+            "noise",
+            "--netlist",
+            "a.sp",
+            "--tdnoise",
+            "--probe",
+            "v(in)",
+            "--threshold",
+            "0",
+            "--json",
+        ],
+        5,
+    );
+    assert!(s.contains("grazing crossing"));
+    b.write("a.sp","* diode\nI1 0 out 100u\nD1 out 0 dm\n.model dm d(is=1e-15 kf=1e-12 af=1)\nC1 out 0 1p\n.tran 1p 1n 0 1p\n.end\n");
+    let mut prior = None;
+    for n in ["1", "4", "8", "12", "20"] {
+        let s = b.run(
+            &[
+                "noise",
+                "--netlist",
+                "a.sp",
+                "--sample-phase",
+                "1n",
+                "--probe",
+                "v(out)",
+                "--flicker",
+                "--threads",
+                n,
+                "--json",
+            ],
+            0,
+        );
+        let v = value(&s, "variance");
+        assert!(value(&s, "flicker_variance") > 0.);
+        assert!((v - value(&s, "white_variance") - value(&s, "flicker_variance")).abs() < 1e-23);
+        assert_eq!(*prior.get_or_insert(v), v);
+    }
+}
+
+#[test]
+fn analytical_loop_shares_and_limit() {
+    let b = Bench::new();
+    let tau = std::f64::consts::TAU;
+    let kv = tau * 4. * 1000.;
+    // At 1 kHz G = -j. Choose inputs giving one rad²/Hz each.
+    let spec = format!(
+        r#"{{"n":4,"fref_hz":1e5,"icp_a":1,"kvco_hz_per_v":{kv},
+        "offsets_hz":[1000,2000],"s_ref":[0.125,0],"s_div":[0.125,0],
+        "s_vco":[2,0],"z_ohm":[[1,0],[1,0]],"s_icp":[{0},0],"s_vf":[{0},0],
+        "limits":{{"max_jitter_s":1e-6}}}}"#,
+        2. / (tau * 4.).powi(2)
+    );
+    b.write("spec.json", &spec);
+    let s = b.run(&["rf", "--pll-noise", "spec.json", "--json"], 1);
+    for key in ["reference", "divider", "vco", "filter", "charge_pump"] {
+        assert!((value(&s, key) - 1.).abs() < 1e-12);
+    }
+    assert!((value(&s, "rms_jitter_s") - 50. / (tau * 4e5)).abs() < 1e-15);
+    assert!(value(&s, "margin") < 0.);
+}

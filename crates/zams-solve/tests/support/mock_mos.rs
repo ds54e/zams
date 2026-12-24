@@ -1,4 +1,4 @@
-use crate::native;
+use super::native;
 use std::{
     path::{Path, PathBuf},
     sync::OnceLock,

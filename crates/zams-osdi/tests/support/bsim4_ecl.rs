@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Build once per test process from the pinned offline bundle.
-use crate::osdi_dir;
+use super::osdi_dir;
 use std::{path::PathBuf, process::Command, sync::OnceLock};
 
 pub fn python() -> Command {

@@ -1,4 +1,4 @@
-use crate::{compare, ngspice, phasor, real, success, Bench, TAU, Z};
+use super::{compare, ngspice, phasor, real, success, Bench, TAU, Z};
 
 fn check_bias_derivative(
     bench: &Bench,

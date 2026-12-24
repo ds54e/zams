@@ -3,7 +3,7 @@ use std::{fs, path::Path, process::Command};
 
 fn oracle(bench: &Bench, case: &str) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sp/hbsp.py");
-    let mut cmd = Command::new(crate::PYTHON);
+    let mut cmd = Command::new(super::PYTHON);
     cmd.current_dir(&bench.0)
         .arg(script)
         .args([env!("CARGO_BIN_EXE_zams"), case]);

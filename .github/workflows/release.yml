@@ -36,8 +36,8 @@ jobs:
             if gh api --paginate "$repo/actions/runs/$run/jobs?filter=latest&per_page=100" |
               jq -se '
                 [.[].jobs[]] as $jobs |
-                ["ci-gate", "release", "test", "test-macos",
-                 "test-windows (cli)", "test-windows (remaining-workspace)", "test-windows (static-release-smoke)",
+                ["ci-gate", "release", "test (solve)", "test (cli-0)", "test (cli-1)", "test-macos",
+                 "test-windows (cli-0)", "test-windows (cli-1)", "test-windows (remaining-workspace)", "test-windows (static-release-smoke)",
                  "cosim-runners (ubuntu-latest)", "cosim-runners (ubuntu-24.04-arm)", "cosim-runners (windows-latest)"]
                 | all(.[]; . as $name | any($jobs[]; .name == $name and .conclusion == "success"))'; then
               echo "Full Public CI passed for $sha in run $run"

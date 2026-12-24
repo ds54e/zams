@@ -26,7 +26,7 @@ reject `above` and startup voltage reads. `UNSUPPORTED_VAMS` exits 3.
 
 Zams v0.21.0 recovers mixed-unit constraints when releasing DC `.ic` clamps
 and refines failed jumps for floating or weakly grounded charge groups.
-The [startup tests](../crates/zams-solve/tests/v0160_ic_osdi_jump.rs) cover
+The [startup tests](../crates/zams-solve/tests/suite_l5_version/v0160_ic_osdi_jump.rs) cover
 loaded and capless rings, coupled nodes and latches. If a jump needs local
 charge recovery, the adjoint solver reports an unsupported jump.
 

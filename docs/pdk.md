@@ -139,7 +139,7 @@ omits the poly thermal noise that Zams includes.
 
 The v0.12.0 three-PDK comparison passed **720/720** with zero skips against pinned ngspice-47 and 0 ULP between 1T and 4T. It measures simulator agreement. It provides no measured silicon or foundry sign-off.
 
-- [450 primitive cases](../crates/zams-cli/tests/v012_pdk_matrix.rs) cover ten benches per kit × five process corners × −40, 27 and 125 °C. Supplies are 1.8 V, 3.3 V and 1.2 V respectively for SKY130, GF180MCU and SG13G2. [270 design cases](../crates/zams-cli/tests/v012_public_designs.rs) complete the comparison.
+- [450 primitive cases](../crates/zams-cli/tests/suite_l7_v012/v012_pdk_matrix.rs) cover ten benches per kit × five process corners × −40, 27 and 125 °C. Supplies are 1.8 V, 3.3 V and 1.2 V respectively for SKY130, GF180MCU and SG13G2. [270 design cases](../crates/zams-cli/tests/suite_l7_v012/v012_public_designs.rs) complete the comparison.
 - For live primitive replay provide `ZAMS_TIER3_DIR` containing `pdks/`, a complete `ZAMS_OSDI_DIR` with native libraries and [matching inputs](../crates/zams-cli/tests/v012_pdk_matrix/goldens.json). Run `python3 scripts/pdk_diff.py --verify`. Omitting `--verify` regenerates references.
 - The [18-deck offline smoke pack](../tests/pdk_qual/tier_a_manifest.json) uses built-in devices only. Run the command below from the repository root. Expect 18 PASS cases, a 1 µV voltage bound and identical CSV hashes for both worker counts. Inspect [check status](cli.md#output-schemas-and-exits) for missing evidence.
 

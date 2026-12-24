@@ -1,11 +1,11 @@
 # Verify three closed-loop AMS macros
 
 On Linux, install Icarus Verilog with `vvp`, a C compiler for VPI, and
-Verilator with its C++ build tools. Run the [integration tests](../v022_real_ams_macros.rs)
+Verilator with its C++ build tools. Run the [integration tests](../suite_l11_v017_v022/v022_real_ams_macros.rs)
 from the workspace root. Both simulators are required.
 
 ```sh
-cargo test --offline --locked -p zams-cli --test v022_real_ams_macros
+cargo test --offline --locked -p zams-cli --test suite_l11_v017_v022 v022_real_ams_macros
 ```
 
 The SPICE decks, SystemVerilog controllers and connection maps in this directory

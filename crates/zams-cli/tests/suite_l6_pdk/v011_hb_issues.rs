@@ -1,0 +1,187 @@
+#[path = "../support/test_dir.rs"]
+mod test_dir;
+
+use std::fs;
+use std::process::{Command, Output};
+
+fn run(deck: &str, args: &[&str]) -> Output {
+    let dir = test_dir::create("zams-hb-issues");
+    fs::write(dir.join("test.sp"), deck).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&dir)
+        .args(args)
+        .args(["--netlist", "test.sp"])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    out
+}
+
+fn success(out: &Output) -> &str {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::str::from_utf8(&out.stdout).unwrap()
+}
+
+fn oscillator(kick: &str) -> String {
+    format!(
+        "* LC negative-conductance oscillator with completed 200ps startup kick
+L1 tank 0 15.915494309189533n
+C1 tank 0 15.915494309189533p
+R1 tank 0 500
+Bneg tank 0 I = -6e-3*v(tank) + 2e-3*v(tank)^3
+{kick}
+.tran 20p 25n
+.end"
+    )
+}
+
+const PSS: &[&str] = &[
+    "pss",
+    "--autonomous",
+    "--engine",
+    "hb",
+    "--probe",
+    "v(tank)",
+    "--fund",
+    "318.3meg",
+    "--harmonics",
+    "9",
+];
+const KICK: &str = "Ikick 0 tank PWL(0 0 100p 5m 200p 0)";
+
+#[test]
+fn issue_419_completed_startup_preserves_the_entire_pss_waveform() {
+    let bare = run(&oscillator(""), PSS);
+    let reference = success(&bare);
+    assert!(reference.starts_with("time_s,v(tank)\n"));
+    let (period, _) = reference.lines().last().unwrap().split_once(',').unwrap();
+    let peak = reference
+        .lines()
+        .skip(1)
+        .map(|row| row.split_once(',').unwrap().1.parse::<f64>().unwrap().abs())
+        .fold(0., f64::max);
+    assert!((310e6..320e6).contains(&period.parse::<f64>().unwrap().recip()));
+    assert!((1.6..1.7).contains(&peak));
+    for kick in [KICK, "Ikick 0 tank PWL(0 0 50p 5m 150p 5m 200p 0) TD=1n"] {
+        let out = run(&oscillator(kick), PSS);
+        assert_eq!(success(&out), reference);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("ikick at terminal DC bias"));
+    }
+}
+
+#[test]
+fn issue_419_pnoise_uses_the_final_bias_even_when_it_differs_from_startup() {
+    let mut args = PSS.to_vec();
+    args.insert(1, "--pnoise");
+    args.extend(["--frequency", "100k"]);
+    for (baseline, startup) in [
+        ("", KICK),
+        (
+            "Ikick 0 tank DC 1m",
+            "Ikick 0 tank PWL(0 0 100p 5m 200p 1m)",
+        ),
+        (
+            "Ikick 0 tank DC 1m",
+            "Ikick 0 tank PWL(0 0 100p 1m 200p 1m)",
+        ),
+    ] {
+        let dc = run(&oscillator(baseline), &args);
+        let ramp = run(&oscillator(startup), &args);
+        assert!(success(&dc).contains("100000,"));
+        assert_eq!(success(&ramp), success(&dc));
+    }
+}
+
+#[test]
+fn issue_419_continuing_drives_and_exponential_tails_are_rejected() {
+    for wave in [
+        "PWL(0 0 1 1)",
+        "PULSE(0 5m 0 100p 100p 0 1n)",
+        "PULSE(0 5m 0 100p 100p 0 1u)",
+        "PWL(0 0 100p 5m 200p 0) R=0",
+        "EXP(0 5m 0 10p 100p 10p)",
+    ] {
+        let out = run(&oscillator(&format!("Ikick 0 tank {wave}")), PSS);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{wave}");
+        assert!(
+            err.contains("autonomous HB requires finite DC sources"),
+            "{wave}: {err}"
+        );
+    }
+}
+
+const KNEE: &str = "* Biased diode RF limiter / detector stage crossing FC * VJ = 0.5 V
+Vin in 0 SIN(0.55 0.45 1e9)
+R1 in mid 100
+Cmid mid 0 2p
+R2 mid out 100
+D1 out 0 dmod
+C1 out 0 2p
+.model dmod D(IS=1e-14 CJO=0.5p)
+.end";
+
+#[test]
+fn issue_539_diode_knee_passes_with_local_warnings_in_hb_and_envelope() {
+    for (extra, frames, fundamental, context) in [
+        (&[][..], 1, 0.090975, "HB"),
+        (
+            &["--envelope", "--dtau", "2n", "--iq", "0,0;2,0"][..],
+            2,
+            0.159755,
+            "HB envelope step 1",
+        ),
+    ] {
+        let mut args = vec![
+            "hb",
+            "--fund",
+            "1e9",
+            "--harmonics",
+            "31",
+            "--probe",
+            "v(out)",
+        ];
+        args.extend(extra);
+        let out = run(KNEE, &args);
+        let mut lines = success(&out).lines();
+        let header = lines.next().unwrap();
+        let column = |name| header.split(',').position(|s| s == name).unwrap();
+        let rows: Vec<_> = lines.collect();
+        assert_eq!(rows.len(), frames * 32);
+        let mut amplitudes = Vec::new();
+        for (h, row) in rows[rows.len() - 32..].iter().enumerate() {
+            let fields: Vec<_> = row.split(',').collect();
+            assert_eq!(fields[column("harmonic")].parse::<usize>().unwrap(), h);
+            let amplitude = fields[column("amplitude")].parse::<f64>().unwrap();
+            assert!(amplitude.is_finite());
+            amplitudes.push(amplitude);
+        }
+        assert!((amplitudes[1] - fundamental).abs() < 1e-6);
+        assert!((1e-12..1e-9).contains(&amplitudes[31]));
+        let err = String::from_utf8_lossy(&out.stderr);
+        let warning = format!("warning: {context} harmonic 31 exceeds local tolerance");
+        assert_eq!(err.matches(&warning).count(), 1, "{err}");
+    }
+}
+
+#[test]
+fn issue_539_underresolved_conduction_pulses_still_fail_verification() {
+    for extra in [
+        &[][..],
+        &["--envelope", "--dtau", "2u", "--iq", "0,0;1,0"][..],
+    ] {
+        let mut args = vec!["hb", "--probe", "v(out)"];
+        args.extend(extra);
+        let out = run(include_str!("../sp/envelope-peak.sp"), &args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{err}");
+        assert!(
+            err.contains("harmonic truncation") && err.contains("K=1"),
+            "{err}"
+        );
+    }
+}

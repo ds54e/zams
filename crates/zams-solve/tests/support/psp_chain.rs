@@ -1,4 +1,4 @@
-use crate::{archived_deck, osdi_dir};
+use super::{archived_deck, osdi_dir};
 use std::fmt::Write;
 use zams_solve::{parse_spice_str, SpiceDeck};
 

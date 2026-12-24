@@ -15,11 +15,6 @@ verify-driver-breaks = []
 zams-api = { path = "../zams-api" }
 zams-osdi = { path = "../zams-osdi" }
 
-# Keep the focused target available via --test without running the same
-# tests twice by default. suite_l2_devices already includes this module.
-[[test]]
-name = "x4_white_noise"
-test = false
 
 [[bench]]
 name = "k8_heap"

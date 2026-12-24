@@ -59,9 +59,11 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("needs: [docs]", ci_text)
         self.assertIn("needs.docs.outputs.run_code != 'false'", ci_text)
         self.assertIn("test-windows:", ci_text)
-        self.assertIn("leg: [cli, remaining-workspace, static-release-smoke]", ci_text)
+        self.assertIn("leg: [cli-0, cli-1, remaining-workspace, static-release-smoke]", ci_text)
+        self.assertIn("leg: [solve, cli-0, cli-1]", ci_text)
         self.assertIn("cargo test --offline --locked -p zams-cli", ci_text)
         self.assertIn("cargo test --offline --locked --workspace --exclude zams-cli", ci_text)
+        self.assertIn("-fuse-ld=lld", ci_text)
         self.assertIn("+crt-static", ci_text)
         self.assertIn("ExtractToFile", ci_text)
         self.assertLess(
@@ -82,6 +84,7 @@ class PublicWorkflows(unittest.TestCase):
         self.assertIn("docs_scope.py", ci_text)
         self.assertIn("docs_only_paths.txt", ci_text)
         self.assertIn("cancel-in-progress: ${{ github.event_name != 'push' }}", ci_text)
+        self.assertIn("Add-MpPreference -ExclusionPath", ci_text)
 
 
 if __name__ == "__main__":

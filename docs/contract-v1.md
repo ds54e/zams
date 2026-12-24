@@ -266,7 +266,7 @@ for complete exchanges including a 129-bit port.
 
 ### Paired RNM accuracy
 
-The [paired-view gate](../crates/zams-cli/tests/v033_eenet_svrnm.rs)
+The [paired-view gate](../crates/zams-cli/tests/suite_l13_v028_v034/v033_eenet_svrnm.rs)
 executes the same closed-loop PLL, SAR, LDO and pad with each view.
 Droop errors use transistor droop depth. Settling uses the final 2% band.
 Both errors and PLL frequency error must be within 1.5%, and SAR codes

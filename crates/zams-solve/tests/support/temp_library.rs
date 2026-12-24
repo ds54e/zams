@@ -6,7 +6,7 @@ pub struct TempLibrary(PathBuf);
 impl TempLibrary {
     pub fn new(name: &str) -> Self {
         assert_eq!(Path::new(name).file_name(), Some(name.as_ref()));
-        Self(crate::native::build_dir().join(format!("{name}.osdi")))
+        Self(super::native::build_dir().join(format!("{name}.osdi")))
     }
 }
 

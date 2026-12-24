@@ -1,5 +1,5 @@
 //! Real loadable engines for tests that exercise the native archive CLI.
-use crate::native;
+use super::native;
 use std::{
     env, fs,
     path::{Path, PathBuf},

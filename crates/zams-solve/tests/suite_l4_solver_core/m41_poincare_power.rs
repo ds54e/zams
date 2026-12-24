@@ -1,0 +1,715 @@
+use std::time::Instant;
+use zams_solve::{adjoint::*, floquet::*, *};
+
+const T: f64 = 1e-5;
+fn config(n: usize) -> Config {
+    Config {
+        method: Method::TrBdf2,
+        initial_step: T / n as f64,
+        max_step: T / n as f64,
+        adaptive: false,
+        osdi_workers: 1,
+        atol: 1e-11,
+        rtol: 1e-8,
+        ..Default::default()
+    }
+}
+fn shot() -> Shooting {
+    Shooting {
+        period: T,
+        max_newton: 12,
+        atol: 1e-9,
+        rtol: 1e-8,
+    }
+}
+fn contacts(
+    b: &mut CircuitBuilder,
+    ports: [(Node, Node); 2],
+    control: (Node, Node),
+    level: f64,
+    h: f64,
+) {
+    for (i, (p, n)) in ports.into_iter().enumerate() {
+        b.switch(Switch {
+            p,
+            n,
+            control: Some(if i == 0 {
+                control
+            } else {
+                (control.1, control.0)
+            }),
+            ron: 0.02,
+            roff: 1e6,
+            threshold: if i == 0 { level } else { -level },
+            hysteresis: h,
+            on: i == 1,
+        });
+    }
+}
+fn pwm(kind: &str) -> Simulator {
+    let mut b = CircuitBuilder::new();
+    let (vin, gate, sw, out) = (b.node("vin"), b.node("gate"), b.node("sw"), b.node("out"));
+    b.voltage(vin, GROUND, Source::Dc(10.));
+    b.voltage(
+        gate,
+        GROUND,
+        Source::Pulse(PulseWaveform {
+            lo: 0.,
+            hi: 1.,
+            delay: 0.1 * T,
+            rise: 0.02 * T,
+            fall: 0.02 * T,
+            width: 0.38 * T,
+            period: T,
+        }),
+    );
+    let (ports, l) = match kind {
+        "buck" => ([(vin, sw), (sw, GROUND)], (sw, out)),
+        "boost" => ([(sw, GROUND), (sw, out)], (vin, sw)),
+        "inverting" => ([(vin, sw), (sw, out)], (sw, GROUND)),
+        _ => unreachable!(),
+    };
+    contacts(&mut b, ports, (gate, GROUND), 0.5, 0.);
+    b.inductor(l.0, l.1, 100e-6);
+    b.capacitor(out, GROUND, 47e-6);
+    b.resistor(out, GROUND, 8.);
+    Simulator::new(b.build().unwrap(), config(64), vec![], true).unwrap()
+}
+
+fn error_ratio(x: &[f64], reference: &[f64]) -> f64 {
+    x.iter()
+        .zip(reference)
+        .map(|(a, b)| (a - b).abs() / (1e-7 + 1e-6 * b.abs()))
+        .fold(0., f64::max)
+}
+fn median(mut t: [f64; 5]) -> f64 {
+    t.sort_by(f64::total_cmp);
+    t[2]
+}
+#[test]
+fn poincare_kill_benchmark() {
+    let mut killed = false;
+    for kind in ["buck", "boost", "inverting"] {
+        let warm = WarmStart {
+            period: T,
+            max_periods: 6000,
+            atol: 1e-9,
+            rtol: 1e-8,
+        };
+        let mut reference = pwm(kind);
+        PeriodicOrbit::settle(
+            &mut reference,
+            WarmStart {
+                atol: 1e-11,
+                rtol: 1e-10,
+                ..warm
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e:?} at time {} {:?}", reference.time, reference.x));
+        let mut ms = [[0.; 5]; 3];
+        for i in 0..5 {
+            let now = Instant::now();
+            let shot = PeriodicOrbit::shoot_events(&pwm(kind), shot(), None).unwrap();
+            ms[0][i] = now.elapsed().as_secs_f64() * 1000.;
+            let a = error_ratio(shot.coarse.samples().last().unwrap().1, &reference.x);
+            let now = Instant::now();
+            let mut s = pwm(kind);
+            let settled = PeriodicOrbit::settle(&mut s, warm).unwrap();
+            ms[1][i] = now.elapsed().as_secs_f64() * 1000.;
+            let b = error_ratio(&s.x, &reference.x);
+            let now = Instant::now();
+            let mut s = pwm(kind);
+            let mut cycles = 0;
+            while error_ratio(&s.x, &reference.x) > 1. {
+                cycles += 1;
+                assert!(cycles <= warm.max_periods);
+                s.advance(cycles as f64 * T).unwrap();
+            }
+            ms[2][i] = now.elapsed().as_secs_f64() * 1000.;
+            eprintln!(
+                "{kind} {i} periods={}+{}/{}/{cycles} newton={} top={:?} errors={a:e},{b:e},{:e}",
+                shot.coarse.periods,
+                shot.refined.periods,
+                settled.periods,
+                shot.newton_iterations,
+                shot.multipliers[0],
+                error_ratio(&s.x, &reference.x)
+            );
+            assert!(a <= 1. && b <= 1.);
+        }
+        let [shoot, settle, tran] = ms.map(median);
+        let speedup = settle.min(tran) / shoot;
+        eprintln!("{kind} ms={ms:?} speedup={speedup}");
+        killed |= speedup < 5.;
+    }
+    assert!(!killed, "kill --poincare: below 5x");
+}
+
+fn hysteretic(neutral: bool) -> Simulator {
+    let mut b = CircuitBuilder::new();
+    let (vin, sw, out) = (b.node("vin"), b.node("sw"), b.node("out"));
+    b.voltage(vin, GROUND, Source::Dc(10.));
+    b.voltage(out, GROUND, Source::Dc(6.));
+    let il = b.inductor(sw, out, 48e-6);
+    b.ic(il, 1.);
+    if neutral {
+        let x = b.node("stored");
+        b.capacitor(x, GROUND, 1e-6);
+    }
+    contacts(&mut b, [(vin, sw), (sw, GROUND)], (GROUND, il), -1., 0.25);
+    Simulator::new(b.build().unwrap(), config(64), vec![], false).unwrap()
+}
+fn cycle(sim: &mut Simulator, auto: bool) -> CellTape {
+    if auto {
+        CellTape::record_to_section(sim, sim.time + 4. * T, GuardId::Switch(0), Logic::High)
+    } else {
+        CellTape::record(sim, sim.time + T, &[], |_, _| vec![])
+    }
+    .unwrap()
+}
+
+#[test]
+fn event_map_matches_fd_and_tran() {
+    for auto in [false, true] {
+        let mut s = if auto { hysteretic(false) } else { pwm("buck") };
+        let solution = PeriodicOrbit::shoot_events(
+            &s,
+            shot(),
+            auto.then_some((GuardId::Switch(0), Logic::High)),
+        )
+        .unwrap();
+        if auto {
+            cycle(&mut s, true);
+        } else {
+            s.advance(T).unwrap();
+        }
+        let mark = s.snapshot().unwrap();
+        let start = s.time;
+        let tape = cycle(&mut s, auto);
+        assert_eq!(tape.path().events.len(), 4);
+        let map = tape.monodromy(Boundary::Periodic).unwrap();
+        for j in 0..s.x.len() {
+            let mut direction = vec![0.; s.x.len()];
+            direction[j] = 1.;
+            let (dx, dt) = map.apply_with_time(&direction).unwrap();
+            let eps = 1e-5;
+            let [(a, ta), (b, tb)] = [eps, -eps].map(|d| {
+                s.restore(&mark).unwrap();
+                std::sync::Arc::make_mut(&mut s.x)[j] += d;
+                cycle(&mut s, auto).check_path(tape.path()).unwrap();
+                (s.x.clone(), s.time)
+            });
+            for (i, &v) in dx.iter().enumerate() {
+                let fd = (a[i] - b[i]) / (2. * eps);
+                assert!(
+                    (fd - v).abs() < 1e-3 * (1. + fd.abs()),
+                    "auto={auto} ({i},{j}) {v} vs {fd}"
+                )
+            }
+            let fd = (ta - tb) / (2. * eps);
+            assert!((dt - fd).abs() < 1e-3 * (T + fd.abs()), "{dt} {fd}");
+        }
+        s.restore(&mark).unwrap();
+        if auto {
+            s.advance(start + 100. * T).unwrap();
+            cycle(&mut s, true);
+        } else {
+            s.advance(1800. * T).unwrap();
+        }
+        let left = s.time;
+        let wave = cycle(&mut s, auto);
+        let period = s.time - left;
+        assert!((period / solution.coarse.period - 1.).abs() < 1e-5);
+        let origin = solution.coarse.samples().next().unwrap().0;
+        let samples: Vec<_> = wave.samples().collect();
+        for (t, x) in solution.coarse.samples() {
+            assert!(
+                samples
+                    .iter()
+                    .any(|(u, y)| ((t - origin) - (u - left)).abs() < 1e-6 * T
+                        && error_ratio(x, y) < 10.),
+                "auto={auto} t={} x={x:?}",
+                t - origin
+            )
+        }
+    }
+    for grazing in [false, true] {
+        let mut b = CircuitBuilder::new();
+        for i in 0..2 {
+            let gate = b.node(&format!("g{i}"));
+            b.voltage(
+                gate,
+                GROUND,
+                if grazing {
+                    Source::Dc(0.5)
+                } else {
+                    Source::Pwl(vec![(0., 0.), (T, 1.)])
+                },
+            );
+            b.switch(Switch {
+                p: gate,
+                n: GROUND,
+                control: Some((gate, GROUND)),
+                ron: 1.,
+                roff: 1e6,
+                threshold: 0.5,
+                hysteresis: 0.,
+                on: false,
+            });
+        }
+        let mut s = Simulator::new(b.build().unwrap(), config(63), vec![], true).unwrap();
+        let result = CellTape::record(&mut s, T, &[], |_, _| vec![]);
+        if grazing {
+            assert!(matches!(result, Err(CellError::Grazing(_))))
+        } else {
+            assert!(matches!(result, Err(CellError::PathChanged(_))))
+        }
+    }
+}
+
+const CMOS: &str = "CMOS synchronous buck
+Vin in 0 3.3
+Vdrive gate 0 pulse(0 3.3 1u 1u 1u 4u 10u)
+Mp sw gate in in pm w=40u l=1u
+Mn sw gate 0 0 nm w=50u l=1u
+.model pm pmos(level=1 kp=0.1 vto=-0.6)
+.model nm nmos(level=1 kp=0.1 vto=0.6)
+L1 sw out 100u
+C1 out 0 1u
+Rload out 0 12
+Rbias in 0 1000
+.tran 10n 100u
+.end";
+
+#[test]
+fn cmos_buck_energy_closes() {
+    let deck = parse_spice_str(CMOS, None).unwrap();
+    // SAFETY: literal deck with built-in device cards only.
+    let circuit = unsafe { deck.build_circuit() }.unwrap();
+    let output = circuit.probe_node("out").unwrap();
+    let s = Simulator::new(circuit, config(16384), vec![], true).unwrap();
+    let solution = PeriodicOrbit::shoot_events(&s, shot(), None).unwrap();
+    let (a, b) = solution.power_breakdown().unwrap();
+    for (energy, orbit) in [(a, &solution.coarse), (b, &solution.refined)] {
+        assert!(energy.residual <= 1e-3);
+        let row = |name: &str| {
+            energy
+                .rows
+                .iter()
+                .find(|r| r.instance.eq_ignore_ascii_case(name))
+                .unwrap()
+                .total_j
+        };
+        let points: Vec<_> = orbit.samples().collect();
+        let load: f64 = points
+            .windows(2)
+            .map(|p| {
+                let i = |k: usize| p[k].1[output.0] / 12.;
+                6. * (i(0).powi(2) + i(1).powi(2)) * (p[1].0 - p[0].0)
+            })
+            .sum();
+        let bias = (3.3_f64 / 1000.).powi(2) * 1000. * T;
+        let oracle = |l: f64, b: f64| (l / load - 1.).abs() < 1e-4 && (b / bias - 1.).abs() < 1e-4;
+        assert!(oracle(row("rload"), row("rbias")));
+        assert!(!oracle(row("rbias"), row("rload")));
+        for name in ["l1", "c1"] {
+            assert!(row(name).abs() < 1e-4 * energy.delivered_j)
+        }
+        // Independently sample both channels on accepted endpoints. The
+        // trapezoidal terminal integral must identify the right device even
+        // when exchanging their rows leaves total power unchanged.
+        let channel = |name: &str| {
+            let m = s.circuit.mos1_instance(name).unwrap();
+            let mut stamp = LocalStamp::default();
+            let powers: Vec<f64> = points
+                .iter()
+                .map(|(time, x)| {
+                    let local: Vec<_> = m.nodes().iter().map(|&n| voltage(x, n)).collect();
+                    m.evaluate(
+                        &EvalPoint {
+                            x: &local,
+                            time: *time,
+                            init_lim: false,
+                            enable_lim: false,
+                            tran: true,
+                        },
+                        &mut stamp,
+                    );
+                    local.iter().zip(&stamp.f).map(|(v, i)| v * i).sum()
+                })
+                .collect();
+            points
+                .windows(2)
+                .zip(powers.windows(2))
+                .map(|(t, p)| 0.5 * (t[1].0 - t[0].0) * (p[0] + p[1]))
+                .sum::<f64>()
+        };
+        let (p, n) = (channel("mp"), channel("mn"));
+        let matches =
+            |high: f64, low: f64| (high / p - 1.).abs() < 1e-3 && (low / n - 1.).abs() < 1e-3;
+        assert!(matches(row("mp"), row("mn")));
+        assert!(!matches(row("mn"), row("mp")));
+        assert!(row("mp") > 0. && row("mn") > 0. && row("vin") < 0. && row("vdrive").is_finite());
+    }
+}
+
+#[path = "../support/osdi_dir.rs"]
+mod osdi_dir;
+#[test]
+#[ignore = "requires real asmhemt.osdi"]
+fn gan_asmhemt_converter() {
+    let path = osdi_dir::configured_dir()
+        .and_then(|root| {
+            [root.join("osdi/asmhemt.osdi"), root.join("asmhemt.osdi")]
+                .into_iter()
+                .find(|path| path.is_file())
+        })
+        .expect("NOT RUN: set ZAMS_OSDI_DIR to a bundle containing real asmhemt.osdi");
+    check_gan_converter(&path, false);
+    check_gan_converter(&path, true);
+}
+
+fn check_gan_converter(path: &std::path::Path, external_rth: bool) {
+    let mut b = CircuitBuilder::new();
+    // SAFETY: the installed native model bundle must be trusted by the test runner.
+    unsafe { b.load_osdi_library(path) }.unwrap();
+    let (rail, sw, gh, gl, out) = (
+        b.node("rail"),
+        b.node("sw"),
+        b.node("gh"),
+        b.node("gl"),
+        b.node("out"),
+    );
+    b.voltage(rail, GROUND, Source::Dc(1.5));
+    let die = [b.thermal_node("th"), b.thermal_node("tl")];
+    if external_rth {
+        // Exclude the external die-to-ambient heat flow from electrical work.
+        b.rth(die[0], GROUND, 5.).unwrap();
+    }
+    for (i, (d, g, s, lo, hi)) in [(rail, gh, sw, -3., 0.), (sw, gl, GROUND, 0., -3.)]
+        .into_iter()
+        .enumerate()
+    {
+        b.voltage(
+            g,
+            s,
+            Source::Pulse(PulseWaveform {
+                lo,
+                hi,
+                delay: 1e-6,
+                rise: 1e-6,
+                fall: 1e-6,
+                width: 4e-6,
+                period: T,
+            }),
+        );
+        b.add_osdi_instance(
+            "asmhemt",
+            &[
+                ("shmod".into(), 1.),
+                ("rth0".into(), 5.),
+                ("cth0".into(), 1e-8),
+            ],
+            &[],
+            &[],
+            &[d, g, s, GROUND, die[i]],
+            27.,
+        )
+        .unwrap();
+    }
+    b.inductor(sw, out, 200e-6);
+    b.resistor(out, GROUND, 100.);
+    b.capacitor(out, GROUND, 50e-9);
+    let mut s = Simulator::new(b.build().unwrap(), config(2048), vec![], true).unwrap();
+    let solution = PeriodicOrbit::shoot_events(&s, shot(), None).unwrap();
+    let (a, refined) = solution.power_breakdown().unwrap();
+    // Require a genuine switching waveform as well as native self-heating.
+    assert!(
+        solution.coarse.samples().any(|(_, x)| x[sw.0] < 0.3)
+            && solution.coarse.samples().any(|(_, x)| x[sw.0] > 1.2)
+    );
+    assert!(a.residual <= 1e-3 && refined.residual <= 1e-3);
+    eprintln!(
+        "GaN external_rth={external_rth} residuals N={} 2N={}",
+        a.residual, refined.residual
+    );
+    // Warm up independently with ordinary transient stepping.
+    s.advance(30. * T).unwrap();
+    let settled = PeriodicOrbit::settle(
+        &mut s,
+        WarmStart {
+            period: T,
+            max_periods: 150,
+            atol: 1e-10,
+            rtol: 1e-8,
+        },
+    )
+    .unwrap();
+    let reference = settled.cycle_energy().unwrap();
+    for (i, p) in die.iter().enumerate() {
+        assert!(settled.samples().any(|(_, x)| x[p.0] > 1e-8));
+        let name = format!("osdi[{i}]");
+        let value = |energy: &energy::CycleEnergy| {
+            energy
+                .rows
+                .iter()
+                .find(|r| r.instance == name)
+                .unwrap()
+                .total_j
+        };
+        eprintln!(
+            "{name} shooting_j={} settled_j={}",
+            value(&a),
+            value(&reference)
+        );
+        assert!(value(&a) > 0. && (value(&a) / value(&reference) - 1.).abs() <= 0.005);
+    }
+}
+
+fn poincare_cli() -> std::path::PathBuf {
+    // The solver integration target does not get Cargo's cross-package
+    // CARGO_BIN_EXE. Build the matching CLI if necessary.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cli = std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .find(|p| p.ends_with("debug") || p.ends_with("release") || p.ends_with("release-fast"))
+        .unwrap()
+        .join(format!("zams{}", std::env::consts::EXE_SUFFIX));
+    // A wrapper-defined profile is unavailable to nested Cargo invocations.
+    // Use the CLI built alongside this test in the same workspace run.
+    if cli.parent().unwrap().ends_with("release-fast") {
+        assert!(cli.is_file(), "build zams-cli alongside the solver tests");
+        return cli;
+    }
+    let mut cargo = std::process::Command::new(env!("CARGO"));
+    cargo.current_dir(root).args([
+        "build",
+        "--offline",
+        "--locked",
+        "-p",
+        "zams-cli",
+        "--bin",
+        "zams",
+    ]);
+    if cli.parent().unwrap().ends_with("release") {
+        cargo.arg("--release");
+    }
+    assert!(cargo.status().unwrap().success());
+    cli
+}
+
+#[test]
+fn four_section_lc_buck_is_stable() {
+    // The slow RC sense pole puts a conjugate pair in slots eight and nine.
+    let deck = "four-section buck
+Vin in 0 10
+Vgate gate 0 pulse(0 1 1u 200n 200n 3.8u 10u)
+Shi in sw gate 0 sh off
+Slo sw 0 0 gate sl on
+.model sh sw(ron=0.02 roff=1e6 vt=0.5 vh=0)
+.model sl sw(ron=0.02 roff=1e6 vt=-0.5 vh=0)
+L0 sw n0 10u
+C0 n0 0 1u
+R1 n0 a1 0.03
+L1 a1 n1 10u
+C1 n1 0 1u
+R2 n1 a2 0.03
+L2 a2 n2 10u
+C2 n2 0 1u
+R3 n2 a3 0.03
+L3 a3 n3 10u
+C3 n3 0 1u
+R4 n3 a4 0.03
+L4 a4 n4 10u
+C4 n4 0 1u
+Rload n4 0 8
+Rsense n4 sense 1meg
+Csense sense 0 580p
+.tran 125n 100u
+.end";
+    // Extra algebraic unknowns exercise the partial projection without
+    // changing the filter dynamics.
+    let padding: String = (0..237).map(|i| format!("Rpad{i} pad{i} 0 1k\n")).collect();
+    let large = deck.replace(".tran", &(padding + ".tran"));
+    for (input, n, retained) in [(deck, 20, 20), (large.as_str(), 257, 9)] {
+        let parsed = parse_spice_str(input, None).unwrap();
+        // SAFETY: test deck with built-in device cards only.
+        let circuit = unsafe { parsed.build_circuit() }.unwrap();
+        let s = Simulator::new(circuit, config(80), vec![], true).unwrap();
+        assert_eq!(s.x.len(), n);
+        let orbit = PeriodicOrbit::shoot_events(&s, shot(), None).unwrap();
+        for values in [&orbit.multipliers, &orbit.refined_multipliers] {
+            assert_eq!(values.len(), retained);
+            assert!((values[0].abs() - 0.983).abs() < 1e-3);
+            assert!(values[7].im.abs() > 0.4);
+            assert!((values[7] - values[8].conj()).abs() < 1e-9);
+        }
+    }
+
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("lc-buck-{}.sp", std::process::id()));
+    std::fs::write(&path, deck).unwrap();
+    let out = std::process::Command::new(poincare_cli())
+        .args([
+            "pss",
+            "--poincare",
+            "--period",
+            "10u",
+            "--probe",
+            "v(n4)",
+            "--netlist",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && err.starts_with("STABLE"), "{err}");
+}
+
+#[test]
+fn pcm_subharmonic_is_flagged() {
+    let cli = poincare_cli();
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("pcm-{}.sp", std::process::id()));
+    // A 1 V/A current sensor and a fast latch reset. After startup the
+    // output is clamped at 6 V. The compensating slope is 0.3 V/us.
+    for (ramp, target) in [("-1.6 9u -1.6", -1.5), ("0.1994 9u -2.2", -3. / 7.)] {
+        std::fs::write(
+            &path,
+            format!(
+                "peak-current synchronous buck
+Vin in 0 10
+Vout out 0 pwl(0 0 1n 6)
+Vsense mid aux 0
+Hsen sense 0 Vsense 1
+L1 aux out 10u
+Vref ref 0 pwl(0 -1.6 1u -1.6 1.001u 8 1.002u {ramp} 10u -1.6) r=0
+Shi in mid ref sense swm off
+Slo mid 0 sense ref swm on
+.model swm sw(ron=0.0001 roff=1e8 vt=0 vh=4)
+.tran 40n 100u
+.end"
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new(&cli)
+            .args([
+                "pss",
+                "--poincare",
+                "--power-breakdown",
+                "--period",
+                "10u",
+                "--start",
+                "10u",
+                "--netlist",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        let table = String::from_utf8(out.stdout).unwrap();
+        eprintln!("{err}");
+        let lambda: f64 = err
+            .split_once("lambda=")
+            .unwrap()
+            .1
+            .split_once('+')
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert!((lambda / target - 1.).abs() < 0.01);
+        if target < -1. {
+            assert!(!out.status.success() && err.contains("UNSTABLE") && table.is_empty())
+        } else {
+            assert!(
+                out.status.success()
+                    && err.starts_with("STABLE")
+                    && table.contains("instance,flow_j,charge_j,total_j,avg_w")
+            );
+        }
+    }
+    // An ideal voltage/inductor loop fails topology checks before shooting.
+    // Use conserved charge for a unit multiplier that reaches the solver.
+    // An underresolved energy audit must also withhold the CSV.
+    for (deck, option, diagnostic) in [
+        (
+            "neutral inductor
+V1 input 0 1
+R1 input 0 1
+L1 loop 0 1
+V2 loop 0 0
+.tran 40n 100u uic
+.end",
+            &["--probe", "v(input)"][..],
+            "VOLTAGE_INDUCTOR_LOOP",
+        ),
+        (
+            "neutral capacitor
+V1 input 0 1
+R1 input 0 1
+C1 isolated 0 1u
+.tran 40n 100u uic
+.end",
+            &["--probe", "v(input)"][..],
+            "UNDECIDABLE",
+        ),
+        (
+            &CMOS.replace("10n 100u", "200n 100u"),
+            &["--power-breakdown"][..],
+            "conservation residual=",
+        ),
+    ] {
+        std::fs::write(&path, deck).unwrap();
+        let out = std::process::Command::new(&cli)
+            .args(["pss", "--poincare", "--period", "10u", "--netlist"])
+            .arg(&path)
+            .args(option)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && out.stdout.is_empty() && err.contains(diagnostic),
+            "{err}"
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn neutral_section_mode_is_not_waived() {
+    // The isolated charge coordinate is conserved, independently of phase.
+    let s = hysteretic(true);
+    let err = PeriodicOrbit::shoot_events(&s, shot(), Some((GuardId::Switch(0), Logic::High)))
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("UNDECIDABLE"), "{err}");
+}
+
+#[test]
+fn ideal_switch_energy_is_refused() {
+    let mut b = CircuitBuilder::new();
+    let v = b.node("v");
+    let load = b.node("load");
+    b.voltage(v, GROUND, Source::Dc(1.));
+    b.resistor(load, GROUND, 10.);
+    b.branch_switch(Switch {
+        p: v,
+        n: load,
+        control: None,
+        ron: 0.,
+        roff: 1e6,
+        threshold: 0.,
+        hysteresis: 0.,
+        on: true,
+    });
+    let s = Simulator::new(b.build().unwrap(), config(64), vec![], true).unwrap();
+    let result = PeriodicOrbit::shoot_events(&s, shot(), None).unwrap();
+    assert!(result
+        .power_breakdown()
+        .unwrap_err()
+        .to_string()
+        .contains("ron=0"));
+}

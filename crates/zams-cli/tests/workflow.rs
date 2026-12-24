@@ -3395,6 +3395,18 @@ fn public_ci_and_release_workflows_are_hermetic_and_pinned() {
     assert!(public_ci.contains("CARGO_INCREMENTAL: \"0\""));
     assert!(!public_ci.contains("pull_request_target"));
     assert!(public_ci.contains("--offline --locked"));
+    assert!(
+        public_ci.contains("-fuse-ld=lld"),
+        "public-ci.yml must use lld linker"
+    );
+    assert!(
+        public_ci.contains("leg: [solve, cli-0, cli-1]"),
+        "public-ci.yml must split Linux test into solve+cli-0+cli-1"
+    );
+    assert!(
+        public_ci.contains("Add-MpPreference -ExclusionPath"),
+        "public-ci.yml must exclude Defender"
+    );
     for binary in ["zams", "zams.exe"] {
         assert!(public_ci.contains(&format!("./target/release/{binary} {DIVIDER_SMOKE}")));
     }

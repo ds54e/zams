@@ -116,7 +116,7 @@ fn psp103_ngspice47_shooting_and_floquet() {
     }
     let bench = Bench::new();
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/sp/auto_hb.py");
-    let output = Command::new(crate::PYTHON)
+    let output = Command::new(super::PYTHON)
         .current_dir(&bench.0)
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_zams"))
