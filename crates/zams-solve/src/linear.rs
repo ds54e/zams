@@ -551,6 +551,16 @@ pub(crate) enum RankPolicy {
     InteriorNewton,
 }
 
+/// Tests applied to an interior correction before it is used unrefined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InteriorScreen {
+    /// Pivot ratios and weakly referenced components.
+    Full,
+    /// Pivot ratios only. The caller must reach certify_pending before
+    /// accepting an iterate built from the correction.
+    Pivots,
+}
+
 pub(crate) use crate::policy::{BACKWARD_LIMIT, RELATIVE_LIMIT};
 // Below this scale even an epsilon-sized perturbation can be subnormal.
 // Ignore only the componentwise ratio, never the row-scaled residual.
@@ -2102,6 +2112,9 @@ pub struct SparseFactor {
     // Interior Newton can swap its output buffer before strict endpoint
     // verification. Retain the exact RHS and unrefined correction together.
     csc_candidate: Vec<f64>,
+    pending_x: Vec<f64>,
+    // Survives a numeric update, unlike the candidate itself.
+    uncertified: bool,
     reach: crate::sparse_lu::Reach,
     refinement: Refinement,
     work: Vec<f64>,
@@ -2217,6 +2230,8 @@ impl SparseFactor {
             schur_scales: Vec::new(),
             schur_inverse: None,
             csc_candidate: Vec::with_capacity(if numeric_matching { 0 } else { 2 * a.dim() }),
+            pending_x: Vec::new(),
+            uncertified: false,
             reach: crate::sparse_lu::Reach::new(a.dim()),
             refinement: if numeric_matching {
                 Refinement::default()
@@ -2548,7 +2563,7 @@ impl SparseFactor {
         policy: RankPolicy,
     ) -> Result<()> {
         if policy == RankPolicy::InteriorNewton {
-            if self.solve_csc_trial(a, csc, b, workers, x)? {
+            if self.solve_csc_trial(a, csc, b, workers, x, InteriorScreen::Full)? {
                 self.csc_candidate.extend_from_slice(b);
                 self.csc_candidate.extend_from_slice(x);
             }
@@ -2563,8 +2578,70 @@ impl SparseFactor {
             self.backend
                 .solve_activity(b, x, &mut self.work, &mut self.reach);
         }
-        self.csc_candidate.clear();
+        self.discard_pending();
         self.certify_csc_existing(a, csc, b, workers, x, policy)
+    }
+
+    // Direct Full Newton can postpone the component walk and the residual
+    // until certify_pending. No other caller may use this entry, since both
+    // Schur levels read the cached weak-reference flag after a solve.
+    pub(crate) fn solve_csc_deferred(
+        &mut self,
+        a: &Matrix,
+        csc: &[f64],
+        b: &[f64],
+        workers: usize,
+        x: &mut Vec<f64>,
+    ) -> Result<()> {
+        if self.solve_csc_trial(a, csc, b, workers, x, InteriorScreen::Pivots)? {
+            self.csc_candidate.extend_from_slice(b);
+            self.csc_candidate.extend_from_slice(x);
+            self.uncertified = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn discard_pending(&mut self) {
+        self.uncertified = false;
+        self.csc_candidate.clear();
+    }
+
+    /// Complete the checks postponed by solve_csc_deferred. Return false if
+    /// certification had to change the correction, so the iterate built from
+    /// it cannot be accepted. The candidate is consumed in every case.
+    ///
+    /// An unlimited balance pass can overwrite the live CSC bank. Check the
+    /// stamp retained with the factor instead of accepting one from the caller.
+    pub(crate) fn certify_pending(
+        &mut self,
+        a: &Matrix,
+        workers: usize,
+        policy: RankPolicy,
+    ) -> Result<bool> {
+        let owed = std::mem::take(&mut self.uncertified);
+        if self.csc_candidate.is_empty() {
+            // A numeric update retired the candidate before it was checked.
+            return Ok(!owed);
+        }
+        let mut pending = std::mem::take(&mut self.csc_candidate);
+        let mut csc = std::mem::take(&mut self.values);
+        if let Some(stamp) = self.backend.unscaled_input() {
+            csc.clear();
+            csc.extend_from_slice(stamp);
+        }
+        let (b, raw) = pending.split_at(pending.len() / 2);
+        let mut x = std::mem::take(&mut self.pending_x);
+        x.clear();
+        x.extend_from_slice(raw);
+        let result = self
+            .certify_csc_existing(a, &csc, b, workers, &mut x, policy)
+            .map(|()| crate::sparse_lu::same_stamp(&x, raw));
+        self.pending_x = x;
+        self.values = csc;
+        // Keep the allocation for the next interior correction.
+        pending.clear();
+        self.csc_candidate = pending;
+        result
     }
 
     // Return true only for the raw triangular solution. Reduced Newton
@@ -2577,12 +2654,18 @@ impl SparseFactor {
         b: &[f64],
         workers: usize,
         x: &mut Vec<f64>,
+        screen: InteriorScreen,
     ) -> Result<bool> {
-        self.csc_candidate.clear();
+        self.discard_pending();
         x.resize(b.len(), 0.);
         self.backend
             .solve_activity(b, x, &mut self.work, &mut self.reach);
-        if !self.check_csc_warning(a, csc, workers) && all_finite(x) {
+        let warning = match screen {
+            InteriorScreen::Full => self.check_csc_warning(a, csc, workers),
+            // Do not cache a pass here. csc_warning also covers weak islands.
+            InteriorScreen::Pivots => self.backend.rank_warning(a.dim()),
+        };
+        if !warning && all_finite(x) {
             return Ok(true);
         }
         self.certify_csc_existing(a, csc, b, workers, x, RankPolicy::InteriorNewton)?;

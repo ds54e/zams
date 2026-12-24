@@ -1184,6 +1184,13 @@ impl HelixLu {
         !self.fallback && (self.unit_scaling || self.raw_input.is_some())
     }
 
+    /// The original CSC coefficients behind this factor, when retained.
+    pub(crate) fn unscaled_input(&self) -> Option<&[f64]> {
+        self.has_unscaled_input()
+            .then(|| self.raw_input.as_ref().unwrap_or(&self.input))
+            .map(|v| &v[..self.input.len() - 1])
+    }
+
     // Only a successful fixed-order update with identical raw coefficients
     // can carry the pivot and weak-reference checks over to the next solve.
     pub(crate) fn same_static_input(&self) -> bool {

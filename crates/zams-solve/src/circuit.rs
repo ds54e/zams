@@ -2924,9 +2924,9 @@ impl CircuitBuilder {
     /// Build the circuit and its solver workspace.
     ///
     /// Set `ZAMS_FAST_SOLVE=1` before building to skip linear residual checks
-    /// and refinement on finite, rank-screened sparse corrections in iterations
-    /// 0–2 of nonlinear transient Newton. The physical convergence test still
-    /// applies. This can change rounding and the accepted trajectory. Leave
+    /// and refinement on finite, pivot-screened sparse corrections in iterations
+    /// 0–2 of nonlinear transient Newton. The last correction is certified
+    /// before convergence, and the physical convergence test still applies. This can change rounding and the accepted trajectory. Leave
     /// unset for checked solves throughout.
     pub fn build(self) -> Result<Circuit> {
         self.assemble(None)
@@ -6230,7 +6230,14 @@ impl ReducedNewton {
         let a = &self.stage.h;
         let unrefined = if policy == RankPolicy::InteriorNewton {
             sparse
-                .solve_csc_trial(a, &self.factored, &self.rhs, workers, &mut self.delta)
+                .solve_csc_trial(
+                    a,
+                    &self.factored,
+                    &self.rhs,
+                    workers,
+                    &mut self.delta,
+                    crate::linear::InteriorScreen::Full,
+                )
                 .map_err(|_| Rank)?
         } else {
             // The retry follows the small correction without a restamp or
@@ -8721,6 +8728,26 @@ impl std::ops::DerefMut for WorkspaceNative {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct Certificates {
+    checked: usize,
+    rejected: usize,
+    // Reject this many otherwise acceptable corrections.
+    inject: usize,
+}
+
+#[cfg(test)]
+impl Certificates {
+    fn record(&mut self, certified: bool) -> bool {
+        let certified = certified && self.inject == 0;
+        self.inject = self.inject.saturating_sub(1);
+        self.checked += 1;
+        self.rejected += usize::from(!certified);
+        certified
+    }
+}
+
 #[derive(Debug)]
 struct Workspace {
     stage_tangent: Option<StageTangent>,
@@ -8739,6 +8766,11 @@ struct Workspace {
     condensed_probes: bool,
     restored_probes: bool,
     interior_newton: bool,
+    // Permit unchecked corrections in the first direct Full Newton
+    // iterations. Cleared for the rest of a stage that fails certification.
+    interior_full_newton: bool,
+    #[cfg(test)]
+    certificates: Certificates,
     compare_entry_columns: bool,
     condense: Option<Box<condense::State>>,
     reduced: Option<Box<ReducedNewton>>,
@@ -9260,6 +9292,9 @@ impl Workspace {
             condensed_probes: false,
             restored_probes: false,
             interior_newton: false,
+            interior_full_newton: false,
+            #[cfg(test)]
+            certificates: Default::default(),
             compare_entry_columns: false,
             stage_tangent: None,
             tral_active: false,
@@ -10522,6 +10557,29 @@ impl Workspace {
         converged
     }
 
+    /// Finish the checks deferred by the last direct correction. On any
+    /// failure use checked solves for the remainder of this stage and let
+    /// Newton continue, so that a singular tangent reports its own error.
+    fn certify_full_newton(&mut self, eq: Equation) -> bool {
+        let a = eq.matrix(&self.matrix, &self.projection, self.floating.as_ref());
+        let workers = self.workers;
+        // This is deferred linear-solve work. Report it with the solve.
+        let start = Instant::now();
+        let _stage = crate::profiling::Stage::Solve.enter();
+        let certified = self.sparse.sparse[0]
+            .as_mut()
+            .and_then(|lu| lu.factorization.sparse_numeric())
+            .is_none_or(|lu| {
+                let result = lu.certify_pending(a, workers, RankPolicy::NonlinearNewton);
+                matches!(result, Ok(true))
+            });
+        self.timing.lu_solve_time += start.elapsed();
+        #[cfg(test)]
+        let certified = self.certificates.record(certified);
+        self.interior_full_newton &= certified;
+        certified
+    }
+
     fn solve_iteration(
         &mut self,
         eq: Equation,
@@ -10536,7 +10594,11 @@ impl Workspace {
         // the window for skipping residual checks.
         let iteration = iteration.into();
         let iter = iteration.unwrap_or(0);
-        let mut policy = eq.rank_policy(nonlinear, self.fast_solve && self.direct_csc, iteration);
+        let mut policy = eq.rank_policy(
+            nonlinear,
+            self.interior_full_newton && self.direct_csc,
+            iteration,
+        );
         // At |K| = 1 the windings share one flux. Go straight to the
         // differentiated constraints even if rounding sqrt(L1)*sqrt(L2)
         // would leave a spurious pivot in the charge projection.
@@ -10716,7 +10778,7 @@ impl Workspace {
                 let mut y = self.newton_scratch.take_iterate();
                 let result = if let Some(values) = csc {
                     cached
-                        .solve_csc(a, values, &self.rhs, self.workers, &mut y, policy)
+                        .solve_full_csc(a, values, &self.rhs, self.workers, &mut y, policy)
                         .map(|mut metrics| {
                             metrics.reused_factor = reused;
                             (y, metrics)
@@ -12034,6 +12096,12 @@ impl Circuit {
     /// Select the reduced transient policy before initialization or restart.
     pub fn set_reduced_preset(&mut self, preset: Option<ReducedPreset>) {
         self.reduced_preset = preset;
+    }
+
+    /// Defer the weak-island and residual checks of early direct transient
+    /// corrections to convergence. Off for cx, which stays bit-exact.
+    pub(crate) fn interior_full_newton(&self, fast_solve: bool) -> bool {
+        fast_solve || self.reduced_preset.is_some()
     }
 
     /// Keep operating-point continuation at the default accuracy when the
@@ -15568,6 +15636,13 @@ impl Circuit {
     ) -> std::result::Result<(Vec<f64>, StageReport), StageFailure> {
         let mut w = self.workspace.lock().unwrap();
         w.floating_groups.clear();
+        w.interior_full_newton = self.interior_full_newton(w.fast_solve);
+        // A failed stage can leave a correction that was never accepted.
+        if let Some(lu) = &mut w.sparse.sparse[0] {
+            if let Some(lu) = lu.factorization.sparse_numeric() {
+                lu.discard_pending();
+            }
+        }
         if let Some(native) = &mut w.native {
             native.set_fast_residual(self.reduced_newton);
         }
@@ -15961,7 +16036,7 @@ impl Circuit {
                     (_, Some(solution)) => Ok(solution),
                     (_, None) if reused_flux => {
                         let Equation::Transient(k, _) = eq else { unreachable!() };
-                        let policy = eq.rank_policy(true, w.fast_solve, Some(iter));
+                        let policy = eq.rank_policy(true, w.interior_full_newton, Some(iter));
                         let mut y = w.newton_scratch.take_iterate();
                         if let Some(result) = w.direct_solve(k, &mut y, policy) {
                             result.map(|mut metrics| {
@@ -16406,6 +16481,13 @@ impl Circuit {
                                     return Ok(Continue(y));
                                 }
                             }
+                            // Balance alone does not establish uniqueness.
+                            // Keep iterating from y with checked solves.
+                            if transient && !w.certify_full_newton(eq) {
+                                w.invalidate_displaced_probes();
+                                w.newton_scratch.recycle_balance(balance.take().unwrap());
+                                return Ok(Continue(y));
+                            }
                             let native = w.native.as_mut().unwrap();
                             // Every balanced prediction has been confirmed above.
                             if cached && !native.limited {
@@ -16522,6 +16604,8 @@ impl Circuit {
                             if self.small_update(&y, &verified) {
                                 return Ok(Break((verified, metrics)));
                             }
+                        } else if transient && !w.certify_full_newton(eq) {
+                            return Ok(Continue(y));
                         } else {
                             // The unlimited restamp just evaluated both terminal
                             // laws at y. Capture the physical sample before the

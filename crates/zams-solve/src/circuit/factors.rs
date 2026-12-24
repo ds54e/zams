@@ -271,6 +271,30 @@ impl CachedNewtonLu {
         Ok(metrics)
     }
 
+    /// Solve on the direct Full Newton factor. An interior correction stays
+    /// pending until certify_full_newton checks it at convergence.
+    pub(super) fn solve_full_csc(
+        &mut self,
+        matrix: &Matrix,
+        values: &[f64],
+        rhs: &[f64],
+        workers: usize,
+        y: &mut Vec<f64>,
+        policy: RankPolicy,
+    ) -> Result<Metrics> {
+        if policy != RankPolicy::InteriorNewton {
+            return self.solve_csc(matrix, values, rhs, workers, y, policy);
+        }
+        let start = Instant::now();
+        self.factorization
+            .sparse_numeric()
+            .unwrap()
+            .solve_csc_deferred(matrix, values, rhs, workers, y)?;
+        let mut metrics = self.factorization.metrics;
+        metrics.rail_solve = start.elapsed();
+        Ok(metrics)
+    }
+
     pub(super) fn record_update(
         &mut self,
         before: crate::sparse_lu::LuStats,

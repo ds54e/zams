@@ -2995,7 +2995,7 @@ impl Workspace {
         }
         let start = Instant::now();
         let _stage = crate::profiling::Stage::Solve.enter();
-        let result = self.sparse.sparse[0].as_mut()?.solve_csc(
+        let result = self.sparse.sparse[0].as_mut()?.solve_full_csc(
             &self.matrix,
             values,
             &self.rhs,

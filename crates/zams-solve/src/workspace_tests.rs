@@ -3118,3 +3118,57 @@ fn repeated_transient_and_jump_matrix_assembly_allocate_nothing() {
     }
     assert_eq!(ALLOCATIONS.replace(None), Some(0));
 }
+
+#[test]
+fn rejected_certificate_continues_newton_with_checked_solves() -> Result<()> {
+    use crate::{Config, Method, ReducedPreset, Simulator};
+    let run = |preset, inject| -> Result<_> {
+        let mut b = CircuitBuilder::new();
+        let mut prev = b.node("in");
+        b.voltage(
+            prev,
+            GROUND,
+            crate::Source::Pwl(vec![(0., 0.), (1e-6, 1.)]),
+        );
+        for _ in 0..80 {
+            let p = b.private_node();
+            b.resistor(prev, p, 10.);
+            b.capacitor(p, GROUND, 1e-10);
+            b.diode(p, GROUND, 1e-9, 0.03);
+            prev = p;
+        }
+        let mut c = b.build()?;
+        c.set_reduced_preset(preset);
+        let config = Config {
+            backend: Backend::Sparse,
+            method: Method::BackwardEuler,
+            adaptive: false,
+            initial_step: 1e-8,
+            max_step: 1e-8,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], true)?;
+        sim.circuit.workspace.lock().unwrap().certificates.inject = inject;
+        sim.advance(5e-7)?;
+        let w = sim.circuit.workspace.lock().unwrap();
+        let counts = (w.certificates.checked, w.certificates.rejected);
+        let enabled = w.interior_full_newton;
+        drop(w);
+        Ok((sim.x.to_vec(), counts, enabled))
+    };
+    let (exact, (_, rejected), enabled) = run(None, 0)?;
+    assert!(!enabled && rejected == 0);
+    let ax = Some(ReducedPreset::Ax);
+    let (fast, (checked, rejected), enabled) = run(ax, 0)?;
+    assert!(enabled && checked > 0);
+    assert_eq!(rejected, 0);
+    // A stage keeps its iterate and converges again with checked solves.
+    let (retried, (_, rejected), enabled) = run(ax, 5)?;
+    assert_eq!(rejected, 5);
+    // The next stage may defer checks again.
+    assert!(enabled);
+    for ((x, y), z) in exact.iter().zip(&fast).zip(&retried) {
+        assert!((x - y).abs() < 1e-9 && (x - z).abs() < 1e-6, "{x} {y} {z}");
+    }
+    Ok(())
+}

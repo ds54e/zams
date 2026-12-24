@@ -288,6 +288,10 @@ fn finish_key(
     if circuit.fast_solve() {
         params.words(&[u64::from_le_bytes(*b"FASTSOLV"), 1]);
     }
+    // Linear stages never defer a check, so their fingerprint is unchanged.
+    if circuit.traits().nonlinear() && circuit.interior_full_newton(circuit.fast_solve()) {
+        params.words(&[u64::from_le_bytes(*b"INTNEWT1"), 1]);
+    }
     // The next step takes its residual math from config and the latched
     // batch policy. Version both scalar and direct-current reduced paths.
     if config.reduced_newton {

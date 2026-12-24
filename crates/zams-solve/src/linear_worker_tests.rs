@@ -4040,3 +4040,88 @@ fn workers_keep_their_partitions_and_threads_between_dispatches() {
     assert!(touched.into_iter().all(|v| v));
     assert_eq!(all, run(20));
 }
+
+// Columns 1 and 2 form a weak pair, driven by column 0 through one edge.
+// Opening that edge isolates the pair without tripping the pivot screen.
+fn directed_weak_pair(edge: f64) -> (Matrix, Vec<f64>) {
+    let mut a = Matrix::new(3);
+    a.add(0, 0, 2.);
+    a.add(1, 0, -1.);
+    a.add(1, 1, 1. + 2_f64.powi(-30));
+    a.add(2, 1, -1.);
+    a.add(1, 2, -1.);
+    a.add(2, 2, 1.);
+    a.freeze();
+    let mut values = Csc::from(&a).values;
+    values[1] = edge;
+    (a, values)
+}
+
+#[test]
+fn deferred_interior_solve_skips_the_component_walk() -> Result<()> {
+    for workers in [1, 20] {
+        for edge in [-1., -0.] {
+            let (a, values) = directed_weak_pair(edge);
+            let mut f = Factorization::symbolic_sparse(&a, workers, &OnceLock::new())?;
+            let lu = f.sparse_numeric().unwrap();
+            lu.factor_csc(&values)?;
+            assert!(!lu.backend.rank_warning(3));
+            let (b, mut x) = ([2., 0., 0.], Vec::new());
+            let pivots = InteriorScreen::Pivots;
+            assert!(lu.solve_csc_trial(&a, &values, &b, workers, &mut x, pivots)?);
+            // The flag stays unknown. It must not read as a passed check.
+            assert_eq!(lu.csc_warning, None);
+            let raw = x.clone();
+            // The Schur callers still need the walk before the next solve.
+            let full = lu.solve_csc_trial(&a, &values, &b, workers, &mut x, InteriorScreen::Full);
+            assert_eq!(lu.csc_warning, Some(edge == 0.));
+            if edge != 0. {
+                assert!(full?);
+                assert!(crate::sparse_lu::same_stamp(&x, &raw));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn certify_pending_rejects_deferred_failures_at_convergence() -> Result<()> {
+    let newton = RankPolicy::NonlinearNewton;
+    for workers in [1, 20] {
+        // A sound correction passes unchanged, and only once.
+        let (a, values) = directed_weak_pair(-1.);
+        let mut f = Factorization::symbolic_sparse(&a, workers, &OnceLock::new())?;
+        let lu = f.sparse_numeric().unwrap();
+        lu.factor_csc(&values)?;
+        let mut x = Vec::new();
+        lu.solve_csc_deferred(&a, &values, &[2., 0., 0.], workers, &mut x)?;
+        assert!(lu.certify_pending(&a, workers, newton)?);
+        assert_eq!(lu.csc_warning, Some(false));
+        assert!(lu.csc_candidate.is_empty());
+        assert!(lu.certify_pending(&a, workers, newton)?);
+
+        // Retiring the factor must not turn an owed check into a pass.
+        lu.solve_csc_deferred(&a, &values, &[2., 0., 0.], workers, &mut x)?;
+        lu.invalidate_numeric();
+        assert!(!lu.certify_pending(&a, workers, newton)?);
+
+        // A perturbed correction is repaired internally, hence rejected.
+        lu.factor_csc(&values)?;
+        lu.solve_csc_deferred(&a, &values, &[2., 0., 0.], workers, &mut x)?;
+        lu.csc_candidate[3] += 1e-3;
+        assert!(!lu.certify_pending(&a, workers, newton)?);
+
+        // The isolated pair solves cleanly but has no resolved reference.
+        let (a, values) = directed_weak_pair(-0.);
+        let mut f = Factorization::symbolic_sparse(&a, workers, &OnceLock::new())?;
+        let lu = f.sparse_numeric().unwrap();
+        lu.factor_csc(&values)?;
+        lu.solve_csc_deferred(&a, &values, &[2., 1., 0.], workers, &mut x)?;
+        assert_eq!(lu.csc_warning, None);
+        let result = lu.certify_pending(&a, workers, RankPolicy::Strict);
+        assert_eq!(lu.csc_warning, Some(true));
+        assert!(!matches!(result, Ok(true)), "{result:?}");
+        assert!(lu.csc_candidate.is_empty());
+    }
+    Ok(())
+}
