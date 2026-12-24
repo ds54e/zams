@@ -919,6 +919,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .iter()
         .map(|p| output_collision_key(p))
         .collect();
+    if crate::outcome::active() {
+        for path in &crate::outcome::report().json_files {
+            outputs.insert(output_collision_key(path));
+        }
+    }
     if let Some(path) = flags.get("--restart") {
         outputs.insert(output_collision_key(&fs::canonicalize(path)?));
     }
@@ -931,6 +936,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     }
     let mut dest = |p: PathBuf| -> Result<_> {
         if !outputs.insert(output_collision_key(&p)) {
+            if crate::outcome::active() {
+                let mut report = crate::outcome::report();
+                report.json_files.clear();
+                report.csv_files.clear();
+            }
             return Err(format!(
                 "output would overwrite input or other output {}",
                 p.display()
