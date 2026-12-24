@@ -4367,6 +4367,12 @@ impl Simulator {
             } else {
                 c.project_floating_history(history, &[]);
             }
+            // A noise cell replaces the RHS of algebraic rows, so add this last.
+            if self.config.adaptive && matches!(role, Auxiliary) {
+                for channel in c.channels.iter() {
+                    channel.correct_midpoint_rhs(time, end, history);
+                }
+            }
             if recording && matches!(role, Endpoint) {
                 final_k = Some(k);
                 refill(final_history, history.iter().copied());

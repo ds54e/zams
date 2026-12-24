@@ -1074,6 +1074,67 @@ impl Channel {
         }
     }
 
+    // Delayed launches are held over each accepted step, so their levels
+    // arrive as jumps. The projected midpoint then keeps a fixed distance from
+    // the chord however short the step, and LTE control cannot converge. Below
+    // the launch mesh the stored wave has no curvature to resolve: move its
+    // midpoint onto the chord. Longer steps still see changes between launches.
+    pub(crate) fn correct_midpoint_rhs(&self, mid: f64, end: f64, rhs: &mut [f64]) {
+        let state = &self.state;
+        if self.arrivals.is_empty() || self.steady || mid <= state.time || mid >= end {
+            return;
+        }
+        let full = self.at(end);
+        let half = self.at(mid);
+        let fraction = (mid - state.time) / (end - state.time);
+        let mut paths: Vec<_> = state.model.delays.to_vec();
+        paths.push(0.);
+        paths.sort_by(f64::total_cmp);
+        paths.dedup();
+        // Hold the incident waves to isolate the prescribed part.
+        let right = full.output.eval(&state.last_input);
+        let sample = half.output.eval(&state.last_input);
+        // Modes in this step still relax on a curve: h^2 y'' from the change
+        // in their rate. It vanishes with h, so keep it in the LTE sample.
+        let bend = |i: usize| {
+            let n = self.waves.len();
+            let h = end - state.time;
+            let modes = state.model.modes.iter().enumerate();
+            modes
+                .map(|(k, m)| {
+                    let mult = if m.pole.im == 0. { 1. } else { 2. };
+                    let change = |j: usize| {
+                        let s = k * n + j;
+                        full.states[s] + full.slopes[s] * state.last_input[j] - state.states[s]
+                    };
+                    let sum =
+                        (0..n).fold(C::default(), |y, j| y + m.residue[i * n + j] * change(j));
+                    mult * h * (m.pole * sum).re
+                })
+                .sum::<f64>()
+        };
+        let core = state.core.read();
+        let ends = core.ends();
+        for (i, &delay) in state.model.delays.iter().enumerate() {
+            let lo = state.time - delay;
+            let hi = end - delay;
+            if hi <= 0. {
+                continue;
+            }
+            // A step within the launch mesh meets one level per input path.
+            let old = ends.partition_point(|&t| t < hi) - ends.partition_point(|&t| t <= lo);
+            let new = full.subcells.iter().filter(|(t, _)| *t < hi).count();
+            if usize::from(lo < 0.) + old + new <= paths.len() {
+                let left = state.last_output[i];
+                let mut target = left + fraction * (right[i] - left);
+                if hi > state.time {
+                    target -= 0.5 * fraction * (1. - fraction) * bend(i);
+                }
+                rhs[self.waves[i].0] += sample[i] - target;
+            }
+        }
+    }
+
     pub(crate) fn needs_delay_resolution(&self) -> bool {
         !self.arrivals.is_empty()
     }

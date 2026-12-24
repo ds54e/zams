@@ -496,6 +496,90 @@ mod nport_simulation {
         Ok(())
     }
 
+    // Every launched step is held in the delay history and arrives as a small
+    // jump. One-step methods used to stop at the first of these jumps with
+    // "LTE tolerance at minimum step".
+    #[test]
+    fn adaptive_steps_cross_delayed_arrivals() -> Result<()> {
+        const GAIN: f64 = 0.081;
+        const END: f64 = 4e-10;
+        const CAP: f64 = 2e-11;
+        let pole = C::new(-5e10, 0.);
+        for delays in [[2e-11, 8e-11], [1e-10, 0.], [0., 1e-10]] {
+            let flight = delays[0] + delays[1];
+            for (modal, cap) in [(false, 0.), (true, 0.), (false, CAP)] {
+                let (direct, modes) = if modal {
+                    let residue = vec![C::default(), C::default(), C::new(GAIN, 0.), C::default()];
+                    (vec![0.; 4], vec![Mode { pole, residue }])
+                } else {
+                    (vec![0., 0., GAIN, 0.], vec![])
+                };
+                let model = PassiveModel::from_modes(delays.to_vec(), direct, modes)?;
+                let model = Arc::new(model);
+                for method in [
+                    Method::Trapezoidal,
+                    Method::TrBdf2,
+                    Method::BackwardEuler,
+                    Method::SpiceTrap,
+                    Method::Gear2,
+                ] {
+                    // The second step size keeps the mesh off the arrivals.
+                    for step in [STEP, 0.83 * STEP] {
+                        let case =
+                            format!("{method:?}, {delays:?}, {modal}, {cap:e} F, {step:e} s");
+                        let mut b = CircuitBuilder::new();
+                        let [src, near, far] = ["src", "near", "far"].map(|name| b.node(name));
+                        b.voltage(src, GROUND, Source::Pwl(vec![(0., 0.), (RISE, 2.)]));
+                        b.resistor(src, near, 1.);
+                        b.resistor(far, GROUND, 1.);
+                        if cap > 0. {
+                            b.capacitor(far, GROUND, cap);
+                        }
+                        b.passive_nport(&[(near, GROUND, 1.), (far, GROUND, 1.)], model.clone())?;
+                        let cfg = Config {
+                            initial_step: step,
+                            max_step: step,
+                            method,
+                            ..Default::default()
+                        };
+                        assert!(cfg.adaptive);
+                        let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+                        while sim.time < END {
+                            sim.step(END).unwrap_or_else(|e| panic!("{case}: {e}"));
+                            let t = (sim.time - flight).max(0.);
+                            let want = GAIN
+                                * if modal {
+                                    ramp(pole, t).re
+                                } else if cap > 0. {
+                                    ramp(C::new(-2. / cap, 0.), t).re
+                                } else {
+                                    (t / RISE).min(1.)
+                                };
+                            let got = sim.voltage(far);
+                            // A held wave can be displaced by up to one step.
+                            assert!(
+                                (got - want).abs() < GAIN * step / RISE,
+                                "{case}, {} s: {got} vs {want}",
+                                sim.time
+                            );
+                        }
+                        // Steps grow back after each arrival. Capacitors and
+                        // local modes relax towards each held level, so their
+                        // LTE still refines around it.
+                        let mesh = (END / step) as usize;
+                        let most = if modal || cap > 0. { 12 } else { 2 } * mesh;
+                        assert!(
+                            sim.stats.accepted as usize <= most,
+                            "{case}: {:?}",
+                            sim.stats
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn port_limit_is_sixty_four() {
         assert_eq!(MAX_PORTS, 64);
