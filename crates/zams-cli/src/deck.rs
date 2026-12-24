@@ -1717,8 +1717,7 @@ impl<'a> DeckPlan<'a> {
         }
         let mut libraries = BTreeSet::new();
         for lib in &mut deck.libraries {
-            *lib = lib
-                .canonicalize()
+            *lib = crate::source_text::canonicalize_input(lib)
                 .map_err(|e| format!("OSDI library {}: {e}", lib.display()))?;
         }
         deck.libraries.retain(|lib| libraries.insert(lib.clone()));

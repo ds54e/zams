@@ -210,8 +210,7 @@ impl Cache {
             .into());
         }
         let path = &instance.file;
-        let canonical = path
-            .canonicalize()
+        let canonical = crate::source_text::canonicalize_input(path)
             .map_err(|e| format!("{}: {}: {e}", instance.origin, path.display()))?;
         let mut network = self
             .load(&instance, &canonical, sources, lumped)

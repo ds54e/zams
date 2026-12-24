@@ -78,7 +78,7 @@ fn ordered_inputs(
     for key in ["--netlist", "--corner"] {
         if let Some(path) = corner.flags.get(key) {
             let path = PathBuf::from(path);
-            remaining.remove(&path.canonicalize()?);
+            remaining.remove(&crate::source_text::canonicalize_input(&path)?);
             files.push(path);
         }
     }

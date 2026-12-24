@@ -315,8 +315,7 @@ impl IncludeCache<'_> {
             }
         };
         let path = crate::cards::deck_path(dir, name);
-        let path = path
-            .canonicalize()
+        let path = crate::source_text::canonicalize_input(&path)
             .map_err(|e| error(format!("{}: {e}", path.display())))?;
         Ok((path, section.clone()))
     }
@@ -343,7 +342,10 @@ impl<'i> Reader<'i> {
                 campaign,
                 ..Default::default()
             },
-            stack: vec![(path.canonicalize().unwrap_or_else(|_| path.into()), None)],
+            stack: vec![(
+                crate::source_text::canonicalize_input(path).unwrap_or_else(|_| path.into()),
+                None,
+            )],
             flat: Flat::default(),
             in_section_include: false,
             cells: 0,

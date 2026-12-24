@@ -46,8 +46,7 @@ impl Files {
         spectre: bool,
     ) -> Result<Points> {
         let path = file_path(origin, file);
-        let path = path
-            .canonicalize()
+        let path = crate::source_text::canonicalize_input(&path)
             .map_err(|e| format!("{origin}: {}: {e}", path.display()))?;
         inputs.insert(path.clone());
         self.read(&path, spectre)
@@ -153,8 +152,7 @@ impl Files {
         let Some((path, text)) = Self::file_card(line)? else {
             return Ok(None);
         };
-        let path = path
-            .canonicalize()
+        let path = crate::source_text::canonicalize_input(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let points = self.read(&path, false)?;
         inputs.insert(path);
@@ -174,7 +172,7 @@ impl Files {
         };
         let loc = line.source.as_ref().ok_or("missing PWL origin")?;
         let key = (loc.file.clone(), loc.line);
-        let path = path.canonicalize().unwrap_or(path);
+        let path = crate::source_text::canonicalize_input(&path).unwrap_or(path);
         let points = self.read(&path, false)?;
         inputs.insert(path);
         self.sources.insert(key, points);

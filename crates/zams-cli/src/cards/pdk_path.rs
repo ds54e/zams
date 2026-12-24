@@ -83,9 +83,7 @@ fn contained(root: &Path, relative: &Path, name: &str) -> Result<PathBuf> {
     if !below_root(relative) {
         return Err(escape().into());
     }
-    let path = root
-        .join(relative)
-        .canonicalize()
+    let path = crate::source_text::canonicalize_input(&root.join(relative))
         .map_err(|e| format!("cannot open include {name}: {e}"))?;
     if !path.starts_with(root.canonicalize()?) {
         return Err(escape().into());

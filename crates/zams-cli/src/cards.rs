@@ -1346,8 +1346,7 @@ impl Cards {
         analysis: Option<&str>,
         corner: Option<&Path>,
     ) -> Result<()> {
-        let path = path
-            .canonicalize()
+        let path = crate::source_text::canonicalize_input(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let init = spiceinit::Startup::read(&path)?;
         cards.inputs.extend(init.file);
@@ -1364,7 +1363,7 @@ impl Cards {
             let include = Include {
                 confined: false,
                 target: (
-                    file.canonicalize()
+                    crate::source_text::canonicalize_input(file)
                         .map_err(|e| format!("{}: {e}", file.display()))?,
                     None,
                 ),
@@ -1454,7 +1453,7 @@ impl Cards {
         let sources = campaign.files.lock().unwrap();
         let parsed = campaign.parsed.lock().unwrap();
         for (path, hash) in point.input_hashes() {
-            let path = path.canonicalize()?;
+            let path = crate::source_text::canonicalize_input(path)?;
             let eager = self.preloaded.disk.hashes.get(&path);
             let deferred = sources.get(&path).map(|(_, digest)| digest);
             if [eager, deferred, parsed.get(&path)]
@@ -1950,8 +1949,7 @@ impl<'a> Include<'a> {
                 path = installed;
             }
         }
-        let path = path
-            .canonicalize()
+        let path = crate::source_text::canonicalize_input(&path)
             .map_err(|e| format!("{origin}: cannot open include {file}: {e}"))?;
         Ok(Self {
             confined: searched || paths.confined(origin),

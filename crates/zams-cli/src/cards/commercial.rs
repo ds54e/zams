@@ -54,9 +54,9 @@ pub(crate) fn lower_card(
                 .file
                 .parent()
                 .unwrap_or(std::path::Path::new("."))
-                .join(name)
-                .canonicalize()
-                .map_err(|e| located(line, e))?;
+                .join(name);
+            let path =
+                crate::source_text::canonicalize_input(&path).map_err(|e| located(line, e))?;
             let mut sources = vector(&path).map_err(|e| located(line, e))?;
             for card in &mut sources {
                 card.source.clone_from(&line.source);
