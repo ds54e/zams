@@ -4,7 +4,7 @@ use zams_solve::{
 };
 #[test]
 fn delayed_holdout_total_and_worst_entry() -> Result<()> {
-    for n in [1, 2, 4, 8, 16, MAX_PORTS] {
+    for n in [1, 2, 4, 8, 16, 32, MAX_PORTS] {
         let delays: Vec<_> = (0..n).map(|i| (i + 1) as f64 * 1e-12).collect();
         let modes = [1e9, 4e10, 1e11]
             .into_iter()

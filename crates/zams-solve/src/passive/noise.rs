@@ -99,4 +99,25 @@ mod tests {
         assert!(mode(1. + 1e-12).is_err());
         Ok(())
     }
+
+    #[test]
+    fn widest_covariance_is_reconstructed() -> Result<()> {
+        let n = crate::passive::MAX_PORTS;
+        let s: Vec<_> = (0..n * n)
+            .map(|k| C::unit_degrees((k * k % 360) as f64) * (0.9 / n as f64))
+            .collect();
+        let modes = bosma_modes(&s, n, 1.)?;
+        for i in 0..n {
+            for j in 0..n {
+                let got = modes
+                    .iter()
+                    .fold(C::default(), |sum, m| sum + m[i] * m[j].conj());
+                let want = (0..n).fold(C::new(f64::from(i == j), 0.), |sum, k| {
+                    sum - s[i * n + k] * s[j * n + k].conj()
+                });
+                assert!((got - want).abs() < 1e-12, "{i}, {j}");
+            }
+        }
+        Ok(())
+    }
 }

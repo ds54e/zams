@@ -24,7 +24,7 @@ mod fit;
 mod lumped;
 pub mod step;
 pub mod touchstone64;
-pub const MAX_PORTS: usize = 32;
+pub const MAX_PORTS: usize = 64;
 mod linalg;
 mod modal_bound;
 pub(crate) use linalg::{eigen, eigen_block, eigen_blocks};
@@ -55,7 +55,7 @@ use std::f64::consts::TAU;
 pub fn scattering_sigma_max(ports: usize, sample: &[C]) -> Result<f64> {
     if !(1..=MAX_PORTS).contains(&ports) || sample.len() != ports * ports {
         return Err(error(
-            "expected a square scattering matrix for 1..=32 ports",
+            "expected a square scattering matrix for 1..=64 ports",
         ));
     }
     let gain = sigma(sample, ports);
@@ -193,7 +193,7 @@ impl PassiveModel {
     /// Extraction assumes the tail resolves the asymptotic group delay and
     /// adjacent phase increments are less than pi. A through-only pair
     /// identifies a total delay, split equally between its reference planes.
-    /// Supply 1..=32 ports and contiguous matrices in strictly increasing
+    /// Supply 1..=64 ports and contiguous matrices in strictly increasing
     /// frequency order. Without a DC sample, the lowest positive frequencies
     /// must resolve the real-even and imaginary-odd response near zero.
     /// The residue fit and full-band passivity enforcement preserve the

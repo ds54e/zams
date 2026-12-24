@@ -1505,6 +1505,38 @@ mod tests {
     }
 
     #[test]
+    fn widest_ports_commit_inline_and_spilled_subcells() -> Result<()> {
+        for n in [32, 33, MAX_PORTS] {
+            // Equal delays give one inline row. Distinct delays give n rows,
+            // which spill to the heap.
+            for distinct in [false, true] {
+                let delays = (1..=n)
+                    .map(|j| if distinct { j as f64 / n as f64 } else { 1. })
+                    .collect();
+                // Permute the ports so that a misplaced column is visible.
+                let mut direct = vec![0.; n * n];
+                for i in 0..n {
+                    direct[i * n + (i + 1) % n] = 0.5;
+                }
+                let model = PassiveModel::from_modes(delays, direct, vec![])?;
+                let mut state = WaveState::new(Arc::new(model));
+                let u: Vec<_> = (1..=n).map(|j| j as f64).collect();
+                for end in [1., 2., 3.] {
+                    let trial = state.trial(end, false);
+                    assert_eq!(trial.subcells.len(), if distinct { n } else { 1 });
+                    state.commit(&trial, &u)?;
+                }
+                // Both reference planes have been crossed by t = 2.
+                for (i, y) in state.last_output.iter().enumerate() {
+                    let want = 0.5 * u[(i + 1) % n];
+                    assert!((y - want).abs() < 1e-12 * n as f64, "{n}, {i}: {y}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ringing_probe_refines_a_held_cell_without_changing_the_trial() -> Result<()> {
         let model = PassiveModel::from_modes(
             vec![1.],

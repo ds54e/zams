@@ -317,11 +317,13 @@ mod tests {
             bytes[offset..offset + 8].copy_from_slice(&bad.to_le_bytes());
             assert!(History::decode(&mut Decoder(&bytes), 2, 1.).is_err());
         }
-        for width in [0, 33, usize::MAX] {
+        for width in [0, MAX_PORTS + 1, usize::MAX] {
             assert!(History::decode(&mut Decoder(&[0; 8]), width, 0.).is_err());
         }
         assert!(FlatLog::with_capacity(16, usize::MAX).is_none());
-        assert!(History::new(33).push(0., 1., &[0.; 33]).is_err());
+        assert!(History::new(MAX_PORTS + 1)
+            .push(0., 1., &[0.; MAX_PORTS + 1])
+            .is_err());
         assert!(History::new(2).push(0., 1., &[0.]).is_err());
         let log = History::decode(&mut Decoder(&w.0), 2, 1.)?;
         let mut saved = Encoder(Vec::new());

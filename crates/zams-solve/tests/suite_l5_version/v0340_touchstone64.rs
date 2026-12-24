@@ -258,3 +258,200 @@ fn extreme_finite_gains() {
         assert_eq!(check_passivity(&d, 0.).max_sigma, gain);
     }
 }
+
+mod nport_simulation {
+    use std::{f64::consts::TAU, sync::Arc};
+    use zams_solve::{
+        linear::Backend,
+        passive::{Mode, PassiveModel, MAX_PORTS},
+        Complex64 as C, *,
+    };
+
+    const RISE: f64 = 1e-10;
+    const STEP: f64 = 2e-12;
+
+    fn direct(n: usize) -> Vec<f64> {
+        (0..n * n)
+            .map(|k| 0.05 * ((k % 7) as f64 - 3.) / (3 * n) as f64)
+            .collect()
+    }
+
+    // Strong cyclic paths over dense, nonreciprocal coupling. Row and column
+    // sums of |S| stay below one, so no passivity correction is needed.
+    fn modes(n: usize) -> Vec<Mode> {
+        let mode = |pole: C, through: f64, coupling: f64| Mode {
+            pole,
+            residue: (0..n * n)
+                .map(|k| {
+                    let (i, j) = (k / n, k % n);
+                    let dense = coupling * (1. + 0.4 * ((3 * i + 5 * j) as f64).cos()) / n as f64;
+                    let cyclic = if j == (i + 1) % n { through } else { 0. };
+                    let im = if pole.im == 0. { 0. } else { 0.3 * dense };
+                    C::new(dense + cyclic, im)
+                })
+                .collect(),
+        };
+        vec![
+            mode(C::new(-TAU * 1e9, 0.), 0.4, 0.1),
+            mode(C::new(-TAU * 2e9, TAU * 3e9), 0.05, 0.05),
+        ]
+    }
+
+    fn fitted(n: usize, delays: Vec<f64>) -> Result<(PassiveModel, Arc<PassiveModel>)> {
+        let truth = PassiveModel::from_modes(delays, direct(n), modes(n))?;
+        assert_eq!(truth.passivity_scale(), 1.);
+        let hz: Vec<_> = (0..=60).map(|k| f64::from(k) * 4e8).collect();
+        let data: Vec<_> = hz.iter().flat_map(|&f| truth.scattering(f)).collect();
+        let model = PassiveModel::fit(n, &hz, &data, 3, Some(truth.delays()))?;
+        Ok((truth, Arc::new(model)))
+    }
+
+    fn z0(port: usize) -> f64 {
+        25. + port as f64
+    }
+
+    fn check_ac(truth: &PassiveModel, model: &Arc<PassiveModel>) -> Result<()> {
+        let n = truth.ports();
+        let mut b = CircuitBuilder::new();
+        let (mut ports, mut incident) = (Vec::new(), Vec::new());
+        for i in 0..n {
+            let p = b.node(&format!("p{i}"));
+            // A matched Norton source fixes the incident wave.
+            let a = C::new(0.1 + 0.01 * i as f64, -0.15);
+            b.resistor(p, GROUND, z0(i));
+            let drive = a * (2. / z0(i).sqrt());
+            b.named_current(&format!("drive{i}"), GROUND, p, Source::Dc(0.), drive)?;
+            ports.push((p, GROUND, z0(i)));
+            incident.push(a);
+        }
+        b.passive_nport(&ports, model.clone())?;
+        let grid = [0., 1.3e8, 1.1e9, 3.05e9, 1.77e10];
+        b.build()?
+            .map_ac_frequencies(&grid, None, 1, &Backend::Auto, |pt| {
+                let s = truth.scattering(pt.frequency_hz);
+                for (i, row) in s.chunks_exact(n).enumerate() {
+                    let got = pt.x[ports[i].0 .0] * z0(i).sqrt().recip() - incident[i];
+                    let want = row
+                        .iter()
+                        .zip(&incident)
+                        .fold(C::default(), |sum, (&s, &a)| sum + s * a);
+                    assert!(
+                        (got - want).abs() < 1e-8,
+                        "{n} ports, row {i}: {got:?} vs {want:?}"
+                    );
+                }
+            })?;
+        Ok(())
+    }
+
+    // Response of -Re(p)/(s-p) to a unit ramp lasting RISE, t after it starts.
+    fn ramp(p: C, t: f64) -> C {
+        let exp = |t: f64| {
+            let (sin, cos) = (p.im * t).sin_cos();
+            C::new(cos, sin) * (p.re * t).exp()
+        };
+        let m = t.min(RISE);
+        ((exp(t) - exp(t - m)) / p - C::new(m, 0.)) / p * (-p.re / RISE)
+    }
+
+    fn check_transient(truth: &PassiveModel, model: &Arc<PassiveModel>) -> Result<u64> {
+        let n = truth.ports();
+        let last = n - 1;
+        let mut b = CircuitBuilder::new();
+        let src = b.node("src");
+        // Launch a unit incident wave into the highest port.
+        let level = 2. * z0(last).sqrt();
+        b.voltage(src, GROUND, Source::Pwl(vec![(0., 0.), (RISE, level)]));
+        let mut ports = Vec::new();
+        for i in 0..n {
+            let p = b.node(&format!("p{i}"));
+            b.resistor(p, if i == last { src } else { GROUND }, z0(i));
+            ports.push((p, GROUND, z0(i)));
+        }
+        let id = b.passive_nport(&ports, model.clone())?;
+        let cfg = Config {
+            initial_step: STEP,
+            max_step: STEP,
+            adaptive: false,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+        let (direct, modes) = (direct(n), modes(n));
+        // Keep the samples off the picosecond grid of delayed arrivals. An
+        // arrival within roundoff of a stop time leaves a last step of about
+        // 1e-26 s, whose endpoint wave is dominated by roundoff at any width.
+        for (round, end) in [2.0037e-10, 6.0037e-10].into_iter().enumerate() {
+            sim.advance(end)?;
+            for (i, &(port, _, z)) in ports.iter().enumerate() {
+                let k = i * n + last;
+                let exact = |t: f64| {
+                    let start = direct[k] * (t / RISE).min(1.);
+                    modes.iter().fold(start, |sum, m| {
+                        let pair = if m.pole.im == 0. { 1. } else { 2. };
+                        sum + pair * (m.residue[k] * ramp(m.pole, t)).re
+                    })
+                };
+                let delay = truth.delays()[i] + truth.delays()[last];
+                let t = (end - delay).max(0.);
+                let want = exact(t);
+                // Delayed waves are held over each step, so they may be
+                // displaced in time by up to one step.
+                let slack = if delay > 0. {
+                    (exact(t + STEP) - want).abs()
+                } else {
+                    0.
+                };
+                let incident = if i == last { 1. } else { 0. };
+                let got = sim.voltage(port) / z.sqrt() - incident;
+                assert!(
+                    (got - want).abs() < 1e-4 + slack,
+                    "{n} ports, row {i}, {end} s: {got} vs {want}"
+                );
+            }
+            assert!(sim.passive_channel_energy(id) > 0.);
+            if round == 0 {
+                let mut image = Vec::new();
+                sim.save_analog(&mut image)?;
+                sim.restart_analog(image.as_slice())?;
+            }
+        }
+        Ok(sim.trajectory_hash)
+    }
+
+    fn check(n: usize, delays: Vec<f64>) -> Result<u64> {
+        let (truth, model) = fitted(n, delays)?;
+        check_ac(&truth, &model)?;
+        check_transient(&truth, &model)
+    }
+
+    #[test]
+    fn wide_networks_fit_and_simulate() -> Result<()> {
+        // Run in a stack as small as the Windows main thread's.
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| -> Result<()> {
+                for n in [32, 33, 40, MAX_PORTS] {
+                    check(n, vec![0.; n])?;
+                }
+                // Every port has its own reference plane, up to 80 ps away.
+                check(40, (1..=40).map(|i| f64::from(i) * 2e-12).collect())?;
+                Ok(())
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn port_limit_is_sixty_four() {
+        assert_eq!(MAX_PORTS, 64);
+        let fit = |n: usize| {
+            let data = vec![C::default(); 2 * n * n];
+            PassiveModel::fit(n, &[0., 1e9], &data, 0, Some(&vec![0.; n]))
+        };
+        assert_eq!(fit(64).unwrap().ports(), 64);
+        assert!(fit(65).is_err());
+        assert!(PassiveModel::from_modes(vec![0.; 65], vec![0.; 65 * 65], vec![]).is_err());
+        assert!(passive::scattering_sigma_max(65, &vec![C::default(); 65 * 65]).is_err());
+    }
+}
