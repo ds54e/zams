@@ -99,6 +99,11 @@ fn run() -> Result<ExitCode> {
     {
         return personality::dispatch(&args);
     }
+    // Touchstone step responses own their CSV and collision checks.
+    if analysis::passive_step::handles(&args) {
+        analysis::passive_step::run(&args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     machine::prepare(&mut args)?;
     if let [cmd, path, digest, options @ ..] = args.as_slice() {
         if cmd == "__osdi-probe" && (options.is_empty() || options == ["--text"]) {

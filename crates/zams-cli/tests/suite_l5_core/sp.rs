@@ -2902,3 +2902,206 @@ fn m40_qphb_separate_compression_points() {
     let pair = read("two_tone_input_p1db_dbm");
     assert!((single - pair - 10. * 3_f64.log10()).abs() < 0.002, "{csv}");
 }
+
+// `zams sp step`: a causal single-pole low-pass S21 = 0.5/(1 + jf/fc).
+fn low_pass_s2p(bench: &Bench, name: &str) {
+    let fc = 1e9;
+    let mut text = String::from("# HZ S RI R 50\n");
+    for k in 0..201 {
+        let f = k as f64 * 1e8;
+        let d = 1. + (f / fc).powi(2);
+        let (re, im) = (0.5 / d, -0.5 * (f / fc) / d);
+        text += &format!("{f} 0 0 {re:e} {im:e} {re:e} {im:e} 0 0\n");
+    }
+    fs::write(bench.0.join(name), text).unwrap();
+}
+
+fn passive_step(bench: &Bench, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(&bench.0)
+        .args(["sp", "step"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn rc_step(t: f64) -> f64 {
+    0.5 * -(-t * std::f64::consts::TAU * 1e9).exp_m1()
+}
+
+#[test]
+fn sp_step_touchstone_matches_closed_form_step_ramp_and_pulse() {
+    let bench = Bench::new();
+    low_pass_s2p(&bench, "lp.s2p");
+    let out = success(passive_step(
+        &bench,
+        &["lp.s2p", "--stop", "2n", "--points", "5"],
+    ));
+    assert!(out.starts_with("time_s,s2_1_step\n"), "{out}");
+    let rows = csv(&out);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0], [0., 0.]);
+    assert_eq!(rows[4][0], 2e-9);
+    for row in &rows {
+        assert!((row[1] - rc_step(row[0])).abs() < 1e-9, "{row:?}");
+    }
+    let step = rows;
+    // Pulse = step(t) - step(t - w); the ramp of rise tr settles to DC too.
+    let pulse = csv(&success(passive_step(
+        &bench,
+        &[
+            "lp.s2p",
+            "--stop",
+            "2n",
+            "--points",
+            "5",
+            "--response",
+            "pulse",
+            "--width",
+            "1n",
+        ],
+    )));
+    for (p, s) in pulse.iter().zip(&step) {
+        let earlier = step.iter().find(|r| (r[0] - (s[0] - 1e-9)).abs() < 1e-21);
+        assert!((p[1] - (s[1] - earlier.map_or(0., |r| r[1]))).abs() < 1e-12);
+    }
+    // A JSON request also writes the CSV artifact and leaves stdout to the document.
+    let out = success(passive_step(
+        &bench,
+        &[
+            "lp.s2p",
+            "--stop",
+            "4n",
+            "--points",
+            "3",
+            "--response",
+            "ramp",
+            "--rise",
+            "0.5n",
+            "--out",
+            "ramp.csv",
+            "--json",
+        ],
+    ));
+    let doc = json::parse(&out);
+    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["command"].string(), "sp");
+    assert_eq!(doc["summary"]["response"].string(), "ramp");
+    assert_eq!(doc["summary"]["poles"].number(), 1.);
+    assert!((doc["summary"]["dc_gain"].number() - 0.5).abs() < 1e-9);
+    let table = &doc["runs"].array()[0]["table"];
+    assert_eq!(table["columns"].array()[1]["name"].string(), "s2_1_ramp");
+    let file = csv(&bench.read("ramp.csv"));
+    assert_eq!(file.len(), 3);
+    assert!((file[2][1] - 0.5).abs() < 1e-9, "{file:?}");
+    assert_eq!(doc["artifacts"].array().len(), 1);
+    // Plain --out writes only the file.
+    let out = success(passive_step(
+        &bench,
+        &[
+            "lp.s2p", "--stop", "1n", "--entry", "1,1", "--out", "s11.csv",
+        ],
+    ));
+    assert!(out.is_empty());
+    let s11 = csv(&bench.read("s11.csv"));
+    assert_eq!(s11.len(), 1001);
+    assert!(s11.iter().all(|r| r[1].abs() < 1e-9));
+}
+
+#[test]
+fn sp_step_rejects_invalid_times_and_options_with_usage_exit() {
+    let bench = Bench::new();
+    low_pass_s2p(&bench, "lp.s2p");
+    for args in [
+        &["lp.s2p"][..],
+        &["lp.s2p", "--stop", "0"],
+        &["lp.s2p", "--stop", "-1n"],
+        &["lp.s2p", "--stop", "inf"],
+        &["lp.s2p", "--stop", "nan"],
+        &["lp.s2p", "--stop", "1n", "--response", "ramp"],
+        &[
+            "lp.s2p",
+            "--stop",
+            "1n",
+            "--response",
+            "ramp",
+            "--rise",
+            "0",
+        ],
+        &[
+            "lp.s2p",
+            "--stop",
+            "1n",
+            "--response",
+            "pulse",
+            "--width",
+            "nan",
+        ],
+        &["lp.s2p", "--stop", "1n", "--rise", "1n"],
+        &["lp.s2p", "--stop", "1n", "--response", "impulse"],
+        &["lp.s2p", "--stop", "1n", "--points", "1"],
+        &["lp.s2p", "--stop", "1n", "--entry", "3,1"],
+        &["lp.s2p", "--stop", "1n", "--entry", "0,1"],
+        &["lp.s2p", "--stop", "1n", "--stop", "2n"],
+        &["lp.s2p", "--stop", "1n", "--out", "lp.s2p"],
+        &["lp.s2p", "--stop", "1n", "--bogus", "1"],
+        &["lp.s2p", "other.s2p", "--stop", "1n"],
+        &["lp.txt", "--stop", "1n"],
+    ] {
+        let out = passive_step(&bench, args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn sp_step_rejects_irregular_oversized_and_overwritten_inputs() {
+    let bench = Bench::new();
+    low_pass_s2p(&bench, "lp.s2p");
+    fs::create_dir(bench.0.join("dir.s2p")).unwrap();
+    // Sparse, so the cap is checked without writing 256 MiB.
+    fs::File::create(bench.0.join("huge.s2p"))
+        .unwrap()
+        .set_len((256 << 20) + 1)
+        .unwrap();
+    let mut cases = vec![
+        vec!["dir.s2p", "--stop", "1n"],
+        vec!["huge.s2p", "--stop", "1n"],
+        vec!["missing.s2p", "--stop", "1n"],
+    ];
+    #[cfg(unix)]
+    {
+        fs::hard_link(bench.0.join("lp.s2p"), bench.0.join("alias.csv")).unwrap();
+        std::os::unix::fs::symlink("lp.s2p", bench.0.join("link.csv")).unwrap();
+        cases.push(vec!["lp.s2p", "--stop", "1n", "--out", "alias.csv"]);
+        cases.push(vec!["lp.s2p", "--stop", "1n", "--out", "link.csv"]);
+    }
+    let before = bench.read("lp.s2p");
+    for args in cases {
+        let out = passive_step(&bench, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    assert_eq!(bench.read("lp.s2p"), before);
+}
+
+#[test]
+fn sp_with_a_regular_deck_named_step_keeps_the_positional_deck() {
+    let bench = Bench::new();
+    let deck = "unilateral\nP2 b 0\nP1 a 0\nGain b 0 a 0 -0.08\nGin a 0 a 0 0.02\nGout b 0 b 0 0.02\n.sp lin 1 1k 1k";
+    fs::write(bench.0.join("step"), deck).unwrap();
+    let positional = success(passive_step(&bench, &[]));
+    let flagged = success(bench.run("gain.sp", deck, &[]));
+    assert_eq!(positional, flagged);
+    close(csv(&positional)[0][5], 2.);
+}

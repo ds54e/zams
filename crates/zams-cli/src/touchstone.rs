@@ -692,6 +692,28 @@ impl Samples<'_> {
     }
 }
 
+/// Fit a standalone Touchstone payload with the same causal passive fit and
+/// residual gate used by nport instances. `ports` comes from the extension.
+pub(crate) fn fit_standalone(path: &Path, text: &str, ports: usize) -> Result<PassiveModel> {
+    let instance = Instance {
+        clip: false,
+        name: String::new(),
+        pins: Vec::new(),
+        multiplier: 1.,
+        file: path.to_path_buf(),
+        origin: SourceLine {
+            file: Arc::from(path),
+            line: 0,
+        },
+    };
+    let mut data = parse::read(text, ports)?;
+    let band = *data
+        .hz
+        .last()
+        .ok_or("Touchstone file has no frequency samples")?;
+    Ok(data.fit(&instance, false)?.with_measured_band(band)?)
+}
+
 pub(super) fn clip_policy(policy: Option<&str>) -> Result<bool> {
     match policy {
         None => Ok(false),

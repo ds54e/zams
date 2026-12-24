@@ -30,6 +30,7 @@ pub(crate) use lti::{noise_nodes, prepare_sweep};
 mod mc;
 mod network_file;
 pub(super) mod op;
+pub(crate) mod passive_step;
 pub(crate) mod pz;
 mod screening;
 pub(super) mod sens;

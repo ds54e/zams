@@ -284,3 +284,48 @@ pub fn peak_distortion(h: &[f64], cursor: usize) -> f64 {
     }
     sum
 }
+
+impl super::PassiveModel {
+    /// Step kernel of scattering entry `S[output, input]` (zero-based) of a
+    /// rational realization. The reference-plane delays of both ports become
+    /// the kernel delay. Distributed and through-line models have no finite
+    /// pole-residue form and are rejected.
+    pub fn step_kernel(&self, output: usize, input: usize) -> Result<StepKernel> {
+        let n = self.ports();
+        if output >= n || input >= n {
+            return Err(error(
+                "step kernel: scattering entry outside the port range",
+            ));
+        }
+        if self.through.is_some() || self.rlgc.is_some() {
+            return Err(error(
+                "step kernel: model has no finite pole-residue realization",
+            ));
+        }
+        let k = output * n + input;
+        // PassiveModel stores residues divided by -Re(p).
+        let modes = self
+            .modes
+            .iter()
+            .map(|m| {
+                let r = m.residue[k] * (-m.pole.re);
+                if m.pole.im == 0. {
+                    Mode::Real {
+                        pole: m.pole.re,
+                        residue: r.re,
+                    }
+                } else {
+                    Mode::ConjugatePair {
+                        pole: m.pole,
+                        residue: r,
+                    }
+                }
+            })
+            .collect();
+        StepKernel::new(
+            modes,
+            self.direct[k],
+            self.delays[output] + self.delays[input],
+        )
+    }
+}

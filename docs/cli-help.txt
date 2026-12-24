@@ -812,6 +812,12 @@ Sweep differential power-wave ports at the deck's DC bias.
   --touchstone FILE.sNp               Write network data for a single deck point
   --touchstone-format RI|MA|DB        Rectangular (default), magnitude or dB with degrees
 Touchstone nport inputs read .s1p through .s64p; causal fits take up to 32 ports.
+zams sp step FILE.sNp --stop S [OPTIONS] fits a regular Touchstone file (256 MiB max)
+and writes time_s plus one entry's response as CSV, or zams.result/2 with --json.
+  --entry OUT,IN        Scattering entry (default 2,1, or 1,1 for .s1p)
+  --response step|ramp|pulse   Unit step (default), ramp of --rise S or pulse of --width S
+  --points N            Uniform samples from 0 through --stop (default 1001)
+  --out FILE.csv        Write the CSV instead of stdout. The input cannot be overwritten.
 Touchstone nport inputs allow 5e-4 rounding above unity gain and up to 0.02 absolute
 imaginary part at DC. A passivity error includes a JSON object on stderr with
 frequency_hz, sigma_max and limit. A causal passive fit must meet -60 dB relative RMS.

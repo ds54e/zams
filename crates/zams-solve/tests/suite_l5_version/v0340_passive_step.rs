@@ -327,3 +327,33 @@ fn step_superposes_linearly_across_modes() {
         assert!(rel_close(sum, joint, 1e-14));
     }
 }
+
+#[test]
+fn passive_model_step_kernel_matches_scattering_dc_and_delay() {
+    use zams_solve::passive::{Mode as PoleMode, PassiveModel};
+    let p = C::new(-1e9, 0.0);
+    let model = PassiveModel::from_modes(
+        vec![1e-9, 2e-9],
+        vec![0.0, 0.1, 0.1, 0.0],
+        vec![PoleMode {
+            pole: p,
+            residue: vec![
+                C::new(0.2, 0.0),
+                C::new(0.3, 0.0),
+                C::new(0.3, 0.0),
+                C::new(0.2, 0.0),
+            ],
+        }],
+    )
+    .unwrap();
+    let k = model.step_kernel(1, 0).unwrap();
+    let delay = 1e-9 + 2e-9;
+    assert_eq!(k.delay(), delay);
+    let dc = model.scattering(0.0)[2].re;
+    assert!(rel_close(k.dc_gain(), dc, 1e-14), "{} vs {dc}", k.dc_gain());
+    // Causal before the combined reference-plane delay, feedthrough at it.
+    assert_eq!(k.step(delay * 0.5).unwrap(), 0.0);
+    assert_eq!(k.step(delay).unwrap(), 0.1);
+    assert!(rel_close(k.step(delay + 60e-9).unwrap(), dc, 1e-12));
+    assert!(model.step_kernel(2, 0).is_err());
+}
