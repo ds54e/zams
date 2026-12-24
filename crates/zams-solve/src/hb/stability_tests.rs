@@ -1,0 +1,477 @@
+use super::*;
+use crate::{linear::Matrix, CircuitBuilder, GROUND};
+use std::cell::Cell;
+
+// A commuting, periodically modulated rotation has exact log radius
+// equal to the mean growth. Its backward Euler damping is O(1/N).
+fn rotation(count: usize, growth: f64) -> Vec<Jacobian> {
+    modulated_rotation(count, growth, 0.001)
+}
+
+fn modulated_rotation(count: usize, growth: f64, amplitude: f64) -> Vec<Jacobian> {
+    (0..count)
+        .map(|j| {
+            let mut g = Matrix::new(2);
+            let mut c = Matrix::new(2);
+            let rate =
+                growth + amplitude * (std::f64::consts::TAU * j as f64 / count as f64).cos();
+            for i in 0..2 {
+                g.add(i, i, -rate);
+                c.add(i, i, 1.);
+            }
+            g.add(1, 0, 1.);
+            g.add(0, 1, -1.);
+            (g, c)
+        })
+        .collect()
+}
+
+#[test]
+fn smooth_small_signal_driven_rotation_decays() -> Result<()> {
+    let mesh = |n| modulated_rotation(n, -1., 0.0004);
+    certify(
+        &mesh(64),
+        &mesh(32),
+        Some(&DrivenSlots {
+            rows: vec![0, 1],
+            dependents: vec![vec![]; 2],
+        }),
+        1.,
+        Boundary::default(),
+        1,
+        |n| Ok(mesh(n)),
+    )
+    .map_err(Failure::into_error)
+}
+
+#[test]
+fn algebraic_pumped_stamp_reaches_first_storage_row_in_a_ladder() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [pump, mid, near, far] = ["pump", "mid", "near", "far"].map(|name| b.node(name));
+    b.diode(pump, GROUND, 1e-12, 0.025);
+    for (left, right) in [(pump, mid), (mid, near), (near, far)] {
+        b.resistor(left, right, 1.);
+    }
+    for node in [near, far] {
+        b.capacitor(node, GROUND, 1.);
+    }
+    let c = b.build()?;
+    let mut orbit = HarmonicBalance {
+        frequency_hz: 1.,
+        harmonics: vec![vec![Z::default(); 4]; 2],
+        fft_size: 16,
+    };
+    orbit.harmonics[1][pump.0].re = 1.;
+    let pencil = c.jacobians(0., &[0.; 4])?;
+    let rows = charge_rows(std::slice::from_ref(&pencil));
+    let mask = orbit_driven_blocks(&c, &orbit, &pencil)?
+        .unwrap()
+        .charge_mask(&rows);
+    assert_eq!(rows, [near.0, far.0]);
+    assert!(mask[near.0]);
+    assert!(!mask[far.0]);
+    Ok(())
+}
+
+#[test]
+fn refinement_resolves_margin_and_cache_tracks_orbit_edits() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    for name in ["x", "y"] {
+        let node = b.node(name);
+        b.resistor(node, GROUND, 1.);
+    }
+    let circuit = b.build()?;
+    let mut orbit = HarmonicBalance {
+        frequency_hz: 1.,
+        harmonics: vec![vec![Z::default(); 2]; 2],
+        fft_size: 16,
+    };
+    let count = Cell::new(0);
+    let stable = -0.005;
+    let refine = |n| {
+        count.set(count.get() + 1);
+        Ok(rotation(n, stable))
+    };
+    let (fine, coarse) = (rotation(64, stable), rotation(32, stable));
+    check(&circuit, &orbit, &fine, &coarse, refine)?;
+    assert!(count.get() > 1);
+    check(&circuit, &orbit, &fine, &coarse, |_| {
+        panic!("recomputed cached Floquet spectrum")
+    })?;
+    for z in [Z::new(-0., 0.), Z::new(-0., -0.)] {
+        orbit.harmonics[1][0] = z;
+        let before = count.get();
+        check(&circuit, &orbit, &fine, &coarse, refine)?;
+        assert!(
+            count.get() > before,
+            "reused certificate across a zero sign change"
+        );
+    }
+    orbit.harmonics[1][0].re = 1.;
+    let growth = 0.005;
+    let err = check(
+        &circuit,
+        &orbit,
+        &rotation(64, growth),
+        &rotation(32, growth),
+        |n| Ok(rotation(n, growth)),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("requires a stable orbit"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn stable_rc_does_not_mask_a_growing_lc_pair() {
+    // Exact exponents -0.01 and +0.0005 ± 3.5j. A feedforward
+    // modulation leaves them unchanged while exercising the periodic path.
+    let mesh = |count| {
+        (0..count)
+            .map(|i| {
+                let (mut g, c) = identity_pencil(3);
+                g.add(0, 0, -0.99);
+                g.add(1, 1, -1.0005);
+                g.add(2, 2, -1.0005);
+                g.add(1, 2, 3.5);
+                g.add(2, 1, -3.5);
+                g.add(
+                    0,
+                    1,
+                    (std::f64::consts::TAU * i as f64 / count as f64).cos(),
+                );
+                (g, c)
+            })
+            .collect::<Vec<_>>()
+    };
+    for workers in [1, 20] {
+        let err = certify(
+            &mesh(65),
+            &mesh(32),
+            Some(&DrivenSlots {
+                rows: vec![0, 1, 2],
+                dependents: vec![vec![]; 3],
+            }),
+            1.,
+            Boundary::default(),
+            workers,
+            |n| Ok(mesh(n)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("undecidable"), "{err}");
+    }
+}
+
+#[test]
+fn stable_rc_cannot_mask_a_stiff_growing_scalar() {
+    let mesh = |count| {
+        (0..count)
+            .map(|i| {
+                let theta = std::f64::consts::TAU * i as f64 / count as f64;
+                let mut g = Matrix::new(2);
+                let mut c = Matrix::new(2);
+                g.add(0, 0, 1.);
+                g.add(1, 1, -1. - 0.25 * theta.cos());
+                c.add(0, 0, 1.);
+                c.add(1, 1, 1e-17);
+                (g, c)
+            })
+            .collect::<Vec<_>>()
+    };
+    // The second pole grows throughout the period, but backward Euler
+    // maps it to a tiny negative value on both meshes.
+    for workers in [1, 20] {
+        let err = certify(
+            &mesh(64),
+            &mesh(32),
+            None,
+            1.,
+            Boundary::default(),
+            workers,
+            |n| Ok(mesh(n)),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unresolved non-decaying mode"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn algebraic_step_roundoff_is_relative_to_the_map() -> Result<()> {
+    for scale in [0.5, 1e-12] {
+        // A coupled block with eigenvalues scale and z. Only a root
+        // computed within this block can incur QR error at its scale.
+        let step = |z| {
+            let a = Z::new(0.5 * (scale + z), 0.);
+            let b = Z::new(0.5 * (scale - z), 0.);
+            let zero = Z::default();
+            vec![
+                vec![a, b, zero],
+                vec![b, a, zero],
+                vec![zero, zero, Z::new(0.5, 0.)],
+            ]
+        };
+        check_resolved_step(&step(-scale * f64::EPSILON), 64)?;
+        assert!(check_resolved_step(&step(-scale * 1e-10), 64).is_err());
+    }
+    // A large off-diagonal gain must not hide a resolved growing pole.
+    let mut feedforward = vec![
+        vec![Z::new(0.5, 0.), Z::new(1e6, 0.)],
+        vec![Z::default(), Z::new(-1e-18, 0.)],
+    ];
+    assert!(check_resolved_step(&feedforward, 64).is_err());
+    for z in [-0., 1e-18] {
+        feedforward[1][1].re = z;
+        check_resolved_step(&feedforward, 64)?;
+    }
+    Ok(())
+}
+
+fn identity_pencil(n: usize) -> Jacobian {
+    let mut identity = Matrix::new(n);
+    for i in 0..n {
+        identity.add(i, i, 1.);
+    }
+    (identity.clone(), identity)
+}
+
+fn no_refinement(_: usize) -> Result<Vec<Jacobian>> {
+    unreachable!("constant pencil requested refinement")
+}
+
+#[test]
+fn oversized_charge_system_is_undecidable() {
+    let samples = [identity_pencil(257)];
+    // Sparse certification now covers the lumped pencil. A wave
+    // boundary still requires the bounded dense calculation.
+    certify(
+        &samples,
+        &samples,
+        None,
+        1.,
+        Boundary::default(),
+        1,
+        no_refinement,
+    )
+    .unwrap();
+    let ports = [WavePort {
+        input: Node(0),
+        launch: vec![],
+        group: 0,
+    }];
+    let boundary = Boundary {
+        ports: &ports,
+        circuit: None,
+    };
+    let err = certify(&samples, &samples, None, 1., boundary, 1, no_refinement).unwrap_err();
+    assert!(err.to_string().contains("dense dimension limit"), "{err}");
+}
+
+#[test]
+fn fixed_block_resolves_both_signs_across_frequency_scales() -> Result<()> {
+    // det(G + s C) = (1 + s)(g + 1e-20 s) + 0.4. The slow
+    // pole decays for either sign of g, the fast one only for g > 0.
+    let mut g = Matrix::new(2);
+    g.add(0, 0, 1.);
+    g.add(0, 1, 4.);
+    g.add(1, 0, -0.1);
+    g.add(1, 1, 1.);
+    let mut c = Matrix::new(2);
+    c.add(0, 0, 1.);
+    c.add(1, 1, 1e-20);
+    let mut pencil = (g, c);
+    for f0 in [1e-9, 1., 1e5] {
+        check_poles(&pencil, &[0, 1], &[None; 2], f0, true, &mut 0)
+            .map_err(Failure::into_error)?;
+        pencil.0.add(1, 1, -2.);
+        let err = check_poles(&pencil, &[0, 1], &[None; 2], f0, true, &mut 0).unwrap_err();
+        assert!(err.to_string().contains("stable orbit"), "{err}");
+        pencil.0.add(1, 1, 2.);
+    }
+    Ok(())
+}
+
+#[test]
+fn dense_constant_distinguishes_algebraic_and_fast_common_modes() -> Result<()> {
+    // With no shunt the only finite pole is -2. A tiny shunt adds a
+    // growing common mode, even when both assembled C matrices coincide.
+    for cap in [0., 1e-20] {
+        let mut b = CircuitBuilder::new();
+        let [a, z] = ["a", "z"].map(|name| b.node(name));
+        b.resistor(a, GROUND, 1.);
+        b.resistor(z, GROUND, 1.);
+        b.vccs(GROUND, z, z, GROUND, 3.);
+        b.capacitor(a, z, 1.);
+        b.capacitor(a, GROUND, cap);
+        let circuit = b.build()?;
+        let samples = [circuit.jacobians(0., &[0.; 2])?];
+        let result = certify(
+            &samples,
+            &samples,
+            None,
+            1.,
+            Boundary {
+                circuit: Some(&circuit),
+                ports: &[],
+            },
+            1,
+            no_refinement,
+        );
+        if cap == 0. {
+            result.map_err(Failure::into_error)?;
+        } else {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("non-decaying"), "{err}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_event_growth_requires_a_resolved_step() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    for i in 0..=MAX_DENSE_ORDER {
+        let node = b.node(&format!("x{i}"));
+        b.capacitor(node, GROUND, 1.);
+        b.resistor(node, GROUND, 1.);
+        if i == MAX_DENSE_ORDER {
+            b.vccs(GROUND, node, node, GROUND, 2.);
+        }
+    }
+    let circuit = b.build()?;
+    let x = vec![0.; MAX_DENSE_ORDER + 1];
+    // The last branch has a pole at +1. Coarse implicit propagation
+    // alone could make it appear stable.
+    assert!(!circuit.growth_resolved(0., &x, 4.)?);
+    assert!(circuit.growth_resolved(0., &x, 0.25)?);
+    Ok(())
+}
+
+#[test]
+fn sparse_rc_blocks_do_not_mask_stiff_growth_or_marginal_poles() -> Result<()> {
+    let mut pencil = identity_pencil(260);
+    pencil.1.add(0, 1, -1.);
+    pencil.1.add(1, 0, -1.);
+    pencil.1.add(2, 2, 1e-7 - 1.);
+    let samples = [pencil.clone()];
+    certify(
+        &samples,
+        &samples,
+        None,
+        1.,
+        Boundary::default(),
+        1,
+        no_refinement,
+    )
+    .map_err(Failure::into_error)?;
+    for g in [-1e15, -9., 0., 1e-12] {
+        let mut bad = pencil.clone();
+        bad.0.add(3, 3, g - 1.);
+        let samples = [bad];
+        assert!(
+            certify(
+                &samples,
+                &samples,
+                None,
+                1.,
+                Boundary::default(),
+                1,
+                no_refinement
+            )
+            .is_err(),
+            "g={g}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn driven_lumped_limit_does_not_extend_to_wave_or_autonomous_systems() -> Result<()> {
+    let samples = [identity_pencil(256)];
+    certify(
+        &samples,
+        &samples,
+        None,
+        1.,
+        Boundary::default(),
+        20,
+        no_refinement,
+    )
+    .map_err(Failure::into_error)?;
+    let samples = [identity_pencil(65)];
+    let ports = [WavePort {
+        input: Node(0),
+        launch: vec![],
+        group: 0,
+    }];
+    let wave = certify(
+        &samples,
+        &samples,
+        None,
+        1.,
+        Boundary {
+            ports: &ports,
+            circuit: None,
+        },
+        20,
+        no_refinement,
+    )
+    .unwrap_err();
+    assert!(wave.to_string().contains("dense dimension limit"), "{wave}");
+    let auto = check_autonomous(&samples, &[None; 65], 1., false, |_| {
+        Err(error("sampled autonomous pencil"))
+    })
+    .unwrap_err();
+    assert!(
+        auto.to_string().contains("sampled autonomous pencil"),
+        "{auto}"
+    );
+    Ok(())
+}
+
+#[test]
+fn batch_storage_and_cumulative_refinement_work_are_bounded() -> Result<()> {
+    let n = 256;
+    let pencil = identity_pencil(n);
+    let workers = batch_size(n, &pencil, 20, 65)?;
+    assert!((1..20).contains(&workers));
+    assert_eq!(batch_size(n, &pencil, 1, 65)?, 1);
+    assert!(batch_size(1, &identity_pencil(2048), 20, 65).is_err());
+    assert!(check_mesh(&pencil, 1 << 20).is_err());
+    // At maximum order 4096 sample solves exactly exhaust the budget.
+    check_lumped_work(n, 4096)?;
+    assert!(check_lumped_work(n, 4097).is_err());
+    Ok(())
+}
+
+#[test]
+fn hundred_row_radius_matches_serial_to_the_bit() -> Result<()> {
+    let n = 100;
+    let count = 43; // two full 20-worker batches and a short tail
+    let rows: Vec<_> = (0..n).collect();
+    let samples: Vec<_> = (0..count)
+        .map(|k| {
+            let (mut g, c) = identity_pencil(n);
+            // Noncommuting shears on the two least damped rows.
+            let phase = std::f64::consts::TAU * k as f64 / count as f64;
+            g.add(0, 0, -0.2);
+            g.add(1, 1, -0.4);
+            g.add(0, 1, 0.2 * phase.sin());
+            g.add(1, 0, 0.3 * phase.cos());
+            (g, c)
+        })
+        .collect();
+    let (serial, _) =
+        multipliers(&samples, &rows, 1., &[], None, false, 1).map_err(Failure::into_error)?;
+    assert!(serial.iter().all(|z| z.abs() > 0. && z.abs() < 1.));
+    let (parallel, _) =
+        multipliers(&samples, &rows, 1., &[], None, false, 20).map_err(Failure::into_error)?;
+    for (a, b) in serial.iter().zip(parallel) {
+        assert_eq!(
+            [a.re.to_bits(), a.im.to_bits()],
+            [b.re.to_bits(), b.im.to_bits()]
+        );
+    }
+    Ok(())
+}

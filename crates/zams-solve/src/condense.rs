@@ -1953,6 +1953,22 @@ impl State {
         self.failures < 8
     }
 
+    /// Drain both elimination levels into the workspace totals.
+    pub(super) fn flush_lu_updates(&mut self, total: &mut LuUpdates) {
+        let second = self.second.as_mut().map(second::State::lu);
+        for reduced in self.lu.iter_mut().chain(second) {
+            reduced.lu.flush_updates(total);
+        }
+    }
+
+    /// Shape of the factor that served the last solve, with its level.
+    pub(super) fn lu_shape(&mut self) -> Option<(&'static str, crate::sparse_lu::FactorShape)> {
+        if let Some(second) = self.second.as_mut().filter(|s| s.active()) {
+            return Some(("condense2", second.lu().numeric().shape()?));
+        }
+        Some(("condense1", self.lu.as_mut()?.numeric().shape()?))
+    }
+
     pub(super) fn reset(&mut self) {
         self.valid = false;
         self.reduction = None;
@@ -2713,6 +2729,7 @@ impl ReducedLu {
                 factorization: symbolic.factorization(matrix, workers)?,
                 backend: Backend::Sparse,
                 frozen_pattern: true,
+                updates: Default::default(),
             },
             valid: false,
         })
@@ -2817,9 +2834,15 @@ pub(super) struct Stamp<'a> {
 }
 
 impl Workspace {
+    pub(super) fn drop_condense(&mut self) {
+        if let Some(mut state) = self.condense.take() {
+            state.flush_lu_updates(&mut self.sparse.lu_updates);
+        }
+    }
+
     pub(super) fn prepare_condense(&mut self, circuit: &Circuit, direct: bool) {
         if !circuit.condense || !direct || self.floating.is_some() {
-            self.condense = None;
+            self.drop_condense();
             return;
         }
         // Worker clones share a core even across simulations with different TRAL settings.
@@ -2834,7 +2857,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|s| plan.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &s.plan)))
         {
-            self.condense = None;
+            self.drop_condense();
         }
         let Some(plan) = plan else { return };
         if self.condense.is_none() {

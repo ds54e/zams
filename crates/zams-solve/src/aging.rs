@@ -114,7 +114,7 @@ impl StressLaw {
             log_rate += i.ln();
         }
         let d = (log_rate / self.n).exp();
-        if !d.is_finite() || d == 0. {
+        if !d.is_finite() {
             return Err(error(
                 "aging A, gamma, Ea or n causes rate overflow or underflow",
             ));
@@ -282,6 +282,22 @@ mod tests {
         })?;
         let (d, shift) = damage.lifetime(4., law.n)?;
         assert!((d - 0.16).abs() < 1e-10 && (shift - 0.4).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_bti_underflow_returns_zero() -> Result<()> {
+        let law = StressLaw {
+            a: 1e-30,
+            ea_ev: 2.0,
+            gamma_per_v: 0.1,
+            n: 0.25,
+            voltage_v: [0., 1.],
+            temperature_k: [10., 400.],
+            current_a: None,
+        };
+        let d = law.density(0.5, 0., 10.)?;
+        assert_eq!(d, 0.);
         Ok(())
     }
 }

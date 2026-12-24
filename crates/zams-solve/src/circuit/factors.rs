@@ -30,9 +30,23 @@ pub(super) struct FactorCaches {
     // A successful full solve also certifies pivoted factors, for which
     // reuse_stage cannot compare the static input against a later stamp.
     pub(super) full_direct_solved: bool,
+    // Updates drained from every cached factor of this workspace.
+    pub(super) lu_updates: LuUpdates,
 }
 
 impl FactorCaches {
+    /// Collect the counters of every live Newton factor. Call this before
+    /// anything that can drop one. It never touches numeric state.
+    pub(super) fn flush_lu_updates(&mut self) {
+        let slots = self.linear.protected.iter_mut();
+        let slots = slots.chain(std::iter::once(&mut self.linear.scratch));
+        let live = self.sparse.iter_mut().chain(slots.map(|s| &mut s.lu));
+        for lu in live.flatten() {
+            lu.flush_updates(&mut self.lu_updates);
+        }
+    }
+
+
     // The caller resets device and condensation state between these steps.
     pub(super) fn invalidate_direct_solve(&mut self) {
         self.full_direct_solved = false;
@@ -40,6 +54,7 @@ impl FactorCaches {
 
     // Replay preserves both promotion flags but discards the jump pattern.
     pub(super) fn reset_replay_caches(&mut self) {
+        self.flush_lu_updates();
         if let Some(cached) = &mut self.sparse[0] {
             let factor = cached.factorization.sparse_numeric().unwrap();
             if cached.frozen_pattern && factor.is_compact() {
@@ -61,6 +76,7 @@ impl FactorCaches {
     }
 
     pub(super) fn reset_failed_linear_trial(&mut self) {
+        self.flush_lu_updates();
         if self.linear.current().touched {
             self.reset_replay_caches();
         } else {
@@ -83,6 +99,7 @@ impl FactorCaches {
     }
 
     pub(super) fn drop_linear_factors(&mut self) {
+        self.flush_lu_updates();
         self.linear = LinearSlots::default();
         self.clear_shared_factors();
     }
@@ -101,6 +118,7 @@ impl FactorCaches {
     }
 
     pub(super) fn drop_promoted_patterns(&mut self) {
+        self.flush_lu_updates();
         // Rebuild promoted patterns independently of the destination's pivot history.
         for (cache, promoted) in self.sparse.iter_mut().zip(self.dense_promoted) {
             if promoted {
@@ -182,14 +200,47 @@ impl CachedLinearLu {
     }
 }
 
+/// Fixed-pattern updates of cached Newton factors, for the profile report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LuUpdates {
+    pub(super) identity: u64,
+    pub(super) partial: u64,
+    pub(super) full: u64,
+    /// Updates that needed a fresh pivot search. Not included above.
+    pub(super) repivot: u64,
+    pub(super) updated_cols: u64,
+    /// Static updates by recomputed root columns: 0, 1..8, 8..64, 64 or more.
+    pub(super) root_m_hist: [u64; 4],
+}
+
+impl LuUpdates {
+    fn add(&mut self, other: Self) {
+        self.identity += other.identity;
+        self.partial += other.partial;
+        self.full += other.full;
+        self.repivot += other.repivot;
+        self.updated_cols += other.updated_cols;
+        for (sum, v) in self.root_m_hist.iter_mut().zip(other.root_m_hist) {
+            *sum += v;
+        }
+    }
+}
+
 pub(super) struct CachedNewtonLu {
     pub(super) factorization: Factorization,
     pub(super) backend: Backend,
     // Only fixed Newton and linear transient plans can survive replay.
     // A dense retry or value-dependent dispatch must be selected anew.
     pub(super) frozen_pattern: bool,
+    // Not yet collected by the workspace. Flush before dropping the factor.
+    pub(super) updates: LuUpdates,
 }
 impl CachedNewtonLu {
+    pub(super) fn flush_updates(&mut self, total: &mut LuUpdates) {
+        total.add(std::mem::take(&mut self.updates));
+    }
+
+
     // Stage entry certifies the fresh pivot choices, including
     // after a cutback. DC keeps the locked order thereafter
     // (the iteration-four forced search is transient-only).
@@ -226,7 +277,16 @@ impl CachedNewtonLu {
         calls: &mut (u64, u64),
         n: usize,
     ) {
-        let after = self.factorization.sparse_numeric().unwrap().stats();
+        let sparse = self.factorization.sparse_numeric().unwrap();
+        let after = sparse.stats();
+        self.updates.add(LuUpdates {
+            identity: after.refactor_identity - before.refactor_identity,
+            partial: after.refactor_partial - before.refactor_partial,
+            full: after.refactor_full - before.refactor_full,
+            repivot: after.refactor_repivot - before.refactor_repivot,
+            updated_cols: after.updated_columns - before.updated_columns,
+            root_m_hist: sparse.take_root_hist(),
+        });
         calls.0 += after.factor_calls - before.factor_calls;
         calls.1 += after.refactor_calls - before.refactor_calls;
         self.factorization.metrics.factor_nnz = after.nnz_l + after.nnz_u + after.nnz_off_block - n;
@@ -241,7 +301,9 @@ impl CachedNewtonLu {
         shared: &std::sync::OnceLock<Result<crate::linear::NewtonPlan>>,
     ) -> Result<()> {
         if cache.as_ref().is_none_or(|c| &c.backend != plan) {
+            let updates = cache.as_ref().map(|c| c.updates).unwrap_or_default();
             *cache = Some(Self {
+                updates,
                 factorization: Factorization::symbolic_sparse(matrix, workers, shared)?,
                 backend: plan.clone(),
                 frozen_pattern: true,
@@ -538,6 +600,7 @@ impl Workspace {
             _ => None,
         };
         let Some(key) = key else {
+            cache.flush_lu_updates();
             cache.linear = LinearSlots::default();
             return None;
         };
@@ -607,6 +670,7 @@ impl Workspace {
                     let bytes = LinearSlots::estimate(a, factor.stats());
                     // Recheck actual fill after rematching before cloning the stamp.
                     if !self.sparse.linear.admit(capacity, bytes) {
+                        self.sparse.flush_lu_updates();
                         self.sparse.sparse[0] = None;
                         return;
                     }

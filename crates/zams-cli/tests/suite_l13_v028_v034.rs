@@ -4,6 +4,9 @@
 #[path = "support/oracle.rs"]
 mod oracle;
 
+#[path = "suite_l13_v028_v034/flight_record.rs"]
+mod flight_record;
+
 #[path = "suite_l13_v028_v034/v0280_exit_contract.rs"]
 mod v0280_exit_contract;
 
@@ -49,5 +52,17 @@ mod v031_thermal_emir;
 #[path = "suite_l13_v028_v034/v033_eenet_svrnm.rs"]
 mod v033_eenet_svrnm;
 
+#[path = "suite_l13_v028_v034/v0340_check_si_unit.rs"]
+mod v0340_check_si_unit;
+
 #[path = "suite_l13_v028_v034/v034_highsigma_aging.rs"]
 mod v034_highsigma_aging;
+
+#[path = "suite_l13_v028_v034/v0350_error_bars_mapv4.rs"]
+mod v0350_error_bars_mapv4;
+
+#[path = "suite_l13_v028_v034/v0351_study_equiv_kernel.rs"]
+mod v0351_study_equiv_kernel;
+
+#[path = "suite_l13_v028_v034/v0370_center_core.rs"]
+mod v0370_center_core;

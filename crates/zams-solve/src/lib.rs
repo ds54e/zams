@@ -8,6 +8,7 @@ mod branch_pool;
 pub mod dbeta;
 pub use branch_pool::BranchPool;
 mod bridge;
+pub mod flight;
 pub use checkpoint_sens::{
     checkpointed_transient_sensitivity, CheckpointSchedule, CheckpointSensitivity,
 };
@@ -32,6 +33,7 @@ mod detmath;
 pub mod device;
 mod disk_io;
 mod driver_breaks;
+pub mod envelope;
 pub mod expr;
 mod fingerprint;
 pub mod floquet;
@@ -47,10 +49,12 @@ mod norton_ramp;
 pub mod oscillator;
 use norton_ramp::NortonRamp;
 pub mod passive;
+pub(crate) mod policy;
 mod postmortem;
 pub use postmortem::{FailureHistory, FAILURE_CAPACITY};
 pub mod emir;
 pub mod fra;
+pub mod power_fsm;
 pub mod profiling;
 pub mod prove;
 pub mod sar_zoom;

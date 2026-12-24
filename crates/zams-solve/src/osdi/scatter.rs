@@ -609,6 +609,9 @@ struct RowTargets {
 enum JacobianSources {
     // Consecutive descriptors, either all reactive or all resistive.
     Contiguous(std::ops::Range<usize>),
+    // Consecutive descriptors, only some of them reactive. An ungrounded
+    // BSIM4 has all of its 62 entries here. The keys carry REACTIVE flags.
+    Sequential(std::ops::Range<usize>, Arc<[u32]>),
     // Grounded pins can leave holes. REACTIVE marks the ordered subset
     // that also consumes a JQ destination in a split stamp.
     Indexed(Arc<[u32]>),
@@ -618,17 +621,24 @@ impl JacobianSources {
     fn new(keys: &[u32], patterns: &mut HashSet<Arc<[u32]>>) -> Self {
         let first = keys.first().copied().unwrap_or(0);
         let start = (first & !REACTIVE) as usize;
-        if keys.iter().enumerate().all(|(i, &k)| {
-            k & REACTIVE == first & REACTIVE && (k & !REACTIVE) as usize == start + i
-        }) {
-            return Self::Contiguous(start..start + keys.len());
+        let range = start..start + keys.len();
+        let sequential = keys
+            .iter()
+            .zip(range.clone())
+            .all(|(&k, i)| (k & !REACTIVE) as usize == i);
+        if sequential && keys.iter().all(|k| k & REACTIVE == first & REACTIVE) {
+            return Self::Contiguous(range);
         }
-        if let Some(indices) = patterns.get(keys) {
-            return Self::Indexed(indices.clone());
+        let keys = patterns.get(keys).cloned().unwrap_or_else(|| {
+            let keys = Arc::<[u32]>::from(keys);
+            patterns.insert(keys.clone());
+            keys
+        });
+        if sequential {
+            Self::Sequential(range, keys)
+        } else {
+            Self::Indexed(keys)
         }
-        let indices = Arc::<[u32]>::from(keys);
-        patterns.insert(indices.clone());
-        Self::Indexed(indices)
     }
 }
 
@@ -979,6 +989,34 @@ impl BatchPlan {
                         add(ChargeJac, slot, [cap, 0., 0.]);
                         add(ResistJac, dst, [v, 0., 0.]);
                     }
+                }
+            }
+            // The same additions in the same order as Indexed below, with
+            // each descriptor slice checked once instead of per entry.
+            JacobianSources::Sequential(range, keys) => {
+                let resist = jr.iter().zip(&out.jr[range.clone()]);
+                if resist_only {
+                    for (&dst, &v) in resist {
+                        add(ResistJac, dst, [v, 0., 0.]);
+                    }
+                    return;
+                }
+                let terms = resist.zip(keys.iter().zip(&out.jq[range.clone()]));
+                if let Some(c) = combined {
+                    for ((&dst, &v), (&key, &cap)) in terms {
+                        // Adding a zero charge could change the sign of zero.
+                        let v = if key & REACTIVE != 0 { v + c * cap } else { v };
+                        add(ResistJac, dst, [v, 0., 0.]);
+                    }
+                } else {
+                    let mut reactive = self.jq[q..q_end].iter();
+                    for ((&dst, &v), (&key, &cap)) in terms {
+                        if key & REACTIVE != 0 {
+                            add(ChargeJac, *reactive.next().unwrap(), [cap, 0., 0.]);
+                        }
+                        add(ResistJac, dst, [v, 0., 0.]);
+                    }
+                    debug_assert_eq!(reactive.len(), 0);
                 }
             }
             JacobianSources::Indexed(keys) => {
@@ -1997,6 +2035,67 @@ fn invalid_charge_descriptor_cannot_shorten_a_stamp() {
         columns: vec![0],
     });
     Colors::new(&[device], 1, 1, 1);
+}
+
+#[test]
+fn sequential_jacobians_match_indexed_calls_for_62_entries() {
+    // Same shape as BSIM4: every descriptor is present, some are reactive,
+    // and several share a destination.
+    const N: usize = 62;
+    let reactive = |i: usize| i % 3 != 1;
+    let device = Arc::new(InstanceSlots {
+        rows: Arc::from([0]),
+        charge_rows: vec![Node(0)],
+        static_slots: (0..N).map(|i| (i, i % 7)).collect(),
+        charge_slots: (0..N).filter(|&i| reactive(i)).map(|i| (i, i % 5)).collect(),
+        columns: vec![0],
+    });
+    let mut colors = Colors::new(&[device], 1, 7, 5).unwrap();
+    let plan = &mut colors.batches[0];
+    let JacobianSources::Sequential(range, keys) = &plan.sources[0] else {
+        panic!("expected consecutive descriptors");
+    };
+    assert_eq!(*range, 0..N);
+    let indexed = JacobianSources::Indexed(keys.clone());
+    // Mix magnitudes and signed zeros so reordering would change the sums.
+    // A resistive entry has a NaN charge, which must never be read.
+    let jr: Vec<_> = (0..N)
+        .map(|i| [-0., 1e16, 1., -1e16, 3e-9][i % 5])
+        .collect();
+    let jq: Vec<_> = (0..N)
+        .map(|i| if reactive(i) { [-0., 1e-3, 7e15][i % 4 % 3] } else { f64::NAN })
+        .collect();
+    let mut out = zams_osdi::InstanceEvalOutput {
+        scatter: &Default::default(),
+        f: &[-0.],
+        q: &[1.],
+        jr: &jr,
+        jq: &jq,
+        lim_rhs_resist: &[0.],
+        lim_rhs_react: &[0.],
+        limited: false,
+        bound_step: None,
+    };
+    let run = |plan: &BatchPlan, out: &zams_osdi::InstanceEvalOutput<'_>, combined| {
+        let mut calls = Vec::new();
+        plan.scatter_device(0, out, true, combined, &mut |f, dst, v| {
+            calls.push((f as usize, dst, v.map(f64::to_bits)));
+        });
+        calls
+    };
+    let cases = [(true, None), (true, Some(2.5)), (true, Some(-0.)), (false, Some(2.5))];
+    let mut results = Vec::new();
+    for (split, combined) in cases {
+        out.jq = if split { &jq } else { &[] };
+        results.push(run(plan, &out, combined));
+    }
+    plan.sources[0] = indexed;
+    for ((split, combined), got) in cases.into_iter().zip(results) {
+        out.jq = if split { &jq } else { &[] };
+        assert_eq!(got, run(plan, &out, combined), "{split} {combined:?}");
+        let charges = if combined.is_none() { plan.jq.len() } else { 0 };
+        assert_eq!(got.len(), 2 + N + charges);
+    }
 }
 
 #[test]

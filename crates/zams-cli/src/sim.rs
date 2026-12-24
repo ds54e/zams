@@ -19,7 +19,7 @@ use zams_cli::publish;
 use zams_solve::incremental_cache::{
     verify_cold_equivalence, PrefixCacheKey, PrefixCacheStore, PrefixInputs,
 };
-use zams_solve::{Simulator, TralConfig};
+use zams_solve::{ReducedMode, Simulator, TralConfig};
 use zams_vams::typed::Capabilities;
 
 const HELP: &str = "Usage: zams sim --netlist FILE.sp [--probe 'v(NODE[,REF])|i(BRANCH)'] [OPTIONS]
@@ -91,6 +91,7 @@ With .option savecurrents, named branch currents supplement default or requested
   --info-out FILE      Write zams.info/1 JSON for Spectre tran infotimes and infoname
   --json-out FILE|-    Write run statistics as JSON (use - for JSON-only stdout)
   --osdi FILE          Load model libraries in order (repeat or comma-separate)
+  --flight-record FILE Write a binary step trace (.zfr) for reproducibility diagnostics
   --verify-ngspice     Compare every emitted sample with ngspice
   --atol VALUE         Absolute verification tolerance (default 2e-3 V or 1e-9 A)
   --rtol VALUE         Relative verification tolerance (default 1e-3)
@@ -108,8 +109,8 @@ Transient solver options (omit on|off to enable a switch)
                            Explicit command-line flags take precedence.
   --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
-  --reduced-newton [on|off] Reduce passive and private rows and reuse factors on residual-only passes
-                           (default off, ax/mx on)
+  --reduced-newton [on|off|auto] Reduce passive and private rows and reuse factors on residual-only passes
+                           (default off, ax/mx on). auto enables it for large passive networks.
   --step-ladder [on|off|sqrt2] Round adaptive steps (defaults to --reduced-newton).
                            on uses eight levels per octave, sqrt2 uses two with delayed growth.
   --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx as above)
@@ -248,6 +249,7 @@ fn parse_sim_flags(
             "--phase-counters",
             "--info-out",
             "--json-out",
+            "--flight-record",
             "--verify-ngspice",
             "--atol",
             "--rtol",
@@ -419,10 +421,22 @@ fn apply_preset(
     Ok((preset, fmax, tral))
 }
 
+fn reduced_mode(flags: &std::collections::BTreeMap<String, String>) -> Result<ReducedMode> {
+    match flags.get("--reduced-newton").map(String::as_str) {
+        None | Some("off") => Ok(ReducedMode::Off),
+        Some("" | "on") => Ok(ReducedMode::On),
+        Some("auto") => Ok(ReducedMode::Auto),
+        Some(value) => {
+            Err(format!("--reduced-newton requires on, off or auto, got {value:?}").into())
+        }
+    }
+}
+
+// Before a circuit is available, auto counts as off.
 fn newton_and_step_ladder(
     flags: &std::collections::BTreeMap<String, String>,
 ) -> Result<(bool, bool)> {
-    let reduced_newton = crate::on_off(flags, "--reduced-newton")?.unwrap_or(false);
+    let reduced_newton = reduced_mode(flags)? == ReducedMode::On;
     let step_ladder = match flags.get("--step-ladder").map(String::as_str) {
         None => reduced_newton,
         Some("" | "on" | "sqrt2") => true,
@@ -779,6 +793,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     // Validate explicit options before loading any deck or native model.
     let condense = crate::on_off(&flags, "--condense")?;
+    let reduced_mode = reduced_mode(&flags)?;
     let (reduced_newton, step_ladder) = newton_and_step_ladder(&flags)?;
     let chord_depth = flags
         .get("--chord-depth")
@@ -889,6 +904,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     } = control::requests(&cards, &flags)?;
     if let Some(mut options) = optimizations {
         if preset == Preset::Mx {
+            // Lumping changes the circuit that auto inspects, so it needs
+            // an explicit request.
             options.enable_mx_lumping(reduced_newton, profile);
         }
         let mut protected = Vec::new();
@@ -1229,12 +1246,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 return Err(crate::Exit::Usage.error("missing --probe"));
             }
             let mut config = deck.noise_config(&circuit, &flags, stop)?;
-            config.reduced_newton = reduced_newton;
             circuit.set_adapter_mode(match preset {
                 Preset::Cx => zams_api::AdapterMode::Off,
                 Preset::Ax => zams_api::AdapterMode::Ax,
                 Preset::Mx => zams_api::AdapterMode::Mx,
             })?;
+            config.reduced_newton = reduced_mode.resolve(&circuit);
             circuit.set_reduced_preset(preset.configure_steps(&mut config, solver_env));
             config.tral = Some(TralConfig::default());
             let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;
@@ -1258,7 +1275,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 })
                 .transpose()?;
             config.condense = condense.unwrap_or(config.condense);
-            config.step_ladder = step_ladder;
+            // The ladder follows the resolved mode unless it was set explicitly.
+            config.step_ladder = step_ladder
+                || (reduced_mode == ReducedMode::Auto
+                    && config.reduced_newton
+                    && !flags.contains_key("--step-ladder"));
             if flags.get("--step-ladder").is_some_and(|v| v == "sqrt2") {
                 config.step_ladder_policy = zams_solve::StepLadder::Sqrt2;
             }
@@ -1284,7 +1305,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             config.uic = deck.uic;
             config.osdi_workers = workers;
             // Checkpoints already mark an unobserved prefix as incomplete.
-            config.observe_trajectory_hash = profile || verify || cache_dir.is_some();
+            config.observe_trajectory_hash =
+                profile || verify || cache_dir.is_some() || flags.contains_key("--flight-record");
             if let Some(request) = &deck.info {
                 // AX can fold both the devices and the extraction. Preserve
                 // the main simulation and inspect the original physical pins.
@@ -1326,6 +1348,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             let cold_worker = verify_cold
                 .then(|| circuit.worker_clone().map(|c| (c, config.clone())))
                 .transpose()?;
+            // Only the main simulation records. The infotimes and cold
+            // workers above copied the configuration without a path.
+            config.flight_record_path = flags
+                .get("--flight-record")
+                .map(|path| flight_record_path(path, point, plan.template.point_count()));
             let resistances = deck.resistances(&circuit)?;
             if point == 0 {
                 if let Some(start) = load_start {
@@ -1819,6 +1846,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 };
                 let ((), transient) =
                     timed(profile, "transient", || sim.with_mx_defect_governor(solve))?;
+                sim.finish_flight_record();
                 let SampleCursor {
                     mut row,
                     last_sample,
@@ -2359,6 +2387,22 @@ pub(super) enum Landing {
     Regular,
     Replay,
     ModulationJump,
+}
+
+// One trace per sweep point, as in run.p0.zfr and run.p1.zfr. A single run
+// writes exactly the requested file.
+fn flight_record_path(path: &str, point: usize, points: usize) -> std::path::PathBuf {
+    let path = Path::new(path);
+    if points <= 1 {
+        return path.into();
+    }
+    let mut name = path.file_stem().unwrap_or_default().to_owned();
+    name.push(format!(".p{point}"));
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name)
 }
 
 pub(super) fn start_transient(
@@ -3257,6 +3301,33 @@ mod tests {
         assert!(parse(&["--reduced-newton", "on"])?);
         assert!(!parse(&["--reduced-newton", "off"])?);
         assert!(parse(&["--reduced-newton", "yes"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_newton_auto_is_explicit_and_keeps_preset_defaults() -> Result<()> {
+        let parse = |args: &str| {
+            let mut flags =
+                parse_sim_flags(args.split_whitespace().map(str::to_owned).collect())?.unwrap();
+            apply_preset(&mut flags)?;
+            reduced_mode(&flags)
+        };
+        for (args, expected) in [
+            ("", ReducedMode::Off),
+            ("--preset cx", ReducedMode::Off),
+            ("--preset ax", ReducedMode::On),
+            ("--preset mx", ReducedMode::On),
+            ("--reduced-newton", ReducedMode::On),
+            ("--reduced-newton auto", ReducedMode::Auto),
+            ("--preset mx --reduced-newton auto", ReducedMode::Auto),
+            ("--preset ax --reduced-newton off", ReducedMode::Off),
+        ] {
+            assert_eq!(parse(args)?, expected, "{args}");
+        }
+        for args in ["--reduced-newton Auto", "--reduced-newton yes"] {
+            let error = parse(args).unwrap_err().to_string();
+            assert!(error.contains("requires on, off or auto"), "{error}");
+        }
         Ok(())
     }
 

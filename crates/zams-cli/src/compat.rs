@@ -881,6 +881,6 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     Ok(if count == 0 && silent == 0 {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(3)
+        crate::outcome::Exit::Input.code()
     })
 }

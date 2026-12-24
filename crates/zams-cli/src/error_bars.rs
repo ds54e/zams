@@ -1,0 +1,404 @@
+//! Bilateral error-bars ladder for v0.35.0 T2 and the G2 shared unsettled witness.
+//!
+//! The ladder halves `reltol` and `max_step` each rung, bounded below by `1e-12 * |v|`.
+//! Verdicts are expressed with three stable status slugs that never include the
+//! Red-Team P1-7 forbidden vocabulary.
+
+pub const STATUS_VERIFIED: &str = "verified";
+pub const STATUS_FAIL_VERIFIED: &str = "fail_verified";
+pub const STATUS_INCONCLUSIVE_SPREAD: &str = "inconclusive_spread";
+
+pub const MIN_DEPTH: usize = 2;
+pub const MAX_DEPTH: usize = 7;
+pub const DEFAULT_DEPTH: usize = 4;
+
+pub const RELTOL_FLOOR_COEF: f64 = 1e-12;
+pub const DV_RECAPTURE_TOL: f64 = 1e-9;
+pub const DI_RECAPTURE_TOL: f64 = 1e-12;
+pub const EQUILIBRIUM_DISTANCE_TOL: f64 = 1e-6;
+pub const G2_GROWTH_CEILING: f64 = 0.5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorBarStatus {
+    Verified,
+    FailVerified,
+    InconclusiveSpread,
+}
+
+impl ErrorBarStatus {
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Verified => STATUS_VERIFIED,
+            Self::FailVerified => STATUS_FAIL_VERIFIED,
+            Self::InconclusiveSpread => STATUS_INCONCLUSIVE_SPREAD,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LadderConfig {
+    pub depth: usize,
+    pub reltol0: f64,
+    pub max_step0: f64,
+    pub abstol: f64,
+}
+
+impl Default for LadderConfig {
+    fn default() -> Self {
+        Self {
+            depth: DEFAULT_DEPTH,
+            reltol0: 1e-6,
+            max_step0: 1e-9,
+            abstol: 1e-15,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LadderConfigError {
+    DepthOutOfRange,
+    NonFiniteReltol,
+    NonFiniteMaxStep,
+    NegativeAbstol,
+}
+
+impl LadderConfig {
+    pub fn validate(&self) -> Result<(), LadderConfigError> {
+        if !(MIN_DEPTH..=MAX_DEPTH).contains(&self.depth) {
+            return Err(LadderConfigError::DepthOutOfRange);
+        }
+        if !self.reltol0.is_finite() || self.reltol0 <= 0.0 {
+            return Err(LadderConfigError::NonFiniteReltol);
+        }
+        if !self.max_step0.is_finite() || self.max_step0 <= 0.0 {
+            return Err(LadderConfigError::NonFiniteMaxStep);
+        }
+        if !self.abstol.is_finite() || self.abstol < 0.0 {
+            return Err(LadderConfigError::NegativeAbstol);
+        }
+        Ok(())
+    }
+
+    pub fn reltol_at(&self, rung: usize) -> f64 {
+        self.reltol0 / (1u64 << rung) as f64
+    }
+
+    pub fn max_step_at(&self, rung: usize) -> f64 {
+        self.max_step0 / (1u64 << rung) as f64
+    }
+
+    pub fn reltol_floor_reached(&self, rung: usize, v: f64) -> bool {
+        self.reltol_at(rung) < RELTOL_FLOOR_COEF * v.abs()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Limit {
+    AtMost(f64),
+    AtLeast(f64),
+    Range(f64, f64),
+}
+
+impl Limit {
+    /// Bounds must be finite and a range must not be inverted.
+    pub fn is_valid(&self) -> bool {
+        match *self {
+            Self::AtMost(l) | Self::AtLeast(l) => l.is_finite(),
+            Self::Range(lo, hi) => lo.is_finite() && hi.is_finite() && lo <= hi,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NumericalSpread {
+    pub lo: f64,
+    pub hi: f64,
+    pub floor: f64,
+    pub converged: bool,
+    pub depth: usize,
+    pub richardson_used: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GradeOutcome {
+    pub exit_code: i32,
+    pub reason_code: &'static str,
+    pub status: Option<ErrorBarStatus>,
+    pub spread: Option<NumericalSpread>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RungVerdict {
+    Pass,
+    Fail,
+}
+
+fn rung_verdict(v: f64, limit: &Limit) -> RungVerdict {
+    let pass = match *limit {
+        Limit::AtMost(l) => v <= l,
+        Limit::AtLeast(l) => v >= l,
+        Limit::Range(lo, hi) => v >= lo && v <= hi,
+    };
+    if pass {
+        RungVerdict::Pass
+    } else {
+        RungVerdict::Fail
+    }
+}
+
+fn floor_for(reltol_k: f64, v_last: f64, abstol: f64) -> f64 {
+    let raw = (reltol_k * v_last.abs()).max(abstol);
+    raw.max(RELTOL_FLOOR_COEF * v_last.abs())
+}
+
+fn richardson(values: &[f64]) -> Option<(f64, f64)> {
+    let n = values.len();
+    if n < 3 {
+        return None;
+    }
+    let d1 = (values[n - 1] - values[n - 2]).abs();
+    let d2 = (values[n - 2] - values[n - 3]).abs();
+    if !(d1.is_finite() && d2.is_finite()) || d2 == 0.0 {
+        return None;
+    }
+    if d1 >= 0.5 * d2 {
+        return None;
+    }
+    let ratio = d1 / d2;
+    if !(0.0..1.0).contains(&ratio) {
+        return None;
+    }
+    let step = values[n - 1] - values[n - 2];
+    let extrap = values[n - 1] + step * ratio / (1.0 - ratio);
+    let err = (step * ratio / (1.0 - ratio)).abs();
+    if !extrap.is_finite() || !err.is_finite() {
+        return None;
+    }
+    Some((extrap, err))
+}
+
+pub fn grade_bilateral(
+    rung_values: &[f64],
+    config: &LadderConfig,
+    limit: &Limit,
+    autonomous: bool,
+) -> GradeOutcome {
+    if autonomous {
+        return GradeOutcome {
+            exit_code: 3,
+            reason_code: "ERROR_BARS_UNSUPPORTED_AUTONOMOUS",
+            status: None,
+            spread: None,
+        };
+    }
+    if config.validate().is_err() {
+        return GradeOutcome {
+            exit_code: 3,
+            reason_code: "LADDER_CONFIG_INVALID",
+            status: None,
+            spread: None,
+        };
+    }
+    if !limit.is_valid() {
+        return GradeOutcome {
+            exit_code: 3,
+            reason_code: "LIMIT_INVALID",
+            status: None,
+            spread: None,
+        };
+    }
+    let depth = rung_values.len();
+    if depth == 0 || rung_values.iter().any(|v| !v.is_finite()) {
+        return GradeOutcome {
+            exit_code: 4,
+            reason_code: "LADDER_DIVERGED",
+            status: None,
+            spread: Some(NumericalSpread {
+                lo: f64::NAN,
+                hi: f64::NAN,
+                floor: 0.0,
+                converged: false,
+                depth,
+                richardson_used: false,
+            }),
+        };
+    }
+
+    // Tolerances exist only for configured rungs. `reltol_at` shifts by the
+    // rung index, so a longer ladder must not reach it.
+    if depth > config.depth {
+        return GradeOutcome {
+            exit_code: 3,
+            reason_code: "LADDER_DEPTH_EXCEEDED",
+            status: None,
+            spread: None,
+        };
+    }
+
+    let v_last = rung_values[depth - 1];
+    let reltol_k = config.reltol_at(depth - 1);
+    let floor = floor_for(reltol_k, v_last, config.abstol);
+
+    let (lo, hi, converged, richardson_used) = if let Some((extrap, err)) = richardson(rung_values)
+    {
+        (extrap - err, extrap + err, true, true)
+    } else if depth >= 2 {
+        let a = rung_values[depth - 2];
+        let b = rung_values[depth - 1];
+        (a.min(b), a.max(b), false, false)
+    } else {
+        (v_last, v_last, false, false)
+    };
+
+    let lo = lo - floor;
+    let hi = hi + floor;
+    let spread = NumericalSpread {
+        lo,
+        hi,
+        floor,
+        converged,
+        depth,
+        richardson_used,
+    };
+
+    // A truncated ladder cannot support a verdict in either direction.
+    // `validate` guarantees that the configured depth is at least MIN_DEPTH.
+    if depth < config.depth {
+        return GradeOutcome {
+            exit_code: 5,
+            reason_code: "LADDER_DEPTH_INSUFFICIENT",
+            status: Some(ErrorBarStatus::InconclusiveSpread),
+            spread: Some(spread),
+        };
+    }
+
+    if depth >= 2 {
+        let prev = rung_verdict(rung_values[depth - 2], limit);
+        let last = rung_verdict(rung_values[depth - 1], limit);
+        if prev != last {
+            return GradeOutcome {
+                exit_code: 5,
+                reason_code: "MARGIN_REACHED_BY_SPREAD",
+                status: Some(ErrorBarStatus::InconclusiveSpread),
+                spread: Some(spread),
+            };
+        }
+    }
+
+    let (strict_pass, strict_fail) = match *limit {
+        Limit::AtMost(l) => (hi <= l, lo > l),
+        Limit::AtLeast(l) => (lo >= l, hi < l),
+        Limit::Range(lo_l, hi_l) => (lo >= lo_l && hi <= hi_l, hi < lo_l || lo > hi_l),
+    };
+
+    if strict_pass {
+        GradeOutcome {
+            exit_code: 0,
+            reason_code: "PASS",
+            status: Some(ErrorBarStatus::Verified),
+            spread: Some(spread),
+        }
+    } else if strict_fail {
+        GradeOutcome {
+            exit_code: 1,
+            reason_code: "FAIL",
+            status: Some(ErrorBarStatus::FailVerified),
+            spread: Some(spread),
+        }
+    } else {
+        GradeOutcome {
+            exit_code: 5,
+            reason_code: "NUMERICAL_SPREAD_STRADDLES_LIMIT",
+            status: Some(ErrorBarStatus::InconclusiveSpread),
+            spread: Some(spread),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ActimesSettlement {
+    pub dv: f64,
+    pub di: f64,
+    pub equilibrium_distance: f64,
+    pub g2_growth: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActimesOutcome {
+    pub exit_code: i32,
+    pub reason_code: &'static str,
+}
+
+pub const ACTIMES_OK: ActimesOutcome = ActimesOutcome {
+    exit_code: 0,
+    reason_code: "PASS",
+};
+
+pub fn check_actimes_settled(
+    actimes: &[f64],
+    t_start: f64,
+    t_stop: f64,
+    settlement: &ActimesSettlement,
+) -> ActimesOutcome {
+    if !t_start.is_finite() || !t_stop.is_finite() || t_stop <= t_start {
+        return ActimesOutcome {
+            exit_code: 3,
+            reason_code: "ACTIMES_INVALID_RANGE",
+        };
+    }
+    // No requested time means nothing was checked, not that all of them settled.
+    if actimes.is_empty() {
+        return ActimesOutcome {
+            exit_code: 3,
+            reason_code: "ACTIMES_INVALID_RANGE",
+        };
+    }
+    let mut prev: Option<f64> = None;
+    for &t in actimes {
+        if !t.is_finite() || t < t_start || t > t_stop {
+            return ActimesOutcome {
+                exit_code: 3,
+                reason_code: "ACTIMES_INVALID_RANGE",
+            };
+        }
+        if let Some(p) = prev {
+            if t <= p {
+                return ActimesOutcome {
+                    exit_code: 3,
+                    reason_code: "ACTIMES_INVALID_RANGE",
+                };
+            }
+        }
+        prev = Some(t);
+    }
+
+    if !settlement.dv.is_finite()
+        || !settlement.di.is_finite()
+        || !settlement.equilibrium_distance.is_finite()
+        || !settlement.g2_growth.is_finite()
+    {
+        return ActimesOutcome {
+            exit_code: 5,
+            reason_code: "ACTIMES_UNSETTLED",
+        };
+    }
+    if settlement.dv.abs() > DV_RECAPTURE_TOL || settlement.di.abs() > DI_RECAPTURE_TOL {
+        return ActimesOutcome {
+            exit_code: 5,
+            reason_code: "ACTIMES_UNSETTLED",
+        };
+    }
+    if settlement.equilibrium_distance.abs() > EQUILIBRIUM_DISTANCE_TOL {
+        return ActimesOutcome {
+            exit_code: 5,
+            reason_code: "ACTIMES_UNSETTLED",
+        };
+    }
+    if settlement.g2_growth > G2_GROWTH_CEILING {
+        return ActimesOutcome {
+            exit_code: 5,
+            reason_code: "ACTIMES_UNSETTLED",
+        };
+    }
+    ACTIMES_OK
+}

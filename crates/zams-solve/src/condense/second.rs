@@ -395,6 +395,10 @@ impl State {
         })
     }
 
+    pub(super) fn lu(&mut self) -> &mut ReducedLu {
+        &mut self.lu
+    }
+
     pub(super) fn reset(&mut self) {
         self.lu.reset();
     }

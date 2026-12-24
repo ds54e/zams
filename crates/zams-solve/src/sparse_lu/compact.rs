@@ -239,6 +239,8 @@ impl Compact {
         partial: bool,
         successors: &[Vec<usize>],
         perm: &[usize],
+        root: &std::ops::Range<usize>,
+        root_updated: &mut usize,
     ) -> (f64, u64, Option<usize>) {
         let mut ratio = if partial { self.minimum } else { 1. };
         let mut rescan_words = false;
@@ -265,6 +267,7 @@ impl Compact {
                 let bit = 1_u64 << local;
                 current.dirty ^= bit;
                 updated += 1;
+                *root_updated += usize::from(root.contains(&k));
                 let (state, pivot, propagate) = self.factor_column(k, input, partial);
                 let old = std::mem::replace(&mut self.state[k], state).ratio;
                 if !state.upper_max.is_finite() || state.ratio == 0. {

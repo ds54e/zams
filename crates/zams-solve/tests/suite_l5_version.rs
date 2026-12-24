@@ -81,3 +81,15 @@ mod v0270_branch_port;
 
 #[path = "suite_l5_version/v0310_m60_m75_m76_switching.rs"]
 mod v0310_m60_m75_m76_switching;
+
+#[path = "suite_l5_version/v0320_envelope_metrics.rs"]
+mod v0320_envelope_metrics;
+
+#[path = "suite_l5_version/v0340_passive_step.rs"]
+mod v0340_passive_step;
+
+#[path = "suite_l5_version/v0340_touchstone64.rs"]
+mod v0340_touchstone64;
+
+#[path = "suite_l5_version/v0360_power_fsm_kernel.rs"]
+mod v0360_power_fsm_kernel;

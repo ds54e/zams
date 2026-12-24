@@ -1,0 +1,260 @@
+use std::fmt::Write;
+use zams_solve::{passive::touchstone64::*, Complex64 as C};
+
+fn v2(n: usize, headers: &str, rows: &str) -> String {
+    format!(
+        "[Version] 2.0\n# Hz S RI\n[Number of Ports] {n}\n{headers}\n[Network Data]\n{rows}\n[End]"
+    )
+}
+
+#[test]
+fn one_port_defaults_and_formats() {
+    let default = parse_touchstone("! default\n1 0.5 90 ! comment", Some(1)).unwrap();
+    assert_eq!(default.references(), [50.]);
+    assert_eq!(default.samples()[0].freq_hz, 1e9);
+    assert_eq!(default.samples()[0].s, [C::new(0., 0.5)]);
+    for (options, pair) in [
+        ("hz s ri", "0.3 -0.4"),
+        ("hz S mA", "0.5 -53.13010235415598"),
+        ("Hz s DB", "-6.020599913279624 -53.13010235415598"),
+    ] {
+        let d = parse_touchstone(&format!("# {options} r 75\n0 {pair}"), Some(1)).unwrap();
+        assert_eq!(d.references(), [75.]);
+        assert!((d.samples()[0].s[0] - C::new(0.3, -0.4)).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn two_port_defaults_by_version() {
+    let row = "1 1 0 2 0 3 0 4 0";
+    let legacy = parse_touchstone(&format!("# Hz S RI\n{row}"), Some(2)).unwrap();
+    let modern = parse_touchstone(&v2(2, "", row), Some(2)).unwrap();
+    assert_eq!(
+        legacy.samples()[0].s,
+        [1., 3., 2., 4.].map(|x| C::new(x, 0.))
+    );
+    assert_eq!(
+        modern.samples()[0].s,
+        [1., 2., 3., 4.].map(|x| C::new(x, 0.))
+    );
+}
+
+#[test]
+fn two_port_orders() {
+    let row = "1 1 0 2 0 3 0 4 0";
+    let legacy = parse_touchstone(&format!("# kHz RI\n{row}"), Some(2)).unwrap();
+    assert_eq!(legacy.samples()[0].freq_hz, 1000.);
+    assert_eq!(legacy.samples()[0].s[2].re, 2.);
+    for (order, through) in [("21_12", 2.), ("12_21", 3.)] {
+        let d = parse_touchstone(
+            &v2(
+                2,
+                &format!("[Two-Port Data Order] {order}\n[Matrix Format] Full"),
+                row,
+            ),
+            Some(2),
+        )
+        .unwrap();
+        let early = format!("[Two-Port Data Order] {order}\n{}", v2(2, "", row));
+        let early = parse_touchstone(&early, Some(2)).unwrap();
+        assert_eq!(early.samples()[0].s, d.samples()[0].s);
+        assert_eq!(d.samples()[0].s[2].re, through);
+        assert_eq!(d.samples()[0].s[1].re, 5. - through);
+    }
+}
+
+#[test]
+fn four_port_wrapped() {
+    let d=parse_touchstone("# MHz S RI\n2 1 0 2 0 3 0 4 0\n5 0 6 0 7 0 8 0\n! wrapped\n9 0 10 0 11 0 12 0\n13 0 14 0 15 0 16 0",Some(4)).unwrap();
+    assert_eq!(d.samples()[0].freq_hz, 2e6);
+    for (i, z) in d.samples()[0].s.iter().enumerate() {
+        assert_eq!(z.re, (i + 1) as f64);
+    }
+}
+
+#[test]
+fn triangular_symmetry_and_references() {
+    for (format, row) in [
+        ("Full", "1 0 2 1 3 0 2 1 4 0 5 0 3 0 5 0 6 0"),
+        ("Lower", "1 0\n2 1 4 0\n3 0 5 0 6 0"),
+        ("Upper", "1 0 2 1 3 0\n4 0 5 0\n6 0"),
+    ] {
+        let text = v2(
+            3,
+            &format!("[Number of Frequencies] 1\n[Reference] 25 50\n75\n[Matrix Format] {format}"),
+            &format!("0 {row}"),
+        );
+        let d = parse_touchstone(&text, None).unwrap();
+        assert_eq!(d.references(), [25., 50., 75.]);
+        let s = &d.samples()[0].s;
+        assert_eq!(
+            s.iter().map(|z| z.re).collect::<Vec<_>>(),
+            [1., 2., 3., 2., 4., 5., 3., 5., 6.]
+        );
+        assert_eq!(s[3].im, 1.);
+        assert!(check_reciprocity(&d, 0.).reciprocal);
+    }
+}
+
+// D (a I + b 11^T) D has singular values a + nb and a (multiplicity n-1).
+// Diagonal unitary phases exercise complex Jacobi rotations.
+fn attenuator(n: usize, a: f64, b: f64) -> Touchstone {
+    let mut row = String::from("1");
+    for i in 0..n {
+        for j in 0..n {
+            let z = C::unit_degrees(((i + j) * 90) as f64) * (b + if i == j { a } else { 0. });
+            write!(row, " {} {}", z.re, z.im).unwrap();
+        }
+        row.push('\n');
+    }
+    parse_touchstone(&v2(n, "[Number of Frequencies] 1", &row), None).unwrap()
+}
+
+#[test]
+fn large_dense_attenuators() {
+    for n in [33, 64] {
+        for (a, b) in [(1., 0.), (0.25, 0.5 / n as f64), (0., 1. / n as f64)] {
+            let d = attenuator(n, a, b);
+            assert_eq!(d.ports(), n);
+            let report = check_passivity(&d, 1e-12);
+            assert!(report.passive && report.violations.is_empty());
+            assert!((report.max_sigma - (a + n as f64 * b)).abs() < 1e-12);
+            assert!(check_reciprocity(&d, 0.).reciprocal);
+        }
+    }
+}
+
+#[test]
+fn active_isolator_and_worst_frequency() {
+    let d = parse_touchstone(
+        "# Hz S RI\n1 0 0 1 0 1 0 0 0\n2 0 0 0 1.5 0 0 0 0\n3 0 0 1.2 0 1.2 0 0 0",
+        Some(2),
+    )
+    .unwrap();
+    let p = check_passivity(&d, 0.);
+    assert!(!p.passive);
+    assert_eq!(p.max_sigma, 1.5);
+    assert_eq!(p.worst_freq_hz, 2.);
+    assert_eq!(p.violations.len(), 2);
+    assert_eq!(p.violations[1].freq_hz, 3.);
+    let r = check_reciprocity(&d, 0.);
+    assert!(!r.reciprocal);
+    assert_eq!((r.max_asymmetry, r.worst_freq_hz), (1.5, 2.));
+}
+
+#[test]
+fn delay_and_steps() {
+    let through = |sign: f64| {
+        let mut text = String::from("# Hz S MA\n");
+        for f in [0., 1., 3., 4., 6., 7.] {
+            writeln!(text, "{f} 0 0 1 {} 0 0 0 0", sign * f * 60.).unwrap();
+        }
+        check_causality_delay(&parse_touchstone(&text, Some(2)).unwrap())
+    };
+    assert!(through(-1.).causal);
+    assert!(!through(1.).causal);
+    for row in ["2 1 0", "2 0.1 -90"] {
+        let d = parse_touchstone(&format!("0 0.1 0\n1 0.1 0\n{row}"), Some(1)).unwrap();
+        assert!(!check_causality_delay(&d).causal);
+    }
+}
+
+#[test]
+fn malformed_inputs() {
+    for (text, code) in [
+        ("1 NaN 0", "NON_FINITE"),
+        ("Inf 0 0", "NON_FINITE"),
+        ("1 0 -inf", "NON_FINITE"),
+        ("# DB\n0 99999 0", "NON_FINITE"),
+        ("1e308 1 0", "NON_FINITE"),
+        ("# R 0", "INVALID_REFERENCE"),
+        ("# R -1", "INVALID_REFERENCE"),
+        ("1 0 0\n1 0 0", "INVALID_FREQUENCY"),
+        ("2 0 0\n1 0 0", "INVALID_FREQUENCY"),
+        ("-1 0 0", "INVALID_FREQUENCY"),
+        ("0 1", "TRUNCATED_DATA"),
+        ("0", "TRUNCATED_DATA"),
+        ("1 1 0 1 0", "PORT_COUNT_MISMATCH"),
+    ] {
+        assert_eq!(parse_touchstone(text, Some(1)).unwrap_err().code, code);
+    }
+    for p in ["Y", "Z", "G", "H"] {
+        assert_eq!(
+            parse_touchstone(&format!("# Hz {p} RI"), Some(1))
+                .unwrap_err()
+                .code,
+            "UNSUPPORTED_PARAMETER"
+        );
+    }
+    for n in [0, 65] {
+        assert_eq!(
+            parse_touchstone(&v2(n, "", ""), None).unwrap_err().code,
+            "INVALID_PORT_COUNT"
+        );
+    }
+    for (headers, code) in [
+        ("[Reference] 50", "REFERENCE_COUNT_MISMATCH"),
+        ("[Reference] 50 -1", "INVALID_REFERENCE"),
+        ("[Number of Frequencies] 2", "FREQUENCY_COUNT_MISMATCH"),
+    ] {
+        assert_eq!(
+            parse_touchstone(&v2(2, headers, "1 0 0 0 0 0 0 0 0"), None)
+                .unwrap_err()
+                .code,
+            code
+        );
+    }
+    assert_eq!(
+        parse_touchstone(&v2(2, "", ""), Some(3)).unwrap_err().code,
+        "PORT_COUNT_MISMATCH"
+    );
+    assert_eq!(
+        parse_touchstone(&v2(2, "", "1 0 0"), None)
+            .unwrap_err()
+            .code,
+        "TRUNCATED_DATA"
+    );
+}
+
+#[test]
+fn bit_exact_across_workers() {
+    let d = parse_touchstone("# RI\n0 1 2 3 4 5 6 7 8 9 1 2 3 4 5 6 7 8 9", Some(3)).unwrap();
+    let measure = || {
+        (
+            check_passivity(&d, 0.).max_sigma.to_bits(),
+            check_reciprocity(&d, 0.).max_asymmetry.to_bits(),
+        )
+    };
+    let expected = measure();
+    for workers in 1..=20 {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..workers).map(|_| scope.spawn(measure)).collect();
+            for job in jobs {
+                assert_eq!(job.join().unwrap(), expected);
+            }
+        });
+    }
+}
+
+#[test]
+fn complex_hermitian_chain_and_ties() {
+    // Hermitian tridiagonal chain with eigenvalues 1 and 1 +/- sqrt(2).
+    let s = "1 0 0 1 0 0  0 -1 1 0 1 0  0 0 1 0 1 0";
+    let d = parse_touchstone(&format!("# Hz RI\n5 {s}\n6 {s}"), Some(3)).unwrap();
+    let p = check_passivity(&d, 0.);
+    assert!((p.max_sigma - (1. + 2f64.sqrt())).abs() < 1e-14);
+    assert_eq!(p.worst_freq_hz, 5.);
+    assert_eq!(p.violations.len(), 2);
+    let r = check_reciprocity(&d, 2.);
+    assert!(r.reciprocal);
+    assert_eq!(r.worst_freq_hz, 5.);
+    assert_eq!(r.max_asymmetry, 2.);
+}
+
+#[test]
+fn extreme_finite_gains() {
+    for gain in [1e-250, 1e250] {
+        let d = parse_touchstone(&format!("# RI\n0 {gain} 0"), Some(1)).unwrap();
+        assert_eq!(check_passivity(&d, 0.).max_sigma, gain);
+    }
+}

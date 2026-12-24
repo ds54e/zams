@@ -3,6 +3,7 @@
 //! [`Campaign::verify_inputs_unchanged`] immediately before publishing.
 #![forbid(unsafe_code)]
 
+pub mod center;
 pub mod fingerprint;
 pub mod ledger;
 

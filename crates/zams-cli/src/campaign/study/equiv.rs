@@ -1,0 +1,381 @@
+//! Single-probe correlation over the full declared observation window.
+#[derive(Clone, Copy)]
+pub struct Trace<'a> {
+    pub t: &'a [f64],
+    pub v: &'a [f64],
+}
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub epsilon: f64,
+    pub delta: f64,
+    pub width: f64,
+    pub amplitude: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    Linear,
+    RnmA,
+    RnmB,
+    MetricsOnly,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Report {
+    pub reason: &'static str,
+    pub time_axes_identical: bool,
+    pub events: [usize; 2],
+    pub covered: [bool; 2],
+}
+
+impl Report {
+    pub fn exit(&self) -> u8 {
+        match self.reason {
+            "PASS" => 0,
+            "TUBE_USAGE_INVALID" => 3,
+            _ => 1,
+        }
+    }
+}
+
+impl Trace<'_> {
+    fn valid(self) -> bool {
+        self.t.len() >= 2
+            && self.t.len() == self.v.len()
+            && self.t.windows(2).all(|p| p[0] < p[1])
+            && self.span().is_finite()
+            && self.v.iter().all(|v| v.is_finite())
+            && self.v.windows(2).all(|p| (p[1] - p[0]).is_finite())
+    }
+
+    fn span(self) -> f64 {
+        self.t[self.t.len() - 1] - self.t[0]
+    }
+
+    fn at(self, t: f64, steps: &[bool], left: bool) -> f64 {
+        let i = self.t.partition_point(|&x| x <= t).saturating_sub(1);
+        if left && self.t[i] == t && i > 0 && steps[i - 1] {
+            return self.v[i - 1];
+        }
+        if self.t[i] == t || i + 1 == self.t.len() || steps.get(i) == Some(&true) {
+            return self.v[i];
+        }
+        let u = (t - self.t[i]) / (self.t[i + 1] - self.t[i]);
+        self.v[i] + u * (self.v[i + 1] - self.v[i])
+    }
+
+    // One event per monotone excursion. Flat samples and extra solver
+    // breakpoints on a ramp must not change the event count.
+    fn events(self, step: bool) -> Vec<usize> {
+        let mut edges = Vec::new();
+        let mut rising = None;
+        for (i, p) in self.v.windows(2).enumerate() {
+            if p[1] != p[0] {
+                let up = Some(p[1] > p[0]);
+                if step || rising != up {
+                    edges.push(i + 1);
+                }
+                rising = up;
+            }
+        }
+        edges
+    }
+
+    // Width at half prominence for analog pulses, edge to edge for steps.
+    fn pulses(self, edges: &[usize], steps: &[bool]) -> Vec<(f64, bool, f64, f64)> {
+        let mut pulses = Vec::new();
+        for (k, pair) in edges.windows(2).enumerate() {
+            let (i, j) = (pair[0], pair[1]);
+            let peak = self.v[j - 1];
+            let end = edges.get(k + 2).copied().unwrap_or(self.v.len());
+            let left = peak - self.v[i - 1];
+            let right = peak - self.v[end - 1];
+            if left.signum() != right.signum() {
+                continue;
+            }
+            let amp = left.abs().min(right.abs());
+            let half = peak - left.signum() * amp * 0.5;
+            let crossing = |n: usize| {
+                if steps[n - 1] {
+                    return self.t[n];
+                }
+                let f = (half - self.v[n - 1]) / (self.v[n] - self.v[n - 1]);
+                self.t[n - 1] + f * (self.t[n] - self.t[n - 1])
+            };
+            let start = (i..j)
+                .find(|&n| (peak - self.v[n]).abs() <= amp * 0.5)
+                .unwrap();
+            let stop = (j..end)
+                .find(|&n| (peak - self.v[n]).abs() >= amp * 0.5)
+                .unwrap();
+            pulses.push((
+                crossing(start),
+                left > 0.,
+                amp,
+                crossing(stop) - crossing(start),
+            ));
+        }
+        pulses
+    }
+}
+
+// For every source segment, project each intersecting target segment's
+// feasible (source time, target time) polygon onto the source axis. Its
+// projection is an interval. Their union must cover even between samples.
+fn covers(a: Trace<'_>, b: Trace<'_>, l: Limits, sa: &[bool], sb: &[bool]) -> bool {
+    let mut ranges = Vec::new();
+    for (i, x) in a.t.windows(2).enumerate() {
+        ranges.clear();
+        let first =
+            b.t.partition_point(|&t| t < x[0] - l.delta)
+                .saturating_sub(1);
+        for j in first..b.t.len() {
+            let y = b.t[j];
+            if y > x[1] + l.delta {
+                break;
+            }
+            let last = j + 1 == b.t.len();
+            let z = if last { y } else { b.t[j + 1] };
+            let mut lo = x[0].max(y - l.delta);
+            let mut hi = x[1].min(z + l.delta);
+            if lo > hi {
+                continue;
+            }
+            let v = b.v[j];
+            let w = if last || sb[j] { v } else { b.v[j + 1] };
+            if sa[i] && (last || sb[j]) {
+                if (a.v[i] - v).abs() > l.epsilon || last && lo == hi {
+                    continue;
+                }
+            } else {
+                // Clip by the two voltage bounds at each end of the
+                // moving time window and by the segment's voltage range.
+                let sign = (w - v).signum();
+                let slope = (w - v).abs();
+                let bounds = |t: f64, u: f64| {
+                    let d = (u - v) * sign;
+                    [
+                        u - v.min(w) + l.epsilon,
+                        v.max(w) - u + l.epsilon,
+                        (d + l.epsilon) * (z - y) - slope * (t - y - l.delta),
+                        slope * (t - y + l.delta) - (d - l.epsilon) * (z - y),
+                    ]
+                };
+                let p = bounds(x[0], a.v[i]);
+                let q = bounds(x[1], if sa[i] { a.v[i] } else { a.v[i + 1] });
+                for (s, e) in p.into_iter().zip(q) {
+                    if s < 0. && e < 0. {
+                        hi = f64::NEG_INFINITY;
+                        break;
+                    }
+                    if s < 0. || e < 0. {
+                        let cut = x[0] + (x[1] - x[0]) * (s / (s - e));
+                        if s < 0. {
+                            lo = lo.max(cut);
+                        } else {
+                            hi = hi.min(cut);
+                        }
+                    }
+                }
+            }
+            if lo <= hi {
+                ranges.push((lo, hi));
+            }
+        }
+        ranges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut reached = x[0];
+        for &(lo, hi) in &ranges {
+            if lo > reached {
+                break;
+            }
+            reached = reached.max(hi);
+            if reached >= x[1] {
+                break;
+            }
+        }
+        if reached < x[1] {
+            return false;
+        }
+    }
+    // A right-continuous step at the final timestamp has no following span.
+    let t = a.t[a.t.len() - 1];
+    let u = a.v[a.v.len() - 1];
+    b.t.iter().enumerate().any(|(i, &s)| {
+        if s > t + l.delta {
+            return false;
+        }
+        let Some(&e) = b.t.get(i + 1) else {
+            return s >= t - l.delta && (b.v[i] - u).abs() <= l.epsilon;
+        };
+        if sb[i] {
+            return e > t - l.delta && (b.v[i] - u).abs() <= l.epsilon;
+        }
+        if e < t - l.delta {
+            return false;
+        }
+        let p = b.at(s.max(t - l.delta), sb, false);
+        let q = b.at(e.min(t + l.delta), sb, false);
+        u >= p.min(q) - l.epsilon && u <= p.max(q) + l.epsilon
+    })
+}
+
+pub fn compare(a: Trace<'_>, b: Trace<'_>, l: Limits, mode: Mode, bidirectional: bool) -> Report {
+    let mut r = Report {
+        reason: "TUBE_USAGE_INVALID",
+        time_axes_identical: false,
+        events: [0; 2],
+        covered: [false; 2],
+    };
+    if !bidirectional
+        || !a.valid()
+        || !b.valid()
+        || ![l.epsilon, l.delta, l.width, l.amplitude]
+            .iter()
+            .all(|&x| x.is_finite() && x >= 0.)
+        || l.delta == 0.
+        || l.delta >= 0.1 * a.span().min(b.span())
+    {
+        return r;
+    }
+    r.time_axes_identical = a.t == b.t;
+    if mode == Mode::MetricsOnly {
+        if let (Some(x), Some(y)) = (metrics(a), metrics(b)) {
+            r.reason = if (x.0 - y.0).abs() <= l.delta
+                && (x.1 - y.1).abs() <= l.delta
+                && x.2.iter().zip(y.2).all(|(p, q)| (p - q).abs() <= l.epsilon)
+            {
+                "PASS"
+            } else {
+                "TUBE_EXCEEDED"
+            };
+        }
+        return r;
+    }
+    // Hold the RNM side. On the analog grid only a full transition
+    // between the same two levels at a corresponding edge inherits the
+    // step attribute. Resolved ramps retain all their linear segments.
+    let steps = |x: Trace<'_>, y: Trace<'_>, rnm: bool| {
+        let mut mask = vec![rnm; x.t.len() - 1];
+        if !rnm && mode != Mode::Linear {
+            for (i, p) in x.v.windows(2).enumerate() {
+                if p[0] == p[1] {
+                    continue;
+                }
+                let t = x.t[i + 1];
+                let lo = y.t.partition_point(|&s| s < t - l.delta).max(1);
+                let hi = y.t.partition_point(|&s| s <= t + l.delta);
+                mask[i] = (lo..hi).any(|j| {
+                    y.v[j] != y.v[j - 1]
+                        && (p[0] - y.v[j - 1]).abs() <= l.epsilon
+                        && (p[1] - y.v[j]).abs() <= l.epsilon
+                });
+            }
+        }
+        mask
+    };
+    let sa = steps(a, b, mode == Mode::RnmA);
+    let sb = steps(b, a, mode == Mode::RnmB);
+    let ea = a.events(mode == Mode::RnmA);
+    let eb = b.events(mode == Mode::RnmB);
+    r.events = [ea.len(), eb.len()];
+    let shift = b.t[0] - a.t[0];
+    // Nondecreasing shift implies span(B) >= span(A). The reverse
+    // implies equality, pinning both endpoint shifts and every shift
+    // in between. Check the union of knots (affine extrema) both ways.
+    let aligned = |x: Trace<'_>, y: Trace<'_>, d: f64, sx: &[bool], sy: &[bool]| {
+        x.t.iter().enumerate().all(|(i, &t)| {
+            let before = if i > 0 && sx[i - 1] {
+                x.v[i - 1]
+            } else {
+                x.v[i]
+            };
+            (x.v[i] - y.at(t + d, sy, false)).abs() <= l.epsilon
+                && (before - y.at(t + d, sy, true)).abs() <= l.epsilon
+        })
+    };
+    let ordered = if r.time_axes_identical {
+        a.v.iter().zip(b.v).all(|(x, y)| (x - y).abs() <= l.epsilon)
+    } else {
+        shift.abs() <= l.delta
+            && a.span() == b.span()
+            && aligned(a, b, shift, &sa, &sb)
+            && aligned(b, a, -shift, &sb, &sa)
+    };
+    r.covered = if ordered {
+        [true; 2]
+    } else {
+        [covers(a, b, l, &sa, &sb), covers(b, a, l, &sb, &sa)]
+    };
+    // Match qualifying excursions one-to-one in chronological order.
+    let qualified = |x: Trace<'_>, edges: &[usize], steps: &[bool]| {
+        x.pulses(edges, steps)
+            .into_iter()
+            .filter(|&(_, _, amp, width)| amp >= l.amplitude && width >= l.width)
+            .collect::<Vec<_>>()
+    };
+    let pa = qualified(a, &ea, &sa);
+    let pb = qualified(b, &eb, &sb);
+    r.reason = if pa.len() != pb.len()
+        || pa
+            .iter()
+            .zip(pb)
+            .any(|(x, y)| x.1 != y.1 || (x.0 - y.0).abs() > l.delta)
+    {
+        "UNMATCHED_GLITCH"
+    } else if ea.len() != eb.len() {
+        "EVENT_COUNT_MISMATCH"
+    } else if ordered {
+        "PASS"
+    } else if r.time_axes_identical || r.covered != [true; 2] {
+        "TUBE_EXCEEDED"
+    } else {
+        "ORDER_VIOLATED"
+    };
+    r
+}
+
+// Compare frequency in period units, integrated phase fluctuations in
+// seconds RMS, and harmonic power as RMS voltage. Phase-lock each cycle
+// at its rising mid-swing crossing before projecting onto harmonics 1..3.
+pub(super) fn metrics(x: Trace<'_>) -> Option<(f64, f64, [f64; 3])> {
+    let min = x.v.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = x.v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mid = min * 0.5 + max * 0.5;
+    let mut crossings = Vec::new();
+    for (i, p) in x.v.windows(2).enumerate() {
+        if p[0] < mid && p[1] >= mid {
+            let frac = (mid - p[0]) / (p[1] - p[0]);
+            crossings.push(x.t[i] + frac * (x.t[i + 1] - x.t[i]));
+        }
+    }
+    if crossings.len() < 3 {
+        return None;
+    }
+    let n = (crossings.len() - 1) as f64;
+    let period = (crossings.last()? - crossings[0]) / n;
+    let mut variance = 0.;
+    let mut power = [0.; 3];
+    for (i, p) in crossings.windows(2).enumerate() {
+        if p[1] <= p[0] {
+            return None;
+        }
+        variance += ((p[0] - crossings[0]) - i as f64 * period).powi(2) / n;
+        for (h, sum) in power.iter_mut().enumerate() {
+            let (mut re, mut im) = (0., 0.);
+            for k in 0..64 {
+                let u = k as f64 / 64.;
+                let v = x.at(p[0] + u * (p[1] - p[0]), &[], false) / 64.;
+                let (s, c) = (std::f64::consts::TAU * (h + 1) as f64 * u).sin_cos();
+                re += v * c;
+                im += v * s;
+            }
+            *sum += 2. * (re * re + im * im) / n;
+        }
+    }
+    (variance.is_finite() && power.iter().all(|p| p.is_finite())).then_some((
+        period,
+        variance.sqrt(),
+        power.map(f64::sqrt),
+    ))
+}

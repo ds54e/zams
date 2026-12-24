@@ -67,6 +67,18 @@ mod norton_port;
 #[path = "suite_l4_solver_core/nport_vf32.rs"]
 mod nport_vf32;
 
+#[path = "suite_l4_solver_core/pex_p0_ldl_properties.rs"]
+mod pex_p0_ldl_properties;
+
+#[path = "suite_l4_solver_core/pex_p1_complex_ldl.rs"]
+mod pex_p1_complex_ldl;
+
+#[path = "suite_l4_solver_core/pex_p1_lti_wired.rs"]
+mod pex_p1_lti_wired;
+
+#[path = "suite_l4_solver_core/pex_p1_noise_stream.rs"]
+mod pex_p1_noise_stream;
+
 #[path = "suite_l4_solver_core/pex_rc.rs"]
 mod pex_rc;
 

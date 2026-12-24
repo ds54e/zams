@@ -1,6 +1,8 @@
 //! Small-signal analyses share the same frozen complex MNA matrix.
 use super::{terminal_bias, AcPoint, Circuit, Node, GROUND};
 use crate::complex::ComplexSum;
+use crate::linear::complex_ldl::{ComplexLdlWorkspace, ComplexSymPlan};
+use crate::linear::noise_stream::{NoiseStreamPlan, SWEEP_CHUNKS as NS_SWEEP_CHUNKS};
 use crate::linear::{parallel, two_sum, Backend, Csc};
 use crate::passive::Channel;
 use crate::sparse_lu::{ComplexGpLu, CscPattern, NoiseAdjointScratch, SparseLuBackend};
@@ -53,6 +55,26 @@ impl BiasNoise {
 }
 
 pub(super) const SWEEP_CHUNKS: usize = 20;
+/// Most memory one LDLᵀ sweep may hold in solutions awaiting projection.
+const LDL_SWEEP_BUFFER_BYTES: usize = 256 << 20;
+/// The LDLᵀ sweep has no pivot search. It must not amplify rounding errors
+/// more than the threshold pivoting of the LU that it replaces. A source or
+/// inductor row next to a weakly loaded node is the usual reason to decline.
+const LDL_SWEEP_MAX_MULTIPLIER: f64 = 1. / crate::policy::LU_PIVOT_TOL;
+// Keep the local SWEEP_CHUNKS in lockstep with the shared noise_stream leaf
+// so a NoiseStreamPlan built here partitions frequencies the same way the
+// inner `FrequencySweep::run` schedules its lanes.
+const _: () = assert!(SWEEP_CHUNKS == NS_SWEEP_CHUNKS);
+
+/// Which complex factor the symmetry of a circuit's AC Jacobian admits.
+/// A sweep still uses LU for small systems and unstable pivots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcDispatchKind {
+    /// Non-conjugate complex-symmetric LDLᵀ (`linear::complex_ldl`).
+    Ldl,
+    /// General pivoted complex LU (`sparse_lu::ComplexGpLu`).
+    Lu,
+}
 
 const ONE: Z = Z::new(1., 0.);
 
@@ -191,6 +213,7 @@ pub struct FeedbackBias {
 }
 
 pub(super) struct FrozenMatrix {
+    symbolic: crate::sparse_lu::ComplexSymbolicCache,
     pattern: CscPattern,
     conductance: Vec<f64>,
     capacitance: Vec<f64>,
@@ -317,6 +340,7 @@ impl FrozenMatrix {
             channel_slots.push(slots);
         }
         Ok(Self {
+            symbolic: Default::default(),
             pattern,
             conductance,
             capacitance,
@@ -329,12 +353,109 @@ impl FrozenMatrix {
     }
 
     fn noise_tails(&self, hz: f64) -> impl ExactSizeIterator<Item = Z> + '_ {
-        self.capacitance.iter().map(move |&c| {
-            Z::new(
-                0.,
-                crate::complex::product_tail(c, hz, std::f64::consts::TAU),
-            )
+        // The adjoint consumes one tail per CSC slot. Emit exact zeros
+        // between capacitive slots without evaluating compensated products.
+        let mut caps = self.cap_entries.iter().copied().peekable();
+        (0..self.capacitance.len()).map(move |k| {
+            if caps.next_if_eq(&k).is_some() {
+                Z::new(
+                    0.,
+                    crate::complex::product_tail(self.capacitance[k], hz, std::f64::consts::TAU),
+                )
+            } else {
+                Z::default()
+            }
         })
+    }
+
+    /// True when this frozen matrix is a candidate for the non-conjugate
+    /// complex-symmetric LDLᵀ fast path: structurally symmetric MNA pattern,
+    /// numerically symmetric `G` and `C`, and no asymmetric overlays
+    /// (channel scattering, transmission-line delays, DC inductor chords).
+    /// Returning `false` here steers the outer solver to the general complex
+    /// LU so an active transconductance never mis-dispatches.
+    pub(super) fn is_complex_symmetric_candidate(&self) -> bool {
+        if !self.channel_slots.iter().all(|s| s.is_empty())
+            || !self.line_delays.is_empty()
+            || !self.dc_chords.is_empty()
+        {
+            return false;
+        }
+        let n = self.pattern.n;
+        let col_ptr = &self.pattern.col_ptr;
+        let row_idx = &self.pattern.row_idx;
+        // Numeric symmetry: for each (row=i, col=j) look up (row=j, col=i)
+        // and verify the stamp values match exactly in both `G` and `C`.
+        for j in 0..n {
+            for k in col_ptr[j]..col_ptr[j + 1] {
+                let i = row_idx[k];
+                if i == j {
+                    continue;
+                }
+                let mirror = col_ptr[i]..col_ptr[i + 1];
+                let Ok(off) = row_idx[mirror.clone()].binary_search(&j) else {
+                    return false;
+                };
+                let k2 = mirror.start + off;
+                if self.conductance[k] != self.conductance[k2]
+                    || self.capacitance[k] != self.capacitance[k2]
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Build the one-shot complex-symmetric symbolic plan reused across
+    /// every frequency of a sweep. Returns `None` when the pattern is
+    /// rejected — the caller must fall back to unsymmetric complex LU.
+    pub(super) fn complex_sym_plan(&self) -> Option<Arc<ComplexSymPlan>> {
+        if !self.is_complex_symmetric_candidate() {
+            return None;
+        }
+        ComplexSymPlan::build_interior(self.pattern.n, &self.pattern.col_ptr, &self.pattern.row_idx)
+            .ok()
+    }
+
+    /// Fail-closed factor + solve of `A(hz) · x = rhs` via
+    /// non-conjugate complex symmetric LDLᵀ. Returns `Ok(None)` when the
+    /// symmetric path is not applicable or hit a singular / non-finite
+    /// pivot so the caller can retry with the general complex LU; the
+    /// numeric contract matches `ComplexGpLu` to within `< 1e-13`.
+    pub(super) fn try_symmetric_complex_solve(
+        &self,
+        hz: f64,
+        rhs: &[Z],
+    ) -> Result<Option<Vec<Z>>> {
+        if !hz.is_finite() || hz < 0. {
+            return Err(error("frequency must be finite and nonnegative"));
+        }
+        if rhs.len() != self.pattern.n {
+            return Err(error("rhs length mismatch for complex symmetric solve"));
+        }
+        let Some(plan) = self.complex_sym_plan() else {
+            return Ok(None);
+        };
+        let omega = hz * std::f64::consts::TAU;
+        let values: Vec<Z> = self
+            .conductance
+            .iter()
+            .zip(&self.capacitance)
+            .map(|(&g, &c)| Z::new(g, c * omega))
+            .collect();
+        let mut ws = ComplexLdlWorkspace::new(&plan);
+        if plan.factor_into(&values, &mut ws).is_err() {
+            return Ok(None);
+        }
+        let mut x = rhs.to_vec();
+        if plan.apply_into(&ws, &mut x).is_err() {
+            return Ok(None);
+        }
+        if !x.iter().all(|z| z.is_finite()) {
+            return Ok(None);
+        }
+        Ok(Some(x))
     }
 
     // Plain transpose contraction with the very same C used to factor G+jωC.
@@ -413,7 +534,7 @@ impl FrozenMatrix {
         &'a self,
         mut sample: impl FnMut(usize, f64, &ComplexGpLu, &mut [Z], &[Vec<Z>]) -> Result<T> + 'a,
     ) -> Result<impl FnMut(f64) -> Result<T> + 'a> {
-        let mut lane = self.lane(ComplexGpLu::analyze(&self.pattern)?);
+        let mut lane = self.lane(self.symbolic.workspace(&self.pattern)?);
         let mut i = 0;
         Ok(move |hz| {
             self.factor_at(&mut lane, hz)?;
@@ -442,6 +563,146 @@ impl FrozenMatrix {
     ) -> Result<Vec<T>> {
         self.frequency_sweep(workers)?
             .indexed_sweep(frequencies, |_, hz, lu, work, _| sample(hz, lu, work))
+    }
+
+    /// Parallel fail-closed LDLᵀ dispatch for the AC sweep path.
+    ///
+    /// Returns `Ok(None)` when the matrix is not a complex-symmetric
+    /// candidate or any lane hit a singular / non-finite pivot; the
+    /// caller then retries the whole sweep on the general complex LU.
+    /// Successful lanes are deterministic by construction — plan
+    /// factorisation and solve both have fixed op order — so bit-exact
+    /// output across `workers = 1..=20` is preserved.
+    ///
+    /// `project` runs only once every frequency has been solved. A caller's
+    /// projection may count or accumulate, so a fallback must not have
+    /// invoked it for points that the LU sweep will visit again.
+    ///
+    /// The solutions wait in memory only while the whole grid fits in
+    /// [`LDL_SWEEP_BUFFER_BYTES`]. A larger sweep first checks every frequency
+    /// without keeping its solution, then solves again while projecting. Both
+    /// ways run the same operations, so the budget never changes a bit.
+    pub(super) fn try_ldl_ac_sweep<T: Send>(
+        &self,
+        frequencies: &[f64],
+        rhs: &[Z],
+        workers: usize,
+        project: &(impl Fn(&mut AcPoint) -> T + Sync),
+    ) -> Result<Option<Vec<T>>> {
+        // Sensitivity, noise and port sweeps factor with LU. There is nothing
+        // to gain on a small system, so keep its phasors identical to theirs.
+        if rhs.len() <= crate::linear::DENSE_MAX {
+            return Ok(None);
+        }
+        self.ldl_ac_sweep_within(LDL_SWEEP_BUFFER_BYTES, frequencies, rhs, workers, project)
+    }
+
+    fn ldl_ac_sweep_within<T: Send>(
+        &self,
+        budget: usize,
+        frequencies: &[f64],
+        rhs: &[Z],
+        workers: usize,
+        project: &(impl Fn(&mut AcPoint) -> T + Sync),
+    ) -> Result<Option<Vec<T>>> {
+        let Some(plan) = self.complex_sym_plan() else {
+            return Ok(None);
+        };
+        if rhs.len() != self.pattern.n {
+            return Err(error("rhs length mismatch for complex symmetric solve"));
+        }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fallback = AtomicBool::new(false);
+        let chunks = frequencies.len().clamp(1, SWEEP_CHUNKS);
+        let lanes = workers.min(chunks).max(1);
+        let boundary = |len: usize, count: usize, i: usize| {
+            i * (len / count) + i.min(len % count)
+        };
+        // Each lane owns one contiguous, ascending range of the grid, with any
+        // buffered solutions packed end to end.
+        let n = rhs.len();
+        let buffered = n
+            .checked_mul(frequencies.len())
+            .and_then(|len| len.checked_mul(std::mem::size_of::<Z>()))
+            .is_some_and(|bytes| bytes <= budget);
+        struct Lane<T> {
+            ws: ComplexLdlWorkspace,
+            values: Vec<Z>,
+            solved: Vec<Z>,
+            projected: Vec<T>,
+        }
+        let mut rows: Vec<Lane<T>> = (0..lanes)
+            .map(|_| Lane {
+                ws: ComplexLdlWorkspace::new(&plan),
+                values: vec![Z::default(); self.conductance.len()],
+                solved: Vec::new(),
+                projected: Vec::new(),
+            })
+            .collect();
+        let grid = |lane: usize| {
+            let point = |lane| boundary(frequencies.len(), chunks, boundary(chunks, lanes, lane));
+            &frequencies[point(lane)..point(lane + 1)]
+        };
+        // Overwrite `x` with the solution at `hz`. False sends the sweep to LU.
+        let solve = |ws: &mut ComplexLdlWorkspace, values: &mut [Z], hz: f64, x: &mut [Z]| {
+            let omega = hz * std::f64::consts::TAU;
+            for (k, out) in values.iter_mut().enumerate() {
+                *out = Z::new(self.conductance[k], self.capacitance[k] * omega);
+            }
+            x.copy_from_slice(rhs);
+            plan.factor_into(values, ws).is_ok()
+                && ws.max_multiplier() <= LDL_SWEEP_MAX_MULTIPLIER
+                && plan.apply_into(ws, x).is_ok()
+                && x.iter().all(|z| z.is_finite())
+        };
+        parallel(&mut rows, lanes, 1, |lane_idx, lane| {
+            let grid = grid(lane_idx);
+            let kept = if buffered { grid.len() } else { 1 };
+            lane.solved = vec![Z::default(); kept * n];
+            for (i, &hz) in grid.iter().enumerate() {
+                let row = if buffered { i * n } else { 0 };
+                if fallback.load(Ordering::Relaxed)
+                    || !solve(&mut lane.ws, &mut lane.values, hz, &mut lane.solved[row..row + n])
+                {
+                    fallback.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+            Ok(())
+        })?;
+        if fallback.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        parallel(&mut rows, lanes, 1, |lane_idx, lane| {
+            let grid = grid(lane_idx);
+            lane.projected.reserve_exact(grid.len());
+            // One `AcPoint` per lane, as on the LU path. Callers of
+            // `map_ac_frequencies_ref` rely on its storage being reused.
+            let mut point = AcPoint {
+                frequency_hz: 0.,
+                x: Vec::with_capacity(n),
+            };
+            for (i, &hz) in grid.iter().enumerate() {
+                let row = if buffered { i * n } else { 0 };
+                let x = &mut lane.solved[row..row + n];
+                // The first pass already accepted this very computation.
+                if !buffered && !solve(&mut lane.ws, &mut lane.values, hz, x) {
+                    return Err(error(format!("AC solution at {hz} Hz did not repeat")));
+                }
+                point.frequency_hz = hz;
+                point.x.clear();
+                point.x.extend_from_slice(x);
+                lane.projected.push(project(&mut point));
+            }
+            lane.solved = Vec::new();
+            Ok(())
+        })?;
+        let mut result = Vec::with_capacity(frequencies.len());
+        for lane in rows {
+            result.extend(lane.projected);
+        }
+        debug_assert_eq!(result.len(), frequencies.len());
+        Ok(Some(result))
     }
 
     pub(super) fn sweep_with_workers<T: Send, W>(
@@ -504,7 +765,7 @@ impl FrequencySweep<'_> {
         while self.lanes.len() < lanes {
             let lu = match self.lanes.first() {
                 Some(first) => first.lu.new_workspace()?,
-                None => ComplexGpLu::analyze(&matrix.pattern)?,
+                None => matrix.symbolic.workspace(&matrix.pattern)?,
             };
             self.lanes.push(matrix.lane(lu));
         }
@@ -679,6 +940,44 @@ impl Circuit {
 
     /// Solve DC and positive normal frequencies in input order.
     /// Supply a nonzero deck AC excitation or name a source to override
+    /// Probe which complex factor path the symmetry of this circuit's AC
+    /// Jacobian admits, without actually running a sweep. Passive RC/RLC blocks
+    /// without asymmetric transconductance or scattering return `Ldl`;
+    /// anything with a `gm` source, transmission-line delay, DC chord or
+    /// nonzero wave channel falls back to `Lu` so determinism is preserved.
+    pub fn ac_dispatch_kind(&self, backend: &Backend) -> Result<AcDispatchKind> {
+        self.with_lti(backend, |_, _, matrix| {
+            Ok(if matrix.is_complex_symmetric_candidate() {
+                AcDispatchKind::Ldl
+            } else {
+                AcDispatchKind::Lu
+            })
+        })
+    }
+
+    /// Solve one AC frequency via the non-conjugate complex-symmetric LDLᵀ
+    /// fast path, returning `Ok(None)` when the matrix is not a symmetric
+    /// candidate or the factorisation hits a fail-closed pivot — the
+    /// caller is expected to retry with the general [`Self::map_ac_frequencies`]
+    /// path in that case. Preserves exact parity (`< 1e-13`) with the
+    /// complex LU and fixed per-frequency op order (`0 ULP` across
+    /// `1..=20` worker threads).
+    pub fn ac_solve_symmetric(
+        &self,
+        hz: f64,
+        source: Option<&str>,
+        backend: &Backend,
+    ) -> Result<Option<AcPoint>> {
+        let rhs = self.ac_rhs(source)?;
+        self.with_lti(backend, |_, _, matrix| {
+            if let Some(x) = matrix.try_symmetric_complex_solve(hz, &rhs)? {
+                Ok(Some(AcPoint { frequency_hz: hz, x }))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
     /// deck excitations with one unit phasor. The callback owns each solution.
     /// Use [`Self::map_ac_frequencies_ref`] for projections that can borrow it.
     pub fn map_ac_frequencies<T: Send>(
@@ -757,6 +1056,16 @@ impl Circuit {
             return Err(error("non-finite sum of AC excitations"));
         }
         let matrix = self.with_phase_sweep(backend, |_, _, matrix| Ok(matrix))?;
+        // Fail-closed LDLᵀ fast path. The symbolic probe rules out any
+        // Jacobian that carries a dc chord, transmission-line stamp or
+        // non-reciprocal transconductance, so the non-conjugate complex
+        // symmetric leaf is applicable at every frequency of the sweep,
+        // including DC. If any lane hits a singular pivot we drop the
+        // partial result and retry the whole sweep on the general
+        // complex LU below so the output stays numerically consistent.
+        if let Some(points) = matrix.try_ldl_ac_sweep(frequencies, &rhs, workers, &project)? {
+            return Ok(points);
+        }
         matrix.sweep_with_workers(
             frequencies,
             workers,
@@ -936,181 +1245,309 @@ impl Circuit {
         }
         self.with_phase_sweep(backend, |circuit, bias, matrix| {
             let ranking = top_k != 0 || group.is_some();
-            let mut groups = None;
             let mut labels = Vec::new();
             let sources = circuit.noise_at_bias(bias, ranking.then_some(&mut labels))?;
 
             // A scalar total needs no persistent native table or source labels.
             let scalar = frequencies.len() == 1 && !ranking;
-            let mut rows = Vec::new();
-            let mut result = Vec::with_capacity(frequencies.len());
-            let mut sweep = matrix.frequency_sweep(workers)?;
+            let mut rows: Vec<(Node, Node)> = Vec::new();
+            // Two-axis streaming plan.
+            //
+            // * Axis 1 — frequency partition into at most `SWEEP_CHUNKS`
+            //   logical ranges. For native circuits this is the
+            //   descriptor-ordered `NoiseStreamPlan::freq_chunks`. The
+            //   count never collapses with the native source population
+            //   (the old `frequencies.chunks(chunk_len)` collapsed to one
+            //   point per outer chunk at ~50 k / 524 k / 1 M sources).
+            //   Non-native circuits take the same `min(n_freqs, 20)`
+            //   partition so the outer-lane dispatch still sees every
+            //   lane even when no native density tape is needed.
+            // * Axis 2 — inside each coarse range, sub-partition on the
+            //   descriptor-ordered native density tape so the live
+            //   working tape stays within `TAPE_BUDGET_BYTES` (8 MiB).
+            //   Non-native sweeps use `chunk_len = usize::MAX` and run
+            //   each coarse range in one pass.
+            let stream_plan = circuit.noise_stream_plan(frequencies.len());
+            let axis1 = frequencies.len().clamp(1, SWEEP_CHUNKS);
+            let coarse_ranges: Vec<(usize, usize)> = match &stream_plan {
+                Some(plan) => {
+                    debug_assert_eq!(
+                        plan.freq_chunks().len(),
+                        axis1,
+                        "noise_stream plan must expose min(n_freqs, SWEEP_CHUNKS) chunks",
+                    );
+                    plan.freq_chunks().to_vec()
+                }
+                None => {
+                    let base = frequencies.len() / axis1;
+                    let rem = frequencies.len() % axis1;
+                    let mut ranges = Vec::with_capacity(axis1);
+                    let mut cursor = 0usize;
+                    for c in 0..axis1 {
+                        let len = base + usize::from(c < rem);
+                        ranges.push((cursor, cursor + len));
+                        cursor += len;
+                    }
+                    ranges
+                }
+            };
             let chunk_len = circuit.noise_chunk_len();
-            for chunk in frequencies.chunks(chunk_len) {
-                // Only the native tapes need a strictly increasing grid. Keep
-                // the requested order (including repeats) for the matrix sweep.
-                let sorted = (chunk_len != usize::MAX && !chunk.is_sorted_by(|a, b| a < b))
-                    .then(|| {
-                        let mut grid = chunk.to_vec();
-                        grid.sort_unstable_by(f64::total_cmp);
-                        grid.dedup();
-                        grid
-                    });
-                let native = if scalar {
-                    Vec::new()
-                } else {
-                    circuit.record_noise_tapes(bias, sorted.as_deref().unwrap_or(chunk), workers)?
-                };
-                if result.is_empty() {
-                    for (instance, tape) in native.iter().enumerate() {
-                        for (src, (name, p, n)) in tape.sources().iter().enumerate() {
-                            rows.push((circuit.noise_tape_row(*p), circuit.noise_tape_row(*n)));
-                            if ranking {
-                                labels.push(format!("osdi[{instance}].{name}[{src}]").into());
-                            }
+
+            // Bootstrap descriptor-ordered source rows and labels from a
+            // single reference frequency. Tape structure (source names,
+            // p/n rows, drain-gate presence) is invariant across
+            // frequencies for a fixed bias, so one probe is enough even
+            // when the live sub-chunk collapses to `chunk_len == 1`.
+            // Every outer lane then sees the same descriptor layout.
+            if !scalar {
+                let probe = circuit.record_noise_tapes(bias, &frequencies[..1], workers)?;
+                for (instance, tape) in probe.iter().enumerate() {
+                    for (src, (name, p, n)) in tape.sources().iter().enumerate() {
+                        rows.push((circuit.noise_tape_row(*p), circuit.noise_tape_row(*n)));
+                        if ranking {
+                            labels.push(format!("osdi[{instance}].{name}[{src}]").into());
                         }
-                    }
-                    if ranking {
-                        for (i, t) in native.iter().enumerate() {
-                            if t.drain_gate.is_some() {
-                                labels.push(format!("osdi[{i}].corl").into());
-                            }
-                        }
-                        labels.extend(
-                            (0..circuit.channels.len()).map(|i| format!("channel[{i}]").into()),
-                        );
                     }
                 }
-                if let Some(keys) = group.take() {
-                    let keys = keys(&labels).map_err(error)?;
-                    if keys.len() != labels.len() {
-                        return Err(error("missing noise group keys"));
+                if ranking {
+                    for (i, t) in probe.iter().enumerate() {
+                        if t.drain_gate.is_some() {
+                            labels.push(format!("osdi[{i}].corl").into());
+                        }
                     }
-                    groups = Some(NoiseGroups::new(keys));
+                    labels.extend(
+                        (0..circuit.channels.len()).map(|i| format!("channel[{i}]").into()),
+                    );
                 }
-                let (names, slots) = groups.as_ref()
-                    .map_or((&labels, None), |g| (&g.names, Some(&g.slot)));
-                result.extend(sweep.run(
-                    chunk,
-                    || Ok(NoiseAdjointScratch::new(selector.len())),
-                    |scratch, index, hz, lane| {
-                        let SweepLane { lu, work, scattering, .. } = lane;
-                        let h = scratch.solve(lu, matrix.noise_tails(hz), &selector, work)?;
-                        let transfer =
-                            |p, n| noise_weight(h, p).difference(noise_weight(h, n)).power();
-                        let mut contributions: Vec<_> = if slots.is_some() {
-                            (0..names.len()).map(|i| (i, 0.)).collect()
-                        } else {
-                            Vec::new()
-                        };
-                        let mut next = 0;
-                        let mut add = |value: f64| {
-                            if let Some(slots) = slots {
-                                contributions[slots[next]].1 += value;
-                                next += 1;
-                            } else if ranking {
-                                contributions.push((contributions.len(), value));
-                            }
-                        };
-                        let mut contribute = |p, n, density| {
-                            let power = transfer(p, n).weighted(density).value();
-                            add(power);
-                            power
-                        };
-                        let mut power: f64 = sources
-                            .iter()
-                            .map(|src| Ok(contribute(src.p, src.n, src.density(hz)?)))
-                            .sum::<Result<f64>>()?;
-                        // The streaming native kernel materializes |H|². Use it only
-                        // when every possible row difference can be squared directly.
-                        let (scalar_tapes, scalar_rows);
-                        let (native, rows) = if scalar && chunk_len != usize::MAX
-                            && !h.iter().all(ComplexSum::direct_power_range)
-                        {
-                            scalar_tapes = circuit.record_noise_tapes(bias, chunk, workers)?;
-                            scalar_rows = scalar_tapes.iter().flat_map(|tape| tape.sources())
-                                .map(|(_, p, n)| (circuit.noise_tape_row(*p), circuit.noise_tape_row(*n)))
-                                .collect::<Vec<_>>();
-                            (&scalar_tapes, &scalar_rows)
-                        } else {
-                            (&native, &rows)
-                        };
-                        power = if scalar && native.is_empty() {
-                            circuit.native_noise_power(power, bias, hz, |r| {
-                                noise_weight(h, circuit.noise_tape_row(r))
-                            })?
-                        } else {
-                            let tape_index = sorted.as_ref().map_or(index, |grid| {
-                                grid.partition_point(|&frequency| frequency < hz)
-                            });
-                            let psds = native
-                                .iter()
-                                .flat_map(|tape| tape.densities(tape_index).unwrap());
-                            power + rows.iter()
-                                .zip(psds)
-                                .map(|(&(p, n), &psd)| contribute(p, n, psd))
-                                .fold(0., |sum, power| sum + power)
-                        };
-                        for pair in native.iter().filter_map(|t| t.drain_gate) {
-                            let p = circuit.pair_transfer(pair, h, hz).norm2();
-                            add(p);
-                            power += p;
-                        }
-                        for (channel, s) in circuit.channels.iter().zip(scattering) {
-                            let modes = channel.noise_modes(s, circuit.core.temperature)?;
-                            let channel_power = modes
-                                .iter()
-                                .map(|m| wave_transfer(h, &channel.waves, m).norm2())
-                                .sum::<f64>();
-                            add(channel_power);
-                            power += channel_power;
-                        }
-                        let gain2 = transfer(input.0, input.1);
-                        if !power.is_finite() {
-                            return Err(error(format!("non-finite output noise PSD at {hz} Hz")));
-                        }
-                        if !gain2.is_positive_finite() {
-                            return Err(error(format!(
-                                "undefined noise input referral at {hz} Hz: zero or non-finite gain from {source}"
-                            )));
-                        }
-                        let input_psd = crate::complex::ScaledPower::from(power).ratio(gain2);
-                        if !input_psd.is_finite() {
-                            return Err(error(format!(
-                                "non-finite noise input referral for {source} at {hz} Hz"
-                            )));
-                        }
-                        let rank = |a: &(usize, f64), b: &(usize, f64)| {
-                            b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
-                        };
-                        if contributions.len() > top_k {
-                            contributions.select_nth_unstable_by(top_k, rank);
-                            contributions.truncate(top_k);
-                        }
-                        contributions.sort_unstable_by(rank);
-                        if slots.is_some() {
-                            let residual = power - contributions.iter().map(|x| x.1).sum::<f64>();
-                            let bound = (next + 1) as f64 * 8. * f64::EPSILON
-                                * power.max(f64::MIN_POSITIVE);
-                            if residual.abs() > bound || !residual.is_finite() {
-                                return Err(error("grouped noise exceeds rounding bound"));
-                            }
-                        }
-                        Ok(RankedNoisePoint {
-                            point: NoisePoint {
-                                frequency_hz: hz,
-                                output_psd: power,
-                                input_psd,
-                            },
-                            contributors: contributions
-                                .into_iter()
-                                .map(|(i, psd)| (names[i].clone(), psd))
-                                .collect(),
-                        })
-                    },
-                )?);
             }
-            Ok(result)
+            let groups = if let Some(keys) = group.take() {
+                let keys = keys(&labels).map_err(error)?;
+                if keys.len() != labels.len() {
+                    return Err(error("missing noise group keys"));
+                }
+                Some(NoiseGroups::new(keys))
+            } else {
+                None
+            };
+            let (names, slots): (&Vec<Arc<str>>, Option<&[usize]>) = groups
+                .as_ref()
+                .map_or((&labels, None), |g| (&g.names, Some(g.slot.as_slice())));
+
+            // Parallel outer-lane dispatch across `coarse_ranges`. Each
+            // lane owns one `ComplexGpLu` and does 1 symbolic + numeric
+            // factor plus `len - 1` refactors across its assigned
+            // frequency range — the inner `.chunks(chunk_len)` loop
+            // only partitions the live native density tape, never the
+            // LU factor. So lanes NEVER collapse to 1T even when
+            // `chunk_len == 1` at the 524,289 / 1,000,000-source cliff.
+            let range_count = coarse_ranges.len();
+            let lanes = workers.min(range_count).max(1);
+            let boundary =
+                |len: usize, count: usize, i: usize| i * (len / count) + i.min(len % count);
+            let mut lane_outputs: Vec<Vec<(usize, RankedNoisePoint)>> =
+                (0..lanes).map(|_| Vec::new()).collect();
+            parallel(&mut lane_outputs, lanes, 1, |lane_idx, acc| {
+                let r_start = boundary(range_count, lanes, lane_idx);
+                let r_end = boundary(range_count, lanes, lane_idx + 1);
+                if r_start == r_end {
+                    return Ok(());
+                }
+                let assigned: usize = coarse_ranges[r_start..r_end]
+                    .iter()
+                    .map(|(a, b)| b - a)
+                    .sum();
+                acc.reserve(assigned);
+                let mut lane = matrix.lane(ComplexGpLu::analyze(&matrix.pattern)?);
+                let mut scratch = NoiseAdjointScratch::new(selector.len());
+                for &(fstart, fend) in &coarse_ranges[r_start..r_end] {
+                    // One full numeric factor at the first frequency of
+                    // the range; every subsequent `factor_at` refactors.
+                    lane.lu.start_frequency_chunk();
+                    let coarse_freqs = &frequencies[fstart..fend];
+                    let mut sub_start = 0usize;
+                    for sub_chunk in coarse_freqs.chunks(chunk_len) {
+                        // Only the native tapes need a strictly increasing
+                        // grid. Keep the requested order (including repeats)
+                        // for the matrix sweep.
+                        let sorted = (chunk_len != usize::MAX
+                            && !sub_chunk.is_sorted_by(|a, b| a < b))
+                        .then(|| {
+                            let mut grid = sub_chunk.to_vec();
+                            grid.sort_unstable_by(f64::total_cmp);
+                            grid.dedup();
+                            grid
+                        });
+                        let native = if scalar {
+                            Vec::new()
+                        } else {
+                            circuit.record_noise_tapes(
+                                bias,
+                                sorted.as_deref().unwrap_or(sub_chunk),
+                                1,
+                            )?
+                        };
+                        for (index, &hz) in sub_chunk.iter().enumerate() {
+                            matrix.factor_at(&mut lane, hz)?;
+                            let SweepLane { lu, work, scattering, .. } = &mut lane;
+                            let h = scratch.solve(
+                                lu,
+                                matrix.noise_tails(hz),
+                                &selector,
+                                work,
+                            )?;
+                            let transfer = |p, n| {
+                                noise_weight(h, p).difference(noise_weight(h, n)).power()
+                            };
+                            let mut contributions: Vec<_> = if slots.is_some() {
+                                (0..names.len()).map(|i| (i, 0.)).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let mut next = 0;
+                            let mut add = |value: f64| {
+                                if let Some(slots) = slots {
+                                    contributions[slots[next]].1 += value;
+                                    next += 1;
+                                } else if ranking {
+                                    contributions.push((contributions.len(), value));
+                                }
+                            };
+                            let mut contribute = |p, n, density| {
+                                let power = transfer(p, n).weighted(density).value();
+                                add(power);
+                                power
+                            };
+                            let mut power: f64 = sources
+                                .iter()
+                                .map(|src| Ok(contribute(src.p, src.n, src.density(hz)?)))
+                                .sum::<Result<f64>>()?;
+                            // The streaming native kernel materializes |H|².
+                            // Use it only when every possible row difference
+                            // can be squared directly.
+                            let (scalar_tapes, scalar_rows);
+                            let (native_ref, rows_ref) = if scalar
+                                && chunk_len != usize::MAX
+                                && !h.iter().all(ComplexSum::direct_power_range)
+                            {
+                                scalar_tapes =
+                                    circuit.record_noise_tapes(bias, sub_chunk, 1)?;
+                                scalar_rows = scalar_tapes
+                                    .iter()
+                                    .flat_map(|tape| tape.sources())
+                                    .map(|(_, p, n)| {
+                                        (
+                                            circuit.noise_tape_row(*p),
+                                            circuit.noise_tape_row(*n),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
+                                (&scalar_tapes, &scalar_rows)
+                            } else {
+                                (&native, &rows)
+                            };
+                            power = if scalar && native_ref.is_empty() {
+                                circuit.native_noise_power(power, bias, hz, |r| {
+                                    noise_weight(h, circuit.noise_tape_row(r))
+                                })?
+                            } else {
+                                let tape_index = sorted.as_ref().map_or(index, |grid| {
+                                    grid.partition_point(|&frequency| frequency < hz)
+                                });
+                                let psds = native_ref
+                                    .iter()
+                                    .flat_map(|tape| tape.densities(tape_index).unwrap());
+                                power
+                                    + rows_ref
+                                        .iter()
+                                        .zip(psds)
+                                        .map(|(&(p, n), &psd)| contribute(p, n, psd))
+                                        .fold(0., |sum, power| sum + power)
+                            };
+                            for pair in native_ref.iter().filter_map(|t| t.drain_gate) {
+                                let p = circuit.pair_transfer(pair, h, hz).norm2();
+                                add(p);
+                                power += p;
+                            }
+                            for (channel, s) in circuit.channels.iter().zip(scattering.iter()) {
+                                let modes =
+                                    channel.noise_modes(s, circuit.core.temperature)?;
+                                let channel_power = modes
+                                    .iter()
+                                    .map(|m| wave_transfer(h, &channel.waves, m).norm2())
+                                    .sum::<f64>();
+                                add(channel_power);
+                                power += channel_power;
+                            }
+                            let gain2 = transfer(input.0, input.1);
+                            if !power.is_finite() {
+                                return Err(error(format!(
+                                    "non-finite output noise PSD at {hz} Hz"
+                                )));
+                            }
+                            if !gain2.is_positive_finite() {
+                                return Err(error(format!(
+                                    "undefined noise input referral at {hz} Hz: zero or non-finite gain from {source}"
+                                )));
+                            }
+                            let input_psd =
+                                crate::complex::ScaledPower::from(power).ratio(gain2);
+                            if !input_psd.is_finite() {
+                                return Err(error(format!(
+                                    "non-finite noise input referral for {source} at {hz} Hz"
+                                )));
+                            }
+                            let rank = |a: &(usize, f64), b: &(usize, f64)| {
+                                b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
+                            };
+                            if contributions.len() > top_k {
+                                contributions.select_nth_unstable_by(top_k, rank);
+                                contributions.truncate(top_k);
+                            }
+                            contributions.sort_unstable_by(rank);
+                            if slots.is_some() {
+                                let residual =
+                                    power - contributions.iter().map(|x| x.1).sum::<f64>();
+                                let bound = (next + 1) as f64 * 8. * f64::EPSILON
+                                    * power.max(f64::MIN_POSITIVE);
+                                if residual.abs() > bound || !residual.is_finite() {
+                                    return Err(error(
+                                        "grouped noise exceeds rounding bound",
+                                    ));
+                                }
+                            }
+                            let point = RankedNoisePoint {
+                                point: NoisePoint {
+                                    frequency_hz: hz,
+                                    output_psd: power,
+                                    input_psd,
+                                },
+                                contributors: contributions
+                                    .into_iter()
+                                    .map(|(i, psd)| (names[i].clone(), psd))
+                                    .collect(),
+                            };
+                            acc.push((fstart + sub_start + index, point));
+                        }
+                        sub_start += sub_chunk.len();
+                    }
+                }
+                Ok(())
+            })?;
+
+            // Assemble the sweep in strict `0..frequencies.len()` order
+            // via each point's absolute-index slot, so
+            // `1T == 2T == 4T == 8T == 20T` holds bit-exactly.
+            let mut assembled: Vec<Option<RankedNoisePoint>> =
+                (0..frequencies.len()).map(|_| None).collect();
+            for lane_out in lane_outputs {
+                for (idx, point) in lane_out {
+                    assembled[idx] = Some(point);
+                }
+            }
+            Ok(assembled
+                .into_iter()
+                .map(|slot| slot.expect("noise lane produced every assigned frequency"))
+                .collect())
         })
     }
 
@@ -1153,26 +1590,51 @@ impl Circuit {
         Ok(())
     }
 
+    /// Total native OSDI noise-source population across every device arena,
+    /// or `0` when the matrix has no native osdi state. Used both by the
+    /// native density table sizer and by the two-axis streaming plan.
+    pub fn noise_source_count(&self) -> usize {
+        let workspace = self.workspace.lock().unwrap();
+        let Some(native) = &workspace.native else {
+            return 0;
+        };
+        let pool = native.pool.lock().unwrap();
+        pool.devices
+            .iter()
+            .map(|arena| arena.noise_source_count())
+            .sum()
+    }
+
     // Bound the live native density table to 8 MiB (or one frequency for
     // circuits larger than that). Reuse labels across batches of up to 256
     // frequencies. Non-native sweeps need no density table.
     fn noise_chunk_len(&self) -> usize {
-        let workspace = self.workspace.lock().unwrap();
-        let Some(native) = &workspace.native else {
+        let sources = self.noise_source_count();
+        if sources == 0 {
             return usize::MAX;
-        };
-        let sources: usize = native
-            .pool
-            .lock()
-            .unwrap()
-            .devices
-            .iter()
-            .map(|arena| arena.noise_source_count())
-            .sum();
+        }
         (1usize << 20)
             .checked_div(sources)
             .unwrap_or(usize::MAX)
             .clamp(1, 256)
+    }
+
+    /// Two-axis bounded-RAM sweep plan for the noise path. Returns `None`
+    /// for non-native matrices (no density table to bound) and for empty
+    /// frequency grids. The plan's `freq_chunks().len()` is always
+    /// `min(n_freqs, SWEEP_CHUNKS)`, independent of the noise-source
+    /// population — it never collapses at the 49,933 / 52,429 / 524,289 /
+    /// 1,000,000 source cliffs that the coupled `chunk_count` logic hit.
+    pub fn noise_stream_plan(&self, n_freqs: usize) -> Option<NoiseStreamPlan> {
+        if n_freqs == 0 {
+            return None;
+        }
+        let sources = self.noise_source_count();
+        if sources == 0 {
+            return None;
+        }
+        // One `f64` density per source per retained frequency sample.
+        NoiseStreamPlan::build(n_freqs, sources, std::mem::size_of::<f64>()).ok()
     }
 
     pub(super) fn noise_at_bias(
@@ -1607,6 +2069,100 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn ldl_sweep_over_its_buffer_budget_keeps_every_bit() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut deck = String::from("I1 0 n0 AC 1\n");
+        for i in 0..40 {
+            let j = i + 1;
+            deck += &format!("R{i} n{i} n{j} 10\nC{i} n{j} 0 1p\nG{i} n{j} 0 n{j} 0 1e-4\n");
+        }
+        let c = parse_netlist(&deck)?;
+        let rhs = c.ac_rhs(None)?;
+        let grid = test_grid();
+        c.with_lti(&Backend::Auto, |_, _, matrix| {
+            let full = rhs.len() * grid.len() * std::mem::size_of::<Z>();
+            let run = |budget, workers| -> Result<Vec<Vec<u64>>> {
+                let calls = AtomicUsize::new(0);
+                let points = matrix
+                    .ldl_ac_sweep_within(budget, &grid, &rhs, workers, &|p: &mut AcPoint| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        // Callers may take the storage.
+                        let x = std::mem::take(&mut p.x);
+                        let bits = x.iter().flat_map(|z| [z.re.to_bits(), z.im.to_bits()]);
+                        std::iter::once(p.frequency_hz.to_bits()).chain(bits).collect()
+                    })?
+                    .expect("LDL applies");
+                assert_eq!(calls.into_inner(), grid.len());
+                Ok(points)
+            };
+            let expected = run(full, 1)?;
+            for budget in [full, full - 1, 0] {
+                for workers in [1, 3, 20] {
+                    assert_eq!(run(budget, workers)?, expected, "{budget} B, {workers}T");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ldl_sweep_leaves_small_systems_and_unstable_pivots_to_lu() -> Result<()> {
+        // The source row next to a 1 mS node needs a multiplier of 1000.
+        for (drive, nodes, budgeted, public) in [
+            ("I1 0 n0 AC 1", 40, true, true),
+            ("I1 0 n0 AC 1", 4, true, false),
+            ("V1 in 0 AC 1\nRs in n0 1k", 40, false, false),
+        ] {
+            let mut deck = format!("{drive}\n");
+            for i in 0..nodes {
+                let j = i + 1;
+                deck += &format!("R{i} n{i} n{j} 10\nC{i} n{j} 0 1p\nRg{i} n{j} 0 10k\n");
+            }
+            let c = parse_netlist(&deck)?;
+            let rhs = c.ac_rhs(None)?;
+            let grid = test_grid();
+            let project = |p: &mut AcPoint| p.x.clone();
+            let (lu, ldl) = c.with_lti(&Backend::Auto, |_, _, matrix| {
+                assert!(matrix.is_complex_symmetric_candidate());
+                let ldl = matrix.ldl_ac_sweep_within(usize::MAX, &grid, &rhs, 1, &project)?;
+                assert_eq!(ldl.is_some(), budgeted, "{drive}, {nodes} nodes");
+                let used = matrix.try_ldl_ac_sweep(&grid, &rhs, 1, &project)?;
+                assert_eq!(used.is_some(), public, "{drive}, {nodes} nodes");
+                let lu = matrix.parallel_sweep(&grid, 1, |_, lu, work| {
+                    let mut x = rhs.clone();
+                    lu.solve(&mut x, work);
+                    Ok(x)
+                })?;
+                Ok((lu, ldl))
+            })?;
+            let swept = c.map_ac_frequencies(&grid, None, 1, &Backend::Auto, |p| p.x)?;
+            assert_eq!(swept, if public { ldl.unwrap() } else { lu.clone() });
+            for (a, b) in swept.iter().flatten().zip(lu.iter().flatten()) {
+                assert!((*a - *b).abs() <= 1e-12 * b.abs(), "{a:?} vs {b:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unbuffered_ldl_sweep_projects_nothing_before_falling_back() -> Result<()> {
+        // At the last frequency node `in` cannot eliminate the source row.
+        let c = parse_netlist("V1 in 0 AC 1\nR1 in 0 1e19\nR2 in a 1e19\nR3 a 0 1k\nC1 in a 1u")?;
+        let rhs = c.ac_rhs(None)?;
+        c.with_lti(&Backend::Auto, |_, _, matrix| {
+            for budget in [usize::MAX, 0] {
+                for workers in [1, 4] {
+                    let project = |_: &mut AcPoint| -> () { panic!("projected before the grid passed") };
+                    let grid = [1e6, 2e6, 3e6, 1e-20];
+                    let points = matrix.ldl_ac_sweep_within(budget, &grid, &rhs, workers, &project)?;
+                    assert!(points.is_none());
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn noise_bits(p: NoisePoint) -> [u64; 3] {
         [p.frequency_hz, p.output_psd, p.input_psd].map(f64::to_bits)
     }
@@ -1721,6 +2277,12 @@ mod tests {
             }
             assert!(!matrix.cap_entries.is_empty());
             assert!(matrix.cap_entries.len() < matrix.conductance.len());
+            for &hz in &grid {
+                for (tail, &cap) in matrix.noise_tails(hz).zip(&matrix.capacitance) {
+                    let expected = crate::complex::product_tail(cap, hz, std::f64::consts::TAU);
+                    assert_eq!(tail.im.to_bits(), expected.to_bits());
+                }
+            }
             let rhs = c.ac_rhs(None)?;
             let sample = |hz: f64, lane: &mut SweepLane| {
                 let mut x = rhs.clone();

@@ -2,7 +2,7 @@
 use super::*;
 use crate::circuit::sens::{ac_projection, project_draws, statistics};
 use crate::AcMismatchPolar;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// HB shares physical coordinates with AC. SIN sources use the HB card labels.
 pub use crate::AcMismatchParameter as HbMismatchParameter;
@@ -58,7 +58,7 @@ const DIODE_AXES: [&str; 5] = ["is", "vt", "cjo", "vj", "m"];
 pub(super) struct Columns<'a> {
     pub(super) axes: Option<&'a [HbMismatchParameter]>,
     pub(super) labels: Vec<(String, f64)>,
-    requested: HashMap<String, Vec<usize>>,
+    requested: BTreeMap<String, Vec<usize>>,
 }
 
 impl<'a> Columns<'a> {

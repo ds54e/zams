@@ -226,12 +226,23 @@ impl Circuit {
         )))
     }
 
-    pub(crate) fn snapshot_replay(&self, promoted: [bool; 2], condense: bool) -> Self {
+    pub(crate) fn snapshot_replay(
+        &self,
+        promoted: [bool; 2],
+        reduced_failures: u8,
+        reduced_newton: bool,
+        condense: bool,
+    ) -> Self {
         // A speculative solve can promote a small nonlinear system even if
         // both paths currently use dense LU. Keep that decision local while
         // retaining the original topology and native arena for rollback.
         if (self.core.g.dim() <= DENSE_MAX && self.traits().nonlinear())
             || promoted != self.workspace.lock().unwrap().sparse.dense_promoted
+            // Every reduced stage updates the fallback streak. Equal streaks at
+            // the branch point do not stay equal, so sharing would let a replay
+            // latch or unlatch the live trajectory.
+            || reduced_newton
+            || reduced_failures != self.reduced_failures()
             // Installing an earlier mark must leave live probe anchors intact.
             || self.affine_probe_limits(condense).is_some()
         {
@@ -282,7 +293,13 @@ impl Circuit {
         // matching. Keep the compact schedule for the frozen normal matrix,
         // but force a complete numeric load before it can solve again.
         w.stage_tangent = None;
+        let failures = w.reduced_failures;
         w.reset_reduced();
+        if preserve_untouched {
+            // A rejected step continues the same trajectory. Restored
+            // snapshots install their own streak instead.
+            w.set_reduced_failures(failures);
+        }
         w.reduced_trial = None;
         w.invalidate_probes();
         w.sparse.invalidate_direct_solve();
@@ -321,9 +338,22 @@ impl Circuit {
         let mut w = self.workspace.lock().unwrap();
         w.sparse.set_dense_promoted(flags);
         if flags[0] {
-            w.condense = None;
+            w.drop_condense();
         }
         w.sparse.drop_promoted_patterns();
+    }
+
+    /// Consecutive reduced fallbacks. Like the promotion flags, they select the
+    /// arithmetic of later stages and must follow the accepted trajectory.
+    pub(crate) fn reduced_failures(&self) -> u8 {
+        self.workspace.lock().unwrap().reduced_failures
+    }
+
+    pub(crate) fn set_reduced_failures(&self, failures: u8) {
+        self.workspace
+            .lock()
+            .unwrap()
+            .set_reduced_failures(failures);
     }
 
     pub(crate) fn prepare_branch(&self, osdi_workers: usize) {

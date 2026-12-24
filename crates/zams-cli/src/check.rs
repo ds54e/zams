@@ -20,6 +20,7 @@ use zams_solve::{
 };
 
 mod erc;
+mod si;
 mod sta_paths;
 
 const HELP: &str = r#"Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]

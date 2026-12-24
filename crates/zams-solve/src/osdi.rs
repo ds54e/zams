@@ -6493,6 +6493,9 @@ struct BypassCache {
 struct BypassSlot {
     start: usize,
     end: usize,
+    // Offsets of JR and JQ from `start`. The folded JR + k*JQ follows.
+    jr: usize,
+    jq: usize,
     eligible: bool,
     time_independent: bool,
     time_bits: u64,
@@ -6537,11 +6540,15 @@ impl BypassCache {
             .map(|(a, layout)| {
                 let start = end;
                 // v, f, q, two affine outputs, zero limiter RHS, JR, JQ and JR+k*JQ.
-                end += 6 * a.active_nodes() + 3 * a.scatter().jacobian.len();
+                let jr = 6 * a.active_nodes();
+                let jq = jr + a.scatter().jacobian.len();
+                end += jq + 2 * a.scatter().jacobian.len();
                 let report = a.purity_report();
                 BypassSlot {
                     start,
                     end,
+                    jr,
+                    jq,
                     eligible: report.periodic_memoryless()
                         && report.limiter_replays
                         && report.charge_conserved
@@ -6739,18 +6746,16 @@ impl<'a> TangentSlice<'a> {
         slot.gmin = req.gmin.to_bits();
         slot.bound = out.bound_step;
         let n = out.f.len();
-        let (data, jac) = self.values.split_at_mut(6 * n);
-        let (v, rest) = data.split_at_mut(n);
-        for (v, row) in v.iter_mut().zip(rows) {
+        debug_assert_eq!(6 * n, slot.jr);
+        let values = &mut *self.values;
+        for (v, row) in values[..n].iter_mut().zip(rows) {
             *v = req.x[row];
         }
         // Slice copies preserve the native bit patterns, including -0.
-        rest[..n].copy_from_slice(out.f);
-        rest[n..2 * n].copy_from_slice(out.q);
-        let (jr, rest) = jac.split_at_mut(out.jr.len());
-        let jq = &mut rest[..out.jq.len()];
-        jr.copy_from_slice(out.jr);
-        jq.copy_from_slice(out.jq);
+        values[n..2 * n].copy_from_slice(out.f);
+        values[2 * n..3 * n].copy_from_slice(out.q);
+        values[slot.jr..slot.jq].copy_from_slice(out.jr);
+        values[slot.jq..][..out.jq.len()].copy_from_slice(out.jq);
     }
 
     fn affine(
@@ -6764,9 +6769,10 @@ impl<'a> TangentSlice<'a> {
         slot.was_hit = request.mode.limit;
         slot.stateful_hit = false;
         let n = d.local.len();
-        let (rows, jac) = self.values.split_at_mut(6 * n);
-        let (split, folded) = jac.split_at_mut(2 * (jac.len() / 3));
-        let (jr, jq) = split.split_at(split.len() / 2);
+        let entries = slot.jq - slot.jr;
+        let (rows, jac) = self.values.split_at_mut(slot.jr);
+        let (split, folded) = jac.split_at_mut(2 * entries);
+        let (jr, jq) = split.split_at(entries);
         let (base, scratch) = rows[n..].split_at_mut(2 * n);
         let (work, zero) = scratch.split_at_mut(2 * n);
         let scatter = arena.scatter();
@@ -15907,6 +15913,60 @@ mod tests {
             stamp.lim_rhs_react = lq;
             device.capture([0.].into_iter(), &stamp);
             assert!(!device.reuse_newton_residual(d, &[0.]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bypass_capture_preserves_signed_zeros_at_fixed_offsets() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+        let p = b.node("p");
+        for _ in 0..2 {
+            b.add_osdi_instance("limiter", &[], &[], &[], &[p, GROUND], 27.)?;
+        }
+        let c = b.build()?;
+        let w = c.workspace.lock().unwrap();
+        let n = w.native.as_ref().unwrap();
+        let pool = n.pool.lock().unwrap();
+        let mut cache = BypassCache::new(&c.core, &pool.devices);
+        cache.values.fill(f64::NAN);
+        let stamp = zams_osdi::InstanceEvalOutput {
+            scatter: pool.devices[1].scatter(),
+            f: &[-0.],
+            q: &[1.],
+            jr: &[-0., 3., 0., -0.],
+            jq: &[4., -0., 0., 5.],
+            lim_rhs_resist: &[0.],
+            lim_rhs_react: &[0.],
+            limited: false,
+            bound_step: None,
+        };
+        let request = DeviceEvaluation {
+            trial: None,
+            latent: false,
+            x: &[-0.],
+            t: 0.,
+            flags: 0,
+            gmin: 0.,
+            mode: EvalMode::SAMPLE,
+            need_jacobian: true,
+            affine_stamp: false,
+            combined: None,
+        };
+        // Write the second device only. v, f, q, three scratch pairs worth
+        // of rows, then JR, JQ and the folded stamp.
+        let mut tangents = cache.prepare(None);
+        tangents.take(1);
+        tangents.capture(&n.devices[1], [0].into_iter(), &request, &stamp);
+        let start = cache.slots[1].start;
+        assert_eq!((start, cache.slots[1].end), (18, 36));
+        let mut written = vec![(0, -0.), (1, -0.), (2, 1.)];
+        written.extend((6..).zip([-0., 3., 0., -0., 4., -0., 0., 5.]));
+        for (i, v) in cache.values.iter().enumerate() {
+            match written.iter().find(|w| start + w.0 == i) {
+                Some((_, expected)) => assert_eq!(v.to_bits(), f64::to_bits(*expected), "{i}"),
+                None => assert!(v.is_nan(), "{i}"),
+            }
         }
         Ok(())
     }

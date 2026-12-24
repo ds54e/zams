@@ -324,7 +324,7 @@ impl Mos1 {
 
     // Integrate the depletion and inversion ramps and differentiate the same
     // terminal charges for transient, AC and periodic small-signal analysis.
-    fn gate_charge(
+    fn gate_charge<const JAC: bool>(
         &self,
         x: &[f64],
         (drain, source): (usize, usize),
@@ -381,21 +381,22 @@ impl Mos1 {
             + 0.5 * self.phi * depth * depth
             + (2. / 3.) * (weak - 0.25 * self.phi - mobile);
         out.q[1] += sign * c * qgb;
-        let cap = c * (depth + (2. / 3.) * (dw - dm));
-        if self.gamma == 0. {
-            pair(&mut out.jq, 1, 3, cap);
-        } else {
-            for (col, value) in [
-                (1, cap),
-                (drain, -cap * wd * (1. + body_d)),
-                (source, -cap * ws * (1. + body_s)),
-                (3, cap * (ws * body_s + wd * body_d)),
-            ] {
-                out.jq[4 + col] += value;
-                out.jq[12 + col] -= value;
+        if JAC {
+            let cap = c * (depth + (2. / 3.) * (dw - dm));
+            if self.gamma == 0. {
+                pair(&mut out.jq, 1, 3, cap);
+            } else {
+                for (col, value) in [
+                    (1, cap),
+                    (drain, -cap * wd * (1. + body_d)),
+                    (source, -cap * ws * (1. + body_s)),
+                    (3, cap * (ws * body_s + wd * body_d)),
+                ] {
+                    out.jq[4 + col] += value;
+                    out.jq[12 + col] -= value;
+                }
             }
         }
-
         let (s, ds, _) = ramp(u, 0.5 * span);
         if s == 0. {
             return;
@@ -431,6 +432,9 @@ impl Mos1 {
         for (i, (q, ci, cj)) in [drain, source].into_iter().zip(channel) {
             out.q[1] += sign * q;
             out.q[i] -= sign * q;
+            if !JAC {
+                continue;
+            }
             // Each endpoint has its own threshold and bulk derivative.
             for (col, value) in [
                 (drain, ci * (1. + body_d)),
@@ -882,7 +886,7 @@ impl DeviceEval for Mos1 {
     fn evaluate(&self, p: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
         let bias = self.bias(p.x);
         let channel = self.channel(bias.u, bias.vds);
-        self.stamp_bias(p.x, p.tran, bias, channel, out);
+        self.stamp_bias::<true>(p.x, p.tran, bias, channel, out);
         EvalFlags::default()
     }
 }
@@ -945,17 +949,22 @@ impl Mos1 {
             let lambda = group.each_ref().map(|(m, _, _)| m.lambda);
             let [current, gm, gds] = channel4(beta, lambda, b.map(|p| p.u), b.map(|p| p.vds));
             for (i, (m, x, out)) in group.iter_mut().enumerate() {
-                m.stamp_bias(x, tran, b[i], (current[i], gm[i], gds[i]), out);
+                m.stamp_bias::<true>(x, tran, b[i], (current[i], gm[i], gds[i]), out);
             }
         }
         for (m, x, out) in tail {
             let b = m.bias(x);
-            m.stamp_bias(x, tran, b, m.channel(b.u, b.vds), out);
+            m.stamp_bias::<true>(x, tran, b, m.channel(b.u, b.vds), out);
         }
     }
 
     #[inline]
-    fn resist(&self, x: &[f64], b: Bias, channel: (f64, f64, f64)) -> ([f64; 4], [f64; 16]) {
+    fn resist<const JAC: bool>(
+        &self,
+        x: &[f64],
+        b: Bias,
+        channel: (f64, f64, f64),
+    ) -> ([f64; 4], [f64; 16]) {
         let mut f = [0.; 4];
         let mut jf = [0.; 16];
         let sign = self.sign();
@@ -965,9 +974,11 @@ impl Mos1 {
             let gmb = gm * body;
             f[d] = sign * channel;
             f[s] = -f[d];
-            for (j, df) in [(d, gds), (1, gm), (s, -(gds + gm + gmb)), (3, gmb)] {
-                jf[4 * d + j] = df;
-                jf[4 * s + j] = -df;
+            if JAC {
+                for (j, df) in [(d, gds), (1, gm), (s, -(gds + gm + gmb)), (3, gmb)] {
+                    jf[4 * d + j] = df;
+                    jf[4 * s + j] = -df;
+                }
             }
         }
 
@@ -979,6 +990,8 @@ impl Mos1 {
             let v = sign * (x[3] - x[i]);
             let (current, conductance) = if v <= -3. * vt {
                 (-isat, 0.)
+            } else if isat == 0. {
+                (0., 0.)
             } else if v == 0. && isat > 0. {
                 // A source tied to its bulk has exp(0) = 1 exactly.
                 (isat * v, isat / vt)
@@ -987,7 +1000,9 @@ impl Mos1 {
                 (current, g)
             };
             f[i] -= sign * (current + gmin * v);
-            pair(&mut jf, i, 3, conductance + gmin);
+            if JAC {
+                pair(&mut jf, i, 3, conductance + gmin);
+            }
         }
         f[3] = -(f[0] + f[2]);
         (f, jf)
@@ -997,7 +1012,7 @@ impl Mos1 {
     pub(crate) fn resist_only(&self, x: &[f64; 4]) -> ([f64; 4], [f64; 16]) {
         debug_assert!(!self.has_nonlinear_charge());
         let bias = self.bias(x);
-        let (mut f, mut jf) = self.resist(x, bias, self.channel(bias.u, bias.vds));
+        let (mut f, mut jf) = self.resist::<true>(x, bias, self.channel(bias.u, bias.vds));
         if self.multiplier != 1. {
             for v in f.iter_mut().chain(&mut jf) {
                 *v *= self.multiplier;
@@ -1006,7 +1021,14 @@ impl Mos1 {
         (f, jf)
     }
 
-    fn stamp_bias(
+    // Physical flow consumes only terminal currents and charges. The
+    // Jacobian buffers in this scratch stamp are unspecified on return.
+    pub(crate) fn flow(&self, x: &[f64; 4], out: &mut LocalStamp) {
+        let b = self.bias(x);
+        self.stamp_bias::<false>(x, true, b, self.channel(b.u, b.vds), out);
+    }
+
+    fn stamp_bias<const JAC: bool>(
         &self,
         x: &[f64],
         tran: bool,
@@ -1014,7 +1036,13 @@ impl Mos1 {
         channel: (f64, f64, f64),
         out: &mut LocalStamp,
     ) {
-        out.clear(4);
+        out.dq_dt.clear();
+        out.q.resize(4, 0.);
+        out.q.fill(0.);
+        if JAC {
+            out.jq.resize(16, 0.);
+            out.jq.fill(0.);
+        }
         let sign = self.sign();
         let Bias {
             d,
@@ -1024,13 +1052,17 @@ impl Mos1 {
             body,
             u,
         } = b;
-        let (f, jf) = self.resist(x, b, channel);
-        out.f.copy_from_slice(&f);
-        out.jf.copy_from_slice(&jf);
+        let (f, jf) = self.resist::<JAC>(x, b, channel);
+        out.f.clear();
+        out.f.extend_from_slice(&f);
+        if JAC {
+            out.jf.clear();
+            out.jf.extend_from_slice(&jf);
+        }
         if self.cox != 0. {
             if tran || self.ac_charge_integrable() {
-                self.gate_charge(x, (d, s), von, body, out);
-            } else {
+                self.gate_charge::<JAC>(x, (d, s), von, body, out);
+            } else if JAC {
                 for (i, cap) in [d, s, 3].into_iter().zip(self.meyer(u, vds)) {
                     pair(&mut out.jq, 1, i, cap);
                 }
@@ -1044,16 +1076,30 @@ impl Mos1 {
             let q = cap * (x[1] - x[i]);
             out.q[1] += q;
             out.q[i] -= q;
-            pair(&mut out.jq, 1, i, cap);
+            if JAC {
+                pair(&mut out.jq, 1, i, cap);
+            }
         }
 
-        for i in [0, 2] {
-            let v = sign * (x[3] - x[i]);
-            let (q, cap) = depletion(v, self.cj, self.mj, self.pb, 0.5);
-            out.q[i] -= sign * q;
-            pair(&mut out.jq, i, 3, cap);
+        if self.cj != 0. {
+            for i in [0, 2] {
+                let v = sign * (x[3] - x[i]);
+                let (q, cap) = depletion(v, self.cj, self.mj, self.pb, 0.5);
+                out.q[i] -= sign * q;
+                if JAC {
+                    pair(&mut out.jq, i, 3, cap);
+                }
+            }
         }
         out.q[3] = -(out.q[0] + out.q[1] + out.q[2]);
+        if !JAC {
+            if self.multiplier != 1. {
+                for value in out.f.iter_mut().chain(&mut out.q) {
+                    *value *= self.multiplier;
+                }
+            }
+            return;
+        }
         out.scale(self.multiplier);
         // Invalid operations may choose different NaN signs and payloads
         // in packed and scalar arithmetic. Canonicalize at the stamp boundary.
@@ -1070,6 +1116,41 @@ impl Mos1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mos1_flow_matches_full_stamp_with_reused_scratch() {
+        let mut flow = LocalStamp::default();
+        for kind in [MosType::Nmos, MosType::Pmos] {
+            let mut m = Mos1::new(kind, Node(0), Node(1), Node(2), Node(3));
+            m.multiplier = 3.;
+            m.gmin = 1e-12;
+            m.cox = 1e-3;
+            m.gamma = 0.3;
+            for (isat, js, cj) in [(0., 0., 0.), (1e-14, 0., 1e-15), (0., 0.01, 0.)] {
+                m.isat = isat;
+                m.js = js;
+                m.ad = 1e-12;
+                m.asrc = 2e-12;
+                m.cj = cj;
+                for x in [
+                    [1., 1.4, 0., 0.],
+                    [0., 1.2, 0.5, 0.1],
+                    [0., 0., 1., 1.],
+                    [0.2, 0.2, 0.2, 0.2],
+                ] {
+                    let mut full = LocalStamp::default();
+                    Mos1::evaluate_batch(&mut [(&m, x, &mut full)], true);
+                    m.flow(&x, &mut flow);
+                    assert!(flow.jf.is_empty() && flow.jq.is_empty());
+                    assert!(full.f.iter().chain(&full.q).map(|v| v.to_bits()).eq(flow
+                        .f
+                        .iter()
+                        .chain(&flow.q)
+                        .map(|v| v.to_bits())));
+                }
+            }
+        }
+    }
 
     #[test]
     fn transient_gate_charge_partials_across_reversal_and_inversion() {

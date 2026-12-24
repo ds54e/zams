@@ -394,7 +394,7 @@ fn main() -> ExitCode {
     let mut writer = if outcome::json() && !sim_csv {
         match reserve_stdout() {
             Ok(w) => Some(w),
-            Err(_) => return ExitCode::from(6),
+            Err(_) => return outcome::Exit::Output.code(),
         }
     } else {
         None
@@ -448,9 +448,9 @@ fn main() -> ExitCode {
                 if e.kind() != io::ErrorKind::BrokenPipe {
                     let _ = writeln!(io::stderr(), "zams: {e}");
                 }
-                return ExitCode::from(6);
+                return outcome::Exit::Output.code();
             }
         }
     }
-    ExitCode::from(outcome::report().exit as u8)
+    outcome::report().exit.code()
 }

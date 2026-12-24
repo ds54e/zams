@@ -576,7 +576,7 @@ impl AmdScratch {
     }
 }
 
-pub(super) fn amd(a: &CscPattern, matched: &[usize]) -> Vec<usize> {
+pub(crate) fn amd(a: &CscPattern, matched: &[usize]) -> Vec<usize> {
     let mut order = Vec::with_capacity(a.n);
     AmdScratch::default().order(a, 0..a.n, matched, &inverse(matched), &mut order);
     order

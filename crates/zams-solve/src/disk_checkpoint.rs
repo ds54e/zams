@@ -17,6 +17,7 @@ const PROBE_BIASES: u64 = u64::from_le_bytes(*b"PRBBIAS1");
 const UIC_START: &[u8; 8] = b"UICSTART";
 const FLOATING_JUMP: &[u8; 8] = b"FLTJUMP1";
 const DENSE_PROMOTION: &[u8; 8] = b"DNSPROM1";
+const REDUCED_FALLBACKS: &[u8; 8] = b"REDFALL1";
 const MX_CONTROL: &[u8; 8] = b"MXCTRL01";
 const MX_RESERVED: &[u8; 12] = &[0; 12];
 const REDUCED_STEPS: &[u8; 8] = b"REDSTEP1";
@@ -249,6 +250,10 @@ impl Simulator {
             for flag in cp.dense_promoted {
                 w.flag(flag);
             }
+        }
+        if cp.reduced_failures != 0 {
+            w.0.extend_from_slice(REDUCED_FALLBACKS);
+            w.word(cp.reduced_failures.into());
         }
         if self.reduced_step_control() {
             w.0.extend_from_slice(REDUCED_STEPS);
@@ -618,6 +623,16 @@ impl Simulator {
             [r.flag()?, r.flag()?]
         } else {
             [false; 2]
+        };
+        // Images without a fallback streak keep the original encoding.
+        cp.reduced_failures = if let Some(rest) = r.0.strip_prefix(REDUCED_FALLBACKS) {
+            r.0 = rest;
+            u8::try_from(r.word()?)
+                .ok()
+                .filter(|n| (1..=crate::circuit::REDUCED_FAILURE_LIMIT).contains(n))
+                .ok_or_else(invalid)?
+        } else {
+            0
         };
         // A manual Newton override can have the same solver settings as
         // ax but use different LTE cutbacks. Keep legacy images untagged.

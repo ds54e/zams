@@ -28,3 +28,4 @@ docs/roadmap.md
 docs/schemas.md
 docs/sensitivity.md
 docs/sta-paths.md
+docs/verification.md

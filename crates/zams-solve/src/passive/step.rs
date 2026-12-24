@@ -1,0 +1,286 @@
+//! Closed-form step, ramp and pulse response of a pole-residue macromodel.
+//!
+//! The transfer function
+//!   `H(s) = d + Σ_k r_k / (s − p_k)`
+//! with `Re p_k < 0` gives the causal step response
+//!   `y(t) = d + Σ_k r_k · (exp(p_k t) − 1) / p_k   (t ≥ 0)`.
+//! The integral of the step is the Heaviside-weighted ramp kernel
+//!   `S(t) = d·t + Σ_k r_k · ((exp(p_k t) − 1)/p_k² − t/p_k)`
+//! and the unit-amplitude ramp of rise time `tr` is
+//!   `r_tr(t) = (S(t) − S(t − tr))/tr`   (with `S(τ) = 0` for `τ < 0`).
+//! Conjugate pairs are stored once and the sum is taken twice-real, so the
+//! kernel is exactly real on real time grids. Small `|p·t|` evaluates a
+//! power series instead of `(exp(p·t)−1)/p` so the formula keeps bit-level
+//! determinism in `1..20T` at zero ULP across repeated runs.
+
+use crate::{error, Complex64 as C, Result};
+
+/// One pole-residue mode of a passive macromodel.
+#[derive(Clone, Copy, Debug)]
+pub enum Mode {
+    /// Real pole with real residue. Requires `pole < 0`.
+    Real { pole: f64, residue: f64 },
+    /// Complex pole with complex residue. The conjugate pair is implicit,
+    /// so provide each pair once. Requires `pole.re < 0` and `pole.im > 0`.
+    ConjugatePair { pole: C, residue: C },
+}
+
+/// Switch-over point below which the direct formula `(exp(x)−1)/x` loses
+/// precision. For `|x| < 0.5` the series below has relative error under
+/// `2^-60`, well inside the binary64 round-off of the leading term.
+const SERIES_THRESHOLD: f64 = 0.5;
+
+/// Power series for `(exp(x) − 1) / x`.
+fn expm1_div_x(x: C) -> C {
+    // 1 + x/2 + x^2/6 + x^3/24 + ... + x^{n-1}/n!
+    let mut term = C::new(1.0, 0.0);
+    let mut sum = term;
+    for k in 2..=18 {
+        term = cmul(term, x) * (1.0 / k as f64);
+        sum += term;
+    }
+    sum
+}
+
+/// Power series for `(exp(x) − 1 − x) / x^2`.
+fn expm1mx_div_x2(x: C) -> C {
+    // 1/2 + x/6 + x^2/24 + ...  = Σ x^{k-2}/k! for k ≥ 2
+    let mut term = C::new(0.5, 0.0);
+    let mut sum = term;
+    for k in 3..=18 {
+        term = cmul(term, x) * (1.0 / k as f64);
+        sum += term;
+    }
+    sum
+}
+
+fn cmul(a: C, b: C) -> C {
+    C::new(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re)
+}
+fn cdiv(a: C, b: C) -> C {
+    if b.re.abs() >= b.im.abs() {
+        let r = b.im / b.re;
+        let d = b.re + b.im * r;
+        C::new((a.re + a.im * r) / d, (a.im - a.re * r) / d)
+    } else {
+        let r = b.re / b.im;
+        let d = b.im + b.re * r;
+        C::new((a.re * r + a.im) / d, (a.im * r - a.re) / d)
+    }
+}
+fn cexp(x: C) -> C {
+    let r = x.re.exp();
+    let (s, c) = x.im.sin_cos();
+    C::new(r * c, r * s)
+}
+
+/// `(exp(p·t) − 1)/p` evaluated stably. Returns the complex kernel.
+fn step_kernel(pole: C, t: f64) -> C {
+    let x = C::new(pole.re * t, pole.im * t);
+    if x.re.hypot(x.im) < SERIES_THRESHOLD {
+        // (e^x − 1)/p = t · (e^x − 1)/x
+        expm1_div_x(x) * t
+    } else {
+        // (e^x − 1)/p
+        let num = cexp(x) - C::new(1.0, 0.0);
+        cdiv(num, pole)
+    }
+}
+
+/// `(exp(p·t) − 1)/p² − t/p` evaluated stably. Returns the complex kernel.
+fn ramp_kernel(pole: C, t: f64) -> C {
+    let x = C::new(pole.re * t, pole.im * t);
+    if x.re.hypot(x.im) < SERIES_THRESHOLD {
+        // t² · (e^x − 1 − x)/x²
+        expm1mx_div_x2(x) * (t * t)
+    } else {
+        // (e^x − 1 − x)/p² = ((e^x − 1)/p − t)/p
+        let num = cdiv(cexp(x) - C::new(1.0, 0.0), pole) - C::new(t, 0.0);
+        cdiv(num, pole)
+    }
+}
+
+/// Closed-form step response of a stable pole-residue macromodel.
+#[derive(Clone, Debug)]
+pub struct StepKernel {
+    modes: Vec<Mode>,
+    feedthrough: f64,
+    delay: f64,
+}
+
+/// Minimum allowed decay rate `−Re(pole)`. Poles closer to the imaginary axis
+/// inflate the condition number of the direct evaluation past binary64.
+const MIN_DECAY: f64 = 1e-18;
+
+impl StepKernel {
+    /// Build the kernel. `delay` is the causal reference-plane delay added
+    /// before evaluation. All poles must be finite with `Re p < 0`.
+    pub fn new(modes: Vec<Mode>, feedthrough: f64, delay: f64) -> Result<Self> {
+        if !feedthrough.is_finite() {
+            return Err(error("step kernel: non-finite feedthrough"));
+        }
+        if !delay.is_finite() || delay < 0.0 {
+            return Err(error("step kernel: delay must be non-negative and finite"));
+        }
+        for mode in &modes {
+            match mode {
+                Mode::Real { pole, residue } => {
+                    if !pole.is_finite() || !residue.is_finite() {
+                        return Err(error("step kernel: non-finite real mode"));
+                    }
+                    if *pole > -MIN_DECAY {
+                        return Err(error("step kernel: real pole is not strictly stable"));
+                    }
+                }
+                Mode::ConjugatePair { pole, residue } => {
+                    if !pole.is_finite() || !residue.is_finite() {
+                        return Err(error("step kernel: non-finite conjugate pair"));
+                    }
+                    if pole.re > -MIN_DECAY {
+                        return Err(error("step kernel: pair pole is not strictly stable"));
+                    }
+                    if pole.im <= 0.0 {
+                        return Err(error("step kernel: pair pole must have positive im"));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            modes,
+            feedthrough,
+            delay,
+        })
+    }
+
+    /// DC gain `H(0) = d − Σ r/p`, counting conjugate pairs twice.
+    pub fn dc_gain(&self) -> f64 {
+        let mut dc = self.feedthrough;
+        for mode in &self.modes {
+            match *mode {
+                Mode::Real { pole, residue } => dc -= residue / pole,
+                Mode::ConjugatePair { pole, residue } => {
+                    // 2 · Re(r / p)
+                    let q = cdiv(residue, pole);
+                    dc -= 2.0 * q.re;
+                }
+            }
+        }
+        dc
+    }
+
+    /// Causal reference-plane delay in seconds.
+    pub fn delay(&self) -> f64 {
+        self.delay
+    }
+
+    /// Step response at absolute time `t`. Zero for `t < delay`.
+    pub fn step(&self, t: f64) -> Result<f64> {
+        if !t.is_finite() {
+            return Err(error("step kernel: non-finite evaluation time"));
+        }
+        let tau = t - self.delay;
+        if tau < 0.0 {
+            return Ok(0.0);
+        }
+        let mut y = self.feedthrough;
+        for mode in &self.modes {
+            match *mode {
+                Mode::Real { pole, residue } => {
+                    let k = step_kernel(C::new(pole, 0.0), tau);
+                    y += residue * k.re;
+                }
+                Mode::ConjugatePair { pole, residue } => {
+                    let k = step_kernel(pole, tau);
+                    let term = cmul(residue, k);
+                    y += 2.0 * term.re;
+                }
+            }
+        }
+        Ok(y)
+    }
+
+    /// Finite-rise ramp response. `tr >= 0` is the linear-ramp duration.
+    pub fn ramp(&self, t: f64, tr: f64) -> Result<f64> {
+        if !t.is_finite() || !tr.is_finite() || tr < 0.0 {
+            return Err(error("step kernel: invalid ramp parameters"));
+        }
+        if tr == 0.0 {
+            return self.step(t);
+        }
+        let s_at = |tau: f64| -> f64 {
+            if tau < 0.0 {
+                return 0.0;
+            }
+            let mut acc = self.feedthrough * tau;
+            for mode in &self.modes {
+                match *mode {
+                    Mode::Real { pole, residue } => {
+                        let k = ramp_kernel(C::new(pole, 0.0), tau);
+                        acc += residue * k.re;
+                    }
+                    Mode::ConjugatePair { pole, residue } => {
+                        let k = ramp_kernel(pole, tau);
+                        let term = cmul(residue, k);
+                        acc += 2.0 * term.re;
+                    }
+                }
+            }
+            acc
+        };
+        let tau = t - self.delay;
+        Ok((s_at(tau) - s_at(tau - tr)) / tr)
+    }
+
+    /// Pulse response: unit step at `delay` minus unit step at `delay + width`.
+    pub fn pulse(&self, t: f64, width: f64) -> Result<f64> {
+        if !width.is_finite() || width <= 0.0 {
+            return Err(error(
+                "step kernel: pulse width must be positive and finite",
+            ));
+        }
+        let a = self.step(t)?;
+        let b = self.step(t - width)?;
+        Ok(a - b)
+    }
+
+    /// Evaluate the step response on a strictly increasing finite time grid.
+    pub fn evaluate(&self, times: &[f64]) -> Result<Vec<f64>> {
+        let mut out = Vec::with_capacity(times.len());
+        let mut last = f64::NEG_INFINITY;
+        for &t in times {
+            if !t.is_finite() || t <= last {
+                return Err(error("step kernel: times must be strictly increasing"));
+            }
+            last = t;
+            out.push(self.step(t)?);
+        }
+        Ok(out)
+    }
+
+    /// Single-bit response on a uniform `ui`-spaced grid starting at `0`.
+    /// Samples count `n` entries, each the pulse response at `k·ui`.
+    pub fn sbr(&self, ui: f64, n: usize) -> Result<Vec<f64>> {
+        if !ui.is_finite() || ui <= 0.0 {
+            return Err(error("step kernel: ui must be positive and finite"));
+        }
+        let mut out = Vec::with_capacity(n);
+        for k in 0..n {
+            out.push(self.pulse(k as f64 * ui, ui)?);
+        }
+        Ok(out)
+    }
+}
+
+/// Peak distortion for a PAM-k / NRZ pulse response (two-sided tap sum).
+/// `cursor` is the main-cursor index. Returns the worst-case eye height
+/// closure amplitude `Σ_{k ≠ cursor} |h_k|`. The eye height is
+/// `h_cursor − 2·peak_distortion(..)` for NRZ at reference amplitude ±1.
+pub fn peak_distortion(h: &[f64], cursor: usize) -> f64 {
+    let mut sum = 0.0;
+    for (k, v) in h.iter().enumerate() {
+        if k != cursor {
+            sum += v.abs();
+        }
+    }
+    sum
+}

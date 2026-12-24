@@ -3,8 +3,11 @@ pub mod campaign;
 pub mod connect;
 pub mod cosim_config;
 pub mod env_compat;
+pub mod error_bars;
 pub mod fst;
 pub mod json_envelope;
+#[path = "cosim/map_v4.rs"]
+pub mod map_v4;
 pub mod numeric;
 mod paths;
 pub mod pdk_cards;

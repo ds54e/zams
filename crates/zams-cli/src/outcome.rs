@@ -17,6 +17,9 @@ pub(crate) enum Exit {
     Output = 6,
 }
 impl Exit {
+    pub fn code(self) -> std::process::ExitCode {
+        std::process::ExitCode::from(self as u8)
+    }
     pub fn from_code(code: Option<i32>) -> Self {
         match code {
             Some(0) => Self::Ok,

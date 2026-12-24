@@ -7,7 +7,7 @@ About 30% of capacity is reserved for fixes. Multi-rate acceleration is
 not scheduled. Pre-1.0 CLI, schemas and runner protocols may evolve freely
 to improve design clarity; no v1.0 freeze is scheduled yet.
 
-## Shipped release v0.20.0
+## Release v0.20.0
 
 [Large-scale LPTV analysis](../bench/m39.md) reaches 50,000 nodes.
 [Two-tone RF](../bench/m40.md) adds QPHB and QPNOISE, with a stability
@@ -15,7 +15,7 @@ guard for driven HB and QPHB. [Event-driven Poincaré shooting](../bench/m41.md)
 supports per-instance power and cycle energy. See the [release notes](../.github/release-notes/v0.20.0.md)
 for the 16 corrections after v0.19.0.
 
-## Shipped release v0.21.0
+## Release v0.21.0
 
 Mixed-signal timing signoff (`M42`/`M43`), all 13 post-release corrections
 from `v0.20.0` (`#847`–`#859`), and five release-wide numerical trust gates
@@ -43,7 +43,7 @@ See the [hybrid release notes](../.github/release-notes/v0.26.0.md) for the comb
 
 See the [hybrid release notes](../.github/release-notes/v0.28.0.md) for the combined v0.27.0, v0.27.1 and v0.28.0 features.
 
-## Previous release candidate v0.30.0
+## Release v0.30.0
 
 See the [hybrid release notes](../.github/release-notes/v0.30.0.md) for v0.29.0 variation and yield tools and v0.30.0 converter and noise analyses.
 

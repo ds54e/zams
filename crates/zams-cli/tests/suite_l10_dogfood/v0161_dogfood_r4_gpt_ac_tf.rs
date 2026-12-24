@@ -330,20 +330,17 @@ R2 b 0 100
     let c = Case::new(deck);
     let args = ["ac", "--netlist", "dut.sp", "--probe", "v(b)"];
     let winding = numeric_rows(&c.success(&args));
-    c.write(
-        "dut.sp",
-        &deck.replace("1m m=4", "250u").replace("L2 0.4", "L2 0.8"),
-    );
+    c.write("dut.sp", &deck.replace("1m m=4", "250u"));
     let control = numeric_rows(&c.success(&args));
     assert_eq!((winding.len(), control.len()), (3, 3));
     for (row, reference) in winding.iter().zip(control) {
         close(row[1], reference[1], 1e-14);
         close(row[2], reference[2], 1e-14);
     }
-    close(winding[0][1], 0.1755982, 5e-8);
-    close(winding[0][2], 0.1153838, 5e-8);
-    close(winding[1][1], 0.2362745, 5e-8);
-    close(winding[1][2], 0.05981211, 5e-9);
+    close(winding[0][1], 0.09324253, 5e-8);
+    close(winding[0][2], 0.05501955, 5e-8);
+    close(winding[1][1], 0.12394951, 5e-8);
+    close(winding[1][2], 0.0147630562, 5e-9);
 }
 
 #[test]
@@ -587,4 +584,52 @@ B1 a 0 V=2
             assert!(text.contains(label), "{text}");
         }
     }
+}
+
+#[test]
+fn k_with_m2_does_not_produce_indefinite_inductance() {
+    let deck = "* k m=2 regression
+V1 in 0 0 ac 1
+R1 in n1 100
+L1 n1 0 10u m=2
+L2 n2 0 10u m=2
+K1 L1 L2 0.8
+R2 n2 0 100
+.ac lin 1 1meg 1meg
+.print ac v(n2)
+.end
+";
+    let c = Case::new(deck);
+    let rows = numeric_rows(&c.success(&["ac", "--netlist", "dut.sp", "--probe", "v(n2)"]));
+    assert_eq!(rows.len(), 1);
+    let vmag = rows[0][1];
+    assert!(
+        vmag > 0. && vmag < 1.,
+        "secondary voltage {vmag} out of range"
+    );
+    c.write("dut.sp", &deck.replace("10u m=2", "5u"));
+    let flat = numeric_rows(&c.success(&["ac", "--netlist", "dut.sp", "--probe", "v(n2)"]));
+    close(rows[0][1], flat[0][1], 1e-14);
+    close(rows[0][2], flat[0][2], 1e-14);
+}
+
+#[test]
+fn subcircuit_x_m_parameter_scales_current() {
+    let deck = "* m= on X
+.subckt buf in out
+R1 in out 1k
+.ends
+X1 a b buf m=2
+V1 a 0 1
+R2 b 0 1
+.dc V1 1 1 1
+.print dc v(b) i(V1)
+.end
+";
+    let c = Case::new(deck);
+    let out = c.success(&["dc", "--netlist", "dut.sp", "--probe", "v(b)"]);
+    let rows = numeric_rows(&out);
+    assert_eq!(rows.len(), 1);
+    // Two parallel 1k branches drive the 1 ohm load: 1 / (500 + 1).
+    close(rows[0][1], 1. / 501., 1e-14);
 }

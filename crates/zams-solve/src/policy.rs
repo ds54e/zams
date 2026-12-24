@@ -1,0 +1,10 @@
+pub(crate) const HB_MAX_STEPS: usize = 32;
+pub(crate) const HB_MAX_HALVINGS: usize = 12;
+pub(crate) const HB_ARMIJO: f64 = 1e-4;
+pub(crate) const HB_GROWTH_TOL: f64 = 1e-9;
+pub(crate) const LDL_PIVOT_TOL: f64 = 1e-14;
+pub(crate) const PARTITION_MIN_N: usize = 100_000;
+pub(crate) const LU_PIVOT_TOL: f64 = 0.1;
+pub(crate) const LU_REPIVOT_ITER: usize = 4;
+pub(crate) const RELATIVE_LIMIT: f64 = 1e-2;
+pub(crate) const BACKWARD_LIMIT: f64 = 1e-10;

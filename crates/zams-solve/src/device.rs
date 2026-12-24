@@ -164,7 +164,12 @@ impl LocalStamp {
     }
 
     fn pair(&mut self, f: f64, g: f64, q: f64, c: f64) {
-        self.clear(2);
+        // Every pair entry is overwritten, including signed zeros.
+        self.dq_dt.clear();
+        self.f.resize(2, 0.);
+        self.q.resize(2, 0.);
+        self.jf.resize(4, 0.);
+        self.jq.resize(4, 0.);
         self.f.copy_from_slice(&[f, -f]);
         self.q.copy_from_slice(&[q, -q]);
         self.jf.copy_from_slice(&[g, -g, -g, g]);

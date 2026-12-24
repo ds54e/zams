@@ -24,6 +24,7 @@ pub struct PortableCheckpoint {
     uic_start: bool,
     floating_jump: Option<f64>,
     dense_promoted: [bool; 2],
+    reduced_failures: u8,
     // Only disk images replay limiter state. Portable branches exclude it.
     limiter_states: Option<Arc<[f64]>>,
     bound_step: f64,
@@ -134,6 +135,7 @@ impl PortableCheckpoint {
     ) -> Simulator {
         circuit.floating_jump = self.floating_jump;
         circuit.set_dense_promoted(self.dense_promoted);
+        circuit.set_reduced_failures(self.reduced_failures);
         circuit.transitions = self.transitions.clone();
         // The portable image stores driver values. Rebuild their derived index on attach.
         circuit.finish_input_edit();
@@ -175,6 +177,7 @@ impl PortableCheckpoint {
             reports: self.reports.iter().copied().collect::<PortReports>().into(),
             current_probes: self.probes.to_vec().into(),
             conservation_stats: self.conservation,
+            flight_record: crate::flight::FlightRecord::disabled(),
         }
     }
 }
@@ -392,6 +395,7 @@ impl Simulator {
             uic_start: self.time == 0. && self.config.uic,
             floating_jump: self.circuit.floating_jump,
             dense_promoted: self.circuit.dense_promoted(),
+            reduced_failures: self.circuit.reduced_failures(),
             // Keep the accepted limiter bits paired with a.tral. A dormant
             // device's last native bias can differ from the circuit endpoint.
             limiter_states: a
@@ -433,6 +437,11 @@ impl Simulator {
         tral: Option<crate::TralImage>,
     ) {
         circuit.prepare_branch(self.config.osdi_workers);
+        // This is still the same run. Independent workers start without one.
+        let flight_record = std::mem::replace(
+            &mut self.flight_record,
+            crate::flight::FlightRecord::disabled(),
+        );
         *self = cp.attach(
             circuit,
             self.config.clone(),
@@ -440,6 +449,7 @@ impl Simulator {
             self.lineage.clone(),
             tral,
         );
+        self.flight_record = flight_record;
     }
 
     /// The pool validates the root once per worker before dispatch.

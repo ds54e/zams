@@ -36,6 +36,8 @@ pub(super) struct Panel {
     pub values: Vec<f64>,
     lower_scratch: Vec<f64>,
     pub updated: usize,
+    /// Those within the static root, for telemetry.
+    pub root_updated: usize,
     pub ratio: f64,
 }
 
@@ -99,7 +101,7 @@ pub(super) struct FlatSolvePlan {
 }
 
 impl FlatSolvePlan {
-    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
 
     pub fn new(
         position: &[(usize, usize)],
@@ -159,6 +161,11 @@ impl FlatSolvePlan {
 impl PanelPattern {
     pub fn len(&self) -> usize {
         self.cols.len()
+    }
+    /// Pivot index of a column in this panel.
+    fn pivot(&self, p: usize) -> usize {
+        let c = &self.cols[p];
+        self.rows[c.start + c.diagonal]
     }
     pub fn sources(&self, p: usize) -> &[usize] {
         let c = &self.cols[p];
@@ -222,6 +229,7 @@ impl Panel {
             values: vec![0.; pattern.rows.len()],
             lower_scratch: Vec::new(),
             updated: 0,
+            root_updated: 0,
             ratio: 0.,
         }
     }
@@ -355,11 +363,16 @@ impl Panel {
         input: &[f64],
         partial: bool,
         changed: &[bool],
+        root: &std::ops::Range<usize>,
     ) {
         self.updated = 0;
+        self.root_updated = 0;
         for p in 0..self.pattern.len() {
             let dirty = !partial || changed[self.pattern.cols[p].original];
-            self.updated += usize::from(self.numeric(p, prev, pos, input, dirty));
+            if self.numeric(p, prev, pos, input, dirty) {
+                self.updated += 1;
+                self.root_updated += usize::from(root.contains(&self.pattern.pivot(p)));
+            }
         }
         self.minimum();
     }

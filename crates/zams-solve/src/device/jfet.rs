@@ -234,7 +234,7 @@ impl DeviceEval for Jfet {
         if self.kf == 0. {
             return Ok(vec![]);
         }
-        let id = self.channel(x).0 - self.gate(self.sign * (x[1] - x[0])).0;
+        let id = self.channel(x).0;
         let pwr = self.m * self.kf * exp(self.af * log(id.abs().max(1e-38)));
         Ok(vec![(
             self.nodes[0],
@@ -305,5 +305,43 @@ impl DeviceEval for Jfet {
             pair(&mut s.f, &mut s.jf, i, j, g * (p.x[i] - p.x[j]), g);
         }
         EvalFlags::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flicker_noise_uses_pure_channel_current() {
+        let nodes: Vec<Node> = (0..3).map(Node).collect();
+        let j = Jfet {
+            nodes: nodes.clone(),
+            series: vec![],
+            sign: 1.,
+            m: 1.,
+            t: 300.15,
+            beta: 1e-4,
+            vto: -2.,
+            lambda: 0.01,
+            b: 1.,
+            cubic: 0.,
+            isat: 1e-14,
+            vt: 0.025851999786435,
+            gmin: 1e-12,
+            kf: 1e-18,
+            af: 1.,
+            cgd: 0.,
+            cgs: 0.,
+            pb: 0.8,
+            fc: 0.5,
+        };
+        let x = [2., 0.5, 0.];
+        let sources = j.flicker_noise_sources(&x).unwrap();
+        assert_eq!(sources.len(), 1);
+        let id_channel = j.channel(&x).0;
+        assert!(id_channel > 0.);
+        let expected = j.m * j.kf * exp(j.af * log(id_channel.abs().max(1e-38)));
+        assert_eq!(sources[0].2.pwr.to_bits(), expected.to_bits());
     }
 }

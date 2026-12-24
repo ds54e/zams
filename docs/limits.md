@@ -24,7 +24,7 @@ reject `above` and startup voltage reads. `UNSUPPORTED_VAMS` exits 3.
 
 ## Transient `.ic` and `uic` on foundry OSDI MOS circuits
 
-Zams v0.21.0 recovers mixed-unit constraints when releasing DC `.ic` clamps
+Zams recovers mixed-unit constraints when releasing DC `.ic` clamps
 and refines failed jumps for floating or weakly grounded charge groups.
 The [startup tests](../crates/zams-solve/tests/suite_l5_version/v0160_ic_osdi_jump.rs) cover
 loaded and capless rings, coupled nodes and latches. If a jump needs local
@@ -80,6 +80,7 @@ change. The per-frequency lines report global estimates.
 and the worst accepted pivot error. The probes can miss combinations
 of errors, so this check cannot certify every entry of the final matrix.
 
+<a id="transient-startup-and-thermal-limits"></a>
 <a id="osdi-transient-and-thermal-limits-in-v0160"></a>
 
 ## Transient startup and thermal limits

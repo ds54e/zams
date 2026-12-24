@@ -28,10 +28,31 @@ fn simulator(deck: &str, ax: bool, workers: usize, h: f64) -> Result<Simulator> 
     )
 }
 
+// The hashes pin the reduced arithmetic. Check it independently against the
+// full, unreduced matrix so that a new hash cannot hide a wrong waveform.
+fn assert_tracks_unreduced(sim: &Simulator, body: &str, stop: f64, h: f64) -> Result<()> {
+    let mut full = simulator(body, false, 1, h)?;
+    full.advance(stop)?;
+    let worst = sim
+        .x
+        .iter()
+        .zip(&*full.x)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0., f64::max);
+    // The largest difference is 6e-12, in the RC chain.
+    assert!(
+        worst < 2e-11,
+        "reduced and full solutions differ by {worst:e}"
+    );
+    Ok(())
+}
+
 #[test]
 fn pex_baselines() -> Result<()> {
     // b5910187, fixed print steps. The digest includes the accepted time
     // and every MNA value, including unprobed interior rows, as raw bits.
+    // The DAC hash is from 44381e2c, which moved interiors of more than two
+    // rows from LU to the symmetric LDL factor. Forcing LU restores b5910187.
     for (deck, h, stop, rows, hash) in [
         (
             include_str!("../../../../tests/real_circuits/pex_chain/circuit.sp"),
@@ -52,7 +73,7 @@ fn pex_baselines() -> Result<()> {
             5e-11,
             62e-9,
             4,
-            0xcea9_6b86_c74f_9f32,
+            0x335b_8a36_cf80_e410,
         ),
     ] {
         let (_, body) = deck.split_once('\n').unwrap();
@@ -66,6 +87,7 @@ fn pex_baselines() -> Result<()> {
             "{}",
             deck.lines().next().unwrap()
         );
+        assert_tracks_unreduced(&sim, body, stop, h)?;
     }
     Ok(())
 }
@@ -99,12 +121,15 @@ fn fanout(nets: &[usize]) -> String {
 
 #[test]
 fn at_cap() -> Result<()> {
-    let mut sim = simulator(&fanout(&[256]), true, 1, 1e-10)?;
+    let deck = fanout(&[256]);
+    let mut sim = simulator(&deck, true, 1, 1e-10)?;
     sim.advance(2e-10)?;
     assert_eq!(sim.circuit.newton_timing().condensed_rows, 256);
     assert_eq!(sim.stats.last_linear.structural_nnz, 66_053);
-    assert_eq!(sim.trajectory_hash, 0x7f33_713a_f772_c0df); // b5910187
-    Ok(())
+    // The 256-row interior uses the symmetric LDL factor since 44381e2c.
+    // Forcing LU restores the hash of b5910187.
+    assert_eq!(sim.trajectory_hash, 0xc529_6812_4a91_bd17);
+    assert_tracks_unreduced(&sim, &deck, 2e-10, 1e-10)
 }
 
 #[test]

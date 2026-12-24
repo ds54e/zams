@@ -2,7 +2,7 @@
 //! cuts or sum order. General interiors use matched BTF ordering.
 use super::{Backend, Factorization, Factors, Matrix, Metrics};
 
-pub(super) const MIN_N: usize = 100_000;
+use crate::policy::PARTITION_MIN_N as MIN_N;
 const BLOCK: usize = 2048;
 const MAX_BORDER: usize = 1024;
 

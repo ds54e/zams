@@ -2,13 +2,11 @@
 use super::{error, is_fatal_osdi_error, Result, Spectrum, Z};
 use crate::api::AmsError;
 
-const MAX_STEPS: usize = 32;
-const MAX_HALVINGS: usize = 12;
+use crate::policy::{HB_ARMIJO as ARMIJO, HB_MAX_HALVINGS as MAX_HALVINGS, HB_MAX_STEPS as MAX_STEPS};
 // Five successive reductions below 0.1% indicate a plateau on a scale
 // where only 32 corrections are available. A good step resets the window.
 const STALL_WINDOW: usize = 5;
 const MIN_PROGRESS: f64 = 1e-3;
-const ARMIJO: f64 = 1e-4;
 
 /// Why a harmonic balance Newton correction could not make progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

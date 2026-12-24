@@ -12,6 +12,10 @@ use manifest::*;
 mod calc;
 #[path = "study/capture.rs"]
 mod capture;
+#[path = "study/equiv.rs"]
+mod equiv;
+#[path = "study/equiv_cli.rs"]
+mod equiv_cli;
 #[path = "study/reduce.rs"]
 mod reduce;
 #[path = "study/storage.rs"]
@@ -466,6 +470,9 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
         if cmd == "branches" {
             return branches::run(rest);
         }
+        if cmd == "equiv" {
+            return equiv_cli::run(rest);
+        }
     }
     if args.iter().any(|a| crate::help::is_help(a)) {
         writeln!(
@@ -571,7 +578,7 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
                 std::io::stderr(),
                 "study replay: trial mismatch for {name} point {point} run {run}"
             )?;
-            return Ok(ExitCode::FAILURE);
+            return Ok(crate::outcome::Exit::Fail.code());
         }
         writeln!(
             crate::outcome::stdout(),

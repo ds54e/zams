@@ -53,6 +53,9 @@ pub(crate) struct Symbolic {
     static_sizes: (usize, usize),
     levels: Vec<Vec<Arc<PanelPattern>>>,
     compact: Option<Arc<CompactPattern>>,
+    // Widest run of pivots at the end of a BTF block whose lower factor is
+    // completely dense. Telemetry only.
+    root: std::ops::Range<usize>,
     leaf: usize,
     // Only build the fallback ordering if a numeric pivot requires it.
     gp: OnceLock<Arc<super::GpSymbolic>>,
@@ -147,6 +150,50 @@ pub struct HelixLu {
     // These are candidates for a proof on the new stamp, never a blacklist.
     dc_rejections: [usize; 8],
     stats: LuStats,
+    // Successful static updates by number of recomputed root columns,
+    // since the last take_root_hist.
+    root_m_hist: [u64; 4],
+}
+
+/// Storage class of the current numeric factor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LuKind {
+    Compact,
+    Panel,
+    /// Pivoted Gilbert-Peierls fallback.
+    Gp,
+}
+
+impl LuKind {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Panel => "panel",
+            Self::Gp => "gp",
+        }
+    }
+}
+
+/// Size of the factor and of the dense root that ends its elimination.
+/// The root belongs to the static schedule, so a pivoted factor reports zero.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FactorShape {
+    pub(crate) kind: LuKind,
+    pub(crate) factor_nnz: usize,
+    pub(crate) root_width: usize,
+    /// Share of the exact update operations (one multiply and one subtract
+    /// per product) that write root columns. Zero without any updates.
+    pub(crate) root_flops_pct: f64,
+}
+
+/// Bucket of a recomputed root width: 0, 1..8, 8..64, and 64 or more.
+fn root_bucket(m: usize) -> usize {
+    match m {
+        0 => 0,
+        1..8 => 1,
+        8..64 => 2,
+        _ => 3,
+    }
 }
 
 // A prefix of the largest diagonal block is a forest of complete, independent
@@ -289,6 +336,32 @@ impl Symbolic {
             .iter()
             .zip(&self.row_perm)
             .all(|(&j, &i)| matched[j] == i)
+    }
+
+    // Each U entry (p, k) subtracts every multiplier below pivot p.
+    fn root_flops_pct(&self) -> f64 {
+        let column = |k: usize| {
+            let (l, p) = self.position[k];
+            self.levels[l][p / WIDTH].column(p % WIDTH)
+        };
+        let below = |k| {
+            let c = column(k);
+            c.rows.len() - c.diagonal - 1
+        };
+        let (mut total, mut root) = (0_u64, 0_u64);
+        for k in 0..self.perm.len() {
+            let c = column(k);
+            let work: usize = c.rows[..c.diagonal].iter().map(|&p| below(p)).sum();
+            total += work as u64;
+            if self.root.contains(&k) {
+                root += work as u64;
+            }
+        }
+        if total == 0 {
+            0.
+        } else {
+            100. * root as f64 / total as f64
+        }
     }
 
     fn new_panels(&self) -> Vec<Vec<Panel>> {
@@ -469,6 +542,22 @@ impl Symbolic {
                 let (l, p) = position[k];
                 levels[l][p / WIDTH].column(p % WIDTH)
             });
+        let mut root = 0..0;
+        let mut first = 0;
+        for &end in &block_ends {
+            let dense = (first..end)
+                .rev()
+                .take_while(|&k| {
+                    let (l, p) = position[k];
+                    let c = levels[l][p / WIDTH].column(p % WIDTH);
+                    c.rows.len() - c.diagonal == end - k
+                })
+                .count();
+            if dense >= root.len() {
+                root = end - dense..end;
+            }
+            first = end;
+        }
         let off_count = off_block.iter().map(Vec::len).sum();
         let fill = sizes.1.checked_sub(n).and_then(|u| sizes.0.checked_add(u));
         // Flatten in pivot order, independent of the panel partition.
@@ -517,6 +606,7 @@ impl Symbolic {
                 .map(|level| level.into_iter().map(Arc::new).collect())
                 .collect(),
             compact,
+            root,
             leaf,
             gp: OnceLock::new(),
             packed: OnceLock::new(),
@@ -914,6 +1004,7 @@ impl HelixLu {
             last_failed_col: None,
             dc_rejections: [NONE; 8],
             stats: LuStats::default(),
+            root_m_hist: [0; 4],
         }
     }
 
@@ -1491,6 +1582,8 @@ impl HelixLu {
         let mut sparse_update = columns.is_some();
         let mut ok = true;
         let mut updated = 0;
+        let mut root_updated = 0;
+        let root = &self.symbolic.root;
         let leaf = self.ratios.len() / 2;
         if let Some(plan) = &mut self.compact {
             // Compact plans require normal scales. Accumulate invalid input
@@ -1641,6 +1734,8 @@ impl HelixLu {
                 partial,
                 &self.symbolic.successors,
                 &self.symbolic.perm,
+                root,
+                &mut root_updated,
             );
             ok &= self.last_failed_col.is_none();
         } else if sparse_update {
@@ -1669,6 +1764,7 @@ impl HelixLu {
                     self.ratios[at] = m;
                 }
                 updated += 1;
+                root_updated += usize::from(root.contains(&k));
                 if !panel.lower_changed(p % WIDTH) {
                     continue;
                 }
@@ -1700,6 +1796,7 @@ impl HelixLu {
                                 &self.input,
                                 partial,
                                 &self.scaled_input_changed,
+                                root,
                             );
                         }
                     }
@@ -1709,6 +1806,7 @@ impl HelixLu {
                     self.ratios[panel.pattern.tree_index] = panel.ratio;
                     ok &= panel.ratio != 0.;
                     updated += panel.updated as u64;
+                    root_updated += panel.root_updated;
                 }
             }
             for l in trunk..self.levels.len() {
@@ -1723,6 +1821,7 @@ impl HelixLu {
                         &self.input,
                         partial,
                         &self.scaled_input_changed,
+                        root,
                     );
                     Ok(())
                 };
@@ -1737,6 +1836,7 @@ impl HelixLu {
                     self.ratios[panel.pattern.tree_index] = panel.ratio;
                     ok &= panel.ratio != 0.;
                     updated += panel.updated as u64;
+                    root_updated += panel.root_updated;
                 }
             }
         }
@@ -1753,6 +1853,7 @@ impl HelixLu {
                 self.stats.factor_calls += 1;
             } else {
                 self.stats.record_refactor(updated, n);
+                self.root_m_hist[root_bucket(root_updated)] += 1;
                 self.stats.updated_columns += updated;
             }
             Ok(true)
@@ -1905,6 +2006,7 @@ impl HelixLu {
         if changes.columns.is_empty() {
             self.same_static_input = true;
             self.stats.record_refactor(0, self.symbolic.pattern.n);
+            self.root_m_hist[root_bucket(0)] += 1;
             return Ok(());
         }
         self.numeric::<false>(
@@ -2179,6 +2281,36 @@ impl HelixLu {
     pub fn stats(&self) -> LuStats {
         self.stats
     }
+
+    pub(crate) fn take_root_hist(&mut self) -> [u64; 4] {
+        std::mem::take(&mut self.root_m_hist)
+    }
+
+    /// None until a factorization has succeeded.
+    pub(crate) fn shape(&self) -> Option<FactorShape> {
+        let s = &self.stats;
+        if s.nnz_l == 0 {
+            return None;
+        }
+        let kind = if self.fallback {
+            LuKind::Gp
+        } else if self.compact.is_some() {
+            LuKind::Compact
+        } else {
+            LuKind::Panel
+        };
+        let (root_width, root_flops_pct) = if kind == LuKind::Gp {
+            (0, 0.)
+        } else {
+            (self.symbolic.root.len(), self.symbolic.root_flops_pct())
+        };
+        Some(FactorShape {
+            kind,
+            factor_nnz: s.nnz_l + s.nnz_u + s.nnz_off_block - self.symbolic.perm.len(),
+            root_width,
+            root_flops_pct,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2228,6 +2360,80 @@ mod tests {
             a.n += width;
         }
         a
+    }
+
+    #[test]
+    fn root_shape_and_update_histogram_follow_the_dense_suffix() -> Result<()> {
+        // Dominant diagonal, so the static order never needs a retry.
+        let stamp = |a: &CscPattern| -> Vec<f64> {
+            (0..a.n)
+                .flat_map(|j| a.column(j).map(move |s| (j, s)))
+                .map(|(j, s)| {
+                    if a.row_idx[s] == j {
+                        2. * a.n as f64
+                    } else {
+                        1. + (s % 7) as f64 / 8.
+                    }
+                })
+                .collect()
+        };
+        // Independent dense blocks: the widest one is the root.
+        for (widths, kind, root) in [
+            (vec![3, 5, 1], LuKind::Compact, 5),
+            (vec![400], LuKind::Panel, 400),
+        ] {
+            let a = dense_blocks(widths.iter().copied());
+            let mut values = stamp(&a);
+            let mut lu = HelixLu::analyze(&a, &values, 1)?;
+            assert_eq!(lu.shape(), None);
+            lu.factor(&values)?;
+            let shape = lu.shape().unwrap();
+            assert_eq!((shape.kind, shape.root_width), (kind, root));
+            assert_eq!(
+                shape.factor_nnz,
+                widths.iter().map(|w| w * w).sum::<usize>()
+            );
+            // Dense width w: pivot p updates each later column below row p.
+            let brute = |w: usize| {
+                (0..w)
+                    .map(|k| (0..k).map(|p| w - 1 - p).sum::<usize>())
+                    .sum::<usize>()
+            };
+            let total: usize = widths.iter().map(|&w| brute(w)).sum();
+            let expected = 100. * brute(root) as f64 / total as f64;
+            assert_eq!(shape.root_flops_pct.to_bits(), expected.to_bits());
+
+            // A full factorization is not an update.
+            assert_eq!(lu.take_root_hist(), [0; 4]);
+            lu.refactor(&values)?;
+            assert_eq!(lu.take_root_hist(), [1, 0, 0, 0]);
+            // Recompute exactly the last `m` pivots of the root.
+            let end = lu.symbolic.root.end;
+            for (m, bucket) in [(1, 1), (7, 1), (8, 2), (63, 2), (64, 3), (400, 3)] {
+                if m > root {
+                    continue;
+                }
+                let j = lu.symbolic.perm[end - m];
+                for s in a.column(j) {
+                    values[s] *= 1. + 2_f64.powi(-20);
+                    // Keep every successor dirty even if L is only rescaled.
+                    if a.row_idx[s] != j {
+                        values[s] += 2_f64.powi(-10);
+                    }
+                }
+                lu.refactor(&values)?;
+                let mut expected = [0; 4];
+                expected[bucket] = 1;
+                assert_eq!(lu.take_root_hist(), expected, "width {root}, m = {m}");
+            }
+        }
+        // Without products there is nothing to attribute to the root.
+        let a = dense_blocks([1, 1].into_iter());
+        let mut lu = HelixLu::analyze(&a, &[1., 1.], 1)?;
+        lu.factor(&[1., 1.])?;
+        let shape = lu.shape().unwrap();
+        assert_eq!((shape.root_width, shape.root_flops_pct), (1, 0.));
+        Ok(())
     }
 
     const BOUNDARIES: [usize; 9] = [31, 32, 33, 63, 64, 65, 127, 128, 129];
@@ -2870,6 +3076,33 @@ mod tests {
             .solve_plan
             .prepare(&lu, &vec![-0.; n], &mut work, &mut reach));
         assert!(work.iter().all(|v| v.to_bits() == (-0_f64).to_bits()));
+        Ok(())
+    }
+
+    #[test]
+    fn scaled_dense_rhs_rejects_early_unless_products_underflow() -> Result<()> {
+        let n = 1024;
+        let a = dense_blocks(std::iter::repeat_n(1, n));
+        let mut lu = HelixLu::from_newton_plan(HelixLu::newton_plan(&a)?, 1);
+        lu.factor(&vec![1.; n])?;
+        lu.unit_scaling = false;
+        let mut reach = super::super::Reach::new(n);
+        for (scale, dense) in [(0.25, true), (2_f64.powi(-60), false)] {
+            lu.row_scale.fill(scale);
+            // The smaller scale rounds every product to a signed zero.
+            let rhs: Vec<_> = (0..n)
+                .map(|i| if i % 2 == 0 { 1e-310 } else { -1e-310 })
+                .collect();
+            let mut work = vec![f64::NAN; n];
+            let plan = &lu.symbolic.solve_plan;
+            assert_eq!(!plan.prepare(&lu, &rhs, &mut work, &mut reach), dense);
+            if dense {
+                assert!(work.iter().all(|v| v.is_nan()));
+                continue;
+            }
+            assert!(work.iter().all(|v| *v == 0.));
+            assert!(work.iter().any(|v| v.is_sign_negative()));
+        }
         Ok(())
     }
 
