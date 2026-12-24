@@ -2,6 +2,17 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.33.0] - 2026-12-25
+
+- **Numerical error bars.** `zams sim --error-bars` repeats a transient on a tolerance ladder and grades `.meas tran` results against one-sided or two-sided limits. A bar that reaches a limit is unresolved.
+- **Signal-integrity masks.** `zams check si` grades measured passivity, TDR, impedance and eye intervals from a JSON file.
+- **Studies.** `zams study center` steps a linearized worst-case-distance surrogate within a fixed budget. `zams study power-fsm` replays sampled rails through power-domain states and checks the expected final states.
+- **Touchstone.** Deck n-ports read and causally fit up to 64 ports instead of 32. `zams sp step` writes the step, ramp or pulse response of one scattering entry.
+- **Envelope metrics.** `zams rf --engine envlp` and `zams hb --envelope` report EVM, ACPR, AM/AM, AM/PM and occupied bandwidth, with optional EVM and ACPR limits.
+- **MAP v4.** Co-simulation pin maps with `schema_version` 4 add voltage snapshots and named supply rails. Isolation, hysteresis and four-state supplies are rejected. Version 3 maps still work.
+- **Delayed n-ports.** Adaptive transients continue through wave arrivals instead of stopping at the minimum step. Arrivals within rounding error of a breakpoint share its time point, and delayed averages keep constant waves constant over very short steps.
+- **Reliability.** Nested SPICE includes and subcircuits are counted before they expand. Plan, map, config and table readers reject named pipes and oversized files. Study locks and campaign manifests cannot be written above the size at which they can be read.
+
 ## [0.32.0] - 2026-12-25
 
 - **Waveform equivalence.** `zams study equiv` compares one signal from two recordings within voltage, time and glitch limits. RNM traces use zero-order hold, and `--autonomous metrics-only` compares period, jitter and harmonics of oscillators.
