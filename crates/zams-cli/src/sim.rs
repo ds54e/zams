@@ -98,7 +98,7 @@ With .option savecurrents, named branch currents supplement default or requested
 Native model paths in the deck and on the command line must point to trusted libraries.
 
 Transient solver options (omit on|off to enable a switch)
-  --preset cx|ax|mx        cx preserves defaults. Every preset prunes unobserved
+  --preset cx|ax|mx        Explicit presets prune unobserved
                            zero-current floating capacitor stubs. ax and mx also
                            fold parallel devices and enable reduced Newton.
                            ax defaults to TRAL off. mx selects SpiceTrap, liberal
@@ -755,6 +755,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     };
     flags.insert("info command".into(), "sim".into());
     let (solver_env, _) = check_solver_environment()?;
+    let explicit_preset = flags.contains_key("--preset");
     let (preset, fmax, tral_defaults) = apply_preset(&mut flags)?;
     let fast = match flags.remove("--accuracy").as_deref() {
         None => false,
@@ -859,8 +860,10 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     // DeckPlan only passes annotated extractions to the pin binder.
     // Inline TICER also needs the ordinary DSPF/SPEF branches.
-    // Every preset drops exact zero-current capacitor stubs. cx folds nothing.
-    let mut options = crate::front::TransientOptions::new(fold, fmax, workers, parasitics.clone());
+    // Keep the streaming parser unless a topology pass was requested.
+    let optimize = explicit_preset || fmax.is_some();
+    let optimizations = optimize
+        .then(|| crate::front::TransientOptions::new(fold, fmax, workers, parasitics.clone()));
     let mut plan = DeckPlan::new(&cards, &flags, parasitics)?;
     let mut shared_parse = load_start.map(|start| start.elapsed());
     let supports_tral = plan
@@ -903,30 +906,41 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         requests,
         declared: mut destinations,
     } = control::requests(&cards, &flags)?;
-    if preset == Preset::Mx {
-        // Lumping changes the circuit that auto inspects, so it needs
-        // an explicit request.
-        options.enable_mx_lumping(reduced_newton, profile);
-    }
-    let mut protected = Vec::new();
-    for probe in cli_probes.iter().chain(&card_probes) {
-        if let Some((p, n)) = differential(probe) {
-            protected.extend([Probe::Voltage(p.into()), Probe::Voltage(n.into())]);
-        } else {
-            protected.push(probe.clone());
+    let implicit_waveform = !explicit_probes
+        && !card_outputs.requested()
+        && requests.is_empty()
+        && crate::outcome::json()
+        && (flags.contains_key("--wave-out")
+            || (crate::outcome::active() && !crate::outcome::report().csv_files.is_empty()));
+    if let Some(mut options) = optimizations {
+        options.prune_stubs = explicit_preset;
+        if preset == Preset::Mx {
+            // Lumping changes the circuit that auto inspects, so it needs
+            // an explicit request.
+            options.enable_mx_lumping(reduced_newton, profile);
         }
+        let mut protected = Vec::new();
+        for probe in cli_probes.iter().chain(&card_probes) {
+            if let Some((p, n)) = differential(probe) {
+                protected.extend([Probe::Voltage(p.into()), Probe::Voltage(n.into())]);
+            } else {
+                protected.push(probe.clone());
+            }
+        }
+        for (_, name, _) in &cards.control.bindings {
+            protected.push(Probe::Voltage(name.clone()));
+        }
+        options.protect_outputs(
+            &protected,
+            card_outputs.has_wildcards()
+                || implicit_waveform
+                || (!requests.is_empty() && !explicit_probes),
+        );
+        if flags.contains_key("--noise-fmax") || plan.typed_ir().is_some() {
+            options.preserve_all();
+        }
+        plan.template.enable_optimizations(options)?;
     }
-    for (_, name, _) in &cards.control.bindings {
-        protected.push(Probe::Voltage(name.clone()));
-    }
-    options.protect_outputs(
-        &protected,
-        card_outputs.has_wildcards() || (!requests.is_empty() && !explicit_probes),
-    );
-    if flags.contains_key("--noise-fmax") || plan.typed_ir().is_some() {
-        options.preserve_all();
-    }
-    plan.template.enable_optimizations(options)?;
     let accepted_grid = match flags.get("--wave-grid").map(String::as_str) {
         Some(_) if !flags.contains_key("--wave-out") && requests.is_empty() => {
             return Err("--wave-grid requires --wave-out or --raw-out".into())
@@ -1050,7 +1064,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             configure_accuracy(&mut deck, fast, preset == Preset::Mx)?;
             let assertion = crate::soa::assess(&deck, crate::soa::Scope::Point(point))?;
             let mut reduced_fmax = None;
-            let stats = plan.template.take_optimizations(point)?;
+            let stats = if optimize {
+                plan.template.take_optimizations(point)?
+            } else {
+                Default::default()
+            };
             let pruned = stats.floating_stubs != 0;
             if fold && verbose {
                 writeln!(io::stderr(),
@@ -1157,10 +1175,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                     .iter()
                     .map(|s| Probe::waveform(s))
                     .collect::<Result<_>>()?
-            } else if crate::outcome::json()
-                && raw.is_empty()
-                && (!csv_outputs.is_empty() || flags.contains_key("--wave-out"))
-            {
+            } else if implicit_waveform {
                 raw::defaults(&deck, &circuit)
             } else {
                 Vec::new()

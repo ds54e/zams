@@ -258,6 +258,7 @@ pub(super) struct DcRow<'a> {
 /// Enabled only by sim, and only for points requesting a topology change.
 pub(super) struct TransientOptions {
     fold: bool,
+    pub(super) prune_stubs: bool,
     lump_caps: bool,
     profile_lumping: bool,
     fmax: Option<f64>,
@@ -292,6 +293,7 @@ impl TransientOptions {
     ) -> Self {
         Self {
             fold,
+            prune_stubs: true,
             lump_caps: false,
             profile_lumping: false,
             fmax,
@@ -1490,6 +1492,13 @@ impl BoundLayout {
                 .get("mc_mm_switch")
                 .is_some_and(|x| *x != 0.);
         let mut fold = options.fold && prune;
+        // Numerical shunts add a second branch at an apparent leaf.
+        prune &= options.prune_stubs
+            && !["rshunt", "cshunt"].iter().any(|key| {
+                deck.options
+                    .get(*key)
+                    .is_some_and(|value| crate::expr::scalar(value).ok().is_none_or(|x| x > 0.))
+            });
         let mut stack = vec![""];
         let mut indices = HashMap::new();
         let mut bodies = HashMap::new();
@@ -8533,7 +8542,7 @@ impl<'a> Expansion<'a> {
                 &|n| scope.probe_node(n, &self.globals),
                 &|b| scope.path_to(b),
             )?;
-            if let Some(layout) = self.layout.as_mut().filter(|layout| layout.fold) {
+            if let Some(layout) = self.layout.as_mut() {
                 layout.outputs.signal(&signal.label(), str::to_owned);
             }
             labels.push(signal.label());
@@ -9567,8 +9576,10 @@ impl<'a> Expansion<'a> {
             self.selected_temperature.temper = scope.env.get("temper").copied();
             self.selected_temperature.temp = scope.env.get("temp").copied();
         }
-        if let Some(layout) = self.layout.as_mut().filter(|layout| layout.fold) {
+        if let Some(layout) = self.layout.as_mut() {
             layout.mismatch |= scope.env.get("mc_mm_switch").is_some_and(|x| *x != 0.);
+        }
+        if let Some(layout) = self.layout.as_mut().filter(|layout| layout.fold) {
             if scope.multiplier != 1. {
                 layout
                     .multipliers

@@ -424,6 +424,32 @@ Cright mid 0 1p";
 }
 
 #[test]
+fn cx_keeps_cap_stubs_with_numerical_shunts() -> Result<()> {
+    for (option, pruned) in [("rshunt=1G", 0), ("cshunt=1f", 0), ("cshunt=0", 1)] {
+        let src = format!("V1 in 0 1\nC1 in tap 1p\n.option {option}");
+        let (deck, stats) = optimized_point(&src, &[], false, false)?;
+        assert_eq!(stats.floating_stubs, pruned, "{option}");
+        assert_eq!(deck.elements().len(), 2 - pruned, "{option}");
+    }
+    Ok(())
+}
+
+#[test]
+fn cx_respects_monitors_and_scoped_mismatch() -> Result<()> {
+    for guard in [
+        ".soa v(tap) 1",
+        ".assert v(tap) max=1",
+        ".subckt cell a mc_mm_switch=1\nR1 a 0 1k\n.ends\nX1 in cell",
+    ] {
+        let src = format!("V1 in 0 1\nC1 in tap 1p\n{guard}");
+        let (deck, stats) = optimized_point(&src, &[], false, false)?;
+        assert_eq!(stats.floating_stubs, 0, "{guard}");
+        assert!(deck.elements().iter().any(|e| e.name == "c1"), "{guard}");
+    }
+    Ok(())
+}
+
+#[test]
 fn floating_cap_prune_preserves_declared_and_measured_nodes() -> Result<()> {
     for guard in [
         ".ic v(tap)=1",

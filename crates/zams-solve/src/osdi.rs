@@ -505,7 +505,7 @@ impl Circuit {
         Ok(())
     }
 
-    /// The step leaving an exact DC operating point keeps exact device
+    /// In MX the step leaving an exact DC operating point keeps exact device
     /// evaluation. Its history charge was solved without the transient
     /// preset, so an MX charge at the first endpoint would inject dQ/h.
     pub(crate) fn native_exact_step(&self, exact: bool) {
@@ -5754,7 +5754,7 @@ pub(super) struct Arenas {
     shadow: Option<Box<shadow::Shadow>>,
     // Both reduced and full stamps use the same preset for this pool.
     bsim4_preset: u32,
-    // Suppress the preset for the first step after an exact DC point.
+    // Suppress MX for the first step after an exact DC point.
     exact_step: bool,
     // Native counters follow the pool even when a retry restores history.
     bsim4_hits: Bsim4Hits,
@@ -5798,7 +5798,7 @@ impl Arenas {
     }
 
     fn exact(&self, exact: bool) -> bool {
-        exact || self.exact_step
+        exact || (self.exact_step && self.bsim4_preset == abi::EVAL_BYPASS_MX)
     }
 
     pub(super) fn configured(devices: Vec<OsdiArena>, mode: zams_api::AdapterMode) -> Self {
@@ -10279,6 +10279,11 @@ mod tests {
         );
         arenas.exact_step = false;
         assert_eq!(flags(&arenas), native | abi::EVAL_BYPASS_MX);
+
+        let mut ax = Arenas::configured(Vec::new(), zams_api::AdapterMode::Ax);
+        ax.exact_step = true;
+        assert_eq!(flags(&ax), native | abi::EVAL_BYPASS_AX);
+        assert!(ax.exact(true));
     }
 
     #[test]
@@ -15445,6 +15450,18 @@ mod tests {
             .sum()
     }
 
+    // Reach the same warm bias at h for both presets. Only MX needs an
+    // exact step out of DC before it can establish a Taylor reference.
+    fn warm_bsim4(sim: &mut Simulator, preset: u32, h: f64) -> Result<()> {
+        if preset == abi::EVAL_BYPASS_MX {
+            sim.advance(h / 2.)?;
+            assert_eq!(bsim4_hits(sim), 0);
+        }
+        sim.advance(h)?;
+        assert!(bsim4_hits(sim) > 0);
+        Ok(())
+    }
+
     fn bsim4_waveform_bits(sim: &Simulator) -> Vec<u64> {
         sim.x
             .iter()
@@ -15578,8 +15595,7 @@ mod tests {
             // Exercise both a cold mark and a mark after a Taylor hit.
             for start in [0, 1] {
                 if start == 1 {
-                    sim.advance(h)?;
-                    assert!(bsim4_hits(&sim) > 0);
+                    warm_bsim4(&mut sim, preset, h)?;
                 }
                 let trace = |sim: &mut Simulator| -> Result<_> {
                     let mut bits = Vec::new();
@@ -15662,8 +15678,7 @@ mod tests {
                     bsim4_pool(&sim).lock().unwrap().bsim4_preset = preset;
                     // The accepted gate has moved slightly from the native
                     // reference. Reuse at the next predictor is observable.
-                    sim.advance(h)?;
-                    assert!(bsim4_hits(&sim) > 0);
+                    warm_bsim4(&mut sim, preset, h)?;
                     if !fail {
                         bsim4_pool(&sim).lock().unwrap().reset_bypass();
                     }
@@ -15737,9 +15752,8 @@ mod tests {
                 // Turn on the preset after fresh_workspace so both simulators
                 // exercise the same bank even with startup isolation enabled.
                 shared.lock().unwrap().bsim4_preset = preset;
-                a.advance(h)?;
+                warm_bsim4(&mut a, preset, h)?;
                 assert!(a.circuit.workspace.lock().unwrap().reduced_native_passes > 0);
-                assert!(bsim4_hits(&a) > 0);
                 let flags = || {
                     shared
                         .lock()
@@ -15779,8 +15793,7 @@ mod tests {
             let c = builder.build()?;
             let mut a = Simulator::new(c.clone(), bsim4_config(h), vec![], true)?;
             bsim4_pool(&a).lock().unwrap().bsim4_preset = preset;
-            a.advance(h)?;
-            assert!(bsim4_hits(&a) > 0);
+            warm_bsim4(&mut a, preset, h)?;
             let generation = bsim4_pool(&a).lock().unwrap().generation;
             let mut b = Simulator::new(c, bsim4_config(h), vec![], true)?;
             assert!(!Arc::ptr_eq(&bsim4_pool(&a), &bsim4_pool(&b)));
