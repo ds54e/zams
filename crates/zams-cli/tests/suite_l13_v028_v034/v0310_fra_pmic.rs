@@ -543,3 +543,83 @@ fn pmic_suite_reports_devices_steps_startup_fault_and_psrr() {
     assert_eq!(report.matches("\"status\":\"FAIL\"").count(), 2, "{report}");
     assert!(!report.contains("INCONCLUSIVE"), "{report}");
 }
+
+const POWER_FSM: &str = r#"{"schema":"zams.power_fsm/1",
+"domains":[{"name":"core","v_off":0.5,"v_rec":0.75,"v_on":1.0,"ramp_fs":6,"por_release":["clk_ok","rst_n"],"isolation":{"a":false,"b":true},"expect":"ON"},
+{"name":"io","v_off":1.0,"v_rec":1.5,"v_on":1.8,"ramp_fs":0,"t_min_dwell_fs":10,"expect":"BROWNOUT"}],
+"samples":[[0,1.0,1.8],[6,1.0,1.8],[12,1.0,1.8],[20,1.0,0.2]]}"#;
+
+#[test]
+fn power_fsm_replays_rails_writes_timeline_and_checks_final_states() {
+    let b = Bench::new("power-fsm");
+    b.put("fsm.json", POWER_FSM);
+    let text = b.run(&["study", "power-fsm", "fsm.json", "--out", "t.ptl"], 0);
+    assert!(text.starts_with("PASS core ON since_fs=12 expect=ON\nPASS io BROWNOUT since_fs=20"));
+    assert_eq!(
+        fs::read_to_string(b.0.join("t.ptl")).unwrap(),
+        "#zams.ptl/1 tick_fs=1\n0 core OFF\n0 io ON\n6 core RAMP\n12 core ON\n20 io BROWNOUT\n"
+    );
+    let report = b.run(&["study", "power-fsm", "fsm.json", "--json"], 0);
+    assert!(report.starts_with(r#"{"schema":"zams.result/2","command":"study","status":"PASS""#));
+    let digest = text.lines().last().unwrap().split(' ').nth(1).unwrap();
+    assert!(
+        report.contains(&format!(r#""power_sha256":"{digest}""#)),
+        "{report}"
+    );
+    assert!(
+        report.contains(r#""t_s":0.000000000000012,"object":"ON""#),
+        "{report}"
+    );
+    // A rail that never browns out fails; a ramp cut short is unresolved.
+    b.put("fail.json", &POWER_FSM.replace("\"BROWNOUT\"", "\"ON\""));
+    let text = b.run(&["study", "power-fsm", "fail.json"], 1);
+    assert!(
+        text.contains("FAIL io BROWNOUT since_fs=20 expect=ON"),
+        "{text}"
+    );
+    b.put(
+        "ramp.json",
+        &POWER_FSM
+            .replace("\"BROWNOUT\"", "\"ON\"")
+            .replace("[12,1.0,1.8],[20,1.0,0.2]", "[9,1.0,1.8]"),
+    );
+    let text = b.run(&["study", "power-fsm", "ramp.json"], 5);
+    assert!(
+        text.contains("INCONCLUSIVE core RAMP since_fs=6 expect=ON"),
+        "{text}"
+    );
+}
+
+#[test]
+fn power_fsm_rejects_usage_collisions_and_bad_inputs() {
+    let b = Bench::new("power-fsm-errors");
+    b.put("fsm.json", POWER_FSM);
+    b.run(&["study", "power-fsm", "fsm.json", "--bogus"], 2);
+    b.run(&["study", "power-fsm", "fsm.json", "--out", "fsm.json"], 2);
+    b.run(
+        &["study", "power-fsm", "fsm.json", "--out", "./fsm.json"],
+        2,
+    );
+    assert_eq!(fs::read_to_string(b.0.join("fsm.json")).unwrap(), POWER_FSM);
+    b.put(
+        "hyst.json",
+        &POWER_FSM.replace("\"v_on\":1.0", "\"v_on\":0.4"),
+    );
+    b.run(&["study", "power-fsm", "hyst.json"], 2);
+    for (name, from, to) in [
+        ("rec.json", "\"v_rec\":0.75", "\"v_rec\":1.5"),
+        ("port.json", "\"rst_n\"]", "\"a\"]"),
+        ("tick.json", "[20,", "[12,"),
+        ("width.json", "[20,1.0,0.2]", "[20,1.0]"),
+        ("frac.json", "[20,", "[20.5,"),
+        ("schema.json", "power_fsm/1", "power_fsm/2"),
+        ("dup.json", "\"name\":\"io\"", "\"name\":\"core\""),
+    ] {
+        b.put(name, &POWER_FSM.replace(from, to));
+        b.run(&["study", "power-fsm", name], 3);
+    }
+    fs::create_dir_all(b.0.join("dir.json")).unwrap();
+    b.run(&["study", "power-fsm", "dir.json"], 3);
+    b.run(&["study", "power-fsm", "missing.json"], 3);
+    assert!(!b.0.join("t.ptl").exists());
+}

@@ -7,6 +7,8 @@ mod branches;
 mod manifest;
 #[path = "study/pmic.rs"]
 mod pmic;
+#[path = "study/power_fsm.rs"]
+mod power_fsm;
 use manifest::*;
 #[path = "study/calc.rs"]
 mod calc;
@@ -31,12 +33,16 @@ const HELP: &str = "Usage: zams study run STUDY.json --out DIR [--resume] [--thr
        zams study branches MANIFEST --out DIR [--threads N] [--json]
        zams study pmic MANIFEST.json [--threads N] [--json]
        zams study center PLAN.json [--out FILE] [--json]
+       zams study power-fsm FSM.json [--out TIMELINE.ptl] [--json]
        zams study report DIR [--specs FILE]
        zams study replay DIR --test T --point P --run R
 Run a zams.study/1 manifest with shared process and mismatch draws.
 Report reads locked captures without solving. Supply a spec array or revised manifest.
 Replay compares one zero-based trial, including its status and binary64 words.
 Center steps a zams.center/1 linearized WCD surrogate within its step and evaluation budget.
+Power-fsm replays zams.power_fsm/1 rail samples (integer fs) through each domain's
+OFF/RAMP/ON/BROWNOUT machine, checks optional expected final states and can write
+the zams.ptl/1 state timeline. Inputs are regular files of at most 64 MiB.
 Exit 0 for pass, 1 for failed specs, 2 for usage, 3 for input and 5 for unresolved results.";
 
 type Grids = Vec<Vec<f64>>;
@@ -493,6 +499,9 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
     }
     if cmd == "center" {
         return center_cli::run(Path::new(input), rest);
+    }
+    if cmd == "power-fsm" {
+        return power_fsm::run(Path::new(input), rest, HELP);
     }
     let allowed: &[&str] = match cmd.as_str() {
         "run" => &["--out", "--resume", "--threads"],
