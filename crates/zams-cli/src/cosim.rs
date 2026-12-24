@@ -1056,7 +1056,8 @@ impl<'a> Circuit<'a> {
             island_report,
             capture: map.capture.is_some(),
             observe_sha256: map.observe_sha256.clone(),
-            recording: !flags.contains_key("--no-wave"),
+            // Cold verification compares a complete private waveform even with --no-wave.
+            recording: !flags.contains_key("--no-wave") || flags.contains_key("--verify-cold"),
             scalars,
             rnm,
             bridge,
@@ -2076,11 +2077,15 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     // Protect source paths, including nested HDL inputs, before inspecting
     // port declarations or starting a backend.
     let mut recording = CliRecording::new(&flags, save, profile, &session, &decks, &include_dirs)?;
-    session.prepare_vector_labels(&flags, &include_dirs)?;
-    let mut scalars = if flags.contains_key("--incremental") {
-        incremental::run(&session, &decks, &flags, &include_dirs, recording)?
+    let incremental = flags.contains_key("--incremental");
+    let saving = recording.save.is_some() || incremental;
+    let trial = session.bind_with_steps(&decks, &flags, saving, 0, None, Some(&include_dirs))?;
+    if saving {
+        recording.peer = Some(branch::Peer::new(&session, &flags, &include_dirs)?);
+    }
+    let mut scalars = if incremental {
+        incremental::run(&session, trial, &flags, &include_dirs, recording)?
     } else {
-        let trial = session.bind(&decks, &flags, recording.save.is_some(), 0)?;
         stim::run(&session, &flags, &include_dirs, trial, &mut recording)?
     };
     crate::outcome::field(
@@ -2091,7 +2096,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     if verify {
         let mut fine = flags.clone();
         fine.remove("--restore");
-        let trial = session.bind_with_steps(&decks, &fine, false, 0, Some(&scalars.max_steps))?;
+        let trial =
+            session.bind_with_steps(&decks, &fine, false, 0, Some(&scalars.max_steps), None)?;
         let peer = session.prepare_sv(&fine, &include_dirs)?;
         let reference = session.run(&peer, trial, None)?;
         for check in &mut scalars.checks {
@@ -2669,9 +2675,7 @@ impl CliRecording {
         };
         Ok(Self {
             held_drive: flags.contains_key("--held-drive"),
-            peer: (save.is_some() || flags.contains_key("--incremental"))
-                .then(|| branch::Peer::new(session, flags, include_dirs))
-                .transpose()?,
+            peer: None,
             requested: files.is_some(),
             files,
             save,
@@ -2742,7 +2746,7 @@ impl Session {
         save: bool,
         run: u64,
     ) -> Result<Trial<'a>> {
-        self.bind_with_steps(decks, flags, save, run, None)
+        self.bind_with_steps(decks, flags, save, run, None, None)
     }
 
     fn bind_with_steps<'a>(
@@ -2752,6 +2756,7 @@ impl Session {
         save: bool,
         run: u64,
         coarse_steps: Option<&[f64]>,
+        includes: Option<&[PathBuf]>,
     ) -> Result<Trial<'a>> {
         let Self {
             ref map,
@@ -2832,6 +2837,11 @@ impl Session {
                 &key,
                 (!flags.contains_key("--no-wave")).then_some(map.observe_sha256.as_str()),
             )?;
+        }
+        // Vector inspection may invoke the SV preprocessor. Validate the checkpoint
+        // first, but resolve packed ranges before Circuit::new builds bit labels.
+        if let Some(includes) = includes {
+            self.prepare_vector_labels(flags, includes)?;
         }
         let mut floor = if map.jitter.is_some()
             && inputs

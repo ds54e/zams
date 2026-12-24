@@ -290,6 +290,13 @@ fn atan_binades_and_reduction_boundaries() {
 
 #[test]
 fn log1p_binades_and_cancellation_region() {
+    // Independent MPFR correctly-rounded check at the MSVC UCRT 2-ULP cancellation point.
+    check_ulp(
+        "log1p_mpfr",
+        &[f64::from_bits(0xbca8_7f34_0ef6_f886)],
+        log1p(f64::from_bits(0xbca8_7f34_0ef6_f886)),
+        f64::from_bits(0xbca8_7f34_0ef6_f887),
+    );
     // Sign bits must survive at and across the zero-return cutoff.
     assert_eq!(log1p(0.0).to_bits(), 0);
     assert_eq!(log1p(-0.0).to_bits(), (-0.0_f64).to_bits());

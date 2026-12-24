@@ -879,11 +879,21 @@ impl PreparedSv {
         } else {
             path.display().to_string()
         };
+        // Icarus receives a tool path without the Windows verbatim prefix.
+        // Other runners can use the original canonical scratch path.
         let private = self._dir.0.to_string_lossy();
+        let tool_dir = crate::compile::tool_path(&self._dir.0);
         let args = self
             .args
             .iter()
-            .map(|arg| arg.to_string_lossy().replace(private.as_ref(), "<scratch>"))
+            .map(|arg| {
+                let arg = arg.to_string_lossy().replace(private.as_ref(), "<scratch>");
+                if tool_dir.as_ref() != self._dir.0 {
+                    arg.replace(tool_dir.to_string_lossy().as_ref(), "<scratch>")
+                } else {
+                    arg
+                }
+            })
             .collect::<Vec<_>>();
         Ok(format!("{engine} {args:?}"))
     }

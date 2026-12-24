@@ -5,6 +5,14 @@ use super::log::{log, log_corrected};
 
 /// Natural logarithm of `1 + x` (f64).
 pub fn log1p(x: f64) -> f64 {
+    // For |x| < 2^-27, |x^3/3| < 2^-82 << 0.5 ULP(x), so x - (0.5*x)*x
+    // is correctly rounded (0 ULP vs MPFR) across all CPUs/OSes without FMA.
+    if x == 0.0 {
+        return x;
+    }
+    if x.abs() < f64::from_bits(0x3e40_0000_0000_0000) {
+        return x - (0.5 * x) * x;
+    }
     let u = 1.0 + x;
     if u == 1.0 {
         /* x is tiny (|x| < 2^-54) or ±0: return x with sign bit preserved. */

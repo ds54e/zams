@@ -2,8 +2,8 @@
 //! reader verifies the image and the live peer must reproduce its journal.
 use super::{
     checkpoint::{self, Replay, Save},
-    output, sv_files, CliRecording, Flags, LoadedDeck, Profile, RecordingMode, Result, Scratch,
-    Session, Trial, TrialResult,
+    output, sv_files, CliRecording, Flags, Profile, RecordingMode, Result, Scratch, Session, Trial,
+    TrialResult,
 };
 use crate::compile::digest;
 use std::{
@@ -117,7 +117,7 @@ fn matches_cold(
 
 pub(super) fn run(
     session: &Session,
-    decks: &[(String, LoadedDeck)],
+    mut trial: Trial,
     flags: &Flags,
     includes: &[PathBuf],
     mut recording: CliRecording,
@@ -130,7 +130,7 @@ pub(super) fn run(
             .ok_or("--prefix-time must be a whole tick strictly inside the transient")?,
         None => session.stop.0.div_ceil(2),
     };
-    let mut trial = session.bind(decks, flags, true, 0)?;
+    let decks = trial.decks;
     let key = identity(
         session,
         &trial,
@@ -178,7 +178,10 @@ pub(super) fn run(
         match Replay::load(&path, session.vpi).and_then(|image| {
             image.check_identity(
                 &key,
-                (!flags.contains_key("--no-wave")).then_some(session.map.observe_sha256.as_str()),
+                trial
+                    .circuit
+                    .recording
+                    .then_some(session.map.observe_sha256.as_str()),
             )?;
             Ok(image)
         }) {
