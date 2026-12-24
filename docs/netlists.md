@@ -112,7 +112,7 @@ Checks cover inactive device and model names, probes per circuit and static `.co
   XOR and Zams uses exponentiation. It also flags ambiguous `if(x,a,b)`
   conditions. Write `if(x>0.5,a,b)` to preserve the LTspice
   threshold when running with Zams, which tests for a nonzero condition.
-* **Touchstone** reads 1 through 64 ports and fits up to 32 ports.
+* **Touchstone** reads and causally fits 1 through 64 ports.
   Each input is limited to 256 MiB and 16,000,000 complex matrix elements
   across all frequencies. Triangular data counts as a full matrix.
   Supply one terminal pair per port, in file order. For example,

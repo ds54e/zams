@@ -15,7 +15,7 @@ pub(super) const HELP: &str = "Sweep differential power-wave ports at the deck's
   --mixed-mode          Include differential/common waves for adjacent pairs in port order
   --touchstone FILE.sNp               Write network data for a single deck point
   --touchstone-format RI|MA|DB        Rectangular (default), magnitude or dB with degrees
-Touchstone nport inputs read .s1p through .s64p; causal fits take up to 32 ports.
+Touchstone nport inputs read and causally fit .s1p through .s64p.
 zams sp step FILE.sNp --stop S [OPTIONS] fits a regular Touchstone file (256 MiB max)
 and writes time_s plus one entry's response as CSV, or zams.result/2 with --json.
   --entry OUT,IN        Scattering entry (default 2,1, or 1,1 for .s1p)

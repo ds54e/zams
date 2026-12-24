@@ -33,6 +33,7 @@ fn all_port_counts_preserve_asymmetric_matrix_order_across_continuations() -> Re
 #[test]
 fn canonical_64_port_v2_round_trip_is_bit_exact_and_fit_width_is_reported() -> Result<()> {
     let n = TOUCHSTONE_PORTS;
+    assert_eq!((n, zams_solve::passive::MAX_PORTS), (64, 64));
     let mut text =
         format!("[Version] 2.0\n# GHz S MA R 75\n[Number of Ports] {n}\n[Number of Frequencies] 2\n[Network Data]\n");
     for f in [1, 2] {
@@ -60,13 +61,6 @@ fn canonical_64_port_v2_round_trip_is_bit_exact_and_fit_width_is_reported() -> R
     for (sample, matrix) in samples.iter().zip(matrices) {
         assert_eq!(sample.s, matrix);
     }
-
-    assert!(check_fit_ports(zams_solve::passive::MAX_PORTS).is_ok());
-    let e = check_fit_ports(33).err().unwrap().to_string();
-    assert_eq!(
-        e,
-        r#"nport causal fit supports at most 32 ports, got 33: {"code":"nport_ports","ports":33,"limit":32}"#
-    );
     Ok(())
 }
 

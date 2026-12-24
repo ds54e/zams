@@ -175,7 +175,7 @@ fn read_input(path: &Path) -> Result<(PathBuf, String, usize)> {
         .to_ascii_lowercase();
     let ports = (1..=zams_solve::passive::MAX_PORTS)
         .find(|n| ext == format!("s{n}p"))
-        .ok_or_else(|| usage(format!("{}: expected .s1p through .s32p", path.display())))?;
+        .ok_or_else(|| usage(format!("{}: expected .s1p through .s64p", path.display())))?;
     let canonical = crate::source_text::canonicalize_input(path).map_err(|e| fail(&e))?;
     if !canonical.metadata().map_err(|e| fail(&e))?.is_file() {
         return Err(fail(&"Touchstone input is not a regular file"));

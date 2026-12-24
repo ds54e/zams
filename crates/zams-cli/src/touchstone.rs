@@ -154,20 +154,10 @@ pub(super) fn filename(token: &str, origin: &SourceLine) -> Result<PathBuf> {
 const MAX_TOUCHSTONE_BYTES: u64 = 256 * 1024 * 1024;
 const PASSIVITY_TOL: f64 = 5e-4;
 
-/// Touchstone files are read and validated up to 64 ports. The causal
-/// passive macromodel is narrower, so wider networks fail after parsing.
+/// Every network the Touchstone reader accepts also fits the causal passive
+/// macromodel, so one limit covers both.
 pub(super) const TOUCHSTONE_PORTS: usize = zams_solve::passive::touchstone64::MAX_PORTS;
-
-fn check_fit_ports(n: usize) -> Result<()> {
-    let limit = zams_solve::passive::MAX_PORTS;
-    if n > limit {
-        return Err(format!(
-            r#"nport causal fit supports at most {limit} ports, got {n}: {{"code":"nport_ports","ports":{n},"limit":{limit}}}"#
-        )
-        .into());
-    }
-    Ok(())
-}
+const _: () = assert!(TOUCHSTONE_PORTS == zams_solve::passive::MAX_PORTS);
 
 #[derive(Debug)]
 pub(super) struct NonPassive {
@@ -299,7 +289,6 @@ impl Cache {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mut data = parse::read(&entry.key().1, n)?;
-                check_fit_ports(n)?;
                 let model = data
                     .fit(instance, lumped)?
                     .with_measured_band(*data.hz.last().unwrap())?;

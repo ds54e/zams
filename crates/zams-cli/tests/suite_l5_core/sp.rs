@@ -331,20 +331,8 @@ fn wide_touchstone_exports_parse_independently_and_read_back_within_the_fit_widt
         for k in 1..=n {
             readback.push_str(&format!("P{k} n{k} 0\n"));
         }
-        let out = bench.run("import.sp", &readback, &[]);
-        if n <= 32 {
-            let imported = csv(&success(out));
-            assert!(rms_db(&imported, &rows, 1..1 + 2 * n * n) <= -60.);
-        } else {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(!out.status.success());
-            assert!(
-                stderr.contains(&format!(
-                    r#"{file}: nport causal fit supports at most 32 ports, got {n}: {{"code":"nport_ports","ports":{n},"limit":32}}"#
-                )),
-                "{stderr}"
-            );
-        }
+        let imported = csv(&success(bench.run("import.sp", &readback, &[])));
+        assert!(rms_db(&imported, &rows, 1..1 + 2 * n * n) <= -60.);
     }
 }
 
@@ -3006,6 +2994,93 @@ fn sp_step_touchstone_matches_closed_form_step_ramp_and_pulse() {
     let s11 = csv(&bench.read("s11.csv"));
     assert_eq!(s11.len(), 1001);
     assert!(s11.iter().all(|r| r[1].abs() < 1e-9));
+}
+
+// Port k drives port k + 1 through the low pass, and the last drives the first.
+fn low_pass_ring(n: usize) -> String {
+    let mut text = String::from("# HZ S RI R 50\n");
+    for k in 0..41 {
+        let x = k as f64 * 0.5;
+        let d = 1. + x * x;
+        text += &format!("{}", x * 1e9);
+        for out in 0..n {
+            for input in 0..n {
+                if out == (input + 1) % n {
+                    text += &format!(" {:e} {:e}", 0.5 / d, -0.5 * x / d);
+                } else {
+                    text += " 0 0";
+                }
+            }
+            text.push('\n');
+        }
+    }
+    text
+}
+
+#[test]
+fn wide_dispersive_touchstone_fits_end_to_end_and_65_ports_are_rejected() {
+    let bench = Bench::new();
+    let n = 33;
+    fs::write(bench.0.join("ring.s33p"), low_pass_ring(n)).unwrap();
+    for (entry, gain) in [("33,32", 1.), ("1,33", 1.), ("32,33", 0.)] {
+        let args = [
+            "ring.s33p",
+            "--stop",
+            "1n",
+            "--points",
+            "11",
+            "--entry",
+            entry,
+        ];
+        let rows = csv(&success(passive_step(&bench, &args)));
+        assert_eq!(rows.len(), 11);
+        for row in &rows {
+            assert!(
+                (row[1] - gain * rc_step(row[0])).abs() < 1e-3,
+                "{entry}: {row:?}"
+            );
+        }
+    }
+
+    let deck = |n: usize| {
+        let mut deck = format!("{n} port ring\n.sp lin 3 0.5g 2.5g 0\nYdut");
+        for k in 1..=n {
+            deck.push_str(&format!(" n{k} 0"));
+        }
+        deck.push_str(&format!(" nport file=\"ring.s{n}p\"\n"));
+        for k in 1..=n {
+            deck.push_str(&format!("P{k} n{k} 0\n"));
+        }
+        deck
+    };
+    let rows = csv(&success(bench.run("ring.sp", &deck(n), &[])));
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        let x = row[0] / 1e9;
+        let d = 1. + x * x;
+        for out in 0..n {
+            for input in 0..n {
+                let at = 1 + 2 * (out * n + input);
+                let want = if out == (input + 1) % n {
+                    [0.5 / d, -0.5 * x / d]
+                } else {
+                    [0.; 2]
+                };
+                for (got, want) in row[at..at + 2].iter().zip(want) {
+                    assert!((got - want).abs() < 1e-3, "S{},{}", out + 1, input + 1);
+                }
+            }
+        }
+    }
+
+    fs::write(bench.0.join("ring.s65p"), "# HZ S RI R 50\n").unwrap();
+    let step = passive_step(&bench, &["ring.s65p", "--stop", "1n"]);
+    assert_eq!(step.status.code(), Some(2));
+    for out in [step, bench.run("wide.sp", &deck(65), &[])] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(stderr.contains("expected .s1p through .s64p"), "{stderr}");
+    }
 }
 
 #[test]
