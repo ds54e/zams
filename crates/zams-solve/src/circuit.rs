@@ -9361,7 +9361,7 @@ impl Workspace {
 
     // Only symbolic bindings survive a change of switches or Norton drives.
     // Reload their numerical values from frozen_linear on each direct pass.
-    fn prepare_fused(&mut self, core: &Core) {
+    fn prepare_fused(&mut self, core: &Core) -> Result<()> {
         if self.fused.is_none() {
             let slots = Self::direct_csc_slots(&mut self.sparse, self.condense.as_deref());
             self.fused = Some(osdi::Fused::new(
@@ -9372,8 +9372,9 @@ impl Workspace {
                 &self.diodes,
                 &self.prepared,
                 self.native.as_deref(),
-            ));
+            )?);
         }
+        Ok(())
     }
 
     fn stamp(&mut self, circuit: &Circuit, t: f64, x: &[f64], eq: Equation) {
@@ -10270,9 +10271,14 @@ impl Workspace {
                 osdi::StampForm::TransientDelta(k),
             )?;
         }
-        let plan = self.delta_plan.get_or_insert_with(|| {
-            osdi::LinearDeltaPlan::new(native, &self.linear_terms, &self.rc)
-        });
+        if self.delta_plan.is_none() {
+            self.delta_plan = Some(osdi::LinearDeltaPlan::new(
+                native,
+                &self.linear_terms,
+                &self.rc,
+            )?);
+        }
+        let plan = self.delta_plan.as_mut().unwrap();
         native.delta_system::<JACOBIAN>(
             &mut self.rhs,
             plan,
@@ -15636,7 +15642,7 @@ impl Circuit {
         let accelerated = self.condense || self.chord_depth > 1 || w.fast_solve || bypass;
         w.compare_entry_columns = accelerated;
         if direct && w.use_fused() {
-            w.prepare_fused(&self.core);
+            w.prepare_fused(&self.core)?;
         }
         let pool = w.native.as_ref().map(|n| n.pool.clone());
         let mut arenas = pool.as_ref().map(|p| p.lock().unwrap());

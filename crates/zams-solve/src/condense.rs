@@ -4760,7 +4760,7 @@ pub(super) mod tests {
             let (xx, aa) = (diag(x), diag(a));
             values[diag(z)] = 2.;
             w.condense = Some(Box::new(State::new(plan, workers)?));
-            w.prepare_fused(&c.core);
+            w.prepare_fused(&c.core)?;
             w.direct_csc = true;
             w.rhs.fill(-0.);
             w.rhs[z.0] = 1.;

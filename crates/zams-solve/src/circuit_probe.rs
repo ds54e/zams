@@ -1800,9 +1800,14 @@ impl Workspace {
         };
         self.jacobian_corrected = cache.gather(core, arenas, native, self.workers, point)?;
         let j = cache.jacobian.as_mut().unwrap();
-        let plan = self.delta_plan.get_or_insert_with(|| {
-            osdi::LinearDeltaPlan::new(native, &self.linear_terms, &self.rc)
-        });
+        if self.delta_plan.is_none() {
+            self.delta_plan = Some(osdi::LinearDeltaPlan::new(
+                native,
+                &self.linear_terms,
+                &self.rc,
+            )?);
+        }
+        let plan = self.delta_plan.as_mut().unwrap();
         let full = !std::mem::take(&mut j.valid_jr);
         let rebuild = refold || full || !same_k;
         let workers = self.workers;
@@ -3750,7 +3755,7 @@ mod tests {
                 &c.core.plans.newton_plan,
             )?;
             if w.use_fused() {
-                w.prepare_fused(&c.core);
+                w.prepare_fused(&c.core)?;
             }
             let pool = w.native.as_ref().unwrap().pool.clone();
             let mut arenas = pool.lock().unwrap();
@@ -3938,7 +3943,7 @@ mod tests {
                         osdi::StampForm::TransientDelta(k),
                     )?;
                     if !n.limited {
-                        let plan = osdi::LinearDeltaPlan::new(n, linear_terms, rc);
+                        let plan = osdi::LinearDeltaPlan::new(n, linear_terms, rc)?;
                         n.delta_system::<false>(rhs, &plan, frozen_linear, &c.core.q, &x, (k, &x))?;
                     }
                     n.limited

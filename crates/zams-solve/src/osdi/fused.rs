@@ -5,8 +5,8 @@ use super::*;
 
 #[derive(Debug)]
 pub(in crate::circuit) struct Fused {
-    // (row, column, frozen CSR source, CSC destination)
-    conductance: Vec<(usize, usize, usize, usize)>,
+    // (row, column, frozen CSR source, CSC destination), packed to u32.
+    conductance: Vec<(u32, u32, u32, u32)>,
     charge_slots: Vec<usize>,
     capacitance: Vec<f64>,
     diodes: Vec<[Option<usize>; 4]>,
@@ -33,8 +33,11 @@ impl Fused {
         diodes: &[Slots],
         prepared: &[PreparedDevice],
         native: Option<&Native>,
-    ) -> Self {
-        let conductance = linear.iter().map(|&(i, j, s)| (i, j, s, map[s])).collect();
+    ) -> Result<Self> {
+        let conductance = linear
+            .iter()
+            .map(|&(i, j, s)| Ok((rc_index(i)?, rc_index(j)?, rc_index(s)?, rc_index(map[s])?)))
+            .collect::<Result<_>>()?;
         // The linear matrix has one entry per coordinate. Stream its
         // Jacobian in destination order, and its residual in CSR order.
         let mut capacitance: Vec<_> = rc.capacitance().map(|(s, c)| (map[s], c)).collect();
@@ -80,7 +83,7 @@ impl Fused {
                 .filter_map(|(dst, &src)| (src < n.jq.nnz()).then_some((src, dst)))
                 .collect()
         });
-        Self {
+        Ok(Self {
             reactive,
             conductance,
             charge_slots,
@@ -88,7 +91,7 @@ impl Fused {
             diodes,
             devices,
             values,
-        }
+        })
     }
 }
 
@@ -113,11 +116,11 @@ impl Workspace {
                 plan.values.fill(0.);
             }
             for &(i, j, s, dst) in &plan.conductance {
-                let g = frozen[s].1;
+                let g = frozen[s as usize].1;
                 if JACOBIAN {
-                    plan.values[dst] = g;
+                    plan.values[dst as usize] = g;
                 }
-                rhs[i] -= g * x[j];
+                rhs[i as usize] -= g * x[j as usize];
             }
             for (d, slots) in core.diodes.iter().zip(&plan.diodes) {
                 let v = voltage(x, d.p) - voltage(x, d.n);
@@ -181,11 +184,11 @@ impl Workspace {
                 }
             } else {
                 for &(i, j, s, dst) in &plan.conductance {
-                    let g = frozen[s].1;
+                    let g = frozen[s as usize].1;
                     if JACOBIAN {
-                        n.jr[dst] += g;
+                        n.jr[dst as usize] += g;
                     }
-                    rhs[i] -= g * x[j];
+                    rhs[i as usize] -= g * x[j as usize];
                 }
             }
             for (i, b) in rhs.iter_mut().enumerate() {

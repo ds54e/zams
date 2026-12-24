@@ -7652,7 +7652,8 @@ pub(super) enum StampForm {
 #[derive(Debug, Default)]
 struct LinearRows {
     // Local row, voltage column and live CSR slot, in subtraction order.
-    resist: Vec<(usize, usize, usize)>,
+    // Packed to u32 to halve the index stream read on every Newton pass.
+    resist: Vec<(u32, u32, u32)>,
     // Visit each capacitive row once, including compensated floating plates.
     charge: Vec<usize>,
 }
@@ -7660,7 +7661,8 @@ struct LinearRows {
 #[derive(Debug, Default)]
 struct LinearTerms {
     // Read the current frozen conductance by CSR slot, including after rollback.
-    resist: Vec<(usize, usize)>,
+    // Local CSC destination and CSR slot, packed to u32 like `LinearRows`.
+    resist: Vec<(u32, u32)>,
     charge: Vec<(usize, f64)>,
 }
 
@@ -7672,8 +7674,17 @@ pub(super) struct LinearDeltaPlan {
     linear_work: usize,
 }
 
+/// Narrow a frozen linear-RC stamp index for a packed plan.
+pub(super) fn rc_index(i: usize) -> Result<u32> {
+    u32::try_from(i).map_err(|_| error(format!("linear RC stamp index {i} exceeds u32 range")))
+}
+
 impl LinearDeltaPlan {
-    pub(super) fn new(native: &Native, linear: &[(usize, usize, usize)], rc: &RcStamp) -> Self {
+    pub(super) fn new(
+        native: &Native,
+        linear: &[(usize, usize, usize)],
+        rc: &RcStamp,
+    ) -> Result<Self> {
         let mut rows: Vec<_> = (0..native.f.len().div_ceil(CHUNK_ROWS))
             .map(|_| LinearRows::default())
             .collect();
@@ -7681,9 +7692,12 @@ impl LinearDeltaPlan {
             .map(|_| LinearTerms::default())
             .collect();
         for &(i, j, slot) in linear {
-            rows[i / CHUNK_ROWS].resist.push((i % CHUNK_ROWS, j, slot));
+            let packed = (rc_index(i % CHUNK_ROWS)?, rc_index(j)?, rc_index(slot)?);
+            rows[i / CHUNK_ROWS].resist.push(packed);
             let dst = native.resist_csc[slot];
-            csc[dst / CHUNK_CSC].resist.push((dst % CHUNK_CSC, slot));
+            csc[dst / CHUNK_CSC]
+                .resist
+                .push((rc_index(dst % CHUNK_CSC)?, packed.2));
         }
         // RcStamp enumerates the linear capacitance in CSR order.
         for (slot, c) in rc.capacitance() {
@@ -7702,12 +7716,12 @@ impl LinearDeltaPlan {
                 (!terms.resist.is_empty() || !terms.charge.is_empty()).then_some(i)
             })
             .collect();
-        Self {
+        Ok(Self {
             rows,
             csc,
             linear_chunks,
             linear_work: linear.len() + rc.slots.len(),
-        }
+        })
     }
 }
 
@@ -9998,7 +10012,7 @@ impl Native {
             let end = start + values.len();
             let rows = &plan.rows[index];
             for &(i, j, slot) in &rows.resist {
-                values[i] -= base[slot].1 * x[j];
+                values[i as usize] -= base[slot as usize].1 * x[j as usize];
             }
 
             // Stream independent rows between the two sparse subtractions.
@@ -10062,7 +10076,7 @@ impl Native {
             if jac {
                 let chunk = &plan.csc[index];
                 for &(dst, slot) in &chunk.resist {
-                    values[dst] += base[slot].1;
+                    values[dst as usize] += base[slot as usize].1;
                 }
                 for &(dst, c) in &chunk.charge {
                     values[dst] += k * c;
@@ -14460,7 +14474,7 @@ mod tests {
             ..
         } = &mut *w;
         let n = native.as_mut().unwrap();
-        let plan = LinearDeltaPlan::new(n, linear_terms, rc);
+        let plan = LinearDeltaPlan::new(n, linear_terms, rc)?;
         assert_eq!(plan.linear_chunks, [0, 2]);
         let base: Vec<_> = rc.base.iter().map(|&g| (0, g)).collect();
         let mut x = vec![0.; n.f.len()];

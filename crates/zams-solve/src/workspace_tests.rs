@@ -2595,7 +2595,7 @@ fn fused_stamps_match_csr_bits_and_allocate_nothing() -> Result<()> {
             1,
             &c.core.plans.newton_plan,
         )?;
-        w.prepare_fused(&c.core);
+        w.prepare_fused(&c.core)?;
         let pool = w.native.as_ref().map(|n| n.pool.clone());
         let mut arenas = pool.as_ref().map(|p| p.lock().unwrap());
         let snapshots = arenas.as_ref().map(|p| p.snapshots()).unwrap_or_default();
