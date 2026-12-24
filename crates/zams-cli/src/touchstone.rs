@@ -151,6 +151,7 @@ pub(super) fn filename(token: &str, origin: &SourceLine) -> Result<PathBuf> {
     Ok(origin.file.parent().unwrap_or(Path::new(".")).join(name))
 }
 
+const MAX_TOUCHSTONE_BYTES: u64 = 256 * 1024 * 1024;
 const PASSIVITY_TOL: f64 = 5e-4;
 
 /// Touchstone files are read and validated up to 64 ports. The causal
@@ -282,8 +283,16 @@ impl Cache {
             return Err(format!("expected {n} terminal pairs, got {} terminals", terminals).into());
         }
         let text = match sources {
-            Some(sources) => sources.load(canonical)?.0,
-            None => Arc::new(crate::source_text::SourceText::load(canonical)?.text()?),
+            Some(sources) => {
+                sources
+                    .load_limited(canonical, Some(MAX_TOUCHSTONE_BYTES))?
+                    .0
+            }
+            None => {
+                let bytes = crate::source_text::SourceText::load(canonical)?
+                    .bytes_limited(MAX_TOUCHSTONE_BYTES)?;
+                Arc::new(crate::source_text::SourceText::decode(bytes))
+            }
         };
         let mut entries = self.0.lock().unwrap();
         let network = match entries.entry((n, text, instance.clip, lumped)) {

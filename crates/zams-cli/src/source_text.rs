@@ -83,6 +83,25 @@ impl SourceText {
         self.reader.read_to_end(&mut bytes)?;
         Ok(bytes)
     }
+    pub fn bytes_limited(mut self, limit: u64) -> io::Result<Vec<u8>> {
+        let too_large = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("input exceeds {limit} bytes"),
+            )
+        };
+        if self.reader.get_ref().metadata()?.len() > limit {
+            return Err(too_large());
+        }
+        // Also bound streams and files that grow after the metadata check.
+        let mut bytes = Vec::new();
+        self.reader.by_ref().take(limit).read_to_end(&mut bytes)?;
+        if !self.reader.fill_buf()?.is_empty() {
+            return Err(too_large());
+        }
+        Ok(bytes)
+    }
+
     pub fn text(self) -> io::Result<String> {
         self.bytes().map(Self::decode)
     }

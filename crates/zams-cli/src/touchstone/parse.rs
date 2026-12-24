@@ -122,6 +122,18 @@ impl Header {
     }
 }
 
+// Count full complex matrices even when only one triangle is stored.
+const MAX_MATRIX_ELEMENTS: usize = 16_777_216;
+
+fn matrix_elements(records: usize, cells: usize) -> Result<usize> {
+    records
+        .checked_mul(cells)
+        .filter(|&count| count <= MAX_MATRIX_ELEMENTS)
+        .ok_or_else(|| {
+            format!("Touchstone data exceeds {MAX_MATRIX_ELEMENTS} matrix elements").into()
+        })
+}
+
 // A file has one record shape, even when physical lines split or pack records.
 struct Decoder {
     header: Header,
@@ -158,9 +170,11 @@ impl Decoder {
         // At least one digit and one separator per field (the header covers
         // a missing final newline). Counts can only lower this initial limit.
         let min_rec = width.checked_mul(2).ok_or("record size overflow")?;
-        let limit = (text.len() / min_rec).min(16_384);
+        let limit = (text.len() / min_rec)
+            .min(16_384)
+            .min(MAX_MATRIX_ELEMENTS / cells);
         let records = header.frequencies.map_or(limit, |count| count.min(limit));
-        let values = records.checked_mul(cells).ok_or("sample size overflow")?;
+        let values = matrix_elements(records, cells)?;
         let conversion = Conversion::new(&header, cells);
         Ok(Self {
             header,
@@ -249,7 +263,14 @@ impl Decoder {
         }
         let n = self.header.references.len();
         let start = self.scattering.len();
-        self.scattering.resize(start + n * n, Z::default());
+        let end = matrix_elements(self.hz.len() + 1, n * n)?;
+        // Vec's geometric growth could otherwise reserve beyond the cap.
+        let capacity = self.scattering.capacity();
+        if end > capacity && capacity > MAX_MATRIX_ELEMENTS / 2 {
+            self.scattering
+                .try_reserve_exact(MAX_MATRIX_ELEMENTS - start)?;
+        }
+        self.scattering.resize(end, Z::default());
         let matrix = &mut self.scattering[start..];
         for (&(i, j), &[a, b]) in self.coords.iter().zip(self.fields[1..].as_chunks::<2>().0) {
             let z = self.header.encoding.decode(a, b)?;
@@ -744,6 +765,23 @@ mod parity {
         header.frequencies = Some(usize::MAX);
         let decoder = Decoder::new(header, &" ".repeat(545)).unwrap();
         assert_eq!(decoder.hz.capacity(), 0);
+        assert_eq!(decoder.scattering.capacity(), 0);
+    }
+
+    #[test]
+    fn touchstone_matrix_limit_counts_expanded_records() {
+        let cells = 64 * 64;
+        assert_eq!(matrix_elements(4096, cells).unwrap(), MAX_MATRIX_ELEMENTS);
+        assert!(matrix_elements(usize::MAX, cells).is_err());
+        let mut header = Header::options("# Hz S RI", 64, true).unwrap();
+        header.layout = Layout::Lower;
+        let mut decoder = Decoder::new(header, "").unwrap();
+        // Simulate the full frequency grid without allocating 256 MiB.
+        decoder.hz.resize(4096, 0.);
+        decoder.fields.resize(decoder.width, 0.);
+        decoder.fields[0] = 1.;
+        let error = decoder.record().unwrap_err().to_string();
+        assert!(error.contains("16777216 matrix elements"));
         assert_eq!(decoder.scattering.capacity(), 0);
     }
 

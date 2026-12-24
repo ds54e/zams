@@ -1515,7 +1515,7 @@ impl Cards {
         for (path, hash) in point.input_hashes() {
             let path = crate::source_text::canonicalize_input(path)?;
             let eager = self.preloaded.disk.hashes.get(&path);
-            let deferred = sources.get(&path).map(|(_, digest)| digest);
+            let deferred = sources.get(&path).map(|snapshot| &snapshot.hash);
             if [eager, deferred, parsed.get(&path)]
                 .into_iter()
                 .flatten()
@@ -2037,11 +2037,17 @@ impl<'a> Include<'a> {
     }
 }
 
+struct CampaignSnapshot {
+    text: Arc<String>,
+    hash: String,
+    bytes: u64,
+}
+
 // Each elaboration clones the syntax cache. Share the bytes selected by the
 // nominal points across those clones, including deferred .lib and nport files.
 #[derive(Default)]
 pub(crate) struct CampaignSources {
-    files: Mutex<BTreeMap<PathBuf, (Arc<String>, String)>>,
+    files: Mutex<BTreeMap<PathBuf, CampaignSnapshot>>,
     // Spectre and PWL readers retain only parsed lines or samples.
     parsed: Mutex<BTreeMap<PathBuf, String>>,
 }
@@ -2064,13 +2070,40 @@ impl CampaignSources {
     }
 
     pub(crate) fn load(&self, path: &Path) -> std::io::Result<(Arc<String>, String)> {
+        self.load_limited(path, None)
+    }
+
+    pub(crate) fn load_limited(
+        &self,
+        path: &Path,
+        limit: Option<u64>,
+    ) -> std::io::Result<(Arc<String>, String)> {
         let mut files = self.files.lock().unwrap();
         if let Some(snapshot) = files.get(path) {
-            return Ok(snapshot.clone());
+            if let Some(limit) = limit.filter(|&limit| snapshot.bytes > limit) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("input exceeds {limit} bytes"),
+                ));
+            }
+            return Ok((snapshot.text.clone(), snapshot.hash.clone()));
         }
-        let snapshot = CardCache::snapshot(path, |_| {})?;
-        files.insert(path.to_owned(), snapshot.clone());
-        Ok(snapshot)
+        let source = crate::source_text::SourceText::load(path)?;
+        let bytes = match limit {
+            Some(limit) => source.bytes_limited(limit)?,
+            None => source.bytes()?,
+        };
+        let size = bytes.len() as u64;
+        let (text, hash) = CardCache::decode_snapshot(bytes)?;
+        files.insert(
+            path.to_owned(),
+            CampaignSnapshot {
+                text: text.clone(),
+                hash: hash.clone(),
+                bytes: size,
+            },
+        );
+        Ok((text, hash))
     }
 }
 
@@ -2111,11 +2144,17 @@ impl CardCache {
         ready: impl FnOnce(&Arc<String>),
     ) -> std::io::Result<(Arc<String>, String)> {
         let bytes = crate::source_text::SourceText::load(path)?.bytes()?;
-        let hash = crate::compile::digest(&bytes[..])?;
-        let src = crate::source_text::SourceText::decode(bytes);
-        let src = Arc::new(src);
+        let (src, hash) = Self::decode_snapshot(bytes)?;
         ready(&src);
         Ok((src, hash))
+    }
+
+    fn decode_snapshot(bytes: Vec<u8>) -> std::io::Result<(Arc<String>, String)> {
+        let hash = crate::compile::digest(&bytes[..])?;
+        Ok((
+            Arc::new(crate::source_text::SourceText::decode(bytes)),
+            hash,
+        ))
     }
 
     fn source(&mut self, path: &Path) -> Result<&Arc<String>> {

@@ -54,11 +54,10 @@ fn canonical_64_port_v2_round_trip_is_bit_exact_and_fit_width_is_reported() -> R
     assert_eq!(again.scattering, data.scattering);
     assert_eq!(again.to_string(), canonical);
     let independent = zams_solve::passive::touchstone64::parse_touchstone(&canonical, Some(n))?;
-    for (sample, matrix) in independent
-        .samples()
-        .iter()
-        .zip(data.scattering.chunks_exact(n * n))
-    {
+    let samples = independent.samples();
+    let matrices = data.scattering.chunks_exact(n * n);
+    assert_eq!(samples.len(), matrices.len());
+    for (sample, matrix) in samples.iter().zip(matrices) {
         assert_eq!(sample.s, matrix);
     }
 
@@ -150,6 +149,48 @@ fn malformed_files_are_rejected() {
         );
     }
     assert!(parse::read("# Hz Z RI\n0 -1 0", 1).is_err());
+}
+
+#[test]
+fn oversized_touchstone_files_are_rejected_before_decoding() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("large.s64p");
+    fs::File::create(&path)?.set_len(MAX_TOUCHSTONE_BYTES + 1)?;
+    let instance = Instance {
+        clip: false,
+        name: "y1".into(),
+        multiplier: 1.,
+        file: path.clone(),
+        pins: vec!["0".into(); 128],
+        origin: SourceLine {
+            file: dir.0.join("circuit.sp").into(),
+            line: 2,
+        },
+    };
+    let campaign = crate::cards::CampaignSources::default();
+    for sources in [None, Some(&campaign)] {
+        let error = Cache::default()
+            .load(&instance, &path, sources, false)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("exceeds 268435456 bytes"));
+    }
+    Ok(())
+}
+
+#[test]
+fn touchstone_campaign_limit_counts_original_bytes_on_cache_hits() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("one.s1p");
+    let input = "\u{feff}# Hz S RI\n0 .25 0";
+    fs::write(&path, input)?;
+    let campaign = crate::cards::CampaignSources::default();
+    let size = input.len() as u64;
+    let (text, _) = campaign.load_limited(&path, Some(size))?;
+    assert_eq!(*text, "# Hz S RI\n0 .25 0");
+    let error = campaign.load_limited(&path, Some(size - 1)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    Ok(())
 }
 
 #[test]
