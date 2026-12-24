@@ -203,6 +203,9 @@ impl Writer<'_> {
             Ok(values) if values.contains(&None) => ("unresolved", values),
             Ok(values) => ("ok", values),
             Err(e) => {
+                if crate::orbit_diagnostic(&e.to_string()).is_some() {
+                    return Err(format!("MC run {run}: {e}"));
+                }
                 let assertion = e.is::<crate::soa::AssertionError>();
                 if assertion {
                     self.assertions.fetch_add(1, Ordering::Relaxed);

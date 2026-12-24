@@ -367,10 +367,14 @@ Bpump 0 out I=0.004*v(out)*v(lo)^2
         None,
         &["hb", "--pnoise", "100k", "--probe", "v(out)"],
     );
-    assert!(!out.status.success() && out.stdout.is_empty());
+    assert_eq!(out.status.code(), Some(4));
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert_eq!(report["stability"].string(), "UNSTABLE");
+    assert_eq!(report["reason_code"].string(), "DRIVEN_ORBIT_UNSTABLE");
+    assert!(report["rows"].array().is_empty());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("stable orbit") && err.contains("Floquet"),
+        err.contains("unstable orbit") && err.contains("Floquet"),
         "{err}"
     );
 }

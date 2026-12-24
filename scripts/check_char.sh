@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from any directory. Select --sky130, --sg13g2 MODELS_DIR PSP103_OSDI,
+# Run from any directory. Select --verify-views, --sky130, --sg13g2 MODELS_DIR PSP103_OSDI,
 # or a directory containing cell.toml and pad.toml.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -29,7 +29,30 @@ TOML
     compare --liberty "$tmp/inv.toml" "$name"
 }
 
-if [[ "$input" == --sg13g2 ]]; then
+if [[ "$input" == --verify-views ]]; then
+    cat > "$tmp/inv.sp" <<'SPICE'
+* Meyer inverter
+.model n nmos level=1 vto=0.32 kp=200u tox=5n
+.model p pmos level=1 vto=-0.32 kp=200u tox=5n
+mn y a 0 0 n w=1u l=0.1u
+mp y a vdd vdd p w=1u l=0.1u
+.end
+SPICE
+    cat > "$tmp/inv.toml" <<'TOML'
+cell = "INV"
+netlist = "inv.sp"
+slews_ps = [18, 22]
+loads_ff = [14, 16]
+settle_ps = 180
+max_step_ps = 0.25
+TOML
+    for threads in 1 8; do
+        "$bin" char --verify-views "$tmp/inv.toml" --threads "$threads" --tick 10fs \
+            --views "$tmp/views-$threads" --out "$tmp/report-$threads.json"
+    done
+    cmp "$tmp/report-1.json" "$tmp/report-8.json"
+    diff -r "$tmp/views-1" "$tmp/views-8"
+elif [[ "$input" == --sg13g2 ]]; then
     # Stage links so paths from the command line never enter SPICE syntax.
     ln -s "$(realpath "${3:?expected IHP models directory}")" "$tmp/models"
     ln -s "$(realpath "${4:?expected trusted psp103.osdi}")" "$tmp/psp103.osdi"

@@ -27,7 +27,9 @@ To replay a case, run `zams` with those arguments and append `--threads 1` or
 
 * Tables have `columns`, `rows` and `schema_version`. Column order, labels, units embedded
   in names, row width, row order, and cell types are part of the contract.
-  JSON nulls correspond to empty CSV fields. Explicit CSV must match the default.
+  Successful driven HB, forced PSS and PAC tables include `"stability": "STABLE"`
+  and `"reason_code": null`.
+  JSON nulls in the result rows correspond to empty CSV fields. Explicit CSV must match the default.
 * A transient report describes one run or wraps stepped reports in `runs`.
   `waveform` in the corpus describes the separate CSV samples. With
   `--json-out FILE`, the file must match the JSON-only output and stdout must

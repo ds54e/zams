@@ -54,14 +54,7 @@ impl<'a> Bench<'a> {
             .collect()
     }
     pub fn edge(&self, mid: f64, ramp: f64, v: f64, rise: bool) -> Wave {
-        let mut fractions = vec![0., self.spec.lo, 0.5, self.spec.hi, 1.];
-        if !rise {
-            fractions.reverse()
-        }
-        fractions
-            .into_iter()
-            .map(|f| (mid + if rise { f - 0.5 } else { 0.5 - f } * ramp, v * f))
-            .collect()
+        edge(self.spec, mid, ramp, v, rise)
     }
     fn builder(&self, v: f64, inputs: &[Source], fixture: Fixture) -> Result<CircuitBuilder> {
         let mut b = if let Some(d) = &self.deck {
@@ -224,6 +217,18 @@ pub struct Window {
     pub pin: usize,
 }
 
+impl Window {
+    pub fn ramp(s: &Spec, ramp: f64, pin: usize) -> Self {
+        Self {
+            start: 0.,
+            mid: ramp,
+            stop: 1.5 * ramp + s.settle,
+            step: s.step.min(ramp / 24.),
+            pin,
+        }
+    }
+}
+
 // One topology per queue, with each bench confined to its worker for the
 // lifetime of the queue. Restore submission order even on a failed solve.
 pub fn sweep<T: Sync, U: Send>(
@@ -280,4 +285,15 @@ pub fn sweep<T: Sync, U: Send>(
             fallbacks,
         ))
     })
+}
+
+pub(super) fn edge(spec: &Spec, mid: f64, ramp: f64, v: f64, rise: bool) -> Wave {
+    let mut fractions = vec![0., spec.lo, 0.5, spec.hi, 1.];
+    if !rise {
+        fractions.reverse()
+    }
+    fractions
+        .into_iter()
+        .map(|f| (mid + if rise { f - 0.5 } else { 0.5 - f } * ramp, v * f))
+        .collect()
 }

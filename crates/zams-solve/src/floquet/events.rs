@@ -54,8 +54,25 @@ impl PeriodicOrbit {
                 Ok(shoot_grid(s, cfg, &section, &mut iterations))
             })?
         };
-        let (coarse, multipliers) = solve(1.)?;
-        let (refined, refined_multipliers) = solve(0.5)?;
+        // Refine both grids together. A local RHP mode only limits h,
+        // never the verdict on the full cycle.
+        let mut factor = 1.;
+        let (coarse, multipliers, refined, refined_multipliers) = loop {
+            let h = sim.config.max_step * factor;
+            if factor < 1. / 1024. || h * 0.5 < sim.config.min_step {
+                return Err(error("UNDECIDABLE growth resolution budget exhausted").into());
+            }
+            if sim.circuit.growth_resolved(sim.time, &sim.x, h)? {
+                let (a, ma) = solve(factor)?;
+                if growth_resolved(&a)? {
+                    let (b, mb) = solve(0.5 * factor)?;
+                    if growth_resolved(&b)? {
+                        break (a, ma, b, mb);
+                    }
+                }
+            }
+            factor *= 0.5;
+        };
         refined.tape.check_path(coarse.path())?;
         stability(&multipliers, &refined_multipliers, coarse.tape.step_count())?;
         Ok(EventOrbit {
@@ -66,6 +83,24 @@ impl PeriodicOrbit {
             newton_iterations: iterations,
         })
     }
+}
+
+fn growth_resolved(orbit: &PeriodicOrbit) -> Result<bool> {
+    let mut previous = None;
+    for (c, s) in orbit.tape.dense_steps() {
+        let h = s.end - s.start;
+        // A linear segment has the same pencil until the next jump.
+        if !c.traits().nonlinear()
+            && previous.is_some_and(|(last, width)| std::ptr::eq(c, last) && width >= h)
+        {
+            continue;
+        }
+        if !c.growth_resolved(s.end, &s.last, h)? {
+            return Ok(false);
+        }
+        previous = Some((c as *const _, h));
+    }
+    Ok(true)
 }
 
 fn stability(coarse: &[Complex64], fine: &[Complex64], steps: usize) -> Result<()> {

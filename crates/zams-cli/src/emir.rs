@@ -62,10 +62,19 @@ fn combine(a: Status, b: Status) -> Status {
     match (a, b) {
         (Status::Fail, _) | (_, Status::Fail) => Status::Fail,
         (Status::Pass, Status::Pass) => Status::Pass,
+        (Status::Inconclusive, _) | (_, Status::Inconclusive) => Status::Inconclusive,
         _ => Status::Unknown,
     }
 }
 fn verdict(currents: [Option<f64>; 3], limits: [Option<f64>; 3], resolved: bool) -> Status {
+    interval_verdict(currents, limits, resolved, [0.; 3])
+}
+fn interval_verdict(
+    currents: [Option<f64>; 3],
+    limits: [Option<f64>; 3],
+    resolved: bool,
+    uncertainty: [f64; 3],
+) -> Status {
     let start = if resolved {
         Status::Pass
     } else {
@@ -74,15 +83,18 @@ fn verdict(currents: [Option<f64>; 3], limits: [Option<f64>; 3], resolved: bool)
     currents
         .into_iter()
         .zip(limits)
-        .fold(start, |status, pair| {
+        .zip(uncertainty)
+        .fold(start, |status, (pair, delta)| {
             combine(
                 status,
                 match pair {
                     (Some(i), Some(l)) if i.is_finite() && l.is_finite() && l > 0. => {
-                        if i.abs() > l {
+                        if i.abs() - delta > l {
                             Status::Fail
-                        } else {
+                        } else if i.abs() + delta <= l {
                             Status::Pass
+                        } else {
+                            Status::Inconclusive
                         }
                     }
                     _ => Status::Unknown,
@@ -192,6 +204,23 @@ fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
         Some(file) => parse_limits(&std::fs::read_to_string(file)?)?,
         None => Limits::new(),
     };
+    let thresholds: Vec<_> = records
+        .iter()
+        .map(|(seg, _)| {
+            let layer = seg.layer.to_ascii_lowercase();
+            let width = seg.width_m.filter(|w| w.is_finite() && *w > 0.);
+            if !seg.explicit_layer || layer == "unknown" {
+                [None; 3]
+            } else {
+                limits
+                    .get(&layer)
+                    .copied()
+                    .unwrap_or_default()
+                    .map(|l| l.zip(width).map(|(l, w)| l * w))
+            }
+        })
+        .collect();
+    let mut uncertainty = vec![[0.; 3]; traces.len()];
     let mut gamma = 0;
     let mut bounce = 0_f64;
     let mut resolved = false;
@@ -201,20 +230,73 @@ fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
         let mut config = deck.transient_config()?;
         config.osdi_workers = workers;
         config.backend = Backend::Auto;
-        let mut sim = crate::sim::start_transient(&deck, c, config, &resistances)?;
-        resolved = stop > 0.;
-        while sim.time < stop {
-            resolved &= sim.emir_time_resolved();
-            let (step, _) = sim.step(sim.emir_step_limit(stop))?;
-            resistances.check_endpoint(&sim, &step)?;
-            gamma = gamma.max(sim.stats.last_linear.gamma_dim);
-            for trace in &mut traces {
-                trace.observe(&step, &sim.x, pad);
+        // Halve the *observed* maximum step, since a source bandwidth
+        // cap can be much smaller than the deck's requested print step.
+        let empty = traces.clone();
+        let mut previous = vec![[0.; 3]; traces.len()];
+        let mut straddles = vec![false; traces.len()];
+        // A constant dense trajectory has exact moments. Carry this
+        // condition across all meshes, including discontinuity limits.
+        let mut constant = c.max_source_frequency() == 0.;
+        for level in 0..=7 {
+            let mut sim =
+                crate::sim::start_transient(&deck, c.clone(), config.clone(), &resistances)?;
+            traces.clone_from(&empty);
+            bounce = 0.;
+            resolved = stop > 0.;
+            let mut widest = 0_f64;
+            while sim.time < stop {
+                resolved &= sim.emir_time_resolved();
+                let (step, _) = sim.step(sim.emir_step_limit(stop))?;
+                widest = widest.max(step.end - step.start);
+                resistances.check_endpoint(&sim, &step)?;
+                if constant {
+                    constant = step.first == step.last
+                        && step.first == sim.x
+                        && (step.stage.is_empty() || step.first.as_ref() == step.stage.as_slice());
+                }
+                gamma = gamma.max(sim.stats.last_linear.gamma_dim);
+                for trace in &mut traces {
+                    trace.observe(&step, &sim.x, pad);
+                }
+                bounce = bounce.max(zams_solve::emir::peak_voltage(
+                    &step, &sim.x, ground, GROUND,
+                ));
             }
-            bounce = bounce.max(zams_solve::emir::peak_voltage(
-                &step, &sim.x, ground, GROUND,
-            ));
+            if !resolved {
+                break;
+            }
+            for (i, t) in traces.iter().enumerate() {
+                let (avg, rms) = t.moments(stop);
+                let now = [avg, rms, t.peak];
+                // Bound the signed difference before taking the magnitude.
+                // A safety factor covers first-order convergence and motion
+                // of a peak between adjacent dense polynomials.
+                if level > 0 && !constant {
+                    uncertainty[i] = std::array::from_fn(|j| {
+                        4. * (now[j] - previous[i][j]).abs() + 64. * f64::EPSILON * t.peak
+                    });
+                    straddles[i] =
+                        interval_verdict(now.map(Some), thresholds[i], true, uncertainty[i])
+                            == Status::Inconclusive;
+                }
+                previous[i] = now;
+            }
+            if level >= 2 && !straddles.contains(&true) {
+                break;
+            }
+            let next = 0.5 * widest.min(config.max_step);
+            if next < config.min_step || next <= 0. {
+                if level == 0 {
+                    resolved = false;
+                    uncertainty.fill([f64::INFINITY; 3]);
+                }
+                break;
+            }
+            config.max_step = next;
+            config.initial_step = config.initial_step.min(next);
         }
+        resolved &= !straddles.contains(&true);
     } else {
         let x = c.operating_point(None, None, &Backend::Auto)?;
         if x.len() >= 100_000 {
@@ -246,17 +328,7 @@ fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
             let (i, rms) = trace.moments(deck.tran.unwrap().1);
             (Some(i), Some(rms), Some(trace.peak), Some(trace.drop_v))
         };
-        let layer = seg.layer.to_ascii_lowercase();
-        let width = seg.width_m.filter(|w| w.is_finite() && *w > 0.);
-        let max = if !seg.explicit_layer || layer == "unknown" {
-            [None; 3]
-        } else {
-            limits
-                .get(&layer)
-                .copied()
-                .unwrap_or_default()
-                .map(|l| l.zip(width).map(|(l, w)| l * w))
-        };
+        let max = thresholds[idx];
         let dt = rms
             .zip(rth)
             .map(|(i, k)| tile + i * i * r * (1. + tc * tile) * k);
@@ -264,7 +336,11 @@ fn analyze(flags: &Flags, workers: usize) -> Result<(Status, String)> {
             && drop.is_some_and(f64::is_finite)
             && bounce.is_finite()
             && dt.is_none_or(f64::is_finite);
-        let s = verdict([avg, rms, peak], max, valid);
+        let s = if dc.is_some() {
+            verdict([avg, rms, peak], max, valid)
+        } else {
+            interval_verdict([avg, rms, peak], max, valid, uncertainty[idx])
+        };
         status = combine(status, s);
         if idx > 0 {
             out.push(',');
@@ -352,6 +428,8 @@ Use .tran for RMS and peak currents. DC alone cannot certify wires.
     writeln!(std::io::stdout(), "{report}")?;
     Ok(if status == Status::Pass {
         ExitCode::SUCCESS
+    } else if status == Status::Inconclusive {
+        ExitCode::from(5)
     } else {
         ExitCode::FAILURE
     })

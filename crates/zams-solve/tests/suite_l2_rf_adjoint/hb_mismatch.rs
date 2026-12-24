@@ -175,6 +175,9 @@ fn selected_winding_includes_mutual_charge() -> Result<()> {
         fn nodes(&self) -> &[Node] {
             &self.0
         }
+        fn has_constant_jacobian(&self) -> bool {
+            true
+        }
         fn is_time_invariant(&self) -> bool {
             true
         }

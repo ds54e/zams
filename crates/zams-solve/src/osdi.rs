@@ -29,28 +29,14 @@ use zams_osdi::{
     abi, MappedStamp, OsdiArena, OsdiLibrary, ParamScope, Purity, PurityReport, QualificationCache,
 };
 
-// The CLI consumes --preset before constructing a circuit. Only the explicit
-// transient command selects a native policy. Solver options such as reltol,
-// TRAL radius and reduced Newton can all be set independently on cx.
-fn bsim4_preset(mut args: impl Iterator<Item = std::ffi::OsString>) -> u32 {
-    if !matches!(
-        args.next().as_deref().and_then(|s| s.to_str()),
-        Some("sim" | "tran")
-    ) {
-        return 0;
+fn bsim4_preset(mode: zams_api::AdapterMode) -> u32 {
+    use zams_api::AdapterMode;
+    match mode {
+        AdapterMode::Off => 0,
+        AdapterMode::Ax => abi::EVAL_BYPASS_AX,
+        AdapterMode::Mx => abi::EVAL_BYPASS_MX,
     }
-    if args.any(|arg| arg == "--preset") {
-        match args.next().as_deref().and_then(|s| s.to_str()) {
-            Some("ax") => return abi::EVAL_BYPASS_AX,
-            Some("mx") => return abi::EVAL_BYPASS_MX,
-            _ => {}
-        }
-    }
-    0
 }
-
-static BSIM4_PRESET: std::sync::LazyLock<u32> =
-    std::sync::LazyLock::new(|| bsim4_preset(std::env::args_os().skip(1)));
 
 fn stamp_flags(mode: EvalMode, preset: u32, exact: bool, retry: bool) -> u32 {
     let analysis = match mode.analysis {
@@ -2084,6 +2070,8 @@ pub(super) struct Layout {
     node_mapping: Vec<u32>,
     internal: Vec<bool>,
     flow_slots: Vec<u32>,
+    non_electrical_slots: Vec<u32>,
+    thermal_slots: Vec<u32>,
     absolute_storage: Vec<u32>,
     names: Vec<String>,
     entries: Vec<(u32, u32, bool)>,
@@ -2096,6 +2084,7 @@ pub(super) struct Layout {
 pub(super) struct BoundLayout {
     layout: Arc<Layout>,
     rows: Arc<[usize]>,
+    charge_conserved: bool,
 }
 
 /// Condense stores sorted interior rows followed by sorted boundary rows.
@@ -5279,6 +5268,26 @@ impl Layout {
                 .enumerate()
                 .filter_map(|(i, &flow)| flow.then_some(i as u32))
                 .collect(),
+            non_electrical_slots: map
+                .slot_class
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &class)| {
+                    (!matches!(
+                        class,
+                        zams_osdi::SlotClass::Terminal | zams_osdi::SlotClass::Internal
+                    ))
+                    .then_some(i as u32)
+                })
+                .collect(),
+            thermal_slots: map
+                .slot_class
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &class)| {
+                    (class == zams_osdi::SlotClass::Thermal).then_some(i as u32)
+                })
+                .collect(),
             absolute_storage,
             names: arena.active_node_names(),
             entries: map
@@ -5314,6 +5323,7 @@ impl BoundLayout {
                         .iter()
                         .map(|&r| r as usize)
                         .collect(),
+                    charge_conserved: arena.purity_report().charge_conserved,
                 }
             })
             .collect()
@@ -5407,6 +5417,12 @@ impl BoundLayout {
             .iter()
             .any(|&slot| self.rows[slot as usize] == idx)
     }
+    pub(super) fn is_thermal_row(&self, idx: usize) -> bool {
+        self.layout
+            .thermal_slots
+            .iter()
+            .any(|&slot| self.rows[slot as usize] == idx)
+    }
     pub(super) fn pattern(&self, pat: &mut Matrix, caps: &mut Vec<(Node, Node)>) {
         for row in self.absolute_storage_rows() {
             caps.push((Node(row), GROUND));
@@ -5416,6 +5432,42 @@ impl BoundLayout {
                 stamp(pat, i, j, 1.);
                 caps.push((i, j));
             }
+        }
+    }
+
+    pub(super) fn conserved_charge_edges(&self, edges: &mut Vec<(Node, Node)>) {
+        if !self.charge_conserved {
+            edges.extend(self.rows.iter().map(|&r| (Node(r), GROUND)));
+            return;
+        }
+        for row in self.absolute_storage_rows() {
+            edges.push((Node(row), GROUND));
+        }
+        let mut non_elec = vec![false; self.rows.len()];
+        for &slot in &self.layout.non_electrical_slots {
+            non_elec[slot as usize] = true;
+            edges.push((Node(self.rows[slot as usize]), GROUND));
+        }
+        let node = |slot| {
+            if slot == abi::GROUND {
+                GROUND
+            } else {
+                Node(self.rows[slot as usize])
+            }
+        };
+        for &(i, j, react) in &self.layout.entries {
+            if !react {
+                continue;
+            }
+            // Thermal/flow columns (e.g. dQ_i/dT on VBIC dt) parameterize
+            // electrical charges without transferring electrical charge out
+            // of a floating island.
+            let i_non_elec = i != abi::GROUND && non_elec[i as usize];
+            let j_non_elec = j != abi::GROUND && non_elec[j as usize];
+            if i_non_elec || j_non_elec {
+                continue;
+            }
+            edges.push((node(i), node(j)));
         }
     }
 }
@@ -5670,10 +5722,16 @@ impl Arenas {
             .filter(|(_, arena)| arena.has_mx_bypass_layout())
     }
 
+    pub(super) fn configured(devices: Vec<OsdiArena>, mode: zams_api::AdapterMode) -> Self {
+        let mut arenas = Self::new(devices);
+        arenas.bsim4_preset = bsim4_preset(mode);
+        arenas
+    }
+
     pub(super) fn new(devices: Vec<OsdiArena>) -> Self {
         Self {
             shadow: None,
-            bsim4_preset: *BSIM4_PRESET,
+            bsim4_preset: 0,
             bsim4_hits: Bsim4Hits::default(),
             bsim4_lanes: None,
             reduced_reference: Default::default(),
@@ -5962,6 +6020,20 @@ impl Circuit {
             .map_or_else(Default::default, |n| n.inner.tral_stats)
     }
 
+    /// Configure an independent native pool before starting a simulation.
+    /// Worker forks inherit the policy without consulting process arguments.
+    pub fn set_adapter_mode(&mut self, mode: zams_api::AdapterMode) -> Result<()> {
+        if self.adapter_mode != mode {
+            let mut worker = self.clone();
+            worker.adapter_mode = mode;
+            if !self.core.recipes.is_empty() {
+                worker = worker.worker_without_probes(&[])?;
+            }
+            *self = worker;
+        }
+        Ok(())
+    }
+
     fn with_adapter_bypass<T>(&self, f: impl FnOnce(&Native, &Arenas) -> T) -> Option<T> {
         let w = self.workspace.lock().unwrap();
         // Dereferencing WorkspaceNative would revoke endpoint residency.
@@ -5994,10 +6066,8 @@ impl Circuit {
             recipe.bypass = false;
             recipe.experimental_anchor = false;
         }
+        exact.adapter_mode = zams_api::AdapterMode::Off;
         exact = exact.worker_without_probes(&[])?;
-        if let Some(native) = &exact.workspace.lock().unwrap().native {
-            native.pool.lock().unwrap().bsim4_preset = 0;
-        }
         *self = exact;
         Ok(())
     }
@@ -8524,7 +8594,7 @@ impl Native {
     }
 
     pub(super) fn set_fast_residual(&mut self, reduced_newton: bool) {
-        if (reduced_newton || *BSIM4_PRESET != 0)
+        if (reduced_newton || self.pool.lock().unwrap().bsim4_preset != 0)
             && self.bypass_profile.get_mut().unwrap().is_none()
         {
             Self::profile_bypass(&mut self.bypass_profile, 0, 0);
@@ -8560,11 +8630,7 @@ impl Native {
                 jacobian,
                 cutoff,
                 table,
-            } = if *BSIM4_PRESET == 0 {
-                Bsim4Hits::default()
-            } else {
-                self.pool.lock().unwrap().take_bsim4_profile()
-            };
+            } = self.pool.lock().unwrap().take_bsim4_profile();
             // Retain the legacy total for existing profile consumers.
             let total = residual + jacobian;
             let _ = writeln!(std::io::stderr(), "profile taylor_sample_hits={taylor_sample_hits} jacobian_bypass_hits={jacobian_bypass_hits} in_c_bypass_hits={total} in_c_residual_bypass_hits={residual} in_c_jacobian_bypass_hits={jacobian} in_c_cutoff_hits={cutoff} in_c_table_hits={table}");
@@ -10071,15 +10137,10 @@ mod tests {
 
     #[test]
     fn bsim4_batch_requires_explicit_transient_preset() {
-        let select = |args: &str| bsim4_preset(args.split_whitespace().map(Into::into));
-        assert_eq!(select("sim --reduced-newton on --tral off"), 0);
-        assert_eq!(select("sim --preset cx --reduced-newton on"), 0);
-        assert_eq!(select("op --preset mx"), 0);
-        assert_eq!(select("sim --netlist mx --preset ax"), abi::EVAL_BYPASS_AX);
-        assert_eq!(
-            select("tran --preset mx --reduced-newton off"),
-            abi::EVAL_BYPASS_MX
-        );
+        use zams_api::AdapterMode;
+        assert_eq!(bsim4_preset(AdapterMode::default()), 0);
+        assert_eq!(bsim4_preset(AdapterMode::Ax), abi::EVAL_BYPASS_AX);
+        assert_eq!(bsim4_preset(AdapterMode::Mx), abi::EVAL_BYPASS_MX);
     }
 
     #[test]

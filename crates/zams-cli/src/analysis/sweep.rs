@@ -62,6 +62,7 @@ pub(crate) fn qualify_axes(columns: &[String], axes: &mut [String]) {
 // Keep the formatted rows in their point buffers until all points succeed.
 #[derive(Default)]
 struct Output {
+    stable_orbit: bool,
     dc_samples: Vec<(f64, Vec<[f64; 2]>)>,
     measurements: Vec<crate::measure::Measurements>,
     counters: Option<PhaseCounters>,
@@ -139,6 +140,7 @@ impl Output {
 
     fn commit(&mut self, point: Point) -> Result<()> {
         let mut table = point.table;
+        self.stable_orbit |= table.stable_orbit;
         if let Some(sample) = table.dc_sample.take().filter(|_| point.error.is_none()) {
             if self.dc_samples.len() != sample.offset {
                 return Err("DC measurement set changed during sweep".into());
@@ -282,6 +284,9 @@ impl Output {
         }
         if json {
             out.write_all(b"]")?;
+            if self.stable_orbit {
+                out.write_all(br#","stability":"STABLE","reason_code":null"#)?;
+            }
             match self.measurements.as_slice() {
                 [] => (),
                 [one] => write!(out, "{}", one.fields())?,

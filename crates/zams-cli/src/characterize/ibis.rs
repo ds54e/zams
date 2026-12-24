@@ -132,15 +132,8 @@ fn waveform(b: &mut Bench, rise: bool, rail: bool, k: usize) -> Result<Table> {
     let s = b.spec;
     let v = s.rails[k];
     let ramp = s.ramp(s.slews[0]);
-    let mid = ramp;
-    let inputs = [Source::Pwl(b.edge(mid, ramp, v, rise)), Source::Dc(v)];
-    let w = Window {
-        start: 0.,
-        mid,
-        stop: 1.5 * ramp + s.settle,
-        step: s.step.min(ramp / 24.),
-        pin: 0,
-    };
+    let inputs = [Source::Pwl(b.edge(ramp, ramp, v, rise)), Source::Dc(v)];
+    let w = Window::ramp(s, ramp, 0);
     let t = b.transient(v, &inputs, Fixture::Terminate(if rail { v } else { 0. }), w)?;
     Ok(t.output.iter().map(|&(x, y)| [x, y, 0., 0.]).collect())
 }

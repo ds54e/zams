@@ -2,7 +2,7 @@
 
 ## Install
 
-Linux binaries for `x86_64` and `aarch64` require `glibc 2.28+` (Ubuntu 20.04+, Debian 10+, RHEL 8+, or AlmaLinux 8+). The commands below download the archive, verify its SHA-256 checksum in a temporary directory, and install Zams. `ZAMS_INSTALL_DIR` defaults to `$HOME/.local/bin`.
+Linux binaries for `x86_64` and `aarch64` require `glibc 2.28+` (Ubuntu 20.04+, Debian 10+, RHEL 8+, or AlmaLinux 8+). This installer checks the archive’s SHA-256 before extraction. `ZAMS_INSTALL_DIR` defaults to `$HOME/.local/bin`.
 
 ```bash
 (
@@ -10,7 +10,7 @@ Linux binaries for `x86_64` and `aarch64` require `glibc 2.28+` (Ubuntu 20.04+, 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.20.0
+  tag=v0.21.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -24,11 +24,11 @@ Linux binaries for `x86_64` and `aarch64` require `glibc 2.28+` (Ubuntu 20.04+, 
 )
 ```
 
-If `zams` is not found afterwards, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or invoke the full binary path. Windows (`x86_64`): download `zams-v0.20.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.20.0), verify with `Get-FileHash`, extract `zams.exe`, and add its folder to `PATH`.
+If `zams` is not found afterwards, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or invoke the full binary path. Windows (`x86_64`): download `zams-v0.21.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.21.0), verify with `Get-FileHash`, extract `zams.exe`, and add its folder to `PATH`.
 
-On Apple silicon, look for `zams-<tag>-macos-aarch64.tar.gz` in the release assets. Compare the output of `shasum -a 256` for the archive with its entry in `SHA256SUMS` before extracting `zams`. The native macOS release includes the CLI only.
+On Apple silicon, download `zams-<tag>-macos-aarch64.tar.gz` (CLI only). Check `shasum -a 256` against `SHA256SUMS` before extracting `zams`.
 
-To build from source, run `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`. GitHub Actions: [`.github/actions/setup-zams/action.yml`](../.github/actions/setup-zams/action.yml) with `version: v0.20.0`.
+To build from source, run `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`. GitHub Actions: [`.github/actions/setup-zams/action.yml`](../.github/actions/setup-zams/action.yml) with `version: v0.21.0`.
 
 ## Do this first
 
@@ -40,19 +40,20 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.20.0` and a 1 V divider from `demo`. Pass `--json` to `zams my_circuit.sp` for machine-readable output. For `zams sim --netlist my_circuit.sp --wave-out out.zwf` (or `--plot-out` / `--verify-ngspice`), pass `--probe 'v(out)'` unless the deck selects signals via `.print`, `.save`, or `.probe` (`.meas` alone selects no signals). Check the [release help transcript](cli-help.txt) for primary flags and use mode-specific help such as `zams mismatch dc --help` before extending a command. Some nested usage banners still print legacy names.
+Expect `zams 0.21.0` and a 1 V divider. Use `zams my_circuit.sp --json` for machine-readable output. For `sim` with `--wave-out`, `--plot-out` or `--verify-ngspice`, pass `--probe 'v(out)'` unless `.print`, `.save` or `.probe` selects signals. `.meas` alone selects none. Check [CLI help](cli-help.txt) and nested commands such as `zams mismatch dc --help`. Some banners use legacy names.
 
-For `sim`, `--threads` sets the solver worker budget from 1 through 256. The default is 1. Use `--threads auto` for up to 8 available CPUs. With `--profile`, each run reports the selected budget as `sim threads=N`.
+`sim --threads` accepts 1–256 (default 1) or `auto` for up to 8 CPUs. `--profile` reports the budget as `sim threads=N`.
 
-For adaptive transients, `zams sim --step-ladder sqrt2` uses two step sizes per octave. It promotes one level after three consecutive accepted steps with normalized error at most 0.28. The solver still checks each trial against the same error limit and lands on breakpoints. On a fixed linear circuit, including RLC networks and controlled or floating voltage sources, the solver can reuse a cached sparse LU when the realized integration coefficient matches exactly. Select the same policy when restarting a checkpoint. The default follows `--reduced-newton`, and `--step-ladder on` retains eight levels per octave.
+`zams sim --step-ladder sqrt2` uses two steps per octave and promotes one level after three accepted steps in a row with normalized error at most 0.28. Error checks and breakpoints still apply. Fixed linear circuits, including RLC networks and controlled or floating voltage sources, can reuse sparse LU when the integration coefficient matches exactly. Keep the same policy on restart. The default follows `--reduced-newton`. Use `--step-ladder on` for eight levels per octave.
 
-## 20 primary commands
+## 27 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
 | Verify installation | `demo` | In-memory divider and RC |
 | Bias and time | `op`, `dc` (`--tf`, `--gm-id`), `sim` (`--soa`) | [Deck syntax and outputs](netlists.md) |
-| Linearize and drive | `ac` (`--xf`, `--pz`), `noise`, `stb`, `rf` | [Analyses](analyses.md) |
+| Linearize and drive | `ac` (`--xf`, `--pz`), `xf`, `pz`, `noise`, `stb`, `rf`, `sp` | [Analyses](analyses.md) |
+| Periodic and harmonic analyses | `hb`, `pss`, `pac`, `pnoise` | [Analyses](analyses.md) |
 | Characterize cells | `char` | [Liberty and IBIS](analyses.md#cell-characterization) |
 | Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
 | Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `pvt` | [Variation and yield](analyses.md#variation-and-yield) |
@@ -85,6 +86,7 @@ With adaptive reduced Newton and no noise, mx scales the step ceiling by six. It
 | `zams op --netlist bias.sp --format json` and analysis tables | `"schema_version": 1` with ordered `columns` and `rows` | Generally 0 success or 1 failure. Check the selected mode |
 | `zams sim --netlist rc.sp --json-out -` | Version 1 report, stepped output wraps `runs`. A file destination retains CSV on stdout | Check status even if results exist |
 | `zams check --manifest cases.json --json` | Version 1 summary with `passed`, `total`, `failed`, `cases`. Unmeasured gates are null | 0 PASS or COMPLETED, 1 FAIL, 2 usage/input, 5 INCONCLUSIVE |
+| `zams check --sta-paths paths.json --sdf measured.sdf` | [Frozen OpenSTA paths](sta-paths.md) with standalone ngspice gates, `zams.sta_paths/1` | 0 PASS, 1 FAIL, 2 usage/input, 5 INCONCLUSIVE |
 | `mc --min-yield` | Summary with `min_yield_pct` | 1 below target, 2 invalid target |
 
 Direct runs contain `analysis`, `points`, `measurements` and `coordinates`. Missing measurements can leave nulls and a nonzero exit after output. Match table columns by name and unit. Never interpret null as zero. See the [report fixtures](../crates/zams-cli/tests/schema_v1/README.md).
@@ -141,13 +143,7 @@ Slice, query and find default to run 0. Diff and CSV/RAW export default to all r
 
 `wave fft` checks each selected timestamp interval against the supplied positive sample rate in Hz. It rejects nonuniform spacing and mismatched rates before emitting bins. For adaptive traces, use `wave four` or record on a uniform print grid. Select a power of two between 2 and 2²⁴ samples. A flat trace or a nonfinite sample produces a diagnostic. The JSON `bins` array runs from signed DC through Nyquist with peak amplitudes and cosine-reference phases in degrees.
 
-`--phase` sets the time origin for folding crossing phases and defaults to zero seconds. For a pair of columns, the reader subtracts the negative terminal at each recorded timestamp before interpolating. The default threshold is zero volts for a pair and the midpoint of the observed finite extrema for a single column.
-
-The JSON report gives `eye_width` in seconds for the threshold-free interval containing the UI center. A dwell at threshold occupies its entire interval. At the UI center, `eye_height` is the lowest upper-rail voltage minus the highest lower-rail voltage, in volts. Both measurements use linear interpolation between adjacent finite samples. In fixed-clock mode, the circular mean of the crossing phases sets the edge position within the supplied UI. The decision center lies half a UI later. Statistical mode uses the same edge position to align symbol histories. Its JSON `phase` gives the recovered edge time modulo the UI. `jitter_pp` is the range of the unwrapped crossing offsets and `jitter_rms` is their population standard deviation, both in seconds.
-
-Between transitions the clock advances by an integer number of recovered UIs. An ambiguous count under ±1000 ppm holdover uncertainty or a phase wrap relative to the midpoint of the locked phase errors starts a new acquisition. Runs and nonfinite samples also start a fresh track. Only confirmed locked intervals contribute to recovered eye measurements. The report includes the mean recovered period `ui_hat` in seconds, `locked_transitions`, `lock_segments`, and `lock_losses`. Each locked transition contributes its TIE **before** phase and frequency correction.
-
-Both clocks use the first crossing at each bit edge for the fit. The PLL ignores repeat crossings when updating its phase and frequency. The `repeat_crossings` field counts later crossings at the same edge, which still contribute to the raw eye measurements. The report estimates transition density `rho_t` from the number of complete inter-edge intervals divided by their total bit count. With F the fitted CDF, the solver finds the two crossings of `rho_t * (1 − F(x) + F(x − ui_hat)) = target_ber`. Their separation is `eye_width_at_ber`, and `tj_at_ber` is the remaining part of one UI, both in seconds. Zero random jitter uses the limiting step boundaries. Recovery and BER analysis require at least 64 qualifying transitions. A target below the modeled BER floor produces a closed-eye diagnostic. The reported opening is bounded by the measured eye width and total jitter is at least the observed peak-to-peak jitter, even when the model predicts a full UI of opening.
+See [eye measurements and clock recovery](eye.md) for phase, jitter, lock intervals and BER estimates.
 
 ## Legacy alias migration
 

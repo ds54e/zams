@@ -109,6 +109,9 @@ impl DeviceEval for PolynomialPa {
     fn has_nonlinear_charge(&self) -> bool {
         false
     }
+    fn resist_entry(&self, row: usize, col: usize) -> bool {
+        row == 1 && col == 0
+    }
     fn evaluate(&self, p: &EvalPoint<'_>, s: &mut LocalStamp) -> EvalFlags {
         let u = p.x[0];
         s.f[1] = -0.01 * (u * u + u * u * u);

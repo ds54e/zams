@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod pex;
 mod pins;
+pub(crate) mod slice;
 pub(crate) use pins::PinBindings;
 mod provenance;
 mod reduction;
@@ -655,7 +656,9 @@ impl Network {
             ordered.push(id);
         }
         net.formal_ports = subckt_seen.then_some(ordered);
-        net.defined = DefinedNets::default();
+        if !matches!(import, Import::Wire) {
+            net.defined = DefinedNets::default();
+        }
         if !spef {
             if let Some(name) = driven {
                 if net.dspf_ground.as_deref() != Some(name) {
@@ -1831,17 +1834,15 @@ impl Spef {
                 start = n;
             } else if c == '\\' {
                 let (j, escaped) = chars.next().ok_or("dangling SPEF name escape")?;
+                expanded.push_str(&s[start..i]);
                 if let Some(marker) = protected(escaped, divider) {
                     // Preserve the distinction through map expansion, pin
                     // splitting, duplicate checks and node interning.
-                    expanded.push_str(&s[start..i]);
                     expanded.push(marker);
                     start = j + escaped.len_utf8();
-                } else if escaped == delimiter
-                    || matches!(escaped, '|' | '.' | '\\' | ':' | '[' | ']')
-                    || self.bus.is_some_and(|pair| pair.contains(&escaped))
-                {
-                    expanded.push_str(&s[start..i]);
+                } else {
+                    // A backslash quotes the next character, including '$'
+                    // in generated instance names. Decode it exactly once.
                     start = j;
                 }
             } else if c == delimiter {

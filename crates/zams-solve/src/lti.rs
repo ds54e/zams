@@ -1343,6 +1343,15 @@ impl Circuit {
         self.loop_gain(frequencies, probe, workers, backend, true)
     }
 
+    // A dependent voltage source needs its output KCL to determine its
+    // branch current. Leave that row intact in the probe remainder.
+    pub(crate) fn voltage_driven(&self, terminal: Node, probe: Node) -> bool {
+        self.core.kvl.iter().any(|law| {
+            let (_, _, a, b, _) = self.core.linear_branches[law.voltage_term];
+            law.row != probe && law.is_voltage_source && (a == terminal || b == terminal)
+        })
+    }
+
     pub(crate) fn pinned_supplies(&self, dim: usize) -> Vec<bool> {
         // The small-signal voltage at an ideal grounded supply is zero.
         // Its KCL only determines the supply current. Keep the connection

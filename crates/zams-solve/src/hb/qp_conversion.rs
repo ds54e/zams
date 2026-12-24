@@ -95,6 +95,9 @@ impl Circuit {
         xf_sources: usize,
     ) -> Result<Conversion> {
         let plan = self.prepare_qp_conversion(orbit, Some(center), xf_sources)?;
+        // Validate supplied spectra and their sampled Jacobians first, then
+        // certify the receiving circuit before solving for any response.
+        super::super::stability::driven_qp(self, orbit)?;
         let [f1, f2] = orbit.frequencies_hz;
         plan.factor(
             self,
@@ -181,10 +184,6 @@ impl Circuit {
             [a.max(i as usize), b.max(j.unsigned_abs() as usize)]
         });
         self.hb_drives(orbit.frequencies_hz, orders)?;
-        if probe.is_some() {
-            // Conversion callers can supply or edit the coefficients directly.
-            super::super::stability::driven_qp(self, orbit)?;
-        }
         let mut local = self.worker_clone()?;
         if !local.osdi_periodic_memoryless() {
             return Err(error("QP conversion requires memoryless OSDI instances"));
@@ -220,6 +219,39 @@ impl Circuit {
             }
         }
         let samples = sample(&fine, &orbit.harmonics)?;
+        if probe.is_none() {
+            // The verification torus has 2*N+1 points per axis (N > 4K).
+            // A quiet input can have zero HB residual but a large conversion
+            // derivative outside the retained diamond. Compare each stamp's
+            // independent time mean square with its retained Parseval sum.
+            let n = fine.size.iter().product();
+            let mut g = vec![Z::default(); n];
+            let mut c = g.clone();
+            for row in 0..tangent.0.dim() {
+                // Use the same frozen union pattern as the conversion solve.
+                for &(col, _) in tangent.0.row(row) {
+                    samples.gather(row, col, &mut g, &mut c);
+                    for trace in [&mut g, &mut c] {
+                        if trace[0].is_finite() && trace.iter().all(|z| *z == trace[0]) {
+                            continue;
+                        }
+                        let total = trace.iter().map(|z| z.norm2()).sum::<f64>() / n as f64;
+                        if total == 0. {
+                            continue;
+                        }
+                        fine.transform(trace, false);
+                        let kept = keys
+                            .iter()
+                            .map(|&(a, b)| trace[fine.slot(a, b)].norm2())
+                            .sum::<f64>();
+                        if !total.is_finite() || !kept.is_finite() || kept < 0.99 * total {
+                            return Err(super::super::HbInputDiagnostic::NoiseTruncation.error(
+                                "QP noise conversion energy outside retained lattice exceeds 1%, increase harmonic order"));
+                        }
+                    }
+                }
+            }
+        }
         let check = sample(&coarse, &shifted)?;
         let layout = ConversionLayout {
             bins,

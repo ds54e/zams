@@ -58,6 +58,9 @@ fn mixer() -> Result<Fixture> {
     b.rf_port(out, input, 7., 0.)?;
     b.resistor(stim, input, 0.8);
     b.resistor(out, GROUND, 1.3);
+    // Keep the total incremental capacitance positive when p+p² < 0.
+    // This DC diagonal does not affect the off-diagonal Fourier oracle.
+    b.capacitor(out, GROUND, SCALE);
     b.device(Box::new(Mixer([pump, input, out])));
     Ok(Fixture {
         circuit: b.build()?,

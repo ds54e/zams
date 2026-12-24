@@ -648,7 +648,7 @@ pub(super) fn qp(
         zams_solve::QpLattice::Diamond { order } => order,
         zams_solve::QpLattice::Box { k1_max, k2_max } => k1_max.max(k2_max),
     };
-    devices::flicker(deck, flags, "hbnoise")?;
+    let flicker = devices::flicker(deck, flags, "hbnoise")?;
     if flags.contains_key("--source")
         || flags.contains_key("--sideband")
         || flags.get("--top-k").is_some_and(|s| s != "0")
@@ -667,7 +667,8 @@ pub(super) fn qp(
     circuit.set_osdi_workers(workers);
     let cert = circuit.certify_qp(f1, f2, shape)?;
     deck.resistances(&circuit)?.check_qp(cert.orbit())?;
-    let points = circuit.hb_qpnoise_sweep(&cert, &grid, [probe; 2])?;
+    devices::use_model_noise(&circuit, flicker);
+    let points = circuit.hb_qpnoise_models(&cert, &grid, [probe; 2], flicker)?;
     table.columns(["frequency_hz", "output_psd", "units", "half_band_psd"].map(str::to_owned))?;
     let unit = psd_units(label);
     for (hz, point) in grid.into_iter().zip(points) {

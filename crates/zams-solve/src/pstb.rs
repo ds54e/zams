@@ -293,7 +293,12 @@ impl ShootingMesh {
         let pinned = self.circuit.pinned_supplies(dim);
         // An ideal grounded supply already holds its terminal at AC ground.
         // Replacing its KCL would leave the supply current undetermined.
-        let grounded: Vec<_> = clamps.into_iter().filter(|v| !pinned[v.0]).collect();
+        let grounded: Vec<_> = clamps
+            .into_iter()
+            .filter(|&v| {
+                !pinned[v.0] && (v == clamps[2] || !self.circuit.voltage_driven(v, clamps[2]))
+            })
+            .collect();
         let mut parent: Vec<_> = (0..dim).collect();
         fn root(p: &mut [usize], mut i: usize) -> usize {
             while p[i] != i {
@@ -336,7 +341,9 @@ impl ShootingMesh {
         }
         let component = root(&mut parent, grounded[0].0);
         let rows: Vec<_> = (0..dim)
-            .filter(|&i| !clamps.contains(&Node(i)) && root(&mut parent, i) == component)
+            .filter(|&i| {
+                !grounded.contains(&Node(i)) && !pinned[i] && root(&mut parent, i) == component
+            })
             .collect();
         if rows.is_empty() {
             return Ok(());

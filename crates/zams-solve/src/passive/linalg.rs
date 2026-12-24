@@ -519,7 +519,7 @@ fn can_deflate(a: &[Vec<C>], block_lo: usize, i: usize, m: usize) -> bool {
     // Any entry across the opposite cut can complete a feedback path.
     let gap = (prev - curr).abs();
     let diagonal = prev.abs().max(curr.abs()).max(gap);
-    let smaller = prev.abs().min(curr.abs()).min(gap);
+    let pair = prev.abs().min(curr.abs());
     (block_lo..i).all(|row| {
         (i..m).all(|col| {
             let sup = a[row][col].abs();
@@ -529,8 +529,14 @@ fn can_deflate(a: &[Vec<C>], block_lo: usize, i: usize, m: usize) -> bool {
             // A remote return path can shift a small pole even when the two
             // diagonals adjacent to the cut are both large. Include the
             // diagonals at the ends of each upper coupling in its error budget.
-            let smaller = smaller.min(a[row][row].abs()).min(a[col][col].abs());
-            negligible_product(sub, sup, smaller, diagonal, tol)
+            let endpoint = pair.min(a[row][row].abs()).min(a[col][col].abs());
+            if gap < tol * endpoint {
+                // Identical or nearly identical nonzero diagonals have a
+                // square-root perturbation sqrt(sub * sup) <= tol * endpoint.
+                negligible_product(sub, sup, endpoint, tol * endpoint, tol)
+            } else {
+                negligible_product(sub, sup, endpoint.min(gap), diagonal, tol)
+            }
         })
     })
 }
@@ -801,5 +807,39 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn repeated_unit_cluster_deflates_without_losing_real_split() {
+        // Repeated 1.0 cluster with 1e-24 couplings plus a distinct fast mode
+        // must converge cleanly instead of stalling at gap == 0.
+        let mut a = vec![vec![C::default(); 5]; 5];
+        for (i, row) in a.iter_mut().enumerate() {
+            row[i] = C::new(if i == 2 { 8.5e-6 } else { 1.0 }, 0.);
+        }
+        a[0][1] = C::new(1e-27, 0.);
+        a[1][0] = C::new(1e-24, 0.);
+        a[0][2] = C::new(9.8e-3, 0.);
+        a[2][0] = C::new(1e-29, 0.);
+        a[3][4] = C::new(1e-23, 0.);
+        a[4][3] = C::new(1e-22, 0.);
+        a[4][2] = C::new(-0.2, 0.);
+        a[2][4] = C::new(-2e-28, 0.);
+        let mut roots = eigen(a).expect("clustered eigenvalues converge");
+        roots.sort_by(|x, y| x.re.total_cmp(&y.re));
+        assert!((roots[0].re - 8.5e-6).abs() < 1e-12);
+        for r in &roots[1..] {
+            assert!((r.re - 1.0).abs() < 1e-12 && r.im.abs() < 1e-12);
+        }
+
+        // A genuine 1e-10 Jordan splitting around 1.0 must not be deflated away.
+        let b = vec![
+            vec![C::new(1.0, 0.), C::new(1e-10, 0.)],
+            vec![C::new(1e-10, 0.), C::new(1.0, 0.)],
+        ];
+        let mut split = eigen(b).expect("real 1e-10 split converges");
+        split.sort_by(|x, y| x.re.total_cmp(&y.re));
+        assert!((split[0].re - (1.0 - 1e-10)).abs() < 1e-14);
+        assert!((split[1].re - (1.0 + 1e-10)).abs() < 1e-14);
     }
 }

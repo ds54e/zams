@@ -18,7 +18,12 @@ fn half(orbit: &QpHarmonicBalance, (a, b): (i32, i32)) -> bool {
 }
 
 impl NoiseGrid {
-    fn sample(c: &Circuit, orbit: &QpHarmonicBalance, shifted: bool) -> Result<Self> {
+    fn sample(
+        c: &Circuit,
+        orbit: &QpHarmonicBalance,
+        shifted: bool,
+        flicker: bool,
+    ) -> Result<Self> {
         let mut grid = orbit.conversion_grid(c.core.init.len())?;
         let mut harmonics = orbit.harmonics.clone();
         if shifted {
@@ -33,7 +38,7 @@ impl NoiseGrid {
         let sources = grid
             .synthesize(&harmonics)
             .iter()
-            .map(|state| c.periodic_device_noise(0., state))
+            .map(|state| c.periodic_model_noise(0., state, flicker))
             .collect::<Result<_>>()?;
         Ok(Self {
             grid,
@@ -250,6 +255,17 @@ impl Circuit {
         frequencies: &[f64],
         probes: [(Node, Node); 2],
     ) -> Result<Vec<HbCrossNoisePoint>> {
+        self.hb_qpnoise_models(cert, frequencies, probes, true)
+    }
+
+    /// Select whether the QP spectrum includes model flicker.
+    pub fn hb_qpnoise_models(
+        &self,
+        cert: &CertifiedQp,
+        frequencies: &[f64],
+        probes: [(Node, Node); 2],
+        flicker: bool,
+    ) -> Result<Vec<HbCrossNoisePoint>> {
         let orbit = cert.orbit();
         cert.validate(self, orbit)?;
         if probes.contains(&(GROUND, GROUND))
@@ -264,8 +280,8 @@ impl Circuit {
         }
         stability::check_qp(self, orbit)?;
         let plan = self.prepare_qp_conversion(orbit, None, 0)?;
-        let grid = NoiseGrid::sample(self, orbit, false)?;
-        let check = NoiseGrid::sample(self, orbit, true)?;
+        let grid = NoiseGrid::sample(self, orbit, false, flicker)?;
+        let check = NoiseGrid::sample(self, orbit, true, flicker)?;
         let [f1, f2] = orbit.frequencies_hz;
         let dim = self.core.init.len();
         frequencies
@@ -292,10 +308,15 @@ impl Circuit {
                     return Err(error("unresolved QP noise average on shifted torus"));
                 }
                 for (j, (key, fh)) in orbit.signed_indices().zip(system.frequencies()).enumerate() {
-                    self.add_channel_noise(fh, half(orbit, key), &mut bands, |gain, i, row, amplitude| {
-                        let h = adjoints[i % adjoints.len()][j * dim + row.0];
-                        gain.add_product(h.conj(), amplitude);
-                    })?;
+                    self.add_channel_noise(
+                        fh,
+                        half(orbit, key),
+                        &mut bands,
+                        |gain, i, row, amplitude| {
+                            let h = adjoints[i % adjoints.len()][j * dim + row.0];
+                            gain.add_product(h.conj(), amplitude);
+                        },
+                    )?;
                 }
                 HbCrossNoisePoint::from_bands(&bands, "non-finite QP noise spectrum")
             })

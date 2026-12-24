@@ -1136,6 +1136,7 @@ fn circuit(deck: &LoadedDeck) -> Result<Circuit> {
 // Stage the table until every point succeeds, including a failed late corner.
 #[derive(Default)]
 pub(crate) struct Table {
+    pub(crate) stable_orbit: bool,
     pub(crate) json: bool,
     screening_limit: Option<usize>,
     // Capture the final sweep point, the scalar used by MC probes.

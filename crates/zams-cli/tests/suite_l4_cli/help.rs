@@ -47,7 +47,11 @@ fn help_groups_the_commands_in_six_domains() {
     let (saved, _) = topic.split_once("\n=== ").unwrap();
     assert_eq!(help, saved);
     assert!(seen.contains("mismatch") && seen.contains("demo"));
-    for internal in ["hb", "compile", "tran"] {
+    for public in ["hb", "sp", "pss", "pac", "pnoise", "xf", "pz"] {
+        assert!(seen.contains(public));
+        assert!(success(&[public, "--help"]).starts_with("Usage: zams "));
+    }
+    for internal in ["compile", "tran"] {
         assert!(!seen.contains(internal));
         assert!(success(&[internal, "--help"]).starts_with("Usage: zams "));
     }

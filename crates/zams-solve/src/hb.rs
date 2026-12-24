@@ -79,6 +79,7 @@ pub enum HbInputDiagnostic {
     SampleLimit,
     EmptyExcitation,
     NoiseSingularity,
+    NoiseTruncation,
     ToneCount,
     OutsideFitBand,
     StabilityUndecidable,
@@ -109,6 +110,7 @@ impl HbInputDiagnostic {
             "StabilityUndecidable" => Some(Self::StabilityUndecidable),
             "OutsideFitBand" => Some(Self::OutsideFitBand),
             "ToneCount" => Some(Self::ToneCount),
+            "NoiseTruncation" => Some(Self::NoiseTruncation),
             "NoiseSingularity" => Some(Self::NoiseSingularity),
             "EmptyExcitation" => Some(Self::EmptyExcitation),
             _ => None,
@@ -604,7 +606,7 @@ impl Circuit {
     /// retained AC scale for AC (relative tolerance 1e-6). Warn if a retained
     /// harmonic exceeds that tolerance on its own scale.
     /// Reject demonstrated Floquet growth. An inconclusive stability check
-    /// leaves the spectrum available with a `stability: UNKNOWN` warning.
+    /// blocks publication with a StabilityUndecidable diagnostic.
     pub fn harmonic_balance(&self, f0: f64, k: usize) -> Result<HarmonicBalance> {
         self.harmonic_balance_counted(f0, k).map(|v| v.0)
     }

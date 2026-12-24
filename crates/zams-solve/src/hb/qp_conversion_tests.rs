@@ -25,6 +25,12 @@ struct Mixer {
 }
 
 impl DeviceEval for Mixer {
+    fn resist_entry(&self, row: usize, col: usize) -> bool {
+        row == 2 && (col != 2 || self.feedback != 0.)
+    }
+    fn charge_entry(&self, row: usize, col: usize) -> bool {
+        self.resist_entry(row, col)
+    }
     fn nodes(&self) -> &[Node] {
         &self.nodes
     }
@@ -227,8 +233,11 @@ fn inner(x: &[Z], y: &[Z]) -> Z {
 fn dense_complex_adjoint_identity_and_same_window_forward_parity() -> Result<()> {
     let f = mixer(true, FEEDBACK)?;
     for lattice in [RECT, DIAMOND] {
-        let orbit = f.circuit.harmonic_balance_qp(F1, F2, lattice)?;
-        let system = f.circuit.hb_qp_conversion(&orbit, CENTER, 0)?;
+        // The signed feedback capacitance has no decay certificate.
+        // Keep the dense adjoint identity independent of publication.
+        assert!(f.circuit.harmonic_balance_qp(F1, F2, lattice).is_err());
+        let orbit = f.circuit.project_qp(F1, F2, lattice, None)?;
+        let system = projected_conversion(&f.circuit, &orbit)?;
         let keys = keys(lattice);
         let m = dense_matrix(&f, &keys);
         let vector = |phase: f64| {
@@ -281,10 +290,11 @@ fn dense_complex_adjoint_identity_and_same_window_forward_parity() -> Result<()>
         for (&got, &want) in diagonal.iter().zip(&x) {
             close(got, want, 1e-12);
         }
-        let table = f.circuit.hb_qpxf(&orbit, CENTER, (f.tap.y, f.input))?;
-        assert_eq!(table.points.len(), keys.len());
+        let (_, drives) = f.circuit.xf_drives();
+        let points = system.pxf(&f.circuit.output_selector((f.tap.y, f.input))?, &drives)?;
+        assert_eq!(points.len(), keys.len());
         let mut worst = 0_f64;
-        for (l, point) in table.points.iter().enumerate() {
+        for (l, point) in points.iter().enumerate() {
             let mut drive = vec![Z::default(); m.len()];
             drive[4 * l + f.input.0] = ONE;
             let forward = system.solve(drive, Operator::Forward)?;
@@ -309,26 +319,45 @@ fn dense_complex_adjoint_identity_and_same_window_forward_parity() -> Result<()>
     Ok(())
 }
 
+fn projected_conversion(c: &Circuit, orbit: &crate::QpHarmonicBalance) -> Result<Conversion> {
+    let plan = c.prepare_qp_conversion(orbit, Some(CENTER), 1)?;
+    plan.factor(
+        c,
+        orbit
+            .signed_indices()
+            .map(|(a, b)| CENTER + f64::from(a).mul_add(F1, f64::from(b) * F2)),
+    )
+}
+
 #[test]
 fn one_tone_limit_matches_pac_and_pxf() -> Result<()> {
     let f = mixer(false, FEEDBACK)?;
-    let hb = f.circuit.harmonic_balance(F1, 2)?;
+    let (driven, seed) = f.circuit.driven_hb(F1, 2, None)?;
+    let hb = HarmonicBalance {
+        frequency_hz: F1,
+        harmonics: driven.stationary_counted(seed)?.0,
+        fft_size: driven.system.n,
+    };
     let drive = f.circuit.ac_rhs(Some("probe"))?;
     let output = (f.tap.y, GROUND);
-    let pac = f.circuit.hb_pac(&hb, CENTER, &drive)?;
-    let pxf = f.circuit.hb_pxf(&hb, CENTER, output)?;
-    let orbit = f.circuit.harmonic_balance_qp(F1, F2, DIAMOND)?;
-    let qp = f.circuit.hb_qpac(&orbit, CENTER, &drive)?;
-    let xf = f.circuit.hb_qpxf(&orbit, CENTER, output)?;
+    let single = super::parity::reference(&f.circuit, &hb, CENTER)?;
+    let orbit = f.circuit.project_qp(F1, F2, DIAMOND, None)?;
+    let two = projected_conversion(&f.circuit, &orbit)?;
+    let selector = f.circuit.output_selector(output)?;
+    let (_, drives) = f.circuit.xf_drives();
+    let pac = single.pac(&f.circuit, &drive)?;
+    let pxf = single.pxf(&selector, &drives)?;
+    let qp = two.pac(&f.circuit, &drive)?;
+    let xf = two.pxf(&selector, &drives)?;
     for (i, (a, b)) in orbit.signed_indices().enumerate() {
         let h = (a + 2) as usize;
         for (j, &z) in qp[i].iter().enumerate() {
             close(z, if b == 0 { pac[h][j] } else { Z::default() }, 1e-12);
         }
         close(
-            xf.points[i].gains[0],
+            xf[i].gains[0],
             if b == 0 {
-                pxf.points[h].gains[0]
+                pxf[h].gains[0]
             } else {
                 Z::default()
             },
@@ -391,7 +420,8 @@ fn shifted_grids_reject_aliased_charge_jacobian_on_either_axis() -> Result<()> {
             degree,
         }));
         let c = b.build()?;
-        let orbit = c.harmonic_balance_qp(F1, F2, RECT)?;
+        assert!(c.harmonic_balance_qp(F1, F2, RECT).is_err());
+        let orbit = c.project_qp(F1, F2, RECT, None)?;
         for result in [
             c.hb_qpac(&orbit, CENTER, &[ONE, ONE]).map(|_| ()),
             c.hb_qpxf(&orbit, CENTER, (v, GROUND)).map(|_| ()),

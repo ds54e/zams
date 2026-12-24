@@ -150,7 +150,33 @@ fn run() -> Result<ExitCode> {
     if args.first().is_some_and(|s| s == "emir") {
         return emir::run(args.split_off(1));
     }
-    dispatch(args)?;
+    // Sweep writers reserve stdout before native callbacks are enabled.
+    // Keep an independent handle for refusal reports, without re-reading argv.
+    let json = args.windows(2).any(|p| p == ["--format", "json"]);
+    #[cfg(unix)]
+    let report = {
+        use std::os::fd::AsFd;
+        json.then(|| {
+            io::stdout()
+                .as_fd()
+                .try_clone_to_owned()
+                .map(std::fs::File::from)
+        })
+        .transpose()?
+    };
+    #[cfg(not(unix))]
+    let report = json.then(io::stdout);
+    if let Err(e) = dispatch(args) {
+        if let (Some(mut out), Some((stability, reason))) =
+            (report, orbit_diagnostic(&e.to_string()))
+        {
+            writeln!(
+                out,
+                r#"{{{JSON_V1_PREFIX}"columns":[],"rows":[],"stability":"{stability}","reason_code":"{reason}"}}"#
+            )?;
+        }
+        return Err(e);
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -316,6 +342,29 @@ fn input_error<T>(
     Err(usage_error(error))
 }
 
+// Sweep and MC workers cross a string error boundary. Preserve the solver's
+// diagnostic code there and keep the ordinary table envelope for JSON.
+fn orbit_diagnostic(message: &str) -> Option<(&'static str, &'static str)> {
+    if message.contains("[hb_input reason=StabilityUndecidable]")
+        || message.contains("UNDECIDABLE growth resolution budget exhausted")
+        || message.contains("UNDECIDABLE lambda=")
+        || message.contains("PNoise stability is numerically undecidable")
+    {
+        Some(("UNKNOWN", "StabilityUndecidable"))
+    } else if message.contains("unstable orbit in ")
+        || message.contains("UNSTABLE lambda=")
+        || message.contains("PNoise requires a stable orbit")
+    {
+        Some(("UNSTABLE", "DRIVEN_ORBIT_UNSTABLE"))
+    } else if message.contains("[hb_input reason=NoiseTruncation]")
+        || message.contains("HB noise sideband truncation")
+    {
+        Some(("STABLE", "NoiseTruncation"))
+    } else {
+        None
+    }
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -327,6 +376,13 @@ fn main() -> ExitCode {
             }
             // stderr may share the same closed pipe as stdout.
             let _ = writeln!(io::stderr(), "zams: {e}");
+            if let Some((stability, _)) = orbit_diagnostic(&e.to_string()) {
+                return if stability == "UNSTABLE" {
+                    ExitCode::from(4)
+                } else {
+                    ExitCode::from(5)
+                };
+            }
             if e.is::<UsageError>() {
                 ExitCode::from(2)
             } else {

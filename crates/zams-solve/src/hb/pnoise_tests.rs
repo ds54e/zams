@@ -1095,7 +1095,8 @@ fn unresolved_lossless_oscillation_has_no_stationary_psd() -> Result<()> {
         )?),
     );
     let c = b.build()?;
-    let orbit = c.harmonic_balance(1., 1)?;
+    assert!(c.harmonic_balance(1., 1).is_err());
+    let orbit = noise_orbit(&c, 1., 1)?;
     let err = c
         .hb_pnoise(&orbit, 0.1, out, |_, _| Ok(vec![]))
         .unwrap_err();
@@ -1158,7 +1159,8 @@ fn growing_delayed_reflections_have_no_stationary_noise() -> Result<()> {
     b.resistor(z, GROUND, 3. * z0);
     b.current(GROUND, a, tone(0., 1e-3, 0.)?);
     let c = b.build()?;
-    let orbit = c.harmonic_balance(F0, 2)?;
+    assert!(c.harmonic_balance(F0, 2).is_err());
+    let orbit = noise_orbit(&c, F0, 2)?;
     let err = c
         .hb_pnoise(&orbit, F0 / 3., z, |_, _| {
             panic!("integrated unstable noise")

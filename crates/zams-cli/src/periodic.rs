@@ -455,6 +455,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     };
     resistances.advance(&mut sim, start)?;
     let orbit = shoot(&sim, period, &flags, &resistances)?;
+    orbit.require_stable()?;
     if let Some((k, tail)) = orbit.hb_report() {
         writeln!(
             std::io::stderr(),
@@ -480,6 +481,7 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
     }
     let mut table = crate::analysis::Table::for_flags(&flags)?;
     if cmd == "pac" {
+        table.stable_orbit = true;
         let hz = scalar(get("--frequency")?)?;
         let k = flags
             .get("--sideband")
@@ -549,6 +551,7 @@ pub(crate) fn write_pss(
     samples: impl Iterator<Item = (f64, f64)>,
 ) -> Result<()> {
     let mut table = crate::analysis::Table::for_flags(flags)?;
+    table.stable_orbit = !flags.contains_key("--autonomous");
     let label = if !table.json && label.contains(',') {
         format!(r#""{label}""#)
     } else {
@@ -655,6 +658,9 @@ fn event_pss(flags: &BTreeMap<String, String>) -> Result<()> {
         return Err("event shooting does not accept harmonic balance options".into());
     }
     let power = flags.contains_key("--power-breakdown");
+    if power && flags.contains_key("--probe") {
+        return Err("--probe and --power-breakdown select mutually exclusive outputs".into());
+    }
     if power && flags.get("--format").is_some_and(|s| s != "csv") {
         return Err("--power-breakdown requires CSV".into());
     }

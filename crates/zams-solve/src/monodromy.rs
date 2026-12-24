@@ -575,6 +575,15 @@ fn with_native_entry<T>(sim: &Simulator, shoot: impl FnOnce() -> Result<T>) -> R
 }
 
 impl ForcedOrbit {
+    /// Require decay before publishing a forced waveform or conversion.
+    /// Channel orbits pass through the driven HB guard during construction.
+    pub fn require_stable(&self) -> Result<()> {
+        if let ForcedSolution::Mesh(mesh) = &self.0 {
+            mesh.require_stable()?;
+        }
+        Ok(())
+    }
+
     /// Shoot from the current strobe, replaying each Newton trial from the same
     /// time and controller state. Factor the accepted fixed-step BE/TR-BDF2 mesh.
     /// The caller retains its original simulator state. For passive
@@ -2326,7 +2335,61 @@ fn shooting_spectrum(
 }
 
 impl ShootingMesh {
+    fn state_at(&self, t: f64) -> Vec<f64> {
+        let phase = (t - self.start).rem_euclid(self.period);
+        if phase == 0. || self.steps.is_empty() {
+            return self.initial.to_vec();
+        }
+        let target = self.start + phase;
+        let idx = self
+            .steps
+            .partition_point(|step| step.end < target)
+            .min(self.steps.len() - 1);
+        let step = &self.steps[idx];
+        let left = if idx == 0 {
+            self.initial.as_ref()
+        } else {
+            self.steps[idx - 1].state.as_ref()
+        };
+        let dt = step.end - step.start;
+        let frac = if dt > 0. {
+            ((target - step.start) / dt).clamp(0., 1.)
+        } else {
+            1.
+        };
+        left.iter()
+            .zip(step.state.iter())
+            .map(|(&a, &b)| a + frac * (b - a))
+            .collect()
+    }
+
+    fn require_stable(&self) -> Result<()> {
+        let steps: Vec<(f64, &[f64])> = self
+            .steps
+            .iter()
+            .map(|s| (s.end, s.state.as_ref()))
+            .collect();
+        self.circuit.require_forced_stability(
+            self.start,
+            self.period,
+            &steps,
+            |t| self.state_at(t),
+            || self.decays(),
+        )
+    }
+
     fn check_stability(&self) -> Result<()> {
+        self.require_stable()?;
+        if self.decays()? {
+            Ok(())
+        } else {
+            Err(error(
+                "PNoise requires a stable orbit with all Floquet multipliers inside the unit circle",
+            ))
+        }
+    }
+
+    fn decays(&self) -> Result<bool> {
         let n = self.initial.len();
         let tol = stability_tolerance(n, self.steps.len());
         let multipliers = if n > DENSE_FALLBACK {
@@ -2334,22 +2397,22 @@ impl ShootingMesh {
         } else {
             let map = MonodromyColumns::collect(n, |v| self.product(v, false))?;
             if map.one_norm < 1. - tol {
-                return Ok(());
+                return Ok(true);
             }
             map.spectrum()?
         };
-        if multipliers
-            .iter()
-            .any(|mu| !mu.is_finite() || mu.abs() > 1. + tol)
-        {
-            return Err(error("PNoise requires a stable orbit with all Floquet multipliers inside the unit circle"));
+        if multipliers.iter().any(|mu| !mu.is_finite()) {
+            return Err(error("non-finite shooting multiplier"));
+        }
+        if multipliers.iter().any(|mu| mu.abs() > 1. + tol) {
+            return Ok(false);
         }
         if multipliers.iter().any(|mu| mu.abs() >= 1. - tol) {
             return Err(error(
                 "PNoise stability is numerically undecidable near the unit circle",
             ));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn reverse_readout(

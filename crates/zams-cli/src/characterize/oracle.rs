@@ -28,16 +28,24 @@ pub fn boundary<E>(
     Ok(None)
 }
 
-pub fn crossing(w: &[(f64, f64)], level: f64, rise: bool) -> Option<f64> {
-    w.windows(2).rev().find_map(|p| {
-        let [(t, a), (u, b)] = [p[0], p[1]];
-        (if rise {
-            a < level && b >= level
-        } else {
-            a > level && b <= level
-        })
-        .then(|| t + (u - t) * (level - a) / (b - a))
+pub fn segment_crossing(
+    (t, a): (f64, f64),
+    (u, b): (f64, f64),
+    level: f64,
+    rise: bool,
+) -> Option<f64> {
+    (if rise {
+        a < level && b >= level
+    } else {
+        a > level && b <= level
     })
+    .then(|| t + (u - t) * (level - a) / (b - a))
+}
+
+pub fn crossing(w: &[(f64, f64)], level: f64, rise: bool) -> Option<f64> {
+    w.windows(2)
+        .rev()
+        .find_map(|p| segment_crossing(p[0], p[1], level, rise))
 }
 
 // A valid capture must start at the opposite rail, finish at a decided

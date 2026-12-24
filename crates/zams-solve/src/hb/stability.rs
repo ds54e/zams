@@ -117,13 +117,14 @@ const NOISE_REQUIRES_DECAY: &str =
 const MAX_WAVE_ORDER: usize = 64;
 const MAX_STEP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DENSE_WORK: u128 = 1 << 36;
+const MAX_SPARSE_DENSE_WORK: u128 = 1 << 28;
 
 // Publication runs at every sweep point. Keep its cumulative budget
 // separate from strict noise certification and its sparse fallback.
 // Also bound long common periods even for a single charge row.
 const MAX_DRIVEN_ORDER: usize = 64;
-const MAX_DRIVEN_WORK: u128 = 1 << 24;
-const MAX_DRIVEN_SAMPLES: usize = 1 << 14;
+const MAX_DRIVEN_WORK: u128 = 1 << 25;
+const MAX_DRIVEN_SAMPLES: usize = 1 << 15;
 
 fn check_driven_work(order: usize, samples: usize) -> Result<()> {
     if order > MAX_DRIVEN_ORDER
@@ -276,6 +277,7 @@ fn sparse_spectrum(
     let dim = samples[0].0.dim();
     let mut local = vec![usize::MAX; dim];
     let mut remaining = Vec::new();
+    let mut non_dissipative = vec![false; samples.len()];
     let mut values = Vec::new();
     let mut resolved = true;
     let mut work = 0u128;
@@ -292,7 +294,14 @@ fn sparse_spectrum(
         });
         let count = if fixed { 1 } else { samples.len() };
         let cost = (n as u128).pow(3) * count as u128;
-        if n > MAX_DENSE_ORDER || work + cost > MAX_DENSE_WORK {
+        if n > MAX_DENSE_ORDER || work + cost > MAX_SPARSE_DENSE_WORK {
+            if !constant {
+                for (sample_idx, (g, c)) in samples.iter().enumerate() {
+                    if !non_dissipative[sample_idx] && !block_dissipative(g, c, &block) {
+                        non_dissipative[sample_idx] = true;
+                    }
+                }
+            }
             remaining.extend(block.into_iter().filter(|i| rows.binary_search(i).is_ok()));
             continue;
         }
@@ -355,21 +364,94 @@ fn sparse_spectrum(
         }
     }
     remaining.sort_unstable();
-    values.extend(sparse_midpoint(samples, &remaining, f0, constant)?);
+    let check_samples: Vec<usize> = non_dissipative
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, flagged)| flagged.then_some(i))
+        .collect();
+    values.extend(sparse_midpoint(
+        samples,
+        &remaining,
+        f0,
+        constant,
+        &check_samples,
+    )?);
     values.sort_by(|a, b| b.abs().total_cmp(&a.abs()));
     values.truncate(8);
     Ok((values, resolved))
 }
 
+// Certify that every finite generalized eigenvalue of (G + s C) on `block` at
+// a single frozen sample has Re(s) < 0, using either:
+// 1. Gershgorin row dominance of G with nonnegative diagonal C on `block`, or
+// 2. Lyapunov energy: symmetric diagonally dominant C >= 0 and strictly
+//    diagonally dominant sym(G) > 0 on `block`.
+fn block_dissipative(g: &Matrix, c: &Matrix, block: &[usize]) -> bool {
+    let dim = g.dim();
+    let mut in_block = vec![false; dim];
+    for &i in block {
+        in_block[i] = true;
+    }
+    // Clause 1: diagonal C >= 0 and strictly row-diagonally dominant G.
+    let diag_c_row_dom_g = block.iter().all(|&i| {
+        let c_diag = c.get(i, i);
+        let c_is_diag = c_diag >= 0.
+            && c.row(i)
+                .iter()
+                .all(|&(j, v)| j == i || !in_block[j] || v == 0.);
+        if !c_is_diag {
+            return false;
+        }
+        let row_off: f64 = g
+            .row(i)
+            .iter()
+            .filter(|&&(j, _)| j != i && in_block[j])
+            .map(|&(_, v)| v.abs())
+            .sum();
+        g.get(i, i) > row_off * (1. + 64. * f64::EPSILON)
+    });
+    if diag_c_row_dom_g {
+        return true;
+    }
+    // Clause 2: symmetric diagonally dominant C >= 0 and sym(G) > 0.
+    let mut radius = vec![0.; dim];
+    for &i in block {
+        for &(j, v) in g.row(i) {
+            if i != j && in_block[j] {
+                radius[i] += 0.5 * v.abs();
+                radius[j] += 0.5 * v.abs();
+            }
+        }
+    }
+    for &i in block {
+        let mut off = 0.;
+        for &(j, v) in c.row(i) {
+            if i != j && in_block[j] {
+                if v != c.get(j, i) {
+                    return false;
+                }
+                off += v.abs();
+            }
+        }
+        let d = c.get(i, i);
+        if !(d >= off && g.get(i, i) > radius[i] * (1. + 64. * f64::EPSILON)) {
+            return false;
+        }
+    }
+    true
+}
+
 // Only irreducible blocks beyond the local QR budget still need the
 // midpoint action. Without a frozen-pole check, backward Euler could
-// spuriously damp a growing mode. Reverse both operations and phase
-// order for the transpose.
+// spuriously damp a growing mode, and midpoint maps fast growing poles near -1
+// where decay elsewhere in the period could hide them. Reverse both operations
+// and phase order for the transpose.
 fn sparse_midpoint(
     samples: &[Jacobian],
     rows: &[usize],
     f0: f64,
     constant: bool,
+    non_dissipative_samples: &[usize],
 ) -> Result<Vec<Z>> {
     let dim = samples[0].0.dim();
     let alpha = 2. * f0 * samples.len() as f64;
@@ -391,7 +473,48 @@ fn sparse_midpoint(
     }
     let mut work = vec![0.; dim];
     let mut rhs = vec![0.; dim];
-    let spectrum = crate::floquet::checked_multipliers(rows.len(), |v, transpose| {
+    // For time-varying blocks that fail sample-wise dissipativity, certify
+    // each non-dissipative frozen pencil before composing the period map:
+    // any frozen pole with Re(s) >= 0 maps to |m(s)| >= 1 under Cayley.
+    if !constant {
+        for &sample_idx in non_dissipative_samples {
+            let c = &samples[sample_idx].1;
+            let factor = &factors[sample_idx];
+            let frozen = crate::floquet::checked_multipliers(rows.len(), |v, transpose| {
+                let mut x = v.to_vec();
+                rhs.fill(0.);
+                if transpose {
+                    for (&r, &a) in rows.iter().zip(&x) {
+                        for &(col, b) in c.row(r) {
+                            rhs[col] += a * b;
+                        }
+                    }
+                    factor.solve_transpose(&mut rhs, &mut work);
+                    for (&r, a) in rows.iter().zip(&mut x) {
+                        *a = 2. * alpha * rhs[r] - *a;
+                    }
+                } else {
+                    for (&r, &a) in rows.iter().zip(&x) {
+                        rhs[r] = alpha * a;
+                    }
+                    factor.solve(&mut rhs, &mut work);
+                    for (&r, a) in rows.iter().zip(&mut x) {
+                        *a = 2. * c.row(r).iter().map(|&(col, b)| rhs[col] * b).sum::<f64>() - *a;
+                    }
+                }
+                x
+            })
+            .map_err(|_| {
+                error("HB Floquet stability undecidable: unresolved frozen mode on large time-varying block")
+            })?;
+            if frozen.values.iter().any(|z| z.abs() >= 1. - 1e-9) {
+                return Err(error(
+                    "HB Floquet stability undecidable: non-decaying frozen mode on large time-varying block",
+                ));
+            }
+        }
+    }
+    let mut apply = |v: &[f64], transpose: bool| {
         let mut x = v.to_vec();
         for j in 0..samples.len() {
             let i = if transpose { samples.len() - 1 - j } else { j };
@@ -418,11 +541,42 @@ fn sparse_midpoint(
             }
         }
         x
-    })?;
-    if constant && spectrum.values.iter().any(|z| z.abs() >= 1. - 1e-9) {
+    };
+    let values = match crate::floquet::checked_multipliers(rows.len(), &mut apply) {
+        Ok(spectrum) => spectrum.values,
+        Err(crate::api::AmsError::FloquetUnresolved(_)) if constant && rows.len() <= 512 => {
+            let m = rows.len();
+            let mut basis = vec![0.; m];
+            let mut cols = Vec::with_capacity(m);
+            let mut one_norm = 0_f64;
+            for j in 0..m {
+                basis[j] = 1.;
+                let col = apply(&basis, false);
+                basis[j] = 0.;
+                let sum: f64 = col.iter().map(|v| v.abs()).sum();
+                if !sum.is_finite() {
+                    return Err(error("non-finite sparse midpoint multiplier"));
+                }
+                one_norm = one_norm.max(sum);
+                cols.push(col);
+            }
+            if constant && one_norm < 1. - 1e-9 {
+                vec![Z::new(one_norm, 0.)]
+            } else {
+                let phi: Vec<Vec<Z>> = (0..m)
+                    .map(|i| cols.iter().map(|col| Z::new(col[i], 0.)).collect())
+                    .collect();
+                let mut roots = eigen(phi)?;
+                roots.sort_by(|a, b| b.abs().total_cmp(&a.abs()));
+                roots
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    if constant && values.iter().any(|z| z.abs() >= 1. - 1e-9) {
         return Err(error("HB PNoise requires decaying continuous-time poles; unresolved or unstable sparse pencil"));
     }
-    Ok(spectrum.values)
+    Ok(values)
 }
 
 fn driven_rows(
@@ -496,6 +650,30 @@ fn any_step_mode(step: &[Vec<Z>], reject: impl Fn(Z) -> bool) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+impl Circuit {
+    // Nonzero eigenvalues of alpha C(G+alpha C)^-1 are alpha/(alpha-s).
+    // Zero modes are algebraic constraints, not infinite growth rates.
+    pub(crate) fn growth_resolved(&self, t: f64, x: &[f64], h: f64) -> Result<bool> {
+        let pencil = self.transient_jacobians(t, x)?;
+        let rows = charge_rows(std::slice::from_ref(&pencil));
+        if rows.is_empty() {
+            return Ok(true);
+        }
+        if rows.len() > MAX_DENSE_ORDER {
+            return Err(error("event growth pencil exceeds dense limit"));
+        }
+        let mut step = StepScratch::new(x.len(), rows.len(), 0);
+        let mut alpha = h.recip();
+        if step.driven(&pencil, &rows, &[], alpha, alpha).is_err() {
+            alpha *= 2.;
+            step.driven(&pencil, &rows, &[], alpha, alpha)?;
+        }
+        Ok(!any_step_mode(&step.charge, |b| {
+            growing_pole(b, 0.5 / (alpha * h))
+        })?)
+    }
 }
 
 fn check_resolved_step(step: &[Vec<Z>], count: usize) -> Result<()> {
@@ -657,9 +835,15 @@ fn multipliers(
             }
 
             if constant {
+                let norm = scratch
+                    .charge
+                    .iter()
+                    .map(|row| row.iter().map(|z| z.abs()).sum::<f64>())
+                    .fold(0., f64::max);
+                let zero = 64. * f64::EPSILON * norm;
                 for root in eigen(std::mem::take(&mut scratch.charge))? {
                     if !root.is_finite()
-                        || (root != Z::default() && root.re <= 64. * f64::EPSILON * root.abs())
+                        || (root.abs() > zero && root.re <= 64. * f64::EPSILON * root.abs())
                     {
                         return Err(error("HB Floquet analysis requires a stable orbit with decaying continuous-time poles").into());
                     }
@@ -896,13 +1080,13 @@ pub(super) fn same_orbit(a: &HarmonicBalance, b: &HarmonicBalance) -> bool {
         })
 }
 
-pub(super) fn check(
+fn check_assessment(
     c: &Circuit,
     orbit: &HarmonicBalance,
     fine: &[Jacobian],
     coarse: &[Jacobian],
     refine: impl Fn(usize) -> Result<Vec<Jacobian>>,
-) -> Result<()> {
+) -> Assessment<()> {
     cached(c, orbit, true, |workers| {
         let driven = orbit_driven_blocks(c, orbit, &fine[0])?;
         let ports = wave_ports(c)?;
@@ -919,7 +1103,16 @@ pub(super) fn check(
             refine,
         )
     })
-    .map_err(Failure::into_error)
+}
+
+pub(super) fn check(
+    c: &Circuit,
+    orbit: &HarmonicBalance,
+    fine: &[Jacobian],
+    coarse: &[Jacobian],
+    refine: impl Fn(usize) -> Result<Vec<Jacobian>>,
+) -> Result<()> {
+    check_assessment(c, orbit, fine, coarse, refine).map_err(Failure::into_error)
 }
 
 // Noise requires a strict certificate on its conversion grids. A driven
@@ -974,22 +1167,642 @@ pub(super) fn loaded(
     publish(assess_driven(c, orbit, local, workers, Some((load, gamma))))
 }
 
+fn assess_constant_forced(c: &Circuit, dc: Jacobian, period: f64) -> Assessment<()> {
+    let rows = charge_rows(std::slice::from_ref(&dc));
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let peak = |m: &Matrix, i| m.row(i).iter().map(|&(_, v)| v.abs()).fold(0., f64::max);
+    let rate = rows
+        .iter()
+        .filter_map(|&i| {
+            let rate = peak(&dc.0, i) / peak(&dc.1, i);
+            rate.is_normal().then_some(rate)
+        })
+        .fold(period.recip(), f64::min);
+    certify(
+        &[dc],
+        &[],
+        None,
+        rate,
+        Boundary {
+            circuit: Some(c),
+            ports: &[],
+        },
+        1,
+        |_| unreachable!("constant shooting pencil"),
+    )
+}
+
+impl Circuit {
+    pub(crate) fn require_forced_stability(
+        &self,
+        start: f64,
+        period: f64,
+        steps: &[(f64, &[f64])],
+        sample_state: impl Fn(f64) -> Vec<f64>,
+        mesh_decay: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
+        // Numerical damping of BE/TR-BDF2 can hide fast RHP poles or a
+        // lossless pair even when nonlinear elements are present. Certify
+        // continuous-time poles and refined Floquet growth along the orbit.
+        let assess = || -> Assessment<()> {
+            if !self.traits().nonlinear() {
+                let state = steps
+                    .first()
+                    .map(|s| s.1.to_vec())
+                    .unwrap_or_else(|| sample_state(start));
+                let dc = self.transient_jacobians(start, &state)?;
+                return assess_constant_forced(self, dc, period);
+            }
+            if steps.is_empty() {
+                return Ok(());
+            }
+            let floating = floating_bjt_charge(self);
+            let mut initial_samples: Vec<Jacobian> = steps
+                .iter()
+                .map(|&(t, x)| self.transient_jacobians(t, x))
+                .collect::<Result<_>>()?;
+            let plan = FloatingPlan::build(&floating, &initial_samples);
+            plan.apply_all(&mut initial_samples)?;
+            let rows = charge_rows(&initial_samples);
+            if rows.is_empty() {
+                return Ok(());
+            }
+            let (g0, c0) = &initial_samples[0];
+            let differs = |(g, c): &Jacobian| {
+                (0..g.dim()).any(|i| g.row(i) != g0.row(i) || c.row(i) != c0.row(i))
+            };
+            if !initial_samples.iter().any(differs) {
+                return assess_constant_forced(
+                    self,
+                    initial_samples.into_iter().next().unwrap(),
+                    period,
+                );
+            }
+            let eval_pencil = |t: f64, x: &[f64]| -> Result<Jacobian> {
+                let mut j = self.transient_jacobians(t, x)?;
+                plan.apply_one(&mut j)?;
+                Ok(j)
+            };
+            let n = rows.len();
+            let f0 = period.recip();
+            let workers = self.workspace.lock().unwrap().workers;
+            let driven = shooting_driven_blocks(self, steps, &initial_samples[0])?;
+            let intrinsic = self.core.layouts.is_empty()
+                && self.core.devices.len()
+                    == self.core.diode_charge_count
+                        + self.core.mos1_group.len()
+                        + self.core.bjts.len();
+            let mask = if intrinsic { None } else { driven.as_ref() };
+            if n > 16 {
+                let template = initial_samples[0].clone();
+                let sample = |m: usize| -> Result<Vec<Jacobian>> {
+                    if m > MAX_DRIVEN_SAMPLES {
+                        return Err(error(
+                            "forced shooting Floquet test exceeds the sparse sample limit",
+                        ));
+                    }
+                    check_mesh(&template, m)?;
+                    (0..m)
+                        .map(|j| {
+                            let t = start + period * (j as f64 / m as f64);
+                            let x = sample_state(t);
+                            eval_pencil(t, &x)
+                        })
+                        .collect()
+                };
+                // Screen every accepted shooting step so short growth windows on
+                // the accepted mesh can never hide between uniform refinement
+                // samples, then pass a strictly uniform mesh to `certify`.
+                {
+                    let shunts = self.capacitor_shunts();
+                    let pinned = self.pinned_supplies(template.0.dim());
+                    let step_mask = mask.map(|slots| slots.charge_mask(&rows));
+                    let (roots, _) = sparse_spectrum(
+                        &initial_samples,
+                        &rows,
+                        f0,
+                        &pinned,
+                        &shunts,
+                        step_mask.as_deref(),
+                        false,
+                    )?;
+                    if roots
+                        .iter()
+                        .any(|z| !z.is_finite() || z.abs() >= 1. - GROWTH_TOL)
+                    {
+                        return Err(Failure::Growing(error(NOISE_REQUIRES_DECAY)));
+                    }
+                }
+                let target = if n > MAX_DENSE_ORDER {
+                    initial_samples.len().clamp(16, 4096)
+                } else {
+                    initial_samples.len().clamp(16, 64)
+                };
+                let fine = sample(target)?;
+                let coarse = sample((fine.len() / 2).max(1))?;
+                certify(
+                    &fine,
+                    &coarse,
+                    mask,
+                    f0,
+                    Boundary {
+                        circuit: Some(self),
+                        ports: &[],
+                    },
+                    workers,
+                    sample,
+                )?;
+                return match mesh_decay() {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(Failure::Growing(error(NOISE_REQUIRES_DECAY))),
+                    Err(e) => Err(e.into()),
+                };
+            }
+            let shunts = self.capacitor_shunts();
+            // Pole-check every accepted shooting step before downsampling so a
+            // short growth window on a fine accepted mesh can never hide.
+            {
+                let mut step_work = 0u128;
+                let step_alpha = f0 * initial_samples.len() as f64;
+                for s in &initial_samples {
+                    check_poles(s, &rows, &shunts, step_alpha, false, &mut step_work)?;
+                }
+            }
+            let count = steps.len().next_power_of_two().clamp(64, 256);
+            let mut order = n;
+            let mut total = 0usize;
+            let mut sample = |m: usize, shift: f64| -> Result<Vec<Jacobian>> {
+                total += m;
+                check_driven_work(order, total)?;
+                check_mesh(&initial_samples[0], m)?;
+                let out: Vec<Jacobian> = (0..m)
+                    .map(|j| {
+                        let t = start + period * ((j as f64 + shift) / m as f64);
+                        let x = sample_state(t);
+                        eval_pencil(t, &x)
+                    })
+                    .collect::<Result<_>>()?;
+                order = order.max(charge_rows(&out).len());
+                check_driven_work(order, total)?;
+                Ok(out)
+            };
+            let fine = sample(count, 0.)?;
+            let mut previous = log_radius(&fine, f0, &shunts, mask, false)?;
+            let mut stable = false;
+            let mut extrapolated = None::<f64>;
+            for i in 1..=4 {
+                let m = count << i;
+                let current = log_radius(&sample(m, 0.5)?, f0, &shunts, mask, i == 4)?;
+                if let (Some((a, _)), Some((b, resolved))) = (previous, current) {
+                    let error_bound = if a == b {
+                        GROWTH_TOL
+                    } else {
+                        4. * (b - a).abs() + GROWTH_TOL
+                    };
+                    if b > error_bound {
+                        return Err(Failure::Growing(error(NOISE_REQUIRES_DECAY)));
+                    }
+                    let contracting = b < a && a < 0. && {
+                        let fine_r = b.exp();
+                        fine_r + 4. * (a.exp() - fine_r) + GROWTH_TOL < 1.
+                    };
+                    let estimate = 2. * b - a;
+                    let refined = b < 0.
+                        && a < b
+                        && extrapolated.is_some_and(|last| {
+                            estimate + 4. * (estimate - last).abs() + GROWTH_TOL < 0.
+                        });
+                    extrapolated = (resolved && b < 0. && a < b).then_some(estimate);
+                    let decay = resolved && (b < -error_bound || contracting || refined);
+                    if stable && decay {
+                        return match mesh_decay() {
+                            Ok(true) => Ok(()),
+                            Ok(false) => Err(Failure::Growing(error(NOISE_REQUIRES_DECAY))),
+                            Err(e) => Err(e.into()),
+                        };
+                    }
+                    stable = decay;
+                } else {
+                    stable = false;
+                    extrapolated = None;
+                }
+                previous = current;
+            }
+            Err(error(
+                "forced shooting Floquet stability is numerically undecidable near the unit circle",
+            )
+            .into())
+        };
+        publish_for("forced shooting", assess())
+    }
+}
+
 fn publish(result: Assessment<()>) -> Result<()> {
-    use std::io::Write as _;
+    publish_for("driven HB", result)
+}
+
+fn publish_for(analysis: &str, result: Assessment<()>) -> Result<()> {
     match result {
         Ok(()) => Ok(()),
-        Err(Failure::Growing(_)) => Err(error(
-            "unstable orbit in driven HB: Floquet multiplier magnitude exceeds one",
-        )),
+        Err(Failure::Growing(_)) => Err(error(format!(
+            "unstable orbit in {analysis}: Floquet multiplier magnitude exceeds one",
+        ))),
         Err(Failure::Unresolved(e)) if super::is_fatal_osdi_error(&e) => Err(e),
-        Err(Failure::Unresolved(e)) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "warning: driven HB stability: UNKNOWN ({e})"
-            );
-            Ok(())
+        Err(Failure::Unresolved(e)) => Err(super::HbInputDiagnostic::StabilityUndecidable
+            .error(format!("{analysis} Floquet stability: UNKNOWN ({e})"))),
+    }
+}
+
+// A passive line or scattering model cannot supply net incremental
+// energy. For an RC termination with fixed C >= 0, the derivative of
+// total stored energy is bounded by -v^T sym(G_load) v. Full column
+// rank of the port incidences rules out undamped circulating currents
+// when all terminal voltages vanish.
+fn dissipative_wave_load(c: &Circuit, cap: &Matrix, ports: &[WavePort]) -> bool {
+    let core = &c.core;
+    let g = &core.g;
+    if g.dim() > MAX_DRIVEN_ORDER
+        || !core.delay_taps.is_empty()
+        || !core.layouts.is_empty()
+        || !core.devices.is_empty()
+        || !core.shorts.is_empty()
+        || c.traits().nl_charge
+        || core.has_negative_capacitance
+    {
+        return false;
+    }
+    let waves: Vec<_> = ports.iter().map(|p| p.input.0).collect();
+    let nodes: Vec<_> = (0..g.dim()).filter(|i| !waves.contains(i)).collect();
+    // Built-in junctions add a nonnegative differential conductance.
+    // They must not touch the private wave variables.
+    if core
+        .diodes
+        .iter()
+        .any(|d| waves.contains(&d.p.0) || waves.contains(&d.n.0))
+    {
+        return false;
+    }
+    for i in 0..g.dim() {
+        let mut off = 0.;
+        for &(j, v) in cap.row(i) {
+            if v != 0. && (waves.contains(&i) || v != cap.get(j, i)) {
+                return false;
+            }
+            if i != j {
+                off += v.abs();
+            }
+        }
+        if cap.get(i, i) < off {
+            return false;
         }
     }
+    // Line current columns contain the incidence directly. Power-wave
+    // ports stamp I = 2a/sqrt(Z) - V/Z, a = V/sqrt(Z) - b. Undo
+    // the local -1/Z stamp before checking the physical termination.
+    let mut load = g.clone();
+    for &w in &waves {
+        if waves.iter().any(|&v| v != w && g.get(w, v) != 0.) {
+            return false;
+        }
+        if let Some(line) = core
+            .tlines
+            .iter()
+            .find(|line| line.currents.contains(&Node(w)))
+        {
+            let terms = line.wave_terms(false);
+            if g.row(w).iter().any(|&(_, v)| v != 0.)
+                || nodes.iter().any(|&i| {
+                    let incidence: f64 = terms
+                        .iter()
+                        .filter(|&&(r, col, _)| r == Node(w) && col == Node(i))
+                        .map(|&(_, _, v)| v)
+                        .sum();
+                    g.get(i, w) != incidence
+                })
+            {
+                return false;
+            }
+        } else {
+            if g.get(w, w) != 1. {
+                return false;
+            }
+            for &i in &nodes {
+                if g.get(i, w) != -2. * g.get(w, i) {
+                    return false;
+                }
+                for &j in &nodes {
+                    load.add(i, j, -0.5 * g.get(i, w) * g.get(w, j));
+                }
+            }
+        }
+    }
+    let positive = |indices: &[usize], entry: &dyn Fn(usize, usize) -> f64| {
+        let mut l = vec![vec![0.; indices.len()]; indices.len()];
+        for (i, &u) in indices.iter().enumerate() {
+            for (j, &v) in indices[..=i].iter().enumerate() {
+                let x = entry(u, v) - (0..j).map(|k| l[i][k] * l[j][k]).sum::<f64>();
+                if i == j {
+                    if !x.is_finite() || x <= 1e-10 * entry(u, u).abs() {
+                        return false;
+                    }
+                    l[i][i] = x.sqrt();
+                } else {
+                    l[i][j] = x / l[j][j];
+                }
+            }
+        }
+        true
+    };
+    positive(&nodes, &|i, j| 0.5 * (load.get(i, j) + load.get(j, i)))
+        && positive(&waves, &|i, j| {
+            nodes.iter().map(|&r| g.get(r, i) * g.get(r, j)).sum()
+        })
+}
+
+// A charge law can depend only on an algebraically imposed combination
+// of voltages. A proportional KCL row pins that charge perturbation to
+// zero. Require exact proportionality, including the product residuals:
+// a tiny independent capacitance can carry an arbitrarily fast pole.
+fn pinned_charge((g, c): &Jacobian, row: usize) -> bool {
+    let Some(&(j, q)) = c.row(row).iter().find(|(_, x)| *x != 0.) else {
+        return true;
+    };
+    (0..g.dim()).any(|i| {
+        let v = g.get(i, j);
+        i != row
+            && v != 0.
+            && g.row(i).iter().chain(c.row(row)).all(|&(k, _)| {
+                let a = g.get(i, k);
+                let b = c.get(row, k);
+                let product = a * q;
+                (a == 0. && b == 0.)
+                    || (product.is_normal()
+                        && product.abs() >= f64::MIN_POSITIVE / f64::EPSILON
+                        && product == b * v
+                        && a.mul_add(q, -product) == b.mul_add(v, -product))
+            })
+    })
+}
+
+// A floating set of charge-conserving terminals (built-in BJTs or
+// charge-conserving OSDI compact models such as VBIC/HBT) has zero total
+// charge, including transit-time charge. Use structural connections plus a
+// purely relative per-sample cancellation check, never an absolute tolerance
+// on C: a tiny physical shunt must still count. Voltage probes constrain
+// voltages but do not add charge, so leave their KVL rows in G.
+fn floating_bjt_charge(c: &Circuit) -> Vec<Vec<usize>> {
+    let core = &c.core;
+    if (core.bjts.is_empty() && core.layouts.is_empty()) || !core.shorts.is_empty() {
+        return Vec::new();
+    }
+    let mut edges = core
+        .capacitors
+        .iter()
+        .filter(|&&(_, _, cap)| cap != 0.)
+        .map(|&(p, n, _)| (p, n))
+        .collect::<Vec<_>>();
+    edges.extend(c.inductor_branches().map(|b| (b, crate::GROUND)));
+    for dev in &core.devices {
+        if !dev.0.has_nonlinear_charge() {
+            continue;
+        }
+        let nodes = dev.0.nodes();
+        if !dev.0.charge_conserving_terminals() {
+            edges.extend(nodes.iter().map(|&n| (n, crate::GROUND)));
+            continue;
+        }
+        for (i, &p) in nodes.iter().enumerate() {
+            for (j, &n) in nodes.iter().enumerate() {
+                if dev.0.charge_entry(i, j) {
+                    edges.push((p, n));
+                }
+            }
+        }
+    }
+    for layout in core.layouts.iter() {
+        layout.conserved_charge_edges(&mut edges);
+    }
+    super::super::floating_caps(core.init.len(), &edges)
+        .into_iter()
+        .filter(|group| group.len() >= 2)
+        .collect()
+}
+
+fn group_charge_conserved(j: &Jacobian, group: &[usize]) -> bool {
+    if group.len() < 2 {
+        return false;
+    }
+    let mut col_sums = std::collections::BTreeMap::<usize, (f64, f64)>::new();
+    for &r in group {
+        for &(col, value) in j.1.row(r) {
+            if value == 0. {
+                continue;
+            }
+            let entry = col_sums.entry(col).or_insert((0., 0.));
+            entry.0 += value;
+            entry.1 += value.abs();
+        }
+    }
+    !col_sums.is_empty()
+        && col_sums
+            .values()
+            .all(|&(sum, norm)| sum.is_finite() && sum.abs() <= 64. * f64::EPSILON * norm)
+}
+
+// Orbit-constant floating-charge elimination plan. Holding both the island
+// partition and the eliminated hub row fixed across every sample and every
+// refinement mesh guarantees a constant invertible coordinate change (zero
+// artificial projection damping when capacitances vary over the period).
+struct FloatingPlan {
+    eliminations: Vec<(Vec<usize>, usize)>,
+}
+
+impl FloatingPlan {
+    fn build(floating: &[Vec<usize>], samples: &[Jacobian]) -> Self {
+        let mut eliminations = Vec::new();
+        if samples.is_empty() {
+            return Self { eliminations };
+        }
+        let pick_hub = |sub: &[usize]| -> usize {
+            *sub.iter()
+                .max_by(|&&a, &&b| {
+                    let peak = |r: usize| {
+                        samples
+                            .iter()
+                            .map(|j| j.1.row(r).iter().map(|&(_, v)| v.abs()).sum::<f64>())
+                            .fold(0., f64::max)
+                    };
+                    peak(a).total_cmp(&peak(b)).then_with(|| b.cmp(&a))
+                })
+                .unwrap()
+        };
+        for group in floating {
+            if group.len() < 2 {
+                continue;
+            }
+            // Build union nonzero charge adjacency across all samples in the orbit.
+            let mut adj = vec![Vec::new(); group.len()];
+            for j in samples {
+                for (a, &r) in group.iter().enumerate() {
+                    for &(col, value) in j.1.row(r) {
+                        if value == 0. {
+                            continue;
+                        }
+                        if let Some(b) = group.iter().position(|&n| n == col) {
+                            if a != b {
+                                adj[a].push(b);
+                                adj[b].push(a);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut seen = vec![false; group.len()];
+            let mut subs = Vec::new();
+            for start in 0..group.len() {
+                if seen[start] {
+                    continue;
+                }
+                seen[start] = true;
+                let mut stack = vec![start];
+                let mut sub = Vec::new();
+                while let Some(u) = stack.pop() {
+                    sub.push(group[u]);
+                    for &v in &adj[u] {
+                        if !seen[v] {
+                            seen[v] = true;
+                            stack.push(v);
+                        }
+                    }
+                }
+                sub.sort_unstable();
+                subs.push(sub);
+            }
+            let mut added_sub = false;
+            if subs.len() > 1 {
+                for sub in subs {
+                    if sub.len() >= 2 && samples.iter().all(|j| group_charge_conserved(j, &sub)) {
+                        let hub = pick_hub(&sub);
+                        eliminations.push((sub, hub));
+                        added_sub = true;
+                    }
+                }
+            }
+            if !added_sub && samples.iter().all(|j| group_charge_conserved(j, group)) {
+                let hub = pick_hub(group);
+                eliminations.push((group.clone(), hub));
+            }
+        }
+        Self { eliminations }
+    }
+
+    fn apply_one(&self, j: &mut Jacobian) -> Result<()> {
+        for (group, hub) in &self.eliminations {
+            if !group_charge_conserved(j, group) {
+                return Err(error(
+                    "floating charge conservation violated on refined stability mesh",
+                ));
+            }
+            let row = *hub;
+            for &other in group {
+                if other == row {
+                    continue;
+                }
+                for (col, value) in j.0.row(other).to_vec() {
+                    j.0.add(row, col, value);
+                }
+            }
+            j.1.replace_row(row, Vec::new());
+        }
+        Ok(())
+    }
+
+    fn apply_all(&self, samples: &mut [Jacobian]) -> Result<()> {
+        for j in samples {
+            self.apply_one(j)?;
+        }
+        Ok(())
+    }
+}
+
+// Scale the entire fundamental matrix, preserving the eigenvectors. Compare
+// log radii across meshes: a small error in the exponent is an enormous
+// absolute error in a multiplier such as exp(90).
+fn log_radius(
+    samples: &[Jacobian],
+    f0: f64,
+    shunts: &[Option<f64>],
+    driven: Option<&DrivenSlots>,
+    last: bool,
+) -> Assessment<Option<(f64, bool)>> {
+    let rows = charge_rows(samples);
+    let n = rows.len();
+    if n == 0 {
+        return Ok(Some((f64::NEG_INFINITY, true)));
+    }
+    if n == 1 && samples.iter().all(|sample| pinned_charge(sample, rows[0])) {
+        // Still require nonsingular algebraic equations at every phase.
+        let mut step = StepScratch::new(samples[0].0.dim(), 1, 0);
+        for sample in samples {
+            step.driven(sample, &rows, &[], 0., 1.)?;
+        }
+        return Ok(Some((f64::NEG_INFINITY, true)));
+    }
+    let alpha = f0 * samples.len() as f64;
+    let mut phi = vec![vec![0.; n]; n];
+    for (i, row) in phi.iter_mut().enumerate() {
+        row[i] = 1.;
+    }
+    let mut next = phi.clone();
+    let mut step = StepScratch::new(samples[0].0.dim(), n, 0);
+    let mut blocks = ChargeBlocks::new(n);
+    let mut log_scale = 0.;
+    let mut work = 0;
+    for sample in samples {
+        // A fast frozen pole requests finer sampling. Its sign alone says
+        // nothing about the stability of a time-varying period.
+        if let Err(e) = check_poles(sample, &rows, shunts, alpha, false, &mut work) {
+            if last {
+                return Err(e);
+            }
+            return Ok(None);
+        }
+        if step.driven(sample, &rows, &[], alpha, alpha).is_err()
+            || any_step_mode(&step.charge, |b| {
+                b.norm2() >= b.re - 64. * f64::EPSILON * b.abs()
+                    && (b - Z::new(1., 0.)).abs() > 0.5 * b.abs()
+            })?
+        {
+            return Ok(None);
+        }
+        blocks.observe(&step.charge);
+        propagate(&step.charge, &phi, &mut next);
+        let norm = next.iter().flatten().map(|x| x.abs()).fold(0., f64::max);
+        if !norm.is_finite() {
+            return Err(error("non-finite scaled Floquet product").into());
+        }
+        if norm > 0. {
+            for x in next.iter_mut().flatten() {
+                *x /= norm;
+            }
+            log_scale += norm.ln();
+        }
+        std::mem::swap(&mut phi, &mut next);
+    }
+    let mask = driven.map(|d| d.charge_mask(&rows));
+    let resolved = blocks.resolved(&rows, mask.as_deref())?;
+    let roots = eigen(
+        phi.into_iter()
+            .map(|r| r.into_iter().map(|v| Z::new(v, 0.)).collect())
+            .collect(),
+    )?;
+    let radius = roots.iter().map(|v| v.abs()).fold(0., f64::max);
+    if roots.iter().any(|v| !v.is_finite()) || radius < 64. * f64::EPSILON && log_scale > 0. {
+        return Err(error("unresolved scaled Floquet spectrum").into());
+    }
+    Ok(Some((log_scale + radius.ln(), resolved)))
 }
 
 fn assess_driven(
@@ -1004,13 +1817,29 @@ fn assess_driven(
     let mut dc = local.transient_jacobians(0., &bias)?;
     let n = charge_rows(std::slice::from_ref(&dc)).len();
     let mut order = n.max(ports.len());
-    check_driven_work(order, 1)?;
+    // Above the dense limit reuse the sparse block and Arnoldi
+    // certificates, with their own work and memory preflights.
+    let sparse = n > MAX_DENSE_ORDER && ports.is_empty();
+    if !sparse {
+        check_driven_work(order, 1)?;
+    }
     let traits = c.traits();
     if n == 0 && ports.is_empty() && !traits.nl_charge && !traits.osdi {
         return Ok(());
     }
+    if !ports.is_empty() && n != 0 && load.is_none() && dissipative_wave_load(c, &dc.1, &ports) {
+        return Ok(());
+    }
     if let Some((load, gamma)) = load {
-        load.stamp_incremental(&mut dc.0, gamma)?;
+        if let Err(reason) = load.stamp_incremental(&mut dc.0, gamma) {
+            if !traits.nonlinear() && ports.is_empty() && n == 1 {
+                let row = charge_rows(std::slice::from_ref(&dc))[0];
+                if load.passive_one_port(&dc, row)? {
+                    return Ok(());
+                }
+            }
+            return Err(reason.into());
+        }
     }
     let boundary = Boundary {
         circuit: Some(c),
@@ -1020,9 +1849,12 @@ fn assess_driven(
     // changing any pole. Test these constant diagonal pencils directly,
     // before a fast growing pole can be obscured by step damping.
     let driven = orbit_driven_blocks(c, orbit, &dc)?;
+    let floating = floating_bjt_charge(c);
     if !traits.nonlinear()
         || ports.is_empty() && driven.as_ref().is_some_and(|slots| slots.rows.is_empty())
     {
+        let plan = FloatingPlan::build(&floating, std::slice::from_ref(&dc));
+        plan.apply_one(&mut dc)?;
         return certify(
             &[dc],
             &[],
@@ -1037,34 +1869,113 @@ fn assess_driven(
     // resolve its frozen poles. Use the next radix-two mesh even at low K.
     // A projected two-tone orbit can span many harmonics of the beat.
     let k = orbit.harmonics.len() - 1;
-    let count = (4 * k + 1).next_power_of_two().max(256);
+    let count = (4 * k + 1)
+        .next_power_of_two()
+        .max(if sparse { 16 } else { 256 });
     let mut total = 0;
-    let mut sample = |x: &[Vec<Z>], n| {
-        // Preflight before synthesis, then include any charge rows that
-        // were invisible at DC or on the previous mesh.
-        total += n;
-        check_driven_work(order, total)?;
-        check_mesh(&dc, n)?;
-        let samples = super::synthesize(x, n)
-            .iter()
-            .map(|state| {
-                if state.iter().any(|v| !v.is_finite()) {
-                    return Err(error("non-finite driven Floquet bias"));
-                }
-                let mut j = local.transient_jacobians(0., state)?;
-                if let Some((load, gamma)) = load {
-                    load.stamp_incremental(&mut j.0, gamma)?;
-                }
-                Ok(j)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        order = order.max(charge_rows(&samples).len());
-        check_driven_work(order, total)?;
-        Ok(samples)
+    let mut synthesize_raw =
+        |x: &[Vec<Z>], n, plan: Option<&FloatingPlan>| -> Result<Vec<Jacobian>> {
+            // Preflight before synthesis, then include any charge rows that
+            // were invisible at DC or on the previous mesh.
+            total += n;
+            if !sparse {
+                check_driven_work(order, total)?;
+            } else if total > MAX_DRIVEN_SAMPLES {
+                return Err(error("driven Floquet test exceeds the sparse sample limit"));
+            }
+            check_mesh(&dc, n)?;
+            let samples = super::synthesize(x, n)
+                .iter()
+                .map(|state| {
+                    if state.iter().any(|v| !v.is_finite()) {
+                        return Err(error("non-finite driven Floquet bias"));
+                    }
+                    let mut j = local.transient_jacobians(0., state)?;
+                    if let Some((load, gamma)) = load {
+                        load.stamp_incremental(&mut j.0, gamma)?;
+                    }
+                    if let Some(plan) = plan {
+                        plan.apply_one(&mut j)?;
+                    }
+                    Ok(j)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            order = order.max(charge_rows(&samples).len());
+            if !sparse {
+                check_driven_work(order, total)?;
+            }
+            Ok(samples)
+        };
+    let mut fine = synthesize_raw(&orbit.harmonics, count, None)?;
+    let plan = FloatingPlan::build(&floating, &fine);
+    plan.apply_all(&mut fine)?;
+    let mut sample = |x: &[Vec<Z>], n| synthesize_raw(x, n, Some(&plan));
+    let shifted = |n| {
+        super::shifted_harmonics(
+            &orbit.harmonics,
+            super::TAU * std::f64::consts::FRAC_1_SQRT_2 / n as f64,
+        )
     };
-    let fine = sample(&orbit.harmonics, count)?;
-    let offset = super::TAU * std::f64::consts::FRAC_1_SQRT_2 / (count / 2) as f64;
-    let coarse = sample(&super::shifted_harmonics(&orbit.harmonics, offset), count / 2)?;
+    if ports.is_empty() && charge_rows(&fine).len() <= 16 {
+        let shunts = c.capacitor_shunts();
+        // Intrinsic diode/MOS/BJT stamps can be constant at working precision
+        // (e.g. cutoff). Keep the variation requirement for arbitrary laws.
+        let intrinsic = c.core.layouts.is_empty()
+            && c.core.devices.len()
+                == c.core.diode_charge_count + c.core.mos1_group.len() + c.core.bjts.len();
+        let mask = if intrinsic { None } else { driven.as_ref() };
+        let radius =
+            |mesh: &[Jacobian], last| log_radius(mesh, orbit.frequency_hz, &shunts, mask, last);
+        let mut previous = radius(&fine, false)?;
+        let mut stable = false;
+        let mut extrapolated = None::<f64>;
+        for i in 1..=4 {
+            // Offset each refinement to avoid repeatedly sampling the
+            // same zeros of a higher harmonic.
+            let n = count << i;
+            let current = radius(&sample(&shifted(n), n)?, i == 4)?;
+            if let (Some((a, _)), Some((b, resolved))) = (previous, current) {
+                let error_bound = if a == b {
+                    GROWTH_TOL
+                } else {
+                    4. * (a - b).abs() + GROWTH_TOL
+                };
+                if b > error_bound {
+                    return Err(Failure::Growing(error(NOISE_REQUIRES_DECAY)));
+                }
+                // For stiff decay the log can change by hundreds even
+                // when both multipliers are below machine precision.
+                // Bound the multiplier itself only if refinement makes
+                // it smaller. Weakening decay can be integration damping.
+                let contracting = b < a && a < 0. && {
+                    let fine = b.exp();
+                    fine + 4. * (a.exp() - fine) + GROWTH_TOL < 1.
+                };
+                // Backward Euler adds O(h) damping to lightly damped
+                // oscillatory modes. Cancel that leading term and compare
+                // successive Richardson estimates, also requiring two
+                // successive certificates on the original decaying meshes.
+                let estimate = 2. * b - a;
+                let refined = b < 0.
+                    && a < b
+                    && extrapolated.is_some_and(|last| {
+                        estimate + 4. * (estimate - last).abs() + GROWTH_TOL < 0.
+                    });
+                extrapolated = (resolved && b < 0. && a < b).then_some(estimate);
+                let decay = resolved && (b < -error_bound || contracting || refined);
+                if stable && decay {
+                    return Ok(());
+                }
+                stable = decay;
+            } else {
+                stable = false;
+                extrapolated = None;
+            }
+            previous = current;
+        }
+        return Err(error("Floquet log radius unresolved after mesh refinement").into());
+    }
+    let coarse = sample(&shifted(count / 2), count / 2)?;
     certify(
         &fine,
         &coarse,
@@ -1155,6 +2066,36 @@ fn qp_periodic(
 }
 
 pub(super) fn driven_qp(c: &Circuit, orbit: &super::QpHarmonicBalance) -> Result<()> {
+    // A purely algebraic memoryless mixer has no dynamic multiplier.
+    // Noise still needs a common period for the translated sidebands.
+    let ports = wave_ports(c)?;
+    if !c.has_storage() && !c.traits().nl_charge && !c.traits().osdi && ports.is_empty() {
+        return Ok(());
+    }
+    // Linear and strictly feed-forward mixing cannot move the poles.
+    // Test the diagonal blocks even for incommensurate drives. Scattering
+    // channels can mix ports, so retain the general guard for those.
+    if c.channels.is_empty() && c.core.layouts.is_empty() {
+        let mut local = c.worker_clone()?;
+        local.hb_instantaneous();
+        let dc = orbit.harmonics[0].iter().map(|z| z.re).collect::<Vec<_>>();
+        let pencil = local.transient_jacobians(0., &dc)?;
+        let driven = driven_blocks(c, &orbit.harmonics, (&pencil.0, &pencil.1), &ports)?;
+        if !c.traits().nonlinear() || driven.is_some_and(|d| d.rows.is_empty()) {
+            return publish(certify(
+                &[pencil],
+                &[],
+                None,
+                orbit.frequencies_hz[0],
+                Boundary {
+                    circuit: Some(c),
+                    ports: &ports,
+                },
+                1,
+                |_| unreachable!("constant diagonal pencils"),
+            ));
+        }
+    }
     match qp_periodic(c, orbit, MAX_DRIVEN_SAMPLES) {
         Ok((local, periodic)) => driven(c, &periodic, &local),
         Err(e) => publish(Err(e.into())),
@@ -1172,14 +2113,7 @@ pub(super) fn check_qp(c: &Circuit, orbit: &super::QpHarmonicBalance) -> Result<
     };
     let fine = sample(count)?;
     let coarse = sample(count / 2)?;
-    check(c, &periodic, &fine, &coarse, sample).map_err(|e| {
-        if e.to_string().contains("undecidable") {
-            super::HbInputDiagnostic::StabilityUndecidable
-                .error(format!("QP noise stability undecidable: {e}"))
-        } else {
-            e
-        }
-    })
+    publish_for("QP noise", check_assessment(c, &periodic, &fine, &coarse, sample))
 }
 
 struct DrivenSlots {
@@ -1215,6 +2149,46 @@ fn orbit_driven_blocks(
     orbit: &HarmonicBalance,
     (g, cap): &Jacobian,
 ) -> Result<Option<DrivenSlots>> {
+    driven_blocks(c, &orbit.harmonics, (g, cap), &[])
+}
+
+fn shooting_driven_blocks(
+    c: &Circuit,
+    steps: &[(f64, &[f64])],
+    (g, cap): &Jacobian,
+) -> Result<Option<DrivenSlots>> {
+    let mut ac = vec![false; g.dim()];
+    if let Some(&(_, x0)) = steps.first() {
+        for &(_, x) in steps.iter().skip(1) {
+            for (driven, (&v, &v0)) in ac.iter_mut().zip(x.iter().zip(x0)) {
+                *driven |= v != v0;
+            }
+        }
+    }
+    driven_blocks_for_ac(c, &ac, (g, cap), &[])
+}
+
+fn driven_blocks(
+    c: &Circuit,
+    harmonics: &[Vec<Z>],
+    (g, cap): (&Matrix, &Matrix),
+    ports: &[WavePort],
+) -> Result<Option<DrivenSlots>> {
+    let mut ac = vec![false; g.dim()];
+    for h in harmonics.iter().skip(1) {
+        for (driven, &v) in ac.iter_mut().zip(h) {
+            *driven |= v != Z::default();
+        }
+    }
+    driven_blocks_for_ac(c, &ac, (g, cap), ports)
+}
+
+fn driven_blocks_for_ac(
+    c: &Circuit,
+    ac: &[bool],
+    (g, cap): (&Matrix, &Matrix),
+    ports: &[WavePort],
+) -> Result<Option<DrivenSlots>> {
     let mut slots = Matrix::new(g.dim());
     let mut mark = |row, col: Node| {
         let row = c.residual_row(row);
@@ -1222,12 +2196,6 @@ fn orbit_driven_blocks(
             slots.add(row.0, col.0, 1.);
         }
     };
-    let mut ac = vec![false; g.dim()];
-    for h in orbit.harmonics.iter().skip(1) {
-        for (driven, &v) in ac.iter_mut().zip(h) {
-            *driven |= v != Z::default();
-        }
-    }
     let driven = |n: Node| n != GROUND && ac[n.0];
     for d in &c.core.diodes {
         if driven(d.p) || driven(d.n) {
@@ -1254,7 +2222,7 @@ fn orbit_driven_blocks(
     for d in &c.core.devices {
         let d = &*d.0;
         let nodes = d.nodes();
-        if nodes.iter().copied().any(driven) {
+        if !d.has_constant_jacobian() && nodes.iter().copied().any(driven) {
             let voltage_law = !d.has_nonlinear_charge()
                 && matches!(nodes, [GROUND, branch, ..] if voltage_laws.contains(branch));
             for (i, &row) in nodes.iter().enumerate() {
@@ -1274,6 +2242,14 @@ fn orbit_driven_blocks(
     for native in c.core.layouts.iter() {
         if native.rows().iter().any(|&i| ac[i]) {
             for (row, col, _) in native.entries() {
+                if row != GROUND
+                    && native.is_thermal_row(row.0)
+                    && !ac[row.0]
+                    && g.row(row.0).iter().all(|&(c, v)| c == row.0 || v == 0.)
+                    && cap.row(row.0).iter().all(|&(c, v)| c == row.0 || v == 0.)
+                {
+                    continue;
+                }
                 mark(row, col);
             }
         }
@@ -1285,6 +2261,12 @@ fn orbit_driven_blocks(
     // Use the actual DC/linear entries plus the full declared support of
     // every pumped device, even where its derivative is zero at this phase.
     let mut graph = slots.clone();
+    // Closing a delay can turn a feed-forward stamp into feedback.
+    for port in ports {
+        for &(col, _) in &port.launch {
+            graph.add(port.input.0, col.0, 1.);
+        }
+    }
     for i in 0..g.dim() {
         for &(j, v) in g.row(i).iter().chain(cap.row(i)) {
             if v != 0. {

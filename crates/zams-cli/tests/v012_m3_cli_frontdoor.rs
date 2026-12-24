@@ -90,8 +90,9 @@ fn public_help_is_exact_and_works_before_or_after_operands() {
     assert_eq!(
         commands,
         [
-            "demo", "sim", "op", "dc", "ac", "noise", "stb", "sens", "char", "emir", "rf", "cosim",
-            "mc", "mismatch", "pvt", "check", "compat", "why", "wave", "pdk"
+            "demo", "sim", "op", "dc", "ac", "noise", "stb", "sens", "char", "emir", "rf", "hb",
+            "sp", "pss", "pac", "pnoise", "xf", "pz", "cosim", "mc", "mismatch", "pvt", "check",
+            "compat", "why", "wave", "pdk"
         ]
     );
     let sim = b.run(&["sim", "--help"]);

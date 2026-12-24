@@ -270,6 +270,11 @@ fn rejects_unresolved_jacobian_harmonics_on_a_resolved_orbit() -> Result<()> {
         let u = b.node("probe");
         b.voltage(p, GROUND, tone(0., 1., F0, phase)?);
         b.rf_port(u, GROUND, 0.5, 0.)?;
+        if charge {
+            // Keep incremental storage positive. The constant shunt
+            // changes only DC, leaving the omitted harmonic unchanged.
+            b.capacitor(u, GROUND, 2e-15);
+        }
         b.device(Box::new(Mixer {
             nodes: [p, u],
             degree,
@@ -334,7 +339,12 @@ fn rejects_unresolved_jacobian_harmonics_on_a_resolved_orbit() -> Result<()> {
             }
         }
         for (index, band) in bands.iter().enumerate() {
-            let expected = Z::new(if index == k { 0.5 } else { 0. }, 0.);
+            let expected = if index == k {
+                let susceptance = if charge { TAU * F2 * 2e-15 } else { 0. };
+                Z::new(1., 0.) / Z::new(2., susceptance)
+            } else {
+                Z::default()
+            };
             assert!((band[u.0] - expected).abs() < 1e-12);
         }
     }

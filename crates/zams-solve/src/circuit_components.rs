@@ -103,8 +103,8 @@ impl Circuit {
                 Source::Dc(v) if independent.contains(&i) => {
                     dc.join(index(a), index(b));
                     if v == 0. {
-                        meters.insert(a, law);
-                        meters.insert(b, law);
+                        meters.entry(a).or_insert_with(Vec::new).push((b, law));
+                        meters.entry(b).or_insert_with(Vec::new).push((a, law));
                     }
                 }
                 Source::Pwl(_) | Source::RepeatingPwl(_) | Source::Pulse(_) => (),
@@ -122,7 +122,11 @@ impl Circuit {
             let mut taps = vec![0usize; ground];
             self.visit_connections(|stamp, pins| {
                 for &pin in pins {
-                    if pin != GROUND && meters.get(&pin).is_some_and(|law| !stamp.belongs_to(law)) {
+                    if pin != GROUND
+                        && meters.get(&pin).is_some_and(|edges| {
+                            edges.iter().all(|(_, law)| !stamp.belongs_to(law))
+                        })
+                    {
                         taps[pin.0] += 1;
                     }
                 }
@@ -136,7 +140,21 @@ impl Circuit {
                     && dc.root(index(d)) == dc.root(index(s))
                     && dc.root(index(b)) == dc.root(index(s))
                 {
-                    resolved.insert(meters[&d].row);
+                    // Follow the unique untapped series path. A junction
+                    // or another load invalidates the branch-current proof.
+                    let mut at = d;
+                    let mut from = None;
+                    while at != GROUND && (at == d || taps[at.0] == 0) {
+                        let mut edges = meters[&at].iter().filter(|(_, law)| Some(law.row) != from);
+                        let Some(&(next, law)) = edges.next() else {
+                            break;
+                        };
+                        if edges.next().is_some() || !resolved.insert(law.row) {
+                            break;
+                        }
+                        from = Some(law.row);
+                        at = next;
+                    }
                 }
             }
         }

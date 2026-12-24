@@ -178,6 +178,7 @@ impl Extra {
                     let (a, b) = affine(x, name)?;
                     let (c, d) = affine(y, name)?;
                     match op.as_str() {
+                        "^" | "**" if c == 0. && d == 1. => Some((a, b)),
                         "+" => Some((a + c, b + d)),
                         "-" => Some((a - c, b - d)),
                         "*" if a == 0. || c == 0. => Some((a * d + b * c, b * d)),

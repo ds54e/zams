@@ -2997,12 +2997,11 @@ impl CircuitBuilder {
                 .any(|d| !valid(d.p) || !valid(d.n) || !(d.isat > 0. && d.vt > 0.))
             || self.switches.iter().enumerate().any(|(i, s)| {
                 let branch = self.switch_branches.contains_key(&i);
-                let on_resistance = if branch { s.branch_ron() } else { s.ron };
                 !valid(s.p)
                     || !valid(s.n)
                     || s.control.is_some_and(|(p, n)| !valid(p) || !valid(n))
                     || !(s.ron > 0. || (branch && s.ron == 0.))
-                    || !(s.roff >= on_resistance && s.hysteresis.is_finite())
+                    || !(s.roff > 0. && s.hysteresis.is_finite())
             })
             || self.drivers.iter().any(|d| {
                 ![d.vdd, d.pad, d.vss].into_iter().all(valid)
@@ -3587,6 +3586,7 @@ impl CircuitBuilder {
             line_history,
             active_clamps: None,
             tight_initial_dc: false,
+            adapter_mode: zams_api::AdapterMode::Off,
             reduced_preset: None,
             channels: self.channels.into(),
             legacy_line_model: false,
@@ -4048,6 +4048,7 @@ pub struct Circuit {
     pub(crate) implicit_ptc: bool,
     pub(crate) latch_scc: bool,
     dc_block_local: bool,
+    adapter_mode: zams_api::AdapterMode,
     pub(crate) reduced_preset: Option<ReducedPreset>,
     // The deck retains all ICs for diagnostics. Only independent voltage
     // clamps replace KCL in the initial operating point and its adjoint.

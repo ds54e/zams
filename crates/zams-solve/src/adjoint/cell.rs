@@ -790,6 +790,7 @@ fn landing(
     }
 
     let mut surface = None;
+    let pinned = sim.event_shooting.then(|| c.pinned_supplies(s.last.len()));
     for (i, sw) in c.switches.iter().enumerate() {
         let Some((p, n)) = sw.discrete_control() else {
             continue;
@@ -810,8 +811,11 @@ fn landing(
             // the same affine surface. Retain both decisions in the path.
             // The transient root finder stops within eight absolute-time
             // ulps. On a long run the corresponding voltage can exceed atol.
-            let rounding =
-                8. * f64::EPSILON * s.end.abs() * (2. * poly.a + poly.b).abs() / (s.end - s.start);
+            let rounding = (if sim.event_shooting { 64. } else { 8. })
+                * f64::EPSILON
+                * s.end.abs()
+                * (2. * poly.a + poly.b).abs()
+                / (s.end - s.start);
             if poly.at(1.).abs()
                 > sim
                     .config
@@ -822,7 +826,17 @@ fn landing(
                 return Err(CellError::PathChanged(index + observed.len()));
             }
             if guard.is_some() {
-                if surface != Some((p, n, level)) && surface != Some((n, p, -level)) {
+                // Grounded independent reference sources have zero
+                // perturbation. Compare normals after eliminating them.
+                let equivalent = surface.is_some_and(|(a, b, _)| {
+                    pinned.as_ref().is_some_and(|fixed| {
+                        let free = |v: Node| if v == GROUND || fixed[v.0] { GROUND } else { v };
+                        [free(a), free(b)] == [free(p), free(n)]
+                            || [free(a), free(b)] == [free(n), free(p)]
+                    })
+                });
+                if !equivalent && surface != Some((p, n, level)) && surface != Some((n, p, -level))
+                {
                     return Err(CellError::PathChanged(index + observed.len()));
                 }
             } else {

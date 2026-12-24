@@ -3,18 +3,19 @@ use super::{
     engine::{sweep, Bench, Fixture, Trace, Wave, Window},
     oracle::crossing,
     sequential::{self, Capture},
+    verify::{Probe, Timing},
     Report, Result, Spec,
 };
 use std::fmt::Write;
 use zams_solve::{linear::Backend, Source};
 
 #[derive(Clone, Copy)]
-struct Arc {
-    pin: usize,
-    mask: usize,
-    positive: bool,
+pub(super) struct Arc {
+    pub pin: usize,
+    pub mask: usize,
+    pub positive: bool,
 }
-fn arcs(c: Cell) -> Vec<Arc> {
+pub(super) fn arcs(c: Cell) -> Vec<Arc> {
     if c.sequential() {
         let mut arcs = vec![Arc {
             pin: 1,
@@ -46,7 +47,7 @@ fn arcs(c: Cell) -> Vec<Arc> {
     arcs
 }
 
-fn when(c: Cell, mask: usize, skip: Option<usize>) -> String {
+pub(super) fn when(c: Cell, mask: usize, skip: Option<usize>) -> String {
     c.pins
         .iter()
         .enumerate()
@@ -121,15 +122,8 @@ fn lookup(leaks: &[Leakage], mask: usize, q: Option<bool>) -> &Leakage {
     leaks.iter().find(|l| l.state == State { mask, q }).unwrap()
 }
 
-#[derive(Clone, Copy)]
-struct Job {
-    arc: Arc,
-    rise: bool,
-    slew: f64,
-    load: f64,
-}
 struct Point {
-    job: Job,
+    job: Probe,
     delay: f64,
     transition: f64,
     internal: f64,
@@ -139,15 +133,13 @@ struct Point {
     audit: String,
 }
 
-fn integral(w: &Wave) -> f64 {
-    w.windows(2)
-        .map(|p| 0.5 * (p[1].0 - p[0].0) * (p[1].1 + p[0].1))
-        .sum()
+fn segment_charge(p: &[(f64, f64)]) -> f64 {
+    0.5 * (p[1].0 - p[0].0) * (p[1].1 + p[0].1)
 }
 
 // Limit pointwise interpolation error, then check the integral of the
-// actual retained polygon. Preserve both endpoints, including the tail.
-fn thin(w: Wave, expected: f64) -> Result<Wave> {
+// actual retained polygon. Keep times relative to the original stimulus.
+fn thin(w: Wave, expected: f64, rail_charge: f64) -> Result<Wave> {
     let peak = w.iter().map(|p| p.1.abs()).fold(0., f64::max);
     let mut stack = vec![(0, w.len() - 1)];
     let mut keep = vec![false; w.len()];
@@ -175,29 +167,62 @@ fn thin(w: Wave, expected: f64) -> Result<Wave> {
         .zip(keep)
         .filter_map(|(&p, ok)| ok.then_some(p))
         .collect();
-    for candidate in [small, w] {
-        let q = integral(&candidate);
-        if (q - expected).abs() <= 0.01 * expected.abs() {
+    for mut candidate in [small, w] {
+        // OpenSTA inverts the first voltage segment at 0 V. An idle
+        // prefix gives a zero denominator. Keep one point before onset
+        // and check the charge of the exact polygon we will publish.
+        if let Some(first) = candidate.iter().position(|p| p.1.abs() > peak * 1e-10) {
+            candidate.drain(..first.saturating_sub(1));
+        }
+        // OpenSTA stores Liberty indices in binary32. Preserve both
+        // sides of sharp current steps even when their times alias
+        // during parsing or the subsequent ns-to-s conversion.
+        for i in 1..candidate.len() {
+            let prev = (candidate[i - 1].0 * 1e9) as f32;
+            let mut time = (candidate[i].0 * 1e9) as f32;
+            if !time.is_finite() {
+                return Err("CCS time outside Liberty index range".into());
+            }
+            if time * 1e-9 <= prev * 1e-9 {
+                time = prev.next_up();
+                while time * 1e-9 <= prev * 1e-9 {
+                    time = time.next_up();
+                }
+                candidate[i].0 = f64::from(time) * 1e-9;
+            }
+        }
+        let tolerance = 0.01 * expected.abs();
+        let total: f64 = candidate.windows(2).map(segment_charge).sum();
+        if (total - expected).abs() > tolerance {
+            continue;
+        }
+        // OpenSTA integrates in binary32, forces the final voltage to VDD
+        // and inverts the last segment. Stop at the first sample within
+        // 0.01% of full charge so the penultimate voltage stays below VDD
+        // even after rounding. Keep the actual sample and recheck its area.
+        let limit = 0.9999 * rail_charge.min(expected.abs()).min(total.abs());
+        let mut q = 0.;
+        for (i, pair) in candidate.windows(2).enumerate() {
+            q += segment_charge(pair);
+            if limit > 0. && q * expected.signum() >= limit {
+                candidate.truncate(i + 2);
+                break;
+            }
+        }
+        if (q - expected).abs() <= tolerance {
             return Ok(candidate);
         }
     }
     Err(format!("CCS load charge did not close at {expected:e} C").into())
 }
 
-fn combinational(b: &mut Bench, j: Job) -> Result<(Trace, Window)> {
+fn combinational(b: &mut Bench, j: Probe) -> Result<(Trace, Window)> {
     let s = b.spec;
     let v = s.rails[0];
     let ramp = s.ramp(j.slew);
-    let mid = ramp;
     let mut inputs = b.static_inputs(j.arc.mask, v);
-    inputs[j.arc.pin] = Source::Pwl(b.edge(mid, ramp, v, j.rise == j.arc.positive));
-    let window = Window {
-        start: 0.,
-        mid,
-        stop: mid + ramp / 2. + s.settle,
-        step: s.step.min(ramp / 24.),
-        pin: j.arc.pin,
-    };
+    inputs[j.arc.pin] = Source::Pwl(b.edge(ramp, ramp, v, j.input_rise()));
+    let window = Window::ramp(s, ramp, j.arc.pin);
     Ok((
         b.transient(v, &inputs, Fixture::Load(j.load), window)?,
         window,
@@ -219,13 +244,14 @@ fn extra_charge(b: &mut Bench, pin: usize, slew: f64, load: f64, leaks: &[Leakag
     } else {
         let (t, w) = combinational(
             b,
-            Job {
+            Probe {
                 arc: Arc {
                     pin,
                     mask: 0,
                     positive: true,
                 },
                 rise: true,
+                grid: true,
                 slew,
                 load,
             },
@@ -237,7 +263,7 @@ fn extra_charge(b: &mut Bench, pin: usize, slew: f64, load: f64, leaks: &[Leakag
         - after.gate[pin] * (w.stop - w.mid))
 }
 
-fn characterize(b: &mut Bench, j: Job, leaks: &[Leakage]) -> Result<Point> {
+fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
     let s = b.spec;
     let v = s.rails[0];
     let seq = b.cell.sequential();
@@ -261,15 +287,14 @@ fn characterize(b: &mut Bench, j: Job, leaks: &[Leakage]) -> Result<Point> {
     let cross = |f| crossing(&t.output, v * f, j.rise).ok_or("missing output crossing");
     let delay = cross(0.5)? - w.mid;
     let transition = (cross(s.hi)? - cross(s.lo)?).abs() / s.derate;
-    let input_rise = clock_arc || j.rise == j.arc.positive;
-    let (mut before, mut after) = (j.arc.mask, j.arc.mask | (1 << j.arc.pin));
-    if clock_arc && j.rise {
-        before |= 1;
-        after |= 1;
-    }
-    if !input_rise {
-        std::mem::swap(&mut before, &mut after);
-    }
+    let input_rise = clock_arc || j.input_rise();
+    let (before, after) = if clock_arc {
+        // Clock always rises, with data held at the target output.
+        let data = usize::from(j.rise);
+        (j.arc.mask | data, j.arc.mask | data | (1 << j.arc.pin))
+    } else {
+        j.masks()
+    };
     let mut leak = 0.;
     let mut gate = [0.; 2];
     let mut accumulate = |i: usize, state: &Leakage, dt: f64| {
@@ -343,7 +368,7 @@ fn characterize(b: &mut Bench, j: Job, leaks: &[Leakage]) -> Result<Point> {
     } else {
         String::new()
     };
-    let current = thin(t.current, j.load * dv)?;
+    let current = thin(t.current, j.load * dv, j.load * v)?;
     Ok(Point {
         job: j,
         delay,
@@ -434,7 +459,7 @@ fn constraints(out: &mut String, s: &Spec, c: Cell, load: f64, slews: &[f64]) ->
 }
 
 fn library(s: &Spec, slews: &[f64], loads: &[f64]) -> String {
-    let mut out=format!("library (zams) {{\n  delay_model : table_lookup;\n  time_unit : \"1ns\";\n  voltage_unit : \"1V\";\n  current_unit : \"1mA\";\n  leakage_power_unit : \"1nW\";\n  capacitive_load_unit (1,pf);\n  nom_voltage : {};\n  slew_derate_from_library : {};\n",s.rails[0],s.derate);
+    let mut out=format!("library (zams) {{\n  delay_model : table_lookup;\n  time_unit : \"1ns\";\n  voltage_unit : \"1V\";\n  current_unit : \"1mA\";\n  leakage_power_unit : \"1nW\";\n  capacitive_load_unit (1,pf);\n  nom_voltage : {0};\n  voltage_map (VDD, {0});\n  slew_derate_from_library : {1};\n",s.rails[0],s.derate);
     for edge in ["rise", "fall"] {
         writeln!(out,"  input_threshold_pct_{edge} : 50;\n  output_threshold_pct_{edge} : 50;\n  slew_lower_threshold_pct_{edge} : {};\n  slew_upper_threshold_pct_{edge} : {};",s.lo*100.,s.hi*100.).unwrap();
     }
@@ -530,19 +555,10 @@ pub fn generate(s: &Spec) -> Result<Report> {
             out.push_str("      three_state : \"!en\";\n");
         }
         for arc in arcs(c) {
-            let mut jobs = vec![];
-            for rise in [true, false] {
-                for &slew in &s.slews {
-                    for &load in &s.loads {
-                        jobs.push(Job {
-                            arc,
-                            rise,
-                            slew,
-                            load,
-                        })
-                    }
-                }
-            }
+            let jobs: Vec<_> = [true, false]
+                .into_iter()
+                .flat_map(|rise| Probe::grid(s, arc, rise))
+                .collect();
             let (mut pts, n) = sweep(s, c, &jobs, |b, &j| characterize(b, j, &leaks))?;
             report.fallbacks += n;
             pts.sort_by(|p, q| {
@@ -553,6 +569,10 @@ pub fn generate(s: &Spec) -> Result<Report> {
                     .then(p.job.load.total_cmp(&q.job.load))
             });
             for p in &pts {
+                report.grid.push(Timing {
+                    delay: p.delay * 1e12,
+                    slew: p.transition * 1e12,
+                });
                 // Both receiver capacitances span half of the rail swing.
                 charges[arc.pin].push((p.cap[0] + p.cap[1]) * 0.5 * s.rails[0]);
             }

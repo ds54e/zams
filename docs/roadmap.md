@@ -7,11 +7,7 @@ About 30% of capacity is reserved for fixes. Multi-rate acceleration is
 not scheduled. Pre-1.0 CLI, schemas and runner protocols may evolve freely
 to improve design clarity; no v1.0 freeze is scheduled yet.
 
-## Shipped release v0.19.0
-
-The release included extracted RC scaling, device evaluation and convergence improvements, shared analysis diagnostics and 28 corrections after v0.18.0.
-
-## Current release candidate v0.20.0
+## Shipped release v0.20.0
 
 [Large-scale LPTV analysis](../bench/m39.md) reaches 50,000 nodes.
 [Two-tone RF](../bench/m40.md) adds QPHB and QPNOISE, with a stability
@@ -19,10 +15,18 @@ guard for driven HB and QPHB. [Event-driven Poincaré shooting](../bench/m41.md)
 supports per-instance power and cycle energy. See the [release notes](../.github/release-notes/v0.20.0.md)
 for the 16 corrections after v0.19.0.
 
-## v0.21.0 through v0.34.0 themes
+## Current release candidate v0.21.0
 
-- Timing handoff (OpenSTA/OpenROAD), unified CLI/JSON/exit codes and 5-minute open-PDK onboarding
-- Oscillators, multi-island CoSim (`RUNNER_V4`), live mixed-signal timing and cross-domain assertions
-- Post-layout PEX speed, hierarchical DSPF, parasitic blame, dynamic ERC and convergence diagnostics
-- Joint save/restart branching, RNM drift, Surfer FST and analog-macro timing handoff
-- Variation/corners, SRAM bitcell yield, ADC/PLL noise, PMIC switching stability, SG13G2 RFIC, spatial electro-thermal, calibrated aging and passive-channel SI
+Mixed-signal timing signoff (`M42`/`M43`), all 13 post-release corrections
+from `v0.20.0` (`#847`–`#859`), and five release-wide numerical trust gates
+(fail-closed `INCONCLUSIVE` reporting, independent stability and spectral
+witnesses, interval-based limit checks, preflight backend capability gates,
+and adversarial regression controls).
+
+## v0.22.0 through v0.37.0 themes
+
+- **Core CLI, PDK & Oscillators (`v0.22.0`–`v0.23.0`)**: unified `zams.result/2` JSON envelope, strict exit codes `0–6`, `zams study` campaigns, Python-free Open-PDK onboarding, `argv[0]` `ngspice` mode, `.npy` export, and high-Q oscillator HB/phase-noise/Q-factor signoff.
+- **CoSim, PEX Speed & Defect Hunting (`v0.24.0`–`v0.26.0`)**: multi-island CoSim (`RUNNER_V4`, `MAP` v3), zero-LLVM VAMS events, small-deck parity `>= 1.0x ngspice-47`, hierarchical DSPF, parasitic blame (`why pex`), `compat --abi` and `.option scale` conflict checks, convergence diagnostics, dynamic ERC with gross-current leakage audit, all-OP, automatic loop stability, nonlinear EM/IR and AC PDN masks.
+- **Save/Restart Branching, OpenSTA & Variation (`v0.27.0`–`v0.29.1`)**: joint `CKP4` save/restart + host-driven dynamic test loading (`--branch-stim`), RNM drift, Surfer FST, OpenSTA 3.1.0 macro timing and supply-energy Liberty hidden power, fast WCC/WCD, Auto-Stop MC, `pygmid` `.mat` LUTs, `compat --stat-scope`, 6T SRAM yield, discrete trim and scalar `from_test` chaining.
+- **Domain Verticals (`v0.30.0`–`v0.34.0`)**: all-OSDI `trannoise` + `wave fft`/linearity + comparator/PLL noise, PMIC switching stability (`stb --fra`, sparse Floquet, POP, event-aware PAC/PSTB, cumulative SOA windows), SG13G2 RFIC/PA with open-loop EVM/ACPR, spatial electro-thermal coupling + calibrated BTI/HCI aging, and 64-port passive-channel SI.
+- **Cross-Domain Signoff Trust & Power/Centering (`v0.35.0`–`v0.37.0`)**: frozen-state transient `ac`/`stb` (`tran --actimes` & CoSim snapshots), two-sided `--error-bars`, behavioral/RNM-vs-transistor PVT equivalence (`study equiv`), two-tier power-domain/brownout/reset verification (portable host monitor across all 5 backends + canary-gated SKY130 gate-level power pins; demand-gated `study faults`), and strictly spike-gated deterministic WCD centering (`study --center`).

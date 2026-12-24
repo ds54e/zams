@@ -621,7 +621,18 @@ fn singular_unforced_retained_harmonic_is_not_a_unique_linear_orbit() -> Result<
     let wave = crate::AnalyticWaveform::parse("sin", &[0., 1., f0], 1e-3, 1.)?;
     b.current(GROUND, node, Source::Analytic(wave));
     let c = b.build()?;
-    c.harmonic_balance(f0, 1)?;
+    // Distinguish uniqueness of the projected solution from stability.
+    let solve = |k| {
+        let (system, seed) = c.driven_hb(f0, k, None)?;
+        system.stationary_counted(seed)
+    };
+    solve(1)?;
+    assert!(solve(2).is_err());
+    let err = c.harmonic_balance(f0, 1).unwrap_err();
+    assert_eq!(
+        HbInputDiagnostic::from_error(&err),
+        Some(HbInputDiagnostic::StabilityUndecidable)
+    );
     assert!(c.harmonic_balance(f0, 2).is_err());
     Ok(())
 }

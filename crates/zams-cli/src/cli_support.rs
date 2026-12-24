@@ -216,6 +216,17 @@ pub(crate) fn parse_flags_with_inputs(
             }
             continue;
         }
+        if let Some(preset) = flag.strip_prefix("--preset=") {
+            if allowed.contains(&"--preset") {
+                if flags
+                    .insert("--preset".to_owned(), preset.to_owned())
+                    .is_some()
+                {
+                    return Err("duplicate --preset".into());
+                }
+                continue;
+            }
+        }
         if !allowed.contains(&flag.as_str()) {
             return Err(format!("unknown option {flag}").into());
         }

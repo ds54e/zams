@@ -928,6 +928,20 @@ impl Circuit {
         lattice: QpLattice,
         options: Option<QpOptions>,
     ) -> Result<QpHarmonicBalance> {
+        let orbit = self.project_qp(f1, f2, lattice, options)?;
+        super::stability::driven_qp(self, &orbit)?;
+        Ok(orbit)
+    }
+
+    // Projection and publication are distinct. A finite set of Fourier
+    // coefficients may exist even when no stable orbit can be certified.
+    pub(super) fn project_qp(
+        &self,
+        f1: f64,
+        f2: f64,
+        lattice: QpLattice,
+        options: Option<QpOptions>,
+    ) -> Result<QpHarmonicBalance> {
         if let Some(control) = self.hb_transient_control {
             return Err(error(format!("QP HB does not support {control}")));
         }
@@ -942,9 +956,7 @@ impl Circuit {
                 (grid, samples)
             }
         };
-        let orbit = self.solve_on_grid([f1, f2], lattice, grid, worker_limit)?;
-        super::stability::driven_qp(self, &orbit)?;
-        Ok(orbit)
+        self.solve_on_grid([f1, f2], lattice, grid, worker_limit)
     }
 
     fn solve_on_grid(

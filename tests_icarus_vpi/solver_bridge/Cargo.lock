@@ -10,7 +10,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "kt5b-solver-bridge"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "zams-api",
  "zams-solve",
@@ -34,18 +34,18 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "zams-api"
-version = "0.20.0"
+version = "0.21.0"
 
 [[package]]
 name = "zams-osdi"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "libloading",
 ]
 
 [[package]]
 name = "zams-solve"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "zams-api",
  "zams-osdi",

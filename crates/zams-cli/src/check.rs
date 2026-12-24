@@ -19,12 +19,20 @@ use zams_solve::{
     Node, Simulator,
 };
 
+mod sta_paths;
+
 const HELP: &str = r#"Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]
        zams check --netlist FILE [--analysis tran|dc|ac|noise] [--probe EXPR] [--golden-csv FILE]
                   [--grid-mode strict|pwl] [--max-abs-v VOLTS] [--max-abs-a AMPS]
                   [--determinism-threads 1,4] [--preset cx|ax|mx] [--json] [--osdi PATH]
 
-Both modes accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
+The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
+
+       zams check --sta-paths FILE.json [--min-paths N] [--sdf FILE] [--threads N]
+                  [--max-step SEC] [--stop SEC] [--json] [--osdi PATH]
+  Compare frozen OpenSTA paths with standalone ngspice. Emit zams.sta_paths/1.
+  Defaults require 100 distinct endpoints, a 1 ps maximum step and a 4 ns stop.
+  --preset is incompatible with coupled SPEF signoff.
 
 Qualify SPICE or Spectre decks in manifest order. Use schema_version 2.
 Each case needs a unique name and a netlist. Paths are relative to the manifest.
@@ -1466,6 +1474,11 @@ fn configure_reduced(
     config.reduced_step_control = true;
     config.reduced_newton = true;
     config.tral = None;
+    circuit.set_adapter_mode(if preset == "ax" {
+        zams_api::AdapterMode::Ax
+    } else {
+        zams_api::AdapterMode::Mx
+    })?;
     if preset == "ax" {
         config.chord_depth = 3;
         circuit.set_reduced_preset(Some(ReducedPreset::Ax));
@@ -2063,6 +2076,9 @@ fn execute(plan: Plan) -> Result<Status> {
 // after execute has flushed the report and dropped all scratch/cache state.
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let json = args.iter().any(|a| a == "--json");
+    if args.iter().any(|a| a == "--sta-paths") {
+        return sta_paths::run(args);
+    }
     let plan = match parse(args) {
         Ok(Some(plan)) => plan,
         Ok(None) => {

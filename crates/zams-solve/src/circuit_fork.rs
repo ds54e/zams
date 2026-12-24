@@ -144,8 +144,12 @@ impl Circuit {
     }
 
     pub(super) fn bind_workspace(&mut self, arenas: Vec<zams_osdi::OsdiArena>) {
-        let pool = (!arenas.is_empty())
-            .then(|| Arc::new(std::sync::Mutex::new(osdi::Arenas::new(arenas))));
+        let pool = (!arenas.is_empty()).then(|| {
+            Arc::new(std::sync::Mutex::new(osdi::Arenas::configured(
+                arenas,
+                self.adapter_mode,
+            )))
+        });
         let (workers, fast_solve) = {
             let parent = self.workspace.lock().unwrap();
             (parent.workers, parent.fast_solve)
@@ -757,7 +761,7 @@ impl Core {
         }
         layout.word(self.norton_ports.len() as u64);
         for port in &self.norton_ports {
-            if let Some(cap)=port.fixed_cap {
+            if let Some(cap) = port.fixed_cap {
                 layout.bytes(b"EEnet capacitor");
                 params.numbers(&[cap]);
             }

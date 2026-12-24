@@ -157,6 +157,7 @@ impl PortableCheckpoint {
             guard.restore(memory);
         }
         Simulator {
+            event_shooting: false,
             uic_warnings: Vec::new(),
             tangent_scope: TangentScope::for_circuit(&circuit),
             scratch: TrialScratch::default(),

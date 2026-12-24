@@ -287,6 +287,7 @@ pub(super) fn run(
         return Err("use a qpac or qpxf readout with two-tone HB".into());
     }
     let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
+    table.stable_orbit = !auto;
     let output = super::raw_output(deck, flags)?;
     if output.is_some() && !(mode == "--spectrum" || (auto && mode == "--pnoise")) {
         return Err("--raw-out requires an HB spectrum or autonomous phase noise".into());

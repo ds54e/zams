@@ -59,6 +59,11 @@ subtracts the integral of the linear interpolation between the two static
 input currents during the ramp. For DFF data and PAD enable, a separate
 rising edge uses the smallest slew and load.
 
+For positive loads, Zams trims the settled CCS tail so OpenSTA can invert
+the last voltage segment after rounding to single precision. The trapezoidal
+integral of the published current must still agree with the load capacitance
+times the measured voltage change within 1%.
+
 IBIS uses a common time origin for rising and falling edges into 50 ohms
 to each rail. At each supply corner, the disabled pad current magnitude
 must be at most 1% of the corresponding enabled drive for both data states
@@ -76,6 +81,63 @@ change, C1, C2 and input charge. The `pin_charges` array reports the mean
 charge used for each scalar input capacitance in coulombs. Output and meter
 arrays alternate time and sample. IBIS bias rows contain the pulldown, pullup, ground clamp and
 power clamp currents per corner. Waveform arrays alternate time and voltage.
+
+## Verify timing views
+
+Use a trusted, self-contained combinational `netlist` with at least two
+positive values on each axis. A flat MOS1 deck with `level=1` and explicit
+`tox` uses Meyer capacitance in both simulators. The built-in cells use a
+different charge model. Keep the grid close enough for interpolation at
+the center of every rectangle to meet the same limits as grid points.
+
+```sh
+zams char --verify-views inv.toml --views views --out report.json --tick 10fs
+```
+
+With a new directory, Zams characterizes 100%, 95% and 90% of nominal VDD
+separately. After verification it saves `cell-100.lib`, `cell-100.sv` and
+the corresponding 95 and 90 files. An existing directory selects those
+six files as inputs for a fresh check. Omit `--views` to generate and test
+private copies. Only use trusted files. Verification runs the deck with
+ngspice and executes the SV with Icarus (`iverilog` and `vvp`).
+
+Each rail runs in its own OpenSTA process. The gate checks pin contracts
+and truth tables, then compares ngspice, OpenSTA and SV in all three pairs
+for every sensitized input, condition and output edge. Report keys list
+cell, input, condition, edge, slew, load and supply in that order. The
+condition is empty for an unconditional arc. Limits are 1% of the first
+view for delay and slew, 0.1 ps for their changes from nominal, and 2% for
+mean input capacitance against ngspice. SV input capacitance is `N/A`.
+The SV model fits a delayed Thevenin step and resistance per load and
+input slew. The Icarus testbench reads the packed Norton contribution
+from `portable_norton.sv`. Its crossing helper uses `$ln` to solve the
+loaded exponential step at each voltage threshold and `$ceil` to round
+each crossing up to the 10 fs grid. It does not step through the waveform
+at 10 fs intervals. Each probe starts from an initialized state.
+
+The report's `ccs` status covers the nominal rail only
+(`"ccs_rail":"nominal"`). At each midpoint OpenSTA and ngspice use the
+same pi load and measure delay at the driver. A 200 Ω resistor separates
+the near and far capacitors. The far end gets 25% of the total load,
+capped at 90% of the difference between the total and the smallest grid
+load to keep the near capacitance in range for OpenSTA. Each `pi` probe
+reports `r_ohm`, `near_ff`, `far_ff` and the ngspice delay in `spice_ps`.
+
+The probe compresses the output current times about the reference by 10% and
+rescales current to conserve charge. `CONSUMED` requires a delay drop
+of 5–15%, agreement with ngspice within 1%, and an unchanged NLDM control
+that responds to a separate table edit. A lumped load provides the
+`FALLBACK_NLDM` control. If OpenSTA falls back on the pi load, the report
+identifies this and the three-view gate still requires the NLDM checks.
+The probe covers driver current only. Receiver capacitance consumption
+remains unverified.
+
+Missing tools, warnings from OpenSTA, incomplete measurements and
+mismatches give nonzero exits and preserve the previous report. Use
+`--format json` for the status envelope on stdout. The report file is
+independent of the worker count. From the repository root, run
+`./scripts/check_char.sh target/release/zams --verify-views` for a complete
+inverter example and one-worker versus eight-worker comparison.
 
 ## Limits
 

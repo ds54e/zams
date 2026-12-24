@@ -5,7 +5,8 @@ mod native;
 #[path = "support/osdi_dir.rs"]
 mod osdi_dir;
 
-use std::{path::Path, process::Command};
+use std::path::Path;
+use zams_api::AdapterMode;
 use zams_solve::{
     Circuit, CircuitBuilder, Config, ErrPreset, Method, ReducedPreset, Result, Simulator, Source,
     GROUND,
@@ -23,7 +24,13 @@ fn compile_limiter(dir: &Path) -> std::path::PathBuf {
     limiter
 }
 
-fn circuit(path: &Path, limiter: Option<&Path>, sky: bool, tail: f64) -> Result<Circuit> {
+fn circuit(
+    path: &Path,
+    limiter: Option<&Path>,
+    sky: bool,
+    tail: f64,
+    mode: AdapterMode,
+) -> Result<Circuit> {
     let mut b = CircuitBuilder::new();
     // SAFETY: built from the in-tree fixture or pinned offline Berkeley bundle.
     unsafe { b.load_osdi_library(path)? };
@@ -58,7 +65,8 @@ fn circuit(path: &Path, limiter: Option<&Path>, sky: bool, tail: f64) -> Result<
         b.add_osdi_instance("limiter", &[], &[], &[], &[d, GROUND], 27.)?;
     }
     let mut c = b.build()?;
-    if std::env::args().nth(1).as_deref() == Some("sim") {
+    c.set_adapter_mode(mode)?;
+    if mode == AdapterMode::Mx {
         c.set_reduced_preset(Some(ReducedPreset::Mx {
             reference_max_step: H,
         }));
@@ -239,28 +247,6 @@ fn parity(c: &Circuit, osdi_workers: usize, sky: bool) -> Result<()> {
     Ok(())
 }
 
-// The native policy is selected from argv once, independently of reduced Newton.
-// Pass the preset as positional filters after libtest's option terminator.
-fn run_mx() -> bool {
-    if std::env::args().nth(1).as_deref() != Some("sim") {
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "sim",
-                "--exact",
-                "--nocapture",
-                "--",
-                "--preset",
-                "mx",
-                std::thread::current().name().unwrap(),
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return false;
-    }
-    true
-}
-
 const MOS: &str = r#"
 // Four-terminal square-law MOS with a one-word native Taylor reference.
 // Match the Berkeley V1 batch contract without an external model bundle.
@@ -313,16 +299,21 @@ fn compile_mos(dir: &Path) -> std::path::PathBuf {
     mock
 }
 
-fn offline_mos() -> Result<Circuit> {
+fn offline_mos(mode: AdapterMode) -> Result<Circuit> {
     let dir = native::build_dir();
     let mock = compile_mos(&dir);
     let limiter = compile_limiter(&dir);
-    circuit(&mock, Some(&limiter), false, 0.80000016)
+    circuit(&mock, Some(&limiter), false, 0.80000016, mode)
 }
 
 #[test]
 fn cx_disk_checkpoint_stays_untagged() -> Result<()> {
-    let mut sim = Simulator::new(offline_mos()?, Config::default(), vec![], true)?;
+    let mut sim = Simulator::new(
+        offline_mos(AdapterMode::Off)?,
+        Config::default(),
+        vec![],
+        true,
+    )?;
     sim.advance(H)?;
     let bytes = save(&sim)?;
     assert!(bytes.windows(8).any(|w| w == b"OSDILIM1"));
@@ -334,10 +325,7 @@ fn cx_disk_checkpoint_stays_untagged() -> Result<()> {
 
 #[test]
 fn mx_disk_checkpoint_offline_mos() -> Result<()> {
-    if !run_mx() {
-        return Ok(());
-    }
-    let offline = offline_mos()?;
+    let offline = offline_mos(AdapterMode::Mx)?;
     for workers in [1, 4] {
         parity(&offline, workers, false)?;
     }
@@ -346,11 +334,8 @@ fn mx_disk_checkpoint_offline_mos() -> Result<()> {
 
 #[test]
 fn mx_disk_checkpoint_sky130() -> Result<()> {
-    if !run_mx() {
-        return Ok(());
-    }
     if let Some(path) = berkeley::library() {
-        let sky = circuit(&path, None, true, 0.80000016)?;
+        let sky = circuit(&path, None, true, 0.80000016, AdapterMode::Mx)?;
         for workers in [1, 4, 12] {
             parity(&sky, workers, true)?;
         }
@@ -361,9 +346,6 @@ fn mx_disk_checkpoint_sky130() -> Result<()> {
 #[test]
 fn mx_prefix_preserves_the_bypass_checksum_after_a_tail_edit() -> Result<()> {
     use zams_solve::incremental_cache::{PrefixCacheStore, PrefixInputs};
-    if !run_mx() {
-        return Ok(());
-    }
     let dir = native::build_dir();
     let mock = compile_mos(&dir);
     let limiter = compile_limiter(&dir);
@@ -371,7 +353,7 @@ fn mx_prefix_preserves_the_bypass_checksum_after_a_tail_edit() -> Result<()> {
     let inputs = PrefixInputs::default();
     let start = |tail| {
         Simulator::new(
-            circuit(&mock, Some(&limiter), false, tail)?,
+            circuit(&mock, Some(&limiter), false, tail, AdapterMode::Mx)?,
             Config {
                 method: Method::SpiceTrap,
                 reduced_newton: true,

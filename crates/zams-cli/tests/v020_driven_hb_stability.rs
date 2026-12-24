@@ -37,7 +37,7 @@ fn run(deck: &str, args: &[&str]) -> Output {
 
 fn rejected(out: Output) {
     assert!(
-        out.status.code() == Some(1) && out.stdout.is_empty(),
+        out.status.code() == Some(4) && out.stdout.is_empty(),
         "{out:?}"
     );
     let err = String::from_utf8_lossy(&out.stderr);
@@ -168,7 +168,7 @@ G2 0 out in 0 0.01
     rejected(point("0.8"));
     let complex = point("0.3j");
     assert!(
-        complex.status.success() && !complex.stdout.is_empty(),
+        complex.status.code() == Some(5) && complex.stdout.is_empty(),
         "{complex:?}"
     );
     assert!(String::from_utf8_lossy(&complex.stderr).contains("stability: UNKNOWN"));
@@ -224,19 +224,27 @@ D1 out 0 det
 #[test]
 fn oversized_pencil_publishes_with_explicit_unknown_warning() {
     let mut deck = String::from("RC bank\nVin in 0 SIN(0 1 1meg)\n.hb 1meg 1\n");
+    // Keep an analytical amplitude control within the certificate budget.
+    let small = format!("{deck}R0 in x0 1k\nC0 x0 0 100p\n.end");
+    let table = success(run(&small, &["hb", "--probe", "v(x0)"]));
+    let amplitude = value(&table, 1, "amplitude");
+    let expected = 1. / 1_f64.hypot(std::f64::consts::TAU * 0.1);
+    assert!((amplitude - expected).abs() < 1e-12);
     for i in 0..257 {
         deck.push_str(&format!("R{i} in x{i} 1k\nC{i} x{i} 0 100p\n"));
     }
     deck.push_str(".end");
+    // Independent RC blocks now have a sparse decay certificate.
+    let table = success(run(&deck, &["hb", "--probe", "v(x0)"]));
+    assert!((value(&table, 1, "amplitude") - expected).abs() < 1e-12);
+    // An extra lossless block must still prevent publication.
+    let deck = deck.replace(".end", "Clc tank 0 1n\nLlc tank 0 1u\n.end");
     let out = run(&deck, &["hb", "--probe", "v(x0)"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success() && err.contains("stability: UNKNOWN"),
+        out.status.code() == Some(5) && out.stdout.is_empty() && err.contains("stability: UNKNOWN"),
         "{err}"
     );
-    let amplitude = value(std::str::from_utf8(&out.stdout).unwrap(), 1, "amplitude");
-    let expected = 1. / 1_f64.hypot(std::f64::consts::TAU * 0.1);
-    assert!((amplitude - expected).abs() < 1e-12);
 }
 
 #[test]
@@ -265,7 +273,10 @@ L1 out 0 1u
 .hb 1meg 3
 .end";
     let out = run(deck, &["hb", "--probe", "v(out)"]);
-    assert!(out.status.success() && !out.stdout.is_empty(), "{out:?}");
+    assert!(
+        out.status.code() == Some(5) && out.stdout.is_empty(),
+        "{out:?}"
+    );
     assert!(String::from_utf8_lossy(&out.stderr).contains("stability: UNKNOWN"));
     let noise = run(deck, &["hb", "--probe", "v(out)", "--pnoise", "100k"]);
     assert!(
@@ -297,7 +308,10 @@ fn nonlinear_ladders_skip_dense_refinement_with_a_warning() {
             args.extend(extra);
             let out = run(&deck, &args);
             let err = String::from_utf8_lossy(&out.stderr);
-            assert!(out.status.success() && !out.stdout.is_empty(), "{out:?}");
+            assert!(
+                out.status.code() == Some(5) && out.stdout.is_empty(),
+                "{out:?}"
+            );
             assert!(
                 err.contains("stability: UNKNOWN") && err.contains("dense work limit"),
                 "{err}"
@@ -324,7 +338,10 @@ D1 out 0 det
     };
     success(spectrum("1.1meg"));
     let out = spectrum("1.000001meg");
-    assert!(out.status.success() && !out.stdout.is_empty(), "{out:?}");
+    assert!(
+        out.status.code() == Some(5) && out.stdout.is_empty(),
+        "{out:?}"
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("stability: UNKNOWN") && err.contains("common-period"),

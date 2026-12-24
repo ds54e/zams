@@ -7,8 +7,12 @@ mod liberty;
 mod oracle;
 mod sequential;
 mod spec;
+mod spice;
+mod sv;
+mod verify;
 
 use crate::Result;
+pub(super) use oracle::segment_crossing;
 pub(super) use spec::Spec;
 use std::{fs, path::Path};
 use zams_cli::{
@@ -18,7 +22,10 @@ use zams_cli::{
 
 const HELP: &str = "Usage: zams char --liberty SPEC.toml --out CELL.lib [OPTIONS]
        zams char --ibis SPEC.toml --out PAD.ibs [OPTIONS]
+       zams char --verify-views SPEC.toml --out REPORT.json [OPTIONS]
 Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
+  --tick 10fs              SV crossing resolution for --verify-views (fixed at 10 fs)
+  --views DIR              Save verified views in a new directory or check an existing set
   --threads N              Independent point workers (default 1)
   --format text|json       Report status or a zams.char/1 envelope
   --audit                  Include raw measurements in the JSON report
@@ -28,6 +35,8 @@ Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
 #[derive(Default)]
 struct Report {
     text: String,
+    grid: Vec<verify::Timing>,
+    ccs: Option<&'static str>,
     fallbacks: usize,
     audit: Vec<String>,
     warnings: Vec<String>,
@@ -42,6 +51,8 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut args = args.iter().map(String::as_str);
     let (mut input, mut out, mut threads, mut format) = (None, None, 1, "text");
     let (mut cold, mut audit, mut strict) = (false, false, false);
+    let mut views = None;
+    let mut tick = None;
     let mut seen = std::collections::BTreeSet::new();
     while let Some(flag) = args.next() {
         if !seen.insert(flag) {
@@ -53,7 +64,11 @@ pub fn run(args: &[String]) -> Result<()> {
                 .ok_or_else(|| format!("missing value for {flag}"))
         };
         match flag {
-            "--liberty" | "--ibis" if input.is_none() => input = Some((flag == "--ibis", value()?)),
+            "--liberty" | "--ibis" | "--verify-views" if input.is_none() => {
+                input = Some((flag, value()?))
+            }
+            "--tick" => tick = Some(value()?),
+            "--views" => views = Some(Path::new(value()?)),
             "--out" => out = Some(value()?),
             "--threads" => threads = value()?.parse::<usize>()?,
             "--format" => format = value()?,
@@ -63,10 +78,14 @@ pub fn run(args: &[String]) -> Result<()> {
             _ => return Err(format!("unexpected char option {flag}").into()),
         }
     }
-    let (ibis, path) = input.ok_or("choose --liberty or --ibis")?;
+    let (mode, path) = input.ok_or("choose --liberty, --ibis or --verify-views")?;
+    let ibis = mode == "--ibis";
+    let verify = mode == "--verify-views";
     if !(1..=256).contains(&threads)
         || !matches!(format, "json" | "text")
-        || audit && format != "json"
+        || audit && (format != "json" || verify)
+        || views.is_some() && !verify
+        || tick.is_some_and(|t| !verify || t != "10fs")
     {
         return Err(HELP.into());
     }
@@ -88,6 +107,17 @@ pub fn run(args: &[String]) -> Result<()> {
                 .is_some_and(|p| p.canonicalize().ok().as_ref() == Some(&dest))
         {
             return Err("output overwrites input".into());
+        }
+        if verify {
+            let (text, ccs) = verify::check(&spec, views, &dest)?;
+            return Ok((
+                text.clone(),
+                Report {
+                    text,
+                    ccs: Some(ccs),
+                    ..Default::default()
+                },
+            ));
         }
         let report = if ibis {
             ibis::generate(&spec, filename)?
@@ -112,8 +142,20 @@ pub fn run(args: &[String]) -> Result<()> {
         let (status, payload) = match &result {
             Ok((payload, _)) => (Status::Pass, payload),
             Err(e) => {
-                error = format!(r#"{{"error":{}}}"#, crate::quoted(&e.to_string()));
-                (Status::Error, &error)
+                let field = if verify {
+                    r#""ccs":"ERROR","timing_met":null,"#
+                } else {
+                    ""
+                };
+                error = format!(r#"{{{field}"error":{}}}"#, crate::quoted(&e.to_string()));
+                let status = if !verify {
+                    Status::Error
+                } else if e.is::<std::io::Error>() {
+                    Status::Inconclusive
+                } else {
+                    Status::Fail
+                };
+                (status, &error)
             }
         };
         Some(crate::deterministic_report(
@@ -133,12 +175,22 @@ pub fn run(args: &[String]) -> Result<()> {
     if let Some(json) = json {
         writeln!(std::io::stdout(), "{json}")?;
     } else if let Ok((_, report)) = &result {
-        writeln!(
-            std::io::stdout(),
-            "Wrote {} ({} fallback builds)",
-            dest.display(),
-            report.fallbacks
-        )?;
+        if let Some(ccs) = report.ccs {
+            writeln!(
+                std::io::stdout(),
+                "PASS ccs: {ccs} (nominal rail)\nWrote {}",
+                dest.display()
+            )?;
+        } else {
+            writeln!(
+                std::io::stdout(),
+                "Wrote {} ({} fallback builds)",
+                dest.display(),
+                report.fallbacks
+            )?;
+        }
+    } else if verify {
+        let _ = writeln!(std::io::stderr(), "ccs: ERROR");
     }
     result.map(|_| ())
 }

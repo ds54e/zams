@@ -990,6 +990,7 @@ impl TangentScope {
 
 #[derive(Debug)]
 pub struct Simulator {
+    pub(crate) event_shooting: bool,
     /// Fresh-start diagnostics in OSDI instance order, indexed like osdi_node.
     pub uic_warnings: Vec<(usize, &'static str)>,
     tangent_scope: TangentScope,
@@ -1993,6 +1994,7 @@ impl Simulator {
             accepted,
             circuit,
             config: self.config.clone(),
+            event_shooting: self.event_shooting,
             guards: s.guards.clone(),
             time: s.time,
             x: s.x.clone(),
@@ -2200,6 +2202,7 @@ impl Simulator {
             x,
             circuit,
             config,
+            event_shooting: false,
             guards: guards.into(),
             reports: Default::default(),
             current_probes: Default::default(),
@@ -5283,6 +5286,7 @@ impl Simulator {
     }
 
     pub(crate) fn prepare_event_shooting(&mut self, factor: f64) {
+        self.event_shooting = true;
         self.config.adaptive = false;
         self.config.max_step *= factor;
         self.config.initial_step = self.config.max_step;
@@ -6375,7 +6379,15 @@ impl Simulator {
                             && opposed(g(1.), slope)
                             && g(1.).abs() * h <= slope.abs() * slack;
                     }
-                    for u in poly.roots() {
+                    // A fixed event mesh may end just short of an exact
+                    // crossing. Use one canonical time for complementary contacts.
+                    let slope = 2. * poly.a + poly.b;
+                    let snap = self.event_shooting
+                        && smooth_end
+                        && slope != 0.
+                        && (slope > 0.) != sw.on
+                        && g(1.).abs() * h <= slope.abs() * slack;
+                    for u in poly.roots().into_iter().chain(snap.then_some(1.)) {
                         let slope = 2. * poly.a * u + poly.b;
                         if slope != 0. && (slope > 0.) != sw.on {
                             // At a corner the incoming slope cannot distinguish
@@ -6384,7 +6396,10 @@ impl Simulator {
                             if !smooth_end && g(1.) == 0. && (2. * poly.a + poly.b) * slope > 0. {
                                 continue;
                             }
-                            let t = s.time_at(u);
+                            let mut t = s.time_at(u);
+                            if snap && end - t <= slack {
+                                t = end;
+                            }
                             if t <= cut {
                                 if t < cut {
                                     switch_landing.clear()
@@ -6501,7 +6516,15 @@ impl Simulator {
                 };
                 let mut circuit = sample.circuit.clone();
                 for &i in &switch_landing {
-                    circuit.runtime_switch_mut(i).on = !circuit.switches[i].on
+                    let sw = circuit.runtime_switch_mut(i);
+                    sw.on = !sw.on;
+                    if self.event_shooting {
+                        // Hold the new word through jump projection if the
+                        // rounded control lies just behind the surface.
+                        let (p, n) = sw.discrete_control().unwrap();
+                        let v = s.node_at(p, 1.) - s.node_at(n, 1.);
+                        sw.hysteresis = sw.hysteresis.max((v - sw.threshold).abs());
+                    }
                 }
                 let changed = apply_assignments(
                     &mut circuit,
@@ -6537,6 +6560,13 @@ impl Simulator {
                         kind,
                         &mut events,
                     )?);
+                    if self.event_shooting && !switch_landing.is_empty() {
+                        let accepted = &mut post.as_mut().unwrap().0;
+                        for &i in &switch_landing {
+                            accepted.circuit.runtime_switch_mut(i).hysteresis =
+                                self.circuit.switches[i].hysteresis;
+                        }
+                    }
                 }
             }
             drop(events_timer);

@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone)]
 pub struct Spec {
     pub cells: Vec<Cell>,
     pub deck: Option<PathBuf>,

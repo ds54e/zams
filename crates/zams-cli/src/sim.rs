@@ -1163,6 +1163,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         }
         let mut config = deck.noise_config(&circuit, &flags, stop)?;
         config.reduced_newton = reduced_newton;
+        circuit.set_adapter_mode(match preset {
+            Preset::Cx => zams_api::AdapterMode::Off,
+            Preset::Ax => zams_api::AdapterMode::Ax,
+            Preset::Mx => zams_api::AdapterMode::Mx,
+        })?;
         circuit.set_reduced_preset(preset.configure_steps(&mut config, solver_env));
         config.tral = Some(TralConfig::default());
         let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;

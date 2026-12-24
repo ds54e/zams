@@ -158,9 +158,16 @@ impl super::DeckPlan<'_> {
                     check(Kind::Pwl, name, origin)
                 }
             };
-            let unsupported_line =
-                |kind| matches!((analysis, kind), ("pz", 't' | 'o') | ("sens", 't'));
-            let check_switches = matches!(analysis, "hb" | "hbmatch");
+            let unsupported_line = |kind| {
+                matches!(
+                    (analysis, kind),
+                    ("pz", 't' | 'o') | ("sens" | "pss" | "pac", 't')
+                )
+            };
+            let events = analysis == "pss"
+                && (flags.contains_key("--poincare") || flags.contains_key("--power-breakdown"));
+            let check_switches =
+                matches!(analysis, "hb" | "hbmatch" | "pss" | "pac" | "pnoise") && !events;
             if analysis == "pz" {
                 for line in &rf.lines {
                     check(Kind::TransmissionLine, &line.name, line.origin.as_ref())?;
@@ -170,9 +177,27 @@ impl super::DeckPlan<'_> {
                 || hb
                 || shooting.is_some()
                 || check_switches
-                || (matches!(analysis, "pz" | "sens") && deck.element_kinds().any(unsupported_line))
+                || deck
+                    .element_kinds()
+                    .any(|k| k == 'q' || (k == 'm' && analysis == "pnoise") || unsupported_line(k))
             {
                 for e in deck.elements() {
+                    if matches!(e.kind, 'q' | 'm') {
+                        if let Some(card) = e.args.first().and_then(|model| deck.models.get(model))
+                        {
+                            if e.kind == 'q' {
+                                let ptf =
+                                    card.numeric.iter().any(|(key, v)| key == "ptf" && *v != 0.);
+                                check(
+                                    if ptf { Kind::BjtExcessPhase } else { Kind::Bjt },
+                                    &e.name,
+                                    e.location.as_ref(),
+                                )?;
+                            } else if card.is_mos1() {
+                                check(Kind::Mos1, &e.name, e.location.as_ref())?;
+                            }
+                        }
+                    }
                     if unsupported_line(e.kind) {
                         check(Kind::TransmissionLine, &e.name, e.location.as_ref())?;
                     }
@@ -201,7 +226,7 @@ impl super::DeckPlan<'_> {
                 match device {
                     Extra::CurrentSwitch {
                         name, hysteresis, ..
-                    } if check_switches && *hysteresis >= 0. => {
+                    } if matches!(analysis, "hb" | "hbmatch") && *hysteresis >= 0. => {
                         check(Kind::DiscreteSwitch, name, site.as_ref())?
                     }
                     Extra::Laplace { name, .. } => check(Kind::Laplace, name, site.as_ref())?,

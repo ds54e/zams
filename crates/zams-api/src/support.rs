@@ -6,6 +6,9 @@ use std::fmt;
 pub enum Kind {
     TransmissionLine,
     DiscreteSwitch,
+    Mos1,
+    Bjt,
+    BjtExcessPhase,
     Laplace,
     Delay,
     Improper,
@@ -55,6 +58,11 @@ impl std::error::Error for Refusal {}
 pub fn support(e: Element<'_>, analysis: &str) -> Result<(), Refusal> {
     use Kind::*;
     let (code, hint) = match (e.kind, analysis) {
+        (TransmissionLine, "pss" | "pac") => ("TLINE_UNSUPPORTED","forced shooting does not support transmission lines"),
+        (DiscreteSwitch,"pss" | "pac" | "pnoise") => ("SWITCH_UNSUPPORTED","shooting does not support discrete switches, use pss --poincare for event shooting"),
+        (Mos1,"pnoise") => ("MOS1_UNSUPPORTED","built-in level-1 MOS (MOS1) does not support periodic or transient noise"),
+        (Bjt | BjtExcessPhase,"sens") => ("BJT_UNSUPPORTED","BJT parameter sensitivity is unsupported"),
+        (BjtExcessPhase,"tran" | "trannoise" | "pz" | "hb" | "pss" | "pac" | "pnoise") => ("BJT_PTF_UNSUPPORTED","nonzero BJT PTF excess phase is unsupported"),
         (TransmissionLine, "pz") => ("TLINE_UNSUPPORTED", "pole-zero analysis requires a lumped G+sC model without delays or scattering channels"),
         (TransmissionLine, "sens") => ("TLINE_UNSUPPORTED", "Tline parameter sensitivity is unsupported"),
         (DiscreteSwitch,"hb" | "hbmatch") => ("SWITCH_UNSUPPORTED", "harmonic balance does not support switches"),
@@ -75,7 +83,7 @@ pub fn support(e: Element<'_>, analysis: &str) -> Result<(), Refusal> {
         (SharedNoise, _) => ("CORRELATED_NOISE", "noise requires an unconditional additive I(p,n) contribution"),
         (VoltageLoop, _) => ("VOLTAGE_INDUCTOR_LOOP", "ideal constraint conflict: ideal voltage source in parallel with an inductor"),
         (SingularFlux, _) => ("SINGULAR_INDUCTANCE", "parallel winding flux requires |k| < 1"),
-        (Laplace | Nport | Pwl | TransmissionLine | DiscreteSwitch, _) => return Ok(()),
+        (Laplace | Nport | Pwl | TransmissionLine | DiscreteSwitch | Mos1 | Bjt | BjtExcessPhase, _) => return Ok(()),
     };
     Err(Refusal {
         code,

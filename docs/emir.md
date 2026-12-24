@@ -50,6 +50,8 @@ Every wire option requires an extraction file, even alongside `--thermal-audit`.
 
 The `zams.emir/1` envelope reports each original resistor by file, line, net and segment ID. Over the full transient, `i_avg_a` is signed from the first node to the second. Limits apply to its magnitude, `i_rms_a` and absolute `i_peak_a`. The solver lands on sine drive extrema and integrates current and squared current on each accepted quadratic and tests interior extrema. `v_drop_v` is the maximum absolute difference from the pad to either endpoint. Ground bounce is the maximum absolute voltage of the selected return relative to node 0. With a wire thermal resistance in K/W, `delta_t_k` is the tile rise plus RMS current squared times wire resistance times thermal resistance. The optional `--tc1` in 1/K scales resistance for this estimate by `1 + tc1 * tile_rise`.
 
+For time-resolved linear drives, Zams halves the observed maximum step and estimates current uncertainty from successive solutions. A wire passes when every upper bound meets its limit. A lower bound above a limit gives `FAIL`. After up to seven refinements, a remaining overlap gives `INCONCLUSIVE` and exit 5 unless a violation already determines the verdict.
+
 For every nonlinear transient, the report sets `time_resolved` to `false`. Even with only DC sources, a capacitor charging from its initial voltage can drive a narrow current spike between samples. A measured excess still gives `FAIL`. Otherwise the wire verdict is `UNKNOWN`.
 
 ## DC thermal audit

@@ -1,5 +1,5 @@
 //! Compare accepted AX and MX endpoints with independent uninterrupted runs.
-use std::{fs::File, process::Command};
+use std::fs::File;
 use zams_solve::{
     incremental_cache::verify_cold_equivalence, Circuit, CircuitBuilder, Config, ErrPreset, Method,
     Mos1, MosType, ReducedPreset, Simulator, Source, GROUND,
@@ -171,23 +171,6 @@ mod osdi_dir;
 
 #[test]
 fn ax_rbodymod_disk_restore_zero_ulp() -> Result<()> {
-    // Exercise the same native selection as "sim --preset ax". Libtest
-    // accepts these arguments as positional filters after its terminator.
-    if std::env::args().nth(1).as_deref() != Some("sim") {
-        assert!(Command::new(std::env::current_exe()?)
-            .args([
-                "sim",
-                "--exact",
-                "--nocapture",
-                "--",
-                "--preset",
-                "ax",
-                "ax_rbodymod_disk_restore_zero_ulp"
-            ])
-            .status()?
-            .success());
-        return Ok(());
-    }
     let Some(library) = berkeley::library() else {
         return Ok(());
     };
@@ -244,6 +227,7 @@ fn ax_rbodymod_disk_restore_zero_ulp() -> Result<()> {
         }
         let mut circuit = b.build()?;
         circuit.set_reduced_preset(Some(ReducedPreset::Ax));
+        circuit.set_adapter_mode(zams_api::AdapterMode::Ax)?;
         let mut uninterrupted =
             Simulator::new(circuit.worker_clone()?, config.clone(), vec![], true)?;
         // Disk v2 binds the writer's worker count. Compare both the writer and

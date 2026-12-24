@@ -4,6 +4,7 @@ README.md
 CHANGELOG.md
 CONTRIBUTING.md
 crates/zams-cli/examples/README.md
+crates/zams-cli/examples/characterization.md
 docs/analyses.md
 docs/benchmarks.md
 docs/cli.md
@@ -11,6 +12,7 @@ docs/contract-v1.md
 docs/cosim.md
 docs/design-sensitivity.md
 docs/emir.md
+docs/eye.md
 docs/integrations.md
 docs/limits.md
 docs/linux-release.md
@@ -21,3 +23,4 @@ docs/reliability.md
 docs/roadmap.md
 docs/schemas.md
 docs/sensitivity.md
+docs/sta-paths.md

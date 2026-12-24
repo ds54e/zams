@@ -27,6 +27,12 @@ struct Cubic {
 }
 
 impl DeviceEval for Cubic {
+    fn resist_entry(&self, row: usize, col: usize) -> bool {
+        (row, col) == (1, 0)
+    }
+    fn charge_entry(&self, row: usize, col: usize) -> bool {
+        self.charge != 0. && self.resist_entry(row, col)
+    }
     fn nodes(&self) -> &[Node] {
         &self.nodes
     }
@@ -845,7 +851,7 @@ fn psp103_lo_mixer_is_bit_exact_at_one_and_twenty_workers(
         return Ok(());
     }
     let lo = 16e6;
-    let rf = lo * std::f64::consts::SQRT_2;
+    let rf = lo * 17. / 16.;
     let probe = 0.0007;
     let pump_text = include_str!("../../tests/support/hb-pxf/psp103.sp")
         .replace("SIN(0.55 0.1", "SIN(0.55 0.14");
@@ -1240,6 +1246,9 @@ fn check_weak_im3(supplies: &[f64], direct: bool) -> Result<()> {
         gain: f64,
     }
     impl DeviceEval for Amplifier {
+        fn resist_entry(&self, row: usize, col: usize) -> bool {
+            (row, col) == (1, 0)
+        }
         fn nodes(&self) -> &[Node] {
             &self.nodes
         }

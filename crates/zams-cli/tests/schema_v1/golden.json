@@ -177,6 +177,8 @@
       "argv": ["hb", "--netlist", "../analysis/forced_tank.sp", "--probe", "v(out)",
                "--fund", "1", "--harmonics", "2"],
       "json": {
+        "stability": "STABLE",
+        "reason_code": null,
         "schema_version": 1,
         "columns": ["probe", "fundamental_hz", "harmonic", "frequency_hz", "amplitude", "phase_deg", "thd_percent"],
         "rows": [
@@ -218,6 +220,8 @@
       "argv": ["hb", "--netlist", "../analysis/forced_tank.sp", "--probe", "v(out)",
                "--fund", "1", "--harmonics", "2", "--pnoise", "0.1", "--top-k", "2"],
       "json": {
+        "stability": "STABLE",
+        "reason_code": null,
         "schema_version": 1,
         "columns": ["frequency_hz", "output_psd", "units", "half_band_psd", "rank",
                     "contributor", "sideband", "contributor_psd", "others_psd"],
@@ -451,6 +455,8 @@
     {
       "argv": ["pss", "--netlist", "driven.sp", "--probe", "v(out)", "--period", "1"],
       "json": {
+        "stability": "STABLE",
+        "reason_code": null,
         "schema_version": 1,
         "columns": ["time_s", "v(out)"],
         "rows": [
@@ -493,6 +499,8 @@
     {
       "argv": ["pac", "--netlist", "driven.sp", "--probe", "v(out)", "--period", "1", "--source", "Vin", "--frequency", "0.1"],
       "json": {
+        "stability": "STABLE",
+        "reason_code": null,
         "schema_version": 1,
         "columns": ["input_hz", "sideband", "output_hz", "real", "imag", "strobe_real", "strobe_imag"],
         "rows": [

@@ -40,6 +40,38 @@ impl Boundary {
         })
     }
 
+    // With only one nonzero charge row C=e_i q^T the open-circuit
+    // impedance is exactly R+sL/(1+s*tau) by the rank-one inverse formula.
+    // det(G+sC)=det(G)(1+s*tau), so there are no hidden growing modes.
+    // R,L>0 and tau>=0 imply strictly positive real part throughout the
+    // closed right half-plane, including for a series RL Thevenin source.
+    // A passive termination cannot destabilize such a one-port.
+    pub(super) fn passive_one_port(self, (g, c): &Jacobian, i: usize) -> Result<bool> {
+        let mut pencil = crate::adjoint::PencilLu::new();
+        let lu = pencil.factor(g, c, 0.)?;
+        let mut work = vec![0.; g.dim()];
+        let mut x = vec![0.; g.dim()];
+        for (row, sign) in self.kcl.into_iter().zip([1., -1.]) {
+            if row != GROUND {
+                x[row.0] += sign;
+            }
+        }
+        let voltage = |v: &[f64]| {
+            let [p, n] = self.nodes.map(|node| crate::voltage(v, node));
+            p - n
+        };
+        let charge = |v: &[f64]| c.row(i).iter().map(|&(j, a)| a * v[j]).sum::<f64>();
+        lu.solve(&mut x, &mut work);
+        let r = voltage(&x);
+        let q = charge(&x);
+        x.fill(0.);
+        x[i] = 1.;
+        lu.solve(&mut x, &mut work);
+        let tau = charge(&x);
+        let l = -q * voltage(&x);
+        Ok([r, l, tau].into_iter().all(f64::is_finite) && r > 0. && l > 0. && tau >= 0.)
+    }
+
     // A flat real RF termination acts as a differential conductance on
     // perturbations. The open DC bias was already enforced by the HB solve.
     // Individual harmonic reflections do not specify a broadband tangent.
@@ -205,7 +237,8 @@ impl Circuit {
     /// the requested point on the closed Smith disk, warm-starting each step.
     /// For stability, a flat real RF load is treated as a conductance. Complex
     /// or harmonic-dependent loads have no unique time-domain realization and
-    /// leave stability unknown for circuits with storage.
+    /// require an independent passivity certificate for circuits with storage.
+    /// A strictly dissipative series RL output qualifies for any passive tuner.
     pub fn harmonic_balance_load_pull(
         &self,
         f0: f64,

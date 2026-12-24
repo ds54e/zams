@@ -15,6 +15,7 @@ See [CLI contracts](cli.md) and [flags](cli-help.txt).
 ## Cell characterization
 
 See the [spec and pin map](../crates/zams-cli/examples/characterization.md).
+Use [`char --verify-views`](../crates/zams-cli/examples/characterization.md#verify-timing-views) to compare Liberty and SystemVerilog timing with ngspice. For post-layout timing with coupled SPEF, see [OpenSTA path signoff](sta-paths.md).
 Add `--strict-external-check` to require OpenSTA or ibischk5.
 
 ```sh
@@ -70,7 +71,9 @@ With a 1 MHz LO, `zams hb --netlist rf_mixer.sp --probe 'v(out)' --pac 100k` giv
 | PNOISE | `pnoise --netlist mixer.sp --period 1e-6 --probe 'v(out)' --frequency 1e5 --readout average` or `sampled`. Driven totals default to white noise. Add `--flicker` or set `flicker=yes` on `.pnoise` or `.hbnoise` |
 | Envelope | `rf --engine envlp` with one carrier and `--am`, `--pulse`, `--pwl` or `--iq`. Use `--dtau` ≥ two periods or `--adaptive --stop SEC` |
 
-Driven HB and QPHB reject growing Floquet modes. If the check exceeds its budget (`stability: UNKNOWN`), compare with a settled transient.
+Driven HB, QPHB, forced PSS and PAC reject growing Floquet modes. Proven unstable orbits exit 4 (`DRIVEN_ORBIT_UNSTABLE`) and unresolved stability exits 5. JSON tables contain `stability`, `reason_code` and no result rows. Event shooting refines steps to resolve rapid continuous growth before accepting a stable return.
+
+Two-tone noise defaults to white noise, including at the beat frequency. Use `--flicker` to include flicker away from DC translations. An independent oversampled grid checks for omitted conversion energy. Increase the harmonic order if the check reports truncation.
 
 For HB IP3 choose at least two harmonics and avoid overlapping sidebands. For shooting avoid integral 2 F2 / F1.
 

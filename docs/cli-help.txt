@@ -1,7 +1,7 @@
-# Zams v0.20.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.21.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.20.0
+zams 0.21.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -27,6 +27,13 @@ Circuit simulation:
 
 RF analysis:
   rf         Analyze compression, intercepts and load pull
+  hb         Solve driven or autonomous harmonic balance
+  sp         Compute scattering parameters
+  pss        Find a periodic steady state
+  pac        Compute periodic small-signal conversion
+  pnoise     Compute periodic noise spectra
+  xf         Compute small-signal transfer functions
+  pz         Find poles and zeros
 
 Mixed-signal simulation:
   cosim      Run analog and digital simulation together
@@ -357,7 +364,10 @@ Tabulate absolute derivatives for .sens V(out[,ref]) or I(branch).
 === zams char --help (exit=0) ===
 Usage: zams char --liberty SPEC.toml --out CELL.lib [OPTIONS]
        zams char --ibis SPEC.toml --out PAD.ibs [OPTIONS]
+       zams char --verify-views SPEC.toml --out REPORT.json [OPTIONS]
 Characterize flat transistor cells. See docs/analyses.md for the TOML fields.
+  --tick 10fs              SV crossing resolution for --verify-views (fixed at 10 fs)
+  --views DIR              Save verified views in a new directory or check an existing set
   --threads N              Independent point workers (default 1)
   --format text|json       Report status or a zams.char/1 envelope
   --audit                  Include raw measurements in the JSON report
@@ -473,6 +483,406 @@ A two-port deck without a SIN drive uses port 1 at --pin-dbm P (default 0 dBm).
 the output (default port 2 voltage). Each time lists DC then peak cosine phasors
 for harmonics 1..K in volts or amps. time_s is slow time in seconds.
   --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
+  --top MODULE          Select the top module in the typed VAMS source
+
+=== zams hb --help (exit=0) ===
+Usage: zams hb --netlist FILE [OPTIONS]
+Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF ports.
+  --raw-out FILE, -o FILE.raw  Write normalized Fourier coefficients or autonomous phase noise
+                  in SPICE3 format for one deck point.
+  --sp            Compute the driven single-tone power-wave conversion matrix.
+  --offsets DF,...  Offset frequencies in Hz, 0 < DF < FUND/2 (default FUND/4).
+  --sidebands M,...  Ordered distinct indices in -K..K (default +1,-1).
+                  At signed frequency M*FUND + DF, negative bands use conjugated
+                  waves at the physical (absolute) frequency. Band 0 is the complex IF.
+                  Each row gives one complex outgoing/incident coefficient.
+  --touchstone FILE.sNp  Export N = bands times analyzed ports, with offset in Hz
+                  on the frequency axis. Requires common Z0 and increasing offsets.
+                  --touchstone-format RI|MA|DB selects the representation (default RI).
+  --autonomous    Find a free-running oscillator with a DC supply and a voltage probe.
+                  --fund estimates the frequency (search band 0.9 to 1.1 times FUND).
+                  The probe fundamental has positive cosine phase at time zero.
+                  .hb auto FUND K [V(p[,n])] or Spectre hb fund=F harms=K oscprobe=p
+                  selects autonomous HB. CLI probe and grid options override card values.
+  --autonomous --pnoise [DF[,DF...]]  SSB phase noise at offsets in Hz, with one-period
+                  RMS jitter in seconds. Alternatively use --frequency or an offset sweep.
+                  White diffusion is the default. With --flicker, report linearized phase
+                  and flicker PSD (rad^2/Hz) at positive offsets, without diffusion or jitter.
+  --jitter-band LO,HI  Integrate twice the linear SSB spectrum over this offset band in Hz,
+                  divide the RMS phase by 2*pi*f0, and report seconds. Defaults to the
+                  offset span. A lower limit below the oscillator linewidth emits a warning.
+                  A single offset without a band leaves integrated jitter empty.
+  --sens SOURCE[,SOURCE...]  Report signed df0/dp for named DC sources (Hz/V or Hz/A).
+                  Use alone with --autonomous or alongside its --pnoise readout.
+  --sens V(n)|V(p,n)|I(vsrc)  For driven single-tone HB, differentiate the normalized
+                  complex Fourier coefficient Y_h with respect to each named parameter.
+                  A positive-h peak phasor is 2*Y_h. Derivatives are per parameter unit.
+  --sens-harmonics H,...  Select retained harmonics in list order (default 1, DC is 0).
+                  Level (dB) and phase (degrees) derivatives are empty (null in JSON)
+                  when |Y_h| <= 64 * f64::EPSILON * max(|Y|) for this probe across
+                  all harmonics including DC. For HDn in dBc subtract the fundamental's
+                  dB derivative.
+  --initial-amplitude V  Starting peak probe voltage for the HB amplitude search (default 20 mV).
+  --cross-check   Verify autonomous HB frequency and harmonics by TR-BDF2 shooting
+                  with limits of 0.1% in frequency, 1% in fundamental amplitude and 0.5 dB
+                  for resolved higher harmonics. Report the phase multiplier and transverse radius.
+  --fund HZ       Override the fundamental frequency in the HB card.
+  --tones F1,F2   Two-tone spectrum on the |k1|+|k2| <= K lattice (default K=5).
+                  --fund F1 --fund2 F2 is equivalent. An HB card may supply F1 and K (capped at 7 for two tones).
+                  Report signed frequency and cosine-referenced peak phasors.
+  --harmonics K   Highest single-tone harmonic, 1 through 31 (default 9 without a card).
+  --harmonics K1,K2  Two-tone box with |k1| <= K1 and |k2| <= K2.
+SPICE .hb FUND K and Spectre hb fund=F harms=K select the analysis grid.
+For forced HB, drive the circuit with a SIN source at FUND. DC is signed, amplitudes are peak,
+phases are cosine-referenced to source time zero, and THD is in percent.
+  --pac HZ        Tabulate complex conversion at HZ + h*FUND for h=-K..K.
+                  Also accepts --pac --frequency HZ or --pac --start HZ
+                  [--stop HZ --points N --scale lin|log]. A Spectre hbac card
+                  selects PAC and supplies its input frequency grid. With bare
+                  --pac, an AC card can also supply the frequency grid.
+  --pxf [HZ]      Unit-source gains from HZ + h*FUND to output HZ (Spectre hbxf).
+  --pnoise [HZ]   Time-averaged single-sided output PSD (Spectre hbnoise).
+                  --source NAME refers noise to a unit input at --sideband H (default 0).
+                  --top-k K ranks device and input sideband pairs, with omitted PSD.
+                  An unreferenced --sideband filters the ranking, including FFT bins
+                  beyond -K..K. Source and noise figure references require -K..K. Thermal
+                  densities use the deck temperature. half_band_psd retains |h| <= floor(K/2)
+                  before maxsideband filtering.
+  --flicker       Include cyclostationary 1/f device noise in PNoise totals (no ranking
+                  or sideband limits). Avoid singular DC translations. Also accepted as
+                  flicker=yes on Spectre hbnoise or .hbnoise V(out) DEC count start stop.
+  --noise-truncation-tol X  Maximum relative difference between the full and half-band PSD
+                  folds (default 0.01). Increase --harmonics to resolve the noise.
+  --spectrum      Report the HB spectrum and THD even when the deck contains hbac.
+  --report full|summary  For a single-tone spectrum, summary gives one row per probe
+                  with signed DC, fundamental peak and phase, THD (%) and HD2/HD3 (dBc).
+                  Zero or unretained harmonics give empty dBc fields (null in JSON).
+                  The default full report lists every retained harmonic.
+  --source NAME   Apply a unit probe to this independent voltage or current source.
+                  Without it, use Spectre pacmag/pacphase if present, else the AC phasors.
+  --tones F1,F2 --pnoise HZ  Certified total output noise on a stable common period.
+  --tones F1,F2 --pac FC | --pxf FC  Convert between FC and FC+k1*F1+k2*F2.
+                  Spectre qpac and qpxf cards supply the center frequency grid.
+                  Use --sideband K1,K2 to select a signed lattice point.
+  --sideband H    Report a single signed sideband. Spectre maxsideband limits |h|.
+The complex response uses the applied phasor. gain_db is 20 log10 of the
+output/input magnitude ratio for a single source. Multiple active sources
+leave gain_db empty (null in JSON).
+PXF, input references and sideband rankings require non-overlapping positive
+and negative probe grids. Total PNoise also supports DC and half harmonics.
+  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+Carrier envelopes: zams rf --engine envlp or zams hb --envelope
+  --fund HZ --harmonics K    Carrier grid (also accepts .hb FUND K).
+  --dtau SEC                 Uniform spacing (at least two periods), or initial adaptive step.
+  --adaptive --stop SEC      Advance to the exact stop time with charge LTE control.
+                             Defaults: dtau=2 carrier periods, min-step=dtau/64,
+                             max-step=16*dtau, atol=1e-15, rtol=1e-3.
+  --min-step SEC --max-step SEC --atol X --rtol X   Override adaptive controls.
+  --pwl 'T,G;T,G;...'        Real piecewise-linear gain, or --pwl @FILE (T,G rows).
+                             Uniform PWL requires --points N. Adaptive steps land on corners.
+  Spectre: NAME envlp fund=F harms=K stop=T [step=T minstep=T maxstep=T reltol=X abstol=X]
+           selects adaptive mode with --engine envlp. CLI values override card parameters.
+  --am DEPTH,FM[,DEG]             Gain 1 + DEPTH*sin(2*pi*FM*t + phase).
+  --pulse TD,TR,TF,PW,PER              Repeating unit trapezoid with times in seconds.
+  --iq 'I,Q;I,Q;...'         One complex gain per slow-time sample, starting at t=0.
+                             --iq @FILE reads two comma-separated columns without a header.
+PWL and IQ rows accept up to 64 KiB each, including any line ending.
+Uniform AM, pulse and PWL take --points N. Use one modulation option.
+The first gain sets the stationary carrier prehistory.
+All deck SIN carriers share the gain I+jQ (unit sine becomes I*sin + Q*cos).
+A two-port deck without a SIN drive uses port 1 at --pin-dbm P (default 0 dBm).
+--rs and --rl override port impedances. --probe V(p[,n]) or I(branch) selects
+the output (default port 2 voltage). Each time lists DC then peak cosine phasors
+for harmonics 1..K in volts or amps. time_s is slow time in seconds.
+  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
+  --top MODULE          Select the top module in the typed VAMS source
+  --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.
+
+=== zams sp --help (exit=0) ===
+Usage: zams sp --netlist FILE [OPTIONS]
+Sweep differential power-wave ports at the deck's DC bias.
+  --p1db or --ip3 F2 selects a large-signal power sweep (see zams rf --help).
+  P1 p n [port=1] [z0=50] [dc=0]     SPICE port, numbered from 1
+  .sp LIN|DEC|OCT count start stop [0|1] [mode=ss|mm]   Noise defaults on for two ports
+  P1 (p n) port num=1 r=50 dc=0       Spectre port
+  analysis sp start=1M stop=1G dec=5  Spectre frequency sweep
+  --start HZ [--stop HZ --points N --scale lin|log]  Override the card
+  --mixed-mode          Include differential/common waves for adjacent pairs in port order
+  --touchstone FILE.sNp               Write network data for a single deck point
+  --touchstone-format RI|MA|DB        Rectangular (default), magnitude or dB with degrees
+Touchstone nport inputs allow 5e-4 rounding above unity gain and up to 0.02 absolute
+imaginary part at DC. A passivity error includes a JSON object on stderr with
+frequency_hz, sigma_max and limit. A causal passive fit must meet -60 dB relative RMS.
+Two-port noise figures use port 1 as input, matched terminations and T0=290 K.
+Rn is in ohms. Gamma_opt uses rectangular coordinates. Undefined values are NaN in CSV
+and null in JSON. For a noiseless DUT with forward gain, Gamma_opt is reported as zero.
+  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
+  --top MODULE          Select the top module in the typed VAMS source
+  --raw-out FILE.raw    Write a SPICE3 plot for a single deck point.
+  --raw-ascii           Write ASCII Values instead of the default binary data. Requires --raw-out.
+
+=== zams pss --help (exit=0) ===
+Usage: zams pss --netlist FILE [OPTIONS]
+
+zams pss --netlist FILE --period T --probe 'v(out)'
+zams pss --poincare --netlist FILE --period T [--probe 'v(out)' | --power-breakdown]
+  Use a fixed BE or TR-BDF2 .tran mesh. Both grids must pass Floquet stability.
+  For autonomous operation use --section INDEX,high or INDEX,low (zero-based
+  switch index). T estimates the period. Search up to 4T for each landing.
+  --power-breakdown selects signed electrical cycle energy CSV instead of waveform.
+zams pss --autonomous --netlist FILE --probe 'v(out)' [--period GUESS] [--start SEC]
+zams pss --autonomous --engine hb --netlist FILE --probe 'v(out)' --fund F --harmonics K [--cross-check]
+HB returns one period starting at the positive cosine phase of the probe fundamental.
+zams pac --netlist FILE --period T --probe 'v(out)' --frequency HZ [--source NAME] [--sideband K]
+zams pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ...] [--readout average|sampled]
+  Sampled readout requires bandwidth limiting before sampling. Direct white noise
+  feedthrough gives an unbounded alias sum. Use average for the unfolded spectrum.
+  --flicker includes cyclostationary 1/f noise from diode KF, typed flicker_noise
+  and pinned PSP103 (swgeo=1). Avoid frequencies that translate to DC.
+  SPICE .pnoise V(out) LIN|DEC|OCT count start stop flicker=yes or Spectre
+  pn (out 0) pnoise freq=HZ flicker=yes supplies the probe and frequencies.
+
+For forced nport PSS, PAC and average PNoise the HB order is --harmonics K,
+the .hb card order or 9. Shooting options are unavailable. The omitted drive
+RMS must be at most 1% of its AC RMS.
+All three commands accept --format csv|json and --threads 1..256.
+For autonomous PSS or PNoise, --engine hb selects harmonic balance.
+
+zams pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
+Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz, and full-band
+one-period RMS jitter sigma_dT = sqrt(c*T) in seconds. Devices are ranked by
+their contributions to the integrated period variance (default K=5). coverage
+is the fraction of attributed variance shown. others_variance_s2 sums omitted
+devices (the full variance for totals alone). Zero variance has full coverage.
+Use --top-k 0 for totals alone. These diffusion results require white noise.
+With --flicker both engines report linearized SSB and one-sided phase_psd
+and flicker_phase_psd in rad^2/Hz at positive offsets, without linewidth,
+jitter or rankings. Startup options are the same as for autonomous PSS.
+
+For autonomous HB PNoise, add --engine hb and supply --fund HZ (or --period T)
+and --harmonics K, or use an autonomous HB card. --frequency accepts a list
+of offsets. --start/--stop select an offset sweep in this mode. --jitter-band
+LO,HI sets the RMS timing jitter integration limits in Hz (default offset span).
+--sens Vtune,Vdd adds signed df0/dp in Hz/V for tuning and supply voltages.
+HB returns totals. Use --flicker for declared colored sources.
+
+Use --osdi FILE to load a native model library, --parasitics FILE for extracted RC,
+and --typed-vams FILE [--top MODULE] for a typed current law.
+
+Autonomous PSS finds a rising mid-swing crossing before the .tran stop time,
+then solves for the period using TR-BDF2. --start skips a startup prefix.
+A --period guess guides startup sampling and is refined from measured cycles.
+The waveform defaults to CSV on stdout. Frequency, peak-to-peak swing and amplitude
+(half the swing, in probe units) are on stderr.
+
+Forced probes accept v(p), v(p,n) or i(branch).
+For forced analyses use a smooth forced circuit, a .tran mesh, and --method be|trbdf2 (default TR-BDF2
+unless the deck specifies a method). --start SEC advances the initial strobe past
+startup. --max-newton N limits shooting corrections (default 10).
+PAC --source NAME applies a unit phasor to that source alone. RF ports use
+open-circuit volts, as in HB PXF. A matched load sees half the voltage (-6.02 dB).
+Spectre ports accept pacmag in open-circuit volts and pacphase in degrees.
+Without --source, any Spectre PAC declaration (even pacmag=0) selects PAC phasors
+for the entire deck. Only decks without PAC declarations use AC phasors.
+At least one drive must be nonzero.
+The output sideband is HZ + K/T. PNoise uses
+thermal, diode and BJT shot, and typed white OSDI sources. Sampled output folds to [0, 1/(2T)].
+For T, O, W and Spectre mtline devices, forced time-average PNoise uses single-tone HB at 1/T.
+The HB card sets the order (default 9). --top-k ranks device/sideband pairs.
+
+=== zams pac --help (exit=0) ===
+Usage: zams pac --netlist FILE [OPTIONS]
+
+zams pss --netlist FILE --period T --probe 'v(out)'
+zams pss --poincare --netlist FILE --period T [--probe 'v(out)' | --power-breakdown]
+  Use a fixed BE or TR-BDF2 .tran mesh. Both grids must pass Floquet stability.
+  For autonomous operation use --section INDEX,high or INDEX,low (zero-based
+  switch index). T estimates the period. Search up to 4T for each landing.
+  --power-breakdown selects signed electrical cycle energy CSV instead of waveform.
+zams pss --autonomous --netlist FILE --probe 'v(out)' [--period GUESS] [--start SEC]
+zams pss --autonomous --engine hb --netlist FILE --probe 'v(out)' --fund F --harmonics K [--cross-check]
+HB returns one period starting at the positive cosine phase of the probe fundamental.
+zams pac --netlist FILE --period T --probe 'v(out)' --frequency HZ [--source NAME] [--sideband K]
+zams pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ...] [--readout average|sampled]
+  Sampled readout requires bandwidth limiting before sampling. Direct white noise
+  feedthrough gives an unbounded alias sum. Use average for the unfolded spectrum.
+  --flicker includes cyclostationary 1/f noise from diode KF, typed flicker_noise
+  and pinned PSP103 (swgeo=1). Avoid frequencies that translate to DC.
+  SPICE .pnoise V(out) LIN|DEC|OCT count start stop flicker=yes or Spectre
+  pn (out 0) pnoise freq=HZ flicker=yes supplies the probe and frequencies.
+
+For forced nport PSS, PAC and average PNoise the HB order is --harmonics K,
+the .hb card order or 9. Shooting options are unavailable. The omitted drive
+RMS must be at most 1% of its AC RMS.
+All three commands accept --format csv|json and --threads 1..256.
+For autonomous PSS or PNoise, --engine hb selects harmonic balance.
+
+zams pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
+Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz, and full-band
+one-period RMS jitter sigma_dT = sqrt(c*T) in seconds. Devices are ranked by
+their contributions to the integrated period variance (default K=5). coverage
+is the fraction of attributed variance shown. others_variance_s2 sums omitted
+devices (the full variance for totals alone). Zero variance has full coverage.
+Use --top-k 0 for totals alone. These diffusion results require white noise.
+With --flicker both engines report linearized SSB and one-sided phase_psd
+and flicker_phase_psd in rad^2/Hz at positive offsets, without linewidth,
+jitter or rankings. Startup options are the same as for autonomous PSS.
+
+For autonomous HB PNoise, add --engine hb and supply --fund HZ (or --period T)
+and --harmonics K, or use an autonomous HB card. --frequency accepts a list
+of offsets. --start/--stop select an offset sweep in this mode. --jitter-band
+LO,HI sets the RMS timing jitter integration limits in Hz (default offset span).
+--sens Vtune,Vdd adds signed df0/dp in Hz/V for tuning and supply voltages.
+HB returns totals. Use --flicker for declared colored sources.
+
+Use --osdi FILE to load a native model library, --parasitics FILE for extracted RC,
+and --typed-vams FILE [--top MODULE] for a typed current law.
+
+Autonomous PSS finds a rising mid-swing crossing before the .tran stop time,
+then solves for the period using TR-BDF2. --start skips a startup prefix.
+A --period guess guides startup sampling and is refined from measured cycles.
+The waveform defaults to CSV on stdout. Frequency, peak-to-peak swing and amplitude
+(half the swing, in probe units) are on stderr.
+
+Forced probes accept v(p), v(p,n) or i(branch).
+For forced analyses use a smooth forced circuit, a .tran mesh, and --method be|trbdf2 (default TR-BDF2
+unless the deck specifies a method). --start SEC advances the initial strobe past
+startup. --max-newton N limits shooting corrections (default 10).
+PAC --source NAME applies a unit phasor to that source alone. RF ports use
+open-circuit volts, as in HB PXF. A matched load sees half the voltage (-6.02 dB).
+Spectre ports accept pacmag in open-circuit volts and pacphase in degrees.
+Without --source, any Spectre PAC declaration (even pacmag=0) selects PAC phasors
+for the entire deck. Only decks without PAC declarations use AC phasors.
+At least one drive must be nonzero.
+The output sideband is HZ + K/T. PNoise uses
+thermal, diode and BJT shot, and typed white OSDI sources. Sampled output folds to [0, 1/(2T)].
+For T, O, W and Spectre mtline devices, forced time-average PNoise uses single-tone HB at 1/T.
+The HB card sets the order (default 9). --top-k ranks device/sideband pairs.
+
+=== zams pnoise --help (exit=0) ===
+Usage: zams pnoise --netlist FILE [OPTIONS]
+
+zams pss --netlist FILE --period T --probe 'v(out)'
+zams pss --poincare --netlist FILE --period T [--probe 'v(out)' | --power-breakdown]
+  Use a fixed BE or TR-BDF2 .tran mesh. Both grids must pass Floquet stability.
+  For autonomous operation use --section INDEX,high or INDEX,low (zero-based
+  switch index). T estimates the period. Search up to 4T for each landing.
+  --power-breakdown selects signed electrical cycle energy CSV instead of waveform.
+zams pss --autonomous --netlist FILE --probe 'v(out)' [--period GUESS] [--start SEC]
+zams pss --autonomous --engine hb --netlist FILE --probe 'v(out)' --fund F --harmonics K [--cross-check]
+HB returns one period starting at the positive cosine phase of the probe fundamental.
+zams pac --netlist FILE --period T --probe 'v(out)' --frequency HZ [--source NAME] [--sideband K]
+zams pnoise --netlist FILE --period T --probe 'v(out)' --frequency HZ[,HZ...] [--readout average|sampled]
+  Sampled readout requires bandwidth limiting before sampling. Direct white noise
+  feedthrough gives an unbounded alias sum. Use average for the unfolded spectrum.
+  --flicker includes cyclostationary 1/f noise from diode KF, typed flicker_noise
+  and pinned PSP103 (swgeo=1). Avoid frequencies that translate to DC.
+  SPICE .pnoise V(out) LIN|DEC|OCT count start stop flicker=yes or Spectre
+  pn (out 0) pnoise freq=HZ flicker=yes supplies the probe and frequencies.
+
+For forced nport PSS, PAC and average PNoise the HB order is --harmonics K,
+the .hb card order or 9. Shooting options are unavailable. The omitted drive
+RMS must be at most 1% of its AC RMS.
+All three commands accept --format csv|json and --threads 1..256.
+For autonomous PSS or PNoise, --engine hb selects harmonic balance.
+
+zams pnoise --autonomous --netlist FILE --probe 'v(out)' --frequency DF[,DF...] [--top-k K]
+Autonomous PNoise reports SSB L(DF) in dBc/Hz at offsets in Hz, and full-band
+one-period RMS jitter sigma_dT = sqrt(c*T) in seconds. Devices are ranked by
+their contributions to the integrated period variance (default K=5). coverage
+is the fraction of attributed variance shown. others_variance_s2 sums omitted
+devices (the full variance for totals alone). Zero variance has full coverage.
+Use --top-k 0 for totals alone. These diffusion results require white noise.
+With --flicker both engines report linearized SSB and one-sided phase_psd
+and flicker_phase_psd in rad^2/Hz at positive offsets, without linewidth,
+jitter or rankings. Startup options are the same as for autonomous PSS.
+
+For autonomous HB PNoise, add --engine hb and supply --fund HZ (or --period T)
+and --harmonics K, or use an autonomous HB card. --frequency accepts a list
+of offsets. --start/--stop select an offset sweep in this mode. --jitter-band
+LO,HI sets the RMS timing jitter integration limits in Hz (default offset span).
+--sens Vtune,Vdd adds signed df0/dp in Hz/V for tuning and supply voltages.
+HB returns totals. Use --flicker for declared colored sources.
+
+Use --osdi FILE to load a native model library, --parasitics FILE for extracted RC,
+and --typed-vams FILE [--top MODULE] for a typed current law.
+
+Autonomous PSS finds a rising mid-swing crossing before the .tran stop time,
+then solves for the period using TR-BDF2. --start skips a startup prefix.
+A --period guess guides startup sampling and is refined from measured cycles.
+The waveform defaults to CSV on stdout. Frequency, peak-to-peak swing and amplitude
+(half the swing, in probe units) are on stderr.
+
+Forced probes accept v(p), v(p,n) or i(branch).
+For forced analyses use a smooth forced circuit, a .tran mesh, and --method be|trbdf2 (default TR-BDF2
+unless the deck specifies a method). --start SEC advances the initial strobe past
+startup. --max-newton N limits shooting corrections (default 10).
+PAC --source NAME applies a unit phasor to that source alone. RF ports use
+open-circuit volts, as in HB PXF. A matched load sees half the voltage (-6.02 dB).
+Spectre ports accept pacmag in open-circuit volts and pacphase in degrees.
+Without --source, any Spectre PAC declaration (even pacmag=0) selects PAC phasors
+for the entire deck. Only decks without PAC declarations use AC phasors.
+At least one drive must be nonzero.
+The output sideband is HZ + K/T. PNoise uses
+thermal, diode and BJT shot, and typed white OSDI sources. Sampled output folds to [0, 1/(2T)].
+For T, O, W and Spectre mtline devices, forced time-average PNoise uses single-tone HB at 1/T.
+The HB card sets the order (default 9). --top-k ranks device/sideband pairs.
+
+=== zams xf --help (exit=0) ===
+Usage: zams xf --netlist FILE [OPTIONS]
+Sweep unit-source gains using .xf V(out[,ref]) LIN|DEC|OCT count start stop.
+  --probe V(out[,ref])  Select the output voltage
+  --start HZ [--stop HZ --points N --scale lin|log]  Override the frequency grid.
+Each frequency lists complex gain, magnitude and phase in degrees for every source.
+  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Sweep workers, 1 through 256 (default 20). Parallelize deck points first, then frequencies for a single point.
+  --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
+  --top MODULE          Select the top module in the typed VAMS source
+
+=== zams pz --help (exit=0) ===
+Usage: zams pz --netlist FILE [OPTIONS]
+Find finite s-plane poles and zeros at the DC operating point (rad/s).
+  --source NAME         Unit voltage or current source, or RF port
+  --probe V(out[,ref])  Differential output voltage
+  --poles-only          Skip transfer zeros and the transfer check
+With no source or card, report circuit poles. Options override the deck readout.
+  .pz V(out[,ref]) [SOURCE]
+  analysis (out ref) pz [iprobe=SOURCE]
+  .pz IN+ IN- OUT+ OUT- vol|cur pol|zer|pz
+The port form drives V(IN+,IN-) or injects current into IN+ from IN-.
+Keep repeated roots and common factors. Gain is K in H(s) = K product(s-z)/product(s-p).
+max_relative_error compares this transfer with three independent XF samples.
+A summary row preserves gain for a transfer with no finite roots.
+  --netlist FILE        Input SPICE deck (native model libraries must be trusted)
+  --temp C[,C...]       Override SPICE operating temperatures in Celsius.
+  --set NAME=VALUE      Override a SPICE parameter (repeat for other names, comma-list to sweep).
+  --param-seed N       Seed for Gaussian deck parameters (default 0)
+  --parasitics FILE     Stamp a DSPF or SPEF RC extraction into the circuit
+  --osdi FILE           Load model libraries in order (repeat or comma-separate)
+  --format csv|json     Output on stdout (default csv). JSON contains columns and rows.
+  --threads auto|N      Workers for deck points or independent solves, 1 through 256 (default 20).
   --typed-vams FILE     Bind a typed VAMS analog law to same-named deck nodes
   --top MODULE          Select the top module in the typed VAMS source
 
@@ -620,7 +1030,13 @@ Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--j
                   [--grid-mode strict|pwl] [--max-abs-v VOLTS] [--max-abs-a AMPS]
                   [--determinism-threads 1,4] [--preset cx|ax|mx] [--json] [--osdi PATH]
 
-Both modes accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
+The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--verify-cold].
+
+       zams check --sta-paths FILE.json [--min-paths N] [--sdf FILE] [--threads N]
+                  [--max-step SEC] [--stop SEC] [--json] [--osdi PATH]
+  Compare frozen OpenSTA paths with standalone ngspice. Emit zams.sta_paths/1.
+  Defaults require 100 distinct endpoints, a 1 ps maximum step and a 4 ns stop.
+  --preset is incompatible with coupled SPEF signoff.
 
 Qualify SPICE or Spectre decks in manifest order. Use schema_version 2.
 Each case needs a unique name and a netlist. Paths are relative to the manifest.

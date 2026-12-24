@@ -111,7 +111,7 @@ fn frequency_grid(
         _ => return Err("--scale requires lin or log".into()),
     };
 
-    let allow_dc = matches!(command, "xf" | "hbnoise" | "stb");
+    let allow_dc = matches!(command, "xf" | "hbnoise" | "stb") || (command == "ac" && !log);
     if command == "sp" {
         crate::rf::check_frequencies(start, stop, &[])?;
         if (start == stop) != (points == 1) {

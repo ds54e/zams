@@ -217,20 +217,24 @@ impl Network {
         Ok(())
     }
 
-    // A root may be mentioned only as metadata or as a coupling endpoint.
-    // Only a conductive path keeps omitted deck pins on the extracted net.
-    pub(super) fn index_detached_roots(&mut self) {
+    pub(super) fn resistor_roots(&self, shorts: &[(u32, u32)]) -> Vec<u32> {
         let mut parent: Vec<u32> = (0..self.names.len() as u32).collect();
         for (a, b) in self
             .resistors
             .iter()
             .map(|&(a, b, _)| (a, b))
-            .chain(self.boundary_shorts.iter().copied())
+            .chain(shorts.iter().copied())
         {
             let a = super::find(&mut parent, a);
-            let b = super::find(&mut parent, b);
-            parent[a as usize] = b;
+            parent[a as usize] = super::find(&mut parent, b);
         }
+        parent
+    }
+
+    // A root may be mentioned only as metadata or as a coupling endpoint.
+    // Only a conductive path keeps omitted deck pins on the extracted net.
+    pub(super) fn index_detached_roots(&mut self) {
+        let mut parent = self.resistor_roots(&self.boundary_shorts);
         let divider = self.divider.unwrap_or('/');
         for pin in &self.pins {
             if crate::front::is_spice_ground(&pin.net)

@@ -36,6 +36,9 @@ impl DeviceEval for Mutual {
     fn nodes(&self) -> &[Node] {
         &self.0
     }
+    fn has_constant_jacobian(&self) -> bool {
+        true
+    }
     fn is_time_invariant(&self) -> bool {
         true
     }
@@ -327,6 +330,11 @@ pub trait DeviceEval: Send + Sync {
         true
     }
     fn is_time_invariant(&self) -> bool {
+        false
+    }
+    /// True only when both current and charge Jacobians are constant
+    /// at every time and bias, including any branch-current derivatives.
+    fn has_constant_jacobian(&self) -> bool {
         false
     }
     /// Known base frequencies in Hz and whether they account for all explicit
