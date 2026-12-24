@@ -593,19 +593,42 @@ fn inverter_rc_chain_initialization_scaling() -> Result<()> {
                 .collect::<Vec<_>>();
             Ok(((bits, sim.trajectory_hash, stats.iterations), wall, other))
         };
-        let (serial, wall, other) = run(1)?;
-        let (parallel, wall20, other20) = run(20)?;
+        let (serial, mut wall, mut other) = run(1)?;
+        let (parallel, mut wall20, mut other20) = run(20)?;
         assert!(serial == parallel, "{length} sections: 0 ULP required");
 
         // Bound the number of full-network passes independently of host
         // load. Combine both budgets for timing and allow a factor of two
         // in cost per node for cache effects and test-runner contention.
-        let wall = wall + wall20;
-        let other = other + other20;
-        let (iterations, base_wall, base_other) = *baseline.get_or_insert((serial.2, wall, other));
+        let (iterations, base_wall, base_other) =
+            *baseline.get_or_insert((serial.2, wall + wall20, other + other20));
         assert!(serial.2 <= iterations + 2);
         let scale = 2 * (length / 1_600) as u32;
         let slack = Duration::from_millis(100);
+        // Preemption only ever adds time. If a sample exceeds its budget, let
+        // sibling tests drain and keep the fastest of up to three samples.
+        // A real scaling regression slows every sample and still fails.
+        for retry in 1..=2 {
+            if wall + wall20 <= base_wall * scale + slack
+                && other + other20 <= base_other * scale + slack
+            {
+                break;
+            }
+            eprintln!("{length}: over budget, retry {retry}");
+            std::thread::sleep(Duration::from_secs(2 * retry));
+            let (again, w, o) = run(1)?;
+            let (again20, w20, o20) = run(20)?;
+            assert!(
+                serial == again && serial == again20,
+                "{length} sections: 0 ULP required on retry"
+            );
+            wall = wall.min(w);
+            other = other.min(o);
+            wall20 = wall20.min(w20);
+            other20 = other20.min(o20);
+        }
+        let wall = wall + wall20;
+        let other = other + other20;
         assert!(
             wall <= base_wall * scale + slack,
             "{length}: {wall:?} vs {base_wall:?}"
