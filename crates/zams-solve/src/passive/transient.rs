@@ -251,8 +251,18 @@ impl Window<'_> {
             return pre + (hi - lo) / h * first.values[port];
         }
         let prev = self.cell(b - 1);
+        let (from, to) = (first.integral[port], prev.integral[port]);
+        let mut inner = to - from;
+        // The running integrals carry roundoff on their own scale. When the
+        // difference is tiny on that scale, sum the cells it spans instead.
+        // Successive steps sample adjacent intervals, so this stays linear.
+        if inner.abs() < f64::EPSILON.sqrt() * from.abs().max(to.abs()) {
+            inner = (a + 1..b)
+                .map(|k| (self.ends()[k] - self.ends()[k - 1]) * self.cell(k).values[port])
+                .sum();
+        }
         let sum = (first.end - lo) * first.values[port]
-            + (prev.integral[port] - first.integral[port])
+            + inner
             + (hi - prev.end) * self.cell(b).values[port];
         pre + sum / h
     }
@@ -2159,6 +2169,38 @@ mod tests {
         for kind in [1, 2] {
             through_mean_stays_constant(0.25 + 0.5 * f64::EPSILON, &steps, kind)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_multicell_means_do_not_cancel_running_integrals() -> Result<()> {
+        // At t = 1.5 the running integral is near 1.125, where each stored
+        // increment of 0.75 ulp rounds to a whole one.
+        let u = f64::EPSILON;
+        let td = 4. * u;
+        let direct = |g| vec![0., g, g, 0.];
+        let line = Through {
+            td,
+            mismatch: 0.,
+            dc: 0.5,
+        };
+        let generic = PassiveModel::from_modes(vec![0., td], vec![0., 0., 0.5, 0.], vec![])?;
+        let transport = PassiveModel::from_modes(vec![td * 0.5; 2], direct(1.), vec![])?;
+        let dispersive =
+            PassiveModel::realize(vec![td * 0.5; 2], direct(0.5), vec![], Some(line), None)?;
+        assert!(generic.delayed_nport());
+        assert!(transport.transport_taps().is_some());
+        assert!(dispersive.through.is_some());
+        // Transport stores the incident wave, the others the scattered one.
+        let mut means = vec![];
+        for (model, u0) in [(generic, 1.5), (transport, 0.75), (dispersive, 1.5)] {
+            let mut state = WaveState::steady(Arc::new(model), &[u0, 0.]);
+            for k in (0..=4).rev() {
+                state.advance(1.5 - f64::from(k) * u, &[u0, 0.])?;
+            }
+            means.push(state.advance(1.5 + 5. * u, &[u0, 0.])?[1]);
+        }
+        assert_eq!(means, [0.75; 3], "generic, transport, dispersive");
         Ok(())
     }
 
