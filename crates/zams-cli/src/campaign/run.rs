@@ -267,6 +267,18 @@ fn fatal_error(mut error: &(dyn std::error::Error + 'static)) -> bool {
     }
 }
 
+// A replacement can break path resolution or parsing before append checks
+// the inputs. Only a confirmed edit should supersede the chunk diagnostic.
+fn chunk_error(
+    campaign: &Campaign,
+    original: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    match campaign.verify_inputs_unchanged() {
+        Err(changed @ CampaignError::InputChanged(_)) => changed.into(),
+        _ => original,
+    }
+}
+
 // One shared queue across all points. The bounded channel gives the writer
 // backpressure and disconnects workers on the first fatal error.
 fn solve(
@@ -291,7 +303,10 @@ fn solve(
         if let Some(id) = select_spot_check_chunk(reader.point_chunks(index))
             .filter(|_| spot_check && point.check_resume())
         {
-            if reader.chunk(index, id) != Some(point.chunk(id, metrics)?.as_slice()) {
+            let trials = point
+                .chunk(id, metrics)
+                .map_err(|e| chunk_error(campaign, e))?;
+            if reader.chunk(index, id) != Some(trials.as_slice()) {
                 return Err(CampaignError::Nondeterminism {
                     point_index: index,
                     chunk_id: id,
@@ -327,7 +342,8 @@ fn solve(
         }
         drop(send);
         for (i, id, result) in recv {
-            campaign.append(i, id, &result?)?;
+            let trials = result.map_err(|e| chunk_error(campaign, e.into()))?;
+            campaign.append(i, id, &trials)?;
         }
         for worker in handles {
             worker.join().map_err(|_| "campaign worker panicked")?;
@@ -655,5 +671,52 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
     if let Some(reason) = reason {
         return Err(crate::Exit::Inconclusive.error(format!("inconclusive: {reason}")));
     }
+    Ok(())
+}
+
+#[test]
+fn failed_chunk_reports_only_confirmed_input_changes() -> Result<()> {
+    struct FailedRead;
+    impl Work for FailedRead {
+        fn chunk(&self, _: u32, _: &[String]) -> Result<Vec<Trial>> {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
+        }
+    }
+
+    let dir = crate::Scratch::new()?;
+    let input = dir.0.join("load.s1p");
+    std::fs::write(&input, "# Hz S RI\n0 .25 0\n")?;
+    let point = PointFingerprint::compute(
+        std::slice::from_ref(&input),
+        &[],
+        "tt",
+        25.,
+        &BTreeMap::new(),
+    )?;
+    let fp = CampaignFingerprint {
+        binary_identity: "test".into(),
+        analysis_kind: "ac".into(),
+        solver_flags: BTreeMap::new(),
+        settings: BTreeMap::new(),
+        base_seed: 1,
+        variation_mode: "process".into(),
+        metric_names: vec!["gain".into()],
+        start_mode: StartMode::Cold,
+    };
+    let mut campaign = Campaign::open(&dir.0.join("run"), &fp, &[point], false)?;
+    let fail = |campaign: &mut Campaign| {
+        solve(campaign, &[FailedRead], &fp.metric_names, 1, 1, false).unwrap_err()
+    };
+    let original = fail(&mut campaign).to_string();
+    assert!(original.starts_with("point 0, chunk 0: "));
+
+    std::fs::write(&input, "# Hz S RI\n0 .75 0\n")?;
+    assert!(matches!(
+        fail(&mut campaign).downcast_ref::<CampaignError>(),
+        Some(CampaignError::InputChanged(path)) if path == &input
+    ));
+    std::fs::remove_file(input)?;
+    assert_eq!(fail(&mut campaign).to_string(), original);
+    assert!(campaign.reader().collect_ordered().is_empty());
     Ok(())
 }

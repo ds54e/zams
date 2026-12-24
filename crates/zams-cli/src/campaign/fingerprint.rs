@@ -17,7 +17,15 @@ fn hash_file(path: &Path) -> io::Result<String> {
 }
 
 pub(super) fn verify_input(path: &Path, expected: &str) -> Result<()> {
-    if hash_file(path)? != expected {
+    let actual = hash_file(path);
+    // The verification open itself can race an NTFS replacement. Retry once
+    // only for already tracked inputs, leaving initial discovery untouched.
+    #[cfg(windows)]
+    let actual = actual.or_else(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        hash_file(path)
+    });
+    if actual? != expected {
         return Err(CampaignError::InputChanged(path.to_owned()));
     }
     Ok(())
