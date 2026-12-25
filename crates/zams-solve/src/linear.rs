@@ -1,4 +1,5 @@
 //! Sparse assembly, pivoted direct solves and bordered block elimination.
+pub(crate) mod amg_pcg;
 pub mod complex_ldl;
 pub mod factor_trait;
 pub mod ldl_railless;
