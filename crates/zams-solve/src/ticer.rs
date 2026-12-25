@@ -757,26 +757,44 @@ fn reduce_impl<const TRACE: bool>(
         }
         let mut reduced_order = check::Order::default();
         let mut delta_y = [(0., 0., 0.); 4];
+        let mut batch = std::collections::VecDeque::new();
         for (index, factor) in factors.into_iter().enumerate() {
             let freq = fmax * factor;
-            if index == originals.len() {
-                originals.push(check::Reference::new(
-                    verification,
-                    input,
+            // After a successful first check both symbolic patterns are known.
+            // Publish comparisons and errors in frequency order. On rejection
+            // discard speculative results beyond the same prefix as serial.
+            if index == 1 && originals.len() == 1 && threads > 1 {
+                batch = check::probe_batch(
+                    [(input, &original_order), (&edges, &reduced_order)],
                     &fixed,
                     ground,
-                    freq,
-                    originals.first(),
-                    &mut original_order,
-                )?);
+                    factors.map(|factor| fmax * factor),
+                    threads,
+                )?;
             }
-            // Preserve first-frequency statistics for exact mode and for
-            // candidates rejected locally before the global comparison.
-            if eliminated == 0 {
-                break 'retry;
-            }
-            let (delta, rel) =
-                originals[index].compare(&edges, &fixed, ground, freq, &mut reduced_order)?;
+            let (delta, rel) = if let Some(pair) = batch.pop_front() {
+                let (reference, result) = pair?;
+                originals.push(reference);
+                result
+            } else {
+                if index == originals.len() {
+                    originals.push(check::Reference::new(
+                        verification,
+                        input,
+                        &fixed,
+                        ground,
+                        freq,
+                        originals.first(),
+                        &mut original_order,
+                    )?);
+                }
+                // Preserve first-frequency statistics for exact mode and for
+                // candidates rejected locally before the global comparison.
+                if eliminated == 0 {
+                    break 'retry;
+                }
+                originals[index].compare(&edges, &fixed, ground, freq, &mut reduced_order)?
+            };
             delta_y[index] = (freq, delta, rel);
             if rel > check_rtol {
                 if let PivotRule::MaxTau(tau) = &mut rule {

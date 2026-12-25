@@ -150,6 +150,7 @@ fn read<T: AsRef<str>>(
     cards: &mut Vec<Card>,
 ) -> Result<()> {
     let mut control = false;
+    let mut folded = String::new();
     cards.reserve(lines.size_hint().0.min(4096));
     for line in lines {
         let (text, source) = line?;
@@ -162,7 +163,7 @@ fn read<T: AsRef<str>>(
         if pack
             && !control
             && cmd.starts_with(['r', 'R', 'c', 'C'])
-            && expansion::RcColumns::consume(cards, cmd, args, source.as_ref())
+            && expansion::RcColumns::consume(cards, cmd, args, source.as_ref(), &mut folded)
                 .map_err(|e| super::located(source.as_ref(), e))?
         {
             continue;
@@ -552,6 +553,7 @@ struct Declarations<'a> {
     families: BTreeMap<String, BinFamily>,
     block: &'a Block,
     models: BTreeMap<String, ModelBinding>,
+    numeric_models: bool,
 }
 
 struct ModelBinding {
@@ -958,6 +960,9 @@ struct Call<'a> {
     body: &'a Block,
     scope: Scope<'a>,
     remaining: &'a [Card],
+    // Adjacent fingers and unit capacitors often have identical geometry.
+    // Keep at most one resolution per caller. Pins and paths remain per call.
+    previous: Option<(&'a Block, Definitions, ScopedValues)>,
 }
 
 impl<'a> Elaborator<'a> {
@@ -1132,12 +1137,21 @@ impl<'a> Elaborator<'a> {
             prefix: scope.prefix,
             families,
             block: body,
+            // A finite literal starts with a digit, sign or decimal point.
+            // Only such a model can shadow a value in a packed R/C run.
+            numeric_models: models.keys().any(|key| {
+                matches!(
+                    key.as_bytes().first(),
+                    Some(b'0'..=b'9' | b'+' | b'-' | b'.')
+                )
+            }),
             models,
         }));
         Ok(Call {
             body,
             scope,
             remaining: &body.cards,
+            previous: None,
         })
     }
 
@@ -1270,14 +1284,24 @@ impl<'a> Elaborator<'a> {
                         return Err(at(error(format!("unknown parameter {key} on {sub}"))));
                     }
                 }
-                let values =
-                    resolve(&scope.values, &inner.params, &params, &inner.origins).map_err(at)?;
+                // Equal definitions include assignment positions, which
+                // determine whether an override can see a sibling argument.
+                let values = match &current.previous {
+                    Some((block, args, values))
+                        if std::ptr::eq(*block, inner) && *args == params =>
+                    {
+                        values.clone()
+                    }
+                    _ => resolve(&scope.values, &inner.params, &params, &inner.origins)
+                        .map_err(at)?,
+                };
                 if let Some(expr) = implicit_m {
                     let local = params
                         .multiplier(&expr, &scope.values, &values)
                         .map_err(|e| at(super::parameter_error("m", &expr, e)))?;
                     multiplier = combined_multiplier(multiplier, local).map_err(at)?;
                 }
+                current.previous = Some((inner, params, values.clone()));
                 deck.instance_cells
                     .insert(scope.qualify(cmd, &deck.expansion.paths), sub.clone());
                 let child = Scope {

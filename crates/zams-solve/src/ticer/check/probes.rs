@@ -26,6 +26,37 @@ fn drive(rank: usize) -> Block {
     std::array::from_fn(|b| Y::new(if x & (1 << b) == 0 { 1. } else { -1. }, 0.))
 }
 
+// After the first complete factorization each internal pair has a slot
+// in the column of its earlier pivot. Entries within a column are sorted
+// by node ID, just like HybridRow. Restamp those slots in input order,
+// adding fill in pivot order, then overwrite them with the LDL weights.
+#[derive(Clone, Default)]
+pub(super) struct Factors {
+    rank: Vec<u32>,
+    starts: Vec<usize>,
+    pub(super) entries: Vec<(u32, Y)>,
+}
+
+impl Factors {
+    fn column(&self, rank: usize) -> std::ops::Range<usize> {
+        let end = self
+            .starts
+            .get(rank + 1)
+            .copied()
+            .unwrap_or(self.entries.len());
+        self.starts[rank]..end
+    }
+
+    fn add(&mut self, i: u32, j: u32, y: Y) {
+        let (a, b) = (self.rank[i as usize], self.rank[j as usize]);
+        let (rank, key) = if a < b { (a, j) } else { (b, i) };
+        let column = self.column(rank as usize);
+        let entries = &mut self.entries[column];
+        let index = entries.binary_search_by_key(&key, |e| e.0).unwrap();
+        entries[index].1 += y;
+    }
+}
+
 pub(super) fn response(
     edges: &[Edge],
     fixed: &[bool],
@@ -44,7 +75,25 @@ pub(super) fn response(
         }
     }
     let omega = std::f64::consts::TAU * hz;
-    let mut graph: Vec<Row> = std::iter::repeat_with(|| None).take(fixed.len()).collect();
+    // Underflow can drop a pure capacitor and change the symbolic graph.
+    let mut factors = plan
+        .probes
+        .take()
+        .filter(|_| {
+            edges
+                .iter()
+                .all(|&(i, j, b)| i == j || b.g != 0. || b.c == 0. || omega * b.c != 0.)
+        })
+        .unwrap_or_default();
+    let reuse = !factors.rank.is_empty();
+    let mut graph: Vec<Row> = Vec::new();
+    if reuse {
+        for (_, y) in &mut factors.entries {
+            *y = ZERO;
+        }
+    } else {
+        graph.resize_with(fixed.len(), || None);
+    }
     // Store the diagonal as a sum of incident edges plus a boundary shunt.
     // Updating that shunt directly avoids subtracting nearly equal diagonals.
     let mut shunt = vec![ZERO; fixed.len()];
@@ -66,6 +115,7 @@ pub(super) fn response(
         let (a, b) = (i as usize, j as usize);
         match (fixed[a], fixed[b]) {
             (true, true) => (),
+            (false, false) if reuse => factors.add(i, j, y),
             (false, false) => {
                 let old = graph[a].as_ref().and_then(|row| row.get(j));
                 live += usize::from(old.is_none());
@@ -73,7 +123,9 @@ pub(super) fn response(
             }
             _ => {
                 let (k, p) = if fixed[a] { (b, a) } else { (a, b) };
-                graph[k].get_or_insert_default();
+                if !reuse {
+                    graph[k].get_or_insert_default();
+                }
                 shunt[k] += y;
                 if port[p].is_some() {
                     stats.nnz_lu += 2;
@@ -95,12 +147,11 @@ pub(super) fn response(
         plan.ids.clear();
         MinDegreeQueue::build(&graph, fixed)
     };
-    let mut factors = Vec::new();
-    let mut starts = Vec::new();
+
     let mut star = Vec::new();
     loop {
         let k = if replay {
-            let Some(&k) = plan.ids.get(starts.len()) else {
+            let Some(&k) = plan.ids.get(stats.pivots) else {
                 break;
             };
             k
@@ -111,24 +162,42 @@ pub(super) fn response(
             break;
         };
         let idx = k as usize;
-        let row = graph[idx].take().unwrap();
-        let d = row.len();
-        let start = factors.len();
-        starts.push(start);
+        const MAX_LIVE: usize = 8 * 1024 * 1024;
+        const MAX_FACTORS: usize = 32 * 1024 * 1024;
+        star.clear();
+        let start = if reuse {
+            let column = factors.column(stats.pivots);
+            star.extend(
+                factors.entries[column.clone()]
+                    .iter()
+                    .map(|&(i, y)| (i, y, 0)),
+            );
+            column.start
+        } else {
+            let row = graph[idx].take().unwrap();
+            let d = row.len();
+            let start = factors.entries.len();
+            // Bound actual internal fill and saved multipliers independently.
+            if d as u64 * d.saturating_sub(1) as u64 / 2 > MAX_LIVE as u64
+                || start + d > MAX_FACTORS
+            {
+                return Err(error("TICER internal factor fill exceeds storage budget"));
+            }
+            live -= d;
+            factors.starts.push(start);
+            for (i, y) in row.into_entries() {
+                let other = graph[i as usize].as_mut().unwrap();
+                star.push((i, y, other.len()));
+                other.remove(k);
+            }
+            start
+        };
+        let d = star.len();
         stats.pivots += 1;
         stats.max_degree = stats.max_degree.max(d);
         stats.nnz_lu += 2 * (1 + d);
-        // Bound actual internal fill and saved multipliers independently.
-        const MAX_LIVE: usize = 8 * 1024 * 1024;
-        const MAX_FACTORS: usize = 32 * 1024 * 1024;
-        if d as u64 * d.saturating_sub(1) as u64 / 2 > MAX_LIVE as u64
-            || factors.len() + d > MAX_FACTORS
-        {
-            return Err(error("TICER internal factor fill exceeds storage budget"));
-        }
-        live -= d;
         let boundary = shunt[idx];
-        let pivot = row.iter().fold(boundary, |sum, (_, y)| sum + y);
+        let pivot = star.iter().fold(boundary, |sum, &(_, y, _)| sum + y);
         if d == 0 && pivot == ZERO && v[idx] == [ZERO; K] {
             // Last node of an island disconnected from every fixed node.
             continue;
@@ -136,24 +205,28 @@ pub(super) fn response(
         if !pivot.is_finite() || pivot == ZERO {
             return Err(error("invalid TICER internal pivot"));
         }
-        star.clear();
         let rhs = v[idx];
         v[idx] = rhs.map(|y| y / pivot);
-        for (i, y) in row.into_entries() {
+        for (pos, &(i, y, _)) in star.iter().enumerate() {
             let a = i as usize;
-            let other = graph[a].as_mut().unwrap();
-            star.push((i, y, other.len()));
-            other.remove(k);
             let weight = y / pivot;
-            factors.push((i, weight));
+            if reuse {
+                factors.entries[start + pos].1 = weight;
+            } else {
+                factors.entries.push((i, weight));
+            }
             shunt[a] += weight * boundary;
             for (dest, source) in v[a].iter_mut().zip(rhs) {
                 *dest += weight * source;
             }
         }
         for (pos, &(i, _, _)) in star.iter().enumerate() {
-            let weight = factors[start + pos].1;
+            let weight = factors.entries[start + pos].1;
             for &(j, y, _) in &star[pos + 1..] {
+                if reuse {
+                    factors.add(i, j, weight * y);
+                    continue;
+                }
                 let old = graph[i as usize].as_ref().unwrap().get(j);
                 live += usize::from(old.is_none());
                 if live > MAX_LIVE {
@@ -171,10 +244,10 @@ pub(super) fn response(
         plan.stats = stats;
         plan.measured = true;
     }
-    let mut end = factors.len();
-    for (&k, start) in plan.ids.iter().zip(starts).rev() {
+    let mut end = factors.entries.len();
+    for (&k, &start) in plan.ids.iter().zip(&factors.starts).rev() {
         let mut voltage = v[k as usize];
-        for &(i, w) in &factors[start..end] {
+        for &(i, w) in &factors.entries[start..end] {
             for (out, x) in voltage.iter_mut().zip(v[i as usize]) {
                 *out += w * x;
             }
@@ -184,6 +257,17 @@ pub(super) fn response(
         }
         v[k as usize] = voltage;
         end = start;
+    }
+    // Bound the extra storage retained while checking the other network.
+    // Large factorizations still reuse the minimum-degree ordering alone.
+    if complete && fixed.len() <= 1 << 20 && factors.entries.capacity() <= 1 << 20 {
+        if !reuse {
+            factors.rank.resize(fixed.len(), u32::MAX);
+            for (rank, &i) in plan.ids.iter().enumerate() {
+                factors.rank[i as usize] = rank as u32;
+            }
+        }
+        plan.probes = Some(factors);
     }
     // Sign-align each current to its own port drive so that the diagonal
     // always enters with coefficient +1 and mutual terms with either sign.
@@ -249,6 +333,43 @@ pub(super) fn compare(old: &[Block], new: &[Block]) -> Result<(f64, f64)> {
 mod tests {
     use super::*;
     use crate::ticer::Branch;
+
+    #[test]
+    fn packed_columns_match_fresh_pivots_across_underflow() -> Result<()> {
+        let fixed = [true, false, false, false, false, true];
+        let mut edges = Vec::new();
+        for (i, j) in [(0, 3), (3, 1), (1, 3), (1, 4), (4, 2), (2, 5)] {
+            edges.push((
+                i,
+                j,
+                Branch {
+                    g: 0.123 * f64::from(i + 1),
+                    c: 1.23e-6,
+                },
+            ));
+        }
+        edges.push((
+            2,
+            3,
+            Branch {
+                g: 0.,
+                c: f64::from_bits(1),
+            },
+        ));
+        let mut plan = Order::default();
+        for hz in [1., 1e5, 0.001, 10., 1e7] {
+            let actual = response(&edges, &fixed, None, hz, &mut plan)?;
+            let fresh = response(&edges, &fixed, None, hz, &mut Order::default())?;
+            assert_eq!(plan.probes.is_some(), hz != 0.001);
+            for (a, b) in actual.iter().flatten().zip(fresh.iter().flatten()) {
+                assert_eq!(
+                    (a.re.to_bits(), a.im.to_bits()),
+                    (b.re.to_bits(), b.im.to_bits())
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn block_currents_match_exact_schur_products_through_fill_and_replay() -> Result<()> {

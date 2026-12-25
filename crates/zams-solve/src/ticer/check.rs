@@ -64,6 +64,49 @@ impl Reference {
     }
 }
 
+type Batch = std::collections::VecDeque<Result<(Reference, (f64, f64))>>;
+
+// Each job owns a numeric factor and a block of sixteen probe voltages.
+// Only batch bounded replays. Small graphs amortize little dispatch cost,
+// and the largest networks must keep a single workspace.
+pub(super) fn probe_batch(
+    networks: [(&[Edge], &Order); 2],
+    fixed: &[bool],
+    ground: Option<u32>,
+    hz: [f64; 4],
+    threads: usize,
+) -> Result<Batch> {
+    if !(4096..=65536).contains(&fixed.len())
+        || networks.iter().any(|(_, plan)| {
+            plan.probes
+                .as_ref()
+                .is_none_or(|f| f.entries.len() > 262144)
+        })
+    {
+        return Ok(Batch::new());
+    }
+    // Alternate original and reduced for each remaining frequency.
+    let mut jobs = [const { None }; 6];
+    crate::linear::parallel_jobs(jobs.iter_mut().enumerate(), threads, |(job, slot)| {
+        let (edges, order) = networks[job % 2];
+        *slot = Some(probes::response(
+            edges,
+            fixed,
+            ground,
+            hz[1 + job / 2],
+            &mut order.clone(),
+        ));
+        Ok(())
+    })?;
+    let pairs = jobs.as_chunks_mut::<2>().0.iter_mut().map(|[a, b]| {
+        let old = a.take().unwrap()?;
+        let new = b.take().unwrap()?;
+        let error = probes::compare(&old, &new)?;
+        Ok((Reference::Probed(old), error))
+    });
+    Ok(pairs.collect())
+}
+
 pub(super) struct Original {
     keys: Rc<Vec<Key>>,
     values: Vec<Y>,
@@ -71,9 +114,10 @@ pub(super) struct Original {
 
 // One per edge list. A zero caused by underflow can change the graph,
 // so cache the exact minimum-degree order only for a complete pattern.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Order {
     ids: Vec<u32>,
+    probes: Option<probes::Factors>,
     complete: bool,
     pub stats: super::KronStats,
     measured: bool,
@@ -145,6 +189,21 @@ fn put(graph: &mut [Row], i: u32, j: u32, y: Y) {
     graph[j as usize].get_or_insert_default().insert(i, y);
 }
 
+// Ground is never pivoted or exported. Store its arms only at the opposite
+// endpoints, still in ID order for the pivot and diagonal sums. This avoids
+// maintaining a tree of every grounded capacitor in the network.
+fn accumulate(graph: &mut [Row], i: u32, j: u32, ground: Option<u32>, y: Y) -> (bool, Y) {
+    let (a, b) = if Some(i) == ground { (j, i) } else { (i, j) };
+    let row = graph[a as usize].get_or_insert_default();
+    let old = row.get(b);
+    let sum = old.unwrap_or_default() + y;
+    row.insert(b, sum);
+    if Some(b) != ground {
+        graph[b as usize].get_or_insert_default().insert(a, sum);
+    }
+    (old.is_none(), sum)
+}
+
 // Divide the larger arm first. Scaling a tiny arm by the pivot can
 // underflow even when the final branch is normal.
 fn series(a: Y, b: Y, pivot: Y) -> Y {
@@ -176,15 +235,13 @@ fn response(
             complete &= i == j || b.c == 0.;
             continue;
         }
-        let old = graph[i as usize].as_ref().and_then(|row| row.get(j));
-        nnz += usize::from(old.is_none());
-        let sum = old.unwrap_or_default() + y;
+        let (added, sum) = accumulate(&mut graph, i, j, ground, y);
+        nnz += usize::from(added);
         if nnz > MAX_EDGES || !sum.is_finite() {
             return Err(error(
                 "TICER port check exceeds numerical or storage budget",
             ));
         }
-        put(&mut graph, i, j, sum);
     }
     let replay = complete && plan.complete;
     let mut order = if replay {
@@ -222,6 +279,10 @@ fn response(
         let mut pivot = Y::default();
         for (i, y) in row.iter() {
             pivot += y;
+            if Some(i) == ground {
+                star.push((i, y, 0));
+                continue;
+            }
             let other = graph[i as usize].as_mut().unwrap();
             star.push((i, y, other.len()));
             other.remove(k);
@@ -232,16 +293,14 @@ fn response(
         nnz -= degree;
         for (index, &(i, a, _)) in star.iter().enumerate() {
             for &(j, b, _) in &star[index + 1..] {
-                let old = graph[i as usize].as_ref().unwrap().get(j);
-                nnz += usize::from(old.is_none());
+                let (added, next) = accumulate(&mut graph, i, j, ground, series(a, b, pivot));
+                nnz += usize::from(added);
                 if nnz > MAX_EDGES {
                     return Err(error("AC Kron fill exceeds the exact check edge budget"));
                 }
-                let next = old.unwrap_or_default() + series(a, b, pivot);
                 if !next.is_finite() {
                     return Err(error("nonfinite TICER port response"));
                 }
-                put(&mut graph, i, j, next);
             }
         }
         if !replay {
@@ -254,8 +313,11 @@ fn response(
         plan.measured = true;
     }
     // One diagonal per signal port and one off-diagonal per non-ground edge.
-    let grounded = ground.and_then(|g| graph[g as usize].as_ref());
-    let entries = graph.iter().flatten().count() + nnz - grounded.map_or(0, |row| 1 + row.len());
+    let mut entries = nnz;
+    for row in graph.iter().flatten() {
+        // If a row has a ground arm, its slot accounts for the diagonal.
+        entries += usize::from(ground.is_none_or(|g| row.get(g).is_none()));
+    }
     // Consume rows in node order. Only the original response is cached.
     let rows = (0..nodes).zip(graph).filter_map(move |(i, row)| {
         if Some(i) == ground {
