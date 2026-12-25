@@ -22,6 +22,8 @@ mod equiv;
 mod equiv_cli;
 #[path = "study/reduce.rs"]
 mod reduce;
+#[path = "study/sram_cli.rs"]
+mod sram_cli;
 #[path = "study/storage.rs"]
 mod storage;
 #[path = "study/trim_cli.rs"]
@@ -37,6 +39,7 @@ const HELP: &str = "Usage: zams study run STUDY.json --out DIR [--resume] [--thr
        zams study center PLAN.json [--out FILE] [--json]
        zams study power-fsm FSM.json [--out TIMELINE.ptl] [--json]
        zams study trim PLAN.json [--json]
+       zams study sram PLAN.json [--json]
        zams study report DIR [--specs FILE]
        zams study replay DIR --test T --point P --run R
 Run a zams.study/1 manifest with shared process and mismatch draws.
@@ -564,6 +567,9 @@ fn revised(mut original: Study, src: &str) -> Result<Study> {
 }
 pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
     if let [cmd, rest @ ..] = args {
+        if cmd == "sram" {
+            return sram_cli::run(rest);
+        }
         if cmd == "branches" {
             return branches::run(rest);
         }

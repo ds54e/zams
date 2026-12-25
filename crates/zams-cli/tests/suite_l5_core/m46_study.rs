@@ -1298,3 +1298,147 @@ fn trim_reports_failed_operating_point_as_execution_error() {
         "{error}"
     );
 }
+
+const SRAM_PLAN: &str = r#"{"vdd":1,"runs":8,"seed":7,"sweep_points":41,
+"hold":{"deck":"hold.sp","sweep_source":"Vqb","probe_q":"v(q)","probe_qb":"v(qb)","min_snm_v":0.15},
+"read":{"deck":"read.sp","sweep_source":"Vqb","probe_q":"v(q)","probe_qb":"v(qb)","min_snm_v":0.10},
+"write":{"deck":"write.sp","sweep_source":"Vbl","probe_q":"v(q)","probe_qb":"v(qb)","min_margin_v":0.10}}"#;
+
+#[test]
+fn sram_seeded_butterfly_and_write_yield() {
+    let c = Case::new();
+    let hold = "6T cell
+.model n nmos level=1 vto=0.3 kp=200u lambda=0.04
+.model p pmos level=1 vto=-0.3 kp=100u lambda=0.04
+Vdd dd 0 1
+Vwl wl 0 0
+Vbl bl 0 1
+Vbr br 0 1
+Vqb qb 0 0
+M1 q qb 0 0 n w={agauss(2u,0.12u,1)} l=1u
+M2 q qb dd dd p w=2u l=1u
+M3 qb q 0 0 n w=2u l=1u
+M4 qb q dd dd p w=2u l=1u
+M5 q wl bl 0 n w=1.5u l=1u
+M6 qb wl br 0 n w=1.5u l=1u
+.end
+";
+    // Clamp QB for the mirrored half-cell. Release it for the write.
+    let read = hold.replace("Vwl wl 0 0", "Vwl wl 0 1");
+    c.write("hold.sp", hold);
+    c.write("read.sp", &read);
+    c.write("write.sp", read.replace("Vqb qb 0 0\n", ""));
+    let args = ["study", "sram", "sram.json", "--json"];
+    c.write("sram.json", SRAM_PLAN);
+    let output = c.check(&args, 0).stdout;
+    assert_eq!(output, c.check(&args, 0).stdout);
+    let doc = json::parse(std::str::from_utf8(&output).unwrap());
+    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["checks"].array().len(), 3);
+    let s = &doc["summary"]["sram_yield"];
+    assert_eq!(s["joint_yield"].number(), 1.);
+    assert!(s["hold_snm_v"]["mean"].number() > s["read_snm_v"]["mean"].number());
+    for name in ["hold_snm_v", "read_snm_v", "write_margin_v"] {
+        let m = &s[name];
+        assert_eq!(m["passed"].number(), 8.);
+        assert!(m["min"].number() > 0.);
+        let sigma = m["sigma"].number();
+        assert!(sigma.is_finite() && sigma > 0.);
+        let cpk = (m["mean"].number() - m["limit"].number()) / (3. * sigma);
+        assert!((m["cpk"].number() - cpk).abs() < 1e-10);
+    }
+    // These limits pass five hold and four read trials. Only one
+    // trial passes both, so neither marginal yield is the joint yield.
+    c.write(
+        "sram.json",
+        SRAM_PLAN
+            .replace("0.15", "0.394")
+            .replacen("0.10", "0.183", 1),
+    );
+    let mixed = c.check(&args, 1);
+    let doc = json::parse(std::str::from_utf8(&mixed.stdout).unwrap());
+    let s = &doc["summary"]["sram_yield"];
+    assert_eq!(s["hold_snm_v"]["passed"].number(), 5.);
+    assert_eq!(s["read_snm_v"]["passed"].number(), 4.);
+    assert_eq!(s["joint_yield"].number(), 1. / 8.);
+    c.write("sram.json", SRAM_PLAN.replace("0.15", "0.99"));
+    let failed = c.check(&args, 1);
+    let doc = json::parse(std::str::from_utf8(&failed.stdout).unwrap());
+    let s = &doc["summary"]["sram_yield"];
+    assert_eq!(s["joint_yield"].number(), 0.);
+    assert_eq!(s["hold_snm_v"]["failed"].number(), 8.);
+    assert_eq!(s["read_snm_v"]["passed"].number(), 8.);
+}
+
+#[test]
+fn sram_input_and_usage_errors() {
+    let c = Case::new();
+    for args in [
+        &["study", "sram"][..],
+        &["study", "sram", "--json"],
+        &["study", "sram", "p", "--bad"],
+    ] {
+        c.check(args, 2);
+    }
+    let args = ["study", "sram", "p", "--json"];
+    c.write(
+        "hold.sp",
+        "Half\nVqb qb 0 0\nBq q 0 V=0.5*(1-tanh(18*(v(qb)-0.5)))\n.end\n",
+    );
+    let valid = r#"{"vdd":1,"hold":{"deck":"hold.sp","sweep_source":"Vqb","probe_q":"v(q)","probe_qb":"v(qb)"}}"#;
+    c.write("p", valid);
+    let nominal = c.check(&args, 0);
+    let doc = json::parse(std::str::from_utf8(&nominal.stdout).unwrap());
+    let s = &doc["summary"]["sram_yield"];
+    assert_eq!(s["variation"].string(), "none");
+    assert_eq!(s["sweep_points"].number(), 51.);
+    assert_eq!(s["hold_snm_v"]["sigma"].number(), 0.);
+    assert!(matches!(s["hold_snm_v"]["cpk"], Json::Null));
+    for plan in [
+        r#"{"vdd":1}"#.into(),
+        valid.replace("\"vdd\"", "\"vdd\":1,\"vdd\""),
+        valid.replace("\"hold\"", "\"unknown\":1,\"hold\""),
+        valid.replace("\"hold\"", "\"runs\":0,\"hold\""),
+        valid.replace("Vqb", "Vmissing"),
+        valid.replace("v(q)", "i(Vqb)"),
+        valid.replace(r#""deck""#, r#""deck":"hold.sp","deck""#),
+        valid.replace(r#""hold""#, r#""sweep_points":1002,"hold""#),
+        valid.replace(r#""deck""#, r#""min_snm_v":-1,"deck""#),
+        valid.replace("hold.sp", "missing.sp"),
+    ] {
+        c.write("p", plan);
+        c.check(&args, 3);
+    }
+    fs::File::create(c.0.join("p"))
+        .unwrap()
+        .set_len((16 << 20) + 1)
+        .unwrap();
+    c.check(&args, 3);
+    #[cfg(unix)]
+    {
+        fs::remove_file(c.0.join("p")).unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(c.0.join("p"))
+            .status()
+            .unwrap()
+            .success());
+        c.check(&args, 3);
+    }
+}
+
+#[test]
+fn sram_unresolved_dc_fails_even_at_zero_limit() {
+    let c = Case::new();
+    c.write(
+        "bad.sp",
+        "No DC root\nVqb qb 0 0\nBq q 0 I=1+v(q)*v(q)\nRq q 0 1k\n.end\n",
+    );
+    c.write("p",r#"{"vdd":1,"runs":2,"hold":{"deck":"bad.sp","sweep_source":"Vqb","probe_q":"v(q)","probe_qb":"v(qb)"}}"#);
+    let output = c.check(&["study", "sram", "p", "--json"], 1);
+    let doc = json::parse(std::str::from_utf8(&output.stdout).unwrap());
+    let s = &doc["summary"]["sram_yield"];
+    assert_eq!(s["joint_yield"].number(), 0.);
+    assert_eq!(s["hold_snm_v"]["unresolved"].number(), 2.);
+    assert_eq!(s["hold_snm_v"]["failed"].number(), 2.);
+    assert!(matches!(s["hold_snm_v"]["mean"], Json::Null));
+}

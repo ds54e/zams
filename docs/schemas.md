@@ -151,6 +151,42 @@ exits 5. The confidence guarantee covers joint yield only. Descriptive mean,
 sigma and Cpk are marked `after_stopping`. Resume checks the rule, target,
 alpha, specs, point count and cap.
 
+## 6T SRAM stability and yield
+
+Run `zams study sram PLAN.json --json` with one or more modes. Deck paths
+are relative to the plan. Each deck supplies its own wordline, bitline and
+supply biases. The plan sets the sweep range and sample count.
+
+```json
+{
+  "vdd": 1.0, "sweep_points": 41, "seed": 1, "runs": 16, "variation": "mismatch",
+  "hold": {"deck": "hold.sp", "sweep_source": "Vqb", "probe_q": "v(q)", "probe_qb": "v(qb)", "min_snm_v": 0.15},
+  "read": {"deck": "read.sp", "sweep_source": "Vqb", "probe_q": "v(q)", "probe_qb": "v(qb)", "min_snm_v": 0.10},
+  "write": {"deck": "write.sp", "sweep_source": "Vbl", "probe_q": "v(q)", "probe_qb": "v(qb)", "min_margin_v": 0.10}
+}
+```
+
+For hold and read, sweep the inverter input from zero to `vdd`. If QB is
+the clamped input, Zams mirrors the Q transfer curve. To measure mismatch
+between inverters, break the feedback loop and drive both inverter inputs
+from the same source. Probe the two outputs separately. Zams takes the
+smaller square side from the two lobes of the piecewise-linear butterfly.
+For write, sweep the bitline down from `vdd`. The margin is the interpolated
+bitline voltage at the first Q and QB crossing, or zero without a flip.
+
+Use 5–1001 points (default 51) and 1–4096 trials (default 1). The seed
+defaults to 1 and omitted limits to zero. Variation defaults to `none`
+for one run and `mismatch` otherwise. SPICE random expressions count as
+mismatch. Use `process` for Spectre process statistics or `both` for all
+draws. Modes use the same seed and trial index.
+
+Read `summary.sram_yield` for `hold_snm_v`, `read_snm_v`, `write_margin_v`
+and `joint_yield`. Each enabled metric reports population sigma and
+one-sided Cpk on resolved values. Cpk is null at zero sigma. Unresolved
+trials count as failures even at a zero limit. Joint yield counts trials
+that meet every enabled minimum divided by all requested trials. Any
+failure exits 1.
+
 ## Study spec matrix
 
 `study run` and `study report` with `--json` add a `spec_matrix` table in
