@@ -6294,6 +6294,7 @@ impl Simulator {
                 .circuit
                 .activate_evolution(&mut self.x, &self.guards, &self.current_probes)?
         {
+            self.scratch = TrialScratch::default();
             self.accepted = Accepted::sample(&self.circuit, 0., self.x.clone())?;
             self.accepted.initial_dc = true;
         }
