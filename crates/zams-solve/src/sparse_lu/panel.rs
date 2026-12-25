@@ -147,6 +147,7 @@ impl FlatSolvePlan {
         (rows.len() == fill).then_some(Self { columns, rows })
     }
 
+    #[inline]
     pub fn column<'a>(&'a self, levels: &'a [Vec<Panel>], k: usize) -> Column<'a, u32> {
         let c = &self.columns[k];
         let panel = &levels[c.level as usize][c.panel as usize];
@@ -256,7 +257,7 @@ impl Panel {
     }
 
     /// Recompute one column in fixed ascending pivot order.
-    pub fn numeric(
+    pub fn numeric<const PARTIAL: bool>(
         &mut self,
         p: usize,
         previous: &[Vec<Panel>],
@@ -288,7 +289,8 @@ impl Panel {
             return false;
         }
         let x = &mut self.values[c.start..c.end];
-        let unchanged = lower_matches(&x[c.diagonal + 1..], &mut self.lower_scratch);
+        let unchanged =
+            PARTIAL.then(|| lower_matches(&x[c.diagonal + 1..], &mut self.lower_scratch));
         for (v, &s) in x.iter_mut().zip(&self.pattern.sources[c.start..c.end]) {
             *v = input[s];
         }
@@ -351,7 +353,7 @@ impl Panel {
         state.upper_max = upper_max;
         state.pivot_abs = x[c.diagonal].abs();
         state.ratio = super::normalize_lower(x[c.diagonal], &mut x[c.diagonal + 1..]);
-        state.changed = !unchanged(&x[c.diagonal + 1..]);
+        state.changed = unchanged.is_some_and(|same| !same(&x[c.diagonal + 1..]));
         true
     }
 
@@ -376,8 +378,13 @@ impl Panel {
         self.updated = 0;
         self.root_updated = 0;
         for p in 0..self.pattern.len() {
-            let dirty = !partial || changed[self.pattern.cols[p].original];
-            if self.numeric(p, prev, pos, input, dirty) {
+            let refreshed = if partial {
+                let dirty = changed[self.pattern.cols[p].original];
+                self.numeric::<true>(p, prev, pos, input, dirty)
+            } else {
+                self.numeric::<false>(p, prev, pos, input, true)
+            };
+            if refreshed {
                 self.updated += 1;
                 self.root_updated += usize::from(root.contains(&self.pattern.pivot(p)));
             }

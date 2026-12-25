@@ -205,11 +205,95 @@ fn compact_random_sparse_matches_scalar_bits() -> Result<()> {
 }
 
 #[test]
+fn unit_csc_load_tracks_each_bit_and_nonfinite_in_every_lane() {
+    for len in 1..=12 {
+        for i in 0..len {
+            for value in [
+                -0.,
+                f64::from_bits(1),
+                f64::MAX,
+                f64::NEG_INFINITY,
+                f64::from_bits(0x7ff0_0000_0000_0037),
+            ] {
+                let mut old = vec![0.; len];
+                let mut new = old.clone();
+                new[i] = value;
+                let invalid = !value.is_finite();
+                assert_eq!(HelixLu::load_csc_unit(&mut old, &new), (true, invalid));
+                assert!(same_stamp(&old, &new));
+                assert_eq!(HelixLu::load_csc_unit(&mut old, &new), (false, invalid));
+            }
+        }
+    }
+}
+
+#[test]
+fn full_then_sparse_refresh_matches_serial_across_worker_counts() -> Result<()> {
+    // Couple some leading columns of otherwise independent blocks to
+    // row zero. These pivots have off-block work even when U is empty.
+    let blocks = boundary(4096, 160);
+    let mut a = CscPattern {
+        n: blocks.n,
+        col_ptr: vec![0],
+        row_idx: Vec::new(),
+    };
+    for j in 0..a.n {
+        if j != 0 && j % 48 == 0 {
+            a.row_idx.push(0);
+        }
+        a.row_idx
+            .extend_from_slice(&blocks.row_idx[blocks.column(j)]);
+        a.col_ptr.push(a.row_idx.len());
+    }
+    let [scalar, tiled] = plans(&a);
+    let mut panels = Symbolic::build(&a, &(0..a.n).collect::<Vec<_>>());
+    panels.compact = None;
+    let initial = stamp(&a);
+    let diag = |j| a.column(j).find(|&s| a.row_idx[s] == j).unwrap();
+    let mut full = initial.clone();
+    for j in 0..a.n {
+        full[diag(j)] += 0.125;
+    }
+    let dense: Vec<_> = (0..a.n).map(|i| (i % 31) as f64 - 17.5).collect();
+    let mut sparse = vec![-0.; a.n];
+    sparse[48] = 1.;
+    sparse[a.n - 1] = f64::from_bits(1);
+    for plan in [tiled, Arc::new(panels)] {
+        for workers in [1, 4, 8, 12] {
+            let mut reference = HelixLu::from_newton_plan(scalar.clone(), 1);
+            let mut lu = HelixLu::from_newton_plan(plan.clone(), workers);
+            // The serial reference takes the per-slot reader, bypassing
+            // the contiguous CSC loader on both calls.
+            reference.update(0, None, |s| initial[s])?;
+            reference.update(1, None, |s| full[s])?;
+            lu.factor(&initial)?;
+            assert_eq!(lu.refactor(&full)?, RefactorStatus::Reused);
+            assert_eq!(lu.stats.refactor_full, 1);
+            compare(&lu, &reference, &dense);
+            let mut next = full.clone();
+            for k in [63, 64, plan.root.start] {
+                let j = plan.perm[k];
+                next[diag(j)] -= 0.25;
+                for f in [&mut reference, &mut lu] {
+                    f.update(1, Some(&[j]), |s| next[s])?;
+                }
+                compare(&lu, &reference, &sparse);
+            }
+            assert!(lu.stats.refactor_partial > 0);
+            let mut special = sparse.clone();
+            special[37] = f64::from_bits(0x7ff0_0000_0000_0037);
+            compare(&lu, &reference, &special);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_weak_pivot_swaps_match_scalar_and_recover() -> Result<()> {
     let a = boundary(642, 47);
     let [scalar, tiled] = plans(&a);
     let k = tiled.root.start + 4;
-    for workers in [1, 4, 8, 20] {
+    for workers in [1, 4, 8, 12, 20] {
         let mut reference = HelixLu::from_newton_plan(scalar.clone(), 1);
         let mut lu = HelixLu::from_newton_plan(tiled.clone(), workers);
         let values = stamp(&a);
@@ -235,6 +319,16 @@ fn compact_weak_pivot_swaps_match_scalar_and_recover() -> Result<()> {
         compare(&lu, &reference, &rhs);
         lu.factor(&values)?;
         reference.factor(&values)?;
+        assert!(!lu.fallback);
+        compare(&lu, &reference, &rhs);
+
+        let mut singular = values.clone();
+        singular[a.column(k)].fill(0.);
+        for f in [&mut lu, &mut reference] {
+            assert!(f.refactor(&singular).is_err());
+            assert!(!f.is_valid());
+            f.factor(&values)?;
+        }
         assert!(!lu.fallback);
         compare(&lu, &reference, &rhs);
     }

@@ -47,11 +47,15 @@ impl Scatter4 {
     #[inline(always)]
     fn apply(&self, previous: &[f64], x: &mut [f64; COLUMN_SLOTS]) {
         let v = x[self.pivot as usize];
-        let l = previous[self.first as usize..].first_chunk::<4>().unwrap();
+        let slot = self.first as usize;
+        let l = previous[slot..slot + 4].first_chunk::<4>().unwrap();
         // Gather before scattering. A short group repeats its first real
         // destination in the unused leading lanes. Only the last store to
         // that row survives, with exactly its own rounded product.
-        let y: [f64; 4] = std::array::from_fn(|i| x[self.rows[i] as usize] - l[i] * v);
+        let mut y = self.rows.map(|row| x[row as usize]);
+        for i in 0..4 {
+            y[i] -= l[i] * v;
+        }
         for (&row, value) in self.rows.iter().zip(y) {
             x[row as usize] = value;
         }
@@ -794,7 +798,8 @@ impl Compact {
         let work = &mut work[..block.end];
         let cols = &self.pattern.sweep[..block.end];
         let mut next = block.start;
-        while next < block.end {
+        // The last pivot of a diagonal block has no lower entries.
+        while next + 1 < block.end {
             let k = next;
             next += 1;
             let v = work[k];
@@ -853,6 +858,16 @@ impl Compact {
                 work[i as usize] -= l * v;
             }
         }
+        self.backward(block, work);
+    }
+
+    // Keep the two sweeps separate. Many pivots have only a diagonal
+    // and off-block couplings in U, so bypass the panel and suffix tests.
+    #[inline(never)]
+    fn backward(&self, block: Range<usize>, work: &mut [f64]) {
+        let a = &self.values;
+        let cols = &self.pattern.sweep[..block.end];
+        let mut next = block.end;
         while next > block.start {
             next -= 1;
             let k = next;
@@ -860,7 +875,11 @@ impl Compact {
             let end = c.diag as usize;
             let v = work[k] / a[end];
             work[k] = v;
-            if v != 0. {
+            if c.upper == 0 {
+                if c.off_end != c.off_start && v != 0. {
+                    self.scatter_off(c, v, work);
+                }
+            } else if v != 0. {
                 if c.backward != Upper::Single && tile::backward(k, &cols[k - 3..=k], a, work) {
                     next -= 3;
                     if c.backward == Upper::TileWithScatter {
@@ -892,6 +911,11 @@ impl Compact {
                 work[i as usize] -= u * v;
             }
         }
+        self.scatter_off(c, v, work);
+    }
+
+    #[inline(always)]
+    fn scatter_off(&self, c: &Sweep, v: f64, work: &mut [f64]) {
         if c.off_end == c.off_start + 1 {
             let j = c.off_start as usize;
             work[self.pattern.off_rows[j] as usize] -= self.off_values[j] * v;
@@ -934,7 +958,10 @@ impl Compact {
         let mut ratio = if partial { self.minimum } else { 1. };
         let mut rescan_words = false;
         let mut updated = 0;
-        let limit = super::pivot_warning_threshold(self.state.len());
+        // The Schur screen can use a larger dimension than the factor.
+        // Mark candidates at the full compact row limit. For any smaller
+        // dimension the rounded threshold product can only decrease.
+        let limit = super::pivot_warning_threshold(U16_SLOTS);
         let mut group = 0;
         let mut all = 0..self.words.len();
         while let Some(word) = if partial {
@@ -1085,10 +1112,14 @@ impl Compact {
             (column, None)
         };
 
-        for (v, &s) in x[..len]
-            .iter_mut()
-            .zip(&self.pattern.sources[c.start..c.end])
-        {
+        // Each group has four independent CSC gathers, including any
+        // fill slots mapped to the zero sentinel.
+        let (groups, rest) = x[..len].as_chunks_mut::<4>();
+        let (src, tail) = self.pattern.sources[c.start..c.end].as_chunks::<4>();
+        for (values, slots) in groups.iter_mut().zip(src) {
+            *values = slots.map(|s| input[s as usize]);
+        }
+        for (v, &s) in rest.iter_mut().zip(tail) {
             *v = input[s as usize];
         }
         if diag != 0 {
@@ -1112,10 +1143,11 @@ impl Compact {
     }
 
     pub fn rank_warning(&self, n: usize) -> bool {
-        if n == self.state.len() {
-            return self.words.iter().any(|w| w.warnings != 0);
+        if n <= U16_SLOTS && self.words.iter().all(|w| w.warnings == 0) {
+            return false;
         }
-        // A Schur check can supply the larger, unreduced dimension.
+        // Recheck borderline pivots at the caller's exact dimension.
+        // Above the cached limit a clear bit tells us nothing.
         let limit = super::pivot_warning_threshold(n);
         self.pattern
             .cols

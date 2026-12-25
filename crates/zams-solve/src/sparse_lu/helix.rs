@@ -1230,7 +1230,7 @@ impl HelixLu {
             return Ok(false);
         }
         let full = !self.valid;
-        self.numeric::<false>(|s| values[s], !full, full, columns, true)?;
+        self.numeric_csc(values, !full, full, columns, true)?;
         Ok(true)
     }
 
@@ -1443,7 +1443,7 @@ impl HelixLu {
         let mut next = Self::from_plan(plan, m.row_scale, m.col_scale, false, self.workers);
         next.stats = self.stats;
         next.factor_gen = self.factor_gen;
-        if !next.try_static(|s| values[s], false, true, None)? {
+        if !next.try_static(|s| values[s], false, true, None, Some(values))? {
             return Ok(false);
         }
         next.stats.repivots += 1;
@@ -1454,6 +1454,26 @@ impl HelixLu {
         Ok(true)
     }
 
+    // Keep a checked CSC slice available to the static factor. The generic
+    // slot reader also serves CSR gathers, rescaling and pivoted retries.
+    fn numeric_csc(
+        &mut self,
+        values: &[f64],
+        partial: bool,
+        factor: bool,
+        columns: Option<&[usize]>,
+        stage_entry: bool,
+    ) -> Result<()> {
+        self.numeric::<false>(
+            |s| values[s],
+            partial,
+            factor,
+            columns,
+            stage_entry,
+            Some(values),
+        )
+    }
+
     fn numeric<const DC: bool>(
         &mut self,
         value: impl Fn(usize) -> f64 + Sync,
@@ -1461,6 +1481,7 @@ impl HelixLu {
         factor: bool,
         columns: Option<&[usize]>,
         stage_entry: bool,
+        csc: Option<&[f64]>,
     ) -> Result<()> {
         let _factor = factor.then(|| crate::profiling::Stage::Factor.enter());
         let had_factor = self.valid;
@@ -1489,7 +1510,7 @@ impl HelixLu {
         self.same_static_input = partial && (self.has_unscaled_input() || inverse_norm.is_some());
         self.valid = false;
         if probe_static
-            && (self.try_static(&value, partial, factor, columns)?
+            && (self.try_static(&value, partial, factor, columns, csc)?
                 || (self.retry_reduced && self.retry_weighted()?))
         {
             if let Some((lu, _)) = self.pivoted.take() {
@@ -1584,12 +1605,37 @@ impl HelixLu {
         Ok(())
     }
 
+    // Compare the old bits, validate the new stamp and load the column
+    // together. The paired slices remove one source bounds test per slot.
+    #[inline]
+    fn load_csc_unit(dst: &mut [f64], source: &[f64]) -> (bool, bool) {
+        debug_assert_eq!(dst.len(), source.len());
+        let mut diff = 0;
+        let mut invalid = false;
+        let (groups, tail) = dst.as_chunks_mut::<4>();
+        let (src, rest) = source.as_chunks::<4>();
+        for (slots, vals) in groups.iter_mut().zip(src) {
+            for i in 0..4 {
+                invalid |= !vals[i].is_finite();
+                diff |= slots[i].to_bits() ^ vals[i].to_bits();
+            }
+            *slots = *vals;
+        }
+        for (slot, &v) in tail.iter_mut().zip(rest) {
+            invalid |= !v.is_finite();
+            diff |= slot.to_bits() ^ v.to_bits();
+            *slot = v;
+        }
+        (diff != 0, invalid)
+    }
+
     fn try_static(
         &mut self,
         value: impl Fn(usize) -> f64 + Sync,
         partial: bool,
         factor: bool,
         columns: Option<&[usize]>,
+        csc: Option<&[f64]>,
     ) -> Result<bool> {
         if self.compact.is_none() && self.levels.is_empty() {
             debug_assert!(!partial || self.symbolic.perm.is_empty());
@@ -1621,16 +1667,14 @@ impl HelixLu {
         // second CSC of ones and testing for underflow on every entry.
         let load_unit = |start: usize, dst: &mut [f64]| {
             let mut diff = 0;
-            let max = super::max_abs(
-                0.,
-                dst.iter_mut().enumerate().map(|(offset, slot)| {
-                    let x = value(start + offset);
-                    diff |= slot.to_bits() ^ x.to_bits();
-                    *slot = x;
-                    x
-                }),
-            );
-            (diff != 0, !max.is_finite())
+            let mut invalid = false;
+            for (i, slot) in dst.iter_mut().enumerate() {
+                let x = value(start + i);
+                diff |= slot.to_bits() ^ x.to_bits();
+                invalid |= !x.is_finite();
+                *slot = x;
+            }
+            (diff != 0, invalid)
         };
         let load = |j: usize, start: usize, dst: &mut [f64]| {
             if self.unit_scaling {
@@ -1673,9 +1717,16 @@ impl HelixLu {
             let mut refresh = |range: std::ops::Range<usize>| {
                 let dst = &mut self.input[range.clone()];
                 let changed = if self.unit_scaling {
-                    let (diff, invalid) = load_unit(range.start, dst);
-                    bad |= invalid;
-                    diff
+                    if let Some(array) = csc {
+                        let source = &array[range];
+                        let (changed, invalid) = Self::load_csc_unit(dst, source);
+                        bad |= invalid;
+                        changed
+                    } else {
+                        let (diff, invalid) = load_unit(range.start, dst);
+                        bad |= invalid;
+                        diff
+                    }
                 } else {
                     let mut diff = false;
                     let mut store = |(slot, &scale): (&mut f64, &f64), x: f64| {
@@ -1827,7 +1878,7 @@ impl HelixLu {
                 let (l, p) = self.symbolic.position[k];
                 let (prev, cur) = self.levels.split_at_mut(l);
                 let panel = &mut cur[0][p / WIDTH];
-                panel.numeric(p % WIDTH, prev, &self.symbolic.position, &self.input, true);
+                panel.numeric::<true>(p % WIDTH, prev, &self.symbolic.position, &self.input, true);
                 panel.minimum();
                 if panel.ratio == 0. {
                     self.last_failed_col = Some(k);
@@ -1857,6 +1908,9 @@ impl HelixLu {
                 }
             }
         } else {
+            // With every column marked, no successor needs to inspect
+            // an L change. Use the same panel pass as a fresh factor.
+            let partial = partial && self.scaled_input_changed.contains(&false);
             let workers = self.panel_workers();
             let mut trunk = 0;
             if let Some(branches) = &self.symbolic.branches {
@@ -1957,7 +2011,7 @@ impl HelixLu {
     pub fn factor(&mut self, values: &[f64]) -> Result<()> {
         self.check_len(values)?;
         self.column_maxima = false;
-        self.numeric::<false>(|s| values[s], false, true, None, true)
+        self.numeric_csc(values, false, true, None, true)
     }
     fn check_len(&self, values: &[f64]) -> Result<()> {
         if self.symbolic.pattern.row_idx.len() != values.len() {
@@ -1975,7 +2029,7 @@ impl HelixLu {
         // Compare every CSC slot with the previous numeric input. The
         // compact masks and panel DAG propagate only changed L bits.
         // numeric forces a complete reload after a pivoted fallback.
-        self.numeric::<false>(|s| values[s], true, false, None, false)?;
+        self.numeric_csc(values, true, false, None, false)?;
         Ok(if self.fallback || self.stats.repivots != repivots {
             RefactorStatus::Repivoted
         } else {
@@ -2079,7 +2133,9 @@ impl HelixLu {
         changes: &mut JacobianChanges,
     ) -> Result<()> {
         if !std::mem::take(&mut changes.complete) || !changes.matches(self, k, iter) {
-            return self.update(iter, None, |s| values[s]);
+            let full = self.force_factor(iter);
+            self.column_maxima = false;
+            return self.numeric_csc(values, !full, full, None, iter == 0);
         }
         // Coverage is consumed before any fallible numeric work. No clean
         // columns need to be loaded or compared by the factorization.
@@ -2090,13 +2146,7 @@ impl HelixLu {
             self.root_m_hist[root_bucket(0)] += 1;
             return Ok(());
         }
-        self.numeric::<false>(
-            |s| values[s],
-            true,
-            false,
-            Some(&changes.columns),
-            iter == 0,
-        )
+        self.numeric_csc(values, true, false, Some(&changes.columns), iter == 0)
     }
 
     pub(crate) fn update_dc(
@@ -2105,7 +2155,7 @@ impl HelixLu {
         value: impl Fn(usize) -> f64 + Sync,
     ) -> Result<()> {
         self.column_maxima = false;
-        self.numeric::<true>(value, self.valid, !self.valid, None, stage_entry)
+        self.numeric::<true>(value, self.valid, !self.valid, None, stage_entry, None)
     }
 
     pub(crate) fn update(
@@ -2119,7 +2169,7 @@ impl HelixLu {
         // A Newton activity list says nothing about the previous trial's
         // integration coefficient or switch state.
         let columns = columns.filter(|cols| iter != 0 && cols.len() < self.symbolic.partial_limit);
-        self.numeric::<false>(value, !full, full, columns, iter == 0)
+        self.numeric::<false>(value, !full, full, columns, iter == 0, None)
     }
 
     pub fn solve(&self, rhs: &mut [f64], work: &mut [f64]) {
@@ -2188,8 +2238,16 @@ impl HelixLu {
 
     fn unpermute(&self, work: &[f64], out: &mut [f64]) {
         if out.len() < SPARSE_MIN || self.compact_solve().is_some() {
-            for (&j, &v) in self.symbolic.perm.iter().zip(work) {
-                out[j] = v * self.col_scale[j];
+            // Every value has already passed through a diagonal division.
+            // Unit equilibration leaves even a signed zero unchanged.
+            if self.unit_scaling {
+                for (&j, &v) in self.symbolic.perm.iter().zip(work) {
+                    out[j] = v;
+                }
+            } else {
+                for (&j, &v) in self.symbolic.perm.iter().zip(work) {
+                    out[j] = v * self.col_scale[j];
+                }
             }
         } else {
             self.symbolic.solve_plan.unpermute(self, work, out);
@@ -3176,6 +3234,18 @@ mod tests {
         assert!(!lu.rank_warning(a.n));
         assert!(lu.rank_warning(a.n + 1));
         assert_eq!(lu.stats.min_pivot_ratio, 0.5);
+
+        // The Schur dimension can straddle the cached warning limit.
+        // Check the exact comparison on both sides, then clear the bit.
+        for n in [16_714, U16_SLOTS, U16_SLOTS + 1] {
+            let edge = super::super::pivot_warning_threshold(n);
+            for pivot in [edge, edge.next_up(), 1.] {
+                values[131] = pivot;
+                lu.update(1, Some(&[65]), |s| values[s])?;
+                assert_eq!(lu.rank_warning(n), pivot <= edge);
+                assert!(!lu.rank_warning(a.n));
+            }
+        }
         Ok(())
     }
 
