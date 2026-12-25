@@ -71,6 +71,32 @@ pub(super) fn word(x: f64) -> Option<i32> {
     x.is_finite().then(|| (x % 4_294_967_296.) as i64 as i32)
 }
 
+// Keep the signed zero exponent of a directly seeded base partial. All
+// other inactive terms contribute +0, even when the unused slope is singular.
+fn pow_tangent(
+    a: f64,
+    b: f64,
+    da: f64,
+    db: f64,
+    base_slope: impl FnOnce() -> f64,
+    exponent_slope: impl FnOnce() -> f64,
+) -> f64 {
+    if b == 0. && db == 0. {
+        return BinaryMath::PowZeroExponent.value(da, b);
+    }
+    let base = if da == 0. || b == 0. {
+        0.
+    } else {
+        base_slope() * da
+    };
+    let exponent = if db == 0. || (a == 0. && b > 0.) {
+        0.
+    } else {
+        exponent_slope() * db
+    };
+    base + exponent
+}
+
 impl Dual {
     fn pow_exponent_slope(self, exponent: Self) -> Self {
         let a = self.value;
@@ -170,17 +196,10 @@ impl Dual {
             }
             Binary::Pow => {
                 let y = a.powf(b);
-                let base = if da == 0. || b == 0. {
-                    0.
-                } else {
-                    b * a.powf(b - 1.) * da
-                };
-                let exponent = if db == 0. || (a == 0. && b > 0.) {
-                    0.
-                } else {
-                    y * a.ln() * db
-                };
-                (y, base + exponent)
+                (
+                    y,
+                    pow_tangent(a, b, da, db, || b * a.powf(b - 1.), || y * a.ln()),
+                )
             }
         };
         Self { value, derivative }
@@ -205,7 +224,7 @@ impl PowPartial {
         // For a locally fixed zero exponent the power is identically one,
         // including at zero base. Avoid evaluating the unused negative power.
         if b == 0. && exponent.derivative == 0. {
-            return 0.0.into();
+            return b.into();
         }
         let power = base.binary(Binary::Pow, exponent.binary(Binary::Sub, 1.0.into()));
         exponent.binary(Binary::Mul, power)
@@ -296,8 +315,15 @@ impl BinaryMath {
             Self::Atan2Scale if a.is_normal() || b.is_normal() => 1.,
             Self::Atan2Scale => Self::atan2_radius(a, b).1,
             Self::RadialRatio if b == 0. => 0.,
-            // The VM adds the unseeded term (+0) even on a coordinate axis.
-            Self::RadialRatio => a / b + 0.,
+            Self::RadialRatio => a / b,
+            // At the origin the cross term is already a signed, seeded zero.
+            Self::Atan2Slope if b == 0. => a,
+            // The final division can itself underflow on a very long axis.
+            Self::Atan2Slope => a / b + 0.,
+            Self::PowZeroExponent if b == 0. && a > 0. => b,
+            Self::PowZeroExponent => 0.,
+            Self::PowTerm if b == 0. => a + 0.,
+            Self::PowTerm => a,
         }
     }
 
@@ -319,7 +345,11 @@ impl BinaryMath {
                     )
                 }
             }
-            Self::Atan2Scale | Self::RadialRatio => (0., 0., 1.),
+            Self::Atan2Scale
+            | Self::RadialRatio
+            | Self::Atan2Slope
+            | Self::PowZeroExponent
+            | Self::PowTerm => (0., 0., 1.),
             // Use the symmetric derivative at a tie.
             Self::Min | Self::Max if a == b => (0.5, 0.5, 1.),
             Self::Min | Self::Max if a == value => (1., 0., 1.),
@@ -327,7 +357,10 @@ impl BinaryMath {
         };
         let term = |slope: f64, seed: f64| if seed == 0. { 0. } else { slope * seed };
         (value, move |da, db| {
-            if matches!(self, Self::RadialRatio) && b != 0. {
+            if matches!(self, Self::PowTerm) {
+                // Only the sign of a zero primal changes.
+                da
+            } else if matches!(self, Self::RadialRatio | Self::Atan2Slope) && b != 0. {
                 // Same order as Dual::binary(Div), without a reciprocal
                 // that could overflow before cancellation.
                 (da - value * db) / b
@@ -1015,6 +1048,34 @@ mod tests {
     }
 
     #[test]
+    fn negative_seeds_preserve_signed_zero_in_ad_and_ddx() {
+        for (expr, node, inputs, expected) in [
+            ("hypot(-V(a), V(b))", "a", &[0., 1.][..], 0.0_f64),
+            ("hypot(-V(a), V(b))", "a", &[-0., 1.], 0.),
+            ("hypot(-V(a), -V(a))", "a", &[0.], -0.),
+            ("atan2(-V(a), -V(a))", "a", &[0.], -0.),
+            ("atan2(-V(a), V(a))", "a", &[-0.], 0.),
+            ("atan2(-V(a), 0)", "a", &[1.], 0.),
+            ("atan2(-V(a), 2)", "a", &[1e308], 0.),
+            ("pow(0, -V(b))", "b", &[-1.], 0.),
+            ("pow(-V(a), 2)", "a", &[-0.], 0.),
+            ("pow(-V(a), 2-V(a))", "a", &[-0.], 0.),
+            ("pow(V(a), V(b))", "a", &[-0., 2.], 0.),
+            ("pow(V(a), -0.0)", "a", &[2.], -0.),
+            ("pow(-V(a), -0.0)", "a", &[-2.], 0.),
+            ("pow(-2, pow(V(a), -0.0))", "a", &[2.], 0.),
+        ] {
+            let ir = compile(&format!(
+                "I({node}) <+ {expr}; I({node}) <+ ddx({expr}, V({node}));"
+            ));
+            let rows = check_kernels(&ir, inputs).unwrap().branches;
+            let ad = rows[0].df_dv[0].to_bits();
+            assert_eq!(ad, expected.to_bits(), "{expr} at {inputs:?}");
+            assert_eq!(rows[1].f.to_bits(), ad, "{expr} at {inputs:?}");
+        }
+    }
+
+    #[test]
     fn least_subnormal_is_not_the_origin() {
         let tiny = f64::from_bits(1);
         assert_eq!(0.5 * tiny, 0.);
@@ -1202,6 +1263,21 @@ mod tests {
             .unwrap();
         assert_eq!(baseline.branches[0].f.to_bits(), (-0.0_f64).to_bits());
         assert_bits(&ir.evaluate(&inputs).unwrap(), &baseline);
+
+        // A seeded zero exponent falls back to scalar replay. Its last
+        // column must not change the sign observed for the base partial.
+        for (expr, inputs, col) in [
+            ("pow(V(a), V(b))", [2., -0.], 0),
+            ("pow(V(b), V(a))", [-0., 2.], 1),
+        ] {
+            let ir = compile(&format!(
+                "I(a) <+ {expr}; I(a) <+ ddx({expr}, V({}));",
+                ["a", "b"][col]
+            ));
+            let rows = ir.evaluate(&inputs).unwrap().branches;
+            assert_eq!(rows[0].df_dv[col].to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(rows[1].f.to_bits(), rows[0].df_dv[col].to_bits());
+        }
     }
 
     #[test]
