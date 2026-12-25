@@ -4487,6 +4487,17 @@ enum ReducedFailure {
 }
 
 impl ReducedFailure {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Rank => "rank",
+            Self::Nonconverged => "nonconverged",
+            Self::Balance => "balance",
+            Self::PrivateExpand => "private_expand",
+            Self::ExpandAssemble => "expand_assemble",
+            Self::Fatal(_) => "fatal",
+        }
+    }
+
     // OSDI callbacks can fail while forming a Schur block or sampling
     // an endpoint. A fatal callback must never be retried on the full path.
     fn or_fatal(self, cause: crate::api::AmsError) -> Self {
@@ -4512,6 +4523,40 @@ struct FallbackCounts {
     /// Ordinary condensation retries inside the full linear solve.
     linear: u64,
     expand_assemble: u64,
+}
+
+/// Recoveries and the first latch of the reduced path. Counted on every run,
+/// printed with the profile and never part of a snapshot or a hash.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ReducedRecovery {
+    /// Frozen endpoints that could not expand and went on to a live tangent.
+    frozen_expand_fallback: u64,
+    /// Stages rescued by the retry with every boundary capacitor.
+    exact_retry_succeeded: u64,
+    first_latch: Option<ReducedLatch>,
+}
+
+/// The failure that exhausted `REDUCED_FAILURE_LIMIT`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ReducedLatch {
+    cause: &'static str,
+    k: f64,
+    /// Interior backward error before and after refinement, if it decided.
+    eta: Option<(f64, f64)>,
+}
+
+impl ReducedRecovery {
+    fn latch_line(&self) -> Option<String> {
+        let latch = self.first_latch?;
+        let (before, after) = latch.eta.map_or_else(
+            || ("unavailable".into(), "unavailable".into()),
+            |(a, b)| (format!("{a:e}"), format!("{b:e}")),
+        );
+        Some(format!(
+            "profile {REDUCED_FALLBACK_LATCHED} cause={} k={:e} eta_before={before} eta_after={after}",
+            latch.cause, latch.k,
+        ))
+    }
 }
 
 /// Partition of the reduced Newton system, as observed by its builder.
@@ -4567,6 +4612,7 @@ struct ReducedProfile {
     lu_shape: LuShape,
     lu_updates: LuUpdates,
     fallbacks: FallbackCounts,
+    recovery: ReducedRecovery,
     ax_lumped_caps: Option<(usize, usize)>,
     timings: crate::profiling::StageTimings,
     phases: condense::ReducePhaseStats,
@@ -4642,6 +4688,10 @@ impl ReducedProfile {
         p.schur_solve_ns += new.schur_solve_ns - old.schur_solve_ns;
         p.assemble_red_ns += new.assemble_red_ns - old.assemble_red_ns;
         p.expand_ns += new.expand_ns - old.expand_ns;
+        p.interior_refine_attempts +=
+            new.interior_refine_attempts - old.interior_refine_attempts;
+        p.interior_refine_recovered +=
+            new.interior_refine_recovered - old.interior_refine_recovered;
         self.timings.reduce_gather_s = p.gather_b_ns as f64 * 1e-9;
         self.timings.reduce_rhs_s = p.rhs_solve_ns as f64 * 1e-9;
         self.timings.reduce_schur_s = p.schur_solve_ns as f64 * 1e-9;
@@ -4708,6 +4758,13 @@ impl ReducedProfile {
             "profile frozen_endpoint_attempts={} frozen_endpoint_failed={}",
             self.frozen_endpoint_attempts, self.frozen_endpoint_failed,
         );
+        let _ = writeln!(std::io::stderr(),
+            "profile reduced_recovery frozen_expand_fallback={} exact_retry_succeeded={}",
+            self.recovery.frozen_expand_fallback, self.recovery.exact_retry_succeeded,
+        );
+        if let Some(line) = self.recovery.latch_line() {
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
         let counts = &self.fallbacks;
         if *counts != FallbackCounts::default() {
             let _ = writeln!(std::io::stderr(),
@@ -4721,9 +4778,10 @@ impl ReducedProfile {
                 continue;
             }
             let _ = writeln!(std::io::stderr(),
-                "profile ReducePhaseStats cache_hits={} cache_misses={} fallbacks={} rhs_reductions={} endpoint_expansions={} gather_b_ns={} rhs_solve_ns={} schur_solve_ns={} assemble_red_ns={} expand_ns={}",
+                "profile ReducePhaseStats cache_hits={} cache_misses={} fallbacks={} rhs_reductions={} endpoint_expansions={} gather_b_ns={} rhs_solve_ns={} schur_solve_ns={} assemble_red_ns={} expand_ns={} interior_refine_attempts={} interior_refine_recovered={}",
                 p.cache_hits, p.cache_misses, p.fallbacks, p.rhs_reductions, p.endpoint_expansions,
                 p.gather_b_ns, p.rhs_solve_ns, p.schur_solve_ns, p.assemble_red_ns, p.expand_ns,
+                p.interior_refine_attempts, p.interior_refine_recovered,
             );
         }
         let _ = writeln!(std::io::stderr(), "profile TralBlockActivityStats active_blocks={} latent_blocks={} active_osdi={} latent_osdi={}",
@@ -6930,7 +6988,16 @@ impl ReducedNewton {
         let skipped = (self.scratch.probe_anchor_hits != 0 || native.has_latent())
             .then(|| native.pool.lock().unwrap().native_snapshot());
         self.advance(1., true);
-        let (balance, _) = self.sample_endpoint(circuit, w, t, k, stage, true)?;
+        let balance = match self.sample_endpoint(circuit, w, t, k, stage, true) {
+            Ok((balance, _)) => balance,
+            // The expansion precedes every device callback. The live tangent
+            // moves to another boundary, whose interior may still resolve.
+            Err(ReducedFailure::ExpandAssemble) => {
+                w.reduced_recovery.frozen_expand_fallback += 1;
+                None
+            }
+            Err(e) => return Err(e),
+        };
         if balance.is_none() {
             if let Some(image) = skipped {
                 w.native
@@ -7759,6 +7826,7 @@ impl Circuit {
             match result {
                 Ok(stage) => {
                     w.reduced_failures = 0;
+                    w.reduced_recovery.exact_retry_succeeded += u64::from(exact_retry);
                     // Checkpoints omit the retry decision. A successful
                     // exact retry must leave the next stage cold on both paths.
                     if exact_retry {
@@ -7821,6 +7889,13 @@ impl Circuit {
                         }
                     }
                     w.timing.condense_fallbacks += 1;
+                    let latch = ReducedLatch {
+                        cause: cause.name(),
+                        k,
+                        eta: matches!(cause, ReducedFailure::ExpandAssemble)
+                            .then(|| reduced.assembler.as_ref()?.rejected_solve())
+                            .flatten(),
+                    };
                     // Retry the original stage once with all boundary stamps.
                     // Discard every symbolic slot, chord and rank memo together.
                     if !reduced.dropped_caps.is_empty() {
@@ -7835,6 +7910,9 @@ impl Circuit {
                     // The next stage would rebuild the plan from scratch. Stop
                     // paying for that once a second stage in a row has failed.
                     w.record_reduced_failure();
+                    if w.reduced_failures == REDUCED_FAILURE_LIMIT {
+                        w.reduced_recovery.first_latch.get_or_insert(latch);
+                    }
                     return Ok(None);
                 }
             }
@@ -8782,6 +8860,7 @@ struct Workspace {
     // Last observed partition, kept after the plan itself is dropped.
     reduced_shape: Option<ReducedShape>,
     reduced_profile: Option<Box<ReducedProfile>>,
+    reduced_recovery: ReducedRecovery,
     reduced_native_passes: u64,
     reduced_trial: Option<(Option<TralImage>, f64)>,
     reduced_entry_image: Option<ReducedEntryImage>,
@@ -9306,6 +9385,7 @@ impl Workspace {
             reduced_failures: 0,
             reduced_shape: None,
             reduced_profile: None,
+            reduced_recovery: ReducedRecovery::default(),
             reduced_native_passes: 0,
             reduced_trial: None,
             reduced_entry_image: None,
@@ -11728,7 +11808,9 @@ impl Circuit {
         let full_phases = None;
         if w.reduced_profile.as_ref().is_some_and(|p| p.pending) {
             let observed = (w.reduced_shape, w.observe_lu());
+            let recovery = w.reduced_recovery;
             let profile = w.reduced_profile.as_mut().unwrap();
+            profile.recovery = recovery;
             (profile.shape, (profile.lu_shape, profile.lu_updates)) = observed;
             profile.report(full_phases);
         }
@@ -11763,6 +11845,7 @@ impl Circuit {
         w.reduced_trial = None;
         w.reduced_native_passes = 0;
         w.reduced_profile = None;
+        w.reduced_recovery = ReducedRecovery::default();
         w.probe_cache = None;
         w.jacobian_cache = None;
         if let Some(n) = &mut w.native {

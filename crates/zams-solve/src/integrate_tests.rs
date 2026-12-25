@@ -3883,16 +3883,16 @@ fn mx_configured_gear_policy() -> Result<()> {
     };
     // Pre-experiment hashes cover every accepted time and state bit
     // through eight steps, including the first nonuniform DD3 stencils.
-    // Reduced checkpoint parameters include PBORDER3 and the LDL fingerprint.
+    // Reduced checkpoint parameters include PBORDER4 and the LDL fingerprint.
     use Method::{Gear2, SpiceTrap};
     let ax = Some(crate::ReducedPreset::Ax);
     for (method, preset, trajectory, params) in [
         (Gear2, None, 0x3a0ded0a093de90c, 0x4522044ee7ca06cd),
-        (Gear2, ax, 0x4da6aa7f5eee3526, 0xcf1cb8204e43c026),
-        (Gear2, mx, 0x4da6aa7f5eee3526, 0xcf1cb8204e43c026),
+        (Gear2, ax, 0x4da6aa7f5eee3526, 0xea5715a4acc9ca4b),
+        (Gear2, mx, 0x4da6aa7f5eee3526, 0xea5715a4acc9ca4b),
         (SpiceTrap, None, 0xd8c3f707a20183ff, 0xf3117930bfc6a97e),
-        (SpiceTrap, ax, 0xd8c3f707a20183ff, 0xd7ecc9378ebf5351),
-        (SpiceTrap, mx, 0xd8c3f707a20183ff, 0xd7ecc9378ebf5351),
+        (SpiceTrap, ax, 0xd8c3f707a20183ff, 0x699cb264283e26f8),
+        (SpiceTrap, mx, 0xd8c3f707a20183ff, 0x699cb264283e26f8),
     ] {
         let mut c = crate::parse_netlist("R1 p 0 1\nC1 p 0 1\n.ic V(p)=1")?;
         c.set_reduced_preset(preset);

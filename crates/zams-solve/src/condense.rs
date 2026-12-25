@@ -31,6 +31,10 @@ pub struct ReducePhaseStats {
     pub schur_solve_ns: u64,
     pub assemble_red_ns: u64,
     pub expand_ns: u64,
+    /// Interior solves above the residual limit, and those that iterative
+    /// refinement brought back under it.
+    pub interior_refine_attempts: u64,
+    pub interior_refine_recovered: u64,
 }
 
 // Specialize away the clock and accumulation on the ordinary solve path.

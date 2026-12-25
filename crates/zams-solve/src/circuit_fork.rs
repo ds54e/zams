@@ -363,6 +363,7 @@ impl Circuit {
         w.reduced_trial = None;
         w.reduced_native_passes = 0;
         w.reduced_profile = None;
+        w.reduced_recovery = Default::default();
         w.workers = osdi_workers.max(1);
         if let Some(native) = &mut w.native {
             native.discard_trial();

@@ -830,6 +830,113 @@ fn frozen_private_endpoint_skips_large_steps_and_refactors_after_failure() -> Re
 }
 
 #[test]
+fn frozen_expansion_failure_rolls_back_to_the_live_tangent() -> Result<()> {
+    // As above, plus a passive row for the endpoint to expand.
+    let mut b = CircuitBuilder::with_mock_model("series2")?;
+    b.set_newton_tolerances(1e-6, 5e-12, 1e-4)?;
+    let [pin, mid] = ["pin", "mid"].map(|name| b.node(name));
+    b.add_osdi_instance("series", &[], &[], &[], &[pin, GROUND], 27.)?;
+    b.diode(pin, GROUND, 2.6e-5, 0.026);
+    b.resistor(pin, mid, 1e9);
+    b.resistor(mid, GROUND, 1e9);
+    let mut c = b.build()?;
+    c.reduced_newton = true;
+    c.chord_depth = 3;
+    let mut zero = vec![0.; c.core.init.len()];
+    let guess = zero.clone();
+    zero[pin.0] = 8e-7;
+    let history = zero;
+    // Count failed expansions from the first endpoint of the stage. Without
+    // one, the frozen endpoint expands and then misses KCL. Both causes must
+    // reach the same live tangent from the same restored iterate.
+    let run = |rejected: u32| -> Result<_> {
+        let c = c.worker_clone()?;
+        {
+            let mut w = c.workspace.lock().unwrap();
+            assert!(w.prepare_reduced(&c));
+            let plan = w.reduced.as_mut().unwrap();
+            plan.assembler.as_mut().unwrap().reject_expansions(rejected);
+        }
+        let mut timings = crate::profiling::StageTimings::default();
+        let stage = timings.measure(|| c.reduced_stage(1., &guess, 1., &history))?;
+        let w = c.workspace.lock().unwrap();
+        let profile = w.reduced_profile.as_ref().unwrap();
+        assert_eq!(profile.frozen_endpoint_attempts, 1);
+        assert_eq!(profile.frozen_endpoint_failed, 1);
+        let recovered = w.reduced_recovery.frozen_expand_fallback;
+        let state = (w.reduced_failures, w.timing.condense_fallbacks);
+        Ok((stage, recovered, state))
+    };
+    let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let (natural, recovered, state) = run(0)?;
+    let (x, report) = natural.unwrap();
+    assert_eq!((recovered, state), (0, (0, 0)));
+    let (rolled_back, recovered, state) = run(1)?;
+    let (y, retried) = rolled_back.unwrap();
+    assert_eq!((recovered, state), (1, (0, 0)));
+    assert!(retried.balance.is_some() && !retried.metrics.reused_factor);
+    assert_eq!(retried.iterations, report.iterations);
+    assert_eq!(bits(&y), bits(&x));
+    // The live endpoint fails too. That is an ordinary reduced failure.
+    let (stage, recovered, state) = run(2)?;
+    assert!(stage.is_none());
+    assert_eq!((recovered, state), (1, (1, 1)));
+
+    // The probe itself returns every packed vector.
+    c.reduced_stage(1., &guess, 1., &history)?.unwrap();
+    let mut w = c.workspace.lock().unwrap();
+    let mut plan = w.reduced.take().unwrap();
+    plan.y.resize(guess.len(), 0.);
+    for (i, v) in plan.next_xb.iter_mut().enumerate() {
+        *v = 1e-3 * (i + 1) as f64;
+    }
+    for (i, v) in plan.private_dx.iter_mut().enumerate() {
+        *v = 2e-3 * (i + 1) as f64;
+    }
+    let image = |plan: &ReducedNewton| {
+        [&plan.xb, &plan.next_xb, &plan.private_x, &plan.private_dx].map(|v| bits(v))
+    };
+    let before = image(&plan);
+    assert!(!plan.private_x.is_empty() && before[0] != before[1]);
+    plan.assembler.as_mut().unwrap().reject_expansions(1);
+    let stage = ReducedHistory {
+        rhs: &history,
+        iteration: &[],
+    };
+    let probe = plan.try_frozen_endpoint(&c, &mut w, 1., 1., stage);
+    assert!(matches!(probe, Ok(None)));
+    assert_eq!(image(&plan), before);
+    assert_eq!(w.reduced_failures, 0);
+    Ok(())
+}
+
+#[test]
+fn exact_retry_success_is_counted_without_a_latch() -> Result<()> {
+    let mut b = CircuitBuilder::new();
+    let [p, q] = ["p", "q"].map(|name| b.node(name));
+    for n in [p, q] {
+        b.current(GROUND, n, Source::Dc(0.));
+        b.resistor(n, GROUND, 1.);
+        b.capacitor(n, GROUND, 1.);
+    }
+    b.capacitor(p, q, 1. / 1024.);
+    let mut c = b.build()?;
+    c.reduced_newton = true;
+    let stage = || c.reduced_stage(0., &[0.; 2], 1., &[1., -1.]);
+    stage()?.unwrap();
+    assert_eq!(
+        c.workspace.lock().unwrap().reduced_recovery,
+        ReducedRecovery::default()
+    );
+    c.workspace.lock().unwrap().reduced.as_mut().unwrap().row_norms[0][0] = f64::INFINITY;
+    stage()?.unwrap();
+    let w = c.workspace.lock().unwrap();
+    assert_eq!(w.reduced_recovery.exact_retry_succeeded, 1);
+    assert_eq!(w.reduced_recovery.first_latch, None);
+    Ok(())
+}
+
+#[test]
 fn shamanskii_terminal_probe_certifies_without_another_jacobian() -> Result<()> {
     let mut b = CircuitBuilder::with_mock_model("quadratic")?;
     let [pin, passive] = ["pin", "passive"].map(|name| b.node(name));
@@ -2918,6 +3025,8 @@ fn repeated_reduced_fallbacks_latch_without_changing_bits() -> Result<()> {
         new.circuit.workspace.lock().unwrap().reduced_ineligible,
         Some("reduced_fallback_latched")
     );
+    let latch = new.circuit.workspace.lock().unwrap().reduced_recovery.first_latch;
+    assert_eq!(latch.map(|l| (l.cause, l.eta)), Some(("rank", None)));
     // Each failed stage factored the reduced matrix before giving up.
     assert_eq!(old_factors - new_factors, stages - 2);
 
