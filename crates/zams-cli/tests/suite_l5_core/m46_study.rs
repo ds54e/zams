@@ -1261,3 +1261,40 @@ fn trim_mixed_result_keeps_later_corners_and_is_repeatable() {
     let text = std::str::from_utf8(&table.stdout).unwrap();
     assert!(text.contains("ss\t10\t") && text.contains("ff\t7\t"));
 }
+
+#[test]
+fn trim_saturates_at_last_reachable_code() {
+    let c = Case::new();
+    c.write("dac.sp", TRIM_DAC);
+    c.write(
+        "p.json",
+        r#"{"deck":"dac.sp","analysis":"op","probe":"v(vref)","code_param":"trim_code",
+    "code_min":0,"code_max":8,"code_step":3,"target":1.5,"tol":0.01}"#,
+    );
+    let out = c.check(&["study", "trim", "p.json", "--json"], 1);
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let row = &report["summary"]["corners"].array()[0];
+    assert_eq!(row["best_code"].number(), 6.);
+    assert!(matches!(row["saturated"], Json::True));
+}
+
+#[test]
+fn trim_reports_failed_operating_point_as_execution_error() {
+    let c = Case::new();
+    // The current out of vref is always positive, so no DC solution exists.
+    c.write(
+        "dac.sp",
+        "no solution\n.param trim_code=0\nB1 vref 0 I=1+exp(v(vref))+trim_code\n.end\n",
+    );
+    c.write(
+        "p.json",
+        r#"{"deck":"dac.sp","analysis":"op","probe":"v(vref)","code_param":"trim_code",
+    "code_min":0,"code_max":3,"target":1,"tol":0.01}"#,
+    );
+    let out = c.check(&["study", "trim", "p.json"], 4);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("trim corner \"nominal\": code 0: "),
+        "{error}"
+    );
+}

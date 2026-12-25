@@ -17,7 +17,7 @@ Deck paths are relative to the plan. Use op or dc (at the sweep start).
 Omit corners for nominal. Up to 512 corners and 4096 codes, default step 1.
 Binary search (default) requires a strictly monotone response in either direction.
 Only sampled steps are checked. Use exhaustive for arbitrary responses.
-Ties favor the lower code. Exit 1 if any absolute error exceeds tol."#;
+Ties favor the lower code. Exit 1 if any absolute error exceeds tol, 4 if an operating point fails."#;
 
 fn read_plan(path: &Path) -> Result<String> {
     const LIMIT: u64 = 16 << 20;
@@ -201,6 +201,11 @@ impl Plan {
         })
     }
 
+    /// The last code on the grid, below `max` unless `step` divides the range.
+    fn top(&self) -> i64 {
+        self.min + (self.max - self.min) / self.step * self.step
+    }
+
     fn measure(&self, corner: &Corner, code: i64) -> Result<f64> {
         let mut flags = Flags::new();
         if let Some(t) = corner.temp {
@@ -230,7 +235,8 @@ impl Plan {
         let pair = deck.resolve_pair(&self.probe, &circuit)?;
         let state = deck
             .resistances(&circuit)?
-            .operating_point(&mut circuit, 0., None, None)?;
+            .operating_point(&mut circuit, 0., None, None)
+            .map_err(outcome::execution)?;
         deck.check_swept_bias(&circuit, &state)?;
         Ok(crate::probe_core::voltage_difference(&state, pair))
     }
@@ -295,6 +301,16 @@ impl Plan {
     }
 }
 
+/// Prefix an error, keeping the exit class of a failed solve.
+fn context(prefix: String, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    exit_class(e.as_ref()).error(format!("{prefix}: {e}"))
+}
+
+fn exit_class(e: &(dyn std::error::Error + 'static)) -> Exit {
+    e.downcast_ref::<outcome::CliError>()
+        .map_or(Exit::Input, |e| e.0)
+}
+
 fn evaluate(path: &Path) -> Result<()> {
     let plan = Plan::parse(&read_plan(path)?, path.parent().ok_or("invalid plan path")?)?;
     if !plan.deck.is_file() {
@@ -305,9 +321,9 @@ fn evaluate(path: &Path) -> Result<()> {
         let (best, evals) = plan
             .search(|code| {
                 plan.measure(c, code)
-                    .map_err(|e| format!("code {code}: {e}").into())
+                    .map_err(|e| context(format!("code {code}"), e))
             })
-            .map_err(|e| format!("trim corner {:?}: {e}", c.name))?;
+            .map_err(|e| context(format!("trim corner {:?}", c.name), e))?;
         results.push((&c.name, best, evals));
     }
     let total = results.len();
@@ -333,7 +349,7 @@ fn evaluate(path: &Path) -> Result<()> {
     ) in results
     {
         let within = error.abs() <= plan.tol;
-        let saturated = !within && (code == plan.min || code == plan.max);
+        let saturated = !within && (code == plan.min || code == plan.top());
         passed += usize::from(within);
         saturated_count += usize::from(saturated);
         worst = worst.max(error.abs());
@@ -371,7 +387,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     } else if path.starts_with('-') || path.is_empty() {
         return Err(Exit::Usage.error(HELP));
     } else {
-        evaluate(Path::new(path)).map_err(outcome::input)?;
+        evaluate(Path::new(path)).map_err(|e| exit_class(e.as_ref()).error(e))?;
     }
     Ok(ExitCode::SUCCESS)
 }
