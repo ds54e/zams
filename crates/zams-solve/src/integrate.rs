@@ -606,6 +606,106 @@ pub struct RingingProfile {
     pub ring_seeded: u64,
 }
 
+/// Signed charge drift on one assembled storage equation, in coulombs
+/// (or the declared storage units for a scalar integrator).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChargeError {
+    pub node: Node,
+    pub sum: f64,
+    /// Kahan rounding error subtracted from the next increment.
+    pub comp: f64,
+    /// Change on the last accepted interval, including Gear history.
+    pub increment: f64,
+}
+
+/// Signed defects of the accepted equations F + k Q - history. These
+/// measure solve residuals, not the integration method's truncation error.
+/// Neither Newton nor the step controller reads these sums.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChargeLedger {
+    pub steps: u64,
+    pub rows: Vec<ChargeError>,
+}
+
+impl ChargeLedger {
+    pub fn get(&self, node: Node) -> Option<&ChargeError> {
+        self.rows
+            .binary_search_by_key(&node, |r| r.node)
+            .ok()
+            .map(|i| &self.rows[i])
+    }
+
+    fn new(c: &Circuit) -> Self {
+        let mut meyer = vec![false; c.physical_unknowns()];
+        if c.has_meyer_gates() {
+            // stamp_meyer allocates three consecutive private rate rows.
+            // Each declares two nonconserving entries (gate and pin) and
+            // the same roundoff allowance. A charge tolerance alone can
+            // also belong to a real storage node.
+            for entries in c.charge_connections().windows(6) {
+                let Node(i) = entries[0].0;
+                if i.saturating_add(3) <= meyer.len()
+                    && c.absolute_charge_tolerance(i) > 0.
+                    && entries.iter().enumerate().all(|(j, &pair)| {
+                        pair == (Node(i + j / 2), crate::GROUND)
+                            && c.absolute_charge_tolerance(i + j / 2)
+                                == c.absolute_charge_tolerance(i)
+                    })
+                {
+                    meyer[i..i + 3].fill(true);
+                }
+            }
+            // A private rate has no external voltage name.
+            for (_, Node(i)) in c.named_nodes() {
+                if let Some(rate) = meyer.get_mut(i) {
+                    *rate = false;
+                }
+            }
+        }
+        let rows = (0..c.physical_unknowns())
+            .filter(|&i| {
+                c.has_charge_storage(i)
+                    && HistoryTolerance::electrical(c, i)
+                    && !c.is_osdi_flow_unknown(i)
+                    && !(meyer[i] && c.device_storage(i))
+            })
+            .map(|i| ChargeError {
+                node: Node(i),
+                sum: 0.,
+                comp: 0.,
+                increment: 0.,
+            })
+            .collect();
+        Self { steps: 0, rows }
+    }
+
+    fn commit(&mut self, method: Method, h: f64, previous_h: f64, residuals: &[[f64; 2]]) {
+        debug_assert_eq!(self.rows.len(), residuals.len());
+        for (row, &[mid, end]) in self.rows.iter_mut().zip(residuals) {
+            row.increment = match method {
+                Method::BackwardEuler => h * end,
+                Method::SpiceTrap | Method::Trapezoidal => (h / 2.) * end,
+                Method::TrBdf2 => {
+                    let k = 2. / (GAMMA * h);
+                    let w = 1. / (GAMMA * (2. - GAMMA));
+                    (w * mid + end) / k
+                }
+                Method::Gear2 => {
+                    // k d_n - back d_{n-1} = r_n. Summing r_n/k alone
+                    // misses propagation of the preceding increment.
+                    let (k, back) = gear_coefficients(h, previous_h);
+                    (end + back * row.increment) / k
+                }
+            };
+            let y = row.increment - row.comp;
+            let next = row.sum + y;
+            row.comp = (next - row.sum) - y;
+            row.sum = next;
+        }
+        self.steps += 1;
+    }
+}
+
 // Preserve the first tie, including the first NaN, which outranks any number.
 fn worst_defect(worst: (usize, f64), next: (usize, f64)) -> (usize, f64) {
     if next.1 > worst.1 || (next.1.is_nan() && !worst.1.is_nan()) {
@@ -615,10 +715,15 @@ fn worst_defect(worst: (usize, f64), next: (usize, f64)) -> (usize, f64) {
     }
 }
 
-// Private to this simulator. No snapshot or replay inherits work in progress.
-// Every buffer is overwritten before use, including after a failed trial.
+// No snapshot or replay inherits work in progress. Trial buffers are
+// overwritten before use, including after a failed trial.
 #[derive(Debug, Default)]
 struct TrialScratch {
+    // Only the committed ledger is shared with in-memory snapshots.
+    ledger: Option<SnapshotData<ChargeLedger>>,
+    // Physical RHS, then signed residual, for the TR stage and endpoint.
+    charge_defects: Vec<[f64; 2]>,
+    mid_charge: Vec<f64>,
     hash_worker: Option<std::sync::mpsc::SyncSender<HashJob>>,
     tral_components: Option<TralComponents>,
     history_tolerances: Option<HistoryTolerances>,
@@ -1377,6 +1482,7 @@ pub(crate) struct BypassSnapshot {
 
 /// Accepted numerical state and pending events for replay on the originating simulator.
 pub struct SimSnapshot {
+    ledger: Option<SnapshotData<ChargeLedger>>,
     run_inputs: Option<Arc<crate::circuit::RunInputs>>,
     floating_jump: Option<f64>,
     bypass_bank: Option<Arc<BypassSnapshot>>,
@@ -2064,6 +2170,7 @@ impl Simulator {
     pub fn snapshot(&self) -> Result<Arc<SimSnapshot>> {
         let sample = self.current_sample()?;
         Ok(Arc::new(SimSnapshot {
+            ledger: self.scratch.ledger.clone(),
             run_inputs: self.circuit.run_inputs.clone(),
             floating_jump: self.circuit.floating_jump,
             bypass_bank: self.circuit.snapshot_bypass(),
@@ -2129,6 +2236,7 @@ impl Simulator {
         self.reports.clone_from(&s.reports);
         self.current_probes.clone_from(&s.probes);
         self.stats.clone_from(&s.stats);
+        self.scratch.ledger.clone_from(&s.ledger);
         self.controller.clone_from(&s.controller);
         self.scratch.accepted_dd3.clear();
         self.trajectory_hash = s.trajectory_hash;
@@ -2218,7 +2326,10 @@ impl Simulator {
         }
         Ok(Self {
             tangent_scope: TangentScope::for_circuit(&circuit),
-            scratch: TrialScratch::default(),
+            scratch: TrialScratch {
+                ledger: s.ledger.clone(),
+                ..Default::default()
+            },
             lineage: self.lineage.clone(),
             uic_warnings: Vec::new(),
             norton: s.norton.clone(),
@@ -2482,6 +2593,17 @@ impl Simulator {
 
     pub fn ringing_profile(&self) -> RingingProfile {
         self.scratch.ringing_profile
+    }
+
+    /// Start a fresh charge diagnostic at the current accepted state.
+    /// Disabled by default and on portable or disk restart.
+    pub fn enable_charge_ledger(&mut self) {
+        self.scratch.ledger = Some(ChargeLedger::new(&self.circuit).into());
+    }
+
+    /// Accepted steps since the diagnostic was enabled, in MNA row order.
+    pub fn charge_ledger(&self) -> Option<&ChargeLedger> {
+        self.scratch.ledger.as_deref()
     }
 
     pub fn tral_stats(&self) -> crate::TralStats {
@@ -4519,6 +4641,11 @@ impl Simulator {
         }
         use StageRole::{Auxiliary, Endpoint, Intermediate};
         let recording = self.flight_record.enabled();
+        let ledger = scratch.ledger.as_deref();
+        let defects = &mut scratch.charge_defects;
+        if let Some(book) = ledger {
+            defects.resize(book.rows.len(), [0.; 2]);
+        }
         scratch.stage_defect = (0, 0.);
         let mut final_k = None;
         let final_history = &mut scratch.defect_history;
@@ -4531,6 +4658,17 @@ impl Simulator {
                          weight: f64,
                          factors: &mut Option<_>| {
             c.feedthrough_history(time, k, history);
+            let mut project = |rhs: &mut [f64], current: &[f64]| {
+                // A floating group's summed KCL replaces one physical RHS.
+                // Save the individual plate equation before that projection.
+                if let Some(book) = ledger.filter(|_| !matches!(role, Auxiliary)) {
+                    let slot = usize::from(matches!(role, Endpoint));
+                    for (row, r) in book.rows.iter().zip(defects.iter_mut()) {
+                        r[slot] = rhs[row.node.0];
+                    }
+                }
+                c.project_floating_history(rhs, current);
+            };
             if let Some(cell) = cell {
                 for (row, (rhs, &i)) in history.iter_mut().zip(cell.current.iter()).enumerate() {
                     // Trap integrates both endpoint currents on storage rows.
@@ -4543,7 +4681,7 @@ impl Simulator {
                         *rhs = i;
                     }
                 }
-                c.project_floating_history(history, &cell.current);
+                project(history, &cell.current);
             } else if matches!(method, Method::SpiceTrap | Method::Gear2)
                 && self.config.noise_seed().is_some()
             {
@@ -4566,10 +4704,12 @@ impl Simulator {
                     for (b, i) in history.iter_mut().zip(noise.iter()) {
                         *b += i;
                     }
-                    c.project_floating_history(history, noise);
+                    project(history, noise);
+                } else {
+                    project(history, &[]);
                 }
             } else {
-                c.project_floating_history(history, &[]);
+                project(history, &[]);
             }
             // A noise cell replaces the RHS of algebraic rows, so add this last.
             if self.config.adaptive && matches!(role, Auxiliary) {
@@ -4577,9 +4717,11 @@ impl Simulator {
                     channel.correct_midpoint_rhs(time, end, history);
                 }
             }
-            if recording && matches!(role, Endpoint) {
+            if (recording || ledger.is_some()) && matches!(role, Endpoint) {
                 final_k = Some(k);
-                refill(final_history, history.iter().copied());
+                if recording {
+                    refill(final_history, history.iter().copied());
+                }
             }
             let (circuit, guess) = match &startup {
                 Some((circuit, guess)) => (circuit, guess.as_slice()),
@@ -4850,7 +4992,28 @@ impl Simulator {
                 let weight = 1. / (GAMMA * (2. - GAMMA));
                 sampled_midpoint = c.traits().osdi && self.config.adaptive && !with_history;
                 let combine = |i: usize, m| k * (q[i] + weight * (m - q[i]));
-                if let Some(plan) = linear_charge {
+                if ledger.is_some() {
+                    // Retain the actual TR sample before the BDF fold.
+                    // Inverting the rounded history loses the defect itself.
+                    let qm = &mut scratch.mid_charge;
+                    qm.resize(history.len(), 0.);
+                    if let Some(plan) = linear_charge {
+                        plan.map_into(&mid, qm, -0., |_, m| m)?;
+                        c.flow_into(tm, &mid, &mut scratch.residual)?;
+                    } else {
+                        c.stage_history(
+                            tm,
+                            &mid,
+                            report,
+                            qm,
+                            Some(&mut scratch.residual),
+                            |_, m| m,
+                        )?;
+                    }
+                    for (i, dst) in history.iter_mut().enumerate() {
+                        *dst = combine(i, qm[i]);
+                    }
+                } else if let Some(plan) = linear_charge {
                     // Both samples are -0 on an empty row. Their difference
                     // is +0, as is the sum before multiplication by k.
                     plan.map_into(&mid, history, k * 0., combine)?;
@@ -5191,7 +5354,18 @@ impl Simulator {
         } else {
             c.sample_endpoint_into(end, &last, report, charge_control, endpoint)?;
         }
-        if let Some(k) = final_k {
+        if let (Some(book), Some(k)) = (ledger, final_k) {
+            // Same signed equation as the flight record, before recovery of
+            // prescribed currents or replacement by a post-event right limit.
+            for (row, [rm, re]) in book.rows.iter().zip(defects) {
+                let i = row.node.0;
+                if method == Method::TrBdf2 {
+                    *rm = scratch.residual.r[i] + (k * scratch.mid_charge[i] - *rm);
+                }
+                *re = endpoint.flow[i] + (k * endpoint.charge[i] - *re);
+            }
+        }
+        if let Some(k) = final_k.filter(|_| recording) {
             // Rows keep their own units. Ties go to the first unknown.
             scratch.stage_defect = endpoint
                 .flow
@@ -7236,6 +7410,14 @@ impl Simulator {
                 scratch.last_gear = step_method == Method::Gear2;
             }
             self.stats.accepted += 1;
+            if let Some(ledger) = &mut scratch.ledger {
+                let previous_h = self
+                    .controller
+                    .previous
+                    .as_ref()
+                    .map_or(0., |prev| s.start - prev.time);
+                ledger.commit(s.method, h, previous_h, &scratch.charge_defects);
+            }
             self.stats.min_accepted = self.stats.min_accepted.min(h);
             self.stats.last_lte = err;
             self.stats.last_linear = metrics;
@@ -7613,6 +7795,264 @@ mod step_ladder;
 #[cfg(test)]
 #[path = "integrate_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod charge_ledger_tests {
+    use super::*;
+    use crate::{CircuitBuilder, Source, GROUND};
+
+    #[test]
+    fn signed_stage_weights_gear_memory_and_kahan_carry() -> Result<()> {
+        let c = crate::parse_netlist("C1 n 0 1")?;
+        let mut book = ChargeLedger::new(&c);
+        let mut add = |method, h, prev, mid, end| {
+            book.commit(method, h, prev, &[[mid, end]]);
+            book.rows[0]
+        };
+        let large = (1_u64 << 53) as f64;
+        add(Method::BackwardEuler, 1., 0., f64::NAN, large);
+        assert_eq!(add(Method::SpiceTrap, 0.5, 0., f64::NAN, 4.).comp, -1.);
+        add(Method::Trapezoidal, 1., 0., f64::NAN, 2.);
+        assert_eq!(add(Method::BackwardEuler, 1., 0., 0., -large).sum, 2.);
+        add(Method::BackwardEuler, 1., 0., 0., 1.);
+        // h/h_prev = 2 gives k = 5/6 and back = 2/3.
+        assert_eq!(add(Method::Gear2, 2., 1., 0., 1.).increment, 2.);
+        // The prior defect propagates even with zero new residual.
+        assert_eq!(add(Method::Gear2, 1., 2., 0., 0.).increment, 0.25);
+        let tr = add(Method::TrBdf2, 2., 0., 1., -1.);
+        assert!((tr.increment - (1. / (2. - GAMMA) - GAMMA)).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn monitors_shared_plates_and_integrators_but_skips_flux_and_meyer_rates() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [a, b_pin, gate] = ["a", "b", "gate"].map(|name| b.node(name));
+        b.capacitor(a, b_pin, 1e-12);
+        b.capacitor(a, GROUND, 2e-12);
+        b.nonlinear_capacitor(crate::NonlinearCapacitor::new(a, GROUND, 1e-12, 1e-12));
+        b.charge_atol(a, 1e-24);
+        b.voltage(gate, GROUND, Source::Dc(1.));
+        b.inductor(a, GROUND, 1e-6);
+        let state = b.aux_unknown();
+        b.capacitor(state, GROUND, 1.);
+        b.charge_atol(state, 1e-12);
+        let mut mos = crate::Mos1::level1(crate::MosType::Nmos, [a, gate, GROUND, GROUND]);
+        mos.cox = 1e-3;
+        let rates = mos.stamp_meyer(&mut b, 27., Default::default())?;
+        b.named_mos1_at("m1", mos, 27., Some(rates), 0, [0; 2]);
+        let c = b.build()?;
+        assert!(c.has_meyer_gates() && c.integrator_storage(state.0));
+        let book = ChargeLedger::new(&c);
+        assert_eq!(
+            book.rows.iter().map(|r| r.node).collect::<Vec<_>>(),
+            [a, b_pin, state]
+        );
+        Ok(())
+    }
+
+    fn same_step(a: &mut Simulator, b: &mut Simulator, end: f64) -> Result<DenseStep> {
+        let left = a.step(end)?.0;
+        let right = b.step(end)?.0;
+        assert_eq!(left.method, right.method);
+        let bits = |s: &DenseStep, sim: &Simulator| {
+            [
+                s.start,
+                s.middle,
+                s.end,
+                sim.stats.last_lte,
+                sim.controller.next_h,
+            ]
+            .iter()
+            .chain(s.first.iter())
+            .chain(&s.stage)
+            .chain(s.last.iter())
+            .chain(sim.accepted_charge())
+            .chain(sim.accepted_qdot())
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(bits(&left, a), bits(&right, b));
+        assert_eq!(a.stats.rejected, b.stats.rejected);
+        assert_eq!(a.trajectory_hash, b.trajectory_hash);
+        assert_eq!(b.charge_ledger().unwrap().steps, a.stats.accepted);
+        Ok(left)
+    }
+
+    #[test]
+    fn all_methods_measure_real_residuals_at_zero_ulp_on_a_variable_mesh() -> Result<()> {
+        // Q = V, F = V - t. Reconstruct the two stage equations independently
+        // from the uninstrumented trajectory, including the BE startup.
+        let c = crate::parse_netlist("I1 0 a PWL(0 0 2 2)\nC1 a 0 1\nR1 a 0 1")?;
+        let node = c.node("a").unwrap();
+        for method in [
+            Method::BackwardEuler,
+            Method::Trapezoidal,
+            Method::SpiceTrap,
+            Method::TrBdf2,
+            Method::Gear2,
+        ] {
+            let config = Config {
+                method,
+                adaptive: false,
+                initial_step: 0.25,
+                max_step: 0.25,
+                ..Default::default()
+            };
+            let mut plain = Simulator::new(c.worker_clone()?, config.clone(), vec![], true)?;
+            let mut measured = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            assert!(plain.charge_ledger().is_none());
+            measured.enable_charge_ledger();
+            let (mut prev_h, mut prev_q, mut change) = (0., 0., 0.);
+            let mut nonzero = false;
+            for end in [0.125, 0.375, 0.5, 0.6875, 0.9375, 1., 1.125] {
+                let s = same_step(&mut plain, &mut measured, end)?;
+                let h = s.end - s.start;
+                let q = s.first[node.0];
+                let f = q - s.start;
+                let x = s.last[node.0];
+                let r = |k: f64, rhs: f64| (x - s.end) + (k * x - rhs);
+                change = match s.method {
+                    Method::BackwardEuler => h * r(1. / h, q / h),
+                    Method::Trapezoidal | Method::SpiceTrap => h / 2. * r(2. / h, 2. / h * q - f),
+                    Method::Gear2 => {
+                        let (k, back) = gear_coefficients(h, prev_h);
+                        (r(k, k * q + back * (q - prev_q)) + back * change) / k
+                    }
+                    Method::TrBdf2 => {
+                        let k = 2. / (h * GAMMA);
+                        let w = 1. / (GAMMA * (2. - GAMMA));
+                        let m = s.stage[node.0];
+                        let rm = (m - (s.start + h * GAMMA)) + (k * m - (k * q - f));
+                        (w * rm + r(k, k * (q + w * (m - q)))) / k
+                    }
+                };
+                let row = measured.charge_ledger().unwrap().get(node).unwrap();
+                assert_eq!(
+                    row.increment.to_bits(),
+                    change.to_bits(),
+                    "{method:?} at {end}"
+                );
+                nonzero |= change != 0.;
+                (prev_h, prev_q) = (h, q);
+            }
+            assert!(nonzero, "{method:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sub_ulp_current_accumulates_without_feeding_back() -> Result<()> {
+        // A 1 F integrator charged to 1 V. The incoming charge is only
+        // 1/4 ulp per step, but amounts to four ulps over the full run.
+        let current = 4. * f64::EPSILON;
+        let mut b = CircuitBuilder::new();
+        let node = b.node("held");
+        b.capacitor(node, GROUND, 1.);
+        b.ic(node, 1.);
+        b.current(GROUND, node, Source::Dc(current));
+        let c = b.build()?;
+        let config = Config {
+            method: Method::BackwardEuler,
+            adaptive: false,
+            uic: true,
+            initial_step: 0.0625,
+            max_step: 0.0625,
+            ..Default::default()
+        };
+        let mut plain = Simulator::new(c.worker_clone()?, config.clone(), vec![], false)?;
+        let mut measured = Simulator::new(c, config, vec![], false)?;
+        measured.enable_charge_ledger();
+        for i in 1..=16 {
+            same_step(&mut plain, &mut measured, 1.)?;
+            let row = measured.charge_ledger().unwrap().get(node).unwrap();
+            assert_eq!(measured.voltage(node), 1.);
+            assert_eq!(row.sum, -f64::from(i) * current / 16.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn floating_plates_keep_their_own_rhs_after_projection() -> Result<()> {
+        let c = crate::parse_netlist("I1 0 a PWL(0 0 1 1)\nC1 a b 1\nR1 a 0 1\nR2 b 0 1")?;
+        assert!(c.projects_floating_kcl());
+        let config = Config {
+            method: Method::SpiceTrap,
+            adaptive: false,
+            initial_step: 0.125,
+            max_step: 0.125,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], true)?;
+        sim.enable_charge_ledger();
+        sim.advance(1.)?;
+        let ledger = sim.charge_ledger().unwrap();
+        assert_eq!(ledger.rows.len(), 2);
+        assert!(sim.accepted_charge()[0].abs() > 0.1);
+        assert!(ledger.rows.iter().all(|row| row.sum.abs() < 1e-14));
+        Ok(())
+    }
+
+    #[test]
+    fn native_charge_and_mx_trajectories_remain_bit_identical() -> Result<()> {
+        let mut c = CircuitBuilder::mock_rc_ramp(8, true)?;
+        for method in [Method::TrBdf2, Method::SpiceTrap] {
+            let mx = method == Method::SpiceTrap;
+            c.set_reduced_preset(mx.then_some(crate::ReducedPreset::Mx {
+                reference_max_step: 1e-11,
+            }));
+            let config = Config {
+                method,
+                backend: Backend::Sparse,
+                reduced_newton: mx,
+                reduced_step_control: mx,
+                initial_step: 5e-12,
+                max_step: 1e-11,
+                ..Default::default()
+            };
+            let mut plain = Simulator::new(c.worker_clone()?, config.clone(), vec![], true)?;
+            let mut measured = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+            measured.enable_charge_ledger();
+            while plain.time < 1e-10 {
+                same_step(&mut plain, &mut measured, 1e-10)?;
+            }
+            assert_eq!(measured.charge_ledger().unwrap().rows.len(), 8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_trials_do_not_commit_and_snapshot_restores_compensation() -> Result<()> {
+        let c = crate::parse_netlist("I1 0 n PWL(0 0 1 1)\nC1 n 0 1\nR1 n 0 1")?;
+        let config = Config {
+            initial_step: 1.,
+            max_step: 1.,
+            rtol: 1e-6,
+            ..Default::default()
+        };
+        let mut plain = Simulator::new(c.worker_clone()?, config.clone(), vec![], true)?;
+        let mut measured = Simulator::new(c, config, vec![], true)?;
+        measured.enable_charge_ledger();
+        same_step(&mut plain, &mut measured, 1.)?;
+        assert!(measured.stats.lte_rejected > 0);
+        let saved = measured.charge_ledger().unwrap().clone();
+        let mark = measured.snapshot()?;
+        measured
+            .trial(1., Method::TrBdf2, false, false, &[])
+            .map_err(|e| e.cause)?;
+        assert_eq!(measured.charge_ledger(), Some(&saved));
+        while plain.time < 1. {
+            same_step(&mut plain, &mut measured, 1.)?;
+        }
+        let expected = measured.charge_ledger().unwrap().clone();
+        measured.restore(&mark)?;
+        assert_eq!(measured.charge_ledger(), Some(&saved));
+        measured.advance(1.)?;
+        assert_eq!(measured.charge_ledger(), Some(&expected));
+        assert_eq!(plain.trajectory_hash, measured.trajectory_hash);
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod ax_tests {
