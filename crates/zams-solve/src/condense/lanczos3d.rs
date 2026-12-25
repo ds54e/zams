@@ -1,4 +1,4 @@
-//! A zero-frequency block Lanczos RC macro. No transient driver opts in yet.
+//! A zero-frequency block Lanczos RC macro for opt-in reduced Newton.
 //!
 //! Use t = k / k_max and T = k_max C throughout. In the coordinates
 //! v_i = -X v_b + Q u, X = G_ii^-1 G_ib, the Galerkin pencil is
@@ -113,7 +113,12 @@ impl Border {
         if p == 0 || p >= a.dim() {
             return Err(error("invalid block Lanczos port count"));
         }
-        let n = a.dim() - p;
+        Self::selected(a, p, &(0..p).collect::<Vec<_>>())
+    }
+
+    fn selected(a: &Matrix, boundary: usize, ports: &[usize]) -> Result<(Matrix, Self)> {
+        let n = a.dim() - boundary;
+        let p = ports.len();
         let mut ii = Matrix::new(n);
         let mut ib = vec![vec![0.; n]; p];
         let mut bb = vec![vec![0.; p]; p];
@@ -122,14 +127,23 @@ impl Border {
                 if j >= a.dim() || a.get(j, i) != v {
                     return Err(error("asymmetric RC stamp"));
                 }
-                if i < p {
-                    if j < p {
-                        bb[i][j] = v;
+                if v == 0. {
+                    continue;
+                }
+                if i < boundary {
+                    let r = ports
+                        .binary_search(&i)
+                        .map_err(|_| error("missing RC port"))?;
+                    if j < boundary {
+                        let s = ports
+                            .binary_search(&j)
+                            .map_err(|_| error("missing RC port"))?;
+                        bb[r][s] = v;
                     } else {
-                        ib[i][j - p] = v;
+                        ib[r][j - boundary] = v;
                     }
-                } else if j >= p {
-                    ii.add(i - p, j - p, v);
+                } else if j >= boundary {
+                    ii.add(i - boundary, j - boundary, v);
                 }
             }
         }
@@ -289,6 +303,7 @@ impl Factor {
 }
 
 struct Projection {
+    x: Columns,
     e: Columns,
     f: Columns,
     s0: Columns,
@@ -354,6 +369,7 @@ impl Projection {
         times.moments += t.elapsed();
         let capacitive = gb.ib.iter().chain(&gb.bb).flatten().all(|&x| x == 0.);
         Ok(Self {
+            x,
             e,
             f,
             s0,
@@ -633,6 +649,7 @@ impl Panel {
 
 #[derive(Default)]
 struct Basis {
+    transient: bool,
     q: Columns,
     // Only the most recent block of GQ is live.
     gq: Columns,
@@ -684,7 +701,20 @@ impl Basis {
         } else {
             self.y0 = transpose(&r);
         }
-        let gq = columns(rank, w, |j| Ok(a.g.product(&q[j])))?;
+        let mut gq = columns(rank, w, |j| Ok(a.g.product(&q[j])))?;
+        if self.transient && previous > 0 {
+            // Local orthogonality suffices for the transfer-function bound,
+            // but repeated converged Ritz vectors would count a physical
+            // history load more than once. Also remove remote panels here.
+            // As for the local pass, charge the correction to the measured
+            // three-term defect below before attempting certification.
+            let mut cross = gram(&self.q[..previous], &gq, false, w)?;
+            for v in cross.iter_mut().flatten() {
+                *v = -*v;
+            }
+            update(&mut q, &self.q[..previous], &cross, w)?;
+            gq = columns(rank, w, |j| Ok(a.g.product(&q[j])))?;
+        }
         times.orthogonalize += now.elapsed();
         let now = Instant::now();
         let mut z = columns(rank, w, |j| Ok(a.t_product(&q[j])))?;
@@ -1161,6 +1191,7 @@ impl Bounds {
 
 // Real coefficients are inverse step sizes. f_knee is in Hz. With only
 // a real range specified, also cover the same upper angular frequency.
+#[derive(Clone, Debug)]
 pub(crate) struct Band {
     pub(crate) k: RangeInclusive<f64>,
     pub(crate) f_knee: f64,
@@ -1497,7 +1528,31 @@ impl<'a> BlockLanczosModalRc<'a> {
         max_blocks: usize,
         workers: usize,
     ) -> Result<Self> {
-        let band = band.into();
+        Self::project(
+            g_ii,
+            c_ii,
+            g_ib,
+            c_ib,
+            band.into(),
+            tol,
+            max_blocks,
+            workers,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project(
+        g_ii: &'a Matrix,
+        c_ii: &'a Matrix,
+        g_ib: &Border,
+        c_ib: &Border,
+        band: Band,
+        tol: f64,
+        max_blocks: usize,
+        workers: usize,
+        density: Option<(usize, usize)>,
+    ) -> Result<Self> {
         let k_range = band.k.clone();
         let (low, high) = (*k_range.start(), *k_range.end());
         let ports = g_ib.ib.len();
@@ -1536,12 +1591,16 @@ impl<'a> BlockLanczosModalRc<'a> {
         let p = Projection::new(&interior, g_ib, c_ib, &mut times)?;
         psd(p.s0.clone())?;
         let mut b = Basis {
+            transient: density.is_some(),
             terminal: p.f.clone(),
             ..Basis::default()
         };
         let mut panel = Panel::new(&interior, &b.terminal, &mut times)?;
         loop {
             let extended = b.extend(&interior, &p, panel, &mut times)?;
+            if density.is_some_and(|nnz| !LanczosBlock::fits(nnz, ports, b.q.len())) {
+                return Err(error("dense Lanczos projection"));
+            }
             if !extended && b.q.is_empty() {
                 b.start_defect = frob(&p.f);
                 b.terminal.clear();
@@ -1768,15 +1827,337 @@ impl<'a> BlockLanczosModalRc<'a> {
     }
 }
 
+/// A fixed projection per partition. The transient stores *physical* Q and
+/// -flow at accepted endpoints. Apply [I, -X'; 0, U'Q'] to the actual stage
+/// RHS, so modal history has exactly the integrator's stencil, even for
+/// embedded solves, rejected trials, or a cold checkpoint restore.
+///
+/// With z = U' Q' b_i and t = k/high, a BE history gives
+/// z = t (Lambda u_old + Y v_old). Gear adds (back/high) times the
+/// difference of the same expression at the two preceding endpoints
+/// (without t). Trap adds the projected old charge derivative, -u_old.
+/// Projecting b_i also retains roundoff, ICs and non-modal histories.
+pub(in crate::circuit) struct LanczosBlock {
+    band: RangeInclusive<f64>,
+    tolerance: f64,
+    alpha: f64,
+    workers: usize,
+    // Absolute row-sum bound for G + k_max C and a sparse matvec
+    // rounding allowance, including taps and subtraction of history.
+    row_bound: f64,
+    matvec_error: f64,
+    s0: Columns,
+    ce: Columns,
+    modes: Modes,
+    rotation: Columns,
+    // Columns of [X Q]. Always in the caller's interior order.
+    basis: Columns,
+    projection: Vec<f64>,
+    z: Vec<f64>,
+    active_k: Option<u64>,
+    audits: u64,
+    worst_energy: f64,
+    ports: Vec<usize>,
+    factor: Factor,
+    g: Matrix,
+    c: Matrix,
+    taps: Vec<(usize, usize, f64, f64)>,
+    refinements: u64,
+}
+
+impl LanczosBlock {
+    // Count both dense port blocks, the two rectangular coupling blocks
+    // and both diagonals in the modal pencil. Gate the dense front too.
+    fn fits((ng, nc): (usize, usize), p: usize, r: usize) -> bool {
+        let size = p
+            .saturating_mul(p.saturating_add(r))
+            .saturating_add(r)
+            .saturating_mul(2);
+        density_gate(size, ng.saturating_add(nc), p, r, ng, nc)
+    }
+
+    pub(in crate::circuit) fn new(
+        g: &Matrix,
+        c: &Matrix,
+        boundary: usize,
+        band: Band,
+        tolerance: f64,
+        order: usize,
+        workers: usize,
+    ) -> Result<Self> {
+        if g.dim() != c.dim()
+            || boundary == 0
+            || boundary >= g.dim()
+            || !(0. ..=1.).contains(&tolerance)
+        {
+            return Err(error("invalid transient Lanczos partition or tolerance"));
+        }
+        // Branch-current rows can be entirely active. Only keep nonempty
+        // passive ports, retaining their original boundary slot numbers.
+        let active: Vec<_> = (0..boundary)
+            .filter(|&i| g.row(i).iter().chain(c.row(i)).any(|&(_, v)| v != 0.))
+            .collect();
+        let ports = active.len();
+        let nonzeros = |a: &Matrix| {
+            (0..a.dim())
+                .map(|i| a.row(i).iter().filter(|&&(_, v)| v != 0.).count())
+                .sum::<usize>()
+        };
+        let nnz = (nonzeros(g), nonzeros(c));
+        if ports == 0 || !Self::fits(nnz, ports, 0) {
+            return Err(error("dense Lanczos port interface"));
+        }
+
+        let width = (boundary..g.dim())
+            .map(|i| g.row(i).len() + c.row(i).len())
+            .max()
+            .unwrap();
+        let matvec_error = 2. * (width + 8) as f64 * f64::EPSILON;
+        let (gi, gb) = Border::selected(g, boundary, &active)?;
+        let (ci, cb) = Border::selected(c, boundary, &active)?;
+        let row_bound = max_row(&gi) + band.k.end() * max_row(&ci);
+        let mut taps = vec![];
+        for &i in &active {
+            for &(j, v) in g.row(i) {
+                if j >= boundary && v != 0. {
+                    taps.push((i, j - boundary, v, c.get(i, j)));
+                }
+            }
+            for &(j, v) in c.row(i) {
+                if j >= boundary && v != 0. && g.get(i, j) == 0. {
+                    taps.push((i, j - boundary, 0., v));
+                }
+            }
+        }
+        let model = BlockLanczosModalRc::project(
+            &gi,
+            &ci,
+            &gb,
+            &cb,
+            band,
+            tolerance,
+            order,
+            workers,
+            Some(nnz),
+        )?;
+        let r = model.q.len();
+        let mut basis = model.p.x;
+        basis.extend(model.q);
+        Ok(Self {
+            band: model.band,
+            tolerance,
+            alpha: model.interior.alpha,
+            workers,
+            row_bound,
+            matvec_error,
+            s0: model.p.s0,
+            ce: model.p.ce,
+            modes: model.modes,
+            rotation: model.rotation,
+            basis,
+            projection: vec![0.; ports + r],
+            z: vec![0.; r],
+            active_k: None,
+            audits: 0,
+            worst_energy: 0.,
+            ports: active,
+            factor: model.interior.factor,
+            g: gi,
+            c: ci,
+            taps,
+            refinements: 0,
+        })
+    }
+
+    pub(super) fn reduce(
+        &mut self,
+        k: f64,
+        bb: &mut [f64],
+        bi: &[f64],
+        build: bool,
+    ) -> Result<Option<Matrix>> {
+        self.active_k = None;
+        if bi.len() != self.g.dim() || !self.band.contains(&k) || !all_finite(bi) {
+            return Err(error("uncertified Lanczos history or coefficient"));
+        }
+        let t = k / self.band.end();
+        parallel_indexed_jobs(
+            self.projection.iter_mut().zip(&self.basis),
+            self.workers,
+            |_, (dst, col)| {
+                *dst = dot(col, bi);
+                Ok(())
+            },
+        )?;
+        let (dc, dynamic) = self.projection.split_at(self.ports.len());
+        let mut transfer = dc.to_vec();
+        for (j, u) in self.rotation.iter().enumerate() {
+            self.z[j] = dot(u, dynamic);
+            axpy(
+                &mut transfer,
+                t * self.z[j] / (1. + t * self.modes.lambda[j]),
+                &self.modes.y[j],
+            );
+        }
+        for (&i, &v) in self.ports.iter().zip(&transfer) {
+            bb[i] -= v;
+        }
+        check(bb)?;
+        self.active_k = Some(k.to_bits());
+        if !build {
+            return Ok(None);
+        }
+        let s = self.modes.schur(t, &self.s0, &self.ce)?;
+        let mut h = Matrix::new(bb.len());
+        for (i, row) in s.into_iter().enumerate() {
+            h.replace_row(
+                self.ports[i],
+                self.ports
+                    .iter()
+                    .copied()
+                    .zip(row)
+                    .filter(|&(_, v)| v != 0.)
+                    .collect(),
+            );
+        }
+        Ok(Some(h))
+    }
+
+    pub(super) fn expand(
+        &mut self,
+        k: f64,
+        boundary: &[f64],
+        bi: &[f64],
+        xi: &mut [f64],
+    ) -> Result<()> {
+        let xb: Vec<_> = self.ports.iter().map(|&i| boundary[i]).collect();
+        let xb = &xb[..];
+        if self.active_k != Some(k.to_bits()) {
+            return Err(error("stale Lanczos history"));
+        }
+        let t = k / self.band.end();
+        let mut weights = vec![0.; self.basis.len()];
+        axpy(&mut weights[..xb.len()], -1., xb);
+        for (j, u) in self.rotation.iter().enumerate() {
+            let new = (self.z[j] - t * dot(&self.modes.y[j], xb)) / (1. + t * self.modes.lambda[j]);
+            axpy(&mut weights[xb.len()..], new, u);
+        }
+        crate::linear::parallel_chunks(xi, TILE, self.workers, |start, dst| {
+            dst.fill(0.);
+            for (&w, col) in weights.iter().zip(&self.basis) {
+                axpy(dst, w, &col[start..start + dst.len()]);
+            }
+        })?;
+        check(xi)?;
+        let mut rhs = bi.to_vec();
+        // The sum of absolute tap currents bounds their vector norm
+        // even for cancelling drives. Unconnected port voltages do not
+        // contribute to rounding of the interior RHS.
+        let mut load = norm(bi);
+        for &(i, j, g, c) in &self.taps {
+            let current = (g + k * c) * boundary[i];
+            rhs[j] -= current;
+            load += current.abs();
+        }
+        self.recover(k, &rhs, xi, load)
+    }
+
+    fn product(&self, k: f64, x: &[f64], out: &mut [f64]) -> Result<()> {
+        crate::linear::parallel_chunks(out, 1024, self.workers, |start, dst| {
+            for (j, val) in dst.iter_mut().enumerate() {
+                let i = start + j;
+                *val = self.g.boundary_product(i, x) + k * self.c.boundary_product(i, x);
+            }
+        })
+    }
+
+    // For A = Gii + k Cii and the *actual* history load b = bi - Aib xb,
+    // ||x - A^-1 b||_A^2 = r' A^-1 r <= ||r||^2 / alpha_CW.
+    // 2 b'x - x'Ax is a lower bound on b'A^-1 b. This applies to any
+    // stencil, without extending the BE telescoping proof to variable BDF.
+    // The full physical KCL check in reduced_balance is still mandatory.
+    fn audit(&self, k: f64, rhs: &[f64], x: &[f64], r: &mut [f64], load: f64) -> Result<f64> {
+        self.product(k, x, r)?;
+        for (u, &b) in r.iter_mut().zip(rhs) {
+            *u = b - *u;
+        }
+        // Include sparse products, load construction and both dot products.
+        // Symmetry bounds || |A| ||_2 by the largest absolute row sum.
+        let xn = norm(x);
+        let rn = norm(r);
+        let rounding = self.matvec_error * (load + self.row_bound * xn);
+        let eps = 2. * (x.len() + 8) as f64 * f64::EPSILON;
+        let energy = dot(x, rhs) + dot(x, r) - xn * (2. * rounding + eps * (norm(rhs) + rn));
+        let residual = (rn + rounding) * (1. + eps);
+        if energy == 0. && load == 0. && x.iter().chain(rhs).all(|&v| v == 0.) {
+            return Ok(0.);
+        }
+        if !(energy > 0. && energy.is_finite() && residual.is_finite()) {
+            return Err(error("unresolved Lanczos history energy"));
+        }
+        let ratio = (residual / self.alpha.sqrt() / energy.sqrt()).powi(2);
+        if !ratio.is_finite() || ratio > self.tolerance {
+            return Err(error("Lanczos history energy exceeded"));
+        }
+        Ok(ratio)
+    }
+
+    fn recover(&mut self, k: f64, rhs: &[f64], xi: &mut [f64], load: f64) -> Result<()> {
+        let mut r = vec![0.; xi.len()];
+        let mut ratio = self.audit(k, rhs, xi, &mut r, load)?;
+        // The global energy budget alone cannot enforce a quiet physical
+        // node's absolute KCL tolerance. Polish the lifted endpoint using
+        // G-preconditioned CG, never a shifted factor or a boundary solve.
+        let mut direction = vec![0.; r.len()];
+        let mut work = vec![0.; r.len()];
+        let mut previous = 0.;
+        for _ in 0..16 {
+            if r.iter().all(|v| v.abs() < 1e-13) {
+                break;
+            }
+            work.copy_from_slice(&r);
+            self.factor
+                .plan
+                .apply_into(&self.factor.ws, &mut work)
+                .map_err(|_| error("Lanczos endpoint solve failed"))?;
+            let rho = dot(&r, &work);
+            let beta = if previous == 0. { 0. } else { rho / previous };
+            for (d, &v) in direction.iter_mut().zip(&work) {
+                *d = v + beta * *d;
+            }
+            previous = rho;
+            self.product(k, &direction, &mut work)?;
+            let step = rho / dot(&direction, &work);
+            if !(rho > 0. && step > 0. && step.is_finite()) {
+                return Err(error("lost positive Lanczos correction"));
+            }
+            axpy(xi, step, &direction);
+            axpy(&mut r, -step, &work);
+            self.refinements += 1;
+        }
+        if previous > 0. {
+            // Audit the actual scattered endpoint, never the CG recurrence.
+            ratio = ratio.max(self.audit(k, rhs, xi, &mut r, load)?);
+        }
+        self.worst_energy = self.worst_energy.max(ratio);
+        self.audits += 1;
+        check(xi)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::PassiveSchur;
     use std::{hint::black_box, time::Instant};
 
-    fn pex(preset: &str) -> Result<(Matrix, Matrix, usize)> {
-        use std::{collections::BTreeSet, fs, process::Command};
-        let dir = std::env::temp_dir().join(format!("lanczos3d-{}", std::process::id()));
+    fn generated_deck(preset: &str) -> String {
+        use std::{fs, process::Command};
+        let dir = std::env::temp_dir().join(format!(
+            "lanczos3d-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         fs::create_dir(&dir).unwrap();
         let path = dir.join(format!("{preset}.sp"));
         let status = Command::new("python3")
@@ -1789,6 +2170,12 @@ mod tests {
         let deck = fs::read_to_string(&path).unwrap();
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
+        deck
+    }
+
+    fn pex(preset: &str) -> Result<(Matrix, Matrix, usize)> {
+        use std::collections::BTreeSet;
+        let deck = generated_deck(preset);
         // Keep only passive cards and the numerical shunt option. The
         // generator uses one-line M and V cards, all terminals are named.
         let mut ports = BTreeSet::new();
@@ -2359,6 +2746,469 @@ mod tests {
                     reference.len()
                 );
             }
+        }
+        Ok(())
+    }
+
+    use crate::{Circuit, Config, Method, Simulator};
+
+    fn cmos_mesh() -> Result<Circuit> {
+        use std::fmt::Write;
+        // A pair of inverters on opposite faces of a four-layer RC mesh.
+        // Repeated contacts keep the observable rank low. Include lateral
+        // and vertical coupling capacitance and both nonlinear gate loads.
+        let mut cards = String::from(
+            ".model n nmos level=1 vto=0.4 kp=300u lambda=0.1 cbd=1f
+.model p pmos level=1 vto=-0.4 kp=100u lambda=0.1 cbd=1f
+Vdd dd 0 1.8
+Vclk clk 0 SIN(0.9 0.9 2G 0 0 -90)
+M1 tx clk 0 0 n w=4u l=0.15u
+M2 tx clk dd dd p w=12u l=0.15u
+M3 out rx 0 0 n w=1u l=0.15u
+M4 out rx dd dd p w=3u l=0.15u
+Co out 0 25f
+Cg rx 0 5f
+",
+        );
+        const PLANE: usize = 64;
+        for i in 0..4 * PLANE {
+            writeln!(cards, "C{i} a{i} 0 {}e-18", 135 + 8 * (i / PLANE)).unwrap();
+            for (stride, live) in [(1, i % 8 != 0), (8, i % PLANE >= 8), (PLANE, i >= PLANE)] {
+                if live {
+                    let j = i - stride;
+                    writeln!(cards, "R{i}_{j} a{i} a{j} 800\nC{i}_{j} a{i} a{j} 0.05f").unwrap();
+                }
+            }
+            if i < PLANE {
+                writeln!(cards, "Rt{i} tx a{i} 1100").unwrap();
+            }
+            if i >= 3 * PLANE {
+                writeln!(cards, "Rr{i} rx a{i} 1500").unwrap();
+            }
+        }
+        crate::parse_netlist(&cards)
+    }
+
+    fn transient(c: Circuit, method: Method, workers: usize, adaptive: bool) -> Result<Simulator> {
+        Simulator::new(
+            c,
+            Config {
+                method,
+                reduced_newton: true,
+                osdi_workers: workers,
+                adaptive,
+                initial_step: if adaptive { 30e-12 } else { 4e-12 },
+                max_step: if adaptive { 30e-12 } else { 4e-12 },
+                rtol: 1e-4,
+                chgtol: Some(5e-17),
+                ..Config::default()
+            },
+            vec![],
+            true,
+        )
+    }
+
+    fn assert_projected(sim: &Simulator) {
+        let w = sim.circuit.workspace.lock().unwrap();
+        let a = w.reduced.as_ref().unwrap().assembler.as_ref().unwrap();
+        let block = a
+            .lanczos
+            .as_ref()
+            .expect("expected an active block Lanczos projection");
+        assert!(block.audits > 0 && block.worst_energy <= block.tolerance);
+        assert_eq!(w.reduced_recovery.exact_retry_succeeded, 0);
+        assert_eq!(a.stats().cache_misses, 0);
+        assert_eq!(w.timing.condense_fallbacks, 0);
+    }
+
+    #[test]
+    fn lanczos_projected_multistep_history() -> Result<()> {
+        // A uniform face excites one observable mode. Form the accepted
+        // physical charges independently of the modal history formulas.
+        let mut g = Matrix::new(33);
+        let mut c = Matrix::new(33);
+        for i in 1..33 {
+            edge(&mut g, 0, i, 0.5);
+            g.add(i, i, 0.4);
+            edge(&mut c, 0, i, 2e-14);
+            c.add(i, i, 8e-14);
+        }
+        let high = 1e13;
+        let mut block = LanczosBlock::new(&g, &c, 1, (1e9..=high).into(), 1e-6, 4, 4)?;
+        assert_eq!(block.z.len(), 1);
+        let y = block.modes.y[0][0];
+        let lambda = block.modes.lambda[0];
+        let state = |v: f64, u: f64| {
+            let mut x = vec![v];
+            x.extend(
+                block.basis[0]
+                    .iter()
+                    .zip(&block.basis[1])
+                    .map(|(dc, q)| -dc * v + q * block.rotation[0][0] * u),
+            );
+            x
+        };
+        let old = state(0.7, -0.2);
+        let older = state(0.1, 0.3);
+        let (q, prev, flow) = (c.product(&old), c.product(&older), g.product(&old));
+        let (gear, back) = crate::integrate::gear_coefficients(5e-12, 7e-12);
+        for (k, b, trap) in [(2e11, 0., 0.), (gear, back, 0.), (4e11, 0., 1.)] {
+            let history: Vec<_> = (0..q.len())
+                .map(|i| k * q[i] + b * (q[i] - prev[i]) - trap * flow[i])
+                .collect();
+            let mut boundary = [history[0]];
+            block.reduce(k, &mut boundary, &history[1..], true)?;
+            let previous = 0.7 * y - 0.2 * lambda;
+            let z =
+                k / high * previous + b / high * (previous - (0.1 * y + 0.3 * lambda)) + 0.2 * trap;
+            assert!((block.z[0] - z).abs() < 2e-14);
+            let mut x = vec![0.; 32];
+            block.expand(k, &[0.4], &history[1..], &mut x)?;
+            let next = (z - k / high * y * 0.4) / (1. + k / high * lambda);
+            axpy(&mut x, 0.4, &block.basis[0]);
+            let recovered = dot(&block.basis[1], &block.g.product(&x)) * block.rotation[0][0];
+            assert!((recovered - next).abs() < 2e-14);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lanczos_cmos_gear_trap_and_euler() -> Result<()> {
+        let c = cmos_mesh()?;
+        let modal = c
+            .worker_clone()?
+            .with_block_lanczos_rc(1e9..=1e13, 1e10, 6, 1e-6);
+        for method in [
+            Method::BackwardEuler,
+            Method::Gear2,
+            Method::SpiceTrap,
+            Method::Trapezoidal,
+        ] {
+            let stop = 500e-12;
+            let mut reference = transient(c.worker_clone()?, method, 1, false)?;
+            let nodes = ["tx", "rx", "a129", "out"].map(|s| c.node(s).unwrap());
+            let mut exact = vec![];
+            while reference.time < stop {
+                reference.step(stop)?;
+                exact.push(nodes.map(|n| reference.x[n.0]));
+            }
+            assert!(exact.iter().any(|v| v[3] > 1.5));
+            let mut baseline = None;
+            for workers in [1, 4, 8, 20] {
+                let mut sim = transient(modal.worker_clone()?, method, workers, false)?;
+                let mut bits = vec![];
+                for values in &exact {
+                    let (step, _) = sim.step(stop)?;
+                    bits.push(step.end.to_bits());
+                    bits.extend(
+                        step.stage
+                            .iter()
+                            .chain(step.last.iter())
+                            .chain(sim.accepted_charge())
+                            .map(|x| x.to_bits()),
+                    );
+                    for (n, &v) in nodes.iter().zip(values) {
+                        assert!(
+                            (v - sim.x[n.0]).abs() < 1e-7,
+                            "{method:?} t={} {v} vs {}",
+                            sim.time,
+                            sim.x[n.0]
+                        );
+                    }
+                    assert_projected(&sim);
+                }
+                assert_eq!(sim.time, stop);
+                bits.push(sim.trajectory_hash);
+                if let Some(first) = &baseline {
+                    assert!(first == &bits, "{method:?} {workers}T diverged");
+                } else {
+                    baseline = Some(bits);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lanczos_rejected_steps_and_cold_checkpoint() -> Result<()> {
+        let c = cmos_mesh()?.with_block_lanczos_rc(1e9..=1e14, 1e10, 6, 1e-6);
+        for method in [Method::Gear2, Method::SpiceTrap] {
+            let stop = 500e-12;
+            let mut warm = transient(c.worker_clone()?, method, 1, true)?;
+            while warm.time < 150e-12 {
+                warm.step(stop)?;
+            }
+            assert!(warm.stats.rejected > 0);
+            assert_projected(&warm);
+            let mut cold = transient(c.worker_clone()?, method, 20, true)?;
+            cold.resume(&warm.checkpoint(&[])?)?;
+            let saved = warm.snapshot()?;
+            let first = warm.step(stop)?.0;
+            warm.restore(&saved)?;
+            assert_eq!(first.last, warm.step(stop)?.0.last);
+            cold.step(stop)?;
+            while warm.time < stop {
+                warm.step(stop)?;
+                cold.step(stop)?;
+                assert_eq!(warm.trajectory_hash, cold.trajectory_hash);
+                assert_eq!(warm.time.to_bits(), cold.time.to_bits());
+                assert_eq!(warm.x, cold.x);
+                assert_projected(&cold);
+            }
+            assert_projected(&warm);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lanczos_build_declines_bad_pencils_and_dense_fronts() -> Result<()> {
+        let build =
+            |g: &Matrix, c: &Matrix, p| LanczosBlock::new(g, c, p, (1e9..=1e13).into(), 1e-6, 5, 1);
+        let (g, c) = grid(2);
+        let mut bad = g.clone();
+        bad.add(7, 7, -0.3);
+        assert!(build(&bad, &c, 2).is_err());
+        assert!(build(&g, &c, 45).is_err());
+        let mut open = Matrix::new(g.dim());
+        for i in 3..g.dim() {
+            edge(&mut open, i - 1, i, 1.);
+        }
+        assert!(build(&open, &c, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lanczos_decline_and_energy_retry_reproduce_exact_stage() -> Result<()> {
+        let c = cmos_mesh()?;
+        let local = c.node("a73").unwrap().0;
+        let stage = |mut circuit: Circuit, extra: f64| -> Result<_> {
+            circuit.reduced_newton = true;
+            let guess = circuit.initial();
+            let mut history = vec![0.; guess.len()];
+            history[local] = extra;
+            let (y, report) = circuit
+                .reduced_stage(1.25e-10, &guess, 1e11, &history)?
+                .unwrap();
+            let w = circuit.workspace.lock().unwrap();
+            Ok((
+                (
+                    y.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                    report.iterations,
+                ),
+                w.reduced_recovery.exact_retry_succeeded,
+            ))
+        };
+        let request = |lo, order| -> Result<_> {
+            Ok(c.worker_clone()?
+                .with_block_lanczos_rc(lo..=1e13, 1e10, order, 1e-6))
+        };
+        let (reference, _) = stage(c.worker_clone()?, 0.)?;
+        // A single panel cannot certify the band, so enter Schur directly.
+        assert_eq!(stage(request(1e9, 1)?, 0.)?, (reference.clone(), 0));
+        assert_eq!(stage(request(2e11, 6)?, 0.)?, (reference.clone(), 1));
+        // A corrupted port stamp passes the interior energy test, but the
+        // unlimited physical boundary KCL must still veto the whole stage.
+        let mut corrupt = request(1e9, 6)?;
+        corrupt.reduced_newton = true;
+        let tx = corrupt.node("tx").unwrap().0;
+        {
+            let mut w = corrupt.workspace.lock().unwrap();
+            assert!(w.prepare_reduced(&corrupt));
+            let plan = w.reduced.as_mut().unwrap();
+            let slot = plan.index[tx];
+            let b = plan.assembler.as_mut().unwrap().lanczos.as_mut().unwrap();
+            let i = b.ports.binary_search(&slot).unwrap();
+            b.s0[i][i] += 0.01;
+        }
+        assert_eq!(stage(corrupt, 0.)?, (reference, 1));
+        // A localized charge is invisible to the repeated face contacts.
+        // The admittance still certifies. The energy test must reject the
+        // projected history and replay from the original Newton predictor.
+        let (reference, _) = stage(c.worker_clone()?, 1e-3)?;
+        let retry = request(1e9, 6)?;
+        assert_eq!(stage(retry.clone(), 1e-3)?, (reference, 1));
+        // Retry policy is stage-local even if the integrator discards this
+        // candidate. The next valid history must see a fresh projection.
+        assert!(retry.workspace.lock().unwrap().reduced.is_none());
+        let next = stage(retry.clone(), 0.)?;
+        assert_eq!(next.0, stage(request(1e9, 6)?, 0.)?.0);
+        let w = retry.workspace.lock().unwrap();
+        assert!(w.reduced.as_ref().unwrap().uses_lanczos());
+        Ok(())
+    }
+
+    // The safe reader uses built-in MOS1. Keep all 64 transistors, their
+    // geometry, the taps, clock, ramp and every generated R/C/CC card.
+    fn pex_cmos(preset: &str) -> Result<Circuit> {
+        let deck = generated_deck(preset);
+        let mut cards = String::from(
+            ".model nch_pex nmos level=1 vto=0.42 kp=485u lambda=0.05 cgso=2e-10 cgdo=2e-10\n\
+             .model pch_pex pmos level=1 vto=-0.44 kp=162u lambda=0.05 cgso=2e-10 cgdo=2e-10\n",
+        );
+        for line in deck.lines() {
+            if line.starts_with(['R', 'C', 'V', 'M']) || line.starts_with(".option ") {
+                cards.push_str(line);
+                cards.push('\n');
+            }
+        }
+        crate::parse_netlist(&cards)
+    }
+
+    #[derive(Default)]
+    struct Trace {
+        samples: Vec<[f64; 2]>,
+        edges: [Vec<f64>; 2],
+        bits: Vec<u64>,
+    }
+
+    impl Trace {
+        fn compare(&self, reference: &Self) {
+            assert_eq!(self.samples.len(), reference.samples.len());
+            for (j, label) in ["clk_src", "out_0"].iter().enumerate() {
+                let samples = self.samples.iter().zip(&reference.samples);
+                let mse = samples.map(|(x, y)| (x[j] - y[j]).powi(2)).sum::<f64>()
+                    / self.samples.len() as f64;
+                let rmse = 1e3 * mse.sqrt();
+                assert_eq!(self.edges[j].len(), reference.edges[j].len());
+                assert_eq!(self.edges[j].len(), j + 1);
+                let ps = self.edges[j]
+                    .iter()
+                    .zip(&reference.edges[j])
+                    .map(|(x, y)| (x - y).abs() * 1e12)
+                    .fold(0., f64::max);
+                eprintln!("v({label}) 1ps RMSE={rmse:.6e}mV max 0.9V edge delta={ps:.6e}ps");
+                assert!(rmse < 0.05 && ps < 0.1);
+            }
+        }
+    }
+
+    fn pex_run(preset: &str, stop: f64, workers: usize, modal: bool) -> Result<Trace> {
+        let start = Instant::now();
+        let mut c = pex_cmos(preset)?;
+        if modal {
+            // f_knee = 0.5 / 100 ps. Cover the half steps and source corners.
+            c = c.with_block_lanczos_rc(1e9..=7e11, 5e9, 12, 1e-6);
+        }
+        let nodes = ["clk_src", "out_0"].map(|s| c.node(s).unwrap());
+        // All supplies start at zero. Verify this operating point explicitly
+        // on both paths and charge its construction to each wall time. No
+        // prewarmed transient factors, projections or accepted steps.
+        c.set_osdi_workers(workers);
+        let bias = crate::DcopCache::new();
+        let terms = crate::circuit::DcTerms {
+            cold_init: true,
+            waveform_bias: true,
+            ..crate::circuit::DcTerms::CLEAN
+        };
+        bias.get_or_solve(&c, 0., terms, &crate::linear::Backend::Auto, || {
+            let zero = c.initial();
+            assert!(zero.iter().all(|&x| x == 0.));
+            assert!(c.flow(0., &zero)?.iter().all(|&x| x == 0.));
+            assert!(c.dc_balanced(0., &zero, terms)?);
+            Ok(zero)
+        })?;
+        bias.attach(&mut c);
+        // Same requested grid on both paths, ten points per input ramp.
+        // Simulator still handles breakpoints, restarts and Gear history.
+        let mut sim = Simulator::new(
+            c,
+            Config {
+                method: Method::Gear2,
+                reduced_newton: true,
+                osdi_workers: workers,
+                max_step: 1e-11,
+                initial_step: 1e-11,
+                rtol: 1e-4,
+                adaptive: false,
+                ..Config::default()
+            },
+            vec![],
+            true,
+        )?;
+        assert_eq!(bias.hits(), 1);
+        let mut trace = Trace::default();
+        trace
+            .bits
+            .reserve(3 * sim.x.len() * (stop / 1e-11 + 10.) as usize);
+        let tran = Instant::now();
+        while sim.time < stop {
+            let (step, _) = sim.step(stop)?;
+            trace
+                .bits
+                .extend([step.start, step.middle, step.end].map(f64::to_bits));
+            trace.bits.extend(
+                step.stage
+                    .iter()
+                    .chain(step.last.iter())
+                    .chain(sim.accepted_charge())
+                    .map(|x| x.to_bits()),
+            );
+            while trace.samples.len() as f64 * 1e-12 <= step.end {
+                let u = (trace.samples.len() as f64 * 1e-12 - step.start) / (step.end - step.start);
+                trace.samples.push(nodes.map(|n| step.node_at(n, u)));
+            }
+            for (edges, n) in trace.edges.iter_mut().zip(nodes) {
+                let mut p = step.polynomial(n);
+                p.c -= 0.9;
+                for u in p.roots() {
+                    if u > 0. {
+                        edges.push(step.time_at(u));
+                    }
+                }
+            }
+        }
+        trace.bits.push(sim.trajectory_hash);
+        let elapsed = tran.elapsed();
+        let wall = start.elapsed();
+        let w = sim.circuit.workspace.lock().unwrap();
+        let plan = w.reduced.as_ref().unwrap();
+        let a = plan.assembler.as_ref().unwrap();
+        let misses = a.stats().cache_misses;
+        assert_eq!(
+            plan.interior.len(),
+            if preset == "medium" { 13856 } else { 35312 }
+        );
+        assert_eq!(w.timing.condense_fallbacks, 0);
+        assert!(plan.dropped_caps.is_empty());
+        eprintln!("{preset} modal={modal} {workers}T wall={wall:.6?} TRAN={elapsed:.6?} steps={} rejected={} exact_factors={misses} hash={:016x}",sim.stats.accepted,sim.stats.rejected,sim.trajectory_hash);
+        if modal {
+            let b = a.lanczos.as_ref().expect("unprojected PEX");
+            assert_eq!(b.ports.len(), 67);
+            assert!(b.audits >= sim.stats.accepted && b.worst_energy <= b.tolerance);
+            assert_eq!(misses, 0);
+            eprintln!(
+                "rank={} alpha_CW={:.5e} audits={} max relative energy={:.5e} refinements={}",
+                b.z.len(),
+                b.alpha,
+                b.audits,
+                b.worst_energy,
+                b.refinements
+            );
+        } else {
+            assert!(misses > 0 && a.lanczos.is_none());
+            trace.bits = Vec::new();
+        }
+        Ok(trace)
+    }
+
+    #[test]
+    #[ignore = "release PEX transient, requires /tmp/gen_pex_bench.py"]
+    fn pex_transient_release() -> Result<()> {
+        for (preset, stop) in [("medium", 2e-9), ("large", 1.8e-9)] {
+            let exact = pex_run(preset, stop, 20, false)?;
+            let baseline = pex_run(preset, stop, 20, true)?;
+            baseline.compare(&exact);
+            for workers in [1, 4, 8] {
+                let tr = pex_run(preset, stop, workers, true)?;
+                assert_eq!(baseline.bits.len(), tr.bits.len());
+                if let Some(i) = baseline.bits.iter().zip(&tr.bits).position(|(a, b)| a != b) {
+                    panic!("{preset} {workers}T differs from 20T at word {i}");
+                }
+            }
+            eprintln!(
+                "{preset} 1/4/8/20T matched all {} words",
+                baseline.bits.len()
+            );
         }
         Ok(())
     }
