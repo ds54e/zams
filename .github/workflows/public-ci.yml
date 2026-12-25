@@ -152,8 +152,8 @@ jobs:
             --test v014_pdk_install --test v014_raw_all_analyses --test v014_real_corpus_osdi \
             --test v015_b01_multirate_profile --test v020_cross_os_paths --test v020_pdk_install_doctor \
             --test v0240_runner_v4 --test v025_complexity --test v032_finfet_gan_osdi \
-            --test v0390_rfic --test v0400_frozen_stb \
-            --test v0400_tral_pdk_general --test v0430_deck_center --test v0440_shared_tape_mc
+            --test v0390_rfic --test v0400_frozen_stb --test v0400_tral_pdk_general \
+            --test v0430_deck_center --test v0440_rom_export --test v0440_shared_tape_mc
 
   cosim-runners:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -262,7 +262,8 @@ jobs:
           rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
           cargo fetch --locked
           cargo build --offline --locked -p zams-cli --bin zams
-          cargo test --offline --locked -p zams-cli --lib --test v020_cross_os_paths --test v020_pdk_install_doctor --test v014_pdk_install --test v032_finfet_gan_osdi
+          cargo test --offline --locked -p zams-cli --lib --test v020_cross_os_paths --test v020_pdk_install_doctor \
+            --test v014_pdk_install --test v032_finfet_gan_osdi --test v0440_rom_export
       - name: Verify the native binary and empty-home doctor report
         run: |
           set -euo pipefail
@@ -374,8 +375,8 @@ jobs:
             --test v014_pdk_install --test v014_raw_all_analyses --test v014_real_corpus_osdi `
             --test v015_b01_multirate_profile --test v020_cross_os_paths --test v020_pdk_install_doctor `
             --test v0240_runner_v4 --test v025_complexity --test v032_finfet_gan_osdi `
-            --test v0390_rfic --test v0400_frozen_stb `
-            --test v0400_tral_pdk_general --test v0430_deck_center --test v0440_shared_tape_mc `
+            --test v0390_rfic --test v0400_frozen_stb --test v0400_tral_pdk_general `
+            --test v0430_deck_center --test v0440_rom_export --test v0440_shared_tape_mc `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test remaining workspace crates on Windows x64
