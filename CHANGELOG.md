@@ -2,6 +2,14 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.38.0] - 2026-12-26
+
+- **Five-conversion SAR ADC benchmarks.** With 8 threads on AWS EC2 `c8a.2xlarge`, median wall times fell by 6.6% to about 11% from v0.37.0. Full-RC takes 65.24 s (`ax`, 8.36×) and 30.02 s (`mx`, 18.17×). C-only takes 45.79 s (`ax`, 7.85×) and 19.60 s (`mx`, 18.34×). Both presets match all five codes on each extraction. See the [cached ngspice-47 baselines and waveform errors](docs/benchmarks.md#v0380-sky130-11-bit-sar-adc).
+- **OSDI execution.** A flat-offset, register-fused execution tape handles five-row Schur elimination and endpoint assembly with 0-ULP parity from 1T to 20T. All four SAR trajectory hashes match v0.37.0.
+- **Extracted networks.** Opt-in single-point block Lanczos reduction in [`lanczos3d.rs`](crates/zams-solve/src/condense/lanczos3d.rs) achieved a 3.45× speedup on a separate 35,000-node 3D RC+CC BSIM4 transient. Failed checks trigger an exact PassiveSchur retry.
+- **Frontend startup.** Indexed protected-node lookup, shared identical leaf definitions and overlapping independent work cut SAR frontend startup time by 43% with 0-ULP parity.
+- **Co-simulation.** A portable host monitor checks power domains, brownouts and resets across `icarus`, `verilator`, `ghdl`, `nvc` and `xezim`. SKY130 gate-level power-pin checks require a live canary response. See the [release notes](.github/release-notes/v0.38.0.md) for setup and limits.
+
 ## [0.37.0] - 2026-12-25
 
 - **Unified SAR ADC benchmarks.** Both Full-RC and C-only cover 5 conversions (`976.5625 ns`) on AWS EC2 `c8a.2xlarge`, with 8 threads. Full-RC takes 69.85 s (`ax`, 7.81×) and 32.48 s (`mx`, 16.79×) against a fresh 3-run ngspice-47 baseline of 545.38 s. C-only takes 50.40 s (`ax`, 7.13×) and 22.01 s (`mx`, 16.34×) against the cached 2-run v0.35.0 ngspice reference. All four pairs match 5/5 ADC codes. C-only improves by 19.4% and 12.0% over v0.36.0; Full-RC's longer window prevents a direct wall-time delta. See the [measurements and waveform errors](docs/benchmarks.md#v0370-sky130-11-bit-sar-adc).

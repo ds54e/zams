@@ -139,7 +139,7 @@ jobs:
             --test suite_l3_frontend --test suite_l4_cli --test suite_l5_core --test suite_l6_pdk \
             --test suite_l7_v012 --test suite_l8_v013_v014 \
             --test cosim --test workflow --test v012_cosim_fst_vectors --test v0270_fst_surfer \
-            --test v013_cross_backend_parity --test v013_runner_v2_host
+            --test v013_cross_backend_parity --test v013_runner_v2_host --test v0380_cosim_power
           cargo test --offline --locked -p zams-cli --doc
       - name: Test zams-cli (cli-1)
         if: matrix.leg == 'cli-1'
@@ -210,7 +210,7 @@ jobs:
           set -euo pipefail
           cargo fetch --locked
           cargo build --offline --locked -p zams-cli --bin zams
-          test "$(./target/debug/zams --version)" = "zams 0.37.0"
+          test "$(./target/debug/zams --version)" = "zams 0.38.0"
           cargo test --offline --locked -p zams-cli --test cosim real_runner_sar_parity_and_cross_backend_restore -- --exact
           XEZIM_BIN="$RUNNER_TEMP/zams-xezim" cargo test --offline --locked -p zams-cli --test v013_cross_backend_parity
       - name: Smoke test the Xezim companion
@@ -354,7 +354,7 @@ jobs:
             --test suite_l3_frontend --test suite_l4_cli --test suite_l5_core --test suite_l6_pdk `
             --test suite_l7_v012 --test suite_l8_v013_v014 `
             --test cosim --test workflow --test v012_cosim_fst_vectors --test v0270_fst_surfer `
-            --test v013_cross_backend_parity --test v013_runner_v2_host `
+            --test v013_cross_backend_parity --test v013_runner_v2_host --test v0380_cosim_power `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --offline --locked -p zams-cli --doc -- --test-threads=4
@@ -386,7 +386,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --offline --locked -p zams-cli --bin zams --bin zams-bench
-          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.37.0"
+          test "$(./target/release/zams.exe --version | tr -d '\r')" = "zams 0.38.0"
           ./target/release/zams-bench.exe --verify
           ./target/release/zams.exe dc --netlist crates/zams-cli/examples/divider.sp --probe 'v(out)' > divider.csv
           printf 'source_value,v(out)\n0,0\n2,1\n2,1\n1,0.5\n0,0\n' | diff -u - divider.csv
@@ -417,7 +417,7 @@ jobs:
           mkdir -p "$unpack"
           ZAMS_ZIP=$(cygpath -w "dist/$asset") ZAMS_ENTRY="zams.exe" ZAMS_DEST=$(cygpath -w "$unpack/zams.exe") \
             powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:ZAMS_ZIP); try { $e=$z.GetEntry($env:ZAMS_ENTRY); if (-not $e) { throw "missing $($env:ZAMS_ENTRY)" }; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $env:ZAMS_DEST, $true) } finally { $z.Dispose() }'
-          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.37.0"
+          test "$("$unpack/zams.exe" --version | tr -d '\r')" = "zams 0.38.0"
 
   release:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -440,7 +440,7 @@ jobs:
           KT5B_TARGET_DIR: ${{ github.workspace }}/target
         run: ./tests_icarus_vpi/run_kt5b.sh
       - name: Check the release CLI version
-        run: test "$(./target/release/zams --version)" = "zams 0.37.0"
+        run: test "$(./target/release/zams --version)" = "zams 0.38.0"
       - name: Verify the published benchmark report
         run: |
           cargo build --release --offline --locked -p zams-cli --bin zams-bench

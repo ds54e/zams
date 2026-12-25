@@ -3,9 +3,10 @@
 <a id="v0150-b01-profiler-decision"></a>
 
 Releases ship when their checks pass. Plans can change and carry no dates.
-About 30% of capacity is reserved for fixes. Separate per-block time steps
-(general multi-rate integration) are not scheduled. Certificate-gated dormancy
-and parallel time windows remain under evaluation.
+About 30% of capacity is reserved for fixes. Uncertified general multi-rate
+integration is not scheduled. `--preset ax` remains strictly monolithic and
+True-SPICE certified. Only `mx` and `vx` are candidates for the [multi-rate,
+FastSPICE, dormancy and parallel time window evaluations](#under-evaluation).
 Pre-1.0 CLI, schemas and runner protocols may evolve freely
 to improve design clarity; no v1.0 freeze is scheduled yet.
 
@@ -126,11 +127,20 @@ cover 5 conversions (`976.5625 ns`) for both Full-RC and C-only. See the
 - A literal RC streaming parser and shared bindings reduce startup work for repeated passive cells.
 - Modal RC reduction and dithered clock-window foundations are experimental and opt-in; they do not establish general multi-rate integration or a measured parallel-window speedup.
 
-## v0.38.0
+## Release v0.38.0
 
-- Flat-offset fused OSDI execution tape with 0-ULP parity.
-- Opt-in single-point block Lanczos reduction for 3D RC+CC extracted networks.
-- Power-domain, brownout and reset checks with a portable host monitor across all five backends and canary-gated SKY130 gate-level power pins.
+The [five-conversion SAR ADC measurements](benchmarks.md#v0380-sky130-11-bit-sar-adc)
+show shorter wall times for both presets on both extractions. All four
+trajectory hashes match v0.37.0. See the [release notes](../.github/release-notes/v0.38.0.md).
+
+- A flat-offset, register-fused OSDI execution tape preserves 0-ULP parity.
+- Single-point block Lanczos reduction is opt-in for extracted 3D RC+CC networks.
+- Indexed protected-node lookup, shared leaf definitions and overlapping frontend work cut SAR startup time by 43%.
+- A portable host monitor checks power domains, brownouts and resets across all five co-simulation backends. SKY130 gate-level power pins require a live canary response.
+
+## v0.39.0
+
+Scope remains open. The priorities below guide selection for the next release.
 
 ## Other planned work
 
@@ -163,7 +173,14 @@ Promotion requires all of the following:
 - `factor_nnz >= 1M`
 - at least 1.5× end-to-end wall speedup over the latest CPU solver, including passive RC reduction
 
-**Certificate-gated dormancy and parallel time windows.** These remain opt-in
-while evaluated against exact residuals, accepted restart states and serial
-transient references. Default enablement requires evidence across switching,
-inactive and reactivated blocks, with measured wall-time benefits.
+**Opt-in multi-rate integration and FastSPICE.** Evaluation is limited to
+`mx` and `vx`. Multi-rate integration of channel-connected components (CCCs)
+uses refluxing to conserve charge across block boundaries (`ΣΔQ≡0`). It
+remains experimental until the Phase 4 gates pass. The proposed FastSPICE
+preset (`--preset vx`) must fail closed if it cannot certify a result.
+
+**Certificate-gated dormancy and parallel time windows.** These opt-in
+evaluations also apply only to `mx` and `vx`. They compare exact residuals,
+accepted restart states and serial transient references. Default enablement
+requires evidence across switching, inactive and reactivated blocks, with
+measured wall-time benefits.

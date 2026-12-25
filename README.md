@@ -13,21 +13,21 @@
 - **Analog meets digital.** Co-simulate SystemVerilog or Veryl controllers with transistor-level circuits.
 - **Fits your workflow.** Draw in Xschem, view waveforms in GTKWave or Surfer, and run RF and Monte Carlo analyses.
 
-Zams v0.37.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+Zams v0.38.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
 ## Benchmarks
 
-**SKY130 11-bit SAR ADC**, 5 conversions (`976.5625 ns`) for both Full-RC and C-only, on AWS EC2 `c8a.2xlarge` (AMD EPYC Zen 5, 8 threads, CPU only; median of 3 unprofiled runs). Full-RC ngspice was freshly measured in 3 runs; C-only reuses 2 ngspice runs from v0.35.0 on the same instance type.
+**SKY130 11-bit SAR ADC**, 5 conversions (`976.5625 ns`) for both Full-RC and C-only on AWS EC2 `c8a.2xlarge` (AMD EPYC Zen 5, 8 threads, CPU only). Each Zams time is the median of 3 unprofiled runs. The cached ngspice-47 KLU baselines use 3 Full-RC runs from v0.37.0 and 2 C-only runs from v0.35.0 on the same instance type.
 
 | Case | ngspice-47 | Zams | Speedup |
 | --- | ---: | ---: | ---: |
-| Full-RC (`ax` signoff) | 545.38 s | 69.85 s | **7.81×** |
-| Full-RC (`mx` fast) | 545.38 s | 32.48 s | **16.79×** |
-| C-only (`ax` signoff) | 359.53 s | 50.40 s | **7.13×** |
-| C-only (`mx` fast) | 359.53 s | 22.01 s | **16.34×** |
+| Full-RC (`ax` signoff) | 545.38 s | 65.24 s | **8.36×** |
+| Full-RC (`mx` fast) | 545.38 s | 30.02 s | **18.17×** |
+| C-only (`ax` signoff) | 359.53 s | 45.79 s | **7.85×** |
+| C-only (`mx` fast) | 359.53 s | 19.60 s | **18.34×** |
 
-All runs match all 5/5 ngspice ADC codes: `[947, 1097, 1243, 1383, 1512]` on Full-RC and `[951, 1093, 1231, 1364, 1487]` on C-only.
-`ax` runs at `reltol=1e-4` (max 6.52 ps edge, 2.42 mV RMSE on Full-RC); `mx` uses `reltol >= 2.5e-4`, liberal LTE, and 10 GHz TICER (max 259 ps edge on Full-RC) for faster functional runs. See [docs/benchmarks.md](docs/benchmarks.md) for full metrics and methodology.
+Both presets match 5/5 ngspice ADC codes on Full-RC `[947, 1097, 1243, 1383, 1512]` and C-only `[951, 1093, 1231, 1364, 1487]`.
+`ax` uses `reltol=1e-4` (max 6.52 ps edge error, 2.42 mV RMSE on Full-RC). For faster functional runs, `mx` uses `reltol >= 2.5e-4`, liberal LTE and 10 GHz TICER (max 259.4 ps edge error on Full-RC). See [measurements and methodology](docs/benchmarks.md#v0380-sky130-11-bit-sar-adc).
 
 <a id="install"></a>
 <a id="cli-reference"></a>
