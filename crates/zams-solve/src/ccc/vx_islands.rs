@@ -293,27 +293,25 @@ impl Topology {
                 group.dedup();
             }
             gate.vdd = gate.prove(plan.devices(p.id()), &pins, &kinds, &rails);
-            if let Some(&head) = gate.rows.first() {
+            if let (Some(&head), Some(_)) = (gate.rows.first(), gate.vdd) {
+                // Only proven static gates have one-way control edges.
                 for &row in &gate.rows {
                     link(&mut upstream, head, row);
                 }
-                // Only a proven static gate has one-way control edges. A
-                // MOSCAP (D = S) or any unproved pull network can couple
-                // channel charge back to its gates, including unowned inputs.
-                for &g in gate.inputs.iter().filter(|&&g| signal(g)) {
-                    if gate.vdd.is_some() {
-                        upstream[head.0].push(g);
-                    } else {
-                        link(&mut upstream, head, g);
-                    }
-                }
+                upstream[head.0].extend(gate.inputs.iter().copied().filter(|&g| signal(g)));
+            } else {
                 for &i in plan.devices(p.id()) {
-                    if let Pins::Mos([_, _, _, b, t, sub]) = pins[i as usize] {
-                        // Proven gates tie bulks to rails. Source and drain
-                        // junctions can return current to a signal bulk.
-                        if gate.vdd.is_none() && signal(b) {
-                            link(&mut upstream, head, b);
+                    let Pins::Mos([d, g, s, b, t, sub]) = pins[i as usize] else {
+                        continue;
+                    };
+                    // Any pair of signal pins can exchange charge. Cgb couples
+                    // gate and bulk even when both channel pins are on rails.
+                    for (x, y) in [(d, s), (d, g), (d, b), (s, g), (s, b), (g, b)] {
+                        if signal(x) && signal(y) {
+                            link(&mut upstream, x, y);
                         }
+                    }
+                    if let Some(&head) = gate.rows.first() {
                         upstream[head.0].extend([t, sub].into_iter().filter(|&r| signal(r)));
                     }
                 }
@@ -996,7 +994,8 @@ Mun other b 0 0 nch
 
     #[test]
     fn vx_mos_bulk_feedback_keeps_the_entire_inverter_ring_analog() -> Result<()> {
-        assert_analog_ring("Mfb y3 vdd y3 a p")
+        assert_analog_ring("Mfb y3 vdd y3 a p")?;
+        assert_analog_ring("Mfb vdd y3 0 a n")
     }
 
     #[test]

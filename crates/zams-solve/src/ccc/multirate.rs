@@ -763,7 +763,8 @@ mod tests {
 
     #[test]
     fn ccc_mos_bulk_feedback_vetoes_every_inverter_in_the_ring() -> Result<()> {
-        assert_uncuttable_ring("Mfb y3 vdd y3 a p")
+        assert_uncuttable_ring("Mfb y3 vdd y3 a p")?;
+        assert_uncuttable_ring("Mfb vdd y3 0 a n")
     }
 
     #[test]
