@@ -42,7 +42,7 @@ With .option savecurrents, named branch currents supplement default or requested
                        at x(T). Requires .ac and --probe; prints one AC table per time.
                        Unsettled states exit 5 (ACTIMES_UNSETTLED) without an AC result;
                        invalid ranges exit 3 (ACTIMES_INVALID_RANGE).
-                       Combines only with --set, --param-seed, --temp, --osdi and --osdi-dir.
+                       Combines only with --uic, --set, --param-seed, --temp, --osdi and --osdi-dir.
   --uic                Skip DC initialization, as with .tran ... UIC or Spectre skipdc=yes.
                        Start from .ic and C/L ic= values, with unassigned storage at zero.
   --wave-out FILE      Write a compressed, indexed Zams waveform (.zwf)
@@ -705,6 +705,8 @@ impl<'a> RollingCache<'a> {
     }
 }
 
+pub(super) const OSDI_BATCH: &str = "ZAMS_OSDI_BATCH";
+
 // Validate the shared policy before reading the latched solver inputs. Never mutate
 // process settings, and keep the warning stable across environment orderings.
 pub(crate) fn check_solver_environment() -> Result<(
@@ -715,7 +717,7 @@ pub(crate) fn check_solver_environment() -> Result<(
     let mut overrides = policy.clone();
     for (key, value) in std::env::vars_os() {
         let Ok(key) = key.into_string() else { continue };
-        if matches!(key.as_str(), "ZAMS_FAST_SOLVE" | "ZAMS_OSDI_BATCH") {
+        if matches!(key.as_str(), "ZAMS_FAST_SOLVE" | OSDI_BATCH) {
             let v = value.to_str().unwrap_or_default();
             if !matches!(v, "0" | "1") {
                 return Err(format!("invalid solver environment override {key}={value:?}").into());
@@ -998,11 +1000,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         )?;
         return Ok(());
     };
+    let (solver_env, _) = check_solver_environment()?;
     if flags.contains_key("--actimes") {
         return actimes::run(flags);
     }
     flags.insert("info command".into(), "sim".into());
-    let (solver_env, _) = check_solver_environment()?;
     let explicit_preset = flags.contains_key("--preset");
     let (preset, fmax, tral_defaults) = apply_preset(&mut flags)?;
     let error_bars = ErrorBars::take(&mut flags, preset)?;

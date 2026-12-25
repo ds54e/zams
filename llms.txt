@@ -12,6 +12,9 @@ Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under 
 | Measure converter FFT, INL and DNL, comparator noise or PLL jitter | [Analyses](docs/analyses.md#converter-measurements) |
 | Check a switching converter, loop gain or PMIC limits | [PMIC](docs/pmic.md) |
 | Search variation corners or configure sequential yield tests | [Campaigns](docs/schemas.md#sequential-joint-yield) |
+| Sample frozen-state AC or compare waveforms across corners | [`sim --actimes`](docs/schemas.md#frozen-state-ac-snapshots), [`study equiv --pvt`](docs/schemas.md#pvt-waveform-equivalence) |
+| Choose trim codes, measure SRAM yield or check fault coverage | [`study trim`](docs/schemas.md#study-trim-plan), [`study sram`](docs/schemas.md#6t-sram-stability-and-yield), [`study faults`](docs/schemas.md#study-fault-plan) |
+| Audit random draws or grade a Touchstone channel | [`check scope`](docs/cli.md#diagnose-convergence-and-check-electrical-rules), [`check si`](docs/cli.md#grade-a-fitted-channel) |
 | Export pygmid lookup tables | [Device lookup tables](docs/limits.md#device-lookup-tables) |
 | Check crystal startup, trim an oscillator, measure phase noise or jitter | [Oscillators](docs/oscillators.md) |
 | Generate Liberty or IBIS files, verify timing views | [Cell characterization](crates/zams-cli/examples/characterization.md) |

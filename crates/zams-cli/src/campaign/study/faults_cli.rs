@@ -236,6 +236,9 @@ impl Plan {
             return Err("faults requires one deck point".into());
         }
         let mut deck = plan.nominal_point(0, &plan.models)?;
+        if golden {
+            crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
+        }
         let sweep = if self.analysis == "dc" {
             Some(dc_sweep(&deck, &flags)?.ok_or("dc fault analysis requires a .dc card")?)
         } else {

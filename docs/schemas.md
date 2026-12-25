@@ -151,6 +151,87 @@ exits 5. The confidence guarantee covers joint yield only. Descriptive mean,
 sigma and Cpk are marked `after_stopping`. Resume checks the rule, target,
 alpha, specs, point count and cap.
 
+## Study trim plan
+
+`zams study trim PLAN.json --json` selects the code whose measured value
+is closest to the target at each corner. Supply a regular JSON file up to
+16 MiB. This plan sets a 5 mV tolerance on a 1.2 V reference.
+
+```json
+{
+  "deck": "bandgap.sp", "analysis": "op", "probe": "v(vref)",
+  "code_param": "trim_code", "code_min": 0, "code_max": 31, "code_step": 1,
+  "target": 1.2, "tol": 0.005, "search": "binary",
+  "corners": [
+    {"name": "tt", "temp_c": 27, "params": {"rscale": 1}},
+    {"name": "hot", "temp_c": 85, "params": {"rscale": 1.2}}
+  ]
+}
+```
+
+- Resolve `deck` relative to the plan. Each code must produce one deck point.
+  Use `op` for the operating point or `dc` for the start of the DC sweep.
+- Set the SPICE parameter `code_param` to integers starting at `code_min`,
+  advancing by `code_step` (default 1) while the code is at most `code_max`.
+  The step must be positive. Use 1 to 4096 codes with bounds within ±2^53.
+- Omit `corners` for one nominal run. Otherwise supply 1 to 512 objects
+  with unique names. Each may set `temp_c` and numeric `params` overrides.
+  Leave `code_param` out of these overrides.
+- The default `binary` search requires a strictly increasing or decreasing
+  response. It checks monotonicity only at sampled codes. Use `exhaustive`
+  for arbitrary responses. Ties favor the lower code.
+
+`summary.corners[]` gives `name`, `best_code`, `measured`, signed `error`
+(`measured - target`), `within_tol`, `saturated` and the number of evaluations
+(`evals`). A corner saturates when it misses the nonnegative absolute
+tolerance `tol` at either end of the reachable grid. `summary.trim_summary`
+counts total, passed, failed and saturated corners and gives `worst_abs_error`.
+
+Only the selected code at each corner runs the deck's `.assert` and
+`.biaschk` checks, using the original transient sources. The check's
+`point` is the zero-based corner index. A violated assertion or missed
+tolerance exits 1, invalid input exits 3 and a failed operating point exits 4.
+
+## PVT waveform equivalence
+
+Use `zams study equiv --pvt MANIFEST.json --epsilon-v 1m --delta-t 10p --glitch-min-width 20p --glitch-min-amp 5m --json`
+to compare one pair of recordings per process, voltage and temperature
+corner. The manifest supplies both paths, so omit `--a` and `--b`.
+
+```json
+{
+  "corners": [
+    {"name": "typ", "a": "ref/tt.zwf", "b": "dut/tt.zwf",
+     "process": "tt", "voltage_v": 1.0, "temp_c": 27},
+    {"name": "slow", "a": "ref/ss.zwf", "b": "dut/ss.zwf"}
+  ]
+}
+```
+
+Use a regular JSON file up to 16 MiB with 1 to 4096 corners. Each needs a
+unique `name` and paths `a` and `b`, absolute or relative to the manifest.
+`process`, `voltage_v` and `temp_c` are optional labels. Names and process
+labels must be nonblank strings of at most 256 bytes. Voltage and temperature
+must be finite numbers. Each recording must have one run with at least
+two samples, a strictly increasing `time_s` axis and one corresponding signal.
+
+Supply all four limits in volts and seconds. Use nonnegative values and
+choose `--delta-t` strictly between zero and 10% of the shorter trace span.
+The default comparison checks both directions and matches qualifying
+glitches in order. Use `--rnm-side a` or `--rnm-side b` for a held signal.
+Alternatively, `--autonomous metrics-only` compares period and RMS jitter
+within `--delta-t` and the first three harmonic RMS voltages within
+`--epsilon-v`. It needs at least three rising mid-swing crossings.
+
+Read `summary.study_equiv.corners[]` in manifest order for the labels,
+`reason_code`, `mode` and `time_axes_identical`. In `tube` mode, `n_a` and
+`n_b` count events and `a_to_b` and `b_to_a` report directional coverage.
+`summary.study_equiv.pvt_summary` gives `total`, `passed`, `failed`,
+`inconclusive` and `worst_corner`. All passes exit 0 with a null worst
+corner. A mismatch exits 1. Invalid input exits 3 (`TUBE_USAGE_INVALID`).
+An unreadable recording counts as inconclusive and later corners still run.
+`worst_corner` names the first corner with the highest nonzero exit code.
+
 ## 6T SRAM stability and yield
 
 Run `zams study sram PLAN.json --json` with one or more modes. Deck paths
@@ -185,6 +266,11 @@ defaults to 1 and omitted limits to zero. Variation defaults to `none`
 for one run and `mismatch` otherwise. SPICE random expressions count as
 mismatch. Use `process` for Spectre process statistics or `both` for all
 draws. `process` exits 3 if a deck has no `statistics` block. Modes use the same seed and trial index.
+
+With `variation` set to `none`, deck assertions bind to the nominal run.
+In Monte Carlo, each sampled deck runs its own assertions. A failed or
+unresolved assertion makes that trial unresolved and keeps it in the yield
+denominator.
 
 Read `summary.sram_yield` for `hold_snm_v`, `read_snm_v`, `write_margin_v`
 and `joint_yield`. Each enabled metric reports population sigma and
@@ -234,6 +320,7 @@ selected by the test's `analysis.parasitics` path relative to the manifest.
   the threshold and `low` at or below it.
 - The golden (fault-free) circuit must not satisfy the detection rule.
   Otherwise the plan exits 3 without a coverage result.
+  Only the golden circuit runs `.assert` and `.biaschk`. A violation exits 1.
 - `faults` holds 1 to 2048 uniquely named entries. Nodes and probes must be
   in the top-level scope, using letters, digits and underscores. Paths into
   subcircuits such as `x1.out` are rejected.
@@ -245,6 +332,42 @@ selected by the test's `analysis.parasitics` path relative to the manifest.
 counts, `coverage`, `min_coverage` and `golden_value`. Solve errors count as
 missed. Coverage below the optional `min_coverage` (0 to 1) exits 1. Invalid
 plans exit 3 and a failed golden solve exits 4.
+
+## Frozen-state AC snapshots
+
+```sh
+zams sim --netlist bias.sp --probe 'v(out),i(Vdd)' --actimes 10u,30u --json
+```
+
+Supply a `.tran` and an `.ac` sweep in the deck, and select voltage
+(`v(node)` or `v(node,ref)`) or branch current (`i(branch)`) probes.
+Give 1 to 64 strictly increasing SPICE times from zero through `tstop`,
+inclusive. The transient lands on each requested time. For each settled
+state Zams linearizes the circuit there and runs the deck's AC sweep.
+Use `--uic` to skip DC initialization. Other supported simulation options
+are `--set`, `--param-seed`, `--temp`, `--osdi` and `--osdi-dir`.
+
+Text output gives a `# actimes` line per time and a table per settled state.
+With `--json`, read `summary.actimes.reason_code`, `t_stop_s` and `snapshots[]`.
+Each snapshot contains `time_s`, `reason_code` and two result fields.
+
+- `settlement` reports voltage and current changes `dv` (V) and `di` (A),
+  the DC residual `equilibrium_distance` and the growth estimate `g2_growth`.
+  Nonfinite numbers appear as `null`.
+- `ac` contains `columns` and numeric `rows`. Each row starts with
+  `frequency` in Hz, then `mag(PROBE)` and `phase_deg(PROBE)` per probe.
+  An unsettled snapshot has `"ac": null`. Settled snapshots retain their tables.
+
+Settlement requires finite values with `dv` at most 1 nV, `di` at most
+1 pA, `equilibrium_distance` at most 1e-6 and `g2_growth` at most 0.5.
+The growth estimate ignores roundoff separately for voltage and current.
+The change limits still apply to drift projected over the print interval.
+
+Malformed lists, unsupported options and `-o FILE.csv` exit 2. Invalid
+ordering or range exits 3 (`ACTIMES_INVALID_RANGE`). Any unsettled
+snapshot gives `ACTIMES_UNSETTLED` and exit 5. A settlement result of
+`PASS` describes the snapshots only. Inspect the top-level `checks` and
+`exit_code` for binding deck assertions, which exit 1 on violation.
 
 ## Small-signal summaries
 

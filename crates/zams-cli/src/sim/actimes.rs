@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
-use zams_cli::error_bars::{check_actimes_settled, ActimesSettlement};
+use zams_cli::error_bars::{
+    check_actimes_settled, ActimesSettlement, DI_RECAPTURE_TOL, DV_RECAPTURE_TOL,
+};
 use zams_cli::quote_json;
 use zams_solve::linear::Backend;
 use zams_solve::{Circuit, Node, Simulator};
@@ -150,17 +152,21 @@ impl History {
     }
 }
 
-// Estimate h * Re(s) from consecutive drift rates at the step midpoints.
-// A nonzero rate following rest has no finite growth bound.
-fn growth(previous: f64, current: f64, h0: f64, h1: f64) -> f64 {
-    if current == 0. {
-        return 0.;
+fn class_maxima(branches: &BTreeSet<usize>, values: impl Iterator<Item = f64>) -> (f64, f64) {
+    let (mut v, mut i) = (0f64, 0f64);
+    for (row, value) in values.enumerate() {
+        let slot = if branches.contains(&row) {
+            &mut i
+        } else {
+            &mut v
+        };
+        *slot = if slot.is_nan() || value.is_nan() {
+            f64::NAN
+        } else {
+            slot.max(value.abs())
+        };
     }
-    if previous == 0. {
-        return f64::INFINITY;
-    }
-    let log_ratio = current.ln() - h1.ln() - (previous.ln() - h0.ln());
-    log_ratio.max(0.) * (2. * h1 / (h0 + h1))
+    (v, i)
 }
 
 fn settlement(
@@ -169,23 +175,7 @@ fn settlement(
     history: &History,
     window: f64,
 ) -> Result<ActimesSettlement> {
-    let split = |a: &[f64], b: &[f64]| {
-        let (mut v, mut i) = (0f64, 0f64);
-        for (row, (a, b)) in a.iter().zip(b).enumerate() {
-            let d = (a - b).abs();
-            let slot = if branches.contains(&row) {
-                &mut i
-            } else {
-                &mut v
-            };
-            *slot = if slot.is_nan() || d.is_nan() {
-                f64::NAN
-            } else {
-                slot.max(d)
-            };
-        }
-        (v, i)
-    };
+    let split = |a: &[f64], b: &[f64]| class_maxima(branches, a.iter().zip(b).map(|(x, y)| x - y));
     let (residual, dc) = sim
         .circuit
         .frozen_dc_recapture(sim.time, &sim.x, &Backend::Auto)?;
@@ -205,8 +195,23 @@ fn settlement(
         di = max_abs([di, si * scale].into_iter());
         if let [(t0, x0)] = earlier {
             let (pv, pi) = split(x1, x0);
+            let (max_v, max_i) = class_maxima(branches, x2.iter().copied());
             let h0 = t1 - t0;
-            g2_growth = growth(pv, sv, h0, h1).max(growth(pi, si, h0, h1));
+            // Estimate h * Re(s) from consecutive drift rates. Ignore roundoff
+            // only in the ratio, keeping both projected changes for recapture.
+            let growth = |previous: f64, current: f64, peak: f64, tol: f64| {
+                if current <= 64. * f64::EPSILON * peak || current * scale <= 1e-3 * tol {
+                    return 0.;
+                }
+                if previous == 0. {
+                    return f64::INFINITY;
+                }
+                let log_ratio = current.ln() - h1.ln() - (previous.ln() - h0.ln());
+                log_ratio.max(0.) * (2. * h1 / (h0 + h1))
+            };
+            let voltage_growth = growth(pv, sv, max_v, DV_RECAPTURE_TOL);
+            let current_growth = growth(pi, si, max_i, DI_RECAPTURE_TOL);
+            g2_growth = voltage_growth.max(current_growth);
             if h1 < window {
                 // A tiny step can round away the entire change. Also
                 // measure the slope across both accepted intervals.
@@ -234,6 +239,9 @@ fn json_number(v: f64) -> String {
 }
 
 pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
+    if crate::outcome::active() && !crate::outcome::report().csv_files.is_empty() {
+        return Err(usage("--actimes cannot be combined with -o FILE.csv"));
+    }
     for (flag, value) in &flags {
         // `--json` reaches commands as `--json-out -`; snapshots live in its summary.
         let json_stdout = flag == "--json-out" && value == "-";
@@ -279,6 +287,7 @@ pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
             ),
         ));
     }
+    crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
     let circuit = deck.circuit()?;
     let outputs = outputs(&probes, &circuit)?;
     let branches: BTreeSet<usize> = circuit.branch_rows().map(|n| n.0).collect();

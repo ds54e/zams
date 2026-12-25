@@ -1,5 +1,6 @@
 //! Discrete SPICE parameter trim at independent operating points.
 use super::{quoted, DeckPlan, Flags, Json, Result};
+use crate::deck::LoadedDeck;
 use crate::outcome::{self, Exit};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -206,7 +207,7 @@ impl Plan {
         self.min + (self.max - self.min) / self.step * self.step
     }
 
-    fn measure(&self, corner: &Corner, code: i64) -> Result<f64> {
+    fn elaborate(&self, corner: &Corner, code: i64) -> Result<LoadedDeck> {
         let mut flags = Flags::new();
         if let Some(t) = corner.temp {
             flags.insert("--temp".into(), t.to_string());
@@ -226,8 +227,11 @@ impl Plan {
         if plan.template.point_count() != 1 {
             return Err("trim needs a single deck point per code".into());
         }
-        let mut deck = plan.nominal_point(0, &plan.models)?;
-        if cards.scalar_dc {
+        plan.nominal_point(0, &plan.models)
+    }
+
+    fn measure(&self, mut deck: LoadedDeck) -> Result<f64> {
+        if self.analysis == "dc" {
             deck.set_dc_start()?;
         }
         let mut circuit = deck.circuit()?;
@@ -301,14 +305,16 @@ impl Plan {
     }
 }
 
-/// Prefix an error, keeping the exit class of a failed solve.
-fn context(prefix: String, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
-    exit_class(e.as_ref()).error(format!("{prefix}: {e}"))
-}
-
-fn exit_class(e: &(dyn std::error::Error + 'static)) -> Exit {
-    e.downcast_ref::<outcome::CliError>()
-        .map_or(Exit::Input, |e| e.0)
+/// Keep source diagnostics and the exit class of a failed solve.
+fn context(prefix: String, mut e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    if let Some(coded) = e.downcast_mut::<outcome::CodedError>() {
+        coded.message = format!("{prefix}: {}", coded.message);
+        return e;
+    }
+    let exit = e
+        .downcast_ref::<outcome::CliError>()
+        .map_or(Exit::Input, |e| e.0);
+    exit.error(format!("{prefix}: {e}"))
 }
 
 fn evaluate(path: &Path) -> Result<()> {
@@ -317,13 +323,19 @@ fn evaluate(path: &Path) -> Result<()> {
         return Err(format!("expected a regular deck file: {}", plan.deck.display()).into());
     }
     let mut results = Vec::new();
-    for c in &plan.corners {
+    for (index, c) in plan.corners.iter().enumerate() {
         let (best, evals) = plan
             .search(|code| {
-                plan.measure(c, code)
+                plan.elaborate(c, code)
+                    .and_then(|deck| plan.measure(deck))
                     .map_err(|e| context(format!("code {code}"), e))
             })
             .map_err(|e| context(format!("trim corner {:?}", c.name), e))?;
+        // Check only the chosen code, with the original transient sources
+        // before measure changes them to the DC sweep start.
+        plan.elaborate(c, best.code)
+            .and_then(|deck| crate::soa::check_assertions(&deck, crate::soa::Scope::Point(index)))
+            .map_err(|e| context(format!("trim corner {:?}: code {}", c.name, best.code), e))?;
         results.push((&c.name, best, evals));
     }
     let total = results.len();
@@ -387,7 +399,8 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     } else if path.starts_with('-') || path.is_empty() {
         return Err(Exit::Usage.error(HELP));
     } else {
-        evaluate(Path::new(path)).map_err(|e| exit_class(e.as_ref()).error(e))?;
+        outcome::phase(Exit::Input);
+        evaluate(Path::new(path))?;
     }
     Ok(ExitCode::SUCCESS)
 }

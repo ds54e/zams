@@ -318,17 +318,23 @@ impl Mode {
         if plan.template.point_count() != 1 {
             return Err("SRAM requires a single deck operating condition".into());
         }
-        let test = self.sweep(plan.nominal_point(0, &plan.models)?, p, !nominal)?;
+        let deck = plan.nominal_point(0, &plan.models)?;
         if nominal {
-            return Ok(vec![test; p.runs]);
+            crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
+            return Ok(vec![self.sweep(deck, p, false)?; p.runs]);
         }
-        Ok((0..p.runs)
+        self.sweep(deck, p, true)?;
+        (0..p.runs)
             .map(|i| {
-                plan.point_for_run(0, i as u64, &plan.models)
-                    .and_then(|d| self.sweep(d, p, false))
-                    .unwrap_or(None)
+                let Ok(d) = plan.point_for_run(0, i as u64, &plan.models) else {
+                    return Ok(None);
+                };
+                if assertion_failure(&d)?.is_some() {
+                    return Ok(None);
+                }
+                Ok(self.sweep(d, p, false).unwrap_or(None))
             })
-            .collect())
+            .collect()
     }
 
     fn report(&self, values: Vec<Option<f64>>, joint: &mut [bool]) -> Result<String> {

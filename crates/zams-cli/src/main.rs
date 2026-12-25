@@ -5,6 +5,8 @@ mod characterize;
 mod check;
 mod check_bin;
 mod cli_support;
+#[cfg(test)]
+mod command_tests;
 mod compat;
 mod compile;
 mod cosim;
