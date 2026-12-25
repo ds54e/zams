@@ -76,6 +76,36 @@ impl<'a> Decoder<'a> {
         let value = self.finite()?;
         (value >= 0.).then_some(value).ok_or_else(invalid)
     }
+    pub(crate) fn positive(&mut self) -> Result<f64> {
+        let value = self.finite()?;
+        (value > 0.).then_some(value).ok_or_else(invalid)
+    }
+    /// A signed minimum may still have its unobserved +infinity sentinel.
+    pub(crate) fn finite_or_pos_inf(&mut self) -> Result<f64> {
+        let value = self.float()?;
+        (value > f64::NEG_INFINITY)
+            .then_some(value)
+            .ok_or_else(invalid)
+    }
+    /// Positive duration or the unbounded +infinity sentinel.
+    pub(crate) fn positive_or_inf(&mut self) -> Result<f64> {
+        let value = self.float()?;
+        (value > 0.).then_some(value).ok_or_else(invalid)
+    }
+    pub(crate) fn fraction(&mut self) -> Result<f64> {
+        let value = self.float()?;
+        (0.0..=1.0)
+            .contains(&value)
+            .then_some(value)
+            .ok_or_else(invalid)
+    }
+    /// Preserve all finite bits, including signed zeros and subnormals.
+    pub(crate) fn finite_floats(&mut self, expected: usize) -> Result<Arc<[f64]>> {
+        if self.count(8)? != expected {
+            return Err(invalid());
+        }
+        (0..expected).map(|_| self.finite()).collect()
+    }
     pub(crate) fn floats(&mut self, expected: usize) -> Result<Arc<[f64]>> {
         if self.size()? != expected || expected > self.0.len() / 8 {
             return Err(invalid());

@@ -38,11 +38,16 @@ impl Encoder {
     }
 }
 impl Decoder<'_> {
-    fn sample(&mut self, n: usize, q: usize) -> Result<ChargeSample> {
+    fn sample(&mut self, n: usize, q: usize, end: f64) -> Result<ChargeSample> {
+        // The controller divides by the interval from this earlier endpoint.
+        let time = self.nonnegative()?;
+        if time >= end {
+            return Err(invalid());
+        }
         Ok(ChargeSample {
-            time: self.float()?,
-            x: self.floats(n)?,
-            q: self.floats(q)?,
+            time,
+            x: self.finite_floats(n)?,
+            q: self.finite_floats(q)?,
         })
     }
 }
@@ -376,12 +381,53 @@ impl Simulator {
         self.read_analog(input, Restore::Prepared)
     }
 
-    fn read_analog(&mut self, mut input: impl Read, restore: Restore) -> Result<Vec<u8>> {
+    fn disk_read_limit(&self, cp: &PortableCheckpoint) -> usize {
+        // Even a cold template includes five full solution-width arrays.
+        // Allow for a filled Gear stencil, noise and device-local state on
+        // restart. Native Jacobian anchors and delay windows can dominate
+        // the template, so budget those separately by local row and port.
+        let local = self.circuit.truncation_size().saturating_sub(cp.x.len());
+        let delays = self
+            .circuit
+            .channels
+            .iter()
+            .fold(self.circuit.line_history.len(), |rows, channel| {
+                rows.saturating_add(channel.waves.len())
+            });
+        // Leave headroom for caller context and variable-length histories.
+        // This is a read ceiling, never an up-front allocation.
+        (256usize << 20)
+            .saturating_add(cp.size_bytes().saturating_mul(8))
+            .saturating_add(cp.limiter_states.as_deref().map_or(0, size_of_val))
+            .saturating_add(local.saturating_mul(1024))
+            .saturating_add(delays.saturating_mul(256 << 10))
+            .min(isize::MAX as usize - 1)
+    }
+
+    fn disk_payload(body: &[u8]) -> Result<&[u8]> {
+        body.strip_prefix(Self::ANALOG_CHECKPOINT_MAGIC).ok_or_else(|| {
+            error("invalid analog disk checkpoint header, expected ZAMSCKP (regenerate with Zams)")
+        })
+    }
+
+    fn read_image(input: impl Read, limit: usize) -> Result<Vec<u8>> {
+        let read_error = |e| error(format!("reading analog checkpoint: {e}"));
+        // Read one byte past the budget to distinguish EOF at the limit
+        // from an oversized stream with a valid prefix.
+        let mut input = input.take(limit as u64 + 1);
+        let mut bytes = vec![0; Self::ANALOG_CHECKPOINT_MAGIC.len()];
+        input.read_exact(&mut bytes).map_err(read_error)?;
+        Self::disk_payload(&bytes)?;
+        input.read_to_end(&mut bytes).map_err(read_error)?;
+        if bytes.len() > limit {
+            return Err(error("analog checkpoint exceeds image-size limit"));
+        }
+        Ok(bytes)
+    }
+
+    fn read_analog(&mut self, input: impl Read, restore: Restore) -> Result<Vec<u8>> {
         let (cp, _) = self.disk_template()?;
-        let mut bytes = Vec::new();
-        input
-            .read_to_end(&mut bytes)
-            .map_err(|e| error(format!("reading analog checkpoint: {e}")))?;
+        let bytes = Self::read_image(input, self.disk_read_limit(&cp))?;
         let events = !self.circuit.event_bindings.is_empty();
         self.read_disk(&bytes, restore, cp, |cp, context| {
             let mut reader = Decoder(context);
@@ -412,9 +458,7 @@ impl Simulator {
         context: impl FnOnce(&mut PortableCheckpoint, &[u8]) -> Result<T>,
     ) -> Result<T> {
         let (body, tail) = bytes.split_last_chunk::<8>().ok_or_else(invalid)?;
-        let payload = body.strip_prefix(Self::ANALOG_CHECKPOINT_MAGIC).ok_or_else(|| {
-            error("invalid analog disk checkpoint header, expected ZAMSCKP (regenerate with Zams)")
-        })?;
+        let payload = Self::disk_payload(body)?;
         if *tail != fnv1a(FNV_OFFSET, body).to_le_bytes() {
             return Err(invalid());
         }
@@ -433,15 +477,18 @@ impl Simulator {
             self.historical_disk_circuit((layout, params), prepared)?
         };
         cp.trajectory_hash = r.word()?;
-        cp.time = r.float()?;
+        // Validate the clock before using it to bound any delay history.
+        cp.time = r.nonnegative()?;
         cp.initial_dc = r.flag()?;
-        cp.bound_step = r.float()?;
+        // A circuit with no active device or line limit writes +infinity.
+        cp.bound_step = r.positive_or_inf()?;
         let n = self.x.len();
         let storage = self.circuit.truncation_size();
-        cp.x = r.floats(n)?;
-        cp.q = r.floats(n)?;
-        cp.qdot = r.floats(n)?;
-        cp.truncation = r.flag()?.then(|| r.floats(storage)).transpose()?;
+        // State, charge, rates and device-local LTE samples are signed and finite.
+        cp.x = r.finite_floats(n)?;
+        cp.q = r.finite_floats(n)?;
+        cp.qdot = r.finite_floats(n)?;
+        cp.truncation = r.flag()?.then(|| r.finite_floats(storage)).transpose()?;
         for channel in Arc::make_mut(&mut circuit.channels) {
             channel.decode(&mut r, cp.time, launch_events)?;
         }
@@ -465,9 +512,6 @@ impl Simulator {
         c.freeze_next_cell = false;
         if let Some(fmax) = self.config.noise_fmax {
             self.config.check_noise_horizon(cp.time)?;
-            if !cp.time.is_finite() || cp.time < 0. {
-                return Err(invalid());
-            }
             if r.flag()? {
                 let tagged = r.word()?;
                 let index = tagged & !(HAS_BANKS | HAS_PARENT_DRAW | HAS_FITTED);
@@ -477,17 +521,15 @@ impl Simulator {
                 } else {
                     seed
                 };
-                let max_c2 = r.nonnegative()?;
-                let current = r.floats(n)?;
+                let max_c2 = r.fraction()?;
+                let current = r.finite_floats(n)?;
                 let width = 0.5 / fmax;
                 let active = NoiseCell::index_at(cp.time, width);
                 // The saved index distinguishes outgoing and already-settled
                 // cells at the same mesh time without changing the disk format.
                 c.freeze_next_cell = index.checked_add(1) == Some(active)
                     && NoiseCell::edge_index(cp.time, width) == Some(active);
-                if (index != active && !c.freeze_next_cell)
-                    || current.iter().any(|v| !v.is_finite())
-                {
+                if index != active && !c.freeze_next_cell {
                     return Err(invalid());
                 }
                 c.noise_cell = Some(NoiseCell {
@@ -511,37 +553,46 @@ impl Simulator {
                 });
             }
         }
-        c.next_h = r.float()?;
-        c.previous_error = r.float()?;
+        // The PI controller starts at 1 and floors accepted errors above zero.
+        c.next_h = r.positive()?;
+        c.previous_error = r.positive()?;
         if self.config.sqrt2_ladder() {
             c.ladder_dwell = match r.word()? {
                 n @ 0..=2 => n as u8,
                 _ => return Err(invalid()),
             };
         }
-        c.delta = r.floats(n)?;
+        c.delta = r.finite_floats(n)?;
+        if n > r.0.len() / 8 {
+            return Err(invalid());
+        }
         c.alternating = (0..n).map(|_| r.size()).collect::<Result<_>>()?;
         c.damp = r.size()?;
         if c.governor().0 > DefectGovernor::MAX_STATE {
             return Err(invalid());
         }
-        c.previous = r.flag()?.then(|| r.sample(n, n)).transpose()?;
+        c.previous = r.flag()?.then(|| r.sample(n, n, cp.time)).transpose()?;
         let history = r.size()?;
         if history > 2 {
             return Err(invalid());
         }
         c.charge_history.clear();
         for _ in 0..history {
-            c.charge_history.push(r.sample(n, storage)?);
+            let sample = r.sample(n, storage, cp.time)?;
+            if c.charge_history
+                .last()
+                .is_some_and(|s| s.time >= sample.time)
+            {
+                return Err(invalid());
+            }
+            c.charge_history.push(sample);
         }
         for s in Arc::make_mut(&mut cp.switches) {
             s.on = r.flag()?;
         }
-        let count = r.size()?;
-        if count > r.0.len() / 40 {
-            return Err(invalid());
-        }
-        let mut probes = Vec::with_capacity(count);
+        let count = r.count(40)?;
+        let mut probes = Vec::new();
+        probes.try_reserve_exact(count).map_err(|_| invalid())?;
         for _ in 0..count {
             let p = Node(r.size()?);
             let n_node = Node(r.size()?);
@@ -551,12 +602,21 @@ impl Simulator {
             {
                 return Err(invalid());
             }
+            let conductance = r.finite()?;
+            let charge = r.finite()?;
+            // Probes can be added mid-run. Until first observed, a probe has
+            // zero charge and +infinity as its minimum node voltage.
+            let min_n = if charge == 0. {
+                r.finite_or_pos_inf()?
+            } else {
+                r.finite()?
+            };
             probes.push(CurrentProbe {
                 p,
                 n: n_node,
-                conductance: r.float()?,
-                charge: r.float()?,
-                min_n: r.float()?,
+                conductance,
+                charge,
+                min_n,
             });
         }
         cp.probes = probes.into();
@@ -565,10 +625,14 @@ impl Simulator {
             rejected: r.word()?,
             lte_rejected: r.word()?,
             damping_steps: r.word()?,
-            min_accepted: r.float()?,
-            max_c_igid_squared: r.float()?,
+            min_accepted: r.positive_or_inf()?,
+            max_c_igid_squared: r.fraction()?,
             ..Default::default()
         };
+        // Only the empty set of accepted steps has an infinite minimum.
+        if (cp.stats.accepted == 0) != (cp.stats.min_accepted == f64::INFINITY) {
+            return Err(invalid());
+        }
         let counts = &mut cp.stats.rejection_reasons;
         counts.lte = cp.stats.lte_rejected;
         counts.newton = r.word()?;
@@ -590,11 +654,10 @@ impl Simulator {
             }
         }
         if let Some(states) = &mut cp.limiter_states {
-            // This bias will be passed to native code during limiter replay.
-            if r.word()? != LIMITER_STATES || cp.x.iter().any(|v| !v.is_finite()) {
+            if r.word()? != LIMITER_STATES {
                 return Err(invalid());
             }
-            *states = r.floats(states.len())?;
+            *states = r.finite_floats(states.len())?;
         }
         let section = if let Some(rest) = r.0.strip_prefix(ADAPTER_BYPASS) {
             r.0 = rest;
@@ -659,8 +722,8 @@ impl Simulator {
         // from the destination used as the decoding template.
         cp.floating_jump = if let Some(rest) = r.0.strip_prefix(FLOATING_JUMP) {
             r.0 = rest;
-            let time = r.float()?;
-            if !time.is_finite() || time < 0. || time > cp.time {
+            let time = r.nonnegative()?;
+            if time > cp.time {
                 return Err(invalid());
             }
             Some(time)
@@ -677,11 +740,7 @@ impl Simulator {
             }
         }
         let context_len = r.size()?;
-        if r.0.len() != context_len
-            || !cp.time.is_finite()
-            || cp.time < 0.
-            || !(c.next_h > 0. && c.next_h.is_finite())
-        {
+        if r.0.len() != context_len {
             return Err(invalid());
         }
         let result = context(&mut cp, r.0)?;
@@ -713,6 +772,145 @@ impl Simulator {
         }
         self.accepted.native = native;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gear() -> Result<Simulator> {
+        let circuit = crate::parse_netlist("R1 x 0 1\nC1 x 0 1\n.ic V(x)=-1")?;
+        let x = circuit.node("x").unwrap();
+        let config = Config {
+            method: Method::Gear2,
+            initial_step: 1e-6,
+            max_step: 1e-6,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(circuit, config, vec![], false)?;
+        sim.current_probes
+            .push(CurrentProbe::new(crate::GROUND, x, 1.));
+        Ok(sim)
+    }
+
+    fn save(sim: &Simulator) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        sim.save_analog(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[test]
+    fn startup_and_populated_stencils_round_trip_every_bit() -> Result<()> {
+        let mut live = gear()?;
+        let mut dest = gear()?;
+        assert_eq!(live.stats.min_accepted, f64::INFINITY);
+        assert_eq!(live.current_probes[0].min_n, f64::INFINITY);
+        for step in 0..=3 {
+            if step == 2 {
+                let x = live.circuit.node("x").unwrap();
+                live.current_probes
+                    .push(CurrentProbe::new(x, crate::GROUND, 1.));
+            }
+            assert_eq!(live.accepted.bound_step, f64::INFINITY);
+            let image = save(&live)?;
+            dest.restart_analog(&image[..])?;
+            assert_eq!(save(&dest)?, image);
+            live.step(1.)?;
+            dest.step(1.)?;
+            assert_eq!(save(&dest)?, save(&live)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_numerical_state_is_rejected_before_install() -> Result<()> {
+        let mut sim = gear()?;
+        for _ in 0..3 {
+            sim.step(1.)?;
+        }
+        let (mut cp, tral) = sim.disk_template()?;
+        assert_eq!(cp.controller.charge_history.len(), 2);
+        assert_ne!(cp.probes[0].charge, 0.);
+        sim.step(1.)?;
+        let live = save(&sim)?;
+
+        // Change just one field and use the writer to recompute the checksum.
+        macro_rules! reject {
+            ($field:expr, $values:expr) => {{
+                let original = $field;
+                for bad in $values {
+                    $field = bad;
+                    let mut image = Vec::new();
+                    sim.write_disk(&mut image, &[], &cp, tral.as_ref())?;
+                    assert!(
+                        sim.restart_analog(&image[..]).is_err(),
+                        "{} = {bad}",
+                        stringify!($field)
+                    );
+                    assert_eq!(save(&sim)?, live);
+                }
+                $field = original;
+            }};
+        }
+        let nonfinite = [f64::NAN, f64::NEG_INFINITY, f64::INFINITY];
+        reject!(cp.time, nonfinite);
+        reject!(cp.time, [-1.]);
+        reject!(cp.bound_step, [f64::NAN, f64::NEG_INFINITY, -1., 0.]);
+        reject!(Arc::make_mut(&mut cp.x)[0], nonfinite);
+        reject!(Arc::make_mut(&mut cp.q)[0], nonfinite);
+        reject!(Arc::make_mut(&mut cp.qdot)[0], nonfinite);
+        reject!(Arc::make_mut(cp.truncation.as_mut().unwrap())[0], nonfinite);
+        reject!(cp.controller.previous_error, nonfinite);
+        reject!(cp.controller.previous_error, [-1., 0.]);
+        reject!(Arc::make_mut(&mut cp.controller.delta)[0], nonfinite);
+        reject!(cp.controller.previous.as_mut().unwrap().time, nonfinite);
+        reject!(
+            Arc::make_mut(&mut cp.controller.previous.as_mut().unwrap().x)[0],
+            nonfinite
+        );
+        reject!(
+            Arc::make_mut(&mut cp.controller.previous.as_mut().unwrap().q)[0],
+            nonfinite
+        );
+        reject!(cp.controller.charge_history[0].time, nonfinite);
+        reject!(
+            cp.controller.charge_history[1].time,
+            [cp.time, cp.controller.charge_history[0].time]
+        );
+        reject!(
+            Arc::make_mut(&mut cp.controller.charge_history[1].x)[0],
+            nonfinite
+        );
+        reject!(
+            Arc::make_mut(&mut cp.controller.charge_history[0].q)[0],
+            nonfinite
+        );
+        reject!(Arc::make_mut(&mut cp.probes)[0].conductance, nonfinite);
+        reject!(Arc::make_mut(&mut cp.probes)[0].charge, nonfinite);
+        reject!(Arc::make_mut(&mut cp.probes)[0].min_n, nonfinite);
+        reject!(cp.stats.min_accepted, nonfinite);
+        reject!(cp.stats.max_c_igid_squared, nonfinite);
+        reject!(cp.stats.max_c_igid_squared, [-1., 1_f64.next_up()]);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_image_reader_checks_header_and_consumes_only_one_excess_byte() -> Result<()> {
+        let sim = gear()?;
+        let image = save(&sim)?;
+        assert_eq!(Simulator::read_image(&image[..], image.len())?, image);
+        let mut long = std::io::Cursor::new(&image);
+        let err = Simulator::read_image(&mut long, 64).unwrap_err();
+        assert!(err.to_string().contains("image-size limit"), "{err}");
+        assert_eq!(long.position(), 65);
+        let mut wrong = std::io::Cursor::new([0; 128]);
+        assert!(Simulator::read_image(&mut wrong, 64).is_err());
+        assert_eq!(
+            wrong.position(),
+            Simulator::ANALOG_CHECKPOINT_MAGIC.len() as u64
+        );
+        Ok(())
     }
 }
 
