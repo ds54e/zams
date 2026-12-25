@@ -5,6 +5,36 @@ use super::*;
 use std::collections::HashSet;
 use std::marker::PhantomData;
 
+// Each private entry is (descriptor, augmented row-major slot). Preserve
+// repeated destinations and the descriptor traversal order of the scalar
+// stamp. Oversized descriptors stay on the general iterator.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct PrivateScatter {
+    ranges: [std::ops::Range<usize>; EVAL_DEVICES],
+    entries: Vec<[u16; 2]>,
+}
+
+impl PrivateScatter {
+    pub(super) fn bind(&mut self, lane: usize, layout: &Layout, rows: &[usize]) {
+        if layout.entries.len() > u16::MAX as usize || rows.len() > DENSE_MAX {
+            return;
+        }
+        let start = self.entries.len();
+        self.entries
+            .extend(layout.active_entries.iter().map(|&entry| {
+                let (i, j, _) = layout.entries[entry];
+                let slot = (rows.len() + 1) * rows[i as usize] + rows[j as usize];
+                [entry as u16, slot as u16]
+            }));
+        self.ranges[lane] = start..self.entries.len();
+    }
+
+    #[inline]
+    pub(super) fn lane(&self, lane: usize) -> &[[u16; 2]] {
+        &self.entries[self.ranges[lane].clone()]
+    }
+}
+
 // Partition destinations, never contributions to the same destination.
 // Each list replays the scalar additions directly onto the caller's seed.
 #[derive(Debug, PartialEq, Eq)]
