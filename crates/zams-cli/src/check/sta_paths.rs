@@ -1,12 +1,14 @@
 //! Sign off a frozen set of externally selected paths against standalone ngspice.
-use std::io::Write as _;
+use std::io::{self, Write as _};
 mod circuit;
 mod input;
 mod measure;
 mod sdf;
 use crate::{
+    compile::file_digest,
     parse_flags,
     rc::{slice::Extraction, Network},
+    source_text::{open_input_file, read_regular_string},
     Result, Scratch,
 };
 use circuit::{Design, PathCircuit};
@@ -22,7 +24,7 @@ use std::{
 };
 use zams_cli::{
     json_envelope::{Envelope, Provenance, Status},
-    pdk_install::{hex, sha256_bytes, sha256_file},
+    pdk_install::{hex, sha256_bytes},
     quote_json as q,
 };
 
@@ -108,14 +110,18 @@ fn prepare<'a>(
     let reference = scratch.0.join("ngspice");
     fs::create_dir(&reference)?;
     let ng = crate::ngspice_binary(None)?;
-    hashes.insert("ngspice".into(), sha256_file(&ng)?);
+    hashes.insert("ngspice".into(), file_digest(&ng)?);
     let mut flags = BTreeMap::from([("--threads".to_owned(), opts.flags["--threads"].clone())]);
     if let Some(paths) = opts.flags.get("--osdi") {
         let mut init = String::new();
         for (i, path) in crate::osdi_paths(paths).enumerate() {
             let name = format!("model{i}.osdi");
-            hashes.insert(name.clone(), sha256_file(Path::new(path))?);
-            fs::copy(path, reference.join(&name))?;
+            let staged = reference.join(&name);
+            io::copy(
+                &mut open_input_file(Path::new(path))?,
+                &mut fs::File::create(&staged)?,
+            )?;
+            hashes.insert(name.clone(), file_digest(&staged)?);
             // .spiceinit runs before deck parsing. pre_osdi belongs to a
             // deck control block and is not a startup command.
             writeln!(init, "osdi ./{name}")?;
@@ -125,7 +131,7 @@ fn prepare<'a>(
     }
     let models = d.files["models"].canonicalize()?;
     let cells = d.files["cells"].canonicalize()?;
-    let ports = circuit::subckts(&fs::read_to_string(&cells)?)?;
+    let ports = circuit::subckts(&read_regular_string(&cells)?)?;
     let header = format!("OpenSTA path\n.lib \"{}\" {}\n.include \"{}\"\n.temp {}\n.option reltol=1e-5\nVrail vdd 0 {}\n",
         models.display(), d.section, cells.display(), d.corner["nom_temperature"], d.vdd()
     );
@@ -274,7 +280,17 @@ fn execute(opts: Options) -> Result<Status> {
     }
     let mut hashes = d.hashes.clone();
     hashes.insert("paths".into(), digest(text.as_bytes()));
-    let design = prepare(&opts, &d, &mut hashes);
+    // A special file named by the dump is an input error, just like a
+    // special file passed directly to --sta-paths.
+    let design = match prepare(&opts, &d, &mut hashes) {
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::InvalidInput) =>
+        {
+            return Err(e)
+        }
+        result => result,
+    };
     let mut status = if design.is_ok() {
         Status::Pass
     } else {

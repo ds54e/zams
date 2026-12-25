@@ -227,7 +227,7 @@ fn pat(text: &str) -> Result<Option<String>> {
 fn vector(path: &std::path::Path) -> Result<Vec<zams_solve::SpiceLine>> {
     use crate::expr::scalar;
     use std::fmt::Write;
-    let text = std::fs::read_to_string(path)?;
+    let text = crate::source_text::read_input_text(path, crate::source_text::MAX_DATA_BYTES)?;
     let mut names = vec![];
     let mut io = vec![];
     let mut radix = vec![];

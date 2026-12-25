@@ -80,6 +80,11 @@ requires a power of two samples (2 to 2^24) per nonempty run. Unavailable metric
 blank in CSV and null in JSON. Query JSON contains columns and rows, with null for
 nonfinite samples.";
 
+pub(super) fn open_recording(path: impl AsRef<Path>) -> io::Result<Recording> {
+    let file = crate::source_text::open_input_file(path.as_ref())?;
+    Reader::open(file)
+}
+
 // XWF2 does not distinguish a SPICE subcircuit prefix from a cosim island.
 // Keep all possible spellings through projection so an exact island wins
 // and an ambiguous case-insensitive lookup never selects the first column.
@@ -336,7 +341,7 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
         return post::run(command, &flags, path, &window, run);
     }
     let run = run.unwrap_or(0);
-    let mut r = Reader::open(File::open(path)?)?;
+    let mut r = open_recording(path)?;
     if run >= r.run_count() {
         return Err(format!("unknown waveform run {run}").into());
     }
@@ -363,7 +368,7 @@ fn run_command(command: &str, args: impl Iterator<Item = String>) -> Result<()> 
             writeln!(out, "{row},{time},{}", if rising { "rise" } else { "fall" })
         })?;
     } else if let Some(options) = comparison {
-        let mut other = Reader::open(File::open(get("--other")?)?)?;
+        let mut other = open_recording(get("--other")?)?;
         if r.run_count() != other.run_count() {
             return Err("waveform run counts differ".into());
         }

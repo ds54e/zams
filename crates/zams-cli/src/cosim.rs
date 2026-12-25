@@ -1649,6 +1649,18 @@ fn add_defines(flags: &mut Flags, definitions: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+// Generated SV can be large. Keep the same per-file limit for source scans,
+// header discovery and the preprocessed file passed to the port parser.
+fn read_sv(path: &Path) -> std::io::Result<String> {
+    crate::source_text::read_input_text(path, crate::source_text::MAX_DATA_BYTES)
+}
+
+// Edge and dependency scans also accept non-UTF-8 comments.
+fn read_sv_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    crate::source_text::read_bounded_regular_file(path, crate::source_text::MAX_DATA_BYTES)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
 fn sv_files(flags: &Flags, include_dirs: &[PathBuf]) -> Result<filelist::FileList> {
     let mut project = match flags.get("-f") {
         Some(path) => filelist::FileList::read(Path::new(path))?,

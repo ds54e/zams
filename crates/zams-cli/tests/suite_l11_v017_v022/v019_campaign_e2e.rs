@@ -4,6 +4,9 @@
 mod json;
 #[path = "../support/test_dir.rs"]
 mod test_dir;
+#[cfg(target_os = "linux")]
+#[path = "../support/write_lease.rs"]
+mod write_lease;
 
 use std::{fs, path::PathBuf, process::Command};
 use zams_cli::{campaign::CHUNK_TRIALS, pdk_install::sha256_bytes};
@@ -256,45 +259,78 @@ fn c3_extend_rescore_and_invalidate_a_single_corner() {
 
 #[cfg(unix)]
 fn c3_edit_before_fingerprint(deck: &str, name: &str, original: &str, edited: &str) {
-    use std::io::Write;
-
     let f = Fixture::new();
     let target = f.0.join(name);
     let gate = f.0.join("gate.pwl");
-    let samples = "0 0\n1n 0\n";
+    let mut samples = String::from("0 0\n1n 0\n");
+    if !cfg!(target_os = "linux") {
+        // Allow time to observe the read while the parser hashes a comment.
+        samples.push('#');
+        samples.push_str(&"x".repeat(4 << 20));
+    }
     fs::write(f.0.join("deck.sp"), deck).unwrap();
     fs::write(&target, original).unwrap();
     fs::write(&gate, samples).unwrap();
     let args = ["--analysis", "tran", "--probe", "v(out)"];
     success(f.command("clean", 1, 1).args(args));
 
-    // The parser opens this second waveform only after consuming the target.
-    // Replace the FIFO with identical bytes for fingerprinting before letting
-    // the reader proceed, so only the target's content changes.
-    fs::remove_file(&gate).unwrap();
-    assert!(Command::new("mkfifo")
-        .arg(&gate)
-        .status()
-        .unwrap()
-        .success());
-    let edit = edited.to_owned();
-    let writer = std::thread::spawn(move || {
-        let mut pipe = fs::OpenOptions::new().write(true).open(&gate).unwrap();
-        fs::write(target, edit).unwrap();
-        fs::remove_file(&gate).unwrap();
-        fs::write(gate, samples).unwrap();
-        pipe.write_all(samples.as_bytes()).unwrap();
-    });
-    let out = f.command("out", 1, 1).args(args).output().unwrap();
+    // Both parsers open the second waveform only after consuming the target.
+    // Change only the target, atomically, before the point is fingerprinted.
+    let edit = f.0.join("edit");
+    fs::write(&edit, edited).unwrap();
+    let mut command = f.command("out", 1, 1);
+    command.args(args);
+    #[cfg(target_os = "linux")]
+    let out = write_lease::with_lease(&gate, Some((&edit, &target)), || command.output().unwrap());
+    #[cfg(not(target_os = "linux"))]
+    let out = edit_on_read(command, gate, edit, target);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success() && err.contains("campaign input changed") && err.contains(name),
         "{out:?}"
     );
-    writer.join().unwrap();
     for file in ["trials.zlg", "report.csv", "report.json"] {
         assert!(!f.0.join("out").join(file).exists());
     }
+}
+
+// Other Unix systems lack Linux write leases. Rearm the access timestamp
+// after the clean run and wait for the first read of the padded waveform.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn edit_on_read(
+    mut command: Command,
+    gate: PathBuf,
+    edit: PathBuf,
+    target: PathBuf,
+) -> std::process::Output {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant, UNIX_EPOCH},
+    };
+
+    let gate = fs::File::open(gate).unwrap();
+    gate.set_times(fs::FileTimes::new().set_accessed(UNIX_EPOCH))
+        .unwrap();
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while gate.metadata().unwrap().accessed().unwrap() == UNIX_EPOCH {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "campaign exited before reading gate.pwl"
+        );
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("no read of gate.pwl");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    fs::rename(edit, target).unwrap();
+    child.wait_with_output().unwrap()
 }
 
 #[cfg(unix)]

@@ -220,7 +220,7 @@ impl Dump {
             }
         }
         for (key, file) in &self.files {
-            if self.hashes.get(key) != Some(&sha256_file(file)?) {
+            if self.hashes.get(key) != Some(&file_digest(file)?) {
                 return Err(format!("SHA-256 mismatch for {key}").into());
             }
         }
@@ -230,7 +230,7 @@ impl Dump {
         {
             return Err("unexpected dump script or input hashes".into());
         }
-        let lib = liberty_without_comments(&fs::read_to_string(&self.files["liberty"])?)?;
+        let lib = liberty_without_comments(&read_regular_string(&self.files["liberty"])?)?;
         let attr = |name: &str| -> Result<f64> {
             let value = *self
                 .corner

@@ -38,7 +38,7 @@ pub(super) fn zoom(mut args: Vec<String>) -> crate::Result<()> {
         return Ok(());
     };
     let get = |name| flags.get(name).ok_or_else(|| format!("missing {name}"));
-    let mut reader = zams_cli::xwf2::Reader::open(std::fs::File::open(get("--wave-in")?)?)?;
+    let mut reader = query::open_recording(get("--wave-in")?)?;
     let column = query::column(&reader, get("--probe")?)?;
     let run = flags
         .get("--run")

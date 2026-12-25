@@ -433,7 +433,7 @@ pub(super) fn discover(
     }
     let mut selected = None;
     for path in crate::cosim::sv_files(flags, includes)?.sources {
-        if let Some(ports) = top_ports(&std::fs::read_to_string(&path)?, top)? {
+        if let Some(ports) = top_ports(&crate::cosim::read_sv(&path)?, top)? {
             if selected.replace(ports).is_some() {
                 return Err(format!("COSIM-AUTO-CONNECT: ambiguous top {top}").into());
             }

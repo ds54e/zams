@@ -5,10 +5,10 @@ use super::{
     output, sv_files, CliRecording, Flags, Profile, RecordingMode, Result, Scratch, Session, Trial,
     TrialResult,
 };
-use crate::compile::digest;
+use crate::compile::{digest, file_digest};
 use std::{
-    fs::{self, File},
-    io::{BufReader, Write},
+    fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 use zams_solve::incremental_cache::{PrefixCacheKey, PrefixInputs};
@@ -27,10 +27,6 @@ pub(super) fn validate(flags: &Flags, saving: bool) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn file_digest(path: &Path) -> Result<String> {
-    Ok(digest(BufReader::new(File::open(path)?))?)
 }
 
 fn identity(

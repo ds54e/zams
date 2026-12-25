@@ -161,7 +161,7 @@ impl Events {
     pub(super) fn open(event_file: &Path, strict: bool) -> Result<(Self, Tick)> {
         let mut events = Events {
             strict,
-            input: BufReader::new(File::open(event_file)?),
+            input: BufReader::new(crate::source_text::open_input_file(event_file)?),
             line: String::new(),
             previous: PhysTime(0),
             number: 0,

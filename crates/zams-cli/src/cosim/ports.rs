@@ -6,11 +6,10 @@ pub(crate) mod inventory;
 mod legacy;
 pub(super) use electrical::electrical;
 mod lower;
-use super::{Backend, DigitalBackend, Map, Result};
+use super::{read_sv, Backend, DigitalBackend, Map, Result};
 use hierarchy::check_ports;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -1239,7 +1238,7 @@ pub(super) fn inspect_sources<T>(
 ) -> Result<T> {
     let inputs = sources
         .iter()
-        .map(fs::read_to_string)
+        .map(|path| read_sv(path))
         .collect::<std::io::Result<Vec<_>>>()?;
     let mut words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
     let expanded;
@@ -1315,7 +1314,7 @@ pub(super) fn inspect_sources<T>(
             .into());
         }
         expanded = if is_icarus {
-            fs::read_to_string(&preprocessed)?
+            read_sv(&preprocessed)?
         } else {
             String::from_utf8(output.stdout)?
         };
@@ -1354,7 +1353,7 @@ pub(super) fn infer<'a>(
     if let Some(controller) = controller {
         if controller.companion && mapped.keys().any(|name| name.contains('.')) {
             let path = controller.celox_source().ok_or("COSIM-ACMI-BACKEND: Celox and Veryl runners require top-level ports or a direct Celox SV stub in one file")?;
-            return infer(&tokens(&fs::read_to_string(path)?));
+            return infer(&tokens(&read_sv(path)?));
         }
         return infer(&tokens(&controller.interface()?));
     }

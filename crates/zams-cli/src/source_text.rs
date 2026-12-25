@@ -10,22 +10,10 @@ pub const MAX_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest generated table, lock or dump read into memory at once.
 pub const MAX_DATA_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Read a regular file of at most `max_bytes`, following symlinks.
-///
-/// Fails with [`io::ErrorKind::InvalidInput`] for anything but a regular file
-/// and [`io::ErrorKind::FileTooLarge`] above the limit. Errors omit the path.
-///
-/// The type is checked before opening, since opening a device can have side
-/// effects, and again on the open handle in case the path was replaced in
-/// between. The open is nonblocking on Unix, so a named pipe swapped in with no
-/// writer reaches the second check instead of hanging.
-pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
-    let too_large = || {
-        io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            format!("file exceeds {max_bytes} bytes"),
-        )
-    };
+// Opening a device can have side effects. Check the path first, then the
+// handle in case the path changed. A FIFO swapped in between the checks
+// must reach the second check without waiting for a writer.
+fn open_checked(path: &Path, check_size: impl Fn(u64) -> io::Result<()>) -> io::Result<File> {
     let check = |meta: fs::Metadata| {
         if !meta.is_file() {
             return Err(io::Error::new(
@@ -33,21 +21,63 @@ pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<
                 "expected a regular file",
             ));
         }
-        if meta.len() > max_bytes {
-            return Err(too_large());
+        check_size(meta.len())
+    };
+    // O_NONBLOCK can request a write lease break and return WouldBlock
+    // before the holder releases it. Allow about a second for handoff.
+    // Recheck the path and keep O_NONBLOCK on every attempt in case a
+    // named pipe replaced the original file during the wait.
+    let mut delay_ms = 1;
+    let file = loop {
+        check(fs::metadata(path)?)?;
+        match open_nonblocking(path) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && delay_ms <= 512 => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                delay_ms *= 2;
+            }
+            result => break result?,
+        }
+    };
+    check(file.metadata()?)?;
+    Ok(file)
+}
+
+/// Open a regular file, following symlinks, with no limit on its size.
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<File> {
+    open_checked(path, |_| Ok(()))
+}
+
+/// Open a regular input for streaming, including the path in any error.
+pub fn open_input_file(path: &Path) -> io::Result<File> {
+    open_regular_file(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+/// Read a large UTF-8 input without a size limit. The caller adds the path.
+pub fn read_regular_string(path: &Path) -> io::Result<String> {
+    io::read_to_string(open_regular_file(path)?)
+}
+
+/// Read a regular file of at most `max_bytes`, following symlinks.
+///
+/// Fails with [`io::ErrorKind::InvalidInput`] for anything but a regular file
+/// and [`io::ErrorKind::FileTooLarge`] above the limit. Errors omit the path.
+pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let check_size = |len| {
+        if len > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("file exceeds {max_bytes} bytes"),
+            ));
         }
         Ok(())
     };
-    check(fs::metadata(path)?)?;
-    let file = open_nonblocking(path)?;
-    check(file.metadata()?)?;
+    let file = open_checked(path, check_size)?;
     // One extra byte detects growth, and files such as /proc report no length.
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(too_large());
-    }
+    check_size(bytes.len() as u64)?;
     Ok(bytes)
 }
 
@@ -158,10 +188,7 @@ pub struct SourceText<R = BufReader<File>> {
 
 impl SourceText {
     pub fn load(path: &Path) -> io::Result<Self> {
-        let mut reader = BufReader::new(
-            File::open(path)
-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?,
-        );
+        let mut reader = BufReader::new(open_input_file(path)?);
         if matches!(reader.fill_buf()?, [0xff, 0xfe, ..] | [0xfe, 0xff, ..]) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -241,6 +268,10 @@ impl<R: BufRead> SourceText<R> {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/write_lease.rs"]
+mod write_lease;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +328,25 @@ mod tests {
             std::env::temp_dir().join(format!("zams-source-text-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn source_text_streams_regular_files_above_the_data_limit() {
+        let dir = scratch("stream");
+        let path = dir.join("large.spef");
+        fs::write(&path, "*SPEF\n").unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_DATA_BYTES + 1)
+            .unwrap();
+        let mut reader = SourceText::load(&path).unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line, 80).unwrap();
+        assert_eq!(line, "*SPEF\n");
+        drop(reader);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -358,6 +408,17 @@ mod tests {
         assert_eq!(read_input_text(&dir.join("file"), 2).unwrap(), "{}");
         let error = read_input_text(&dir.join("device"), 2).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regular_file_open_retries_until_the_writer_releases_its_lease() {
+        let dir = scratch("lease");
+        let path = dir.join("plan.json");
+        fs::write(&path, "{}").unwrap();
+        let result = write_lease::with_lease(&path, None, || read_input_text(&path, 2));
+        assert_eq!(result.unwrap(), "{}");
         fs::remove_dir_all(dir).unwrap();
     }
 

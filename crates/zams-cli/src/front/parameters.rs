@@ -150,6 +150,52 @@ impl Literals {
     }
 }
 
+// Option expressions can need the declarations before the literal environment
+// is installed. Keep bare flags, numeric literals and keyword settings fast.
+fn literal_options(line: &SpiceLine, args: &str) -> Option<()> {
+    let mut literal = true;
+    visit_options(line, &comma_fields(args).ok()?, |key, _, fields| {
+        literal &= match fields {
+            [_] => true,
+            [_, "=", value] | [_, value] => {
+                let keyword = matches!(
+                    key.as_str(),
+                    "method"
+                        | "errpreset"
+                        | "switch"
+                        | "parhier"
+                        | "savecurrents"
+                        | "trannoise_flicker"
+                );
+                (keyword && identifier(value)) || crate::expr::scalar(value).is_ok()
+            }
+            _ => false,
+        };
+        Ok(())
+    })
+    .ok()?;
+    literal.then_some(())
+}
+
+// DC axes can become grid steps before the literal environment is installed.
+// Only the source names and LIST keyword are exempt from the numeric check.
+fn literal_dc(args: &str) -> Option<()> {
+    let fields = tokens(args).ok()?;
+    let literals = |values: &[&str]| values.iter().all(|v| crate::expr::scalar(v).is_ok());
+    let literal = match fields.as_slice() {
+        [_, kind, values @ ..] if kind.eq_ignore_ascii_case("list") => {
+            !values.is_empty() && literals(values)
+        }
+        _ => {
+            let (axes, rest) = fields.as_chunks::<4>();
+            rest.is_empty()
+                && matches!(axes.len(), 1 | 2)
+                && axes.iter().all(|axis| literals(&axis[1..]))
+        }
+    };
+    literal.then_some(())
+}
+
 // Large corner tables commonly consist entirely of independent decimal
 // literals. Bind these once, without constructing an expression, origin and
 // dependency graph for every coefficient. Keep overlays, guards and sweep
@@ -175,6 +221,8 @@ pub(super) fn literal_table(cards: &Cards) -> Option<Arc<Env>> {
         }
         match lowercase(cmd).as_ref() {
             ".step" | ".alter" | ".temp" | ".if" | ".func" | ".control" => return None,
+            ".option" | ".options" => literal_options(line, args)?,
+            ".dc" => literal_dc(args)?,
             ".subckt" => depth += 1,
             ".ends" => depth = depth.checked_sub(1)?,
             ".param" if depth == 0 => {
@@ -379,11 +427,12 @@ mod tests {
         for n in 0..256 {
             write!(table, " coefficient_{n} = {n}.125")?;
         }
-        table.push_str(" signed=-0 coefficient_1=1.0000000000000002");
-        let deck = |table: &str| Cards {
+        table.push_str(" signed=-0 coefficient_1=1.0000000000000002 t0=42");
+        let deck = |table: &str, options: &str| Cards {
             lines: [
                 table,
-                ".options scale=1 temp=27",
+                ".options scale=1",
+                options,
                 ".subckt cell p coefficient_2=9",
                 "R1 p 0 {coefficient_1+coefficient_2}",
                 ".ends",
@@ -398,8 +447,8 @@ mod tests {
             .collect(),
             ..Default::default()
         };
-        let fast = deck(&table);
-        let ordinary = deck(&table.replace("255.125", "{255.125}"));
+        let fast = deck(&table, ".options temp=27");
+        let ordinary = deck(&table.replace("255.125", "{255.125}"), ".options temp=27");
         assert!(literal_table(&fast).is_some());
         assert!(literal_table(&ordinary).is_none());
         let bind = |input: &Cards| -> Result<_> {
@@ -415,6 +464,45 @@ mod tests {
             Ok((params, args))
         };
         assert_eq!(bind(&fast)?, bind(&ordinary)?);
+        for directive in [
+            ".options abstol=1e-12",
+            ".option method=gear, gmin=1p savecurrents",
+            ".dc R1 1k 2k 500",
+            ".dc V1 LIST 0 1 0",
+            ".dc V1 -1 1 0.1 R1 1k 2k 500",
+        ] {
+            assert!(
+                literal_table(&deck(&table, directive)).is_some(),
+                "{directive}"
+            );
+        }
+        for directive in [
+            ".option tnom={t0}",
+            ".dc R1 1k coefficient_1 500",
+            ".dc V1 list 0 {t0 + 1} 0",
+            ".DC V1 -1 1 0.1 R1 1k 2k 't0*2'",
+        ] {
+            assert!(
+                literal_table(&deck(&table, directive)).is_none(),
+                "{directive}"
+            );
+        }
+        for (options, expected) in [
+            (".options temp={t0}", 42.),
+            (".OpTiOn abstol=1e-12, TEMP = t0", 42.),
+            (".option temp=1 + t0", 43.),
+        ] {
+            let input = deck(&table, options);
+            let parsed = Template::new(&input, 0)?
+                .elaborate(0, &mut BTreeSet::new())?
+                .0;
+            assert_eq!(
+                parsed.options["temp"].parse::<f64>()?,
+                expected,
+                "{options}"
+            );
+            assert!(literal_table(&input).is_none(), "{options}");
+        }
         Ok(())
     }
 }

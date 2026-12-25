@@ -32,7 +32,9 @@ impl Format {
 
     fn matches(self, path: &Path) -> Result<bool> {
         let mut bytes = Vec::new();
-        File::open(path)?.take(96).read_to_end(&mut bytes)?;
+        crate::source_text::open_input_file(path)?
+            .take(96)
+            .read_to_end(&mut bytes)?;
         Ok(match self {
             Self::Wave => bytes.starts_with(xwf2::MAGIC),
             Self::Events => event_header(&bytes),
@@ -467,11 +469,11 @@ pub(super) fn source_inputs(
     let mut seen = BTreeSet::new();
     while let Some(path) = sources.pop() {
         let path = path.canonicalize()?;
-        if !seen.insert(path.clone()) || !path.is_file() {
+        if !seen.insert(path.clone()) {
             continue;
         }
         inputs.insert(path.clone());
-        let bytes = fs::read(&path)?;
+        let bytes = super::read_sv_bytes(&path)?;
         let src = String::from_utf8_lossy(&bytes);
         for (prefix, name) in src.split('"').zip(src.split('"').skip(1)) {
             let prefix = prefix.trim_end();

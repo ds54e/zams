@@ -322,6 +322,27 @@ fn spectre_source_step_does_not_rebind_parameters_in_max() {
 }
 
 #[test]
+fn large_literal_table_resolves_dc_resistor_bounds_and_increment() {
+    use std::fmt::Write;
+
+    let mut deck = String::from("resistor sweep\n.param");
+    for n in 0..256 {
+        write!(deck, " coefficient_{n}={n}.125").unwrap();
+    }
+    deck.push_str(
+        " rr=2000 rs=500\nV1 in 0 1\nR1 in out 1k\nR2 out 0 1k\n.dc R1 1k {rr} {rs}\n.end\n",
+    );
+    let csv = output(Deck::new(&deck).run("dc", &["--probe", "v(out)"]));
+    let rows = csv.lines().skip(1).collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3, "{csv}");
+    for (row, resistance) in rows.iter().zip([1000., 1500., 2000.]) {
+        let (r, v) = row.split_once(',').unwrap();
+        assert_eq!(r.parse::<f64>().unwrap(), resistance);
+        close(v.parse().unwrap(), 1000. / (resistance + 1000.), 1e-12);
+    }
+}
+
+#[test]
 fn dc_list_runs_all_points_in_deck_order() {
     let deck = Deck::new(
         "divider
@@ -2330,24 +2351,36 @@ fn compile_mock_mos(lib: &Path) {
 #[cfg(target_os = "linux")]
 #[test]
 fn pdk_inspect_reads_optional_sidecar_only_once() {
-    use std::{io::Write, os::unix::fs::symlink, process::Stdio};
-
     let deck = Deck::new("");
     let lib = deck.0.join("mos.osdi");
     compile_mock_mos(&lib);
     let digest = zams_osdi::OsdiLibrary::file_sha256(&lib).unwrap();
-    // A second read of this sidecar would return EOF, even for the same path.
-    symlink("/proc/self/fd/0", lib.with_added_extension("sha256")).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zams"))
+    fs::write(lib.with_added_extension("sha256"), format!("{digest}\n")).unwrap();
+    // Watch the file itself. OPEN and CLOSE separate consecutive reads so
+    // inotify cannot coalesce accesses from two different opens.
+    let run = Command::new("python3")
         .current_dir(&deck.0)
+        .args([
+            "-I",
+            "-c",
+            r#"
+import ctypes, os, struct, subprocess, sys
+libc = ctypes.CDLL(None)
+access, close, opened = 0x01, 0x10, 0x20
+fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+assert fd >= 0
+assert libc.inotify_add_watch(fd, b"mos.osdi.sha256", opened | access | close) >= 0
+subprocess.run(sys.argv[1:], check=True)
+# File watches have no variable-length filename after each event.
+events = [mask for _, mask, _, _ in struct.iter_unpack("iIII", os.read(fd, 4096))]
+assert events == [opened, access, close], events
+"#,
+        ])
+        .arg(env!("CARGO_BIN_EXE_zams"))
         .args(["pdk", "inspect", "--osdi", "mos.osdi,./mos.osdi"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    writeln!(child.stdin.take().unwrap(), "{digest}").unwrap();
-    let csv = output(child.wait_with_output().unwrap());
+    let csv = output(run);
     assert!(csv.contains("\"mos4\""), "{csv}");
 }
 

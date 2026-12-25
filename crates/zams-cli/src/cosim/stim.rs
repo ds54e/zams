@@ -241,7 +241,9 @@ pub(super) fn include_rom(inputs: &mut BTreeSet<PathBuf>, call: &[&str]) -> Resu
     .ok_or("checkpoint requires literal $readmem paths")?;
     let runtime = path.canonicalize()?;
     if let Some(src) = inputs.iter().find(|p| p.ends_with(&path)) {
-        if src == &runtime || branch::file_hash(src)? == branch::file_hash(&runtime)? {
+        if src == &runtime
+            || crate::compile::file_digest(src)? == crate::compile::file_digest(&runtime)?
+        {
             return Ok(());
         }
     }
@@ -291,7 +293,7 @@ pub(crate) fn study_files(flags: &Flags) -> Result<(BTreeSet<PathBuf>, BTreeSet<
     };
     if controller::requested(flags) {
         for path in sv_files(flags, &includes)?.sources {
-            inspect(&ports::tokens(&fs::read_to_string(path)?))?;
+            inspect(&ports::tokens(&read_sv(&path)?))?;
         }
     } else {
         let backend = Backend::select(flags)?;

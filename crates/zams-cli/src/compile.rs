@@ -3,16 +3,23 @@ mod sha256;
 use crate::{
     deck::LibraryRequest,
     env_compat::{self, ZamsPaths},
+    source_text::{open_input_file, read_input_text, MAX_CONFIG_BYTES, MAX_DATA_BYTES},
     Result, Scratch,
 };
 pub(crate) use sha256::digest;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use zams_solve::{fnv1a, FNV_OFFSET};
 use zams_vams::{compile_vams_for_osdi, ElaborateOptions};
+
+pub(crate) fn file_digest(path: &Path) -> io::Result<String> {
+    digest(BufReader::new(open_input_file(path)?))
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
 
 const HELP: &str = "Usage: zams pdk compile FILE.vams [--cache-dir DIR] [--top MODULE]
   --vams FILE   Alternative to the positional input
@@ -66,7 +73,7 @@ pub(super) fn build(flags: &BTreeMap<String, String>) -> Result<Artifact> {
 // still report a failed integrity check before loading any native code.
 fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifact> {
     let src = flags.get("--vams").ok_or("missing .vams input")?;
-    let text = fs::read_to_string(src).map_err(|e| format!("{src}: {e}"))?;
+    let text = read_input_text(Path::new(src), MAX_CONFIG_BYTES)?;
     let opts = ElaborateOptions {
         top_module: flags.get("--top").cloned(),
         ..Default::default()
@@ -129,10 +136,11 @@ fn build_cached(flags: &BTreeMap<String, String>, repair: bool) -> Result<Artifa
             }
         }
         verify_osdi_digest(&dir.join("model.osdi"), true)?;
-        let digest = fs::read_to_string(dir.join("model.osdi.sha256"))?;
-        if fs::read_to_string(dir.join("model.osdi.lifecycle"))? != lifecycle.receipt(digest.trim())
-            || fs::read_to_string(dir.join("model.va"))? != va
-            || fs::read_to_string(dir.join("ams.toml"))? != out.ams_toml
+        let digest = read_input_text(&dir.join("model.osdi.sha256"), MAX_CONFIG_BYTES)?;
+        if read_input_text(&dir.join("model.osdi.lifecycle"), MAX_CONFIG_BYTES)?
+            != lifecycle.receipt(digest.trim())
+            || read_input_text(&dir.join("model.va"), MAX_DATA_BYTES)? != va
+            || read_input_text(&dir.join("ams.toml"), MAX_DATA_BYTES)? != out.ams_toml
         {
             return Err(format!("inconsistent compile cache entry {}", dir.display()).into());
         }

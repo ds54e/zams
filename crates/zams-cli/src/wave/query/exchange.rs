@@ -27,7 +27,7 @@ pub(super) fn import(mut args: impl Iterator<Item = String>) -> Result<()> {
     let stage =
         Scratch::in_dir(dest.parent().ok_or("missing parent")?).map_err(crate::outcome::output)?;
     let tmp = stage.0.join("import");
-    let file = File::open(path)?;
+    let file = crate::source_text::open_input_file(Path::new(&path))?;
     if file.metadata()?.len() > CAP as u64 {
         return Err("waveform exceeds 256 MiB".into());
     }
