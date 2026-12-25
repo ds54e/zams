@@ -1163,7 +1163,7 @@ fn mx_limiter_dirty_tracks_bits_and_independent_snapshots() -> Result<()> {
     probe(&mut a, &x, newton, 0)?;
     let mut saved = a.snapshot_states();
     let epoch = saved.epoch();
-    let state_epoch = saved.image.state_epoch;
+    let state_epoch = saved.state_epoch();
     let active = a.current;
     probe(&mut a, &x, newton, 0)?;
     assert_ne!(a.last_eval_bits() & RET_DORMANT_EXACT, 0);
@@ -1171,7 +1171,7 @@ fn mx_limiter_dirty_tracks_bits_and_independent_snapshots() -> Result<()> {
     assert!(!a.limiter_dirty(&saved));
     a.snapshot_states_into(&mut saved);
     assert!(saved.epoch() > epoch);
-    assert_eq!(saved.image.state_epoch, state_epoch);
+    assert_eq!(saved.state_epoch(), state_epoch);
 
     x[1] += 4e-6;
     probe(&mut a, &x, newton, 0)?;
@@ -1195,8 +1195,12 @@ fn mx_limiter_dirty_tracks_bits_and_independent_snapshots() -> Result<()> {
     assert_eq!(a.state_slice()[9].to_bits(), 0);
     a.restore(&negative)?;
     assert_eq!(a.state_slice()[9].to_bits(), (-0_f64).to_bits());
+    let positive = saved.clone();
     a.snapshot_states_into(&mut saved);
     assert!(same_state(saved.state_values(), negative.state_values()));
+    assert!(a.limiter_dirty(&positive));
+    a.restore(&positive)?;
+    assert_eq!(a.state_slice()[9].to_bits(), 0);
     a.restore(&moved)?;
     assert!(same_state(a.state_slice(), moved.state_values()));
     a.restore(&saved)?;

@@ -83,11 +83,13 @@ impl Storage {
 impl OsdiStateSnapshot {
     /// Earliest absolute time requested by an accepted transition or delay.
     pub fn next_step(&self) -> Option<f64> {
-        self.image.events.as_ref()?.next
+        self.full()?.events.as_ref()?.next
     }
 
     pub fn discontinuity(&self) -> bool {
-        self.image.events.as_ref().is_some_and(|h| h.corner)
+        self.full()
+            .and_then(|image| image.events.as_ref())
+            .is_some_and(|h| h.corner)
     }
 }
 

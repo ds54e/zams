@@ -298,21 +298,31 @@ def rust_taylor(pairs):
         yield ");"
 
 
-def sky130_taylor(pairs):
-    # Match setup's row-major compact cells, including zero coefficients
-    # and the source column. Even a zero product can change a zero sign.
+def sky130_rows(pairs, *, taylor):
+    # The Newton current and Taylor prediction use the same compact cells.
+    # Preserve setup's row-major order, including zero coefficients and the
+    # source column. Even a zero product can change a zero sign.
     for layout, count in enumerate((33, 39, 39, 45)):
         nodes = sky130_nodes(layout)
         cells = sorted({(nodes[r], nodes[c]) for r, c in pairs})
         if len(cells) != count:
-            raise ValueError("unexpected SKY130 Taylor layout")
+            raise ValueError("unexpected SKY130 row layout")
         yield f"case {layout}: {{"
         for r in range(len(nodes)):
-            yield f"    double f{r}=ref->f[{r}], q{r}=ref->q[{r}];"
+            if taylor:
+                yield f"    double f{r}=ref->f[{r}], q{r}=ref->q[{r}];"
+            else:
+                yield f"    double f{r}=-rhs[{r}];"
             for j, (row, c) in enumerate(cells):
-                if row == r:
+                if row != r:
+                    continue
+                if taylor:
                     yield f"    f{r}+=ref->jr[{j}]*dv[{c}]; q{r}+=ref->jq[{j}]*dv[{c}];"
-            yield f"    f[{r}]=f{r}; q[{r}]=q{r};"
+                else:
+                    yield f"    f{r}+=matrix[{j}]*(v[{c}]-v[{r}]);"
+            yield f"    f[{r}]=f{r};"
+            if taylor:
+                yield f"    q[{r}]=q{r};"
         yield "    break;\n}"
 
 
@@ -1184,7 +1194,8 @@ def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *, ma
     (tmp / "params.h").write_text("\n".join(params))
     (tmp / "jac.h").write_text("\n".join(jacobian_table(pairs, core)))
     (tmp / "sky130_caps.h").write_text("\n".join(sky130_caps(bindings, pairs)) + "\n")
-    (tmp / "sky130_taylor.h").write_text("\n".join(sky130_taylor(pairs)) + "\n")
+    for header, taylor in (("sky130_taylor.h", True), ("sky130_current.h", False)):
+        (tmp / header).write_text("\n".join(sky130_rows(pairs, taylor=taylor)) + "\n")
     src["b4set.c"] = setup[:a] + setup[b:]
     check = src["b4check.c"]
     src["b4check.c"] = (check[:check.index("FILE *fplog")] + "pParam = here->pParam;\n" +

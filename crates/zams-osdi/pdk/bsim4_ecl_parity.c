@@ -1367,6 +1367,14 @@ static void check_sky130_fast(Device *dev,Card *card) {
             generic_taylor(x,&ref,dv,expected_f,expected_q);
             sky130_taylor(p->layout,&ref,dv,f,q);
             assert(!memcmp(f,expected_f,sizeof f) && !memcmp(q,expected_q,sizeof q));
+            // Compare the unlimited Newton current to the descriptor walk.
+            for (int j=0;j<N;j++) expected_f[j]=-ref.f[j];
+            for (int j=0;j<x->count;j++) {
+                Entry e=x->active[j];
+                expected_f[e.row]+=ref.jr[j]*(dv[e.col]-dv[e.row]);
+            }
+            sky130_current(p->layout,ref.jr,dv,ref.f,f);
+            assert(!memcmp(f,expected_f,sizeof f));
         }
 
         CKTcircuit c={.instance=&x->device,.CKTrhsOld=v,.limit=true,.CKTstates={anchor.next}};

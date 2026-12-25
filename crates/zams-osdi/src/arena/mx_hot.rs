@@ -784,9 +784,8 @@ impl OsdiArena {
     ) -> u32 {
         let Transient::BerkeleyBatch {
             hot: Some(h),
-            jac_resident,
+            history,
             bits,
-            hits,
             ..
         } = &mut self.transient
         else {
@@ -827,7 +826,7 @@ impl OsdiArena {
                             })
                             .copy_within(fq.len.., 0);
                     }
-                    job_hits.unwrap_or(hits)[0] += 1;
+                    job_hits.unwrap_or(&mut history.hits)[0] += 1;
                     RET_TAYLOR
                 };
                 let limiting = flags & ENABLE_LIM != 0;
@@ -848,11 +847,14 @@ impl OsdiArena {
         // reports it. Only a nonresident Newton hit must rebuild the slots.
         *bits = event
             | match mode {
-                EvalMode::Residuals => u32::from(*jac_resident) * RET_JAC_RESIDENT,
+                EvalMode::Residuals => {
+                    u32::from(history.resident == EVAL_BYPASS_MX) * RET_JAC_RESIDENT
+                }
                 EvalMode::Newton => {
-                    if !*jac_resident {
+                    if history.resident != EVAL_BYPASS_MX {
                         reload_jacobian(anchor, l, &mut self.storage);
-                        *jac_resident = true;
+                        history.invalidate();
+                        history.resident = EVAL_BYPASS_MX;
                     }
                     RET_ANCHOR_HIT | RET_UNCHANGED_JAC | RET_JAC_RESIDENT
                 }

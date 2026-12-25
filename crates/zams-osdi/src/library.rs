@@ -462,6 +462,7 @@ pub struct OsdiLibrary {
     pub(crate) eval_batch: Option<EvalBatch>,
     pub(crate) set_bypass: Option<crate::arena::SetBypass>,
     pub(crate) bsim4_overwrite: bool,
+    pub(crate) ax_resident: bool,
     pub(crate) mx_hot: bool,
     pub(crate) bypass_offset: usize,
     pub(crate) bypass_words: usize,
@@ -880,6 +881,8 @@ impl OsdiLibrary {
     /// on fatal, finish or stop before loading that lane or touching later ones.
     /// ZAMS_OSDI_BSIM4_OVERWRITE_V1=1 additionally promises complete
     /// publication under the EVAL_OVERWRITE contract in abi.rs.
+    /// OSDI_ZAMS_AX_RESIDENT_V1=1 extends this promise to AX and reports
+    /// RET_AX_KEPT only when both resident arrays were left untouched.
     /// Optional OSDI_ZAMS_SET_BYPASS_V1 accepts a private setup card,
     /// radius in µV, history-free flag, reltol and abstol by value. It may
     /// update only that card and may not retain its pointer.
@@ -1158,6 +1161,9 @@ impl OsdiLibrary {
                 version,
                 mx_hot: bsim4_overwrite
                     && marker(b"ZAMS_OSDI_MX_HOT_V1") == Some(size_of::<MxHot>() as u32),
+                ax_resident: bsim4_overwrite
+                    && bypass_words != 0
+                    && marker(b"OSDI_ZAMS_AX_RESIDENT_V1") == Some(1),
                 // Optional, private-card callback. Older V1 batch adapters
                 // retain their own defaults. Reject dependency symbols.
                 set_bypass: if bsim4_overwrite {
@@ -1221,6 +1227,11 @@ impl OsdiLibrary {
 
     pub fn version(&self) -> AbiVersion {
         self.version
+    }
+
+    /// Can ordinary transient AX batches retain separate JR and JQ arrays?
+    pub fn has_ax_resident_jacobian(&self) -> bool {
+        self.bsim4_overwrite && self.ax_resident
     }
     /// Whether the adapter guarantees time independence of the full stamp.
     pub fn has_time_independent_stamp(&self) -> bool {
