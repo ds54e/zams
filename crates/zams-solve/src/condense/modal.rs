@@ -115,12 +115,14 @@ fn topology(g: &Matrix, c: &Matrix, b: usize) -> Result<Topology> {
     for a in [g, c] {
         for i in 0..a.dim() {
             let mut shunt = a.get(i, i);
+            let mut row_norm = shunt.abs();
             let mut low = 0.;
             for &(j, v) in a.row(i) {
                 if !v.is_finite() || j >= a.dim() || (i != j && (v > 0. || v != a.get(j, i))) {
                     return Err(error("invalid reciprocal RC stamp"));
                 }
                 if i != j && v != 0. {
+                    row_norm += v.abs();
                     let (s, r) = two_sum(shunt, v);
                     shunt = s;
                     low += r;
@@ -128,7 +130,10 @@ fn topology(g: &Matrix, c: &Matrix, b: usize) -> Result<Topology> {
                 }
             }
             shunt += low;
-            if !shunt.is_finite() || shunt < 0. {
+            // Compensation recovers the sum of the stored row, but the
+            // diagonal was already rounded when the branches were stamped.
+            // Use no absolute floor, even on femtofarad capacitor rows.
+            if !row_norm.is_finite() || !shunt.is_finite() || shunt < -roundoff(16) * row_norm {
                 return Err(error("negative modal RC shunt"));
             }
             if shunt > 0. {
@@ -582,6 +587,13 @@ impl Expansion {
 // rank-one terms d y_j y_jᵀ / (tau_j (1+d tau_j)). Check both endpoints
 // of that decomposition once, even when truncation leaves no modes.
 fn check_psd(mut h: Columns) -> Result<()> {
+    // Test H + tol I on the scratch copy. A floating port can have a
+    // rounded negative zero eigenvalue. Shifting before elimination also
+    // checks its couplings, unlike dropping every small pivot and column.
+    let scale = (0..h.len()).map(|i| h[i][i]).fold(0., f64::max);
+    for (i, row) in h.iter_mut().enumerate() {
+        row[i] += roundoff(64) * scale;
+    }
     for k in 0..h.len() {
         let pivot = h[k][k];
         if !pivot.is_finite() || pivot < 0. {
@@ -964,6 +976,70 @@ mod tests {
 
     fn log_grid(lo: f64, hi: f64) -> impl Iterator<Item = f64> {
         (0..=40).map(move |j| lo * (hi / lo).powf(f64::from(j) / 40.))
+    }
+
+    fn random_stamp(mut seed: u64) -> impl FnMut() -> f64 {
+        move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            0.1 + (seed >> 32) as f64 / u32::MAX as f64
+        }
+    }
+
+    #[test]
+    fn non_dyadic_meshes_certify_but_negative_shunts_fail() -> Result<()> {
+        let mut g = Matrix::new(3);
+        branch(&mut g, 0, 1, 0.1);
+        branch(&mut g, 1, 2, 0.7);
+        let c = Matrix::new(3);
+        topology(&g, &c, 1)?;
+        g.add(1, 1, -1e-12);
+        assert!(topology(&g, &c, 1).is_err());
+
+        let mut draw = random_stamp(3707);
+        for _ in 0..50 {
+            let mut g = Matrix::new(24);
+            let mut c = Matrix::new(24);
+            for i in 0..24 {
+                c.add(i, i, draw());
+                for (stride, live) in [(1, i % 6 != 0), (6, i >= 6)] {
+                    if live {
+                        branch(&mut g, i, i - stride, draw());
+                        branch(&mut c, i, i - stride, draw());
+                    }
+                }
+            }
+            let model = PassiveSchur::modal_rc(&g, &c, 2, 1., 1. ..=10., 11)?;
+            for k in [1., 3., 10.] {
+                model.step(k, 1e-6)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn floating_two_ports_certify_but_indefinite_ports_fail() -> Result<()> {
+        let mut draw = random_stamp(3708);
+        for _ in 0..50 {
+            let mut g = Matrix::new(4);
+            let mut c = Matrix::new(4);
+            for (i, j) in [(0, 2), (2, 3), (3, 1), (2, 1)] {
+                branch(&mut g, i, j, draw());
+                branch(&mut c, i, j, draw());
+            }
+            let model = PassiveSchur::modal_rc(&g, &c, 2, 1., 1. ..=10., 2)?;
+            for k in [1., 3., 10.] {
+                let step = model.step(k, 1e-6)?;
+                assert!(norm(&step.admittance.product(&[1., 1.])) < 1e-12 * k);
+            }
+        }
+        for scale in [1e-18_f64, 1., 1e18] {
+            let near = -scale.next_up();
+            check_psd(vec![vec![scale, near], vec![near, scale]])?;
+            let off = -(1. + 1e-12) * scale;
+            assert!(check_psd(vec![vec![scale, off], vec![off, scale]]).is_err());
+            assert!(check_psd(vec![vec![0., scale], vec![scale, 0.]]).is_err());
+        }
+        Ok(())
     }
 
     #[test]
