@@ -7162,9 +7162,11 @@ impl ReducedNewton {
         let chords = core.traits.nonlinear() && circuit.chord_depth >= 1;
         // Compare the packed certified endpoint before overwriting history.
         // A changed coefficient or distant predictor requires a fresh LU.
-        // Private elimination needs live pivots and a fresh reduced RHS.
-        // Only a boundary-only bank can benefit from a wider entry chord.
-        let wide_entry = circuit.reduced_newton && self.private_count == 0;
+        // Ax and Mx can carry the boundary LU across a wider prediction
+        // even with private rows. The ordinary entry stamp rebuilds the
+        // private pivots and RHS before testing the live chord defect.
+        let wide_entry = circuit.reduced_newton
+            && (self.private_count == 0 || circuit.reduced_preset.is_some());
         let mut entry = self.carry.take().filter(|&used| {
             chords
                 && used < circuit.chord_depth
@@ -7174,10 +7176,12 @@ impl ReducedNewton {
         });
         // After a fresh solve x still holds the factorization bias. A
         // memoryless bank at those exact bits has an unchanged live J,
-        // even if the passive predictor or history moved.
+        // even if the passive predictor or history moved. Boundary bits
+        // alone cannot license a residual-only probe of a private block.
         let unchanged = entry.is_some()
             && !self.chord
-            && wide_entry
+            && circuit.reduced_newton
+            && self.private_count == 0
             && circuit.tral.is_none()
             && circuit.pure_osdi_transient()
             && self
@@ -18457,6 +18461,48 @@ mod decomposition_tests;
 #[cfg(test)]
 mod reduced_stage_tests {
     use super::*;
+
+    #[test]
+    fn wide_private_entry_restamps_before_reusing_the_boundary_lu() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("series2")?;
+        b.set_newton_tolerances(1e-6, 1e-12, 1e-4)?;
+        let pin = b.node("pin");
+        for _ in 0..29 {
+            let mid = b.private_node();
+            b.resistor(mid, GROUND, 1.);
+        }
+        b.add_osdi_instance("series", &[], &[], &[], &[pin, GROUND], 27.)?;
+        let mut circuit = b.build()?;
+        circuit.reduced_newton = true;
+        circuit.chord_depth = 3;
+        let mx = ReducedPreset::Mx {
+            reference_max_step: 1.,
+        };
+        let zero = [0.; 32];
+        for preset in [ReducedPreset::Ax, mx] {
+            for peak in [5e-3, 5e-3_f64.next_up()] {
+                let mut c = circuit.worker_clone()?;
+                c.set_reduced_preset(Some(preset));
+                c.reduced_stage(0., &zero, 1., &zero)?.unwrap();
+                let before = c.newton_timing();
+                // The boundary stays at the same bits while a passive row,
+                // the private predictor and the private history all move.
+                let mut guess = zero;
+                guess[1] = peak;
+                guess[30] = 5e-5;
+                let mut history = zero;
+                history[31] = 1e-10;
+                let (x, report) = c.reduced_stage(1., &guess, 1., &history)?.unwrap();
+                assert_eq!(report.iterations, 1);
+                assert_eq!(report.metrics.reused_factor, peak == 5e-3);
+                assert!((x[31] - 2048e-10).abs() < 1e-18);
+                let after = c.newton_timing();
+                assert_eq!(after.osdi_newton_evals - before.osdi_newton_evals, 1);
+                assert_eq!(after.osdi_residual_evals - before.osdi_residual_evals, 1);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn zero_newton_correction_cannot_certify_a_floating_boundary() -> Result<()> {
