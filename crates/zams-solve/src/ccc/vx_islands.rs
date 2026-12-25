@@ -38,15 +38,17 @@ fn planar_kind(
     }
 }
 
-// Iterative Kosaraju. Keep the actual cyclic SCCs, including singleton
-// self-drives which the inter-partition edge list intentionally omits.
-fn feedback(plan: &CccPlan, mut cyclic: Vec<bool>) -> Vec<bool> {
-    let n = cyclic.len();
-    let mut outgoing = vec![vec![]; n];
-    let mut incoming = vec![vec![]; n];
-    for &(a, b) in plan.gate_edges() {
-        outgoing[a.index()].push(b.index());
-        incoming[b.index()].push(a.index());
+// Iterative Kosaraju over the assembled rows, including unowned return paths.
+fn feedback(upstream: &[Vec<Node>], gates: &[Gate]) -> Vec<bool> {
+    let n = upstream.len();
+    if gates.is_empty() {
+        return vec![false; n];
+    }
+    let mut downstream = vec![vec![]; n];
+    for (row, inputs) in upstream.iter().enumerate() {
+        for input in inputs {
+            downstream[input.0].push(row);
+        }
     }
     let mut seen = vec![false; n];
     let mut order = Vec::with_capacity(n);
@@ -61,10 +63,11 @@ fn feedback(plan: &CccPlan, mut cyclic: Vec<bool>) -> Vec<bool> {
                 order.push(v);
             } else if !std::mem::replace(&mut seen[v], true) {
                 stack.push((v, true));
-                stack.extend(outgoing[v].iter().map(|&w| (w, false)));
+                stack.extend(upstream[v].iter().map(|w| (w.0, false)));
             }
         }
     }
+    let mut component = vec![0; n];
     while let Some(start) = order.pop() {
         if !seen[start] {
             continue;
@@ -74,14 +77,20 @@ fn feedback(plan: &CccPlan, mut cyclic: Vec<bool>) -> Vec<bool> {
             if !std::mem::take(&mut seen[v]) {
                 continue;
             }
-            if v != start {
-                cyclic[v] = true;
-                cyclic[start] = true;
-            }
-            stack.extend(incoming[v].iter().map(|&w| (w, false)));
+            component[v] = start;
+            stack.extend(downstream[v].iter().map(|&w| (w, false)));
         }
     }
-    cyclic
+    // Diffusions within a gate and passive loads are linked both ways.
+    // Feedback requires a control edge inside the SCC, including a self-drive.
+    let mut cyclic = vec![false; n];
+    for gate in gates {
+        if let Some(head) = gate.rows.first() {
+            let id = component[head.0];
+            cyclic[id] |= gate.inputs.iter().any(|g| component.get(g.0) == Some(&id));
+        }
+    }
+    component.into_iter().map(|id| cyclic[id]).collect()
 }
 
 #[derive(Default)]
@@ -180,6 +189,7 @@ pub(super) struct Topology {
     pub(super) plan: CccPlan,
     pub(super) owner: Vec<Option<PartitionId>>,
     pub(super) can_cut: Vec<bool>,
+    pub(super) floating_passive: bool,
     gates: Vec<Gate>,
     rails: Vec<Option<f64>>,
     external: Vec<bool>,
@@ -235,7 +245,6 @@ impl Topology {
         let plan = Channels::connect(&cut, &pins, 0..pins.len()).pack(&pins, &core.capacitors)?;
         let mut gates = Vec::new();
         let mut owner = vec![None; n];
-        let mut cyclic = Vec::new();
         let mut upstream = vec![vec![]; n];
         for p in plan.partitions() {
             let mut gate = Gate::default();
@@ -263,18 +272,8 @@ impl Topology {
                     }
                 }
             }
-            cyclic.push(
-                gate.inputs
-                    .iter()
-                    .any(|g| gate.rows.binary_search(g).is_ok()),
-            );
+            gate.vdd = gate.prove(plan.devices(p.id()), &pins, &kinds, &rails);
             gates.push(gate);
-        }
-        for (i, is_cycle) in feedback(&plan, cyclic).into_iter().enumerate() {
-            if !is_cycle {
-                let id = plan.partitions()[i].id();
-                gates[i].vdd = gates[i].prove(plan.devices(id), &pins, &kinds, &rails);
-            }
         }
 
         let mut dc = Components::new(n + 1);
@@ -333,27 +332,58 @@ impl Topology {
                 external[node.0] = true;
             }
         }
-        // A DC shunt cannot legitimize a pass device or a latch. A purely
-        // passive boundary needs a physical path independent of gmin.
-        for gate in &gates {
-            if gate.vdd.is_none() {
-                for &r in gate.rows.iter().chain(&gate.inputs).filter(|&&r| signal(r)) {
-                    hazard[r.0] = true;
-                }
-            }
-        }
-        let can_cut = (0..n)
+        // A passive cut needs a physical resistive path to a fixed rail.
+        let cyclic = feedback(&upstream, &gates);
+        let mut can_cut: Vec<_> = (0..n)
             .map(|i| {
                 signal(Node(i))
                     && !core.current_rows[i]
+                    && !cyclic[i]
                     && !hazard[i]
                     && (owner[i].is_some() || dc.root(i) == dc.root(n))
             })
             .collect();
+        for gate in &mut gates {
+            // A proven pull-up/pull-down drives hidden resistive loads even
+            // if feedback disqualifies the gate. A pass channel may be open.
+            if gate.vdd.is_some() {
+                for r in &gate.rows {
+                    dc.join(r.0, n);
+                }
+            }
+            if gate.rows.first().is_some_and(|r| cyclic[r.0]) {
+                gate.vdd = None;
+            }
+            if gate.vdd.is_none() {
+                for &r in gate.rows.iter().chain(&gate.inputs).filter(|&&r| signal(r)) {
+                    can_cut[r.0] = false;
+                }
+            }
+        }
+        // Check the original R/C terminals, including private rows. Voltage
+        // laws can reference hidden nodes. Capacitors and numerical shunts cannot.
+        for law in core.kvl.iter().filter(|law| law.control_term.is_none()) {
+            let (_, _, p, q, _) = core.linear_branches[law.voltage_term];
+            dc.join(dc_row(p), dc_row(q));
+        }
+        let reference = dc.root(n);
+        let floating_passive = core
+            .resistors
+            .iter()
+            .chain(&core.capacitors)
+            .any(|&(a, b, _)| {
+                [a, b].into_iter().any(|r| {
+                    signal(r)
+                        && !core.current_rows[r.0]
+                        && owner[r.0].is_none()
+                        && dc.root(r.0) != reference
+                })
+            });
         Ok(Self {
             plan,
             owner,
             can_cut,
+            floating_passive,
             gates,
             rails,
             external,
@@ -604,6 +634,7 @@ impl Monitor<'_> {
             .collect()
     }
 
+    /// The guard interval may start at the last committed time, never earlier.
     pub fn add_strobe(&mut self, decision: Node, time: f64, guard: f64, hold: f64) -> Result<()> {
         let t = &self.islands.topology;
         let start = time - guard;
@@ -612,6 +643,7 @@ impl Monitor<'_> {
             || !end.is_finite()
             || guard < 0.
             || hold < 0.
+            || self.last_time.is_some_and(|last| start < last)
             || decision.0 >= t.owner.len()
         {
             return Err(error("invalid VX decision window"));
@@ -789,6 +821,7 @@ impl Monitor<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::THREE_INVERTERS;
     use super::*;
     use crate::parse_netlist;
 
@@ -894,6 +927,27 @@ Mun other b 0 0 nch
     }
 
     #[test]
+    fn vx_non_mos_feedback_keeps_the_entire_inverter_ring_analog() -> Result<()> {
+        for feedback in [
+            "Rfb y3 a 1k",
+            "Cfb y3 a 1p",
+            "Rfb y3 mid 1k\nCfb mid a 1p",
+            ".model sw1 sw(ron=1 roff=1meg vt=0.5)\nSfb y3 a vdd 0 sw1",
+            ".model d1 d\nDfb y3 a d1",
+        ] {
+            let c = parse_netlist(&format!("{THREE_INVERTERS}\n{feedback}"))?;
+            let islands = c.vx_islands("vx", c.node("vdd").unwrap(), &[])?;
+            for name in ["y1", "y2", "y3"] {
+                assert!(
+                    !islands.is_digital(c.node(name).unwrap()),
+                    "{feedback}: {name}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn vx_pass_channel_back_to_a_gate_closes_the_whole_feedback_loop() -> Result<()> {
         let c = parse_netlist(&DECK.replace("pass halo analog", "pass halo a"))?;
         let islands = classify(&c)?;
@@ -989,6 +1043,24 @@ Rtap tap b 1k",
         t.observe(time, x)?;
         t.observe(time + 1., x)?;
         t.balance(residual, 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn vx_strobe_cannot_begin_before_the_last_commit() -> Result<()> {
+        let c = parse_netlist(DECK)?;
+        let islands = classify(&c)?;
+        let mut monitor = islands.monitor([0.3, 0.7], 0.25, 0.05, 3)?;
+        let mut x = c.initial();
+        x[islands.vdd.0] = 1.;
+        let decision = c.node("pass").unwrap();
+        assert!(!monitor.step(&mut (), 0., 1., |_, _, t| trace(t, 0., &x, 0.))?);
+        assert!(monitor.add_strobe(decision, 1.25, 0.5, 0.25).is_err());
+        assert!(monitor.add_strobe(decision, 0.5, 0., 0.).is_err());
+        assert!(monitor.strobes.is_empty());
+        monitor.add_strobe(decision, 1.25, 0.25, 0.)?;
+        assert!(monitor.step(&mut (), 1., 2., |_, _, t| trace(t, 1., &x, 0.))?);
+        assert_eq!(monitor.counts().strobe, 1);
         Ok(())
     }
 

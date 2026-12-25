@@ -399,5 +399,17 @@ impl CccPlan {
 }
 
 #[cfg(test)]
+const THREE_INVERTERS: &str = "
+.model n nmos level=1 vto=0.3
+.model p pmos level=1 vto=-0.3
+Vdd vdd 0 1
+M1 y1 a  vdd vdd p
+M2 y1 a  0 0 n
+M3 y2 y1 vdd vdd p
+M4 y2 y1 0 0 n
+M5 y3 y2 vdd vdd p
+M6 y3 y2 0 0 n";
+
+#[cfg(test)]
 #[path = "ccc/tests.rs"]
 mod tests;

@@ -338,7 +338,9 @@ impl Circuit {
         }
         let mut sides = vec![0; t.plan.partitions().len()];
         let mut used = vec![false; t.owner.len()];
-        let mut allowed = true;
+        // Condensation can hide floating passive rows in any block, even
+        // when neither side names a channel-connected component.
+        let mut allowed = !t.floating_passive;
         for (rows, side) in [(fast, 1), (slow, 2)] {
             for &row in rows {
                 if row == GROUND {
@@ -583,6 +585,7 @@ impl MultiRate {
 
 #[cfg(test)]
 mod tests {
+    use super::super::THREE_INVERTERS;
     use super::*;
     use crate::{parse_netlist, CircuitBuilder, Config, Method, Mos1, MosType, Source};
 
@@ -735,15 +738,56 @@ mod tests {
     }
 
     #[test]
+    fn ccc_resistor_feedback_vetoes_every_inverter_in_the_ring() -> Result<()> {
+        let c = parse_netlist(&format!("{THREE_INVERTERS}\nRfb y3 a 1k"))?;
+        let t = Topology::new(&c)?;
+        let stages = ["y1", "y2", "y3"].map(|name| c.node(name).unwrap());
+        assert_eq!(stages.map(|node| t.can_cut[node.0]), [false; 3]);
+        let [y1, y2, _] = stages;
+        assert!(!c.ccc_multirate("mx", &[y1], &[y2], 1, &[])?.allowed);
+        Ok(())
+    }
+
+    #[test]
+    fn ccc_hidden_floating_passive_nodes_veto_the_cut_in_any_block() -> Result<()> {
+        fn allowed(c: &Circuit) -> Result<bool> {
+            let [fast, slow] = ["fast", "slow"].map(|name| c.node(name).unwrap());
+            Ok(c.ccc_multirate("mx", &[fast], &[slow], 1, &[])?.allowed)
+        }
+
+        for extra in [
+            "C1 plate fast 1p",
+            "C1 plate slow 1p",
+            "C1 plate 0 1p",
+            "R3 plate other 1k",
+            ".model n nmos level=1 vto=0.3\nM1 sw 0 0 0 n\nR3 plate sw 1k",
+            ".options rshunt=1e12\nC1 plate slow 1p",
+        ] {
+            let deck = format!("R1 fast 0 1k\nR2 slow 0 1k\n{extra}");
+            assert!(!allowed(&parse_netlist(&deck)?)?, "{extra}");
+            assert!(
+                allowed(&parse_netlist(&format!("{deck}\nRdc plate 0 1k"))?)?,
+                "{extra}"
+            );
+        }
+        let mut b = CircuitBuilder::new();
+        let [fast, slow] = ["fast", "slow"].map(|name| b.node(name));
+        b.resistor(fast, GROUND, 1.);
+        b.resistor(slow, GROUND, 1.);
+        let hidden = b.private_node();
+        b.capacitor(hidden, slow, 1e-12);
+        assert!(!allowed(&b.build()?)?);
+        Ok(())
+    }
+
+    #[test]
     fn ccc_forbidden_cuts_and_tight_coupling_force_eight_accepted_steps() -> Result<()> {
-        let mut c = parse_netlist(
-            "
+        let deck = "
 .model n nmos level=1 vto=0.3
 .model p pmos level=1 vto=-0.3
 Vdd vdd 0 1
 R1 fast 0 1k
 R2 slow 0 1k
-C1 plate fast 1p
 R3 vref 0 10
 Rbias bias 0 1k
 M1 sw slow other 0 n
@@ -752,15 +796,18 @@ M2 left right vdd vdd p
 M3 left right 0 0 n
 M4 right left vdd vdd p
 M5 right left 0 0 n
-R5 tight 0 1k",
-        )?;
-        let fast = c.node("fast").unwrap();
-        let reference = c.node("bias").unwrap();
+R5 tight 0 1k";
+        // Keep the floating plate out of the independent coupling and veto cases.
+        let mut c = parse_netlist(deck)?;
+        let with_plate = parse_netlist(&format!("{deck}\nC1 plate fast 1p"))?;
         let weak = matrix(&[&[1., 0.1], &[0.1, 1.]]);
         let tight = matrix(&[&[1., 0.4], &[0.4, 1.]]);
         for name in [
             "tight", "plate", "vdd", "vref", "bias", "sw", "left", "right",
         ] {
+            let c = if name == "plate" { &with_plate } else { &c };
+            let fast = c.node("fast").unwrap();
+            let reference = c.node("bias").unwrap();
             let slow = c.node(name).unwrap();
             let mut ctl = c.ccc_multirate("mx", &[fast], &[slow], 1, &[reference])?;
             let mut state = vec![0.];
@@ -815,6 +862,7 @@ R5 tight 0 1k",
                 );
             }
         }
+        let fast = c.node("fast").unwrap();
         let y = c.node("tight").unwrap();
         assert!(c.ccc_multirate("ax", &[fast], &[y], 1, &[]).is_err());
         c.set_reduced_preset(Some(ReducedPreset::Ax));
