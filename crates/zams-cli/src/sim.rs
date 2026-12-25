@@ -43,6 +43,10 @@ With .option savecurrents, named branch currents supplement default or requested
                        Unsettled states exit 5 (ACTIMES_UNSETTLED) without an AC result;
                        invalid ranges exit 3 (ACTIMES_INVALID_RANGE).
                        Combines only with --uic, --set, --param-seed, --temp, --osdi and --osdi-dir.
+  --stbtimes T1,T2,... Run the deck's .stb sweep at settled transient times using the same
+                       time limits as --actimes. Use a single zero-volt probe in .stb or
+                       override it with --probe NAME. Supports --threads. Unstable loops
+                       exit 1. Unsettled states and unresolved stability exit 5.
   --uic                Skip DC initialization, as with .tran ... UIC or Spectre skipdc=yes.
                        Start from .ic and C/L ic= values, with unassigned storage at zero.
   --wave-out FILE      Write a compressed, indexed Zams waveform (.zwf)
@@ -227,6 +231,7 @@ fn parse_sim_flags(
             "--netlist",
             "--probe",
             "--actimes",
+            "--stbtimes",
             "--uic",
             "--wave-out",
             "--raw-out",
@@ -1332,6 +1337,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let (solver_env, _) = check_solver_environment()?;
     if flags.contains_key("--actimes") {
         return actimes::run(flags);
+    }
+    if flags.contains_key("--stbtimes") {
+        return actimes::run_stbtimes(flags);
     }
     flags.insert("info command".into(), "sim".into());
     let explicit_preset = flags.contains_key("--preset");

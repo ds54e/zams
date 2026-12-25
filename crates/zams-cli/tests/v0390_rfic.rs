@@ -94,6 +94,12 @@ fn rfic_native_pair_grades_nominal_and_hot_corners_in_manifest_order() {
     let runs = doc["runs"].array();
     assert_eq!(runs.len(), 6);
     assert_eq!(doc["checks"].array().len(), 16);
+    for check in doc["checks"].array() {
+        let row = check["point"].number() as usize;
+        assert!(check["object"]
+            .string()
+            .starts_with(&format!("row {row} at ")));
+    }
     for (i, run) in runs.iter().enumerate() {
         let at = &run["coordinates"];
         assert_eq!(run["index"].number(), i as f64);
@@ -240,6 +246,9 @@ fn rfic_nonpositive_dc_is_inconclusive_and_bad_rail_is_input() {
     let test = r#"{"name":"tx","netlist":"pa.sp","kind":"pa","f1_hz":"1g",
         "pin_dbm":-15,"supply":"Vdd","limits":{"min_pae_pct":-10}}"#;
     let doc = f.study(test, 5);
+    for check in doc["checks"].array() {
+        assert_eq!(check["point"].number(), 0.);
+    }
     for metric in ["efficiency_pct", "pae_pct", "pae_available_pct"] {
         assert!(matches!(
             cell(&doc["runs"].array()[0], 0, metric),
@@ -276,8 +285,13 @@ fn rfic_limits_include_late_rows_and_report_the_worst_frequency() {
     assert_eq!(table["total_rows"].number(), 21.);
     assert_eq!(table["rows"].array().len(), 20);
     assert!(matches!(table["truncated"], Json::True));
+    assert_eq!(
+        cell(&doc["runs"].array()[0], 0, "frequency_hz").number(),
+        2e9
+    );
     for check in doc["checks"].array() {
         assert_eq!(check["status"].string(), "FAIL");
+        assert_eq!(check["point"].number(), 20.);
         assert!(check["margin"].number() < 0.);
         assert!(check["object"].string().contains("row 20 at 2000000000 Hz"));
     }

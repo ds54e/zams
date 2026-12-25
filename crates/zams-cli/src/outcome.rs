@@ -130,6 +130,8 @@ pub struct Check {
     pub margin: Option<f64>,
     pub uncertainty: Option<f64>,
     pub unit: Option<&'static str>,
+    /// Owning run for a table-local point, used to rank truncated previews.
+    pub run_index: Option<usize>,
     pub point: Option<usize>,
     pub object: Option<String>,
     pub t_s: Option<f64>,
@@ -149,6 +151,7 @@ impl Check {
             margin: None,
             uncertainty: None,
             unit: None,
+            run_index: None,
             point: None,
             object: None,
             t_s: None,

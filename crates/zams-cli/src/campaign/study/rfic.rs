@@ -113,7 +113,7 @@ impl Mode {
 impl Measurement {
     // Keep the first worst row on ties. A proven violation takes precedence
     // over an undefined value, which in turn precludes a passing verdict.
-    fn grade(&self, bench: &plan::Bench, bias: &Bias, point: usize) -> Vec<Check> {
+    fn grade(&self, bench: &plan::Bench, bias: &Bias, run_index: usize) -> Vec<Check> {
         let mut checks = vec![];
         for (i, metric) in bench.mode.columns().into_iter().enumerate() {
             let missing = self.rows.iter().position(|row| !row[i].is_finite());
@@ -141,7 +141,7 @@ impl Measurement {
                 };
                 let mut check =
                     Check::new(format!("{}.{}.{key}", bias.name, bench.name), "rfic", exit);
-                check.point = Some(point);
+                check.run_index = Some(run_index);
                 check.unit = Some(unit(metric));
                 if min {
                     check.min = Some(limit)
@@ -149,9 +149,11 @@ impl Measurement {
                     check.max = Some(limit)
                 }
                 if let Some(row) = missing.filter(|_| !failed) {
+                    check.point = Some(row);
                     check.reason = Some(unresolved(metric).into());
                     check.object = Some(self.location(row, &bench.mode));
                 } else if let Some((index, row)) = worst {
+                    check.point = Some(index);
                     check.value = Some(row[i]);
                     check.margin = Some(margin(row[i]));
                     check.object = Some(self.location(index, &bench.mode));
@@ -168,7 +170,8 @@ impl Measurement {
                     "rfic",
                     Exit::Inconclusive,
                 );
-                check.point = Some(point);
+                check.run_index = Some(run_index);
+                check.point = Some(row);
                 check.unit = Some(unit(metric));
                 check.object = Some(self.location(row, &bench.mode));
                 check.reason = Some(unresolved(metric).into());

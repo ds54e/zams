@@ -737,8 +737,7 @@ impl StbtimesSnapshot<'_> {
 }
 
 /// Entry point for the sim flag dispatcher, alongside `run` for AC.
-#[allow(dead_code, reason = "the sim --stbtimes flag is wired separately")]
-pub(crate) fn run_stbtimes(flags: BTreeMap<String, String>) -> Result<()> {
+pub(super) fn run_stbtimes(flags: BTreeMap<String, String>) -> Result<()> {
     let workers = if flags.contains_key("--threads") {
         crate::analysis::threads(&flags)?
     } else {

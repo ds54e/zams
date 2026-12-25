@@ -386,6 +386,7 @@ fn unit(label: &str) -> String {
 fn table(
     columns: &str,
     rows: &str,
+    run_index: usize,
     bounded: bool,
     report: &Outcome,
     stream_count: Option<usize>,
@@ -404,6 +405,7 @@ fn table(
             .checks
             .iter()
             .filter(|c| c.exit == Exit::Fail)
+            .filter(|c| c.run_index.is_none_or(|run| run == run_index))
             .filter_map(|c| c.point)
             .collect();
         let priority = |i: usize| {
@@ -467,6 +469,7 @@ fn run(
         (Some(cols), Some(rows)) => table(
             cols,
             rows,
+            index,
             bounded,
             report,
             fields.remove("stream_count").map(str::parse).transpose()?,
@@ -560,14 +563,14 @@ pub fn render(command: &str, body: &str, r: &Outcome, bounded: bool) -> Result<S
             r.checks
                 .iter()
                 .filter(|c| c.exit == Exit::Fail)
-                .filter_map(|c| c.point),
+                .filter_map(|c| c.run_index.or(c.point)),
         );
         let mut indexed: Vec<_> = runs.into_iter().enumerate().collect();
         indexed.sort_by_key(|(i, _)| !failed.contains(i));
         runs = indexed.into_iter().take(20).map(|(_, run)| run).collect();
     }
     let mut checks: Vec<_> = r.checks.iter().collect();
-    checks.sort_by_key(|c| (c.point, &c.name, c.kind));
+    checks.sort_by_key(|c| (c.run_index.or(c.point), &c.name, c.kind));
     let checked = !corner_checks.is_empty() || r.checks.iter().any(|c| c.binding);
     let checks = checks
         .into_iter()
@@ -727,6 +730,30 @@ fn truncation_never_hides_a_failure() {
     assert!(doc.contains(r#""exit_code":1"#));
     assert!(doc.contains(r#""rows":[[9999],[0]"#));
     assert!(doc.contains(r#"[18]],"total_rows":10000,"truncated":true"#));
+}
+
+#[test]
+fn failed_table_point_promotes_only_its_own_run_and_row() {
+    let mut r = Outcome::default();
+    let mut check = outcome::Check::new("last", "rfic", Exit::Fail);
+    check.run_index = Some(21);
+    check.point = Some(20);
+    r.exit = check.exit;
+    r.checks.push(check);
+    let rows = (0..21)
+        .map(|i| format!("[{i}]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let run = format!(r#"{{"columns":["frequency_hz"],"rows":[{rows}]}}"#);
+    let runs = vec![run; 22].join(",");
+    let doc = render("study", &format!(r#"{{"runs":[{runs}]}}"#), &r, true).unwrap();
+    let runs = array(object(&doc).unwrap()["runs"]).unwrap();
+    assert_eq!(runs.len(), 20);
+    assert_eq!(object(runs[0]).unwrap()["index"], "21");
+    assert!(runs[0].contains(r#""rows":[[20],[0]"#));
+    assert!(runs[1..]
+        .iter()
+        .all(|run| run.contains(r#""rows":[[0],[1]"#)));
 }
 
 #[test]

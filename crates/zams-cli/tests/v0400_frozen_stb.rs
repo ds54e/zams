@@ -1,10 +1,5 @@
 //! Exercise the real CLI deck loader, transient driver and binding checks.
-//! The sim dispatcher does not yet expose its private actimes module.
 include!("../src/main.rs");
-
-#[allow(dead_code, clippy::duplicate_mod)]
-#[path = "../src/sim/actimes.rs"]
-mod snapshots;
 
 mod frozen_stb {
     use super::*;
@@ -57,13 +52,17 @@ Greturn p 0 z 0 8m
 
     fn measure(deck: &str, times: &str, workers: usize) -> Result<outcome::Outcome> {
         fs::write("loop.sp", format!("{deck}.end\n"))?;
-        let flags = BTreeMap::from([
-            ("--netlist".into(), "loop.sp".into()),
-            ("--stbtimes".into(), times.into()),
-            ("--threads".into(), workers.to_string()),
-            ("--json-out".into(), "-".into()),
-        ]);
-        if let Err(e) = snapshots::run_stbtimes(flags) {
+        let args = vec![
+            "--netlist".into(),
+            "loop.sp".into(),
+            "--stbtimes".into(),
+            times.into(),
+            "--threads".into(),
+            workers.to_string(),
+            "--json-out".into(),
+            "-".into(),
+        ];
+        if let Err(e) = sim::run(args) {
             outcome::report().record_error(e.as_ref());
         }
         let report = std::mem::take(&mut *outcome::report());
@@ -232,12 +231,15 @@ Greturn p 0 x 0 1m
             let deck = format!("{LOOP}Vrail rail 0 DC 12 AC 1\nRrail rail a 10m\nLrail a load 1n\nCrail load 0 100u\nRL load 0 100\n.ac lin 1 1k 1k\n");
             let times = "1.5u,300u";
             let stb = measure(&deck, times, 1)?;
-            let flags = BTreeMap::from([
-                ("--netlist".into(), "loop.sp".into()),
-                ("--actimes".into(), times.into()),
-                ("--probe".into(), "v(load)".into()),
-            ]);
-            let error = snapshots::run(flags).unwrap_err();
+            let args = [
+                "--netlist",
+                "loop.sp",
+                "--actimes",
+                times,
+                "--probe",
+                "v(load)",
+            ];
+            let error = sim::run(args.into_iter().map(String::from).collect()).unwrap_err();
             assert_eq!(outcome::classify(error.as_ref()), Exit::Inconclusive);
             let ac = outcome::report();
             for key in ["dv", "di", "equilibrium_distance", "g2_growth"] {
