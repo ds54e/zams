@@ -1279,7 +1279,8 @@ impl Circuit {
                 .iter()
                 .map(|&(t, x)| self.transient_jacobians(t, x))
                 .collect::<Result<_>>()?;
-            let plan = FloatingPlan::build(&floating, &initial_samples);
+            let pinned = self.pinned_supplies(initial_samples[0].0.dim());
+            let plan = FloatingPlan::build(&floating, &initial_samples, &pinned);
             plan.apply_all(&mut initial_samples)?;
             let rows = charge_rows(&initial_samples);
             if rows.is_empty() {
@@ -1333,7 +1334,6 @@ impl Circuit {
                 // samples, then pass a strictly uniform mesh to `certify`.
                 {
                     let shunts = self.capacitor_shunts();
-                    let pinned = self.pinned_supplies(template.0.dim());
                     let step_mask = mask.map(|slots| slots.charge_mask(&rows));
                     let (roots, _) = sparse_spectrum(
                         &initial_samples,
@@ -1676,7 +1676,7 @@ struct FloatingPlan {
 }
 
 impl FloatingPlan {
-    fn build(floating: &[Vec<usize>], samples: &[Jacobian]) -> Self {
+    fn build(floating: &[Vec<usize>], samples: &[Jacobian], pinned: &[bool]) -> Self {
         let mut eliminations = Vec::new();
         if samples.is_empty() {
             return Self { eliminations };
@@ -1690,7 +1690,12 @@ impl FloatingPlan {
                             .map(|j| j.1.row(r).iter().map(|&(_, v)| v.abs()).sum::<f64>())
                             .fold(0., f64::max)
                     };
-                    peak(a).total_cmp(&peak(b)).then_with(|| b.cmp(&a))
+                    // Keep supply currents confined to pinned rows. Otherwise
+                    // uncertified_blocks drops them from a retained KCL sum.
+                    pinned[a]
+                        .cmp(&pinned[b])
+                        .then_with(|| peak(a).total_cmp(&peak(b)))
+                        .then_with(|| b.cmp(&a))
                 })
                 .unwrap()
         };
@@ -1906,10 +1911,15 @@ fn assess_driven(
     // before a fast growing pole can be obscured by step damping.
     let driven = orbit_driven_blocks(c, orbit, &dc)?;
     let floating = floating_bjt_charge(c);
+    let pinned = if floating.is_empty() {
+        Vec::new()
+    } else {
+        c.pinned_supplies(dc.0.dim())
+    };
     if !traits.nonlinear()
         || ports.is_empty() && driven.as_ref().is_some_and(|slots| slots.rows.is_empty())
     {
-        let plan = FloatingPlan::build(&floating, std::slice::from_ref(&dc));
+        let plan = FloatingPlan::build(&floating, std::slice::from_ref(&dc), &pinned);
         plan.apply_one(&mut dc)?;
         return certify(
             &[dc],
@@ -1963,7 +1973,7 @@ fn assess_driven(
             Ok(samples)
         };
     let mut fine = synthesize_raw(&orbit.harmonics, count, None)?;
-    let plan = FloatingPlan::build(&floating, &fine);
+    let plan = FloatingPlan::build(&floating, &fine, &pinned);
     plan.apply_all(&mut fine)?;
     let mut sample = |x: &[Vec<Z>], n| synthesize_raw(x, n, Some(&plan));
     let shifted = |n| {
@@ -2489,3 +2499,73 @@ fn certify(
 #[cfg(test)]
 #[path = "stability_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod pinned_supply_tests {
+    use super::*;
+    use crate::{Bjt, BjtModel, BjtType, CircuitBuilder, Source};
+
+    // At zero bias the BJT stamps are tiny. With the base pinned, the
+    // (c, e) capacitance matrix is approximately [[10, -10], [-10, 11]].
+    fn pinned_base(cells: usize) -> Result<(CircuitBuilder, Node, Node)> {
+        let mut b = CircuitBuilder::new();
+        let [c, base, e] = ["c", "b", "e"].map(|name| b.node(name));
+        let mut model = BjtModel::default();
+        model.set("cjs", 0.)?;
+        model.set("cje", 1e-12)?;
+        b.bjt(Bjt::new(BjtType::Npn, [c, base, e, GROUND], model, 300.15)?);
+        b.voltage(base, GROUND, Source::Dc(0.));
+        b.capacitor(c, e, 10.);
+        b.capacitor(base, e, 1.);
+        for i in 0..cells {
+            let node = b.node(&format!("rc{i}"));
+            b.resistor(node, GROUND, 1.);
+            b.capacitor(node, GROUND, 1.);
+        }
+        Ok((b, c, e))
+    }
+
+    #[test]
+    fn sparse_hb_detects_growing_pinned_base_mode() -> Result<()> {
+        // det(G + s C) = 10 s² - 9 s - 2 has a pole at +1.0844 rad/s.
+        let (mut b, c, e) = pinned_base(MAX_DENSE_ORDER + 1)?;
+        b.resistor(c, GROUND, 1.);
+        b.vccs(e, GROUND, e, GROUND, -2.);
+        let circuit = b.build()?;
+        let orbit = HarmonicBalance {
+            frequency_hz: 1.,
+            harmonics: vec![vec![Z::default(); circuit.core.init.len()]; 2],
+            fft_size: 16,
+        };
+        let result = assess_driven(&circuit, &orbit, &circuit, 1, None);
+        assert!(matches!(result, Err(Failure::Growing(_))), "{result:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_shooting_certifies_decaying_pinned_base_pair() -> Result<()> {
+        // det(G + s C) = 10 s² + 5 s + 22.5 gives Re(s) = -0.25 rad/s.
+        let (mut b, c, e) = pinned_base(16)?;
+        b.resistor(c, GROUND, 0.1);
+        b.vccs(c, GROUND, e, GROUND, 1.);
+        b.vccs(e, GROUND, c, GROUND, -12.5);
+        b.resistor(e, GROUND, 1.);
+        // Vary one independent RC cell to reach the sparse shooting check
+        // while keeping the transistor block constant.
+        let rc = b.node("rc0");
+        b.diode(rc, GROUND, 1e-3, 0.025);
+        let circuit = b.build()?;
+        let state = |t: f64| {
+            let mut x = circuit.initial();
+            x[rc.0] = 0.025 * (std::f64::consts::TAU * t).cos();
+            x
+        };
+        circuit.require_forced_stability(
+            0.,
+            1.,
+            &[(0.5, &state(0.5)), (1., &state(1.))],
+            state,
+            || Ok(true),
+        )
+    }
+}
