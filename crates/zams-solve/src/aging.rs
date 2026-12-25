@@ -259,19 +259,27 @@ fn refine(
     a: f64,
     b: f64,
     coarse: f64,
+    floor: f64,
     depth: usize,
 ) -> Result<f64> {
     let mid = (a + b) * 0.5;
     let left = gauss(rate, a, mid)?;
     let right = gauss(rate, mid, b)?;
     let fine = left + right;
-    if fine.is_finite() && (fine - coarse).abs() <= 1e-6 * fine {
+    if fine.is_finite() && (fine - coarse).abs() <= (1e-6 * fine).max(floor) {
         return Ok(fine);
     }
     if !fine.is_finite() || depth == 0 || mid == a || mid == b {
         return Err(error("aging quadrature UNKNOWN: failed to converge"));
     }
-    Ok(refine(rate, a, mid, left, depth - 1)? + refine(rate, mid, b, right, depth - 1)?)
+    // Rates are nonnegative, so any resolved part bounds the total from below.
+    let floor = if floor > 0. {
+        floor.max(1e-9 * fine)
+    } else {
+        0.
+    };
+    Ok(refine(rate, a, mid, left, floor, depth - 1)?
+        + refine(rate, mid, b, right, floor, depth - 1)?)
 }
 
 impl Damage {
@@ -287,7 +295,7 @@ impl Damage {
         if current.is_some() != law.current_a.is_some() {
             return Err(error("aging current_A probe mismatch"));
         }
-        self.integrate(step, history, voltage, current, None, |v, i, k| {
+        self.integrate(step, history, voltage, current, None, |v, i, k, _| {
             law.density(v, i, k)
         })
     }
@@ -311,8 +319,8 @@ impl Damage {
             voltage,
             None,
             Some(recovery.vth_stress_threshold_v),
-            |v, i, k| {
-                if v <= recovery.vth_stress_threshold_v {
+            |v, i, k, stressed| {
+                if !stressed && v <= recovery.vth_stress_threshold_v {
                     check("Tmin/Tmax", law.temperature_k, k)?;
                     check("Vmin/Vmax", law.voltage_v, v)?;
                     return Ok(0.);
@@ -337,7 +345,7 @@ impl Damage {
             voltage,
             Some(current),
             Some(law.vdsat_v),
-            |v, i, k| law.density(v, i, k),
+            |v, i, k, _| law.density(v, i, k),
         )
     }
 
@@ -348,7 +356,7 @@ impl Damage {
         voltage: (Node, Node),
         current: Option<(Node, Node)>,
         threshold: Option<f64>,
-        density: impl Fn(f64, f64, f64) -> Result<f64>,
+        density: impl Fn(f64, f64, f64, bool) -> Result<f64>,
     ) -> Result<()> {
         if step.start != self.elapsed || step.end <= step.start {
             return Err(error("duplicate or missing aging interval"));
@@ -362,10 +370,18 @@ impl Damage {
             return Err(error("invalid aging stress or thermal node"));
         }
         let dt = step.end - step.start;
-        let rate = |u| {
+        let sample = |u, stressed| {
             let abs = |(p, n)| (step.node_at(p, u) - step.node_at(n, u)).abs();
-            density(abs(voltage), current.map_or(0., abs), history.at(step, u)?)
+            density(
+                abs(voltage),
+                current.map_or(0., abs),
+                history.at(step, u)?,
+                stressed,
+            )
         };
+        // Inside a stressed segment the threshold is already resolved. Testing
+        // it again per node would turn rounding into a discontinuous integrand.
+        let rate = |u| sample(u, true);
         // Split absolute-value cusps and check validity at extrema and
         // endpoints too, since Gauss nodes are strictly interior.
         let mut cuts = vec![0., 1.];
@@ -401,12 +417,13 @@ impl Damage {
         }
         cuts.sort_unstable_by(f64::total_cmp);
         cuts.dedup();
-        rate(0.)?;
-        let mut acc = 0.;
+        sample(0., false)?;
+        let mut segments = Vec::new();
+        let mut scale = 0.;
         let mut active = 0.;
         let mut full = true;
         for &[a, b] in cuts.array_windows() {
-            rate(b)?;
+            sample(b, false)?;
             if let Some(t) = threshold {
                 let u = (a + b) * 0.5;
                 if (step.node_at(voltage.0, u) - step.node_at(voltage.1, u)).abs() <= t {
@@ -415,7 +432,24 @@ impl Damage {
                 }
                 active += b - a;
             }
-            acc += dt * refine(&rate, a, b, gauss(&rate, a, b)?, 20)?;
+            let coarse = gauss(&rate, a, b)?;
+            scale += coarse;
+            segments.push((a, b, coarse));
+        }
+        if !scale.is_finite() {
+            return Err(error("aging rate integral overflow"));
+        }
+        // A purely relative test never converges at a fractional power of
+        // zero current or among subnormal rates just above saturation. Errors
+        // far below the damage of the whole step are immaterial there.
+        let floor = if threshold.is_some() {
+            (1e-9 * scale).max(f64::MIN_POSITIVE)
+        } else {
+            0.
+        };
+        let mut acc = 0.;
+        for (a, b, coarse) in segments {
+            acc += dt * refine(&rate, a, b, coarse, floor, 20)?;
         }
         if threshold.is_some() {
             self.stressed = if full && self.stressed == step.start {
@@ -551,6 +585,94 @@ mod tests {
         assert!(shift(2.1, 300.).is_err());
         assert!(shift(0., 249.).is_err());
         assert!(law.rate(0., 0.11, 300.).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lucky_ramps_through_cutoff_and_zero_current_converge() -> Result<()> {
+        let history = ThermalHistory::Kelvin(vec![(0., 300.), (1., 300.)]);
+        let mut bad = vec![];
+        for b in [1e-3, 0.03, 0.42, 5., 40.] {
+            for m in [0.3, 0.5, 1., 1.1, 1.5, 2.7] {
+                for vdsat in [0., 0.1, 0.4, 0.77] {
+                    for a in [1e-20, 0.2, 1e12] {
+                        let law = HciLuckyElectron {
+                            a,
+                            ea_ev: 0.05,
+                            b_field_v: b,
+                            vdsat_v: vdsat,
+                            m_current: m,
+                            n: 0.4,
+                            vds_v: [0., 2.],
+                            temperature_k: [250., 350.],
+                            current_a: [0., 0.1],
+                        };
+                        let mut step = bias(0., -0.13, 1.);
+                        step.first = [-0.13, 0.].into();
+                        step.stage[1] = -0.005;
+                        let mut d = Damage::default();
+                        if let Err(e) = d.accept_lucky(
+                            &step,
+                            &law,
+                            &history,
+                            (Node(0), GROUND),
+                            (Node(1), GROUND),
+                        ) {
+                            bad.push(format!("b={b} m={m} vdsat={vdsat} a={a}: {e:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} failures: {bad:#?}", bad.len());
+        // With negligible field and thermal factors the integral is
+        // the power law A * Imax^m / (m + 1).
+        let law = HciLuckyElectron {
+            a: 2.,
+            ea_ev: 0.,
+            b_field_v: 1e-12,
+            vdsat_v: 0.,
+            m_current: 0.5,
+            n: 1.,
+            vds_v: [0., 2.],
+            temperature_k: [250., 350.],
+            current_a: [0., 0.1],
+        };
+        let mut step = bias(0., 1., 1.);
+        step.first = [1., 0.].into();
+        step.stage[1] = -0.005;
+        let mut d = Damage::default();
+        d.accept_lucky(&step, &law, &history, (Node(0), GROUND), (Node(1), GROUND))?;
+        let expected = 2. * 0.01_f64.sqrt() / 1.5;
+        assert!((d.lifetime(1., 1.)?.0 / expected - 1.).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn bti_plateau_at_threshold_tolerates_rounding() -> Result<()> {
+        let law = StressLaw {
+            a: 0.2,
+            ea_ev: 0.025,
+            gamma_per_v: 1.,
+            n: 0.5,
+            voltage_v: [0., 2.],
+            temperature_k: [250., 400.],
+            current_a: None,
+        };
+        let recovery = BtiRecovery {
+            recovery_fraction: 0.4,
+            recovery_beta: 0.5,
+            vth_stress_threshold_v: 0.5,
+        };
+        let history = ThermalHistory::Kelvin(vec![(0., 300.), (1., 300.)]);
+        for noise in 0..125_u64 {
+            let near = |k: u64| f64::from_bits(0.5_f64.to_bits() + k) - 2. * f64::EPSILON * 0.5;
+            let mut step = bias(0., near(noise % 5), near(noise / 25));
+            step.stage[0] = near(noise / 5 % 5);
+            let mut d = Damage::default();
+            d.accept_bti(&step, &law, &recovery, &history, (Node(0), GROUND))
+                .map_err(|e| error(format!("noise {noise}: {e:?}")))?;
+        }
         Ok(())
     }
 

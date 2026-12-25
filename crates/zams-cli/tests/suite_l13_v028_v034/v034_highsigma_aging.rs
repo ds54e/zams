@@ -487,6 +487,17 @@ fn calibrated_bti_recovery_and_lucky_hci() {
         f.soa(MOS, Some(&lucky.replace("Imax=1", "Imax=1e-6")), HISTORY),
         false,
     );
+    // Capacitive feedthrough reverses the drain current while Vds is above
+    // saturation. Quadrature must converge at the fractional power of zero
+    // and leave the verdict to the unresolved nonlinear drive.
+    let feedthrough = MOS
+        .replace("Vg g 0 1", "Vg g 0 SIN(0 1 200meg)\nCgd g d 5f")
+        .replace("0.99", "3");
+    let fractional = lucky.replace("m_current=1", "m_current=0.5");
+    let out = f.soa(&feedthrough, Some(&fractional), HISTORY);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let report = json::parse(&check(out, false));
+    assert!(report["damage"].number() > 0., "{report:?}");
 }
 
 #[test]
