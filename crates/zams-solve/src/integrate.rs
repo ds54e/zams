@@ -1007,9 +1007,39 @@ impl<const N: usize> HistoryRing<N> {
         buffer
     }
 
+    // These rings belong to a single coordinate layout. Initialize
+    // padding only when allocating a slot (including a pinned snapshot).
+    // The accepted rate is -F, so its padding is negative zero.
+    fn sample<const RATE: bool>(&mut self, circuit: &Circuit, src: &[f64]) -> Arc<[f64]> {
+        let mut buffer = self.take_filled(src.len(), if RATE { -0. } else { 0. });
+        let dst = Arc::get_mut(&mut buffer).unwrap();
+        let copy = |dst: &mut [f64], src: &[f64]| {
+            if RATE {
+                for (d, &v) in dst.iter_mut().zip(src) {
+                    *d = -v;
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
+        };
+        if let Some(spans) = circuit.active_spans() {
+            for span in spans {
+                copy(&mut dst[span.clone()], &src[span.clone()]);
+            }
+        } else {
+            copy(dst, src);
+        }
+        self.recycle(buffer.clone());
+        buffer
+    }
+
     // Newton may need the prefix for charge assembly long before the
     // local truncation slots can be filled from a verified native sample.
     pub(crate) fn take(&mut self, len: usize) -> Arc<[f64]> {
+        self.take_filled(len, 0.)
+    }
+
+    pub(crate) fn take_filled(&mut self, len: usize, initial: f64) -> Arc<[f64]> {
         // Most recent first. Size slots lazily so BE needs just two arrays.
         let slot = self
             .0
@@ -1024,7 +1054,7 @@ impl<const N: usize> HistoryRing<N> {
                 return buffer;
             }
         }
-        Arc::from_iter(std::iter::repeat_n(0., len))
+        Arc::from_iter(std::iter::repeat_n(initial, len))
     }
 
     pub(crate) fn recycle(&mut self, buffer: Arc<[f64]>) {
@@ -2232,7 +2262,20 @@ impl Simulator {
         let transaction = self.circuit.native_transaction();
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
         self.config.check_noise_declarations(&self.circuit)?;
+        // A time-zero snapshot can precede the choice of observed rows.
+        // Never reuse live-row plans or padded buffers across that choice.
+        let changed = match (&self.circuit.evolution, &s.evolution) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        };
         self.accepted = s.restore_devices(&mut self.circuit, s.native.clone())?;
+        if changed {
+            self.scratch = TrialScratch {
+                ringing_profile: self.scratch.ringing_profile,
+                ..Default::default()
+            };
+        }
         self.circuit.reset_replay_caches();
         self.circuit.set_reduced_fallbacks(s.reduced_fallbacks);
         if s.bypass_bank.is_some() {
@@ -4441,6 +4484,7 @@ impl Simulator {
                     }
                 };
                 if let Some(spans) = c.active_spans() {
+                    // The public recycled midpoint may hold arbitrary rows.
                     rows.fill(0.);
                     for r in crate::circuit::active_ranges(spans, base, rows.len()) {
                         fill(base + r.start, &mut rows[r]);
@@ -4489,9 +4533,9 @@ impl Simulator {
                 };
                 if let Some(spans) = c.active_spans() {
                     rows.fill(0.);
-                    flags.fill(0);
                     for r in crate::circuit::active_ranges(spans, start, rows.len()) {
-                        fill(start + r.start, &mut rows[r.clone()], &mut flags[r]);
+                        let physical = r.start.min(flags.len())..r.end.min(flags.len());
+                        fill(start + r.start, &mut rows[r], &mut flags[physical]);
                     }
                 } else {
                     fill(start, rows, flags);
@@ -5300,12 +5344,12 @@ impl Simulator {
                             let (k, back) = gear_coefficients(h, t - old.time);
                             (
                                 k,
-                                c.companion_rhs(&mut scratch.history, |i| {
+                                c.fill_active(&mut scratch.history, |i| {
                                     k * q[i] + back * (q[i] - old.q[i])
                                 }),
                             )
                         } else if restart {
-                            (1. / h, c.companion_rhs(&mut scratch.history, |i| q[i] / h))
+                            (1. / h, c.fill_active(&mut scratch.history, |i| q[i] / h))
                         } else {
                             let k = 2. / h;
                             trap_history(&mut scratch.history, k)?;
@@ -5393,7 +5437,7 @@ impl Simulator {
             Method::BackwardEuler => {
                 let tm = t + 0.5 * h;
                 let half = if self.config.adaptive && (c.stateful() || c.tral.is_some()) {
-                    let history = c.companion_rhs(&mut scratch.history, |i| 2. * q[i] / h);
+                    let history = c.fill_active(&mut scratch.history, |i| 2. * q[i] / h);
                     let half = stage(Auxiliary, tm, &first, None, 2. / h, history, 1., &mut None)?;
                     let mid = c.midpoint_state(half);
                     c.flow_into(tm, &mid, &mut scratch.residual)?;
@@ -5403,14 +5447,14 @@ impl Simulator {
                 } else {
                     None
                 };
-                let hist = c.companion_rhs(&mut scratch.history, |i| q[i] / h);
+                let hist = c.fill_active(&mut scratch.history, |i| q[i] / h);
                 let corrected = self.adaptive_analog() && c.euler_ramp_history(t, end, hist);
                 let (last, report) =
                     stage(Endpoint, end, &first, None, 1. / h, hist, 1., &mut None)?;
                 let mid = if let Some(mid) = half {
                     mid
                 } else if self.config.adaptive {
-                    let history = c.companion_rhs(&mut scratch.history, |i| 2. * q[i] / h);
+                    let history = c.fill_active(&mut scratch.history, |i| 2. * q[i] / h);
                     if corrected {
                         c.euler_ramp_history(t, tm, history);
                     }
@@ -5518,9 +5562,7 @@ impl Simulator {
                     scratch.hash_worker = HashJob::worker();
                 }
                 let sender = scratch.hash_worker.as_ref()?;
-                let state = scratch
-                    .solution
-                    .write(last.len(), |x| x.copy_from_slice(&last));
+                let state = scratch.solution.sample::<false>(c, &last);
                 let (reply, result) = std::sync::mpsc::sync_channel(1);
                 sender
                     .send(HashJob {
@@ -7086,14 +7128,11 @@ impl Simulator {
                         // complete history and restores the accepted native image.
                         let ratio = (retry_end - self.time) / h;
                         let mut range = PredictionRange::default();
-                        refill(
-                            &mut scratch.bias,
-                            first.iter().zip(&last).map(|(x, y)| {
-                                let value = x + ratio * (y - x);
-                                range.include(value - x);
-                                value
-                            }),
-                        );
+                        self.circuit.fill_active(&mut scratch.bias, |i| {
+                            let value = first[i] + ratio * (last[i] - first[i]);
+                            range.include(value - first[i]);
+                            value
+                        });
                         self.circuit
                             .limit_prediction(&first, &mut scratch.bias, range);
                         prediction = Prediction::LteRetry;
@@ -7192,30 +7231,28 @@ impl Simulator {
                             // accepted bias. Rollback and Gear history are
                             // rebuilt by the ordinary one-shot retry path.
                             let mut range = PredictionRange::default();
-                            refill(
-                                &mut scratch.bias,
-                                first.iter().zip(&last).enumerate().map(|(i, (&x, &y))| {
-                                    if self.circuit.source_branch(i)
-                                        || opposed(x, y)
-                                        || (self.circuit.differential(i)
-                                            && (opposed(x - previous.x[i], y - x)
-                                                || opposed(
-                                                    self.accepted.q[i],
-                                                    scratch.endpoint.charge[i],
-                                                )
-                                                || opposed(
-                                                    self.accepted.qdot[i],
-                                                    -scratch.endpoint.flow[i],
-                                                )))
-                                    {
-                                        x
-                                    } else {
-                                        let value = x + ratio * (y - x);
-                                        range.include(value - x);
-                                        value
-                                    }
-                                }),
-                            );
+                            self.circuit.fill_active(&mut scratch.bias, |i| {
+                                let (x, y) = (first[i], last[i]);
+                                if self.circuit.source_branch(i)
+                                    || opposed(x, y)
+                                    || (self.circuit.differential(i)
+                                        && (opposed(x - previous.x[i], y - x)
+                                            || opposed(
+                                                self.accepted.q[i],
+                                                scratch.endpoint.charge[i],
+                                            )
+                                            || opposed(
+                                                self.accepted.qdot[i],
+                                                -scratch.endpoint.flow[i],
+                                            )))
+                                {
+                                    x
+                                } else {
+                                    let value = x + ratio * (y - x);
+                                    range.include(value - x);
+                                    value
+                                }
+                            });
                             self.circuit
                                 .limit_prediction(&first, &mut scratch.bias, range);
                             prediction = Prediction::LteRetry;
@@ -7259,11 +7296,7 @@ impl Simulator {
                 first,
                 stage,
                 last: hashed.as_ref().map_or_else(
-                    || {
-                        scratch
-                            .solution
-                            .write(last.len(), |x| x.copy_from_slice(&last))
-                    },
+                    || scratch.solution.sample::<false>(&self.circuit, &last),
                     |(state, _)| state.clone(),
                 ),
                 method: step_method,
@@ -7421,11 +7454,7 @@ impl Simulator {
             let sampling = Other::EndpointSample.enter();
             let endpoint = &mut scratch.endpoint;
             let q = endpoint.charge.accepted(&mut scratch.charge);
-            let qdot = scratch.rate.write(endpoint.flow.len(), |rate| {
-                for (d, f) in rate.iter_mut().zip(&endpoint.flow) {
-                    *d = -*f;
-                }
-            });
+            let qdot = scratch.rate.sample::<true>(&self.circuit, &endpoint.flow);
             let mut sample = Accepted {
                 initial_dc: false,
                 startup_dc: None,

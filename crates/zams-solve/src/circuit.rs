@@ -4599,10 +4599,10 @@ impl Circuit {
         self.evolution.as_ref().map(|m| m.active_rows.as_slice())
     }
 
-    pub(crate) fn companion_rhs<'a>(
+    pub(crate) fn fill_active<'a>(
         &self,
         buffer: &'a mut Vec<f64>,
-        value: impl Fn(usize) -> f64,
+        mut value: impl FnMut(usize) -> f64,
     ) -> &'a mut [f64] {
         buffer.resize(self.core.init.len(), 0.);
         if let Some(spans) = self.active_spans() {
@@ -4662,7 +4662,7 @@ impl Circuit {
             return Ok(());
         };
         let core = &self.core;
-        if x.len() < 257
+        if x.len() <= condense::reduced::MIN_MODAL_ROWS
             || self.modal_rc.is_some()
             || core.has_negative_capacitance
             || !core.ic_nodes.is_empty()
@@ -4696,8 +4696,29 @@ impl Circuit {
         let Some(assembler) = &mut plan.assembler else {
             return Ok(());
         };
+        // A one-port RC network with no resistive ground return can
+        // exchange the port and ground. Determine the actual ground taps
+        // from branches, never from a cancellation-prone matrix row sum.
+        let ground_pin = |a: Node, b: Node| match (a, b) {
+            (GROUND, GROUND) => None,
+            (GROUND, n) | (n, GROUND) => Some(n.0),
+            _ => None,
+        };
+        let mut shunts = vec![Some(0.); x.len()];
+        for &(a, b, _, _, _) in &core.linear_branches {
+            if let Some(i) = ground_pin(a, b) {
+                shunts[i] = None;
+            }
+        }
+        for &(a, b, c) in &core.capacitors {
+            if let Some(i) = ground_pin(a, b) {
+                if let Some(cap) = &mut shunts[i] {
+                    *cap += c;
+                }
+            }
+        }
         self.candidates = assembler
-            .certify_evolution(reference_max_step, x, &observed)
+            .certify_evolution(reference_max_step, x, &observed, &shunts)
             .into();
         Ok(())
     }
@@ -4748,7 +4769,7 @@ impl Circuit {
         guards: &[crate::SsE2l],
         probes: &[crate::CurrentProbe],
     ) -> Result<bool> {
-        if self.candidates.is_empty() || self.workspace.lock().unwrap().mx_lanczos_disabled {
+        if self.candidates.is_empty() {
             return Ok(false);
         }
         let pencils: Vec<_> = {
@@ -4767,8 +4788,15 @@ impl Circuit {
             return Ok(false);
         }
         let layout = ModalLayout::new(&self.core, pencils);
-        if let Some(plan) = &mut self.workspace.lock().unwrap().reduced {
-            plan.bind_evolution(&layout)?;
+        {
+            let mut w = self.workspace.lock().unwrap();
+            if w.mx_lanczos_disabled {
+                return Ok(false);
+            }
+            if let Some(plan) = &mut w.reduced {
+                plan.bind_evolution(&layout)?;
+            }
+            w.newton_scratch.reset_charge_rings();
         }
         let x = Arc::make_mut(dc);
         for p in &layout.pencils {
@@ -6070,8 +6098,7 @@ impl ReducedNewton {
         Self::build_observed(circuit, workers, pattern, &mut None, false)
     }
 
-    /// Build the plan and describe the partition, even if the build then
-    /// declines. `shape` stays empty when no partition was attempted.
+    #[cfg(test)]
     fn build_observed(
         circuit: &Circuit,
         workers: usize,
@@ -6079,11 +6106,42 @@ impl ReducedNewton {
         shape: &mut Option<ReducedShape>,
         mx_lanczos_disabled: bool,
     ) -> std::result::Result<Self, &'static str> {
+        Self::build_with_setup(
+            circuit,
+            workers,
+            pattern,
+            shape,
+            &mut LanczosSetup::Fresh,
+            mx_lanczos_disabled,
+        )
+    }
+
+    /// Build the plan and describe the partition, even if the build then
+    /// declines. `shape` stays empty when no partition was attempted.
+    fn build_with_setup(
+        circuit: &Circuit,
+        workers: usize,
+        pattern: &Matrix,
+        shape: &mut Option<ReducedShape>,
+        setup: &mut LanczosSetup,
+        mx_lanczos_disabled: bool,
+    ) -> std::result::Result<Self, &'static str> {
+        if mx_lanczos_disabled {
+            *setup = LanczosSetup::Declined;
+        }
         let modal = circuit.modal_rc.as_deref();
         // Certify the original RC stamps, including boundary coupling.
         let lump = circuit.reduced_newton && !matches!(modal, Some(ModalReduction::Lanczos { .. }));
-        let request = modal.filter(|_| !mx_lanczos_disabled);
+        let request = modal.filter(|_| matches!(setup, LanczosSetup::Fresh));
         let mut plan = Self::build_tangent_observed(circuit, workers, pattern, lump, shape, request)?;
+        if let Some(ModalReduction::Lanczos { .. }) = modal {
+            if let LanczosSetup::Reuse(block) = std::mem::take(setup) {
+                plan.assembler.as_mut().ok_or("missing_passive_partition")?.lanczos = Some(block);
+                plan.mapped_history = false;
+            } else if !plan.uses_lanczos() {
+                *setup = LanczosSetup::Declined;
+            }
+        }
         if let Some(layout) = &circuit.evolution {
             plan.bind_evolution(layout)
                 .map_err(|_| "modal_layout_mismatch")?;
@@ -7962,7 +8020,14 @@ impl ReducedNewton {
                     && core.shorts.is_empty()
                     && circuit.can_check_stage(n)
             })
-            .map(|n| scratch.storage.take(rows + n.local_charge.len()));
+            .map(|n| {
+                let len = rows + n.local_charge.len();
+                if circuit.evolution.is_some() {
+                    scratch.storage.take_filled(len, -0.)
+                } else {
+                    scratch.storage.take(len)
+                }
+            });
         let q = if let Some(q) = &mut storage {
             &mut Arc::get_mut(q).unwrap()[..rows]
         } else {
@@ -8899,8 +8964,8 @@ impl Circuit {
                 Ok(stage) => {
                     w.reduced_failures = 0;
                     w.reduced_recovery.exact_retry_succeeded += u64::from(retry.is_some());
-                    // A cold retry also removed boundary lumping. Rebuild
-                    // with the normal stamp policy on the next stage.
+                    // A rejected history or boundary lump is stage-local.
+                    // Keep the exact plan after a failed port audit.
                     if matches!(retry, Some(ExactRetry::Cold)) {
                         reduced.lu.flush_updates(&mut w.sparse.lu_updates);
                     } else {
@@ -8975,24 +9040,33 @@ impl Circuit {
                         .as_ref()
                         .and_then(|a| a.modal.as_deref())
                         .is_some_and(ModalPassiveBlock::active);
-                    // Only a projection with physical histories can switch
-                    // back to the exact partition after a failed port audit.
-                    if reduced.uses_lanczos()
-                        && matches!(self.reduced_preset, Some(ReducedPreset::Mx { .. }))
-                        && matches!(cause, ReducedFailure::Balance)
-                    {
-                        w.mx_lanczos_disabled = true;
+                    // The diagnostic projection uses physical histories.
+                    // A failed port audit vetoes the projection for this
+                    // partition. A bad history only vetoes this stage. In
+                    // either case never pay for Lanczos setup again.
+                    let lanczos = reduced.assembler.as_mut().and_then(|a| a.lanczos.take());
+                    let disable = projected
+                        || (lanczos.is_some() && matches!(cause, ReducedFailure::Balance));
+                    let projected = projected || lanczos.is_some();
+                    if let Some(block) = lanczos {
+                        w.lanczos_setup = if disable {
+                            if matches!(self.reduced_preset, Some(ReducedPreset::Mx { .. })) {
+                                w.mx_lanczos_disabled = true;
+                            }
+                            LanczosSetup::Declined
+                        } else {
+                            LanczosSetup::Reuse(block)
+                        };
                     }
                     if !reduced.dropped_caps.is_empty()
                         || projected
-                        || reduced.uses_lanczos()
                         || (self.evolution.is_some() && retry.is_none())
                     {
                         if let Ok(exact) =
                             ReducedNewton::build_tangent(self, w.workers, &w.matrix, false)
                         {
                             reduced = Box::new(exact);
-                            retry = Some(if projected {
+                            retry = Some(if disable {
                                 ExactRetry::DisableModal
                             } else {
                                 ExactRetry::Cold
@@ -9299,6 +9373,13 @@ impl NewtonScratch {
             },
             ..Default::default()
         }
+    }
+
+    // The total and linear charge rings have different signed zeros.
+    // Drop old slots when a new set of physical rows becomes padding.
+    fn reset_charge_rings(&mut self) {
+        self.storage = Default::default();
+        self.totals = Default::default();
     }
 
     fn take_balance(
@@ -10129,6 +10210,26 @@ impl Certificates {
     }
 }
 
+// Scoped to a fixed partition and worker budget. reduce() overwrites
+// the projected RHS and invalidates the old coefficient before expansion.
+#[derive(Default)]
+enum LanczosSetup {
+    #[default]
+    Fresh,
+    Declined,
+    Reuse(Box<LanczosBlock>),
+}
+
+impl std::fmt::Debug for LanczosSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Fresh => "Fresh",
+            Self::Declined => "Declined",
+            Self::Reuse(_) => "Reuse",
+        })
+    }
+}
+
 #[derive(Debug)]
 struct Workspace {
     stage_tangent: Option<StageTangent>,
@@ -10155,11 +10256,12 @@ struct Workspace {
     compare_entry_columns: bool,
     condense: Option<Box<condense::State>>,
     reduced: Option<Box<ReducedNewton>>,
+    lanczos_setup: LanczosSetup,
     reduced_ineligible: Option<&'static str>,
     /// Consecutive reduced stages that fell back to the full matrix.
     /// Snapshots carry it, since it selects the arithmetic of later stages.
     reduced_failures: u8,
-    // A failed automatic projection stays off across stage and cache
+    // A failed mx port audit keeps projection off across stage and cache
     // retries. A fresh workspace or an earlier checkpoint can rearm it.
     mx_lanczos_disabled: bool,
     // Last observed partition, kept after the plan itself is dropped.
@@ -10380,14 +10482,20 @@ impl Workspace {
     fn prepare_reduced(&mut self, circuit: &Circuit) -> bool {
         if self.reduced.is_none() && self.reduced_ineligible.is_none() {
             let shape = &mut self.reduced_shape;
-            match ReducedNewton::build_observed(
+            match ReducedNewton::build_with_setup(
                 circuit,
                 self.workers,
                 &self.matrix,
                 shape,
+                &mut self.lanczos_setup,
                 self.mx_lanczos_disabled,
             ) {
-                Ok(plan) => self.reduced = Some(Box::new(plan)),
+                Ok(plan) => {
+                    if circuit.evolution.is_some() {
+                        self.newton_scratch.reset_charge_rings();
+                    }
+                    self.reduced = Some(Box::new(plan));
+                }
                 Err(reason) => self.reduced_ineligible = Some(reason),
             }
         }
@@ -10441,6 +10549,7 @@ impl Workspace {
 
     fn reset_reduced(&mut self) {
         self.drop_reduced();
+        self.lanczos_setup = LanczosSetup::Fresh;
         self.reduced_ineligible = None;
         self.reduced_failures = 0;
         self.reduced_entry_image = None;
@@ -10692,6 +10801,7 @@ impl Workspace {
             chord_anchors: None,
             condense: None,
             reduced: None,
+            lanczos_setup: LanczosSetup::Fresh,
             reduced_ineligible: None,
             reduced_failures: 0,
             mx_lanczos_disabled: false,
@@ -12711,8 +12821,17 @@ impl Circuit {
             self.extrapolation_ratio(1., change)
         };
         if ratio < 1. {
-            for (y, &x) in guess.iter_mut().zip(base) {
-                *y = x + ratio * (*y - x);
+            let limit = |dst: &mut [f64], src: &[f64]| {
+                for (y, &x) in dst.iter_mut().zip(src) {
+                    *y = x + ratio * (*y - x);
+                }
+            };
+            if let Some(spans) = self.active_spans() {
+                for r in spans {
+                    limit(&mut guess[r.clone()], &base[r.clone()]);
+                }
+            } else {
+                limit(guess, base);
             }
         }
     }
@@ -12732,8 +12851,12 @@ impl Circuit {
         guess: &mut Vec<f64>,
     ) {
         let ratio = self.extrapolation_ratio(ratio, |i| base[i] - prior[i]);
-        guess.clear();
-        guess.extend(base.iter().zip(prior).map(|(a, b)| a + ratio * (a - b)));
+        if self.evolution.is_some() {
+            self.fill_active(guess, |i| base[i] + ratio * (base[i] - prior[i]));
+        } else {
+            guess.clear();
+            guess.extend(base.iter().zip(prior).map(|(a, b)| a + ratio * (a - b)));
+        }
     }
 
     #[inline]
@@ -16872,8 +16995,10 @@ impl Circuit {
                                     scale[i] += value.abs();
                                 }
                             }
-                            total.fill(0.);
-                            if check.assemble_charge {
+                            // Nonempty totals and their paired q prefix
+                            // are layout-local history slots. Only unpaired
+                            // scratch may still carry a physical sample.
+                            if total.is_empty() && check.assemble_charge {
                                 q.fill(-0.);
                             }
                             for span in active_ranges(&m.active, start, r.len()) {

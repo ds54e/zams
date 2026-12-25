@@ -27,6 +27,7 @@ const PAR_MIN_COLUMN_ROWS: usize = 512;
 const PAR_MIN_INTERIOR_ROWS: usize = 2_048;
 // Amortize an extra cached row sum and two vector passes on large RC nets.
 const MIN_CENTER_ROWS: usize = 512;
+pub(in crate::circuit) const MIN_MODAL_ROWS: usize = 16;
 const MAX_INTERIOR_REFINE: usize = 2;
 
 // Bump when the passive border policy changes the partition or fallback.
@@ -222,6 +223,9 @@ pub struct PassiveSchur<const TIMED: bool = false> {
 fn partition_blocks(blocks: &[Block], n: usize, workers: usize) -> Vec<Partition> {
     // One contiguous job per lane. Balance packed rows, keeping each
     // block and its mutable LDL workspace exclusively owned by one job.
+    if blocks.is_empty() {
+        return Vec::new();
+    }
     let lanes = if n >= PAR_MIN_INTERIOR_ROWS {
         workers.min(blocks.len())
     } else {
@@ -1240,8 +1244,9 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         reference_max_step: f64,
         dc: &[f64],
         observed: &[bool],
+        shunts: &[Option<f64>],
     ) -> Vec<Arc<ModalPencil>> {
-        if self.passive.order.len() < 256
+        if self.passive.order.len() < MIN_MODAL_ROWS
             || !(reference_max_step > 0. && reference_max_step.is_finite())
         {
             return Vec::new();
@@ -1252,21 +1257,62 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
             f_knee: knee,
         };
         let now = std::time::Instant::now();
-        let pencils = self
+        // A tall block parallelizes its panels. Schedule shorter blocks
+        // and independent grounding checks across the same pool instead.
+        // Assign output slots before dispatch so the final layout and
+        // all later boundary sums follow the original component order.
+        let mut jobs: Vec<_> = self
             .passive
             .blocks
             .iter()
             .filter_map(|block| {
                 let rows = &self.interior[block.range.clone()];
-                if rows.len() < 256 || rows.iter().any(|&i| observed[i]) {
-                    return None;
-                }
-                block
-                    .project(band.clone(), self.passive.workers)?
-                    .evolution(rows, &self.kept, dc)
-                    .map(Arc::new)
+                (rows.len() >= MIN_MODAL_ROWS && !rows.iter().any(|&i| observed[i]))
+                    .then_some((block, rows, None))
             })
             .collect();
+        let workers = self.passive.workers;
+        let certify = |block: &Block, rows: &[usize], lanes| {
+            if block.ib.is_empty() && block.bi.is_empty() {
+                // All sources, controls and active stamps are kept by
+                // the partition. No port and exactly zero DC imply a
+                // homogeneous history for every integration stencil.
+                if rows.iter().any(|&i| dc[i] != 0.) {
+                    return None;
+                }
+                let (g, c) = block.interior_matrices(0);
+                return ModalPencil::isolated(rows, &g, &c).ok().map(Arc::new);
+            }
+            let caps = block
+                .ib
+                .first()
+                .filter(|tap| {
+                    block.ib.iter().all(|other| other.i == tap.i)
+                        && block.ib.iter().any(|edge| edge.g != 0.)
+                })
+                .and_then(|_| rows.iter().map(|&i| shunts[i]).collect::<Option<Vec<_>>>());
+            block
+                .project(band.clone(), lanes, caps.as_deref())?
+                .evolution(rows, &self.kept, dc)
+                .map(Arc::new)
+        };
+        let tall =
+            |block: &Block| block.range.len() >= 2 * PAR_MIN_COLUMN_ROWS && !block.ib.is_empty();
+        for (block, rows, out) in &mut jobs {
+            if tall(block) {
+                *out = certify(block, rows, workers);
+            }
+        }
+        let small = jobs.iter_mut().filter(|(block, _, _)| !tall(block));
+        if parallel_jobs(small, workers, |(block, rows, out)| {
+            *out = certify(block, rows, 1);
+            Ok(())
+        })
+        .is_err()
+        {
+            return Vec::new();
+        }
+        let pencils = jobs.into_iter().filter_map(|(_, _, p)| p).collect();
         self.lanczos_setup = now.elapsed();
         pencils
     }
@@ -1337,6 +1383,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         if selected.next().is_some() {
             return Err(error("modal interior mapping changed"));
         }
+        s.blocks.retain(|b| !b.range.is_empty());
         self.evolving = pencils.to_vec();
         let n = rows.len();
         self.interior.clone_from(&rows);
@@ -1355,20 +1402,22 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         let rank: usize = self.evolving.iter().map(|p| p.diagonal.len()).sum();
         let error = self.evolving.iter().map(|p| p.relative).fold(0., f64::max);
         let active = self.interior.len() - rank;
-        let builds = self.passive.stats.cache_misses * count as u64;
+        let isolated = self.evolving.iter().filter(|p| p.ports.is_empty()).count();
+        let builds = self.passive.stats.cache_misses * (count - isolated) as u64;
         let time = self.lanczos_setup.as_secs_f64();
         (count > 0).then(|| {
             format!(
                 "profile lanczos_components={count} lanczos_rows={rows} lanczos_states={rank} \
              lanczos_setup_s={time:.9} lanczos_relative={error:e} lanczos_block_builds={builds} \
-             active_physical_interior={active}"
+             active_physical_interior={active} isolated_components={isolated}"
             )
         })
     }
 
     #[cfg(test)]
     pub(in crate::circuit) fn lanczos_builds(&self) -> usize {
-        self.passive.stats.cache_misses as usize * self.evolving.len()
+        self.passive.stats.cache_misses as usize
+            * self.evolving.iter().filter(|p| !p.ports.is_empty()).count()
     }
 
     #[cfg(test)]
@@ -1840,9 +1889,24 @@ struct Built {
 }
 
 impl Block {
-    fn project(&self, band: Band, workers: usize) -> Option<LanczosSchur> {
+    fn interior_matrices(&self, p: usize) -> (Matrix, Matrix) {
         let n = self.range.len();
-        if n < 256 || self.ib.is_empty() || self.ib.len() != self.bi.len() {
+        let mut g = Matrix::new(n + p);
+        let mut c = Matrix::new(n + p);
+        for s in &self.ii {
+            if s.g != 0. {
+                g.add(s.i + p, s.j + p, s.g);
+            }
+            if s.c != 0. {
+                c.add(s.i + p, s.j + p, s.c);
+            }
+        }
+        (g, c)
+    }
+
+    fn project(&self, band: Band, workers: usize, ground: Option<&[f64]>) -> Option<LanczosSchur> {
+        let n = self.range.len();
+        if n < MIN_MODAL_ROWS || self.ib.is_empty() || self.ib.len() != self.bi.len() {
             return None;
         }
         let compiled = self.sparse.as_ref()?;
@@ -1861,21 +1925,12 @@ impl Block {
             .map(|row| row[0].i)
             .collect();
         let p = ports.len();
-        if p > 16 || n < 128 * p || n.saturating_mul(p) > 512 * 1024 {
+        if p > 16 || n.saturating_mul(p) > 512 * 1024 {
             return None;
         }
         // Only this component's tap diagonals belong to its local pencil.
         // Retain every physical shunt on ii and both halves of each tap.
-        let mut g = Matrix::new(n + p);
-        let mut c = Matrix::new(n + p);
-        for s in &self.ii {
-            if s.g != 0. {
-                g.add(s.i + p, s.j + p, s.g);
-            }
-            if s.c != 0. {
-                c.add(s.i + p, s.j + p, s.c);
-            }
-        }
+        let (mut g, mut c) = self.interior_matrices(p);
         for s in &self.ib {
             let i = ports.binary_search(&s.i).ok()?;
             for (a, v) in [(&mut g, s.g), (&mut c, s.c)] {
@@ -1893,7 +1948,7 @@ impl Block {
                 .map(|port| ports.binary_search(port).unwrap_or(p))
                 .collect::<Vec<_>>()
         });
-        LanczosSchur::new(&g, &c, ports, nets.as_deref(), band, workers).ok()
+        LanczosSchur::new(&g, &c, ports, nets.as_deref(), ground, band, workers).ok()
     }
 
     fn rhs_transfers<'a>(
@@ -3192,6 +3247,90 @@ mod tests {
     }
 
     #[test]
+    fn lanczos_one_port_preserves_ground_and_tap_capacitance() -> Result<()> {
+        const N: usize = 96;
+        let mut g = Matrix::new(N + 1);
+        let mut c = Matrix::new(N + 1);
+        let mut shunts = vec![Some(0.); N + 1];
+        for (i, cap) in shunts.iter_mut().enumerate().skip(1) {
+            branch(&mut g, i - 1, i, 1.);
+            branch(&mut c, i - 1, i, 0.3e-15);
+            *cap = Some(1e-15);
+            c.add(i, i, 1e-15);
+        }
+        let mut exact = PassiveSchur::new(g.clone(), c.clone(), 1, 1)?;
+        let mut pattern = Matrix::new(1);
+        pattern.add(0, 0, 1.);
+        let mut a = ReducedDomainAssembler::new(
+            PassiveSchur::new(g, c, 1, 4)?,
+            &ReducedPlan::analyze(&pattern)?,
+        )?;
+        let mut dc = vec![1.8; N + 1];
+        let mut observed = vec![false; N + 1];
+        observed[N] = true;
+        assert!(a
+            .certify_evolution(5e-11, &dc, &observed, &shunts)
+            .is_empty());
+        observed[N] = false;
+        dc[N] -= 1e-5;
+        assert!(a
+            .certify_evolution(5e-11, &dc, &observed, &shunts)
+            .is_empty());
+        dc[N] = dc[0];
+        let pencils = a.certify_evolution(5e-11, &dc, &observed, &shunts);
+        assert_eq!(pencils.len(), 1);
+        assert_eq!(pencils[0].s0, [vec![0.]]);
+        let rows = a.bind_evolution(&pencils)?;
+        assert!((1..N).contains(&rows.len()));
+        for k in [4e9, 4e10, 4e11, 1.6e12] {
+            let y = exact.h_red(k)?.get(0, 0);
+            let projected = a.passive.h_red(k)?.get(0, 0);
+            assert!((projected - y).abs() <= 1e-4 * y);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lanczos_isolated_block_requires_ground_and_zero_history() -> Result<()> {
+        const N: usize = MIN_MODAL_ROWS;
+        let mut g = Matrix::new(N + 1);
+        let mut c = Matrix::new(N + 1);
+        g.add(0, 0, 0.25);
+        for i in 1..=N {
+            if i > 1 {
+                branch(&mut g, i - 1, i, 1.);
+            }
+            c.add(i, i, 1e-15);
+        }
+        let mut pattern = Matrix::new(1);
+        pattern.add(0, 0, 1.);
+        let plan = ReducedPlan::analyze(&pattern)?;
+        let build = |g| ReducedDomainAssembler::new(PassiveSchur::new(g, c.clone(), 1, 4)?, &plan);
+        let select = |a: &mut ReducedDomainAssembler, dc: &[f64]| {
+            a.certify_evolution(5e-11, dc, &[false; N + 1], &[None; N + 1])
+        };
+        let mut dc = [0.; N + 1];
+        assert!(select(&mut build(g.clone())?, &dc).is_empty());
+        g.add(1, 1, 1.);
+        let mut a = build(g)?;
+        dc[N] = f64::MIN_POSITIVE;
+        assert!(select(&mut a, &dc).is_empty());
+        dc[N] = 0.;
+        let pencils = select(&mut a, &dc);
+        assert_eq!(pencils.len(), 1);
+        assert!(a.bind_evolution(&pencils)?.is_empty());
+        assert_eq!(a.passive.h_red(4e10)?.get(0, 0), 0.25);
+        let mut output = [1.];
+        a.passive.reduce_passive_rhs_into(4e10, &[], &mut output)?;
+        assert_eq!(output, [0.]);
+        assert!(a
+            .passive
+            .expand_passive_endpoint(4e10, &[1.], &[])?
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn lanczos_net_lift_certifies_one_component_and_declines_bad_neighbors() -> Result<()> {
         // Three independent, interleaved interiors share two ports.
         // Each resistive net has one driver and cross-net coupling is
@@ -3221,7 +3360,7 @@ mod tests {
             f_knee: 1e10,
         };
         for (i, block) in test.blocks.iter_mut().enumerate() {
-            block.lanczos = block.project(band.clone(), 4).map(Box::new);
+            block.lanczos = block.project(band.clone(), 4, None).map(Box::new);
             assert_eq!(block.lanczos.is_some(), i == 0);
         }
         for k in [5e8, 1e9, 1e10, 2e11, 3e11] {

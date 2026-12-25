@@ -1984,12 +1984,33 @@ impl LanczosSchur {
         c: &Matrix,
         ports: Vec<usize>,
         nets: Option<&[usize]>,
+        ground: Option<&[f64]>,
         band: Band,
         workers: usize,
     ) -> Result<Self> {
         let p = ports.len();
-        let (gi, gb) = Border::split(g, p)?;
-        let (ci, cb) = Border::split(c, p)?;
+        let (gi, mut gb) = Border::split(g, p)?;
+        let (ci, mut cb) = Border::split(c, p)?;
+        let diagonal = (0..p).map(|i| (gb.bb[i][i], cb.bb[i][i])).collect();
+        if let Some(caps) = ground {
+            // One port, no resistive shunt. Change variables to
+            // w_i = v_port - v_i before forming the DC moments. Taps
+            // become shunts and ground capacitors become taps. This
+            // congruence preserves both interior matrices and makes
+            // the port purely capacitive, with exactly zero DC current.
+            // Subtracting two rounded conductances can lose that zero.
+            if p != 1 || caps.len() != gi.dim() {
+                return Err(error("invalid one-port ground return"));
+            }
+            gb.validate(&gi, p)?;
+            cb.validate(&ci, p)?;
+            gb.ib[0].fill(0.);
+            gb.bb[0][0] = 0.;
+            for (v, &cap) in cb.ib[0].iter_mut().zip(caps) {
+                *v = -cap;
+            }
+            cb.bb[0][0] = caps.iter().sum();
+        }
         let nnz = (g.nnz(), c.nnz());
         let model = BlockLanczosModalRc::project(
             &gi,
@@ -2001,7 +2022,7 @@ impl LanczosSchur {
             12,
             workers,
             Some(nnz),
-            nets,
+            nets.filter(|_| ground.is_none()),
         )?;
         // A uniform grounding proof can replace repeated connected
         // component searches. The CW lower bound on G loses at most
@@ -2018,7 +2039,6 @@ impl LanczosSchur {
         let guard = crate::linear::schur_warning_threshold(gi.dim()) * scale
             + 8. * gi.dim() as f64 * f64::from_bits(1);
         let uniform_spd = model.interior.alpha > 2. * (guard + high * deficit);
-        let diagonal = (0..p).map(|i| (gb.bb[i][i], cb.bb[i][i])).collect();
         // An indicator lift still has a small defect E on shunted nets.
         // Complete the square at DC, where both the state and its rate
         // must be zero. Correct the static port conductance too.
@@ -2026,6 +2046,10 @@ impl LanczosSchur {
         let mut dc_lift = model.p.x;
         for (x, correction) in dc_lift.iter_mut().zip(&defect) {
             axpy(x, 1., correction);
+        }
+        if ground.is_some() {
+            // The equilibrium test consumes physical voltages, not w.
+            dc_lift[0].fill(-1.);
         }
         let s0 = symmetric(p, |i, j| model.p.s0[i][j] - dot(&model.p.e[i], &defect[j]))?;
         psd(s0.clone())?;
@@ -2113,6 +2137,31 @@ pub(in crate::circuit) struct ModalPencil {
     pub(in crate::circuit) coupling: Columns,
     pub(super) boundary: Vec<usize>,
     pub(super) relative: f64,
+}
+
+impl ModalPencil {
+    // Rank zero is exact only for an unforced block. Still require the
+    // reciprocal passive stamps and a resolved DC grounding certificate.
+    pub(super) fn isolated(rows: &[usize], g: &Matrix, c: &Matrix) -> Result<Self> {
+        let empty = Border {
+            ib: vec![],
+            bb: vec![],
+        };
+        empty.validate(g, 0)?;
+        empty.validate(c, 0)?;
+        Factor::new(g)?.alpha_cw(g)?;
+        Ok(Self {
+            rows: rows.to_vec(),
+            ports: vec![],
+            boundary: vec![],
+            taps: vec![],
+            diagonal: vec![],
+            coupling: vec![],
+            ce: vec![],
+            s0: vec![],
+            relative: 0.,
+        })
+    }
 }
 
 impl LanczosSchur {
@@ -3426,7 +3475,9 @@ Cg rx 0 5f
             let observed = vec![false; sim.x.len()];
             let mut drift = sim.x.to_vec();
             drift[row] += 1e-6;
-            assert!(plan.certify_evolution(step, &drift, &observed).is_empty());
+            assert!(plan
+                .certify_evolution(step, &drift, &observed, &vec![None; drift.len()])
+                .is_empty());
         }
         // A full vector export also wins over a time-zero certificate.
         assert_eq!(sim.circuit.initial().len(), sim.x.len());
@@ -3764,7 +3815,12 @@ Cg rx 0 5f
         };
         let (reference, _) = stage(c.worker_clone()?, 0.)?;
         // A single panel cannot certify the band, so enter Schur directly.
-        assert_eq!(stage(request(1e9, 1)?, 0.)?, (reference.clone(), 0));
+        let declined = request(1e9, 1)?;
+        assert_eq!(stage(declined.clone(), 0.)?, (reference.clone(), 0));
+        assert!(matches!(
+            declined.workspace.lock().unwrap().lanczos_setup,
+            crate::circuit::LanczosSetup::Declined
+        ));
         assert_eq!(stage(request(2e11, 6)?, 0.)?, (reference.clone(), 1));
         // A corrupted port stamp passes the interior energy test, but the
         // unlimited physical boundary KCL must still veto the whole stage.
@@ -3780,6 +3836,16 @@ Cg rx 0 5f
             let i = b.ports.binary_search(&slot).unwrap();
             b.s0[i][i] += 0.01;
         }
+        assert_eq!(stage(corrupt.clone(), 0.)?, (reference.clone(), 1));
+        // A vetoed port pencil must not be built or tried again, even
+        // after dropping the numeric plan for this partition.
+        {
+            let mut w = corrupt.workspace.lock().unwrap();
+            assert!(!w.reduced.as_ref().unwrap().uses_lanczos());
+            w.drop_reduced();
+            assert!(w.prepare_reduced(&corrupt));
+            assert!(!w.reduced.as_ref().unwrap().uses_lanczos());
+        }
         assert_eq!(stage(corrupt, 0.)?, (reference, 1));
         // A localized charge is invisible to the repeated face contacts.
         // The admittance still certifies. The energy test must reject the
@@ -3788,12 +3854,22 @@ Cg rx 0 5f
         let retry = request(1e9, 6)?;
         assert_eq!(stage(retry.clone(), 1e-3)?, (reference, 1));
         // Retry policy is stage-local even if the integrator discards this
-        // candidate. The next valid history must see a fresh projection.
-        assert!(retry.workspace.lock().unwrap().reduced.is_none());
+        // candidate. Re-project the next history with the same basis.
+        let basis = {
+            let w = retry.workspace.lock().unwrap();
+            assert!(w.reduced.is_none());
+            let crate::circuit::LanczosSetup::Reuse(block) = &w.lanczos_setup else {
+                panic!("lost certified projection on history retry");
+            };
+            block.basis.as_ptr()
+        };
         let next = stage(retry.clone(), 0.)?;
         assert_eq!(next.0, stage(request(1e9, 6)?, 0.)?.0);
         let w = retry.workspace.lock().unwrap();
-        assert!(w.reduced.as_ref().unwrap().uses_lanczos());
+        let plan = w.reduced.as_ref().unwrap();
+        assert!(plan.uses_lanczos());
+        let block = plan.assembler.as_ref().unwrap().lanczos.as_ref().unwrap();
+        assert_eq!(block.basis.as_ptr(), basis);
         Ok(())
     }
 
