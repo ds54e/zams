@@ -37,7 +37,7 @@ struct Scatter4 {
 }
 
 impl Scatter4 {
-    #[inline(never)]
+    #[inline(always)]
     fn run(groups: &[Self], previous: &[f64], x: &mut [f64; COLUMN_SLOTS]) {
         for group in groups {
             group.apply(previous, x);
@@ -51,18 +51,109 @@ impl Scatter4 {
         // Gather before scattering. A short group repeats its first real
         // destination in the unused leading lanes. Only the last store to
         // that row survives, with exactly its own rounded product.
-        let mut y = self.rows.map(|i| x[i as usize]);
-        for i in 0..4 {
-            y[i] -= l[i] * v;
-        }
+        let y: [f64; 4] = std::array::from_fn(|i| x[self.rows[i] as usize] - l[i] * v);
         for (&row, value) in self.rows.iter().zip(y) {
             x[row as usize] = value;
         }
     }
 }
 
-struct Scatter<I> {
+// Two adjacent U entries in the target column. The first L column
+// reaches the second pivot, then both L columns have the same row list.
+// Ordinary four-lane groups up to "before" must run before this panel.
+struct ScatterPair {
+    before: u32,
+    first: u16,
+    second: u16,
+    pivot: u8,
+    len: u8,
+}
+
+#[derive(Default)]
+struct Packed {
     groups: Vec<Scatter4>,
+    pairs: Vec<ScatterPair>,
+    rows: Vec<u8>,
+}
+
+impl Packed {
+    fn push(
+        &mut self,
+        upper: &[usize],
+        cols: &[Header],
+        rows: &[usize],
+        slots: &[impl Copy + Into<u32>],
+    ) {
+        let mut u = 0;
+        while u < upper.len() {
+            let pred = &cols[upper[u]];
+            let lower = pred.diag + 1..pred.end;
+            // Enough shared rows to amortize switching kernels. The two
+            // predecessor columns need not be adjacent in the factor.
+            if lower.len() >= 5 && u + 1 < upper.len() && rows[lower.start] == upper[u + 1] {
+                let next = &cols[upper[u + 1]];
+                let shared = &rows[lower.start + 1..lower.end];
+                if shared == &rows[next.diag + 1..next.end] {
+                    self.pairs.push(ScatterPair {
+                        before: self.groups.len() as u32,
+                        first: lower.start as u16,
+                        second: (next.diag + 1) as u16,
+                        pivot: u as u8,
+                        len: shared.len() as u8,
+                    });
+                    self.rows
+                        .extend(shared.iter().map(|&i| slots[i].into() as u8));
+                    u += 2;
+                    continue;
+                }
+            }
+            for start in lower.clone().step_by(4) {
+                let first = (start + 4).min(lower.end) - 4;
+                self.groups.push(Scatter4 {
+                    first: first as u16,
+                    pivot: u as u8,
+                    rows: std::array::from_fn(|j| slots[rows[start.max(first + j)]].into() as u8),
+                });
+            }
+            u += 1;
+        }
+    }
+
+    #[inline(never)]
+    fn apply(&self, c: &Header, previous: &[f64], x: &mut [f64; COLUMN_SLOTS]) {
+        let mut first = c.groups.start as usize;
+        let mut rows = &self.rows[c.pair_row as usize..];
+        for pair in &self.pairs[c.pairs.start as usize..c.pairs.end as usize] {
+            let end = pair.before as usize;
+            if first != end {
+                Scatter4::run(&self.groups[first..end], previous, x);
+            }
+            first = end;
+            let n = pair.len as usize;
+            let p = pair.pivot as usize;
+            let i = pair.first as usize;
+            let j = pair.second as usize;
+            let a = &previous[i..i + 1 + n];
+            let b = &previous[j..j + n];
+            let v = x[p];
+            let w = x[p + 1] - a[0] * v;
+            x[p + 1] = w;
+            // Even a zero pivot coefficient contributes during elimination.
+            // Reuse the destination, keeping both subtractions in pivot order.
+            let (dst, rest) = rows.split_at(n);
+            rows = rest;
+            for (i, &row) in dst.iter().enumerate() {
+                let y = &mut x[row as usize];
+                *y -= a[1 + i] * v;
+                *y -= b[i] * w;
+            }
+        }
+        Scatter4::run(&self.groups[first..c.groups.end as usize], previous, x);
+    }
+}
+
+struct Scatter<I> {
+    packed: Packed,
     // One [first L slot, length] per irregular U entry, in pivot order.
     lower: Vec<[I; 2]>,
     destinations: Vec<I>,
@@ -108,10 +199,21 @@ impl<I: Copy + Into<u32>> Scatter<I> {
             }
             return;
         }
-        if !c.groups.is_empty() {
-            let x = x.first_chunk_mut::<COLUMN_SLOTS>().unwrap();
-            let groups = &self.groups[c.groups.start as usize..c.groups.end as usize];
-            Scatter4::run(groups, previous, x);
+        if c.kind == Prefix::Band {
+            let (indexed, _) = indexed();
+            let mut tail = &mut x[..];
+            for &[start, len] in indexed {
+                let (v, dst) = tail.split_first_mut().unwrap();
+                let first = start.into() as usize;
+                let n = len.into() as usize;
+                for (y, &l) in dst[..n].iter_mut().zip(&previous[first..first + n]) {
+                    *y -= l * *v;
+                }
+                tail = dst;
+            }
+        } else if c.packed() {
+            self.packed
+                .apply(c, previous, x.first_chunk_mut::<COLUMN_SLOTS>().unwrap());
         } else {
             let (indexed, mut rows) = indexed();
             for (u, &[start, len]) in indexed.iter().enumerate() {
@@ -191,6 +293,13 @@ impl<I: Copy + Into<u32>> Scatter<I> {
     }
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum Prefix {
+    Indexed,
+    Band,
+    Packed,
+}
+
 struct Header {
     start: usize,
     diag: usize,
@@ -202,6 +311,16 @@ struct Header {
     tile_start: u16,
     mask_end: u32,
     groups: Range<u32>,
+    // At most one pair per two U slots in a 16-bit factor.
+    pairs: Range<u16>,
+    pair_row: u32,
+    kind: Prefix,
+}
+
+impl Header {
+    fn packed(&self) -> bool {
+        self.kind == Prefix::Packed
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -213,6 +332,7 @@ struct ColumnState {
 #[derive(Clone, Copy, PartialEq)]
 enum Lower {
     Single,
+    Dense,
     Pair,
     Tile,
     DenseTile,
@@ -326,7 +446,7 @@ impl CompactPattern {
         let mut rows: Vec<usize> = Vec::with_capacity(fill);
         let mut sources = Vec::with_capacity(fill);
         let mut products = Vec::new();
-        let mut groups = Vec::new();
+        let mut packed = Packed::default();
         let mut tiles = Vec::new();
         let mut destinations = Vec::new();
         let mut work = 0;
@@ -358,23 +478,35 @@ impl CompactPattern {
             } else {
                 upper.len()
             };
+            // A band can have a different width at each pivot. Prove
+            // each contiguous update separately, stopping short of fill
+            // rows that only later pivots touch.
+            let band = split >= 4
+                && upper[..split].iter().enumerate().all(|(u, &p)| {
+                    let pred = &cols[p];
+                    let lower = &rows[pred.diag + 1..pred.end];
+                    lower.len() >= 4 && c.rows[u + 1..].starts_with(lower)
+                });
             // Amortize staging the column over several indexed pivots.
             // A partial group ends on its last multiplier. Since predecessors
             // are sorted, four readable slots at the first end suffice for all.
-            let packed = fill <= U16_SLOTS
-                && split >= 8
+            let pack_prefix = !band
+                && fill <= U16_SLOTS
+                && split >= 3
                 && c.rows.len() <= COLUMN_SLOTS
                 && cols[upper[0]].end >= 4
                 && upper[..split]
                     .iter()
                     .any(|&p| cols[p].diag + 1 < cols[p].end);
-            let group_start = groups.len() as u32;
+            let group_start = packed.groups.len() as u32;
+            let pair_start = packed.pairs.len() as u16;
+            let pair_row = packed.rows.len() as u32;
             let update_start = products.len() as u32;
             // Only columns with at least nine slots have tiles. Even
             // rounding up their suffixes uses at most MAX_SLOTS / 3 tiles.
             let tile_start = u16::try_from(tiles.len()).ok()?;
             let dst_start = destinations.len() as u32;
-            if split != 0 {
+            if split != 0 && (!band || cfg!(test)) {
                 for (s, &row) in c.rows.iter().enumerate() {
                     slots[row] = I::try_from(s).ok()?;
                 }
@@ -390,23 +522,14 @@ impl CompactPattern {
                 // diagonal slot, so the first offset always fits.
                 let offset = I::try_from(lower.start).ok()?;
                 if u < split {
-                    if packed {
-                        for start in lower.clone().step_by(4) {
-                            let first = (start + 4).min(lower.end) - 4;
-                            groups.push(Scatter4 {
-                                first: first as u16,
-                                pivot: u as u8,
-                                rows: std::array::from_fn(|j| {
-                                    slots[rows[start.max(first + j)]].into() as u8
-                                }),
-                            });
-                        }
-                        // Tests retain the independent one-pivot oracle.
-                        if !cfg!(test) {
-                            continue;
-                        }
+                    // Tests retain the independent one-pivot oracle.
+                    if pack_prefix && !cfg!(test) {
+                        continue;
                     }
                     products.push([offset, I::try_from(lower.len()).ok()?]);
+                    if band && !cfg!(test) {
+                        continue;
+                    }
                     for m in lower {
                         let dst = slots[rows[m]];
                         debug_assert_eq!(c.rows[dst.into() as usize], rows[m]);
@@ -423,8 +546,8 @@ impl CompactPattern {
                     tiles.last_mut().unwrap()[lane] = offset;
                 }
             }
-            let groups = group_start..groups.len() as u32;
-            if !groups.is_empty() {
+            if pack_prefix {
+                packed.push(&upper[..split], &cols, &rows, &slots);
                 scratch_len = scratch_len.max(COLUMN_SLOTS + TILE_ROWS - 1);
             }
             rows.extend_from_slice(c.rows);
@@ -440,7 +563,16 @@ impl CompactPattern {
                 indexed: split as u16,
                 tile_start,
                 mask_end: 0,
-                groups,
+                groups: group_start..packed.groups.len() as u32,
+                pairs: pair_start..packed.pairs.len() as u16,
+                pair_row,
+                kind: if pack_prefix {
+                    Prefix::Packed
+                } else if band {
+                    Prefix::Band
+                } else {
+                    Prefix::Indexed
+                },
             });
         }
         Some(Self {
@@ -454,7 +586,7 @@ impl CompactPattern {
             sources,
             products: pack(Scatter {
                 lower: products,
-                groups,
+                packed,
                 destinations,
                 tiles,
                 #[cfg(test)]
@@ -501,7 +633,13 @@ impl CompactPattern {
                 lower[i..] == rows[next.diag + 1..next.end]
             };
             let forward = if lower.len() < 4 || lower[0] != k + 1 || !shares(1) {
-                Lower::Single
+                // Sorted distinct indices and the last row certify a
+                // contiguous single-column update even without a tile.
+                if lower.len() >= 6 && lower.last() == Some(&(k + lower.len())) {
+                    Lower::Dense
+                } else {
+                    Lower::Single
+                }
             } else if lower.len() >= 7
                 && lower[1] == k + 2
                 && lower[2] == k + 3
@@ -642,6 +780,13 @@ impl Compact {
     }
 
     #[inline(never)]
+    fn dense_column(work: &mut [f64], column: &[f64], v: f64) {
+        for (dst, &l) in work.iter_mut().zip(column) {
+            *dst -= l * v;
+        }
+    }
+
+    #[inline(never)]
     pub(super) fn sweep(&self, block: Range<usize>, work: &mut [f64]) {
         let a = &self.values;
         let rows = &self.pattern.indices;
@@ -659,7 +804,23 @@ impl Compact {
             let c = &cols[k];
             let mut start = c.diag as usize + 1;
             let end = start + c.lower as usize;
+            // Short columns never start a panel. Skip the tile dispatch
+            // and four-row loop, including on the leaves of a tree.
+            if c.lower < 4 {
+                for j in 0..c.lower as usize {
+                    work[rows[start + j] as usize] -= a[start + j] * v;
+                }
+                continue;
+            }
             if c.forward != Lower::Single {
+                if c.forward == Lower::Dense {
+                    Self::dense_column(
+                        &mut work[k + 1..k + 1 + c.lower as usize],
+                        &a[start..end],
+                        v,
+                    );
+                    continue;
+                }
                 if c.forward != Lower::Pair && tile::forward(k, &cols[k..k + 4], a, rows, work) {
                     next += 3;
                     continue;
@@ -714,9 +875,7 @@ impl Compact {
                 // Destinations within a column are unique. Visit the dense
                 // suffix first so the next pivot can start its division.
                 if run != 0 {
-                    for (dst, &u) in work[k - run..k].iter_mut().zip(&a[split..end]) {
-                        *dst -= u * v;
-                    }
+                    Self::dense_column(&mut work[k - run..k], &a[split..end], v);
                 }
                 self.scatter_upper(c, v, work);
             }
@@ -902,7 +1061,7 @@ impl Compact {
         let lower = diag + 1;
         // A short watched L fits in registers. Larger ones keep their old
         // bits in the factor until the new multipliers have been normalized.
-        let packed = !c.groups.is_empty();
+        let packed = c.packed();
         let short = if watch_lower && !packed {
             super::short_lower(&column[lower..])
         } else {
@@ -1178,6 +1337,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn gapped_pairs_interleaved_with_scatter_groups_match_single_pivots() {
+        let perm: Vec<_> = (0..24).collect();
+        let prefix: [&[usize]; 8] = [
+            &[0, 1, 3, 7, 8, 20],
+            &[1, 2, 5, 8, 12, 16, 20, 23],
+            &[2, 5, 8, 12, 16, 20, 23],
+            &[3, 5, 8, 12, 16, 20, 23],
+            &[4, 5, 6, 8, 13, 16, 22],
+            &[5, 6, 8, 13, 16, 22],
+            &[6, 7, 8, 13],
+            &[7, 8, 22],
+        ];
+        let fill = prefix.iter().map(|r| r.len()).sum::<usize>() + 24 + 15;
+        let make = || {
+            CompactPattern::new(&perm, fill, |k| {
+                let (rows, diagonal) = match k {
+                    0..8 => (prefix[k], 0),
+                    8 => (perm.as_slice(), 8),
+                    _ => (&perm[k..=k], 0),
+                };
+                (ColumnPattern { rows, diagonal }, rows)
+            })
+            .unwrap()
+        };
+        let mut reference = make();
+        reference.use_scalar();
+        let pattern = make();
+        let c = &pattern.cols[8];
+        assert_eq!(c.pairs.len(), 2);
+        let mut values: Vec<_> = (0..c.start).map(|i| (i % 19) as f64 / 23.).collect();
+        let delta = 2_f64.powi(-27);
+        values[pattern.cols[1].diag + 1] = 1. + delta;
+        for first in [1. - delta, -0., 0.3] {
+            let mut x = [1.; COLUMN_SLOTS];
+            x[0] = -0.;
+            x[1] = first;
+            x[22] = -0.;
+            let mut expected = x;
+            reference.products.apply(c, &values, &mut expected);
+            pattern.products.apply(c, &values, &mut x);
+            assert_eq!(x.map(f64::to_bits), expected.map(f64::to_bits));
+        }
+    }
+
+    #[test]
+    fn band_updates_stop_at_the_last_multiplier() {
+        let perm: Vec<_> = (0..32usize).collect();
+        let n = perm.len();
+        let column = |k: usize| {
+            let start = k.saturating_sub(7);
+            let rows = &perm[start..n.min(k + 8)];
+            (
+                ColumnPattern {
+                    rows,
+                    diagonal: k - start,
+                },
+                rows,
+            )
+        };
+        let fill = (0..n).map(|k| column(k).1.len()).sum();
+        let make = || CompactPattern::new(&perm, fill, column).unwrap();
+        let mut reference = make();
+        reference.use_scalar();
+        let successors: Vec<_> = (0..n).map(|k| (k + 1..n.min(k + 8)).collect()).collect();
+        let pattern = make()
+            .with_dependencies(&successors, &vec![vec![]; n], 0)
+            .unwrap();
+        assert!(pattern.cols[12].kind == Prefix::Band);
+        assert!(pattern.sweep[12].forward == Lower::Dense);
+        let mut factor = Compact::new(&Arc::new(pattern));
+        let mut scalar = Compact::new(&Arc::new(reference));
+        for k in 0..n {
+            let mut input: Vec<_> = (0..n).map(|i| (i + k) as f64 / 503.).collect();
+            input[k] = 2.;
+            scalar.factor_column(k, &input, true);
+            factor.factor_column(k, &input, true);
+        }
+        assert!(super::super::same_stamp(&factor.values, &scalar.values));
+        let mut actual = [0.7; 32];
+        let mut expected = actual;
+        for k in 0..n {
+            for (i, l) in scalar.lower(k) {
+                expected[i] -= l * expected[k];
+            }
+        }
+        for k in (0..n).rev() {
+            let (diag, entries) = scalar.upper(k);
+            expected[k] /= diag;
+            for (i, u) in entries {
+                expected[i] -= u * expected[k];
+            }
+        }
+        factor.sweep(0..n, &mut actual);
+        assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
     }
 
     #[test]
