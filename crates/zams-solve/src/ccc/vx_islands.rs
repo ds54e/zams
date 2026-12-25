@@ -309,7 +309,12 @@ impl Topology {
                 }
                 for &i in plan.devices(p.id()) {
                     if let Pins::Mos([_, _, _, b, t, sub]) = pins[i as usize] {
-                        upstream[head.0].extend([b, t, sub].into_iter().filter(|&r| signal(r)));
+                        // Proven gates tie bulks to rails. Source and drain
+                        // junctions can return current to a signal bulk.
+                        if gate.vdd.is_none() && signal(b) {
+                            link(&mut upstream, head, b);
+                        }
+                        upstream[head.0].extend([t, sub].into_iter().filter(|&r| signal(r)));
                     }
                 }
             }
@@ -987,6 +992,11 @@ Mun other b 0 0 nch
         assert_analog_ring("Mfb y3 a y3 0 n")?;
         // A series resistor lets the gate voltage respond to returned charge.
         assert_analog_ring("Vin clk 0 pulse(0 1 1n 1p 1p 1n 2n)\nRin clk a 1k\nMfb y3 a y3 0 n")
+    }
+
+    #[test]
+    fn vx_mos_bulk_feedback_keeps_the_entire_inverter_ring_analog() -> Result<()> {
+        assert_analog_ring("Mfb y3 vdd y3 a p")
     }
 
     #[test]
