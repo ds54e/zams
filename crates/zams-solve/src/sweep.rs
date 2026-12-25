@@ -1,7 +1,9 @@
 //! DC continuation and frequency-domain small-signal analysis.
 use super::dc::DcScratch;
-use super::{inject, voltage, Analysis, Circuit, DcTerms, Equation, EvalMode, Node};
-use crate::linear::Backend;
+use super::{
+    inject, voltage, Analysis, Circuit, CircuitBuilder, DcTerms, Equation, EvalMode, Node, Source,
+};
+use crate::linear::{Backend, NewtonPlan};
 use crate::sparse_lu::SparseLuBackend;
 use crate::{error, Complex64, DcSweep, Result, SensOutput, SpiceDeck, SpiceLine};
 use std::sync::atomic::AtomicBool;
@@ -87,6 +89,134 @@ fn log_intervals(span: f64) -> Result<(usize, bool)> {
 }
 
 impl SpiceDeck {
+    /// Screen resolved cards before attempting a numeric restamp. This is
+    /// necessary but not sufficient: geometry can still change a native
+    /// layout and small resistances can introduce new branch unknowns.
+    pub fn same_sweep_topology(&self, other: &Self) -> bool {
+        self.series_branch_mode == other.series_branch_mode
+            && self.frequency_lines == other.frequency_lines
+            && self.meyer_mos1 == other.meyer_mos1
+            && self.libraries == other.libraries
+            && self.models.len() == other.models.len()
+            && self.models.iter().all(|(name, model)| {
+                other.models.get(name).is_some_and(|m| {
+                    m.model_type == model.model_type
+                        && m.strings == model.strings
+                        && m.is_mos1() == model.is_mos1()
+                })
+            })
+            && self.elements().len() == other.elements().len()
+            && self.elements().iter().zip(other.elements()).all(|(a, b)| {
+                a.kind == b.kind
+                    && a.name == b.name
+                    && a.nodes == b.nodes
+                    && match a.kind {
+                        'v' | 'i' => true,
+                        'c' | 'r' if a.args.len() == 1 && b.args.len() == 1 => {
+                            a.args == b.args
+                                || [a, b]
+                                    .iter()
+                                    .all(|e| crate::expr::stamp_number(&e.args[0]).is_ok())
+                        }
+                        'm' | 'n' => a.args.first() == b.args.first(),
+                        _ => a.args == b.args,
+                    }
+            })
+    }
+
+    /// Reproduce a resolved point using only absolute DC source and native
+    /// instance assignments. `root` must be the circuit built from `self`.
+    /// None means the caller must assemble the target deck instead.
+    pub fn replay_sweep_edits(&self, root: &Circuit, other: &Self) -> Option<Circuit> {
+        if !self.same_non_element_state(other)
+            || !self.same_sweep_topology(other)
+            || !self.ic.is_empty()
+            || !self.nodeset.is_empty()
+            || !self.capacitor_ic.is_empty()
+            || self
+                .models
+                .values()
+                .zip(other.models.values())
+                .any(|(a, b)| {
+                    a.numeric
+                        .iter()
+                        .zip(&b.numeric)
+                        .any(|((_, x), (_, y))| x.to_bits() != y.to_bits())
+                })
+        {
+            return None;
+        }
+        let dc = |args: &[String]| match args {
+            [v] => crate::expr::number(v).ok(),
+            [prefix, v] if prefix == "dc" => crate::expr::number(v).ok(),
+            _ => None,
+        };
+        let mut sources = Vec::new();
+        let mut instances = Vec::new();
+        let mut native = 0;
+        for (i, (a, b)) in self.elements().iter().zip(other.elements()).enumerate() {
+            let ac = |x: Complex64| (x.re.to_bits(), x.im.to_bits());
+            let polar = |d: &Self| d.ac_polar(i).map(|(x, y)| (x.to_bits(), y.to_bits()));
+            if a.location != b.location
+                || a.multiplier.to_bits() != b.multiplier.to_bits()
+                || a.ac.map(ac) != b.ac.map(ac)
+                || polar(self) != polar(other)
+            {
+                return None;
+            }
+            if matches!(a.kind, 'm' | 'n') {
+                let model = self.models.get(a.args.first()?)?;
+                if a.kind == 'n' || !model.is_mos1() {
+                    let index = native;
+                    native += 1;
+                    if a.args == b.args {
+                        continue;
+                    }
+                    // Replay all assignments in order, even unchanged aliases.
+                    // Exclude translated geometry, model-scope selectors and
+                    // temperature overrides. The original recipe must contain
+                    // exactly the assignments we saw in the resolved card.
+                    let recipe = &root.core.recipes.get(index)?.0;
+                    if self.options.contains_key("scale")
+                        || model.model_type.eq_ignore_ascii_case("bsimcmg_va")
+                        || recipe.common_mode.is_some()
+                        || a.args.len() != b.args.len()
+                        || a.args.len() != 1 + 2 * recipe.instance.len()
+                    {
+                        return None;
+                    }
+                    let mut keys = std::collections::BTreeSet::new();
+                    for (j, (key, old)) in recipe.instance.iter().enumerate() {
+                        let k = 1 + 2 * j;
+                        if key != &a.args[k]
+                            || key != &b.args[k]
+                            || old.to_bits() != crate::expr::number(&a.args[k + 1]).ok()?.to_bits()
+                            || !keys.insert(key.to_ascii_lowercase())
+                        {
+                            return None;
+                        }
+                        let value = crate::expr::number(&b.args[k + 1]).ok()?;
+                        instances.push((index, key.as_str(), value));
+                    }
+                    continue;
+                }
+            }
+            if a.args != b.args {
+                // Hierarchical current multipliers are folded into the
+                // arguments but replacements take per-copy values.
+                if !matches!(a.kind, 'v' | 'i') || a.multiplier != 1. {
+                    return None;
+                }
+                dc(&a.args)?;
+                sources.push((a.name.as_str(), dc(&b.args)?));
+            }
+        }
+        if native != root.core.recipes.len() {
+            return None;
+        }
+        root.sweep_worker(&sources, &instances).ok()
+    }
+
     /// Bind a deferred `.dc` or control-block `dc` command at this deck point.
     /// Call once per selected command, before attaching measurements. A second
     /// sweep cannot replace the grid of an earlier measurement. A nested sweep
@@ -345,7 +475,10 @@ impl AcSweep {
         collect_grid(self.samples(false)?)
     }
 
-    fn samples(&self, include_stop: bool) -> Result<impl ExactSizeIterator<Item = Result<f64>> + '_> {
+    fn samples(
+        &self,
+        include_stop: bool,
+    ) -> Result<impl ExactSizeIterator<Item = Result<f64>> + '_> {
         let log_base = match self.scale {
             AcScale::Dec => std::f64::consts::LN_10,
             AcScale::Oct => std::f64::consts::LN_2,
@@ -485,6 +618,167 @@ fn retryable_prediction_error(msg: &str) -> bool {
 }
 
 impl Circuit {
+    // Analyze the normal Newton matrix before a card edit can split Arc<Core>.
+    // No factorization, numerical matching or bias solve is performed here.
+    // A dense or partitioned solve must not start requiring a sparse plan.
+    fn prepare_sweep_plan(&self, backend: &Backend) {
+        let plan = &self.core.plans.newton_plan;
+        if plan.get().is_none() {
+            let w = self.workspace.lock().unwrap();
+            if w.use_cached_sparse(&w.matrix, backend, self.traits().nonlinear(), false)
+                && !super::requires_numeric_dispatch(backend, &w.matrix)
+            {
+                plan.get_or_init(|| NewtonPlan::analyze(&w.matrix));
+            }
+        }
+    }
+
+    // A worker fork can retire numerical plans (notably on a change of
+    // native purity). The normal LU schedule is purely structural, but
+    // the CSR-to-CSC map requires the exact same ordered rows. Never copy
+    // the factor, its pivots, a reduced plan, or any device history.
+    fn share_sweep_plan(&self, point: &Self) {
+        if Arc::ptr_eq(&self.core, &point.core) || point.core.plans.newton_plan.get().is_some() {
+            return;
+        }
+        if let Some(Ok(plan)) = self.core.plans.newton_plan.get() {
+            let root = self.workspace.lock().unwrap();
+            let worker = point.workspace.lock().unwrap();
+            if root.matrix.same_pattern(&worker.matrix) {
+                let _ = point.core.plans.newton_plan.set(Ok(plan.clone()));
+            }
+        }
+    }
+
+    /// Fork an unsolved point. Replace only constant independent source
+    /// cards (in per-copy units) and numeric native instance assignments.
+    /// Layout-changing native setup fails here so the deck owner can build
+    /// the actual draw from scratch. No nominal operating point is required.
+    pub fn sweep_worker(
+        &self,
+        sources: &[(&str, f64)],
+        instances: &[(usize, &str, f64)],
+    ) -> Result<Self> {
+        self.prepare_sweep_plan(&Backend::Auto);
+        let mut point = self.clone();
+        point.restore_inputs()?;
+        point.dcop_cache = None;
+        point.doctor = None;
+        if self.run_inputs.is_none() && !point.switches.is_empty() {
+            for (switch, &initial) in Arc::make_mut(&mut point.switches)
+                .iter_mut()
+                .zip(&self.core.switch_initial_on)
+            {
+                if switch.control.is_some() {
+                    switch.on = initial;
+                }
+            }
+        }
+        for &(name, value) in sources {
+            point.replace_sweep_source(name, value)?;
+        }
+        let point = point.worker_without_probes(instances)?;
+        self.share_sweep_plan(&point);
+        Ok(point)
+    }
+
+    fn replace_sweep_source(&mut self, name: &str, value: f64) -> Result<()> {
+        let (index, total) = self.sweep_source(name)?.swept(value)?;
+        if !matches!(self.core.sources[index].2, Source::Dc(_)) || self.core.has_behavioral_sources
+        {
+            return Err(error("source edit requires full deck assembly"));
+        }
+        self.edit_sources()[index].2 = Source::Dc(total);
+        Ok(())
+    }
+
+    /// Restamp a freshly elaborated numeric corner against an unsolved
+    /// template. The caller must rebuild on rejection, including a change
+    /// of device count, native model, node collapse or stamp coordinates.
+    pub fn restamp_sweep(&self, builder: CircuitBuilder) -> Result<Self> {
+        let root = &self.core;
+        // Matrix equality alone cannot detect a rewired current source,
+        // parallel branch removal, or a model substitution on the same pins.
+        if self.run_inputs.is_some()
+            || root
+                .sources
+                .iter()
+                .map(|(p, n, _)| (p, n))
+                .ne(builder.sources.iter().map(|(p, n, _)| (p, n)))
+            || root
+                .named_sources
+                .iter()
+                .map(|(n, s)| (n, s.index))
+                .ne(builder.named_sources.iter().map(|(n, s)| (n, s.index)))
+            || root
+                .resistors
+                .iter()
+                .map(|(p, n, _)| (p, n))
+                .ne(builder.resistors.iter().map(|(p, n, _)| (p, n)))
+            || root
+                .capacitors
+                .iter()
+                .map(|(p, n, _)| (p, n))
+                .ne(builder.capacitors.iter().map(|(p, n, _)| (p, n)))
+            || root.recipes.len() != builder.libraries.recipes.len()
+            || root
+                .recipes
+                .iter()
+                .zip(&builder.libraries.recipes)
+                .any(|((a, _), (b, _))| {
+                    !Arc::ptr_eq(&a.library, &b.library)
+                        || a.model != b.model
+                        || a.terminals != b.terminals
+                        || a.first != b.first
+                })
+        {
+            return Err(error("incompatible sweep topology"));
+        }
+        // restamp checks complete G/Q patterns, branch and device terminals,
+        // thermal rows and bound native layouts, then replays all numerical
+        // stamps in declaration order. It also retires all numerical plans.
+        let mut point = builder.restamp(self.clone())?;
+        self.prepare_sweep_plan(&Backend::Auto);
+        self.share_sweep_plan(&point);
+        // The simulator forks a cold workspace from this core. Its native
+        // binder additionally checks the flow CSC before using the tape.
+        if let Some(stamps) = root.native_stamps.get() {
+            Arc::make_mut(&mut point.core).native_stamps = stamps.clone().into();
+        }
+        Ok(point)
+    }
+
+    pub(crate) fn cold_source_point(
+        &self,
+        lane: &mut Option<Self>,
+        source: &str,
+        value: f64,
+        backend: &Backend,
+    ) -> Result<Vec<f64>> {
+        let worker = match lane {
+            Some(worker)
+                if !self.traits().osdi && self.switches.is_empty() && !self.has_delay_history() =>
+            {
+                // Keep the lane's matrix bindings and assembly buffers. Numeric
+                // factors, pivots, and promotion decisions belong to one draw.
+                worker.reset_trial_caches(false);
+                worker.workspace.lock().unwrap().sparse = Default::default();
+                worker.replace_sweep_source(source, value)?;
+                worker
+            }
+            _ => {
+                // Native limiters and hidden histories need fresh arenas.
+                if matches!(backend, Backend::Sparse) {
+                    self.prepare_sweep_plan(backend);
+                }
+                let worker = self.sweep_worker(&[(source, value)], &[])?;
+                worker.set_osdi_workers(1);
+                lane.insert(worker)
+            }
+        };
+        worker.operating_point(None, None, backend)
+    }
+
     pub(super) fn sweep_source(&self, name: &str) -> Result<super::NamedSource> {
         self.core
             .named_sources
@@ -895,7 +1189,8 @@ impl Circuit {
                     // adjoint buffer for the unit drive and correction.
                     adjoint.copy_from_slice(&response);
                     lu.solve(&mut response, &mut work);
-                    w.matrix.compensated_residual(&response, &adjoint, &mut work);
+                    w.matrix
+                        .compensated_residual(&response, &adjoint, &mut work);
                     lu.solve(&mut work, &mut adjoint);
                     for (x, &dx) in response.iter_mut().zip(&work) {
                         *x += dx;
@@ -994,3 +1289,140 @@ impl Circuit {
 #[cfg(test)]
 #[path = "sweep_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod shared_sweep_tests {
+    use super::*;
+    use crate::{parse_spice_str, GROUND};
+
+    #[test]
+    fn same_size_is_not_a_topology_certificate() -> Result<()> {
+        let deck =
+            |cards| parse_spice_str(&format!("layout\nV1 x 0 1\nR1 x y 1k\n{cards}\n.end"), None);
+        let base = deck("I1 y 0 1m")?;
+        assert!(!base.same_sweep_topology(&deck("I1 x 0 1m")?));
+        assert!(!base.same_sweep_topology(&deck("I1 y 0 1m\nR2 x y 1k")?));
+        let nominal = crate::parse_netlist("V1 x 0 1\nR1 x y 1k\nI1 y 0 1m")?;
+        assert!(base
+            .replay_sweep_edits(&nominal, &deck("I1 y 0 pulse(0 1 1n 1n 1n 1n 10n)")?)
+            .is_none());
+        let target = deck("I1 y 0 -0")?;
+        let edited = base.replay_sweep_edits(&nominal, &target).unwrap();
+        let index = edited.sweep_source("i1")?.index;
+        assert!(
+            matches!(edited.core.sources[index].2, Source::Dc(v) if v.to_bits() == (-0.0f64).to_bits())
+        );
+        let build = |reverse, parallel| {
+            let mut b = CircuitBuilder::new();
+            let x = b.node("x");
+            let y = b.node("y");
+            b.resistor(x, y, 1000.);
+            b.resistor(x, GROUND, 1000.);
+            if parallel {
+                b.resistor(x, y, 1000.);
+            }
+            b.current(GROUND, if reverse { x } else { y }, Source::Dc(1e-3));
+            b
+        };
+        let root = build(false, false).build()?;
+        for changed in [build(true, false), build(false, true)] {
+            assert!(root.restamp_sweep(changed).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn share_only_symbolic_slots_and_native_tape() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let input = b.node("in");
+        b.named_voltage("vin", input, GROUND, Source::Dc(1.), Default::default())?;
+        for i in 0..40 {
+            let pin = b.node(&format!("pad{i}"));
+            b.resistor(input, pin, 2e3);
+            b.add_osdi_instance("resistor", &[], &[], &[], &[pin, GROUND], 27.)?;
+        }
+        let root = b.build()?;
+        let first = root.sweep_worker(&[("vin", 0.85)], &[])?;
+        let second = root.sweep_worker(&[("vin", 1.15)], &[])?;
+        let slots = |c: &Circuit| {
+            c.core
+                .plans
+                .newton_plan
+                .get()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .slots()
+                .1
+                .as_ptr()
+        };
+        let pool = |c: &Circuit| {
+            c.workspace
+                .lock()
+                .unwrap()
+                .native
+                .as_ref()
+                .unwrap()
+                .pool
+                .clone()
+        };
+        assert!(!Arc::ptr_eq(&pool(&first), &pool(&second)));
+        for worker in [&first, &second] {
+            assert!(Arc::ptr_eq(
+                root.core.native_stamps.get().unwrap(),
+                worker.core.native_stamps.get().unwrap()
+            ));
+            assert_eq!(slots(&root), slots(worker));
+            assert!(!Arc::ptr_eq(&root.workspace, &worker.workspace));
+            assert!(!Arc::ptr_eq(&pool(&root), &pool(worker)));
+        }
+        let x = first.dc(0., &Backend::Sparse)?;
+        assert_eq!(root.sparse_calls(), (0, 0));
+        assert_eq!(second.sparse_calls(), (0, 0));
+        let y = second.dc(0., &Backend::Sparse)?;
+        assert_ne!(x, y);
+        Ok(())
+    }
+
+    #[test]
+    fn new_passive_laws_keep_schedule_but_never_numeric_factors() -> Result<()> {
+        let ladder = |r| {
+            let mut b = CircuitBuilder::new();
+            let mut node = b.node("vdd");
+            b.voltage(node, GROUND, Source::Dc(1.));
+            for i in 0..40 {
+                let next = b.node(&format!("tap{i}"));
+                b.resistor(node, next, r);
+                b.capacitor(next, GROUND, 1e-12);
+                node = next;
+            }
+            b.diode(node, GROUND, 1e-12, 0.026);
+            b
+        };
+        let root = ladder(100.).build()?;
+        let point = root.restamp_sweep(ladder(250.))?;
+        let slots = |c: &Circuit| {
+            c.core
+                .plans
+                .newton_plan
+                .get()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .slots()
+                .1
+                .as_ptr()
+        };
+        assert_eq!(slots(&root), slots(&point));
+        let bits = |c: &Circuit| -> Result<_> {
+            Ok(c.dc(0., &Backend::Sparse)?
+                .into_iter()
+                .map(f64::to_bits)
+                .collect::<Vec<_>>())
+        };
+        let expected = bits(&ladder(250.).build()?)?;
+        assert_ne!(expected, bits(&root)?);
+        assert_eq!(expected, bits(&point)?);
+        Ok(())
+    }
+}

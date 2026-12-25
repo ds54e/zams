@@ -1,3 +1,4 @@
+mod shared;
 mod tuning;
 use crate::{output_path, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -194,9 +195,13 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     }
     let executable = env::current_exe()?;
     let json = corners.iter().all(|c| c.value("--json-out") == Some("-"));
+    // Keep file writers, diagnostics and unsupported decks on the original
+    // child path. The in-process path stages complete reports before emitting
+    // anything, so it can also fall back after a late binding or solve error.
+    let mut reports = shared::reports(&corners, jobs).map(Vec::into_iter);
     // A child's stdout is a preview. Assemble the study from complete
     // reports before applying the parent invocation's own row limit.
-    let scratch = json
+    let scratch = (json && reports.is_none())
         .then(crate::Scratch::new)
         .transpose()
         .map_err(crate::outcome::output)?;
@@ -239,11 +244,21 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         thread::scope(|scope| -> Result<()> {
             let runs: Vec<_> = batch
                 .iter()
-                .map(|corner| scope.spawn(move || execute(corner)))
+                .map(|corner| {
+                    reports
+                        .is_none()
+                        .then(|| scope.spawn(move || execute(corner)))
+                })
                 .collect();
             for (corner, run) in batch.iter().zip(runs) {
                 let name = &corner.name;
-                let output = run.join().map_err(|_| "corner worker panicked")??;
+                let output = match run {
+                    Some(handle) => handle.join().map_err(|_| "corner worker panicked")??,
+                    None => reports
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .ok_or("missing corner report")?,
+                };
                 let report = (json
                     && matches!(output.status.code(), Some(0 | 1 | 5))
                     && !output.stdout.is_empty())
