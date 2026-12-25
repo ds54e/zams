@@ -151,25 +151,54 @@ struct Window<'a> {
 }
 
 impl Window<'_> {
-    fn endpoint(&self, t: f64, j: usize, initial: f64) -> f64 {
-        if t <= 0. || self.ends().is_empty() {
-            return initial;
-        }
-        let k = self.ends().partition_point(|&x| x < t);
-        if k == self.ends().len() {
-            return self.cell(k - 1).values[j];
-        }
-        let right = self.cell(k);
-        if right.end == t {
-            return right.values[j];
-        }
-        let (start, left) = if k == 0 {
+    // The left limit at the start of cell k is the previous endpoint.
+    fn left_limit<'a>(&'a self, k: usize, initial: &'a [f64]) -> (f64, &'a [f64]) {
+        if k == 0 {
             (0., initial)
         } else {
-            let c = self.cell(k - 1);
-            (c.end, c.values[j])
+            let prev = self.cell(k - 1);
+            (prev.end, prev.values)
+        }
+    }
+
+    // Land on the incoming limit, then use the outgoing interval when
+    // projecting the event at the same time. Compare on the arrival clock.
+    fn arrival_cell(&self, end: f64, delay: f64, right: bool) -> usize {
+        self.ends()
+            .partition_point(|&t| t + delay < end || (right && t + delay == end))
+    }
+
+    // Interpolate from the start-right launch to the end-left launch.
+    // The returned gain is the fraction belonging to the current trial.
+    fn linear_flight<'a>(
+        &'a self,
+        now: f64,
+        end: f64,
+        delay: f64,
+        k: usize,
+        (start, left, right): (f64, &'a [f64], &'a [f64]),
+    ) -> (f64, impl Iterator<Item = f64> + 'a) {
+        let next = (k < self.ends().len()).then(|| self.cell(k));
+        let gain = if end > now + delay {
+            ((end - (now + delay)) / (end - now)).min(1.)
+        } else {
+            0.
         };
-        left + (right.values[j] - left) * ((t - start) / (right.end - start))
+        let bias = right.iter().enumerate().map(move |(j, &v)| {
+            if end < delay || (end == delay && end != now) {
+                left[j]
+            } else if let Some(cell) = &next {
+                if cell.end + delay == end {
+                    cell.values[j]
+                } else {
+                    let u = ((end - (start + delay)) / (cell.end - start)).clamp(0., 1.);
+                    v + u * (cell.values[j] - v)
+                }
+            } else {
+                (1. - gain) * v
+            }
+        });
+        (gain, bias)
     }
 
     fn ends(&self) -> &[f64] {
@@ -338,11 +367,8 @@ impl Through {
     // Internal waves are scaled by the junction transmission coefficient.
     // With external incident u and reflected y, the lossless junction gives
     // a = u - rho y, b = y - rho u for the native incident and reflected waves.
-    fn incident(self, u: &[f64], y: &[f64]) -> Vec<f64> {
-        u.iter()
-            .zip(y)
-            .map(|(u, y)| u - self.mismatch * y)
-            .collect()
+    fn incident(self, u: &[f64], y: &[f64]) -> [f64; 2] {
+        std::array::from_fn(|j| u[j] - self.mismatch * y[j])
     }
 }
 
@@ -387,8 +413,8 @@ impl PassiveModel {
     }
 
     fn input_width(&self) -> usize {
-        // Only two-port transport models record both limits of the launch.
-        if self.transport_taps().is_some() {
+        // Two-port flights store the end-left input and start-right launch.
+        if self.through.is_some() || self.transport_taps().is_some() {
             4
         } else {
             self.ports()
@@ -430,16 +456,11 @@ impl WaveState {
             .map(|row| row.iter().zip(u).map(|(r, v)| r.re * v).sum())
             .collect();
         let native = model.through.map(|line| line.incident(u, &y));
+        let incident = native.as_ref().map_or(u, |a| a);
         let states = model
             .modes
             .iter()
-            .flat_map(|m| {
-                native
-                    .as_deref()
-                    .unwrap_or(u)
-                    .iter()
-                    .map(|&v| C::new(m.pole.re * v, 0.) / m.pole)
-            })
+            .flat_map(|m| incident.iter().map(|&v| C::new(m.pole.re * v, 0.) / m.pole))
             .collect();
         let ports = model.ports();
         let input_width = model.input_width();
@@ -514,10 +535,7 @@ impl WaveState {
                 // stores its end-left and start-right launch, including jumps.
                 let ends = input.ends();
                 let right = end == self.time;
-                let k = ends.partition_point(|&t| {
-                    let arrival = t + delay;
-                    arrival < end || (right && arrival == end)
-                });
+                let k = input.arrival_cell(end, delay, right);
                 if k < ends.len() {
                     let cell = input.cell(k);
                     let start = if k == 0 { 0. } else { ends[k - 1] };
@@ -555,6 +573,47 @@ impl WaveState {
         }
     }
 
+    // The core stores transmitted waves in receiving-port order. At a
+    // jump the modal state is continuous, so only D21 times the change in
+    // native incident wave can change the launch. Each input row pairs the
+    // native wave at the end of a cell with the launch at its start.
+    fn dispersive_knot(
+        &self,
+        line: Through,
+        core: &Window<'_>,
+        k: usize,
+    ) -> (f64, [f64; 2], [f64; 2]) {
+        let initial = line.incident(&self.initial_input, &self.initial_output);
+        let pre = [line.dc * initial[1], line.dc * initial[0]];
+        let (start, left) = core.left_limit(k, &pre);
+        let left = [left[0], left[1]];
+        let input = self.input.read();
+        let right = if let Some(&next) = core.ends().get(k) {
+            // Older checkpoints have only the left limits in core.
+            input
+                .ends()
+                .binary_search_by(|t| t.total_cmp(&next))
+                .map_or(left, |i| {
+                    let c = input.cell(i);
+                    [c.values[2], c.values[3]]
+                })
+        } else {
+            // The interval after the latest jump has not been committed
+            // yet. This also covers a cold launch at time zero.
+            let after = line.incident(&self.last_input, &self.last_output);
+            let before = match input.ends().len().checked_sub(1) {
+                Some(i) => &input.cell(i).values[..2],
+                None if start == 0. => &initial,
+                None => &after,
+            };
+            std::array::from_fn(|i| {
+                let j = 1 - i;
+                left[i] + self.model.direct[1] * (after[j] - before[j])
+            })
+        };
+        (start, left, right)
+    }
+
     fn dispersive_trial(&self, line: Through, end: f64, endpoints: bool) -> Trial {
         let h = end - self.time;
         let rho = line.mismatch;
@@ -587,23 +646,28 @@ impl WaveState {
             }
         }
         let core = self.core.read();
-        let shifted = (self.time - line.td, end - line.td);
-        for i in 0..2 {
-            launch.gain[1 + i] = transmission;
-            let j = 1 - i;
-            let initial = line.dc * (self.initial_input[j] - rho * self.initial_output[j]);
-            output.bias[i] += if end <= line.td {
-                initial
-            } else if endpoints {
-                core.endpoint(end - line.td, i, initial)
-            } else {
-                core.delayed_part(shifted, self.time, i, initial)
-            };
-        }
-        // A public WaveState step can exceed the whole flight time.
+        launch.gain[1..3].fill(transmission);
         let overlap = if endpoints {
-            ((h - line.td) / h).max(0.)
+            let k = core.arrival_cell(end, line.td, end == self.time);
+            let (start, left, right) = self.dispersive_knot(line, &core, k);
+            let (gain, received) =
+                core.linear_flight(self.time, end, line.td, k, (start, &left, &right));
+            for (v, wave) in output.bias.iter_mut().zip(received) {
+                *v += wave;
+            }
+            gain
         } else {
+            // A public WaveState step holds its input and may span the flight.
+            let shifted = (self.time - line.td, end - line.td);
+            let pre = line.incident(&self.initial_input, &self.initial_output);
+            for (i, wave) in output.bias.iter_mut().enumerate() {
+                let initial = line.dc * pre[1 - i];
+                *wave += if end <= line.td {
+                    initial
+                } else {
+                    core.delayed_part(shifted, self.time, i, initial)
+                };
+            }
             new_part(shifted, self.time)
         };
         let cross = overlap * transmission;
@@ -699,6 +763,28 @@ impl WaveState {
         }
     }
 
+    // At knot k the preceding input cell ends on the left limit. A static
+    // flight has no modal subcells, so its core history can hold just the
+    // exceptional right limits, keyed by the following cell's end. This
+    // also represents a jump at zero without widening a 64-port history.
+    fn static_knot<'a>(
+        &'a self,
+        input: &'a Window<'_>,
+        jumps: &'a Window<'_>,
+        k: usize,
+    ) -> (f64, &'a [f64], &'a [f64]) {
+        let (start, left) = input.left_limit(k, &self.initial_input);
+        let right = if let Some(&next) = input.ends().get(k) {
+            jumps
+                .ends()
+                .binary_search_by(|t| t.total_cmp(&next))
+                .map_or(left, |i| jumps.cell(i).values)
+        } else {
+            self.last_input.as_ref()
+        };
+        (start, left, right)
+    }
+
     // With a common delay and no states there is only one arrival per
     // knot. Replay every knot on the arrival mesh, so integrating a
     // piecewise linear wave squared is exact on both meshes.
@@ -706,13 +792,11 @@ impl WaveState {
         let n = self.model.ports();
         let mut output = Affine::zero(n);
         let input = self.input.read();
-        let gain = ((end - (self.time + delay)) / (end - self.time)).max(0.);
-        for j in 0..n {
-            let bias = if gain > 0. {
-                (1. - gain) * self.last_input[j]
-            } else {
-                input.endpoint(end - delay, j, self.initial_input[j])
-            };
+        let jumps = self.core.read();
+        let k = input.arrival_cell(end, delay, end == self.time);
+        let knot = self.static_knot(&input, &jumps, k);
+        let (gain, received) = input.linear_flight(self.time, end, delay, k, knot);
+        for (j, bias) in received.enumerate() {
             for i in 0..n {
                 let k = i * n + j;
                 output.bias[i] += self.model.direct[k] * bias;
@@ -997,7 +1081,9 @@ impl WaveState {
                 .map(|(v, old)| (old + 2. * v) / 3.)
                 .collect::<Vec<_>>()
         });
-        let incident = projected.as_deref().or(native.as_deref()).unwrap_or(u);
+        let incident = native
+            .as_ref()
+            .map_or(projected.as_deref().unwrap_or(u), |a| a);
         let states: Vec<_> = trial
             .states
             .iter()
@@ -1052,6 +1138,16 @@ impl WaveState {
         {
             return Err(error("nonfinite passive channel state"));
         }
+        if let (Some(line), WaveRule::Linear) = (self.model.through, trial.rule) {
+            let core = self.core.read();
+            let (_, _, right) = self.dispersive_knot(line, &core, core.ends().len());
+            let row = [incident[0], incident[1], right[0], right[1]];
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err(error("nonfinite dispersive launch"));
+            }
+            self.input.push(self.time, trial.end, &row)?;
+            self.input.prune_launches(line.td, trial.end);
+        }
         let mut left = self.time;
         for (&(t, _), row) in trial.subcells.iter().zip(cells.chunks_exact(n)) {
             self.core.push(left, t, row)?;
@@ -1068,6 +1164,18 @@ impl WaveState {
             let launches = [u[0], u[1], self.last_input[0], self.last_input[1]];
             self.input.push(self.time, trial.end, &launches)?;
             self.input.prune_launches(delay, trial.end);
+        } else if let (WaveRule::Linear, Some(delay)) = (trial.rule, self.model.static_flight()) {
+            let jumped = {
+                let input = self.input.read();
+                let (_, left) = input.left_limit(input.ends().len(), &self.initial_input);
+                left != self.last_input.as_ref()
+            };
+            if jumped {
+                self.core.push(self.time, trial.end, &self.last_input)?;
+            }
+            self.input.push(self.time, trial.end, u)?;
+            self.input.prune_launches(delay, trial.end);
+            self.core.prune_launches(delay, trial.end);
         } else if !matches!(trial.rule, WaveRule::Trapezoidal { .. }) {
             self.input.push(self.time, trial.end, incident)?;
             let max_delay = self.model.delays.iter().copied().fold(0., f64::max);
@@ -1078,14 +1186,8 @@ impl WaveState {
             } else {
                 cutoff
             };
-            if matches!(trial.rule, WaveRule::Linear) {
-                self.input
-                    .prune_launches(self.model.static_flight().unwrap_or(max_delay), trial.end);
-                self.core.prune_launches(max_delay, trial.end);
-            } else {
-                self.input.prune(launched);
-                self.core.prune(cutoff);
-            }
+            self.input.prune(launched);
+            self.core.prune(cutoff);
         }
         self.last_input = u.into();
         self.last_output = y.into();
@@ -1164,18 +1266,19 @@ impl Channel {
                 bias: vec![0.; n],
                 gain: self.dc_gain(),
             });
-        } else if time > self.state.time || self.state.model.transport_taps().is_some() {
+        } else if time > self.state.time
+            || self.state.model.through.is_some()
+            || self.state.model.transport_taps().is_some()
+            || self.state.model.static_flight().is_some()
+        {
             f(&self.at(time).output);
         } else {
             let mut law = Affine::zero(n);
             law.bias.copy_from_slice(&self.state.last_output);
             for (i, &di) in self.state.model.delays.iter().enumerate() {
                 for (j, &dj) in self.state.model.delays.iter().enumerate() {
-                    if di + dj == 0. || (i == j && self.state.model.through.is_some()) {
-                        let mut d = self.state.model.direct[i * n + j];
-                        if let Some(line) = self.state.model.through {
-                            d = (line.mismatch + d) / (1. + line.mismatch * d);
-                        }
+                    if di + dj == 0. {
+                        let d = self.state.model.direct[i * n + j];
                         law.gain[i * n + j] = d;
                         law.bias[i] -= d * self.state.last_input[j];
                     }
@@ -1307,33 +1410,38 @@ impl Channel {
         Ok(())
     }
     pub(crate) fn accept_jump(&mut self, x: &[f64]) {
-        if let Some(line) = self.state.model.through {
-            if self
-                .waves
-                .iter()
-                .zip(&self.state.last_input[..])
-                .any(|(p, &v)| x[p.0] != v)
-            {
-                self.launch_corner(self.state.time, line.td);
-            }
-        } else if let Some(&td) = self.arrivals.first() {
+        let model = &self.state.model;
+        if let Some(td) = model
+            .through
+            .map(|line| line.td)
+            .or_else(|| self.arrivals.first().copied())
+        {
             let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
-            if u.as_slice() != self.state.last_input.as_ref() {
+            let changed = u.as_slice() != self.state.last_input.as_ref();
+            if changed || (model.through.is_some() && self.jump_arrives(self.state.time)) {
                 let mut y = Vec::new();
                 self.stamp(self.state.time, false, |law| y = law.eval(&u));
+                let reflected = model.through.is_some_and(|line| line.mismatch != 0.)
+                    && y.as_slice() != self.state.last_output.as_ref();
                 self.state.last_input = u.into();
                 self.state.last_output = y.into();
-                self.launch_corner(self.state.time, td);
+                if changed || reflected {
+                    self.launch_corner(self.state.time, td);
+                }
                 self.clear_cache();
             }
-        } else if self.flight_time().is_some() || self.state.model.local_resonator() {
+        } else if model.transport_taps().is_some()
+            || model.static_flight().is_some()
+            || model.local_resonator()
+        {
             let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
-            if !self.state.model.local_resonator()
+            if model.transport_taps().is_some()
                 && u.as_slice() != self.state.last_input.as_ref()
                 && self.jumps.back() != Some(&self.state.time)
             {
                 Arc::make_mut(&mut self.jumps).push_back(self.state.time);
             }
+            // A delayed jump can change y even when the local u is unchanged.
             self.state.last_output = self.at(self.state.time).output.eval(&u).into();
             self.state.last_input = u.into();
             self.clear_cache();
@@ -1353,6 +1461,19 @@ impl Channel {
     }
 
     pub(crate) fn jump_arrives(&self, time: f64) -> bool {
+        if let Some(line) = self.state.model.through {
+            let core = self.state.core.read();
+            let k = core.arrival_cell(time, line.td, true);
+            let (start, left, right) = self.state.dispersive_knot(line, &core, k);
+            return start + line.td == time && left != right;
+        }
+        if let Some(delay) = self.state.model.static_flight() {
+            let input = self.state.input.read();
+            let jumps = self.state.core.read();
+            let k = input.arrival_cell(time, delay, true);
+            let (start, left, right) = self.state.static_knot(&input, &jumps, k);
+            return start + delay == time && left != right;
+        }
         self.next_echo(time.next_down()) == Some(time)
     }
 
@@ -1442,6 +1563,7 @@ impl Channel {
         self.clear_cache();
     }
     pub fn initialize(&mut self, dc: bool, x: &[f64]) {
+        self.steady = false;
         if dc {
             let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
             self.state = WaveState::steady(self.state.model.clone(), &u);
@@ -1455,7 +1577,6 @@ impl Channel {
         {
             self.launch_corner(0., td);
         }
-        self.steady = false;
     }
     pub fn accept(
         &mut self,
@@ -1480,8 +1601,8 @@ impl Channel {
                 Arc::make_mut(&mut self.corners).pop_front();
             }
         } else if let Some(line) = self.state.model.through {
-            // Rational histories hold interval means. Secant changes on a
-            // nonuniform mesh are not evidence of new launch discontinuities.
+            // Secant changes in a smooth modal response on a nonuniform
+            // mesh are not evidence of new launch discontinuities.
             if source_corner {
                 self.launch_corner(time, line.td);
             }
@@ -1811,6 +1932,288 @@ mod tests {
             state.commit(&trial, &[t])?;
             if t > 1. {
                 assert!((state.last_output[0] - 0.8 * (t - 0.62)).abs() < 2e-15);
+            }
+        }
+        Ok(())
+    }
+
+    fn accept_waves(channel: &mut Channel, end: f64, u: &[f64]) -> Result<()> {
+        let step = crate::DenseStep {
+            start: channel.state.time,
+            end,
+            middle: 0.5,
+            first: channel.state.last_input.clone(),
+            stage: u.to_vec(),
+            last: u.into(),
+            method: crate::Method::Trapezoidal,
+        };
+        channel.accept(&step, false, false, [0.; 3])
+    }
+
+    #[test]
+    fn cold_static_flight_lands_before_the_first_jump_is_applied() -> Result<()> {
+        use crate::{CircuitBuilder, Config, Method, Simulator, Source, GROUND};
+        let delay = 1e-9;
+        let model = PassiveModel::from_modes(vec![delay / 2.; 2], vec![0.25, 0., 0.5, 0.], vec![])?;
+        let mut b = CircuitBuilder::new();
+        let [src, tx, rx] = ["src", "tx", "rx"].map(|name| b.node(name));
+        b.voltage(src, GROUND, Source::Dc(2.));
+        b.resistor(src, tx, 1.);
+        b.resistor(rx, GROUND, 1.);
+        let id = b.passive_channel(&[tx, rx], 1., model.into())?;
+        let cfg = Config {
+            method: Method::BackwardEuler,
+            adaptive: false,
+            initial_step: 2. * delay,
+            max_step: 2. * delay,
+            ..Default::default()
+        };
+        // The entire first flight fits in one step. The jump must be
+        // detected while its right limit still lives in last_input.
+        let mut sim = Simulator::new(b.build()?, cfg, vec![], false)?;
+        let (step, _) = sim.step(2. * delay)?;
+        assert_eq!(step.end, delay);
+        assert_eq!(step.last[rx.0], 0.);
+        assert!((sim.voltage(rx) - 0.5).abs() < 1e-12);
+        assert!((sim.passive_channel_energy(id) / delay - 1.).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn static_flight_preserves_both_step_limits_and_energy_after_restart() -> Result<()> {
+        use crate::disk_io::{Decoder, Encoder};
+        let encode = |c: &Channel| {
+            let mut bytes = Encoder(Vec::new());
+            c.encode(&mut bytes);
+            bytes.0
+        };
+        for n in [2, MAX_PORTS] {
+            // Reflection keeps the two-port off the matched transport path.
+            let mut direct = vec![0.; n * n];
+            direct[0] = 0.25;
+            direct[(n - 1) * n] = 0.5;
+            let mut channel = delayed_channel(vec![0.5; n], direct, vec![])?;
+            let delay = channel.state.model.static_flight().unwrap();
+            let mut u = vec![0.; n];
+            let t0 = 0.25;
+            let h = 0.125;
+            accept_waves(&mut channel, t0, &u)?;
+            u[0] = 1.;
+            channel.accept_jump(&u);
+            assert_eq!(channel.supplied_energy(), 0.);
+            accept_waves(&mut channel, t0 + h, &u)?;
+            assert_eq!(channel.supplied_energy(), h);
+
+            let saved = encode(&channel);
+            let mut resumed = channel.clone();
+            resumed.reset(false);
+            resumed.decode(&mut Decoder(&saved), t0 + h, true)?;
+            let arrival = t0 + delay;
+            let mut y = vec![0.; n];
+            y[0] = 0.25;
+            y[n - 1] = 0.5;
+            for c in [&mut channel, &mut resumed] {
+                assert_eq!(c.next_break(delay), Some(arrival));
+                assert!(c.jump_arrives(arrival));
+                accept_waves(c, delay, &u)?;
+                accept_waves(c, arrival, &u)?;
+                assert!(c.state.last_output.iter().all(|&x| x == 0.));
+                assert_eq!(c.supplied_energy(), delay);
+                c.stamp(arrival, false, |law| assert_eq!(law.eval(&u), y));
+                c.accept_jump(&u);
+                assert_eq!(&*c.state.last_output, y);
+                assert_eq!(c.at(arrival.next_up()).output.eval(&u), y);
+                accept_waves(c, arrival + h, &u)?;
+                assert_eq!(
+                    c.supplied_energy(),
+                    delay + h * (1. - 0.25 * 0.25 - 0.5 * 0.5)
+                );
+            }
+            assert_eq!(encode(&channel), encode(&resumed));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dispersive_rlgc_step_drives_the_full_first_interval() -> Result<()> {
+        let model = dispersive_model()?;
+        let through = model.through.unwrap();
+        assert_eq!(through.mismatch, 0.);
+        assert!(!model.modes.is_empty());
+        let mut c = Channel::new(vec![Node(0), Node(1)], 1., model.clone());
+        c.initialize(true, &[0.; 2]);
+        let t0 = through.td / 8.;
+        let end = t0 + through.td / 16.;
+        let h = end - t0;
+        accept_waves(&mut c, t0, &[0.; 2])?;
+        let stale = c.at(end);
+        let u = [1., 0.];
+        c.accept_jump(&u);
+        let r0 = model.direct[0];
+        assert_eq!(&*c.state.last_output, &[r0, 0.]);
+        assert_eq!(c.supplied_energy(), 0.);
+        assert_eq!(c.next_break(through.td), Some(t0 + through.td));
+        assert!(!Arc::ptr_eq(&stale, &c.at(end)));
+        accept_waves(&mut c, end, &u)?;
+        // A unit step from rest drives both endpoints of the bilinear update.
+        for (m, pair) in model.modes.iter().zip(c.state.states.as_chunks::<2>().0) {
+            let expected = C::new(-m.pole.re * h, 0.) / (C::new(1., 0.) - m.pole * (0.5 * h));
+            assert!((pair[0] - expected).abs() <= 8. * f64::EPSILON * expected.abs());
+            assert_eq!(pair[1], C::default());
+        }
+        let r1 = c.state.last_output[0];
+        assert_eq!(c.state.last_output[1], 0.);
+        let expected = h * (1. - (r0 * r0 + r0 * r1 + r1 * r1) / 3.);
+        assert!((c.supplied_energy() - expected).abs() <= 8. * f64::EPSILON * h);
+        Ok(())
+    }
+
+    fn dispersive_model() -> Result<Arc<PassiveModel>> {
+        use crate::passive::{RlgcLine, RlgcModel};
+        let mut line = RlgcLine::single(1., 10., 250e-9, 0., 100e-12);
+        line.rs = Some(vec![1e-5]);
+        let RlgcModel::Fitted { model, .. } = line.transient_model(None)? else {
+            panic!("expected a dispersive fit")
+        };
+        Ok(model)
+    }
+
+    #[test]
+    fn dispersive_narrow_pulse_does_not_spread_over_the_next_launch_cell() -> Result<()> {
+        let model = dispersive_model()?;
+        let td = model.through.unwrap().td;
+        let mut c = Channel::new(vec![Node(0), Node(1)], 1., model);
+        c.initialize(true, &[0.; 2]);
+        let rise = td / 8.;
+        let fall = rise + td / 64.;
+        accept_waves(&mut c, rise, &[0.; 2])?;
+        c.accept_jump(&[1., 0.]);
+        assert_eq!(c.supplied_energy(), 0.);
+        accept_waves(&mut c, fall, &[1., 0.])?;
+        c.accept_jump(&[0.; 2]);
+        assert!(c.supplied_energy() > 0.);
+        accept_waves(&mut c, fall + td / 4., &[0.; 2])?;
+        assert!(c.supplied_energy() >= 0.);
+        while c.state.time < 3. * td {
+            let end = (c.state.time + td / 256.).min(3. * td);
+            accept_waves(&mut c, end, &[0.; 2])?;
+            let energy = c.supplied_energy();
+            assert!(energy >= 0., "t/td = {}, energy {energy:e}", end / td);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cold_dispersive_jump_reflects_at_a_mismatched_reference() -> Result<()> {
+        let line = Through {
+            td: 1.,
+            mismatch: 0.25,
+            dc: 0.5,
+        };
+        let model = PassiveModel::realize(
+            vec![0.5; 2],
+            vec![0., 0.5, 0.5, 0.],
+            vec![],
+            Some(line),
+            None,
+        )?;
+        let mut c = Channel::new(vec![Node(0), Node(1)], 1., model.into());
+        let u = [1., 0.];
+        c.initialize(false, &u);
+        // The solver checks for arrivals before committing the flight.
+        // The external incident wave stays fixed at both projections.
+        let rho = line.mismatch;
+        let sent = line.dc * (1. - rho * rho);
+        assert!(c.jump_arrives(1.));
+        accept_waves(&mut c, 1., &u)?;
+        assert_eq!(&*c.state.last_output, &[rho, 0.]);
+        c.accept_jump(&u);
+        assert_eq!(&*c.state.last_output, &[rho, sent]);
+        assert_eq!(c.next_break(1.), Some(2.));
+        assert!(c.jump_arrives(2.));
+        accept_waves(&mut c, 2., &u)?;
+        assert_eq!(&*c.state.last_output, &[rho, sent]);
+        c.accept_jump(&u);
+        assert_eq!(&*c.state.last_output, &[rho - line.dc * rho * sent, sent]);
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_pulse_energy_and_arrivals_survive_restart() -> Result<()> {
+        use crate::{CircuitBuilder, Config, Simulator, Source, GROUND};
+        let dispersive = dispersive_model()?;
+        let td = dispersive.through.unwrap().td;
+        let flight = PassiveModel::from_modes(vec![td / 2.; 2], vec![0.25, 0., 0.5, 0.], vec![])?;
+        for model in [dispersive, Arc::new(flight)] {
+            for (adaptive, h, width) in [
+                (false, 0.08, 0.005),
+                (false, 0.02, 0.005),
+                (true, 0.08, 2e-5),
+            ] {
+                let rise = 0.08 * td;
+                let fall = rise + width * td;
+                let mut b = CircuitBuilder::new();
+                let [src, tx, rx] = ["src", "tx", "rx"].map(|name| b.node(name));
+                b.voltage(
+                    src,
+                    GROUND,
+                    Source::Pwl(vec![
+                        (0., 0.),
+                        (rise, 0.),
+                        (rise, 1.),
+                        (fall, 1.),
+                        (fall, 0.),
+                    ]),
+                );
+                b.resistor(src, tx, 50.);
+                b.resistor(rx, GROUND, 50.);
+                let id = b.passive_channel(&[tx, rx], 50., model.clone())?;
+                let circuit = b.build()?;
+                let cfg = Config {
+                    adaptive,
+                    initial_step: h * td,
+                    max_step: h * td,
+                    ..Default::default()
+                };
+                let fresh = || Simulator::new(circuit.clone(), cfg.clone(), vec![], true);
+                let mut sim = fresh()?;
+                let mut resumed: Option<Simulator> = None;
+                let mut arrivals = Vec::new();
+                let stop = 3. * td;
+                while sim.time < stop {
+                    let (step, _) = sim.step(stop)?;
+                    let energy = sim.passive_channel_energy(id);
+                    assert!(
+                        energy >= -1e-24,
+                        "adaptive={adaptive}, h={h}, t/td={}, energy {energy:e}",
+                        sim.time / td
+                    );
+                    if sim.time == rise + td || sim.time == fall + td {
+                        arrivals.push(sim.voltage(rx) - step.last[rx.0]);
+                    }
+                    if let Some(other) = &mut resumed {
+                        let (replay, _) = other.step(stop)?;
+                        assert_eq!(step.end.to_bits(), replay.end.to_bits());
+                        assert_eq!(sim.trajectory_hash, other.trajectory_hash);
+                        assert_eq!(energy.to_bits(), other.passive_channel_energy(id).to_bits());
+                        assert!(sim
+                            .x
+                            .iter()
+                            .zip(other.x.iter())
+                            .all(|(a, b)| a.to_bits() == b.to_bits()));
+                    } else if sim.time == fall {
+                        let mut bytes = vec![];
+                        sim.save_analog(&mut bytes)?;
+                        let mut other = fresh()?;
+                        other.restart_analog(bytes.as_slice())?;
+                        resumed = Some(other);
+                    }
+                }
+                assert!(resumed.is_some());
+                assert_eq!(arrivals.len(), 2);
+                let amplitude = 0.5 * model.direct[2];
+                assert!((arrivals[0] - amplitude).abs() < 1e-12, "{arrivals:?}");
+                assert!((arrivals[1] + amplitude).abs() < 1e-12, "{arrivals:?}");
             }
         }
         Ok(())
