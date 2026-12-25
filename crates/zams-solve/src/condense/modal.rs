@@ -4,8 +4,10 @@
 //!
 //! In coordinates x = [x_b; -X x_b + V u], the projected pencil is
 //!
-//!     [ S0 + d Ce     d Yᵀ    ]
-//!     [ d Y           I + d Λ ]
+//! ```text
+//! [ S0 + d Ce     d Yᵀ    ]
+//! [ d Y           I + d Λ ]
+//! ```
 //!
 //! with d = k - k0 >= 0. Both coefficient matrices are congruences of
 //! passive stamps. Eliminating the positive diagonal block preserves PSD,
