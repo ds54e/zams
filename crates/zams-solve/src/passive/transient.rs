@@ -151,6 +151,16 @@ struct Window<'a> {
 }
 
 impl Window<'_> {
+    // The left limit at the start of cell k is the previous endpoint.
+    fn left_limit<'a>(&'a self, k: usize, initial: &'a [f64]) -> (f64, &'a [f64]) {
+        if k == 0 {
+            (0., initial)
+        } else {
+            let prev = self.cell(k - 1);
+            (prev.end, prev.values)
+        }
+    }
+
     fn endpoint(&self, t: f64, j: usize, initial: f64) -> f64 {
         if t <= 0. || self.ends().is_empty() {
             return initial;
@@ -699,6 +709,28 @@ impl WaveState {
         }
     }
 
+    // At knot k the preceding input cell ends on the left limit. A static
+    // flight has no modal subcells, so its core history can hold just the
+    // exceptional right limits, keyed by the following cell's end. This
+    // also represents a jump at zero without widening a 64-port history.
+    fn static_knot<'a>(
+        &'a self,
+        input: &'a Window<'_>,
+        jumps: &'a Window<'_>,
+        k: usize,
+    ) -> (f64, &'a [f64], &'a [f64]) {
+        let (start, left) = input.left_limit(k, &self.initial_input);
+        let right = if let Some(&next) = input.ends().get(k) {
+            jumps
+                .ends()
+                .binary_search_by(|t| t.total_cmp(&next))
+                .map_or(left, |i| jumps.cell(i).values)
+        } else {
+            self.last_input.as_ref()
+        };
+        (start, left, right)
+    }
+
     // With a common delay and no states there is only one arrival per
     // knot. Replay every knot on the arrival mesh, so integrating a
     // piecewise linear wave squared is exact on both meshes.
@@ -706,12 +738,32 @@ impl WaveState {
         let n = self.model.ports();
         let mut output = Affine::zero(n);
         let input = self.input.read();
-        let gain = ((end - (self.time + delay)) / (end - self.time)).max(0.);
-        for j in 0..n {
-            let bias = if gain > 0. {
-                (1. - gain) * self.last_input[j]
+        let jumps = self.core.read();
+        // A step lands on the left limit. A zero-time stamp at that same
+        // endpoint sees the right limit, including jumps from prehistory.
+        let right = end == self.time;
+        let k = input
+            .ends()
+            .partition_point(|&t| t + delay < end || (right && t + delay == end));
+        let (start, _, launch) = self.static_knot(&input, &jumps, k);
+        let next = (k < input.ends().len()).then(|| input.cell(k));
+        let gain = if end > self.time + delay {
+            ((end - (self.time + delay)) / (end - self.time)).min(1.)
+        } else {
+            0.
+        };
+        for (j, &v) in launch.iter().enumerate() {
+            let bias = if end < delay || (end == delay && !right) {
+                self.initial_input[j]
+            } else if let Some(cell) = &next {
+                if cell.end + delay == end {
+                    cell.values[j]
+                } else {
+                    let u = ((end - (start + delay)) / (cell.end - start)).clamp(0., 1.);
+                    v + u * (cell.values[j] - v)
+                }
             } else {
-                input.endpoint(end - delay, j, self.initial_input[j])
+                (1. - gain) * v
             };
             for i in 0..n {
                 let k = i * n + j;
@@ -1068,6 +1120,19 @@ impl WaveState {
             let launches = [u[0], u[1], self.last_input[0], self.last_input[1]];
             self.input.push(self.time, trial.end, &launches)?;
             self.input.prune_launches(delay, trial.end);
+        } else if matches!(trial.rule, WaveRule::Linear) {
+            let delay = self.model.static_flight().unwrap();
+            let jumped = {
+                let input = self.input.read();
+                let (_, left) = input.left_limit(input.ends().len(), &self.initial_input);
+                left != self.last_input.as_ref()
+            };
+            if jumped {
+                self.core.push(self.time, trial.end, &self.last_input)?;
+            }
+            self.input.push(self.time, trial.end, u)?;
+            self.input.prune_launches(delay, trial.end);
+            self.core.prune_launches(delay, trial.end);
         } else if !matches!(trial.rule, WaveRule::Trapezoidal { .. }) {
             self.input.push(self.time, trial.end, incident)?;
             let max_delay = self.model.delays.iter().copied().fold(0., f64::max);
@@ -1078,14 +1143,8 @@ impl WaveState {
             } else {
                 cutoff
             };
-            if matches!(trial.rule, WaveRule::Linear) {
-                self.input
-                    .prune_launches(self.model.static_flight().unwrap_or(max_delay), trial.end);
-                self.core.prune_launches(max_delay, trial.end);
-            } else {
-                self.input.prune(launched);
-                self.core.prune(cutoff);
-            }
+            self.input.prune(launched);
+            self.core.prune(cutoff);
         }
         self.last_input = u.into();
         self.last_output = y.into();
@@ -1164,7 +1223,10 @@ impl Channel {
                 bias: vec![0.; n],
                 gain: self.dc_gain(),
             });
-        } else if time > self.state.time || self.state.model.transport_taps().is_some() {
+        } else if time > self.state.time
+            || self.state.model.transport_taps().is_some()
+            || self.state.model.static_flight().is_some()
+        {
             f(&self.at(time).output);
         } else {
             let mut law = Affine::zero(n);
@@ -1307,16 +1369,12 @@ impl Channel {
         Ok(())
     }
     pub(crate) fn accept_jump(&mut self, x: &[f64]) {
-        if let Some(line) = self.state.model.through {
-            if self
-                .waves
-                .iter()
-                .zip(&self.state.last_input[..])
-                .any(|(p, &v)| x[p.0] != v)
-            {
-                self.launch_corner(self.state.time, line.td);
-            }
-        } else if let Some(&td) = self.arrivals.first() {
+        let model = &self.state.model;
+        if let Some(td) = model
+            .through
+            .map(|line| line.td)
+            .or_else(|| self.arrivals.first().copied())
+        {
             let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
             if u.as_slice() != self.state.last_input.as_ref() {
                 let mut y = Vec::new();
@@ -1326,14 +1384,18 @@ impl Channel {
                 self.launch_corner(self.state.time, td);
                 self.clear_cache();
             }
-        } else if self.flight_time().is_some() || self.state.model.local_resonator() {
+        } else if model.transport_taps().is_some()
+            || model.static_flight().is_some()
+            || model.local_resonator()
+        {
             let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
-            if !self.state.model.local_resonator()
+            if model.transport_taps().is_some()
                 && u.as_slice() != self.state.last_input.as_ref()
                 && self.jumps.back() != Some(&self.state.time)
             {
                 Arc::make_mut(&mut self.jumps).push_back(self.state.time);
             }
+            // A delayed jump can change y even when the local u is unchanged.
             self.state.last_output = self.at(self.state.time).output.eval(&u).into();
             self.state.last_input = u.into();
             self.clear_cache();
@@ -1353,6 +1415,13 @@ impl Channel {
     }
 
     pub(crate) fn jump_arrives(&self, time: f64) -> bool {
+        if let Some(delay) = self.state.model.static_flight() {
+            let input = self.state.input.read();
+            let jumps = self.state.core.read();
+            let k = input.ends().partition_point(|&t| t + delay <= time);
+            let (start, left, right) = self.state.static_knot(&input, &jumps, k);
+            return start + delay == time && left != right;
+        }
         self.next_echo(time.next_down()) == Some(time)
     }
 
@@ -1442,6 +1511,7 @@ impl Channel {
         self.clear_cache();
     }
     pub fn initialize(&mut self, dc: bool, x: &[f64]) {
+        self.steady = false;
         if dc {
             let u: Vec<_> = self.waves.iter().map(|p| x[p.0]).collect();
             self.state = WaveState::steady(self.state.model.clone(), &u);
@@ -1455,7 +1525,6 @@ impl Channel {
         {
             self.launch_corner(0., td);
         }
-        self.steady = false;
     }
     pub fn accept(
         &mut self,
@@ -1813,6 +1882,142 @@ mod tests {
                 assert!((state.last_output[0] - 0.8 * (t - 0.62)).abs() < 2e-15);
             }
         }
+        Ok(())
+    }
+
+    fn accept_waves(channel: &mut Channel, end: f64, u: &[f64]) -> Result<()> {
+        let step = crate::DenseStep {
+            start: channel.state.time,
+            end,
+            middle: 0.5,
+            first: channel.state.last_input.clone(),
+            stage: u.to_vec(),
+            last: u.into(),
+            method: crate::Method::Trapezoidal,
+        };
+        channel.accept(&step, false, false, [0.; 3])
+    }
+
+    #[test]
+    fn cold_static_flight_lands_before_the_first_jump_is_applied() -> Result<()> {
+        use crate::{CircuitBuilder, Config, Method, Simulator, Source, GROUND};
+        let delay = 1e-9;
+        let model = PassiveModel::from_modes(vec![delay / 2.; 2], vec![0.25, 0., 0.5, 0.], vec![])?;
+        let mut b = CircuitBuilder::new();
+        let [src, tx, rx] = ["src", "tx", "rx"].map(|name| b.node(name));
+        b.voltage(src, GROUND, Source::Dc(2.));
+        b.resistor(src, tx, 1.);
+        b.resistor(rx, GROUND, 1.);
+        let id = b.passive_channel(&[tx, rx], 1., model.into())?;
+        let cfg = Config {
+            method: Method::BackwardEuler,
+            adaptive: false,
+            initial_step: 2. * delay,
+            max_step: 2. * delay,
+            ..Default::default()
+        };
+        // The entire first flight fits in one step. The jump must be
+        // detected while its right limit still lives in last_input.
+        let mut sim = Simulator::new(b.build()?, cfg, vec![], false)?;
+        let (step, _) = sim.step(2. * delay)?;
+        assert_eq!(step.end, delay);
+        assert_eq!(step.last[rx.0], 0.);
+        assert!((sim.voltage(rx) - 0.5).abs() < 1e-12);
+        assert!((sim.passive_channel_energy(id) / delay - 1.).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn static_flight_preserves_both_step_limits_and_energy_after_restart() -> Result<()> {
+        use crate::disk_io::{Decoder, Encoder};
+        let encode = |c: &Channel| {
+            let mut bytes = Encoder(Vec::new());
+            c.encode(&mut bytes);
+            bytes.0
+        };
+        for n in [2, MAX_PORTS] {
+            // Reflection keeps the two-port off the matched transport path.
+            let mut direct = vec![0.; n * n];
+            direct[0] = 0.25;
+            direct[(n - 1) * n] = 0.5;
+            let mut channel = delayed_channel(vec![0.5; n], direct, vec![])?;
+            let delay = channel.state.model.static_flight().unwrap();
+            let mut u = vec![0.; n];
+            let t0 = 0.25;
+            let h = 0.125;
+            accept_waves(&mut channel, t0, &u)?;
+            u[0] = 1.;
+            channel.accept_jump(&u);
+            assert_eq!(channel.supplied_energy(), 0.);
+            accept_waves(&mut channel, t0 + h, &u)?;
+            assert_eq!(channel.supplied_energy(), h);
+
+            let saved = encode(&channel);
+            let mut resumed = channel.clone();
+            resumed.reset(false);
+            resumed.decode(&mut Decoder(&saved), t0 + h, true)?;
+            let arrival = t0 + delay;
+            let mut y = vec![0.; n];
+            y[0] = 0.25;
+            y[n - 1] = 0.5;
+            for c in [&mut channel, &mut resumed] {
+                assert_eq!(c.next_break(delay), Some(arrival));
+                assert!(c.jump_arrives(arrival));
+                accept_waves(c, delay, &u)?;
+                accept_waves(c, arrival, &u)?;
+                assert!(c.state.last_output.iter().all(|&x| x == 0.));
+                assert_eq!(c.supplied_energy(), delay);
+                c.stamp(arrival, false, |law| assert_eq!(law.eval(&u), y));
+                c.accept_jump(&u);
+                assert_eq!(&*c.state.last_output, y);
+                assert_eq!(c.at(arrival.next_up()).output.eval(&u), y);
+                accept_waves(c, arrival + h, &u)?;
+                assert_eq!(
+                    c.supplied_energy(),
+                    delay + h * (1. - 0.25 * 0.25 - 0.5 * 0.5)
+                );
+            }
+            assert_eq!(encode(&channel), encode(&resumed));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dispersive_rlgc_step_drives_the_full_first_interval() -> Result<()> {
+        use crate::passive::{RlgcLine, RlgcModel};
+        let mut line = RlgcLine::single(1., 10., 250e-9, 0., 100e-12);
+        line.rs = Some(vec![1e-5]);
+        let RlgcModel::Fitted { model, .. } = line.transient_model(None)? else {
+            panic!("expected a dispersive fit")
+        };
+        let through = model.through.unwrap();
+        assert_eq!(through.mismatch, 0.);
+        assert!(!model.modes.is_empty());
+        let mut c = Channel::new(vec![Node(0), Node(1)], 1., model.clone());
+        c.initialize(true, &[0.; 2]);
+        let t0 = through.td / 8.;
+        let end = t0 + through.td / 16.;
+        let h = end - t0;
+        accept_waves(&mut c, t0, &[0.; 2])?;
+        let stale = c.at(end);
+        let u = [1., 0.];
+        c.accept_jump(&u);
+        let r0 = model.direct[0];
+        assert_eq!(&*c.state.last_output, &[r0, 0.]);
+        assert_eq!(c.supplied_energy(), 0.);
+        assert_eq!(c.next_break(through.td), Some(t0 + through.td));
+        assert!(!Arc::ptr_eq(&stale, &c.at(end)));
+        accept_waves(&mut c, end, &u)?;
+        // A unit step from rest drives both endpoints of the bilinear update.
+        for (m, pair) in model.modes.iter().zip(c.state.states.as_chunks::<2>().0) {
+            let expected = C::new(-m.pole.re * h, 0.) / (C::new(1., 0.) - m.pole * (0.5 * h));
+            assert!((pair[0] - expected).abs() <= 8. * f64::EPSILON * expected.abs());
+            assert_eq!(pair[1], C::default());
+        }
+        let r1 = c.state.last_output[0];
+        assert_eq!(c.state.last_output[1], 0.);
+        let expected = h * (1. - (r0 * r0 + r0 * r1 + r1 * r1) / 3.);
+        assert!((c.supplied_energy() - expected).abs() <= 8. * f64::EPSILON * h);
         Ok(())
     }
 
