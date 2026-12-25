@@ -931,7 +931,6 @@ impl<const N: usize> HistoryRing<N> {
 struct HistoryTolerances {
     topology: Arc<()>,
     atol: f64,
-    chgtol: Option<f64>,
     entries: Vec<HistoryTolerance>,
 }
 
@@ -942,9 +941,26 @@ enum HistoryTolerance {
         absolute: f64,
         flow: f64,
         reference: f64,
-        chgtol: Option<f64>,
-        resolution: Option<f64>,
+        electrical: bool,
     },
+    Capacitor {
+        absolute: f64,
+        flow: f64,
+        reference: f64,
+        electrical: bool,
+        resolution: f64,
+    },
+}
+
+// CHGTOL is a single per-step rate floor for electrical slots. Keep its
+// multiply and divide in that order, including for nonuniform steps.
+#[derive(Clone, Copy)]
+struct HistoryRates {
+    h: f64,
+    rtol: f64,
+    switching: bool,
+    limit_bias: bool,
+    floor: Option<f64>,
 }
 
 impl HistoryTolerance {
@@ -959,58 +975,83 @@ impl HistoryTolerance {
         if c.integrator_storage(row) {
             return Self::Integrator(absolute);
         }
-        Self::Storage {
-            absolute,
-            flow: c.flow_atol(row),
-            chgtol: config.chgtol.filter(|_| Self::electrical(c, row)),
-            // At unit relative tolerance this returns the native/flux
-            // reference itself, or zero for an unfloored storage law.
-            reference: c.relative_storage_tolerance(row, 0., 1.),
-            resolution: cap.map(|cap| cap.abs() * config.atol),
-        }
-    }
-
-    fn rate(
-        &self,
-        h: f64,
-        charge: f64,
-        rate: f64,
-        rtol: f64,
-        switching: bool,
-        limit_bias: bool,
-    ) -> f64 {
-        match *self {
-            Self::Integrator(absolute) => absolute / h + rtol * (charge / h).max(rate),
+        let flow = c.flow_atol(row);
+        let electrical = Self::electrical(c, row);
+        // At unit relative tolerance this returns the native/flux
+        // reference itself, or zero for an unfloored storage law.
+        let reference = c.relative_storage_tolerance(row, 0., 1.);
+        if let Some(cap) = cap {
+            Self::Capacitor {
+                absolute,
+                flow,
+                reference,
+                electrical,
+                resolution: cap.abs() * config.atol,
+            }
+        } else {
             Self::Storage {
                 absolute,
                 flow,
                 reference,
-                chgtol,
+                electrical,
+            }
+        }
+    }
+
+    #[inline]
+    fn rate(&self, rates: HistoryRates, charge: f64, rate: f64) -> f64 {
+        let HistoryRates {
+            h,
+            rtol,
+            switching,
+            limit_bias,
+            floor,
+        } = rates;
+        let stored = |absolute: f64, reference: f64, q: f64| {
+            absolute + rtol * if reference > 0. { q.max(reference) } else { q }
+        };
+        let (tol, electrical) = match *self {
+            Self::Integrator(absolute) => return absolute / h + rtol * (charge / h).max(rate),
+            Self::Storage {
+                absolute,
+                flow,
+                reference,
+                electrical,
+            } => (
+                (flow + rtol * rate).max(stored(absolute, reference, charge) / h),
+                electrical,
+            ),
+            Self::Capacitor {
+                absolute,
+                flow,
+                reference,
+                electrical,
                 resolution,
             } => {
-                // CHGTOL is the minimum charge scale in SPICE's relative
-                // truncation test. Apply it after the DC bias limiter.
-                let floor = |tol: f64| chgtol.map_or(tol, |q| tol.max(rtol * q / h));
-                let stored =
-                    |q: f64| absolute + rtol * if reference > 0. { q.max(reference) } else { q };
-                let Some(resolution) = resolution else {
-                    return floor((flow + rtol * rate).max(stored(charge) / h));
-                };
                 // Limit current to C * VNTOL per step. Switching circuits
                 // also retain that absolute floor on a discharged branch.
                 let storage = if switching {
-                    stored(charge).max(absolute + resolution)
+                    stored(absolute, reference, charge).max(absolute + resolution)
                 } else {
-                    stored(charge.max(resolution.min(crate::circuit::SPICE_STORAGE_REFERENCE)))
+                    stored(
+                        absolute,
+                        reference,
+                        charge.max(resolution.min(crate::circuit::SPICE_STORAGE_REFERENCE)),
+                    )
                 };
                 let current = flow.min(resolution / h) + rtol * rate;
                 let tol = current.max(storage / h);
-                floor(if limit_bias {
+                let tol = if limit_bias {
                     tol.min(current + (resolution + absolute) / h)
                 } else {
                     tol
-                })
+                };
+                (tol, electrical)
             }
+        };
+        match floor {
+            Some(q) if electrical => tol.max(q),
+            _ => tol,
         }
     }
 }
@@ -1528,7 +1569,15 @@ fn measure_stencil<const DD3: bool, I: Iterator<Item = (LteScore, Differences)>>
     boundary: f64,
     abort_history: bool,
 ) -> Result<LteMeasurement> {
-    let range = |chunk| chunk * CHUNK_ROWS..rows.min((chunk + 1) * CHUNK_ROWS);
+    // Capacitor slots gather both voltages and have more divisions than
+    // local charge rows. Use smaller jobs on wide DD3 stencils so the last
+    // worker does not own an entire coarse block of expensive slots.
+    let grain = if DD3 && rows >= 4 * CHUNK_ROWS {
+        CHUNK_ROWS / 2
+    } else {
+        CHUNK_ROWS
+    };
+    let range = |chunk| chunk * grain..rows.min((chunk + 1) * grain);
     // Gear with live TRAL must enumerate *all* failed storage slots to
     // repair their histories. Other reduced charge stencils can retry on
     // the first decisive row, without running the ranking pass.
@@ -1539,22 +1588,25 @@ fn measure_stencil<const DD3: bool, I: Iterator<Item = (LteScore, Differences)>>
     let cutoff = 4. * boundary * mult;
     let early = abort_history && !scratch.track_tral;
     let scan = |range, out: &mut [Differences], row: &mut usize| {
-        *row = 0;
-        stencil(range)
-            .enumerate()
-            .try_fold(0_f64, |peak, (slot, ((kind, i, score), diff))| {
-                let score = if score.is_nan() { f64::INFINITY } else { score };
-                if early && score > cutoff && matches!(kind, LteKind::Charge) {
-                    return Break((i, score));
-                }
-                if DD3 {
-                    out[slot] = diff;
-                    if score > peak {
-                        *row = i;
+        let mut winner = 0;
+        let peak =
+            stencil(range)
+                .enumerate()
+                .try_fold(0_f64, |peak, (slot, ((kind, i, score), diff))| {
+                    let score = if score.is_nan() { f64::INFINITY } else { score };
+                    if early && score > cutoff && matches!(kind, LteKind::Charge) {
+                        return Break((i, score));
                     }
-                }
-                Continue(peak.max(score))
-            })
+                    if DD3 {
+                        out[slot] = diff;
+                        if score > peak {
+                            winner = i;
+                        }
+                    }
+                    Continue(peak.max(score))
+                });
+        *row = winner;
+        peak
     };
     let other = max_lte(extra.clone());
     let mut dominant = 0;
@@ -1565,13 +1617,13 @@ fn measure_stencil<const DD3: bool, I: Iterator<Item = (LteScore, Differences)>>
         scan(0..rows, &mut scratch.trial_dd3, &mut dominant)
     } else {
         let maxima = &mut scratch.maxima;
-        maxima.resize(rows.div_ceil(CHUNK_ROWS), Continue(0.));
+        maxima.resize(rows.div_ceil(grain), Continue(0.));
         if DD3 {
             scratch.peak_rows.resize(maxima.len(), 0);
             let jobs = maxima
                 .iter_mut()
                 .zip(&mut scratch.peak_rows)
-                .zip(scratch.trial_dd3.chunks_mut(CHUNK_ROWS));
+                .zip(scratch.trial_dd3.chunks_mut(grain));
             crate::linear::parallel_indexed_jobs(jobs, workers, |chunk, ((m, row), out)| {
                 *m = scan(range(chunk), out, row);
                 Ok(())
@@ -1622,7 +1674,12 @@ fn measure_stencil<const DD3: bool, I: Iterator<Item = (LteScore, Differences)>>
         local.failed_charge.clear();
         for ((kind, i, score), _) in stencil(range(chunk)) {
             let score = score / mult;
-            local.top[kind as usize].insert(i, score);
+            // Ties can still displace a larger index. NaNs outrank
+            // everything and TRAL must see failures outside the top five.
+            let top = &mut local.top[kind as usize];
+            if score.abs() >= top.entries[4].1 || score.is_nan() {
+                top.insert(i, score);
+            }
             // The diagnostic top five may omit other failed storage rows.
             if track_tral && matches!(kind, LteKind::Charge) && (score > boundary || score.is_nan())
             {
@@ -1632,7 +1689,7 @@ fn measure_stencil<const DD3: bool, I: Iterator<Item = (LteScore, Differences)>>
         Ok(())
     };
     let chunks = &mut scratch.rankings;
-    chunks.resize_with(rows.div_ceil(CHUNK_ROWS), LteRanking::default);
+    chunks.resize_with(rows.div_ceil(grain), LteRanking::default);
     if chunks.len() == 1 {
         rank(0, &mut chunks[0])?;
         groups = chunks[0].top;
@@ -2823,15 +2880,24 @@ impl Simulator {
         }
     }
 
+    fn history_rates(&self, h: f64) -> HistoryRates {
+        let rtol = self.config.rtol;
+        HistoryRates {
+            h,
+            rtol,
+            switching: self.adaptive_switching(),
+            limit_bias: self.limit_dc_bias(),
+            floor: self.config.chgtol.map(|q| rtol * q / h),
+        }
+    }
+
     fn dd3_scorer(
         &self,
         method: Method,
         restart: bool,
         [h, h1, h2]: [f64; 3],
     ) -> impl Fn(usize, [f64; 2], &HistoryTolerance, Differences) -> (LteScore, Differences) {
-        let limit_bias = self.limit_dc_bias();
-        let switching = self.adaptive_switching();
-        let rtol = self.config.rtol;
+        let rates = self.history_rates(h);
         let inv_h = interval_inverse(h);
         let inv_h01 = interval_inverse(h + h1);
         let inv_h012 = interval_inverse(h + h1 + h2);
@@ -2864,14 +2930,7 @@ impl Simulator {
             } else {
                 scale * inv_h012(dd0 - dd1).abs()
             };
-            let tol = tolerance.rate(
-                h,
-                last.abs().max(start.abs()),
-                d0.abs().max(d1.abs()),
-                rtol,
-                switching,
-                limit_bias,
-            );
+            let tol = tolerance.rate(rates, last.abs().max(start.abs()), d0.abs().max(d1.abs()));
             ((LteKind::Charge, i, defect / (trtol * tol)), [d0, dd0])
         }
     }
@@ -2919,12 +2978,9 @@ impl Simulator {
             _ => reference,
         };
         let cached = HistoryTolerance::new(c, row, cap, &self.config).rate(
-            h,
+            self.history_rates(h),
             charge,
             rate,
-            rtol,
-            self.adaptive_switching(),
-            self.limit_dc_bias(),
         );
         assert_eq!(cached.to_bits(), reference.to_bits());
         reference
@@ -3321,9 +3377,9 @@ impl Simulator {
                 *b += -f;
             }
             correct_midpoint(history);
-            let last = c.midpoint_state(trap(end, k, &mid, history)?);
+            let half = trap(end, k, &mid, history)?;
             c.recycle_solution(mid);
-            c.flow_into(end, &last, &mut scratch.residual)?;
+            let last = c.refined_flow(end, half, &mut scratch.residual)?;
             let flow = &scratch.residual.r;
             let confirmed = |i: usize| {
                 if let Some(tol) = diffusion_turn(i) {
@@ -3999,7 +4055,7 @@ impl Simulator {
 
     // Each lane owns both outputs. A veto discards the entire partial
     // prediction, just as in the serial pass, including the unfinished RHS.
-    fn prepare_parallel_trap(
+    fn prepare_parallel_history(
         &self,
         previous: &ChargeSample,
         dt: f64,
@@ -4065,28 +4121,41 @@ impl Simulator {
     ) {
         let prev_h = self.time - old.time;
         let first = &self.x;
+        let factor = 0.25 * h * (h / (h + prev_h));
+        let stop = start + mid.len();
+        let left = first[start..stop].as_chunks::<N>().0;
+        let right = last[start..stop].as_chunks::<N>().0;
+        let prior_x = old.x[start..stop].as_chunks::<N>().0;
         let steady = std::cell::OnceCell::new();
         for (block, out) in mid.as_chunks_mut::<N>().0.iter_mut().enumerate() {
             let base = start + block * N;
+            let (a, b, prev) = (&left[block], &right[block], &prior_x[block]);
             let mut delta = [0.; N];
             let mut prior = [0.; N];
             let mut correction = [0.; N];
             let mut turned = [false; N];
             for lane in 0..N {
-                let i = base + lane;
-                out[lane] = 0.5 * (first[i] + last[i]);
-                delta[lane] = last[i] - first[i];
-                prior[lane] = first[i] - old.x[i];
+                out[lane] = 0.5 * (a[lane] + b[lane]);
+                delta[lane] = b[lane] - a[lane];
+                prior[lane] = a[lane] - prev[lane];
                 turned[lane] = opposite_signs(delta[lane], prior[lane]);
                 let change = delta[lane] / h - prior[lane] / prev_h;
-                correction[lane] = 0.25 * h * (h / (h + prev_h)) * change;
+                correction[lane] = factor * change;
             }
             for lane in 0..N {
                 let i = base + lane;
                 let (d, prev, turn, corr) =
                     (delta[lane], prior[lane], turned[lane], correction[lane]);
+                let limit = 0.25 * d.abs();
                 let mut coupled = false;
                 if i < floors.len() {
+                    // Neither kind of turn can pass below the absolute
+                    // floor. In-range curvature needs no plate lookup.
+                    if (d.abs() <= floors[i]) & (corr.abs() <= limit) {
+                        candidates[i - start] = 0;
+                        out[lane] -= corr;
+                        continue;
+                    }
                     let j = plate[i];
                     coupled = j != i && last[j] != first[j];
                     let tol = floors[i] + self.config.rtol * first[i].abs();
@@ -4096,7 +4165,6 @@ impl Simulator {
                         turn_candidate(d, floors[i], turn, self.accepted.qdot[i], fe[i])
                     };
                 }
-                let limit = 0.25 * d.abs();
                 let settling = || match kinds[i] {
                     MidpointRow::Differential => {
                         !self.circuit.coupled_charge(i, first, last)
@@ -4322,7 +4390,7 @@ impl Simulator {
             time: end,
             x: self.x.clone(),
             circuit: self.circuit.clone(),
-            q: endpoint.charge.clone().into(),
+            q: endpoint.charge.accepted(&mut self.scratch.charge),
             qdot: endpoint.flow.iter().map(|f| -f).collect(),
         };
         Ok(step)
@@ -4420,6 +4488,12 @@ impl Simulator {
         // Release a rejected trial before reduced Newton chooses an LTE
         // buffer. Accepted history and snapshots keep their own references.
         scratch.endpoint.native_truncation = None;
+        if matches!(
+            scratch.endpoint.charge,
+            crate::circuit::EndpointCharge::Merged(_)
+        ) {
+            scratch.endpoint.charge = Default::default();
+        }
         let t = self.time;
         let h = end - t;
         let incoming = self.circuit.before_source_jump(t, end);
@@ -4739,13 +4813,14 @@ impl Simulator {
                     && !release_ic
                     && !corner
                     && c.factor_reusable(t, tm)
-                    && guess.is_none_or(|x| {
-                        x.iter()
-                            .zip(first.iter())
-                            .all(|(a, b)| (a - b).abs() <= 0.01)
-                    })
                 {
-                    c.arm_stage_tangent();
+                    c.arm_stage_tangent_if(|| {
+                        guess.is_none_or(|x| {
+                            x.iter()
+                                .zip(first.iter())
+                                .all(|(a, b)| (a - b).abs() <= 0.01)
+                        })
+                    });
                 }
                 let (mid, report) = stage(
                     Intermediate,
@@ -4870,8 +4945,7 @@ impl Simulator {
                                 && c.pure_osdi_transient()
                                 && match c.reduced_preset {
                                     Some(crate::ReducedPreset::Ax) => {
-                                        spice
-                                            && self.config.method == Method::SpiceTrap
+                                        self.config.method == Method::SpiceTrap
                                             && self.reduced_step_control()
                                     }
                                     Some(crate::ReducedPreset::Mx { .. }) => {
@@ -4881,23 +4955,34 @@ impl Simulator {
                                 }
                         });
                         let parallel = predicted.filter(|_| {
-                            spice
-                                && !restart
+                            !restart
                                 && prediction == Prediction::History
-                                && !algebraic.is_empty()
                                 && self.config.osdi_workers > 1
                                 && if fused.is_some() {
-                                    q.len() >= 2 * CHUNK_ROWS
+                                    (!spice || !algebraic.is_empty()) && q.len() >= 2 * CHUNK_ROWS
                                 } else {
-                                    !c.traits().osdi
+                                    spice
+                                        && !algebraic.is_empty()
+                                        && !c.traits().osdi
                                         && !self.bdf_predictor()
                                         && self.config.reduced_newton
                                         && q.len() >= 8 * CHUNK_ROWS
                                 }
                         });
-                        let (k, history) = if let Some(old) = parallel {
+                        let (k, history) = if let Some(old) = parallel.filter(|_| !spice) {
+                            let (k, back) = gear_coefficients(h, t - old.time);
+                            self.prepare_parallel_history(
+                                old,
+                                h,
+                                true,
+                                (&mut scratch.history, &mut scratch.bias),
+                                &mut scratch.prediction_ranges,
+                                |i| k * q[i] + back * (q[i] - old.q[i]),
+                            )?;
+                            (k, scratch.history.as_mut_slice())
+                        } else if let Some(old) = parallel {
                             let k = 2. / h;
-                            self.prepare_parallel_trap(
+                            self.prepare_parallel_history(
                                 old,
                                 h,
                                 fused.is_some(),
@@ -4950,13 +5035,14 @@ impl Simulator {
                             && !restart
                             && !release_ic
                             && c.factor_reusable(t, end)
-                            && guess.is_none_or(|x| {
-                                x.iter()
-                                    .zip(self.x.iter())
-                                    .all(|(a, b)| (a - b).abs() <= 0.01)
-                            })
                         {
-                            c.arm_stage_tangent();
+                            c.arm_stage_tangent_if(|| {
+                                guess.is_none_or(|x| {
+                                    x.iter()
+                                        .zip(self.x.iter())
+                                        .all(|(a, b)| (a - b).abs() <= 0.01)
+                                })
+                            });
                         }
                         stage(
                             Endpoint,
@@ -5090,8 +5176,9 @@ impl Simulator {
         if let Some(plan) = linear_charge {
             let _copy = Other::EndpointCopy.enter();
             let empty = std::iter::empty::<f64>().sum();
-            endpoint.charge.resize(last.len(), empty);
-            plan.map_into(&last, &mut endpoint.charge, empty, |_, q| q)?;
+            let charge = endpoint.charge.buffer();
+            charge.resize(last.len(), empty);
+            plan.map_into(&last, charge, empty, |_, q| q)?;
             // Preserve a sampled midpoint and evaluate every flow row.
             std::mem::swap(&mut endpoint.flow, &mut scratch.residual.r);
             let bound = c.flow_into(end, &last, &mut scratch.residual);
@@ -5287,10 +5374,9 @@ impl Simulator {
             // when the driving state is a linear phase ramp. Monitor the
             // area between its dense quadratic and chord over a max step.
             let outputs = (spice && previous.is_some() && self.control_feedback())
-                .then_some(0..c.physical_unknowns())
+                .then(|| c.feedback_rows().iter().copied())
                 .into_iter()
                 .flatten()
-                .filter(|&i| !c.differential(i) && !c.source_branch(i))
                 .map(|i| {
                     let bend = (mid[i] - 0.5 * (first[i] + last[i])).abs();
                     let tol = c.state_atol(i, self.config.atol)
@@ -5352,7 +5438,6 @@ impl Simulator {
                     let plan = c.history_lte();
                     let split = plan.rows.len();
                     let atol = self.config.atol;
-                    let chgtol = self.config.chgtol;
                     let cache = &mut scratch.history_tolerances;
                     if cache
                         .as_ref()
@@ -5361,17 +5446,10 @@ impl Simulator {
                         scratch.accepted_dd3.clear();
                     }
                     let tolerances = match cache {
-                        Some(t)
-                            if Arc::ptr_eq(&t.topology, &c.topology)
-                                && t.atol == atol
-                                && t.chgtol == chgtol =>
-                        {
-                            t
-                        }
+                        Some(t) if Arc::ptr_eq(&t.topology, &c.topology) && t.atol == atol => t,
                         _ => cache.insert(HistoryTolerances {
                             topology: c.topology.clone(),
                             atol,
-                            chgtol,
                             entries: plan
                                 .rows
                                 .iter()
@@ -6052,7 +6130,7 @@ impl Simulator {
                 .is_some_and(|image| Arc::strong_count(image) == 2)
         {
             self.accepted.native = None;
-            self.accepted.native = self.circuit.native_snapshot();
+            self.accepted.native = self.circuit.capture_native(true);
         }
         Ok(())
     }
@@ -7014,9 +7092,7 @@ impl Simulator {
             // final landing needs immutable charge and rate histories.
             let sampling = Other::EndpointSample.enter();
             let endpoint = &mut scratch.endpoint;
-            let q = scratch.charge.write(endpoint.charge.len(), |q| {
-                q.copy_from_slice(&endpoint.charge);
-            });
+            let q = endpoint.charge.accepted(&mut scratch.charge);
             let qdot = scratch.rate.write(endpoint.flow.len(), |rate| {
                 for (d, f) in rate.iter_mut().zip(&endpoint.flow) {
                     *d = -*f;
@@ -7541,6 +7617,61 @@ mod ax_tests {
     use crate::{CircuitBuilder, ReducedPreset, Source, GROUND};
 
     #[test]
+    fn wide_dd3_keeps_peak_ties_and_all_tral_failures_in_stencil_order() -> Result<()> {
+        let rows = 24_324;
+        // Different capacitors can name the same storage row. The first
+        // maximum controls the step, while diagnostics sort ties by row.
+        let stencil = |range: Range<usize>| {
+            range.map(|slot| {
+                let i = (rows - slot) % 521;
+                let score = match slot {
+                    1023 | 1024 | 24_323 => f64::NAN,
+                    _ if slot % 79 == 0 => 2.,
+                    _ => 0.125,
+                };
+                ((LteKind::Charge, i, score), [slot as f64, -0.])
+            })
+        };
+        let mut top = TopFive::default();
+        let mut failed = Vec::new();
+        for ((_, i, score), _) in stencil(0..rows) {
+            top.insert(i, score);
+            if score.is_nan() || score > 1. {
+                failed.push(i);
+            }
+        }
+        for workers in [1, 4, 8, 20] {
+            let mut scratch = LteScratch {
+                track_tral: true,
+                ..Default::default()
+            };
+            let (_, failure) = measure_stencil::<true, _>(
+                &mut scratch,
+                rows,
+                workers,
+                stencil,
+                std::iter::empty(),
+                1.,
+                true,
+            )?;
+            assert_eq!(
+                scratch.history_peak,
+                Some(((rows - 1023) % 521, f64::INFINITY))
+            );
+            assert_eq!(
+                failure.unwrap()[LteKind::Charge as usize].entries,
+                top.entries
+            );
+            assert!(scratch
+                .rankings
+                .iter()
+                .flat_map(|r| &r.failed_charge)
+                .eq(&failed));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ax_clamps_only_the_fast_secant_then_limits_across_chunks() -> Result<()> {
         let mut b = CircuitBuilder::with_mock_resistor()?;
         let p = b.node("clock");
@@ -7593,7 +7724,7 @@ mod ax_tests {
             }
             sim.controller.charge_history.push(old);
             sim.controller.charge_history.push(recent.clone());
-            sim.prepare_parallel_trap(
+            sim.prepare_parallel_history(
                 &recent,
                 1.,
                 true,
