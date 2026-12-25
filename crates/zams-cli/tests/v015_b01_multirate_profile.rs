@@ -14,6 +14,14 @@ const B01_STOP: f64 = 976.5625e-9;
 // Mirror the private MX defaults in sim::run. In particular, folding, TICER
 // and coupling-cap lumping must happen before building the CCC plan.
 fn mx_deck(path: &Path, osdi: &Path) -> Result<deck::LoadedDeck> {
+    mx_deck_with_probes(path, osdi, &[])
+}
+
+fn mx_deck_with_probes(
+    path: &Path,
+    osdi: &Path,
+    probes: &[deck::Probe],
+) -> Result<deck::LoadedDeck> {
     let flags = BTreeMap::from([
         (
             "--osdi".into(),
@@ -27,7 +35,7 @@ fn mx_deck(path: &Path, osdi: &Path) -> Result<deck::LoadedDeck> {
     assert_eq!(plan.template.point_count(), 1);
     let outputs = sim::control::requests(&cards, &flags)?;
     options.enable_mx_lumping(true, false);
-    options.protect_outputs(&[], !outputs.requests.is_empty());
+    options.protect_outputs(probes, probes.is_empty() && !outputs.requests.is_empty());
     plan.template.enable_optimizations(options)?;
     let mut deck = plan.point(0, &plan.models)?;
     deck.options.insert("v_bypass".into(), "1e-4".into());

@@ -824,17 +824,23 @@ macro_rules! b01_live {
                 eprintln!("optional B01 inputs absent");
                 return Ok(());
             }
+            // Protect the same pins we sample before MX can lump their coupling
+            // capacitors, just as sim does for explicit voltage probes.
+            let mut names: Vec<_> = (0..11).map(|i| format!("d{i}")).collect();
+            names.extend(["dv", "xdut.cdacn/topn", "xdut.cdacp/topp"].map(String::from));
+            let probes: Vec<_> = names.iter().cloned().map(deck::Probe::Voltage).collect();
             let run = |preset: &str, workers: usize, all_bits: bool| -> Result<_> {
                 let mx = preset != "ax";
                 let deck = if mx {
-                    mx_deck(&path, &osdi)?
+                    mx_deck_with_probes(&path, &osdi, &probes)?
                 } else {
                     let flags = BTreeMap::from([
                         ("--osdi".into(), osdi.to_string_lossy().into_owned()),
                         ("--threads".into(), WORKERS.to_string()),
                     ]);
                     let (cards, parasitics) = deck::load_inputs(&path, &flags, false, Some("tran"))?;
-                    let options = front::TransientOptions::new(true, None, WORKERS, parasitics.clone());
+                    let mut options = front::TransientOptions::new(true, None, WORKERS, parasitics.clone());
+                    options.protect_outputs(&probes, false);
                     let mut plan = deck::DeckPlan::new(&cards, &flags, parasitics)?;
                     plan.template.enable_optimizations(options)?;
                     let mut d = plan.point(0, &plan.models)?;
@@ -870,8 +876,7 @@ macro_rules! b01_live {
                     zams_api::AdapterMode::Ax
                 })?;
                 let rail = c.node("vddd").unwrap();
-                let mut rows: Vec<_> = (0..11).map(|i| c.node(&format!("d{i}")).unwrap()).collect();
-                rows.extend(["dv", "xdut.cdacn/topn", "xdut.cdacp/topp"].map(|s| c.node(s).unwrap()));
+                let rows: Vec<_> = names.iter().map(|name| c.node(name).unwrap()).collect();
                 let plan = c.ccc_plan()?.stats();
                 eprintln!("B01 {preset} {workers}T {plan:?}");
                 if mx {
