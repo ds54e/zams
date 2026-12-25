@@ -309,6 +309,34 @@ fn worker_count_and_output_names_do_not_change_any_bytes() {
 }
 
 #[test]
+fn spice_ground_aliases_preserve_rc_shunts() {
+    let b = Bench::new();
+    let export = |r_ground: &str, c_ground: &str| {
+        b.deck(&format!(
+            "R1 pin mid 20\nR2 mid {r_ground} 80\nC1 {c_ground} mid 10p"
+        ));
+        let json = b.ok(&[
+            "pdk",
+            "rc",
+            "--netlist",
+            "case.sp",
+            "--ports",
+            "pin",
+            "--subckt-out",
+            "load.subckt",
+            "--touchstone-out",
+            "load.s1p",
+            "--json",
+        ]);
+        assert_eq!(certificate(&json)["dc_open"], "false");
+        (b.text("load.subckt"), b.text("load.s1p"), json)
+    };
+    let reference = export("0", "0");
+    assert_eq!(export("gnd", "GND"), reference);
+    assert_eq!(export("GnD", "0"), reference);
+}
+
+#[test]
 fn shunt_free_tee_and_mesh_preserve_the_dc_open_exactly() {
     let b = Bench::new();
     let tee = "*|DSPF 1.0\n.subckt tee pin ret\nR1 pin x 330\nR2 x a 180\nR3 x b 110\nC1 b ret 40f\n*|GROUND_NET ret\n.ends\n";
@@ -452,6 +480,7 @@ fn invalid_inputs_or_failed_certificates_preserve_both_destinations() {
     for (ports, reason) in [
         ("p,P", "duplicate"),
         ("p,0", "ground"),
+        ("p,GnD", "ground"),
         ("ghost", "unknown"),
     ] {
         reject("", ports, &[], 3, reason);

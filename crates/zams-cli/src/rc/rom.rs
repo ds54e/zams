@@ -24,7 +24,7 @@ pub(super) const HELP: &str = "Certified passive RC macromodel
 Use a flat literal RC SPICE deck, DSPF or SPEF. Mark SPICE titles with * or .title.
 List 1 to 64 distinct non-ground nodes in pin order (p1 through pN, also S order).
 At least one internal node is required. Each internal node needs a DC path to
-a port or ground. Ports may be open at DC. Use node 0 as the common reference.
+a port or ground. Ports may be open at DC. Use 0 or gnd as the common reference.
 
   --name NAME          SPICE subcircuit name (default rc_rom)
   --fmax HZ            Certify from DC through this frequency (default 1G)
@@ -50,14 +50,17 @@ const SIGMA_TOL: f64 = 1e-12;
 // a fictitious shunt. Sum the stamped couplings with compensation, keeping
 // physical shunts separate so none can be mistaken for row roundoff.
 fn stamp_diagonals(net: &Network, circuit: &Circuit, g: &mut Matrix, c: &mut Matrix) -> Result<()> {
-    let ground = net.names.get("0").copied();
+    // Match CircuitBuilder even when the two ground spellings have distinct IDs.
+    let zero = net.names.get("0").copied();
+    let gnd = net.names.get("gnd").copied();
+    let is_ground = |id| Some(id) == zero || Some(id) == gnd;
     for (kind, branches, matrix) in [("R", &net.resistors, g), ("C", &net.capacitors, c)] {
         let mut shunts = vec![(0., None); matrix.dim()];
         for &(p, n, value) in branches {
-            if p == n || value == 0. || (Some(p) != ground && Some(n) != ground) {
+            if value == 0. || is_ground(p) == is_ground(n) {
                 continue;
             }
-            let id = if Some(p) == ground { n } else { p };
+            let id = if is_ground(p) { n } else { p };
             let node = circuit
                 .node(net.names.name(id))
                 .ok_or("missing RC shunt node")?;
@@ -87,6 +90,27 @@ fn stamp_diagonals(net: &Network, circuit: &Circuit, g: &mut Matrix, c: &mut Mat
             matrix.add(i, i, (off + shunt) - matrix.get(i, i));
         }
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn shunts_survive_distinct_ground_ids() -> Result<()> {
+    // Exercise the diagonal rebuild without the importer's ground folding.
+    let mut net = Network::default();
+    let pin = net.intern("pin")?;
+    let gnd = net.intern("GND")?;
+    let zero = net.intern("0")?;
+    net.add(true, pin, gnd, 64.)?;
+    net.add(true, zero, pin, 32.)?;
+    net.add(false, gnd, pin, 1e-12)?;
+    let mut builder = CircuitBuilder::new();
+    net.stamp(&mut builder);
+    let circuit = builder.build()?;
+    let (mut g, mut c) = circuit.jacobians(0., &circuit.initial())?;
+    stamp_diagonals(&net, &circuit, &mut g, &mut c)?;
+    assert_eq!(g.get(0, 0), 3. / 64.);
+    assert_eq!(c.get(0, 0), 1e-12);
     Ok(())
 }
 
