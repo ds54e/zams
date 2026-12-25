@@ -401,12 +401,13 @@ pub(super) fn expression(s: &str) -> Result<String> {
 // literal conversion and operator grouping. The scalar grammar rejects @.
 const PROBE_ARGS: &str = "(@)";
 
-fn behavior_expression(s: &str) -> Result<String> {
+// Return the normalized law and whether it reads a voltage or current probe.
+pub(super) fn behavior_expression(s: &str) -> Result<(String, bool)> {
     let mut probes = Vec::new();
     let normalized = normalize_literals(s, Some(&mut probes))?;
     let grouped = zams_solve::expr::spectre_grouping(normalized);
     if probes.is_empty() {
-        return Ok(grouped);
+        return Ok((grouped, false));
     }
     let mut rest = grouped.as_str();
     let mut out = String::with_capacity(s.len());
@@ -419,7 +420,7 @@ fn behavior_expression(s: &str) -> Result<String> {
         rest = tail;
     }
     out.push_str(rest);
-    Ok(out)
+    Ok((out, true))
 }
 
 // Only convert numeric literals. Keep identifiers with embedded digits intact.
@@ -2131,7 +2132,7 @@ pub(super) fn behavior(text: &str, declared: impl Fn(&str) -> bool) -> Result<Op
         ("bsource", [a, b]) => {
             let kind = if p.contains("v") { "v" } else { "i" };
             let expr = p.raw(kind)?;
-            let expr = behavior_expression(expr.trim_matches(['"', '\'', '{', '}']))?;
+            let (expr, _) = behavior_expression(expr.trim_matches(['"', '\'', '{', '}']))?;
             format!("{name} {a} {b} {kind}={{{expr}}}")
         }
         ("relay", [a, b, c, d]) => {

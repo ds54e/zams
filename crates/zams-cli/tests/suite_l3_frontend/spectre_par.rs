@@ -3714,6 +3714,76 @@ simulator lang=spice
 }
 
 #[test]
+fn bsource_functions_evaluate_probes_for_voltage_and_current() {
+    for (law, expected) in [
+        ("max(v(in), 1)", 1.),
+        ("min(v(in), 0.5)", 0.5),
+        ("min(v(a), v(b))", 0.25),
+        ("abs(v(in)-1)", 0.25),
+        ("tanh(v(in)*5)", 3.75_f64.tanh()),
+        ("pow(v(in), 2)", 0.5625),
+        ("max(abs(v(in)-1), min(v(a, b), v(in)))", 0.75),
+        ("min(2, 1) + MAX (V (in), 0.5) + pow(2, 2)", 5.75),
+    ] {
+        let deck = format!(
+            "simulator lang=spectre
+vin (in 0) vsource dc=0.75
+va (a 0) vsource dc=1.5
+vb (b 0) vsource dc=0.25
+b1 (out 0) bsource v={law}
+b2 (0 load) bsource i={law}
+r (load 0) resistor r=1"
+        );
+        for probe in ["v(out)", "v(load)"] {
+            let csv = success(run("dc", &deck, &["--probe", probe]));
+            let value = csv.lines().nth(1).unwrap().parse::<f64>().unwrap();
+            assert!((value - expected).abs() < 1e-12, "{law}: {csv}");
+        }
+    }
+}
+
+#[test]
+fn bsource_probes_survive_sampling_and_parameter_sweeps() {
+    // The resistor forces scalar binding even when the behavioral law is deferred.
+    let deck = "simulator lang=spectre
+parameters gain=2
+V1 (1 0) vsource dc=0.5
+R1 (1 0) resistor r=max(1, 2)
+b1 (out 0) bsource v={max(v(1)*gain*1M, -I(V1)*1M)}
+s sweep param=gain values=[0 1] {
+run dc
+}";
+    assert_eq!(
+        success(run("dc", deck, &["--probe", "v(out)"])),
+        "gain,v(out)\n0,250000\n1,500000\n"
+    );
+}
+
+#[test]
+fn bsource_functions_keep_syntax_and_scalar_diagnostics() {
+    for (card, error) in [
+        (
+            "b1 (out 0) bsource v=max(v(in), )",
+            "expected expression near \")\"",
+        ),
+        (
+            "b1 (out 0) bsource i=min(v(in), 1meg)",
+            "unsupported Spectre scale factor meg",
+        ),
+        (
+            "bsource (out 0) vsource dc=max(v(in), 1)",
+            "expected constant expression",
+        ),
+    ] {
+        assert_dc_error(
+            &format!("simulator lang=spectre\nvin (in 0) vsource dc=1\n{card}"),
+            3,
+            error,
+        );
+    }
+}
+
+#[test]
 fn binary_functions_bind_parameters_and_preserve_nested_coefficient_commas() {
     let deck = "simulator lang=spectre
 parameters x=2 p=pow(2,3)

@@ -29,7 +29,10 @@ Spectre `save *` selects node voltages. Use `save drive:p` or `save drive:1`
 for a source current. Options include `save=selected|all|allpub`,
 `currents=all|none` and geometry `scale`. Positive, finite `pivrel` and
 `rforce` produce warnings. Behavioral sources accept `bsource v=` or
-`i=` expressions. A four-terminal `relay` varies conductance smoothly
+`i=` expressions with voltage and current probes. For example,
+`b1 (out 0) bsource v=max(v(in), 1)` follows the input voltage above
+1 V and holds the output at 1 V below that threshold.
+A four-terminal `relay` varies conductance smoothly
 between `vt1` and `vt2`. For binary stimuli use, for example,
 `type=prbs period=1n order=7 seed=1 nbits=127` on a source. The pattern
 repeats every `nbits` bits through the end of the transient. By default,

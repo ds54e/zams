@@ -22,6 +22,20 @@ pub(super) fn parameters(fields: &[&str]) -> Result<String> {
     Ok(format!(".param {}", Params::read(fields)?.render(false)?))
 }
 
+// Only a single voltage or current law can defer probe evaluation. Keep
+// malformed cards and other device arguments on their usual diagnostic path.
+fn bsource_law(text: &str) -> Result<bool> {
+    if !text.contains("bsource") {
+        return Ok(false);
+    }
+    let words = fields(text)?;
+    let [_, pins, "bsource", rest @ ..] = words.as_slice() else {
+        return Ok(false);
+    };
+    Ok(front::terminal_fields(pins).count() == 2
+        && Params::read(rest).is_ok_and(|p| p.0.len() == 1 && (p.contains("v") || p.contains("i"))))
+}
+
 // Only inspect assignment values. Parentheses in the instance header
 // contain pins, and quoted parameter strings are opaque.
 fn binary_calls(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
@@ -397,14 +411,27 @@ impl<'a> Replay<'a> {
             }
         }
         if !line.spice {
+            let bsource = bsource_law(&line.text)?;
             let mut last = 0;
             for range in binary_calls(&line.text) {
+                let call = &line.text[range.clone()];
+                let expr = if bsource {
+                    let (expr, has_probe) = super::front::behavior_expression(call)?;
+                    if has_probe {
+                        // Check the original call for located syntax errors, but leave
+                        // its probes and enclosing function for behavioral evaluation.
+                        crate::expr::Expr::parse_live(&expr, false)?;
+                        continue;
+                    }
+                    expr
+                } else {
+                    super::front::expression(call)?
+                };
                 if last == 0 {
                     marker.push(' ');
                 }
                 marker.push_str(&line.text[last..range.start]);
                 last = range.end;
-                let expr = super::front::expression(&line.text[range])?;
                 let value = front::bound_value(&expr, env)?;
                 marker.push_str(&format!("({value:e})"));
             }
