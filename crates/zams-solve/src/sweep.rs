@@ -748,6 +748,43 @@ impl Circuit {
         Ok(point)
     }
 
+    /// Return independent source-corner results in row order. Each column
+    /// replaces one named constant source, in per-copy units. Key Monte Carlo
+    /// draws by the supplied row index. Use one solver worker in the callback,
+    /// e.g. for an AC projection or a new transient simulator.
+    pub fn map_source_sweep<const N: usize, T: Send>(
+        &self,
+        names: [&str; N],
+        rows: &[[f64; N]],
+        workers: usize,
+        evaluate: impl Fn(&Circuit, usize) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let reusable = !self.traits().osdi && self.switches.is_empty() && !self.has_delay_history();
+        crate::BranchPool::map_sweep(
+            rows.len(),
+            workers,
+            || Ok(None::<Circuit>),
+            |lane, index| {
+                let edits: [_; N] = std::array::from_fn(|j| (names[j], rows[index][j]));
+                // Only reuse a private workspace. A callback can retain a
+                // clone of its point, including its workspace and caches.
+                let worker = match lane {
+                    Some(c) if reusable && Arc::strong_count(&c.workspace) == 1 => {
+                        c.reset_trial_caches(false);
+                        c.workspace.lock().unwrap().sparse = Default::default();
+                        for (name, value) in edits {
+                            c.replace_sweep_source(name, value)?;
+                        }
+                        c
+                    }
+                    _ => lane.insert(self.sweep_worker(&edits, &[])?),
+                };
+                worker.set_osdi_workers(1);
+                evaluate(worker, index)
+            },
+        )
+    }
+
     pub(crate) fn cold_source_point(
         &self,
         lane: &mut Option<Self>,
@@ -755,7 +792,12 @@ impl Circuit {
         value: f64,
         backend: &Backend,
     ) -> Result<Vec<f64>> {
+        // An independent DC draw always starts cold. On fixed linear
+        // circuits only the RHS changes. After the first card validates
+        // the edit, use the sweep's checked LU cache for subsequent draws.
+        let fixed = self.fixed_dc_matrix();
         let worker = match lane {
+            Some(worker) if fixed => worker,
             Some(worker)
                 if !self.traits().osdi && self.switches.is_empty() && !self.has_delay_history() =>
             {
@@ -776,13 +818,18 @@ impl Circuit {
                 lane.insert(worker)
             }
         };
-        worker.operating_point(None, None, backend)
+        worker.operating_point(None, fixed.then_some((source, value)), backend)
+    }
+
+    fn fixed_dc_matrix(&self) -> bool {
+        !self.traits().nonlinear() && self.is_purely_linear_for_lu_reuse()
     }
 
     pub(super) fn sweep_source(&self, name: &str) -> Result<super::NamedSource> {
         self.core
             .named_sources
-            .get(&name.to_ascii_lowercase())
+            .get(name)
+            .or_else(|| self.core.named_sources.get(&name.to_ascii_lowercase()))
             .copied()
             .ok_or_else(|| {
                 if self.branch(name).is_some() {
@@ -934,6 +981,22 @@ impl Circuit {
         prev_bias: Option<f64>,
         scratch: &mut DcScratch,
     ) -> Result<Vec<f64>> {
+        // The first point already proved the DC reference for this fixed
+        // topology. Keep the same Newton solve, rank and physical residual
+        // checks without rebuilding connected components on every RHS.
+        if !terms.cold_init
+            && self.fixed_dc_matrix()
+            && self.doctor.is_none()
+            && self.dcop_cache.is_none()
+        {
+            #[cfg(any(test, feature = "profiling-counters"))]
+            let _profile = self.profile_dc();
+            self.workspace.lock().unwrap().dc_stats = Default::default();
+            if let Ok(x) = self.dc_newton(0., guess, backend, terms, &AtomicBool::new(false)) {
+                return Ok(x);
+            }
+            // Let the ordinary path diagnose a failed solve.
+        }
         // Try one direct solve before continuation. An overshoot must not
         // change the limiter history used by the last accepted bias.
         let predicted = match seed {
