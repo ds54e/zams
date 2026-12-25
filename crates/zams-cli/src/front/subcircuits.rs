@@ -151,9 +151,7 @@ pub(crate) fn global_node_devices<'a>(
     let declares = |line: &SpiceLine| {
         let (cmd, args) = split(&line.text);
         cmd.eq_ignore_ascii_case(".global")
-            && args
-                .split_whitespace()
-                .any(|name| name.eq_ignore_ascii_case(node))
+            && global_names(args).any(|name| name.eq_ignore_ascii_case(node))
     };
     if !lines.iter().any(declares) {
         return Ok(GlobalDevices::default());
@@ -521,6 +519,95 @@ mod tests {
         Ok(Template::new(&cards, 0)?
             .elaborate(0, &mut BTreeSet::new())?
             .0)
+    }
+
+    #[test]
+    fn comma_separated_globals_match_reachable_subcircuit_devices() -> Result<()> {
+        for (card, names) in [
+            (".global Rail,V.DD", ["rail", "v.dd"]),
+            (".global a, b", ["a", "b"]),
+            (".global a ,b", ["a", "b"]),
+            (".GLOBAL ,0,,a, Gnd, b,", ["a", "b"]),
+        ] {
+            let resistor = format!("R1 {} {} 1k", names[0], names[1]);
+            let lines =
+                [card, ".subckt cell p", &resistor, ".ends", "X1 in cell"].map(|text| SpiceLine {
+                    text: text.into(),
+                    source: None,
+                });
+            assert_eq!(
+                global_nodes(&lines),
+                BTreeSet::from(names.map(String::from))
+            );
+            for name in names {
+                let found = global_node_devices(&lines, name)?;
+                assert_eq!(found.devices.len(), 1, "{card}: {name}");
+                assert_eq!(found.devices[0].1.text, resistor);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vbic_uses_mfactor_for_device_and_inherited_copies() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("vbic.sp");
+        std::fs::write(
+            &path,
+            "parallel VBIC devices
+.model dut VBiC13_4T
+N1 c b 0 0 dut m=2
+.subckt cell c b
+N2 c b 0 0 dut m=1
+.ends
+X1 c b cell m=3",
+        )?;
+        let deck = elaborate(&path)?;
+        let [direct, nested] = deck.elements() else {
+            panic!("expected two VBIC devices")
+        };
+        for (device, copies) in [(direct, 2.), (nested, 3.)] {
+            assert_eq!(device.args[..2], ["dut", "$mfactor"]);
+            assert_eq!(device.args[2].parse::<f64>()?, copies);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn routed_vbic_keeps_area_separate_from_explicit_copies() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("bipolar.sp");
+        std::fs::write(
+            &path,
+            "routed VBIC
+.model dut npn level=8
+.subckt cell c b
+Q1 c b 0 0 dut dtemp=0 m=1
+Q2 (c b 0 0) dut 2 M=2
+.model dut npn level=9
+.ends
+X1 c b cell m=3
+Q3 c b 0 0 dut m=2",
+        )?;
+        let deck = elaborate(&path)?;
+        let params = |name| -> Result<Env> {
+            let device = deck.elements().iter().find(|e| e.name == name).unwrap();
+            device.args[1..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[k, v]| Ok((k.clone(), v.parse()?)))
+                .collect()
+        };
+        let q1 = params("x1.nq1")?;
+        assert_eq!(q1["$mfactor"], 3.);
+        assert!(!q1.contains_key("m"));
+        let q2 = params("x1.nq2")?;
+        assert_eq!((q2["$mfactor"], q2["m"]), (6., 2.));
+        let q3 = params("nq3")?;
+        assert_eq!(q3["m"], 2.);
+        assert!(!q3.contains_key("$mfactor"));
+        Ok(())
     }
 
     fn check_error(body: &str, line: usize, reason: &str) -> Result<()> {

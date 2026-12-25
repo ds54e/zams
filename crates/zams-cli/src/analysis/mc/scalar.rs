@@ -3,6 +3,13 @@ use super::*;
 use crate::measure::Reading;
 use zams_solve::{AcSweep, Node};
 
+// Most trials are fully specified by their run number. An explicit source
+// draw or a study's latent coordinates must also follow every rebuilt point.
+pub(in crate::analysis) enum TrialOverride<'a> {
+    Source((&'a str, f64)),
+    Latent(&'a crate::front::DrawLedger),
+}
+
 pub(in crate::analysis) struct ScalarRequest<'a> {
     analysis: &'a str,
     flags: &'a Flags,
@@ -195,7 +202,7 @@ impl<'a> ScalarRequest<'a> {
         mut c: Circuit,
         (nodes, mut measures): (Vec<Node>, Vec<Reading>),
         run: u64,
-        bias: Option<(&str, f64)>,
+        draw: Option<TrialOverride>,
         counters: &mut Option<PhaseCounters>,
     ) -> Result<Vec<Option<f64>>> {
         if let Some((reference, maximum)) = self.oscillator {
@@ -238,6 +245,10 @@ impl<'a> ScalarRequest<'a> {
             c.set_osdi_workers(1);
             return grid.sample(deck, &c, &nodes, counters.as_mut());
         }
+        let bias = match draw {
+            Some(TrialOverride::Source(bias)) => Some(bias),
+            _ => None,
+        };
         let mut probes = vec![None; nodes.len()];
         if let Some((plan, axis, range)) = &self.rebuilt {
             let cache = crate::deck::ModelCache::default();
@@ -259,7 +270,10 @@ impl<'a> ScalarRequest<'a> {
             };
             sample(deck, &mut c, &nodes)?;
             for index in range.clone().skip(1) {
-                let point = plan.study_trial(index, run, self.params, &cache)?;
+                let point = match draw {
+                    Some(TrialOverride::Latent(ledger)) => plan.latent_trial(index, ledger)?,
+                    _ => plan.study_trial(index, run, self.params, &cache)?,
+                };
                 if point.inputs != deck.inputs || point.libraries != deck.libraries {
                     return Err("DC sweep changed input dependencies".into());
                 }

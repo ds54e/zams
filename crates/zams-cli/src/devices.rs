@@ -10,7 +10,8 @@ use std::sync::{
     Arc,
 };
 use zams_solve::{
-    CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node, Source, SpiceDeck, GROUND,
+    CircuitBuilder, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Mos1, MosType, Node,
+    NonlinearDiode, Source, SpiceDeck, GROUND,
 };
 
 pub(crate) mod laplace;
@@ -28,6 +29,21 @@ pub enum Control {
     Current(String),
 }
 pub type LocatedExtra = (Extra, Option<zams_solve::SourceLine>);
+
+#[derive(PartialEq)]
+pub struct SpectreMos1 {
+    pub model: Mos1,
+    pub stamp_kp: f64,
+    pub junctions: [f64; 2],
+}
+
+// Sensitivity binding reads the parallel-scaled KP from the instance.
+impl std::ops::Deref for SpectreMos1 {
+    type Target = Mos1;
+    fn deref(&self) -> &Mos1 {
+        &self.model
+    }
+}
 
 #[derive(PartialEq)]
 pub enum BehaviorKind {
@@ -68,7 +84,7 @@ pub enum Extra {
         hysteresis: f64,
         on: bool,
     },
-    Mos1([String; 4], Box<zams_solve::Mos1>, String, String),
+    Mos1([String; 4], Box<SpectreMos1>, String, String),
     Resistor(String, [String; 2], f64),
     Nodeset(String, f64),
     Linear {
@@ -226,11 +242,7 @@ impl Extra {
         match self {
             Self::Behavior { kind, expr, .. } => {
                 expr.bind(&mut |input| match input {
-                    Expr::Current(_) => Ok(Expr::Op(
-                        "/".into(),
-                        Box::new(input.clone()),
-                        Box::new(Expr::Number(m)),
-                    )),
+                    Expr::Current(name) => Ok(Expr::per_copy_current(name.clone(), m)),
                     _ => Ok(input.clone()),
                 })?;
                 if matches!(kind, BehaviorKind::Current | BehaviorKind::Charge) {
@@ -411,7 +423,7 @@ impl Extra {
                 if mode.eq_ignore_ascii_case(if kind == b'e' { "cur" } else { "vol" }) {
                     return Err(format!("{name}: use VOL on E or CUR on G").into());
                 }
-                Some((kind == b'e', Expr::parse(rhs)?))
+                Some((kind == b'e', Expr::parse_live(rhs, false)?))
             } else {
                 table::Card::recognize(tail)
                     .map(|card| {
@@ -423,7 +435,8 @@ impl Extra {
                     .map(|expr| (kind == b'e', expr))
             }
         } else if let Some(voltage) = b_voltage {
-            let expr = Expr::parse_behavior(tail).map_err(|e| format!("{name}: B source: {e}"))?;
+            let expr =
+                Expr::parse_live(tail, true).map_err(|e| format!("{name}: B source: {e}"))?;
             Some((voltage, expr))
         } else {
             None
@@ -662,6 +675,86 @@ fn passive_rank(mut a: Vec<Vec<f64>>) -> Option<usize> {
     Some(n)
 }
 
+impl SpectreMos1 {
+    fn stamp(&self, b: &mut CircuitBuilder, terminals: [Node; 4]) {
+        let mut model = self.model.clone();
+        model.kp = self.stamp_kp;
+        model.terminals = terminals;
+        let [d, _, s, bulk] = terminals;
+        for (pin, cj) in [d, s].into_iter().zip(self.junctions) {
+            if cj == 0. {
+                continue;
+            }
+            let terminals = match model.kind {
+                MosType::Nmos => [bulk, pin],
+                MosType::Pmos => [pin, bulk],
+            };
+            // With IS and TT zero the diode only evaluates depletion charge.
+            // MOS1 owns leakage, GMIN and limiting on both diffusions.
+            b.device(Box::new(JunctionCharge {
+                diode: NonlinearDiode {
+                    terminals,
+                    isat: 0.,
+                    vt: zams_solve::DiodeModel::default().vt,
+                    tt: 0.,
+                    cj,
+                    mj: model.mj,
+                    pb: model.pb,
+                },
+                copies: model.multiplier,
+            }));
+        }
+        b.mos1(model);
+    }
+}
+
+// Use the solver's depletion law without adding a conducting diode. As in
+// SPICE, evaluate one junction before scaling its charge and capacitance.
+struct JunctionCharge {
+    diode: NonlinearDiode,
+    copies: f64,
+}
+
+impl DeviceEval for JunctionCharge {
+    fn nodes(&self) -> &[Node] {
+        &self.diode.terminals
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        false
+    }
+    fn resist_entry(&self, _: usize, _: usize) -> bool {
+        false
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        true
+    }
+    fn noise_capability(&self) -> zams_solve::NoiseCapability {
+        zams_solve::NoiseCapability::WhiteOnly
+    }
+    fn white_noise_sources(&self, _: &[f64]) -> zams_solve::Result<Vec<(Node, Node, f64)>> {
+        Ok(Vec::new())
+    }
+    fn checkpoint_fingerprint(&self) -> Option<u64> {
+        let hash = self.diode.checkpoint_fingerprint()?;
+        Some(zams_solve::fnv1a(hash, &self.copies.to_le_bytes()))
+    }
+    fn hb_voltage_regions(&self, knots: &mut Vec<f64>) -> Option<[Node; 2]> {
+        self.diode.hb_voltage_regions(knots)
+    }
+    fn evaluate(&self, p: &EvalPoint<'_>, stamp: &mut LocalStamp) -> EvalFlags {
+        let flags = self.diode.evaluate(p, stamp);
+        if self.copies != 1. {
+            for value in stamp.q.iter_mut().chain(&mut stamp.jq) {
+                *value *= self.copies;
+            }
+        }
+        flags
+    }
+}
+
 // At a print time inside a step, a grounded ideal source fixes its node
 // exactly. Sample the bound controls, not a polynomial fit to the output.
 pub(crate) struct VoltageDrive {
@@ -785,10 +878,9 @@ pub fn stamp(
                 let [p, n] = pins.each_ref().map(|pin| b.node_at(pin, loc));
                 b.spice_resistor(p, n, *resistance);
             }
-            Extra::Mos1(pins, model, ..) => {
-                let mut model = model.as_ref().clone();
-                model.terminals = pins.each_ref().map(|n| b.node_at(n, loc));
-                b.mos1(model);
+            Extra::Mos1(pins, instance, ..) => {
+                let terminals = pins.each_ref().map(|n| b.node_at(n, loc));
+                instance.stamp(b, terminals);
             }
             Extra::Nodeset(..) => (),
             Extra::CurrentSwitch {

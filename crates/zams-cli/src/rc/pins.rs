@@ -427,8 +427,7 @@ impl PinBindings<'_> {
     }
 
     pub(crate) fn declare_globals(&mut self, args: &str) {
-        self.global_names
-            .extend(args.split_whitespace().map(str::to_ascii_lowercase));
+        self.global_names.extend(crate::front::global_names(args));
     }
 
     // Forward the same extraction node through independently named private

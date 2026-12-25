@@ -1,64 +1,65 @@
-//! LTspice constitutive laws. X is the voltage across a capacitor or
-//! the current through an inductor, in the element's terminal order.
+//! Behavioral C/L coefficients and LTspice charge and flux laws.
 use super::*;
 use crate::devices::BehaviorKind;
 
 pub(super) fn law(
     cmd: &str,
-    args: &str,
+    [p, n]: [String; 2],
+    mut expr: Expr,
+    charge_or_flux: bool,
     scope: &Scope,
     globals: &BTreeSet<String>,
-    seed: DrawKey,
-) -> Result<Option<Extra>> {
-    let charge = cmd.starts_with('c');
-    let key = if charge { "q" } else { "flux" };
-    let (p, n, tail) = crate::cards::positional_pair(args);
-    if !tail
-        .split_once('=')
-        .is_some_and(|(lhs, _)| lhs.trim().eq_ignore_ascii_case(key))
-    {
-        return Ok(None);
+    (m, factor): (f64, f64),
+) -> Result<Extra> {
+    let copies = m * scope.multiplier;
+    if !copies.is_finite() || copies <= 0. {
+        return Err("storage multiplier must be finite and positive".into());
     }
-    let (law, m) = crate::cards::take_scalar_option(tail, "m")?;
-    let (_, rhs) = law.split_once('=').ok_or("missing storage law")?;
-    let mut expr = Expr::parse(&functions::live_powers(rhs)?)?;
     let name = scope.name(cmd);
-    let (p, n) = (scope.node(p, globals), scope.node(n, globals));
+    let winding = cmd.starts_with('l');
+    let state = |copies| {
+        if winding {
+            Expr::per_copy_current(name.clone(), copies)
+        } else {
+            Expr::Voltage(p.clone(), n.clone())
+        }
+    };
+    // Element copies share the voltage and split only their own current.
+    // Other branches carry the full current in this scope.
     expr.bind(&mut |input| {
         Ok(match input {
-            Expr::Name(k) if k.eq_ignore_ascii_case("x") => {
-                if charge {
-                    Expr::Voltage(p.clone(), n.clone())
-                } else {
-                    Expr::Current(name.clone())
-                }
-            }
-            Expr::Name(k) => Expr::Number(scope.value(k, seed)?),
+            Expr::Name(k) if charge_or_flux && k == "x" => state(m),
+            Expr::Current(id) if winding && id == cmd => state(m),
+            Expr::Name(k) => Expr::Number(lookup(&scope.env, k)?),
             _ => scope.behavior_probe(input, globals),
         })
     })?;
+
+    // Q and flux are differentiated by the storage stamp. C and L multiply
+    // the derivative of the terminal voltage or total branch current.
+    let product = |a, b| Expr::Op("*".into(), Box::new(a), Box::new(b));
+    if !charge_or_flux {
+        expr = product(expr, Expr::Call("ddt".into(), vec![state(1.)]));
+    }
+    let (kind, scale) = match (winding, charge_or_flux) {
+        (false, false) => (BehaviorKind::Current, factor * m),
+        (false, true) => (BehaviorKind::Charge, factor * m),
+        (true, false) => (BehaviorKind::Voltage, factor / m),
+        (true, true) => (BehaviorKind::Flux, factor),
+    };
+    if scale != 1. {
+        expr = product(Expr::Number(scale), expr);
+    }
     let mut extra = Extra::Behavior {
         name,
         p,
         n,
         expr,
-        kind: if charge {
-            BehaviorKind::Charge
-        } else {
-            BehaviorKind::Flux
-        },
+        kind,
         td: None,
     };
-    let copies = m
-        .map(|v| scope.value(v, seed.named("m")))
-        .transpose()?
-        .unwrap_or(1.)
-        * scope.multiplier;
-    if !copies.is_finite() || copies <= 0. {
-        return Err("storage multiplier must be finite and positive".into());
+    if scope.multiplier != 1. {
+        extra.apply_multiplicity(scope.multiplier)?;
     }
-    if copies != 1. {
-        extra.apply_multiplicity(copies)?;
-    }
-    Ok(Some(extra))
+    Ok(extra)
 }

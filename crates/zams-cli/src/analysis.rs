@@ -2000,7 +2000,7 @@ pub(crate) fn rebuild_grid(cards: &mut crate::cards::Cards) -> Result<Option<Str
     let fields = crate::front::tokens(crate::cards::split(&line.text).1)?;
     // Lower the outer coordinate first, preserving the original inner
     // sweep card for the plot scale and the measurement engine.
-    if crate::front::mixed_dc_axes(&fields) {
+    let outer = if crate::front::mixed_dc_axes(&fields) {
         if fields[4].starts_with(['r', 'R']) {
             cards.dc_resistor = Some(fields[4].to_ascii_lowercase());
         }
@@ -2009,13 +2009,18 @@ pub(crate) fn rebuild_grid(cards: &mut crate::cards::Cards) -> Result<Option<Str
             source: line.source.clone(),
         };
         cards.lines[index].text = format!(".dc {}", fields[..4].join(" "));
-        cards.lines.push(outer);
-    }
+        Some(outer)
+    } else {
+        None
+    };
     let line = &cards.lines[index];
     let args = crate::cards::split(&line.text).1;
     let fields = crate::front::tokens(args)?;
     let name = crate::cards::split(args).0.to_ascii_lowercase();
     if name != "temp" && !name.starts_with('r') {
+        if let Some(outer) = outer {
+            cards.insert_base(outer);
+        }
         return Ok(None);
     }
     if fields.len() != 4
@@ -2045,7 +2050,10 @@ pub(crate) fn rebuild_grid(cards: &mut crate::cards::Cards) -> Result<Option<Str
     if name != "temp" {
         cards.dc_resistor = Some(name.clone());
     }
-    cards.lines.push(grid);
+    if let Some(outer) = outer {
+        cards.insert_base(outer);
+    }
+    cards.insert_base(grid);
     Ok(Some(name))
 }
 

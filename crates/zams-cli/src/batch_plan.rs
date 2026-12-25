@@ -1000,6 +1000,10 @@ impl BatchPlan {
                         self.failure = Exit::Input;
                     }
                 }
+                let pending = match (&mut vm, kind) {
+                    (Some(state), Analysis::Tran) => state.prepare_tran(&mut deck, &circuit)?,
+                    _ => Vec::new(),
+                };
                 let readings = measure::start(&deck.measures, analysis, &circuit)?;
                 let mut run = Run {
                     soa,
@@ -1066,7 +1070,7 @@ impl BatchPlan {
                     state.reserve_plots(&plots[start..], &deck)?;
                 }
                 self.failure = Exit::Exec;
-                solve(
+                let readings = solve(
                     &deck,
                     circuit,
                     kind,
@@ -1084,6 +1088,10 @@ impl BatchPlan {
                     },
                 )?;
 
+                // Deck cards are unconditional. Control commands only publish
+                // a value if execution actually reaches them on this plot.
+                let (cards, control) = readings.split_at(readings.len() - pending.len());
+                run.measurements.record(cards);
                 report
                     .diagnostics
                     .extend(run.measurements.diagnostics().map(str::to_owned));
@@ -1093,9 +1101,9 @@ impl BatchPlan {
                         plots.pop().unwrap(),
                         &deck,
                         &run,
-                        report.runs.len(),
-                        start,
+                        (report.runs.len(), start),
                         selected,
+                        pending.into_iter().zip(control),
                     );
                 }
                 report.orbit_solves = self.orbits.solves();
@@ -1270,7 +1278,7 @@ fn solve<'a>(
         orbits,
         rebuild,
     }: SolveContext,
-) -> Result<()> {
+) -> Result<Vec<measure::Reading<'a>>> {
     circuit.set_osdi_workers(workers);
     match kind {
         Analysis::Stb
@@ -1595,8 +1603,7 @@ fn solve<'a>(
             }
         }
     }
-    run.measurements.record(&readings);
-    Ok(())
+    Ok(readings)
 }
 
 struct Plot {

@@ -38,18 +38,21 @@ pub(super) fn zoom(mut args: Vec<String>) -> crate::Result<()> {
         return Ok(());
     };
     let get = |name| flags.get(name).ok_or_else(|| format!("missing {name}"));
-    let mut reader = query::open_recording(get("--wave-in")?)?;
-    let column = query::column(&reader, get("--probe")?)?;
+    let path = get("--wave-in")?;
+    let probe = get("--probe")?;
+    let window = query::Window {
+        start: Some(crate::number("--start", get("--start")?)?),
+        end: Some(crate::number("--end", get("--end")?)?),
+    };
     let run = flags
         .get("--run")
         .map(|v| crate::integer(v))
         .transpose()?
         .unwrap_or(0);
-    let range = reader.time_window(
-        run,
-        crate::number("--start", get("--start")?)?,
-        crate::number("--end", get("--end")?)?,
-    )?;
+    crate::outcome::phase(crate::Exit::Input);
+    let mut reader = query::open_recording(path)?;
+    let column = query::column(&reader, probe)?;
+    let range = window.sampled_rows(&mut reader, run)?;
     let bounds = reader.min_max(column, range.clone())?;
     writeln!(crate::outcome::stdout(), "samples,min,max")?;
     match bounds {

@@ -243,6 +243,19 @@ pub(super) fn mixed_dc_axes(fields: &[&str]) -> bool {
             || (resistor(fields[0]) && source(fields[4])))
 }
 
+impl Cards {
+    // Generated deck-wide directives belong to the base inherited by every
+    // case. Keep their order, including outer before inner sweep axes.
+    pub(crate) fn insert_base(&mut self, line: SpiceLine) {
+        let end = self
+            .lines
+            .iter()
+            .position(|l| split(&l.text).0.eq_ignore_ascii_case(".alter"))
+            .unwrap_or(self.lines.len());
+        self.lines.insert(end, line);
+    }
+}
+
 // Select active cards before lowering a sweep. Keep the order across
 // conditional sections and includes, including repeated analyses.
 pub(super) fn selected_dc(cards: &Cards, seed: u64) -> Result<Vec<SpiceLine>> {
@@ -2814,6 +2827,25 @@ impl<'a> Template<'a> {
                     root.step_parameters.insert("temp".into());
                 }
                 axes.push(&rebuild_axis);
+            }
+        }
+        // Batch lowering keeps the .dc card for plot metadata. Its matching
+        // .step must vary fastest, even after merging .alter and --set axes.
+        if cards.invocation.sequential && cards.analysis.as_deref() == Some("dc") {
+            if let Some(inner) = root.lines.iter().chain(&root.changes).find_map(|line| {
+                let (cmd, args) = split(&line.text);
+                let name = split(args).0;
+                (cmd.eq_ignore_ascii_case(".dc")
+                    && (name.eq_ignore_ascii_case("temp") || name.starts_with(['r', 'R'])))
+                .then_some(name)
+            }) {
+                if let Some(i) = axes.iter().position(|line| {
+                    let (cmd, args) = split(&line.text);
+                    cmd.eq_ignore_ascii_case(".step")
+                        && step_name(args).is_some_and(|s| s.eq_ignore_ascii_case(inner))
+                }) {
+                    axes[i..].rotate_left(1);
+                }
             }
         }
         let sources = Sources::new(axes.iter().map(|l| l.text.as_str()), cards);
@@ -5569,6 +5601,10 @@ impl<'a> Block<'a> {
     }
 }
 
+pub(super) fn live_powers(s: &str) -> Result<Cow<'_, str>> {
+    functions::live_powers(s)
+}
+
 fn parse_expression(s: &str, seed: Option<DrawKey>) -> Result<Expr> {
     Expr::parse_with_seed(&functions::powers(s)?, seed)
 }
@@ -6263,19 +6299,35 @@ impl<'a> GridPlan<'a> {
                     {
                         return Err(format!("inner sweep grid depends on row parameter {k}").into());
                     }
-                    if nested {
-                        if k == "temper" {
-                            if let Some(&(temp, _)) = outer.get("temp") {
-                                // Point selection binds the temper alias as well.
-                                list.deferred = true;
-                                return Ok(Some(temp));
-                            }
+                    let axis = if k == "temper" && outer.contains_key("temp") {
+                        "temp"
+                    } else {
+                        k
+                    };
+                    if let Some(&(x, deferred)) = outer.get(axis) {
+                        // Ranges and .temp lists are materialized once. Only
+                        // .step LIST can rebind its operands at each prefix.
+                        if !nested {
+                            let (kind, alternative) = if step.is_some() {
+                                ("range", "LIST")
+                            } else {
+                                ("list", ".step temp LIST")
+                            };
+                            return Err(format!(
+                                "{kind} depends on .step-selected parameter {axis}, use {alternative}"
+                            )
+                            .into());
                         }
-                        if let Some(&(x, deferred)) = outer.get(k) {
+                        if axis == k {
                             list.deferred |= deferred;
                             list.inputs.insert(k.to_owned());
-                            return Ok(Some(x));
+                        } else {
+                            // Point selection binds the temper alias as well.
+                            list.deferred = true;
                         }
+                        return Ok(Some(x));
+                    }
+                    if nested {
                         if let Some(expr) = defs.get(k) {
                             list.defs.insert(k.to_owned(), expr.clone());
                         }
@@ -6865,7 +6917,34 @@ pub(super) fn located_at(source: Option<&SourceLine>, message: impl std::fmt::Di
 
 fn cmc_mfactor(model_args: &str) -> bool {
     let kind = model_parts(model_args).0;
-    kind.eq_ignore_ascii_case("r3_cmc") || kind.eq_ignore_ascii_case("mosvar")
+    kind.eq_ignore_ascii_case("r3_cmc") || kind.eq_ignore_ascii_case("mosvar") || vbic_model(kind)
+}
+
+fn vbic_model(kind: &str) -> bool {
+    kind.get(..4)
+        .is_some_and(|s| s.eq_ignore_ascii_case("vbic"))
+}
+
+// LEVEL=9 Q cards bypass the native N/M path. Translate an explicit M
+// before bipolar_instance turns physical junction area into VBIC's own m.
+fn bipolar_copies<'a>(args: &'a str, frames: &[Frame<'_, '_>]) -> Result<Cow<'a, str>> {
+    let mut fields = tokens(args)?;
+    // An optional positional area can follow the model name.
+    let model = split_assignments(&fields)
+        .0
+        .iter()
+        .rev()
+        .take(2)
+        .find_map(|name| Frame::model(frames, &lowercase(name)));
+    if matches!(model, Some((Model::Foundry(m), _)) if vbic_model(m.descriptor)) {
+        if let Some(range) = parameters::unique_assignment(&fields, &["m"], || {
+            "duplicate bipolar multiplier m".into()
+        })? {
+            fields[range.start] = "$mfactor";
+            return Ok(Cow::Owned(fields.join(" ")));
+        }
+    }
+    Ok(Cow::Borrowed(args))
 }
 
 pub(super) fn model_parts(args: &str) -> (&str, &str) {
@@ -8018,6 +8097,12 @@ pub(super) fn is_spice_ground(name: &str) -> bool {
     name == "0" || name.eq_ignore_ascii_case("gnd")
 }
 
+pub(crate) fn global_names(args: &str) -> impl Iterator<Item = String> + '_ {
+    args.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|n| !n.is_empty() && !is_spice_ground(n))
+        .map(str::to_ascii_lowercase)
+}
+
 // Only selected cards contribute. Ground aliases are already bound to node
 // zero in every scope and never require a second expansion pass.
 pub(super) fn global_nodes(lines: &[SpiceLine]) -> BTreeSet<String> {
@@ -8027,9 +8112,7 @@ pub(super) fn global_nodes(lines: &[SpiceLine]) -> BTreeSet<String> {
             let (cmd, args) = split(&line.text);
             cmd.eq_ignore_ascii_case(".global").then_some(args)
         })
-        .flat_map(str::split_whitespace)
-        .filter(|n| !is_spice_ground(n))
-        .map(str::to_ascii_lowercase)
+        .flat_map(global_names)
         .collect()
 }
 
@@ -8337,6 +8420,10 @@ impl<'a> Expansion<'a> {
             return Ok(Some(line.text.clone()));
         }
         let (mut fields, rhs) = passive_fields(&cmd, args)?;
+        // LTspice storage cards also allow commas between assignments.
+        if rhs.is_none() && cmd.starts_with(['c', 'l']) && args.contains(',') {
+            fields = comma_fields(args)?;
+        }
         let ic = rhs
             .as_deref()
             .map(|rhs| initial::inline_value(rhs, scope, seed))
@@ -8448,15 +8535,20 @@ impl<'a> Expansion<'a> {
             return Ok(Some(text));
         }
         let kind = &cmd[..1];
-        let mut charge = false;
+        let mut charge_or_flux = false;
         let from_model = modeled_law.is_some();
         let (nominal, factor, m, tc1, tc2) = if let Some((law, factor)) = modeled_law {
             (law, factor, 1., 0., 0.)
         } else {
             let (pos, fields) = split_assignments(tail);
             let mut params = assignments(fields, cmd.starts_with(['c', 'l']))?;
-            charge = kind == "c" && params.contains_key("q");
-            let nominal = match (params.remove(if charge { "q" } else { kind }), pos) {
+            let key = match kind {
+                "c" if params.contains_key("q") => "q",
+                "l" if params.contains_key("flux") => "flux",
+                _ => kind,
+            };
+            charge_or_flux = key != kind;
+            let nominal = match (params.remove(key), pos) {
                 (Some(expr), []) => expr,
                 (None, [_, ..]) => pos.join(" "),
                 _ => return Err(format!("expected one {kind} value on {cmd}").into()),
@@ -8499,60 +8591,37 @@ impl<'a> Expansion<'a> {
                 .map_err(|_| format!("expected two terminals on {cmd}").into())
         };
         let nominal = stepped.unwrap_or(&nominal);
-        if charge || (kind != "r" && behavioral_resistance(nominal)) {
+        if charge_or_flux || (kind != "r" && behavioral_resistance(nominal)) {
             if self.reference {
+                if charge_or_flux {
+                    return Err("Q/flux laws require the native solver".into());
+                }
                 return Ok(Some(line.text.clone()));
             }
             if ic.is_some() {
                 return Err(format!("unsupported ic on behavioral {cmd}").into());
             }
-            let [p, n] = terminals()?;
-            let name = scope.name(&cmd);
-            let law = functions::live_powers(nominal)?;
-            let mut law = scope.expressions.parse(&law, seed.named(kind))?;
-            law.bind(&mut |term| match term {
-                Expr::Name(key) => Ok(Expr::Number(lookup(env, key)?)),
-                _ => Ok(scope.behavior_probe(term, &self.globals)),
-            })?;
-            // C and L specify differential coefficients. Only Q belongs
-            // inside the derivative. The KVL branch also resolves i(Lself).
-            let ddt = |arg| Expr::Call("ddt".into(), vec![arg]);
-            let product = |a, b| Expr::Op("*".into(), Box::new(a), Box::new(b));
-            let voltage = kind == "l";
-            let mut expr = if charge {
-                ddt(law)
+            let expr = if charge_or_flux {
+                Expr::parse_live(nominal, false)?
             } else {
-                let state = if voltage {
-                    Expr::Current(name.clone())
-                } else {
-                    Expr::Voltage(p.clone(), n.clone())
-                };
-                product(law, ddt(state))
+                scope
+                    .expressions
+                    .parse(&live_powers(nominal)?, seed.named(kind))?
             };
-            let scale = if voltage { factor / m } else { factor * m };
-            if scale != 1. {
-                expr = product(Expr::Number(scale), expr);
-            }
-            let mut extra = Extra::Behavior {
-                name,
-                p,
-                n,
+            let extra = storage::law(
+                &cmd,
+                terminals()?,
                 expr,
-                td: None,
-                kind: if voltage {
-                    crate::devices::BehaviorKind::Voltage
-                } else {
-                    crate::devices::BehaviorKind::Current
-                },
-            };
-            if scope.multiplier != 1. {
-                extra.apply_multiplicity(scope.multiplier)?;
-            }
+                charge_or_flux,
+                scope,
+                &self.globals,
+                (m, factor),
+            )?;
             self.extra.push((extra, line.source.clone()));
             return Ok(None);
         }
         if kind == "r" && behavioral_resistance(nominal) {
-            let law = functions::live_powers(nominal)?;
+            let law = live_powers(nominal)?;
             let mut resistance = scope.expressions.parse(&law, seed.named(kind))?;
             if self.reference {
                 // ngspice's behavioral R ignores the subcircuit TNOM. Apply
@@ -10207,17 +10276,6 @@ impl<'a> Expansion<'a> {
                     }
                 })
             };
-            if c.starts_with(['c', 'l']) && a.contains('=') {
-                if let Some(law) =
-                    storage::law(&c, a, &scope, &self.globals, key).map_err(|e| located(l, e))?
-                {
-                    if self.reference {
-                        return Err(located(l, "Q/flux laws require the native solver").into());
-                    }
-                    self.extra.push((law, l.source.clone()));
-                    continue;
-                }
-            }
             if let Some(points) = file_points {
                 let (text, local) = if c.starts_with('i') {
                     crate::cards::take_scalar_option(&l.text, "m")?
@@ -10851,18 +10909,9 @@ impl<'a> Expansion<'a> {
                     Some(b'b' | b'k' | b'e' | b'g' | b'f' | b'h')
                 ) =>
                 {
-                    let args = if c.starts_with('b')
-                        || (c.starts_with(['e', 'g'])
-                            && crate::devices::eg_value(crate::cards::positional_pair(a).2)
-                                .is_some())
-                    {
-                        functions::live_powers(a).map_err(|e| located(l, e))?
-                    } else {
-                        Cow::Borrowed(a)
-                    };
                     let mut extra = Extra::parse(
                         &instance_name,
-                        (&c, &args),
+                        (&c, a),
                         |s| {
                             if self.ngspice {
                                 s.into()
@@ -11071,9 +11120,14 @@ impl<'a> Expansion<'a> {
                 }
                 _ if c.starts_with('q') && (bipolar || a.contains('=')) => {
                     let instance = if bipolar {
+                        let args = if self.reference || !a.contains('=') {
+                            Cow::Borrowed(a)
+                        } else {
+                            bipolar_copies(a, &frames).map_err(|e| located(l, e))?
+                        };
                         bipolar_instance(
                             &c,
-                            a,
+                            &args,
                             &frames,
                             dummy.as_ref().map(|(_, node)| node.as_str()),
                             key,

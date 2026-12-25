@@ -3,29 +3,28 @@ use super::{error, instance_values, ModelCard, Result};
 use crate::{device::positive_parameter, DeviceEval, Mos1, MosType, Node};
 
 impl ModelCard {
-    pub(super) fn mos1_model(&self, pins: [Node; 4], gmin: f64) -> Result<Mos1> {
-        let [d, g, s, b] = pins;
+    pub(super) fn mos1_model(&mut self, pins: [Node; 4], gmin: f64) -> Result<Mos1> {
+        let m = self.mos1_parameters(pins, gmin)?;
+        // Spectre transient sensitivity recovers M from the scaled KP and
+        // the per-copy value on the bound card. SPICE needs KP to remain
+        // absent when it can be derived from mobility and oxide thickness.
+        if matches!(self.model_type.as_str(), "__cli_nmos1" | "__cli_pmos1")
+            && self.value("kp").is_none()
+        {
+            self.numeric.push(("kp".into(), m.kp));
+        }
+        Ok(m)
+    }
+
+    fn mos1_parameters(&self, pins: [Node; 4], gmin: f64) -> Result<Mos1> {
         let spice = matches!(self.model_type.as_str(), "nmos" | "pmos");
         let kind = if matches!(self.model_type.as_str(), "__cli_pmos1" | "pmos") {
             MosType::Pmos
         } else {
             MosType::Nmos
         };
-        let mut m = Mos1::new(kind, d, g, s, b);
+        let mut m = Mos1::level1(kind, pins);
         m.gmin = gmin;
-        if spice {
-            // SPICE level 1 defaults differ from the built-in Mos1 constructor.
-            m.w = 100e-6;
-            m.l = 100e-6;
-            m.vth = 0.;
-            m.kp = 2e-5;
-            m.lambda = 0.;
-            m.cox = 0.;
-            m.cgso = 0.;
-            m.cgdo = 0.;
-            m.cgbo = 0.;
-            m.cj = 0.;
-        }
         if let Some((key, _)) = self.strings.first() {
             return Err(error(format!("invalid MOS1 parameter {key}")));
         }
@@ -77,13 +76,12 @@ impl ModelCard {
                 // XJ is accepted for compatibility. Level 1 has no depth correction.
                 "cj" | "cjsw" | "cbd" | "cbs" | "mjsw" | "ld" | "xj" | "uo" | "u0" | "rd"
                 | "rs" | "rsh" | "nsub" | "nss"
-                    if spice =>
+                    if spice || key == "cj" =>
                 {
                     if !v.is_finite() || v < 0. {
                         return Err(error(format!("invalid MOS1 {key}")));
                     }
                 }
-                "cj" => m.cj = v,
                 "mj" => m.mj = v,
                 "pb" => m.pb = v,
                 "gmin" => m.gmin = v,
@@ -106,7 +104,7 @@ impl ModelCard {
             return Err(error("MOS1 requires four terminals (D G S B)"));
         };
         let spice = matches!(self.model_type.as_str(), "nmos" | "pmos");
-        let mut m = self.mos1_model(
+        let mut m = self.mos1_parameters(
             [d, g, s, b],
             builder.gmin.unwrap_or(crate::CircuitBuilder::DEFAULT_GMIN),
         )?;
@@ -201,7 +199,6 @@ impl ModelCard {
         }
         let mut gate = None;
         let mut series_count = 0;
-        let mut junctions = [0; 2];
         if spice {
             for (i, key, squares) in [(0, "rd", "nrd"), (2, "rs", "nrs")] {
                 let count = params.get(squares).copied().unwrap_or(1.);
@@ -216,7 +213,6 @@ impl ModelCard {
                     series_count += 1;
                 }
             }
-            let [d, _, s, _] = m.terminals;
             // Explicit COX is the Ward–Dutton extension used by charge sensitivities.
             if let Some(tox) = self.value("tox").filter(|_| meyer) {
                 // Meyer cards default to gate-referred flicker (AF on
@@ -227,42 +223,51 @@ impl ModelCard {
                 oxide.tox = tox;
                 gate = Some(m.stamp_meyer(builder, temp, oxide)?);
             }
-            // SPICE CJ and CJSW are densities. Stamp separate physical
-            // junctions so asymmetric geometry survives channel reversal.
-            let temperatures = (temp + 273.15, m.tnom.unwrap_or(27.) + 273.15);
-            let fc = self.get("fc", 0.5);
-            for (pin, area, perimeter, fixed) in [(d, m.ad, "pd", "cbd"), (s, m.asrc, "ps", "cbs")]
-            {
-                let length = params.get(perimeter).copied().unwrap_or(0.) * scale;
-                if !length.is_finite() || length < 0. {
-                    return Err(error(format!("invalid MOS1 {perimeter}")));
-                }
-                for (cap, grading) in [
-                    (self.get(fixed, self.get("cj", 0.) * area), m.mj),
-                    (self.get("cjsw", 0.) * length, self.get("mjsw", 0.5)),
-                ] {
-                    if cap == 0. {
-                        continue;
-                    }
-                    let nodes = if kind == MosType::Nmos {
-                        [b, pin]
-                    } else {
-                        [pin, b]
-                    };
-                    junctions[usize::from(perimeter == "ps")] += 1;
-                    builder.register_diode_charge(crate::device::DiodeCharge::mos_junction(
-                        nodes,
-                        copies,
-                        cap,
-                        m.pb,
-                        grading,
-                        fc,
-                        temperatures,
-                    )?);
-                }
-            }
         } else if params.contains_key("pd") || params.contains_key("ps") {
             return Err(error("unsupported MOS1 perimeter parameter"));
+        }
+
+        // CJ is a density in both dialects. Keep charge on each physical
+        // diffusion when the channel reverses. Only SPICE allows sidewalls
+        // and explicit CBD/CBS overrides.
+        let [d, _, s, _] = m.terminals;
+        let mut junctions = [0; 2];
+        let temperatures = (temp + 273.15, m.tnom.unwrap_or(27.) + 273.15);
+        let fc = self.get("fc", 0.5);
+        let cj = self.get("cj", 0.);
+        for (i, (pin, area, perimeter, fixed)) in [(d, m.ad, "pd", "cbd"), (s, m.asrc, "ps", "cbs")]
+            .into_iter()
+            .enumerate()
+        {
+            let length = params.get(perimeter).copied().unwrap_or(0.) * scale;
+            if !length.is_finite() || length < 0. {
+                return Err(error(format!("invalid MOS1 {perimeter}")));
+            }
+            for (cap, grading) in [
+                (self.get(fixed, cj * area), m.mj),
+                (self.get("cjsw", 0.) * length, self.get("mjsw", 0.5)),
+            ] {
+                if cap == 0. {
+                    continue;
+                }
+                let nodes = if kind == MosType::Nmos {
+                    [b, pin]
+                } else {
+                    [pin, b]
+                };
+                let charge = crate::device::DiodeCharge::mos_junction(
+                    nodes,
+                    copies,
+                    cap,
+                    m.pb,
+                    grading,
+                    fc,
+                    temperatures,
+                )
+                .map_err(|e| error(format!("invalid MOS1 junction capacitance for {name}: {e}")))?;
+                builder.register_diode_charge(charge);
+                junctions[i] += 1;
+            }
         }
         builder.named_mos1_at(name, m, temp, gate, series_count, junctions);
         Ok(())
@@ -271,7 +276,120 @@ impl ModelCard {
 
 #[cfg(test)]
 mod tests {
-    use crate::{linear::Backend, parse_netlist, Result};
+    use crate::{linear::Backend, parse_netlist, parse_spice_str, Result};
+
+    #[test]
+    fn spectre_mos1_card_retains_unit_kp_for_multiplier_sensitivity() -> Result<()> {
+        let deck = parse_spice_str(
+            "simulator lang=spectre
+             model bare mos1 type=n
+             model explicit mos1 type=p kp=55u
+             simulator lang=spice
+             .model derived nmos level=1 tox=10n",
+            None,
+        )?;
+        assert_eq!(deck.models["bare"].value("kp"), Some(20e-6));
+        assert_eq!(deck.models["explicit"].value("kp"), Some(55e-6));
+        assert_eq!(deck.models["derived"].value("kp"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_mos1_defaults_match_level_one_for_both_polarities() -> Result<()> {
+        for (kind, sign) in [("n", 1.), ("p", -1.)] {
+            let spectre = parse_netlist(&format!(
+                "simulator lang=spectre
+                 model dut mos1 type={kind}
+                 M1 (d g 0 0) dut
+                 Vd (d 0) vsource dc={}
+                 Vg (g 0) vsource dc={}",
+                sign * 5.,
+                sign * 2.
+            ))?;
+            let spice = parse_netlist(&format!(
+                "* Level one
+                 .model dut {kind}mos level=1
+                 M1 d g 0 0 dut
+                 Vd d 0 {}
+                 Vg g 0 {}",
+                sign * 5.,
+                sign * 2.
+            ))?;
+            let mos = spectre.mos1_instance("m1").unwrap();
+            assert_eq!(mos, spice.mos1_instance("m1").unwrap());
+            assert_eq!((mos.w, mos.l, mos.vth, mos.kp), (100e-6, 100e-6, 0., 20e-6));
+            let x = spectre.dc(0., &Backend::Auto)?;
+            assert_eq!(x, spice.dc(0., &Backend::Auto)?);
+            assert!((x[spectre.branch("vd").unwrap().0] + sign * 40e-6).abs() < 6e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_mos1_junctions_match_spice_on_each_physical_pin() -> Result<()> {
+        for (kind, sign) in [("n", 1.), ("p", -1.)] {
+            for (geometry, expected) in [
+                ("ad=10 as=20", [3e-15, 6e-15]),
+                ("ad=10", [3e-15, 0.]),
+                ("as=20", [0., 6e-15]),
+                ("", [0., 0.]),
+            ] {
+                let model = "cj=1e-4 mj=0.3 pb=0.7";
+                let spectre = parse_netlist(&format!(
+                    "simulator lang=spectre
+                     model dut mos1 type={kind} {model}
+                     M1 (d 0 s b) dut m=3 {geometry}
+                     simulator lang=spice
+                     .options scale=1u"
+                ))?;
+                let spice = parse_netlist(&format!(
+                    "* Level one
+                     .options scale=1u
+                     .model dut {kind}mos level=1 {model}
+                     M1 d 0 s b dut m=3 {geometry}"
+                ))?;
+                for (drain, source) in [(0., 0.), (0.1, 0.6), (0.6, 0.1)] {
+                    let measure = |c: &crate::Circuit| -> Result<_> {
+                        let [d, s, b] = ["d", "s", "b"].map(|pin| c.node(pin).unwrap().0);
+                        let mut x = c.initial();
+                        x[d] = sign * drain;
+                        x[s] = sign * source;
+                        let cap = c.ac_jacobians(0., &x)?.1;
+                        let q = c.charges(&x)?;
+                        Ok(([-cap.get(d, b), -cap.get(s, b)], [q[d], q[s], q[b]]))
+                    };
+                    let actual = measure(&spectre)?;
+                    assert_eq!(actual, measure(&spice)?);
+                    for ((cap, c0), bias) in actual.0.into_iter().zip(expected).zip([drain, source])
+                    {
+                        let want = c0 / (1. + bias / 0.7).powf(0.3);
+                        assert!(
+                            (cap - want).abs() < 1e-28,
+                            "{kind} {geometry} {cap:e} vs {want:e}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_mos1_rejects_spice_only_junction_parameters() {
+        for (model, instance) in [
+            ("cjsw=1p", ""),
+            ("cbd=1p", ""),
+            ("cbs=1p", ""),
+            ("", "pd=1u"),
+            ("", "ps=1u"),
+        ] {
+            let err = parse_netlist(&format!(
+                "simulator lang=spectre\nmodel dut mos1 {model}\nM1 (d g 0 0) dut {instance}"
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains("unsupported MOS1"), "{err}");
+        }
+    }
 
     #[test]
     fn tr1um_scaled_geometry_matches_si_for_both_polarities_zero_ulp() -> Result<()> {
@@ -330,8 +448,8 @@ M1 d g s b tr {geometry} m=2",
             parse_netlist(&format!(
                 "simulator lang=spectre
                  opts options temp={temp} tnom=27
-                 model dut mos1 cj=1p pb={pb} mj=0.5 cox=0 cgdo=0 cgso=0 cgbo=0
-                 M1 (d 0 s 0) dut
+                 model dut mos1 cj=0.1 pb={pb} mj=0.5 cox=0 cgdo=0 cgso=0 cgbo=0
+                 M1 (d 0 s 0) dut ad=10p as=10p
                  simulator lang=spice
                  Vd d 0 0.5 ac 1
                  Vs s 0 0"

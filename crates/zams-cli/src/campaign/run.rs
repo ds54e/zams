@@ -12,7 +12,10 @@ mod report;
 mod stop;
 
 use super::{
-    mc::{scalar::ScalarRequest, summary::Spec},
+    mc::{
+        scalar::{ScalarRequest, TrialOverride},
+        summary::Spec,
+    },
     DeckPlan, Flags, Result,
 };
 use crate::deck::ModelCache;
@@ -57,6 +60,8 @@ struct Point<'a> {
     corner: &'a Corner,
     plan: &'a DeckPlan<'a>,
     index: usize,
+    // The probe and its adjoint both refer to the final bias on the curve.
+    probe_index: usize,
     request: ScalarRequest<'a>,
     temperature: f64,
     overrides: BTreeMap<String, String>,
@@ -146,7 +151,7 @@ impl Point<'_> {
         let deck = self
             .plan
             .point_for_run(self.index, run, &ModelCache::default())?;
-        self.evaluate(deck, run, metrics)
+        self.evaluate(deck, run, metrics, None)
     }
 
     fn evaluate(
@@ -154,6 +159,7 @@ impl Point<'_> {
         mut deck: crate::deck::LoadedDeck,
         run: u64,
         metrics: &[String],
+        ledger: Option<&crate::front::DrawLedger>,
     ) -> Result<Trial> {
         if deck.inputs != self.inputs || deck.libraries != self.libraries {
             return Err("MC draw changed campaign input dependencies".into());
@@ -184,7 +190,8 @@ impl Point<'_> {
             status: TrialStatus::SolverFailed { code: 1, message },
             metric_bits: Vec::new(),
         };
-        let values = match request.solve(&deck, circuit, bound, run, None, &mut None) {
+        let draw = ledger.map(TrialOverride::Latent);
+        let values = match request.solve(&deck, circuit, bound, run, draw, &mut None) {
             Ok(values) => values,
             Err(e) if fatal_error(e.as_ref()) => return Err(e),
             Err(e) => return Ok(failure(e.to_string())),
@@ -565,6 +572,7 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
                 corner,
                 plan,
                 index,
+                probe_index: curve.map_or(index, |(_, range)| range.end - 1),
                 request,
                 temperature,
                 overrides,

@@ -323,8 +323,8 @@ fn spectre_mos1_junction_tracks_diode_temperature() -> Result<()> {
         let c = parse_netlist(&format!(
             "simulator lang=spectre
 opts options temp={temp} tnom=27
-model dut mos1 cj=1p pb=.8 mj=.5 cox=0 cgdo=0 cgso=0 cgbo=0
-M1 (d 0 s 0) dut
+model dut mos1 cj=0.1 pb=.8 mj=.5 cox=0 cgdo=0 cgso=0 cgbo=0
+M1 (d 0 s 0) dut ad=10p as=10p
 simulator lang=spice
 .model ref d(cjo=1p vj=.8 m=.5)
 D1 0 a ref"
