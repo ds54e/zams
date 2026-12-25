@@ -204,6 +204,48 @@ worst margin and verdict. Coverage is the resolved fraction. SOA is
 `not_checked`. Layout is `schematic` or the SHA-256 of the extraction
 selected by the test's `analysis.parasitics` path relative to the manifest.
 
+## Study fault plan
+
+`zams study faults plan.json --json` injects one fault at a time into a deck.
+
+```json
+{
+  "deck": "monitor.sp",
+  "analysis": "op",
+  "probe": "v(out)",
+  "detect_probe": "v(flag)",
+  "detect_threshold": 0.5,
+  "detect_polarity": "high",
+  "min_coverage": 0.9,
+  "r_short_ohm": 0.001,
+  "faults": [
+    {"name": "short", "kind": "short_to_gnd", "node": "out"},
+    {"name": "bridge", "kind": "bridge", "node_a": "in", "node_b": "out"},
+    {"name": "drift", "kind": "param", "param": "r1_val", "value": 1200}
+  ]
+}
+```
+
+- `deck` is relative to the plan and must have one deck point.
+- `analysis` is `op` or `dc`. DC requires a `.dc` card with one axis and
+  samples its last point.
+- Use either a positive `detect_delta`, the absolute change in `probe` from
+  golden, or all three threshold fields. Polarity `high` detects at or above
+  the threshold and `low` at or below it.
+- The golden (fault-free) circuit must not satisfy the detection rule.
+  Otherwise the plan exits 3 without a coverage result.
+- `faults` holds 1 to 2048 uniquely named entries. Nodes and probes must be
+  in the top-level scope, using letters, digits and underscores. Paths into
+  subcircuits such as `x1.out` are rejected.
+- `r_short_ohm` sets shorts and bridges (default 0.001). `r_open_ohm` is
+  validated but unused. Unknown fields are errors.
+
+`summary.faults` lists each `name`, `status` (`detected`, `undetected` or
+`solve_error`), `value` and `detect_value`. `summary.fault_summary` gives the
+counts, `coverage`, `min_coverage` and `golden_value`. Solve errors count as
+missed. Coverage below the optional `min_coverage` (0 to 1) exits 1. Invalid
+plans exit 3 and a failed golden solve exits 4.
+
 ## Small-signal summaries
 
 `ac --xf --psrr VDD,VP,VN` and `ac --xf --cmrr VP,VN` combine unit gains

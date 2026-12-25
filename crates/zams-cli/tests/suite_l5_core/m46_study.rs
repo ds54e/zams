@@ -1682,3 +1682,57 @@ fn faults_dc_uses_final_bias_and_absolute_delta_without_gate() {
     assert_eq!(s["coverage"].number(), 0.5);
     assert!(matches!(s["min_coverage"], Json::Null));
 }
+
+fn reject_fault_plan(c: &Case, plan: impl AsRef<[u8]>, message: &str) {
+    c.write("plan.json", plan);
+    let out = c.check(&["study", "faults", "plan.json", "--json"], 3);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains("fault_summary"), "{stdout}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stdout.contains(message) || stderr.contains(message),
+        "expected {message:?}: {stderr} {stdout}"
+    );
+}
+
+#[test]
+fn faults_reject_rule_already_met_by_golden() {
+    let c = Case::new();
+    c.write("monitor.sp", MONITOR);
+    let message = "golden circuit already satisfies the detection rule";
+    // The nominal flag is 0, so a low alarm would count every quiet fault.
+    let low = FAULT_PLAN.replace(r#""high""#, r#""low""#);
+    reject_fault_plan(&c, &low, message);
+    // Both comparisons are inclusive, so equality trips the alarm too.
+    for plan in [FAULT_PLAN, low.as_str()] {
+        let plan = plan.replace(r#""detect_threshold":0.5"#, r#""detect_threshold":0"#);
+        reject_fault_plan(&c, plan, message);
+    }
+}
+
+#[test]
+fn faults_reject_nonpositive_detect_delta() {
+    let c = Case::new();
+    c.write("monitor.sp", MONITOR);
+    for delta in ["0.0", "-0.0", "-1", "1e-999"] {
+        let plan = FAULT_PLAN.replace(
+            r#""detect_probe":"v(flag)","detect_threshold":0.5,"detect_polarity":"high""#,
+            &format!(r#""detect_delta":{delta}"#),
+        );
+        assert!(plan.contains("detect_delta"));
+        reject_fault_plan(&c, plan, "detect_delta must be positive");
+    }
+}
+
+#[test]
+fn faults_dc_requires_a_dc_card() {
+    let c = Case::new();
+    let plan = FAULT_PLAN.replace(r#""analysis":"op""#, r#""analysis":"dc""#);
+    for deck in [MONITOR.into(), MONITOR.replace(".op\n", "")] {
+        c.write("monitor.sp", deck);
+        reject_fault_plan(&c, &plan, "requires a .dc card");
+    }
+    c.write("monitor.sp", MONITOR.replace(".op", ".dc Vin 0 1 1"));
+    c.write("plan.json", plan);
+    c.check(&["study", "faults", "plan.json", "--json"], 0);
+}

@@ -13,7 +13,8 @@ Supply deck (relative to PLAN), analysis (op or dc), probe and 1..2048 named fau
 Kinds: short_to_gnd (node), bridge (node_a, node_b), param (param, value).
 Set r_short_ohm for shorts and bridges (default 0.001).
 Use detect_delta for absolute probe change from nominal, or supply detect_probe,
-detect_threshold and detect_polarity (high >= or low <=). DC uses the last sweep point.
+detect_threshold and detect_polarity (high >= or low <=). The delta must be positive,
+and the golden circuit must not meet the rule. DC needs a .dc card and uses its last point.
 Solve errors count as missed. Exit 1 below min_coverage, otherwise 0 after reporting.
 Omit min_coverage to report only. Exit 2 for usage, 3 for input, 4 for golden solve failure.";
 
@@ -148,7 +149,13 @@ fn parse(text: &str) -> Result<Plan> {
             "detect_probe" => detector = Some(probe_label(j)?),
             "detect_threshold" => threshold = Some(j.finite()?),
             "detect_polarity" => polarity = Some(j.string()?),
-            "detect_delta" => delta = Some(j.nonnegative()?),
+            "detect_delta" => {
+                let d = j.finite()?;
+                if d <= 0. {
+                    return Err("detect_delta must be positive".into());
+                }
+                delta = Some(d);
+            }
             "min_coverage" => minimum = Some(j.finite()?),
             "r_short_ohm" => resistance = j.resistance()?,
             "r_open_ohm" => {
@@ -230,7 +237,7 @@ impl Plan {
         }
         let mut deck = plan.nominal_point(0, &plan.models)?;
         let sweep = if self.analysis == "dc" {
-            dc_sweep(&deck, &flags)?
+            Some(dc_sweep(&deck, &flags)?.ok_or("dc fault analysis requires a .dc card")?)
         } else {
             None
         };
@@ -295,6 +302,10 @@ impl Plan {
             return Err("deck already defines R_ZAMS_FAULT".into());
         }
         let golden = self.solve(&inputs, true)?;
+        // A rule that trips without a fault cannot tell a fault from nominal.
+        if self.detected(golden, golden) {
+            return Err("golden circuit already satisfies the detection rule".into());
+        }
         let mut samples = Vec::new();
         let original = inputs.0.lines.len();
         for f in &self.faults {
@@ -436,6 +447,7 @@ mod tests {
         for rule in [
             "",
             r#""detect_delta":-1,"#,
+            r#""detect_delta":0,"#,
             r#""detect_delta":1e999,"#,
             r#""detect_delta":1,"detect_probe":"v(x)","#,
         ] {
