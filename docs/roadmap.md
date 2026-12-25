@@ -68,9 +68,58 @@ See the [release notes](../.github/release-notes/v0.33.0.md). Every library core
 
 It also corrects delayed-wave accuracy in transient n-ports and bounds include and subcircuit fanout, named pipes and oversized inputs.
 
-## v0.34.0 through v0.37.0 themes
+## v0.34.0
 
-- Extend the new commands: masks graded directly from fitted channels, centering driven by deck simulations, and isolation, hysteresis and four-state supplies in co-simulation.
-- Further variation work includes statistical scope checks, 6T SRAM yield, discrete trim and scalar `from_test` chaining.
-- Physical modeling includes SG13G2 RFIC/PA studies, spatial electro-thermal coupling and calibrated BTI/HCI aging.
-- **Cross-domain signoff**: frozen-state transient `ac`/`stb` (`tran --actimes` and co-simulation snapshots), PVT sweeps for `study equiv`, and two-tier power-domain, brownout and reset verification (portable host monitor across all 5 backends, canary-gated SKY130 gate-level power pins and demand-gated `study faults`).
+Verification, reliability and cross-domain features:
+
+- `zams check si` grades masks directly from fitted Touchstone channels.
+- `zams study equiv --pvt` compares waveforms across process, voltage and temperature corners.
+- Scalar `from_test` parameters chain the tests of a study manifest.
+- `zams check scope` checks the scope of process and mismatch draws.
+- `zams study trim` searches discrete trim codes at each corner.
+- `zams study sram` measures 6T hold, read and write margins with Monte Carlo yield.
+- `zams study faults` injects analog faults and reports diagnostic coverage.
+- Aging accepts multi-zone thermal networks for spatial electro-thermal coupling.
+- `zams sim --actimes` linearizes a transient at frozen states for AC snapshots.
+- Aging adds calibrated BTI recovery and lucky-electron HCI models.
+
+Also planned is the **post-layout reduced-Newton unlatch**. Up to two steps of
+compensated FP64 iterative refinement reuse the cached passive-interior values,
+so a recoverable residual no longer disables the reduced solve for the rest of the run.
+`RESIDUAL_TAU = 256 * eps` and `REDUCED_FAILURE_LIMIT = 2` stay unchanged. Fallback
+telemetry reports each rejected solve, and a failed probe rolls back to its frozen state.
+
+## v0.35.0
+
+**Full-RC post-layout CPU transient acceleration** covers both the `ax` and `mx`
+presets with deterministic 0-ULP FP64 results. Work targets:
+
+- reuse of Schur and boundary solves
+- OSDI device evaluation
+- assembly and bookkeeping overhead
+- startup cost
+
+Promotion is gated by signoff. Each change must hold ADC codes, edge timing and RMSE
+against a tight-`reltol` reference, with 0-ULP parity across thread counts and
+checkpoint/restart. All of these runs use one benchmark host, AWS EC2 `C8a` (AMD EPYC Zen 5).
+Updated numbers appear in [benchmark evidence](benchmarks.md) only after every gate passes.
+
+## v0.36.0 through v0.37.0 themes
+
+- Centering driven by deck simulations.
+- Isolation, hysteresis and four-state supplies in co-simulation.
+- SG13G2 RFIC and PA studies.
+- Two-tier power-domain, brownout and reset verification: a portable host monitor across all 5 backends and canary-gated SKY130 gate-level power pins.
+
+## Under evaluation
+
+**Evidence-gated GPU sparse direct solver (`cuDSS`).** An optional dynamic loader inside
+`zams-osdi` would keep the 65-line `Cargo.lock` dependency budget. The scope is
+dense-frontier post-layout PEX from 50k to over 500k nodes and batched AC and noise
+workloads. Narrow-frontier circuits such as the 23.7k-node SAR ADC are excluded.
+Promotion requires all of the following:
+
+- profiled CPU factor and solve time of at least 70% of the transient
+- at least 5 ms per solve
+- `factor_nnz >= 1M`
+- at least 1.5× end-to-end wall speedup over the v0.35.0 CPU solver
