@@ -5275,6 +5275,7 @@ struct ReducedNewton {
     assembler: Option<condense::reduced::ReducedDomainAssembler<true>>,
     fuse_charge: bool,
     sparse_charge_rows: Option<Vec<usize>>,
+    symbolic: crate::linear::ReducedPlan,
     lu: CachedNewtonLu,
     // Most recent rung plus seven older seeds, oldest first.
     stage: StageSeed,
@@ -5927,6 +5928,7 @@ impl ReducedNewton {
             base: vec![0.; m],
             inputs: Vec::with_capacity(private.len()),
             builtin_slots,
+            symbolic,
             lu,
             stage: StageSeed {
                 k_bits: None,
@@ -6084,6 +6086,25 @@ impl ReducedNewton {
             pattern.replace_row(i, row);
         }
         pattern
+    }
+
+    // A weighted retry can retain the permutation and scales of an earlier
+    // Jacobian. Checkpoints omit both. Rebuild only this numeric factor so
+    // the next step starts with the same matching and retry as a replay.
+    fn clear_reduced_retry(&mut self, workers: usize) {
+        let lu = self.lu.factorization.sparse_numeric().unwrap();
+        if lu.used_reduced_retry() {
+            self.lu.factorization = self
+                .symbolic
+                .factorization(&self.stage.h, workers)
+                .expect("already analyzed reduced plan");
+            self.carry = None;
+            self.linear_key = None;
+            self.healthy_rank.clear();
+            self.factored_current = false;
+            self.dirty_ready = false;
+            self.exact_native_stamp = false;
+        }
     }
 
     fn assemble(&mut self, k: f64, history: &[f64]) -> Result<()> {
@@ -16130,14 +16151,21 @@ impl Circuit {
         }
     }
 
+    pub(crate) fn clear_reduced_retry(&self) {
+        let mut w = self.workspace.lock().unwrap();
+        let workers = w.workers;
+        if let Some(plan) = &mut w.reduced {
+            plan.clear_reduced_retry(workers);
+        }
+    }
+
     pub(crate) fn reset_entry_gate(&self) {
         if self.chord_depth > 1 {
             if let Some(tangent) = &mut self.workspace.lock().unwrap().stage_tangent {
                 tangent.gate = EntryGate::default();
             }
         } else if self.reduced_newton {
-            // At depth one the integrator does not clear tangents on
-            // snapshot capture. Keep reduced reuse within a single step.
+            // At depth one keep reduced reuse within a single step.
             self.clear_stage_tangent();
         }
     }

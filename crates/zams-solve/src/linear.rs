@@ -2663,6 +2663,10 @@ impl SparseFactor {
         self.backend.shape()
     }
 
+    pub(crate) fn used_reduced_retry(&self) -> bool {
+        self.backend.used_reduced_retry()
+    }
+
     pub(crate) fn invalidate_numeric(&mut self) {
         self.invalidate_warnings();
         self.backend.invalidate_numeric();

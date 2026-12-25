@@ -2773,6 +2773,9 @@ impl Simulator {
         if self.cross_step_chords() {
             self.circuit.clear_stage_tangent();
         }
+        if self.circuit.reduced_newton {
+            self.circuit.clear_reduced_retry();
+        }
         let mut controller = self.controller.clone();
         if self.stale_multistep_history() {
             controller.reset(&self.config);

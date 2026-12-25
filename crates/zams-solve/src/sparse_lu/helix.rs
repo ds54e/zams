@@ -942,6 +942,33 @@ impl HelixLu {
         Symbolic::cached(a, &super::matching(a)?, hard_limit(a))
     }
 
+    // A grounded voltage source has a singleton branch column. Pair it
+    // with its terminal before considering alternating paths through a
+    // retained RC rail. Such a path can displace good diagonal pivots and
+    // force a weighted retry whose scales depend on the first Jacobian.
+    fn reduced_matching(a: &CscPattern) -> Result<Vec<usize>> {
+        let mut rows: Vec<_> = (0..a.n).collect();
+        for j in 0..a.n {
+            let [i] = a.row_idx[a.column(j)] else {
+                continue;
+            };
+            if rows[j] == j && rows[i] == i {
+                rows.swap(i, j);
+            }
+        }
+        // Swaps preserve the permutation. Check every reverse edge and
+        // remaining diagonal before accepting it as a complete matching.
+        if rows
+            .iter()
+            .enumerate()
+            .all(|(j, i)| a.row_idx[a.column(j)].binary_search(i).is_ok())
+        {
+            Ok(rows)
+        } else {
+            super::matching(a)
+        }
+    }
+
     // Initial reduced matching is structural, so an ordered CSC hit
     // also skips the matching pass. The circuit OnceLock still shares
     // the resulting schedule across workers without any lookup here.
@@ -951,7 +978,7 @@ impl HelixLu {
                 plans.swap(0, i);
                 return Ok(Arc::clone(&plans[0]));
             }
-            let plan = Symbolic::build_reduced(a, &super::matching(a)?)?;
+            let plan = Symbolic::build_reduced(a, &Self::reduced_matching(a)?)?;
             plans.truncate(1);
             plans.insert(0, Arc::clone(&plan));
             Ok(plan)
@@ -1115,6 +1142,12 @@ impl HelixLu {
             .expect("numeric generation overflow");
         self.same_static_input = false;
         self.inverse_norm.take()
+    }
+
+    // A consumed retry changes future pivot choices even if the weighted
+    // order failed and the current factor is using GP.
+    pub(crate) fn used_reduced_retry(&self) -> bool {
+        self.symbolic.reduced && !self.retry_reduced
     }
 
     pub(crate) fn invalidate_numeric(&mut self) {

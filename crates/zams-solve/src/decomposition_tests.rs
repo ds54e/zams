@@ -1657,6 +1657,152 @@ fn reduced_newton_snapshot_and_checkpoint_restart_with_fresh_chords() -> Result<
     Ok(())
 }
 
+pub(super) fn check_rail_restart(
+    mut b: CircuitBuilder,
+    cells: usize,
+    method: crate::Method,
+    weak_gate: bool,
+    add_device: impl Fn(&mut CircuitBuilder, Node, Node) -> Result<()>,
+) -> Result<()> {
+    use crate::{Config, Simulator};
+
+    let h = if weak_gate { 1e-9 } else { 2f64.powi(-34) };
+    let stop = 32. * h;
+    // Declare the head of the rail before the two source branches. A
+    // structural matching search can then reach the gate through a drain.
+    let [supply, gate, mut rail] = ["supply", "gate", "rail"].map(|s| b.node(s));
+    b.voltage(supply, GROUND, Source::Dc(1.));
+    let v0 = if weak_gate { 0.8 } else { 0.7 };
+    let segment = if weak_gate { 1e-3 } else { 10. };
+    b.voltage(gate, GROUND, Source::Pwl(vec![(0., v0), (stop, 1.1)]));
+    b.resistor(supply, rail, 1.);
+    b.capacitor(rail, GROUND, 1e-12);
+    for _ in 0..cells {
+        let gate = if weak_gate {
+            // A genuinely weak pivot still needs numerical equilibration.
+            let g = b.private_node();
+            b.resistor(gate, g, 1e6);
+            b.capacitor(g, GROUND, 1e-15);
+            g
+        } else {
+            gate
+        };
+        let d = b.private_node();
+        let load = b.private_node();
+        let next = b.private_node();
+        b.resistor(rail, next, segment);
+        b.capacitor(next, GROUND, 1e-14);
+        rail = next;
+        b.resistor(rail, d, 1e3);
+        add_device(&mut b, d, gate)?;
+        // These loads remain reducible even if the whole rail is retained.
+        b.resistor(d, load, 200.);
+        b.capacitor(load, GROUND, 1e-13);
+    }
+    let c = b.build()?;
+    let start = |osdi_workers| -> Result<_> {
+        let config = Config {
+            method,
+            initial_step: h,
+            max_step: h,
+            adaptive: false,
+            reduced_newton: true,
+            osdi_workers,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
+        for _ in 0..5 {
+            sim.step(stop)?;
+        }
+        Ok(sim)
+    };
+    let trace = |sim: &mut Simulator| -> Result<_> {
+        let mut trace = Vec::new();
+        for _ in 0..3 {
+            sim.step(stop)?;
+            let mut bits = vec![sim.time.to_bits()];
+            for row in [&sim.x[..], sim.accepted_charge(), sim.accepted_qdot()]
+                .into_iter()
+                .chain((0..c.core.layouts.len()).map(|i| sim.accepted_osdi_states(i).unwrap()))
+            {
+                bits.extend(row.iter().map(|x| x.to_bits()));
+            }
+            bits.push(sim.trajectory_hash);
+            trace.push(bits);
+        }
+        assert_eq!(sim.circuit.newton_timing().condense_fallbacks, 0);
+        Ok(trace)
+    };
+    // With direct gate drive even a run that never takes a snapshot must
+    // agree. With a numerical retry, check disk-only and snapshot-only
+    // capture separately, since each must retire the old equilibration.
+    let mut reference = start(1)?;
+    if weak_gate {
+        reference.save_analog(std::io::sink())?;
+    }
+    let expected = trace(&mut reference)?;
+    for workers in [1, 4, 8, 20] {
+        let mut warm = start(workers)?;
+        {
+            let mut w = warm.circuit.workspace.lock().unwrap();
+            let shape = w.reduced_shape.unwrap();
+            assert_eq!(shape.max_comp_b, cells + 1);
+            assert_eq!(shape.retained_components, usize::from(cells >= 256));
+            let plan = w.reduced.as_mut().unwrap();
+            let lu = plan.lu.factorization.sparse_numeric().unwrap();
+            assert_eq!(lu.used_reduced_retry(), weak_gate);
+        }
+        let mark = warm.snapshot()?;
+        let check = |sim: &mut Simulator, path: &str| -> Result<()> {
+            let actual = trace(sim)?;
+            for (step, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a.len(), b.len());
+                for (word, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(
+                        x, y,
+                        "{method:?}, {cells} cells, {workers}T, weak gate {weak_gate}, {path}, step {step}, word {word}"
+                    );
+                }
+            }
+            Ok(())
+        };
+        check(&mut warm, "warm")?;
+        warm.restore(&mark)?;
+        check(&mut warm, "restore")?;
+
+        let mut writer = start(workers)?;
+        let mut bytes = vec![];
+        writer.save_analog(&mut bytes)?;
+        check(&mut writer, "warm after save")?;
+        let (mut restart, _) = Simulator::from_analog_checkpoint(
+            c.worker_clone()?,
+            writer.config.clone(),
+            true,
+            &bytes[..],
+        )?;
+        check(&mut restart, "disk")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reduced_rail_restart_zero_ulp() -> Result<()> {
+    use crate::Method::{Gear2, TrBdf2};
+    for (cells, method, weak_gate) in [
+        (255, Gear2, false),
+        (256, Gear2, false),
+        (300, Gear2, false),
+        (256, Gear2, true),
+        (256, TrBdf2, false),
+    ] {
+        check_rail_restart(CircuitBuilder::new(), cells, method, weak_gate, |b, d, g| {
+            b.mos1(Mos1::new(crate::MosType::Nmos, d, g, GROUND, GROUND));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn reduced_newton_repivots_only_after_ordinary_iterations() {
     let mut progress = PivotProgress::default();
