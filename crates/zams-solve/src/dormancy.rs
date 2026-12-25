@@ -1,15 +1,33 @@
-//! Opt-in dormancy for stateless, time-independent four-terminal devices.
+//! Opt-in dormancy for stateless, time-independent MOS devices.
+//! A partition contains either four-pin devices or entire nine-row devices.
+//! Internal rows share the decision, history and drift budget with the ports.
 //!
 //! Call `evaluate` for every Newton trial, including the final accepted point.
-//! Give each device its share of the row tolerance and the effective h (the
-//! reciprocal of the absolute charge coefficient). The caller owns integration
-//! history and must wake the device before changing its law, limiter or bias
-//! parameters. No Jacobian secant from a finite trace establishes a certificate.
+//! Use `evaluate_step` for multistep methods. Supply the actual charge
+//! coefficients and the device's share of the row tolerance. The caller owns
+//! integration history and must wake before changing the law or limiter.
+//! No Jacobian secant from a finite trace establishes a certificate.
 #![cfg_attr(not(test), expect(dead_code, reason = "no transient driver hook yet"))]
 
 use crate::{error, LocalStamp, Result};
 
-type Voltages = [f64; 4];
+type Voltages<const N: usize = 4> = [f64; N];
+
+/// Coefficients of Q_n, Q_{n-1}, Q_{n-2}. Use the actual integration
+/// stencil, including the unequal-step coefficients for variable BDF2.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChargeStep(pub [f64; 3]);
+
+impl ChargeStep {
+    pub fn euler(h: f64) -> Self {
+        Self([h.recip(), -h.recip(), 0.])
+    }
+
+    pub(crate) fn valid(self) -> bool {
+        let [a, b, c] = self.0;
+        a.is_normal() && a > 0. && b.is_finite() && b < 0. && c.is_finite() && c >= 0.
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DormancyMode {
@@ -45,7 +63,7 @@ impl Default for DormancyConfig {
 }
 
 impl DormancyConfig {
-    fn quiet(self, old: Voltages, new: Voltages) -> bool {
+    fn quiet<const N: usize>(self, old: Voltages<N>, new: Voltages<N>) -> bool {
         old.into_iter().zip(new).all(|(a, b)| {
             let limit = self.quiet_abs_v + self.quiet_rel * a.abs().max(b.abs());
             limit.is_finite() && (a - b).abs() < limit
@@ -89,9 +107,9 @@ impl DormancyShadowStats {
         self.eligible_evals as f64 / (self.skipped_evals + self.exact_evals).max(1) as f64
     }
 
-    fn audit(&mut self, predicted: &Prediction, exact: &LocalStamp, h: f64) -> bool {
-        let difference = |a: [f64; 4], b: &[f64]| {
-            if b.len() != 4 || !b.iter().all(|v| v.is_finite()) {
+    fn audit<const N: usize>(&mut self, predicted: &Prediction<N>, exact: &LocalStamp, a0: f64) {
+        let difference = |a: Voltages<N>, b: &[f64]| {
+            if b.len() != N || !b.iter().all(|v| v.is_finite()) {
                 return f64::INFINITY;
             }
             a.into_iter()
@@ -101,25 +119,23 @@ impl DormancyShadowStats {
         };
         let di = difference(predicted.i, &exact.f);
         let dq = difference(predicted.q, &exact.q);
-        let actual = di + dq / h;
+        let actual = di + dq * a0;
         self.max_current_error = self.max_current_error.max(di);
         self.max_charge_error = self.max_charge_error.max(dq);
         self.max_actual_residual = self.max_actual_residual.max(actual);
-        if actual > predicted.bound {
+        if actual > predicted.local {
             self.false_sleeps += 1;
-            return false;
         }
-        true
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct Anchor {
-    x: Voltages,
-    i: [f64; 4],
-    q: [f64; 4],
-    g: [f64; 16],
-    c: [f64; 16],
+struct Anchor<const N: usize> {
+    x: Voltages<N>,
+    i: Voltages<N>,
+    q: Voltages<N>,
+    g: [[f64; N]; N],
+    c: [[f64; N]; N],
     curvature: Curvature,
     roundoff_i: f64,
     roundoff_q: f64,
@@ -129,13 +145,16 @@ struct Certificate {
     radius: f64,
     quadratic: f64,
     roundoff: f64,
+    history: f64,
     limit: f64,
 }
 
-struct Prediction {
-    i: [f64; 4],
-    q: [f64; 4],
+struct Prediction<const N: usize> {
+    i: Voltages<N>,
+    q: Voltages<N>,
+    local: f64,
     bound: f64,
+    charge_error: f64,
     drift: f64,
 }
 
@@ -148,8 +167,8 @@ enum Wake {
     Certificate,
 }
 
-impl Anchor {
-    fn capture(x: Voltages, s: &LocalStamp, curvature: Curvature) -> Option<Self> {
+impl<const N: usize> Anchor<N> {
+    fn capture(x: Voltages<N>, s: &LocalStamp, curvature: Curvature) -> Option<Self> {
         let Curvature { l_i, l_q, radius_v } = curvature;
         if !radius_v.is_finite()
             || radius_v <= 0.
@@ -161,23 +180,28 @@ impl Anchor {
         }
         let i = s.f.as_slice().try_into().ok()?;
         let q = s.q.as_slice().try_into().ok()?;
-        let g = s.jf.as_slice().try_into().ok()?;
-        let c = s.jq.as_slice().try_into().ok()?;
-        // Never project an unbalanced exact stamp into a different device.
-        // The last terminal is dependent in both values and Jacobian columns.
-        let validate = |v: &[f64; 4], j: &[f64; 16]| {
-            if !v.iter().chain(j).all(|x| x.is_finite())
+        let matrix = |j: &[f64]| -> Option<[[f64; N]; N]> {
+            let (rows, rest) = j.as_chunks::<N>();
+            if !rest.is_empty() {
+                return None;
+            }
+            rows.try_into().ok()
+        };
+        let g = matrix(&s.jf)?;
+        let c = matrix(&s.jq)?;
+        // Do not turn a nonconserving stamp into a conserving one. The
+        // bridge constructs the last row as the dependent row in this order.
+        let validate = |v: &Voltages<N>, j: &[[f64; N]; N]| {
+            if !v.iter().chain(j.as_flattened()).all(|x| x.is_finite())
                 || v.iter().sum::<f64>() != 0.
-                || (0..4).any(|k| j[k] + j[k + 4] + j[k + 8] + j[k + 12] != 0.)
+                || (0..N).any(|k| j.iter().map(|row| row[k]).sum::<f64>() != 0.)
             {
                 return None;
             }
-            // Cover subtraction, four products and adds per independent row
-            // and the dependent row sum. Scale by absolute terms so cancellation
-            // cannot shrink the allowance. Include a floor for gradual underflow.
+            // Subtractions, products, accumulation and dependent row sum.
             let scale = v.iter().map(|x| x.abs()).sum::<f64>()
-                + radius_v * j.iter().map(|x| x.abs()).sum::<f64>();
-            let allowance = (64. * f64::EPSILON) * scale.max(f64::MIN_POSITIVE);
+                + radius_v * j.as_flattened().iter().map(|x| x.abs()).sum::<f64>();
+            let allowance = (16. * N as f64 * f64::EPSILON) * scale.max(f64::MIN_POSITIVE);
             allowance.is_finite().then_some(allowance)
         };
         Some(Self {
@@ -195,13 +219,13 @@ impl Anchor {
     /// Integrating the Jacobian difference along the segment gives the
     /// Ostrowski remainder (L_I + L_Q/h) * ||dx||_inf^2 / 2. Round costs up
     /// and the available budget and radius down. Recheck the bound at use.
-    fn certificate(&self, h: f64, tol: f64, eta: f64) -> Option<Certificate> {
-        if !h.is_finite() || h <= 0. || !tol.is_finite() || tol <= 0. {
+    fn certificate(&self, a0: f64, tol: f64, eta: f64) -> Option<Certificate> {
+        if !a0.is_normal() || a0 <= 0. || !tol.is_finite() || tol <= 0. {
             return None;
         }
         let Curvature { l_i, l_q, radius_v } = self.curvature;
         let limit = (eta * tol).next_down();
-        let roundoff = (self.roundoff_i + (self.roundoff_q / h).next_up()).next_up();
+        let roundoff = (self.roundoff_i + (self.roundoff_q * a0).next_up()).next_up();
         let available = (limit - roundoff).next_down();
         if !available.is_normal() || available <= 0. {
             return None;
@@ -209,7 +233,7 @@ impl Anchor {
         let (quadratic, radius) = if l_i == 0. && l_q == 0. {
             (0., radius_v)
         } else {
-            let k = (0.5 * (l_i + (l_q / h).next_up()).next_up()).next_up();
+            let k = (0.5 * (l_i + (l_q * a0).next_up()).next_up()).next_up();
             let square = available / k;
             if !k.is_normal() || !square.is_normal() {
                 return None;
@@ -220,51 +244,66 @@ impl Anchor {
             radius,
             quadratic,
             roundoff,
+            history: 0.,
             limit,
         })
     }
 
-    fn predict(
-        &self,
-        x: Voltages,
-        cert: Certificate,
-        spent: f64,
-        budget: f64,
-    ) -> std::result::Result<Prediction, Wake> {
-        let dx: Voltages = std::array::from_fn(|k| x[k] - self.x[k]);
+    fn displacement(&self, x: Voltages<N>) -> std::result::Result<(Voltages<N>, f64), Wake> {
+        let dx = std::array::from_fn(|k| x[k] - self.x[k]);
         if !dx.iter().all(|v| v.is_finite()) {
             return Err(Wake::Voltage);
         }
         let d = dx.into_iter().map(f64::abs).fold(0., f64::max);
-        if d == 0. {
-            return Ok(Prediction {
-                i: self.i,
-                q: self.q,
-                bound: 0.,
-                drift: spent,
-            });
-        }
-        let d = d.next_up();
+        Ok((dx, if d == 0. { 0. } else { d.next_up() }))
+    }
+
+    fn predict(
+        &self,
+        x: Voltages<N>,
+        cert: Certificate,
+        spent: f64,
+        budget: f64,
+    ) -> std::result::Result<Prediction<N>, Wake> {
+        let (dx, d) = self.displacement(x)?;
         if d >= cert.radius {
             return Err(Wake::Voltage);
         }
-        let nonlinear = ((cert.quadratic * d).next_up() * d).next_up();
-        let bound = (nonlinear + cert.roundoff).next_up();
+        let remainder = |k: f64, rounding: f64| {
+            if d == 0. {
+                return 0.;
+            }
+            let nonlinear = ((k * d).next_up() * d).next_up();
+            (nonlinear + rounding).next_up()
+        };
+        let local = remainder(cert.quadratic, cert.roundoff);
+        let charge_error = remainder((0.5 * self.curvature.l_q).next_up(), self.roundoff_q);
+        let bound = if cert.history == 0. {
+            local
+        } else {
+            (local + cert.history).next_up()
+        };
         if bound >= cert.limit {
             return Err(Wake::Certificate);
         }
         // Charge every reused Newton trial, even if a later trial moves back.
-        let drift = (spent + bound).next_up();
+        let drift = if bound == 0. {
+            spent
+        } else {
+            (spent + bound).next_up()
+        };
         if drift >= budget {
             return Err(Wake::Drift);
         }
-        let affine = |mut v: [f64; 4], j: &[f64; 16]| {
-            for (row, value) in v[..3].iter_mut().enumerate() {
-                for col in 0..4 {
-                    *value += j[4 * row + col] * dx[col];
+        let affine = |mut v: Voltages<N>, j: &[[f64; N]; N]| {
+            if d != 0. {
+                for (value, row) in v[..N - 1].iter_mut().zip(j) {
+                    for (slope, change) in row.iter().zip(dx) {
+                        *value += slope * change;
+                    }
                 }
+                v[N - 1] = -v[..N - 1].iter().sum::<f64>();
             }
-            v[3] = -(v[0] + v[1] + v[2]);
             v
         };
         let i = affine(self.i, &self.g);
@@ -272,34 +311,49 @@ impl Anchor {
         if !i.iter().chain(&q).all(|v| v.is_finite()) {
             return Err(Wake::Certificate);
         }
-        Ok(Prediction { i, q, bound, drift })
+        Ok(Prediction {
+            i,
+            q,
+            local,
+            bound,
+            charge_error,
+            drift,
+        })
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ChargePoint<const N: usize> {
+    x: Voltages<N>,
+    error: f64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct DeviceDormancyState {
-    previous: Option<Voltages>,
+pub(crate) struct DeviceDormancyState<const N: usize = 4> {
+    accepted: [Option<ChargePoint<N>>; 2],
+    pending: Option<ChargePoint<N>>,
+    pending_bound: f64,
     quiet_steps: u32,
     sleep_steps: u32,
     drift_accum: f64,
-    evaluated: bool,
 }
 
 /// Dense device ordinals within a solver partition. Keep membership, small
 /// counters, the large immutable anchors and diagnostics in separate arrays.
 /// There is no cross-device error reduction or shared drift budget.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DormancyManager {
+pub(crate) struct DormancyManager<const N: usize = 4> {
     config: DormancyConfig,
     asleep: Vec<u64>,
-    state: Vec<DeviceDormancyState>,
-    anchors: Vec<Option<Anchor>>,
+    state: Vec<DeviceDormancyState<N>>,
+    anchors: Vec<Option<Anchor<N>>>,
     stats: Vec<DormancyShadowStats>,
 }
 
-impl DormancyManager {
+impl<const N: usize> DormancyManager<N> {
     pub fn new(devices: usize, config: DormancyConfig) -> Result<Self> {
-        if config.min_quiet_steps < 2
+        if !matches!(N, 4 | 9)
+            || config.min_quiet_steps < 2
             || config.max_sleep_steps == 0
             || !config.quiet_abs_v.is_finite()
             || config.quiet_abs_v <= 0.
@@ -318,6 +372,10 @@ impl DormancyManager {
             anchors: vec![None; devices],
             stats: vec![DormancyShadowStats::default(); devices],
         })
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.config.mode == DormancyMode::Enabled
     }
 
     pub fn stats(&self, device: usize) -> &DormancyShadowStats {
@@ -348,18 +406,36 @@ impl DormancyManager {
     fn predict(
         &self,
         device: usize,
-        x: Voltages,
-        h: f64,
+        x: Voltages<N>,
+        step: ChargeStep,
         tol: f64,
-    ) -> std::result::Result<Prediction, Wake> {
+    ) -> std::result::Result<Prediction<N>, Wake> {
         let state = &self.state[device];
+        if !step.valid() {
+            return Err(Wake::Certificate);
+        }
         if state.sleep_steps >= self.config.max_sleep_steps {
             return Err(Wake::Refresh);
         }
         let anchor = self.anchors[device].as_ref().ok_or(Wake::Certificate)?;
-        let cert = anchor
-            .certificate(h, tol, self.config.eta_margin)
+        let mut cert = anchor
+            .certificate(step.0[0], tol, self.config.eta_margin)
             .ok_or(Wake::Certificate)?;
+        // Never use the last Newton trial as a predecessor. Even returning
+        // right to the anchor cannot repair an out-of-radius Q_{n-1} or
+        // Q_{n-2} after a step shrink. Debit their actual stencil weights.
+        for (point, &weight) in state.accepted.iter().zip(&step.0[1..]) {
+            if weight == 0. {
+                continue;
+            }
+            let point = point.ok_or(Wake::Certificate)?;
+            if anchor.displacement(point.x)?.1 >= cert.radius {
+                return Err(Wake::Certificate);
+            }
+            if point.error > 0. {
+                cert.history = (cert.history + (point.error * weight.abs()).next_up()).next_up();
+            }
+        }
         anchor.predict(x, cert, state.drift_accum, self.config.drift_budget)
     }
 
@@ -368,28 +444,44 @@ impl DormancyManager {
     pub fn evaluate(
         &mut self,
         device: usize,
-        x: Voltages,
+        x: Voltages<N>,
         h: f64,
+        kcl_tol: f64,
+        out: &mut LocalStamp,
+        exact: impl FnOnce(&mut LocalStamp) -> Result<Option<Curvature>>,
+    ) -> Result<()> {
+        self.evaluate_step(device, x, ChargeStep::euler(h), kcl_tol, out, exact)
+    }
+
+    pub fn evaluate_step(
+        &mut self,
+        device: usize,
+        x: Voltages<N>,
+        step: ChargeStep,
         kcl_tol: f64,
         out: &mut LocalStamp,
         exact: impl FnOnce(&mut LocalStamp) -> Result<Option<Curvature>>,
     ) -> Result<()> {
         let mut shadow = None;
         if self.is_dormant(device) {
-            match self.predict(device, x, h, kcl_tol) {
+            match self.predict(device, x, step, kcl_tol) {
                 Ok(p) => {
                     let stats = &mut self.stats[device];
                     stats.eligible_evals += 1;
                     stats.max_certified_residual = stats.max_certified_residual.max(p.bound);
                     self.state[device].drift_accum = p.drift;
-                    self.state[device].evaluated = true;
+                    self.state[device].pending = Some(ChargePoint {
+                        x,
+                        error: p.charge_error,
+                    });
+                    self.state[device].pending_bound = p.bound;
                     if self.config.mode == DormancyMode::Enabled {
                         let anchor = self.anchors[device].as_ref().unwrap();
-                        out.clear(4);
+                        out.clear(N);
                         out.f.copy_from_slice(&p.i);
                         out.q.copy_from_slice(&p.q);
-                        out.jf.copy_from_slice(&anchor.g);
-                        out.jq.copy_from_slice(&anchor.c);
+                        out.jf.copy_from_slice(anchor.g.as_flattened());
+                        out.jq.copy_from_slice(anchor.c.as_flattened());
                         stats.skipped_evals += 1;
                         return Ok(());
                     }
@@ -404,18 +496,21 @@ impl DormancyManager {
         if self.config.mode == DormancyMode::Off {
             return Ok(());
         }
-        let fresh = curvature
-            .and_then(|l| Anchor::capture(x, out, l))
-            .filter(|a| a.certificate(h, kcl_tol, self.config.eta_margin).is_some());
         if let Some(p) = shadow {
-            // Keep the same hypothetical anchor as Enabled. Recentering on
-            // the audit sample would hide slow ramps and reset their budget.
-            if !self.stats[device].audit(&p, out, h) || fresh.is_none() {
-                self.wake(device, Wake::Certificate);
-            }
-        } else if let Some(anchor) = fresh {
+            // Audit-only data (including a missing fresh certificate) cannot
+            // influence the hypothetical Enabled trajectory or its counters.
+            self.stats[device].audit(&p, out, step.0[0]);
+        } else if let Some(anchor) = curvature
+            .filter(|_| step.valid())
+            .and_then(|l| Anchor::capture(x, out, l))
+            .filter(|a| {
+                a.certificate(step.0[0], kcl_tol, self.config.eta_margin)
+                    .is_some()
+            })
+        {
             self.anchors[device] = Some(anchor);
-            self.state[device].evaluated = true;
+            self.state[device].pending = Some(ChargePoint { x, error: 0. });
+            self.state[device].pending_bound = 0.;
         } else {
             self.wake(device, Wake::Certificate);
         }
@@ -429,17 +524,19 @@ impl DormancyManager {
             return;
         }
         for device in 0..self.state.len() {
-            if !std::mem::take(&mut self.state[device].evaluated) {
+            let Some(point) = self.state[device].pending.take() else {
                 self.force_wake(device);
                 continue;
-            }
-            if self.is_dormant(device) {
-                self.state[device].sleep_steps += 1;
+            };
+            let dormant = self.is_dormant(device);
+            let state = &mut self.state[device];
+            let previous = state.accepted[0];
+            state.accepted = [Some(point), previous];
+            if dormant {
+                state.sleep_steps += 1;
                 continue;
             }
-            let state = &mut self.state[device];
-            let x = self.anchors[device].as_ref().unwrap().x;
-            if state.previous.is_some_and(|old| self.config.quiet(old, x)) {
+            if previous.is_some_and(|old| self.config.quiet(old.x, point.x)) {
                 state.quiet_steps += 1;
                 if state.quiet_steps >= self.config.min_quiet_steps {
                     self.asleep[device / 64] |= 1 << (device % 64);
@@ -447,7 +544,6 @@ impl DormancyManager {
             } else {
                 state.quiet_steps = 0;
             }
-            state.previous = Some(x);
         }
     }
 
@@ -471,12 +567,14 @@ impl DormancyManager {
         self.clone_from(snapshot);
     }
 
-    /// A solver checkpoint is an exact barrier on both sides of the restart.
-    pub fn checkpoint(&mut self) -> Self {
-        for device in 0..self.state.len() {
-            self.force_wake(device);
-        }
+    /// An exact copy, including pending trials, accepted history and counters.
+    pub fn checkpoint(&self) -> Self {
         self.snapshot()
+    }
+
+    pub fn pending_bound(&self, device: usize) -> Option<f64> {
+        let state = &self.state[device];
+        state.pending.map(|_| state.pending_bound)
     }
 }
 
@@ -649,6 +747,86 @@ mod tests {
     }
 
     #[test]
+    fn charge_history_is_recertified_on_step_shrink() {
+        let x = [0.; 4];
+        let far = [0.0025, 0., 0., 0.];
+        let tol = 1e-3;
+        for mode in [DormancyMode::Enabled, DormancyMode::Shadow] {
+            for shrink in [4., 16.] {
+                for bdf2 in [false, true] {
+                    let mut m = sleeping(config(mode), x);
+                    trial(&mut m, far, 1., tol);
+                    m.on_step_accepted();
+                    if bdf2 {
+                        trial(&mut m, x, 1., tol);
+                        m.on_step_accepted();
+                        // Euler only needs n-1. The pending trial must not
+                        // displace n-2 in the accepted BDF2 stencil.
+                        trial(&mut m, x, 1. / shrink, tol);
+                        assert!(m.is_dormant(0));
+                    }
+                    let before = *m.stats(0);
+                    let step = if bdf2 {
+                        // Unequal-step BDF2 with previous h=1.
+                        let ratio = 1. / shrink;
+                        ChargeStep([
+                            shrink * (1. + 2. * ratio) / (1. + ratio),
+                            -shrink * (1. + ratio),
+                            shrink * ratio * ratio / (1. + ratio),
+                        ])
+                    } else {
+                        ChargeStep::euler(1. / shrink)
+                    };
+                    // At the anchor the new-point error is exactly zero.
+                    // Only the accepted, now too distant predecessor can wake.
+                    let mut out = LocalStamp::default();
+                    m.evaluate_step(0, x, step, tol, &mut out, |s| Ok(Some(quadratic(x, s))))
+                        .unwrap();
+                    assert!(!m.is_dormant(0));
+                    assert_eq!(m.stats(0).wakeups_by_certificate, 1);
+                    assert_eq!(m.stats(0).exact_evals, before.exact_evals + 1);
+                    assert_eq!(m.stats(0).eligible_evals, before.eligible_evals);
+                }
+            }
+        }
+        // Both points fit the radius individually, but their error sum
+        // exceeds the row budget. This must also trigger an exact wake.
+        let mut m = sleeping(config(DormancyMode::Enabled), x);
+        trial(&mut m, far, 1., tol);
+        m.on_step_accepted();
+        trial(&mut m, far, 1., tol);
+        assert_eq!(m.stats(0).wakeups_by_certificate, 1);
+    }
+
+    #[test]
+    fn an_audit_cannot_change_the_hypothetical_enabled_path() {
+        let x = [0.; 4];
+        let mut live = sleeping(config(DormancyMode::Enabled), x);
+        let mut shadow = sleeping(config(DormancyMode::Shadow), x);
+        for n in 1..=12 {
+            let y = [f64::from(n) * 1e-5, 0., 0., 0.];
+            let mut out = LocalStamp::default();
+            for m in [&mut live, &mut shadow] {
+                m.evaluate(0, y, 1., 1e-3, &mut out, |s| {
+                    quadratic(y, s);
+                    if n == 4 {
+                        s.q[0] += 1.;
+                    }
+                    Ok(None) // An audit need not requalify the anchor.
+                })
+                .unwrap();
+                m.on_step_accepted();
+            }
+            assert_eq!(live.state, shadow.state);
+            assert_eq!(live.anchors, shadow.anchors);
+            assert_eq!(live.asleep, shadow.asleep);
+            assert_eq!(live.stats(0).skipped_evals, shadow.stats(0).eligible_evals);
+        }
+        assert_eq!(shadow.stats(0).eligible_evals, 12);
+        assert_eq!(shadow.stats(0).false_sleeps, 1);
+    }
+
+    #[test]
     fn invalid_inputs_never_seed_or_reuse_an_anchor() {
         let cfg = config(DormancyMode::Enabled);
         for bad in [
@@ -681,7 +859,7 @@ mod tests {
                 ..cfg
             },
         ] {
-            assert!(DormancyManager::new(1, bad).is_err());
+            assert!(DormancyManager::<4>::new(1, bad).is_err());
         }
         let mut m = DormancyManager::new(1, DormancyConfig::default()).unwrap();
         for _ in 0..10 {
@@ -794,7 +972,8 @@ mod tests {
         assert_eq!(m.stats(0).max_charge_error, 0.1);
         assert_eq!(m.stats(0).false_sleeps, 1);
         assert_eq!(m.stats(0).skipped_evals, 0);
-        assert!(!m.is_dormant(0));
+        // Keep auditing the whole hypothetical run, even after a violation.
+        assert!(m.is_dormant(0));
     }
 
     #[test]
@@ -842,10 +1021,12 @@ mod tests {
         assert_eq!(replay(&mut m), reference);
 
         m.restore(&image);
-        let restart = m.checkpoint();
-        assert!(!m.is_dormant(0));
-        assert_eq!(m.stats(0).wakeups_by_force, 1);
-        let reference = replay(&mut m);
+        let immutable: &DormancyManager = &m;
+        let restart = immutable.checkpoint();
+        assert!(m.is_dormant(0));
+        assert_eq!(m.stats(0).wakeups_by_force, 0);
+        assert_eq!(m, image);
+        assert_eq!(replay(&mut m), reference);
         m.restore(&restart);
         assert_eq!(replay(&mut m), reference);
     }
@@ -936,10 +1117,10 @@ mod tests {
                 assert!(live.stats(0).wakeups_by_drift > 0);
                 assert!(live.stats(0).wakeups_by_voltage > 0);
             }
-            if n == 1199 {
+            if n == 1198 {
                 assert!(gate < VTH && was_asleep && ran && !live.is_dormant(0));
             }
-            if gate >= VTH {
+            if n >= 1199 {
                 assert!(ran);
             }
             live.on_step_accepted();
@@ -961,8 +1142,12 @@ mod tests {
         }
         let audit = shadow.stats(0);
         eprintln!("ramp max relative error {worst_relative:e}, audit {audit:?}");
-        assert!(worst_relative > 0. && worst_relative < 1e-4);
-        assert!(audit.max_current_error > 0. && audit.max_charge_error > 0.);
+        assert!((4.59e-5..4.60e-5).contains(&worst_relative));
+        assert_eq!(audit.eligible_evals, 620);
+        assert_eq!(live.stats(0).skipped_evals, audit.eligible_evals);
+        assert_eq!(audit.exact_evals, 1209);
+        assert!((8.73e-11..8.74e-11).contains(&audit.max_current_error));
+        assert!((8.73e-22..8.74e-22).contains(&audit.max_charge_error));
         assert!(audit.max_actual_residual <= audit.max_certified_residual);
         assert!(audit.max_certified_residual < 1e-9);
         assert_eq!(audit.false_sleeps, 0);
@@ -1160,7 +1345,7 @@ mod tests {
                 }
             }
             assert!(
-                baseline > 0 && 2 * reduced <= baseline,
+                baseline > 0 && 10 * reduced <= baseline,
                 "stage {k}: {reduced}/{baseline}"
             );
             idle_exact += baseline;
@@ -1185,12 +1370,27 @@ mod tests {
         }
         let rmse = (squared / (reference.len() * STAGES) as f64).sqrt();
         eprintln!("MOS1 chain idle exact calls {idle_fast}/{idle_exact}, worst edge {max_edge_error:e} s, RMSE {rmse:e} V");
-        assert!(max_edge_error < 0.5e-12);
-        assert!(rmse < 0.1e-3);
+        assert_eq!((idle_fast, idle_exact), (17_196, 196_112));
+        assert!((2.26e-20..2.29e-20).contains(&max_edge_error));
+        assert!((1.64e-9..1.65e-9).contains(&rmse));
+        assert_eq!(
+            live.stats.iter().map(|s| s.skipped_evals).sum::<u64>(),
+            177_840
+        );
+        assert_eq!(
+            live.stats.iter().map(|s| s.exact_evals).sum::<u64>(),
+            51_282
+        );
+        assert_eq!(
+            live.stats.iter().map(|s| s.wakeups_by_voltage).sum::<u64>(),
+            56
+        );
         for id in 0..2 * STAGES {
-            assert!(live.stats(id).skipped_evals > 0);
-            assert!(live.stats(id).wakeups_by_voltage > 0);
-            assert!(audit.stats(id).eligible_fraction() > 0.);
+            assert!(live.stats(id).skipped_evals >= 5533);
+            assert!(live.stats(id).wakeups_by_drift >= 4);
+            assert!(audit.stats(id).wakeups_by_voltage > 0);
+            assert!(audit.stats(id).eligible_fraction() > 0.77);
+            assert!(audit.stats(id).max_actual_residual < 8.5e-11);
             assert_eq!(audit.stats(id).false_sleeps, 0);
         }
     }
