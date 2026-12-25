@@ -3,6 +3,7 @@ mod checkpoint;
 pub(crate) mod control;
 pub(crate) mod noise;
 pub(crate) mod summary;
+mod windows;
 use crate::deck::{DeckPlan, LoadedDeck, Probe};
 use crate::measure::{Peaks, Projection};
 use crate::probe_core::{voltage_difference, waveform_labels, PrintGrid, PrintSample};
@@ -37,6 +38,12 @@ Sweep axes precede time in waveform columns and label each JSON run.
 A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
 Without --probe, .print, .save and .probe select transient signals in deck order.
 With .option savecurrents, named branch currents supplement default or requested voltages.
+  --clock-period T     Try parallel .tran windows of positive duration T (e.g. 100n).
+                       Use --threads for parallel windows, with one worker per solve.
+                       Align clock stops with source breakpoints. Dense output and unsupported
+                       history use serial stepping. See --verbose for certification and fallback.
+                       Incompatible with --actimes, --stbtimes, --incremental, --restart,
+                       --restore, --save-state and --flight-record.
   --actimes T1,T2,...  Frozen-state AC: land the transient on each time (up to 64, strictly
                        increasing, within [0, tstop]) and run the deck's .ac sweep linearized
                        at x(T). Requires .ac and --probe; prints one AC table per time.
@@ -1392,7 +1399,8 @@ mod rc_startup {
     }
 }
 
-pub(super) fn run(args: Vec<String>) -> Result<()> {
+pub(super) fn run(mut args: Vec<String>) -> Result<()> {
+    let clock_period = windows::take_period(&mut args)?;
     let Some(mut flags) = parse_sim_flags(args)? else {
         writeln!(io::stdout(), "{HELP}\n\n{}", crate::help::RAW_HELP)?;
         writeln!(io::stdout(), "{}", control::HELP)?;
@@ -1449,6 +1457,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     } else {
         1
     };
+    // As in MC, the budget is shared across independent single-worker solves.
+    let solver_workers = if clock_period.is_some() { 1 } else { workers };
+    if clock_period.is_some() && crate::outcome::json() {
+        crate::outcome::report().threads = Some(solver_workers);
+    }
     // Validate explicit options before loading any deck or native model.
     let condense = crate::on_off(&flags, "--condense")?;
     let reduced_mode = reduced_mode(&flags)?;
@@ -1818,6 +1831,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             if !stop.is_finite() || !dt.is_finite() {
                 return Err("expected a finite .tran interval and stop time".into());
             }
+            let clock = clock_period
+                .map(|period| windows::plan(period, stop, workers))
+                .transpose()?;
             // Warn at the first affected sweep point, before initialization can fail.
             if let Some(hz) = reduced_fmax.filter(|_| !bandwidth_warned) {
                 let min_edge = circuit.min_source_edge_time_before(stop);
@@ -1998,7 +2014,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             // The CLI extracts UIC before parsing the solver deck. A time-zero
             // restart still needs its first-step policy, just like a fresh worker.
             config.uic = deck.uic;
-            config.osdi_workers = workers;
+            config.osdi_workers = solver_workers;
             // Checkpoints already mark an unobserved prefix as incomplete.
             config.observe_trajectory_hash =
                 profile || verify || cache_dir.is_some() || flags.contains_key("--flight-record");
@@ -2506,6 +2522,28 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 let (mut dt_min, mut dt_max, mut lte_peak) = (f64::INFINITY, 0_f64, 0_f64);
                 let mut dt_hit_max_step = 0_u64;
                 let solve = |sim: &mut Simulator| {
+                    if let Some(clock) = clock {
+                        let output = windows::Output {
+                            grid: &grid,
+                            accepted: accepted_grid,
+                            probes: !nodes.is_empty(),
+                            live: profile
+                                || export_counters
+                                || !four.is_empty()
+                                || !jumps.is_empty()
+                                || !resistances.is_empty()
+                                || !drives.is_empty()
+                                || !matches!(projection, Projection::Accepted),
+                            verbose,
+                        };
+                        output.advance(sim, clock, &deck, &mut measurements, |time, state| {
+                            endpoint(&mut actual.row, time, state);
+                            emit(&mut rows, &actual.row, false)?;
+                            actual.last_sample = Some(time);
+                            actual.index += 1;
+                            Ok(())
+                        })?;
+                    }
                     advance_with_projection(
                         sim,
                         &projection,
@@ -2741,7 +2779,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                         );
                         writeln!(
                             io::stderr(),
-                            "sim threads={workers} transient_s={:.9} trajectory_hash={digest}",
+                            "sim threads={solver_workers} transient_s={:.9} trajectory_hash={digest}",
                             elapsed.as_secs_f64()
                         )?;
                     }

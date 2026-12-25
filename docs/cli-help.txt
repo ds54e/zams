@@ -73,6 +73,12 @@ Sweep axes precede time in waveform columns and label each JSON run.
 A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
 Without --probe, .print, .save and .probe select transient signals in deck order.
 With .option savecurrents, named branch currents supplement default or requested voltages.
+  --clock-period T     Try parallel .tran windows of positive duration T (e.g. 100n).
+                       Use --threads for parallel windows, with one worker per solve.
+                       Align clock stops with source breakpoints. Dense output and unsupported
+                       history use serial stepping. See --verbose for certification and fallback.
+                       Incompatible with --actimes, --stbtimes, --incremental, --restart,
+                       --restore, --save-state and --flight-record.
   --actimes T1,T2,...  Frozen-state AC: land the transient on each time (up to 64, strictly
                        increasing, within [0, tstop]) and run the deck's .ac sweep linearized
                        at x(T). Requires .ac and --probe; prints one AC table per time.
