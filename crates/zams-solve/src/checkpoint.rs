@@ -198,7 +198,9 @@ impl PortableCheckpoint {
     ) -> Result<Option<crate::TralImage>> {
         portable_history(circuit)?;
         let (layout, params) = key(circuit, config, guards, true)?;
-        if layout != self.layout_hash {
+        if layout != self.layout_hash
+            || !circuit.compatible_modal_rows(&self.controller.alternating)
+        {
             return Err(error("portable checkpoint layout mismatch"));
         }
         if params != self.static_params_hash || self.uic_start != (self.time == 0. && config.uic) {
@@ -218,6 +220,8 @@ impl PortableCheckpoint {
         lineage: Arc<()>,
         tral: Option<crate::TralImage>,
     ) -> Simulator {
+        let mut controller = self.controller.clone();
+        circuit.restore_modal_rows(&mut controller.alternating);
         circuit.floating_jump = self.floating_jump;
         circuit.set_dense_promoted(self.dense_promoted);
         circuit.set_reduced_fallbacks(self.reduced_fallbacks);
@@ -255,7 +259,7 @@ impl PortableCheckpoint {
             guards,
             time: self.time,
             x: self.x.clone(),
-            controller: self.controller.clone(),
+            controller,
             trajectory_hash: self.trajectory_hash,
             stats: self.stats.clone(),
             norton: self.norton.to_vec().into(),
@@ -302,6 +306,10 @@ fn finish_key(
     (mut layout, mut params): (crate::fingerprint::Digest, crate::fingerprint::Digest),
     policy: &zams_api::SolverPolicy,
 ) -> Result<(u64, u64)> {
+    // Modal z, Q, -F and both multistep samples occupy stable, unused
+    // interior slots in the normal image. Reject a changed projection or
+    // newly probed interior before decoding any of those slots as voltages.
+    circuit.hash_evolution(&mut layout);
     layout.word(guards.len() as u64);
     for g in guards {
         g.hash_definition(&mut layout, &mut params)?;
@@ -446,7 +454,14 @@ impl Simulator {
     // Speculation may still fail, including before the first clock stop.
     pub(crate) fn window_root(&self) -> Result<Arc<SimSnapshot>> {
         let cp = self.window_checkpoint()?;
-        Ok(self.snapshot_from(&self.accepted, cp.controller))
+        let mut controller = cp.controller;
+        // An arena-local snapshot already owns the immutable modal layout.
+        if self.circuit.evolution.is_some() {
+            controller
+                .alternating
+                .clone_from(&self.controller.alternating);
+        }
+        Ok(self.snapshot_from(&self.accepted, controller))
     }
 
     // Internal windows share the same circuit and inputs. Use disk restart's
@@ -561,8 +576,9 @@ impl Simulator {
         (layout_hash, static_params_hash): (u64, u64),
         path_word: &[u8],
         a: &Accepted,
-        controller: Controller,
+        mut controller: Controller,
     ) -> PortableCheckpoint {
+        self.circuit.save_modal_rows(&mut controller.alternating);
         PortableCheckpoint {
             layout_hash,
             static_params_hash,

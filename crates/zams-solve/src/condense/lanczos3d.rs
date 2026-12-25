@@ -1963,10 +1963,8 @@ impl<'a> BlockLanczosModalRc<'a> {
     }
 }
 
-/// Certified, diagonal modal pencil for one connected interior. The
-/// transient still needs physical endpoints, including for probes, history,
-/// LTE and restart. Keep the existing single-RHS LDL solves for those and
-/// replace the much wider panel of port solves on every new coefficient.
+/// Certified port operator. The cold lift is needed only until the DC
+/// compatibility check. A running model retains no tall basis or factor.
 pub(super) struct LanczosSchur {
     ports: Vec<usize>,
     band: RangeInclusive<f64>,
@@ -1975,6 +1973,7 @@ pub(super) struct LanczosSchur {
     modes: Modes,
     diagonal: Vec<(f64, f64)>,
     uniform_spd: bool,
+    dc_lift: Columns,
     pub(super) relative: f64,
     pub(super) builds: usize,
 }
@@ -2020,15 +2019,36 @@ impl LanczosSchur {
             + 8. * gi.dim() as f64 * f64::from_bits(1);
         let uniform_spd = model.interior.alpha > 2. * (guard + high * deficit);
         let diagonal = (0..p).map(|i| (gb.bb[i][i], cb.bb[i][i])).collect();
+        // An indicator lift still has a small defect E on shunted nets.
+        // Complete the square at DC, where both the state and its rate
+        // must be zero. Correct the static port conductance too.
+        let defect = model.interior.factor.solve_panel(&model.p.e, workers)?;
+        let mut dc_lift = model.p.x;
+        for (x, correction) in dc_lift.iter_mut().zip(&defect) {
+            axpy(x, 1., correction);
+        }
+        let s0 = symmetric(p, |i, j| model.p.s0[i][j] - dot(&model.p.e[i], &defect[j]))?;
+        psd(s0.clone())?;
+        // Carry the static correction through the spectral certificate.
+        // On both axes Re Y_model >= S0, and ||Y_model|| is at most
+        // (1 + relative) ||Y_exact||. The triangle inequality therefore
+        // covers the actual change of feedthrough uniformly, including DC.
+        let shift = frob(&symmetric(p, |i, j| model.p.s0[i][j] - s0[i][j])?);
+        let mut relative = model.relative;
+        if shift != 0. {
+            relative += (1. + relative) * shift / frob(&model.p.s0);
+        }
+        check(&[relative])?;
         Ok(Self {
             ports,
             band: model.band,
-            s0: model.p.s0,
+            dc_lift,
+            s0,
             ce: model.p.ce,
             modes: model.modes,
             diagonal,
             uniform_spd,
-            relative: model.relative,
+            relative,
             builds: 0,
         })
     }
@@ -2073,6 +2093,82 @@ impl LanczosSchur {
         }
         self.builds += 1;
         Some(entries)
+    }
+}
+
+/// A congruence of the certified pencil in SI units. The first r
+/// unobserved slots carry z in volts. With D = diag(scale), the modal
+/// conductance is D² and the charge is D (Lambda D z + Y v) / high.
+/// Thus all integration formulas, including variable-step Gear and Trap,
+/// can use the ordinary accepted Q and -F stencils without a mutable
+/// "current mode" in the factor cache.
+#[derive(Debug)]
+pub(in crate::circuit) struct ModalPencil {
+    pub(in crate::circuit) rows: Vec<usize>,
+    pub(in crate::circuit) ports: Vec<usize>,
+    pub(in crate::circuit) s0: Columns,
+    pub(in crate::circuit) ce: Columns,
+    pub(in crate::circuit) taps: Vec<(f64, f64)>,
+    pub(in crate::circuit) diagonal: Vec<(f64, f64)>,
+    pub(in crate::circuit) coupling: Columns,
+    pub(super) boundary: Vec<usize>,
+    pub(super) relative: f64,
+}
+
+impl LanczosSchur {
+    pub(super) fn evolution(
+        &self,
+        rows: &[usize],
+        kept: &[usize],
+        dc: &[f64],
+    ) -> Option<ModalPencil> {
+        if self.rank() == 0 || self.rank() >= rows.len() || !(0. ..=1e-4).contains(&self.relative) {
+            return None;
+        }
+        let ports: Vec<_> = self.ports.iter().map(|&i| kept[i]).collect();
+        let v: Vec<_> = ports.iter().map(|&i| dc[i]).collect();
+        let scale = norm(&v).max(1.);
+        for (i, &row) in rows.iter().enumerate() {
+            let lifted = -self
+                .dc_lift
+                .iter()
+                .zip(&v)
+                .map(|(x, &u)| x[i] * u)
+                .sum::<f64>();
+            let drift = (dc[row] - lifted).abs();
+            if !drift.is_finite() || drift > 1e-9 * scale {
+                return None;
+            }
+        }
+        let high = *self.band.end();
+        let mut diagonal = Vec::with_capacity(self.rank());
+        let mut coupling = Vec::with_capacity(self.rank());
+        for (&lambda, y) in self.modes.lambda.iter().zip(&self.modes.y) {
+            let d = norm(y) / lambda;
+            let g = d * d;
+            let c = g * (lambda / high);
+            let tap: Vec<_> = y.iter().map(|v| d * (v / high)).collect();
+            if !(g > 0. && c > 0. && g.is_finite() && c.is_finite() && all_finite(&tap)) {
+                return None;
+            }
+            diagonal.push((g, c));
+            coupling.push(tap);
+        }
+        Some(ModalPencil {
+            rows: rows.to_vec(),
+            ports,
+            boundary: self.ports.clone(),
+            taps: self.diagonal.clone(),
+            diagonal,
+            coupling,
+            ce: self
+                .ce
+                .iter()
+                .map(|row| row.iter().map(|x| x / high).collect())
+                .collect(),
+            s0: self.s0.clone(),
+            relative: self.relative,
+        })
     }
 }
 
@@ -3193,18 +3289,28 @@ Cg rx 0 5f
     fn mx_automatic_lanczos_cmos_mesh_matches_ax() -> Result<()> {
         use crate::ReducedPreset;
         let c = cmos_mesh_contacts(true)?;
-        let nodes = ["tx", "rx", "a129", "out"].map(|s| c.node(s).unwrap());
+        // Observe the interior separately in mx_probed_mesh_keeps_physical_rows.
+        let nodes = ["tx", "rx", "clk", "out"].map(|s| c.node(s).unwrap());
         // Hold the time grid fixed to isolate the port approximation from
         // the presets' different LTE policies. No diagnostic modal option.
         let run = |preset, workers| -> Result<_> {
             let mut deck = c.worker_clone()?;
             deck.set_reduced_preset(Some(preset));
-            let mut sim = transient(deck, Method::SpiceTrap, workers, false)?;
+            // Both trapezoidal controllers can switch formulas after an
+            // interior voltage reversal even on a prescribed grid. Gear2
+            // fixes the formula as well as h for this projection test.
+            let mut sim = transient(deck, Method::Gear2, workers, false)?;
             let stop = 500e-12;
             let mut trace = Vec::new();
             let mut bits = Vec::new();
             while sim.time < stop {
+                let prefix = sim.trajectory_hash;
                 let (step, _) = sim.step(stop)?;
+                assert_eq!(
+                    sim.trajectory_hash,
+                    crate::hash_state(prefix, step.end, &sim.x),
+                    "skipping padding must preserve the complete trajectory digest"
+                );
                 trace.push(nodes.map(|n| sim.x[n.0]));
                 bits.push(step.end.to_bits());
                 bits.extend(
@@ -3222,6 +3328,11 @@ Cg rx 0 5f
                 assembler.lanczos_builds() > 0,
                 matches!(preset, ReducedPreset::Mx { .. })
             );
+            if matches!(preset, ReducedPreset::Mx { .. }) {
+                assert!(assembler.only_modal_solves());
+                assert!(plan.interior.len() < 256);
+                assert!(plan.interior.iter().any(|&i| sim.x[i] != 0.));
+            }
             assert_eq!(w.timing.condense_fallbacks, 0);
             assert_eq!(w.reduced_recovery.exact_retry_succeeded, 0);
             Ok((trace, bits))
@@ -3243,8 +3354,280 @@ Cg rx 0 5f
     }
 
     #[test]
-    fn mx_failed_port_audit_keeps_lanczos_off_across_stages_and_restart() -> Result<()> {
+    fn mx_modal_trap_port_waveforms_match_ax() -> Result<()> {
+        use crate::ReducedPreset;
+        let c = cmos_mesh_contacts(true)?;
+        let ports = ["tx", "rx", "out"].map(|s| c.node(s).unwrap());
+        // Retain SpiceTrap's automatic damping. Compare the actual dense
+        // output on a uniform grid even if the controllers cut differently.
+        let run = |preset| -> Result<_> {
+            let mut deck = c.worker_clone()?;
+            deck.set_reduced_preset(Some(preset));
+            let dt = 1e-12;
+            let mut sim = Simulator::new(
+                deck,
+                Config {
+                    method: Method::SpiceTrap,
+                    reduced_newton: true,
+                    initial_step: dt,
+                    max_step: dt,
+                    adaptive: false,
+                    ..Config::default()
+                },
+                vec![],
+                true,
+            )?;
+            let mut samples = Vec::new();
+            let stop = 500. * dt;
+            while sim.time < stop {
+                let (step, _) = sim.step(stop)?;
+                while (samples.len() + 1) as f64 * dt <= step.end {
+                    let t = (samples.len() + 1) as f64 * dt;
+                    let u = (t - step.start) / (step.end - step.start);
+                    samples.push(ports.map(|n| step.node_at(n, u)));
+                }
+            }
+            assert_eq!(samples.len(), 500);
+            if matches!(preset, ReducedPreset::Mx { .. }) {
+                let w = sim.circuit.workspace.lock().unwrap();
+                let plan = w.reduced.as_ref().unwrap();
+                assert!(plan.assembler.as_ref().unwrap().only_modal_solves());
+                assert_eq!(w.timing.condense_fallbacks, 0);
+            }
+            Ok(samples)
+        };
+        let reference = run(ReducedPreset::Ax)?;
+        let actual = run(ReducedPreset::Mx {
+            reference_max_step: 4e-12,
+        })?;
+        let worst = reference
+            .iter()
+            .flatten()
+            .zip(actual.iter().flatten())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0., f64::max);
+        assert!(worst < 1e-4, "maximum port error {worst} V");
+        Ok(())
+    }
+
+    #[test]
+    fn mx_modal_requires_cold_equilibrium_and_unobserved_rows() -> Result<()> {
         let mut c = cmos_mesh_contacts(true)?;
+        let step = 16e-12;
+        c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
+            reference_max_step: step,
+        }));
+        let mut sim = transient(c, Method::Gear2, 1, false)?;
+        assert_eq!(sim.circuit.candidates.len(), 1);
+        let row = sim.circuit.candidates[0].rows[40];
+        {
+            let mut w = sim.circuit.workspace.lock().unwrap();
+            let plan = w.reduced.as_mut().unwrap().assembler.as_mut().unwrap();
+            let observed = vec![false; sim.x.len()];
+            let mut drift = sim.x.to_vec();
+            drift[row] += 1e-6;
+            assert!(plan.certify_evolution(step, &drift, &observed).is_empty());
+        }
+        // A full vector export also wins over a time-zero certificate.
+        assert_eq!(sim.circuit.initial().len(), sim.x.len());
+        sim.step(1e-11)?;
+        assert!(sim.circuit.evolution.is_none());
+        assert!(sim.x[row] > 1.5);
+        Ok(())
+    }
+
+    #[test]
+    fn mx_current_monitor_with_direct_handles_protects_the_whole_mesh() -> Result<()> {
+        use crate::{CurrentProbe, Node, GROUND};
+        let mut c = cmos_mesh_contacts(true)?;
+        c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
+            reference_max_step: 16e-12,
+        }));
+        let mut monitored = transient(c.worker_clone()?, Method::SpiceTrap, 1, false)?;
+        let rows = &monitored.circuit.candidates[0].rows;
+        let p = Node(rows[100]);
+        let n = Node(rows[101]);
+        monitored
+            .current_probes
+            .push(CurrentProbe::new(p, n, 1. / 800.));
+        monitored.step(1e-11)?;
+        assert!(monitored.circuit.evolution.is_none());
+        assert!(monitored.current_probes[0].min_n > 1.5);
+        // A port monitor is allowed. Adding an interior monitor once the
+        // physical history has been discarded must fail before sampling.
+        let mut live = transient(c, Method::SpiceTrap, 1, false)?;
+        let port = Node(live.circuit.candidates[0].ports[0]);
+        live.current_probes
+            .push(CurrentProbe::new(port, GROUND, 1e-6));
+        live.step(1e-11)?;
+        assert!(live.circuit.evolution.is_some());
+        let hash = live.trajectory_hash;
+        live.current_probes.push(CurrentProbe::new(port, n, 1e-6));
+        assert!(live.step(2e-11).is_err());
+        assert_eq!(hash, live.trajectory_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn mx_probed_mesh_keeps_physical_rows() -> Result<()> {
+        use crate::ReducedPreset;
+        let c = cmos_mesh_contacts(true)?;
+        let interior = c.probe_node("a129").unwrap();
+        let nodes = ["tx", "rx", "out"].map(|s| c.node(s).unwrap());
+        let run = |preset| -> Result<_> {
+            let mut deck = c.worker_clone()?;
+            deck.set_reduced_preset(Some(preset));
+            let mut sim = transient(deck, Method::SpiceTrap, 4, false)?;
+            let mut trace = Vec::new();
+            while sim.time < 500e-12 {
+                sim.step(500e-12)?;
+                trace.push([nodes[0], nodes[1], interior, nodes[2]].map(|n| sim.x[n.0]));
+            }
+            let w = sim.circuit.workspace.lock().unwrap();
+            let plan = w.reduced.as_ref().unwrap();
+            assert!(plan.interior.contains(&interior.0));
+            assert_eq!(plan.interior.len(), 256);
+            assert_eq!(plan.assembler.as_ref().unwrap().lanczos_builds(), 0);
+            assert_eq!(w.timing.condense_fallbacks, 0);
+            Ok(trace)
+        };
+        let exact = run(ReducedPreset::Ax)?;
+        let mx = ReducedPreset::Mx {
+            reference_max_step: 16e-12,
+        };
+        let tested = run(mx)?;
+        // Measurement bindings may resolve against an initialized solver.
+        let mut late = cmos_mesh_contacts(true)?;
+        late.set_reduced_preset(Some(mx));
+        let mut sim = transient(late, Method::SpiceTrap, 1, false)?;
+        assert_eq!(sim.circuit.probe_node("a129"), Some(interior));
+        for sample in &exact {
+            sim.step(500e-12)?;
+            assert_eq!(sim.x[interior.0].to_bits(), sample[2].to_bits());
+            assert!(sim.circuit.evolution.is_none());
+        }
+        // The disk loader runs before .meas is bound on the new circuit.
+        let mut disk = Vec::new();
+        sim.save_analog(&mut disk)?;
+        let mut fresh = cmos_mesh_contacts(true)?;
+        fresh.set_reduced_preset(Some(mx));
+        let (mut restored, _) =
+            Simulator::from_analog_checkpoint(fresh, sim.config.clone(), true, disk.as_slice())?;
+        assert_eq!(restored.circuit.probe_node("a129"), Some(interior));
+        sim.step(510e-12)?;
+        restored.step(510e-12)?;
+        assert_eq!(restored.trajectory_hash, sim.trajectory_hash);
+        assert!(restored.circuit.evolution.is_none());
+        assert!(tested.iter().any(|v| v[2] < 0.3));
+        assert!(tested.iter().any(|v| v[2] > 1.5));
+        assert_eq!(exact.len(), tested.len());
+        for (x, y) in exact.iter().flatten().zip(tested.iter().flatten()) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mx_modal_history_reject_restore_and_disk_restart() -> Result<()> {
+        let mut c = cmos_mesh_contacts(true)?;
+        c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
+            reference_max_step: 16e-12,
+        }));
+        let stop = 500e-12;
+        let bits = |s: &Simulator| {
+            let mut values = vec![s.time.to_bits(), s.trajectory_hash];
+            values.extend(
+                s.x.iter()
+                    .chain(s.accepted_charge())
+                    .chain(s.accepted_qdot())
+                    .map(|x| x.to_bits()),
+            );
+            values
+        };
+        for method in [Method::SpiceTrap, Method::Gear2] {
+            let mut sim = transient(c.worker_clone()?, method, 1, true)?;
+            while sim.time < 155e-12 {
+                sim.step(stop)?;
+            }
+            assert!(sim.stats.rejected > 0);
+            let layout = sim.circuit.evolution.as_ref().unwrap();
+            assert_eq!(layout.pencils.len(), 1);
+            let pencil = &layout.pencils[0];
+            assert_eq!(pencil.rows.len(), 256);
+            for &row in &pencil.rows[pencil.diagonal.len()..] {
+                assert_eq!(sim.x[row], 0.);
+                assert_eq!(sim.accepted_charge()[row], 0.);
+                assert_eq!(sim.accepted_qdot()[row], 0.);
+                assert!(!sim.circuit.has_charge_storage(row));
+            }
+            let cp = sim.checkpoint(&[])?;
+            let mut parallel = transient(c.worker_clone()?, method, 4, true)?;
+            parallel.resume(&cp)?;
+            let mut disk = Vec::new();
+            sim.save_analog(&mut disk)?;
+            let (mut cold, _) = Simulator::from_analog_checkpoint(
+                c.worker_clone()?,
+                sim.config.clone(),
+                true,
+                disk.as_slice(),
+            )?;
+            // DC initialization and limiter replay can return full
+            // physical iterates to the workspace before the first step.
+            {
+                let mut w = cold.circuit.workspace.lock().unwrap();
+                for buf in &mut w.newton_scratch.iterates {
+                    buf.resize(cold.x.len(), 0.);
+                    buf.fill(0.375);
+                }
+            }
+            let saved = sim.snapshot()?;
+            sim.step(stop)?;
+            let first = bits(&sim);
+            sim.restore(&saved)?;
+            assert_eq!(sim.step(stop)?.0.end.to_bits(), first[0]);
+            assert!(bits(&sim) == first);
+            loop {
+                parallel.step(stop)?;
+                cold.step(stop)?;
+                assert!(bits(&sim) == bits(&parallel));
+                assert!(bits(&sim) == bits(&cold));
+                if sim.time >= stop {
+                    break;
+                }
+                sim.step(stop)?;
+            }
+            for run in [&sim, &parallel, &cold] {
+                let w = run.circuit.workspace.lock().unwrap();
+                assert!(w
+                    .reduced
+                    .as_ref()
+                    .unwrap()
+                    .assembler
+                    .as_ref()
+                    .unwrap()
+                    .only_modal_solves());
+                assert_eq!(w.timing.condense_fallbacks, 0);
+            }
+            let mut late = cmos_mesh_contacts(true)?;
+            late.set_reduced_preset(c.reduced_preset);
+            let mut other = transient(late, method, 1, true)?;
+            other.circuit.probe_node("a0").unwrap();
+            assert!(other.resume(&cp).is_err());
+            let mut probed = cmos_mesh_contacts(true)?;
+            probed.set_reduced_preset(c.reduced_preset);
+            probed.probe_node("a0").unwrap();
+            let mut other = transient(probed, method, 1, true)?;
+            assert!(other.resume(&cp).is_err());
+            assert!(other.restart_analog(disk.as_slice()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mx_failed_port_audit_keeps_lanczos_off_across_stages_and_restart() -> Result<()> {
+        // Exercise the port audit with physical histories. Automatic mx
+        // evolution discards those histories once the first step starts.
+        let mut c = cmos_mesh_contacts(true)?.with_block_lanczos_rc(1e9..=1e13, 1e10, 6, 1e-6);
         c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
             reference_max_step: 16e-12,
         }));
@@ -3260,7 +3643,7 @@ Cg rx 0 5f
             assert!(w.prepare_reduced(&sim.circuit));
             let plan = w.reduced.as_mut().unwrap();
             let tx = plan.index[sim.circuit.node("tx").unwrap().0];
-            let panel = plan.assembler.as_mut().unwrap().lanczos_panel_mut().unwrap();
+            let panel = plan.assembler.as_mut().unwrap().lanczos.as_mut().unwrap();
             let i = panel.ports.binary_search(&tx).unwrap();
             panel.s0[i][i] += 0.01;
         }
@@ -3282,6 +3665,8 @@ Cg rx 0 5f
             run.advance(stop)?;
             let w = run.circuit.workspace.lock().unwrap();
             let assembler = w.reduced.as_ref().unwrap().assembler.as_ref().unwrap();
+            assert!(w.mx_lanczos_disabled);
+            assert!(assembler.lanczos.is_none());
             assert!(assembler.lanczos_profile().is_none());
             assert_eq!(assembler.lanczos_builds(), 0);
             Ok(run.trajectory_hash)
@@ -3298,7 +3683,8 @@ Cg rx 0 5f
             run.step(stop)?;
             let w = run.circuit.workspace.lock().unwrap();
             let assembler = w.reduced.as_ref().unwrap().assembler.as_ref().unwrap();
-            assert!(assembler.lanczos_builds() > 0);
+            assert!(!w.mx_lanczos_disabled);
+            assert!(assembler.lanczos.as_ref().unwrap().audits > 0);
         }
         Ok(())
     }

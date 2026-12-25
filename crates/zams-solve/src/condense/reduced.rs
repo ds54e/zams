@@ -1,7 +1,7 @@
 //! Reduced-domain Newton assembly. Only the passive interior must be
 //! invertible here: the passive boundary alone can legitimately float.
 
-use super::lanczos3d::{Band, LanczosSchur};
+use super::lanczos3d::{Band, LanczosSchur, ModalPencil};
 use super::{
     finite_solution, gather_slots, take_prefix, DirtySlots, Kind, PhaseTimer, Plan,
     ReducePhaseStats, Refresh, Rook, RESIDUAL_TAU, VALUE_JOB,
@@ -219,6 +219,31 @@ pub struct PassiveSchur<const TIMED: bool = false> {
     reject_expansions: u32,
 }
 
+fn partition_blocks(blocks: &[Block], n: usize, workers: usize) -> Vec<Partition> {
+    // One contiguous job per lane. Balance packed rows, keeping each
+    // block and its mutable LDL workspace exclusively owned by one job.
+    let lanes = if n >= PAR_MIN_INTERIOR_ROWS {
+        workers.min(blocks.len())
+    } else {
+        1
+    };
+    let mut start = 0;
+    let mut partitions = Vec::with_capacity(lanes);
+    for lane in 1..=lanes {
+        let target = n / lanes * lane + (n % lanes).min(lane);
+        let end = (blocks.partition_point(|b| b.range.end < target) + 1)
+            .clamp(start + 1, blocks.len() - (lanes - lane));
+        partitions.push(Partition {
+            blocks: start..end,
+            log: RefineLog::default(),
+            columns: Vec::new(),
+            transfers: Vec::new(),
+        });
+        start = end;
+    }
+    partitions
+}
+
 impl PassiveSchur {
     pub fn new(g: Matrix, c: Matrix, boundary: usize, workers: usize) -> Result<Self> {
         Self::build(g, c, boundary, workers)
@@ -318,27 +343,8 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                 }
             }
         }
-        // One contiguous job per lane. Balance packed rows, keeping each
-        // block and its mutable LDL workspace exclusively owned by one job.
-        let lanes = if n >= PAR_MIN_INTERIOR_ROWS {
-            workers.min(blocks.len())
-        } else {
-            1
-        };
-        let mut start = 0;
-        let mut partitions = Vec::with_capacity(lanes);
-        for lane in 1..=lanes {
-            let target = n / lanes * lane + (n % lanes).min(lane);
-            let end = (blocks.partition_point(|b| b.range.end < target) + 1)
-                .clamp(start + 1, blocks.len() - (lanes - lane));
-            partitions.push(Partition {
-                blocks: start..end,
-                log: RefineLog::default(),
-                columns: Vec::new(),
-                transfers: Vec::new(),
-            });
-            start = end;
-        }
+        let mut partitions = partition_blocks(&blocks, n, workers);
+        let lanes = partitions.len();
         // Compilation depends only on the stamps of each block. Use the
         // same ordered partitions as the numeric builds and solves.
         let mut remaining = &mut blocks[..];
@@ -637,6 +643,14 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                     // changed by a previous endpoint trial. Reset all of them
                     // before applying even the first (possibly tied) term.
                     for plan in &*plans {
+                        if plan.diagonal_modes {
+                            // Every mode has a dense column of port taps.
+                            // Restore a single copy of each modal history.
+                            for i in plan.range.clone() {
+                                rhs[i - start] = history[rows[i]];
+                            }
+                            continue;
+                        }
                         for edge in &plan.ib {
                             let i = plan.range.start + edge.j;
                             rhs[i - start] = history[rows[i]];
@@ -665,7 +679,20 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                         continue;
                     }
                     let mut source = direct.map(|b| &b[plan.range.clone()]);
-                    if let Some(boundary) = boundary {
+                    if let Some(boundary) = boundary.filter(|_| plan.diagonal_modes) {
+                        if let Some(b) = source.take() {
+                            scratch.copy_from_slice(b);
+                        }
+                        // Modal taps are packed as contiguous r-vectors
+                        // in port order. Apply each voltage to all modes.
+                        let taps = &block.values[plan.ib_slots.clone()];
+                        for (port, column) in plan.ib.chunks_exact(n).zip(taps.chunks_exact(n)) {
+                            let voltage = boundary[port[0].i];
+                            for (v, &a) in scratch.iter_mut().zip(column) {
+                                *v -= a * voltage;
+                            }
+                        }
+                    } else if let Some(boundary) = boundary {
                         // Borrow ordered history until the first live coupling.
                         // check_rhs already validated every untouched row.
                         for (edge, &a) in plan.ib.iter().zip(&block.values[plan.ib_slots.clone()]) {
@@ -912,6 +939,7 @@ pub struct ReducedDomainAssembler<const TIMED: bool = false> {
     pub(in crate::circuit) modal: Option<Box<modal::ModalPassiveBlock>>,
     pub(in crate::circuit) lanczos: Option<Box<super::lanczos3d::LanczosBlock>>,
     lanczos_setup: std::time::Duration,
+    evolving: Vec<Arc<ModalPencil>>,
     pattern: CscPattern,
     active: ActiveSlots,
     // RHS-only calls can move the passive LRU without changing this overlay.
@@ -1094,6 +1122,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
             modal: None,
             lanczos: None,
             lanczos_setup: std::time::Duration::ZERO,
+            evolving: Vec::new(),
             pattern: pattern.clone(),
             active: ActiveSlots {
                 head: vec![usize::MAX; nnz],
@@ -1204,15 +1233,18 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         Ok(())
     }
 
-    pub(in crate::circuit) fn enable_mx_lanczos(&mut self, reference_max_step: f64) {
-        // The reference ceiling is four times the original print limit.
-        // Cover at least the mx 10 GHz knee on the imaginary axis. On
-        // the real axis include BE and trap down to a twentieth of the
-        // knee period. Outside that band use the exact Schur columns.
+    /// Select once at cold DC. An observed component must keep both its
+    /// exact Schur columns and its physical history, even on a later retry.
+    pub(in crate::circuit) fn certify_evolution(
+        &mut self,
+        reference_max_step: f64,
+        dc: &[f64],
+        observed: &[bool],
+    ) -> Vec<Arc<ModalPencil>> {
         if self.passive.order.len() < 256
             || !(reference_max_step > 0. && reference_max_step.is_finite())
         {
-            return;
+            return Vec::new();
         }
         let knee = (2. / reference_max_step).max(1e10);
         let band = Band {
@@ -1220,57 +1252,140 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
             f_knee: knee,
         };
         let now = std::time::Instant::now();
-        for block in &mut self.passive.blocks {
-            block.lanczos = block
-                .project(band.clone(), self.passive.workers)
-                .map(Box::new);
-        }
+        let pencils = self
+            .passive
+            .blocks
+            .iter()
+            .filter_map(|block| {
+                let rows = &self.interior[block.range.clone()];
+                if rows.len() < 256 || rows.iter().any(|&i| observed[i]) {
+                    return None;
+                }
+                block
+                    .project(band.clone(), self.passive.workers)?
+                    .evolution(rows, &self.kept, dc)
+                    .map(Arc::new)
+            })
+            .collect();
         self.lanczos_setup = now.elapsed();
+        pencils
+    }
+
+    /// Replace whole blocks before any coefficient enters the LRU. The
+    /// active ordering is shared by gather, expansion and the chord seed.
+    /// No factor or transfer slot for the discarded RC rows survives.
+    pub(in crate::circuit) fn bind_evolution(
+        &mut self,
+        pencils: &[Arc<ModalPencil>],
+    ) -> Result<Vec<usize>> {
+        let s = &mut self.passive;
+        debug_assert!(s.cache.is_empty());
+        let mut selected = pencils.iter().peekable();
+        let mut rows = Vec::new();
+        for block in &mut s.blocks {
+            let original = &self.interior[block.range.clone()];
+            let start = rows.len();
+            if let Some(p) = selected.next_if(|p| p.rows == original) {
+                if !p
+                    .boundary
+                    .iter()
+                    .map(|&i| self.kept[i])
+                    .eq(p.ports.iter().copied())
+                {
+                    return Err(error("modal port mapping changed"));
+                }
+                let rank = p.diagonal.len();
+                rows.extend_from_slice(&original[..rank]);
+                *block = Block {
+                    diagonal_modes: true,
+                    ..Default::default()
+                };
+                for (i, &(g, c)) in p.diagonal.iter().enumerate() {
+                    block.ii.push(Stamp { i, j: i, g, c });
+                }
+                for (a, &i) in p.boundary.iter().enumerate() {
+                    // Remove the tap pair before scaling by k. In particular
+                    // never subtract a large resistive tap from a tiny Y(k).
+                    let (g, c) = p.taps[a];
+                    if let Some(diag) = s.bb.iter_mut().find(|x| x.i == i && x.j == i) {
+                        diag.g -= g;
+                        diag.c -= c;
+                    } else {
+                        return Err(error("missing modal tap diagonal"));
+                    }
+                    for (b, &j) in p.boundary.iter().enumerate() {
+                        s.bb.push(Stamp {
+                            i,
+                            j,
+                            g: p.s0[a][b],
+                            c: p.ce[a][b],
+                        });
+                    }
+                    for (j, y) in p.coupling.iter().enumerate() {
+                        let c = y[a];
+                        block.ib.push(Stamp { i, j, g: 0., c });
+                        block.bi.push(Stamp { i, j, g: 0., c });
+                    }
+                }
+                block.bi_slots = rank..rank + block.bi.len();
+                block.ib_slots = block.bi_slots.end..block.bi_slots.end + block.ib.len();
+            } else {
+                rows.extend_from_slice(original);
+            }
+            block.range = start..rows.len();
+        }
+        if selected.next().is_some() {
+            return Err(error("modal interior mapping changed"));
+        }
+        self.evolving = pencils.to_vec();
+        let n = rows.len();
+        self.interior.clone_from(&rows);
+        s.order = (0..n).collect();
+        s.ordered_interior = true;
+        s.rhs.truncate(n);
+        s.x.truncate(n);
+        s.work.resize(n, 0.);
+        s.partitions = partition_blocks(&s.blocks, n, s.workers);
+        Ok(rows)
     }
 
     pub(in crate::circuit) fn lanczos_profile(&self) -> Option<String> {
-        let (mut count, mut rows, mut rank, mut error, mut builds) = (0, 0, 0, 0_f64, 0);
-        for b in &self.passive.blocks {
-            if let Some(model) = &b.lanczos {
-                count += 1;
-                rows += b.range.len();
-                rank += model.rank();
-                error = error.max(model.relative);
-                builds += model.builds;
-            }
-        }
+        let count = self.evolving.len();
+        let rows: usize = self.evolving.iter().map(|p| p.rows.len()).sum();
+        let rank: usize = self.evolving.iter().map(|p| p.diagonal.len()).sum();
+        let error = self.evolving.iter().map(|p| p.relative).fold(0., f64::max);
+        let active = self.interior.len() - rank;
+        let builds = self.passive.stats.cache_misses * count as u64;
         let time = self.lanczos_setup.as_secs_f64();
         (count > 0).then(|| {
             format!(
                 "profile lanczos_components={count} lanczos_rows={rows} lanczos_states={rank} \
-             lanczos_setup_s={time:.9} lanczos_relative={error:e} lanczos_block_builds={builds}"
+             lanczos_setup_s={time:.9} lanczos_relative={error:e} lanczos_block_builds={builds} \
+             active_physical_interior={active}"
             )
         })
     }
 
     #[cfg(test)]
-    pub(super) fn lanczos_panel_mut(&mut self) -> Option<&mut LanczosSchur> {
-        self.passive
-            .blocks
-            .iter_mut()
-            .find_map(|b| b.lanczos.as_deref_mut())
+    pub(in crate::circuit) fn lanczos_builds(&self) -> usize {
+        self.passive.stats.cache_misses as usize * self.evolving.len()
     }
 
     #[cfg(test)]
-    pub(in crate::circuit) fn lanczos_builds(&self) -> usize {
-        self.passive
-            .blocks
-            .iter()
-            .filter_map(|b| b.lanczos.as_ref())
-            .map(|m| m.builds)
-            .sum()
-    }
-
-    pub(in crate::circuit) fn projected(&self, k: f64) -> bool {
-        self.passive
-            .blocks
-            .iter()
-            .any(|b| b.lanczos.as_ref().is_some_and(|model| model.covers(k)))
+    pub(in crate::circuit) fn only_modal_solves(&self) -> bool {
+        !self.evolving.is_empty()
+            && !self.passive.cache.is_empty()
+            && self
+                .passive
+                .blocks
+                .iter()
+                .all(|b| b.diagonal_modes && b.sparse.is_none())
+            && self.passive.cache.iter().all(|(_, system)| {
+                system
+                    .blocks
+                    .iter()
+                    .all(|b| matches!(b.factor, InteriorFactor::Modal))
+            })
     }
 
     // Fuse the block permutation with the full-to-passive gather. The
@@ -1437,6 +1552,7 @@ impl Stamp {
 
 #[derive(Default)]
 struct Block {
+    diagonal_modes: bool,
     range: Range<usize>,
     ii: Vec<Stamp>,
     bi: Vec<Stamp>,
@@ -1861,6 +1977,7 @@ impl Block {
         // The LDL layout is fixed by the symbolic plan. Reserve its tail
         // up front so packing the factor need not relocate the stamps.
         let tail = match n {
+            _ if self.diagonal_modes => 0,
             1 => 0,
             2 => 4,
             _ => {
@@ -1876,7 +1993,17 @@ impl Block {
             values.push(stamp.value(k)?);
         }
         let grounded = self.lanczos.as_ref().is_some_and(|m| m.grounded(k));
-        let factor = InteriorFactor::new(self, &mut values, grounded)?;
+        let factor = if self.diagonal_modes {
+            // The real/imaginary certificate qualifies the continuous RC
+            // model. Every positive implicit step solves that same passive
+            // DAE, including substeps, corners and shortened final steps.
+            if k <= 0. || values[..n].iter().any(|&d| d <= 0.) {
+                return Err(error("nonpositive modal companion"));
+            }
+            InteriorFactor::Modal
+        } else {
+            InteriorFactor::new(self, &mut values, grounded)?
+        };
         if matches!(factor, InteriorFactor::Spd(_)) {
             if let Some(corrections) = self.lanczos.as_mut().and_then(|b| b.correction(k)) {
                 return Ok(Built {
@@ -2140,6 +2267,7 @@ fn refine_interior(
 }
 
 enum InteriorFactor {
+    Modal,
     Scalar,
     Pair(Rook),
     Sparse(Arc<PackedPlan>),
@@ -2280,7 +2408,9 @@ impl InteriorFactor {
                 x[rook.p[1] as usize] = second;
                 x[rook.p[0] as usize] = first - lu[2] * second;
             }
-            Self::Spd(_) => return self.solve(block, values, (b, boundary), x, work, log),
+            Self::Spd(_) | Self::Modal => {
+                return self.solve(block, values, (b, boundary), x, work, log)
+            }
             Self::Sparse(plan) => {
                 plan.solve_transpose(lu, b, x, work);
                 let compiled = block.sparse.as_ref().unwrap();
@@ -2314,6 +2444,11 @@ impl InteriorFactor {
         let lu = &values[block.ib_slots.end..];
         match self {
             Self::Scalar => x[0] = b[0] / values[0],
+            Self::Modal => {
+                for ((v, &rhs), &d) in x.iter_mut().zip(b).zip(values) {
+                    *v = rhs / d;
+                }
+            }
             Self::Pair(rook) => x.copy_from_slice(&rook.solve(lu, 2, &[b[0], b[1]])),
             Self::Sparse(plan) => {
                 plan.solve(lu, b, x, work);

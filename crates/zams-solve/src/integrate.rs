@@ -895,7 +895,9 @@ impl RingingRows {
         let mut rows = Vec::new();
         let floors = (0..c.physical_unknowns())
             .map(|i| {
-                if c.differential(i) {
+                if c.modal_slot(i) {
+                    f64::INFINITY
+                } else if c.differential(i) {
                     rows.push(i);
                     c.storage_state_atol(i, atol)
                 } else {
@@ -1482,6 +1484,7 @@ pub(crate) struct BypassSnapshot {
 
 /// Accepted numerical state and pending events for replay on the originating simulator.
 pub struct SimSnapshot {
+    evolution: Option<Arc<crate::circuit::ModalLayout>>,
     ledger: Option<SnapshotData<ChargeLedger>>,
     run_inputs: Option<Arc<crate::circuit::RunInputs>>,
     floating_jump: Option<f64>,
@@ -1542,6 +1545,7 @@ impl SimSnapshot {
         native: Option<NativeImage>,
     ) -> Result<Accepted> {
         circuit.native_restore(&native)?;
+        circuit.evolution.clone_from(&self.evolution);
         circuit.floating_jump = self.floating_jump;
         circuit.set_dense_promoted(self.dense_promoted);
         circuit.line_history = self.line_history.clone();
@@ -1817,6 +1821,7 @@ fn measure_stencil<const DD3: bool, I: Iterator<Item = (LteScore, Differences)>>
 // midpoint and LTE work, reserving one lane from their worker budget. No
 // simulator state crosses the channel except the immutable endpoint.
 struct HashJob {
+    layout: Option<Arc<crate::circuit::ModalLayout>>,
     prefix: u64,
     time: f64,
     state: Arc<[f64]>,
@@ -1829,7 +1834,8 @@ impl HashJob {
         std::thread::Builder::new()
             .spawn(move || {
                 for job in receive {
-                    let digest = hash_state(job.prefix, job.time, &job.state);
+                    let digest =
+                        hash_endpoint(job.prefix, job.time, &job.state, job.layout.as_deref());
                     let _ = job.reply.send(digest);
                 }
             })
@@ -2174,6 +2180,7 @@ impl Simulator {
 
     fn snapshot_from(&self, sample: &Accepted, controller: Controller) -> Arc<SimSnapshot> {
         Arc::new(SimSnapshot {
+            evolution: self.circuit.evolution.clone(),
             ledger: self.scratch.ledger.clone(),
             run_inputs: self.circuit.run_inputs.clone(),
             floating_jump: self.circuit.floating_jump,
@@ -2377,6 +2384,7 @@ impl Simulator {
         // immutable assembly and plans only. Replaying a checkpoint uses
         // separate entry points that explicitly restore its accepted state.
         circuit.reject_bjt_delay()?;
+        circuit.clear_evolution();
         circuit = circuit.start_transient(config.uic)?;
         guards.extend(circuit.typed_guards().cloned());
         config.check_noise_horizon(0.)?;
@@ -2516,6 +2524,22 @@ impl Simulator {
             }
         }
         let next_h = config.initial_step.min(config.max_step);
+        // Certify against the converged physical DC solution, before
+        // sampling Q or creating the first accepted controller history.
+        if dc
+            && config.reduced_newton
+            && config.noise_seed().is_none()
+            && matches!(
+                circuit.reduced_preset,
+                Some(crate::ReducedPreset::Mx { .. })
+            )
+            && !matches!(config.backend, Backend::Schur { .. })
+        {
+            circuit.reduced_newton = true;
+            circuit.chord_depth = config.chord_depth;
+            circuit.condense = config.condense;
+            circuit.prepare_evolution(&x)?;
+        }
         let x: Arc<[f64]> = x.into();
         if !circuit.channels.is_empty() {
             for channel in Arc::make_mut(&mut circuit.channels) {
@@ -2808,7 +2832,8 @@ impl Simulator {
             self.trajectory_hash = INCOMPLETE_TRAJECTORY;
         } else if let Some(hash) = self.trajectory_digest() {
             let _timer = Other::TrajectoryHash.enter();
-            self.trajectory_hash = hash_state(hash, self.time, &self.x);
+            self.trajectory_hash =
+                hash_endpoint(hash, self.time, &self.x, self.circuit.evolution.as_deref());
         }
     }
 
@@ -3138,7 +3163,8 @@ impl Simulator {
         let (k, back) = gear_coefficients(h, self.time - old.time);
         (0..c.physical_unknowns()).any(|i| {
             let q = self.accepted.q[i];
-            opposed(self.x[i], x[i])
+            !c.modal_slot(i)
+                && opposed(self.x[i], x[i])
                 && c.differential(i)
                 && opposed(q, k * q + back * (q - old.q[i]))
                 && opposed(q, endpoint.charge[i])
@@ -3217,6 +3243,12 @@ impl Simulator {
         // hide opposing branch currents, so retain the voltage check.
         let charge_budget = self.config.chgtol.map(|q| self.config.rtol * q);
         let suspect = |i: usize| {
+            // Modal amplitudes are signed deviations from DC, so their
+            // zero crossings are not physical voltage overshoots. DD3
+            // monitors modal charge and both plates of each port pair.
+            if c.modal_slot(i) {
+                return false;
+            }
             let delta = x[i] - self.x[i];
             if mx {
                 let vntol = c.storage_state_atol(i, self.config.atol);
@@ -3362,6 +3394,12 @@ impl Simulator {
             assert_eq!(found, (0..c.physical_unknowns()).any(suspect));
         }
         if !found {
+            if method == Method::SpiceTrap
+                && self.config.adaptive
+                && c.modal_ringing(h, &self.x, x, self.config.atol, self.config.rtol)
+            {
+                return Ok(Ringing::Damp);
+            }
             return Ok(Ringing::Quiet);
         }
         if ringing_scope.is_some() {
@@ -4159,6 +4197,42 @@ impl Simulator {
         })
     }
 
+    // Serial and parallel predictors visit the same live rows in order.
+    // A worker chunk may start or end inside an eliminated component.
+    #[inline]
+    fn prediction_blocks(
+        &self,
+        start: usize,
+        history: &mut [f64],
+        guess: &mut [f64],
+        mut fill: impl FnMut(usize, &mut [f64], &mut [f64]) -> bool,
+    ) -> bool {
+        if let Some(spans) = self.circuit.active_spans() {
+            crate::circuit::active_ranges(spans, start, history.len())
+                .all(|r| fill(start + r.start, &mut history[r.clone()], &mut guess[r]))
+        } else {
+            fill(start, history, guess)
+        }
+    }
+
+    fn linear_prediction(
+        &self,
+        start: usize,
+        buffers: (&mut [f64], &mut [f64]),
+        rhs: &impl Fn(usize) -> f64,
+        previous: &ChargeSample,
+        ratio: f64,
+    ) {
+        self.prediction_blocks(start, buffers.0, buffers.1, |base, history, guess| {
+            for (j, (r, g)) in history.iter_mut().zip(guess).enumerate() {
+                let i = base + j;
+                *r = rhs(i);
+                *g = self.x[i] + ratio * (self.x[i] - previous.x[i]);
+            }
+            true
+        });
+    }
+
     fn predict_rows(
         &self,
         start: usize,
@@ -4168,13 +4242,19 @@ impl Simulator {
         predict: &impl Fn(usize) -> Option<f64>,
     ) -> Option<PredictionRange> {
         let mut range = PredictionRange::default();
-        for (j, (r, g)) in history.iter_mut().zip(guess).enumerate() {
-            let i = start + j;
-            *r = rhs(i);
-            *g = predict(i)?;
-            range.include(*g - self.x[i]);
-        }
-        Some(range)
+        self.prediction_blocks(start, history, guess, |base, rows, bias| {
+            for (j, (r, g)) in rows.iter_mut().zip(bias).enumerate() {
+                let i = base + j;
+                *r = rhs(i);
+                let Some(v) = predict(i) else {
+                    return false;
+                };
+                *g = v;
+                range.include(v - self.x[i]);
+            }
+            true
+        })
+        .then_some(range)
     }
 
     fn prepare_reduced(
@@ -4196,10 +4276,7 @@ impl Simulator {
         let ratio = self
             .circuit
             .extrapolation_ratio(dt / h, |i| self.x[i] - previous.x[i]);
-        for (i, (r, g)) in history.iter_mut().zip(guess).enumerate() {
-            *r = rhs(i);
-            *g = self.x[i] + ratio * (self.x[i] - previous.x[i]);
-        }
+        self.linear_prediction(0, (history, guess), &rhs, previous, ratio);
     }
 
     // Each lane owns both outputs. A veto discards the entire partial
@@ -4247,11 +4324,7 @@ impl Simulator {
             .chunks_mut(2 * CHUNK_ROWS)
             .zip(guess.chunks_mut(2 * CHUNK_ROWS));
         parallel_indexed_jobs(jobs, workers, |chunk, (r, g)| {
-            for (j, (r, g)) in r.iter_mut().zip(g).enumerate() {
-                let i = chunk * 2 * CHUNK_ROWS + j;
-                *r = rhs(i);
-                *g = self.x[i] + ratio * (self.x[i] - previous.x[i]);
-            }
+            self.linear_prediction(chunk * 2 * CHUNK_ROWS, (r, g), &rhs, previous, ratio);
             Ok(())
         })
     }
@@ -4356,14 +4429,24 @@ impl Simulator {
             && self.controller.charge_history.len() == 2
         {
             return crate::linear::parallel_chunks(mid, CHUNK_ROWS, workers, |base, rows| {
-                for (offset, out) in rows.iter_mut().enumerate() {
-                    let i = base + offset;
-                    let delta = last[i] - self.x[i];
-                    let prior = self.x[i] - old.x[i];
-                    let change = delta / h - prior / prev_h;
-                    let corr = 0.25 * h * (h / (h + prev_h)) * change;
-                    let limit = 0.25 * delta.abs();
-                    *out = 0.5 * (first[i] + last[i]) - corr.clamp(-limit, limit);
+                let fill = |base: usize, rows: &mut [f64]| {
+                    for (offset, out) in rows.iter_mut().enumerate() {
+                        let i = base + offset;
+                        let delta = last[i] - self.x[i];
+                        let prior = self.x[i] - old.x[i];
+                        let change = delta / h - prior / prev_h;
+                        let corr = 0.25 * h * (h / (h + prev_h)) * change;
+                        let limit = 0.25 * delta.abs();
+                        *out = 0.5 * (first[i] + last[i]) - corr.clamp(-limit, limit);
+                    }
+                };
+                if let Some(spans) = c.active_spans() {
+                    rows.fill(0.);
+                    for r in crate::circuit::active_ranges(spans, base, rows.len()) {
+                        fill(base + r.start, &mut rows[r]);
+                    }
+                } else {
+                    fill(base, rows);
                 }
             });
         }
@@ -4384,24 +4467,35 @@ impl Simulator {
             let meta = (&plan.floors[..], &plan.plate[..], &plan.kinds[..]);
             return crate::linear::parallel_indexed_jobs(jobs, workers, |chunk, (rows, flags)| {
                 let start = chunk * CHUNK_ROWS;
-                let n = rows.len() / 4 * 4;
-                let (head, tail) = flags.split_at_mut(n.min(flags.len()));
-                self.screened_midpoint::<4>(
-                    method,
-                    old,
-                    h,
-                    [last, qdot, fe],
-                    meta,
-                    (start, &mut rows[..n], head),
-                );
-                self.screened_midpoint::<1>(
-                    method,
-                    old,
-                    h,
-                    [last, qdot, fe],
-                    meta,
-                    (start + n, &mut rows[n..], tail),
-                );
+                let fill = |start, rows: &mut [f64], flags: &mut [u8]| {
+                    let n = rows.len() / 4 * 4;
+                    let (head, tail) = flags.split_at_mut(n.min(flags.len()));
+                    self.screened_midpoint::<4>(
+                        method,
+                        old,
+                        h,
+                        [last, qdot, fe],
+                        meta,
+                        (start, &mut rows[..n], head),
+                    );
+                    self.screened_midpoint::<1>(
+                        method,
+                        old,
+                        h,
+                        [last, qdot, fe],
+                        meta,
+                        (start + n, &mut rows[n..], tail),
+                    );
+                };
+                if let Some(spans) = c.active_spans() {
+                    rows.fill(0.);
+                    flags.fill(0);
+                    for r in crate::circuit::active_ranges(spans, start, rows.len()) {
+                        fill(start + r.start, &mut rows[r.clone()], &mut flags[r]);
+                    }
+                } else {
+                    fill(start, rows, flags);
+                }
                 Ok(())
             });
         }
@@ -4785,6 +4879,7 @@ impl Simulator {
         let corner = outgoing.is_some()
             || (self.at_initial_dc() && c.initial_source_jump())
             || self.config.adaptive
+                && c.active_spans().is_none()
                 && c.capacitive_source_corner(t)
                 && (matches!(method, Method::BackwardEuler | Method::TrBdf2)
                     || !c.nonlinear_nodal_charge());
@@ -4873,6 +4968,18 @@ impl Simulator {
         };
         let trap_history = |buffer: &mut Vec<f64>, k: f64| {
             buffer.resize(q.len(), 0.);
+            if let Some(spans) = c.active_spans() {
+                for span in spans {
+                    for i in span.clone() {
+                        buffer[i] = if algebraic.is_empty() {
+                            k * q[i] + qdot[i]
+                        } else {
+                            trap_row(i, k)
+                        };
+                    }
+                }
+                return Ok(());
+            }
             // Two full chunks (4096 rows) start the second lane. Each row
             // retains its scalar multiply and add, including signed zeros.
             crate::linear::parallel_chunks(
@@ -5193,18 +5300,12 @@ impl Simulator {
                             let (k, back) = gear_coefficients(h, t - old.time);
                             (
                                 k,
-                                refill(
-                                    &mut scratch.history,
-                                    q.iter()
-                                        .zip(old.q.iter())
-                                        .map(|(v, u)| k * v + back * (v - u)),
-                                ),
+                                c.companion_rhs(&mut scratch.history, |i| {
+                                    k * q[i] + back * (q[i] - old.q[i])
+                                }),
                             )
                         } else if restart {
-                            (
-                                1. / h,
-                                refill(&mut scratch.history, q.iter().map(|v| v / h)),
-                            )
+                            (1. / h, c.companion_rhs(&mut scratch.history, |i| q[i] / h))
                         } else {
                             let k = 2. / h;
                             trap_history(&mut scratch.history, k)?;
@@ -5292,7 +5393,7 @@ impl Simulator {
             Method::BackwardEuler => {
                 let tm = t + 0.5 * h;
                 let half = if self.config.adaptive && (c.stateful() || c.tral.is_some()) {
-                    let history = refill(&mut scratch.history, q.iter().map(|q| 2. * q / h));
+                    let history = c.companion_rhs(&mut scratch.history, |i| 2. * q[i] / h);
                     let half = stage(Auxiliary, tm, &first, None, 2. / h, history, 1., &mut None)?;
                     let mid = c.midpoint_state(half);
                     c.flow_into(tm, &mid, &mut scratch.residual)?;
@@ -5302,14 +5403,14 @@ impl Simulator {
                 } else {
                     None
                 };
-                let hist = refill(&mut scratch.history, q.iter().map(|v| v / h));
+                let hist = c.companion_rhs(&mut scratch.history, |i| q[i] / h);
                 let corrected = self.adaptive_analog() && c.euler_ramp_history(t, end, hist);
                 let (last, report) =
                     stage(Endpoint, end, &first, None, 1. / h, hist, 1., &mut None)?;
                 let mid = if let Some(mid) = half {
                     mid
                 } else if self.config.adaptive {
-                    let history = refill(&mut scratch.history, q.iter().map(|q| 2. * q / h));
+                    let history = c.companion_rhs(&mut scratch.history, |i| 2. * q[i] / h);
                     if corrected {
                         c.euler_ramp_history(t, tm, history);
                     }
@@ -5423,6 +5524,7 @@ impl Simulator {
                 let (reply, result) = std::sync::mpsc::sync_channel(1);
                 sender
                     .send(HashJob {
+                        layout: c.evolution.clone(),
                         prefix,
                         time: end,
                         state: state.clone(),
@@ -5510,6 +5612,19 @@ impl Simulator {
                 1.
             };
         scratch.lte.history_peak = None;
+        // Native local storage follows the full nodal prefix. Iterate a
+        // compact nodal range while retaining the original local indices.
+        let active = c.active_rows();
+        let physical = active.map_or(c.physical_unknowns(), <[usize]>::len);
+        let row = |i: usize| {
+            active.map_or(i, |rows| {
+                if i < physical {
+                    rows[i]
+                } else {
+                    i - physical + c.physical_unknowns()
+                }
+            })
+        };
         let mut restart_after_decay = false;
         let mut smooth_mx = false;
         scratch.lte.track_tral = method == Method::Gear2 && c.reduced_newton && tral.is_some();
@@ -5773,7 +5888,7 @@ impl Simulator {
                     // multistep stencil even if Trap reached equilibrium.
                     // Start fresh while the rate drops by at least half.
                     if switched && at_floor {
-                        restart_after_decay = (0..c.physical_unknowns()).any(|i| {
+                        restart_after_decay = (0..physical).map(row).any(|i| {
                             c.has_charge_storage(i)
                                 && qdot[i].abs() >= 2. * fe[i].abs()
                                 && qdot[i].abs() > c.flow_atol(i)
@@ -5782,73 +5897,76 @@ impl Simulator {
                     let qdot = dense_rate.as_deref().unwrap_or(&qdot);
                     let limit_bias = self.limit_dc_bias();
                     let startup = |rows: Range<usize>| {
-                        rows.filter(|&i| {
-                            c.has_charge_storage(i)
-                                && (check_differential
-                                    || !c.differential(i)
-                                    || startup_trap
-                                    || (switched && qdot[i].abs() > fe[i].abs()))
-                        })
-                        .map(|i| {
-                            let defect = (qe[i] - q[i]) / h - 0.5 * (qdot[i] - fe[i]);
-                            let defect = cell.map_or(defect, |cell| defect - cell.current[i]);
-                            let rate = qdot[i].abs().max(fe[i].abs());
-                            let charge = q[i].abs().max(qe[i].abs());
-                            let tol = if c.integrator_storage(i) {
-                                self.state_rate_tolerance(i, h, charge, rate)
-                            } else {
-                                let current_tol = c.flow_atol(i) + self.config.rtol * rate;
-                                let stored_tol = self.storage_tolerance(i, charge);
-                                let state_tol = c.charge_scale(
-                                    capacitance.as_ref(),
-                                    i,
-                                    &first,
-                                    &last,
-                                    self.config.atol,
-                                    self.config.rtol,
-                                );
-                                let tol = current_tol.max(
-                                    stored_tol.max(c.absolute_charge_tolerance(i) + state_tol) / h,
-                                );
-                                // A tiny shunt (including TT * GMIN) must not
-                                // set the voltage resolution for device charge.
-                                let mut bias_cap = c.linear_capacitance(i);
-                                if let Some(cap) =
-                                    capacitance.as_ref().filter(|_| c.device_storage(i))
-                                {
-                                    bias_cap = bias_cap.map(|linear| linear + cap.get(i, i).abs());
-                                }
-                                // A falling rate on a linear capacitor after a
-                                // history cut is not regenerative. Keep its
-                                // ordinary charge scale even when a device
-                                // stamps the resistive part of the RC network.
-                                let tol = if !limit_bias
-                                    || (startup_trap
-                                        && t > 0.
-                                        && !switched
-                                        && qdot[i].abs() > fe[i].abs()
-                                        && !opposed(qdot[i], -fe[i]))
-                                {
-                                    tol
+                        rows.map(row)
+                            .filter(|&i| {
+                                c.has_charge_storage(i)
+                                    && (check_differential
+                                        || !c.differential(i)
+                                        || startup_trap
+                                        || (switched && qdot[i].abs() > fe[i].abs()))
+                            })
+                            .map(|i| {
+                                let defect = (qe[i] - q[i]) / h - 0.5 * (qdot[i] - fe[i]);
+                                let defect = cell.map_or(defect, |cell| defect - cell.current[i]);
+                                let rate = qdot[i].abs().max(fe[i].abs());
+                                let charge = q[i].abs().max(qe[i].abs());
+                                let tol = if c.integrator_storage(i) {
+                                    self.state_rate_tolerance(i, h, charge, rate)
                                 } else {
-                                    self.limit_bias_tolerance(i, h, bias_cap, current_tol, tol)
+                                    let current_tol = c.flow_atol(i) + self.config.rtol * rate;
+                                    let stored_tol = self.storage_tolerance(i, charge);
+                                    let state_tol = c.charge_scale(
+                                        capacitance.as_ref(),
+                                        i,
+                                        &first,
+                                        &last,
+                                        self.config.atol,
+                                        self.config.rtol,
+                                    );
+                                    let tol = current_tol.max(
+                                        stored_tol.max(c.absolute_charge_tolerance(i) + state_tol)
+                                            / h,
+                                    );
+                                    // A tiny shunt (including TT * GMIN) must not
+                                    // set the voltage resolution for device charge.
+                                    let mut bias_cap = c.linear_capacitance(i);
+                                    if let Some(cap) =
+                                        capacitance.as_ref().filter(|_| c.device_storage(i))
+                                    {
+                                        bias_cap =
+                                            bias_cap.map(|linear| linear + cap.get(i, i).abs());
+                                    }
+                                    // A falling rate on a linear capacitor after a
+                                    // history cut is not regenerative. Keep its
+                                    // ordinary charge scale even when a device
+                                    // stamps the resistive part of the RC network.
+                                    let tol = if !limit_bias
+                                        || (startup_trap
+                                            && t > 0.
+                                            && !switched
+                                            && qdot[i].abs() > fe[i].abs()
+                                            && !opposed(qdot[i], -fe[i]))
+                                    {
+                                        tol
+                                    } else {
+                                        self.limit_bias_tolerance(i, h, bias_cap, current_tol, tol)
+                                    };
+                                    // The ramp area measures incremental drive charge
+                                    // independent of the capacitor's starting bias.
+                                    if startup_trap && t == 0. && qdot[i] == 0. {
+                                        c.initial_rc_ramp_charge(i).map_or(tol, |area| {
+                                            tol.max(self.storage_tolerance(i, area) / h)
+                                        })
+                                    } else {
+                                        tol
+                                    }
                                 };
-                                // The ramp area measures incremental drive charge
-                                // independent of the capacitor's starting bias.
-                                if startup_trap && t == 0. && qdot[i] == 0. {
-                                    c.initial_rc_ramp_charge(i).map_or(tol, |area| {
-                                        tol.max(self.storage_tolerance(i, area) / h)
-                                    })
-                                } else {
-                                    tol
-                                }
-                            };
-                            (
-                                LteKind::Charge,
-                                i,
-                                defect.abs() / (self.config.trtol.unwrap_or(1.) * tol),
-                            )
-                        })
+                                (
+                                    LteKind::Charge,
+                                    i,
+                                    defect.abs() / (self.config.trtol.unwrap_or(1.) * tol),
+                                )
+                            })
                     };
                     let second_step = if spice
                         && !restart
@@ -5864,10 +5982,9 @@ impl Simulator {
                     } else {
                         None
                     };
-                    let physical = c.physical_unknowns();
                     // The second-step stencil also visits device-local storage.
                     let rows = if second_step.is_some() {
-                        start_storage.as_ref().unwrap().len()
+                        start_storage.as_ref().unwrap().len() - c.physical_unknowns() + physical
                     } else {
                         physical
                     };
@@ -5880,6 +5997,7 @@ impl Simulator {
                             startup.chain(second_step.iter().flat_map(move |score| {
                                 range
                                     .clone()
+                                    .map(row)
                                     .filter(|&i| c.has_charge_storage(i))
                                     .map(score)
                             }))
@@ -5918,7 +6036,7 @@ impl Simulator {
                     defect
                 };
                 let embedded = |rows: Range<usize>| {
-                    rows.filter_map(|i| {
+                    rows.map(row).filter_map(|i| {
                         // A device on another row must not introduce a charge
                         // floor or change the linear row's voltage stencil.
                         let scale = if c.integrator_storage(i) {
@@ -5974,7 +6092,8 @@ impl Simulator {
                 // A voltage-independent charge still has a quadrature defect.
                 // Its state is algebraic, so keep the interpolation check too.
                 let explicit = |rows: Range<usize>| {
-                    rows.filter(|&i| c.has_charge_storage(i) && !c.differential(i))
+                    rows.map(row)
+                        .filter(|&i| c.has_charge_storage(i) && !c.differential(i))
                         .map(|i| {
                             let scale = self.storage_tolerance(i, q[i].abs().max(qe[i].abs()));
                             (
@@ -5986,7 +6105,7 @@ impl Simulator {
                 };
                 measure_lte(
                     &mut scratch.lte,
-                    c.physical_unknowns(),
+                    physical,
                     workers,
                     |rows| embedded(rows.clone()).chain(explicit(rows)),
                     ports,
@@ -6114,8 +6233,20 @@ impl Simulator {
         self.circuit.chord_depth = self.config.chord_depth;
         self.circuit.condense = self.config.condense;
         self.circuit.reduced_newton = self.config.reduced_newton;
+        self.circuit
+            .check_modal_monitors(&self.guards, &self.current_probes)?;
         self.circuit.native_step_origin(Some(self.time))?;
         self.circuit.native_exact_step(self.at_initial_dc());
+        if self.time == 0.
+            && self.at_initial_dc()
+            && self.circuit.active_spans().is_none()
+            && self
+                .circuit
+                .activate_evolution(&mut self.x, &self.guards, &self.current_probes)?
+        {
+            self.accepted = Accepted::sample(&self.circuit, 0., self.x.clone())?;
+            self.accepted.initial_dc = true;
+        }
         let prior_rejected = self.stats.rejected;
         let mut scratch = std::mem::take(&mut self.scratch);
         let mut result = self.step_locked(limit, next_break, report, &mut scratch);
@@ -7804,6 +7935,18 @@ impl CurrentProbe {
             self.min_n = self.min_n.min(v);
             self.charge += (s.end - s.start) * w * self.conductance * (s.node_at(self.p, u) - v);
         }
+    }
+}
+
+fn hash_endpoint(
+    hash: u64,
+    time: f64,
+    x: &[f64],
+    layout: Option<&crate::circuit::ModalLayout>,
+) -> u64 {
+    match layout {
+        Some(layout) => layout.hash_rows(fnv1a(hash, &time.to_bits().to_le_bytes()), x),
+        None => hash_state(hash, time, x),
     }
 }
 

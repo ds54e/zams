@@ -57,7 +57,7 @@ pub use circuit_probe::probe_overrides;
 pub(crate) use circuit_probe::ProbeBiases;
 #[path = "condense.rs"]
 mod condense;
-use condense::lanczos3d::{Band, LanczosBlock};
+use condense::lanczos3d::{Band, LanczosBlock, ModalPencil};
 use condense::reduced::modal::{ModalOptions, ModalPassiveBlock};
 #[doc(hidden)]
 pub use condense::reduced::PassiveSchur;
@@ -1298,6 +1298,7 @@ pub enum SeriesBranchMode {
 
 #[derive(Default)]
 pub struct CircuitBuilder {
+    observations: std::sync::Mutex<Observations>,
     probe_stiff_links: bool,
     die: thermal::Die,
     tlines: Vec<Line>,
@@ -1540,7 +1541,11 @@ impl CircuitBuilder {
 
     /// Look up an existing voltage terminal without allocating an unknown.
     pub fn probe_node(&self, name: &str) -> Option<Node> {
-        resolve_probe(&self.names, name)
+        let n = resolve_probe(&self.names, name)?;
+        if n != GROUND {
+            self.observations.lock().unwrap().rows.insert(n.0);
+        }
+        Some(n)
     }
 
     /// Look up an exact existing voltage terminal without escaping fallback.
@@ -3815,6 +3820,9 @@ impl CircuitBuilder {
             adapter_mode: zams_api::AdapterMode::Off,
             reduced_preset: None,
             modal_rc: None,
+            observations: Arc::new(self.observations),
+            candidates: Default::default(),
+            evolution: None,
             channels: self.channels.into(),
             legacy_line_model: false,
             topology: Arc::new(()),
@@ -4326,6 +4334,10 @@ pub struct Circuit {
     adapter_mode: zams_api::AdapterMode,
     pub(crate) reduced_preset: Option<ReducedPreset>,
     modal_rc: Option<Arc<ModalReduction>>,
+    // Bindings are resolved on the source circuit before a worker forks.
+    observations: Arc<std::sync::Mutex<Observations>>,
+    candidates: Arc<[Arc<ModalPencil>]>,
+    pub(crate) evolution: Option<Arc<ModalLayout>>,
     // The deck retains all ICs for diagnostics. Only independent voltage
     // clamps replace KCL in the initial operating point and its adjoint.
     active_clamps: Option<Arc<[Node]>>,
@@ -4356,6 +4368,481 @@ pub struct Circuit {
     core: Arc<Core>,
     pub(crate) drivers: Drivers,
     pub(crate) switches: Arc<[Switch]>,
+}
+
+#[derive(Debug, Default)]
+struct Observations {
+    rows: std::collections::BTreeSet<usize>,
+    full: bool,
+}
+
+/// The native scatter and external Node handles require stable full indices.
+/// Keep unused slots at zero. Only the active spans are integration rows.
+/// This immutable layout survives dropping a Newton plan or forking a worker.
+#[derive(Debug)]
+pub(crate) struct ModalLayout {
+    pencils: Vec<Arc<ModalPencil>>,
+    replaced: Vec<bool>,
+    active: Vec<std::ops::Range<usize>>,
+    active_rows: Vec<usize>,
+    padding_factors: Vec<u64>,
+    charge: ChargeModel,
+    flow: FlowRows,
+    storage: Vec<bool>,
+    connections: Vec<(Node, Node)>,
+    history: std::sync::OnceLock<HistoryLte>,
+    feedback: std::sync::OnceLock<Box<[usize]>>,
+}
+
+impl ModalLayout {
+    fn new(core: &Core, pencils: Vec<Arc<ModalPencil>>) -> Self {
+        let n = core.init.len();
+        let mut replaced = vec![false; n];
+        let mut live = vec![true; n];
+        let mut storage = core.storage_rows.clone();
+        let mut charge = core.q.clone();
+        for p in &pencils {
+            for &i in &p.rows {
+                replaced[i] = true;
+                live[i] = false;
+                storage[i] = false;
+                charge.shared_caps[i] = false;
+                charge.floating_plate[i] = false;
+            }
+        }
+        let keep = |p: Node| p == GROUND || !replaced[p.0];
+        // Rebuild the unlimited endpoint equations independently of the
+        // Schur factor. KCL is checked on the actual port and modal rows,
+        // including the external devices and the original source terms.
+        let mut branches: Vec<_> = core
+            .linear_branches
+            .iter()
+            .copied()
+            .filter(|&(p, n, c, d, _)| keep(p) && keep(n) && keep(c) && keep(d))
+            .collect();
+        let mut connections: Vec<_> = core
+            .caps
+            .iter()
+            .copied()
+            .filter(|&(p, n)| keep(p) && keep(n))
+            .collect();
+        charge.history_caps = Some(
+            core.q
+                .history_caps
+                .as_ref()
+                .unwrap_or(&core.capacitors)
+                .iter()
+                .copied()
+                .filter(|&(p, n, _)| keep(p) && keep(n))
+                .collect(),
+        );
+        for matrix in [&mut charge.lin, &mut charge.pat] {
+            for i in 0..n {
+                if replaced[i] {
+                    matrix.replace_row(i, Vec::new());
+                } else if matrix.row(i).iter().any(|&(j, _)| replaced[j]) {
+                    matrix.replace_row(
+                        i,
+                        matrix
+                            .row(i)
+                            .iter()
+                            .copied()
+                            .filter(|&(j, _)| !replaced[j])
+                            .collect(),
+                    );
+                }
+            }
+        }
+        for p in &pencils {
+            for (a, &i) in p.ports.iter().enumerate() {
+                charge.shared_caps[i] = false;
+                charge.floating_plate[i] = false;
+                storage[i] |= p.ce[a][a] > 0.;
+                charge.lin.add(i, i, -p.taps[a].1);
+                // Monitor differential port charge as well as total Q.
+                // A biased plate or a common-mode excursion can conceal
+                // a much smaller transition on the opposite plate.
+                let caps = charge.history_caps.as_mut().unwrap();
+                for (b, &j) in p.ports[..a].iter().enumerate() {
+                    let cap = -p.ce[a][b];
+                    if cap > 0. {
+                        caps.push((Node(i), Node(j), cap));
+                    }
+                }
+                // Stamp the static port operator as transfers and shunts.
+                // KCL scales must reflect branch currents, including at a
+                // large common mode where separate G_ij*v_j terms cancel.
+                let shunt = p.s0[a].iter().sum::<f64>();
+                if shunt != 0. {
+                    branches.push((Node(i), GROUND, Node(i), GROUND, shunt));
+                }
+                for (b, &j) in p.ports.iter().enumerate() {
+                    if b < a && p.s0[a][b] != 0. {
+                        branches.push((Node(i), Node(j), Node(i), Node(j), -p.s0[a][b]));
+                    }
+                    charge.lin.add(i, j, p.ce[a][b]);
+                    charge.pat.add(i, j, p.ce[a][b]);
+                }
+            }
+            for ((&i, &(g, c)), y) in p.rows.iter().zip(&p.diagonal).zip(&p.coupling) {
+                live[i] = true;
+                storage[i] = true;
+                branches.push((Node(i), GROUND, Node(i), GROUND, g));
+                // Score the mode's own C*z as well as total C*z + Y*v.
+                // The two can cancel during a fast change of port bias.
+                charge
+                    .history_caps
+                    .as_mut()
+                    .unwrap()
+                    .push((Node(i), GROUND, c));
+                charge.lin.add(i, i, c);
+                charge.pat.add(i, i, c);
+                for (&j, &cap) in p.ports.iter().zip(y) {
+                    if cap != 0. {
+                        connections.push((Node(i), Node(j)));
+                        for m in [&mut charge.lin, &mut charge.pat] {
+                            m.add(i, j, cap);
+                            m.add(j, i, cap);
+                        }
+                    }
+                }
+            }
+        }
+        charge.lin.freeze();
+        charge.pat.freeze();
+        charge.sparse_linear_rows = None;
+        charge.diagonal_charge = None;
+        let mut active = Vec::new();
+        let mut start = 0;
+        for (i, &used) in live.iter().enumerate() {
+            if !used {
+                if start < i {
+                    active.push(start..i);
+                }
+                start = i + 1;
+            }
+        }
+        if start < n {
+            active.push(start..n);
+        }
+        let active_rows = active.iter().flat_map(|r| r.clone()).collect();
+        // A zero byte in the trajectory checksum only multiplies the
+        // running word. Fold each invariant padding run once at setup.
+        let mut end = 0;
+        let padding_factors = active
+            .iter()
+            .chain(std::iter::once(&(n..n)))
+            .map(|r| {
+                let factor = (end..r.start).fold(1, |h, _| crate::fnv1a(h, &[0; 8]));
+                end = r.end;
+                factor
+            })
+            .collect();
+        Self {
+            pencils,
+            replaced,
+            active,
+            active_rows,
+            padding_factors,
+            charge,
+            storage,
+            connections,
+            flow: FlowRows::bind(n, &branches),
+            history: Default::default(),
+            feedback: Default::default(),
+        }
+    }
+
+    // Preserve the full MNA byte stream, including its positive zeros,
+    // without loading any of the discarded interior slots.
+    pub(crate) fn hash_rows(&self, mut h: u64, x: &[f64]) -> u64 {
+        for (r, &pad) in self.active.iter().zip(&self.padding_factors) {
+            h = h.wrapping_mul(pad);
+            for v in &x[r.clone()] {
+                h = crate::fnv1a(h, &v.to_bits().to_le_bytes());
+            }
+        }
+        h.wrapping_mul(self.padding_factors[self.active.len()])
+    }
+}
+
+pub(crate) fn active_ranges(
+    spans: &[std::ops::Range<usize>],
+    start: usize,
+    len: usize,
+) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let first = spans.partition_point(|r| r.end <= start);
+    spans[first..]
+        .iter()
+        .take_while(move |r| r.start < start + len)
+        .map(move |r| r.start.saturating_sub(start)..(r.end - start).min(len))
+}
+
+impl Circuit {
+    fn observe_node(&self, node: Option<Node>) -> Option<Node> {
+        let node = node?;
+        if node != GROUND {
+            // A late lookup must never expose a mode as a node voltage.
+            if self.evolution.as_ref().is_some_and(|m| m.replaced[node.0]) {
+                return None;
+            }
+            self.observations.lock().unwrap().rows.insert(node.0);
+        }
+        Some(node)
+    }
+
+    pub(crate) fn active_spans(&self) -> Option<&[std::ops::Range<usize>]> {
+        self.evolution.as_ref().map(|m| m.active.as_slice())
+    }
+
+    pub(crate) fn active_rows(&self) -> Option<&[usize]> {
+        self.evolution.as_ref().map(|m| m.active_rows.as_slice())
+    }
+
+    pub(crate) fn companion_rhs<'a>(
+        &self,
+        buffer: &'a mut Vec<f64>,
+        value: impl Fn(usize) -> f64,
+    ) -> &'a mut [f64] {
+        buffer.resize(self.core.init.len(), 0.);
+        if let Some(spans) = self.active_spans() {
+            for span in spans {
+                for i in span.clone() {
+                    buffer[i] = value(i);
+                }
+            }
+        } else {
+            for (i, dst) in buffer.iter_mut().enumerate() {
+                *dst = value(i);
+            }
+        }
+        buffer
+    }
+
+    fn transient_charge(&self) -> &ChargeModel {
+        self.evolution.as_ref().map_or(&self.core.q, |m| &m.charge)
+    }
+
+    pub(crate) fn clear_evolution(&mut self) {
+        self.evolution = None;
+        self.candidates = Default::default();
+    }
+
+    pub(crate) fn modal_slot(&self, i: usize) -> bool {
+        self.evolution.as_ref().is_some_and(|m| m.replaced[i])
+    }
+
+    // A real pole has negative trapezoidal amplification if h > 2*C/G.
+    // Test the signed modal voltage directly. A resolved alternating
+    // tail merits one Gear damping interval, never a physical zero-crossing
+    // rejection. Shifts of a port bias alone do not contribute to z's rate.
+    pub(crate) fn modal_ringing(
+        &self,
+        h: f64,
+        first: &[f64],
+        last: &[f64],
+        atol: f64,
+        rtol: f64,
+    ) -> bool {
+        let Some(m) = &self.evolution else {
+            return false;
+        };
+        m.pencils.iter().any(|p| {
+            p.rows.iter().zip(&p.diagonal).any(|(&i, &(g, c))| {
+                let (a, b) = (first[i], last[i]);
+                h * g > 2. * c
+                    && a * b < 0.
+                    && a.abs().min(b.abs()) > 16. * (atol + rtol * a.abs().max(b.abs()))
+            })
+        })
+    }
+
+    pub(crate) fn prepare_evolution(&mut self, x: &[f64]) -> Result<()> {
+        let Some(ReducedPreset::Mx { reference_max_step }) = self.reduced_preset else {
+            return Ok(());
+        };
+        let core = &self.core;
+        if x.len() < 257
+            || self.modal_rc.is_some()
+            || core.has_negative_capacitance
+            || !core.ic_nodes.is_empty()
+            || !core.capacitor_ic.is_empty()
+            || !core.groups.is_empty()
+            || !self.channels.is_empty()
+            || !core.ports.is_empty()
+            || !core.source_jumps.is_empty()
+            || !core.pulse_resets.is_empty()
+            || !self.event_bindings.is_empty()
+            || !self.transitions.is_empty()
+            || self.initial_source_jump()
+        {
+            return Ok(());
+        }
+        let mut observed = vec![false; x.len()];
+        {
+            let bindings = self.observations.lock().unwrap();
+            if bindings.full {
+                return Ok(());
+            }
+            for &i in &bindings.rows {
+                observed[i] = true;
+            }
+        }
+        let mut w = self.workspace.lock().unwrap();
+        if !w.prepare_reduced(self) {
+            return Ok(());
+        }
+        let plan = w.reduced.as_mut().unwrap();
+        let Some(assembler) = &mut plan.assembler else {
+            return Ok(());
+        };
+        self.candidates = assembler
+            .certify_evolution(reference_max_step, x, &observed)
+            .into();
+        Ok(())
+    }
+
+    // Current probes and guards can be installed with raw Node handles
+    // after initialization. Check their live terminals before each step.
+    // Once reduced there is no physical history to return to a new probe.
+    fn monitored(
+        guards: &[crate::SsE2l],
+        probes: &[crate::CurrentProbe],
+        includes: impl Fn(usize) -> bool,
+    ) -> bool {
+        use crate::Threshold;
+        let touches = |n: Node| n != GROUND && includes(n.0);
+        probes.iter().any(|p| touches(p.p) || touches(p.n))
+            || guards.iter().any(|guard| {
+                touches(guard.pad)
+                    || match guard.threshold {
+                        Threshold::Nonlinear { .. } => true,
+                        Threshold::Differential { reference, .. } => touches(reference),
+                        Threshold::Ratio { vdd, vss, .. } => touches(vdd) || touches(vss),
+                        _ => false,
+                    }
+            })
+    }
+
+    pub(crate) fn check_modal_monitors(
+        &self,
+        guards: &[crate::SsE2l],
+        probes: &[crate::CurrentProbe],
+    ) -> Result<()> {
+        if let Some(layout) = &self.evolution {
+            if Self::monitored(guards, probes, |i| layout.replaced[i]) {
+                return Err(error(
+                    "cannot monitor a reduced interior after transient start",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // Some clients bind .meas after Simulator::new. Keep DC physical until
+    // all time-zero observations have been sampled. A cold continuation
+    // already owns the transformed samples and only needs the same layout.
+    pub(crate) fn activate_evolution(
+        &mut self,
+        dc: &mut Arc<[f64]>,
+        guards: &[crate::SsE2l],
+        probes: &[crate::CurrentProbe],
+    ) -> Result<bool> {
+        if self.candidates.is_empty() || self.workspace.lock().unwrap().mx_lanczos_disabled {
+            return Ok(false);
+        }
+        let pencils: Vec<_> = {
+            let bindings = self.observations.lock().unwrap();
+            self.candidates
+                .iter()
+                .filter(|p| {
+                    !bindings.full
+                        && !p.rows.iter().any(|i| bindings.rows.contains(i))
+                        && !Self::monitored(guards, probes, |i| p.rows.contains(&i))
+                })
+                .cloned()
+                .collect()
+        };
+        if pencils.is_empty() {
+            return Ok(false);
+        }
+        let layout = ModalLayout::new(&self.core, pencils);
+        if let Some(plan) = &mut self.workspace.lock().unwrap().reduced {
+            plan.bind_evolution(&layout)?;
+        }
+        let x = Arc::make_mut(dc);
+        for p in &layout.pencils {
+            for &i in &p.rows {
+                x[i] = 0.;
+            }
+        }
+        self.evolution = Some(Arc::new(layout));
+        Ok(true)
+    }
+
+    // The per-row Trap controller has two live states (0 and 1).
+    // An eliminated row has no turn history. Reserve a third state on
+    // the first padding slot to encode the block's coordinate system in
+    // the existing checked image, without altering any numerical state.
+    const MODAL_PADDING: usize = 2;
+
+    pub(crate) fn save_modal_rows(&self, turns: &mut Arc<[usize]>) {
+        if let Some(layout) = &self.evolution {
+            let turns = Arc::make_mut(turns);
+            for p in &layout.pencils {
+                turns[p.rows[p.diagonal.len()]] = Self::MODAL_PADDING;
+            }
+        }
+    }
+
+    pub(crate) fn compatible_modal_rows(&self, turns: &[usize]) -> bool {
+        if self.candidates.is_empty() {
+            return true;
+        }
+        let bindings = self.observations.lock().unwrap();
+        self.candidates.iter().all(|p| {
+            turns[p.rows[p.diagonal.len()]] != Self::MODAL_PADDING
+                || (!bindings.full && !p.rows.iter().any(|i| bindings.rows.contains(i)))
+        })
+    }
+
+    pub(crate) fn restore_modal_rows(&mut self, turns: &mut Arc<[usize]>) {
+        self.evolution = None;
+        let mut pencils = Vec::new();
+        for p in self.candidates.iter() {
+            let row = p.rows[p.diagonal.len()];
+            if turns[row] == Self::MODAL_PADDING {
+                Arc::make_mut(turns)[row] = 0;
+                pencils.push(p.clone());
+            }
+        }
+        if !pencils.is_empty() {
+            self.evolution = Some(Arc::new(ModalLayout::new(&self.core, pencils)));
+        }
+    }
+
+    pub(crate) fn hash_evolution(&self, hash: &mut crate::fingerprint::Digest) {
+        // The disk loader verifies the candidate set before .meas binds.
+        // Which of those candidates actually ran is controller state.
+        if !self.candidates.is_empty() {
+            hash.bytes(b"mx modal coordinates v2");
+            for p in self.candidates.iter() {
+                for rows in [&p.rows, &p.ports] {
+                    hash.word(rows.len() as u64);
+                    for &i in rows {
+                        hash.word(i as u64);
+                    }
+                }
+                hash.word(p.diagonal.len() as u64);
+                for &(g, c) in &p.diagonal {
+                    hash.numbers(&[g, c]);
+                }
+                for row in p.coupling.iter().chain(&p.s0).chain(&p.ce) {
+                    hash.numbers(row);
+                }
+            }
+        }
+    }
 }
 
 /// Fixed R/C contributions to the raw MNA Jacobians. Triplets are
@@ -5595,18 +6082,34 @@ impl ReducedNewton {
         let modal = circuit.modal_rc.as_deref();
         // Certify the original RC stamps, including boundary coupling.
         let lump = circuit.reduced_newton && !matches!(modal, Some(ModalReduction::Lanczos { .. }));
-        let mut plan = Self::build_tangent_observed(circuit, workers, pattern, lump, shape, modal)?;
-        if let (Some(ReducedPreset::Mx { reference_max_step }), None, Some(assembler)) =
-            (circuit.reduced_preset, modal, &mut plan.assembler)
-        {
-            if !mx_lanczos_disabled
-                && circuit.reduced_newton
-                && !circuit.core.has_negative_capacitance
-            {
-                assembler.enable_mx_lanczos(reference_max_step);
-            }
+        let request = modal.filter(|_| !mx_lanczos_disabled);
+        let mut plan = Self::build_tangent_observed(circuit, workers, pattern, lump, shape, request)?;
+        if let Some(layout) = &circuit.evolution {
+            plan.bind_evolution(layout)
+                .map_err(|_| "modal_layout_mismatch")?;
         }
         Ok(plan)
+    }
+
+    fn bind_evolution(&mut self, layout: &ModalLayout) -> Result<()> {
+        let assembler = self
+            .assembler
+            .as_mut()
+            .ok_or_else(|| error("missing modal partition"))?;
+        self.interior = assembler.bind_evolution(&layout.pencils)?;
+        self.interior_span = None;
+        self.mapped_history = true;
+        self.bi.resize(self.interior.len(), 0.);
+        self.fuse_charge = false;
+        self.sparse_charge_rows = Some(
+            layout
+                .active_rows
+                .iter()
+                .copied()
+                .filter(|&i| !layout.charge.lin.row_is_empty(i))
+                .collect(),
+        );
+        Ok(())
     }
 
     fn build_tangent(
@@ -5615,7 +6118,13 @@ impl ReducedNewton {
         pattern: &Matrix,
         lump: bool,
     ) -> std::result::Result<Self, &'static str> {
-        Self::build_tangent_observed(circuit, workers, pattern, lump, &mut None, None)
+        let mut plan =
+            Self::build_tangent_observed(circuit, workers, pattern, lump, &mut None, None)?;
+        if let Some(layout) = &circuit.evolution {
+            plan.bind_evolution(layout)
+                .map_err(|_| "modal_layout_mismatch")?;
+        }
+        Ok(plan)
     }
 
     fn build_tangent_observed(
@@ -7460,7 +7969,7 @@ impl ReducedNewton {
             scratch.charge.resize(rows, 0.);
             scratch.charge.as_mut_slice()
         };
-        self.expand_endpoint(k, history.rhs, &core.q, q)
+        self.expand_endpoint(k, history.rhs, circuit.transient_charge(), q)
             .map_err(|_| ExpandAssemble)?;
         if let Some(modal) = self.assembler.as_mut().and_then(|a| a.active_modal()) {
             modal
@@ -7666,6 +8175,18 @@ impl ReducedNewton {
         // Corrections overwrite every boundary and private row of y. Only
         // the thermal trust check can read passive rows before expansion.
         self.y.resize(guess.len(), 0.);
+        if let Some(spans) = circuit.active_spans() {
+            // The recycled iterate may still hold the cold DC bias,
+            // particularly after a checkpoint loads a fresh workspace.
+            // Expansion only writes live slots. Canonicalize the padding
+            // before a trial can reach a native cache, snapshot or digest.
+            let mut end = 0;
+            for r in spans {
+                self.y[end..r.start].fill(0.);
+                end = r.end;
+            }
+            self.y[end..].fill(0.);
+        }
         if self.full_newton.is_some() {
             for &i in &self.interior {
                 self.x[i] = guess[i];
@@ -8130,12 +8651,13 @@ impl Circuit {
         let assemble_charge = !ready
             && can_screen
             && self.core.devices.is_empty()
-            && reduced.sparse_charge_rows.is_none()
-            && self.core.q.diagonal_charge.is_none()
-            && self.core.q.sparse_linear_rows.is_none()
-            && crate::linear::linear_workers(w.workers, y.len()) > 1;
+            && (self.evolution.is_some()
+                || (reduced.sparse_charge_rows.is_none()
+                    && self.core.q.diagonal_charge.is_none()
+                    && self.core.q.sparse_linear_rows.is_none()
+                    && crate::linear::linear_workers(w.workers, y.len()) > 1));
         if !ready && !assemble_charge {
-            reduced.linear_charge_into(&self.core.q, y, q, w.workers)?;
+            reduced.linear_charge_into(self.transient_charge(), y, q, w.workers)?;
         }
         if can_screen {
             scratch
@@ -8205,6 +8727,8 @@ impl Circuit {
         };
         let balanced = if can_screen {
             !BalanceScreen::rows(&w.newton_scratch.inconclusive).any(|i| failed(i, w))
+        } else if let Some(layout) = &self.evolution {
+            layout.active_rows.iter().all(|&i| !failed(i, w))
         } else if native.is_none() && crate::linear::linear_workers(w.workers, y.len()) == 1 {
             // Test independent built-in rows together, with the same lower
             // absolute floor as the native screen. Only inconclusive groups
@@ -8446,39 +8970,40 @@ impl Circuit {
                     };
                     // Retry the original stage once with all boundary stamps.
                     // Discard every symbolic slot, chord and rank memo together.
-                    let modal = reduced
+                    let projected = reduced
                         .assembler
                         .as_ref()
                         .and_then(|a| a.modal.as_deref())
                         .is_some_and(ModalPassiveBlock::active);
-                    let mx_projected = reduced.assembler.as_ref().is_some_and(|a| a.projected(k));
-                    // Retire the automatic panels before attempting the exact
-                    // solve, even if that retry also fails. The explicit
-                    // Lanczos diagnostic keeps its stage-local retry policy.
-                    if mx_projected
-                        && matches!(
-                            cause,
-                            ReducedFailure::Balance | ReducedFailure::ExpandAssemble
-                        )
+                    // Only a projection with physical histories can switch
+                    // back to the exact partition after a failed port audit.
+                    if reduced.uses_lanczos()
+                        && matches!(self.reduced_preset, Some(ReducedPreset::Mx { .. }))
+                        && matches!(cause, ReducedFailure::Balance)
                     {
                         w.mx_lanczos_disabled = true;
                     }
                     if !reduced.dropped_caps.is_empty()
-                        || modal
+                        || projected
                         || reduced.uses_lanczos()
-                        || mx_projected
+                        || (self.evolution.is_some() && retry.is_none())
                     {
                         if let Ok(exact) =
                             ReducedNewton::build_tangent(self, w.workers, &w.matrix, false)
                         {
                             reduced = Box::new(exact);
-                            retry = Some(if modal {
+                            retry = Some(if projected {
                                 ExactRetry::DisableModal
                             } else {
                                 ExactRetry::Cold
                             });
                             continue;
                         }
+                    }
+                    if self.evolution.is_some() {
+                        // The caller can retry with a shorter step. A full
+                        // physical Newton solve cannot consume modal history.
+                        return Err(error("modal transient stage failed verification"));
                     }
                     // The next stage would rebuild the plan from scratch. Stop
                     // paying for that once a second stage in a row has failed.
@@ -8588,8 +9113,12 @@ struct FlowRows {
 
 impl FlowRows {
     fn new(core: &Core) -> Self {
-        let mut offsets = vec![0; core.init.len() + 1];
-        for &(p, n, ..) in &core.linear_branches {
+        Self::bind(core.init.len(), &core.linear_branches)
+    }
+
+    fn bind(dim: usize, branches: &[(Node, Node, Node, Node, f64)]) -> Self {
+        let mut offsets = vec![0; dim + 1];
+        for &(p, n, ..) in branches {
             for pin in [p, n] {
                 if pin != GROUND {
                     offsets[pin.0 + 1] += 1;
@@ -8599,9 +9128,9 @@ impl FlowRows {
         for i in 1..offsets.len() {
             offsets[i] += offsets[i - 1];
         }
-        let mut terms = vec![(GROUND, GROUND, 0.); offsets[core.init.len()]];
+        let mut terms = vec![(GROUND, GROUND, 0.); offsets[dim]];
         // Fill backwards so the end offsets become the row starts.
-        for &(p, n, c, d, g) in core.linear_branches.iter().rev() {
+        for &(p, n, c, d, g) in branches.iter().rev() {
             for (pin, gain) in [(n, -g), (p, g)] {
                 if pin != GROUND {
                     let end = &mut offsets[pin.0 + 1];
@@ -8611,7 +9140,7 @@ impl FlowRows {
             }
         }
         offsets.rotate_left(1);
-        offsets[core.init.len()] = terms.len();
+        offsets[dim] = terms.len();
         Self { offsets, terms }
     }
 
@@ -12128,12 +12657,12 @@ impl Circuit {
         if name == "0" || name.eq_ignore_ascii_case("gnd") {
             Some(GROUND)
         } else {
-            self.core.names.get(&name.to_ascii_lowercase()).copied()
+            self.observe_node(self.core.names.get(&name.to_ascii_lowercase()).copied())
         }
     }
     /// Resolve a probe as a hierarchy path, then as a literal top-level identifier.
     pub fn probe_node(&self, name: &str) -> Option<Node> {
-        resolve_probe(&self.core.names, name)
+        self.observe_node(resolve_probe(&self.core.names, name))
     }
     /// Bound only the extrapolation used to seed Newton. Scale the direction
     /// uniformly so a large common update cannot distort a junction voltage.
@@ -12512,7 +13041,9 @@ impl Circuit {
     }
 
     pub(crate) fn charge_connections(&self) -> &[(Node, Node)] {
-        &self.core.caps
+        self.evolution
+            .as_ref()
+            .map_or(&self.core.caps, |m| &m.connections)
     }
 
     fn bias_jacobians(
@@ -13254,6 +13785,10 @@ impl Circuit {
         Ok(q)
     }
     pub fn initial(&self) -> Vec<f64> {
+        // Full-state waveform bindings request this vector before launch.
+        if self.run_inputs.is_none() || (!self.candidates.is_empty() && self.evolution.is_none()) {
+            self.observations.lock().unwrap().full = true;
+        }
         self.core.init.clone()
     }
     /// Close an ideal contact. The two KCL equations become supernode KCL
@@ -13600,12 +14135,13 @@ impl Circuit {
         let mut w = self.workspace.lock().unwrap();
         let mut flow = flow;
         if !self.traits().nl_charge && balance.is_none() {
-            self.core.q.map_linear(x, w.workers, out, |i, q| {
-                if !q.is_finite() {
-                    return Err(error("non-finite DAE residual or charge"));
-                }
-                Ok(history(i, q))
-            })?;
+            self.transient_charge()
+                .map_linear(x, w.workers, out, |i, q| {
+                    if !q.is_finite() {
+                        return Err(error("non-finite DAE residual or charge"));
+                    }
+                    Ok(history(i, q))
+                })?;
         } else {
             let Workspace {
                 native,
@@ -13776,8 +14312,8 @@ impl Circuit {
             w.newton_scratch.recycle_balance(b);
         } else {
             let charge = sample.charge.buffer();
-            self.core.q.linear_into(x, w.workers, charge)?;
-            if w.native.is_none() && self.core.devices.is_empty() {
+            self.transient_charge().linear_into(x, w.workers, charge)?;
+            if self.evolution.is_none() && w.native.is_none() && self.core.devices.is_empty() {
                 self.linear_flow_into(t, x, &mut w, &mut sample.flow)?;
                 sample.bound_step = self.core.line_bound;
             } else {
@@ -13842,7 +14378,7 @@ impl Circuit {
         q: &mut Vec<f64>,
         scratch: &mut FlowScratch,
     ) -> Result<()> {
-        self.core.q.linear_into(x, workers, q)?;
+        self.transient_charge().linear_into(x, workers, q)?;
         if self.core.traits.nl_charge {
             for dev in &self.core.devices {
                 if !dev.0.has_nonlinear_charge() {
@@ -13905,6 +14441,7 @@ impl Circuit {
         (0..self.physical_unknowns())
             .filter(|&i| {
                 !driven[i]
+                    && !self.modal_slot(i)
                     && !self.source_branch(i)
                     && !self.core.thermal[i]
                     && self.differential(i)
@@ -14003,14 +14540,13 @@ impl Circuit {
     }
     #[inline]
     pub(crate) fn differential(&self, i: usize) -> bool {
-        !self.core.q.pat.row_is_empty(i)
+        !self.transient_charge().pat.row_is_empty(i)
     }
     // A capacitor returned through a grounded ammeter still has only one
     // moving plate. Only a changing second voltage can feed through into Q.
     #[inline]
     pub(crate) fn coupled_charge(&self, i: usize, first: &[f64], last: &[f64]) -> bool {
-        self.core
-            .q
+        self.transient_charge()
             .pat
             .row(i)
             .iter()
@@ -14081,31 +14617,47 @@ impl Circuit {
                 .any(|&(j, _)| self.diffusion_row(j))
     }
     pub(crate) fn history_lte(&self) -> &HistoryLte {
-        self.core.plans.history_lte.get_or_init(|| HistoryLte {
-            rows: (0..self.core.storage_rows.len())
-                .filter(|&i| self.history_storage_row(i))
-                .map(|i| (i, self.linear_capacitance(i)))
-                .collect(),
-            caps: self
-                .history_capacitors()
-                .iter()
-                .filter(|&&(p, n, cap)| p != n && cap != 0.)
-                .map(|&(p, n, cap)| (p, n, cap, if p == GROUND { n.0 } else { p.0 }))
-                .collect(),
-        })
+        self.evolution
+            .as_ref()
+            .map_or(&self.core.plans.history_lte, |m| &m.history)
+            .get_or_init(|| HistoryLte {
+                rows: (0..self.core.storage_rows.len())
+                    .filter(|&i| self.history_storage_row(i))
+                    .map(|i| (i, self.linear_capacitance(i)))
+                    .collect(),
+                caps: self
+                    .history_capacitors()
+                    .iter()
+                    .filter(|&&(p, n, cap)| p != n && cap != 0.)
+                    .map(|&(p, n, cap)| (p, n, cap, if p == GROUND { n.0 } else { p.0 }))
+                    .collect(),
+            })
     }
 
     pub(crate) fn history_storage_row(&self, i: usize) -> bool {
-        self.has_charge_storage(i) && !self.core.q.shared_caps.get(i).copied().unwrap_or(false)
+        self.has_charge_storage(i)
+            && !self
+                .transient_charge()
+                .shared_caps
+                .get(i)
+                .copied()
+                .unwrap_or(false)
     }
     // The algebraic feedback check only needs these rows, in physical
     // order, even when the charge stencil is cold or has been repaired.
     pub(crate) fn feedback_rows(&self) -> &[usize] {
-        self.core.plans.feedback_rows.get_or_init(|| {
-            (0..self.physical_unknowns())
-                .filter(|&i| !self.differential(i) && !self.source_branch(i))
-                .collect()
-        })
+        self.evolution
+            .as_ref()
+            .map_or(&self.core.plans.feedback_rows, |m| &m.feedback)
+            .get_or_init(|| {
+                (0..self.physical_unknowns())
+                    .filter(|&i| {
+                        !self.differential(i)
+                            && !self.source_branch(i)
+                            && self.evolution.as_ref().is_none_or(|m| !m.replaced[i])
+                    })
+                    .collect()
+            })
     }
     // The diagonal sums incident linear capacitances. Flux and native rows
     // have their own scales, even if a linear capacitor shares a terminal.
@@ -14113,13 +14665,16 @@ impl Circuit {
         if i >= self.core.q.lin.dim() || self.source_branch(i) || self.core.native_storage[i] {
             return None;
         }
-        let cap = self.core.q.lin.get(i, i);
+        let cap = self.transient_charge().lin.get(i, i);
         (cap != 0.).then_some(cap)
     }
     // A local RC estimate is meaningful for a grounded linear storage row.
     // Coupled plates and device charge need the full trial solution.
     pub(crate) fn startup_rc(&self, i: usize) -> Option<(f64, f64)> {
-        if self.core.q.kind[i] != StorageKind::Linear || self.core.q.pat.row(i).len() != 1 {
+        if self.evolution.is_some()
+            || self.core.q.kind[i] != StorageKind::Linear
+            || self.core.q.pat.row(i).len() != 1
+        {
             return None;
         }
         let cap = self.linear_capacitance(i)?;
@@ -14127,8 +14682,7 @@ impl Circuit {
         (cap > 0. && g > 0.).then(|| (cap, cap / g))
     }
     pub(crate) fn history_capacitors(&self) -> &[(Node, Node, f64)] {
-        self.core
-            .q
+        self.transient_charge()
             .history_caps
             .as_deref()
             .unwrap_or(&self.core.capacitors)
@@ -14193,7 +14747,9 @@ impl Circuit {
     }
 
     pub(crate) fn has_charge_storage(&self, i: usize) -> bool {
-        self.core.storage_rows[i]
+        self.evolution
+            .as_ref()
+            .map_or(&self.core.storage_rows, |m| &m.storage)[i]
     }
     pub(crate) fn trap_storage(&self, i: usize) -> bool {
         self.has_charge_storage(i) || self.core.native_storage[i]
@@ -14228,7 +14784,7 @@ impl Circuit {
                 return n.capacitance();
             }
         }
-        let mut c = self.core.q.lin.clone();
+        let mut c = self.transient_charge().lin.clone();
         if let Some(n) = native {
             for i in 0..x.len() {
                 for &(j, v) in n.jq.row(i) {
@@ -15566,7 +16122,10 @@ impl Circuit {
     pub(crate) fn flow_with_bound(&self, t: f64, x: &[f64]) -> Result<(Vec<f64>, f64)> {
         let mut w = self.workspace.lock().unwrap();
         let w = &mut *w;
-        let (r, bound) = if self.traits().osdi || !self.core.devices.is_empty() {
+        let (r, bound) = if self.evolution.is_some()
+            || self.traits().osdi
+            || !self.core.devices.is_empty()
+        {
             let flow = &mut w.newton_scratch.flow;
             let bound =
                 self.terminal_balance_locked(t, x, DcTerms::CLEAN, true, w.native.as_mut(), flow)?;
@@ -15579,13 +16138,14 @@ impl Circuit {
         Ok((finite_sample(r)?, bound))
     }
     pub(crate) fn flow_into(&self, t: f64, x: &[f64], flow: &mut FlowScratch) -> Result<f64> {
-        let bound = if self.traits().osdi || !self.core.devices.is_empty() {
-            self.terminal_balance_into(t, x, DcTerms::CLEAN, true, flow)?
-        } else {
-            let mut w = self.workspace.lock().unwrap();
-            self.linear_flow_into(t, x, &mut w, &mut flow.r)?;
-            self.core.line_bound
-        };
+        let bound =
+            if self.evolution.is_some() || self.traits().osdi || !self.core.devices.is_empty() {
+                self.terminal_balance_into(t, x, DcTerms::CLEAN, true, flow)?
+            } else {
+                let mut w = self.workspace.lock().unwrap();
+                self.linear_flow_into(t, x, &mut w, &mut flow.r)?;
+                self.core.line_bound
+            };
         finite_sample(&flow.r)?;
         Ok(bound)
     }
@@ -15879,7 +16439,7 @@ impl Circuit {
     ) -> Result<(Vec<f64>, Vec<f64>)> {
         let mut q = vec![0.; x.len()];
         for (i, qi) in q.iter_mut().enumerate().filter(|(i, _)| support[*i]) {
-            *qi = self.core.q.linear_row(i, x);
+            *qi = self.transient_charge().linear_row(i, x);
         }
         let mut w = self.workspace.lock().unwrap();
         let flow = &mut w.newton_scratch.flow;
@@ -15977,14 +16537,15 @@ impl Circuit {
             crate::linear::linear_workers(workers, n.max(self.core.linear_branches.len()))
         };
         let parallel = workers_for(workers, n, CHUNK_ROWS) > 1 && self.core.shorts.is_empty();
+        let modal = self.evolution.as_deref().filter(|_| tran);
         let fused = parallel && screen.is_some();
-        let screened = fused.then(|| {
+        let screened = (fused && modal.is_none()).then(|| {
             self.core
                 .plans
                 .screened_flow
                 .get_or_init(|| FlowRows::new(&self.core))
         });
-        let chunks = (parallel && !fused).then(|| {
+        let chunks = (parallel && !fused && modal.is_none()).then(|| {
             // A branch crossing chunks appears once on each side. Visit
             // both pins in card order, even when they share the same row.
             let branches = &self.core.linear_branches;
@@ -16005,6 +16566,16 @@ impl Circuit {
             r.fill(0.);
             scale.fill(0.);
             low.fill(0.);
+            if let Some(m) = modal {
+                for span in active_ranges(&m.active, start, r.len()) {
+                    m.flow.initialize(
+                        start + span.start,
+                        linear,
+                        &mut r[span.clone()],
+                        &mut scale[span],
+                    );
+                }
+            }
             if let Some(chunks) = chunks {
                 for &index in &chunks[start / CHUNK_ROWS] {
                     let (p, neg, c, d, g) = self.core.linear_branches[index];
@@ -16055,7 +16626,7 @@ impl Circuit {
             tails.add(r, i, v);
             inject(scale, i, v.abs());
         };
-        if !parallel {
+        if !parallel && modal.is_none() {
             for &(p, n, c, d, g) in &self.core.linear_branches {
                 let current = g * (voltage(linear, c) - voltage(linear, d));
                 add(p, current);
@@ -16281,6 +16852,65 @@ impl Circuit {
                 |start, r, scale, low, q, total| {
                     if let (Some(native), Some(check)) = (native, screen.as_ref()) {
                         debug_assert!(low.is_empty());
+                        if let Some(m) = modal {
+                            // The low and high ends of an active run need
+                            // not be word aligned. Keep the four-row screen
+                            // inside a mask word, just as on the dense path.
+                            if fused {
+                                r.fill(0.);
+                                scale.fill(0.);
+                                for span in active_ranges(&m.active, start, r.len()) {
+                                    m.flow.initialize(
+                                        start + span.start,
+                                        x,
+                                        &mut r[span.clone()],
+                                        &mut scale[span],
+                                    );
+                                }
+                                for &(i, value) in &check.injections[start / CHUNK_ROWS] {
+                                    r[i] += value;
+                                    scale[i] += value.abs();
+                                }
+                            }
+                            total.fill(0.);
+                            if check.assemble_charge {
+                                q.fill(-0.);
+                            }
+                            for span in active_ranges(&m.active, start, r.len()) {
+                                if check.assemble_charge {
+                                    for j in span.clone() {
+                                        q[j] = m.charge.linear_row(start + j, x);
+                                    }
+                                }
+                                let mut merge = |range: std::ops::Range<usize>, wide: bool| {
+                                    let i = start + range.start;
+                                    let out = if total.is_empty() {
+                                        &mut [][..]
+                                    } else {
+                                        &mut total[range.clone()]
+                                    };
+                                    let f = &mut r[range.clone()];
+                                    let s = &mut scale[range.clone()];
+                                    if wide {
+                                        check.merge::<4>(i, native, f, s, &q[range], out);
+                                    } else {
+                                        check.merge::<1>(i, native, f, s, &q[range], out);
+                                    }
+                                };
+                                let first = span.start.next_multiple_of(4).min(span.end);
+                                let end = first + (span.end - first) / 4 * 4;
+                                if first > span.start {
+                                    merge(span.start..first, false);
+                                }
+                                if end > first {
+                                    merge(first..end, true);
+                                }
+                                if end < span.end {
+                                    merge(end..span.end, false);
+                                }
+                            }
+                            return;
+                        }
                         if let Some(rows) = screened {
                             rows.initialize(start, x, r, scale);
                             for &(i, value) in &check.injections[start / CHUNK_ROWS] {
@@ -16684,6 +17314,9 @@ impl Circuit {
                 *factors = None;
                 return Ok(stage);
             }
+        }
+        if self.evolution.is_some() {
+            return Err(error("modal transient requires its reduced plan").into());
         }
         let before = crate::profiling::Stage::Assembly.enter().map(|_| {
             let fallbacks = self.workspace.lock().unwrap().timing.condense_fallbacks;
@@ -19415,7 +20048,7 @@ impl Circuit {
         a: f64,
         r: f64,
     ) -> f64 {
-        cap.unwrap_or(&self.core.q.lin)
+        cap.unwrap_or(&self.transient_charge().lin)
             .row(i)
             .iter()
             .map(|&(j, c)| {
