@@ -110,6 +110,30 @@ pub(super) fn assertion(trial: &Trial, point: usize, run: u64, runs: u64, test: 
     outcome::check(check);
 }
 
+// A single known violation settles the joint event even if another
+// measurement or the assertion replay was unresolved.
+pub(super) fn joint_failure(trial: &Trial, limits: &[Limit]) -> Option<bool> {
+    let mut unknown = match trial.status {
+        TrialStatus::AssertionFailed(_) => return Some(true),
+        TrialStatus::SolverFailed { .. } => return None,
+        TrialStatus::AssertionUnknown(_) => true,
+        TrialStatus::Ok => false,
+    };
+    for limit in limits {
+        let Some(&bits) = trial.metric_bits.get(limit.axis().0) else {
+            unknown = true;
+            continue;
+        };
+        let value = f64::from_bits(bits);
+        if !value.is_finite() {
+            unknown = true;
+        } else if !limit.accepts(value) {
+            return Some(true);
+        }
+    }
+    (!unknown).then_some(false)
+}
+
 fn solver_failures(point: usize, failed: u64, runs: u64) {
     if failed != 0 {
         let reason = format!("point {point}: MC solver failures: {failed} of {runs}");
@@ -434,9 +458,7 @@ pub(super) fn high_sigma(
             let violated = matches!(trial.status, TrialStatus::AssertionFailed(_));
             violations += u64::from(violated);
             unknown += u64::from(matches!(trial.status, TrialStatus::AssertionUnknown(_)));
-            let known = trial.status == TrialStatus::Ok || violated;
-            let failed =
-                known.then(|| violated || limits.iter().any(|l| !l.passes(&trial.metric_bits)));
+            let failed = joint_failure(trial, limits);
             let (_, w) = sampling.draw(run);
             joint.record(w, failed);
             for (m, l) in marginal.iter_mut().zip(limits) {
@@ -448,7 +470,7 @@ pub(super) fn high_sigma(
             let bin = &mut bins[run as usize % 3];
             bin[0] += 1;
             bin[1] += usize::from(failed == Some(true));
-            bin[2] += usize::from(!known);
+            bin[2] += usize::from(failed.is_none());
         }
         solver_failures(i, solver_failed, runs);
         let estimate = joint.estimate(prop.veto);

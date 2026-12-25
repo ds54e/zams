@@ -926,6 +926,29 @@ fn correlation_worker_and_declaration_replay() {
 }
 
 #[test]
+fn near_singular_correlation_preserves_positive_variance() {
+    let deck = "simulator lang=spectre
+parameters a=0 b=0 c=0
+statistics { process {
+ vary a dist=gauss std=1
+ vary b dist=gauss std=1
+ vary c dist=gauss std=1
+ correlate param=[a b] cc=.5
+ correlate param=[a c] cc=.5
+ correlate param=[b c] cc=.999999999999999
+ truncate tr=-1
+} }
+Source (out 0) vsource dc=b-c";
+    let serial = mc(deck, "v(out)", "process", "4096", "1");
+    assert_eq!(serial, mc(deck, "v(out)", "process", "4096", "4"));
+    let values = samples(&serial);
+    let variance = values.iter().map(|x| x * x).sum::<f64>() / values.len() as f64;
+    // Var(b - c) = 2(1 - rho_bc), independent of the correlations with a.
+    let expected = 2. * (1. - 0.999999999999999);
+    assert!((variance / expected - 1.).abs() < 0.1, "{variance:e}");
+}
+
+#[test]
 fn singular_correlation_keeps_the_zero_sum_constraint() {
     // Five unit-variance draws with every pair at -1/4 have zero sum.
     let deck = "simulator lang=spectre

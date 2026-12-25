@@ -44,6 +44,10 @@ fn dot(x: &[f64], y: &[f64]) -> f64 {
     x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
+fn positive(margin: Option<f64>) -> Option<bool> {
+    margin.filter(|v| v.is_finite()).map(|v| v > 0.)
+}
+
 impl Proposal {
     pub fn new(seed: u64, dimension: usize) -> Self {
         Self {
@@ -92,7 +96,18 @@ impl Proposal {
         value: impl Fn(&[f64]) -> Option<f64>,
         gradient: impl Fn(&[f64]) -> Option<Vec<f64>>,
     ) {
-        if let Err(reason) = self.search(value, gradient) {
+        self.pilot_with_event(&value, |z| positive(value(z)), gradient);
+    }
+
+    /// Search using a continuous margin, but audit the event actually
+    /// counted by the estimator, including ties and independent assertions.
+    pub fn pilot_with_event(
+        &mut self,
+        value: impl Fn(&[f64]) -> Option<f64>,
+        failed: impl Fn(&[f64]) -> Option<bool>,
+        gradient: impl Fn(&[f64]) -> Option<Vec<f64>>,
+    ) {
+        if let Err(reason) = self.search(value, failed, gradient) {
             if self.veto.is_none() || reason == Reason::SolverFailures {
                 self.veto = Some(reason);
             }
@@ -102,6 +117,7 @@ impl Proposal {
     fn search(
         &mut self,
         value: impl Fn(&[f64]) -> Option<f64>,
+        failed: impl Fn(&[f64]) -> Option<bool>,
         gradient: impl Fn(&[f64]) -> Option<Vec<f64>>,
     ) -> Result<(), Reason> {
         use Reason::*;
@@ -144,21 +160,28 @@ impl Proposal {
         // Check the whole pilot, including the forward half-space. Keep going
         // after a miss so a later solver failure still takes precedence.
         self.centers.push(x.clone());
-        self.audit(&x, value)
+        self.audit_event(&x, failed)
     }
 
     /// Check for failures outside the proposal's modeled half spaces.
     pub fn audit(&self, x: &[f64], value: impl Fn(&[f64]) -> Option<f64>) -> Result<(), Reason> {
+        self.audit_event(x, |z| positive(value(z)))
+    }
+
+    /// As in `audit`, with explicit failure classification. None is unresolved.
+    pub fn audit_event(
+        &self,
+        x: &[f64],
+        failed: impl Fn(&[f64]) -> Option<bool>,
+    ) -> Result<(), Reason> {
         use Reason::*;
         let mut result = Ok(());
         let mut check = |z: &[f64]| {
-            let Some(margin) = value(z).filter(|v| v.is_finite()) else {
+            let Some(failure) = failed(z) else {
                 result = Err(SolverFailures);
                 return;
             };
-            if margin > 0.
-                && result.is_ok()
-                && !self.centers.iter().any(|mu| dot(mu, z) >= dot(mu, mu))
+            if failure && result.is_ok() && !self.centers.iter().any(|mu| dot(mu, z) >= dot(mu, mu))
             {
                 result = Err(UnmodeledRegion);
             }

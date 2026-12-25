@@ -729,6 +729,20 @@ fn stat_scope_reports_shared_process_and_independent_mismatch() {
 }
 
 #[test]
+fn stat_scope_ignores_sign_changes_on_a_zeroed_draw() {
+    let dir = Fixture::new();
+    dir.write(
+        "zero.sp",
+        "silent\n.param d=agauss(0,1,1)\nV1 out 0 {0*d}\nR1 out 0 1k\n.end\n",
+    );
+    let doc = json::parse(&dir.check(&["scope", "zero.sp", "--json"], 1));
+    assert_eq!(doc["summary"]["stat_scope"]["active_sites"].number(), 0.);
+    assert!(doc["checks"].array()[0]["reason"]
+        .string()
+        .contains("unused"));
+}
+
+#[test]
 fn stat_scope_isolates_dead_and_overridden_draws() {
     let dir = Fixture::new();
     let pair = "pair

@@ -241,7 +241,6 @@ fn emit(checks: Vec<outcome::Check>, mode: &str, seed: u64, active_sites: usize)
 
 // Compare only devices and their referenced models. The top-level parameter
 // map, measurements and unused model cards are not evidence of variation.
-#[derive(PartialEq)]
 enum Device<'a> {
     Primitive(
         &'a [String],
@@ -250,6 +249,26 @@ enum Device<'a> {
         Option<&'a zams_solve::ModelCard>,
     ),
     Extra(&'a crate::devices::Extra),
+}
+
+impl PartialEq for Device<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Primitive(a, m, ac, model), Self::Primitive(b, n, bc, other_model)) => {
+                // Elaborated numeric arguments are strings. Multiplication
+                // by zero can change the sign bit without changing the device.
+                m == n
+                    && ac == bc
+                    && model == other_model
+                    && a.len() == b.len()
+                    && a.iter().zip(*b).all(|(x, y)| {
+                        x == y || (x.parse::<f64>() == Ok(0.) && y.parse::<f64>() == Ok(0.))
+                    })
+            }
+            (Self::Extra(a), Self::Extra(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 impl Device<'_> {

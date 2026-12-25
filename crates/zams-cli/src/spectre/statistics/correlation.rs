@@ -385,6 +385,42 @@ impl Groups {
     }
 }
 
+// Near a singularity, subtracting rounded squares from 1 loses the
+// conditional variance. Solve Lᵀc = -row and evaluate the variance of
+// the prediction error in the original matrix. Errors in the regression
+// coefficients enter this quadratic form only to second order.
+fn residual_variance(
+    lower: &[Vec<f64>],
+    row: &[f64],
+    corr: &impl Fn(usize, usize) -> f64,
+    tol: f64,
+) -> f64 {
+    let n = row.len();
+    let mut c = vec![0_f64; n + 1];
+    c[n] = 1.;
+    for k in (0..n).rev() {
+        if lower[k][k] > tol {
+            let rhs = (k + 1..n).fold(row[k], |s, i| c[i].mul_add(lower[i][k], s));
+            c[k] = -rhs / lower[k][k];
+        }
+    }
+
+    // Keep the low parts of both products and additions through cancellation.
+    fn dot(c: &[f64], entry: impl Fn(usize) -> f64) -> f64 {
+        let (mut sum, mut error) = (0., 0.);
+        for (i, &weight) in c.iter().enumerate() {
+            let x = entry(i);
+            let product = x * weight;
+            let next = sum + product;
+            let b = next - sum;
+            error += (sum - (next - b)) + (product - b) + x.mul_add(weight, -product);
+            sum = next;
+        }
+        sum + error
+    }
+    dot(&c, |i| dot(&c, |j| corr(i.max(j), i.min(j))))
+}
+
 pub(crate) fn cholesky(
     n: usize,
     off_diagonal: impl Fn(usize, usize) -> f64,
@@ -414,7 +450,9 @@ pub(crate) fn cholesky(
             for (&a, &b) in row.iter().zip(other) {
                 residual -= a * b;
             }
-            let value = if other[j] == 0. {
+            // A diagonal at the noise floor cannot resolve a later
+            // covariance. Do not divide a rounding residual by it.
+            let value = if other[j] <= tol {
                 if residual.abs() > tol {
                     return None;
                 }
@@ -424,28 +462,15 @@ pub(crate) fn cholesky(
             };
             row.push(value);
         }
-        let pivot = row.iter().fold(1., |r, v| r - v * v);
+        let mut pivot = row.iter().fold(1., |r, v| r - v * v);
+        if i >= 2 && pivot.abs() <= tol {
+            pivot = residual_variance(&lower, &row, &corr, tol);
+        }
         if !pivot.is_finite() || pivot < -tol {
             return None;
         }
         row.push(pivot.max(0.).sqrt());
         lower.push(row);
-    }
-    // A singular pivot can round slightly positive. Taking its square
-    // root injects noise of order sqrt(epsilon) into exact constraints.
-    // Wait for the entire column: a small pivot can still carry a large
-    // part of a later coordinate's variance.
-    // Preserve a direct 1 - cc² pivot for a nearly perfect pair.
-    for j in 2..n {
-        let column = &mut lower[j..];
-        if column[0][j] > 0.
-            && column.iter().all(|row| row[j] * row[j] <= tol)
-            && column[0][1..j].iter().any(|&x| x != 0.)
-        {
-            for row in column {
-                row[j] = 0.;
-            }
-        }
     }
     Some(lower)
 }
@@ -987,6 +1012,24 @@ mod tests {
         }
         assert!(retried);
         Ok(())
+    }
+
+    #[test]
+    fn one_ulp_from_a_singular_sum_still_has_variance() {
+        for rho in [-0.5_f64, (-0.5_f64).next_up()] {
+            // d has correlations [0, 3/4, -3/4] with a, b, c. Its
+            // conditional variance stays at 1/4 to rounding precision.
+            let lower = cholesky(4, |i, j| match i {
+                3 => [0., 0.75, -0.75][j],
+                _ => rho,
+            })
+            .unwrap();
+            let variance: f64 = (0..3)
+                .map(|j| (j..3).map(|i| lower[i][j]).sum::<f64>().powi(2))
+                .sum();
+            assert!((variance - 6. * (rho + 0.5)).abs() < 1e-29, "{variance:e}");
+            assert!((lower[3][3] - 0.5).abs() < 1e-14);
+        }
     }
 
     #[test]

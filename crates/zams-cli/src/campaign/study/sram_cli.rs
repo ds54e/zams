@@ -191,7 +191,12 @@ fn butterfly(samples: &[Sample], symmetric: bool) -> Option<f64> {
             }
             let (hi, z) = other[i + 1];
             let diff = v - (y + (z - y) * ((u - lo) / (hi - lo)));
-            gaps.push((u, sign * diff));
+            // The rotated sums and interpolation can differ by a few
+            // ulps on coincident curves. Such gaps cannot establish a lobe.
+            let roundoff = 4. * f64::EPSILON * v.abs().max(y.abs()).max(z.abs());
+            if diff.abs() > roundoff {
+                gaps.push((u, sign * diff));
+            }
         }
     }
     // The eyes of a bistable cell are a positive gap followed by a negative

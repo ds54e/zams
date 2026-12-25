@@ -44,6 +44,100 @@ fn check_replay(f: &Fixture, probe: &str, code: i32, status: &str, reason: Optio
 }
 
 const NORMAL: &str = "Gaussian\nV1 out 0 {agauss(0,1,1)}\nR1 out 0 1k\n.end";
+
+// For x <= -3 the response is exactly 5. Only the strict limit fails
+// there, well outside the proposal centered on the positive tail at +5.
+const CLIPPED: &str =
+    "clipped\n.param x=agauss(0,1,1)\nV1 out 0 {max(x,min(-10*x-25,5))}\nR1 out 0 1k\n.end";
+
+#[test]
+fn wcd_detects_a_clipped_failure_region_only_for_a_strict_limit() {
+    let f = Fixture::new(CLIPPED);
+    for (spec, code) in [("v(out) < 5", 5), ("v(out) <= 5", 0)] {
+        let doc = parse(&corner(
+            &f,
+            "v(out)",
+            &["--extract", "wcd", "--spec", spec],
+            code,
+        ));
+        let row = &doc["summary"]["results"].array()[0];
+        if code == 5 {
+            assert_eq!(row["reason"].string(), "unmodeled_region");
+        } else {
+            assert!((row["beta_is"].number() - 5.).abs() < 0.1);
+        }
+    }
+}
+
+fn check_unmodeled_tail(deck: &str) {
+    let f = Fixture::new(deck);
+    let doc = parse(&f.run(
+        &[
+            "study",
+            "mc",
+            "--analysis",
+            "dc",
+            "--netlist",
+            "test.sp",
+            "--probe",
+            "v(out)",
+            "--high-sigma",
+            "--spec",
+            "v(out) < 5",
+            "--runs",
+            "4096",
+            "--seed",
+            "1",
+            "--threads",
+            "4",
+            "--campaign",
+            "rare",
+            "--json",
+        ],
+        5,
+    ));
+    assert_eq!(
+        doc["summary"]["points"].array()[0]["reason"].string(),
+        "unmodeled_region"
+    );
+}
+
+#[test]
+fn high_sigma_vetoes_a_clipped_failure_region() {
+    check_unmodeled_tail(CLIPPED);
+}
+
+#[test]
+fn high_sigma_audits_assertion_failures_outside_the_spec_tail() {
+    // The assertion fails for x < -3. Sampling about +5 alone missed
+    // the dominant contribution to the joint failure probability.
+    check_unmodeled_tail(
+        "assertion tail
+.param x=agauss(0,1,1)
+V1 out 0 {x}
+V2 chk 0 {-x}
+R1 out 0 1k
+R2 chk 0 1k
+.tran 1n 2n
+.assert v(chk) max=3
+.end",
+    );
+}
+
+#[test]
+fn wcd_counts_the_plateau_in_confirmation_trials() {
+    let f = Fixture::new(&CLIPPED.replace("max(x,min(-10*x-25,5))", "min(x,5)"));
+    let doc = parse(&corner(
+        &f,
+        "v(out)",
+        &["--extract", "wcd", "--spec", "v(out) < 5"],
+        0,
+    ));
+    let row = &doc["summary"]["results"].array()[0];
+    assert!((row["beta_is"].number() - 5.).abs() < 0.1);
+    assert_eq!(row["g"].number(), 0.);
+}
+
 #[test]
 fn independent_confirmation_replay_and_nominal_failure() {
     let f = Fixture::new(NORMAL);

@@ -60,14 +60,25 @@ impl Point<'_> {
         if sampling.unsupported() {
             proposal.veto = Some(Reason::UnsupportedDistribution);
         } else if !scaled {
-            for limit in limits {
+            for (i, limit) in limits.iter().enumerate() {
                 let (column, threshold, sign) = limit.axis();
+                let observe = |x: &[f64]| self.injected(&sampling, x, 0, metrics).ok();
                 let value = |x: &[f64]| {
-                    let trial = self.injected(&sampling, x, 0, metrics).ok()?;
+                    let trial = observe(x)?;
                     let v = f64::from_bits(*trial.metric_bits.get(column)?);
                     Some(sign * (v - threshold))
                 };
-                proposal.pilot(value, |x| {
+                let failed = |x: &[f64]| {
+                    let trial = observe(x)?;
+                    // Once all centers are present, audit the full joint
+                    // event, including failures caused only by .assert.
+                    if i + 1 == limits.len() {
+                        super::report::joint_failure(&trial, limits)
+                    } else {
+                        Some(!limit.accepts(f64::from_bits(*trial.metric_bits.get(column)?)))
+                    }
+                };
+                proposal.pilot_with_event(value, failed, |x| {
                     if column < self.request.probe_count() {
                         if let Ok(s) = self.adjoint(&sampling, x, &metrics[column]) {
                             return Some(s.into_iter().map(|v| sign * v).collect());

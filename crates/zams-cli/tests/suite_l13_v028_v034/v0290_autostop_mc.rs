@@ -143,6 +143,66 @@ fn matrix_is_a_preview_of_the_full_artifact() {
 }
 
 #[test]
+fn sequential_yield_counts_violated_assertions_as_known_failures() {
+    let f = Fixture::new("limits\nV1 out 0 2\nR1 out 0 1k\n.tran 1n 2n\n.assert v(out) 1\n.end");
+    let doc = parse(&study(&f, "assert", "4", "64", "v(out) < 3", &[], 1));
+    let row = &doc["summary"]["auto_stop"]["points"].array()[0];
+    assert_eq!(row["failed"].number(), 64.);
+    assert_eq!(row["unresolved"].number(), 0.);
+    assert_eq!(row["verdict"].string(), "FAIL");
+    let upper = 1. - 0.025_f64.powf(1. / 64.);
+    assert!((row["ci_hi"].number() - upper).abs() < 1e-14);
+}
+
+#[test]
+fn unknown_assertion_cannot_hide_a_known_spec_failure() {
+    let f = Fixture::new(
+        "limits
+V1 in 0 PWL(0 0 1n 1)
+R1 in out 1k
+C1 out 0 1p
+.tran 100p 1n
+.assert v(out) 1.1
+Bopaque x 0 v=exp(-1e24*(time-0.345n)^2)
+.end",
+    );
+    let spec = "v(out) > 3";
+    let doc = parse(&f.run(
+        &[
+            "study",
+            "mc",
+            "--analysis",
+            "dc",
+            "--netlist",
+            "test.sp",
+            "--probe",
+            "v(out)",
+            "--high-sigma",
+            "--spec",
+            spec,
+            "--runs",
+            "16",
+            "--seed",
+            "34",
+            "--campaign",
+            "rare",
+            "--json",
+        ],
+        5,
+    ));
+    let row = &doc["summary"]["points"].array()[0];
+    assert_eq!(row["assertion_unknown"].number(), 16.);
+    assert_eq!(row["p_all_pass"].number(), 1.);
+    assert_eq!(row["p_all_fail"].number(), 1.);
+
+    let doc = parse(&study(&f, "seq", "4", "8", spec, &[], 1));
+    let row = &doc["summary"]["auto_stop"]["points"].array()[0];
+    assert_eq!(row["failed"].number(), 8.);
+    assert_eq!(row["unresolved"].number(), 0.);
+    assert_eq!(row["verdict"].string(), "FAIL");
+}
+
+#[test]
 fn unresolved_crossings_cannot_decide_either_bound() {
     let f=Fixture::new("trial\nV1 in 0 0\nR1 in out 1k\nC1 out 0 1p\n.tran 1n 5n\n.meas tran arrival WHEN v(out)=0.5\n.end");
     let doc = parse(&f.run(

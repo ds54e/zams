@@ -239,6 +239,34 @@ fn autonomous_ignores_initial_phase_but_detects_power_change() {
 }
 
 #[test]
+fn autonomous_harmonics_include_narrow_excursions_between_uniform_samples() {
+    // A unit triangle has no second harmonic. A triangular notch of
+    // half-width 1 and depth d adds sqrt(2) d sinc(2*pi/T)^2 / T RMS.
+    let t: Vec<_> = (0..4)
+        .flat_map(|i| [0., 64., 65., 66., 67., 128., 192.].map(move |x| 256. * f64::from(i) + x))
+        .collect();
+    let wave = |d| {
+        (0..4)
+            .flat_map(|_| [0., 1., 63. / 64., 62. / 64. - d, 61. / 64., 0., -1.])
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (wave(0.), wave(0.875));
+    let trace = |v| Trace { t: &t, v };
+    let l = Limits {
+        epsilon: 0.001,
+        ..L
+    };
+    check(
+        compare(trace(&a), trace(&b), l, Mode::MetricsOnly, true),
+        "TUBE_EXCEEDED",
+        1,
+    );
+    let u = std::f64::consts::TAU / 256.;
+    let expected = 2_f64.sqrt() * 0.875 * (u.sin() / u).powi(2) / 256.;
+    assert!((equiv::metrics(trace(&b)).unwrap().2[1] - expected).abs() < 1e-14);
+}
+
+#[test]
 fn exhaustive_binary_traces_are_symmetric_and_reflexive() {
     let bits = |n: usize| std::array::from_fn::<_, 5, _>(|i| ((n >> i) & 1) as f64);
     for mode in [Mode::Linear, Mode::RnmA] {

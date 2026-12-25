@@ -357,6 +357,31 @@ fn m46_oversized_lock_is_refused_before_any_campaign_opens() {
 }
 
 #[test]
+fn study_preserves_marginal_results_when_another_calculator_is_unresolved() {
+    let f = Case::new();
+    f.write("a.sp", DECK.replace(".end\n", "Vnull off 0 0\n.end\n"));
+    let test = r#"{"name":"bias","analysis":"dc","netlist":"a.sp","capture":["v(out)","v(off)"],"calc":[{"name":"gain","op":"db","input":"v(off)"}]}"#;
+    let limits = r#"{"name":"band","test":"bias","calc":"v(out)","min":0.1},
+        {"name":"low","test":"bias","calc":"v(out)","max":0.1},
+        {"name":"gain","test":"bias","calc":"gain","min":0}"#;
+    f.write("study.json", manifest(test, limits, 5));
+    for args in [
+        &["study", "run", "study.json", "--out", "out", "--json"][..],
+        &["study", "report", "out", "--json"],
+    ] {
+        let output = f.check(args, 1);
+        let doc = json::parse(std::str::from_utf8(&output.stdout).unwrap());
+        let rows = doc["runs"].array()[0]["table"]["rows"].array();
+        assert_eq!(rows[0].array()[7].number(), 5.);
+        assert_eq!(rows[0].array()[17].number(), 1.);
+        assert_eq!(rows[0].array()[20].string(), "PASS");
+        assert_eq!(rows[1].array()[20].string(), "FAIL");
+        assert_eq!(rows[2].array()[20].string(), "INCONCLUSIVE");
+        assert_eq!(doc["summary"]["overall"]["joint_yield"].number(), 0.);
+    }
+}
+
+#[test]
 fn m46_failed_trials_never_inflate_cpk_or_yield() {
     let f = Case::new();
     let deck = "quarter
@@ -1383,6 +1408,21 @@ M6 qb wl br 0 n w=1.5u l=1u
     let m = &doc["summary"]["sram_yield"]["write_margin_v"];
     assert_eq!(m["unresolved"].number(), 8.);
     assert_eq!(m["passed"].number(), 0.);
+}
+
+#[test]
+fn sram_coincident_butterfly_has_no_margin_at_nonbinary_supply() {
+    let c = Case::new();
+    c.write(
+        "hold.sp",
+        "unity gain\nVqb qb 0 0\nBq q 0 V=1.2-v(qb)\n.end\n",
+    );
+    c.write("plan", r#"{"vdd":1.2,"hold":{"deck":"hold.sp","sweep_source":"Vqb","probe_q":"v(q)","probe_qb":"v(qb)"}}"#);
+    let output = c.check(&["study", "sram", "plan", "--json"], 1);
+    let doc = json::parse(std::str::from_utf8(&output.stdout).unwrap());
+    let s = &doc["summary"]["sram_yield"];
+    assert_eq!(s["hold_snm_v"]["mean"].number(), 0.);
+    assert_eq!(s["joint_yield"].number(), 0.);
 }
 
 #[test]

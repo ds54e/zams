@@ -933,6 +933,21 @@ fn compare_v2(csv: impl BufRead, path: &Path, checks: &Checks) -> Result<Compari
                     }
                 };
                 compare(x, metric.error(value, expected)?, expected);
+                if interpolate && matches!(metric, Metric::Phase) {
+                    // Opposite shortest arcs can agree at both knots yet
+                    // cross a half-turn of relative phase in between.
+                    if let Some((x0, a0, r0)) = previous[i] {
+                        let turn = |d: f64| phase_near(d % 360., 0.);
+                        let start = turn(a0 - r0);
+                        let sweep = turn(value - a0) - turn(expected - r0);
+                        let end = start + sweep;
+                        if end.abs() > 180. {
+                            let f = (180_f64.copysign(end) - start) / sweep;
+                            compare((1. - f) * x0 + f * x, 180., expected);
+                        }
+                    }
+                    previous[i] = Some((x, value, expected));
+                }
                 if interpolate && matches!(metric, Metric::Current) {
                     // Between merged knots the signed error is linear. Check
                     // where the reference crosses the absolute floor too.

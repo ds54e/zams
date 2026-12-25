@@ -169,6 +169,7 @@ pub(super) fn report(
             .collect::<Vec<_>>();
         let mut stats = vec![Stats::default(); s.specs.len()];
         let (mut passed, mut failed, mut unresolved) = (0, 0, 0);
+        let mut any_violation = false;
         for run in 0..s.runs {
             let mut data = BTreeMap::new();
             let (mut failure, mut missing, mut violation) = (false, false, false);
@@ -195,26 +196,27 @@ pub(super) fn report(
                 for (calc, stats) in t.calc.iter().zip(&mut metrics[j]) {
                     stats.sample(values.get(calc.name.as_str()).copied().unwrap_or(f64::NAN));
                 }
-                data.insert(&t.name, values);
+                data.insert(&t.name, (trial.status == TrialStatus::Ok).then_some(values));
             }
-            failed += u64::from(failure);
-            unresolved += u64::from(missing && !failure && !violation);
-            let available = !failure && !missing && !violation;
-            let mut ok = available;
+            // Each marginal uses its own observation. A missing result
+            // elsewhere cannot erase a measured pass or violation.
             for (j, l) in s.specs.iter().enumerate() {
-                let x = if !available {
-                    f64::NAN
-                } else {
-                    *data[&l.test]
+                let x = match &data[&l.test] {
+                    None => f64::NAN,
+                    Some(values) => *values
                         .get(l.calc.as_str())
-                        .ok_or("spec requires a scalar calculator")?
+                        .ok_or("spec requires a scalar calculator")?,
                 };
                 overall[j].add(l, x);
-                ok &= stats[j].add(l, x);
+                let pass = stats[j].add(l, x);
+                violation |= x.is_finite() && !pass;
             }
-            passed += u64::from(ok);
+            any_violation |= violation;
+            failed += u64::from(failure);
+            unresolved += u64::from(missing && !failure && !violation);
+            passed += u64::from(!failure && !missing && !violation);
         }
-        let verdict = if passed + failed + unresolved < s.runs {
+        let verdict = if any_violation {
             crate::Exit::Fail
         } else if passed < s.runs {
             crate::Exit::Inconclusive

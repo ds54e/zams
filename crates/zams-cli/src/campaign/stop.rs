@@ -172,22 +172,12 @@ impl Rule {
                 if row.trial_index >= n {
                     continue;
                 }
-                let trial = row.trial;
                 let (passes, failures) = &mut counts[row.point_index as usize];
-                if trial.status != TrialStatus::Ok {
-                    continue;
+                match report::joint_failure(row.trial, limits) {
+                    Some(true) => *failures += 1,
+                    Some(false) => *passes += 1,
+                    None => {}
                 }
-                let mut unknown = false;
-                let mut fail = false;
-                for l in limits {
-                    if !f64::from_bits(trial.metric_bits[l.axis().0]).is_finite() {
-                        unknown = true
-                    } else if !l.passes(&trial.metric_bits) {
-                        fail = true
-                    }
-                }
-                *passes += u64::from(!fail && !unknown);
-                *failures += u64::from(fail);
             }
             for (index, (decision, (passed, failed))) in
                 decisions.iter_mut().zip(counts).enumerate()

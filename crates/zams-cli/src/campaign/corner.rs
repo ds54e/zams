@@ -46,11 +46,18 @@ impl Surface<'_> {
             *trial.metric_bits.get(col).ok_or(SolverFailures)?,
         ))
     }
-    fn value(&self, x: &[f64]) -> Search<f64> {
+    // A clipped response may put finite probability on the boundary.
+    // Keep the continuous margin for optimization and score ties by spec.
+    fn sample(&self, x: &[f64]) -> Search<(f64, bool)> {
         let (_, b, sign) = self.limit.axis();
         let v = self.metric(x)?;
         let g = sign * (v - b);
-        g.is_finite().then_some(g).ok_or(SolverFailures)
+        g.is_finite()
+            .then_some((g, !self.limit.accepts(v)))
+            .ok_or(SolverFailures)
+    }
+    fn value(&self, x: &[f64]) -> Search<f64> {
+        Ok(self.sample(x)?.0)
     }
     fn gradient(&self, x: &[f64]) -> Search<Vec<f64>> {
         let (col, _, sign) = self.limit.axis();
@@ -130,11 +137,12 @@ impl Surface<'_> {
     }
     fn confirm(&self, mut p: Proposal, x: &[f64], seed: u64, threads: usize) -> Search<String> {
         p.centers.push(x.to_vec());
-        p.audit(x, |z| self.value(z).ok())?;
+        let failed = |z: &[f64]| self.sample(z).ok().map(|(_, failure)| failure);
+        p.audit_event(x, failed)?;
         let mut last = f64::NEG_INFINITY;
         for t in [0., 0.25, 0.5, 0.75, 0.9, 1.1, 1.25, 1.5] {
-            let g = self.value(&scale(x, t))?;
-            if g < last || (g > 0.) != (t > 1.) {
+            let (g, failure) = self.sample(&scale(x, t))?;
+            if g < last || failure != (t > 1.) {
                 return Err(NonMonotone);
             }
             last = g;
@@ -152,7 +160,7 @@ impl Surface<'_> {
             Ok(runs
                 .map(|run| {
                     let (z, w) = independent.sample(run);
-                    (w, self.value(&z).ok().map(|g| g > 0.))
+                    (w, failed(&z))
                 })
                 .collect::<Vec<_>>())
         })

@@ -251,6 +251,25 @@ fn ac_checks_db_and_wrapped_degrees_and_accepts_native_tables() {
 }
 
 #[test]
+fn pwl_checks_wrapped_phase_between_opposing_half_turns() {
+    let dir = Fixture::new();
+    dir.write("poles.sp", "two poles\nVin in 0 DC 0 AC 1\nR1 in p 1k\nC1 p 0 1u\nR2 p out 1k\nC2 out 0 1u\n.ac lin 2 0.01 10meg\n.end\n");
+    // The circuit goes from -0.011 to -179.997 degrees. Endpoints
+    // match within one degree but the shortest arcs go opposite ways.
+    dir.write("phase.csv", "frequency_hz,phase_deg\n0.01,0\n1e7,179.9\n");
+    let report = dir.check(
+        r#"{"name":"knots","netlist":"poles.sp","analysis":"ac","probe":"v(out)","golden_csv":"phase.csv"},
+           {"name":"arcs","netlist":"poles.sp","analysis":"ac","probe":"v(out)","grid_mode":"pwl","golden_csv":"phase.csv"}"#,
+        &["PASS", "FAIL"],
+        &[],
+    );
+    assert_eq!(
+        report["cases"].array()[1]["max_error_by_unit"]["deg"].number(),
+        180.
+    );
+}
+
+#[test]
 fn noise_uses_percent_on_tiny_psd_values() {
     let dir = Fixture::new();
     // 4 k T R with a 500 ohm Thevenin resistance at 300.15 K, rounded up.

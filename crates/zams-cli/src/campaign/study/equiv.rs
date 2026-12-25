@@ -365,14 +365,28 @@ pub(super) fn metrics(x: Trace<'_>) -> Option<(f64, f64, [f64; 3])> {
             return None;
         }
         variance += ((p[0] - crossings[0]) - i as f64 * period).powi(2) / n;
+        let first = x.t.partition_point(|&t| t <= p[0]);
+        let end = x.t.partition_point(|&t| t < p[1]);
         for (h, sum) in power.iter_mut().enumerate() {
+            // Integrate the linear segments between crossings. Integration
+            // by parts cancels the equal endpoint voltages. Each constant
+            // slope contributes its voltage change times a sinc at midphase.
+            let omega = std::f64::consts::TAU * (h + 1) as f64;
             let (mut re, mut im) = (0., 0.);
-            for k in 0..64 {
-                let u = k as f64 / 64.;
-                let v = x.at(p[0] + u * (p[1] - p[0]), &[], false) / 64.;
-                let (s, c) = (std::f64::consts::TAU * (h + 1) as f64 * u).sin_cos();
-                re += v * c;
-                im += v * s;
+            let (mut phase, mut voltage) = (0., mid);
+            for k in first..=end {
+                let (next, v) = if k == end {
+                    (omega, mid)
+                } else {
+                    (omega * ((x.t[k] - p[0]) / (p[1] - p[0])), x.v[k])
+                };
+                let half = (next - phase) * 0.5;
+                let sinc = if half == 0. { 1. } else { half.sin() / half };
+                let weight = (v - voltage) * sinc / omega;
+                let (s, c) = (phase + half).sin_cos();
+                re += weight * c;
+                im += weight * s;
+                (phase, voltage) = (next, v);
             }
             *sum += 2. * (re * re + im * im) / n;
         }
