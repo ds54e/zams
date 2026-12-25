@@ -11,6 +11,7 @@ TNOIMOD=2 exports the coherent pair as noise opvars. NQS is unsupported. See bsi
 the individual ECL-2.0 inputs. Generated objects contain Berkeley code.
 """
 import argparse
+import ast
 import hashlib
 import os
 from pathlib import Path
@@ -534,6 +535,345 @@ def residual_equations(code, outputs):
     return body, locals_used
 
 
+def ax_vectors(code, outputs, inputs, *, prefix=None, carry=()):
+    """Lower the pinned straight-line channel slice to masked vector C.
+
+    Keep the expression tree, including reciprocals, intact. A branch can
+    overwrite Berkeley scratch (T0 etc.) needed in its sibling or after
+    the join. Blend only such live writes, not every temporary assignment.
+    """
+    binary = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
+    compare = {ast.Lt: "LT_OQ", ast.LtE: "LE_OQ", ast.Gt: "GT_OQ", ast.GtE: "GE_OQ",
+               ast.Eq: "EQ_OQ", ast.NotEq: "NEQ_UQ"}
+    constants = set("EPSSI EPS0 MIN_EXP MAX_EXP EXP_THRESHOLD EXPL_THRESHOLD MIN_EXPL "
+                    "MAX_EXPL DELTA_1 DELTA_3 DELTA_4 MM CHARGE".split())
+
+    def expression(text, mask, *, predicate=False):
+        # This small subset has the same precedence in C and Python.
+        text = text.replace("->", ".").replace("&&", " and ").replace("||", " or ")
+
+        def emit(node):
+            if isinstance(node, ast.Name):
+                return f"AX_SET({node.id})" if node.id in constants else node.id
+            if isinstance(node, ast.Constant):
+                return f"AX_SET({node.value!r})"
+            if isinstance(node, ast.Attribute):
+                field = ast.unparse(node)
+                for prefix, root in (("hot.", "hot->"), ("pParam.", "size->"), ("ckt.", "")):
+                    if field.startswith(prefix):
+                        return f"AX_PACK({root}{field[len(prefix):]})"
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+                return f"(-{emit(node.operand)})"
+            if isinstance(node, ast.BinOp):
+                right = emit(node.right)
+                # Mixed arms must not divide by zero on inactive lanes.
+                if (isinstance(node.op, ast.Div) and mask != "AX_ALL" and
+                        residual_reads(ast.unparse(node.right)) - constants):
+                    right = f"AX_SELECT({mask}, {right}, AX_SET(1))"
+                return f"({emit(node.left)} {binary[type(node.op)]} {right})"
+            if isinstance(node, ast.Compare) and len(node.ops) == 1:
+                return f"AX_CMP({emit(node.left)}, {emit(node.comparators[0])}, _CMP_{compare[type(node.ops[0])]})"
+            if isinstance(node, ast.BoolOp):
+                op = " & " if isinstance(node.op, ast.And) else " | "
+                return "(" + op.join(condition(v) for v in node.values) + ")"
+            if isinstance(node, ast.Call) and len(node.args) == 1:
+                arg = emit(node.args[0])
+                if node.func.id == "sqrt":
+                    if mask != "AX_ALL":
+                        arg = f"AX_SELECT({mask}, {arg}, AX_SET(0))"
+                    return f"AX_SQRT({arg})"
+                if node.func.id in ("exp", "log", "sky130_exp"):
+                    fn = node.func.id
+                    # log(1 + MIN_EXP) has the constant input 1 + 2^-49.
+                    if fn == "log" and arg == "(AX_SET(1.0) + AX_SET(MIN_EXP))":
+                        return "AX_SET(0x1.ffffffffffff8p-50)"
+                    if mask != "AX_ALL":
+                        arg = f"AX_SELECT({mask}, {arg}, AX_SET({int(fn == 'log')}))"
+                    macro = "AX_FN" if fn == "sky130_exp" else "AX_MATH"
+                    return f"{macro}({fn})({arg})"
+            raise ValueError(f"unexpected SKY130 vector expression: {text}")
+
+        def condition(node):
+            value = emit(node)
+            if isinstance(node, ast.Attribute):
+                return f"AX_CMP({value}, AX_SET(0), _CMP_NEQ_UQ)"
+            return value
+
+        root = ast.parse(text, mode="eval").body
+        return condition(root) if predicate else emit(root)
+
+    def arm(lines, mask, save):
+        if not lines:
+            return []
+        # Skip disabled submodels and keep expensive operations off the
+        # critical path when no lane takes even a short branch.
+        guard = len(lines) > 2 or any(token in line for line in lines
+                                      for token in ("AX_FN", "AX_MATH", "AX_SQRT", " / "))
+        result = [f"if (AX_ANY({mask})) {{" if guard else "{"]
+        result += [f"    const AX_V old_{mask}_{v} = {v};" for v in sorted(save)]
+        result += ["    " + line for line in lines]
+        result += [f"    {v} = AX_SELECT({mask}, {v}, old_{mask}_{v});" for v in sorted(save)]
+        return result + ["}"]
+
+    def block(statements, live, mask):
+        lines, writes = [], set()
+        for name, op, expr in reversed(statements):
+            if name.startswith("("):
+                yes, no = f"{mask}_y", f"{mask}_n"
+                left, before_l, wl = block(op, live.copy(), yes)
+                right, before_r, wr = block(expr, live.copy(), no)
+                cond = expression(name, mask, predicate=True)
+                group = ["{", f"    const AX_M {yes} = {mask} & {cond};"]
+                if right:
+                    group.append(f"    const AX_M {no} = {mask} ^ {yes};")
+                group += ["    " + line for line in arm(left, yes, wl & before_r)]
+                group += ["    " + line for line in arm(right, no, wr & live)]
+                lines = group + ["}"] + lines
+                live = before_l | before_r | residual_reads(name)
+                writes.update(wl | wr)
+            else:
+                *chain, value = re.split(r"\s*(?<![!<>=])=(?!=)\s*", expr)
+                targets = {name, *chain}
+                writes.update(targets)
+                if op == "=":
+                    live.difference_update(targets)
+                live.update(residual_reads(value))
+                lines.insert(0, f"{' = '.join([name, *chain])} {op} {expression(value, mask)};")
+        return lines, live, writes
+
+    lines, live, writes = block(residual_statements(code), set(outputs), "AX_ALL")
+    if prefix is not None:
+        # The optional IV block consumes these values before C-V reuses
+        # them. Keep them live at the split, including on partial writes.
+        boundary = [f"iv[{i}] = {v};" for i, v in enumerate(carry)]
+        before, live, assigned = block(residual_statements(prefix), live | set(carry) | {"Vgst", "n"}, "AX_ALL")
+        writes.update(assigned)
+        lines = before + boundary + ["AX_CUTOFF();"] + lines
+    required = live - constants - set("hot pParam ckt sqrt exp log sky130_exp".split())
+    if required - set(inputs):
+        raise ValueError(f"missing SKY130 vector inputs: {required - set(inputs)}")
+    variables = sorted(writes - set(inputs))
+    declarations = ["AX_V " + ", ".join(f"{v}=AX_SET(0)" for v in variables[i:i+5]) + ";"
+                    for i in range(0, len(variables), 5)]
+    return "\n".join(declarations + lines) + "\n"
+
+
+def math_tables(tmp):
+    """Split correctly rounded decimal constants for the binary64 kernels."""
+    from decimal import Decimal, localcontext
+    import struct
+
+    def binary(bits):
+        return Decimal(struct.unpack(">d", bits.to_bytes(8, "big"))[0])
+
+    with localcontext() as ctx:
+        ctx.prec = 80
+        ln2 = Decimal(2).ln()
+        tables = {name: [] for name in ("exp_hi", "exp_tail", "log_inv", "log_hi", "log_lo")}
+        for i in range(128):
+            a = (ln2 * i / 128).exp()
+            tables["exp_hi"].append(float(a))
+            tables["exp_tail"].append(float(a / Decimal(float(a)) - 1))
+
+        for i in range(256):
+            left = 0x3fe6000000000000 + (i << 44)
+            lo, hi = binary(left), binary(left + (1 << 44))
+            inv = (512 / (lo + hi)).to_integral_value() / 256
+            # m*inv is on a 2^-61 (below one) or 2^-60 grid.
+            bound = max(abs(lo * inv - 1), abs(hi * inv - 1))
+            assert bound <= min(Decimal("0.01"), Decimal(1) / (256 if lo < 1 else 128))
+            a = -inv.ln()
+            high = (a * 2**42).to_integral_value() / 2**42
+            tables["log_inv"].append(float(inv))
+            tables["log_hi"].append(float(high))
+            tables["log_lo"].append(float(a - high))
+
+        (tmp / "bsim4_math_tables.h").write_text("".join(
+            f"static const double det_{name}[{len(table)}] = {{\n" +
+            "".join(f"    {v.hex()},\n" for v in table) + "};\n"
+            for name, table in tables.items()))
+
+
+# The intrinsic values have the same ordering as SkyChannel. Retain the
+# native source-column capacitances and physical leakage slopes directly.
+# Reconstructing them from a different set of partials changes roundoff.
+AX_VALUES = "cdrain BSIM4csub BSIM4Igidl BSIM4Igisl qgate qdrn qbulk BSIM4von".split()
+AX_SLOPES = ("gm gds gmbs gbgs gbds gbbs ggidld ggidlg ggidlb ggisls ggislg ggislb "
+             "cggb cgdb cgsb cdgb cddb cdsb cbgb cbdb cbsb").split()
+AX_JUNCTION = "BSIM4cbs BSIM4cbd BSIM4gbs BSIM4gbd qbs qbd BSIM4capbs BSIM4capbd qgdo qgso cgdo cgso".split()
+
+
+def guard_dits(code):
+    # Only the enabled DITS path consumes the bounded exponential.
+    start = code.index("T0 = pParam->BSIM4pditsd * Vds;")
+    guard = code.index("if (pParam->BSIM4pdits > MIN_EXP)", start)
+    then = code.index("{", guard) + 1
+    return code[:start] + code[guard:then] + code[start:guard] + code[then:]
+
+
+def ax_derivatives(load, tmp):
+    """Lower the actual analytical partials, with no finite differences."""
+    matrix = load[load.index("BSIM4load_sky130("):load.index("BSIM4load_sky130_table(")]
+
+    def span(first, last):
+        start = matrix.index(first)
+        return matrix[start:matrix.index(last, start)]
+
+    def packed(code, outputs, inputs, targets):
+        body, _ = residual_equations(code, outputs)
+        kernel = ax_vectors(body, outputs, inputs)
+        kernel += "for (int i=0; i<count; ++i) {\n"
+        for lhs, rhs in zip(targets, outputs):
+            kernel += f"    in[i]->{lhs} = {rhs}[i];\n"
+        return kernel + "}\n"
+
+    def dexp(match):
+        arg, val, slope = match.groups()
+        return f"""
+        if ({arg} > EXP_THRESHOLD) {{
+            {val} = MAX_EXP*(1.0+{arg}-EXP_THRESHOLD);
+            {slope} = MAX_EXP;
+        }} else if ({arg} < -EXP_THRESHOLD) {{
+            {val} = MIN_EXP;
+            {slope} = 0;
+        }} else {{
+            {val} = exp({arg});
+            {slope} = {val};
+        }}"""
+
+    def expand(code):
+        return re.sub(r"DEXP\((\w+), (\w+), (\w+)\);", dexp, code.replace("here->", ""))
+
+    # Keep both derivative outputs of the two poly-depletion calls.
+    poly = load[load.index("int BSIM4polyDepletion(\n"):]
+    poly = poly[poly.index("/* Poly Gate Si Depletion Effect */"):poly.index("return(0);")]
+    poly = re.sub(r"\bT(\d+)\b", r"poly\1", poly)
+    poly = poly.replace("*Vgs_eff =", "Vgs_eff =").replace("*dVgs_eff_dVg =", "dVgs_eff_dVg =")
+    iv = span("/* End of diode DC model */", "/* Calculate Rg */")
+    for gate in ("vgs", "vgd"):
+        args = dict(phi="T0", ngate="pParam->BSIM4ngate", epsgate="T1",
+                    coxe="pParam->thermal.BSIM4coxe", Vgs=gate,
+                    Vgs_eff=f"{gate}_eff", dVgs_eff_dVg=f"d{gate}_eff_dvg")
+        call = f"BSIM4polyDepletion(T0, pParam->BSIM4ngate, T1, pParam->thermal.BSIM4coxe, {gate}, &{gate}_eff, &d{gate}_eff_dvg);"
+        if iv.count(call) != 1:
+            raise ValueError("unexpected derivative poly call")
+        iv = iv.replace(call, re.sub(r"\b(\w+)\b", lambda m: args.get(m[1], m[0]), poly))
+
+    leakage = span("/* GIDL/GISL Models */", "/* Calculate gate tunneling current */")
+    cv = span("if (hot->BSIM4nf != 1.0)\n          {   cdrain", "here->BSIM4csgb = - here->BSIM4cggb")
+    code = "vbd = vbs - vds; vgd = vgs - vds;" + guard_dits(iv) + leakage + cv
+    code = code.replace("goto finished;", "").replace(" || (!ChargeComputationNeeded)", "")
+    code = code.replace("double AbovVgst2Vtm =", "AbovVgst2Vtm =")
+    outputs = AX_VALUES + ["BSIM4" + v for v in AX_SLOPES]
+    targets = [f"out.value[{i}]" for i in range(len(AX_VALUES))] + ["slopes." + v for v in AX_SLOPES]
+    (tmp / "sky130_ax_jac.h").write_text(packed(expand(code), outputs, ["vgs", "vds", "vbs"], targets))
+
+    # The same two physical junctions feed either path and never reverse.
+    diode = span("/* Source/drain junction diode DC model begins */", "/* End of diode DC model */")
+    diode = re.sub(r"switch\(1\).*?case 1:(.*?)break;.*?default: break;\s*}", r"\1", diode, flags=re.S)
+    start = diode.index("Nvtmrssws = hot->")
+    diode = diode[:start] + "if (no_tat == 0) {" + diode[start:] + "}"
+    cv = span("/* Calculate junction C-V */", "/*\n           *  check convergence")
+    cv = re.sub(r"\*\(ckt->CKTstate0 \+ here->BSIM4(qbs|qbd)\)", r"\1", cv)
+    cv = re.sub(r"/ \(1\.0 - (MJ\w+)\)", r"/ hot->den_\1", cv)
+    for pin in ("s", "d"):
+        cv = re.sub(rf"T1 = vb{pin}_jct \* \(czb[^;]+\);", f"T1 = vb{pin}_jct * hot->slope_{pin};", cv)
+    overlap = span("if (0 == 3)\n      {\n              vgdx", "here->BSIM4cgdo = cgdo;")
+    args = ["vgd", "vgs", "vbs_jct", "vbd_jct", "no_tat"]
+    targets = ["junction." + v for v in AX_JUNCTION]
+    (tmp / "sky130_ax_junction.h").write_text(packed(expand(diode + cv + overlap), AX_JUNCTION, args, targets))
+
+
+def ax_publish(matrix):
+    """Resume the native QS current and stamp equations after packed IV/CV."""
+    # The physical pin layout, additive row order and inactive slots stay
+    # scalar. Only the intrinsic and junction outputs cross the ISA boundary.
+    kernel = matrix.replace("BSIM4load_sky130(", "sky130_ax_matrix(", 1)
+    kernel = kernel.replace("sky130_limit_rhs(", "sky130_ax_limit(", 1)
+    kernel = kernel.replace("bool calc_noise,", "const AxLane *row,", 1)
+    begin = kernel.index("/* Source/drain junction diode DC model begins */")
+    state = kernel.index("*(ckt->CKTstate0 + here->BSIM4vds) = vds;", begin)
+    overlap = kernel.index("if (0 == 3)\n      {\n              vgdx", state)
+    tail = kernel.index("here->BSIM4cgdo = cgdo;", overlap)
+    assignments = ["here->BSIM4mode = vds >= 0.0 ? 1 : -1;"]
+    for i, field in enumerate(AX_VALUES):
+        target = "here->" + field if field.startswith("BSIM4") else field
+        assignments.append(f"{target} = row->out.value[{i}];")
+    assignments.append("here->BSIM4cd = cdrain;")
+    for field in AX_SLOPES:
+        assignments.append(f"here->BSIM4{field} = row->slopes.{field};")
+    for field in AX_JUNCTION:
+        if field in ("qbs", "qbd"):
+            target = f"*(ckt->CKTstate0 + here->BSIM4{field})"
+        else:
+            target = "here->" + field if field.startswith("BSIM4") else field
+        assignments.append(f"{target} = row->junction.{field};")
+    return kernel[:begin] + "\n".join(assignments) + "\n" + kernel[state:overlap] + kernel[tail:]
+
+
+def ax_residual(kernel):
+    """Reuse the direct state, charge and current sums on packed inputs."""
+    body = kernel[kernel.index("static int\nBSIM4load_sky130_res("):]
+    body = body.replace("BSIM4load_sky130_res(CKTcircuit *ckt, bool allow_cutoff, const double *table,",
+                        "sky130_ax_res(CKTcircuit *ckt, const AxLane *row,", 1)
+    body = body.replace(", JunctionLookup lookup)", ")", 1)
+    start, end = body.index("    Nvtms = hot->Nvtms;"), body.index("    if (BSIM4mode > 0)")
+    values = ["BSIM4mode = vds >= 0.0 ? 1 : -1;"]
+    values += [f"{field} = row->out.value[{i}];" for i, field in enumerate(AX_VALUES)]
+    values += [f"{v} = row->junction.{v};" for v in ("BSIM4cbs", "BSIM4cbd", "qbs", "qbd", "qgdo", "qgso")]
+    return (body[:start] + "\n".join(values) + "\n" + body[end:]).replace("if (!from_table) ", "")
+
+
+def sky130_ax_headers(load, tmp):
+    """Split only the optional IV section out of the exact value equations."""
+    start = load.index("    vbd = vbs - vds;", load.index("static SkyChannel sky130_channel"))
+    end = load.index("    return (SkyChannel)", start)
+    channel = load[start:end]
+    # Inline poly depletion in its own scratch namespace, preserving the
+    # no-GIDL shortcut for the unused physical gate.
+    start = load.index("    /* Poly Gate Si Depletion Effect */", load.index("static inline double sky130_poly"))
+    poly = load[start:load.index("static inline double sky130_exp", start)].rsplit("}", 1)[0]
+    poly = re.sub(r"\bT(\d+)\b", r"poly\1", poly)
+    for gate, inactive in (("vgs", "<"), ("vgd", ">")):
+        args = dict(phi="T0", ngate="pParam->BSIM4ngate", epsgate="T1",
+                    coxe="pParam->thermal.BSIM4coxe", Vgs=gate)
+        call = f"sky130_poly({', '.join(args.values())})"
+        old = f"{gate}_eff = hot->no_gidl && BSIM4mode {inactive} 0 ? {gate} : {call};"
+        if channel.count(old) != 1:
+            raise ValueError("unexpected SKY130 poly call")
+        body = re.sub(r"\b(\w+)\b", lambda m: args.get(m[1], m[0]), poly)
+        body = body.replace("return ", f"{gate}_eff = ")
+        channel = channel.replace(old, f"if ((hot->no_gidl != 0) && (BSIM4mode {inactive} 0)) "
+                                       f"{{ {gate}_eff = {gate}; }} else {{ {body} }}")
+    start = channel.index("    if (allow_cutoff")
+    end = channel.index("    if (hot->no_gidl)", start)
+    iv = channel[channel.index("a1 = pParam->BSIM4a1;", start):end].rsplit("}", 1)[0]
+    # nf scales both currents after IV. Charge and leakage are mandatory
+    # even on lanes for which the current bound proves cutoff.
+    rest = channel[end:]
+    scale = "        cdrain *= hot->BSIM4nf;\n        BSIM4csub *= hot->BSIM4nf;\n"
+    if rest.count(scale) != 1:
+        raise ValueError("unexpected SKY130 finger scaling")
+    iv += "if (hot->BSIM4nf != 1.0) {\n" + scale + "}\n"
+    rest = rest.replace(scale, "")
+    carry = "Vgsteff Vtm Vds Vbseff Abulk Weff ueff EsatL WVCoxRds Rds Leff Esat epssub".split()
+    output = "BSIM4Igidl BSIM4Igisl qgate qdrn qbulk BSIM4von".split()
+    first = ax_vectors(rest, output, ["vgs", "vds", "vbs"], prefix=channel[:start], carry=carry)
+    first += "for (int i=0; i<count; ++i) {\n"
+    first += "".join(f"    in[i]->out.value[{i}] = {field}[i];\n" for i, field in enumerate(output, 2))
+    (tmp / "sky130_ax_bias.h").write_text(first + "}\n")
+    second = "\n".join(f"AX_V {v} = iv[{i}];" for i, v in enumerate(carry))
+    second += "\n" + ax_vectors(iv, ["cdrain", "BSIM4csub"], carry)
+    (tmp / "sky130_ax_iv.h").write_text(second)
+    # A single post-cutoff survivor resumes at the same IV boundary.
+    # Keep the original scalar expressions and deterministic exp/log.
+    inputs = "".join(f"{v} = iv[{i}];\n" for i, v in enumerate(carry))
+    scalar, names = residual_equations(inputs + iv, ["cdrain", "BSIM4csub"])
+    scalar = re.sub(r"\b(exp|log)\s*\(", r"zams_det_\1_f64(", scalar)
+    (tmp / "sky130_ax_iv_scalar.h").write_text("double " + ", ".join(sorted(names)) + ";\n" + scalar)
+    (tmp / "sky130_ax_count.h").write_text(f"#define AX_CARRY {len(carry)}\n")
+
+
 def cutoff_residual(body):
     # Keep the entire C-V computation, diode models, GIDL and resistors.
     # Only the channel from saturation through velocity limiting is optional.
@@ -586,11 +926,7 @@ def sky130_residual(rhs, poly):
     # The gate voltages survive through GIDL. Drop the round trip
     # through the instance, even for the local copies.
     code = re.sub(r"v(g[sd])_eff = BSIM4v\1_eff;", "", code)
-    # Only the enabled DITS path consumes the bounded exponential.
-    start = code.index("T0 = pParam->BSIM4pditsd * Vds;")
-    guard = code.index("if (pParam->BSIM4pdits > MIN_EXP)", start)
-    then = code.index("{", guard) + 1
-    code = code[:start] + code[guard:then] + code[start:guard] + code[then:]
+    code = guard_dits(code)
     # All six reverse tunneling prefactors vanish on cards with TAT off.
     start = code.index("Nvtmrssws = hot->")
     end = code.index("/* End of diode DC model */", start)
@@ -616,7 +952,7 @@ def sky130_residual(rhs, poly):
     start = body.index("    if (vds >= 0.0)")
     end = body.index("    czbd = hot->czbd;", start)
     channel = body[start:end]
-    fields = "cdrain BSIM4csub BSIM4Igidl BSIM4Igisl qgate qdrn qbulk BSIM4von".split()
+    fields = AX_VALUES
     body = (body[:start] + """
     BSIM4mode = vds >= 0.0 ? 1 : -1;
     SkyChannel exact;
@@ -682,6 +1018,18 @@ static inline bool sky130_cutoff(const HotSky130 *h, const struct bsim4SizeDepen
     return bound < 1e-16;
 }
 typedef struct { double value[8]; } SkyChannel;
+// Private to one call. No ISA-dependent fields in Device or the V1 ABI.
+typedef struct { double """ + ", ".join(AX_SLOPES) + """; } AxSlopes;
+typedef struct { double """ + ", ".join(AX_JUNCTION) + """; } AxJunction;
+typedef struct {
+    const HotSky130 *hot;
+    const struct bsim4SizeDependParam *size;
+    double CKTtemp, CKTgmin, vgs, vds, vbs, vsbs, vdbs;
+    bool allow_cutoff, cutoff, jacobian, no_tat;
+    SkyChannel out;
+    AxSlopes slopes;
+    AxJunction junction;
+} AxLane;
 static SkyChannel sky130_channel(CKTcircuit *ckt, const HotSky130 *hot,
                                  const struct bsim4SizeDependParam *pParam,
                                  bool allow_cutoff, double vgs, double vds, double vbs) {
@@ -1024,8 +1372,10 @@ static inline bool identity_pnjlim(double v,double old,double vt,double crit,int
     interior = interior_table(table_junctions(interior))
     table = table_junctions(table)
     res = table_junctions(res)
-    res += table_residual(res)
-    scalar = hot_model(matrix + table + interior + single_device(rhs) + single_device(correction) + res)
+    res += ax_residual(res) + table_residual(res)
+    correction = single_device(correction)
+    scalar = hot_model(matrix + table + interior + single_device(rhs) + correction + res +
+                       ax_publish(matrix) + ax_publish(correction))
     if "model->" in scalar or "model->" in helper:
         raise ValueError("uncached SKY130 scalar model read")
     # Only the intrinsic kernel contributes to a table knot. Derive its
@@ -1152,29 +1502,36 @@ def march_choices():
         return ()
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64"):
-        return ("x86-64", "x86-64-v3")
+        return ("x86-64", "x86-64-v3", "x86-64-v4", "native")
     if machine in ("aarch64", "arm64"):
         return ("armv8-a",)
     return ()
 
 
-def compiler_flags(march):
+def compiler_flags(march, *, simd=False):
     choices = march_choices()
     if march is not None and march not in choices:
         raise ValueError(f"unsupported --march {march} for this target")
+    if simd and "x86-64" not in choices:
+        raise ValueError("--simd requires an x86-64 GCC or Clang build")
     if os.name == "nt":
         return ["/fp:precise"]
     flags = []
     if "x86-64" in choices:
         flags = [f"-march={march or host_march()}", "-fno-trapping-math"]
+        # v3 and v4 define __AVX2__. Explicit dispatch also works with a
+        # baseline translation unit or a native build on an older CPU.
+        if simd or march == "native":
+            flags.append("-DBSIM4_ENABLE_SIMD")
     elif march:
         flags = [f"-march={march}"]
     # Keep the Berkeley multiply and add roundings separate even with FMA available.
     return [*flags, "-ffp-contract=off"]
 
 
-def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *, march=None, rust_taylor_path=None):
-    flags = compiler_flags(march)
+def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *,
+          march=None, simd=False, rust_taylor_path=None):
+    flags = compiler_flags(march, simd=simd)
     (tmp / "osdi.h").write_bytes(checked((root / "osdi.h").read_bytes(), ABI))
     src = sources(root)
     # Keep setup and all physical equations. Replace simulator job lookup,
@@ -1216,7 +1573,13 @@ def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *, ma
                              src["b4temp.c"])
     share_model(src, tmp)
     trim_load(src, bindings)
+    math_tables(tmp)
+    sky130_ax_headers(src["b4ld.c"], tmp)
+    ax_derivatives(src["b4ld.c"], tmp)
     for name, text in src.items():
+        # Apply the scalar implementation to setup, the independent dense
+        # load, specialized loads and the Berkeley DEXP macro alike.
+        text = re.sub(r"\b(exp|log)\s*\(", r"zams_det_\1_f64(", text)
         (tmp / name).write_text(text)
     source = HERE / "bsim4_ecl_osdi.c"
     if os.name == "nt":
@@ -1251,11 +1614,15 @@ def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *, ma
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--march", choices=march_choices(),
-                        help="override the CPU architecture for x86-64 or AArch64 ELF builds")
+                        help="target CPU (x86-64 alone builds the scalar archive, v3/v4/native include AX SIMD)")
+    parser.add_argument("--simd", action="store_true",
+                        help="include runtime-dispatched AVX2/AVX-512 AX kernels even with --march x86-64")
     parser.add_argument("bundle", nargs="?", type=Path, default=os.getenv("ZAMS_OSDI_DIR"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--rust-taylor", type=Path, help="also regenerate src/arena/mx_layout.rs")
     args = parser.parse_args(argv)
+    if args.simd and "x86-64" not in march_choices():
+        parser.error("--simd requires an x86-64 GCC or Clang build")
     if not args.bundle:
         parser.error("supply bundle or set ZAMS_OSDI_DIR")
     if args.output.suffix != ".osdi":
@@ -1267,4 +1634,5 @@ if __name__ == "__main__":
     args = parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent.resolve()) as directory:
-        build(args.bundle, args.output, Path(directory), march=args.march, rust_taylor_path=args.rust_taylor)
+        build(args.bundle, args.output, Path(directory), march=args.march,
+              simd=args.simd, rust_taylor_path=args.rust_taylor)

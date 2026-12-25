@@ -6,9 +6,20 @@
 #include <string.h>
 #include <stddef.h>
 #include <math.h>
-#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER)
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && !defined(BSIM4_AX_SCALAR) && \
+    (defined(__AVX2__) || defined(__AVX512F__) || defined(BSIM4_ENABLE_SIMD))
+// target("avx2") and target("avx512f") emit those instructions even in
+// an otherwise baseline object. Gate the definitions as well as dispatch.
 #include <immintrin.h>
-#define BSIM4_AVX2 1
+#define BSIM4_AX_SIMD 1
+#endif
+#define DET_WIDTH 1
+#include "bsim4_ecl_math.h"
+#ifdef BSIM4_AX_SIMD
+#define DET_WIDTH 4
+#include "bsim4_ecl_math.h"
+#define DET_WIDTH 8
+#include "bsim4_ecl_math.h"
 #endif
 #define N 11
 #define OK 0
@@ -158,7 +169,7 @@ typedef struct { double freq; bool legacy; double drain, gate, tau; } Ndata;
 } while (0)
 static void NevalSrc(double *out,double *ln,CKTcircuit *c,int kind,int a,int b,double x) {
     *out=kind==N_GAIN ? 1 : kind==THERMNOISE ? 4*CONSTboltz*c->CKTtemp*x : 2*CHARGE*fabs(x);
-    if (ln) *ln=log(MAX(*out,N_MINLOG));
+    if (ln) *ln=zams_det_log_f64(MAX(*out,N_MINLOG));
 }
 
 #include "bsim4def.h"
