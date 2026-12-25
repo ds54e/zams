@@ -157,7 +157,7 @@ impl PrefixCacheKey {
             return Err(error("invalid prefix cache inputs"));
         }
         let mut w = Encoder(Vec::new());
-        w.blob(b"zams/prefix/v4");
+        w.blob(b"zams/prefix/v5");
         w.blob(env!("CARGO_PKG_VERSION").as_bytes());
         w.blob(inputs.solver_version.as_bytes());
         w.blob(inputs.build_fingerprint.as_bytes());
@@ -395,6 +395,13 @@ fn encode_circuit(circuit: &Circuit, time: f64, w: &mut Encoder) -> Result<()> {
         w.word(ic.ordinal as u64);
         w.nodes(&[ic.p, ic.n]);
         w.float(ic.volts);
+    }
+    let junctions = circuit.jfet_ics();
+    w.word(junctions.len() as u64);
+    for (device, nodes, volts) in junctions {
+        w.word(device as u64);
+        w.nodes(&nodes);
+        w.float(volts);
     }
     w.floats(&core.q.atol);
     // Newton reltol, abstol, vntol are distinct from Config's LTE budget.

@@ -1489,6 +1489,7 @@ pub(super) fn next_option(w: &mut &[&str]) -> Result<Option<(String, Option<Stri
             | "rshunt"
             | "cshunt"
             | "defw"
+            | "res2dw"
             | "itl1"
             | "abstol"
             | "reltol"
@@ -1600,6 +1601,7 @@ fn card(
                             | "rshunt"
                             | "cshunt"
                             | "defw"
+                            | "res2dw"
                             | "itl1"
                             | "reltol"
                             | "epsmin"
@@ -2443,7 +2445,7 @@ fn primitive(
     // A bare diode must retain its implicit thermal voltage until stamping.
     // Exporters must write its separate multiplier. Named diodes carry M in args.
     // Resolve switch defaults and line models per instance at stamp time.
-    let multiplier = if matches!(kind, b'i' | b'j' | b'q' | b's' | b't' | b'o')
+    let multiplier = if matches!(kind, b'i' | b'j' | b'q' | b's' | b'w' | b't' | b'o')
         || (kind == b'd' && e.is_empty())
     {
         m

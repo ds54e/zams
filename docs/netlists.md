@@ -45,9 +45,10 @@ Use `J1 d g s channel area=2 m=3` with
 `.model channel NJF(level=1 vto=-2 beta=1m lambda=0.01 cgs=5p cgd=3p)`.
 NJF and PJF support operating point, DC, AC, transient and small-signal
 noise. Area scales device geometry and M counts parallel devices. Supply
-`temp` in Celsius or `dtemp` as an offset. Instance `ic=vds,vgs` requires
-a grounded source. Use node `.ic` for floating sources. Sensitivity and
-level 2 are unsupported.
+`temp` in Celsius or `dtemp` as an offset. With `UIC`, instance `ic=vds,vgs`
+initializes the intrinsic gate-drain and gate-source charges at `vgs-vds`
+and `vgs`, respectively. The source may float. Instance `ic=` leaves the
+DC operating point unchanged. Sensitivity and level 2 are unsupported.
 
 ## Input grammar
 

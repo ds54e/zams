@@ -1,10 +1,22 @@
 use crate::{deck::LoadedDeck, measure, number, Result, Scratch};
 use std::io::Write as _;
 use std::{fs, path::Path};
-use zams_solve::{Circuit, Simulator, GROUND};
+use zams_solve::{Circuit, Node, Simulator, GROUND};
 
+const STARTUP_V3: &[u8] = b"ZAMSSTART3";
 const STARTUP: &[u8] = b"ZAMSSTART2";
 const STARTUP_V1: &[u8] = b"ZAMSSTART1";
+
+fn encode_nodes(bytes: &mut Vec<u8>, nodes: [Node; 2]) {
+    for node in nodes {
+        let index = if node == GROUND {
+            u64::MAX
+        } else {
+            node.0 as u64
+        };
+        bytes.extend(index.to_le_bytes());
+    }
+}
 
 impl LoadedDeck {
     // The circuit fingerprint can merge parallel stamps and does not bind
@@ -14,8 +26,12 @@ impl LoadedDeck {
         if overrides.len() != self.capacitor_ic.len() {
             return Err("analog checkpoint has unresolved capacitor ic= bindings".into());
         }
-        // V1 already identifies the mode completely when there are no overrides.
-        let mut bytes = if overrides.is_empty() {
+        let junctions = circuit.jfet_ics();
+        // A distinct tag prevents a shorter identity from matching a prefix
+        // of a checkpoint with JFET overrides. Keep older identities otherwise.
+        let mut bytes = if junctions.len() != 0 {
+            STARTUP_V3
+        } else if overrides.is_empty() {
             STARTUP_V1
         } else {
             STARTUP
@@ -28,15 +44,16 @@ impl LoadedDeck {
             bytes.extend(ic.name.as_bytes());
             bytes.extend(ic.volts.to_bits().to_le_bytes());
             bytes.extend((ic.ordinal as u64).to_le_bytes());
-            for node in [ic.p, ic.n] {
-                let index = if node == GROUND {
-                    u64::MAX
-                } else {
-                    node.0 as u64
-                };
-                bytes.extend(index.to_le_bytes());
-            }
+            encode_nodes(&mut bytes, [ic.p, ic.n]);
             bytes.extend(ic.charge_law_fingerprint()?.to_le_bytes());
+        }
+        if junctions.len() != 0 {
+            bytes.extend((junctions.len() as u64).to_le_bytes());
+            for (device, nodes, volts) in junctions {
+                bytes.extend((device as u64).to_le_bytes());
+                encode_nodes(&mut bytes, nodes);
+                bytes.extend(volts.to_bits().to_le_bytes());
+            }
         }
         Ok(bytes)
     }
@@ -49,7 +66,9 @@ impl LoadedDeck {
         // A matching model fingerprint cannot establish the CLI startup mode.
         let identity = self.startup_identity(circuit)?;
         if !context.starts_with(&identity) {
-            return Err("analog checkpoint startup mismatch (UIC or capacitor ic= binding)".into());
+            return Err(
+                "analog checkpoint startup mismatch (UIC, capacitor or JFET ic= binding)".into(),
+            );
         }
         Ok(context.split_off(identity.len()))
     }
@@ -100,6 +119,39 @@ impl<'a> Pending<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_binds_jfet_ic_to_the_intrinsic_junctions() -> Result<()> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("jfet.sp");
+        let load = |ic: &str| -> Result<_> {
+            fs::write(
+                &path,
+                format!(
+                    "JFET startup
+                     Vd d 0 1
+                     Vg g 0 -0.5
+                     J1 d g 0 channel {ic}
+                     .model channel njf(rd=10 rs=20 cgd=3p cgs=5p)
+                     .tran 1n 4n uic"
+                ),
+            )?;
+            crate::deck::load_transient_deck(&path, &Default::default())
+        };
+        let deck = load("ic=1,-0.5")?;
+        let circuit = deck.circuit()?;
+        let saved = deck.startup_identity(&circuit)?;
+        assert!(deck.restore_startup(&circuit, saved.clone())?.is_empty());
+        for ic in ["", "ic=2,-0.5", "ic=1,-0.25"] {
+            let other = load(ic)?;
+            let changed = other.circuit()?;
+            assert!(other.restore_startup(&changed, saved.clone()).is_err());
+            assert!(deck
+                .restore_startup(&circuit, other.startup_identity(&changed)?)
+                .is_err());
+        }
+        Ok(())
+    }
 
     fn check_untagged_typed_restart(measurement: &str) -> Result<()> {
         let dir = Scratch::new()?;
