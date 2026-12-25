@@ -220,6 +220,7 @@ pub(super) fn literal_table(cards: &Cards) -> Option<Arc<Env>> {
             return None;
         }
         match lowercase(cmd).as_ref() {
+            ".temp" if depth == 0 && args.parse::<f64>().is_ok_and(f64::is_finite) => (),
             ".step" | ".alter" | ".temp" | ".if" | ".func" | ".control" => return None,
             ".option" | ".options" => literal_options(line, args)?,
             ".dc" => literal_dc(args)?,
@@ -239,6 +240,17 @@ pub(super) fn literal_table(cards: &Cards) -> Option<Arc<Env>> {
                             x,
                         )
                     }));
+                } else if line.text.len() < 4096 {
+                    // Short cards alongside a table may use suffixes and
+                    // constant arithmetic. Keep their usual parser and
+                    // reject dependencies, including random draws.
+                    for (name, rhs) in param_defs(args).ok()? {
+                        if !ordinary_parameter(&name) || statistical_expression(&rhs) {
+                            return None;
+                        }
+                        let x = parse_expression(&rhs, None).ok()?.constant_value().ok()?;
+                        values.push((name, x));
+                    }
                 } else {
                     visit_literals(args, |name, x| values.push((name.to_ascii_lowercase(), x)))?;
                 }
@@ -422,6 +434,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bound_word_filter_requires_exact_matches_across_length_collisions() -> Result<()> {
+        let long = format!("_a{}", "b".repeat(64));
+        let unused = format!("_a{}", "c".repeat(64));
+        let params = Env::from([
+            ("_a".into(), -0.),
+            (long.clone(), 42.),
+            (unused.clone(), 7.),
+        ]);
+        let lines = vec![SpiceLine {
+            text: format!("R1 n 0 {{_A+{}}}", long.to_ascii_uppercase()),
+            source: None,
+        }];
+        let deck = parse_bound_lines(lines, params, |lines| {
+            assert_eq!(lines.len(), 3);
+            assert_eq!(lines[0].text, ".param _a=-0e0");
+            assert_eq!(lines[1].text, format!(".param {long}=4.2e1"));
+            Ok(parse_spice_lines(lines)?)
+        })?;
+        assert_eq!(deck.parameters[&unused], 7.);
+        assert_eq!(deck.parameters[&long], 42.);
+        Ok(())
+    }
+
+    #[test]
     fn large_literal_table_matches_normal_binding_and_local_shadowing() -> Result<()> {
         let mut table = String::from(".param");
         for n in 0..256 {
@@ -464,6 +500,14 @@ mod tests {
             Ok((params, args))
         };
         assert_eq!(bind(&fast)?, bind(&ordinary)?);
+        for directive in [".temp 37", ".param dw=-0.025u dcval='1.0*1e-6'"] {
+            let input = deck(&table, directive);
+            assert!(literal_table(&input).is_some());
+            assert_eq!(
+                bind(&input)?,
+                bind(&deck(&table.replace("255.125", "{255.125}"), directive))?
+            );
+        }
         for directive in [
             ".options abstol=1e-12",
             ".option method=gear, gmin=1p savecurrents",
@@ -477,6 +521,10 @@ mod tests {
             );
         }
         for directive in [
+            ".temp t0",
+            ".temp 25 75",
+            ".param dcval='1.0*t0'",
+            ".param varied='gauss(1,0.2,2)'",
             ".option tnom={t0}",
             ".dc R1 1k coefficient_1 500",
             ".dc V1 list 0 {t0 + 1} 0",

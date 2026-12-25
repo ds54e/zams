@@ -343,6 +343,7 @@ pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
 // share a declaring frame but can inherit different parameter values.
 #[derive(Hash, PartialEq, Eq)]
 struct WrapperKey {
+    caller: String,
     master: String,
     arguments: Vec<(String, u64)>,
     pending_m: Option<u64>,
@@ -370,6 +371,97 @@ pub(super) struct Rendered {
     pub reusable: bool,
 }
 
+impl BoundLayout {
+    // The native reader compiles a primitive run once per definition and
+    // binding. Give identical leaf bodies the same definition in its input
+    // only. Keep the per-call lines for layout edits, and compare again
+    // after those edits (a fold can change just one copy of a wrapper).
+    pub(super) fn parse_layout(
+        &self,
+        mut lines: Vec<SpiceLine>,
+        parse: impl FnOnce(Vec<SpiceLine>) -> Result<SpiceDeck>,
+    ) -> Result<SpiceDeck> {
+        // Leave at least this many call cards in the input, keeping the
+        // native reader's large-deck RC packing decision unchanged.
+        const MIN_CALLS: usize = 256;
+        if self.paths.len() < MIN_CALLS {
+            return parse(lines);
+        }
+        let mut stack = Vec::new();
+        let mut calls = HashMap::new();
+        let mut leaves = HashMap::new();
+        let mut repeats = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if line.text.starts_with('x') {
+                // Only plain generated calls end with the private ID.
+                if let Some((_, id)) = line
+                    .text
+                    .rsplit_once(' ')
+                    .filter(|(_, id)| id.starts_with("__zams_instance_"))
+                {
+                    calls.insert(id, i);
+                }
+            } else if line.text.starts_with(".subckt ") {
+                stack.push(i);
+            } else if line.text.starts_with(".ends ") {
+                let Some(open) = stack.pop() else { continue };
+                let body = &lines[open + 1..i];
+                if body.is_empty()
+                    || !body
+                        .iter()
+                        .all(|l| l.text.starts_with(['m', 'c', 'r', 'C', 'R']))
+                {
+                    continue;
+                }
+                let (id, ports) = split(split(&lines[open].text).1);
+                let Some((id, path)) = self.paths.get_key_value(id) else {
+                    continue;
+                };
+                // Require the same lexical parent, formal pins, device text
+                // and source locations. Every call retains its actual pins.
+                let key = (stack.last().copied(), ports, &body[0].text, body.len());
+                let (first, other) = *leaves.entry(key).or_insert((id, body));
+                if first != id
+                    && other
+                        .iter()
+                        .zip(body)
+                        .all(|(a, b)| a.text == b.text && a.source == b.source)
+                {
+                    repeats.push((id, path, first, open..=i));
+                }
+            }
+        }
+        if calls.len() < MIN_CALLS || repeats.is_empty() {
+            return parse(lines);
+        }
+        let edits: Vec<_> = repeats
+            .into_iter()
+            .filter_map(|(id, path, first, range)| {
+                let &call = calls.get(id.as_str())?;
+                Some((id, path, first, range, call))
+            })
+            .collect();
+        for (id, _, first, range, call) in &edits {
+            let text = &mut lines[*call].text;
+            text.truncate(text.len() - id.len());
+            text.push_str(first);
+            for line in &mut lines[range.clone()] {
+                line.text.clear();
+            }
+        }
+        if !edits.is_empty() {
+            lines.retain(|l| !l.text.is_empty());
+        }
+        let mut deck = parse(lines)?;
+        for (id, path, ..) in edits {
+            if let Some(name) = deck.instance_cells.get_mut(path) {
+                name.clone_from(id);
+            }
+        }
+        Ok(deck)
+    }
+}
+
 // Test the selected body, including any deferred includes. Only MOS cards
 // and model declarations have no other instance-specific effects to replay.
 pub(super) fn mos_wrapper(lines: &[&SpiceLine]) -> bool {
@@ -393,9 +485,8 @@ impl Expansion<'_> {
         scope: Scope,
         definition: &mut Vec<SpiceLine>,
     ) -> Result<Option<f64>> {
+        let caller = scope.path.rsplit_once('.').map_or("", |(parent, _)| parent);
         if self.model_cache.is_none()
-            || scope.path.rsplit_once('.').map_or("", |(parent, _)| parent)
-                != outer.last().unwrap().scope.path
             || !scope.view_path.is_empty()
             || self.pins.is_some()
             || !scope.alter_targets.is_empty()
@@ -404,8 +495,55 @@ impl Expansion<'_> {
         {
             return Ok(self.render(child, outer, scope, definition)?.multiplier);
         }
+        // A pre-bound array cell can have a plain, literal RC body. Its
+        // primitive names are still checked on the first rendering and the
+        // native reader still binds each call to the actual terminals.
+        let literal_rc = self.layout.is_some()
+            && scope.multiplier == 1.
+            && scope.pending_m.is_none()
+            && scope.overrides.is_empty()
+            && child.params.defs.is_empty()
+            && child.changes.is_empty()
+            && !child.lines.is_empty()
+            && child.lines.iter().all(|line| {
+                let (cmd, args) = split(&line.text);
+                if !cmd.starts_with(['c', 'C', 'r', 'R']) || args.contains(['=', ',', '(', ')']) {
+                    return false;
+                }
+                let mut fields = args.split_whitespace();
+                let Some(value) = fields.nth(2) else {
+                    return false;
+                };
+                fields.next().is_none()
+                    && value.parse::<f64>().is_ok_and(f64::is_finite)
+                    && Frame::declaration(outer, &lowercase(value)).is_none()
+                    && !dialect_expression(args)
+                    && !behavioral_resistance(args)
+            });
+        // A PEX cell commonly calls a MOS wrapper declared alongside it.
+        // These calls share a lexical definition but only those from the
+        // same caller share inherited values. Replay pure leaf bodies only,
+        // leaving multiplier bookkeeping and per-call shadow diagnostics
+        // to the full renderer.
+        if !literal_rc
+            && caller != outer.last().unwrap().scope.path
+            && (self.layout.is_none()
+                || child.bin_plan.is_none()
+                || !child.fold_checks().sky
+                || scope.multiplier != 1.
+                || scope.pending_m.is_some()
+                || child
+                    .params
+                    .defs
+                    .keys()
+                    .chain(scope.overrides.keys())
+                    .any(|name| scope.env.contains_key(name)))
+        {
+            return Ok(self.render(child, outer, scope, definition)?.multiplier);
+        }
         let parent = outer.last().unwrap().definitions;
         let key = WrapperKey {
+            caller: caller.to_owned(),
             master: child.name.to_ascii_lowercase(),
             arguments: scope
                 .overrides
@@ -443,7 +581,7 @@ impl Expansion<'_> {
         let id = scope.definition.clone();
         let path = scope.path.clone();
         let rendered = self.render(child, outer, scope, definition)?;
-        if rendered.reusable {
+        if rendered.reusable || literal_rc {
             // The caller appends this definition next. Borrow just its body
             // on hits so the header and .ends always retain the new call site.
             let mut defs = parent.borrow_mut();

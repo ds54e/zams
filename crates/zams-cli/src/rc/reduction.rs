@@ -2,7 +2,7 @@ use super::{underflowed, BranchId, Import, Network, LITERAL_DIVIDER, LITERAL_SLA
 use crate::{expr::scalar, output_path, parse_flags, Result, Scratch};
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashMap},
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{BufWriter, Write},
     path::Path,
@@ -277,10 +277,10 @@ impl Network {
     /// Build a separate stamping network for this point. Resolve extraction
     /// aliases before interning host nodes, and preserve the original network
     /// for hierarchy binding at subsequent sweep points.
-    pub(crate) fn inline_reduction(
+    pub(crate) fn inline_reduction<'a>(
         extraction: Option<&Self>,
-        passives: &[(&zams_solve::SpiceElement, f64)],
-        protected: &BTreeSet<String>,
+        passives: impl Iterator<Item = (&'a zams_solve::SpiceElement, f64)>,
+        protected: &HashSet<&str>,
         fmax: f64,
         workers: usize,
     ) -> Result<Option<(Self, usize)>> {
@@ -316,7 +316,7 @@ impl Network {
                 net.add(false, id(a), id(b), c)?;
             }
         }
-        for &(e, value) in passives {
+        for (e, value) in passives {
             let a = net.intern(&e.nodes[0])?;
             let b = net.intern(&e.nodes[1])?;
             net.add(e.kind == 'r', a, b, value)?;
@@ -326,7 +326,7 @@ impl Network {
 
     fn reduce_for_stamp(
         mut self,
-        protected: &BTreeSet<String>,
+        protected: &HashSet<&str>,
         fmax: f64,
         workers: usize,
     ) -> Result<Option<(Self, usize)>> {
@@ -336,7 +336,7 @@ impl Network {
 
     pub(super) fn apply_reduction(
         &mut self,
-        protected: &BTreeSet<String>,
+        protected: &HashSet<&str>,
         fmax: f64,
         workers: usize,
     ) -> Result<usize> {
@@ -360,10 +360,7 @@ impl Network {
         for (i, name) in self.circuit_names().into_iter().enumerate() {
             // Count only real incident conductance. Cap-only and floating
             // charge storage nodes must remain observable even at high fmax.
-            if sum_g[i] < 1e-9
-                || protected.contains(name)
-                || protected.contains(&crate::spice_spelling(name))
-            {
+            if sum_g[i] < 1e-9 || crate::protected_node(protected, name) {
                 fixed.insert(i as u32);
             }
         }
@@ -770,6 +767,7 @@ fn dspf_names_round_trip_before_comments() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn args(src: &Path, dest: &Path, options: &[&str]) -> Vec<String> {
         let mut args = vec![
@@ -795,7 +793,7 @@ mod tests {
         net.add(false, topp, gnd, 1e-21)?;
         net.add(false, topn, probe, 1e-12)?;
         net.add(false, topn, gnd, 1e-12)?;
-        let fixed = BTreeSet::from(["probe".to_owned()]);
+        let fixed = HashSet::from(["probe"]);
         let (reduced, count) = net.reduce_for_stamp(&fixed, 1e6, 1)?.unwrap();
         assert_eq!(count, 1);
         let live: BTreeSet<_> = reduced

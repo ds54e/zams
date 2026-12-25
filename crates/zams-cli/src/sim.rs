@@ -3655,6 +3655,30 @@ mod tests {
     }
 
     #[test]
+    fn specialized_rc_spans_match_materialized_cards_in_each_scope() -> Result<()> {
+        let dir = Scratch::new()?;
+        let mut net = String::from(".option scale=1u\n.model sheet r rsh=100\n.subckt bank p\n");
+        for i in 0..64 {
+            writeln!(net, "R{i} p n.{i} 3.125k\nC{i} n.{i} 0 0.04262f ; PEX")?;
+        }
+        net.push_str(".ends\nX1 in bank\nX2 out bank\nVin in 0 1");
+        for text in [
+            net.clone(),
+            net.replace("X1 in bank", "X1 in bank m=3"),
+            net.replace("n.15", "temper"),
+        ] {
+            let mut cards = rc_cards(&dir, &text)?;
+            assert!(!cards.rc_runs.is_empty());
+            let streamed = rc_point(&cards, true)?;
+            cards.materialize_runs();
+            let plain = rc_point(&cards, true)?;
+            same_rc_deck(&streamed, &plain);
+            assert_eq!(streamed.rf.resistor_nominals, plain.rf.resistor_nominals);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn repeated_passive_cell_preserves_each_binding_and_private_node() -> Result<()> {
         let dir = Scratch::new()?;
         let net = rc_array()?;

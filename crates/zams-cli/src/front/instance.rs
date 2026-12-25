@@ -138,11 +138,19 @@ pub(super) fn diode_text(
 // Scale only the evaluated device arguments, after all selected options are known
 // and before the solver selects bins. Model expressions still see the drawn L/W.
 pub(super) fn scale_geometry(lines: &mut [SpiceLine], scale: f64) -> Result<()> {
+    // Replayed wrappers often have identical evaluated cards, including
+    // model, terminals and ordered arguments. Cache the exact scaled text
+    // for this scale only. Bound the cache for decks with unique sizing.
+    let mut scaled_cards = std::collections::HashMap::<String, String>::new();
     for line in lines {
-        let (cmd, args) = split(&line.text);
-        if !cmd.starts_with('m') {
+        if !line.text.trim_start().starts_with('m') {
             continue;
         }
+        if let Some(text) = scaled_cards.get(&line.text) {
+            line.text.clone_from(text);
+            continue;
+        }
+        let (cmd, args) = split(&line.text);
         let (pos, params) = device_header(args)?;
         let mut text = format!("{cmd} {}", pos.join(" "));
         for (key, raw) in params {
@@ -160,7 +168,11 @@ pub(super) fn scale_geometry(lines: &mut [SpiceLine], scale: f64) -> Result<()> 
             }
             write!(text, " {key}={scaled:e}")?;
         }
-        line.text = text;
+        if scaled_cards.len() < 1024 {
+            scaled_cards.insert(std::mem::replace(&mut line.text, text.clone()), text);
+        } else {
+            line.text = text;
+        }
     }
     Ok(())
 }
