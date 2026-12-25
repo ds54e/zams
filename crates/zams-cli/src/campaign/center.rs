@@ -1,7 +1,13 @@
-//! Deterministic WCD centering. Each oracle call consumes one evaluation.
+//! Deterministic WCD centering. A surrogate call costs one evaluation.
+//! In deck mode every simulated corner costs one evaluation, including
+//! finite differences and rejected steps. See [`TrustRegionStepper::run_deck`].
 #[path = "../analysis/center/mod.rs"]
 mod analysis;
+mod deck;
+mod minimax;
+mod spectre;
 pub use analysis::*;
+pub use deck::DeckTrace;
 use Failure::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +22,11 @@ pub enum Failure {
     NonFinite,
     LowBudget,
     NoGradient,
+    DeckInput,
+    DeckSolve,
+    DeckUnresolved,
+    DeckAssertion,
+    DeckInfeasible,
     UnmodeledRegion,
     SigmaNExceeded,
     Write,
@@ -33,6 +44,11 @@ impl Failure {
             NonFinite => (4, "NON_FINITE"),
             LowBudget => (5, "LOW_BUDGET"),
             NoGradient => (5, "NO_GRADIENT"),
+            DeckInput => (3, "INVALID_DECK_OBJECTIVES"),
+            DeckSolve => (5, "DECK_SOLVER_FAILURE"),
+            DeckUnresolved => (5, "UNRESOLVED_METRIC"),
+            DeckAssertion => (1, "DECK_ASSERTION_FAILED"),
+            DeckInfeasible => (1, "SPECS_NOT_MET"),
             UnmodeledRegion => (5, "UNMODELED_REGION"),
             SigmaNExceeded => (5, "SIGMA_N_EXCEEDED"),
             Write => (6, "WRITE_FAILURE"),
@@ -88,7 +104,7 @@ pub struct CenterSurface {
 fn finite(x: f64) -> Result<f64, Failure> {
     x.is_finite().then_some(x).ok_or(NonFinite)
 }
-fn active(s: &[CenterSurface], n: usize) -> Result<Vec<&CenterSurface>, Failure> {
+fn ranked(s: &[CenterSurface], n: usize) -> Result<Vec<&CenterSurface>, Failure> {
     let mut a: Vec<_> = s.iter().collect();
     if a.is_empty() {
         return Err(SolverFailures);
@@ -118,8 +134,26 @@ fn active(s: &[CenterSurface], n: usize) -> Result<Vec<&CenterSurface>, Failure>
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
     });
+    Ok(a)
+}
+
+fn active(s: &[CenterSurface], n: usize) -> Result<Vec<&CenterSurface>, Failure> {
+    let mut a = ranked(s, n)?;
     a.truncate(8);
     Ok(a)
+}
+
+fn acceptance(gain: f64, predicted: f64) -> (bool, bool) {
+    let ratio = if predicted > 0. { gain / predicted } else { 0. };
+    (gain > 0. && ratio >= 0.1, ratio >= 0.75)
+}
+
+fn next_radius(radius: f64, expand: bool) -> f64 {
+    if expand {
+        (2. * radius).min(1.)
+    } else {
+        radius * 0.5
+    }
 }
 
 // Predict the minimum linearized beta at the actual (possibly snapped) design.
@@ -199,6 +233,7 @@ pub struct CenterReport {
     pub freeze_sha256: String,
     pub exit: u8,
     pub improved: bool,
+    pub deck: Option<DeckTrace>,
 }
 impl CenterReport {
     pub fn json(&self) -> String {
@@ -212,7 +247,7 @@ impl CenterReport {
             concat!(
                 r#"{{"schema":"zams.corner/1","center":{{"schema_version":{},"design_axes":[{}],"#,
                 r#""initial":{:?},"final":{:?},"grid_step":{:?},"initial_beta":{:?},"final_beta":{:?},"#,
-                r#""steps_used":{},"evals_used":{},"radius_final":{:?},"freeze_sha256":{},"exit":{},"improved":{}}}}}"#
+                r#""steps_used":{},"evals_used":{},"radius_final":{:?},"freeze_sha256":{},"exit":{},"improved":{}{}}}}}"#
             ),
             self.schema_version,
             axes,
@@ -226,7 +261,10 @@ impl CenterReport {
             self.radius_final,
             crate::quote_json(&self.freeze_sha256),
             self.exit,
-            self.improved
+            self.improved,
+            self.deck
+                .as_ref()
+                .map_or_else(String::new, |d| d.fields(self))
         )
     }
     pub fn write(&self, mut out: impl std::io::Write) -> Result<(), Failure> {
@@ -295,6 +333,9 @@ impl TrustRegionStepper {
         self.validate(&f.initial)?;
         let mut used = 0;
         let (beta, surfaces) = self.sample(o, &f.initial, &mut used)?;
+        if let Some(result) = deck::referenced(self, &surfaces) {
+            return result;
+        }
         self.advance(
             o,
             CenterProgress {
@@ -356,19 +397,15 @@ impl TrustRegionStepper {
                 }
                 let (beta, surfaces) = self.sample(o, &trial, &mut budget.evals_used)?;
                 let gain = finite(beta - p.worst_beta)?;
-                let ratio = if predicted > 0. { gain / predicted } else { 0. };
-                if gain > 0. && ratio >= 0.1 {
+                let (accept, enlarge) = acceptance(gain, predicted);
+                if accept {
                     p.current_design = trial;
                     p.worst_beta = beta;
                     p.surfaces = surfaces;
-                    expand = ratio >= 0.75;
+                    expand = enlarge;
                 }
             }
-            p.radius = if expand {
-                (2. * p.radius).min(1.)
-            } else {
-                p.radius * 0.5
-            };
+            p.radius = next_radius(p.radius, expand);
             p.step = budget.steps_used;
             p.evals_used = budget.evals_used;
             o.checkpoint(&p).map_err(|_| Write)?;
@@ -387,6 +424,7 @@ impl TrustRegionStepper {
             freeze_sha256: p.freeze_sha256,
             exit: 0,
             improved: p.worst_beta > p.initial_beta,
+            deck: None,
         })
     }
 }

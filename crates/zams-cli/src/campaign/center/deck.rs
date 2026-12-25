@@ -1,0 +1,721 @@
+//! Deck objectives for deterministic minimax centering.
+//!
+//! Each metric is a final probe (AC magnitude) or a matching .meas name.
+//! Both sides of a two-sided spec are independent surfaces, so the Jacobian
+//! remains well defined where the limiting side or corner changes.
+use super::{acceptance, finite, minimax, next_radius, CenterFreeze, CenterSurface, Failure};
+use crate::{
+    campaign::PointFingerprint,
+    cosim_config::reader::Json,
+    pdk_install::{hex, sha256_bytes},
+    quote_json, source_text,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+type Input<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Default)]
+struct Corner {
+    name: String,
+    temp_c: Option<f64>,
+    params: BTreeMap<String, f64>,
+}
+
+fn parameter(name: &str) -> Input<String> {
+    let name = name.to_ascii_lowercase();
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        || matches!(name.as_str(), "temp" | "temper")
+    {
+        return Err(format!("invalid center parameter {name:?}").into());
+    }
+    Ok(name)
+}
+
+fn corner(j: &mut Json) -> Input<Corner> {
+    let mut c = Corner::default();
+    let mut keys = BTreeSet::new();
+    j.object(|key, j| {
+        match key {
+            "name" => c.name = j.string()?,
+            "temp_c" => c.temp_c = Some(j.finite()?),
+            "params" => j.object(|key, j| {
+                if !keys.insert(parameter(key)?) {
+                    return Err(format!("duplicate corner parameter {key}").into());
+                }
+                c.params.insert(key.to_owned(), j.finite()?);
+                Ok(())
+            })?,
+            _ => return Err(format!("unknown center corner field {key}").into()),
+        }
+        Ok(())
+    })?;
+    if c.temp_c.is_some_and(|t| t <= -273.15) {
+        return Err("corner temperature must be above absolute zero".into());
+    }
+    if c.name.trim().is_empty() || c.name.chars().any(char::is_control) {
+        return Err("expected a printable corner name".into());
+    }
+    Ok(c)
+}
+
+struct Spec {
+    metric: String,
+    min: Option<f64>,
+    max: Option<f64>,
+    scale: f64,
+}
+
+fn spec(j: &mut Json) -> Input<Spec> {
+    let mut s = Spec {
+        metric: String::new(),
+        min: None,
+        max: None,
+        scale: 1.,
+    };
+    j.object(|key, j| {
+        match key {
+            "metric" => s.metric = j.string()?.trim().to_ascii_lowercase(),
+            "min" => s.min = Some(j.finite()?),
+            "max" => s.max = Some(j.finite()?),
+            "scale" => s.scale = j.finite()?,
+            _ => return Err(format!("unknown center spec field {key}").into()),
+        }
+        Ok(())
+    })?;
+    if s.metric.is_empty()
+        || s.metric.chars().any(char::is_control)
+        || s.scale <= 0.
+        || (s.min.is_none() && s.max.is_none())
+    {
+        return Err("expected a metric, min and/or max, and positive scale".into());
+    }
+    Ok(s)
+}
+
+struct Objectives {
+    deck: PathBuf,
+    spectre: bool,
+    analysis: String,
+    threads: usize,
+    corners: Vec<Corner>,
+    specs: Vec<Spec>,
+}
+
+impl Objectives {
+    // Include units/scaling and metric order with the values. The physical
+    // identity deliberately excludes paths and the worker budget.
+    fn description(&self) -> String {
+        let number = |x: Option<f64>| x.map_or_else(|| "null".into(), |v| v.to_string());
+        let specs = self
+            .specs
+            .iter()
+            .map(|s| {
+                format!(
+                    r#"{{"metric":{},"min":{},"max":{},"scale":{}}}"#,
+                    quote_json(&s.metric),
+                    number(s.min),
+                    number(s.max),
+                    s.scale
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let conditions = self
+            .corners
+            .iter()
+            .map(|c| {
+                let params = c
+                    .params
+                    .iter()
+                    .map(|(k, v)| format!("{}:{v}", quote_json(k)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    r#"{{"name":{},"temp_c":{},"params":{{{}}}}}"#,
+                    quote_json(&c.name),
+                    number(c.temp_c),
+                    params
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"analysis":{},"specs":[{specs}],"corners":[{conditions}]}}"#,
+            quote_json(&self.analysis)
+        )
+    }
+
+    fn parse(src: &str, base: &Path, f: &CenterFreeze) -> Input<Self> {
+        let mut j = Json::new(src, "center objectives");
+        let mut deck = String::new();
+        let mut analysis = "op".to_owned();
+        let mut threads = 1;
+        let mut corners = vec![Corner {
+            name: "nominal".into(),
+            ..Default::default()
+        }];
+        let mut specs = vec![];
+        j.object(|key, j| {
+            match key {
+                "deck" => deck = j.string()?,
+                "analysis" => analysis = j.string()?,
+                "corners" => corners = j.array(corner)?,
+                "specs" => specs = j.array(spec)?,
+                "threads" => threads = j.number()?.parse()?,
+                _ => return Err(format!("unknown center objectives field {key}").into()),
+            }
+            Ok(())
+        })?;
+        if !j.rest().is_empty()
+            || deck.trim().is_empty()
+            || !matches!(analysis.as_str(), "op" | "dc" | "ac" | "tran")
+        {
+            return Err(
+                "expected one center objectives object with deck and op, dc, ac or tran".into(),
+            );
+        }
+        let deck = base.join(deck);
+        if !deck.is_file() {
+            return Err(format!("expected a regular center deck: {}", deck.display()).into());
+        }
+        if !(1..=256).contains(&threads)
+            || !(1..=512).contains(&corners.len())
+            || specs.is_empty()
+            || specs.len() * corners.len() > 4096
+            || f.design_axes.len() > 64
+        {
+            return Err("expected 1..256 threads, 1..512 corners, 1..4096 corner/spec pairs and at most 64 parameters".into());
+        }
+        let mut axes = BTreeSet::new();
+        for (axis, &(lo, hi)) in f.design_axes.iter().zip(&f.bounds) {
+            if !axes.insert(parameter(axis)?) || lo >= hi || !(hi - lo).is_finite() {
+                return Err(
+                    format!("duplicate center parameter or invalid span for {axis}").into(),
+                );
+            }
+        }
+        let mut names = BTreeSet::new();
+        for c in &corners {
+            if !names.insert(&c.name)
+                || c.params
+                    .keys()
+                    .any(|key| axes.contains(&key.to_ascii_lowercase()))
+            {
+                return Err(format!("duplicate corner or design override in {:?}", c.name).into());
+            }
+        }
+        Ok(Self {
+            spectre: super::spectre::detect(&deck)?,
+            deck,
+            analysis,
+            threads,
+            corners,
+            specs,
+        })
+    }
+}
+
+// Use the same scalar runner as study mc with one fixed draw and one
+// private circuit per point. --format json returns the complete table,
+// including an explicit null on a failed or unresolved measurement.
+fn scalars(src: &str, specs: &[Spec]) -> Input<Vec<f64>> {
+    let mut j = Json::new(src, "center scalar results");
+    let mut version = None;
+    let mut columns = vec![];
+    let mut rows = vec![];
+    j.object(|key, j| {
+        match key {
+            "schema_version" => version = Some(j.schema_version(&[1])?),
+            "columns" => columns = j.array(|j| Ok(j.string()?.to_ascii_lowercase()))?,
+            "rows" => {
+                rows = j.array(|j| {
+                    j.array(|j| {
+                        if j.rest().starts_with('"') {
+                            if j.string()? != "ok" {
+                                return Err("unresolved center measurement".into());
+                            }
+                            Ok(None)
+                        } else {
+                            Ok(Some(j.finite()?))
+                        }
+                    })
+                })?
+            }
+            _ => j.skip_value(8)?,
+        }
+        Ok(())
+    })?;
+    let [values] = rows.as_slice() else {
+        return Err("centering requires one deck point per corner".into());
+    };
+    if version.is_none()
+        || !j.rest().is_empty()
+        || columns.len() != values.len()
+        || columns.first().is_none_or(|s| s != "run")
+        || values.first() != Some(&Some(0.))
+    {
+        return Err("unexpected center scalar results".into());
+    }
+    let start = if columns.get(1).is_some_and(|s| s == "status") {
+        if values[1].is_some() {
+            return Err("missing scalar run status".into());
+        }
+        2
+    } else {
+        1
+    };
+    let mut metrics = BTreeMap::new();
+    for (name, value) in columns[start..].iter().zip(&values[start..]) {
+        if metrics
+            .insert(name, value.ok_or("invalid scalar")?)
+            .is_some()
+        {
+            return Err(format!("ambiguous center metric {name}").into());
+        }
+    }
+    specs
+        .iter()
+        .map(|s| {
+            metrics
+                .get(&s.metric)
+                .copied()
+                .ok_or_else(|| format!("unknown center metric {:?}", s.metric).into())
+        })
+        .collect()
+}
+
+struct Runner<'a> {
+    zams: &'a Path,
+    f: &'a CenterFreeze,
+    plan: &'a Objectives,
+    probes: String,
+    used: u64,
+}
+
+impl Runner<'_> {
+    fn solve(&self, c: &Corner, x: &[f64]) -> Result<Vec<f64>, Failure> {
+        let mut cmd = std::process::Command::new(self.zams);
+        let params = self.f.design_axes.iter().zip(x).chain(&c.params);
+        let overlay = self
+            .plan
+            .spectre
+            .then(|| super::spectre::Overlay::new(&self.plan.deck, params.clone(), c.temp_c))
+            .transpose()
+            .map_err(|_| Failure::DeckSolve)?;
+        let deck = overlay.as_ref().map_or(&self.plan.deck, |file| &file.0);
+        cmd.args(["mc", "--netlist"]).arg(deck).args([
+            "--analysis",
+            &self.plan.analysis,
+            "--runs",
+            "1",
+            "--threads",
+            "1",
+            "--format",
+            "json",
+            "--seed",
+            &self.f.seed.to_string(),
+        ]);
+        if !self.probes.is_empty() {
+            cmd.args(["--probe", &self.probes]);
+        }
+        if overlay.is_none() {
+            if let Some(t) = c.temp_c {
+                cmd.arg("--temp").arg(t.to_string());
+            }
+            for (k, v) in params {
+                cmd.arg("--set").arg(format!("{k}={v}"));
+            }
+        }
+        let output = cmd.output().map_err(|_| Failure::DeckSolve)?;
+        if !output.status.success() {
+            return Err(match output.status.code() {
+                Some(1) => Failure::DeckAssertion,
+                Some(5) => Failure::DeckUnresolved,
+                _ => Failure::DeckSolve,
+            });
+        }
+        scalars(
+            std::str::from_utf8(&output.stdout).map_err(|_| Failure::DeckUnresolved)?,
+            &self.plan.specs,
+        )
+        .map_err(|_| Failure::DeckUnresolved)
+    }
+
+    fn sample(&mut self, x: &[f64]) -> Result<Point, Failure> {
+        let p = self.plan;
+        // Reserve a complete set of corners before starting any solve.
+        let cost = p.corners.len() as u64;
+        if cost > self.f.budget.max_evals - self.used {
+            return Err(Failure::LowBudget);
+        }
+        self.used += cost;
+        let mut values = Vec::with_capacity(p.corners.len());
+        for batch in p.corners.chunks(p.threads) {
+            if let [c] = batch {
+                values.push(self.solve(c, x)?);
+                continue;
+            }
+            // Join in manifest order, including selection of the first error.
+            std::thread::scope(|scope| {
+                let jobs = batch
+                    .iter()
+                    .map(|c| {
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, || self.solve(c, x))
+                            .map_err(|_| Failure::DeckSolve)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                for job in jobs {
+                    values.push(job.join().map_err(|_| Failure::DeckSolve)??);
+                }
+                Ok::<_, Failure>(())
+            })?;
+        }
+        Point::new(p, x, values)
+    }
+}
+
+struct Point {
+    design: Vec<f64>,
+    values: Vec<Vec<f64>>,
+    margins: Vec<f64>,
+    worst: f64,
+}
+
+impl Point {
+    fn new(p: &Objectives, x: &[f64], values: Vec<Vec<f64>>) -> Result<Self, Failure> {
+        let mut margins = vec![];
+        for corner in &values {
+            for (&v, s) in corner.iter().zip(&p.specs) {
+                if let Some(lo) = s.min {
+                    margins.push(finite((v - lo) / s.scale)?);
+                }
+                if let Some(hi) = s.max {
+                    margins.push(finite((hi - v) / s.scale)?);
+                }
+            }
+        }
+        let worst = margins.iter().copied().fold(f64::INFINITY, f64::min);
+        Ok(Self {
+            design: x.to_vec(),
+            values,
+            margins,
+            worst: finite(worst)?,
+        })
+    }
+}
+
+impl Runner<'_> {
+    fn jacobian(&mut self, at: &Point) -> Result<Vec<CenterSurface>, Failure> {
+        let n = at.design.len();
+        let mut rows: Vec<_> = at
+            .margins
+            .iter()
+            .enumerate()
+            .map(|(i, &beta)| CenterSurface {
+                surface_id: i as u64,
+                beta,
+                gradient: vec![0.; n],
+                ..Default::default()
+            })
+            .collect();
+        for (i, &x) in at.design.iter().enumerate() {
+            let (lo, hi) = self.f.bounds[i];
+            let span = hi - lo;
+            let h = (1e-4 * span).max(8. * f64::EPSILON * x.abs()).min(span);
+            // Use a full one-sided step near either rail. In particular,
+            // never divide by a vanishing clipped interval at the rail.
+            let (l, r) = if x - lo < h && x - lo <= hi - x {
+                (x, (x + h).min(hi))
+            } else if hi - x < h {
+                ((x - h).max(lo), x)
+            } else {
+                ((x - h).max(lo), (x + h).min(hi))
+            };
+            let mut probe = |v| {
+                let mut trial = at.design.clone();
+                trial[i] = v;
+                self.sample(&trial)
+            };
+            let left = (l != x).then(|| probe(l)).transpose()?;
+            let right = (r != x).then(|| probe(r)).transpose()?;
+            let dx = (r - l) / span;
+            if dx <= 0. {
+                return Err(Failure::NoGradient);
+            }
+            let a = left.as_ref().unwrap_or(at);
+            let b = right.as_ref().unwrap_or(at);
+            for (row, (minus, plus)) in rows.iter_mut().zip(a.margins.iter().zip(&b.margins)) {
+                row.gradient[i] = finite((plus - minus) / dx)?;
+            }
+        }
+        Ok(rows)
+    }
+
+    fn optimize(&mut self) -> Result<super::CenterReport, Failure> {
+        let f = self.f;
+        let mut point = self.sample(&f.initial)?;
+        let initial_beta = point.worst;
+        let mut radius = f.radius;
+        let mut steps = 0;
+        let mut trace = vec![point.record(self.plan, steps, radius, 0., 0., true)];
+        let mut model = vec![];
+        let reason = loop {
+            if radius < f.radius_min {
+                break "RADIUS_MIN";
+            }
+            if steps >= f.budget.max_steps {
+                return Err(Failure::LowBudget);
+            }
+            if model.is_empty() {
+                model = self.jacobian(&point)?;
+                if steps == 0
+                    && point.worst >= 0.
+                    && model.iter().flat_map(|s| &s.gradient).all(|&g| g == 0.)
+                {
+                    return Err(Failure::NoGradient);
+                }
+            }
+            let (trial, predicted) = minimax::propose(&model, &point.design, &f.bounds, radius)?;
+            // At a kink two active planes can alternate by a few ulps.
+            // Shrinking a much larger trust box cannot resolve that tie.
+            let stationary = trial
+                .iter()
+                .zip(&point.design)
+                .zip(&f.bounds)
+                .all(|((&y, &x), &(lo, hi))| (y - x).abs() <= 16. * f64::EPSILON * (hi - lo));
+            if predicted <= 0. || stationary {
+                break "STATIONARY";
+            }
+            let checked = self.sample(&trial)?;
+            steps += 1;
+            let gain = finite(checked.worst - point.worst)?;
+            let (sufficient, expand) = acceptance(gain, predicted);
+            // Do not trade one violation for a new or larger violation,
+            // even if the global worst margin improves.
+            let accept = sufficient
+                && point
+                    .margins
+                    .iter()
+                    .zip(&checked.margins)
+                    .all(|(&old, &new)| new >= old.min(0.));
+            trace.push(checked.record(self.plan, steps, radius, predicted, gain, accept));
+            if accept {
+                finite(checked.worst - initial_beta)?;
+                point = checked;
+                model.clear();
+            }
+            radius = next_radius(radius, accept && expand);
+        };
+        if point.worst < 0. {
+            return Err(Failure::DeckInfeasible);
+        }
+        Ok(super::CenterReport {
+            schema_version: 1,
+            design_axes: f.design_axes.clone(),
+            initial: f.initial.clone(),
+            r#final: point.design,
+            grid_step: f.grid_step.clone(),
+            initial_beta,
+            final_beta: point.worst,
+            steps_used: steps,
+            evals_used: self.used,
+            radius_final: radius,
+            freeze_sha256: f.sha256(),
+            exit: 0,
+            improved: point.worst > initial_beta,
+            deck: Some(DeckTrace {
+                reason,
+                objectives: self.plan.description(),
+                trace,
+            }),
+        })
+    }
+}
+
+impl Point {
+    fn record(
+        &self,
+        p: &Objectives,
+        iteration: u64,
+        radius: f64,
+        predicted: f64,
+        gain: f64,
+        accepted: bool,
+    ) -> String {
+        let width = self.margins.len() / p.corners.len();
+        let corners = p.corners.iter().zip(&self.values).zip(self.margins.chunks_exact(width))
+            .map(|((corner, values), margins)| {
+                let worst = margins.iter().copied().fold(f64::INFINITY, f64::min);
+                format!(r#"{{"name":{},"values":{values:?},"margins":{margins:?},"worst_margin":{worst:?}}}"#, quote_json(&corner.name))
+            }).collect::<Vec<_>>().join(",");
+        format!(
+            concat!(
+                r#"{{"iteration":{},"radius":{:?},"parameters":{:?},"corners":[{}],"#,
+                r#""worst_margin":{:?},"predicted_gain":{:?},"verified_gain":{:?},"accepted":{}}}"#
+            ),
+            iteration, radius, self.design, corners, self.worst, predicted, gain, accepted
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct DeckTrace {
+    reason: &'static str,
+    objectives: String,
+    trace: Vec<String>,
+}
+
+impl DeckTrace {
+    pub(super) fn fields(&self, report: &super::CenterReport) -> String {
+        format!(
+            concat!(
+                r#","mode":"deck","objectives":{},"initial_worst_margin":{:?},"final_worst_margin":{:?},"#,
+                r#""improvement":{:?},"convergence_reason":"{}","trace":[{}]"#
+            ),
+            self.objectives,
+            report.initial_beta,
+            report.final_beta,
+            report.final_beta - report.initial_beta,
+            self.reason,
+            self.trace.join(",")
+        )
+    }
+}
+
+impl super::TrustRegionStepper {
+    /// Optimize continuous SPICE or Spectre parameters with the Zams executable at
+    /// `zams`. In a zams.center/1 CLI plan use one reference surface
+    /// `{"spec_name":"deck:targets.json","surface_id":0,"beta":0,"gradient":[0]}`
+    /// with one zero per axis. The reference supplies no surrogate data.
+    /// Design axes are parameter names, bounds and initial values are in
+    /// native units, grid steps are zero and radii are fractions of span.
+    ///
+    /// The referenced file is relative to the plan and contains e.g.
+    /// `{"deck":"amp.sp","analysis":"ac","threads":4,`
+    /// `"corners":[{"name":"hot","temp_c":125,"params":{"vdd":0.95}}],`
+    /// `"specs":[{"metric":"gain","min":10,"scale":2}]}`.
+    /// The deck path is relative to this file. Omit corners for nominal.
+    /// Each trace row lists values in spec order and scaled margins in
+    /// min-then-max order, omitting absent limits. The legacy beta fields
+    /// hold minimum signed margins. These do not estimate statistical yield.
+    pub fn run_deck(&self, zams: &Path, objectives: &Path) -> Result<super::CenterReport, Failure> {
+        self.run_file(zams, objectives, None)
+    }
+
+    fn run_file(
+        &self,
+        zams: &Path,
+        path: &Path,
+        output: Option<&Path>,
+    ) -> Result<super::CenterReport, Failure> {
+        let f = &self.freeze;
+        self.validate(&f.initial)?;
+        if f.grid_step.iter().any(|&s| s != 0.) {
+            return Err(Failure::InvalidAxis);
+        }
+        let load = || -> Input<(Objectives, PointFingerprint)> {
+            let src = source_text::read_input_text(path, source_text::MAX_CONFIG_BYTES)?;
+            let plan = Objectives::parse(&src, path.parent().ok_or("invalid objectives path")?, f)?;
+            if let Some(out) = output {
+                let dest = crate::publish::regular_output_path(out)?;
+                for input in [path, &plan.deck] {
+                    if dest == source_text::canonicalize_input(input)? {
+                        return Err(format!("--out would overwrite {}", input.display()).into());
+                    }
+                }
+            }
+            let inputs = PointFingerprint::compute(
+                &[plan.deck.clone(), path.to_owned()],
+                &[],
+                "",
+                0.,
+                &BTreeMap::new(),
+            )?;
+            if inputs.input_hashes()[1].1 != hex(&sha256_bytes(src.as_bytes())) {
+                return Err("center objectives changed during load".into());
+            }
+            Ok((plan, inputs))
+        };
+        let (plan, inputs) = load().map_err(|e| {
+            eprintln!("{}: {e}", path.display());
+            Failure::DeckInput
+        })?;
+        // Check optional file pins and recheck both inputs before publishing.
+        // Freeze the effective objectives so scheduling alone never changes JSON.
+        for (pin, (_, actual)) in [&f.deck_sha256, &f.spec_sha256]
+            .into_iter()
+            .zip(inputs.input_hashes())
+        {
+            if !pin.is_empty() && !pin.eq_ignore_ascii_case(actual) {
+                return Err(Failure::Freeze);
+            }
+        }
+        let mut frozen = f.clone();
+        frozen.deck_sha256.clone_from(&inputs.input_hashes()[0].1);
+        frozen.spec_sha256 = hex(&sha256_bytes(plan.description().as_bytes()));
+        let probes = plan
+            .specs
+            .iter()
+            .map(|s| s.metric.as_str())
+            .filter(|s| s.starts_with("v(") || s.starts_with("i("))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut runner = Runner {
+            zams,
+            f: &frozen,
+            plan: &plan,
+            probes,
+            used: 0,
+        };
+        let report = runner.optimize().map_err(|why| match why {
+            Failure::NonFinite => Failure::DeckUnresolved,
+            Failure::SolverFailures => Failure::DeckSolve,
+            _ => why,
+        })?;
+        inputs
+            .verify_inputs_unchanged()
+            .map_err(|_| Failure::Freeze)?;
+        Ok(report)
+    }
+}
+
+// The study parser passes only a frozen model to the library. Resolve an
+// explicit deck reference only for the study center command. Library callers
+// supply the executable and both paths directly through run_deck.
+pub(super) fn referenced(
+    stepper: &super::TrustRegionStepper,
+    surfaces: &[CenterSurface],
+) -> Option<Result<super::CenterReport, Failure>> {
+    // Only the complete, zero-valued reference shape opts in. A legacy
+    // linearized surface may have an arbitrary label, even a deck: prefix.
+    let [s] = surfaces else { return None };
+    let reference = s.spec_name.strip_prefix("deck:")?;
+    if s.surface_id != 0 || s.beta != 0. || s.gradient.iter().any(|&x| x != 0.) {
+        return None;
+    }
+    let mut args = std::env::args_os().skip(1).filter(|a| a != "--json");
+    if args.next()? != "study" || args.next()? != "center" {
+        return None;
+    }
+    if reference.is_empty() {
+        return Some(Err(Failure::DeckInput));
+    }
+    let plan = PathBuf::from(args.next()?);
+    let path = plan.parent()?.join(reference);
+    let output = args
+        .find(|s| s == "--out")
+        .and_then(|_| args.next())
+        .map(PathBuf::from);
+    Some(
+        std::env::current_exe()
+            .map_err(|_| Failure::DeckSolve)
+            .and_then(|exe| stepper.run_file(&exe, &path, output.as_deref())),
+    )
+}
