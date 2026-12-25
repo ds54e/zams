@@ -2,6 +2,15 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.35.0] - 2026-12-25
+
+- **Post-layout transients.** On the SKY130 11-bit SAR ADC Full-RC extraction, median wall time fell from 24.61 s to 20.46 s for `ax` (−16.9%) and from 11.04 s to 9.53 s for `mx` (−13.7%). With 8 threads per simulator on AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5), speedups over ngspice-47 KLU were 5.80× and 12.44×. C-only took 65.19 s (5.51×) and 25.46 s (14.12×). Both presets matched all sampled codes. See the [measurements and waveform errors](docs/benchmarks.md#v0350-sky130-11-bit-sar-adc).
+- **Solver changes.** OSDI uses more workers for large device banks and preserves eligible tangents across rollback. Passive Schur blocks compile in parallel and use a division-free residual screen and compensated Dekker products. The `ax` solver fuses charge and history work and parallelizes LTE checks. Compact and Helix LU use checked narrow indices. Rail-less LDL uses GTH compensation and reuses pivot reciprocals. Regenerate reduced-Newton checkpoints after upgrading.
+- **Inputs and models.** Analog checkpoints validate numerical state and share a read/write size bound. `EXP` tails, FIFO handling, parameter tables, Verilog-A integer powers and signed-zero derivatives have new regression coverage. Spectre translation corrects `mos1` defaults and junction areas, `bsource` expressions, BSIM-CMG model values and batch controls.
+- **RF and noise.** Harmonic balance and PNoise preserve pinned hubs and check AC-coupled stages. Zams rechecks 64-port passivity, preserves dispersive RLGC jumps and scales VBIC 1.3 and PSP103 noise for parallel devices.
+- **SPICE and studies.** Corrections cover study ordering, `.meas` and `.control`, globals, signed powers, dependent sweeps, behavioral storage multiplicity, diode tunnelling and flicker noise, JFET and capacitor startup, `W` switch scaling and `.options res2dw=1`.
+- **Verification.** The [release notes](.github/release-notes/v0.35.0.md) cover at least 41 confirmed fixes and 146 new regression tests. Zams v0.35.0 passed at least 4,718 workspace and integration tests per profile (dev and `--release`). All 28,940 decks passed across 27,500 metamorphic checks and 1,440 ngspice-47 differential comparisons.
+
 ## [0.34.0] - 2026-12-25
 
 - **PassiveSchur reduced-Newton unlatch (Wave 1).** The `PBORDER4` policy reuses cached factors for up to two steps of compensated FP64 interior refinement. If a frozen endpoint fails to expand, Zams restores the previous iterate and retries with the live tangent. The residual and failure limits stay unchanged.

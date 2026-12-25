@@ -90,20 +90,16 @@ See the [release notes](../.github/release-notes/v0.34.0.md) and [equal-thread S
   reports recoveries and the first failure that disables reduced Newton.
   `RESIDUAL_TAU = 256 * eps` and `REDUCED_FAILURE_LIMIT = 2` stay unchanged.
 
-## v0.35.0
+## Release v0.35.0
 
-**Full-RC post-layout CPU transient acceleration** covers both the `ax` and `mx`
-presets with deterministic 0-ULP FP64 results. Work targets:
+The [equal-thread SAR ADC measurements](benchmarks.md#v0350-sky130-11-bit-sar-adc)
+compare Full-RC and C-only transients with ngspice-47 on AWS EC2 `c8a.2xlarge`.
+Both `ax` and `mx` matched all sampled ADC codes. The guide reports edge errors
+and waveform RMSE separately for each preset.
 
-- reuse of Schur and boundary solves
-- OSDI device evaluation
-- assembly and bookkeeping overhead
-- startup cost
-
-Promotion is gated by signoff. Each change must hold ADC codes, edge timing and RMSE
-against a tight-`reltol` reference, with 0-ULP parity across thread counts and
-checkpoint/restart. All of these runs use one benchmark host, AWS EC2 `C8a` (AMD EPYC Zen 5).
-Updated numbers appear in [benchmark evidence](benchmarks.md) only after every gate passes.
+- OSDI uses the available workers for large device banks and retains valid tangents across rollback.
+- Passive Schur blocks compile in parallel. The solver reduces work in refinement, sparse LU, rail-less LDL, charge accumulation and time-step control.
+- The [release notes](../.github/release-notes/v0.35.0.md) cover checkpoint compatibility and corrections to SPICE, Spectre, Verilog-A, RF, noise and device models.
 
 ## v0.36.0
 

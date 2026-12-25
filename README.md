@@ -13,18 +13,18 @@
 - **Analog meets digital.** Co-simulate SystemVerilog or Veryl controllers with transistor-level circuits.
 - **Fits your workflow.** Draw in Xschem, view waveforms in GTKWave or Surfer, and run RF and Monte Carlo analyses.
 
-Zams v0.34.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+Zams v0.35.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
 ## Benchmarks
 
-**SKY130 11-bit SAR ADC** on one AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5, CPU only). Zams v0.34.0 and ngspice-47 KLU each used 8 threads at `reltol=1e-4`. Wall times are medians of 3 unprofiled runs per case (2 for C-only ngspice).
+**SKY130 11-bit SAR ADC** on one AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5, CPU only). Zams v0.35.0 and ngspice-47 KLU each used 8 threads at `reltol=1e-4`. Wall times are medians of 3 unprofiled runs per case (2 for C-only ngspice).
 
 | Extraction | Preset | ngspice-47 KLU (8T) | Zams (8T) | Speedup | Codes | `v(dv)` edge error | RMSE |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Full-RC PEX | `ax` | 117.82 s | 24.61 s | **4.79×** | 947 (exact) | −4.24 ps | 0.988 mV |
-| Full-RC PEX | `mx` | 117.82 s | 11.04 s | **10.68×** | 947 (exact) | −209.20 ps | 43.01 mV |
-| C-only PEX | `ax` | 355.06 s | 70.91 s | **5.01×** | 5/5 exact | — | 2.254 mV |
-| C-only PEX | `mx` | 355.06 s | 27.12 s | **13.09×** | 5/5 exact | — | 54.94 mV |
+| Full-RC PEX | `ax` | 118.62 s | 20.46 s | **5.80×** | 947 (exact) | −3.60 ps | 0.837 mV |
+| Full-RC PEX | `mx` | 118.62 s | 9.53 s | **12.44×** | 947 (exact) | −209.20 ps | 43.01 mV |
+| C-only PEX | `ax` | 359.53 s | 65.19 s | **5.51×** | 5/5 exact | — | 2.385 mV |
+| C-only PEX | `mx` | 359.53 s | 25.46 s | **14.12×** | 5/5 exact | — | 54.94 mV |
 
 `mx` relaxes time stepping for speed, and results vary by circuit (see [detailed benchmark evidence](docs/benchmarks.md) and the [sealed v0.6.0 report](docs/status.md)).
 

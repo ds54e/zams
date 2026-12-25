@@ -6,7 +6,7 @@ if [[ -n ${CARGO_TARGET_DIR:-} && $CARGO_TARGET_DIR != /* ]]; then
   export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"
 fi
 
-version=0.34.0
+version=0.35.0
 
 # The public export checks the same pinned version without a live bundle.
 release_target() {
@@ -120,9 +120,10 @@ if result.returncode or result.stderr or result.stdout != f"zams {sys.argv[2]}\n
 PY
 
 export ZAMS_OSDI_DIR="$bundle"
-cargo test --offline --locked --release -p zams-cli \
-  --test workflow --test silicon_corpus -- --ignored --test-threads=2
-cargo test --offline --locked --release -p zams-cli --test pdk_certification -- --test-threads=4
+cargo test --offline --locked --release -p zams-cli --test workflow -- --ignored --test-threads=2
+# The silicon corpus and certification tests share the consolidated PDK target.
+cargo test --offline --locked --release -p zams-cli --test suite_l6_pdk silicon_corpus:: -- --ignored --test-threads=2
+cargo test --offline --locked --release -p zams-cli --test suite_l6_pdk pdk_certification:: -- --test-threads=4
 ./scripts/zams-bench.sh --verify
 
 echo "v$version release gate passed"

@@ -1,8 +1,89 @@
 # Benchmark evidence
 
-Use [benchmarks.json](benchmarks.json) for the individual AWS measurements (`aws_sar_adc`). The top-level `version` and `baseline` identify the historical release comparisons. When quoting a speedup, include the circuit, versions, preset, thread counts and run counts.
+[benchmarks.json](benchmarks.json) records the current AWS measurements under `aws_sar_adc` and the previous run under `aws_sar_adc_v0340`. The top-level `version` and `baseline` identify the older release comparisons. When quoting a speedup, include the circuit, versions, preset, thread counts and run counts.
 
-## v0.34.0 SKY130 11-bit SAR ADC
+## v0.35.0 SKY130 11-bit SAR ADC
+
+Zams v0.35.0 (`--release`, thin LTO) and ngspice-47 KLU ran on the same AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5, CPU only). Each simulator used 8 threads at `reltol=1e-4`. Wall times are medians of 3 unprofiled runs per case (2 for C-only ngspice). Speedup is the ngspice median divided by the Zams median for the same extraction.
+
+- **Full-RC PEX** has 23,742 nodes and 606 BSIM4 OSDI devices. Both presets ran for 200 ns with `--step-ladder on` and matched code 947.
+- **C-only PEX** covers 4 conversions over 976.6 ns. Both presets matched all five sampled codes `[951, 1093, 1231, 1364, 1487]`.
+
+| Extraction | Preset | ngspice-47 KLU (8T) | Zams (8T) | Speedup | Codes | `v(dv)` edge error | RMSE |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full-RC PEX | `ax` | 118.62 s | 20.46 s | **5.80×** | 947 (exact) | −3.60 ps | 0.837 mV |
+| Full-RC PEX | `mx` | 118.62 s | 9.53 s | **12.44×** | 947 (exact) | −209.20 ps | 43.01 mV |
+| C-only PEX | `ax` | 359.53 s | 65.19 s | **5.51×** | 5/5 exact | — | 2.385 mV |
+| C-only PEX | `mx` | 359.53 s | 25.46 s | **14.12×** | 5/5 exact | — | 54.94 mV |
+
+The measured v0.35.0 release candidate was commit `7ab0633d`. Its binary still reported `zams 0.34.0` before the release version change. Both input decks are external.
+
+A negative error means the Zams `v(dv)` edge arrived before the ngspice edge. The C-only run has five edges, listed individually below. The `mx` preset relaxes time stepping for speed. Matching ADC codes can hide differences in edge timing and waveform RMSE.
+
+### Wall time since v0.34.0
+
+The percentage changes use the displayed two-decimal Zams medians. The speedups above use the unrounded medians from the same run as the ngspice reference.
+
+| Extraction | Preset | v0.34.0 | v0.35.0 | Change |
+| --- | --- | ---: | ---: | ---: |
+| Full-RC PEX | `ax` | 24.61 s | 20.46 s | −16.9% |
+| Full-RC PEX | `mx` | 11.04 s | 9.53 s | −13.7% |
+| C-only PEX | `ax` | 70.91 s | 65.19 s | −8.1% |
+| C-only PEX | `mx` | 27.12 s | 25.46 s | −6.1% |
+
+### PassiveSchur recovery
+
+All four separate `--profile` runs recorded `reduced_newton_active=true` and `condense_fallbacks=0`. On Full-RC, both presets recovered every interior solve that needed refinement. The C-only runs needed none. Profiled times include instrumentation overhead and are excluded from the speedups.
+
+| Extraction | Preset | Profiled transient | Interior solves recovered / attempted | Trajectory hash |
+| --- | --- | ---: | ---: | --- |
+| Full-RC PEX | `ax` | 19.91 s | 16015/16015 | `a125a4d80041080d` |
+| Full-RC PEX | `mx` | 7.89 s | 5482/5482 | `a51e0874d26b9c74` |
+| C-only PEX | `ax` | 66.63 s | 0/0 | `a3a546fbb04d2464` |
+| C-only PEX | `mx` | 23.48 s | 0/0 | `8adea95463aa51b6` |
+
+<details>
+<summary>Individual wall times, profiles and waveform measurements at recorded precision</summary>
+
+| Extraction | Simulator | Wall times (s) | Median (s) | Speedup |
+| --- | --- | --- | ---: | ---: |
+| Full-RC | ngspice | 117.764227215, 118.62200019, 121.03170307299996 | 118.62200019 | Reference |
+| Full-RC | ax | 20.65815129500004, 20.455697163999957, 20.457399789999954 | 20.457399789999954 | 5.798488635294948× |
+| Full-RC | mx | 9.483994478, 9.58399813899996, 9.53227630299989 | 9.53227630299989 | 12.444246937394023× |
+| C-only | ngspice | 362.094405122, 356.95617757900004 | 359.5252913505 | Reference |
+| C-only | ax | 65.19217620699987, 65.13951426199992, 65.58734663600012 | 65.19217620699987 | 5.514853350023569× |
+| C-only | mx | 25.462941726999816, 25.764714671999627, 24.911594328999854 | 25.462941726999816 | 14.119550490479062× |
+
+| Extraction | Preset | Profiled wall (s) | Profiled transient (s) | RMSE (mV) |
+| --- | --- | ---: | ---: | ---: |
+| Full-RC | ax | 22.16036107299999 | 19.910030094 | 0.8368520004770922 |
+| Full-RC | mx | 10.083614847000035 | 7.892654935 | 43.009087125512266 |
+| C-only | ax | 68.54887810199989 | 66.626381868 | 2.3847106469162975 |
+| C-only | mx | 26.014808705999712 | 23.484785333 | 54.93569403307666 |
+
+The following stage times are in seconds and account for part of the profiled transient.
+
+| Extraction | Preset | Evaluation | Assembly | Refactor | Solve | LTE | Other |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full-RC | ax | 8.380996 | 1.395014078 | 1.10368681 | 1.678139097 | 0.863498107 | 5.949834342 |
+| Full-RC | mx | 2.957474505 | 1.146071819 | 0.342753698 | 0.587960021 | 0.302183639 | 2.309867427 |
+| C-only | ax | 34.891938402 | 2.764461186 | 4.763512661 | 6.769762269 | 2.581585004 | 12.4677263 |
+| C-only | mx | 12.004843432 | 1.311019007 | 1.515385734 | 2.555875872 | 0.890027719 | 4.242146556 |
+
+| Extraction | Code | ngspice edge (ns) | ax edge (ns) | ax error (ps) | mx edge (ns) | mx error (ps) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full-RC | 947 | 186.40199974795226 | 186.39840173940127 | −3.598008551011482 | 186.19279498855192 | −209.20475940034552 |
+| C-only | 951 | 186.33667240573294 | 186.3263326233468 | −10.33978238617209 | 186.0314538562743 | −305.21854945862464 |
+| C-only | 1093 | 381.9246839870423 | 381.92806397640663 | 3.3799893643685675 | 381.66989339571523 | −254.7905913270186 |
+| C-only | 1231 | 576.8878830881554 | 576.8780694982221 | −9.813589933269744 | 576.6996378308681 | −188.24525728725376 |
+| C-only | 1364 | 772.3347846331791 | 772.3344856101826 | −0.2990229965468309 | 772.1231199621146 | −211.6646710644739 |
+| C-only | 1487 | 967.4504676719426 | 967.4427903818988 | −7.677290043776717 | 967.1628441019661 | −287.62356997642894 |
+
+</details>
+
+## Historical results
+
+### v0.34.0 SKY130 11-bit SAR ADC
 
 Zams v0.34.0 (`--release`, thin LTO) and ngspice-47 KLU ran on the same AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5, CPU only). Each simulator used 8 threads at `reltol=1e-4`. Wall times are medians of 3 unprofiled runs per case (2 for C-only ngspice). Speedup is the ngspice median divided by the Zams median for the same extraction.
 
@@ -18,7 +99,7 @@ Zams v0.34.0 (`--release`, thin LTO) and ngspice-47 KLU ran on the same AWS EC2 
 
 Waveform errors use ngspice as the reference. A negative edge error means the Zams edge arrived earlier. No edge measurement was reported for C-only. The `mx` preset relaxes time stepping for speed. Even when codes agree, check edge timing and RMSE against your circuit's limits.
 
-### PassiveSchur recovery
+#### PassiveSchur recovery
 
 On Full-RC, PassiveSchur recovered 100% of the interior solves that needed refinement with both presets. The `ax` profile also recorded `reduced_newton_active=true` and `condense_fallbacks=0`. The `PBORDER4` policy allows up to two compensated FP64 refinement steps and retries a failed frozen endpoint with the live tangent.
 
@@ -51,8 +132,6 @@ The following transient times come from separate `--profile` runs. Profiling add
 | C-only | mx | 26.66 | — | 54.935694033 |
 
 </details>
-
-## Historical results
 
 ### v0.32.0 post-layout transients
 

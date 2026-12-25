@@ -282,6 +282,10 @@ impl DeviceEval for TypedDevice {
         true
     }
 
+    fn has_constant_jacobian(&self) -> bool {
+        !self.has_delay && self.ir.has_constant_jacobian()
+    }
+
     fn soa_time_resolved(&self) -> bool {
         // A smooth terminal ramp can drive a narrow peak through a nonlinear
         // typed law. Its input mesh gives no bound on the output peak width.
@@ -429,7 +433,9 @@ mod tests {
         let mut b = CircuitBuilder::new();
         let p = b.node("p");
         b.capacitor(p, GROUND, C);
-        b.device(Box::new(TypedDevice::new(Arc::new(ir), vec![p]).unwrap()));
+        let device = TypedDevice::new(Arc::new(ir), vec![p]).unwrap();
+        assert!(device.has_constant_jacobian());
+        b.device(Box::new(device));
         let config = Config {
             method: Method::SpiceTrap,
             white_noise_seed: Some(12345),
@@ -494,7 +500,9 @@ mod tests {
         .unwrap();
         let mut b = CircuitBuilder::new();
         let p = b.node("p");
-        b.device(Box::new(TypedDevice::new(Arc::new(ir), vec![p]).unwrap()));
+        let device = TypedDevice::new(Arc::new(ir), vec![p]).unwrap();
+        assert!(!device.has_constant_jacobian());
+        b.device(Box::new(device));
         let mut sim = Simulator::new(b.build().unwrap(), Default::default(), vec![], true).unwrap();
         let error = AdjointTape::record(&mut sim, 1e-9).err().unwrap();
         assert!(error.to_string().contains("ADJOINT"));
@@ -635,6 +643,7 @@ mod tests {
         .unwrap();
         assert_eq!(ir.nodes(), ["p", "n", "s"]);
         let device = TypedDevice::new(Arc::new(ir), vec![Node(7), Node(1), Node(4)]).unwrap();
+        assert!(!device.has_constant_jacobian());
         assert_eq!(device.nodes(), [Node(7), Node(1), Node(4), GROUND]);
         assert!(!device.charge_entry(2, 2));
         assert!(!device.charge_entry(0, 3));

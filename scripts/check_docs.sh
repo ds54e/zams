@@ -69,6 +69,14 @@ external = sorted(re.search(r'^name = "([^"]+)"', pkg, re.M)[1]
 if len(lock.splitlines()) != 65 or not lock.endswith("\n") or external != ["cfg-if", "libloading", "windows-link"]:
     fail(f"Cargo.lock must have 65 lines and only cfg-if, libloading, windows-link (got {external})")
 
+# Check Zams package pins without changing independent bridge or dependency versions.
+for path in ("Cargo.lock", "tests_icarus_vpi/solver_bridge/Cargo.lock",
+             "tools/zams-cosim-celox/Cargo.lock", "tools/zams-cosim-runner-core/Cargo.lock",
+             "tools/zams-cosim-veryl/Cargo.lock"):
+    versions = re.findall(r'^name = "zams-[^"]+"\nversion = "([^"]+)"', read(path), re.M)
+    if set(versions) != {ver}:
+        fail(f"{path}: expected Zams package versions {ver}, got {versions}")
+
 # README.md parity
 readme = open("README.md", encoding="utf-8").read()
 if f"Zams v{ver} is pre-1.0." not in readme:
@@ -82,15 +90,12 @@ if "developed in the open" in readme.lower():
 if "1.100+" in readme:
     fail("README.md contains unsupported '1.100+' MSRV claim")
 
-# setup-zams/action.yml and public-ci.yml parity
-action_yml = open(".github/actions/setup-zams/action.yml", encoding="utf-8").read()
-if f"v{ver}" not in action_yml:
-    fail(f".github/actions/setup-zams/action.yml missing v{ver} example")
+# Check the version printed on each CI platform.
 public_ci_path = ".github/workflows/public-ci.yml"
 if os.path.exists(public_ci_path):
     public_ci = open(public_ci_path, encoding="utf-8").read()
     expected_ver_check = f'"zams {ver}"'
-    if public_ci.count(expected_ver_check) < 3:
+    if public_ci.count(expected_ver_check) < 4:
         fail(f"{public_ci_path} must verify {expected_ver_check} across Linux and Windows release smoke checks")
     stale_ver_checks = [m for m in re.findall(r'"zams ([0-9]+\.[0-9]+\.[0-9]+)"', public_ci) if m != ver]
     if stale_ver_checks:
@@ -99,8 +104,12 @@ if os.path.exists(public_ci_path):
 # Match each release pin exactly, including both examples and defaults.
 pins = {
     "scripts/check_release.sh": (r"^[ \t]*version=(.*)$", [ver]),
+    ".github/actions/setup-zams/action.yml": (r"v\d+\.\d+\.\d+", [f"v{ver}"] * 2),
+    ".github/workflows/release.yml": (r'Expected a release tag such as (\S+) or (\S+)"',
+                                      [(f"v{ver}", f"v{ver}-rc.1")]),
     ".github/workflows/osdi-archive.yml": (r"^ +default: (v\S+)$", [f"v{ver}"]),
     "scripts/build_osdi_archive.py": (r'--version(?: |", default=")([^"\s]+)', [f"v{ver}"] * 2),
+    "scripts/tests/test_build_osdi_archive.py": (r"v\d+\.\d+\.\d+", [f"v{ver}"] * 4),
     "docs/cosim.md": (r"(?:setup-zams@|^ +version: )(\S+)", [f"v{ver}"] * 2),
 }
 for runner in ("celox", "runner-core", "veryl"):
@@ -121,11 +130,11 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
+0.35.0 0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
 if REQUIRED != set(headings) or len(re.findall(r"^## ", changelog, re.M)) != len(headings):
-    fail("expected all 40 releases through 0.34.0 and only stable CHANGELOG headings")
+    fail("expected all 41 releases through 0.35.0 and only stable CHANGELOG headings")
 for banned_cl in ("v0.3.0 (draft)", "in preparation", "still report 0.2.0"):
     if banned_cl in changelog or banned_cl in readme:
         fail(f"Stale draft phrase found in README/CHANGELOG: {banned_cl!r}")
@@ -461,10 +470,10 @@ def ratio(value, baseline, elapsed):
 def duration(t):
     return f"{t:.3f} s" if t >= 1 else f"{t*1000:.2f} ms"
 
-def require_row(cells, section=bench):
+def require_row(cells, section=bench, page="docs/benchmarks.md"):
     row = "| " + " | ".join(cells) + " |"
     if row not in section.splitlines():
-        fail(f"benchmarks.md expected {row}")
+        fail(f"{page} expected {row}")
 
 def benchmark_section(page, heading):
     _, found, rest = docs[page].partition(f"\n{heading}\n")
@@ -476,76 +485,144 @@ def table_rows(section):
     return [[c.strip() for c in line.replace("**", "").replace("`", "").split("|")[1:-1]]
             for line in section.splitlines() if line.startswith("|") and not line.startswith("| ---")]
 
-# Only unprofiled, equal-thread wall medians enter the AWS comparison.
-aws = data["aws_sar_adc"]
-if (aws["version"] != ver or aws["threads"] != {"zams": 8, "ngspice": 8}
-        or aws["wall_statistic"] != "unprofiled median" or not aws["cpu_only"]
-        or aws["instance"] != "c8a.2xlarge" or aws["reference"] != "ngspice-47 KLU"):
-    fail("AWS SAR ADC release, host or timing method mismatch")
-evidence = benchmark_section("docs/benchmarks.md", f"## v{ver} {aws['circuit']}")
-full, cap = aws["full_rc"], aws["c_only"]
-for value in (aws["build"], f"{aws['lto']} LTO", f"{full['nodes']:,} nodes",
-              f"{full['bsim4_osdi_devices']} BSIM4 OSDI devices", f"{full['duration_ns']} ns",
-              f"--step-ladder {full['step_ladder']}", f"{cap['conversions']} conversions",
-              f"{cap['duration_ns']} ns", str(cap["ngspice"]["codes"]),
-              "reduced_newton_active=true", "condense_fallbacks=0"):
-    if value not in evidence:
-        fail(f"docs/benchmarks.md missing AWS measurement condition {value}")
-
-def wall_median(label, name, run, count):
+# The v0.34.0 tables recorded wall times and speedups to nine decimal places.
+# For the current release keep the full measurements, including all five C-only edges.
+def wall_median(label, name, run, count, evidence, historical, reference=None):
     times, median = run["wall_runs_s"], run["wall_median_s"]
-    if (len(times) != count or not all(0 < t < math.inf for t in times)
-            or median != round(statistics.median(times), 9)):
+
+    def recorded(value):
+        return round(value, 9) if historical else value
+
+    precision = ".9f" if historical else ""
+    if (len(times) != count or not all(0 < t < math.inf and t == recorded(t) for t in times)
+            or median != recorded(statistics.median(times))):
         fail(f"{label} {name}: incorrect wall runs or median")
-    speedup = "Reference" if name == "ngspice" else f"{run['wall_speedup']:.9f}×"
-    require_row([label, name, ", ".join(f"{t:.9f}" for t in times), f"{median:.9f}", speedup], evidence)
+    speedup = "Reference"
+    if reference is not None:
+        if run["wall_speedup"] != recorded(reference / median):
+            fail(f"{label} {name}: incorrect wall speedup")
+        speedup = format(run["wall_speedup"], precision) + "×"
+    runs = ", ".join(format(t, precision) for t in times)
+    require_row([label, name, runs, format(median, precision), speedup], evidence)
     return median
 
-overview = [["Extraction", "Preset", "ngspice-47 KLU (8T)", "Zams (8T)", "Speedup", "Codes",
-             "v(dv) edge error", "RMSE"]]
-for label, deck, count, codes in (("Full-RC", full, 3, [947]),
-                                  ("C-only", cap, 2, [951, 1093, 1231, 1364, 1487])):
-    if deck["ngspice"]["codes"] != codes or [r["preset"] for r in deck["runs"]] != ["ax", "mx"]:
-        fail(f"{label}: incorrect reference codes or presets")
-    reference = wall_median(label, "ngspice", deck["ngspice"], count)
-    for r in deck["runs"]:
-        preset = r["preset"]
-        wall = wall_median(label, preset, r, 3)
-        if r["wall_speedup"] != round(reference / wall, 9) or r["codes"] != codes:
-            fail(f"{label} {preset}: incorrect wall speedup or ADC codes")
-        tran, edge, rmse = r["profiled_tran_s"], r["edge_error_ps"], r["rmse_mv"]
-        if (not 0 < tran < math.inf or not 0 <= rmse < math.inf
-                or not re.fullmatch("[0-9a-f]{16}", r["trajectory_hash"])
-                or (edge is None) != (deck is cap) or (edge is not None and not math.isfinite(edge))):
-            fail(f"{label} {preset}: invalid profile or waveform evidence")
-        recovered = "—"
-        if deck is full:
-            attempts, successes = r["interior_refine_attempts"], r["interior_refine_recovered"]
-            if attempts <= 0 or successes != attempts:
-                fail(f"{label} {preset}: incomplete reduced-Newton recovery")
-            recovered = f"{successes}/{attempts}"
-            # Only the ax profile supplied the active flag and fallback count.
-            expected = (True, 0) if preset == "ax" else (None, None)
-            if (r["reduced_newton_active"], r["condense_fallbacks"]) != expected:
-                fail(f"{label} {preset}: wrong reduced-Newton profile flags")
-        require_row([label + " PEX", f"`{preset}`", f"{tran:.2f} s", recovered,
-                     f"`{r['trajectory_hash']}`"], evidence)
+def check_edges(label, deck, codes, evidence):
+    reference = deck["ngspice"]["dv_edges_ns"]
+    rows = [[label, str(code), str(t)] for code, t in zip(codes, reference)]
+    for run in [deck["ngspice"], *deck["runs"]]:
+        times = run["dv_edges_ns"]
+        if (len(times) != len(codes) or not all(0 < t < deck["duration_ns"] for t in times)
+                or any(a >= b for a, b in zip(times, times[1:]))):
+            fail(f"{label}: invalid v(dv) edge times")
+        if run is deck["ngspice"]:
+            continue
+        errors = [run["edge_error_ps"]] if len(codes) == 1 else run["edge_errors_ps"]
+        if len(errors) != len(codes):
+            fail(f"{label}: incorrect v(dv) edge count")
+        for row, t, ref, delta in zip(rows, times, reference, errors):
+            # The edge times were converted to ns separately from the subtraction.
+            if not math.isclose(delta, (t - ref) * 1000, rel_tol=0, abs_tol=1e-9):
+                fail(f"{label} {run['preset']}: wrong edge error for code {row[1]}")
+            row.extend([str(t), str(delta).replace("-", "−")])
+    for row in rows:
+        require_row(row, evidence)
+
+def check_profile(label, run, evidence, historical):
+    preset = run["preset"]
+    tran, edge, rmse = run["profiled_tran_s"], run["edge_error_ps"], run["rmse_mv"]
+    full = label == "Full-RC"
+    if (not 0 < tran < math.inf or not 0 <= rmse < math.inf
+            or not re.fullmatch("[0-9a-f]{16}", run["trajectory_hash"])
+            or (edge is not None) != full or (full and not math.isfinite(edge))):
+        fail(f"{label} {preset}: invalid profile or waveform evidence")
+    recovered = "—"
+    if full or not historical:
+        attempts, successes = run["interior_refine_attempts"], run["interior_refine_recovered"]
+        if successes != attempts or (full and attempts <= 0) or (not full and attempts != 0):
+            fail(f"{label} {preset}: unexpected reduced-Newton recovery")
+        recovered = f"{successes}/{attempts}"
+        # The older Full-RC mx profile did not report these two counters.
+        expected = (None, None) if historical and preset == "mx" else (True, 0)
+        if (run["reduced_newton_active"], run["condense_fallbacks"]) != expected:
+            fail(f"{label} {preset}: wrong reduced-Newton profile flags")
+    require_row([label + " PEX", f"`{preset}`", f"{tran:.2f} s", recovered,
+                 f"`{run['trajectory_hash']}`"], evidence)
+    if historical:
         require_row([label, preset, str(tran), "—" if edge is None else f"{edge:.9f}".replace("-", "−"),
                      f"{rmse:.9f}"], evidence)
-        overview.append([label + " PEX", preset, f"{reference:.2f} s", f"{wall:.2f} s",
-                         f"{r['wall_speedup']:.2f}×", f"{codes[0]} (exact)" if deck is full else "5/5 exact",
-                         "—" if edge is None else f"{edge:.2f} ps".replace("-", "−"),
-                         f"{rmse:.3f} mV" if preset == "ax" else f"{rmse:.2f} mV"])
+    else:
+        wall = run["profiled_wall_s"]
+        stages = [run["breakdown"][key] for key in
+                  ("eval_s", "assembly_s", "refactor_s", "solve_s", "lte_s", "other_s")]
+        if not tran <= wall < math.inf or not all(0 <= t <= tran for t in stages):
+            fail(f"{label} {preset}: invalid profile timings")
+        require_row([label, preset, str(wall), str(tran), str(rmse)], evidence)
+        require_row([label, preset, *map(str, stages)], evidence)
 
-for page, summary in (("README.md", benchmark_section("README.md", "## Benchmarks")),
-                      ("docs/benchmarks.md", evidence.split("\n### ", 1)[0])):
-    if table_rows(summary) != overview:
-        fail(f"{page}: expected four equal-thread SAR ADC rows matching benchmarks.json")
-    for value in (f"Zams v{ver}", aws["circuit"], aws["platform"], aws["instance"], aws["cpu"],
-                  aws["architecture"], "CPU only", "8 threads", f"reltol={aws['reltol']}",
-                  "3 unprofiled runs per case (2 for C-only ngspice)"):
-        if value not in summary:
-            fail(f"{page}: missing AWS benchmark value {value}")
+def check_aws(aws, version, previous=None):
+    historical = previous is None
+    if (aws["version"] != version or aws["threads"] != {"zams": 8, "ngspice": 8}
+            or aws["wall_statistic"] != "unprofiled median" or not aws["cpu_only"]
+            or aws["instance"] != "c8a.2xlarge" or aws["reference"] != "ngspice-47 KLU"
+            or aws["reltol"] != "1e-4"):
+        fail("AWS SAR ADC release, host or timing method mismatch")
+    level = "###" if historical else "##"
+    evidence = benchmark_section("docs/benchmarks.md", f"{level} v{version} {aws['circuit']}")
+    full, cap = aws["full_rc"], aws["c_only"]
+    for value in (aws["build"], f"{aws['lto']} LTO", f"{full['nodes']:,} nodes",
+                  f"{full['bsim4_osdi_devices']} BSIM4 OSDI devices", f"{full['duration_ns']} ns",
+                  f"--step-ladder {full['step_ladder']}", f"{cap['conversions']} conversions",
+                  f"{cap['duration_ns']} ns", str(cap["ngspice"]["codes"]),
+                  "reduced_newton_active=true", "condense_fallbacks=0"):
+        if value not in evidence:
+            fail(f"docs/benchmarks.md missing AWS measurement condition {value}")
+    if not historical and (f"`{aws['source_commit']}`" not in evidence
+                           or f"`{aws['reported_version']}`" not in evidence):
+        fail("missing AWS release candidate provenance")
+
+    overview = [["Extraction", "Preset", "ngspice-47 KLU (8T)", "Zams (8T)", "Speedup", "Codes",
+                 "v(dv) edge error", "RMSE"]]
+    for label, key, count, codes in (("Full-RC", "full_rc", 3, [947]),
+                                     ("C-only", "c_only", 2, [951, 1093, 1231, 1364, 1487])):
+        deck = aws[key]
+        if deck["ngspice"]["codes"] != codes or [r["preset"] for r in deck["runs"]] != ["ax", "mx"]:
+            fail(f"{label}: incorrect reference codes or presets")
+        reference = wall_median(label, "ngspice", deck["ngspice"], count, evidence, historical)
+        for i, r in enumerate(deck["runs"]):
+            preset = r["preset"]
+            wall = wall_median(label, preset, r, 3, evidence, historical, reference)
+            if r["codes"] != codes:
+                fail(f"{label} {preset}: incorrect ADC codes")
+            check_profile(label, r, evidence, historical)
+            edge, rmse = r["edge_error_ps"], r["rmse_mv"]
+            overview.append([label + " PEX", preset, f"{reference:.2f} s", f"{wall:.2f} s",
+                             f"{r['wall_speedup']:.2f}×", f"{codes[0]} (exact)" if deck is full else "5/5 exact",
+                             "—" if edge is None else f"{edge:.2f} ps".replace("-", "−"),
+                             f"{rmse:.3f} mV" if preset == "ax" else f"{rmse:.2f} mV"])
+            if not historical:
+                old = previous[key]["runs"][i]["wall_median_s"]
+                change = 100 * (round(wall, 2) / round(old, 2) - 1)
+                comparison = [label + " PEX", f"`{preset}`", f"{old:.2f} s", f"{wall:.2f} s",
+                              f"{change:.1f}%".replace("-", "−")]
+                require_row(comparison, evidence)
+                require_row([*comparison, f"{reference:.2f} s", f"{r['wall_speedup']:.2f}×"], docs[notes], notes)
+        if not historical:
+            check_edges(label, deck, codes, evidence)
+
+    summaries = {"docs/benchmarks.md": evidence.split(f"\n{level}# ", 1)[0]}
+    if not historical:
+        summaries["README.md"] = benchmark_section("README.md", "## Benchmarks")
+    for page, summary in summaries.items():
+        if table_rows(summary) != overview:
+            fail(f"{page}: expected four equal-thread SAR ADC rows matching benchmarks.json")
+        for value in (f"Zams v{version}", aws["circuit"], aws["platform"], aws["instance"], aws["cpu"],
+                      aws["architecture"], "CPU only", "8 threads", f"reltol={aws['reltol']}",
+                      "3 unprofiled runs per case (2 for C-only ngspice)"):
+            if value not in summary:
+                fail(f"{page}: missing AWS benchmark value {value}")
+
+check_aws(data["aws_sar_adc_v0340"], "0.34.0")
+check_aws(data["aws_sar_adc"], ver, data["aws_sar_adc_v0340"])
 
 # Preserve the historical B01 and release comparison tables in the guide.
 for count, wall in ng.items():

@@ -66,9 +66,12 @@ impl LoadedDeck {
         // A matching model fingerprint cannot establish the CLI startup mode.
         let identity = self.startup_identity(circuit)?;
         if !context.starts_with(&identity) {
-            return Err(
-                "analog checkpoint startup mismatch (UIC, capacitor or JFET ic= binding)".into(),
-            );
+            let binding = if identity.starts_with(STARTUP_V3) || context.starts_with(STARTUP_V3) {
+                "UIC, capacitor or JFET ic= binding"
+            } else {
+                "UIC or capacitor ic= binding"
+            };
+            return Err(format!("analog checkpoint startup mismatch ({binding})").into());
         }
         Ok(context.split_off(identity.len()))
     }

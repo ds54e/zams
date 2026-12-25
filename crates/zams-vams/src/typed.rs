@@ -1012,6 +1012,25 @@ impl TypedAnalogIr {
         scaled
     }
 
+    /// Certify constant current slopes for memoryless laws made of fixed
+    /// gains and voltage differences. Noise powers have separate registers.
+    pub fn has_constant_jacobian(&self) -> bool {
+        if !self.capabilities().contains(Capabilities::MEMORYLESS) {
+            return false;
+        }
+        let scaled = self.scaled_operands();
+        self.contributions.iter().all(|row| {
+            let mut r = row.f;
+            while let Some((gain, arg)) = scaled[r] {
+                if !gain.is_finite() {
+                    return false;
+                }
+                r = arg;
+            }
+            matches!(self.ops[r].0, Op::Voltage(..) | Op::Constant(_))
+        })
+    }
+
     /// Move ordinary positive two-terminal capacitors into the solver's
     /// linear charge matrix. Leave controlled and nonlinear charges in the VM.
     pub fn extract_capacitors(&mut self, mut stamp: impl FnMut(Option<usize>, Option<usize>, f64)) {
