@@ -2782,12 +2782,47 @@ impl OsdiArena {
         Ok(())
     }
 
-    fn load_densities(&self, hz: f64, psd: &mut [f64], log_density: &mut Vec<f64>) -> Result<()> {
+    fn flow_noise_multiplier(&mut self) -> Result<f64> {
+        let desc = self.model();
+        if !desc
+            .noise_nodes
+            .iter()
+            .any(|&i| desc.node_class[i] == crate::SlotClass::Flow)
+            || !desc.params.contains_key("$mfactor")
+        {
+            return Ok(1.);
+        }
+        // Read the effective instance value, including aliases and model defaults.
+        // A model's own M or MULT can have entirely different noise equations.
+        let m = self.get_real_param(ParamScope::Instance, "$mfactor")?;
+        if !m.is_finite() || m <= 0. {
+            return Err(invalid(format!("invalid noise $mfactor {m}")));
+        }
+        Ok(m)
+    }
+
+    fn load_densities(
+        &mut self,
+        hz: f64,
+        psd: &mut [f64],
+        log_density: &mut Vec<f64>,
+    ) -> Result<()> {
+        let copies = self.flow_noise_multiplier()?;
+        self.load_scaled_densities(hz, psd, log_density, copies)
+    }
+
+    fn load_scaled_densities(
+        &self,
+        hz: f64,
+        psd: &mut [f64],
+        log_density: &mut Vec<f64>,
+        copies: f64,
+    ) -> Result<()> {
         self.load_native_densities(hz, psd, log_density)?;
+        let desc = self.model();
         for (source, p) in psd.iter_mut().enumerate() {
             // A typed power law can sign flicker with branch current.
             // A sampled spectrum without a law must itself be nonnegative.
-            let desc = self.model();
             if desc.load_noise_params.is_some()
                 && desc.noise.get(source).is_some_and(|entry| {
                     matches!(entry.transfer, crate::noise::NoiseTransfer::Flicker)
@@ -2798,6 +2833,28 @@ impl OsdiArena {
                 // Keep the native sign bit on zero for bitwise noise replay.
                 if *p < 0. {
                     *p = -*p;
+                }
+            }
+            if copies != 1. && *p > 0. {
+                use crate::SlotClass::Flow;
+                let pair = desc.noise_sources[source].1;
+                // Use descriptor rows before collapse. Only ground has no class.
+                let class = |n: u32| desc.node_class.get(n as usize).copied();
+                match (class(pair.node_1), class(pair.node_2)) {
+                    // OpenVAF stamps m times each KCL row and reports m*S for
+                    // every source. An unscaled flow equation instead describes
+                    // the mean of m independent drives, with PSD S/m. Correct
+                    // the shared drive once, preserving all coherent transfers.
+                    (Some(Flow), None | Some(Flow)) | (None, Some(Flow)) => {
+                        *p = *p / copies / copies;
+                    }
+                    // A single PSD cannot scale the two endpoints differently.
+                    (Some(Flow), _) | (_, Some(Flow)) => {
+                        return Err(OsdiError::UnsupportedFeature(format!(
+                            "noise source {source} mixes flow and potential rows with $mfactor"
+                        )));
+                    }
+                    _ => {}
                 }
             }
             if !p.is_finite() || *p < 0. {
@@ -2853,9 +2910,10 @@ impl OsdiArena {
                 self.eval(bias, 0., ANALYSIS_NOISE | CALC_NOISE)?;
                 drain_gate = self.drain_gate()?;
                 if !sources.is_empty() {
+                    let copies = self.flow_noise_multiplier()?;
                     let mut log_density = Vec::new();
                     for (&hz, block) in grid.iter().zip(densities.chunks_exact_mut(sources.len())) {
-                        self.load_densities(hz, block, &mut log_density)?;
+                        self.load_scaled_densities(hz, block, &mut log_density, copies)?;
                     }
                 }
                 Ok(())
@@ -3323,31 +3381,29 @@ impl OsdiArena {
             .is_some_and(|report| report.periodic_memoryless() && report.limiter_replays)
     }
 
+    // Reject unrelated fingers without walking each earlier arena. Collisions
+    // still require the complete bitwise comparison in same_finger.
+    fn finger_key(&self) -> u64 {
+        self.storage.values(self.input())[..self.active_nodes()]
+            .iter()
+            .fold(0, |key, v| key ^ v.to_bits())
+    }
+
     // One V1 call fixes the descriptor, evaluation flags, time, gmin,
     // nominal temperature and tolerances. The card also fixes setup gmin.
     fn same_finger(&self, other: &Self, anchor: Buffer) -> bool {
-        let bits = |v: &f64| v.to_bits();
         Arc::ptr_eq(&self.configured_model, &other.configured_model)
+            && self.replayable_finger()
             && other.replayable_finger()
             && self.active_nodes == other.active_nodes
-            && self.storage.values(self.input())[..self.active_nodes()]
-                .iter()
-                .map(bits)
-                .eq(other.storage.values(other.input())[..other.active_nodes()]
-                    .iter()
-                    .map(bits))
-            && self
-                .state_values()
-                .iter()
-                .map(bits)
-                .eq(other.state_values().iter().map(bits))
+            && same_state(
+                &self.storage.values(self.input())[..self.active_nodes()],
+                &other.storage.values(other.input())[..other.active_nodes()],
+            )
+            && same_state(self.state_values(), other.state_values())
             && self.same_instance_setup(other)
             && (anchor.len == 0
-                || self.storage.values(anchor).iter().map(bits).eq(other
-                    .storage
-                    .values(anchor)
-                    .iter()
-                    .map(bits)))
+                || same_state(self.storage.values(anchor), other.storage.values(anchor)))
     }
 
     // The source has already committed its next state. Keep this finger's
@@ -3644,6 +3700,7 @@ impl OsdiArena {
             lanes: [BatchLane; OsdiArena::BATCH_WIDTH],
             hot_entries: [*mut MxHot; OsdiArena::BATCH_WIDTH],
             leaders: [usize; OsdiArena::BATCH_WIDTH],
+            finger_keys: [u64; OsdiArena::BATCH_WIDTH],
         }
         enum Work {
             Native(usize),
@@ -3751,15 +3808,20 @@ impl OsdiArena {
                     }
                 }
                 let batch = native.get_or_insert_with(NativeBatch::default);
-                if replay
-                    && a.replayable_finger()
-                    && let Some(lane) = batch.leaders[..distinct]
+                if replay {
+                    let key = a.finger_key();
+                    if let Some(lane) = batch.finger_keys[..distinct]
                         .iter()
-                        .position(|&j| a.same_finger(run[j].as_ref().unwrap().1, compare))
-                {
-                    a.clear_input_suffix();
-                    run[pos] = Some((i, a, Work::Native(lane)));
-                    continue;
+                        .zip(&batch.leaders)
+                        .position(|(&k, &j)| {
+                            k == key && a.same_finger(run[j].as_ref().unwrap().1, compare)
+                        })
+                    {
+                        a.clear_input_suffix();
+                        run[pos] = Some((i, a, Work::Native(lane)));
+                        continue;
+                    }
+                    batch.finger_keys[distinct] = key;
                 }
                 let mut lane = a.prepare_lane(mode, overwrite);
                 if mx {

@@ -5,31 +5,47 @@
 #define T 2
 #define HAS_CHARGE 0
 #define COLLAPSES 0
-#define PARAMS 0
-#define INST_PARAMS 0
+#define PARAMS 1
+#define INST_PARAMS 1
 #define STATES 0
 #define BOUND X
 #include "device.h"
 
 static char *node_names[] = {"DI", "SI", "flow(NOII)"};
-static OsdiParamOpvar params[] = {PARAM("current", PARA_KIND_OPVAR, PARA_TY_REAL)};
+static OsdiParamOpvar params[] = {
+    PARAM("$mfactor", PARA_KIND_INST, PARA_TY_REAL),
+    PARAM("current", PARA_KIND_OPVAR, PARA_TY_REAL)
+};
 static void *access_param(void *inst, void *m, uint32_t id, uint32_t flags) {
-    (void)m; (void)id; (void)flags;
+    if (id == 0) {
+        if (!(flags & ACCESS_FLAG_INSTANCE)) return &((Model *)m)->r;
+        if (flags & ACCESS_FLAG_SET) ((Instance *)inst)->mode = 1;
+        return &((Instance *)inst)->hidden;
+    }
     return &((Instance *)inst)->op;
 }
-static void configure(Model *m, OsdiInitInfo *out) { (void)m; (void)out; }
-static void initialize(Instance *i, Model *m) { (void)i; (void)m; }
+static void configure(Model *m, OsdiInitInfo *out) {
+    (void)out;
+    if (!m->r) m->r = 1.;
+}
+static void initialize(Instance *i, Model *m) {
+    if (!i->mode) i->hidden = m->r;
+}
 static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
     (void)m;
+    // OpenVAF scales KCL rows and native PSDs, but leaves the flow equation alone.
+    double copies = i->hidden;
     double current = s->prev_solve[i->mapping[2]];
-    i->f[0] = -current;
-    i->f[1] = i->f[2] = current;
-    i->g[0*N+2] = -1.;
-    i->g[1*N+2] = i->g[2*N+2] = 1.;
+    i->f[0] = -copies * current;
+    i->f[1] = copies * current;
+    i->f[2] = current;
+    i->g[0*N+2] = -copies;
+    i->g[1*N+2] = copies;
+    i->g[2*N+2] = 1.;
 #ifdef THERMAL_NOII
     // The independent idid source represents this two-siemens branch.
     double v = s->prev_solve[i->mapping[0]] - s->prev_solve[i->mapping[1]];
-    branch(i->f, i->g, 0, 1, 2. * v, 2.);
+    branch(i->f, i->g, 0, 1, 2. * copies * v, 2. * copies);
     // A half-unit flow diagonal doubles both projected current gains.
     i->f[2] = 0.5 * current;
     i->g[2*N+2] = 0.5;
@@ -37,13 +53,14 @@ static uint32_t evaluate(Instance *i, Model *m, OsdiSimInfo *s) {
     return 0;
 }
 static void noise(void *inst, void *model, double hz, double *psd) {
-    (void)inst; (void)model; (void)hz;
+    (void)model; (void)hz;
+    Instance *i = inst;
 #ifdef THERMAL_NOII
-    psd[0] = ((Instance *)inst)->rd;
+    psd[0] = i->hidden * i->rd;
     psd[1] = 2. * psd[0];
     psd[2] = -0.;
 #else
-    psd[0] = 1.;
+    psd[0] = i->hidden;
 #endif
 }
 static void set_noise(OsdiDescriptor *d) {
@@ -51,6 +68,9 @@ static void set_noise(OsdiDescriptor *d) {
     static OsdiNoiseSource sources[] = {
         {"igig", {2, X}}, {"idid", {0, 1}}, {"silent", {1, 0}}
     };
+#ifdef MIXED_NOISE_ROWS
+    sources[0].nodes.node_2 = 0;
+#endif
     static uint32_t types[] = {NOISE_TYPE_WHITE, NOISE_TYPE_WHITE, NOISE_TYPE_WHITE};
     d->noise_sources = sources;
     d->num_noise_src = 3;

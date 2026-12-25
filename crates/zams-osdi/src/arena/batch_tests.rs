@@ -620,6 +620,9 @@ fn check_finger_replay(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>, body: b
         .iter()
         .map(|a| a.scatter.local_to_external.clone())
         .collect();
+    // Swapping drain and source preserves the XOR key. Lanes 14 and 15
+    // must still choose their own leader despite matching lane 0's history.
+    bindings[0].swap(0, 2);
     bindings[13][2] = 4;
     let rows = |i: usize| bindings[i].as_slice();
     let mut x = vec![0.; 5 + private * n];
@@ -683,11 +686,11 @@ fn check_finger_replay(lib: &Arc<OsdiLibrary>, counts: &Mutex<Vec<u32>>, body: b
         let lanes = std::mem::take(&mut *counts.lock().unwrap());
         if k == 0 {
             // Even INIT_LIM must distinguish all twelve signed-zero histories.
-            assert_eq!(lanes, [14, 1 + private as u32]);
+            assert_eq!(lanes, [15, 1 + private as u32]);
         } else if flags & (ANALYSIS_NOISE | CALC_NOISE | CALC_OP) != 0 {
             assert_eq!(lanes, [16, 2 + private as u32]);
         } else {
-            assert_eq!(lanes, [2, 1 + private as u32]);
+            assert_eq!(lanes, [3, 1 + private as u32]);
         }
     }
     for (a, s) in batch.iter_mut().zip(&start).rev() {

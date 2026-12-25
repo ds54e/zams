@@ -300,12 +300,17 @@ fn ideal_open_and_short_keep_defined_parameters_and_generate_no_noise() -> Resul
     Ok(())
 }
 
-#[test]
-fn noii_flow_injects_one_coherent_noise_source() -> Result<()> {
+fn noii_builder() -> Result<(CircuitBuilder, Node, Node)> {
     let mut b = CircuitBuilder::new();
     let d = b.node("d");
     let g = b.node("g");
     unsafe { b.load_osdi_library(mock::compile_mock("noii"))? };
+    Ok((b, d, g))
+}
+
+#[test]
+fn noii_flow_injects_one_coherent_noise_source() -> Result<()> {
+    let (mut b, d, g) = noii_builder()?;
     b.add_osdi_instance("PSP103_mock", &[], &[], &[], &[d, g], 27.)?;
     b.rf_port(d, GROUND, 4., 0.)?;
     b.rf_port(g, GROUND, 9., 0.)?;
@@ -322,27 +327,87 @@ fn noii_flow_injects_one_coherent_noise_source() -> Result<()> {
     Ok(())
 }
 
+// Independent instances have separate internal unknowns and noise processes.
+// Check the complex cross spectrum as well as both diagonal powers.
+fn check_parallel_noise(
+    grid: &[f64],
+    build: impl Fn(usize, &[(String, f64)]) -> Result<Circuit>,
+) -> Result<()> {
+    for copies in [1, 4, 10, 20] {
+        let many = build(copies, &[])?.port_sweep(grid, &Backend::Auto)?;
+        let single =
+            build(1, &[("$mfactor".into(), copies as f64)])?.port_sweep(grid, &Backend::Auto)?;
+        for (scaled, reference) in single.iter().zip(&many) {
+            if copies == 1 {
+                bit_exact(scaled, reference);
+            }
+            assert_ne!(reference.c_b[0][1].im, 0.);
+            for i in 0..2 {
+                for j in 0..2 {
+                    let expected = reference.c_b[i][j];
+                    close(scaled.c_b[i][j], expected, 1e-9 * expected.abs());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
-#[ignore = "requires third_party/osdi PSP103 descriptor"]
-fn psp103_noii_matches_scalar_noise_probes() -> Result<()> {
+fn noii_noise_matches_independent_parallel_instances() -> Result<()> {
+    check_parallel_noise(&[1., 10.], |count, params| {
+        let (mut b, d, g) = noii_builder()?;
+        for _ in 0..count {
+            // The mock's second descriptor has the same flow equation under
+            // a non-PSP name. Its gate noise is independent of the shared
+            // drain/gate drive, which picks up a phase shift from the capacitor.
+            b.add_osdi_instance("resistor_2", &[], &[], params, &[g, GROUND], 27.)?;
+            b.add_osdi_instance("PSP103_mock", &[], &[], params, &[d, g], 27.)?;
+        }
+        b.rf_port(d, GROUND, 4., 0.)?;
+        b.rf_port(g, GROUND, 9., 0.)?;
+        b.capacitor(g, GROUND, 1. / (TAU * 9.));
+        b.build()
+    })
+}
+
+fn psp103_ports(count: usize, params: &[(String, f64)]) -> Result<(Circuit, Node, Node)> {
     let mut b = CircuitBuilder::new();
     let d = b.node("d");
     let g = b.node("g");
     unsafe {
         b.load_osdi_library(osdi_dir::osdi_dir().join("osdi/psp103.osdi"))?;
     }
-    b.add_osdi_instance(
-        "PSP103VA",
-        &[("swign".into(), 1.)],
-        &[],
-        &[("w".into(), 1e-6), ("l".into(), 0.13e-6)],
-        &[d, g, GROUND, GROUND],
-        27.,
-    )?;
+    let mut device = vec![("w".into(), 1e-6), ("l".into(), 0.13e-6)];
+    device.extend_from_slice(params);
+    for _ in 0..count {
+        b.add_osdi_instance(
+            "PSP103VA",
+            &[("swign".into(), 1.)],
+            &[],
+            &device,
+            &[d, g, GROUND, GROUND],
+            27.,
+        )?;
+    }
     b.rf_port(d, GROUND, 50., 1.)?;
     b.rf_port(g, GROUND, 75., 1.)?;
     b.named_current("test", GROUND, g, Source::Dc(0.), ONE)?;
-    let c = b.build()?;
+    Ok((b.build()?, d, g))
+}
+
+#[test]
+#[ignore = "requires third_party/osdi PSP103 descriptor"]
+fn psp103_noise_matches_independent_parallel_instances() -> Result<()> {
+    check_parallel_noise(&[3.16227766e7, 3.16227766e9], |count, params| {
+        Ok(psp103_ports(count, params)?.0)
+    })
+}
+
+#[test]
+#[ignore = "requires third_party/osdi PSP103 descriptor"]
+fn psp103_noii_matches_scalar_noise_probes() -> Result<()> {
+    let (c, d, g) = psp103_ports(1, &[])?;
     let grid: Vec<_> = (1..=43).map(|i| 1e8 * i as f64).collect();
     let sweep = c.port_sweep(&grid, &Backend::Auto)?;
     let serial = c.port_sweep_with_workers(&grid, 1, &Backend::Auto)?;
