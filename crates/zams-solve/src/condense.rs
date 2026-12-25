@@ -4,6 +4,8 @@
 //! admittances, elimination records and the reduced factorization.
 #![forbid(unsafe_code)]
 
+#[path = "condense/lanczos3d.rs"]
+pub(crate) mod lanczos3d;
 #[path = "condense/reduced.rs"]
 pub mod reduced;
 #[path = "condense/second.rs"]
