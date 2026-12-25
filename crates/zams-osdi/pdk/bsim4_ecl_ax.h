@@ -3,8 +3,8 @@
 // only ordinary pointers and counts. All arithmetic is lane-local.
 #if AX_WIDTH == 4
 #define AX_TARGET __attribute__((target("avx2")))
-#define AX_FN(name) ax_##name##4
-#define AX_MATH(f) zams_det_##f##_f64x4
+#define AX_FN(name) ax_##name##_avx2
+#define AX_MATH(f) zams_det_##f##_avx2
 #define AX_V __m256d
 #define AX_M __m256i
 #define AX_ALL _mm256_set1_epi64x(-1)
@@ -16,8 +16,8 @@
 #define AX_PACK(f) ((AX_V){in[0]->f,in[1]->f,in[2]->f,in[3]->f})
 #elif AX_WIDTH == 8
 #define AX_TARGET __attribute__((target("avx512f")))
-#define AX_FN(name) ax_##name##8
-#define AX_MATH(f) zams_det_##f##_f64x8
+#define AX_FN(name) ax_##name##_avx512
+#define AX_MATH(f) zams_det_##f##_avx512
 #define AX_V __m512d
 #define AX_M __mmask8
 #define AX_ALL ((__mmask8)255)
@@ -143,14 +143,14 @@ static AX_TARGET void AX_FN(finish)(AxPending *pending,int start,int count) {
 // On AVX-512, let two to four remaining rows share an AVX2 vector.
 // Both widths feed one queue, so cutoffs in the first eight lanes can
 // make room for survivors from the last four. Never pad a lone survivor.
-static AX_TARGET void AX_FN(channel)(AxLane *lanes,int length) {
+static AX_TARGET __attribute__((noinline)) void AX_FN(channel)(AxLane *lanes,int length) {
     AxPending pending;
     pending.used=0;
     for (int j=0;j<length;j+=AX_WIDTH) {
         int count=length-j<AX_WIDTH ? length-j : AX_WIDTH;
 #if AX_WIDTH == 8
         if (count<=4) {
-            ax_collect4(lanes+j,count,&pending,AX_WIDTH);
+            ax_collect_avx2(lanes+j,count,&pending,AX_WIDTH);
             break;
         }
 #endif
@@ -160,7 +160,7 @@ static AX_TARGET void AX_FN(channel)(AxLane *lanes,int length) {
         int count=pending.used-j<AX_WIDTH ? pending.used-j : AX_WIDTH;
 #if AX_WIDTH == 8
         if (count<=4) {
-            ax_finish4(&pending,j,count);
+            ax_finish_avx2(&pending,j,count);
             break;
         }
 #endif

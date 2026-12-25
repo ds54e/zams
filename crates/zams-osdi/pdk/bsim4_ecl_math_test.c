@@ -21,12 +21,12 @@
 static __attribute__((target("avx2"))) void four(const double *x,double *y,int ln) {
     for (int j=0;j<8;j+=4) {
         __m256d a=_mm256_loadu_pd(x+j);
-        _mm256_storeu_pd(y+j,ln ? zams_det_log_f64x4(a) : zams_det_exp_f64x4(a));
+        _mm256_storeu_pd(y+j,ln ? zams_det_log_avx2(a) : zams_det_exp_avx2(a));
     }
 }
 static __attribute__((target("avx512f"))) void eight(const double *x,double *y,int ln) {
     __m512d a=_mm512_loadu_pd(x);
-    _mm512_storeu_pd(y,ln ? zams_det_log_f64x8(a) : zams_det_exp_f64x8(a));
+    _mm512_storeu_pd(y,ln ? zams_det_log_avx512(a) : zams_det_exp_avx512(a));
 }
 #endif
 
@@ -72,7 +72,8 @@ static void check(const double *x,int ln,double *worst) {
         four(x,packed,ln);
         assert(!memcmp(y,packed,sizeof y));
     }
-    if (__builtin_cpu_supports("avx512f")) {
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512vl")) {
         eight(x,packed,ln);
         assert(!memcmp(y,packed,sizeof y));
     }
@@ -98,8 +99,8 @@ static void sample(double *x,int ln,uint64_t *state) {
 
 int main(void) {
 #if defined(__x86_64__) && defined(__GNUC__)
-    printf("scalar, AVX2=%d, AVX-512F=%d\n",!!__builtin_cpu_supports("avx2"),
-           !!__builtin_cpu_supports("avx512f"));
+    printf("scalar, AVX2=%d, AVX-512F=%d, AVX-512VL=%d\n",!!__builtin_cpu_supports("avx2"),
+           !!__builtin_cpu_supports("avx512f"),!!__builtin_cpu_supports("avx512vl"));
 #endif
     double edge[][8]={
         {0.,-0.,-1.,-INFINITY,INFINITY,NAN,-NAN,1.},

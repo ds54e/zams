@@ -771,6 +771,15 @@ static uint32_t probe_batch(Device *dev,Card *card,double *v,double *prev,double
 // submodels, mixed current cutoffs and every possible padded tail.
 static void check_ax_channel(Device *dev) {
 #ifdef BSIM4_AX_SIMD
+    // Test masked CPUID combinations without executing unsupported code.
+    const AxKernel *four=ax_select_kernel(true,false,false), *eight=ax_select_kernel(true,true,true);
+    assert(four->width==4 && four->run==ax_channel_avx2);
+    assert(eight->width==8 && eight->run==ax_channel_avx512);
+    for (int mask=0;mask<8;mask++)
+        assert(ax_select_kernel(mask&1,mask&2,mask&4)==(mask==7 ? eight : mask&1 ? four : NULL));
+    assert(ax_kernel()==(!__builtin_cpu_supports("avx2") ? NULL :
+                         __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") ?
+                         eight : four));
     for (int w=4;w<=8;w+=4) {
         if (!ax_kernel() || w>ax_kernel()->width) continue;
         AxLane lanes[AX_BATCH];
@@ -781,7 +790,7 @@ static void check_ax_channel(Device *dev) {
                     .vgs=j%5 ? (i%37-16)*0.1 : -2.,.vds=(i%9-4)*0.45,.vbs=(i%13-10)*0.12,
                     .allow_cutoff=j%3!=1};
             }
-            (w==4 ? ax_channel4 : ax_channel8)(lanes,n);
+            (w==4 ? four : eight)->run(lanes,n);
             for (int j=0;j<n;j++) {
                 const AxLane *a=lanes+j;
                 CKTcircuit c={.CKTtemp=a->CKTtemp};

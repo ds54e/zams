@@ -74,6 +74,13 @@ verify_bundle() {
 
   (cd "${root}" && sha256sum --quiet -c "${SCRIPT_DIR}/osdi-inputs.sha256") || failed=1
 
+  # Apply the archive policy to existing bundles as well as fresh builds.
+  if [[ "$(uname -s)" == Linux ]]; then
+    python3 "${REPO_ROOT}/crates/zams-osdi/pdk/check_osdi_isa.py" --march "$march" \
+      --bsim4 "${root}/osdi/bsim4_ecl.osdi" \
+      "${root}/osdi/psp103.osdi" "${root}/osdi/psp103_nqs.osdi" || failed=1
+  fi
+
   for manifest in oracle/oracle.sha256 oracle/kt5/kt5.sha256; do
     if [[ -f "${root}/${manifest}" ]]; then
       echo "--- Checking ${manifest} ---"
@@ -95,16 +102,16 @@ verify_bundle() {
   "${root}/local/bin/ngspice" --version | head -n 2 || true
 }
 
-if [[ "$CHECK_ONLY" -eq 1 ]]; then
-  verify_bundle "${OSDI_DIR}"
-  exit 0
-fi
-
 case "$(uname -m)" in
   x86_64|amd64) march=x86-64 ;;
   aarch64|arm64) march=armv8-a ;;
   *) echo "Unsupported OSDI bundle architecture: $(uname -m)" >&2; exit 1 ;;
 esac
+
+if [[ "$CHECK_ONLY" -eq 1 ]]; then
+  verify_bundle "${OSDI_DIR}"
+  exit 0
+fi
 
 mkdir -p "${OSDI_DIR}"/{bin,tarballs,osdi,local,ihp_sg13g2}
 

@@ -152,9 +152,9 @@ fn limiter_trace(lib: &Arc<OsdiLibrary>) -> Result<Vec<u64>> {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-fn check_x86_isa(path: &std::path::Path, simd: bool) {
-    // Match the archive workflow at instruction boundaries. A runtime
-    // dispatch guard alone still leaves VEX and EVEX in the shared object.
+fn check_x86_isa(path: &std::path::Path, portable: bool) {
+    // Both builds ship the two kernels. Only the portable build restricts
+    // vector instructions to those symbols, including packed exp and log.
     let dump = std::process::Command::new("objdump")
         .args(["-d", "-w"])
         .arg(path)
@@ -168,28 +168,38 @@ fn check_x86_isa(path: &std::path::Path, simd: bool) {
     }
     let dump = dump.unwrap();
     assert!(dump.status.success());
-    let (mut seen, mut vex, mut evex) = (false, false, false);
-    for line in String::from_utf8_lossy(&dump.stdout).lines() {
+    let (mut vex, mut evex) = (false, false);
+    let mut symbol = "";
+    let text = String::from_utf8_lossy(&dump.stdout);
+    for line in text.lines() {
+        if let Some((_, name)) = line.strip_suffix(">:").and_then(|s| s.split_once('<')) {
+            symbol = name;
+            continue;
+        }
         let Some((addr, insn)) = line.trim_start().split_once(':') else {
             continue;
         };
         if !addr.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        seen = true;
         match insn
             .split_ascii_whitespace()
             .find(|b| !matches!(*b, "26" | "2e" | "36" | "3e" | "64" | "65" | "67"))
         {
             Some("c4" | "c5") => vex = true,
-            Some("62") => evex = true,
+            Some("62") => {
+                assert!(!portable || symbol.ends_with("_avx512"), "{symbol}: {line}");
+                evex = true;
+            }
             _ => continue,
         }
-        assert!(simd, "baseline contains {line}");
+        assert!(
+            !portable || symbol.ends_with("_avx2") || symbol.ends_with("_avx512"),
+            "{symbol}: {line}"
+        );
         assert!(!insn.contains("vfm") && !insn.contains("vfnm"), "{line}");
     }
-    assert!(seen);
-    assert_eq!((vex, evex), (simd, simd));
+    assert!(vex && evex);
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -209,10 +219,6 @@ fn bsim4_ecl_baseline_vs_v3_zero_ulp() -> Result<()> {
         .output()
         .unwrap();
     assert!(detect.status.success(), "{detect:?}");
-    if detect.stdout == b"x86-64\n" {
-        return Ok(());
-    }
-    assert_eq!(detect.stdout, b"x86-64-v3\n");
     let build = |march: &str| {
         let dest = path.with_file_name(format!("{march}.osdi"));
         let output = berkeley::python()
@@ -222,11 +228,15 @@ fn bsim4_ecl_baseline_vs_v3_zero_ulp() -> Result<()> {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        check_x86_isa(&dest, march == "x86-64-v3");
+        check_x86_isa(&dest, march == "x86-64");
         // SAFETY: both objects are built locally from the pinned Berkeley inputs.
         unsafe { OsdiLibrary::load(dest) }
     };
     let baseline = build("x86-64")?;
+    if detect.stdout == b"x86-64\n" {
+        return Ok(());
+    }
+    assert_eq!(detect.stdout, b"x86-64-v3\n");
     let v3 = build("x86-64-v3")?;
     for gate in [0.9, 1., 1.28] {
         assert_eq!(measurements(&baseline, gate)?, measurements(&v3, gate)?);
