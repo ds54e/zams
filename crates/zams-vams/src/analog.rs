@@ -589,7 +589,12 @@ mod tests {
     fn invalid_integer_stores_fail_on_the_active_path() {
         let mut opts = ElaborateOptions::default();
         opts.lint.strict_discontinuity = false;
-        for rhs in ["sqrt(V(p))", "1.0 / (V(p)+1.0)", "2 ** (V(p)<0 ? 1024 : 0)"] {
+        for rhs in [
+            "sqrt(V(p))",
+            "1.0 / (V(p)+1.0)",
+            "2.0 ** (V(p)<0 ? 1024 : 0)",
+            "0 ** (V(p)<0 ? -1 : 0)",
+        ] {
             let src = source(&format!("i={rhs}; I(p)<+i;"));
             let ir = compile_typed_vams(&src, &opts).unwrap();
             assert_eq!(ir.evaluate(&[-1.]).unwrap_err().code, "VAMS-EVAL002");

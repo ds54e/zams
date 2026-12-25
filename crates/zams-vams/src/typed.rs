@@ -203,6 +203,10 @@ enum BinaryMath {
     Hypot,
     Min,
     Max,
+    // Internal operations for ddx. Neither introduces a piecewise voltage
+    // condition into an otherwise smooth derivative program.
+    Atan2Scale,
+    RadialRatio,
 }
 
 impl BinaryMath {
@@ -2028,34 +2032,30 @@ impl TypedAnalogIr {
                     let (da, db) = (d(a), d(b));
                     if da == 0 && db == 0 {
                         0
+                    } else if matches!(op, BinaryMath::Hypot) {
+                        let x = self.radial_term(a, i, da, loc);
+                        let y = self.radial_term(b, i, db, loc);
+                        self.diff_binary(Binary::Add, x, y, loc)
                     } else {
-                        // Normalize before multiplication to avoid squaring large voltages.
-                        let radius = match op {
-                            BinaryMath::Hypot => i,
-                            BinaryMath::Atan2 => {
-                                // As in the VM, use half the radius and compensate
-                                // for both divisions in the angular derivative.
-                                let half = self.emit(Op::Constant(0.5), loc);
-                                let x = self.diff_binary(Binary::Mul, half, a, loc);
-                                let y = self.diff_binary(Binary::Mul, half, b, loc);
-                                self.emit(Op::Math(BinaryMath::Hypot, x, y), loc)
-                            }
-                            BinaryMath::Min | BinaryMath::Max => unreachable!(),
-                        };
-                        let u = self.diff_binary(Binary::Div, a, radius, loc);
-                        let v = self.diff_binary(Binary::Div, b, radius, loc);
-                        if matches!(op, BinaryMath::Hypot) {
-                            let x = self.diff_binary(Binary::Mul, u, da, loc);
-                            let y = self.diff_binary(Binary::Mul, v, db, loc);
-                            self.diff_binary(Binary::Add, x, y, loc)
-                        } else {
-                            let x = self.diff_binary(Binary::Mul, v, da, loc);
-                            let y = self.diff_binary(Binary::Mul, u, db, loc);
-                            let cross = self.diff_binary(Binary::Sub, x, y, loc);
-                            let quarter = self.emit(Op::Constant(0.25), loc);
-                            let cross = self.diff_binary(Binary::Mul, quarter, cross, loc);
-                            self.diff_binary(Binary::Div, cross, radius, loc)
-                        }
+                        debug_assert!(matches!(op, BinaryMath::Atan2));
+                        // Use the VM's half-radius normalization. Scaling both
+                        // inputs leaves the angle unchanged, but its partials
+                        // require one factor of the scale by the chain rule.
+                        let scale = self.emit(Op::Math(BinaryMath::Atan2Scale, a, b), loc);
+                        let a = self.diff_binary(Binary::Mul, scale, a, loc);
+                        let b = self.diff_binary(Binary::Mul, scale, b, loc);
+                        let half = self.emit(Op::Constant(0.5), loc);
+                        let x = self.diff_binary(Binary::Mul, half, a, loc);
+                        let y = self.diff_binary(Binary::Mul, half, b, loc);
+                        let radius = self.emit(Op::Math(BinaryMath::Hypot, x, y), loc);
+                        let x = self.radial_term(b, radius, da, loc);
+                        let y = self.radial_term(a, radius, db, loc);
+                        let cross = self.diff_binary(Binary::Sub, x, y, loc);
+                        let quarter = self.emit(Op::Constant(0.25), loc);
+                        let cross = self.diff_binary(Binary::Mul, quarter, cross, loc);
+                        let slope =
+                            self.emit(Op::Math(BinaryMath::RadialRatio, cross, radius), loc);
+                        self.diff_binary(Binary::Mul, slope, scale, loc)
                     }
                 }
                 Op::Binary(op, a, b) => {
@@ -2084,7 +2084,8 @@ impl TypedAnalogIr {
                                 let gain = self.diff_binary(Binary::Mul, b, da, loc);
                                 self.diff_binary(Binary::Mul, gain, pow, loc)
                             };
-                            let exponent = if db == 0 || matches!(self.ops[a].0, Op::Constant(0.)) {
+                            // At zero base only positive exponents have a zero slope.
+                            let exponent = if db == 0 {
                                 0
                             } else {
                                 let slope =
@@ -2135,6 +2136,16 @@ impl TypedAnalogIr {
             }
         }
         true
+    }
+
+    // Skip unused partials before differentiation. Their mixed derivatives
+    // can overflow even when the requested partial is locally constant.
+    fn radial_term(&mut self, arg: usize, radius: usize, seed: usize, span: Span) -> usize {
+        if seed == 0 {
+            return 0;
+        }
+        let slope = self.emit(Op::Math(BinaryMath::RadialRatio, arg, radius), span);
+        self.diff_binary(Binary::Mul, slope, seed, span)
     }
 
     // Drop structurally zero terms before constructing domain-sensitive slopes
