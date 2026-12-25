@@ -1,5 +1,303 @@
-//! Incidence and unlimited DC assembly for matched Newton blocks.
+//! Passive mesh elimination and local assembly for matched DC Newton blocks.
 use super::*;
+
+// Keep every device pin (including native private nodes) and every
+// non-resistive linear stamp on the boundary. Only A_bb can change in
+// J = [A_bb G_bi; G_ib G_ii]. The factor belongs to this DC attempt alone.
+pub(super) struct Mesh {
+    passive: PassiveSchur,
+    // Boundary first, then interior, in original row order within each.
+    order: Vec<usize>,
+    reduced: Matrix,
+    // Full CSR slot, reduced CSR slot and fixed -G_bi G_ii^-1 G_ib entry.
+    scatter: Vec<(usize, usize, f64)>,
+    shunts: Vec<(usize, usize)>,
+    lu: Factorization,
+    scale: Vec<f64>,
+    interior_rhs: Vec<f64>,
+    interior_step: Vec<f64>,
+    boundary_rhs: Vec<f64>,
+    boundary_step: Vec<f64>,
+}
+
+impl Mesh {
+    pub(super) fn new(search: &DcSearch<'_>, guess: &[f64]) -> Option<Self> {
+        let c = search.circuit;
+        let core = &c.core;
+        let n = core.init.len();
+        let terms = search.terms;
+        // A ladder or a forest already has cheap sparse factors. Reserve
+        // the up-front boundary solves for large, multiply connected nets.
+        if n < 4096
+            || core.resistors.len() < n + n / 4
+            || !core.traits.nl_static
+            || !terms.clean()
+            || terms.swept.is_some()
+            || terms.swept2.is_some()
+            || (!terms.cold_init && guess != core.init)
+            || !core.nodeset.is_empty()
+            || !matches!(search.backend, Backend::Auto | Backend::Sparse)
+            || core.port_backend.is_some()
+            || c.doctor.is_some()
+            || core.has_behavioral_sources
+            || !core.shorts.is_empty()
+            || !core.dc_chords.is_empty()
+            || !core.temperature_rows.is_empty()
+            || !core.norton_ports.is_empty()
+            || !core.tlines.is_empty()
+            || !core.delay_taps.is_empty()
+            || !c.channels.is_empty()
+            || !c.switches.is_empty()
+            || !c.drivers.is_empty()
+            || core.devices.len() != core.mos1_group.len() + core.diode_charge_count
+        {
+            return None;
+        }
+
+        let _phase = crate::profiling::Stage::Factor.enter();
+        let mut keep = core.current_rows.clone();
+        let mut protect = |pin: Node| {
+            if pin != GROUND {
+                keep[pin.0] = true;
+            }
+        };
+        for &(p, q, a, b, g) in &core.linear_branches {
+            if p != a || q != b || g <= 0. {
+                [p, q, a, b].into_iter().for_each(&mut protect);
+            }
+        }
+        for d in &core.diodes {
+            protect(d.p);
+            protect(d.n);
+        }
+        for d in &core.devices {
+            d.0.nodes().iter().copied().for_each(&mut protect);
+        }
+        for &i in core.layouts.iter().flat_map(|l| l.rows()) {
+            keep[i] = true;
+        }
+        let mut order = Vec::with_capacity(n);
+        order.extend((0..n).filter(|&i| keep[i]));
+        let m = order.len();
+        if m == 0 || m > 512 || m > n / 8 {
+            return None;
+        }
+
+        order.extend((0..n).filter(|&i| !keep[i]));
+        let (boundary, interior) = order.split_at(m);
+        // Capacitors are open. Exclude even their structural zeros from
+        // the elimination graph, and leave the entire live A_bb to Newton.
+        let mut index = vec![0; n];
+        for (k, &i) in order.iter().enumerate() {
+            index[i] = k;
+        }
+        let mut g = Matrix::new(n);
+        for (k, &i) in boundary.iter().enumerate() {
+            for &(j, a) in core.g.row(i) {
+                if index[j] >= m {
+                    g.add(k, index[j], a);
+                }
+            }
+        }
+        for (k, &i) in interior.iter().enumerate() {
+            g.gather_block_row(m + k, core.g.row(i), &index);
+        }
+        let mut passive = PassiveSchur::new(g, Matrix::new(n), m, search.workers).ok()?;
+        let h = passive.prepare_for_k(0.).ok()?;
+        let mut reduced = h.clone();
+        let w = c.workspace.lock().unwrap();
+        let mut scatter = Vec::new();
+        for (k, &i) in boundary.iter().enumerate() {
+            for slot in w.matrix.row_slots(i) {
+                let col = index[w.matrix.column_at(slot)];
+                if col < m {
+                    // Reserve even a currently zero derivative.
+                    reduced.add(k, col, 1.);
+                    scatter.push((slot, (k, col), h.get(k, col)));
+                }
+            }
+        }
+        reduced.freeze();
+        let scatter = scatter
+            .into_iter()
+            .map(|(slot, (i, j), base)| (slot, reduced.slot(i, j), base))
+            .collect();
+        let shunts = core
+            .gmin_nodes
+            .iter()
+            .filter_map(|&Node(i)| {
+                let k = index[i];
+                (k < m).then(|| (i, reduced.slot(k, k)))
+            })
+            .collect();
+        let lu = Factorization::symbolic_sparse(&reduced, 1, &Default::default()).ok()?;
+        Some(Self {
+            passive,
+            order,
+            reduced,
+            scatter,
+            shunts,
+            lu,
+            scale: vec![0.; m],
+            interior_rhs: vec![0.; n - m],
+            interior_step: vec![0.; n - m],
+            boundary_rhs: vec![0.; m],
+            boundary_step: Vec::new(),
+        })
+    }
+
+    fn factor(&mut self, w: &mut Workspace, iter: usize) -> Result<()> {
+        let _phase = crate::profiling::Stage::Refactor.enter();
+        // Include the uncondensed row norm so cancellation in the
+        // Schur update cannot manufacture a reference.
+        for (k, (scale, &i)) in self.scale.iter_mut().zip(&self.order).enumerate() {
+            *scale = w
+                .matrix
+                .row(i)
+                .iter()
+                .chain(self.reduced.row(k))
+                .map(|&(_, v)| v.abs())
+                .sum();
+        }
+        let factor = self.lu.sparse_numeric().unwrap();
+        let before = factor.stats();
+        CachedNewtonLu::enter_dc_stage(factor, &self.reduced, iter)?;
+        let after = factor.stats();
+        w.lu_calls.0 += after.factor_calls - before.factor_calls;
+        w.lu_calls.1 += after.refactor_calls - before.refactor_calls;
+        if !self.scale.iter().all(|s| s.is_finite())
+            || factor.schur_rank_warning(&self.scale, self.order.len())
+        {
+            return Err(error("unresolved DC mesh rank"));
+        }
+        Ok(())
+    }
+
+    fn correction(&mut self, w: &mut Workspace, step: &mut [f64], shift: f64) -> Result<()> {
+        let _phase = crate::profiling::Stage::Solve.enter();
+        let r = &mut w.newton_scratch.flow.r;
+        let (boundary, interior) = self.order.split_at(self.reduced.dim());
+        for (dst, &i) in self.interior_rhs.iter_mut().zip(interior) {
+            *dst = r[i];
+        }
+        self.passive
+            .reduce_passive_rhs_into(0., &self.interior_rhs, &mut self.boundary_rhs)?;
+        for (dst, &i) in self.boundary_rhs.iter_mut().zip(boundary) {
+            *dst += r[i];
+        }
+        self.boundary_step = self
+            .lu
+            .solve_checked_into(
+                &self.reduced,
+                &self.boundary_rhs,
+                std::mem::take(&mut self.boundary_step),
+            )?
+            .0;
+        self.passive.expand_passive_internal_into(
+            0.,
+            &self.boundary_step,
+            &self.interior_rhs,
+            &mut self.interior_step,
+        )?;
+        for (&i, &v) in self
+            .order
+            .iter()
+            .zip(self.boundary_step.iter().chain(&self.interior_step))
+        {
+            step[i] = v;
+        }
+        // Check the expanded solution in the original coordinates. For
+        // a regularized trial J dx = F - shift * dx on the selected rows.
+        if shift != 0. {
+            for &(i, _) in &self.shunts {
+                r[i] -= shift * step[i];
+            }
+        }
+        let (eta, relative) = w.matrix.ldl_residual(step, r, w.workers);
+        if !(eta <= crate::linear::BACKWARD_LIMIT && relative <= crate::linear::RELATIVE_LIMIT) {
+            return Err(error("DC mesh correction failed backward error"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn solve(mut self, search: &DcSearch<'_>, guess: &[f64]) -> Result<Vec<f64>> {
+        let c = search.circuit;
+        let mut x = guess.to_vec();
+        let mut trial = vec![0.; x.len()];
+        let mut small = false;
+        let mut damping = 1e-3;
+        for iter in 0..c.core.itl1.min(24) {
+            search.resume()?;
+            let mut w = c.workspace.lock().unwrap();
+            w.mode = DC_MODE;
+            w.stamp(c, search.t, &x, Equation::Dc(search.terms));
+            if let Some(e) = w.native_error.take() {
+                return Err(e);
+            }
+            if w.limited || w.jacobian_corrected || w.native.as_ref().is_some_and(|n| n.limited) {
+                return Err(error("limited DC mesh stamp"));
+            }
+            // Use physical branch currents for both Newton and certification.
+            let balanced =
+                c.dc_converged(search.t, &x, search.terms, &mut w, ResidualCheck::Strict);
+            let entries = self.reduced.entries_mut();
+            let full = w.matrix.entries_mut();
+            for &(src, dst, base) in &self.scatter {
+                entries[dst].1 = full[src].1 + base;
+            }
+            let factor = self.factor(&mut w, iter);
+            if small && balanced && w.newton_scratch.flow.r.iter().all(|v| v.abs() < 1e-11) {
+                factor?;
+                return Ok(x);
+            }
+            // A current-fed mesh can have only cutoff devices at zero bias.
+            // Dampen the boundary correction there, leaving F and the entire
+            // passive factor unchanged. Always retry the clean tangent first.
+            let mut shift = 0.;
+            if factor.is_err() {
+                if balanced || damping < 1e-8 || self.shunts.is_empty() {
+                    return Err(error("singular DC mesh tangent"));
+                }
+                shift = damping;
+                damping *= 0.1;
+                let entries = self.reduced.entries_mut();
+                for &(_, slot) in &self.shunts {
+                    entries[slot].1 += shift;
+                }
+                self.factor(&mut w, 0)?;
+            }
+            w.dc_stats.iterations += 1;
+            self.correction(&mut w, &mut trial, shift)?;
+            for (v, &old) in trial.iter_mut().zip(&x) {
+                *v = corrected(old, *v);
+            }
+            c.validate_dc_guess(&trial, "mesh")?;
+            let alpha = c
+                .newton_damping(&x, &trial, &mut w, true)
+                .min(1. / c.excursion_by(|i| trial[i] - x[i]).max(1.));
+            // Match the direct DC update tolerances, including tight
+            // ABSTOL on ideal source currents. A shifted or damped step
+            // can only supply the next iterate.
+            small = shift == 0.
+                && alpha == 1.
+                && x.iter().zip(&trial).enumerate().all(|(i, (a, b))| {
+                    let atol = if c.source_branch(i) {
+                        c.core.tolerances[1].min(1e-12)
+                    } else {
+                        c.state_atol(i, 1e-12)
+                    };
+                    (a - b).abs() <= atol + 1e-10 * b.abs()
+                });
+            if alpha != 1. {
+                for (v, &old) in trial.iter_mut().zip(&x) {
+                    *v = old + alpha * (*v - old);
+                }
+            }
+            std::mem::swap(&mut x, &mut trial);
+        }
+        Err(error("DC mesh iteration limit"))
+    }
+}
 
 #[derive(Default)]
 struct Incidence {

@@ -3543,3 +3543,141 @@ fn cold_start_restores_nodeset_branches_after_opposite_warm_roots() -> Result<()
     assert_eq!(run(1)?, run(20)?);
     Ok(())
 }
+
+// Eight metal layers with lateral and vertical resistors, grounded and
+// coupling capacitances, three supply contacts and distributed MOS loads.
+fn rc_mesh(nx: usize, ny: usize, taps: usize, current_fed: bool) -> CircuitBuilder {
+    let mut b = CircuitBuilder::new();
+    let rail = b.node("vdd");
+    if current_fed {
+        b.current(GROUND, rail, Source::Dc(5e-3));
+    } else {
+        b.voltage(rail, GROUND, Source::Dc(1.2));
+    }
+    let plane = nx * ny;
+    let nodes: Vec<_> = (0..8 * plane).map(|_| b.private_node()).collect();
+    for i in [0, nx - 1, plane - nx] {
+        b.resistor(rail, nodes[i], 5.);
+    }
+    for (i, &v) in nodes.iter().enumerate() {
+        let x = i % nx;
+        let y = i / nx % ny;
+        b.capacitor(v, GROUND, 2e-15);
+        for (coord, stride, r) in [(x, 1, 1.3), (y, nx, 1.6), (i / plane, plane, 3.8)] {
+            if coord > 0 {
+                b.resistor(v, nodes[i - stride], r);
+            }
+        }
+        if x > 0 && y > 0 {
+            b.capacitor(v, nodes[i - nx - 1], 0.3e-15);
+        }
+    }
+    for j in 0..64 {
+        let x = (2 * (j % 8) + 1) * nx / 16;
+        let y = (2 * (j / 8) + 1) * ny / 16;
+        let mut v = nodes[7 * plane + y * nx + x];
+        if j < taps {
+            let tap = b.private_node();
+            b.resistor(v, tap, 2.);
+            b.capacitor(tap, GROUND, 0.5e-15);
+            v = tap;
+        }
+        let mut m = Mos1::new(crate::MosType::Nmos, v, v, GROUND, GROUND);
+        m.w = (1 + j % 4) as f64 * 1e-6;
+        m.l = 0.18e-6;
+        b.mos1(m);
+    }
+    b
+}
+
+fn mesh_residual(c: &Circuit, x: &[f64]) -> Result<f64> {
+    let r = c.dc_residual(0., x)?;
+    assert!(r.iter().all(|v| v.is_finite() && v.abs() < 1e-11));
+    Ok(r.into_iter().map(f64::abs).fold(0., f64::max))
+}
+
+#[test]
+fn dc_mesh_matches_full_newton() -> Result<()> {
+    let c = rc_mesh(16, 32, 8, false).build()?;
+    let x = c.dc(0., &Backend::Auto)?;
+    mesh_residual(&c, &x)?;
+    // Only the small LU was needed. No full-size sparse factors were cached.
+    assert!(c
+        .workspace
+        .lock()
+        .unwrap()
+        .sparse
+        .sparse
+        .iter()
+        .all(Option::is_none));
+    let stop = AtomicBool::new(false);
+    let full = c.dc_newton(0., &c.initial(), &Backend::Sparse, DcTerms::CLEAN, &stop)?;
+    for (i, (&a, b)) in x.iter().zip(full).enumerate() {
+        assert!((a - b).abs() < 1e-10, "row {i}: {a} versus {b}");
+    }
+    Ok(())
+}
+
+#[test]
+fn dc_mesh_releases_cutoff_damping_and_rejects_a_floating_gate() -> Result<()> {
+    let stop = AtomicBool::new(false);
+    for floating in [false, true] {
+        let mut b = rc_mesh(16, 32, 0, true);
+        if floating {
+            let gate = b.node("floating_gate");
+            b.mos1(Mos1::new(
+                crate::MosType::Nmos,
+                GROUND,
+                gate,
+                GROUND,
+                GROUND,
+            ));
+        }
+        let c = b.build()?;
+        let path = DcSearch::new(&c, 0., &Backend::Sparse, DcTerms::CLEAN, &stop);
+        let seed = c.initial();
+        let mesh = dc_local::Mesh::new(&path, &seed).expect("eligible DC mesh");
+        let result = mesh.solve(&path, &seed);
+        if floating {
+            assert!(result.is_err());
+        } else {
+            mesh_residual(&c, &result?)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "large cold DC timing and bitwise reproducibility"]
+fn large_rc_mesh_dc() -> Result<()> {
+    use crate::profiling::{Stage, StageTimings};
+    for (nx, ny, taps) in [(50, 50, 0), (70, 63, 32)] {
+        let mut reference = None;
+        for workers in [1, 4, 8, 20] {
+            let c = rc_mesh(nx, ny, taps, false).build()?;
+            c.set_osdi_workers(workers);
+            let mut profile = StageTimings::default();
+            let start = Instant::now();
+            let x = profile.measure(|| c.dc(0., &Backend::Auto))?;
+            let elapsed = start.elapsed();
+            let residual = mesh_residual(&c, &x)?;
+            let stats = c.dc_stats();
+            eprintln!(
+                "{} rows {workers}T {elapsed:?} KCL {residual:e} stage {} iterations {} \
+                 LU {:?} factor {:?} refactor {:?} solve {:?}",
+                x.len(),
+                stats.stage,
+                stats.iterations,
+                c.sparse_calls(),
+                profile.elapsed(Stage::Factor),
+                profile.elapsed(Stage::Refactor),
+                profile.elapsed(Stage::Solve),
+            );
+            let expected = reference.get_or_insert_with(|| x.clone());
+            for (i, (&a, &b)) in x.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{workers}T row {i}");
+            }
+        }
+    }
+    Ok(())
+}

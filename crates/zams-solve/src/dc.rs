@@ -1729,6 +1729,19 @@ impl Circuit {
             }
         }
         let guess = cold.as_deref().unwrap_or(guess);
+        // A connected extraction can be one enormous DC block. Eliminate
+        // its fixed resistive interior before trying full-matrix Newton.
+        if let Some(mesh) = dc_local::Mesh::new(search, guess) {
+            let direct = mesh.solve(search, guess);
+            if direct.is_ok() {
+                check_reference(&direct)?;
+                return direct;
+            }
+            search.resume()?;
+            if direct.as_ref().is_err_and(is_fatal_osdi_error) {
+                return direct;
+            }
+        }
         // On a reducible MNA pattern settle upstream SCCs before downstream loads.
         // A failed local tangent can still be recovered by the full-system paths.
         let direct_newton = |x: &[f64]| {
