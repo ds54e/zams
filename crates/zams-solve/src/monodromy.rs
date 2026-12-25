@@ -2691,7 +2691,7 @@ impl ShootingMesh {
                 };
                 projection.step(step, first, &[], &mut sources)?;
             }
-            return projection.output_power(hz);
+            return projection.output_power(hz, readout);
         }
         // Seed the period-average functional at each quadrature point.
         // Sampled readout instead observes the initial state.
@@ -2712,7 +2712,7 @@ impl ShootingMesh {
         self.reverse_readout(hz, probe, Some(readout), &terminal, |s, first, weights| {
             projection.step(s, first, weights, &mut sources)
         })?;
-        projection.output_power(hz)
+        projection.output_power(hz, readout)
     }
 }
 

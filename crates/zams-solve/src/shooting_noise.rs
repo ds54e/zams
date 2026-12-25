@@ -298,7 +298,7 @@ pub(super) struct Projection<'a> {
     seam_phase: Option<Complex64>,
     next: WhiteNode,
     seam: WhiteNode,
-    // Stage adjoints already include their widths. Harmonic gains use h/T.
+    // Time and normalized quadrature width. Stage gains include the width.
     times: Vec<(f64, f64)>,
     traces: Vec<Trace>,
     pairs: Vec<Vec<crate::noise::PairGain>>,
@@ -340,6 +340,7 @@ impl<'a> Projection<'a> {
             .as_ref()
             .map_or(step.start + h * 0.5, |m| m.time);
         let dim = first.len();
+        let w = DenseStep::TR_WEIGHT;
         let mut initialize = self.max_step == 0.;
         self.max_step = self.max_step.max(h);
         let mut sample = |t,
@@ -406,14 +407,15 @@ impl<'a> Projection<'a> {
             if let Some(drive) = drive.filter(|_| index != 0) {
                 let weight = match drive {
                     Drive::Harmonic(_, fraction) => fraction,
-                    _ => 1.,
+                    Drive::Tr => w * h / self.period,
+                    Drive::End if step.middle.is_some() => (1. - 2. * w) * h / self.period,
+                    _ => h / self.period,
                 };
                 self.times.push((t - self.start, weight));
             }
             initialize = false;
             Ok(index != 0)
         };
-        let w = DenseStep::TR_WEIGHT;
         if let Some(adjoint) = &self.harmonic {
             // The transfer is already demodulated. Each interval contributes
             // its own share of the endpoint width, even across the seam.
@@ -492,8 +494,8 @@ impl<'a> Projection<'a> {
         Ok(())
     }
 
-    pub(super) fn output_power(&self, hz: f64) -> Result<f64> {
-        let (thermal, flicker) = self.fold(hz, hz)?;
+    pub(super) fn output_power(&self, hz: f64, readout: NoiseReadout) -> Result<f64> {
+        let (thermal, flicker) = self.fold(hz, Some(readout))?;
         let power = thermal + flicker;
         if !power.is_finite() {
             return Err(error("non-finite PNoise spectrum"));
@@ -505,11 +507,12 @@ impl<'a> Projection<'a> {
     // The timing PPV is periodic: Fourier analyze it at k/T alone, but still
     // evaluate the stationary density at |offset+k/T|. The stage solves
     // already include the local integration weights, even on a nonuniform mesh.
-    pub(super) fn fold(&self, hz: f64, demod_hz: f64) -> Result<(f64, f64)> {
+    fn fold(&self, hz: f64, readout: Option<NoiseReadout>) -> Result<(f64, f64)> {
         let mut thermal = self.white;
         if self.traces.is_empty() && self.pairs.is_empty() {
             return Ok((thermal, 0.));
         }
+        let demod_hz = if readout.is_some() { hz } else { 0. };
         if demod_hz * self.max_step >= 0.5 {
             return Err(error("unresolved shooting 1/f frequency at mesh Nyquist"));
         }
@@ -518,8 +521,7 @@ impl<'a> Projection<'a> {
         let center = -demod_hz * self.period;
         let lo = (center - nyquist).floor() as i64;
         let hi = (center + nyquist).ceil() as i64;
-        // Harmonic weights are already normalized by T. Accumulate
-        // in mesh order, before applying the sideband phase.
+        // All quadrature weights are normalized by T.
         let period_mean = |sample: &dyn Fn(usize) -> Complex64| {
             let mut mean = ComplexSum::default();
             for (j, &(_, weight)) in self.times.iter().enumerate() {
@@ -534,6 +536,13 @@ impl<'a> Projection<'a> {
                 .map(|trace| period_mean(&|j| trace.gains[j]))
                 .collect::<Vec<_>>()
         });
+        let carrier =
+            (self.harmonic.is_none() && readout == Some(NoiseReadout::TimeAverage)).then(|| {
+                self.times
+                    .iter()
+                    .map(|&(t, _)| phase(hz, t))
+                    .collect::<Vec<_>>()
+            });
         let mut power = 0.;
         let mut phases = Vec::with_capacity(self.times.len());
         for k in lo..=hi {
@@ -542,21 +551,29 @@ impl<'a> Projection<'a> {
             if drive.abs() * self.max_step >= 0.5 {
                 continue;
             }
-            // The constant-pencil transfer has no readout phase left.
-            let drive = if self.harmonic.is_some() {
-                shift
-            } else {
-                drive
-            };
             // The period mean integrates to zero at nonzero harmonics.
             // Subtract it first to prevent leakage on a clipped mesh.
             let remove_dc = self.harmonic.is_some() && k != 0;
             phases.clear();
-            phases.extend(
-                self.times
-                    .iter()
-                    .map(|&(t, weight)| phase(drive, t) * weight),
-            );
+            if self.harmonic.is_some() {
+                phases.extend(self.times.iter().map(|&(t, w)| phase(shift, t) * w));
+            } else if let Some(carrier) = &carrier {
+                // Stage gains already contain the widths and demodulation.
+                // Center the Fourier basis instead of the envelope. This
+                // removes the same DC leakage even for a stationary path
+                // embedded in a time-varying circuit.
+                if k == 0 {
+                    phases.extend_from_slice(carrier);
+                } else {
+                    phases.extend(self.times.iter().map(|&(t, _)| phase(shift, t)));
+                    let mean = period_mean(&|j| phases[j]);
+                    for (z, &base) in phases.iter_mut().zip(carrier) {
+                        *z = base * (*z - mean);
+                    }
+                }
+            } else {
+                phases.extend(self.times.iter().map(|&(t, _)| phase(drive, t)));
+            }
             let project = |sample: &dyn Fn(usize) -> Complex64, mean: Option<Complex64>| {
                 let dc = if remove_dc {
                     mean.unwrap_or_else(|| period_mean(sample))
@@ -668,7 +685,7 @@ impl AutonomousOrbit {
         }
         // Convert integrated timing to fractional frequency (divide by T),
         // then integrate to phase with amplitude gain f0 / offset.
-        let (thermal, flicker) = projection.fold(offset_hz, 0.)?;
+        let (thermal, flicker) = projection.fold(offset_hz, None)?;
         let em = self.lumped_phase_power(offset_hz)?;
         shooting_phase_noise(
             shot.period,
@@ -801,6 +818,54 @@ mod tests {
         // Endpoint weights (3/8, 3/8, 1/4) give mean 2, so the centered
         // amplitudes are (-1, -1, 3). Only k = ±1 pass Nyquist besides DC.
         (Complex64::new(0.75, 0.) - (phase(1., 0.375) + phase(1., 0.75)) * 0.375).norm2()
+    }
+
+    #[test]
+    fn stationary_resistor_flicker_does_not_mix_on_a_clipped_mesh() -> Result<()> {
+        // A separate pumped diode forces the stage adjoint without
+        // providing any path for conversion at the resistor.
+        let circuit = crate::parse_netlist(
+            "R1 out 0 2
+             V2 gate 0 sin(0 0.1 1)
+             D2 gate 0 dm
+             .model dm d(is=1e-14)",
+        )?;
+        let out = circuit.probe_node("out").unwrap();
+        for method in [Method::BackwardEuler, Method::TrBdf2] {
+            let sim = Simulator::new(
+                circuit.clone(),
+                Config {
+                    method,
+                    initial_step: 0.03,
+                    max_step: 0.03,
+                    adaptive: false,
+                    ..Default::default()
+                },
+                vec![],
+                true,
+            )?;
+            let orbit = ForcedOrbit::shoot(
+                &sim,
+                Shooting {
+                    period: 1.,
+                    max_newton: 3,
+                    atol: 1e-10,
+                    rtol: 1e-8,
+                },
+            )?;
+            // Only the unshifted band contributes R² S_i(f), even very
+            // close to a harmonic where a spurious 1/f fold dominates.
+            let hz = 1. + 1e-9;
+            let psd = orbit.pnoise(hz, out, NoiseReadout::TimeAverage, |_, _| {
+                Ok(vec![NoiseSource::between(
+                    out,
+                    GROUND,
+                    NoiseSpectrum::Flicker(PowerLaw { pwr: 3., exp: 1. }),
+                )])
+            })?;
+            assert!((psd * hz / 12. - 1.).abs() < 1e-12, "{method:?} {psd}");
+        }
+        Ok(())
     }
 
     #[test]

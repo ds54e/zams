@@ -1631,13 +1631,22 @@ fn shooting_flicker_exact_tr_bdf2_on_unequal_intervals() -> Result<()> {
     let w = 0.5 / 2_f64.sqrt();
     for k in -2..=2 {
         let mut gain = Z::default();
+        let mut mean = 0.;
+        let mut constant = Z::default();
         for pair in mesh.windows(2) {
             let h = pair[1] - pair[0];
             for (u, weight) in [(0., w), (crate::GAMMA, w), (1., 1. - 2. * w)] {
                 let time = pair[0] + h * u;
-                gain +=
-                    super::super::phase(TAU * f64::from(k) * time) * (h * weight * amplitude(time));
+                let basis = super::super::phase(TAU * f64::from(k) * time) * (h * weight);
+                gain += basis * amplitude(time);
+                mean += h * weight * amplitude(time);
+                constant += basis;
             }
+        }
+        // The period mean contributes only to k=0. The clipped quadrature
+        // of a constant by itself is nonzero even for the other bands.
+        if k != 0 {
+            gain -= constant * mean;
         }
         reference += gain.norm2() / ((0.25 + f64::from(k)) * F0).abs();
     }
