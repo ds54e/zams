@@ -1,16 +1,17 @@
 //! Offline commercial transient gates. Run the scaled cases with
 //! `--release --test v0430_commercial_bench_suite -- --ignored --nocapture --test-threads=1`.
-//! Timings include construction, initialization and capture of the accepted mesh.
+//! Wall times include construction, initialization and accepted mesh capture.
+//! The 1T and 4T runs overlap, so their times include contention.
 //! The three logged errors are AX vs tight AX, MX vs tight AX and MX vs AX.
-//! All three must pass. Worker replays compare every state bit before accepting
-//! a result. There is no wall-time assertion on shared CI hardware.
+//! Each sweep checks all three. The larger default SRAM targets MX replay
+//! alone. Replays compare every state bit. CI has no wall-time assertion.
 
 use std::{sync::Arc, time::Instant};
 use zams_solve::{
-    api::{AdapterMode, BoundaryChange, Coupling, PhysTime},
-    benchmarks::{PllConfig, VpiSolverAdapter},
-    cross, AnalogSolverBridge, CircuitBuilder, Config, ErrPreset, Logic, Method, Mos1, MosType,
-    Node, ReducedPreset, Result, Simulator, Source, SsE2l, SsL2e, Threshold, TralConfig, GROUND,
+    api::{AdapterMode, Coupling},
+    benchmarks::PllConfig,
+    cross, CircuitBuilder, Config, ErrPreset, Logic, Method, Mos1, MosType, Node, ReducedPreset,
+    Result, Simulator, Source, SsE2l, SsL2e, Threshold, TralConfig, GROUND,
 };
 
 const PS: f64 = 1e-12;
@@ -90,24 +91,37 @@ struct Trace {
     time: Vec<f64>,
     state: Vec<Arc<[f64]>>,
     digest: u64,
-    vco_edges: Vec<PhysTime>,
+    mos: usize,
+    vco_edges: Vec<f64>,
 }
 
 impl Trace {
-    fn push(&mut self, time: f64, state: Arc<[f64]>) {
-        assert!(time.is_finite() && state.iter().all(|v| v.is_finite()));
-        assert!(self.time.last().is_none_or(|&prev| prev <= time));
-        self.time.push(time);
-        self.state.push(state);
+    fn new(sim: &Simulator) -> Self {
+        let traits = sim.circuit.traits();
+        assert!(traits.nl_static && traits.nl_charge);
+        let mut trace = Self::default();
+        for m in sim.circuit.mos_models() {
+            assert!(m.cox > 0. && m.cgso > 0. && m.cgdo > 0. && m.cj > 0.);
+            trace.mos += 1;
+        }
+        assert!(trace.mos > 0);
+        trace.push(sim);
+        trace
+    }
+
+    fn push(&mut self, sim: &Simulator) {
+        assert!(sim.time.is_finite() && sim.x.iter().all(|v| v.is_finite()));
+        assert!(self.time.last().is_none_or(|&prev| prev <= sim.time));
+        self.time.push(sim.time);
+        self.state.push(sim.x.clone());
     }
 
     fn capture(mut sim: Simulator, stop: f64) -> Result<Self> {
-        let mut trace = Self::default();
-        trace.push(sim.time, sim.x.clone());
+        let mut trace = Self::new(&sim);
         while sim.time < stop {
             let (step, _) = sim.step(stop)?;
             assert!(step.end > step.start);
-            trace.push(sim.time, sim.x.clone());
+            trace.push(&sim);
             sim.recycle_step(step);
         }
         sim.finish_transient()?;
@@ -116,6 +130,7 @@ impl Trace {
     }
 
     fn check_replay(&self, other: &Self) {
+        assert_eq!(self.mos, other.mos);
         assert_eq!(self.time.len(), other.time.len(), "1T vs 4T mesh length");
         for (i, (&a, &b)) in self.time.iter().zip(&other.time).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "time at sample {i}");
@@ -144,22 +159,25 @@ impl Trace {
 
     // Directional threshold crossing with linear interpolation on accepted
     // steps. A missing edge is a functional failure, never a zero delay.
-    fn edge(&self, node: Node, rising: bool, start: f64, end: f64) -> f64 {
-        let first = self.time.partition_point(|&t| t <= start);
-        for i in first..self.time.len() {
-            if self.time[i - 1] >= end {
-                break;
-            }
+    fn crossings(&self, node: Node) -> impl Iterator<Item = (f64, bool)> + '_ {
+        (1..self.time.len()).filter_map(move |i| {
             let a = self.state[i - 1][node.0];
             let b = self.state[i][node.0];
-            if (a < HALF && b >= HALF && rising) || (a > HALF && b <= HALF && !rising) {
-                let t = self.time[i - 1] + (self.time[i] - self.time[i - 1]) * (HALF - a) / (b - a);
-                if (start..=end).contains(&t) {
-                    return t;
-                }
+            if (a < HALF) == (b < HALF) {
+                return None;
             }
-        }
-        panic!("missing edge on {node:?}, rising={rising}, {start:e}..{end:e} s")
+            let t = self.time[i - 1] + (self.time[i] - self.time[i - 1]) * (HALF - a) / (b - a);
+            Some((t, b > a))
+        })
+    }
+
+    fn edge(&self, node: Node, rising: bool, start: f64, end: f64) -> f64 {
+        self.crossings(node)
+            .find(|&(t, up)| up == rising && (start..=end).contains(&t))
+            .unwrap_or_else(|| {
+                panic!("missing edge on {node:?}, rising={rising}, {start:e}..{end:e} s")
+            })
+            .0
     }
 
     fn bit(&self, node: Node, t: f64, high: bool) {
@@ -171,29 +189,42 @@ impl Trace {
     }
 }
 
-fn sweep<P, T>(
+fn replay<P>(
     name: &str,
-    run: impl Fn(Preset, usize) -> Result<(Trace, P)>,
-    measure: impl Fn(&Trace, &P) -> T,
-) -> Result<[T; 3]> {
-    let timed = |preset, workers| {
+    preset: Preset,
+    run: impl Fn(Preset, usize) -> Result<(Trace, P)> + Sync,
+) -> Result<(Trace, P)> {
+    let timed = |workers| {
         let start = Instant::now();
         let (trace, probes) = run(preset, workers)?;
         let wall = start.elapsed().as_secs_f64();
         eprintln!(
-            "{name} {preset:?} {workers}T wall_s={wall:.9} samples={} digest={:016x}",
+            "{name} {preset:?} {workers}T wall_s={wall:.9} mos={} samples={} digest={:016x}",
+            trace.mos,
             trace.time.len(),
             trace.digest
         );
         Ok((trace, probes))
     };
-    let profile = |preset| -> Result<_> {
-        let (trace, probes) = timed(preset, 1)?;
-        let metrics = measure(&trace, &probes);
-        let (replay, _) = timed(preset, 4)?;
-        trace.check_replay(&replay);
+    // Independent simulations can overlap. Worker budgets still apply
+    // inside each solver, and only the single-worker trace is measured.
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| timed(4).map(|(trace, _)| trace));
+        let (trace, probes) = timed(1)?;
+        trace.check_replay(&other.join().unwrap()?);
         eprintln!("{name} {preset:?} 1T vs 4T = 0 ULP");
-        Ok(metrics)
+        Ok((trace, probes))
+    })
+}
+
+fn sweep<P, T>(
+    name: &str,
+    run: impl Fn(Preset, usize) -> Result<(Trace, P)> + Sync,
+    measure: impl Fn(&Trace, &P) -> T,
+) -> Result<[T; 3]> {
+    let profile = |preset| -> Result<_> {
+        let (trace, probes) = replay(name, preset, &run)?;
+        Ok(measure(&trace, &probes))
     };
     Ok([
         profile(Preset::TightAx)?,
@@ -220,6 +251,41 @@ fn absolute(label: &str, [reference, ax, mx]: [f64; 3], limit: f64) {
     assert!(errors.iter().all(|&e| e <= limit), "{label} > {limit}");
 }
 
+// Include startup and compare by edge number. Bound both the accumulated
+// phase error and its first difference (period error on a rising-edge train).
+fn check_edges(label: &str, [tight, ax, mx]: [&[f64]; 3]) {
+    assert!(tight.len() >= 2);
+    let worst = |a: &[f64], b: &[f64]| {
+        assert_eq!(a.len(), b.len(), "{label} edge count");
+        let mut edge = 0_f64;
+        let mut interval = 0_f64;
+        let mut prev = 0.;
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            let error = (x - y) / PS;
+            assert!(error.is_finite());
+            edge = edge.max(error.abs());
+            if i > 0 {
+                interval = interval.max((error - prev).abs());
+            }
+            prev = error;
+        }
+        (edge, interval)
+    };
+    let errors = [worst(ax, tight), worst(mx, tight), worst(mx, ax)];
+    eprintln!(
+        "{label} edges={} max_edge_error_ps={:.6?} max_interval_error_ps={:.6?}",
+        tight.len(),
+        errors.map(|e| e.0),
+        errors.map(|e| e.1)
+    );
+    for (edge, interval) in errors {
+        assert!(
+            edge <= 5. && interval <= 5.,
+            "{label}: edge {edge} ps, interval {interval} ps"
+        );
+    }
+}
+
 fn drive(b: &mut CircuitBuilder, name: &str, source: Source) -> Node {
     let pad = b.node(name);
     b.voltage(pad, GROUND, source);
@@ -236,8 +302,9 @@ fn wave(b: &mut CircuitBuilder, name: &str, points: &[(f64, f64)]) -> Node {
 }
 
 fn mos(b: &mut CircuitBuilder, kind: MosType, pins: [Node; 4], width_um: f64) {
-    // Explicit node loads plus linear gate overlap. Level one has no weak
-    // inversion, so use finite width-scaled reverse junction leakage.
+    // 0.18 um MOS1 with Ward-Dutton charge (5 fF/um²), gate overlaps
+    // (0.15 fF/um) and depletion capacitance (0.4 fF/um per junction).
+    // Level one has no weak inversion, so scale reverse leakage by width.
     b.mos1(Mos1 {
         w: width_um * 1e-6,
         l: 0.18e-6,
@@ -245,8 +312,10 @@ fn mos(b: &mut CircuitBuilder, kind: MosType, pins: [Node; 4], width_um: f64) {
         kp: if kind == MosType::Nmos { 180e-6 } else { 90e-6 },
         lambda: 0.04,
         isat: width_um * 50e-12,
-        cgso: 1e-10,
-        cgdo: 1e-10,
+        cox: 5e-3,
+        cgso: 1.5e-10,
+        cgdo: 1.5e-10,
+        cj: width_um * 0.4 * FF,
         ..Mos1::level1(kind, pins)
     });
 }
@@ -293,6 +362,7 @@ struct Column {
 struct Sram {
     supply: Node,
     select_n: Node,
+    sense_clk: Node,
     columns: Vec<Column>,
 }
 
@@ -396,57 +466,64 @@ fn sram(rows: usize) -> (CircuitBuilder, Sram) {
         Sram {
             supply,
             select_n,
+            sense_clk,
             columns,
         },
     )
 }
 
+fn run_sram(rows: usize, preset: Preset, workers: usize) -> Result<(Trace, Sram)> {
+    let (b, probes) = sram(rows);
+    let sim = preset.simulator(b, workers, 12. * PS, vec![], true)?;
+    Ok((Trace::capture(sim, 2200. * PS)?, probes))
+}
+
+fn sram_metrics(trace: &Trace, p: &Sram) -> [f64; 4] {
+    let rows = p.columns[0].cells.len();
+    let w = trace.edge(p.select_n, false, 300. * PS, 500. * PS);
+    let r = trace.edge(p.select_n, false, 1450. * PS, 1600. * PS);
+    let strobe = trace.edge(p.sense_clk, true, r, 1700. * PS);
+    let mut delta = VDD;
+    let mut write = 0_f64;
+    let mut read = 0_f64;
+    for (col, c) in p.columns.iter().enumerate() {
+        for (row, q) in c.cells.iter().enumerate() {
+            let initial = (row + col) % 2 == 1;
+            let final_bit = initial ^ (row + 1 == rows);
+            for (i, &node) in q.iter().enumerate() {
+                trace.bit(node, 80. * PS, initial ^ (i == 1));
+                trace.bit(node, 1200. * PS, final_bit ^ (i == 1));
+                trace.bit(node, 2180. * PS, final_bit ^ (i == 1));
+            }
+        }
+        let low = (rows + col) % 2;
+        let q = c.cells[rows - 1];
+        for i in 0..2 {
+            write = write.max(trace.edge(q[i], i != low, w, 700. * PS) - w);
+            trace.bit(c.lines[i], 1300. * PS, true);
+            trace.bit(c.sense[i], 1900. * PS, i == low);
+        }
+        let dv = trace.at(c.lines[1 - low], strobe) - trace.at(c.lines[low], strobe);
+        assert!(dv > 0.1, "column {col} at sense strobe: {dv} V");
+        delta = delta.min(dv);
+        read = read.max(trace.edge(c.sense[1 - low], false, strobe, 1900. * PS) - r);
+    }
+    // Sample the VDD branch at uniform intervals in precharged
+    // standby, after DC initialization and before any edge.
+    let leakage = [20., 40., 60., 80.]
+        .map(|t| -trace.at(p.supply, t * PS))
+        .iter()
+        .sum::<f64>()
+        / 4.;
+    assert!((1e-11..1e-8).contains(&(leakage / (rows * 8) as f64)));
+    [write / PS, read / PS, leakage * 1e9, delta * 1e3]
+}
+
 fn check_sram(rows: usize) -> Result<()> {
     let [tight, ax, mx] = sweep(
         &format!("sram {rows}x8"),
-        |preset, workers| {
-            let (b, probes) = sram(rows);
-            let sim = preset.simulator(b, workers, 12. * PS, vec![], true)?;
-            Ok((Trace::capture(sim, 2200. * PS)?, probes))
-        },
-        |trace, p| {
-            let w = trace.edge(p.select_n, false, 300. * PS, 500. * PS);
-            let r = trace.edge(p.select_n, false, 1450. * PS, 1600. * PS);
-            let mut write = 0_f64;
-            let mut read = 0_f64;
-            for (col, c) in p.columns.iter().enumerate() {
-                for (row, q) in c.cells.iter().enumerate() {
-                    let initial = (row + col) % 2 == 1;
-                    let final_bit = initial ^ (row + 1 == rows);
-                    for (i, &node) in q.iter().enumerate() {
-                        trace.bit(node, 80. * PS, initial ^ (i == 1));
-                        trace.bit(node, 1200. * PS, final_bit ^ (i == 1));
-                        trace.bit(node, 2180. * PS, final_bit ^ (i == 1));
-                    }
-                }
-                let low = (rows + col) % 2;
-                let q = c.cells[rows - 1];
-                for i in 0..2 {
-                    write = write.max(trace.edge(q[i], i != low, w, 700. * PS) - w);
-                    trace.bit(c.lines[i], 1300. * PS, true);
-                    trace.bit(c.sense[i], 1900. * PS, i == low);
-                }
-                assert!(
-                    trace.at(c.lines[1 - low], 1900. * PS) - trace.at(c.lines[low], 1900. * PS)
-                        > 0.1
-                );
-                read = read.max(trace.edge(c.sense[1 - low], false, r, 1900. * PS) - r);
-            }
-            // Sample the VDD branch at uniform intervals in precharged
-            // standby, after DC initialization and before any edge.
-            let leakage = [20., 40., 60., 80.]
-                .map(|t| -trace.at(p.supply, t * PS))
-                .iter()
-                .sum::<f64>()
-                / 4.;
-            assert!((1e-11..1e-8).contains(&(leakage / (rows * 8) as f64)));
-            [write / PS, read / PS, leakage * 1e9]
-        },
+        |preset, workers| run_sram(rows, preset, workers),
+        sram_metrics,
     )?;
     for (i, label, limit) in [
         (0, "write_ps", 1.),
@@ -455,6 +532,7 @@ fn check_sram(rows: usize) -> Result<()> {
     ] {
         relative(label, [tight[i], ax[i], mx[i]], limit);
     }
+    absolute("sense_delta_mV", [tight[3], ax[3], mx[3]], 5.);
     eprintln!("sram bits={} wrong=0", rows * 8);
     Ok(())
 }
@@ -462,6 +540,19 @@ fn check_sram(rows: usize) -> Result<()> {
 #[test]
 fn sram_4x8() -> Result<()> {
     check_sram(4)
+}
+
+#[test]
+fn sram_parallel_mos() -> Result<()> {
+    // The full write/read cycle, sized for four 256-channel grains in
+    // evaluate_devices. Count assembled channels, excluding passive loads.
+    let (trace, probes) = replay("sram 18x8", Preset::Mx, |preset, workers| {
+        run_sram(18, preset, workers)
+    })?;
+    assert!(trace.mos >= 4 * 256);
+    let [_, _, _, delta] = sram_metrics(&trace, &probes);
+    eprintln!("sram 18x8 min_sense_delta_mV={delta:.6}");
+    Ok(())
 }
 
 #[test]
@@ -609,98 +700,240 @@ fn pex_large_grid() -> Result<()> {
     check_soc(32, 12)
 }
 
-// Closed-loop charge pump. Integrate VCO phase in cycles and drive the
-// digital divider from actual periodic crossings, including during pull-in.
+// Current-starved three-stage ring. The control drives all three footers
+// and a replica that biases the PMOS headers. Release the alternating ICs
+// into the odd loop, with no externally supplied clock or phase ramp.
+fn ring(b: &mut CircuitBuilder, vdd: Node, ctrl: Node) -> Node {
+    let bias = b.node("header_bias");
+    nmos(b, bias, ctrl, GROUND, 2.);
+    pmos(b, bias, bias, vdd, 4.);
+    b.ic(bias, HALF);
+    let stages = ["ro0", "ro1", "ro2"].map(|s| b.node(s));
+    for (i, &out) in stages.iter().enumerate() {
+        let input = stages[(i + 2) % 3];
+        let head = b.private_node();
+        let foot = b.private_node();
+        pmos(b, head, bias, vdd, 4.);
+        mos(b, MosType::Pmos, [out, input, head, vdd], 3.);
+        nmos(b, out, input, foot, 1.5);
+        nmos(b, foot, ctrl, GROUND, 2.);
+        b.capacitor(out, GROUND, 12. * FF);
+        b.ic(head, VDD);
+        b.ic(out, if i == 1 { VDD } else { 0. });
+    }
+    stages[2]
+}
+
+#[test]
+fn fastspice_free_running_ring() -> Result<()> {
+    let [tight, ax, mx] = sweep(
+        "ring",
+        |preset, workers| {
+            let mut b = CircuitBuilder::new();
+            let vdd = drive(&mut b, "vdd", Source::Dc(VDD));
+            let ctrl = drive(&mut b, "ctrl", Source::Dc(HALF));
+            b.ic(vdd, VDD);
+            b.ic(ctrl, HALF);
+            let out = ring(&mut b, vdd, ctrl);
+            let sim = preset.simulator(b, workers, 1.5 * PS, vec![], false)?;
+            Ok((Trace::capture(sim, 10e-9)?, out))
+        },
+        |trace, &out| {
+            let edges: Vec<_> = trace.crossings(out).map(|(t, _)| t).collect();
+            assert_eq!(edges.len(), 18, "expected nine full swings");
+            for (i, pair) in edges.windows(2).enumerate() {
+                trace.bit(out, 0.5 * (pair[0] + pair[1]), i % 2 == 0);
+            }
+            // Seven complete periods from the second to ninth rising edge.
+            let freq = 7. / (edges[16] - edges[2]);
+            assert!((850e6..1e9).contains(&freq));
+            (freq, edges)
+        },
+    )?;
+    relative("ring_MHz", [tight.0, ax.0, mx.0].map(|f| f * 1e-6), 0.25);
+    check_edges("ring", [&tight.1, &ax.1, &mx.1]);
+    Ok(())
+}
+
+// Diode-connected PMOS and NMOS establish the reference current through
+// the resistor. Mirror it into two switched branches sharing a high-Z load.
+fn charge_pump(b: &mut CircuitBuilder, vdd: Node, up_n: Node, dn: Node, ctrl: Node) -> [Node; 2] {
+    let [bp, bn, src, sink] = ["bp", "bn", "src", "sink"].map(|s| b.node(s));
+    pmos(b, bp, bp, vdd, 1.6);
+    b.resistor(bp, bn, 7500.);
+    nmos(b, bn, bn, GROUND, 0.8);
+    pmos(b, src, bp, vdd, 1.6);
+    mos(b, MosType::Pmos, [ctrl, up_n, src, vdd], 1.2);
+    nmos(b, ctrl, dn, sink, 0.6);
+    nmos(b, sink, bn, GROUND, 0.8);
+    // Balance the larger switched PMOS diffusion on the sourcing side.
+    b.capacitor(sink, GROUND, 0.5 * FF);
+    b.ic(bp, 0.66);
+    b.ic(bn, 0.54);
+    b.ic(src, VDD);
+    [bp, bn]
+}
+
+#[test]
+fn fastspice_mirror_kickback_and_leakage() -> Result<()> {
+    const LOAD: f64 = 80. * FF;
+    let [tight, ax, mx] = sweep(
+        "pump",
+        |preset, workers| {
+            let mut b = CircuitBuilder::new();
+            let vdd = drive(&mut b, "vdd", Source::Dc(VDD));
+            let up_n = wave(
+                &mut b,
+                "up_n",
+                &[(0., VDD), (300., VDD), (320., 0.), (820., 0.), (840., VDD)],
+            );
+            let dn = wave(
+                &mut b,
+                "dn",
+                &[
+                    (0., 0.),
+                    (1400., 0.),
+                    (1420., VDD),
+                    (1920., VDD),
+                    (1940., 0.),
+                ],
+            );
+            let ctrl = b.node("ctrl");
+            let bias = charge_pump(&mut b, vdd, up_n, dn, ctrl);
+            b.capacitor(ctrl, GROUND, LOAD);
+            b.ic(vdd, VDD);
+            b.ic(up_n, VDD);
+            b.ic(ctrl, HALF);
+            let sim = preset.simulator(b, workers, 1e-9, vec![], false)?;
+            Ok((Trace::capture(sim, 410e-9)?, (ctrl, bias)))
+        },
+        |trace, &(ctrl, [bp, bn])| {
+            // Measure switch feedthrough back into the reference gates
+            // over the first 200 ps of each pulse on the accepted mesh.
+            let kick = |node, start, sign: f64| {
+                let before = trace.at(node, start * PS);
+                trace
+                    .time
+                    .iter()
+                    .zip(&trace.state)
+                    .filter(|&(&t, _)| (start * PS..=(start + 200.) * PS).contains(&t))
+                    .map(|(_, x)| sign * (x[node.0] - before) * 1e3)
+                    .fold(0., f64::max)
+            };
+            let up = trace.at(ctrl, 1200. * PS) - trace.at(ctrl, 300. * PS);
+            let down = trace.at(ctrl, 1400. * PS) - trace.at(ctrl, 2500. * PS);
+            let kicks = [kick(bp, 300., -1.), kick(bn, 1400., 1.)];
+            assert!([up, down].iter().all(|v| (0.08..0.14).contains(v)));
+            assert!(kicks.iter().all(|mv| (10.0..50.0).contains(mv)));
+            // Once both switches have been off for 8 ns, C*dV/dt measures
+            // net leakage. The 0.6 um width imbalance predicts +30 pA.
+            let leak = LOAD * (trace.at(ctrl, 410e-9) - trace.at(ctrl, 10e-9)) / 400e-9;
+            assert!((25e-12..35e-12).contains(&leak), "leakage {leak} A");
+            [1e3 * up, 1e3 * down, kicks[0], kicks[1], leak * 1e12]
+        },
+    )?;
+    for (i, label) in ["up_mV", "dn_mV", "p_kick_mV", "n_kick_mV", "leak_pA"]
+        .iter()
+        .enumerate()
+    {
+        relative(label, [tight[i], ax[i], mx[i]], 3.);
+    }
+    Ok(())
+}
+
+// Only the PFD and divider are digital. Each divided rising half-supply
+// crossing feeds back through the switched mirrors and passive RC filter.
 fn pll(cfg: &PllConfig, cycles: u64, preset: Preset, workers: usize) -> Result<(Trace, Node)> {
     let mut b = CircuitBuilder::new();
-    let rail = drive(&mut b, "rail", Source::Dc(1.));
-    let [up, dn, ctrl, zero, phase] = ["up", "dn", "ctrl", "zero", "phase"].map(|s| b.node(s));
-    let pumps = [up, dn].map(|pad| {
-        let mut d = SsL2e::new(rail, pad, GROUND, 50., Coupling::Pin4);
-        d.drive(0., Logic::Low, 6, 6);
+    let vdd = drive(&mut b, "vdd", Source::Dc(VDD));
+    let [up_n, dn, ctrl, zero] = ["up_n", "dn", "ctrl", "zero"].map(|s| b.node(s));
+    b.ic(vdd, VDD);
+    b.ic(up_n, VDD);
+    let pumps = [(up_n, Logic::High), (dn, Logic::Low)].map(|(pad, idle)| {
+        let mut d = SsL2e::new(vdd, pad, GROUND, 100., Coupling::Pin4);
+        d.transition = 12. * PS;
+        d.drive(-d.transition, idle, 6, 6);
         b.l2e(d)
     });
-    b.vccs(GROUND, ctrl, up, dn, cfg.i_cp);
-    // A small bleed requires two ps of net UP pulse per reference cycle.
-    b.current(
-        ctrl,
-        GROUND,
-        Source::Dc(cfg.i_cp * (2. * PS * cfg.f_ref_hz)),
-    );
+    charge_pump(&mut b, vdd, up_n, dn, ctrl);
     b.capacitor(ctrl, GROUND, cfg.c_p);
     b.resistor(ctrl, zero, cfg.r_z);
     b.capacitor(zero, GROUND, cfg.c_z);
     b.ic(ctrl, cfg.v_ctrl_init);
     b.ic(zero, cfg.v_ctrl_init);
-    const C_PHASE: f64 = 1e-12;
-    b.capacitor(phase, GROUND, C_PHASE);
-    b.current(
-        GROUND,
-        phase,
-        Source::Dc(C_PHASE * (cfg.f0_hz - cfg.k_vco_hz_per_v * cfg.v_nom)),
-    );
-    b.vccs(GROUND, phase, ctrl, GROUND, C_PHASE * cfg.k_vco_hz_per_v);
+    let out = ring(&mut b, vdd, ctrl);
     let clock = cross(
-        phase,
-        Threshold::Periodic {
-            period: 1.,
-            offset: 0.,
+        out,
+        Threshold::Absolute {
+            low: 0.4 * VDD,
+            high: HALF,
         },
         cfg.vco_part,
         cfg.vco_slot,
         cfg.vco_driver,
     );
-    let sim = preset.simulator(b, workers, 1. / cfg.f0_hz, vec![clock], false)?;
-    let nodes: Vec<_> = (0..sim.x.len()).map(Node).collect();
-    let tick = cfg.tick_sec;
-    let end = PhysTime::from_sec((cycles as f64 + 0.5) / cfg.f_ref_hz, tick)?;
-    let mut bridge = AnalogSolverBridge::new(sim, tick, cfg.history_capacity)?;
-    bridge.bind_input(cfg.up_slot, pumps[0])?;
-    bridge.bind_input(cfg.dn_slot, pumps[1])?;
-    bridge.stop_at(end)?;
-    let mut host = VpiSolverAdapter::new(bridge, [cfg.vco_part]);
+    // Reduce the step ceiling when the VCO runs longer between corrections.
+    let step = 8. * PS / f64::from(cfg.n_div);
+    let mut sim = preset.simulator(b, workers, step, vec![clock], false)?;
+    let mut trace = Trace::new(&sim);
+    let end = (cycles as f64 + 0.35) / cfg.f_ref_hz;
+    // Equal clock-to-Q delays. Even MX must discover the exact crossing
+    // before either gate changes, then land on its scheduled drive time.
+    const DELAY: f64 = 32. * PS;
+    assert!(sim.config.max_step < DELAY);
     let mut next = 1;
-    let mut trace = Trace::default();
+    let mut divided = f64::INFINITY;
+    let mut reset = f64::INFINITY;
     let mut pfd = [false; 2];
-    loop {
-        let reference = PhysTime::from_clock_edge(next, cfg.f_ref_hz, tick)?;
-        let limit = end.min(reference);
-        let at = host.next_event_time(limit)?.unwrap_or(limit);
-        let prev = pfd;
-        if at == reference {
-            pfd[0] = true;
-            next += 1;
-        }
-        for event in host.step_to(at)? {
-            if Logic::from_value(&event.drive.value)? == Logic::High {
-                trace.vco_edges.push(event.at);
+    while sim.time < end {
+        let reference = next as f64 / cfg.f_ref_hz + DELAY;
+        let limit = end.min(reference).min(divided).min(reset);
+        let (step, events) = sim.step(limit)?;
+        assert!(step.end > step.start);
+        sim.recycle_step(step);
+        for event in events {
+            if event.value == Logic::High {
+                trace.vco_edges.push(event.time);
                 if trace.vco_edges.len().is_multiple_of(cfg.n_div as usize) {
-                    pfd[1] = true;
+                    assert!(divided.is_infinite());
+                    divided = event.time + DELAY;
                 }
             }
         }
-        // Two set flops and an asynchronous reset. An early divided clock
-        // sinks current until REF arrives, a late one sources it.
-        if pfd == [true; 2] {
+        let prev = pfd;
+        if sim.time == reference {
+            pfd[0] = true;
+            next += 1;
+        }
+        if sim.time == divided {
+            pfd[1] = true;
+            divided = f64::INFINITY;
+        }
+        if sim.time == reset {
             pfd = [false; 2];
+            reset = f64::INFINITY;
         }
         if pfd != prev {
-            let changes = std::array::from_fn::<_, 2, _>(|i| BoundaryChange {
-                slot: [cfg.up_slot, cfg.dn_slot][i],
-                value: if pfd[i] { Logic::High } else { Logic::Low }.value(),
-                strength: vec![(6, 6)],
-                forced_bits: vec![],
-            });
-            assert!(host.put_digital(at, &changes)?.is_empty());
+            // Delayed common reset gives both switches a finite on-time
+            // even at lock. The leading edge sets the net pump direction.
+            if pfd == [true; 2] {
+                reset = sim.time + 40. * PS;
+            }
+            // UP closes a PMOS, DOWN closes an NMOS.
+            for (i, high) in [!pfd[0], pfd[1]].into_iter().enumerate() {
+                if prev[i] != pfd[i] {
+                    let level = if high { Logic::High } else { Logic::Low };
+                    sim.circuit
+                        .driver_mut(pumps[i])
+                        .drive(sim.time, level, 6, 6);
+                }
+            }
+            assert!(sim.jump()?.is_empty());
         }
-        host.bridge_mut().seal_with_mesh(at, 0, &nodes, |t, x| {
-            trace.push(t.diff_sec(PhysTime(0), tick), Arc::from(x));
-        })?;
-        if at == end {
-            break;
-        }
+        trace.push(&sim);
     }
-    trace.digest = host.bridge().committed_trajectory_hash();
+    sim.finish_transient()?;
+    trace.digest = sim.trajectory_digest().unwrap();
     Ok((trace, ctrl))
 }
 
@@ -723,9 +956,8 @@ fn check_pll(cfg: PllConfig, cycles: u64) -> Result<()> {
             let mut offset = 0.;
             const WINDOW: usize = 16;
             for (i, group) in trace.vco_edges.chunks_exact(n).enumerate() {
-                let reference =
-                    PhysTime::from_clock_edge(i as u64 + 1, cfg.f_ref_hz, cfg.tick_sec).unwrap();
-                let phase_ps = group[n - 1].diff_sec(reference, cfg.tick_sec) / PS;
+                let reference = (i + 1) as f64 / cfg.f_ref_hz;
+                let phase_ps = (group[n - 1] - reference) / PS;
                 let v = trace.at(ctrl, (i as f64 + 1.25) * period);
                 let locked = (v - cfg.v_nom).abs() <= 0.002 && phase_ps.abs() <= 5.;
                 if !locked {
@@ -740,13 +972,17 @@ fn check_pll(cfg: PllConfig, cycles: u64) -> Result<()> {
                 last_bad > 0 && last_bad + WINDOW <= cycles as usize,
                 "no sustained acquisition, last bad cycle {last_bad}/{cycles}"
             );
-            assert!((offset - 2.).abs() < 0.5, "pump balance at {offset} ps");
-            [(last_bad + 1) as f64 * period * 1e9, settled, offset]
+            (
+                [(last_bad + 1) as f64 * period * 1e9, settled, offset],
+                trace.vco_edges.clone(),
+            )
         },
     )?;
+    check_edges("pll", [&tight.1, &ax.1, &mx.1]);
+    let [tight, ax, mx] = [tight.0, ax.0, mx.0];
     relative("lock_ns", [tight[0], ax[0], mx[0]], 2.);
     absolute("settled_mV", [tight[1], ax[1], mx[1]], 2.);
-    absolute("phase_ps", [tight[2], ax[2], mx[2]], 5.);
+    absolute("mean_phase_ps", [tight[2], ax[2], mx[2]], 1.);
     Ok(())
 }
 
@@ -754,32 +990,36 @@ fn check_pll(cfg: PllConfig, cycles: u64) -> Result<()> {
 fn charge_pump_pll() -> Result<()> {
     check_pll(
         PllConfig {
-            f_ref_hz: 100e6,
-            n_div: 12,
-            f0_hz: 1.2e9,
-            c_z: 8e-12,
-            c_p: 0.8e-12,
-            r_z: 10000.,
+            f_ref_hz: 500e6,
+            n_div: 2,
+            f0_hz: 1e9,
+            v_nom: 0.614,
+            v_ctrl_init: 0.59,
+            c_z: 0.75e-12,
+            c_p: 50e-15,
+            r_z: 9000.,
             ..PllConfig::default()
         },
-        80,
+        26,
     )
 }
 
 #[test]
-#[ignore = "2.4 GHz VCO and slow 100 pF loop filter"]
+#[ignore = "divide-by-four PLL with a slower loop filter"]
 fn long_lock_pll() -> Result<()> {
     check_pll(
         PllConfig {
-            f_ref_hz: 40e6,
-            n_div: 60,
-            f0_hz: 2.4e9,
-            c_z: 100e-12,
-            c_p: 10e-12,
-            r_z: 6970.,
+            f_ref_hz: 250e6,
+            n_div: 4,
+            f0_hz: 1e9,
+            v_nom: 0.614,
+            v_ctrl_init: 0.59,
+            c_z: 4e-12,
+            c_p: 200e-15,
+            r_z: 5000.,
             ..PllConfig::default()
         },
-        400,
+        52,
     )
 }
 
@@ -833,7 +1073,7 @@ fn trap() -> (CircuitBuilder, Trap) {
     pass_gate(&mut b, vdd, vin, base, sample);
     nmos(&mut b, boost, reset, GROUND, 4.);
     nmos(&mut b, base, reset, GROUND, 4.);
-    nmos(&mut b, top, boost, vin, 10.);
+    nmos(&mut b, top, boost, vin, 8.);
 
     // Static CMOS code drivers switch 100 -> 011. Disconnect the LSB
     // pass gate before toggling its driver again, leaving two floating plates.
