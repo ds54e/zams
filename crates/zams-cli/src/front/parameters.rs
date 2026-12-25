@@ -177,6 +177,25 @@ fn literal_options(line: &SpiceLine, args: &str) -> Option<()> {
     literal.then_some(())
 }
 
+// DC axes can become grid steps before the literal environment is installed.
+// Only the source names and LIST keyword are exempt from the numeric check.
+fn literal_dc(args: &str) -> Option<()> {
+    let fields = tokens(args).ok()?;
+    let literals = |values: &[&str]| values.iter().all(|v| crate::expr::scalar(v).is_ok());
+    let literal = match fields.as_slice() {
+        [_, kind, values @ ..] if kind.eq_ignore_ascii_case("list") => {
+            !values.is_empty() && literals(values)
+        }
+        _ => {
+            let (axes, rest) = fields.as_chunks::<4>();
+            rest.is_empty()
+                && matches!(axes.len(), 1 | 2)
+                && axes.iter().all(|axis| literals(&axis[1..]))
+        }
+    };
+    literal.then_some(())
+}
+
 // Large corner tables commonly consist entirely of independent decimal
 // literals. Bind these once, without constructing an expression, origin and
 // dependency graph for every coefficient. Keep overlays, guards and sweep
@@ -203,6 +222,7 @@ pub(super) fn literal_table(cards: &Cards) -> Option<Arc<Env>> {
         match lowercase(cmd).as_ref() {
             ".step" | ".alter" | ".temp" | ".if" | ".func" | ".control" => return None,
             ".option" | ".options" => literal_options(line, args)?,
+            ".dc" => literal_dc(args)?,
             ".subckt" => depth += 1,
             ".ends" => depth = depth.checked_sub(1)?,
             ".param" if depth == 0 => {
@@ -444,13 +464,29 @@ mod tests {
             Ok((params, args))
         };
         assert_eq!(bind(&fast)?, bind(&ordinary)?);
-        for options in [
+        for directive in [
             ".options abstol=1e-12",
             ".option method=gear, gmin=1p savecurrents",
+            ".dc R1 1k 2k 500",
+            ".dc V1 LIST 0 1 0",
+            ".dc V1 -1 1 0.1 R1 1k 2k 500",
         ] {
-            assert!(literal_table(&deck(&table, options)).is_some(), "{options}");
+            assert!(
+                literal_table(&deck(&table, directive)).is_some(),
+                "{directive}"
+            );
         }
-        assert!(literal_table(&deck(&table, ".option tnom={t0}")).is_none());
+        for directive in [
+            ".option tnom={t0}",
+            ".dc R1 1k coefficient_1 500",
+            ".dc V1 list 0 {t0 + 1} 0",
+            ".DC V1 -1 1 0.1 R1 1k 2k 't0*2'",
+        ] {
+            assert!(
+                literal_table(&deck(&table, directive)).is_none(),
+                "{directive}"
+            );
+        }
         for (options, expected) in [
             (".options temp={t0}", 42.),
             (".OpTiOn abstol=1e-12, TEMP = t0", 42.),
