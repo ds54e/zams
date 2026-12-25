@@ -9,6 +9,9 @@ use std::sync::Arc;
 pub(super) const U16_SLOTS: usize = u16::MAX as usize + 1;
 pub(super) const MAX_SLOTS: usize = 2 * U16_SLOTS;
 
+const COLUMN_SLOTS: usize = u8::MAX as usize + 1;
+const TILE_ROWS: usize = 8;
+
 // All products in a schedule use the same slot width. Keep the width
 // check outside the inner product loop.
 enum Products {
@@ -25,7 +28,41 @@ impl Products {
     }
 }
 
+// One broadcast and four consecutive L multipliers. Byte offsets let the
+// compiler prove all accesses to a 256-entry column workspace are in bounds.
+struct Scatter4 {
+    first: u16,
+    pivot: u8,
+    rows: [u8; 4],
+}
+
+impl Scatter4 {
+    #[inline(never)]
+    fn run(groups: &[Self], previous: &[f64], x: &mut [f64; COLUMN_SLOTS]) {
+        for group in groups {
+            group.apply(previous, x);
+        }
+    }
+
+    #[inline(always)]
+    fn apply(&self, previous: &[f64], x: &mut [f64; COLUMN_SLOTS]) {
+        let v = x[self.pivot as usize];
+        let l = previous[self.first as usize..].first_chunk::<4>().unwrap();
+        // Gather before scattering. A short group repeats its first real
+        // destination in the unused leading lanes. Only the last store to
+        // that row survives, with exactly its own rounded product.
+        let mut y = self.rows.map(|i| x[i as usize]);
+        for i in 0..4 {
+            y[i] -= l[i] * v;
+        }
+        for (&row, value) in self.rows.iter().zip(y) {
+            x[row as usize] = value;
+        }
+    }
+}
+
 struct Scatter<I> {
+    groups: Vec<Scatter4>,
     // One [first L slot, length] per irregular U entry, in pivot order.
     lower: Vec<[I; 2]>,
     destinations: Vec<I>,
@@ -38,12 +75,19 @@ struct Scatter<I> {
 
 impl<I: Copy + Into<u32>> Scatter<I> {
     fn apply(&self, c: &Header, previous: &[f64], x: &mut [f64]) {
-        let start = c.update_start as usize;
-        let indexed = &self.lower[start..start + c.indexed as usize];
-        let dense = c.diag - c.start - indexed.len();
-        let mut rows = &self.destinations[c.dst_start as usize..];
+        let count = c.indexed as usize;
+        let dense = c.diag - c.start - count;
+        let indexed = || {
+            let start = c.update_start as usize;
+            (
+                &self.lower[start..start + count],
+                &self.destinations[c.dst_start as usize..],
+            )
+        };
         #[cfg(test)]
         if self.scalar {
+            let (indexed, mut rows) = indexed();
+            let x = &mut x[..c.end - c.start];
             // Same compact slots, one predecessor at a time.
             for (u, &[start, len]) in indexed.iter().enumerate() {
                 let first = start.into() as usize;
@@ -64,59 +108,84 @@ impl<I: Copy + Into<u32>> Scatter<I> {
             }
             return;
         }
-        for (u, &[start, len]) in indexed.iter().enumerate() {
-            let first = start.into() as usize;
-            let n = len.into() as usize;
-            let (dst, rest) = rows.split_at(n);
-            rows = rest;
-            let v = x[u];
-            // The destinations increase strictly within this product.
-            // Expose independent updates without combining any pivots.
-            let (groups, rem) = dst.as_chunks::<4>();
-            let (multipliers, tail) = previous[first..first + n].as_chunks::<4>();
-            for (indices, mult) in groups.iter().zip(multipliers) {
-                for j in 0..4 {
-                    x[indices[j].into() as usize] -= mult[j] * v;
+        if !c.groups.is_empty() {
+            let x = x.first_chunk_mut::<COLUMN_SLOTS>().unwrap();
+            let groups = &self.groups[c.groups.start as usize..c.groups.end as usize];
+            Scatter4::run(groups, previous, x);
+        } else {
+            let (indexed, mut rows) = indexed();
+            for (u, &[start, len]) in indexed.iter().enumerate() {
+                let first = start.into() as usize;
+                let n = len.into() as usize;
+                let (dst, rest) = rows.split_at(n);
+                rows = rest;
+                let v = x[u];
+                // The destinations increase strictly within this product.
+                // Expose independent updates without combining any pivots.
+                let (groups, rem) = dst.as_chunks::<4>();
+                let (multipliers, tail) = previous[first..first + n].as_chunks::<4>();
+                for (indices, mult) in groups.iter().zip(multipliers) {
+                    for j in 0..4 {
+                        x[indices[j].into() as usize] -= mult[j] * v;
+                    }
                 }
-            }
-            for (&d, &l) in rem.iter().zip(tail) {
-                x[d.into() as usize] -= l * v;
+                for (&d, &l) in rem.iter().zip(tail) {
+                    x[d.into() as usize] -= l * v;
+                }
             }
         }
         if dense != 0 {
-            let mut tail = &mut x[indexed.len()..];
-            let tiles = &self.tiles[c.tile_start as usize..];
-            let (full, rest) = tiles.split_at(dense / 4);
-            for &slots in full {
-                let (u, dst) = tail.split_first_chunk_mut::<4>().unwrap();
-                let [a, b, c, d] = std::array::from_fn(|i| {
-                    let start = slots[i].into() as usize;
-                    &previous[start..start + dst.len() + 3 - i]
-                });
-                tile::lower::<false>(u, a, b, c);
-                tile::update(dst, [&a[3..], &b[2..], &c[1..], d], *u);
-                tail = dst;
+            self.dense(
+                c.tile_start,
+                dense,
+                previous,
+                &mut x[count..c.end - c.start],
+            );
+        }
+    }
+
+    // Keep the register-heavy rectangular update out of the indexed loop.
+    #[inline(never)]
+    fn dense(&self, tile_start: u16, dense: usize, previous: &[f64], mut tail: &mut [f64]) {
+        let tiles = &self.tiles[tile_start as usize..];
+        let (full, rest) = tiles.split_at(dense / 4);
+        for &slots in full {
+            let (u, dst) = tail.split_first_chunk_mut::<4>().unwrap();
+            let [a, b, c, d] = std::array::from_fn(|i| {
+                let start = slots[i].into() as usize;
+                &previous[start..start + dst.len() + 3 - i]
+            });
+            tile::lower::<false>(u, a, b, c);
+            // Two independent four-row vectors per iteration. Keep the
+            // triangular dependencies and the final short tail in tile.
+            let (rows, rem) = dst.as_chunks_mut::<TILE_ROWS>();
+            let [(a, at), (b, bt), (c, ct), (d, dt)] =
+                [&a[3..], &b[2..], &c[1..], d].map(|col| col.as_chunks::<TILE_ROWS>());
+            for (j, row) in rows.iter_mut().enumerate().rev() {
+                tile::update(row, [&a[j], &b[j], &c[j], &d[j]], *u);
             }
-            if dense & 2 != 0 {
-                let m = rest[0][0].into() as usize;
-                let n = rest[0][1].into() as usize;
-                let ([u, v], dst) = tail.split_first_chunk_mut::<2>().unwrap();
-                let a = &previous[m..m + dst.len() + 1];
-                let b = &previous[n..n + dst.len()];
-                *v -= a[0] * *u;
-                for ((x, &l), &r) in dst.iter_mut().zip(&a[1..]).zip(b) {
-                    *x -= l * *u;
-                    *x -= r * *v;
-                }
-                tail = dst;
+            tile::update(rem, [at, bt, ct, dt], *u);
+            tail = dst;
+        }
+        if dense & 2 != 0 {
+            let m = rest[0][0].into() as usize;
+            let n = rest[0][1].into() as usize;
+            let ([u, v], dst) = tail.split_first_chunk_mut::<2>().unwrap();
+            let a = &previous[m..m + dst.len() + 1];
+            let b = &previous[n..n + dst.len()];
+            *v -= a[0] * *u;
+            for ((x, &l), &r) in dst.iter_mut().zip(&a[1..]).zip(b) {
+                *x -= l * *u;
+                *x -= r * *v;
             }
-            if dense & 1 != 0 {
-                let m = rest[0][dense & 2].into() as usize;
-                let (u, dst) = tail.split_first_mut().unwrap();
-                let mult = &previous[m..m + dst.len()];
-                for (v, &l) in dst.iter_mut().zip(mult) {
-                    *v -= l * *u;
-                }
+            tail = dst;
+        }
+        if dense & 1 != 0 {
+            let m = rest[0][dense & 2].into() as usize;
+            let (u, dst) = tail.split_first_mut().unwrap();
+            let mult = &previous[m..m + dst.len()];
+            for (v, &l) in dst.iter_mut().zip(mult) {
+                *v -= l * *u;
             }
         }
     }
@@ -132,6 +201,7 @@ struct Header {
     indexed: u16,
     tile_start: u16,
     mask_end: u32,
+    groups: Range<u32>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -256,6 +326,7 @@ impl CompactPattern {
         let mut rows: Vec<usize> = Vec::with_capacity(fill);
         let mut sources = Vec::with_capacity(fill);
         let mut products = Vec::new();
+        let mut groups = Vec::new();
         let mut tiles = Vec::new();
         let mut destinations = Vec::new();
         let mut work = 0;
@@ -287,6 +358,17 @@ impl CompactPattern {
             } else {
                 upper.len()
             };
+            // Amortize staging the column over several indexed pivots.
+            // A partial group ends on its last multiplier. Since predecessors
+            // are sorted, four readable slots at the first end suffice for all.
+            let packed = fill <= U16_SLOTS
+                && split >= 8
+                && c.rows.len() <= COLUMN_SLOTS
+                && cols[upper[0]].end >= 4
+                && upper[..split]
+                    .iter()
+                    .any(|&p| cols[p].diag + 1 < cols[p].end);
+            let group_start = groups.len() as u32;
             let update_start = products.len() as u32;
             // Only columns with at least nine slots have tiles. Even
             // rounding up their suffixes uses at most MAX_SLOTS / 3 tiles.
@@ -308,6 +390,22 @@ impl CompactPattern {
                 // diagonal slot, so the first offset always fits.
                 let offset = I::try_from(lower.start).ok()?;
                 if u < split {
+                    if packed {
+                        for start in lower.clone().step_by(4) {
+                            let first = (start + 4).min(lower.end) - 4;
+                            groups.push(Scatter4 {
+                                first: first as u16,
+                                pivot: u as u8,
+                                rows: std::array::from_fn(|j| {
+                                    slots[rows[start.max(first + j)]].into() as u8
+                                }),
+                            });
+                        }
+                        // Tests retain the independent one-pivot oracle.
+                        if !cfg!(test) {
+                            continue;
+                        }
+                    }
                     products.push([offset, I::try_from(lower.len()).ok()?]);
                     for m in lower {
                         let dst = slots[rows[m]];
@@ -325,6 +423,10 @@ impl CompactPattern {
                     tiles.last_mut().unwrap()[lane] = offset;
                 }
             }
+            let groups = group_start..groups.len() as u32;
+            if !groups.is_empty() {
+                scratch_len = scratch_len.max(COLUMN_SLOTS + TILE_ROWS - 1);
+            }
             rows.extend_from_slice(c.rows);
             for &slot in src {
                 sources.push(u32::try_from(slot).ok()?);
@@ -338,6 +440,7 @@ impl CompactPattern {
                 indexed: split as u16,
                 tile_start,
                 mask_end: 0,
+                groups,
             });
         }
         Some(Self {
@@ -351,6 +454,7 @@ impl CompactPattern {
             sources,
             products: pack(Scatter {
                 lower: products,
+                groups,
                 destinations,
                 tiles,
                 #[cfg(test)]
@@ -577,7 +681,14 @@ impl Compact {
                     continue;
                 }
             }
-            for (&i, &l) in rows[start..end].iter().zip(&a[start..end]) {
+            let (groups, rem) = rows[start..end].as_chunks::<4>();
+            let (mult, tail) = a[start..end].as_chunks::<4>();
+            for (indices, l) in groups.iter().zip(mult) {
+                for j in 0..4 {
+                    work[indices[j] as usize] -= l[j] * v;
+                }
+            }
+            for (&i, &l) in rem.iter().zip(tail) {
                 work[i as usize] -= l * v;
             }
         }
@@ -622,7 +733,10 @@ impl Compact {
                 work[i as usize] -= u * v;
             }
         }
-        if c.off_start != c.off_end {
+        if c.off_end == c.off_start + 1 {
+            let j = c.off_start as usize;
+            work[self.pattern.off_rows[j] as usize] -= self.off_values[j] * v;
+        } else if c.off_start != c.off_end {
             let off = c.couplings();
             let dst = &self.pattern.off_rows[off.clone()];
             for (&i, &a) in dst.iter().zip(&self.off_values[off]) {
@@ -786,40 +900,56 @@ impl Compact {
         let column = &mut tail[..c.end - c.start];
         let diag = c.diag - c.start;
         let lower = diag + 1;
-        let factor = |x: &mut [f64]| {
-            for (v, &s) in x.iter_mut().zip(&self.pattern.sources[c.start..c.end]) {
-                *v = input[s as usize];
-            }
-            if diag != 0 {
-                self.pattern.products.apply(c, previous, x);
-            }
-            let (upper, rest) = x.split_at_mut(diag);
-            let (pivot, lower) = rest.split_first_mut().unwrap();
-            let upper_max = super::max_abs(0., upper.iter().copied());
-            let ratio = super::normalize_lower(*pivot, lower);
-            (ColumnState { ratio, upper_max }, pivot.abs())
-        };
-        // When successors need change detection, keep up to
-        // two old multipliers in registers. For longer L columns leave
-        // the old bits in place until the new column is normalized.
-        if !watch_lower || lower == column.len() {
-            let (state, pivot) = factor(column);
-            (state, pivot, false)
-        } else if let Some(bits) = super::short_lower(&column[lower..]) {
-            let (state, pivot) = factor(column);
-            (
-                state,
-                pivot,
-                super::short_lower(&column[lower..]) != Some(bits),
-            )
+        // A short watched L fits in registers. Larger ones keep their old
+        // bits in the factor until the new multipliers have been normalized.
+        let packed = !c.groups.is_empty();
+        let short = if watch_lower && !packed {
+            super::short_lower(&column[lower..])
         } else {
-            let next = &mut self.column_scratch[..column.len()];
-            let (state, pivot) = factor(next);
-            let differs = !super::same_stamp(&column[lower..], &next[lower..]);
-            let end = if differs { column.len() } else { lower };
-            column[..end].copy_from_slice(&next[..end]);
-            (state, pivot, differs)
+            None
+        };
+        let len = column.len();
+        let (x, old) = if packed {
+            // Align the start of the dense suffix to eight doubles when
+            // possible. The spare slots are never initialized per column.
+            let offset = self.column_scratch[c.indexed as usize..]
+                .as_ptr()
+                .align_offset(TILE_ROWS * size_of::<f64>())
+                .min(TILE_ROWS - 1);
+            (
+                &mut self.column_scratch[offset..offset + COLUMN_SLOTS],
+                Some(column),
+            )
+        } else if watch_lower && short.is_none() {
+            (&mut self.column_scratch[..len], Some(column))
+        } else {
+            (column, None)
+        };
+
+        for (v, &s) in x[..len]
+            .iter_mut()
+            .zip(&self.pattern.sources[c.start..c.end])
+        {
+            *v = input[s as usize];
         }
+        if diag != 0 {
+            self.pattern.products.apply(c, previous, x);
+        }
+        let x = &mut x[..len];
+        let (upper, rest) = x.split_at_mut(diag);
+        let (pivot, below) = rest.split_first_mut().unwrap();
+        let upper_max = super::max_abs(0., upper.iter().copied());
+        let ratio = super::normalize_lower(*pivot, below);
+        let magnitude = pivot.abs();
+        let differs = if let Some(old) = old {
+            let differs = watch_lower && !super::same_stamp(&old[lower..], below);
+            let end = if watch_lower && !differs { lower } else { len };
+            old[..end].copy_from_slice(&x[..end]);
+            differs
+        } else {
+            watch_lower && super::short_lower(below) != short
+        };
+        (ColumnState { ratio, upper_max }, magnitude, differs)
     }
 
     pub fn rank_warning(&self, n: usize) -> bool {
@@ -978,6 +1108,75 @@ mod tests {
             assert_eq!(col.values[1], 1.);
             // A fused update would leave 2^-54 in each lower slot.
             assert!(col.values[2..].iter().all(|v| v.to_bits() == 0));
+        }
+    }
+
+    #[test]
+    fn packed_scatter_tails_and_dense_suffix_match_single_pivots() {
+        // Eight sparse predecessors include all four remainders. The later
+        // columns have a dense suffix with different lengths on each side
+        // of the diagonal. Include the largest byte offset and its successor.
+        let delta = 2_f64.powi(-27);
+        for n in [37, 47, 256, 257] {
+            let perm: Vec<_> = (0..n).collect();
+            let prefix: Vec<Vec<_>> = (0..8)
+                .map(|p| {
+                    std::iter::once(p)
+                        .chain(8..11 + p % 4)
+                        .chain([n - 1])
+                        .collect()
+                })
+                .collect();
+            // Limit the number of dense columns to stay under the work cap.
+            let end = n.min(32);
+            let fill = prefix.iter().map(Vec::len).sum::<usize>() + n * (end - 8) + (n - end);
+            let make = || {
+                CompactPattern::new(&perm, fill, |k| {
+                    let (rows, diagonal) = if k < 8 {
+                        (prefix[k].as_slice(), 0)
+                    } else if k < end {
+                        (perm.as_slice(), k)
+                    } else {
+                        (&perm[k..=k], 0)
+                    };
+                    (ColumnPattern { rows, diagonal }, rows)
+                })
+                .unwrap()
+            };
+            let mut reference = make();
+            reference.use_scalar();
+            let pattern = make();
+            assert_eq!(pattern.cols[8].groups.is_empty(), n > COLUMN_SLOTS);
+            let mut scalar = Compact::new(&Arc::new(reference));
+            let mut packed = Compact::new(&Arc::new(pattern));
+            for f in [&mut scalar, &mut packed] {
+                for c in &f.pattern.cols[..8] {
+                    f.values[c.diag + 1..c.end].fill(1. + delta);
+                }
+                // Poison unused scratch so an overlong update is observable.
+                f.column_scratch.fill(f64::NAN);
+            }
+            for k in 8..end {
+                let mut input = vec![1.; n];
+                input[..8].fill(-0.);
+                input[(k - 8) % 8] = 1. - delta;
+                input[k] = 10.;
+                for watch in [false, true, true] {
+                    let expected = scalar.factor_column(k, &input, watch);
+                    let actual = packed.factor_column(k, &input, watch);
+                    assert_eq!(actual.0.ratio.to_bits(), expected.0.ratio.to_bits());
+                    assert_eq!(actual.0.upper_max.to_bits(), expected.0.upper_max.to_bits());
+                    assert_eq!(
+                        (actual.1.to_bits(), actual.2),
+                        (expected.1.to_bits(), expected.2)
+                    );
+                    assert!(super::super::same_stamp(
+                        scalar.column(k).values,
+                        packed.column(k).values
+                    ));
+                    input[n - 1] = -0.;
+                }
+            }
         }
     }
 
