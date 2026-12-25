@@ -1,6 +1,7 @@
 //! Serial HELIX schedule for factors with 16- or 32-bit slot offsets.
 //! Flatten the symbolic panels once, preserving pivot order.
 use super::panel::{Column, ColumnPattern};
+use std::ops::Range;
 use std::sync::Arc;
 
 pub(super) const U16_SLOTS: usize = u16::MAX as usize + 1;
@@ -9,34 +10,81 @@ pub(super) const MAX_SLOTS: usize = 2 * U16_SLOTS;
 // All products in a schedule use the same slot width. Keep the width
 // check outside the inner product loop.
 enum Products {
-    U16(Vec<[u16; 3]>),
-    U32(Vec<[u32; 3]>),
+    U16(Scatter<u16>),
+    U32(Scatter<u32>),
 }
 
 impl Products {
-    fn apply(&self, range: std::ops::Range<usize>, previous: &[f64], x: &mut [f64]) {
-        fn subtract<I: Copy + Into<u32>>(products: &[[I; 3]], previous: &[f64], x: &mut [f64]) {
-            for &[dst, m, u] in products {
-                x[dst.into() as usize] -= previous[m.into() as usize] * x[u.into() as usize];
-            }
-        }
+    fn apply(&self, c: &Header, previous: &[f64], x: &mut [f64]) {
         match self {
-            Self::U16(p) => subtract(&p[range], previous, x),
-            Self::U32(p) => subtract(&p[range], previous, x),
+            Self::U16(p) => p.apply(c, previous, x),
+            Self::U32(p) => p.apply(c, previous, x),
         }
     }
 }
 
-enum Updates {
-    Indexed(std::ops::Range<usize>),
-    Dense(std::ops::Range<usize>),
+struct Scatter<I> {
+    // One [first L slot, length] per U entry, in pivot order.
+    lower: Vec<[I; 2]>,
+    // Only the irregular prefix needs explicit destinations in x.
+    destinations: Vec<I>,
+}
+
+impl<I: Copy + Into<u32>> Scatter<I> {
+    fn apply(&self, c: &Header, previous: &[f64], x: &mut [f64]) {
+        let start = c.update_start as usize;
+        let (indexed, dense) =
+            self.lower[start..start + (c.diag - c.start)].split_at(c.indexed as usize);
+        let mut rows = &self.destinations[c.dst_start as usize..];
+        for (u, &[start, len]) in indexed.iter().enumerate() {
+            let first = start.into() as usize;
+            let n = len.into() as usize;
+            let (dst, rest) = rows.split_at(n);
+            rows = rest;
+            let v = x[u];
+            for (&d, &l) in dst.iter().zip(&previous[first..first + n]) {
+                x[d.into() as usize] -= l * v;
+            }
+        }
+        if !dense.is_empty() {
+            let mut tail = &mut x[c.indexed as usize..];
+            // The first update finalizes the second U. Apply both
+            // to each remaining row while it is in a register, with
+            // separate products and subtractions in pivot order.
+            let (pairs, last) = dense.as_chunks::<2>();
+            for &[[m, _], [n, _]] in pairs {
+                let m = m.into() as usize;
+                let n = n.into() as usize;
+                let ([u, v], dst) = tail.split_first_chunk_mut::<2>().unwrap();
+                let a = &previous[m..m + dst.len() + 1];
+                let b = &previous[n..n + dst.len()];
+                *v -= a[0] * *u;
+                for ((x, &l), &r) in dst.iter_mut().zip(&a[1..]).zip(b) {
+                    *x -= l * *u;
+                    *x -= r * *v;
+                }
+                tail = dst;
+            }
+            if let &[[m, _]] = last {
+                let m = m.into() as usize;
+                let (u, dst) = tail.split_first_mut().unwrap();
+                let mult = &previous[m..m + dst.len()];
+                for (v, &l) in dst.iter_mut().zip(mult) {
+                    *v -= l * *u;
+                }
+            }
+        }
+    }
 }
 
 struct Header {
     start: usize,
     diag: usize,
     end: usize,
-    updates: Updates,
+    // All three counts fit in u32 under the 32 * MAX_SLOTS work cap.
+    update_start: u32,
+    dst_start: u32,
+    indexed: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -49,11 +97,7 @@ pub(super) struct CompactPattern {
     cols: Vec<Header>,
     rows: Vec<usize>,
     sources: Vec<usize>,
-    // Destination and U are local to the current column so it can be
-    // factored in scratch. The L multiplier is absolute in earlier columns.
     products: Products,
-    // For a dense suffix, one absolute L offset replaces all its triples.
-    dense_lower: Vec<usize>,
     scratch_len: usize,
 }
 
@@ -105,21 +149,19 @@ impl CompactPattern {
         perm: &[usize],
         fill: usize,
         column: impl Fn(usize) -> (ColumnPattern<'a>, &'a [usize]),
-        pack: fn(Vec<[I; 3]>) -> Products,
+        pack: fn(Scatter<I>) -> Products,
     ) -> Option<Self> {
         let mut cols: Vec<Header> = Vec::with_capacity(perm.len());
         let mut rows: Vec<usize> = Vec::with_capacity(fill);
         let mut sources = Vec::with_capacity(fill);
         let mut products = Vec::new();
-        let mut dense_lower = Vec::new();
+        let mut destinations = Vec::new();
         let mut work = 0;
         let mut scratch_len = 0;
         let mut slots = vec![I::default(); perm.len()];
         for k in 0..perm.len() {
             let (c, src) = column(k);
             let start = rows.len();
-            // The exclusive end stays usize. Only slots strictly below
-            // it are stored in the product triples.
             if c.rows.len() > fill - start {
                 return None;
             }
@@ -129,60 +171,67 @@ impl CompactPattern {
             let upper = &c.rows[..c.diagonal];
             // Each sorted predecessor lower pattern is a subset of the
             // rows after its U slot. Equal lengths certify the entire suffix.
-            // Keep short and irregular columns on the flat indexed path.
-            let dense = c.rows.len() > 8
-                && !upper.is_empty()
-                && upper.iter().enumerate().all(|(d, &p)| {
-                    let pred = &cols[p];
-                    pred.end - pred.diag == c.rows.len() - d
-                });
-            let updates = if dense {
-                let first = dense_lower.len();
-                for &p in upper {
-                    let pred = &cols[p];
-                    dense_lower.push(pred.diag + 1);
-                    work += pred.end - pred.diag - 1;
-                }
-                if work > 32 * fill {
-                    return None;
-                }
-                Updates::Dense(first..dense_lower.len())
+            // Scan backwards so a sparse prefix does not disqualify
+            // all the dense updates at the end of a root column.
+            let split = if c.rows.len() > 8 {
+                upper
+                    .iter()
+                    .enumerate()
+                    .rposition(|(d, &p)| {
+                        let pred = &cols[p];
+                        pred.end - pred.diag != c.rows.len() - d
+                    })
+                    .map_or(0, |d| d + 1)
             } else {
+                upper.len()
+            };
+            let update_start = products.len() as u32;
+            let dst_start = destinations.len() as u32;
+            if split != 0 {
                 for (s, &row) in c.rows.iter().enumerate() {
                     slots[row] = I::try_from(s).ok()?;
                 }
-                let first = products.len();
-                for (d, &p) in upper.iter().enumerate() {
-                    let pred = &cols[p];
-                    let lower = pred.diag + 1..pred.end;
-                    work += lower.len();
-                    if work > 32 * fill {
-                        return None;
-                    }
-                    let u = I::try_from(d).ok()?;
+            }
+            for (u, &p) in upper.iter().enumerate() {
+                let pred = &cols[p];
+                let lower = pred.diag + 1..pred.end;
+                work += lower.len();
+                if work > 32 * fill {
+                    return None;
+                }
+                // Even an empty predecessor ends before this column's
+                // diagonal slot, so the first offset always fits.
+                products.push([
+                    I::try_from(lower.start).ok()?,
+                    I::try_from(lower.len()).ok()?,
+                ]);
+                if u < split {
                     for m in lower {
                         let dst = slots[rows[m]];
                         debug_assert_eq!(c.rows[dst.into() as usize], rows[m]);
-                        products.push([dst, I::try_from(m).ok()?, u]);
+                        destinations.push(dst);
                     }
                 }
-                Updates::Indexed(first..products.len())
-            };
+            }
             rows.extend_from_slice(c.rows);
             sources.extend_from_slice(src);
             cols.push(Header {
                 start,
                 diag: start + c.diagonal,
                 end: rows.len(),
-                updates,
+                update_start,
+                dst_start,
+                indexed: split as u32,
             });
         }
         Some(Self {
             cols,
             rows,
             sources,
-            products: pack(products),
-            dense_lower,
+            products: pack(Scatter {
+                lower: products,
+                destinations,
+            }),
             scratch_len,
         })
     }
@@ -213,6 +262,24 @@ impl Compact {
             values: &self.values[c.start..c.end],
             diagonal: c.diag - c.start,
         }
+    }
+
+    // In the serial sweeps, slice only the half being visited.
+    fn entries(&self, range: Range<usize>) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.pattern.rows[range.clone()]
+            .iter()
+            .copied()
+            .zip(self.values[range].iter().copied())
+    }
+
+    pub fn lower(&self, k: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        let c = &self.pattern.cols[k];
+        self.entries(c.diag + 1..c.end)
+    }
+
+    pub fn upper(&self, k: usize) -> (f64, impl Iterator<Item = (usize, f64)> + '_) {
+        let c = &self.pattern.cols[k];
+        (self.values[c.diag], self.entries(c.start..c.diag))
     }
 
     pub fn mark(&mut self, k: usize) {
@@ -343,21 +410,8 @@ impl Compact {
             for (v, &s) in x.iter_mut().zip(&self.pattern.sources[c.start..c.end]) {
                 *v = input[s];
             }
-            match &c.updates {
-                Updates::Indexed(range) => self.pattern.products.apply(range.clone(), previous, x),
-                Updates::Dense(range) => {
-                    let mut tail = &mut x[..];
-                    for &m in &self.pattern.dense_lower[range.clone()] {
-                        // Earlier updates have finalized this U. Keep each
-                        // multiply and subtraction separately rounded.
-                        let (u, dst) = tail.split_first_mut().unwrap();
-                        let mult = &previous[m..m + dst.len()];
-                        for (v, &l) in dst.iter_mut().zip(mult) {
-                            *v -= l * *u;
-                        }
-                        tail = dst;
-                    }
-                }
+            if diag != 0 {
+                self.pattern.products.apply(c, previous, x);
             }
             let (upper, rest) = x.split_at_mut(diag);
             let (pivot, lower) = rest.split_first_mut().unwrap();
@@ -419,7 +473,7 @@ mod tests {
             )
         })
         .unwrap();
-        assert!(matches!(pattern.cols[1].updates, Updates::Dense(_)));
+        assert_eq!(pattern.cols[1].indexed, 0);
         let mut factor = Compact::new(&Arc::new(pattern));
         let delta = 2_f64.powi(-27);
         factor.values[..12].fill(1. + delta);
@@ -432,6 +486,37 @@ mod tests {
             assert_eq!(col.values[1], 1.);
             // A fused update would leave 2^-54 in each lower slot.
             assert!(col.values[2..].iter().all(|v| v.to_bits() == 0));
+        }
+    }
+
+    #[test]
+    fn mixed_updates_match_scalar_pivot_order() {
+        let rows: Vec<_> = (0..12).collect();
+        let first = [0, 1, 3, 5, 9];
+        let column = |diagonal| {
+            let r = if diagonal == 0 { &first[..] } else { &rows };
+            (ColumnPattern { rows: r, diagonal }, r)
+        };
+        let fill = first.len() + 11 * rows.len();
+        let values: Vec<_> = (0..fill).map(|i| (i % 31) as f64 / 37.).collect();
+        for pattern in [
+            CompactPattern::build(&rows, fill, column, Products::U16).unwrap(),
+            CompactPattern::build(&rows, fill, column, Products::U32).unwrap(),
+        ] {
+            for k in 2..rows.len() {
+                let c = &pattern.cols[k];
+                assert_eq!(c.indexed, 1);
+                let mut expected = [0.7; 12];
+                let mut actual = expected;
+                for (u, pred) in pattern.cols[..k].iter().enumerate() {
+                    let v = expected[u];
+                    for m in pred.diag + 1..pred.end {
+                        expected[pattern.rows[m]] -= values[m] * v;
+                    }
+                }
+                pattern.products.apply(c, &values[..c.start], &mut actual);
+                assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+            }
         }
     }
 
@@ -458,16 +543,18 @@ mod tests {
             CompactPattern::build(&perm, fill, column, Products::U16).unwrap(),
             CompactPattern::build(&perm, fill, column, Products::U32).unwrap(),
         ] {
-            let Updates::Indexed(products) = &pattern.cols[1].updates else {
-                panic!("the gap requires indexed updates");
+            assert_eq!(pattern.cols[1].indexed, 1);
+            let destinations = match &pattern.products {
+                Products::U16(p) => p.destinations.len(),
+                Products::U32(p) => p.destinations.len(),
             };
-            assert_eq!(products.len(), first.len() - 1);
+            assert_eq!(destinations, first.len() - 1);
             let delta = 2_f64.powi(-27);
             let mut x = [1.; 12];
             x[0] = 1. - delta;
             pattern
                 .products
-                .apply(products.clone(), &[1. + delta; 11], &mut x);
+                .apply(&pattern.cols[1], &[1. + delta; 11], &mut x);
             for (i, &v) in x.iter().enumerate().skip(1) {
                 // A fused update would leave 2^-54 at each touched slot.
                 assert_eq!(v.to_bits(), if i == 3 { 1_f64.to_bits() } else { 0 });

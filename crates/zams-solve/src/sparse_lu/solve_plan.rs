@@ -20,19 +20,24 @@ pub(super) const SPARSE_MIN: usize = BATCH_ROWS;
 // Compact factors and small startup solves use pivot-order storage. With
 // no segmented rows, scattering couplings in descending column order gives
 // each destination precisely the incoming order of the level schedule.
-pub(super) fn serial<'a, I: SolveRow + 'a>(
+#[inline(never)]
+pub(super) fn serial<L, U>(
     lu: &HelixLu,
     ends: &[usize],
     rhs: &[f64],
     work: &mut [f64],
-    column: impl Fn(usize) -> Column<'a, I>,
-) {
+    lower: impl Fn(usize) -> L,
+    upper: impl Fn(usize) -> (f64, U),
+) where
+    L: Iterator<Item = (usize, f64)>,
+    U: Iterator<Item = (usize, f64)>,
+{
     let coupled = lu.symbolic.off_count != 0;
     let rows = &lu.symbolic.row_perm;
     if !coupled && ends.len() == rows.len() {
         // Independent singletons need just a gather and division.
         for (k, (v, &i)) in work.iter_mut().zip(rows).enumerate() {
-            *v = (rhs[i] * lu.row_scale[i]) / column(k).values[0];
+            *v = (rhs[i] * lu.row_scale[i]) / upper(k).0;
         }
         return;
     }
@@ -51,17 +56,17 @@ pub(super) fn serial<'a, I: SolveRow + 'a>(
         for k in first..end - 1 {
             let v = work[k];
             if v != 0. {
-                for (i, l) in column(k).lower() {
+                for (i, l) in lower(k) {
                     work[i] -= l * v;
                 }
             }
         }
         for k in (first..end).rev() {
-            let c = column(k);
-            let v = work[k] / c.values[c.diagonal];
+            let (diag, entries) = upper(k);
+            let v = work[k] / diag;
             work[k] = v;
             if v != 0. {
-                for (i, u) in c.upper() {
+                for (i, u) in entries {
                     work[i] -= u * v;
                 }
                 if coupled {

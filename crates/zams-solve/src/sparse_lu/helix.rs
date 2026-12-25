@@ -1563,15 +1563,17 @@ impl HelixLu {
         // Newton and reduced plans use unit scales. Avoid streaming a
         // second CSC of ones and testing for underflow on every entry.
         let load_unit = |start: usize, dst: &mut [f64]| {
-            let mut bad = false;
-            let mut changed = false;
-            for (offset, slot) in dst.iter_mut().enumerate() {
-                let x = value(start + offset);
-                bad |= !x.is_finite();
-                changed |= slot.to_bits() != x.to_bits();
-                *slot = x;
-            }
-            (changed, bad)
+            let mut diff = 0;
+            let max = super::max_abs(
+                0.,
+                dst.iter_mut().enumerate().map(|(offset, slot)| {
+                    let x = value(start + offset);
+                    diff |= slot.to_bits() ^ x.to_bits();
+                    *slot = x;
+                    x
+                }),
+            );
+            (diff != 0, !max.is_finite())
         };
         let load = |j: usize, start: usize, dst: &mut [f64]| {
             if self.unit_scaling {
@@ -2087,13 +2089,26 @@ impl HelixLu {
     // from its original RHS without first copying it into the output buffer.
     fn substitute(&self, rhs: &[f64], work: &mut [f64]) {
         if let Some(plan) = self.compact_solve() {
-            serial(self, &self.symbolic.block_ends, rhs, work, |k| {
-                plan.column(k)
-            });
+            serial(
+                self,
+                &self.symbolic.block_ends,
+                rhs,
+                work,
+                |k| plan.lower(k),
+                |k| plan.upper(k),
+            );
         } else if rhs.len() < SPARSE_MIN {
-            serial(self, &self.symbolic.block_ends, rhs, work, |k| {
-                self.column(k)
-            });
+            serial(
+                self,
+                &self.symbolic.block_ends,
+                rhs,
+                work,
+                |k| self.column(k).lower(),
+                |k| {
+                    let c = self.column(k);
+                    (c.values[c.diagonal], c.upper())
+                },
+            );
         } else if let Some(flat) = &self.symbolic.flat {
             self.symbolic
                 .solve_plan
