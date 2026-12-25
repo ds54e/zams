@@ -162,9 +162,7 @@ Magic PEX shunts such as `C65 top_c0.n1 VSUBS -1.04934f` retain their sign if th
 
 Only shunts store energy under common-mode motion. Per connected component their sum may be negative by at most `1e-12` times the sum of absolute shunts before cancellation. Elimination keeps shunts separate and applies coupling tolerance `1e-12` only to voltage differences. Thus `Cbig x a 1m` alone cannot offset `Cneg a 0 -0.9f`. Adding `Cpos x 0 1f` restores passivity. Check units and substrate connections on failure.
 
-Spectre `mos1` uses the SPICE level-1 defaults of `w=100u`, `l=100u`, `vto=0`, `kp=20u` and `lambda=0`. Gate and junction capacitances default to zero. The model parameter `cj` is a density in F/m². At zero bias the drain and source capacitances are `cj * ad * m` and `cj * as * m` respectively. Each omitted area defaults to zero. For example, `cj=1e-4` and `ad=10p` give 1 fF at the drain for `m=1`.
-
-The CLI rejects a Spectre instance with nonzero `cj`, unequal areas and both diffusions separate from the bulk. For that geometry, keep the Spectre model and put the instance in a `simulator lang=spice` block, for example `M1 d g s b nm ad=10p as=20p`.
+Spectre `mos1` uses the SPICE level-1 defaults of `w=100u`, `l=100u`, `vto=0`, `kp=20u` and `lambda=0`. Gate and junction capacitances default to zero. The model parameter `cj` is a density in F/m². At zero bias the drain and source capacitances are `cj * ad * m` and `cj * as * m` respectively. Each omitted area defaults to zero. For example, with `cj=1e-4` on the model, `M1 (d g s b) nm ad=10p as=20p` gives 1 fF from drain to bulk and 2 fF from source to bulk.
 
 SPICE `nmos` and `pmos` default to level 1. MOS1 adds flicker to channel thermal noise for nonzero `KF`. Default `NLEV=0` uses `KF * |Id|^AF / (Cox * Leff² * f)`. `NLEV=1` substitutes channel area for `Leff²`. For the ngspice-47 default, use `NLEV=2`, giving `KF * gm² / (Cox * W * Leff * f^AF)`.
 

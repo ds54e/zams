@@ -1,19 +1,40 @@
-use crate::{devices::Extra, expr::scalar, Result};
+use crate::{
+    devices::{Extra, SpectreMos1},
+    expr::scalar,
+    Result,
+};
 use zams_solve::{ModelCard, Mos1, MosType, SpiceElement, GROUND};
 
-pub(super) fn scale(deck: &zams_solve::SpiceDeck) -> Result<f64> {
+#[derive(Clone, Copy)]
+pub(super) struct Scale {
+    length: f64,
+    temp: f64,
+    tnom: f64,
+}
+
+impl PartialEq<f64> for Scale {
+    fn eq(&self, length: &f64) -> bool {
+        self.length == *length
+    }
+}
+
+pub(super) fn scale(deck: &zams_solve::SpiceDeck) -> Result<Scale> {
     let scale = deck.options.get("scale").map_or(Ok(1.), |s| scalar(s))?;
     if !scale.is_finite() || scale <= 0. {
         return Err("scale must be finite and positive".into());
     }
-    Ok(scale)
+    Ok(Scale {
+        length: scale,
+        temp: deck.options.get("temp").map_or(Ok(27.), |s| scalar(s))?,
+        tnom: deck.options.get("tnom").map_or(Ok(27.), |s| scalar(s))?,
+    })
 }
 
 pub(super) fn device(
     e: &SpiceElement,
     card: &ModelCard,
     gmin: Option<&str>,
-    scale: f64,
+    options: Scale,
 ) -> Result<Extra> {
     let pins: &[String; 4] = e
         .nodes
@@ -75,14 +96,17 @@ pub(super) fn device(
             _ => return Err(format!("unsupported MOS1 model parameter {key}").into()),
         }
     }
+    let scale = options.length;
+    // Match the multiplication order of the CLI's SPICE scale_geometry.
+    let area_scale = scale * scale;
     let mut multiplier = None;
     for pair in e.args[1..].as_chunks::<2>().0 {
         let v = scalar(&pair[1])?;
         match pair[0].as_str() {
             "w" => m.w = v * scale,
             "l" => m.l = v * scale,
-            "ad" => m.ad = v * scale * scale,
-            "as" => m.asrc = v * scale * scale,
+            "ad" => m.ad = v * area_scale,
+            "as" => m.asrc = v * area_scale,
             "m" | "$mfactor" => {
                 if multiplier.replace(v).is_some() {
                     return Err("duplicate MOS1 instance multiplier".into());
@@ -91,33 +115,36 @@ pub(super) fn device(
             k => return Err(format!("unsupported MOS1 instance parameter {k}").into()),
         }
     }
-    // Mos1's intrinsic CJ is a per-junction capacitance. A diffusion tied
-    // to the body has no voltage across it and contributes no charge.
+    let mut junctions = [0.; 2];
     if cj != 0. {
         let [drain, _, source, bulk] = pins;
-        let area = if drain == bulk {
-            m.asrc
+        // Keep the intrinsic stamp (including device reports and sensitivities)
+        // when one capacitance describes every active diffusion.
+        if drain == bulk {
+            m.cj = cj * m.asrc;
         } else if source == bulk || m.ad == m.asrc {
-            m.ad
+            m.cj = cj * m.ad;
         } else {
-            return Err(format!(
-                "MOS1 {} has unequal ad/as and neither diffusion tied to bulk. Use a SPICE instance for this geometry",
-                e.name
-            )
-            .into());
-        };
-        m.cj = cj * area;
+            junctions = [cj * m.ad, cj * m.asrc];
+        }
     }
-    // Parallel instances add their channel current, charge and leakage.
     let multiplier = multiplier.unwrap_or(1.);
+    let stamp_kp = if junctions == [0.; 2] {
+        // Preserve the original single-device binding for common junctions.
+        m.isat *= multiplier;
+        m.js *= multiplier;
+        m.cox *= multiplier;
+        m.cgso *= multiplier;
+        m.cgdo *= multiplier;
+        m.cgbo *= multiplier;
+        m.cj *= multiplier;
+        m.kp * multiplier
+    } else {
+        // SPICE multiplies the completed per-copy channel and junction stamps.
+        m.multiplier = multiplier;
+        m.kp
+    };
     m.kp *= multiplier;
-    m.isat *= multiplier;
-    m.js *= multiplier;
-    m.cox *= multiplier;
-    m.cgso *= multiplier;
-    m.cgdo *= multiplier;
-    m.cgbo *= multiplier;
-    m.cj *= multiplier;
     if multiplier <= 0.
         || !m.w.is_finite()
         || !m.l.is_finite()
@@ -134,9 +161,33 @@ pub(super) fn device(
     {
         return Err(format!("invalid MOS1 parameters for {}", e.name).into());
     }
+    // SPICE corrects each per-copy capacitance after applying the area.
+    let nominal = m.tnom.unwrap_or(options.tnom);
+    let pb = m.pb;
+    for cap in &mut junctions {
+        if *cap == 0. {
+            continue;
+        }
+        let junction = Mos1 {
+            cj: *cap,
+            pb,
+            tnom: Some(nominal),
+            ..m.clone()
+        }
+        .at_temperature(options.temp);
+        if junction.cj == 0. {
+            return Err(format!("invalid MOS1 junction capacitance for {}", e.name).into());
+        }
+        *cap = junction.cj;
+        m.pb = junction.pb;
+    }
     Ok(Extra::Mos1(
         pins.clone(),
-        Box::new(m),
+        Box::new(SpectreMos1 {
+            model: m,
+            stamp_kp,
+            junctions,
+        }),
         e.name.clone(),
         e.args[0].clone(),
     ))

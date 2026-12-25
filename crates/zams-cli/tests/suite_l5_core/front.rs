@@ -3518,6 +3518,54 @@ fet (d g 0 0) dev w=10u l=1u {geometry}
 }
 
 #[test]
+fn spectre_mos1_unequal_junction_poles_and_transient_match_spice() {
+    // With the channel off, 1 MΩ sees 1 fF at D and 2 fF at S at zero bias.
+    // The second case also detects a one-ULP difference in area scaling.
+    for (options, areas) in [
+        ("temp=27", "ad=10p as=20p"),
+        ("temp=125 scale=1u", "ad=7 as=19 m=3"),
+    ] {
+        let spectre = Deck::new(&format!(
+            "simulator lang=spectre
+setup options {options}
+Vin (in 0) vsource type=pwl wave=[0 0 100p 1] mag=1
+Rd (in d) resistor r=1M
+Rs (in s) resistor r=1M
+Vb (b 0) vsource dc=0
+M1 (d 0 s b) nm {areas}
+model nm mos1 type=n vto=1 cj=1e-4
+small ac lin=1 start=79577472 stop=159154943
+run tran step=100p stop=3n"
+        ));
+        let spice = Deck::new(&format!(
+            "Level one
+.options {options}
+Vin in 0 PWL(0 0 100p 1) AC 1
+Rd in d 1meg
+Rs in s 1meg
+Vb b 0 0
+M1 d 0 s b nm {areas}
+.model nm nmos level=1 vto=1 cj=1e-4
+.ac lin 2 79577472 159154943
+.tran 100p 3n"
+        ));
+        // Compare binary phasors at both poles and every accepted transient step.
+        for (analysis, grid) in [("ac", &[][..]), ("sim", &["--wave-grid", "accepted"])] {
+            let file = format!("{analysis}.raw");
+            let args = [&["--probe", "v(d),v(s)", "--raw-out", &file][..], grid].concat();
+            let run = |deck: &Deck| {
+                output(deck.run(analysis, &args));
+                fs::read(deck.0.join(&file)).unwrap()
+            };
+            assert!(
+                run(&spectre) == run(&spice),
+                "{analysis} differs for {areas}"
+            );
+        }
+    }
+}
+
+#[test]
 fn spectre_mos1_gate_rc_in_accumulation_depletion_and_inversion() {
     // Ground drain, source and body so Cgg alone sets the RC pole.
     for (kind, sign) in [("n", 1.), ("p", -1.)] {
