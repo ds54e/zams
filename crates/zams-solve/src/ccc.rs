@@ -10,6 +10,10 @@ use zams_osdi::abi;
 
 #[path = "ccc/activity.rs"]
 pub mod activity;
+#[path = "ccc/multirate.rs"]
+pub(crate) mod multirate;
+#[path = "ccc/vx_islands.rs"]
+pub(crate) mod vx_islands;
 
 enum Pins {
     Mos([Node; 6]),

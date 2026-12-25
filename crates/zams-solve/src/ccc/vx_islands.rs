@@ -1,0 +1,1102 @@
+//! Static CMOS proofs and transactional VX demotion. Work on a separate
+//! worklist so built-in MOS1 devices can follow the native arena ordinals
+//! without changing the existing OSDI plan or its fingerprint.
+use super::multirate::{balanced, Checkpoint};
+use super::{Bsim, CccPlan, Channels, Circuit, Components, Node, PartitionId, Pins, GROUND};
+use crate::{error, MosType, ReducedPreset, Result};
+use std::collections::BTreeMap;
+
+fn planar_kind(
+    model: &str,
+    numeric: &[(String, u64)],
+    instance: &[(String, f64)],
+) -> Option<MosType> {
+    // The tight private-row layout required for Schur5 is irrelevant to
+    // external switch connectivity. Require explicit polarity on BSIM cards.
+    Bsim::from_card(&model.to_ascii_lowercase(), &[])?;
+    let parameter = |key: &str| {
+        instance
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| *v)
+            .or_else(|| {
+                numeric
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| f64::from_bits(*v))
+            })
+    };
+    if !matches!(parameter("rbodymod"), None | Some(0. | 1.)) {
+        return None;
+    }
+    match parameter("type")? {
+        1. => Some(MosType::Nmos),
+        -1. => Some(MosType::Pmos),
+        _ => None,
+    }
+}
+
+// Iterative Kosaraju. Keep the actual cyclic SCCs, including singleton
+// self-drives which the inter-partition edge list intentionally omits.
+fn feedback(plan: &CccPlan, mut cyclic: Vec<bool>) -> Vec<bool> {
+    let n = cyclic.len();
+    let mut outgoing = vec![vec![]; n];
+    let mut incoming = vec![vec![]; n];
+    for &(a, b) in plan.gate_edges() {
+        outgoing[a.index()].push(b.index());
+        incoming[b.index()].push(a.index());
+    }
+    let mut seen = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut stack = Vec::new();
+    for start in 0..n {
+        if seen[start] {
+            continue;
+        }
+        stack.push((start, false));
+        while let Some((v, done)) = stack.pop() {
+            if done {
+                order.push(v);
+            } else if !std::mem::replace(&mut seen[v], true) {
+                stack.push((v, true));
+                stack.extend(outgoing[v].iter().map(|&w| (w, false)));
+            }
+        }
+    }
+    while let Some(start) = order.pop() {
+        if !seen[start] {
+            continue;
+        }
+        stack.push((start, false));
+        while let Some((v, _)) = stack.pop() {
+            if !std::mem::take(&mut seen[v]) {
+                continue;
+            }
+            if v != start {
+                cyclic[v] = true;
+                cyclic[start] = true;
+            }
+            stack.extend(incoming[v].iter().map(|&w| (w, false)));
+        }
+    }
+    cyclic
+}
+
+#[derive(Default)]
+struct Gate {
+    rows: Vec<Node>,
+    inputs: Vec<Node>,
+    vdd: Option<Node>,
+}
+
+impl Gate {
+    // Prove the PUN/PDN truth tables independently. Even a hidden series
+    // diffusion must reach exactly one rail. A bounded proof which runs out
+    // of budget leaves the partition analog.
+    fn prove(
+        &self,
+        devices: &[u32],
+        pins: &[Pins],
+        kinds: &[Option<MosType>],
+        rails: &[Option<f64>],
+    ) -> Option<Node> {
+        if self.rows.is_empty()
+            || self.inputs.is_empty()
+            || self.inputs.len() > 12
+            || devices.len() > 128
+        {
+            return None;
+        }
+        let vdd = devices
+            .iter()
+            .find_map(|&i| match (&pins[i as usize], kinds[i as usize]) {
+                (Pins::Mos([_, _, _, b, ..]), Some(MosType::Pmos)) => Some(*b),
+                _ => None,
+            })?;
+        let supply = rails.get(vdd.0).copied().flatten()?;
+        if !supply.is_finite() || supply <= 0. {
+            return None;
+        }
+        let mut switches = Vec::with_capacity(devices.len());
+        let mut polarities = vec![0u8; self.inputs.len()];
+        for &i in devices {
+            let Pins::Mos([d, g, s, b, GROUND, GROUND]) = pins[i as usize] else {
+                return None;
+            };
+            let pull_up = kinds[i as usize]? == MosType::Pmos;
+            let rail = if pull_up { vdd } else { GROUND };
+            if b != rail
+                || d == s
+                || (g != GROUND && rails[g.0].is_some_and(|v| v != 0. && v != supply))
+            {
+                return None;
+            }
+            let local = |pin| {
+                if pin == rail {
+                    Some(0)
+                } else {
+                    self.rows.binary_search(&pin).ok().map(|i| i + 1)
+                }
+            };
+            let input = self.inputs.binary_search(&g).ok()?;
+            polarities[input] |= if pull_up { 2 } else { 1 };
+            switches.push((local(d)?, local(s)?, input, pull_up));
+        }
+        if polarities.iter().any(|&p| p != 3) {
+            return None;
+        }
+        let n = self.rows.len() + 1;
+        let mut up = Components::new(n);
+        let mut down = Components::new(n);
+        let mut levels = vec![0u8; n];
+        for bits in 0..1usize << self.inputs.len() {
+            up.reset(n);
+            down.reset(n);
+            for &(a, b, input, p) in &switches {
+                if (bits & (1 << input) == 0) == p {
+                    if p {
+                        up.join(a, b)
+                    } else {
+                        down.join(a, b)
+                    }
+                }
+            }
+            for (i, level) in levels.iter_mut().enumerate().skip(1) {
+                let high = up.root(i) == up.root(0);
+                let low = down.root(i) == down.root(0);
+                if high == low {
+                    return None;
+                }
+                *level |= if high { 2 } else { 1 };
+            }
+        }
+        levels[1..].iter().all(|&l| l == 3).then_some(vdd)
+    }
+}
+
+pub(super) struct Topology {
+    pub(super) plan: CccPlan,
+    pub(super) owner: Vec<Option<PartitionId>>,
+    pub(super) can_cut: Vec<bool>,
+    gates: Vec<Gate>,
+    rails: Vec<Option<f64>>,
+    external: Vec<bool>,
+    upstream: Vec<Vec<Node>>,
+}
+
+fn link(graph: &mut [Vec<Node>], a: Node, b: Node) {
+    if a != b {
+        graph[a.0].push(b);
+        graph[b.0].push(a);
+    }
+}
+
+impl Topology {
+    pub(super) fn new(c: &Circuit) -> Result<Self> {
+        let core = &c.core;
+        let n = core.init.len();
+        let mut rails = vec![None; n];
+        for rail in c.dc_boundaries(&[], |_| {})? {
+            rails[rail.rail.0] = Some(rail.voltage);
+        }
+        let signal = |node: Node| node != GROUND && rails[node.0].is_none();
+        let mut pins = Vec::new();
+        let mut kinds = Vec::new();
+        // Account for exactly the known MOS stamps when walking the full
+        // assembled connectivity. An extra stamp, even on identical rows,
+        // is an external load. Unknown models keep all pins analog.
+        let mut known = BTreeMap::<Vec<Node>, usize>::new();
+        for ((recipe, _), layout) in core.recipes.iter().zip(core.layouts.iter()) {
+            let terminals = recipe.ccc_pins();
+            let kind = if recipe.terminals.len() == 4 {
+                planar_kind(&recipe.model, &recipe.inputs.numeric, &recipe.instance)
+            } else {
+                None
+            };
+            if kind.is_some() && matches!(terminals, Pins::Mos(_)) {
+                *known
+                    .entry(layout.rows().iter().copied().map(Node).collect())
+                    .or_default() += 1;
+            }
+            pins.push(terminals);
+            kinds.push(kind);
+        }
+        for &(id, ref m) in &core.mos1_group {
+            let [d, g, s, b] = m.terminals;
+            pins.push(Pins::Mos([d, g, s, b, GROUND, GROUND]));
+            kinds.push((m.vth > 0. && m.kp > 0.).then_some(m.kind));
+            *known
+                .entry(core.devices[id].0.nodes().to_vec())
+                .or_default() += 1;
+        }
+        let cut: Vec<_> = rails.iter().map(Option::is_some).collect();
+        let plan = Channels::connect(&cut, &pins, 0..pins.len()).pack(&pins, &core.capacitors)?;
+        let mut gates = Vec::new();
+        let mut owner = vec![None; n];
+        let mut cyclic = Vec::new();
+        let mut upstream = vec![vec![]; n];
+        for p in plan.partitions() {
+            let mut gate = Gate::default();
+            for &i in plan.devices(p.id()) {
+                if let Pins::Mos([d, g, s, ..]) = pins[i as usize] {
+                    for row in [d, s].into_iter().filter(|&x| signal(x)) {
+                        gate.rows.push(row);
+                        owner[row.0] = Some(p.id());
+                    }
+                    gate.inputs.push(g);
+                }
+            }
+            for group in [&mut gate.rows, &mut gate.inputs] {
+                group.sort_unstable();
+                group.dedup();
+            }
+            if let Some(&head) = gate.rows.first() {
+                for &row in &gate.rows {
+                    link(&mut upstream, head, row);
+                }
+                upstream[head.0].extend(gate.inputs.iter().copied().filter(|&g| signal(g)));
+                for &i in plan.devices(p.id()) {
+                    if let Pins::Mos([_, _, _, b, t, sub]) = pins[i as usize] {
+                        upstream[head.0].extend([b, t, sub].into_iter().filter(|&r| signal(r)));
+                    }
+                }
+            }
+            cyclic.push(
+                gate.inputs
+                    .iter()
+                    .any(|g| gate.rows.binary_search(g).is_ok()),
+            );
+            gates.push(gate);
+        }
+        for (i, is_cycle) in feedback(&plan, cyclic).into_iter().enumerate() {
+            if !is_cycle {
+                let id = plan.partitions()[i].id();
+                gates[i].vdd = gates[i].prove(plan.devices(id), &pins, &kinds, &rails);
+            }
+        }
+
+        let mut dc = Components::new(n + 1);
+        let dc_row = |r: Node| if signal(r) { r.0 } else { n };
+        for &(p, q, r) in &core.resistors {
+            if r > 0. && r.is_finite() {
+                dc.join(dc_row(p), dc_row(q));
+            }
+        }
+        let mut caps = BTreeMap::new();
+        for &(a, b, _) in &core.capacitors {
+            *caps.entry([a, b]).or_insert(0usize) += 1;
+        }
+        let mut external = vec![false; n];
+        let mut hazard = vec![false; n];
+        c.visit_connections(|stamp, rows| {
+            use super::super::Stamp;
+            let supported_cut = match (stamp, rows) {
+                (Stamp::Other, _) if known.get_mut(rows).is_some_and(take_one) => return,
+                (Stamp::Other, [a, b]) => caps.get_mut(&[*a, *b]).is_some_and(take_one),
+                (Stamp::Linear(i), [a, b, p, q]) => {
+                    if core.numerical_shunts.contains(&i) {
+                        return;
+                    }
+                    // A VCCS sensing a proven gate and driving a passive
+                    // receiver has no S/D path back into the clock.
+                    ((a, b) == (p, q) && core.linear_branches[i].4 > 0.)
+                        || (*q == GROUND
+                            && owner
+                                .get(p.0)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|id| gates[id.index()].vdd.is_some())
+                            && [a, b].iter().all(|r| {
+                                **r == GROUND || (!core.current_rows[r.0] && owner[r.0].is_none())
+                            }))
+                }
+                _ => false,
+            };
+            let mut nodes = rows.iter().copied().filter(|&x| signal(x));
+            if let Some(first) = nodes.next() {
+                for r in std::iter::once(first).chain(nodes) {
+                    external[r.0] = true;
+                    hazard[r.0] |= !supported_cut;
+                    // In the absence of known pin directions overestimate
+                    // the influence cone. Never traverse a fixed supply.
+                    link(&mut upstream, first, r);
+                }
+            }
+        });
+        if known.values().any(|&n| n != 0) {
+            return Err(error("incomplete CCC device connectivity"));
+        }
+        for &node in &core.ic_nodes {
+            if node != GROUND {
+                external[node.0] = true;
+            }
+        }
+        // A DC shunt cannot legitimize a pass device or a latch. A purely
+        // passive boundary needs a physical path independent of gmin.
+        for gate in &gates {
+            if gate.vdd.is_none() {
+                for &r in gate.rows.iter().chain(&gate.inputs).filter(|&&r| signal(r)) {
+                    hazard[r.0] = true;
+                }
+            }
+        }
+        let can_cut = (0..n)
+            .map(|i| {
+                signal(Node(i))
+                    && !core.current_rows[i]
+                    && !hazard[i]
+                    && (owner[i].is_some() || dc.root(i) == dc.root(n))
+            })
+            .collect();
+        Ok(Self {
+            plan,
+            owner,
+            can_cut,
+            gates,
+            rails,
+            external,
+            upstream,
+        })
+    }
+}
+
+fn take_one(n: &mut usize) -> bool {
+    if *n == 0 {
+        return false;
+    }
+    *n -= 1;
+    true
+}
+
+/// Device ordinals are native arenas followed by MOS1 channels in insertion order.
+pub struct Islands {
+    topology: Topology,
+    digital: Vec<PartitionId>,
+    vdd: Node,
+    nominal: f64,
+}
+
+impl Circuit {
+    /// Include every resolved .meas and .probe row in `observed`. The
+    /// assembled circuit already records .ic. Require a known, fixed VDD.
+    pub fn vx_islands(&self, preset: &str, vdd: Node, observed: &[Node]) -> Result<Islands> {
+        if preset != "vx" || matches!(self.reduced_preset, Some(ReducedPreset::Ax)) {
+            return Err(error("digital islands require vx"));
+        }
+        let mut topology = Topology::new(self)?;
+        let nominal = topology
+            .rails
+            .get(vdd.0)
+            .copied()
+            .flatten()
+            .filter(|v| v.is_finite() && *v > 0.)
+            .ok_or_else(|| error("expected fixed positive VX rail"))?;
+        for &node in observed.iter().filter(|&&r| r != GROUND) {
+            *topology
+                .external
+                .get_mut(node.0)
+                .ok_or_else(|| error("unknown observed VX row"))? = true;
+        }
+        let mut allowed = Vec::new();
+        for (p, gate) in topology.plan.partitions().iter().zip(&topology.gates) {
+            let mut eligible = p.eligible()
+                && gate.vdd == Some(vdd)
+                && gate.rows.iter().all(|r| !topology.external[r.0]);
+            for &i in topology.plan.devices(p.id()) {
+                if let Some(layout) = self.core.layouts.get(i as usize) {
+                    eligible &= !layout.internal_rows().any(|r| topology.external[r]);
+                }
+            }
+            allowed.push(eligible);
+        }
+        // A proven output with a direct probe or analog stamp is already
+        // the halo. For gate-only loads retain the last driver before the
+        // unproved transistor network. Never propagate the veto recursively.
+        for &(driver, load) in topology.plan.gate_edges() {
+            if topology.gates[load.index()].vdd != Some(vdd) {
+                allowed[driver.index()] = false;
+            }
+        }
+        for &(driver, _) in topology.plan.bulk_edges() {
+            allowed[driver.index()] = false;
+        }
+        let digital = topology
+            .plan
+            .partitions()
+            .iter()
+            .filter(|p| allowed[p.id().index()])
+            .map(|p| p.id())
+            .collect();
+        Ok(Islands {
+            topology,
+            digital,
+            vdd,
+            nominal,
+        })
+    }
+}
+
+impl Islands {
+    pub fn plan(&self) -> &CccPlan {
+        &self.topology.plan
+    }
+    pub fn digital(&self) -> &[PartitionId] {
+        &self.digital
+    }
+    pub fn is_digital(&self, node: Node) -> bool {
+        self.topology
+            .owner
+            .get(node.0)
+            .copied()
+            .flatten()
+            .is_some_and(|id| self.digital.binary_search(&id).is_ok())
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Demotions {
+    pub dwell: u64,
+    pub rail: u64,
+    pub charge: u64,
+    pub strobe: u64,
+    pub invalid: u64,
+    pub retries: u64,
+}
+
+const DWELL: u8 = 1;
+const RAIL: u8 = 2;
+const CHARGE: u8 = 4;
+const STROBE: u8 = 8;
+const INVALID: u8 = 16;
+
+impl Demotions {
+    fn record(&mut self, reasons: u8) {
+        self.dwell += u64::from(reasons & DWELL != 0);
+        self.rail += u64::from(reasons & RAIL != 0);
+        self.charge += u64::from(reasons & CHARGE != 0);
+        self.strobe += u64::from(reasons & STROBE != 0);
+        self.invalid += u64::from(reasons & INVALID != 0);
+        self.retries += 1;
+    }
+}
+
+struct Strobe {
+    start: f64,
+    end: f64,
+    cone: Vec<usize>,
+}
+
+pub struct Monitor<'a> {
+    islands: &'a Islands,
+    thresholds: [f64; 2],
+    tau: f64,
+    delta: f64,
+    quiet_steps: usize,
+    remaining: Vec<usize>,
+    inputs: Vec<Node>,
+    consumers: Vec<Vec<usize>>,
+    dwell: Vec<f64>,
+    last_time: Option<f64>,
+    strobes: Vec<Strobe>,
+    counts: Demotions,
+}
+
+/// Piecewise linear voltages, including both endpoints and all internal
+/// breakpoints. Retain the selected inputs and supply only.
+pub struct Trace<'a> {
+    inputs: &'a [Node],
+    vdd: Node,
+    samples: Vec<(f64, Vec<f64>, f64)>,
+    charge_passed: Option<bool>,
+}
+
+impl Trace<'_> {
+    pub fn observe(&mut self, time: f64, volts: &[f64]) -> Result<()> {
+        if !time.is_finite() || self.samples.last().is_some_and(|s| time <= s.0) {
+            return Err(error("invalid VX sample time"));
+        }
+        let voltage = |node: &Node| {
+            volts
+                .get(node.0)
+                .copied()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| error("invalid VX voltage"))
+        };
+        let row = self.inputs.iter().map(voltage).collect::<Result<_>>()?;
+        self.samples.push((time, row, voltage(&self.vdd)?));
+        Ok(())
+    }
+
+    /// Check every charge ledger submitted for this window. A later clean
+    /// sample cannot erase an earlier violation.
+    pub fn balance(&mut self, residual: f64, transferred: f64) {
+        self.charge_passed =
+            Some(self.charge_passed.unwrap_or(true) && balanced(residual, transferred));
+    }
+}
+
+impl Islands {
+    pub fn monitor(
+        &self,
+        thresholds: [f64; 2],
+        tau: f64,
+        delta: f64,
+        quiet_steps: usize,
+    ) -> Result<Monitor<'_>> {
+        let [lo, hi] = thresholds;
+        if !(0. <= lo && lo < hi && hi <= self.nominal)
+            || !tau.is_finite()
+            || !delta.is_finite()
+            || tau < 0.
+            || delta < 0.
+            || quiet_steps == 0
+        {
+            return Err(error("invalid VX monitor thresholds"));
+        }
+        let mut consumers = BTreeMap::<Node, Vec<usize>>::new();
+        for (i, id) in self.digital.iter().enumerate() {
+            for &node in &self.topology.gates[id.index()].inputs {
+                if node == GROUND {
+                    continue;
+                }
+                consumers.entry(node).or_default().push(i);
+            }
+        }
+        let (inputs, consumers): (Vec<_>, Vec<_>) = consumers.into_iter().unzip();
+        Ok(Monitor {
+            islands: self,
+            thresholds,
+            tau,
+            delta,
+            quiet_steps,
+            remaining: vec![0; self.digital.len()],
+            dwell: vec![0.; inputs.len()],
+            inputs,
+            consumers,
+            last_time: None,
+            strobes: vec![],
+            counts: Demotions::default(),
+        })
+    }
+}
+
+struct Evaluation {
+    reasons: Vec<u8>,
+    busy: Vec<bool>,
+    dwell: Vec<f64>,
+}
+
+impl Monitor<'_> {
+    /// Each cause is counted once per rejected trial, even for simultaneous
+    /// triggers on many members of a cone.
+    pub fn counts(&self) -> Demotions {
+        self.counts
+    }
+
+    pub fn active(&self) -> Vec<PartitionId> {
+        self.islands
+            .digital
+            .iter()
+            .zip(&self.remaining)
+            .filter_map(|(&id, &n)| (n == 0).then_some(id))
+            .collect()
+    }
+
+    pub fn add_strobe(&mut self, decision: Node, time: f64, guard: f64, hold: f64) -> Result<()> {
+        let t = &self.islands.topology;
+        let start = time - guard;
+        let end = time + hold;
+        if !start.is_finite()
+            || !end.is_finite()
+            || guard < 0.
+            || hold < 0.
+            || decision.0 >= t.owner.len()
+        {
+            return Err(error("invalid VX decision window"));
+        }
+        let mut stack = vec![decision];
+        let mut visited = vec![false; t.owner.len()];
+        let mut cone = Vec::new();
+        while let Some(node) = stack.pop() {
+            if std::mem::replace(&mut visited[node.0], true) {
+                continue;
+            }
+            if let Some(id) = t.owner[node.0] {
+                if let Ok(i) = self.islands.digital.binary_search(&id) {
+                    cone.push(i);
+                }
+            }
+            stack.extend_from_slice(&t.upstream[node.0]);
+        }
+        cone.sort_unstable();
+        cone.dedup();
+        self.strobes.push(Strobe { start, end, cone });
+        Ok(())
+    }
+
+    fn evaluate(&self, start: f64, end: f64, trace: Trace<'_>) -> Result<Evaluation> {
+        if trace.samples.first().map(|s| s.0) != Some(start)
+            || trace.samples.last().map(|s| s.0) != Some(end)
+            || trace.charge_passed.is_none()
+        {
+            return Err(error("incomplete VX step trace"));
+        }
+        let mut global = 0;
+        if trace.charge_passed == Some(false) {
+            global |= CHARGE;
+        }
+        if trace
+            .samples
+            .iter()
+            .any(|s| (s.2 - self.islands.nominal).abs() > self.delta)
+        {
+            global |= RAIL;
+        }
+        let mut reasons = vec![global; self.remaining.len()];
+        let mut busy = vec![false; reasons.len()];
+        for strobe in &self.strobes {
+            if start <= strobe.end && end >= strobe.start {
+                for &i in &strobe.cone {
+                    reasons[i] |= STROBE;
+                }
+            }
+        }
+        let [lo, hi] = self.thresholds;
+        let inside = |x| lo < x && x < hi;
+        let mut dwell = self.dwell.clone();
+        for pair in trace.samples.windows(2) {
+            let dt = pair[1].0 - pair[0].0;
+            for (j, duration) in dwell.iter_mut().enumerate() {
+                let (a, b) = (pair[0].1[j], pair[1].1[j]);
+                if !inside(a) {
+                    *duration = 0.;
+                }
+                // Intersect the actual linear segment with the open input
+                // band. This catches a complete crossing between samples.
+                let fraction = if a == b {
+                    if inside(a) {
+                        1.
+                    } else {
+                        0.
+                    }
+                } else {
+                    if !(a - b).is_finite() {
+                        return Err(error("VX input range overflow"));
+                    }
+                    ((a.max(b).min(hi) - a.min(b).max(lo)).max(0.) / (a - b).abs()).min(1.)
+                };
+                *duration += dt * fraction;
+                for &i in &self.consumers[j] {
+                    busy[i] |= fraction > 0.;
+                    if *duration > self.tau {
+                        reasons[i] |= DWELL;
+                    }
+                }
+                if !inside(b) {
+                    *duration = 0.;
+                }
+            }
+        }
+        Ok(Evaluation {
+            reasons,
+            busy,
+            dwell,
+        })
+    }
+
+    /// Solve with the indicated digital IDs. An empty list requires a full
+    /// transistor-level step. Inspect a speculative trace before publishing
+    /// anything. Only a committed trace advances the dwell and quiet clocks.
+    pub fn step<S: Checkpoint>(
+        &mut self,
+        state: &mut S,
+        start: f64,
+        end: f64,
+        mut solve: impl FnMut(&mut S, &[PartitionId], &mut Trace<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        if !start.is_finite()
+            || !end.is_finite()
+            || !(end - start).is_finite()
+            || end <= start
+            || self.last_time.is_some_and(|t| t != start)
+        {
+            return Err(error("noncontiguous VX window"));
+        }
+        let mark = state.save()?;
+        let active = self.active();
+        let mut run = |monitor: &Self, state: &mut S, ids: &[PartitionId]| {
+            let mut trace = Trace {
+                inputs: &monitor.inputs,
+                vdd: monitor.islands.vdd,
+                samples: vec![],
+                charge_passed: None,
+            };
+            solve(state, ids, &mut trace)?;
+            if ids.is_empty() && trace.charge_passed == Some(false) {
+                return Err(error("monolithic VX charge imbalance"));
+            }
+            monitor.evaluate(start, end, trace)
+        };
+        let mut trial = run(self, state, &active);
+        let mut demoted = vec![false; self.remaining.len()];
+        let mut causes = 0;
+        if !active.is_empty() {
+            for (i, flag) in demoted.iter_mut().enumerate() {
+                let bits = trial.as_ref().map_or(INVALID, |v| v.reasons[i]);
+                if self.remaining[i] == 0 && bits != 0 {
+                    *flag = true;
+                    causes |= bits;
+                }
+            }
+        }
+        if causes != 0 {
+            self.counts.record(causes);
+            // A failed monolithic solve must not silently re-promote the
+            // partition on the caller's next attempt at the same time.
+            for (left, &flag) in self.remaining.iter_mut().zip(&demoted) {
+                if flag {
+                    *left = self.quiet_steps;
+                }
+            }
+            state.rewind(&mark)?;
+            trial = run(self, state, &[]);
+        }
+        let accepted = match trial {
+            Ok(v) => v,
+            Err(e) => {
+                state.rewind(&mark)?;
+                return Err(e);
+            }
+        };
+        for (i, left) in self.remaining.iter_mut().enumerate() {
+            if demoted[i] || accepted.reasons[i] != 0 {
+                *left = self.quiet_steps;
+            } else if *left > 0 {
+                if accepted.busy[i] {
+                    *left = self.quiet_steps;
+                } else {
+                    *left -= 1;
+                }
+            }
+        }
+        self.dwell = accepted.dwell;
+        self.last_time = Some(end);
+        Ok(causes != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse_netlist;
+
+    // The NAND midpoint has a PMOS pull-up for b=0. The NOR midpoint
+    // has an NMOS pull-down for b=1. These preserve the output functions
+    // while ensuring that even both-off series stacks have a DC path.
+    const DECK: &str = "
+.model nch nmos level=1 vto=0.35
+.model pch pmos level=1 vto=-0.35
+Vdd vdd 0 1
+Va a 0 pulse(0 1 1n 1p 1p 1n 2n)
+Vb b 0 pulse(0 1 2n 1p 1p 2n 4n)
+M1 inv a vdd vdd pch
+M2 inv a 0 0 nch
+M3 nand inv vdd vdd pch
+M4 nand b vdd vdd pch
+M5 nand inv nx 0 nch
+M6 nx b 0 0 nch
+M7 nx b vdd vdd pch
+M8 nor nand 0 0 nch
+M9 nor b 0 0 nch
+M10 nor nand px vdd pch
+M11 px b vdd vdd pch
+M12 px b 0 0 nch
+M13 halo nor vdd vdd pch
+M14 halo nor 0 0 nch
+* Pass and transmission gates plus a bootstrapped sampling switch
+Ranalog analog 0 1k
+Mpass pass halo analog 0 nch
+Mtg1 tg a analog 0 nch
+Mtg2 tg invb analog vdd pch
+Mboot boot a vdd 0 nch
+Cboot boot b 1p
+Msamp sample boot analog 0 nch
+Chold sample 0 1p
+* StrongARM differential pair, precharge, tail and regenerative outputs
+Mtail tail a 0 0 nch
+Mleft l b tail 0 nch
+Mright r invb tail 0 nch
+Mreset1 qp a vdd vdd pch
+Mreset2 qn a vdd vdd pch
+Mpl qp qn vdd vdd pch
+Mpr qn qp vdd vdd pch
+Mnl qp qn l 0 nch
+Mnr qn qp r 0 nch
+* Two individually valid inverters in a feedback SCC, plus a self-loop
+Msp s t vdd vdd pch
+Msn s t 0 0 nch
+Mtp t s vdd vdd pch
+Mtn t s 0 0 nch
+Mfp f f vdd vdd pch
+Mfn f f 0 0 nch
+* CDAC, domino, and an otherwise static output with analog capacitance
+C0 plate a 1p
+C1 plate b 2p
+Mpre dyn a vdd vdd pch
+Meval dyn b footer 0 nch
+Mfoot footer a 0 0 nch
+Mcp loaded b vdd vdd pch
+Mcn loaded b 0 0 nch
+Cload loaded plate 1p
+* Observed nodes and an independent path outside the decision cone
+Mpp probed a vdd vdd pch
+Mpn probed a 0 0 nch
+Mmp measured b vdd vdd pch
+Mmn measured b 0 0 nch
+Mip seed a vdd vdd pch
+Min seed a 0 0 nch
+.ic v(seed)=0
+Mup other b vdd vdd pch
+Mun other b 0 0 nch
+";
+
+    fn classify(c: &Circuit) -> Result<Islands> {
+        // The CLI resolves .probe v(probed) and .meas ... v(measured)
+        // separately from the solver netlist.
+        c.vx_islands(
+            "vx",
+            c.node("vdd").unwrap(),
+            &["probed", "measured"].map(|s| c.probe_node(s).unwrap()),
+        )
+    }
+
+    #[test]
+    fn vx_planar_bsim_selectors_require_known_polarity() {
+        let model = [
+            ("TYPE".into(), (-1f64).to_bits()),
+            ("rbodyMod".into(), 1f64.to_bits()),
+        ];
+        let kind = |instance: &[(String, f64)]| planar_kind("bsim4_ecl", &model, instance);
+        assert_eq!(kind(&[]), Some(MosType::Pmos));
+        assert_eq!(
+            kind(&[("rbodymod".into(), 0.), ("type".into(), 1.)]),
+            Some(MosType::Nmos)
+        );
+        assert_eq!(kind(&[("rbodymod".into(), 2.)]), None);
+        assert_eq!(
+            planar_kind("bsim4va", &[], &[("type".into(), 1.)]),
+            Some(MosType::Nmos)
+        );
+        assert_eq!(planar_kind("bsim4_ecl", &[], &[]), None);
+        assert_eq!(planar_kind("unknown", &model, &[]), None);
+    }
+
+    #[test]
+    fn vx_pass_channel_back_to_a_gate_closes_the_whole_feedback_loop() -> Result<()> {
+        let c = parse_netlist(&DECK.replace("pass halo analog", "pass halo a"))?;
+        let islands = classify(&c)?;
+        for name in ["inv", "nand", "nor", "halo", "pass"] {
+            assert!(
+                !islands.is_digital(c.node(name).unwrap()),
+                "missed SCC member {name}"
+            );
+        }
+        assert!(islands.is_digital(c.node("other").unwrap()));
+        Ok(())
+    }
+
+    #[test]
+    fn vx_direct_analog_load_keeps_exactly_one_driver() -> Result<()> {
+        let c = parse_netlist(
+            "
+.model n nmos level=1 vto=0.3
+.model p pmos level=1 vto=-0.3
+Vdd vdd 0 1
+Va a 0 1
+M1 y a vdd vdd p
+M2 y a 0 0 n
+M3 z y vdd vdd p
+M4 z y 0 0 n
+Cload z a 1p",
+        )?;
+        let islands = c.vx_islands("vx", c.node("vdd").unwrap(), &[])?;
+        assert!(islands.is_digital(c.node("y").unwrap()));
+        assert!(!islands.is_digital(c.node("z").unwrap()));
+        Ok(())
+    }
+
+    #[test]
+    fn vx_static_whitelist_and_analog_traps() -> Result<()> {
+        let c = parse_netlist(DECK)?;
+        let islands = classify(&c)?;
+        let digital = |name| islands.is_digital(c.node(name).unwrap());
+        for name in ["inv", "nand", "nx", "nor", "px", "other"] {
+            assert!(digital(name), "missed static gate {name}");
+        }
+        assert_eq!(islands.digital().len(), 4);
+        for name in [
+            "vdd", "a", "b", "halo", "pass", "tg", "boot", "sample", "tail", "l", "r", "qp", "qn",
+            "s", "t", "f", "plate", "dyn", "footer", "loaded", "probed", "measured", "seed",
+        ] {
+            assert!(!digital(name), "classified trap {name}");
+        }
+        let devices: usize = islands
+            .digital()
+            .iter()
+            .map(|&id| islands.plan().devices(id).len())
+            .sum();
+        assert_eq!(devices, 14);
+        assert!(c.vx_islands("mx", c.node("vdd").unwrap(), &[]).is_err());
+        assert!(c.vx_islands("vx", c.node("a").unwrap(), &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn vx_floating_stack_and_wrong_polarity_stay_analog() -> Result<()> {
+        let c = parse_netlist(
+            "
+.model n nmos level=1 vto=0.3
+.model p pmos level=1 vto=-0.3
+Vdd vdd 0 1
+M1 y a vdd vdd p
+M2 y b vdd vdd p
+M3 y a mid 0 n
+M4 mid b 0 0 n
+M5 z a 0 0 n
+M6 z b 0 0 n
+M7 z a midp vdd p
+M8 midp b vdd vdd p
+M9 bad a vdd vdd p
+M10 bad b 0 0 n
+M11 rev a vdd vdd n
+M12 rev a 0 0 p
+M13 wrongbody a vdd b p
+M14 wrongbody a 0 0 n
+M15 tap a vdd vdd p
+M16 tap a 0 0 n
+Rtap tap b 1k",
+        )?;
+        assert!(c
+            .vx_islands("vx", c.node("vdd").unwrap(), &[])?
+            .digital()
+            .is_empty());
+        Ok(())
+    }
+
+    fn trace(t: &mut Trace<'_>, time: f64, x: &[f64], residual: f64) -> Result<()> {
+        t.observe(time, x)?;
+        t.observe(time + 1., x)?;
+        t.balance(residual, 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn vx_faults_reject_restore_count_and_requalify() -> Result<()> {
+        let c = parse_netlist(DECK)?;
+        let islands = classify(&c)?;
+        let mut clean = c.initial();
+        clean[islands.vdd.0] = 1.;
+        let a = c.node("a").unwrap();
+        for fault in [DWELL, RAIL, CHARGE, STROBE, DWELL | RAIL | CHARGE | STROBE] {
+            let mut monitor = islands.monitor([0.3, 0.7], 0.25, 0.05, 3)?;
+            if fault & STROBE != 0 {
+                // Step [0,1] touches the inclusive guard boundary.
+                monitor.add_strobe(c.node("pass").unwrap(), 1.25, 0.25, 0.25)?;
+            }
+            let mut state = (vec![7., 8.], vec![0.5], 42usize);
+            let original = state.clone();
+            let mut calls = 0;
+            let retried = monitor.step(&mut state, 0., 1., |s, active, t| {
+                calls += 1;
+                assert_eq!(*s, original);
+                if active.is_empty() {
+                    assert_eq!(calls, 2);
+                    s.2 += 1;
+                    return trace(t, 0., &clean, 0.);
+                }
+                s.0.fill(17.);
+                s.1.push(13.);
+                s.2 = 99;
+                let mut x = clean.clone();
+                if fault & DWELL != 0 {
+                    x[a.0] = 0.5;
+                }
+                if fault & RAIL != 0 {
+                    x[islands.vdd.0] = 0.9;
+                }
+                trace(t, 0., &x, if fault & CHARGE != 0 { 2e-12 } else { 0. })
+            })?;
+            assert!(retried);
+            assert_eq!(calls, 2);
+            assert_eq!(state, (original.0, original.1, 43));
+            let expected = Demotions {
+                retries: 1,
+                dwell: u64::from(fault & DWELL != 0),
+                rail: u64::from(fault & RAIL != 0),
+                charge: u64::from(fault & CHARGE != 0),
+                strobe: u64::from(fault & STROBE != 0),
+                invalid: 0,
+            };
+            assert_eq!(monitor.counts(), expected);
+            if fault == STROBE {
+                let other = islands.topology.owner[c.node("other").unwrap().0].unwrap();
+                assert_eq!(monitor.active(), [other], "fan-in must cross the halo");
+            }
+            // The hold window also covers [1,2], so start the quiet count
+            // after it for the strobe case.
+            let delay = usize::from(fault & STROBE != 0);
+            for k in 1..=3 + delay {
+                assert!(monitor.active().len() < islands.digital().len());
+                let start = k as f64;
+                assert!(
+                    !monitor.step(&mut state, start, start + 1., |_, _, t| trace(
+                        t, start, &clean, 0.
+                    ))?
+                );
+            }
+            assert_eq!(monitor.active(), islands.digital());
+            assert_eq!(monitor.counts(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vx_dwell_spans_steps_and_failed_retry_restores_history() -> Result<()> {
+        let c = parse_netlist(DECK)?;
+        let islands = classify(&c)?;
+        let mut monitor = islands.monitor([0.25, 0.75], 1., 0.125, 2)?;
+        let mut x = c.initial();
+        x[islands.vdd.0] = 0.875;
+        x[c.node("a").unwrap().0] = 0.5;
+        let mut state = 0;
+        assert!(!monitor.step(&mut state, 0., 1., |_, _, t| trace(t, 0., &x, 1e-12))?);
+        assert!(monitor
+            .step(&mut state, 1., 2., |s, active, t| {
+                *s += 1;
+                if active.is_empty() {
+                    return Err(error("injected Newton failure"));
+                }
+                trace(t, 1., &x, 0.)
+            })
+            .is_err());
+        assert_eq!(state, 0);
+        assert_eq!(monitor.counts().dwell, 1);
+        assert!(monitor.active().len() < islands.digital().len());
+        assert!(!monitor.step(&mut state, 1., 2., |_, _, t| trace(t, 1., &x, 0.))?);
+        assert_eq!(monitor.counts().dwell, 1);
+
+        let mut sweep = islands.monitor([0.25, 0.75], 0.4, 0.125, 2)?;
+        assert!(sweep.step(&mut state, 0., 1., |_, _, t| {
+            for v in [0., 1.] {
+                x[c.node("a").unwrap().0] = v;
+                t.observe(v, &x)?;
+            }
+            t.balance(0., 0.);
+            Ok(())
+        })?);
+        assert_eq!(sweep.counts().dwell, 1);
+        Ok(())
+    }
+}
