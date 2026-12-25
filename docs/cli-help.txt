@@ -163,12 +163,15 @@ Transient solver options (omit on|off to enable a switch)
   --preset cx|ax|mx        Explicit presets prune unobserved
                            zero-current floating capacitor stubs. ax and mx also
                            fold parallel devices and enable reduced Newton.
-                           ax defaults to TRAL off. mx selects SpiceTrap, liberal
-                           LTE, reltol at least 2.5e-4 and TICER at 10 GHz. It scales
-                           the deck max step by 6 for adaptive reduced Newton without noise.
+                           Explicit cx and ax default to TRAL off.
+                           mx selects SpiceTrap, liberal LTE, reltol at least
+                           2.5e-4 and TICER at 10 GHz. It scales the deck max step
+                           by 6 for adaptive reduced Newton without noise.
                            Edge resolution retains the fourfold reference.
-                           mx defaults to TRAL on where supported and chord depth 1,
-                           or TRAL off and depth 2 with native bsim4_ecl devices.
+                           mx defaults to certified TRAL where supported, including
+                           planar BSIM4. Native bypass on SKY130 or mixed OSDI
+                           banks disables it. Chord depth is 2 with bsim4_ecl
+                           devices and 1 otherwise.
                            Explicit command-line flags take precedence.
   --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
@@ -177,8 +180,10 @@ Transient solver options (omit on|off to enable a switch)
   --step-ladder [on|off|sqrt2] Round adaptive steps (defaults to --reduced-newton).
                            on uses eight levels per octave, sqrt2 uses two with delayed growth.
   --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx as above)
-  --tral [on|off]          Enable transient device latency (cx on where supported, mx radius 250 uV)
-  --tral-certify [on|off]  Check residuals and charge defects (requires TRAL, default off)
+  --tral [on|off]          Enable transient device latency (mx radius 250 uV).
+                           With no preset, TRAL defaults to on where supported.
+  --tral-certify [on|off]  Check residuals and charge defects (requires TRAL).
+                           On by default only when mx selects TRAL automatically.
 Delay history disables TRAL. With TRAL enabled, only passive rows can be condensed.
 Use the same solver settings when restarting a checkpoint.
 
@@ -991,7 +996,13 @@ Run a zams.study/1 manifest with shared process and mismatch draws.
 Faults compares op or final DC probe values. See zams study faults --help.
 Report reads locked captures without solving. Supply a spec array or revised manifest.
 Replay compares one zero-based trial, including its status and binary64 words.
-Center steps a zams.center/1 linearized WCD surrogate within its step and evaluation budget.
+Center optimizes a zams.center/1 linearized WCD surrogate or a deck within the plan's
+step and evaluation budgets. For a deck, supply one surface with spec_name
+"deck:targets.json", surface_id 0, beta 0 and a zero gradient (one entry per axis).
+Resolve targets.json relative to the plan and the deck relative to targets.json.
+Specify deck, analysis (op, dc, ac or tran), optional corners and specs with a
+metric (final probe or .meas name) and min, max or both. Each corner solve counts
+as one evaluation.
 Power-fsm replays zams.power_fsm/1 rail samples (integer fs) through each domain's
 OFF/RAMP/ON/BROWNOUT machine, checks optional expected final states and can write
 the zams.ptl/1 state timeline. Inputs are regular files of at most 64 MiB.
@@ -1311,11 +1322,11 @@ Measurements
   snapshots      MAP v4. Array of {t, probes} under structure with increasing t in
                  seconds. Reports each voltage as the measurement v(node)@t.
   power_domains  MAP v4. Root array of {rail} naming live supply nodes that DUT outputs
-                 cannot drive. Isolation, nonzero hysteresis and four_state exit 3.
+                 cannot drive. Bare rail declarations add no checks.
                  To monitor a rail, set deck parameters using its local name. For vdd
                    .param cosim_power_vdd__v_off=0.4 cosim_power_vdd__v_on=0.8
                    .param cosim_power_vdd__v_rec=0.65 cosim_power_vdd__por_rst_n=-1
-                 Supply all three thresholds in volts. Require v_off < v_on and
+                 Passive monitors require three thresholds in volts, v_off < v_on and
                  v_off <= v_rec <= v_on. Optional fields with the same prefix include
                  ramp_fs and t_min_dwell_fs (default 0), max_brownouts (default count
                  only) and por_PORT for each scalar reset. Use consecutive release
@@ -1326,9 +1337,36 @@ Measurements
                  Each committed exchange and whole-fs rail snapshot checks the reset.
                  Snapshots use held logic and the same voltage pair. For a non-ground
                  return, probe v(rail,return).
-                 No extra exchanges are scheduled. Use sampled mode or snapshots
+                 Passive checks add no exchanges. Use sampled mode or snapshots
                  to cover dips between events. GHDL and NVC use V4 cmd runners.
                  Expect ON at stop. report_only makes these checks informational.
+                 For active isolation, list scalar crossings on the source rail, e.g.
+                   {"rail":"vdd","four_state":true,"isolation":[
+                     {"port":"data","iso_en":"iso","clamp":0,"dwell_fs":1000},
+                     {"port":"hold","iso_en":"iso","clamp":"latch"}]}
+                 Active-high iso_en selects 0, 1 or the last transparent powered bit.
+                 Optional dwell_fs qualifies both enable edges. A2d crossings need
+                 a2d or host enables. D2a crossings can also use a d2a enable.
+                 For a shared enable use "isolation":"iso" with deck parameters
+                 clamp_PORT=0|1|2 (2 means latch) and optional iso_dwell_fs under
+                 the same cosim_power_vdd__ prefix. A port-only entry {"port":"q"}
+                 is unisolated. With four_state=true, every other scalar d2a
+                 output supplied by this rail is also treated as unisolated.
+                 Before ON, an inactive clamp forces X and fails isolation. Unknown
+                 enables or latch values give X and INCONCLUSIVE. Violations bind
+                 even in report_only. Use four-state scalar top ports on Icarus or
+                 Xezim, or explicit per-bit DPI masks on Verilator. No cmd peers.
+                 Verilator needs sense_four_state plus a read of sense_bval for
+                 each input. Drive each output mask bit from a scalar input
+                 (optionally inverted) or a bit of zams_dpi::sense_bval.
+                 MAP hysteresis_v (V) widens both thresholds outwards by that
+                 amount. Current hysteresis is unsupported. Deck parameter
+                 cosim_power_vdd__dwell_fs qualifies both rail edges. These options
+                 and active crossings default v_rec to v_on. Active crossings sample
+                 at OPEN before DRIVE. Event mode watches rail thresholds and
+                 dwell deadlines at tick resolution, with a sample_ps heartbeat.
+                 Active rail snapshots must align with the tick. Sampled mode
+                 resolves transitions and snapshots on the sample grid or stop.
                  Add cosim_power_vdd__sky130=1 for a binding SKY130 check. Map scalar
                  a2d VPWR/VPB to the rail, VGND/VNB to its return, and d2a power_canary
                  to a direct sky130_fd_sc_ cell output in a flat SV netlist. Use named

@@ -52,7 +52,13 @@ Run a zams.study/1 manifest with shared process and mismatch draws.
 Faults compares op or final DC probe values. See zams study faults --help.
 Report reads locked captures without solving. Supply a spec array or revised manifest.
 Replay compares one zero-based trial, including its status and binary64 words.
-Center steps a zams.center/1 linearized WCD surrogate within its step and evaluation budget.
+Center optimizes a zams.center/1 linearized WCD surrogate or a deck within the plan's
+step and evaluation budgets. For a deck, supply one surface with spec_name
+\"deck:targets.json\", surface_id 0, beta 0 and a zero gradient (one entry per axis).
+Resolve targets.json relative to the plan and the deck relative to targets.json.
+Specify deck, analysis (op, dc, ac or tran), optional corners and specs with a
+metric (final probe or .meas name) and min, max or both. Each corner solve counts
+as one evaluation.
 Power-fsm replays zams.power_fsm/1 rail samples (integer fs) through each domain's
 OFF/RAMP/ON/BROWNOUT machine, checks optional expected final states and can write
 the zams.ptl/1 state timeline. Inputs are regular files of at most 64 MiB.

@@ -127,12 +127,15 @@ Transient solver options (omit on|off to enable a switch)
   --preset cx|ax|mx        Explicit presets prune unobserved
                            zero-current floating capacitor stubs. ax and mx also
                            fold parallel devices and enable reduced Newton.
-                           ax defaults to TRAL off. mx selects SpiceTrap, liberal
-                           LTE, reltol at least 2.5e-4 and TICER at 10 GHz. It scales
-                           the deck max step by 6 for adaptive reduced Newton without noise.
+                           Explicit cx and ax default to TRAL off.
+                           mx selects SpiceTrap, liberal LTE, reltol at least
+                           2.5e-4 and TICER at 10 GHz. It scales the deck max step
+                           by 6 for adaptive reduced Newton without noise.
                            Edge resolution retains the fourfold reference.
-                           mx defaults to TRAL on where supported and chord depth 1,
-                           or TRAL off and depth 2 with native bsim4_ecl devices.
+                           mx defaults to certified TRAL where supported, including
+                           planar BSIM4. Native bypass on SKY130 or mixed OSDI
+                           banks disables it. Chord depth is 2 with bsim4_ecl
+                           devices and 1 otherwise.
                            Explicit command-line flags take precedence.
   --rc-fmax HZ             Apply TICER at a positive band edge (off unless mx)
   --condense [on|off]      Condense linear RC chains and eligible device rows (default off)
@@ -141,8 +144,10 @@ Transient solver options (omit on|off to enable a switch)
   --step-ladder [on|off|sqrt2] Round adaptive steps (defaults to --reduced-newton).
                            on uses eight levels per octave, sqrt2 uses two with delayed growth.
   --chord-depth N          Reuse the Newton tangent for 1 to 4 chord updates (default 1, ax 3, mx as above)
-  --tral [on|off]          Enable transient device latency (cx on where supported, mx radius 250 uV)
-  --tral-certify [on|off]  Check residuals and charge defects (requires TRAL, default off)
+  --tral [on|off]          Enable transient device latency (mx radius 250 uV).
+                           With no preset, TRAL defaults to on where supported.
+  --tral-certify [on|off]  Check residuals and charge defects (requires TRAL).
+                           On by default only when mx selects TRAL automatically.
 Delay history disables TRAL. With TRAL enabled, only passive rows can be condensed.
 Use the same solver settings when restarting a checkpoint.";
 

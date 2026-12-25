@@ -71,11 +71,13 @@ See the [current CLI and JSON reference](contract-v1.md) and [agent JSON contrac
 
 | Transient preset | Defaults | Use |
 | --- | --- | --- |
-| `--preset cx` | Reference settings, default | Establish a baseline |
+| `--preset cx` | Reference settings, TRAL off | Establish a baseline |
 | `--preset ax` | Parallel device folding, floating capacitor pruning, reduced Newton, TRAL off | Compare with cx at identical inputs |
 | `--preset mx` | Also SpiceTrap, liberal error control, reltol floor 2.5e-4, TICER reduction at 10 GHz | Recheck crossings and peaks against cx |
 
-With adaptive reduced Newton and no noise, mx scales the step ceiling by six. It enables transient device latency where supported with chord depth 1, except native `bsim4_ecl` uses latency off and depth 2. Explicit flags take precedence. For exploratory cx/ax runs `--accuracy fast` supplies `chgtol=1e-14` and `trtol=7` where the deck omits them. See [charge tolerance](limits.md#transient-charge-tolerance).
+Omitting `--preset` enables transient device latency (TRAL) where supported. With adaptive reduced Newton and no noise, mx scales the step ceiling by six. At each sweep point, mx enables certified TRAL where supported, including on planar BSIM4. It leaves TRAL off when the native bypass handles SKY130 or mixed OSDI devices. The mx chord depth is 2 with `bsim4_ecl` devices and 1 otherwise. Explicit flags take precedence.
+
+For exploratory cx/ax runs `--accuracy fast` supplies `chgtol=1e-14` and `trtol=7` where the deck omits them. See [charge tolerance](limits.md#transient-charge-tolerance).
 
 `--reduced-newton` defaults to off with cx and on with ax and mx. With `auto`, the solver enables it if it can eliminate at least 2048 passive rows, at most a quarter of all rows remain, and every passive component fits the limits below. The decision is made once per sweep point and also sets the default for `--step-ladder`. In mx, `auto` skips capacitor lumping. The solver keeps passive components with more than 256 boundary terminals in the sparse system. For each remaining component, it estimates the cost of the dense boundary correction and three passes over the interior per boundary column. If any estimate exceeds 32 MiB, the solver skips reduced Newton and uses the full system. Reduced-Newton checkpoints and prefix-cache entries include this policy in their keys. Regenerate older reduced-Newton checkpoints before restarting with this version.
 

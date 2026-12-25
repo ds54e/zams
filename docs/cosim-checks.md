@@ -97,8 +97,23 @@ Column names must be unique within each deck, ignoring ASCII case, including
 existing transient measurements.
 
 A power domain names a live supply node. An unknown rail is an error, and
-DUT outputs cannot drive it. Cosim does not simulate isolation, hysteresis or
-four-state supplies. It rejects those settings instead of ignoring them.
+DUT outputs cannot drive it. To monitor `vdd`, set the deck parameters
+`cosim_power_vdd__v_off`, `cosim_power_vdd__v_on` and `cosim_power_vdd__v_rec`
+in volts. A positive `hysteresis_v` lowers the off threshold and raises the on
+threshold by that amount. Use `cosim_power_vdd__dwell_fs` to qualify both edges.
+
+For active isolation, list scalar crossings on the source rail. For example,
+`{"port":"q","iso_en":"iso","clamp":0,"dwell_fs":1000}` in the `isolation`
+array clamps `q` low after `iso` stays high for 1 ps. The same dwell applies
+to release. Use `1` for high or `"latch"` to hold the last bit seen while
+powered and transparent. With `four_state` set to true, other scalar d2a
+outputs on that rail count as unisolated.
+
+Whenever the rail is outside ON, a missing or inactive clamp produces X and
+fails the isolation check even with `report_only`. An unknown enable or latch
+value produces X and an `INCONCLUSIVE` result. CKP4 replay preserves pending
+dwell times, latched bits and earlier isolation failures. See
+`zams cosim --help map` for backend and timing requirements.
 
 Invalid maps give exit 3 with one of these codes.
 
@@ -107,8 +122,8 @@ Invalid maps give exit 3 with one of these codes.
 | `MAP_SCHEMA_TOO_NEW` | A v3 map uses a v4 section |
 | `MAP_UNKNOWN_KEY` | Unknown or misplaced v4 field, including keys inside snapshot and power domain entries |
 | `MAP_INVALID` | Invalid snapshot or power domain value |
-| `BACKEND_UNSUPPORTED` | `isolation` or nonzero hysteresis |
-| `BACKEND_LACKS_4STATE_POWER` | `four_state` is true |
+| `BACKEND_UNSUPPORTED` | Nonzero current hysteresis (`hysteresis_i`) on a voltage rail |
+| `BACKEND_LACKS_4STATE_POWER` | No crossing for a four-state rail or missing four-state transport on a required port |
 
 ## RNM voltage drift
 
