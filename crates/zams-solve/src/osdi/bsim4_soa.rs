@@ -445,6 +445,20 @@ fields!(Params {
     cvcharge, coxwl, mstarcv, voffcv, voffcbncv, noff, vfbzb, acde, ldeb, moin, abulkcv, xpart, cgbo
 }, junction:Junction[2]);
 
+impl Params<f64> {
+    /// Active private rows in tile order (D', S', B', SB, DB).
+    pub(super) fn private_rows(&self) -> [bool; 5] {
+        let body = self.body == 1.;
+        [
+            self.junction[1].conductance != 0.,
+            self.junction[0].conductance != 0.,
+            body,
+            body,
+            body,
+        ]
+    }
+}
+
 // The Berkeley adapter accepts instance parameters as model defaults.
 // Only these inputs may also be assigned on a device.
 const INSTANCE_PARAMETERS: &[&str] = &[

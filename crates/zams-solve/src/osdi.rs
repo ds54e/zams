@@ -1,5 +1,6 @@
 //! Native device assembly. All descriptor indices are resolved before Newton.
-#[path = "osdi/bsim4_soa.rs"] pub(crate) mod bsim4_soa;
+#[path = "osdi/bsim4_soa.rs"]
+pub(crate) mod bsim4_soa;
 #[path = "osdi/fused.rs"]
 mod fused;
 pub(super) use fused::Fused;
@@ -23,6 +24,8 @@ use crate::linear::{
     CHUNK_ROWS,
 };
 use crate::tral::{Anchor, Baseline, Gauge};
+use bsim4_soa::{Input as Bsim4Input, Lane8, Params as Bsim4Params, SimdF64, Tile as Bsim4Tile};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
@@ -135,6 +138,7 @@ pub(crate) fn native_error(e: zams_osdi::OsdiError) -> crate::api::AmsError {
 
 #[derive(Default)]
 pub(super) struct Libraries {
+    native_bsim4: NativeBsim4,
     regroup: bool,
     bypass: Option<bool>,
     experimental_anchor: Option<bool>,
@@ -159,7 +163,16 @@ pub(super) struct ModelInputs {
 
 // Per-build binding of a deck model. Instance selectors may specialize
 // its inputs, but never change the base card or another instance.
-pub(crate) struct PreparedModel {
+pub(crate) enum PreparedModel {
+    Loaded(LoadedModel),
+    NativeBsim4 {
+        descriptor: String,
+        numeric: Vec<(String, f64)>,
+        tnom_c: Option<f64>,
+    },
+}
+
+pub(crate) struct LoadedModel {
     slab: Option<zams_osdi::InstanceSlab>,
     library: Arc<OsdiLibrary>,
     verified_bsim4: bool,
@@ -171,11 +184,378 @@ pub(crate) struct PreparedModel {
 
 impl PreparedModel {
     pub(crate) fn reserve_instances(&mut self, count: usize) -> Result<()> {
-        self.slab = Some(
-            zams_osdi::InstanceSlab::new(&self.library, &self.model, count)
-                .map_err(native_error)?,
-        );
+        if let Self::Loaded(card) = self {
+            card.slab = Some(
+                zams_osdi::InstanceSlab::new(&card.library, &card.model, count)
+                    .map_err(native_error)?,
+            );
+        }
         Ok(())
+    }
+}
+
+// Built-in cards never own a foreign descriptor, template, or limiter image.
+// Allocate their private unknowns in deck order, then pack the final (possibly
+// short) group once, when the builder knows the complete circuit.
+#[derive(Default)]
+struct NativeBsim4 {
+    force: bool,
+    pending: Vec<Bsim4Instance>,
+    paths: std::collections::BTreeSet<String>,
+    last_private: Option<[Option<Node>; 5]>,
+    counts: Option<Arc<[AtomicU64; 2]>>,
+}
+
+struct Bsim4Instance {
+    params: Bsim4Params<f64>,
+    rows: [Node; 9],
+    fingerprint: u64,
+}
+
+fn missing_bsim4(descriptor: &str) -> crate::api::AmsError {
+    error(format!(
+        "unknown OSDI model {descriptor}: unsupported built-in BSIM4 card, load bsim4_ecl.osdi"
+    ))
+}
+
+impl CircuitBuilder {
+    /// Force the built-in quasi-static BSIM4 evaluator for subsequent BSIM4
+    /// cards, even when a descriptor has been loaded. The default prefers
+    /// loaded descriptors. Unsupported cards require explicit OSDI setup.
+    pub fn set_native_bsim4(&mut self, enabled: bool) {
+        self.libraries.native_bsim4.force = enabled;
+    }
+
+    /// Observe full and residual-only tile evaluations, respectively. Counts
+    /// include worker clones of this build and never enter the numerical state.
+    pub fn track_native_bsim4(&mut self) -> impl Fn() -> (u64, u64) {
+        let counters = self
+            .libraries
+            .native_bsim4
+            .counts
+            .get_or_insert_default()
+            .clone();
+        move || {
+            (
+                counters[0].load(Ordering::Relaxed),
+                counters[1].load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    fn add_native_bsim4(
+        &mut self,
+        descriptor: &str,
+        model: &[(String, f64)],
+        mut instance: Vec<(String, f64)>,
+        terminals: &[Node],
+        mut temp_c: f64,
+        tnom_c: Option<f64>,
+    ) -> Result<()> {
+        Bsim::Bsim4.check_terminals(terminals)?;
+        if terminals
+            .iter()
+            .any(|&n| n != GROUND && n.0 >= self.init.len())
+        {
+            return Err(error("unknown OSDI terminal"));
+        }
+        // Keep the two scopes separate. In particular an instance selector
+        // must never hide an unsupported selector on the model.
+        let mut delta = 0.;
+        instance.retain(|(key, value)| {
+            if key.eq_ignore_ascii_case("temp") {
+                temp_c = *value;
+            } else if key.eq_ignore_ascii_case("dtemp") {
+                delta = *value;
+            } else {
+                return true;
+            }
+            false
+        });
+        temp_c += delta;
+        let params = bsim4_soa::qualify_bsim4_soa(model, &instance, temp_c, tnom_c)
+            .ok_or_else(|| missing_bsim4(descriptor))?;
+        let mut digest = crate::fingerprint::Digest::new();
+        digest.numbers(&[temp_c]);
+        digest.word(tnom_c.map_or(u64::MAX, f64::to_bits));
+        for scope in [model, &instance] {
+            digest.word(scope.len() as u64);
+            for (key, value) in scope {
+                digest.bytes(key.as_bytes());
+                digest.word(value.to_bits());
+            }
+        }
+        let private = params
+            .private_rows()
+            .map(|active| active.then(|| self.private_node()));
+        let [d, g, s, b] = [terminals[0], terminals[1], terminals[2], terminals[3]];
+        let [di, si, bi, sb, db] = private;
+        let rows = [
+            d,
+            g,
+            s,
+            b,
+            di.unwrap_or(d),
+            si.unwrap_or(s),
+            bi.unwrap_or(b),
+            sb.unwrap_or(b),
+            db.unwrap_or(b),
+        ];
+        let bank = &mut self.libraries.native_bsim4;
+        bank.last_private = Some(private);
+        bank.pending.push(Bsim4Instance {
+            params,
+            rows,
+            fingerprint: digest.0,
+        });
+        Ok(())
+    }
+
+    fn bind_native_bsim4(&mut self) {
+        let paths = std::mem::take(&mut self.libraries.native_bsim4.paths);
+        if !paths.is_empty() {
+            // The deck reader records every M/N as the most recent foreign
+            // arena. Never let a built-in alias a neighbouring library device.
+            let entries = std::mem::take(&mut self.sens_devices);
+            for entry in &entries {
+                if !matches!(entry.1, sens::Device::Osdi(_)) || !paths.contains(&entry.0) {
+                    self.sens_devices.push(entry.clone());
+                }
+            }
+        }
+        let pending = std::mem::take(&mut self.libraries.native_bsim4.pending);
+        let gmin = self.gmin.unwrap_or(Self::DEFAULT_GMIN);
+        for group in pending.chunks(Lane8::WIDTH) {
+            let batch = Bsim4Device::new(group, gmin, self.libraries.native_bsim4.counts.clone());
+            self.register_device(None, Arc::new(batch), true);
+        }
+    }
+}
+
+struct Bsim4Device {
+    nodes: Vec<Node>,
+    lanes: Vec<[usize; 9]>,
+    resist: Vec<bool>,
+    charge: Vec<bool>,
+    gmin: f64,
+    fingerprint: u64,
+    counts: Option<Arc<[AtomicU64; 2]>>,
+    // DeviceEval is shared by independent worker circuits. Only scratch
+    // storage is shared. No evaluation depends on a previous worker's bias.
+    scratch: Mutex<Bsim4Scratch>,
+}
+
+struct Bsim4Scratch {
+    tile: Bsim4Tile<Lane8>,
+    unlimited: bool,
+}
+
+impl Bsim4Device {
+    fn new(group: &[Bsim4Instance], gmin: f64, counts: Option<Arc<[AtomicU64; 2]>>) -> Self {
+        let mut nodes = Vec::new();
+        let mut params = Vec::with_capacity(group.len());
+        let mut digest = crate::fingerprint::Digest::new();
+        digest.bytes(b"BSIM4.8.3 Lane8");
+        digest.word(gmin.to_bits());
+        let mut lanes = Vec::with_capacity(group.len());
+        for device in group {
+            digest.word(device.fingerprint);
+            digest.nodes(&device.rows);
+            params.push(device.params);
+            lanes.push(device.rows.map(|node| {
+                nodes.iter().position(|&n| n == node).unwrap_or_else(|| {
+                    nodes.push(node);
+                    nodes.len() - 1
+                })
+            }));
+        }
+        // Structural charge edges belong to individual devices, even when
+        // unrelated circuits share a SIMD tile. Access resistors store no Q.
+        let n = nodes.len();
+        let mut resist = vec![false; n * n];
+        let mut charge = vec![false; n * n];
+        for &[d, g, s, b, di, si, bi, sb, db] in &lanes {
+            for row in [di, si, bi] {
+                for col in [di, g, si, bi] {
+                    resist[row * n + col] = true;
+                }
+            }
+            for row in [di, g, si, bi] {
+                for col in [di, g, si, bi] {
+                    charge[row * n + col] = true;
+                }
+            }
+            for (a, b) in [
+                (d, di),
+                (s, si),
+                (b, bi),
+                (b, sb),
+                (b, db),
+                (bi, sb),
+                (bi, db),
+                (si, sb),
+                (di, db),
+            ] {
+                for i in [a, b] {
+                    for j in [a, b] {
+                        resist[i * n + j] = true;
+                    }
+                }
+            }
+            for (a, b) in [(si, sb), (di, db)] {
+                for i in [a, b] {
+                    for j in [a, b] {
+                        charge[i * n + j] = true;
+                    }
+                }
+            }
+        }
+        Self {
+            nodes,
+            lanes,
+            resist,
+            charge,
+            gmin,
+            fingerprint: digest.0,
+            counts,
+            scratch: Mutex::new(Bsim4Scratch {
+                tile: Bsim4Tile::new(&params),
+                unlimited: false,
+            }),
+        }
+    }
+
+    fn inputs(&self, x: &[f64]) -> [Bsim4Input; 8] {
+        let mut inputs = [Bsim4Input {
+            v: [0.; 9],
+            gmin: self.gmin,
+            prev: [0.; 12],
+            limit: false,
+            init: false,
+        }; 8];
+        for (input, lane) in inputs.iter_mut().zip(&self.lanes) {
+            input.v = lane.map(|i| x[i]);
+        }
+        inputs
+    }
+
+    fn residual(&self, tile: &mut Bsim4Tile, inputs: &[Bsim4Input]) {
+        tile.eval_residual_batch(inputs);
+        if let Some(counts) = &self.counts {
+            counts[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl DeviceEval for Bsim4Device {
+    fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    fn checkpoint_fingerprint(&self) -> Option<u64> {
+        Some(self.fingerprint)
+    }
+    fn is_time_invariant(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_resist(&self) -> bool {
+        true
+    }
+    fn has_nonlinear_charge(&self) -> bool {
+        true
+    }
+    fn resist_entry(&self, row: usize, col: usize) -> bool {
+        self.resist[row * self.nodes.len() + col]
+    }
+    fn charge_entry(&self, row: usize, col: usize) -> bool {
+        self.charge[row * self.nodes.len() + col]
+    }
+    fn check_sensitivity(&self) -> Result<()> {
+        Err(error(
+            "BSIM4 parameter sensitivities require bsim4_ecl.osdi",
+        ))
+    }
+    fn check_ac_sensitivity(&self) -> Result<()> {
+        self.check_sensitivity()
+    }
+    fn white_noise_sources(&self, _: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
+        Err(error("BSIM4 noise requires bsim4_ecl.osdi"))
+    }
+
+    fn evaluate(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> crate::EvalFlags {
+        let mut scratch = self.scratch.lock().unwrap();
+        let mut inputs = self.inputs(point.x);
+        let inputs = &mut inputs[..self.lanes.len()];
+        let init = point.enable_lim && point.init_lim;
+        if init {
+            for input in &mut *inputs {
+                input.init = true;
+                input.limit = true;
+            }
+        }
+        scratch.unlimited = !init;
+        let tile = &mut scratch.tile;
+        tile.eval_batch(inputs);
+        if let Some(counts) = &self.counts {
+            counts[0].fetch_add(1, Ordering::Relaxed);
+        }
+        let n = self.nodes.len();
+        for (i, rows) in self.lanes.iter().enumerate() {
+            for (r, &row) in rows.iter().enumerate() {
+                out.f[row] += tile.current[r].lane(i) - tile.lr[r].lane(i);
+                out.q[row] += tile.charge[r].lane(i) - tile.lq[r].lane(i);
+                for (c, &col) in rows.iter().enumerate() {
+                    out.jf[row * n + col] += tile.g[r][c].lane(i);
+                    out.jq[row * n + col] += tile.c[r][c].lane(i);
+                }
+            }
+        }
+        crate::EvalFlags {
+            limited: Lane8::any(tile.limited),
+            bound_step: None,
+        }
+    }
+
+    // Newton supplies both endpoints to built-in junction limiters. Evaluate
+    // the proposed step without derivatives, reconstructing the previous
+    // bias on a rejected step or after a concurrent worker used the scratch.
+    fn damping(&self, old: &[f64], new: &[f64]) -> f64 {
+        if old.iter().zip(new).all(|(a, b)| (a - b).abs() < 0.01) {
+            return 1.;
+        }
+        let mut scratch = self.scratch.lock().unwrap();
+        let unlimited = std::mem::take(&mut scratch.unlimited);
+        let tile = &mut scratch.tile;
+        let count = self.lanes.len();
+        let mut inputs = self.inputs(old);
+        let inputs = &mut inputs[..count];
+        if !unlimited
+            || inputs.iter().enumerate().any(|(i, input)| {
+                input
+                    .v
+                    .iter()
+                    .zip(&tile.v)
+                    .any(|(x, v)| x.to_bits() != v.lane(i).to_bits())
+            })
+        {
+            self.residual(tile, inputs);
+        }
+        for (i, input) in inputs.iter_mut().enumerate() {
+            input.prev = tile.next.map(|v| v.lane(i));
+            input.v = self.lanes[i].map(|j| new[j]);
+            input.limit = true;
+        }
+        self.residual(tile, inputs);
+        if Lane8::any(tile.limited)
+            || tile
+                .current
+                .iter()
+                .chain(&tile.charge)
+                .any(|v| v.0[..count].iter().any(|x| !x.is_finite()))
+        {
+            0.5
+        } else {
+            1.
+        }
     }
 }
 
@@ -916,6 +1296,7 @@ impl CircuitBuilder {
     // Native setup can read $simparam and cache it in the model. Replay
     // changed recipes before constructing layouts or cloning workers.
     pub(super) fn sync_osdi_tolerances(&mut self) -> Result<()> {
+        self.bind_native_bsim4();
         let sim_tolerances = self.osdi_tolerances();
         for ((recipe, report), arena) in self.libraries.recipes.iter_mut().zip(&mut self.arenas) {
             if recipe.sim_tolerances.map(f64::to_bits) == sim_tolerances.map(f64::to_bits) {
@@ -1107,10 +1488,26 @@ impl CircuitBuilder {
             family.check_terminals(terminals)?;
         }
         let model = family.map_or(model, |f| f.descriptor(&kind, &self.libraries));
-        let loaded = self
-            .libraries
-            .find_model(model)
-            .ok_or_else(|| error(format!("unknown OSDI model {model}")))?;
+        let loaded = self.libraries.find_model(model);
+        if family == Some(Bsim::Bsim4)
+            && kind != "bsim4va"
+            && (loaded.is_none() || self.libraries.native_bsim4.force)
+        {
+            if !strings.is_empty() {
+                return Err(missing_bsim4(model));
+            }
+            let mut numeric = params.to_vec();
+            if matches!(kind.as_str(), "nmos" | "pmos") {
+                numeric.retain(|(k, _)| !k.eq_ignore_ascii_case("type"));
+                numeric.push(("type".into(), if kind == "pmos" { -1. } else { 1. }));
+            }
+            return Ok(PreparedModel::NativeBsim4 {
+                descriptor: model.into(),
+                numeric,
+                tnom_c,
+            });
+        }
+        let loaded = loaded.ok_or_else(|| error(format!("unknown OSDI model {model}")))?;
         let lib = &loaded.library;
         // Report once per prepared card, outside worker and stencil replay.
         if let Some(warning) =
@@ -1160,7 +1557,7 @@ impl CircuitBuilder {
             .map(|f| lib.mos_terminal_order(model).map(|order| (f, order)))
             .transpose()
             .map_err(native_error)?;
-        Ok(PreparedModel {
+        Ok(PreparedModel::Loaded(LoadedModel {
             slab: None,
             library: lib.clone(),
             verified_bsim4: loaded.verified_bsim4,
@@ -1168,10 +1565,20 @@ impl CircuitBuilder {
             bsim,
             inputs: Arc::new(ModelInputs { numeric, strings }),
             tnom_c,
-        })
+        }))
     }
 
     pub(crate) fn bind_osdi_ics(&mut self, path: &str, locals: &[&str]) {
+        if let Some(rows) = self.libraries.native_bsim4.last_private {
+            for (&name, row) in ["di", "si", "bi", "sbulk", "dbulk"].iter().zip(rows) {
+                if let Some(row) = row {
+                    for local in locals.iter().filter(|s| s.eq_ignore_ascii_case(name)) {
+                        self.osdi_ic_nodes.insert(format!("{path}.{local}"), row);
+                    }
+                }
+            }
+            return;
+        }
         let arena = self.arenas.last().unwrap();
         let first = self.libraries.recipes.last().unwrap().0.first;
         for local in locals {
@@ -1197,6 +1604,26 @@ impl CircuitBuilder {
         temp_c: f64,
         path: Option<&str>,
     ) -> Result<()> {
+        let card = match card {
+            PreparedModel::Loaded(card) => card,
+            PreparedModel::NativeBsim4 {
+                descriptor,
+                numeric,
+                tnom_c,
+            } => {
+                self.add_native_bsim4(descriptor, numeric, instance, terminals, temp_c, *tnom_c)?;
+                if let Some(path) = path {
+                    // The deck reader unconditionally computes arenas.len()-1
+                    // for the sensitivity entry after this call.
+                    if cfg!(debug_assertions) && self.arenas.is_empty() {
+                        return Err(error("debug deck sensitivity recording requires a loaded OSDI arena; use CircuitBuilder::add_osdi_instance for built-in BSIM4"));
+                    }
+                    self.libraries.native_bsim4.paths.insert(path.into());
+                }
+                return Ok(());
+            }
+        };
+        self.libraries.native_bsim4.last_private = None;
         let lib = &card.library;
         let model = card.model.as_ref();
         let tnom_c = card.tnom_c;
@@ -17736,10 +18163,71 @@ mod tests {
     }
 
     fn bsim4_anchor_builder(path: &Path) -> Result<CircuitBuilder> {
-        let mut b = anchor_builder();
+        with_bsim4(anchor_builder(), path)
+    }
+
+    fn with_bsim4(mut b: CircuitBuilder, path: &Path) -> Result<CircuitBuilder> {
         // SAFETY: the pinned Berkeley fixture implements the OSDI descriptor.
         unsafe { b.load_osdi_library(path)? };
         Ok(b)
+    }
+
+    // Run the same cells against the optional library here so the integration
+    // tests need neither a native loader nor a bundled shared object.
+    mod v0460 {
+        use crate as zams_solve;
+        include!("../tests/v0460_native_bsim4_soa.rs");
+
+        #[test]
+        fn live_bsim4_parity() -> Result<()> {
+            let Some((path, _)) = super::bsim4_fixture() else {
+                return Ok(());
+            };
+            let largest_error = |a: &[f64], b: &[f64]| {
+                assert_eq!(a.len(), b.len());
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0., f64::max)
+            };
+            for sky in [false, true] {
+                for kind in CELLS {
+                    let loaded = || super::with_bsim4(CircuitBuilder::new(), &path);
+                    let live = cell(loaded()?, sky, kind)?;
+                    assert!(live.osdi_model_info(0).is_some());
+                    let mut b = loaded()?;
+                    b.set_native_bsim4(true);
+                    let native = cell(b, sky, kind)?;
+                    assert!(native.osdi_model_info(0).is_none());
+                    // Compare the entire linearization, including the private
+                    // access and body rows, at identical terminal voltages.
+                    let mut bias = live.dc(0., &Backend::Sparse)?;
+                    bias[live.node("in").unwrap().0] = 0.9;
+                    let (g, c) = live.ac_jacobians(0., &bias)?;
+                    let (ng, nc) = native.ac_jacobians(0., &bias)?;
+                    for i in 0..bias.len() {
+                        for j in 0..bias.len() {
+                            let dg = (g.get(i, j) - ng.get(i, j)).abs();
+                            let dc = (c.get(i, j) - nc.get(i, j)).abs();
+                            assert!(
+                                dg <= 1e-12 && dc <= 1e-25,
+                                "{kind:?} sky={sky} ({i},{j}) ΔG={dg:e} ΔC={dc:e}"
+                            );
+                        }
+                    }
+                    for preset in PRESETS {
+                        let a = run(live.worker_clone()?, 1, preset, kind)?;
+                        let b = run(native.worker_clone()?, 1, preset, kind)?;
+                        let dc_ac = largest_error(&a.linear, &b.linear);
+                        let volt = largest_error(&a.wave, &b.wave);
+                        let ps = largest_error(&a.crossings, &b.crossings) * 1e12;
+                        eprintln!("{kind:?} sky={sky} {preset:?} dc/ac={dc_ac:e} wave={volt:e} V edge={ps:e} ps");
+                        assert!(dc_ac <= 1e-9 && volt <= 1e-9 && ps <= 1e-3);
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 
     #[test]
