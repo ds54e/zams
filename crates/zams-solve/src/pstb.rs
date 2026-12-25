@@ -246,13 +246,10 @@ impl ForcedOrbit {
         // comparison with the full small-system QR report.
         if mesh.initial.len() <= super::DENSE_LIMIT {
             return Ok(
-                crate::floquet::checked_multipliers(mesh.initial.len(), |v, transpose| {
-                    mesh.product(v, transpose)
-                })?
-                .values,
+                crate::floquet::checked_multipliers(mesh.initial.len(), mesh.products())?.values,
             );
         }
-        let mut values = mesh.leading()?.values;
+        let mut values = mesh.leading(mesh.workers)?.values;
         values.truncate(8);
         Ok(values)
     }
@@ -288,7 +285,7 @@ impl ShootingMesh {
     // Drop the series branch equation too, since grounding both ends makes
     // it redundant. Trace actual tangent entries, excluding reserved zeros
     // and ground, so a separate oscillator remains in the closed spectrum.
-    fn check_remainder(&self, clamps: [Node; 3]) -> Result<()> {
+    fn check_remainder(&self, clamps: [Node; 3], workers: usize) -> Result<()> {
         let dim = self.initial.len();
         let pinned = self.circuit.pinned_supplies(dim);
         // An ideal grounded supply already holds its terminal at AC ground.
@@ -307,7 +304,7 @@ impl ShootingMesh {
             }
             i
         }
-        let mut pool = super::LuTemplatePool::new();
+        let mut recorder = super::StepRecorder::new();
         let mut steps = Vec::new();
         let mut bytes = 0;
         let mut first = &self.initial;
@@ -321,17 +318,18 @@ impl ShootingMesh {
                 last: s.state.clone(),
                 method: crate::Method::TrBdf2,
             };
-            let step = super::Step::factor(&self.circuit, dense, &mut pool, &grounded, |g, c| {
-                for i in 0..dim {
-                    for &(j, v) in g.row(i).iter().chain(c.row(i)) {
-                        if i != j && v != 0. && !pinned[i] && !pinned[j] {
-                            let a = root(&mut parent, i);
-                            let b = root(&mut parent, j);
-                            parent[a] = b;
+            let step =
+                super::Step::factor(&self.circuit, dense, &mut recorder, &grounded, |g, c| {
+                    for i in 0..dim {
+                        for &(j, v) in g.row(i).iter().chain(c.row(i)) {
+                            if i != j && v != 0. && !pinned[i] && !pinned[j] {
+                                let a = root(&mut parent, i);
+                                let b = root(&mut parent, j);
+                                parent[a] = b;
+                            }
                         }
                     }
-                }
-            })?;
+                })?;
             bytes += step.storage();
             if bytes > super::MESH_BUDGET {
                 return Err(error("grounded probe mesh exceeds memory budget"));
@@ -348,17 +346,20 @@ impl ShootingMesh {
         if rows.is_empty() {
             return Ok(());
         }
-        let mut scratch = super::StepWorkspace::default();
-        let mut x = vec![0.; dim];
-        let product = |v: &[f64], transpose| {
-            x.fill(0.);
-            for (&i, &a) in rows.iter().zip(v) {
-                x[i] = a;
+        let values = super::shooting_spectrum(rows.len(), workers, || {
+            let mut scratch = super::StepWorkspace::default();
+            let mut x = vec![0.; dim];
+            let (rows, steps) = (&rows, &steps);
+            move |v: &[f64], transpose| {
+                x.fill(0.);
+                for (&i, &a) in rows.iter().zip(v) {
+                    x[i] = a;
+                }
+                super::apply_steps(steps, &mut x, transpose, &mut scratch);
+                rows.iter().map(|&i| x[i]).collect::<Vec<_>>()
             }
-            super::apply_steps(&steps, &mut x, transpose, &mut scratch);
-            rows.iter().map(|&i| x[i]).collect::<Vec<_>>()
-        };
-        let values = super::shooting_spectrum(rows.len(), product)?.values;
+        })?
+        .values;
         let tol = super::stability_tolerance(rows.len(), steps.len());
         if values
             .iter()
@@ -399,7 +400,7 @@ impl ShootingMesh {
         if !matches!(waveform, Source::Dc(v) if *v == 0.) {
             return Err(error("PSTB requires an independent DC zero-volt probe"));
         }
-        self.check_remainder([p, n, branch])?;
+        self.check_remainder([p, n, branch], workers)?;
         let mut voltage = vec![Z::default(); dim];
         let one = Z::new(1., 0.);
         voltage[branch.0] = one;
@@ -453,7 +454,7 @@ impl ShootingMesh {
             values: multipliers,
             residuals,
             products,
-        } = self.leading()?;
+        } = self.leading(workers)?;
         let complete = multipliers.len() == dim;
         if multipliers.iter().any(|mu| !mu.abs().is_finite()) {
             return Err(error("non-finite PSTB Floquet multiplier"));

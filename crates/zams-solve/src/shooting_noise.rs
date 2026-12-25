@@ -1,6 +1,6 @@
 //! Projection of independent stationary processes onto discrete shooting adjoints.
 use super::*;
-use crate::complex::ComplexSum;
+use crate::complex::{ComplexSum, ScaledPower};
 #[cfg(test)]
 use crate::PowerLaw;
 use crate::{Circuit, HbPhaseNoisePoint};
@@ -288,6 +288,60 @@ struct Trace {
     gains: Vec<Complex64>,
 }
 
+impl Trace {
+    // The discrete adjoint already includes the quadrature weights.
+    fn project(&self, phases: &[Complex64]) -> Complex64 {
+        self.gains
+            .iter()
+            .zip(phases)
+            .fold(Complex64::default(), |sum, (&g, &z)| sum + g * z)
+    }
+}
+
+// Bound retained storage per orbit. Large or shifted grids can always use
+// the streaming fold, which visits the same bands and samples in order.
+const CACHE_BYTES: usize = 16 << 20;
+
+// A forced average sweeps the carrier, but its harmonic grid and weighted
+// means depend only on the accepted mesh. Store the centered basis for the
+// first window. Frequencies outside that window use the same scalar kernel.
+pub(super) struct FourierBasis {
+    first: i64,
+    values: Vec<Complex64>,
+}
+
+impl FourierBasis {
+    fn row(&self, k: i64, n: usize) -> Option<&[Complex64]> {
+        let i = usize::try_from(k.checked_sub(self.first)?)
+            .ok()?
+            .checked_mul(n)?;
+        self.values.get(i..)?.get(..n)
+    }
+}
+
+// A timing adjoint has no carrier demodulation. Only the stationary
+// densities depend on offset, so retain one scaled power per band/source.
+pub(super) struct PhaseBands {
+    white: f64,
+    shifts: Vec<f64>,
+    exponents: Vec<f64>,
+    powers: Vec<ScaledPower>,
+}
+
+impl PhaseBands {
+    fn fold(&self, hz: f64) -> Result<(f64, f64)> {
+        let mut power = 0.;
+        let rows = self.powers.chunks_exact(self.exponents.len().max(1));
+        for (&shift, row) in self.shifts.iter().zip(rows) {
+            let f = (hz + shift).abs();
+            for (&gain, &exp) in row.iter().zip(&self.exponents) {
+                power += gain.density(f, exp)?;
+            }
+        }
+        Ok((self.white, power))
+    }
+}
+
 pub(super) struct Projection<'a> {
     circuit: &'a Circuit,
     period: f64,
@@ -494,8 +548,13 @@ impl<'a> Projection<'a> {
         Ok(())
     }
 
-    pub(super) fn output_power(&self, hz: f64, readout: NoiseReadout) -> Result<f64> {
-        let (thermal, flicker) = self.fold(hz, Some(readout))?;
+    pub(super) fn output_power(
+        &self,
+        hz: f64,
+        readout: NoiseReadout,
+        mesh: &ShootingMesh,
+    ) -> Result<f64> {
+        let (thermal, flicker) = self.fold(hz, Some((readout, mesh)))?;
         let power = thermal + flicker;
         if !power.is_finite() {
             return Err(error("non-finite PNoise spectrum"));
@@ -503,49 +562,148 @@ impl<'a> Projection<'a> {
         Ok(power)
     }
 
+    fn window(&self, demod_hz: f64) -> std::ops::RangeInclusive<i64> {
+        let nyquist = 0.5 * self.period / self.max_step;
+        let center = -demod_hz * self.period;
+        (center - nyquist).floor() as i64..=(center + nyquist).ceil() as i64
+    }
+
+    fn period_mean(&self, sample: &dyn Fn(usize) -> Complex64) -> Complex64 {
+        let mut mean = ComplexSum::default();
+        for (j, &(_, weight)) in self.times.iter().enumerate() {
+            mean.add_product(sample(j), Complex64::new(weight, 0.));
+        }
+        mean.value()
+    }
+
+    fn centered(&self, shift: f64, row: &mut [Complex64]) {
+        for (z, &(t, _)) in row.iter_mut().zip(&self.times) {
+            *z = phase(shift, t);
+        }
+        let mean = self.period_mean(&|j| row[j]);
+        for z in row {
+            *z -= mean;
+        }
+    }
+
+    fn basis(&self, hz: f64, workers: usize) -> Result<Option<FourierBasis>> {
+        let window = self.window(hz);
+        let first = *window.start();
+        let rows = window.end().abs_diff(first) as u128 + 1;
+        let n = self.times.len();
+        if n == 0 || rows * n as u128 > (CACHE_BYTES / size_of::<Complex64>()) as u128 {
+            return Ok(None);
+        }
+        let mut values = vec![Complex64::default(); rows as usize * n];
+        let f0 = self.period.recip();
+        let workers = crate::linear::workers_for(workers, values.len(), 4096);
+        crate::linear::parallel_chunks(&mut values, n, workers, |start, row| {
+            let k = first + (start / n) as i64;
+            if k != 0 {
+                self.centered(k as f64 * f0, row);
+            }
+        })?;
+        Ok(Some(FourierBasis { first, values }))
+    }
+
+    fn phase_bands(&self, workers: usize) -> Result<Option<PhaseBands>> {
+        // Drain/gate correlation depends on the signed offset at every
+        // sample, so it must still be evaluated inside the frequency loop.
+        if !self.pairs.is_empty() {
+            return Ok(None);
+        }
+        let count = self.traces.len();
+        let f0 = self.period.recip();
+        let window = self.window(0.);
+        let rows = window.end().abs_diff(*window.start()) as u128 + 1;
+        let bytes = rows * size_of::<f64>() as u128
+            + count as u128 * (size_of::<f64>() as u128 + rows * size_of::<ScaledPower>() as u128);
+        if !f0.is_finite() || (count != 0 && bytes > CACHE_BYTES as u128) {
+            return Ok(None);
+        }
+        let mut bands = PhaseBands {
+            white: self.white,
+            shifts: Vec::new(),
+            exponents: self.traces.iter().map(|t| t.exp).collect(),
+            powers: Vec::new(),
+        };
+        if count == 0 {
+            return Ok(Some(bands));
+        }
+        bands.shifts.reserve_exact(rows as usize);
+        bands.shifts.extend(
+            window
+                .map(|k| k as f64 * f0)
+                .filter(|&shift| shift.abs() * self.max_step < 0.5),
+        );
+        bands
+            .powers
+            .resize(count * bands.shifts.len(), ScaledPower::from(0.));
+        // Give each lane its own phase scratch. Parallelize whole rows only,
+        // then fold serially in the original band-major, source-minor order.
+        let n = self.times.len();
+        let lanes = crate::linear::workers_for(workers, n.saturating_mul(bands.shifts.len()), 4096)
+            .min((CACHE_BYTES / size_of::<Complex64>() / n).max(1));
+        let chunk = bands.shifts.len().div_ceil(lanes).max(1);
+        crate::linear::parallel_indexed_jobs(
+            bands.powers.chunks_mut(chunk * count),
+            lanes,
+            |i, rows| {
+                let mut phases = Vec::with_capacity(n);
+                for (row, &shift) in rows.chunks_mut(count).zip(&bands.shifts[i * chunk..]) {
+                    phases.clear();
+                    phases.extend(self.times.iter().map(|&(t, _)| phase(0. + shift, t)));
+                    for (p, trace) in row.iter_mut().zip(&self.traces) {
+                        *p = trace.project(&phases).power();
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Some(bands))
+    }
+
     // The forced adjoint includes output demodulation, so inject at f+k/T.
     // The timing PPV is periodic: Fourier analyze it at k/T alone, but still
     // evaluate the stationary density at |offset+k/T|. The stage solves
     // already include the local integration weights, even on a nonuniform mesh.
-    fn fold(&self, hz: f64, readout: Option<NoiseReadout>) -> Result<(f64, f64)> {
+    fn fold(&self, hz: f64, forced: Option<(NoiseReadout, &ShootingMesh)>) -> Result<(f64, f64)> {
         let mut thermal = self.white;
         if self.traces.is_empty() && self.pairs.is_empty() {
             return Ok((thermal, 0.));
         }
-        let demod_hz = if readout.is_some() { hz } else { 0. };
+        let demod_hz = if forced.is_some() { hz } else { 0. };
         if demod_hz * self.max_step >= 0.5 {
             return Err(error("unresolved shooting 1/f frequency at mesh Nyquist"));
         }
         let f0 = self.period.recip();
-        let nyquist = 0.5 * self.period / self.max_step;
-        let center = -demod_hz * self.period;
-        let lo = (center - nyquist).floor() as i64;
-        let hi = (center + nyquist).ceil() as i64;
-        // All quadrature weights are normalized by T.
-        let period_mean = |sample: &dyn Fn(usize) -> Complex64| {
-            let mut mean = ComplexSum::default();
-            for (j, &(_, weight)) in self.times.iter().enumerate() {
-                mean.add_product(sample(j), Complex64::new(weight, 0.));
-            }
-            mean.value()
-        };
         // Trace gains are fixed, while drain/gate gains depend on signed frequency.
         let trace_means = self.harmonic.as_ref().map(|_| {
             self.traces
                 .iter()
-                .map(|trace| period_mean(&|j| trace.gains[j]))
+                .map(|trace| self.period_mean(&|j| trace.gains[j]))
                 .collect::<Vec<_>>()
         });
-        let carrier =
-            (self.harmonic.is_none() && readout == Some(NoiseReadout::TimeAverage)).then(|| {
-                self.times
-                    .iter()
-                    .map(|&(t, _)| phase(hz, t))
-                    .collect::<Vec<_>>()
-            });
+        let average =
+            forced.filter(|(r, _)| self.harmonic.is_none() && *r == NoiseReadout::TimeAverage);
+        let carrier = average.map(|_| {
+            self.times
+                .iter()
+                .map(|&(t, _)| phase(hz, t))
+                .collect::<Vec<_>>()
+        });
+        let basis = if let Some((_, mesh)) = average {
+            mesh.noise_basis
+                .get_or_init(|| self.basis(hz, mesh.workers))
+                .as_ref()
+                .map_err(Clone::clone)?
+                .as_ref()
+        } else {
+            None
+        };
         let mut power = 0.;
         let mut phases = Vec::with_capacity(self.times.len());
-        for k in lo..=hi {
+        for k in self.window(demod_hz) {
             let shift = k as f64 * f0;
             let drive = demod_hz + shift;
             if drive.abs() * self.max_step >= 0.5 {
@@ -564,11 +722,13 @@ impl<'a> Projection<'a> {
                 // embedded in a time-varying circuit.
                 if k == 0 {
                     phases.extend_from_slice(carrier);
+                } else if let Some(row) = basis.and_then(|b| b.row(k, carrier.len())) {
+                    phases.extend(carrier.iter().zip(row).map(|(&base, &z)| base * z));
                 } else {
-                    phases.extend(self.times.iter().map(|&(t, _)| phase(shift, t)));
-                    let mean = period_mean(&|j| phases[j]);
+                    phases.resize(carrier.len(), Complex64::default());
+                    self.centered(shift, &mut phases);
                     for (z, &base) in phases.iter_mut().zip(carrier) {
-                        *z = base * (*z - mean);
+                        *z = base * *z;
                     }
                 }
             } else {
@@ -576,7 +736,7 @@ impl<'a> Projection<'a> {
             }
             let project = |sample: &dyn Fn(usize) -> Complex64, mean: Option<Complex64>| {
                 let dc = if remove_dc {
-                    mean.unwrap_or_else(|| period_mean(sample))
+                    mean.unwrap_or_else(|| self.period_mean(sample))
                 } else {
                     Complex64::default()
                 };
@@ -594,12 +754,7 @@ impl<'a> Projection<'a> {
                 let gain = if let Some(means) = &trace_means {
                     project(&|j| trace.gains[j], Some(means[i]))
                 } else {
-                    // Preserve the discrete stage sum and its rounding order.
-                    trace
-                        .gains
-                        .iter()
-                        .zip(&phases)
-                        .fold(Complex64::default(), |sum, (&g, &z)| sum + g * z)
+                    trace.project(&phases)
                 };
                 power += gain.power().density(f, trace.exp)?;
             }
@@ -663,12 +818,9 @@ impl AutonomousOrbit {
             })
     }
 
-    /// Linearized one-sided phase noise at a positive offset, including device
-    /// flicker. A nonzero mean PPV projection of a 1/f source gives a 1/f³
-    /// contribution. Unlike [Self::phase_diffusion], this has no linewidth cutoff.
-    pub fn phase_noise_at(&self, offset_hz: f64) -> Result<HbPhaseNoisePoint> {
-        if !offset_hz.is_finite() || offset_hz <= 0. {
-            return Err(error("expected positive phase noise offset"));
+    fn phase_power(&self, offset_hz: f64) -> Result<(f64, f64)> {
+        if let Some(bands) = self.phase_bands.get() {
+            return bands.fold(offset_hz);
         }
         let shot = &self.fine;
         let mut projection = Projection::new(&self.circuit, shot.period, shot.steps[0].start);
@@ -683,9 +835,23 @@ impl AutonomousOrbit {
                 self.circuit.periodic_device_noise(t, x)
             })?;
         }
+        if let Some(bands) = projection.phase_bands(self.workers)? {
+            return self.phase_bands.get_or_init(|| bands).fold(offset_hz);
+        }
+        projection.fold(offset_hz, None)
+    }
+
+    /// Linearized one-sided phase noise at a positive offset, including device
+    /// flicker. A nonzero mean PPV projection of a 1/f source gives a 1/f³
+    /// contribution. Unlike [Self::phase_diffusion], this has no linewidth cutoff.
+    pub fn phase_noise_at(&self, offset_hz: f64) -> Result<HbPhaseNoisePoint> {
+        if !offset_hz.is_finite() || offset_hz <= 0. {
+            return Err(error("expected positive phase noise offset"));
+        }
+        let shot = &self.fine;
         // Convert integrated timing to fractional frequency (divide by T),
         // then integrate to phase with amplitude gain f0 / offset.
-        let (thermal, flicker) = projection.fold(offset_hz, None)?;
+        let (thermal, flicker) = self.phase_power(offset_hz)?;
         let em = self.lumped_phase_power(offset_hz)?;
         shooting_phase_noise(
             shot.period,
