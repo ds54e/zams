@@ -1,0 +1,273 @@
+//! Exercise the real CLI deck loader, transient driver and binding checks.
+//! The sim dispatcher does not yet expose its private actimes module.
+include!("../src/main.rs");
+
+#[allow(dead_code, clippy::duplicate_mod)]
+#[path = "../src/sim/actimes.rs"]
+mod snapshots;
+
+mod frozen_stb {
+    use super::*;
+    use std::f64::consts::TAU;
+    use zams_cli::cosim_config::reader::Json;
+
+    // Ypp = Ynn = 1 mS, Ynp = 0, Ypn = 8 mS / (1 + s us)^3.
+    const LOOP: &str = "Buffered three-pole regulator
+Iref 0 p PWL(0 0 1u 0 2u 1m)
+Vprobe p n 0
+Rp p 0 1k
+Rn n 0 1k
+Gx 0 x n 0 1m
+Rx x 0 1k
+Cx x 0 1n
+Gy 0 y x 0 1m
+Ry y 0 1k
+Cy y 0 1n
+Gz 0 z y 0 1m
+Rz z 0 1k
+Cz z 0 1n
+Greturn p 0 z 0 8m
+.tran 100n 300u
+.stb Vprobe dec 17 100 10meg
+";
+
+    // The invocation report belongs to one process. Keep it isolated from
+    // the binary's other tests, including their environment and output mode.
+    fn isolated(test: impl FnOnce() -> Result<()>) -> Result<()> {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if env::var("CLI_TEST_CHILD").as_deref() == Ok(name) {
+            outcome::start(true, None);
+            return test();
+        }
+        let dir = Scratch::new()?;
+        let child = Command::new(env::current_exe()?)
+            .args(["--exact", name])
+            .current_dir(&dir.0)
+            .env("CLI_TEST_CHILD", name)
+            .output()?;
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        Ok(())
+    }
+
+    fn measure(deck: &str, times: &str, workers: usize) -> Result<outcome::Outcome> {
+        fs::write("loop.sp", format!("{deck}.end\n"))?;
+        let flags = BTreeMap::from([
+            ("--netlist".into(), "loop.sp".into()),
+            ("--stbtimes".into(), times.into()),
+            ("--threads".into(), workers.to_string()),
+            ("--json-out".into(), "-".into()),
+        ]);
+        if let Err(e) = snapshots::run_stbtimes(flags) {
+            outcome::report().record_error(e.as_ref());
+        }
+        let report = std::mem::take(&mut *outcome::report());
+        if let Some(text) = report.fields.get("stbtimes") {
+            let mut j = Json::new(text, "stbtimes");
+            j.skip_value(12)?;
+            assert!(j.rest().is_empty());
+        }
+        Ok(report)
+    }
+
+    fn values(text: &str, name: &str) -> Result<Vec<f64>> {
+        text.split(&format!(r#""{name}":"#))
+            .skip(1)
+            .map(|tail| Json::new(tail, "STB metric").finite())
+            .collect()
+    }
+
+    #[test]
+    fn settled_regulator_reports_exact_margins_and_worker_identical_json() -> Result<()> {
+        isolated(|| {
+            let one = measure(LOOP, "250u,300u", 1)?;
+            let four = measure(LOOP, "250u,300u", 4)?;
+            assert_eq!(one.exit, Exit::Ok, "{:?}", one.diagnostics);
+            assert_eq!(one.fields, four.fields);
+            assert_eq!(one.checks, four.checks);
+            assert_eq!(one.checks.len(), 2);
+            let text = &one.fields["stbtimes"];
+            assert_eq!(text.matches(r#""settled":true"#).count(), 2);
+            assert_eq!(text.matches(r#""stable":true,"rhp_poles":0"#).count(), 2);
+            assert_eq!(
+                text.to_lowercase().matches(r#""probe":"vprobe""#).count(),
+                2
+            );
+            let w = (4_f64.powf(2. / 3.) - 1.).sqrt();
+            for (key, expected) in [
+                ("unity_gain_hz", w / (TAU * 1e-6)),
+                ("phase_margin_deg", 180. - 3. * w.atan().to_degrees()),
+                ("phase_crossing_hz", 3_f64.sqrt() / (TAU * 1e-6)),
+                ("gain_margin_db", 20. * 2_f64.log10()),
+            ] {
+                let values = values(text, key)?;
+                assert_eq!(values.len(), 2);
+                for value in values {
+                    assert!((value / expected - 1.).abs() < 1e-8, "{key}: {value}");
+                }
+            }
+            let tables: Vec<_> = text.split(r#""rows":"#).skip(1).collect();
+            assert_eq!(tables.len(), 2);
+            for table in tables {
+                let rows = Json::new(table, "STB rows").array(|j| {
+                    j.array(|j| {
+                        if j.rest().starts_with("null") {
+                            j.skip_value(1)?;
+                            Ok(None)
+                        } else {
+                            j.finite().map(Some)
+                        }
+                    })
+                })?;
+                assert_eq!(rows.len(), 86);
+                assert!(rows.iter().all(|row| row.len() == 9));
+                for row in rows {
+                    let hz = row[0].unwrap();
+                    let pole = zams_solve::Complex64::new(1., TAU * hz * 1e-6);
+                    let exact = zams_solve::Complex64::new(4., 0.) / (pole * pole * pole);
+                    assert!((row[1].unwrap() - exact.re).abs() < 1e-10);
+                    assert!((row[2].unwrap() - exact.im).abs() < 1e-10);
+                    assert!((row[4].unwrap() + 3. * pole.im.atan().to_degrees()).abs() < 1e-4);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn slewing_state_is_inconclusive_and_does_not_hide_later_settlement() -> Result<()> {
+        isolated(|| {
+            let report = measure(LOOP, "1.5u,300u", 4)?;
+            assert_eq!(report.exit, Exit::Inconclusive, "{:?}", report.diagnostics);
+            assert_eq!(report.checks[0].exit, Exit::Inconclusive);
+            assert_eq!(report.checks[1].exit, Exit::Ok);
+            let text = &report.fields["stbtimes"];
+            let (early, late) = text.split_once(r#""time_s":3e-4"#).unwrap();
+            assert!(early.contains(r#""settled":false,"status":"INCONCLUSIVE""#));
+            assert!(early.contains(r#""reason_code":"ACTIMES_UNSETTLED""#));
+            assert!(early.contains(r#""stb":null"#));
+            assert!(!early.contains("unity_gain_hz"));
+            assert!(late.contains(r#""settled":true,"status":"PASS""#));
+            assert!(late.contains("gain_margin_db"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn both_deck_assertion_spellings_bind_before_the_stability_check() -> Result<()> {
+        isolated(|| {
+            for card in [".assert", ".biaschk"] {
+                let deck = format!("{LOOP}{card} v(p) max=0.05\n");
+                let report = measure(&deck, "300u", 1)?;
+                assert_eq!(report.exit, Exit::Fail, "{:?}", report.diagnostics);
+                let check = &report.checks[0];
+                assert_eq!(check.kind, "assert");
+                assert!(check.binding);
+                assert_eq!(check.point, Some(0));
+                assert_eq!(check.exit, Exit::Fail);
+                assert_eq!(report.checks[1].exit, Exit::Ok);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn hidden_rhp_mode_fails_despite_positive_probe_margins() -> Result<()> {
+        isolated(|| {
+            let deck = format!("{LOOP}Gneg h 0 0 h 1m\nCh h 0 1n\n");
+            let report = measure(&deck, "0", 1)?;
+            assert_eq!(report.exit, Exit::Fail, "{:?}", report.diagnostics);
+            let text = &report.fields["stbtimes"];
+            assert!(text.contains(r#""settled":true,"status":"FAIL""#));
+            assert_eq!(values(text, "rhp_poles")?, [1.]);
+            assert!(values(text, "phase_margin_deg")?[0] > 0.);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ac_and_stb_share_kcl_roundoff_and_slew_diagnostics() -> Result<()> {
+        isolated(|| {
+            let deck = format!("{LOOP}Vrail rail 0 DC 12 AC 1\nRrail rail a 10m\nLrail a load 1n\nCrail load 0 100u\nRL load 0 100\n.ac lin 1 1k 1k\n");
+            let times = "1.5u,300u";
+            let stb = measure(&deck, times, 1)?;
+            let flags = BTreeMap::from([
+                ("--netlist".into(), "loop.sp".into()),
+                ("--actimes".into(), times.into()),
+                ("--probe".into(), "v(load)".into()),
+            ]);
+            let error = snapshots::run(flags).unwrap_err();
+            assert_eq!(outcome::classify(error.as_ref()), Exit::Inconclusive);
+            let ac = outcome::report();
+            for key in ["dv", "di", "equilibrium_distance", "g2_growth"] {
+                let read = |s: &str| {
+                    s.split(&format!(r#""{key}":"#))
+                        .skip(1)
+                        .map(|v| v.split([',', '}']).next().unwrap().to_string())
+                        .collect::<Vec<_>>()
+                };
+                let actual = read(&stb.fields["stbtimes"]);
+                assert_eq!(actual.len(), 2);
+                assert_eq!(actual, read(&ac.fields["actimes"]));
+            }
+            assert_eq!(stb.checks[1].exit, Exit::Ok);
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_time_dependent_load_uses_the_snapshot_time() -> Result<()> {
+        isolated(|| {
+            // The fixture doubles its conductance at 1 s. The state is
+            // identically zero, so a DC restamp cannot distinguish the loads.
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../zams-osdi/tests/osdi_mock/mock_time_resistor.c");
+            assert!(Command::new("cc")
+                .args(["-shared", "-fPIC"])
+                .arg(source)
+                .args(["-lm", "-o", "load.osdi"])
+                .status()?
+                .success());
+            let deck = LOOP
+                .replace("Iref 0 p PWL(0 0 1u 0 2u 1m)", "pre_osdi ./load.osdi")
+                .replace("Rp p 0 1k", ".model load resistor\nNload p 0 load")
+                .replace(".tran 100n 300u", ".tran 10m 2");
+            let report = measure(&deck, "0.5,1.5", 4)?;
+            assert_eq!(report.exit, Exit::Ok, "{:?}", report.diagnostics);
+            let gm = values(&report.fields["stbtimes"], "gain_margin_db")?;
+            assert_eq!(gm.len(), 2);
+            for (actual, ratio) in gm.into_iter().zip([2_f64, 3.]) {
+                assert!((actual - 20. * ratio.log10()).abs() < 1e-6);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn invalid_probe_and_invalid_times_cannot_pass() -> Result<()> {
+        isolated(|| {
+            let bad = measure(&LOOP.replace(".stb Vprobe", ".stb Vmissing"), "300u", 1)?;
+            assert_eq!(bad.exit, Exit::Inconclusive, "{:?}", bad.diagnostics);
+            let text = &bad.fields["stbtimes"];
+            assert!(text.contains("STBTIMES_INVALID_PROBE"));
+            assert!(text.contains(r#""stb":null"#));
+            assert!(!text.contains("phase_margin_deg"));
+            for times in ["300u,250u", "300u,300u", "301u"] {
+                let report = measure(LOOP, times, 1)?;
+                assert_eq!(report.exit, Exit::Input);
+                assert_eq!(
+                    report.fields["reason_code"],
+                    quoted("ACTIMES_INVALID_RANGE")
+                );
+                assert!(!report.fields.contains_key("stbtimes"));
+            }
+            Ok(())
+        })
+    }
+}

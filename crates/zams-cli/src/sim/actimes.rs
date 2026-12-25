@@ -1,13 +1,13 @@
-//! Frozen-state transient AC (`zams sim --actimes T1,T2,...`).
+//! Frozen-state transient AC and single-probe Tian stability snapshots.
 //!
 //! A dedicated transient pass lands an accepted step exactly on every
 //! requested time, gates the frozen state with
 //! [`zams_cli::error_bars::check_actimes_settled`] and only then linearizes
-//! `G(x(t_k)) + j 2πf C(x(t_k))` for the deck's `.ac` sweep. An unsettled
+//! `G(x(t_k)) + j 2πf C(x(t_k))` for the deck's `.ac` or `.stb` sweep. An unsettled
 //! snapshot never reports a small-signal response and fails closed with
 //! exit 5 (`ACTIMES_UNSETTLED`).
 
-use crate::deck::Probe;
+use crate::deck::{LoadedDeck, Probe};
 use crate::outcome::{CodedError, Exit};
 use crate::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 use zams_cli::error_bars::{
-    check_actimes_settled, ActimesSettlement, DI_RECAPTURE_TOL, DV_RECAPTURE_TOL,
+    check_actimes_settled, ActimesOutcome, ActimesSettlement, DI_RECAPTURE_TOL, DV_RECAPTURE_TOL,
 };
 use zams_cli::quote_json;
 use zams_solve::linear::Backend;
@@ -28,7 +28,6 @@ pub(super) const MAX_ACTIMES: usize = 64;
 const ALLOWED: &[&str] = &[
     "--netlist",
     "--probe",
-    "--actimes",
     "--uic",
     "--set",
     "--param-seed",
@@ -42,6 +41,7 @@ fn usage(message: impl ToString) -> Box<dyn std::error::Error> {
 }
 
 fn coded(
+    option: &str,
     exit: Exit,
     code: &'static str,
     file: &Path,
@@ -53,7 +53,7 @@ fn coded(
         code,
         file: file.display().to_string(),
         line: 0,
-        object: "--actimes".into(),
+        object: option.into(),
         hint,
         message,
     })
@@ -62,7 +62,7 @@ fn coded(
 /// Parse comma-separated SPICE times. A list without any entry parses as
 /// empty so the range check, not the parser, rejects it
 /// (`ACTIMES_INVALID_RANGE`). A missing entry between times is a syntax error.
-pub(super) fn parse_times(spec: &str) -> Result<Vec<f64>> {
+fn parse_times(spec: &str, option: &str) -> Result<Vec<f64>> {
     if spec.split(',').all(|item| item.trim().is_empty()) {
         return Ok(Vec::new());
     }
@@ -70,15 +70,15 @@ pub(super) fn parse_times(spec: &str) -> Result<Vec<f64>> {
     for item in spec.split(',') {
         let item = item.trim();
         if item.is_empty() {
-            return Err(usage(format!("--actimes has an empty entry in {spec:?}")));
+            return Err(usage(format!("{option} has an empty entry in {spec:?}")));
         }
         if times.len() == MAX_ACTIMES {
             return Err(usage(format!(
-                "--actimes accepts at most {MAX_ACTIMES} times"
+                "{option} accepts at most {MAX_ACTIMES} times"
             )));
         }
         let t = crate::expr::scalar(item)
-            .map_err(|_| usage(format!("--actimes requires SPICE times, got {item:?}")))?;
+            .map_err(|_| usage(format!("{option} requires SPICE times, got {item:?}")))?;
         times.push(t);
     }
     Ok(times)
@@ -272,101 +272,167 @@ fn json_number(v: f64) -> String {
     }
 }
 
-pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
-    if crate::outcome::active() && !crate::outcome::report().csv_files.is_empty() {
-        return Err(usage("--actimes cannot be combined with -o FILE.csv"));
-    }
-    for (flag, value) in &flags {
-        // `--json` reaches commands as `--json-out -`; snapshots live in its summary.
-        let json_stdout = flag == "--json-out" && value == "-";
-        if !ALLOWED.contains(&flag.as_str()) && !json_stdout {
-            return Err(usage(format!("--actimes cannot be combined with {flag}")));
-        }
-    }
-    let times = parse_times(&flags["--actimes"])?;
-    let probes = flags
-        .get("--probe")
-        .ok_or_else(|| usage("--actimes requires --probe v(NODE[,REF]) or i(BRANCH)"))?
-        .clone();
-    let path = Path::new(
-        flags
-            .get("--netlist")
-            .ok_or_else(|| usage("missing --netlist"))?,
-    );
-    crate::outcome::phase(Exit::Input);
-    let deck = crate::deck::load_transient_deck(path, &flags)?;
-    let (window, t_stop) = deck
-        .tran
-        .ok_or_else(|| crate::outcome::input("--actimes requires a .tran card in the deck"))?;
-    deck.ac
-        .ok_or_else(|| crate::outcome::input("--actimes requires an .ac card in the deck"))?;
-    let frequencies = crate::analysis::prepare_sweep(&deck, "ac", &flags)?;
-    let calm = ActimesSettlement {
-        dv: 0.,
-        di: 0.,
-        equilibrium_distance: 0.,
-        g2_growth: 0.,
-    };
-    let range = check_actimes_settled(&times, 0., t_stop, &calm);
-    if range.exit_code != 0 {
-        crate::outcome::field("reason_code", quote_json(range.reason_code));
-        return Err(coded(
-            Exit::Input,
-            range.reason_code,
-            path,
-            "list strictly increasing finite times within [0, tstop]",
-            format!(
-                "--actimes {:?} must list strictly increasing times within [0, {t_stop:e}]",
-                flags["--actimes"]
-            ),
-        ));
-    }
-    crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
-    let circuit = deck.circuit()?;
-    let outputs = outputs(&probes, &circuit)?;
-    let branches: BTreeSet<usize> = circuit.branch_rows().map(|n| n.0).collect();
-    let resistances = deck.resistances(&circuit)?;
-    crate::outcome::phase(Exit::Exec);
-    let mut sim = super::start_transient(&deck, circuit, deck.transient_config()?, &resistances)?;
-    let jumps = super::prepare_transient(&mut sim, &deck, &resistances)?;
-    let mut history = History {
-        points: Vec::with_capacity(3),
-    };
-    history.push(sim.time, &sim.x);
+fn settlement_json(s: &ActimesSettlement) -> String {
+    format!(
+        r#"{{"dv":{},"di":{},"equilibrium_distance":{},"g2_growth":{}}}"#,
+        json_number(s.dv),
+        json_number(s.di),
+        json_number(s.equilibrium_distance),
+        json_number(s.g2_growth)
+    )
+}
 
-    let json = crate::outcome::json();
-    let mut text = String::new();
-    let mut snapshots = Vec::with_capacity(times.len());
-    let mut unsettled = Vec::new();
-    for &t in &times {
-        while sim.time < t {
-            let (step, _) = crate::measure::transient_step(
-                &mut sim,
-                t,
-                &jumps,
-                &super::Projection::Accepted,
-                &mut [],
-                |_, _, _| Ok(()),
-            )?;
-            resistances.check_endpoint(&sim, &step)?;
-            sim.recycle_step(step);
-            history.push(sim.time, &sim.x);
-        }
-        if sim.time != t {
-            return Err(crate::outcome::execution(format!(
-                "transient did not land on --actimes {t:e} (reached {:e})",
-                sim.time
+// Both analyses must visit exactly the same accepted steps, including
+// resistance checks, forced landings and the pre-cancellation KCL floor.
+struct SnapshotPass<'a> {
+    option: &'static str,
+    path: &'a Path,
+    deck: LoadedDeck,
+    times: Vec<f64>,
+    frequencies: Vec<f64>,
+    window: f64,
+    t_stop: f64,
+}
+
+impl<'a> SnapshotPass<'a> {
+    fn load(flags: &'a BTreeMap<String, String>, option: &'static str) -> Result<Self> {
+        if crate::outcome::active() && !crate::outcome::report().csv_files.is_empty() {
+            return Err(usage(format!(
+                "{option} cannot be combined with -o FILE.csv"
             )));
         }
-        let s = settlement(&sim, &branches, &history, window)?;
-        let outcome = check_actimes_settled(&[t], 0., t_stop, &s);
-        let settlement_json = format!(
-            r#"{{"dv":{},"di":{},"equilibrium_distance":{},"g2_growth":{}}}"#,
-            json_number(s.dv),
-            json_number(s.di),
-            json_number(s.equilibrium_distance),
-            json_number(s.g2_growth)
+        let stb = option == "--stbtimes";
+        for (flag, value) in flags {
+            // `--json` reaches commands as `--json-out -`.
+            let json_stdout = flag == "--json-out" && value == "-";
+            let allowed = ALLOWED.contains(&flag.as_str())
+                || flag == option
+                || json_stdout
+                || (stb && flag == "--threads");
+            if !allowed {
+                return Err(usage(format!("{option} cannot be combined with {flag}")));
+            }
+        }
+        let spec = flags
+            .get(option)
+            .ok_or_else(|| usage(format!("missing {option}")))?;
+        let times = parse_times(spec, option)?;
+        if !stb && !flags.contains_key("--probe") {
+            return Err(usage(
+                "--actimes requires --probe v(NODE[,REF]) or i(BRANCH)",
+            ));
+        }
+        let path = Path::new(
+            flags
+                .get("--netlist")
+                .ok_or_else(|| usage("missing --netlist"))?,
         );
+        crate::outcome::phase(Exit::Input);
+        let deck = crate::deck::load_transient_deck(path, flags)?;
+        let (window, t_stop) = deck.tran.ok_or_else(|| {
+            crate::outcome::input(format!("{option} requires a .tran card in the deck"))
+        })?;
+        if stb && deck.stb.is_none() {
+            return Err(crate::outcome::input(
+                "--stbtimes requires a .stb card in the deck",
+            ));
+        }
+        if !stb && deck.ac.is_none() {
+            return Err(crate::outcome::input(
+                "--actimes requires an .ac card in the deck",
+            ));
+        }
+        let frequencies =
+            crate::analysis::prepare_sweep(&deck, if stb { "stb" } else { "ac" }, flags)?;
+        let calm = ActimesSettlement {
+            dv: 0.,
+            di: 0.,
+            equilibrium_distance: 0.,
+            g2_growth: 0.,
+        };
+        let range = check_actimes_settled(&times, 0., t_stop, &calm);
+        if range.exit_code != 0 {
+            crate::outcome::field("reason_code", quote_json(range.reason_code));
+            return Err(coded(
+                option,
+                Exit::Input,
+                range.reason_code,
+                path,
+                "list strictly increasing finite times within [0, tstop]",
+                format!(
+                    "{option} {spec:?} must list strictly increasing times within [0, {t_stop:e}]"
+                ),
+            ));
+        }
+        crate::soa::check_assertions(&deck, crate::soa::Scope::Point(0))?;
+        Ok(Self {
+            option,
+            path,
+            deck,
+            times,
+            frequencies,
+            window,
+            t_stop,
+        })
+    }
+
+    fn visit(
+        &self,
+        circuit: Circuit,
+        workers: Option<usize>,
+        mut visit: impl FnMut(&Simulator, ActimesSettlement, ActimesOutcome) -> Result<()>,
+    ) -> Result<()> {
+        let branches = circuit.branch_rows().map(|n| n.0).collect();
+        let resistances = self.deck.resistances(&circuit)?;
+        crate::outcome::phase(Exit::Exec);
+        let mut config = self.deck.transient_config()?;
+        if let Some(workers) = workers {
+            config.osdi_workers = workers;
+        }
+        let mut sim = crate::sim::start_transient(&self.deck, circuit, config, &resistances)?;
+        let jumps = crate::sim::prepare_transient(&mut sim, &self.deck, &resistances)?;
+        let mut history = History {
+            points: Vec::with_capacity(3),
+        };
+        history.push(sim.time, &sim.x);
+        for &t in &self.times {
+            while sim.time < t {
+                let (step, _) = crate::measure::transient_step(
+                    &mut sim,
+                    t,
+                    &jumps,
+                    &crate::measure::Projection::Accepted,
+                    &mut [],
+                    |_, _, _| Ok(()),
+                )?;
+                resistances.check_endpoint(&sim, &step)?;
+                sim.recycle_step(step);
+                history.push(sim.time, &sim.x);
+            }
+            if sim.time != t {
+                return Err(crate::outcome::execution(format!(
+                    "transient did not land on {} {t:e} (reached {:e})",
+                    self.option, sim.time
+                )));
+            }
+            let s = settlement(&sim, &branches, &history, self.window)?;
+            visit(&sim, s, check_actimes_settled(&[t], 0., self.t_stop, &s))?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
+    let pass = SnapshotPass::load(&flags, "--actimes")?;
+    let circuit = pass.deck.circuit()?;
+    let outputs = outputs(&flags["--probe"], &circuit)?;
+    let json = crate::outcome::json();
+    let mut text = String::new();
+    let mut snapshots = Vec::with_capacity(pass.times.len());
+    let mut unsettled = Vec::new();
+    pass.visit(circuit, None, |sim, s, outcome| {
+        let t = sim.time;
+        let settlement_json = settlement_json(&s);
         writeln!(
             text,
             "# actimes t={t:e} reason_code={} dv={:e} di={:e} equilibrium_distance={:e} g2_growth={:e}",
@@ -374,7 +440,7 @@ pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
         )?;
         let ac_json = if outcome.exit_code == 0 {
             let points = sim.circuit.map_ac_frequencies_at_state(
-                &frequencies,
+                &pass.frequencies,
                 (t, &sim.x),
                 20,
                 &Backend::Auto,
@@ -424,7 +490,8 @@ pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
             json_number(t),
             quote_json(outcome.reason_code)
         ));
-    }
+        Ok(())
+    })?;
     let reason = if unsettled.is_empty() {
         "PASS"
     } else {
@@ -435,7 +502,7 @@ pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
         format!(
             r#"{{"reason_code":{},"t_stop_s":{},"snapshots":[{}]}}"#,
             quote_json(reason),
-            json_number(t_stop),
+            json_number(pass.t_stop),
             snapshots.join(",")
         ),
     );
@@ -448,11 +515,299 @@ pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
     if !unsettled.is_empty() {
         let list: Vec<_> = unsettled.iter().map(|t| format!("{t:e}")).collect();
         return Err(coded(
+            pass.option,
             Exit::Inconclusive,
             "ACTIMES_UNSETTLED",
-            path,
+            pass.path,
             "choose snapshot times after the circuit settles",
             format!("frozen state is not settled at t = {} s", list.join(", ")),
+        ));
+    }
+    Ok(())
+}
+
+/// A single probe and the deck's frequency grid, shared by every landing.
+pub(crate) struct StbtimesRequest<'a> {
+    pub(crate) probe: &'a str,
+    pub(crate) frequencies: &'a [f64],
+    pub(crate) workers: usize,
+}
+
+pub(crate) struct StbtimesSnapshot<'a> {
+    time_s: f64,
+    probe: &'a str,
+    settlement: ActimesSettlement,
+    settled: bool,
+    exit: Exit,
+    reason: &'static str,
+    diagnostic: Option<String>,
+    stb: Option<StbTable>,
+}
+
+struct StbTable {
+    points: Vec<zams_solve::StabilityPoint>,
+    phase_deg: Vec<f64>,
+    margins: [Option<f64>; 4],
+    rhp_poles: Option<usize>,
+    stable: Option<bool>,
+}
+
+impl<'a> StbtimesRequest<'a> {
+    fn snapshot(
+        &self,
+        sim: &Simulator,
+        settlement: ActimesSettlement,
+        gate: ActimesOutcome,
+    ) -> StbtimesSnapshot<'a> {
+        let mut snapshot = StbtimesSnapshot {
+            time_s: sim.time,
+            probe: self.probe,
+            settlement,
+            settled: gate.exit_code == 0,
+            exit: Exit::Inconclusive,
+            reason: gate.reason_code,
+            diagnostic: None,
+            stb: None,
+        };
+        if !snapshot.settled {
+            return snapshot;
+        }
+        if let Err(e) = sim.circuit.validate_stb_probe(self.probe) {
+            snapshot.reason = "STBTIMES_INVALID_PROBE";
+            snapshot.diagnostic = Some(e.to_string());
+            return snapshot;
+        }
+        match sim.circuit.stb_sweep_at_state(
+            self.frequencies,
+            self.probe,
+            (sim.time, &sim.x),
+            self.workers.min(20),
+        ) {
+            Err(e) => {
+                snapshot.reason = "STBTIMES_UNRESOLVED";
+                snapshot.diagnostic = Some(e.to_string());
+            }
+            Ok(result) => {
+                (snapshot.exit, snapshot.reason) = match result.stable {
+                    Some(true) => (Exit::Ok, "PASS"),
+                    Some(false) => (Exit::Fail, "STBTIMES_UNSTABLE"),
+                    None => {
+                        snapshot.diagnostic = Some(
+                            if result.rhp_poles.is_none() {
+                                "closed-loop poles could not be resolved"
+                            } else {
+                                "sweep does not resolve a complete unity-gain crossing"
+                            }
+                            .into(),
+                        );
+                        (Exit::Inconclusive, "STBTIMES_UNRESOLVED")
+                    }
+                };
+                snapshot.stb = Some(StbTable {
+                    points: result.points,
+                    phase_deg: result.phase_deg,
+                    margins: [
+                        result.unity_gain_hz,
+                        result.phase_margin_deg,
+                        result.phase_crossing_hz,
+                        result.gain_margin_db,
+                    ],
+                    rhp_poles: result.rhp_poles,
+                    stable: result.stable,
+                });
+            }
+        }
+        snapshot
+    }
+}
+
+const STB_COLUMNS: [&str; 9] = [
+    "frequency_hz",
+    "real(T)",
+    "imag(T)",
+    "magnitude",
+    "phase_deg",
+    "unity_gain_hz",
+    "phase_margin_deg",
+    "phase_crossing_hz",
+    "gain_margin_db",
+];
+
+impl StbTable {
+    // Match stb's right-hand row convention for each refined crossing.
+    fn rows(&self) -> impl Iterator<Item = [Option<f64>; 9]> + '_ {
+        let mut margins = self.margins;
+        self.points
+            .iter()
+            .zip(&self.phase_deg)
+            .map(move |(point, &phase)| {
+                let hz = point.frequency_hz;
+                let z = point.return_ratio;
+                let mut row = [
+                    Some(hz),
+                    Some(z.re),
+                    Some(z.im),
+                    Some(z.abs()),
+                    Some(phase),
+                    None,
+                    None,
+                    None,
+                    None,
+                ];
+                for index in [0, 2] {
+                    if margins[index].is_some_and(|f| f <= hz) {
+                        row[5 + index] = margins[index].take();
+                        row[6 + index] = margins[index + 1].take();
+                    }
+                }
+                row
+            })
+    }
+
+    fn json(&self) -> String {
+        let mut out = format!(
+            r#"{{"stable":{},"rhp_poles":{},"columns":[{}],"rows":["#,
+            self.stable.map_or("null".into(), |x| x.to_string()),
+            self.rhp_poles.map_or("null".into(), |n| n.to_string()),
+            crate::quoted_list(STB_COLUMNS),
+        );
+        for (i, row) in self.rows().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            out.push('[');
+            out.push_str(&row.map(crate::json_number).join(","));
+            out.push(']');
+        }
+        out.push(']');
+        for (name, value) in STB_COLUMNS[5..].iter().zip(self.margins) {
+            write!(out, r#","{name}":{}"#, crate::json_number(value)).unwrap();
+        }
+        out.push('}');
+        out
+    }
+}
+
+impl StbtimesSnapshot<'_> {
+    pub(crate) fn json(&self) -> String {
+        format!(
+            r#"{{"time_s":{},"probe":{},"settled":{},"status":"{}","reason_code":{},"settlement":{},"diagnostic":{},"stb":{}}}"#,
+            json_number(self.time_s),
+            quote_json(self.probe),
+            self.settled,
+            self.exit.status(true),
+            quote_json(self.reason),
+            settlement_json(&self.settlement),
+            self.diagnostic
+                .as_deref()
+                .map_or_else(|| "null".into(), quote_json),
+            self.stb
+                .as_ref()
+                .map_or_else(|| "null".into(), StbTable::json),
+        )
+    }
+
+    fn write_text(&self, text: &mut String) -> std::fmt::Result {
+        writeln!(
+            text,
+            "# stbtimes t={:e} probe={} settled={} status={} reason_code={} settlement={}",
+            self.time_s,
+            self.probe,
+            self.settled,
+            self.exit.status(true),
+            self.reason,
+            settlement_json(&self.settlement)
+        )?;
+        if let Some(message) = &self.diagnostic {
+            writeln!(text, "# {message}")?;
+        }
+        if let Some(table) = &self.stb {
+            writeln!(text, "{}", STB_COLUMNS.join(","))?;
+            for row in table.rows() {
+                writeln!(
+                    text,
+                    "{}",
+                    row.map(|v| v.map_or_else(String::new, json_number))
+                        .join(",")
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Entry point for the sim flag dispatcher, alongside `run` for AC.
+#[allow(dead_code, reason = "the sim --stbtimes flag is wired separately")]
+pub(crate) fn run_stbtimes(flags: BTreeMap<String, String>) -> Result<()> {
+    let workers = if flags.contains_key("--threads") {
+        crate::analysis::threads(&flags)?
+    } else {
+        1
+    };
+    let pass = SnapshotPass::load(&flags, "--stbtimes")?;
+    let card = pass.deck.stb.as_ref().unwrap();
+    if card.probe.contains(',') {
+        return Err(crate::outcome::input(
+            "--stbtimes requires a single .stb voltage probe",
+        ));
+    }
+    let probe = if let Some(name) = flags.get("--probe") {
+        crate::deck::probe::validate_name(name, "branch")?;
+        pass.deck.element_name(name)?
+    } else {
+        &card.probe
+    };
+    let request = StbtimesRequest {
+        probe,
+        frequencies: &pass.frequencies,
+        workers,
+    };
+    let mut snapshots = Vec::with_capacity(pass.times.len());
+    let mut text = String::new();
+    let mut exit = Exit::Ok;
+    let mut reason = "PASS";
+    pass.visit(pass.deck.circuit()?, Some(workers), |sim, s, gate| {
+        let snapshot = request.snapshot(sim, s, gate);
+        if exit.merge(snapshot.exit) != exit {
+            exit = snapshot.exit;
+            reason = snapshot.reason;
+        }
+        let mut check = crate::outcome::Check::new(probe, "stbtimes", snapshot.exit);
+        check.t_s = Some(sim.time);
+        check.object = Some(probe.into());
+        check.reason = Some(snapshot.reason.into());
+        crate::outcome::check(check);
+        if crate::outcome::json() {
+            snapshots.push(snapshot.json());
+        } else {
+            snapshot.write_text(&mut text)?;
+        }
+        Ok(())
+    })?;
+    crate::outcome::field(
+        "stbtimes",
+        format!(
+            r#"{{"status":"{}","reason_code":{},"t_stop_s":{},"snapshots":[{}]}}"#,
+            exit.status(true),
+            quote_json(reason),
+            json_number(pass.t_stop),
+            snapshots.join(",")
+        ),
+    );
+    crate::outcome::field("reason_code", quote_json(reason));
+    if !crate::outcome::json() {
+        let mut out = crate::result_output()?;
+        out.write_all(text.as_bytes())?;
+        out.flush()?;
+    }
+    if exit == Exit::Inconclusive {
+        return Err(coded(
+            pass.option,
+            exit,
+            reason,
+            pass.path,
+            "check settlement, the zero-volt probe and the .stb frequency range",
+            format!("inconclusive frozen stability measurement for {probe}"),
         ));
     }
     Ok(())

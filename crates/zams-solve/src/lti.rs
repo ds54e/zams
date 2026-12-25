@@ -2092,61 +2092,406 @@ impl Circuit {
         directed: bool,
     ) -> Result<Vec<StabilityPoint>> {
         self.reject_osdi_delay()?;
-        let (branch, p, n) = self.dc_stability_probe(probe)?;
+        let ports = self.dc_stability_probe(probe)?;
         self.with_lti(backend, |_, _, matrix| {
-            matrix.parallel_sweep(frequencies, workers, |hz, lu, work| {
-                // In a reciprocal RLC network Y12 = Y21 identically. Avoid
-                // subtracting two rounded solves and assigning phase to noise.
-                if directed && self.core.passive_rlc {
-                    return Ok(StabilityPoint {
-                        frequency_hz: hz,
-                        return_ratio: Z::default(),
-                    });
-                }
-                let mut v = vec![Z::default(); work.len()];
-                let mut i = v.clone();
-                v[branch.0] = ONE; // V(p)-V(n) = 1, no external current
-                i[p.0] = ONE; // inject 1 A into p with the probe shorted
-                lu.solve(&mut v, work);
-                lu.solve(&mut i, work);
-                // S = sum(Y) for the opened two-port. The experiments give
-                // Vp=(Y12+Y22)/S, Vn=-(Y11+Y21)/S, Ib=(Y21+Y22)/S.
-                // Read Vn directly so the directed denominator never needs 1-k.
-                let ib = i[branch.0];
-                let vp = v[p.0];
-                let vn = v[n.0];
-                let return_ratio = if directed {
-                    let numerator = vp - ib;
-                    let ratio = numerator / (ib - vn);
-                    // A DC open can leave a few ulps of cancellation error
-                    // that would seed phase unwrapping at -180 degrees.
-                    // Require both a negligible ratio and cancellation in
-                    // the two solves so a resolved weak gain keeps its sign.
-                    const ROUNDOFF: f64 = 8. * f64::EPSILON;
-                    if hz == 0.
-                        && ratio.abs() <= ROUNDOFF
-                        && numerator.abs() <= ROUNDOFF * vp.abs().max(ib.abs())
-                    {
-                        Z::default()
-                    } else {
-                        ratio
+            matrix.sweep_with_workers(
+                frequencies,
+                workers,
+                || Ok(vec![Z::default(); matrix.pattern.n]),
+                |rhs, _, hz, lu, work, _| {
+                    // In a reciprocal RLC network Y12 = Y21 identically. Avoid
+                    // subtracting two rounded solves and assigning phase to noise.
+                    if directed && self.core.passive_rlc {
+                        return Ok(StabilityPoint {
+                            frequency_hz: hz,
+                            return_ratio: Z::default(),
+                        });
                     }
-                } else {
-                    // Bidirectional Tian ratio. A current injection at n gives the
-                    // complementary branch response -(Y11+Y12)/S directly.
-                    i.fill(Z::default());
-                    i[n.0] = ONE;
-                    lu.solve(&mut i, work);
-                    StabilityPoint::tian_ratio([vp, vn, v[branch.0]], [ib, i[branch.0], i[n.0]])
-                };
-                if !return_ratio.is_finite() {
-                    return Err(error(format!("undefined loop gain at {hz} Hz")));
+                    let kind = if directed {
+                        Injection::Directed
+                    } else {
+                        Injection::Tian
+                    };
+                    StabilityPoint::inject(ports, kind, hz, lu, rhs, work)
+                },
+            )
+        })
+    }
+
+    /// Bidirectional Tian gain at an accepted transient (time, MNA state).
+    /// The caller checks settlement. Use the live simulator circuit so that
+    /// accepted switch positions and native device histories are retained.
+    /// Frequencies must be increasing. Only in-band crossings are reported.
+    /// The worker count (1..=20) controls scheduling, never the chunk grid.
+    /// A growing closed-loop pole or a nonpositive margin fails the check.
+    /// A pass needs a resolved pole count and unity crossing. Pole counting
+    /// covers lumped, DC-regular systems with at most 256 storage columns.
+    /// Resolve narrow resonances on the supplied grid, as for `stb_values`.
+    pub fn stb_sweep_at_state(
+        &self,
+        frequencies: &[f64],
+        probe: &str,
+        (t, state): (f64, &[f64]),
+        workers: usize,
+    ) -> Result<FrozenStability> {
+        if frequencies.is_empty()
+            || frequencies
+                .iter()
+                .any(|f| !f.is_finite() || *f < 0. || f.is_subnormal())
+            || frequencies.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(error(
+                "frozen STB requires increasing finite nonnegative frequencies",
+            ));
+        }
+        if !(1..=SWEEP_CHUNKS).contains(&workers) {
+            return Err(error("frozen STB requires 1..=20 workers"));
+        }
+        if !t.is_finite() || t < 0. {
+            return Err(error("invalid frozen STB time"));
+        }
+        let (branch, p, n, source) = self.stability_probe(probe)?;
+        if source.value(0.) != 0. || source.value(t) != 0. {
+            return Err(error(
+                "STB probe must be zero volts at DC and at the snapshot",
+            ));
+        }
+        let matrix = self.with_frozen_state(t, state, |_, _, matrix| Ok(matrix))?;
+        if matrix
+            .conductance
+            .iter()
+            .chain(&matrix.capacitance)
+            .any(|x| !x.is_finite())
+        {
+            return Err(error("non-finite frozen STB Jacobian"));
+        }
+        let scratch = || vec![Z::default(); state.len()];
+        let sample = |hz, lu: &ComplexGpLu, rhs: &mut [Z], work: &mut [Z]| {
+            StabilityPoint::inject((branch, p, n), Injection::FrozenTian, hz, lu, rhs, work)
+        };
+        let points = matrix.sweep_with_workers(
+            frequencies,
+            workers,
+            || Ok(scratch()),
+            |rhs, _, hz, lu, work, _| sample(hz, lu, rhs, work),
+        )?;
+        if points
+            .iter()
+            .all(|p| p.return_ratio.abs() <= 8. * f64::EPSILON)
+        {
+            return Err(error("open STB probe or unresolved loop gain"));
+        }
+        let mut rhs = scratch();
+        let refine = matrix.sampler(|_, hz, lu, work, _| sample(hz, lu, &mut rhs, work))?;
+        FrozenStability::measure(points, matrix.rhp_poles()?, refine)
+    }
+}
+
+enum Injection {
+    Directed,
+    Tian,
+    FrozenTian,
+}
+
+impl StabilityPoint {
+    fn inject(
+        (branch, p, n): (Node, Node, Node),
+        kind: Injection,
+        hz: f64,
+        lu: &ComplexGpLu,
+        rhs: &mut [Z],
+        work: &mut [Z],
+    ) -> Result<Self> {
+        // Each lane reuses one RHS for all injections and frequencies.
+        let mut solve = |row: Node| {
+            rhs.fill(Z::default());
+            rhs[row.0] = ONE;
+            lu.solve(rhs, work);
+            if matches!(kind, Injection::FrozenTian) && rhs.iter().any(|z| !z.is_finite()) {
+                return Err(error(format!("non-finite STB injection at {hz} Hz")));
+            }
+            Ok([rhs[p.0], rhs[n.0], rhs[branch.0]])
+        };
+        // A unit voltage across the probe, then 1 A into p with it shorted.
+        let [vp, vn, iv] = solve(branch)?;
+        let [_, _, ib] = solve(p)?;
+        // S = sum(Y) for the opened two-port. The experiments give
+        // Vp=(Y12+Y22)/S, Vn=-(Y11+Y21)/S, Ib=(Y21+Y22)/S.
+        // Read Vn directly so the directed denominator never needs 1-k.
+        let return_ratio = if matches!(kind, Injection::Directed) {
+            let numerator = vp - ib;
+            let ratio = numerator / (ib - vn);
+            // A DC open can leave a few ulps of cancellation error
+            // that would seed phase unwrapping at -180 degrees.
+            // Require both a negligible ratio and cancellation in
+            // the two solves so a resolved weak gain keeps its sign.
+            const ROUNDOFF: f64 = 8. * f64::EPSILON;
+            if hz == 0.
+                && ratio.abs() <= ROUNDOFF
+                && numerator.abs() <= ROUNDOFF * vp.abs().max(ib.abs())
+            {
+                Z::default()
+            } else {
+                ratio
+            }
+        } else {
+            // Bidirectional Tian ratio. A current injection at n gives the
+            // complementary branch response -(Y11+Y12)/S directly.
+            let [_, vs, ineg] = solve(n)?;
+            let (ratio, diagonal) = Self::tian_parts([vp, vn, iv], [ib, ineg, vs]);
+            if matches!(kind, Injection::FrozenTian) {
+                // Both unit constraints must survive the solves. A cancellation
+                // in Y11 + Y22 can otherwise turn a singular port into a huge
+                // finite loop gain with a plausible-looking phase.
+                let scale = (ib * vp).abs() + (ineg * vn).abs() + 2. * (iv * vs).abs();
+                if !scale.is_finite()
+                    || !diagonal.is_finite()
+                    || diagonal.abs() <= 64. * f64::EPSILON * scale
+                    || (vp - vn - ONE).abs() > f64::EPSILON.sqrt()
+                    || (ib - ineg - ONE).abs() > f64::EPSILON.sqrt()
+                {
+                    return Err(error(format!("singular STB probe injection at {hz} Hz")));
                 }
-                Ok(StabilityPoint {
-                    frequency_hz: hz,
-                    return_ratio,
-                })
+            }
+            ratio
+        };
+        if !return_ratio.is_finite()
+            || (matches!(kind, Injection::FrozenTian) && !return_ratio.abs().is_finite())
+        {
+            return Err(error(format!("undefined loop gain at {hz} Hz")));
+        }
+        Ok(StabilityPoint {
+            frequency_hz: hz,
+            return_ratio,
+        })
+    }
+}
+
+/// A single frozen Tian sweep. The first crossings are refined on the
+/// original linearization. Missing crossings have no numerical margin.
+#[derive(Debug)]
+pub struct FrozenStability {
+    pub points: Vec<StabilityPoint>,
+    /// Unwrapped phase on the requested grid, in the same order as `points`.
+    pub phase_deg: Vec<f64>,
+    pub unity_gain_hz: Option<f64>,
+    pub phase_margin_deg: Option<f64>,
+    pub phase_crossing_hz: Option<f64>,
+    pub gain_margin_db: Option<f64>,
+    /// Count of growing closed-loop modes, independent of probe observability.
+    /// None for unresolved poles or a non-lumped or oversized pencil.
+    pub rhp_poles: Option<usize>,
+    /// A pass requires a resolved pole check and a positive phase margin.
+    /// A missing phase crossing (e.g. two real poles) leaves GM empty.
+    pub stable: Option<bool>,
+}
+
+impl FrozenMatrix {
+    // Nonzero eigenvalues of G^-1 C are -1/s for finite closed-loop
+    // poles s. Delete zero columns and the corresponding rows before QR.
+    // Reuse the AC stamp, including native charge at this exact bias.
+    fn rhp_poles(&self) -> Result<Option<usize>> {
+        if !self.line_delays.is_empty() || !self.channels.is_empty() || !self.dc_chords.is_empty() {
+            return Ok(None);
+        }
+        let columns: Vec<_> = self
+            .pattern
+            .col_ptr
+            .windows(2)
+            .enumerate()
+            .filter_map(|(j, col)| {
+                self.capacitance[col[0]..col[1]]
+                    .iter()
+                    .any(|&v| v != 0.)
+                    .then_some(j)
             })
+            .collect();
+        // Bound dense work as in the transient growth check.
+        if columns.len() > 256 {
+            return Ok(None);
+        }
+        let mut lane = self.lane(self.symbolic.workspace(&self.pattern)?);
+        if self.factor_at(&mut lane, 0.).is_err() {
+            return Ok(None);
+        }
+        let mut inverse = Vec::with_capacity(columns.len());
+        let mut rhs = vec![Z::default(); self.pattern.n];
+        for &j in &columns {
+            rhs.fill(Z::default());
+            for k in self.pattern.col_ptr[j]..self.pattern.col_ptr[j + 1] {
+                rhs[self.pattern.row_idx[k]].re = self.capacitance[k];
+            }
+            lane.lu.solve(&mut rhs, &mut lane.work);
+            if rhs.iter().any(|z| !z.is_finite()) {
+                return Err(error("non-finite frozen STB pole solve"));
+            }
+            // Store the transpose, which has the same eigenvalues.
+            inverse.push(columns.iter().map(|&i| rhs[i]).collect());
+        }
+        let roots = crate::passive::eigen(inverse)?;
+        let scale = roots.iter().map(|z| z.abs()).fold(0., f64::max);
+        let mut rhp = 0;
+        for z in roots {
+            if !z.is_finite() {
+                return Err(error("non-finite frozen STB pole"));
+            }
+            // Exact zero modes are algebraic. Do not certify a sign at
+            // the resolution limit, including a marginal oscillation.
+            if z != Z::default() && z.re.abs() <= 64. * f64::EPSILON * scale {
+                return Ok(None);
+            }
+            rhp += usize::from(z.re < 0.);
+        }
+        Ok(Some(rhp))
+    }
+}
+
+impl StabilityPoint {
+    fn phase_near(self, last: f64) -> f64 {
+        let phase = self
+            .return_ratio
+            .im
+            .atan2(self.return_ratio.re)
+            .to_degrees();
+        phase - 360. * ((phase - last + 180.) / 360.).floor()
+    }
+
+    // Count exact crossings only on arrival. Re-solve the bracket so a
+    // coarse grid cannot turn interpolation across a pole into a margin.
+    fn crossing(
+        mut self,
+        mut right: Self,
+        residual: impl Fn(Z) -> f64,
+        sample: &mut impl FnMut(f64) -> Result<Self>,
+    ) -> Result<Option<Self>> {
+        let left = residual(self.return_ratio);
+        let end = residual(right.return_ratio);
+        if end == 0. {
+            return Ok(Some(right));
+        }
+        if left == 0. || left.signum() == end.signum() {
+            return Ok(None);
+        }
+        for _ in 0..80 {
+            let hz = self.frequency_hz.midpoint(right.frequency_hz);
+            let point = sample(hz)?;
+            let value = residual(point.return_ratio);
+            if value.abs() <= 1e-12 {
+                return Ok(Some(point));
+            }
+            if hz == self.frequency_hz || hz == right.frequency_hz {
+                break;
+            }
+            if value.signum() == left.signum() {
+                self = point;
+            } else {
+                right = point;
+            }
+        }
+        Err(error("unresolved frozen STB crossing"))
+    }
+}
+
+impl FrozenStability {
+    fn measure(
+        points: Vec<StabilityPoint>,
+        rhp_poles: Option<usize>,
+        mut sample: impl FnMut(f64) -> Result<StabilityPoint>,
+    ) -> Result<Self> {
+        let mut phase_deg = Vec::with_capacity(points.len());
+        let (mut unity, mut phase_crossing) = (None, None);
+        let mut previous: Option<StabilityPoint> = None;
+        let mut phase = 0.;
+        let mut failed = rhp_poles.is_some_and(|n| n > 0);
+        let mut unity_plateau = false;
+        for &point in &points {
+            // Warm up unwrapping from below the requested band and fill
+            // sparse intervals, without adding rows to the caller's sweep.
+            let hi = point.frequency_hz;
+            let lo = previous.map_or(0., |p| p.frequency_hz);
+            let span = if lo > 0. {
+                hi.log10() - lo.log10()
+            } else if hi > 0. {
+                12.
+            } else {
+                0.
+            };
+            let steps = ((span * 16.).ceil() as usize).max(1);
+            for k in (0..steps).rev() {
+                let b = if k == 0 {
+                    point
+                } else {
+                    let hz = hi * 10_f64.powf(-span * (k as f64 / steps as f64));
+                    if hz <= lo || hz >= hi || hz.is_subnormal() {
+                        continue;
+                    }
+                    sample(hz)?
+                };
+                let a = previous.replace(b).unwrap_or(b);
+                let last = phase;
+                phase = if b.return_ratio == Z::default() {
+                    0.
+                } else {
+                    b.phase_near(last)
+                };
+                if b.frequency_hz < points[0].frequency_hz {
+                    continue;
+                }
+                let first = b.frequency_hz == points[0].frequency_hz;
+                let a = if first { b } else { a };
+                unity_plateau |= !first && a.return_ratio.abs() == 1. && b.return_ratio.abs() == 1.;
+                if let Some(p) = a.crossing(b, |z| z.abs() - 1., &mut sample)? {
+                    let mut pm = 180. + p.phase_near(if first { phase } else { last });
+                    if pm > 180. {
+                        pm -= 360.;
+                    }
+                    if b.return_ratio.abs() > a.return_ratio.abs() {
+                        pm = -pm;
+                    }
+                    unity.get_or_insert((p.frequency_hz, pm));
+                    failed |= pm <= 0.;
+                }
+                // A zero of T has no phase. Only the negative real ray
+                // counts, regardless of which turn the phase has reached.
+                if (a.return_ratio.re < 0. || b.return_ratio.re < 0.)
+                    && a.return_ratio != Z::default()
+                    && b.return_ratio != Z::default()
+                {
+                    if let Some(p) = a.crossing(b, |z| z.im / z.abs(), &mut sample)? {
+                        if p.return_ratio.re < 0. {
+                            let gm = -20. * p.return_ratio.abs().log10();
+                            phase_crossing.get_or_insert((p.frequency_hz, gm));
+                            failed |= gm <= 0.;
+                        }
+                    }
+                }
+            }
+            phase_deg.push(phase);
+        }
+        if unity_plateau || points.len() == 1 {
+            unity = None;
+        }
+        let stable = if failed {
+            Some(false)
+        } else if rhp_poles == Some(0)
+            && unity.is_some()
+            && points.last().unwrap().return_ratio.abs() <= 1.
+        {
+            Some(true)
+        } else {
+            None
+        };
+        let (unity_gain_hz, phase_margin_deg) = unity.unzip();
+        let (phase_crossing_hz, gain_margin_db) = phase_crossing.unzip();
+        Ok(Self {
+            points,
+            phase_deg,
+            unity_gain_hz,
+            phase_margin_deg,
+            phase_crossing_hz,
+            gain_margin_db,
+            rhp_poles,
+            stable,
         })
     }
 }
@@ -3147,6 +3492,242 @@ mod tests {
         let row = &ranked[0];
         assert_eq!(row.contributors[0], ("rpath".into(), row.point.output_psd));
         assert_eq!(row.contributors[1], ("rshunt".into(), 0.));
+        Ok(())
+    }
+
+    // The test ports each contribute 1 mS. Unilateral buffered RC stages
+    // drive an 8 mS feedback transconductor. A load diode changes Ypp,
+    // while q(x) = C0 x + beta x^3 changes the individual stage poles.
+    fn amplifier(order: usize, nonlinear: bool, gain: f64) -> Result<Circuit> {
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        let n = b.node("n");
+        b.resistor(p, GROUND, 1e3);
+        b.resistor(n, GROUND, 1e3);
+        b.named_voltage("Vprobe", p, n, Source::Dc(0.), Z::new(1., -2.))?;
+        let mut prev = n;
+        for name in ["x", "y", "z"].into_iter().take(order) {
+            let node = b.node(name);
+            b.resistor(node, GROUND, 1e3);
+            b.vccs(GROUND, node, prev, GROUND, 1e-3);
+            if nonlinear {
+                b.nonlinear_capacitor(crate::NonlinearCapacitor::new(node, GROUND, 1e-9, 2e-9));
+            } else {
+                b.capacitor(node, GROUND, 1e-9);
+            }
+            prev = node;
+        }
+        b.vccs(p, GROUND, prev, GROUND, gain * 2e-3);
+        if nonlinear {
+            b.diode(p, GROUND, 5e-6, 0.1);
+        }
+        b.current(
+            GROUND,
+            p,
+            Source::Pwl(vec![
+                (0., 0.),
+                (1e-6, 0.),
+                (2e-6, 1e-3),
+                (350e-6, 1e-3),
+                (351e-6, 3.5e-3),
+            ]),
+        );
+        b.build()
+    }
+
+    fn startup(c: Circuit) -> Result<crate::Simulator> {
+        crate::Simulator::new(
+            c,
+            crate::Config {
+                initial_step: 1e-9,
+                max_step: 0.25e-6,
+                ..Default::default()
+            },
+            vec![],
+            true,
+        )
+    }
+
+    fn loop_grid() -> Result<Vec<f64>> {
+        AcSweep {
+            scale: AcScale::Dec,
+            points: 17,
+            start: 100.,
+            stop: 10e6,
+        }
+        .frequencies()
+    }
+
+    fn check_poles(report: &FrozenStability, order: usize, gain: f64, tau: f64) {
+        use std::f64::consts::TAU;
+        for (point, &phase) in report.points.iter().zip(&report.phase_deg) {
+            let w = TAU * point.frequency_hz * tau;
+            let expected = (0..order).fold(Z::new(gain, 0.), |t, _| t / Z::new(1., w));
+            let ratio = point.return_ratio / expected;
+            assert!(
+                (20. * ratio.abs().log10()).abs() < 1e-6,
+                "{point:?} vs {expected:?}"
+            );
+            assert!((phase + order as f64 * w.atan().to_degrees()).abs() < 1e-4);
+        }
+        let wc = (gain.powf(2. / order as f64) - 1.).sqrt();
+        let pm = 180. - order as f64 * wc.atan().to_degrees();
+        assert!((report.unity_gain_hz.unwrap() * TAU * tau / wc - 1.).abs() < 1e-8);
+        assert!((report.phase_margin_deg.unwrap() - pm).abs() < 1e-4);
+        if order == 3 {
+            let gm = 20. * (8. / gain).log10();
+            assert!((report.gain_margin_db.unwrap() - gm).abs() < 1e-6);
+            assert!((report.phase_crossing_hz.unwrap() * TAU * tau - 3_f64.sqrt()).abs() < 1e-8);
+        } else {
+            assert_eq!(report.gain_margin_db, None);
+            assert_eq!(report.phase_crossing_hz, None);
+        }
+    }
+
+    #[test]
+    fn frozen_stb_settled_startup_matches_dc_and_analytic_tian() -> Result<()> {
+        let grid = loop_grid()?;
+        for order in [2, 3] {
+            let mut sim = startup(amplifier(order, false, 4.)?)?;
+            let p = sim.circuit.node("p").unwrap().0;
+            assert_eq!(sim.x[p], 0.);
+            sim.advance(300e-6)?;
+            assert!((sim.x[p] - 0.1).abs() < 1e-10);
+            let report = sim
+                .circuit
+                .stb_sweep_at_state(&grid, "Vprobe", (sim.time, &sim.x), 4)?;
+            let dc = sim.circuit.stb_sweep(&grid, "vprobe", &Backend::Auto)?;
+            assert_eq!(report.rhp_poles, Some(0));
+            assert_eq!(report.stable, Some(true));
+            assert_eq!(report.points.len(), grid.len());
+            for (p, reference) in report.points.iter().zip(dc) {
+                let ratio = p.return_ratio / reference.return_ratio;
+                assert!((20. * ratio.abs().log10()).abs() < 1e-6);
+                assert!(ratio.im.atan2(ratio.re).to_degrees().abs() < 1e-4);
+            }
+            check_poles(&report, order, 4., 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_stb_resolves_both_nonlinear_load_states_bitwise() -> Result<()> {
+        let mut sim = startup(amplifier(2, true, 4.)?)?;
+        let grid = loop_grid()?;
+        let mut results = Vec::new();
+        for t in [300e-6, 600e-6] {
+            sim.advance(t)?;
+            let v = sim.x[sim.circuit.node("p").unwrap().0];
+            assert!((v - sim.x[sim.circuit.node("y").unwrap().0]).abs() < 1e-10);
+            let sweep = |workers| {
+                sim.circuit
+                    .stb_sweep_at_state(&grid, "vprobe", (t, &sim.x), workers)
+            };
+            let one = sweep(1)?;
+            let four = sweep(4)?;
+            let bits = |s: &FrozenStability| {
+                let mut values = Vec::new();
+                for (p, phase) in s.points.iter().zip(&s.phase_deg) {
+                    values.extend(
+                        [p.frequency_hz, p.return_ratio.re, p.return_ratio.im, *phase]
+                            .map(f64::to_bits),
+                    );
+                }
+                (
+                    values,
+                    [
+                        s.unity_gain_hz,
+                        s.phase_margin_deg,
+                        s.phase_crossing_hz,
+                        s.gain_margin_db,
+                    ]
+                    .map(|x| x.map(f64::to_bits)),
+                    s.rhp_poles,
+                    s.stable,
+                )
+            };
+            assert_eq!(bits(&one), bits(&four));
+            let gain = 8e-3 / (2e-3 + 5e-5 * (v / 0.1).exp());
+            check_poles(&one, 2, gain, 1e-6 * (1. + 6. * v * v));
+            results.push((
+                one.points[0].return_ratio.abs(),
+                one.phase_margin_deg.unwrap(),
+            ));
+        }
+        assert!(results[0].0 - results[1].0 > 1.);
+        assert!(results[1].1 - results[0].1 > 10.);
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_stb_rejects_bad_state_grid_and_probe_injections() -> Result<()> {
+        let c = amplifier(2, false, 4.)?;
+        let mut x = c.initial();
+        let run = |t, x: &[f64], f: &[f64], n| c.stb_sweep_at_state(f, "vprobe", (t, x), n);
+        for grid in [
+            &[][..],
+            &[2., 1.],
+            &[1., 1.],
+            &[-1.],
+            &[f64::NAN],
+            &[f64::INFINITY],
+        ] {
+            assert!(run(0., &x, grid, 1).is_err());
+        }
+        for workers in [0, 21] {
+            assert!(run(0., &x, &[1.], workers).is_err());
+        }
+        assert!(run(f64::NAN, &x, &[1.], 1).is_err());
+        assert!(run(0., &x[1..], &[1.], 1).is_err());
+        assert!(c.stb_sweep_at_state(&[1.], "unknown", (0., &x), 1).is_err());
+        for v in [f64::NAN, f64::INFINITY] {
+            x[0] = v;
+            assert!(run(0., &x, &[1.], 1).is_err());
+        }
+        for deck in [
+            "Rp p 0 1k\nVprobe p 0 0",
+            "Rp p 0 1k\nVprobe p dangling 0",
+            "Rp p 0 1k\nRn n 0 1k\nG1 p 0 n 0 1\nVprobe p n 1",
+            "Rp p 0 1k\nRn n 0 1k\nG1 p 0 n 0 1\nVprobe p n PWL(0 0 1u 1)",
+            "Rp p 0 1k\nRn n 0 1k\nG1 p 0 n 0 1\nIprobe p n 0",
+            "Rp p 0 1k\nRn n 0 1k\nG1 p 0 n 0 1\nVprobe p n 0\nVshort p n 0",
+            // Regular closed system but zero Y11 + Y22.
+            "Rp p 0 1\nGn n 0 n 0 -1\nGcross p 0 n 0 1\nVprobe p n 0",
+        ] {
+            let c = parse_netlist(deck)?;
+            let probe = if deck.contains("Iprobe") {
+                "Iprobe"
+            } else {
+                "Vprobe"
+            };
+            assert!(
+                c.stb_sweep_at_state(&[1.], probe, (1e-5, &c.initial()), 1)
+                    .is_err(),
+                "{deck}"
+            );
+        }
+        // Finite voltage, overflowing nonlinear charge derivative.
+        let c = amplifier(2, true, 4.)?;
+        let mut x = c.initial();
+        x[c.node("x").unwrap().0] = 1e200;
+        assert!(c.stb_sweep_at_state(&[1.], "vprobe", (0., &x), 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_stb_detects_growing_pair_and_missing_crossings() -> Result<()> {
+        let c = amplifier(3, false, 10.)?;
+        let run = |grid: &[f64]| c.stb_sweep_at_state(grid, "vprobe", (0., &c.initial()), 1);
+        let unstable = run(&loop_grid()?)?;
+        check_poles(&unstable, 3, 10., 1e-6);
+        assert_eq!(unstable.rhp_poles, Some(2));
+        assert_eq!(unstable.stable, Some(false));
+        // Even a sweep missing both crossings must see the RHP modes.
+        assert_eq!(run(&[1.])?.stable, Some(false));
+        let c = amplifier(3, false, 4.)?;
+        let narrow = c.stb_sweep_at_state(&[1., 10.], "vprobe", (0., &c.initial()), 1)?;
+        assert_eq!(narrow.unity_gain_hz, None);
+        assert_eq!(narrow.stable, None);
         Ok(())
     }
 
