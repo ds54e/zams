@@ -3,6 +3,7 @@
 use super::BinaryOp;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 // OpenVAF's power operator always returns real. Use integer temporaries for
 // word arithmetic and real results to carry non-finite domain errors.
@@ -12,6 +13,7 @@ use std::collections::BTreeMap;
 pub(crate) struct IntegerHelpers {
     prefix: String,
     powers: Cell<usize>,
+    parameter_powers: Cell<usize>,
     stores: Cell<bool>,
     negation: Cell<bool>,
     shifts: RefCell<BTreeMap<String, &'static str>>,
@@ -27,9 +29,20 @@ impl IntegerHelpers {
         }
     }
 
-    pub(super) fn power(&self, depth: usize, base: &str, exponent: &str) -> String {
-        self.powers.set(self.powers.get().max(depth + 1));
-        format!("{}_$ipow{depth}({base}, {exponent})", self.prefix)
+    pub(super) fn power(
+        &self,
+        depth: usize,
+        parameter_default: bool,
+        base: &str,
+        exponent: &str,
+    ) -> String {
+        let (powers, name) = if parameter_default {
+            (&self.parameter_powers, "iparam_pow")
+        } else {
+            (&self.powers, "ipow")
+        };
+        powers.set(powers.get().max(depth + 1));
+        format!("{}_${name}{depth}({base}, {exponent})", self.prefix)
     }
 
     pub(super) fn division(&self, depth: usize, op: BinaryOp, left: &str, right: &str) -> String {
@@ -49,11 +62,23 @@ impl IntegerHelpers {
         format!("{}_$iint({rhs})", self.prefix)
     }
 
-    pub(super) fn shift(&self, depth: usize, op: BinaryOp, value: &str, count: &str) -> String {
+    pub(super) fn shift(
+        &self,
+        depth: usize,
+        parameter_default: bool,
+        op: BinaryOp,
+        value: &str,
+        count: &str,
+    ) -> String {
         // OpenVAF only accepts << and >>. Mask the logical right shift and
         // shift the complement of negative words for explicit sign extension.
         let (name, body) = match op {
             BinaryOp::Shl | BinaryOp::Ashl => ("shl", "count >= 32 ? 0 : (value << bits)"),
+            // Model setup lowers >> as a logical shift. The extra shift in
+            // the analog mask crashes OpenVAF-Reloaded in this context.
+            BinaryOp::Shr if parameter_default => {
+                ("param_shr", "count >= 32 ? 0 : (value >> bits)")
+            }
             BinaryOp::Shr => (
                 "shr",
                 "count >= 32 ? 0 : bits == 0 ? value :
@@ -133,6 +158,37 @@ impl IntegerHelpers {
       low = abs(x) - abs(x) == 0.0 ? x : 0.0;
       low = low - 4294967296.0 * floor(low / 4294967296.0);
       {prefix}_$iword = (low >= 2147483648.0 ? low - 4294967296.0 : low);
+    end
+  endfunction"
+            ));
+        }
+        for depth in 0..self.parameter_powers.get() {
+            // OpenVAF-Reloaded crashes lowering the loop and nested iword
+            // calls in model setup. Scan the low 31 bits from the top
+            // instead. Each step squares the product and multiplies by 1 or x
+            // using only word operations. For negative n only ±1 need parity.
+            // Test the local words first so nested exponents are materialized
+            // before OpenVAF branches on the real arguments.
+            let mut steps = String::new();
+            for bit in (0..31).rev() {
+                let _ = writeln!(
+                    steps,
+                    "      product = product * product * (1 + ((n >> {bit}) & 1) * (x - 1));"
+                );
+            }
+            declarations.push(format!(
+                "analog function real {prefix}_$iparam_pow{depth};
+    input base, exponent;
+    real base, exponent;
+    integer x, n, product;
+    begin
+      x = base;
+      n = exponent;
+      product = 1;
+{steps}      {prefix}_$iparam_pow{depth} = (x == 0 && n < 0) ||
+        !(abs(base) - abs(base) == 0.0 && abs(exponent) - abs(exponent) == 0.0) ? (0.0 / 0.0) :
+        (n < 0 && x != 1 && x != -1) ? 0 :
+        (base == 0.0 && (n & 1) != 0) ? base : product;
     end
   endfunction"
             ));
@@ -294,11 +350,11 @@ mod tests {
             .0
     }
 
-    // Run the emitted loop independently of **. Integer assignments implement
+    // Run both emitted helpers independently of **. Integer assignments implement
     // iword on integral inputs. At most 31 positive exponent bits can be set.
-    fn power_helper(va: &str, base: &str, exponent: &str) -> crate::TypedAnalogIr {
+    fn power_helper(va: &str, name: &str, base: &str, exponent: &str) -> crate::TypedAnalogIr {
         let body = va
-            .split_once("analog function real m_$ipow0;")
+            .split_once(&format!("analog function real {name};"))
             .unwrap()
             .1
             .split_once("endfunction")
@@ -316,7 +372,7 @@ mod tests {
                 "while (remaining > 0)",
                 "for (integer j=0; j<31; j++) if (remaining > 0)",
             )
-            .replace("m_$ipow0 =", "I(p) <+");
+            .replace(&format!("{name} ="), "I(p) <+");
         let src = format!("module m(inout electrical p); {body} endmodule");
         let mut opts = crate::ElaborateOptions::default();
         opts.lint.strict_discontinuity = false;
@@ -446,17 +502,23 @@ mod tests {
             assert_eq!(ir.params["k"].to_bits(), f64::to_bits(expected), "{src}");
             let va = ir.emit_openvaf_va();
             assert_eq!(va.matches("analog function real m_$ipow0;").count(), 1);
-            assert!(va.contains("localparam real k = m_$ipow0(N, M);"), "{va}");
+            assert!(
+                va.contains("localparam real k = m_$iparam_pow0(N, M);"),
+                "{va}"
+            );
             assert!(
                 va.contains("m_$ipow0(((V(p) > 0) ? N : (-1)), ((V(p) > 0) ? M : (-3)))"),
                 "{va}"
             );
             assert!(!va.contains("**") && !va.contains("pow("), "{va}");
-            let helper = power_helper(
-                &va,
-                &format!("V(p) > 0 ? {base} : -1"),
-                &format!("V(p) > 0 ? {exponent} : -3"),
-            );
+            let helpers = ["m_$ipow0", "m_$iparam_pow0"].map(|name| {
+                power_helper(
+                    &va,
+                    name,
+                    &format!("V(p) > 0 ? {base} : -1"),
+                    &format!("V(p) > 0 ? {exponent} : -3"),
+                )
+            });
             let typed = compile_typed_vams(&src, &opts).unwrap();
             for v in [-1., 1.] {
                 let value = if v > 0. { expected } else { -1. };
@@ -466,9 +528,11 @@ mod tests {
                     assert_eq!(row.f.to_bits(), want.to_bits(), "{src}");
                     assert_eq!(row.df_dv, [0.]);
                 }
-                let row = &helper.evaluate(&[v]).unwrap().branches[0];
-                assert_eq!(row.f.to_bits(), value.to_bits(), "{src}");
-                assert_eq!(row.df_dv, [0.]);
+                for helper in &helpers {
+                    let row = &helper.evaluate(&[v]).unwrap().branches[0];
+                    assert_eq!(row.f.to_bits(), value.to_bits(), "{src}");
+                    assert_eq!(row.df_dv, [0.]);
+                }
             }
         }
     }
@@ -480,12 +544,16 @@ mod tests {
             let src = format!(
                 "module m(inout electrical p);
                 localparam real k = (-(2 ** -1)) ** {exponent};
-                analog I(p) <+ k; endmodule"
+                analog I(p) <+ k + (-(2 ** -1)) ** {exponent}; endmodule"
             );
             let ir = compile_vams(&src, &opts).unwrap().analog_ir;
             assert_eq!(ir.params["k"].to_bits(), expected.to_bits());
             let va = ir.emit_openvaf_va();
-            let typed = power_helper(&va, "-0.0", &exponent.to_string());
+            assert!(
+                va.contains(&format!("localparam real k = {expected:e};")),
+                "{va}"
+            );
+            let typed = power_helper(&va, "m_$ipow0", "-0.0", &exponent.to_string());
             assert_eq!(
                 typed.evaluate(&[0.]).unwrap().branches[0].f.to_bits(),
                 expected.to_bits(),
@@ -703,7 +771,7 @@ mod tests {
         let typed = compile_typed_vams(src, &opts).unwrap();
         assert_eq!(typed.evaluate(&[-1.]).unwrap().branches[0].f, 1.);
         assert_eq!(typed.evaluate(&[1.]).unwrap_err().code, "VAMS-EVAL002");
-        let helper = power_helper(&va, "0", "V(p) > 0 ? -1 : 0");
+        let helper = power_helper(&va, "m_$ipow0", "0", "V(p) > 0 ? -1 : 0");
         assert_eq!(helper.evaluate(&[-1.]).unwrap().branches[0].f, 1.);
         assert_eq!(helper.evaluate(&[1.]).unwrap_err().code, "VAMS-EVAL002");
         let invalid = "module m; localparam k = 0 ** -1; endmodule";
@@ -727,7 +795,10 @@ mod tests {
         let ir = compile_vams(src, &opts).unwrap().analog_ir;
         let va = ir.emit_openvaf_va();
         assert_eq!(ir.params["k"], 0.);
-        assert!(va.contains("localparam real k = m_$ipow0(N, 32);"), "{va}");
+        assert!(
+            va.contains("localparam real k = m_$iparam_pow0(N, 32);"),
+            "{va}"
+        );
         assert!(va.contains("m_$ipow0(N, m_$ipow1(3, 2))"), "{va}");
         assert!(va.contains("m_$ipow0(m_$ipow0(N, 3), 2)"), "{va}");
         assert!(va.contains("m_$idiv0(k, 2)"), "{va}");
@@ -754,7 +825,7 @@ mod tests {
                 .analog_ir
                 .emit_openvaf_va();
             for part in [
-                "localparam real top_u_k = top_$ipow0(2, e);",
+                "localparam real top_u_k = top_$iparam_pow0(2, e);",
                 "localparam real top_u_n = top_$iadd0(top_u_k, 1);",
                 "top_$idiv0(top_u_n, 2)",
                 "top_$ixnor1(top_u_k, 0)",

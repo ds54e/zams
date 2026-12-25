@@ -863,6 +863,7 @@ impl<'a> ElabContext<'a> {
                     integers: self.integers,
                     variables: &Default::default(),
                     wide_params: &wide_params,
+                    parameter_default: true,
                     exponent_depth: 0,
                     word_depth: 0,
                     conditional: false,
@@ -947,6 +948,7 @@ impl<'a> ElabContext<'a> {
             integers: self.integers,
             variables: &module.variables,
             wide_params: &wide_params,
+            parameter_default: false,
             exponent_depth: 0,
             word_depth: 0,
             conditional: false,
@@ -1310,7 +1312,11 @@ impl<'a> ElabContext<'a> {
                 continue;
             }
 
-            let scope = emit_scope.for_iteration(iteration, &mut iteration_params);
+            // Actuals become localparam defaults in the flattened module.
+            let scope = EmitScope {
+                parameter_default: true,
+                ..emit_scope.for_iteration(iteration, &mut iteration_params)
+            };
             let mut overrides = BTreeMap::new();
             for (name, expr) in &inst.param_overrides {
                 let Some(param) = child.params.get(name.as_str()) else {

@@ -314,6 +314,7 @@ pub(crate) struct EmitScope<'a> {
     pub integers: &'a IntegerHelpers,
     pub variables: &'a crate::analog::Variables,
     pub wide_params: &'a BTreeSet<&'a str>,
+    pub parameter_default: bool,
     pub exponent_depth: usize,
     pub word_depth: usize,
     pub conditional: bool,
@@ -1260,6 +1261,25 @@ fn render_operand(
             }
         }
         Expr::Binary { op, lhs, rhs, .. } => {
+            // Fold before rendering children so we don't register unused helpers.
+            // An empty environment excludes model overrides, even transitively.
+            if scope.parameter_default
+                && matches!(op, BinaryOp::Pow | BinaryOp::Shr | BinaryOp::Ashr)
+            {
+                if let Ok(Number {
+                    value,
+                    kind: NumericKind::Integer,
+                    ..
+                }) = fold_constant(expr, &Parameters::new())
+                {
+                    // Keep the helper's real representation, including -0 and MIN.
+                    return Ok(Operand {
+                        text: format!("{value:e}"),
+                        kind: NumericKind::Integer,
+                        wide: true,
+                    });
+                }
+            }
             let sym = match op {
                 BinaryOp::Add => "+",
                 BinaryOp::Sub => "-",
@@ -1331,7 +1351,12 @@ fn render_operand(
             match op {
                 BinaryOp::Pow if kind == NumericKind::Integer => {
                     wide = true;
-                    helpers.power(scope.exponent_depth, &left.text, &right.text)
+                    helpers.power(
+                        scope.exponent_depth,
+                        scope.parameter_default,
+                        &left.text,
+                        &right.text,
+                    )
                 }
                 BinaryOp::Div | BinaryOp::Mod if kind == NumericKind::Integer => {
                     wide = true;
@@ -1345,7 +1370,13 @@ fn render_operand(
                         format!("({} {sym} {})", left.text, right.text)
                     } else {
                         wide = true;
-                        helpers.shift(scope.word_depth, *op, &left.text, &right.text)
+                        helpers.shift(
+                            scope.word_depth,
+                            scope.parameter_default,
+                            *op,
+                            &left.text,
+                            &right.text,
+                        )
                     }
                 }
                 BinaryOp::Add
