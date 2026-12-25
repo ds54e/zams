@@ -140,6 +140,42 @@ Greturn p 0 z 0 8m
     }
 
     #[test]
+    fn resonant_loop_passes_on_a_rising_crossing_and_growing_pair_fails() -> Result<()> {
+        isolated(|| {
+            let deck = "Resonant feedback
+Vprobe p n 0
+Rp p 0 1k
+Rn n 0 1k
+E1 a 0 n 0 1
+R1 a b 250
+L1 b x 1m
+C1 x 0 1n
+Greturn p 0 x 0 1m
+.tran 100n 1u
+.stb Vprobe dec 20 10k 1meg
+";
+            let report = measure(deck, "1u", 4)?;
+            assert_eq!(report.exit, Exit::Ok, "{:?}", report.diagnostics);
+            assert_eq!(report.checks[0].reason.as_deref(), Some("PASS"));
+            let text = &report.fields["stbtimes"];
+            assert!(text.contains(r#""stable":true,"rhp_poles":0"#));
+            assert!((values(text, "phase_margin_deg")?[0] - 158.55638).abs() < 1e-4);
+
+            let unstable = LOOP.replace("Greturn p 0 z 0 8m", "Greturn p 0 z 0 20m");
+            let report = measure(&unstable, "0", 1)?;
+            assert_eq!(report.exit, Exit::Fail, "{:?}", report.diagnostics);
+            assert_eq!(
+                report.checks[0].reason.as_deref(),
+                Some("STBTIMES_UNSTABLE")
+            );
+            let text = &report.fields["stbtimes"];
+            assert!(text.contains(r#""stable":false,"rhp_poles":2"#));
+            assert!(values(text, "phase_margin_deg")?[0] < 0.);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn slewing_state_is_inconclusive_and_does_not_hide_later_settlement() -> Result<()> {
         isolated(|| {
             let report = measure(LOOP, "1.5u,300u", 4)?;

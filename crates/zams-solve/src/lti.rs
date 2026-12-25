@@ -2294,39 +2294,57 @@ impl FrozenMatrix {
         if !self.line_delays.is_empty() || !self.channels.is_empty() || !self.dc_chords.is_empty() {
             return Ok(None);
         }
-        let columns: Vec<_> = self
-            .pattern
-            .col_ptr
-            .windows(2)
-            .enumerate()
-            .filter_map(|(j, col)| {
-                self.capacitance[col[0]..col[1]]
-                    .iter()
-                    .any(|&v| v != 0.)
-                    .then_some(j)
+        let column = |j: usize| {
+            (self.pattern.col_ptr[j]..self.pattern.col_ptr[j + 1]).filter_map(|k| {
+                let c = self.capacitance[k];
+                (c != 0.).then_some((self.pattern.row_idx[k], c))
             })
-            .collect();
+        };
         // Bound dense work as in the transient growth check.
-        if columns.len() > 256 {
+        const MAX_COLUMNS: usize = 256;
+        let columns: Vec<_> = (0..self.pattern.n)
+            .filter(|&j| column(j).next().is_some())
+            .take(MAX_COLUMNS + 1)
+            .collect();
+        if columns.len() > MAX_COLUMNS {
             return Ok(None);
         }
         let mut lane = self.lane(self.symbolic.workspace(&self.pattern)?);
         if self.factor_at(&mut lane, 0.).is_err() {
             return Ok(None);
         }
-        let mut inverse = Vec::with_capacity(columns.len());
+        // A floating capacitor can contribute two exactly opposite columns
+        // but only one state. Factor C = U V^T with V_i = e_j - e_k for
+        // such pairs. V^T G^-1 U keeps the nonzero spectrum without asking
+        // QR to distinguish the redundant zero mode from a very fast pole.
+        let mut states: Vec<(usize, Option<usize>)> = Vec::new();
+        for j in columns {
+            if let Some((_, other)) = states.iter_mut().find(|(i, other)| {
+                other.is_none() && column(*i).eq(column(j).map(|(row, c)| (row, -c)))
+            }) {
+                *other = Some(j);
+            } else {
+                states.push((j, None));
+            }
+        }
+        let mut inverse = Vec::with_capacity(states.len());
         let mut rhs = vec![Z::default(); self.pattern.n];
-        for &j in &columns {
+        for &(j, _) in &states {
             rhs.fill(Z::default());
-            for k in self.pattern.col_ptr[j]..self.pattern.col_ptr[j + 1] {
-                rhs[self.pattern.row_idx[k]].re = self.capacitance[k];
+            for (row, c) in column(j) {
+                rhs[row].re = c;
             }
             lane.lu.solve(&mut rhs, &mut lane.work);
             if rhs.iter().any(|z| !z.is_finite()) {
                 return Err(error("non-finite frozen STB pole solve"));
             }
             // Store the transpose, which has the same eigenvalues.
-            inverse.push(columns.iter().map(|&i| rhs[i]).collect());
+            inverse.push(
+                states
+                    .iter()
+                    .map(|&(i, other)| other.map_or(rhs[i], |k| rhs[i] - rhs[k]))
+                    .collect(),
+            );
         }
         let roots = crate::passive::eigen(inverse)?;
         let scale = roots.iter().map(|z| z.abs()).fold(0., f64::max);
@@ -2353,7 +2371,12 @@ impl StabilityPoint {
             .im
             .atan2(self.return_ratio.re)
             .to_degrees();
-        phase - 360. * ((phase - last + 180.) / 360.).floor()
+        phase - phase_turn(phase - last)
+    }
+
+    fn unity_residual(z: Z) -> f64 {
+        let mag = z.abs();
+        (mag - 1.) / mag.max(1.)
     }
 
     // Count exact crossings only on arrival. Re-solve the bracket so a
@@ -2374,13 +2397,25 @@ impl StabilityPoint {
         }
         for _ in 0..80 {
             let hz = self.frequency_hz.midpoint(right.frequency_hz);
+            if hz == self.frequency_hz || hz == right.frequency_hz {
+                // Adjacent frequencies can straddle the root even when
+                // roundoff in the injections prevents a 1e-12 residual.
+                // Both residuals are relative to the phasor magnitude.
+                let magnitude = |p: Self| residual(p.return_ratio).abs();
+                let best = if magnitude(self) < magnitude(right) {
+                    self
+                } else {
+                    right
+                };
+                if magnitude(best) <= f64::EPSILON.sqrt() {
+                    return Ok(Some(best));
+                }
+                break;
+            }
             let point = sample(hz)?;
             let value = residual(point.return_ratio);
             if value.abs() <= 1e-12 {
                 return Ok(Some(point));
-            }
-            if hz == self.frequency_hz || hz == right.frequency_hz {
-                break;
             }
             if value.signum() == left.signum() {
                 self = point;
@@ -2392,6 +2427,10 @@ impl StabilityPoint {
     }
 }
 
+fn phase_turn(phase: f64) -> f64 {
+    360. * ((phase + 180.) / 360.).floor()
+}
+
 impl FrozenStability {
     fn measure(
         points: Vec<StabilityPoint>,
@@ -2399,9 +2438,12 @@ impl FrozenStability {
         mut sample: impl FnMut(f64) -> Result<StabilityPoint>,
     ) -> Result<Self> {
         let mut phase_deg = Vec::with_capacity(points.len());
+        let stop = points.last().unwrap();
         let (mut unity, mut phase_crossing) = (None, None);
         let mut previous: Option<StabilityPoint> = None;
         let mut phase = 0.;
+        let mut phase_origin = 0.;
+        let mut first_entry = None;
         let mut failed = rhp_poles.is_some_and(|n| n > 0);
         let mut unity_plateau = false;
         for &point in &points {
@@ -2429,27 +2471,51 @@ impl FrozenStability {
                 };
                 let a = previous.replace(b).unwrap_or(b);
                 let last = phase;
-                phase = if b.return_ratio == Z::default() {
-                    0.
-                } else {
-                    b.phase_near(last)
-                };
+                let before = a.return_ratio.abs();
+                let mag = b.return_ratio.abs();
+                phase = if mag == 0. { 0. } else { b.phase_near(last) };
+                // Like DC STB, anchor the turn at passband entry, including
+                // during warm-up. Interpolate only the hidden entry in dB.
+                // Leave the displayed phase continuous across turns.
+                if b.frequency_hz <= points[0].frequency_hz && before < 1. && mag >= 1. {
+                    let entry = if before == 0. {
+                        phase
+                    } else {
+                        let left = before.ln();
+                        last - left / (mag.ln() - left) * (phase - last)
+                    };
+                    phase_origin = phase_turn(entry);
+                }
                 if b.frequency_hz < points[0].frequency_hz {
                     continue;
                 }
                 let first = b.frequency_hz == points[0].frequency_hz;
                 let a = if first { b } else { a };
-                unity_plateau |= !first && a.return_ratio.abs() == 1. && b.return_ratio.abs() == 1.;
-                if let Some(p) = a.crossing(b, |z| z.abs() - 1., &mut sample)? {
-                    let mut pm = 180. + p.phase_near(if first { phase } else { last });
-                    if pm > 180. {
-                        pm -= 360.;
+                unity_plateau |= !first && before == 1. && mag == 1.;
+                let mut exit_phase = if mag < 1. { last } else { phase };
+                if let Some(p) = a.crossing(b, StabilityPoint::unity_residual, &mut sample)? {
+                    let angle = p.phase_near(if first { phase } else { last });
+                    if before < 1. {
+                        phase_origin = phase_turn(angle);
+                        if unity.is_none() {
+                            first_entry = Some((p.frequency_hz, angle));
+                        }
+                    } else {
+                        exit_phase = angle;
                     }
-                    if b.return_ratio.abs() > a.return_ratio.abs() {
-                        pm = -pm;
-                    }
+                    let pm = 180. - (angle - phase_origin).abs();
                     unity.get_or_insert((p.frequency_hz, pm));
                     failed |= pm <= 0.;
+                }
+                // Measure an outward crossing from the exit turn, just as
+                // an inward crossing uses the entry turn. A change of turn
+                // on the |T| >= 1 arc requires passing the ray left of -1.
+                if mag < 1. || b.frequency_hz == stop.frequency_hz {
+                    if let Some((hz, entry)) = first_entry.take() {
+                        let pm = 180. - (entry - phase_turn(exit_phase)).abs();
+                        unity = Some((hz, pm));
+                        failed |= pm <= 0.;
+                    }
                 }
                 // A zero of T has no phase. Only the negative real ray
                 // counts, regardless of which turn the phase has reached.
@@ -2473,10 +2539,7 @@ impl FrozenStability {
         }
         let stable = if failed {
             Some(false)
-        } else if rhp_poles == Some(0)
-            && unity.is_some()
-            && points.last().unwrap().return_ratio.abs() <= 1.
-        {
+        } else if rhp_poles == Some(0) && unity.is_some() && stop.return_ratio.abs() <= 1. {
             Some(true)
         } else {
             None
@@ -3711,6 +3774,107 @@ mod tests {
         let mut x = c.initial();
         x[c.node("x").unwrap().0] = 1e200;
         assert!(c.stb_sweep_at_state(&[1.], "vprobe", (0., &x), 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_stb_crossing_accepts_roundoff_but_rejects_a_jump() -> Result<()> {
+        // Model a solve whose last digits round to either side of unity.
+        // The bracket converges to 1.125 Hz but no sample hits 1e-12.
+        let sweep = |gap: f64| {
+            let point = |frequency_hz: f64| {
+                let offset = frequency_hz - 1.125;
+                StabilityPoint {
+                    frequency_hz,
+                    return_ratio: Z::new(1. - offset - gap.copysign(offset), 0.),
+                }
+            };
+            FrozenStability::measure(vec![point(1.), point(1.25)], Some(0), |hz| Ok(point(hz)))
+        };
+        let report = sweep(1e-10)?;
+        assert!((report.unity_gain_hz.unwrap() - 1.125).abs() <= f64::EPSILON);
+        assert_eq!(report.stable, Some(true));
+        assert!(sweep(0.1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_stb_resonant_loop_has_two_positive_phase_margins() -> Result<()> {
+        // T = 0.5 / (1 + s/(4 w0) + (s/w0)^2). The closed-loop
+        // quadratic has real part -w0/8 at both poles.
+        let c = parse_netlist(
+            "Vprobe p n 0\nRp p 0 1k\nRn n 0 1k\nE1 a 0 n 0 1\n\
+             R1 a b 250\nL1 b x 1m\nC1 x 0 1n\nGreturn p 0 x 0 1m",
+        )?;
+        let f0 = 1e6 / std::f64::consts::TAU;
+        let grid = [0.5 * f0, f0, 2. * f0];
+        // The report gives the first in-band crossing. Start at f0
+        // for the second one. Unity requires 16 x^4 - 31 x^2 + 12 = 0.
+        for (start, sign) in [(0, -1.), (1, 1.)] {
+            let report = c.stb_sweep_at_state(&grid[start..], "vprobe", (0., &c.initial()), 1)?;
+            let x = ((31. + sign * 193_f64.sqrt()) / 32.).sqrt();
+            let pm = 180. - (x / 4.).atan2(1. - x * x).to_degrees();
+            assert_eq!(report.rhp_poles, Some(0));
+            assert!((report.unity_gain_hz.unwrap() / f0 - x).abs() < 1e-8);
+            assert!(
+                (report.phase_margin_deg.unwrap() - pm).abs() < 1e-4,
+                "{report:?}"
+            );
+            assert_eq!(report.stable, Some(true));
+        }
+        Ok(())
+    }
+
+    const HIGH_PASS: &str = "Vprobe p n 0
+Rp p 0 1k
+Rn n 0 1k
+E1 a 0 n 0 1
+C1 a x 10u
+R1 x 0 1k
+E2 b 0 x 0 1
+C2 b y 10u
+R2 y 0 1k
+E3 c 0 y 0 1
+C3 c z 10u
+R3 z 0 1k";
+
+    #[test]
+    fn frozen_stb_rising_unity_detects_unstable_phase_lead() -> Result<()> {
+        // T = 10 (s/(s + 100))^3. At unity the lead exceeds 180 degrees
+        // and (1 + u)^3 + 10 u^3 has two RHP roots for u = s/100.
+        let c = parse_netlist(&format!("{HIGH_PASS}\nGreturn p 0 z 0 20m"))?;
+        let report = c.stb_sweep_at_state(&[1., 100.], "vprobe", (0., &c.initial()), 1)?;
+        let pm = 180. - 3. * (10_f64.powf(2. / 3.) - 1.).sqrt().atan().to_degrees();
+        assert_eq!(report.rhp_poles, Some(2));
+        assert!(
+            (report.phase_margin_deg.unwrap() - pm).abs() < 1e-4,
+            "{report:?}"
+        );
+        assert_eq!(report.stable, Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_stb_ac_coupled_margin_uses_the_passband_phase_origin() -> Result<()> {
+        // Three AC couplings followed by two buffered 1 us poles. The
+        // rising crossing is below the sweep, on the previous phase turn.
+        let c = parse_netlist(&format!(
+            "{HIGH_PASS}\nG4 0 u z 0 1m\nR4 u 0 1k\nC4 u 0 1n\n\
+             G5 0 v u 0 1m\nR5 v 0 1k\nC5 v 0 1n\nGreturn p 0 v 0 6m"
+        ))?;
+        for start in [100., 1e4] {
+            let report = c.stb_sweep_at_state(&[start, 1e6], "vprobe", (0., &c.initial()), 1)?;
+            let w = std::f64::consts::TAU * report.unity_gain_hz.unwrap();
+            let pm =
+                180. + 3. * (100. / w).atan().to_degrees() - 2. * (w * 1e-6).atan().to_degrees();
+            assert_eq!(report.rhp_poles, Some(0));
+            assert!((pm - 70.5).abs() < 0.05);
+            assert!(
+                (report.phase_margin_deg.unwrap() - pm).abs() < 1e-4,
+                "{report:?}"
+            );
+            assert_eq!(report.stable, Some(true));
+        }
         Ok(())
     }
 
