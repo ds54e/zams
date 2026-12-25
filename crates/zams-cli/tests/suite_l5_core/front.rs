@@ -2351,24 +2351,36 @@ fn compile_mock_mos(lib: &Path) {
 #[cfg(target_os = "linux")]
 #[test]
 fn pdk_inspect_reads_optional_sidecar_only_once() {
-    use std::{io::Write, os::unix::fs::symlink, process::Stdio};
-
     let deck = Deck::new("");
     let lib = deck.0.join("mos.osdi");
     compile_mock_mos(&lib);
     let digest = zams_osdi::OsdiLibrary::file_sha256(&lib).unwrap();
-    // A second read of this sidecar would return EOF, even for the same path.
-    symlink("/proc/self/fd/0", lib.with_added_extension("sha256")).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zams"))
+    fs::write(lib.with_added_extension("sha256"), format!("{digest}\n")).unwrap();
+    // Watch the file itself. OPEN and CLOSE separate consecutive reads so
+    // inotify cannot coalesce accesses from two different opens.
+    let run = Command::new("python3")
         .current_dir(&deck.0)
+        .args([
+            "-I",
+            "-c",
+            r#"
+import ctypes, os, struct, subprocess, sys
+libc = ctypes.CDLL(None)
+access, close, opened = 0x01, 0x10, 0x20
+fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+assert fd >= 0
+assert libc.inotify_add_watch(fd, b"mos.osdi.sha256", opened | access | close) >= 0
+subprocess.run(sys.argv[1:], check=True)
+# File watches have no variable-length filename after each event.
+events = [mask for _, mask, _, _ in struct.iter_unpack("iIII", os.read(fd, 4096))]
+assert events == [opened, access, close], events
+"#,
+        ])
+        .arg(env!("CARGO_BIN_EXE_zams"))
         .args(["pdk", "inspect", "--osdi", "mos.osdi,./mos.osdi"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    writeln!(child.stdin.take().unwrap(), "{digest}").unwrap();
-    let csv = output(child.wait_with_output().unwrap());
+    let csv = output(run);
     assert!(csv.contains("\"mos4\""), "{csv}");
 }
 

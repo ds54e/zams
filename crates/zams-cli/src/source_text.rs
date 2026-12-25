@@ -23,8 +23,21 @@ fn open_checked(path: &Path, check_size: impl Fn(u64) -> io::Result<()>) -> io::
         }
         check_size(meta.len())
     };
-    check(fs::metadata(path)?)?;
-    let file = open_nonblocking(path)?;
+    // O_NONBLOCK can request a write lease break and return WouldBlock
+    // before the holder releases it. Allow about a second for handoff.
+    // Recheck the path and keep O_NONBLOCK on every attempt in case a
+    // named pipe replaced the original file during the wait.
+    let mut delay_ms = 1;
+    let file = loop {
+        check(fs::metadata(path)?)?;
+        match open_nonblocking(path) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && delay_ms <= 512 => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                delay_ms *= 2;
+            }
+            result => break result?,
+        }
+    };
     check(file.metadata()?)?;
     Ok(file)
 }
@@ -255,6 +268,10 @@ impl<R: BufRead> SourceText<R> {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/write_lease.rs"]
+mod write_lease;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +408,17 @@ mod tests {
         assert_eq!(read_input_text(&dir.join("file"), 2).unwrap(), "{}");
         let error = read_input_text(&dir.join("device"), 2).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regular_file_open_retries_until_the_writer_releases_its_lease() {
+        let dir = scratch("lease");
+        let path = dir.join("plan.json");
+        fs::write(&path, "{}").unwrap();
+        let result = write_lease::with_lease(&path, None, || read_input_text(&path, 2));
+        assert_eq!(result.unwrap(), "{}");
         fs::remove_dir_all(dir).unwrap();
     }
 
