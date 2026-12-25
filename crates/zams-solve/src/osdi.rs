@@ -2271,9 +2271,50 @@ pub(super) struct ReducedDevicePlan {
     boundaries: Vec<Vec<u32>>,
     // Chunks with private devices use their own compact voltage bindings.
     gathers: Vec<ChunkGather>,
+    // The circuit driver numbers its private blocks in device order.
+    // Uniform five-row banks can stream corrections in that same order.
+    five: Vec<FivePins>,
     // The driver freezes its device pattern (including builtin devices)
     // after building this plan. Bind it once on the first packed stamp.
     jac_slots: std::sync::OnceLock<JacobianSlots>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FivePins {
+    rows: [u32; 4],
+    len: u8,
+}
+
+impl FivePins {
+    fn bind(devices: &[OsdiBoundaryOwnership], boundaries: &[Vec<u32>]) -> Vec<Self> {
+        devices
+            .iter()
+            .enumerate()
+            .map(|(i, device)| {
+                let OsdiBoundaryOwnership::ClassB {
+                    block_id,
+                    local_rows,
+                } = device
+                else {
+                    return None;
+                };
+                let pins = &boundaries[*block_id];
+                if *block_id != i
+                    || local_rows.len() != 5 + pins.len()
+                    || !(1..=4).contains(&pins.len())
+                {
+                    return None;
+                }
+                let mut rows = [0; 4];
+                rows[..pins.len()].copy_from_slice(pins);
+                Some(Self {
+                    rows,
+                    len: pins.len() as u8,
+                })
+            })
+            .collect::<Option<_>>()
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -2283,7 +2324,10 @@ struct ChunkGather {
     // Lane, original block ID and private voltage count, in device order.
     blocks: Vec<(usize, usize, usize)>,
     stamps: scatter::PrivateScatter,
-    rows: Vec<Vec<u32>>,
+    // Compact slot bindings in callback order. A pure Class A chunk
+    // borrows the original reduced indices instead.
+    rows: Vec<u32>,
+    offsets: [usize; REDUCED_CHUNK + 1],
     len: usize,
 }
 
@@ -2309,10 +2353,10 @@ impl ChunkGather {
         gather.boundary.dedup();
         let index = |r: &u32| gather.boundary.binary_search(r).unwrap() as u32;
         gather.len = gather.boundary.len();
-        for device in devices {
-            gather.rows.push(match device {
+        for (lane, device) in devices.iter().enumerate() {
+            match device {
                 OsdiBoundaryOwnership::ClassA { red_rows, .. } => {
-                    red_rows.iter().map(index).collect()
+                    gather.rows.extend(red_rows.iter().map(index));
                 }
                 OsdiBoundaryOwnership::ClassB {
                     block_id,
@@ -2321,21 +2365,19 @@ impl ChunkGather {
                     let boundary = &boundaries[*block_id];
                     let ni = local_rows.len() - boundary.len();
                     let base = gather.len;
-                    gather.blocks.push((gather.rows.len(), *block_id, ni));
+                    gather.blocks.push((lane, *block_id, ni));
                     gather.len += ni;
-                    local_rows
-                        .iter()
-                        .map(|&r| {
-                            if r < ni {
-                                (base + r) as u32
-                            } else {
-                                index(&boundary[r - ni])
-                            }
-                        })
-                        .collect()
+                    gather.rows.extend(local_rows.iter().map(|&r| {
+                        if r < ni {
+                            (base + r) as u32
+                        } else {
+                            index(&boundary[r - ni])
+                        }
+                    }));
                 }
                 OsdiBoundaryOwnership::ClassC => unreachable!(),
-            });
+            }
+            gather.offsets[lane + 1] = gather.rows.len();
         }
         gather
     }
@@ -2430,6 +2472,22 @@ impl ReducedDevicePlan {
         let workers = workers_for(workers, outputs.len(), 64);
         let slopes = &scratch.physical.devices;
         let Some(jac) = jac else {
+            // A short residual stream fits on the caller. Consume packed
+            // rows in device order without launching another scatter wave.
+            if !scratch.scatter.five.is_empty()
+                && dispatch.is_none()
+                && (workers == 1 || outputs.len() <= REDUCED_CHUNK * crate::linear::INLINE_JOBS)
+            {
+                for (tile, pins) in scratch
+                    .scatter
+                    .five
+                    .iter()
+                    .zip(self.five.chunks(REDUCED_CHUNK))
+                {
+                    tile.add_rhs(pins, rhs);
+                }
+                return Ok(());
+            }
             if workers > 1 && rhs.len() > 32 {
                 if let Some(map) = self.jac_slots.get() {
                     let scatter = map.scatter.get_or_init(|| ReducedScatter::new(self, map));
@@ -2578,6 +2636,7 @@ impl ReducedDevicePlan {
                 n_red: 0,
                 boundaries: Vec::new(),
                 gathers: Vec::new(),
+                five: Vec::new(),
                 jac_slots: Default::default(),
             };
         };
@@ -2647,6 +2706,7 @@ impl ReducedDevicePlan {
                 && gathers.iter().all(|g| u32::try_from(g.len).is_ok())
                 && u32::try_from(n_red).is_ok()
                 && u32::try_from(blocks.len()).is_ok(),
+            five: FivePins::bind(&devices, &boundaries),
             devices,
             n_red,
             boundaries,
@@ -2656,9 +2716,10 @@ impl ReducedDevicePlan {
     }
 
     fn binding(&self, i: usize) -> &[u32] {
-        let rows = &self.gathers[i / REDUCED_CHUNK].rows;
-        if !rows.is_empty() {
-            &rows[i % REDUCED_CHUNK]
+        let gather = &self.gathers[i / REDUCED_CHUNK];
+        if !gather.rows.is_empty() {
+            let j = i % REDUCED_CHUNK;
+            &gather.rows[gather.offsets[j]..gather.offsets[j + 1]]
         } else if let OsdiBoundaryOwnership::ClassA { red_rows, .. } = &self.devices[i] {
             red_rows
         } else {
@@ -2730,6 +2791,24 @@ pub(super) struct PrivateStep<'a> {
     pub(super) sources: &'a [f64],
 }
 
+impl PrivateStep<'_> {
+    #[inline]
+    fn validate(&self, ni: usize, n: usize) -> Result<()> {
+        if n > DENSE_MAX
+            || self.x.len() != ni
+            || self.sources.len() != ni
+            || self.g_ii.len() != ni * ni
+            || self.c_ii.len() != ni * ni
+        {
+            return Err(error("invalid private OSDI dimensions"));
+        }
+        if !all_finite(self.x) {
+            return Err(error("nonfinite private OSDI voltage"));
+        }
+        Ok(())
+    }
+}
+
 // All lane offsets and augmented matrix slots fit the packed u16 indices.
 const _: () = assert!(REDUCED_CHUNK * DENSE_MAX * DENSE_MAX <= u16::MAX as usize);
 
@@ -2741,6 +2820,7 @@ struct PassiveChunk {
     key: Option<(u64, u64)>,
     revision: u64,
     offsets: [u16; REDUCED_CHUNK],
+    zero_rc: u16,
     combined: Vec<f64>,
     // Only standalone callers need a bitwise witness at the input boundary.
     unbound: Vec<f64>,
@@ -2750,11 +2830,42 @@ struct PrivateMatrix<'a> {
     x: &'a [f64],
     sources: &'a [f64],
     rc: &'a [f64],
+    zero_rc: bool,
     stamps: &'a [[u16; 2]],
     revision: u64,
 }
 
 impl PassiveChunk {
+    // The circuit driver owns an immutable bank. Standalone callers can
+    // modify even a same-address matrix, including the sign of a zero.
+    fn matches<'a>(
+        &self,
+        blocks: impl Iterator<Item = (usize, &'a PrivateStep<'a>)>,
+        generation: u64,
+        k: f64,
+        fixed: bool,
+    ) -> bool {
+        if self.key != Some((generation, k.to_bits())) || fixed != self.unbound.is_empty() {
+            return false;
+        }
+        if fixed {
+            return true;
+        }
+        let mut stored = self.unbound.as_slice();
+        for (_, b) in blocks {
+            for values in [b.g_ii, b.c_ii] {
+                let Some((old, tail)) = stored.split_at_checked(values.len()) else {
+                    return false;
+                };
+                if !crate::sparse_lu::same_stamp(old, values) {
+                    return false;
+                }
+                stored = tail;
+            }
+        }
+        stored.is_empty()
+    }
+
     fn prepare<'a>(
         &mut self,
         blocks: impl Iterator<Item = (usize, &'a PrivateStep<'a>)> + Clone,
@@ -2762,39 +2873,30 @@ impl PassiveChunk {
         k: f64,
         fixed: bool,
     ) -> bool {
-        let key = (generation, k.to_bits());
-        if self.key == Some(key) && fixed == self.unbound.is_empty() {
-            if fixed {
-                return true;
-            }
-            let mut stored = self.unbound.as_slice();
-            if blocks.clone().all(|(_, b)| {
-                [b.g_ii, b.c_ii].into_iter().all(|values| {
-                    let Some((old, tail)) = stored.split_at_checked(values.len()) else {
-                        return false;
-                    };
-                    stored = tail;
-                    crate::sparse_lu::same_stamp(old, values)
-                })
-            }) && stored.is_empty()
-            {
-                return true;
-            }
+        if self.matches(blocks.clone(), generation, k, fixed) {
+            return true;
         }
         // One contiguous row-major slab per callback, in descriptor order.
         self.invalidate_factors();
         self.combined.clear();
         self.unbound.clear();
+        self.zero_rc = 0;
         for (j, b) in blocks {
             self.offsets[j] = self.combined.len() as u16;
             self.combined
                 .extend(b.g_ii.iter().zip(b.c_ii).map(|(&g, &c)| g + k * c));
+            if self.combined[usize::from(self.offsets[j])..]
+                .iter()
+                .all(|v| v.to_bits() == 0)
+            {
+                self.zero_rc |= 1 << j;
+            }
             if !fixed {
                 self.unbound.extend_from_slice(b.g_ii);
                 self.unbound.extend_from_slice(b.c_ii);
             }
         }
-        self.key = Some(key);
+        self.key = Some((generation, k.to_bits()));
         false
     }
 
@@ -2812,6 +2914,7 @@ impl PassiveChunk {
             x: b.x,
             sources: b.sources,
             rc: &self.combined[start..start + b.g_ii.len()],
+            zero_rc: self.zero_rc & (1 << j) != 0,
             stamps: &[],
             revision: self.revision,
         }
@@ -2841,6 +2944,7 @@ struct ReducedSummary {
     private_norm: f64,
     // Bit j marks an exact active Jacobian hit in this chunk.
     frozen_mask: u16,
+    hits: u64,
     #[cfg(test)]
     rhs_mask: u16,
 }
@@ -2853,6 +2957,7 @@ impl Default for ReducedSummary {
             bound_step: f64::INFINITY,
             private_norm: 0.,
             frozen_mask: 0,
+            hits: 0,
             #[cfg(test)]
             rhs_mask: 0,
         }
@@ -2886,7 +2991,7 @@ struct ReducedOutput {
     private_norm: f64,
     limit_correction: bool,
     // Pivot column -> original block interior offset.
-    permutation: Vec<usize>,
+    permutation: ColumnOrder,
     last_k_bits: u64,
     last_affine: Option<Arc<Anchor>>,
     native_jac: bool,
@@ -2896,6 +3001,28 @@ struct ReducedOutput {
     // Zero retires the active factor after an affine replacement.
     active_revision: u64,
     cache: Option<Box<PrivateCache>>,
+}
+
+// Interior columns have the same size bound as the pivot rows. Keep
+// both orders with the factors so recovery never chases a second allocation.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ColumnOrder {
+    order: [u8; DENSE_MAX],
+    len: usize,
+}
+
+impl ColumnOrder {
+    fn identity(len: usize) -> Self {
+        debug_assert!(len <= DENSE_MAX);
+        Self {
+            order: std::array::from_fn(|i| i as u8),
+            len,
+        }
+    }
+
+    fn columns(&self) -> &[u8] {
+        &self.order[..self.len]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3651,19 +3778,37 @@ impl PrivateMatrix<'_> {
         let sources: &[f64; NI] = self.sources.try_into().unwrap();
         let rc: &[[f64; NI]; NI] = self.rc.as_chunks::<NI>().0.try_into().unwrap();
         let mut rhs = [0.; N];
-        for i in 0..NI {
-            let mut v = sources[i];
-            for (a, x) in rc[i].iter().zip(x) {
-                v -= a * x;
+        // Pure device interiors have no passive stamp or history. With
+        // validated finite voltages, +0 minus either signed zero stays +0.
+        // A negative-zero source still needs the ordered subtractions.
+        if !self.zero_rc || sources.iter().any(|v| v.to_bits() != 0) {
+            for i in 0..NI {
+                let mut v = sources[i];
+                for (a, x) in rc[i].iter().zip(x) {
+                    v -= a * x;
+                }
+                rhs[i] = v;
             }
-            rhs[i] = v;
         }
-        for (i, &row) in rows.iter().enumerate() {
-            rhs[row] += out.delta_rhs(i, k);
+        let rows: &[usize; N] = rows.try_into().unwrap();
+        if let ReducedValues::Active(active) = out {
+            // Check the compact shape once. Assemble in the original slot
+            // order, including the two limiter subtractions on every row.
+            let f = &active.f[..N];
+            let q = &active.q[..N];
+            let lr = &active.lim_rhs_resist[..N];
+            let lq = &active.lim_rhs_react[..N];
+            for i in 0..N {
+                rhs[rows[i]] += (lr[i] - f[i]) + k * (lq[i] - q[i]);
+            }
+        } else {
+            for (i, &row) in rows.iter().enumerate() {
+                rhs[row] += out.delta_rhs(i, k);
+            }
         }
         dst.private_norm = rhs[..NI].iter().fold(0_f64, |m, v| m.max(v.abs()));
         if replay {
-            if dst.permutation.len() != NI || dst.local.len() != N * width {
+            if dst.permutation.len != NI || dst.local.len() != N * width {
                 return Err(error("missing frozen private OSDI factors"));
             }
             let local = &mut dst.local[..N * width];
@@ -3683,14 +3828,19 @@ impl PrivateMatrix<'_> {
             return Ok(());
         }
 
-        dst.local.clear();
         dst.local.resize(N * width, 0.);
         let local = &mut dst.local[..N * width];
-        for i in 0..NI {
-            local[width * i..width * i + NI].copy_from_slice(&rc[i]);
-        }
+        // The RC square and the correction column are overwritten below.
+        // Only the remaining Jacobian slots need a positive-zero seed.
         for i in 0..N {
-            local[width * i + N] = rhs[i];
+            let row = &mut local[width * i..][..width];
+            if i < NI {
+                row[..NI].copy_from_slice(&rc[i]);
+                row[NI..N].fill(0.);
+            } else {
+                row[..N].fill(0.);
+            }
+            row[N] = rhs[i];
         }
         self.add_jacobian(rows, k, out, local, slopes);
         dst.eliminate(NI, N)
@@ -3710,7 +3860,7 @@ impl PrivateMatrix<'_> {
         let ni = self.x.len();
         let width = n + 1;
         if replay {
-            if local.len() != n * width || dst.permutation.len() != ni {
+            if local.len() != n * width || dst.permutation.len != ni {
                 return Err(error("missing frozen private OSDI factors"));
             }
             for row in local.chunks_exact_mut(width).skip(ni) {
@@ -3808,7 +3958,7 @@ impl PrivateMatrix<'_> {
 impl ReducedOutput {
     // Read the augmented rows in place. The RHS is the one from the latest
     // assembly, including residual-only updates to otherwise frozen factors.
-    #[inline]
+    #[inline(always)]
     fn expand_five<const WIDTH: usize>(
         &self,
         pins: &[u32],
@@ -3816,6 +3966,9 @@ impl ReducedOutput {
         dx: &mut [f64],
     ) -> Result<()> {
         debug_assert_eq!(WIDTH, pins.len() + 6);
+        if self.local.len() != WIDTH * (WIDTH - 1) || self.permutation.len != 5 {
+            return Err(error("invalid private OSDI factors"));
+        }
         let [a, b, c, d, e, ..] = self.local.as_chunks::<WIDTH>().0 else {
             return Err(error("invalid private OSDI factors"));
         };
@@ -3841,12 +3994,12 @@ impl ReducedOutput {
         if !all_finite(&[x0, x1, x2, x3, x4]) {
             return Err(error("nonfinite private OSDI correction"));
         }
-        let cols = &self.permutation;
-        dx[cols[0]] = x0;
-        dx[cols[1]] = x1;
-        dx[cols[2]] = x2;
-        dx[cols[3]] = x3;
-        dx[cols[4]] = x4;
+        let cols = &self.permutation.order;
+        dx[cols[0] as usize] = x0;
+        dx[cols[1] as usize] = x1;
+        dx[cols[2] as usize] = x2;
+        dx[cols[3] as usize] = x3;
+        dx[cols[4] as usize] = x4;
         Ok(())
     }
 
@@ -3894,7 +4047,7 @@ impl ReducedOutput {
                 first.swap_with_slice(&mut rest[..width]);
             }
             if swap_columns {
-                self.permutation.swap(0, 1);
+                self.permutation.order.swap(0, 1);
                 for row in local.chunks_exact_mut(width) {
                     row.swap(0, 1);
                 }
@@ -3925,8 +4078,7 @@ impl ReducedOutput {
 
     fn eliminate(&mut self, ni: usize, n: usize) -> Result<()> {
         let width = n + 1;
-        self.permutation.clear();
-        self.permutation.extend(0..ni);
+        self.permutation = ColumnOrder::identity(ni);
         match ni {
             1 | 2 => self.eliminate_small(ni, width),
             3 => self.eliminate_fixed::<3>(width),
@@ -3949,7 +4101,7 @@ impl ReducedOutput {
     #[inline(always)]
     fn eliminate_fixed<const NI: usize>(&mut self, width: usize) -> Result<()> {
         let local = &mut self.local[..(width - 1) * width];
-        let cols = &mut self.permutation[..NI];
+        let cols = &mut self.permutation.order[..NI];
         let mut storage = [0.; 25];
         let bounds = &mut storage[..NI * NI];
         for (i, row) in bounds.as_chunks_mut::<NI>().0.iter_mut().enumerate() {
@@ -3979,7 +4131,7 @@ impl ReducedOutput {
     fn rook_step(
         local: &mut [f64],
         bounds: &mut [f64],
-        permutation: &mut [usize],
+        permutation: &mut [u8],
         width: usize,
         ni: usize,
         p: usize,
@@ -4062,7 +4214,7 @@ impl ReducedOutput {
             }
         }
         for p in 0..ni {
-            let pivot = Self::rook_step(local, bounds, &mut self.permutation, width, ni, p)?;
+            let pivot = Self::rook_step(local, bounds, &mut self.permutation.order, width, ni, p)?;
             self.pivots[p] = pivot;
         }
         if !all_finite(local) {
@@ -4086,7 +4238,7 @@ pub(super) struct ReducedPhysical {
 struct DeviceSlopes {
     probe: Option<Box<ProbeAnchor>>,
     combined: Vec<f64>,
-    roundoff: Option<Box<Roundoff>>,
+    roundoff: Option<Roundoff>,
 }
 
 struct Roundoff {
@@ -4107,11 +4259,11 @@ impl ReducedPhysical {
         self.devices[stamp.device] = DeviceSlopes {
             probe: None,
             combined: stamp.jr,
-            roundoff: Some(Box::new(Roundoff {
+            roundoff: Some(Roundoff {
                 workspace: stamp.jq,
                 affine: None,
                 stamp: Default::default(),
-            })),
+            }),
         };
     }
 }
@@ -4737,6 +4889,28 @@ impl ReducedDevicePlan {
             return Err(error("invalid reduced OSDI correction"));
         }
         let base = offsets[range.start];
+        if !self.five.is_empty() {
+            let slots = &scratch.outputs[range.clone()];
+            let pins = &self.five[range.clone()];
+            let (blocks, tail) = private_dx_out.as_chunks_mut::<5>();
+            if !tail.is_empty() || blocks.len() != slots.len() {
+                return Err(error("missing private OSDI correction block"));
+            }
+            // Validate every split, including the last, before relying on
+            // the one-to-one binding between factors and output chunks.
+            for (i, ((saved, pins), dx)) in slots.iter().zip(pins).zip(blocks).enumerate() {
+                if offsets[range.start + i + 1] != base + (i + 1) * 5 {
+                    return Err(error("missing private OSDI correction block"));
+                }
+                match pins.len {
+                    1 => saved.expand_five::<7>(&pins.rows[..1], dx_red, dx),
+                    2 => saved.expand_five::<8>(&pins.rows[..2], dx_red, dx),
+                    3 => saved.expand_five::<9>(&pins.rows[..3], dx_red, dx),
+                    _ => saved.expand_five::<10>(&pins.rows, dx_red, dx),
+                }?;
+            }
+            return Ok(());
+        }
         for (device, saved) in self.devices[range.clone()]
             .iter()
             .zip(&scratch.outputs[range])
@@ -4756,7 +4930,7 @@ impl ReducedDevicePlan {
                 .get_mut(start..offsets[block_id + 1] - base)
                 .filter(|dx| dx.len() == ni)
                 .ok_or_else(|| error("missing private OSDI correction block"))?;
-            let cols = &saved.permutation;
+            let cols = saved.permutation.columns();
             if cols.len() != ni || saved.local.len() != n * (n + 1) {
                 return Err(error("invalid private OSDI factors"));
             }
@@ -4772,8 +4946,8 @@ impl ReducedDevicePlan {
                 1 => dx[0] = reduced_rhs(row(0)) / row(0)[0],
                 2 => {
                     let second = reduced_rhs(row(1)) / row(1)[1];
-                    dx[cols[1]] = second;
-                    dx[cols[0]] = (reduced_rhs(row(0)) - row(0)[1] * second) / row(0)[0];
+                    dx[cols[1] as usize] = second;
+                    dx[cols[0] as usize] = (reduced_rhs(row(0)) - row(0)[1] * second) / row(0)[0];
                 }
                 5 if (1..=4).contains(&boundary.len()) => {
                     match boundary.len() {
@@ -4789,9 +4963,9 @@ impl ReducedDevicePlan {
                         let row = row(i);
                         let mut rhs = reduced_rhs(row);
                         for j in i + 1..ni {
-                            rhs -= row[j] * dx[cols[j]];
+                            rhs -= row[j] * dx[cols[j] as usize];
                         }
-                        dx[cols[i]] = rhs / row[i];
+                        dx[cols[i] as usize] = rhs / row[i];
                     }
                 }
             }
@@ -4889,30 +5063,34 @@ impl ReducedDevicePlan {
         let mut voltage_len = 0;
         for (i, gather) in self.gathers.iter().enumerate() {
             voltage_len += gather.len;
-            for &(_, id, ni) in &gather.blocks {
-                let block = step
-                    .private
-                    .get(id)
-                    .and_then(Option::as_ref)
-                    .ok_or_else(|| error("missing private OSDI block"))?;
-                if ni + self.boundaries[id].len() > DENSE_MAX
-                    || block.x.len() != ni
-                    || block.sources.len() != ni
-                    || block.g_ii.len() != ni * ni
-                    || block.c_ii.len() != ni * ni
-                {
-                    return Err(error("invalid private OSDI dimensions"));
+            let missing = || error("missing private OSDI block");
+            if self.five.is_empty() {
+                for &(_, id, ni) in &gather.blocks {
+                    let block = step
+                        .private
+                        .get(id)
+                        .and_then(Option::as_ref)
+                        .ok_or_else(missing)?;
+                    block.validate(ni, ni + self.boundaries[id].len())?;
                 }
-                if !all_finite(block.x) {
-                    return Err(error("nonfinite private OSDI voltage"));
+            } else {
+                // FivePins already proved the ordering and the bound on n.
+                // Still validate every supplied slice before any callback.
+                let first = i * REDUCED_CHUNK;
+                let chunk = step
+                    .private
+                    .get(first..first + gather.blocks.len())
+                    .ok_or_else(missing)?;
+                for block in chunk {
+                    block.as_ref().ok_or_else(missing)?.validate(5, 9)?;
                 }
             }
             // A residual must use the previous chord. Reject changed inputs
             // before any worker can advance a limiter in another chunk.
             if !need_jacobian
                 && !gather.blocks.is_empty()
-                && !scratch.passives.get_mut(i).is_some_and(|slab| {
-                    slab.prepare(blocks(i), passive_generation, step.k, fixed_passives)
+                && !scratch.passives.get(i).is_some_and(|slab| {
+                    slab.matches(blocks(i), passive_generation, step.k, fixed_passives)
                 })
             {
                 return Err(error("missing frozen private OSDI factors"));
@@ -5070,6 +5248,11 @@ impl ReducedDevicePlan {
             .passives
             .resize_with(self.gathers.len(), PassiveChunk::default);
         let mut passives = scratch.passives.iter_mut();
+        scratch.scatter.five.resize_with(
+            self.five.len().div_ceil(REDUCED_CHUNK),
+            scatter::FiveTile::default,
+        );
+        let mut tiles = scratch.scatter.five.iter_mut();
         let mut counters = arenas
             .bsim4_lanes
             .as_deref_mut()
@@ -5141,6 +5324,7 @@ impl ReducedDevicePlan {
                 (
                     i * chunk,
                     passives.next().unwrap(),
+                    tiles.next(),
                     pass.and_then(|p| counters.next().map(|c| (c, p))),
                     if save_misses {
                         let state = history.next().unwrap();
@@ -5169,7 +5353,6 @@ impl ReducedDevicePlan {
         // Only fatal callbacks participate in the pool's first-error
         // selection. Keep the earliest fallback separately in device order.
         let fallback = Mutex::new(None);
-        let hits = std::sync::atomic::AtomicU64::new(0);
         let dispatch = MEASURE.then(Instant::now);
         let result = eval_jobs(
             jobs,
@@ -5177,6 +5360,7 @@ impl ReducedDevicePlan {
             |(
                 first,
                 passives,
+                tile,
                 counter,
                 history,
                 tangents,
@@ -5243,9 +5427,7 @@ impl ReducedDevicePlan {
                 if let Some(start) = start {
                     observation.unwrap().span = Some((start, Instant::now()));
                 }
-                if local_hits != 0 {
-                    hits.fetch_add(local_hits, std::sync::atomic::Ordering::Relaxed);
-                }
+                summary.hits = local_hits;
                 if let Err(err) = result {
                     if is_fatal_osdi_error(&err) {
                         return Err(err);
@@ -5254,6 +5436,13 @@ impl ReducedDevicePlan {
                     if saved.as_ref().is_none_or(|(index, _)| first < *index) {
                         *saved = Some((first, err));
                     }
+                } else if let Some(tile) = tile {
+                    let refresh = if need_jacobian {
+                        !summary.frozen_mask
+                    } else {
+                        0
+                    };
+                    tile.collect(dst, &self.five[first..], refresh);
                 }
                 Ok(())
             },
@@ -5269,7 +5458,15 @@ impl ReducedDevicePlan {
             );
         }
         let fallback = fallback.into_inner().unwrap();
-        let hits = hits.into_inner();
+        let hits = if tangent_stats.is_some() || probe_stats.is_some() || bypass.is_some() {
+            scratch
+                .summaries
+                .iter_mut()
+                .map(|s| std::mem::take(&mut s.hits))
+                .sum::<u64>()
+        } else {
+            0
+        };
         scratch.probe_anchor_hits = 0;
         scratch.probe_anchor_misses = 0;
         if let Some((stats, profile)) = tangent_stats {
@@ -6364,17 +6561,27 @@ impl Arenas {
     }
 
     fn refresh(&mut self, images: &mut [ArenaImage]) -> Result<()> {
-        let lanes = self.history_workers(images);
+        // Even a small limiter image touches a separate arena per device.
+        // On large BSIM4 banks reuse the evaluation workers for these
+        // ordered, disjoint refreshes. Initial capture keeps its witness.
+        let (lanes, grain) = if self.small_state_bank && self.bsim4_preset != 0 {
+            (
+                workers_for(self.workers, images.len(), JOB),
+                4 * REDUCED_CHUNK,
+            )
+        } else {
+            (self.history_workers(images), JOB)
+        };
         if lanes == 1 {
             for (i, image) in images {
                 self.devices[*i].snapshot_states_into(image);
             }
             return Ok(());
         }
-        let jobs = arena_jobs(&mut self.devices, images.chunks_mut(JOB), |slots| {
+        let jobs = arena_jobs(&mut self.devices, images.chunks_mut(grain), |slots| {
             slots.last().unwrap().0
         });
-        parallel_jobs(jobs, lanes, |(offset, devices, slots)| {
+        sticky_jobs(jobs, lanes, |(offset, devices, slots)| {
             for (i, image) in slots {
                 devices[*i - offset].snapshot_states_into(image);
             }
@@ -7599,7 +7806,9 @@ impl StrictDevice {
         info.version == zams_osdi::AbiVersion::V0_4
             && info.name == "bsim4_ecl"
             && !info.uses_abstime
-            && tail.take(4).eq(["corl_mode", "corl_tau", "corl_g", "corl_d"])
+            && tail
+                .take(4)
+                .eq(["corl_mode", "corl_tau", "corl_g", "corl_d"])
     }
 
     // Only the configured toolchain can attest to the adapter's state layout.
@@ -10219,18 +10428,8 @@ impl Native {
         if taylor {
             taylor_slots = Some(arenas.strict.as_mut_slice());
         } else if capture || replay {
-            if capture {
-                // Colored scatter exposes outputs in the worker callback,
-                // after the input state buffer has already been swapped.
-                let lanes = eval_workers(self.workers, self.devices.len());
-                let jobs = arenas
-                    .strict
-                    .chunks_mut(scatter::EVAL_DEVICES)
-                    .zip(arenas.devices.chunks_mut(scatter::EVAL_DEVICES));
-                eval_jobs(jobs, lanes, |(slots, devices)| {
-                    StrictDevice::begin_chunk(slots, devices);
-                    Ok(())
-                })?;
+            if capture && !colored {
+                StrictDevice::begin_chunk(&mut arenas.strict, &arenas.devices);
             }
             slab = Some(BypassSlice::Strict(&mut arenas.strict));
         }
@@ -10802,7 +11001,12 @@ mod tests {
         assert_eq!(flags(&arenas), native);
         // The SAMPLE charge at the DC point uses the same exact law.
         assert_eq!(
-            stamp_flags(EvalMode::SAMPLE, arenas.bsim4_preset, arenas.exact(false), false),
+            stamp_flags(
+                EvalMode::SAMPLE,
+                arenas.bsim4_preset,
+                arenas.exact(false),
+                false
+            ),
             abi::ANALYSIS_TRAN
         );
         arenas.exact_step = false;
@@ -12161,6 +12365,7 @@ mod tests {
             n_red: N,
             boundaries: Vec::new(),
             gathers: Vec::new(),
+            five: Vec::new(),
             jac_slots: Default::default(),
         };
         let mut outputs = Vec::new();
@@ -13741,6 +13946,7 @@ mod tests {
                     5 => probe.mode.analysis = Analysis::Dc,
                     _ => {}
                 }
+                let revision = scratch.passives[0].revision;
                 let result = plan.evaluate_and_stamp_reduced(
                     &mut *arenas,
                     &mut scratch,
@@ -13748,6 +13954,7 @@ mod tests {
                     None,
                     &mut [0.],
                 );
+                assert_eq!(scratch.passives[0].revision, revision);
                 if change == 0 {
                     result?;
                 } else {
@@ -13909,7 +14116,7 @@ mod tests {
                     let norm = (0..ni).fold(0_f64, |m, i| m.max(local[i * width + n].abs()));
                     let mut cold = ReducedOutput {
                         local,
-                        permutation: (0..ni).collect(),
+                        permutation: ColumnOrder::identity(ni),
                         ..Default::default()
                     };
                     cold.eliminate_general(ni, n)?;
@@ -13946,7 +14153,7 @@ mod tests {
                 };
                 let mut reference = ReducedOutput {
                     local,
-                    permutation: (0..ni).collect(),
+                    permutation: ColumnOrder::identity(ni),
                     ..Default::default()
                 };
                 let status = fast.eliminate(ni, n);
@@ -13957,6 +14164,154 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn five_row_tiles_match_scalar_scatter_and_partitioned_expansion() -> Result<()> {
+        // All four terminal counts, a partial callback and nonzero worker
+        // offsets. Tied rails are sensitive to both order and signed zero.
+        const COUNT: usize = 257;
+        const N: usize = 41;
+        let boundaries: Vec<_> = (0..COUNT)
+            .map(|d| {
+                (0..=d % 4)
+                    .map(|p| {
+                        if p == 0 {
+                            0
+                        } else {
+                            (1 + (d + p) % (N - 1)) as u32
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let devices: Vec<_> = boundaries
+            .iter()
+            .enumerate()
+            .map(|(block_id, pins)| OsdiBoundaryOwnership::ClassB {
+                block_id,
+                local_rows: (0..5 + pins.len()).collect(),
+            })
+            .collect();
+        let mut plan = ReducedDevicePlan {
+            five: FivePins::bind(&devices, &boundaries),
+            devices,
+            boundaries,
+            n_red: N,
+            eligible_for_reduced_newton: true,
+            gathers: Vec::new(),
+            jac_slots: Default::default(),
+        };
+        assert_eq!(plan.five.len(), COUNT);
+        let mut jac = Matrix::new(N);
+        let mut bank = ReducedScratch::default();
+        let mut outputs = Vec::new();
+        for (d, pins) in plan.boundaries.iter().enumerate() {
+            for &r in pins {
+                for &c in pins {
+                    jac.add(r as usize, c as usize, 1.);
+                }
+            }
+            let n = 5 + pins.len();
+            let mut slot = ReducedOutput {
+                local: (0..n * (n + 1))
+                    .map(|j| [1e16, -0., 1., -1e16, 3.][(j + d) % 5])
+                    .collect(),
+                permutation: ColumnOrder::identity(5),
+                ..Default::default()
+            };
+            slot.permutation.order.swap(0, d % 5);
+            for (i, row) in slot.local.chunks_exact_mut(n + 1).take(5).enumerate() {
+                row[i] = (i + 1) as f64;
+            }
+            outputs.push(slot);
+        }
+        jac.freeze();
+        let mut expected = jac.clone();
+        bank.physical
+            .devices
+            .resize_with(COUNT, DeviceSlopes::default);
+        bank.summaries
+            .resize(COUNT.div_ceil(REDUCED_CHUNK), ReducedSummary::default());
+        bank.scatter
+            .five
+            .resize_with(bank.summaries.len(), scatter::FiveTile::default);
+        for (workers, matrix, frozen) in [
+            (1, true, false),
+            (4, false, false),
+            (8, true, true),
+            (20, true, false),
+        ] {
+            for (d, (out, pins)) in outputs.iter_mut().zip(&plan.five).enumerate() {
+                let width = pins.len as usize + 6;
+                for row in out.local.chunks_exact_mut(width).skip(5) {
+                    row[width - 1] = [1e16, 1., -1e16, -0.][(d + workers) % 4];
+                    if matrix && !frozen {
+                        row[5] = [1e16, 1., -1e16, -0.][(d + workers) % 4];
+                    }
+                }
+            }
+            for (j, (tile, summary)) in bank
+                .scatter
+                .five
+                .iter_mut()
+                .zip(&mut bank.summaries)
+                .enumerate()
+            {
+                let first = j * REDUCED_CHUNK;
+                summary.frozen_mask = if frozen { u16::MAX } else { 0 };
+                let end = (first + REDUCED_CHUNK).min(COUNT);
+                tile.collect(
+                    &outputs[first..end],
+                    &plan.five[first..],
+                    if matrix { !summary.frozen_mask } else { 0 },
+                );
+            }
+            for (_, v) in jac.entries_mut().iter_mut().chain(expected.entries_mut()) {
+                *v = -0.;
+            }
+            let mut rhs = [-0.; N];
+            let mut reference = rhs;
+            plan.scatter_reduced::<true>(
+                &outputs,
+                &bank.physical.devices,
+                &mut reference,
+                |r, c, v| {
+                    if matrix {
+                        expected.add(r as usize, c as usize, v);
+                    }
+                },
+            );
+            plan.stamp_reduced(
+                &outputs,
+                &mut bank,
+                &mut rhs,
+                matrix.then_some(&mut jac),
+                workers,
+                1.,
+                None,
+            )?;
+            assert!(same_state(&reference, &rhs));
+            assert!(jac.value_bits().eq(expected.value_bits()));
+        }
+        bank.outputs = outputs;
+        let offsets: Vec<_> = (0..=COUNT).map(|d| 5 * d).collect();
+        let red = [0.125; N];
+        let mut dx = vec![0.; 5 * COUNT];
+        for range in [0..129, 129..COUNT] {
+            let part = &mut dx[offsets[range.start]..offsets[range.end]];
+            plan.expand_private_range(&bank, &red, range, &offsets, part)?;
+        }
+        let mut bad = offsets.clone();
+        bad[128] -= 1;
+        assert!(plan
+            .expand_private_range(&bank, &red, 0..COUNT, &bad, &mut vec![0.; dx.len()])
+            .is_err());
+        plan.five.clear();
+        let mut reference = vec![0.; dx.len()];
+        plan.expand_private_range(&bank, &red, 0..COUNT, &offsets, &mut reference)?;
+        assert!(same_state(&reference, &dx));
+        Ok(())
     }
 
     #[test]
@@ -13979,6 +14334,7 @@ mod tests {
                 n_red: nb,
                 boundaries: vec![boundary.clone()],
                 gathers: Vec::new(),
+                five: Vec::new(),
                 jac_slots: Default::default(),
             };
             let red: Vec<_> = (0..nb).map(|_| sample()).collect();
@@ -14007,7 +14363,7 @@ mod tests {
                 };
                 let mut reference = ReducedOutput {
                     local,
-                    permutation: (0..5).collect(),
+                    permutation: ColumnOrder::identity(5),
                     ..Default::default()
                 };
                 let status = fast.eliminate(5, n);
@@ -14027,9 +14383,9 @@ mod tests {
                         rhs -= v * red[r as usize];
                     }
                     for j in i + 1..5 {
-                        rhs -= row[j] * expected[reference.permutation[j]];
+                        rhs -= row[j] * expected[reference.permutation.order[j] as usize];
                     }
-                    expected[reference.permutation[i]] = rhs / row[i];
+                    expected[reference.permutation.order[i] as usize] = rhs / row[i];
                 }
                 if nb == 4 {
                     let mut dx = [0.; 5];
@@ -14718,7 +15074,7 @@ mod tests {
             );
             step.assemble::<false>(&rows, 1., &out, &mut cached, &mut slopes, false)?;
             assert_eq!(cached.pivots[0], 4);
-            assert_eq!(cached.permutation[0], 4);
+            assert_eq!(cached.permutation.order[0], 4);
             let mut cold = ReducedOutput::default();
             step.assemble::<false>(&rows, 1., &out, &mut cold, &mut slopes, false)?;
             assert_eq!(cached.permutation, cold.permutation);
@@ -14738,6 +15094,7 @@ mod tests {
             n_red: 1,
             boundaries: vec![vec![0]],
             gathers: Vec::new(),
+            five: Vec::new(),
             jac_slots: Default::default(),
         };
         // Column 1's original maximum is 100. The tiny independent
@@ -14750,7 +15107,7 @@ mod tests {
             ..Default::default()
         };
         saved.eliminate(2, 3)?;
-        assert_eq!(saved.permutation, [1, 0]);
+        assert_eq!(saved.permutation.columns(), [1, 0]);
         let scratch = ReducedScratch {
             outputs: vec![saved],
             ..Default::default()
