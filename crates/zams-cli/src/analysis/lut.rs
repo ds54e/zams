@@ -128,6 +128,9 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
         let [e] = candidates.as_slice() else {
             return Err(Exit::Usage.error("select one MOS with --instance"));
         };
+        if deck.builtin_bsim4_instance(e) {
+            return Err("BSIM4 device LUT requires bsim4_ecl.osdi".into());
+        }
         let index = native.iter().position(|d| d.name == e.name);
         let polarity = op::model_polarity(&deck, e);
         let attr = |key: &str| -> Result<Option<f64>> {

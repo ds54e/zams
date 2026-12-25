@@ -1238,6 +1238,11 @@ impl Bins {
                     router.bin_bindings += 1;
                 }
                 let bin = &frame.table.bins[name];
+                if frame.scope.local_tnom {
+                    router
+                        .probe_tnom
+                        .insert(frame.scope.name(name), frame.scope.tnom);
+                }
                 let bounds = *frame.bounds(bin);
                 let functions = frame.functions.as_ref().filter(|_| bin.card.body.is_some());
                 let compiled = if reference || functions.is_some() {

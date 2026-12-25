@@ -44,7 +44,7 @@ fn row_name(r: &Residual, parts: &[Part]) -> (String, &'static str) {
         RowId::OsdiInternal { instance, local } => {
             let name = parts
                 .iter()
-                .find(|p| p.native == Some(*instance))
+                .find(|p| p.osdi() == Some(*instance))
                 .map_or("native", |p| p.name);
             (format!("{name}.{local}"), "internal")
         }
@@ -104,7 +104,7 @@ pub(super) fn publish(deck: &LoadedDeck, c: Option<&Circuit>, err: Option<String
             let pin = match &r.row {
                 RowId::Node(node) => p.pins.iter().position(|v| v == node),
                 RowId::Branch(name) => (name == p.name).then_some(0),
-                RowId::OsdiInternal { instance, .. } => (p.native == Some(*instance)).then_some(0),
+                RowId::OsdiInternal { instance, .. } => (p.osdi() == Some(*instance)).then_some(0),
                 RowId::Storage(_) => None,
             };
             if let Some(j) = pin {

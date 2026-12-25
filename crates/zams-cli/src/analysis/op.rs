@@ -240,7 +240,7 @@ impl MosProbe {
             1.
         };
         Ok(Self {
-            local: deck.mos1_probe(e)?,
+            local: deck.mos_probe(e)?,
             pins: mos.terminals,
             sign,
             threshold: mos.vth,
@@ -309,7 +309,7 @@ fn mos_region(c: &Circuit, index: usize, x: &[f64], polarity: f64) -> Result<f64
         .ok_or_else(|| "region requires vdsat or vsat".into())
 }
 
-pub(super) fn model_polarity(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> f64 {
+pub(crate) fn model_polarity(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> f64 {
     let model = &deck.models[&e.args[0]];
     let default = if model.model_type.contains("pmos") {
         -1.
@@ -573,6 +573,11 @@ impl Signals {
             let key = deck.element_name(device)?;
             let indexed = DeviceIndex::get(deck, c, key);
             if let Some((e, None)) = indexed.filter(|(e, _)| e.kind == 'm') {
+                if deck.builtin_bsim4_instance(e) {
+                    return Err(
+                        format!("BSIM4 device probe {label} requires bsim4_ecl.osdi").into(),
+                    );
+                }
                 return self.bind_mos1(deck, c, e, param, &observable);
             }
             if let Some((e, Some(index))) = indexed {
@@ -997,19 +1002,29 @@ pub(super) fn table(
         .enumerate()
         .filter(|(_, e)| selected.is_none_or(|s| e.name.eq_ignore_ascii_case(s)))
         .peekable();
-    if instances.peek().is_none() && command == "op" && !device_table {
+    // Built-in BSIM4 has no descriptor table. Default to the ordinary
+    // electrical probes, including the sweep coordinates for DC.
+    if instances.peek().is_none()
+        && !device_table
+        && (command == "op"
+            || command == "dc"
+                && deck
+                    .elements()
+                    .iter()
+                    .any(|e| deck.builtin_bsim4_instance(e)))
+    {
         let c = dc_circuit(deck, workers)?;
         table.osdi_warnings.extend(deck.osdi_warnings(false));
         let probes = crate::wave::raw::defaults(deck, &c);
         let nodes = deck.resolve_probes(&probes, &c)?;
-        table.columns(probes.iter().map(ToString::to_string))?;
+        table.columns(axes.chain(probes.iter().map(ToString::to_string)))?;
         trim_empty_prefix(table);
-        return biases(deck, c, specs, None, table, |table, _, x, _| {
+        return biases(deck, c, specs, sweep, table, |table, _, x, coordinates| {
             let values = nodes.iter().map(|&n| zams_solve::voltage(x, n));
             if values.clone().any(|v| !v.is_finite()) {
                 return Err("non-finite analysis result".into());
             }
-            table.numeric_row(values.map(Some));
+            table.numeric_row(coordinates.iter().copied().chain(values).map(Some));
             Ok(())
         });
     }

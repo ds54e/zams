@@ -7934,6 +7934,8 @@ struct RoutedCard {
 pub(super) struct ModelRouter {
     pub selected_cells: Vec<BinCell>,
     pub instance_cells: BTreeMap<String, String>,
+    // A standalone MOS probe lacks the declaring subcircuit's simulator options.
+    pub probe_tnom: BTreeMap<String, f64>,
     #[cfg(test)]
     wrapper_hits: usize,
     #[cfg(test)]
@@ -8098,10 +8100,20 @@ impl ModelRouter {
                 lib.model_names()
                     .any(|n| n.eq_ignore_ascii_case(&card.model_type))
             }) else {
-                // Only translated foundry levels require a descriptor here.
-                // Direct cards can be native or await resolution after analyses
-                // such as dcmatch have checked the selected bin.
+                // Direct cards can be native or await resolution after bin selection.
                 if !routed.requires_descriptor {
+                    continue;
+                }
+                // Leave both scopes intact for the solver's built-in BSIM4
+                // qualification. A selected library missing its descriptor
+                // is still a broken installation.
+                let bsim4 = zams_cli::pdk_install::Engine::Bsim4;
+                if bsim4.provides(&card.model_type)
+                    && !deck.libraries.iter().any(|path| {
+                        path.file_name()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(bsim4.filename()))
+                    })
+                {
                     continue;
                 }
                 let error = format!(
@@ -11456,6 +11468,14 @@ impl<'a> Expansion<'a> {
                     let kind = model_parts(a).0;
                     if table.bins.contains_key(&name) {
                         continue;
+                    }
+                    if scope.local_tnom
+                        && matches!(
+                            kind.to_ascii_lowercase().as_str(),
+                            "nmos" | "pmos" | "bsim4" | "bsim4_ecl"
+                        )
+                    {
+                        self.router.probe_tnom.insert(scope.name(&name), scope.tnom);
                     }
                     if ["w", "csw"].iter().any(|k| kind.eq_ignore_ascii_case(k)) {
                         if self.reference {

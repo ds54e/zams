@@ -1,7 +1,7 @@
 //! Electrical rule checks over elaborated devices and accepted transient steps.
 use crate::{
     deck,
-    inventory::{self, Part},
+    inventory::{self, Part, Stamp},
     outcome::{self, Check, Exit, Located},
     Result,
 };
@@ -295,7 +295,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         match solved {
             Ok(x) => bulk_checks(
                 &parts,
-                &c,
                 0.,
                 |s| c.node(s).map(|id| voltage(&x, id)),
                 &mut report,
@@ -359,24 +358,13 @@ fn link<'a>(edges: &mut Graph<'a>, a: &'a str, b: &'a str) {
     edges.entry(a).or_default().push(b);
     edges.entry(b).or_default().push(a);
 }
-fn bulk_checks(
-    parts: &[Part],
-    c: &Circuit,
-    t: f64,
-    read: impl Fn(&str) -> Option<f64>,
-    out: &mut Report,
-) {
-    let models: Vec<_> = c.mos_models().collect();
+fn bulk_checks(parts: &[Part], t: f64, read: impl Fn(&str) -> Option<f64>, out: &mut Report) {
     for p in parts.iter().filter(|p| p.kind == 'm' && p.pins.len() >= 4) {
-        if p.native.is_some() {
+        let Some(model) = &p.mos else {
             out.missing(BULK, p, "junction polarity");
             continue;
-        }
-        let sign = if models[p.index].kind == MosType::Pmos {
-            -1.
-        } else {
-            1.
         };
+        let sign = if model.kind == MosType::Pmos { -1. } else { 1. };
         for pin in [0, 2] {
             if let (Some(b), Some(d)) = (read(p.pins[3]), read(p.pins[pin])) {
                 let bias = sign * (b - d);
@@ -401,10 +389,9 @@ fn static_checks<'a>(
     out: &mut Report,
 ) {
     let mut graph = Graph::new();
-    let models: Vec<_> = c.mos_models().collect();
     let mut drivers = vec![];
     for p in parts {
-        if p.native.is_some() {
+        if p.osdi().is_some() {
             out.missing(LEVEL, p, "PMOS threshold");
             if p.kind != 'm' {
                 out.missing(GATE, p, "gate identity");
@@ -418,7 +405,7 @@ fn static_checks<'a>(
             'v' | 'r' | 'l' | 'd' | 's' | 'w' | 'e' | 'h' => link(&mut graph, p.pins[0], p.pins[1]),
             'm' if p.pins.len() >= 4 => {
                 link(&mut graph, p.pins[0], p.pins[2]);
-                if p.native.is_none() && models[p.index].kind == MosType::Pmos {
+                if p.mos.as_ref().is_some_and(|m| m.kind == MosType::Pmos) {
                     drivers.push((p.pins[2], p.pins[0]));
                 }
             }
@@ -469,30 +456,34 @@ fn static_checks<'a>(
                 out.fail(GATE, p.name, p.loc, 0., (0., [1., f64::INFINITY], "path"));
             }
         }
-        if p.native.is_some() || gate == "0" {
-            continue;
-        }
-        let model = models[p.index];
-        if model.kind != MosType::Pmos {
+        let Some(model) = &p.mos else { continue };
+        if gate == "0" || model.kind != MosType::Pmos {
             continue;
         }
         match (domains.get(gate), domains.get(p.pins[2])) {
             (Some(&driver), Some(&receiver)) => {
                 let drop = receiver - driver;
-                if driver > 0. && drop > model.vth.abs() {
+                if driver <= 0. || drop <= 0. {
+                    continue;
+                }
+                let Some(threshold) = model.threshold else {
+                    out.missing(LEVEL, p, "PMOS threshold");
+                    continue;
+                };
+                if drop > threshold {
                     out.fail(
                         LEVEL,
                         p.name,
                         p.loc,
                         0.,
-                        (drop, [f64::NEG_INFINITY, model.vth.abs()], "V"),
+                        (drop, [f64::NEG_INFINITY, threshold], "V"),
                     );
                 }
             }
             _ => out.missing(LEVEL, p, "resolved supply domain"),
         }
     }
-    bulk_checks(parts, c, 0., |s| rails.get(s).copied(), out);
+    bulk_checks(parts, 0., |s| rails.get(s).copied(), out);
 }
 
 struct Transition {
@@ -510,10 +501,9 @@ struct Monitor {
 // Meyer rate row contributes to the public pin. For charge laws outside
 // captab, use the complete transient Jacobian instead.
 fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>> {
-    if parts
-        .iter()
-        .any(|p| p.kind == 'd' || p.kind == 'c' && p.law.is_some())
-    {
+    if parts.iter().any(|p| {
+        matches!(p.stamp, Stamp::Bsim4(_)) || p.kind == 'd' || p.kind == 'c' && p.law.is_some()
+    }) {
         return Ok(c.node_capacitances(t, x)?);
     }
     let mut values = vec![0.; x.len()];
@@ -528,19 +518,20 @@ fn node_caps(parts: &[Part], c: &Circuit, x: &[f64], t: f64) -> Result<Vec<f64>>
     }
     let mut mos = c.mos1_points(x);
     for p in parts {
-        let caps = if let Some(i) = p.native {
-            if t > 0. && c.osdi_model_info(i).is_some_and(|info| info.uses_abstime) {
-                return Err(
-                    format!("{} lacks time-dependent terminal capacitances", p.name).into(),
-                );
+        let caps = match p.stamp {
+            Stamp::Osdi(i) => {
+                if t > 0. && c.osdi_model_info(i).is_some_and(|info| info.uses_abstime) {
+                    return Err(
+                        format!("{} lacks time-dependent terminal capacitances", p.name).into(),
+                    );
+                }
+                c.osdi_caps(i, x)
             }
-            c.osdi_caps(i, x)
-        } else if p.kind == 'm' {
-            mos.next().ok_or("missing MOS1 stamp")?.map(|p| p.caps)
-        } else if p.kind == 'q' {
-            c.bjt_point(p.index, x).map(|p| p.caps)
-        } else {
-            continue;
+            Stamp::Primitive(_) if p.kind == 'm' => {
+                mos.next().ok_or("missing MOS1 stamp")?.map(|p| p.caps)
+            }
+            Stamp::Primitive(i) if p.kind == 'q' => c.bjt_point(i, x).map(|p| p.caps),
+            _ => continue,
         };
         let caps = caps.map_err(|e| format!("{}: {e}", p.name))?;
         for (i, &pin) in caps.nodes.iter().enumerate() {
@@ -580,7 +571,7 @@ impl Monitor {
     ) -> Result<()> {
         let (c, x, t) = (&sim.circuit, sim.x.as_ref(), sim.time);
         if out.rules.contains_key(&BULK) {
-            bulk_checks(parts, c, t, |s| c.node(s).map(|id| voltage(x, id)), out);
+            bulk_checks(parts, t, |s| c.node(s).map(|id| voltage(x, id)), out);
         }
         if out.rules.contains_key(&CAP) {
             match node_caps(parts, c, x, t) {
@@ -685,7 +676,9 @@ impl Monitor {
                     rails.extend([a, b]);
                     continue;
                 }
-            } else if p.native.is_some() && s.conductance.is_none_or(|g| !g.is_finite()) {
+            } else if !matches!(p.stamp, Stamp::Primitive(_))
+                && s.conductance.is_none_or(|g| !g.is_finite())
+            {
                 uncertain.extend(p.pins.iter().copied());
                 for i in HIGHZ..=FLOAT_PATH {
                     out.missing(i, p, "terminal conductance");

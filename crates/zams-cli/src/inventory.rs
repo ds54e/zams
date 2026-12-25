@@ -1,40 +1,126 @@
 //! Elaborated element identity and terminal flows shared by ERC and the doctor.
 use crate::{
-    analysis::op::DeviceIndex,
+    analysis::op::{model_polarity, DeviceIndex},
     deck::LoadedDeck,
     devices::{BehaviorKind, Extra},
     expr::Expr,
 };
-use zams_solve::{voltage, Circuit, SourceLine};
+use std::{cell::OnceCell, collections::BTreeMap, rc::Rc};
+use zams_solve::{voltage, Circuit, MosType, SourceLine, SpiceElement};
+
+// Only primitive stamps consume an ordinal in their device family. In
+// particular neither OSDI nor the built-in BSIM4 evaluator owns a MOS1 slot.
+pub enum Stamp<'a> {
+    Primitive(usize),
+    Osdi(usize),
+    Bsim4(Rc<Bsim4Probe<'a>>),
+}
+
+pub struct Bsim4Probe<'a> {
+    deck: &'a LoadedDeck,
+    element: &'a SpiceElement,
+    local: OnceCell<Option<Circuit>>,
+}
+
+pub struct Mos {
+    pub kind: MosType,
+    pub threshold: Option<f64>,
+}
+
+impl Mos {
+    fn bsim4(deck: &LoadedDeck, e: &SpiceElement) -> Self {
+        let kind = if model_polarity(deck, e) < 0. {
+            MosType::Pmos
+        } else {
+            MosType::Nmos
+        };
+        // Use the declared zero-bias threshold for the static domain check.
+        // Respect BSIM4 aliases and last assignment within each scope.
+        let param = |names: &[&str]| {
+            deck.models[&e.args[0]]
+                .numeric
+                .iter()
+                .rev()
+                .find(|(k, _)| names.contains(&k.as_str()))
+                .map(|(_, v)| *v)
+        };
+        let shifts = ["delvto", "delvt0"];
+        let (params, _) = e.args[1..].as_chunks::<2>();
+        let shift = params
+            .iter()
+            .rev()
+            .find(|[key, _]| shifts.contains(&key.as_str()))
+            .and_then(|[_, value]| crate::expr::scalar(value).ok())
+            .or_else(|| param(&shifts))
+            .unwrap_or_default();
+        Self {
+            kind,
+            threshold: param(&["vth0", "vtho"]).map(|v| (v + shift).abs()),
+        }
+    }
+}
 
 pub struct Part<'a> {
     pub name: &'a str,
     pub kind: char,
     pub pins: Vec<&'a str>,
     pub loc: Option<&'a SourceLine>,
-    pub native: Option<usize>,
+    pub stamp: Stamp<'a>,
+    pub mos: Option<Mos>,
     pub value: Option<f64>,
     pub law: Option<&'a Expr>,
-    pub index: usize,
 }
+
+impl Part<'_> {
+    pub fn osdi(&self) -> Option<usize> {
+        match self.stamp {
+            Stamp::Osdi(i) => Some(i),
+            _ => None,
+        }
+    }
+}
+
 pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
     let mut counts = [0usize; 128];
+    let mut models = c.into_iter().flat_map(Circuit::mos_models);
+    let mut primitive = |kind: char| {
+        let index = counts[kind as usize];
+        counts[kind as usize] += 1;
+        let mos = if kind == 'm' {
+            models.next().map(|m| Mos {
+                kind: m.kind,
+                threshold: Some(m.vth.abs()),
+            })
+        } else {
+            None
+        };
+        (Stamp::Primitive(index), mos)
+    };
+    let mut probes = BTreeMap::new();
     let mut parts = vec![];
     for e in deck.elements() {
-        let native = c
-            .and_then(|c| DeviceIndex::get(deck, c, &e.name))
-            .and_then(|(_, i)| i);
-        let index = counts[e.kind as usize];
-        if native.is_none() {
-            counts[e.kind as usize] += 1;
-        }
+        let (stamp, mos) = if deck.builtin_bsim4_instance(e) {
+            // Share a four-terminal probe for identical expanded cards.
+            let probe = probes.entry(e.args.as_slice()).or_insert_with(|| {
+                Rc::new(Bsim4Probe {
+                    deck,
+                    element: e,
+                    local: OnceCell::new(),
+                })
+            });
+            (Stamp::Bsim4(probe.clone()), Some(Mos::bsim4(deck, e)))
+        } else if let Some((_, Some(i))) = c.and_then(|c| DeviceIndex::get(deck, c, &e.name)) {
+            (Stamp::Osdi(i), None)
+        } else {
+            primitive(e.kind)
+        };
         parts.push(Part {
             name: &e.name,
-            kind: e.kind,
+            kind: if mos.is_some() { 'm' } else { e.kind },
             pins: e.nodes.iter().map(String::as_str).collect(),
             loc: e.location.as_ref(),
-            native,
-            index,
+            stamp,
+            mos,
             value: e.args.first().and_then(|s| crate::expr::scalar(s).ok()),
             law: None,
         });
@@ -106,16 +192,15 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
             ),
             _ => continue,
         };
-        let index = counts[kind as usize];
-        counts[kind as usize] += 1;
+        let (stamp, mos) = primitive(kind);
         parts.push(Part {
             name,
             kind,
             pins,
             law,
             value,
-            index,
-            native: None,
+            stamp,
+            mos,
             loc: loc.as_ref(),
         });
     }
@@ -165,12 +250,36 @@ impl Law {
     }
 }
 
+#[derive(Default)]
 pub struct Sample {
     pub currents: Vec<f64>,
     pub conductance: Option<f64>,
 }
+
+impl Bsim4Probe<'_> {
+    fn sample(&self, pins: [f64; 4]) -> Option<Sample> {
+        let probe = self
+            .local
+            .get_or_init(|| self.deck.mos_probe(self.element).ok())
+            .as_ref()?;
+        // Sample the resistive stamp, excluding displacement current. The solver
+        // rejects four-pin replay if the model also needs private bias rows.
+        let currents = probe.dc_residual(0., &pins).ok()?;
+        let vds = pins[0] - pins[2];
+        let conductance = if vds.abs() > 1e-12 {
+            Some((currents[0] / vds).abs())
+        } else {
+            probe.jacobians(0., &pins).ok().map(|(g, _)| g.get(0, 0))
+        };
+        Some(Sample {
+            currents,
+            conductance,
+        })
+    }
+}
+
 pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec<Sample> {
-    let controlled: std::collections::BTreeMap<_, _> = c.controlled_currents(x).collect();
+    let controlled: BTreeMap<_, _> = c.controlled_currents(x).collect();
     let mos = c.mos_terminal_flows(x);
     let bjt = c.bipolar_flows(x);
     let read = |name: &str| c.node(name).map_or(0., |n| voltage(x, n));
@@ -193,25 +302,33 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                 currents: i.map_or_else(Vec::new, |v| vec![v, -v]),
                 conductance: g,
             };
-            if let Some(i) = p.native {
-                let [id, ids, ig, is, ib, gds] = c
-                    .info_opvars(i, x, ["id", "ids", "ig", "is", "ib", "gds"])
-                    .unwrap_or_default();
-                let id = id.or(ids);
-                return Sample {
-                    currents: vec![id, ig, is.or_else(|| id.map(|v| -v)), ib]
-                        .into_iter()
-                        .map(|v| v.unwrap_or(f64::NAN))
-                        .collect(),
-                    conductance: gds,
-                };
-            }
+            let index = match &p.stamp {
+                Stamp::Primitive(i) => *i,
+                Stamp::Osdi(i) => {
+                    let [id, ids, ig, is, ib, gds] = c
+                        .info_opvars(*i, x, ["id", "ids", "ig", "is", "ib", "gds"])
+                        .unwrap_or_default();
+                    let id = id.or(ids);
+                    return Sample {
+                        currents: vec![id, ig, is.or_else(|| id.map(|v| -v)), ib]
+                            .into_iter()
+                            .map(|v| v.unwrap_or(f64::NAN))
+                            .collect(),
+                        conductance: gds,
+                    };
+                }
+                Stamp::Bsim4(probe) => {
+                    return probe
+                        .sample(std::array::from_fn(|i| read(p.pins[i])))
+                        .unwrap_or_default();
+                }
+            };
             match p.kind {
                 'm' | 'q' => {
                     let currents = if p.kind == 'm' {
-                        mos.get(p.index)
+                        mos.get(index)
                     } else {
-                        bjt.get(p.index)
+                        bjt.get(index)
                     }
                     .cloned()
                     .unwrap_or_default();
@@ -220,11 +337,11 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                         currents.first().map(|i| (i / v).abs())
                     } else if p.kind == 'm' {
                         c.mos1_points(x)
-                            .nth(p.index)
+                            .nth(index)
                             .and_then(|p| p.ok())
                             .map(|p| p.gds)
                     } else {
-                        c.bjt_point(p.index, x).ok().map(|p| p.gds)
+                        c.bjt_point(index, x).ok().map(|p| p.gds)
                     };
                     Sample {
                         currents,
@@ -236,11 +353,11 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                     pair(branch.or_else(|| g.map(|g| dv * g)), g)
                 }
                 's' | 'w' => {
-                    let g = c.switch_conductance(p.index);
+                    let g = c.switch_conductance(index);
                     pair(branch.or_else(|| g.map(|g| dv * g)), g)
                 }
                 'd' => c
-                    .diode_bias(p.index, x)
+                    .diode_bias(index, x)
                     .map_or_else(|| pair(None, None), |(i, g)| pair(Some(i), Some(g))),
                 'i' => pair(c.source_bias(p.name, t, tran).or_else(value), None),
                 'b' => pair(value(), None),

@@ -887,7 +887,7 @@ fn mos_wrapper_replay_keeps_local_routes_and_include_diagnostics() -> Result<()>
     std::fs::write(
         &models,
         ".model nch.1 nmos level=54 lmin=0 lmax=2u wmin=0 wmax=3u vth0={vt}
-.model aux pmos level=54 vth0={-vt}",
+.model aux pmos level=77 vth0={-vt}",
     )?;
     std::fs::write(
         &path,
@@ -934,7 +934,7 @@ X.C c FET vt={.2+.2}
     assert_eq!(
         router.bind(&mut deck, &[]).unwrap_err().to_string(),
         format!(
-            "{}:1: model x%2ea.nch%2e1 requires loaded OSDI descriptor bsim4_ecl",
+            "{}:2: model x%2ea.aux requires loaded OSDI descriptor bsimbulk",
             models.display()
         )
     );

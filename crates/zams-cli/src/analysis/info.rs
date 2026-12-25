@@ -158,6 +158,8 @@ fn rows(
                     caps,
                 )
             }
+        } else if element.is_some_and(|e| deck.builtin_bsim4_instance(e)) {
+            return Err(format!("{path}: BSIM4 device info requires bsim4_ecl.osdi").into());
         } else if matches!(letter, 'm' | 'q') {
             let mos = letter == 'm';
             let p = if mos {

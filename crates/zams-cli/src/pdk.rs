@@ -134,7 +134,9 @@ pub(super) fn bind(
     }
     let store = ModelStore::open(None)?;
     for engine in needed {
-        if store.declared_missing(engine) {
+        // A partial archive may legitimately omit the optional BSIM4
+        // provider. Still propagate errors for every declared engine.
+        if engine != Engine::Bsim4 && store.declared_missing(engine) {
             return Err(format!(
                 "MODEL_UNAVAILABLE: {} absent from active archive",
                 engine.filename()

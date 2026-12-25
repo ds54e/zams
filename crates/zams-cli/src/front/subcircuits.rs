@@ -628,6 +628,9 @@ impl ModelRouter {
             if let Some(card) = self.cards.get(&original) {
                 self.cards.insert(format!("{path}.{local}"), card.clone());
             }
+            if let Some(&tnom) = self.probe_tnom.get(&original) {
+                self.probe_tnom.insert(format!("{path}.{local}"), tnom);
+            }
             if let Some(cache) = &mut cache {
                 if let Some(mut inputs) = cache
                     .definitions

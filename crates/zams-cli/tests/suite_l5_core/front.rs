@@ -5504,10 +5504,14 @@ Vprobe p n 0
         );
         let failure = dc();
         let err = String::from_utf8_lossy(&failure.stderr);
+        let expected = if descriptor == "bsim4_ecl" {
+            // The built-in evaluator rejects the string-valued version.
+            "unsupported built-in BSIM4 card, load bsim4_ecl.osdi"
+        } else {
+            "requires loaded OSDI descriptor"
+        };
         assert!(
-            !failure.status.success()
-                && err.contains("requires loaded OSDI descriptor")
-                && err.contains(descriptor),
+            !failure.status.success() && err.contains(expected) && err.contains(descriptor),
             "{err}"
         );
     }

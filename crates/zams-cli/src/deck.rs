@@ -255,6 +255,7 @@ pub(super) struct LoadedDeck {
     pub info: Option<crate::analysis::info::Request>,
     pub selected_cells: Vec<crate::front::BinCell>,
     pub instance_cells: BTreeMap<String, String>,
+    probe_tnom: BTreeMap<String, f64>,
     pub stitched: crate::rc::stitch::Origins,
     pub rc_range: std::sync::OnceLock<std::ops::Range<usize>>,
     pub saves: crate::cards::SaveSet,
@@ -318,17 +319,16 @@ pub(super) fn first_numeric(card: &zams_solve::ModelCard, key: &str) -> Option<f
     card.numeric.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
 }
 
-// Match the solver's built-in MOS1 stamps when numbering OP and trial slots.
+// Built-in MOS1 and BSIM4 stamps consume no OSDI slots. In mixed decks
+// the next loaded device must retain its own OP variables and trial edits.
 pub(super) fn osdi_instance(deck: &LoadedDeck, e: &zams_solve::SpiceElement) -> bool {
-    match e.kind {
-        'n' => true,
-        'm' => !e
-            .args
-            .first()
-            .and_then(|name| deck.models.get(name))
-            .is_some_and(zams_solve::ModelCard::is_mos1),
-        _ => false,
+    if !matches!(e.kind, 'm' | 'n') {
+        return false;
     }
+    let Some(card) = e.args.first().and_then(|name| deck.models.get(name)) else {
+        return true;
+    };
+    !(e.kind == 'm' && card.is_mos1() || deck.builtin_bsim4(card))
 }
 
 /// Index names per elaboration. Solver row numbers belong to the individual
@@ -557,7 +557,7 @@ impl LoadedDeck {
                 if !info.is_some_and(crate::analysis::op::mos_outputs) {
                     continue;
                 }
-            } else if e.kind != 'm' {
+            } else if e.kind != 'm' || !self.models[&e.args[0]].is_mos1() {
                 continue;
             }
             if let Some(TransientProbes::Verify(inputs)) = &self.transient_probes {
@@ -952,19 +952,24 @@ impl LoadedDeck {
 
     // Reuse the solver's temperature, geometry and junction laws on four
     // independent pins, even when source and body are tied in the deck.
-    pub fn mos1_probe(&self, e: &zams_solve::SpiceElement) -> Result<Circuit> {
+    pub fn mos_probe(&self, e: &zams_solve::SpiceElement) -> Result<Circuit> {
         let line = format!(
-            "MOS1 probe\n.model dut nmos level=1\nM1 d g s b dut {}\n.end",
+            "MOS probe\n.model dut nmos level=1\nM1 d g s b dut {}\n.end",
             e.args[1..].join(" ")
         );
         let mut base = zams_solve::parse_spice_str(&line, None)?;
-        let mut intrinsic = self.models[&e.args[0]].clone();
-        // The probe samples the already solved internal D/S voltages.
-        intrinsic
-            .numeric
-            .retain(|(key, _)| !matches!(key.as_str(), "rd" | "rs" | "rsh"));
-        base.models.insert("dut".into(), intrinsic);
         base.options.clone_from(&self.options);
+        let mut intrinsic = self.models[&e.args[0]].clone();
+        if intrinsic.is_mos1() {
+            // The MOS1 probe samples the already solved internal D/S voltages.
+            intrinsic
+                .numeric
+                .retain(|(key, _)| !matches!(key.as_str(), "rd" | "rs" | "rsh"));
+        } else if let Some(tnom) = self.probe_tnom.get(&e.args[0]) {
+            // An explicit model TNOM still takes precedence over this default.
+            base.options.insert("tnom".into(), tnom.to_string());
+        }
+        base.models.insert("dut".into(), intrinsic);
         Ok(self
             .base_builder_with_observer(&base, None, None, true)?
             .build()?)
@@ -1006,6 +1011,20 @@ impl LoadedDeck {
                 .osdi_libraries
                 .iter()
                 .any(|lib| lib.model_names().any(|n| n.eq_ignore_ascii_case(ty)))
+    }
+
+    fn builtin_bsim4(&self, card: &zams_solve::ModelCard) -> bool {
+        let ty = card.model_type.as_str();
+        (ty == "bsim4_ecl" || ty == "bsim4" && !self.known_model_type(ty))
+            && !self.known_model_type("bsim4_ecl")
+    }
+
+    pub(super) fn builtin_bsim4_instance(&self, e: &zams_solve::SpiceElement) -> bool {
+        matches!(e.kind, 'm' | 'n')
+            && e.args
+                .first()
+                .and_then(|k| self.models.get(k))
+                .is_some_and(|m| self.builtin_bsim4(m))
     }
 
     // Model descriptors can remain unresolved during trial planning. At
@@ -1882,6 +1901,7 @@ impl<'a> DeckPlan<'a> {
         let mut instance_cells = std::mem::take(&mut deck.instance_cells);
         instance_cells.append(&mut router.instance_cells);
         let selected_cells = std::mem::take(&mut router.selected_cells);
+        let probe_tnom = std::mem::take(&mut router.probe_tnom);
         router.bind(&mut deck, &loaded_libraries)?;
         // Share only the immutable network fits. Each trial still builds
         // fresh model state and applies its own nport multipliers.
@@ -1926,6 +1946,7 @@ impl<'a> DeckPlan<'a> {
             info,
             selected_cells,
             instance_cells,
+            probe_tnom,
             stitched: self.stitched.clone(),
             rc_range: Default::default(),
             saves: {

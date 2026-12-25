@@ -237,21 +237,29 @@ pub(crate) fn validate_models(deck: &LoadedDeck) -> Result<()> {
     let builtin = deck
         .elements()
         .iter()
-        .find(|e| e.kind == 'm' && !crate::deck::osdi_instance(deck, e))
-        .map(|e| (&e.name, e.location.as_ref()))
+        .find(|e| matches!(e.kind, 'm' | 'n') && !crate::deck::osdi_instance(deck, e))
+        .map(|e| {
+            (
+                &e.name,
+                e.location.as_ref(),
+                deck.models[&e.args[0]].is_mos1(),
+            )
+        })
         .or_else(|| {
             deck.extra.iter().find_map(|(e, location)| match e {
-                Extra::Mos1(_, _, name, _) => Some((name, location.as_ref())),
+                Extra::Mos1(_, _, name, _) => Some((name, location.as_ref(), true)),
                 _ => None,
             })
         });
-    if let Some((name, location)) = builtin {
+    if let Some((name, location, mos1)) = builtin {
+        let reason = if mos1 {
+            "built-in level-1 MOS (MOS1) does not support periodic or transient noise"
+        } else {
+            "BSIM4 noise requires bsim4_ecl.osdi"
+        };
         return Err(crate::outcome::input(crate::front::located_at(
             location,
-            format!(
-                "{}: built-in level-1 MOS (MOS1) does not support periodic or transient noise",
-                deck.display_name(name)
-            ),
+            format!("{}: {reason}", deck.display_name(name)),
         )));
     }
     Ok(())

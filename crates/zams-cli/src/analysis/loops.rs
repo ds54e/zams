@@ -54,6 +54,7 @@ fn find_cuts(
                 // and let the measured return ratio account for the model.
                 c.info_opvars(i, &bias.x, ["gm"])?[0]
             }
+            'm' if deck.builtin_bsim4_instance(e) => None,
             'm' => Some(mos1.next().ok_or("missing MOS1 stamp")??.gm),
             'q' => {
                 bipolar += 1;

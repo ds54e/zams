@@ -1,0 +1,466 @@
+//! Exercise BSIM4 provider selection at the CLI boundary.
+#![forbid(unsafe_code)]
+
+#[allow(dead_code)]
+#[path = "support/cold_cli.rs"]
+mod cold_cli;
+#[allow(dead_code)]
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
+#[allow(dead_code)]
+#[path = "../../zams-osdi/tests/support/native.rs"]
+mod native;
+
+use cold_cli::Bench;
+use std::{fs, path::Path, process::Command};
+use zams_cli::env_compat::{set_child_temp_dir, OSDI_DIR};
+
+const INVERTER: &str = "Vin in 0 PWL(0 0 10p 0 50p 1.8 150p 1.8 190p 0) AC 1
+Mp out in dd dd mp l=160n w=1.1u
+Mn out in 0 0 mn l=160n w=1.1u
+Cout out 0 4f
+.dc Vin 0 1.8 .3
+.tran 2p 300p";
+
+// Hold the first stage low through the bias solve, then release it once.
+const RING: &str = "Vin start 0 PWL(0 1.8 10p 1.8 20p 0) AC 1
+.subckt inv in out dd
+Mp out in dd dd mp l=160n w=1.1u
+Mn out in 0 0 mn l=160n w=1.1u
+Cout out 0 4f
+.ends
+X1 z out dd inv
+X2 out a dd inv
+X3 a z dd inv
+Mstart out start 0 0 mn l=160n w=1.1u m=10
+.dc Vin 1.8 1.2 -.1
+.tran 2p 1n";
+
+fn deck(level: u8, cell: &str) -> String {
+    format!(
+        ".model mn nmos level={level} vth0=.5 k1=.53 k2=-.0186
+.model mp pmos level={level} vth0=-.5 k1=.53 k2=-.0186
+Vdd dd 0 1.8
+{cell}
+.ac dec 1 1k 100g
+.meas tran bottom min v(out)
+.meas tran peak max v(out)"
+    )
+}
+
+fn isolated(b: &Bench, args: &[&str]) -> Command {
+    let mut cmd = b.command(args);
+    set_child_temp_dir(&mut cmd, &b.0);
+    cmd.env(OSDI_DIR.primary_name(), b.0.join("engines"));
+    cmd
+}
+
+fn run(b: &Bench, analysis: &str, extra: &[&str], exit: i32) -> String {
+    let mut cmd = isolated(
+        b,
+        &[
+            analysis,
+            "--netlist",
+            "case.sp",
+            "--probe",
+            "v(out)",
+            "--json",
+        ],
+    );
+    let out = cmd.args(extra).output().unwrap();
+    assert_eq!(out.status.code(), Some(exit), "{cmd:?}: {out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let report = json::parse(&text);
+    assert_eq!(report["schema"].string(), "zams.result/2");
+    assert_eq!(report["exit_code"].number(), f64::from(exit));
+    text
+}
+
+fn waveform(b: &Bench, analysis: &str, extra: &[&str]) -> (String, String) {
+    let mut args = vec!["-o", "wave.csv"];
+    args.extend_from_slice(extra);
+    let report = run(b, analysis, &args, 0);
+    let csv = b.text("wave.csv");
+    fs::remove_file(b.0.join("wave.csv")).unwrap();
+    (report, csv)
+}
+
+fn erc(b: &Bench, extra: &[&str], exit: i32) -> json::Json {
+    let mut cmd = isolated(b, &["check", "--erc", "case.sp", "--json"]);
+    let out = cmd.args(extra).output().unwrap();
+    assert_eq!(out.status.code(), Some(exit), "{cmd:?}: {out:?}");
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert_eq!(report["exit_code"].number(), f64::from(exit));
+    if exit == 0 {
+        assert_eq!(report["summary"]["violations"].number(), 0.);
+        assert_eq!(report["checks"].array().len(), 8);
+        for check in report["checks"].array() {
+            assert_eq!(check["status"].string(), "PASS", "{check:?}");
+        }
+    }
+    report
+}
+
+#[test]
+fn cold_home_bsim4_inverter_passes_all_erc_rules() {
+    let b = Bench::new();
+    // Cover the default 1 ns duration window after switching.
+    b.deck(&deck(
+        54,
+        &INVERTER.replace(".tran 2p 300p", ".tran 10p 2n"),
+    ));
+    erc(&b, &[], 0);
+
+    // Only the two BSIM4 gates contribute capacitance at the input.
+    let report = erc(
+        &b,
+        &["--rules", "dyn_nodecap", "--node", "in", "--cap-max", "0"],
+        1,
+    );
+    let hit = &report["checks"].array()[1];
+    assert_eq!(hit["object"].string(), "in");
+    assert!(hit["value"].number() > 0.);
+}
+
+#[test]
+fn cold_home_mixed_mos1_and_bsim4_inverter_keeps_polarity() {
+    let b = Bench::new();
+    // The PMOS comes first, but the only MOS1 stamp is the NMOS.
+    let mixed = deck(54, INVERTER).replace(
+        ".model mn nmos level=54 vth0=.5 k1=.53 k2=-.0186",
+        ".model mn nmos level=1 vto=.5 kp=150u",
+    );
+    b.deck(&mixed);
+    erc(&b, &["--t-min", "100p"], 0);
+    let sim = json::parse(&run(&b, "sim", &[], 0));
+    let measures = &sim["runs"].array()[0]["measurements"];
+    assert!(measures["bottom"].number() < 0.1);
+    assert!(measures["peak"].number() > 1.7);
+
+    // A reduced input swing should trip only the BSIM4 pull-up.
+    b.deck(&mixed.replace("50p 1.8 150p 1.8", "50p 1.0 150p 1.0"));
+    let report = erc(&b, &["--rules", "level_shifter"], 1);
+    assert_eq!(report["summary"]["violations"].number(), 1.);
+    let hit = &report["checks"].array()[1];
+    assert_eq!(hit["object"].string(), "mp");
+    assert_eq!(hit["max"].number(), 0.5);
+
+    // Grounding the PMOS body forward-biases its source junction.
+    b.deck(&mixed.replace("dd dd mp", "dd 0 mp"));
+    let report = erc(&b, &["--rules", "bulk_diode"], 1);
+    assert_eq!(report["summary"]["violations"].number(), 1.);
+    let hit = &report["checks"].array()[1];
+    assert_eq!(hit["object"].string(), "mp");
+    assert_eq!(hit["value"].number(), 1.8);
+}
+
+#[test]
+fn cold_home_mixed_dc_paths_follow_the_conducting_device() {
+    let b = Bench::new();
+    for (gate, conducting) in [("0", "mp"), ("1.8", "mn")] {
+        b.deck(&format!(
+            ".model mp pmos level=54 vth0=-.5 k1=.53 k2=-.0186
+.model mn nmos level=1 vto=.5 kp=150u
+Vdd dd 0 1.8
+Vin in 0 {gate}
+Mp 0 in dd dd mp l=160n w=1.1u
+Mn dd in 0 0 mn l=160n w=1.1u
+.tran 50p 2n"
+        ));
+        let report = erc(&b, &["--rules", "dyn_dcpath", "--i-min", "10u"], 1);
+        assert_eq!(report["summary"]["violations"].number(), 1.);
+        assert_eq!(report["checks"].array()[1]["object"].string(), conducting);
+    }
+}
+
+#[test]
+fn cold_home_erc_uses_the_declaring_models_nominal_temperature() {
+    let b = Bench::new();
+    b.deck(
+        ".option tnom=27 temp=42
+.subckt pull d g
+.option tnom=65
+.model nch nmos level=54 vth0=.5 k1=.53 k2=-.0186
+Mn d g 0 0 nch l=160n w=1.1u
+.ends
+Vdd dd 0 1.8
+Vin in 0 1.2
+Rdd dd out 1k
+X0 out in pull
+.tran 20p 2n",
+    );
+    // Both elements carry about 276 uA. A probe using the global TNOM
+    // would see only 250 uA and break the path at the transistor.
+    let report = erc(&b, &["--rules", "dyn_dcpath", "--i-min", "260u"], 1);
+    let hits: Vec<_> = report["checks"].array()[1..]
+        .iter()
+        .map(|hit| hit["object"].string())
+        .collect();
+    assert_eq!(hits, ["rdd", "x0.mn"]);
+}
+
+#[test]
+fn cold_home_doctor_attributes_mixed_drain_currents() {
+    let b = Bench::new();
+    // Force a failed solve so the doctor publishes the last KCL residual.
+    b.deck(
+        ".model mn nmos level=1 vto=.5 kp=150u
+.model mp pmos level=54 vth0=-.5 k1=.53 k2=-.0186
+Vdd dd 0 1.8
+Mp out 0 dd dd mp l=160n w=1.1u
+Mn out dd 0 0 mn l=160n w=1.1u
+Bfault out 0 i=if(v(out)>0.5,1,-1)
+.op",
+    );
+    let out = isolated(&b, &["why", "convergence", "case.sp", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let row = report["summary"]["residuals"]
+        .array()
+        .iter()
+        .find(|r| r["node"].string() == "out")
+        .unwrap();
+    let current = |name| {
+        row["devices"]
+            .array()
+            .iter()
+            .find(|d| d["name"].string() == name)
+            .unwrap()["current"]
+            .number()
+    };
+    assert!(current("mp") < 0. && current("mn") > 0.);
+    let sum = current("mp") + current("mn") + current("bfault");
+    assert!((sum - row["residual"].number()).abs() < 1e-12);
+}
+
+fn deterministic(b: &Bench, analysis: &str) -> Vec<Vec<f64>> {
+    let record = |threads| {
+        let mut args = vec!["--threads", threads];
+        if analysis == "sim" {
+            args.extend(["--wave-out", "wave.zwf"]);
+        }
+        let (report, csv) = waveform(b, analysis, &args);
+        // The tran report has measurements. Query its entire waveform
+        // into a file so the JSON table includes every sample and t=0.
+        let samples = (analysis == "sim").then(|| {
+            let query = isolated(
+                b,
+                &[
+                    "wave",
+                    "query",
+                    "wave.zwf",
+                    "--probe",
+                    "v(out)",
+                    "--format",
+                    "json",
+                    "--out",
+                    "samples.json",
+                ],
+            )
+            .output()
+            .unwrap();
+            assert!(query.status.success(), "{query:?}");
+            let json = b.text("samples.json");
+            fs::remove_file(b.0.join("samples.json")).unwrap();
+            fs::remove_file(b.0.join("wave.zwf")).unwrap();
+            json
+        });
+        (report, csv, samples)
+    };
+    let (one, csv, samples) = record("1");
+    let (four, parallel, parallel_samples) = record("4");
+    assert_eq!(csv, parallel, "{analysis}");
+    assert_eq!(samples, parallel_samples);
+    // The result contract records the requested worker count. Compare all
+    // bytes on both sides of that field, including the CSV artifact digest.
+    let report = json::parse(&one);
+    assert_eq!(report["provenance"]["threads"].number(), 1.);
+    assert_eq!(json::parse(&four)["provenance"]["threads"].number(), 4.);
+    assert_eq!(
+        one.split_once(r#""threads":1"#).unwrap(),
+        four.split_once(r#""threads":4"#).unwrap()
+    );
+    let run = &report["runs"].array()[0];
+    let rows: Vec<_> = csv
+        .lines()
+        .skip(1)
+        .map(|line| {
+            line.split(',')
+                .map(|s| s.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(rows.iter().flatten().all(|v| v.is_finite()));
+    let waveform = samples.as_deref().map(json::parse);
+    let table = if let Some(waveform) = &waveform {
+        assert_eq!(run["t_last"].number(), run["tstop"].number());
+        assert!(run["measurements"]["bottom"].number() < 0.3);
+        assert!(run["measurements"]["peak"].number() > 1.5);
+        assert_eq!(rows[0][0], 0.);
+        &waveform["runs"].array()[0]["table"]
+    } else {
+        &run["table"]
+    };
+    let table = table["rows"].array();
+    assert_eq!(table.len(), rows.len());
+    for (row, values) in table.iter().zip(&rows) {
+        assert!(row
+            .array()
+            .iter()
+            .map(json::Json::number)
+            .eq(values.iter().copied()));
+    }
+    rows
+}
+
+#[test]
+fn cold_home_inverter_and_ring_dc_tran_ac() {
+    let b = Bench::new();
+    fs::create_dir(b.0.join("engines")).unwrap();
+    for level in [54, 14] {
+        for cell in [INVERTER, RING] {
+            b.deck(&deck(level, cell));
+            let dc = deterministic(&b, "dc");
+            let tran = deterministic(&b, "sim");
+            let ac = deterministic(&b, "ac");
+            assert_eq!(dc.len(), 7);
+            assert_eq!(ac.len(), 9);
+            assert!(ac.windows(2).all(|p| p[0][0] < p[1][0]));
+            assert!(ac
+                .iter()
+                .all(|p| p[3] > 0. && (p[1].hypot(p[2]) - p[3]).abs() < 1e-12));
+            assert!(tran.windows(2).all(|p| p[0][0] < p[1][0]));
+            let edges = tran
+                .windows(2)
+                .filter(|p| (p[0][1] > 0.9) != (p[1][1] > 0.9))
+                .count();
+            if cell == INVERTER {
+                assert!(dc[0][1] > 1.7 && dc[6][1] < 0.1);
+                assert_eq!(tran.len(), 151);
+                assert_eq!(edges, 2);
+            } else {
+                assert!(dc[0][1] < dc[6][1] && dc[6][1] < 0.1);
+                assert_eq!(tran.len(), 501);
+                assert!(edges >= 3, "ring crossed mid-supply {edges} times");
+            }
+            let snapshot = run(&b, "sim", &["--actimes", "2p"], 0);
+            let doc = json::parse(&snapshot);
+            let frozen = &doc["summary"]["actimes"]["snapshots"].array()[0];
+            assert_eq!(frozen["reason_code"].string(), "PASS");
+            assert_eq!(frozen["ac"]["rows"].array().len(), ac.len());
+        }
+    }
+}
+
+#[test]
+fn cold_home_defaults_to_node_voltages_without_a_provider_directory() {
+    let b = Bench::new();
+    b.deck(&deck(54, INVERTER));
+    for (analysis, count) in [("op", 1), ("dc", 7)] {
+        let mut cmd = b.command(&[analysis, "case.sp", "--json"]);
+        set_child_temp_dir(&mut cmd, &b.0);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        let table = &report["runs"].array()[0]["table"];
+        let vout = table["columns"]
+            .array()
+            .iter()
+            .position(|c| c["name"].string() == "v(out)")
+            .unwrap();
+        let rows = table["rows"].array();
+        assert_eq!(rows.len(), count);
+        assert!(rows[0].array()[vout].number() > 1.7);
+        if analysis == "dc" {
+            assert!((rows[6].array()[0].number() - 1.8).abs() < 1e-14);
+            assert!(rows[6].array()[vout].number() < 0.1);
+        }
+    }
+}
+
+#[test]
+fn cold_home_rejects_unsupported_model_and_instance_inputs() {
+    let b = Bench::new();
+    fs::create_dir(b.0.join("engines")).unwrap();
+    for key in ["foo_unsupported", "nqsmod"] {
+        for site in ["level=54", "Mn out in 0 0 mn"] {
+            b.deck(&deck(54, INVERTER).replacen(site, &format!("{site} {key}=1"), 1));
+            let text = run(&b, "sim", &["-o", "wave.csv"], 3);
+            let report = json::parse(&text);
+            assert!(report["runs"].array().is_empty());
+            assert!(report["diagnostics"].array()[0]["message"].string().contains(
+                "unknown OSDI model bsim4_ecl: unsupported built-in BSIM4 card, load bsim4_ecl.osdi"
+            ), "{text}");
+            assert!(!b.0.join("wave.csv").exists());
+        }
+    }
+}
+
+#[test]
+fn installed_descriptor_takes_precedence() {
+    let b = Bench::new();
+    let dir = b.0.join("engines");
+    fs::create_dir(&dir).unwrap();
+    native::compile(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pdk/router_model.c"),
+        &dir.join("bsim4_ecl.osdi"),
+        &[r#"-DMODEL_NAME="bsim4_ecl""#],
+    );
+    // The test descriptor stamps 20 S even with the gate grounded.
+    b.deck(".model mn nmos level=54\nVd d 0 1\nR1 d out 1\nM1 out 0 0 0 mn\n.tran 1n 3n");
+    let installed = waveform(&b, "sim", &[]);
+    let explicit = waveform(&b, "sim", &["--osdi", "engines/bsim4_ecl.osdi"]);
+    assert_eq!(installed, explicit);
+    let rows: Vec<_> = installed.1.lines().skip(1).collect();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        let v = row.split_once(',').unwrap().1.parse::<f64>().unwrap();
+        assert!((v - 1. / 21.).abs() < 1e-14, "{row}");
+    }
+    // A bad receipt must fail before any built-in fallback.
+    fs::write(dir.join("bsim4_ecl.osdi.sha256"), "0".repeat(64)).unwrap();
+    assert!(run(&b, "sim", &[], 3).contains("SHA-256 mismatch"));
+}
+
+#[test]
+fn mixed_deck_keeps_osdi_instance_order_and_rejects_a_misnamed_provider() {
+    let b = Bench::new();
+    let dir = b.0.join("engines");
+    fs::create_dir(&dir).unwrap();
+    let lib = dir.join("other.osdi");
+    native::compile(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../zams-osdi/tests/osdi_mock/mock_mos4.c"),
+        &lib,
+        &[],
+    );
+    b.deck(
+        ".model mn nmos level=54
+.model mm mos4
+Vdd out 0 1.8
+Vgs g 0 1.2
+M1 out g 0 0 mn l=160n w=1.1u
+M2 out g 0 0 mm
+.tran 1n 3n",
+    );
+    let result = isolated(
+        &b,
+        &["op", "case.sp", "--osdi", "engines/other.osdi", "--op-info"],
+    )
+    .output()
+    .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let table = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(table.lines().count(), 2, "{table}");
+    assert!(
+        table
+            .lines()
+            .nth(1)
+            .unwrap()
+            .starts_with(r#""m2","mm","mos4","#),
+        "{table}"
+    );
+    fs::rename(lib, dir.join("bsim4_ecl.osdi")).unwrap();
+    assert!(run(&b, "sim", &[], 3).contains("requires loaded OSDI descriptor bsim4_ecl"));
+}

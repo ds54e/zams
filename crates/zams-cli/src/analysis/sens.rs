@@ -296,6 +296,11 @@ fn transient_parameters(deck: &LoadedDeck, c: &Circuit) -> Result<TransientAxes>
                 }
                 instance += 1;
             }
+            'm' | 'n' if deck.builtin_bsim4_instance(e) => {
+                return Err(
+                    format!("{name}: BSIM4 transient sensitivity requires bsim4_ecl.osdi").into(),
+                );
+            }
             'm' => params.extend(mos(name, None)?),
             _ => {}
         }
