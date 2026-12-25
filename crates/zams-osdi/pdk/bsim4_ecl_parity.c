@@ -770,22 +770,20 @@ static uint32_t probe_batch(Device *dev,Card *card,double *v,double *prev,double
 // Exercise both compiled widths where available, including disabled
 // submodels, mixed current cutoffs and every possible padded tail.
 static void check_ax_channel(Device *dev) {
-#ifdef BSIM4_AVX2
+#ifdef BSIM4_AX_SIMD
     for (int w=4;w<=8;w+=4) {
-        if (w==4 ? !__builtin_cpu_supports("avx2") : !__builtin_cpu_supports("avx512f")) continue;
-        AxKernel kernel=w==4 ? ax_channel4 : ax_channel8;
-        AxLane lanes[AX_BATCH], *group[AX_BATCH];
+        if (!ax_kernel() || w>ax_kernel()->width) continue;
+        AxLane lanes[AX_BATCH];
         for (int n=1;n<=AX_BATCH;n++) {
             for (int j=0;j<n;j++) {
                 int i=j+17*n;
-                group[j]=lanes+j;
                 lanes[j]=(AxLane){.hot=sky_constants(dev),.size=size_storage(dev),.CKTtemp=dev->hot.temp,
                     .vgs=j%5 ? (i%37-16)*0.1 : -2.,.vds=(i%9-4)*0.45,.vbs=(i%13-10)*0.12,
                     .allow_cutoff=j%3!=1};
             }
-            kernel(group,n);
+            (w==4 ? ax_channel4 : ax_channel8)(lanes,n);
             for (int j=0;j<n;j++) {
-                const AxLane *a=group[j];
+                const AxLane *a=lanes+j;
                 CKTcircuit c={.CKTtemp=a->CKTtemp};
                 SkyChannel ref=sky130_channel(&c,a->hot,a->size,a->allow_cutoff,a->vgs,a->vds,a->vbs);
                 assert(a->cutoff==c.cutoff && !memcmp(&ref,&a->out,sizeof ref));
@@ -800,27 +798,33 @@ static void check_ax_channel(Device *dev) {
 
 // Count real, post-bypass rows at the target boundary. Keep the scalar
 // oracle on exactly the same history and host buffers.
-static int ax_rows, ax_partials;
-static void count_ax(AxLane **group,int n) {
+static int ax_rows, ax_partials, ax_groups;
+static void count_ax(AxLane *group,int n) {
+    assert(n>=2 && n<=AX_BATCH && n%ax_kernel()->width!=1);
+    ++ax_groups;
     ax_rows+=n;
     for (int j=0;j<n;j++) {
-        assert(group[j]->jacobian==group[0]->jacobian);
-        ax_partials+=group[j]->jacobian;
+        assert(group[j].jacobian==group[0].jacobian);
+        ax_partials+=group[j].jacobian;
     }
-    ax_kernel()(group,n);
+    ax_kernel()->run(group,n);
 }
 
 static void check_ax_batch(void) {
     enum { LANES=AX_BATCH+3 };
-    Card cards[2]={0};
+    Card cards[4]={0};
     OsdiSimParas paras={0};
     OsdiInitInfo init;
-    for (int i=0;i<2;i++) {
+    for (int i=0;i<4;i++) {
         Card *a=cards+i;
         a->given[P_type]=a->given[P_rbodymod]=a->given[P_rsh]=true;
-        a->value[P_type].iValue=i ? -1 : 1;
+        a->value[P_type].iValue=i%2 ? -1 : 1;
         a->value[P_rbodymod].iValue=1;
         a->value[P_rsh].rValue=12.5;
+        if (i>=2) {
+            a->given[P_vth0]=true;
+            a->value[P_vth0].rValue=a->value[P_type].iValue*0.52;
+        }
         setup_model(NULL,a,&paras,&init);
         assert(!init.flags);
     }
@@ -828,13 +832,16 @@ static void check_ax_batch(void) {
     BatchLane batch[2][LANES];
     double v[LANES][N], prev[LANES][NS];
     for (int j=0;j<LANES;j++) {
-        Card *card=cards+j%2;
+        Card *card=cards+j%4;
         double d=j%3 ? 0.8 : -0.25, g=j%4 ? 1.1 : -2., b=-0.1;
         double pin[]={d,g,0,b,d,0,g,g,b,b,b};
         for (int i=0;i<N;i++) v[j][i]=card->model.BSIM4type*pin[i];
         for (int r=0;r<2;r++) {
             Device *dev=calloc(1,OSDI_DESCRIPTORS[0].instance_size);
             assert(dev);
+            dev->given[P_w]=dev->given[P_l]=true;
+            dev->value[P_w].rValue=(1.+0.1*j)*1e-6;
+            dev->value[P_l].rValue=(0.2+0.01*j)*1e-6;
             dev->given[P_nrd]=dev->given[P_nrs]=true;
             dev->value[P_nrd].rValue=(j&1) ? 0.75 : 0.;
             dev->value[P_nrs].rValue=(j&2) ? 1.25 : 0.;
@@ -855,18 +862,32 @@ static void check_ax_batch(void) {
     }
     const uint32_t ax=ANALYSIS_TRAN|CALC_RESIST_RESIDUAL|CALC_REACT_RESIDUAL|
         EVAL_BYPASS_AX|EVAL_OVERWRITE|EVAL_REPORT_HITS;
+    AxKernel counted={count_ax,ax_kernel() ? ax_kernel()->width : 0};
+    const AxKernel *kernel=ax_kernel() ? &counted : NULL;
+    // Interleaved cards, dimensions, signs and layouts share one group.
+    // Exercise every remainder, including a scalar tail after a full pack.
+    for (int n=1;n<=AX_BATCH;n++) {
+        ax_rows=ax_groups=0;
+        for (int i=0;i<2;i++)
+            eval_batch_impl(batch[i],n,&paras,ax|EVAL_FAST_RESIDUAL|EVAL_RESET_BYPASS,
+                            0,true,i ? kernel : NULL);
+        int packed=kernel ? n-(n%kernel->width==1) : 0;
+        assert(ax_rows==packed && ax_groups==(packed!=0));
+        assert(!memcmp(out[0],out[1],sizeof out[0]));
+        for (int j=0;j<n;j++) assert(batch[0][j].ret==batch[1][j].ret);
+    }
     // A Jacobian request without EVAL_FAST_RESIDUAL must use the packed
     // partials, including its padded final group. Check inactive slots too.
-    ax_rows=ax_partials=0;
+    ax_rows=ax_partials=ax_groups=0;
     for (int i=0;i<2;i++) {
         for (int j=0;j<LANES;j++) {
             memset(out[i][j].jr,0xff,sizeof out[i][j].jr);
             memset(out[i][j].jq,0xff,sizeof out[i][j].jq);
         }
-        eval_batch_impl(batch[i],LANES,&paras,ax|BIT_JAC,1,true,i && ax_kernel() ? count_ax : NULL);
+        eval_batch_impl(batch[i],LANES,&paras,ax|BIT_JAC,1,true,i ? kernel : NULL);
         for (int j=0;j<LANES;j++) assert(batch[i][j].ret==RET_JAC_RESIDENT);
     }
-    assert(ax_rows==(ax_kernel() ? LANES : 0) && ax_partials==ax_rows);
+    assert(ax_rows==(kernel ? LANES : 0) && ax_partials==ax_rows && ax_groups==(kernel ? 2 : 0));
     assert(!memcmp(out[0],out[1],sizeof out[0]));
     for (int j=0;j<LANES;j++) {
         memcpy(prev[j],out[0][j].next,sizeof prev[j]);
@@ -882,9 +903,10 @@ static void check_ax_batch(void) {
     const int misses=residual_calls;
     assert(misses>4 && misses<LANES-1);
     residual_calls=0;
-    eval_batch_impl(batch[1],LANES,&paras,probe,0,true,ax_kernel() ? count_ax : NULL);
-    assert(residual_calls==misses && ax_rows==(ax_kernel() ? misses : 0));
-    assert(ax_partials==(ax_kernel() ? 1 : 0));
+    eval_batch_impl(batch[1],LANES,&paras,probe,0,true,kernel);
+    // The single limited probe uses the scalar derivative correction.
+    assert(residual_calls==misses && ax_rows==(kernel ? misses-1 : 0));
+    assert(!ax_partials);
     assert(!memcmp(out[0],out[1],sizeof out[0]));
     assert(batch[1][0].ret==RET_JAC_RESIDENT);
     assert(batch[1][1].ret==(RET_TAYLOR|RET_JAC_RESIDENT));

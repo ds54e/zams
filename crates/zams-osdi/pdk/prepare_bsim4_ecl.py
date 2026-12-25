@@ -865,6 +865,12 @@ def sky130_ax_headers(load, tmp):
     second = "\n".join(f"AX_V {v} = iv[{i}];" for i, v in enumerate(carry))
     second += "\n" + ax_vectors(iv, ["cdrain", "BSIM4csub"], carry)
     (tmp / "sky130_ax_iv.h").write_text(second)
+    # A single post-cutoff survivor resumes at the same IV boundary.
+    # Keep the original scalar expressions and deterministic exp/log.
+    inputs = "".join(f"{v} = iv[{i}];\n" for i, v in enumerate(carry))
+    scalar, names = residual_equations(inputs + iv, ["cdrain", "BSIM4csub"])
+    scalar = re.sub(r"\b(exp|log)\s*\(", r"zams_det_\1_f64(", scalar)
+    (tmp / "sky130_ax_iv_scalar.h").write_text("double " + ", ".join(sorted(names)) + ";\n" + scalar)
     (tmp / "sky130_ax_count.h").write_text(f"#define AX_CARRY {len(carry)}\n")
 
 
@@ -1496,29 +1502,36 @@ def march_choices():
         return ()
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64"):
-        return ("x86-64", "x86-64-v3")
+        return ("x86-64", "x86-64-v3", "x86-64-v4", "native")
     if machine in ("aarch64", "arm64"):
         return ("armv8-a",)
     return ()
 
 
-def compiler_flags(march):
+def compiler_flags(march, *, simd=False):
     choices = march_choices()
     if march is not None and march not in choices:
         raise ValueError(f"unsupported --march {march} for this target")
+    if simd and "x86-64" not in choices:
+        raise ValueError("--simd requires an x86-64 GCC or Clang build")
     if os.name == "nt":
         return ["/fp:precise"]
     flags = []
     if "x86-64" in choices:
         flags = [f"-march={march or host_march()}", "-fno-trapping-math"]
+        # v3 and v4 define __AVX2__. Explicit dispatch also works with a
+        # baseline translation unit or a native build on an older CPU.
+        if simd or march == "native":
+            flags.append("-DBSIM4_ENABLE_SIMD")
     elif march:
         flags = [f"-march={march}"]
     # Keep the Berkeley multiply and add roundings separate even with FMA available.
     return [*flags, "-ffp-contract=off"]
 
 
-def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *, march=None, rust_taylor_path=None):
-    flags = compiler_flags(march)
+def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *,
+          march=None, simd=False, rust_taylor_path=None):
+    flags = compiler_flags(march, simd=simd)
     (tmp / "osdi.h").write_bytes(checked((root / "osdi.h").read_bytes(), ABI))
     src = sources(root)
     # Keep setup and all physical equations. Replace simulator job lookup,
@@ -1601,11 +1614,15 @@ def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *, ma
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--march", choices=march_choices(),
-                        help="override the CPU architecture for x86-64 or AArch64 ELF builds")
+                        help="target CPU (x86-64 alone builds the scalar archive, v3/v4/native include AX SIMD)")
+    parser.add_argument("--simd", action="store_true",
+                        help="include runtime-dispatched AVX2/AVX-512 AX kernels even with --march x86-64")
     parser.add_argument("bundle", nargs="?", type=Path, default=os.getenv("ZAMS_OSDI_DIR"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--rust-taylor", type=Path, help="also regenerate src/arena/mx_layout.rs")
     args = parser.parse_args(argv)
+    if args.simd and "x86-64" not in march_choices():
+        parser.error("--simd requires an x86-64 GCC or Clang build")
     if not args.bundle:
         parser.error("supply bundle or set ZAMS_OSDI_DIR")
     if args.output.suffix != ".osdi":
@@ -1617,4 +1634,5 @@ if __name__ == "__main__":
     args = parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent.resolve()) as directory:
-        build(args.bundle, args.output, Path(directory), march=args.march, rust_taylor_path=args.rust_taylor)
+        build(args.bundle, args.output, Path(directory), march=args.march,
+              simd=args.simd, rust_taylor_path=args.rust_taylor)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Compare two locally built adapters through the actual V1 entry point.
-// Build both with --march x86-64, adding -DBSIM4_AX_SCALAR to the
-// builder's optimize tuple for the scalar oracle. Run from this directory.
+// Build the scalar oracle with --march x86-64 and the dispatched adapter
+// with --march x86-64-v3 (or --march x86-64 --simd). Run from this directory.
 // cc -O3 -std=c11 -ffp-contract=off -pthread -I "$ZAMS_OSDI_DIR" bsim4_ecl_ax_bench.c -ldl -lm -o "$TMPDIR/ax-bench"
 // "$TMPDIR/ax-bench" ./scalar.osdi ./simd.osdi "$ZAMS_OSDI_DIR/pdk_models/sky130-models" [--check] [--glibc] [--pin]
 // --glibc allows 1e-13 relative error only against the legacy libm build.

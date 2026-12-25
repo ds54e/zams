@@ -87,43 +87,84 @@ static AX_TARGET void AX_FN(junctions)(AxLane *const *in,int count) {
 #include "sky130_ax_junction.h"
 }
 
-// Fill both partial stages with copies of lane zero, never evaluating a
-// scalar tail. A cutoff still contributes charge, leakage and threshold.
-// Carry survivors of a mixed group into the next IV vector.
-static AX_TARGET void AX_FN(channel)(AxLane **lanes,int length) {
-    AX_V pending[AX_CARRY];
-    AxLane *active[AX_WIDTH];
-    int used=0;
-    for (int j=0;j<length;j+=AX_WIDTH) {
-        AxLane *in[AX_WIDTH];
-        int count=length-j<AX_WIDTH ? length-j : AX_WIDTH;
-        for (int i=0;i<AX_WIDTH;i++) in[i]=lanes[j+(i<count ? i : 0)];
-        AX_FN(junctions)(in,count);
-        if (in[0]->jacobian) {
-            AX_FN(jacobian)(in,count);
-            continue;
-        }
-        AX_V iv[AX_CARRY];
-        unsigned cut=AX_FN(bias)(in,count,iv);
-        if (!cut && !used) {
-            AX_FN(current)(in,count,iv);
-            continue;
-        }
-        for (int i=0;i<count;i++) if (!(cut & (1u<<i))) {
-            active[used]=in[i];
-            for (int f=0;f<AX_CARRY;f++) pending[f][used]=iv[f][i];
-            if (++used==AX_WIDTH) {
-                AX_FN(current)(active,used,pending);
-                used=0;
-            }
-        }
+// A cutoff still contributes junctions, charge, leakage and threshold.
+// Compact only the optional IV inputs, keeping their row pointers in the
+// same order. The sum of all unpadded input counts is at most AX_BATCH.
+static AX_TARGET void AX_FN(collect)(AxLane *lanes,int count,AxPending *pending,int width) {
+    AxLane *in[AX_WIDTH];
+    for (int i=0;i<AX_WIDTH;i++) in[i]=lanes+(i<count ? i : 0);
+    AX_FN(junctions)(in,count);
+    if (lanes->jacobian) {
+        AX_FN(jacobian)(in,count);
+        return;
     }
-    if (used) {
-        for (int i=used;i<AX_WIDTH;i++) {
-            active[i]=active[0];
-            for (int f=0;f<AX_CARRY;f++) pending[f][i]=pending[f][0];
+    AX_V iv[AX_CARRY];
+    unsigned cut=AX_FN(bias)(in,count,iv);
+    // A full vector can run immediately even with earlier survivors.
+    // Only a short tail can use the space left by those cutoffs.
+    if (!cut && (!pending->used || count==width)) {
+        AX_FN(current)(in,count,iv);
+        return;
+    }
+    unsigned live=((1u<<count)-1)&~cut;
+#if AX_WIDTH == 8
+    for (int f=0;f<AX_CARRY;f++)
+        _mm512_mask_compressstoreu_pd(pending->iv[f]+pending->used,live,iv[f]);
+#endif
+    while (live) {
+        int i=__builtin_ctz(live);
+        live&=live-1;
+        int j=pending->used++;
+        pending->lanes[j]=in[i];
+#if AX_WIDTH == 4
+        for (int f=0;f<AX_CARRY;f++) pending->iv[f][j]=iv[f][i];
+#endif
+    }
+}
+
+static AX_TARGET void AX_FN(finish)(AxPending *pending,int start,int count) {
+    AxLane **in=pending->lanes+start;
+    if (count==1) {
+        double iv[AX_CARRY];
+        for (int f=0;f<AX_CARRY;f++) iv[f]=pending->iv[f][start];
+        ax_current1(*in,iv);
+        return;
+    }
+    AX_V iv[AX_CARRY];
+    for (int i=count;i<AX_WIDTH;i++) in[i]=in[0];
+    for (int f=0;f<AX_CARRY;f++) {
+        double *field=pending->iv[f]+start;
+        for (int i=count;i<AX_WIDTH;i++) field[i]=field[0];
+        memcpy(iv+f,field,sizeof *iv);
+    }
+    AX_FN(current)(in,count,iv);
+}
+
+// On AVX-512, let two to four remaining rows share an AVX2 vector.
+// Both widths feed one queue, so cutoffs in the first eight lanes can
+// make room for survivors from the last four. Never pad a lone survivor.
+static AX_TARGET void AX_FN(channel)(AxLane *lanes,int length) {
+    AxPending pending;
+    pending.used=0;
+    for (int j=0;j<length;j+=AX_WIDTH) {
+        int count=length-j<AX_WIDTH ? length-j : AX_WIDTH;
+#if AX_WIDTH == 8
+        if (count<=4) {
+            ax_collect4(lanes+j,count,&pending,AX_WIDTH);
+            break;
         }
-        AX_FN(current)(active,used,pending);
+#endif
+        AX_FN(collect)(lanes+j,count,&pending,AX_WIDTH);
+    }
+    for (int j=0;j<pending.used;j+=AX_WIDTH) {
+        int count=pending.used-j<AX_WIDTH ? pending.used-j : AX_WIDTH;
+#if AX_WIDTH == 8
+        if (count<=4) {
+            ax_finish4(&pending,j,count);
+            break;
+        }
+#endif
+        AX_FN(finish)(&pending,j,count);
     }
 }
 #undef AX_MATH

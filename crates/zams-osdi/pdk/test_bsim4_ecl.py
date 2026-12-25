@@ -32,6 +32,7 @@ class DeterministicMathTests(unittest.TestCase):
 class MarchTests(unittest.TestCase):
     def test_explicit_march(self):
         for machine, march in (("x86_64", "x86-64"), ("amd64", "x86-64-v3"),
+                               ("x86_64", "x86-64-v4"), ("amd64", "native"),
                                ("aarch64", "armv8-a"), ("arm64", "armv8-a")):
             with self.subTest(machine=machine, march=march), \
                     mock.patch.object(builder.platform, "machine", return_value=machine), \
@@ -41,6 +42,20 @@ class MarchTests(unittest.TestCase):
                 self.assertEqual([f for f in flags if f.startswith("-march=")], [f"-march={march}"])
                 self.assertIn("-ffp-contract=off", flags)
                 detect.assert_not_called()
+
+    def test_explicit_simd(self):
+        with mock.patch.object(builder.platform, "machine", return_value="x86_64"):
+            for extra in ([], ["--simd"]):
+                args = builder.parse_args(["--march", "x86-64", *extra, "bundle", "model.osdi"])
+                flags = builder.compiler_flags(args.march, simd=args.simd)
+                self.assertEqual("-DBSIM4_ENABLE_SIMD" in flags, bool(extra))
+                self.assertIn("-march=x86-64", flags)
+                self.assertIn("-ffp-contract=off", flags)
+        with mock.patch.object(builder.platform, "machine", return_value="aarch64"):
+            with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                builder.parse_args(["--simd", "bundle", "model.osdi"])
+            with self.assertRaisesRegex(ValueError, "--simd"):
+                builder.compiler_flags(None, simd=True)
 
     def test_local_x86_detects_host(self):
         with mock.patch.object(builder.platform, "machine", return_value="x86_64"), \
@@ -52,7 +67,7 @@ class MarchTests(unittest.TestCase):
 
     def test_reject_invalid_march(self):
         for machine, march in (("x86_64", "armv8-a"), ("aarch64", "x86-64"),
-                               ("aarch64", "x86-64-v3"), ("x86_64", "native"),
+                               ("aarch64", "x86-64-v3"), ("x86_64", "x86-64-v5"),
                                ("riscv64", "armv8-a")):
             with self.subTest(machine=machine, march=march), \
                     mock.patch.object(builder.platform, "machine", return_value=machine):

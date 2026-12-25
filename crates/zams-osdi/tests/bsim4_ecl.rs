@@ -152,6 +152,47 @@ fn limiter_trace(lib: &Arc<OsdiLibrary>) -> Result<Vec<u64>> {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn check_x86_isa(path: &std::path::Path, simd: bool) {
+    // Match the archive workflow at instruction boundaries. A runtime
+    // dispatch guard alone still leaves VEX and EVEX in the shared object.
+    let dump = std::process::Command::new("objdump")
+        .args(["-d", "-w"])
+        .arg(path)
+        .env("LC_ALL", "C")
+        .output();
+    if let Err(e) = &dump
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        eprintln!("objdump unavailable, skipping ISA inspection");
+        return;
+    }
+    let dump = dump.unwrap();
+    assert!(dump.status.success());
+    let (mut seen, mut vex, mut evex) = (false, false, false);
+    for line in String::from_utf8_lossy(&dump.stdout).lines() {
+        let Some((addr, insn)) = line.trim_start().split_once(':') else {
+            continue;
+        };
+        if !addr.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        seen = true;
+        match insn
+            .split_ascii_whitespace()
+            .find(|b| !matches!(*b, "26" | "2e" | "36" | "3e" | "64" | "65" | "67"))
+        {
+            Some("c4" | "c5") => vex = true,
+            Some("62") => evex = true,
+            _ => continue,
+        }
+        assert!(simd, "baseline contains {line}");
+        assert!(!insn.contains("vfm") && !insn.contains("vfnm"), "{line}");
+    }
+    assert!(seen);
+    assert_eq!((vex, evex), (simd, simd));
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn bsim4_ecl_baseline_vs_v3_zero_ulp() -> Result<()> {
     let Some(path) = berkeley::library() else {
@@ -181,6 +222,7 @@ fn bsim4_ecl_baseline_vs_v3_zero_ulp() -> Result<()> {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+        check_x86_isa(&dest, march == "x86-64-v3");
         // SAFETY: both objects are built locally from the pinned Berkeley inputs.
         unsafe { OsdiLibrary::load(dest) }
     };
