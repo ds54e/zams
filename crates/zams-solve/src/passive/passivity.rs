@@ -165,9 +165,11 @@ fn triplets(h: &[C], n: usize) -> Vec<(f64, Vec<C>, Vec<C>)> {
         })
         .collect()
 }
-fn project(h: &mut [C], n: usize, limit: f64) {
-    if sigma(h, n) <= limit {
-        return;
+fn project(h: &mut [C], n: usize, limit: f64) -> Result<()> {
+    // Finite entries can have an unrepresentable gain. Check before
+    // reconstructing the singular vectors and before every rescale.
+    if super::scattering_sigma_max(n, h)? <= limit {
+        return Ok(());
     }
     for (s, u, v) in triplets(h, n) {
         if s > limit {
@@ -176,21 +178,27 @@ fn project(h: &mut [C], n: usize, limit: f64) {
             }
         }
     }
-    // Residual correlations and reconstruction roundoff can leave the
-    // full matrix above the limit even if each triplet is within it.
-    let gain = sigma(h, n);
-    if gain > limit {
+    // Rescaling can move residual correlations across the Jacobi rotation
+    // floor. Certify the rounded matrix again, even after the last rescale.
+    let mut remaining = 12;
+    loop {
+        let gain = super::scattering_sigma_max(n, h)?;
+        if gain <= limit {
+            return Ok(());
+        }
+        if remaining == 0 {
+            return Err(error("unresolved scattering gain after projection"));
+        }
+        remaining -= 1;
         let scale = (limit / gain).next_down();
-        for z in h {
+        for z in h.iter_mut() {
             *z = *z * scale;
         }
     }
 }
 /// Project a measured matrix onto the spectral-norm unit ball.
 pub fn clip_scattering(h: &mut [C], n: usize) -> Result<()> {
-    super::scattering_sigma_max(n, h)?;
-    project(h, n, 1.);
-    Ok(())
+    project(h, n, 1.)
 }
 
 impl PassiveModel {
@@ -877,7 +885,7 @@ impl PassiveModel {
                 } else {
                     1. - 1e-6
                 },
-            );
+            )?;
             for ((d, v), old) in self.direct.iter_mut().zip(dc).zip(old_dc) {
                 if unit == 0. {
                     *d = v.re;
@@ -901,7 +909,7 @@ impl PassiveModel {
             // Move the small feedthrough correction beyond the fitted
             // band. Adding the removed part at a fast pole preserves DC.
             let mut projected = self.direct_complex();
-            project(&mut projected, n, DIRECT_LIMIT - 1e-10);
+            project(&mut projected, n, DIRECT_LIMIT - 1e-10)?;
             let residue = self
                 .direct
                 .iter_mut()
@@ -962,39 +970,81 @@ mod tests {
 
     #[test]
     fn coherent_gain_across_64_ports_is_clipped_before_thermal_noise() -> Result<()> {
-        // Every pair has Gram correlation below 1e-14, but the uniform
-        // incident wave has gain 1 + 63 * coupling.
+        // Sweep weak correlations including 4.9e-15, 1e-14 and 1.63e-14.
+        // The uniform incident wave has gain 1 + 63 * coupling.
         let n = 64;
-        let coupling = 4.9e-15;
-        let mut h = vec![C::new(coupling, 0.); n * n];
-        for d in h.iter_mut().step_by(n + 1) {
-            d.re = 1.;
-        }
-        assert!(sigma(&h, n) > GAIN_LIMIT);
-        assert!(bosma_modes(&h, n, 1.).is_err());
-        let model =
-            PassiveModel::from_modes(vec![0.; n], h.iter().map(|z| z.re).collect(), vec![])?;
-        assert!(model.passivity_scale() < 1.);
-        clip_scattering(&mut h, n)?;
-        assert!(sigma(&h, n) <= 1.);
-        for s in [h, model.scattering(0.)] {
-            assert!(sigma(&s, n) <= GAIN_LIMIT);
-            let common = crate::circuit::compensated_sum(s.iter().map(|z| z.re)) / n as f64;
-            assert!(common <= GAIN_LIMIT, "common-mode gain {common}");
-            bosma_modes(&s, n, 1.)?;
+        for k in (40..=166).step_by(3) {
+            let coupling = f64::from(k) / 1e16;
+            let mut h = vec![C::new(coupling, 0.); n * n];
+            for d in h.iter_mut().step_by(n + 1) {
+                d.re = 1.;
+            }
+            assert!(sigma(&h, n) > GAIN_LIMIT);
+            assert!(bosma_modes(&h, n, 1.).is_err());
+            let model =
+                PassiveModel::from_modes(vec![0.; n], h.iter().map(|z| z.re).collect(), vec![])?;
+            assert!(model.passivity_scale() < 1.);
+            clip_scattering(&mut h, n)?;
+            for (s, limit) in [(h, 1.), (model.scattering(0.), 1. - 64. * f64::EPSILON)] {
+                let gain = sigma(&s, n);
+                assert!(
+                    gain <= limit,
+                    "coupling {coupling:e}, gain {gain} > {limit}"
+                );
+                let common = crate::circuit::compensated_sum(s.iter().map(|z| z.re)) / n as f64;
+                assert!(common <= GAIN_LIMIT, "common-mode gain {common}");
+                bosma_modes(&s, n, 1.)?;
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn projection_covers_residual_correlations_below_the_rotation_floor() -> Result<()> {
-        let mut h = [C::new(0.375 * f64::EPSILON, 0.); 16];
-        for d in h.iter_mut().step_by(5) {
-            d.re = 1.;
+    fn projection_bounds_near_unitary_and_rank_deficient_64_ports() -> Result<()> {
+        let n = 64;
+        for seed in 0..8 {
+            // Random row phases preserve Fourier orthogonality. Repeating
+            // each column twice gives 32 null directions at the same peak gain.
+            let phases: Vec<_> = (0..n)
+                .map(|i| {
+                    let key = (seed * n + i) as u64;
+                    C::unit_degrees((crate::noise::mix(key) % 360) as f64)
+                })
+                .collect();
+            for rank in [n, n / 2] {
+                let scale = (1. + 1e-12) * (rank as f64).sqrt() / n as f64;
+                let mut h: Vec<_> = (0..n * n)
+                    .map(|k| {
+                        let (i, j) = (k / n, k % rank);
+                        phases[i] * C::unit_degrees(360. * (i * j) as f64 / n as f64) * scale
+                    })
+                    .collect();
+                assert!(sigma(&h, n) > 1.);
+                clip_scattering(&mut h, n)?;
+                let gain = sigma(&h, n);
+                assert!(gain <= 1., "seed {seed}, rank {rank}, gain {gain}");
+            }
         }
-        assert!(sigma(&h, 4) > 1.);
-        clip_scattering(&mut h, 4)?;
-        assert!(sigma(&h, 4) <= 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn overflowing_static_gain_is_rejected() {
+        assert!(PassiveModel::from_modes(vec![0.; 2], vec![1e308; 4], vec![]).is_err());
+    }
+
+    #[test]
+    fn projection_covers_residual_correlations_below_the_rotation_floor() -> Result<()> {
+        for k in 9..16 {
+            let coupling = f64::from(k) * f64::EPSILON / 32.;
+            let mut h = [C::new(coupling, 0.); 16];
+            for d in h.iter_mut().step_by(5) {
+                d.re = 1.;
+            }
+            assert!(sigma(&h, 4) > 1.);
+            clip_scattering(&mut h, 4)?;
+            assert!(sigma(&h, 4) <= 1.);
+        }
         Ok(())
     }
 
