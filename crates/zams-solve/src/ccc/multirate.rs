@@ -585,7 +585,7 @@ impl MultiRate {
 
 #[cfg(test)]
 mod tests {
-    use super::super::THREE_INVERTERS;
+    use super::super::{RECONVERGENT_CMOS, THREE_INVERTERS};
     use super::*;
     use crate::{parse_netlist, CircuitBuilder, Config, Method, Mos1, MosType, Source};
 
@@ -737,14 +737,45 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn ccc_resistor_feedback_vetoes_every_inverter_in_the_ring() -> Result<()> {
-        let c = parse_netlist(&format!("{THREE_INVERTERS}\nRfb y3 a 1k"))?;
+    fn assert_uncuttable_ring(feedback: &str) -> Result<()> {
+        let c = parse_netlist(&format!("{THREE_INVERTERS}\n{feedback}"))?;
         let t = Topology::new(&c)?;
         let stages = ["y1", "y2", "y3"].map(|name| c.node(name).unwrap());
-        assert_eq!(stages.map(|node| t.can_cut[node.0]), [false; 3]);
+        assert_eq!(
+            stages.map(|node| t.can_cut[node.0]),
+            [false; 3],
+            "{feedback}"
+        );
         let [y1, y2, _] = stages;
         assert!(!c.ccc_multirate("mx", &[y1], &[y2], 1, &[])?.allowed);
+        Ok(())
+    }
+
+    #[test]
+    fn ccc_resistor_feedback_vetoes_every_inverter_in_the_ring() -> Result<()> {
+        assert_uncuttable_ring("Rfb y3 a 1k")
+    }
+
+    #[test]
+    fn ccc_moscap_feedback_vetoes_every_inverter_in_the_ring() -> Result<()> {
+        assert_uncuttable_ring("Mfb y3 a y3 0 n")
+    }
+
+    #[test]
+    fn ccc_contested_mos_feedback_vetoes_every_inverter_in_the_ring() -> Result<()> {
+        assert_uncuttable_ring("Mfb y3 a 0 0 n")?;
+        assert_uncuttable_ring("Mfb y3 a y2 0 n")
+    }
+
+    #[test]
+    fn ccc_reconvergent_static_cmos_allows_cuts() -> Result<()> {
+        let c = parse_netlist(RECONVERGENT_CMOS)?;
+        let t = Topology::new(&c)?;
+        for name in ["x", "y1", "y2", "y3", "mid"] {
+            assert!(t.can_cut[c.node(name).unwrap().0], "{name}");
+        }
+        let [y1, y2, y3] = ["y1", "y2", "y3"].map(|name| c.node(name).unwrap());
+        assert!(c.ccc_multirate("mx", &[y1, y2], &[y3], 1, &[])?.allowed);
         Ok(())
     }
 

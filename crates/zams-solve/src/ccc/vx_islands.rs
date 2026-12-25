@@ -1,6 +1,7 @@
 //! Static CMOS proofs and transactional VX demotion. Work on a separate
 //! worklist so built-in MOS1 devices can follow the native arena ordinals
 //! without changing the existing OSDI plan or its fingerprint.
+use super::super::{grounded_rail, BoundaryVetoReason};
 use super::multirate::{balanced, Checkpoint};
 use super::{Bsim, CccPlan, Channels, Circuit, Components, Node, PartitionId, Pins, GROUND};
 use crate::{error, MosType, ReducedPreset, Result};
@@ -38,15 +39,30 @@ fn planar_kind(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Feedback {
+    any: bool,
+    through_logic: bool,
+}
+
 // Iterative Kosaraju over the assembled rows, including unowned return paths.
-fn feedback(upstream: &[Vec<Node>], gates: &[Gate]) -> Vec<bool> {
+fn feedback(upstream: &[Vec<Node>], gates: &[Gate], ideal_input: &[bool]) -> Vec<Feedback> {
     let n = upstream.len();
     if gates.is_empty() {
-        return vec![false; n];
+        return vec![Feedback::default(); n];
     }
+    // A prescribed input can supply charge to several loads without their
+    // return currents changing its voltage. Keep the full strobe graph.
+    let inputs = |row: usize| -> &[Node] {
+        if ideal_input[row] {
+            &[]
+        } else {
+            &upstream[row]
+        }
+    };
     let mut downstream = vec![vec![]; n];
-    for (row, inputs) in upstream.iter().enumerate() {
-        for input in inputs {
+    for row in 0..n {
+        for input in inputs(row) {
             downstream[input.0].push(row);
         }
     }
@@ -63,7 +79,7 @@ fn feedback(upstream: &[Vec<Node>], gates: &[Gate]) -> Vec<bool> {
                 order.push(v);
             } else if !std::mem::replace(&mut seen[v], true) {
                 stack.push((v, true));
-                stack.extend(upstream[v].iter().map(|w| (w.0, false)));
+                stack.extend(inputs(v).iter().map(|w| (w.0, false)));
             }
         }
     }
@@ -81,13 +97,17 @@ fn feedback(upstream: &[Vec<Node>], gates: &[Gate]) -> Vec<bool> {
             stack.extend(downstream[v].iter().map(|&w| (w, false)));
         }
     }
-    // Diffusions within a gate and passive loads are linked both ways.
-    // Feedback requires a control edge inside the SCC, including a self-drive.
-    let mut cyclic = vec![false; n];
+    // An analog gate and its channel alone already form an SCC. Protect
+    // its rows from cuts, but extend the analog halo upstream only when
+    // the loop traverses a proven logic control (including a self-drive).
+    let mut cyclic = vec![Feedback::default(); n];
     for gate in gates {
         if let Some(head) = gate.rows.first() {
             let id = component[head.0];
-            cyclic[id] |= gate.inputs.iter().any(|g| component.get(g.0) == Some(&id));
+            if gate.inputs.iter().any(|g| component.get(g.0) == Some(&id)) {
+                cyclic[id].any = true;
+                cyclic[id].through_logic |= gate.vdd.is_some();
+            }
         }
     }
     component.into_iter().map(|id| cyclic[id]).collect()
@@ -208,7 +228,16 @@ impl Topology {
         let core = &c.core;
         let n = core.init.len();
         let mut rails = vec![None; n];
-        for rail in c.dc_boundaries(&[], |_| {})? {
+        // A time-varying input is still a signal. Only treat it as a
+        // prescribed voltage if it passes every other DC boundary check.
+        let mut ideal_input = vec![false; n];
+        for rail in c.dc_boundaries(&[], |veto| {
+            if veto.reasons == [BoundaryVetoReason::TimeDependentSource] {
+                if let Some((pin, _)) = grounded_rail(veto.positive, veto.negative) {
+                    ideal_input[pin.0] = true;
+                }
+            }
+        })? {
             rails[rail.rail.0] = Some(rail.voltage);
         }
         let signal = |node: Node| node != GROUND && rails[node.0].is_none();
@@ -253,6 +282,8 @@ impl Topology {
                     for row in [d, s].into_iter().filter(|&x| signal(x)) {
                         gate.rows.push(row);
                         owner[row.0] = Some(p.id());
+                        // Retain direct channel returns even on driven pins.
+                        ideal_input[row.0] = false;
                     }
                     gate.inputs.push(g);
                 }
@@ -261,18 +292,27 @@ impl Topology {
                 group.sort_unstable();
                 group.dedup();
             }
+            gate.vdd = gate.prove(plan.devices(p.id()), &pins, &kinds, &rails);
             if let Some(&head) = gate.rows.first() {
                 for &row in &gate.rows {
                     link(&mut upstream, head, row);
                 }
-                upstream[head.0].extend(gate.inputs.iter().copied().filter(|&g| signal(g)));
+                // Only a proven static gate has one-way control edges. A
+                // MOSCAP (D = S) or any unproved pull network can couple
+                // channel charge back to its gates, including unowned inputs.
+                for &g in gate.inputs.iter().filter(|&&g| signal(g)) {
+                    if gate.vdd.is_some() {
+                        upstream[head.0].push(g);
+                    } else {
+                        link(&mut upstream, head, g);
+                    }
+                }
                 for &i in plan.devices(p.id()) {
                     if let Pins::Mos([_, _, _, b, t, sub]) = pins[i as usize] {
                         upstream[head.0].extend([b, t, sub].into_iter().filter(|&r| signal(r)));
                     }
                 }
             }
-            gate.vdd = gate.prove(plan.devices(p.id()), &pins, &kinds, &rails);
             gates.push(gate);
         }
 
@@ -313,14 +353,18 @@ impl Topology {
                 }
                 _ => false,
             };
-            let mut nodes = rows.iter().copied().filter(|&x| signal(x));
-            if let Some(first) = nodes.next() {
-                for r in std::iter::once(first).chain(nodes) {
-                    external[r.0] = true;
-                    hazard[r.0] |= !supported_cut;
-                    // In the absence of known pin directions overestimate
-                    // the influence cone. Never traverse a fixed supply.
-                    link(&mut upstream, first, r);
+            // Unknown pin directions couple all signal terminals. Use a
+            // non-prescribed hub so stopping at a driven pin during the
+            // SCC walk cannot disconnect the other terminals of the stamp.
+            let mut hub = None;
+            for r in rows.iter().copied().filter(|&x| signal(x)) {
+                external[r.0] = true;
+                hazard[r.0] |= !supported_cut;
+                if let Some(pin) = hub {
+                    link(&mut upstream, pin, r);
+                }
+                if hub.is_none_or(|pin| ideal_input[pin.0]) {
+                    hub = Some(r);
                 }
             }
         });
@@ -333,12 +377,12 @@ impl Topology {
             }
         }
         // A passive cut needs a physical resistive path to a fixed rail.
-        let cyclic = feedback(&upstream, &gates);
+        let cyclic = feedback(&upstream, &gates, &ideal_input);
         let mut can_cut: Vec<_> = (0..n)
             .map(|i| {
                 signal(Node(i))
                     && !core.current_rows[i]
-                    && !cyclic[i]
+                    && !cyclic[i].any
                     && !hazard[i]
                     && (owner[i].is_some() || dc.root(i) == dc.root(n))
             })
@@ -351,7 +395,7 @@ impl Topology {
                     dc.join(r.0, n);
                 }
             }
-            if gate.rows.first().is_some_and(|r| cyclic[r.0]) {
+            if gate.rows.first().is_some_and(|r| cyclic[r.0].through_logic) {
                 gate.vdd = None;
             }
             if gate.vdd.is_none() {
@@ -821,7 +865,7 @@ impl Monitor<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::THREE_INVERTERS;
+    use super::super::{RECONVERGENT_CMOS, THREE_INVERTERS};
     use super::*;
     use crate::parse_netlist;
 
@@ -926,6 +970,56 @@ Mun other b 0 0 nch
         assert_eq!(planar_kind("unknown", &model, &[]), None);
     }
 
+    fn assert_analog_ring(feedback: &str) -> Result<()> {
+        let c = parse_netlist(&format!("{THREE_INVERTERS}\n{feedback}"))?;
+        let islands = c.vx_islands("vx", c.node("vdd").unwrap(), &[])?;
+        for name in ["y1", "y2", "y3"] {
+            assert!(
+                !islands.is_digital(c.node(name).unwrap()),
+                "{feedback}: {name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vx_moscap_feedback_keeps_the_entire_inverter_ring_analog() -> Result<()> {
+        assert_analog_ring("Mfb y3 a y3 0 n")?;
+        // A series resistor lets the gate voltage respond to returned charge.
+        assert_analog_ring("Vin clk 0 pulse(0 1 1n 1p 1p 1n 2n)\nRin clk a 1k\nMfb y3 a y3 0 n")
+    }
+
+    #[test]
+    fn vx_contested_mos_feedback_keeps_the_entire_inverter_ring_analog() -> Result<()> {
+        assert_analog_ring("Mfb y3 a 0 0 n")?;
+        assert_analog_ring("Mfb y3 a y2 0 n")
+    }
+
+    #[test]
+    fn vx_reconvergent_static_cmos_stays_digital() -> Result<()> {
+        let c = parse_netlist(RECONVERGENT_CMOS)?;
+        let islands = c.vx_islands("vx", c.node("vdd").unwrap(), &[])?;
+        for name in ["x", "y1", "y2", "y3", "mid"] {
+            assert!(islands.is_digital(c.node(name).unwrap()), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vx_moscap_load_keeps_only_its_driver_analog() -> Result<()> {
+        let c = parse_netlist(&format!(
+            "{THREE_INVERTERS}\nMload plate y3 plate 0 n\nR1 plate 0 1k"
+        ))?;
+        let islands = c.vx_islands("vx", c.node("vdd").unwrap(), &[])?;
+        let stages = ["y1", "y2", "y3"].map(|name| c.node(name).unwrap());
+        assert_eq!(stages.map(|r| islands.is_digital(r)), [true, true, false]);
+        assert_eq!(
+            stages.map(|r| islands.topology.can_cut[r.0]),
+            [true, true, false]
+        );
+        Ok(())
+    }
+
     #[test]
     fn vx_non_mos_feedback_keeps_the_entire_inverter_ring_analog() -> Result<()> {
         for feedback in [
@@ -933,16 +1027,12 @@ Mun other b 0 0 nch
             "Cfb y3 a 1p",
             "Rfb y3 mid 1k\nCfb mid a 1p",
             ".model sw1 sw(ron=1 roff=1meg vt=0.5)\nSfb y3 a vdd 0 sw1",
+            // A prescribed first terminal must not hide the y3 -> a path.
+            "Vclk clk 0 pulse(0 1 1n 1p 1p 1n 2n)\n\
+             .model sw1 sw(ron=1 roff=1meg vt=0.5)\nSfb clk a y3 0 sw1",
             ".model d1 d\nDfb y3 a d1",
         ] {
-            let c = parse_netlist(&format!("{THREE_INVERTERS}\n{feedback}"))?;
-            let islands = c.vx_islands("vx", c.node("vdd").unwrap(), &[])?;
-            for name in ["y1", "y2", "y3"] {
-                assert!(
-                    !islands.is_digital(c.node(name).unwrap()),
-                    "{feedback}: {name}"
-                );
-            }
+            assert_analog_ring(feedback)?;
         }
         Ok(())
     }

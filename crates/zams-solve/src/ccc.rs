@@ -400,7 +400,7 @@ impl CccPlan {
 
 #[cfg(test)]
 const THREE_INVERTERS: &str = "
-.model n nmos level=1 vto=0.3
+.model n nmos level=1 vto=0.3 cox=3e-3 cgso=1e-10 cgdo=1e-10
 .model p pmos level=1 vto=-0.3
 Vdd vdd 0 1
 M1 y1 a  vdd vdd p
@@ -409,6 +409,26 @@ M3 y2 y1 vdd vdd p
 M4 y2 y1 0 0 n
 M5 y3 y2 vdd vdd p
 M6 y3 y2 0 0 n";
+
+// Two branches from x reconverge at a NAND. M9 drives the stack midpoint
+// when M8 is off, so every diffusion has a complementary pull network.
+#[cfg(test)]
+const RECONVERGENT_CMOS: &str = "
+.model n nmos level=1 vto=0.3 cox=3e-3 cgso=1e-10 cgdo=1e-10
+.model p pmos level=1 vto=-0.3 cox=3e-3 cgso=1e-10 cgdo=1e-10
+Vdd vdd 0 1
+Va a 0 pulse(0 1 1n 1p 1p 1n 2n)
+M0p x a vdd vdd p
+M0n x a 0 0 n
+M1 y1 x vdd vdd p
+M2 y1 x 0 0 n
+M3 y2 x vdd vdd p
+M4 y2 x 0 0 n
+M5 y3 y1 vdd vdd p
+M6 y3 y2 vdd vdd p
+M7 y3 y1 mid 0 n
+M8 mid y2 0 0 n
+M9 mid y2 vdd vdd p";
 
 #[cfg(test)]
 #[path = "ccc/tests.rs"]
