@@ -36,7 +36,10 @@ fn signed_arithmetic_preserves_integer_and_real_consumers() {
         ("N**(-D)", 0.),
         ("(-1)**(-D)", -1.),
         ("0**0", 1.),
-        ("wide/2", 2147483648.),
+        ("wide/2", 0.),
+        ("(3**40) & 1", 1.),
+        ("(2**40)/2", 0.),
+        ("(2**31)/2", -1073741824.),
         ("wide+N", -7.),
         ("(M-1)*D", 2147483645.),
     ];
@@ -54,7 +57,7 @@ fn signed_arithmetic_preserves_integer_and_real_consumers() {
     let (ir, typed) = lower(&src, &Default::default());
     assert_eq!(ir.params["quotient"], -2.);
     assert_eq!(ir.params["remainder"], -1.);
-    assert_eq!(ir.params["wide"], 4294967296.);
+    assert_eq!(ir.params["wide"], 0.);
     let rows = typed.evaluate(&[0.]).unwrap().branches;
     assert_eq!(rows.len(), cases.len());
     for ((expr, expected), row) in cases.into_iter().zip(rows) {
@@ -74,6 +77,93 @@ fn signed_arithmetic_preserves_integer_and_real_consumers() {
             "{call} missing in {va}"
         );
     }
+    compile_osdi_if_available(&ir.module_name, &va);
+}
+
+#[test]
+fn constant_integer_powers_and_right_shifts_fold_in_parameter_defaults() {
+    for (declaration, name, expected) in [
+        ("localparam real k=2**3", "k", 8.),
+        ("localparam wide=2**32", "wide", 0.),
+        ("parameter integer k=3**40", "k", 689956897.),
+        ("parameter real k=2**31", "k", -2147483648.),
+        ("localparam integer k=(-1 >> 1)", "k", 2147483647.),
+        ("localparam integer k=(-7 >>> 2)", "k", -2.),
+    ] {
+        let src = format!(
+            "module defaults(inout electrical p);
+             {declaration};
+             analog I(p) <+ {name}; endmodule"
+        );
+        let (ir, typed) = lower(&src, &Default::default());
+        check_currents(&typed, 0., &[expected]);
+        let va = ir.emit_openvaf_va();
+        assert!(va.contains(&format!(" {name} = {expected:e};")), "{va}");
+        assert!(!va.contains("analog function"), "{va}");
+        compile_osdi_if_available(&ir.module_name, &va);
+    }
+}
+
+#[test]
+fn parameter_dependent_integer_powers_compile_without_freezing_overrides() {
+    for declaration in [
+        "localparam integer",
+        "parameter integer",
+        "localparam real",
+        "parameter real",
+    ] {
+        let src = format!(
+            "module defaults(inout electrical p);
+             parameter integer N=2;
+             parameter integer M=3;
+             {declaration} k=N**M;
+             analog I(p) <+ k; endmodule"
+        );
+        let (ir, typed) = lower(&src, &Default::default());
+        check_currents(&typed, 0., &[8.]);
+        let va = ir.emit_openvaf_va();
+        assert!(
+            va.contains(&format!("{declaration} k = defaults_$iparam_pow0(N, M);")),
+            "{va}"
+        );
+        assert!(!va.contains("while") && !va.contains("pow("), "{va}");
+        compile_osdi_if_available(&ir.module_name, &va);
+    }
+}
+
+#[test]
+fn nested_parameter_powers_keep_separate_operands() {
+    let src = "module chain(inout electrical p);
+        parameter integer N=2, M=3;
+        localparam real k=N**(M**N);
+        analog I(p) <+ k; endmodule";
+    let (ir, typed) = lower(src, &Default::default());
+    check_currents(&typed, 0., &[512.]);
+    let va = ir.emit_openvaf_va();
+    assert!(
+        va.contains("chain_$iparam_pow0(N, chain_$iparam_pow1(M, N))"),
+        "{va}"
+    );
+    compile_osdi_if_available(&ir.module_name, &va);
+}
+
+#[test]
+fn logical_shift_of_parameter_power_keeps_the_sign_bit_as_data() {
+    let src = "module shifted(inout electrical p);
+        parameter integer N=-2, M=3;
+        localparam k=(N**M) >> 1;
+        analog begin I(p) <+ k; I(p) <+ (N**M) >> 1; end endmodule";
+    let (ir, typed) = lower(src, &Default::default());
+    check_currents(&typed, 0., &[2147483644., 2147483644.]);
+    let va = ir.emit_openvaf_va();
+    assert!(
+        va.contains("shifted_$iparam_shr0(shifted_$iparam_pow0(N, M), 1)"),
+        "{va}"
+    );
+    assert!(
+        va.contains("shifted_$ishr0(shifted_$ipow0(N, M), 1)"),
+        "{va}"
+    );
     compile_osdi_if_available(&ir.module_name, &va);
 }
 
@@ -100,8 +190,10 @@ fn shift_counts_preserve_sign_and_word_boundaries() {
         (2.5, -64., 536870911., -1.),
         (31., 0., 1., -1.),
         (32., 0., 0., -1.),
+        (33., 0., 0., -1.),
     ] {
-        check_currents(&typed, count, &[left, left, logical, signed, 0., -1.]);
+        // The integer expression 2**32 wraps to a zero shift count.
+        check_currents(&typed, count, &[left, left, logical, signed, -8., -8.]);
     }
     let err = typed.evaluate(&[-0.5]).unwrap_err();
     assert_eq!(err.code, "VAMS-EVAL002");
@@ -126,10 +218,10 @@ fn shift_and_bitwise_guards_propagate_nan_and_infinity() {
     let src = "module guards(inout electrical p);
         analog begin
             I(p) <+ (7 << (V(p)==1 ? -1 : 1)) & 0;
-            I(p) <+ 0 | (((-2) ** (V(p)==2 ? 1025 : 1)) >>> 1);
-            I(p) <+ (7 >> (2 ** (V(p)==3 ? 1024 : 0))) ^ 1;
+            I(p) <+ 0 | (((V(p)==2 ? 0 : -2) ** (V(p)==2 ? -1 : 1)) >>> 1);
+            I(p) <+ (7 >> (0 ** (V(p)==3 ? -1 : 0))) ^ 1;
             I(p) <+ ~((1 / (V(p)==4 ? 0 : 1)) <<< 2);
-            I(p) <+ (2 ** (V(p)==5 ? 1024 : 3)) ^~ 7;
+            I(p) <+ ((V(p)==5 ? 0 : 2) ** (V(p)==5 ? -1 : 3)) ^~ 7;
             I(p) <+ 0 & (1 % (V(p)==6 ? 0 : 2));
         end endmodule";
     let mut opts = ElaborateOptions::default();
@@ -165,7 +257,7 @@ fn shift_and_bitwise_guards_propagate_nan_and_infinity() {
         let body = helper(name);
         assert!(
             body.contains(
-                "!(abs(x) - abs(x) == 0.0 && abs(y) - abs(y) == 0.0 && y != 0.0) ? (0.0 / 0.0) :"
+                "!(abs(x) - abs(x) == 0.0 && abs(y) - abs(y) == 0.0 && divisor != 0.0) ? (0.0 / 0.0) :"
             ),
             "{body}"
         );

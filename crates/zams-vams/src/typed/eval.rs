@@ -65,9 +65,36 @@ impl EvalScratch {
     }
 }
 
-// Keep the low 32 bits of integer expressions, including unsigned masks.
-pub(super) fn word(x: f64) -> i32 {
-    (x % 4_294_967_296.) as i64 as i32
+// Keep the low 32 bits, including unsigned masks. A cast alone would turn
+// a non-finite operand into a valid word and hide the domain error.
+pub(super) fn word(x: f64) -> Option<i32> {
+    x.is_finite().then(|| (x % 4_294_967_296.) as i64 as i32)
+}
+
+// Keep the signed zero exponent of a directly seeded base partial. All
+// other inactive terms contribute +0, even when the unused slope is singular.
+fn pow_tangent(
+    a: f64,
+    b: f64,
+    da: f64,
+    db: f64,
+    base_slope: impl FnOnce() -> f64,
+    exponent_slope: impl FnOnce() -> f64,
+) -> f64 {
+    if b == 0. && db == 0. {
+        return BinaryMath::PowZeroExponent.value(da, b);
+    }
+    let base = if da == 0. || b == 0. {
+        0.
+    } else {
+        base_slope() * da
+    };
+    let exponent = if db == 0. || (a == 0. && b > 0.) {
+        0.
+    } else {
+        exponent_slope() * db
+    };
+    base + exponent
 }
 
 impl Dual {
@@ -129,20 +156,37 @@ impl Dual {
                 (if remainder == 0. { 0. } else { remainder }, 0.)
             }
             Binary::Mod => (f64::NAN, 0.),
-            Binary::BitAnd => (f64::from(word(a) & word(b)), 0.),
-            Binary::BitOr => (f64::from(word(a) | word(b)), 0.),
-            Binary::BitXor => (f64::from(word(a) ^ word(b)), 0.),
-            Binary::BitXnor => (f64::from(!(word(a) ^ word(b))), 0.),
-            Binary::Shl | Binary::Ashl | Binary::Shr | Binary::Ashr if b < 0. => (f64::NAN, 0.),
-            // A count at least as wide as the operand shifts out every bit.
-            Binary::Shl | Binary::Ashl => {
-                (f64::from(word(a).checked_shl(b as u32).unwrap_or(0)), 0.)
+            Binary::BitAnd | Binary::BitOr | Binary::BitXor | Binary::BitXnor => {
+                let (Some(x), Some(y)) = (word(a), word(b)) else {
+                    return f64::NAN.into();
+                };
+                let result = match op {
+                    Binary::BitAnd => x & y,
+                    Binary::BitOr => x | y,
+                    Binary::BitXor => x ^ y,
+                    Binary::BitXnor => !(x ^ y),
+                    _ => unreachable!(),
+                };
+                (f64::from(result), 0.)
             }
-            Binary::Shr => (
-                f64::from((word(a) as u32).checked_shr(b as u32).unwrap_or(0) as i32),
-                0.,
-            ),
-            Binary::Ashr => (f64::from(word(a) >> (b as u32).min(31)), 0.),
+            Binary::Shl | Binary::Ashl | Binary::Shr | Binary::Ashr => {
+                let Some(x) = word(a) else {
+                    return f64::NAN.into();
+                };
+                if !b.is_finite() || b < 0. {
+                    return f64::NAN.into();
+                }
+                // Check the full count. Only arithmetic right shifts retain
+                // the sign bit at and beyond the word width.
+                let count = b as u32;
+                let result = match op {
+                    Binary::Shl | Binary::Ashl => x.checked_shl(count).unwrap_or(0),
+                    Binary::Shr => (x as u32).checked_shr(count).unwrap_or(0) as i32,
+                    Binary::Ashr => x >> count.min(31),
+                    _ => unreachable!(),
+                };
+                (f64::from(result), 0.)
+            }
             Binary::Add => (a + b, da + db),
             Binary::Sub => (a - b, da - db),
             Binary::Mul => (a * b, da * b + a * db),
@@ -152,17 +196,10 @@ impl Dual {
             }
             Binary::Pow => {
                 let y = a.powf(b);
-                let base = if da == 0. || b == 0. {
-                    0.
-                } else {
-                    b * a.powf(b - 1.) * da
-                };
-                let exponent = if db == 0. || (a == 0. && b > 0.) {
-                    0.
-                } else {
-                    y * a.ln() * db
-                };
-                (y, base + exponent)
+                (
+                    y,
+                    pow_tangent(a, b, da, db, || b * a.powf(b - 1.), || y * a.ln()),
+                )
             }
         };
         Self { value, derivative }
@@ -187,7 +224,7 @@ impl PowPartial {
         // For a locally fixed zero exponent the power is identically one,
         // including at zero base. Avoid evaluating the unused negative power.
         if b == 0. && exponent.derivative == 0. {
-            return 0.0.into();
+            return b.into();
         }
         let power = base.binary(Binary::Pow, exponent.binary(Binary::Sub, 1.0.into()));
         exponent.binary(Binary::Mul, power)
@@ -203,19 +240,14 @@ impl Unary {
     fn value_slope(self, x: f64) -> (f64, Option<f64>) {
         match self {
             Self::Not => (f64::from(x == 0.), None),
-            Self::Round { .. } => (
-                if x.is_finite() {
-                    f64::from(word(x.round()))
-                } else {
-                    f64::NAN
-                },
-                None,
-            ),
-            Self::BitNot => (f64::from(!word(x)), None),
+            Self::Round { .. } => (word(x.round()).map_or(f64::NAN, f64::from), None),
+            Self::BitNot => (word(x).map_or(f64::NAN, |n| f64::from(!n)), None),
             // Preserve a signed zero for subsequent real promotion or power.
             Self::IntegerNeg if x == 0. => (-x, None),
-            Self::IntegerNeg if x.is_finite() => (f64::from(word(x).wrapping_neg()), None),
-            Self::IntegerNeg => (f64::NAN, None),
+            Self::IntegerNeg => (
+                word(x).map_or(f64::NAN, |n| f64::from(n.wrapping_neg())),
+                None,
+            ),
             Self::Neg => (-x, Some(-1.)),
             Self::Exp => {
                 let y = x.exp();
@@ -261,32 +293,83 @@ impl Binary {
 }
 
 impl BinaryMath {
+    // Half the radius fits even at MAX, MAX. If halving erased both
+    // coordinates, scale first by an exact power of two and retry.
+    fn atan2_radius(a: f64, b: f64) -> (f64, f64) {
+        let r = (0.5 * a).hypot(0.5 * b);
+        if r == 0. && (a != 0. || b != 0.) {
+            let scale = 2.0_f64.powi(512);
+            return ((0.5 * (a * scale)).hypot(0.5 * (b * scale)), scale);
+        }
+        (r, 1.)
+    }
+
     pub(super) fn value(self, a: f64, b: f64) -> f64 {
         match self {
             Self::Hypot => a.hypot(b),
             Self::Atan2 => a.atan2(b),
             Self::Min => a.min(b),
             Self::Max => a.max(b),
+            // A normal coordinate survives halving. Avoid a second hypot
+            // on the ordinary symbolic path.
+            Self::Atan2Scale if a.is_normal() || b.is_normal() => 1.,
+            Self::Atan2Scale => Self::atan2_radius(a, b).1,
+            Self::RadialRatio if b == 0. => 0.,
+            Self::RadialRatio => a / b,
+            // At the origin the cross term is already a signed, seeded zero.
+            Self::Atan2Slope if b == 0. => a,
+            // The final division can itself underflow on a very long axis.
+            Self::Atan2Slope => a / b + 0.,
+            Self::PowZeroExponent if b == 0. && a > 0. => b,
+            Self::PowZeroExponent => 0.,
+            Self::PowTerm if b == 0. => a + 0.,
+            Self::PowTerm => a,
         }
     }
 
     // Share the partials across Jacobian lanes and the scalar replay path.
     fn evaluate(self, a: f64, b: f64) -> (f64, impl Fn(f64, f64) -> f64) {
         let value = self.value(a, b);
-        let (x, y) = match self {
-            Self::Hypot => (a / value, b / value),
+        let (x, y, scale) = match self {
+            Self::Hypot if value == 0. => (0., 0., 1.),
+            Self::Hypot => (a / value, b / value, 1.),
             Self::Atan2 => {
-                // Half the radius is representable even at MAX, MAX.
-                let r = (0.5 * a).hypot(0.5 * b);
-                (0.25 * (b / r) / r, -0.25 * (a / r) / r)
+                let (r, scale) = Self::atan2_radius(a, b);
+                if r == 0. {
+                    (0., 0., 1.)
+                } else {
+                    (
+                        0.25 * (b * scale / r) / r,
+                        -0.25 * (a * scale / r) / r,
+                        scale,
+                    )
+                }
             }
+            Self::Atan2Scale
+            | Self::RadialRatio
+            | Self::Atan2Slope
+            | Self::PowZeroExponent
+            | Self::PowTerm => (0., 0., 1.),
             // Use the symmetric derivative at a tie.
-            Self::Min | Self::Max if a == b => (0.5, 0.5),
-            Self::Min | Self::Max if a == value => (1., 0.),
-            Self::Min | Self::Max => (0., 1.),
+            Self::Min | Self::Max if a == b => (0.5, 0.5, 1.),
+            Self::Min | Self::Max if a == value => (1., 0., 1.),
+            Self::Min | Self::Max => (0., 1., 1.),
         };
         let term = |slope: f64, seed: f64| if seed == 0. { 0. } else { slope * seed };
-        (value, move |da, db| term(x, da) + term(y, db))
+        (value, move |da, db| {
+            if matches!(self, Self::PowTerm) {
+                // Only the sign of a zero primal changes.
+                da
+            } else if matches!(self, Self::RadialRatio | Self::Atan2Slope) && b != 0. {
+                // Same order as Dual::binary(Div), without a reciprocal
+                // that could overflow before cancellation.
+                (da - value * db) / b
+            } else {
+                // Undo the subnormal rescaling after combining the terms so
+                // a radial direction can cancel before either term overflows.
+                (term(x, da) + term(y, db)) * scale
+            }
+        })
     }
 }
 
@@ -728,6 +811,35 @@ mod tests {
     }
 
     #[test]
+    fn shifts_and_bitwise_ops_reject_non_finite_operands_before_conversion() {
+        use Binary::*;
+        for (op, expected) in [
+            (Shl, [-7., -2147483648., 0., 0.]),
+            (Ashl, [-7., -2147483648., 0., 0.]),
+            (Shr, [-7., 1., 0., 0.]),
+            (Ashr, [-7., -1., -1., -1.]),
+        ] {
+            assert!(op.value(-7., -1.).is_nan());
+            for (count, value) in [0., 31., 32., 33.].into_iter().zip(expected) {
+                assert_eq!(
+                    op.value(-7., count).to_bits(),
+                    f64::to_bits(value),
+                    "{op:?} {count}"
+                );
+            }
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(word(bad).is_none());
+            assert!(Unary::BitNot.value(bad).is_nan());
+            for op in [Shl, Ashl, Shr, Ashr, BitAnd, BitOr, BitXor, BitXnor] {
+                assert!(op.value(bad, 0.).is_nan(), "{op:?}");
+                assert!(op.value(bad, 33.).is_nan(), "{op:?}");
+                assert!(op.value(-7., bad).is_nan(), "{op:?}");
+            }
+        }
+    }
+
+    #[test]
     fn integer_stores_only_mark_bias_dependent_rounding_piecewise() {
         use crate::typed::Capabilities;
         let mut options = crate::ElaborateOptions::default();
@@ -859,6 +971,178 @@ mod tests {
         }
     }
 
+    fn check_kernels(ir: &TypedAnalogIr, inputs: &[f64]) -> Result<Evaluation, Diagnostic> {
+        let vm = ir.vm(inputs, DEFAULT_TEMPERATURE_K).unwrap();
+        let limiter = Limiter::Fixed;
+        let chunk = ir.evaluate_chunks(
+            &vm,
+            limiter,
+            &mut EvalScratch::default(),
+            ir.empty_evaluation(limiter).unwrap(),
+        );
+        let scalar = ir.evaluate_vm(vm, limiter, &mut EvalScratch::default());
+        match &scalar {
+            Ok(rows) => assert_bits(&chunk.unwrap(), rows),
+            Err(error) => {
+                assert!(chunk.is_none());
+                assert_eq!(&ir.evaluate(inputs).unwrap_err(), error);
+            }
+        }
+        scalar
+    }
+
+    #[test]
+    fn polar_partials_match_ddx_bits_including_signed_origins_and_axes() {
+        let ir = compile(
+            "I(a) <+ hypot(V(a), V(b));
+             I(a) <+ ddx(hypot(V(a), V(b)), V(a));
+             I(a) <+ ddx(hypot(V(a), V(b)), V(b));
+             I(a) <+ atan2(V(a), V(b));
+             I(a) <+ ddx(atan2(V(a), V(b)), V(a));
+             I(a) <+ ddx(atan2(V(a), V(b)), V(b));",
+        );
+        for [a, b] in [
+            [0., 0.],
+            [-0., 0.],
+            [0., -0.],
+            [-0., -0.],
+            [3., 4.],
+            [-1.25, 4.1],
+            [1., -0.],
+            [-0., -2.],
+            [1e-150, -2e-150],
+            [1e308, -1e308],
+        ] {
+            let rows = check_kernels(&ir, &[a, b]).unwrap().branches;
+            let radius = a.hypot(b);
+            let half = (0.5 * a).hypot(0.5 * b);
+            let expected = if radius == 0. {
+                for i in [1, 2, 4, 5] {
+                    assert_eq!(rows[i].df_dv, [0., 0.]);
+                }
+                [[0.; 2]; 2]
+            } else {
+                // Preserve the original operation order away from the origin.
+                [
+                    [a / radius, b / radius],
+                    [0.25 * (b / half) / half, -0.25 * (a / half) / half],
+                ]
+            };
+            for (i, primal, slopes) in [(0, radius, expected[0]), (3, a.atan2(b), expected[1])] {
+                assert_eq!(rows[i].f.to_bits(), primal.to_bits());
+                for (j, slope) in slopes.into_iter().enumerate() {
+                    let bits = rows[i].df_dv[j].to_bits();
+                    assert_eq!(
+                        bits,
+                        (slope + 0.).to_bits(),
+                        "({a}, {b}), row {i}, column {j}"
+                    );
+                    assert_eq!(
+                        rows[i + 1 + j].f.to_bits(),
+                        bits,
+                        "({a}, {b}), row {i}, column {j}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn negative_seeds_preserve_signed_zero_in_ad_and_ddx() {
+        for (expr, node, inputs, expected) in [
+            ("hypot(-V(a), V(b))", "a", &[0., 1.][..], 0.0_f64),
+            ("hypot(-V(a), V(b))", "a", &[-0., 1.], 0.),
+            ("hypot(-V(a), -V(a))", "a", &[0.], -0.),
+            ("atan2(-V(a), -V(a))", "a", &[0.], -0.),
+            ("atan2(-V(a), V(a))", "a", &[-0.], 0.),
+            ("atan2(-V(a), 0)", "a", &[1.], 0.),
+            ("atan2(-V(a), 2)", "a", &[1e308], 0.),
+            ("pow(0, -V(b))", "b", &[-1.], 0.),
+            ("pow(-V(a), 2)", "a", &[-0.], 0.),
+            ("pow(-V(a), 2-V(a))", "a", &[-0.], 0.),
+            ("pow(V(a), V(b))", "a", &[-0., 2.], 0.),
+            ("pow(V(a), -0.0)", "a", &[2.], -0.),
+            ("pow(-V(a), -0.0)", "a", &[-2.], 0.),
+            ("pow(-2, pow(V(a), -0.0))", "a", &[2.], 0.),
+        ] {
+            let ir = compile(&format!(
+                "I({node}) <+ {expr}; I({node}) <+ ddx({expr}, V({node}));"
+            ));
+            let rows = check_kernels(&ir, inputs).unwrap().branches;
+            let ad = rows[0].df_dv[0].to_bits();
+            assert_eq!(ad, expected.to_bits(), "{expr} at {inputs:?}");
+            assert_eq!(rows[1].f.to_bits(), ad, "{expr} at {inputs:?}");
+        }
+    }
+
+    #[test]
+    fn least_subnormal_is_not_the_origin() {
+        let tiny = f64::from_bits(1);
+        assert_eq!(0.5 * tiny, 0.);
+        let ir = compile(
+            "I(a) <+ hypot(V(a), V(b));
+             I(a) <+ ddx(hypot(V(a), V(b)), V(a));",
+        );
+        let rows = check_kernels(&ir, &[tiny, 0.]).unwrap().branches;
+        assert_eq!(rows[0].f.to_bits(), tiny.to_bits());
+        assert_eq!(rows[0].df_dv, [1., 0.]);
+        assert_eq!(rows[1].f.to_bits(), rows[0].df_dv[0].to_bits());
+        assert_eq!(rows[1].df_dv, [0., 0.]);
+
+        // The radial derivative is zero. The transverse derivative -1/tiny
+        // genuinely overflows, and must still trigger the VM diagnostic.
+        let (angle, tangent) = BinaryMath::Atan2.evaluate(tiny, 0.);
+        assert_eq!(angle.to_bits(), tiny.atan2(0.).to_bits());
+        assert_eq!(tangent(1., 0.).to_bits(), 0f64.to_bits());
+        assert_eq!(tangent(0., 1.), f64::NEG_INFINITY);
+        // Check the symbolic values without seeding an overflowing second
+        // derivative of hypot or the transverse derivative of atan2.
+        let ir = compile(
+            "I(a) <+ ddx(hypot(V(a), V(b)), V(b));
+             I(a) <+ ddx(atan2(V(a), V(b)), V(a));",
+        );
+        let regs = event_values(&ir.ops, &[tiny, 0.], &[], 0., DEFAULT_TEMPERATURE_K).unwrap();
+        assert_eq!(
+            regs[ir.contributions[0].f].to_bits(),
+            rows[0].df_dv[1].to_bits()
+        );
+        assert_eq!(
+            regs[ir.contributions[1].f].to_bits(),
+            tangent(1., 0.).to_bits()
+        );
+        for expr in ["atan2(V(a), V(b))", "ddx(atan2(V(a), V(b)), V(b))"] {
+            let ir = compile(&format!("I(a) <+ {expr};"));
+            let err = check_kernels(&ir, &[tiny, 0.]).unwrap_err();
+            assert_eq!(err.code, "VAMS-EVAL002");
+            let values = event_values(&ir.ops, &[tiny, 0.], &[], 0., DEFAULT_TEMPERATURE_K);
+            assert_eq!(values.is_err(), expr.starts_with("ddx"));
+        }
+        for expr in ["atan2(V(a), 0)", "atan2(V(a), V(a))", "atan2(0, V(a))"] {
+            let ir = compile(&format!("I(a) <+ {expr}; I(a) <+ ddx({expr}, V(a));"));
+            let rows = check_kernels(&ir, &[tiny]).unwrap().branches;
+            assert_eq!(rows[0].df_dv[0].to_bits(), 0f64.to_bits());
+            assert_eq!(rows[1].f.to_bits(), rows[0].df_dv[0].to_bits());
+            assert_eq!(rows[1].df_dv, [0.]);
+        }
+    }
+
+    #[test]
+    fn ddx_zero_base_power_checks_the_runtime_exponent_even_without_a_seed() {
+        let ir = compile("I(b) <+ ddx(pow(0, V(b)), V(b));");
+        for b in [f64::from_bits(1), 0.5, 1., 2.] {
+            let row = &check_kernels(&ir, &[b]).unwrap().branches[0];
+            assert_eq!(row.f.to_bits(), 0f64.to_bits());
+            assert_eq!(row.df_dv, [0.]);
+        }
+        for b in [-1., -0., 0.] {
+            let error = check_kernels(&ir, &[b]).unwrap_err();
+            assert_eq!(error.code, "VAMS-EVAL002");
+            // A seeded primal pow can fail first and mask a wrongly folded ddx.
+            let unseeded = event_values(&ir.ops, &[b], &[], 0., DEFAULT_TEMPERATURE_K).unwrap_err();
+            assert_eq!(unseeded, error);
+        }
+    }
+
     fn wide_program(nodes: usize, body: &str) -> TypedAnalogIr {
         let ports = (0..nodes).map(|i| format!("n{i}")).collect::<Vec<_>>();
         let sum = ports
@@ -979,6 +1263,21 @@ mod tests {
             .unwrap();
         assert_eq!(baseline.branches[0].f.to_bits(), (-0.0_f64).to_bits());
         assert_bits(&ir.evaluate(&inputs).unwrap(), &baseline);
+
+        // A seeded zero exponent falls back to scalar replay. Its last
+        // column must not change the sign observed for the base partial.
+        for (expr, inputs, col) in [
+            ("pow(V(a), V(b))", [2., -0.], 0),
+            ("pow(V(b), V(a))", [-0., 2.], 1),
+        ] {
+            let ir = compile(&format!(
+                "I(a) <+ {expr}; I(a) <+ ddx({expr}, V({}));",
+                ["a", "b"][col]
+            ));
+            let rows = ir.evaluate(&inputs).unwrap().branches;
+            assert_eq!(rows[0].df_dv[col].to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(rows[1].f.to_bits(), rows[0].df_dv[col].to_bits());
+        }
     }
 
     #[test]

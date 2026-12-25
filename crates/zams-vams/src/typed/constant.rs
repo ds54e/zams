@@ -150,41 +150,23 @@ impl IntegerOp {
 
     pub(super) fn value(self, a: f64, b: f64) -> f64 {
         use super::eval::word;
-        if !a.is_finite() || !b.is_finite() {
+        let (Some(x), Some(y)) = (word(a), word(b)) else {
             return f64::NAN;
-        }
-        // Reduce each operand first, before a large power can absorb low bits.
-        match self {
-            Self::Add => f64::from(word(a).wrapping_add(word(b))),
-            Self::Sub => f64::from(word(a).wrapping_sub(word(b))),
-            Self::Mul => f64::from(word(a).wrapping_mul(word(b))),
-            Self::Div => integer_div(a, b),
-            Self::Pow => integer_pow(a, b),
-        }
-    }
-}
-
-// Keep division by zero non-finite for the caller's source-located domain check.
-pub(super) fn integer_div(a: f64, b: f64) -> f64 {
-    if a == f64::from(i32::MIN) && b == -1. {
-        return a;
-    }
-    let quotient = (a / b).trunc();
-    // An integer quotient of zero has no sign when promoted back to real.
-    if quotient == 0. {
-        0.
-    } else {
-        quotient
-    }
-}
-
-pub(super) fn integer_pow(base: f64, exponent: f64) -> f64 {
-    // Only ±1 have nonzero integral reciprocals. Leave 0 ** -n
-    // non-finite for the same active-domain check as integer division.
-    if exponent < 0. && base.abs() > 1. {
-        0.
-    } else {
-        base.powf(exponent)
+        };
+        f64::from(match self {
+            Self::Add => x.wrapping_add(y),
+            Self::Sub => x.wrapping_sub(y),
+            Self::Mul => x.wrapping_mul(y),
+            Self::Div if y == 0 => return f64::NAN,
+            Self::Div => x.wrapping_div(y),
+            // Preserve a signed zero for odd positive powers before real promotion.
+            Self::Pow if a == 0. && y > 0 && y & 1 != 0 => return a,
+            // Only ±1 have nonzero integral reciprocals. Keep 0 ** -n a domain error.
+            Self::Pow if y < 0 && x == 0 => return f64::NAN,
+            Self::Pow if y < 0 && x != 1 && x != -1 => 0,
+            // Binary exponentiation wraps every product, even above 2^53.
+            Self::Pow => x.wrapping_pow(y.unsigned_abs()),
+        })
     }
 }
 
@@ -448,7 +430,44 @@ fn fold<T: Copy + Into<Number>>(
 
 #[cfg(test)]
 mod tests {
+    use super::IntegerOp;
     use crate::{compile_typed_vams, compile_vams};
+
+    #[test]
+    fn integer_powers_and_division_use_signed_words_before_promotion() {
+        // Positive exponent references use Python pow(base, exponent, 2**32)
+        // interpreted as signed words. Negative powers truncate toward zero.
+        for (expr, expected) in [
+            ("(3**40) & 1", 1.),
+            ("3**40", 689956897.),
+            ("(-3)**41", -2069870691.),
+            ("123456789**987654321", -592730539.),
+            ("(2**40)/2", 0.),
+            ("(2**31)/2", -1073741824.),
+            ("(2**31)/(-1)", -2147483648.),
+            ("(-1)**(-2147483648)", 1.),
+            ("(-1)**(-3)", -1.),
+            ("(-2)**(-3)", 0.),
+            ("0**0", 1.),
+            ("2.0**40", 1099511627776.),
+        ] {
+            let src = format!(
+                "module m(inout electrical p);
+                localparam k = {expr};
+                analog I(p) <+ {expr}; endmodule"
+            );
+            let flat = compile_vams(&src, &Default::default()).unwrap().analog_ir;
+            assert_eq!(flat.params["k"].to_bits(), f64::to_bits(expected), "{expr}");
+            let ir = compile_typed_vams(&src, &Default::default()).unwrap();
+            let row = &ir.evaluate(&[0.]).unwrap().branches[0];
+            assert_eq!(row.f.to_bits(), expected.to_bits(), "{expr}");
+            assert_eq!(row.df_dv, [0.]);
+        }
+        let modulus = 4294967296.;
+        assert_eq!(IntegerOp::Div.value(modulus + 7., modulus - 2.), -3.);
+        assert!(IntegerOp::Div.value(1., modulus).is_nan());
+        assert!(IntegerOp::Pow.value(0., -1.).is_nan());
+    }
 
     #[test]
     fn overridden_defaults_still_resolve_names_but_skip_numeric_domains() {

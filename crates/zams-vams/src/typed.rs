@@ -203,6 +203,12 @@ enum BinaryMath {
     Hypot,
     Min,
     Max,
+    // Internal operations for ddx without a piecewise voltage condition.
+    Atan2Scale,
+    RadialRatio,
+    Atan2Slope,
+    PowZeroExponent,
+    PowTerm,
 }
 
 impl BinaryMath {
@@ -2028,34 +2034,32 @@ impl TypedAnalogIr {
                     let (da, db) = (d(a), d(b));
                     if da == 0 && db == 0 {
                         0
+                    } else if matches!(op, BinaryMath::Hypot) {
+                        let x = self.radial_term(a, i, da, loc);
+                        let y = self.radial_term(b, i, db, loc);
+                        self.sum_partials(x, y, loc)
                     } else {
-                        // Normalize before multiplication to avoid squaring large voltages.
-                        let radius = match op {
-                            BinaryMath::Hypot => i,
-                            BinaryMath::Atan2 => {
-                                // As in the VM, use half the radius and compensate
-                                // for both divisions in the angular derivative.
-                                let half = self.emit(Op::Constant(0.5), loc);
-                                let x = self.diff_binary(Binary::Mul, half, a, loc);
-                                let y = self.diff_binary(Binary::Mul, half, b, loc);
-                                self.emit(Op::Math(BinaryMath::Hypot, x, y), loc)
-                            }
-                            BinaryMath::Min | BinaryMath::Max => unreachable!(),
-                        };
-                        let u = self.diff_binary(Binary::Div, a, radius, loc);
-                        let v = self.diff_binary(Binary::Div, b, radius, loc);
-                        if matches!(op, BinaryMath::Hypot) {
-                            let x = self.diff_binary(Binary::Mul, u, da, loc);
-                            let y = self.diff_binary(Binary::Mul, v, db, loc);
-                            self.diff_binary(Binary::Add, x, y, loc)
-                        } else {
-                            let x = self.diff_binary(Binary::Mul, v, da, loc);
-                            let y = self.diff_binary(Binary::Mul, u, db, loc);
-                            let cross = self.diff_binary(Binary::Sub, x, y, loc);
-                            let quarter = self.emit(Op::Constant(0.25), loc);
-                            let cross = self.diff_binary(Binary::Mul, quarter, cross, loc);
-                            self.diff_binary(Binary::Div, cross, radius, loc)
-                        }
+                        debug_assert!(matches!(op, BinaryMath::Atan2));
+                        // Use the VM's half-radius normalization. Scaling both
+                        // inputs leaves the angle unchanged, but its partials
+                        // require one factor of the scale by the chain rule.
+                        let scale = self.emit(Op::Math(BinaryMath::Atan2Scale, a, b), loc);
+                        let a = self.diff_binary(Binary::Mul, scale, a, loc);
+                        let b = self.diff_binary(Binary::Mul, scale, b, loc);
+                        let half = self.emit(Op::Constant(0.5), loc);
+                        let x = self.diff_binary(Binary::Mul, half, a, loc);
+                        let y = self.diff_binary(Binary::Mul, half, b, loc);
+                        let radius = self.emit(Op::Math(BinaryMath::Hypot, x, y), loc);
+                        let x = self.radial_term(b, radius, da, loc);
+                        // Negate the coordinate before the origin guard. Both
+                        // partials at the origin are +0 before applying seeds.
+                        let neg_a = self.emit(Op::Unary(Unary::Neg, a), loc);
+                        let y = self.radial_term(neg_a, radius, db, loc);
+                        let cross = self.sum_partials(x, y, loc);
+                        let quarter = self.emit(Op::Constant(0.25), loc);
+                        let cross = self.diff_binary(Binary::Mul, quarter, cross, loc);
+                        let slope = self.emit(Op::Math(BinaryMath::Atan2Slope, cross, radius), loc);
+                        self.diff_binary(Binary::Mul, slope, scale, loc)
                     }
                 }
                 Op::Binary(op, a, b) => {
@@ -2072,27 +2076,10 @@ impl TypedAnalogIr {
                             let num = self.diff_binary(Binary::Sub, da, right, loc);
                             self.diff_binary(Binary::Div, num, b, loc)
                         }
-                        Binary::Pow => {
-                            let base = if da == 0 || matches!(self.ops[b].0, Op::Constant(0.)) {
-                                0
-                            } else if !matches!(self.ops[b].0, Op::Constant(_)) {
-                                let slope = self.emit(Op::PowSlope(PowPartial::Base, a, b), loc);
-                                self.diff_binary(Binary::Mul, da, slope, loc)
-                            } else {
-                                let exp = self.diff_binary(Binary::Sub, b, one, loc);
-                                let pow = self.diff_binary(Binary::Pow, a, exp, loc);
-                                let gain = self.diff_binary(Binary::Mul, b, da, loc);
-                                self.diff_binary(Binary::Mul, gain, pow, loc)
-                            };
-                            let exponent = if db == 0 || matches!(self.ops[a].0, Op::Constant(0.)) {
-                                0
-                            } else {
-                                let slope =
-                                    self.emit(Op::PowSlope(PowPartial::Exponent, a, b), loc);
-                                self.diff_binary(Binary::Mul, db, slope, loc)
-                            };
-                            self.diff_binary(Binary::Add, base, exponent, loc)
-                        }
+                        // A fixed zero exponent can return -0 from ddx, but it
+                        // cannot seed a domain-sensitive partial of an outer call.
+                        Binary::Pow if i != root && matches!(self.ops[b].0, Op::Constant(0.)) => 0,
+                        Binary::Pow => self.diff_power(a, b, da, db, one, loc),
                         _ => return Err(error(loc, "piecewise expression inside ddx")),
                     }
                 }
@@ -2135,6 +2122,78 @@ impl TypedAnalogIr {
             }
         }
         true
+    }
+
+    fn diff_power(
+        &mut self,
+        a: usize,
+        b: usize,
+        da: usize,
+        db: usize,
+        one: usize,
+        loc: Span,
+    ) -> usize {
+        if da == 0 && db == 0 {
+            return 0;
+        }
+        if let Op::Constant(n) = self.ops[b].0 {
+            // A fixed zero exponent has no slope, even at zero base. Keep
+            // the exponent's sign without constructing the unused a^-1.
+            if n == 0. {
+                return if n.is_sign_negative() {
+                    self.emit(Op::Math(BinaryMath::PowZeroExponent, da, b), loc)
+                } else {
+                    0
+                };
+            }
+            let exp = self.diff_binary(Binary::Sub, b, one, loc);
+            let pow = self.diff_binary(Binary::Pow, a, exp, loc);
+            let gain = self.diff_binary(Binary::Mul, b, da, loc);
+            let base = self.diff_binary(Binary::Mul, gain, pow, loc);
+            return self.sum_partials(base, 0, loc);
+        }
+
+        // Skip inactive partials before forming a^-1 or ln(a). Keep the
+        // zero addend for the seed order used by the forward evaluator.
+        let mut term = |partial, seed| {
+            let slope = self.emit(Op::PowSlope(partial, a, b), loc);
+            self.diff_binary(Binary::Mul, seed, slope, loc)
+        };
+        if da == 0 {
+            let exponent = term(PowPartial::Exponent, db);
+            return self.sum_partials(0, exponent, loc);
+        }
+        let base = term(PowPartial::Base, da);
+        if db == 0 {
+            let zero = self.emit(Op::Math(BinaryMath::PowZeroExponent, da, b), loc);
+            return self.sum_partials(base, zero, loc);
+        }
+        // With two seeds AD still skips the base term at b=0 and the
+        // exponent term at a=0, even when their seeds are negative.
+        let exponent = term(PowPartial::Exponent, db);
+        let x = self.emit(Op::Math(BinaryMath::PowTerm, base, b), loc);
+        let y = self.emit(Op::Math(BinaryMath::PowTerm, exponent, a), loc);
+        self.sum_partials(x, y, loc)
+    }
+
+    // Skip unused partials before differentiation. Their mixed derivatives
+    // can overflow even when the requested partial is locally constant.
+    fn radial_term(&mut self, arg: usize, radius: usize, seed: usize, span: Span) -> usize {
+        if seed == 0 {
+            return 0;
+        }
+        let slope = self.emit(Op::Math(BinaryMath::RadialRatio, arg, radius), span);
+        self.diff_binary(Binary::Mul, slope, seed, span)
+    }
+
+    // AD adds the seeded terms, including +0 for an unused partial. Dropping
+    // that addition would leave -0 when the only active term is negative zero.
+    fn sum_partials(&mut self, a: usize, b: usize, span: Span) -> usize {
+        if a == 0 && b == 0 {
+            0
+        } else {
+            self.emit(Op::Binary(Binary::Add, a, b), span)
+        }
     }
 
     // Drop structurally zero terms before constructing domain-sensitive slopes

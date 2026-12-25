@@ -48,17 +48,7 @@ impl Chunk {
                 let base_slope = b * a.powf(b - 1.);
                 let exponent_slope = y * a.ln();
                 let tangent = array::from_fn(|i| {
-                    let base = if da[i] == 0. || b == 0. {
-                        0.
-                    } else {
-                        base_slope * da[i]
-                    };
-                    let exponent = if db[i] == 0. || (a == 0. && b > 0.) {
-                        0.
-                    } else {
-                        exponent_slope * db[i]
-                    };
-                    base + exponent
+                    super::pow_tangent(a, b, da[i], db[i], || base_slope, || exponent_slope)
                 });
                 (y, tangent)
             }
@@ -72,10 +62,8 @@ impl Chunk {
         let (a, b) = (self.value, exponent.value);
         if matches!(partial, PowPartial::Base) {
             if b == 0. {
-                // PowPartial::eval returns +0 for a locally fixed zero
-                // exponent. A seeded exponent can give a different primal
-                // (even -0), so let the scalar VM handle that case.
-                return (exponent.tangent == [0.; LANES]).then(|| 0.0.into());
+                // A seeded exponent still requires the mixed derivative.
+                return (exponent.tangent == [0.; LANES]).then(|| b.into());
             }
             let power = self.binary(Binary::Pow, exponent.binary(Binary::Sub, 1.0.into()));
             return Some(exponent.binary(Binary::Mul, power));
