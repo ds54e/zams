@@ -10,6 +10,10 @@
 // The thread/grouping comparisons for each binary always require every bit.
 // On Linux, --pin uses the first T CPUs in the inherited taskset for both
 // builds. Select distinct physical cores when benchmarking a hybrid CPU.
+// --planar uses the same TT IV/CV inputs with a single bulk (rbodyMod=0).
+// --ordinary compares the original G*V - RHS rounding without AX or bypass.
+// Use --timing-only for cross-version timings after checking each version
+// against its own --no-simd oracle. --single limits runs to one worker.
 #define _POSIX_C_SOURCE 200809L
 #ifdef __linux__
 #define _GNU_SOURCE
@@ -27,13 +31,17 @@
 #include "bsim4_ecl_batch.h"
 
 enum { PINS=11, STATES=12, NJ=62, BASE=4*PINS+STATES, MAX_BATCH=19, WIDTH=16, SAMPLES=9, REPEATS=12000 };
+static bool ordinary;
 static uint32_t request_flags(bool jac) {
+    if (ordinary) return ANALYSIS_TRAN|CALC_RESIST_RESIDUAL|CALC_REACT_RESIDUAL|
+        (jac ? CALC_RESIST_JACOBIAN|CALC_REACT_JACOBIAN : 0);
     return ANALYSIS_TRAN|CALC_RESIST_RESIDUAL|CALC_REACT_RESIDUAL|
         (jac ? CALC_RESIST_JACOBIAN|CALC_REACT_JACOBIAN : EVAL_FAST_RESIDUAL)|
         EVAL_BYPASS_AX|EVAL_OVERWRITE|EVAL_REPORT_HITS|EVAL_RESET_BYPASS;
 }
 typedef struct {
     void *lib, *card[2];
+    bool planar;
     const OsdiDescriptor *d;
     void (*batch)(BatchLane *,uint32_t,OsdiSimParas *,double,uint32_t,uint32_t);
 } Model;
@@ -71,8 +79,8 @@ static double nominal(char *text,FILE *lod) {
     abort();
 }
 
-static Model load(const char *path,const char *root) {
-    Model m={.lib=dlopen(path,RTLD_NOW|RTLD_LOCAL)};
+static Model load(const char *path,const char *root,bool planar) {
+    Model m={.lib=dlopen(path,RTLD_NOW|RTLD_LOCAL),.planar=planar};
     if (!m.lib) { fprintf(stderr,"%s\n",dlerror()); exit(1); }
     m.d=dlsym(m.lib,"OSDI_DESCRIPTORS");
     m.batch=dlsym(m.lib,"ZAMS_OSDI_EVAL_BATCH_V1");
@@ -126,10 +134,13 @@ static void *device(const Model *m,int p,double temp,int layout) {
     set(m,card,dev,"as",4e-13);
     set(m,card,dev,"nrd",layout&1 ? 0.3 : 0.);
     set(m,card,dev,"nrs",layout&2 ? 0.4 : 0.);
+    if (m->planar) set(m,card,dev,"rbodymod",0);
     OsdiInitInfo init;
     OsdiSimParas params={0};
     m->d->setup_instance(NULL,dev,card,temp,4,&params,&init);
     assert(!init.flags);
+    const bool *collapsed=(const bool *)(dev+m->d->collapsed_offset);
+    for (int j=4;j<7;j++) assert(collapsed[j]==m->planar);
     uint32_t *map=(uint32_t *)(dev+m->d->node_mapping_offset);
     uint32_t *state=(uint32_t *)(dev+m->d->state_idx_off);
     for (int j=0;j<PINS;j++) map[j]=j;
@@ -226,7 +237,7 @@ static bool verify(const Model *m,int threads,Result *out,const Result *referenc
     int cutoff=0, limited=0, mismatch=0, status_diff=0;
     for (int i=0;i<TOTAL;i++) {
         assert(!(out[i].ret&~(RET_CUTOFF|RET_JAC_RESIDENT|EVAL_RET_FLAG_LIM)));
-        if (jac) assert(out[i].ret==RET_JAC_RESIDENT || out[i].ret==EVAL_RET_FLAG_LIM);
+        if (jac) assert(out[i].ret==(ordinary ? 0 : RET_JAC_RESIDENT) || out[i].ret==EVAL_RET_FLAG_LIM);
         limited+=(out[i].ret&EVAL_RET_FLAG_LIM)!=0;
         cutoff+=(out[i].ret&RET_CUTOFF)!=0;
         if (out[i].ret!=reference[i].ret) status_diff++;
@@ -248,7 +259,8 @@ static bool verify(const Model *m,int threads,Result *out,const Result *referenc
             }
         }
     }
-    assert((jac ? cutoff==0 : cutoff>0 && cutoff<TOTAL) && limited==(limit ? 13582 : 0));
+    assert((jac || m->planar || ordinary) ? cutoff==0 : cutoff>0 && cutoff<TOTAL);
+    assert(limited==(limit ? (m->planar ? 4382 : 13582) : 0));
     printf("%dT %d points, %d cutoff, %d limited, max ULP %" PRIu64
            ", max relative %.8g, mismatches %d, status differences %d, checksum %016" PRIx64 "\n",
            threads,TOTAL,cutoff,limited,ulp,rel,mismatch,status_diff,checksum);
@@ -299,7 +311,7 @@ static void *time_worker(void *arg) {
     for (int j=0;j<REPEATS;j++) m->batch(batch,WIDTH,&params,0.,flags,trial->jac);
     trial->end=now();
     for (int j=0;j<WIDTH;j++) {
-        assert(batch[j].ret==(trial->jac ? RET_JAC_RESIDENT : 0) && isfinite(out[j].y[4]));
+        assert(batch[j].ret==(trial->jac && !ordinary ? RET_JAC_RESIDENT : 0) && isfinite(out[j].y[4]));
         free(batch[j].inst);
     }
     return NULL;
@@ -330,11 +342,15 @@ static int compare(const void *pa,const void *pb) {
 }
 
 int main(int argc,char **argv) {
-    bool check=false,glibc=false,ok=true;
+    bool check=false,glibc=false,ok=true,planar=false,timing_only=false,single_thread=false;
     int cpus[8];
     for (int i=0;i<8;i++) cpus[i]=-1;
     for (int i=4;i<argc;i++) {
         if (!strcmp(argv[i],"--check")) check=true;
+        else if (!strcmp(argv[i],"--planar")) planar=true;
+        else if (!strcmp(argv[i],"--ordinary")) ordinary=true;
+        else if (!strcmp(argv[i],"--timing-only")) timing_only=true;
+        else if (!strcmp(argv[i],"--single")) single_thread=true;
         else if (!strcmp(argv[i],"--glibc")) glibc=true;
 #ifdef __linux__
         else if (!strcmp(argv[i],"--pin")) {
@@ -351,14 +367,15 @@ int main(int argc,char **argv) {
 #endif
         else return 2;
     }
-    if (argc<4) {
-        fprintf(stderr,"usage: %s reference.osdi candidate.osdi sky130-models [--check] [--glibc] [--pin]\n",argv[0]);
+    if (argc<4 || (timing_only && check) || (ordinary && !check)) {
+        fprintf(stderr,"usage: %s reference.osdi candidate.osdi sky130-models [--check [--ordinary]|--timing-only] [--planar] [--single] [--glibc] [--pin]\n",argv[0]);
         return 2;
     }
-    Model m[]={load(argv[1],argv[3]),load(argv[2],argv[3])};
+    Model m[]={load(argv[1],argv[3],planar),load(argv[2],argv[3],planar)};
+    printf("rbodyMod=%d\n",!planar);
     for (int jac=0;jac<2;jac++) {
         puts(jac ? "Jacobian" : "Residual");
-        for (int limit=0;limit<2;limit++) {
+        for (int limit=0;!timing_only && limit<2;limit++) {
             // Cross-build tolerance only applies to the two 1T runs.
             // Every other run must reproduce its own binary's 1T bytes.
             Result *single[2];
@@ -366,7 +383,7 @@ int main(int argc,char **argv) {
                 single[i]=calloc(TOTAL,sizeof *single[i]);
                 printf("%s ",argv[i+1]);
                 ok &= verify(m+i,1,single[i],single[0],limit,jac,glibc && i);
-                for (int t=4;t<=8;t*=2) {
+                for (int t=4;!single_thread && t<=8;t*=2) {
                     Result *actual=calloc(TOTAL,sizeof *actual);
                     printf("%s ",argv[i+1]);
                     ok &= verify(m+i,t,actual,single[i],limit,jac,false);
@@ -377,7 +394,7 @@ int main(int argc,char **argv) {
             free(single[1]);
         }
         if (check || !ok) continue;
-        for (int t=1;t<=8;t=t==1 ? 4 : t*2) {
+        for (int t=1;t<=(single_thread ? 1 : 8);t=t==1 ? 4 : t*2) {
             double seconds[2][SAMPLES];
             for (int k=0;k<SAMPLES;k++) for (int j=0;j<2;j++) {
                 int i=j^(k&1);

@@ -281,7 +281,10 @@ static void setup_sky130(HotSky130 *hot, const BSIM4instance *here,
 
 
 def sky130_nodes(layout):
-    return [0, 1, 2, 3, 4 if layout & 1 else 0, 5 if layout & 2 else 2, 1, 1, 8, 9, 10]
+    # Bit 2 selects the single bulk node. The four distributed-body
+    # layouts retain their original indices in the host's Taylor mirror.
+    body = [3, 3, 3] if layout & 4 else [8, 9, 10]
+    return [0, 1, 2, 3, 4 if layout & 1 else 0, 5 if layout & 2 else 2, 1, 1, *body]
 
 
 def rust_taylor(pairs):
@@ -329,18 +332,20 @@ def sky130_rows(pairs, *, taylor):
         yield "    break;\n}"
 
 
-def sky130_caps(bindings, pairs):
+def sky130_caps(bindings, pairs, core):
     # The intrinsic four pins and the two junctions stay distinct in all
     # layouts. External aliases select the last descriptor slot, as in setup.
     names = [r+c for r in ("DP", "GP", "SP", "BP") for c in ("dp", "gp", "sp", "bp")]
-    names += ["DPdb", "DBdp", "DBdb", "SPsb", "SBsp", "SBsb"]
-    for layout in range(4):
+    body = ["DPdb", "DBdp", "DBdb", "SPsb", "SBsp", "SBsb"]
+    for layout in range(8):
         nodes = sky130_nodes(layout)
         def mapped(pair):
             return nodes[pair[0]], nodes[pair[1]]
-        slots = {mapped(pair): j for j, pair in enumerate(pairs)}
-        caps = {mapped(bindings[name]): "caps." + name for name in names}
-        if len(caps) != len(names):
+        indices = core if layout & 4 else range(len(pairs))
+        slots = {mapped(pairs[j]): j for j in indices}
+        active = names if layout & 4 else names + body
+        caps = {mapped(bindings[name]): "caps." + name for name in active}
+        if len(caps) != len(active):
             raise ValueError("unexpected SKY130 capacitance alias")
         yield f"case {layout}:"
         for i, (pair, j) in enumerate(sorted(slots.items())):
@@ -351,7 +356,7 @@ def sky130_caps(bindings, pairs):
 def sky130_stamps(load, bindings, mode):
     """Fold the pinned scalar stamps into native row order at build time."""
     # RGATEMOD=0 selects the last gate arm. Skip the RDSMOD and NQS
-    # blocks, retaining the whole RBODYMOD=1 network and both leakage sums.
+    # blocks, retaining both leakage sums and the optional body network.
     start = load.index("#ifdef USE_OMP", load.index("*  Loading matrix"))
     end = load.index("line1000:", start)
     gate = load.rindex("(*(here->BSIM4GPgpPtr)", start, end)
@@ -362,6 +367,9 @@ def sky130_stamps(load, bindings, mode):
     terms = re.findall(pattern, stamps)
     if len(terms) != 56 or stamps.count("Ptr)") != len(terms):
         raise ValueError("unexpected SKY130 scalar stamps")
+    core = terms[:next(i for i, t in enumerate(terms) if t[0] == "DPdb")]
+    if len(core) != 38:
+        raise ValueError("unexpected planar scalar stamps")
     leakage = stamps[stamps.index("ggidld = here->"):stamps.index("/* stamp gidl */")]
     code = [leakage]
     if mode == "interior":
@@ -383,11 +391,11 @@ def sky130_stamps(load, bindings, mode):
     # multiply, keeping Berkeley's +=/-= order and the initial +0.0.
     # Even empty slots and diagonals can affect the sign of a zero F.
     code.append("switch (pub->layout) {\n")
-    for layout in range(4):
+    for layout in range(4 if mode == "interior" else 8):
         nodes = sky130_nodes(layout)
         pairs = {ptr: (nodes[r], nodes[c]) for ptr, (r, c) in bindings.items()}
         sums = dict.fromkeys(pairs.values(), "0.0")
-        for ptr, op, expr in terms:
+        for ptr, op, expr in (core if layout & 4 else terms):
             sums[pairs[ptr]] += f" {op} ({expr})"
         code.append(f"case {layout}:\n")
         for i, ((r, c), expr) in enumerate(sorted(sums.items())):
@@ -429,9 +437,13 @@ def direct_charge(rhs):
         q[pub->g] = pub->scale * qgate;
         q[pub->d] = pub->scale * (qdrn - qbd);
         q[pub->s] = pub->scale * (qsrc - qbs);
-        q[pub->b] = pub->scale * qbulk;
-        q[pub->sb] = pub->scale * qbs;
-        q[pub->db] = pub->scale * qbd;
+        if (pub->b == 8) {
+            q[pub->b] = pub->scale * qbulk;
+            q[pub->sb] = pub->scale * qbs;
+            q[pub->db] = pub->scale * qbd;
+        } else {
+            q[pub->b] = pub->scale * (qbulk + qbd + qbs);
+        }
 """ + rhs[end:]
     # As with the intrinsic table, keep junction and overlap derivatives
     # private so the fixed DC sweep can eliminate unused arithmetic.
@@ -563,7 +575,9 @@ def ax_vectors(code, outputs, inputs, *, prefix=None, carry=()):
                 field = ast.unparse(node)
                 for prefix, root in (("hot.", "hot->"), ("pParam.", "size->"), ("ckt.", "")):
                     if field.startswith(prefix):
-                        return f"AX_PACK({root}{field[len(prefix):]})"
+                        if field == "ckt.CKTgmin":
+                            return "AX_SET(in[0]->CKTgmin)"
+                        return f"AX_PARAM({root}{field[len(prefix):]})"
             if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
                 return f"(-{emit(node.operand)})"
             if isinstance(node, ast.BinOp):
@@ -702,7 +716,9 @@ def math_tables(tmp):
 AX_VALUES = "cdrain BSIM4csub BSIM4Igidl BSIM4Igisl qgate qdrn qbulk BSIM4von".split()
 AX_SLOPES = ("gm gds gmbs gbgs gbds gbbs ggidld ggidlg ggidlb ggisls ggislg ggislb "
              "cggb cgdb cgsb cdgb cddb cdsb cbgb cbdb cbsb").split()
+AX_RESISTIVE = [v for v in AX_SLOPES if v.startswith("g")]
 AX_JUNCTION = "BSIM4cbs BSIM4cbd BSIM4gbs BSIM4gbd qbs qbd BSIM4capbs BSIM4capbd qgdo qgso cgdo cgso".split()
+AX_JUNCTION_VALUES = "BSIM4cbs BSIM4cbd qbs qbd qgdo qgso".split()
 
 
 def guard_dits(code):
@@ -766,9 +782,10 @@ def ax_derivatives(load, tmp):
     code = "vbd = vbs - vds; vgd = vgs - vds;" + guard_dits(iv) + leakage + cv
     code = code.replace("goto finished;", "").replace(" || (!ChargeComputationNeeded)", "")
     code = code.replace("double AbovVgst2Vtm =", "AbovVgst2Vtm =")
-    outputs = AX_VALUES + ["BSIM4" + v for v in AX_SLOPES]
-    targets = [f"out.value[{i}]" for i in range(len(AX_VALUES))] + ["slopes." + v for v in AX_SLOPES]
-    (tmp / "sky130_ax_jac.h").write_text(packed(expand(code), outputs, ["vgs", "vds", "vbs"], targets))
+    for name, slopes in [("jac", AX_SLOPES), ("exact", AX_RESISTIVE)]:
+        outputs = AX_VALUES + ["BSIM4" + v for v in slopes]
+        targets = [f"out.value[{i}]" for i in range(len(AX_VALUES))] + ["slopes." + v for v in slopes]
+        (tmp / f"sky130_ax_{name}.h").write_text(packed(expand(code), outputs, ["vgs", "vds", "vbs"], targets))
 
     # The same two physical junctions feed either path and never reverse.
     diode = span("/* Source/drain junction diode DC model begins */", "/* End of diode DC model */")
@@ -783,29 +800,63 @@ def ax_derivatives(load, tmp):
     overlap = span("if (0 == 3)\n      {\n              vgdx", "here->BSIM4cgdo = cgdo;")
     args = ["vgd", "vgs", "vbs_jct", "vbd_jct", "no_tat"]
     targets = ["junction." + v for v in AX_JUNCTION]
-    (tmp / "sky130_ax_junction.h").write_text(packed(expand(diode + cv + overlap), AX_JUNCTION, args, targets))
+    equations = expand(diode + cv + overlap)
+    (tmp / "sky130_ax_junction.h").write_text(packed(equations, AX_JUNCTION, args, targets))
+    # A probe needs neither diode conductances nor junction/overlap
+    # capacitances. Slice away their dependencies before vector lowering.
+    equations = re.sub(r"BSIM4gb([sd]) \* vb\1_jct", r"ckt->CKTgmin * vb\1_jct", equations)
+    targets = ["junction." + v for v in AX_JUNCTION_VALUES]
+    (tmp / "sky130_ax_rhs.h").write_text(packed(equations, AX_JUNCTION_VALUES, args, targets))
 
 
-def ax_publish(matrix):
+def ax_parameters(tmp):
+    """Derive a single setup image from all the vector equation inputs."""
+    # Keep IV fields first. A group compacted after cutoff only needs this
+    # prefix, while a complete tile serves both Jacobians and probes.
+    fields = {}
+
+    def index(match):
+        source = match[1]
+        if not source.startswith(("hot->", "size->")) and source != "CKTtemp":
+            raise ValueError(f"non-setup SIMD input {source}")
+        return "AX_PARAM(%d)" % fields.setdefault(source, len(fields))
+
+    for name in ("iv", "bias", "rhs", "jac", "junction", "exact"):
+        path = tmp / f"sky130_ax_{name}.h"
+        path.write_text(re.sub(r"AX_PARAM\(([^)]+)\)", index, path.read_text()))
+        if name == "iv":
+            iv_count = len(fields)
+    (tmp / "sky130_ax_params.h").write_text(f"""
+enum {{ AX_IV_FIELDS={iv_count}, AX_FIELDS={len(fields)} }};
+typedef struct {{ uint64_t id; double field[AX_FIELDS]; }} AxParams;
+static inline void ax_parameters(AxParams *out, const HotSky130 *hot,
+                                 const struct bsim4SizeDependParam *size, double CKTtemp) {{
+""" + "".join(f"    out->field[{i}] = {field};\n" for field, i in fields.items()) + "}\n")
+
+
+def ax_publish(matrix, *, exact=False):
     """Resume the native QS current and stamp equations after packed IV/CV."""
     # The physical pin layout, additive row order and inactive slots stay
     # scalar. Only the intrinsic and junction outputs cross the ISA boundary.
     kernel = matrix.replace("BSIM4load_sky130(", "sky130_ax_matrix(", 1)
+    kernel = kernel.replace("BSIM4load_sky130_rhs(", "BSIM4load_soa_exact(", 1)
     kernel = kernel.replace("sky130_limit_rhs(", "sky130_ax_limit(", 1)
     kernel = kernel.replace("bool calc_noise,", "const AxLane *row,", 1)
     begin = kernel.index("/* Source/drain junction diode DC model begins */")
     state = kernel.index("*(ckt->CKTstate0 + here->BSIM4vds) = vds;", begin)
     overlap = kernel.index("if (0 == 3)\n      {\n              vgdx", state)
-    tail = kernel.index("here->BSIM4cgdo = cgdo;", overlap)
+    tail = kernel.index("here->BSIM4qgdo = qgdo;" if exact else "here->BSIM4cgdo = cgdo;", overlap)
     assignments = ["here->BSIM4mode = vds >= 0.0 ? 1 : -1;"]
     for i, field in enumerate(AX_VALUES):
         target = "here->" + field if field.startswith("BSIM4") else field
         assignments.append(f"{target} = row->out.value[{i}];")
     assignments.append("here->BSIM4cd = cdrain;")
-    for field in AX_SLOPES:
+    for field in (AX_RESISTIVE if exact else AX_SLOPES):
         assignments.append(f"here->BSIM4{field} = row->slopes.{field};")
     for field in AX_JUNCTION:
-        if field in ("qbs", "qbd"):
+        if exact and field in ("BSIM4capbs", "BSIM4capbd", "cgdo", "cgso"):
+            continue
+        if not exact and field in ("qbs", "qbd"):
             target = f"*(ckt->CKTstate0 + here->BSIM4{field})"
         else:
             target = "here->" + field if field.startswith("BSIM4") else field
@@ -817,12 +868,12 @@ def ax_residual(kernel):
     """Reuse the direct state, charge and current sums on packed inputs."""
     body = kernel[kernel.index("static int\nBSIM4load_sky130_res("):]
     body = body.replace("BSIM4load_sky130_res(CKTcircuit *ckt, bool allow_cutoff, const double *table,",
-                        "sky130_ax_res(CKTcircuit *ckt, const AxLane *row,", 1)
+                        "BSIM4load_soa_rhs(CKTcircuit *ckt, const AxLane *row,", 1)
     body = body.replace(", JunctionLookup lookup)", ")", 1)
     start, end = body.index("    Nvtms = hot->Nvtms;"), body.index("    if (BSIM4mode > 0)")
     values = ["BSIM4mode = vds >= 0.0 ? 1 : -1;"]
     values += [f"{field} = row->out.value[{i}];" for i, field in enumerate(AX_VALUES)]
-    values += [f"{v} = row->junction.{v};" for v in ("BSIM4cbs", "BSIM4cbd", "qbs", "qbd", "qgdo", "qgso")]
+    values += [f"{v} = row->junction.{v};" for v in AX_JUNCTION_VALUES]
     return (body[:start] + "\n".join(values) + "\n" + body[end:]).replace("if (!from_table) ", "")
 
 
@@ -1023,11 +1074,17 @@ typedef struct { double value[8]; } SkyChannel;
 // Private to one call. No ISA-dependent fields in Device or the V1 ABI.
 typedef struct { double """ + ", ".join(AX_SLOPES) + """; } AxSlopes;
 typedef struct { double """ + ", ".join(AX_JUNCTION) + """; } AxJunction;
+#ifdef BSIM4_AX_SIMD
+#include "sky130_ax_params.h"
+#endif
 typedef struct {
+#ifdef BSIM4_AX_SIMD
+    uint64_t param_id;
+#endif
     const HotSky130 *hot;
     const struct bsim4SizeDependParam *size;
     double CKTtemp, CKTgmin, vgs, vds, vbs, vsbs, vdbs;
-    bool allow_cutoff, cutoff, jacobian, no_tat;
+    bool allow_cutoff, cutoff, jacobian, exact_rhs, no_tat;
     SkyChannel out;
     AxSlopes slopes;
     AxJunction junction;
@@ -1063,9 +1120,13 @@ BSIM4load_sky130_res(CKTcircuit *ckt, bool allow_cutoff, const double *table,
     memset(f, 0, N*sizeof *f);
     f[pub->d] = scale * (ceqdrn + (ceqbd - ceqjd));
     f[pub->s] = scale * (ceqbs - ceqdrn - ceqjs);
-    f[pub->b] = -scale * (ceqbd + ceqbs);
-    f[pub->db] = scale * ceqjd;
-    f[pub->sb] = scale * ceqjs;
+    if (pub->b == 8) {
+        f[pub->b] = -scale * (ceqbd + ceqbs);
+        f[pub->db] = scale * ceqjd;
+        f[pub->sb] = scale * ceqjs;
+    } else {
+        f[pub->b] = -scale * (ceqbd + ceqbs - ceqjd - ceqjs);
+    }
 
     // Each linear resistor contributes opposite currents at its pins.
     // Accumulate the body branches in native column order.
@@ -1084,6 +1145,7 @@ BSIM4load_sky130_res(CKTcircuit *ckt, bool allow_cutoff, const double *table,
     f[pub->d] -= id;
     f[2] += i_source;
     f[pub->s] -= i_source;
+    if (pub->b != 8) return OK;
     const double pb = mult_i * hot->BSIM4grbpb * (v[3] - v[pub->b]);
     const double sb = mult_i * hot->BSIM4grbsb * (v[3] - v[pub->sb]);
     const double db = mult_i * hot->BSIM4grbdb * (v[3] - v[pub->db]);
@@ -1248,7 +1310,7 @@ typedef struct {{
     uint8_t d, g, s, b, mid, sb, db, layout;
     uint8_t qg, qd, qs, qb, qmid, qbs, qbd;
     int8_t sign;
-    bool no_tat;
+    bool no_tat, finite_vcrit;
 }} Publication;
 static inline void limiter_delta(const Publication *, const double *, const double *, double *);
 static inline void sky130_term(double *f, double *lr, const double *v, const double *delta,
@@ -1267,13 +1329,7 @@ typedef struct {{
     const Publication *pub;
 }} Sky130Bias;
 """
-    bias = f"""
-static inline bool sky130_bias(CKTcircuit *ckt,
-                               const HotSky130 *hot, const Publication *pub, Sky130Bias *out) {{
-    BSIM4instance *here=ckt->instance;
-    const struct bsim4SizeDependParam *pParam=here->pParam;
-    static const double initial[BSIM4numStates] = {{0}};
-    const double *previous = ckt->limit && !ckt->init ? ckt->CKTstate0 : initial;
+    bias_body = f"""
     double {voltages};
     double vgdo, vgedo, vgmdo, vbd, vdbd, vgd, vged, vgmd, von, vsbdo, vsbd;
     int Check, Check1, Check2;
@@ -1283,30 +1339,14 @@ static inline bool sky130_bias(CKTcircuit *ckt,
            isfinite(vgs-vds) && isfinite(vbs-vds) && isfinite(vdbs-vds);
 }}
 """
-    helper += bias + """
-// With a finite restored threshold, the nearest fetlim clamp is at
-// least 0.5 V away. limvds additionally has a fixed negative floor.
-static inline bool identity_fetlim(double v,double old,double threshold) {
-    return isfinite(threshold) && fabs(v-old)<=0.01;
-}
-static inline bool identity_limvds(double v,double old) {
-    return v>=-0.5 && fabs(v-old)<=0.01;
-}
-static inline bool identity_pnjlim(double v,double old,double vt,double crit,int *check) {
-    // DEVpnjlim clears the local check even when the sticky flag is unchanged.
-    *check=0;
-    return fabs(v-old)<=0.01 && isfinite(vt) && isfinite(crit) && vt+vt>=0.01;
-}
-""" + bias.replace("sky130_bias(", "sky130_bias_fast(").replace(prepass, identity_prepass(prepass))
-    # A scalar fallback consumes the completed pre-pass too. Never invoke
-    # host callbacks a second time on a partially limited group.
-    resume = ("const HotSky130 *hot = input->hot;\n"
-              "Check = Check1 = Check2 = input->check;\n"
-              "ByPass = 0;\npParam = here->pParam;\n" +
-              "".join(f"{v} = input->{v};\n" for v in fields))
-    full = (load[:start] + resume + load[end:]).replace(
-        "bool calc_noise)", "bool calc_noise, const Sky130Bias *input)", 1)
-    constants, full, cached, model_fields = sky130_constants(full)
+    bias = """
+static inline bool sky130_bias(CKTcircuit *ckt,
+                               const HotSky130 *hot, const Publication *pub, Sky130Bias *out) {
+    BSIM4instance *here=ckt->instance;
+    const struct bsim4SizeDependParam *pParam=here->pParam;
+    static const double initial[BSIM4numStates] = {0};
+    const double *previous = ckt->limit && !ckt->init ? ckt->CKTstate0 : initial;
+""" + bias_body
     # The pre-pass and scalar RHS use the same compact pin offsets as
     # publication. The external pins and unused QS charge node are fixed.
     pins = dict(dNode="0", gNodeExt="1", sNode="2", bNode="3", qNode="0",
@@ -1316,6 +1356,41 @@ static inline bool identity_pnjlim(double v,double old,double vt,double crit,int
     def hot_pins(code):
         return re.sub(r"here->BSIM4(\w+Node\w*)\b", lambda m: pins[m[1]], code)
 
+    # The identity proof only reads the restored voltages and threshold.
+    # A V1 lane's Berkeley state base is zero, independent of host mapping.
+    fast = hot_pins(identity_prepass(prepass))
+    fast = fast.replace("ckt->CKTrhsOld", "v").replace("here->BSIM4von", "threshold")
+    fast = fast.replace("pParam->thermal.BSIM4vcrit", "pub->finite_vcrit")
+    for i, field in enumerate("vbd vbs vgs vds vdbs vdbd vsbs vges vgms vses vdes".split()):
+        fast = fast.replace(f"*(previous + here->BSIM4{field})", f"previous[{i}]")
+    if "here->" in fast or "ckt->" in fast or "pParam->" in fast:
+        raise ValueError("unexpected identity proof input")
+    helper += bias + """
+// With a finite restored threshold, the nearest fetlim clamp is at
+// least 0.5 V away. limvds additionally has a fixed negative floor.
+static inline bool identity_fetlim(double v,double old,double threshold) {
+    return isfinite(threshold) && fabs(v-old)<=0.01;
+}
+static inline bool identity_limvds(double v,double old) {
+    return v>=-0.5 && fabs(v-old)<=0.01;
+}
+static inline bool identity_pnjlim(double v,double old,double vt,bool finite_crit,int *check) {
+    // DEVpnjlim clears the local check even when the sticky flag is unchanged.
+    *check=0;
+    return fabs(v-old)<=0.01 && isfinite(vt) && finite_crit && vt+vt>=0.01;
+}
+static inline bool sky130_identity(const double *v, const double *previous, double threshold,
+                                   const HotSky130 *hot, const Publication *pub, Sky130Bias *out) {
+""" + bias_body.replace(prepass, fast)
+    # A scalar fallback consumes the completed pre-pass too. Never invoke
+    # host callbacks a second time on a partially limited group.
+    resume = ("const HotSky130 *hot = input->hot;\n"
+              "Check = Check1 = Check2 = input->check;\n"
+              "ByPass = 0;\npParam = here->pParam;\n" +
+              "".join(f"{v} = input->{v};\n" for v in fields))
+    full = (load[:start] + resume + load[end:]).replace(
+        "bool calc_noise)", "bool calc_noise, const Sky130Bias *input)", 1)
+    constants, full, cached, model_fields = sky130_constants(full)
     # Resolve all card reads before lowering the residual equations.
     def hot_model(code):
         code = code.replace("(model->BSIM4lambdaGiven) && (model->BSIM4lambda > 0.0)", "hot->overshoot")
@@ -1376,8 +1451,9 @@ static inline bool identity_pnjlim(double v,double old,double vt,double crit,int
     res = table_junctions(res)
     res += ax_residual(res) + table_residual(res)
     correction = single_device(correction)
-    scalar = hot_model(matrix + table + interior + single_device(rhs) + correction + res +
-                       ax_publish(matrix) + ax_publish(correction))
+    rhs = single_device(rhs)
+    scalar = hot_model(matrix + table + interior + rhs + correction + res +
+                       ax_publish(matrix) + ax_publish(correction) + ax_publish(rhs, exact=True))
     if "model->" in scalar or "model->" in helper:
         raise ValueError("uncached SKY130 scalar model read")
     # Only the intrinsic kernel contributes to a table knot. Derive its
@@ -1451,7 +1527,7 @@ def trim_load(src, bindings):
     # only the dispatch guard needs to check it.
     sky130 = {
         **planar,
-        "here->BSIM4rbodyMod": "1", "model->BSIM4rdsMod": "0",
+        "here->BSIM4rbodyMod": "(pub->b == 8)", "model->BSIM4rdsMod": "0",
         "model->BSIM4capMod": "2", "model->BSIM4mobMod": "0",
         "model->BSIM4dioMod": "1",
     }
@@ -1560,7 +1636,7 @@ def build(root, output, tmp, optimize=None, *, march=None, simd=None, rust_taylo
     params = [*parameters(src["b4.c"]), f"enum {{ NJ={len(pairs)} }};"]
     (tmp / "params.h").write_text("\n".join(params))
     (tmp / "jac.h").write_text("\n".join(jacobian_table(pairs, core)))
-    (tmp / "sky130_caps.h").write_text("\n".join(sky130_caps(bindings, pairs)) + "\n")
+    (tmp / "sky130_caps.h").write_text("\n".join(sky130_caps(bindings, pairs, core)) + "\n")
     for header, taylor in (("sky130_taylor.h", True), ("sky130_current.h", False)):
         (tmp / header).write_text("\n".join(sky130_rows(pairs, taylor=taylor)) + "\n")
     src["b4set.c"] = setup[:a] + setup[b:]
@@ -1586,6 +1662,7 @@ def build(root, output, tmp, optimize=None, *, march=None, simd=None, rust_taylo
     math_tables(tmp)
     sky130_ax_headers(src["b4ld.c"], tmp)
     ax_derivatives(src["b4ld.c"], tmp)
+    ax_parameters(tmp)
     for name, text in src.items():
         # Apply the scalar implementation to setup, the independent dense
         # load, specialized loads and the Berkeley DEXP macro alike.
