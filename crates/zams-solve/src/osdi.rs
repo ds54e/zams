@@ -17041,6 +17041,45 @@ mod tests {
     }
 
     #[test]
+    fn failed_frozen_expansion_restores_the_skipped_limiter_image() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+        let [pin, mid] = ["pin", "mid"].map(|name| b.node(name));
+        b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
+        b.resistor(pin, mid, 1.);
+        b.resistor(mid, GROUND, 1.);
+        let mut c = b.build()?;
+        c.reduced_newton = true;
+        let mut w = c.workspace.lock().unwrap();
+        assert!(w.prepare_reduced(&c));
+        let mut plan = w.reduced.take().unwrap();
+        let native = w.native.as_mut().unwrap();
+        let (_, image) = native.sample_endpoint(1., &[-0., 0.], c.core.gmin, None, true)?;
+        let image = image.unwrap();
+        let pool = native.pool.clone();
+        let before = pool.lock().unwrap().generation;
+
+        // A probe anchor hit skips this limiter, so restore_probe has no
+        // saved input for it. Only restoring the skipped image advances the
+        // generation, since expansion fails before the SAMPLE callback.
+        plan.scratch.probe_anchor_hits = 1;
+        plan.assembler.as_mut().unwrap().reject_expansions(1);
+        let stage = ReducedHistory {
+            rhs: &[0.; 2],
+            iteration: &[],
+        };
+        assert!(matches!(
+            plan.try_frozen_endpoint(&c, &mut w, 1., 1., stage),
+            Ok(None)
+        ));
+        let arenas = pool.lock().unwrap();
+        assert_eq!(arenas.generation, before + 1);
+        let restored = &arenas.snapshots()[0].1;
+        assert_eq!(restored.epoch(), image[0].1.epoch());
+        assert_eq!(restored.state_values()[0].to_bits(), (-0_f64).to_bits());
+        Ok(())
+    }
+
+    #[test]
     fn first_newton_stamp_skips_only_the_entry_restore() -> Result<()> {
         for workers in [1, 4, 20] {
             let c = mixed_modes()?;

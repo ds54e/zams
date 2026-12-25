@@ -1318,13 +1318,15 @@ fn refine_interior(
         let mut scratch = vec![0.; 3 * n];
         let (r, rest) = scratch.split_at_mut(n);
         let (delta, trial) = rest.split_at_mut(n);
+        matrix.compensated_residual_values(ii, x, b, r);
         for _ in 0..MAX_INTERIOR_REFINE {
-            matrix.compensated_residual_values(ii, x, b, r);
             solve(r, delta)?;
             for ((t, &x), &d) in trial.iter_mut().zip(&*x).zip(&*delta) {
                 *t = x + d;
             }
-            let next = matrix.backward_error_values(ii, trial, b);
+            // A long row can fail the ordinary sum even at the exact solution.
+            // This check also supplies the RHS for the next correction.
+            let next = matrix.compensated_residual_values(ii, trial, b, r);
             // Also stop on NaN. x keeps the best iterate.
             if !next.is_finite() || next >= best {
                 break;
@@ -2502,7 +2504,7 @@ mod tests {
             .collect();
 
         let mut reference = None;
-        for workers in [1, 8] {
+        for workers in [1, 8, 20] {
             let mut schur = PassiveSchur::new(g.clone(), c.clone(), ports, workers)?;
             assert_eq!(schur.blocks.len(), NETS);
             assert_eq!(schur.partitions.len(), workers.min(NETS));
@@ -2544,9 +2546,49 @@ mod tests {
     }
 
     #[test]
+    fn flat_star_refines_past_hub_roundoff_but_rejects_a_floating_interior() -> Result<()> {
+        const LEAVES: usize = 6_000;
+        const V: f64 = 0.4433;
+        let n = LEAVES + 1;
+        let mut g = Matrix::new(n + 1);
+        let mut c = Matrix::new(n + 1);
+        for leaf in 2..g.dim() {
+            branch(&mut g, 1, leaf, 1.);
+        }
+        // The only reference is a boundary capacitor. At k=1 the exact
+        // solution is flat, yet the ordinary hub sum loses about 256.5 eps.
+        branch(&mut c, 0, 1, 1.);
+        let mut schur = PassiveSchur::new(g, c, 1, 1)?;
+        let history = vec![0.; n];
+        let x = schur.expand_passive_endpoint(1., &[V], &history)?;
+        assert!(x.iter().all(|&v| v.to_bits() == V.to_bits()));
+        let stats = schur.stats();
+        assert_eq!(stats.interior_refine_attempts, 1);
+        assert_eq!(stats.interior_refine_recovered, 1);
+        let block = &schur.blocks[0];
+        let matrix = &block.sparse.as_ref().unwrap().matrix;
+        let ii = &schur.cache[0].1.blocks[0].values[..block.ii.len()];
+        let mut b = history.clone();
+        b[0] = V;
+        let eta = matrix.backward_error_values(ii, &x, &b);
+        assert!(eta > RESIDUAL_TAU, "{eta:e}");
+        let mut r = vec![0.; n];
+        let refined = matrix.compensated_residual_values(ii, &x, &b, &mut r);
+        assert!(refined <= RESIDUAL_TAU, "{refined:e}");
+
+        // At DC even a zero RHS must fail before any refinement. The
+        // failed factorization must leave the cached k=1 solution usable.
+        assert!(schur.expand_passive_endpoint(0., &[V], &history).is_err());
+        assert_eq!(schur.stats().interior_refine_attempts, 1);
+        assert_eq!(schur.expand_passive_endpoint(1., &[V], &history)?, x);
+        Ok(())
+    }
+
+    #[test]
     fn boundary_column_refinement_is_zero_ulp_across_batch_tail_and_parallel_solves() -> Result<()> {
-        // Thousands of equal leaves bias the rounding of the hub pivot. One
-        // worker takes a batch of four and a tail of two. Eight split columns.
+        // Thousands of equal leaves bias the rounding of the hub pivot.
+        // One worker takes a batch of four and a tail of two. With eight
+        // or more workers, each of the six columns has its own lane.
         const PORTS: usize = 6;
         const N: usize = 4096;
         let mut g = Matrix::new(PORTS + N);
@@ -2567,7 +2609,9 @@ mod tests {
             let bits = |(i, j, v): (usize, usize, f64)| (i, j, v.to_bits());
             Ok((log, built.corrections.into_iter().map(bits).collect::<Vec<_>>()))
         };
-        assert_eq!(build(1)?, build(8)?);
+        let serial = build(1)?;
+        assert_eq!(serial, build(8)?);
+        assert_eq!(serial, build(20)?);
         Ok(())
     }
 
@@ -2584,11 +2628,15 @@ mod tests {
     fn refinement_covers_both_factors_and_directions_and_stops_when_bounded() -> Result<()> {
         const N: usize = 12;
         for asymmetric in [false, true] {
-            let (mut g, c) = rc(N);
-            if asymmetric {
-                g.add(M, M + 1, 0.125);
-            }
+            let (mut g, mut c) = rc(N);
             let k = 0.375;
+            if asymmetric {
+                // One directed edge survives, another cancels only at k.
+                // The transposed residual must keep the original union slots.
+                g.add(M, M + 3, 0.125);
+                g.add(M + 1, M + 5, -k);
+                c.add(M + 1, M + 5, 1.);
+            }
             let mut schur = PassiveSchur::new(g, c, M, 1)?;
             // The compiled pattern holds a later coefficient. Refinement must
             // read the entries packed for k.
@@ -2651,6 +2699,23 @@ mod tests {
         let unused = |_: &[f64], _: &mut [f64]| -> Result<()> { unreachable!() };
         assert!(certify_interior(&a, &ii, &mut x, &b, &mut log, unused).is_ok());
         assert_eq!((x, log), ([1., 2., 3.], RefineLog::default()));
+
+        // A slightly inaccurate inverse needs both corrections. The second
+        // RHS must be the compensated residual of the first trial.
+        let mut trial = [1., 2., 2.];
+        let mut rhs = Vec::new();
+        let mut two_steps = RefineLog::default();
+        let inverse = 0.5 - 2_f64.powi(-24);
+        certify_interior(&a, &ii, &mut trial, &b, &mut two_steps, |r, d| {
+            rhs.push(r[2]);
+            for (dst, &value) in d.iter_mut().zip(r) {
+                *dst = value * inverse;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rhs, [2., 2_f64.powi(-22)]);
+        assert_eq!((two_steps.attempts, two_steps.recovered), (1, 1));
 
         // A correction that makes no progress stops after one step.
         for bad in [0., -1., f64::NAN, f64::INFINITY] {

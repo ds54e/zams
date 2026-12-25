@@ -333,16 +333,17 @@ impl Matrix {
         self.residual_check(x, b, None, |s, _| values[s], 1).eta
     }
 
-    /// Compute b - A x with compensation, reading A from packed row-major
-    /// values. The stored entries can belong to another coefficient.
+    /// Compute b - A x with compensation and return its backward error.
+    /// Read packed values because the stored entries can belong to another k.
     pub(crate) fn compensated_residual_values(
         &self,
         values: &[f64],
         x: &[f64],
         b: &[f64],
         residual: &mut [f64],
-    ) {
-        self.residual_check(x, b, Some(residual), |s, _| values[s], 1);
+    ) -> f64 {
+        self.residual_check(x, b, Some(residual), |s, _| values[s], 1)
+            .eta
     }
 
     pub(crate) fn frozen_bytes(&self) -> usize {
