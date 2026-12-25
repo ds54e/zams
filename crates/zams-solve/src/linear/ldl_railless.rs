@@ -10,31 +10,89 @@
 //! deterministic symmetric AMD, with inputs and solutions in caller order.
 
 use super::factor_trait::{FactorError, NumericFactor, SymbolicFactor};
+use super::{all_finite, subtract_product, two_sum};
+use crate::policy::LDL_PIVOT_TOL as PIVOT_TOL;
 use crate::sparse_lu::{ordering, CscPattern};
 use std::sync::Arc;
 
 /// Locked tag for this arithmetic schedule. Bump on any order-of-ops change.
-pub const FINGERPRINT: u64 = 0x4c44_4c02;
-
-use crate::policy::LDL_PIVOT_TOL as PIVOT_TOL;
+pub const FINGERPRINT: u64 = 0x4c44_4c03;
 
 const NO_PARENT: usize = usize::MAX;
 const UNMARKED: usize = usize::MAX;
+// Replay when a pivot loses over 16 bits to cancellation against its
+// own diagonal. Independent scaling of unrelated nodes is harmless.
+const COMPENSATE_BELOW: f64 = 1. / 65_536.;
+const LONG_ROW: usize = 256;
 
-/// Immutable symbolic analysis: elimination tree and lower-triangular
-/// `L` CSC sparsity pattern, along with the retained input CSC pattern
-/// so numeric scatters can be done without heap allocation.
+/// Immutable symbolic analysis of the input CSC and the reaches of L.
+/// Offsets are usize even when the number of entries exceeds u32::MAX.
 #[derive(Debug)]
 pub struct Plan {
     n: usize,
-    input_len: usize,
-    sources: Vec<usize>,
-    swaps: Vec<(usize, usize)>,
-    a_col_ptr: Vec<usize>,
-    a_row_idx: Vec<usize>,
-    parent: Vec<usize>,
-    l_col_ptr: Vec<usize>,
-    l_row_idx: Vec<usize>,
+    // Keep the original CSC boundaries, including the unused lower triangle.
+    input_col_ptr: Vec<usize>,
+    pattern: Pattern,
+    // From elimination order to caller order.
+    order: Vec<u32>,
+    ladder: bool,
+    // L rows in elimination order, with column indices in caller order.
+    l_row_ptr: Vec<usize>,
+    l_col_idx: Vec<u32>,
+}
+
+// If each column of L has at most one entry, it never updates another
+// off-diagonal. Read each edge directly in reach order for these forests.
+#[derive(Debug)]
+enum Pattern {
+    Forest {
+        diag: Vec<usize>,
+        edge: Vec<usize>,
+        hubs: Vec<usize>,
+    },
+    Sparse {
+        a: CscPattern,
+        sources: Vec<usize>,
+        // Numeric updates use elimination order for locality.
+        inverse: Vec<usize>,
+        col_ptr: Vec<usize>,
+        row_idx: Vec<u32>,
+    },
+}
+
+impl Pattern {
+    fn forest(a: &CscPattern, sources: &[usize], row_ptr: &[usize], reach: &[u32]) -> Option<Self> {
+        let mut diag = Vec::with_capacity(a.n);
+        let mut edge = Vec::with_capacity(reach.len());
+        let mut hubs = Vec::new();
+        for k in 0..a.n {
+            let mut diagonal = None;
+            // Each path in a forest's reach contains just one predecessor.
+            // Match the reversed upper triangle, falling back on duplicates.
+            for p in (a.col_ptr[k]..a.col_ptr[k + 1]).rev() {
+                let i = a.row_idx[p];
+                let source = if sources.is_empty() { p } else { sources[p] };
+                if i == k {
+                    if diagonal.replace(source).is_some() {
+                        return None;
+                    }
+                } else if i < k {
+                    if edge.len() == row_ptr[k + 1] || reach[edge.len()] as usize != i {
+                        return None;
+                    }
+                    edge.push(source);
+                }
+            }
+            if edge.len() != row_ptr[k + 1] {
+                return None;
+            }
+            diag.push(diagonal?);
+            if row_ptr[k + 1] - row_ptr[k] > LONG_ROW {
+                hubs.push(k);
+            }
+        }
+        Some(Self::Forest { diag, edge, hubs })
+    }
 }
 
 impl Plan {
@@ -46,7 +104,7 @@ impl Plan {
         col_ptr: &[usize],
         row_idx: &[usize],
     ) -> Result<Arc<Plan>, FactorError> {
-        if n.checked_add(1) != Some(col_ptr.len()) {
+        if u32::try_from(n).is_err() || n.checked_add(1) != Some(col_ptr.len()) {
             return Err(FactorError::DimMismatch);
         }
         if col_ptr[0] != 0 || col_ptr.windows(2).any(|w| w[0] > w[1]) || col_ptr[n] != row_idx.len()
@@ -59,22 +117,24 @@ impl Plan {
             }
         }
 
-        let input_len = row_idx.len();
+        let input_col_ptr = col_ptr.to_vec();
         let mut sources = Vec::new();
-        let mut swaps = Vec::new();
+        let mut order: Vec<u32> = (0..n as u32).collect();
         let mut a = CscPattern {
             n,
             col_ptr: col_ptr.to_vec(),
             row_idx: row_idx.to_vec(),
         };
-        if (0..n).any(|j| {
+        let tridiagonal = (0..n).all(|j| {
             row_idx[col_ptr[j]..col_ptr[j + 1]]
                 .iter()
-                .any(|&i| i.abs_diff(j) > 1)
-        }) {
-            let mut order = ordering::amd(&a, &(0..n).collect::<Vec<_>>());
-            let mut inverse = vec![0; n];
-            for (k, &j) in order.iter().enumerate() {
+                .all(|&i| i.abs_diff(j) <= 1)
+        });
+        let mut inverse: Vec<_> = (0..n).collect();
+        if !tridiagonal {
+            let perm = ordering::amd(&a, &inverse);
+            for (k, &j) in perm.iter().enumerate() {
+                order[k] = j as u32;
                 inverse[j] = k;
             }
             // Only the original upper triangle is authoritative. An edge
@@ -99,17 +159,6 @@ impl Plan {
             for j in 0..n {
                 a.col_ptr[j + 1] += a.col_ptr[j];
             }
-            // Encode the gather as swaps so solves need no allocation.
-            for i in 0..n {
-                let mut j = i;
-                while order[j] != i {
-                    let next = order[j];
-                    swaps.push((j, next));
-                    order[j] = j;
-                    j = next;
-                }
-                order[j] = j;
-            }
         }
         let (col_ptr, row_idx) = (&a.col_ptr, &a.row_idx);
 
@@ -130,70 +179,73 @@ impl Plan {
             }
         }
 
-        // Pass 2: per-column counts of `L` via etree-reach walk.
-        let mut l_counts = vec![0usize; n];
+        // Record each reach once, in exactly the up-looking order. The
+        // paths are visited in reverse discovery order, child before parent.
         let mut flag = vec![UNMARKED; n];
+        let mut l_row_ptr = vec![0; n + 1];
+        let mut l_col_idx = Vec::new();
+        let mut l_col_ptr = vec![0; n + 1];
         for k in 0..n {
             flag[k] = k;
             for &r in &row_idx[col_ptr[k]..col_ptr[k + 1]] {
-                let mut i = r;
-                if i >= k {
+                if r >= k {
                     continue;
                 }
-                while flag[i] != k {
-                    l_counts[i] += 1;
-                    flag[i] = k;
-                    if parent[i] == NO_PARENT {
-                        break;
-                    }
-                    i = parent[i];
-                }
-            }
-        }
-
-        let mut l_col_ptr = vec![0usize; n + 1];
-        for j in 0..n {
-            l_col_ptr[j + 1] = l_col_ptr[j] + l_counts[j];
-        }
-        let nnz = l_col_ptr[n];
-
-        // Pass 3: fill row indices via the same walk. Monotonic `k` keeps
-        // each column of `L` in strictly ascending row order.
-        let mut l_row_idx = vec![0usize; nnz];
-        for f in flag.iter_mut() {
-            *f = UNMARKED;
-        }
-        let mut lnz = vec![0usize; n];
-        for k in 0..n {
-            flag[k] = k;
-            for &r in &row_idx[col_ptr[k]..col_ptr[k + 1]] {
+                let path = l_col_idx.len();
                 let mut i = r;
-                if i >= k {
-                    continue;
-                }
-                while flag[i] != k {
-                    let slot = l_col_ptr[i] + lnz[i];
-                    l_row_idx[slot] = k;
-                    lnz[i] += 1;
+                while i != NO_PARENT && flag[i] != k {
                     flag[i] = k;
-                    if parent[i] == NO_PARENT {
-                        break;
-                    }
+                    l_col_idx.push(i as u32);
+                    l_col_ptr[i + 1] += 1;
                     i = parent[i];
                 }
+                l_col_idx[path..].reverse();
             }
+            l_col_idx[l_row_ptr[k]..].reverse();
+            l_row_ptr[k + 1] = l_col_idx.len();
         }
 
+        let forest = if l_col_ptr.iter().all(|&count| count <= 1) {
+            Pattern::forest(&a, &sources, &l_row_ptr, &l_col_idx)
+        } else {
+            None
+        };
+        let ladder = tridiagonal && n > 1 && l_col_idx.len() == n - 1;
+        let pattern = forest.unwrap_or_else(|| {
+            for j in 0..n {
+                l_col_ptr[j + 1] += l_col_ptr[j];
+            }
+            let mut row_idx = vec![0; l_col_idx.len()];
+            let mut next = l_col_ptr[..n].to_vec();
+            for k in 0..n {
+                for &i in &l_col_idx[l_row_ptr[k]..l_row_ptr[k + 1]] {
+                    let slot = &mut next[i as usize];
+                    row_idx[*slot] = k as u32;
+                    *slot += 1;
+                }
+            }
+            Pattern::Sparse {
+                a,
+                sources,
+                inverse,
+                col_ptr: l_col_ptr,
+                row_idx,
+            }
+        });
+
+        // The solve traverses rows in elimination order but reads and
+        // writes its right-hand side directly in caller coordinates.
+        for i in &mut l_col_idx {
+            *i = order[*i as usize];
+        }
         Ok(Arc::new(Plan {
             n,
-            input_len,
-            sources,
-            swaps,
-            a_col_ptr: a.col_ptr,
-            a_row_idx: a.row_idx,
-            parent,
-            l_col_ptr,
-            l_row_idx,
+            input_col_ptr,
+            ladder,
+            pattern,
+            order,
+            l_col_idx,
+            l_row_ptr,
         }))
     }
 
@@ -203,11 +255,11 @@ impl Plan {
     }
     #[inline]
     pub fn factor_nnz(&self) -> usize {
-        self.l_col_ptr[self.n]
+        self.l_col_idx.len()
     }
     #[inline]
     pub fn expected_values(&self) -> usize {
-        self.input_len
+        self.input_col_ptr[self.n]
     }
 }
 
@@ -216,7 +268,7 @@ impl SymbolicFactor<f64> for Plan {
         self.n
     }
     fn factor_nnz(&self) -> usize {
-        self.l_col_ptr[self.n]
+        self.factor_nnz()
     }
     fn fingerprint(&self) -> u64 {
         FINGERPRINT
@@ -228,14 +280,16 @@ impl SymbolicFactor<f64> for Plan {
 /// heap allocation.
 #[derive(Debug, Clone)]
 pub struct LdlWorkspace {
+    // Only these two arrays are packed into the numeric cache.
     l_val: Vec<f64>,
     d_inv: Vec<f64>,
+    // High and low pivot parts for the compensated kernel only.
+    d_parts: Vec<(f64, f64)>,
     y: Vec<f64>,
     rhs4: Vec<[f64; 4]>,
-    pattern: Vec<usize>,
-    flag: Vec<usize>,
-    flag_gen: usize,
-    lnz: Vec<usize>,
+    // Temporary column view for the up-looking updates.
+    col_val: Vec<f64>,
+    next: Vec<usize>,
     factored: bool,
 }
 
@@ -247,17 +301,74 @@ impl LdlWorkspace {
     }
 
     pub fn new(plan: &Plan) -> Self {
+        let (cols, slots) = plan.scatter_sizes();
         Self {
             l_val: vec![0.0; plan.factor_nnz()],
             d_inv: vec![0.0; plan.n],
-            y: vec![0.0; plan.n],
+            d_parts: vec![(0., 0.); plan.n],
+            y: vec![0.0; cols],
             rhs4: vec![[0.; 4]; plan.n],
-            pattern: vec![0; plan.n],
-            flag: vec![UNMARKED; plan.n],
-            flag_gen: 0,
-            lnz: vec![0; plan.n],
+            col_val: vec![0.; slots],
+            next: vec![0; cols],
             factored: false,
         }
+    }
+
+    #[inline]
+    fn eliminate<const COMPENSATE: bool>(
+        &self,
+        i: usize,
+        y: f64,
+        d: &mut f64,
+        tail: &mut f64,
+        long: bool,
+    ) -> f64 {
+        let l = y * self.d_inv[i];
+        if COMPENSATE {
+            // For a rounded multiplier l, y²/D = l y + l (y - l D)
+            // up to (y - l D)²/D. Include the low part of D as well.
+            let (hi, lo) = self.d_parts[i];
+            let remainder = (-l).mul_add(hi, y) - l * lo;
+            subtract_product(d, tail, l, y);
+            *tail -= l * remainder;
+        } else if long {
+            let (sum, low) = two_sum(*d, -l * y);
+            *d = sum;
+            *tail += low;
+        } else {
+            *d -= l * y;
+        }
+        l
+    }
+
+    #[inline]
+    fn accept_pivot<const COMPENSATE: bool>(
+        &mut self,
+        col: usize,
+        d: f64,
+        low: f64,
+        d_max: &mut f64,
+    ) -> Result<f64, FactorError> {
+        if !d.is_finite() {
+            return Err(FactorError::NonFinite { col });
+        }
+        // Only compare with previously accepted pivots. A tiny stub
+        // eliminated before a strong metal connection is valid.
+        if d <= 0.0 || d < PIVOT_TOL * *d_max {
+            return Err(FactorError::SingularPivot { col, pivot: d });
+        }
+        if d > *d_max {
+            *d_max = d;
+        }
+        let inv_d = 1. / d;
+        if !inv_d.is_finite() {
+            return Err(FactorError::NonFinite { col });
+        }
+        self.d_inv[col] = inv_d;
+        if COMPENSATE {
+            self.d_parts[col] = (d, low);
+        }
+        Ok(inv_d)
     }
 
     /// Input and output of [`Plan::apply_multi4`], indexed by original row
@@ -273,124 +384,211 @@ impl LdlWorkspace {
 }
 
 impl Plan {
+    fn scatter_sizes(&self) -> (usize, usize) {
+        match self.pattern {
+            Pattern::Forest { .. } => (0, 0),
+            Pattern::Sparse { .. } => (self.n, self.factor_nnz()),
+        }
+    }
+
     pub(crate) fn solve_packed(&self, packed: &[f64], rhs: &mut [f64]) {
         let (l, d) = packed.split_at(self.factor_nnz());
         solve_single(self, l, d, rhs);
     }
 
-    /// Numeric factorisation. `values[p]` must correspond to the entry at
-    /// row `a_row_idx[p]`, column `k` where `a_col_ptr[k] <= p < a_col_ptr[k+1]`.
-    /// Zero heap allocations.
+    /// Factor values in the original CSC order without allocating.
+    /// The upper triangle defines the symmetric matrix. The caller checks
+    /// symmetry, but can supply either sign of off-diagonal coupling.
     pub fn factor_into(
         self: &Arc<Plan>,
         values: &[f64],
         ws: &mut LdlWorkspace,
     ) -> Result<(), FactorError> {
         ws.factored = false;
-        if values.len() != self.input_len {
+        if values.len() != self.expected_values() {
             return Err(FactorError::DimMismatch);
         }
-        if ws.l_val.len() != self.l_col_ptr[self.n]
+        let (cols, slots) = self.scatter_sizes();
+        if ws.l_val.len() != self.factor_nnz()
             || ws.d_inv.len() != self.n
-            || ws.y.len() != self.n
-            || ws.pattern.len() != self.n
-            || ws.flag.len() != self.n
-            || ws.lnz.len() != self.n
+            || ws.d_parts.len() != self.n
+            || ws.y.len() != cols
+            || ws.col_val.len() != slots
+            || ws.next.len() != cols
         {
             return Err(FactorError::SymbolicMismatch);
         }
 
-        let n = self.n;
-        ws.flag_gen = ws.flag_gen.wrapping_add(1);
-        for v in ws.y.iter_mut() {
-            *v = 0.0;
+        if !all_finite(values) {
+            let p = values.iter().position(|v| !v.is_finite()).unwrap();
+            let col = self.input_col_ptr.partition_point(|&start| start <= p) - 1;
+            return Err(FactorError::NonFinite { col });
         }
-        for f in ws.flag.iter_mut() {
-            *f = UNMARKED;
+        // A wide hub can lose many small branches against a strong feed
+        // even when its final pivot is large. Check only its own edges
+        // and start compensated in that case to avoid a second traversal.
+        let sensitive_hub = match &self.pattern {
+            Pattern::Forest { diag, edge, hubs } => hubs.iter().any(|&k| {
+                let limit = values[diag[k]] * COMPENSATE_BELOW;
+                edge[self.l_row_ptr[k]..self.l_row_ptr[k + 1]]
+                    .iter()
+                    .any(|&p| values[p] != 0. && values[p].abs() < limit)
+            }),
+            Pattern::Sparse { .. } => false,
+        };
+        if sensitive_hub {
+            self.factor::<true>(values, ws)?;
+        } else {
+            self.factor::<false>(values, ws)?;
         }
-        for c in ws.lnz.iter_mut() {
-            *c = 0;
-        }
-
-        let mut d_max: f64 = 0.0;
-
-        for k in 0..n {
-            // --- pattern + scatter A[:,k] upper into y -----------------
-            let mut top = n;
-            ws.flag[k] = k;
-            let mut diag = 0.0;
-            for p in self.a_col_ptr[k]..self.a_col_ptr[k + 1] {
-                let row = self.a_row_idx[p];
-                let v = values[if self.sources.is_empty() {
-                    p
-                } else {
-                    self.sources[p]
-                }];
-                if row == k {
-                    diag += v;
-                } else if row < k {
-                    ws.y[row] += v;
-                    let mut i = row;
-                    let mut len = 0usize;
-                    while ws.flag[i] != k {
-                        ws.pattern[len] = i;
-                        len += 1;
-                        ws.flag[i] = k;
-                        if self.parent[i] == NO_PARENT {
-                            break;
-                        }
-                        i = self.parent[i];
-                    }
-                    while len > 0 {
-                        len -= 1;
-                        top -= 1;
-                        ws.pattern[top] = ws.pattern[len];
-                    }
-                }
-            }
-
-            // --- numeric up-looking elimination ------------------------
-            let mut d = diag;
-            while top < n {
-                let i = ws.pattern[top];
-                top += 1;
-                let yi = ws.y[i];
-                ws.y[i] = 0.0;
-                let col_start = self.l_col_ptr[i];
-                let col_fill = ws.lnz[i];
-                for p in col_start..col_start + col_fill {
-                    let r = self.l_row_idx[p];
-                    ws.y[r] -= ws.l_val[p] * yi;
-                }
-                let l_ki = yi * ws.d_inv[i];
-                d -= l_ki * yi;
-                let slot = col_start + col_fill;
-                // row index already fixed by symbolic phase: must equal k.
-                debug_assert_eq!(self.l_row_idx[slot], k);
-                ws.l_val[slot] = l_ki;
-                ws.lnz[i] += 1;
-            }
-
-            // --- fail-closed SPD check ---------------------------------
-            if !d.is_finite() {
-                return Err(FactorError::NonFinite { col: k });
-            }
-            if d <= 0.0 {
-                return Err(FactorError::SingularPivot { col: k, pivot: d });
-            }
-            if d < PIVOT_TOL * d_max {
-                return Err(FactorError::SingularPivot { col: k, pivot: d });
-            }
-            if d.abs() > d_max {
-                d_max = d.abs();
-            }
-            ws.d_inv[k] = 1.0 / d;
-            if !ws.d_inv[k].is_finite() {
-                return Err(FactorError::NonFinite { col: k });
-            }
-        }
-
         ws.factored = true;
+        Ok(())
+    }
+
+    // A passive hub can lose almost its entire diagonal to its branches.
+    // GTH form: remove each conductance g and add back g (D - g) / D.
+    // Sum the hub and branch excesses separately, requiring both to be
+    // nonnegative. Other SPD rows use the general compensated update.
+    fn passive_hub(
+        &self,
+        ws: &mut LdlWorkspace,
+        row: std::ops::Range<usize>,
+        diag: f64,
+        edge: &[usize],
+        values: &[f64],
+    ) -> Option<(f64, f64)> {
+        let (mut slack, mut slack_lo) = (diag, 0.);
+        let (mut branches, mut branches_lo) = (0., 0.);
+        for s in row {
+            let i = self.l_col_idx[s] as usize;
+            let g = -values[edge[s]];
+            let (hi, lo) = ws.d_parts[i];
+            let excess = (hi - g) + lo;
+            let ratio = g * ws.d_inv[i];
+            if ratio < f64::MIN_POSITIVE || excess < 0. {
+                return None;
+            }
+            ws.l_val[s] = -ratio;
+            let (next, low) = two_sum(slack, -g);
+            slack = next;
+            slack_lo += low;
+            let (next, low) = two_sum(branches, ratio * excess);
+            branches = next;
+            branches_lo += low;
+        }
+        if slack + slack_lo < 0. {
+            return None;
+        }
+        let (d, low) = two_sum(slack, branches);
+        Some(two_sum(d, low + (slack_lo + branches_lo)))
+    }
+
+    fn factor<const COMPENSATE: bool>(
+        &self,
+        values: &[f64],
+        ws: &mut LdlWorkspace,
+    ) -> Result<(), FactorError> {
+        if let Pattern::Sparse { col_ptr, .. } = &self.pattern {
+            ws.y.fill(0.);
+            ws.next.copy_from_slice(&col_ptr[..self.n]);
+        }
+        let mut d_max: f64 = 0.0;
+        let mut previous_inv = 0.;
+        for (k, &dest) in self.order.iter().enumerate() {
+            let col = dest as usize;
+            let row = self.l_row_ptr[k]..self.l_row_ptr[k + 1];
+            let long = row.len() > LONG_ROW;
+            let mut d = 0.;
+            let mut tail = 0.;
+            let diag;
+            match &self.pattern {
+                Pattern::Forest {
+                    diag: pos, edge, ..
+                } => {
+                    diag = values[pos[k]];
+                    if row.is_empty() {
+                        previous_inv = ws.accept_pivot::<COMPENSATE>(col, diag, 0., &mut d_max)?;
+                        continue;
+                    }
+                    if COMPENSATE && long {
+                        if let Some((hi, lo)) =
+                            self.passive_hub(ws, row.clone(), diag, edge, values)
+                        {
+                            ws.accept_pivot::<true>(col, hi, lo, &mut d_max)?;
+                            continue;
+                        }
+                    }
+                    d = diag;
+                    if !COMPENSATE && self.ladder {
+                        // Carry the single dependency in a register.
+                        let y = values[edge[k - 1]];
+                        let l = y * previous_inv;
+                        ws.l_val[k - 1] = l;
+                        d -= l * y;
+                    } else {
+                        for s in row {
+                            let i = self.l_col_idx[s] as usize;
+                            ws.l_val[s] = ws.eliminate::<COMPENSATE>(
+                                i,
+                                values[edge[s]],
+                                &mut d,
+                                &mut tail,
+                                false,
+                            );
+                        }
+                    }
+                }
+                Pattern::Sparse {
+                    a,
+                    sources,
+                    inverse,
+                    col_ptr,
+                    row_idx,
+                } => {
+                    for p in a.col_ptr[k]..a.col_ptr[k + 1] {
+                        let i = a.row_idx[p];
+                        let v = values[if sources.is_empty() { p } else { sources[p] }];
+                        if i == k {
+                            let (sum, low) = two_sum(d, v);
+                            d = sum;
+                            tail += low;
+                        } else if i < k {
+                            ws.y[i] += v;
+                        }
+                    }
+                    diag = d;
+                    for s in row {
+                        let prev = self.l_col_idx[s] as usize;
+                        let i = inverse[prev];
+                        let yi = std::mem::take(&mut ws.y[i]);
+                        let slot = ws.next[i];
+                        let start = col_ptr[i];
+                        for (&r, &v) in row_idx[start..slot].iter().zip(&ws.col_val[start..slot]) {
+                            ws.y[r as usize] -= v * yi;
+                        }
+                        let l = ws.eliminate::<COMPENSATE>(prev, yi, &mut d, &mut tail, long);
+                        debug_assert_eq!(row_idx[slot] as usize, k);
+                        ws.col_val[slot] = l;
+                        ws.l_val[s] = l;
+                        ws.next[i] = slot + 1;
+                    }
+                    if !COMPENSATE {
+                        d += tail;
+                    }
+                }
+            }
+            let (d, low) = if COMPENSATE {
+                two_sum(d, tail)
+            } else {
+                (d, 0.)
+            };
+            // Recompute the predecessors too. Their low parts feed the
+            // cancelling pivot. There is at most one replay per factor.
+            if !COMPENSATE && d < diag * COMPENSATE_BELOW && d.is_finite() {
+                return self.factor::<true>(values, ws);
+            }
+            previous_inv = ws.accept_pivot::<COMPENSATE>(col, d, low, &mut d_max)?;
+        }
         Ok(())
     }
 
@@ -399,7 +597,7 @@ impl Plan {
         if rhs.len() != self.n {
             return Err(FactorError::DimMismatch);
         }
-        if !ws.factored {
+        if !ws.factored || ws.d_inv.len() != self.n || ws.l_val.len() != self.factor_nnz() {
             return Err(FactorError::SymbolicMismatch);
         }
         solve_single(self, &ws.l_val, &ws.d_inv, rhs);
@@ -416,39 +614,7 @@ impl Plan {
         if !ws.factored || ws.l_val.len() != self.factor_nnz() {
             return Err(FactorError::SymbolicMismatch);
         }
-        let rhs = &mut ws.rhs4;
-        for &(i, j) in &self.swaps {
-            rhs.swap(i, j);
-        }
-        for i in 0..self.n {
-            let xi = rhs[i];
-            for p in self.l_col_ptr[i]..self.l_col_ptr[i + 1] {
-                let l = ws.l_val[p];
-                let row = &mut rhs[self.l_row_idx[p]];
-                for lane in 0..4 {
-                    row[lane] -= l * xi[lane];
-                }
-            }
-        }
-        for (row, &d) in rhs.iter_mut().zip(&ws.d_inv) {
-            for x in row {
-                *x *= d;
-            }
-        }
-        for i in (0..self.n).rev() {
-            let mut xi = rhs[i];
-            for p in self.l_col_ptr[i]..self.l_col_ptr[i + 1] {
-                let l = ws.l_val[p];
-                let row = rhs[self.l_row_idx[p]];
-                for lane in 0..4 {
-                    xi[lane] -= l * row[lane];
-                }
-            }
-            rhs[i] = xi;
-        }
-        for &(i, j) in self.swaps.iter().rev() {
-            rhs.swap(i, j);
-        }
+        solve_rhs(self, &ws.l_val, &ws.d_inv, &mut ws.rhs4);
         Ok(())
     }
 
@@ -459,7 +625,7 @@ impl Plan {
         ws: &LdlWorkspace,
         rhss: &mut [&mut [f64]],
     ) -> Result<(), FactorError> {
-        if !ws.factored {
+        if !ws.factored || ws.d_inv.len() != self.n || ws.l_val.len() != self.factor_nnz() {
             return Err(FactorError::SymbolicMismatch);
         }
         for r in rhss.iter() {
@@ -467,16 +633,8 @@ impl Plan {
                 return Err(FactorError::DimMismatch);
             }
         }
-        const TILE: usize = 8;
-        let mut base = 0usize;
-        while base < rhss.len() {
-            let end = (base + TILE).min(rhss.len());
-            let (_head, tail) = rhss.split_at_mut(base);
-            let slice = &mut tail[..end - base];
-            for r in slice.iter_mut() {
-                solve_single(self, &ws.l_val, &ws.d_inv, r);
-            }
-            base = end;
+        for r in rhss {
+            solve_single(self, &ws.l_val, &ws.d_inv, r);
         }
         Ok(())
     }
@@ -484,31 +642,92 @@ impl Plan {
 
 #[inline]
 fn solve_single(plan: &Plan, l_val: &[f64], d_inv: &[f64], rhs: &mut [f64]) {
-    let n = plan.n;
-    for &(i, j) in &plan.swaps {
-        rhs.swap(i, j);
-    }
-    // Forward substitution: L y = b, L unit lower.
-    for i in 0..n {
-        let xi = rhs[i];
-        for p in plan.l_col_ptr[i]..plan.l_col_ptr[i + 1] {
-            rhs[plan.l_row_idx[p]] -= l_val[p] * xi;
+    solve_rhs(plan, l_val, d_inv, rhs.as_chunks_mut::<1>().0);
+}
+
+#[inline]
+fn scale<const LANES: usize>(rhs: &mut [[f64; LANES]], d_inv: &[f64]) {
+    for (row, &d) in rhs.iter_mut().zip(d_inv) {
+        for x in row {
+            *x *= d;
         }
     }
-    // Diagonal scale: y <- D^{-1} y.
-    for i in 0..n {
-        rhs[i] *= d_inv[i];
+}
+
+// Map both ends of each edge at plan construction. Only the traversal
+// order is permuted, so forward/backward substitution can work in place.
+#[inline]
+fn solve_rhs<const LANES: usize>(
+    plan: &Plan,
+    l_val: &[f64],
+    d_inv: &[f64],
+    rhs: &mut [[f64; LANES]],
+) {
+    if l_val.is_empty() {
+        scale(rhs, d_inv);
+        return;
     }
-    // Backward substitution: Lᵀ z = y.
-    for i in (0..n).rev() {
-        let mut xi = rhs[i];
-        for p in plan.l_col_ptr[i]..plan.l_col_ptr[i + 1] {
-            xi -= l_val[p] * rhs[plan.l_row_idx[p]];
+    if plan.ladder {
+        // The only dependency is the adjacent row. Carry it in a register
+        // and fold the diagonal scale into backward substitution.
+        let mut prev = rhs[0];
+        for (row, &l) in rhs[1..].iter_mut().zip(l_val) {
+            for lane in 0..LANES {
+                prev[lane] = row[lane] - l * prev[lane];
+            }
+            *row = prev;
         }
-        rhs[i] = xi;
+        let last = plan.n - 1;
+        for x in &mut prev {
+            *x *= d_inv[last];
+        }
+        rhs[last] = prev;
+        for i in (0..last).rev() {
+            for lane in 0..LANES {
+                prev[lane] = rhs[i][lane] * d_inv[i] - l_val[i] * prev[lane];
+            }
+            rhs[i] = prev;
+        }
+        return;
     }
-    for &(i, j) in plan.swaps.iter().rev() {
-        rhs.swap(i, j);
+    let rows = plan.order.iter().zip(plan.l_row_ptr.windows(2));
+    // Gather L y = b. A hub can accumulate thousands of small currents
+    // into a large RHS. Keep the sum's low part on these long rows.
+    for (&i, ptr) in rows.clone() {
+        let mut xi = rhs[i as usize];
+        let mut tail = [0.; LANES];
+        let long = ptr[1] - ptr[0] > LONG_ROW;
+        for p in ptr[0]..ptr[1] {
+            let l = l_val[p];
+            let row = rhs[plan.l_col_idx[p] as usize];
+            for lane in 0..LANES {
+                if long {
+                    let (sum, low) = two_sum(xi[lane], -l * row[lane]);
+                    tail[lane] += low;
+                    xi[lane] = sum;
+                } else {
+                    xi[lane] -= l * row[lane];
+                }
+            }
+        }
+        if long {
+            for lane in 0..LANES {
+                xi[lane] += tail[lane];
+            }
+        }
+        rhs[i as usize] = xi;
+    }
+    // Scale in caller order, then scatter Lᵀ x = D⁻¹ y in reverse.
+    scale(rhs, d_inv);
+    for (&i, ptr) in rows.rev() {
+        let xi = rhs[i as usize];
+        for p in ptr[0]..ptr[1] {
+            let l = l_val[p];
+            let row = &mut rhs[plan.l_col_idx[p] as usize];
+            for lane in 0..LANES {
+                row[lane] -= l * xi[lane];
+            }
+        }
     }
 }
 
@@ -537,7 +756,7 @@ impl SymbolicFactor<f64> for LdlFactor {
         self.plan.n
     }
     fn factor_nnz(&self) -> usize {
-        self.plan.l_col_ptr[self.plan.n]
+        self.plan.factor_nnz()
     }
     fn fingerprint(&self) -> u64 {
         FINGERPRINT
@@ -553,5 +772,268 @@ impl NumericFactor<f64> for LdlFactor {
     }
     fn solve_multi(&self, rhss: &mut [&mut [f64]]) -> Result<(), FactorError> {
         self.plan.apply_multi(&self.ws, rhss)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linear::Matrix;
+
+    // Unit branches and a short feed to a grounded terminal. At a flat
+    // voltage v the only injected currents are the shunts times v.
+    fn rc(n: usize, shunt: f64, ground: f64) -> (Matrix, Vec<f64>) {
+        let mut a = Matrix::new(n);
+        let mut b = vec![shunt; n];
+        for i in 1..n {
+            let (j, g) = if ground == 0. {
+                (i - 1, 1.)
+            } else {
+                (0, if i == 1 { 1_048_576. } else { 1. })
+            };
+            a.add(j, j, g);
+            a.add(i, i, g);
+            a.add(j, i, -g);
+            a.add(i, j, -g);
+        }
+        a.add(1, 1, ground);
+        b[1] += ground;
+        for i in 0..n {
+            a.add(i, i, shunt);
+        }
+        (a, b)
+    }
+
+    fn symmetric_csc(a: &Matrix) -> (Arc<Plan>, Vec<f64>) {
+        let mut ptr = vec![0];
+        let mut rows = Vec::new();
+        let mut values = Vec::new();
+        for j in 0..a.dim() {
+            for &(i, v) in a.row(j) {
+                rows.push(i);
+                values.push(v);
+            }
+            ptr.push(values.len());
+        }
+        (Plan::build_interior(a.dim(), &ptr, &rows).unwrap(), values)
+    }
+
+    #[test]
+    fn flat_rc_stars_and_ladder_pass_without_refinement() {
+        const N: usize = 6132;
+        for ground in [0., 1., 1_048_576.] {
+            for shunt in [1e-6, 1e-7, 1e-8, 1e-9, 1e-10] {
+                let (a, current) = rc(N, shunt, ground);
+                let (plan, values) = symmetric_csc(&a);
+                let mut ws = LdlWorkspace::new(&plan);
+                plan.factor_into(&values, &mut ws).unwrap();
+                if ground != 0. {
+                    // Independent GTH reference using the *stored* diagonal
+                    // excesses, including rounding from adding the shunts.
+                    let feed = -a.get(0, 1);
+                    let leaves = (N - 2) as f64;
+                    let hub = a.get(0, 0) - (feed + leaves);
+                    let terminal = (a.get(1, 1) - feed) * (feed / a.get(1, 1));
+                    let leaf = (a.get(2, 2) - 1.) / a.get(2, 2);
+                    let pivot = hub + terminal + leaves * leaf;
+                    assert!((pivot * ws.d_inv[0] - 1.).abs() <= 4. * f64::EPSILON);
+                }
+                for v in [0.4433, 1., -1.8] {
+                    let b: Vec<_> = current.iter().map(|&i| i * v).collect();
+                    let mut x = b.clone();
+                    plan.apply_into(&ws, &mut x).unwrap();
+                    let eta = a.backward_error(&x, &b);
+                    assert!(eta < 1e-15, "{ground} {shunt:e} {v} {eta:e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_factor_and_solutions_match_at_every_worker_count() {
+        let (a, b) = rc(6132, 1e-9, 1.);
+        let (plan, values) = symmetric_csc(&a);
+        let trace = || {
+            let mut ws = LdlWorkspace::new(&plan);
+            plan.factor_into(&values, &mut ws).unwrap();
+            let mut packed = Vec::new();
+            ws.pack(&mut packed);
+            let mut bits: Vec<_> = packed.iter().map(|v| v.to_bits()).collect();
+            for (row, &v) in ws.rhs4_mut().iter_mut().zip(&b) {
+                *row = [v, -v, v * 0.4433, 0.];
+            }
+            let input = ws.rhs4_mut().to_vec();
+            plan.apply_multi4(&mut ws).unwrap();
+            for lane in 0..4 {
+                let mut x: Vec<_> = input.iter().map(|row| row[lane]).collect();
+                plan.solve_packed(&packed, &mut x);
+                for (v, row) in x.into_iter().zip(ws.rhs4_mut()) {
+                    assert_eq!(v.to_bits(), row[lane].to_bits());
+                    bits.push(v.to_bits());
+                }
+            }
+            bits
+        };
+        let expected = trace();
+        for workers in [1, 4, 8, 20] {
+            std::thread::scope(|scope| {
+                let tasks: Vec<_> = (0..workers).map(|_| scope.spawn(trace)).collect();
+                for task in tasks {
+                    assert_eq!(task.join().unwrap(), expected);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn positive_coupling_retains_division_remainder_and_rejects_bad_pivots() {
+        let plan = Plan::build_interior(2, &[0, 1, 3], &[0, 0, 1]).unwrap();
+        let mut ws = LdlWorkspace::new(&plan);
+        let d: f64 = 1. / 3. + 1e-9;
+        let good = [3., 1., d];
+        // The FMA computes the small determinant without rounding 1/3 first.
+        let pivot = d.mul_add(3., -1.) / 3.;
+        for bad in [
+            [1., 1., 1.],
+            [1., 2., 1.],
+            [1., 1., 1. + f64::EPSILON],
+            [1., 0., 1e-16],
+            [1., f64::NAN, 1.],
+            [1., f64::INFINITY, 1.],
+            [f64::from_bits(1), 0., f64::from_bits(1)],
+        ] {
+            plan.factor_into(&good, &mut ws).unwrap();
+            assert!((pivot * ws.d_inv[1] - 1.).abs() <= 2. * f64::EPSILON);
+            let mut x = [1., -1.];
+            plan.apply_into(&ws, &mut x).unwrap();
+            assert!((x[0] * pivot - (1. + d) / 3.).abs() < 4. * f64::EPSILON);
+            assert!(plan.factor_into(&bad, &mut ws).is_err());
+            assert!(!ws.is_factored());
+            assert!(plan.apply_into(&ws, &mut x).is_err());
+        }
+        plan.factor_into(&[1e-16, 0., 1.], &mut ws).unwrap();
+    }
+
+    #[test]
+    fn pivot_spread_only_rejects_small_after_large() {
+        let plan = Plan::build_interior(2, &[0, 1, 2], &[0, 1]).unwrap();
+        let mut ws = LdlWorkspace::new(&plan);
+        plan.factor_into(&[1e-16, 1.], &mut ws).unwrap();
+        plan.factor_into(&[1., PIVOT_TOL], &mut ws).unwrap();
+        assert_eq!(
+            plan.factor_into(&[1., 1e-16], &mut ws),
+            Err(FactorError::SingularPivot {
+                col: 1,
+                pivot: 1e-16
+            })
+        );
+        assert!(!ws.is_factored());
+
+        // A leaking stub precedes a grounded 1 kS metal ladder. Even with
+        // the connection to the ladder, its pivot is below tol * D[1].
+        let leak = 1e-11;
+        let link = 1e-12;
+        let metal = 1e3;
+        let plan = Plan::build_interior(4, &[0, 1, 3, 5, 7], &[0, 0, 1, 1, 2, 2, 3]).unwrap();
+        let values = [
+            leak + link,
+            -link,
+            link + 2. * metal,
+            -metal,
+            2. * metal,
+            -metal,
+            metal,
+        ];
+        let mut ws = LdlWorkspace::new(&plan);
+        plan.factor_into(&values, &mut ws).unwrap();
+        let mut x = [leak, metal, 0., 0.];
+        plan.apply_into(&ws, &mut x).unwrap();
+        assert!(x.iter().all(|v| (v - 1.).abs() < 1e-14));
+    }
+
+    #[test]
+    fn replay_depends_on_local_cancellation() {
+        let plan = Plan::build_interior(3, &[0, 1, 3, 6], &[0, 0, 1, 0, 1, 2]).unwrap();
+        let mut ws = LdlWorkspace::new(&plan);
+        // Diagonal congruence stretches the pivots by 2^40 without
+        // changing their ratios to the corresponding input diagonals.
+        for s in [1., 1024.] {
+            let a = [4. / (s * s), -1. / s, 4., -1., -s, 4. * s * s];
+            plan.factor_into(&a, &mut ws).unwrap();
+            assert_eq!(ws.d_parts, [(0., 0.); 3]);
+        }
+        let d: f64 = 1. / 3. + 1e-9;
+        plan.factor_into(&[3., 1., d, 0., 0., 1.], &mut ws).unwrap();
+        let pivot = d.mul_add(3., -1.) / 3.;
+        assert!((pivot * ws.d_inv[1] - 1.).abs() <= 2. * f64::EPSILON);
+    }
+
+    #[test]
+    fn duplicate_stamps_and_signed_branches_use_general_updates() {
+        // Multiple stamps per edge or diagonal require a scatter and sum.
+        let plan = Plan::build_interior(2, &[0, 3, 6], &[0, 0, 0, 0, 0, 1]).unwrap();
+        let mut ws = LdlWorkspace::new(&plan);
+        plan.factor_into(&[1e16, 1., -1e16, -0.5, -0.5, 2.], &mut ws)
+            .unwrap();
+        let mut x = [0., 1.];
+        plan.apply_into(&ws, &mut x).unwrap();
+        assert_eq!(x, [1., 1.]);
+
+        // Reversing one leaf's sign preserves SPD but invalidates the
+        // nonnegative conductance assumption partway through the hub.
+        let (mut a, mut b) = rc(1024, 1e-9, 1.);
+        a.add(0, 2, 2.);
+        a.add(2, 0, 2.);
+        b[2] = -b[2];
+        let (plan, values) = symmetric_csc(&a);
+        let mut ws = LdlWorkspace::new(&plan);
+        plan.factor_into(&values, &mut ws).unwrap();
+        let mut x = b.clone();
+        plan.apply_into(&ws, &mut x).unwrap();
+        assert!(a.backward_error(&x, &b) < 1e-15);
+    }
+
+    #[test]
+    fn factor_errors_use_caller_columns_even_for_unused_entries() {
+        // AMD discards the sole lower entry, leaving an empty upper triangle.
+        let empty = Plan::build_interior(3, &[0, 1, 1, 1], &[2]).unwrap();
+        let mut ws = LdlWorkspace::new(&empty);
+        assert_eq!(
+            empty.factor_into(&[f64::NAN], &mut ws),
+            Err(FactorError::NonFinite { col: 0 })
+        );
+
+        // The hub (column 0) moves behind the first leaf during elimination.
+        let ptr = [0, 4, 6, 8, 10];
+        let plan = Plan::build_interior(4, &ptr, &[0, 1, 2, 3, 0, 1, 0, 2, 0, 3]).unwrap();
+        let mut ws = LdlWorkspace::new(&plan);
+        let good = [4., -1., -1., -1., -1., 2., -1., 2., -1., 2.];
+        for col in 0..4 {
+            for p in ptr[col]..ptr[col + 1] {
+                let mut bad = good;
+                bad[p] = f64::INFINITY;
+                assert_eq!(
+                    plan.factor_into(&bad, &mut ws),
+                    Err(FactorError::NonFinite { col })
+                );
+            }
+        }
+        let mut bad = good;
+        bad[5] = -1.;
+        assert_eq!(
+            plan.factor_into(&bad, &mut ws),
+            Err(FactorError::SingularPivot { col: 1, pivot: -1. })
+        );
+        bad[5] = f64::from_bits(1);
+        assert_eq!(
+            plan.factor_into(&bad, &mut ws),
+            Err(FactorError::NonFinite { col: 1 })
+        );
+        bad = good;
+        bad[4] = f64::MAX;
+        assert_eq!(
+            plan.factor_into(&bad, &mut ws),
+            Err(FactorError::NonFinite { col: 0 })
+        );
     }
 }
