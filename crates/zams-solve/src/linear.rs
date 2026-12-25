@@ -333,6 +333,50 @@ impl Matrix {
         self.residual_check(x, b, None, |s, _| values[s], 1).eta
     }
 
+    /// Compare only the componentwise error, using the same packed values
+    /// and left-to-right sums as the ordinary residual in measure_rows.
+    pub(crate) fn backward_error_exceeds(
+        &self,
+        mut values: &[f64],
+        x: &[f64],
+        b: &[f64],
+        tau: f64,
+    ) -> bool {
+        #[cfg(any(test, feature = "profiling-counters"))]
+        let _phase = crate::profiling::Phase::Residual.enter();
+        if !tau.is_finite() || tau < 0. || !all_finite(x) {
+            return true;
+        }
+        debug_assert_eq!(b.len(), self.dim());
+        for (row, &rhs) in self.rows().zip(b) {
+            let (coefficients, rest) = values.split_at(row.len());
+            values = rest;
+            let mut ax = 0.;
+            let mut scale = rhs.abs();
+            for (&(j, _), &a) in row.iter().zip(coefficients) {
+                let term = a * x[j];
+                ax += term;
+                scale += term.abs();
+            }
+            let r = (rhs - ax).abs();
+            // Nonfinite products and partial sums propagate to r or scale.
+            if !r.is_finite() || !scale.is_finite() {
+                return true;
+            }
+            if scale <= ETA_FLOOR {
+                continue;
+            }
+            // Round the product down one ulp to certify the easy rows.
+            // At the boundary the rounded quotient decides, including ties.
+            let limit = tau * scale;
+            if !limit.is_finite() || (r > limit.next_down() && r / scale > tau) {
+                return true;
+            }
+        }
+        debug_assert!(values.is_empty());
+        false
+    }
+
     /// Compute b - A x with compensation and return its backward error.
     /// Read packed values because the stored entries can belong to another k.
     pub(crate) fn compensated_residual_values(
@@ -5500,3 +5544,57 @@ fn constraint_back_substitution(
 #[cfg(test)]
 #[path = "linear_worker_tests.rs"]
 mod worker_tests;
+
+#[cfg(test)]
+mod backward_error_tests {
+    use super::*;
+
+    #[test]
+    fn packed_screen_matches_division_at_the_limit() {
+        let mut a = Matrix::new(2);
+        a.add(0, 0, 7.);
+        a.add(1, 1, 8.);
+        let x = [1., 1.];
+        let tau = 256. * f64::EPSILON;
+        for frozen in [false, true] {
+            if frozen {
+                a.freeze();
+            }
+            for s in [ETA_FLOOR, 1., 2_f64.powi(1000)] {
+                // At the middle value r = 2*s*tau and scale = 2*s.
+                let center = s * (1. - tau);
+                let b = [3., s * (1. + tau)];
+                for v in [center.next_down(), center, center.next_up()] {
+                    let values = [3., v];
+                    let eta = a.backward_error_values(&values, &x, &b);
+                    assert_eq!(eta > tau, v < center);
+                    for limit in [tau, eta.next_down(), eta, eta.next_up()] {
+                        assert_eq!(
+                            a.backward_error_exceeds(&values, &x, &b, limit),
+                            eta > limit
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_screen_respects_the_floor_and_rejects_nonfinite_data() {
+        let mut a = Matrix::new(2);
+        a.add(1, 1, 1.);
+        a.freeze();
+        let exceeds =
+            |v, x: [f64; 2], b| a.backward_error_exceeds(&[v], &x, &[0., b], f64::EPSILON);
+        assert!(!exceeds(0., [0., 1.], ETA_FLOOR));
+        assert!(exceeds(0., [0., 1.], ETA_FLOOR.next_up()));
+        assert!(exceeds(f64::MAX, [0., 1.], f64::MAX)); // scale overflows
+        assert!(exceeds(f64::MAX, [0., 2.], 0.));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(exceeds(bad, [0.; 2], 0.));
+            assert!(exceeds(1., [bad, 0.], 0.)); // unused column
+            assert!(exceeds(1., [0.; 2], bad));
+            assert!(a.backward_error_exceeds(&[1.], &[0.; 2], &[0.; 2], bad));
+        }
+    }
+}

@@ -1294,11 +1294,10 @@ fn certify_interior(
     log: &mut RefineLog,
     solve: impl FnMut(&[f64], &mut [f64]) -> Result<()>,
 ) -> Result<()> {
-    let eta = matrix.backward_error_values(ii, x, b);
-    if eta <= RESIDUAL_TAU {
-        return finite_solution(x);
+    if !matrix.backward_error_exceeds(ii, x, b, RESIDUAL_TAU) {
+        return Ok(());
     }
-    refine_interior(matrix, ii, x, b, eta, log, solve)
+    refine_interior(matrix, ii, x, b, log, solve)
 }
 
 #[cold]
@@ -1307,10 +1306,14 @@ fn refine_interior(
     ii: &[f64],
     x: &mut [f64],
     b: &[f64],
-    eta: f64,
     log: &mut RefineLog,
     mut solve: impl FnMut(&[f64], &mut [f64]) -> Result<()>,
 ) -> Result<()> {
+    // Refinement and rejection diagnostics need the original maximum.
+    let eta = matrix.backward_error_values(ii, x, b);
+    if eta <= RESIDUAL_TAU {
+        return finite_solution(x);
+    }
     log.attempts += 1;
     let mut best = eta;
     if eta.is_finite() {
