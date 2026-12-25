@@ -12,6 +12,7 @@ pub(in crate::analysis) struct ScalarRequest<'a> {
     oscillator: Option<(f64, f64)>,
     pub(super) dc_row: Option<crate::front::DcRow<'a>>,
     pub(super) rebuilt: Option<(&'a DeckPlan<'a>, &'a str, std::ops::Range<usize>)>,
+    params: &'a [(String, f64)],
 }
 
 impl<'a> ScalarRequest<'a> {
@@ -114,6 +115,7 @@ impl<'a> ScalarRequest<'a> {
             oscillator,
             dc_row: None,
             rebuilt: None,
+            params: &[],
         })
     }
 
@@ -152,7 +154,9 @@ impl<'a> ScalarRequest<'a> {
         &mut self,
         plan: &'a DeckPlan<'a>,
         index: usize,
+        params: &'a [(String, f64)],
     ) -> Result<()> {
+        self.params = params;
         self.dc_row = plan.template.dc_row(index)?;
         if let Some((axis, range)) = plan.template.dc_curve(index)? {
             self.rebuilt = Some((plan, axis, range));
@@ -255,7 +259,7 @@ impl<'a> ScalarRequest<'a> {
             };
             sample(deck, &mut c, &nodes)?;
             for index in range.clone().skip(1) {
-                let point = plan.point_for_run(index, run, &cache)?;
+                let point = plan.study_trial(index, run, self.params, &cache)?;
                 if point.inputs != deck.inputs || point.libraries != deck.libraries {
                     return Err("DC sweep changed input dependencies".into());
                 }

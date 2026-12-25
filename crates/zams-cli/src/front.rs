@@ -246,10 +246,10 @@ pub(super) fn mixed_dc_axes(fields: &[&str]) -> bool {
 // Select active cards before lowering a sweep. Keep the order across
 // conditional sections and includes, including repeated analyses.
 pub(super) fn selected_dc(cards: &Cards, seed: u64) -> Result<Vec<SpiceLine>> {
-    select_dc(cards, DrawKey::new(seed, 0))
+    select_dc(cards, DrawKey::new(seed, 0), Env::new())
 }
 
-fn select_dc(cards: &Cards, key: DrawKey) -> Result<Vec<SpiceLine>> {
+fn select_dc(cards: &Cards, key: DrawKey, mut initial: Env) -> Result<Vec<SpiceLine>> {
     if !cards.lines.iter().any(|line| {
         let cmd = split(&line.text).0;
         crate::cards::is_include(cmd) || cmd.eq_ignore_ascii_case(".dc")
@@ -261,7 +261,6 @@ fn select_dc(cards: &Cards, key: DrawKey) -> Result<Vec<SpiceLine>> {
     let grid = GridPlan::from_lines(&root.params.defs, root.grid_lines.iter().copied(), key)?;
     // A later include can change the temperature seen by an earlier guard.
     // Settle it as for point elaboration before choosing the sweep to lower.
-    let mut initial = Env::new();
     if root.needs_temperature_pass() {
         let data = Expansion {
             include_cache: IncludeCache::for_cards(cards),
@@ -1725,7 +1724,7 @@ enum Body<'a> {
         dc_replaced: bool,
         sources: Sources,
         grid: StepGrid,
-        trial_axes: Vec<SpiceLine>,
+        trial_axes: TrialAxes,
         temperature: TemperaturePlan,
     },
 }
@@ -2653,7 +2652,7 @@ impl<'a> Template<'a> {
         seed: DrawKey,
         cards: &Cards,
         prior: usize,
-    ) -> Result<(StepGrid, TemperaturePlan, Sources, Vec<SpiceLine>)> {
+    ) -> Result<(StepGrid, TemperaturePlan, Sources, TrialAxes)> {
         let rows = cards.rows.as_ref();
         let mut axes = Block::merge(root.grid_lines.clone(), root.grid_changes.clone());
         // A default for a swept parameter cannot select a guard until that
@@ -2738,7 +2737,7 @@ impl<'a> Template<'a> {
                     || split(&l.text).0.eq_ignore_ascii_case(".if")
             })
         {
-            select_dc(cards, seed)?.pop()
+            select_dc(cards, seed, Env::new())?.pop()
         } else {
             let mut depth = 0usize;
             let mut selected = None;
@@ -2828,10 +2827,13 @@ impl<'a> Template<'a> {
             && (grid.statistical
                 || root.params.defs.values().any(|v| statistical_expression(v))
                 || axes.iter().any(|l| statistical_expression(&l.text)));
-        let trial_axes = if resample {
-            axes.into_iter().cloned().collect()
-        } else {
-            vec![]
+        let trial_axes = TrialAxes {
+            lines: if resample || !cards.sets.is_empty() {
+                axes.into_iter().cloned().collect()
+            } else {
+                vec![]
+            },
+            resample,
         };
         Ok((grid, temperature, sources, trial_axes))
     }
@@ -3382,21 +3384,10 @@ impl<'a> Template<'a> {
             ..
         } = &self.body
         {
-            if !trial_axes.is_empty() {
-                let plan = GridPlan::from_lines(&root.params.defs, trial_axes, key)?;
-                let (trial, temperature) =
-                    plan.build(self.rows, Some((root, key)), BTreeSet::new(), false, 0)?;
-                // Each scheduled point must retain its ordinal on every axis.
-                fn shape(grid: &SweepGrid) -> impl Iterator<Item = (&str, usize)> {
-                    grid.axes()
-                        .iter()
-                        .map(|(name, values)| (name.as_str(), values.len()))
-                }
-                if !shape(&grid.shape).eq(shape(&trial.shape)) {
-                    return Err("statistical draw changed the sweep grid shape".into());
-                }
-                let (inner, bindings) = self.row_point(index)?;
-                let point = trial.coordinates(inner, key, root, sources, bindings)?;
+            if trial_axes.resample {
+                let (point, temperature) = self
+                    .replan(index, key, root, grid, sources, &trial_axes.lines)?
+                    .ok_or("statistical draw changed the sweep grid shape")?;
                 return Ok((point, Some(temperature)));
             }
             // A later prefix can select a statistical function even when
@@ -3407,6 +3398,81 @@ impl<'a> Template<'a> {
             }
         }
         Ok((self.point_parameters(index)?, None))
+    }
+
+    // Evaluate the axes again for one trial. Each scheduled point must
+    // retain its ordinal on every axis, otherwise there is no such point.
+    fn replan(
+        &self,
+        index: usize,
+        key: DrawKey,
+        root: &Block<'_>,
+        grid: &StepGrid,
+        sources: &Sources,
+        axes: &[SpiceLine],
+    ) -> Result<Option<(Env, TemperaturePlan)>> {
+        let plan = GridPlan::from_lines(&root.params.defs, axes, key)?;
+        let (trial, temperature) =
+            plan.build(self.rows, Some((root, key)), BTreeSet::new(), false, 0)?;
+        fn shape(grid: &SweepGrid) -> impl Iterator<Item = (&str, usize)> {
+            grid.axes()
+                .iter()
+                .map(|(name, values)| (name.as_str(), values.len()))
+        }
+        if !shape(&grid.shape).eq(shape(&trial.shape)) {
+            return Ok(None);
+        }
+        let (inner, bindings) = self.row_point(index)?;
+        let point = trial.coordinates(inner, key, root, sources, bindings)?;
+        Ok(Some((point, temperature)))
+    }
+
+    // Points are scheduled from the nominal study parameters. A trial value
+    // must select the same sweep and reproduce this point's coordinates.
+    fn check_study_grid(
+        &self,
+        index: usize,
+        key: DrawKey,
+        coordinates: &Env,
+        params: &[(String, f64)],
+    ) -> Result<Option<TemperaturePlan>> {
+        let Body::Specialized {
+            root,
+            grid,
+            sources,
+            trial_axes,
+            ..
+        } = &self.body
+        else {
+            return Ok(None);
+        };
+        let axes = &trial_axes.lines;
+        if axes.is_empty() {
+            return Ok(None);
+        }
+        // Only a lone rebuilt axis can come from a guarded .dc card.
+        let has = |f: fn(&str) -> bool| self.cards.lines.iter().any(|l| f(split(&l.text).0));
+        if root.dc_replaced
+            && axes.len() == 1
+            && self.rows.is_none()
+            && !has(|cmd| cmd.eq_ignore_ascii_case(".alter"))
+            && has(|cmd| cmd.eq_ignore_ascii_case(".if") || crate::cards::is_include(cmd))
+        {
+            let card = |initial| -> Result<_> {
+                Ok(select_dc(self.cards, key, initial)?.pop().map(|l| l.text))
+            };
+            if card(Env::new())? != card(params.iter().cloned().collect())? {
+                return Err(STUDY_GRID_CHANGED.into());
+            }
+        }
+        let mut root = root.as_ref().clone();
+        for (name, value) in params {
+            root.params.defs.insert(name.clone(), value.to_string());
+        }
+        match self.replan(index, key, &root, grid, sources, axes)? {
+            Some((point, temperature)) if point == *coordinates => Ok(Some(temperature)),
+            _ => Err(STUDY_GRID_CHANGED.into()),
+        }
     }
 
     // A device can fail to elaborate after the grid was successfully drawn.
@@ -3474,7 +3540,7 @@ impl<'a> Template<'a> {
         if let Some(config) = &self.cards.cosim_config {
             inputs.extend(config.module_inputs().cloned());
         }
-        let (sampled, mut coordinates, trial_temperature) = match sampled {
+        let (sampled, mut coordinates, mut trial_temperature) = match sampled {
             Some((template, coordinates)) => (Some(template), coordinates, None),
             None => {
                 let (coordinates, temperature) = self.trial_parameters(index, key)?;
@@ -3487,6 +3553,9 @@ impl<'a> Template<'a> {
             let Body::Specialized { root, .. } = &self.body else {
                 return Err("study params require a SPICE deck".into());
             };
+            if let Some(plan) = self.check_study_grid(index, key, &coordinates, params)? {
+                trial_temperature = Some(plan);
+            }
             for (name, value) in params {
                 if !root.cli_params.contains(name)
                     || coordinates.insert(name.clone(), *value).is_some()
@@ -4849,6 +4918,28 @@ pub(crate) fn island_parameters(cards: &Cards, seed: u64) -> Result<BTreeSet<Str
     Ok(known.into_iter().map(str::to_owned).collect())
 }
 
+/// Names declared by the selected root .param cards, before any --set value.
+pub(crate) fn declared_parameters(cards: &Cards, seed: u64) -> Result<BTreeSet<String>> {
+    let base = cards
+        .lines
+        .split(|l| split(&l.text).0.eq_ignore_ascii_case(".alter"))
+        .next()
+        .unwrap_or_default();
+    let mut root = Block::indexed(&mut base.iter(), None, &cards.preloaded.bins)?;
+    root.sourcepath = Some(&cards.preloaded.sourcepath);
+    let key = DrawKey::new(seed, 0);
+    // Let an unconditional default select its own guards.
+    let initial = cards
+        .sets
+        .iter()
+        .filter(|set| !root.params.defs.contains_key(&set.name))
+        .map(|set| (set.name.clone(), set.initial))
+        .collect();
+    let plan = GridPlan::from_lines(&root.params.defs, root.grid_lines.iter().copied(), key)?;
+    let selected = plan.select_declarations(&root, key, initial)?;
+    Ok(selected.defs.into_keys().collect())
+}
+
 #[derive(Clone, Default)]
 struct Block<'a> {
     stream: Option<&'a Cards>,
@@ -5971,6 +6062,14 @@ impl GridGuards {
         }
         Ok(())
     }
+}
+
+pub(crate) const STUDY_GRID_CHANGED: &str = "from_test changed capture grid";
+
+/// Axis cards retained after scheduling, for draws and study parameters.
+struct TrialAxes {
+    lines: Vec<SpiceLine>,
+    resample: bool,
 }
 
 pub(super) struct GridPlan<'a> {

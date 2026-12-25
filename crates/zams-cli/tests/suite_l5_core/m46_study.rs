@@ -908,3 +908,163 @@ fn from_test_invalid_graph_and_schema_fail_before_campaign_creation() {
         assert!(!f.0.join("out").exists());
     }
 }
+
+fn chained(analysis: &str, capture: &str, binding: &str) -> String {
+    let calc = if capture == r#""v(out)""# {
+        r#","calc":[{"name":"y","op":"value"}]"#
+    } else {
+        ""
+    };
+    manifest(
+        &format!(
+            r#"{{"name":"bias","analysis":"dc","netlist":"bias.sp",
+ "capture":["v(out)"],"calc":[{{"name":"v_bias","op":"value"}}]}},
+{{"name":"load","analysis":"{analysis}","netlist":"load.sp",
+ "params":{{{binding}}},"capture":[{capture}]{calc}}}"#
+        ),
+        "",
+        1,
+    )
+}
+
+// A 4 V supply across equal resistors makes the upstream result exactly 2 V.
+const BIAS: &str = "bias
+.subckt cell in out
+Ra in out 1k
+Rb out 0 1k
+.ends
+Vin in 0 4
+Xdut in out cell
+.end
+";
+const CELL: &str = ".subckt cell a
+Rz a 0 1k
+.ends
+Vz z 0 1
+Xdut z cell
+";
+const VREF: &str = r#""vref":{"from_test":"bias","calc":"v_bias"}"#;
+const REPLAY: [&str; 9] = [
+    "study", "replay", "out", "--test", "load", "--point", "0", "--run", "0",
+];
+
+fn load_mean(report: &Json) -> f64 {
+    let points = report["points"].array();
+    assert_eq!(points[0]["solver_failed"].number(), 0.);
+    points[0]["metrics"].array().last().unwrap()["mean"].number()
+}
+
+fn assert_grid_changed(f: &Case, study: &str) {
+    let report = f.run(study, "out", 5);
+    assert_eq!(report["points"].array()[0]["solver_failed"].number(), 1.);
+    let replay = f.check(&REPLAY, 0);
+    let text = String::from_utf8_lossy(&replay.stdout);
+    assert!(text.contains("from_test changed capture grid"), "{text}");
+}
+
+#[test]
+fn from_test_reaches_every_point_of_a_rebuilt_dc_sweep() {
+    let deck = |sweep: &str| {
+        format!(
+            "load\n.param vref=1\n{CELL}Vin in 0 {{vref}}\nR1 in out 1k\nR2 out 0 1k\n{sweep}\n.end\n"
+        )
+    };
+    let study = chained("dc", r#""v(out)""#, VREF);
+    // The last sample has R1=3k, hence 2/4 V. The deck default gives 1/4 V.
+    // A temperature sweep joins the upstream point at its first value.
+    for (sweep, expected) in [(".dc R1 1k 3k 1k", 0.5), (".dc temp 27 77 25", 1.)] {
+        let f = Case::new();
+        f.write("bias.sp", BIAS);
+        f.write("load.sp", deck(sweep));
+        let got = load_mean(&f.run(&study, "out", 0));
+        assert!((got - expected).abs() < 1e-9, "{sweep}: {got}");
+        f.check(&REPLAY, 0);
+    }
+    // Moving values, length or a source axis must not reuse nominal points.
+    for sweep in [
+        ".dc R1 1k {2k+vref*1k} 1k",
+        ".dc R1 {vref*1k} {vref*1k+1k} 1k",
+        ".dc Vin 0 {vref} 1",
+        ".if (vref > 1.5)\n.dc R1 1k 5k 2k\n.else\n.dc R1 1k 3k 1k\n.endif",
+    ] {
+        let f = Case::new();
+        f.write("bias.sp", BIAS);
+        f.write("load.sp", deck(sweep));
+        assert_grid_changed(&f, &study);
+    }
+}
+
+#[test]
+fn from_test_rejects_a_changed_capture_grid() {
+    let deck = |cards: &str| {
+        format!("load\n.param f0=1\n{CELL}Vin in 0 DC 0 AC 1\nR1 in out 1k\nC1 out 0 1u\n{cards}\n.end\n")
+    };
+    let binding = r#""f0":{"from_test":"bias","calc":"v_bias"}"#;
+    let ac = ".ac lin 1 {f0} {f0}";
+    let noise = ".noise V(out) Vin lin 1 {f0} {f0}";
+    let samples = r#"{"name":"w","kind":"samples","probe":"v(out)","n":2}"#;
+    for (analysis, cards, capture) in [
+        ("ac", ac, r#""v(out)""#),
+        (
+            "ac",
+            ac,
+            r#"{"name":"z","kind":"complex","probe":"v(out)"}"#,
+        ),
+        ("noise", noise, r#""output_psd""#),
+        ("tran", ".tran {f0*1u} 10u", samples),
+    ] {
+        let f = Case::new();
+        f.write("bias.sp", BIAS);
+        f.write("load.sp", deck(cards));
+        assert_grid_changed(&f, &chained(analysis, capture, binding));
+    }
+    // An explicit capture grid does not depend on the card.
+    let f = Case::new();
+    f.write("bias.sp", BIAS);
+    f.write("load.sp", deck(ac));
+    let fixed = r#"{"name":"z","probe":"v(out)","grid":[100]}"#;
+    f.run(&chained("ac", fixed, binding), "out", 0);
+    f.check(&REPLAY, 0);
+    // Mask breakpoints extend the solved grid, not the card sweep.
+    let f = Case::new();
+    f.write("bias.sp", BIAS);
+    f.write("load.sp", deck(".noise V(out) Vin lin 2 100 300"));
+    let psd = r#"{"name":"p","kind":"psd","probe":"output_psd","unit":"V^2/Hz"}"#;
+    let study = chained("noise", psd, binding).replace(
+        &format!("[{psd}]"),
+        &format!(
+            r#"[{psd}],"calc":[{{"name":"m","op":"mask","unit":"V^2/Hz","mask":[[100,0],[150,0],[300,0]]}}]"#
+        ),
+    );
+    f.run(&study, "out", 0);
+    f.check(&REPLAY, 0);
+}
+
+#[test]
+fn from_test_preflight_uses_the_declared_default_or_nominal() {
+    let deck = |default: &str| {
+        format!("load\n{default}\n{CELL}Vin in 0 1\nR1 in out {{1k/(vref-1)}}\nR2 out 0 1k\n.end\n")
+    };
+    let nominal = VREF.replace(r#""v_bias""#, r#""v_bias","nominal":3"#);
+    // R1 is infinite at 1 and equals R2 at the upstream value of 2.
+    for (default, binding) in [
+        (".param vref=9", VREF),
+        (".param base=4\n.param vref={2*base+1}", VREF),
+        (".param vref=1", nominal.as_str()),
+        ("", nominal.as_str()),
+    ] {
+        let f = Case::new();
+        f.write("bias.sp", BIAS);
+        f.write("load.sp", deck(default));
+        let got = load_mean(&f.run(&chained("dc", r#""v(out)""#, binding), "out", 0));
+        assert!((got - 0.5).abs() < 1e-9, "{default}: {got}");
+        f.check(&REPLAY, 0);
+    }
+    // Without a default or nominal the preflight still falls back to 1.
+    let f = Case::new();
+    f.write("bias.sp", BIAS);
+    f.write("load.sp", deck(""));
+    f.write("study.json", chained("dc", r#""v(out)""#, VREF));
+    f.check(&["study", "run", "study.json", "--out", "out"], 3);
+    assert!(!f.0.join("out").exists());
+}

@@ -562,7 +562,7 @@ pub(super) fn run(
     let sampled = |i| source.as_deref().zip(distribution.draw(i));
     let mut request = ScalarRequest::new(analysis, &deck, flags)?;
     if analysis == "dc" {
-        request.dc_grid(plan, point)?;
+        request.dc_grid(plan, point, &[])?;
     }
     // Preserve the compact probe-only OP rows for both spellings of OP.
     if analysis != "op" || request.has_measures(&deck) {

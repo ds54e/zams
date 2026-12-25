@@ -551,7 +551,7 @@ pub(crate) fn run(extract: bool, args: impl IntoIterator<Item = String>) -> Resu
             }
             let mut request = ScalarRequest::new(&analysis, &deck, &corner.flags)?;
             if analysis == "dc" {
-                request.dc_grid(plan, index)?;
+                request.dc_grid(plan, index, &[])?;
             }
             request.bind(&deck, &deck.circuit()?)?;
             let labels = request.labels(&deck);

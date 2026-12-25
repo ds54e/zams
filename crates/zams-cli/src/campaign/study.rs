@@ -46,6 +46,9 @@ the zams.ptl/1 state timeline. Inputs are regular files of at most 64 MiB.
 Exit 0 for pass, 1 for failed specs, 2 for usage, 3 for input and 5 for unresolved results.";
 
 type Grids = Vec<Vec<f64>>;
+// The deck's own sweep per capture, with its source for DC. Explicit capture
+// grids and added mask breakpoints are not part of it.
+type Sweep = Vec<(Option<String>, Vec<f64>)>;
 struct Bench {
     deck_flags: Flags,
     corner: Corner,
@@ -58,6 +61,7 @@ struct Job<'a> {
     plans: &'a [DeckPlan<'a>],
     index: usize,
     grids: Grids,
+    sweep: Sweep,
     params: storage::Parameters,
     inputs: BTreeSet<PathBuf>,
     peer: Option<(Session, crate::digital::PreparedSv)>,
@@ -111,9 +115,11 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
         )?;
     }
     // Register the targets through --set for the frozen validation deck.
-    // The trial always replaces these nominal values before rendering.
-    for name in t.params.keys() {
-        crate::collect_override(&mut flags, "--set".into(), &format!("{name}=1"))?;
+    // The trial always replaces these nominal values before rendering, and
+    // nominals() replaces the placeholder for a parameter the deck declares.
+    for (name, b) in &t.params {
+        let value = b.nominal.unwrap_or(1.);
+        crate::collect_override(&mut flags, "--set".into(), &format!("{name}={value}"))?;
     }
     let corners = s
         .corners
@@ -143,7 +149,8 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
                 flags,
                 &[],
                 &deck_flags,
-                |island, (cards, rc), map, needs| {
+                |island, (mut cards, rc), map, needs| {
+                    nominals(&mut cards, &rc, t, &deck_flags, s.seed)?;
                     let config = cards.cosim_config.clone();
                     let probe = if needs {
                         let plan = DeckPlan::new(&cards, &deck_flags, rc.clone())?;
@@ -173,6 +180,7 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
                 Some(analysis),
             )?;
             cards.scalar_dc = analysis == "dc";
+            nominals(&mut cards, &rc, t, &deck_flags, s.seed)?;
             (vec![(String::new(), (cards, rc))], None)
         };
         benches.push(Bench {
@@ -183,6 +191,44 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
         });
     }
     Ok(benches)
+}
+
+// Validate at the deck's own default when the manifest gives no nominal. Draws
+// in the default take their mean because no trial evaluates it.
+fn nominals(
+    cards: &mut crate::cards::Cards,
+    rc: &Option<std::sync::Arc<crate::rc::Network>>,
+    t: &Test,
+    flags: &Flags,
+    seed: u64,
+) -> Result<()> {
+    if t.params.values().all(|b| b.nominal.is_some()) {
+        return Ok(());
+    }
+    let declared = crate::front::declared_parameters(cards, seed)?;
+    let (mut bound, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut cards.sets)
+        .into_iter()
+        .partition(|set| {
+            declared.contains(&set.name)
+                && t.params.get(&set.name).is_some_and(|b| b.nominal.is_none())
+        });
+    cards.sets = kept;
+    if !bound.is_empty() {
+        let plan = DeckPlan::new(cards, flags, rc.clone())?;
+        let deck = plan.nominal_point(0, &plan.models)?;
+        for set in &mut bound {
+            let name = &set.name;
+            set.initial = deck
+                .parameters
+                .get(name)
+                .copied()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("cannot resolve default for study parameter {name}"))?;
+            set.card.text = format!(".param {name}={}", set.initial);
+        }
+    }
+    cards.sets.extend(bound);
+    Ok(())
 }
 
 type Sites = BTreeMap<u64, String>;
@@ -255,6 +301,11 @@ fn prepare<'a>(
     let (_, (source, _)) = &b.inputs[0];
     let mut files = ordered_inputs(&b.corner, source, &inputs, &libraries)?;
     let grids = t.grids(deck)?;
+    let sweep = if t.params.is_empty() {
+        Sweep::new()
+    } else {
+        t.sweep(deck)?
+    };
     let flags = &b.corner.flags;
     if let Some(session) = &b.session {
         files.extend(session.study_inputs(flags)?);
@@ -287,6 +338,7 @@ fn prepare<'a>(
             plans,
             index,
             grids,
+            sweep,
             params: Default::default(),
             inputs,
             peer,

@@ -34,7 +34,49 @@ fn ratio(deck: &LoadedDeck, c: &Capture) -> Result<acmatch::Ratio> {
     )?
     .ok_or_else(|| "missing ratio drives".into())
 }
+fn strobes(deck: &LoadedDeck, c: &Capture) -> Result<Vec<f64>> {
+    let (dt, end) = deck.tran.ok_or("missing .tran")?;
+    let step = c.step.unwrap_or(dt);
+    let mut g: Vec<_> = (0..c.n).map(|i| step.mul_add(i as f64, c.start)).collect();
+    if g[g.len() - 1] > end.next_up() || g.windows(2).any(|p| p[0] >= p[1]) {
+        return Err("invalid strobe times".into());
+    }
+    *g.last_mut().unwrap() = g[g.len() - 1].min(end);
+    Ok(g)
+}
+
 impl Test {
+    /// The sweep each capture takes from the deck, before mask breakpoints.
+    /// A rebuilt DC axis is checked during elaboration instead.
+    pub fn sweep(&self, deck: &LoadedDeck) -> Result<Sweep> {
+        let a = self.analysis.as_str();
+        self.capture
+            .iter()
+            .map(|c| {
+                let kind = c.kind.as_str();
+                Ok(match a {
+                    _ if kind == "device" => (None, vec![]),
+                    "dc" => {
+                        let source = deck
+                            .dc_list
+                            .as_ref()
+                            .map(|s| &s.source)
+                            .or_else(|| deck.dc.as_ref().map(|s| &s.source));
+                        match source {
+                            Some(name) => (Some(name.to_ascii_lowercase()), dc_grid(deck)?),
+                            None => (None, vec![]),
+                        }
+                    }
+                    "stb" | "ac" | "noise" if kind != "measure" && c.grid.is_empty() => {
+                        (None, lti::prepare_sweep(deck, a, &Flags::new())?)
+                    }
+                    "tran" if matches!(kind, "samples" | "strobe") => (None, strobes(deck, c)?),
+                    _ => (None, vec![]),
+                })
+            })
+            .collect()
+    }
+
     pub fn grids(&self, deck: &LoadedDeck) -> Result<Grids> {
         let a = self.analysis.as_str();
         let circuit = deck.circuit()?;
@@ -109,18 +151,12 @@ impl Test {
                         g = dc_grid(deck)?;
                     }
                     "tran" => {
-                        let (dt, end) = deck.tran.ok_or("missing .tran")?;
+                        let (_, end) = deck.tran.ok_or("missing .tran")?;
                         if kind == "settling" && c.start >= end {
                             return Err("empty settling window".into());
                         }
                         if matches!(kind, "samples" | "strobe") {
-                            let step = c.step.unwrap_or(dt);
-                            g = (0..c.n).map(|i| step.mul_add(i as f64, c.start)).collect();
-                            if g[g.len() - 1] > end.next_up() || g.windows(2).any(|p| p[0] >= p[1])
-                            {
-                                return Err("invalid strobe times".into());
-                            }
-                            *g.last_mut().unwrap() = g[g.len() - 1].min(end);
+                            g = strobes(deck, c)?;
                         }
                     }
                     _ => (),
@@ -155,7 +191,7 @@ impl Test {
 }
 
 impl Job<'_> {
-    fn analog(&self, mut deck: LoadedDeck, run: u64) -> Result<Vec<f64>> {
+    fn analog(&self, mut deck: LoadedDeck, run: u64, params: &[(String, f64)]) -> Result<Vec<f64>> {
         let t = self.test;
         let a = t.analysis.as_str();
         let flags = &self.bench.corner.flags;
@@ -181,7 +217,7 @@ impl Job<'_> {
                 }
                 let mut request = ScalarRequest::new(a, &deck, &options)?;
                 if a == "dc" {
-                    request.dc_grid(&self.plans[0], self.index)?
+                    request.dc_grid(&self.plans[0], self.index, params)?
                 }
                 let bound = request.bind(&deck, &c)?;
                 let names = request.labels(&deck);
@@ -357,7 +393,7 @@ impl Job<'_> {
                 } else {
                     self.index
                 };
-                let deck = plan.study_trial(index, run, &params)?;
+                let deck = plan.study_trial(index, run, &params, &Default::default())?;
                 if deck
                     .inputs
                     .iter()
@@ -380,7 +416,10 @@ impl Job<'_> {
             if let Some(trial) = assertion_failure(&deck)? {
                 return Ok(trial);
             }
-            self.analog(deck, run)?
+            if !params.is_empty() && self.test.sweep(&deck)? != self.sweep {
+                return Err(crate::front::STUDY_GRID_CHANGED.into());
+            }
+            self.analog(deck, run, &params)?
         };
         Ok(Trial {
             status: TrialStatus::Ok,

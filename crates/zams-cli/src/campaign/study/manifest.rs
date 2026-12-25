@@ -160,6 +160,7 @@ fn calculator(j: &mut Json) -> Result<Calc> {
 pub(super) struct Binding {
     pub from_test: String,
     pub calc: String,
+    pub nominal: Option<f64>,
 }
 
 impl Binding {
@@ -173,11 +174,12 @@ impl Binding {
 }
 
 fn binding(j: &mut Json) -> Result<Binding> {
-    let (mut from_test, mut calc) = (None, None);
+    let (mut from_test, mut calc, mut nominal) = (None, None, None);
     j.object(|key, j| {
         match key {
             "from_test" => from_test = Some(j.string()?),
             "calc" => calc = Some(j.string()?),
+            "nominal" => nominal = Some(value(j)?),
             _ => return Err(format!("unknown study parameter field {key}").into()),
         }
         Ok(())
@@ -185,6 +187,7 @@ fn binding(j: &mut Json) -> Result<Binding> {
     Ok(Binding {
         from_test: from_test.ok_or("missing from_test")?,
         calc: calc.ok_or("missing from_test calc")?,
+        nominal,
     })
 }
 

@@ -1656,12 +1656,13 @@ impl<'a> DeckPlan<'a> {
         index: usize,
         run: u64,
         params: &[(String, f64)],
+        cache: &ModelCache,
     ) -> Result<LoadedDeck> {
         self.build_with_params(
             index,
             Some(self.variation),
             self.template.draw_key(run),
-            &ModelCache::default(),
+            cache,
             params,
         )
     }
