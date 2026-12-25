@@ -1,6 +1,6 @@
 //! Speculative clock periods with ordered, fail-closed restart verification.
 //!
-//! Window zero runs live. A reset predictor G seeds each later window at
+//! In strict mode window zero runs live. A reset predictor G seeds later windows at
 //! absolute source times. Fine solves F and independently dithered overlaps
 //! run on private workers. In Parareal's F(old) + G(new) - G(old), the two
 //! reset predictions are identical. Forward the complete fine checkpoint
@@ -17,6 +17,11 @@
 //! restart must equal the accepted predecessor bit for bit. Even a small
 //! nominal mismatch could otherwise be amplified by a subsequent latch.
 //! The certificate applies only to this particular continuation.
+//!
+//! [run_coarse_parareal_windows] is a separate, opt-in mode. It predicts
+//! non-periodic boundaries with a serial transient, checks local interface
+//! defects and commits only after the entire trajectory passes. Its tolerance
+//! certificate does not bound the error of a later comparator decision.
 
 use crate::{
     error, hash_state, sparse_lu::same_stamp, Crossing, JumpSeed, Node, PortableCheckpoint, Result,
@@ -25,6 +30,7 @@ use crate::{
 use std::{
     sync::{mpsc, Arc, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 
 /// One active period per window, starting at the simulator's accepted time.
@@ -78,8 +84,20 @@ pub struct ClockWindow {
     pub crossings: Vec<Crossing>,
 }
 
+impl ClockWindow {
+    fn extend_hash(&self, mut hash: u64) -> u64 {
+        for (t, x) in &self.samples {
+            if hash == 0 {
+                break;
+            }
+            hash = hash_state(hash, *t, x);
+        }
+        hash
+    }
+}
+
 /// Ordered output and the zero-based indices scheduled on each fine sweep.
-/// The first sweep includes the live initial window. Overlaps, restart
+/// The first sweep includes the initial window. Overlaps, restart
 /// checks and sequential fallbacks are excluded from the work lists.
 #[derive(Debug)]
 pub struct PararealRun {
@@ -313,7 +331,7 @@ impl Probe {
 struct Plan<'a> {
     config: WindowConfig,
     edges: &'a [f64],
-    first_steps: u64,
+    first_steps: Mutex<u64>,
     first_seed: JumpSeed,
     tolerances: &'a Tolerances,
 }
@@ -473,12 +491,15 @@ impl Job {
                     .reset(plan.edges[i - 1])
                     .map_err(failed)
                     .and_then(|sim| {
+                        let initial = sim.stats.accepted;
+                        plan.predict(sim, i).map_err(failed)?;
                         let steps = plan
                             .first_steps
+                            .lock()
+                            .unwrap()
                             .checked_mul(i as u64)
-                            .and_then(|n| n.checked_add(sim.stats.accepted))
+                            .and_then(|n| n.checked_add(initial))
                             .ok_or(Rejection::Speculation)?;
-                        plan.predict(sim, i).map_err(failed)?;
                         plan.fine(sim, i, steps)
                     });
                 Reply::Fine(i, trial.map(Box::new))
@@ -494,6 +515,21 @@ impl Job {
             }
         }
     }
+}
+
+fn merge_stats(stats: &mut Stats, prior: &Stats, samples: usize) {
+    stats.accepted = prior.accepted + samples as u64;
+    stats.rejected += prior.rejected;
+    stats.lte_rejected += prior.lte_rejected;
+    stats.damping_steps += prior.damping_steps;
+    stats.min_accepted = stats.min_accepted.min(prior.min_accepted);
+    stats.max_c_igid_squared = stats.max_c_igid_squared.max(prior.max_c_igid_squared);
+    let counts = &mut stats.rejection_reasons;
+    counts.newton += prior.rejection_reasons.newton;
+    counts.lte += prior.rejection_reasons.lte;
+    counts.bound_step += prior.rejection_reasons.bound_step;
+    counts.ringing += prior.rejection_reasons.ringing;
+    counts.other += prior.rejection_reasons.other;
 }
 
 impl Candidate {
@@ -534,31 +570,13 @@ impl Candidate {
         restart: &mut Option<PortableCheckpoint>,
     ) -> std::result::Result<ClockWindow, Rejection> {
         let prior = sim.stats.clone();
-        let mut hash = sim.trajectory_hash;
+        let hash = sim.trajectory_hash;
         sim.install_window(&self.end)
             .map_err(|_| Rejection::Speculation)?;
         *restart = sim.needs_window_replay().then_some(prefix);
-        let stats = &mut sim.stats;
-        stats.accepted = prior.accepted + self.window.samples.len() as u64;
-        stats.rejected += prior.rejected;
-        stats.lte_rejected += prior.lte_rejected;
-        stats.damping_steps += prior.damping_steps;
-        stats.min_accepted = stats.min_accepted.min(prior.min_accepted);
-        stats.max_c_igid_squared = stats.max_c_igid_squared.max(prior.max_c_igid_squared);
-        let counts = &mut stats.rejection_reasons;
-        counts.newton += prior.rejection_reasons.newton;
-        counts.lte += prior.rejection_reasons.lte;
-        counts.bound_step += prior.rejection_reasons.bound_step;
-        counts.ringing += prior.rejection_reasons.ringing;
-        counts.other += prior.rejection_reasons.other;
+        merge_stats(&mut sim.stats, &prior, self.window.samples.len());
         if sim.config.observe_trajectory_hash {
-            for (time, x) in &self.window.samples {
-                if hash == 0 {
-                    break;
-                }
-                hash = hash_state(hash, *time, x);
-            }
-            sim.trajectory_hash = hash;
+            sim.trajectory_hash = self.window.extend_hash(hash);
         }
         Ok(self.window)
     }
@@ -696,6 +714,11 @@ impl Team {
         let next = || queue.lock().unwrap().next();
         let (tx, rx) = mpsc::channel();
         thread::scope(|scope| {
+            // Probes and predictions can overlap the live solve. Only fixed
+            // fine starts need its actual count, including shortened steps
+            // at breakpoints. Drop the lock even on a failed live step.
+            let count = (concurrent && !prefix.sim.config.adaptive)
+                .then(|| plan.first_steps.lock().unwrap());
             let (helpers, caller) = self.workers[..lanes].split_at_mut(helpers);
             for worker in helpers {
                 let tx = tx.clone();
@@ -711,9 +734,11 @@ impl Team {
             }
             drop(tx);
             if concurrent {
-                prefix
-                    .windows
-                    .push(active(prefix.sim, plan.edges[1], Seam::Initial)?);
+                let window = active(prefix.sim, plan.edges[1], Seam::Initial)?;
+                if let Some(mut count) = count {
+                    *count = window.samples.len() as u64;
+                }
+                prefix.windows.push(window);
             }
             let mut blocked = None;
             let mut receive = |reply| {
@@ -787,6 +812,33 @@ fn corrections(
     jobs
 }
 
+fn clock_edges(sim: &Simulator, period: f64, periods: usize, workers: usize) -> Result<Vec<f64>> {
+    if periods == 0
+        || workers == 0
+        || ![period, sim.config.rtol, sim.config.atol]
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.)
+        || !sim.time.is_finite()
+        || sim.time < 0.
+        || sim.x.len() != sim.accepted_charge().len()
+        || !sim.x.iter().all(|v| v.is_finite())
+    {
+        return Err(error("invalid clock window configuration"));
+    }
+    let mut edges = vec![sim.time];
+    edges
+        .try_reserve_exact(periods)
+        .map_err(|_| error("too many clock windows"))?;
+    for i in 1..=periods {
+        let end = (i as f64).mul_add(period, sim.time);
+        if !end.is_finite() || end <= edges[i - 1] {
+            return Err(error("unrepresentable clock window endpoint"));
+        }
+        edges.push(end);
+    }
+    Ok(edges)
+}
+
 /// Advance an accepted simulator through consecutive clock stops. The reference
 /// is sequential stepping to the same absolute stops. Built-in source schedules
 /// and events run on each worker. Each active step retains its accepted MNA vector.
@@ -804,35 +856,14 @@ pub fn run_clock_windows(sim: &mut Simulator, config: WindowConfig) -> Result<Ve
 /// After the initial sweep at most two corrections are attempted. A failed
 /// probe cannot be repaired by changing the nominal guess.
 pub fn run_parareal_windows(sim: &mut Simulator, config: WindowConfig) -> Result<PararealRun> {
-    if config.periods == 0
-        || config.workers == 0
-        || ![
-            config.period,
-            config.dither_v,
-            sim.config.rtol,
-            sim.config.atol,
-        ]
-        .iter()
-        .all(|v| v.is_finite() && *v > 0.)
-        || !sim.time.is_finite()
-        || sim.time < 0.
-        || sim.x.len() != sim.accepted_charge().len()
-        || !sim.x.iter().all(|v| v.is_finite())
-    {
+    if !config.dither_v.is_finite() || config.dither_v <= 0. {
         return Err(error("invalid clock window configuration"));
     }
-    let mut edges = vec![sim.time];
+    let edges = clock_edges(sim, config.period, config.periods, config.workers)?;
     let mut windows = Vec::new();
     windows
         .try_reserve_exact(config.periods)
         .map_err(|_| error("too many clock windows"))?;
-    for i in 1..=config.periods {
-        let end = (i as f64).mul_add(config.period, sim.time);
-        if !end.is_finite() || end <= edges[i - 1] {
-            return Err(error("unrepresentable clock window endpoint"));
-        }
-        edges.push(end);
-    }
 
     let (mut team, tolerances, first_seed) = match Team::new(sim, config) {
         Ok(prepared) => prepared,
@@ -848,9 +879,6 @@ pub fn run_parareal_windows(sim: &mut Simulator, config: WindowConfig) -> Result
         }
     };
 
-    // Use the same estimate regardless of whether a spare lane is available
-    // for the live window. Warm-factor paths need the measured first count.
-    let estimate = (config.period / sim.config.initial_step.min(sim.config.max_step)).ceil() as u64;
     if !team.overlap_live {
         windows.push(active(sim, edges[1], Seam::Initial)?);
     }
@@ -858,14 +886,8 @@ pub fn run_parareal_windows(sim: &mut Simulator, config: WindowConfig) -> Result
         config,
         edges: &edges,
         first_seed,
-        first_steps: if sim.config.adaptive {
-            // After startup only the fixed-grid snap depends on this count.
-            1
-        } else if sim.needs_window_replay() {
-            windows[0].samples.len() as u64
-        } else {
-            estimate.max(1)
-        },
+        // After startup only the fixed-grid snap depends on this count.
+        first_steps: Mutex::new(windows.first().map_or(1, |w| w.samples.len() as u64)),
         tolerances: &tolerances,
     };
     let mut slots: Vec<_> = (1..config.periods).map(|_| Slot::default()).collect();
@@ -926,6 +948,491 @@ pub fn run_parareal_windows(sim: &mut Simulator, config: WindowConfig) -> Result
         windows: prefix.windows,
         fine_sweeps,
     })
+}
+
+/// Opt in to local voltage and charge tolerances. The strict entry points
+/// [run_clock_windows] and [run_parareal_windows] never use these settings.
+#[derive(Clone, Copy, Debug)]
+pub struct PararealConfig {
+    /// Duration in seconds and number of consecutive active windows.
+    pub period: f64,
+    pub periods: usize,
+    /// Total outer and inner thread budget.
+    pub workers: usize,
+    /// Includes the initial fine sweep.
+    pub max_sweeps: usize,
+    /// Multiply the step ceiling on the serial predictor only (at least one).
+    pub coarse_step_factor: f64,
+    /// Relative LTE tolerance on the predictor. Never tightens the fine LTE.
+    pub coarse_rtol: f64,
+    /// Absolute interface allowance for node voltages in volts.
+    pub voltage_abstol: f64,
+    /// Absolute charge allowance in coulombs. Branch currents and dQ/dt
+    /// use this allowance divided by the fine maximum step.
+    pub charge_abstol: f64,
+    /// Shared relative allowance, scaled by the fine predecessor's magnitude.
+    pub reltol: f64,
+}
+
+/// Timing and local defects of the speculative work. Times exclude any
+/// subsequent serial fallback. Check the returned seams for acceptance.
+#[derive(Debug)]
+pub struct CoarsePararealRun {
+    pub run: PararealRun,
+    pub coarse_time: Duration,
+    pub fine_time: Duration,
+    /// Largest absolute voltage and charge defects on the last comparison.
+    pub max_voltage_error: f64,
+    pub max_charge_error: f64,
+}
+
+// The usual window checkpoint shares the accepted arrays. Native bypass
+// also needs the adapter's arena-bound limiter bank. Only that case needs
+// the in-memory bridge codec, with an empty Norton ramp stream.
+enum Restart {
+    Window(Box<PortableCheckpoint>),
+    Adapter {
+        image: Vec<u8>,
+        x: Arc<[f64]>,
+        q: Vec<f64>,
+        qdot: Vec<f64>,
+    },
+}
+
+struct Boundary {
+    restart: Restart,
+    discrete: Vec<u8>,
+    time: f64,
+    accepted: u64,
+}
+
+impl Boundary {
+    fn capture(sim: &Simulator) -> Result<Self> {
+        let restart = if sim.circuit.has_adapter_bypass() {
+            let q = sim.accepted_charge();
+            let qdot = sim.accepted_qdot();
+            if q.len() != sim.x.len()
+                || qdot.len() != q.len()
+                || !sim.x.iter().chain(q).chain(qdot).all(|x| x.is_finite())
+            {
+                return Err(error("invalid predictor boundary"));
+            }
+            Restart::Adapter {
+                image: sim.save_bridge_group()?,
+                x: sim.x.clone(),
+                q: q.to_vec(),
+                qdot: qdot.to_vec(),
+            }
+        } else {
+            Restart::Window(Box::new(sim.window_checkpoint()?))
+        };
+        let mut memory = crate::disk_io::Encoder(Vec::new());
+        for s in sim.circuit.switches.iter() {
+            memory.flag(s.on);
+        }
+        for g in &sim.guards {
+            g.memory().encode(&mut memory);
+        }
+        for d in sim.circuit.drivers.iter() {
+            d.encode_ramp(&mut memory);
+        }
+        for t in sim.circuit.transitions.iter() {
+            t.encode(&mut memory)?;
+        }
+        Ok(Self {
+            restart,
+            time: sim.time,
+            accepted: sim.stats.accepted,
+            discrete: memory.0,
+        })
+    }
+
+    fn install(&self, sim: &mut Simulator) -> Result<()> {
+        match &self.restart {
+            Restart::Window(cp) => sim.install_window(cp),
+            Restart::Adapter { image, .. } => {
+                let warnings = std::mem::take(&mut sim.uic_warnings);
+                let install = sim.restore_bridge_group(image, &mut crate::disk_io::Decoder(&[]));
+                sim.uic_warnings = warnings;
+                install
+            }
+        }
+    }
+
+    fn state(&self) -> [&[f64]; 3] {
+        match &self.restart {
+            Restart::Window(cp) => cp.window_state(),
+            Restart::Adapter { x, q, qdot, .. } => [x, q, qdot],
+        }
+    }
+
+    fn check(
+        &self,
+        seed: &Self,
+        plan: &CoarsePlan<'_>,
+        report: &mut CoarsePararealRun,
+    ) -> Trial<()> {
+        let [x, q, qdot] = self.state();
+        let [x0, q0, qdot0] = seed.state();
+        if self.discrete != seed.discrete
+            || self.time.to_bits() != seed.time.to_bits()
+            || x.len() != x0.len()
+        {
+            return Err(Rejection::History);
+        }
+        let cfg = plan.config;
+        let h = plan.template.config.max_step;
+        let mut failure = None;
+        for (i, &current) in plan.current.iter().enumerate() {
+            let dx = (x[i] - x0[i]).abs();
+            let dq = (q[i] - q0[i]).abs();
+            let rate = (qdot[i] - qdot0[i]).abs();
+            let abs = if current {
+                // Branch currents and the companion rate are in amperes.
+                // Express their absolute defects as charge over one fine step.
+                cfg.charge_abstol / h
+            } else {
+                report.max_voltage_error = report.max_voltage_error.max(dx);
+                cfg.voltage_abstol
+            };
+            report.max_charge_error = report.max_charge_error.max(dq);
+            for (diff, floor, reference) in [
+                (dx, abs, x[i]),
+                (dq, cfg.charge_abstol, q[i]),
+                (rate, cfg.charge_abstol / h, qdot[i]),
+            ] {
+                let tolerance = floor + cfg.reltol * reference.abs();
+                if !tolerance.is_finite() || diff > tolerance {
+                    failure.get_or_insert(Rejection::Mismatch(i));
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+struct CoarsePlan<'a> {
+    template: &'a Simulator,
+    root: Arc<SimSnapshot>,
+    config: PararealConfig,
+    edges: &'a [f64],
+    current: Vec<bool>,
+    budget: usize,
+}
+
+struct FineWindow {
+    window: ClockWindow,
+    end: Arc<Boundary>,
+    stats: Stats,
+}
+
+impl<'a> CoarsePlan<'a> {
+    fn new(sim: &'a Simulator, config: PararealConfig, edges: &'a [f64]) -> Trial<Self> {
+        let c = &sim.circuit;
+        if config.periods == 1
+            || sim.config.backend != sim.config.backend.limited_workers(1)
+            || sim.event_shooting
+            || sim.flight_record.enabled()
+            || sim.charge_ledger().is_some()
+            || c.has_delay_history()
+            || c.affine_probe_limits(sim.config.condense).is_some()
+            || c.tral.is_some()
+            || sim.config.noise_seed().is_some()
+            || !c.norton_ports().is_empty()
+            || !sim.norton.is_empty()
+            || !sim.reports.is_empty()
+            || !sim.current_probes.is_empty()
+        {
+            return Err(Rejection::Unsupported);
+        }
+        let mut current = Vec::with_capacity(sim.x.len());
+        for i in 0..sim.x.len() {
+            let flow = c.source_branch(i) || c.is_osdi_flow_unknown(i);
+            if (flow && c.differential(i))
+                || c.thermal_charge_atol(i) != 0.
+                || c.integrator_storage(i)
+            {
+                return Err(Rejection::Unsupported);
+            }
+            current.push(flow);
+        }
+        // Public snapshots synchronize warm tangents. Use the read-only
+        // window root everywhere except a fresh adapter start before step 1.
+        let root = if c.has_adapter_bypass() && sim.time == 0. && sim.stats.accepted == 0 {
+            sim.snapshot()
+        } else {
+            sim.window_root()
+        }
+        .map_err(|_| Rejection::Unsupported)?;
+        Ok(Self {
+            template: sim,
+            root,
+            config,
+            edges,
+            current,
+            budget: config
+                .workers
+                .min(thread::available_parallelism().map_or(1, usize::from)),
+        })
+    }
+
+    fn set_workers(sim: &mut Simulator, workers: usize) {
+        // Resizing a workspace clears its reduced retry streak. The
+        // fallback latch is numerical state and must follow the seed.
+        let failures = sim.circuit.reduced_failures();
+        sim.circuit.set_osdi_workers(workers);
+        sim.circuit.set_reduced_failures(failures);
+        sim.config.osdi_workers = workers;
+        sim.trajectory_hash = 0;
+    }
+
+    fn predict(&self) -> Result<Vec<Arc<Boundary>>> {
+        let fine = &self.template.config;
+        let mut seeds = Vec::with_capacity(self.config.periods);
+        // The ordinary window capture is read-only. Adapter images are
+        // supported only at a fresh start, before a warm tangent exists.
+        let start = Arc::new(Boundary::capture(self.template)?);
+        let mut sim = self.template.disk_replay(&self.root)?;
+        if self.template.circuit.has_adapter_bypass() {
+            start.install(&mut sim)?;
+        }
+        seeds.push(start);
+        Self::set_workers(&mut sim, self.budget);
+        let h = fine.max_step;
+        let coarse = (h * self.config.coarse_step_factor).min(sim.circuit.max_source_step());
+        // The last active window has no successor to seed.
+        for &end in &self.edges[1..self.config.periods] {
+            let tail = end - (12. * h).min(0.125 * self.config.period);
+            if tail > sim.time && tail < end {
+                sim.config.osdi_workers = self.budget;
+                if fine.adaptive {
+                    sim.config.max_step = coarse;
+                    sim.config.rtol = fine.rtol.max(self.config.coarse_rtol);
+                    sim.config.errpreset = crate::ErrPreset::Liberal;
+                    if fine.reduced_step_control && fine.method == crate::Method::TrBdf2 {
+                        sim.config.method = crate::Method::SpiceTrap;
+                    }
+                } else {
+                    sim.set_replay_step(coarse);
+                }
+                sim.advance(tail)?;
+                if !fine.adaptive {
+                    sim.set_replay_step(fine.initial_step.min(h));
+                }
+                sim.config = fine.clone();
+            }
+            // Rebuild the outgoing companion stencil with the actual fine
+            // method. No predicted step or hash is published as fine work.
+            sim.config.osdi_workers = self.budget;
+            sim.advance(end)?;
+            sim.config.osdi_workers = fine.osdi_workers;
+            seeds.push(Arc::new(Boundary::capture(&sim)?));
+        }
+        Ok(seeds)
+    }
+
+    fn fine(&self, seed: &Boundary, i: usize, inner: usize, steps: u64) -> Result<FineWindow> {
+        let mut sim = self.template.disk_replay(&self.root)?;
+        seed.install(&mut sim)?;
+        Self::set_workers(&mut sim, inner);
+        sim.stats = Stats {
+            accepted: steps,
+            min_accepted: f64::INFINITY,
+            ..Stats::default()
+        };
+        let seam = if i == 0 {
+            Seam::Initial
+        } else {
+            Seam::Certified
+        };
+        let window = active(&mut sim, self.edges[i + 1], seam)?;
+        sim.config.osdi_workers = self.template.config.osdi_workers;
+        let end = Arc::new(Boundary::capture(&sim)?);
+        Ok(FineWindow {
+            window,
+            end,
+            stats: sim.stats,
+        })
+    }
+
+    // Scoped outer threads keep the solver's own worker pool available for
+    // device evaluation. An immutable seed and a fresh workspace per job
+    // make numeric decisions independent of the width and assignment.
+    fn sweep(
+        &self,
+        seeds: &[Arc<Boundary>],
+        steps: &[u64],
+        first: usize,
+    ) -> Trial<Vec<FineWindow>> {
+        let lanes = self.budget.min(seeds.len() - first);
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for lane in 0..lanes {
+                let inner = self.budget / lanes + usize::from(lane < self.budget % lanes);
+                let handle = thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        (first + lane..seeds.len())
+                            .step_by(lanes)
+                            .map(|i| self.fine(&seeds[i], i, inner, steps[i]).map(|w| (i, w)))
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .map_err(|_| Rejection::Speculation)?;
+                handles.push(handle);
+            }
+            let mut results = Vec::with_capacity(seeds.len() - first);
+            for handle in handles {
+                results.extend(
+                    handle
+                        .join()
+                        .map_err(|_| Rejection::Speculation)?
+                        .map_err(|_| Rejection::Speculation)?,
+                );
+            }
+            results.sort_unstable_by_key(|(i, _)| *i);
+            Ok(results.into_iter().map(|(_, w)| w).collect())
+        })
+    }
+
+    fn solve(&self, report: &mut CoarsePararealRun) -> Trial<Vec<FineWindow>> {
+        let timer = Instant::now();
+        let seeds = self.predict();
+        report.coarse_time = timer.elapsed();
+        let mut seeds = seeds.map_err(|_| Rejection::Speculation)?;
+        // Adaptive stepping needs only the startup distinction. Fixed
+        // grids also check their snap budget against measured fine counts.
+        let mut steps: Vec<_> = seeds.iter().map(|seed| seed.accepted).collect();
+        let mut windows = Vec::with_capacity(seeds.len());
+        loop {
+            let first = windows.len();
+            report.run.fine_sweeps.push((first..seeds.len()).collect());
+            let timer = Instant::now();
+            let sweep = self.sweep(&seeds, &steps, first);
+            report.fine_time += timer.elapsed();
+            windows.extend(sweep?);
+            report.max_voltage_error = 0.;
+            report.max_charge_error = 0.;
+            let mut count = self.template.stats.accepted;
+            let mut blocked = None;
+            for i in 1..seeds.len() {
+                let prev = &windows[i - 1];
+                count = count
+                    .checked_add(prev.window.samples.len() as u64)
+                    .ok_or(Rejection::Speculation)?;
+                let checked = prev.end.check(&seeds[i], self, report);
+                if let Err(reason) = checked {
+                    blocked.get_or_insert((i, reason));
+                }
+                if !self.template.config.adaptive && count != steps[i] {
+                    blocked.get_or_insert((i, Rejection::Nominal));
+                }
+                steps[i] = count;
+            }
+            let Some((i, reason)) = blocked else {
+                return Ok(windows);
+            };
+            if report.run.fine_sweeps.len() >= self.config.max_sweeps || i <= first {
+                return Err(reason);
+            }
+            // Freeze the passing prefix. The next frontier uses complete
+            // old fine endpoints, including device, guard and controller
+            // memory. Never subtract discrete state or mix two iterations.
+            for j in i..seeds.len() {
+                seeds[j] = windows[j - 1].end.clone();
+            }
+            windows.truncate(i);
+        }
+    }
+}
+
+/// Integrate non-periodic conversions with a serial predictor and concurrent
+/// fine solves. Only the predictor changes integration settings. The fine
+/// trajectory uses the caller's solver, including AX when selected.
+///
+/// A certified seam bounds the per-row interface defects, not the global
+/// waveform error. The output owns the predecessor's sample at a seam.
+/// The caller receives a cold restart at the final fine endpoint. On any
+/// unsupported history, failed solve or unresolved seam the complete output
+/// comes from serial stepping to the same clock stops.
+pub fn run_coarse_parareal_windows(
+    sim: &mut Simulator,
+    config: PararealConfig,
+) -> Result<CoarsePararealRun> {
+    if config.max_sweeps == 0
+        || ![
+            config.voltage_abstol,
+            config.charge_abstol,
+            config.coarse_rtol,
+            config.coarse_step_factor * sim.config.max_step,
+            sim.config.initial_step,
+        ]
+        .iter()
+        .all(|v| v.is_finite() && *v > 0.)
+        || config.coarse_step_factor < 1.
+        || !config.reltol.is_finite()
+        || config.reltol < 0.
+    {
+        return Err(error("invalid Parareal tolerance configuration"));
+    }
+    let edges = clock_edges(sim, config.period, config.periods, config.workers)?;
+    let mut report = CoarsePararealRun {
+        run: PararealRun {
+            windows: Vec::new(),
+            fine_sweeps: Vec::new(),
+        },
+        coarse_time: Duration::ZERO,
+        fine_time: Duration::ZERO,
+        max_voltage_error: 0.,
+        max_charge_error: 0.,
+    };
+    report
+        .run
+        .windows
+        .try_reserve_exact(config.periods)
+        .map_err(|_| error("too many clock windows"))?;
+    let result = CoarsePlan::new(sim, config, &edges)
+        .and_then(|plan| plan.solve(&mut report))
+        .and_then(|windows| {
+            let mut stats = sim.stats.clone();
+            let mut hash = sim.trajectory_hash;
+            for fine in &windows {
+                let mut next = fine.stats.clone();
+                merge_stats(&mut next, &stats, fine.window.samples.len());
+                stats = next;
+                if sim.config.observe_trajectory_hash {
+                    hash = fine.window.extend_hash(hash);
+                } else {
+                    hash = 0;
+                }
+            }
+            // One transactional install. No partial prefix becomes live,
+            // even if native limiter import fails on the last boundary.
+            windows
+                .last()
+                .unwrap()
+                .end
+                .install(sim)
+                .map_err(|_| Rejection::Speculation)?;
+            sim.stats = stats;
+            sim.trajectory_hash = hash;
+            report
+                .run
+                .windows
+                .extend(windows.into_iter().map(|w| w.window));
+            Ok(())
+        });
+    if let Err(reason) = result {
+        report
+            .run
+            .windows
+            .push(active(sim, edges[1], Seam::Initial)?);
+        for &end in &edges[2..] {
+            report
+                .run
+                .windows
+                .push(active(sim, end, Seam::Sequential(reason))?);
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
