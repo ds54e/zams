@@ -475,6 +475,40 @@ fn verification_size(n: usize, behavioral: bool) -> usize {
 }
 
 impl Circuit {
+    /// White sources of named SPICE resistors in their assembled residual
+    /// coordinates. The density is in A²/Hz for KCL and V²/Hz for KVL.
+    pub fn named_resistor_noise(
+        &self,
+    ) -> impl Iterator<Item = (&str, (crate::Node, crate::Node, f64))> {
+        self.core.sens_devices.iter().filter_map(|(name, d)| {
+            if let super::sens::Device::Resistor(i, ..) = d {
+                Some((name.as_str(), self.resistor_noise(*i)))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Indices for [Self::device_white_noise] in SPICE Q/J assembly order.
+    /// These are the multi-terminal junction devices. Diode charges and
+    /// other noiseless stamps can leave gaps between their indices.
+    pub fn junction_transistor_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.core.devices.iter().enumerate().filter_map(|(i, d)| {
+            if d.0.nodes().len() < 3
+                || self
+                    .core
+                    .mos1_group
+                    .binary_search_by_key(&i, |&(id, _)| id)
+                    .is_ok()
+            {
+                return None;
+            }
+            let mut junction = false;
+            d.0.dc_junctions(&mut |_, _, _, _| junction = true);
+            junction.then_some(i)
+        })
+    }
+
     // Keep the local wave equations in the sampled Jacobian. The remote
     // waves are linear and enter only through their exact frequency response.
     fn hb_instantaneous(&mut self) {
@@ -899,6 +933,7 @@ impl DrivenSystem {
         let system = &self.system;
         let drive = &system.drive[bin - system.drive_bin];
         let forcing = harmonic_rhs(drive, &system.waves[bin], tone, amplitude);
+        let peak = tone.iter().map(|v| v.abs()).fold(0., f64::max);
         let mut scales = vec![0.; tone.len()];
         system.add_branch_magnitudes(bin, tone, &mut scales);
         let mut balanced = true;
@@ -913,6 +948,17 @@ impl DrivenSystem {
                         rhs,
                     );
                     *r = value;
+                    // A homogeneous equation can have a zero solution in
+                    // this bin (e.g. a DC supply clamp). Its own terms then
+                    // consist entirely of roundoff. Use the normwise scale
+                    // of this row at this harmonic, never the DC bias.
+                    let scale = if rhs.1 == 0. {
+                        let norm: f64 =
+                            self.jacobian.0.row(row).iter().map(|&(_, g)| g.abs()).sum();
+                        scale.max(norm * peak)
+                    } else {
+                        scale
+                    };
                     (scale + extra, rtol)
                 }
                 None => {
@@ -1446,7 +1492,7 @@ trait HbNewton {
                 guard.begin(&scratch.rhs)?;
                 blocks.linear_solves += 1;
                 scratch
-                    .solve(blocks, 1e-10, NEWTON_RESTART, |direction, grid, result| {
+                    .solve_newton(blocks, |direction, grid, result| {
                         self.product_into(direction, &e.jacobians, grid, result);
                     })
                     .map_err(|e| guard.linear_failure(e))?;

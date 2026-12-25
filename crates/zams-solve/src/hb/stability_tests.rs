@@ -475,3 +475,104 @@ fn hundred_row_radius_matches_serial_to_the_bit() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn dense_reactive_stencil_uses_the_union_of_sampled_charge_edges() -> Result<()> {
+    // A compact adapter reserves all terminal pairs, including ground.
+    // The true charge is exchanged only among the three internal nodes.
+    struct Dense([Node; 4]);
+    impl crate::DeviceEval for Dense {
+        fn nodes(&self) -> &[Node] {
+            &self.0
+        }
+        fn has_nonlinear_resist(&self) -> bool {
+            false
+        }
+        fn has_nonlinear_charge(&self) -> bool {
+            true
+        }
+        fn evaluate(
+            &self,
+            _: &crate::EvalPoint<'_>,
+            _: &mut crate::LocalStamp,
+        ) -> crate::EvalFlags {
+            crate::EvalFlags::default()
+        }
+    }
+    let mut b = CircuitBuilder::new();
+    let [a, mid, z] = ["a", "mid", "z"].map(|name| b.node(name));
+    b.device(Box::new(Dense([a, mid, z, GROUND])));
+    for node in [a, mid, z] {
+        b.resistor(node, GROUND, 1.);
+    }
+    let c = b.build()?;
+    let pencil = |i, j| {
+        let mut cap = Matrix::new(3);
+        for (row, col) in [(i, j), (j, i)] {
+            cap.add(row, row, 1.);
+            cap.add(row, col, -1.);
+        }
+        (identity_pencil(3).0, cap)
+    };
+    let mut samples = [pencil(0, 1), pencil(1, 2)];
+    let plan = FloatingPlan::build(&c, &samples);
+    assert_eq!(plan.eliminations, [(vec![0, 1, 2], 0)]);
+    samples[1].1.add(2, 2, 1e-8);
+    assert!(FloatingPlan::build(&c, &samples).eliminations.is_empty());
+    assert!(plan.apply_one(&mut samples[1]).is_err());
+    Ok(())
+}
+
+#[test]
+fn algebraic_and_fixed_rows_do_not_veto_a_changing_charge_block() -> Result<()> {
+    let mut blocks = ChargeBlocks::new(3);
+    for value in [0.4, 0.5] {
+        let mut map = vec![vec![Z::default(); 3]; 3];
+        map[0][1].re = 1.;
+        map[1][1].re = value;
+        map[1][2].re = 0.1;
+        map[2][1].re = 0.1;
+        map[2][2].re = 0.5;
+        blocks.observe(&map);
+    }
+    assert!(blocks
+        .resolved(&[0, 1, 2], Some(&[true; 3]))
+        .map_err(Failure::into_error)?);
+    Ok(())
+}
+
+#[test]
+fn passive_wave_proof_requires_damping_and_independent_current_columns() -> Result<()> {
+    let certified = |load, parallel, clamp| -> Result<bool> {
+        let mut b = CircuitBuilder::new();
+        let [near, far, out] = ["near", "far", "out"].map(|name| b.node(name));
+        b.voltage(near, GROUND, crate::Source::Dc(0.));
+        b.tline(crate::Tline {
+            p1: near,
+            n1: GROUND,
+            p2: far,
+            n2: GROUND,
+            z0: 50.,
+            td: 1e-9,
+        })?;
+        b.resistor(far, GROUND, 50.);
+        b.inductor(far, out, 1e-8);
+        b.capacitor(out, GROUND, 1e-11);
+        b.vccs(out, GROUND, out, GROUND, 1. / load);
+        if parallel {
+            b.inductor(far, out, 2e-8);
+        }
+        if clamp {
+            b.voltage(far, GROUND, crate::Source::Dc(0.));
+        }
+        let c = b.build()?;
+        let (_, cap) = c.transient_jacobians(0., &c.initial())?;
+        Ok(dissipative_wave_load(&c, &cap, &wave_ports(&c)?))
+    };
+    assert!(certified(50., false, false)?);
+    assert!(!certified(-50., false, false)?);
+    // Neither circulating flux nor a line shorted at both ends decays.
+    assert!(!certified(50., true, false)?);
+    assert!(!certified(50., false, true)?);
+    Ok(())
+}

@@ -636,3 +636,48 @@ fn singular_unforced_retained_harmonic_is_not_a_unique_linear_orbit() -> Result<
     assert!(c.harmonic_balance(f0, 2).is_err());
     Ok(())
 }
+
+#[test]
+fn homogeneous_driven_bin_accepts_roundoff_but_preserves_small_drives() -> Result<()> {
+    let mut b = crate::CircuitBuilder::new();
+    let [pump, clamped, weak] = ["pump", "clamped", "weak"].map(|name| b.node(name));
+    let sin = |peak| {
+        crate::AnalyticWaveform::parse("sin", &[0., peak, 1.], 1e-3, 1.).map(Source::Analytic)
+    };
+    b.voltage(pump, GROUND, sin(1.)?);
+    b.voltage(clamped, GROUND, Source::Dc(1.8));
+    b.current(GROUND, weak, sin(1e-15)?);
+    b.resistor(weak, GROUND, 1.);
+    let c = b.build()?;
+    let (driven, mut seed) = c.driven_hb(1., 1, None)?;
+    let mut blocks = Blocks::new(&driven.jacobian.0, 2)?;
+    driven.linear_drives(&mut blocks, &mut seed)?;
+    let mut residual = seed[1].clone();
+    let mut balanced = |tone: &[Z]| driven.balance_bin(1, tone, 1., &mut residual, 1e-11);
+    seed[1][clamped.0].re = f64::EPSILON;
+    assert!(balanced(&seed[1])?);
+    seed[1][clamped.0].re = 1e-7;
+    assert!(!balanced(&seed[1])?);
+    seed[1][clamped.0].re = 0.;
+    seed[1][weak.0] = Z::default();
+    assert!(!balanced(&seed[1])?);
+    Ok(())
+}
+
+#[test]
+fn stiff_internal_link_allows_only_a_reducing_newton_direction() -> Result<()> {
+    // At 1 V, the 10 kohm current is the difference of two numbers
+    // near 1000 A. After preconditioning the spacing exceeds 1e-10.
+    let g = 1. / 10_000.;
+    let apply = |v: &[f64], out: &mut [f64]| {
+        out[0] = ((1000. + g) * v[0] - 1000. * v[0]) / g;
+    };
+    let mut solver = GmresWorkspace::default();
+    assert!(solver.solve(&[1.], 1e-14, 1e-10, 32, apply).is_err());
+    let x = solver.solve_with_stall_limit(&[1.], 1e-14, 1e-10, 32, 1e-4, apply)?;
+    assert!((x[0] - 1.).abs() < 2e-9);
+    assert!(solver
+        .solve_with_stall_limit(&[1.], 1e-14, 1e-10, 32, 1e-4, |_, out| out[0] = 0.)
+        .is_err());
+    Ok(())
+}

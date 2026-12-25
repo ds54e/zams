@@ -3253,3 +3253,292 @@ fn sp_with_a_regular_deck_named_step_keeps_the_positional_deck() {
     assert_eq!(positional, flagged);
     close(csv(&positional)[0][5], 2.);
 }
+
+#[test]
+fn mtline_and_w_subcircuit_multiplier_matches_three_parallel_lines() {
+    let bench = Bench::new();
+    for spectre in [false, true] {
+        let file = if spectre { "link.scs" } else { "link.sp" };
+        for (analysis, dispersive) in [
+            ("ac", true),
+            ("noise", true),
+            ("sp", true),
+            ("sim", false),
+            ("sim", true),
+        ] {
+            let run = |multiplied| {
+                let mut deck = if spectre {
+                    let loss = if dispersive { " rs=[1m] gd=[1p]" } else { "" };
+                    format!(
+                        "simulator lang=spectre
+subckt link (a b)
+wire (a b 0 0) mtline len=0.1 l=[250n] c=[100p] r=[20] g=[4m]{loss}
+ends link\n"
+                    )
+                } else {
+                    let loss = if dispersive { " Rs=1m Gd=1p" } else { "" };
+                    format!(
+                        "W parallel copies
+.model cable W MODELTYPE=RLGC N=1 Lo=250n Co=100p Ro=20 Go=4m{loss}
+.subckt link a b
+W1 a 0 b 0 RLGCMODEL=cable N=1 L=0.1
+.ends\n"
+                    )
+                };
+                let pins = if spectre { "(a b)" } else { "a b" };
+                let m = if multiplied { " m=3" } else { "" };
+                for i in 0..if multiplied { 1 } else { 3 } {
+                    deck.push_str(&format!("X{i} {pins} link{m}\n"));
+                }
+                if spectre {
+                    deck.push_str("simulator lang=spice\n");
+                }
+                if analysis == "sp" {
+                    deck.push_str("P1 a 0 port=1\nP2 b 0 port=2\n.sp lin 3 100meg 300meg");
+                } else {
+                    deck.push_str(
+                        "Vin src 0 SIN(0 1 100meg) AC 1
+Rs src a 50
+Rl b 0 50
+.ac lin 3 100meg 300meg
+.noise V(b) Vin lin 3 100meg 300meg
+.tran 10p 3n 0 5p",
+                    );
+                }
+                let flags = if matches!(analysis, "ac" | "sim") {
+                    &["--probe", "v(b)"][..]
+                } else {
+                    &[]
+                };
+                csv(&success(bench.analysis(analysis, file, &deck, flags)))
+            };
+            let (scaled, explicit) = (run(true), run(false));
+            assert_eq!(explicit.len(), if analysis == "sim" { 300 } else { 3 });
+            assert_eq!(scaled.len(), explicit.len());
+            for (a, b) in scaled.iter().zip(explicit) {
+                assert_eq!(a[0], b[0]);
+                assert_eq!(a.len(), b.len());
+                for (&x, y) in a[1..].iter().zip(&b[1..]) {
+                    if analysis == "noise" {
+                        assert!(*y > 0. && (x / y - 1.).abs() < 2e-12, "{file} {x} vs {y}");
+                    } else if analysis == "sim" && dispersive {
+                        // The skin-effect fits are synthesized independently
+                        // at different reference impedances on a 1 V drive.
+                        assert!((x - y).abs() < 1e-8, "{file} {x} vs {y}");
+                    } else {
+                        close(x, *y);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hb_pnoise_floating_junctions_match_shooting_and_keep_attribution() {
+    let bench = Bench::new();
+    for (device, model, bias, resistance) in [
+        ("q1", "npn(is=1e-14 bf=100 cje=1p cjc=1p)", "0.65", "1k"),
+        ("j1", "njf(beta=1m cgs=1p cgd=1p)", "-1", "100"),
+    ] {
+        let deck = format!(
+            "Floating junction charge
+Vdd dd 0 5
+Vin x 0 SIN({bias} 5m 1meg)
+Rb x in 1k
+R1 dd out 1k
+Re e 0 {resistance}
+{device} out in e dut
+.model dut {model}
+.hb 1meg 5
+.tran 10n 1u"
+        );
+        let run = |cmd, args: &[&str]| success(bench.analysis(cmd, "junction.sp", &deck, args));
+        let hb = run(
+            "hb",
+            &["--probe", "v(out)", "--pnoise", "100k", "--top-k", "4"],
+        );
+        let shooting = run(
+            "pnoise",
+            &["--period", "1u", "--frequency", "100k", "--probe", "v(out)"],
+        );
+        assert!(hb.contains(&format!("\"{device}\",0,")), "{hb}");
+        let psd = cell(&hb, 0, "output_psd");
+        // Shooting uses a separate integration mesh and noise projection.
+        assert!((psd / cell(&shooting, 0, "output_psd") - 1.).abs() < 1e-5);
+        // No KF. The solver's model path must give the same total as the
+        // explicitly attributed white sources.
+        let total = run(
+            "hb",
+            &["--probe", "v(out)", "--pnoise", "100k", "--flicker"],
+        );
+        close(psd / cell(&total, 0, "output_psd"), 1.);
+    }
+}
+
+#[test]
+fn white_pnoise_uses_local_resistor_temperature_and_silent_signed_links() {
+    let bench = Bench::new();
+    for temp in ["temp=47", "dtemp=20"] {
+        let deck = format!(
+            "Resistor noise
+Vin in 0 SIN(0 1 1meg)
+Rs in out 50
+Rneg out 0 -500
+Rshort extra out 0
+Rx extra 0 1k
+.subckt load a
+R1 a 0 300 {temp}
+.ends
+X1 out load m=3
+.tran 10n 1u
+.hb 1meg 3"
+        );
+        let run = |cmd, args: &[&str]| success(bench.analysis(cmd, "resistor.sp", &deck, args));
+        let hb = run(
+            "hb",
+            &["--probe", "v(out)", "--pnoise", "100k", "--top-k", "3"],
+        );
+        let shooting = run(
+            "pnoise",
+            &["--period", "1u", "--frequency", "100k", "--probe", "v(out)"],
+        );
+        // Only positive resistances emit. The negative shunt still loads
+        // the circuit and the jumper puts Rx in parallel with the output.
+        let g = 1. / 50. + 3. / 300. + 1. / 1000. - 1. / 500.;
+        let expected = 4. * 1.380649e-23 * (300.15 * 0.021 + 320.15 * 0.01) / (g * g);
+        assert!(hb.contains("\"x1.r1\",0,"));
+        for table in [hb, shooting] {
+            close(cell(&table, 0, "output_psd") / expected, 1.);
+        }
+    }
+}
+
+#[test]
+fn hb_tline_rc_and_rlc_with_voltage_sources_match_linear_noise() {
+    let bench = Bench::new();
+    for (drive, load) in [
+        ("Vin near 0 SIN(0 1 1meg)", "T1 near 0 out 0 z0=50 td=1n"),
+        (
+            "Vin in 0 SIN(0 1 1meg)\nRs in near 50",
+            "T1 near 0 out 0 z0=50 td=1n",
+        ),
+        (
+            "Vin in bias SIN(0 1 1meg)\nRbias bias 0 25\nRs in near 50",
+            "T1 near 0 load 0 z0=50 td=1n\nRd load 0 100\nL1 load out 10n",
+        ),
+    ] {
+        let deck = format!(
+            "Reactive termination
+{drive}
+{load}
+Cl out 0 10p
+Rl out 0 50
+.hb 1meg 3
+.noise V(out) Vin lin 1 100k 100k"
+        );
+        let run = |cmd, args: &[&str]| success(bench.analysis(cmd, "line.sp", &deck, args));
+        let hb = run("hb", &["--probe", "v(out)", "--pnoise", "100k"]);
+        let linear = run("noise", &[]);
+        close(
+            cell(&hb, 0, "output_psd") / cell(&linear, 0, "output_psd"),
+            1.,
+        );
+    }
+}
+
+#[test]
+fn hb_constant_output_conductance_inside_a_pumped_behavioral_source() {
+    let bench = Bench::new();
+    let deck = "Square-law injection and a constant output shunt
+Vin in 0 SIN(0 1 1meg)
+B1 out 0 I=0.001*v(out)+0.001*v(in)*v(in)
+C1 out 0 100p
+.hb 1meg 5";
+    let run = |deck, flags: &[&str]| bench.analysis("hb", "square.sp", deck, flags);
+    let response = success(run(deck, &["--probe", "v(out)"]));
+    close(cell(&response, 0, "amplitude"), -0.5);
+    close(
+        cell(&response, 2, "amplitude"),
+        0.5 / 1_f64.hypot(std::f64::consts::TAU * 0.2),
+    );
+    let noise = success(run(deck, &["--probe", "v(out)", "--pnoise", "100k"]));
+    assert_eq!(cell(&noise, 0, "output_psd"), 0.);
+    let unstable = deck.replace("I=0.001", "I=-0.001");
+    let err = run(&unstable, &["--probe", "v(out)"]);
+    assert!(
+        !err.status.success() && String::from_utf8_lossy(&err.stderr).contains("unstable orbit"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn hb_native_floating_stiff_and_partly_constant_stamps_match_shooting() {
+    let bench = Bench::new();
+    for (library, bias, supply, load, model, instance) in [
+        (
+            "bsim4_ecl",
+            0.8,
+            1.8,
+            "100",
+            "bsim4_ecl type=1 rgatemod=2 rbodymod=1",
+            "Rs s 0 200\nNmos out g s 0 dut w=1u l=0.5u",
+        ),
+        (
+            "bsim4_ecl",
+            0.8,
+            1.8,
+            "10k",
+            "bsim4_ecl type=1 tnoimod=1",
+            "Nmos out g 0 0 dut w=1u l=0.5u",
+        ),
+        (
+            "mextram505",
+            0.68,
+            2.,
+            "1k",
+            "bjt505_va",
+            "Nq out g 0 0 dut",
+        ),
+    ] {
+        let path = crate::osdi_dir::osdi_dir().join(format!("osdi/{library}.osdi"));
+        if !path.is_file() {
+            eprintln!("skipping optional {model}, missing {}", path.display());
+            continue;
+        }
+        let deck = format!(
+            "Compact device
+pre_osdi \"{}\"
+.model dut {model}
+Vdd dd 0 {supply}
+Vin g 0 SIN({bias} 1m 1meg)
+R1 dd out {load}
+{instance}
+.tran 10n 1u
+.hb 1meg 5",
+            path.to_string_lossy().replace('\\', "/")
+        );
+        let hb = success(bench.analysis("hb", "native.sp", &deck, &["--probe", "v(out)"]));
+        let pss = csv(&success(bench.analysis(
+            "pss",
+            "native.sp",
+            &deck,
+            &["--probe", "v(out)", "--period", "1u"],
+        )));
+        // Shooting includes both endpoints. Project a single period onto
+        // the first harmonic, comparing peak amplitudes to 1 ppm.
+        let n = pss.len() - 1;
+        let (mut real, mut imag) = (0., 0.);
+        for row in &pss[..n] {
+            let (sin, cos) = (std::f64::consts::TAU * 1e6 * row[0]).sin_cos();
+            real += row[1] * cos;
+            imag += row[1] * sin;
+        }
+        let reference = 2. * real.hypot(imag) / n as f64;
+        let result = cell(&hb, 1, "amplitude");
+        assert!(
+            reference > 0. && (result / reference - 1.).abs() < 1e-6,
+            "{model}: {result} vs {reference}"
+        );
+    }
+}

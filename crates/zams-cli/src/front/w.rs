@@ -148,7 +148,7 @@ pub(super) fn bind(
     data.rf.lines.push(mtline::Line {
         name: scope.name(name),
         pins: pins.iter().map(|n| scope.node(n, &data.globals)).collect(),
-        data: mtline::physical(m, length, matrices)?,
+        data: mtline::physical(m, length, matrices, scope.multiplier)?,
         origin: line.source.clone(),
     });
     Ok(())
