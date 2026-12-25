@@ -11,6 +11,7 @@ TNOIMOD=2 exports the coherent pair as noise opvars. NQS is unsupported. See bsi
 the individual ECL-2.0 inputs. Generated objects contain Berkeley code.
 """
 import argparse
+import ast
 import hashlib
 import os
 from pathlib import Path
@@ -532,6 +533,166 @@ def residual_equations(code, outputs):
     if required & locals_used:
         raise ValueError(f"uninitialized SKY130 locals: {required & locals_used}")
     return body, locals_used
+
+
+def ax_vectors(code, outputs, inputs, *, prefix=None, carry=()):
+    """Lower the pinned straight-line channel slice to masked vector C.
+
+    Keep the expression tree, including reciprocals, intact. A branch can
+    overwrite Berkeley scratch (T0 etc.) needed in its sibling or after
+    the join. Blend only such live writes, not every temporary assignment.
+    """
+    binary = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
+    compare = {ast.Lt: "LT_OQ", ast.LtE: "LE_OQ", ast.Gt: "GT_OQ", ast.GtE: "GE_OQ",
+               ast.Eq: "EQ_OQ", ast.NotEq: "NEQ_UQ"}
+    constants = set("EPSSI EPS0 MIN_EXP MAX_EXP EXP_THRESHOLD EXPL_THRESHOLD MIN_EXPL "
+                    "MAX_EXPL DELTA_3 DELTA_4 MM CHARGE".split())
+
+    def expression(text, mask, *, predicate=False):
+        # This small subset has the same precedence in C and Python.
+        text = text.replace("->", ".").replace("&&", " and ").replace("||", " or ")
+
+        def emit(node):
+            if isinstance(node, ast.Name):
+                return f"AX_SET({node.id})" if node.id in constants else node.id
+            if isinstance(node, ast.Constant):
+                return f"AX_SET({node.value!r})"
+            if isinstance(node, ast.Attribute):
+                field = ast.unparse(node)
+                for prefix, root in (("hot.", "hot->"), ("pParam.", "size->"), ("ckt.", "")):
+                    if field.startswith(prefix):
+                        return f"AX_PACK({root}{field[len(prefix):]})"
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+                return f"(-{emit(node.operand)})"
+            if isinstance(node, ast.BinOp):
+                right = emit(node.right)
+                # Mixed arms must not divide by zero on inactive lanes.
+                if isinstance(node.op, ast.Div) and mask != "AX_ALL" and not isinstance(node.right, ast.Constant):
+                    right = f"AX_SELECT({mask}, {right}, AX_SET(1))"
+                return f"({emit(node.left)} {binary[type(node.op)]} {right})"
+            if isinstance(node, ast.Compare) and len(node.ops) == 1:
+                return f"AX_CMP({emit(node.left)}, {emit(node.comparators[0])}, _CMP_{compare[type(node.ops[0])]})"
+            if isinstance(node, ast.BoolOp):
+                op = " & " if isinstance(node.op, ast.And) else " | "
+                return "(" + op.join(condition(v) for v in node.values) + ")"
+            if isinstance(node, ast.Call) and len(node.args) == 1:
+                arg = emit(node.args[0])
+                if node.func.id == "sqrt":
+                    if mask != "AX_ALL":
+                        arg = f"AX_SELECT({mask}, {arg}, AX_SET(0))"
+                    return f"AX_SQRT({arg})"
+                if node.func.id in ("exp", "log", "sky130_exp"):
+                    # Constant log(1 + MIN_EXP) must fold exactly as in scalar C.
+                    if not residual_reads(ast.unparse(node.args[0])) - constants:
+                        return f"AX_SET({ast.unparse(node)})"
+                    return f"AX_FN({node.func.id})(count, {arg}, {mask})"
+            raise ValueError(f"unexpected SKY130 vector expression: {text}")
+
+        def condition(node):
+            value = emit(node)
+            if isinstance(node, ast.Attribute):
+                return f"AX_CMP({value}, AX_SET(0), _CMP_NEQ_UQ)"
+            return value
+
+        root = ast.parse(text, mode="eval").body
+        return condition(root) if predicate else emit(root)
+
+    def arm(lines, mask, save):
+        if not lines:
+            return []
+        # Skip whole disabled submodels and unnecessary libm calls.
+        guard = len(lines) > 2 or any("AX_FN" in line for line in lines)
+        result = [f"if (AX_ANY({mask})) {{" if guard else "{"]
+        result += [f"    const AX_V old_{mask}_{v} = {v};" for v in sorted(save)]
+        result += ["    " + line for line in lines]
+        result += [f"    {v} = AX_SELECT({mask}, {v}, old_{mask}_{v});" for v in sorted(save)]
+        return result + ["}"]
+
+    def block(statements, live, mask):
+        lines, writes = [], set()
+        for name, op, expr in reversed(statements):
+            if name.startswith("("):
+                yes, no = f"{mask}_y", f"{mask}_n"
+                left, before_l, wl = block(op, live.copy(), yes)
+                right, before_r, wr = block(expr, live.copy(), no)
+                cond = expression(name, mask, predicate=True)
+                group = ["{", f"    const AX_M {yes} = {mask} & {cond};"]
+                if right:
+                    group.append(f"    const AX_M {no} = {mask} ^ {yes};")
+                group += ["    " + line for line in arm(left, yes, wl & before_r)]
+                group += ["    " + line for line in arm(right, no, wr & live)]
+                lines = group + ["}"] + lines
+                live = before_l | before_r | residual_reads(name)
+                writes.update(wl | wr)
+            else:
+                *chain, value = re.split(r"\s*(?<![!<>=])=(?!=)\s*", expr)
+                targets = {name, *chain}
+                writes.update(targets)
+                if op == "=":
+                    live.difference_update(targets)
+                live.update(residual_reads(value))
+                lines.insert(0, f"{' = '.join([name, *chain])} {op} {expression(value, mask)};")
+        return lines, live, writes
+
+    lines, live, writes = block(residual_statements(code), set(outputs), "AX_ALL")
+    if prefix is not None:
+        # The optional IV block consumes these values before C-V reuses
+        # them. Keep them live at the split, including on partial writes.
+        boundary = [f"iv[{i}] = {v};" for i, v in enumerate(carry)]
+        before, live, assigned = block(residual_statements(prefix), live | set(carry) | {"Vgst", "n"}, "AX_ALL")
+        writes.update(assigned)
+        lines = before + boundary + ["AX_CUTOFF();"] + lines
+    required = live - constants - set("hot pParam ckt sqrt exp log sky130_exp".split())
+    if required - set(inputs):
+        raise ValueError(f"missing SKY130 vector inputs: {required - set(inputs)}")
+    variables = sorted(writes - set(inputs))
+    declarations = ["AX_V " + ", ".join(f"{v}=AX_SET(0)" for v in variables[i:i+5]) + ";"
+                    for i in range(0, len(variables), 5)]
+    return "\n".join(declarations + lines) + "\n"
+
+
+def sky130_ax_headers(load, tmp):
+    """Split only the optional IV section out of the exact value equations."""
+    start = load.index("    vbd = vbs - vds;", load.index("static SkyChannel sky130_channel"))
+    end = load.index("    return (SkyChannel)", start)
+    channel = load[start:end]
+    # Inline poly depletion in its own scratch namespace, preserving the
+    # no-GIDL shortcut for the unused physical gate.
+    start = load.index("    /* Poly Gate Si Depletion Effect */", load.index("static inline double sky130_poly"))
+    poly = load[start:load.index("static inline double sky130_exp", start)].rsplit("}", 1)[0]
+    poly = re.sub(r"\bT(\d+)\b", r"poly\1", poly)
+    for gate, inactive in (("vgs", "<"), ("vgd", ">")):
+        args = dict(phi="T0", ngate="pParam->BSIM4ngate", epsgate="T1",
+                    coxe="pParam->thermal.BSIM4coxe", Vgs=gate)
+        call = f"sky130_poly({', '.join(args.values())})"
+        old = f"{gate}_eff = hot->no_gidl && BSIM4mode {inactive} 0 ? {gate} : {call};"
+        if channel.count(old) != 1:
+            raise ValueError("unexpected SKY130 poly call")
+        body = re.sub(r"\b(\w+)\b", lambda m: args.get(m[1], m[0]), poly)
+        body = body.replace("return ", f"{gate}_eff = ")
+        channel = channel.replace(old, f"if ((hot->no_gidl != 0) && (BSIM4mode {inactive} 0)) "
+                                       f"{{ {gate}_eff = {gate}; }} else {{ {body} }}")
+    start = channel.index("    if (allow_cutoff")
+    end = channel.index("    if (hot->no_gidl)", start)
+    iv = channel[channel.index("a1 = pParam->BSIM4a1;", start):end].rsplit("}", 1)[0]
+    # nf scales both currents after IV. Charge and leakage are mandatory
+    # even on lanes for which the current bound proves cutoff.
+    rest = channel[end:]
+    scale = "        cdrain *= hot->BSIM4nf;\n        BSIM4csub *= hot->BSIM4nf;\n"
+    if rest.count(scale) != 1:
+        raise ValueError("unexpected SKY130 finger scaling")
+    iv += "if (hot->BSIM4nf != 1.0) {\n" + scale + "}\n"
+    rest = rest.replace(scale, "")
+    carry = "Vgsteff Vtm Vds Vbseff Abulk Weff ueff EsatL WVCoxRds Rds Leff Esat epssub".split()
+    output = "BSIM4Igidl BSIM4Igisl qgate qdrn qbulk BSIM4von".split()
+    first = ax_vectors(rest, output, ["vgs", "vds", "vbs"], prefix=channel[:start], carry=carry)
+    first += "for (int i=0; i<count; ++i) {\n"
+    first += "".join(f"    in[i]->out.value[{i}] = {field}[i];\n" for i, field in enumerate(output, 2))
+    (tmp / "sky130_ax_bias.h").write_text(first + "}\n")
+    second = "\n".join(f"AX_V {v} = iv[{i}];" for i, v in enumerate(carry))
+    second += "\n" + ax_vectors(iv, ["cdrain", "BSIM4csub"], carry)
+    (tmp / "sky130_ax_iv.h").write_text(second)
+    (tmp / "sky130_ax_count.h").write_text(f"#define AX_CARRY {len(carry)}\n")
 
 
 def cutoff_residual(body):
@@ -1216,6 +1377,7 @@ def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *, ma
                              src["b4temp.c"])
     share_model(src, tmp)
     trim_load(src, bindings)
+    sky130_ax_headers(src["b4ld.c"], tmp)
     for name, text in src.items():
         (tmp / name).write_text(text)
     source = HERE / "bsim4_ecl_osdi.c"
