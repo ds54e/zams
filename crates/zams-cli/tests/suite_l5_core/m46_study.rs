@@ -1513,3 +1513,172 @@ fn sram_unresolved_dc_fails_even_at_zero_limit() {
     assert_eq!(s["hold_snm_v"]["failed"].number(), 2.);
     assert!(matches!(s["hold_snm_v"]["mean"], Json::Null));
 }
+
+const MONITOR: &str = "Divider with window monitor
+.param r1_val=1k
+Vin in 0 1
+R1 in out {r1_val}
+R2 out 0 1k
+Bflag flag 0 v=if(v(out)<0.4,1,if(v(out)>0.6,1,0))
+.op
+.end
+";
+const FAULT_PLAN: &str = r#"{
+  "deck":"monitor.sp","analysis":"op","probe":"v(out)",
+  "detect_probe":"v(flag)","detect_threshold":0.5,"detect_polarity":"high",
+  "min_coverage":0.6,"r_short_ohm":0.001,"r_open_ohm":1e9,
+  "faults":[
+    {"name":"short","kind":"short_to_gnd","node":"out"},
+    {"name":"bridge","kind":"bridge","node_a":"in","node_b":"out"},
+    {"name":"drift","kind":"param","param":"r1_val","value":1200}
+  ]
+}
+"#;
+
+#[test]
+fn faults_window_coverage_and_gate() {
+    let c = Case::new();
+    fs::create_dir(c.0.join("bench")).unwrap();
+    c.write("bench/monitor.sp", MONITOR);
+    let args = ["study", "faults", "bench/plan.json", "--json"];
+    for (minimum, code) in [("0.6", 0), ("0.9", 1)] {
+        c.write("bench/plan.json", FAULT_PLAN.replace("0.6", minimum));
+        let out = c.check(&args, code);
+        assert_eq!(out.stdout, c.check(&args, code).stdout);
+        let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+        assert_eq!(doc["schema"].string(), "zams.result/2");
+        assert_eq!(doc["exit_code"].number(), f64::from(code));
+        let s = &doc["summary"]["fault_summary"];
+        assert_eq!(s["total"].number(), 3.);
+        assert_eq!(s["detected"].number(), 2.);
+        assert_eq!(s["undetected"].number(), 1.);
+        assert_eq!(s["solve_errors"].number(), 0.);
+        assert_eq!(s["coverage"].number(), 2. / 3.);
+        assert_eq!(s["min_coverage"].number(), minimum.parse::<f64>().unwrap());
+        assert!((s["golden_value"].number() - 0.5).abs() < 1e-8);
+        let rows = doc["summary"]["faults"].array();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r["name"].string(), r["status"].string()))
+                .collect::<Vec<_>>(),
+            [
+                ("short", "detected"),
+                ("bridge", "detected"),
+                ("drift", "undetected")
+            ]
+        );
+        assert!((rows[2]["value"].number() - 1. / 2.2).abs() < 1e-8);
+    }
+    let out = c.check(&args[..3], 1);
+    assert!(String::from_utf8(out.stdout).unwrap().contains("2/3"));
+}
+
+#[test]
+fn faults_reject_invalid_plans_and_usage() {
+    let c = Case::new();
+    c.write("monitor.sp", MONITOR);
+    for args in [
+        vec![],
+        vec!["--json"],
+        vec!["--bad"],
+        vec!["-x"],
+        vec!["plan.json", "--bad"],
+    ] {
+        c.check(&[&["study", "faults"][..], &args].concat(), 2);
+    }
+    let args = ["study", "faults", "plan.json", "--json"];
+    for invalid in [
+        FAULT_PLAN.replace(r#""node":"out""#, r#""node":"out\nVbad x 0 1""#),
+        FAULT_PLAN.replace("r1_val", "r1_val;bad"),
+        FAULT_PLAN.replace("r1_val", "absent_param"),
+        FAULT_PLAN.replace("v(out)", "v( out)"),
+        FAULT_PLAN.replace("drift", "short"),
+        FAULT_PLAN.replace(r#""probe":"#, r#""unknown":1,"probe":"#),
+        FAULT_PLAN.replace(r#""value":"#, r#""value":1,"value":"#),
+        FAULT_PLAN.replace(r#""probe":"#, r#""probe":"v(in)","probe":"#),
+        FAULT_PLAN.replace("0.6", "1.1"),
+        FAULT_PLAN.replace("monitor.sp", "missing.sp"),
+        format!("{}[]}}", FAULT_PLAN.split_once('[').unwrap().0),
+    ] {
+        c.write("plan.json", invalid);
+        let out = c.check(&args, 3);
+        assert!(!String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("fault_summary"));
+    }
+    fs::File::create(c.0.join("plan.json"))
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    c.check(&args, 3);
+    c.check(&["study", "faults", "."], 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn faults_reject_fifo_inputs() {
+    let c = Case::new();
+    assert!(Command::new("mkfifo")
+        .arg(c.0.join("monitor.sp"))
+        .status()
+        .unwrap()
+        .success());
+    c.check(&["study", "faults", "monitor.sp"], 3);
+    c.write("plan.json", FAULT_PLAN);
+    c.check(&["study", "faults", "plan.json"], 3);
+}
+
+#[test]
+fn faults_failed_bias_is_a_miss_and_failed_golden_has_no_coverage() {
+    let c = Case::new();
+    let deck = "Feedback\n.param fail=0\nB1 out 0 v=if(fail,if(v(out)>0.5,0,1),1)\n.op\n.end\n";
+    c.write("monitor.sp", deck);
+    c.write(
+        "plan.json",
+        r#"{
+        "deck":"monitor.sp","analysis":"op","probe":"v(out)",
+        "detect_delta":0.1,"min_coverage":1,
+        "faults":[{"name":"bad","kind":"param","param":"fail","value":1},
+                  {"name":"same","kind":"param","param":"fail","value":0}]
+    }"#,
+    );
+    let args = ["study", "faults", "plan.json", "--json"];
+    let out = c.check(&args, 1);
+    let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let summary = &doc["summary"];
+    assert_eq!(summary["fault_summary"]["solve_errors"].number(), 1.);
+    assert_eq!(summary["fault_summary"]["coverage"].number(), 0.);
+    assert_eq!(
+        summary["faults"].array()[0]["status"].string(),
+        "solve_error"
+    );
+    assert_eq!(
+        summary["faults"].array()[1]["status"].string(),
+        "undetected"
+    );
+    c.write("monitor.sp", deck.replace("fail=0", "fail=1"));
+    let out = c.check(&args, 4);
+    assert!(!String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("fault_summary"));
+}
+
+#[test]
+fn faults_dc_uses_final_bias_and_absolute_delta_without_gate() {
+    let c = Case::new();
+    c.write("monitor.sp", MONITOR.replace(".op", ".dc Vin 0 2 1"));
+    c.write(
+        "plan.json",
+        r#"{
+        "deck":"monitor.sp","analysis":"dc","probe":"v(out)","detect_delta":0.75,
+        "faults":[{"name":"short","kind":"short_to_gnd","node":"out"},
+                  {"name":"drift","kind":"param","param":"r1_val","value":1200}]
+    }"#,
+    );
+    let out = c.check(&["study", "faults", "plan.json", "--json"], 0);
+    let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let s = &doc["summary"]["fault_summary"];
+    assert_eq!(s["golden_value"].number(), 1.);
+    assert_eq!(s["coverage"].number(), 0.5);
+    assert!(matches!(s["min_coverage"], Json::Null));
+}

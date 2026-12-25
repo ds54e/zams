@@ -20,6 +20,8 @@ mod center_cli;
 mod equiv;
 #[path = "study/equiv_cli.rs"]
 mod equiv_cli;
+#[path = "study/faults_cli.rs"]
+mod faults_cli;
 #[path = "study/reduce.rs"]
 mod reduce;
 #[path = "study/sram_cli.rs"]
@@ -40,9 +42,11 @@ const HELP: &str = "Usage: zams study run STUDY.json --out DIR [--resume] [--thr
        zams study power-fsm FSM.json [--out TIMELINE.ptl] [--json]
        zams study trim PLAN.json [--json]
        zams study sram PLAN.json [--json]
+       zams study faults PLAN.json [--json]
        zams study report DIR [--specs FILE]
        zams study replay DIR --test T --point P --run R
 Run a zams.study/1 manifest with shared process and mismatch draws.
+Faults compares op or final DC probe values. See zams study faults --help.
 Report reads locked captures without solving. Supply a spec array or revised manifest.
 Replay compares one zero-based trial, including its status and binary64 words.
 Center steps a zams.center/1 linearized WCD surrogate within its step and evaluation budget.
@@ -575,6 +579,9 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
         }
         if cmd == "trim" {
             return trim_cli::run(rest);
+        }
+        if cmd == "faults" {
+            return faults_cli::run(rest);
         }
         if cmd == "equiv" {
             return equiv_cli::run(rest);
