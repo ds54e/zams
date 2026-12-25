@@ -1102,7 +1102,7 @@ impl Boundary {
                 (rate, cfg.charge_abstol / h, qdot[i]),
             ] {
                 let tolerance = floor + cfg.reltol * reference.abs();
-                if !tolerance.is_finite() || diff > tolerance {
+                if !(tolerance.is_finite() && diff <= tolerance) {
                     failure.get_or_insert(Rejection::Mismatch(i));
                 }
             }
