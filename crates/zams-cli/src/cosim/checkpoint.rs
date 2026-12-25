@@ -1,10 +1,14 @@
 //! One portable image: configuration identity, sealed CLI and bridge state,
 //! complete recording prefixes, and the SV wire journal through the pending ACK.
 use super::{digit, new_output, transcript::Wire, Circuit, EventLog, LoadedDeck, Mode, Tick};
-use crate::{compile::digest, Result, Scratch};
+use crate::{
+    compile::{digest, file_digest},
+    source_text::open_input_file,
+    Result, Scratch,
+};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::{Path, PathBuf},
@@ -23,6 +27,7 @@ type RestoreResult<T> = std::result::Result<T, RestoreError>;
 
 #[derive(Debug)]
 pub(super) enum RestoreError {
+    Open(io::Error),
     Io {
         path: PathBuf,
         source: Box<dyn std::error::Error>,
@@ -42,6 +47,7 @@ impl RestoreError {
 impl std::fmt::Display for RestoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Open(e) => write!(f, "COSIM-RESTORE-IO: {e}"),
             Self::Io { path, source } => {
                 write!(f, "COSIM-RESTORE-IO: {}: {source}", path.display())
             }
@@ -53,32 +59,21 @@ impl std::fmt::Display for RestoreError {
 impl std::error::Error for RestoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Open(e) => Some(e),
             Self::Io { source, .. } => Some(source.as_ref()),
             Self::Diverged(_) => None,
         }
     }
 }
 
-// Both automatic sync detection and full restore use this boundary. Reject
-// special files before opening (in particular a FIFO can block on open).
+// Both automatic sync detection and full restore use the same guarded open.
 fn open_image(path: &Path) -> RestoreResult<(File, u64)> {
-    let open = || -> io::Result<_> {
-        let regular = |meta: fs::Metadata| {
-            if meta.is_file() {
-                Ok(meta.len())
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "expected a regular checkpoint file",
-                ))
-            }
-        };
-        regular(path.metadata()?)?;
-        let file = File::open(path)?;
-        let size = regular(file.metadata()?)?;
-        Ok((file, size))
-    };
-    open().map_err(|e| RestoreError::io(path, e))
+    let file = open_input_file(path).map_err(RestoreError::Open)?;
+    let size = file
+        .metadata()
+        .map_err(|e| RestoreError::io(path, e))?
+        .len();
+    Ok((file, size))
 }
 
 pub(super) fn uses_vpi(path: &str) -> RestoreResult<bool> {
@@ -132,7 +127,7 @@ pub(super) fn identity(
             if deck.base.libraries.contains(path) {
                 zams_osdi::OsdiLibrary::file_sha256(path)
             } else {
-                digest(BufReader::new(File::open(path)?))
+                file_digest(path)
             }
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -514,7 +509,7 @@ impl Staged {
         blob(&mut self.out, branch)?;
         // Keep the solver state and journal independent of the recording layout.
         self.out.write_all(self.observe_sha256.as_bytes())?;
-        let hash = digest(BufReader::new(File::open(&image)?))?;
+        let hash = file_digest(&image)?;
         self.out.write_all(hash.as_bytes())?;
         super::publish::create_no_clobber(&image, &save.path)?;
         Ok(())

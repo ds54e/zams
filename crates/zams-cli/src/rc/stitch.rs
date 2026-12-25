@@ -257,7 +257,8 @@ fn device_card(text: &str) -> bool {
 }
 
 fn parse_cell(path: &Path) -> Result<Cell> {
-    let text = std::fs::read_to_string(path).map_err(|e| error(path, 1, 7, "DSPF", e))?;
+    let text =
+        crate::source_text::read_regular_string(path).map_err(|e| error(path, 1, 7, "DSPF", e))?;
     let mut cell = Cell {
         name: String::new(),
         ports: vec![],

@@ -97,7 +97,7 @@ impl Scanner {
     }
 
     fn read(&mut self, path: PathBuf) -> Result<Source> {
-        let text = std::fs::read_to_string(&path)?;
+        let text = super::read_sv(&path)?;
         let mut headers = Vec::new();
         self.stack.push(path.clone());
         let words = tokens(&text);

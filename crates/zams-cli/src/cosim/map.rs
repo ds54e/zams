@@ -1249,10 +1249,7 @@ impl Map {
             };
             // The single-deck loader already tracks these as deck inputs.
             for path in external.module_inputs() {
-                let hash = std::fs::File::open(path)
-                    .map(std::io::BufReader::new)
-                    .and_then(crate::compile::digest)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let hash = crate::compile::file_digest(path)?;
                 map.source.push('\0');
                 map.source.push_str(&hash);
             }
@@ -1394,7 +1391,7 @@ impl Map {
             && map.d2a.iter().chain(&map.a2d).any(|p| p.nodes.len() > 1)
         {
             for path in super::sv_files(flags, includes)?.sources {
-                let src = std::fs::read_to_string(path)?;
+                let src = super::read_sv(&path)?;
                 let words = super::ports::tokens(&src);
                 if let Ok(top) =
                     super::ports::inventory::extract(&words, flags.get("--top").map(String::as_str))
@@ -1409,7 +1406,7 @@ impl Map {
         }
         if let Some(adc) = &map.capture {
             for source in super::sv_files(flags, includes)?.sources {
-                let src = std::fs::read_to_string(source)?;
+                let src = super::read_sv(&source)?;
                 let words = super::ports::tokens(&src);
                 for w in words.windows(6) {
                     if let ["[", msb, ":", lsb, "]", name] = w {
@@ -1589,8 +1586,7 @@ impl Map {
             .chain(map.island_parasitics.values().cloned())
         {
             if file.is_file() {
-                map.source
-                    .push_str(&crate::compile::digest(std::fs::File::open(file)?)?);
+                map.source.push_str(&crate::compile::file_digest(&file)?);
             }
         }
         map.include_vams_identity()?;

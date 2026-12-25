@@ -1,7 +1,7 @@
 //! Additional live peers use the same process and stdio handling as command wrappers.
 use super::{BoundaryRun, DigitalBackend, Flags, PreparedSv, Result, Scratch};
 use crate::{digital, env_compat};
-use std::{ffi::OsString, fs, path::PathBuf};
+use std::{ffi::OsString, path::PathBuf};
 use zams_cli::cosim_config::reader::Json;
 
 pub(super) enum Backend {
@@ -44,7 +44,7 @@ fn needs_portable(flags: &Flags) -> Result<bool> {
     // An ACMI port can be an inferred norton_net or interconnect.
     // Includes or macros can hide the declaration until preprocessing.
     for path in super::sv_files(flags, &[])?.sources {
-        let source = fs::read_to_string(path)?;
+        let source = super::read_sv(&path)?;
         if source.contains("norton_net")
             || source.contains("interconnect")
             || source

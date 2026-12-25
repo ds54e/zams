@@ -7,7 +7,7 @@ pub(crate) use sens_rc::SensRc;
 mod trial;
 pub(crate) use trial::TrialCircuit;
 mod typed;
-use crate::{compile, Result};
+use crate::{compile, source_text, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::{
@@ -172,11 +172,15 @@ pub(super) struct LibraryRequest {
 impl LibraryRequest {
     pub fn from_sidecar(path: &Path, required: bool) -> Result<Self> {
         let sidecar = path.with_added_extension("sha256");
-        let expected = match std::fs::read_to_string(&sidecar) {
-            Ok(text) => Some(text.trim_end().to_owned()),
-            Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("cannot verify OSDI {}: {e}", sidecar.display()).into()),
-        };
+        let expected =
+            match source_text::read_bounded_regular_string(&sidecar, source_text::MAX_CONFIG_BYTES)
+            {
+                Ok(text) => Some(text.trim_end().to_owned()),
+                Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(format!("cannot verify OSDI {}: {e}", sidecar.display()).into())
+                }
+            };
         Ok(Self {
             path: path.into(),
             expected,
@@ -850,7 +854,7 @@ impl LoadedDeck {
     ) -> Result<(zams_solve::Simulator, Vec<u8>)> {
         use std::io::{BufRead, BufReader, Seek};
         use zams_solve::Simulator;
-        let mut image = BufReader::new(std::fs::File::open(path)?);
+        let mut image = BufReader::new(source_text::open_input_file(path)?);
         // ZAMSCKP stores the writer's worker count after the two hashes.
         // Let the solver validate the intact image with that budget before
         // switching both the integrator and circuit to the reader's budget.
@@ -1443,7 +1447,8 @@ impl<'a> DeckPlan<'a> {
             if flags.contains_key("--vams") {
                 return Err("choose one of --typed-vams and --vams".into());
             }
-            let source = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let source =
+                source_text::read_input_text(Path::new(path), source_text::MAX_CONFIG_BYTES)?;
             let law = TypedLaw::compile(
                 &source,
                 Path::new(path),

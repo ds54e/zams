@@ -1,16 +1,11 @@
 //! CKP4 metadata. Plain replay deliberately verifies the wire, not peer identity.
 use super::*;
-use crate::compile::digest;
-use std::io::BufReader;
+use crate::compile::{digest, file_digest};
 
 #[derive(Clone)]
 pub(super) struct Peer {
     backend: String,
     inputs: String,
-}
-
-pub(super) fn file_hash(path: &Path) -> Result<String> {
-    Ok(digest(BufReader::new(File::open(path)?))?)
 }
 
 impl Peer {
@@ -24,7 +19,7 @@ impl Peer {
         let mut inputs = output::source_inputs(flags, includes, manifest.as_deref(), false)?;
         let kind = if let Some(controller) = &session.map.controller {
             for path in sv_files(flags, includes)?.sources {
-                let source = fs::read_to_string(path)?;
+                let source = read_sv(&path)?;
                 let words = ports::tokens(&source);
                 for (i, w) in words.iter().enumerate() {
                     if matches!(*w, "$readmemh" | "$readmemb") {
@@ -46,7 +41,7 @@ impl Peer {
             } else {
                 exe.clone()
             };
-            key.push_str(&file_hash(&bin)?);
+            key.push_str(&file_digest(&bin)?);
             let (project, args) = sv_project(flags, includes, &backend)?;
             key.push_str(&format!("{args:?}"));
             ports::inspect_sources(&project.sources, &backend, &args, |_, words, _| {
@@ -77,7 +72,7 @@ impl Peer {
         }
         for file in inputs {
             if file.is_file() {
-                key.push_str(&file_hash(&file)?);
+                key.push_str(&file_digest(&file)?);
             }
         }
         Ok(Self {

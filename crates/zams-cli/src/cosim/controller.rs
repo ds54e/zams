@@ -243,7 +243,7 @@ fn source_args(
             // Scan the same resolved sources for positional and -f projects.
             // Only the runner can tell whether the edges share a driver.
             if backend == "celox" && !(rising && falling) {
-                let source = fs::read(&path)?;
+                let source = super::read_sv_bytes(&path)?;
                 let text = String::from_utf8_lossy(&source);
                 rising |= text.contains("posedge");
                 falling |= text.contains("negedge");
@@ -302,7 +302,7 @@ impl Controller {
         // Before lowering, the runner cannot elaborate the SV nettype.
         // Inspect the same literal header used by the scratch adapter.
         if let Some(path) = self.celox_source() {
-            let source = fs::read_to_string(path)?;
+            let source = super::read_sv(path)?;
             if super::ports::tokens(&source)
                 .iter()
                 .any(|w| matches!(*w, "norton_net" | "EEnet"))
@@ -539,7 +539,7 @@ impl Controller {
             map.udn != 0 || map.a2d.iter().chain(&map.d2a).any(|p| p.name.contains('.'))
         }) {
             if let Some(text) = super::ports::celox::lower_source(
-                &fs::read_to_string(path)?,
+                &super::read_sv(path)?,
                 &self.top,
                 map,
                 &mut aliases,

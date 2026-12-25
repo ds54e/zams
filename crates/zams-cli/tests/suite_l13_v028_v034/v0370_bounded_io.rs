@@ -1,4 +1,4 @@
-//! Config, plan and map loaders accept only regular files of bounded size.
+//! Inputs must be regular files. Eager readers also enforce size limits.
 use std::{
     fs,
     path::PathBuf,
@@ -62,6 +62,81 @@ impl Case {
                 "{args:?} does not name the file: {err}"
             );
         }
+    }
+
+    fn rejects_source(&self, args: &[&str], path: &str, reason: &str) {
+        let out = self.run(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {err}");
+        assert!(
+            err.contains(path) && err.contains(reason),
+            "{args:?}: {err}"
+        );
+    }
+
+    fn rejects_eager_sources(&self, path: &str, reason: &str) {
+        fs::write(
+            self.0.join("auto.json"),
+            r#"{"schema_version":3,"structure":{"auto_connect":true,"settings":{"vdd":"pad"}}}"#,
+        )
+        .unwrap();
+        for args in [
+            &["pdk", "compile", path][..],
+            &["sim", "--netlist", "d.sp", "--typed-vams", path],
+            &[
+                "cosim",
+                "--ie-report",
+                "--connect",
+                "auto.json",
+                "--netlist",
+                "d.sp",
+                "--top",
+                "dut",
+                "--sv",
+                path,
+            ],
+        ] {
+            self.rejects_source(args, path, reason);
+        }
+    }
+
+    fn rejects_special_source(&self, path: &str) {
+        fs::write(
+            self.0.join("deck.scs"),
+            format!("simulator lang=spectre\ninclude \"{path}\"\n"),
+        )
+        .unwrap();
+        // The dump reader hashes referenced files before parsing the cells.
+        fs::write(
+            self.0.join("paths.json"),
+            r#"{"schema":"opensta.paths/1","sta_version":"3.1.0","mode":"max",
+            "top":"dut","section":"tt","hashes":{},"corner":{},"launch_data":{},
+            "pins":[],"unannotated":0,"paths":[{"endpoint":"out","points":[],
+            "window_origin":0,"required":0}],"files":{"cells":"INPUT","liberty":"INPUT",
+            "dump":"INPUT","sta":"INPUT","models":"INPUT","verilog":"INPUT",
+            "sdc":"INPUT","spef":"INPUT"}}"#
+                .replace("INPUT", path),
+        )
+        .unwrap();
+        for args in [
+            &["sim", "--netlist", path][..],
+            &["sim", "--netlist", "deck.scs"],
+            &["sim", "--netlist", "d.sp", "--parasitics", path],
+            &["sim", "--netlist", "d.sp", "--dspf", path],
+            &["check", "--sta-paths", "paths.json", "--min-paths", "1"],
+            &[
+                "sim",
+                "--netlist",
+                "d.sp",
+                "--restart",
+                path,
+                "--probe",
+                "v(out)",
+            ],
+        ] {
+            self.rejects_source(args, path, "expected a regular file");
+        }
+        self.rejects_eager_sources(path, "expected a regular file");
     }
 }
 
@@ -127,6 +202,22 @@ fn pipe(path: &std::path::Path) {
 
 #[cfg(unix)]
 #[test]
+fn sources_reject_unconnected_pipes_and_devices() {
+    let case = Case::new("source-pipe");
+    pipe(&case.0.join("pipe.sp"));
+    case.rejects_special_source("pipe.sp");
+    case.rejects_special_source("/dev/zero");
+}
+
+#[test]
+fn sources_reject_directories() {
+    let case = Case::new("source-dir");
+    fs::create_dir(case.0.join("dir.sp")).unwrap();
+    case.rejects_special_source("dir.sp");
+}
+
+#[cfg(unix)]
+#[test]
 fn loaders_reject_named_pipes_without_blocking() {
     let case = Case::new("pipe");
     pipe(&case.0.join("input.json"));
@@ -164,6 +255,7 @@ fn loaders_reject_oversized_files() {
     sparse("study/study.lock.json", (256 << 20) + 1);
     sparse("input.json", (256 << 20) + 1);
     case.rejects("file exceeds ");
+    case.rejects_eager_sources("input.json", "file exceeds ");
     // One byte over the smaller limit for hand-written inputs.
     sparse("input.json", (64 << 20) + 1);
     for args in LOADERS {

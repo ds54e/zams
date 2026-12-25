@@ -282,8 +282,8 @@ impl IncludeCache<'_> {
         if let Some(lines) = self.files.get(path) {
             return Ok(lines.clone());
         }
-        let src =
-            std::fs::read_to_string(path).map_err(|e| error(format!("{}: {e}", path.display())))?;
+        let src = crate::source_text::read_regular_string(path)
+            .map_err(|e| error(format!("{}: {e}", path.display())))?;
         if let Some(campaign) = self.campaign {
             campaign.record(path, src.as_bytes())?;
         }
