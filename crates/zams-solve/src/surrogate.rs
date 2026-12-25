@@ -478,8 +478,15 @@ pub(crate) trait NewtonSystem {
     fn surrogate(&self, x: &[f64]) -> Option<Linearization>;
     fn exact(&mut self, x: &[f64]) -> Result<(Linearization, Self::State)>;
 
+    /// Stateful oracles must preserve the seed's limiter history across a
+    /// failed prediction and its exact continuation. Keep work counters live.
+    fn save_trial(&mut self) {}
+    fn restore_trial(&mut self) {}
+
     /// Apply the native update, KCL, charge, and limiter tests without
-    /// changing their tolerances. `previous` is absent at an unmodified seed.
+    /// changing their tolerances. The voltage pair describes an exact Newton
+    /// update. For prediction, `exact` and `state` belong to its starting
+    /// point, otherwise to its endpoint. Only the seed has no update.
     fn accepts(
         &self,
         x: &[f64],
@@ -505,7 +512,8 @@ pub(crate) struct SurrogateNewtonDriver {
 
 impl SurrogateNewtonDriver {
     /// Zero predictor steps selects the exact-only reference path. The
-    /// certification call is included in the per-solve exact budget.
+    /// certification counts against the prediction's exact budget. A retry
+    /// from the seed gets the same full budget as the exact-only path.
     pub(crate) fn new(steps: usize, exact_budget: usize) -> Result<Self> {
         if !matches!(steps, 0 | 2..=4) || exact_budget == 0 {
             return Err(error("invalid surrogate Newton iteration budget"));
@@ -525,46 +533,67 @@ impl SurrogateNewtonDriver {
         if seed.is_empty() || !linear::all_finite(seed) {
             return Err(error("invalid Newton seed"));
         }
-        let mut x = seed.to_vec();
-        let mut previous = None;
-        for _ in 0..self.steps {
-            let prediction = system
-                .surrogate(&x)
-                .filter(|stamp| stamp.valid(x.len()))
-                .and_then(|stamp| stamp.step(&x).ok());
-            let Some(next) = prediction else {
-                // Out of domain, screened, singular or nonfinite. Discard
-                // the entire speculative path, including the update test.
-                x.copy_from_slice(seed);
-                previous = None;
-                break;
-            };
-            previous = Some(std::mem::replace(&mut x, next));
-            self.counters.surrogate_steps += 1;
-        }
-        let predicted = previous.is_some();
-        if self.steps != 0 && !predicted {
+        if self.steps != 0 {
+            if let Some(x) = self.predict(system, seed) {
+                system.save_trial();
+                if let Ok(solution) = self.solve_exact(system, x, true) {
+                    return Ok(solution);
+                }
+                // A failed probe, tangent or continuation says nothing about
+                // convergence from the original seed and limiter history.
+                system.restore_trial();
+            }
             self.counters.exact_fallbacks += 1;
         }
+        self.solve_exact(system, seed.to_vec(), false)
+    }
+
+    fn predict(&mut self, system: &impl NewtonSystem, seed: &[f64]) -> Option<Vec<f64>> {
+        let mut x = seed.to_vec();
+        for _ in 0..self.steps {
+            let stamp = system.surrogate(&x).filter(|stamp| stamp.valid(x.len()))?;
+            x = stamp.step(&x).ok()?;
+            self.counters.surrogate_steps += 1;
+        }
+        Some(x)
+    }
+
+    fn solve_exact<S: NewtonSystem>(
+        &mut self,
+        system: &mut S,
+        mut x: Vec<f64>,
+        predicted: bool,
+    ) -> Result<(Vec<f64>, S::State)> {
+        let mut previous = None;
         for pass in 0..self.exact_budget {
             self.counters.exact_evals += 1;
             let (exact, state) = system.exact(&x)?;
             if !exact.valid(x.len()) {
                 return Err(error("invalid exact Newton stamp"));
             }
-            if system.accepts(&x, previous.as_deref(), &exact, &state) {
-                if pass == 0 && predicted {
-                    self.counters.one_pass_accepts += 1;
-                }
-                return Ok((x, state));
-            }
-            if pass == 0 && predicted {
-                self.counters.exact_fallbacks += 1;
-            }
-            if pass + 1 < self.exact_budget {
+            let next = if predicted && pass == 0 {
+                // A sub-abstol residual can still move a weak node by volts.
+                // Test the exact correction, keeping the sampled endpoint on
+                // success and reusing the solve for continuation on a miss.
                 let next = exact.step(&x)?;
-                previous = Some(std::mem::replace(&mut x, next));
-            }
+                if system.accepts(&next, Some(&x), &exact, &state) {
+                    self.counters.one_pass_accepts += 1;
+                    return Ok((x, state));
+                }
+                next
+            } else {
+                if system.accepts(&x, previous.as_deref(), &exact, &state) {
+                    if predicted {
+                        self.counters.exact_fallbacks += 1;
+                    }
+                    return Ok((x, state));
+                }
+                if pass + 1 == self.exact_budget {
+                    break;
+                }
+                exact.step(&x)?
+            };
+            previous = Some(std::mem::replace(&mut x, next));
         }
         Err(error("exact Newton iteration budget exhausted"))
     }
@@ -825,14 +854,18 @@ mod tests {
         vetoes: usize,
     }
 
+    fn dc_stamp(current: f64, conductance: f64) -> Linearization {
+        let mut jacobian = Matrix::new(1);
+        jacobian.add(0, 0, conductance);
+        Linearization {
+            residual: vec![current],
+            jacobian,
+        }
+    }
+
     impl<F> Load<'_, F> {
         fn stamp(&self, id: Field) -> Linearization {
-            let mut jacobian = Matrix::new(1);
-            jacobian.add(0, 0, id.gradient[1]);
-            Linearization {
-                residual: vec![id.value - self.target],
-                jacobian,
-            }
+            dc_stamp(id.value - self.target, id.gradient[1])
         }
     }
 
@@ -858,6 +891,119 @@ mod tests {
         ) -> bool {
             *state > self.vetoes && exact.residual[0].abs() <= self.tolerance
         }
+    }
+
+    struct WeakNode<F> {
+        oracle: F,
+        history: Vec<f64>,
+        saved: usize,
+    }
+
+    impl<F: Fn(f64) -> Result<Linearization>> NewtonSystem for WeakNode<F> {
+        type State = f64;
+
+        fn surrogate(&self, x: &[f64]) -> Option<Linearization> {
+            Some(dc_stamp(1e-12 * x[0] + 5e-13, 1e-12))
+        }
+
+        fn exact(&mut self, x: &[f64]) -> Result<(Linearization, f64)> {
+            self.history.push(x[0]);
+            Ok(((self.oracle)(x[0])?, x[0]))
+        }
+
+        fn save_trial(&mut self) {
+            self.saved = self.history.len();
+        }
+
+        fn restore_trial(&mut self) {
+            self.history.truncate(self.saved);
+        }
+
+        fn accepts(
+            &self,
+            x: &[f64],
+            previous: Option<&[f64]>,
+            exact: &Linearization,
+            _: &f64,
+        ) -> bool {
+            let [rel, abstol, vntol] = crate::CircuitBuilder::DEFAULT_NEWTON_TOLERANCES;
+            exact.residual[0].abs() <= abstol
+                && previous.is_none_or(|old| (x[0] - old[0]).abs() <= vntol + rel * x[0].abs())
+        }
+    }
+
+    #[test]
+    fn sub_abstol_weak_node_requires_the_exact_voltage_correction() -> Result<()> {
+        // The surrogate stalls at -0.5 V. KCL passes there, but the exact
+        // 1 pS tangent still calls for a +0.5 V update.
+        let mut node = WeakNode {
+            oracle: |v| Ok(dc_stamp(1e-12 * v, 1e-12)),
+            history: vec![],
+            saved: 0,
+        };
+        let mut driver = SurrogateNewtonDriver::new(2, 3)?;
+        let (x, state) = driver.solve(&mut node, &[0.])?;
+        assert_eq!(x, [0.]);
+        assert_eq!(state, 0.);
+        assert_eq!(node.history, [-0.5, 0., 0.]);
+        assert_eq!(driver.counters.surrogate_steps, 2);
+        assert_eq!(driver.counters.exact_evals, node.history.len());
+        assert_eq!(driver.counters.one_pass_accepts, 0);
+        assert_eq!(driver.counters.exact_fallbacks, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn small_exact_correction_keeps_the_sampled_voltage_and_state() -> Result<()> {
+        let mut node = WeakNode {
+            oracle: |v| Ok(dc_stamp(1e-12 * (v + 0.5 - 1e-7), 1e-12)),
+            history: vec![],
+            saved: 0,
+        };
+        let mut driver = SurrogateNewtonDriver::new(2, 1)?;
+        let (x, state) = driver.solve(&mut node, &[0.])?;
+        assert_eq!(x, [-0.5]);
+        assert_eq!(state, x[0]);
+        assert_eq!(node.history, x);
+        assert_eq!(driver.counters.exact_evals, 1);
+        assert_eq!(driver.counters.one_pass_accepts, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_prediction_restores_history_and_full_seed_budget() -> Result<()> {
+        fn check(
+            negative: impl Fn(f64) -> Result<Linearization>,
+            failed_evals: usize,
+        ) -> Result<()> {
+            let mut node = WeakNode {
+                oracle: |v| {
+                    if v < 0. {
+                        negative(v)
+                    } else {
+                        Ok(dc_stamp(1e-12 * v, 1e-12))
+                    }
+                },
+                history: vec![1.],
+                saved: 0,
+            };
+            // From 2 V, exact Newton needs the full three probes to certify 0 V.
+            let mut driver = SurrogateNewtonDriver::new(2, 3)?;
+            let (x, state) = driver.solve(&mut node, &[2.])?;
+            assert_eq!(x, [0.]);
+            assert_eq!(state, 0.);
+            assert_eq!(node.history, [1., 2., 0., 0.]);
+            assert_eq!(driver.counters.exact_evals, failed_evals + 3);
+            assert_eq!(driver.counters.one_pass_accepts, 0);
+            assert_eq!(driver.counters.exact_fallbacks, 1);
+            Ok(())
+        }
+
+        check(|_| Err(error("bad bias")), 1)?;
+        check(|_| Ok(dc_stamp(f64::NAN, 1e-12)), 1)?;
+        check(|v| Ok(dc_stamp(1e-12 * v, 0.)), 1)?;
+        // R = -v² below zero halves the negative iterate on each exact step.
+        check(|v| Ok(dc_stamp(-v * v, -2. * v)), 3)
     }
 
     #[test]
@@ -966,10 +1112,12 @@ mod tests {
         }
         assert_eq!(driver.counters.exact_fallbacks, 4);
         assert_eq!(driver.counters.one_pass_accepts, 1);
-        let mut short = SurrogateNewtonDriver::new(3, 1)?;
         system.vetoes = usize::MAX;
-        assert!(short.solve(&mut system, &[0.5]).is_err());
-        assert_eq!(short.counters.exact_evals, 1);
+        for (steps, attempts) in [(0, 1), (3, 2)] {
+            let mut short = SurrogateNewtonDriver::new(steps, 1)?;
+            assert!(short.solve(&mut system, &[0.5]).is_err());
+            assert_eq!(short.counters.exact_evals, attempts);
+        }
         system.target = f64::NAN;
         assert!(driver.solve(&mut system, &[0.5]).is_err());
         assert!(SurrogateNewtonDriver::new(1, 3).is_err());
@@ -1085,9 +1233,15 @@ int main(int argc, char **argv) {
         for (int i=0;i<STATES;i++) state[i]=i;
     }
     const int pin[]={0,1,2,3,0,2,1,1,3,3,3}, col[]={1,0,-1,2};
-    double previous[16][STATES]={0}, request[6];
+    double previous[16][STATES]={0}, saved[16][STATES]={0}, request[6];
     while (fread(request,sizeof request,1,stdin)==1) {
         int p=request[0], n=request[4], slot=request[5];
+        // Zero samples save or restore the limiter bank without calling BSIM4.
+        if (n==0) {
+            if (p) memcpy(previous,saved,sizeof previous);
+            else memcpy(saved,previous,sizeof previous);
+            continue;
+        }
         assert((p==0 || p==1) && n>0 && slot>=-1 && slot<16);
         double sign=p ? -1. : 1., v[PINS], out[26]={0};
         Result r;
@@ -1185,6 +1339,16 @@ int main(int argc, char **argv) {
             }
         }
 
+        fn request(&mut self, words: [f64; 6]) {
+            let request = words.map(f64::to_ne_bytes);
+            self.child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(request.as_flattened())
+                .unwrap();
+        }
+
         fn sample(
             &mut self,
             p: usize,
@@ -1192,13 +1356,7 @@ int main(int argc, char **argv) {
             n: usize,
             slot: i32,
         ) -> (DevicePoint, f64, bool) {
-            let request = [p as f64, g, d, b, n as f64, f64::from(slot)].map(f64::to_ne_bytes);
-            self.child
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write_all(request.as_flattened())
-                .unwrap();
+            self.request([p as f64, g, d, b, n as f64, f64::from(slot)]);
             let mut bytes = [[0; 8]; 26];
             self.child
                 .stdout
@@ -1406,6 +1564,15 @@ int main(int argc, char **argv) {
 
     impl NewtonSystem for Chain<'_> {
         type State = Endpoint;
+
+        fn save_trial(&mut self) {
+            self.devices.request([0.; 6]);
+        }
+
+        fn restore_trial(&mut self) {
+            self.devices.request([1., 0., 0., 0., 0., 0.]);
+        }
+
         fn surrogate(&self, x: &[f64]) -> Option<Linearization> {
             stamp(x, self.input, self.k, &self.history, |i, bias| {
                 Some((self.tables[i % 2].eval(bias)?, false))
@@ -1507,6 +1674,7 @@ int main(int argc, char **argv) {
         assert!(
             trace.iter().any(|x| x[STAGES - 1] > 1.7) && trace.iter().any(|x| x[STAGES - 1] < 0.1)
         );
+        assert!(fast.one_pass_accepts * 10 > STEPS * 9, "{fast:?}");
         assert!(max_mv < 0.005);
         assert!(reduction >= 2.2 && overall >= 2.2);
         for (p, t) in table.iter_mut().enumerate() {
