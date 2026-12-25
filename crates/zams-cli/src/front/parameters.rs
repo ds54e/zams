@@ -150,6 +150,33 @@ impl Literals {
     }
 }
 
+// Option expressions can need the declarations before the literal environment
+// is installed. Keep bare flags, numeric literals and keyword settings fast.
+fn literal_options(line: &SpiceLine, args: &str) -> Option<()> {
+    let mut literal = true;
+    visit_options(line, &comma_fields(args).ok()?, |key, _, fields| {
+        literal &= match fields {
+            [_] => true,
+            [_, "=", value] | [_, value] => {
+                let keyword = matches!(
+                    key.as_str(),
+                    "method"
+                        | "errpreset"
+                        | "switch"
+                        | "parhier"
+                        | "savecurrents"
+                        | "trannoise_flicker"
+                );
+                (keyword && identifier(value)) || crate::expr::scalar(value).is_ok()
+            }
+            _ => false,
+        };
+        Ok(())
+    })
+    .ok()?;
+    literal.then_some(())
+}
+
 // Large corner tables commonly consist entirely of independent decimal
 // literals. Bind these once, without constructing an expression, origin and
 // dependency graph for every coefficient. Keep overlays, guards and sweep
@@ -175,6 +202,7 @@ pub(super) fn literal_table(cards: &Cards) -> Option<Arc<Env>> {
         }
         match lowercase(cmd).as_ref() {
             ".step" | ".alter" | ".temp" | ".if" | ".func" | ".control" => return None,
+            ".option" | ".options" => literal_options(line, args)?,
             ".subckt" => depth += 1,
             ".ends" => depth = depth.checked_sub(1)?,
             ".param" if depth == 0 => {
@@ -379,11 +407,12 @@ mod tests {
         for n in 0..256 {
             write!(table, " coefficient_{n} = {n}.125")?;
         }
-        table.push_str(" signed=-0 coefficient_1=1.0000000000000002");
-        let deck = |table: &str| Cards {
+        table.push_str(" signed=-0 coefficient_1=1.0000000000000002 t0=42");
+        let deck = |table: &str, options: &str| Cards {
             lines: [
                 table,
-                ".options scale=1 temp=27",
+                ".options scale=1",
+                options,
                 ".subckt cell p coefficient_2=9",
                 "R1 p 0 {coefficient_1+coefficient_2}",
                 ".ends",
@@ -398,8 +427,8 @@ mod tests {
             .collect(),
             ..Default::default()
         };
-        let fast = deck(&table);
-        let ordinary = deck(&table.replace("255.125", "{255.125}"));
+        let fast = deck(&table, ".options temp=27");
+        let ordinary = deck(&table.replace("255.125", "{255.125}"), ".options temp=27");
         assert!(literal_table(&fast).is_some());
         assert!(literal_table(&ordinary).is_none());
         let bind = |input: &Cards| -> Result<_> {
@@ -415,6 +444,29 @@ mod tests {
             Ok((params, args))
         };
         assert_eq!(bind(&fast)?, bind(&ordinary)?);
+        for options in [
+            ".options abstol=1e-12",
+            ".option method=gear, gmin=1p savecurrents",
+        ] {
+            assert!(literal_table(&deck(&table, options)).is_some(), "{options}");
+        }
+        assert!(literal_table(&deck(&table, ".option tnom={t0}")).is_none());
+        for (options, expected) in [
+            (".options temp={t0}", 42.),
+            (".OpTiOn abstol=1e-12, TEMP = t0", 42.),
+            (".option temp=1 + t0", 43.),
+        ] {
+            let input = deck(&table, options);
+            let parsed = Template::new(&input, 0)?
+                .elaborate(0, &mut BTreeSet::new())?
+                .0;
+            assert_eq!(
+                parsed.options["temp"].parse::<f64>()?,
+                expected,
+                "{options}"
+            );
+            assert!(literal_table(&input).is_none(), "{options}");
+        }
         Ok(())
     }
 }
