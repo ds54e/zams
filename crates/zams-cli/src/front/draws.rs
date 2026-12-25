@@ -81,12 +81,24 @@ impl<'a> DrawKey<'a> {
             .instances
             .entry(scope.path.clone())
             .or_insert_with(|| (cell.into(), scope.multiplier));
+        // An override that draws its own variation replaces the default
+        // draw rather than shadowing it.
         for name in scope.overrides.keys() {
-            if defaults
-                .get(name)
-                .is_some_and(|rhs| super::statistical_expression(rhs))
+            if !scope.statistical_args.contains(name)
+                && defaults
+                    .get(name)
+                    .is_some_and(|rhs| super::statistical_expression(rhs))
             {
                 audit.shadowed.insert((scope.path.clone(), name.clone()));
+            }
+        }
+    }
+
+    // Passives fold a local m into their value before the check sees them.
+    pub(super) fn audit_copies(self, element: &str, m: f64) {
+        if let Some(audit) = self.1.and_then(|ledger| ledger.audit.as_ref()) {
+            if m != 1. {
+                audit.borrow_mut().copies.insert(element.into(), m);
             }
         }
     }
@@ -138,6 +150,8 @@ pub(crate) struct ScopeAudit {
     pub instances: BTreeMap<String, (String, f64)>,
     pub shadowed: std::collections::BTreeSet<(String, String)>,
     pub statistics: BTreeMap<u64, String>,
+    /// Local multipliers already folded into passive element values.
+    pub copies: BTreeMap<String, f64>,
 }
 
 /// Owned by one elaboration. All references to a sampled parameter see the

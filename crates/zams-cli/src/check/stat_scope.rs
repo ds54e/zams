@@ -122,6 +122,17 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
                         "{owner} m={m} collapses parallel copies into one mismatch draw"
                     ));
                 }
+                // An element multiplier collapses its parallel copies just
+                // like an instance multiplier does.
+                if let Some((name, m)) = changed.iter().find_map(|&name| {
+                    let m = elements.get(name).map_or(1., Device::copies)
+                        * scopes.copies.get(name).unwrap_or(&1.);
+                    (m > 1.).then_some((name, m))
+                }) {
+                    row.reason = Some(format!(
+                        "{name} m={m} collapses parallel copies into one mismatch draw"
+                    ));
+                }
                 if sites.edges.iter().any(|(&(a, b), &cc)| {
                     a == key
                         && cc == 1.
@@ -133,7 +144,8 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
                     ));
                 }
             }
-            if let Some(reason) = sibling_error(kind, &scopes.instances, &elements, &changed) {
+            if let Some(reason) = sibling_error(kind, owner, &scopes.instances, &elements, &changed)
+            {
                 row.reason = Some(reason);
             }
         }
@@ -240,6 +252,25 @@ enum Device<'a> {
     Extra(&'a crate::devices::Extra),
 }
 
+impl Device<'_> {
+    // Passives keep a local m as a trailing argument pair. Sources and
+    // semiconductors carry it as the element multiplier instead.
+    fn copies(&self) -> f64 {
+        match self {
+            Device::Primitive(args, multiplier, ..) => {
+                multiplier
+                    * args
+                        .windows(2)
+                        .filter(|w| w[0].eq_ignore_ascii_case("m"))
+                        .filter_map(|w| w[1].parse::<f64>().ok())
+                        .product::<f64>()
+            }
+            Device::Extra(crate::devices::Extra::Mos1(_, mos, ..)) => mos.multiplier,
+            Device::Extra(_) => 1.,
+        }
+    }
+}
+
 fn devices(deck: &LoadedDeck) -> BTreeMap<&str, Device<'_>> {
     use crate::devices::Extra;
     let mut result = BTreeMap::new();
@@ -266,9 +297,12 @@ fn devices(deck: &LoadedDeck) -> BTreeMap<&str, Device<'_>> {
 }
 
 // A process coordinate should move corresponding elements together. An
-// instance mismatch coordinate must not move its sibling's copy as well.
+// instance mismatch coordinate must not move its sibling's copy as well,
+// unless both copies live inside the instance that owns the draw: a local
+// draw passed down to two children is a deliberate shared value.
 fn sibling_error(
     kind: &str,
+    owner: &str,
     instances: &BTreeMap<String, (String, f64)>,
     elements: &BTreeMap<&str, Device<'_>>,
     changed: &BTreeSet<&str>,
@@ -298,7 +332,10 @@ fn sibling_error(
                         "process draw reaches {name} but is shadowed at {target}"
                     ));
                 }
-                if kind == "mismatch" && shared {
+                let inside = |p: &str| {
+                    !owner.is_empty() && p.strip_prefix(owner).is_some_and(|r| r.starts_with('.'))
+                };
+                if kind == "mismatch" && shared && !(inside(path) && inside(peer)) {
                     return Some(format!("mismatch draw shared by {name} and {target}"));
                 }
             }
@@ -321,8 +358,25 @@ fn nested_siblings_use_the_same_parent_and_cell() {
         .collect();
     let both = BTreeSet::from(["p.a.r", "p.b.r"]);
     let one = BTreeSet::from(["p.a.r"]);
-    assert!(sibling_error("process", &instances, &elements, &both).is_none());
-    assert!(sibling_error("process", &instances, &elements, &one).is_some());
-    assert!(sibling_error("mismatch", &instances, &elements, &both).is_some());
-    assert!(sibling_error("mismatch", &instances, &elements, &one).is_none());
+    assert!(sibling_error("process", "", &instances, &elements, &both).is_none());
+    assert!(sibling_error("process", "", &instances, &elements, &one).is_some());
+    assert!(sibling_error("mismatch", "", &instances, &elements, &both).is_some());
+    assert!(sibling_error("mismatch", "", &instances, &elements, &one).is_none());
+}
+
+#[test]
+fn owner_local_mismatch_may_reach_both_children() {
+    let instances = BTreeMap::from([
+        ("p".into(), ("top".into(), 1.)),
+        ("p.a".into(), ("pair".into(), 1.)),
+        ("p.b".into(), ("pair".into(), 1.)),
+    ]);
+    let elements = ["p.a.r", "p.b.r"]
+        .map(|name| (name, Device::Primitive(&[], 1., None, None)))
+        .into_iter()
+        .collect();
+    let both = BTreeSet::from(["p.a.r", "p.b.r"]);
+    assert!(sibling_error("mismatch", "p", &instances, &elements, &both).is_none());
+    assert!(sibling_error("mismatch", "p.a", &instances, &elements, &both).is_some());
+    assert!(sibling_error("mismatch", "", &instances, &elements, &both).is_some());
 }

@@ -6636,6 +6636,8 @@ struct Scope {
     pin_owners: BTreeMap<String, ScopedName>,
     env: ScopedEnv,
     overrides: Env,
+    // Instance arguments that are themselves statistical expressions.
+    statistical_args: BTreeSet<String>,
     deferred_args: BTreeSet<String>,
     // A selected .param or include in the child can still declare these.
     alter_targets: BTreeSet<String>,
@@ -8488,6 +8490,7 @@ impl<'a> Expansion<'a> {
             }
             (nominal, factor, m, tc1, tc2)
         };
+        seed.audit_copies(&scope.name(&cmd), m);
         let terminals = || -> Result<[String; 2]> {
             terminal_fields(&pins.join(" "))
                 .map(|s| scope.node(s, &self.globals))
@@ -10672,6 +10675,7 @@ impl<'a> Expansion<'a> {
                         continue;
                     }
                     let mut overrides = Env::new();
+                    let mut statistical_args = BTreeSet::new();
                     let mut pending_m = None;
                     let mut process_args = BTreeMap::new();
                     let mut deferred_args = BTreeSet::new();
@@ -10696,6 +10700,9 @@ impl<'a> Expansion<'a> {
                                     process_args.insert(name.clone(), source);
                                 }
                                 overrides.insert(name.clone(), arg.value);
+                                if statistical_expression(&defs[name].1) {
+                                    statistical_args.insert(name.clone());
+                                }
                             }
                             Err(_) if self.collecting_temperature => {
                                 deferred_args.insert(name.clone());
@@ -10782,6 +10789,7 @@ impl<'a> Expansion<'a> {
                         instances: Default::default(),
                         env: scope.env.child(),
                         overrides,
+                        statistical_args,
                         deferred_args,
                         alter_targets,
                         tnom: nominal_scope.tnom,

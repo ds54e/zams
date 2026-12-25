@@ -817,3 +817,62 @@ fn stat_scope_preserves_positional_scope_and_classifies_errors() {
     dir.write("broken.sp", "invalid\nR1 x 0 {unknown}\n.end\n");
     dir.check(&["scope", "broken.sp", "--json"], 3);
 }
+
+#[test]
+fn stat_scope_allows_owner_local_mismatch_in_a_differential_pair() {
+    let dir = Fixture::new();
+    dir.write(
+        "diff.sp",
+        "diff
+.subckt leaf p params: d=0
+r1 p 0 {1000+d}
+.ends
+.subckt pair a b params: dv=agauss(0,1,1)
+xp a leaf d={dv}
+xn b leaf d={-dv}
+.ends
+x1 a b pair
+.end
+",
+    );
+    let text = dir.check(&["scope", "diff.sp"], 0);
+    assert!(text.contains("x1.xn.r1, x1.xp.r1"), "{text}");
+}
+
+#[test]
+fn stat_scope_rejects_element_multiplier_on_a_mismatch_draw() {
+    let dir = Fixture::new();
+    let cell = "elem
+.subckt cell p params: delta=agauss(0,1,1)
+r1 p 0 {1000+delta} m=4
+.ends
+xa a cell
+xb b cell
+.end
+";
+    dir.write("elem.sp", cell);
+    let text = dir.check(&["scope", "elem.sp"], 1);
+    assert!(text.contains("xa.r1 m=4 collapses"), "{text}");
+    dir.write("single.sp", &cell.replace(" m=4", ""));
+    dir.check(&["scope", "single.sp"], 0);
+    dir.check(&["scope", "elem.sp", "--variation", "process"], 0);
+}
+
+#[test]
+fn stat_scope_accepts_statistical_override_of_a_statistical_default() {
+    let dir = Fixture::new();
+    dir.write(
+        "redraw.sp",
+        "pair
+.param shared=agauss(1000,10,1)
+.subckt cell p params: delta=agauss(0,1,1)
+r1 p 0 {shared+delta}
+.ends
+xa a cell
+xb b cell delta={agauss(0,2,1)}
+.end
+",
+    );
+    let text = dir.check(&["scope", "redraw.sp"], 0);
+    assert!(!text.contains("shadowed"), "{text}");
+}
