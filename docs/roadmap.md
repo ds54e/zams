@@ -138,27 +138,39 @@ trajectory hashes match v0.37.0. See the [release notes](../.github/release-note
 - Indexed protected-node lookup, shared leaf definitions and overlapping frontend work cut SAR startup time by 43%.
 - A portable host monitor checks power domains, brownouts and resets across all five co-simulation backends. SKY130 gate-level power pins require a live canary response.
 
-## v0.39.0
+## Release v0.39.0
 
-Scope remains open. The priorities below guide selection for the next release.
+The [five-conversion SAR ADC measurements](benchmarks.md#v0390-sky130-11-bit-sar-adc)
+show 6.7% lower Full-RC and 6.4% lower C-only wall times for `mx`, with
+11% and 16% lower waveform RMSE. The two `ax` trajectory hashes match
+v0.38.0. See the [release notes](../.github/release-notes/v0.39.0.md).
+
+- Adaptive `mx` damps balanced capacitor crossings and retains retries for large errors.
+- Compact LU speeds up root updates. Sparse LU shares symbolic plans between workers.
+- Cold DC reuses the resistive interior factor on large RC meshes.
+- [RFIC studies](schemas.md#rfic-study-plans) grade two-port and power amplifier tests across corners.
+- [Frozen-state loop stability](schemas.md#frozen-state-loop-stability) checks Tian margins and closed-loop poles at settled transient times.
+
+## v0.40.0
+
+The next step is to evaluate live integration of three experimental solver
+features. Clock windows can capture restart state without modifying the
+running solver. An exact Newton correction checks each surrogate prediction.
+Nine-node BSIM4 devices can share one dormancy decision across internal
+and terminal rows. Integration depends on the [accuracy and timing checks](#under-evaluation).
 
 ## Other planned work
 
-Two tracks proceed in this order, interleaving solver acceleration (Track 1)
-with design workflows (Track 2). Promotion depends on measured accuracy and
-end-to-end performance.
+Solver and design workflow priorities include the following.
 
-1. Track 1: surrogate-steered Newton, checked against exact full-model residuals.
-2. Track 2: SG13G2 RFIC and PA studies.
-3. Track 1: shared immutable `k`-cache and reduced-Newton window restart.
-4. Track 2: frozen-state `stb` snapshots.
-5. Track 1: parallel multi-conversion ADC transients.
-6. Track 2: isolation, hysteresis and four-state supplies in co-simulation.
-7. Track 1: certificate-gated dormancy for inactive blocks.
-8. Track 2: co-simulation AC/`stb` snapshots.
-9. Track 1: shared-tape corner and Monte Carlo runs.
-10. Track 2: deck-driven centering.
-11. Track 2: demand-gated `jω` reduction, ROM export and iterative AMG-PCG.
+1. Share immutable `k`-cache entries across clock windows.
+2. Run multi-conversion ADC transients in parallel.
+3. Model isolation, hysteresis and four-state supplies in co-simulation.
+4. Extend certified dormancy to inactive blocks.
+5. Add AC and `stb` snapshots to co-simulation.
+6. Share execution tapes across corners and Monte Carlo trials.
+7. Support deck-driven centering.
+8. Evaluate demand-gated `jω` reduction, ROM export and iterative AMG-PCG.
 
 ## Under evaluation
 

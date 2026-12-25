@@ -2,6 +2,14 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.39.0] - 2026-12-26
+
+- **SKY130 11-bit SAR ADC.** Fewer ringing retries and less work per transient step cut `mx` wall time by 6.7% on Full-RC (28.02 s, 19.46× ngspice-47) and 6.4% on C-only (18.35 s, 19.60×). Waveform RMSE fell by 11% and 16%, respectively. Both `ax` trajectories match v0.38.0 at 0 ULP. See the [five-conversion results](docs/benchmarks.md#v0390-sky130-11-bit-sar-adc).
+- **Sparse LU and cold DC.** A compact LU root kernel cuts refactor time by 17.5% for `ax` and 12.6% for `mx`. Workers share symbolic plans and specialize solves for blocks of order 1–4. Reusing the resistive interior factor sped up cold DC by 76.3×–95.4× on 3D RC meshes with about 35,000 nodes.
+- **RFIC studies.** [`zams study rfic`](docs/schemas.md#rfic-study-plans) grades gain, noise, stability, compression, IP3 and power amplifier efficiency across process, voltage and temperature corners. Examples cover SG13G2 HBT and CMOS devices.
+- **Loop stability.** [`zams sim --stbtimes`](docs/schemas.md#frozen-state-loop-stability) measures Tian loop gain at settled transient states and checks for closed-loop right-half-plane poles.
+- **Experimental solver work.** Clock windows can restart reduced Newton without changing the live state during capture. Exact Newton corrections validate surrogate predictions, and KCL error bounds govern dormancy for nine-node BSIM4 devices. See the [release notes](.github/release-notes/v0.39.0.md) for scope and limits.
+
 ## [0.38.0] - 2026-12-26
 
 - **Five-conversion SAR ADC benchmarks.** With 8 threads on AWS EC2 `c8a.2xlarge`, median wall times fell by 6.6% to about 11% from v0.37.0. Full-RC takes 65.24 s (`ax`, 8.36×) and 30.02 s (`mx`, 18.17×). C-only takes 45.79 s (`ax`, 7.85×) and 19.60 s (`mx`, 18.34×). Both presets match all five codes on each extraction. See the [cached ngspice-47 baselines and waveform errors](docs/benchmarks.md#v0380-sky130-11-bit-sar-adc).

@@ -1,7 +1,7 @@
-# Zams v0.38.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.39.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.38.0
+zams 0.39.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -1479,6 +1479,44 @@ Usage: zams study corner --netlist FILE --analysis dc|ac|tran [--probe EXPR]
     [--beta 3] [--seed 0] [--threads N] [--out corner.json]
 Use --beta for the WCC sphere radius. WCD confirms each spec with 4096 independent IS trials.
 Supports the corner, temperature, parameter and variation options of study mc.
+
+=== zams study rfic --help (exit=0) ===
+Usage: zams study rfic PLAN.json [--threads N] [--osdi FILE] [--json] [-o FILE.json]
+Run a zams.rfic/1 plan on DC-biased two-port decks, including SG13G2 HBT and CMOS.
+For example
+{"schema":"zams.rfic/1","corners":[{"name":"tt","temp_c":27,"set":{"vdd":1.2}}],
+ "tests":[{"name":"rx","kind":"lna","netlist":"lna.sp","frequencies_hz":["1g","2g"],
+           "limits":{"min_gain_db":8,"max_nf_db":4,"min_stable":1}},
+          {"name":"tx","kind":"linearity","netlist":"pa.sp","f1_hz":"1g",
+           "p1db":true,"f2_hz":"1.01g","start_dbm":-50,"stop_dbm":0,"step_db":2},
+          {"name":"tuner","kind":"pa","netlist":"pa.sp","f1_hz":"1g",
+           "supply":"Vdd","pin_dbm":-10,"loads_ohm":[[50,0],[35,10]],
+           "limits":{"min_pae_pct":10,"min_efficiency_pct":15}}]}
+Try crates/zams-cli/tests/rfic/native.json offline. For sg13g2.json, place the
+trusted SG13G2 bundle at bundle/ beside the plan. Plan paths are relative to PLAN.
+Each corner needs a name. Optional include (SPICE corner file), temp_c and set
+(parameter overrides) apply to all its tests. Omit corners for nominal deck bias.
+Use trusted libraries only. Supply osdi as a list of paths in PLAN or repeat --osdi.
+P1 drives P2. rs_ohm and rl_ohm default to deck references. HB defaults to 9 harmonics.
+LNA reports matched gain and NF (290 K), k, b1f, delta_mag, mu, mu_prime and stable
+(K > 1 and B1f > 0, or both reflection magnitudes below one for unilateral devices).
+Linearity measures P1dB and per-tone PAC IP3 (F1 side). Set p1db and/or f2_hz.
+Use engine "hb" (default, harmonics 1..31) or "shooting" (samples 20..65536,
+default 64, verified again at double density). PA always uses HB.
+Default sweep -50..20 dBm by 3. Grade input_p1db_dbm, output_p1db_dbm, iip3_dbm,
+oip3_dbm or gain_db. PA uses the available input power and an open tuner at DC.
+Provide a DC return path and the collector/drain voltage supply. Use loads_ohm or
+gamma as [real,imag] pairs with R > 0 or |Gamma| < 1 (default matched). loads_ohm
+uses a series RLC load with XL=R+max(X,0) and |XC|=R+max(-X,0) at F1. gamma uses
+the rf harmonic tuner with optional harmonic_loads. If a complex tuner cannot
+establish Floquet stability, use a physical impedance sweep with loads_ohm.
+pae_pct uses accepted input and net DC, pae_available_pct uses available input,
+efficiency_pct uses fundamental output divided by the named supply's DC power.
+Use min_ or max_ before a metric to check an inclusive limit at every row and corner.
+For example, require min_stable=1 to grade unconditional small-signal stability.
+Use --json for a preview (20 rows per table) or -o FILE.json for complete tables.
+--threads distributes corner/test pairs. Each solve uses one worker.
+Exit 1 on failed limits, 3 on bad input and 5 for unresolved measurements.
 
 === zams dc --gm-id --help (exit=0) ===
 Usage: zams dc --gm-id --netlist FILE [OPTIONS]

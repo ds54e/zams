@@ -376,6 +376,76 @@ snapshot gives `ACTIMES_UNSETTLED` and exit 5. A settlement result of
 `PASS` describes the snapshots only. Inspect the top-level `checks` and
 `exit_code` for binding deck assertions, which exit 1 on violation.
 
+## Frozen-state loop stability
+
+This three-pole loop settles after a change in reference current. Check
+the loop at two times after the ramp.
+
+```sh
+cat > loop.sp <<'SPICE'
+Buffered three-pole regulator
+Iref 0 p PWL(0 0 1u 0 2u 1m)
+Vprobe p n 0
+Rp p 0 1k
+Rn n 0 1k
+Gx 0 x n 0 1m
+Rx x 0 1k
+Cx x 0 1n
+Gy 0 y x 0 1m
+Ry y 0 1k
+Cy y 0 1n
+Gz 0 z y 0 1m
+Rz z 0 1k
+Cz z 0 1n
+Greturn p 0 z 0 8m
+.tran 100n 300u
+.stb Vprobe dec 17 100 10meg
+.end
+SPICE
+zams sim --netlist loop.sp --stbtimes 250u,300u --threads 4 --json
+```
+
+Expect a gain margin of about 6.02 dB and zero right-half-plane poles
+at both times. For your own deck, include `.tran` and a single-probe
+`.stb` sweep. Insert a zero-volt source in series with the loop. Use
+`--probe NAME` to override the source named on the `.stb` card.
+The [AC snapshot time limits and settlement checks](#frozen-state-ac-snapshots)
+apply. Run `--actimes` and `--stbtimes` separately.
+
+Read `summary.stbtimes.snapshots[]` for each requested time. A settled
+snapshot can report Tian loop gain, gain and phase margins, and the number
+of closed-loop right-half-plane poles (`stb.rhp_poles`). A growing mode
+can fail the check even with a positive phase margin at the probe.
+Instability exits 1. An unsettled state has `"stb": null` and leaves later
+snapshots available. Unsettled states and unresolved stability give
+exit 5. Check `status` and `reason_code` at each time.
+
+## RFIC study plans
+
+Run the [native two-port example](../crates/zams-cli/tests/rfic/native.json)
+from the repository root without a PDK.
+
+```sh
+zams study rfic crates/zams-cli/tests/rfic/native.json --threads 4 --json
+```
+
+A `zams.rfic/1` plan lists named `tests` and optional `corners`. Each
+corner can specify an `include`, `temp_c` and parameter overrides in `set`.
+Paths are relative to the plan file. For the [SG13G2 HBT example](../crates/zams-cli/tests/rfic/sg13g2.json),
+place the trusted model bundle at `bundle/` beside the plan. Use
+`zams study rfic --help` for the available metrics and load conventions.
+
+| Test kind | Inputs | Measurements |
+| --- | --- | --- |
+| `lna` | `frequencies_hz` | Matched gain, noise figure and small-signal stability |
+| `linearity` | `f1_hz`, plus `p1db` or `f2_hz` or both | Compression and third-order intercepts |
+| `pa` | `f1_hz`, `pin_dbm`, `supply` and optional `loads_ohm` or `gamma` | Output power, supply efficiency and power-added efficiency |
+
+Use inclusive `min_` and `max_` limits such as `"min_gain_db": 7`. Zams
+checks every row at every corner, even beyond the 20-row JSON preview.
+Use `-o FILE.json` for full tables. A failed limit exits 1. Unresolved
+measurements, including a sweep that misses the 1 dB crossing, exit 5.
+
 ## Small-signal summaries
 
 `ac --xf --psrr VDD,VP,VN` and `ac --xf --cmrr VP,VN` combine unit gains
