@@ -968,8 +968,23 @@ impl RingingRows {
         cache.as_mut().unwrap()
     }
 
-    fn any_turn(&self, mut suspect: impl FnMut(usize) -> bool) -> bool {
-        let candidates = &self.candidates;
+    fn active_turn(&self, c: &Circuit, mut suspect: impl FnMut(usize) -> bool) -> bool {
+        // Only spans visited by screened_midpoint can have turn flags.
+        if let Some(spans) = c.active_spans() {
+            crate::circuit::active_ranges(spans, 0, self.candidates.len()).any(|r| {
+                let start = r.start;
+                Self::scan_turns(&self.candidates[r], |i| suspect(start + i))
+            })
+        } else {
+            self.any_turn(suspect)
+        }
+    }
+
+    fn any_turn(&self, suspect: impl FnMut(usize) -> bool) -> bool {
+        Self::scan_turns(&self.candidates, suspect)
+    }
+
+    fn scan_turns(candidates: &[u8], mut suspect: impl FnMut(usize) -> bool) -> bool {
         // One bit per byte. Skip eight quiet rows at once, in mesh order.
         let (blocks, tail) = candidates.as_chunks::<8>();
         for (j, block) in blocks.iter().enumerate() {
@@ -1068,7 +1083,10 @@ impl<const N: usize> HistoryRing<N> {
 struct HistoryTolerances {
     topology: Arc<()>,
     atol: f64,
-    entries: Vec<HistoryTolerance>,
+    // The row capacitance is consumed at bind time. Stream the row
+    // index with its tolerance instead of rereading the optional value.
+    rows: Vec<(usize, HistoryTolerance)>,
+    caps: Vec<HistoryTolerance>,
 }
 
 #[derive(Debug)]
@@ -1227,7 +1245,7 @@ impl TrialScratch {
     }
 
     fn recycle_trial(&mut self, c: &Circuit, config: &Config, stage: Vec<f64>, last: Vec<f64>) {
-        c.recycle_solution(last);
+        c.recycle_endpoint(last);
         self.recycle_stage(c, config, stage);
     }
 }
@@ -3127,6 +3145,7 @@ impl Simulator {
             };
             factor * h * h
         };
+        #[inline(always)]
         move |i, [last, start], tolerance, [d1, dd1]| {
             let d0 = inv_h(last - start);
             let dd0 = inv_h01(d0 - d1);
@@ -3427,7 +3446,7 @@ impl Simulator {
             suspect(i)
         };
         let found = if plan.prepared {
-            plan.any_turn(screen)
+            plan.active_turn(c, screen)
         } else {
             !all_rows(plan.rows.len(), self.config.osdi_workers, |j| {
                 !suspect(plan.rows[j])
@@ -3523,7 +3542,7 @@ impl Simulator {
                 !diagnose && (crossing || defect)
             };
             if plan.prepared {
-                plan.any_turn(|i| screen(i) && inspect(i));
+                plan.active_turn(c, |i| screen(i) && inspect(i));
             } else {
                 plan.rows.iter().copied().any(|i| suspect(i) && inspect(i));
             }
@@ -3664,7 +3683,7 @@ impl Simulator {
                 false
             };
             let reject = if plan.prepared {
-                plan.any_turn(|i| screen(i) && retry(i))
+                plan.active_turn(c, |i| screen(i) && retry(i))
             } else {
                 plan.rows.iter().copied().any(|i| suspect(i) && retry(i))
             };
@@ -3978,7 +3997,7 @@ impl Simulator {
             false
         };
         if plan.prepared {
-            plan.any_turn(inspect);
+            plan.active_turn(c, inspect);
         } else {
             plan.decay.iter().copied().any(&mut inspect);
         }
@@ -4346,15 +4365,22 @@ impl Simulator {
         let workers = self.config.osdi_workers;
         history.resize(self.x.len(), 0.);
         guess.resize(self.x.len(), 0.);
+        // Long gaps in the modal layout can leave only a handful of full
+        // chunks with live equations. Subdivide those jobs across the pool.
+        let grain = if self.circuit.active_spans().is_some() && workers > 1 {
+            CHUNK_ROWS / 2
+        } else {
+            CHUNK_ROWS
+        };
         let predict = quadratic.then(|| self.reduced_predictor(dt, h)).flatten();
         if let Some(predict) = predict {
-            ranges.resize_with(history.len().div_ceil(CHUNK_ROWS), || None);
+            ranges.resize_with(history.len().div_ceil(grain), || None);
             let jobs = history
-                .chunks_mut(CHUNK_ROWS)
-                .zip(guess.chunks_mut(CHUNK_ROWS))
+                .chunks_mut(grain)
+                .zip(guess.chunks_mut(grain))
                 .zip(ranges.iter_mut());
             parallel_indexed_jobs(jobs, workers, |chunk, ((r, g), range)| {
-                *range = self.predict_rows(chunk * CHUNK_ROWS, r, g, &rhs, &predict);
+                *range = self.predict_rows(chunk * grain, r, g, &rhs, &predict);
                 Ok(())
             })?;
             let range = ranges
@@ -4372,10 +4398,10 @@ impl Simulator {
             .circuit
             .extrapolation_ratio(dt / h, |i| self.x[i] - previous.x[i]);
         let jobs = history
-            .chunks_mut(2 * CHUNK_ROWS)
-            .zip(guess.chunks_mut(2 * CHUNK_ROWS));
+            .chunks_mut(2 * grain)
+            .zip(guess.chunks_mut(2 * grain));
         parallel_indexed_jobs(jobs, workers, |chunk, (r, g)| {
-            self.linear_prediction(chunk * 2 * CHUNK_ROWS, (r, g), &rhs, previous, ratio);
+            self.linear_prediction(chunk * 2 * grain, (r, g), &rhs, previous, ratio);
             Ok(())
         })
     }
@@ -4493,10 +4519,13 @@ impl Simulator {
                 };
                 if let Some(spans) = c.active_spans() {
                     // The public recycled midpoint may hold arbitrary rows.
-                    rows.fill(0.);
+                    let mut end = 0;
                     for r in crate::circuit::active_ranges(spans, base, rows.len()) {
+                        rows[end..r.start].fill(0.);
+                        end = r.end;
                         fill(base + r.start, &mut rows[r]);
                     }
+                    rows[end..].fill(0.);
                 } else {
                     fill(base, rows);
                 }
@@ -4540,11 +4569,14 @@ impl Simulator {
                     );
                 };
                 if let Some(spans) = c.active_spans() {
-                    rows.fill(0.);
+                    let mut end = 0;
                     for r in crate::circuit::active_ranges(spans, start, rows.len()) {
+                        rows[end..r.start].fill(0.);
+                        end = r.end;
                         let physical = r.start.min(flags.len())..r.end.min(flags.len());
                         fill(start + r.start, &mut rows[r], &mut flags[physical]);
                     }
+                    rows[end..].fill(0.);
                 } else {
                     fill(start, rows, flags);
                 }
@@ -5816,18 +5848,25 @@ impl Simulator {
                         _ => cache.insert(HistoryTolerances {
                             topology: c.topology.clone(),
                             atol,
-                            entries: plan
+                            rows: plan
                                 .rows
                                 .iter()
-                                .copied()
-                                .chain(plan.caps.iter().map(|&(_, _, cap, row)| (row, Some(cap))))
-                                .map(|(i, cap)| HistoryTolerance::new(c, i, cap, &self.config))
+                                .map(|&(i, cap)| {
+                                    (i, HistoryTolerance::new(c, i, cap, &self.config))
+                                })
+                                .collect(),
+                            caps: plan
+                                .caps
+                                .iter()
+                                .map(|&(_, _, cap, i)| {
+                                    HistoryTolerance::new(c, i, Some(cap), &self.config)
+                                })
                                 .collect(),
                         }),
                     };
                     // TRAL can repair the start charge alone, without
                     // returning a replacement for the two older samples.
-                    let entries = &tolerances.entries;
+                    let entries = split + plan.caps.len();
                     let cached = self.controller.charge_history.dd3_valid
                         && !restart
                         && repaired_history.is_none()
@@ -5836,13 +5875,13 @@ impl Simulator {
                             .as_ref()
                             .is_some_and(|start| Arc::ptr_eq(start, q))
                         && Arc::ptr_eq(&first, &sample.x)
-                        && scratch.accepted_dd3.len() == entries.len();
+                        && scratch.accepted_dd3.len() == entries;
                     let slots = |range: Range<usize>| {
-                        let rows = &plan.rows[range.start.min(split)..range.end.min(split)];
-                        let caps = &plan.caps
-                            [range.start.saturating_sub(split)..range.end.saturating_sub(split)];
-                        let (row_tol, cap_tol) = entries[range].split_at(rows.len());
-                        (rows.iter().zip(row_tol), caps.iter().zip(cap_tol))
+                        let rows = &tolerances.rows[range.start.min(split)..range.end.min(split)];
+                        let caps =
+                            range.start.saturating_sub(split)..range.end.saturating_sub(split);
+                        let branches = plan.caps[caps.clone()].iter().zip(&tolerances.caps[caps]);
+                        (rows.iter(), branches)
                     };
                     let charge = |x: &[f64], p, n, cap: f64| cap * (voltage(x, p) - voltage(x, n));
                     scratch.lte.history_mult = smooth_mx.then_some(MX_CHARGE_TRTOL_MULT);
@@ -5854,7 +5893,7 @@ impl Simulator {
                             let (rows, caps) = slots(range);
                             let (row_lag, cap_lag) = lag.split_at(rows.len());
                             rows.zip(row_lag)
-                                .map(|((&(i, _), tol), &d)| score(i, [qe[i], q[i]], tol, d))
+                                .map(|(&(i, ref tol), &d)| score(i, [qe[i], q[i]], tol, d))
                                 .chain(caps.zip(cap_lag).map(|((&(p, n, cap, row), tol), &d)| {
                                     let pair =
                                         [charge(&last, p, n, cap), charge(&first, p, n, cap)];
@@ -5863,7 +5902,7 @@ impl Simulator {
                         };
                         measure_stencil::<true, _>(
                             &mut scratch.lte,
-                            entries.len(),
+                            entries,
                             workers,
                             storage,
                             ports,
@@ -5874,7 +5913,7 @@ impl Simulator {
                         let lag = dd3_lag(restart, h1, h2);
                         let storage = |range| {
                             let (rows, caps) = slots(range);
-                            rows.map(|(&(i, _), tol)| {
+                            rows.map(|&(i, ref tol)| {
                                 score(i, [qe[i], q[i]], tol, lag(q[i], q1[i], q2[i]))
                             })
                             .chain(caps.map(
@@ -5888,7 +5927,7 @@ impl Simulator {
                         };
                         measure_stencil::<true, _>(
                             &mut scratch.lte,
-                            entries.len(),
+                            entries,
                             workers,
                             storage,
                             ports,
@@ -7310,7 +7349,7 @@ impl Simulator {
                 ),
                 method: step_method,
             };
-            self.circuit.recycle_solution(last);
+            self.circuit.recycle_endpoint(last);
             drop(sampling);
             let events_timer = Integrate::Events.enter();
             let mut guards = self.guards.clone();

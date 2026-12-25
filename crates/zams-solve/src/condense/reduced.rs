@@ -513,9 +513,26 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
 
         // Workers never update shared boundary entries. Merge complete
         // block corrections in the same order for every thread count.
+        // The set of taps is fixed once the first system is built. Sort
+        // stably so that coalescing a modal tap reproduces Matrix::add,
+        // including the order of cancellations at a shared port.
+        if self.cache.is_empty() {
+            self.bb.sort_by_key(|s| (s.i, s.j));
+        }
         let mut h = Matrix::new(self.boundary);
-        for stamp in &self.bb {
-            h.add(stamp.i, stamp.j, stamp.value(k)?);
+        for stamps in self.bb.chunk_by(|a, b| a.i == b.i) {
+            let mut row = Vec::with_capacity(stamps.len());
+            for stamp in stamps {
+                let v = stamp.value(k)?;
+                if v == 0. {
+                    continue;
+                }
+                match row.last_mut() {
+                    Some((j, sum)) if *j == stamp.j => *sum += v,
+                    _ => row.push((stamp.j, v)),
+                }
+            }
+            h.replace_row(stamps[0].i, row);
         }
         // Many wide blocks can update the same small border hundreds of
         // times. Avoid two binary searches per correction when there is
@@ -1060,6 +1077,19 @@ impl ActiveSlots {
         let dirty = match refresh {
             Refresh::Unchanged => return Ok(()),
             Refresh::Partial => Some(&self.dirty),
+            // A new rung often adds only a few voltage sources to the
+            // passive CSC. Links already have input order, including ties.
+            Refresh::Full if self.links.len() <= values.len() / 8 => {
+                values.copy_from_slice(base);
+                for link in &self.links {
+                    values[link.slot] += link.entry.2;
+                }
+                return if all_finite(values) {
+                    Ok(())
+                } else {
+                    Err(error("nonfinite reduced Jacobian"))
+                };
+            }
             Refresh::Full => None,
         };
         let workers = dirty.map_or(workers, |set| set.cap_lanes(workers, VALUE_JOB));
@@ -3707,6 +3737,34 @@ mod tests {
             Ok(trace)
         };
         assert_eq!(run(1)?, run(4)?);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_overlay_preserves_pin_order_and_untouched_slots() -> Result<()> {
+        const N: usize = 64;
+        let mut pattern = Matrix::new(N);
+        for i in 0..N {
+            pattern.add(i, i, 1.);
+        }
+        let plan = ReducedPlan::analyze(&pattern)?;
+        let mut slots = ActiveSlots {
+            head: vec![usize::MAX; N],
+            links: Vec::new(),
+            dirty: DirtySlots::new(N),
+        };
+        let a = [(0, 0, 1e20), (1, 1, 0.), (0, 0, -1e20)];
+        let b = [(0, 0, 0.125)];
+        let refresh = slots.refresh(plan.slots().0, &a, &b, false)?;
+        let mut base = [-0.; N];
+        base[0] = 1.;
+        let mut out = [f64::NAN; N];
+        slots.overlay(&base, &mut out, refresh, 8)?;
+        assert_eq!(out[0], 0.125);
+        assert_eq!(out[1].to_bits(), 0_f64.to_bits());
+        assert_eq!(out[2].to_bits(), (-0_f64).to_bits());
+        base[N - 1] = f64::INFINITY;
+        assert!(slots.overlay(&base, &mut out, Refresh::Full, 8).is_err());
         Ok(())
     }
 

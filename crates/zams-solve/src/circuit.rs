@@ -780,6 +780,23 @@ impl ChargeModel {
         sum + tail
     }
 
+    // Trailing native equations often have no linear charge at all. An
+    // empty floating plate still uses the compensated sum's +0 identity.
+    fn linear_prefix(&self) -> usize {
+        (0..self.lin.dim())
+            .rposition(|i| self.floating_plate[i] || !self.lin.row_is_empty(i))
+            .map_or(0, |i| i + 1)
+    }
+
+    fn linear_chunk(&self, start: usize, prefix: usize, x: &[f64], out: &mut [f64]) {
+        let n = prefix.saturating_sub(start).min(out.len());
+        let (rows, empty) = out.split_at_mut(n);
+        for (i, dst) in rows.iter_mut().enumerate() {
+            *dst = self.linear_row(start + i, x);
+        }
+        empty.fill(-0.);
+    }
+
     // Match the sampled plate law in every delta-form Newton path.
     // Other rows retain the per-term scaling and subtraction order.
     fn subtract_linear(&self, i: usize, x: &[f64], k: f64, b: &mut f64) {
@@ -5480,19 +5497,6 @@ impl ReducedProfile {
 struct PrivateBlock {
     rows: Vec<usize>,
     boundary: Vec<usize>,
-    g: Vec<f64>,
-    c: Vec<f64>,
-}
-
-impl PrivateBlock {
-    fn input<'a>(&'a self, x: &'a [f64], sources: &'a [f64]) -> osdi::PrivateStep<'a> {
-        osdi::PrivateStep {
-            x,
-            g_ii: &self.g,
-            c_ii: &self.c,
-            sources,
-        }
-    }
 }
 
 // The arena lends its descriptor arrays only until the end of a reduced
@@ -6019,6 +6023,7 @@ struct ReducedNewton {
     index: Vec<usize>,
     assembler: Option<condense::reduced::ReducedDomainAssembler<true>>,
     fuse_charge: bool,
+    linear_prefix: usize,
     sparse_charge_rows: Option<Vec<usize>>,
     symbolic: crate::linear::ReducedPlan,
     lu: CachedNewtonLu,
@@ -6068,7 +6073,9 @@ struct ReducedNewton {
     row_norms: Vec<[f64; 2]>,
     class_b_rows: BTreeMap<usize, PhysicalRow>,
     builtin_slopes: Vec<f64>,
-    private: Vec<Option<Box<PrivateBlock>>>,
+    // Consecutive row-major G_ii, C_ii pairs in device order. A zero
+    // width in private_offsets denotes a device without private equations.
+    private_matrices: Vec<f64>,
     scratch: osdi::ReducedScratch,
     // A second set of private factors lets stationary TRAL anchors
     // survive a step cutback. The live scratch always belongs to the live rung.
@@ -6223,10 +6230,15 @@ impl ReducedNewton {
             .as_mut()
             .ok_or_else(|| error("missing modal partition"))?;
         self.interior = assembler.bind_evolution(&layout.pencils)?;
+        // Intermediate iterates may swap places. From here on only live
+        // rows are written, and neither buffer may come from physical DC.
+        self.x.fill(0.);
+        self.y.fill(0.);
         self.interior_span = None;
         self.mapped_history = true;
         self.bi.resize(self.interior.len(), 0.);
         self.fuse_charge = false;
+        self.linear_prefix = layout.charge.linear_prefix();
         self.sparse_charge_rows = Some(
             layout
                 .active_rows
@@ -6337,17 +6349,7 @@ impl ReducedNewton {
                 .filter(|i| rows.binary_search(i).is_err())
                 .collect();
             boundary.sort_unstable();
-            let dense = |a: &Matrix| {
-                rows.iter()
-                    .flat_map(|&i| rows.iter().map(move |&j| a.get(i, j)))
-                    .collect()
-            };
-            private.push(Some(Box::new(PrivateBlock {
-                g: dense(&core.g),
-                c: dense(&core.q.lin),
-                rows,
-                boundary,
-            })));
+            private.push(Some(PrivateBlock { rows, boundary }));
         }
         let mut class_b_rows = BTreeMap::new();
         for (layout, block) in core.layouts.iter().zip(&private) {
@@ -6696,10 +6698,16 @@ impl ReducedNewton {
         }
         let mut correction_rows = boundary.clone();
         let mut private_offsets = Vec::with_capacity(private.len() + 1);
+        let mut private_matrices = Vec::new();
         private_offsets.push(0);
         for block in &private {
             if let Some(block) = block {
                 correction_rows.extend_from_slice(&block.rows);
+                for a in [&core.g, &core.q.lin] {
+                    for &i in &block.rows {
+                        private_matrices.extend(block.rows.iter().map(|&j| a.get(i, j)));
+                    }
+                }
             }
             private_offsets.push(correction_rows.len() - m);
         }
@@ -6758,6 +6766,7 @@ impl ReducedNewton {
             row_norms,
             assembler,
             fuse_charge,
+            linear_prefix: core.q.linear_prefix(),
             sparse_charge_rows,
             values: vec![0.; h.nnz()],
             factored: vec![0.; h.nnz()],
@@ -6827,7 +6836,7 @@ impl ReducedNewton {
             residual_scales,
             private_offsets,
             expansion,
-            private,
+            private_matrices,
             scratch,
             alternate_private,
             boundary_span: span(&boundary),
@@ -7312,7 +7321,8 @@ impl ReducedNewton {
             return Ok((true, 0.));
         }
         let offsets = &self.private_offsets;
-        if self.private_dx.len() != offsets[self.private.len()] {
+        let devices = offsets.len() - 1;
+        if self.private_dx.len() != offsets[devices] {
             return Err(PrivateExpand);
         }
         let atol = &self.correction_atol[self.boundary.len()..];
@@ -7346,7 +7356,7 @@ impl ReducedNewton {
             Ok((small, peak))
         };
         if self.expansion.is_empty() {
-            return expand(0..self.private.len(), &mut self.private_dx).map_err(|_| PrivateExpand);
+            return expand(0..devices, &mut self.private_dx).map_err(|_| PrivateExpand);
         }
         // The expansion schedule has at most four lanes. Merge by job
         // index, including the infinity sentinel for invalid candidates.
@@ -7747,17 +7757,26 @@ impl ReducedNewton {
                     .map_or(self.private_history.as_slice(), |span| {
                         &history[span.clone()]
                     });
-                inputs.extend(
-                    self.private
-                        .iter()
-                        .zip(self.private_offsets.windows(2))
-                        .map(|(block, pair)| {
-                            block.as_ref().map(|b| {
-                                let rows = pair[0]..pair[1];
-                                b.input(&self.private_x[rows.clone()], &sources[rows])
-                            })
-                        }),
-                );
+                // Reborrow the two changing vectors without following a
+                // separate heap allocation for each device's fixed stamp.
+                let mut matrices = self.private_matrices.as_slice();
+                inputs.extend(self.private_offsets.windows(2).map(|pair| {
+                    let rows = pair[0]..pair[1];
+                    let n = rows.len();
+                    if n == 0 {
+                        return None;
+                    }
+                    let (stamp, rest) = matrices.split_at(2 * n * n);
+                    matrices = rest;
+                    let (g_ii, c_ii) = stamp.split_at(n * n);
+                    Some(osdi::PrivateStep {
+                        x: &self.private_x[rows.clone()],
+                        sources: &sources[rows],
+                        g_ii,
+                        c_ii,
+                    })
+                }));
+                debug_assert!(matrices.is_empty());
                 let (limited, _) = self
                     .native
                     .evaluate_and_stamp_reduced(
@@ -7798,27 +7817,18 @@ impl ReducedNewton {
             // devices. Compare the actual stamp, not the activity list. The
             // two CSC buffers swap after LU, so a return to the seed can
             // still require a write. Fold the exact chord check into this pass.
-            let mut exact = true;
+            let dirty = self.dirty_cols.words_mut();
             for ((col, v), slot) in self
                 .devices
                 .entries_mut()
                 .iter_mut()
                 .zip(&self.device_slots)
             {
-                let bits = v.to_bits();
-                if bits != self.factored[slot.csc].to_bits() {
-                    self.dirty_cols.mark(*col);
-                    exact = false;
-                }
-                let dst = &mut self.values[slot.csc];
-                if dst.to_bits() != bits {
-                    *dst = *v;
-                }
-                if bits != slot.seed.to_bits() {
-                    *v = slot.seed;
-                }
+                let changed = v.to_bits() != self.factored[slot.csc].to_bits();
+                dirty[*col / 64] |= u64::from(changed) << (*col % 64);
+                self.values[slot.csc] = std::mem::replace(v, slot.seed);
             }
-            self.exact_native_stamp = exact;
+            self.exact_native_stamp = dirty.iter().all(|&word| word == 0);
         } else if jacobian && self.factored_current {
             // Builtin-only stamps write CSC directly. Compare after the
             // final writer, including tied terminals and returns to seed.
@@ -8189,6 +8199,7 @@ impl ReducedNewton {
 
     fn finish_stage(
         &mut self,
+        circuit: &Circuit,
         w: &mut Workspace,
         iterations: usize,
         metrics: Metrics,
@@ -8202,7 +8213,13 @@ impl ReducedNewton {
         if w.native.is_some() {
             w.timing.stage(iterations);
         }
-        let mut endpoint = w.newton_scratch.take_iterate();
+        // A modal endpoint returns directly to this plan. The general
+        // iterate pool can contain nonzero voltages in its padding slots.
+        let mut endpoint = if circuit.evolution.is_some() {
+            Vec::new()
+        } else {
+            w.newton_scratch.take_iterate()
+        };
         if self.carry.is_some() {
             // xb and private_x are already current. Only passive rows
             // need saving for the next stage's entry chord check.
@@ -8308,18 +8325,6 @@ impl ReducedNewton {
         // Corrections overwrite every boundary and private row of y. Only
         // the thermal trust check can read passive rows before expansion.
         self.y.resize(guess.len(), 0.);
-        if let Some(spans) = circuit.active_spans() {
-            // The recycled iterate may still hold the cold DC bias,
-            // particularly after a checkpoint loads a fresh workspace.
-            // Expansion only writes live slots. Canonicalize the padding
-            // before a trial can reach a native cache, snapshot or digest.
-            let mut end = 0;
-            for r in spans {
-                self.y[end..r.start].fill(0.);
-                end = r.end;
-            }
-            self.y[end..].fill(0.);
-        }
         if self.full_newton.is_some() {
             for &i in &self.interior {
                 self.x[i] = guess[i];
@@ -8440,7 +8445,9 @@ impl ReducedNewton {
                         if let Some(balance) = result? {
                             w.timing.chord_solves += 1;
                             let carry = (smooth && step <= 0.01).then_some(depth + 1);
-                            return Ok(self.finish_stage(w, iter + 1, metrics, balance, carry));
+                            return Ok(self.finish_stage(
+                                circuit, w, iter + 1, metrics, balance, carry,
+                            ));
                         }
                         // The restored bias needs a fresh correction. Do not
                         // offer this delta for terminal reuse or seed another
@@ -8721,7 +8728,14 @@ impl ReducedNewton {
                 metrics.reused_factor = true;
                 w.sparse.linear_hits += 1;
             }
-            return Ok(self.finish_stage(w, iter + 1, metrics, balance, smooth.then_some(depth)));
+            return Ok(self.finish_stage(
+                circuit,
+                w,
+                iter + 1,
+                metrics,
+                balance,
+                smooth.then_some(depth),
+            ));
         }
         Err(Nonconverged)
     }
@@ -8802,7 +8816,7 @@ impl Circuit {
         }
         let screen = can_screen.then(|| BalanceScreen {
             history,
-            assemble_charge,
+            linear_prefix: assemble_charge.then_some(reduced.linear_prefix),
             k,
             atol: abstol.min(THERMAL_F_ATOL),
             reltol,
@@ -9287,6 +9301,11 @@ impl FlowRows {
     }
 
     fn initialize(&self, start: usize, x: &[f64], r: &mut [f64], scale: &mut [f64]) {
+        if self.offsets[start] == self.offsets[start + r.len()] {
+            r.fill(0.);
+            scale.fill(0.);
+            return;
+        }
         for ((f, s), pair) in r
             .iter_mut()
             .zip(scale)
@@ -9307,7 +9326,7 @@ impl FlowRows {
 struct BalanceScreen<'a> {
     reltol: f64,
     history: &'a [f64],
-    assemble_charge: bool,
+    linear_prefix: Option<usize>,
     k: f64,
     atol: f64,
     inconclusive: &'a [std::sync::atomic::AtomicU64],
@@ -17066,14 +17085,17 @@ impl Circuit {
                             // Nonempty totals and their paired q prefix
                             // are layout-local history slots. Only unpaired
                             // scratch may still carry a physical sample.
-                            if total.is_empty() && check.assemble_charge {
+                            if total.is_empty() && check.linear_prefix.is_some() {
                                 q.fill(-0.);
                             }
                             for span in active_ranges(&m.active, start, r.len()) {
-                                if check.assemble_charge {
-                                    for j in span.clone() {
-                                        q[j] = m.charge.linear_row(start + j, x);
-                                    }
+                                if let Some(prefix) = check.linear_prefix {
+                                    m.charge.linear_chunk(
+                                        start + span.start,
+                                        prefix,
+                                        x,
+                                        &mut q[span.clone()],
+                                    );
                                 }
                                 let mut merge = |range: std::ops::Range<usize>, wide: bool| {
                                     let i = start + range.start;
@@ -17111,10 +17133,8 @@ impl Circuit {
                                 scale[i] += value.abs();
                             }
                         }
-                        if check.assemble_charge {
-                            for (i, dst) in q.iter_mut().enumerate() {
-                                *dst = self.core.q.linear_row(start + i, x);
-                            }
+                        if let Some(prefix) = check.linear_prefix {
+                            self.core.q.linear_chunk(start, prefix, x, q);
                         }
                         const WIDTH: usize = 4;
                         let n = r.len() / WIDTH * WIDTH;
@@ -17350,6 +17370,19 @@ impl Circuit {
     /// Return an unpublished stage to the same pool that supplies Newton corrections.
     pub(crate) fn recycle_solution(&self, state: Vec<f64>) {
         self.workspace.lock().unwrap().newton_scratch.recycle(state);
+    }
+
+    // Only the integrator's private endpoint qualifies. A midpoint
+    // returned by a dense-output observer may contain arbitrary values.
+    pub(crate) fn recycle_endpoint(&self, state: Vec<f64>) {
+        if self.evolution.is_none() {
+            return self.recycle_solution(state);
+        }
+        if let Some(plan) = &mut self.workspace.lock().unwrap().reduced {
+            if plan.y.is_empty() {
+                plan.y = state;
+            }
+        }
     }
 
     // Small memoryless MOS stages share one source image across all
@@ -20726,6 +20759,29 @@ mod reduced_stage_tests {
     }
 
     #[test]
+    fn empty_charge_suffix_preserves_both_zero_identities() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let pins: Vec<_> = (0..8).map(|i| b.node(&format!("p{i}"))).collect();
+        for &p in &pins {
+            b.resistor(p, GROUND, 7.);
+        }
+        b.capacitor(pins[1], GROUND, 0.125);
+        let mut charge = b.build()?.core.q.clone();
+        charge.floating_plate[3] = true;
+        let prefix = charge.linear_prefix();
+        assert_eq!(prefix, 4);
+        let x = [0.25; 8];
+        for start in 0..=x.len() {
+            let mut out = vec![f64::NAN; x.len() - start];
+            charge.linear_chunk(start, prefix, &x, &mut out);
+            for (j, v) in out.iter().enumerate() {
+                assert_eq!(v.to_bits(), charge.linear_row(start + j, &x).to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn parallel_balance_preserves_cross_chunk_currents_and_charge() -> Result<()> {
         let mut b = CircuitBuilder::with_mock_model("quadratic")?;
         let n = 8 * crate::linear::CHUNK_ROWS + 3;
@@ -20758,7 +20814,7 @@ mod reduced_stage_tests {
             let screen = BalanceScreen {
                 reltol: 1e-4,
                 history: &x,
-                assemble_charge: workers != 1,
+                linear_prefix: (workers != 1).then(|| c.core.q.linear_prefix()),
                 k: 3.,
                 atol: 1e-12,
                 inconclusive: &mask,
