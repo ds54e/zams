@@ -3342,13 +3342,11 @@ Cg rx 0 5f
         let nodes = ["tx", "rx", "clk", "out"].map(|s| c.node(s).unwrap());
         // Hold the time grid fixed to isolate the port approximation from
         // the presets' different LTE policies. No diagnostic modal option.
-        let run = |preset, workers| -> Result<_> {
+        let run = |preset, method, workers, dt| -> Result<_> {
             let mut deck = c.worker_clone()?;
             deck.set_reduced_preset(Some(preset));
-            // Both trapezoidal controllers can switch formulas after an
-            // interior voltage reversal even on a prescribed grid. Gear2
-            // fixes the formula as well as h for this projection test.
-            let mut sim = transient(deck, Method::Gear2, workers, false)?;
+            let mut sim = transient(deck, method, workers, false)?;
+            sim.set_replay_step(dt);
             let stop = 500e-12;
             let mut trace = Vec::new();
             let mut bits = Vec::new();
@@ -3360,7 +3358,7 @@ Cg rx 0 5f
                     crate::hash_state(prefix, step.end, &sim.x),
                     "skipping padding must preserve the complete trajectory digest"
                 );
-                trace.push(nodes.map(|n| sim.x[n.0]));
+                trace.push((step.end, step.method, nodes.map(|n| sim.x[n.0])));
                 bits.push(step.end.to_bits());
                 bits.extend(
                     sim.x
@@ -3386,19 +3384,31 @@ Cg rx 0 5f
             assert_eq!(w.reduced_recovery.exact_retry_succeeded, 0);
             Ok((trace, bits))
         };
-        let (reference, _) = run(ReducedPreset::Ax, 1)?;
-        assert!(reference.iter().any(|v| v[3] < 0.3));
-        assert!(reference.iter().any(|v| v[3] > 1.5));
         let mx = ReducedPreset::Mx {
             reference_max_step: 16e-12,
         };
-        let (actual, serial) = run(mx, 1)?;
-        assert_eq!(reference.len(), actual.len());
-        for (x, y) in reference.iter().flatten().zip(actual.iter().flatten()) {
-            assert!((x - y).abs() < 1e-7, "ax {x} vs mx {y}");
+        // At 4 ps a physical interior reversal can trigger Gear damping
+        // in ax alone. Resolve that turn for Trap and check the formulas
+        // actually used at every accepted endpoint.
+        for (method, dt) in [(Method::Gear2, 4e-12), (Method::SpiceTrap, 1e-12)] {
+            let (reference, _) = run(ReducedPreset::Ax, method, 1, dt)?;
+            assert!(reference.iter().any(|(_, _, v)| v[3] < 0.3));
+            assert!(reference.iter().any(|(_, _, v)| v[3] > 1.5));
+            assert!(reference.iter().any(|(_, m, _)| *m == method));
+            let (actual, serial) = run(mx, method, 1, dt)?;
+            assert_eq!(reference.len(), actual.len());
+            for ((t, m, ax), (u, n, mx)) in reference.iter().zip(&actual) {
+                assert_eq!((t, m), (u, n));
+                for (x, y) in ax.iter().zip(mx) {
+                    assert!((x - y).abs() < 1e-7, "{method:?} at {t}: ax {x} vs mx {y}");
+                }
+            }
+            let (_, parallel) = run(mx, method, 4, dt)?;
+            assert!(
+                serial == parallel,
+                "{method:?} mx changed with worker count"
+            );
         }
-        let (_, parallel) = run(mx, 4)?;
-        assert!(serial == parallel, "mx changed with worker count");
         Ok(())
     }
 
@@ -3579,6 +3589,79 @@ Cg rx 0 5f
     }
 
     #[test]
+    fn mx_modal_late_sibling_lookup_vetoes_next_step() -> Result<()> {
+        for probe in [false, true] {
+            let mut c = cmos_mesh_contacts(true)?;
+            c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
+                reference_max_step: 16e-12,
+            }));
+            let stop = 500e-12;
+            let mut sim = transient(c.worker_clone()?, Method::Gear2, 1, false)?;
+            sim.step(stop)?;
+            let saved = sim.snapshot()?;
+            let n = if probe {
+                c.probe_node("a129").unwrap()
+            } else {
+                c.node("a129").unwrap()
+            };
+            assert!(sim.circuit.modal_slot(n.0));
+            assert!(sim.voltage(n).is_nan());
+            let before = (sim.time, sim.trajectory_hash);
+            assert!(sim.step(stop).is_err());
+            assert_eq!((sim.time, sim.trajectory_hash), before);
+            assert!(sim.snapshot().is_err());
+            assert!(sim.restore(&saved).is_err());
+            assert!(sim.step(stop).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mx_modal_late_probe_vetoes_disk_and_window_install() -> Result<()> {
+        let mut c = cmos_mesh_contacts(true)?;
+        c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
+            reference_max_step: 16e-12,
+        }));
+        let mut sim = transient(c.worker_clone()?, Method::Gear2, 1, false)?;
+        sim.step(500e-12)?;
+        let cp = sim.checkpoint(&[])?;
+        let mut disk = Vec::new();
+        sim.save_analog(&mut disk)?;
+        let window = sim.window_checkpoint()?;
+        let mut other = transient(c, Method::Gear2, 1, false)?;
+        let n = other.circuit.probe_node("a0").unwrap();
+        assert!(sim.circuit.modal_slot(n.0));
+        let physical = other.x.clone();
+        assert!(physical[n.0] > 1.5);
+        assert!(other.restart_analog(disk.as_slice()).is_err());
+        assert!(other.install_window(&window).is_err());
+        assert!(other.worker_clone(&cp).is_err());
+        assert!(Arc::ptr_eq(&other.x, &physical));
+        assert_eq!(other.time, 0.);
+        assert!(other.circuit.evolution.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn mx_modal_sibling_port_lookup_allows_progress_until_full_export() -> Result<()> {
+        let mut c = cmos_mesh_contacts(true)?;
+        c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
+            reference_max_step: 16e-12,
+        }));
+        let mut sim = transient(c.worker_clone()?, Method::Gear2, 1, false)?;
+        sim.step(500e-12)?;
+        let port = c.node("tx").unwrap();
+        sim.step(500e-12)?;
+        assert!(sim.voltage(port).is_finite());
+        assert_eq!(c.probe_node("tx"), Some(port));
+        sim.step(500e-12)?;
+        assert!(sim.circuit.evolution.is_some());
+        assert_eq!(c.initial().len(), sim.x.len());
+        assert!(sim.step(500e-12).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn mx_modal_history_reject_restore_and_disk_restart() -> Result<()> {
         let mut c = cmos_mesh_contacts(true)?;
         c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
@@ -3664,6 +3747,7 @@ Cg rx 0 5f
             let mut other = transient(late, method, 1, true)?;
             other.circuit.probe_node("a0").unwrap();
             assert!(other.resume(&cp).is_err());
+            assert!(other.restart_analog(disk.as_slice()).is_err());
             let mut probed = cmos_mesh_contacts(true)?;
             probed.set_reduced_preset(c.reduced_preset);
             probed.probe_node("a0").unwrap();

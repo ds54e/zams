@@ -788,6 +788,7 @@ impl Simulator {
             return Err(invalid());
         }
         let result = context(&mut cp, r.0)?;
+        let state = cp.checked_state(&circuit, &self.guards, tral)?;
         let replay = circuit.replay_probe_biases(cp.time, self.config.condense, &biases)?;
         let native = cp
             .limiter_states
@@ -796,13 +797,13 @@ impl Simulator {
                 circuit.replay_limiters(
                     cp.time,
                     &cp.x,
-                    tral.as_ref(),
+                    state.tral.as_ref(),
                     states.iter().copied(),
                     adapter.as_mut().map(|state| &mut state.bank),
                 )
             })
             .transpose()?;
-        self.install_checkpoint(&cp, circuit, tral);
+        self.install_checkpoint(&cp, circuit, state);
         self.circuit
             .install_probe_replay(self.config.condense, replay);
         // Restoring the TRAL counters clears endpoint residency. Publish

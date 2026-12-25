@@ -1574,6 +1574,7 @@ impl SimSnapshot {
         circuit: &mut Circuit,
         native: Option<NativeImage>,
     ) -> Result<Accepted> {
+        circuit.check_modal_layout(self.evolution.as_deref(), &self.guards, &self.probes)?;
         circuit.native_restore(&native)?;
         circuit.evolution.clone_from(&self.evolution);
         circuit.floating_jump = self.floating_jump;
@@ -2204,6 +2205,8 @@ impl Simulator {
     }
     /// Save the accepted trajectory. Large numerical arrays share immutable storage.
     pub fn snapshot(&self) -> Result<Arc<SimSnapshot>> {
+        self.circuit
+            .check_modal_monitors(&self.guards, &self.current_probes)?;
         let sample = self.current_sample()?;
         Ok(self.snapshot_from(&sample, self.saved_controller()))
     }
@@ -2758,7 +2761,12 @@ impl Simulator {
             .filter(|_| self.time == 0.)
             .filter_map(SsE2l::initial_event)
     }
+    /// An interior handle obtained from another circuit after reduction
+    /// has no physical voltage in this simulator. Report it as unavailable.
     pub fn voltage(&self, n: Node) -> f64 {
+        if n != crate::GROUND && self.circuit.modal_slot(n.0) {
+            return f64::NAN;
+        }
         voltage(&self.x, n)
     }
     pub fn jump_seed(&self) -> Result<crate::JumpSeed> {

@@ -2,7 +2,7 @@ use std::io::Write as _;
 use crate::postmortem::{NewtonEvidence, StageFailure, TopFive};
 use crate::NortonRamp;
 use std::ops::ControlFlow::{self, Break, Continue};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use zams_osdi::SlotClass;
 #[path = "hb.rs"]
 mod hb;
@@ -1298,7 +1298,7 @@ pub enum SeriesBranchMode {
 
 #[derive(Default)]
 pub struct CircuitBuilder {
-    observations: std::sync::Mutex<Observations>,
+    observations: ObservationRegistry,
     probe_stiff_links: bool,
     die: thermal::Die,
     tlines: Vec<Line>,
@@ -1543,7 +1543,7 @@ impl CircuitBuilder {
     pub fn probe_node(&self, name: &str) -> Option<Node> {
         let n = resolve_probe(&self.names, name)?;
         if n != GROUND {
-            self.observations.lock().unwrap().rows.insert(n.0);
+            self.observations.observe(n.0);
         }
         Some(n)
     }
@@ -4334,8 +4334,8 @@ pub struct Circuit {
     adapter_mode: zams_api::AdapterMode,
     pub(crate) reduced_preset: Option<ReducedPreset>,
     modal_rc: Option<Arc<ModalReduction>>,
-    // Bindings are resolved on the source circuit before a worker forks.
-    observations: Arc<std::sync::Mutex<Observations>>,
+    // Bindings may be resolved on any sibling, even after a worker starts.
+    observations: Arc<ObservationRegistry>,
     candidates: Arc<[Arc<ModalPencil>]>,
     pub(crate) evolution: Option<Arc<ModalLayout>>,
     // The deck retains all ICs for diagnostics. Only independent voltage
@@ -4376,6 +4376,29 @@ struct Observations {
     full: bool,
 }
 
+#[derive(Debug, Default)]
+struct ObservationRegistry {
+    bindings: std::sync::Mutex<Observations>,
+    version: AtomicU64,
+}
+
+impl ObservationRegistry {
+    fn observe(&self, row: usize) {
+        let mut bindings = self.bindings.lock().unwrap();
+        if bindings.rows.insert(row) {
+            self.version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn observe_all(&self) {
+        let mut bindings = self.bindings.lock().unwrap();
+        if !bindings.full {
+            bindings.full = true;
+            self.version.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 /// The native scatter and external Node handles require stable full indices.
 /// Keep unused slots at zero. Only the active spans are integration rows.
 /// This immutable layout survives dropping a Newton plan or forking a worker.
@@ -4383,6 +4406,7 @@ struct Observations {
 pub(crate) struct ModalLayout {
     pencils: Vec<Arc<ModalPencil>>,
     replaced: Vec<bool>,
+    checked_observations: AtomicU64,
     active: Vec<std::ops::Range<usize>>,
     active_rows: Vec<usize>,
     padding_factors: Vec<u64>,
@@ -4395,7 +4419,7 @@ pub(crate) struct ModalLayout {
 }
 
 impl ModalLayout {
-    fn new(core: &Core, pencils: Vec<Arc<ModalPencil>>) -> Self {
+    fn new(core: &Core, pencils: Vec<Arc<ModalPencil>>, version: u64) -> Self {
         let n = core.init.len();
         let mut replaced = vec![false; n];
         let mut live = vec![true; n];
@@ -4541,6 +4565,7 @@ impl ModalLayout {
         Self {
             pencils,
             replaced,
+            checked_observations: AtomicU64::new(version),
             active,
             active_rows,
             padding_factors,
@@ -4582,11 +4607,13 @@ impl Circuit {
     fn observe_node(&self, node: Option<Node>) -> Option<Node> {
         let node = node?;
         if node != GROUND {
+            // Publish the request even if this clone already knows the
+            // voltage is unavailable. Its siblings can have other layouts.
+            self.observations.observe(node.0);
             // A late lookup must never expose a mode as a node voltage.
             if self.evolution.as_ref().is_some_and(|m| m.replaced[node.0]) {
                 return None;
             }
-            self.observations.lock().unwrap().rows.insert(node.0);
         }
         Some(node)
     }
@@ -4680,7 +4707,7 @@ impl Circuit {
         }
         let mut observed = vec![false; x.len()];
         {
-            let bindings = self.observations.lock().unwrap();
+            let bindings = self.observations.bindings.lock().unwrap();
             if bindings.full {
                 return Ok(());
             }
@@ -4750,14 +4777,54 @@ impl Circuit {
         guards: &[crate::SsE2l],
         probes: &[crate::CurrentProbe],
     ) -> Result<()> {
-        if let Some(layout) = &self.evolution {
-            if Self::monitored(guards, probes, |i| layout.replaced[i]) {
+        self.check_modal_layout(self.evolution.as_deref(), guards, probes)
+    }
+
+    pub(crate) fn check_modal_layout(
+        &self,
+        layout: Option<&ModalLayout>,
+        guards: &[crate::SsE2l],
+        probes: &[crate::CurrentProbe],
+    ) -> Result<()> {
+        if let Some(layout) = layout {
+            let version = self.observations.version.load(Ordering::Acquire);
+            if (version != 0
+                && version != layout.checked_observations.load(Ordering::Relaxed)
+                && !self.recheck_observations(layout))
+                || Self::monitored(guards, probes, |i| layout.replaced[i])
+            {
                 return Err(error(
                     "cannot monitor a reduced interior after transient start",
                 ));
             }
         }
         Ok(())
+    }
+
+    #[cold]
+    fn recheck_observations(&self, layout: &ModalLayout) -> bool {
+        let bindings = self.observations.bindings.lock().unwrap();
+        if bindings.full || bindings.rows.iter().any(|&i| layout.replaced[i]) {
+            return false;
+        }
+        // Publish only the version inspected under the lock. A veto must
+        // remain visible on every retry and on every clone of this layout.
+        layout.checked_observations.store(
+            self.observations.version.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        true
+    }
+
+    fn compatible_modal_rows(
+        bindings: &Observations,
+        p: &ModalPencil,
+        guards: &[crate::SsE2l],
+        probes: &[crate::CurrentProbe],
+    ) -> bool {
+        !bindings.full
+            && !p.rows.iter().any(|i| bindings.rows.contains(i))
+            && !Self::monitored(guards, probes, |i| p.rows.contains(&i))
     }
 
     // Some clients bind .meas after Simulator::new. Keep DC physical until
@@ -4772,22 +4839,20 @@ impl Circuit {
         if self.candidates.is_empty() {
             return Ok(false);
         }
-        let pencils: Vec<_> = {
-            let bindings = self.observations.lock().unwrap();
-            self.candidates
+        let (pencils, version) = {
+            let bindings = self.observations.bindings.lock().unwrap();
+            let pencils: Vec<_> = self
+                .candidates
                 .iter()
-                .filter(|p| {
-                    !bindings.full
-                        && !p.rows.iter().any(|i| bindings.rows.contains(i))
-                        && !Self::monitored(guards, probes, |i| p.rows.contains(&i))
-                })
+                .filter(|p| Self::compatible_modal_rows(&bindings, p, guards, probes))
                 .cloned()
-                .collect()
+                .collect();
+            (pencils, self.observations.version.load(Ordering::Relaxed))
         };
         if pencils.is_empty() {
             return Ok(false);
         }
-        let layout = ModalLayout::new(&self.core, pencils);
+        let layout = ModalLayout::new(&self.core, pencils, version);
         {
             let mut w = self.workspace.lock().unwrap();
             if w.mx_lanczos_disabled {
@@ -4823,30 +4888,33 @@ impl Circuit {
         }
     }
 
-    pub(crate) fn compatible_modal_rows(&self, turns: &[usize]) -> bool {
+    // A restore must use every marked block or fail before installing any
+    // state. Unlike cold activation it cannot keep a newly observed block
+    // physical, since its physical history is absent from the image.
+    pub(crate) fn restore_modal_rows(
+        &self,
+        turns: &mut Arc<[usize]>,
+        guards: &[crate::SsE2l],
+        probes: &[crate::CurrentProbe],
+    ) -> Result<Option<Arc<ModalLayout>>> {
         if self.candidates.is_empty() {
-            return true;
+            return Ok(None);
         }
-        let bindings = self.observations.lock().unwrap();
-        self.candidates.iter().all(|p| {
-            turns[p.rows[p.diagonal.len()]] != Self::MODAL_PADDING
-                || (!bindings.full && !p.rows.iter().any(|i| bindings.rows.contains(i)))
-        })
-    }
-
-    pub(crate) fn restore_modal_rows(&mut self, turns: &mut Arc<[usize]>) {
-        self.evolution = None;
+        let bindings = self.observations.bindings.lock().unwrap();
         let mut pencils = Vec::new();
         for p in self.candidates.iter() {
             let row = p.rows[p.diagonal.len()];
             if turns[row] == Self::MODAL_PADDING {
+                if !Self::compatible_modal_rows(&bindings, p, guards, probes) {
+                    return Err(error("cannot restore a monitored reduced interior"));
+                }
                 Arc::make_mut(turns)[row] = 0;
                 pencils.push(p.clone());
             }
         }
-        if !pencils.is_empty() {
-            self.evolution = Some(Arc::new(ModalLayout::new(&self.core, pencils)));
-        }
+        let version = self.observations.version.load(Ordering::Relaxed);
+        drop(bindings);
+        Ok((!pencils.is_empty()).then(|| Arc::new(ModalLayout::new(&self.core, pencils, version))))
     }
 
     pub(crate) fn hash_evolution(&self, hash: &mut crate::fingerprint::Digest) {
@@ -13910,7 +13978,7 @@ impl Circuit {
     pub fn initial(&self) -> Vec<f64> {
         // Full-state waveform bindings request this vector before launch.
         if self.run_inputs.is_none() || (!self.candidates.is_empty() && self.evolution.is_none()) {
-            self.observations.lock().unwrap().full = true;
+            self.observations.observe_all();
         }
         self.core.init.clone()
     }

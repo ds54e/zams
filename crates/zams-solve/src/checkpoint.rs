@@ -43,6 +43,15 @@ pub struct PortableCheckpoint {
     conservation: crate::Conservation,
 }
 
+// Decode the controller markers against the destination's observations
+// before changing its workspace. Only this checked state can be attached.
+#[derive(Clone)]
+pub(crate) struct CheckedState {
+    controller: Controller,
+    evolution: Option<Arc<crate::circuit::ModalLayout>>,
+    tral: Option<crate::TralImage>,
+}
+
 impl PortableCheckpoint {
     pub fn layout_hash(&self) -> u64 {
         self.layout_hash
@@ -195,21 +204,37 @@ impl PortableCheckpoint {
         circuit: &Circuit,
         config: &Config,
         guards: &[SsE2l],
-    ) -> Result<Option<crate::TralImage>> {
+    ) -> Result<CheckedState> {
         portable_history(circuit)?;
         let (layout, params) = key(circuit, config, guards, true)?;
-        if layout != self.layout_hash
-            || !circuit.compatible_modal_rows(&self.controller.alternating)
-        {
+        if layout != self.layout_hash {
             return Err(error("portable checkpoint layout mismatch"));
         }
         if params != self.static_params_hash || self.uic_start != (self.time == 0. && config.uic) {
             return Err(error("portable checkpoint static parameter mismatch"));
         }
-        self.tral
+        let tral = self
+            .tral
             .as_deref()
             .map(|bytes| crate::TralImage::unpack(circuit, bytes))
-            .transpose()
+            .transpose()?;
+        self.checked_state(circuit, guards, tral)
+    }
+
+    fn checked_state(
+        &self,
+        circuit: &Circuit,
+        guards: &[SsE2l],
+        tral: Option<crate::TralImage>,
+    ) -> Result<CheckedState> {
+        let mut controller = self.controller.clone();
+        let evolution =
+            circuit.restore_modal_rows(&mut controller.alternating, guards, &self.probes)?;
+        Ok(CheckedState {
+            controller,
+            evolution,
+            tral,
+        })
     }
 
     fn attach(
@@ -218,10 +243,9 @@ impl PortableCheckpoint {
         config: Config,
         mut guards: SnapshotData<Vec<SsE2l>>,
         lineage: Arc<()>,
-        tral: Option<crate::TralImage>,
+        state: CheckedState,
     ) -> Simulator {
-        let mut controller = self.controller.clone();
-        circuit.restore_modal_rows(&mut controller.alternating);
+        circuit.evolution = state.evolution;
         circuit.floating_jump = self.floating_jump;
         circuit.set_dense_promoted(self.dense_promoted);
         circuit.set_reduced_fallbacks(self.reduced_fallbacks);
@@ -236,7 +260,7 @@ impl PortableCheckpoint {
             startup_dc: None,
             bound_step: self.bound_step,
             native: None,
-            tral,
+            tral: state.tral,
             truncation: self.truncation.clone(),
             time: self.time,
             x: self.x.clone(),
@@ -259,7 +283,7 @@ impl PortableCheckpoint {
             guards,
             time: self.time,
             x: self.x.clone(),
-            controller,
+            controller: state.controller,
             trajectory_hash: self.trajectory_hash,
             stats: self.stats.clone(),
             norton: self.norton.to_vec().into(),
@@ -469,6 +493,7 @@ impl Simulator {
     // portable branch size limit. Histories outside this image stay serial.
     pub(crate) fn window_checkpoint(&self) -> Result<PortableCheckpoint> {
         let c = &self.circuit;
+        c.check_modal_monitors(&self.guards, &self.current_probes)?;
         if !self.matches_accepted()
             || self.event_shooting
             || self.flight_record.enabled()
@@ -517,6 +542,7 @@ impl Simulator {
         {
             return Err(error("incompatible clock window"));
         }
+        let state = cp.checked_state(&self.circuit, &self.guards, None)?;
         let native = cp
             .limiter_states
             .as_ref()
@@ -531,7 +557,7 @@ impl Simulator {
             self.circuit.reset_replay_caches();
         }
         let warnings = std::mem::take(&mut self.uic_warnings);
-        self.install_checkpoint(cp, self.circuit.clone(), None);
+        self.install_checkpoint(cp, self.circuit.clone(), state);
         self.accepted.native = native;
         self.uic_warnings = warnings;
         Ok(())
@@ -559,6 +585,8 @@ impl Simulator {
         &self,
         path_word: &[u8],
     ) -> Result<(PortableCheckpoint, Option<crate::TralImage>)> {
+        self.circuit
+            .check_modal_monitors(&self.guards, &self.current_probes)?;
         let hashes = key(&self.circuit, &self.config, &self.guards, true)?;
         let a = self.current_sample()?;
         if self.config.reduced_newton && !matches!(self.config.backend, Backend::Schur { .. }) {
@@ -619,8 +647,8 @@ impl Simulator {
     /// Restore validated values into the destination's own solver and native arenas.
     /// A compatibility error leaves the destination unchanged.
     pub fn resume(&mut self, cp: &PortableCheckpoint) -> Result<()> {
-        let tral = cp.validate(&self.circuit, &self.config, &self.guards)?;
-        self.install_checkpoint(cp, self.circuit.clone(), tral);
+        let state = cp.validate(&self.circuit, &self.config, &self.guards)?;
+        self.install_checkpoint(cp, self.circuit.clone(), state);
         Ok(())
     }
 
@@ -628,7 +656,7 @@ impl Simulator {
         &mut self,
         cp: &PortableCheckpoint,
         circuit: Circuit,
-        tral: Option<crate::TralImage>,
+        state: CheckedState,
     ) {
         circuit.prepare_branch(self.config.osdi_workers);
         // This is still the same run. Independent workers start without one.
@@ -641,30 +669,26 @@ impl Simulator {
             self.config.clone(),
             self.guards.clone(),
             self.lineage.clone(),
-            tral,
+            state,
         );
         self.flight_record = flight_record;
     }
 
     /// The pool validates the root once per worker before dispatch.
-    pub(crate) fn start_branch(
-        &self,
-        cp: &PortableCheckpoint,
-        tral: Option<crate::TralImage>,
-    ) -> Self {
+    pub(crate) fn start_branch(&self, cp: &PortableCheckpoint, state: CheckedState) -> Self {
         self.circuit.prepare_branch(self.config.osdi_workers);
         cp.attach(
             self.circuit.clone(),
             self.config.clone(),
             self.guards.clone(),
             Arc::new(()),
-            tral,
+            state,
         )
     }
 
     /// Start an independent worker directly at a branch point without replaying DC.
     pub fn worker_clone(&self, cp: &PortableCheckpoint) -> Result<Self> {
-        let tral = cp.validate(&self.circuit, &self.config, &self.guards)?;
+        let state = cp.validate(&self.circuit, &self.config, &self.guards)?;
         let circuit = self.circuit.worker_clone()?;
         circuit.set_osdi_workers(self.config.osdi_workers);
         Ok(cp.attach(
@@ -672,7 +696,7 @@ impl Simulator {
             self.config.clone(),
             self.guards.clone(),
             Arc::new(()),
-            tral,
+            state,
         ))
     }
 }
