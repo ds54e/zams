@@ -84,13 +84,21 @@ fn names(c: &Circuit) -> Names {
         .collect()
 }
 
+struct Sample {
+    rows: Vec<InfoRow>,
+    // Standalone charge laws contribute to pairs without inventing
+    // transistor operating-point fields such as region and headroom.
+    storage: Vec<(String, String, f64)>,
+}
+
 fn rows(
     deck: &LoadedDeck,
     c: &Circuit,
     x: &[f64],
     point: usize,
     time: Option<f64>,
-) -> Result<Vec<InfoRow>> {
+    omitted: Option<&mut BTreeMap<String, String>>,
+) -> Result<Sample> {
     let names = names(c);
     let mut out = vec![];
     let (mut native, mut bipolar) = (0, 0);
@@ -137,6 +145,7 @@ fn rows(
                 let values = c.info_opvars(i, x, op::MARGIN_KEYS)?;
                 let m = op::mos_margins(c, i, op::model_polarity(deck, e), values);
                 let [gm, gds, region] = c.info_opvars(i, x, ["gm", "gds", "region"])?;
+                let scale = c.osdi_opvar_scale(i)?;
                 (
                     "osdi",
                     m.region.or(region),
@@ -144,8 +153,8 @@ fn rows(
                     m.overdrive,
                     m.headroom,
                     if m.psp { "vsat" } else { "vdsat" },
-                    gm,
-                    gds,
+                    gm.map(|v| v * scale),
+                    gds.map(|v| v * scale),
                     caps,
                 )
             }
@@ -205,7 +214,50 @@ fn rows(
             volts,
         });
     }
-    Ok(out)
+    let mut storage = Vec::new();
+    if let Some(omitted) = omitted {
+        let mut add = |name: &str, caps: zams_solve::Result<TerminalCaps>| {
+            let caps = match caps {
+                Ok(caps) => caps,
+                Err(err) => {
+                    omitted.insert(deck.probe_name(name).into(), err.to_string());
+                    return;
+                }
+            };
+            // A control may only set a capacitance coefficient. Include
+            // it as a terminal only if its charge derivative is nonzero.
+            let n = caps.nodes.len();
+            let first = storage.len();
+            for (k, &v) in caps.c.iter().enumerate() {
+                if v == 0. {
+                    continue;
+                }
+                let a = names.get(&caps.nodes[k / n]);
+                let b = names.get(&caps.nodes[k % n]);
+                let (Some(a), Some(b)) = (a, b) else {
+                    storage.truncate(first);
+                    omitted.insert(
+                        deck.probe_name(name).into(),
+                        "non-voltage charge control".into(),
+                    );
+                    return;
+                };
+                if a != b {
+                    storage.push((a.clone(), b.clone(), v));
+                }
+            }
+        };
+        for (i, e) in deck.elements().iter().filter(|e| e.kind == 'd').enumerate() {
+            add(&e.name, c.diode_caps(i, x));
+        }
+        for (i, e) in deck.elements().iter().filter(|e| e.kind == 'j').enumerate() {
+            add(&e.name, c.jfet_caps(i, x));
+        }
+        for (name, caps) in c.charge_caps(x, time.unwrap_or(0.)) {
+            add(name, caps);
+        }
+    }
+    Ok(Sample { rows: out, storage })
 }
 
 fn bjt_region(be: f64, headroom: f64) -> f64 {
@@ -252,27 +304,32 @@ fn entry<'a>(pairs: &'a mut Pairs, a: &str, b: &str) -> Option<(&'a mut Pair, bo
     Some((pairs.entry(key).or_default(), forward))
 }
 
-fn devices(pairs: &mut Pairs, rows: &[InfoRow], owners: &BTreeMap<String, String>, baseline: bool) {
-    for row in rows {
+fn devices(pairs: &mut Pairs, sample: &Sample, owners: &BTreeMap<String, String>, baseline: bool) {
+    let mut add = |a: &String, b: &String, v: f64| {
+        let a = owners.get(a).unwrap_or(a);
+        let b = owners.get(b).unwrap_or(b);
+        if let Some((pair, forward)) = entry(pairs, a, b) {
+            if baseline {
+                if forward {
+                    pair.base += v;
+                }
+            } else if forward {
+                pair.ij += v;
+            } else {
+                pair.ji += v;
+            }
+        }
+    };
+    for row in &sample.rows {
         let n = row.nets.len();
         for (i, a) in row.nets.iter().enumerate() {
             for (j, b) in row.nets.iter().enumerate() {
-                let a = owners.get(a).unwrap_or(a);
-                let b = owners.get(b).unwrap_or(b);
-                if let Some((pair, forward)) = entry(pairs, a, b) {
-                    let v = row.caps.c[i * n + j];
-                    if baseline {
-                        if forward {
-                            pair.base += v;
-                        }
-                    } else if forward {
-                        pair.ij += v;
-                    } else {
-                        pair.ji += v;
-                    }
-                }
+                add(a, b, row.caps.c[i * n + j]);
             }
         }
+    }
+    for (a, b, v) in &sample.storage {
+        add(a, b, *v);
     }
 }
 fn fixed(pairs: &mut Pairs, c: &Circuit) -> Result<()> {
@@ -295,6 +352,7 @@ pub(crate) struct Report {
     pairs: Vec<(usize, Option<f64>, String, String, Pair)>,
     points: Vec<String>,
     samples: Vec<String>,
+    omitted: BTreeMap<String, String>,
     extracted: bool,
 }
 
@@ -313,6 +371,7 @@ impl Report {
             rows: vec![],
             pairs: vec![],
             samples: vec![],
+            omitted: BTreeMap::new(),
             points: vec![format!(
                 r#"{{"point":{point},"coordinates":{{{coordinates}}}}}"#
             )],
@@ -327,6 +386,7 @@ impl Report {
         self.pairs.append(&mut other.pairs);
         self.points.append(&mut other.points);
         self.samples.append(&mut other.samples);
+        self.omitted.append(&mut other.omitted);
         Ok(())
     }
     fn sample(
@@ -336,9 +396,10 @@ impl Report {
         x: &[f64],
         point: usize,
         time: Option<f64>,
-        base: Option<(&Circuit, &[InfoRow])>,
+        base: Option<(&Circuit, &Sample)>,
     ) -> Result<()> {
-        let sample = rows(deck, c, x, point, time)?;
+        let omitted = (self.kind == Kind::Captab).then_some(&mut self.omitted);
+        let sample = rows(deck, c, x, point, time, omitted)?;
         if let Some(t) = time {
             let volts = c
                 .named_nodes()
@@ -378,7 +439,7 @@ impl Report {
                     .map(|((a, b), pair)| (point, time, a, b, pair)),
             );
         }
-        self.rows.extend(sample);
+        self.rows.extend(sample.rows);
         Ok(())
     }
 }
@@ -425,7 +486,7 @@ pub(super) fn op(deck: &LoadedDeck, flags: &Flags, table: &mut Table, kind: Kind
     let base = if kind == Kind::Captab && deck.parasitics.is_some() {
         let original = reference(flags, point, false, false)?;
         let (c, x) = bias(&original)?;
-        let devices = rows(&original, &c, &x, point, None)?;
+        let devices = rows(&original, &c, &x, point, None, Some(&mut report.omitted))?;
         Some((c, devices))
     } else {
         None
@@ -438,7 +499,7 @@ pub(super) fn op(deck: &LoadedDeck, flags: &Flags, table: &mut Table, kind: Kind
         &x,
         point,
         None,
-        base.as_ref().map(|(c, r)| (c, r.as_slice())),
+        base.as_ref().map(|(c, r)| (c, r)),
     )?;
     table.info = Some(report);
     Ok(())
@@ -464,7 +525,14 @@ pub(crate) fn transient(
             config.clone(),
             stop,
             |sim| {
-                baseline.push(rows(base, &sim.circuit, &sim.x, point, Some(sim.time))?);
+                baseline.push(rows(
+                    base,
+                    &sim.circuit,
+                    &sim.x,
+                    point,
+                    Some(sim.time),
+                    Some(&mut report.omitted),
+                )?);
                 Ok(())
             },
         )?;
@@ -474,7 +542,7 @@ pub(crate) fn transient(
     };
     let mut samples = baseline.iter();
     landings(deck, request, c, config, stop, |sim| {
-        let base = original.as_ref().zip(samples.next().map(Vec::as_slice));
+        let base = original.as_ref().zip(samples.next());
         report.sample(deck, &sim.circuit, &sim.x, point, Some(sim.time), base)
     })?;
     Ok(report)
@@ -754,6 +822,16 @@ impl Report {
                 if self.extracted { p.base - p.ij } else { 0. },
                 delta
             )?;
+        }
+        if self.kind == Kind::Captab {
+            write!(out, r#"],"omitted":["#)?;
+            for (i, (name, reason)) in self.omitted.iter().enumerate() {
+                if i > 0 {
+                    write!(out, ",")?;
+                }
+                write!(out, "{}", quote(name))?;
+                eprintln!("warning: captab omitted {name}: {reason}");
+            }
         }
         writeln!(out, "]}}")?;
         Ok(out.flush()?)

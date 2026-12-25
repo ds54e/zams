@@ -557,14 +557,15 @@ impl OsdiArena {
                     let expected = jac[row][kind];
                     let scale = plus.abs().max(minus.abs());
                     if !derivative_matches(fd, expected, floor, scale, step) {
-                        // Only retry unresolved current differences. Never widen
-                        // charge, a frozen RHS, or a nonfinite comparison.
+                        // A resolved current change can still have a roundoff-sized
+                        // mismatch, e.g. on top of a large forward junction current.
+                        // Never widen charge, a frozen RHS, or a nonfinite comparison.
                         let resolution = 1000. * f64::EPSILON * scale;
                         if kind == 0
                             && residual_fd
                             && fd.is_finite()
                             && expected.is_finite()
-                            && (plus - minus).abs().max(expected.abs() * step) < resolution
+                            && (fd - expected).abs() * step < resolution
                         {
                             cancelled.push((row, expected));
                             continue;

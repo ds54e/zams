@@ -2628,6 +2628,94 @@ __attribute__((constructor)) static void outputs(void) {
 
 #[cfg(unix)]
 #[test]
+fn check_bin_skips_level_one_in_flat_and_nested_decks() {
+    let d = Deck::new("");
+    compile_mock_mos(&d.0.join("mos.osdi"));
+    let run = |instance: &str| {
+        d.run(
+            "check-bin",
+            &[
+                "--axis",
+                "l",
+                "--length",
+                "1u",
+                "--width",
+                "2u",
+                "--step",
+                "1p",
+                "--instance",
+                instance,
+                "--bias",
+                "d=.2,di=.2,g=1",
+            ],
+        )
+    };
+    // The following OSDI instance has no discontinuity. An index shifted
+    // by the native MOS would incorrectly pass the boundary check.
+    let devices = "Mlocal d g 0 0 native
+.if (l<1u)
+Mtarget d g 0 0 bin rd=0
+.else
+Mtarget d g 0 0 bin rd=10
+.endif
+Mnext d g 0 0 bin rd=0";
+    for (prefix, body) in [
+        ("", devices.to_owned()),
+        (
+            "x1.",
+            format!(".subckt cell d g\n{devices}\n.ends\nX1 d g cell"),
+        ),
+    ] {
+        d.write(
+            "test.sp",
+            &format!("probe\npre_osdi mos.osdi\n.model native nmos level=1\n.model bin mos4\n{body}\n.end"),
+        );
+        for (name, reason) in [("mtarget", "gm"), ("mlocal", "unknown OSDI instance")] {
+            let result = run(&format!("{prefix}{name}"));
+            let err = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                !result.status.success() && err.contains(reason),
+                "{result:?}"
+            );
+        }
+        assert!(output(run(&format!("{prefix}mnext"))).contains("passed=true"));
+    }
+}
+
+#[test]
+fn qualification_bsim4_hot_drain_junction_width_sweep() {
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+    if !lib.is_file() {
+        assert_ne!(
+            std::env::var("ZAMS_REQUIRE_PDK_BUNDLES").as_deref(),
+            Ok("1")
+        );
+        return;
+    }
+    let deck = Deck::new(
+        "hot junction
+.temp 125
+.param width=1.75u
+.model dut nmos level=54 jss=3e-4
+VD d 0 1
+VG g 0 1
+VB b 0 0
+VS s 0 0
+M1 d g s b dut w={width} l=1u ad={width*0.3u} as={width*0.3u}
+.end",
+    );
+    let lib = lib.to_str().unwrap();
+    assert!(output(deck.run("op", &["--osdi", lib])).contains("\"m1\""));
+    let widths = (100..=300)
+        .map(|w| format!("{}n", w * 10))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sweep = output(deck.run("op", &["--osdi", lib, "--set", &format!("width={widths}")]));
+    assert_eq!(sweep.matches("\"m1\"").count(), 201);
+}
+
+#[cfg(unix)]
+#[test]
 fn check_bin_elaborates_both_cards_and_noiseless_osdi_contributes_zero() {
     let d = Deck::new("");
     compile_mock_mos(&d.0.join("mos.osdi"));

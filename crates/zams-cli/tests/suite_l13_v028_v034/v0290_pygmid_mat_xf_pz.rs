@@ -53,7 +53,7 @@ fn numbers(bytes: &[u8]) -> Vec<f64> {
         .map(f64::from_le_bytes)
         .collect()
 }
-fn export(f: &Fixture, file: &str, t: &str) {
+fn export(f: &Fixture, file: &str, t: &str, instance: &str) {
     f.run(
         &[
             "dc",
@@ -65,7 +65,7 @@ fn export(f: &Fixture, file: &str, t: &str) {
             "--set",
             "body=0.2,0",
             "--instance",
-            "M1",
+            instance,
             "--lut-axes",
             "L=len,VGS=VG,VDS=VD,VSB=body",
             "--threads",
@@ -78,8 +78,12 @@ fn export(f: &Fixture, file: &str, t: &str) {
 }
 
 fn numpy_grid(deck: &str) -> (f64, Vec<f64>) {
+    instance_grid(deck, "M1")
+}
+
+fn instance_grid(deck: &str, instance: &str) -> (f64, Vec<f64>) {
     let f = Fixture::new(deck);
-    export(&f, "grid.npy", "1");
+    export(&f, "grid.npy", "1", instance);
     let meta = parse(&String::from_utf8(f.bytes("grid.axes.json")).unwrap());
     let np = f.bytes("grid.npy");
     let start = 10 + u16::from_le_bytes([np[8], np[9]]) as usize;
@@ -127,6 +131,84 @@ fn multiplier_scales_width_and_preserves_per_width_quantities() {
         assert_eq!(b[7], b[0] / wm);
         assert_eq!(a[0] / w, b[0] / wm);
         assert_eq!(a[3] / w, b[3] / wm);
+    }
+}
+
+#[test]
+fn lut_includes_nested_and_inherited_copies_in_width() {
+    let root = osdi_dir::osdi_dir().join("osdi");
+    for (model, card) in [
+        ("mos1", "level=1 gmin=0 vto=.55 kp=100u cgso=2.3e-10"),
+        ("bsim4_ecl", "level=54"),
+        ("psp103", "level=103.6"),
+        ("bsimbulk", "level=77"),
+    ] {
+        let lib = root.join(format!("{model}.osdi"));
+        let load = if model == "mos1" {
+            String::new()
+        } else if lib.is_file() {
+            format!("pre_osdi \"{}\"", lib.display())
+        } else {
+            assert_ne!(
+                std::env::var("ZAMS_REQUIRE_PDK_BUNDLES").as_deref(),
+                Ok("1")
+            );
+            continue;
+        };
+        let grid = |device: &str, instance| {
+            instance_grid(
+                &format!(
+                    "hierarchy\n{load}
+.param len=1u body=0
+VD d 0 0
+VG g 0 0
+VB 0 b {{body}}
+.model dut nmos {card}
+{device}
+.dc VG 1.1 1.2 0.1 VD 0.4 0.8 0.4
+.end"
+                ),
+                instance,
+            )
+        };
+        let mos = "M1 d g 0 b dut w=3u l={len}";
+        let (w, single) = grid(mos, "m1");
+        assert_eq!(w, 3.);
+        for (copies, local, outer, path) in [
+            (4., "", "X1 d g b cell m=4", "x1.m1"),
+            (
+                6.,
+                "",
+                ".subckt pair d g b\nX1 d g b cell m=2\n.ends\nX2 d g b pair m=3",
+                "x2.x1.m1",
+            ),
+            (
+                6.,
+                if model == "psp103" { "mult=2" } else { "m=2" },
+                "X1 d g b cell m=3",
+                "x1.m1",
+            ),
+        ] {
+            let body = format!(".subckt cell d g b\n{mos} {local}\n.ends\n{outer}");
+            let (width, parallel) = grid(&body, path);
+            assert_eq!(width, w * copies, "{model} {body}");
+            assert_eq!(single.len(), parallel.len());
+            for (a, b) in single
+                .as_chunks::<9>()
+                .0
+                .iter()
+                .zip(parallel.as_chunks::<9>().0)
+            {
+                for j in [0, 1, 2, 3, 7, 8] {
+                    let expected = if j < 4 { a[j] * copies } else { a[j] };
+                    assert!(
+                        (b[j] - expected).abs() <= 1e-8 * expected.abs(),
+                        "{model} {body} field {j}: {} vs {expected}",
+                        b[j]
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -204,7 +286,7 @@ fn matlab_struct_name_uses_a_valid_identifier() {
         ("1st.mat", "x1st"),
         ("end.mat", "xend"),
     ] {
-        export(&f, file, "1");
+        export(&f, file, "1", "M1");
         let mat = f.bytes(file);
         let mut record = element(&mut &mat[128..], 14);
         header(&mut record, 2, &[1, 1], name);
@@ -214,13 +296,13 @@ fn matlab_struct_name_uses_a_valid_identifier() {
 #[test]
 fn mat5_elements_and_fortran_order_match_numpy() {
     let f = Fixture::new(MOS);
-    export(&f, "nch.mat", "1");
+    export(&f, "nch.mat", "1", "M1");
     let mat = f.bytes("nch.mat");
     for t in ["4", "8", "12", "20"] {
-        export(&f, "nch.mat", t);
+        export(&f, "nch.mat", t, "M1");
         assert_eq!(mat, f.bytes("nch.mat"));
     }
-    export(&f, "nch.npy", "1");
+    export(&f, "nch.npy", "1", "M1");
     let np = f.bytes("nch.npy");
     assert_eq!(&np[..8], b"\x93NUMPY\x01\x00");
     let raw = numbers(&np[10 + u16::from_le_bytes([np[8], np[9]]) as usize..]);

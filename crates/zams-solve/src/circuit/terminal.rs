@@ -23,6 +23,17 @@ pub struct TerminalCaps {
 }
 
 impl TerminalCaps {
+    fn pair(nodes: [Node; 2], value: f64) -> Result<Self> {
+        Self::new(
+            ["p", "n"].map(String::from).into(),
+            nodes.into(),
+            CapLaw::Charge,
+            &[0.; 4],
+            vec![value, -value, -value, value],
+            &[0, 1],
+        )
+    }
+
     /// Largest absolute row/column sum and its relative error budget in F.
     pub fn conservation(&self) -> (f64, f64) {
         let n = self.pins.len();
@@ -178,10 +189,14 @@ pub struct DevicePoint {
 }
 
 pub(super) fn stamp(dev: &dyn DeviceEval, x: &[f64]) -> LocalStamp {
+    stamp_at(dev, x, 0.)
+}
+
+fn stamp_at(dev: &dyn DeviceEval, x: &[f64], time: f64) -> LocalStamp {
     let mut out = LocalStamp::default();
     evaluate(
         dev,
-        0.,
+        time,
         x,
         EvalMode {
             analysis: Analysis::Ac,
@@ -193,12 +208,136 @@ pub(super) fn stamp(dev: &dyn DeviceEval, x: &[f64]) -> LocalStamp {
     out
 }
 
+impl CircuitBuilder {
+    /// Identify a charge law for terminal inspection. The first `ports`
+    /// local entries are plates and controls, followed by private equations.
+    pub fn record_charge_device(&mut self, name: &str, index: usize, ports: usize) {
+        self.charge_devices.push((name.to_owned(), index, ports));
+    }
+}
+
 impl Circuit {
     pub fn named_nodes(&self) -> impl Iterator<Item = (&str, Node)> {
         self.core.names.iter().map(|(key, &node)| (key, node))
     }
     pub fn fixed_capacitors(&self) -> &[(Node, Node, f64)] {
         &self.core.capacitors
+    }
+
+    /// Linearize standalone storage laws, including auxiliary ddt equations.
+    pub fn charge_caps<'a>(
+        &'a self,
+        x: &'a [f64],
+        time: f64,
+    ) -> impl Iterator<Item = (&'a str, Result<TerminalCaps>)> + 'a {
+        let caps = move |index: usize, ports: usize| {
+            let dev = self
+                .core
+                .devices
+                .get(index)
+                .ok_or_else(|| error("missing charge device"))?;
+            let dev = dev.0.as_ref();
+            if x.len() != self.core.init.len() || ports < 2 || ports > dev.nodes().len() {
+                return Err(error("invalid charge device dimensions"));
+            }
+            if !dev.has_nonlinear_charge() {
+                return Err(error("prescribed derivative has no charge stamp"));
+            }
+            let s = stamp_at(dev, x, time);
+            let ext: Vec<_> = (0..ports).collect();
+            TerminalCaps::new(
+                ext.iter().map(|i| i.to_string()).collect(),
+                dev.nodes()[..ports].to_vec(),
+                CapLaw::Charge,
+                &s.jf,
+                s.jq,
+                &ext,
+            )
+        };
+        self.core
+            .charge_devices
+            .iter()
+            .map(move |(name, index, ports)| (name.as_str(), caps(*index, *ports)))
+    }
+
+    /// Junction charge referred to the external pins, including diffusion
+    /// charge and any bottom/sidewall paths sharing a series resistance.
+    pub fn diode_caps(&self, index: usize, x: &[f64]) -> Result<TerminalCaps> {
+        if x.len() != self.core.init.len() {
+            return Err(error("diode bias dimension"));
+        }
+        // The s coefficient of (G+sC)/(1+R(G+sC)) is C/(1+RG)^2.
+        let external = |p, n, series: Option<usize>, g: f64, c: f64| {
+            let (outer, r) = series.map_or((p, 0.), |i| {
+                let (outer, _, r) = self.core.resistors[i];
+                (outer, r)
+            });
+            ([outer, n], c / (1. + r * (g + self.core.gmin)).powi(2))
+        };
+        let diode = self
+            .core
+            .diode_instances
+            .get(index)
+            .ok_or_else(|| error("missing diode"))?;
+        let (nodes, cap) = match diode {
+            DiodeInstance::Standard(i) => {
+                let d = &self.core.diodes[*i];
+                let c = d
+                    .charge_device
+                    .map_or(0., |j| stamp(self.core.devices[j].0.as_ref(), x).jq[0]);
+                let g = d.operating_point(x).2;
+                external(d.p, d.n, d.series_resistor, g, c + d.gmin_cap)
+            }
+            DiodeInstance::Foundry {
+                junctions,
+                resistors,
+                gmin_caps,
+                ..
+            } => {
+                // Sum intrinsic stamps before eliminating a shared junction.
+                let mut paths = BTreeMap::new();
+                for (j, &gmin_cap) in junctions.clone().zip(gmin_caps) {
+                    let dev = self.core.devices[j].0.as_ref();
+                    let s = stamp(dev, x);
+                    let key = (dev.nodes()[0], dev.nodes()[1]);
+                    let (g, c) = paths.entry(key).or_insert((0., 0.));
+                    *g += s.jf[0];
+                    *c += s.jq[0] + gmin_cap;
+                }
+                let mut nodes = [GROUND; 2];
+                let mut total = 0.;
+                for ((p, n), (g, c)) in paths {
+                    let rs = resistors.clone().find(|&i| self.core.resistors[i].1 == p);
+                    let (pins, value) = external(p, n, rs, g, c);
+                    nodes = pins;
+                    total += value;
+                }
+                (nodes, total)
+            }
+        };
+        TerminalCaps::pair(nodes, cap)
+    }
+
+    /// Physical D/G/S charge matrix after eliminating private RD/RS nodes.
+    pub fn jfet_caps(&self, index: usize, x: &[f64]) -> Result<TerminalCaps> {
+        if x.len() != self.core.init.len() {
+            return Err(error("JFET bias dimension"));
+        }
+        let jf = self
+            .core
+            .jfets
+            .get(index)
+            .ok_or_else(|| error("missing JFET"))?;
+        let ext = jf.external_pins();
+        let s = stamp(jf.as_ref(), x);
+        TerminalCaps::new(
+            ["d", "g", "s"].map(String::from).into(),
+            ext.map(|i| jf.nodes()[i]).into(),
+            CapLaw::Charge,
+            &s.jf,
+            s.jq,
+            &ext,
+        )
     }
 
     /// Includes anonymous front-end instances in assembly order. Their

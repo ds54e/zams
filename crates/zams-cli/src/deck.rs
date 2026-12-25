@@ -1141,7 +1141,11 @@ impl LoadedDeck {
             if legacy_fingerprint {
                 device.use_legacy_checkpoint_fingerprint();
             }
+            let ports = zams_solve::DeviceEval::nodes(&device).len();
             let index = b.device(Box::new(device));
+            if ir.has_branch_charge() {
+                b.record_charge_device(&path.to_string_lossy(), index, ports);
+            }
             if capture_noise && !(ir.noise_rows().is_empty() && ir.flicker_rows().is_empty()) {
                 let mut labels = BTreeMap::new();
                 for (kind, rows) in [("source", ir.noise_rows()), ("flicker", ir.flicker_rows())] {

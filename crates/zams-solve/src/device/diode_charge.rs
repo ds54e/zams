@@ -721,13 +721,15 @@ impl FoundryDiodeModel {
         DiodeCapacitance::new(cap.cjo, cap.vj, cap.m, cap.fc, cap.tt)
     }
 
+    /// Return the linear diffusion capacitance stamped on the bottom
+    /// and sidewall paths, in junction assembly order.
     pub(crate) fn stamp(
         self,
         builder: &mut crate::CircuitBuilder,
         nodes: [Node; 2],
         model: DiodeModel,
         temp: f64,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<[f64; 2]> {
         if !self.pj.is_finite() || self.pj < 0. {
             return Err(crate::error(format!(
                 "diode pj must be finite and nonnegative, got pj={:?}",
@@ -877,11 +879,12 @@ impl FoundryDiodeModel {
         };
         // SPICE adds a single numerical shunt per active foundry path.
         // A shared bottom and sidewall have one such path after RS.
+        let mut gmin_caps = [0.; 2];
         if !open {
-            builder.diode_gmin(j, n, cap.tt);
+            gmin_caps[0] = builder.diode_gmin(j, n, cap.tt);
         }
         if has_side && (open || js != j) {
-            builder.diode_gmin(js, n, side_cap.tt);
+            gmin_caps[1] = builder.diode_gmin(js, n, side_cap.tt);
         }
         // A shared pair has one flicker source, but still stamps each
         // junction's charge, conduction and shot noise independently.
@@ -901,7 +904,7 @@ impl FoundryDiodeModel {
         if has_side {
             builder.device(Box::new(junction(js, side, side_noise)));
         }
-        Ok(())
+        Ok(gmin_caps)
     }
 }
 

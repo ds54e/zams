@@ -37,6 +37,14 @@ pub(crate) struct Jfet {
 }
 
 impl Jfet {
+    pub(crate) fn external_pins(&self) -> [usize; 3] {
+        let mut pins = [0, 1, 2];
+        for &(inner, outer, _) in &self.series {
+            pins[inner] = outer;
+        }
+        pins
+    }
+
     pub fn new(
         nodes: [Node; 3],
         card: &crate::ModelCard,

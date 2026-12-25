@@ -2087,20 +2087,83 @@ impl Circuit {
         .map_err(native_error)
     }
 
-    /// PSP103 exports vdss and ide (total drain current). Its polarity-normalized
-    /// vgt and vsat distinguish cutoff (0), linear (1), and saturation (2).
+    fn op_model(&self, instance: usize) -> Result<&str> {
+        self.core
+            .recipes
+            .get(instance)
+            .map(|(recipe, _)| recipe.model.as_ref())
+            .ok_or_else(|| error("unknown OSDI instance index"))
+    }
+
+    fn psp103(model: &str) -> bool {
+        ["PSP103VA", "PSP103TVA", "PSPNQS103VA"]
+            .iter()
+            .any(|name| model.eq_ignore_ascii_case(name))
+    }
+
+    // Read the configured scalar so aliases and inherited X multipliers
+    // follow exactly the same path as the instance stamp.
+    fn instance_factor(&self, instance: usize, key: &str) -> Result<f64> {
+        use zams_osdi::OsdiError;
+        let w = self.workspace.lock().unwrap();
+        let native = w
+            .native
+            .as_ref()
+            .ok_or_else(|| error("no OSDI instances"))?;
+        let mut pool = native.pool.lock().unwrap();
+        let arena = pool
+            .devices
+            .get_mut(instance)
+            .ok_or_else(|| error("unknown OSDI instance index"))?;
+        match arena.get_real_param(ParamScope::Instance, key) {
+            Ok(value) => Ok(value),
+            Err(OsdiError::UnknownParam(_)) => Ok(1.),
+            Err(OsdiError::UnsupportedFeature(_)) => arena
+                .get_int_param(ParamScope::Instance, key)
+                .map(f64::from)
+                .map_err(native_error),
+            Err(e) => Err(native_error(e)),
+        }
+    }
+
+    /// Physical copies for drawn width. PSP's own MULT is independent
+    /// of the simulator multiplier and already enters its native outputs.
+    pub fn osdi_width_multiplier(&self, instance: usize) -> Result<f64> {
+        let model = self.op_model(instance)?;
+        let m = self.instance_factor(instance, "$mfactor")?;
+        if Self::psp103(model) {
+            Ok(m * self.instance_factor(instance, "mult")?)
+        } else if m == 0. && model.eq_ignore_ascii_case("bsim4_ecl") {
+            // Berkeley leaves an unspecified M input slot at zero. Explicit
+            // nonpositive values are rejected during setup.
+            Ok(1.)
+        } else {
+            Ok(m)
+        }
+    }
+
+    /// Copies still missing from native small-signal outputs. BSIM4 and
+    /// VBIC already include them, as do terminal currents and AC stamps.
+    pub fn osdi_opvar_scale(&self, instance: usize) -> Result<f64> {
+        let model = self.op_model(instance)?;
+        if Self::psp103(model)
+            || ["bsimbulk", "bsimcmg_va", "bsimsoi_va", "bjt505_va"]
+                .iter()
+                .any(|name| model.eq_ignore_ascii_case(name))
+        {
+            self.instance_factor(instance, "$mfactor")
+        } else {
+            Ok(1.)
+        }
+    }
+
+    /// PSP103 exports vdss and ide (active drain current per copy). Its
+    /// normalized vgt and vsat distinguish cutoff (0), linear (1), and saturation (2).
     /// Other models use their native region code. With |Id| <= abstol the
     /// gm/|Id| ratio is unresolved.
     pub fn mos_operating_point(&self, instance: usize, x: &[f64]) -> Result<MosOperatingPoint> {
-        let recipe = &self
-            .core
-            .recipes
-            .get(instance)
-            .ok_or_else(|| error("unknown OSDI instance index"))?
-            .0;
-        let psp = ["PSP103VA", "PSP103TVA", "PSPNQS103VA"]
-            .iter()
-            .any(|model| recipe.model.eq_ignore_ascii_case(model));
+        let psp = Self::psp103(self.op_model(instance)?);
+        let scale = self.osdi_opvar_scale(instance)?;
         let [gm, gds, vth, vdsat, cgg, id, region, vgt, vsat] = self.dc_opvars(
             instance,
             x,
@@ -2116,6 +2179,8 @@ impl Circuit {
                 "vsat",
             ],
         )?;
+        let [gm, gds, cgg] = [gm, gds, cgg].map(|v| v.map(|v| v * scale));
+        let id = if psp { id.map(|v| v * scale) } else { id };
         let region = if psp {
             vgt.zip(vsat).map(|(drive, margin)| {
                 if drive <= 0. {

@@ -125,7 +125,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         let (index, device) = deck
             .elements()
             .iter()
-            .filter(|e| matches!(e.kind, 'n' | 'm'))
+            .filter(|e| crate::deck::osdi_instance(&deck, e))
             .enumerate()
             .find(|(_, e)| e.name.eq_ignore_ascii_case(instance))
             .ok_or_else(|| format!("unknown OSDI instance {instance}"))?;
