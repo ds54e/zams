@@ -3,7 +3,7 @@
 //! scratch factorization caches belong to the destination process.
 use super::*;
 use crate::disk_io::{invalid, Decoder, Encoder};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 
 // Indices are bounded by 1e7. Leave white-only images byte compatible.
 const HAS_FITTED: u64 = 1 << 61;
@@ -30,11 +30,32 @@ enum Restore {
     VerifiedPrefix,
 }
 
+fn check_image_size(size: usize, limit: usize) -> Result<()> {
+    if size > limit {
+        return Err(error(format!(
+            "analog checkpoint exceeds image-size limit ({size} bytes > {limit} bytes)"
+        )));
+    }
+    Ok(())
+}
+
 impl Encoder {
     fn sample(&mut self, s: &ChargeSample) {
         self.float(s.time);
         self.floats(&s.x);
         self.floats(&s.q);
+    }
+
+    fn write_image(mut self, mut out: impl Write, context: &[u8], limit: usize) -> Result<()> {
+        self.word(context.len() as u64);
+        // Include the checksum before copying a potentially large caller context.
+        let size = self.0.len().saturating_add(context.len()).saturating_add(8);
+        check_image_size(size, limit)?;
+        self.0.extend_from_slice(context);
+        self.word(fnv1a(FNV_OFFSET, &self.0));
+        out.write_all(&self.0)
+            .and_then(|_| out.flush())
+            .map_err(|e| error(format!("writing analog checkpoint: {e}")))
     }
 }
 impl Decoder<'_> {
@@ -100,7 +121,7 @@ impl Simulator {
 
     fn write_disk(
         &self,
-        mut out: impl Write,
+        out: impl Write,
         context: &[u8],
         cp: &PortableCheckpoint,
         tral: Option<&crate::TralImage>,
@@ -280,12 +301,7 @@ impl Simulator {
             w.0.extend_from_slice(UIC_START);
             w.flag(cp.uic_start);
         }
-        w.word(context.len() as u64);
-        w.0.extend_from_slice(context);
-        w.word(fnv1a(FNV_OFFSET, &w.0));
-        out.write_all(&w.0)
-            .and_then(|_| out.flush())
-            .map_err(|e| error(format!("writing analog checkpoint: {e}")))
+        w.write_image(out, context, self.disk_image_limit(cp))
     }
 
     fn historical_disk_circuit(
@@ -381,11 +397,16 @@ impl Simulator {
         self.read_analog(input, Restore::Prepared)
     }
 
-    fn disk_read_limit(&self, cp: &PortableCheckpoint) -> usize {
-        // Even a cold template includes five full solution-width arrays.
-        // Allow for a filled Gear stencil, noise and device-local state on
-        // restart. Native Jacobian anchors and delay windows can dominate
-        // the template, so budget those separately by local row and port.
+    fn disk_image_limit(&self, cp: &PortableCheckpoint) -> usize {
+        // Only use fixed dimensions. The five solution-width arrays exist at
+        // startup, but cp.size_bytes() grows with history, noise and probes.
+        let template = size_of_val(cp)
+            .saturating_add(size_of_val(&*cp.x).saturating_mul(5))
+            .saturating_add(size_of_val(&*cp.switches))
+            .saturating_add(size_of_val(&*cp.guards))
+            .saturating_add(size_of_val(&*cp.transitions))
+            .saturating_add(size_of_val(&*cp.drivers))
+            .saturating_add(size_of_val(&*cp.norton));
         let local = self.circuit.truncation_size().saturating_sub(cp.x.len());
         let delays = self
             .circuit
@@ -394,13 +415,15 @@ impl Simulator {
             .fold(self.circuit.line_history.len(), |rows, channel| {
                 rows.saturating_add(channel.waves.len())
             });
-        // Leave headroom for caller context and variable-length histories.
-        // This is a read ceiling, never an up-front allocation.
+        // Allow for caller context, a full Gear stencil and native Jacobian
+        // anchors. Each 16 MiB delay window holds over 340k endpoints, even
+        // at 40 bytes per endpoint plus an 8-byte arrival. Never preallocate it.
         (256usize << 20)
-            .saturating_add(cp.size_bytes().saturating_mul(8))
+            .saturating_add(template.saturating_mul(8))
             .saturating_add(cp.limiter_states.as_deref().map_or(0, size_of_val))
             .saturating_add(local.saturating_mul(1024))
-            .saturating_add(delays.saturating_mul(256 << 10))
+            .saturating_add(delays.saturating_mul(16 << 20))
+            .min(2 << 30)
             .min(isize::MAX as usize - 1)
     }
 
@@ -416,18 +439,19 @@ impl Simulator {
         // from an oversized stream with a valid prefix.
         let mut input = input.take(limit as u64 + 1);
         let mut bytes = vec![0; Self::ANALOG_CHECKPOINT_MAGIC.len()];
-        input.read_exact(&mut bytes).map_err(read_error)?;
+        input.read_exact(&mut bytes).map_err(|e| match e.kind() {
+            ErrorKind::UnexpectedEof => invalid(),
+            _ => read_error(e),
+        })?;
         Self::disk_payload(&bytes)?;
         input.read_to_end(&mut bytes).map_err(read_error)?;
-        if bytes.len() > limit {
-            return Err(error("analog checkpoint exceeds image-size limit"));
-        }
+        check_image_size(bytes.len(), limit)?;
         Ok(bytes)
     }
 
     fn read_analog(&mut self, input: impl Read, restore: Restore) -> Result<Vec<u8>> {
         let (cp, _) = self.disk_template()?;
-        let bytes = Self::read_image(input, self.disk_read_limit(&cp))?;
+        let bytes = Self::read_image(input, self.disk_image_limit(&cp))?;
         let events = !self.circuit.event_bindings.is_empty();
         self.read_disk(&bytes, restore, cp, |cp, context| {
             let mut reader = Decoder(context);
@@ -625,12 +649,14 @@ impl Simulator {
             rejected: r.word()?,
             lte_rejected: r.word()?,
             damping_steps: r.word()?,
-            min_accepted: r.positive_or_inf()?,
+            min_accepted: r.finite_or_pos_inf()?,
             max_c_igid_squared: r.fraction()?,
             ..Default::default()
         };
-        // Only the empty set of accepted steps has an infinite minimum.
-        if (cp.stats.accepted == 0) != (cp.stats.min_accepted == f64::INFINITY) {
+        // Resetting Stats to its default leaves a zero minimum even after stepping.
+        if cp.stats.min_accepted < 0.
+            || (cp.stats.accepted != 0 && cp.stats.min_accepted == f64::INFINITY)
+        {
             return Err(invalid());
         }
         let counts = &mut cp.stats.rejection_reasons;
@@ -804,6 +830,8 @@ mod tests {
     fn startup_and_populated_stencils_round_trip_every_bit() -> Result<()> {
         let mut live = gear()?;
         let mut dest = gear()?;
+        let limit = dest.disk_image_limit(&dest.disk_template()?.0);
+        assert!(((256 << 20)..(257 << 20)).contains(&limit));
         assert_eq!(live.stats.min_accepted, f64::INFINITY);
         assert_eq!(live.current_probes[0].min_n, f64::INFINITY);
         for step in 0..=3 {
@@ -813,12 +841,30 @@ mod tests {
                     .push(CurrentProbe::new(x, crate::GROUND, 1.));
             }
             assert_eq!(live.accepted.bound_step, f64::INFINITY);
+            assert_eq!(live.disk_image_limit(&live.disk_template()?.0), limit);
             let image = save(&live)?;
             dest.restart_analog(&image[..])?;
             assert_eq!(save(&dest)?, image);
             live.step(1.)?;
             dest.step(1.)?;
             assert_eq!(save(&dest)?, save(&live)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reset_stats_round_trip_before_and_after_the_next_step() -> Result<()> {
+        let mut live = gear()?;
+        let mut dest = gear()?;
+        live.step(1.)?;
+        live.stats = Stats::default();
+        for accepted in 0..=1 {
+            let image = save(&live)?;
+            dest.restart_analog(&image[..])?;
+            assert_eq!(dest.stats.accepted, accepted);
+            assert_eq!(dest.stats.min_accepted.to_bits(), 0.0_f64.to_bits());
+            assert_eq!(save(&dest)?, image);
+            live.step(1.)?;
         }
         Ok(())
     }
@@ -890,8 +936,70 @@ mod tests {
         reject!(Arc::make_mut(&mut cp.probes)[0].charge, nonfinite);
         reject!(Arc::make_mut(&mut cp.probes)[0].min_n, nonfinite);
         reject!(cp.stats.min_accepted, nonfinite);
+        reject!(cp.stats.min_accepted, [-1.]);
         reject!(cp.stats.max_c_igid_squared, nonfinite);
         reject!(cp.stats.max_c_igid_squared, [-1., 1_f64.next_up()]);
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_magic_is_an_invalid_checkpoint() -> Result<()> {
+        let mut sim = gear()?;
+        for len in 0..Simulator::ANALOG_CHECKPOINT_MAGIC.len() {
+            let prefix = &Simulator::ANALOG_CHECKPOINT_MAGIC[..len];
+            assert_eq!(sim.restart_analog(prefix), Err(invalid()), "{len} bytes");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delay_history_budget_matches_a_fresh_restart() -> Result<()> {
+        let mut deck = String::from("V1 src 0 1\n");
+        for i in 0..64 {
+            deck.push_str(&format!("T{i} src 0 far{i} 0 Z0=64 TD=1\n"));
+        }
+        let build = || {
+            let config = Config {
+                initial_step: 0.125,
+                max_step: 0.125,
+                adaptive: false,
+                ..Default::default()
+            };
+            Simulator::new(crate::parse_netlist(&deck)?, config, vec![], false)
+        };
+        let mut live = build()?;
+        let mut dest = build()?;
+        live.advance(0.75)?;
+        let limit = dest.disk_image_limit(&dest.disk_template()?.0);
+        // Budget a full TD of 112k steps per line without allocating the 287 MB image.
+        assert!(limit >= 64 * 112_001 * 40);
+        assert_eq!(live.disk_image_limit(&live.disk_template()?.0), limit);
+        let image = save(&live)?;
+        dest.restart_analog(&image[..])?;
+        assert_eq!(save(&dest)?, image);
+        live.advance(1.25)?;
+        dest.advance(1.25)?;
+        assert_eq!(save(&dest)?, save(&live)?);
+        Ok(())
+    }
+
+    #[test]
+    fn image_limit_includes_context_and_checksum_on_both_paths() -> Result<()> {
+        let mut image = save(&gear()?)?;
+        let limit = image.len();
+        // Strip the empty context length and checksum to test the writer at a small limit.
+        let prefix = || Encoder(image[..limit - 16].to_vec());
+        let mut out = Vec::new();
+        prefix().write_image(&mut out, &[], limit)?;
+        assert_eq!(out, image);
+
+        out.clear();
+        let err = prefix().write_image(&mut out, &[1], limit).unwrap_err();
+        assert!(out.is_empty());
+        assert!(err.to_string().contains(&format!("{} bytes", limit + 1)));
+        assert!(err.to_string().contains(&format!("{limit} bytes")));
+        image.push(1);
+        assert_eq!(Simulator::read_image(&image[..], limit), Err(err));
         Ok(())
     }
 
