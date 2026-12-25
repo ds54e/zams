@@ -568,12 +568,12 @@ fn event_shooting_cannot_certify_a_numerically_damped_tank() {
 
 #[test]
 fn event_shooting_checks_oscillatory_growth_above_256_charge_rows() {
-    // Two tank rows plus 255 independent RC loads. The loads cannot change
-    // the tank's energy balance, but put the growth check on its sparse path.
-    let padding: String = (0..255)
-        .map(|i| format!("Rpad{i} pad{i} 0 1\nCpad{i} pad{i} 0 1u\n"))
-        .collect();
-    let solve = |g: f64| {
+    // Independent RC loads put the two-row tank on the sparse path
+    // without changing its energy balance.
+    let solve = |loads: usize, g: f64| {
+        let padding: String = (0..loads)
+            .map(|i| format!("Rpad{i} pad{i} 0 1\nCpad{i} pad{i} 0 1u\n"))
+            .collect();
         let circuit = parse_netlist(&format!(
             "Vg gate 0 pulse(0 1 1u 200n 200n 3.8u 10u)
              S1 tank 0 gate 0 sw
@@ -589,12 +589,43 @@ fn event_shooting_checks_oscillatory_growth_above_256_charge_rows() {
         let s = Simulator::new(circuit, cfg, vec![], true).unwrap();
         PeriodicOrbit::shoot_events(&s, shot(), None)
     };
-    solve(0.02).unwrap();
-    // g + 1/Rsw < 0 in both phases, even though BE damps both grids.
-    assert!(matches!(
-        solve(-0.02),
-        Err(CellError::Undecidable(..) | CellError::Unstable(..))
-    ));
+    for loads in [255, 300] {
+        solve(loads, 0.02).unwrap();
+        // g + 1/Rsw < 0 in both phases, even though BE damps both grids.
+        assert!(matches!(
+            solve(loads, -0.02),
+            Err(CellError::Undecidable(..))
+        ));
+    }
+}
+
+#[test]
+fn event_shooting_certifies_a_257_node_rc_ladder() {
+    // Only the first node has a resistive path directly to ground.
+    let (n, r, c) = (257, 1e3, 1e-12);
+    for coupling in [0., c] {
+        let mut b = CircuitBuilder::new();
+        let mut previous = GROUND;
+        for i in 0..n {
+            let node = b.node(&format!("x{i}"));
+            b.resistor(previous, node, r);
+            b.capacitor(node, GROUND, c);
+            if coupling > 0. {
+                b.capacitor(previous, node, coupling);
+            }
+            previous = node;
+        }
+        let s = Simulator::new(b.build().unwrap(), config(32), vec![], true).unwrap();
+        let orbit = PeriodicOrbit::shoot_events(&s, shot(), None).unwrap();
+        // The end-grounded chain Laplacian has smallest eigenvalue lambda.
+        // In that mode G = lambda / r and C = c + coupling * lambda.
+        let angle = std::f64::consts::PI / (4 * n + 2) as f64;
+        let lambda = 4. * angle.sin().powi(2);
+        let expected = (-lambda * T / (r * (c + coupling * lambda))).exp();
+        for values in [&orbit.multipliers, &orbit.refined_multipliers] {
+            assert!((values[0].abs() - expected).abs() < 1e-5);
+        }
+    }
 }
 
 #[test]

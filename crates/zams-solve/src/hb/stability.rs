@@ -774,8 +774,17 @@ fn sparse_growth_frequency(pencil: &Jacobian, pinned: &[bool], h: f64) -> Result
         if rows.len() < 2 {
             continue;
         }
+        if rows.len() > MAX_DENSE_ORDER {
+            if sparse_event_decay(&sub) {
+                continue;
+            }
+            return Err(AmsError::FloquetUnresolved(format!(
+                "cannot certify decay of an event block with {} storage rows",
+                rows.len()
+            )));
+        }
         work += (rows.len() as u128).pow(3);
-        if rows.len() > MAX_DENSE_ORDER || work > MAX_SPARSE_DENSE_WORK {
+        if work > MAX_SPARSE_DENSE_WORK {
             return Err(AmsError::FloquetUnresolved(
                 "event oscillation check exceeds the dense block budget".into(),
             ));
@@ -786,6 +795,82 @@ fn sparse_growth_frequency(pencil: &Jacobian, pinned: &[bool], h: f64) -> Result
         omega = omega.max(frequency);
     }
     Ok(Some(omega))
+}
+
+// Reverse the flux rows with S. For every finite pole,
+// x* sym(SG) x = -Re(s) x* SC x. With SC >= 0 and sym(SG) positive
+// definite on the lossy coordinates, a non-decaying mode must vanish
+// there. Check that the remaining coordinates are then forced to zero.
+fn sparse_event_decay((g, c): &Jacobian) -> bool {
+    let n = g.dim();
+    let sign = |i| if c.get(i, i) < 0. { -1. } else { 1. };
+    let loss: Vec<_> = (0..n).map(|i| sign(i) * g.get(i, i)).collect();
+    let mut constrained = vec![false; n];
+    let mut comparison = Matrix::new(n);
+    for (i, &d) in loss.iter().enumerate() {
+        // Check symmetric diagonal dominance of SC. Round the radius up
+        // only on inexact additions so exact capacitive ties are allowed.
+        let mut off = 0.;
+        for &(j, v) in c.row(i) {
+            if !v.is_finite() || sign(i) * v != sign(j) * c.get(j, i) {
+                return false;
+            }
+            if i != j {
+                let (sum, tail) = crate::linear::two_sum(off, v.abs());
+                off = if tail > 0. { sum.next_up() } else { sum };
+            }
+        }
+        if c.get(i, i).abs() < off || !d.is_finite() || d < 0. {
+            return false;
+        }
+        // For reciprocal G, opposite-sign couplings cancel exactly in
+        // sym(SG). Replace isolated zero rows by identity for the solve.
+        comparison.add(i, i, if d == 0. { 1. } else { d });
+        for &(j, v) in g.row(i) {
+            if !v.is_finite() || v != g.get(j, i) {
+                return false;
+            }
+            if j != i && sign(i) == sign(j) {
+                if d == 0. {
+                    return false;
+                }
+                comparison.add(i, j, -v.abs());
+            }
+        }
+        if d > 0. && c.row(i).iter().all(|&(j, _)| loss[j] > 0.) {
+            // With all lossy coordinates zero, a KCL row containing just
+            // one lossless current forces that current to vanish too.
+            let mut free = g.row(i).iter().filter(|&&(j, v)| loss[j] == 0. && v != 0.);
+            if let (Some(&(j, _)), None) = (free.next(), free.next()) {
+                constrained[j] = true;
+            }
+        }
+    }
+    (0..n).all(|i| loss[i] > 0. || constrained[i]) && scaled_diagonal_dominance(&comparison)
+}
+
+// A positive scaling w with comparison * w > 0 proves strict
+// diagonal dominance after scaling, even for an end-grounded ladder.
+// The solve only proposes w. Bound each weighted row outwards.
+fn scaled_diagonal_dominance(comparison: &Matrix) -> bool {
+    let n = comparison.dim();
+    let Ok((w, _)) =
+        crate::linear::solve(comparison, &vec![1.; n], &crate::linear::Backend::Sparse)
+    else {
+        return false;
+    };
+    if !w.iter().all(|&v| v.is_finite() && v > 0.) {
+        return false;
+    }
+    (0..n).all(|i| {
+        let mut radius = 0.;
+        for &(j, v) in comparison.row(i) {
+            if j != i {
+                radius = (radius + (v.abs() * w[j]).next_up()).next_up();
+            }
+        }
+        (comparison.get(i, i) * w[i]).next_down() > radius
+    })
 }
 
 // Nonzero eigenvalues of alpha C(G+alpha C)^-1 are alpha/(alpha-s).

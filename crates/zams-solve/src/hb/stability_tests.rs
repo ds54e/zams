@@ -369,6 +369,44 @@ fn sparse_event_floquet_withholds_an_unresolved_oscillatory_block() -> Result<()
 }
 
 #[test]
+fn sparse_event_floquet_requires_decay_in_the_whole_tank_block() -> Result<()> {
+    let check = |shunt: f64, current_loop: bool| -> Result<Option<f64>> {
+        let mut b = CircuitBuilder::new();
+        let tank = b.node("tank");
+        b.capacitor(tank, GROUND, 1.);
+        b.vccs(tank, GROUND, tank, GROUND, shunt);
+        for i in 1..MAX_DENSE_ORDER {
+            let node = b.node(&format!("x{i}"));
+            b.resistor(tank, node, 1.);
+            b.capacitor(node, GROUND, 1e-4);
+        }
+        b.inductor(tank, GROUND, 1.);
+        if current_loop {
+            let mid = b.node("mid");
+            b.resistor(mid, GROUND, 1.);
+            b.capacitor(mid, GROUND, 1.);
+            b.inductor(tank, mid, 1.);
+            b.inductor(mid, GROUND, 1.);
+        }
+        let circuit = b.build()?;
+        circuit.resolved_growth_frequency(0., &vec![0.; circuit.physical_unknowns()], 0.125)
+    };
+    assert_eq!(check(0.1, false)?, Some(0.));
+    // The tank diagonal stays positive. Clearing s(1 + 1e-4 s) from
+    // the admittance leaves a cubic with negative linear coefficient.
+    assert!(matches!(
+        check(-0.1, false),
+        Err(AmsError::FloquetUnresolved(_))
+    ));
+    // A circulating current in a closed loop of three ideal inductors never decays.
+    assert!(matches!(
+        check(0.1, true),
+        Err(AmsError::FloquetUnresolved(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn sparse_rc_blocks_do_not_mask_stiff_growth_or_marginal_poles() -> Result<()> {
     let mut pencil = identity_pencil(260);
     pencil.1.add(0, 1, -1.);
