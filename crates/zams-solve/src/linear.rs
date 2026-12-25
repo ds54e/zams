@@ -405,7 +405,17 @@ impl Matrix {
             [a, b] => term(a) + term(b),
             [a, b, c] => term(a) + term(b) + term(c),
             [a, b, c, d] => term(a) + term(b) + term(c) + term(d),
-            entries => entries.iter().map(term).sum(),
+            entries => {
+                let (groups, tail) = entries.as_chunks::<4>();
+                let mut sum = -0.;
+                for [a, b, c, d] in groups {
+                    sum += term(a);
+                    sum += term(b);
+                    sum += term(c);
+                    sum += term(d);
+                }
+                tail.iter().fold(sum, |s, e| s + term(e))
+            }
         }
     }
     pub(crate) fn product_workers(&self, workers: usize) -> usize {
@@ -2257,6 +2267,8 @@ struct SparseSlots {
     // Small reduced systems repeatedly check live CSC coefficients in
     // CSR order. Bind both gather indices in one compact stream.
     residual_slots: Vec<[u16; 2]>,
+    long_rows: Vec<(usize, std::ops::Range<usize>)>,
+    residual_segments: Vec<std::ops::Range<usize>>,
     diagonal: Vec<usize>,
 }
 
@@ -2266,10 +2278,11 @@ impl SparseSlots {
         if a.dim() != pattern.n || a.nnz() != self.csr_to_csc.len() {
             return false;
         }
-        let mut slots = self.csr_to_csc.iter();
+        let mut slots = self.csr_to_csc.as_slice();
         for (i, row) in a.rows().enumerate() {
-            for &(j, v) in row {
-                let dst = *slots.next().unwrap();
+            let (targets, rest) = slots.split_at(row.len());
+            slots = rest;
+            for (&(j, v), &dst) in row.iter().zip(targets) {
                 if j >= pattern.n
                     || pattern.row_idx[dst] != i
                     || !(pattern.col_ptr[j]..pattern.col_ptr[j + 1]).contains(&dst)
@@ -2355,11 +2368,29 @@ impl SparseSlots {
         } else {
             Vec::new()
         };
+        // Split long rail rows once. Their dot products and absolute scales use
+        // identical segment boundaries for all worker counts.
+        let mut long_rows = Vec::new();
+        let mut residual_segments = Vec::new();
+        let mut offset = 0;
+        for (i, row) in a.rows().enumerate() {
+            let end = offset + row.len();
+            if row.len() >= 2048 {
+                let first = residual_segments.len();
+                for k in (offset..end).step_by(256) {
+                    residual_segments.push(k..end.min(k + 256));
+                }
+                long_rows.push((i, first..residual_segments.len()));
+            }
+            offset = end;
+        }
         Ok(Arc::new(Self {
             pattern,
             csr_to_csc,
             csc_to_csr,
             residual_slots,
+            long_rows,
+            residual_segments,
             diagonal,
         }))
     }
@@ -2397,17 +2428,18 @@ impl NewtonPlan {
 // Both Schur levels need CSC indices, but a successful second reduction
 // never needs the first level's LU schedule. Share even a failed analysis
 // across workers while keeping pivot decisions and numeric storage private.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ReducedPlan {
     slots: Arc<SparseSlots>,
-    schedule: OnceLock<Result<NewtonPlan>>,
+    // Clones made before the first solve must also share the lazy analysis.
+    schedule: Arc<OnceLock<Result<NewtonPlan>>>,
 }
 
 impl ReducedPlan {
     pub(crate) fn analyze(a: &Matrix) -> Result<Self> {
         Ok(Self {
             slots: SparseSlots::analyze(a, true)?,
-            schedule: OnceLock::new(),
+            schedule: Arc::default(),
         })
     }
 
@@ -2432,7 +2464,7 @@ impl ReducedPlan {
 
 /// A caller-owned structural cache for a sequence of numeric analyses.
 /// Each returned factor remains independent when the slot is rebound.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PlanSlot {
     slots: Option<Arc<SparseSlots>>,
     symbolic: Option<Arc<crate::sparse_lu::Symbolic>>,
@@ -2477,8 +2509,7 @@ pub struct SparseFactor {
     chunk_errors: Vec<ResidualCheck>,
     map: FactorMap,
     changed_columns: Vec<usize>,
-    long_rows: Vec<(usize, std::ops::Range<usize>)>,
-    residual_segments: Vec<(std::ops::Range<usize>, [f64; 3])>,
+    residual_segments: Vec<[f64; 3]>,
     values: Vec<f64>,
 }
 
@@ -2486,7 +2517,7 @@ pub struct SparseFactor {
 // also supports segmented reductions of long supply rails.
 #[inline(always)]
 fn csc_row_sum(
-    terms: impl Iterator<Item = (usize, usize)>,
+    mut terms: impl Iterator<Item = (usize, usize)>,
     values: &[f64],
     x: &[f64],
     mut scale: f64,
@@ -2495,10 +2526,20 @@ fn csc_row_sum(
     // Nonnegative finite binary64 values have the same integer ordering.
     // Non-finite terms fail the residual check below.
     let mut max = 0_u64;
-    for (slot, j) in terms {
+    while let Some((slot, j)) = terms.next() {
         let a = values[slot];
-        max = max.max(a.abs().to_bits());
         let term = a * x[j];
+        ax += term;
+        scale += term.abs();
+        let Some((slot, j)) = terms.next() else {
+            max = max.max(a.abs().to_bits());
+            break;
+        };
+        let b = values[slot];
+        // Only the integer magnitude comparisons are grouped. Both dot
+        // products still accumulate one term at a time in CSR order.
+        max = max.max(a.abs().to_bits().max(b.abs().to_bits()));
+        let term = b * x[j];
         ax += term;
         scale += term.abs();
     }
@@ -2563,22 +2604,6 @@ impl SparseFactor {
         values: Vec<f64>,
         numeric_matching: bool,
     ) -> Self {
-        // Split long rail rows once. Their dot products and absolute scales use
-        // identical segment boundaries for all worker counts.
-        let mut long_rows = Vec::new();
-        let mut residual_segments = Vec::new();
-        let mut offset = 0;
-        for (i, row) in a.rows().enumerate() {
-            let end = offset + row.len();
-            if row.len() >= 2048 {
-                let first = residual_segments.len();
-                for k in (offset..end).step_by(256) {
-                    residual_segments.push((k..end.min(k + 256), [0.; 3]));
-                }
-                long_rows.push((i, first..residual_segments.len()));
-            }
-            offset = end;
-        }
         Self {
             row_warnings: None,
             csc_warning: None,
@@ -2605,8 +2630,7 @@ impl SparseFactor {
             } else {
                 Vec::new()
             },
-            long_rows,
-            residual_segments,
+            residual_segments: vec![[0.; 3]; slots.residual_segments.len()],
             backend,
             jacobian: Default::default(),
             map: FactorMap {
@@ -2824,10 +2848,12 @@ impl SparseFactor {
             self.changed_columns.clear();
             for (j, range) in self.map.plan.pattern.col_ptr.windows(2).enumerate() {
                 let mut changed = false;
-                for s in range[0]..range[1] {
-                    let v = entries[self.map.plan.csc_to_csr[s]].1;
-                    changed |= self.values[s].to_bits() != v.to_bits();
-                    self.values[s] = v;
+                let column = range[0]..range[1];
+                let sources = &self.map.plan.csc_to_csr[column.clone()];
+                for (old, &src) in self.values[column].iter_mut().zip(sources) {
+                    let v = entries[src].1;
+                    changed |= old.to_bits() != v.to_bits();
+                    *old = v;
                 }
                 if changed {
                     self.changed_columns.push(j);
@@ -3145,16 +3171,29 @@ impl SparseFactor {
         };
         // With no segmented rails and a single lane the chunk maxima
         // are identical to one ordered pass, including the finite gate.
-        let check = if self.long_rows.is_empty()
+        let check = if self.map.plan.long_rows.is_empty()
             && b.len() <= 4096
             && workers_for(workers, flat.entries.len(), 3 * CHUNK_CSC) == 1
         {
             let mut check = ResidualCheck::default();
-            for (offsets, &rhs) in flat.offsets.windows(2).zip(b) {
-                let row = offsets[0]..offsets[1];
-                let len = row.len();
-                let [ax, scale, max] = sum(row, rhs.abs());
-                check.row(rhs, rhs - ax, scale, max, len + 1);
+            if pairs.is_empty() {
+                for (offsets, &rhs) in flat.offsets.windows(2).zip(b) {
+                    let row = offsets[0]..offsets[1];
+                    let len = row.len();
+                    let [ax, scale, max] = sum(row, rhs.abs());
+                    check.row(rhs, rhs - ax, scale, max, len + 1);
+                }
+            } else {
+                // Consume each packed row once, without the segmented
+                // callback or repeated tests of the index width.
+                let mut rest = pairs.as_slice();
+                for (offsets, &rhs) in flat.offsets.windows(2).zip(b) {
+                    let (row, next) = rest.split_at(offsets[1] - offsets[0]);
+                    rest = next;
+                    let terms = row.iter().map(|&[s, j]| (s as usize, j as usize));
+                    let [ax, scale, max] = csc_row_sum(terms, csc, x, rhs.abs());
+                    check.row(rhs, rhs - ax, scale, max, row.len() + 1);
+                }
             }
             if !check.eta.is_finite() {
                 return Err(error("non-finite CSC residual"));
@@ -3168,7 +3207,7 @@ impl SparseFactor {
                 sum,
                 &mut self.residual_segments,
                 &mut self.chunk_errors,
-                &self.long_rows,
+                &self.map.plan,
             )?
         };
         #[cfg(any(test, feature = "profiling-counters"))]
@@ -3229,9 +3268,9 @@ impl SparseFactor {
         b: &[f64],
         workers: usize,
         sum: impl Fn(std::ops::Range<usize>, f64) -> [f64; 3] + Sync,
-        segments: &mut [(std::ops::Range<usize>, [f64; 3])],
+        segments: &mut [[f64; 3]],
         errors: &mut [ResidualCheck],
-        long_rows: &[(usize, std::ops::Range<usize>)],
+        plan: &SparseSlots,
     ) -> Result<ResidualCheck> {
         // Keep the same segments and fold order even when both passes fit
         // on the caller.
@@ -3243,8 +3282,8 @@ impl SparseFactor {
             CHUNK_CSC
         };
         let workers = workers_for(workers, flat.entries.len(), grain);
-        parallel(segments, workers, 2, |_, (range, v)| {
-            *v = sum(range.clone(), 0.);
+        parallel(segments, workers, 2, |k, v| {
+            *v = sum(plan.residual_segments[k].clone(), 0.);
             Ok(())
         })?;
         parallel(errors, workers, 2, |chunk, err| {
@@ -3257,11 +3296,12 @@ impl SparseFactor {
                 let [ax, scale, max] = if len < 2048 {
                     sum(row, rhs.abs())
                 } else {
+                    let long_rows = &plan.long_rows;
                     let k = long_rows.binary_search_by_key(&i, |r| r.0).unwrap();
                     let parts = &segments[long_rows[k].1.clone()];
                     parts
                         .iter()
-                        .fold([0., rhs.abs(), 0_f64], |[ax, scale, max], (_, v)| {
+                        .fold([0., rhs.abs(), 0_f64], |[ax, scale, max], v| {
                             [ax + v[0], scale + v[1], max.max(v[2])]
                         })
                 };
@@ -5847,6 +5887,39 @@ fn constraint_back_substitution(
 #[cfg(test)]
 #[path = "linear_worker_tests.rs"]
 mod worker_tests;
+
+#[cfg(test)]
+#[test]
+fn reduced_clones_share_cold_schedule_and_rail_segments() -> Result<()> {
+    let n = 2051;
+    let mut a = Matrix::new(n);
+    for i in 0..n {
+        a.add(i, i, 2.);
+        if i != 0 {
+            a.add(0, i, -0.125);
+        }
+    }
+    a.freeze();
+    let values = Csc::from(&a).values;
+    let plan = ReducedPlan::analyze(&a)?;
+    assert_eq!(plan.slots.residual_segments.len(), 9);
+    let clone = plan.clone();
+    assert!(Arc::ptr_eq(&plan.slots, &clone.slots));
+    assert!(Arc::ptr_eq(&plan.schedule, &clone.schedule));
+    assert!(plan.schedule.get().is_none());
+    let run = |p: &ReducedPlan, threads| -> Result<_> {
+        let mut f = p.factorization(&a, threads)?;
+        let lu = f.sparse_numeric().unwrap();
+        lu.factor_csc(&values)?;
+        let x = lu.solve_csc(&a, &values, &vec![0.3; n], threads)?;
+        Ok(x.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+    };
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| run(&clone, 4));
+        assert_eq!(run(&plan, 1)?, other.join().unwrap()?);
+        Ok(())
+    })
+}
 
 #[cfg(test)]
 mod backward_error_tests {

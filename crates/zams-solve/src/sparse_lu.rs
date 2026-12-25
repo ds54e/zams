@@ -965,11 +965,11 @@ mod scalar {
         fn fixed_pivot(self, lower: impl Iterator<Item = Self>) -> Option<(f64, f64)> {
             let diag = self.abs();
             let max = super::max_abs(diag, lower);
-            if !max.is_finite() || diag == 0. {
+            if max.to_bits() >= f64::INFINITY.to_bits() || diag.to_bits() == 0 {
                 return None;
             }
             // A column maximum passes and its ratio is exactly one.
-            if diag == max {
+            if diag.to_bits() == max.to_bits() {
                 return Some((max, 1.));
             }
             super::passes_threshold(diag, max).then(|| (max, diag / max))
@@ -1007,8 +1007,11 @@ mod scalar {
 use scalar::Scalar;
 type Entry<T> = (usize, T);
 
+#[derive(Clone)]
 struct Columns<T = f64> {
-    ptr: Vec<usize>,
+    // Fixed-pivot updates change only the numeric entries. A new search can
+    // change the fill, in which case only the searching worker detaches.
+    ptr: Arc<[usize]>,
     entries: Vec<Entry<T>>,
 }
 
@@ -1019,11 +1022,12 @@ impl<T> Columns<T> {
             .try_reserve_exact(capacity)
             .map_err(|_| error("insufficient sparse factor capacity"))?;
         Ok(Self {
-            ptr: vec![0; n + 1],
+            ptr: std::iter::repeat_n(0, n + 1).collect(),
             entries,
         })
     }
 
+    #[inline]
     fn column(&self, k: usize) -> &[Entry<T>] {
         &self.entries[self.ptr[k]..self.ptr[k + 1]]
     }
@@ -1033,7 +1037,9 @@ impl<T> Columns<T> {
     }
 
     fn finish(&mut self, k: usize) {
-        self.ptr[k + 1] = self.entries.len();
+        if self.ptr[k + 1] != self.entries.len() {
+            Arc::make_mut(&mut self.ptr)[k + 1] = self.entries.len();
+        }
     }
 }
 
@@ -1112,13 +1118,20 @@ pub type ComplexGpLu = GilbertPeierls<crate::Complex64>;
 struct GpSymbolic {
     ordered: CscPattern,
     scatter: Vec<usize>,
+    identity_scatter: bool,
     col_perm: Vec<usize>,
+    // Independent dense BTF blocks. The strict triangles retain these
+    // lengths for every row pivot sequence, including structural zeros.
+    small_blocks: Vec<usize>,
     // original_row[matched row coordinate] -> original RHS coordinate
     original_row: Vec<usize>,
     l_capacity: usize,
     u_capacity: usize,
 }
 
+/// A clone can solve immediately. The ordered CSC and factor offsets are
+/// shared, while numeric entries, pivot choices and scratch are private.
+#[derive(Clone)]
 pub struct GilbertPeierls<T> {
     fill_limit: usize,
     symbolic: Arc<GpSymbolic>,
@@ -1126,6 +1139,9 @@ pub struct GilbertPeierls<T> {
     // row_perm[pivot column] -> matched row coordinate
     row_perm: Vec<usize>,
     inv_row_perm: Vec<usize>,
+    // Recomputed only when a pivot order is installed. With a matched
+    // diagonal throughout, L's row indices are already solve coordinates.
+    identity_pivots: bool,
     l: Columns<T>, // unit diagonal implicit; entries in matched row coordinates
     u: Columns<T>, // entries in pivot coordinates, in DFS triangular-solve order
     u_diag: Vec<T>,
@@ -1243,6 +1259,7 @@ impl GpLu {
     fn resume_dc(&mut self, pivots: Vec<usize>, value: impl Fn(usize) -> f64) -> Result<()> {
         debug_assert!(!self.valid && self.l.entries.is_empty() && self.u.entries.is_empty());
         self.row_perm = pivots;
+        self.identity_pivots = self.row_perm.iter().copied().eq(0..self.row_perm.len());
         for k in 0..self.row_perm.len() {
             self.dfs_reach(k);
             let pivot = self.row_perm[k];
@@ -1274,10 +1291,12 @@ impl GpLu {
             // Compare the fully assembled matrix, so integration coefficient
             // changes, wakeups, and speculative branches are all visible.
             let mut dirty = iter == 0 && self.check_pivot[k];
-            for slot in self.symbolic.ordered.column(k) {
-                let v = value(slot);
-                dirty |= self.values[slot].to_bits() != v.to_bits();
-                self.values[slot] = v;
+            let range = self.symbolic.ordered.column(k);
+            let start = range.start;
+            for (offset, old) in self.values[range].iter_mut().enumerate() {
+                let v = value(start + offset);
+                dirty |= old.to_bits() != v.to_bits();
+                *old = v;
             }
             // U's structural rows name every earlier L column read by k.
             // This is the dependency closure for the actual row permutation.
@@ -1378,6 +1397,7 @@ impl<T: Scalar> GilbertPeierls<T> {
                 return Err(error("pivoted LU fill exceeds storage budget"));
             }
         }
+        self.identity_pivots = self.row_perm.iter().copied().eq(0..self.row_perm.len());
         self.finish_factor(ratio);
         Ok(())
     }
@@ -1401,22 +1421,48 @@ impl<T: Scalar> GilbertPeierls<T> {
 
         // Each stored column is a row of the transpose. Gather Qᵀ b as we
         // solve Uᵀ z = Qᵀ b; U stores its diagonal separately.
+        let perm = &self.symbolic.col_perm[..n];
+        let diag = &self.u_diag[..n];
+        if self.l.entries.is_empty() && self.u.entries.is_empty() {
+            for k in 0..n {
+                work[k] = rhs[perm[k]] / diag[k];
+            }
+            for (&i, &v) in self.symbolic.original_row.iter().zip(work.iter()) {
+                rhs[i] = v;
+            }
+            return;
+        }
         for k in 0..n {
-            let mut v = rhs[self.symbolic.col_perm[k]];
+            let mut v = rhs[perm[k]];
             for &(j, u) in self.u.column(k) {
                 v -= u * work[j];
             }
-            work[k] = v / self.u_diag[k];
+            work[k] = v / diag[k];
         }
         // L has unit diagonal and stores row indices before numeric pivoting.
         // Scatter Pᵀ w through both the pivot permutation and the row matching.
-        for k in (0..n).rev() {
+        if self.identity_pivots {
+            self.transpose_lower(rhs, work, |i| i, |k| k);
+        } else {
+            self.transpose_lower(rhs, work, |i| self.inv_row_perm[i], |k| self.row_perm[k]);
+        }
+    }
+
+    #[inline]
+    fn transpose_lower(
+        &self,
+        rhs: &mut [T],
+        work: &mut [T],
+        position: impl Fn(usize) -> usize,
+        row: impl Fn(usize) -> usize,
+    ) {
+        for k in (0..work.len()).rev() {
             let mut v = work[k];
             for &(i, l) in self.l.column(k) {
-                v -= l * work[self.inv_row_perm[i]];
+                v -= l * work[position(i)];
             }
             work[k] = v;
-            rhs[self.symbolic.original_row[self.row_perm[k]]] = v;
+            rhs[self.symbolic.original_row[row(k)]] = v;
         }
     }
 }
@@ -1461,7 +1507,11 @@ impl<T: Scalar> GilbertPeierls<T> {
         if values.len() != self.symbolic.scatter.len() {
             return Err(error("wrong CSC value count"));
         }
-        scatter_csr_values(values, &self.symbolic.scatter, &mut self.values);
+        if self.symbolic.identity_scatter {
+            self.values.copy_from_slice(values);
+        } else {
+            scatter_csr_values(values, &self.symbolic.scatter, &mut self.values);
+        }
         Ok(())
     }
 
@@ -1493,13 +1543,16 @@ impl<T: Scalar> GilbertPeierls<T> {
                 self.u.entries.push((p, v));
                 update(&mut self.x, self.l.column(p), v);
                 self.x[i] = T::default();
-            } else if best == NONE
-                || v.abs() > max
-                || (v.abs() == max
-                    && self.symbolic.original_row[i] < self.symbolic.original_row[best])
-            {
-                best = i;
-                max = v.abs();
+            } else {
+                let magnitude = v.abs();
+                if best == NONE
+                    || magnitude > max
+                    || (magnitude == max
+                        && self.symbolic.original_row[i] < self.symbolic.original_row[best])
+                {
+                    best = i;
+                    max = magnitude;
+                }
             }
         }
         if max == 0. {
@@ -1534,21 +1587,24 @@ impl<T: Scalar> GilbertPeierls<T> {
         self.scatter_column(k);
         // The U slots themselves encode the original topological schedule.
         for (p, u) in self.u.column_mut(k) {
-            *u = std::mem::take(&mut self.x[self.row_perm[*p]]);
-            if !u.is_finite() {
+            let p = *p;
+            let v = std::mem::take(&mut self.x[self.row_perm[p]]);
+            *u = v;
+            if !v.is_finite() {
                 return None;
             }
-            update(&mut self.x, self.l.column(*p), *u);
+            update(&mut self.x, self.l.column(p), v);
         }
         let pivot = self.row_perm[k];
         let diag = std::mem::take(&mut self.x[pivot]);
-        let (max, ratio) = diag.fixed_pivot(self.l.column(k).iter().map(|&(i, _)| self.x[i]))?;
+        let lower = self.l.column_mut(k);
+        let (max, ratio) = diag.fixed_pivot(lower.iter().map(|&(i, _)| self.x[i]))?;
         if stage_entry && pivot != k {
             // Fresh factor prefers an available, healthy matched diagonal.
             // Otherwise it takes the largest candidate, ties by original row.
             if (self.inv_row_perm[k] > k && healthy(self.x[k], max))
                 || diag.abs() != max
-                || self.l.column(k).iter().any(|&(i, _)| {
+                || lower.iter().any(|&(i, _)| {
                     self.x[i].abs() == max
                         && self.symbolic.original_row[i] < self.symbolic.original_row[pivot]
                 })
@@ -1559,7 +1615,7 @@ impl<T: Scalar> GilbertPeierls<T> {
         self.check_pivot[k] = !stage_entry && pivot != k;
         self.u_diag[k] = diag;
         let mut changed = false;
-        for (i, l) in self.l.column_mut(k) {
+        for (i, l) in lower {
             let value = std::mem::take(&mut self.x[*i]) / diag;
             if PARTIAL {
                 changed |= !l.same_bits(value);
@@ -2019,8 +2075,18 @@ fn passes_threshold(magnitude: f64, max: f64) -> bool {
 // Magnitudes sort by unsigned IEEE bits. Infinities and all NaNs sort
 // above every finite magnitude, so one final check covers the entire scan.
 #[inline]
-pub(crate) fn max_abs(initial: f64, values: impl Iterator<Item = f64>) -> f64 {
-    f64::from_bits(values.fold(initial.abs().to_bits(), |m, v| m.max(v.abs().to_bits())))
+pub(crate) fn max_abs(initial: f64, mut values: impl Iterator<Item = f64>) -> f64 {
+    // Reduce pairs before extending the dependency chain. This also avoids
+    // a costly emulated packed u64 maximum on baseline x86-64.
+    let mut peak = initial.abs().to_bits();
+    while let Some(a) = values.next() {
+        let a = a.abs().to_bits();
+        let Some(b) = values.next() else {
+            return f64::from_bits(peak.max(a));
+        };
+        peak = peak.max(a.max(b.abs().to_bits()));
+    }
+    f64::from_bits(peak)
 }
 
 // HELIX stores off-block couplings separately, so a one-entry factor
@@ -2052,17 +2118,36 @@ fn short_lower(lower: &[f64]) -> Option<[u64; 2]> {
 // Both HELIX schedules use a zero ratio to request a fresh pivot search.
 #[inline]
 fn normalize_lower(diag: f64, lower: &mut [f64]) -> f64 {
-    let Some((_, ratio)) = diag.fixed_pivot(lower.iter().copied()) else {
-        return 0.;
-    };
-    for v in lower {
-        *v /= diag;
+    #[inline(always)]
+    fn normalize(diag: f64, lower: &mut [f64]) -> f64 {
+        let Some((_, ratio)) = diag.fixed_pivot(lower.iter().copied()) else {
+            return 0.;
+        };
+        for v in lower {
+            *v /= diag;
+        }
+        ratio
     }
-    ratio
+    // A diagonal block of width 1..=4 has at most three multipliers per
+    // pivot. Expose the exact lengths to both the pivot check and division.
+    match lower {
+        [] => f64::from(diag.is_finite() && diag != 0.),
+        a @ [_] => normalize(diag, a),
+        a @ [_, _] => normalize(diag, a),
+        a @ [_, _, _] => normalize(diag, a),
+        _ => normalize(diag, lower),
+    }
 }
 
-fn update<T: Scalar>(x: &mut [T], lower: &[Entry<T>], u: T) {
-    for &(i, l) in lower {
+#[inline]
+fn update<T: Scalar>(x: &mut [T], column: &[Entry<T>], u: T) {
+    let (groups, tail) = column.as_chunks::<4>();
+    for group in groups {
+        for &(i, l) in group {
+            x[i] -= l * u;
+        }
+    }
+    for &(i, l) in tail {
         x[i] -= l * u;
     }
 }
@@ -2082,6 +2167,7 @@ impl<T: Scalar> GilbertPeierls<T> {
             symbolic,
             row_perm: vec![NONE; n],
             inv_row_perm: vec![NONE; n],
+            identity_pivots: false,
             u_diag: vec![T::default(); n],
             pivot_ratio: vec![0.; n],
             check_pivot: vec![false; n],
@@ -2112,10 +2198,10 @@ impl<T: Scalar> SparseLuBackend<T> for GilbertPeierls<T> {
         let matched = matching(&sorted)?;
         // Keep the fallback symbolic. A later transient stamp can have
         // very different magnitudes from the DC matrix on this pattern.
-        let col_perm = if T::BLOCK_AMD {
-            ordering::btf_amd(&sorted, &matched).0
+        let (col_perm, ends) = if T::BLOCK_AMD {
+            ordering::btf_amd(&sorted, &matched)
         } else {
-            ordering::amd(&sorted, &matched)
+            (ordering::amd(&sorted, &matched), Vec::new())
         };
         let original_row: Vec<_> = col_perm.iter().map(|&j| matched[j]).collect();
         let row_order = inverse(&original_row);
@@ -2141,6 +2227,22 @@ impl<T: Scalar> SparseLuBackend<T> for GilbertPeierls<T> {
             }
             ordered.col_ptr.push(ordered.row_idx.len());
         }
+        let mut first = 0;
+        let small_blocks = if ends.iter().all(|&end| {
+            let dense = end - first <= 4
+                && (first..end).all(|k| {
+                    ordered.row_idx[ordered.column(k)]
+                        .iter()
+                        .copied()
+                        .eq(first..end)
+                });
+            first = end;
+            dense
+        }) {
+            ends
+        } else {
+            Vec::new()
+        };
         // Preserve a no-allocation repivot for small matrices. On large
         // connected patterns the arbitrary-pivot bound can be quadratic.
         let (l, u) = if n <= 256 {
@@ -2150,8 +2252,10 @@ impl<T: Scalar> SparseLuBackend<T> for GilbertPeierls<T> {
         };
         Self::from_symbolic(Arc::new(GpSymbolic {
             ordered,
+            identity_scatter: scatter.iter().copied().eq(0..slots),
             scatter,
             col_perm,
+            small_blocks,
             original_row,
             l_capacity: l,
             u_capacity: u,
@@ -2202,24 +2306,85 @@ impl<T: Scalar> GilbertPeierls<T> {
         let n = self.symbolic.ordered.n;
         assert_eq!(rhs.len(), n);
         assert_eq!(work.len(), n);
-        for (k, &i) in self.row_perm.iter().enumerate() {
-            work[k] = rhs[self.symbolic.original_row[i]];
+        if self.identity_pivots {
+            for (v, &i) in work.iter_mut().zip(&self.symbolic.original_row) {
+                *v = rhs[i];
+            }
+        } else {
+            for (v, &i) in work.iter_mut().zip(&self.row_perm) {
+                *v = rhs[self.symbolic.original_row[i]];
+            }
         }
     }
 
     fn substitute(&self, work: &mut [T], out: &mut [T]) {
+        if T::BLOCK_AMD && !self.symbolic.small_blocks.is_empty() {
+            let mut first = 0;
+            for &end in &self.symbolic.small_blocks {
+                match end - first {
+                    1 => out[self.symbolic.col_perm[first]] = work[first] / self.u_diag[first],
+                    2 => self.solve_block::<2>(first, work, out),
+                    3 => self.solve_block::<3>(first, work, out),
+                    4 => self.solve_block::<4>(first, work, out),
+                    _ => unreachable!(),
+                }
+                first = end;
+            }
+            return;
+        }
         let n = work.len();
-        for k in 0..n {
-            let v = work[k];
-            for &(i, l) in self.l.column(k) {
-                work[self.inv_row_perm[i]] -= l * v;
+        if self.identity_pivots {
+            for k in 0..n {
+                let v = work[k];
+                for &(i, l) in self.l.column(k) {
+                    work[i] -= l * v;
+                }
+            }
+        } else {
+            for k in 0..n {
+                let v = work[k];
+                for &(i, l) in self.l.column(k) {
+                    work[self.inv_row_perm[i]] -= l * v;
+                }
             }
         }
+        let perm = &self.symbolic.col_perm[..n];
+        let diag = &self.u_diag[..n];
         for k in (0..n).rev() {
-            let v = work[k] / self.u_diag[k];
-            out[self.symbolic.col_perm[k]] = v;
+            let v = work[k] / diag[k];
+            out[perm[k]] = v;
             for &(j, u) in self.u.column(k) {
                 work[j] -= u * v;
+            }
+        }
+    }
+
+    // No couplings enter or leave these blocks. Each column has exactly
+    // N-1-k lower and k upper entries, in the original DFS order. Keep the
+    // divisions and every multiply/subtract (even for signed zeros).
+    #[inline(always)]
+    fn solve_block<const N: usize>(&self, first: usize, work: &mut [T], out: &mut [T]) {
+        let x = work[first..].first_chunk_mut::<N>().unwrap();
+        let diag = self.u_diag[first..].first_chunk::<N>().unwrap();
+        let perm = self.symbolic.col_perm[first..].first_chunk::<N>().unwrap();
+        let len = N * (N - 1) / 2;
+        let lower = &self.l.entries[self.l.ptr[first]..][..len];
+        let upper = &self.u.entries[self.u.ptr[first]..][..len];
+        let mut slot = 0;
+        for k in 0..N {
+            let v = x[k];
+            for _ in k + 1..N {
+                let (i, l) = lower[slot];
+                x[self.inv_row_perm[i] - first] -= l * v;
+                slot += 1;
+            }
+        }
+        for k in (0..N).rev() {
+            let v = x[k] / diag[k];
+            out[perm[k]] = v;
+            slot -= k;
+            for &(i, u) in &upper[slot..slot + k] {
+                x[i - first] -= u * v;
             }
         }
     }
@@ -2228,3 +2393,96 @@ impl<T: Scalar> GilbertPeierls<T> {
 #[cfg(test)]
 #[path = "sparse_lu_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn small_btf_sweeps_match_general_dfs_after_pivoting() -> Result<()> {
+    let mut pattern = CscPattern {
+        n: 10,
+        col_ptr: vec![0],
+        row_idx: Vec::new(),
+    };
+    let mut values = Vec::new();
+    for (start, end) in [(0, 1), (1, 3), (3, 6), (6, 10)] {
+        for j in start..end {
+            for i in (start..end).rev() {
+                pattern.row_idx.push(i);
+                // Reverse the dominant diagonal to force nontrivial pivots.
+                values.push(if i + j == start + end - 1 {
+                    -5.
+                } else if i == j {
+                    -0.
+                } else {
+                    (i + j) as f64 * 0.01
+                });
+            }
+            pattern.col_ptr.push(values.len());
+        }
+    }
+    let mut lu = GpLu::analyze(&pattern)?;
+    assert_eq!(lu.symbolic.small_blocks, [1, 3, 6, 10]);
+    lu.factor(&values)?;
+    values[0] = 4.;
+    assert_eq!(lu.refactor(&values)?, RefactorStatus::Reused);
+    let rhs = [-0., 0.5, 0., -0., 0.1, 1e-20, 1e17, -1., 0.7, -1e17];
+    let mut actual = rhs;
+    lu.solve(&mut actual, &mut [0.; 10]);
+    Arc::get_mut(&mut lu.symbolic).unwrap().small_blocks.clear();
+    let mut expected = rhs;
+    lu.solve(&mut expected, &mut [0.; 10]);
+    assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn clones_share_analysis_and_solve_independently() -> Result<()> {
+    let pattern = CscPattern {
+        n: 4,
+        col_ptr: vec![0, 2, 5, 8, 10],
+        row_idx: vec![0, 1, 0, 1, 2, 1, 2, 3, 2, 3],
+    };
+    let values = [5., -0.5, 2., 4., 1., -1., 3., 1., 0.25, 2.];
+    let analyzed = GpLu::analyze(&pattern)?;
+    let mut parent = analyzed.clone();
+    assert!(Arc::ptr_eq(&parent.symbolic, &analyzed.symbolic));
+    parent.factor(&values)?;
+    assert!(!analyzed.valid);
+    let solve = |lu: &GpLu| {
+        let mut x = [0.1, -0., 0.3, -1.];
+        let mut y = x;
+        let mut work = [0.; 4];
+        lu.solve(&mut x, &mut work);
+        lu.solve_transpose(&mut y, &mut work);
+        (x.map(f64::to_bits), y.map(f64::to_bits))
+    };
+    let expected = solve(&parent);
+    std::thread::scope(|scope| {
+        for lane in 0..8 {
+            let mut worker = parent.clone();
+            let original = &parent;
+            let pattern = &pattern;
+            scope.spawn(move || {
+                assert!(Arc::ptr_eq(&worker.symbolic, &original.symbolic));
+                assert!(Arc::ptr_eq(&worker.l.ptr, &original.l.ptr));
+                assert!(Arc::ptr_eq(&worker.u.ptr, &original.u.ptr));
+                assert_ne!(worker.l.entries.as_ptr(), original.l.entries.as_ptr());
+                assert_ne!(worker.x.as_ptr(), original.x.as_ptr());
+                assert_eq!(solve(&worker), expected);
+                let mut stamp = values;
+                stamp[0] += (lane + 1) as f64;
+                assert_eq!(worker.refactor(&stamp).unwrap(), RefactorStatus::Reused);
+                assert!(Arc::ptr_eq(&worker.l.ptr, &original.l.ptr));
+                assert_ne!(solve(&worker), expected);
+                stamp[0] = 0.;
+                assert_eq!(worker.refactor(&stamp).unwrap(), RefactorStatus::Repivoted);
+                let mut fresh = GpLu::analyze(pattern).unwrap();
+                fresh.factor(&stamp).unwrap();
+                assert_eq!(solve(&worker), solve(&fresh));
+            });
+        }
+    });
+    assert_eq!(solve(&parent), expected);
+    assert_eq!(parent.stats().repivots, 0);
+    Ok(())
+}
