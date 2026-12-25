@@ -229,7 +229,7 @@ impl Circuit {
     pub(crate) fn snapshot_replay(
         &self,
         promoted: [bool; 2],
-        reduced_failures: u8,
+        reduced_fallbacks: ReducedFallbacks,
         reduced_newton: bool,
         condense: bool,
     ) -> Self {
@@ -242,7 +242,7 @@ impl Circuit {
             // the branch point do not stay equal, so sharing would let a replay
             // latch or unlatch the live trajectory.
             || reduced_newton
-            || reduced_failures != self.reduced_failures()
+            || reduced_fallbacks != self.reduced_fallbacks()
             // Installing an earlier mark must leave live probe anchors intact.
             || self.affine_probe_limits(condense).is_some()
         {
@@ -343,8 +343,24 @@ impl Circuit {
         w.sparse.drop_promoted_patterns();
     }
 
-    /// Consecutive reduced fallbacks. Like the promotion flags, they select the
-    /// arithmetic of later stages and must follow the accepted trajectory.
+    pub(crate) fn reduced_fallbacks(&self) -> ReducedFallbacks {
+        let w = self.workspace.lock().unwrap();
+        ReducedFallbacks {
+            failures: w.reduced_failures,
+            mx_lanczos_disabled: w.mx_lanczos_disabled,
+        }
+    }
+
+    pub(crate) fn set_reduced_fallbacks(&self, saved: ReducedFallbacks) {
+        let mut w = self.workspace.lock().unwrap();
+        if w.mx_lanczos_disabled != saved.mx_lanczos_disabled {
+            w.drop_reduced();
+            w.mx_lanczos_disabled = saved.mx_lanczos_disabled;
+        }
+        w.set_reduced_failures(saved.failures);
+    }
+
+    /// Only the consecutive failure count rolls back on a step cutback.
     pub(crate) fn reduced_failures(&self) -> u8 {
         self.workspace.lock().unwrap().reduced_failures
     }

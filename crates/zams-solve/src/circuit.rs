@@ -4608,6 +4608,13 @@ impl ReducedFailure {
 pub(crate) const REDUCED_FAILURE_LIMIT: u8 = 2;
 const REDUCED_FALLBACK_LATCHED: &str = "reduced_fallback_latched";
 
+/// Numerical choices that must follow a snapshot even when its factors don't.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReducedFallbacks {
+    pub(crate) failures: u8,
+    pub(crate) mx_lanczos_disabled: bool,
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct FallbackCounts {
     rank: u64,
@@ -5573,7 +5580,7 @@ impl ReducedNewton {
         workers: usize,
         pattern: &Matrix,
     ) -> std::result::Result<Self, &'static str> {
-        Self::build_observed(circuit, workers, pattern, &mut None)
+        Self::build_observed(circuit, workers, pattern, &mut None, false)
     }
 
     /// Build the plan and describe the partition, even if the build then
@@ -5583,6 +5590,7 @@ impl ReducedNewton {
         workers: usize,
         pattern: &Matrix,
         shape: &mut Option<ReducedShape>,
+        mx_lanczos_disabled: bool,
     ) -> std::result::Result<Self, &'static str> {
         let modal = circuit.modal_rc.as_deref();
         // Certify the original RC stamps, including boundary coupling.
@@ -5591,7 +5599,10 @@ impl ReducedNewton {
         if let (Some(ReducedPreset::Mx { reference_max_step }), None, Some(assembler)) =
             (circuit.reduced_preset, modal, &mut plan.assembler)
         {
-            if circuit.reduced_newton && !circuit.core.has_negative_capacitance {
+            if !mx_lanczos_disabled
+                && circuit.reduced_newton
+                && !circuit.core.has_negative_capacitance
+            {
                 assembler.enable_mx_lanczos(reference_max_step);
             }
         }
@@ -8364,9 +8375,8 @@ impl Circuit {
                 Ok(stage) => {
                     w.reduced_failures = 0;
                     w.reduced_recovery.exact_retry_succeeded += u64::from(retry.is_some());
-                    // A failed Lanczos trial, like boundary lumping, must
-                    // not change the next stage's policy. A rejected step
-                    // and a cold checkpoint must make the same decision.
+                    // A cold retry also removed boundary lumping. Rebuild
+                    // with the normal stamp policy on the next stage.
                     if matches!(retry, Some(ExactRetry::Cold)) {
                         reduced.lu.flush_updates(&mut w.sparse.lu_updates);
                     } else {
@@ -8436,21 +8446,33 @@ impl Circuit {
                     };
                     // Retry the original stage once with all boundary stamps.
                     // Discard every symbolic slot, chord and rank memo together.
-                    let projected = reduced
+                    let modal = reduced
                         .assembler
                         .as_ref()
                         .and_then(|a| a.modal.as_deref())
                         .is_some_and(ModalPassiveBlock::active);
+                    let mx_projected = reduced.assembler.as_ref().is_some_and(|a| a.projected(k));
+                    // Retire the automatic panels before attempting the exact
+                    // solve, even if that retry also fails. The explicit
+                    // Lanczos diagnostic keeps its stage-local retry policy.
+                    if mx_projected
+                        && matches!(
+                            cause,
+                            ReducedFailure::Balance | ReducedFailure::ExpandAssemble
+                        )
+                    {
+                        w.mx_lanczos_disabled = true;
+                    }
                     if !reduced.dropped_caps.is_empty()
-                        || projected
+                        || modal
                         || reduced.uses_lanczos()
-                        || reduced.assembler.as_ref().is_some_and(|a| a.projected(k))
+                        || mx_projected
                     {
                         if let Ok(exact) =
                             ReducedNewton::build_tangent(self, w.workers, &w.matrix, false)
                         {
                             reduced = Box::new(exact);
-                            retry = Some(if projected {
+                            retry = Some(if modal {
                                 ExactRetry::DisableModal
                             } else {
                                 ExactRetry::Cold
@@ -9608,6 +9630,9 @@ struct Workspace {
     /// Consecutive reduced stages that fell back to the full matrix.
     /// Snapshots carry it, since it selects the arithmetic of later stages.
     reduced_failures: u8,
+    // A failed automatic projection stays off across stage and cache
+    // retries. A fresh workspace or an earlier checkpoint can rearm it.
+    mx_lanczos_disabled: bool,
     // Last observed partition, kept after the plan itself is dropped.
     reduced_shape: Option<ReducedShape>,
     reduced_profile: Option<Box<ReducedProfile>>,
@@ -9826,7 +9851,13 @@ impl Workspace {
     fn prepare_reduced(&mut self, circuit: &Circuit) -> bool {
         if self.reduced.is_none() && self.reduced_ineligible.is_none() {
             let shape = &mut self.reduced_shape;
-            match ReducedNewton::build_observed(circuit, self.workers, &self.matrix, shape) {
+            match ReducedNewton::build_observed(
+                circuit,
+                self.workers,
+                &self.matrix,
+                shape,
+                self.mx_lanczos_disabled,
+            ) {
                 Ok(plan) => self.reduced = Some(Box::new(plan)),
                 Err(reason) => self.reduced_ineligible = Some(reason),
             }
@@ -10134,6 +10165,7 @@ impl Workspace {
             reduced: None,
             reduced_ineligible: None,
             reduced_failures: 0,
+            mx_lanczos_disabled: false,
             reduced_shape: None,
             reduced_profile: None,
             reduced_recovery: ReducedRecovery::default(),

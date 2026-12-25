@@ -3411,7 +3411,8 @@ fn reduced_shape_is_observed_before_the_border_budget_declines() -> Result<()> {
         let c = b.build()?;
         let w = c.workspace.lock().unwrap();
         let mut shape = None;
-        let plan = ReducedNewton::build_observed(&c, 1, &w.matrix, &mut shape);
+        let plan =
+            ReducedNewton::build_observed(&c, 1, &w.matrix, &mut shape, w.mx_lanczos_disabled);
         if tail == 0 {
             assert_eq!(plan.unwrap_err(), "passive_border_budget");
         } else {
@@ -3437,7 +3438,9 @@ fn reduced_shape_is_observed_before_the_border_budget_declines() -> Result<()> {
     let c = crate::parse_netlist("I1 0 a 0\nR1 a 0 1\nS1 a 0 a 0 sw\n.model sw sw vt=1 ron=1")?;
     let mut shape = None;
     let w = c.workspace.lock().unwrap();
-    assert!(ReducedNewton::build_observed(&c, 1, &w.matrix, &mut shape).is_err());
+    assert!(
+        ReducedNewton::build_observed(&c, 1, &w.matrix, &mut shape, w.mx_lanczos_disabled).is_err()
+    );
     assert_eq!(shape, None);
     Ok(())
 }

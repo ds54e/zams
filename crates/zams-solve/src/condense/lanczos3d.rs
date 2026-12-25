@@ -3243,6 +3243,67 @@ Cg rx 0 5f
     }
 
     #[test]
+    fn mx_failed_port_audit_keeps_lanczos_off_across_stages_and_restart() -> Result<()> {
+        let mut c = cmos_mesh_contacts(true)?;
+        c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
+            reference_max_step: 16e-12,
+        }));
+        let start = || transient(c.worker_clone()?, Method::SpiceTrap, 1, false);
+        let mut sim = start()?;
+        let mut initial = Vec::new();
+        sim.save_analog(&mut initial)?;
+        // Spoil the projected driving-point admittance. Only the physical
+        // KCL audit sees the discrepancy with the original RC stamps.
+        sim.circuit.reduced_newton = true;
+        {
+            let mut w = sim.circuit.workspace.lock().unwrap();
+            assert!(w.prepare_reduced(&sim.circuit));
+            let plan = w.reduced.as_mut().unwrap();
+            let tx = plan.index[sim.circuit.node("tx").unwrap().0];
+            let panel = plan.assembler.as_mut().unwrap().lanczos_panel_mut().unwrap();
+            let i = panel.ports.binary_search(&tx).unwrap();
+            panel.s0[i][i] += 0.01;
+        }
+        let stop = 32e-12;
+        sim.step(stop)?;
+        {
+            let w = sim.circuit.workspace.lock().unwrap();
+            assert_eq!(w.reduced_recovery.exact_retry_succeeded, 1);
+            assert_eq!(w.reduced_failures, 0);
+            assert!(w.mx_lanczos_disabled);
+        }
+        let mark = sim.snapshot()?;
+        let mut branch = sim.worker_clone(&sim.checkpoint(&[])?)?;
+        let mut disk = Vec::new();
+        sim.save_analog(&mut disk)?;
+        let mut resumed = start()?;
+        resumed.restart_analog(&disk[..])?;
+        let advance = |run: &mut Simulator| -> Result<_> {
+            run.advance(stop)?;
+            let w = run.circuit.workspace.lock().unwrap();
+            let assembler = w.reduced.as_ref().unwrap().assembler.as_ref().unwrap();
+            assert!(assembler.lanczos_profile().is_none());
+            assert_eq!(assembler.lanczos_builds(), 0);
+            Ok(run.trajectory_hash)
+        };
+        let expected = advance(&mut sim)?;
+        assert_eq!(advance(&mut branch)?, expected);
+        assert_eq!(advance(&mut resumed)?, expected);
+        sim.restore(&mark)?;
+        assert_eq!(advance(&mut sim)?, expected);
+
+        // An earlier untagged image and a new session can still project.
+        sim.restart_analog(&initial[..])?;
+        for mut run in [sim, start()?] {
+            run.step(stop)?;
+            let w = run.circuit.workspace.lock().unwrap();
+            let assembler = w.reduced.as_ref().unwrap().assembler.as_ref().unwrap();
+            assert!(assembler.lanczos_builds() > 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lanczos_rejected_steps_and_cold_checkpoint() -> Result<()> {
         let c = cmos_mesh()?.with_block_lanczos_rc(1e9..=1e14, 1e10, 6, 1e-6);
         for method in [Method::Gear2, Method::SpiceTrap] {

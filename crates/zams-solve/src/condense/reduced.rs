@@ -1249,6 +1249,14 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
     }
 
     #[cfg(test)]
+    pub(super) fn lanczos_panel_mut(&mut self) -> Option<&mut LanczosSchur> {
+        self.passive
+            .blocks
+            .iter_mut()
+            .find_map(|b| b.lanczos.as_deref_mut())
+    }
+
+    #[cfg(test)]
     pub(in crate::circuit) fn lanczos_builds(&self) -> usize {
         self.passive
             .blocks

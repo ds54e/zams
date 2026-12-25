@@ -18,6 +18,7 @@ const UIC_START: &[u8; 8] = b"UICSTART";
 const FLOATING_JUMP: &[u8; 8] = b"FLTJUMP1";
 const DENSE_PROMOTION: &[u8; 8] = b"DNSPROM1";
 const REDUCED_FALLBACKS: &[u8; 8] = b"REDFALL1";
+const MX_LANCZOS_DISABLED: &[u8; 8] = b"MXLZOFF1";
 const MX_CONTROL: &[u8; 8] = b"MXCTRL01";
 const MX_RESERVED: &[u8; 12] = &[0; 12];
 const REDUCED_STEPS: &[u8; 8] = b"REDSTEP1";
@@ -277,9 +278,12 @@ impl Simulator {
                 w.flag(flag);
             }
         }
-        if cp.reduced_failures != 0 {
+        if cp.reduced_fallbacks.failures != 0 {
             w.0.extend_from_slice(REDUCED_FALLBACKS);
-            w.word(cp.reduced_failures.into());
+            w.word(cp.reduced_fallbacks.failures.into());
+        }
+        if cp.reduced_fallbacks.mx_lanczos_disabled {
+            w.0.extend_from_slice(MX_LANCZOS_DISABLED);
         }
         if self.reduced_step_control() {
             w.0.extend_from_slice(REDUCED_STEPS);
@@ -714,7 +718,7 @@ impl Simulator {
             [false; 2]
         };
         // Images without a fallback streak keep the original encoding.
-        cp.reduced_failures = if let Some(rest) = r.0.strip_prefix(REDUCED_FALLBACKS) {
+        cp.reduced_fallbacks.failures = if let Some(rest) = r.0.strip_prefix(REDUCED_FALLBACKS) {
             r.0 = rest;
             u8::try_from(r.word()?)
                 .ok()
@@ -723,6 +727,20 @@ impl Simulator {
         } else {
             0
         };
+        // An older image must rearm projection even on a latched destination.
+        cp.reduced_fallbacks.mx_lanczos_disabled =
+            if let Some(rest) = r.0.strip_prefix(MX_LANCZOS_DISABLED) {
+                if !matches!(
+                    circuit.reduced_preset,
+                    Some(crate::ReducedPreset::Mx { .. })
+                ) {
+                    return Err(invalid());
+                }
+                r.0 = rest;
+                true
+            } else {
+                false
+            };
         // A manual Newton override can have the same solver settings as
         // ax but use different LTE cutbacks. Keep legacy images untagged.
         let reduced = r.0.strip_prefix(REDUCED_STEPS);

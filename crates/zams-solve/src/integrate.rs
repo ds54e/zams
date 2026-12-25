@@ -1,6 +1,6 @@
 #[path = "checkpoint.rs"]
 mod checkpoint;
-use crate::circuit::{ChargeKnee, PredictionRange, JUNCTION_STEP};
+use crate::circuit::{ChargeKnee, PredictionRange, ReducedFallbacks, JUNCTION_STEP};
 use crate::noise::NoiseCell;
 use crate::postmortem::{Failure, LteKind, NewtonEvidence, StageFailure, TopFive};
 use crate::profiling::{Integrate, Other};
@@ -1487,7 +1487,7 @@ pub struct SimSnapshot {
     floating_jump: Option<f64>,
     bypass_bank: Option<Arc<BypassSnapshot>>,
     dense_promoted: [bool; 2],
-    reduced_failures: u8,
+    reduced_fallbacks: ReducedFallbacks,
     probe_biases: crate::circuit::ProbeBiases,
     line_history: Arc<[crate::LineHistory]>,
     channels: Arc<[crate::passive::Channel]>,
@@ -2179,7 +2179,7 @@ impl Simulator {
             floating_jump: self.circuit.floating_jump,
             bypass_bank: self.circuit.snapshot_bypass(),
             dense_promoted: self.circuit.dense_promoted(),
-            reduced_failures: self.circuit.reduced_failures(),
+            reduced_fallbacks: self.circuit.reduced_fallbacks(),
             probe_biases: self.circuit.probe_biases(),
             line_history: self.circuit.line_history.clone(),
             channels: self.circuit.channels.clone(),
@@ -2227,7 +2227,7 @@ impl Simulator {
         self.config.check_noise_declarations(&self.circuit)?;
         self.accepted = s.restore_devices(&mut self.circuit, s.native.clone())?;
         self.circuit.reset_replay_caches();
-        self.circuit.set_reduced_failures(s.reduced_failures);
+        self.circuit.set_reduced_fallbacks(s.reduced_fallbacks);
         if s.bypass_bank.is_some() {
             self.circuit.restore_bypass(s.bypass_bank.as_deref());
         }
@@ -2253,7 +2253,7 @@ impl Simulator {
             s,
             self.circuit.snapshot_replay(
                 s.dense_promoted,
-                s.reduced_failures,
+                s.reduced_fallbacks,
                 // The circuit's own flag is only current during a step.
                 self.config.reduced_newton,
                 self.config.condense,
@@ -2322,7 +2322,7 @@ impl Simulator {
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
         self.config.check_noise_declarations(&circuit)?;
         let accepted = s.restore_devices(&mut circuit, native)?;
-        circuit.set_reduced_failures(s.reduced_failures);
+        circuit.set_reduced_fallbacks(s.reduced_fallbacks);
         circuit.restore_bypass(s.bypass_bank.as_deref());
         circuit.install_probe_replay(self.config.condense, probes);
         if self.cross_step_chords() {

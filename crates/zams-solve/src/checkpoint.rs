@@ -24,7 +24,7 @@ pub struct PortableCheckpoint {
     uic_start: bool,
     floating_jump: Option<f64>,
     dense_promoted: [bool; 2],
-    reduced_failures: u8,
+    reduced_fallbacks: ReducedFallbacks,
     // Disk and clock-window restarts replay limiters. Portable branches exclude them.
     limiter_states: Option<Arc<[f64]>>,
     bound_step: f64,
@@ -124,7 +124,7 @@ impl PortableCheckpoint {
             && self.floating_jump.is_none_or(f64::is_finite)
             && self.floating_jump.map(f64::to_bits) == other.floating_jump.map(f64::to_bits)
             && self.dense_promoted == other.dense_promoted
-            && self.reduced_failures == other.reduced_failures
+            && self.reduced_fallbacks == other.reduced_fallbacks
             && self.bound_step > 0.
             && self.bound_step == other.bound_step
             && optional(&self.limiter_states, &other.limiter_states)
@@ -220,7 +220,7 @@ impl PortableCheckpoint {
     ) -> Simulator {
         circuit.floating_jump = self.floating_jump;
         circuit.set_dense_promoted(self.dense_promoted);
-        circuit.set_reduced_failures(self.reduced_failures);
+        circuit.set_reduced_fallbacks(self.reduced_fallbacks);
         circuit.transitions = self.transitions.clone();
         // The portable image stores driver values. Rebuild their derived index on attach.
         circuit.finish_input_edit();
@@ -574,7 +574,7 @@ impl Simulator {
             uic_start: self.time == 0. && self.config.uic,
             floating_jump: self.circuit.floating_jump,
             dense_promoted: self.circuit.dense_promoted(),
-            reduced_failures: self.circuit.reduced_failures(),
+            reduced_fallbacks: self.circuit.reduced_fallbacks(),
             // Keep the accepted limiter bits paired with a.tral. A dormant
             // device's last native bias can differ from the circuit endpoint.
             limiter_states: a
