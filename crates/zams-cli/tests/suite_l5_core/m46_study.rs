@@ -324,6 +324,39 @@ fn m46_spec_and_calc_edits_never_solve_or_mutate() {
 }
 
 #[test]
+fn m46_oversized_lock_is_refused_before_any_campaign_opens() {
+    let f = Case::new();
+    f.write("divider.sp", DECK);
+    f.write("tt.sp", ".param unused=1\n");
+    // Every point repeats the corner name, so a 1 MiB name at 257
+    // temperatures exceeds the 256 MiB limit from a small manifest.
+    let temps = (0..257).map(|t| t.to_string()).collect::<Vec<_>>();
+    let src = manifest(
+        r#"{"name":"bias","analysis":"dc","netlist":"divider.sp","capture":["v(out)"],"calc":[]}"#,
+        "",
+        1,
+    )
+    .replace(
+        r#""corners":[]"#,
+        &format!(r#""corners":["{}=tt.sp"]"#, "c".repeat(1 << 20)),
+    )
+    .replace(
+        r#""temps":[]"#,
+        &format!(r#""temps":[{}]"#, temps.join(",")),
+    );
+    f.write("study.json", src);
+    let result = f.invoke(&["study", "run", "study.json", "--out", "out"]);
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(
+        err.contains("study.lock.json: serialized size") && err.contains("exceeds 268435456 bytes"),
+        "{}",
+        err.chars().take(2000).collect::<String>()
+    );
+    assert!(!f.0.join("out").exists());
+}
+
+#[test]
 fn m46_failed_trials_never_inflate_cpk_or_yield() {
     let f = Case::new();
     let deck = "quarter

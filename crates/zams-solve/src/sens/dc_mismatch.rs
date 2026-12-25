@@ -358,7 +358,7 @@ impl Circuit {
 }
 
 // Neumaier summation retains a small coordinate between cancelling large ones.
-pub(super) fn compensated_sum(terms: impl Iterator<Item = f64>) -> f64 {
+pub(crate) fn compensated_sum(terms: impl Iterator<Item = f64>) -> f64 {
     let (mut sum, mut correction) = (0.0_f64, 0.);
     for x in terms {
         let next = sum + x;

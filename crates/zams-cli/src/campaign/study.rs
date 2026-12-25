@@ -296,12 +296,14 @@ struct Replay<'a> {
 
 fn execute(
     s: &Study,
-    base: &Path,
+    path: &Path,
+    src: &str,
     dir: &Path,
     resume: bool,
     threads: usize,
     replay: Option<Replay>,
 ) -> Result<Vec<Snapshot>> {
+    let base = path.parent().ok_or("missing study path")?;
     let tests = s
         .tests
         .iter()
@@ -360,6 +362,8 @@ fn execute(
         *r.result = Some(job.trial(r.run)?);
         return Ok(snapshots);
     }
+    // An oversized lock must not cost a solve or leave campaigns behind.
+    storage::lock(path, src, &snapshots)?;
     fs::create_dir_all(dir.join("tests")).map_err(crate::outcome::output)?;
     for ((test, jobs), snapshot) in tests.iter().zip(batches).zip(&snapshots) {
         let path = dir.join("tests").join(&test.name);
@@ -547,7 +551,7 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
                 }
             }
         }
-        let snapshots = execute(&study, path.parent().unwrap(), dir, resume, threads, None)?;
+        let snapshots = execute(&study, &path, &src, dir, resume, threads, None)?;
         storage::save(dir, &path, &src, &snapshots)?;
         (path, study, snapshots)
     } else {
@@ -591,7 +595,8 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
         let mut result = None;
         execute(
             &s,
-            path.parent().ok_or("missing study path")?,
+            &path,
+            "",
             dir,
             false,
             1,

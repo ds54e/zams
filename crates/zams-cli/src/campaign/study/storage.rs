@@ -176,12 +176,17 @@ fn lock_data(path: &Path, src: &str, snapshots: &[Snapshot]) -> String {
         quoted(src)
     )
 }
-pub(super) fn save(dir: &Path, path: &Path, src: &str, snapshots: &[Snapshot]) -> Result<()> {
+// The complete lock file, or an error if it could not be read back.
+pub(super) fn lock(path: &Path, src: &str, snapshots: &[Snapshot]) -> Result<String> {
     let data = lock_data(path, src, snapshots);
     let digest = hex(&sha256_bytes(data.as_bytes()));
     let lock = format!(r#"{{"schema":"zams.study.lock/1","sha256":"{digest}",{data}}}"#);
     crate::source_text::check_data_size("study.lock.json", lock.len())
         .map_err(crate::outcome::output)?;
+    Ok(lock)
+}
+pub(super) fn save(dir: &Path, path: &Path, src: &str, snapshots: &[Snapshot]) -> Result<()> {
+    let lock = lock(path, src, snapshots)?;
     zams_cli::publish::write_atomic_synced(&dir.join("study.lock.json"), lock.as_bytes())
         .map_err(crate::outcome::output)
 }

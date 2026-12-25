@@ -252,19 +252,21 @@ impl Window<'_> {
         }
         let prev = self.cell(b - 1);
         let (from, to) = (first.integral[port], prev.integral[port]);
-        let mut inner = to - from;
+        let inner = to - from;
+        let left = (first.end - lo) * first.values[port];
+        let right = (hi - prev.end) * self.cell(b).values[port];
         // The running integrals carry roundoff on their own scale. When the
         // difference is tiny on that scale, sum the cells it spans instead.
         // Successive steps sample adjacent intervals, so this stays linear.
-        if inner.abs() < f64::EPSILON.sqrt() * from.abs().max(to.abs()) {
-            inner = (a + 1..b)
-                .map(|k| (self.ends()[k] - self.ends()[k - 1]) * self.cell(k).values[port])
-                .sum();
+        // The cells can cancel each other, or the partial ones at the edges.
+        // Integrals that cancel to zero say nothing about their own scale.
+        if inner.abs() <= f64::EPSILON.sqrt() * from.abs().max(to.abs()) {
+            let cells = (a + 1..b)
+                .map(|k| (self.ends()[k] - self.ends()[k - 1]) * self.cell(k).values[port]);
+            let terms = std::iter::once(left).chain(cells).chain([right]);
+            return pre + crate::circuit::compensated_sum(terms) / h;
         }
-        let sum = (first.end - lo) * first.values[port]
-            + inner
-            + (hi - prev.end) * self.cell(b).values[port];
-        pre + sum / h
+        pre + (left + inner + right) / h
     }
 
     // Stored part of the mean over a delayed step, up to the accepted time.
@@ -824,8 +826,9 @@ impl WaveState {
         }
         // A level starting at the left edge is a change too: the accepted
         // endpoint precedes it. Shift both edges alike to absorb roundoff,
-        // so a step on the launch mesh meets exactly one change.
-        let slack = arrival_roundoff(end);
+        // so a step on the launch mesh meets exactly one change. On a step of
+        // a few ulps the full allowance would move the window off the step.
+        let slack = arrival_roundoff(end).min(0.125 * (hi - lo));
         let (lo, hi) = (lo - slack, hi - slack);
         let several = |tau: f64, changed: &dyn Fn(usize) -> bool| {
             let first = edges.partition_point(|&t| t + tau < lo);
@@ -2205,6 +2208,24 @@ mod tests {
     }
 
     #[test]
+    fn narrow_means_compensate_cancelling_cells() -> Result<()> {
+        const TINY: f64 = 0.5 * f64::EPSILON;
+        let mut log = History::new(1);
+        let mut start = 0.;
+        for value in [0., 1., TINY, -1., 0.] {
+            log.push(start, start + 1., &[value])?;
+            start += 1.;
+        }
+        let window = log.read();
+        // Cancelling whole cells, then cancelling partial cells at the edges.
+        for (lo, hi) in [(0.5, 4.5), (1.5, 3.5)] {
+            let mean = window.average_part(lo, hi, 0, 0., hi - lo);
+            assert_eq!(mean, TINY / (hi - lo));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn delay_windows_prune_per_branch_and_preserve_waves_in_flight() -> Result<()> {
         // Port 1 receives half the input on port 0 after a total delay of 3.
         let model = PassiveModel::from_modes(vec![0.5, 2.5], vec![0., 0., 0.5, 0.], vec![])?;
@@ -2313,6 +2334,32 @@ mod tests {
                 assert!((excursion - shift).abs() < 1e-15);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn midpoint_keeps_opposing_launches_within_a_step_of_a_few_ulps() -> Result<()> {
+        const U: f64 = f64::EPSILON;
+        let mut channel = delayed_channel(vec![0., 1.], vec![0., 0., 0.5, 0.], vec![])?;
+        // Opposite levels start at 0.5 and 0.5 + 4 ulps and arrive at 1.5.
+        for (end, level) in [
+            (0.5, 0.),
+            (0.5 + 4. * U, 1.),
+            (0.5 + 8. * U, -1.),
+            (1., 0.),
+            (1.5, 0.),
+        ] {
+            launch(&mut channel, end, &[level, 0.])?;
+        }
+        let end = 1.5 + 8. * U;
+        assert_eq!(channel.state.crossed_levels(end), [false, true]);
+        let (excursion, shift) = midpoint(&channel, 8. * U, 1);
+        // The projected rule scales the mean of 0.5 over the first half by 1.5.
+        assert_eq!((excursion, shift), (0.75, 0.));
+        // Either half stays on the launch mesh and meets a single level.
+        assert_eq!(channel.state.crossed_levels(1.5 + 4. * U), [false; 2]);
+        launch(&mut channel, 1.5 + 4. * U, &[0.; 2])?;
+        assert_eq!(channel.state.crossed_levels(end), [false; 2]);
         Ok(())
     }
 

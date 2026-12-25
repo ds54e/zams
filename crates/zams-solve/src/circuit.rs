@@ -25,6 +25,7 @@ pub use lti::{
 };
 #[path = "sens.rs"]
 mod sens;
+pub(crate) use sens::compensated_sum;
 pub use sens::{
     AcMismatch, AcMismatchParameter, AcMismatchPoint, AcMismatchPolar, AcRatioMismatch,
     AcRatioMismatchPoint, DcMismatch, DcMismatchAxis, DcMismatchContribution, DcMismatchDerivative,
