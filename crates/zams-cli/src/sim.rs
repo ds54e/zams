@@ -428,9 +428,7 @@ fn apply_preset(
                 .entry("--errpreset".into())
                 .or_insert_with(|| "liberal".into());
             tral.rho_v = 2.5e-4;
-            flags
-                .entry("--tral-certify".into())
-                .or_insert_with(|| "off".into());
+            tral.certify = true;
         } else {
             flags
                 .entry("--chord-depth".into())
@@ -450,6 +448,71 @@ fn apply_preset(
         return Err("--rc-fmax requires a positive finite band edge".into());
     }
     Ok((preset, fmax, tral))
+}
+
+// Match sky130() and planar() in bsim4_ecl_osdi.c after routing and sweep substitution.
+// The solver applies instance selectors after the card, with the last value winning.
+fn uses_mx_bypass(deck: &LoadedDeck, circuit: &zams_solve::Circuit) -> Result<bool> {
+    if zams_osdi::OsdiArena::batch_override() == Some(false) {
+        return Ok(false);
+    }
+    let mut other_osdi = false;
+    let mut planar = false;
+    for (i, device) in deck
+        .elements()
+        .iter()
+        .filter(|e| crate::deck::osdi_instance(deck, e))
+        .enumerate()
+    {
+        if !circuit
+            .osdi_model_info(i)
+            .is_some_and(|model| model.name.eq_ignore_ascii_case("bsim4_ecl"))
+        {
+            other_osdi = true;
+            continue;
+        }
+        let card = &deck.models[&device.args[0]];
+        let (params, _) = device.args[1..].as_chunks::<2>();
+        let selector = |name: &str, default| {
+            if let Some([_, value]) = params
+                .iter()
+                .rev()
+                .find(|[k, _]| k.eq_ignore_ascii_case(name))
+            {
+                return crate::expr::scalar(value);
+            }
+            Ok(card
+                .numeric
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map_or(default, |(_, value)| *value))
+        };
+        // The Berkeley setup rejects nonzero transient and AC NQS selectors.
+        if selector("rgatemod", 0.)? != 0.
+            || selector("igcmod", 0.)? != 0.
+            || selector("igbmod", 0.)? != 0.
+        {
+            continue;
+        }
+        let body = selector("rbodymod", 0.)?;
+        if body == 0. {
+            // A real Berkeley descriptor retains the collapsed body node.
+            planar = planar || circuit.osdi_node(i, "bi").is_some();
+        } else if body == 1.
+            && selector("rdsmod", 0.)? == 0.
+            && selector("capmod", 2.)? == 2.
+            && selector("mobmod", 0.)? == 0.
+            && selector("diomod", 1.)? == 1.
+            && selector("permod", 1.)? == 1.
+            && circuit.osdi_node(i, "bi").is_some()
+        {
+            return Ok(true);
+        }
+    }
+    // TRAL is bank-wide. Preserve generic C replay in heterogeneous OSDI
+    // banks while allowing certified latency on planar BSIM4 chains.
+    Ok(other_osdi && planar)
 }
 
 fn reduced_mode(flags: &std::collections::BTreeMap<String, String>) -> Result<ReducedMode> {
@@ -1397,8 +1460,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         })
         .transpose()?;
     let requested_tral = crate::on_off(&flags, "--tral")?;
-    let certify = crate::on_off(&flags, "--tral-certify")?.unwrap_or(false);
-    if certify && requested_tral == Some(false) {
+    let certify = crate::on_off(&flags, "--tral-certify")?;
+    if certify == Some(true) && requested_tral == Some(false) {
         return Err("--tral-certify requires --tral on".into());
     }
     let cli_probes = flags
@@ -1474,7 +1537,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let supports_tral = plan
         .typed_ir()
         .is_none_or(|ir| ir.capabilities().contains(Capabilities::TRAL));
-    if certify && !supports_tral {
+    if certify == Some(true) && !supports_tral {
         return Err("--tral-certify requires typed device TRAL support".into());
     }
     if requested_tral == Some(true) && !supports_tral {
@@ -1874,7 +1937,6 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             })?;
             config.reduced_newton = reduced_mode.resolve(&circuit);
             circuit.set_reduced_preset(preset.configure_steps(&mut config, solver_env));
-            config.tral = Some(TralConfig::default());
             let mut four = configure_measurements(&deck, &circuit, stop, &mut config)?;
             let flicker = deck.flicker_enabled(&flags)?;
             if let (Some(seed), Some(fmax)) = (config.white_noise_seed, config.noise_fmax) {
@@ -1904,21 +1966,28 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             if flags.get("--step-ladder").is_some_and(|v| v == "sqrt2") {
                 config.step_ladder_policy = zams_solve::StepLadder::Sqrt2;
             }
-            // Resolve MX per sweep point from assembled instances. Older Berkeley
-            // adapters support native bypass even without a checkpointable layout.
-            let native_mx = preset == Preset::Mx
+            // Chord depth follows the assembled adapter independently of latency.
+            let bsim4_mx = preset == Preset::Mx
                 && (0..)
                     .map_while(|i| circuit.osdi_model_info(i))
                     .any(|model| model.name.eq_ignore_ascii_case("bsim4_ecl"));
             config.chord_depth =
-                chord_depth.unwrap_or(if native_mx { 2 } else { config.chord_depth });
+                chord_depth.unwrap_or(if bsim4_mx { 2 } else { config.chord_depth });
+            let adapter_bypass = bsim4_mx && uses_mx_bypass(&deck, &circuit)?;
+            let default_tral = supports_tral
+                && match preset {
+                    // Preserve the implicit legacy default when no preset was requested.
+                    Preset::Cx => !explicit_preset,
+                    Preset::Ax => false,
+                    Preset::Mx => !adapter_bypass,
+                };
             config.tral = requested_tral
-                .unwrap_or(supports_tral && !native_mx)
+                .unwrap_or(default_tral)
                 .then_some(TralConfig {
-                    certify,
+                    certify: certify.unwrap_or(default_tral && tral_defaults.certify),
                     ..tral_defaults
                 });
-            if certify && config.tral.is_none() {
+            if certify == Some(true) && config.tral.is_none() {
                 return Err("--tral-certify requires --tral on".into());
             }
             // The CLI extracts UIC before parsing the solver deck. A time-zero
@@ -2018,7 +2087,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             }
             // Initialization can disable TRAL for an individual sweep point.
             let tral_enabled = sim.config.tral.is_some();
-            if certify && !tral_enabled {
+            if certify == Some(true) && !tral_enabled {
                 return Err("--tral-certify on requires TRAL, which is disabled for circuits with delay history".into());
             }
             if requested_tral == Some(true) && !tral_enabled && !delay_notice_emitted {
@@ -4073,17 +4142,21 @@ mod tests {
             Ok((
                 flags.remove("--chord-depth"),
                 tral.rho_v,
-                crate::on_off(&flags, "--tral-certify")?,
+                crate::on_off(&flags, "--tral-certify")?.unwrap_or(tral.certify),
             ))
         };
         let radius = TralConfig::default().rho_v;
-        assert_eq!(parse("")?, (None, radius, None));
+        assert_eq!(parse("")?, (None, radius, false));
         assert_eq!(parse("--preset cx")?, parse("")?);
-        assert_eq!(parse("--preset ax")?, (Some("3".into()), radius, None));
-        assert_eq!(parse("--preset mx")?, (None, 2.5e-4, Some(false)));
+        assert_eq!(parse("--preset ax")?, (Some("3".into()), radius, false));
+        assert_eq!(parse("--preset mx")?, (None, 2.5e-4, true));
+        assert_eq!(
+            parse("--preset mx --tral-certify off")?,
+            (None, 2.5e-4, false)
+        );
         assert_eq!(
             parse("--chord-depth 1 --preset mx --tral-certify on")?,
-            (Some("1".into()), 2.5e-4, Some(true))
+            (Some("1".into()), 2.5e-4, true)
         );
         assert_eq!(
             parse("--preset ax --chord-depth 4")?.0.as_deref(),
