@@ -394,23 +394,52 @@ impl SweepSources {
 }
 
 pub(super) fn expression(s: &str) -> Result<String> {
-    normalize_literals(s).map(zams_solve::expr::spectre_grouping)
+    normalize_literals(s, None).map(zams_solve::expr::spectre_grouping)
 }
 
-// Only convert numeric literals. Parameter names (including embedded digits)
-// and quoted OSDI string parameters must reach the lexical evaluator intact.
-fn normalize_literals(s: &str) -> Result<String> {
+// A probe argument like 1M or !reset is a name. Keep it opaque to both
+// literal conversion and operator grouping. The scalar grammar rejects @.
+const PROBE_ARGS: &str = "(@)";
+
+fn behavior_expression(s: &str) -> Result<String> {
+    let mut probes = Vec::new();
+    let normalized = normalize_literals(s, Some(&mut probes))?;
+    let grouped = zams_solve::expr::spectre_grouping(normalized);
+    if probes.is_empty() {
+        return Ok(grouped);
+    }
+    let mut rest = grouped.as_str();
+    let mut out = String::with_capacity(s.len());
+    for args in probes {
+        let (head, tail) = rest
+            .split_once(PROBE_ARGS)
+            .ok_or("missing probe arguments")?;
+        out.push_str(head);
+        out.push_str(args);
+        rest = tail;
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+// Only convert numeric literals. Keep identifiers with embedded digits intact.
+fn normalize_literals<'a>(s: &'a str, mut probes: Option<&mut Vec<&'a str>>) -> Result<String> {
     let mut out = String::new();
     let mut rest = s;
     while !rest.is_empty() {
         let first = rest.as_bytes()[0];
         if first.is_ascii_alphabetic() || first == b'_' {
-            let n = rest
-                .bytes()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
-                .count();
-            out.push_str(&rest[..n]);
-            rest = &rest[n..];
+            let (name, tail) = rest.split_at(zams_solve::expr::identifier_len(rest));
+            out.push_str(name);
+            rest = tail;
+            if let Some(args) = &mut probes {
+                if matches!(name, "v" | "V" | "i" | "I") && rest.trim_start().starts_with('(') {
+                    let end = rest.find(')').ok_or("unterminated probe expression")? + 1;
+                    args.push(&rest[..end]);
+                    out.push_str(PROBE_ARGS);
+                    rest = &rest[end..];
+                }
+            }
         } else if first.is_ascii_digit() || first == b'.' {
             let mut n = rest
                 .bytes()
@@ -1376,7 +1405,7 @@ impl Declarations {
                     };
                     return spice(format!(".model {name} {model} {}", p.render(true)?));
                 }
-                if matches!(*ty, "bsimcmg" | "bsimcmg_va" | "nmos" | "pmos") {
+                let mut card = if matches!(*ty, "bsimcmg" | "bsimcmg_va" | "nmos" | "pmos") {
                     let kind = match p.0.remove("type").as_deref() {
                         Some("n" | "nmos" | "1" | "+1") => "nmos",
                         Some("p" | "pmos" | "-1") => "pmos",
@@ -1397,22 +1426,20 @@ impl Declarations {
                     self.osdi
                         .get_or_insert_with(|| (descriptor.into(), line.origin.clone()));
                     let polarity = if kind == "pmos" { -1 } else { 1 };
-                    return spice(format!(
-                        ".model {name} {descriptor} type={polarity} {}",
-                        p.ordered_assignments(rest)?
-                    ));
-                }
-                let descriptor = match *ty {
-                    "osdi" => p
-                        .osdi_descriptor()
-                        .ok_or("expected OSDI model descriptor")?,
-                    "psp103" => "psp103va".into(),
-                    "pspnqs103" => "pspnqs103va".into(),
-                    _ => ty.to_string(),
+                    format!(".model {name} {descriptor} type={polarity}")
+                } else {
+                    let descriptor = match *ty {
+                        "osdi" => p
+                            .osdi_descriptor()
+                            .ok_or("expected OSDI model descriptor")?,
+                        "psp103" => "psp103va".into(),
+                        "pspnqs103" => "pspnqs103va".into(),
+                        _ => ty.to_string(),
+                    };
+                    self.osdi
+                        .get_or_insert_with(|| (descriptor.clone(), line.origin.clone()));
+                    format!(".model {name} {}", descriptor.trim_matches('"'))
                 };
-                self.osdi
-                    .get_or_insert_with(|| (descriptor.clone(), line.origin.clone()));
-                let mut card = format!(".model {name} {}", descriptor.trim_matches('"'));
                 for (key, value) in p.in_order(rest)? {
                     card.push_str(&format!(" {key}={}", Params::model_value(&key, value)?));
                 }
@@ -1429,7 +1456,7 @@ impl Declarations {
                         card.push_str(field);
                     } else {
                         // The native elaborator joins the fields before grouping operators.
-                        card.push_str(&normalize_literals(field)?);
+                        card.push_str(&normalize_literals(field, None)?);
                     }
                 }
                 Ok(Some((false, card)))
@@ -2104,7 +2131,7 @@ pub(super) fn behavior(text: &str, declared: impl Fn(&str) -> bool) -> Result<Op
         ("bsource", [a, b]) => {
             let kind = if p.contains("v") { "v" } else { "i" };
             let expr = p.raw(kind)?;
-            let expr = expr.trim_matches(['"', '\'', '{', '}']);
+            let expr = behavior_expression(expr.trim_matches(['"', '\'', '{', '}']))?;
             format!("{name} {a} {b} {kind}={{{expr}}}")
         }
         ("relay", [a, b, c, d]) => {
@@ -2188,6 +2215,97 @@ fn prbs(p: &mut Params) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spectre_bsource_laws_match_design_parameters() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("laws.scs");
+        for (law, expected) in [
+            ("-v(in)**2", 9.),
+            ("2**3**2", 512.),
+            ("v(in)*1M", 3e6),
+            ("(2==1<1)", 0.),
+        ] {
+            let reference = law.replace("v(in)", "bias");
+            std::fs::write(
+                &path,
+                format!(
+                    "simulator lang=spectre
+parameters bias=3 result={reference}
+Vin (in 0) vsource dc=bias
+Vref (reference 0) vsource dc=result
+Bv (voltage 0) bsource v={law}
+Bi (0 current) bsource i={law}
+Rload (current 0) resistor r=1"
+                ),
+            )?;
+            let mut circuit = crate::deck::load_deck(&path, &BTreeMap::new())?.circuit()?;
+            let point = circuit.operating_point(None, None, &zams_solve::linear::Backend::Auto)?;
+            let voltage = |node| point[circuit.node(node).unwrap().0];
+            assert_eq!(voltage("reference"), expected, "{reference}");
+            assert_eq!(voltage("voltage"), voltage("reference"), "v={law}");
+            assert_eq!(voltage("current"), voltage("reference"), "i={law}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_bsource_preserves_numeric_probe_names() -> Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("numeric.scs");
+        std::fs::write(
+            &path,
+            "simulator lang=spectre
+V1 (1 0) vsource dc=3
+b1 (2 0) bsource v=2*v(1)
+b2 (0 3) bsource i=\"V (2,1)*1M\"
+Rload (3 0) resistor r=1",
+        )?;
+        let mut circuit = crate::deck::load_deck(&path, &BTreeMap::new())?.circuit()?;
+        let point = circuit.operating_point(None, None, &zams_solve::linear::Backend::Auto)?;
+        assert_eq!(point[circuit.node("2").unwrap().0], 6.);
+        assert_eq!(point[circuit.node("3").unwrap().0], 3e6);
+        let card = behavior("b3 (4 0) bsource v={I(1M)*1M+V(!a)**2}", |_| false)?.unwrap();
+        assert_eq!(card, "b3 4 0 v={I(1M)*1e6+V(!a)**(2e0)}");
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_mos_model_values_keep_scale_grouping_and_order() -> Result<()> {
+        use std::path::Path;
+        for (kind, descriptor, polarity) in [
+            ("bsimcmg", "bsimcmg_va", 1.),
+            ("bsimcmg_va type=p", "bsimcmg_va", -1.),
+            ("nmos level=72", "bsimcmg_va", 1.),
+            ("pmos level=73", "hisimhv_va", -1.),
+        ] {
+            let src = format!(
+                "simulator lang=spectre
+model dut {kind} vsat=0.08M phig=4.5-(-0.3**2)
+V1 (in 0) vsource dc=1"
+            );
+            let mut cards = crate::cards::Cards::default();
+            crate::spectre::Template::read(&src, Path::new("mos.scs"), Path::new("."), &mut cards)?;
+            let deck = cards.spectre[0].point(
+                0,
+                &BTreeMap::new(),
+                &mut vec![],
+                &mut Default::default(),
+            )?;
+            let model = &deck.models["dut"];
+            assert_eq!(model.model_type, descriptor, "{kind}");
+            assert_eq!(
+                model.numeric,
+                [
+                    ("type".into(), polarity),
+                    ("vsat".into(), 80000.),
+                    ("phig".into(), 4.41)
+                ],
+                "{kind}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn spectre_s4b_pacphase_defaults_to_zero_magnitude() -> Result<()> {

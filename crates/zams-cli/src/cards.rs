@@ -1079,6 +1079,17 @@ fn spice_function_header(
     needs_spice.then_some(index)
 }
 
+// A case collision must go back to the Spectre reader for a located error.
+#[derive(Default)]
+struct BatchSpellings<'a>(BTreeMap<String, &'a str>);
+
+impl<'a> BatchSpellings<'a> {
+    fn check(&mut self, name: &'a str) -> Option<()> {
+        let prior = self.0.entry(name.to_ascii_lowercase()).or_insert(name);
+        (*prior == name).then_some(())
+    }
+}
+
 // Use the batch reader when the native statements have a direct SPICE
 // spelling. Keep the physical line map for command replay and diagnostics.
 fn spice_batch_source(invocation: Invocation, src: &str, path: &Path) -> Option<Arc<String>> {
@@ -1093,6 +1104,8 @@ fn spice_batch_source(invocation: Invocation, src: &str, path: &Path) -> Option<
     let mut spice = false;
     let mut batch = false;
     let mut header = false;
+    let mut parameters = BatchSpellings::default();
+    let mut nets = BatchSpellings::default();
     let mut input = src.lines().enumerate();
     while let Some((i, raw)) = input.next() {
         let (cmd, args) = split(physical_card(raw, None));
@@ -1129,7 +1142,7 @@ fn spice_batch_source(invocation: Invocation, src: &str, path: &Path) -> Option<
         {
             lines[i] = Cow::Borrowed("");
         } else if header {
-            lines[i] = Cow::Owned(spice_batch_card(cmd, args)?);
+            lines[i] = Cow::Owned(spice_batch_card(cmd, args, &mut parameters, &mut nets)?);
         } else {
             return None;
         }
@@ -1139,7 +1152,12 @@ fn spice_batch_source(invocation: Invocation, src: &str, path: &Path) -> Option<
 
 // Preserve device names (including branch probes) and Spectre's case-sensitive
 // scales. Leave other masters, waveforms and expressions to the native reader.
-fn spice_batch_card(name: &str, args: &str) -> Option<String> {
+fn spice_batch_card<'a>(
+    name: &str,
+    args: &'a str,
+    parameters: &mut BatchSpellings<'a>,
+    nets: &mut BatchSpellings<'a>,
+) -> Option<String> {
     let fields = crate::front::grouped_fields(args, true).ok()?;
     let (mut card, master, assignments) = match fields.as_slice() {
         fields if name == "parameters" => (String::from(".param"), "", fields),
@@ -1149,6 +1167,8 @@ fn spice_batch_card(name: &str, args: &str) -> Option<String> {
             if nodes.next().is_some() || [p, n].iter().any(|s| s.eq_ignore_ascii_case("gnd")) {
                 return None;
             }
+            nets.check(p)?;
+            nets.check(n)?;
             (format!("{name} {p} {n}"), *master, tail)
         }
         _ => return None,
@@ -1173,6 +1193,7 @@ fn spice_batch_card(name: &str, args: &str) -> Option<String> {
     }
     if master.is_empty() {
         for (key, value) in values {
+            parameters.check(key)?;
             card.push_str(&format!(" {key}={value}"));
         }
         return Some(card);
@@ -1192,7 +1213,7 @@ fn spice_batch_card(name: &str, args: &str) -> Option<String> {
         let dc = values.remove("dc").unwrap_or_else(|| "0".into());
         card.push_str(&format!(" {dc}"));
         if values.contains_key("mag") || values.contains_key("phase") {
-            let mag = values.remove("mag").unwrap_or_else(|| "1".into());
+            let mag = values.remove("mag").unwrap_or_else(|| "0".into());
             let phase = values.remove("phase").unwrap_or_else(|| "0".into());
             card.push_str(&format!(" ac {mag} {phase}"));
         }
@@ -2560,6 +2581,85 @@ impl ParsedCards {
 #[cfg(test)]
 mod tests {
     use super::take_scalar_option;
+
+    #[test]
+    fn spectre_batch_phase_alone_has_zero_magnitude() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        let path = dir.0.join("ph_let.scs");
+        std::fs::write(
+            &path,
+            "simulator lang=spectre
+parameters OUT=2
+V1 (out 0) vsource phase=90
+I1 (out 0) isource phase=90
+V2 (ref 0) vsource mag=OUT phase=45
+simulator lang=spice
+R1 OUT 0 1k
+.control
+ac lin 2 1k 2k
+let result = v(out)
+print result
+.endc",
+        )?;
+        let cards = super::Cards::load(&path)?;
+        assert!(
+            cards.spectre.is_empty(),
+            "expected direct batch translation"
+        );
+        let deck = crate::front::Template::new(&cards, 0)?
+            .elaborate(0, &mut Default::default())?
+            .0;
+        assert_eq!(deck.ac_polar(0), Some((0., 90.)));
+        assert_eq!(deck.ac_polar(1), Some((0., 90.)));
+        assert_eq!(deck.ac_polar(2), Some((2., 45.)));
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_batch_reports_case_distinct_names_at_the_second_spelling() -> crate::Result<()> {
+        let dir = crate::Scratch::new()?;
+        for (file, body, line, names) in [
+            (
+                "cp_let.scs",
+                "parameters A=1 a=2\nV1 (out 0) vsource dc=A",
+                2,
+                "parameters A and a",
+            ),
+            (
+                "cp_let.scs",
+                "parameters A=1\nparameters a=2\nV1 (out 0) vsource dc=A",
+                3,
+                "parameters A and a",
+            ),
+            (
+                "cn_let.scs",
+                "V1 (out 0) vsource dc=1\nR1 (OUT 0) resistor r=1k",
+                3,
+                "nets out and OUT",
+            ),
+        ] {
+            let path = dir.0.join(file);
+            std::fs::write(
+                &path,
+                format!(
+                    "simulator lang=spectre
+{body}
+simulator lang=spice
+.control
+op
+let result = v(out)
+print result
+.endc"
+                ),
+            )?;
+            let err = super::Cards::load(&path).err().unwrap().to_string();
+            assert!(
+                err.contains(&format!("{file}:{line}: case-distinct Spectre {names}")),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn end_ignores_inline_text_and_the_entire_trailer() -> crate::Result<()> {
