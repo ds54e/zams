@@ -525,6 +525,48 @@ fn poincare_cli() -> std::path::PathBuf {
 }
 
 #[test]
+fn event_shooting_cannot_certify_a_numerically_damped_tank() {
+    let solve = |method, g: f64, ron: f64, omega: f64| {
+        let circuit = parse_netlist(&format!(
+            "Vg gate 0 pulse(0 1 0.1 0.02 0.02 0.38 1)
+             S1 tank 0 gate 0 sw
+             .model sw sw(ron={ron} roff=1meg vt=0.5 vh=0)
+             C1 tank 0 1
+             L1 tank 0 {}
+             G1 tank 0 tank 0 {g}",
+            1. / omega.powi(2)
+        ))
+        .unwrap();
+        let cfg = Config {
+            method,
+            initial_step: 1. / 32.,
+            max_step: 1. / 32.,
+            ..config(32)
+        };
+        let s = Simulator::new(circuit, cfg, vec![], true).unwrap();
+        PeriodicOrbit::shoot_events(
+            &s,
+            Shooting {
+                period: 1.,
+                ..shot()
+            },
+            None,
+        )
+    };
+    for method in [Method::BackwardEuler, Method::TrBdf2] {
+        // dE/dt = -(g + 1/Rsw) v² is positive in both switch states.
+        // Both numerical grids nevertheless damp this fast oscillation.
+        assert!(matches!(
+            solve(method, -0.2, 100., 128.),
+            Err(CellError::Undecidable(..) | CellError::Unstable(..))
+        ));
+        solve(method, 0.2, 100., 128.).unwrap();
+        // Local growth during the open phase need not imply cycle growth.
+        solve(method, -0.2, 0.1, 4.).unwrap();
+    }
+}
+
+#[test]
 fn four_section_lc_buck_is_stable() {
     // The slow RC sense pole puts a conjugate pair in slots eight and nine.
     let deck = "four-section buck

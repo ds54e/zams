@@ -84,17 +84,17 @@ impl PeriodicOrbit {
             }
             if sim.circuit.growth_resolved(sim.time, &sim.x, h)? {
                 let (a, ma, ta, ra) = solve(factor)?;
-                if growth_resolved(&a)? {
+                if oscillatory_damping(&a)?.is_some() {
                     let (b, mb, tb, rb) = solve(0.5 * factor)?;
-                    if growth_resolved(&b)? {
+                    if let Some(damping) = oscillatory_damping(&b)? {
+                        b.tape.check_path(a.path())?;
+                        stability(&ma, &mb, a.tape.step_count(), damping)?;
                         break (a, ma, b, mb, ta, tb, ra, rb);
                     }
                 }
             }
             factor *= 0.5;
         };
-        refined.tape.check_path(coarse.path())?;
-        stability(&multipliers, &refined_multipliers, coarse.tape.step_count())?;
         if let (Some(a), Some(b)) = (&a, &b) {
             b.check_path(a.path())?;
             if (coarse.period / refined.period - 1.).abs() > 1e-3 {
@@ -116,25 +116,41 @@ impl PeriodicOrbit {
     }
 }
 
-fn growth_resolved(orbit: &PeriodicOrbit) -> Result<bool> {
+fn oscillatory_damping(orbit: &PeriodicOrbit) -> Result<Option<f64>> {
     let mut previous = None;
+    let mut damping = 0.;
     for (c, s) in orbit.tape.dense_steps() {
         let h = s.end - s.start;
         // A linear segment has the same pencil until the next jump.
-        if !c.traits().nonlinear()
-            && previous.is_some_and(|(last, width)| std::ptr::eq(c, last) && width >= h)
-        {
-            continue;
-        }
-        if !c.growth_resolved(s.end, &s.last, h)? {
-            return Ok(false);
-        }
-        previous = Some((c as *const _, h));
+        let omega = match previous {
+            Some((last, width, omega))
+                if !c.traits().nonlinear() && std::ptr::eq(c, last) && width >= h =>
+            {
+                omega
+            }
+            _ => {
+                let Some(omega) = c.resolved_growth_frequency(s.end, &s.last, h)? else {
+                    return Ok(None);
+                };
+                previous = Some((c as *const _, h, omega));
+                omega
+            }
+        };
+        // Both grids can damp an oscillatory mode nearly to zero. Estimate
+        // the loss on the imaginary axis for the frozen non-decaying modes.
+        // BE has |R(iq)| = 1/sqrt(1+q²). TR-BDF2 has
+        // 1-|R(iq)|² = d⁴/(1+d²)², d = gamma*q/2.
+        let q = omega * h;
+        damping += if s.method == Method::BackwardEuler {
+            0.5 * q * q
+        } else {
+            (0.5 * crate::GAMMA * q).powi(4)
+        };
     }
-    Ok(true)
+    Ok(Some(damping.min(1.)))
 }
 
-fn stability(coarse: &[Complex64], fine: &[Complex64], steps: usize) -> Result<()> {
+fn stability(coarse: &[Complex64], fine: &[Complex64], steps: usize, damping: f64) -> Result<()> {
     if coarse.is_empty() || fine.is_empty() {
         return Err(error("incomplete Floquet spectrum").into());
     }
@@ -164,6 +180,9 @@ fn stability(coarse: &[Complex64], fine: &[Complex64], steps: usize) -> Result<(
             if v.abs() >= 1. - delta && uncertain.is_none() {
                 uncertain = Some(CellError::Undecidable(v, delta))
             }
+        }
+        if b.abs() >= 1. - damping && uncertain.is_none() {
+            uncertain = Some(CellError::Undecidable(b, damping))
         }
     }
     if let Some(&v) = remaining.iter().find(|z| z.abs() >= 0.95) {

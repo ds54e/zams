@@ -658,7 +658,7 @@ fn growing_pole(b: Z, tolerance: f64) -> bool {
 // nullspace. QR can return those algebraic modes on either side of zero.
 // Only the diagonal block passed to QR contributes to its backward error.
 // An isolated scalar is already an eigenvalue, however small it is.
-fn any_step_mode(step: &[Vec<Z>], reject: impl Fn(Z) -> bool) -> Result<bool> {
+fn any_step_mode(step: &[Vec<Z>], mut reject: impl FnMut(Z) -> bool) -> Result<bool> {
     for block in eigen_blocks(step) {
         if let [i] = block[..] {
             let z = step[i][i];
@@ -696,13 +696,24 @@ fn any_step_mode(step: &[Vec<Z>], reject: impl Fn(Z) -> bool) -> Result<bool> {
 }
 
 impl Circuit {
+    pub(crate) fn growth_resolved(&self, t: f64, x: &[f64], h: f64) -> Result<bool> {
+        Ok(self.resolved_growth_frequency(t, x, h)?.is_some())
+    }
+
+    // None requests refinement for rapid growth. Also track the fastest
+    // non-decaying oscillation in the dense spectrum for the event mesh.
     // Nonzero eigenvalues of alpha C(G+alpha C)^-1 are alpha/(alpha-s).
     // Zero modes are algebraic constraints, not infinite growth rates.
-    pub(crate) fn growth_resolved(&self, t: f64, x: &[f64], h: f64) -> Result<bool> {
+    pub(crate) fn resolved_growth_frequency(
+        &self,
+        t: f64,
+        x: &[f64],
+        h: f64,
+    ) -> Result<Option<f64>> {
         let pencil = self.transient_jacobians(t, x)?;
         let rows = charge_rows(std::slice::from_ref(&pencil));
         if rows.is_empty() {
-            return Ok(true);
+            return Ok(Some(0.));
         }
         if rows.len() > MAX_DENSE_ORDER {
             // Bound Re(s) < 0.5/h without forming a dense step matrix.
@@ -728,7 +739,8 @@ impl Circuit {
             return Ok(remaining
                 .iter()
                 .flat_map(|(block, _)| block)
-                .all(|i| rows.binary_search(i).is_err()));
+                .all(|i| rows.binary_search(i).is_err())
+                .then_some(0.));
         }
         let mut step = StepScratch::new(x.len(), rows.len(), 0);
         let mut alpha = h.recip();
@@ -736,9 +748,14 @@ impl Circuit {
             alpha *= 2.;
             step.driven(&pencil, &rows, &[], alpha, alpha)?;
         }
-        Ok(!any_step_mode(&step.charge, |b| {
+        let mut omega = 0_f64;
+        let too_fast = any_step_mode(&step.charge, |b| {
+            if b.im != 0. && b.norm2() >= b.re - 64. * f64::EPSILON * b.abs() {
+                omega = omega.max(alpha * (b.im / b.norm2()).abs());
+            }
             growing_pole(b, 0.5 / (alpha * h))
-        })?)
+        })?;
+        Ok((!too_fast).then_some(omega))
     }
 }
 
