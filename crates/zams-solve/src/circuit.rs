@@ -7732,6 +7732,7 @@ impl Circuit {
         // Pinned accepted rows and the separate LTE prefix stay immutable.
         let mut rows = storage.as_ref().map(|_| scratch.totals.take(y.len()));
         let (q, total) = if let (Some(storage), Some(rows)) = (&mut storage, &mut rows) {
+            scratch.charge.clear();
             (
                 &mut Arc::get_mut(storage).unwrap()[..y.len()],
                 Arc::get_mut(rows).unwrap(),

@@ -202,12 +202,10 @@ def compare(analysis, actual, ref):
             raise Failure("grid", analysis, "different frequencies")
         samples = a
     else:
-        # Zams starts at the first print interval, ngspice at t=0.
-        if (not math.isclose(a[-1], b[-1]) or
-                (not math.isclose(a[0], b[0]) and not (analysis == "tran" and b[0] < a[0]))):
+        # Both adaptive transient grids include the initial bias.
+        if not math.isclose(a[0], b[0]) or not math.isclose(a[-1], b[-1]):
             raise Failure("grid", analysis, "different sweep bounds")
-        # Check both sets of knots so a narrow excursion between print
-        # samples on either adaptive grid cannot slip through.
+        # Check both sets of knots so a narrow excursion cannot slip through.
         samples = sorted(set(a).union(x for x in b if a[0] <= x <= a[-1]))
     for name, values in actual.traces.items():
         expected = ref.traces[name]
@@ -229,8 +227,11 @@ def run(binary, work, analysis, threads=None):
     if reference:
         cmd = [binary, "-n", "-b", "-r", raw, "case.sp"]
     else:
-        cmd = [binary, "dc" if analysis == "op" else analysis, "--threads", str(threads),
+        command = {"op": "dc", "tran": "sim"}.get(analysis, analysis)
+        cmd = [binary, command, "--threads", str(threads),
                "--netlist", "case.sp", "--raw-out", raw]
+        if command == "sim":
+            cmd += ["--wave-grid", "accepted"]
     try:
         result = subprocess.run(cmd, cwd=work, capture_output=True, timeout=30)
     except subprocess.TimeoutExpired as error:

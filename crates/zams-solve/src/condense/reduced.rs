@@ -2879,9 +2879,8 @@ mod tests {
         // One worker takes a batch of four and a tail of two. With eight
         // or more workers, each of the six columns has its own lane.
         const PORTS: usize = 6;
-        // The original star passes with compensation. On the larger star
-        // the pivot error itself exceeds the limit. Keep one exact column
-        // in that batch by opening its capacitive link to the hub at DC.
+        // The smaller star passes without refinement. At DC, open one
+        // capacitive link so the first column in the batch stays exact.
         for (n, k, expected) in [(4096, 1., 0), (16384, 0., 5)] {
             let mut g = Matrix::new(PORTS + n);
             let mut c = Matrix::new(g.dim());
@@ -2893,7 +2892,9 @@ mod tests {
                     branch(&mut g, PORTS, i, 0.1);
                 }
             }
-            g.add(PORTS, PORTS, 1e-9);
+            // Keep the DC pivot above the compensated LDL replay threshold
+            // so its accumulated roundoff still forces column refinement.
+            g.add(PORTS, PORTS, if k == 0. { 1e-2 } else { 1e-9 });
             for j in 0..PORTS {
                 let i = if k == 0. && j == 0 {
                     last
