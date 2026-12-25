@@ -37,6 +37,65 @@ pub(in crate::circuit) fn border_fits(n: usize, rows: usize, cols: usize) -> boo
     rows.max(cols) <= 256 && correction.saturating_add(traffic) <= BORDER_BYTES
 }
 
+/// Breakdown of the two cumulative interior counters in `stats()`.
+/// The first and second transpose solves count as reduce and expand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InteriorRefineStats {
+    pub interior_refine_attempts_build: u64,
+    pub interior_refine_recovered_build: u64,
+    pub interior_refine_attempts_reduce: u64,
+    pub interior_refine_recovered_reduce: u64,
+    pub interior_refine_attempts_expand: u64,
+    pub interior_refine_recovered_expand: u64,
+}
+
+#[derive(Clone, Copy)]
+enum RefinePhase {
+    Build,
+    Reduce,
+    Expand,
+}
+
+impl InteriorRefineStats {
+    fn record(&mut self, phase: RefinePhase, log: &RefineLog) {
+        let (attempts, recovered) = match phase {
+            RefinePhase::Build => (
+                &mut self.interior_refine_attempts_build,
+                &mut self.interior_refine_recovered_build,
+            ),
+            RefinePhase::Reduce => (
+                &mut self.interior_refine_attempts_reduce,
+                &mut self.interior_refine_recovered_reduce,
+            ),
+            RefinePhase::Expand => (
+                &mut self.interior_refine_attempts_expand,
+                &mut self.interior_refine_recovered_expand,
+            ),
+        };
+        *attempts += log.attempts;
+        *recovered += log.recovered;
+    }
+}
+
+// Emit one additive record per measured workspace, including workspaces
+// discarded on a retry. The driver's aggregate line and keys stay unchanged.
+#[derive(Default)]
+struct RefineProfile(Option<InteriorRefineStats>);
+
+impl Drop for RefineProfile {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if let Some(p) = self.0 {
+            let _ = writeln!(std::io::stderr(),
+                "profile InteriorRefineStats interior_refine_attempts_build={} interior_refine_recovered_build={} interior_refine_attempts_reduce={} interior_refine_recovered_reduce={} interior_refine_attempts_expand={} interior_refine_recovered_expand={}",
+                p.interior_refine_attempts_build, p.interior_refine_recovered_build,
+                p.interior_refine_attempts_reduce, p.interior_refine_recovered_reduce,
+                p.interior_refine_attempts_expand, p.interior_refine_recovered_expand,
+            );
+        }
+    }
+}
+
 // Each lane owns its refinement workspace. Merge only the counters and
 // diagnostics in partition order, keeping the scratch for the next solve.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -46,6 +105,8 @@ struct RefineLog {
     // Backward error before and after the first unsuccessful refinement.
     rejected: Option<(f64, f64)>,
     scratch: Vec<f64>,
+    row_workers: usize,
+    combined: bool,
 }
 
 impl RefineLog {
@@ -56,9 +117,28 @@ impl RefineLog {
     }
 }
 
+#[derive(Default)]
+struct ColumnLane {
+    log: RefineLog,
+    scratch: Vec<f64>,
+    corrections: Vec<Entry>,
+}
+
+impl ColumnLane {
+    fn scratch(lanes: &mut Vec<Self>, len: usize) -> &mut [f64] {
+        if lanes.is_empty() {
+            lanes.push(Self::default());
+        }
+        let scratch = &mut lanes[0].scratch;
+        scratch.resize(len, 0.);
+        scratch
+    }
+}
+
 struct Partition {
     blocks: Range<usize>,
     log: RefineLog,
+    columns: Vec<ColumnLane>,
     // One entry per live A_bi row in each block. Never sum across blocks
     // here, even when consecutive rows update the same boundary node.
     transfers: Vec<(usize, f64)>,
@@ -115,6 +195,8 @@ pub struct PassiveSchur<const TIMED: bool = false> {
     x: Vec<f64>,
     work: Vec<f64>,
     stats: ReducePhaseStats,
+    refinements: InteriorRefineStats,
+    profile: RefineProfile,
     rejected: Option<(f64, f64)>,
     // Fail this many expansions before solving anything.
     #[cfg(test)]
@@ -236,6 +318,7 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
             partitions.push(Partition {
                 blocks: start..end,
                 log: RefineLog::default(),
+                columns: Vec::new(),
                 transfers: Vec::new(),
             });
             start = end;
@@ -273,6 +356,8 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
             x: vec![0.; n],
             work: vec![0.; scratch],
             stats: ReducePhaseStats::default(),
+            refinements: InteriorRefineStats::default(),
+            profile: RefineProfile::default(),
             rejected: None,
             #[cfg(test)]
             reject_expansions: 0,
@@ -280,14 +365,22 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
     }
 
     // A failed dispatch still reports the solves that led to it.
-    fn collect_logs(&mut self) {
+    fn collect_logs(&mut self, phase: RefinePhase) {
         let mut total = RefineLog::default();
         for part in &mut self.partitions {
             total.merge(&mut part.log);
         }
         self.stats.interior_refine_attempts += total.attempts;
         self.stats.interior_refine_recovered += total.recovered;
+        self.refinements.record(phase, &total);
+        if TIMED && crate::profiling::Stage::Assembly.enter().is_some() {
+            self.profile.0.get_or_insert_default().record(phase, &total);
+        }
         self.rejected = total.rejected;
+    }
+
+    pub fn refinement_stats(&self) -> InteriorRefineStats {
+        self.refinements
     }
 
     pub fn stats(&self) -> ReducePhaseStats {
@@ -362,20 +455,21 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
             (
                 take_prefix(&mut plans, part.blocks.len()),
                 take_prefix(&mut output, part.blocks.len()),
-                &mut part.log,
+                part,
             )
         });
         let built = parallel_jobs(
             jobs,
             if by_column { 1 } else { lanes },
-            |(blocks, results, log)| {
+            |(blocks, results, part)| {
                 for (block, result) in blocks.iter_mut().zip(results) {
-                    *result = Some(block.build(k, column_workers, log)?);
+                    *result =
+                        Some(block.build(k, column_workers, &mut part.log, &mut part.columns)?);
                 }
                 Ok(())
             },
         );
-        self.collect_logs();
+        self.collect_logs(RefinePhase::Build);
         built?;
         timer.record(&mut self.stats.schur_solve_ns);
 
@@ -460,8 +554,16 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
         let mut rhs = &mut self.rhs[..];
         let mut x = &mut self.x[..];
         let mut work = &mut self.work[..];
+        // Never nest pool dispatches. A single partition leaves the full
+        // budget available for complete rows within a large component.
+        let row_workers = if workers == 1 { self.workers } else { 1 };
+        let phase = match input {
+            InteriorRhs::Reduce(_) | InteriorRhs::Transpose(Some(_)) => RefinePhase::Reduce,
+            InteriorRhs::Expand { .. } | InteriorRhs::Transpose(None) => RefinePhase::Expand,
+        };
+        let mut plans = &mut self.blocks[..];
         let jobs = self.partitions.iter_mut().map(|part| {
-            let plans = &self.blocks[part.blocks.clone()];
+            let plans = take_prefix(&mut plans, part.blocks.len());
             let factors = &system.blocks[part.blocks.clone()];
             let start = plans[0].range.start;
             let len = plans.last().unwrap().range.end - start;
@@ -488,7 +590,8 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                 if stage_transfers {
                     part.transfers.clear();
                 }
-                for (plan, block) in plans.iter().zip(factors) {
+                part.log.row_workers = row_workers;
+                for (plan, block) in plans.iter_mut().zip(factors) {
                     let n = plan.range.len();
                     let scratch = take_prefix(&mut rhs, n);
                     let mut source = direct.map(|b| &b[plan.range.clone()]);
@@ -510,7 +613,9 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                     }
                     let b = source.unwrap_or(scratch);
                     let solution = take_prefix(&mut x, n);
-                    solve(
+                    let before = part.log.attempts;
+                    part.log.combined = plan.refined[phase as usize];
+                    let result = solve(
                         &block.factor,
                         plan,
                         &block.values,
@@ -518,7 +623,9 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                         solution,
                         &mut work[..n],
                         &mut part.log,
-                    )?;
+                    );
+                    plan.refined[phase as usize] = part.log.attempts != before;
+                    result?;
                     if stage_transfers {
                         part.transfers.extend(plan.rhs_transfers(block, solution));
                     }
@@ -526,7 +633,7 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                 Ok(())
             },
         );
-        self.collect_logs();
+        self.collect_logs(phase);
         solved
     }
 
@@ -1113,6 +1220,8 @@ struct Block {
     bi_slots: Range<usize>,
     ib_slots: Range<usize>,
     sparse: Option<Box<CompiledInterior>>,
+    // Hints only. Reducing the next RHS must not erase the expansion hint.
+    refined: [bool; 3],
 }
 
 struct CompiledInterior {
@@ -1263,7 +1372,16 @@ impl Block {
         Ok(rows)
     }
 
-    fn build(&mut self, k: f64, workers: usize, log: &mut RefineLog) -> Result<Built> {
+    fn build(
+        &mut self,
+        k: f64,
+        workers: usize,
+        log: &mut RefineLog,
+        lanes: &mut Vec<ColumnLane>,
+    ) -> Result<Built> {
+        let before = log.attempts;
+        log.combined = self.refined[RefinePhase::Build as usize];
+        log.row_workers = workers;
         let n = self.range.len();
         // The LDL layout is fixed by the symbolic plan. Reserve its tail
         // up front so packing the factor need not relocate the stamps.
@@ -1298,18 +1416,24 @@ impl Block {
             let (_, ws) = compiled.spd.as_mut().unwrap();
             let ii = &values[..self.ii.len()];
             let columns: Vec<_> = columns.collect();
-            let lanes = workers.min(columns.len());
-            if n >= PAR_MIN_COLUMN_ROWS && lanes > 1 {
+            let count = workers.min(columns.len());
+            if n >= PAR_MIN_COLUMN_ROWS && count > 1 {
                 // Each lane owns a contiguous column range. Share only the
                 // factored workspace and concatenate in original column order.
                 let ws = &*ws;
-                let mut parts = vec![(Vec::new(), RefineLog::default()); lanes];
-                let jobs = parts.iter_mut().enumerate();
-                let solved = parallel_jobs(jobs, lanes, |(lane, (part, log))| {
-                    let start = columns.len() * lane / lanes;
-                    let end = columns.len() * (lane + 1) / lanes;
-                    let mut scratch = vec![0.; 2 * n];
-                    let (rhs, x) = scratch.split_at_mut(n);
+                if lanes.len() < count {
+                    lanes.resize_with(count, ColumnLane::default);
+                }
+                let combined = log.combined;
+                let jobs = lanes[..count].iter_mut().enumerate();
+                let solved = parallel_jobs(jobs, count, |(lane, part)| {
+                    let start = columns.len() * lane / count;
+                    let end = columns.len() * (lane + 1) / count;
+                    let log = &mut part.log;
+                    log.combined = combined;
+                    log.row_workers = 1;
+                    part.scratch.resize(2 * n, 0.);
+                    let (rhs, x) = part.scratch.split_at_mut(n);
                     for &(j, column) in &columns[start..end] {
                         fill_rhs(rhs, column);
                         x.copy_from_slice(rhs);
@@ -1318,18 +1442,17 @@ impl Block {
                             d.copy_from_slice(r);
                             apply_ldl(plan, ws, d)
                         })?;
-                        append(part, j, x);
+                        append(&mut part.corrections, j, x);
                     }
                     Ok(())
                 });
-                for (part, mut lane) in parts {
-                    corrections.extend(part);
-                    log.merge(&mut lane);
+                for lane in &mut lanes[..count] {
+                    corrections.append(&mut lane.corrections);
+                    log.merge(&mut lane.log);
                 }
                 solved?;
             } else {
-                let mut scratch = vec![0.; 2 * n];
-                let (rhs, x) = scratch.split_at_mut(n);
+                let (rhs, x) = ColumnLane::scratch(lanes, 2 * n).split_at_mut(n);
                 let (batches, tail) = columns.as_chunks::<4>();
                 for batch in batches {
                     let rows = ws.rhs4_mut();
@@ -1371,12 +1494,10 @@ impl Block {
             }
         } else {
             let mut small = [0.; 6];
-            let mut large;
             let scratch = if n <= 2 {
                 &mut small[..3 * n]
             } else {
-                large = vec![0.; 3 * n];
-                &mut large[..]
+                ColumnLane::scratch(lanes, 3 * n)
             };
             let (rhs, rest) = scratch.split_at_mut(n);
             let (x, work) = rest.split_at_mut(n);
@@ -1386,6 +1507,7 @@ impl Block {
                 append(&mut corrections, j, x);
             }
         }
+        self.refined[RefinePhase::Build as usize] = log.attempts != before;
         Ok(Built {
             numeric: Numeric {
                 factor,
@@ -1422,13 +1544,14 @@ fn certify_interior(
     log: &mut RefineLog,
     solve: impl FnMut(&[f64], &mut [f64]) -> Result<()>,
 ) -> Result<()> {
-    if !matrix.backward_error_exceeds(ii, x, b, RESIDUAL_TAU) {
+    if !log.combined
+        && !matrix.interior_screen_failed::<false>(ii, x, b, RESIDUAL_TAU, log.row_workers)
+    {
         return Ok(());
     }
     refine_interior(matrix, ii, x, b, log, solve)
 }
 
-#[cold]
 fn refine_interior(
     matrix: &Matrix,
     ii: &[f64],
@@ -1447,7 +1570,18 @@ fn refine_interior(
     let (delta, trial) = rest.split_at_mut(n);
     // Compare the initial iterate and all trials with the same arithmetic.
     let eta_comp = if all_finite(x) {
-        matrix.compensated_residual_values(ii, x, b, r)
+        let (failed, eta) = matrix.interior_residual(
+            ii,
+            x,
+            b,
+            r,
+            log.combined.then_some(RESIDUAL_TAU),
+            log.row_workers,
+        );
+        if log.combined && !failed {
+            return Ok(());
+        }
+        eta
     } else {
         f64::INFINITY
     };
@@ -1466,14 +1600,16 @@ fn refine_interior(
             }
             // best is still above the limit, so a certified finite trial
             // strictly improves it. No further correction needs its RHS.
-            if !matrix.compensated_error_exceeds(ii, trial, b, RESIDUAL_TAU) {
+            if !matrix.interior_screen_failed::<true>(ii, trial, b, RESIDUAL_TAU, log.row_workers) {
                 x.copy_from_slice(trial);
                 log.recovered += 1;
                 return Ok(());
             }
             // Retain the exact error for the progress check and diagnostics,
             // and the full residual for the next correction.
-            let next = matrix.compensated_residual_values(ii, trial, b, r);
+            let next = matrix
+                .interior_residual(ii, trial, b, r, None, log.row_workers)
+                .1;
             if !next.is_finite() || next >= best || !all_finite(trial) {
                 break;
             }
@@ -1714,7 +1850,7 @@ mod tests {
         let mut schur = PassiveSchur::new(g, c, PORTS, 8)?;
         let block = &mut schur.blocks[0];
         let mut build = |workers| -> Result<_> {
-            let built = block.build(0.375, workers, &mut RefineLog::default())?;
+            let built = block.build(0.375, workers, &mut RefineLog::default(), &mut Vec::new())?;
             assert!(matches!(built.numeric.factor, InteriorFactor::Spd(_)));
             assert_eq!(built.corrections.len(), PORTS * PORTS);
             Ok(built
@@ -2618,6 +2754,93 @@ mod tests {
         Ok(())
     }
 
+    // Exercise a single large interior on both an RC line and a mesh with
+    // shunt capacitance, nonlinear ports, changing history and k cache hits.
+    #[test]
+    fn large_rc_reduced_newton_stages_are_bitwise_deterministic() -> Result<()> {
+        const N: usize = 6132;
+        const PORTS: usize = 11;
+        for mesh in [false, true] {
+            let mut builder = CircuitBuilder::new();
+            let ports: Vec<_> = (0..PORTS).map(|_| builder.private_node()).collect();
+            let nodes: Vec<_> = (0..N).map(|_| builder.private_node()).collect();
+            for (j, &p) in ports.iter().enumerate() {
+                builder.current(GROUND, p, crate::Source::Dc(1e-4));
+                builder.diode(p, GROUND, 1e-12, 0.026);
+                builder.resistor(p, GROUND, 1000.);
+                builder.resistor(p, nodes[j * N / PORTS], 50.);
+            }
+            for (i, &v) in nodes.iter().enumerate() {
+                builder.capacitor(v, GROUND, 1e-15);
+                if i > 0 {
+                    builder.resistor(v, nodes[i - 1], 40. + (i % 7) as f64);
+                }
+                if mesh && i >= 12 {
+                    builder.resistor(v, nodes[i - 12], 70.);
+                }
+            }
+            let circuit = builder.build()?;
+            for stress in [false, true] {
+                let mut reference = None;
+                for workers in [1, 4, 8, 20] {
+                    let mut c = circuit.worker_clone()?;
+                    c.set_osdi_workers(workers);
+                    c.set_reduced_preset(Some(crate::ReducedPreset::Ax));
+                    c.reduced_newton = true;
+                    let mut x = c.initial();
+                    let mut history = x.clone();
+                    let mut trace = Vec::new();
+                    let mut iterations = Vec::new();
+                    let steps = if stress {
+                        &[1e10, 1e10, 1e10, 2e10, 1e10][..]
+                    } else {
+                        &[1e10, 1e10, 2e10, 1e10][..]
+                    };
+                    for (step, &k) in steps.iter().enumerate() {
+                        for (i, v) in nodes.iter().enumerate() {
+                            history[v.0] = k * 1e-17 * ((step + i) % 7) as f64;
+                        }
+                        if stress && step == 1 {
+                            // Perturb only the first coefficient, including on its later cache hit.
+                            let mut w = c.workspace.lock().unwrap();
+                            let reduced = w.reduced.as_mut().unwrap();
+                            let passive = &mut reduced.assembler.as_mut().unwrap().passive;
+                            detune(&mut passive.cache[0].1, &passive.blocks, 1. + 1e-9);
+                        }
+                        let (next, report) = c
+                            .reduced_stage(step as f64 * 1e-10, &x, k, &history)?
+                            .unwrap();
+                        trace.extend(next.iter().map(|v| v.to_bits()));
+                        iterations.push(report.iterations);
+                        x = next;
+                    }
+                    let w = c.workspace.lock().unwrap();
+                    let reduced = w.reduced.as_ref().unwrap();
+                    let passive = &reduced.assembler.as_ref().unwrap().passive;
+                    assert_eq!(passive.blocks.len(), 1);
+                    assert_eq!(passive.order.len(), N);
+                    let stats = passive.stats();
+                    assert_eq!(iterations, vec![2; steps.len()]);
+                    let count = if stress { 3 } else { 0 };
+                    assert_eq!(stats.interior_refine_attempts, 2 * count);
+                    assert_eq!(stats.interior_refine_recovered, 2 * count);
+                    assert_eq!(
+                        passive.refinement_stats(),
+                        InteriorRefineStats {
+                            interior_refine_attempts_reduce: count,
+                            interior_refine_recovered_reduce: count,
+                            interior_refine_attempts_expand: count,
+                            interior_refine_recovered_expand: count,
+                            ..Default::default()
+                        }
+                    );
+                    assert_eq!(&trace, reference.get_or_insert_with(|| trace.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn reduced_checkpoint_matches_warm_continuation_at_one_and_twenty_workers() -> Result<()> {
         use crate::{Config, Method, Simulator, Source};
@@ -2738,12 +2961,19 @@ mod tests {
             }
             // Most quiet rows see only their own net.
             for i in (0..HALF).step_by(5) {
-                branch(&mut c, first + i, first + HALF + (i * 131 + 17) % HALF, 1e-17);
+                branch(
+                    &mut c,
+                    first + i,
+                    first + HALF + (i * 131 + 17) % HALF,
+                    1e-17,
+                );
             }
             branch(&mut g, 2 * net, first, 1.);
             branch(&mut g, 2 * net + 1, first + HALF, 1.);
         }
-        let xb: Vec<_> = (0..ports).map(|i| if i % 2 == 0 { 0. } else { 1.8 }).collect();
+        let xb: Vec<_> = (0..ports)
+            .map(|i| if i % 2 == 0 { 0. } else { 1.8 })
+            .collect();
         let settled = |i: usize| match i.checked_sub(ports) {
             None => xb[i],
             Some(i) => 1.8 * f64::from(i % N >= HALF),
@@ -2760,7 +2990,10 @@ mod tests {
             let x = schur.expand_passive_endpoint(k, &xb, &history)?;
             let stats = schur.stats();
             assert!(stats.interior_refine_attempts > 0);
-            assert_eq!(stats.interior_refine_recovered, stats.interior_refine_attempts);
+            assert_eq!(
+                stats.interior_refine_recovered,
+                stats.interior_refine_attempts
+            );
             assert_eq!(schur.rejected, None);
 
             let mut unrefined = 0_f64;
@@ -2789,7 +3022,10 @@ mod tests {
             let red = schur.reduce_passive_rhs(k, &vec![0.; ports], &history)?;
             trace.extend(red.iter().map(|v| v.to_bits()));
             trace.extend(schur.h_red(k)?.value_bits());
-            assert_eq!(&(trace.clone(), stats), reference.get_or_insert((trace, stats)));
+            assert_eq!(
+                &(trace.clone(), stats),
+                reference.get_or_insert((trace, stats))
+            );
         }
         Ok(())
     }
@@ -2875,7 +3111,8 @@ mod tests {
     }
 
     #[test]
-    fn boundary_column_refinement_is_zero_ulp_across_batch_tail_and_parallel_solves() -> Result<()> {
+    fn boundary_column_refinement_is_zero_ulp_across_batch_tail_and_parallel_solves() -> Result<()>
+    {
         // One worker takes a batch of four and a tail of two. With eight
         // or more workers, each of the six columns has its own lane.
         const PORTS: usize = 6;
@@ -2906,7 +3143,7 @@ mod tests {
             let mut schur = PassiveSchur::new(g, c, PORTS, 8)?;
             let mut build = |workers| -> Result<_> {
                 let mut log = RefineLog::default();
-                let built = schur.blocks[0].build(k, workers, &mut log)?;
+                let built = schur.blocks[0].build(k, workers, &mut log, &mut Vec::new())?;
                 assert!(matches!(built.numeric.factor, InteriorFactor::Spd(_)));
                 assert_eq!(log.attempts, expected);
                 assert_eq!((log.recovered, log.rejected), (log.attempts, None));
@@ -2917,6 +3154,17 @@ mod tests {
             for workers in [4, 8, 20] {
                 assert_eq!(serial, build(workers)?);
             }
+            schur.prepare_for_k(k)?;
+            assert_eq!(
+                schur.refinement_stats(),
+                InteriorRefineStats {
+                    interior_refine_attempts_build: expected,
+                    interior_refine_recovered_build: expected,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(schur.stats().interior_refine_attempts, expected);
+            assert_eq!(schur.stats().interior_refine_recovered, expected);
         }
         Ok(())
     }
@@ -3171,7 +3419,14 @@ mod tests {
             {
                 let mut w = c.workspace.lock().unwrap();
                 assert_eq!(w.reduced_recovery.first_latch, None);
-                let passive = &mut w.reduced.as_mut().unwrap().assembler.as_mut().unwrap().passive;
+                let passive = &mut w
+                    .reduced
+                    .as_mut()
+                    .unwrap()
+                    .assembler
+                    .as_mut()
+                    .unwrap()
+                    .passive;
                 detune(&mut passive.cache[0].1, &passive.blocks, 1.5);
             }
             assert!(c.reduced_stage(0., &zero, 2., &history)?.is_none());

@@ -100,15 +100,53 @@ fn compensated_row(
     x: &[f64],
     rhs: f64,
 ) -> (f64, f64, f64) {
+    let (r, scale, max, _) = residual_row::<false>(entries, x, rhs);
+    (r, scale, max)
+}
+
+// The ordinary dot starts at zero while the compensated recurrence starts
+// at rhs. Share the rounded product, never the running sums.
+#[inline]
+fn residual_row<const PLAIN: bool>(
+    entries: impl Iterator<Item = (usize, f64)>,
+    x: &[f64],
+    rhs: f64,
+) -> (f64, f64, f64, f64) {
     let mut sum = rhs;
     let mut tail = 0.;
     let mut scale = rhs.abs();
     let mut max = 0_f64;
+    let mut dot = 0.;
     for (j, a) in entries {
         max = max.max(a.abs());
-        scale += subtract_product(&mut sum, &mut tail, a, x[j]).abs();
+        let term = subtract_product(&mut sum, &mut tail, a, x[j]);
+        if PLAIN {
+            dot -= term;
+        }
+        scale += term.abs();
     }
-    (sum + tail, scale, max)
+    (sum + tail, scale, max, rhs - dot)
+}
+
+// At most 32 disjoint residual slices, including the short last slice.
+// Row boundaries depend only on the block dimension.
+const PAR_RESIDUAL_ROWS: usize = 4096;
+const RESIDUAL_PARTS: usize = 32;
+
+fn residual_chunk(n: usize) -> usize {
+    n.div_ceil(RESIDUAL_PARTS).max(256)
+}
+
+#[inline]
+fn plain_exceeds(r: f64, scale: f64, tau: f64) -> bool {
+    // Strict inequality avoids a division except at ties and failures.
+    let limit = tau * scale;
+    if r < limit && limit <= f64::MAX {
+        return false;
+    }
+    !r.is_finite()
+        || !scale.is_finite()
+        || (scale > ETA_FLOOR && (!limit.is_finite() || r / scale > tau))
 }
 
 #[inline]
@@ -440,7 +478,11 @@ impl Matrix {
         b: &[f64],
         tau: f64,
     ) -> bool {
-        self.packed_error_exceeds::<false>(values, x, b, tau)
+        !tau.is_finite()
+            || tau < 0.
+            || !all_finite(x)
+            || (self.packed_screen::<false>(values, x, 0, b, tau)
+                && self.retry_packed_error(values, x, b, tau))
     }
 
     /// A corrected trial must pass the compensated test even when the
@@ -452,25 +494,58 @@ impl Matrix {
         b: &[f64],
         tau: f64,
     ) -> bool {
-        self.packed_error_exceeds::<true>(values, x, b, tau)
+        !tau.is_finite()
+            || tau < 0.
+            || !all_finite(x)
+            || self.packed_screen::<true>(values, x, 0, b, tau)
     }
 
-    fn packed_error_exceeds<const TRIAL: bool>(
+    /// A failed ordinary screen requests full compensated measurement.
+    /// A failed trial requests the residual for another correction.
+    pub(crate) fn interior_screen_failed<const TRIAL: bool>(
         &self,
         values: &[f64],
         x: &[f64],
         b: &[f64],
         tau: f64,
+        workers: usize,
     ) -> bool {
         #[cfg(any(test, feature = "profiling-counters"))]
         let _phase = crate::profiling::Phase::Residual.enter();
+        assert_eq!(b.len(), self.dim());
+        debug_assert_eq!(values.len(), self.nnz());
+        if b.len() < PAR_RESIDUAL_ROWS || self.flat.is_none() {
+            return if TRIAL {
+                self.compensated_error_exceeds(values, x, b, tau)
+            } else {
+                self.backward_error_exceeds(values, x, b, tau)
+            };
+        }
         if !tau.is_finite() || tau < 0. || !all_finite(x) {
             return true;
         }
-        assert_eq!(b.len(), self.dim());
-        debug_assert_eq!(values.len(), self.nnz());
-        let mut retry = false;
-        let exceeds = self.any_packed_row(values, b, |row, coefficients, rhs| {
+        let size = residual_chunk(b.len());
+        let mut failed = [false; RESIDUAL_PARTS];
+        let jobs = b.chunks(size).zip(&mut failed);
+        parallel_indexed_jobs(jobs, workers, |chunk, (rhs, fail)| {
+            *fail = self.packed_screen::<TRIAL>(values, x, chunk * size, rhs, tau);
+            Ok(())
+        })
+        .expect("infallible packed row checks");
+        // A failure in any chunk requires compensation across the entire
+        // block. Refinement writes the residual in that same pass.
+        failed.into_iter().any(|f| f)
+    }
+
+    fn packed_screen<const TRIAL: bool>(
+        &self,
+        values: &[f64],
+        x: &[f64],
+        start: usize,
+        b: &[f64],
+        tau: f64,
+    ) -> bool {
+        self.any_packed_row(values, start, b, |row, coefficients, rhs| {
             // A long dot product can lose more than the entire tolerance.
             if row.len() > DENSE_MAX {
                 return compensated_row_exceeds(row, coefficients, x, rhs, tau);
@@ -501,34 +576,14 @@ impl Matrix {
                 }
                 compensated_row_exceeds(row, coefficients, x, rhs, tau)
             } else {
-                // r < limit implies r <= limit.next_down(). This fast
-                // test also proves r and scale finite. Divide at ties.
-                let limit = tau * scale;
-                if r < limit && limit <= f64::MAX {
-                    return false;
-                }
-                if !r.is_finite() || !scale.is_finite() {
-                    return true;
-                }
-                if scale <= ETA_FLOOR || (limit.is_finite() && r / scale <= tau) {
-                    return false;
-                }
-                retry = true;
-                true
+                plain_exceeds(r, scale, tau)
             }
-        });
-        // The two maxima may occur on different rows. Stop the ordinary
-        // screen at its first failure and retry the entire block once.
-        if retry {
-            self.retry_packed_error(values, x, b, tau)
-        } else {
-            exceeds
-        }
+        })
     }
 
     #[cold]
     fn retry_packed_error(&self, values: &[f64], x: &[f64], b: &[f64], tau: f64) -> bool {
-        self.any_packed_row(values, b, |row, coefficients, rhs| {
+        self.any_packed_row(values, 0, b, |row, coefficients, rhs| {
             compensated_row_exceeds(row, coefficients, x, rhs, tau)
         })
     }
@@ -539,15 +594,17 @@ impl Matrix {
     fn any_packed_row(
         &self,
         mut values: &[f64],
+        start: usize,
         b: &[f64],
         mut exceeds: impl FnMut(&[(usize, f64)], &[f64], f64) -> bool,
     ) -> bool {
         if let Some(flat) = &self.flat {
-            return flat.offsets.windows(2).zip(b).any(|(w, &rhs)| {
+            return flat.offsets[start..].windows(2).zip(b).any(|(w, &rhs)| {
                 let slots = w[0]..w[1];
                 exceeds(&flat.entries[slots.clone()], &values[slots], rhs)
             });
         }
+        debug_assert_eq!(start, 0);
         self.rows.iter().zip(b).any(|(row, &rhs)| {
             let (coefficients, rest) = values.split_at(row.len());
             values = rest;
@@ -555,36 +612,84 @@ impl Matrix {
         })
     }
 
-    /// Compute b - A x with compensation and return its backward error.
-    /// Read packed values because the stored entries can belong to another k.
+    #[cfg(test)]
     pub(crate) fn compensated_residual_values(
         &self,
-        mut values: &[f64],
+        values: &[f64],
         x: &[f64],
         b: &[f64],
         residual: &mut [f64],
     ) -> f64 {
+        self.interior_residual(values, x, b, residual, None, 1).1
+    }
+
+    /// Return the ordinary screen (when requested) and the compensated
+    /// backward error. Read packed values, as the matrix may hold another k.
+    pub(crate) fn interior_residual(
+        &self,
+        values: &[f64],
+        x: &[f64],
+        b: &[f64],
+        residual: &mut [f64],
+        screen: Option<f64>,
+        workers: usize,
+    ) -> (bool, f64) {
         #[cfg(any(test, feature = "profiling-counters"))]
         let _phase = crate::profiling::Phase::Residual.enter();
         debug_assert_eq!(values.len(), self.nnz());
         assert_eq!(b.len(), self.dim());
         assert_eq!(residual.len(), self.dim());
-        let mut eta = 0_f64;
-        for (i, (&rhs, dst)) in b.iter().zip(residual).enumerate() {
-            let (row, coefficients) = self.packed_row(i, &mut values);
-            let (r, scale, _) = compensated_row(packed_entries(row, coefficients), x, rhs);
-            *dst = r;
-            if r.abs() <= f64::MAX && scale <= f64::MAX {
-                // Strictly below the rounded product the quotient cannot
-                // increase eta. Equality still needs the rounded division.
-                if scale > ETA_FLOOR && r.abs() >= eta * scale {
-                    eta = eta.max(r.abs() / scale);
+        let measure = |start: usize, dst: &mut [f64]| {
+            let mut values = values;
+            let mut failed = false;
+            let mut eta = 0_f64;
+            for (offset, (&rhs, out)) in b[start..].iter().zip(dst).enumerate() {
+                let (row, coefficients) = self.packed_row(start + offset, &mut values);
+                let entries = packed_entries(row, coefficients);
+                let (r, scale, _) = if let Some(tau) = screen {
+                    let (r, scale, max, plain) = residual_row::<true>(entries, x, rhs);
+                    // Long rows always use the compensated value, including
+                    // in the first screen. A short-row failure on one worker
+                    // can expose a compensated failure on another worker.
+                    failed |= if row.len() > DENSE_MAX {
+                        !r.is_finite()
+                            || !scale.is_finite()
+                            || (scale > ETA_FLOOR && r.abs() / scale > tau)
+                    } else {
+                        plain_exceeds(plain.abs(), scale, tau)
+                    };
+                    (r, scale, max)
+                } else {
+                    compensated_row(entries, x, rhs)
+                };
+                *out = r;
+                if r.abs() <= f64::MAX && scale <= f64::MAX {
+                    // Equality still needs the rounded division.
+                    if scale > ETA_FLOOR && r.abs() >= eta * scale {
+                        eta = eta.max(r.abs() / scale);
+                    }
+                } else {
+                    eta = f64::INFINITY;
                 }
-            } else {
-                eta = f64::INFINITY;
             }
+            (failed, eta)
+        };
+        if b.len() < PAR_RESIDUAL_ROWS || self.flat.is_none() {
+            return measure(0, residual);
         }
-        eta
+        let size = residual_chunk(b.len());
+        let mut parts = [(false, 0.); RESIDUAL_PARTS];
+        let jobs = residual.chunks_mut(size).zip(&mut parts);
+        parallel_indexed_jobs(jobs, workers, |chunk, (dst, part)| {
+            *part = measure(chunk * size, dst);
+            Ok(())
+        })
+        .expect("infallible packed residual");
+        parts
+            .into_iter()
+            .fold((false, 0_f64), |(failed, eta), (f, e)| {
+                (failed || f, eta.max(e))
+            })
     }
 
     pub(crate) fn frozen_bytes(&self) -> usize {
@@ -5851,6 +5956,57 @@ mod backward_error_tests {
         // row fails that screen, but only the second fails with compensation.
         b[0] += 2_f64.powi(-42);
         assert!(a.backward_error_exceeds(&values, &x, &b, tau));
+    }
+
+    #[test]
+    fn combined_residual_preserves_whole_block_decisions_and_every_row_bit() {
+        let n = 6132;
+        let mut a = Matrix::new(n);
+        let tiny = f64::EPSILON / 4.;
+        let tau = 256. * f64::EPSILON;
+        for i in [0, n - 1] {
+            for j in 0..3 {
+                a.add(i, j, 1.);
+            }
+        }
+        for i in 1..n - 1 {
+            a.add(i, i, 1.);
+        }
+        a.freeze();
+        let mut values = vec![1.; n + 4];
+        for i in [0, n + 1] {
+            values[i..i + 3].copy_from_slice(&[1., tiny, -1.]);
+        }
+        let x = vec![1.; n];
+        let mut b = x.clone();
+        let mut reference = vec![0.; n];
+        // The first row can fail the compensated test alone. The very
+        // last row can fail the ordinary screen alone. Neither mandates
+        // a correction by itself, but together they do.
+        for first in [0., -2. * tau] {
+            for last in [0., 2. * tau + tiny] {
+                b[0] = first;
+                b[n - 1] = last;
+                let exceeds = a.backward_error_exceeds(&values, &x, &b, tau);
+                assert_eq!(exceeds, first != 0. && last != 0.);
+                let eta = a.compensated_residual_values(&values, &x, &b, &mut reference);
+                for workers in [1, 4, 8, 20] {
+                    let mut r = vec![f64::NAN; n];
+                    let (failed, measured) =
+                        a.interior_residual(&values, &x, &b, &mut r, Some(tau), workers);
+                    assert_eq!(failed && measured > tau, exceeds);
+                    assert_eq!(measured.to_bits(), eta.to_bits());
+                    assert!(r
+                        .iter()
+                        .zip(&reference)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
+                    assert_eq!(
+                        a.interior_screen_failed::<true>(&values, &x, &b, tau, workers),
+                        eta > tau
+                    );
+                }
+            }
+        }
     }
 
     #[test]
