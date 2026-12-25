@@ -1,4 +1,5 @@
 //! Conservative event-driven and sampled pipe coupling of ordinary SV ports to the analog solver.
+mod ac_stb;
 mod adc;
 mod backend;
 use backend::Backend;
@@ -642,6 +643,7 @@ struct Circuit<'a> {
     observe_sha256: String,
     recording: bool,
     scalars: ScalarSink<'a>,
+    ac_stb: Option<Box<ac_stb::Snapshots>>,
     power: power::Monitor,
     rnm: Rnm,
     bridge: ConnectModuleBridge,
@@ -827,9 +829,6 @@ impl<'a> Circuit<'a> {
         let host = stim::Host::new(&map.host, &mut labels);
         let mut power = power::Monitor::bind(map, &groups, &labels, &pads, |s| parameters[s].1)
             .map_err(crate::outcome::input)?;
-        if mode == Mode::Event {
-            power.watch_rails(&mut groups, pads.len() + real_ports.len())?;
-        }
         let mut scalars = ScalarSink {
             max_steps: vec![0.; groups.len()],
             timing: map
@@ -875,6 +874,12 @@ impl<'a> Circuit<'a> {
             probes: scalar::bind(flags.get("--probe"), &groups, &labels, &rnm)?,
             groups: Vec::new(),
         };
+        let mut ac_stb = ac_stb::bind(flags, &mut groups, &scalars, map, stop, mode, quantum)?;
+        if mode == Mode::Event {
+            // Snapshots bind one drive-only Norton slot immediately after the wire ports.
+            let first_guard = pads.len() + real_ports.len() + usize::from(ac_stb.is_some());
+            power.watch_rails(&mut groups, first_guard)?;
+        }
         let mut resistances = Vec::new();
         let mut senses = vec![Logic::X; pads.len() - n];
         let mut solver: Option<AnalogSolverBridge> = None;
@@ -1065,12 +1070,15 @@ impl<'a> Circuit<'a> {
             }
         }
         // Logic and RNM changes use the same global slot numbering as the wire.
-        let slot_groups = pads
+        let mut slot_groups = pads
             .iter()
             .map(|p| p.0)
             .chain(real_ports.iter().map(|p| p.0))
             .collect();
         rnm.bind(&mut solver, real_ports)?;
+        if let Some(snapshots) = &mut ac_stb {
+            snapshots.connect(&mut solver, &mut slot_groups)?;
+        }
         let producers = (0..u32::try_from(resistances.len())?).collect::<Vec<_>>();
         if producers.len() > 1 {
             // A quiet group also spends steps covering a public reservation.
@@ -1091,6 +1099,7 @@ impl<'a> Circuit<'a> {
             // Cold verification compares a complete private waveform even with --no-wave.
             recording: !flags.contains_key("--no-wave") || flags.contains_key("--verify-cold"),
             scalars,
+            ac_stb,
             power,
             rnm,
             bridge,
@@ -1296,6 +1305,9 @@ impl<'a> Circuit<'a> {
             .iter()
             .map(|pin| (activity[pin.pad], self.senses[pin.receiver.sense]))
             .collect();
+        if let Some(snapshots) = &mut self.ac_stb {
+            snapshots.land(tick, &self.slot_groups, &mut changes);
+        }
         let mut events = self.settle_islands(at, &changes)?;
         if !changes.is_empty() && (self.noisy || self.power.watches_rails()) {
             // The shortened analog step can rediscover a rail or receiver
@@ -1391,7 +1403,13 @@ impl<'a> Circuit<'a> {
         cause: Cause,
         private: Option<(u64, usize)>,
     ) -> Result<Grant> {
-        let (limit, cause) = match self.power.deadline(self.sealed.0, self.quantum) {
+        let deadline = self
+            .power
+            .deadline(self.sealed.0, self.quantum)
+            .into_iter()
+            .chain(self.ac_stb.as_ref().and_then(|s| s.next()))
+            .min();
+        let (limit, cause) = match deadline {
             Some(due) if due < limit => (due, Cause::Sample),
             _ => (limit, cause),
         };
@@ -1661,7 +1679,7 @@ fn configure(
     flags: &BTreeMap<String, String>,
     end: f64,
 ) -> Result<zams_solve::Config> {
-    let workers = crate::analysis::threads(flags)?;
+    let workers = ac_stb::transient_workers(flags)?;
     let mut config = deck.transient_noise_settings(flags, end)?;
     config.osdi_workers = workers;
     if let Some(step) = flags.get("--max-step") {
@@ -2030,6 +2048,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         "--profile",
         "--islands",
         "--probe",
+        "--actimes",
+        "--stbtimes",
         "--vcd-out",
         "--fst-out",
         "--min-pulse-ps",
@@ -2079,6 +2099,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         return Ok(());
     };
     add_defines(&mut flags, definitions)?;
+    ac_stb::validate(&flags, save.is_some())?;
     stim::validate(&flags, save.is_some())?;
     held::validate(&flags, save.is_some())?;
     incremental::validate(&flags, save.is_some())?;
@@ -3370,12 +3391,16 @@ fn exchange(
                 profile.switch(Phase::AnalogSettle);
                 let result = circuit.drive(SvTick(tick), bits, &mut log)?;
                 profile.switch(Phase::GridSealRecord);
+                let drift = ac_stb::drift(&circuit, SvTick(tick))?;
                 peak_history = peak_history.max(circuit.bridge.solver().max_history_len());
                 if let Some((row, events)) = interval.take() {
                     circuit.commit_interval(SvTick(tick), &events, row, wave.as_mut(), uniform)?;
                 }
                 circuit.seal(SvTick(tick))?;
                 circuit.check_feedback(SvTick(tick), &result)?;
+                if let Some(drift) = drift {
+                    drift.capture(&mut circuit)?;
+                }
                 if adaptive || tick.is_multiple_of(period) || tick == stop.0 {
                     if let Some(wave) = &mut wave {
                         circuit.record(wave, mode)?;
@@ -3634,6 +3659,9 @@ fn exchange(
             .flat_map(|t| t.verdicts(quantum))
             .collect();
         circuit.power.report(&mut checks, map.report_only, out)?;
+        if let Some(snapshots) = circuit.ac_stb.take().filter(|_| recording.is_some()) {
+            snapshots.report(&mut checks, out)?;
+        }
         drift::report(
             map,
             &circuit.rnm.meters,
