@@ -1464,7 +1464,15 @@ fn refine_interior(
             for ((t, &x), &d) in trial.iter_mut().zip(&*x).zip(&*delta) {
                 *t = x + d;
             }
-            // This check also supplies the RHS for the next correction.
+            // best is still above the limit, so a certified finite trial
+            // strictly improves it. No further correction needs its RHS.
+            if !matrix.compensated_error_exceeds(ii, trial, b, RESIDUAL_TAU) {
+                x.copy_from_slice(trial);
+                log.recovered += 1;
+                return Ok(());
+            }
+            // Retain the exact error for the progress check and diagnostics,
+            // and the full residual for the next correction.
             let next = matrix.compensated_residual_values(ii, trial, b, r);
             if !next.is_finite() || next >= best || !all_finite(trial) {
                 break;
@@ -3018,6 +3026,42 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn trial_that_only_passes_the_plain_sum_keeps_the_compensated_rejection() {
+        let mut a = Matrix::new(3);
+        for j in 0..3 {
+            a.add(0, j, 1.);
+        }
+        a.freeze();
+        // The middle term rounds away in the dot product. The missing
+        // quarter epsilon puts the compensated error just over the limit.
+        let ii = [1., -f64::EPSILON / 4., -1.];
+        let b = [2. * RESIDUAL_TAU, 0., 0.];
+        let mut x = [0., 1., 1.];
+        let trial = [1.; 3];
+        let mut r = [0.; 3];
+        let before = a.compensated_residual_values(&ii, &x, &b, &mut r);
+        let after = a.compensated_residual_values(&ii, &trial, &b, &mut r);
+        assert!(before > after && after > RESIDUAL_TAU);
+        assert!(!a.backward_error_exceeds(&ii, &trial, &b, RESIDUAL_TAU));
+        let mut log = RefineLog::default();
+        let mut calls = 0;
+        let result = refine_interior(&a, &ii, &mut x, &b, &mut log, |rhs, d| {
+            d.fill(0.);
+            if calls == 0 {
+                d[0] = 1.;
+            } else {
+                assert_eq!(rhs, r);
+            }
+            calls += 1;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!((calls, x), (2, trial));
+        assert_eq!((log.attempts, log.recovered), (1, 0));
+        assert_eq!(log.rejected, Some((before, after)));
     }
 
     #[test]
