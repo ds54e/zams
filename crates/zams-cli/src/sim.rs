@@ -990,6 +990,335 @@ fn solve_rung(
     Ok((values, max_step))
 }
 
+mod rc_startup {
+    use crate::cards::{lowercase, split, Cards};
+    use crate::front;
+    use std::collections::{BTreeMap, HashSet};
+    use zams_solve::{expr, SpiceLine};
+
+    fn literal(value: &str) -> bool {
+        matches!(expr::parse_scale(value), Ok(expr::ParsedScale::Scaled(n, power, 1))
+            if n.len() + expr::scale_len(power) == value.len())
+    }
+
+    // A flat, literal network needs a topology pass only for parallel
+    // capacitors or capacitor leaves. Keep the compact streaming template
+    // when neither is possible. Count only R/C terminals, a lower bound
+    // on actual degree. Extra connections can only make a leaf less likely.
+    pub(super) fn unchanged_flat(cards: &Cards, fold: bool) -> bool {
+        for line in &cards.lines {
+            let (cmd, args) = split(&line.text);
+            match lowercase(cmd).as_ref() {
+                ".tran" if args.split_whitespace().all(literal) => (),
+                c if c.starts_with(['v', 'i', 'r', 'c']) => {
+                    let mut fields = args.split_whitespace();
+                    let Some(value) = fields.nth(2) else {
+                        return false;
+                    };
+                    if fields.next().is_some()
+                        || c.contains(['.', '%'])
+                        || args.contains(['=', ',', '(', ')', '{', '}', '\'', '"'])
+                        || !literal(value)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        let estimate = cards
+            .rc_runs
+            .values()
+            .map(|(_, r)| r.len() / 32)
+            .sum::<usize>();
+        let mut nodes = zams_solve::NameArena::default();
+        let mut lone_cap = Vec::with_capacity(estimate);
+        let mut pairs = HashSet::with_capacity(if fold { estimate / 2 } else { 0 });
+        let mut scratch = String::new();
+        for line in &cards.lines {
+            if !line.text.starts_with(['R', 'r', 'C', 'c']) {
+                continue;
+            }
+            // The input reader has already checked the syntax and scales
+            // of every literal in the span. Never reparse or round its value.
+            for (text, _) in cards.stream_line(line) {
+                let mut fields = text.split_whitespace();
+                let cap = text.starts_with(['C', 'c']);
+                let mut pin = |name: &str| {
+                    if front::is_spice_ground(name) {
+                        return Some(u32::MAX);
+                    }
+                    let name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                        scratch.clear();
+                        scratch.push_str(name);
+                        scratch.make_ascii_lowercase();
+                        &scratch
+                    } else {
+                        name
+                    };
+                    let id = nodes.intern(name).ok()?;
+                    if id as usize == lone_cap.len() {
+                        lone_cap.push(cap);
+                    } else {
+                        lone_cap[id as usize] = false;
+                    }
+                    Some(id)
+                };
+                let Some(a) = fields.nth(1).and_then(&mut pin) else {
+                    return false;
+                };
+                let Some(b) = fields.next().and_then(pin) else {
+                    return false;
+                };
+                if fold && cap && !pairs.insert((a.min(b), a.max(b))) {
+                    return false;
+                }
+            }
+        }
+        !lone_cap.contains(&true)
+    }
+
+    pub(super) fn point(
+        plan: &super::DeckPlan<'_>,
+        index: usize,
+        streamed: bool,
+    ) -> crate::Result<super::LoadedDeck> {
+        let mut deck = plan.point(index, &plan.models)?;
+        if streamed {
+            // Expansion::render publishes the implicit root temperature.
+            // There are no declarations or overrides in a literal network.
+            deck.parameters.insert("temper".into(), 27.);
+        }
+        Ok(deck)
+    }
+
+    // A PEX array often consists of thousands of calls to the same passive
+    // cell with the same arguments. Bind the scalar body once instead of
+    // emitting and resolving all its private .params for every instance in
+    // both topology passes. Keep X names, order, local pins and origins.
+    // The full elaborator still owns qualification, folding and stamping.
+    pub(super) fn bind_array(cards: &mut Cards) -> Option<()> {
+        const MIN_CALLS: usize = 128;
+        if cards.lines.len() < MIN_CALLS || cards.has_deferred_cards() || cards.has_spice_draws() {
+            return None;
+        }
+        let lines = &cards.lines;
+        let mut definitions = BTreeMap::new();
+        let mut calls = BTreeMap::<_, Vec<_>>::new();
+        let mut scope = None;
+        let mut globals = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let (cmd, args) = split(&line.text);
+            match lowercase(cmd).as_ref() {
+                ".subckt" if scope.is_none() => scope = Some(i),
+                ".subckt" | ".step" | ".alter" | ".control" | ".data" | ".params" => return None,
+                ".ends" => {
+                    let start = scope.take()?;
+                    let name = front::subckt_name(split(&lines[start].text).1);
+                    definitions.insert(lowercase(name), start..=i);
+                }
+                c if c.starts_with('x') => {
+                    let fields = front::comma_fields(args).ok()?;
+                    let (pos, _) = front::parameters::split_assignments(&fields);
+                    let master = pos
+                        .iter()
+                        .filter(|s| !s.eq_ignore_ascii_case("params:"))
+                        .flat_map(|s| front::terminal_fields(s))
+                        .last()?;
+                    calls.entry(lowercase(master)).or_default().push((i, scope));
+                }
+                ".param" if scope.is_none() => globals.push(line),
+                ".temp" if scope.is_none() && literal(args) => globals.push(line),
+                ".temp" => return None,
+                ".option" | ".options" => {
+                    if front::comma_fields(args)
+                        .ok()?
+                        .iter()
+                        .any(|key| matches!(lowercase(key).as_ref(), "temp" | "tnom" | "parhier"))
+                    {
+                        return None;
+                    }
+                }
+                // A quoted expression or a generated number must never
+                // acquire a model binding in the surrounding hierarchy.
+                ".model" if !split(args).0.starts_with(|c: char| c.is_ascii_alphabetic()) => {
+                    return None
+                }
+                _ => (),
+            }
+        }
+        // Only amortize a separate evaluation for a large array. Use the
+        // largest one so the number of replays of the root table is bounded.
+        let (master, sites) = calls
+            .iter()
+            .filter(|(name, sites)| {
+                sites.len() >= MIN_CALLS
+                    && definitions.get(*name).is_some_and(|range| {
+                        lines[range.clone()]
+                            .iter()
+                            .any(|l| l.text.starts_with(['c', 'C', 'r', 'R']))
+                    })
+            })
+            .max_by_key(|(_, sites)| sites.len())?;
+        let (first, parent) = sites[0];
+        // Moving one call into the sample's root is valid only through a
+        // parameter-free parent with no local declarations or multiplier.
+        if let Some(start) = parent {
+            let name = lowercase(front::subckt_name(split(&lines[start].text).1));
+            if lines[start].text.contains('=')
+                || lines[definitions.get(&name)?.clone()]
+                    .iter()
+                    .skip(1)
+                    .any(|l| {
+                        l.text.starts_with('.') && !split(&l.text).0.eq_ignore_ascii_case(".ends")
+                    })
+                || calls
+                    .get(&name)?
+                    .iter()
+                    .any(|&(i, outer)| outer.is_some() || lines[i].text.contains('='))
+            {
+                return None;
+            }
+        }
+        let signature = |i: usize| {
+            let (p, rest) = split(split(&lines[i].text).1);
+            let (n, tail) = split(rest);
+            let plain = |pin: &str| {
+                !pin.contains(['(', ')', ',', '=']) && !pin.eq_ignore_ascii_case("params:")
+            };
+            (plain(p) && plain(n) && split(tail).0.eq_ignore_ascii_case(master)).then_some(tail)
+        };
+        let args = signature(first)?;
+        for &(i, scope) in sites {
+            if parent != scope || signature(i)? != args {
+                return None;
+            }
+        }
+        let range = definitions.get(master)?.clone();
+        let cell = &lines[range.clone()];
+        let replacement = bind_cell(globals, cell, &lines[first])?;
+        // Everything above is speculative. Commit only after the whole
+        // body and every call succeeded, with no partially rewritten deck.
+        let suffix = args.len() - master.len();
+        let key = master.clone();
+        for (i, _) in calls.remove(&key)? {
+            let text = &mut cards.lines[i].text;
+            text.truncate(text.trim_end().len() - suffix);
+        }
+        cards.lines.splice(range, replacement);
+        cards.full_lines.take();
+        Some(())
+    }
+
+    fn bind_cell(
+        globals: Vec<&SpiceLine>,
+        cell: &[SpiceLine],
+        call: &SpiceLine,
+    ) -> Option<Vec<SpiceLine>> {
+        let [open, body @ .., close] = cell else {
+            return None;
+        };
+        let args = split(&open.text).1;
+        let name = front::subckt_name(args);
+        let (ports, mut locals) = front::header(&args[name.len()..]).ok()?;
+        let [p, n] = ports.as_slice() else {
+            return None;
+        };
+        let mut replacement = vec![SpiceLine {
+            text: format!(".subckt {name} {p} {n}"),
+            source: open.source.clone(),
+        }];
+        for line in body {
+            let (cmd, args) = split(&line.text);
+            match lowercase(cmd).as_ref() {
+                ".param" => locals.extend(front::param_defs(args).ok()?),
+                c if c.starts_with(['r', 'c']) => {
+                    let fields = front::tokens(args).ok()?;
+                    let [p, n, value, tail @ ..] = fields.as_slice() else {
+                        return None;
+                    };
+                    // Coefficient assignments force scalar rendering in
+                    // Expansion::passive. Leave raw expression cards alone
+                    // so their eligibility for folding cannot change.
+                    if !matches!(tail, [_, "=", ..])
+                        || !value.starts_with(['\'', '{'])
+                        || p.contains(['(', ')', ','])
+                        || n.contains(['(', ')', ','])
+                    {
+                        return None;
+                    }
+                    // No IC, multiplier, device temperature, or side stamps.
+                    if front::parameters::assignment_keys(tail).any(|(_, key)| {
+                        !key.eq_ignore_ascii_case("tc1") && !key.eq_ignore_ascii_case("tc2")
+                    }) {
+                        return None;
+                    }
+                    replacement.push(SpiceLine {
+                        text: format!("{c} {p} {n} "),
+                        source: line.source.clone(),
+                    });
+                }
+                _ => return None,
+            }
+        }
+        let (_, overrides) = front::checked_header(split(&call.text).1).ok()?;
+        if overrides.keys().any(|k| !locals.contains_key(k))
+            || ["m", "mult", "mc_mm_switch", "temp", "temper"]
+                .iter()
+                .any(|&k| locals.contains_key(k))
+            || cell.iter().any(|line| {
+                line.text
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|w| w.eq_ignore_ascii_case("m") || w.eq_ignore_ascii_case("mult"))
+            })
+        {
+            return None;
+        }
+        // Use the ordinary expression and temperature machinery. Suppress
+        // speculative shadow warnings and leave collisions to the full pass.
+        let mut sample = Cards {
+            analysis: Some("tran".into()),
+            lines: globals.into_iter().cloned().collect(),
+            ..Default::default()
+        };
+        sample.lines.push(SpiceLine {
+            text: ".option parhier=local".into(),
+            source: None,
+        });
+        sample.lines.extend_from_slice(cell);
+        sample.lines.push(call.clone());
+        let template = front::Template::new(&sample, 0).ok()?;
+        if template.point_count() != 1 {
+            return None;
+        }
+        let (deck, extra, _, _, _, _, rf, _, _, _, startup) =
+            template.elaborate(0, &mut Default::default()).ok()?;
+        if !extra.is_empty()
+            || !rf.resistor_kelvin.is_empty()
+            || !rf.resistor_nominals.is_empty()
+            || !rf.resistor_noise.is_empty()
+            || !startup.capacitors.is_empty()
+            || !deck.capacitor_ic.is_empty()
+            || locals.keys().any(|key| deck.parameters.contains_key(key))
+            || deck.elements().len() + 1 != replacement.len()
+        {
+            return None;
+        }
+        for (line, e) in replacement[1..].iter_mut().zip(deck.elements()) {
+            let [value] = e.args.as_slice() else {
+                return None;
+            };
+            // Reuse the reader's decimal spelling, never rescale the stamp.
+            if !crate::expr::scalar(value).is_ok_and(|v| v > 0.) {
+                return None;
+            }
+            line.text.push_str(value);
+        }
+        replacement.push(close.clone());
+        Some(replacement)
+    }
+}
+
 pub(super) fn run(args: Vec<String>) -> Result<()> {
     let Some(mut flags) = parse_sim_flags(args)? else {
         writeln!(io::stdout(), "{HELP}\n\n{}", crate::help::RAW_HELP)?;
@@ -1102,7 +1431,24 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     let verbose = profile || flags.contains_key("--verbose");
     let load_start = profile.then(Instant::now);
     crate::outcome::phase(crate::Exit::Input);
-    let (cards, parasitics) = crate::deck::load_inputs(path, &flags, false, Some("tran"))?;
+    let (mut cards, parasitics) = crate::deck::load_inputs(path, &flags, false, Some("tran"))?;
+    let static_rc = explicit_preset
+        && !verify
+        && parasitics.is_none()
+        && !flags.contains_key("--temp")
+        && !flags.contains_key("--typed-vams")
+        && !flags.contains_key("--noise-fmax")
+        && !cards.rc_runs.is_empty()
+        && !cards.control.present
+        && cards.sets.is_empty()
+        && cards.rows.is_none()
+        && cards.cosim_config.is_none()
+        && cards.statistics.is_none()
+        && cards.spectre.is_empty();
+    let unchanged = static_rc && fmax.is_none() && rc_startup::unchanged_flat(&cards, fold);
+    if static_rc && !unchanged {
+        rc_startup::bind_array(&mut cards);
+    }
     let card_outputs = cards.saves_for("tran");
     let card_probes = card_outputs
         .labels
@@ -1112,7 +1458,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     // DeckPlan only passes annotated extractions to the pin binder.
     // Inline TICER also needs the ordinary DSPF/SPEF branches.
     // Keep the streaming parser unless a topology pass was requested.
-    let optimize = explicit_preset || fmax.is_some();
+    let optimize = !unchanged && (explicit_preset || fmax.is_some());
     let optimizations = optimize
         .then(|| crate::front::TransientOptions::new(fold, fmax, workers, parasitics.clone()));
     let mut plan = DeckPlan::new(&cards, &flags, parasitics)?;
@@ -1297,7 +1643,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             crate::outcome::phase(crate::Exit::Input);
             let mut timings = StartupTimings::default();
             let point_start = profile.then(Instant::now);
-            let mut deck = plan.point(point, &plan.models)?;
+            let mut deck = rc_startup::point(&plan, point, unchanged)?;
             if deck.info.is_some() != info_path.is_some() {
                 return Err(
                     "Spectre info with tran infotimes requires --info-out and vice versa".into(),
@@ -3239,6 +3585,121 @@ pub(crate) fn stamp_cmin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rc_cards(dir: &Scratch, text: &str) -> Result<crate::cards::Cards> {
+        let path = dir.0.join("rc.sp");
+        fs::write(&path, format!("RC\n{text}\n.tran 1n 2n\n.end\n"))?;
+        crate::cards::Cards::load_for_analysis(&path, false, Some("tran"), false, None)
+    }
+
+    fn rc_point(cards: &crate::cards::Cards, optimize: bool) -> Result<LoadedDeck> {
+        let flags = Default::default();
+        let mut plan = DeckPlan::new(cards, &flags, None)?;
+        if optimize {
+            plan.template
+                .enable_optimizations(crate::front::TransientOptions::new(true, None, 1, None))?;
+        }
+        rc_startup::point(&plan, 0, !optimize)
+    }
+
+    fn same_rc_deck(a: &LoadedDeck, b: &LoadedDeck) {
+        assert!(a.base.same_non_element_state(&b.base));
+        assert_eq!(a.instance_cells, b.instance_cells);
+        assert_eq!(a.parameters, b.parameters);
+        assert_eq!(a.elements().len(), b.elements().len());
+        for (x, y) in a.elements().iter().zip(b.elements()) {
+            assert_eq!(x.name, y.name);
+            assert_eq!(x.kind, y.kind);
+            assert_eq!(x.nodes, y.nodes);
+            assert_eq!(x.args, y.args);
+            assert_eq!(x.location, y.location);
+            assert_eq!(x.multiplier.to_bits(), y.multiplier.to_bits());
+        }
+    }
+
+    #[test]
+    fn literal_rc_stream_preserves_order_origins_and_suffix_rounding() -> Result<()> {
+        let dir = Scratch::new()?;
+        let mut net = String::from("Vin in 0 1\n");
+        for i in 0..64 {
+            writeln!(net, "R{i} in X.{i} 3.125k\nC{i} x.{i} 0 0.04262f ; PEX")?;
+        }
+        let cards = rc_cards(&dir, &net)?;
+        assert!(!cards.rc_runs.is_empty());
+        assert!(rc_startup::unchanged_flat(&cards, true));
+        same_rc_deck(&rc_point(&cards, true)?, &rc_point(&cards, false)?);
+        let duplicate = rc_cards(&dir, &format!("{net}Cextra GND X.2 1p"))?;
+        assert!(!rc_startup::unchanged_flat(&duplicate, true));
+        assert!(rc_startup::unchanged_flat(&duplicate, false));
+        for extra in ["Cstub floating 0 2p", "Cic in 0 1p ic=1", "Cexpr in 0 {1p}"] {
+            let cards = rc_cards(&dir, &format!("{net}{extra}"))?;
+            assert!(!rc_startup::unchanged_flat(&cards, false), "{extra}");
+        }
+        Ok(())
+    }
+
+    fn rc_array() -> Result<String> {
+        let mut net = String::from(
+            ".param base=0.04262f\n.subckt cap_mim p n w=1\n.param area='w*w'\n\
+             C1 p mid 'area*base' tc1=0 tc2=0\nR1 mid n {2/w} tc1=1m\n.ends\n\
+             .subckt bank a b\n",
+        );
+        for i in 0..128 {
+            writeln!(net, "X{i} n{i} b cap_mim w=3")?;
+        }
+        for i in 0..128 {
+            writeln!(net, "R{i} a n{i} 1.25")?;
+        }
+        net.push_str(".ends\n.temp 27\nV1 in 0 1\nXbank in 0 bank");
+        Ok(net)
+    }
+
+    #[test]
+    fn repeated_passive_cell_preserves_each_binding_and_private_node() -> Result<()> {
+        let dir = Scratch::new()?;
+        let net = rc_array()?;
+        // Test distinct ports, a parallel pair, and a shorted dummy.
+        for text in [
+            net.clone(),
+            net.replace("X1 n1 b", "X1 n0 b"),
+            net.replace("X1 n1 b", "X1 b b"),
+        ] {
+            let mut cards = rc_cards(&dir, &text)?;
+            assert!(!cards.rc_runs.is_empty());
+            let reference = rc_point(&cards, true)?;
+            assert!(rc_startup::bind_array(&mut cards).is_some());
+            same_rc_deck(&reference, &rc_point(&cards, true)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn passive_array_fallback_leaves_input_intact() -> Result<()> {
+        let dir = Scratch::new()?;
+        let net = rc_array()?;
+        for changed in [
+            net.replacen("w=3", "w=4", 1),
+            net.replace("w=3", "w=3 m=2"),
+            net.replace("bank a b", "bank a b base=1f"),
+            net.replace("Xbank in 0 bank", "Xbank in 0 bank m=2"),
+            net.replace(".param base=", ".param area=2 base="),
+            net.replace(".temp 27", ".options tnom=20"),
+            net.replace("tc1=0", "ic=0 tc1=0"),
+            net.replace(" tc1=0 tc2=0", ""),
+            net.replace("w*w", "gauss(w,0.1,3)"),
+            net.replace(".temp 27", ".temp 50"),
+            net.replace(".temp 27", ".temp 27 50"),
+        ] {
+            let mut cards = rc_cards(&dir, &changed)?;
+            let original = cards.lines.clone();
+            assert!(rc_startup::bind_array(&mut cards).is_none());
+            assert!(original
+                .iter()
+                .map(|l| &l.text)
+                .eq(cards.lines.iter().map(|l| &l.text)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn flight_paths_require_a_file_name() -> Result<()> {
