@@ -6,7 +6,7 @@ use super::{
 use crate::probe_core::{arrival, crossing_coordinate, interpolate};
 use crate::{number, quoted, Result};
 use std::io::Write as _;
-use std::{fs::File, ops::Range, path::Path};
+use std::{ops::Range, path::Path};
 
 mod bathtub;
 mod cdr;
@@ -471,7 +471,7 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
     // takes precedence even when a voltage with the same name was recorded.
     let fallbacks = [bare_voltage(&p.label), n.as_deref().and_then(bare_voltage)];
     wanted.extend(fallbacks.iter().flatten().cloned());
-    let mut r = super::open_probes(File::open(path)?, &wanted)?;
+    let mut r = super::open_probes(crate::source_text::open_input_file(path)?, &wanted)?;
     for (name, fallback) in std::iter::once(&mut p.label).chain(&mut n).zip(fallbacks) {
         if let Some(voltage) = fallback {
             // Keep the user's spelling for diagnostics if neither column exists.
@@ -579,6 +579,7 @@ pub(super) fn run(flags: &Flags, path: &Path, window: &Window, run: Option<u64>)
 mod tests {
     use super::super::tests::four_way;
     use super::*;
+    use std::fs::File;
     use zams_cli::xwf2::Writer;
 
     #[test]

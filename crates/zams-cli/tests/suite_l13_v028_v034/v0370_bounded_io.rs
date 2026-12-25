@@ -5,6 +5,9 @@ use std::{
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+#[path = "../support/write_lease.rs"]
+mod write_lease;
 
 struct Case(PathBuf);
 
@@ -200,6 +203,56 @@ fn pipe(path: &std::path::Path) {
     assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn retry_rejects_a_pipe_swapped_in_during_a_lease_break() {
+    let case = Case::new("lease-pipe");
+    let input = case.0.join("d.sp");
+    let replacement = case.0.join("pipe");
+    pipe(&replacement);
+    write_lease::with_lease(&input, Some((&replacement, &input)), || {
+        case.rejects_source(
+            &["sim", "--netlist", "d.sp"],
+            "d.sp",
+            "expected a regular file",
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn vector_and_wave_inputs_reject_named_pipes_without_blocking() {
+    let case = Case::new("vector-wave");
+    pipe(&case.0.join("p"));
+    fs::write(
+        case.0.join("vec.sp"),
+        "vectors\n.vec \"p\"\nR1 out 0 1k\n.tran 1n 5n\n.end\n",
+    )
+    .unwrap();
+    fs::write(case.0.join("log"), "#tick_fs=1\n").unwrap();
+    let wave = fs::File::create(case.0.join("good.zwf")).unwrap();
+    let mut writer =
+        zams_cli::xwf2::Writer::new(wave, &["time_s".into(), "v(out)".into()]).unwrap();
+    writer.row(&[0., 1.]).unwrap();
+    writer.finish().unwrap();
+    for args in [
+        &["sim", "--netlist", "vec.sp"][..],
+        &["wave", "summary", "p"],
+        &["wave", "query", "p", "--probe", "v(out)"],
+        &["wave", "diff", "good.zwf", "p"],
+        &[
+            "wave", "zoom", "p", "--probe", "v(out)", "--start", "0", "--end", "1",
+        ],
+        &["wave", "eye", "p", "--probe", "v(out)", "--ui", "1n"],
+        &["wave", "soa", "p", "--probe", "v(out)", "--limit", "1"],
+        &["wave", "import", "p", "--out", "import.zwf"],
+        &["wave", "query", "--events", "p"],
+        &["wave", "query", "--events", "log", "--observe", "p"],
+    ] {
+        case.rejects_source(args, "p: ", "expected a regular file");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn sources_reject_unconnected_pipes_and_devices() {
@@ -256,6 +309,16 @@ fn loaders_reject_oversized_files() {
     sparse("input.json", (256 << 20) + 1);
     case.rejects("file exceeds ");
     case.rejects_eager_sources("input.json", "file exceeds ");
+    fs::write(
+        case.0.join("vec.sp"),
+        "vectors\n.vec \"input.json\"\n.tran 1n 5n\n",
+    )
+    .unwrap();
+    case.rejects_source(
+        &["sim", "--netlist", "vec.sp"],
+        "input.json",
+        "file exceeds 268435456 bytes",
+    );
     // One byte over the smaller limit for hand-written inputs.
     sparse("input.json", (64 << 20) + 1);
     for args in LOADERS {

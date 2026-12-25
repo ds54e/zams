@@ -191,7 +191,7 @@ pub(super) fn run(
             .map(String::as_str)
             .ok_or_else(|| format!("missing {key}"))
     };
-    let mut file = File::open(path)?;
+    let mut file = crate::source_text::open_input_file(path)?;
     let measure = if command == "meas" {
         let card = get("--meas")?.trim();
         let body = card

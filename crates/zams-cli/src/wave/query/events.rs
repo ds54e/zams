@@ -3,7 +3,6 @@ use super::{number, vcd, Result};
 use crate::{outcome, quoted, wave::raw::Destination, Exit};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
     io::{BufRead, BufReader, Write},
     path::Path,
 };
@@ -134,7 +133,7 @@ pub(super) fn query(mut args: impl Iterator<Item = String>) -> Result<()> {
     outcome::phase(Exit::Input);
     let (mut events, quantum) = vcd::Events::open(path, true)?;
     let mut obs = get("--observe")
-        .map(File::open)
+        .map(|path| crate::source_text::open_input_file(Path::new(path)))
         .transpose()?
         .map(BufReader::new);
     if let Some(input) = &mut obs {

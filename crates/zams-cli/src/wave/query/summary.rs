@@ -1,5 +1,5 @@
 //! Compact statistics for a single recording run. Decode one block at a time.
-use super::{find_column, number, File, Recording, Result, Window};
+use super::{find_column, number, open_recording, Recording, Result, Window};
 use crate::probe_core::{ArcKind, Component, Reduction, SignalArc, Window as IntegralWindow};
 use crate::{integer, parse_flags_with_inputs, quoted};
 use std::io::Write as _;
@@ -62,7 +62,7 @@ fn summarize(args: Vec<String>) -> Result<Option<String>> {
         end: bound("--to")?,
     };
     crate::outcome::phase(crate::Exit::Input);
-    let mut r = Recording::open(File::open(path)?)?;
+    let mut r = open_recording(path)?;
     // XWF2 has column names, not analysis metadata. Like wave query, ignore
     // sweep coordinates preceding the independent variable.
     let (axis, analysis) = if let Ok(i) = r.time_column() {
