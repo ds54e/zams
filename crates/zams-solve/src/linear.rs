@@ -46,6 +46,27 @@ fn subtract_product(sum: &mut f64, tail: &mut f64, a: f64, x: f64) -> f64 {
     term
 }
 
+// Return b - A x, its componentwise denominator and the largest coefficient.
+// The lookup takes a row-local offset so a retry can use just its packed slice.
+#[inline]
+fn compensated_row(
+    row: &[(usize, f64)],
+    x: &[f64],
+    rhs: f64,
+    value: impl Fn(usize, f64) -> f64,
+) -> (f64, f64, f64) {
+    let mut sum = rhs;
+    let mut tail = 0.;
+    let mut scale = rhs.abs();
+    let mut max = 0_f64;
+    for (offset, &(j, stored)) in row.iter().enumerate() {
+        let a = value(offset, stored);
+        max = max.max(a.abs());
+        scale += subtract_product(&mut sum, &mut tail, a, x[j]).abs();
+    }
+    (sum + tail, scale, max)
+}
+
 #[derive(Clone, Debug)]
 pub struct Matrix {
     rows: Vec<Vec<(usize, f64)>>,
@@ -329,12 +350,13 @@ impl Matrix {
         self.residual_check(x, b, None, |_, v| v, 1).eta
     }
 
+    #[cfg(test)]
     pub(crate) fn backward_error_values(&self, values: &[f64], x: &[f64], b: &[f64]) -> f64 {
         self.residual_check(x, b, None, |s, _| values[s], 1).eta
     }
 
-    /// Compare only the componentwise error, using the same packed values
-    /// and left-to-right sums as the ordinary residual in measure_rows.
+    /// Screen packed rows with ordinary sums. Retry only a failing row
+    /// with the compensated recurrence used for iterative refinement.
     pub(crate) fn backward_error_exceeds(
         &self,
         mut values: &[f64],
@@ -370,7 +392,13 @@ impl Matrix {
             // At the boundary the rounded quotient decides, including ties.
             let limit = tau * scale;
             if !limit.is_finite() || (r > limit.next_down() && r / scale > tau) {
-                return true;
+                let (r, scale, _) = compensated_row(row, x, rhs, |k, _| coefficients[k]);
+                if !r.is_finite()
+                    || !scale.is_finite()
+                    || (scale > ETA_FLOOR && r.abs() / scale > tau)
+                {
+                    return true;
+                }
             }
         }
         debug_assert!(values.is_empty());
@@ -503,23 +531,17 @@ impl Matrix {
                         check.scaled_rhs = check.scaled_rhs.max(scaling.apply(b[i].abs()));
                         continue;
                     }
-                    let mut scale = b[i].abs();
-                    let mut max = 0_f64;
                     if residual.is_some() || SCREEN {
-                        let mut sum = b[i];
-                        let mut tail = 0.;
-                        for &(j, stored) in row {
-                            let a = value(slot, stored);
-                            slot += 1;
-                            max = max.max(a.abs());
-                            scale += subtract_product(&mut sum, &mut tail, a, x[j]).abs();
-                        }
-                        let r = sum + tail;
+                        let (r, scale, max) =
+                            compensated_row(row, x, b[i], |k, stored| value(slot + k, stored));
+                        slot += row.len();
                         if let Some(dst) = residual.as_deref_mut() {
                             dst[i - start] = r;
                         }
                         check.row(b[i], r, scale, max, 0);
                     } else {
+                        let mut scale = b[i].abs();
+                        let mut max = 0_f64;
                         let mut ax = 0.;
                         for &(j, stored) in row {
                             let a = value(slot, stored);
@@ -5548,6 +5570,55 @@ mod worker_tests;
 #[cfg(test)]
 mod backward_error_tests {
     use super::*;
+
+    #[test]
+    fn packed_retry_recovers_product_roundoff_and_checks_later_rows() {
+        let mut a = Matrix::new(3);
+        a.add(0, 0, 7.);
+        for j in 0..3 {
+            a.add(1, j, 8.);
+        }
+        a.add(2, 2, 9.);
+        // The middle dot product is exactly (1+e)(1-e) - 1 + e² = 0.
+        // Its rounded first product loses the bit needed for cancellation.
+        let e = f64::EPSILON;
+        let values = [2., 1. + e, -1., e * e, 1.];
+        let x = [1. - e, 1., 1.];
+        for frozen in [false, true] {
+            if frozen {
+                a.freeze();
+            }
+            let mut b = [2. * x[0], 0., 1.];
+            assert!(a.backward_error_values(&values, &x, &b) > 0.);
+            assert_eq!(
+                a.compensated_residual_values(&values, &x, &b, &mut [0.; 3]),
+                0.
+            );
+            assert!(!a.backward_error_exceeds(&values, &x, &b, 0.));
+            b[2] = 1_f64.next_up();
+            assert!(a.backward_error_exceeds(&values, &x, &b, 0.));
+        }
+    }
+
+    #[test]
+    fn packed_retry_uses_the_quotient_for_extreme_limits() {
+        let mut a = Matrix::new(3);
+        for j in 0..3 {
+            a.add(0, j, 1.);
+        }
+        a.freeze();
+        let exceeds = |v: [f64; 3], tau| a.backward_error_exceeds(&v, &[1.; 3], &[0.; 3], tau);
+        let tiny = f64::from_bits(1);
+        assert!(!exceeds([tiny, 0., 0.], 0.));
+        // The scale rounds to two. Division by two rounds ties to even.
+        assert!(!exceeds([1., -1., tiny], 0.));
+        assert!(!exceeds([1., -1., 2. * tiny], tiny));
+        assert!(exceeds([1., -1., 3. * tiny], tiny));
+        assert!(exceeds([0.25, -0.25, tiny], tiny)); // tau * scale underflows
+        assert!(!exceeds([f64::MAX, 0., 0.], 2.)); // tau * scale overflows
+        assert!(exceeds([f64::MAX, -f64::MAX, 0.], 2.)); // scale itself overflows
+        assert!(exceeds([0.; 3], -tiny));
+    }
 
     #[test]
     fn packed_screen_matches_division_at_the_limit() {
