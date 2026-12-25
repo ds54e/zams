@@ -13,8 +13,7 @@ fn modulated_rotation(count: usize, growth: f64, amplitude: f64) -> Vec<Jacobian
         .map(|j| {
             let mut g = Matrix::new(2);
             let mut c = Matrix::new(2);
-            let rate =
-                growth + amplitude * (std::f64::consts::TAU * j as f64 / count as f64).cos();
+            let rate = growth + amplitude * (std::f64::consts::TAU * j as f64 / count as f64).cos();
             for i in 0..2 {
                 g.add(i, i, -rate);
                 c.add(i, i, 1.);
@@ -24,6 +23,22 @@ fn modulated_rotation(count: usize, growth: f64, amplitude: f64) -> Vec<Jacobian
             (g, c)
         })
         .collect()
+}
+
+#[test]
+fn frozen_step_batches_replay_every_phase_in_order() {
+    // A fast pencil shift at every phase, with a short last batch.
+    let samples = rotation(1031, -1500.);
+    let radius = |workers| {
+        let (r, resolved) = log_radius(&samples, 1., &[None; 2], None, true, workers)
+            .unwrap()
+            .unwrap();
+        assert!(r.is_finite() && r < 0.);
+        (r.to_bits(), resolved)
+    };
+    let expected = radius(1);
+    assert_eq!(radius(4), expected);
+    assert_eq!(radius(8), expected);
 }
 
 #[test]
@@ -282,8 +297,7 @@ fn fixed_block_resolves_both_signs_across_frequency_scales() -> Result<()> {
     c.add(1, 1, 1e-20);
     let mut pencil = (g, c);
     for f0 in [1e-9, 1., 1e5] {
-        check_poles(&pencil, &[0, 1], &[None; 2], f0, true, &mut 0)
-            .map_err(Failure::into_error)?;
+        check_poles(&pencil, &[0, 1], &[None; 2], f0, true, &mut 0).map_err(Failure::into_error)?;
         pencil.0.add(1, 1, -2.);
         let err = check_poles(&pencil, &[0, 1], &[None; 2], f0, true, &mut 0).unwrap_err();
         assert!(err.to_string().contains("stable orbit"), "{err}");

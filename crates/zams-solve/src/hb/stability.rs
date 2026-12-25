@@ -1614,14 +1614,15 @@ impl Circuit {
             };
             let fine = sample(count, 0.)?;
             let mut history = mask.and_then(|_| SampledDrive::new(self, &fine, &initial_samples));
-            let mut previous = log_radius(&fine, f0, &shunts, mask, false)?;
+            let mut previous = log_radius(&fine, f0, &shunts, mask, false, 1)?;
             let mut stable = false;
             let mut extrapolated = None::<f64>;
             for i in 1..=4 {
                 let m = count << i;
                 let mesh = sample(m, 0.5)?;
                 let observed = history.as_mut().map_or(Ok(None), |h| h.refined(&mesh, i))?;
-                let current = log_radius(&mesh, f0, &shunts, observed.as_ref().or(mask), i == 4)?;
+                let current =
+                    log_radius(&mesh, f0, &shunts, observed.as_ref().or(mask), i == 4, 1)?;
                 if let (Some((a, _)), Some((b, resolved))) = (previous, current) {
                     let error_bound = if a == b {
                         GROWTH_TOL
@@ -2075,6 +2076,45 @@ impl<'c> FloatingPlan<'c> {
     }
 }
 
+// A worker factors a contiguous run of phases. Only the resulting maps
+// are retained until propagation, so there are two LU workspaces per lane.
+struct FrozenSteps {
+    poles: Option<StepScratch>,
+    step: StepScratch,
+    maps: Vec<FrozenMap>,
+}
+
+struct FrozenMap {
+    charge: Vec<Vec<Z>>,
+    work: u128,
+    resolved: Assessment<bool>,
+}
+
+impl FrozenSteps {
+    fn check(
+        &mut self,
+        sample: &Jacobian,
+        rows: &[usize],
+        shunts: &[Option<f64>],
+        alpha: f64,
+        last: bool,
+        work: &mut u128,
+    ) -> Assessment<bool> {
+        // A fast frozen pole requests finer sampling. Its sign alone says
+        // nothing about the stability of a time-varying period.
+        if let Err(e) =
+            poles::check_poles_into(sample, rows, shunts, alpha, false, work, &mut self.poles)
+        {
+            return if last { Err(e) } else { Ok(false) };
+        }
+        Ok(self.step.driven(sample, rows, &[], alpha, alpha).is_ok()
+            && !any_step_mode(&self.step.charge, |b| {
+                b.norm2() >= b.re - 64. * f64::EPSILON * b.abs()
+                    && (b - Z::new(1., 0.)).abs() > 0.5 * b.abs()
+            })?)
+    }
+}
+
 // Scale the entire fundamental matrix, preserving the eigenvectors. Compare
 // log radii across meshes: a small error in the exponent is an enormous
 // absolute error in a multiplier such as exp(90).
@@ -2084,6 +2124,7 @@ fn log_radius(
     shunts: &[Option<f64>],
     driven: Option<&DrivenSlots>,
     last: bool,
+    workers: usize,
 ) -> Assessment<Option<(f64, bool)>> {
     let rows = charge_rows(samples);
     let n = rows.len();
@@ -2104,40 +2145,88 @@ fn log_radius(
         row[i] = 1.;
     }
     let mut next = phi.clone();
-    let mut step = StepScratch::new(samples[0].0.dim(), n, 0);
+    // Half the step budget for the two pencils per lane, half for maps.
+    // Keep the original streaming path for a single lane. In particular a
+    // large algebraic dimension must not require a second mesh of pencils.
+    let capacity = batch_size(n, &samples[0], usize::MAX, usize::MAX).unwrap_or(1);
+    let lanes = workers.min(samples.len()).min(capacity / 4).max(1);
+    let map_bytes = size_of::<FrozenMap>() + n * (size_of::<Vec<Z>>() + n * size_of::<Z>());
+    let span = if lanes == 1 {
+        1
+    } else {
+        samples
+            .len()
+            .div_ceil(lanes)
+            .min(128)
+            .min(MAX_STEP_BYTES / 2 / lanes / map_bytes)
+            .max(1)
+    };
+    let mut steps: Vec<_> = (0..lanes)
+        .map(|_| FrozenSteps {
+            poles: None,
+            step: StepScratch::new(samples[0].0.dim(), n, 0),
+            maps: (0..span)
+                .map(|_| FrozenMap {
+                    charge: vec![vec![Z::default(); n]; n],
+                    work: 0,
+                    resolved: Ok(false),
+                })
+                .collect(),
+        })
+        .collect();
     let mut blocks = ChargeBlocks::new(n);
     let mut log_scale = 0.;
     let mut work = 0;
-    for sample in samples {
-        // A fast frozen pole requests finer sampling. Its sign alone says
-        // nothing about the stability of a time-varying period.
-        if let Err(e) = check_poles(sample, &rows, shunts, alpha, false, &mut work) {
-            if last {
-                return Err(e);
+    // Each fast shift increases a positive rate by 2^26 or reaches its
+    // target. Even from the smallest subnormal, 82 shifts span binary64.
+    // Near the work limit stream one phase at a time with the exact budget.
+    let max_cost = 82 * (samples[0].0.dim() as u128).pow(3);
+    let mut remaining = samples;
+    while !remaining.is_empty() {
+        let affordable = (MAX_DENSE_WORK - work) / max_cost;
+        let size = affordable.clamp(1, (lanes * span) as u128) as usize;
+        let (batch, rest) = remaining.split_at(size.min(remaining.len()));
+        remaining = rest;
+        let active = &mut steps[..batch.len().div_ceil(span)];
+        parallel(active, lanes, 1, |i, lane| {
+            let chunk = &batch[i * span..batch.len().min((i + 1) * span)];
+            for (j, sample) in chunk.iter().enumerate() {
+                let mut cost = work;
+                let resolved = lane.check(sample, &rows, shunts, alpha, last, &mut cost);
+                let map = &mut lane.maps[j];
+                map.work = cost - work;
+                map.resolved = resolved;
+                if !matches!(map.resolved, Ok(true)) {
+                    break;
+                }
+                std::mem::swap(&mut map.charge, &mut lane.step.charge);
             }
-            return Ok(None);
-        }
-        if step.driven(sample, &rows, &[], alpha, alpha).is_err()
-            || any_step_mode(&step.charge, |b| {
-                b.norm2() >= b.re - 64. * f64::EPSILON * b.abs()
-                    && (b - Z::new(1., 0.)).abs() > 0.5 * b.abs()
-            })?
+            Ok(())
+        })?;
+        // Replay in phase order, including the first failure and work limit.
+        for map in active
+            .iter_mut()
+            .flat_map(|lane| &mut lane.maps)
+            .take(batch.len())
         {
-            return Ok(None);
-        }
-        blocks.observe(&step.charge);
-        propagate(&step.charge, &phi, &mut next);
-        let norm = next.iter().flatten().map(|x| x.abs()).fold(0., f64::max);
-        if !norm.is_finite() {
-            return Err(error("non-finite scaled Floquet product").into());
-        }
-        if norm > 0. {
-            for x in next.iter_mut().flatten() {
-                *x /= norm;
+            work += map.work;
+            if !std::mem::replace(&mut map.resolved, Ok(false))? {
+                return Ok(None);
             }
-            log_scale += norm.ln();
+            blocks.observe(&map.charge);
+            propagate(&map.charge, &phi, &mut next);
+            let norm = next.iter().flatten().map(|x| x.abs()).fold(0., f64::max);
+            if !norm.is_finite() {
+                return Err(error("non-finite scaled Floquet product").into());
+            }
+            if norm > 0. {
+                for x in next.iter_mut().flatten() {
+                    *x /= norm;
+                }
+                log_scale += norm.ln();
+            }
+            std::mem::swap(&mut phi, &mut next);
         }
-        std::mem::swap(&mut phi, &mut next);
     }
     let mask = driven.map(|d| d.charge_mask(&rows));
     let resolved = blocks.resolved(&rows, mask.as_deref())?;
@@ -2269,7 +2358,7 @@ fn assess_driven(
         // (e.g. cutoff). Keep the variation requirement for arbitrary laws.
         let mask = driven.as_ref().filter(|_| !intrinsic_devices(c));
         let mut history = mask.and_then(|_| SampledDrive::new(c, &fine, &[]));
-        let mut previous = log_radius(&fine, orbit.frequency_hz, &shunts, mask, false)?;
+        let mut previous = log_radius(&fine, orbit.frequency_hz, &shunts, mask, false, workers)?;
         let mut stable = false;
         let mut extrapolated = None::<f64>;
         for i in 1..=4 {
@@ -2295,6 +2384,7 @@ fn assess_driven(
                 &shunts,
                 observed.as_ref().or(mask),
                 i == 4,
+                workers,
             )?;
             if let (Some((a, _)), Some((b, resolved))) = (previous, current) {
                 let error_bound = if a == b {

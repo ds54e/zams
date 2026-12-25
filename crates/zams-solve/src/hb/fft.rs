@@ -2,11 +2,16 @@ use super::{phase, Z};
 use std::{f64::consts::TAU, sync::OnceLock};
 
 const MAX_CACHED_SIZE: usize = 8192;
+// Cover the independent verification grids through K=31. Larger grids
+// keep the linear-size periodic table and never allocate a square plan.
+const DIRECT_MAX: usize = 2 * super::MAX_COLLOCATION + 1;
 const LEVELS: usize = MAX_CACHED_SIZE.ilog2() as usize + 1;
 
 struct FftTwiddles {
     swaps: Vec<(usize, usize)>,
     roots: Vec<Z>,
+    // Increasing non-DC output frequency within each input sample.
+    direct: Vec<Z>,
 }
 
 impl FftTwiddles {
@@ -27,9 +32,18 @@ impl FftTwiddles {
         let slot = &CACHE[base.ilog2() as usize][odd][synthesis as usize];
         Some(slot.get_or_init(|| {
             if odd != 0 {
+                let roots = periodic_roots(n, synthesis);
+                let mut direct = Vec::new();
+                if n <= DIRECT_MAX {
+                    direct.reserve_exact(n * (n - 1));
+                    for j in 0..n {
+                        direct.extend((1..n).map(|k| roots[k * j % n]));
+                    }
+                }
                 return Self {
                     swaps: Vec::new(),
-                    roots: periodic_roots(n, synthesis),
+                    roots,
+                    direct,
                 };
             }
             // Stage width 2h occupies h-1..2h-1 in the flat table.
@@ -41,6 +55,7 @@ impl FftTwiddles {
             }
             Self {
                 swaps: swaps(n).collect(),
+                direct: Vec::new(),
                 roots,
             }
         }))
@@ -66,6 +81,81 @@ fn periodic_roots(n: usize, synthesis: bool) -> Vec<Z> {
         .collect()
 }
 
+// Accumulate across independent output bins, visiting the input in exactly
+// the scalar DFT order. The DC bin alone retains the constant on analysis.
+// Only the bounded verification transform needs this stack array.
+fn direct(x: &mut [Z], table: &FftTwiddles, synthesis: bool) {
+    let n = x.len();
+    let mut dc = Z::default();
+    let bias = if synthesis { Z::default() } else { x[0] };
+    let mut bins = [Z::default(); DIRECT_MAX - 1];
+    let bins = &mut bins[..n - 1];
+    for (&z, row) in x.iter().zip(table.direct.chunks_exact(n - 1)) {
+        dc += (z - Z::default()) * table.roots[0];
+        let signal = z - bias;
+        for (sum, &w) in bins.iter_mut().zip(row) {
+            *sum += signal * w;
+        }
+    }
+    if synthesis {
+        x[0] = dc;
+        x[1..].copy_from_slice(bins);
+    } else {
+        let scale = 1. / n as f64;
+        x[0] = dc * scale;
+        for (out, &sum) in x[1..].iter_mut().zip(bins.iter()) {
+            *out = sum * scale;
+        }
+    }
+}
+
+fn stage(x: &mut [Z], roots: &[Z]) {
+    let half = roots.len();
+    for block in x.chunks_exact_mut(2 * half) {
+        let (lo, hi) = block.split_at_mut(half);
+        for ((a, b), &w) in lo.iter_mut().zip(hi).zip(roots) {
+            let t = w * *b;
+            (*a, *b) = (*a + t, *a - t);
+        }
+    }
+}
+
+// A column pass on a rectangular torus. All entries across each pair of
+// rows have the same twiddle. Apply exactly the 1-D swaps and butterflies
+// to whole rows, so there is no gather, scatter or temporary column.
+pub(super) fn columns(x: &mut [Z], stride: usize, synthesis: bool) -> bool {
+    let n = x.len() / stride;
+    debug_assert!(n.is_power_of_two());
+    let Some(table) = FftTwiddles::cached(n, synthesis) else {
+        return false;
+    };
+    for &(i, j) in &table.swaps {
+        let (a, b) = x.split_at_mut(j * stride);
+        a[i * stride..][..stride].swap_with_slice(&mut b[..stride]);
+    }
+    let mut half = 1;
+    while half < n {
+        let roots = &table.roots[half - 1..2 * half - 1];
+        for block in x.chunks_exact_mut(2 * half * stride) {
+            let (lo, hi) = block.split_at_mut(half * stride);
+            let rows = lo.chunks_exact_mut(stride).zip(hi.chunks_exact_mut(stride));
+            for ((a, b), &w) in rows.zip(roots) {
+                for (u, v) in a.iter_mut().zip(b) {
+                    let t = w * *v;
+                    (*u, *v) = (*u + t, *u - t);
+                }
+            }
+        }
+        half *= 2;
+    }
+    if !synthesis {
+        for v in x {
+            *v = *v * (1. / n as f64);
+        }
+    }
+    true
+}
+
 // Fixed butterfly and reduction order. Forward coefficients include 1/N, so
 // synthesis is the unscaled positive-exponent transform.
 pub(crate) fn fft(x: &mut [Z], synthesis: bool) {
@@ -76,6 +166,7 @@ pub(crate) fn fft(x: &mut [Z], synthesis: bool) {
         // directly, so the radix-two grid keeps its original butterflies.
         let uncached;
         let roots = match cached {
+            Some(table) if !table.direct.is_empty() => return direct(x, table, synthesis),
             Some(table) => &table.roots,
             None => {
                 uncached = periodic_roots(n, synthesis);
@@ -106,26 +197,33 @@ pub(crate) fn fft(x: &mut [Z], synthesis: bool) {
         for &(i, j) in &table.swaps {
             x.swap(i, j);
         }
+        // Keep the shortest inner loops at known lengths.
+        stage(x, &table.roots[..1]);
+        if n >= 4 {
+            stage(x, &table.roots[1..3]);
+        }
+        let mut half = 4;
+        while half < n {
+            stage(x, &table.roots[half - 1..2 * half - 1]);
+            half *= 2;
+        }
     } else {
         for (i, j) in swaps(n) {
             x.swap(i, j);
         }
-    }
-    let mut width = 2;
-    while width <= n {
-        let half = width / 2;
-        for j in 0..half {
-            let w = match cached {
-                Some(table) => table.roots[half - 1 + j],
-                None => twiddle(j, width, synthesis),
-            };
-            for block in x.chunks_exact_mut(width) {
-                let (a, b) = (block[j], w * block[j + half]);
-                block[j] = a + b;
-                block[j + half] = a - b;
+        let mut width = 2;
+        while width <= n {
+            let half = width / 2;
+            for j in 0..half {
+                let w = twiddle(j, width, synthesis);
+                for block in x.chunks_exact_mut(width) {
+                    let (a, b) = (block[j], w * block[j + half]);
+                    block[j] = a + b;
+                    block[j + half] = a - b;
+                }
             }
+            width *= 2;
         }
-        width *= 2;
     }
     if !synthesis {
         for v in x {
@@ -137,6 +235,31 @@ pub(crate) fn fft(x: &mut [Z], synthesis: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectangular_columns_match_separate_fft_bits() {
+        for (height, stride) in [(2, 1), (8, 17), (32, 32), (128, 8)] {
+            let input: Vec<_> = (0..height * stride)
+                .map(|j| Z::new((j as f64).sin(), -((j % 7) as f64)))
+                .collect();
+            for synthesis in [false, true] {
+                let mut actual = input.clone();
+                assert!(columns(&mut actual, stride, synthesis));
+                for k in 0..stride {
+                    let mut expected = input[k..]
+                        .iter()
+                        .step_by(stride)
+                        .copied()
+                        .collect::<Vec<_>>();
+                    fft(&mut expected, synthesis);
+                    for (a, b) in actual[k..].iter().step_by(stride).zip(expected) {
+                        assert_eq!(a.re.to_bits(), b.re.to_bits());
+                        assert_eq!(a.im.to_bits(), b.im.to_bits());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn high_q_twiddles_match_rounded_binary64_angles() {

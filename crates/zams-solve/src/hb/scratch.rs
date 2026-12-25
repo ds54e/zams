@@ -6,6 +6,7 @@ use crate::circuit::finite_sample;
 #[derive(Default)]
 pub(super) struct HbGmresScratch {
     krylov: GmresWorkspace,
+    pub(super) trial: Spectrum,
     pub(super) rhs: Vec<f64>,
     pub(super) matvec: HbMatvec,
 }
@@ -40,6 +41,16 @@ impl HbGmresScratch {
         blocks.solve_into(&mut residual, &mut self.matvec.work);
         self.rhs.resize((2 * residual.len() - 1) * dim, 0.);
         pack_into(&residual, &mut self.rhs);
+    }
+
+    // A retry still needs the unpreconditioned residual. The product
+    // buffer is dead between the last GMRES call and the next direction.
+    pub(super) fn precondition_newton(&mut self, blocks: &Blocks, residual: &Spectrum) {
+        self.matvec.product.clone_from(residual);
+        blocks.solve_into(&mut self.matvec.product, &mut self.matvec.work);
+        self.rhs
+            .resize((2 * residual.len() - 1) * blocks.pattern.n, 0.);
+        pack_into(&self.matvec.product, &mut self.rhs);
     }
 
     // The last input direction is dead once GMRES finishes. Reuse its
@@ -88,10 +99,11 @@ impl HbGmresScratch {
         x: &[Vec<Z>],
         mut sample: impl FnMut(&[Vec<Z>], &mut PhaseGrid) -> Result<Spectrum>,
     ) -> Result<Spectrum> {
-        guard.backtrack(x, &self.matvec.input, |trial| {
-            let mut residual = sample(trial, &mut self.matvec.grid)?;
-            blocks.solve_into(&mut residual, &mut self.matvec.work);
-            pack_into(&residual, &mut self.rhs);
+        guard.backtrack_into(x, &self.matvec.input, &mut self.trial, |trial| {
+            self.matvec.grid.residual = std::mem::take(&mut self.matvec.product);
+            self.matvec.product = sample(trial, &mut self.matvec.grid)?;
+            blocks.solve_into(&mut self.matvec.product, &mut self.matvec.work);
+            pack_into(&self.matvec.product, &mut self.rhs);
             Ok(newton::norm(&self.rhs))
         })
     }
@@ -105,6 +117,9 @@ pub(super) struct PhaseGrid {
     pub(super) bins: TransformBuffers,
     pub(super) ac_magnitudes: Vec<f64>,
     pub(super) batches: Vec<PhaseSamples>,
+    pub(super) spare: PhaseSamples,
+    pub(super) forcing: Forcing,
+    pub(super) residual: Spectrum,
 }
 
 #[derive(Default)]
@@ -112,6 +127,7 @@ pub(super) struct TransformBuffers {
     pub(super) f: Vec<Z>,
     pub(super) q: Vec<Z>,
     pub(super) column: Vec<Z>,
+    pub(super) tile: Option<pac::GridTransform>,
 }
 
 pub(super) fn resize_rows<T: Default + Copy>(rows: &mut Vec<Vec<T>>, n: usize, dim: usize) {
@@ -126,6 +142,36 @@ impl PhaseGrid {
         resize_rows(&mut self.states, n, dim);
         self.bins.f.resize(n, Z::default());
         synthesize_into(x, &mut self.states, &mut self.bins.f);
+    }
+
+    // Each worker owns a contiguous phase range and the corresponding
+    // output rows. No concatenation or repartition of a sum is needed.
+    pub(super) fn visit<'a, B: Send + 'a>(
+        &mut self,
+        workers: &[Circuit],
+        batches: impl Iterator<Item = &'a mut B>,
+        sample: impl Fn(&Circuit, &mut B, &[f64], &mut Vec<f64>, &mut Vec<f64>) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let n = self.states.len();
+        self.flow.resize_with(n, Vec::new);
+        self.charge.resize_with(n, Vec::new);
+        let mut flow = self.flow.as_mut_slice();
+        let mut charge = self.charge.as_mut_slice();
+        let jobs = batches.enumerate().map(|(i, batch)| {
+            let first = i * n / workers.len();
+            let end = (i + 1) * n / workers.len();
+            let (f, f_tail) = std::mem::take(&mut flow).split_at_mut(end - first);
+            let (q, q_tail) = std::mem::take(&mut charge).split_at_mut(end - first);
+            flow = f_tail;
+            charge = q_tail;
+            (&workers[i], batch, &self.states[first..end], f, q)
+        });
+        crate::linear::parallel_jobs(jobs, workers.len(), |(worker, batch, states, f, q)| {
+            for ((s, flow), charge) in states.iter().zip(f).zip(q) {
+                sample(worker, batch, s, flow, charge)?;
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn multiply(&mut self, jacobians: &[Jacobian]) {
@@ -157,22 +203,40 @@ impl Circuit {
         let mut workspace = self.workspace.lock().unwrap();
         let w = &mut *workspace;
         let scratch = &mut w.newton_scratch.flow;
-        std::mem::swap(flow, &mut scratch.r);
-        let result = self.terminal_balance_locked(
-            0.,
-            state,
-            DcTerms::CLEAN,
-            true,
-            w.native.as_mut(),
-            scratch,
-        );
-        std::mem::swap(flow, &mut scratch.r);
-        result?;
+        // A full built-in terminal evaluation already produces Q as well
+        // as F. Accumulate each in its original device and terminal order.
+        // MOS flow-only kernels and native charge evaluation stay separate.
+        if w.native.is_none() && self.core.mos1_group.is_empty() && self.core.traits.nl_charge {
+            self.core.q.linear_into(state, w.workers, charge)?;
+            std::mem::swap(flow, &mut scratch.r);
+            self.physical_flow_into(
+                0.,
+                state,
+                DcTerms::CLEAN,
+                true,
+                None,
+                Some(crate::circuit::FlowRequest::Charge(charge, None, 1)),
+                scratch,
+            );
+            std::mem::swap(flow, &mut scratch.r);
+        } else {
+            std::mem::swap(flow, &mut scratch.r);
+            let result = self.terminal_balance_locked(
+                0.,
+                state,
+                DcTerms::CLEAN,
+                true,
+                w.native.as_mut(),
+                scratch,
+            );
+            std::mem::swap(flow, &mut scratch.r);
+            result?;
+            self.builtin_charge_into(0., state, w.workers, charge, scratch)?;
+            self.add_native_charge(0., state, &mut w.native, charge)?;
+        }
         for (peak, &value) in peaks.iter_mut().zip(&scratch.scale) {
             *peak = peak.max(value);
         }
-        self.builtin_charge_into(0., state, w.workers, charge, scratch)?;
-        self.add_native_charge(0., state, &mut w.native, charge)?;
         finite_sample(charge)?;
         Ok(())
     }

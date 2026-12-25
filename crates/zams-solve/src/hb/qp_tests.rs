@@ -1365,12 +1365,10 @@ fn two_tone_krylov_reuses_grid_and_matches_fresh_products_bitwise() -> Result<()
             preconditioner: QpPreconditioner::prepare(&blocks, vec![vec![]; count])?,
         };
         let x = orbit.harmonics;
-        let samples = system.sample(
-            &system.grid.synthesize_ac(&x),
-            &x[0],
-            SampleMode::Newton,
-            None,
-        )?;
+        let mut phases = PhaseGrid::default();
+        system.grid.synthesize_ac_into(&x, &mut phases);
+        let mut batches = Vec::new();
+        let samples = system.sample(&mut phases, &x[0], SampleMode::Newton, None, &mut batches)?;
         system.factor(&mut blocks, &samples.jacobians)?;
         let mut scratch = HbMatvec::default();
         let mut out = vec![f64::NAN; (2 * count - 1) * dim];

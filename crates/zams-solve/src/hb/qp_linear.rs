@@ -2,8 +2,8 @@
 //! differs from its bias value. A worker can discover variation late, so
 //! merging also fills the preceding or trailing constant phases.
 use super::super::{
-    continue_from, newton, pack, pack_into, unpack, unpack_into, GmresWorkspace, Matrix,
-    NewtonGuard, NEWTON_RESTART,
+    continue_from, newton, pack_into, unpack_into, GmresWorkspace, Matrix, NewtonGuard,
+    NEWTON_RESTART,
 };
 use super::{Blocks, Jacobian, PhaseGrid, QpSystem, SampleMode, Spectrum};
 use crate::{error, linear::parallel_jobs, Result};
@@ -82,13 +82,27 @@ impl Stamps {
         Ok(())
     }
 
-    pub(super) fn append(&mut self, other: Self) {
-        for (a, mut b) in self
+    pub(super) fn reset(&mut self, bias: &Jacobian) {
+        if self.matrices[0].is_empty() {
+            *self = Self::new(bias);
+        }
+        self.count = 0;
+        for entry in self.matrices.iter_mut().flatten().flatten() {
+            entry.values.clear();
+        }
+    }
+
+    pub(super) fn append(&mut self, mut other: Self) {
+        self.merge(&mut other);
+    }
+
+    pub(super) fn merge(&mut self, other: &mut Self) {
+        for (a, b) in self
             .matrices
             .iter_mut()
             .flatten()
             .flatten()
-            .zip(other.matrices.into_iter().flatten().flatten())
+            .zip(other.matrices.iter_mut().flatten().flatten())
         {
             if !b.values.is_empty() {
                 a.values.resize(self.count, a.bias);
@@ -157,20 +171,19 @@ impl Stamps {
 
 // D is the infinity norm of each row of each stamped diagonal block.
 // Solve (D⁻¹ A)(M⁻¹ D)y = D⁻¹ b, then test physical convergence separately.
-fn row_norms(blocks: &Blocks) -> Vec<f64> {
+fn row_norms(blocks: &Blocks, scales: &mut Vec<f64>) {
     let n = blocks.pattern.n;
-    let mut scales = Vec::new();
+    scales.clear();
     for (h, block) in blocks.factors.iter().enumerate() {
-        let mut rows = vec![0_f64; n];
+        let start = scales.len();
+        scales.resize(start + n, 0.);
         for (&i, z) in blocks.pattern.row_idx.iter().zip(&block.values) {
-            rows[i] = rows[i].max(z.abs());
+            scales[start + i] = scales[start + i].max(z.abs());
         }
-        scales.extend_from_slice(&rows);
         if h != 0 {
-            scales.extend_from_slice(&rows);
+            scales.extend_from_within(start..);
         }
     }
-    scales
 }
 
 pub(super) const VARYING_INVERSE: bool = false;
@@ -190,64 +203,85 @@ impl QpSystem {
         let mut grid = PhaseGrid::default();
         let mut krylov = GmresWorkspace::default();
         let dim = x[0].len();
+        let mut samples = super::SampleScratch::default();
+        let mut trial = Spectrum::new();
+        let mut rhs = vec![0.; (2 * x.len() - 1) * dim];
+        let mut scales = Vec::with_capacity(rhs.len());
         let (mut input, mut product, mut preconditioned, mut work) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         continue_from(x, "source amplitude", |mut x, target| {
             let mut guard = NewtonGuard::default();
             let gain = gain(target);
             loop {
-                let sample = self.newton_sample(&x, gain, SampleMode::Newton, &mut grid)?;
+                let sample =
+                    self.newton_sample(&x, gain, SampleMode::Newton, &mut grid, &mut samples)?;
                 if sample.converged {
+                    samples.batches[0].jacobians = sample.jacobians;
+                    samples.residual = sample.residual;
                     return Ok(x);
                 }
-                x = guard.fixed_frequency_step(sample.residual, |guard, residual, reuse| {
-                    if !reuse {
-                        self.factor(blocks, &sample.jacobians)?;
-                    }
-                    let scales = row_norms(blocks);
-                    let scale = |v: &mut [f64]| {
-                        for (v, d) in v.iter_mut().zip(&scales) {
-                            *v /= d;
+                // Right preconditioning leaves the unscaled residual intact
+                // for a retry. Row norms change only when the factors do.
+                let next =
+                    guard.fixed_frequency_step(&sample.residual, |guard, residual, reuse| {
+                        if !reuse {
+                            self.factor(blocks, &sample.jacobians)?;
+                            row_norms(blocks, &mut scales);
                         }
-                    };
-                    let mut rhs = pack(&residual);
-                    scale(&mut rhs);
-                    guard.begin(&rhs)?;
-                    blocks.linear_solves += 1;
-                    let dx = krylov
-                        .solve_flexible(
-                            &rhs,
-                            NEWTON_RESTART,
-                            VARYING_INVERSE,
-                            |v, out| {
-                                for ((o, v), d) in out.iter_mut().zip(v).zip(&scales) {
-                                    *o = v * d;
-                                }
-                                unpack_into(out, dim, &mut preconditioned);
-                                blocks.solve_into(&mut preconditioned, &mut work);
-                                pack_into(&preconditioned, out);
-                            },
-                            |v, out| {
-                                unpack_into(v, dim, &mut input);
-                                self.product_into(
-                                    &input,
-                                    &sample.jacobians,
-                                    &mut grid,
-                                    &mut product,
-                                );
-                                pack_into(&product, out);
-                                scale(out);
-                            },
-                        )
-                        .map_err(|e| guard.linear_failure(e))?;
-                    guard.backtrack(&x, &unpack(&dx, dim), |trial| {
-                        let trial =
-                            self.newton_sample(trial, gain, SampleMode::LineSearch, &mut grid)?;
-                        pack_into(&trial.residual, &mut rhs);
+                        let scale = |v: &mut [f64]| {
+                            for (v, d) in v.iter_mut().zip(&scales) {
+                                *v /= d;
+                            }
+                        };
+                        pack_into(residual, &mut rhs);
                         scale(&mut rhs);
-                        Ok(newton::norm(&rhs))
-                    })
-                })?;
+                        guard.begin(&rhs)?;
+                        blocks.linear_solves += 1;
+                        let dx = krylov
+                            .solve_flexible(
+                                &rhs,
+                                NEWTON_RESTART,
+                                VARYING_INVERSE,
+                                |v, out| {
+                                    for ((o, v), d) in out.iter_mut().zip(v).zip(&scales) {
+                                        *o = v * d;
+                                    }
+                                    unpack_into(out, dim, &mut preconditioned);
+                                    blocks.solve_into(&mut preconditioned, &mut work);
+                                    pack_into(&preconditioned, out);
+                                },
+                                |v, out| {
+                                    unpack_into(v, dim, &mut input);
+                                    self.product_into(
+                                        &input,
+                                        &sample.jacobians,
+                                        &mut grid,
+                                        &mut product,
+                                    );
+                                    pack_into(&product, out);
+                                    scale(out);
+                                },
+                            )
+                            .map_err(|e| guard.linear_failure(e))?;
+                        unpack_into(&dx, dim, &mut input);
+                        guard.backtrack_into(&x, &input, &mut trial, |trial| {
+                            samples.residual = std::mem::take(&mut product);
+                            let trial = self.newton_sample(
+                                trial,
+                                gain,
+                                SampleMode::LineSearch,
+                                &mut grid,
+                                &mut samples,
+                            )?;
+                            pack_into(&trial.residual, &mut rhs);
+                            product = trial.residual;
+                            scale(&mut rhs);
+                            Ok(newton::norm(&rhs))
+                        })
+                    });
+                samples.batches[0].jacobians = sample.jacobians;
+                samples.residual = sample.residual;
+                trial = std::mem::replace(&mut x, next?);
             }
         })
     }

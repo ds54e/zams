@@ -2,7 +2,9 @@
 use super::{error, is_fatal_osdi_error, Result, Spectrum, Z};
 use crate::api::AmsError;
 
-use crate::policy::{HB_ARMIJO as ARMIJO, HB_MAX_HALVINGS as MAX_HALVINGS, HB_MAX_STEPS as MAX_STEPS};
+use crate::policy::{
+    HB_ARMIJO as ARMIJO, HB_MAX_HALVINGS as MAX_HALVINGS, HB_MAX_STEPS as MAX_STEPS,
+};
 // Five successive reductions below 0.1% indicate a plateau on a scale
 // where only 32 corrections are available. A good step resets the window.
 const STALL_WINDOW: usize = 5;
@@ -88,14 +90,15 @@ pub(super) struct NewtonGuard {
 impl NewtonGuard {
     // The guard lives for one continuation point and basis, even when the
     // Blocks storage survives a retry or a change in harmonic order.
-    pub(super) fn fixed_frequency_step(
+    pub(super) fn fixed_frequency_step<R: AsRef<[Vec<Z>]> + Clone>(
         &mut self,
-        residual: Spectrum,
-        mut attempt: impl FnMut(&mut Self, Spectrum, bool) -> Result<Spectrum>,
+        residual: R,
+        mut attempt: impl FnMut(&mut Self, R, bool) -> Result<Spectrum>,
     ) -> Result<Spectrum> {
         // Compare unpreconditioned residuals in fixed harmonic/row order.
         // The line search norms can change scale whenever we refactor.
         let current = residual
+            .as_ref()
             .iter()
             .flatten()
             .fold(0_f64, |r, z| r.hypot(z.abs()));
@@ -178,17 +181,28 @@ impl NewtonGuard {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn backtrack(
         &mut self,
         x: &[Vec<Z>],
         dx: &[Vec<Z>],
+        residual_norm: impl FnMut(&[Vec<Z>]) -> Result<f64>,
+    ) -> Result<Spectrum> {
+        self.backtrack_into(x, dx, &mut Vec::new(), residual_norm)
+    }
+
+    pub(super) fn backtrack_into(
+        &mut self,
+        x: &[Vec<Z>],
+        dx: &[Vec<Z>],
+        trial: &mut Spectrum,
         mut residual_norm: impl FnMut(&[Vec<Z>]) -> Result<f64>,
     ) -> Result<Spectrum> {
         use HbNewtonFailure::*;
         if dx.iter().flatten().any(|z| !z.is_finite()) {
             return Err(self.failure(NonFiniteCorrection));
         }
-        let mut trial = x.to_vec();
+        super::resize_rows(trial, x.len(), x[0].len());
         for halving in 0..=MAX_HALVINGS {
             self.damping = 1. / (1 << halving) as f64;
             self.after = None;
@@ -200,14 +214,14 @@ impl NewtonGuard {
             {
                 *v = *a - *d * self.damping;
             }
-            if trial == x {
+            if trial.as_slice() == x {
                 self.after = Some(self.before);
                 return Err(self.failure(Stagnation));
             }
             if trial.iter().flatten().any(|z| !z.is_finite()) {
                 continue;
             }
-            let after = match residual_norm(&trial) {
+            let after = match residual_norm(trial) {
                 Ok(norm) => norm,
                 Err(e) if is_fatal_osdi_error(&e) => return Err(e),
                 Err(e) if halving == MAX_HALVINGS => {
@@ -230,7 +244,7 @@ impl NewtonGuard {
                 } else {
                     self.stagnant = 0;
                 }
-                return Ok(trial);
+                return Ok(std::mem::take(trial));
             }
         }
         let reason = match self.after {

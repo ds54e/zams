@@ -98,6 +98,21 @@ pub(super) fn check_poles(
     fixed: bool,
     work: &mut u128,
 ) -> Assessment<()> {
+    check_poles_into(pencil, storage, shunts, base, fixed, work, &mut None)
+}
+
+// A frozen shift has its own sparsity pattern after charge elimination.
+// Keep its symbolic analysis separate from the propagation pencil. PencilLu
+// checks the assembled pattern and searches for numeric pivots on every call.
+pub(super) fn check_poles_into(
+    pencil: &Jacobian,
+    storage: &[usize],
+    shunts: &[Option<f64>],
+    base: f64,
+    fixed: bool,
+    work: &mut u128,
+    scratch: &mut Option<StepScratch>,
+) -> Assessment<()> {
     let (g, c) = pencil;
     if storage.is_empty() || !fixed && storage.len() == 1 {
         return Ok(());
@@ -130,7 +145,7 @@ pub(super) fn check_poles(
     if !fixed && fast <= base {
         return Ok(());
     }
-    let mut step = StepScratch::new(g.dim(), storage.len(), 0);
+    let step = scratch.get_or_insert_with(|| StepScratch::new(g.dim(), storage.len(), 0));
     let mut alpha = base;
     let mut first = fixed;
     loop {

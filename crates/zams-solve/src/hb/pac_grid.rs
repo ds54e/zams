@@ -1,7 +1,7 @@
 //! Solve-local transform storage. A job owns a whole row, including both
 //! sampling grids for a Jacobian slot. Only finished rows are committed.
-use super::{fft, parallel, Result, TAU, Z};
-use crate::linear::Matrix;
+use super::{fft, Result, TAU, Z};
+use crate::linear::{parallel_indexed_jobs, workers_for, Matrix};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ROWS: usize = 256;
@@ -58,22 +58,20 @@ impl GridTransform {
             self.block = Vec::new();
             self.block = vec![Z::default(); len];
         }
-        let mut jobs: Vec<_> = self.block[..len]
-            .chunks_exact_mut(width)
-            .map(|bins| (bins, T::default()))
-            .collect();
+        // A unit result (synthesis and QP) needs no heap storage. Dispatch
+        // the disjoint row slices directly and publish them in order.
+        let mut results = Vec::new();
+        results.resize_with(rows, T::default);
         for start in (0..count).step_by(rows) {
-            let active = &mut jobs[..rows.min(count - start)];
-            parallel(
-                active,
-                self.workers,
-                (256 / width).max(1),
-                |i, (bins, result)| {
-                    *result = transform(start + i, bins)?;
-                    Ok(())
-                },
-            )?;
-            for (i, (bins, result)) in active.iter().enumerate() {
+            let count = rows.min(count - start);
+            let active = &mut self.block[..count * width];
+            let workers = workers_for(self.workers, count, (256 / width).max(1));
+            let jobs = active.chunks_exact_mut(width).zip(&mut results);
+            parallel_indexed_jobs(jobs, workers, |i, (bins, result)| {
+                *result = transform(start + i, bins)?;
+                Ok(())
+            })?;
+            for (i, (bins, result)) in active.chunks_exact(width).zip(&results).enumerate() {
                 commit(start + i, bins, result);
             }
         }

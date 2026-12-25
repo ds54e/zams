@@ -392,15 +392,21 @@ impl HbDevices {
     }
 }
 
+#[derive(Default)]
+struct Forcing {
+    rhs: Vec<(Z, f64)>,
+    scales: Vec<f64>,
+}
+
 // RHS of the instantaneous row after moving its exact wave terms to the right.
-fn harmonic_rhs(drive: &[Z], waves: &[WaveTerm], x: &[Z], gain: f64) -> Vec<(Z, f64)> {
-    let mut rhs: Vec<_> = drive.iter().map(|&z| (z * gain, z.abs() * gain)).collect();
+fn harmonic_rhs(drive: &[Z], waves: &[WaveTerm], x: &[Z], gain: f64, rhs: &mut Vec<(Z, f64)>) {
+    rhs.clear();
+    rhs.extend(drive.iter().map(|&z| (z * gain, z.abs() * gain)));
     for &(row, col, z) in waves {
         let term = z * x[col];
         rhs[row].0 -= term;
         rhs[row].1 += term.abs();
     }
-    rhs
 }
 
 fn linear_harmonic_balance(
@@ -549,7 +555,9 @@ impl Circuit {
     /// Validate a driven single-tone deck without computing the bias or orbit.
     pub fn check_hb_drive(&self, f0: f64, k: usize) -> Result<()> {
         if let Some(control) = self.hb_transient_control {
-            return Err(error(format!("harmonic balance does not support {control}")));
+            return Err(error(format!(
+                "harmonic balance does not support {control}"
+            )));
         }
         self.hb_forcing(f0, k)
     }
@@ -825,12 +833,16 @@ impl DrivenSystem {
                 let mut stages = orders(k).filter(|&h| h >= bin);
                 let first = stages.next().unwrap();
                 blocks.extend(first)?;
-                let mut y = self.continue_drive(x[..=first].to_vec(), &mut blocks, |a| a)?;
+                let mut scratch = HbGmresScratch::default();
+                let mut y = continue_from(x[..=first].to_vec(), "source amplitude", |seed, a| {
+                    self.newton_into(seed, a, &mut blocks, &mut scratch)
+                })?;
                 for h in stages {
                     blocks.extend(h)?;
                     y.resize(h + 1, vec![Z::default(); x[0].len()]);
-                    y = self.newton(y, 1., &mut blocks)?;
+                    y = self.newton_into(y, 1., &mut blocks, &mut scratch)?;
                 }
+                drop(scratch);
                 self.verify(&y)?;
                 Ok(y)
             })();
@@ -866,11 +878,12 @@ impl DrivenSystem {
         })?;
         self.factor(blocks, std::slice::from_ref(&self.jacobian))?;
         let mut work = vec![Z::default(); x[0].len()];
+        let mut forcing = Forcing::default();
         for (bin, drive) in self.system.drives(x.len()) {
             x[bin].copy_from_slice(drive);
             blocks.linear_solves += 1;
             blocks.factors[bin].lu.solve(&mut x[bin], &mut work);
-            if !self.balance_bin(bin, &x[bin], 1., &mut work, 1e-11)? {
+            if !self.balance_bin(bin, &x[bin], 1., &mut work, 1e-11, &mut forcing)? {
                 return Err(error(format!(
                     "linear HB harmonic {bin} exceeds residual tolerance"
                 )));
@@ -885,12 +898,14 @@ impl DrivenSystem {
         amplitude: f64,
         residual: &mut [Vec<Z>],
         rtol: f64,
+        forcing: &mut Forcing,
     ) -> Result<bool> {
         let mut balanced = true;
         let mut drives = self.system.drives(x.len()).peekable();
         for (bin, tone) in x.iter().enumerate().skip(1) {
             if drives.next_if(|&(h, _)| h == bin).is_some() {
-                balanced &= self.balance_bin(bin, tone, amplitude, &mut residual[bin], rtol)?;
+                balanced &=
+                    self.balance_bin(bin, tone, amplitude, &mut residual[bin], rtol, forcing)?;
                 continue;
             }
             // Transforming a large bias plus a tiny tone can leave spurious
@@ -929,15 +944,22 @@ impl DrivenSystem {
         amplitude: f64,
         residual: &mut [Z],
         rtol: f64,
+        forcing: &mut Forcing,
     ) -> Result<bool> {
         let system = &self.system;
         let drive = &system.drive[bin - system.drive_bin];
-        let forcing = harmonic_rhs(drive, &system.waves[bin], tone, amplitude);
+        harmonic_rhs(drive, &system.waves[bin], tone, amplitude, &mut forcing.rhs);
         let peak = tone.iter().map(|v| v.abs()).fold(0., f64::max);
-        let mut scales = vec![0.; tone.len()];
-        system.add_branch_magnitudes(bin, tone, &mut scales);
+        forcing.scales.clear();
+        forcing.scales.resize(tone.len(), 0.);
+        system.add_branch_magnitudes(bin, tone, &mut forcing.scales);
         let mut balanced = true;
-        for (row, ((r, rhs), extra)) in residual.iter_mut().zip(forcing).zip(scales).enumerate() {
+        for (row, ((r, &rhs), &extra)) in residual
+            .iter_mut()
+            .zip(&forcing.rhs)
+            .zip(&forcing.scales)
+            .enumerate()
+        {
             let (scale, tolerance) = match self.devices.linear_rows.get(row) {
                 Some(true) => {
                     let (value, scale) = linear_harmonic_balance(
@@ -1198,7 +1220,13 @@ impl System {
     ) -> Result<PhaseSamples> {
         grid.synthesize(x, n, self.workers[0].core.init.len());
         let dim = self.dc_drive.len();
-        let mut scale = vec![vec![0_f64; dim]; x.len() + 1];
+        let mut samples = std::mem::take(&mut grid.spare);
+        samples.jacobians.clear();
+        let scale = &mut samples.scale;
+        resize_rows(scale, x.len() + 1, dim);
+        for row in &mut *scale {
+            row.fill(0.);
+        }
         for (s, &dc) in scale[0].iter_mut().zip(&self.dc_drive) {
             *s = dc.abs();
         }
@@ -1207,7 +1235,9 @@ impl System {
                 *s = (tone * amplitude).abs();
             }
         }
-        let mut roundoff = vec![(0_f64, 0_f64); dim];
+        let roundoff = &mut samples.roundoff;
+        roundoff.clear();
+        roundoff.resize(dim, (0., 0.));
         if mode != SampleMode::LineSearch {
             for (i, (block, harmonic_scale)) in x[1..].iter().zip(&mut scale[1..]).enumerate() {
                 self.add_branch_magnitudes(i + 1, block, harmonic_scale);
@@ -1216,56 +1246,29 @@ impl System {
                 }
             }
         }
-        let ac_magnitudes = &mut grid.ac_magnitudes;
+        let mut ac_magnitudes = std::mem::take(&mut grid.ac_magnitudes);
         ac_magnitudes.clear();
         if mode != SampleMode::LineSearch {
             ac_magnitudes
                 .extend((0..dim).flat_map(|i| x[1..].iter().map(move |block| block[i].abs())));
         }
-        // Partition preallocated output rows with the same contiguous ranges
-        // as sample_grid. Each worker writes its phases directly in grid order.
-        grid.flow.resize_with(n, Vec::new);
-        grid.charge.resize_with(n, Vec::new);
-        let mut flow = grid.flow.as_mut_slice();
-        let mut charge = grid.charge.as_mut_slice();
         let count = self.workers.len();
-        let mut samples = PhaseSamples {
-            jacobians: Vec::new(),
-            scale,
-            roundoff,
-        };
         // Worker zero accumulates directly into the returned sample. Retain
         // the other workers' storage, resetting it even after a failed visit.
-        grid.batches.resize_with(count - 1, PhaseSamples::default);
-        for batch in &mut grid.batches {
+        let mut batches = std::mem::take(&mut grid.batches);
+        batches.resize_with(count - 1, PhaseSamples::default);
+        for batch in &mut batches {
             batch.jacobians.clear();
             batch.scale.clone_from(&samples.scale);
             batch.roundoff.clone_from(&samples.roundoff);
         }
-        let mut jobs = Vec::with_capacity(count);
-        let batches = std::iter::once(&mut samples).chain(&mut grid.batches);
-        for (i, batch) in batches.enumerate() {
-            let first = i * n / count;
-            let end = (i + 1) * n / count;
-            let (f, f_tail) = flow.split_at_mut(end - first);
-            let (q, q_tail) = charge.split_at_mut(end - first);
-            jobs.push((batch, &grid.states[first..end], f, q));
-            flow = f_tail;
-            charge = q_tail;
-        }
-        parallel(&mut jobs, count, 1, |i, (batch, states, f, q)| {
-            for ((s, flow), charge) in states.iter().zip(f.iter_mut()).zip(q.iter_mut()) {
-                batch.push(
-                    &self.workers[i],
-                    s,
-                    mode,
-                    self.omega,
-                    ac_magnitudes,
-                    (flow, charge),
-                )?;
-            }
-            Ok(())
-        })?;
+        let jobs = std::iter::once(&mut samples).chain(&mut batches);
+        let result = grid.visit(&self.workers, jobs, |worker, batch, state, f, q| {
+            batch.push(worker, state, mode, self.omega, &ac_magnitudes, (f, q))
+        });
+        grid.ac_magnitudes = ac_magnitudes;
+        grid.batches = batches;
+        result?;
         for batch in &mut grid.batches {
             samples.append(batch);
         }
@@ -1297,7 +1300,7 @@ impl System {
                 *peak = peak.max(value);
             }
         }
-        let mut residual = Spectrum::new();
+        let mut residual = std::mem::take(&mut grid.residual);
         grid.bins.balance_into(
             &grid.flow,
             &grid.charge,
@@ -1373,7 +1376,7 @@ impl DrivenSystem {
         let mut e = self
             .system
             .balance_samples(x, 1., n / 2, None, samples, &mut grid)?;
-        if !self.forced_balance(x, 1., &mut e.residual, VERIFY_RTOL)? {
+        if !self.forced_balance(x, 1., &mut e.residual, VERIFY_RTOL, &mut grid.forcing)? {
             return Err(error("HB forced harmonic exceeds residual tolerance"));
         }
         let defect = check.measure(&e, self.system.omega);
@@ -1482,13 +1485,15 @@ trait HbNewton {
             let e =
                 self.newton_sample(&x, amplitude, SampleMode::Newton, &mut scratch.matvec.grid)?;
             if e.converged {
+                scratch.matvec.grid.residual = e.residual;
+                scratch.matvec.grid.spare.jacobians = e.jacobians;
                 return Ok(x);
             }
-            x = guard.fixed_frequency_step(e.residual, |guard, residual, reuse| {
+            let next = guard.fixed_frequency_step(&e.residual, |guard, residual, reuse| {
                 if !reuse {
                     self.factor(blocks, &e.jacobians)?;
                 }
-                scratch.precondition(blocks, residual);
+                scratch.precondition_newton(blocks, residual);
                 guard.begin(&scratch.rhs)?;
                 blocks.linear_solves += 1;
                 scratch
@@ -1502,6 +1507,9 @@ trait HbNewton {
                         .residual)
                 })
             })?;
+            scratch.matvec.grid.residual = e.residual;
+            scratch.matvec.grid.spare.jacobians = e.jacobians;
+            scratch.trial = std::mem::replace(&mut x, next);
         }
     }
 }
@@ -1517,10 +1525,13 @@ impl HbNewton for DrivenSystem {
         grid: &mut PhaseGrid,
     ) -> Result<NewtonSample> {
         let mut e = self.system.evaluate(x, amplitude, mode, None, grid)?;
-        let forced = self.forced_balance(x, amplitude, &mut e.residual, 1e-11)?;
+        let forced =
+            self.forced_balance(x, amplitude, &mut e.residual, 1e-11, &mut grid.forcing)?;
         let converged = mode == SampleMode::Newton
             && forced
             && scaled_peak(&e.residual, &e.scale, &e.roundoff, self.system.omega, 1e-11) <= 1.;
+        grid.spare.scale = e.scale;
+        grid.spare.roundoff = e.roundoff;
         Ok(NewtonSample {
             residual: e.residual,
             jacobians: e.jacobians,

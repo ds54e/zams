@@ -215,6 +215,9 @@ impl Torus {
                 fft(row, synthesis);
             }
         }
+        if n1.is_power_of_two() && super::fft::columns(bins, n2, synthesis) {
+            return;
+        }
         col.resize(n1, Z::default());
         for j in 0..n2 {
             for (v, row) in col.iter_mut().zip(bins.chunks_exact(n2)) {
@@ -259,7 +262,10 @@ impl Torus {
     fn synthesize_ac_into(&self, x: &[Vec<Z>], grid: &mut PhaseGrid) {
         let count = self.size.iter().product();
         resize_rows(&mut grid.states, count, x[0].len());
-        let mut tile = super::pac::GridTransform::new(self.workers);
+        let tile = grid
+            .bins
+            .tile
+            .get_or_insert_with(|| super::pac::GridTransform::new(self.workers));
         tile.run(
             x[0].len(),
             count,
@@ -269,7 +275,7 @@ impl Torus {
                     bins[self.slot(a, b)] = block[row];
                     bins[self.slot(-a, -b)] = block[row].conj();
                 }
-                self.transform_into(bins, true, &mut Vec::new());
+                self.transform(bins, true);
                 Ok(())
             },
             |row, bins, ()| {
@@ -348,7 +354,9 @@ impl Torus {
             return;
         }
         let count = flow.len();
-        let mut tile = super::pac::GridTransform::new(self.workers);
+        let tile = bins
+            .tile
+            .get_or_insert_with(|| super::pac::GridTransform::new(self.workers));
         tile.run(
             flow[0].len(),
             2 * count,
@@ -439,10 +447,10 @@ struct QpSystem {
 // A worker owns its native arenas and evaluates a contiguous range of phase
 // pairs. Only maxima are reduced across workers. FFTs and Jacobian averages
 // always consume samples in the same lexicographic order.
-#[derive(Clone)]
+#[derive(Default)]
 struct Samples {
-    flow: Vec<Vec<f64>>,
-    charge: Vec<Vec<f64>>,
+    state: Vec<f64>,
+    bias: Vec<f64>,
     jacobians: Stamps,
     peak_f: Vec<f64>,
     peak_q: Vec<f64>,
@@ -450,57 +458,64 @@ struct Samples {
 }
 
 impl Samples {
-    fn new(dim: usize, jacobians: Stamps) -> Self {
-        Self {
-            flow: Vec::new(),
-            charge: Vec::new(),
-            jacobians,
-            peak_f: vec![0.; dim],
-            peak_q: vec![0.; dim],
-            ac_scale: vec![0.; dim],
-        }
-    }
-
     fn push(
         &mut self,
         circuit: &Circuit,
         signal: &[f64],
-        bias: &[f64],
         mode: SampleMode,
         ac: Option<&[(f64, f64)]>,
+        f: &mut Vec<f64>,
+        q: &mut Vec<f64>,
     ) -> Result<()> {
+        if signal.iter().any(|x| !x.is_finite()) {
+            return Err(error("non-finite HB phase state"));
+        }
         // Form C_lin*(s - dc) before adding the bias to device inputs.
         // Subtracting it afterwards cannot recover a sub-ulp sideband.
-        let state: Vec<_> = signal.iter().zip(bias).map(|(v, dc)| v + dc).collect();
-        if state.iter().any(|x| !x.is_finite()) {
+        self.state.clear();
+        self.state
+            .extend(signal.iter().zip(&self.bias).map(|(v, dc)| v + dc));
+        let s = self.state.as_slice();
+        if s.iter().any(|x| !x.is_finite()) {
             return Err(error("non-finite QP HB bias"));
         }
-        let s = state.as_slice();
-        let mut q = circuit.core.q.lin.product(signal);
-        let (f, magnitudes, _) = {
-            let mut w = circuit.workspace.lock().unwrap();
+        q.clear();
+        q.extend(circuit.core.q.lin.product_rows(signal));
+        {
+            let mut workspace = circuit.workspace.lock().unwrap();
+            let w = &mut *workspace;
             if let Some(native) = &mut w.native {
                 native.eval(0., s, EvalMode::SAMPLE, circuit.core.gmin, false)?;
             }
-            let flow = circuit.physical_flow(
-                0.,
-                s,
-                DcTerms::CLEAN,
-                true,
-                w.native.as_ref(),
-                Some(FlowRequest::QpAc(signal, &mut q)),
-            );
+            let scratch = &mut w.newton_scratch.flow;
+            let request = Some(FlowRequest::QpAc(signal, q));
+            if scratch.scale.is_empty() {
+                // Seed a fresh phase worker with the two owned output rows.
+                (*f, scratch.scale, _) =
+                    circuit.physical_flow(0., s, DcTerms::CLEAN, true, w.native.as_ref(), request);
+            } else {
+                std::mem::swap(f, &mut scratch.r);
+                circuit.physical_flow_into(
+                    0.,
+                    s,
+                    DcTerms::CLEAN,
+                    true,
+                    w.native.as_ref(),
+                    request,
+                    scratch,
+                );
+                std::mem::swap(f, &mut scratch.r);
+            }
             if let Some(native) = &w.native {
                 for (value, device) in q.iter_mut().zip(&native.q) {
                     *value += device;
                 }
             }
-            flow
-        };
-        let q = finite_sample(q)?;
-        for (i, value) in magnitudes.into_iter().enumerate() {
-            self.peak_f[i] = self.peak_f[i].max(value);
-            self.peak_q[i] = self.peak_q[i].max(q[i].abs());
+            finite_sample(&*q)?;
+            for (i, &value) in scratch.scale.iter().enumerate() {
+                self.peak_f[i] = self.peak_f[i].max(value);
+                self.peak_q[i] = self.peak_q[i].max(q[i].abs());
+            }
         }
         if mode != SampleMode::LineSearch {
             let (g, c) = circuit.transient_jacobians(0., s)?;
@@ -528,63 +543,65 @@ impl Samples {
                 self.jacobians.push(&g, &c)?;
             }
         }
-        self.flow.push(f);
-        self.charge.push(q);
         Ok(())
-    }
-
-    fn append(&mut self, mut other: Self) {
-        self.flow.append(&mut other.flow);
-        self.charge.append(&mut other.charge);
-        self.jacobians.append(other.jacobians);
-        for (a, b) in [
-            (&mut self.peak_f, other.peak_f),
-            (&mut self.peak_q, other.peak_q),
-            (&mut self.ac_scale, other.ac_scale),
-        ] {
-            for (x, y) in a.iter_mut().zip(b) {
-                *x = x.max(y);
-            }
-        }
     }
 }
 
+#[derive(Default)]
+struct SampleScratch {
+    batches: Vec<Samples>,
+    forcing: Vec<(Z, f64)>,
+    residual: Spectrum,
+}
+
 impl QpSystem {
-    fn sample(
+    fn sample<'a>(
         &self,
-        states: &[Vec<f64>],
+        grid: &mut PhaseGrid,
         dc: &[Z],
         mode: SampleMode,
         ac: Option<&[(f64, f64)]>,
-    ) -> Result<Samples> {
-        let bias: Vec<_> = dc
-            .iter()
-            .zip(&self.offset)
-            .map(|(z, offset)| z.re - offset)
-            .collect();
-        let batches = sample_grid(
+        batches: &'a mut Vec<Samples>,
+    ) -> Result<&'a mut Samples> {
+        batches.resize_with(self.workers.len(), Samples::default);
+        for batch in &mut *batches {
+            for peaks in [&mut batch.peak_f, &mut batch.peak_q, &mut batch.ac_scale] {
+                peaks.clear();
+                peaks.resize(dc.len(), 0.);
+            }
+            batch.bias.clear();
+            batch
+                .bias
+                .extend(dc.iter().zip(&self.offset).map(|(z, offset)| z.re - offset));
+            if mode == SampleMode::Newton {
+                batch.jacobians.reset(&self.dc_jacobian);
+            }
+        }
+        grid.visit(
             &self.workers,
-            states,
-            Samples::new(
-                states[0].len(),
-                if mode == SampleMode::Newton {
-                    Stamps::new(&self.dc_jacobian)
-                } else {
-                    Stamps::default()
-                },
-            ),
-            |circuit, state, batch| batch.push(circuit, state, &bias, mode, ac),
+            batches.iter_mut(),
+            |worker, batch, state, f, q| batch.push(worker, state, mode, ac, f, q),
         )?;
-        let mut batches = batches.into_iter();
-        let mut samples = batches.next().unwrap();
-        for batch in batches {
-            samples.append(batch);
+        let (samples, rest) = batches.split_first_mut().unwrap();
+        for other in rest {
+            if mode == SampleMode::Newton {
+                samples.jacobians.merge(&mut other.jacobians);
+            }
+            for (a, b) in [
+                (&mut samples.peak_f, &other.peak_f),
+                (&mut samples.peak_q, &other.peak_q),
+                (&mut samples.ac_scale, &other.ac_scale),
+            ] {
+                for (x, &y) in a.iter_mut().zip(b) {
+                    *x = x.max(y);
+                }
+            }
         }
         Ok(samples)
     }
 
-    fn forcing(&self, i: usize, x: &[Z], gain: f64) -> Vec<(Z, f64)> {
-        let mut rhs = super::harmonic_rhs(&self.drive[i], &self.preconditioner.waves[i], x, gain);
+    fn forcing(&self, i: usize, x: &[Z], gain: f64, rhs: &mut Vec<(Z, f64)>) {
+        super::harmonic_rhs(&self.drive[i], &self.preconditioner.waves[i], x, gain, rhs);
         if i == 0 {
             for (row, (value, scale)) in rhs.iter_mut().enumerate() {
                 // Retain the DC roundoff scale even when large terms cancel.
@@ -609,7 +626,6 @@ impl QpSystem {
                 }
             }
         }
-        rhs
     }
 
     fn is_tone(&self, i: usize) -> bool {
@@ -660,7 +676,11 @@ impl QpSystem {
         let forcing: Vec<_> = x
             .iter()
             .enumerate()
-            .map(|(i, block)| self.forcing(i, block, 1.))
+            .map(|(i, block)| {
+                let mut rhs = Vec::new();
+                self.forcing(i, block, 1., &mut rhs);
+                rhs
+            })
             .collect();
         let mut ac = vec![(0_f64, 0_f64); x[0].len()];
         let mut wave_scale = vec![0_f64; ac.len()];
@@ -676,8 +696,19 @@ impl QpSystem {
                 }
             }
         }
-        let mut states = fine.synthesize_ac(&shifted);
-        let s = self.sample(&states, &shifted[0], SampleMode::Verify, Some(&ac))?;
+        let mut grid = PhaseGrid::default();
+        fine.synthesize_ac_into(&shifted, &mut grid);
+        // Release the synthesis tile before streaming the verification spectra.
+        grid.bins.tile = None;
+        let mut batches = Vec::new();
+        let s = self.sample(
+            &mut grid,
+            &shifted[0],
+            SampleMode::Verify,
+            Some(&ac),
+            &mut batches,
+        )?;
+        let states = &mut grid.states;
         let signed = |j: usize, n: usize| {
             if j <= n / 2 {
                 j as i32
@@ -688,10 +719,10 @@ impl QpSystem {
         let mut peak = 0_f64;
         let mut worst = (0, 0, 0);
         let mut bins = TransformBuffers::default();
+        let mut expected = vec![Z::default(); n1 * n2];
         for row in 0..ac.len() {
-            fine.row_spectra(row, &s.flow, &s.charge, &mut bins);
+            fine.row_spectra(row, &grid.flow, &grid.charge, &mut bins);
             let (f, q) = (&bins.f, &bins.q);
-            let mut expected = vec![Z::default(); n1 * n2];
             for (i, &(a, b)) in fine.indices.iter().enumerate() {
                 let slot = fine.slot(a, b);
                 let rhs = forcing[i][row].0 * rotations[i];
@@ -716,7 +747,7 @@ impl QpSystem {
                     worst = (a, b, row);
                 }
             }
-            for (slot, rhs) in expected.into_iter().enumerate() {
+            for (slot, &rhs) in expected.iter().enumerate() {
                 let (a, b) = (signed(slot / n2, n1), signed(slot % n2, n2));
                 let w = TAU * f64::from(a).mul_add(hz[0], f64::from(b) * hz[1]);
                 let residual = (f[slot] + Z::new(0., w) * q[slot] - rhs).abs();
@@ -758,8 +789,8 @@ impl QpSystem {
                 .filter(|&(_, i)| self.drive[i].iter().any(|&z| z != Z::default()))
                 .collect();
             let inputs = &self.devices.nonlinear_inputs;
-            Torus::add_bias(&mut states, &shifted[0]);
-            fine.check_inputs(&shifted, &states, inputs, &driven)?;
+            Torus::add_bias(states, &shifted[0]);
+            fine.check_inputs(&shifted, states, inputs, &driven)?;
             self.grid
                 .check_inputs(x, &self.grid.synthesize(x), inputs, &driven)?;
         }
@@ -774,16 +805,13 @@ impl QpSystem {
         gain: [f64; 2],
         mode: SampleMode,
         grid: &mut PhaseGrid,
+        scratch: &mut SampleScratch,
     ) -> Result<NewtonSample<Stamps>> {
         self.grid.synthesize_ac_into(x, grid);
-        let samples = self.sample(&grid.states, &x[0], mode, None)?;
-        let mut residual = Spectrum::new();
-        self.grid.balance_into(
-            &samples.flow,
-            &samples.charge,
-            &mut grid.bins,
-            &mut residual,
-        );
+        let samples = self.sample(grid, &x[0], mode, None, &mut scratch.batches)?;
+        let mut residual = std::mem::take(&mut scratch.residual);
+        self.grid
+            .balance_into(&grid.flow, &grid.charge, &mut grid.bins, &mut residual);
         let mut converged = true;
         for (i, block) in residual.iter_mut().enumerate() {
             let gain = match self.grid.indices[i] {
@@ -791,7 +819,8 @@ impl QpSystem {
                 (0, 1..) => gain[1],
                 _ => 1.,
             };
-            let rhs = self.forcing(i, &x[i], gain);
+            let rhs = &mut scratch.forcing;
+            self.forcing(i, &x[i], gain, rhs);
             for (row, r) in block.iter_mut().enumerate() {
                 let sample_scale = samples.peak_f[row]
                     + self.grid.omega[i].abs() * samples.peak_q[row]
@@ -825,7 +854,7 @@ impl QpSystem {
         }
         Ok(NewtonSample {
             residual,
-            jacobians: samples.jacobians,
+            jacobians: std::mem::take(&mut samples.jacobians),
             converged,
         })
     }

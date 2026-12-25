@@ -489,7 +489,8 @@ fn reference_newton(
         let mut grid = PhaseGrid::default();
         let samples = reference_samples(system, x, mode, &mut grid)?;
         let mut e = system.balance_samples(x, 1., x.len() - 1, None, samples, &mut grid)?;
-        let forced = driven.forced_balance(x, 1., &mut e.residual, 1e-11)?;
+        let forced =
+            driven.forced_balance(x, 1., &mut e.residual, 1e-11, &mut Forcing::default())?;
         Ok::<_, crate::api::AmsError>((e, forced))
     };
     let mut guard = NewtonGuard::default();
@@ -653,7 +654,8 @@ fn homogeneous_driven_bin_accepts_roundoff_but_preserves_small_drives() -> Resul
     let mut blocks = Blocks::new(&driven.jacobian.0, 2)?;
     driven.linear_drives(&mut blocks, &mut seed)?;
     let mut residual = seed[1].clone();
-    let mut balanced = |tone: &[Z]| driven.balance_bin(1, tone, 1., &mut residual, 1e-11);
+    let mut balanced =
+        |tone: &[Z]| driven.balance_bin(1, tone, 1., &mut residual, 1e-11, &mut Forcing::default());
     seed[1][clamped.0].re = f64::EPSILON;
     assert!(balanced(&seed[1])?);
     seed[1][clamped.0].re = 1e-7;
