@@ -235,7 +235,7 @@ pub(super) fn report(
         let name = &sense.port;
         let status = if let Some(&limit) = map.rnm_drift.get(name) {
             let mut check = m.verdict(name, limit);
-            check.binding = !map.drift_report_only;
+            check.binding = !map.report_only;
             let status = check.exit.status(true);
             checks.push(check);
             status

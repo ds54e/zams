@@ -3,6 +3,19 @@ use crate::AmsError;
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SvTick(pub u64);
 
+impl SvTick {
+    /// Convert a public wire tick to physical femtoseconds without rounding
+    /// the tick through binary64 seconds.
+    pub fn femtoseconds(self, tick_fs: u64) -> Result<u64, AmsError> {
+        if tick_fs == 0 {
+            return Err(AmsError::InvalidTime("zero wire quantum"));
+        }
+        self.0.checked_mul(tick_fs).ok_or(AmsError::InvalidTime(
+            "wire time exceeds the 64-bit femtosecond range",
+        ))
+    }
+}
+
 /// Unsigned 64.64 fixed-point time in kernel ticks.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PhysTime(pub u128);

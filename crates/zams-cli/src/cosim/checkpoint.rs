@@ -148,6 +148,10 @@ pub(super) fn identity(
     if deck.measures.iter().any(|m| m.analysis == "tran") {
         key.push_str("dense-measurements=1\n");
     }
+    // Include effective power settings, including overrides from --set.
+    for (name, value) in super::power::parameters(deck) {
+        key.push_str(&format!("power:{name}={:016x}\n", value.to_bits()));
+    }
     if let Some(fmax) = config.noise_fmax {
         key.push_str(&format!(
             "noise={:016x}/{}/{:016x}\n",
@@ -171,7 +175,7 @@ pub(super) fn word(input: &mut impl Read) -> Result<u64> {
     Ok(u64::from_le_bytes(read_bytes(input)?))
 }
 
-fn logic(input: &mut impl Read) -> Result<Logic> {
+pub(super) fn logic(input: &mut impl Read) -> Result<Logic> {
     Ok(match read_bytes(input)? {
         [b'0'] => Logic::Low,
         [b'1'] => Logic::High,
@@ -242,6 +246,7 @@ impl Circuit<'_> {
             out.extend(energy.sum.to_le_bytes());
             out.extend(energy.correction.to_le_bytes());
         }
+        self.power.save(&mut out)?;
         Ok(out)
     }
 
@@ -382,6 +387,8 @@ impl Circuit<'_> {
             // Legacy ADC+rail images contain only the whole-transient integral.
             self.scalars.aperture_energy = None;
         }
+        self.power
+            .restore(&mut input, tick, tick_fs, &self.scalars.groups)?;
         if input.read(&mut [0])? != 0 {
             return Err("extra checkpoint latch bytes".into());
         }

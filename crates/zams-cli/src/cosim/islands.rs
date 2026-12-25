@@ -119,6 +119,9 @@ pub(super) struct Island<'a> {
     pub(super) deck: &'a LoadedDeck,
     pub builder: CircuitBuilder,
     pub rails: BTreeSet<Node>,
+    // Keep both terminals of named domains, meters and effective pin
+    // supplies. A monitored rail may have no digital pin of its own.
+    pub rail_returns: BTreeMap<Node, BTreeSet<Node>>,
     pub guards: Vec<SsE2l>,
     pub couplings: Vec<[Node; 2]>,
     voltages: BTreeMap<Node, (String, bool)>,
@@ -139,11 +142,12 @@ impl<'a> Island<'a> {
             guards: events.guards,
             couplings: events.couplings,
             rails: BTreeSet::from([GROUND]),
+            rail_returns: BTreeMap::new(),
             voltages: BTreeMap::new(),
         })
     }
 
-    fn node(&self, name: &str) -> Result<Option<Node>> {
+    pub(super) fn node(&self, name: &str) -> Result<Option<Node>> {
         Ok(self.builder.probe_node(self.deck.node_name(name)?))
     }
 
@@ -302,8 +306,11 @@ fn rails(
             groups[group].rails.insert(node);
         }
     }
-    if nodes[0].is_some() && nodes[0] == nodes[1] {
-        return Err("supply rails must be distinct".into());
+    if let [Some(dd), Some(ss)] = nodes {
+        if dd == ss {
+            return Err("supply rails must be distinct".into());
+        }
+        groups[group].rail_returns.entry(dd).or_default().insert(ss);
     }
     Ok(nodes)
 }
@@ -329,6 +336,7 @@ fn declared_rails(groups: &mut [Island<'_>], map: &Map) -> Result<()> {
             return Err("supply rails must be distinct".into());
         }
         group.rails.extend([dd, ss]);
+        group.rail_returns.entry(dd).or_default().insert(ss);
     }
     for pair in &map.declared_rails {
         let pair = pair.each_ref().map(Option::as_ref);

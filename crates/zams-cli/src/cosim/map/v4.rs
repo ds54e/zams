@@ -3,7 +3,7 @@
 //! A snapshot becomes one FIND ... AT measurement per probe. A power domain
 //! declares a live supply rail, which must exist and cannot be driven by the
 //! DUT. Settings without an implementation are errors, never ignored.
-use super::{Json, Map, Result};
+use super::{Json, Map, Result, Snapshot};
 use crate::{
     cosim::{islands, NodeProbe},
     measure::Measure,
@@ -50,7 +50,7 @@ pub(super) fn snapshots(j: &mut Json<'_>) -> Result<Vec<SnapshotPoint>> {
     Ok(points)
 }
 
-pub(super) fn power_domains(j: &mut Json<'_>) -> Result<Vec<[Option<String>; 2]>> {
+pub(super) fn power_domains(j: &mut Json<'_>) -> Result<Vec<String>> {
     let power_domains = read(j, "/power_domains", map_v4::parse_power_domains)?;
     let map = MapV4 {
         schema_version: 4,
@@ -82,7 +82,7 @@ pub(super) fn power_domains(j: &mut Json<'_>) -> Result<Vec<[Option<String>; 2]>
                 domain.rail
             )));
         }
-        rails.push([Some(domain.rail), None]);
+        rails.push(domain.rail);
     }
     Ok(rails)
 }
@@ -91,9 +91,10 @@ impl Map {
     pub(super) fn add_snapshot_measures(
         &self,
         decks: &mut [(String, crate::cosim::LoadedDeck)],
-    ) -> Result<()> {
+    ) -> Result<Vec<Snapshot>> {
+        let mut snapshots = Vec::new();
         if self.snapshots.is_empty() {
-            return Ok(());
+            return Ok(snapshots);
         }
         // Typed drivers can add nodes, so probe the same netlist as the run.
         let nodes = decks
@@ -114,6 +115,15 @@ impl Map {
                     .collect()
             })
             .collect();
+        let mut next: Vec<_> = decks
+            .iter()
+            .map(|(_, deck)| {
+                deck.measures
+                    .iter()
+                    .filter(|m| m.analysis == "tran")
+                    .count()
+            })
+            .collect();
         let stop = decks.iter().find_map(|(_, deck)| deck.tran).map(|t| t.1);
         for (i, point) in self.snapshots.iter().enumerate() {
             if let Some(stop) = stop.filter(|&stop| point.t > stop) {
@@ -131,10 +141,18 @@ impl Map {
                         measure.name
                     )));
                 }
+                if !self.power_domains.is_empty() {
+                    snapshots.push(Snapshot {
+                        group: owner,
+                        reading: next[owner],
+                        time_s: point.t,
+                    });
+                    next[owner] += 1;
+                }
                 decks[owner].1.measures.push(measure);
             }
         }
-        Ok(())
+        Ok(snapshots)
     }
 }
 

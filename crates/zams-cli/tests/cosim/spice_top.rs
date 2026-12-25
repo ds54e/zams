@@ -244,7 +244,7 @@ fn matrix(case: Case, cut: u64) {
 
             // The first exchange after 19 ps captures the second trial.
             let image = format!("{tag}.ckpt");
-            let (_, stderr) =
+            let (saved, stderr) =
                 simulate(&format!("save-{tag}"), writer, &["--save-at", "19", &image]);
             // The analog phase starts at 20 ps and crosses the threshold just
             // afterward. The RTL transition lands directly on the 20 ps tick.
@@ -255,11 +255,15 @@ fn matrix(case: Case, cut: u64) {
             );
             let bytes = b.bytes(&image);
             assert!(bytes.starts_with(b"ZAMSCOSIMCKP4sync=vpi\n"));
-            // The image includes the worker budget but is backend independent.
+            // CKP4 records the producer even for a portable wire journal.
+            let (common, digest) = super::ckp4::common(&bytes, writer.0);
+            assert!(saved
+                .lines()
+                .any(|line| line.strip_prefix("branch.peer_sha256=") == Some(digest)));
             if let Some(expected) = &checkpoint {
-                assert!(&bytes == expected, "{tag}: checkpoint differs");
+                assert!(&common == expected, "{tag}: checkpoint differs");
             } else {
-                checkpoint = Some(bytes);
+                checkpoint = Some(common);
             }
 
             let reader = &peers[(i + 1) % peers.len()];

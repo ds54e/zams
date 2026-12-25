@@ -25,8 +25,15 @@ pub(crate) enum Kind {
 pub(crate) struct Port {
     pub direction: Direction,
     pub kind: Kind,
+    // Plain four-state terminals preserve X/Z. A bit, implicit pull
+    // (tri0/tri1) or user-defined net type cannot establish that property.
+    pub(super) plain_four_state: bool,
     /// Original [msb:lsb] in source order. Even [0:0] differs from a scalar.
     pub bounds: Option<(i128, i128)>,
+}
+
+pub(super) fn plain_four_state(ty: &[&str]) -> bool {
+    super::logic_kind(ty) && !ty.contains(&"bit")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,6 +93,7 @@ impl Inventory {
             name.to_owned(),
             Port {
                 direction: dir,
+                plain_four_state: kind == Kind::Logic && plain_four_state(base),
                 kind,
                 bounds,
             },
@@ -232,6 +240,7 @@ mod tests {
                 inventory.ports[name],
                 Port {
                     direction,
+                    plain_four_state: kind == Logic,
                     kind,
                     bounds
                 },
