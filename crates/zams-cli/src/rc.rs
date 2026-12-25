@@ -8,6 +8,7 @@ pub(crate) mod stitch;
 pub(crate) use pins::PinBindings;
 mod provenance;
 mod reduction;
+mod rom;
 pub(crate) use provenance::{Selection, WireMap};
 
 use crate::{expr::scalar, Result};
@@ -52,6 +53,7 @@ enum Import<'a> {
     Sensitivity,
     Wire,
     Inspect,
+    Rom,
     Reduce(Option<&'a str>),
 }
 
@@ -393,9 +395,12 @@ impl Network {
     }
     fn read_with_return(path: &Path, import: Import<'_>, driven: Option<&str>) -> Result<Self> {
         let reduction = matches!(import, Import::Reduce(_));
-        if reduction && path.metadata()?.len() > 1 << 30 {
+        let rom = matches!(import, Import::Rom);
+        let export = reduction || rom;
+        let method = if rom { "ROM" } else { "TICER" };
+        if export && path.metadata()?.len() > 1 << 30 {
             return Err(format!(
-                "{}:1: TICER extraction exceeds input memory budget",
+                "{}:1: {method} extraction exceeds input memory budget",
                 path.display()
             )
             .into());
@@ -428,23 +433,20 @@ impl Network {
             // Bound a single allocation before parsing or expanding a name-map
             // reference. Normal import retains its streaming behavior.
             let len = reader
-                .read_line(
-                    &mut line,
-                    if reduction { 1024 * 1024 + 1 } else { u64::MAX },
-                )
+                .read_line(&mut line, if export { 1024 * 1024 + 1 } else { u64::MAX })
                 .map_err(|e| format!("{}:{}: {e}", path.display(), count + 1))?;
             if len == 0 {
                 break;
             }
             count += 1;
-            if reduction && len > 1024 * 1024 {
+            if export && len > 1024 * 1024 {
                 return Err(format!(
-                    "{}:{count}: TICER input line exceeds memory budget",
+                    "{}:{count}: {method} input line exceeds memory budget",
                     path.display()
                 )
                 .into());
             }
-            if reduction
+            if export
                 && (net.name_bytes > 1 << 30
                     || net.names.len()
                         + formals.len()
@@ -459,7 +461,7 @@ impl Network {
                         > zams_solve::ticer::MAX_RECORDS)
             {
                 return Err(format!(
-                    "{}:{count}: TICER extraction exceeds graph memory budget",
+                    "{}:{count}: {method} extraction exceeds graph memory budget",
                     path.display()
                 )
                 .into());
@@ -478,14 +480,14 @@ impl Network {
             // A SPICE file may have a free-text title. Keep headerless
             // cards, directives and DSPF annotations on the first line.
             if count == 1
-                && matches!(import, Import::Inspect | Import::Reduce(_))
+                && (export || matches!(import, Import::Inspect))
                 && path.extension().is_some_and(|ext| {
                     ["sp", "spi", "spice", "cir", "ckt"]
                         .iter()
                         .any(|x| ext.eq_ignore_ascii_case(x))
                 })
             {
-                match spice_first_line(s) {
+                match spice_first_line(s, rom) {
                     FirstLine::Title => continue,
                     FirstLine::Ambiguous => {
                         possible_title = Some(s.to_owned());
@@ -572,7 +574,9 @@ impl Network {
                 continue;
             }
             // Ground is file-wide, even between two ignored device cards.
-            if instances && !cmd.eq_ignore_ascii_case("*|GROUND_NET") {
+            // Standalone ROMs have no host supplying omitted devices. Parse
+            // every instance here, including RC, and reject non-RC cards.
+            if instances && !rom && !cmd.eq_ignore_ascii_case("*|GROUND_NET") {
                 if !["*|NET", ".ends", ".subckt"]
                     .iter()
                     .any(|tag| cmd.eq_ignore_ascii_case(tag))
@@ -704,7 +708,7 @@ impl Network {
             net.ports
                 .extend(net.boundary_shorts.iter().flat_map(|&(p, n)| [p, n]));
         }
-        if !reduction
+        if !export
             && (lexer.escaped
                 || !net.pins.is_empty()
                 || !net.hierarchical_owners.is_empty()
@@ -712,7 +716,7 @@ impl Network {
         {
             net.map_pin_names()?;
         }
-        if !reduction && !net.pins.is_empty() {
+        if !export && !net.pins.is_empty() {
             net.index_detached_roots();
         }
         if let Some(mut map) = net.wires.take() {
@@ -955,12 +959,23 @@ enum FirstLine {
 
 // Keep expressions and unsupported devices on the ordinary parser's
 // diagnostic path. The RC reader evaluates only literal scalar values.
-fn spice_first_line(line: &str) -> FirstLine {
+fn spice_first_line(line: &str, rom: bool) -> FirstLine {
+    let mut fields = line.split_whitespace();
+    let name = fields.next().unwrap_or_default();
+    if rom && name.eq_ignore_ascii_case(".title") {
+        return FirstLine::Title;
+    }
     if line.starts_with(['*', '.', '/', '+']) {
         return FirstLine::Card;
     }
-    let mut fields = line.split_whitespace();
-    let name = fields.next().unwrap_or_default();
+    // Export must never discard a possible device as prose. A source
+    // can omit its value, and a MOS card can consist entirely of words.
+    if rom
+        && name.starts_with(['v', 'V', 'i', 'I'])
+        && (fields.clone().nth(1).is_some() || line.contains('('))
+    {
+        return FirstLine::Card;
+    }
     let (Some(p), Some(n), Some(value)) = (fields.next(), fields.next(), fields.next()) else {
         return if name.starts_with(['x', 'X'])
             || name
@@ -972,6 +987,9 @@ fn spice_first_line(line: &str) -> FirstLine {
             FirstLine::Title
         };
     };
+    if rom && name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return FirstLine::Card;
+    }
     // A device initial alone is weak evidence. Plain words can also
     // be node and parameter names, so check the apparent terminals against
     // the rest of the deck. Numeric and expression values stay on line one.

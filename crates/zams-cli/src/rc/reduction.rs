@@ -12,7 +12,7 @@ use zams_solve::ticer::{reduce, Branch, Edge, Verification};
 const INLINE_REDUCTION_RTOL: f64 = 1e-4;
 
 const HELP: &str = "Usage: zams pdk rc --netlist FILE.dspf|FILE.spef [--reduce OUT.dspf [OPTIONS]]
-Without --reduce, report node, resistor and capacitor counts.
+Without --reduce or --subckt-out, report node, resistor and capacitor counts.
 
   --reduce FILE.dspf  Write a port-preserving reduced extraction
   --ports A,B,...     Additional terminals to preserve (required for unannotated RC)
@@ -229,39 +229,43 @@ impl BranchId {
 }
 
 impl Network {
+    pub(super) fn reduction_port(&self, name: &str) -> Result<u32> {
+        let name = if name.eq_ignore_ascii_case("gnd") && !self.names.contains_key("gnd") {
+            "0"
+        } else {
+            name
+        };
+        // Accept the escaped extraction key or a flat SPICE spelling
+        // when the corresponding hierarchy does not exist.
+        let key = name.to_ascii_lowercase();
+        let id = self
+            .names
+            .get(&key)
+            .or_else(|| {
+                let divider = self.divider.unwrap_or('/');
+                let literal = if key.contains('\\') {
+                    super::dspf_record(&key, &mut None, 0, divider, None).into_owned()
+                } else {
+                    key.chars()
+                        .map(|c| super::protected(c, divider).unwrap_or(c))
+                        .collect()
+                };
+                self.names.get(&literal)
+            })
+            .ok_or_else(|| format!("--ports: unknown reduction port {name}"))?;
+        Ok(Self::canonical_node(&self.aliases)(*id))
+    }
+
     pub(super) fn add_reduction_ports(&mut self, ports: &str) -> Result<()> {
         let mut exported: std::collections::BTreeSet<_> =
             self.formal_ports.iter().flatten().copied().collect();
         for name in ports.split(',') {
             let name = name.trim();
-            let name = if name.eq_ignore_ascii_case("gnd") && !self.names.contains_key("gnd") {
-                "0"
-            } else {
-                name
-            };
-            // Accept the escaped extraction key or a flat SPICE spelling
-            // when the corresponding hierarchy does not exist.
-            let key = name.to_ascii_lowercase();
-            let id = self
-                .names
-                .get(&key)
-                .or_else(|| {
-                    let divider = self.divider.unwrap_or('/');
-                    let literal = if key.contains('\\') {
-                        super::dspf_record(&key, &mut None, 0, divider, None).into_owned()
-                    } else {
-                        key.chars()
-                            .map(|c| super::protected(c, divider).unwrap_or(c))
-                            .collect()
-                    };
-                    self.names.get(&literal)
-                })
-                .ok_or_else(|| format!("--ports: unknown reduction port {name}"))?;
-            let id = self.aliases.get(id).unwrap_or(id);
-            self.ports.insert(*id);
+            let id = self.reduction_port(name)?;
+            self.ports.insert(id);
             if let Some(formals) = &mut self.formal_ports {
-                if exported.insert(*id) {
-                    formals.push(*id);
+                if exported.insert(id) {
+                    formals.push(id);
                 }
             }
         }
@@ -490,6 +494,12 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 }
 
 fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
+    // Independent ROM columns and frequency points each use one solver
+    // worker. As in study rfic, record that count even on input errors.
+    let rom = args.iter().any(|a| a == "--subckt-out");
+    if rom && crate::outcome::json() {
+        crate::outcome::report().threads = Some(1);
+    }
     let Some(flags) = parse_flags(
         args,
         &[
@@ -499,16 +509,31 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
             "--fmax",
             "--rtol",
             "--threads",
+            "--subckt-out",
+            "--touchstone-out",
+            "--order",
+            "--name",
+            "--z0",
         ],
     )?
     else {
-        writeln!(report, "{HELP}")?;
+        writeln!(report, "{HELP}\n\n{}", super::rom::HELP)?;
         return Ok(());
     };
     let path = Path::new(flags.get("--netlist").ok_or("missing --netlist")?);
-    let Some(dest) = flags.get("--reduce") else {
+    if rom && flags.contains_key("--reduce") {
+        return Err("--subckt-out and --reduce are mutually exclusive".into());
+    }
+    if !rom {
+        for flag in ["--touchstone-out", "--order", "--name", "--z0"] {
+            if flags.contains_key(flag) {
+                return Err(format!("{flag} requires --subckt-out").into());
+            }
+        }
+    }
+    if !rom && !flags.contains_key("--reduce") {
         if let Some(option) = flags.keys().find(|key| *key != "--netlist") {
-            return Err(format!("{option} requires --reduce").into());
+            return Err(format!("{option} requires --reduce or --subckt-out").into());
         }
         let n = Network::read(path, Import::Inspect).map_err(crate::outcome::input)?;
         // Aliases retain their spelling for lookup, but share an electrical node.
@@ -523,9 +548,15 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
         return Ok(());
     };
     let rtol = match flags.get("--rtol") {
+        None if rom => 1e-4,
         None => 0.01,
         Some(raw) => {
             let value = scalar(raw).map_err(|e| format!("--rtol: {e}"))?;
+            if rom && !(value > 0. && value < 1.) {
+                return Err(
+                    format!("--rtol requires 0 < rtol < 1 for RC export, got {raw}").into(),
+                );
+            }
             if value < 0. {
                 return Err(
                     format!("--rtol requires a finite, nonnegative tolerance, got {raw}").into(),
@@ -561,7 +592,10 @@ fn run_to(args: Vec<String>, mut report: impl Write) -> Result<()> {
     if ports.is_some_and(|s| s.split(',').any(|name| name.trim().is_empty())) {
         return Err("--ports requires a comma-separated list of nonempty names".into());
     }
-    let dest = output_path(Path::new(dest))?;
+    if rom {
+        return super::rom::run(&flags, path, fmax, rtol, threads, report);
+    }
+    let dest = output_path(Path::new(&flags["--reduce"]))?;
     if dest
         == path
             .canonicalize()
