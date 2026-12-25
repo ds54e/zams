@@ -243,6 +243,19 @@ pub(super) fn mixed_dc_axes(fields: &[&str]) -> bool {
             || (resistor(fields[0]) && source(fields[4])))
 }
 
+impl Cards {
+    // Generated deck-wide directives belong to the base inherited by every
+    // case. Keep their order, including outer before inner sweep axes.
+    pub(crate) fn insert_base(&mut self, line: SpiceLine) {
+        let end = self
+            .lines
+            .iter()
+            .position(|l| split(&l.text).0.eq_ignore_ascii_case(".alter"))
+            .unwrap_or(self.lines.len());
+        self.lines.insert(end, line);
+    }
+}
+
 // Select active cards before lowering a sweep. Keep the order across
 // conditional sections and includes, including repeated analyses.
 pub(super) fn selected_dc(cards: &Cards, seed: u64) -> Result<Vec<SpiceLine>> {
@@ -2814,6 +2827,25 @@ impl<'a> Template<'a> {
                     root.step_parameters.insert("temp".into());
                 }
                 axes.push(&rebuild_axis);
+            }
+        }
+        // Batch lowering keeps the .dc card for plot metadata. Its matching
+        // .step must vary fastest, even after merging .alter and --set axes.
+        if cards.invocation.sequential && cards.analysis.as_deref() == Some("dc") {
+            if let Some(inner) = root.lines.iter().chain(&root.changes).find_map(|line| {
+                let (cmd, args) = split(&line.text);
+                let name = split(args).0;
+                (cmd.eq_ignore_ascii_case(".dc")
+                    && (name.eq_ignore_ascii_case("temp") || name.starts_with(['r', 'R'])))
+                .then_some(name)
+            }) {
+                if let Some(i) = axes.iter().position(|line| {
+                    let (cmd, args) = split(&line.text);
+                    cmd.eq_ignore_ascii_case(".step")
+                        && step_name(args).is_some_and(|s| s.eq_ignore_ascii_case(inner))
+                }) {
+                    axes[i..].rotate_left(1);
+                }
             }
         }
         let sources = Sources::new(axes.iter().map(|l| l.text.as_str()), cards);

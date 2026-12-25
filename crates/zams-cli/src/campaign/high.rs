@@ -151,10 +151,10 @@ impl Point<'_> {
             _ => return Err("use paired AC".into()),
         };
         let ledger = sampling.inject(x);
-        let elaborate = |l: &DrawLedger| self.plan.latent_trial(self.index, l);
+        let elaborate = |l: &DrawLedger| self.plan.latent_trial(self.probe_index, l);
         let mut deck = elaborate(&ledger)?;
         let mut table = Table {
-            run: self.index,
+            run: self.probe_index,
             campaign_gradient: Some(Vec::new()),
             ..Default::default()
         };
@@ -185,10 +185,10 @@ impl Point<'_> {
     ) -> Result<Trial> {
         let ledger = sampling.inject(x);
         let deck = self.plan.latent_trial(self.index, &ledger)?;
+        let trial = self.evaluate(deck, run, metrics, Some(&ledger))?;
         if ledger.sites() != sampling.sites {
             return Err("draw changed active sites or correlation".into());
         }
-        let trial = self.evaluate(deck, run, metrics)?;
         if trial
             .metric_bits
             .iter()

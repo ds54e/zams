@@ -289,13 +289,17 @@ pub(super) fn run(
         if let Some((left, right)) = pending {
             reading.record_segment(left, right);
         }
-        let (name, value) = reading.finish()?;
+        let result = reading.finish();
+        let value = result
+            .as_ref()
+            .map_or_else(|_| "null".into(), |(_, v)| format!("{v:.17e}"));
         writeln!(
             crate::outcome::stdout(),
-            "{{{}\"measurements\":{{{}:{value:.17e}}}}}",
+            "{{{}\"measurements\":{{{}:{value}}}}}",
             crate::JSON_V1_PREFIX,
-            quoted(name)
+            quoted(&m.name)
         )?;
+        result.map_err(|e| crate::Exit::Inconclusive.error(e))?;
     } else if command == "linearity" || command == "fft" && flags.contains_key("--bin") {
         adc::run(command, flags, &mut r, rows, inputs)?;
     } else if command == "fft" {

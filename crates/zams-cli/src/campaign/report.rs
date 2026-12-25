@@ -36,13 +36,7 @@ fn ranking(
         return Ok(Ranking::unranked("no matching measurement adjoint"));
     }
     let ledger = DrawLedger::default();
-    // Probes report the last bias, including axes rebuilt by the front end.
-    let index = point
-        .plan
-        .template
-        .dc_curve(point.index)?
-        .map_or(point.index, |(_, range)| range.end - 1);
-    let elaborate = |side: &DrawLedger| point.plan.frozen_trial(index, side);
+    let elaborate = |side: &DrawLedger| point.plan.frozen_trial(point.probe_index, side);
     let mut deck = elaborate(&ledger)?;
     let spec = RankSpec {
         spec_name: name.into(),
@@ -51,7 +45,7 @@ fn ranking(
         n_runs: n as u64,
     };
     let mut table = Table {
-        run: point.index,
+        run: point.probe_index,
         campaign_rank: Some((spec, None)),
         ..Default::default()
     };
@@ -129,6 +123,7 @@ struct Samples {
     unknown: u64,
     trials: u64,
     failed: u64,
+    unresolved: u64,
     passed: u64,
     specs: Vec<u64>,
     columns: Vec<Vec<f64>>,
@@ -141,6 +136,7 @@ impl Samples {
             unknown: 0,
             trials: 0,
             failed: 0,
+            unresolved: 0,
             passed: 0,
             specs: vec![0; specs],
             columns: vec![Vec::new(); width],
@@ -159,6 +155,13 @@ impl Samples {
             if trial.metric_bits.is_empty() {
                 return;
             }
+        } else if trial
+            .metric_bits
+            .iter()
+            .any(|&v| !f64::from_bits(v).is_finite())
+        {
+            // Count a trial only once, retaining its other finite metrics.
+            self.unresolved += 1;
         }
         let mut joint = trial.status == TrialStatus::Ok;
         for (limit, passed) in limits.iter().zip(&mut self.specs) {
@@ -209,8 +212,8 @@ impl Samples {
         let violations = self.assertions - self.unknown;
         write!(
             json,
-            r#""assertion_failures":{violations},"assertion_unknown":{},"#,
-            self.unknown
+            r#""assertion_failures":{violations},"assertion_unknown":{},"unresolved":{},"#,
+            self.unknown, self.unresolved
         )
         .unwrap();
         let specs = self
@@ -269,7 +272,7 @@ impl Samples {
                 }
             }
             json.push('}');
-            writeln!(csv, ",{violations},{}", self.unknown).unwrap();
+            writeln!(csv, ",{violations},{},{}", self.unknown, self.unresolved).unwrap();
         }
         Ok(format!("{{{json}]}}"))
     }
@@ -293,7 +296,7 @@ pub(super) fn render(
     if top.is_some() {
         csv.push_str(",ranking");
     }
-    csv.push_str(",assertion_failures,assertion_unknown\n");
+    csv.push_str(",assertion_failures,assertion_unknown,unresolved\n");
     let specs = crate::quoted_list(specs);
     let mut json = format!(
         r#"{{"schema_version":1,"schema":"zams.campaign/1","analysis":{},"seed":{},"variation":{},"runs":{runs},"specs":[{specs}],"points":["#,
@@ -320,6 +323,19 @@ pub(super) fn render(
             overall.record(row.trial, limits);
         }
         solver_failures(i, local.failed, runs);
+        if local.unresolved != 0 {
+            use crate::{outcome, Exit};
+            let reason = format!(
+                "point {i}: unresolved measurements in {} of {runs} trials",
+                local.unresolved
+            );
+            let _ = writeln!(std::io::stderr(), "{reason}");
+            let mut check =
+                outcome::Check::new("unresolved measurements", "measurement", Exit::Inconclusive);
+            check.point = Some(i);
+            check.reason = Some(reason);
+            outcome::check(check);
+        }
         // Sequential campaigns already emitted a confidence-bound verdict.
         // Zero observed passes alone cannot decide unresolved trials.
         if !fp.settings.contains_key("min_yield")

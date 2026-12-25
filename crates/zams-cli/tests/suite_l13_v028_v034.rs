@@ -58,6 +58,9 @@ mod v0340_check_si_unit;
 #[path = "suite_l13_v028_v034/v034_highsigma_aging.rs"]
 mod v034_highsigma_aging;
 
+#[path = "suite_l13_v028_v034/v0350_cli_studies.rs"]
+mod v0350_cli_studies;
+
 #[path = "suite_l13_v028_v034/v0350_error_bars_mapv4.rs"]
 mod v0350_error_bars_mapv4;
 

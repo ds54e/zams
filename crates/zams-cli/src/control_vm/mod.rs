@@ -4,6 +4,7 @@ mod expr;
 mod flow;
 mod output;
 use super::*;
+use crate::measure::MeasOutcome;
 use expr::Vector;
 pub(crate) use expr::{check_expression, check_vector_list};
 pub(crate) use flow::alter_args;
@@ -30,6 +31,10 @@ struct Data {
     run: usize,
     output: usize,
     vars: BTreeMap<String, Vector>,
+    // Key by the whole command body. Repeated names can request different
+    // thresholds or windows, even on the same plot.
+    tran_measures: BTreeMap<String, MeasOutcome>,
+    unresolved: BTreeSet<String>,
     scale: Rc<Scale>,
     params: BTreeMap<String, f64>,
     saved: Vec<String>,
@@ -96,6 +101,7 @@ pub(super) struct State {
     append: bool,
     wr: raw::Wrdata,
     devices: BTreeSet<String>,
+    tran_commands: BTreeSet<String>,
 }
 
 impl Data {
@@ -256,6 +262,8 @@ impl Data {
 
     fn integrated_noise(&self) -> Self {
         Self {
+            tran_measures: BTreeMap::new(),
+            unresolved: BTreeSet::new(),
             restricted_saves: false,
             run: self.run,
             output: self.output,
@@ -286,8 +294,16 @@ impl State {
         // Device asks need a live bias solution. Bind them before the
         // solver drops the circuit, using the same sampler as .save.
         let mut devices = BTreeSet::new();
+        let mut tran_commands = BTreeSet::new();
         for (_, text) in program {
-            let cmd = cards::split(text).0.to_ascii_lowercase();
+            let (cmd, args) = cards::split(text);
+            let cmd = cmd.to_ascii_lowercase();
+            if matches!(cmd.as_str(), "meas" | "measure") {
+                let (analysis, body) = cards::split(args);
+                if analysis.eq_ignore_ascii_case("tran") {
+                    tran_commands.insert(body.to_owned());
+                }
+            }
             if !matches!(
                 cmd.as_str(),
                 "print"
@@ -338,8 +354,52 @@ impl State {
             append: false,
             wr: Default::default(),
             devices,
+            tran_commands,
         }
     }
+
+    pub(super) fn prepare_tran(
+        &mut self,
+        deck: &mut LoadedDeck,
+        c: &Circuit,
+    ) -> Result<Vec<String>> {
+        let mut pending = Vec::new();
+        for body in &self.tran_commands {
+            // Only native probes that bind on this circuit can be measured
+            // live. A later command may instead use a let vector, a different
+            // plot, or a scalar that does not exist until after the solve.
+            let Ok(body) = self.expand(body) else {
+                continue;
+            };
+            let Ok(mut spec) = measure::Measure::parse(
+                &format!("tran {body}"),
+                str::to_ascii_lowercase,
+                str::to_ascii_lowercase,
+                |s| {
+                    crate::front::measurement_value(
+                        s,
+                        &deck.parameters,
+                        None,
+                        crate::expr::measurement_scalar,
+                    )
+                },
+            ) else {
+                continue;
+            };
+            if spec.signals().iter().all(Option::is_none)
+                || spec.bind_names(deck).is_err()
+                || spec.start(c).is_err()
+            {
+                continue;
+            }
+            self.budget.reserve(0, 1, body.len())?;
+            spec.default_tran_start(deck.tran_start);
+            deck.measures.push(spec);
+            pending.push(body);
+        }
+        Ok(pending)
+    }
+
     pub(super) fn reserve_plots(&mut self, plots: &[Plot], deck: &LoadedDeck) -> Result<()> {
         // Bound the entire print grid before the first timestep.
         let mut samples = deck.parameters.len();
@@ -373,7 +433,7 @@ impl State {
                 cards,
                 &BTreeMap::from([("--temp".into(), temp.to_string())]),
             )?,
-            Some(Temperature::Option(line)) => cards.lines.push(line.clone()),
+            Some(Temperature::Option(line)) => cards.insert_base(line.clone()),
             None => (),
         }
         Ok(())
@@ -440,14 +500,14 @@ impl State {
             .unwrap_or_else(|| vec![selected.to_owned()])
     }
 
-    pub(super) fn store(
+    pub(super) fn store<'a>(
         &mut self,
         plot: Plot,
         deck: &LoadedDeck,
         run: &Run,
-        index: usize,
-        output: usize,
+        (index, output): (usize, usize),
         selected: Vec<String>,
+        pending: impl Iterator<Item = (String, &'a measure::Reading<'a>)>,
     ) {
         let kind = run.analysis;
         let count = self.counts.entry(kind.into()).or_default();
@@ -457,6 +517,15 @@ impl State {
             restricted_saves: deck.saves.requested() && !deck.saves.has_wildcards(),
             run: index,
             output,
+            tran_measures: pending
+                .map(|(body, reading)| {
+                    let outcome = match reading.finish() {
+                        Ok((_, x)) => MeasOutcome::Resolved(x),
+                        Err(e) => MeasOutcome::Unresolved(e.to_string()),
+                    };
+                    (body, outcome)
+                })
+                .collect(),
             ..Default::default()
         };
         let axes = plot.axes().len();
@@ -549,6 +618,7 @@ impl State {
             *target.data.get_mut(i).ok_or("invalid vector index")? = *value;
             target.complex |= v.complex;
         } else {
+            p.unresolved.remove(key);
             p.vars.insert(key.into(), v);
         }
         Ok(())
@@ -694,7 +764,9 @@ impl State {
         let saved = self.current.clone();
         for name in self.sweep_plots(&selected) {
             self.current = name;
-            let (key, x) = self.measure_current(body, report)?;
+            let Some((key, x)) = self.measure_current(body, report)? else {
+                continue;
+            };
             self.assign(&key, Vector::scalar(x))?;
             if self.current == selected && selected != saved {
                 self.current.clone_from(&saved);
@@ -705,7 +777,11 @@ impl State {
         Ok(())
     }
 
-    fn measure_current(&mut self, body: &str, report: &mut Report) -> Result<(String, f64)> {
+    fn measure_current(
+        &mut self,
+        body: &str,
+        report: &mut Report,
+    ) -> Result<Option<(String, f64)>> {
         let p = &self.plots[&self.current];
         let kind = report.runs[p.run].analysis;
         let mode = if matches!(kind, "op" | "noise") {
@@ -713,11 +789,60 @@ impl State {
         } else {
             kind
         };
-        let mut spec = measure::Measure::control(&format!("{mode} {body}"), |s| self.scalar(s))?;
+        let mut spec = measure::Measure::control(&format!("{mode} {body}"), |s| {
+            // A PARAM depending on a missing result is itself unresolved.
+            // Keep this local to the plot without creating a printable vector.
+            if p.unresolved.contains(&s.to_ascii_lowercase()) {
+                Ok(f64::NAN)
+            } else {
+                self.scalar(s)
+            }
+        })?;
         if self.radians {
             spec.phase_radians()
         }
-        let x = spec.on_vectors(&p.scale.axis, |key, phase| {
+        let vectors;
+        let outcome = if let Some(native) = p.tran_measures.get(body) {
+            // Explicit saves still restrict control commands, including
+            // those whose readings were collected during the solve.
+            if p.restricted_saves {
+                for signal in spec.signals().into_iter().flatten() {
+                    if let crate::deck::Probe::Voltage(key) = &signal.probe {
+                        self.eval(key)?;
+                    }
+                }
+            }
+            native
+        } else {
+            vectors = self.measure_vectors(p, &spec)?;
+            &vectors
+        };
+        let measurements = &mut report.runs[p.run].measurements;
+        match outcome {
+            MeasOutcome::Resolved(x) => {
+                measurements.add(spec.name.clone(), *x);
+                Ok(Some((spec.name, *x)))
+            }
+            MeasOutcome::Unresolved(reason) => {
+                report
+                    .diagnostics
+                    .push(format!("{}: {reason}", self.current));
+                self.plots
+                    .get_mut(&self.current)
+                    .unwrap()
+                    .unresolved
+                    .insert(spec.name.clone());
+                // Replay with no bound nodes or samples publishes an empty
+                // scalar slot. Keep the actual solver or vector diagnostic.
+                spec.analysis = "dc".into();
+                measurements.record(&measure::replay_dc(&[spec], &[])?);
+                Ok(None)
+            }
+        }
+    }
+
+    fn measure_vectors(&self, p: &Data, spec: &measure::Measure) -> Result<MeasOutcome> {
+        let result = spec.on_vectors(&p.scale.axis, |key, phase| {
             let v = self.eval(key)?;
             v.check_scale(&p.scale)?;
             Ok(v.data
@@ -730,9 +855,18 @@ impl State {
                     }
                 })
                 .collect())
-        })?;
-        report.runs[p.run].measurements.add(spec.name.clone(), x);
-        Ok((spec.name, x))
+        });
+        match result {
+            Ok(x) => Ok(MeasOutcome::Resolved(x)),
+            Err(e) => {
+                let message = e.to_string();
+                if message.starts_with(&format!("measurement {} did not resolve", spec.name)) {
+                    Ok(MeasOutcome::Unresolved(message))
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
 
     fn set_plot(&mut self, args: &str) -> Result<()> {

@@ -669,7 +669,10 @@ pub(super) fn run(
                     if analysis == "dc" {
                         die.set_dc_start().map_err(TrialInputError)?;
                     }
-                    let (c, bias) = template.build(&die, unswept(&die))?;
+                    // A rebuilt curve reserves the bias override for --source
+                    // at every sample. Bake parameter draws into its first circuit.
+                    let (c, bias) =
+                        template.build(&die, unswept(&die) && request.rebuilt.is_none())?;
                     Ok((Some(die), c, bias))
                 };
                 let result = match build() {
@@ -688,7 +691,14 @@ pub(super) fn run(
                                 } else {
                                     bias
                                 };
-                                request.solve(die, c, bound, i, bias, &mut batch.counters)
+                                request.solve(
+                                    die,
+                                    c,
+                                    bound,
+                                    i,
+                                    bias.map(scalar::TrialOverride::Source),
+                                    &mut batch.counters,
+                                )
                             }
                             Err(e) if plan.resample_params => {
                                 batch.binding_error = true;

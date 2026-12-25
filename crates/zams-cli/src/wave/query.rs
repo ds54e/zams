@@ -140,9 +140,9 @@ fn columns(r: &Recording, probes: Option<&String>) -> Result<Vec<usize>> {
         .collect()
 }
 
-struct Window {
-    start: Option<f64>,
-    end: Option<f64>,
+pub(super) struct Window {
+    pub(super) start: Option<f64>,
+    pub(super) end: Option<f64>,
 }
 impl Window {
     // Without an event log XWF2 has no tick metadata. Accept the recorder's
@@ -178,7 +178,7 @@ impl Window {
         })
     }
 
-    fn sampled_rows(&self, r: &mut Recording, run: u64) -> Result<Range<u64>> {
+    pub(super) fn sampled_rows(&self, r: &mut Recording, run: u64) -> Result<Range<u64>> {
         self.sampled_window(r, run)?.rows(r, run)
     }
 
@@ -874,7 +874,7 @@ fn raw_header(
     }
     // Only the run index validated by the reader contributes to the title.
     // Use the same selection for the header and the streamed binary rows.
-    let rows = window.rows(r, run)?;
+    let rows = window.sampled_rows(r, run)?;
     let (count, bytes) = raw_counts(&rows, variables.len())?;
     writeln!(
         w,
