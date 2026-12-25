@@ -3007,7 +3007,8 @@ impl ReducedScratch {
     fn take_tangent(&mut self, arenas: &Arenas) -> Option<TangentStamp> {
         let generation = self.tangent_generation.take();
         arenas.tangent_at.filter(|stamp| {
-            generation == Some(arenas.generation)
+            stamp.source != TangentSource::FrozenEndpoint
+                && generation == Some(arenas.generation)
                 && stamp.key[0] == arenas.stage.get()
                 && arenas
                     .strict_revoked
@@ -3026,7 +3027,7 @@ impl ReducedScratch {
         // so an immediate Newton retry can still use the untouched lanes.
         let retained = self
             .take_tangent(&arenas)
-            .filter(|s| s.stationary_only && Some(s.key) == self.probe_key);
+            .filter(|s| s.source == TangentSource::PartialProbe && Some(s.key) == self.probe_key);
         arenas.invalidate_history()?;
         let jobs = arenas
             .devices
@@ -4201,7 +4202,7 @@ impl ReducedDevicePlan {
                                     entries,
                                     arena.state_slice(),
                                     &mut d.local,
-                                    request.stationary_tangent,
+                                    request.tangent_source == TangentSource::PartialProbe,
                                 )
                             })
                     {
@@ -4869,7 +4870,7 @@ impl ReducedDevicePlan {
             gmin: step.gmin,
             mode,
             need_jacobian,
-            stationary_tangent: live.is_some_and(|s| s.stationary_only),
+            tangent_source: live.map_or(TangentSource::Newton, |s| s.source),
             affine_stamp: false,
             combined: None,
         };
@@ -5081,10 +5082,15 @@ impl ReducedDevicePlan {
         }
         let status = scratch.fold_summaries(latent_bound.unwrap_or(f64::INFINITY));
         if !need_jacobian {
-            // A partial probe previously forced a native refresh. Only allow
-            // exact replays on surviving lanes until the next full stamp.
+            // Native misses retired their own split stamps in evaluate_chunk.
+            // Keep the original x0 through a chain of predictions. A Newton
+            // retry after a partial probe still requires exact stationary hits.
             if let Some(mut stamp) = live.filter(|_| probe.is_some() && hits != 0) {
-                stamp.stationary_only |= hits != self.devices.len() as u64;
+                if hits != self.devices.len() as u64 {
+                    stamp.source = TangentSource::PartialProbe;
+                } else if stamp.source == TangentSource::Newton {
+                    stamp.source = TangentSource::Probe;
+                }
                 arenas.record_newton(step.t, step.gmin);
                 arenas.tangent_at = Some(stamp);
                 scratch.tangent_generation = Some(arenas.generation);
@@ -5096,7 +5102,7 @@ impl ReducedDevicePlan {
             arenas.record_newton(step.t, step.gmin);
             arenas.tangent_at = tangent.map(|_| TangentStamp {
                 key,
-                stationary_only: false,
+                source: TangentSource::Newton,
             });
             scratch.tangent_generation = tangent.map(|_| arenas.generation);
         }
@@ -6041,9 +6047,24 @@ impl Arenas {
 
     pub(super) fn native_snapshot(&mut self) -> NativeImage {
         let _timer = crate::profiling::Other::SnapshotRestore.enter();
-        if self.tangent_at.take().is_some() {
-            self.newton_at = None;
-        }
+        // try_frozen_endpoint saves rollback state between the probe and its
+        // absolute SAMPLE. Taking that image does not advance any limiter.
+        // Detach the witness while copying (the serial path calls snapshots)
+        // and restrict it to that one SAMPLE. Restoring still invalidates it.
+        let endpoint = self.tangent_at.take().and_then(|mut stamp| {
+            if matches!(
+                stamp.source,
+                TangentSource::Probe | TangentSource::PartialProbe
+            ) && stamp.key[0] == self.stage.get()
+                && self.newton_at.is_some()
+            {
+                stamp.source = TangentSource::FrozenEndpoint;
+                Some(stamp)
+            } else {
+                self.newton_at = None;
+                None
+            }
+        });
         self.images.swap(0, 1);
         let mut image = self.images[0].take();
         if let Some(slots) = image.as_mut().and_then(Arc::get_mut) {
@@ -6056,6 +6077,7 @@ impl Arenas {
             image = Some(slots.into());
         }
         self.images[0] = image.clone();
+        self.tangent_at = endpoint;
         image.unwrap()
     }
     pub(super) fn restore(&mut self, images: &[ArenaImage]) -> Result<()> {
@@ -6897,10 +6919,18 @@ fn sample_radius(mx: bool) -> f64 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TangentSource {
+    Newton,
+    Probe,
+    PartialProbe,
+    FrozenEndpoint,
+}
+
 #[derive(Clone, Copy)]
 struct TangentStamp {
     key: [u64; 4],
-    stationary_only: bool,
+    source: TangentSource,
 }
 
 #[derive(Clone, Copy)]
@@ -7460,7 +7490,7 @@ struct DeviceEvaluation<'a> {
     gmin: f64,
     mode: EvalMode,
     need_jacobian: bool,
-    stationary_tangent: bool,
+    tangent_source: TangentSource,
     affine_stamp: bool,
     combined: Option<f64>,
 }
@@ -7515,9 +7545,15 @@ impl DeviceEvaluation<'_> {
         arena: &OsdiArena,
         d: &mut Instance,
     ) -> Option<(&'a LocalTangent, bool)> {
-        d.retain_sample = true;
+        // A non-TRAL frozen endpoint consumes the ordinary scatter directly.
+        // Only a regrouped sample needs a second copy of every local row.
+        d.retain_sample =
+            self.trial.is_some() || self.tangent_source != TangentSource::FrozenEndpoint;
         let slot = device.as_mut()?;
-        if !slot.reusable {
+        if !slot.reusable
+            || d.init_on_wake
+            || (self.tangent_source == TangentSource::FrozenEndpoint && arena.state_slice()[3] < 0.)
+        {
             return None;
         }
         let anchor = slot.tangent.as_mut()?;
@@ -7527,7 +7563,7 @@ impl DeviceEvaluation<'_> {
             &slot.entries,
             arena.state_slice(),
             &mut d.local,
-            self.stationary_tangent,
+            self.tangent_source == TangentSource::PartialProbe,
         ) {
             return None;
         }
@@ -9621,13 +9657,22 @@ impl Native {
         // duplicate strict residual buffer, so only use that buffer when
         // the witness came from a strict stamp.
         let strict_witness = witness && arenas.tangent_at.is_none();
-        let stationary_tangent = arenas.tangent_at.is_some_and(|s| s.stationary_only);
+        let mut tangent_source = arenas
+            .tangent_at
+            .map_or(TangentSource::Newton, |s| s.source);
+        // Only the absolute reduced endpoint goes through the KCL check and
+        // exact retry below. Keep standalone partial replays stationary.
+        if matches!(form, StampForm::Absolute) && tangent_source == TangentSource::PartialProbe {
+            tangent_source = TangentSource::FrozenEndpoint;
+        }
         let taylor = self.reduced_newton
             && witness
             && arenas.tangent_at.is_some()
             && !exact
             && !bypass
-            && matches!(form, StampForm::Absolute | StampForm::Standalone);
+            && (matches!(form, StampForm::Absolute)
+                || (matches!(form, StampForm::Standalone)
+                    && tangent_source != TangentSource::FrozenEndpoint));
         arenas.invalidate()?;
         // Replay these inputs for a Jacobian upgrade or endpoint recheck.
         if !mode.limit && (!need_jacobian || bypass) {
@@ -9746,7 +9791,7 @@ impl Native {
                 ..mode
             },
             need_jacobian,
-            stationary_tangent,
+            tangent_source,
             affine_stamp,
             combined,
         };
@@ -10021,8 +10066,9 @@ impl Native {
         }
         // Even stationary anchors can cancel active writers on shared
         // rails. Undo the grouping by latency for every reduced SAMPLE.
-        // A partial probe keeps the native SAMPLE's original summation order.
-        if (self.tral_reduced_newton || (taylor && !stationary_tangent))
+        // Probe endpoints keep the native SAMPLE's original summation order.
+        if (self.tral_reduced_newton
+            || (taylor && matches!(tangent_source, TangentSource::Newton | TangentSource::Probe)))
             && !need_jacobian
             && !mode.limit
             && !mode.init
@@ -16083,7 +16129,7 @@ mod tests {
             gmin: 0.,
             mode: EvalMode::SAMPLE,
             need_jacobian: true,
-            stationary_tangent: false,
+            tangent_source: TangentSource::Newton,
             affine_stamp: false,
             combined: None,
         };
@@ -16774,6 +16820,121 @@ mod tests {
             let native = run(1, tral, false)?;
             for workers in [1, 2, 4, 8, 12, 16, 20, 32] {
                 assert_eq!(run(workers, tral, true)?, native, "{workers}T, tral={tral}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_bsim4_frozen_sample_keeps_only_in_radius_probe_survivors() -> Result<()> {
+        let Some((path, true)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        // Exercise scalar scatter and a colored bank with a partial last tile.
+        for count in [8usize, 606] {
+            let mut b = bsim4_anchor_builder(&path)?;
+            let [d, quiet, switch, far] = ["d", "quiet", "switch", "far"].map(|p| b.node(p));
+            for i in 0..count {
+                let gate = if i.is_multiple_of(8) {
+                    switch
+                } else if i == count - 1 {
+                    far
+                } else {
+                    quiet
+                };
+                b.add_osdi_instance("bsim4_ecl", &[], &[], &[], &[d, gate, GROUND, GROUND], 27.)?;
+            }
+            let mut c = b.build()?;
+            c.set_adapter_mode(zams_api::AdapterMode::Ax)?;
+            let plan = ReducedDevicePlan::build(
+                &c.core,
+                &[true; 4],
+                &[Some(0), Some(1), Some(2), Some(3)],
+                &[],
+            );
+            let mut reference = None;
+            for workers in [1, 4, 8, 20] {
+                let c = c.worker_clone()?;
+                let mut w = c.workspace.lock().unwrap();
+                let n: &mut Native = w.native.as_mut().unwrap();
+                n.set_workers(workers);
+                n.set_fast_residual(true);
+                let mut scratch = ReducedScratch {
+                    probe_tolerances: Some(c.core.tolerances),
+                    ..Default::default()
+                };
+                let base = [0.31, 0.75, 0.75, 0.75];
+                let step = ReducedStep {
+                    x: &base,
+                    private: &[],
+                    t: 1.,
+                    k: 1e9,
+                    gmin: c.core.gmin,
+                    mode: EvalMode {
+                        limit: true,
+                        ..EvalMode::SAMPLE
+                    },
+                };
+                reduced_bits(&plan, &mut *n, &mut scratch, ReducedStep { ..step })?;
+                // A miss must stay retired even if the voltage returns to x0.
+                for swing in [3e-3, 0.] {
+                    let mut probe = base;
+                    probe[switch.0] += swing;
+                    probe[quiet.0] += 2e-8;
+                    plan.evaluate_and_stamp_reduced(
+                        &mut *n,
+                        &mut scratch,
+                        ReducedStep { x: &probe, ..step },
+                        None,
+                        &mut [0.; 4],
+                    )?;
+                    assert_eq!(scratch.probe_anchor_misses, count.div_ceil(8) as u64);
+                }
+                let pool = n.pool.clone();
+                let mut arenas = pool.lock().unwrap();
+                let rollback = arenas.native_snapshot();
+                let mut y = base;
+                y[quiet.0] += 1e-8;
+                y[far.0] += 1.01e-6;
+                let sample = |n: &mut Native, a: &mut Arenas| {
+                    n.eval_locked(step.t, &y, EvalMode::SAMPLE, step.gmin, false, a)
+                };
+                crate::profiling::StageTimings::default().measure(|| sample(n, &mut arenas))?;
+                let expected = count - count.div_ceil(8) - 1;
+                assert_eq!(
+                    *n.bypass_profile.lock().unwrap(),
+                    Some((expected as u64, 0))
+                );
+                assert!(arenas.tangent_at.is_none());
+                assert_eq!(arenas.taylor_sample_stage, Some(arenas.stage.get()));
+                let mut trace =
+                    n.f.iter()
+                        .chain(&n.q)
+                        .chain(&n.current_scale)
+                        .chain(&n.local_charge)
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>();
+                for (i, image) in rollback.iter() {
+                    let arena = &arenas.devices[*i];
+                    let hit = !i.is_multiple_of(8) && *i != count - 1;
+                    assert_eq!(arena.snapshot_states().epoch() == image.epoch(), hit);
+                    trace.extend(arena.state_slice().iter().map(|v| v.to_bits()));
+                }
+                assert_eq!(reference.get_or_insert_with(|| trace.clone()), &trace);
+
+                // Reject the endpoint and recompute from identical limiter inputs.
+                // Check both the charge and its contribution to the KCL residual.
+                let (f, q) = (n.f.clone(), n.q.clone());
+                arenas.restore(&rollback)?;
+                sample(n, &mut arenas)?;
+                for (i, image) in rollback.iter() {
+                    assert_ne!(arenas.devices[*i].snapshot_states().epoch(), image.epoch());
+                }
+                for i in 0..y.len() {
+                    let dq = q[i] - n.q[i];
+                    assert!(dq.abs() <= DEFAULT_CHGTOL);
+                    assert!((f[i] - n.f[i] + step.k * dq).abs() <= c.core.tolerances[1]);
+                }
             }
         }
         Ok(())
