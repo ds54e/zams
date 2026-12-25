@@ -97,8 +97,60 @@ struct PartCache {
 pub(super) struct ScatterCache {
     parts: Vec<PartCache>,
     k_bits: Option<u64>,
+    pub(super) five: Vec<FiveTile>,
     #[cfg(test)]
     pub(super) dirty: Vec<u64>,
+}
+
+// Keep the values consumed by the next wave together, separate from the
+// private factors. The worker that assembled a callback owns the whole tile.
+#[derive(Default)]
+#[repr(align(64))]
+pub(super) struct FiveTile {
+    rhs: [[f64; 4]; REDUCED_CHUNK],
+    jac: [[f64; 16]; REDUCED_CHUNK],
+}
+
+impl FiveTile {
+    pub(super) fn collect(&mut self, outputs: &[ReducedOutput], pins: &[FivePins], refresh: u16) {
+        for (j, (out, pins)) in outputs.iter().zip(pins).enumerate() {
+            let update = refresh & (1 << j) != 0;
+            match pins.len {
+                1 => self.copy_rows::<1, 7>(j, out, update),
+                2 => self.copy_rows::<2, 8>(j, out, update),
+                3 => self.copy_rows::<3, 9>(j, out, update),
+                _ => self.copy_rows::<4, 10>(j, out, update),
+            }
+        }
+    }
+
+    #[inline]
+    fn copy_rows<const NB: usize, const W: usize>(
+        &mut self,
+        j: usize,
+        out: &ReducedOutput,
+        update: bool,
+    ) {
+        let rows: &[[f64; W]; NB] = out.local[5 * W..].as_chunks::<W>().0.try_into().unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            self.rhs[j][i] = row[W - 1];
+        }
+        // A residual or an unchanged tangent rewrites only the last
+        // column. A frozen matrix belongs to this same scratch bank.
+        if update {
+            for (i, row) in rows.iter().enumerate() {
+                self.jac[j][4 * i..4 * i + NB].copy_from_slice(&row[5..5 + NB]);
+            }
+        }
+    }
+
+    pub(super) fn add_rhs(&self, pins: &[FivePins], rhs: &mut [f64]) {
+        for (p, values) in pins.iter().zip(&self.rhs) {
+            for (&row, &v) in p.rows[..p.len as usize].iter().zip(values) {
+                rhs[row as usize] += v;
+            }
+        }
+    }
 }
 
 impl ScatterCache {
@@ -382,10 +434,17 @@ impl ReducedScatter {
                     let n = local_rows.len();
                     let ni = n - boundary.len();
                     for (i, &row) in boundary.iter().enumerate() {
-                        let start = (ni + i) * (n + 1);
-                        residual(row, start + n);
-                        for j in ni..n {
-                            derivative(start + j, false);
+                        if plan.five.is_empty() {
+                            let start = (ni + i) * (n + 1);
+                            residual(row, start + n);
+                            for j in ni..n {
+                                derivative(start + j, false);
+                            }
+                        } else {
+                            residual(row, i);
+                            for j in 0..boundary.len() {
+                                derivative(4 * i + j, false);
+                            }
                         }
                     }
                 }
@@ -469,8 +528,16 @@ impl ReducedScatter {
             .zip(&self.groups)
             .zip(&mut cache.parts)
             .map(|(((ops, part), group), cache)| Job::Slots(ops, part, group, cache));
+        let packed = &cache.five;
         let run = |job| {
             match job {
+                Job::Rows(Writes::Compact(ops), part) if !packed.is_empty() => {
+                    for op in ops {
+                        let d = op.device as usize;
+                        part[op.row as usize] +=
+                            packed[d / REDUCED_CHUNK].rhs[d % REDUCED_CHUNK][op.index as usize];
+                    }
+                }
                 Job::Rows(Writes::Compact(ops), part) => {
                     for op in ops {
                         part[op.row as usize] +=
@@ -479,12 +546,19 @@ impl ReducedScatter {
                 }
                 Job::Rows(Writes::Wide(ops), part) => {
                     for op in ops {
-                        part[op.target] += outputs[op.device].local[op.index];
+                        let d = op.device;
+                        part[op.target] += if packed.is_empty() {
+                            outputs[d].local[op.index]
+                        } else {
+                            packed[d / REDUCED_CHUNK].rhs[d % REDUCED_CHUNK][op.index]
+                        };
                     }
                 }
                 Job::Slots(ops, part, group, cache) => {
                     let value = |device: usize, index: usize, combined| {
-                        if combined {
+                        if !packed.is_empty() {
+                            packed[device / REDUCED_CHUNK].jac[device % REDUCED_CHUNK][index]
+                        } else if combined {
                             slopes[device].combined[index]
                         } else {
                             outputs[device].local[index]
@@ -863,6 +937,31 @@ impl BatchPlan {
         stamps: &mut Vec<Stamp<'a>>,
         request: &DeviceEvaluation<'_>,
     ) -> Result<(u64, u64)> {
+        // A strict Jacobian has no replay hits. Capture the input limiter
+        // state on its owning worker before the callback swaps buffers.
+        // This avoids a separate pool dispatch and a packed miss list.
+        if request.need_jacobian {
+            if let BypassSlice::Strict(slots) = &mut cache {
+                StrictDevice::begin_chunk(slots, native);
+                OsdiArena::eval_mapped_batch_indexed(
+                    native.iter_mut().enumerate(),
+                    request.x,
+                    |j| self.binding(offset + j),
+                    request.t,
+                    request.flags,
+                    request.bias(),
+                    MappedStamp::Newton,
+                    |j, out| {
+                        if let Some(slot) = &mut slots[j] {
+                            slot.capture(devs[j].slots.rows.iter().map(|&p| request.x[p]), &out);
+                        }
+                        stamps.push(Stamp(Some(out)));
+                    },
+                )
+                .map_err(native_error)?;
+                return Ok((0, 0));
+            }
+        }
         let mut misses = [const { None }; EVAL_DEVICES];
         let mut entries = [const { None }; EVAL_DEVICES];
         let mut mask = 0u32;
@@ -1592,14 +1691,16 @@ impl Colors {
             if size.fused_with_previous {
                 continue;
             }
-            parallel_tile_ids(ids.len(), workers, |i| {
-                let mut tile = tiles[ids[i]].0.lock().unwrap();
-                scatter(ids[i], &mut tile);
+            // The pool can hand out the batch IDs directly. Followers
+            // still synchronize only on their own destination tile.
+            eval_jobs(ids.iter(), workers, |&id| {
+                let mut tile = tiles[id].0.lock().unwrap();
+                scatter(id, &mut tile);
                 // Only first-color batches take a second lock. The last
                 // predecessor sees every earlier writer's release and
                 // scatters this follower exactly once, without waiting
                 // for unrelated batches or waking the pool again.
-                for &id in &self.batches[ids[i]].followers {
+                for &id in &self.batches[id].followers {
                     let mut follower = tiles[id].0.lock().unwrap();
                     follower.pending -= 1;
                     if follower.pending == 0 {
@@ -1871,6 +1972,7 @@ fn compact_and_wide_reduced_writes_preserve_order_and_signed_zero() -> Result<()
         eligible_for_reduced_newton: true,
         boundaries: vec![],
         gathers: Vec::new(),
+        five: Vec::new(),
         jac_slots: Default::default(),
     };
     let slots = JacobianSlots {
@@ -2077,7 +2179,10 @@ fn sequential_jacobians_match_indexed_calls_for_62_entries() {
         rows: Arc::from([0]),
         charge_rows: vec![Node(0)],
         static_slots: (0..N).map(|i| (i, i % 7)).collect(),
-        charge_slots: (0..N).filter(|&i| reactive(i)).map(|i| (i, i % 5)).collect(),
+        charge_slots: (0..N)
+            .filter(|&i| reactive(i))
+            .map(|i| (i, i % 5))
+            .collect(),
         columns: vec![0],
     });
     let mut colors = Colors::new(&[device], 1, 7, 5).unwrap();
@@ -2093,7 +2198,13 @@ fn sequential_jacobians_match_indexed_calls_for_62_entries() {
         .map(|i| [-0., 1e16, 1., -1e16, 3e-9][i % 5])
         .collect();
     let jq: Vec<_> = (0..N)
-        .map(|i| if reactive(i) { [-0., 1e-3, 7e15][i % 4 % 3] } else { f64::NAN })
+        .map(|i| {
+            if reactive(i) {
+                [-0., 1e-3, 7e15][i % 4 % 3]
+            } else {
+                f64::NAN
+            }
+        })
         .collect();
     let mut out = zams_osdi::InstanceEvalOutput {
         scatter: &Default::default(),
@@ -2113,7 +2224,12 @@ fn sequential_jacobians_match_indexed_calls_for_62_entries() {
         });
         calls
     };
-    let cases = [(true, None), (true, Some(2.5)), (true, Some(-0.)), (false, Some(2.5))];
+    let cases = [
+        (true, None),
+        (true, Some(2.5)),
+        (true, Some(-0.)),
+        (false, Some(2.5)),
+    ];
     let mut results = Vec::new();
     for (split, combined) in cases {
         out.jq = if split { &jq } else { &[] };
