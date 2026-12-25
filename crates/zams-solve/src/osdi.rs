@@ -197,6 +197,7 @@ type ModelCards = Arc<std::sync::Mutex<BTreeMap<ModelCard, zams_osdi::InstanceTe
 /// this worker's storage. Never copy a live model or instance byte block.
 #[derive(Clone)]
 pub(super) struct ArenaRecipe {
+    env: &'static zams_api::ZamsEnv,
     bypass: bool,
     experimental_anchor: bool,
     verified_bsim4: bool,
@@ -379,8 +380,7 @@ impl ArenaRecipe {
     ) -> Result<zams_osdi::InstanceBuilder> {
         let [reltol, abstol, vntol, epsmin, ini_lim] = self.sim_tolerances;
         b.set_sim_limits(epsmin, ini_lim).map_err(native_error)?;
-        let policy = zams_api::ZamsEnv::from_env().map_err(error)?;
-        b.set_bypass_options(policy.radius_uv, policy.history_free)
+        b.set_bypass_options(self.env.radius_uv, self.env.history_free)
             .map_err(native_error)?;
         b.set_newton_tolerances(reltol, abstol, vntol)
             .map_err(native_error)?;
@@ -678,6 +678,15 @@ pub(super) fn needs_snapshot(d: &OsdiArena) -> bool {
 }
 
 impl Libraries {
+    // Bind the immutable process policy once, on the first instance. Replays
+    // and worker clones use the same policy as the original model setup.
+    fn setup_env(&self) -> Result<&'static zams_api::ZamsEnv> {
+        match self.recipes.first() {
+            Some((recipe, _)) => Ok(recipe.env),
+            None => zams_api::ZamsEnv::from_env().map_err(error),
+        }
+    }
+
     fn find_model(&self, name: &str) -> Option<&LoadedLibrary> {
         self.loaded.iter().find(|loaded| {
             loaded
@@ -1268,7 +1277,7 @@ impl CircuitBuilder {
             .get_key_value(&key)
             .map(|(key, template)| (key.inputs.clone(), Some(template.clone())))
             .unwrap_or_else(|| (key.inputs.clone(), None));
-        let policy = zams_api::ZamsEnv::from_env().map_err(error)?;
+        let policy = self.libraries.setup_env()?;
         let bypass = self.libraries.bypass.unwrap_or(policy.osdi_bypass);
         let experimental_anchor = self
             .libraries
@@ -1289,6 +1298,7 @@ impl CircuitBuilder {
             0
         };
         let mut recipe = ArenaRecipe {
+            env: policy,
             entity_seed,
             bypass,
             experimental_anchor,
@@ -2994,12 +3004,29 @@ pub(super) struct ReducedScratch {
 }
 
 impl ReducedScratch {
+    fn take_tangent(&mut self, arenas: &Arenas) -> Option<TangentStamp> {
+        let generation = self.tangent_generation.take();
+        arenas.tangent_at.filter(|stamp| {
+            generation == Some(arenas.generation)
+                && stamp.key[0] == arenas.stage.get()
+                && arenas
+                    .strict_revoked
+                    .as_ref()
+                    .is_some_and(|flag| !flag.load(std::sync::atomic::Ordering::Relaxed))
+        })
+    }
+
     pub(super) fn restore_probe(&mut self, native: &Native) -> Result<()> {
         if !self.probe_history.iter().any(|b| b.touched != 0) {
             return Ok(());
         }
         let _timer = crate::profiling::Other::SnapshotRestore.enter();
         let mut arenas = native.pool.lock().unwrap();
+        // Only misses are restored. They retired their tangents in the probe,
+        // so an immediate Newton retry can still use the untouched lanes.
+        let retained = self
+            .take_tangent(&arenas)
+            .filter(|s| s.stationary_only && Some(s.key) == self.probe_key);
         arenas.invalidate_history()?;
         let jobs = arenas
             .devices
@@ -3018,6 +3045,10 @@ impl ReducedScratch {
             batch.restored = std::mem::take(&mut batch.touched);
             Ok(())
         })?;
+        if retained.is_some() {
+            arenas.tangent_at = retained;
+            self.tangent_generation = Some(arenas.generation);
+        }
         self.restored_probe = Some((Arc::downgrade(&native.pool), arenas.generation));
         Ok(())
     }
@@ -4092,7 +4123,7 @@ impl ReducedDevicePlan {
         let values = &mut borrowed[..count];
         // The locked TRAL hint only affects private factors. The native
         // batch still runs in descriptor order and can witness a SAMPLE.
-        if request.trial.is_none() || tangent.is_some() {
+        if request.need_jacobian && (request.trial.is_none() || tangent.is_some()) {
             StrictDevice::begin_chunk(strict, batch);
         }
         let mut strict_slots = [const { None }; REDUCED_CHUNK];
@@ -4170,6 +4201,7 @@ impl ReducedDevicePlan {
                                     entries,
                                     arena.state_slice(),
                                     &mut d.local,
+                                    request.stationary_tangent,
                                 )
                             })
                     {
@@ -4209,9 +4241,7 @@ impl ReducedDevicePlan {
                     continue;
                 }
                 if let Some(slot) = &mut strict_slots[j] {
-                    if let Some(anchor) = &mut slot.tangent {
-                        anchor.valid = false;
-                    }
+                    slot.invalidate_tangent();
                 }
                 let trial = request.trial.unwrap();
                 let anchor = trial.image.as_ref().unwrap().anchors[i].as_ref().unwrap();
@@ -4303,7 +4333,11 @@ impl ReducedDevicePlan {
             let slopes = &mut jac[j];
             if let (Some(device), ReducedValues::Active(active)) = (&mut strict_slots[j], out) {
                 let mut probe_slope = None;
-                if let Some(policy) = tangent {
+                if !request.need_jacobian {
+                    // This lane ran a native probe and advanced its limiter.
+                    // Predicted lanes retain the original split stamp at x0.
+                    device.invalidate_tangent();
+                } else if let Some(policy) = tangent {
                     let anchor = device.tangent.get_or_insert_with(Default::default);
                     if device.reusable && waking & (1 << j) == 0 {
                         anchor.capture(
@@ -4701,13 +4735,7 @@ impl ReducedDevicePlan {
                         n.trial.is_none() && owner.as_ptr() == Arc::as_ptr(&n.pool)
                     })
             });
-        let live = arenas.tangent_at.filter(|_| {
-            scratch.tangent_generation.take() == Some(arenas.generation)
-                && arenas
-                    .strict_revoked
-                    .as_ref()
-                    .is_some_and(|flag| !flag.load(std::sync::atomic::Ordering::Relaxed))
-        });
+        let live = scratch.take_tangent(arenas);
         let same_reference = arenas.reduced_reference.as_ptr() == Arc::as_ptr(&scratch.reference);
         arenas.invalidate()?;
         let locked = if native.is_none() && step.mode.analysis == Analysis::Tran && !step.mode.init
@@ -4732,6 +4760,7 @@ impl ReducedDevicePlan {
             step.k.to_bits(),
             step.gmin.to_bits(),
         ];
+        let live = live.filter(|stamp| stamp.key == key);
         let previous = scratch.probe_key.take();
         let mut mode = step.mode;
         if let Some(native) = native {
@@ -4754,7 +4783,7 @@ impl ReducedDevicePlan {
                     radius: sample_radius(mx),
                     abstol: native.tral_tolerances[1],
                     k: step.k,
-                    reuse: live == Some(key),
+                    reuse: live.is_some(),
                 });
             }
             if !need_jacobian {
@@ -4840,6 +4869,7 @@ impl ReducedDevicePlan {
             gmin: step.gmin,
             mode,
             need_jacobian,
+            stationary_tangent: live.is_some_and(|s| s.stationary_only),
             affine_stamp: false,
             combined: None,
         };
@@ -4869,6 +4899,9 @@ impl ReducedDevicePlan {
             ReducedSummary::default(),
         );
 
+        let need_slots = use_strict
+            || tangent.is_some()
+            || (probe.is_some() && (need_jacobian || live.is_some()));
         let mut history = scratch.probe_history.iter_mut();
         let mut strict = arenas.strict.chunks_mut(chunk);
         let mut instances = devices.chunks_mut(chunk);
@@ -4905,7 +4938,7 @@ impl ReducedDevicePlan {
                     slab.as_mut().map(|cache| cache.take(batch.len())),
                     batch,
                     instances.next().unwrap_or_default(),
-                    if use_strict || tangent.is_some() || (probe.is_some() && need_jacobian) {
+                    if need_slots {
                         strict.next().unwrap()
                     } else {
                         &mut []
@@ -5048,11 +5081,12 @@ impl ReducedDevicePlan {
         }
         let status = scratch.fold_summaries(latent_bound.unwrap_or(f64::INFINITY));
         if !need_jacobian {
-            // A derivative-free prediction has not touched any state.
-            // Keep the original full tangent, never the probe's new bias.
-            if probe.is_some() && live == Some(key) && hits == self.devices.len() as u64 {
+            // A partial probe previously forced a native refresh. Only allow
+            // exact replays on surviving lanes until the next full stamp.
+            if let Some(mut stamp) = live.filter(|_| probe.is_some() && hits != 0) {
+                stamp.stationary_only |= hits != self.devices.len() as u64;
                 arenas.record_newton(step.t, step.gmin);
-                arenas.tangent_at = live;
+                arenas.tangent_at = Some(stamp);
                 scratch.tangent_generation = Some(arenas.generation);
             }
             scratch.outputs = outputs;
@@ -5060,7 +5094,10 @@ impl ReducedDevicePlan {
         }
         if use_strict || tangent.is_some() {
             arenas.record_newton(step.t, step.gmin);
-            arenas.tangent_at = tangent.map(|_| key);
+            arenas.tangent_at = tangent.map(|_| TangentStamp {
+                key,
+                stationary_only: false,
+            });
             scratch.tangent_generation = tangent.map(|_| arenas.generation);
         }
         scratch.outputs = outputs;
@@ -5778,7 +5815,7 @@ pub(super) struct Arenas {
     // A single successful Newton pass can witness the immediately following
     // SAMPLE. All pool mutations revoke it, including restores and retries.
     strict: Vec<Option<StrictDevice>>,
-    tangent_at: Option<[u64; 4]>,
+    tangent_at: Option<TangentStamp>,
     taylor_sample_stage: Option<u64>,
     newton_at: Option<(u64, u64, u64)>,
     // A probe can advance the limiters without changing generation. Its
@@ -6861,6 +6898,12 @@ fn sample_radius(mx: bool) -> f64 {
 }
 
 #[derive(Clone, Copy)]
+struct TangentStamp {
+    key: [u64; 4],
+    stationary_only: bool,
+}
+
+#[derive(Clone, Copy)]
 struct TangentPolicy {
     radius: f64,
     abstol: f64,
@@ -7004,6 +7047,7 @@ impl LocalTangent {
         entries: &BerkeleyMap,
         state: &[f64],
         dv: &mut [f64],
+        stationary_only: bool,
     ) -> bool {
         if !self.valid || state.len() != 12 || !state.iter().all(|v| v.is_finite()) {
             return false;
@@ -7017,6 +7061,9 @@ impl LocalTangent {
                 return false;
             }
             moved |= *delta != 0.;
+        }
+        if stationary_only && (moved || state[3] < 0.) {
+            return false;
         }
         self.f[..n].copy_from_slice(&self.f0[..n]);
         self.q[..n].copy_from_slice(&self.q0[..n]);
@@ -7112,6 +7159,12 @@ struct StrictDevice {
 }
 
 impl StrictDevice {
+    fn invalidate_tangent(&mut self) {
+        if let Some(anchor) = &mut self.tangent {
+            anchor.valid = false;
+        }
+    }
+
     fn berkeley(info: zams_osdi::ModelInfo<'_>) -> bool {
         // prepare_bsim4_ecl.py appends seven ngspice readouts after the
         // original correlation slots. Accept only the two known layouts.
@@ -7407,6 +7460,7 @@ struct DeviceEvaluation<'a> {
     gmin: f64,
     mode: EvalMode,
     need_jacobian: bool,
+    stationary_tangent: bool,
     affine_stamp: bool,
     combined: Option<f64>,
 }
@@ -7473,6 +7527,7 @@ impl DeviceEvaluation<'_> {
             &slot.entries,
             arena.state_slice(),
             &mut d.local,
+            self.stationary_tangent,
         ) {
             return None;
         }
@@ -9566,6 +9621,7 @@ impl Native {
         // duplicate strict residual buffer, so only use that buffer when
         // the witness came from a strict stamp.
         let strict_witness = witness && arenas.tangent_at.is_none();
+        let stationary_tangent = arenas.tangent_at.is_some_and(|s| s.stationary_only);
         let taylor = self.reduced_newton
             && witness
             && arenas.tangent_at.is_some()
@@ -9690,6 +9746,7 @@ impl Native {
                 ..mode
             },
             need_jacobian,
+            stationary_tangent,
             affine_stamp,
             combined,
         };
@@ -9964,7 +10021,8 @@ impl Native {
         }
         // Even stationary anchors can cancel active writers on shared
         // rails. Undo the grouping by latency for every reduced SAMPLE.
-        if (self.tral_reduced_newton || taylor)
+        // A partial probe keeps the native SAMPLE's original summation order.
+        if (self.tral_reduced_newton || (taylor && !stationary_tangent))
             && !need_jacobian
             && !mode.limit
             && !mode.init
@@ -15490,6 +15548,9 @@ mod tests {
 
     #[test]
     fn osdi_ccc_shadow_transient_zero_ulp() -> Result<()> {
+        // The ramp ends at 6h. Observe a pass after two full constant-bias
+        // intervals even when the adapter refreshes charge during the ramp.
+        const STEPS: u32 = 9;
         const CHILD: &str = "ZAMS_TEST_CCC_TRACE";
         let Some((path, _)) = bsim4_fixture() else {
             return Ok(());
@@ -15512,7 +15573,7 @@ mod tests {
             let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
             bsim4_pool(&sim).lock().unwrap().bsim4_preset = abi::EVAL_BYPASS_MX;
             let mut waveform = vec![];
-            for step in 1..=7 {
+            for step in 1..=STEPS {
                 sim.advance(f64::from(step) * h)?;
                 waveform.push(sim.time.to_bits());
                 waveform.extend(bsim4_waveform_bits(&sim));
@@ -15574,9 +15635,9 @@ mod tests {
         let passes = stats["eval_passes"] as u64;
         assert_eq!(stats["scatter_passes"], passes as f64);
         assert_eq!(stats["visits"], (BYPASS_LANES as u64 * passes) as f64);
-        assert_eq!(stats["accepted"], 7.);
-        assert_eq!(stats["stages"], 7.);
-        assert!(stats["k_repeats"] > 0. && stats["k_repeats"] < 7.);
+        assert_eq!(stats["accepted"], f64::from(STEPS));
+        assert_eq!(stats["stages"], f64::from(STEPS));
+        assert!(stats["k_repeats"] > 0. && stats["k_repeats"] < f64::from(STEPS));
         assert!(stats["private_assembly_ns"] > 0.);
         assert!(stats["eval_compute_ns"] > 0.);
         assert_eq!(
@@ -16022,6 +16083,7 @@ mod tests {
             gmin: 0.,
             mode: EvalMode::SAMPLE,
             need_jacobian: true,
+            stationary_tangent: false,
             affine_stamp: false,
             combined: None,
         };
@@ -16146,11 +16208,15 @@ mod tests {
         let accepts = |a: &mut LocalTangent, dv| {
             let mut y = x0;
             y[1] += dv;
-            a.predict(0..4, &y, &entries, &state, &mut [0.; 4])
+            a.predict(0..4, &y, &entries, &state, &mut [0.; 4], false)
         };
         capture(&mut tangent, &stamp, false);
         assert!(accepts(&mut tangent, 0.9e-6));
         assert!(!accepts(&mut tangent, 1.1e-6));
+        assert!(tangent.predict(0..4, &x0, &entries, &state, &mut [0.; 4], true));
+        let mut moved = x0;
+        moved[1] = moved[1].next_up();
+        assert!(!tangent.predict(0..4, &moved, &entries, &state, &mut [0.; 4], true));
         capture(&mut tangent, &stamp, true);
         assert!(accepts(&mut tangent, 49e-6));
         assert!(!accepts(&mut tangent, 51e-6));
@@ -16162,7 +16228,8 @@ mod tests {
             &[0.4, 0.800002, 0.2, 0.1],
             &entries,
             &knee,
-            &mut [0.; 4]
+            &mut [0.; 4],
+            false,
         ));
         let mut jr = [0.; 62];
         jr[0] = 1.;
@@ -16585,6 +16652,129 @@ mod tests {
             assert_eq!(advance(&mut cold)?, expected);
             warm.restore(&mark)?;
             assert_eq!(advance(&mut warm)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_bsim4_partial_probe_replays_only_stationary_lanes_zero_ulp() -> Result<()> {
+        let Some((path, true)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        const COUNT: usize = 606;
+        const DRIFT: usize = REDUCED_CHUNK - 1;
+        const MISS: usize = COUNT - 1;
+        let mut b = bsim4_anchor_builder(&path)?;
+        let [d, g, miss, drift] = ["d", "g", "miss", "drift"].map(|pin| b.node(pin));
+        for i in 0..COUNT {
+            let gate = match i {
+                DRIFT => drift,
+                MISS => miss,
+                _ => g,
+            };
+            b.add_osdi_instance("bsim4_ecl", &[], &[], &[], &[d, gate, GROUND, GROUND], 27.)?;
+        }
+        let c = b.build()?;
+        let plan = ReducedDevicePlan::build(
+            &c.core,
+            &[true; 4],
+            &[Some(0), Some(1), Some(2), Some(3)],
+            &[],
+        );
+        let run = |workers, tral, reuse: bool| -> Result<_> {
+            let c = c.worker_clone()?;
+            let mut w = c.workspace.lock().unwrap();
+            let n: &mut Native = w.native.as_mut().unwrap();
+            n.set_workers(workers);
+            n.set_fast_residual(true);
+            if tral {
+                n.begin_trial(Default::default(), None, 1., false);
+            }
+            let pool = n.pool.clone();
+            let mut scratch = ReducedScratch {
+                probe_tolerances: Some(c.core.tolerances),
+                ..Default::default()
+            };
+            let base = [0.31, 0.75, 0.75, 0.75];
+            let step = ReducedStep {
+                x: &base,
+                private: &[],
+                t: 1.,
+                mode: EvalMode {
+                    limit: true,
+                    ..EvalMode::SAMPLE
+                },
+                gmin: c.core.gmin,
+                k: 1e9,
+            };
+            let mut trace = reduced_bits(&plan, &mut *n, &mut scratch, ReducedStep { ..step })?;
+            // First reject a probe and retry Newton. Then accept a probe
+            // and SAMPLE. The tail misses and one hit moves within radius.
+            for retry in [true, false] {
+                let mut x = base;
+                if retry {
+                    x[drift.0] += 1e-9;
+                }
+                let mut probe = x;
+                probe[miss.0] += 3e-3;
+                let mut rhs = [0.; 4];
+                plan.evaluate_and_stamp_reduced(
+                    &mut *n,
+                    &mut scratch,
+                    ReducedStep { x: &probe, ..step },
+                    None,
+                    &mut rhs,
+                )?;
+                trace.extend(rhs.map(f64::to_bits));
+                assert_eq!(scratch.probe_anchor_hits, COUNT as u64 - 1);
+                assert_eq!(scratch.probe_anchor_misses, 1);
+                if !reuse {
+                    n.clear_endpoint();
+                }
+                if retry {
+                    scratch.restore_probe(n)?;
+                }
+                let before = pool
+                    .lock()
+                    .unwrap()
+                    .devices
+                    .iter()
+                    .map(|a| a.snapshot_states().epoch())
+                    .collect::<Vec<_>>();
+                if retry {
+                    trace.extend(reduced_bits(
+                        &plan,
+                        &mut *n,
+                        &mut scratch,
+                        ReducedStep { x: &x, ..step },
+                    )?);
+                } else {
+                    n.eval(1., &x, EvalMode::SAMPLE, c.core.gmin, false)?;
+                    trace.extend(
+                        n.f.iter()
+                            .chain(&n.q)
+                            .chain(&n.current_scale)
+                            .chain(&n.local_charge)
+                            .map(|v| v.to_bits()),
+                    );
+                }
+                let arenas = pool.lock().unwrap();
+                for (i, (arena, epoch)) in arenas.devices.iter().zip(before).enumerate() {
+                    assert_eq!(
+                        arena.snapshot_states().epoch() == epoch,
+                        reuse && i != DRIFT && i != MISS,
+                        "lane {i}, retry={retry}"
+                    );
+                    trace.extend(arena.state_slice().iter().map(|v| v.to_bits()));
+                }
+            }
+            Ok(trace)
+        };
+        for tral in [false, true] {
+            let native = run(1, tral, false)?;
+            for workers in [1, 2, 4, 8, 12, 16, 20, 32] {
+                assert_eq!(run(workers, tral, true)?, native, "{workers}T, tral={tral}");
+            }
         }
         Ok(())
     }
