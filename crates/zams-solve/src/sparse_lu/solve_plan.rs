@@ -17,25 +17,9 @@ const PERMUTE_MIN: usize = 8 * PERMUTE_CHUNK;
 // Keep smaller startup factors on the serial path without building events.
 pub(super) const SPARSE_MIN: usize = BATCH_ROWS;
 
-// Compact factors and small startup solves use pivot-order storage. With
-// no segmented rows, scattering couplings in descending column order gives
-// each destination precisely the incoming order of the level schedule.
-pub(super) fn serial<'a, I: SolveRow + 'a>(
-    lu: &HelixLu,
-    ends: &[usize],
-    rhs: &[f64],
-    work: &mut [f64],
-    column: impl Fn(usize) -> Column<'a, I>,
-) {
-    let coupled = lu.symbolic.off_count != 0;
+#[inline]
+pub(super) fn gather(lu: &HelixLu, rhs: &[f64], work: &mut [f64]) {
     let rows = &lu.symbolic.row_perm;
-    if !coupled && ends.len() == rows.len() {
-        // Independent singletons need just a gather and division.
-        for (k, (v, &i)) in work.iter_mut().zip(rows).enumerate() {
-            *v = (rhs[i] * lu.row_scale[i]) / column(k).values[0];
-        }
-        return;
-    }
     if lu.unit_scaling {
         for (v, &i) in work.iter_mut().zip(rows) {
             *v = rhs[i];
@@ -45,23 +29,50 @@ pub(super) fn serial<'a, I: SolveRow + 'a>(
             *v = rhs[i] * lu.row_scale[i];
         }
     }
+}
+
+// Compact factors and small startup solves use pivot-order storage. With
+// no segmented rows, scattering couplings in descending column order gives
+// each destination precisely the incoming order of the level schedule.
+#[inline(never)]
+pub(super) fn serial<L, U>(
+    lu: &HelixLu,
+    ends: &[usize],
+    rhs: &[f64],
+    work: &mut [f64],
+    lower: impl Fn(usize) -> L,
+    upper: impl Fn(usize) -> (f64, U),
+) where
+    L: Iterator<Item = (usize, f64)>,
+    U: Iterator<Item = (usize, f64)>,
+{
+    let coupled = lu.symbolic.off_count != 0;
+    let rows = &lu.symbolic.row_perm;
+    if !coupled && ends.len() == rows.len() {
+        // Independent singletons need just a gather and division.
+        for (k, (v, &i)) in work.iter_mut().zip(rows).enumerate() {
+            *v = (rhs[i] * lu.row_scale[i]) / upper(k).0;
+        }
+        return;
+    }
+    gather(lu, rhs, work);
     for (id, &end) in ends.iter().enumerate().rev() {
         let first = if id == 0 { 0 } else { ends[id - 1] };
         // The final pivot has no lower entries, including in a singleton.
         for k in first..end - 1 {
             let v = work[k];
             if v != 0. {
-                for (i, l) in column(k).lower() {
+                for (i, l) in lower(k) {
                     work[i] -= l * v;
                 }
             }
         }
         for k in (first..end).rev() {
-            let c = column(k);
-            let v = work[k] / c.values[c.diagonal];
+            let (diag, entries) = upper(k);
+            let v = work[k] / diag;
             work[k] = v;
             if v != 0. {
-                for (i, u) in c.upper() {
+                for (i, u) in entries {
                     work[i] -= u * v;
                 }
                 if coupled {

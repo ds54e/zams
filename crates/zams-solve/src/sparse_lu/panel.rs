@@ -68,15 +68,15 @@ impl SolveRow for u32 {
     }
 }
 
-impl<I: SolveRow> Column<'_, I> {
-    pub fn upper(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+impl<'a, I: SolveRow> Column<'a, I> {
+    pub fn upper(&self) -> impl Iterator<Item = (usize, f64)> + 'a {
         self.rows[..self.diagonal]
             .iter()
             .zip(self.values)
             .map(|(&i, &v)| (i.index(), v))
     }
 
-    pub fn lower(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+    pub fn lower(&self) -> impl Iterator<Item = (usize, f64)> + 'a {
         let start = self.diagonal + 1;
         self.rows[start..]
             .iter()

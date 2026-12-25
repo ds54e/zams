@@ -1,6 +1,7 @@
 //! Serial HELIX schedule for factors with 16- or 32-bit slot offsets.
 //! Flatten the symbolic panels once, preserving pivot order.
 use super::panel::{Column, ColumnPattern};
+use std::ops::Range;
 use std::sync::Arc;
 
 pub(super) const U16_SLOTS: usize = u16::MAX as usize + 1;
@@ -9,34 +10,91 @@ pub(super) const MAX_SLOTS: usize = 2 * U16_SLOTS;
 // All products in a schedule use the same slot width. Keep the width
 // check outside the inner product loop.
 enum Products {
-    U16(Vec<[u16; 3]>),
-    U32(Vec<[u32; 3]>),
+    U16(Scatter<u16>),
+    U32(Scatter<u32>),
 }
 
 impl Products {
-    fn apply(&self, range: std::ops::Range<usize>, previous: &[f64], x: &mut [f64]) {
-        fn subtract<I: Copy + Into<u32>>(products: &[[I; 3]], previous: &[f64], x: &mut [f64]) {
-            for &[dst, m, u] in products {
-                x[dst.into() as usize] -= previous[m.into() as usize] * x[u.into() as usize];
-            }
-        }
+    fn apply(&self, c: &Header, previous: &[f64], x: &mut [f64]) {
         match self {
-            Self::U16(p) => subtract(&p[range], previous, x),
-            Self::U32(p) => subtract(&p[range], previous, x),
+            Self::U16(p) => p.apply(c, previous, x),
+            Self::U32(p) => p.apply(c, previous, x),
         }
     }
 }
 
-enum Updates {
-    Indexed(std::ops::Range<usize>),
-    Dense(std::ops::Range<usize>),
+struct Scatter<I> {
+    // One [first L slot, length] per U entry, in pivot order.
+    lower: Vec<[I; 2]>,
+    // Only the irregular prefix needs explicit destinations in x.
+    destinations: Vec<I>,
+}
+
+impl<I: Copy + Into<u32>> Scatter<I> {
+    fn apply(&self, c: &Header, previous: &[f64], x: &mut [f64]) {
+        let start = c.update_start as usize;
+        let (indexed, dense) =
+            self.lower[start..start + (c.diag - c.start)].split_at(c.indexed as usize);
+        let mut rows = &self.destinations[c.dst_start as usize..];
+        for (u, &[start, len]) in indexed.iter().enumerate() {
+            let first = start.into() as usize;
+            let n = len.into() as usize;
+            let (dst, rest) = rows.split_at(n);
+            rows = rest;
+            let v = x[u];
+            // The destinations increase strictly within this product.
+            // Expose independent updates without combining any pivots.
+            let (groups, rem) = dst.as_chunks::<4>();
+            let (multipliers, tail) = previous[first..first + n].as_chunks::<4>();
+            for (indices, mult) in groups.iter().zip(multipliers) {
+                for j in 0..4 {
+                    x[indices[j].into() as usize] -= mult[j] * v;
+                }
+            }
+            for (&d, &l) in rem.iter().zip(tail) {
+                x[d.into() as usize] -= l * v;
+            }
+        }
+        if !dense.is_empty() {
+            let mut tail = &mut x[c.indexed as usize..];
+            // The first update finalizes the second U. Apply both
+            // to each remaining row while it is in a register, with
+            // separate products and subtractions in pivot order.
+            let (pairs, last) = dense.as_chunks::<2>();
+            for &[[m, _], [n, _]] in pairs {
+                let m = m.into() as usize;
+                let n = n.into() as usize;
+                let ([u, v], dst) = tail.split_first_chunk_mut::<2>().unwrap();
+                let a = &previous[m..m + dst.len() + 1];
+                let b = &previous[n..n + dst.len()];
+                *v -= a[0] * *u;
+                for ((x, &l), &r) in dst.iter_mut().zip(&a[1..]).zip(b) {
+                    *x -= l * *u;
+                    *x -= r * *v;
+                }
+                tail = dst;
+            }
+            if let &[[m, _]] = last {
+                let m = m.into() as usize;
+                let (u, dst) = tail.split_first_mut().unwrap();
+                let mult = &previous[m..m + dst.len()];
+                for (v, &l) in dst.iter_mut().zip(mult) {
+                    *v -= l * *u;
+                }
+            }
+        }
+    }
 }
 
 struct Header {
     start: usize,
     diag: usize,
     end: usize,
-    updates: Updates,
+    // The slot and product caps also bound the number of successor masks.
+    update_start: u32,
+    dst_start: u32,
+    indexed: u32,
+    mask_end: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -45,15 +103,32 @@ struct ColumnState {
     upper_max: f64,
 }
 
+// One small header for both triangular sweeps. The diagonal is an
+// absolute factor offset. All relative lengths fit in the row width.
+struct Sweep {
+    diag: u32,
+    off_end: u32,
+    lower: u16,
+    upper: u16,
+    dense_upper: u16,
+    pair_lower: bool,
+}
+
 pub(super) struct CompactPattern {
+    // Only the serial sweeps stream these narrow indices. General Column
+    // views retain native row numbers for pivot checks, packing and transpose.
+    sweep: Vec<Sweep>,
+    indices: Vec<u16>,
+    // Couplings follow the same column order as the sweeps. Per-solve
+    // reads need neither the CSC slots nor the per-column allocation.
+    off_rows: Vec<u16>,
+    off_sources: Vec<u32>,
+    // For each pivot, one (word, bits) per distinct successor word.
+    masks: Vec<(usize, u64)>,
     cols: Vec<Header>,
     rows: Vec<usize>,
-    sources: Vec<usize>,
-    // Destination and U are local to the current column so it can be
-    // factored in scratch. The L multiplier is absolute in earlier columns.
+    sources: Vec<u32>,
     products: Products,
-    // For a dense suffix, one absolute L offset replaces all its triples.
-    dense_lower: Vec<usize>,
     scratch_len: usize,
 }
 
@@ -70,6 +145,7 @@ pub(super) struct Compact {
     pattern: Arc<CompactPattern>,
     state: Vec<ColumnState>,
     values: Vec<f64>,
+    off_values: Vec<f64>,
     column_scratch: Vec<f64>,
     // Unreached +0 divided by a finite pivot, in output column order.
     pub(super) zero_solution: Vec<f64>,
@@ -105,21 +181,20 @@ impl CompactPattern {
         perm: &[usize],
         fill: usize,
         column: impl Fn(usize) -> (ColumnPattern<'a>, &'a [usize]),
-        pack: fn(Vec<[I; 3]>) -> Products,
+        pack: fn(Scatter<I>) -> Products,
     ) -> Option<Self> {
+        u16::try_from(perm.len()).ok()?;
         let mut cols: Vec<Header> = Vec::with_capacity(perm.len());
         let mut rows: Vec<usize> = Vec::with_capacity(fill);
         let mut sources = Vec::with_capacity(fill);
         let mut products = Vec::new();
-        let mut dense_lower = Vec::new();
+        let mut destinations = Vec::new();
         let mut work = 0;
         let mut scratch_len = 0;
         let mut slots = vec![I::default(); perm.len()];
         for k in 0..perm.len() {
             let (c, src) = column(k);
             let start = rows.len();
-            // The exclusive end stays usize. Only slots strictly below
-            // it are stored in the product triples.
             if c.rows.len() > fill - start {
                 return None;
             }
@@ -129,62 +204,147 @@ impl CompactPattern {
             let upper = &c.rows[..c.diagonal];
             // Each sorted predecessor lower pattern is a subset of the
             // rows after its U slot. Equal lengths certify the entire suffix.
-            // Keep short and irregular columns on the flat indexed path.
-            let dense = c.rows.len() > 8
-                && !upper.is_empty()
-                && upper.iter().enumerate().all(|(d, &p)| {
-                    let pred = &cols[p];
-                    pred.end - pred.diag == c.rows.len() - d
-                });
-            let updates = if dense {
-                let first = dense_lower.len();
-                for &p in upper {
-                    let pred = &cols[p];
-                    dense_lower.push(pred.diag + 1);
-                    work += pred.end - pred.diag - 1;
-                }
-                if work > 32 * fill {
-                    return None;
-                }
-                Updates::Dense(first..dense_lower.len())
+            // Scan backwards so a sparse prefix does not disqualify
+            // all the dense updates at the end of a root column.
+            let split = if c.rows.len() > 8 {
+                upper
+                    .iter()
+                    .enumerate()
+                    .rposition(|(d, &p)| {
+                        let pred = &cols[p];
+                        pred.end - pred.diag != c.rows.len() - d
+                    })
+                    .map_or(0, |d| d + 1)
             } else {
+                upper.len()
+            };
+            let update_start = products.len() as u32;
+            let dst_start = destinations.len() as u32;
+            if split != 0 {
                 for (s, &row) in c.rows.iter().enumerate() {
                     slots[row] = I::try_from(s).ok()?;
                 }
-                let first = products.len();
-                for (d, &p) in upper.iter().enumerate() {
-                    let pred = &cols[p];
-                    let lower = pred.diag + 1..pred.end;
-                    work += lower.len();
-                    if work > 32 * fill {
-                        return None;
-                    }
-                    let u = I::try_from(d).ok()?;
+            }
+            for (u, &p) in upper.iter().enumerate() {
+                let pred = &cols[p];
+                let lower = pred.diag + 1..pred.end;
+                work += lower.len();
+                if work > 32 * fill {
+                    return None;
+                }
+                // Even an empty predecessor ends before this column's
+                // diagonal slot, so the first offset always fits.
+                products.push([
+                    I::try_from(lower.start).ok()?,
+                    I::try_from(lower.len()).ok()?,
+                ]);
+                if u < split {
                     for m in lower {
                         let dst = slots[rows[m]];
                         debug_assert_eq!(c.rows[dst.into() as usize], rows[m]);
-                        products.push([dst, I::try_from(m).ok()?, u]);
+                        destinations.push(dst);
                     }
                 }
-                Updates::Indexed(first..products.len())
-            };
+            }
             rows.extend_from_slice(c.rows);
-            sources.extend_from_slice(src);
+            for &slot in src {
+                sources.push(u32::try_from(slot).ok()?);
+            }
             cols.push(Header {
                 start,
                 diag: start + c.diagonal,
                 end: rows.len(),
-                updates,
+                update_start,
+                dst_start,
+                indexed: split as u32,
+                mask_end: 0,
             });
         }
         Some(Self {
+            sweep: Vec::new(),
+            indices: Vec::new(),
+            off_rows: Vec::new(),
+            off_sources: Vec::new(),
+            masks: Vec::new(),
             cols,
             rows,
             sources,
-            products: pack(products),
-            dense_lower,
+            products: pack(Scatter {
+                lower: products,
+                destinations,
+            }),
             scratch_len,
         })
+    }
+
+    pub(super) fn with_dependencies(
+        mut self,
+        successors: &[Vec<usize>],
+        off_block: &[Vec<(usize, usize)>],
+        off_count: usize,
+    ) -> Option<Self> {
+        let n = self.cols.len();
+        // Keep small, diagonal and exceptionally large coupling lists on
+        // the general serial path without reserving another copy.
+        if n < super::solve_plan::SPARSE_MIN || self.rows.len() == n || off_count > MAX_SLOTS {
+            return Some(self);
+        }
+        let rows = &self.rows;
+        self.indices.reserve_exact(rows.len());
+        for &i in rows {
+            self.indices.push(u16::try_from(i).ok()?);
+        }
+        self.sweep.reserve_exact(n);
+        self.off_rows.reserve_exact(off_count);
+        self.off_sources.reserve_exact(off_count);
+        for (k, c) in self.cols.iter().enumerate() {
+            let lower = &rows[c.diag + 1..c.end];
+            let upper = &rows[c.start..c.diag];
+            // A pair shares every destination after the second pivot.
+            let pair_lower = lower.len() >= 4 && lower[0] == k + 1 && {
+                let next = &self.cols[k + 1];
+                lower[1..] == rows[next.diag + 1..next.end]
+            };
+            let run = upper
+                .iter()
+                .rev()
+                .enumerate()
+                .take_while(|&(i, &r)| r + i + 1 == k)
+                .count();
+            for &(i, s) in &off_block[k] {
+                self.off_rows.push(u16::try_from(i).ok()?);
+                self.off_sources.push(u32::try_from(s).ok()?);
+            }
+            self.sweep.push(Sweep {
+                diag: u32::try_from(c.diag).ok()?,
+                off_end: u32::try_from(self.off_rows.len()).ok()?,
+                lower: u16::try_from(lower.len()).ok()?,
+                upper: u16::try_from(upper.len()).ok()?,
+                // Short runs cost less to scatter than to slice.
+                dense_upper: if run >= 6 { run as u16 } else { 0 },
+                pair_lower,
+            });
+        }
+        // Successors are already in pivot order. Coalesce each run in a
+        // word once, without building another adjacency list.
+        for (c, list) in self.cols.iter_mut().zip(successors) {
+            for group in list.chunk_by(|a, b| a / 64 == b / 64) {
+                let bits = group.iter().fold(0, |mask, &i| mask | (1 << (i % 64)));
+                self.masks.push((group[0] / 64, bits));
+            }
+            c.mask_end = self.masks.len() as u32;
+        }
+        Some(self)
+    }
+
+    fn couplings(&self, k: usize) -> Range<usize> {
+        let start = if k == 0 { 0 } else { self.sweep[k - 1].off_end };
+        start as usize..self.sweep[k].off_end as usize
+    }
+
+    fn successor_masks(&self, k: usize) -> &[(usize, u64)] {
+        let start = if k == 0 { 0 } else { self.cols[k - 1].mask_end };
+        &self.masks[start as usize..self.cols[k].mask_end as usize]
     }
 }
 
@@ -194,6 +354,7 @@ impl Compact {
             pattern: Arc::clone(pattern),
             state: vec![ColumnState::default(); pattern.cols.len()],
             values: vec![0.; pattern.rows.len()],
+            off_values: vec![0.; pattern.off_sources.len()],
             column_scratch: vec![0.; pattern.scratch_len],
             zero_solution: if pattern.cols.len() >= super::solve_plan::SPARSE_MIN {
                 vec![0.; pattern.cols.len()]
@@ -212,6 +373,92 @@ impl Compact {
             rows: &self.pattern.rows[c.start..c.end],
             values: &self.values[c.start..c.end],
             diagonal: c.diag - c.start,
+        }
+    }
+
+    // In the serial sweeps, slice only the half being visited.
+    fn entries(&self, range: Range<usize>) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.pattern.rows[range.clone()]
+            .iter()
+            .copied()
+            .zip(self.values[range].iter().copied())
+    }
+
+    pub fn lower(&self, k: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        let c = &self.pattern.cols[k];
+        self.entries(c.diag + 1..c.end)
+    }
+
+    pub fn upper(&self, k: usize) -> (f64, impl Iterator<Item = (usize, f64)> + '_) {
+        let c = &self.pattern.cols[k];
+        (self.values[c.diag], self.entries(c.start..c.diag))
+    }
+
+    pub(super) fn has_sweep(&self) -> bool {
+        !self.pattern.sweep.is_empty()
+    }
+
+    #[inline(never)]
+    pub(super) fn sweep(&self, block: Range<usize>, work: &mut [f64]) {
+        let a = &self.values;
+        let rows = &self.pattern.indices;
+        let cols = &self.pattern.sweep[block.clone()];
+        let mut forward = block.clone().zip(cols);
+        while let Some((k, c)) = forward.next() {
+            let v = work[k];
+            if v == 0. {
+                continue;
+            }
+            let mut start = c.diag as usize + 1;
+            let end = start + c.lower as usize;
+            if c.pair_lower {
+                // Finish k+1 before using it. Keep the two subtractions
+                // distinct and skip either signed zero, even with Inf RHS.
+                let (_, next) = forward.next().unwrap();
+                work[k + 1] -= a[start] * v;
+                start += 1;
+                let w = work[k + 1];
+                if w != 0. {
+                    let p = next.diag as usize + 1;
+                    let b = &a[p..p + (end - start)];
+                    for ((&i, &l), &r) in rows[start..end].iter().zip(&a[start..end]).zip(b) {
+                        let x = &mut work[i as usize];
+                        *x -= l * v;
+                        *x -= r * w;
+                    }
+                    continue;
+                }
+            }
+            for (&i, &l) in rows[start..end].iter().zip(&a[start..end]) {
+                work[i as usize] -= l * v;
+            }
+        }
+        for (k, c) in block.zip(cols).rev() {
+            let end = c.diag as usize;
+            let v = work[k] / a[end];
+            work[k] = v;
+            if v != 0. {
+                let start = end - c.upper as usize;
+                let run = c.dense_upper as usize;
+                let split = end - run;
+                // Destinations within a column are unique. Visit the dense
+                // suffix first so the next pivot can start its division.
+                if run != 0 {
+                    for (dst, &u) in work[k - run..k].iter_mut().zip(&a[split..end]) {
+                        *dst -= u * v;
+                    }
+                }
+                for (&i, &u) in rows[start..split].iter().zip(&a[start..split]).rev() {
+                    work[i as usize] -= u * v;
+                }
+                if !self.off_values.is_empty() {
+                    let off = self.pattern.couplings(k);
+                    let dst = &self.pattern.off_rows[off.clone()];
+                    for (&i, &a) in dst.iter().zip(&self.off_values[off]) {
+                        work[i as usize] -= a * v;
+                    }
+                }
+            }
         }
     }
 
@@ -268,7 +515,29 @@ impl Compact {
                 current.dirty ^= bit;
                 updated += 1;
                 *root_updated += usize::from(root.contains(&k));
-                let (state, pivot, propagate) = self.factor_column(k, input, partial);
+                // A changed CSC slot marks its pivot even if it is only
+                // an off-block coupling. Leave clean columns untouched.
+                if !self.off_values.is_empty() {
+                    let off = self.pattern.couplings(k);
+                    let sources = &self.pattern.off_sources[off.clone()];
+                    for (a, &s) in self.off_values[off].iter_mut().zip(sources) {
+                        *a = input[s as usize];
+                    }
+                }
+                // Only a clean successor can observe whether L changed.
+                // With full coverage, normalize in place without a snapshot.
+                let masks = self.pattern.successor_masks(k);
+                let watch = partial
+                    && (self.pattern.masks.is_empty()
+                        || masks.iter().any(|&(w, bits)| {
+                            let dirty = if w == word {
+                                current.dirty
+                            } else {
+                                self.words[w].dirty
+                            };
+                            dirty & bits != bits
+                        }));
+                let (state, pivot, propagate) = self.factor_column(k, input, watch);
                 let old = std::mem::replace(&mut self.state[k], state).ratio;
                 if !state.upper_max.is_finite() || state.ratio == 0. {
                     self.words.fill(PivotWord::default());
@@ -284,14 +553,23 @@ impl Compact {
                 let warn = pivot <= limit * state.upper_max;
                 current.warnings = (current.warnings & !bit) | (u64::from(warn) << local);
                 if propagate {
-                    for &s in &successors[k] {
-                        // Successors are later pivots. Keep same-word marks
-                        // visible to this scan before writing the word back.
-                        debug_assert!(s > k);
-                        if s < end {
-                            current.dirty |= 1 << (s % 64);
-                        } else {
-                            self.mark(s);
+                    // Same-word marks must reach the live scan before writeback.
+                    if self.pattern.masks.is_empty() {
+                        for &s in &successors[k] {
+                            if s < end {
+                                current.dirty |= 1 << (s % 64);
+                            } else {
+                                self.mark(s);
+                            }
+                        }
+                    } else {
+                        for &(w, bits) in self.pattern.successor_masks(k) {
+                            if w == word {
+                                current.dirty |= bits;
+                            } else {
+                                self.words[w].dirty |= bits;
+                                self.pending[w / 64] |= 1 << (w % 64);
+                            }
                         }
                     }
                 }
@@ -319,11 +597,11 @@ impl Compact {
         &mut self,
         k: usize,
         input: &[f64],
-        partial: bool,
+        watch_lower: bool,
     ) -> (ColumnState, f64, bool) {
         let c = &self.pattern.cols[k];
         if c.end == c.start + 1 {
-            let pivot = input[self.pattern.sources[c.start]];
+            let pivot = input[self.pattern.sources[c.start] as usize];
             let ratio = super::factor_singleton(&mut self.values[c.start], pivot);
             return (
                 ColumnState {
@@ -341,23 +619,10 @@ impl Compact {
         let lower = diag + 1;
         let factor = |x: &mut [f64]| {
             for (v, &s) in x.iter_mut().zip(&self.pattern.sources[c.start..c.end]) {
-                *v = input[s];
+                *v = input[s as usize];
             }
-            match &c.updates {
-                Updates::Indexed(range) => self.pattern.products.apply(range.clone(), previous, x),
-                Updates::Dense(range) => {
-                    let mut tail = &mut x[..];
-                    for &m in &self.pattern.dense_lower[range.clone()] {
-                        // Earlier updates have finalized this U. Keep each
-                        // multiply and subtraction separately rounded.
-                        let (u, dst) = tail.split_first_mut().unwrap();
-                        let mult = &previous[m..m + dst.len()];
-                        for (v, &l) in dst.iter_mut().zip(mult) {
-                            *v -= l * *u;
-                        }
-                        tail = dst;
-                    }
-                }
+            if diag != 0 {
+                self.pattern.products.apply(c, previous, x);
             }
             let (upper, rest) = x.split_at_mut(diag);
             let (pivot, lower) = rest.split_first_mut().unwrap();
@@ -365,10 +630,10 @@ impl Compact {
             let ratio = super::normalize_lower(*pivot, lower);
             (ColumnState { ratio, upper_max }, pivot.abs())
         };
-        // Full passes need no snapshots. For partial passes keep up to
+        // When successors need change detection, keep up to
         // two old multipliers in registers. For longer L columns leave
         // the old bits in place until the new column is normalized.
-        if !partial || lower == column.len() {
+        if !watch_lower || lower == column.len() {
             let (state, pivot) = factor(column);
             (state, pivot, false)
         } else if let Some(bits) = super::short_lower(&column[lower..]) {
@@ -407,6 +672,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn narrow_schedule_declines_oversized_dimensions_and_input_slots() {
+        let large = vec![0; U16_SLOTS];
+        assert!(CompactPattern::new(&large, large.len(), |_| unreachable!()).is_none());
+        #[cfg(target_pointer_width = "64")]
+        {
+            let rows = [0];
+            let slots = [u32::MAX as usize + 1];
+            assert!(CompactPattern::new(&rows, 1, |_| (
+                ColumnPattern {
+                    rows: &rows,
+                    diagonal: 0
+                },
+                &slots
+            ))
+            .is_none());
+        }
+    }
+
+    #[test]
     fn dense_suffix_rounds_products_before_subtraction() {
         let rows: Vec<_> = (0..12).collect();
         let pattern = CompactPattern::new(&rows, 144, |diagonal| {
@@ -419,7 +703,7 @@ mod tests {
             )
         })
         .unwrap();
-        assert!(matches!(pattern.cols[1].updates, Updates::Dense(_)));
+        assert_eq!(pattern.cols[1].indexed, 0);
         let mut factor = Compact::new(&Arc::new(pattern));
         let delta = 2_f64.powi(-27);
         factor.values[..12].fill(1. + delta);
@@ -432,6 +716,37 @@ mod tests {
             assert_eq!(col.values[1], 1.);
             // A fused update would leave 2^-54 in each lower slot.
             assert!(col.values[2..].iter().all(|v| v.to_bits() == 0));
+        }
+    }
+
+    #[test]
+    fn mixed_updates_match_scalar_pivot_order() {
+        let rows: Vec<_> = (0..12).collect();
+        let first = [0, 1, 3, 5, 9];
+        let column = |diagonal| {
+            let r = if diagonal == 0 { &first[..] } else { &rows };
+            (ColumnPattern { rows: r, diagonal }, r)
+        };
+        let fill = first.len() + 11 * rows.len();
+        let values: Vec<_> = (0..fill).map(|i| (i % 31) as f64 / 37.).collect();
+        for pattern in [
+            CompactPattern::build(&rows, fill, column, Products::U16).unwrap(),
+            CompactPattern::build(&rows, fill, column, Products::U32).unwrap(),
+        ] {
+            for k in 2..rows.len() {
+                let c = &pattern.cols[k];
+                assert_eq!(c.indexed, 1);
+                let mut expected = [0.7; 12];
+                let mut actual = expected;
+                for (u, pred) in pattern.cols[..k].iter().enumerate() {
+                    let v = expected[u];
+                    for m in pred.diag + 1..pred.end {
+                        expected[pattern.rows[m]] -= values[m] * v;
+                    }
+                }
+                pattern.products.apply(c, &values[..c.start], &mut actual);
+                assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+            }
         }
     }
 
@@ -458,16 +773,18 @@ mod tests {
             CompactPattern::build(&perm, fill, column, Products::U16).unwrap(),
             CompactPattern::build(&perm, fill, column, Products::U32).unwrap(),
         ] {
-            let Updates::Indexed(products) = &pattern.cols[1].updates else {
-                panic!("the gap requires indexed updates");
+            assert_eq!(pattern.cols[1].indexed, 1);
+            let destinations = match &pattern.products {
+                Products::U16(p) => p.destinations.len(),
+                Products::U32(p) => p.destinations.len(),
             };
-            assert_eq!(products.len(), first.len() - 1);
+            assert_eq!(destinations, first.len() - 1);
             let delta = 2_f64.powi(-27);
             let mut x = [1.; 12];
             x[0] = 1. - delta;
             pattern
                 .products
-                .apply(products.clone(), &[1. + delta; 11], &mut x);
+                .apply(&pattern.cols[1], &[1. + delta; 11], &mut x);
             for (i, &v) in x.iter().enumerate().skip(1) {
                 // A fused update would leave 2^-54 at each touched slot.
                 assert_eq!(v.to_bits(), if i == 3 { 1_f64.to_bits() } else { 0 });

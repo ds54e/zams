@@ -592,6 +592,13 @@ impl Symbolic {
                     (panel.column(p % WIDTH), panel.sources(p % WIDTH))
                 })
             })
+            .and_then(|p| {
+                if solve_plan.segment_count() == 0 {
+                    p.with_dependencies(&successors, &off_block, off_count)
+                } else {
+                    Some(p)
+                }
+            })
             .map(Arc::new);
 
         // Compact factors already have a contiguous solve schedule.
@@ -1563,15 +1570,17 @@ impl HelixLu {
         // Newton and reduced plans use unit scales. Avoid streaming a
         // second CSC of ones and testing for underflow on every entry.
         let load_unit = |start: usize, dst: &mut [f64]| {
-            let mut bad = false;
-            let mut changed = false;
-            for (offset, slot) in dst.iter_mut().enumerate() {
-                let x = value(start + offset);
-                bad |= !x.is_finite();
-                changed |= slot.to_bits() != x.to_bits();
-                *slot = x;
-            }
-            (changed, bad)
+            let mut diff = 0;
+            let max = super::max_abs(
+                0.,
+                dst.iter_mut().enumerate().map(|(offset, slot)| {
+                    let x = value(start + offset);
+                    diff |= slot.to_bits() ^ x.to_bits();
+                    *slot = x;
+                    x
+                }),
+            );
+            (diff != 0, !max.is_finite())
         };
         let load = |j: usize, start: usize, dst: &mut [f64]| {
             if self.unit_scaling {
@@ -2087,13 +2096,35 @@ impl HelixLu {
     // from its original RHS without first copying it into the output buffer.
     fn substitute(&self, rhs: &[f64], work: &mut [f64]) {
         if let Some(plan) = self.compact_solve() {
-            serial(self, &self.symbolic.block_ends, rhs, work, |k| {
-                plan.column(k)
-            });
+            if plan.has_sweep() {
+                super::solve_plan::gather(self, rhs, work);
+                let ends = &self.symbolic.block_ends;
+                for (id, &end) in ends.iter().enumerate().rev() {
+                    let first = if id == 0 { 0 } else { ends[id - 1] };
+                    plan.sweep(first..end, work);
+                }
+                return;
+            }
+            serial(
+                self,
+                &self.symbolic.block_ends,
+                rhs,
+                work,
+                |k| plan.lower(k),
+                |k| plan.upper(k),
+            );
         } else if rhs.len() < SPARSE_MIN {
-            serial(self, &self.symbolic.block_ends, rhs, work, |k| {
-                self.column(k)
-            });
+            serial(
+                self,
+                &self.symbolic.block_ends,
+                rhs,
+                work,
+                |k| self.column(k).lower(),
+                |k| {
+                    let c = self.column(k);
+                    (c.values[c.diagonal], c.upper())
+                },
+            );
         } else if let Some(flat) = &self.symbolic.flat {
             self.symbolic
                 .solve_plan
@@ -3456,6 +3487,94 @@ mod tests {
                 warm.update(0, None, |s| next[s])?;
                 assert_eq!(solve(&warm), solve(&cold));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_sweep_refreshes_off_block_only_changes() -> Result<()> {
+        let mut a = dense_blocks(std::iter::repeat_n(2, 321));
+        let j = a.n - 1;
+        let slot = a.col_ptr[j];
+        a.row_idx.insert(slot, 0);
+        a.col_ptr[a.n] += 1;
+        let mut values = [2., 0., 0., 2.].repeat(321);
+        values.insert(slot, 1.);
+        let plan = HelixLu::reduced_plan(&a)?;
+        let mut lu = HelixLu::from_newton_plan(plan, 4);
+        lu.factor(&values)?;
+        assert!(lu.compact_solve().unwrap().has_sweep());
+        for v in [1., -0.5, 2., -0., 0.125] {
+            values[slot] = v;
+            lu.update(1, Some(&[j]), |s| values[s])?;
+            let mut x = vec![2.; a.n];
+            lu.solve(&mut x, &mut vec![0.; a.n]);
+            assert_eq!(x[0].to_bits(), ((2. - v) / 2.).to_bits());
+            assert!(x[1..].iter().all(|&x| x == 1.));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_schur_sweeps_match_scalar_updates_across_gaps_and_cancellation() -> Result<()> {
+        // A sparse chain feeds a dense boundary. An earlier singleton
+        // receives off-block contributions from multiple boundary pivots.
+        let n = 642;
+        let mut a = CscPattern {
+            n,
+            col_ptr: vec![0],
+            row_idx: Vec::new(),
+        };
+        let mut values = Vec::new();
+        for j in 0..n {
+            for i in 0..n {
+                if i == j
+                    || (i == 0 && j >= n - 47)
+                    || (i.min(j) > 0
+                        && (i.abs_diff(j) <= 2 || i.min(j) >= n - 47 || i.max(j) == n - 1))
+                {
+                    a.row_idx.push(i);
+                    values.push(if i == j {
+                        9. + (j % 7) as f64
+                    } else {
+                        -0.003 * ((i + j) % 11) as f64
+                    });
+                }
+            }
+            a.col_ptr.push(values.len());
+        }
+        let plan = HelixLu::reduced_plan(&a)?;
+        let mut lu = HelixLu::from_newton_plan(plan.clone(), 8);
+        lu.factor(&values)?;
+        let factor = lu.compact_solve().unwrap();
+        assert!(factor.has_sweep() && plan.off_count > 0);
+        let k = plan.root.start;
+        assert!(plan.root.len() >= 47);
+        let first = factor.lower(k).next().unwrap();
+        assert_eq!(first.0, k + 1);
+        let mut rhs = vec![-0.; n];
+        rhs[plan.row_perm[k]] = 1.;
+        for v in [
+            first.1,
+            0.3,
+            f64::INFINITY,
+            f64::from_bits(0xfff8_0000_0000_0042),
+        ] {
+            // The first case cancels the second pivot exactly. Its L
+            // updates must be skipped, including signed-zero destinations.
+            rhs[plan.row_perm[k + 1]] = v;
+            let mut reference = vec![0.; n];
+            serial(
+                &lu,
+                &plan.block_ends,
+                &rhs,
+                &mut reference,
+                |j| factor.lower(j),
+                |j| factor.upper(j),
+            );
+            let mut work = vec![f64::NAN; n];
+            lu.substitute(&rhs, &mut work);
+            assert!(super::super::same_stamp(&work, &reference));
         }
         Ok(())
     }
