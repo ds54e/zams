@@ -42,6 +42,7 @@ pub(super) struct ReducedScatter {
     pub(super) rhs: Vec<Part<RhsOp>>,
     pub(super) jac: Vec<Part<JacOp>>,
     groups: Vec<SlotGroups>,
+    five: Option<tape::Scatter>,
 }
 
 #[derive(Debug, PartialEq, Eq, Default)]
@@ -107,11 +108,12 @@ pub(super) struct ScatterCache {
 #[derive(Default)]
 #[repr(align(64))]
 pub(super) struct FiveTile {
-    rhs: [[f64; 4]; REDUCED_CHUNK],
-    jac: [[f64; 16]; REDUCED_CHUNK],
+    pub(super) rhs: [[f64; 4]; REDUCED_CHUNK],
+    pub(super) jac: [[f64; 16]; REDUCED_CHUNK],
 }
 
 impl FiveTile {
+    #[cfg(test)]
     pub(super) fn collect(&mut self, outputs: &[ReducedOutput], pins: &[FivePins], refresh: u16) {
         for (j, (out, pins)) in outputs.iter().zip(pins).enumerate() {
             let update = refresh & (1 << j) != 0;
@@ -124,6 +126,7 @@ impl FiveTile {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn copy_rows<const NB: usize, const W: usize>(
         &mut self,
@@ -140,6 +143,17 @@ impl FiveTile {
         if update {
             for (i, row) in rows.iter().enumerate() {
                 self.jac[j][4 * i..4 * i + NB].copy_from_slice(&row[5..5 + NB]);
+            }
+        }
+    }
+
+    pub(super) fn add_matrix(&self, pins: &[FivePins], jac: &mut Matrix) {
+        for (p, values) in pins.iter().zip(&self.jac) {
+            let rows = &p.rows[..p.len as usize];
+            for (&r, row) in rows.iter().zip(values.as_chunks::<4>().0) {
+                for (&c, &v) in rows.iter().zip(row) {
+                    jac.add(r as usize, c as usize, v);
+                }
             }
         }
     }
@@ -396,10 +410,18 @@ impl<T> Part<T> {
 }
 
 impl ReducedScatter {
-    pub(super) fn new(plan: &ReducedDevicePlan, map: &JacobianSlots) -> Self {
+    pub(super) fn new(plan: &ReducedDevicePlan, nnz: usize, slots: &[u32]) -> Self {
+        if !plan.five.is_empty() {
+            return Self {
+                rhs: Vec::new(),
+                jac: Vec::new(),
+                groups: Vec::new(),
+                five: Some(tape::Scatter::compile(plan, nnz, slots)),
+            };
+        }
         let mut rhs = Vec::new();
-        let mut jac = Vec::with_capacity(map.slots.len());
-        let mut targets = map.slots.iter();
+        let mut jac = Vec::with_capacity(slots.len());
+        let mut targets = slots.iter();
         for (device, ownership) in plan.devices.iter().enumerate() {
             let mut residual = |row: u32, index| {
                 rhs.push(WideOp {
@@ -434,17 +456,10 @@ impl ReducedScatter {
                     let n = local_rows.len();
                     let ni = n - boundary.len();
                     for (i, &row) in boundary.iter().enumerate() {
-                        if plan.five.is_empty() {
-                            let start = (ni + i) * (n + 1);
-                            residual(row, start + n);
-                            for j in ni..n {
-                                derivative(start + j, false);
-                            }
-                        } else {
-                            residual(row, i);
-                            for j in 0..boundary.len() {
-                                derivative(4 * i + j, false);
-                            }
+                        let start = (ni + i) * (n + 1);
+                        residual(row, start + n);
+                        for j in ni..n {
+                            derivative(start + j, false);
                         }
                     }
                 }
@@ -454,7 +469,7 @@ impl ReducedScatter {
         assert!(targets.next().is_none());
         // Stable grouping preserves the scalar addition order at each slot.
         jac.sort_by_key(|op| op.target);
-        let jac = Part::build(map.nnz, jac, |op| {
+        let jac = Part::build(nnz, jac, |op| {
             let device = u32::try_from(op.device).ok()?;
             if device >= COMBINED {
                 return None;
@@ -466,6 +481,7 @@ impl ReducedScatter {
             })
         });
         Self {
+            five: None,
             rhs: Part::build(plan.n_red, rhs, |op| {
                 Some(RhsOp {
                     device: op.device.try_into().ok()?,
@@ -494,6 +510,9 @@ impl ReducedScatter {
         cache: &mut ScatterCache,
         dispatch: Option<&mut shadow::Dispatch>,
     ) -> Result<()> {
+        if let Some(five) = &self.five {
+            return five.run(&cache.five, rhs, entries, workers, dispatch);
+        }
         enum Job<'a> {
             Rows(&'a Writes<RhsOp>, &'a mut [f64]),
             Slots(
@@ -528,16 +547,8 @@ impl ReducedScatter {
             .zip(&self.groups)
             .zip(&mut cache.parts)
             .map(|(((ops, part), group), cache)| Job::Slots(ops, part, group, cache));
-        let packed = &cache.five;
         let run = |job| {
             match job {
-                Job::Rows(Writes::Compact(ops), part) if !packed.is_empty() => {
-                    for op in ops {
-                        let d = op.device as usize;
-                        part[op.row as usize] +=
-                            packed[d / REDUCED_CHUNK].rhs[d % REDUCED_CHUNK][op.index as usize];
-                    }
-                }
                 Job::Rows(Writes::Compact(ops), part) => {
                     for op in ops {
                         part[op.row as usize] +=
@@ -546,19 +557,12 @@ impl ReducedScatter {
                 }
                 Job::Rows(Writes::Wide(ops), part) => {
                     for op in ops {
-                        let d = op.device;
-                        part[op.target] += if packed.is_empty() {
-                            outputs[d].local[op.index]
-                        } else {
-                            packed[d / REDUCED_CHUNK].rhs[d % REDUCED_CHUNK][op.index]
-                        };
+                        part[op.target] += outputs[op.device].local[op.index];
                     }
                 }
                 Job::Slots(ops, part, group, cache) => {
                     let value = |device: usize, index: usize, combined| {
-                        if !packed.is_empty() {
-                            packed[device / REDUCED_CHUNK].jac[device % REDUCED_CHUNK][index]
-                        } else if combined {
+                        if combined {
                             slopes[device].combined[index]
                         } else {
                             outputs[device].local[index]
@@ -818,6 +822,8 @@ impl EvalStamps<'_> {
 pub(super) struct Workspace {
     tiles: Vec<AlignedTile>,
     outputs: Vec<EvalStamps<'static>>,
+    endpoint_flow: Vec<f64>,
+    endpoint_status: Vec<(bool, f64)>,
 }
 
 #[cfg(test)]
@@ -843,6 +849,7 @@ pub(super) struct Colors {
     color_sizes: Box<[ColorSize]>,
     clear_jr: Box<[usize]>,
     clear_charge: Box<[usize]>,
+    endpoint: Option<tape::Endpoint>,
 }
 
 // Keep the lifetime of each exclusive slice in its handle. Only Colors::run
@@ -1476,11 +1483,40 @@ impl Colors {
         let clear_charge = (0..n)
             .filter(|&k| seen[k] && !seen[base[Charge as usize] + k])
             .collect();
+        // Shorted supernodes can give F and Q distinct writer sets. Keep
+        // those on the independent flow and charge streams above.
+        let endpoint =
+            if devices.len() >= MIN_PARALLEL_DEVICES
+                && devices
+                    .iter()
+                    .all(|d| d.rows.iter().copied().eq(d.charge_rows.iter().map(|q| q.0)))
+            {
+                tape::Endpoint::compile(
+                    n,
+                    ids.iter().enumerate().flat_map(|(rank, &id)| {
+                        let batch = &batches[id];
+                        batch.rows.iter().zip(&batch.voltage).enumerate().map(
+                            move |(i, (row, &r))| {
+                                let shared = row.flow & PRIVATE != 0;
+                                (
+                                    r,
+                                    if shared { id } else { rank },
+                                    batch.charge.start + i,
+                                    shared,
+                                )
+                            },
+                        )
+                    }),
+                )
+            } else {
+                None
+            };
         Some(Self {
             batch_size,
             color_sizes: sizes.into(),
             clear_jr,
             clear_charge,
+            endpoint,
             batches,
             order: ids.into(),
         })
@@ -1502,6 +1538,10 @@ impl Colors {
             .map(|p| p.device_offsets.len() - 1)
             .sum::<usize>();
         Workspace {
+            endpoint_flow: vec![0.; self.endpoint.as_ref().map_or(0, |p| p.len)],
+            endpoint_status: self.endpoint.as_ref().map_or_else(Vec::new, |_| {
+                vec![(false, f64::INFINITY); count.div_ceil(EVAL_DEVICES)]
+            }),
             tiles: self
                 .batches
                 .iter()
@@ -1569,6 +1609,87 @@ impl Colors {
         }
     }
 
+    // An all-native endpoint can consume each borrowed result immediately.
+    // No output reference crosses a worker boundary. The shared row sums
+    // wait for all callbacks, including the last partial job, to succeed.
+    #[allow(clippy::too_many_arguments)]
+    fn sample(
+        &self,
+        plan: &tape::Endpoint,
+        arenas: &mut [OsdiArena],
+        counters: Option<(Bsim4Pass, &mut [Bsim4Batch])>,
+        workspace: &mut Workspace,
+        charge: &mut [f64],
+        buffers: Buffers<'_>,
+        workers: usize,
+        request: &DeviceEvaluation<'_>,
+    ) -> Result<(bool, f64, u64, u64)> {
+        let mut counters = counters
+            .into_iter()
+            .flat_map(|(pass, batches)| batches.iter_mut().map(move |batch| (pass, batch)));
+        let mut flows = workspace.endpoint_flow.as_mut_slice();
+        let mut charges = &mut *charge;
+        let jobs = arenas
+            .chunks_mut(EVAL_DEVICES)
+            .zip(&mut workspace.endpoint_status)
+            .enumerate()
+            .map(|(job, (native, status))| {
+                let first = job * EVAL_DEVICES;
+                let batch = &self.batches[first / self.batch_size];
+                let j = first % self.batch_size;
+                let offsets = &batch.device_offsets[j..=j + native.len()];
+                let n = offsets[native.len()][0] - offsets[0][0];
+                let (f, rest) = std::mem::take(&mut flows).split_at_mut(n);
+                flows = rest;
+                let (q, rest) = std::mem::take(&mut charges).split_at_mut(n);
+                charges = rest;
+                (native, batch, offsets, counters.next(), status, f, q)
+            });
+        eval_jobs(
+            jobs,
+            workers,
+            |(native, batch, offsets, counter, status, f, q)| {
+                if let Some((pass, counter)) = counter {
+                    counter.begin(pass, native);
+                }
+                let mut limited = false;
+                let mut bound = f64::INFINITY;
+                let bindings = offsets.windows(2).map(|p| &batch.voltage[p[0][0]..p[1][0]]);
+                let mut pos = 0;
+                OsdiArena::eval_mapped_batch(
+                    native,
+                    request.x,
+                    bindings,
+                    request.t,
+                    request.flags,
+                    request.bias(),
+                    request.mapped_stamp(),
+                    |out| {
+                        let end = pos + out.f.len();
+                        f[pos..end].copy_from_slice(out.f);
+                        q[pos..end].copy_from_slice(out.q);
+                        pos = end;
+                        limited |= out.limited;
+                        if let Some(h) = out.bound_step {
+                            bound = bound.min(h);
+                        }
+                    },
+                )
+                .map_err(native_error)?;
+                *status = (limited, bound);
+                Ok(())
+            },
+        )?;
+        plan.run(&workspace.endpoint_flow, charge, buffers, workers)?;
+        let mut limited = false;
+        let mut bound = f64::INFINITY;
+        for &(l, h) in &workspace.endpoint_status {
+            limited |= l;
+            bound = bound.min(h);
+        }
+        Ok((limited, bound, 0, 0))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &self,
@@ -1584,6 +1705,19 @@ impl Colors {
         endpoint: bool,
         request: &DeviceEvaluation<'_>,
     ) -> Result<(bool, f64, u64, u64)> {
+        if let Some(plan) = self.endpoint.as_ref().filter(|_| {
+            endpoint
+                && !request.mode.limit
+                && !request.need_jacobian
+                && !request.latent
+                && request.trial.is_none()
+                && bypass.is_none()
+                && taylor.is_none()
+        }) {
+            return self.sample(
+                plan, arenas, counters, workspace, charge, buffers, workers, request,
+            );
+        }
         let dst = self.targets(buffers, endpoint, request);
         let size = self.batch_size;
         assert!(size.is_multiple_of(EVAL_DEVICES));
@@ -1973,16 +2107,10 @@ fn compact_and_wide_reduced_writes_preserve_order_and_signed_zero() -> Result<()
         boundaries: vec![],
         gathers: Vec::new(),
         five: Vec::new(),
+        pattern: None,
         jac_slots: Default::default(),
     };
-    let slots = JacobianSlots {
-        slots: vec![0, 0, 0, 1],
-        nnz: 2,
-        first_row: 0,
-        base: 0,
-        scatter: Default::default(),
-    };
-    let scatter = ReducedScatter::new(&plan, &slots);
+    let scatter = ReducedScatter::new(&plan, 2, &[0, 0, 0, 1]);
     assert!(matches!(scatter.jac[0].writes, Writes::Compact(_)));
     assert!(matches!(scatter.jac[1].writes, Writes::Wide(_)));
     let mut combined = vec![-0.; wide + 1];
@@ -2092,6 +2220,88 @@ fn fused_colors_wait_for_all_public_writers_within_each_pair() {
 }
 
 #[test]
+fn endpoint_tape_preserves_color_order_and_per_batch_charge_rounding() -> Result<()> {
+    const COUNT: usize = 9 * 64 + 7;
+    const N: usize = COUNT + 300;
+    let devices: Vec<_> = (0..COUNT)
+        .map(|i| {
+            // A shared rail, a chain of public writers (colors alternate),
+            // and a single writer. Include a short final job and stripe.
+            let batch = i / 64;
+            let rows = [0, batch + 1, batch + 2, i + 300];
+            Arc::new(InstanceSlots {
+                rows: rows.into(),
+                charge_rows: rows.map(Node).into(),
+                static_slots: vec![],
+                charge_slots: vec![],
+                columns: vec![],
+            })
+        })
+        .collect();
+    let colors = Colors::new(&devices, N, 0, 0).unwrap();
+    assert_ne!(colors.order[1], 1);
+    let plan = colors.endpoint.as_ref().unwrap();
+    let f: Vec<_> = (0..plan.len)
+        .map(|i| [1e16, -0., -1e16, 1., -3.][i % 5])
+        .collect();
+    let q: Vec<_> = f.iter().copied().rev().collect();
+    let request = DeviceEvaluation {
+        trial: None,
+        latent: false,
+        x: &[],
+        t: 0.,
+        flags: abi::ANALYSIS_TRAN,
+        gmin: 0.,
+        mode: EvalMode::SAMPLE,
+        need_jacobian: false,
+        tangent_source: TangentSource::Newton,
+        affine_stamp: false,
+        combined: None,
+    };
+    let run = |workers: Option<usize>| -> Result<_> {
+        let mut fields = [[0.; N]; 5];
+        let [flow, lim, scale, charge, qlim] = &mut fields;
+        let mut dst = Buffers {
+            flow,
+            lim,
+            scale,
+            charge,
+            qlim,
+            jr: &mut [],
+            jq: &mut [],
+        };
+        if let Some(workers) = workers {
+            for d in &devices {
+                for &r in &*d.rows {
+                    dst.flow[r] = f64::NAN;
+                    dst.scale[r] = f64::NAN;
+                    dst.charge[r] = f64::NAN;
+                }
+            }
+            plan.run(&f, &q, dst, workers)?;
+        } else {
+            colors.scalar_order(&mut dst, &request, |range, local, dst| {
+                for (&r, i) in devices[range].iter().flat_map(|d| d.rows.iter()).zip(local) {
+                    dst.flow[r] += f[i];
+                    dst.scale[r] += f[i].abs();
+                    dst.charge[r] += q[i];
+                }
+            });
+        }
+        Ok(fields
+            .as_flattened()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>())
+    };
+    let reference = run(None)?;
+    for workers in [1, 4, 8, 20] {
+        assert_eq!(run(Some(workers))?, reference);
+    }
+    Ok(())
+}
+
+#[test]
 fn projected_charge_rows_do_not_change_voltage_or_flow_bindings() {
     let device = Arc::new(InstanceSlots {
         rows: Arc::from([2, 0, 1]),
@@ -2100,6 +2310,8 @@ fn projected_charge_rows_do_not_change_voltage_or_flow_bindings() {
         charge_slots: vec![],
         columns: vec![],
     });
+    let projected = Colors::new(&vec![device.clone(); MIN_PARALLEL_DEVICES], 3, 0, 0).unwrap();
+    assert!(projected.endpoint.is_none());
     let colors = Colors::new(&[device], 3, 0, 0).unwrap();
     let plan = &colors.batches[0];
     assert_eq!(plan.voltage, [2, 0, 1]);
