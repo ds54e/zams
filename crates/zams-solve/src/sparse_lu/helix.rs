@@ -127,7 +127,7 @@ pub struct HelixLu {
     // belongs to the numeric factor, never the shared symbolic schedule.
     factor_gen: u64,
     inverse_norm: OnceLock<f64>,
-    // Only linear stamps with competing column maxima need augmenting paths.
+    // Linear refreshes share candidate column scales with weighted matching.
     matching: Option<Box<ordering::MatchingScratch>>,
     // Every matched row was certified by match_column_maxima. Only then
     // are the column scales independent of changes to other columns.
@@ -1064,30 +1064,48 @@ impl HelixLu {
     fn match_column_maxima(
         &mut self,
         values: &[f64],
-        columns: impl Iterator<Item = usize>,
+        columns: impl ExactSizeIterator<Item = usize> + Clone,
     ) -> bool {
-        for j in columns {
-            let Some(col) = self.maximum_scale(values, j) else {
-                return false;
-            };
+        let maximum = |j| Self::maximum_scale(&self.symbolic, values, j);
+        let mut commit = |j, col| {
             self.col_scale[j] = col;
-            // All row duals are zero. Fill contiguous CSC slots while
-            // the column is hot, without another gather by row index.
+            // All row duals are zero, so no row-index gather is needed.
             self.scale[self.symbolic.pattern.column(j)].fill(col);
+        };
+        // A single column can commit immediately after certification.
+        if columns.len() <= 1 {
+            for j in columns {
+                let Some(col) = maximum(j) else { return false };
+                commit(j, col);
+            }
+            return true;
+        }
+
+        // A declined rematch must leave both scale arrays intact for factor().
+        // Stage each maximum once in the reusable assignment workspace.
+        let scratch = self.matching.get_or_insert_with(Box::default);
+        let pending = &mut scratch.assignment.col_scale;
+        pending.resize(columns.len(), 0.);
+        for (j, dst) in columns.clone().zip(pending.iter_mut()) {
+            let Some(col) = maximum(j) else { return false };
+            *dst = col;
+        }
+        for (j, &col) in columns.zip(pending.iter()) {
+            commit(j, col);
         }
         true
     }
 
-    fn maximum_scale(&self, values: &[f64], j: usize) -> Option<f64> {
-        let row = self.symbolic.row_perm[self.symbolic.col_order[j]];
+    fn maximum_scale(plan: &Symbolic, values: &[f64], j: usize) -> Option<f64> {
+        let row = plan.row_perm[plan.col_order[j]];
         let mut matched = 0.;
         let mut other = 0_f64;
-        for s in self.symbolic.pattern.column(j) {
+        for s in plan.pattern.column(j) {
             let x = values[s].abs();
             if !x.is_finite() {
                 return None;
             }
-            if self.symbolic.pattern.row_idx[s] == row {
+            if plan.pattern.row_idx[s] == row {
                 matched = x;
             } else {
                 other = other.max(x);
@@ -1109,14 +1127,13 @@ impl HelixLu {
 
     // A fresh numeric match has not passed through refresh_scales yet.
     // Certify its existing scales without modifying a factored matrix.
+    // Unit-scaled plans skip multiplication in try_static until a full refresh.
     pub(crate) fn certify_column_maxima(&mut self, values: &[f64]) {
-        if self.valid && !self.fallback && !self.column_maxima {
+        if self.valid && !self.fallback && !self.column_maxima && !self.unit_scaling {
             self.column_maxima = self.row_scale.iter().all(|&r| r == 1.)
-                && self
-                    .col_scale
-                    .iter()
-                    .enumerate()
-                    .all(|(j, &scale)| self.maximum_scale(values, j) == Some(scale));
+                && self.col_scale.iter().enumerate().all(|(j, &scale)| {
+                    Self::maximum_scale(&self.symbolic, values, j) == Some(scale)
+                });
         }
     }
 
@@ -2973,6 +2990,39 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn factor_after_declined_linear_refresh_solves_the_factored_matrix() -> Result<()> {
+        let a = dense_blocks(std::iter::once(2));
+        let v0 = [4., 1., 2., 1.];
+        let v1 = [4., 3., 2., 0.1];
+        let mut lu = HelixLu::analyze(&a, &v0, 1)?;
+        lu.factor(&v0)?;
+        // Column zero passes, but column one requires a different matching.
+        assert!(!lu.update_linear(&v1, None)?);
+        lu.factor(&v0)?;
+        let mut x = [1., 1.];
+        lu.solve(&mut x, &mut [0.; 2]);
+        assert_eq!(x, [-0.5, 1.5]);
+        Ok(())
+    }
+
+    #[test]
+    fn unit_scaled_plan_column_refresh_solves_the_refreshed_matrix() -> Result<()> {
+        let a = dense_blocks(std::iter::once(2));
+        let v1 = [1., 0.25, 0.5, 1.];
+        let v2 = [4., 0.25, 0.5, 1.];
+        let mut lu = HelixLu::analyze_pattern(&a, None, 1)?;
+        lu.factor(&v1)?;
+        lu.certify_column_maxima(&v1);
+        assert!(!lu.can_refresh_columns());
+        assert!(lu.update_linear(&v2, Some(&[0]))?);
+        let mut x = [1., 1.];
+        lu.solve(&mut x, &mut [0.; 2]);
+        assert!((x[0] - 0.5 / 3.875).abs() <= 1e-15, "{x:?}");
+        assert!((x[1] - 3.75 / 3.875).abs() <= 1e-15, "{x:?}");
         Ok(())
     }
 
