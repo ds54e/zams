@@ -154,7 +154,7 @@ jobs:
             --test v0240_runner_v4 --test v025_complexity --test v032_finfet_gan_osdi \
             --test v0390_rfic --test v0400_frozen_stb --test v0400_tral_pdk_general \
             --test v0430_deck_center --test v0440_rom_export \
-            --test v0440_shared_tape_mc --test v0440_sim_windows
+            --test v0440_shared_tape_mc --test v0440_sim_windows --test v0460_cli_native_bsim4
 
   cosim-runners:
     if: ${{ github.repository == 'ds54e/zams' && !cancelled() && needs.docs.result == 'success' && needs.docs.outputs.run_code != 'false' }}
@@ -264,9 +264,10 @@ jobs:
           cargo fetch --locked
           cargo build --offline --locked -p zams-cli --bin zams
           cargo test --offline --locked -p zams-cli --lib --test v020_cross_os_paths --test v020_pdk_install_doctor \
-            --test v014_pdk_install --test v032_finfet_gan_osdi --test v0440_rom_export --test v0440_sim_windows
-      - name: Test harmonic balance and native BSIM4 on ARM64
-        run: cargo test --offline --locked -p zams-solve --test v0460_hb_turbo --test v0460_native_bsim4_soa
+            --test v014_pdk_install --test v032_finfet_gan_osdi --test v0440_rom_export \
+            --test v0440_sim_windows --test v0460_cli_native_bsim4
+      - name: Test harmonic balance, PSS and native BSIM4 on ARM64
+        run: cargo test --offline --locked -p zams-solve --test v0460_hb_turbo --test v0460_native_bsim4_soa --test v0470_pss_turbo
       - name: Verify the native binary and empty-home doctor report
         run: |
           set -euo pipefail
@@ -380,7 +381,7 @@ jobs:
             --test v0240_runner_v4 --test v025_complexity --test v032_finfet_gan_osdi `
             --test v0390_rfic --test v0400_frozen_stb --test v0400_tral_pdk_general `
             --test v0430_deck_center --test v0440_rom_export `
-            --test v0440_shared_tape_mc --test v0440_sim_windows `
+            --test v0440_shared_tape_mc --test v0440_sim_windows --test v0460_cli_native_bsim4 `
             -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test remaining workspace crates on Windows x64

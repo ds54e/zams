@@ -36,12 +36,16 @@ def check_names(jobs):
     return names
 
 
+def cargo_test_commands(script):
+    """Join Bash and PowerShell continuations before matching test commands."""
+    script = re.sub(r"[\\`]\n\s*", " ", script)
+    return re.findall(r"^ *(?:run: )?(cargo test .*)", script, re.MULTILINE)
+
+
 def leg_commands(job, leg):
-    """Cargo test commands of a matrix leg, with line continuations joined."""
     steps = [step for step in re.split(r"^      - ", job, flags=re.MULTILINE)
              if f"if: matrix.leg == '{leg}'\n" in step]
-    script = re.sub(r"[\\`]\n\s*", " ", "\n".join(steps))
-    return re.findall(r"cargo test .*", script)
+    return cargo_test_commands("\n".join(steps))
 
 
 class PublicWorkflows(unittest.TestCase):
@@ -161,10 +165,18 @@ class PublicWorkflows(unittest.TestCase):
 
     def test_macos_runs_hb_and_native_bsim4(self):
         jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
-        commands = re.findall(r"cargo test --offline --locked -p zams-solve (.*)", jobs["test-macos"])
-        targets = re.findall(r"--test (\w+)", " ".join(commands))
-        for target in ("v0460_hb_turbo", "v0460_native_bsim4_soa"):
-            self.assertIn(target, targets)
+        commands = cargo_test_commands(jobs["test-macos"])
+        required = {
+            "zams-solve": ("v0460_hb_turbo", "v0460_native_bsim4_soa", "v0470_pss_turbo"),
+            "zams-cli": ("v0440_sim_windows", "v0460_cli_native_bsim4"),
+        }
+        for crate, targets in required.items():
+            with self.subTest(crate=crate):
+                prefix = f"cargo test --offline --locked -p {crate} "
+                args = " ".join(cmd.split(" -- ")[0] for cmd in commands if cmd.startswith(prefix))
+                selected = re.findall(r"--test (\w+)", args)
+                for target in targets:
+                    self.assertEqual(selected.count(target), 1, target)
 
     def test_archive_smoke_expects_the_current_result_schema(self):
         smoke = (SCRIPTS / "archive_smoke.py").read_text()
