@@ -12,6 +12,8 @@ use zams_osdi::abi;
 pub mod activity;
 #[path = "ccc/multirate.rs"]
 pub(crate) mod multirate;
+#[path = "ccc/vx_driver.rs"]
+pub mod vx_driver;
 #[path = "ccc/vx_islands.rs"]
 pub(crate) mod vx_islands;
 
