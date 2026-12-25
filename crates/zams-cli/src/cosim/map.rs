@@ -823,10 +823,12 @@ pub(crate) struct Map {
     // Zero denotes a scalar. A one-element array retains its subscript.
     pub(super) udn_shapes: BTreeMap<String, usize>,
     pub(super) d2a_real: Vec<RealDrive>,
-    pub(super) drift_report_only: bool,
+    pub(super) report_only: bool,
     pub(super) rnm_drift: BTreeMap<String, f64>,
     pub(super) a2d_real: Vec<RealSense>,
     pub(super) declared_rails: Vec<[Option<String>; 2]>,
+    // Only the root MAP v4 declarations opt a supply into power checks.
+    pub(super) power_domains: Vec<String>,
     pub(super) sample_ps: u64,
     pub(super) probes: Vec<String>,
     pub(super) jitter: Option<super::jitter::Request>,
@@ -848,6 +850,14 @@ pub(super) struct PowerRail {
     pub(super) reference: String,
     branch: String,
     island: Option<String>,
+}
+
+/// Trial-local position in the ordered transient readings. A deck .meas
+/// with a similar column name must never become a power sample.
+pub(super) struct Snapshot {
+    pub group: usize,
+    pub reading: usize,
+    pub time_s: f64,
 }
 
 impl PowerRail {
@@ -889,6 +899,26 @@ impl PowerRail {
 }
 
 impl Map {
+    pub(super) fn check_activity(&self, monitoring: bool) -> Result<()> {
+        if self.sample_ps == 0
+            || !monitoring
+                && self.d2a.is_empty()
+                && self.host.is_empty()
+                && self.a2d.is_empty()
+                && self.d2a_real.is_empty()
+                && self.a2d_real.is_empty()
+                && self.capture.is_none()
+                && self.jitter.is_none()
+                && self.power_rails.is_empty()
+                && self.snapshots.is_empty()
+        {
+            return Err(
+                "require positive sample_ps and at least one mapped port or measurement".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn io_ports(&self) -> impl Iterator<Item = (&[Port; 2], &Port, &IoModel)> {
         let outputs = &self.d2a[self.d2a.len() - 2 * self.io.len()..];
         let inputs = &self.a2d[self.a2d.len() - self.io.len()..];
@@ -923,7 +953,7 @@ impl Map {
     pub(super) fn add_rail_measures(
         &self,
         decks: &mut [(String, super::LoadedDeck)],
-    ) -> Result<()> {
+    ) -> Result<Vec<Snapshot>> {
         for rail in &self.power_rails {
             let owner = rail.owner(decks.iter().map(|(name, _)| name.as_str()))?;
             let deck = &mut decks[owner].1;
@@ -1008,10 +1038,11 @@ impl Map {
             portable_udn: false,
             udn_shapes: BTreeMap::new(),
             d2a_real: vec![],
-            drift_report_only: false,
+            report_only: false,
             rnm_drift: BTreeMap::new(),
             a2d_real: vec![],
             declared_rails: Vec::new(),
+            power_domains: Vec::new(),
             sample_ps: 1,
             probes: vec![],
             jitter: None,
@@ -1159,7 +1190,14 @@ impl Map {
                 }
                 "power_rails" => map.power_rails = j.array(PowerRail::parse)?,
                 "snapshots" => map.snapshots = v4::snapshots(j)?,
-                "power_domains" => map.declared_rails.extend(v4::power_domains(j)?),
+                "power_domains" => {
+                    map.power_domains = v4::power_domains(j)?;
+                    map.declared_rails.extend(
+                        map.power_domains
+                            .iter()
+                            .map(|name| [Some(name.clone()), None]),
+                    );
+                }
                 "probes" => map.probes = j.array(|j| j.string())?,
                 "d2a" => map.d2a = j.array(Port::parse)?,
                 "a2d_real" => map.a2d_real = j.array(RealSense::parse)?,
@@ -1177,7 +1215,7 @@ impl Map {
                 return Err(format!("trailing data in {key}").into());
             }
         }
-        map.drift_report_only = report_only;
+        map.report_only = report_only;
         for req in &mut map.timing {
             req.report_only |= report_only;
         }
@@ -1528,21 +1566,9 @@ impl Map {
         {
             check_island(&map.islands, island.as_deref())?;
         }
-        if map.sample_ps == 0
-            || map.d2a.is_empty()
-                && map.host.is_empty()
-                && map.a2d.is_empty()
-                && map.d2a_real.is_empty()
-                && map.a2d_real.is_empty()
-                && map.capture.is_none()
-                && map.jitter.is_none()
-                && map.power_rails.is_empty()
-                && map.snapshots.is_empty()
-        {
-            return Err(
-                "require positive sample_ps and at least one mapped port or measurement".into(),
-            );
-        }
+        // A domain can be the sole measurement. Recheck once the deck
+        // parameters establish whether a monitor is actually bound.
+        map.check_activity(!map.power_domains.is_empty())?;
         for name in map
             .packed_drives()
             .chain(map.packed_senses().iter().map(|s| &s.port))

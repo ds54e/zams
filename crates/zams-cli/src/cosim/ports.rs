@@ -6,6 +6,7 @@ pub(crate) mod inventory;
 mod legacy;
 pub(super) use electrical::electrical;
 mod lower;
+mod sky130;
 use super::{read_sv, Backend, DigitalBackend, Map, Result};
 use hierarchy::check_ports;
 use std::{
@@ -1223,7 +1224,14 @@ fn reject_struct_conditionals(words: &[&str], native_xezim: Option<&Path>) -> Re
     Ok(())
 }
 
+pub(super) struct Sky130 {
+    // The selected POR ports can change between trials of the same image.
+    pub scalar_ports: BTreeSet<String>,
+    pub masked: bool,
+}
+
 pub(super) struct Validated {
+    pub sky130: Option<std::result::Result<Sky130, String>>,
     pub ranges: BTreeMap<String, (i128, i128)>,
     pub check_timescales: Vec<String>,
     pub lowered: Option<(usize, String)>,
@@ -1388,6 +1396,17 @@ pub(super) fn validate(
             }
             let mut validated = validate_ports(inputs, words, confirm_scales, top, map)?;
             hierarchy::observe(words, top, &map.rtl, &mut validated.real)?;
+            if let Some(index) = map
+                .d2a
+                .iter()
+                .position(|p| p.name == super::power::CANARY)
+                .filter(|_| !map.power_domains.is_empty())
+            {
+                let mask = matches!(backend, Backend::Verilator(_))
+                    .then(|| (super::width(&map.d2a), super::width(&map.d2a[..index])));
+                validated.sky130 =
+                    Some(sky130::validate(words, top, mask).map_err(|e| format!("SKY130: {e}")));
+            }
             if matches!(backend, Backend::Verilator(_)) {
                 // A two-state pin carries only aval. The explicit DPI adapter
                 // assigns the matching mask in the selected, preprocessed top.
@@ -1499,6 +1518,7 @@ fn validate_ports(
         }
     }
     Ok(Validated {
+        sky130: None,
         ranges,
         check_timescales: delayed.into_iter().map(str::to_owned).collect(),
         lowered,

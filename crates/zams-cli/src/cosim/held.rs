@@ -48,6 +48,8 @@ pub(super) fn advance(
             c.needs_dense().then(Vec::new)
         };
         c.observe(&events, log)?;
+        // DRIVE stays at the cut. Analog reset receivers still see each OPEN.
+        c.power.wire(&c.drives, &c.senses, &c.host.bits);
         let settled = c.settle_islands(PhysTime::at(tick), &[])?;
         c.observe(&settled, log)?;
         if let Some(row) = row {

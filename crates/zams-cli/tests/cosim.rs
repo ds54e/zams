@@ -9,6 +9,9 @@ use zams_cli::xwf2::Reader;
 #[path = "support/executable.rs"]
 mod executable;
 
+#[path = "support/ckp4.rs"]
+mod ckp4;
+
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -3039,41 +3042,14 @@ fn check_sar_peers(
     );
     for &name in &peers[1..] {
         assert_eq!(run(name, None), reference, "{name}");
-        // CKP4 binds the producing engine. Compare every common byte,
-        // including the journal, branch accounting and observe digest.
-        // Each cross-restore below independently verifies the outer digest.
         let common = |peer: &str| {
             let image = b.bytes(&format!("{peer}.ckp"));
-            let body = image.strip_prefix(b"ZAMSCOSIMCKP4").unwrap();
-            let mut offset = 64;
-            for _ in 0..5 {
-                let len = u64::from_le_bytes(body[offset..offset + 8].try_into().unwrap());
-                offset += 8 + len as usize;
-            }
-            let len = u64::from_le_bytes(body[offset..offset + 8].try_into().unwrap()) as usize;
-            let end = offset + 8 + len;
-            let branch = std::str::from_utf8(&body[offset + 8..end]).unwrap();
-            let (before, metadata) = branch.split_once("peer_sha256=").unwrap();
-            let (digest, metadata) = metadata.split_once("\nbackend=").unwrap();
-            let (backend, after) = metadata.split_once('\n').unwrap();
-            assert_eq!(digest.len(), 64);
-            assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
-            assert_eq!(
-                backend,
-                match peer {
-                    "legacy-cmd" => "cmd",
-                    name if name.starts_with("celox") => "celox",
-                    name => name,
-                }
-            );
-            assert_eq!(body.len() - end, 128);
-            [
-                &body[..offset],
-                before.as_bytes(),
-                after.as_bytes(),
-                &body[end..end + 64],
-            ]
-            .concat()
+            let backend = match peer {
+                "legacy-cmd" => "cmd",
+                name if name.starts_with("celox") => "celox",
+                name => name,
+            };
+            ckp4::common(&image, backend).0
         };
         assert!(common(name) == common("icarus"), "{name} checkpoint");
     }

@@ -46,6 +46,19 @@ fn clock_edges_preserve_rational_tick_boundaries() {
 }
 
 #[test]
+fn wire_femtoseconds_are_exact_and_checked() {
+    for quantum in [1, 10, 100, 1000] {
+        let last = u64::MAX / quantum;
+        assert_eq!(SvTick(0).femtoseconds(quantum), Ok(0));
+        assert_eq!(SvTick(last).femtoseconds(quantum), Ok(last * quantum));
+        if quantum > 1 {
+            assert!(SvTick(last + 1).femtoseconds(quantum).is_err());
+        }
+    }
+    assert!(SvTick(0).femtoseconds(0).is_err());
+}
+
+#[test]
 fn convenience_conversion_validates_its_range() {
     for (sec, tick) in [
         (-1., 1.),

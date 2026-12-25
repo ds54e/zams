@@ -26,6 +26,7 @@ mod timing;
 pub(crate) use islands::address;
 mod map;
 mod ports;
+mod power;
 mod profile;
 use zams_cli::publish;
 mod recording;
@@ -619,6 +620,7 @@ struct Circuit<'a> {
     observe_sha256: String,
     recording: bool,
     scalars: ScalarSink<'a>,
+    power: power::Monitor,
     rnm: Rnm,
     bridge: ConnectModuleBridge,
     resistances: Vec<crate::devices::resistance::Resistances>,
@@ -801,6 +803,8 @@ impl<'a> Circuit<'a> {
             groups[group].guards.push(guard);
         }
         let host = stim::Host::new(&map.host, &mut labels);
+        let power =
+            power::Monitor::bind(map, &groups, &labels, &pads).map_err(crate::outcome::input)?;
         let mut scalars = ScalarSink {
             max_steps: vec![0.; groups.len()],
             timing: map
@@ -1059,6 +1063,7 @@ impl<'a> Circuit<'a> {
             // Cold verification compares a complete private waveform even with --no-wave.
             recording: !flags.contains_key("--no-wave") || flags.contains_key("--verify-cold"),
             scalars,
+            power,
             rnm,
             bridge,
             resistances,
@@ -1098,7 +1103,13 @@ impl<'a> Circuit<'a> {
 
     fn sample_seal(&mut self) -> Result<()> {
         self.scalars
-            .sample_seal(self.bridge.solver(), self.sealed, self.quantum)
+            .sample_seal(self.bridge.solver(), self.sealed, self.quantum)?;
+        self.power.seal(
+            self.bridge.solver(),
+            self.sealed,
+            self.quantum,
+            &self.scalars.groups,
+        )
     }
 
     fn schema(&self) -> Vec<String> {
@@ -1264,6 +1275,7 @@ impl<'a> Circuit<'a> {
         for check in &mut self.scalars.timing {
             check.wire(tick, &self.drives, &self.senses);
         }
+        self.power.wire(&self.drives, &self.senses, &self.host.bits);
         let deliver_next = !events.is_empty();
         self.observe(&events, log)?;
         Ok(Settlement {
@@ -1867,11 +1879,14 @@ pub(crate) fn deck_flags(flags: &Flags) -> Flags {
         .collect()
 }
 
-fn prepare_decks(decks: &mut [(String, LoadedDeck)], map: &Map) -> Result<f64> {
+fn prepare_decks(
+    decks: &mut [(String, LoadedDeck)],
+    map: &Map,
+) -> Result<(f64, Vec<map::Snapshot>)> {
     for (_, deck) in decks.iter() {
         crate::soa::reject_cosim_assertions(deck)?;
     }
-    map.add_rail_measures(decks)?;
+    let snapshots = map.add_rail_measures(decks)?;
     let tran = decks
         .iter()
         .find_map(|(_, deck)| deck.tran)
@@ -1885,7 +1900,7 @@ fn prepare_decks(decks: &mut [(String, LoadedDeck)], map: &Map) -> Result<f64> {
             return Err(format!("island {name:?} has a different transient stop time").into());
         }
     }
-    Ok(tran.1)
+    Ok((tran.1, snapshots))
 }
 
 fn input_role(arg: &str) -> Result<&'static str> {
@@ -2083,8 +2098,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     }
     crate::outcome::phase(crate::Exit::Input);
     let (map, mut decks) = standalone(&flags, &include_dirs)?;
-    let end = prepare_decks(&mut decks, &map)?;
-    let session = Session::new(&flags, map, end, clock)?;
+    let (end, snapshots) = prepare_decks(&mut decks, &map)?;
+    let mut session = Session::new(&flags, map, end, clock)?;
+    session.snapshots = snapshots.into();
     check_columns(&session.scalar_labels(&decks, &flags))?;
     if !flags.contains_key("--no-wave") {
         session.check_wave_grid()?;
@@ -2242,6 +2258,7 @@ impl Clock {
 #[derive(Clone)]
 pub(crate) struct Session {
     map: std::sync::Arc<Map>,
+    snapshots: std::sync::Arc<[map::Snapshot]>,
     pub(crate) end: f64,
     stop: SvTick,
     period: u64,
@@ -2307,6 +2324,7 @@ impl Session {
             .ok_or("sample_ps exceeds tick range")?;
         let mut session = Self {
             map: map.into(),
+            snapshots: Default::default(),
             end,
             stop: SvTick(0),
             period,
@@ -2320,8 +2338,9 @@ impl Session {
     }
 
     pub(crate) fn for_decks(&self, decks: &mut [(String, LoadedDeck)]) -> Result<Self> {
-        let end = prepare_decks(decks, &self.map)?;
+        let (end, snapshots) = prepare_decks(decks, &self.map)?;
         let mut session = self.clone();
+        session.snapshots = snapshots.into();
         if session.end != end {
             session.set_end(end)?;
         }
@@ -2612,6 +2631,10 @@ impl Session {
         mut trial: Trial<'_>,
         recording: Option<&mut CliRecording>,
     ) -> Result<TrialResult> {
+        trial
+            .circuit
+            .power
+            .check_peer(&self.map, recording.as_ref().is_some_and(|r| r.held_drive))?;
         if recording.is_some() {
             crate::outcome::phase(crate::Exit::Exec);
         }
@@ -2862,6 +2885,14 @@ impl Session {
         if let Some(includes) = includes {
             self.prepare_vector_labels(flags, includes)?;
         }
+        let start = |inputs| -> Result<_> {
+            let mut circuit = Circuit::new(inputs, map, stop, mode, quantum, named_islands, flags)?;
+            circuit
+                .power
+                .bind_snapshots(&self.snapshots, &circuit.scalars.groups)
+                .map_err(crate::outcome::input)?;
+            Ok(circuit)
+        };
         let mut floor = if map.jitter.is_some()
             && inputs
                 .iter()
@@ -2872,19 +2903,11 @@ impl Session {
                 // The bridge keeps the noise clock and its history restarts at zero gain.
                 config.noise_scale = 0.;
             }
-            Some(Circuit::new(
-                quiet,
-                map,
-                stop,
-                mode,
-                quantum,
-                named_islands,
-                flags,
-            )?)
+            Some(start(quiet)?)
         } else {
             None
         };
-        let mut circuit = Circuit::new(inputs, map, stop, mode, quantum, named_islands, flags)?;
+        let mut circuit = start(inputs)?;
         stim::bind(self, flags, replay.as_ref(), &mut circuit, floor.as_mut())?;
         Ok(Trial {
             count_phases: flags.contains_key("--phase-counters"),
@@ -2926,6 +2949,7 @@ fn exchange(
         ..
     } = trial;
     let mut cut = replay.as_ref().map(|r| r.cut.clone());
+    circuit.power.recording(save.is_some());
     let starts = trial.count_phases.then(|| {
         (0..decks.len())
             .map(|i| crate::sim::TransientStart::capture(circuit.bridge.solver().group(i).unwrap()))
@@ -3366,6 +3390,7 @@ fn exchange(
                 save.wire.record(frame, ending, ack)?;
             }
             if let Some(staged) = staged {
+                circuit.power.recording(false);
                 staged
                     .publish_branch(
                         &save.take().unwrap(),
@@ -3534,6 +3559,7 @@ fn exchange(
             .iter()
             .flat_map(|t| t.verdicts(quantum))
             .collect();
+        circuit.power.report(&mut checks, map.report_only, out)?;
         drift::report(
             map,
             &circuit.rnm.meters,

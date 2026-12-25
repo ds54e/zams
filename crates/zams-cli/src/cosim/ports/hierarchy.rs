@@ -6,7 +6,7 @@ use super::{
 };
 use std::rc::Rc;
 
-type Words<'a> = &'a [&'a str];
+pub(super) type Words<'a> = &'a [&'a str];
 
 pub(super) struct Leaf<'a> {
     module: &'a str,
@@ -206,7 +206,7 @@ fn item_indices(body: Words<'_>, observe: bool) -> impl Iterator<Item = usize> +
     scope_tokens(body, observe).filter(|&i| item_start(&body[..i]))
 }
 
-fn module_parts<'a>(decl: Words<'a>) -> Result<(Words<'a>, Words<'a>, Words<'a>)> {
+pub(super) fn module_parts<'a>(decl: Words<'a>) -> Result<(Words<'a>, Words<'a>, Words<'a>)> {
     let header = match decl {
         [_, "static" | "automatic", _, tail @ ..] | [_, _, tail @ ..] => tail,
         _ => return Err("invalid module declaration".into()),
@@ -516,7 +516,10 @@ pub(super) fn observe(
     Ok(())
 }
 
-fn definition<'a>(modules: &BTreeMap<&str, Option<Words<'a>>>, name: &str) -> Result<Words<'a>> {
+pub(super) fn definition<'a>(
+    modules: &BTreeMap<&str, Option<Words<'a>>>,
+    name: &str,
+) -> Result<Words<'a>> {
     modules
         .get(name)
         .copied()
