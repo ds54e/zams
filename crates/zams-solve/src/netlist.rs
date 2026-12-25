@@ -328,6 +328,7 @@ fn current_switch(
     p: crate::Node,
     n: crate::Node,
     state: &[&str],
+    multiplier: f64,
 ) -> Result<Switch> {
     let card = model
         .filter(|c| c.model_type == "csw")
@@ -341,10 +342,11 @@ fn current_switch(
     Ok(Switch {
         p,
         n,
-        ron: card.get("ron", 1.),
-        roff: b.switch_roff(card.value("roff")),
-        threshold: card.get("it", 0.),
-        hysteresis: card.get("ih", 0.),
+        // The sensing branch carries the sum of the parallel copies' currents.
+        ron: card.get("ron", 1.) / multiplier,
+        roff: b.switch_roff(card.value("roff")) / multiplier,
+        threshold: card.get("it", 0.) * multiplier,
+        hysteresis: card.get("ih", 0.) * multiplier,
         on,
         control: None,
     })
@@ -556,9 +558,17 @@ fn stamp_resistor<'a>(
         &["r", "m", "tc1", "tc2", "temp", "dtemp", "scale", "l", "w"],
     )?;
     let dimensions = model.zip(v.get("l")).map(|(card, length)| {
-        let l = length * scale - card.value("short").map_or(card.get("dl", 0.), |x| 2. * x);
-        let w = v.get("w").map_or(card.get("defw", 10e-6), |w| w * scale)
-            - card.value("narrow").map_or(card.get("dw", 0.), |x| 2. * x);
+        let sides = if builder.resistor_offsets_per_side {
+            2.
+        } else {
+            1.
+        };
+        let offset = |per_side, delta| {
+            card.value(per_side)
+                .map_or_else(|| sides * card.get(delta, 0.), |x| 2. * x)
+        };
+        let l = length * scale - offset("short", "dl");
+        let w = v.get("w").map_or(card.get("defw", 10e-6), |w| w * scale) - offset("narrow", "dw");
         (l, w)
     });
     let nominal = match (model, pos, v.get("r")) {
@@ -613,11 +623,10 @@ fn semiconductor_cap(
     temp: f64,
     tnom: f64,
     scale: f64,
-) -> Result<f64> {
+) -> Result<(f64, Option<f64>)> {
     if card.model_type != "c" {
         return Err(error("expected semiconductor capacitor model"));
     }
-    // IC is a UIC-start voltage. These deck entry points start from the operating point.
     let v = instance_values(
         args,
         &[
@@ -685,7 +694,7 @@ fn semiconductor_cap(
             "invalid semiconductor capacitor geometry or capacitance",
         ));
     }
-    Ok(c)
+    Ok((c, v.get("ic").copied()))
 }
 
 fn stamp_inductor(
@@ -730,63 +739,6 @@ fn instance_temperature<const N: usize>(params: &InstanceValues<N>, ambient: f64
         .unwrap_or_else(|| ambient + params.get("dtemp").copied().unwrap_or(0.));
     check_temperature(temp, "instance temperature")?;
     Ok(temp)
-}
-
-// The tunneling term is -It * expm1(-Vj / (NTUN * Vt)). Stamp a
-// reverse-oriented junction at the intrinsic voltage, after the shared RS.
-// The ordinary foundry stamp still owns the single numerical shunt.
-fn tunnel_junction(
-    builder: &mut CircuitBuilder,
-    [p, n]: [Node; 2],
-    card: &ModelCard,
-    model: &mut DiodeModel,
-    kelvin: f64,
-) -> Result<Node> {
-    let bottom = card.get("jtun", 0.);
-    let side = card.get("jtunsw", 0.);
-    if bottom == 0. && side == 0. {
-        return Ok(p);
-    }
-    let mut process = model.foundry.unwrap();
-    let ntun = card.get("ntun", 30.);
-    if bottom < 0. || side < 0. || ntun <= 0. {
-        return Err(error(
-            "diode jtun and jtunsw must be nonnegative and ntun positive",
-        ));
-    }
-    let density = bottom * process.area + side * process.pj;
-    if density == 0. {
-        return Ok(p);
-    }
-    if process.rsw.is_some() && (model.rs != 0. || process.rsw != Some(0.)) {
-        return Err(error(
-            "unsupported diode jtun/jtunsw with separate RSW series path",
-        ));
-    }
-    let nominal = process.tnom + 273.15;
-    process.xti = 0.;
-    let activation = process.log_saturation_scale(kelvin, nominal, ntun);
-    let scale =
-        card.get("keg", 1.) * activation + card.get("xtitun", 3.) / ntun * (kelvin / nominal).ln();
-    let isat = density * process.multiplier * scale.exp();
-    let vt = ntun * (1.380649e-23 / 1.602176634e-19) * kelvin;
-    crate::device::positive_parameter("diode jtun/jtunsw", "current", isat)?;
-    crate::device::positive_parameter("diode ntun", "thermal voltage", vt)?;
-    let mut junction = p;
-    if model.rs != 0. {
-        let dt = kelvin - nominal;
-        let r = model.rs / (process.area * process.multiplier)
-            * (1. + dt * (process.trs + dt * process.trs2));
-        crate::device::positive_parameter("diode", "scaled rs", r)?;
-        junction = builder.private_node();
-        builder.series_resistor(p, junction, r, kelvin);
-        model.rs = 0.;
-    }
-    let mut tunnel = crate::device::NonlinearDiode::new(n, junction, isat, vt);
-    tunnel.cj = 0.;
-    tunnel.tt = model.capacitance.tt;
-    builder.nonlinear_diode(tunnel);
-    Ok(junction)
 }
 
 fn stamp_diode<'a>(
@@ -848,6 +800,11 @@ fn stamp_diode<'a>(
                 fcs: get("fcs", 0.5),
                 isr: get("isr", 0.),
                 nr: get("nr", 2.),
+                jtun: get("jtun", 0.),
+                jtunsw: get("jtunsw", 0.),
+                ntun: get("ntun", 30.),
+                xtitun: get("xtitun", 3.),
+                keg: get("keg", 1.),
                 ik: get("ik", 0.),
                 ikr: get("ikr", 0.),
                 ikp: get("ikp", 0.),
@@ -895,18 +852,6 @@ fn stamp_diode<'a>(
                     copies,
                 )?;
                 builder.record_sens_diode(name, model.capacitance);
-                return Ok(());
-            }
-            let p = tunnel_junction(builder, [p, n], card, &mut model, kelvin)?;
-            // The core geometry validator recognizes ordinary sidewall
-            // current and charge. A tunneling-only perimeter has neither.
-            if process.area == 0.
-                && process.pj > 0.
-                && card.get("jtunsw", 0.) > 0.
-                && process.jsw == 0.
-                && process.cjp == 0.
-            {
-                builder.diode_gmin(p, n, model.capacitance.tt);
                 return Ok(());
             }
             return builder.diode_model_at(p, n, model, kelvin);
@@ -1140,6 +1085,11 @@ fn apply_solver_options(
         crate::device::positive_parameter(".options", "defw", w)?;
         builder.defw = Some(w);
     }
+    builder.resistor_offsets_per_side = match option("res2dw", 0.)? {
+        0. => false,
+        1. => true,
+        value => return Err(error(format!("res2dw must be 0 or 1, got {value}"))),
+    };
     if let Some(v) = options.get("itl1") {
         let count = parse(v)?;
         if count.fract() != 0. || !(1.0..=u32::MAX as f64).contains(&count) {
@@ -1335,6 +1285,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     apply_solver_options(&mut b, &options, eval)?;
     b.reserve_spice(&counts, branch_switch);
     let mut branch_controls = Vec::with_capacity(counts.branch_controls);
+    let mut capacitor_count = 0;
     for (line, s) in lines.iter().enumerate() {
         let mut grouped = None;
         let w: Vec<_> = if s.starts_with(grouped_cards) {
@@ -1488,8 +1439,12 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     };
                     let fields: Vec<_> = values.iter().map(String::as_str).collect();
                     if let Some(card) = model {
-                        let c = semiconductor_cap(card, &fields, temp, tnom, geometry_scale)?;
-                        if !b.semiconductor_capacitor(p, n, c) {
+                        let (c, ic) = semiconductor_cap(card, &fields, temp, tnom, geometry_scale)?;
+                        let stamped = b.semiconductor_capacitor(p, n, c);
+                        if let Some(volts) = ic {
+                            b.record_capacitor_ic(p, n, c, (capacitor_count, w[0], volts));
+                        }
+                        if !stamped {
                             return Ok(());
                         }
                     } else {
@@ -1602,7 +1557,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     )?;
                 }
                 (b'w', [control, model, state @ ..]) => {
-                    let switch = current_switch(&b, models.get(model), p, n, state)?;
+                    let switch = current_switch(&b, models.get(model), p, n, state, 1.)?;
                     let index = add_switch(&mut b, w[0], branch_switch, switch);
                     branch_controls.push((
                         BranchControl::Switch(index),
@@ -1659,6 +1614,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
         };
         let mut parse = parse;
         parse().map_err(|e| error(format!("line {}: {e}", line + 1)))?;
+        capacitor_count += usize::from(w[0].starts_with('c'));
     }
     for (device, control, loc) in branch_controls {
         device
@@ -1937,7 +1893,7 @@ pub struct SpiceElement {
     pub name: String,
     pub nodes: Vec<String>,
     pub args: Vec<String>,
-    /// Parallel copies for Q, bare D, S, T, O and I. Current arguments already include this
+    /// Parallel copies for J, Q, bare D, S, W, T, O and I. Current arguments already include this
     /// factor, but replacement DC biases are expressed per copy.
     pub multiplier: f64,
     /// Small-signal excitation of an independent voltage or current source.
@@ -2948,7 +2904,7 @@ impl SpiceDeck {
                 let loc = element.location;
                 let p = element.nodes[0];
                 let n = element.nodes[1];
-                if matches!(element.kind, 's' | 't' | 'o') {
+                if matches!(element.kind, 's' | 'w' | 't' | 'o') {
                     crate::device::positive_parameter(
                         "instance multiplier",
                         "m",
@@ -2956,12 +2912,12 @@ impl SpiceDeck {
                     )
                     .map_err(|e| located(loc, e))?;
                 }
+                let cap_index = capacitor_count;
                 let cap_ic = if element.kind == 'c' {
-                    let index = capacitor_count;
                     capacitor_count += 1;
                     self.capacitor_ic
                         .get(name)
-                        .map(|&volts| (index, name, volts))
+                        .map(|&volts| (cap_index, name, volts))
                 } else {
                     None
                 };
@@ -3027,9 +2983,9 @@ impl SpiceDeck {
                         )
                         .map_err(|e| located(loc, e));
                     }
-                    ('c', [name, args @ ..]) if self.models.contains_key(*name) => {
-                        let c = semiconductor_cap(
-                            &self.models[*name],
+                    ('c', [model, args @ ..]) if self.models.contains_key(*model) => {
+                        let (c, inline_ic) = semiconductor_cap(
+                            &self.models[*model],
                             args,
                             temp,
                             tnom,
@@ -3037,7 +2993,8 @@ impl SpiceDeck {
                         )
                         .map_err(|e| located(loc, e))?;
                         let stamped = b.semiconductor_capacitor(p, n, c);
-                        if let Some(ic) = cap_ic {
+                        if let Some(ic) = cap_ic.or_else(|| inline_ic.map(|v| (cap_index, name, v)))
+                        {
                             b.record_capacitor_ic(p, n, c, ic);
                         }
                         if !stamped {
@@ -3131,8 +3088,15 @@ impl SpiceDeck {
                         .map_err(|e| located(loc, e))?;
                     }
                     ('w', [model, control, state @ ..]) => {
-                        let switch = current_switch(b, self.models.get(*model), p, n, state)
-                            .map_err(|e| located(loc, e))?;
+                        let switch = current_switch(
+                            b,
+                            self.models.get(*model),
+                            p,
+                            n,
+                            state,
+                            element.multiplier,
+                        )
+                        .map_err(|e| located(loc, e))?;
                         let index = add_switch(b, name, branch_switch, switch);
                         branch_controls.push((
                             BranchControl::Switch(index),
@@ -3256,6 +3220,9 @@ fn pulse_source(w: &[&str], step: f64, stop: f64) -> Result<Source> {
     let values = w.iter().map(|s| number(s)).collect::<Result<Vec<_>>>()?;
     crate::PulseWaveform::from_spice(&values, step, stop).map(Source::Pulse)
 }
+
+#[cfg(test)]
+mod device_tests;
 
 #[cfg(test)]
 mod frequency_tests {

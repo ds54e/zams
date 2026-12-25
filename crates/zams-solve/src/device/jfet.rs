@@ -13,6 +13,7 @@ fn potential_shift(t: f64) -> f64 {
     gap - t / REF * 1.1150877 - 3. * KQ * t * log(t / REF)
 }
 
+#[derive(Debug)]
 pub(crate) struct Jfet {
     nodes: Vec<Node>,
     series: Vec<(usize, usize, f64)>,
@@ -152,6 +153,19 @@ impl Jfet {
         };
         (i + self.gmin * v, g + self.gmin)
     }
+
+    // Both the transient stamp and UIC use the physical gate-to-terminal
+    // voltage, including for a PJF and for private drain/source rows.
+    pub(crate) fn gate_charge(&self, terminal: usize, volts: f64) -> (f64, f64) {
+        let c = if terminal == 0 { self.cgd } else { self.cgs };
+        if c == 0. {
+            return (0., 0.);
+        }
+        let (q, cap) =
+            super::depletion_curve_math::<true>(self.sign * volts, c, 0.5, self.pb, self.fc)
+                .at_bias;
+        (self.m * self.sign * q, self.m * cap)
+    }
 }
 
 impl DeviceEval for Jfet {
@@ -277,9 +291,9 @@ impl DeviceEval for Jfet {
             jac[i * n + j] -= g;
             jac[j * n + i] -= g;
         };
-        for (j, c) in [(0, self.cgd), (2, self.cgs)] {
-            let v = self.sign * (p.x[1] - p.x[j]);
-            let (i, g) = self.gate(v);
+        for j in [0, 2] {
+            let v = p.x[1] - p.x[j];
+            let (i, g) = self.gate(self.sign * v);
             pair(
                 &mut s.f,
                 &mut s.jf,
@@ -288,18 +302,8 @@ impl DeviceEval for Jfet {
                 self.m * self.sign * i,
                 self.m * g,
             );
-            if c != 0. {
-                let (q, cap) =
-                    super::depletion_curve_math::<true>(v, c, 0.5, self.pb, self.fc).at_bias;
-                pair(
-                    &mut s.q,
-                    &mut s.jq,
-                    1,
-                    j,
-                    self.m * self.sign * q,
-                    self.m * cap,
-                );
-            }
+            let (q, cap) = self.gate_charge(j, v);
+            pair(&mut s.q, &mut s.jq, 1, j, q, cap);
         }
         for &(i, j, g) in &self.series {
             pair(&mut s.f, &mut s.jf, i, j, g * (p.x[i] - p.x[j]), g);

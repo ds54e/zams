@@ -161,8 +161,10 @@ impl Plan {
                 eligible[node.0] = false;
             }
         }
-        for ic in &core.capacitor_ic {
-            for node in [ic.p, ic.n] {
+        let capacitors = core.capacitor_ic.iter().map(|ic| [ic.p, ic.n]);
+        let junctions = core.jfet_ic.iter().map(|ic| ic.nodes());
+        for pair in capacitors.chain(junctions) {
+            for node in pair {
                 if node != GROUND {
                     eligible[node.0] = false;
                 }

@@ -1221,6 +1221,21 @@ enum ChargeLaw {
     Table(Arc<crate::TabulatedPassive>),
 }
 
+#[derive(Clone, Debug)]
+struct JfetIc {
+    device: usize,
+    jfet: Arc<crate::device::jfet::Jfet>,
+    terminal: usize,
+    volts: f64,
+}
+
+impl JfetIc {
+    fn nodes(&self) -> [Node; 2] {
+        let nodes = self.jfet.nodes();
+        [nodes[1], nodes[self.terminal]]
+    }
+}
+
 /// A flattened capacitor voltage override and the branch it initializes.
 #[derive(Clone, Debug)]
 pub struct CapacitorIc {
@@ -1288,6 +1303,7 @@ pub struct CircuitBuilder {
     pub(crate) rshunt: Option<f64>,
     pub(crate) cshunt: Option<f64>,
     pub(crate) defw: Option<f64>,
+    pub(crate) resistor_offsets_per_side: bool,
     pub(crate) itl1: Option<usize>,
     libraries: Libraries,
     arenas: Vec<zams_osdi::OsdiArena>,
@@ -1308,6 +1324,7 @@ pub struct CircuitBuilder {
     pub(crate) nodeset: BTreeMap<String, f64>,
     pub(crate) initial_conditions: Vec<(String, f64, Option<SourceLine>)>,
     capacitor_ic: Vec<CapacitorIc>,
+    jfet_ic: Vec<JfetIc>,
     names: crate::names::Nodes,
     init: Vec<f64>,
     g: Vec<(Node, Node, f64)>,
@@ -2729,6 +2746,7 @@ impl CircuitBuilder {
         let mut area = 1.;
         let mut local = None;
         let mut dt = 0.;
+        let (mut vds, mut vgs) = (None, None);
         for pair in params.chunks(2) {
             let [key, v] = pair else {
                 return Err(error("missing JFET parameter value"));
@@ -2739,27 +2757,37 @@ impl CircuitBuilder {
                 "temp" => local = Some(v),
                 "dtemp" => dt = v,
                 "off" => {}
-                "vds" | "vgs" if nodes[2] == crate::GROUND => {
-                    self.spice_ic(nodes[usize::from(*key == "vgs")], v)
-                }
-                "vds" | "vgs" => {
-                    return Err(error(
-                        "JFET ic requires a grounded source, use .ic for floating terminals",
-                    ))
-                }
+                "vds" => vds = Some(v),
+                "vgs" => vgs = Some(v),
                 _ => return Err(error("invalid JFET parameter")),
             }
         }
+        let ic = match (vds, vgs) {
+            (None, None) => None,
+            (Some(d), Some(g)) if (g - d).is_finite() => Some([g - d, g]),
+            (Some(_), Some(_)) => return Err(error("non-finite JFET initial junction voltage")),
+            _ => return Err(error("JFET ic requires vds,vgs")),
+        };
         let gmin = self.gmin.unwrap_or(Self::DEFAULT_GMIN);
-        let jf = crate::device::jfet::Jfet::new(
+        let jf = Arc::new(crate::device::jfet::Jfet::new(
             nodes,
             card,
             (area, m),
             (local.unwrap_or(temp + dt) + 273.15, tnom),
             gmin,
             || self.private_node(),
-        )?;
-        self.register_device(None, Arc::new(jf), true);
+        )?);
+        if let Some(voltages) = ic {
+            for (terminal, volts) in [0, 2].into_iter().zip(voltages) {
+                self.jfet_ic.push(JfetIc {
+                    device: self.devices.len(),
+                    jfet: jf.clone(),
+                    terminal,
+                    volts,
+                });
+            }
+        }
+        self.register_device(None, jf, true);
         Ok(())
     }
 
@@ -3516,6 +3544,7 @@ impl CircuitBuilder {
             recipes: self.libraries.recipes.into(),
             nodeset,
             capacitor_ic: self.capacitor_ic,
+            jfet_ic: self.jfet_ic,
             heat_capacity,
             temperature_rows,
             dc_voltage_rows,
@@ -3998,6 +4027,7 @@ struct DeviceLaws {
     gmin_nodes: Vec<Node>,
     nodeset: Vec<(Node, f64)>,
     capacitor_ic: Vec<CapacitorIc>,
+    jfet_ic: Vec<JfetIc>,
     stateful: bool,
     disk_limiters: bool,
     osdi05: bool,
@@ -12235,6 +12265,11 @@ impl Circuit {
     pub fn capacitor_ics(&self) -> &[CapacitorIc] {
         &self.core.capacitor_ic
     }
+    /// Device index, intrinsic [gate, drain/source] nodes and initial voltage
+    /// for each JFET gate junction, in gate-drain then gate-source order.
+    pub fn jfet_ics(&self) -> impl ExactSizeIterator<Item = (usize, [Node; 2], f64)> + '_ {
+        self.core.jfet_ic.iter().map(|ic| (ic.device, ic.nodes(), ic.volts))
+    }
     // Only the component containing ground has an absolute voltage.
     // Walk it once, independent of source order and polarity. Explicit
     // initial conditions still take precedence over the implied voltages.
@@ -12365,6 +12400,17 @@ impl Circuit {
             };
             inject(&mut q, ic.p, delta);
             inject(&mut q, ic.n, -delta);
+        }
+        // Instance IC replaces only this junction's contribution to Q(0).
+        // Other devices on the same nodes retain their own initial charge.
+        for ic in &self.core.jfet_ic {
+            let [p, n] = ic.nodes();
+            if p != n {
+                let charge = |v| ic.jfet.gate_charge(ic.terminal, v).0;
+                let delta = charge(ic.volts) - charge(voltage(x, p) - voltage(x, n));
+                inject(&mut q, p, delta);
+                inject(&mut q, n, -delta);
+            }
         }
         Ok(q)
     }

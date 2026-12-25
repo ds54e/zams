@@ -1,0 +1,263 @@
+use crate::{
+    incremental_cache::{PrefixCacheKey, PrefixInputs},
+    linear::Backend,
+    parse_netlist, Circuit, Config, Result, Simulator, GROUND,
+};
+
+const VT: f64 = 1.380649e-23 / 1.602176634e-19 * 300.15;
+
+#[test]
+fn tunneling_current_and_slope_share_the_reverse_knee() -> Result<()> {
+    for (area, copies) in [(1., 1.), (2., 3.)] {
+        let c = parse_netlist(&format!(
+            ".options gmin=0
+             .model j d(is=1e-15 jtun=1e-7 ntun=20 ikr=1e-5 tt=2n)
+             V1 a 0 -4 AC 1
+             D1 a 0 j area={area} m={copies}"
+        ))?;
+        let branch = c.branch("v1").unwrap();
+        let bias = c.dc(0., &Backend::Auto)?;
+        let vt = 20. * VT;
+        let raw = 1e-7 * (4. / vt).exp_m1();
+        let s = (raw / 1e-5).sqrt();
+        let expected = area * copies * raw / (1. + s);
+        // The ordinary reverse leakage is below 1 fA per unit area.
+        assert!((bias[branch.0] / expected - 1.).abs() < 1e-10, "{bias:?}");
+        let charge = c.charges(&bias)?[c.node("a").unwrap().0];
+        assert!((charge / (-2e-9 * expected) - 1.).abs() < 1e-10);
+        let slope = area * copies * (raw + 1e-7) / vt * (1. + 0.5 * s) / (1. + s).powi(2);
+        let ac = c.map_ac_frequencies(&[1.], None, 1, &Backend::Auto, |p| p.x[branch.0])?;
+        assert!((ac[0].re / slope + 1.).abs() < 1e-10, "{ac:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tunneling_flicker_uses_the_combined_per_copy_current() -> Result<()> {
+    for (area, pj, ikr) in [(1., 0., 1e-5), (0., 2., 0.), (1., 2., 0.)] {
+        let c = parse_netlist(&format!(
+            ".options gmin=0
+             .model j d(is=0 jtun=1e-7 jtunsw=2e-7 ntun=20 ikr={ikr} kf=1e-9 af=1.5)
+             V1 a 0 -4 AC 1
+             D1 a 0 j area={area} pj={pj} m=3"
+        ))?;
+        let branch = c.branch("v1").unwrap();
+        let raw = (area * 1e-7 + pj * 2e-7) * (4. / (20. * VT)).exp_m1();
+        let current = if ikr > 0. {
+            raw / (1. + (raw / ikr).sqrt())
+        } else {
+            raw
+        };
+        let shot = 2. * 1.602176634e-19 * current;
+        let flicker = 1e-9 * current.powf(1.5);
+        for point in c.noise_sweep(&[1., 10.], (branch, GROUND), "v1", &Backend::Auto)? {
+            let expected = 3. * (shot + flicker / point.frequency_hz);
+            assert!(
+                (point.output_psd / expected - 1.).abs() < 1e-10,
+                "{point:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tunneling_limits_reverse_dc_seeds_and_newton_steps() -> Result<()> {
+    let expected = -VT * (1e-3_f64 / 1e-15).ln_1p();
+    for (density, area) in [("jtun", 1), ("jtunsw", 0)] {
+        let c = parse_netlist(&format!(
+            ".options gmin=0
+             .model j d(is=0 {density}=1e-15 ntun=1)
+             D1 a 0 j area={area} pj=1
+             I1 a 0 1m
+             .nodeset v(a)=-1e6"
+        ))?;
+        let v = c.dc(0., &Backend::Auto)?[c.node("a").unwrap().0];
+        assert!((v - expected).abs() < 1e-9, "{density}: {v}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tunneling_retains_parameter_and_series_path_errors() {
+    for (params, reason) in [
+        ("jtun=-1p", "nonnegative"),
+        ("jtunsw=-1p", "nonnegative"),
+        ("jtun=1p ntun=0", "ntun positive"),
+        ("jtun=1p rs=10 rsw=0", "separate RSW"),
+        ("jtunsw=1p rsw=5", "separate RSW"),
+    ] {
+        let err = parse_netlist(&format!(".model j d({params})\nD1 a 0 j pj=1"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(reason), "{params}: {err}");
+    }
+}
+
+fn start(circuit: Circuit, uic: bool) -> Result<Simulator> {
+    let config = Config {
+        uic,
+        ..Default::default()
+    };
+    Simulator::new(circuit, config, vec![], true)
+}
+
+#[test]
+fn jfet_ic_leaves_dc_bias_and_ideal_sources_alone() -> Result<()> {
+    for (bias, uic_d, uic_g) in [
+        ("Vdd rail 0 3\nRd rail d 1k\nRg g 0 1k", 1.5, -1.),
+        ("Vd d 0 1\nVg g 0 -0.5", 1., -0.5),
+    ] {
+        let make = |ic: &str| {
+            parse_netlist(&format!(
+                ".model channel njf(beta=1m cgd=3p cgs=5p)
+                 {bias}
+                 J1 d g 0 channel {ic}"
+            ))
+        };
+        let plain = start(make("")?, false)?;
+        let c = make("ic=1.5,-1")?;
+        let seeded = start(c.clone(), false)?;
+        assert_eq!(seeded.x, plain.x);
+        assert!(seeded.circuit.dc_clamps().is_empty());
+        let uic = start(c, true)?;
+        for (node, expected) in [("d", uic_d), ("g", uic_g)] {
+            let v = uic.voltage(uic.circuit.node(node).unwrap());
+            assert!((v - expected).abs() < 1e-7, "{node}: {v}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn jfet_uic_initializes_both_gate_junctions_relative_to_a_driven_source() -> Result<()> {
+    let c = parse_netlist(
+        ".model channel njf(cgd=3n cgs=5n)
+         Vs s 0 0.4
+         Rd d s 1k
+         Rg g s 1meg
+         J1 d g s channel ic=0.3,-0.25",
+    )?;
+    let [d, g, s] = ["d", "g", "s"].map(|name| c.node(name).unwrap());
+    let sim = start(c, true)?;
+    assert!((sim.voltage(s) - 0.4).abs() < 1e-12);
+    assert!((sim.voltage(d) - 0.7).abs() < 1e-7, "{:?}", sim.x);
+    assert!((sim.voltage(g) - 0.15).abs() < 1e-7, "{:?}", sim.x);
+    Ok(())
+}
+
+#[test]
+fn jfet_ic_binds_only_intrinsic_charge_and_changes_the_prefix_key() -> Result<()> {
+    let make = |ic| {
+        parse_netlist(&format!(
+            ".model channel pjf(rd=10 rs=20 cgd=3n cgs=5n)
+             Vd d 0 -1
+             Vg g 0 0.5
+             C1 g 0 2n
+             J1 d g 0 channel m=2 {ic}
+             .ic v(g)=0.5"
+        ))
+    };
+    let c = make("ic=-0.3,0.25")?;
+    let q = c.initial_charge(&c.initial())?;
+    // PJF depletion at reverse bias, PB=1 and M=2. The external
+    // drain and the unrelated capacitor retain their own initial state.
+    let qgd = 4. * 3e-9 * (1.55_f64.sqrt() - 1.);
+    let qgs = 4. * 5e-9 * (1.25_f64.sqrt() - 1.);
+    assert_eq!(q[c.node("d").unwrap().0], 0.);
+    assert!((q[c.node("g").unwrap().0] - (1e-9 + qgd + qgs)).abs() < 1e-22);
+    let mut junctions = c.jfet_ics();
+    for expected in [qgd, qgs] {
+        let (_, [gate, terminal], _) = junctions.next().unwrap();
+        assert_eq!(gate, c.node("g").unwrap());
+        assert!((q[terminal.0] + expected).abs() < 1e-22);
+    }
+    assert!(junctions.next().is_none());
+    let key = |ic| {
+        let sim = start(make(ic)?, false)?;
+        PrefixCacheKey::compute(&sim, 0., &PrefixInputs::default())
+    };
+    assert_ne!(key("ic=-0.3,0.25")?, key("ic=-0.4,0.25")?);
+    Ok(())
+}
+
+#[test]
+fn current_switch_inherits_parallel_contacts_and_sense_current() -> Result<()> {
+    let mut c = parse_netlist(
+        ".model contact csw(ron=8 roff=4k it=1m ih=0.25m)
+         .subckt leaf a
+         W1 a 0 Vsense contact
+         Vsense sense 0 0
+         I1 0 sense 0.8m
+         .ends
+         X1 out leaf m=2
+         Iload 0 out 1m",
+    )?;
+    let switch = c.switch_mut(0);
+    assert_eq!((switch.ron, switch.roff), (4., 2000.));
+    assert_eq!((switch.threshold, switch.hysteresis), (2e-3, 0.5e-3));
+    // 1.6 mA is below the doubled turn-on threshold. Both copies stay off.
+    let out = c.node("out").unwrap();
+    let sim = start(c, false)?;
+    assert!((sim.voltage(out) - 2.).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn model_capacitor_ic_sets_branch_charge_in_both_readers() -> Result<()> {
+    for instance in [
+        "C1 a 0 plate m=2 ic=1",
+        ".subckt cell p\nC1 p 0 plate ic=1\n.ends\nX1 a cell m=2",
+    ] {
+        let c = parse_netlist(&format!(
+            ".model plate c(cap=1n)
+             R1 a 0 1k
+             Cref a 0 1n
+             {instance}
+             .ic v(a)=0.25"
+        ))?;
+        let a = c.node("a").unwrap();
+        let sim = start(c.clone(), true)?;
+        assert!((sim.voltage(a) - 0.75).abs() < 1e-12, "{:?}", sim.x);
+        assert_eq!(c.capacitor_ics().len(), 1);
+        assert_eq!(c.capacitor_ics()[0].ordinal, 1);
+        let dc = start(c, false)?;
+        assert_eq!(dc.voltage(a), 0.25);
+    }
+    Ok(())
+}
+
+#[test]
+fn res2dw_counts_only_dl_and_dw_per_side_and_rejects_invalid_flags() -> Result<()> {
+    for instance in [
+        "R1 a 0 film l=10 w=6",
+        ".subckt cell p\nR1 p 0 film l=10 w=6\n.ends\nX1 a cell",
+    ] {
+        for (option, expected) in [
+            ("", 225.),
+            (".option res2dw=0", 225.),
+            (".options res2dw=1", 400.),
+        ] {
+            for (fields, r) in [
+                ("dl=1 dw=2", expected),
+                ("dlr=1 dw=2", expected),
+                ("short=1 narrow=2", 400.),
+            ] {
+                let c = parse_netlist(&format!(
+                    ".model film r(rsh=100 {fields})\n{instance}\nI1 0 a 1\n{option}"
+                ))?;
+                let v = c.dc(0., &Backend::Auto)?[c.node("a").unwrap().0];
+                assert!((v - r).abs() < 1e-10, "{fields} {option}: {v}");
+            }
+        }
+        for value in ["-1", "0.5", "2"] {
+            let err = parse_netlist(&format!(
+                ".model film r(rsh=100)\n{instance}\n.options res2dw={value}"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("res2dw") && err.contains("0 or 1"), "{err}");
+        }
+    }
+    Ok(())
+}

@@ -576,6 +576,12 @@ pub struct FoundryDiodeModel {
     pub fcs: f64,
     pub isr: f64,
     pub nr: f64,
+    /// Nominal tunneling current densities per unit area and perimeter.
+    pub jtun: f64,
+    pub jtunsw: f64,
+    pub ntun: f64,
+    pub xtitun: f64,
+    pub keg: f64,
     pub ik: f64,
     pub ikr: f64,
     pub ikp: f64,
@@ -611,6 +617,11 @@ impl Default for FoundryDiodeModel {
             fcs: 0.5,
             isr: 0.,
             nr: 2.,
+            jtun: 0.,
+            jtunsw: 0.,
+            ntun: 30.,
+            xtitun: 3.,
+            keg: 1.,
             ik: 0.,
             ikr: 0.,
             ikp: 0.,
@@ -642,14 +653,53 @@ impl FoundryDiodeModel {
         intercept - 7.02e-4 * kelvin * kelvin / (kelvin + 1108.)
     }
 
-    pub(crate) fn log_saturation_scale(&self, temp: f64, nominal: f64, emission: f64) -> f64 {
-        let ratio = temp / nominal;
+    fn activation(&self, temp: f64, nominal: f64) -> f64 {
         let activation = if self.tlev == 2 {
             self.bandgap(nominal) / nominal - self.bandgap(temp) / temp
         } else {
-            (ratio - 1.) * self.eg / temp
+            (temp / nominal - 1.) * self.eg / temp
         };
-        (activation / K_OVER_Q + self.xti * ratio.ln()) / emission
+        activation / K_OVER_Q
+    }
+
+    pub(crate) fn log_saturation_scale(&self, temp: f64, nominal: f64, emission: f64) -> f64 {
+        (self.activation(temp, nominal) + self.xti * (temp / nominal).ln()) / emission
+    }
+
+    fn tunneling_currents(&self, temp: f64, nominal: f64, rs: f64) -> crate::Result<(f64, f64)> {
+        if self.jtun == 0. && self.jtunsw == 0. {
+            return Ok((0., 0.));
+        }
+        if [self.jtun, self.jtunsw]
+            .iter()
+            .any(|x| !x.is_finite() || *x < 0.)
+            || !self.ntun.is_finite()
+            || self.ntun <= 0.
+        {
+            return Err(crate::error(
+                "diode jtun and jtunsw must be nonnegative and ntun positive",
+            ));
+        }
+        let bottom = self.jtun * self.area;
+        let side = self.jtunsw * self.pj;
+        if bottom == 0. && side == 0. {
+            return Ok((0., 0.));
+        }
+        if self.rsw.is_some() && (rs != 0. || self.rsw != Some(0.)) {
+            return Err(crate::error(
+                "unsupported diode jtun/jtunsw with separate RSW series path",
+            ));
+        }
+        let scale = (self.keg * (self.activation(temp, nominal) / self.ntun)
+            + self.xtitun / self.ntun * (temp / nominal).ln())
+        .exp();
+        let (bottom, side) = (bottom * scale, side * scale);
+        super::positive_parameter(
+            "diode jtun/jtunsw",
+            "current",
+            (bottom + side) * self.multiplier,
+        )?;
+        Ok((bottom, side))
     }
 
     fn junction_cap(
@@ -684,7 +734,7 @@ impl FoundryDiodeModel {
                 self.pj
             )));
         }
-        let has_sidewall = self.pj > 0. && (self.jsw > 0. || self.cjp > 0.);
+        let has_sidewall = self.pj > 0. && (self.jsw > 0. || self.cjp > 0. || self.jtunsw > 0.);
         let total_area = diode_area(self.area, self.multiplier, has_sidewall)?;
         let area = self.area;
         let nominal = self.tnom + 273.15;
@@ -735,6 +785,8 @@ impl FoundryDiodeModel {
         // omitted, but retains unity for the JSW temperature exponent.
         let jsw = scale(self.jsw, perimeter, self.ns.unwrap_or(1.));
         let isr = scale(self.isr, area, self.nr);
+        let (itun, itunsw) = self.tunneling_currents(temp, nominal, model.rs)?;
+        let vttun = self.ntun * vt;
         let dt = temp - nominal;
         let avalanche = model
             .breakdown
@@ -764,6 +816,8 @@ impl FoundryDiodeModel {
             reverse_knee: self.ikr * area,
             isr,
             vtr: self.nr * vt,
+            itun,
+            vttun,
             avalanche: avalanche.filter(|_| area > 0.),
             cap,
             multiplier: self.multiplier,
@@ -775,6 +829,8 @@ impl FoundryDiodeModel {
             reverse_knee: 0.,
             isr: 0.,
             vtr: vt,
+            itun: itunsw,
+            vttun,
             avalanche: avalanche.filter(|_| jsw > 0.),
             cap: side_cap,
             multiplier: self.multiplier,
@@ -790,6 +846,9 @@ impl FoundryDiodeModel {
         } else {
             0.
         };
+        if (itun != 0. || itunsw != 0.) && model.rs != 0. {
+            super::positive_parameter("diode", "scaled rs", resistance)?;
+        }
         let rsw = if perimeter > 0. {
             self.rsw.unwrap_or(0.) / total_perimeter * rs_factor
         } else {
@@ -809,7 +868,8 @@ impl FoundryDiodeModel {
             }
         };
         let j = series(resistance);
-        let has_side = (jsw != 0. || side_cap.cjo != 0.) && (!open || self.rsw.is_some());
+        let has_side =
+            (jsw != 0. || itunsw != 0. || side_cap.cjo != 0.) && (!open || self.rsw.is_some());
         let js = if self.rsw.is_some() && has_side {
             series(rsw)
         } else {
@@ -908,6 +968,8 @@ struct JunctionLaw {
     reverse_knee: f64,
     isr: f64,
     vtr: f64,
+    itun: f64,
+    vttun: f64,
     avalanche: Option<Avalanche>,
     cap: DiodeCapacitance,
     multiplier: f64,
@@ -915,9 +977,13 @@ struct JunctionLaw {
 
 impl JunctionLaw {
     fn validate(&self) -> crate::Result<()> {
+        if self.itun != 0. {
+            super::positive_parameter("diode ntun", "thermal voltage", self.vttun)?;
+        }
         if ![
             self.isat,
             self.isr,
+            self.itun,
             self.knee,
             self.reverse_knee,
             self.cap.vj,
@@ -963,6 +1029,13 @@ impl JunctionLaw {
                 g += generation * (gr - ir * self.cap.m * x / (self.cap.vj * denom));
             }
         }
+        // The tunneling exponential sees -V. Its current reverses sign
+        // while its differential conductance adds to the junction slope.
+        if self.itun != 0. {
+            let (_, it, gt) = diode_tangent(-v, self.itun, self.vttun);
+            i -= it;
+            g += gt;
+        }
         // Both high-injection corrections have the same derivative with
         // respect to signed junction current.
         let knee = if i < 0. { self.reverse_knee } else { self.knee };
@@ -998,6 +1071,7 @@ impl DeviceEval for FoundryJunction {
     fn has_nonlinear_resist(&self) -> bool {
         self.law.isat != 0.
             || self.law.isr != 0.
+            || self.law.itun != 0.
             || self.law.avalanche.is_some_and(|a| a.direct.is_some())
     }
     fn resist_entry(&self, _: usize, _: usize) -> bool {
@@ -1027,6 +1101,10 @@ impl DeviceEval for FoundryJunction {
         ]);
         if self.law.multiplier != 1. {
             h.numbers(&[self.law.multiplier]);
+        }
+        if self.law.itun != 0. {
+            h.bytes(b"Tunneling");
+            h.numbers(&[self.law.itun, self.law.vttun]);
         }
         if let Some(a) = self.law.avalanche {
             h.numbers(&[a.onset, a.vt]);
@@ -1082,6 +1160,9 @@ impl DeviceEval for FoundryJunction {
         let [p, n] = self.nodes;
         visit(p, n, self.law.isat, self.law.vt);
         visit(p, n, self.law.isr, self.law.vtr);
+        if self.law.itun != 0. {
+            visit(n, p, self.law.itun, self.law.vttun);
+        }
     }
     fn damping(&self, old: &[f64], new: &[f64]) -> f64 {
         let a = old[0] - old[1];
@@ -1095,7 +1176,13 @@ impl DeviceEval for FoundryJunction {
             let critical = super::junction_critical(self.law.isat, self.law.vt);
             super::pnjlim(b, a, self.law.vt, critical)
         };
-        ((limit - a) / (b - a)).clamp(1e-12, 1.)
+        let mut alpha = (limit - a) / (b - a);
+        if self.law.itun != 0. {
+            let critical = super::junction_critical(self.law.itun, self.law.vttun);
+            let reverse = super::pnjlim(-b, -a, self.law.vttun, critical);
+            alpha = alpha.min((-reverse - a) / (b - a));
+        }
+        alpha.clamp(1e-12, 1.)
     }
 }
 
