@@ -56,7 +56,8 @@ pub const EVAL_BYPASS_AX: u32 = 1 << 30;
 pub const EVAL_BYPASS_MX: u32 = 1 << 29;
 // Opt in to private per-lane return bits without changing the V1 stride.
 pub(crate) const EVAL_REPORT_HITS: u32 = 1 << 27;
-// Negotiated Berkeley V1 only. Each lane overwrites every state and
+// Negotiated Berkeley V1 only. AX requires its own resident marker and
+// identity state indices. Each lane overwrites every state and
 // compact F/Q row, plus LR/LQ on limiting. JR and JQ are separate,
 // contiguous arrays in descriptor order. RET_JAC_RESIDENT on entry
 // promises that both still contain the last acknowledged reference.
@@ -122,6 +123,9 @@ pub const RET_UNCHANGED_JAC: u32 = 1 << 20;
 pub const RET_JAC_RESIDENT: u32 = 1 << 21;
 /// MX replayed identical inputs with the same tangent.
 pub const RET_DORMANT_EXACT: u32 = 1 << 22;
+// AX overwrite only. Both arrays survived this Newton call without a
+// write. A reference hit alone can also mean a reload after rollback.
+pub(crate) const RET_AX_KEPT: u32 = 1 << 24;
 pub(crate) const EVAL_RESET_BYPASS: u32 = 1 << 28;
 pub(crate) const EVAL_FAST_RESIDUAL: u32 = 1 << 31;
 pub const INIT_HIDDEN_STATE: u32 = 1;

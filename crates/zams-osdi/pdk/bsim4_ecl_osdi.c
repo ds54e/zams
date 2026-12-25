@@ -103,6 +103,12 @@ typedef struct {
 } Device;
 typedef char size_slot_last[offsetof(Device,shared)+sizeof(Size *)==sizeof(Device) ? 1 : -1];
 const uint32_t ZAMS_OSDI_BSIM4_OVERWRITE_V1=1;
+// AX overwrite additionally requires identity state indices, separate JR/JQ
+// and the input residency promise. Older hosts never opt in on AX.
+#ifdef _MSC_VER
+__declspec(dllexport)
+#endif
+const uint32_t OSDI_ZAMS_AX_RESIDENT_V1=1;
 const uint32_t ZAMS_OSDI_SHARED_SIZE_V1=sizeof(Size);
 // V1 always meant offset zero. Older hosts must never copy device pointers.
 const uint32_t ZAMS_OSDI_BYPASS_WORDS_V2=sizeof(Reference)/sizeof(double);
@@ -303,7 +309,11 @@ static void rebind(Instance *x,const BSIM4model *model) {
     if (x->is_sky130) {
         uint8_t offset=sky_offset(dev);
         if (offset!=x->sky_offset) {
-            memmove(dev->sky_storage+offset,dev->sky_storage+x->sky_offset,sizeof(HotSky130));
+            // Only a relocated, differently aligned image needs a repair.
+            // Copy via aligned storage because the two byte ranges overlap.
+            HotSky130 saved;
+            memcpy(&saved,dev->sky_storage+x->sky_offset,sizeof saved);
+            memcpy(dev->sky_storage+offset,&saved,sizeof saved);
             x->sky_offset=offset;
         }
     }
@@ -599,7 +609,8 @@ typedef struct {
 // Input only, on negotiated mirror lanes with a proven bypass miss.
 enum { MX_MISS=1<<23 };
 enum { RET_TAYLOR=1<<16, RET_CUTOFF=1<<17, RET_TABLE=1<<18,
-       RET_ANCHOR_HIT=1<<19, RET_UNCHANGED_JAC=1<<20, RET_JAC_RESIDENT=1<<21 };
+       RET_ANCHOR_HIT=1<<19, RET_UNCHANGED_JAC=1<<20, RET_JAC_RESIDENT=1<<21,
+       RET_AX_KEPT=1<<24 };
 #define EVAL_RESET_BYPASS (UINT32_C(1) << 28)
 enum { BIT_JAC=CALC_RESIST_JACOBIAN|CALC_REACT_JACOBIAN, BIT_REVERSE=1, BIT_FAST=2, BIT_TABLE=16 };
 
@@ -618,13 +629,18 @@ static bool sky130(const BSIM4instance *h,const BSIM4model *model) {
 
 // Register allocation in the specialized load can change which NaN sign
 // an operation propagates. Leave exceptional biases on the generic path.
-static bool finite_bias(const CKTcircuit *c,bool restore_state) {
-    if (!isfinite(c->CKTgmin) || !isfinite(c->CKTtemp)) return false;
-    for (int j=0;j<N;j++) if (!isfinite(c->CKTrhsOld[j])) return false;
-    if (restore_state) {
-        for (int j=0;j<NS-1;j++) if (!isfinite(c->CKTstate0[j])) return false;
-        if (!isfinite(c->instance->BSIM4von)) return false;
+static inline bool finite_values(const double *v,int n) {
+    int j=0;
+#if defined(__AVX2__)
+    const __m256i exponent=_mm256_set1_epi64x(INT64_C(0x7ff0000000000000));
+    __m256i bad=_mm256_setzero_si256();
+    for (;j+4<=n;j+=4) {
+        __m256i bits=_mm256_castpd_si256(_mm256_loadu_pd(v+j));
+        bad=_mm256_or_si256(bad,_mm256_cmpeq_epi64(_mm256_and_si256(bits,exponent),exponent));
     }
+    if (!_mm256_testz_si256(bad,bad)) return false;
+#endif
+    for (;j<n;j++) if (!isfinite(v[j])) return false;
     return true;
 }
 
@@ -800,21 +816,30 @@ static void generic_taylor(const Instance *x,const Reference *ref,const double *
     }
 }
 
+// The four setup layouts fix the row-major order of every product,
+// including diagonal and zero terms. Accumulate each row in a register.
+static void sky130_current(unsigned layout,const double *matrix,const double *v,
+                           const double *rhs,double *restrict f) {
+    switch (layout) {
+#include "sky130_current.h"
+    }
+}
+
 static void sky130_taylor(unsigned layout,const Reference *ref,const double *dv,
-                          double *f,double *q) {
+                          double *restrict f,double *restrict q) {
     switch (layout) {
 #include "sky130_taylor.h"
     }
 }
 
-// Predictions live in call-local scratch. Finish the bias on a miss too:
-// the full load may need to publish it as a new reference.
+// Finish the bias on a miss too: the full load may publish a new reference.
 typedef enum { MISS, EXACT, MOVED } Bypass;
-static Bypass bypass(const Instance *x,const double *v,double *bias,bool *eligible,bool reuse,
-                     uint32_t preset,double v_bypass,BypassOptions options,double *f,double *q) {
+static Bypass motion(const Instance *x,const double *v,double *bias,bool *eligible,bool reuse,
+                     uint32_t preset,double v_bypass,BypassOptions options,double *dv) {
     const Reference *ref=&((const Device *)x)->ref;
     const Publication *p=&x->pub;
-    double dv[N]={0}, delta_max=0;
+    double delta_max=0;
+    dv[p->s]=0.;
     for (int j=0,i=0;j<N;j++) if (j!=p->s) {
         double value=v[j]-v[p->s];
         if (!isfinite(value)) {
@@ -838,11 +863,15 @@ static Bypass bypass(const Instance *x,const double *v,double *bias,bool *eligib
         ? 0.05*options.abstol : ref->current_budget;
     // Keep the division last: a cached reciprocal changes boundary decisions.
     const double remainder=ref->half_slope*swing*swing/ref->vtm;
-    if (!(remainder < budget)) return MISS;
+    return remainder < budget ? MOVED : MISS;
+}
+
+static bool predict(const Instance *x,const double *dv,double *f,double *q) {
+    const Reference *ref=&((const Device *)x)->ref;
+    const Publication *p=&x->pub;
     if (x->is_sky130) sky130_taylor(p->layout,ref,dv,f,q);
     else generic_taylor(x,ref,dv,f,q);
-    for (int j=0;j<N;j++) if (!isfinite(f[j]) || !isfinite(q[j])) return MISS;
-    return MOVED;
+    return finite_values(f,N) && finite_values(q,N);
 }
 
 // Each direction uses up to 16 independently published 346 KiB planes.
@@ -1347,6 +1376,25 @@ static void overwrite_reference(Instance *x,const Reference *ref,bool resident,b
 #undef SKY_CAP
 }
 
+static inline void prefetch_lane(const BatchLane *lane) {
+#if defined(__GNUC__) || defined(__clang__)
+    const Device *dev=lane->inst;
+    __builtin_prefetch(dev->hot.map,0,3);
+    __builtin_prefetch(&dev->hot.pub,0,3);
+    __builtin_prefetch(&dev->ref,0,3);
+    __builtin_prefetch(&((const Card *)lane->model)->bypass,0,3);
+    __builtin_prefetch(lane->solve,0,3);
+#else
+    (void)lane;
+#endif
+}
+
+static inline void sky_states(const Sky130Bias *p,double *s) {
+    s[0]=p->vbs-p->vds; s[1]=p->vbs; s[2]=p->vgs; s[3]=p->vds;
+    s[4]=p->vdbs; s[5]=p->vdbs-p->vds; s[6]=p->vsbs;
+    s[7]=p->vges; s[8]=p->vgms; s[9]=p->vses; s[10]=p->vdes;
+}
+
 static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
                        uint32_t flags,uint32_t jacobians,bool specialize) {
     if (count == 0 || !lanes || !paras) return;
@@ -1355,6 +1403,7 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         entries=((const MxParas *)paras)->entries;
         flags&=~EVAL_MX_HOT;
     }
+    const double g_min=gmin(lanes[0].inst,paras);
     // V1 shares parameters and requests, but each lane can have its own card.
     const uint32_t both=CALC_RESIST_JACOBIAN|CALC_REACT_JACOBIAN;
     const bool load_targets=lanes[0].f!=NULL;
@@ -1366,22 +1415,25 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
     const bool rhs_only=(flags&(both|CALC_REACT_LIM_RHS|CALC_OP))==0;
     const bool residual=load_targets && !jacobians && (flags&EVAL_FAST_RESIDUAL) &&
         !calc_jac && !calc_noise && !(flags&ANALYSIS_NOISE);
-    const double g_min=gmin(lanes[0].inst,paras);
     const bool restore_state=(flags&ENABLE_LIM) && !(flags&INIT_LIM);
     const uint32_t preset=flags&(EVAL_BYPASS_AX|EVAL_BYPASS_MX);
     const bool mx_tran=preset==EVAL_BYPASS_MX && (flags&ANALYSIS_TRAN);
     const uint32_t ordinary=ANALYSIS_TRAN|ENABLE_LIM|CALC_RESIST_RESIDUAL|CALC_REACT_RESIDUAL|
-        CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS|BIT_JAC|EVAL_BYPASS_MX|EVAL_OVERWRITE|
+        CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS|BIT_JAC|EVAL_BYPASS_MX|EVAL_BYPASS_AX|EVAL_OVERWRITE|
         EVAL_REPORT_HITS|EVAL_FAST_RESIDUAL|EVAL_RESET_BYPASS;
-    const bool overwrite=load_targets && mx_tran && (flags&EVAL_OVERWRITE) && !(flags&~ordinary)
+    const bool ax_tran=preset==EVAL_BYPASS_AX && (flags&ANALYSIS_TRAN);
+    const bool overwrite=load_targets && (mx_tran || ax_tran) && (flags&EVAL_OVERWRITE) && !(flags&~ordinary)
         && (load_jac==both || !calc_jac);
     const bool cache=preset!=0 && load_targets && !calc_noise && !(flags&(ANALYSIS_NOISE|INIT_LIM));
     const double v_bypass=preset==EVAL_BYPASS_AX ? 1e-6 : preset==EVAL_BYPASS_MX ? 1e-4 : 0.;
+    const bool ax=overwrite && ax_tran;
+    // Keep scratch local to one lane. Prefetch the next instance while
+    // this lane evaluates and publishes in callback order.
     for (uint32_t k=0;k<count;k++) {
+        if (k+1<count) prefetch_lane(lanes+k+1);
         BatchLane *lane=&lanes[k];
         const Card *a=lane->model;
         const BypassOptions options=a->bypass;
-        const bool ax_tran=preset==EVAL_BYPASS_AX && (flags&ANALYSIS_TRAN) && options.ax_history_free;
         const BSIM4model *model=&a->model;
         Device *dev=lane->inst;
         Instance *x=&dev->hot;
@@ -1402,10 +1454,13 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         CKTcircuit *c=&circuit;
         for (int j=0;j<N;j++) v[j]=lane->solve[x->map[j]];
         if (restore_state) {
-            for (int j=0;j<NS-1;j++) s[j]=lane->prev[x->state[j]];
-            h->BSIM4von=lane->prev[x->state[NS-1]];
+            // Only negotiated AX guarantees an identity state mapping.
+            if (ax) memcpy(s,lane->prev,NS*sizeof(double));
+            else for (int j=0;j<NS;j++) s[j]=lane->prev[x->state[j]];
+            h->BSIM4von=s[NS-1];
         }
-        const bool fast=specialize && finite_bias(c,restore_state);
+        const bool fast=specialize && isfinite(g_min) && isfinite(x->temp) &&
+            finite_values(v,N) && (!restore_state || finite_values(s,NS));
         const bool use_sky=fast && x->is_sky130;
         const bool mx=mx_tran && use_sky;
         Reference *ref=&dev->ref;
@@ -1478,7 +1533,7 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
                 inside==was_inside && a.reverse==folded.reverse &&
                 (!inside || (int)((a.vb+1.95)/mx_bstep)==(int)((folded.vb+1.95)/mx_bstep));
         }
-        if (ax_tran && use_sky && eligible) {
+        if (ax_tran && options.ax_history_free && use_sky && eligible) {
             const bool reverse=input.vds<0.;
             caps=(caps&~BIT_REVERSE) | (reverse ? BIT_REVERSE : 0);
             reuse=compatible && reverse==(ref->state[h->BSIM4vds]<0.);
@@ -1487,8 +1542,9 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         // bias. For a refresh, bypass with reuse=false only collects drops.
         preserve=eligible && !calc_jac && ref->valid && ((uint32_t)ref->caps&BIT_JAC);
         if (eligible && !(miss && preserve)) {
-            Bypass result=bypass(x,v,bias,&eligible,reuse,preset,mx ? options.mx_radius : v_bypass,options,
-                                 predicted_f,predicted_q);
+            double dv[N];
+            Bypass result=motion(x,v,bias,&eligible,reuse,preset,mx ? options.mx_radius : v_bypass,options,dv);
+            if (result==MOVED && !predict(x,dv,predicted_f,predicted_q)) result=MISS;
             hit=result!=MISS;
             moved=result==MOVED;
         }
@@ -1509,9 +1565,7 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         const bool direct=use_sky && (rhs_only || res);
         if (!res && !(hit && use_sky)) memset(rhs,0,sizeof rhs);
         if (hit && use_sky) {
-            const double voltages[]={input.vbs-input.vds,input.vbs,input.vgs,input.vds,
-                input.vdbs,input.vdbs-input.vds,input.vsbs,input.vges,input.vgms,input.vses,input.vdes};
-            memcpy(s,voltages,sizeof voltages);
+            sky_states(&input,s);
             error=OK;
         } else if (table_res) {
             error=sky130_table_res(c,sample.value.y,&input,
@@ -1550,8 +1604,13 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         if (error) goto done;
         const double von=table ? sample.value.y[7] : h->BSIM4von;
         if (lane->next) {
-            for (int j=0;j<11;j++) lane->next[x->state[j]]=s[j];
-            lane->next[x->state[11]]=hit ? ref->von : von;
+            if (ax) {
+                memcpy(lane->next,s,(NS-1)*sizeof(double));
+                lane->next[NS-1]=hit ? ref->von : von;
+            } else {
+                for (int j=0;j<NS-1;j++) lane->next[x->state[j]]=s[j];
+                lane->next[x->state[NS-1]]=hit ? ref->von : von;
+            }
         }
         if (hit) goto done;
         if (!overwrite || c->limited) memset(x->lq,0,sizeof x->lq);
@@ -1563,21 +1622,25 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
             publish_charge(x,s);
             // Native RHS = G*Vlimited - F. The direct loader has already
             // folded the same row-ordered products into F and LR.
-            for (int r=0;r<N;r++) x->f[r]=-rhs[r];
             if (!overwrite || c->limited) memset(x->lr,0,sizeof x->lr);
-            if (!c->limited) {
-                for (int j=0;j<x->count;j++) {
-                    Entry e=x->active[j];
-                    x->f[e.row]+=x->mat_r[j]*(v[e.col]-v[e.row]);
-                }
+            if (ax && use_sky && !c->limited) {
+                sky130_current(x->pub.layout,x->mat_r,v,rhs,x->f);
             } else {
-                limiter_delta(&x->pub,v,s,delta);
-                for (int j=0;j<x->count;j++) {
-                    Entry e=x->active[j];
-                    int r=e.row, col=e.col;
-                    double y=x->mat_r[j];
-                    x->f[r]+=y*((v[col]-v[r])+(delta[col]-delta[r]));
-                    x->lr[r]+=y*delta[col];
+                for (int r=0;r<N;r++) x->f[r]=-rhs[r];
+                if (!c->limited) {
+                    for (int j=0;j<x->count;j++) {
+                        Entry e=x->active[j];
+                        x->f[e.row]+=x->mat_r[j]*(v[e.col]-v[e.row]);
+                    }
+                } else {
+                    limiter_delta(&x->pub,v,s,delta);
+                    for (int j=0;j<x->count;j++) {
+                        Entry e=x->active[j];
+                        int r=e.row, col=e.col;
+                        double y=x->mat_r[j];
+                        x->f[r]+=y*((v[col]-v[r])+(delta[col]-delta[r]));
+                        x->lr[r]+=y*delta[col];
+                    }
                 }
             }
         }
@@ -1634,6 +1697,7 @@ static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         // including +0 for inactive entries, before granting residency.
         const bool keep=resident && hit;
         const bool skip_jac=keep && use_ref && load_jac==both;
+        if (ax && skip_jac) lane->ret|=RET_AX_KEPT;
         const bool write_ref=overwrite && use_sky && use_ref && load_jac==both && !skip_jac;
         if (write_ref)
             overwrite_reference(x,ref,resident,hot && hot->owned);
