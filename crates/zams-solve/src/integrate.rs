@@ -853,6 +853,15 @@ impl<const N: usize> Default for HistoryRing<N> {
 
 impl<const N: usize> HistoryRing<N> {
     pub(crate) fn write(&mut self, len: usize, fill: impl FnOnce(&mut [f64])) -> Arc<[f64]> {
+        let mut buffer = self.take(len);
+        fill(Arc::get_mut(&mut buffer).unwrap());
+        self.recycle(buffer.clone());
+        buffer
+    }
+
+    // Newton may need the prefix for charge assembly long before the
+    // local truncation slots can be filled from a verified native sample.
+    pub(crate) fn take(&mut self, len: usize) -> Arc<[f64]> {
         // Most recent first. Size slots lazily so BE needs just two arrays.
         let slot = self
             .0
@@ -860,19 +869,18 @@ impl<const N: usize> HistoryRing<N> {
             .position(|s| s.as_ref().is_none_or(|a| Arc::strong_count(a) == 1))
             .unwrap_or(N - 1);
         self.0[..=slot].rotate_right(1);
-        let head = &mut self.0[0];
         // A snapshot may pin even the oldest slot. Never copy its contents
         // on write since fill replaces the entire sample.
-        if let Some(buffer) = head {
-            if let Some(values) = Arc::get_mut(buffer).filter(|a| a.len() == len) {
-                fill(values);
-                return Arc::clone(buffer);
+        if let Some(mut buffer) = self.0[0].take() {
+            if buffer.len() == len && Arc::get_mut(&mut buffer).is_some() {
+                return buffer;
             }
         }
-        let mut buffer = Arc::from_iter(std::iter::repeat_n(0., len));
-        fill(Arc::get_mut(&mut buffer).unwrap());
-        *head = Some(Arc::clone(&buffer));
-        buffer
+        Arc::from_iter(std::iter::repeat_n(0., len))
+    }
+
+    pub(crate) fn recycle(&mut self, buffer: Arc<[f64]>) {
+        self.0[0] = Some(buffer);
     }
 }
 
@@ -4296,6 +4304,9 @@ impl Simulator {
     ) -> std::result::Result<Trial, TrialFailure> {
         let predict = prediction != Prediction::Off;
         let _history = Integrate::StageHistory.enter();
+        // Release a rejected trial before reduced Newton chooses an LTE
+        // buffer. Accepted history and snapshots keep their own references.
+        scratch.endpoint.native_truncation = None;
         let t = self.time;
         let h = end - t;
         let incoming = self.circuit.before_source_jump(t, end);
@@ -4505,15 +4516,32 @@ impl Simulator {
             }
         };
         let trap_history = |buffer: &mut Vec<f64>, k: f64| {
-            if algebraic.is_empty() {
-                refill(buffer, q.iter().zip(qdot.iter()).map(|(v, d)| k * v + d));
-            } else {
-                refill(buffer, (0..q.len()).map(|i| trap_row(i, k)));
-            }
+            buffer.resize(q.len(), 0.);
+            // Two full chunks (4096 rows) start the second lane. Each row
+            // retains its scalar multiply and add, including signed zeros.
+            crate::linear::parallel_chunks(
+                buffer,
+                CHUNK_ROWS,
+                self.config.osdi_workers,
+                |base, rows| {
+                    if algebraic.is_empty() {
+                        let end = base + rows.len();
+                        for ((dst, &v), &d) in
+                            rows.iter_mut().zip(&q[base..end]).zip(&qdot[base..end])
+                        {
+                            *dst = k * v + d;
+                        }
+                    } else {
+                        for (offset, dst) in rows.iter_mut().enumerate() {
+                            *dst = trap_row(base + offset, k);
+                        }
+                    }
+                },
+            )
         };
         let mut tr = |role, frac: f64| {
             let k = 2. / (h * frac);
-            trap_history(&mut scratch.history, k);
+            trap_history(&mut scratch.history, k)?;
             let hist = &mut scratch.history;
             stage(role, t + h * frac, &first, None, k, hist, 2., &mut None)
         };
@@ -4584,10 +4612,8 @@ impl Simulator {
             Method::TrBdf2 => {
                 let k = 2. / (GAMMA * h);
                 let tm = t + h * GAMMA;
-                let history = refill(
-                    &mut scratch.history,
-                    q.iter().zip(qdot.iter()).map(|(q, d)| k * q + d),
-                );
+                trap_history(&mut scratch.history, k)?;
+                let history = scratch.history.as_mut_slice();
                 let mut factors = None;
                 let guess = predictor_history
                     .filter(|_| predict && charge_control)
@@ -4796,7 +4822,7 @@ impl Simulator {
                             )
                         } else {
                             let k = 2. / h;
-                            trap_history(&mut scratch.history, k);
+                            trap_history(&mut scratch.history, k)?;
                             (k, scratch.history.as_mut_slice())
                         };
                         let guess = if prediction == Prediction::LteRetry
@@ -4962,7 +4988,6 @@ impl Simulator {
             std::mem::swap(&mut endpoint.flow, &mut scratch.residual.r);
             endpoint.bound_step = bound?;
             endpoint.native = None;
-            endpoint.native_truncation = None;
         } else {
             c.sample_endpoint_into(end, &last, report, charge_control, endpoint)?;
         }
