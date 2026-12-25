@@ -594,6 +594,7 @@ enum DiodeInstance {
     Standard(usize),
     Foundry {
         has_flicker: bool,
+        gmin_caps: [f64; 2],
         junctions: std::ops::Range<usize>,
         resistors: std::ops::Range<usize>,
     },
@@ -602,6 +603,7 @@ enum DiodeInstance {
 #[derive(Clone, Debug)]
 struct Diode {
     charge_device: Option<usize>,
+    gmin_cap: f64,
     kf: f64,
     af: f64,
     series_resistor: Option<usize>,
@@ -1361,6 +1363,8 @@ pub struct CircuitBuilder {
     diodes: Vec<Diode>,
     diode_instances: Vec<DiodeInstance>,
     bjts: Vec<Arc<Bjt>>,
+    jfets: Vec<Arc<crate::device::jfet::Jfet>>,
+    charge_devices: Vec<(String, usize, usize)>,
     devices: Vec<Device>,
     mos1_group: Vec<(usize, Arc<Mos1>)>,
     damping_devices: Vec<usize>,
@@ -1901,7 +1905,7 @@ impl CircuitBuilder {
         &mut self,
         device: crate::TabulatedPassive,
         ic: Option<(usize, &str, f64)>,
-    ) {
+    ) -> usize {
         let device = Arc::new(device);
         if let Some((ordinal, name, volts)) = ic {
             self.capacitor_ic.push(CapacitorIc {
@@ -1913,7 +1917,7 @@ impl CircuitBuilder {
                 law: ChargeLaw::Table(device.clone()),
             });
         }
-        self.register_device(None, device, false);
+        self.register_device(None, device, false)
     }
     // Netlist sensitivity registration needs to know whether a slot was added.
     pub(crate) fn stamp_capacitor(&mut self, p: Node, n: Node, c: f64) -> bool {
@@ -2352,9 +2356,10 @@ impl CircuitBuilder {
         if let Some(process) = model.foundry {
             let first_junction = self.devices.len();
             let first_resistor = self.resistors.len();
-            process.stamp(self, [p, n], model, kelvin)?;
+            let gmin_caps = process.stamp(self, [p, n], model, kelvin)?;
             self.diode_instances.push(DiodeInstance::Foundry {
                 has_flicker: model.kf != 0.,
+                gmin_caps,
                 junctions: first_junction..self.devices.len(),
                 resistors: first_resistor..self.resistors.len(),
             });
@@ -2460,7 +2465,7 @@ impl CircuitBuilder {
     }
 
     // The noiseless shunt is inside RS and contributes to TT charge.
-    pub(crate) fn diode_gmin(&mut self, p: Node, n: Node, tt: f64) {
+    pub(crate) fn diode_gmin(&mut self, p: Node, n: Node, tt: f64) -> f64 {
         if tt != 0. {
             self.diffusion_nodes.extend([p, n]);
         }
@@ -2471,6 +2476,7 @@ impl CircuitBuilder {
                 self.q.extend(Self::quad(p, n, p, n, tt * g));
             }
         }
+        tt * g
     }
 
     pub(crate) fn temperature_scaled_diode(
@@ -2520,7 +2526,7 @@ impl CircuitBuilder {
         } else {
             (p, None)
         };
-        self.diode_gmin(p, n, cap.tt);
+        let gmin_cap = self.diode_gmin(p, n, cap.tt);
         let charge_device = cap.enabled().then_some(self.devices.len());
         if cap.enabled() {
             self.register_diode_charge(DiodeCharge {
@@ -2537,6 +2543,7 @@ impl CircuitBuilder {
             .push(DiodeInstance::Standard(self.diodes.len()));
         self.diodes.push(Diode {
             charge_device,
+            gmin_cap,
             kf,
             af: model.af,
             p,
@@ -2796,7 +2803,8 @@ impl CircuitBuilder {
                 });
             }
         }
-        self.register_device(None, jf, true);
+        self.register_device(None, jf.clone(), true);
+        self.jfets.push(jf);
         Ok(())
     }
 
@@ -3588,6 +3596,8 @@ impl CircuitBuilder {
             diodes: self.diodes,
             diode_instances: self.diode_instances,
             bjts: self.bjts,
+            jfets: self.jfets,
+            charge_devices: self.charge_devices,
             breaks,
             source_jumps,
             pulse_resets,
@@ -4070,6 +4080,8 @@ struct DeviceLaws {
     diodes: Vec<Diode>,
     diode_instances: Vec<DiodeInstance>,
     bjts: Vec<Arc<Bjt>>,
+    jfets: Vec<Arc<crate::device::jfet::Jfet>>,
+    charge_devices: Vec<(String, usize, usize)>,
     devices: Vec<Device>,
     mos1_group: Vec<(usize, Arc<Mos1>)>,
     damping_devices: Vec<usize>,

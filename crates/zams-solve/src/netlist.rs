@@ -2938,7 +2938,10 @@ impl SpiceDeck {
                         let device =
                             build([p, n], temp + 273.15, &vector(v)?, &vector(t)?, &vector(y)?)
                                 .map_err(|e| located(loc, e))?;
-                        b.tabulated_passive(device, cap_ic);
+                        let index = b.tabulated_passive(device, cap_ic);
+                        if kind == 'c' {
+                            b.record_charge_device(name, index, 2);
+                        }
                         return Ok(());
                     }
                     ('o', [model]) => {

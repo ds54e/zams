@@ -676,7 +676,7 @@ fn passive_rank(mut a: Vec<Vec<f64>>) -> Option<usize> {
 }
 
 impl SpectreMos1 {
-    fn stamp(&self, b: &mut CircuitBuilder, terminals: [Node; 4]) {
+    fn stamp(&self, b: &mut CircuitBuilder, terminals: [Node; 4], name: &str) {
         let mut model = self.model.clone();
         model.kp = self.stamp_kp;
         model.terminals = terminals;
@@ -691,7 +691,7 @@ impl SpectreMos1 {
             };
             // With IS and TT zero the diode only evaluates depletion charge.
             // MOS1 owns leakage, GMIN and limiting on both diffusions.
-            b.device(Box::new(JunctionCharge {
+            let index = b.device(Box::new(JunctionCharge {
                 diode: NonlinearDiode {
                     terminals,
                     isat: 0.,
@@ -703,6 +703,7 @@ impl SpectreMos1 {
                 },
                 copies: model.multiplier,
             }));
+            b.record_charge_device(name, index, 2);
         }
         b.mos1(model);
     }
@@ -878,9 +879,9 @@ pub fn stamp(
                 let [p, n] = pins.each_ref().map(|pin| b.node_at(pin, loc));
                 b.spice_resistor(p, n, *resistance);
             }
-            Extra::Mos1(pins, instance, ..) => {
+            Extra::Mos1(pins, instance, name, _) => {
                 let terminals = pins.each_ref().map(|n| b.node_at(n, loc));
-                instance.stamp(b, terminals);
+                instance.stamp(b, terminals, name);
             }
             Extra::Nodeset(..) => (),
             Extra::CurrentSwitch {
@@ -1091,7 +1092,8 @@ pub fn stamp(
                     }
                 }
                 let mut derivatives = Vec::new();
-                bind_derivatives(
+                let ports = nodes.len();
+                let has_ddt = bind_derivatives(
                     &mut expr,
                     b,
                     &mut nodes,
@@ -1127,7 +1129,9 @@ pub fn stamp(
                     }
                     _ => None,
                 };
-                b.device(Box::new(Behavior {
+                let storage = matches!(kind, BehaviorKind::Charge)
+                    || (matches!(kind, BehaviorKind::Current) && has_ddt);
+                let device = b.device(Box::new(Behavior {
                     dynamic,
                     nonfinite,
                     derivatives,
@@ -1143,6 +1147,9 @@ pub fn stamp(
                     expr,
                     fingerprint,
                 }));
+                if storage {
+                    b.record_charge_device(name, device, ports);
+                }
             }
         }
     }
@@ -1276,39 +1283,45 @@ fn prescribed_derivative(
 // Give each ddt its own pair of equations, z = arg and y - dz/dt = 0.
 // The explicit z keeps the charge Jacobian constant even for time-only
 // arguments. The ordinary DAE machinery handles DC, AC and time history.
+// Report ddt even if a prescribed drive replaces its equations, so
+// captab can identify a missing charge stamp.
 fn bind_derivatives(
     expr: &mut Expr,
     b: &mut CircuitBuilder,
     nodes: &mut Vec<Node>,
     derivatives: &mut Vec<(usize, Expr)>,
     transient: bool,
-) {
+) -> bool {
     match expr {
         Expr::Neg(arg) | Expr::Table(_, arg) => {
             bind_derivatives(arg, b, nodes, derivatives, transient)
         }
         Expr::Op(_, x, y) => {
-            bind_derivatives(x, b, nodes, derivatives, transient);
-            bind_derivatives(y, b, nodes, derivatives, transient);
+            let left = bind_derivatives(x, b, nodes, derivatives, transient);
+            let right = bind_derivatives(y, b, nodes, derivatives, transient);
+            left || right
         }
         Expr::Call(name, args) => {
             if transient && name == "ddt" {
                 if let Some(rate) = prescribed_derivative(&args[0], b, nodes) {
                     *expr = rate;
-                    return;
+                    return true;
                 }
             }
+            let mut found = false;
             for arg in args.iter_mut() {
-                bind_derivatives(arg, b, nodes, derivatives, transient);
+                found |= bind_derivatives(arg, b, nodes, derivatives, transient);
             }
             if name == "ddt" {
                 let row = nodes.len();
                 nodes.extend([b.aux_unknown(), b.aux_unknown()]);
                 derivatives.push((row, args.pop().unwrap()));
                 *expr = Expr::Input(row + 1);
+                found = true;
             }
+            found
         }
-        _ => (),
+        _ => false,
     }
 }
 

@@ -148,7 +148,12 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
                 });
             value.map(crate::expr::scalar).transpose()
         };
-        let m = attr("m")?.unwrap_or(1.);
+        let (m, small_signal_scale) = if let Some(k) = index {
+            (c.osdi_width_multiplier(k)?, c.osdi_opvar_scale(k)?)
+        } else {
+            let mos = c.mos1_instance(&e.name).ok_or("missing MOS1 instance")?;
+            (mos.multiplier, 1.)
+        };
         let w = attr("w")?.ok_or("LUT requires explicit instance width")? * 1e6 * m;
         let model = index
             .and_then(|k| c.osdi_model_info(k))
@@ -207,20 +212,17 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
         if (w, temp, nf) != (lut.width, lut.temp, lut.nf) {
             return Err("LUT width, temperature or finger count changed".into());
         }
-        // Scale per-copy GM, GDS and CGG by m. Apply polarity only to
-        // voltages that the descriptor hasn't already normalized.
+        // Apply polarity only to voltages the descriptor hasn't already normalized.
         let mut keys = ["id", "gm", "gds", "cgg", "vth", "vdsat"];
-        let (small_signal_scale, vt_sign, sat_sign) = match family {
+        let (vt_sign, sat_sign) = match family {
             Some(op::ModelFamily::Psp103) => {
                 keys[5] = "vdss";
-                (m, 1., 1.)
+                (1., 1.)
             }
-            Some(op::ModelFamily::Bsim4Ecl) => (1., 1., 1.),
-            _ if model.is_some_and(|name| name.eq_ignore_ascii_case("bsimsoi_va")) => (m, 1., 1.),
-            _ if model.is_some_and(|name| name.eq_ignore_ascii_case("bsimbulk")) => {
-                (m, polarity, 1.)
-            }
-            _ => (1., polarity, polarity),
+            Some(op::ModelFamily::Bsim4Ecl) => (1., 1.),
+            _ if model.is_some_and(|name| name.eq_ignore_ascii_case("bsimsoi_va")) => (1., 1.),
+            _ if model.is_some_and(|name| name.eq_ignore_ascii_case("bsimbulk")) => (polarity, 1.),
+            _ => (polarity, polarity),
         };
         let signals = if index.is_none() {
             let labels = keys.map(|k| format!("@{}[{k}]", e.name));

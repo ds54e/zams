@@ -43,6 +43,26 @@ impl Case {
         assert_eq!(t["schema"].string(), "zams.info/1");
         t
     }
+    fn ac_cap(&self, source: &str) -> f64 {
+        let csv = self.ok(&[
+            "ac",
+            "m.sp",
+            "--probe",
+            &format!("i({source})"),
+            "--start",
+            "10",
+        ]);
+        let im: f64 = csv
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .nth(2)
+            .unwrap()
+            .parse()
+            .unwrap();
+        -im / (10. * std::f64::consts::TAU)
+    }
 }
 impl Drop for Case {
     fn drop(&mut self) {
@@ -69,6 +89,117 @@ fn conserved(row: &Json) {
             (0..n).map(|j| c.at(j * n + i)).sum(),
         ] {
             assert!(sum.abs() <= tol, "{sum:e} {tol:e} {caps:?}");
+        }
+    }
+}
+
+#[test]
+fn captab_diode_and_expression_capacitors_match_low_frequency_ac() {
+    let case = Case::new();
+    for (device, bias) in [
+        ("D1 0 pad junction\n.model junction d cjo=1p vj=1 m=.5", 1.5),
+        (
+            "D1 pad 0 junction m=2\n.model junction d cjo=1p tt=2n rs=35",
+            0.65,
+        ),
+        (
+            "D1 0 pad junction pj=2u\n.model junction d level=3 cjo=1p cjp=1u rs=12",
+            0.4,
+        ),
+        (
+            ".options gmin=1u\nD1 0 pad junction area=0 pj=2u\n.model junction d level=3 cjp=1u tt=2n rs=12 rsw=10u",
+            0.4,
+        ),
+        ("Cvar pad 0 C='1p*(1+v(pad))'", 0.6),
+        ("Vctrl ctrl 0 0.4\nCvar pad 0 C='1p*(1+v(ctrl))'", 0.6),
+        ("Cvar pad 0 Q='1p*x*(1+x)'", 0.6),
+        ("Ctab pad 0 TABLE (0 1 2) (300) (0 1p 4p)", 1.5),
+    ] {
+        let deck = format!("shunt\nVin pad 0 {bias} ac 1\nCfixed pad 0 10f\n{device}\n.end");
+        let t = case.table(&deck);
+        assert!(t["omitted"].array().is_empty());
+        let pairs = t["pairs"].array();
+        assert_eq!(pairs.len(), 1);
+        let p = &pairs[0];
+        assert_eq!((p["i"].string(), p["j"].string()), ("pad", "0"));
+        let ac = case.ac_cap("vin");
+        assert!(ac > 10e-15, "{device}: {ac:e}");
+        for key in ["total", "total_ji"] {
+            assert!(
+                (p[key].number() - ac).abs() < 1e-8 * ac,
+                "{device}: {p:?} vs {ac:e}"
+            );
+        }
+        assert!((p["fixed_C"].number() - 10e-15).abs() < 1e-28);
+    }
+}
+
+#[test]
+fn captab_typed_charge_contributes_its_bias_derivative() {
+    let case = Case::new();
+    case.write("m.sp", "typed charge\nVin pad 0 0.4\n.end");
+    case.write(
+        "cap.va",
+        "module cap(inout electrical pad);\nanalog I(pad) <+ ddt(1p*V(pad)*V(pad));\nendmodule",
+    );
+    let t = json::parse(&case.ok(&["op", "m.sp", "--info", "captab", "--typed-vams", "cap.va"]));
+    assert!(t["omitted"].array().is_empty());
+    assert!((t["pairs"].array()[0]["total"].number() - 0.8e-12).abs() < 1e-24);
+}
+
+#[test]
+fn captab_names_unrepresentable_current_controlled_charge() {
+    let case = Case::new();
+    case.write(
+        "m.sp",
+        "charge control
+Vsense ctrl 0 1
+R1 ctrl 0 1k
+Vin pad 0 0.5
+Cfixed pad 0 10f
+Ccontrolled pad 0 Q='1p*(x+i(vsense))'
+.end",
+    );
+    let output = case.run(&["op", "m.sp", "--info", "captab"]);
+    assert!(output.status.success(), "{output:?}");
+    let t = json::parse(std::str::from_utf8(&output.stdout).unwrap());
+    assert_eq!(t["omitted"].array()[0].string(), "ccontrolled");
+    assert!((t["pairs"].array()[0]["total"].number() - 10e-15).abs() < 1e-28);
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.contains("warning") && warning.contains("ccontrolled"),
+        "{warning}"
+    );
+}
+
+#[test]
+fn captab_jfet_pairs_match_low_frequency_ac_in_both_directions() {
+    let case = Case::new();
+    for series in ["", "rd=30 rs=15"] {
+        for drive in ["d", "g", "s"] {
+            let mut deck = format!("jfet\n.model j njf cgd=1p cgs=2p {series}\nJ1 d g s j m=2\n");
+            for (pin, v) in [("d", 1.), ("g", -0.5), ("s", 0.)] {
+                let ac = u8::from(pin == drive);
+                deck.push_str(&format!("V{pin} {pin} 0 {v} ac {ac}\n"));
+            }
+            let t = case.table(&deck);
+            for sense in ["d", "g", "s"].into_iter().filter(|pin| *pin != drive) {
+                let (i, j, key) = if sense < drive {
+                    (sense, drive, "total")
+                } else {
+                    (drive, sense, "total_ji")
+                };
+                let pair = t["pairs"]
+                    .array()
+                    .iter()
+                    .find(|p| p["i"].string() == i && p["j"].string() == j);
+                let cap = pair.map_or(0., |p| p[key].number());
+                let ac = -case.ac_cap(&format!("v{sense}"));
+                assert!(
+                    (cap - ac).abs() < 1e-20,
+                    "{series} {sense}/{drive}: {cap:e} vs {ac:e}"
+                );
+            }
         }
     }
 }
@@ -127,6 +258,76 @@ fn captab_meyer_gate_reports_simulated_law_not_probe_law() {
         assert!((row["cgd_F"].number() - 8e-16).abs() < 1e-26);
         assert!((row["cdb_F"].number() - 2.8e-15).abs() < 1e-25);
         assert!(!format!("{t:?}").contains("row["));
+    }
+}
+
+#[test]
+fn osdi_oppoint_parallel_copies_preserve_gm_id_and_ft() {
+    let case = Case::new();
+    for (model, card, device) in [
+        ("bsim4_ecl", "nmos level=54", "M1 d g 0 0 dut l=1u w=3u"),
+        ("psp103", "nmos level=103.6", "M1 d g 0 0 dut l=1u w=3u"),
+        ("bsimbulk", "nmos level=77", "M1 d g 0 0 dut l=1u w=3u"),
+        ("bsimsoi", "nmos level=70", "M1 d g 0 0 dut l=1u w=3u"),
+        ("bsimcmg", "bsimcmg_va", "N1 d g 0 0 0 dut"),
+        ("mextram505", "bjt505_va", "N1 d g 0 0 dut"),
+        ("vbic_1p3", "vbic13_4t cje=1p", "N1 d g 0 0 dut"),
+    ] {
+        let lib = crate::osdi_dir::osdi_dir().join(format!("osdi/{model}.osdi"));
+        if !lib.is_file() {
+            assert_ne!(
+                std::env::var("ZAMS_REQUIRE_PDK_BUNDLES").as_deref(),
+                Ok("1")
+            );
+            continue;
+        }
+        let bipolar = matches!(model, "mextram505" | "vbic_1p3");
+        let vg = if bipolar { 0.75 } else { 1.1 };
+        let mut reference = None;
+        for (copies, instance) in [
+            (1., device.to_owned()),
+            (1., format!("{device} m=1")),
+            (3., format!("{device} m=3")),
+            (
+                3.,
+                format!(".subckt cell d g\n{device}\n.ends\nX1 d g cell m=3"),
+            ),
+        ] {
+            case.write(
+                "m.sp",
+                &format!(
+                    "copies\npre_osdi \"{}\"\n.model dut {card}\nVD d 0 1\nVG g 0 {vg}\n{instance}\n.dc VD 1 1 .1\n.end",
+                    lib.display()
+                ),
+            );
+            let dc = case.ok(&["dc", "--gm-id", "m.sp"]);
+            let info = case.ok(&["op", "m.sp", "--info", "oppoint"]);
+            let op = json::parse(&info);
+            let fields: Vec<_> = dc.lines().nth(1).unwrap().split(',').skip(1).collect();
+            let field = |i: usize| fields[i].parse::<f64>().unwrap();
+            let row = &op["rows"].array()[0];
+            let mut values = vec![field(1) / copies, row["gm"].number() / copies];
+            if !bipolar {
+                values.extend([
+                    field(2) / copies,
+                    field(5) / copies,
+                    field(7) / copies,
+                    field(8),
+                    row["gds"].number() / copies,
+                    row["cgg_F"].number() / copies,
+                ]);
+            }
+            if model != "mextram505" {
+                values.push(row["ft"].number());
+            }
+            let expected = reference.get_or_insert_with(|| values.clone());
+            for (a, b) in expected.iter().zip(&values) {
+                assert!(
+                    a.abs() > 0. && (a - b).abs() <= 1e-7 * a.abs(),
+                    "{model} {instance}: {a} vs {b}\n{dc}\n{info}"
+                );
+            }
+        }
     }
 }
 
