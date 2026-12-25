@@ -3,7 +3,9 @@
 // to another worker. Retain values, never host addresses or mutable biases.
 // A device carries only a generation. Its hot constants and Size remain
 // authoritative even after eviction or relocation.
-enum { AX_COLUMNS=512, AX_RECENT=128, AX_MAX_WIDTH=8, AX_STRIDE=(AX_FIELDS+1)&~1 };
+// Bound the transposed tiles and the per-column dictionary to roughly
+// 200 KiB each with the pinned field count.
+enum { AX_COLUMNS=128, AX_RECENT=128, AX_MAX_WIDTH=8, AX_STRIDE=(AX_FIELDS+1)&~1 };
 typedef struct {
     uint64_t ids[AX_COLUMNS];
     _Alignas(64) double values[AX_COLUMNS*AX_STRIDE];
@@ -69,16 +71,21 @@ static uint64_t ax_setup(const HotSky130 *hot,const Size *size,double temp) {
     return out->id;
 }
 
-// Only on a cold group or IV compaction. Separate scratch keeps two
-// generations with the same dictionary index valid during the transpose.
+// Setup and evaluation can run on different workers. Warm a worker's
+// dictionary on first use so regrouping misses only pay for the transpose.
+// A colliding generation must not overwrite an earlier column of this tile.
 static void ax_columns(const AxParams **params,AxLane *const *in,int width) {
     static _Thread_local AxParams scratch[AX_MAX_WIDTH];
     for (int i=0;i<width;i++) {
         const AxLane *a=in[i];
-        const AxParams *p=ax_cache.recent+a->param_id%AX_RECENT;
+        AxParams *p=ax_cache.recent+a->param_id%AX_RECENT;
         if (p->id!=a->param_id) {
-            ax_parameters(scratch+i,a->hot,a->size,a->CKTtemp);
-            p=scratch+i;
+            for (int j=0;j<i;j++) if (params[j]==p) {
+                p=scratch+i;
+                break;
+            }
+            ax_parameters(p,a->hot,a->size,a->CKTtemp);
+            p->id=a->param_id;
         }
         params[i]=p;
     }

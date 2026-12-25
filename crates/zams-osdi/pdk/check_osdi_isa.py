@@ -11,7 +11,7 @@ import subprocess
 # Only these private BSIM4 functions may raise the ISA. In particular, never
 # grant an exception to a compiler clone, PLT entry or a similarly named model.
 KERNEL = re.compile(
-    r"(?:ax_(?:channel|collect|finish|bias|current|junctions|jacobian|sky130_exp)"
+    r"(?:ax_(?:channel|collect|finish|bias|current|junctions|jacobian|interpolate|sky130_exp)"
     r"|zams_det_(?:exp|log))_(avx2|avx512)"
 )
 ISA = {"avx2": "generic64+avx2", "avx512": "generic64+avx2+avx512f+avx512vl"}

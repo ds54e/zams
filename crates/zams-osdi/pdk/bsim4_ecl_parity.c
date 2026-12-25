@@ -770,6 +770,26 @@ static uint32_t probe_batch(Device *dev,Card *card,double *v,double *prev,double
 }
 
 #ifdef BSIM4_AX_SIMD
+static void *check_ax_worker(void *arg) {
+    AxLane *a=arg;
+    AxParams expected[2];
+    for (int j=0;j<2;j++)
+        ax_parameters(expected+j,a[j].hot,a[j].size,a[j].CKTtemp);
+    AxParams *slot=ax_cache.recent+a->param_id%AX_RECENT;
+    assert(!slot->id);
+    // Both generations must survive each transpose, including when a
+    // later lane hits the column just warmed by the first one.
+    for (int j=0;j<2;j++) {
+        AxLane *in[]={a+j,a+(1-j),a+j,a+(1-j)};
+        const AxParams *p[4];
+        ax_columns(p,in,4);
+        assert(p[0]==slot && p[2]==slot && slot->id==a[j].param_id);
+        for (int i=0;i<4;i++)
+            assert(!memcmp(p[i]->field,expected[(i+j)%2].field,sizeof p[i]->field));
+    }
+    return NULL;
+}
+
 static void check_ax_tiles(Device *dev) {
     const AxKernel *kernel=ax_kernel();
     if (!kernel) return;
@@ -791,10 +811,20 @@ static void check_ax_tiles(Device *dev) {
 
     // Reuse the same addresses for changed temperatures until the original
     // column is evicted. Check reconstruction from the original setup data.
-    for (int i=1;i<=AX_RECENT;i++)
-        assert(ax_setup(hot,size,temp+i)!=ids[0]);
-    assert(ax_cache.recent[ids[0]%AX_RECENT].id!=ids[0]);
     AxLane a={.param_id=ids[0],.hot=hot,.size=size,.CKTtemp=temp};
+    AxLane collision[]={a,a};
+    for (int i=1;i<=AX_RECENT;i++) {
+        uint64_t id=ax_setup(hot,size,temp+i);
+        assert(id!=ids[0]);
+        if (id%AX_RECENT==ids[0]%AX_RECENT) {
+            collision[1].param_id=id;
+            collision[1].CKTtemp=temp+i;
+        }
+    }
+    assert(ax_cache.recent[ids[0]%AX_RECENT].id!=ids[0]);
+    assert(collision[1].param_id!=ids[0]);
+    pthread_t worker;
+    if (pthread_create(&worker,NULL,check_ax_worker,collision) || pthread_join(worker,NULL)) abort();
     AxLane *in[]={&a};
     const AxParams *p;
     ax_columns(&p,in,1);
@@ -1215,9 +1245,19 @@ static void check_mx_components(Device *dev) {
         const double p=(bias.vb+1.95)/mx_bstep;
         const int b=p>=MX_BS-1 ? MX_BS-2 : (int)p;
         const int plane=b+(rev && slot->asymmetric ? MX_BS : 0);
-        mx_channel_scalar(slot->plane[plane],slot->plane[plane+1],fmin(1.,p-b),
-                          mx_basis((bias.vg+1.98)/mx_gstep,MX_GS,mx_gstep,true),
-                          mx_basis(bias.vd/mx_dstep,MX_DS,mx_dstep,true),true,&scalar);
+        const MxPlane *lo=slot->plane[plane], *hi=slot->plane[plane+1];
+        const double t=fmin(1.,p-b);
+        const MxBasis g=mx_basis((bias.vg+1.98)/mx_gstep,MX_GS,mx_gstep,true);
+        const MxBasis d=mx_basis(bias.vd/mx_dstep,MX_DS,mx_dstep,true);
+        mx_channel_scalar(lo,hi,t,g,d,true,&scalar);
+#ifdef BSIM4_AX_SIMD
+        // On wide hosts check the narrow implementation as well.
+        if (ax_kernel()) for (int partials=0;partials<=1;partials++) {
+            MxSample packed;
+            ax_interpolate_avx2(lo,hi,t,&g,&d,partials,&packed);
+            assert(!memcmp(&packed,&scalar,partials ? sizeof scalar : sizeof scalar.value));
+        }
+#endif
         if (rev && !slot->asymmetric) {
             MxKnot *rows[]={&scalar.value,&scalar.dg,&scalar.dd,&scalar.db};
             for (int r=0;r<4;r++) {

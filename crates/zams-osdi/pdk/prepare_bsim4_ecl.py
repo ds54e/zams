@@ -353,6 +353,22 @@ def sky130_caps(bindings, pairs, core):
         yield "    break;"
 
 
+def sky130_overwrite(pairs):
+    """Expand a compact five-resistor tangent into both host arrays."""
+    for layout in range(4):
+        nodes = sky130_nodes(layout)
+        # As in setup, the last slot wins when pins collapse. The compact
+        # reference is sorted by native row and column, independent of slot.
+        slots = {(nodes[r], nodes[c]): j for j, (r, c) in enumerate(pairs)}
+        active = {slots[pair]: i for i, pair in enumerate(sorted(slots))}
+        yield f"case {layout}:"
+        for matrix in ("jr", "jq"):
+            for j in range(len(pairs)):
+                expr = f"0.0 + ref->{matrix}[{active[j]}]" if j in active else "0.0"
+                yield f"    {matrix}[{j}] = {expr};"
+        yield "    break;"
+
+
 def sky130_stamps(load, bindings, mode):
     """Fold the pinned scalar stamps into native row order at build time."""
     # RGATEMOD=0 selects the last gate arm. Skip the RDSMOD and NQS
@@ -514,7 +530,7 @@ def residual_reads(expr):
     return set(re.findall(r"(?<!->)(?<!\.)\b[A-Za-z_]\w*", expr))
 
 
-def residual_equations(code, outputs):
+def residual_equations(code, outputs, *, inputs=()):
     """Backward slice of the pinned, loop-free IV and CV assignments."""
     locals_used = set()
 
@@ -544,8 +560,9 @@ def residual_equations(code, outputs):
         return "".join(reversed(lines)), live
 
     body, required = prune(residual_statements(code), set(outputs), "    ")
-    if required & locals_used:
-        raise ValueError(f"uninitialized SKY130 locals: {required & locals_used}")
+    uninitialized = (required & locals_used).difference(inputs)
+    if uninitialized:
+        raise ValueError(f"uninitialized SKY130 locals: {uninitialized}")
     return body, locals_used
 
 
@@ -846,6 +863,17 @@ def ax_publish(matrix, *, exact=False):
     state = kernel.index("*(ckt->CKTstate0 + here->BSIM4vds) = vds;", begin)
     overlap = kernel.index("if (0 == 3)\n      {\n              vgdx", state)
     tail = kernel.index("here->BSIM4qgdo = qgdo;" if exact else "here->BSIM4cgdo = cgdo;", overlap)
+    if exact:
+        # The packed RHS supplies charge values but no C-V partials. Keep
+        # the same forward/reverse charge sums as the direct residual.
+        # line850 sets the DC stamp coefficients to zero unconditionally.
+        start = kernel.index("ag0 = ckt->CKTag[0];", tail)
+        end = kernel.index("if (0)\n          {   *(ckt->CKTstate0 + here->BSIM4qcdump)", start)
+        charge, _ = residual_equations(kernel[start:end].replace("here->", ""),
+                                       ("qgate", "qdrn", "qbulk", "qsrc"),
+                                       inputs=("qgate", "qdrn", "qbulk"))
+        kernel = (kernel[:start] + charge.replace("BSIM4mode", "here->BSIM4mode") +
+                  kernel[kernel.index("memset(q, 0, N*sizeof *q);", end):])
     assignments = ["here->BSIM4mode = vds >= 0.0 ? 1 : -1;"]
     for i, field in enumerate(AX_VALUES):
         target = "here->" + field if field.startswith("BSIM4") else field
@@ -866,7 +894,7 @@ def ax_publish(matrix, *, exact=False):
 
 def ax_residual(kernel):
     """Reuse the direct state, charge and current sums on packed inputs."""
-    body = kernel[kernel.index("static int\nBSIM4load_sky130_res("):]
+    body = kernel[kernel.index("static double\nBSIM4load_sky130_res("):]
     body = body.replace("BSIM4load_sky130_res(CKTcircuit *ckt, bool allow_cutoff, const double *table,",
                         "BSIM4load_soa_rhs(CKTcircuit *ckt, const AxLane *row,", 1)
     body = body.replace(", JunctionLookup lookup)", ")", 1)
@@ -874,7 +902,7 @@ def ax_residual(kernel):
     values = ["BSIM4mode = vds >= 0.0 ? 1 : -1;"]
     values += [f"{field} = row->out.value[{i}];" for i, field in enumerate(AX_VALUES)]
     values += [f"{v} = row->junction.{v};" for v in AX_JUNCTION_VALUES]
-    return (body[:start] + "\n".join(values) + "\n" + body[end:]).replace("if (!from_table) ", "")
+    return body[:start] + "\n".join(values) + "\n" + body[end:]
 
 
 def sky130_ax_headers(load, tmp):
@@ -1009,8 +1037,7 @@ def sky130_residual(rhs, poly):
     body = (body[:start] + """
     BSIM4mode = vds >= 0.0 ? 1 : -1;
     SkyChannel exact;
-    const bool from_table = table != NULL;
-    if (!from_table) {
+    if (!table) {
         exact = sky130_channel(ckt, hot, pParam, allow_cutoff, vgs, vds, vbs);
         table = exact.value;
     }
@@ -1096,16 +1123,17 @@ static SkyChannel sky130_channel(CKTcircuit *ckt, const HotSky130 *hot,
 """ + channel_decl + channel + """
     return (SkyChannel){{""" + ", ".join(fields) + """}};
 }
-static int
+// Value loads are infallible. Return the next threshold directly so a
+// probe with identity limiting never needs to modify the working instance.
+static double
 BSIM4load_sky130_res(CKTcircuit *ckt, bool allow_cutoff, const double *table,
                      const Sky130Bias *input, double *f, double *q) {
-    BSIM4instance *here = ckt->instance;
+    const BSIM4instance *here = ckt->instance;
     const struct bsim4SizeDependParam *pParam = here->pParam;
     const Publication *pub = input->pub;
     const HotSky130 *hot = input->hot;
     int BSIM4mode;
 """ + decl + body + """
-    if (!from_table) here->BSIM4von = BSIM4von;
 """ + "".join("    " + line.strip() + "\n" for line in (state + charge).splitlines()) + """
     // In reverse mode the substrate current follows the intrinsic
     // source. GIDL/GISL and junction currents stay on physical pins.
@@ -1120,13 +1148,8 @@ BSIM4load_sky130_res(CKTcircuit *ckt, bool allow_cutoff, const double *table,
     memset(f, 0, N*sizeof *f);
     f[pub->d] = scale * (ceqdrn + (ceqbd - ceqjd));
     f[pub->s] = scale * (ceqbs - ceqdrn - ceqjs);
-    if (pub->b == 8) {
-        f[pub->b] = -scale * (ceqbd + ceqbs);
-        f[pub->db] = scale * ceqjd;
-        f[pub->sb] = scale * ceqjs;
-    } else {
+    if (pub->b != 8)
         f[pub->b] = -scale * (ceqbd + ceqbs - ceqjd - ceqjs);
-    }
 
     // Each linear resistor contributes opposite currents at its pins.
     // Accumulate the body branches in native column order.
@@ -1145,17 +1168,21 @@ BSIM4load_sky130_res(CKTcircuit *ckt, bool allow_cutoff, const double *table,
     f[pub->d] -= id;
     f[2] += i_source;
     f[pub->s] -= i_source;
-    if (pub->b != 8) return OK;
-    const double pb = mult_i * hot->BSIM4grbpb * (v[3] - v[pub->b]);
-    const double sb = mult_i * hot->BSIM4grbsb * (v[3] - v[pub->sb]);
-    const double db = mult_i * hot->BSIM4grbdb * (v[3] - v[pub->db]);
-    const double ps = mult_i * hot->BSIM4grbps * (v[pub->b] - v[pub->sb]);
-    const double pd = mult_i * hot->BSIM4grbpd * (v[pub->b] - v[pub->db]);
+    if (pub->b != 8) return BSIM4von;
+    // The distributed body always uses native BP, SB, DB slots, even
+    // when the host aliases external nodes. Fold each junction current
+    // into the five-resistor sum before touching the destination.
+    enum { bp_pin=8, sb_pin=9, db_pin=10 };
+    const double pb = mult_i * hot->BSIM4grbpb * (v[3] - v[bp_pin]);
+    const double sb = mult_i * hot->BSIM4grbsb * (v[3] - v[sb_pin]);
+    const double db = mult_i * hot->BSIM4grbdb * (v[3] - v[db_pin]);
+    const double ps = mult_i * hot->BSIM4grbps * (v[bp_pin] - v[sb_pin]);
+    const double pd = mult_i * hot->BSIM4grbpd * (v[bp_pin] - v[db_pin]);
     f[3] = pb + sb + db;
-    f[pub->b] = f[pub->b] - pb + ps + pd;
-    f[pub->sb] = f[pub->sb] - sb - ps;
-    f[pub->db] = f[pub->db] - db - pd;
-    return OK;
+    f[bp_pin] = -scale * (ceqbd + ceqbs) - pb + ps + pd;
+    f[sb_pin] = scale * ceqjs - sb - ps;
+    f[db_pin] = scale * ceqjd - db - pd;
+    return BSIM4von;
 }
 """
 
@@ -1209,13 +1236,10 @@ def table_junctions(kernel):
 
 def table_residual(kernel):
     # Specialize the same value equations for an unlimited table result.
-    # A const instance makes any accidental write through here a build error.
-    body = kernel[kernel.index("static int\nBSIM4load_sky130_res("):]
+    body = kernel[kernel.index("static double\nBSIM4load_sky130_res("):]
     body = body.replace("BSIM4load_sky130_res(CKTcircuit *ckt, bool allow_cutoff,",
                         "sky130_table_res(CKTcircuit *ckt,", 1)
-    body = body.replace("BSIM4instance *here =", "const BSIM4instance *here =", 1)
     body = body[:body.index("    SkyChannel exact;")] + body[body.index("    cdrain = table[0];"):]
-    body = body.replace("    if (!from_table) here->BSIM4von = BSIM4von;", "")
     return body[:body.index("    double limited[N];")] + body[body.index("    const double gdpr ="):]
 
 
@@ -1636,6 +1660,7 @@ def build(root, output, tmp, optimize=None, *, march=None, simd=None, rust_taylo
     params = [*parameters(src["b4.c"]), f"enum {{ NJ={len(pairs)} }};"]
     (tmp / "params.h").write_text("\n".join(params))
     (tmp / "jac.h").write_text("\n".join(jacobian_table(pairs, core)))
+    (tmp / "sky130_overwrite.h").write_text("\n".join(sky130_overwrite(pairs)) + "\n")
     (tmp / "sky130_caps.h").write_text("\n".join(sky130_caps(bindings, pairs, core)) + "\n")
     for header, taylor in (("sky130_taylor.h", True), ("sky130_current.h", False)):
         (tmp / header).write_text("\n".join(sky130_rows(pairs, taylor=taylor)) + "\n")

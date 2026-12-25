@@ -35,6 +35,46 @@
 #endif
 #define AX_ANY(m) (AX_BITS(m)!=0)
 
+// A table knot is one aligned cache line. Each lane follows a component
+// through the same gate and drain sums, including both initial +0s and
+// the body division after each row. Output buffers need only word alignment.
+static AX_TARGET __attribute__((noinline)) void AX_FN(interpolate)(
+        const MxPlane *lo,const MxPlane *hi,double t,const MxBasis *g,const MxBasis *d,
+        bool jacobian,MxSample *out) {
+    const AX_V fraction=AX_SET(t);
+    for (int k=0;k<8;k+=AX_WIDTH) {
+        AX_V value=AX_SET(0.), dg=value, dd=value, db=value;
+        for (int r=0;r<4;r++) {
+            const MxKnot *l=&lo->knot[d->first+r][g->first];
+            const MxKnot *h=&hi->knot[d->first+r][g->first];
+            AX_V row=AX_SET(0.), row_g=row, row_b=row;
+            for (int j=0;j<4;j++) {
+                AX_V low, high;
+                memcpy(&low,l[j].y+k,sizeof low);
+                memcpy(&high,h[j].y+k,sizeof high);
+                AX_V diff=high-low, y=low+fraction*diff;
+                row+=AX_SET(g->w[j])*y;
+                if (jacobian) {
+                    row_g+=AX_SET(g->dw[j])*y;
+                    row_b+=AX_SET(g->w[j])*diff;
+                }
+            }
+            value+=AX_SET(d->w[r])*row;
+            if (jacobian) {
+                dg+=AX_SET(d->w[r])*row_g;
+                dd+=AX_SET(d->dw[r])*row;
+                db+=AX_SET(d->w[r])*row_b/AX_SET(mx_bstep);
+            }
+        }
+        memcpy(out->value.y+k,&value,sizeof value);
+        if (jacobian) {
+            memcpy(out->dg.y+k,&dg,sizeof dg);
+            memcpy(out->dd.y+k,&dd,sizeof dd);
+            memcpy(out->db.y+k,&db,sizeof db);
+        }
+    }
+}
+
 // The DEXP continuation belongs to the BSIM equations. Keep it
 // separate from the IEEE exponential, including at the endpoints.
 static inline AX_TARGET AX_V AX_FN(sky130_exp)(AX_V x) {

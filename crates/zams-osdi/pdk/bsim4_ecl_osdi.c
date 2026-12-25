@@ -300,12 +300,6 @@ static void setup(void *handle,void *inst,void *card,double temp,uint32_t termin
     x->count=0;
     for (int r=0;r<N;r++) for (int col=0;col<N;col++)
         if (slots[r][col]) x->active[x->count++]=(Entry){r,col,slots[r][col]-1};
-    // Use the tail of the fixed cell array for the disjoint inactive slots.
-    if (x->is_sky130) {
-        bool used[NJ]={0};
-        for (int i=0;i<x->count;i++) used[x->active[i].slot]=true;
-        for (int i=0,j=x->count;i<NJ;i++) if (!used[i]) x->active[j++].slot=i;
-    }
     x->bound_self=0;
     result->flags=0;
 }
@@ -1117,8 +1111,6 @@ static bool mx_bias(const Sky130Bias *bias,MxBias *out) {
     return vg>=-1.98 && vg<=1.98 && vd<=1.98 && vb>=-1.95 && vb<=mx_bmax;
 }
 
-
-#if !defined(__AVX2__) || defined(BSIM4_ECL_PARITY)
 static inline void mx_channel_scalar(const MxPlane *lo,const MxPlane *hi,double t,
                                      MxBasis g,MxBasis d,bool jacobian,MxSample *out) {
     *out=(MxSample){0};
@@ -1144,100 +1136,6 @@ static inline void mx_channel_scalar(const MxPlane *lo,const MxPlane *hi,double 
             }
         }
     }
-}
-#endif
-
-// Each lane follows one channel component through the original j and r
-// reductions. Keep the per-row body division and both initial +0 sums.
-static void mx_channel_value(const MxPlane *lo,const MxPlane *hi,double t,
-                             MxBias bias,MxSample *out) {
-    const MxBasis g=mx_basis((bias.vg+1.98)/mx_gstep,MX_GS,mx_gstep,false);
-    const MxBasis d=mx_basis(bias.vd/mx_dstep,MX_DS,mx_dstep,false);
-#if defined(__AVX2__)
-    const __m256d fraction=_mm256_set1_pd(t);
-    for (int k=0;k<8;k+=4) {
-        __m256d value=_mm256_setzero_pd();
-        for (int r=0;r<4;r++) {
-            const MxKnot *l=&lo->knot[d.first+r][g.first];
-            const MxKnot *h=&hi->knot[d.first+r][g.first];
-            __m256d row=_mm256_setzero_pd();
-            for (int j=0;j<4;j++) {
-                __m256d low=_mm256_load_pd(l[j].y+k);
-                __m256d diff=_mm256_sub_pd(_mm256_load_pd(h[j].y+k),low);
-                __m256d y=_mm256_add_pd(low,_mm256_mul_pd(fraction,diff));
-                row=_mm256_add_pd(row,_mm256_mul_pd(_mm256_set1_pd(g.w[j]),y));
-            }
-            value=_mm256_add_pd(value,_mm256_mul_pd(_mm256_set1_pd(d.w[r]),row));
-        }
-        _mm256_storeu_pd(out->value.y+k,value);
-    }
-#else
-    mx_channel_scalar(lo,hi,t,g,d,false,out);
-#endif
-}
-
-static void mx_channel_jac(const MxPlane *lo,const MxPlane *hi,double t,
-                           MxBias bias,MxSample *out) {
-    const MxBasis g=mx_basis((bias.vg+1.98)/mx_gstep,MX_GS,mx_gstep,true);
-    const MxBasis d=mx_basis(bias.vd/mx_dstep,MX_DS,mx_dstep,true);
-#if defined(__AVX2__)
-    const __m256d fraction=_mm256_set1_pd(t), step=_mm256_set1_pd(mx_bstep);
-    for (int k=0;k<8;k+=4) {
-        __m256d value=_mm256_setzero_pd(), dg=value, dd=value, db=value;
-        for (int r=0;r<4;r++) {
-            const MxKnot *l=&lo->knot[d.first+r][g.first];
-            const MxKnot *h=&hi->knot[d.first+r][g.first];
-            __m256d row=_mm256_setzero_pd(), row_g=row, row_b=row;
-            for (int j=0;j<4;j++) {
-                __m256d low=_mm256_load_pd(l[j].y+k);
-                __m256d diff=_mm256_sub_pd(_mm256_load_pd(h[j].y+k),low);
-                __m256d y=_mm256_add_pd(low,_mm256_mul_pd(fraction,diff));
-                __m256d w=_mm256_set1_pd(g.w[j]);
-                row=_mm256_add_pd(row,_mm256_mul_pd(w,y));
-                row_g=_mm256_add_pd(row_g,_mm256_mul_pd(_mm256_set1_pd(g.dw[j]),y));
-                row_b=_mm256_add_pd(row_b,_mm256_mul_pd(w,diff));
-            }
-            __m256d w=_mm256_set1_pd(d.w[r]);
-            value=_mm256_add_pd(value,_mm256_mul_pd(w,row));
-            dg=_mm256_add_pd(dg,_mm256_mul_pd(w,row_g));
-            dd=_mm256_add_pd(dd,_mm256_mul_pd(_mm256_set1_pd(d.dw[r]),row));
-            db=_mm256_add_pd(db,_mm256_div_pd(_mm256_mul_pd(w,row_b),step));
-        }
-        _mm256_storeu_pd(out->value.y+k,value);
-        _mm256_storeu_pd(out->dg.y+k,dg);
-        _mm256_storeu_pd(out->dd.y+k,dd);
-        _mm256_storeu_pd(out->db.y+k,db);
-    }
-#else
-    mx_channel_scalar(lo,hi,t,g,d,true,out);
-#endif
-}
-
-static bool mx_channel(Device *dev,CKTcircuit *c,const HotSky130 *hot,MxBias bias,
-                       bool jacobian,MxSample *out) {
-    const Size *size=c->instance->pParam;
-    MxSlot *slot=mx_slot(dev,hot,size);
-    if (!slot) return false;
-    const double p=(bias.vb+1.95)/mx_bstep;
-    const int b=p>=MX_BS-1 ? MX_BS-2 : (int)p;
-    const double t=fmin(1.,p-b);
-    const int plane=b+(bias.reverse && slot->asymmetric ? MX_BS : 0);
-    const MxPlane *lo=mx_plane(slot,plane,c,hot);
-    if (!lo) return false;
-    const MxPlane *hi=mx_plane(slot,plane+1,c,hot);
-    if (!hi) return false;
-    if (jacobian) mx_channel_jac(lo,hi,t,bias,out);
-    else mx_channel_value(lo,hi,t,bias,out);
-    if (bias.reverse && !slot->asymmetric) {
-        // Return leakage in physical pin order for both publication paths.
-        MxKnot *rows[]={&out->value,&out->dg,&out->dd,&out->db};
-        for (int i=0;i<(jacobian ? 4 : 1);i++) {
-            double tmp=rows[i]->y[2];
-            rows[i]->y[2]=rows[i]->y[3];
-            rows[i]->y[3]=tmp;
-        }
-    }
-    return true;
 }
 
 // Strict comparisons leave rounded fade boundaries to mx_edge.
@@ -1376,28 +1274,14 @@ static inline void publish_pair(const Instance *x,double *a,double *b,
     }
 }
 
-// Host ownership survives residual misses even when tangent residency
-// does not. Unknown storage (including restores and rebinds) is fully
-// cleared. For a nonresident owned stamp repair only dirty inactive cells.
-static void overwrite_reference(Instance *x,const Reference *ref,bool resident,bool owned) {
-    double *jr=x->jr[0], *jq=x->jq[0];
-    if (!resident && !owned) {
-        memset(jr,0,NJ*sizeof(double));
-        memset(jq,0,NJ*sizeof(double));
-    } else if (!resident) {
-        for (int i=x->count;i<NJ;i++) {
-            const int j=x->active[i].slot;
-            uint64_t a,b;
-            memcpy(&a,jr+j,sizeof a);
-            memcpy(&b,jq+j,sizeof b);
-            if (a|b) jr[j]=jq[j]=0.0;
-        }
-    }
-#define SKY_CAP(i,j,value) do { jr[j]=0.0+ref->jr[i]; jq[j]=0.0+ref->jq[i]; } while (0)
+// A refresh owns both complete descriptor arrays. Stream each in slot
+// order, writing each cell once, including +0 for every inactive slot.
+// A hit on a resident tangent skips this function altogether.
+static void overwrite_reference(Instance *x,const Reference *ref) {
+    double *restrict jr=x->jr[0], *restrict jq=x->jq[0];
     switch (x->pub.layout) {
-#include "sky130_caps.h"
+#include "sky130_overwrite.h"
     }
-#undef SKY_CAP
 }
 
 static inline void prefetch_lane(const BatchLane *lane,bool replay) {
@@ -1475,6 +1359,41 @@ static const AxKernel *ax_kernel(void) {
 #endif
 }
 
+static bool mx_channel(Device *dev,CKTcircuit *c,const HotSky130 *hot,MxBias bias,
+                       bool jacobian,MxSample *out) {
+    const Size *size=c->instance->pParam;
+    MxSlot *slot=mx_slot(dev,hot,size);
+    if (!slot) return false;
+    const double p=(bias.vb+1.95)/mx_bstep;
+    const int b=p>=MX_BS-1 ? MX_BS-2 : (int)p;
+    const double t=fmin(1.,p-b);
+    const int plane=b+(bias.reverse && slot->asymmetric ? MX_BS : 0);
+    const MxPlane *lo=mx_plane(slot,plane,c,hot);
+    if (!lo) return false;
+    const MxPlane *hi=mx_plane(slot,plane+1,c,hot);
+    if (!hi) return false;
+    const MxBasis g=mx_basis((bias.vg+1.98)/mx_gstep,MX_GS,mx_gstep,jacobian);
+    const MxBasis d=mx_basis(bias.vd/mx_dstep,MX_DS,mx_dstep,jacobian);
+#ifdef BSIM4_AX_SIMD
+    // Vectorize the eight components even on singleton V1 calls.
+    const AxKernel *kernel=ax_kernel();
+    if (kernel && kernel->width==8) ax_interpolate_avx512(lo,hi,t,&g,&d,jacobian,out);
+    else if (kernel) ax_interpolate_avx2(lo,hi,t,&g,&d,jacobian,out);
+    else
+#endif
+        mx_channel_scalar(lo,hi,t,g,d,jacobian,out);
+    if (bias.reverse && !slot->asymmetric) {
+        // Return leakage in physical pin order for both publication paths.
+        MxKnot *rows[]={&out->value,&out->dg,&out->dd,&out->db};
+        for (int i=0;i<(jacobian ? 4 : 1);i++) {
+            double tmp=rows[i]->y[2];
+            rows[i]->y[2]=rows[i]->y[3];
+            rows[i]->y[3]=tmp;
+        }
+    }
+    return true;
+}
+
 // Stage only through the limiter and bypass decision. This is the same
 // prepass for scalar and packed loads. Each lane retains its own history,
 // publication map and card. No host callback is repeated when a group ends.
@@ -1490,6 +1409,12 @@ typedef struct {
     AxLane *channel;
     double bias[N-1], predicted_f[N], predicted_q[N];
 } PreparedLane;
+
+static inline void prepare_circuit(PreparedLane *p,Instance *x,double g_min,uint32_t flags) {
+    p->circuit=(CKTcircuit){.CKTomega=1,.CKTmode=MODEDCTRANCURVE,.CKTgmin=g_min,
+        .CKTstates={p->s},.CKTrhsOld=p->v,.limit=flags&ENABLE_LIM,.init=flags&INIT_LIM,
+        .instance=&x->device,.CKTtemp=x->temp};
+}
 
 static inline void prepare_device(PreparedLane *p,BSIM4instance *h,bool restore,double threshold) {
     p->touched=true;
@@ -1550,14 +1475,14 @@ static unsigned prepare_batch(PreparedLane *work,AxLane *rows,BatchLane *lanes,u
         p->touched=false;
         double *v=p->v, *s=p->s;
         for (int j=0;j<N;j++) v[j]=lane->solve[x->map[j]];
-        if (restore_state) {
-            // Only negotiated AX guarantees an identity state mapping.
-            if (ax) memcpy(s,lane->prev,NS*sizeof(double));
-            else for (int j=0;j<NS;j++) s[j]=lane->prev[x->state[j]];
-        }
-        const double threshold=restore_state ? s[NS-1] : 0.;
+        // Only negotiated AX guarantees an identity state mapping. Read
+        // its history in place until a load needs a writable copy.
+        const double *previous=ax && restore_state ? lane->prev : s;
+        if (restore_state && !ax)
+            for (int j=0;j<NS;j++) s[j]=lane->prev[x->state[j]];
+        const double threshold=restore_state ? previous[NS-1] : 0.;
         const bool fast=specialize && isfinite(g_min) && isfinite(x->temp) &&
-            finite_values(v,N) && (!restore_state || finite_values(s,NS));
+            finite_values(v,N) && (!restore_state || finite_values(previous,NS));
         const bool use_sky=fast && x->is_sky130;
         const bool soa=use_sky || (fast && x->soa_planar && (kernel || residual) && !mx_tran);
         p->soa=soa;
@@ -1570,7 +1495,7 @@ static unsigned prepare_batch(PreparedLane *work,AxLane *rows,BatchLane *lanes,u
         const bool candidate=cache && fast && x->count<=MAX_BYPASS;
         if (preset && (flags&EVAL_RESET_BYPASS)) ref->valid=false;
         if (candidate) {
-            const bool reverse=restore_state && s[3]<0;
+            const bool reverse=restore_state && previous[3]<0;
             caps=calc_jac | (residual && soa ? BIT_FAST : 0) |
                 (reverse ? BIT_REVERSE : 0);
             const uint32_t prior=ref->caps;
@@ -1582,8 +1507,8 @@ static unsigned prepare_batch(PreparedLane *work,AxLane *rows,BatchLane *lanes,u
             // Strict AX and the pre-limiter shortcut require the complete
             // restored history, including signed zeros.
             reuse=compatible && !((caps^prior)&BIT_REVERSE) &&
-                (!restore_state || (!memcmp(s,ref->state,sizeof ref->state) &&
-                                     !memcmp(s+4,ref->aux,sizeof ref->aux) &&
+                (!restore_state || (!memcmp(previous,ref->state,sizeof ref->state) &&
+                                     !memcmp(previous+4,ref->aux,sizeof ref->aux) &&
                                      !memcmp(&threshold,&ref->von,sizeof(double))));
         }
         p->candidate=candidate;
@@ -1599,24 +1524,27 @@ static unsigned prepare_batch(PreparedLane *work,AxLane *rows,BatchLane *lanes,u
             p->circuit.limit=p->circuit.limited=p->circuit.cutoff=false;
             continue;
         }
-        p->circuit=(CKTcircuit){.CKTomega=1,.CKTmode=MODEDCTRANCURVE,.CKTgmin=g_min,
-            .CKTstates={s},.CKTrhsOld=v,
-            .limit=flags&ENABLE_LIM,.init=flags&INIT_LIM,.instance=h,.CKTtemp=x->temp};
+        // Identity replay publishes all its states from input. It only
+        // needs the circuit flags and never touches the Berkeley instance.
+        Sky130Bias *input=&p->input;
+        const bool identity=use_sky && preset && restore_state &&
+            sky130_identity(v,previous,threshold,sky_constants(dev),&x->pub,input);
         CKTcircuit *c=&p->circuit;
+        if (identity) {
+            c->limit=true;
+            c->limited=c->cutoff=false;
+        } else {
+            if (ax && restore_state) memcpy(s,previous,NS*sizeof(double));
+            prepare_circuit(p,x,g_min,flags);
+            prepare_device(p,h,restore_state,threshold);
+        }
         // SKY130 reads initial voltages from a shared zero history and
         // overwrites all published states. OP also reads untouched CQ slots.
         if (!soa || calc_op) {
             int start=restore_state ? NS-1 : 0;
             memset(s+start,0,(BSIM4numStates-start)*sizeof(double));
         }
-        Sky130Bias *input=&p->input;
         // Limit once. A finite limited bias still uses the direct residual.
-        // LR and LQ need derivatives only when a limiter actually fired.
-        // On identity-limited replay the working device is never read or
-        // written. Defer restoring its history until a load needs it.
-        const bool identity=use_sky && preset && restore_state &&
-            sky130_identity(v,s,threshold,sky_constants(dev),&x->pub,input);
-        if (!identity) prepare_device(p,h,restore_state,threshold);
         const bool finite_sky=soa && (identity || sky130_bias(c,sky_constants(dev),&x->pub,input));
         p->res=residual && finite_sky;
 
@@ -1655,7 +1583,10 @@ static unsigned prepare_batch(PreparedLane *work,AxLane *rows,BatchLane *lanes,u
         p->eligible=eligible;
         p->inside=inside;
         p->caps=caps;
-        if (identity && !p->hit) prepare_device(p,h,true,threshold);
+        if (identity && !p->hit) {
+            prepare_circuit(p,x,g_min,flags);
+            if (!p->res) prepare_device(p,h,true,threshold);
+        }
         // Only the specialized quasi-static loads are infallible. Never
         // prepare subsequent lanes across a possible generic load error.
         if (!kernel || !finite_sky) break;
@@ -1770,6 +1701,15 @@ static void eval_batch_impl(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
             goto done;
         }
         const Sky130Bias *input=&p->input;
+        // A post-limiter AX hit has identity state indices. Publish the
+        // eleven voltages straight to the host without staging them in s.
+        if (hit && ax && p->soa) {
+            if (lane->next) {
+                sky_states(input,lane->next);
+                lane->next[NS-1]=ref->von;
+            }
+            goto done;
+        }
         MxBias *folded=&p->folded;
         MxSample sample;
         table=eligible && p->inside && !hit && mx_channel(dev,c,input->hot,*folded,calc_jac!=0,&sample);
@@ -1785,13 +1725,14 @@ static void eval_batch_impl(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         // must never replace a live Newton reference, even at a new gmin.
         table_res=table && overwrite && res && isfinite(sample.value.y[7]);
         JunctionLookup lookup=table ? junction_lookup(x,input) : (JunctionLookup){0};
+        double von=0.;
         const bool direct=res || (p->soa && rhs_only);
         if (!res && !(hit && p->soa)) memset(rhs,0,sizeof rhs);
         if (hit && p->soa) {
             sky_states(input,s);
             error=OK;
         } else if (table_res) {
-            error=sky130_table_res(c,sample.value.y,input,
+            von=sky130_table_res(c,sample.value.y,input,
                 preserve ? predicted_f : ref->f,preserve ? predicted_q : ref->q,lookup);
         } else if (res) {
             if (p->channel) {
@@ -1799,11 +1740,11 @@ static void eval_batch_impl(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
 #ifdef BSIM4_ECL_PARITY
                 if (c->cutoff) ++sky130_cutoff_calls;
 #endif
-                error=BSIM4load_soa_rhs(c,p->channel,input,x->f,x->q);
+                von=BSIM4load_soa_rhs(c,p->channel,input,x->f,x->q);
             } else {
                 const double *values=table ? sample.value.y : NULL;
-                error=BSIM4load_sky130_res(c,use_sky && eligible && preset!=0 && !table,
-                                           values,input,x->f,x->q,lookup);
+                von=BSIM4load_sky130_res(c,use_sky && eligible && preset!=0 && !table,
+                                         values,input,x->f,x->q,lookup);
             }
             if (!overwrite || c->limited) memset(x->lr,0,sizeof x->lr);
         } else if (interior) {
@@ -1838,7 +1779,8 @@ static void eval_batch_impl(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         // an existing Newton tangent intact. A Jacobian miss replaces it.
         if (candidate && !hit && (calc_jac || !((uint32_t)ref->caps&BIT_JAC))) ref->valid=false;
         if (error) goto done;
-        const double von=hit ? ref->von : table ? sample.value.y[7] : h->BSIM4von;
+        if (hit) von=ref->von;
+        else if (!res) von=table ? sample.value.y[7] : h->BSIM4von;
         if (lane->next) {
             if (ax) {
                 memcpy(lane->next,s,(NS-1)*sizeof(double));
@@ -1938,7 +1880,7 @@ static void eval_batch_impl(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         if (ax && skip_jac) lane->ret|=RET_AX_KEPT;
         const bool write_ref=overwrite && use_sky && use_ref && load_jac==both && !skip_jac;
         if (write_ref)
-            overwrite_reference(x,ref,resident,hot && hot->owned);
+            overwrite_reference(x,ref);
         else if (overwrite && load_jac==both && !skip_jac) {
             memset(x->jr[0],0,NJ*sizeof(double));
             memset(x->jq[0],0,NJ*sizeof(double));
