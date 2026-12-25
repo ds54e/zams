@@ -49,7 +49,7 @@ fn positive(v: f64) -> Result<f64> {
 
 /// Certify the form x'Ax = Σ g_ij (x_i-x_j)² + Σ s_i x_i². Merely
 /// testing p'Ap cannot detect an unexcited nullspace or negative mode.
-fn validate(a: &Matrix) -> Result<()> {
+pub(crate) fn validate(a: &Matrix) -> Result<()> {
     let n = a.dim();
     if n == 0 || u32::try_from(n).is_err() {
         return Err(InvalidInput);
@@ -364,11 +364,15 @@ where
     Ok(tree[0])
 }
 
+fn peak(x: &[f64]) -> f64 {
+    x.iter().fold(0_f64, |m, v| m.max(v.abs()))
+}
+
 fn norms(x: &[f64]) -> Result<(f64, f64)> {
     if !all_finite(x) {
         return Err(NonFinite);
     }
-    let peak = x.iter().fold(0_f64, |m, v| m.max(v.abs()));
+    let peak = peak(x);
     if peak == 0. {
         return Ok((0., 0.));
     }
@@ -400,10 +404,6 @@ fn chunk(n: usize) -> usize {
     n.div_ceil(INLINE_JOBS).max(384)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "opt-in solver without automatic dispatch")
-)]
 impl<'a> AmgPcg<'a> {
     /// Build and reuse on the same thread, as with the linear worker pool.
     pub(crate) fn build(a: &'a Matrix, theta: f64, workers: usize) -> Result<Self> {
@@ -543,7 +543,10 @@ impl<'a> AmgPcg<'a> {
             // CG's Euclidean residual can increase for many iterations.
             // Check whether the step actually changes a representable value.
             let stalled = !changed.contains(&true);
-            if iteration == limit || stalled || residual / scale.0 <= tol {
+            // A failed certificate replaces r and discards conjugacy. Check
+            // the local imbalance too, scanning only once L2 is small.
+            let ready = residual / scale.0 <= tol && peak(&self.r) / scale.1 <= tol;
+            if iteration == limit || stalled || ready {
                 if let Some(report) = self.certify(b, scale, tol, iteration)? {
                     x.copy_from_slice(&self.trial);
                     return Ok(report);
@@ -804,7 +807,9 @@ mod tests {
         }
         let mut s = AmgPcg::build(&a, THETA, 1).unwrap();
         let mut x = vec![0.; n];
-        s.solve_into(&vec![1.; n], &mut x, 1e-7, 200).unwrap();
+        let report = s.solve_into(&vec![1.; n], &mut x, 1e-7, 200).unwrap();
+        eprintln!("single-ended feeder {report:?}");
+        assert!(report.iterations <= 100, "{report:?}");
         assert!(a.product(&x).iter().all(|v| (v - 1.).abs() <= 1e-7));
         assert!((x[0] - n as f64).abs() <= 1e-7 * n as f64);
     }
