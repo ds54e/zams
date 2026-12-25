@@ -5,10 +5,11 @@
 use super::{LoadedDeck, PrintGrid, Probe};
 use crate::devices::Extra;
 use crate::{measure, number, outcome::input, Result};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use zams_solve::{
     window::{run_parareal_windows, Seam, WindowConfig},
-    Simulator, GROUND,
+    Circuit, Method, Node, Simulator, GROUND,
 };
 
 const FLAG: &str = "--clock-period";
@@ -72,29 +73,111 @@ pub(super) struct Output<'a> {
     pub verbose: bool,
 }
 
-// Accepted recordings and voltage measurements can use right limits alone
-// when no device can add a second state at the same time. In particular a
-// capacitor on a driven plate can jump the source current at a slope change.
-fn continuous(deck: &LoadedDeck, sim: &Simulator) -> bool {
+// Mirror Circuit::capacitive_drives for the primitives admitted below.
+// Either end of a PULSE voltage source can supply a charge row. Constant
+// voltage drops and ideal jumpers transmit its slope, but ground ends a path.
+fn pulse_driven_nodes(deck: &LoadedDeck, c: &Circuit) -> Option<BTreeSet<Node>> {
+    let mut links = BTreeMap::<_, Vec<_>>::new();
+    let mut pending = Vec::new();
+    for e in deck.elements() {
+        if !matches!(e.kind, 'v' | 'r') {
+            continue;
+        }
+        let [p, n] = e.nodes.as_slice() else {
+            return None;
+        };
+        let (p, n) = (c.node(p)?, c.node(n)?);
+        if e.kind == 'r' {
+            // Avoid searching the series branches for each literal R card.
+            // For a model or a temperature correction use the stamped value.
+            let jumper = match e.args.as_slice() {
+                [r] if !deck.models.contains_key(r) => crate::expr::scalar(r).ok()? == 0.,
+                _ => c.spice_resistor_probe(p, n, 0.).1.is_some(),
+            };
+            if !jumper {
+                continue;
+            }
+        }
+        if e.kind == 'v' && e.args.first()? == "pulse" {
+            pending.extend([p, n]);
+        } else if p != GROUND && n != GROUND {
+            links.entry(p).or_default().push(n);
+            links.entry(n).or_default().push(p);
+        }
+    }
+    let mut driven = BTreeSet::new();
+    while let Some(pin) = pending.pop() {
+        if pin != GROUND && driven.insert(pin) {
+            pending.extend(links.remove(&pin).unwrap_or_default());
+        }
+    }
+    Some(driven)
+}
+
+// A projected outgoing current appears in step.first at the same time as
+// the incoming endpoint. Windows retain only the endpoint at that time.
+fn continuous(deck: &LoadedDeck, sim: &mut Simulator) -> Result<bool> {
     let c = &sim.circuit;
-    deck.ic.is_empty()
-        && !deck.uic
-        && deck.extra.is_empty()
-        && deck.parasitics.is_none()
-        && !c.traits().osdi
-        && deck
+    if !deck.ic.is_empty()
+        || deck.uic
+        || !deck.extra.is_empty()
+        || deck.parasitics.is_some()
+        || c.traits().osdi
+        || deck
             .element_kinds()
-            .all(|k| matches!(k, 'v' | 'i' | 'r' | 'c' | 'm' | 'd'))
-        && deck.source_cards().all(|(_, args, _)| {
-            matches!(args, [value] if number("source", value).is_ok())
-                || matches!(args, [name, ..] if name == "pulse")
-                || matches!(args, [name, _] if name == "dc")
+            .any(|k| !matches!(k, 'v' | 'i' | 'r' | 'c' | 'm' | 'd'))
+        || deck.source_cards().any(|(_, args, _)| {
+            !matches!(args, [name, ..] if name == "pulse")
+                && crate::deck::dc_source_value(args).is_none()
         })
-        && c.fixed_capacitors().iter().all(|&(p, n, _)| {
-            [p, n]
-                .into_iter()
-                .all(|pin| pin == GROUND || !c.is_prescribed_voltage(pin, GROUND))
+    {
+        return Ok(false);
+    }
+
+    let cfg = &sim.config;
+    if !cfg.adaptive {
+        return Ok(true);
+    }
+    // Trap and Gear also project at changes in dQ/dV inside a capacitor
+    // table. These can occur between source corners, even behind a resistor.
+    if c.traits().nl_charge
+        && matches!(cfg.method, Method::SpiceTrap | Method::Gear2)
+        && deck.elements().iter().any(|e| {
+            e.kind == 'c' && matches!(e.args.as_slice(), [name, _, _, _] if name == "table")
         })
+    {
+        return Ok(false);
+    }
+    // Reduced Gear can restart with TR-BDF2 at a source corner.
+    let project_devices = c.traits().nl_charge
+        && (matches!(cfg.method, Method::BackwardEuler | Method::TrBdf2)
+            || (cfg.method == Method::Gear2 && cfg.reduced_newton && cfg.reduced_step_control));
+    if !project_devices && c.fixed_capacitors().is_empty() {
+        return Ok(true);
+    }
+    let Some(driven) = pulse_driven_nodes(deck, c) else {
+        return Ok(false);
+    };
+    if driven.is_empty() {
+        return Ok(true);
+    }
+    if !project_devices {
+        return Ok(c
+            .fixed_capacitors()
+            .iter()
+            .all(|&(p, n, cap)| cap == 0. || (!driven.contains(&p) && !driven.contains(&n))));
+    }
+
+    // The ledger enumerates structural storage rows, even when a device's
+    // charge derivative vanishes at DC. Restore before either solve so the
+    // diagnostic does not stay enabled or interfere with window checkpoints.
+    let start = sim.snapshot()?;
+    sim.enable_charge_ledger();
+    let continuous = sim
+        .charge_ledger()
+        .is_some_and(|ledger| driven.iter().all(|&pin| ledger.get(pin).is_none()));
+    sim.restore(&start)?;
+    Ok(continuous)
 }
 
 impl Output<'_> {
@@ -141,7 +224,7 @@ impl Output<'_> {
                     .any(|(e, _)| matches!(e, Extra::FileSource { .. } | Extra::Behavior { .. }))
         };
         if ((self.probes || !readings.is_empty()) && may_jump())
-            || ((self.accepted || !readings.is_empty()) && !continuous(deck, sim))
+            || ((self.accepted || !readings.is_empty()) && !continuous(deck, sim)?)
         {
             return self.serial("two-sided samples required");
         }

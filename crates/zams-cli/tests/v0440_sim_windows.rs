@@ -121,6 +121,133 @@ fn partial_final_cycle_preserves_measurements_and_dense_print_samples() {
     }
 }
 
+fn check_accepted_corners(deck: &str, probe: &str, options: &[&str], expected_jumps: usize) {
+    let record = |clock: &[&str]| {
+        let b = Bench::new();
+        b.put("corner.sp", deck);
+        let args = [
+            "sim",
+            "corner.sp",
+            "--probe",
+            probe,
+            "--wave-grid",
+            "accepted",
+            "--wave-out",
+            "w.zwf",
+            "-o",
+            "w.csv",
+            "--raw-out",
+            "w.raw",
+        ];
+        let run = b.run(&[&args[..], options, clock].concat(), 0);
+        let files = ["w.zwf", "w.csv", "w.raw"].map(|file| b.read(file));
+        (files, String::from_utf8(run.stderr).unwrap())
+    };
+    let (reference, _) = record(&[]);
+    // Exercise a real current jump. ZWF and CSV keep both limits, while
+    // RAW replaces the incoming sample with the outgoing one.
+    let rows = std::str::from_utf8(&reference[1])
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(|row| row.split_once(',').unwrap());
+    let jumps = rows
+        .clone()
+        .zip(rows.skip(1))
+        .filter(|((t, i), (u, j))| t == u && i != j)
+        .count();
+    assert_eq!(jumps, expected_jumps, "{options:?}");
+
+    let (actual, log) = record(&["--clock-period", PERIOD, "--threads", "4", "--verbose"]);
+    if expected_jumps == 0 {
+        assert!(log.contains("clock windows=8"), "{log}");
+        assert!(!log.contains("fallback=serial"), "{log}");
+    } else {
+        assert!(
+            log.contains("fallback=serial reason=two-sided samples required"),
+            "{options:?} {log}"
+        );
+    }
+    for (i, format) in ["ZWF", "CSV", "RAW"].iter().enumerate() {
+        assert!(
+            actual[i] == reference[i],
+            "{format} differs for {options:?}"
+        );
+    }
+}
+
+#[test]
+fn accepted_stacked_pulse_preserves_both_current_limits() {
+    let deck = "Stacked pulse
+.param t=119.20928955078125n
+Vcm inn 0 0.6
+Vd inp inn PULSE(0 1 0 {t/8} {t/8} {t/8} {t})
+C1 inp 0 1p
+.tran {t/8} {8*t}
+.end
+";
+    // Four changes of slope per period, including the initial ramp.
+    check_accepted_corners(deck, "i(vd)", &[], 32);
+
+    // Exercise the other source terminal and capacitor plate through a
+    // jumper, a DC offset and a zero-volt probe in reverse netlist order.
+    let chain = deck.replace("Vd inp inn", "Vd inn inp").replace(
+        "C1 inp 0 1p",
+        "C1 0 plate 1p\nVtap plate tap 0\nVshift mid tap DC 0.25\nRlink mid inp 0",
+    );
+    check_accepted_corners(&chain, "i(vd)", &[], 32);
+}
+
+#[test]
+fn accepted_driven_gate_preserves_both_current_limits() {
+    let deck = "Driven MOS gate
+.param t=119.20928955078125n
+Vg gate 0 PULSE(0 1 0 {t/8} {t/8} {t/8} {t})
+M1 0 gate 0 0 sense w=2u l=1u
+.model sense nmos level=1 vto=0.35 kp=0.04 cox=3m
+.tran {t/8} {8*t}
+.end
+";
+    for method in ["be", "trbdf2"] {
+        check_accepted_corners(deck, "i(vg)", &["--method", method], 32);
+    }
+    check_accepted_corners(deck, "i(vg)", &["--method", "trap"], 0);
+    // Reduced Gear uses TR-BDF2 at positive-time corners only.
+    check_accepted_corners(deck, "i(vg)", &["--method", "gear", "--preset", "ax"], 31);
+}
+
+#[test]
+fn accepted_table_preserves_current_jumps_with_zero_capacitance_at_dc() {
+    let deck = "Tabulated charge
+.param t=119.20928955078125n
+Vd inp 0 PULSE(0 1 0 {t/8} {t/8} {t/8} {t})
+C1 inp 0 TABLE (0 0.5 1) (300) (0 0 1p)
+.tran {t/8} {8*t}
+.end
+";
+    // Trap and Gear project at 0.5 V on each ramp. BE and TR-BDF2
+    // project at the two source corners with nonzero capacitance.
+    for method in ["trap", "gear", "be", "trbdf2"] {
+        check_accepted_corners(deck, "i(vd)", &["--method", method], 16);
+    }
+}
+
+#[test]
+fn accepted_windows_do_not_follow_ground_or_finite_resistance() {
+    let deck = "Separate rails
+.param t=119.20928955078125n
+Vd in 0 PULSE(0 1 0 {t/8} {t/8} {t/8} {t})
+Vbias bias 0 0.6
+Cbias bias 0 1p
+R1 in gate 1k
+M1 0 gate 0 0 sense w=2u l=1u
+.model sense nmos level=1 vto=0.35 kp=0.04 cgso=1n
+.tran {t/8} {8*t}
+.end
+";
+    check_accepted_corners(deck, "i(vd)", &["--method", "be"], 0);
+}
+
 #[test]
 fn oscillator_rejection_restores_the_original_adaptive_mesh() {
     let b = Bench::new();
