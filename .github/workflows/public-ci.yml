@@ -265,6 +265,8 @@ jobs:
           cargo build --offline --locked -p zams-cli --bin zams
           cargo test --offline --locked -p zams-cli --lib --test v020_cross_os_paths --test v020_pdk_install_doctor \
             --test v014_pdk_install --test v032_finfet_gan_osdi --test v0440_rom_export --test v0440_sim_windows
+      - name: Test harmonic balance and native BSIM4 on ARM64
+        run: cargo test --offline --locked -p zams-solve --test v0460_hb_turbo --test v0460_native_bsim4_soa
       - name: Verify the native binary and empty-home doctor report
         run: |
           set -euo pipefail

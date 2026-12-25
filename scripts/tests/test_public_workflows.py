@@ -156,7 +156,15 @@ class PublicWorkflows(unittest.TestCase):
                 others = leg_commands(jobs[job], rest)
                 self.assertEqual(len(others), 1)
                 self.assertIn("--workspace --exclude zams-cli", others[0])
+                self.assertNotIn("--exclude zams-solve", others[0])
                 self.assertNotRegex(others[0].split(" -- ")[0], r" --(lib|bins|doc|tests?)\b")
+
+    def test_macos_runs_hb_and_native_bsim4(self):
+        jobs = workflow_jobs((WORKFLOWS / "public-ci.yml").read_text())
+        commands = re.findall(r"cargo test --offline --locked -p zams-solve (.*)", jobs["test-macos"])
+        targets = re.findall(r"--test (\w+)", " ".join(commands))
+        for target in ("v0460_hb_turbo", "v0460_native_bsim4_soa"):
+            self.assertIn(target, targets)
 
     def test_archive_smoke_expects_the_current_result_schema(self):
         smoke = (SCRIPTS / "archive_smoke.py").read_text()
