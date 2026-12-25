@@ -1039,6 +1039,151 @@ fn actimes_slewing_snapshot_fails_closed_unsettled() {
     assert!(doc.contains(r#""ac":null"#), "{doc}");
 }
 
+fn frozen_deck(file: &str, deck: &str, times: &str, exit: i32) -> String {
+    let dir = actimes_dir(file);
+    std::fs::write(dir.join(file), deck).unwrap();
+    let out = zams_in(
+        &dir,
+        &[
+            "sim",
+            "--netlist",
+            file,
+            "--probe",
+            "v(out)",
+            "--actimes",
+            times,
+        ],
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(exit),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+}
+
+#[test]
+fn actimes_rejects_resistive_ramp_even_on_tiny_landing() {
+    let stdout = frozen_deck(
+        "ramp.sp",
+        "ramp
+V1 out 0 PWL(0 0 10u 1) AC 1
+R1 out 0 1k
+.tran 10n 10u
+.ac lin 1 1k 1k
+.end
+",
+        "3u,3.000000001u",
+        5,
+    );
+    // Only 100 pV and 0.1 pA separate these accepted endpoints.
+    assert_eq!(
+        stdout.matches("reason_code=ACTIMES_UNSETTLED").count(),
+        2,
+        "{stdout}"
+    );
+    assert!(!stdout.contains("frequency,"));
+}
+
+#[test]
+fn actimes_detects_current_growth_below_recapture_thresholds() {
+    // Voltage is pinned. Current starts moving from rest by just 0.1 pA
+    // per print interval, so only the independent growth gate can trip.
+    let stdout = frozen_deck(
+        "growth.sp",
+        "current growth
+V1 out 0 DC 0 AC 1
+I1 0 out PWL(0 0 3u 0 4u 10p)
+.tran 10n 5u
+.ac lin 1 1k 1k
+.end
+",
+        "3u,3.001u",
+        5,
+    );
+    assert_eq!(stdout.matches("reason_code=PASS").count(), 1, "{stdout}");
+    assert!(stdout.contains("g2_growth=inf"), "{stdout}");
+}
+
+#[test]
+fn actimes_recaptures_held_waveform_over_explicit_dc() {
+    let stdout = frozen_deck(
+        "held.sp",
+        "ramp
+V1 out 0 DC 0 PWL(0 0 1u 1) AC 1
+R1 out 0 1k
+.tran 10n 10u
+.ac lin 1 1k 1k
+.end
+",
+        "3u",
+        0,
+    );
+    assert_eq!(actimes_tables(&stdout)[0], [(1000., 1.)]);
+}
+
+#[test]
+fn actimes_retains_on_state_inside_hysteresis_band() {
+    let stdout = frozen_deck(
+        "switch.sp",
+        "switch
+Vin in 0 DC 0 AC 1
+Vgate gate 0 PWL(0 0 1u 2 2u 1)
+S1 in out gate 0 contact
+.model contact sw(ron=1k roff=1meg vt=1 vh=0.25)
+R1 out 0 1k
+.tran 10n 5u
+.ac lin 1 1k 1k
+.end
+",
+        "3u",
+        0,
+    );
+    // Zero DC drive makes either switch position a DC equilibrium.
+    // Only the retained ON state gives the 1k / (1k + 1k) AC divider.
+    let gain = actimes_tables(&stdout)[0][0].1;
+    assert!((gain - 0.5).abs() < 1e-10, "{stdout}");
+}
+
+#[test]
+fn actimes_uses_spectre_explicit_frequencies() {
+    let stdout = frozen_deck(
+        "grid.scs",
+        "simulator lang=spectre
+vin (out 0) vsource dc=1 mag=1
+r1 (out 0) resistor r=1k
+run tran stop=5u step=10n
+scan ac values=[100 1234 10k]
+",
+        "3u",
+        0,
+    );
+    assert_eq!(
+        actimes_tables(&stdout)[0],
+        [(100., 1.), (1234., 1.), (10000., 1.)]
+    );
+}
+
+#[test]
+fn actimes_starts_from_capacitor_ic_with_uic() {
+    let stdout = frozen_deck(
+        "uic.sp",
+        "UIC capacitor
+I1 0 out dc 0 ac 1
+R1 out 0 1k
+C1 out 0 1n IC=1
+.tran 10n 5u UIC
+.ac lin 1 1k 1k
+.end
+",
+        "0",
+        5,
+    );
+    assert!(stdout.contains("reason_code=ACTIMES_UNSETTLED"), "{stdout}");
+}
+
 #[test]
 fn actimes_out_of_order_or_out_of_range_is_invalid_range() {
     let dir = actimes_dir("range");

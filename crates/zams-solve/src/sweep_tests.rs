@@ -1321,3 +1321,36 @@ fn frozen_state_ac_at_the_operating_point_is_bit_exact() -> Result<()> {
         .is_err());
     Ok(())
 }
+
+#[test]
+fn branch_rows_include_anonymous_kvl_line_and_switch_currents() -> Result<()> {
+    use crate::{CircuitBuilder, Source, Switch, Tline, GROUND};
+    let mut builder = CircuitBuilder::new();
+    let input = builder.node("in");
+    let out = builder.node("out");
+    let source = builder.voltage(input, GROUND, Source::Dc(1.));
+    let [near, far] = builder.tline(Tline {
+        p1: input,
+        n1: GROUND,
+        p2: out,
+        n2: GROUND,
+        z0: 50.,
+        td: 1e-9,
+    })?;
+    let (_, switch) = builder.branch_switch(Switch {
+        p: out,
+        n: GROUND,
+        control: None,
+        ron: 1.,
+        roff: 1e6,
+        threshold: 0.,
+        hysteresis: 0.,
+        on: true,
+    });
+    let circuit = builder.build()?;
+    assert_eq!(
+        circuit.branch_rows().collect::<Vec<_>>(),
+        [source, near, far, switch]
+    );
+    Ok(())
+}

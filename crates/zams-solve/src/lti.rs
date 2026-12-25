@@ -896,7 +896,9 @@ impl Circuit {
         if !t.is_finite() || !state.iter().all(|v| v.is_finite()) {
             return Err(error("frozen AC state must be finite"));
         }
-        self.with_sweep_state(|circuit| run(circuit, state, FrozenMatrix::at(circuit, t, state)?))
+        self.with_preserved_state(|circuit| {
+            run(circuit, state, FrozenMatrix::at(circuit, t, state)?)
+        })
     }
 
     fn named_drive(&self, source: &str) -> Result<(&str, usize)> {

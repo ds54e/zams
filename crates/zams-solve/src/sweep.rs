@@ -535,8 +535,6 @@ impl Circuit {
         Ok(())
     }
 
-    // Read-only analyses start from this circuit's switches. The clone owns
-    // any changes to them, but native device history needs explicit rollback.
     pub(super) fn with_sweep_state<T>(
         &self,
         run: impl FnOnce(&mut Circuit) -> Result<T>,
@@ -544,6 +542,15 @@ impl Circuit {
         if self.run_inputs.is_some() {
             return run(&mut self.analysis_start()?);
         }
+        self.with_preserved_state(run)
+    }
+
+    // Frozen analyses must retain accepted switches and device histories.
+    // The clone owns switch changes, but native history needs explicit rollback.
+    pub(super) fn with_preserved_state<T>(
+        &self,
+        run: impl FnOnce(&mut Circuit) -> Result<T>,
+    ) -> Result<T> {
         let transaction = self.native_transaction();
         let _guard = transaction.as_ref().map(|m| m.lock().unwrap());
         let image = self.native_snapshot();
@@ -976,7 +983,11 @@ impl Circuit {
 
     /// Rows that carry branch currents rather than node voltages.
     pub fn branch_rows(&self) -> impl Iterator<Item = Node> + '_ {
-        self.core.branches.values().copied()
+        self.core
+            .current_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, &current)| current.then_some(Node(row)))
     }
 }
 

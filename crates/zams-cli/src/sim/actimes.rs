@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
-use zams_cli::error_bars::{check_actimes_settled, ActimesSettlement, DV_RECAPTURE_TOL};
+use zams_cli::error_bars::{check_actimes_settled, ActimesSettlement};
 use zams_cli::quote_json;
 use zams_solve::linear::Backend;
 use zams_solve::{Circuit, Node, Simulator};
@@ -27,6 +27,7 @@ const ALLOWED: &[&str] = &[
     "--netlist",
     "--probe",
     "--actimes",
+    "--uic",
     "--set",
     "--param-seed",
     "--temp",
@@ -126,10 +127,13 @@ fn outputs(spec: &str, circuit: &Circuit) -> Result<Vec<Output>> {
 }
 
 fn max_abs(values: impl Iterator<Item = f64>) -> f64 {
-    values.fold(
-        0.,
-        |m: f64, v| if v.is_nan() { f64::NAN } else { m.max(v.abs()) },
-    )
+    values.fold(0., |m: f64, v| {
+        if m.is_nan() || v.is_nan() {
+            f64::NAN
+        } else {
+            m.max(v.abs())
+        }
+    })
 }
 
 // Accepted (time, state) history retained for the drift estimates.
@@ -146,20 +150,24 @@ impl History {
     }
 }
 
-/// Settlement of the frozen state `x` at `t`.
-///
-/// - `dv`/`di`: the larger of the DC recapture distance (Newton seeded at
-///   `x(t)` with sources at `t`) and the drift across the accepted step that
-///   landed on `t`, over voltage and branch-current rows respectively.
-/// - `equilibrium_distance`: `||f_dc(x(t))||_inf`, the DC terminal residual.
-/// - `g2_growth`: `h * max(0, Re s)` with `Re s` from the growth of the drift
-///   rate across the last two accepted steps.
+// Estimate h * Re(s) from consecutive drift rates at the step midpoints.
+// A nonzero rate following rest has no finite growth bound.
+fn growth(previous: f64, current: f64, h0: f64, h1: f64) -> f64 {
+    if current == 0. {
+        return 0.;
+    }
+    if previous == 0. {
+        return f64::INFINITY;
+    }
+    let log_ratio = current.ln() - h1.ln() - (previous.ln() - h0.ln());
+    log_ratio.max(0.) * (2. * h1 / (h0 + h1))
+}
+
 fn settlement(
-    circuit: &mut Circuit,
+    sim: &Simulator,
     branches: &BTreeSet<usize>,
-    t: f64,
-    x: &[f64],
     history: &History,
+    window: f64,
 ) -> Result<ActimesSettlement> {
     let split = |a: &[f64], b: &[f64]| {
         let (mut v, mut i) = (0f64, 0f64);
@@ -170,42 +178,43 @@ fn settlement(
             } else {
                 &mut v
             };
-            *slot = if d.is_nan() { f64::NAN } else { slot.max(d) };
+            *slot = if slot.is_nan() || d.is_nan() {
+                f64::NAN
+            } else {
+                slot.max(d)
+            };
         }
         (v, i)
     };
-    let equilibrium_distance = max_abs(circuit.dc_residual(t, x)?.into_iter());
-    let (mut dv, mut di) = match circuit.operating_point_at(t, Some(x), None, &Backend::Auto) {
-        Ok(dc) => split(&dc, x),
-        // No nearby equilibrium is itself an unsettled state.
-        Err(_) => (f64::INFINITY, f64::INFINITY),
+    let (residual, dc) = sim
+        .circuit
+        .frozen_dc_recapture(sim.time, &sim.x, &Backend::Auto)?;
+    let equilibrium_distance = max_abs(residual.into_iter());
+    let (mut dv, mut di) = match dc {
+        Some(dc) => split(&dc, &sim.x),
+        None => (f64::INFINITY, f64::INFINITY),
     };
-    let points = &history.points;
     let mut g2_growth = 0.;
-    if let [.., (t1, x1), (t2, x2)] = points.as_slice() {
+    if let [earlier @ .., (t1, x1), (t2, x2)] = history.points.as_slice() {
         let (sv, si) = split(x2, x1);
-        // f64::max would drop a NaN drift; keep it so the gate fails closed.
-        let worst = |a: f64, b: f64| {
-            if a.is_nan() || b.is_nan() {
-                f64::NAN
-            } else {
-                a.max(b)
+        let h1 = t2 - t1;
+        // Project both rates over at least one print interval. A forced
+        // landing can be arbitrarily shorter than the normal step.
+        let scale = (window / h1).max(1.);
+        dv = max_abs([dv, sv * scale].into_iter());
+        di = max_abs([di, si * scale].into_iter());
+        if let [(t0, x0)] = earlier {
+            let (pv, pi) = split(x1, x0);
+            let h0 = t1 - t0;
+            g2_growth = growth(pv, sv, h0, h1).max(growth(pi, si, h0, h1));
+            if h1 < window {
+                // A tiny step can round away the entire change. Also
+                // measure the slope across both accepted intervals.
+                let (v, i) = split(x2, x0);
+                let scale = window / (t2 - t0);
+                dv = max_abs([dv, v * scale].into_iter());
+                di = max_abs([di, i * scale].into_iter());
             }
-        };
-        dv = worst(dv, sv);
-        di = worst(di, si);
-        if points.len() == 3 && sv > DV_RECAPTURE_TOL {
-            let (t0, x0) = &points[0];
-            let (s0, _) = split(x1, x0);
-            let (h0, h1) = (t1 - t0, t2 - t1);
-            g2_growth = if s0 > 0. && h0 > 0. && h1 > 0. {
-                let ratio = (sv / h1) / (s0 / h0);
-                let re_s = ratio.ln() / (0.5 * (h0 + h1));
-                h1 * re_s.max(0.)
-            } else {
-                // Motion from rest has no finite growth bound.
-                f64::INFINITY
-            };
         }
     }
     Ok(ActimesSettlement {
@@ -244,12 +253,12 @@ pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
     );
     crate::outcome::phase(Exit::Input);
     let deck = crate::deck::load_transient_deck(path, &flags)?;
-    let (_, t_stop) = deck
+    let (window, t_stop) = deck
         .tran
         .ok_or_else(|| crate::outcome::input("--actimes requires a .tran card in the deck"))?;
-    let sweep = deck
-        .ac
+    deck.ac
         .ok_or_else(|| crate::outcome::input("--actimes requires an .ac card in the deck"))?;
+    let frequencies = crate::analysis::prepare_sweep(&deck, "ac", &flags)?;
     let calm = ActimesSettlement {
         dv: 0.,
         di: 0.,
@@ -270,11 +279,13 @@ pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
             ),
         ));
     }
-    let mut ac_circuit = deck.circuit()?;
-    let outputs = outputs(&probes, &ac_circuit)?;
-    let branches: BTreeSet<usize> = ac_circuit.branch_rows().map(|n| n.0).collect();
+    let circuit = deck.circuit()?;
+    let outputs = outputs(&probes, &circuit)?;
+    let branches: BTreeSet<usize> = circuit.branch_rows().map(|n| n.0).collect();
+    let resistances = deck.resistances(&circuit)?;
     crate::outcome::phase(Exit::Exec);
-    let mut sim = Simulator::new(deck.circuit()?, deck.transient_config()?, vec![], true)?;
+    let mut sim = super::start_transient(&deck, circuit, deck.transient_config()?, &resistances)?;
+    let jumps = super::prepare_transient(&mut sim, &deck, &resistances)?;
     let mut history = History {
         points: Vec::with_capacity(3),
     };
@@ -286,7 +297,15 @@ pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
     let mut unsettled = Vec::new();
     for &t in &times {
         while sim.time < t {
-            let (step, _) = sim.step(t)?;
+            let (step, _) = crate::measure::transient_step(
+                &mut sim,
+                t,
+                &jumps,
+                &super::Projection::Accepted,
+                &mut [],
+                |_, _, _| Ok(()),
+            )?;
+            resistances.check_endpoint(&sim, &step)?;
             sim.recycle_step(step);
             history.push(sim.time, &sim.x);
         }
@@ -296,8 +315,7 @@ pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
                 sim.time
             )));
         }
-        let x = sim.x.to_vec();
-        let s = settlement(&mut ac_circuit, &branches, t, &x, &history)?;
+        let s = settlement(&sim, &branches, &history, window)?;
         let outcome = check_actimes_settled(&[t], 0., t_stop, &s);
         let settlement_json = format!(
             r#"{{"dv":{},"di":{},"equilibrium_distance":{},"g2_growth":{}}}"#,
@@ -312,7 +330,13 @@ pub(super) fn run(flags: BTreeMap<String, String>) -> Result<()> {
             outcome.reason_code, s.dv, s.di, s.equilibrium_distance, s.g2_growth
         )?;
         let ac_json = if outcome.exit_code == 0 {
-            let points = ac_circuit.ac_sweep_at_state(&sweep, t, &x, &Backend::Auto)?;
+            let points = sim.circuit.map_ac_frequencies_at_state(
+                &frequencies,
+                (t, &sim.x),
+                20,
+                &Backend::Auto,
+                |point| point,
+            )?;
             let mut columns = vec![quote_json("frequency")];
             text.push_str("frequency");
             for o in &outputs {

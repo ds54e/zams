@@ -14760,12 +14760,36 @@ impl Circuit {
     pub fn sparse_calls(&self) -> (u64, u64) {
         self.workspace.lock().unwrap().lu_calls
     }
+    /// Evaluate the DC residual and recapture equilibrium with the accepted
+    /// switch positions fixed and independent waveforms sampled at `t`.
+    /// A failed recapture leaves the residual available for diagnostics.
+    pub fn frozen_dc_recapture(
+        &self,
+        t: f64,
+        x: &[f64],
+        backend: &Backend,
+    ) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
+        let terms = DcTerms {
+            waveform_bias: true,
+            ..DcTerms::CLEAN
+        };
+        self.with_preserved_state(|c| {
+            let residual = c.dc_residual_with_terms(t, x, terms)?;
+            let equilibrium = c.dc_op_with_terms(t, x, backend, terms).ok();
+            Ok((residual, equilibrium))
+        })
+    }
+
     /// True DC terminal residuals with independent sources at full strength.
     pub fn dc_residual(&self, t: f64, x: &[f64]) -> Result<Vec<f64>> {
+        self.dc_residual_with_terms(t, x, DcTerms::CLEAN)
+    }
+
+    fn dc_residual_with_terms(&self, t: f64, x: &[f64], terms: DcTerms) -> Result<Vec<f64>> {
         if x.len() != self.core.init.len() || !t.is_finite() || !x.iter().all(|v| v.is_finite()) {
             return Err(error("invalid DC residual evaluation point"));
         }
-        finite_sample(self.terminal_balance(t, x, DcTerms::CLEAN, false)?.0)
+        finite_sample(self.terminal_balance(t, x, terms, false)?.0)
     }
     fn terminal_balance(
         &self,
