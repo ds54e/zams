@@ -2,12 +2,18 @@ use super::{evaluate, quoted, verdict, LoadedDeck, Monitor, Result};
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use zams_solve::{
-    aging::{Damage, StressLaw, ThermalHistory},
+    aging::{BtiRecovery, Damage, HciLuckyElectron, StressLaw, ThermalHistory},
     Circuit, CircuitBuilder, DenseStep, ModelCard, Node, Source, GROUND,
 };
 
+enum Law {
+    Standard(StressLaw),
+    Recovering(StressLaw, BtiRecovery),
+    Lucky(HciLuckyElectron),
+}
+
 pub(super) struct Exposure {
-    law: StressLaw,
+    law: Law,
     history: ThermalHistory,
     pub(super) voltage: (Node, Node),
     pub(super) time_resolved: bool,
@@ -16,8 +22,47 @@ pub(super) struct Exposure {
 }
 impl Exposure {
     pub fn accept(&mut self, step: &DenseStep) -> zams_solve::Result<()> {
-        self.damage
-            .accept(step, &self.law, &self.history, self.voltage, self.current)
+        match &self.law {
+            Law::Standard(law) => {
+                self.damage
+                    .accept(step, law, &self.history, self.voltage, self.current)
+            }
+            Law::Recovering(law, recovery) => {
+                self.damage
+                    .accept_bti(step, law, recovery, &self.history, self.voltage)
+            }
+            Law::Lucky(law) => self.damage.accept_lucky(
+                step,
+                law,
+                &self.history,
+                self.voltage,
+                self.current.expect("validated HCI current"),
+            ),
+        }
+    }
+
+    fn project(&self, seconds: f64) -> Result<(f64, f64, String)> {
+        let ((damage, shift), details) = match &self.law {
+            Law::Standard(law) => (
+                self.damage.lifetime(seconds, law.n)?,
+                r#""note":"BTI recovery is unmodeled""#.to_owned(),
+            ),
+            Law::Recovering(law, recovery) => {
+                let duty = self.damage.stress_duty();
+                (
+                    self.damage.lifetime_bti(seconds, law.n, recovery)?,
+                    format!(
+                        r#""note":"BTI duty-cycle recovery","alpha":{duty},"recovery_factor":{}"#,
+                        recovery.factor(duty)?
+                    ),
+                )
+            }
+            Law::Lucky(law) => (
+                self.damage.lifetime(seconds, law.n)?,
+                r#""note":"Lucky-electron HCI""#.to_owned(),
+            ),
+        };
+        Ok((damage, shift, details))
     }
 }
 
@@ -294,6 +339,13 @@ pub(super) fn run(
             return Err(format!("duplicate aging {key}").into());
         }
     }
+    let recovering = [
+        "recovery_fraction",
+        "vth_stress_threshold_v",
+        "recovery_beta",
+    ]
+    .iter()
+    .any(|key| args.contains_key(key));
     let mut take = |key: &str| {
         args.remove(key)
             .ok_or_else(|| format!("missing aging {key}"))
@@ -302,7 +354,7 @@ pub(super) fn run(
     let mechanism = take("mechanism")?;
     let hci = match mechanism {
         "BTI" => false,
-        "HCI" => true,
+        "HCI" | "hci_lucky" => true,
         _ => return Err("invalid aging mechanism".into()),
     };
     let current = if hci { Some(take("current")?) } else { None };
@@ -321,18 +373,56 @@ pub(super) fn run(
         }
         finite(key, x)
     };
-    let law = StressLaw {
-        a: quantity("A", if hci { "V/A/s^n" } else { "V/s^n" })?,
-        ea_ev: quantity("Ea", "eV")?,
-        gamma_per_v: quantity("gamma", "1/V")?,
-        n: quantity("n", "1")?,
-        voltage_v: [quantity("Vmin", "V")?, quantity("Vmax", "V")?],
-        temperature_k: [quantity("Tmin", "K")?, quantity("Tmax", "K")?],
-        current_a: if hci {
-            Some([quantity("Imin", "A")?, quantity("Imax", "A")?])
-        } else {
-            None
+    let a = quantity(
+        "A",
+        match mechanism {
+            "hci_lucky" => "V^(1/n)/A^m/s",
+            "HCI" => "V/A/s^n",
+            _ => "V/s^n",
         },
+    )?;
+    let ea_ev = quantity("Ea", "eV")?;
+    let n = quantity("n", "1")?;
+    let voltage_v = [quantity("Vmin", "V")?, quantity("Vmax", "V")?];
+    let temperature_k = [quantity("Tmin", "K")?, quantity("Tmax", "K")?];
+    let mut current_range =
+        || -> Result<_> { Ok([quantity("Imin", "A")?, quantity("Imax", "A")?]) };
+    let law = if mechanism == "hci_lucky" {
+        let law = HciLuckyElectron {
+            a,
+            ea_ev,
+            n,
+            vds_v: voltage_v,
+            temperature_k,
+            current_a: current_range()?,
+            b_field_v: quantity("b_field_v", "V")?,
+            vdsat_v: quantity("vdsat_v", "V")?,
+            m_current: quantity("m_current", "1")?,
+        };
+        law.validate()?;
+        Law::Lucky(law)
+    } else {
+        let law = StressLaw {
+            a,
+            ea_ev,
+            n,
+            voltage_v,
+            temperature_k,
+            current_a: if hci { Some(current_range()?) } else { None },
+            gamma_per_v: quantity("gamma", "1/V")?,
+        };
+        law.validate()?;
+        if !hci && recovering {
+            let recovery = BtiRecovery {
+                recovery_fraction: quantity("recovery_fraction", "1")?,
+                recovery_beta: quantity("recovery_beta", "1")?,
+                vth_stress_threshold_v: quantity("vth_stress_threshold_v", "V")?,
+            };
+            recovery.validate()?;
+            Law::Recovering(law, recovery)
+        } else {
+            Law::Standard(law)
+        }
     };
     let lifetime = quantity("lifetime", "s")?;
     if lifetime <= 0. {
@@ -341,7 +431,6 @@ pub(super) fn run(
     if let Some(key) = args.keys().next() {
         return Err(format!("unknown aging {key}").into());
     }
-    law.validate()?;
     let mos = deck
         .elements()
         .iter()
@@ -382,7 +471,7 @@ pub(super) fn run(
         workers,
         super::Scope::Point(0),
     )?;
-    let (d, delta) = exposure.damage.lifetime(lifetime, exposure.law.n)?;
+    let (d, delta, details) = exposure.project(lifetime)?;
     let shift = sign * delta;
     deck.age_threshold(device, shift)?;
     let mut aged = deck.builder()?;
@@ -399,7 +488,7 @@ pub(super) fn run(
     let status = if resolved { "resolved" } else { "UNKNOWN" };
     writeln!(
         crate::outcome::stdout(),
-        r#"{{"schema":"zams.aging/1","device":{},"mechanism":"{mechanism}","note":"BTI recovery is unmodeled","time_resolved":{resolved},"status":"{status}","damage":{d},"delvto":{shift},"fresh":{before},"aged":{after}}}"#,
+        r#"{{"schema":"zams.aging/1","device":{},"mechanism":"{mechanism}",{details},"time_resolved":{resolved},"status":"{status}","damage":{d},"delvto":{shift},"fresh":{before},"aged":{after}}}"#,
         quoted(device)
     )?;
     if !resolved {

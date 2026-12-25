@@ -125,7 +125,8 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 Use --threads N to set the solver worker budget.
 Use .assert EXPR LIMIT for mandatory checks (also max=V or min=V).
 --aging FILE --thermal-history FILE compares fresh and aged stresses.
-BTI recovery is unmodeled. See docs/reliability.md for parameters and units.
+BTI supports optional recovery. Use HCI or hci_lucky for drain stress.
+See docs/reliability.md for parameters and units.
 Use .soa EXPR LIMIT cards or override them with command-line pairs in order.
 EXPR is v(p,n), v(p), i(branch) or v(p,n)*i(branch). Limits apply to the absolute
 peak in V, A or W. --json checks include peak t_s and dwell_s above the limit. Only a peak strictly above its limit violates.

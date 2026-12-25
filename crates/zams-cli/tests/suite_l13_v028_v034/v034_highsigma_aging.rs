@@ -451,6 +451,45 @@ fn thermal_history_rejects_special_and_oversized_files() {
 }
 
 #[test]
+fn calibrated_bti_recovery_and_lucky_hci() {
+    let f = Fixture::new();
+    let bti = format!(
+        "{PARAMS}\nrecovery_fraction=0.4 1\nrecovery_beta=2 1\nvth_stress_threshold_v=0.5 V"
+    );
+    let deck = MOS
+        .replace("Vg g 0 1", "Vg g 0 PWL(0 0 10n 1)")
+        .replace("0.99", "1.1");
+    let report = json::parse(&check(f.soa(&deck, Some(&bti), HISTORY), true));
+    assert!((report["alpha"].number() - 0.5).abs() < 1e-10);
+    assert!((report["recovery_factor"].number() - 0.9).abs() < 1e-10);
+    assert!((report["delvto"].number() - report["damage"].number().sqrt() * 0.9).abs() < 1e-10);
+    check(
+        f.soa(MOS, Some(&bti.replace("0.4 1", "1 1")), HISTORY),
+        false,
+    );
+
+    let lucky = PARAMS
+        .replace("BTI", "hci_lucky\ncurrent=i(Vdd)\nImin=0 A\nImax=1 A")
+        .replace("V/s^n", "V^(1/n)/A^m/s")
+        .replace(
+            "gamma=1 1/V",
+            "b_field_v=0.42 V\nvdsat_v=0.4 V\nm_current=1 1",
+        )
+        .replace("Ea=0.", "Ea=-0.");
+    let report = json::parse(&check(f.soa(MOS, Some(&lucky), HISTORY), true));
+    // Saturation current 18 uA gives Vds = 0.82 V. Field and thermal exponents cancel.
+    assert!(
+        (report["damage"].number() / 3.6e-6 - 1.).abs() < 1e-5,
+        "{report:?}"
+    );
+    assert!((report["delvto"].number() - report["damage"].number().sqrt()).abs() < 1e-12);
+    check(
+        f.soa(MOS, Some(&lucky.replace("Imax=1", "Imax=1e-6")), HISTORY),
+        false,
+    );
+}
+
+#[test]
 fn delay_and_crossing_centers_match_and_paired_measurement_reaches_boundary() {
     let f = Fixture::new();
     f.write(

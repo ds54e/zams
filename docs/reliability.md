@@ -59,9 +59,31 @@ Tmax=400 K
 lifetime=1 s
 ```
 
-The BTI rate is `A exp(gamma |Vgs| - Ea/(kB T))`. **BTI recovery is unmodeled.** HCI uses `|Vds|` and multiplies the rate by the magnitude of the measured drain current. Set `mechanism=HCI`, give A in `V/A/s^n`, and add `current=i(Vsense)`, `Imin=0 A` and a calibrated `Imax` in A. Connect the sense branch in series with the drain. A, Ea and gamma must be positive and `0 < n <= 1`.
+The BTI rate is `A exp(gamma |Vgs| - Ea/(kB T))`. Recovery is off by default. HCI uses `|Vds|` and multiplies the rate by the magnitude of the measured drain current. Set `mechanism=HCI`, give A in `V/A/s^n`, and add `current=i(Vsense)`, `Imin=0 A` and a calibrated `Imax` in A. Connect the sense branch in series with the drain. A, Ea and gamma must be positive and `0 < n <= 1`.
 
-Use CSV headed `device,time_s,temperature_K` with strictly increasing samples for the named device from zero through stop. Temperatures are absolute kelvin and interpolated linearly. Alternatively use `device,ambient_K,rth_K/W,cth_J/K,power_W` with a single device row to solve a die tile on the live mesh with user-specified heat input. This one-way thermal model assumes constant dissipated power.
+To enable BTI recovery, append all three calibration fields to the BTI file. For example, use the following synthetic values.
+
+```text
+recovery_fraction=0.4 1
+recovery_beta=2 1
+vth_stress_threshold_v=0.5 V
+```
+
+Only time with `|Vgs| > vth_stress_threshold_v` contributes to damage. The report gives the stressed fraction of mission time as `alpha`. For positive duty, the solver multiplies the shift `D^n` by `recovery_factor = 1 - recovery_fraction * (1 - alpha)^recovery_beta`. At zero duty the damage and shift are zero. The fraction must be in `[0, 1)`, the exponent positive and the threshold nonnegative.
+
+For lucky-electron HCI, keep the HCI current probe and bounds, remove `gamma` and replace the mechanism and A. The following example includes the three additional parameters.
+
+```text
+mechanism=hci_lucky
+A=0.2 V^(1/n)/A^m/s
+b_field_v=0.42 V
+vdsat_v=0.4 V
+m_current=1 1
+```
+
+Here `m` denotes `m_current`. A, the field coefficient and current exponent must be positive, and the saturation voltage must be nonnegative. Ea may be negative. Above saturation the solver integrates `A |Id|^m exp(-b_field_v / (|Vds| - vdsat_v) - Ea/(kB T))` directly. The rate is zero at or below saturation or with zero current. Calibration bounds apply even during inactive intervals. The projected shift magnitude is `D^n`.
+
+Use regular files up to 64 MiB for the law and 256 MiB for thermal history, so save piped data to a file first. Use CSV headed `device,time_s,temperature_K` with strictly increasing samples for the named device from zero through stop. Temperatures are absolute kelvin and interpolated linearly. Alternatively use `device,ambient_K,rth_K/W,cth_J/K,power_W` with a single device row to solve a die tile on the live mesh with user-specified heat input. This one-way thermal model assumes constant dissipated power.
 
 To model heat spreading between devices, list up to 256 zones and 2048 couplings:
 
@@ -75,9 +97,7 @@ M_hot,,,,,package,20
 
 Each zone has one row with its resistance and capacitance to ambient and its constant heat input. A zero `cth_J/K` omits storage. `couple_to` and `rth_couple_K/W` optionally connect it to another zone. Leave the four zone fields empty to add another coupling. List each pair once, in either order. Coupled zones may have different ambients. One zone must be named after the aging law's `device`, which ages at that zone's temperature. Other names are free, and power is not taken from the electrical solution. All zones are solved together with the circuit transient. Run once per law to age several devices.
 
-`--thermal-history` accepts regular files up to 256 MiB in every format, so save piped data to a file first.
-
-On accepted steps the solver integrates `r^(1/n)` by adaptive Gauss–Legendre quadrature and scales the integral by lifetime divided by simulated duration. This assumes repeated stress cycles. Quadrature accuracy applies to the dense trajectory. If the solver cannot resolve the transient drive, aging reports `time_resolved=false` and `UNKNOWN` and exits nonzero even without assertions. Treat any reported numbers in that case as diagnostic only.
+For BTI and standard HCI the integrand is `r^(1/n)`. All three mechanisms use adaptive Gauss–Legendre quadrature on accepted steps and scale the integral by lifetime divided by simulated duration. This assumes repeated stress cycles. Quadrature accuracy applies to the dense trajectory. If the solver cannot resolve the transient drive, aging reports `time_resolved=false` and `UNKNOWN` and exits nonzero even without assertions. Treat any reported numbers in that case as diagnostic only.
 
 For accumulated damage `D`, the reported `delvto` is the signed increment applied to increase the magnitude of the threshold voltage. Its sign depends on how the model uses the shift.
 

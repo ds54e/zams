@@ -1,4 +1,4 @@
-//! Irreversible stress accumulation. BTI recovery is unmodeled.
+//! Transient stress accumulation with optional duty-cycle BTI recovery.
 use crate::{error, DenseStep, Node, Result};
 
 /// Absolute temperatures in K, supplied at strictly increasing times in s,
@@ -76,33 +76,10 @@ impl StressLaw {
                 return Err(error(format!("invalid aging {key}")));
             }
         }
-        for (key, range) in [
-            ("Vmin/Vmax", Some(self.voltage_v)),
-            ("Tmin/Tmax", Some(self.temperature_k)),
-            ("Imin/Imax", self.current_a),
-        ] {
-            if let Some([a, b]) = range {
-                if !a.is_finite()
-                    || !b.is_finite()
-                    || a < 0.
-                    || b <= a
-                    || (key == "Tmin/Tmax" && a == 0.)
-                {
-                    return Err(error(format!("invalid aging {key} range")));
-                }
-            }
-        }
-        Ok(())
+        validate_ranges(self.voltage_v, self.temperature_k, self.current_a)
     }
 
     fn density(&self, v: f64, i: f64, k: f64) -> Result<f64> {
-        const KB_EV: f64 = 8.617333262145e-5;
-        let check = |key: &str, [lo, hi]: [f64; 2], x: f64| -> Result<()> {
-            if !(lo..=hi).contains(&x) {
-                return Err(error(format!("aging {key} outside validity range: {x}")));
-            }
-            Ok(())
-        };
         check("Tmin/Tmax", self.temperature_k, k)?;
         check("Vmin/Vmax", self.voltage_v, v)?;
         let mut log_rate = self.a.ln() + self.gamma_per_v * v - self.ea_ev / (KB_EV * k);
@@ -123,10 +100,138 @@ impl StressLaw {
     }
 }
 
+const KB_EV: f64 = 8.617333262145e-5;
+
+fn validate_ranges(
+    voltage: [f64; 2],
+    temperature: [f64; 2],
+    current: Option<[f64; 2]>,
+) -> Result<()> {
+    for (key, range) in [
+        ("Vmin/Vmax", Some(voltage)),
+        ("Tmin/Tmax", Some(temperature)),
+        ("Imin/Imax", current),
+    ] {
+        if let Some([a, b]) = range {
+            if !a.is_finite()
+                || !b.is_finite()
+                || a < 0.
+                || b <= a
+                || (key == "Tmin/Tmax" && a == 0.)
+            {
+                return Err(error(format!("invalid aging {key} range")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check(key: &str, [lo, hi]: [f64; 2], x: f64) -> Result<()> {
+    if !(lo..=hi).contains(&x) {
+        return Err(error(format!("aging {key} outside validity range: {x}")));
+    }
+    Ok(())
+}
+
+/// Calibrated relaxation of the recoverable share of the BTI shift.
+pub struct BtiRecovery {
+    pub recovery_fraction: f64,
+    pub vth_stress_threshold_v: f64,
+    pub recovery_beta: f64,
+}
+
+impl BtiRecovery {
+    pub fn validate(&self) -> Result<()> {
+        if !(0. ..1.).contains(&self.recovery_fraction) {
+            return Err(error("invalid aging recovery_fraction"));
+        }
+        if !self.recovery_beta.is_finite() || self.recovery_beta <= 0. {
+            return Err(error("invalid aging recovery_beta"));
+        }
+        if !self.vth_stress_threshold_v.is_finite() || self.vth_stress_threshold_v < 0. {
+            return Err(error("invalid aging vth_stress_threshold_v"));
+        }
+        Ok(())
+    }
+
+    pub fn factor(&self, alpha: f64) -> Result<f64> {
+        self.validate()?;
+        if !(0. ..=1.).contains(&alpha) {
+            return Err(error("invalid aging stress duty"));
+        }
+        Ok(if alpha == 0. {
+            0.
+        } else {
+            1. - self.recovery_fraction * (1. - alpha).powf(self.recovery_beta)
+        })
+    }
+}
+
+/// Lucky-electron injection. Integrate the rate directly before applying n.
+pub struct HciLuckyElectron {
+    pub a: f64,
+    pub ea_ev: f64,
+    pub b_field_v: f64,
+    pub vdsat_v: f64,
+    pub m_current: f64,
+    pub n: f64,
+    pub vds_v: [f64; 2],
+    pub temperature_k: [f64; 2],
+    pub current_a: [f64; 2],
+}
+
+impl HciLuckyElectron {
+    pub fn validate(&self) -> Result<()> {
+        for (key, x) in [
+            ("A", self.a),
+            ("b_field_v", self.b_field_v),
+            ("m_current", self.m_current),
+            ("n", self.n),
+        ] {
+            if !x.is_finite() || x <= 0. {
+                return Err(error(format!("invalid aging {key}")));
+            }
+        }
+        if self.n > 1. {
+            return Err(error("invalid aging n"));
+        }
+        if !self.ea_ev.is_finite() {
+            return Err(error("invalid aging Ea"));
+        }
+        if !self.vdsat_v.is_finite() || self.vdsat_v < 0. {
+            return Err(error("invalid aging vdsat_v"));
+        }
+        validate_ranges(self.vds_v, self.temperature_k, Some(self.current_a))
+    }
+
+    pub fn rate(&self, vds: f64, id: f64, k: f64) -> Result<f64> {
+        self.validate()?;
+        self.density(vds.abs(), id.abs(), k)
+    }
+
+    fn density(&self, v: f64, i: f64, k: f64) -> Result<f64> {
+        check("Tmin/Tmax", self.temperature_k, k)?;
+        check("Vmin/Vmax", self.vds_v, v)?;
+        check("Imin/Imax", self.current_a, i)?;
+        if v <= self.vdsat_v || i == 0. {
+            return Ok(0.);
+        }
+        let rate = (self.a.ln() + self.m_current * i.ln()
+            - self.b_field_v / (v - self.vdsat_v)
+            - self.ea_ev / (KB_EV * k))
+            .exp();
+        if !rate.is_finite() {
+            return Err(error("aging HCI rate overflow"));
+        }
+        Ok(rate)
+    }
+}
+
 #[derive(Default)]
 pub struct Damage {
     integral: f64,
     elapsed: f64,
+    stressed: f64,
 }
 
 // Positive abscissae and weights of the 16-point Gauss-Legendre rule.
@@ -179,11 +284,74 @@ impl Damage {
         voltage: (Node, Node),
         current: Option<(Node, Node)>,
     ) -> Result<()> {
-        if step.start != self.elapsed || step.end <= step.start {
-            return Err(error("duplicate or missing aging interval"));
-        }
         if current.is_some() != law.current_a.is_some() {
             return Err(error("aging current_A probe mismatch"));
+        }
+        self.integrate(step, history, voltage, current, None, |v, i, k| {
+            law.density(v, i, k)
+        })
+    }
+
+    pub fn accept_bti(
+        &mut self,
+        step: &DenseStep,
+        law: &StressLaw,
+        recovery: &BtiRecovery,
+        history: &ThermalHistory,
+        voltage: (Node, Node),
+    ) -> Result<()> {
+        law.validate()?;
+        recovery.validate()?;
+        if law.current_a.is_some() {
+            return Err(error("BTI does not use a current probe"));
+        }
+        self.integrate(
+            step,
+            history,
+            voltage,
+            None,
+            Some(recovery.vth_stress_threshold_v),
+            |v, i, k| {
+                if v <= recovery.vth_stress_threshold_v {
+                    check("Tmin/Tmax", law.temperature_k, k)?;
+                    check("Vmin/Vmax", law.voltage_v, v)?;
+                    return Ok(0.);
+                }
+                law.density(v, i, k)
+            },
+        )
+    }
+
+    pub fn accept_lucky(
+        &mut self,
+        step: &DenseStep,
+        law: &HciLuckyElectron,
+        history: &ThermalHistory,
+        voltage: (Node, Node),
+        current: (Node, Node),
+    ) -> Result<()> {
+        law.validate()?;
+        self.integrate(
+            step,
+            history,
+            voltage,
+            Some(current),
+            Some(law.vdsat_v),
+            |v, i, k| law.density(v, i, k),
+        )
+    }
+
+    fn integrate(
+        &mut self,
+        step: &DenseStep,
+        history: &ThermalHistory,
+        voltage: (Node, Node),
+        current: Option<(Node, Node)>,
+        threshold: Option<f64>,
+        density: impl Fn(f64, f64, f64) -> Result<f64>,
+    ) -> Result<()> {
+        if step.start != self.elapsed || step.end <= step.start {
+            return Err(error("duplicate or missing aging interval"));
         }
         let invalid = |n: Node| n != crate::GROUND && n.0 >= step.first.len();
         if invalid(voltage.0)
@@ -196,7 +364,7 @@ impl Damage {
         let dt = step.end - step.start;
         let rate = |u| {
             let abs = |(p, n)| (step.node_at(p, u) - step.node_at(n, u)).abs();
-            law.density(abs(voltage), current.map_or(0., abs), history.at(step, u)?)
+            density(abs(voltage), current.map_or(0., abs), history.at(step, u)?)
         };
         // Split absolute-value cusps and check validity at extrema and
         // endpoints too, since Gauss nodes are strictly interior.
@@ -207,6 +375,16 @@ impl Damage {
             let vertex = -0.5 * q.b / q.a;
             if vertex > 0. && vertex < 1. {
                 cuts.push(vertex);
+            }
+        }
+        // Each open segment is entirely stressed or entirely relaxed.
+        if let Some(t) = threshold {
+            let q = step
+                .sample_polynomial(|x| crate::voltage(x, voltage.0) - crate::voltage(x, voltage.1));
+            for level in [-t, t] {
+                let mut shifted = q;
+                shifted.c -= level;
+                cuts.extend(shifted.roots());
             }
         }
         if let ThermalHistory::Kelvin(rows) = history {
@@ -225,13 +403,44 @@ impl Damage {
         cuts.dedup();
         rate(0.)?;
         let mut acc = 0.;
+        let mut active = 0.;
+        let mut full = true;
         for &[a, b] in cuts.array_windows() {
             rate(b)?;
+            if let Some(t) = threshold {
+                let u = (a + b) * 0.5;
+                if (step.node_at(voltage.0, u) - step.node_at(voltage.1, u)).abs() <= t {
+                    full = false;
+                    continue;
+                }
+                active += b - a;
+            }
             acc += dt * refine(&rate, a, b, gauss(&rate, a, b)?, 20)?;
+        }
+        if threshold.is_some() {
+            self.stressed = if full && self.stressed == step.start {
+                step.end
+            } else {
+                self.stressed + active * dt
+            };
         }
         self.integral += acc;
         self.elapsed = step.end;
         Ok(())
+    }
+
+    /// Fraction of accepted time above the calibrated voltage threshold.
+    pub fn stress_duty(&self) -> f64 {
+        if self.elapsed == 0. {
+            return 0.;
+        }
+        (self.stressed / self.elapsed).clamp(0., 1.)
+    }
+
+    /// Return the stressed-time integral and the recovered threshold shift.
+    pub fn lifetime_bti(&self, seconds: f64, n: f64, recovery: &BtiRecovery) -> Result<(f64, f64)> {
+        let (d, shift) = self.lifetime(seconds, n)?;
+        Ok((d, shift * recovery.factor(self.stress_duty())?))
     }
 
     pub fn lifetime(&self, seconds: f64, n: f64) -> Result<(f64, f64)> {
@@ -248,6 +457,102 @@ impl Damage {
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config, Simulator, Source, GROUND};
+
+    fn bias(start: f64, v0: f64, v1: f64) -> DenseStep {
+        DenseStep {
+            start,
+            end: start + 1.,
+            middle: 0.5,
+            first: [v0, -0.01].into(),
+            stage: vec![(v0 + v1) * 0.5, -0.01],
+            last: [v1, -0.01].into(),
+            method: crate::Method::TrBdf2,
+        }
+    }
+
+    #[test]
+    fn bti_duty_scales_only_the_recoverable_shift() -> Result<()> {
+        let law = StressLaw {
+            a: 0.2,
+            ea_ev: 0.025,
+            gamma_per_v: 1.,
+            n: 0.5,
+            voltage_v: [0., 2.],
+            temperature_k: [250., 400.],
+            current_a: None,
+        };
+        let mut recovery = BtiRecovery {
+            recovery_fraction: 0.4,
+            recovery_beta: 0.5,
+            vth_stress_threshold_v: 0.5,
+        };
+        let history = ThermalHistory::Kelvin(vec![(0., 300.), (2., 300.)]);
+        let gate = (Node(0), GROUND);
+        let on = bias(0., -1., -1.);
+        let mut baseline = Damage::default();
+        baseline.accept(&on, &law, &history, gate, None)?;
+        let mut ac = Damage::default();
+        ac.accept_bti(&on, &law, &recovery, &history, gate)?;
+        assert_eq!(ac.stress_duty(), 1.);
+        assert_eq!(
+            ac.lifetime_bti(2., law.n, &recovery)?,
+            baseline.lifetime(2., law.n)?
+        );
+        ac.accept_bti(&bias(1., 0.5, 0.5), &law, &recovery, &history, gate)?;
+        assert_eq!(ac.stress_duty(), 0.5);
+        let expected = baseline.lifetime(1., law.n)?.1 * (1. - 0.4 * 0.5_f64.sqrt());
+        assert!((ac.lifetime_bti(2., law.n, &recovery)?.1 - expected).abs() < 1e-12);
+        let mut ramp = Damage::default();
+        ramp.accept_bti(&bias(0., -1., 1.), &law, &recovery, &history, gate)?;
+        assert_eq!(ramp.stress_duty(), 0.5);
+        let mut idle = Damage::default();
+        idle.accept_bti(&bias(0., 0., 0.), &law, &recovery, &history, gate)?;
+        assert_eq!(idle.lifetime_bti(1., law.n, &recovery)?, (0., 0.));
+        assert_eq!(recovery.factor(0.)?, 0.);
+        assert!(recovery.factor(0.01)? >= 1. - recovery.recovery_fraction);
+        for fraction in [1., 1.1, -0.1, f64::NAN] {
+            recovery.recovery_fraction = fraction;
+            assert!(recovery.validate().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lucky_electron_cutoff_closed_form_and_cold_acceleration() -> Result<()> {
+        let law = HciLuckyElectron {
+            a: 2.,
+            ea_ev: -0.02,
+            b_field_v: 0.6,
+            vdsat_v: 0.4,
+            m_current: 1.5,
+            n: 0.4,
+            vds_v: [0., 2.],
+            temperature_k: [250., 350.],
+            current_a: [0., 0.1],
+        };
+        let shift = |v, k| -> Result<f64> {
+            let history = ThermalHistory::Kelvin(vec![(0., k), (1., k)]);
+            let mut damage = Damage::default();
+            damage.accept_lucky(
+                &bias(0., v, v),
+                &law,
+                &history,
+                (Node(0), GROUND),
+                (Node(1), GROUND),
+            )?;
+            Ok(damage.lifetime(4., law.n)?.1)
+        };
+        assert_eq!(shift(-0.4, 300.)?, 0.);
+        assert_eq!(shift(0.3, 300.)?, 0.);
+        assert_eq!(law.rate(1., 0., 300.)?, 0.);
+        let rate = 2. * 0.01_f64.powf(1.5) * (-1_f64).exp() * (0.02 / (KB_EV * 300.)).exp();
+        assert!((shift(-1., 300.)? - (rate * 4.).powf(0.4)).abs() < 1e-12);
+        assert!(shift(1., 250.)? > shift(1., 350.)?);
+        assert!(shift(2.1, 300.).is_err());
+        assert!(shift(0., 249.).is_err());
+        assert!(law.rate(0., 0.11, 300.).is_err());
+        Ok(())
+    }
 
     #[test]
     fn damage_from_die_rc_tracks_accepted_rise() -> Result<()> {
