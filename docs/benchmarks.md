@@ -1,8 +1,107 @@
 # Benchmark evidence
 
-[benchmarks.json](benchmarks.json) records the current AWS measurements under `aws_sar_adc` and the previous run under `aws_sar_adc_v0340`. The top-level `version` and `baseline` identify the older release comparisons. When quoting a speedup, include the circuit, versions, preset, thread counts and run counts.
+[benchmarks.json](benchmarks.json) records the current AWS measurements under `aws_sar_adc` and earlier runs under `aws_sar_adc_v0350` and `aws_sar_adc_v0340`. The top-level `version` and `baseline` identify the older release comparisons. When quoting a speedup, include the circuit, versions, preset, thread counts and run counts.
 
-## v0.35.0 SKY130 11-bit SAR ADC
+## v0.36.0 SKY130 11-bit SAR ADC
+
+Zams v0.36.0 (`--release`, thin LTO) ran on AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5, CPU only) with 8 threads. Each Zams wall time is the median of 3 unprofiled runs. The benchmark reused the [v0.35.0 ngspice-47 KLU timings](#v0350-sky130-11-bit-sar-adc) on the same instance type with 8 threads (3 Full-RC runs and 2 C-only runs). Speedups divide the cached ngspice median by the unrounded Zams median.
+
+- **Full-RC PEX** has 23,742 nodes and 606 BSIM4 OSDI devices. Both presets ran for 200 ns with `--step-ladder on` and matched code 947.
+- **C-only PEX** covers 4 conversions over 976.6 ns. Both presets matched all five sampled codes `[951, 1093, 1231, 1364, 1487]`.
+
+| Extraction | Preset | ngspice-47 KLU (8T) | Zams (8T) | Speedup | Codes | `v(dv)` edge error | RMSE |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full-RC PEX | `ax` | 118.62 s | 19.75 s | **6.01×** | 947 (exact) | −3.60 ps | 0.837 mV |
+| Full-RC PEX | `mx` | 118.62 s | 9.58 s | **12.38×** | 947 (exact) | −209.20 ps | 43.01 mV |
+| C-only PEX | `ax` | 359.53 s | 62.53 s | **5.75×** | 5/5 exact | — | 2.385 mV |
+| C-only PEX | `mx` | 359.53 s | 25.01 s | **14.37×** | 5/5 exact | — | 54.94 mV |
+
+The `ax` signoff preset and ngspice use `reltol=1e-4`. For faster functional checks, `mx` uses `reltol >= 2.5e-4`, liberal LTE and 10 GHz TICER. Negative errors mean the Zams `v(dv)` edge arrived early. The five C-only errors appear individually below.
+
+The release candidate at `dd5dabfc` reported `zams 0.35.0` before the version bump. Both decks are external. The BSIM4 OSDI binary had SHA-256 `e988a08826614e2bcd8d6a9f9ab96c20e93dbd96afc6ffba880c87f197e99535`.
+
+### Wall time since v0.35.0
+
+Changes use the displayed Zams medians. The `ax` signoff edge times and RMSE match v0.35.0 at 0 ULP. All four trajectory hashes are unchanged.
+
+| Extraction | Preset | v0.35.0 | v0.36.0 | Change |
+| --- | --- | ---: | ---: | ---: |
+| Full-RC PEX | `ax` | 20.46 s | 19.75 s | −3.5% |
+| Full-RC PEX | `mx` | 9.53 s | 9.58 s | +0.5% |
+| C-only PEX | `ax` | 65.19 s | 62.53 s | −4.1% |
+| C-only PEX | `mx` | 25.46 s | 25.01 s | −1.8% |
+
+### PassiveSchur recovery
+
+All four separate `--profile` runs recorded `reduced_newton_active=true` and `condense_fallbacks=0`. Both Full-RC runs recovered every interior solve that needed refinement. The C-only runs needed none. Speedups exclude the profiled runs.
+
+| Extraction | Preset | Profiled transient | Interior solves recovered / attempted | Trajectory hash |
+| --- | --- | ---: | ---: | --- |
+| Full-RC PEX | `ax` | 18.37 s | 16015/16015 | `a125a4d80041080d` |
+| Full-RC PEX | `mx` | 7.73 s | 5482/5482 | `a51e0874d26b9c74` |
+| C-only PEX | `ax` | 62.64 s | 0/0 | `a3a546fbb04d2464` |
+| C-only PEX | `mx` | 23.14 s | 0/0 | `8adea95463aa51b6` |
+
+<details>
+<summary>Individual wall times, profiles and waveform measurements at recorded precision</summary>
+
+The JSON record marks each cached reference with `cached_timing=true` and an empty `wall_runs_s` array. The original ngspice runs are under `aws_sar_adc_v0350`. Zams records retain the harness fields `speedup_vs_ng8t`, `dv_rmse_mv` and `edge_delta_ps` (`edge_deltas_ps` for C-only) alongside the corresponding schema v1 fields.
+
+| Extraction | Simulator | Wall times (s) | Median (s) | Speedup |
+| --- | --- | --- | ---: | ---: |
+| Full-RC | ngspice | Cached from v0.35.0 | 118.62200019 | Reference |
+| Full-RC | ax | 19.75289383399999, 19.854076471000013, 19.55369324 | 19.75289383399999 | 6.005297309188183× |
+| Full-RC | mx | 9.533059861000027, 9.582523141000024, 9.583172088000026 | 9.582523141000024 | 12.378994388488447× |
+| C-only | ngspice | Cached from v0.35.0 | 359.5252913505 | Reference |
+| C-only | ax | 62.03275520699992, 62.68648423100001, 62.532713134000005 | 62.532713134000005 | 5.749395369749607× |
+| C-only | mx | 25.01177017900011, 24.860234901000013, 25.214746645999867 | 25.01177017900011 | 14.374244156951258× |
+
+| Extraction | Preset | Profiled wall (s) | Profiled transient (s) | RMSE (mV) |
+| --- | --- | ---: | ---: | ---: |
+| Full-RC | ax | 20.706203095000006 | 18.373296687 | 0.8368520004770922 |
+| Full-RC | mx | 9.98425264499997 | 7.727952721 | 43.009087125512266 |
+| C-only | ax | 64.58854466000003 | 62.6427855 | 2.3847106469162975 |
+| C-only | mx | 25.71267350900007 | 23.144286834 | 54.93569403307666 |
+
+Stage times are in seconds and account for part of the profiled transient.
+
+| Extraction | Preset | Evaluation | Assembly | Refactor | Solve | LTE | Other |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full-RC | ax | 7.29658245 | 1.422137381 | 1.054077891 | 1.573480938 | 0.880697067 | 5.665994981 |
+| Full-RC | mx | 2.763765431 | 1.192558988 | 0.352753314 | 0.594330572 | 0.307651847 | 2.284015679 |
+| C-only | ax | 32.032705681 | 2.656132613 | 4.58373276 | 6.572913486 | 2.712283519 | 11.885504045 |
+| C-only | mx | 11.677584034 | 1.32297761 | 1.527011256 | 2.497319052 | 0.913403023 | 4.188888543 |
+
+| Extraction | Preset | Accepted | Rejected | Newton iterations | OSDI residual passes | Chord solves | Sparse refactors |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full-RC | ax | 8441 | 930 | 35774 | 34697 | 24093 | 11693 |
+| Full-RC | mx | 3348 | 528 | 17676 | 15425 | 10204 | 7411 |
+| C-only | ax | 41424 | 4458 | 173187 | 168414 | 115194 | 58046 |
+| C-only | mx | 15597 | 2737 | 85916 | 74348 | 48992 | 36672 |
+
+The BSIM4 total `in_c_bypass_hits` combines residual and Jacobian bypasses.
+
+| Extraction | Preset | Bypass hits | Residual | Jacobian | Cutoff hits | Table hits |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Full-RC | ax | 32371350 | 25853865 | 6517485 | 1089825 | 0 |
+| Full-RC | mx | 25159037 | 17684180 | 7474857 | 67 | 8950141 |
+| C-only | ax | 152227453 | 123206000 | 29021453 | 5465153 | 0 |
+| C-only | mx | 119157718 | 83188745 | 35968973 | 328 | 46705131 |
+
+| Extraction | Code | ngspice edge (ns) | ax edge (ns) | ax error (ps) | mx edge (ns) | mx error (ps) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full-RC | 947 | 186.40199974795226 | 186.39840173940127 | −3.598008551011482 | 186.19279498855192 | −209.20475940034552 |
+| C-only | 951 | 186.33667240573294 | 186.3263326233468 | −10.33978238617209 | 186.0314538562743 | −305.21854945862464 |
+| C-only | 1093 | 381.9246839870423 | 381.92806397640663 | 3.3799893643685675 | 381.66989339571523 | −254.7905913270186 |
+| C-only | 1231 | 576.8878830881554 | 576.8780694982221 | −9.813589933269744 | 576.6996378308681 | −188.24525728725376 |
+| C-only | 1364 | 772.3347846331791 | 772.3344856101826 | −0.2990229965468309 | 772.1231199621146 | −211.6646710644739 |
+| C-only | 1487 | 967.4504676719426 | 967.4427903818988 | −7.677290043776717 | 967.1628441019661 | −287.62356997642894 |
+
+</details>
+
+## Historical results
+
+### v0.35.0 SKY130 11-bit SAR ADC
 
 Zams v0.35.0 (`--release`, thin LTO) and ngspice-47 KLU ran on the same AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5, CPU only). Each simulator used 8 threads at `reltol=1e-4`. Wall times are medians of 3 unprofiled runs per case (2 for C-only ngspice). Speedup is the ngspice median divided by the Zams median for the same extraction.
 
@@ -20,7 +119,7 @@ The measured v0.35.0 release candidate was commit `7ab0633d`. Its binary still r
 
 A negative error means the Zams `v(dv)` edge arrived before the ngspice edge. The C-only run has five edges, listed individually below. The `mx` preset relaxes time stepping for speed. Matching ADC codes can hide differences in edge timing and waveform RMSE.
 
-### Wall time since v0.34.0
+#### Wall time since v0.34.0
 
 The percentage changes use the displayed two-decimal Zams medians. The speedups above use the unrounded medians from the same run as the ngspice reference.
 
@@ -31,7 +130,7 @@ The percentage changes use the displayed two-decimal Zams medians. The speedups 
 | C-only PEX | `ax` | 70.91 s | 65.19 s | −8.1% |
 | C-only PEX | `mx` | 27.12 s | 25.46 s | −6.1% |
 
-### PassiveSchur recovery
+#### PassiveSchur recovery
 
 All four separate `--profile` runs recorded `reduced_newton_active=true` and `condense_fallbacks=0`. On Full-RC, both presets recovered every interior solve that needed refinement. The C-only runs needed none. Profiled times include instrumentation overhead and are excluded from the speedups.
 
@@ -80,8 +179,6 @@ The following stage times are in seconds and account for part of the profiled tr
 | C-only | 1487 | 967.4504676719426 | 967.4427903818988 | −7.677290043776717 | 967.1628441019661 | −287.62356997642894 |
 
 </details>
-
-## Historical results
 
 ### v0.34.0 SKY130 11-bit SAR ADC
 

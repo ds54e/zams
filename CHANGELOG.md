@@ -2,6 +2,15 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.36.0] - 2026-12-25
+
+- **Post-layout transients.** On AWS EC2 `c8a.2xlarge` with 8 threads, SKY130 11-bit SAR ADC `ax` medians fell from 20.46 s to 19.75 s on Full-RC (6.01×) and from 65.19 s to 62.53 s on C-only (5.75×). C-only `mx` fell from 25.46 s to 25.01 s (14.37×). Full-RC `mx` rose from 9.53 s to 9.58 s (12.38×). Speedups use the cached 8-thread ngspice-47 KLU medians. Both presets matched all sampled codes. Signoff edge times and RMSE matched v0.35.0 at 0 ULP. See the [measurements and waveform errors](docs/benchmarks.md#v0360-sky130-11-bit-sar-adc).
+- **Solver changes.** OSDI reuses packed private Schur factors across limiter restores. Reduced Newton parallelizes passive interior expansion. BSIM4 streams evaluations and supports resident `ax` Jacobian overwrite with an additive fallback for legacy `rc.1` libraries.
+- **Stability and RF.** Event Floquet checks guard against numerical damping of growing modes and use a sparse energy certificate above 256 charge rows. Average PNoise corrects stationary flicker folding. MOS1 cycle power includes private drain and source resistance.
+- **Devices and PDKs.** `dc --gm-id` honors X-line `m=` and scales per-copy quantities. `op --info captab` includes diode, JFET and expression capacitances. `pdk check-bin` filters for OSDI instances. BSIM4 qualification retries roundoff-sized current mismatches at 125 °C.
+- **Numerical reliability.** Helix column refreshes are transactional. Reduced Newton reproduces pivot choices on restart, and checkpoint capture handles collapsed BSIM4 limiter inputs. EMIR checks account for voltage cancellation, macro characterization integrates pin and rail currents, and mixed-signal timing retains coincident hold checks.
+- **Variation and Spectre.** Monte Carlo preserves small variances under strong correlation. Joint failure scoring honors actual comparisons and deck assertions, even with unresolved observations. Spectre sampling defers probe-dependent `bsource` calls while binding scalar parameters. See the [release notes](.github/release-notes/v0.36.0.md).
+
 ## [0.35.0] - 2026-12-25
 
 - **Post-layout transients.** On the SKY130 11-bit SAR ADC Full-RC extraction, median wall time fell from 24.61 s to 20.46 s for `ax` (−16.9%) and from 11.04 s to 9.53 s for `mx` (−13.7%). With 8 threads per simulator on AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5), speedups over ngspice-47 KLU were 5.80× and 12.44×. C-only took 65.19 s (5.51×) and 25.46 s (14.12×). Both presets matched all sampled codes. See the [measurements and waveform errors](docs/benchmarks.md#v0350-sky130-11-bit-sar-adc).

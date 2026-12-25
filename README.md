@@ -13,20 +13,20 @@
 - **Analog meets digital.** Co-simulate SystemVerilog or Veryl controllers with transistor-level circuits.
 - **Fits your workflow.** Draw in Xschem, view waveforms in GTKWave or Surfer, and run RF and Monte Carlo analyses.
 
-Zams v0.35.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+Zams v0.36.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
 ## Benchmarks
 
-**SKY130 11-bit SAR ADC** on one AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5, CPU only). Zams v0.35.0 and ngspice-47 KLU each used 8 threads at `reltol=1e-4`. Wall times are medians of 3 unprofiled runs per case (2 for C-only ngspice).
+**SKY130 11-bit SAR ADC** on one AWS EC2 `c8a.2xlarge` (AMD EPYC Zen 5, 8 threads, CPU only; median of 3 unprofiled runs).
 
-| Extraction | Preset | ngspice-47 KLU (8T) | Zams (8T) | Speedup | Codes | `v(dv)` edge error | RMSE |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Full-RC PEX | `ax` | 118.62 s | 20.46 s | **5.80×** | 947 (exact) | −3.60 ps | 0.837 mV |
-| Full-RC PEX | `mx` | 118.62 s | 9.53 s | **12.44×** | 947 (exact) | −209.20 ps | 43.01 mV |
-| C-only PEX | `ax` | 359.53 s | 65.19 s | **5.51×** | 5/5 exact | — | 2.385 mV |
-| C-only PEX | `mx` | 359.53 s | 25.46 s | **14.12×** | 5/5 exact | — | 54.94 mV |
+| Case | ngspice-47 | Zams | Speedup |
+| --- | ---: | ---: | ---: |
+| Full-RC (`ax` signoff) | 118.62 s | 19.75 s | **6.01×** |
+| Full-RC (`mx` fast) | 118.62 s | 9.58 s | **12.38×** |
+| C-only (`ax` signoff) | 359.53 s | 62.53 s | **5.75×** |
+| C-only (`mx` fast) | 359.53 s | 25.01 s | **14.37×** |
 
-`mx` relaxes time stepping for speed, and results vary by circuit (see [detailed benchmark evidence](docs/benchmarks.md) and the [sealed v0.6.0 report](docs/status.md)).
+All runs match ngspice's exact ADC output codes (`947` on Full-RC, 5/5 on C-only). `ax` runs at `reltol=1e-4` with signoff accuracy (−3.6 ps edge, 0.84 mV RMSE on Full-RC); `mx` uses `reltol >= 2.5e-4`, liberal LTE, and 10 GHz TICER (−209 ps edge) for faster functional runs. See [docs/benchmarks.md](docs/benchmarks.md) for full metrics and methodology.
 
 <a id="install"></a>
 <a id="cli-reference"></a>

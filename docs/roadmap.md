@@ -101,19 +101,27 @@ and waveform RMSE separately for each preset.
 - Passive Schur blocks compile in parallel. The solver reduces work in refinement, sparse LU, rail-less LDL, charge accumulation and time-step control.
 - The [release notes](../.github/release-notes/v0.35.0.md) cover checkpoint compatibility and corrections to SPICE, Spectre, Verilog-A, RF, noise and device models.
 
-## v0.36.0
+## Release v0.36.0
 
-The following two releases share these targets. The split between them remains open.
+The [SAR ADC measurements](benchmarks.md#v0360-sky130-11-bit-sar-adc) show
+shorter `ax` transients for both extractions. All four runs retained the
+v0.35.0 trajectory hashes.
 
-- Centering driven by deck simulations.
-- Isolation, hysteresis and four-state supplies in co-simulation.
-- Frozen-state `stb` snapshots for transients and co-simulation snapshots
-  for AC and `stb` analyses.
+- OSDI reuses packed private Schur factors across limiter restores. Compatible BSIM4 models can overwrite resident `ax` Jacobians.
+- Reduced Newton evaluates passive interior residuals in parallel and reproduces pivot choices across checkpoint restarts.
+- The [release notes](../.github/release-notes/v0.36.0.md) cover event-driven stability checks, device characterization, mixed-signal timing and Monte Carlo yield.
 
 ## v0.37.0
 
 - SG13G2 RFIC and PA studies.
 - Power-domain, brownout and reset checks with a portable host monitor across all five backends and canary-gated SKY130 gate-level power pins.
+
+## Other planned work
+
+- Centering driven by deck simulations.
+- Isolation, hysteresis and four-state supplies in co-simulation.
+- Frozen-state `stb` snapshots for transients and co-simulation snapshots
+  for AC and `stb` analyses.
 
 ## Under evaluation
 
@@ -126,4 +134,4 @@ Promotion requires all of the following:
 - profiled CPU factor and solve time of at least 70% of the transient
 - at least 5 ms per solve
 - `factor_nnz >= 1M`
-- at least 1.5× end-to-end wall speedup over the v0.35.0 CPU solver
+- at least 1.5× end-to-end wall speedup over the v0.36.0 CPU solver
