@@ -15,6 +15,7 @@
 )]
 
 use std::array::from_fn;
+use std::cell::Cell;
 use std::ops::{Add, BitAnd, BitOr, Div, Mul, Neg, Not, Sub};
 
 /// Packed backends can override the two table gathers. Neither arithmetic
@@ -359,24 +360,54 @@ fields!(Params {
     cvcharge, coxwl, mstarcv, voffcv, voffcbncv, noff, vfbzb, acde, ldeb, moin, abulkcv, xpart, cgbo
 }, junction:Junction[2]);
 
+// The Berkeley adapter accepts instance parameters as model defaults.
+// Only these inputs may also be assigned on a device.
+const INSTANCE_PARAMETERS: &[&str] = &[
+    "l", "w", "m", "nf", "sa", "sb", "sd", "sca", "scb", "scc", "sc", "min", "ad", "as", "pd",
+    "ps", "nrd", "nrs", "rbdb", "rbsb", "rbpb", "rbps", "rbpd", "delvto", "mulu0", "dtemp",
+    "trnqsmod", "acnqsmod", "rbodymod", "rgatemod", "geomod", "rgeomod", "mult_i", "mult_q",
+];
+
 /// Model and instance inputs have already been expanded by the deck parser.
-/// Keep the adapter's last-assignment semantics and case-insensitive selectors.
+/// Resolve aliases before applying the adapter's last-assignment semantics.
 pub(crate) fn qualify_bsim4_soa(
     model: &[(String, f64)],
     instance: &[(String, f64)],
     temp_c: f64,
     tnom_c: Option<f64>,
 ) -> Option<Params<f64>> {
-    let mut card = std::collections::BTreeMap::new();
+    let mut card = Card::default();
     // Check both scopes. A supported override cannot make an unsupported
     // model safe, and the final instance values must also be supported.
-    for scope in [model, instance] {
-        for (name, value) in scope {
-            let value = *value;
+    for (is_instance, scope) in [(false, model), (true, instance)] {
+        let mut m = None;
+        let mut inherited = None;
+        for &(ref name, value) in scope {
             if !value.is_finite() {
                 return None;
             }
             let name = name.to_ascii_lowercase();
+            let name = match name.as_str() {
+                "m" | "$mfactor" if value <= 0. => return None,
+                "m" => {
+                    m = Some(value);
+                    continue;
+                }
+                "$mfactor" => {
+                    inherited = Some(value);
+                    continue;
+                }
+                "minsd" => "min".into(),
+                "delvt0" => "delvto".into(),
+                "vtho" => "vth0".into(),
+                "lvtho" => "lvth0".into(),
+                "wvtho" => "wvth0".into(),
+                "pvtho" => "pvth0".into(),
+                _ => name,
+            };
+            if is_instance && !INSTANCE_PARAMETERS.contains(&name.as_str()) {
+                return None;
+            }
             let value = match name.trim_start_matches(['l', 'w', 'p']) {
                 "ndep" if value > 1e20 => value * 1e-6,
                 "ngate" | "nsd" if value > 1e23 => value * 1e-6,
@@ -384,7 +415,16 @@ pub(crate) fn qualify_bsim4_soa(
             };
             card.insert(name, value);
         }
-        let val = |name: &str, default: f64| card.get(name).copied().unwrap_or(default);
+        // A flattened subcircuit may supply a separate factor. Stack the
+        // last of each spelling once, before overriding any model default.
+        if m.is_some() || inherited.is_some() {
+            let copies = m.unwrap_or(1.) * inherited.unwrap_or(1.);
+            if !copies.is_finite() || copies <= 0. {
+                return None;
+            }
+            card.insert("m".into(), copies);
+        }
+        let val = |name, default| card.get(name, default);
         for (selector, expected) in [
             ("mobmod", 0.),
             ("capmod", 2.),
@@ -402,36 +442,33 @@ pub(crate) fn qualify_bsim4_soa(
             }
         }
         if !matches!(val("rbodymod", 0.), 0. | 1.)
+            || !matches!(val("level", 54.), 14. | 54.)
             || !matches!(val("type", 1.), 1. | -1.)
+            || !matches!(val("min", 0.), 0. | 1.)
+            || !matches!(val("tempmod", 0.), 0. | 1. | 2. | 3.)
+            || !matches!(val("gidlmod", 0.), 0. | 1.)
             || !matches!(val("tnoimod", 0.), 0. | 1. | 2.)
             || !matches!(val("fnoimod", 1.), 0. | 1.)
         {
             return None;
         }
     }
-    let val = |name: &str, default: f64| card.get(name).copied().unwrap_or(default);
-    let body = val("rbodymod", 0.);
-    let sign = val("type", 1.);
-    let nf = val("nf", 1.);
-    let temp = temp_c + 273.15 + val("dtemp", 0.);
-    let tnom = val("tnom", tnom_c.unwrap_or(27.)) + 273.15;
-    if !(1. ..=i32::MAX as f64).contains(&nf)
-        || nf.fract() != 0.
-        || !temp.is_finite()
-        || !tnom.is_finite()
-        || temp <= 0.
-        || tnom <= 0.
+    card.nf = card.get("nf", 1.);
+    card.temp = temp_c + 273.15 + card.z("dtemp");
+    card.tnom = card.get("tnom", tnom_c.unwrap_or(27.)) + 273.15;
+    if !(1. ..=i32::MAX as f64).contains(&card.nf)
+        || card.nf.fract() != 0.
+        || !card.temp.is_finite()
+        || !card.tnom.is_finite()
+        || card.temp <= 0.
+        || card.tnom <= 0.
     {
         return None;
     }
-    let card = Card {
-        values: card,
-        nf,
-        temp,
-        tnom,
-    };
-    let params = card.setup(sign, body)?;
-    params.finite().then_some(params)
+    let params = card.setup(card.get("type", 1.), card.z("rbodymod"))?;
+    // The exact keys read by validation and setup form the allowlist. This
+    // includes generated bin and junction names, never arbitrary prefixes.
+    (card.values.values().all(|v| v.read.get()) && params.finite()).then_some(params)
 }
 
 pub(crate) fn qualify_recipe(recipe: &super::ArenaRecipe) -> Option<Params<f64>> {
@@ -451,8 +488,14 @@ pub(crate) fn qualify_recipe(recipe: &super::ArenaRecipe) -> Option<Params<f64>>
     qualify_bsim4_soa(&model, &recipe.instance, recipe.temp_c, recipe.tnom_c)
 }
 
+struct CardValue {
+    value: f64,
+    read: Cell<bool>,
+}
+
+#[derive(Default)]
 struct Card {
-    values: std::collections::BTreeMap<String, f64>,
+    values: std::collections::BTreeMap<String, CardValue>,
     nf: f64,
     temp: f64,
     tnom: f64,
@@ -479,11 +522,24 @@ struct Size {
 }
 
 impl Card {
+    fn insert(&mut self, name: String, value: f64) {
+        self.values.insert(
+            name,
+            CardValue {
+                value,
+                read: Cell::new(false),
+            },
+        );
+    }
+
     fn has(&self, k: &str) -> bool {
         self.values.contains_key(k)
     }
     fn get(&self, k: &str, d: f64) -> f64 {
-        self.values.get(k).copied().unwrap_or(d)
+        self.values.get(k).map_or(d, |v| {
+            v.read.set(true);
+            v.value
+        })
     }
     fn z(&self, k: &str) -> f64 {
         self.get(k, 0.)
@@ -699,8 +755,9 @@ impl Card {
         // The last mulu0 assignment in 4.8.3 reads the original size
         // mobility again, overwriting the intermediate LOD/WPE corrections.
         u0 *= g("mulu0", 1.);
-        vth0 += g("delvto", z("delvt0"));
-        vfb += sign * g("delvto", z("delvt0"));
+        let delvto = z("delvto");
+        vth0 += delvto;
+        vfb += sign * delvto;
         let vbsc = if k2 < 0. {
             let t = 0.5 * k1 / k2;
             (0.9 * (phi - t * t)).clamp(-30., -3.)
@@ -1094,6 +1151,7 @@ impl Card {
         } else {
             0.
         };
+        let checked = self.get("paramchk", 1.) == 1.;
         let component = from_fn(|i| {
             let suffix = ["", "sw", "swg"][i];
             let unit = [area, perimeter, edge][i];
@@ -1128,7 +1186,7 @@ impl Card {
             Component {
                 cap,
                 phi,
-                grading,
+                grading: if checked { grading.min(0.99) } else { grading },
                 reverse: t * unit * width * coeff("jts", 0.),
                 nvt,
                 trap: coeff("vts", 10.),
@@ -1981,12 +2039,18 @@ fn junction<V: SimdF64>(p: &Junction<V>, v: V, vg: V, nf: V, gmin: V) -> Pair<V>
         conductance = conductance + a.reverse * (der * dt);
 
         let arg = one - v.min(zero) / a.phi;
+        let log_arg = arg.log();
         let s = pick(
             a.grading.eq(c(0.5)),
             one / arg.sqrt(),
-            (-a.grading * arg.log()).exp(),
+            (-a.grading * log_arg).exp(),
         );
-        q = q + a.phi * a.cap * (one - arg * s) / (one - a.grading);
+        // With parameter checking disabled MJ can equal one. Use the
+        // logarithmic limit and keep even the unselected division defined.
+        let unit = a.grading.eq(one);
+        let scale = a.phi * a.cap;
+        let depletion = scale * (one - arg * s) / pick(unit, one, one - a.grading);
+        q = q + pick(unit, -scale * log_arg, depletion);
         cap = cap + a.cap * s;
         c0 = c0 + a.cap;
         grad = grad + a.cap * a.grading / a.phi;
@@ -2502,10 +2566,18 @@ impl<V: SimdF64> Tile<V> {
                 rhs[i + 4],
             ]
         });
+        // Measure cancellation against the original private block in each
+        // lane, including when a later pivot is small after elimination.
+        let scale = block
+            .iter()
+            .flatten()
+            .fold(V::zero(), |s, x| s.max(x.abs()));
+        let floor =
+            (scale * V::splat(crate::linear::rank_threshold(5))).max(V::splat(f64::MIN_POSITIVE));
         let mut valid = V::zero().eq(V::zero());
         for k in (0..5).rev() {
             let pivot = block[k][k];
-            let ok = !pivot.eq(V::zero()) & pivot.abs().lt(V::splat(f64::INFINITY));
+            let ok = floor.lt(pivot.abs()) & pivot.abs().lt(V::splat(f64::INFINITY));
             valid = valid & ok;
             let pivot = V::select(ok, pivot, V::one());
             for v in &mut block[k][..k] {
@@ -3066,6 +3138,7 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
     #[derive(Clone)]
     struct Case {
         model: Values,
+        osdi_only: Values,
         instance: Values,
         temp: f64,
         input: Input,
@@ -3086,14 +3159,14 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             writeln!(
                 req,
                 "{} {} {} {}",
-                self.model.len() + self.instance.len(),
+                self.model.len() + self.osdi_only.len() + self.instance.len(),
                 flags,
                 self.temp + 273.15,
                 x.gmin
             )
             .unwrap();
-            for (scope, list) in [&self.model, &self.instance].iter().enumerate() {
-                for (k, v) in *list {
+            for (scope, list) in [(0, &self.model), (0, &self.osdi_only), (1, &self.instance)] {
+                for (k, v) in list {
                     writeln!(req, "{scope} {k} {v}").unwrap();
                 }
             }
@@ -3115,9 +3188,7 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
         [0.85, -0.6, -0.75],
         [0.2, -0.35, -0.42],
     ];
-    fn sky(sign: f64, body: bool, index: usize) -> Case {
-        let mut model = parse(if sign > 0. { SKY_N } else { SKY_P });
-        model.push(("type".into(), sign));
+    fn base_case(sign: f64, body: bool, index: usize) -> Case {
         let mut instance = parse("w=1.1e-6 l=1.6e-7 ad=2.3e-13 as=2.1e-13 pd=2.6e-6 ps=2.5e-6");
         let [gs, ds, bs] = BIASES[index];
         let mut v = [ds, gs, 0., bs, ds, 0., bs, bs - 0.007, bs + 0.009];
@@ -3126,8 +3197,6 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             v[0] += 0.003;
             v[2] -= 0.002;
             v[3] += 0.012;
-        } else {
-            model.extend(parse("rbodymod=0 tnoimod=0"));
         }
         let input = Input {
             v: v.map(|x| sign * x),
@@ -3137,12 +3206,50 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             gmin: 1e-12,
         };
         Case {
-            model,
+            model: Vec::new(),
+            osdi_only: Vec::new(),
             instance,
             temp: 27.,
             input,
         }
     }
+
+    fn sky(sign: f64, body: bool, index: usize) -> Case {
+        sky_with_layout(sign, body, index, false)
+    }
+
+    fn sky_with_layout(sign: f64, body: bool, index: usize, stress: bool) -> Case {
+        let mut model = parse(if sign > 0. { SKY_N } else { SKY_P });
+        model.push(("type".into(), sign));
+        if !body {
+            model.extend(parse("rbodymod=0 tnoimod=0"));
+        }
+        // Keep the complete cards for the independent OSDI reference. The
+        // scalar fixtures contain only inputs used for DC and charge here.
+        let (model, osdi_only) = model.into_iter().partition(|(key, _)| match key.as_str() {
+            // Bin routing and noise.
+            "lmin" | "lmax" | "wmin" | "wmax" | "version" | "af" | "ef" | "em" | "kf"
+            | "lintnoi" | "noia" | "noib" | "noic" | "ntnoi" | "tnoia" | "tnoib" | "rnoia"
+            | "rnoib" => false,
+            // Gate tunneling, gate resistance and other disabled options.
+            "aigbacc" | "bigbacc" | "cigbacc" | "nigbacc" | "aigbinv" | "bigbinv" | "cigbinv"
+            | "eigbinv" | "nigbinv" | "aigc" | "bigc" | "cigc" | "nigc" | "aigsd" | "bigsd"
+            | "cigsd" | "dlcig" | "ntox" | "pigcd" | "poxedge" | "toxref" | "xgl" | "xgw"
+            | "ngcon" | "rshg" | "xrcrg1" | "xrcrg2" | "eu" | "rdw" | "rdwmin" | "rsw"
+            | "rswmin" | "vfbcv" | "vfbsdoff" | "tvfbsdoff" | "bvs" | "ijthsrev" | "xjbvs" => false,
+            "gbmin" => body,
+            "saref" | "sbref" | "wlod" | "kvth0" | "lkvth0" | "wkvth0" | "pkvth0" | "llodvth"
+            | "wlodvth" | "stk2" | "lodk2" | "lodeta0" | "ku0" | "lku0" | "wku0" | "pku0"
+            | "llodku0" | "wlodku0" | "kvsat" | "steta0" | "tku0" => stress,
+            _ => true,
+        });
+        Case {
+            model,
+            osdi_only,
+            ..base_case(sign, body, index)
+        }
+    }
+
     fn sweep() -> Vec<Case> {
         let mut cases = Vec::new();
         for index in 0..BIASES.len() {
@@ -3176,7 +3283,7 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             for body in [false, true] {
                 // High and low temperature, limiting, LOD, velocity and C-V options.
                 for index in 0..BIASES.len() {
-                    let mut c = sky(sign, body, index);
+                    let mut c = sky_with_layout(sign, body, index, index == 4);
                     c.temp = if index % 2 == 0 { -40. } else { 105. };
                     c.input.gmin = 3e-12;
                     if index == 0 {
@@ -3224,7 +3331,7 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
                 }
                 // Bare 4.8.3 defaults and asymmetric access/diode variants.
                 for index in 0..BIASES.len() {
-                    let mut c = sky(sign, body, index);
+                    let mut c = base_case(sign, body, index);
                     c.model = vec![
                         ("type".to_owned(), sign),
                         ("rbodymod".to_owned(), f64::from(body)),
@@ -3239,7 +3346,8 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
                         c.instance.extend(parse("nrs=2.1 delvto=0.01"));
                     }
                     if index == 5 {
-                        c.model.extend(parse("gidlmod=1 agidl=1e-8 bgidl=2e9 egidl=0.1 kgidl=1.4 jtss=1e-7 jtssws=1e-12 njts=3 njtssw=5 wpemod=1 k2we=0.002 ku0we=0.05 kvth0we=0.035"));
+                        c.model.extend(parse("gidlmod=1 agidl=1e-8 bgidl=2e9 egidl=0.1 kgidl=1.4 jtss=1e-7 jtssws=1e-12 njts=3 njtssw=5 wpemod=1 k2we=0.002 kvth0we=0.035"));
+                        c.osdi_only.extend(parse("ku0we=0.05"));
                         c.instance.extend(parse("sc=1.1e-6 as=2e-12 ad=1e-12"));
                     }
                     if index == 6 {
@@ -3262,13 +3370,21 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
                 cases.push(c);
             }
         }
+        for model in [
+            "rbodymod=1 paramchk=0 mjs=1 mjsws=1 mjswgs=1 cjs=0 cjsws=0 cjswgs=0",
+            "rbodymod=1 paramchk=1 mjs=1 mjsws=1 mjswgs=1",
+        ] {
+            let mut c = base_case(1., true, 3);
+            c.model = parse(model);
+            cases.push(c);
+        }
         cases
     }
 
     // Recorded couplings that survive cancellation in deep cutoff.
     fn cutoff_caps() -> [(Case, usize, usize, f64); 3] {
         let case = |model: &str| {
-            let mut c = sky(1., false, 0);
+            let mut c = base_case(1., false, 0);
             c.temp = 56.;
             c.model = parse(model);
             c
@@ -3381,6 +3497,199 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
         assert!(log64(-1.).is_nan() && log64(f64::NAN).is_nan() && exp64(f64::NAN).is_nan());
         assert_eq!(log64(-0.), f64::NEG_INFINITY);
         eprintln!("maximum relative exp/log errors {peaks:?}");
+    }
+
+    #[test]
+    fn hierarchical_mfactor_scales_current_charge_and_both_jacobians() {
+        let deck = crate::parse_spice_str(
+            "* hierarchical BSIM4 multiplier
+             .model dut nmos level=54
+             .subckt c d g s b
+             M1 d g s b dut
+             .ends
+             X1 d g 0 0 c m=4",
+            None,
+        )
+        .unwrap();
+        let args = &deck.elements()[0].args;
+        assert_eq!(args, &["dut", "$mfactor", "4"]);
+        let mut case = base_case(1., false, 3);
+        case.model = deck.models["dut"].numeric.clone();
+        case.instance.clear();
+        let single = case.scalar();
+        assert_ne!(single.current[0].0, 0.);
+        assert_ne!(single.g[0][GATE].0, 0.);
+        assert_ne!(single.charge[GATE].0, 0.);
+        assert_ne!(single.c[GATE][GATE].0, 0.);
+        let reference = values(&single, 0);
+        for instance in [
+            vec![(args[1].clone(), args[2].parse().unwrap())],
+            parse("m=4"),
+            parse("m=8 $mfactor=0.5"),
+            parse("$MFACTOR=2 M=2"),
+            parse("m=2 $mfactor=3 $mfactor=2"),
+            parse("m=3 m=4"),
+        ] {
+            case.instance = instance;
+            let actual = values(&case.scalar(), 0);
+            // I, Q, G and C precede the limiter state in values().
+            for i in 0..2 * N + 2 * N * N {
+                assert_eq!(actual[i], 4. * reference[i], "{:?} slot {i}", case.instance);
+            }
+        }
+    }
+
+    #[test]
+    fn vtho_and_bin_aliases_set_the_same_threshold_and_flat_band() {
+        let mut case = base_case(1., false, 3);
+        case.instance = parse("l=0.5e-6 w=2e-6");
+        for (alias, canonical) in [
+            ("vtho=0.6", "vth0=0.6"),
+            (
+                "VTHO=0.6 lvtho=0.1 wvtho=0.04 pvtho=0.06",
+                "vth0=0.6 lvth0=0.1 wvth0=0.04 pvth0=0.06",
+            ),
+            ("vth0=0.3 vtho=0.6", "vth0=0.6"),
+            ("vtho=0.3 vth0=0.6", "vth0=0.6"),
+        ] {
+            case.model = parse(canonical);
+            let expected = case.params();
+            let reference = values(&case.scalar(), 0);
+            case.model = parse(alias);
+            let actual = case.params();
+            assert_ne!(actual.vfb, -1.);
+            assert_eq!(actual.vth0, expected.vth0, "{alias}");
+            assert_eq!(actual.vfb, expected.vfb, "{alias}");
+            assert_eq!(values(&case.scalar(), 0), reference, "{alias}");
+        }
+    }
+
+    #[test]
+    fn instance_aliases_follow_osdi_assignment_order() {
+        let params = |model, instance| {
+            qualify_bsim4_soa(&parse(model), &parse(instance), 27., None).unwrap()
+        };
+        let expected = params("", "delvto=0.03");
+        for (model, instance) in [
+            ("", "delvto=0.01 delvt0=0.03"),
+            ("", "delvt0=0.01 delvto=0.03"),
+            ("delvto=0.01", "delvt0=0.03"),
+            ("delvt0=0.01", "delvto=0.03"),
+        ] {
+            let actual = params(model, instance);
+            assert_eq!(actual.vth0, expected.vth0);
+            assert_eq!(actual.vfb, expected.vfb);
+        }
+        let caps = |instance| {
+            params("dmcg=1e-7", instance)
+                .junction
+                .map(|j| j.component[0].cap)
+        };
+        assert_ne!(caps("nf=2 min=0"), caps("nf=2 min=1"));
+        assert_eq!(caps("nf=2 min=0 minsd=1"), caps("nf=2 min=1"));
+    }
+
+    #[test]
+    fn unread_keys_and_invalid_selectors_fail_closed() {
+        for key in [
+            "foo_unsupported",
+            "lvth0x",
+            "llvth0",
+            "off",
+            "mult_fn",
+            "kf",
+            "rshg",
+            "sc",
+        ] {
+            let input = [(key.to_owned(), 1.)];
+            assert!(qualify_bsim4_soa(&input, &[], 27., None).is_none(), "{key}");
+            assert!(qualify_bsim4_soa(&[], &input, 27., None).is_none(), "{key}");
+        }
+        for s in ["vtho=0.6", "$mfactor=0", "m=-1", "m=1e300 $mfactor=1e300"] {
+            assert!(
+                qualify_bsim4_soa(&[], &parse(s), 27., None).is_none(),
+                "{s}"
+            );
+        }
+        for s in [
+            "tempmod=-1",
+            "tempmod=0.5",
+            "tempmod=4",
+            "tempmod=99",
+            "gidlmod=-1",
+            "gidlmod=0.5",
+            "gidlmod=2",
+            "gidlmod=99",
+        ] {
+            assert!(
+                qualify_bsim4_soa(&parse(s), &[], 27., None).is_none(),
+                "{s}"
+            );
+        }
+        for mode in 0..=3 {
+            let model = parse(&format!("tempmod={mode} gidlmod=1"));
+            assert!(qualify_bsim4_soa(&model, &[], 27., None).is_some());
+        }
+    }
+
+    #[test]
+    fn unread_foundry_parameters_individually_require_osdi() {
+        for sign in [1., -1.] {
+            for body in [false, true] {
+                let mut case = sky(sign, body, 3);
+                assert!(qualify_bsim4_soa(&case.model, &case.instance, case.temp, None).is_some());
+                for (key, value) in case.osdi_only {
+                    case.model.push((key.clone(), value));
+                    assert!(
+                        qualify_bsim4_soa(&case.model, &case.instance, case.temp, None).is_none(),
+                        "{key}"
+                    );
+                    case.model.pop();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unit_grading_with_zero_junction_capacitance_has_zero_charge() {
+        // The adapter names the source components MJS/CJS, MJSWS/CJSWS and
+        // MJSWGS/CJSWGS. Both reverse-biased drain and source use them here.
+        let mut case = base_case(1., true, 3);
+        for checked in [0, 1] {
+            case.model = parse(&format!(
+                "rbodymod=1 paramchk={checked} mjs=1 mjsws=1 mjswgs=1 cjs=0 cjsws=0 cjswgs=0"
+            ));
+            let t = case.scalar();
+            assert!(values(&t, 0).iter().all(|x| x.is_finite()));
+            for row in [SB, DB] {
+                assert_eq!(t.charge[row].0, 0.);
+                assert_eq!(t.c[row][row].0, 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn unit_grading_uses_the_logarithmic_limit_in_unchecked_lanes() {
+        let mut case = base_case(1., true, 3);
+        case.model = parse("rbodymod=1 mjs=1 cjs=0.001 cjsws=0 cjswgs=0");
+        let checked = case.clone();
+        case.model.extend(parse("paramchk=0"));
+        let tile = batch::<Lane4>(&[checked, case]);
+        assert_eq!(
+            tile.params.junction[0].component[0].grading.0,
+            [0.99, 1., 0.99, 0.99]
+        );
+        for (index, row, pin) in [(0, SB, 2), (1, DB, 0)] {
+            let component = tile.params.junction[index].component[0];
+            let v = tile.v[row].0[1] - tile.v[pin].0[1];
+            let cap = component.cap.0[1];
+            let phi = component.phi.0[1];
+            let arg = 1. - v / phi;
+            let q = -phi * cap * arg.ln();
+            assert!(cap > 0. && v < 0.);
+            assert!((tile.charge[row].0[1] - q).abs() <= 1e-14 * q.abs());
+            assert!((tile.c[row][row].0[1] - cap / arg).abs() <= 1e-14 * cap);
+        }
     }
 
     #[test]
@@ -3621,6 +3930,24 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
                 }
             }
         }
+    }
+
+    #[test]
+    fn schur_five_rejects_unresolved_pivots_per_lane() {
+        let mut tile = Tile::<Lane8>::new(&[sky(1., true, 3).params(); 8]);
+        for (i, row) in tile.g.iter_mut().enumerate().skip(DRAIN) {
+            row[i] = Lane8::one();
+        }
+        tile.g[DB][DB] = Lane8([1., -1., 0., 1e-30, f64::NAN, f64::INFINITY, 1., 1.]);
+        // The SB pivot in the last lane is tiny only after eliminating DB.
+        tile.g[SB][DB].0[7] = 1.;
+        tile.g[DB][SB].0[7] = 1. - f64::EPSILON;
+        tile.g[SB][SB].0[6] = f64::from_bits(1);
+        let schur = tile.schur5(Lane8::zero(), [Lane8::one(); N]);
+        assert_eq!(
+            schur.valid.0,
+            [true, true, false, false, false, false, false, false]
+        );
     }
 
     #[test]
