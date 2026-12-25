@@ -2275,6 +2275,7 @@ fn first_writes_start_at_positive_zero_and_local_charge_keeps_its_sign() {
             ..EvalMode::SAMPLE
         },
         need_jacobian: true,
+        tangent_source: TangentSource::Newton,
         affine_stamp: false,
         combined: None,
     };

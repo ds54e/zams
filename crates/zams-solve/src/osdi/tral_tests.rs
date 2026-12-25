@@ -318,6 +318,35 @@ fn certified_trajectory_and_work_are_independent_of_scatter_and_workers() -> Res
 }
 
 #[test]
+fn certified_partial_batch_restart_matches_serial_trace_zero_ulp() -> Result<()> {
+    let circuit = ramp(606)?;
+    let mut reference = None;
+    for osdi_workers in [1, 4, 8, 12, 20] {
+        let config = Config {
+            osdi_workers,
+            ..fixed(Some(certified()))
+        };
+        let mut warm = Simulator::new(circuit.worker_clone()?, config.clone(), vec![], true)?;
+        let mut bits = trace(&mut warm, 5)?;
+        let mut disk = Vec::new();
+        warm.save_analog(&mut disk)?;
+        // Each checkpoint belongs to its configured budget. Compare the
+        // trajectory hashes, voltages and accepted charges across budgets.
+        let (mut cold, _) =
+            Simulator::from_analog_checkpoint(circuit.worker_clone()?, config, true, &disk[..])?;
+        let rest = trace(&mut warm, 6)?;
+        assert_eq!(trace(&mut cold, 6)?, rest, "{osdi_workers}T restart");
+        bits.extend(rest);
+        assert_eq!(
+            reference.get_or_insert_with(|| bits.clone()),
+            &bits,
+            "{osdi_workers}T"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn certified_checkpoint_tags_counters_and_replay() -> Result<()> {
     let c = ramp(8)?;
     let make = |cfg| Simulator::new(c.worker_clone()?, fixed(Some(cfg)), vec![], true);
