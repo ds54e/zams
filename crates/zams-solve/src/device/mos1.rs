@@ -81,6 +81,24 @@ pub struct Mos1 {
     pub meyer_cox: f64,
 }
 impl Mos1 {
+    /// SPICE and Spectre level-one defaults before model and instance overrides.
+    /// Netlist readers stamp area-dependent junction charge separately.
+    pub fn level1(kind: MosType, [d, g, s, b]: [Node; 4]) -> Self {
+        Self {
+            w: 100e-6,
+            l: 100e-6,
+            vth: 0.,
+            kp: 2e-5,
+            lambda: 0.,
+            cox: 0.,
+            cgso: 0.,
+            cgdo: 0.,
+            cgbo: 0.,
+            cj: 0.,
+            ..Self::new(kind, d, g, s, b)
+        }
+    }
+
     pub fn new(kind: MosType, d: Node, g: Node, s: Node, b: Node) -> Self {
         Self {
             terminals: [d, g, s, b],
