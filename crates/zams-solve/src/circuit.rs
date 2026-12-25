@@ -6288,6 +6288,8 @@ impl ReducedNewton {
         let sparse = factor.sparse_numeric().unwrap();
         let a = &self.stage.h;
         let unrefined = if policy == RankPolicy::InteriorNewton {
+            // A small trial is certified against this same CSC stamp under
+            // Strict before acceptance. Frozen probes solve strictly too.
             sparse
                 .solve_csc_trial(
                     a,
@@ -6295,7 +6297,7 @@ impl ReducedNewton {
                     &self.rhs,
                     workers,
                     &mut self.delta,
-                    crate::linear::InteriorScreen::Full,
+                    crate::linear::InteriorScreen::Pivots,
                 )
                 .map_err(|_| Rank)?
         } else {
@@ -7647,7 +7649,7 @@ impl Circuit {
             }
         }
         let merge = can_screen
-            && matches!(self.reduced_preset, Some(ReducedPreset::Mx { .. }))
+            && self.reduced_preset.is_some()
             && native.is_some_and(|n| self.can_check_stage(n) && n.generation.is_some());
         let total = if merge {
             scratch.total_charge.resize(y.len(), 0.);
@@ -12723,7 +12725,7 @@ impl Circuit {
                         finite_sample(&dst.r)?;
                     }
                 }
-                // A verified MX balance has already rounded and checked
+                // A verified reduced balance has already rounded and checked
                 // each total. The requested flow was transferred above.
                 if let Some(total) = b.total_charge.as_ref().filter(|_| verified) {
                     debug_assert!(flow.is_none());
@@ -18451,6 +18453,35 @@ mod tral_certification_tests;
 #[cfg(test)]
 #[path = "decomposition_tests.rs"]
 mod decomposition_tests;
+
+#[cfg(test)]
+mod reduced_stage_tests {
+    use super::*;
+
+    #[test]
+    fn zero_newton_correction_cannot_certify_a_floating_boundary() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let hub = b.node("hub");
+        b.current(GROUND, hub, Source::Dc(0.));
+        // Eliminating the leaves can leave a nonzero pivot from roundoff.
+        // The independent diode puts the zero RHS through nonlinear Newton.
+        for r in [5., 57., 5., 57.] {
+            let leaf = b.private_node();
+            b.resistor(hub, leaf, r);
+        }
+        let d = b.node("d");
+        b.diode(d, GROUND, 1e-14, 0.026);
+        let mut c = b.build()?;
+        c.set_reduced_preset(Some(ReducedPreset::Ax));
+        c.reduced_newton = true;
+        let zero = c.initial();
+        assert!(c.reduced_stage(0., &zero, 1., &zero)?.is_none());
+        assert_eq!(c.newton_timing().condense_fallbacks, 1);
+        let err = c.stage(0., &zero, 1., &zero, &Backend::Sparse).unwrap_err();
+        assert!(err.to_string().contains("singular"), "{err}");
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 #[path = "workspace_tests.rs"]
