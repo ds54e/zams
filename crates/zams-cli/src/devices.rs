@@ -242,11 +242,7 @@ impl Extra {
         match self {
             Self::Behavior { kind, expr, .. } => {
                 expr.bind(&mut |input| match input {
-                    Expr::Current(_) => Ok(Expr::Op(
-                        "/".into(),
-                        Box::new(input.clone()),
-                        Box::new(Expr::Number(m)),
-                    )),
+                    Expr::Current(name) => Ok(Expr::per_copy_current(name.clone(), m)),
                     _ => Ok(input.clone()),
                 })?;
                 if matches!(kind, BehaviorKind::Current | BehaviorKind::Charge) {
@@ -427,7 +423,7 @@ impl Extra {
                 if mode.eq_ignore_ascii_case(if kind == b'e' { "cur" } else { "vol" }) {
                     return Err(format!("{name}: use VOL on E or CUR on G").into());
                 }
-                Some((kind == b'e', Expr::parse(rhs)?))
+                Some((kind == b'e', Expr::parse_live(rhs, false)?))
             } else {
                 table::Card::recognize(tail)
                     .map(|card| {
@@ -439,7 +435,8 @@ impl Extra {
                     .map(|expr| (kind == b'e', expr))
             }
         } else if let Some(voltage) = b_voltage {
-            let expr = Expr::parse_behavior(tail).map_err(|e| format!("{name}: B source: {e}"))?;
+            let expr =
+                Expr::parse_live(tail, true).map_err(|e| format!("{name}: B source: {e}"))?;
             Some((voltage, expr))
         } else {
             None

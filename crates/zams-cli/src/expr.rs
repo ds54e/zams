@@ -375,8 +375,17 @@ impl Expr {
     ) -> Result<Self> {
         Self::parse_law(s, seed, number, false)
     }
-    pub fn parse_behavior(s: &str) -> Result<Self> {
-        Self::parse_law(s, None, scalar, true)
+    /// Live laws retain the sign of pwr(). Only B sources accept ddt().
+    pub(crate) fn parse_live(s: &str, allow_ddt: bool) -> Result<Self> {
+        Self::parse_law(&crate::front::live_powers(s)?, None, scalar, allow_ddt)
+    }
+    pub(crate) fn per_copy_current(name: String, m: f64) -> Self {
+        let current = Self::Current(name);
+        if m == 1. {
+            current
+        } else {
+            Self::Op("/".into(), Box::new(current), Box::new(Self::Number(m)))
+        }
     }
     fn parse_law(
         s: &str,

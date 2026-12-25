@@ -148,7 +148,7 @@ impl<'a> Card<'a> {
             return Err("expected complete TABLE (x,y) pairs".into());
         }
         let (input, fraction) = match self.input {
-            Input::Expression(s) => (Expr::parse(s)?, 0.1),
+            Input::Expression(s) => (Expr::parse_live(s, false)?, 0.1),
             // ngspice-47 uses a narrower smoothing band for the explicit
             // four-node E syntax. Its G parser only accepts TABLE {expr}.
             Input::Nodes(p, n) => (

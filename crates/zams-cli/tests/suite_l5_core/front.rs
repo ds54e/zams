@@ -3300,6 +3300,44 @@ fn translated_spectre_cards_keep_node_spelling_and_local_sweep_bindings() {
 }
 
 #[test]
+fn vbic_noise_matches_two_parallel_devices() {
+    let lib = crate::osdi_dir::osdi_dir().join("osdi/vbic_1p3.osdi");
+    if !lib.is_file() {
+        return;
+    }
+    for (device, model) in [("N", "vbic13_4t"), ("Q", "npn level=9")] {
+        let output_psd = |instances: &str| {
+            let deck = Deck::new(&format!(
+                "VBIC collector noise
+.model dut {model}
+Vcc vc 0 1.5
+Rl vc c 1k
+Vin b 0 0.75 ac 1
+{instances}
+.noise V(c) Vin lin 1 1meg 1meg"
+            ));
+            let csv = output(deck.run("noise", &["--osdi", lib.to_str().unwrap()]));
+            csv.lines()
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .nth(1)
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        let pair = output_psd(&format!("{device}1 c b 0 0 dut\n{device}2 c b 0 0 dut"));
+        let direct = output_psd(&format!("{device}1 c b 0 0 dut m=2"));
+        let cell = output_psd(&format!(
+            ".subckt cell c b\n{device}1 c b 0 0 dut m=1\n.ends\nX1 c b cell m=2"
+        ));
+        assert!(pair > 0.);
+        close(direct, pair, pair * 1e-8);
+        close(cell, pair, pair * 1e-8);
+    }
+}
+
+#[test]
 fn hierarchical_diode_noise_matches_flat_devices() {
     // "tap.v" needs component escaping in addition to the instance prefix.
     let d = Deck::new("internal terminals\n.subckt cell p\nR1 p tap.v 1k\nD1 tap.v 0 diode\n.model diode d(is=1p rs=470)\nC1 tap.v 0 1p\n.ends\nX1 in cell\nV1 in 0 0.5\n.tran 20p 1n");
@@ -4582,6 +4620,67 @@ V1 out 0 {temper*gain}";
     let run = deck.run("dc", &["--probe", "v(out)"]);
     assert!(!run.status.success());
     assert!(String::from_utf8_lossy(&run.stderr).contains("conditional .temp list changes"));
+}
+
+#[test]
+fn fixed_sweep_bounds_cannot_use_an_outer_step_default() {
+    for (outer, inner, expected) in [
+        (
+            ".step param vdd list 1 3",
+            ".step param vb {vdd/2} {vdd} {vdd/2}",
+            ".step vb: range depends on .step-selected parameter vdd",
+        ),
+        (
+            ".step param vdd list 1 3",
+            ".step dec param vb 1 {alias} 2",
+            ".step vb: range depends on .step-selected parameter vdd",
+        ),
+        (
+            ".step param vdd list 1 3",
+            ".step oct param vb 1 4 {VDD}",
+            ".step vb: range depends on .step-selected parameter vdd",
+        ),
+        (
+            ".step temp list 10 20",
+            ".step lin param vb 0 100 {temper}",
+            ".step vb: range depends on .step-selected parameter temp",
+        ),
+        (
+            ".step param x list 1 3",
+            ".temp {x*10} {x*20}",
+            ".temp: list depends on .step-selected parameter x",
+        ),
+    ] {
+        let deck = Deck::new(&format!(
+            "dependent sweep
+.param vdd=2 alias={{vdd*2}} vb=1 x=2
+{outer}
+{inner}
+V1 out 0 {{vb}}"
+        ));
+        let run = deck.run("dc", &["--probe", "v(out)"]);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(3), "{inner}: {run:?}");
+        assert!(run.stdout.is_empty(), "{inner}: {run:?}");
+        assert!(err.contains(&format!("test.sp:4: {expected}")), "{err}");
+        assert!(err.contains("LIST"), "{err}");
+    }
+}
+
+#[test]
+fn dependent_step_lists_and_scalar_temperature_use_each_outer_point() {
+    let deck = Deck::new(
+        "dependent list
+.param vdd=2 vb=1
+.step param vdd list 1 3
+.step param vb list {vdd/2} {vdd}
+.temp {10*vdd}
+V1 out 0 {vb+temper}",
+    );
+    assert_eq!(
+        output(deck.run("dc", &["--probe", "v(out)"])),
+        "vdd,vb,v(out)\n1,0.5,10.5\n1,1,11\n3,1.5,31.5\n3,3,33\n"
+    );
 }
 
 #[test]
