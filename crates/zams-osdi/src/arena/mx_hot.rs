@@ -84,6 +84,7 @@ fn body_cell(state: &[f64; 12]) -> Option<i32> {
 
 // Mirror sky130_bias_fast. Without limiting the native prepass uses
 // positive-zero history but still reconstructs Vds and the reverse drops.
+#[inline(always)]
 fn unlimited(h: &Anchor, drops: &Pins, prev: Option<&State>) -> Option<[f64; 12]> {
     let d = if h.layout & 1 != 0 { 4 } else { 0 };
     let sign = f64::from(h.sign);
@@ -354,17 +355,21 @@ fn affine_step<T>(
     let d = if h.layout & 1 != 0 { 4 } else { 0 };
     let mut drops = [0.; 11];
     let mut dv = [0.; 11];
-    let mut delta = 0.0_f64;
-    for j in 0..11 {
-        if j == src {
-            continue;
-        }
+    // The anchor omits the source. Leave its drop and delta at +0.
+    let mut delta = 0.;
+    let mut valid = true;
+    for (i, &old) in h.dv.iter().enumerate() {
+        let j = i + usize::from(i >= src);
         drops[j] = v[j] - v[src];
-        dv[j] = drops[j] - h.dv[j - usize::from(j > src)];
-        if !dv[j].is_finite() {
-            return Err(0);
+        dv[j] = drops[j] - old;
+        let magnitude = dv[j].abs();
+        valid &= magnitude < f64::INFINITY;
+        if magnitude > delta {
+            delta = magnitude;
         }
-        delta = delta.max(dv[j].abs());
+    }
+    if !valid {
+        return Err(0);
     }
     if delta > h.radius {
         return Err(MX_MISS);
@@ -867,6 +872,24 @@ fn reload_jacobian(anchor: &Anchor, l: &Layout, storage: &mut Storage) {
         dst.fill(0.);
         for (i, &(_, _, slot)) in cells(anchor.layout).iter().enumerate() {
             dst[slot] = 0.0 + src[i];
+        }
+    }
+}
+
+#[test]
+fn nonfinite_motion_takes_precedence_over_a_radius_miss() {
+    for layout in 0..4 {
+        let h = Anchor {
+            layout,
+            ..Anchor::default()
+        };
+        let check = |v: &Pins| affine_step(&h, v, None, |_, _, _| ());
+        let mut v = [0.; 11];
+        v[0] = 1.;
+        assert_eq!(check(&v), Err(MX_MISS));
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            v[10] = value;
+            assert_eq!(check(&v), Err(0));
         }
     }
 }

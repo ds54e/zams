@@ -3323,31 +3323,29 @@ impl OsdiArena {
             .is_some_and(|report| report.periodic_memoryless() && report.limiter_replays)
     }
 
+    // Reject unrelated fingers without walking each earlier arena. Collisions
+    // still require the complete bitwise comparison in same_finger.
+    fn finger_key(&self) -> u64 {
+        self.storage.values(self.input())[..self.active_nodes()]
+            .iter()
+            .fold(0, |key, v| key ^ v.to_bits())
+    }
+
     // One V1 call fixes the descriptor, evaluation flags, time, gmin,
     // nominal temperature and tolerances. The card also fixes setup gmin.
     fn same_finger(&self, other: &Self, anchor: Buffer) -> bool {
-        let bits = |v: &f64| v.to_bits();
         Arc::ptr_eq(&self.configured_model, &other.configured_model)
+            && self.replayable_finger()
             && other.replayable_finger()
             && self.active_nodes == other.active_nodes
-            && self.storage.values(self.input())[..self.active_nodes()]
-                .iter()
-                .map(bits)
-                .eq(other.storage.values(other.input())[..other.active_nodes()]
-                    .iter()
-                    .map(bits))
-            && self
-                .state_values()
-                .iter()
-                .map(bits)
-                .eq(other.state_values().iter().map(bits))
+            && same_state(
+                &self.storage.values(self.input())[..self.active_nodes()],
+                &other.storage.values(other.input())[..other.active_nodes()],
+            )
+            && same_state(self.state_values(), other.state_values())
             && self.same_instance_setup(other)
             && (anchor.len == 0
-                || self.storage.values(anchor).iter().map(bits).eq(other
-                    .storage
-                    .values(anchor)
-                    .iter()
-                    .map(bits)))
+                || same_state(self.storage.values(anchor), other.storage.values(anchor)))
     }
 
     // The source has already committed its next state. Keep this finger's
@@ -3644,6 +3642,7 @@ impl OsdiArena {
             lanes: [BatchLane; OsdiArena::BATCH_WIDTH],
             hot_entries: [*mut MxHot; OsdiArena::BATCH_WIDTH],
             leaders: [usize; OsdiArena::BATCH_WIDTH],
+            finger_keys: [u64; OsdiArena::BATCH_WIDTH],
         }
         enum Work {
             Native(usize),
@@ -3751,15 +3750,20 @@ impl OsdiArena {
                     }
                 }
                 let batch = native.get_or_insert_with(NativeBatch::default);
-                if replay
-                    && a.replayable_finger()
-                    && let Some(lane) = batch.leaders[..distinct]
+                if replay {
+                    let key = a.finger_key();
+                    if let Some(lane) = batch.finger_keys[..distinct]
                         .iter()
-                        .position(|&j| a.same_finger(run[j].as_ref().unwrap().1, compare))
-                {
-                    a.clear_input_suffix();
-                    run[pos] = Some((i, a, Work::Native(lane)));
-                    continue;
+                        .zip(&batch.leaders)
+                        .position(|(&k, &j)| {
+                            k == key && a.same_finger(run[j].as_ref().unwrap().1, compare)
+                        })
+                    {
+                        a.clear_input_suffix();
+                        run[pos] = Some((i, a, Work::Native(lane)));
+                        continue;
+                    }
+                    batch.finger_keys[distinct] = key;
                 }
                 let mut lane = a.prepare_lane(mode, overwrite);
                 if mx {
