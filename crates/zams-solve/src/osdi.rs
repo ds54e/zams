@@ -3975,12 +3975,13 @@ impl DeviceSlopes {
 
 const REDUCED_CHUNK: usize = scatter::EVAL_DEVICES;
 
-// Callback width fixes the reduction order. Budget workers separately:
-// keep ten full callbacks per lane on large waves and allow smaller
-// circuits to use a few workers without waking the whole pool.
+// Keep short waves serial. Beyond that, budget one complete callback per
+// worker. The tail and the reduction order are independent of this count.
 fn eval_workers(budget: usize, devices: usize) -> usize {
-    let lanes = 12.max(devices / (10 * scatter::EVAL_DEVICES));
-    workers_for(budget.min(lanes), devices, 4 * scatter::EVAL_DEVICES)
+    if devices < 8 * scatter::EVAL_DEVICES {
+        return 1;
+    }
+    workers_for(budget, devices, scatter::EVAL_DEVICES)
 }
 
 // Independent four-pin Schur reference for the assembly tests.
@@ -11630,11 +11631,12 @@ mod tests {
     #[test]
     fn eval_wave_limits_workers_without_splitting_native_batches() {
         assert_eq!(eval_workers(20, 127), 1);
-        for n in [1415, 1890, 2048] {
-            assert_eq!(eval_workers(20, n), eval_workers(12, n));
-            assert_eq!(eval_workers(1, n), 1);
+        assert_eq!(eval_workers(32, 32 * scatter::EVAL_DEVICES - 1), 31);
+        for n in [606, 1415, 1890, 2048, 3200] {
+            for budget in [1, 2, 4, 8, 12, 16, 20, 32] {
+                assert_eq!(eval_workers(budget, n), budget);
+            }
         }
-        assert_eq!(eval_workers(20, 3200), 20);
     }
 
     #[test]
@@ -11733,14 +11735,14 @@ mod tests {
         let matrix = run(1, true, false)?;
         let residual = run(1, false, false)?;
         assert!(plan.jac_slots.get().unwrap().scatter.get().is_some());
-        for workers in [12, 20] {
+        for workers in [2, 4, 8, 12, 16, 20, 32] {
             assert_eq!(residual, run(workers, false, false)?);
         }
         let scatter = plan.jac_slots.get().unwrap().scatter.get().unwrap();
         // One hot rail plus 1,415 remaining writes in 256-write grains.
         assert_eq!(scatter.rhs.len(), 7);
         assert!((2..=32).contains(&scatter.jac.len()));
-        for workers in [1, 12, 20] {
+        for workers in [1, 2, 4, 8, 12, 16, 20, 32] {
             assert_eq!(matrix, run(workers, true, false)?);
             assert_eq!(matrix, run(workers, true, true)?);
         }
@@ -14763,7 +14765,7 @@ mod tests {
             Ok(bits)
         };
         let serial = run(1)?;
-        for workers in [12, 20] {
+        for workers in [2, 4, 8, 12, 16, 20, 32] {
             assert_eq!(serial, run(workers)?, "{workers}T");
         }
         Ok(())
