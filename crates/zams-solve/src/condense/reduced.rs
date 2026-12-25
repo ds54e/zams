@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 #[path = "modal.rs"]
 pub(in crate::circuit) mod modal;
+pub(crate) mod rom_export;
 
 // G and C are immutable within a workspace, so k's bits complete the passive key.
 const CACHE_SLOTS: usize = 512;
