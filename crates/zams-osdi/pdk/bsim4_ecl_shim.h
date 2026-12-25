@@ -10,6 +10,14 @@
 #include <immintrin.h>
 #define BSIM4_AVX2 1
 #endif
+#define DET_WIDTH 1
+#include "bsim4_ecl_math.h"
+#ifdef BSIM4_AVX2
+#define DET_WIDTH 4
+#include "bsim4_ecl_math.h"
+#define DET_WIDTH 8
+#include "bsim4_ecl_math.h"
+#endif
 #define N 11
 #define OK 0
 #define E_BADPARM 1
@@ -158,7 +166,7 @@ typedef struct { double freq; bool legacy; double drain, gate, tau; } Ndata;
 } while (0)
 static void NevalSrc(double *out,double *ln,CKTcircuit *c,int kind,int a,int b,double x) {
     *out=kind==N_GAIN ? 1 : kind==THERMNOISE ? 4*CONSTboltz*c->CKTtemp*x : 2*CHARGE*fabs(x);
-    if (ln) *ln=log(MAX(*out,N_MINLOG));
+    if (ln) *ln=zams_det_log_f64(MAX(*out,N_MINLOG));
 }
 
 #include "bsim4def.h"

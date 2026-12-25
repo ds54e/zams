@@ -619,6 +619,16 @@ static inline bool finite_values(const double *v,int n) {
         bad=_mm256_or_si256(bad,_mm256_cmpeq_epi64(_mm256_and_si256(bits,exponent),exponent));
     }
     if (!_mm256_testz_si256(bad,bad)) return false;
+#elif defined(BSIM4_AVX2)
+    // SSE2 is always present on the x86-64 baseline. Compare only the
+    // exponent so a NaN payload never enters a signaling comparison.
+    const __m128d exponent=_mm_set1_pd(INFINITY);
+    __m128d bad=_mm_setzero_pd();
+    for (;j+2<=n;j+=2) {
+        __m128d bits=_mm_and_pd(_mm_loadu_pd(v+j),exponent);
+        bad=_mm_or_pd(bad,_mm_cmpeq_pd(bits,exponent));
+    }
+    if (_mm_movemask_pd(bad)) return false;
 #endif
     for (;j<n;j++) if (!isfinite(v[j])) return false;
     return true;
@@ -651,14 +661,15 @@ static inline void publish_charge(Instance *x,const double *s) {
 // a bias, contract the requested corrections at that same bias using private
 // scratch. Do not rerun the host callbacks or replace the probe's F/Q/state.
 static int residual_correction(Instance *x,const CKTcircuit *c,const Sky130Bias *input,
-                               bool calc_lq) {
+                               bool calc_lq,const AxLane *row) {
     double delta[N], state[BSIM4numStates]={0};
     limiter_delta(&x->pub,c->CKTrhsOld,c->CKTstate0,delta);
     Instance scratch={.device=x->device,.pub=x->pub};
     CKTcircuit local=*c;
     local.instance=&scratch.device;
     local.CKTstate0=state;
-    int error=sky130_limit_rhs(&local,false,input,delta,x->lr);
+    int error=row ? sky130_ax_limit(&local,row,input,delta,x->lr)
+                  : sky130_limit_rhs(&local,false,input,delta,x->lr);
     if (!error && calc_lq) {
         scratch.forward=scratch.device.BSIM4mode>=0;
         const CapValues caps=cap_values(&scratch,false,true);
@@ -819,6 +830,13 @@ static Bypass motion(const Instance *x,const double *v,double *bias,bool *eligib
     const Reference *ref=&((const Device *)x)->ref;
     const Publication *p=&x->pub;
     double delta_max=0;
+    if (!reuse) {
+        double source=v[p->s];
+        for (int j=0;j<p->s;j++) bias[j]=v[j]-source;
+        for (int j=p->s+1;j<N;j++) bias[j-1]=v[j]-source;
+        *eligible=finite_values(bias,N-1);
+        return MISS;
+    }
     dv[p->s]=0.;
     for (int j=0,i=0;j<N;j++) if (j!=p->s) {
         double value=v[j]-v[p->s];
@@ -827,14 +845,12 @@ static Bypass motion(const Instance *x,const double *v,double *bias,bool *eligib
             return MISS;
         }
         bias[i]=value;
-        if (reuse) {
-            dv[j]=value-ref->dv[i];
-            double d=fabs(dv[j]);
-            if (d>delta_max) delta_max=d;
-        }
+        dv[j]=value-ref->dv[i];
+        double d=fabs(dv[j]);
+        if (d>delta_max) delta_max=d;
         i++;
     }
-    if (!reuse || delta_max>v_bypass) return MISS;
+    if (delta_max>v_bypass) return MISS;
     if (delta_max==0.0) return exact_drops(x,v,bias) ? EXACT : MISS;
     if (((uint32_t)ref->caps&BIT_JAC)!=BIT_JAC) return MISS;
     const double swing=MAX(delta_max,MAX(fabs(dv[p->g]-dv[p->d]),
@@ -1318,6 +1334,14 @@ static inline JunctionLookup junction_lookup(Instance *x,const Sky130Bias *input
 // Compact rows can alias at tied pins, collapsed nodes and ground.
 static inline void publish_pair(const Instance *x,double *a,double *b,
                                 const double *u,const double *v) {
+    static const uint32_t identity[N]={0,1,2,3,4,5,6,7,8,9,10};
+    if (!memcmp(x->map,identity,sizeof identity)) {
+        for (int j=0;j<N;j++) {
+            a[j]=0.0+u[j];
+            b[j]=0.0+v[j];
+        }
+        return;
+    }
     uint32_t seen=0;
     for (int j=0;j<N;j++) {
         uint32_t r=x->map[j], bit=UINT32_C(1)<<r;
@@ -1375,14 +1399,6 @@ static inline void sky_states(const Sky130Bias *p,double *s) {
     s[7]=p->vges; s[8]=p->vgms; s[9]=p->vses; s[10]=p->vdes;
 }
 
-// Private to one call. No ISA-dependent fields in Device or the V1 ABI.
-typedef struct {
-    const HotSky130 *hot;
-    const Size *size;
-    double CKTtemp, vgs, vds, vbs;
-    bool allow_cutoff, cutoff;
-    SkyChannel out;
-} AxLane;
 typedef void (*AxKernel)(AxLane **,int);
 
 #ifdef BSIM4_AVX2
@@ -1394,7 +1410,7 @@ typedef void (*AxKernel)(AxLane **,int);
 #endif
 
 static AxKernel ax_kernel(void) {
-#ifdef BSIM4_AVX2
+#if defined(BSIM4_AVX2) && !defined(BSIM4_AX_SCALAR)
     if (__builtin_cpu_supports("avx512f")) return ax_channel8;
     if (__builtin_cpu_supports("avx2")) return ax_channel4;
 #endif
@@ -1409,7 +1425,7 @@ typedef struct {
     double saved_von;
     int saved_mode;
     uint32_t caps;
-    bool resident, fast, candidate, exact, eligible, inside, hit, moved, res, preserve;
+    bool resident, fast, candidate, exact, eligible, inside, hit, moved, res, preserve, packed;
     double v[N], s[BSIM4numStates];
     CKTcircuit circuit;
     Sky130Bias input;
@@ -1431,8 +1447,8 @@ static unsigned prepare_batch(PreparedLane *work,BatchLane *lanes,uint32_t count
     const bool cache=preset!=0 && load_targets && !calc_noise && !(flags&(ANALYSIS_NOISE|INIT_LIM));
     const double v_bypass=preset==EVAL_BYPASS_AX ? 1e-6 : preset==EVAL_BYPASS_MX ? 1e-4 : 0.;
     const bool ax=overwrite && ax_tran;
-    AxLane *active[AX_BATCH];
-    int used=0;
+    AxLane *values[AX_BATCH], *partials[AX_BATCH];
+    int nvalues=0, npartials=0;
     unsigned ready=0;
     do {
         unsigned k=ready++;
@@ -1492,7 +1508,7 @@ static unsigned prepare_batch(PreparedLane *work,BatchLane *lanes,uint32_t count
         }
         p->candidate=candidate;
         p->fast=fast;
-        p->hit=p->moved=p->res=p->preserve=p->inside=p->eligible=false;
+        p->packed=p->hit=p->moved=p->res=p->preserve=p->inside=p->eligible=false;
         // At identical pins and complete limiter history even the pre-pass
         // would only recreate the cached next state.
         p->exact=reuse && !memcmp(v,ref->v,sizeof p->v);
@@ -1555,10 +1571,11 @@ static unsigned prepare_batch(PreparedLane *work,BatchLane *lanes,uint32_t count
         p->eligible=eligible;
         p->inside=inside;
         p->caps=caps;
-        // A generic load or limiter correction can fail. Never prepare
-        // later lanes across one. The direct residual always returns OK.
-        if (!kernel || !p->res) break;
+        // Only the specialized quasi-static loads are infallible. Never
+        // prepare subsequent lanes across a possible generic load error.
+        if (!kernel || !finite_sky) break;
         if (!p->hit) {
+            p->packed=true;
             AxLane *row=&p->channel;
             row->hot=input->hot;
             row->size=h->pParam;
@@ -1566,13 +1583,21 @@ static unsigned prepare_batch(PreparedLane *work,BatchLane *lanes,uint32_t count
             row->vgs=input->vgs;
             row->vds=input->vds;
             row->vbs=input->vbs;
-            row->allow_cutoff=eligible;
+            row->vsbs=input->vsbs;
+            row->vdbs=input->vdbs;
+            row->CKTgmin=g_min;
+            row->no_tat=x->pub.no_tat;
+            row->allow_cutoff=eligible && p->res;
             row->cutoff=false;
-            active[used++]=row;
+            // A limited probe consumes the same partials privately, without
+            // replacing the resident Newton reference or touching its slots.
+            row->jacobian=calc_jac || (c->limited && (flags&(CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS)));
+            if (row->jacobian) partials[npartials++]=row;
+            else values[nvalues++]=row;
         }
-        if (c->limited && (flags&(CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS))) break;
     } while (kernel && ready<count && ready<AX_BATCH);
-    if (used) kernel(active,used);
+    if (nvalues) kernel(values,nvalues);
+    if (npartials) kernel(partials,npartials);
     return ready;
 }
 
@@ -1605,7 +1630,8 @@ static void eval_batch_impl(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
     const bool overwrite=load_targets && (mx_tran || ax_tran) && (flags&EVAL_OVERWRITE) && !(flags&~ordinary)
         && (load_jac==both || !calc_jac);
     const bool ax=overwrite && ax_tran;
-    if (!specialize || !residual || preset!=EVAL_BYPASS_AX) kernel=NULL;
+    if (!specialize || preset!=EVAL_BYPASS_AX ||
+        !(residual || (load_targets && calc_jac && !calc_noise && !(flags&ANALYSIS_NOISE)))) kernel=NULL;
     PreparedLane work[AX_BATCH];
     unsigned next=0, ready=0;
     for (uint32_t k=0;k<count;k++) {
@@ -1665,19 +1691,17 @@ static void eval_batch_impl(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
             error=sky130_table_res(c,sample.value.y,input,
                 preserve ? predicted_f : ref->f,preserve ? predicted_q : ref->q,lookup);
         } else if (res) {
-            // The residual already accepts intrinsic rows from the MX
-            // interpolator. AX rows are exact and publish their own von.
-            const double *values=table ? sample.value.y : NULL;
-            if (kernel) {
-                values=p->channel.out.value;
-                h->BSIM4von=values[7];
+            if (p->packed) {
                 c->cutoff=p->channel.cutoff;
 #ifdef BSIM4_ECL_PARITY
                 if (c->cutoff) ++sky130_cutoff_calls;
 #endif
+                error=sky130_ax_res(c,&p->channel,input,x->f,x->q);
+            } else {
+                const double *values=table ? sample.value.y : NULL;
+                error=BSIM4load_sky130_res(c,eligible && preset!=0 && !table,
+                                           values,input,x->f,x->q,lookup);
             }
-            error=BSIM4load_sky130_res(c,eligible && preset!=0 && !table,
-                                       values,input,x->f,x->q,lookup);
             if (!overwrite || c->limited) memset(x->lr,0,sizeof x->lr);
         } else if (interior) {
             MxTerms terms;
@@ -1688,6 +1712,8 @@ static void eval_batch_impl(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
             error=BSIM4load_sky130_table(c,false,input,x->mat_r,lookup);
         } else if (direct)
             error=BSIM4load_sky130_rhs(c,calc_noise,input,x->f,x->q,x->lr);
+        else if (p->packed)
+            error=sky130_ax_matrix(c,&p->channel,input,x->mat_r);
         else if (use_sky)
             error=BSIM4load_sky130(c,calc_noise,input,x->mat_r);
         else {
@@ -1720,7 +1746,7 @@ static void eval_batch_impl(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
         if (hit) goto done;
         if (!overwrite || c->limited) memset(x->lq,0,sizeof x->lq);
         if (res && c->limited && (flags&(CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS))) {
-            error=residual_correction(x,c,input,calc_lq);
+            error=residual_correction(x,c,input,calc_lq,p->packed ? &p->channel : NULL);
             if (error) goto done;
         }
         if (!direct && !interior) {
@@ -1850,7 +1876,7 @@ static void eval_batch_impl(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
 
 static void eval_batch(BatchLane *lanes,uint32_t count,OsdiSimParas *paras,
                        uint32_t flags,uint32_t jacobians,bool specialize) {
-    AxKernel kernel=(flags&EVAL_BYPASS_AX) && (flags&EVAL_FAST_RESIDUAL) ? ax_kernel() : NULL;
+    AxKernel kernel=(flags&EVAL_BYPASS_AX) && (flags&(EVAL_FAST_RESIDUAL|BIT_JAC)) ? ax_kernel() : NULL;
     eval_batch_impl(lanes,count,paras,flags,jacobians,specialize,kernel);
 }
 

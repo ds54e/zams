@@ -4,6 +4,7 @@
 #if AX_WIDTH == 4
 #define AX_TARGET __attribute__((target("avx2")))
 #define AX_FN(name) ax_##name##4
+#define AX_MATH(f) zams_det_##f##_f64x4
 #define AX_V __m256d
 #define AX_M __m256i
 #define AX_ALL _mm256_set1_epi64x(-1)
@@ -16,6 +17,7 @@
 #elif AX_WIDTH == 8
 #define AX_TARGET __attribute__((target("avx512f")))
 #define AX_FN(name) ax_##name##8
+#define AX_MATH(f) zams_det_##f##_f64x8
 #define AX_V __m512d
 #define AX_M __mmask8
 #define AX_ALL ((__mmask8)255)
@@ -31,25 +33,15 @@
 #endif
 #define AX_ANY(m) (AX_BITS(m)!=0)
 
-// Call the exact same scalar libm on the same arguments as sky130_channel.
-// Skip disabled lanes and copy lane zero's exact result to its duplicates.
-// Keeping this loop out of line avoids spilling all live channel vectors
-// around each scalar call. A full, uniform mask needs no per-lane tests.
-#define AX_MATH(fn) \
-    static AX_TARGET __attribute__((noinline)) AX_V AX_FN(fn)(int count,AX_V value,AX_M mask) { \
-        const unsigned bits=AX_BITS(mask); \
-        if (count==AX_WIDTH && bits==((1u<<AX_WIDTH)-1)) { \
-            for (int i=0;i<AX_WIDTH;i++) value[i]=fn(value[i]); \
-        } else { \
-            for (int i=0;i<count;i++) if (bits & (1u<<i)) value[i]=fn(value[i]); \
-            for (int i=count;i<AX_WIDTH;i++) value[i]=value[0]; \
-        } \
-        return value; \
-    }
-AX_MATH(exp)
-AX_MATH(log)
-AX_MATH(sky130_exp)
-#undef AX_MATH
+// The DEXP continuation belongs to the BSIM equations. Keep it
+// separate from the IEEE exponential, including at the endpoints.
+static inline AX_TARGET AX_V AX_FN(sky130_exp)(AX_V x) {
+    AX_M high=AX_CMP(x,AX_SET(EXP_THRESHOLD),_CMP_GT_OQ);
+    AX_M low=AX_CMP(x,AX_SET(-EXP_THRESHOLD),_CMP_LT_OQ);
+    AX_V y=AX_MATH(exp)(AX_SELECT(high|low,AX_SET(0),x));
+    return AX_SELECT(high,AX_SET(MAX_EXP)*(AX_SET(1)+x-AX_SET(EXP_THRESHOLD)),
+                     AX_SELECT(low,AX_SET(MIN_EXP),y));
+}
 
 // Only real lanes count towards cutoff statistics. The bound is the
 // existing scalar proof and applies after limiting, before C-V.
@@ -84,6 +76,17 @@ static AX_TARGET void AX_FN(current)(AxLane *const *in,int count,const AX_V *iv)
     }
 }
 
+static AX_TARGET void AX_FN(jacobian)(AxLane *const *in,int count) {
+    AX_V vgs=AX_PACK(vgs), vds=AX_PACK(vds), vbs=AX_PACK(vbs);
+#include "sky130_ax_jac.h"
+}
+
+static AX_TARGET void AX_FN(junctions)(AxLane *const *in,int count) {
+    AX_V vgs=AX_PACK(vgs), vds=AX_PACK(vds), vgd=vgs-vds;
+    AX_V vbs_jct=AX_PACK(vsbs), vbd_jct=AX_PACK(vdbs)-vds, no_tat=AX_PACK(no_tat);
+#include "sky130_ax_junction.h"
+}
+
 // Fill both partial stages with copies of lane zero, never evaluating a
 // scalar tail. A cutoff still contributes charge, leakage and threshold.
 // Carry survivors of a mixed group into the next IV vector.
@@ -95,6 +98,11 @@ static AX_TARGET void AX_FN(channel)(AxLane **lanes,int length) {
         AxLane *in[AX_WIDTH];
         int count=length-j<AX_WIDTH ? length-j : AX_WIDTH;
         for (int i=0;i<AX_WIDTH;i++) in[i]=lanes[j+(i<count ? i : 0)];
+        AX_FN(junctions)(in,count);
+        if (in[0]->jacobian) {
+            AX_FN(jacobian)(in,count);
+            continue;
+        }
         AX_V iv[AX_CARRY];
         unsigned cut=AX_FN(bias)(in,count,iv);
         if (!cut && !used) {
@@ -118,6 +126,7 @@ static AX_TARGET void AX_FN(channel)(AxLane **lanes,int length) {
         AX_FN(current)(active,used,pending);
     }
 }
+#undef AX_MATH
 #undef AX_FN
 #undef AX_TARGET
 #undef AX_V

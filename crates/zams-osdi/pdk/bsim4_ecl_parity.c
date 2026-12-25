@@ -16,6 +16,7 @@ static enum { GENERIC, RHS, PLANAR, SKY130, SKY130_RHS, SKY130_RES, SKY130_TABLE
 #define BSIM4load_sky130_rhs(...) (selected=SKY130_RHS, BSIM4load_sky130_rhs(__VA_ARGS__))
 #define sky130_table_res(...) (selected=SKY130_TABLE_RES, sky130_table_res(__VA_ARGS__))
 static int residual_calls;
+#define sky130_ax_res(...) (residual_calls++, selected=SKY130_RES, sky130_ax_res(__VA_ARGS__))
 #define BSIM4load_sky130_res(...) (residual_calls++, selected=SKY130_RES, BSIM4load_sky130_res(__VA_ARGS__))
 static BSIM4instance *fail_noise;
 #define BSIM4noise(mode,op,model,c,data,power) \
@@ -28,6 +29,7 @@ static BSIM4instance *fail_noise;
 #undef BSIM4load_sky130
 #undef BSIM4load_sky130_rhs
 #undef BSIM4load_sky130_res
+#undef sky130_ax_res
 #undef sky130_table_res
 #include "b4acld.c"
 
@@ -76,7 +78,7 @@ static void check_exp_boundary(double x) {
 
 static void check_math4(void) {
     // The residual drops the derivative of Berkeley's bounded exponential.
-    // Check its value on both sides of each guard and throughout the libm arm.
+    // Check its value on both sides of each guard and throughout the exponential arm.
     check_exp_boundary(-EXP_THRESHOLD);
     check_exp_boundary(EXP_THRESHOLD);
     check_exp_boundary(-INFINITY);
@@ -552,6 +554,7 @@ static void check_sky130_x4(Device *dev,Card *card,OsdiSimInfo sim) {
     const uint32_t both=CALC_RESIST_JACOBIAN|CALC_REACT_JACOBIAN;
     const uint32_t newton=ENABLE_LIM|both|CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS;
     const uint32_t probe=EVAL_FAST_RESIDUAL|ENABLE_LIM|CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS;
+    const uint32_t ax=EVAL_BYPASS_AX|EVAL_RESET_BYPASS;
     enum History { ZERO, SETTLED, GATE_STEP, JUNCTION_STEP, NONFINITE };
     const struct { uint32_t flags; enum History history; } requests[]={
         {0,ZERO},{both,ZERO},{CALC_RESIST_JACOBIAN,ZERO},{CALC_REACT_JACOBIAN,ZERO},
@@ -559,7 +562,10 @@ static void check_sky130_x4(Device *dev,Card *card,OsdiSimInfo sim) {
         {ENABLE_LIM,SETTLED},{newton,SETTLED},{newton|CALC_OP|CALC_NOISE,SETTLED},
         {newton,GATE_STEP},{newton,JUNCTION_STEP},{newton,NONFINITE},
         {EVAL_FAST_RESIDUAL,ZERO},{probe,SETTLED},{probe,GATE_STEP},{probe,JUNCTION_STEP},
-        {probe,NONFINITE},{probe|INIT_LIM,ZERO},{probe|both,SETTLED}};
+        {probe,NONFINITE},{probe|INIT_LIM,ZERO},{probe|both,SETTLED},
+        {ax|newton,SETTLED},{ax|newton,GATE_STEP},{ax|newton,JUNCTION_STEP},{ax|newton,NONFINITE},
+        {ax|CALC_RESIST_JACOBIAN,ZERO},{ax|CALC_REACT_JACOBIAN,ZERO},
+        {ax|probe,GATE_STEP},{ax|probe,JUNCTION_STEP}};
     Card other=*card;
     // Shared model selectors do not imply shared geometry or temperature.
     Device *wide=calloc(1,OSDI_DESCRIPTORS[0].instance_size);
@@ -793,10 +799,14 @@ static void check_ax_channel(Device *dev) {
 }
 
 // Count real, post-bypass rows at the target boundary. Keep the scalar
-// residual oracle on exactly the same history and host buffers.
-static int ax_rows;
+// oracle on exactly the same history and host buffers.
+static int ax_rows, ax_partials;
 static void count_ax(AxLane **group,int n) {
     ax_rows+=n;
+    for (int j=0;j<n;j++) {
+        assert(group[j]->jacobian==group[0]->jacobian);
+        ax_partials+=group[j]->jacobian;
+    }
     ax_kernel()(group,n);
 }
 
@@ -845,10 +855,19 @@ static void check_ax_batch(void) {
     }
     const uint32_t ax=ANALYSIS_TRAN|CALC_RESIST_RESIDUAL|CALC_REACT_RESIDUAL|
         EVAL_BYPASS_AX|EVAL_OVERWRITE|EVAL_REPORT_HITS;
+    // A Jacobian request without EVAL_FAST_RESIDUAL must use the packed
+    // partials, including its padded final group. Check inactive slots too.
+    ax_rows=ax_partials=0;
     for (int i=0;i<2;i++) {
-        ZAMS_OSDI_EVAL_BATCH_V1(batch[i],LANES,&paras,0,ax|BIT_JAC,1);
+        for (int j=0;j<LANES;j++) {
+            memset(out[i][j].jr,0xff,sizeof out[i][j].jr);
+            memset(out[i][j].jq,0xff,sizeof out[i][j].jq);
+        }
+        eval_batch_impl(batch[i],LANES,&paras,ax|BIT_JAC,1,true,i && ax_kernel() ? count_ax : NULL);
         for (int j=0;j<LANES;j++) assert(batch[i][j].ret==RET_JAC_RESIDENT);
     }
+    assert(ax_rows==(ax_kernel() ? LANES : 0) && ax_partials==ax_rows);
+    assert(!memcmp(out[0],out[1],sizeof out[0]));
     for (int j=0;j<LANES;j++) {
         memcpy(prev[j],out[0][j].next,sizeof prev[j]);
         if (j%5) v[j][1]+=j%5==1 ? 1e-10 : 0.003;
@@ -858,13 +877,14 @@ static void check_ax_batch(void) {
     prev[7][2]=6.;
     prev[13][7]=NAN;
     const uint32_t probe=ax|ENABLE_LIM|EVAL_FAST_RESIDUAL|CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS;
-    ax_rows=residual_calls=0;
+    ax_rows=ax_partials=residual_calls=0;
     eval_batch_impl(batch[0],LANES,&paras,probe,0,true,NULL);
     const int misses=residual_calls;
     assert(misses>4 && misses<LANES-1);
     residual_calls=0;
     eval_batch_impl(batch[1],LANES,&paras,probe,0,true,ax_kernel() ? count_ax : NULL);
     assert(residual_calls==misses && ax_rows==(ax_kernel() ? misses : 0));
+    assert(ax_partials==(ax_kernel() ? 1 : 0));
     assert(!memcmp(out[0],out[1],sizeof out[0]));
     assert(batch[1][0].ret==RET_JAC_RESIDENT);
     assert(batch[1][1].ret==(RET_TAYLOR|RET_JAC_RESIDENT));

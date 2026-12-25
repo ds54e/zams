@@ -15,6 +15,19 @@ else:
     import prepare_bsim4_ecl as builder
 
 
+@unittest.skipIf(os.name == "nt", "C11 compiler flags")
+class DeterministicMathTests(unittest.TestCase):
+    def test_exp_log_accuracy_and_packed_bits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            builder.math_tables(tmp)
+            exe = tmp / "check-math"
+            subprocess.run([os.getenv("CC", "cc"), "-std=c11", "-O3", "-ffp-contract=off",
+                            "-I", tmp, builder.HERE / "bsim4_ecl_math_test.c", "-lm", "-o", exe],
+                           check=True)
+            subprocess.run([exe], check=True)
+
+
 @unittest.skipIf(os.name == "nt", "ELF compiler flags")
 class MarchTests(unittest.TestCase):
     def test_explicit_march(self):

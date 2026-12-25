@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Compare two locally built adapters through the actual V1 entry point.
-// Use a portable pre-SIMD build as the scalar reference. From this directory:
+// Build both with --march x86-64, adding -DBSIM4_AX_SCALAR to the
+// builder's optimize tuple for the scalar oracle. Run from this directory.
 // cc -O3 -std=c11 -ffp-contract=off -pthread -I "$ZAMS_OSDI_DIR" bsim4_ecl_ax_bench.c -ldl -lm -o "$TMPDIR/ax-bench"
-// "$TMPDIR/ax-bench" ./scalar.osdi ./simd.osdi "$ZAMS_OSDI_DIR/pdk_models/sky130-models" [--check]
-// Compare the sweep checksum between machines with the same libm. On
-// glibc, run with GLIBC_TUNABLES=glibc.cpu.hwcaps=-FMA,-FMA4 to keep
-// libm's scalar dispatch consistent with older x86-64 hosts.
+// "$TMPDIR/ax-bench" ./scalar.osdi ./simd.osdi "$ZAMS_OSDI_DIR/pdk_models/sky130-models" [--check] [--glibc] [--pin]
+// --glibc allows 1e-13 relative error only against the legacy libm build.
+// For that baseline, use GLIBC_TUNABLES=glibc.cpu.hwcaps=-FMA,-FMA4
+// to select the original non-FMA scalar reference consistently.
+// The thread/grouping comparisons for each binary always require every bit.
+// On Linux, --pin uses the first T CPUs in the inherited taskset for both
+// builds. Select distinct physical cores when benchmarking a hybrid CPU.
 #define _POSIX_C_SOURCE 200809L
+#ifdef __linux__
+#define _GNU_SOURCE
+#include <sched.h>
+#endif
 #include <assert.h>
 #include <dlfcn.h>
 #include <inttypes.h>
@@ -18,9 +26,12 @@
 #include <time.h>
 #include "bsim4_ecl_batch.h"
 
-enum { PINS=11, STATES=12, MAX_BATCH=19, WIDTH=16, SAMPLES=9, REPEATS=12000 };
-static const uint32_t flags=ANALYSIS_TRAN|CALC_RESIST_RESIDUAL|CALC_REACT_RESIDUAL|
-    EVAL_FAST_RESIDUAL|EVAL_BYPASS_AX|EVAL_OVERWRITE|EVAL_REPORT_HITS|EVAL_RESET_BYPASS;
+enum { PINS=11, STATES=12, NJ=62, BASE=4*PINS+STATES, MAX_BATCH=19, WIDTH=16, SAMPLES=9, REPEATS=12000 };
+static uint32_t request_flags(bool jac) {
+    return ANALYSIS_TRAN|CALC_RESIST_RESIDUAL|CALC_REACT_RESIDUAL|
+        (jac ? CALC_RESIST_JACOBIAN|CALC_REACT_JACOBIAN : EVAL_FAST_RESIDUAL)|
+        EVAL_BYPASS_AX|EVAL_OVERWRITE|EVAL_REPORT_HITS|EVAL_RESET_BYPASS;
+}
 typedef struct {
     void *lib, *card[2];
     const OsdiDescriptor *d;
@@ -67,6 +78,7 @@ static Model load(const char *path,const char *root) {
     m.batch=dlsym(m.lib,"ZAMS_OSDI_EVAL_BATCH_V1");
     const uint32_t *ax=dlsym(m.lib,"OSDI_ZAMS_AX_RESIDENT_V1");
     assert(m.d && m.batch && ax && *ax==1 && m.d->num_states==STATES && m.d->num_nodes==PINS);
+    assert(m.d->num_jacobian_entries==NJ);
     char file[4096], line[4096];
     snprintf(file,sizeof file,"%s/models/parameters/lod.spice",root);
     FILE *lod=fopen(file,"r");
@@ -126,10 +138,16 @@ static void *device(const Model *m,int p,double temp,int layout) {
 }
 
 typedef struct {
-    double y[4*PINS+STATES];
+    double y[BASE+2*NJ];
     uint32_t ret;
 } Result;
 static BatchLane lane(const Model *m,int p,void *dev,double *v,Result *r) {
+    unsigned char *data=dev;
+    double **jr=(double **)(data+m->d->jacobian_ptr_resist_offset);
+    for (int j=0;j<NJ;j++) {
+        jr[j]=r->y+BASE+j;
+        *(double **)(data+m->d->jacobian_entries[j].react_ptr_off)=r->y+BASE+NJ+j;
+    }
     return (BatchLane){.inst=dev,.model=m->card[p],.solve=v,.f=r->y,.q=r->y+PINS,
         .lr=r->y+2*PINS,.lq=r->y+3*PINS,.next=r->y+4*PINS};
 }
@@ -146,7 +164,7 @@ static const double temperatures[]={233.15,300.15,398.15};
 static const double drains[]={-1.8,-0.75,-0.05,-1e-12,-0.,0.,1e-12,0.01,0.1,0.45,0.9,1.8};
 static const double bodies[]={-1.8,-0.75,-0.2,-0.,0.,0.15,0.4};
 enum { TOTAL=2*3*12*7*81 };
-typedef struct { const Model *m; int first,last; Result *out; bool limit; } Job;
+typedef struct { const Model *m; int first,last; Result *out; bool limit,jac; } Job;
 
 static void *sweep(void *arg) {
     Job *job=arg;
@@ -155,7 +173,7 @@ static void *sweep(void *arg) {
     void *dev[6][MAX_BATCH]={0};
     BatchLane batch[MAX_BATCH];
     double v[MAX_BATCH][PINS], prev[MAX_BATCH][STATES]={0};
-    uint32_t request=flags;
+    uint32_t request=request_flags(job->jac);
     if (job->limit) request|=ENABLE_LIM|CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS;
     // Change both grouping and padding at each worker boundary.
     for (int i=job->first,n=1;i<job->last;n=n%MAX_BATCH+1) {
@@ -179,7 +197,7 @@ static void *sweep(void *arg) {
                 batch[j].prev=prev[j];
             }
         }
-        m->batch(batch,n,&params,0.,request,0);
+        m->batch(batch,n,&params,0.,request,job->jac);
         for (int j=0;j<n;j++) job->out[i+j].ret=batch[j].ret;
         i+=n;
     }
@@ -193,43 +211,48 @@ static uint64_t ordered(double x) {
     return (bits>>63) ? ~bits : bits^(UINT64_C(1)<<63);
 }
 
-static void verify(const Model *m,int threads,Result *out,const Result *reference,bool limit) {
+static bool verify(const Model *m,int threads,Result *out,const Result *reference,
+                   bool limit,bool jac,bool glibc) {
     pthread_t workers[8];
     Job jobs[8];
     for (int t=0;t<threads;t++) {
-        jobs[t]=(Job){m,TOTAL*t/threads,TOTAL*(t+1)/threads,out,limit};
+        jobs[t]=(Job){m,TOTAL*t/threads,TOTAL*(t+1)/threads,out,limit,jac};
         if (pthread_create(workers+t,NULL,sweep,jobs+t)) abort();
     }
     for (int t=0;t<threads;t++) if (pthread_join(workers[t],NULL)) abort();
     uint64_t ulp=0;
     uint64_t checksum=UINT64_C(14695981039346656037);
     double rel=0;
-    int cutoff=0, limited=0, mismatch=0;
+    int cutoff=0, limited=0, mismatch=0, status_diff=0;
     for (int i=0;i<TOTAL;i++) {
-        assert(!(out[i].ret&~(RET_CUTOFF|EVAL_RET_FLAG_LIM)));
+        assert(!(out[i].ret&~(RET_CUTOFF|RET_JAC_RESIDENT|EVAL_RET_FLAG_LIM)));
+        if (jac) assert(out[i].ret==RET_JAC_RESIDENT || out[i].ret==EVAL_RET_FLAG_LIM);
         limited+=(out[i].ret&EVAL_RET_FLAG_LIM)!=0;
         cutoff+=(out[i].ret&RET_CUTOFF)!=0;
-        if (out[i].ret!=reference[i].ret) mismatch++;
+        if (out[i].ret!=reference[i].ret) status_diff++;
         // FNV-1a over the published bytes, excluding struct tail padding.
         const unsigned char *bytes=(const unsigned char *)(out+i);
         for (size_t j=0;j<sizeof out[i].y+sizeof out[i].ret;j++)
             checksum=(checksum^bytes[j])*UINT64_C(1099511628211);
-        for (int j=0;j<4*PINS+STATES;j++) {
+        for (int j=0;j<(jac ? BASE+2*NJ : BASE);j++) {
             double a=reference[i].y[j], b=out[i].y[j];
             assert(isfinite(a) && isfinite(b));
             uint64_t x=ordered(a), y=ordered(b), diff=x<y ? y-x : x-y;
             if (diff>ulp) ulp=diff;
             if (diff) {
-                rel=fmax(rel,a==0. ? INFINITY : fabs((b-a)/a));
-                if (!mismatch++) fprintf(stderr,"point %d field %d expected %a got %a\n",i,j,a,b);
+                double error=a==0. ? INFINITY : fabs((b-a)/a);
+                if (error>rel && (!glibc || error>1e-13))
+                    fprintf(stderr,"point %d field %d expected %a got %a (%.6g)\n",i,j,a,b,error);
+                rel=fmax(rel,error);
+                mismatch++;
             }
         }
     }
-    assert(cutoff>0 && cutoff<TOTAL && (limited>0)==limit);
+    assert((jac ? cutoff==0 : cutoff>0 && cutoff<TOTAL) && limited==(limit ? 13582 : 0));
     printf("%dT %d points, %d cutoff, %d limited, max ULP %" PRIu64
-           ", max relative %.4g, mismatches %d, checksum %016" PRIx64 "\n",
-           threads,TOTAL,cutoff,limited,ulp,rel,mismatch,checksum);
-    if (mismatch) exit(1);
+           ", max relative %.8g, mismatches %d, status differences %d, checksum %016" PRIx64 "\n",
+           threads,TOTAL,cutoff,limited,ulp,rel,mismatch,status_diff,checksum);
+    return !status_diff && (glibc ? rel<=1e-13 : !mismatch);
 }
 
 static double now(void) {
@@ -245,11 +268,22 @@ typedef struct {
     const Model *model;
     pthread_barrier_t *barrier;
     double start, end;
+    int cpu;
+    bool jac;
 } Trial;
 
 static void *time_worker(void *arg) {
     Trial *trial=arg;
+#ifdef __linux__
+    if (trial->cpu>=0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(trial->cpu,&set);
+        if (sched_setaffinity(0,sizeof set,&set)) abort();
+    }
+#endif
     const Model *m=trial->model;
+    uint32_t flags=request_flags(trial->jac);
     BatchLane batch[WIDTH];
     OsdiSimParas params={0};
     Result out[WIDTH]={0};
@@ -259,25 +293,25 @@ static void *time_worker(void *arg) {
         bias(v[j],p,0.08+j*0.11,0.04+(j*7%16)*0.1,-0.1);
         batch[j]=lane(m,p,device(m,p,300.15,3),v[j],out+j);
     }
-    for (int j=0;j<256;j++) m->batch(batch,WIDTH,&params,0.,flags,0);
+    for (int j=0;j<256;j++) m->batch(batch,WIDTH,&params,0.,flags,trial->jac);
     pthread_barrier_wait(trial->barrier);
     trial->start=now();
-    for (int j=0;j<REPEATS;j++) m->batch(batch,WIDTH,&params,0.,flags,0);
+    for (int j=0;j<REPEATS;j++) m->batch(batch,WIDTH,&params,0.,flags,trial->jac);
     trial->end=now();
     for (int j=0;j<WIDTH;j++) {
-        assert(batch[j].ret==0 && isfinite(out[j].y[4]));
+        assert(batch[j].ret==(trial->jac ? RET_JAC_RESIDENT : 0) && isfinite(out[j].y[4]));
         free(batch[j].inst);
     }
     return NULL;
 }
 
-static double timed(const Model *m,int threads) {
+static double timed(const Model *m,int threads,bool jac,const int *cpus) {
     pthread_barrier_t barrier;
     if (pthread_barrier_init(&barrier,NULL,threads)) abort();
     pthread_t workers[8];
     Trial trials[8];
     for (int t=0;t<threads;t++) {
-        trials[t]=(Trial){.model=m,.barrier=&barrier};
+        trials[t]=(Trial){.model=m,.barrier=&barrier,.jac=jac,.cpu=cpus[t]};
         if (pthread_create(workers+t,NULL,time_worker,trials+t)) abort();
     }
     double start=INFINITY,end=0.;
@@ -296,41 +330,72 @@ static int compare(const void *pa,const void *pb) {
 }
 
 int main(int argc,char **argv) {
-    if (argc!=4 && !(argc==5 && !strcmp(argv[4],"--check"))) {
-        fprintf(stderr,"usage: %s reference.osdi candidate.osdi sky130-models [--check]\n",argv[0]);
+    bool check=false,glibc=false,ok=true;
+    int cpus[8];
+    for (int i=0;i<8;i++) cpus[i]=-1;
+    for (int i=4;i<argc;i++) {
+        if (!strcmp(argv[i],"--check")) check=true;
+        else if (!strcmp(argv[i],"--glibc")) glibc=true;
+#ifdef __linux__
+        else if (!strcmp(argv[i],"--pin")) {
+            cpu_set_t set;
+            if (sched_getaffinity(0,sizeof set,&set)) return 2;
+            int n=0;
+            for (int cpu=0;cpu<CPU_SETSIZE && n<8;cpu++)
+                if (CPU_ISSET(cpu,&set)) cpus[n++]=cpu;
+            if (n<8) {
+                fputs("--pin needs at least eight available CPUs\n",stderr);
+                return 2;
+            }
+        }
+#endif
+        else return 2;
+    }
+    if (argc<4) {
+        fprintf(stderr,"usage: %s reference.osdi candidate.osdi sky130-models [--check] [--glibc] [--pin]\n",argv[0]);
         return 2;
     }
     Model m[]={load(argv[1],argv[3]),load(argv[2],argv[3])};
-    for (int limit=0;limit<2;limit++) {
-        Result *expected=calloc(TOTAL,sizeof *expected);
-        printf("%s ",argv[1]);
-        verify(m,1,expected,expected,limit);
-        for (int i=0;i<2;i++) for (int t=1;t<=8;t=t==1 ? 4 : t*2) {
-            if (!i && t==1) continue;
-            Result *actual=calloc(TOTAL,sizeof *actual);
-            printf("%s ",argv[i+1]);
-            verify(m+i,t,actual,expected,limit);
-            free(actual);
+    for (int jac=0;jac<2;jac++) {
+        puts(jac ? "Jacobian" : "Residual");
+        for (int limit=0;limit<2;limit++) {
+            // Cross-build tolerance only applies to the two 1T runs.
+            // Every other run must reproduce its own binary's 1T bytes.
+            Result *single[2];
+            for (int i=0;i<2;i++) {
+                single[i]=calloc(TOTAL,sizeof *single[i]);
+                printf("%s ",argv[i+1]);
+                ok &= verify(m+i,1,single[i],single[0],limit,jac,glibc && i);
+                for (int t=4;t<=8;t*=2) {
+                    Result *actual=calloc(TOTAL,sizeof *actual);
+                    printf("%s ",argv[i+1]);
+                    ok &= verify(m+i,t,actual,single[i],limit,jac,false);
+                    free(actual);
+                }
+            }
+            free(single[0]);
+            free(single[1]);
         }
-        free(expected);
-    }
-    if (argc==4) for (int t=1;t<=8;t=t==1 ? 4 : t*2) {
-        double seconds[2][SAMPLES];
-        for (int k=0;k<SAMPLES;k++) for (int j=0;j<2;j++) {
-            int i=j^(k&1);
-            seconds[i][k]=timed(m+i,t);
+        if (check || !ok) continue;
+        for (int t=1;t<=8;t=t==1 ? 4 : t*2) {
+            double seconds[2][SAMPLES];
+            for (int k=0;k<SAMPLES;k++) for (int j=0;j<2;j++) {
+                int i=j^(k&1);
+                seconds[i][k]=timed(m+i,t,jac,cpus);
+            }
+            for (int i=0;i<2;i++) {
+                qsort(seconds[i],SAMPLES,sizeof(double),compare);
+                printf("%s %dT %.2f ns/device, %.3f Mdevice/s\n",argv[i+1],t,
+                       1e9*seconds[i][SAMPLES/2],1e-6/seconds[i][SAMPLES/2]);
+            }
+            printf("median AX speedup %.3fx (%d x %d batches of %d forced misses per thread)\n",
+                   seconds[0][SAMPLES/2]/seconds[1][SAMPLES/2],SAMPLES,REPEATS,WIDTH);
         }
-        for (int i=0;i<2;i++) {
-            qsort(seconds[i],SAMPLES,sizeof(double),compare);
-            printf("%s %dT %.2f ns/device, %.3f Mdevice/s\n",argv[i+1],t,
-                   1e9*seconds[i][SAMPLES/2],1e-6/seconds[i][SAMPLES/2]);
-        }
-        printf("median AX speedup %.3fx (%d x %d batches of %d forced misses per thread)\n",
-               seconds[0][SAMPLES/2]/seconds[1][SAMPLES/2],SAMPLES,REPEATS,WIDTH);
     }
     for (int i=0;i<2;i++) {
         free(m[i].card[0]);
         free(m[i].card[1]);
         dlclose(m[i].lib);
     }
+    return ok ? 0 : 1;
 }
