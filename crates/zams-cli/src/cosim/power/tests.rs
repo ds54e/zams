@@ -192,3 +192,64 @@ fn staged_frame_keeps_drive_sense_and_host_offsets_separate() {
     m.domains[0].commit(0, 0., &[]).unwrap();
     assert!(m.domains[0].resets.iter().all(|r| r.fault.is_none()));
 }
+
+#[test]
+fn schmitt_qualification_cancels_both_edges_in_the_dead_band() {
+    let mut m = monitor();
+    let d = &mut m.domains[0];
+    d.dwell = 500;
+    for (time, volts) in [(0, 0.8), (499, 0.79), (500, 0.8), (999, 1.)] {
+        d.advance(time, volts).unwrap();
+        assert_eq!(d.state, DomainState::Off);
+    }
+    d.advance(1000, 0.8).unwrap();
+    assert_eq!(d.state, DomainState::Off); // cold-start qualification also applies
+    d.advance(3000, 1.).unwrap();
+    assert_eq!(d.state, DomainState::Ramp);
+    d.advance(5000, 1.).unwrap();
+    assert_eq!(d.state, DomainState::On);
+    for (time, volts) in [(5100, 0.), (5599, 0.4), (6000, 0.39), (6499, 0.1)] {
+        d.advance(time, volts).unwrap();
+        assert_eq!(d.state, DomainState::On);
+    }
+    d.advance(6500, 0.1).unwrap();
+    assert_eq!(d.state, DomainState::Brownout);
+    assert_eq!(d.brownouts, 1);
+}
+
+#[test]
+fn latch_preview_is_pure_and_never_resurrects_a_floating_input() {
+    use zams_cli::map_v4::Clamp;
+    let mut c = Cell::new("q".into(), 0, Some(("en".into(), 1, Clamp::Latch)), 0, 0);
+    c.commit(0, DomainState::On, &[H, L]);
+    c.commit(1, DomainState::On, &[Z, L]);
+    assert_eq!(c.delivered, Some(Z));
+    c.commit(2, DomainState::Brownout, &[H, H]);
+    assert_eq!(c.delivered, Some(X));
+    assert_eq!(c.report("core").exit, Exit::Inconclusive);
+    c.commit(3, DomainState::Brownout, &[L, L]);
+    c.commit(4, DomainState::On, &[H, L]);
+    let check = c.report("core");
+    assert_eq!(check.exit, Exit::Fail);
+    assert_eq!(check.t_s, Some(3e-15));
+}
+
+#[test]
+fn power_journal_rejects_an_effective_latch_in_place_of_the_peer_word() {
+    use zams_cli::map_v4::Clamp;
+    let mut m = monitor();
+    let d = &mut m.domains[0];
+    d.cells.push(Cell::new(
+        "q".into(),
+        0,
+        Some(("en".into(), 1, Clamp::Low)),
+        0,
+        2,
+    ));
+    d.pending = vec![H, L, Z, H];
+    d.commit(0, 0., &[]).unwrap();
+    assert!(m.verify_latches("z", &[Some(L)], &[], &[H]).is_ok());
+    assert!(m.verify_latches("z", &[Some(L)], &[], &[L]).is_err());
+    assert!(m.verify_latches("0", &[Some(L)], &[], &[H]).is_err());
+    assert!(m.verify_latches("z", &[Some(Z)], &[], &[H]).is_err());
+}

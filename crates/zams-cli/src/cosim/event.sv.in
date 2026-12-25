@@ -86,8 +86,7 @@ module zams_cosim_harness;
             @OPEN_DELAY@
             $display("\nZAMS_COSIM %0d", tick);
             $fflush();
-            if ($fscanf(stdin_fd, "%b@READ_FORMAT@", reply@READ_ARGS@) != @READ_COUNT@)
-                $fatal(1, "cosim sense pipe closed");
+            @SENSE_READ@
             strobed_drives = @WATCH@;
             @PRE_CAPTURE@
             @REAL_DELIVER@@REAL_SETTLE@

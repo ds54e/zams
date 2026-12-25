@@ -63,8 +63,7 @@ module zams_cosim_harness;
             `else
             $display("\nZAMS_COSIM %0d", tick);
             $fflush();
-            if ($fscanf(stdin_fd, "%b@READ_FORMAT@", reply@READ_ARGS@) != @READ_COUNT@)
-                $fatal(1, "cosim reply pipe closed");
+            @SENSE_READ@
             `endif
             @PRE_CAPTURE@
             @REAL_DELIVER@@REAL_SETTLE@

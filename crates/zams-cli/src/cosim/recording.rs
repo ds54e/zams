@@ -54,6 +54,9 @@ impl Circuit<'_> {
         let mut changes = events.iter().peekable();
         let mut emit = |time, row_at, values: &[f64]| -> Result<()> {
             while let Some(event) = changes.next_if(|e| e.at <= row_at) {
+                if self.power.isolated(event.slot as usize) {
+                    continue; // Only the effective value at OPEN reaches the peer.
+                }
                 // RNM slots follow the analog senses. Host latches exist only in the row.
                 let mut index = event.slot as usize - self.drives.len();
                 if index >= self.senses.len() {

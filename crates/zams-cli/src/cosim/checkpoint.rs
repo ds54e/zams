@@ -294,15 +294,6 @@ impl Circuit<'_> {
         };
         let mut fields = frame.split(' ');
         let bits = fields.next().ok_or("missing checkpoint DRIVE")?;
-        let matches = if self.drives.is_empty() {
-            bits == "0"
-        } else {
-            bits.chars()
-                .eq(self.drives.iter().rev().map(|bit| digit(bit.unwrap())))
-        };
-        if !matches {
-            return Err("checkpoint drive latch differs from final DRIVE".into());
-        }
         for bit in self.senses.iter_mut().chain(&mut self.host.bits) {
             *bit = logic(&mut input)?;
         }
@@ -389,6 +380,8 @@ impl Circuit<'_> {
         }
         self.power
             .restore(&mut input, tick, tick_fs, &self.scalars.groups)?;
+        self.power
+            .verify_latches(bits, &self.drives, &self.senses, &self.host.bits)?;
         if input.read(&mut [0])? != 0 {
             return Err("extra checkpoint latch bytes".into());
         }

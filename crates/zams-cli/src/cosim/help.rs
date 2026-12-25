@@ -154,11 +154,11 @@ Measurements
   snapshots      MAP v4. Array of {t, probes} under structure with increasing t in
                  seconds. Reports each voltage as the measurement v(node)@t.
   power_domains  MAP v4. Root array of {rail} naming live supply nodes that DUT outputs
-                 cannot drive. Isolation, nonzero hysteresis and four_state exit 3.
+                 cannot drive. Bare rail declarations add no checks.
                  To monitor a rail, set deck parameters using its local name. For vdd
                    .param cosim_power_vdd__v_off=0.4 cosim_power_vdd__v_on=0.8
                    .param cosim_power_vdd__v_rec=0.65 cosim_power_vdd__por_rst_n=-1
-                 Supply all three thresholds in volts. Require v_off < v_on and
+                 Passive monitors require three thresholds in volts, v_off < v_on and
                  v_off <= v_rec <= v_on. Optional fields with the same prefix include
                  ramp_fs and t_min_dwell_fs (default 0), max_brownouts (default count
                  only) and por_PORT for each scalar reset. Use consecutive release
@@ -169,9 +169,36 @@ Measurements
                  Each committed exchange and whole-fs rail snapshot checks the reset.
                  Snapshots use held logic and the same voltage pair. For a non-ground
                  return, probe v(rail,return).
-                 No extra exchanges are scheduled. Use sampled mode or snapshots
+                 Passive checks add no exchanges. Use sampled mode or snapshots
                  to cover dips between events. GHDL and NVC use V4 cmd runners.
                  Expect ON at stop. report_only makes these checks informational.
+                 For active isolation, list scalar crossings on the source rail, e.g.
+                   {"rail":"vdd","four_state":true,"isolation":[
+                     {"port":"data","iso_en":"iso","clamp":0,"dwell_fs":1000},
+                     {"port":"hold","iso_en":"iso","clamp":"latch"}]}
+                 Active-high iso_en selects 0, 1 or the last transparent powered bit.
+                 Optional dwell_fs qualifies both enable edges. A2d crossings need
+                 a2d or host enables. D2a crossings can also use a d2a enable.
+                 For a shared enable use "isolation":"iso" with deck parameters
+                 clamp_PORT=0|1|2 (2 means latch) and optional iso_dwell_fs under
+                 the same cosim_power_vdd__ prefix. A port-only entry {"port":"q"}
+                 is unisolated. With four_state=true, every other scalar d2a
+                 output supplied by this rail is also treated as unisolated.
+                 Before ON, an inactive clamp forces X and fails isolation. Unknown
+                 enables or latch values give X and INCONCLUSIVE. Violations bind
+                 even in report_only. Use four-state scalar top ports on Icarus or
+                 Xezim, or explicit per-bit DPI masks on Verilator. No cmd peers.
+                 Verilator needs sense_four_state plus a read of sense_bval for
+                 each input. Drive each output mask bit from a scalar input
+                 (optionally inverted) or a bit of zams_dpi::sense_bval.
+                 MAP hysteresis_v (V) widens both thresholds outwards by that
+                 amount. Current hysteresis is unsupported. Deck parameter
+                 cosim_power_vdd__dwell_fs qualifies both rail edges. These options
+                 and active crossings default v_rec to v_on. Active crossings sample
+                 at OPEN before DRIVE. Event mode watches rail thresholds and
+                 dwell deadlines at tick resolution, with a sample_ps heartbeat.
+                 Active rail snapshots must align with the tick. Sampled mode
+                 resolves transitions and snapshots on the sample grid or stop.
                  Add cosim_power_vdd__sky130=1 for a binding SKY130 check. Map scalar
                  a2d VPWR/VPB to the rail, VGND/VNB to its return, and d2a power_canary
                  to a direct sky130_fd_sc_ cell output in a flat SV netlist. Use named

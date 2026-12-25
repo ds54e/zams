@@ -3,7 +3,7 @@
 //! `schema_version == 3` rejects the v4 keys `structure.snapshots` and
 //! `power_domains` so a v3 backend never silently ignores forward-dated inputs.
 //! `schema_version == 4` parses both while rejecting unknown keys. The cosim
-//! loader shares the value parsers and capability gate, and owns every other
+//! loader shares the value parsers, checks the selected peer, and owns every other
 //! section of a connection map.
 
 use crate::cosim_config::reader::Json;
@@ -20,13 +20,37 @@ pub struct SnapshotPoint {
     pub probes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clamp {
+    Low,
+    High,
+    Latch,
+}
+
+/// A scalar crossing. Without a cell the crossing is explicitly unisolated.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Crossing {
+    pub port: String,
+    pub iso_en: Option<String>,
+    pub clamp: Option<Clamp>,
+    pub dwell_fs: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PowerDomainDecl {
     pub rail: String,
     pub isolation: Option<String>,
+    pub crossings: Vec<Crossing>,
     pub hysteresis_v: f64,
     pub hysteresis_i: f64,
     pub four_state: bool,
+}
+
+impl PowerDomainDecl {
+    /// An isolation cell can produce X even with a constant clamp.
+    pub fn requires_four_state(&self) -> bool {
+        self.four_state || self.isolation.is_some() || !self.crossings.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -227,15 +251,67 @@ fn parse_structure_v4(
     Ok(StructureV4 { snapshots })
 }
 
+fn parse_crossing(j: &mut Json<'_>) -> Result<Crossing, Box<dyn std::error::Error>> {
+    let (mut port, mut iso_en, mut clamp, mut dwell) = (None, None, None, None);
+    j.object(|key, j| {
+        match key {
+            "port" => port = Some(j.string()?),
+            "iso_en" => iso_en = Some(j.string()?),
+            "clamp" => {
+                let value = if j.rest().starts_with('"') {
+                    j.string()?
+                } else {
+                    j.number()?.to_owned()
+                };
+                clamp = Some(match value.as_str() {
+                    "0" => Clamp::Low,
+                    "1" => Clamp::High,
+                    "latch" => Clamp::Latch,
+                    _ => return Err("clamp requires 0, 1 or latch".into()),
+                });
+            }
+            "dwell_fs" => dwell = Some(j.number()?.parse::<u64>()?),
+            _ => return Err(unknown_key().into()),
+        }
+        Ok(())
+    })?;
+    let port = port.ok_or("missing crossing port")?;
+    if !is_identifier(&port) || iso_en.as_ref().is_some_and(|s| !is_identifier(s)) {
+        return Err("invalid isolation port identifier".into());
+    }
+    if iso_en.is_some() != clamp.is_some() || (iso_en.is_none() && dwell.is_some()) {
+        return Err(
+            "isolation needs both iso_en and clamp, or only port for an unisolated crossing".into(),
+        );
+    }
+    let dwell_fs = dwell.unwrap_or(0);
+    if dwell_fs >= 1 << 53 {
+        return Err("dwell_fs must be below 2^53".into());
+    }
+    Ok(Crossing {
+        port,
+        iso_en,
+        clamp,
+        dwell_fs,
+    })
+}
+
 fn parse_power_domain(j: &mut Json<'_>) -> Result<PowerDomainDecl, Box<dyn std::error::Error>> {
     let mut rail: Option<String> = None;
     let mut isolation: Option<String> = None;
+    let mut crossings = Vec::new();
     let mut hv: Option<f64> = None;
     let mut hi: Option<f64> = None;
     let mut four_state = false;
     j.object(|k, j| {
         match k {
             "rail" => rail = Some(j.string()?),
+            "isolation" if j.rest().starts_with('[') => {
+                crossings = j.array(parse_crossing)?;
+                if crossings.is_empty() {
+                    return Err("empty isolation list".into());
+                }
+            }
             "isolation" => isolation = Some(j.string()?),
             "hysteresis_v" => hv = Some(j.finite()?),
             "hysteresis_i" => hi = Some(j.finite()?),
@@ -264,6 +340,7 @@ fn parse_power_domain(j: &mut Json<'_>) -> Result<PowerDomainDecl, Box<dyn std::
     Ok(PowerDomainDecl {
         rail,
         isolation,
+        crossings,
         hysteresis_v: hv,
         hysteresis_i: hi,
         four_state,
@@ -309,7 +386,12 @@ pub fn check_backend_capabilities(schema: &MapV4, caps: &Capabilities) -> Option
     if !schema.structure.snapshots.is_empty() && !caps.snapshots {
         return Some(REASON_BACKEND_UNSUPPORTED);
     }
-    if schema.power_domains.iter().any(|d| d.four_state) && !caps.four_state_power {
+    if schema
+        .power_domains
+        .iter()
+        .any(PowerDomainDecl::requires_four_state)
+        && !caps.four_state_power
+    {
         return Some(REASON_BACKEND_LACKS_4STATE_POWER);
     }
     None

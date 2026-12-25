@@ -12,8 +12,23 @@ mod layout;
 mod verilator;
 #[path = "support/wave_a.rs"]
 mod wave_a;
+#[path = "support/xezim.rs"]
+mod xezim;
+
+fn xezim_program() -> Option<&'static std::path::Path> {
+    static BIN: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    BIN.get_or_init(xezim::binary).as_deref()
+}
+
+fn installed(program: &str) -> bool {
+    if program == "xezim" {
+        xezim_program().is_some()
+    } else {
+        wave_a::installed(program)
+    }
+}
+
 use wave_a::{
-    installed,
     json::{self, Json},
     Bench,
 };
@@ -56,6 +71,13 @@ fn check<'a>(doc: &'a Json, kind: &str) -> &'a Json {
 
 fn run(b: &Bench, backend: &str, flags: &[&str], code: i32) -> String {
     let peer = match backend {
+        "xezim" => vec![
+            "dut.sv",
+            "--digital-backend",
+            "xezim",
+            "--digital-bin",
+            xezim_program().unwrap().to_str().unwrap(),
+        ],
         "ghdl" | "nvc" => vec![
             "--sv",
             "peer.vhd",
@@ -1268,4 +1290,29 @@ fn rail_voltage_uses_the_named_return_and_rejects_ambiguous_pairs() {
     );
     let doc = sampled(&b, &[], 0);
     assert_eq!(check(&doc, "brownout")["t_s"].number(), 5e-12);
+}
+
+#[test]
+fn sky130_rejects_opaque_legacy_sv_wrapper_before_launch() {
+    let b = gates();
+    let out = b.run(
+        &[
+            "cosim",
+            "d.sp",
+            "dut.sv",
+            "--connect",
+            "map.json",
+            "--top",
+            "dut",
+            "--sv-backend",
+            "cmd",
+            "--sv-bin",
+            "./must-not-run",
+            "--json",
+        ],
+        3,
+    );
+    let doc = String::from_utf8(out.stdout).unwrap();
+    assert!(doc.contains("SKY130 gate-level bindings unproven"), "{doc}");
+    assert!(!b.0.join("cosim.xwf2").exists());
 }

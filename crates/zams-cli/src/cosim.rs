@@ -287,6 +287,27 @@ fn harness(
     map.connect_host(&mut connections, &mut checks);
     let a = map.input_width();
     let mut decl = String::new();
+    // Xezim 0.11.6 stops scanning %b at X/Z and leaves the rest of the
+    // word in the pipe. Decode the four-state token before publishing it.
+    let sense_read = if a != 0
+        && template.contains("@SENSE_READ@")
+        && map.power_domains.iter().any(|d| d.requires_four_state())
+    {
+        writeln!(decl, "reg [{}:0] sense_text; integer sense_i;", a * 8 - 1).unwrap();
+        r#"if ($fscanf(stdin_fd, "%s@READ_FORMAT@", sense_text@READ_ARGS@) != @READ_COUNT@)
+                $fatal(1, "cosim sense pipe closed");
+            for (sense_i = 0; sense_i <= @SENSE_MSB@; sense_i = sense_i + 1)
+                case (sense_text[8*sense_i +: 8])
+                    "0": reply[sense_i] = 1'b0;
+                    "1": reply[sense_i] = 1'b1;
+                    "x": reply[sense_i] = 1'bx;
+                    "z": reply[sense_i] = 1'bz;
+                    default: $fatal(1, "invalid four-state sense");
+                endcase"#
+    } else {
+        r#"if ($fscanf(stdin_fd, "%b@READ_FORMAT@", reply@READ_ARGS@) != @READ_COUNT@)
+                $fatal(1, "cosim sense pipe closed");"#
+    };
     let mut drive_args = String::new();
     let mut watched_signals = Vec::new();
     let mut read_args = String::new();
@@ -499,6 +520,7 @@ fn harness(
             if map.capture.is_some() { " %b %b" } else { "" },
         )
         .replace("@ADC_ARGS@", &adc_args)
+        .replace("@SENSE_READ@", sense_read)
         .replace("@READ_FORMAT@", &" %h".repeat(map.a2d_real.len()))
         .replace("@READ_ARGS@", &read_args)
         .replace("@READ_COUNT@", &(1 + map.a2d_real.len()).to_string())
@@ -803,8 +825,11 @@ impl<'a> Circuit<'a> {
             groups[group].guards.push(guard);
         }
         let host = stim::Host::new(&map.host, &mut labels);
-        let power =
-            power::Monitor::bind(map, &groups, &labels, &pads).map_err(crate::outcome::input)?;
+        let mut power = power::Monitor::bind(map, &groups, &labels, &pads, |s| parameters[s].1)
+            .map_err(crate::outcome::input)?;
+        if mode == Mode::Event {
+            power.watch_rails(&mut groups, pads.len() + real_ports.len())?;
+        }
         let mut scalars = ScalarSink {
             max_steps: vec![0.; groups.len()],
             timing: map
@@ -994,6 +1019,9 @@ impl<'a> Circuit<'a> {
                 TrialCircuitError(detail)
             })?;
             for guard in sim.boundary_guards() {
+                if power.guard(guard.slot) {
+                    continue;
+                }
                 senses[guard.slot as usize - n] =
                     transfers[guard.slot as usize].apply(guard.state());
             }
@@ -1122,12 +1150,18 @@ impl<'a> Circuit<'a> {
 
     fn observe(&mut self, events: &[AmsBoundaryEvent], log: &mut EventLog) -> Result<()> {
         for e in events {
+            if self.power.guard(e.slot) {
+                continue;
+            }
             let slot = e.slot as usize;
             if let AmsValue::Norton { j, .. } = e.drive.value {
                 self.rnm.observe(slot, j, e.at, log)?;
                 continue;
             }
             let bit = self.transfers[slot].apply(Logic::from_value(&e.drive.value)?);
+            if self.power.receive(slot, bit) {
+                continue;
+            }
             self.senses[slot - self.drives.len()] = bit;
             log.event(e.at, "a2d", &self.labels[slot], bit)?;
         }
@@ -1142,6 +1176,11 @@ impl<'a> Circuit<'a> {
             self.generation,
             &self.producers,
         )?;
+        let before = events.len();
+        events.retain(|e| !self.power.guard(e.slot));
+        // A falling edge exactly on v_off still retains ON. Sample again
+        // one quantum later to distinguish a crossing from a mere touch.
+        self.power.edge = before != events.len();
         order_publications(&mut events);
         Ok(events)
     }
@@ -1204,7 +1243,8 @@ impl<'a> Circuit<'a> {
         } else {
             bits
         };
-        let mut changes = drive_changes(&mut self.drives, bits)?;
+        let effective = self.power.drive(bits, &self.senses, &self.host.bits)?;
+        let mut changes = drive_changes(&mut self.drives, &effective)?;
         for change in &mut changes {
             let slot = change.slot as usize;
             let bit = self.drives[slot].unwrap();
@@ -1257,9 +1297,9 @@ impl<'a> Circuit<'a> {
             .map(|pin| (activity[pin.pad], self.senses[pin.receiver.sense]))
             .collect();
         let mut events = self.settle_islands(at, &changes)?;
-        if !changes.is_empty() && self.noisy {
-            // The shortened analog step can discover a crossing while replaying
-            // the incoming interval. The peer first observes this correction at
+        if !changes.is_empty() && (self.noisy || self.power.watches_rails()) {
+            // The shortened analog step can rediscover a rail or receiver
+            // crossing during replay. The peer first observes this correction at
             // settlement. Apply it before the instantaneous drive response.
             let replayed = self.bridge.drain_settled(at)?;
             if !replayed.is_empty() {
@@ -1276,7 +1316,7 @@ impl<'a> Circuit<'a> {
             check.wire(tick, &self.drives, &self.senses);
         }
         self.power.wire(&self.drives, &self.senses, &self.host.bits);
-        let deliver_next = !events.is_empty();
+        let deliver_next = self.power.edge || !events.is_empty();
         self.observe(&events, log)?;
         Ok(Settlement {
             deliver_next,
@@ -1351,6 +1391,10 @@ impl<'a> Circuit<'a> {
         cause: Cause,
         private: Option<(u64, usize)>,
     ) -> Result<Grant> {
+        let (limit, cause) = match self.power.deadline(self.sealed.0, self.quantum) {
+            Some(due) if due < limit => (due, Cause::Sample),
+            _ => (limit, cause),
+        };
         let solver = self.bridge.solver();
         let mut cap = limit.min(SvTick(self.sealed.0.saturating_add(self.reservation_ticks)));
         let depth = self.bridge.solver().speculation_depth();
@@ -2889,7 +2933,16 @@ impl Session {
             let mut circuit = Circuit::new(inputs, map, stop, mode, quantum, named_islands, flags)?;
             circuit
                 .power
-                .bind_snapshots(&self.snapshots, &circuit.scalars.groups)
+                .bind_snapshots(
+                    &self.snapshots,
+                    &circuit.scalars.groups,
+                    if mode == Mode::Sampled {
+                        self.period.saturating_mul(quantum.fs())
+                    } else {
+                        quantum.fs()
+                    },
+                    self.stop_fs(),
+                )
                 .map_err(crate::outcome::input)?;
             Ok(circuit)
         };
@@ -2908,6 +2961,16 @@ impl Session {
             None
         };
         let mut circuit = start(inputs)?;
+        if circuit.power.needs_proof() {
+            if let Some(includes) = includes {
+                if map.controller.is_none() {
+                    self.inspect_sv(flags, includes)?;
+                }
+                circuit
+                    .power
+                    .check_peer(map, flags.contains_key("--held-drive"))?;
+            }
+        }
         stim::bind(self, flags, replay.as_ref(), &mut circuit, floor.as_mut())?;
         Ok(Trial {
             count_phases: flags.contains_key("--phase-counters"),
@@ -2989,6 +3052,9 @@ fn exchange(
             log.append(&format!("#tick_fs={}\n", quantum.fs()))?;
         }
         for (i, &bit) in circuit.senses.iter().enumerate() {
+            if circuit.power.receive(circuit.drives.len() + i, bit) {
+                continue;
+            }
             log.event(
                 PhysTime(0),
                 "a2d",
@@ -3456,6 +3522,14 @@ fn exchange(
             interval = row.map(|row| (row, events));
             profile.switch(Phase::SvWaitIo);
             circuit.host.open(tick, &mut log)?;
+            circuit.power.open(
+                circuit.bridge.solver(),
+                SvTick(tick),
+                quantum,
+                &mut circuit.senses,
+                &circuit.host.bits,
+                &mut log,
+            )?;
             circuit.sense_bits(&mut answer)?;
             circuit.rnm.latch_drift(None);
             if external {

@@ -828,7 +828,7 @@ pub(crate) struct Map {
     pub(super) a2d_real: Vec<RealSense>,
     pub(super) declared_rails: Vec<[Option<String>; 2]>,
     // Only the root MAP v4 declarations opt a supply into power checks.
-    pub(super) power_domains: Vec<String>,
+    pub(super) power_domains: Vec<zams_cli::map_v4::PowerDomainDecl>,
     pub(super) sample_ps: u64,
     pub(super) probes: Vec<String>,
     pub(super) jitter: Option<super::jitter::Request>,
@@ -1195,7 +1195,7 @@ impl Map {
                     map.declared_rails.extend(
                         map.power_domains
                             .iter()
-                            .map(|name| [Some(name.clone()), None]),
+                            .map(|d| [Some(d.rail.clone()), None]),
                     );
                 }
                 "probes" => map.probes = j.array(|j| j.string())?,

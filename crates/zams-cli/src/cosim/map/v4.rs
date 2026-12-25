@@ -10,13 +10,7 @@ use crate::{
 };
 use std::collections::{BTreeSet, HashSet};
 use zams_cli::map_v4::{
-    self, Capabilities, MapV4, SnapshotPoint, StructureV4, REASON_BACKEND_UNSUPPORTED,
-    REASON_MAP_INVALID,
-};
-
-const CAPABILITIES: Capabilities = Capabilities {
-    snapshots: true,
-    four_state_power: false,
+    self, PowerDomainDecl, SnapshotPoint, REASON_BACKEND_UNSUPPORTED, REASON_MAP_INVALID,
 };
 
 // A failed reader keeps the pointer of the offending value.
@@ -50,31 +44,14 @@ pub(super) fn snapshots(j: &mut Json<'_>) -> Result<Vec<SnapshotPoint>> {
     Ok(points)
 }
 
-pub(super) fn power_domains(j: &mut Json<'_>) -> Result<Vec<String>> {
-    let power_domains = read(j, "/power_domains", map_v4::parse_power_domains)?;
-    let map = MapV4 {
-        schema_version: 4,
-        structure: StructureV4::default(),
-        power_domains,
-    };
-    if let Some(reason) = map_v4::check_backend_capabilities(&map, &CAPABILITIES) {
-        return Err(crate::outcome::input(format!(
-            "{reason}: /power_domains: cosim has no four_state supply model"
-        )));
-    }
+pub(super) fn power_domains(j: &mut Json<'_>) -> Result<Vec<PowerDomainDecl>> {
+    let domains = read(j, "/power_domains", map_v4::parse_power_domains)?;
     let mut seen = BTreeSet::new();
-    let mut rails = Vec::new();
-    for (i, domain) in map.power_domains.into_iter().enumerate() {
-        for (field, used) in [
-            ("isolation", domain.isolation.is_some()),
-            ("hysteresis_v", domain.hysteresis_v != 0.),
-            ("hysteresis_i", domain.hysteresis_i != 0.),
-        ] {
-            if used {
-                return Err(crate::outcome::input(format!(
-                    "{REASON_BACKEND_UNSUPPORTED}: /power_domains/{i}/{field}: cosim cannot simulate this setting"
-                )));
-            }
+    for (i, domain) in domains.iter().enumerate() {
+        if domain.hysteresis_i != 0. {
+            return Err(crate::outcome::input(format!(
+                "{REASON_BACKEND_UNSUPPORTED}: /power_domains/{i}/hysteresis_i: a voltage rail has no current comparator"
+            )));
         }
         if !seen.insert(domain.rail.to_ascii_lowercase()) {
             return Err(invalid(format!(
@@ -82,9 +59,8 @@ pub(super) fn power_domains(j: &mut Json<'_>) -> Result<Vec<String>> {
                 domain.rail
             )));
         }
-        rails.push(domain.rail);
     }
-    Ok(rails)
+    Ok(domains)
 }
 
 impl Map {
@@ -339,21 +315,21 @@ mod tests {
             ),
             (
                 "",
-                r#","power_domains":[{"rail":"v","four_state":true}]"#,
-                "BACKEND_LACKS_4STATE_POWER",
-                "/power_domains",
+                r#","power_domains":[{"rail":"v","isolation":[{"port":"q","clamp":"bad"}]}]"#,
+                "MAP_INVALID",
+                "/power_domains/0/isolation/0/clamp",
             ),
             (
                 "",
-                r#","power_domains":[{"rail":"v","isolation":"iso"}]"#,
-                "BACKEND_UNSUPPORTED",
-                "/power_domains/0/isolation",
+                r#","power_domains":[{"rail":"v","isolation":[{"port":"q","enable":"iso"}]}]"#,
+                "MAP_UNKNOWN_KEY",
+                "/power_domains/0/isolation/0/enable",
             ),
             (
                 "",
-                r#","power_domains":[{"rail":"v","hysteresis_v":0.1}]"#,
+                r#","power_domains":[{"rail":"v","hysteresis_i":0.1}]"#,
                 "BACKEND_UNSUPPORTED",
-                "/power_domains/0/hysteresis_v",
+                "/power_domains/0/hysteresis_i",
             ),
         ] {
             let e = error(4, structure, roots);

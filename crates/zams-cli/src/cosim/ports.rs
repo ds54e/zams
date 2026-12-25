@@ -6,6 +6,7 @@ pub(crate) mod inventory;
 mod legacy;
 pub(super) use electrical::electrical;
 mod lower;
+mod power;
 mod sky130;
 use super::{read_sv, Backend, DigitalBackend, Map, Result};
 use hierarchy::check_ports;
@@ -1231,6 +1232,7 @@ pub(super) struct Sky130 {
 }
 
 pub(super) struct Validated {
+    pub power: Option<power::PowerPorts>,
     pub sky130: Option<std::result::Result<Sky130, String>>,
     pub ranges: BTreeMap<String, (i128, i128)>,
     pub check_timescales: Vec<String>,
@@ -1396,11 +1398,23 @@ pub(super) fn validate(
             }
             let mut validated = validate_ports(inputs, words, confirm_scales, top, map)?;
             hierarchy::observe(words, top, &map.rtl, &mut validated.real)?;
+            if map.power_domains.iter().any(|d| d.requires_four_state())
+                && !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_)))
+            {
+                validated.power = Some(
+                    power::PowerPorts::inspect(words, top, map, backend).map_err(|e| {
+                        crate::outcome::input(format!("BACKEND_LACKS_4STATE_POWER: {e}"))
+                    })?,
+                );
+            }
             if let Some(index) = map
                 .d2a
                 .iter()
                 .position(|p| p.name == super::power::CANARY)
-                .filter(|_| !map.power_domains.is_empty())
+                .filter(|_| {
+                    !map.power_domains.is_empty()
+                        && !matches!(backend, Backend::Sv(DigitalBackend::Cmd(_)))
+                })
             {
                 let mask = matches!(backend, Backend::Verilator(_))
                     .then(|| (super::width(&map.d2a), super::width(&map.d2a[..index])));
@@ -1519,6 +1533,7 @@ fn validate_ports(
     }
     Ok(Validated {
         sky130: None,
+        power: None,
         ranges,
         check_timescales: delayed.into_iter().map(str::to_owned).collect(),
         lowered,

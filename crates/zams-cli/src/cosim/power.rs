@@ -1,8 +1,10 @@
-//! Passive power checks. DRIVE stages the bits actually exchanged, before
-//! settlement can publish a correction for the next OPEN. Only a successful
-//! seal advances the FSM, never a speculative step, rollback or renewal.
+//! Passive monitors use sealed voltages. Active crossings sample at public
+//! OPEN, before the peer can react, and commit the exchanged bits at seal.
+//! Speculative analog steps and private renewals never clock a power domain.
 mod bind;
 mod checkpoint;
+mod isolation;
+use isolation::{Cell, Filter};
 #[cfg(test)]
 mod tests;
 
@@ -124,6 +126,11 @@ struct Domain {
     snapshots: VecDeque<(u64, usize)>,
     pending: Vec<Logic>,
     held: Vec<Logic>,
+    cells: Vec<Cell>,
+    dwell: u64,
+    filter: Filter,
+    opened: Option<(u64, f64)>,
+    watch: bool,
 }
 
 impl Domain {
@@ -159,10 +166,16 @@ impl Domain {
             snapshots: VecDeque::new(),
             pending: vec![Logic::X; bits],
             held: vec![Logic::X; bits],
+            cells: Vec::new(),
+            dwell: 0,
+            filter: Filter::default(),
+            opened: None,
+            watch: false,
         })
     }
 
-    fn tick(&mut self, now: u64, v: f64, boundary: bool) -> Result<()> {
+    fn advance(&mut self, now: u64, v: f64) -> Result<()> {
+        let v = self.filter.voltage(now, v, &self.cfg, self.dwell);
         let events = self.fsm.tick(now, &[v]).map_err(|e| {
             crate::outcome::execution(format!(
                 "power rail {} at {now} fs: {}",
@@ -197,6 +210,21 @@ impl Domain {
                 }
                 Action::Clamp(..) => return Err("unsupported power FSM clamp".into()),
             }
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self, now: u64, v: f64, boundary: bool) -> Result<()> {
+        if let Some((at, sampled)) = self.opened.take() {
+            if at != now || sampled.to_bits() != v.to_bits() {
+                return Err("unmatched power OPEN at seal".into());
+            }
+        } else {
+            // Passive observations and journal replay have no live OPEN.
+            self.advance(now, v)?;
+        }
+        for cell in &mut self.cells {
+            cell.commit(now, self.state, &self.held);
         }
         for (i, (r, &bit)) in self.resets.iter_mut().zip(&self.held).enumerate() {
             let released = i < self.released;
@@ -270,6 +298,7 @@ impl Domain {
         count.max = self.limit.map(|n| n as f64);
         count.t_s = self.exceeded.or(self.first_brownout).map(seconds);
         checks.push(count);
+        checks.extend(self.cells.iter().map(|c| c.report(&self.rail)));
         for r in &self.resets {
             let mut check = Check::new(&r.name, "power_reset", Exit::Ok);
             check.binding = !report_only;
@@ -317,6 +346,12 @@ impl Fault {
 pub(super) struct Monitor {
     domains: Vec<Domain>,
     journal: Option<Vec<u8>>,
+    drives: usize,
+    grid_ps: Option<u64>,
+    guard_slots: std::ops::Range<usize>,
+    pub edge: bool,
+    has_cells: bool,
+    raw_senses: std::collections::BTreeMap<usize, Logic>,
 }
 
 impl Monitor {
@@ -324,8 +359,55 @@ impl Monitor {
         !self.domains.is_empty()
     }
 
+    pub fn watches_rails(&self) -> bool {
+        self.grid_ps.is_some()
+    }
+
+    pub fn needs_proof(&self) -> bool {
+        self.has_cells || self.domains.iter().any(|d| d.canary.is_some())
+    }
+
+    pub fn guard(&self, slot: u32) -> bool {
+        self.guard_slots.contains(&(slot as usize))
+    }
+
+    pub fn deadline(&self, tick: u64, quantum: Tick) -> Option<SvTick> {
+        // A quiet digital design need not have a receiver on the rail.
+        // Poll on the MAP grid and wake on the first visible dwell deadline.
+        let period = self.grid_ps? * quantum.per_ps();
+        let mut next = (tick - tick % period).saturating_add(period);
+        for d in &self.domains {
+            let mut due = d.filter.deadline(d.dwell);
+            if !d.cells.is_empty() {
+                if let Some((at, _)) = d.snapshots.front() {
+                    due = due.min(*at);
+                }
+                for cell in &d.cells {
+                    due = due.min(cell.deadline());
+                }
+            }
+            next = next.min(due.div_ceil(quantum.fs()));
+        }
+        Some(SvTick(next))
+    }
+
     pub fn check_peer(&self, map: &super::Map, held: bool) -> Result<()> {
         for domain in &self.domains {
+            if !domain.cells.is_empty() {
+                if held {
+                    return Err(crate::outcome::input(
+                        "isolation requires live exchanges after restore",
+                    ));
+                }
+                let proof = map.design.get().and_then(|d| d.ports.power.as_ref())
+                    .ok_or_else(|| crate::outcome::input("BACKEND_LACKS_4STATE_POWER: opaque peer cannot prove four-state isolation"))?;
+                for cell in &domain.cells {
+                    proof.check(&cell.name, cell.slot, self.drives)?;
+                    if let Some((name, slot, _)) = &cell.enable {
+                        proof.check(name, *slot, self.drives)?;
+                    }
+                }
+            }
             let Some(canary) = &domain.canary else {
                 continue;
             };
@@ -394,6 +476,9 @@ impl Monitor {
         let now = tick.femtoseconds(quantum.fs())?;
         let at = PhysTime::at(tick);
         self.commit_frame(now, readings, |d| {
+            if !d.cells.is_empty() {
+                return Ok(d.opened.ok_or("missing live power OPEN")?.1);
+            }
             let [dd, ss] = d.pair;
             Ok(solver.group_voltage_at(d.group, at, dd)?
                 - solver.group_voltage_at(d.group, at, ss)?)

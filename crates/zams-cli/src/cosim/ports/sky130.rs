@@ -16,7 +16,7 @@ fn protected(word: &str, mask: Option<&str>) -> bool {
     PINS.contains(&name) || name == CANARY || mask == Some(name)
 }
 
-fn fields(mut words: Words<'_>) -> impl Iterator<Item = Words<'_>> {
+pub(super) fn fields(mut words: Words<'_>) -> impl Iterator<Item = Words<'_>> {
     std::iter::from_fn(move || {
         if words.is_empty() {
             return None;
@@ -79,7 +79,7 @@ fn mask_net<'a>(body: Words<'a>, width: usize, slot: usize) -> Result<&'a str> {
     }
 }
 
-fn terminals(decl: Words<'_>, name: &str, top: bool) -> Result<Ports> {
+pub(super) fn port_types(decl: Words<'_>, name: &str) -> Result<Ports> {
     // An external name in a non-ANSI .port(internal) declaration need not
     // refer to the same net as a matching identifier in the body.
     let (_, header, body) = module_parts(decl)?;
@@ -106,6 +106,11 @@ fn terminals(decl: Words<'_>, name: &str, top: bool) -> Result<Ports> {
             }
         }
     }
+    Ok(ports)
+}
+
+fn terminals(decl: Words<'_>, name: &str, top: bool) -> Result<Ports> {
+    let ports = port_types(decl, name)?;
     for pin in PINS {
         if !ports.get(pin).is_some_and(|p| {
             scalar(p)

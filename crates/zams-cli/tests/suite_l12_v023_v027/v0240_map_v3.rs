@@ -231,6 +231,14 @@ fn map_v4_errors_exit_with_a_reason() {
         (v4("", r#","power_domains":[{"rail":"q"}]"#), "supply rail"),
         (
             v4("", r#","power_domains":[{"rail":"vdd","four_state":true}]"#),
+            "power rail vdd requires v_off",
+        ),
+        // With a fixed pad supply the declared rail owns no crossings.
+        (
+            v4(
+                r#""settings":{"vdd":1},"#,
+                r#","power_domains":[{"rail":"vdd","four_state":true}]"#,
+            ),
             "BACKEND_LACKS_4STATE_POWER",
         ),
     ] {
