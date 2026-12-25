@@ -7,7 +7,7 @@ directory. LICENSE collects the model terms (including the BSIM3v3 license).
 NOTICE records the exact upstream builds, attributions and Si2 CMC notice.
 
     python3 scripts/build_osdi_archive.py --input-dir staged --output-dir dist \
-        --version v0.39.0 --target linux-x86_64 --verify-reproducible
+        --version v0.40.0 --target linux-x86_64 --verify-reproducible
     python3 scripts/build_osdi_archive.py --check-bundle dist/*.tar.gz
 
 The verifier checks the contents without extracting or loading native code.
@@ -216,7 +216,7 @@ def main():
     parser.add_argument("--input-dir", type=Path)
     parser.add_argument("--second-builder", type=Path, help="independent compilation to compare before packaging")
     parser.add_argument("--output-dir", type=Path, default=Path("dist"))
-    parser.add_argument("--version", default="v0.39.0")
+    parser.add_argument("--version", default="v0.40.0")
     parser.add_argument("--target", help="release platform, e.g. linux-x86_64 or linux-aarch64")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--verify-reproducible", action="store_true", help="repeat deterministic packaging")

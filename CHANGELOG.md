@@ -2,6 +2,14 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.40.0] - 2026-12-26
+
+- **SKY130 11-bit SAR ADC.** For [five conversions](docs/benchmarks.md#v0400-sky130-11-bit-sar-adc) with 8 threads per simulator, Full-RC `mx` took 26.77 s (20.37× ngspice-47 KLU) and `ax` took 63.69 s (8.56×). C-only took 18.15 s (19.81×) and 44.90 s (8.01×), respectively. Both presets matched 5/5 codes on each extraction. All four trajectories match v0.39.0 at 0 ULP.
+- **Transient solver.** Portable BSIM4 batches use worker-local parameter caches and runtime AVX2 or AVX-512 dispatch for device loads and TRAL interpolation. Reduced Newton streams passive histories, screens short rows and batches four LDL columns. Certified `mx` latency now covers GF180MCU and other supported planar BSIM4 models.
+- **Co-simulation.** [Frozen AC and Tian stability](docs/cosim-checks.md#frozen-ac-and-loop-stability) use the settled analog state and digital drives at committed exchanges. [MAP v4](docs/cosim-checks.md#map-v4) adds rail hysteresis, isolation clamps, four-state `X` propagation and CKP4 replay of isolation state.
+- **Design studies.** [`zams study center`](docs/schemas.md#deck-driven-centering) verifies candidate parameters against deck corners. The divider example gains 168.75 mV of margin. Sharing execution tapes and symbolic LU plans sped up PVT and Monte Carlo sweeps by 1.5×–5.0× at 0 ULP.
+- **Solver and verification.** Pipelined Parareal clock windows reached 6.86× scaling from 1 to 20 workers and 3.28× versus serial stepping. The release includes a width-generic Rust BSIM4 reference, deterministic AMG-PCG, passivity-certified RC model export and accuracy tests for 6T SRAM, a transistor PLL, a 32-island grid and FastSPICE traps. See the [release notes](.github/release-notes/v0.40.0.md) for test conditions and scope.
+
 ## [0.39.0] - 2026-12-26
 
 - **SKY130 11-bit SAR ADC.** Fewer ringing retries and less work per transient step cut `mx` wall time by 6.7% on Full-RC (28.02 s, 19.46× ngspice-47) and 6.4% on C-only (18.35 s, 19.60×). Waveform RMSE fell by 11% and 16%, respectively. Both `ax` trajectories match v0.38.0 at 0 ULP. See the [five-conversion results](docs/benchmarks.md#v0390-sky130-11-bit-sar-adc).

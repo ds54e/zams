@@ -151,26 +151,31 @@ v0.38.0. See the [release notes](../.github/release-notes/v0.39.0.md).
 - [RFIC studies](schemas.md#rfic-study-plans) grade two-port and power amplifier tests across corners.
 - [Frozen-state loop stability](schemas.md#frozen-state-loop-stability) checks Tian margins and closed-loop poles at settled transient times.
 
-## v0.40.0
+## Release v0.40.0
 
-The next step is to evaluate live integration of three experimental solver
-features. Clock windows can capture restart state without modifying the
-running solver. An exact Newton correction checks each surrogate prediction.
-Nine-node BSIM4 devices can share one dormancy decision across internal
-and terminal rows. Integration depends on the [accuracy and timing checks](#under-evaluation).
+The [five-conversion SAR ADC measurements](benchmarks.md#v0400-sky130-11-bit-sar-adc)
+show 20.37× for Full-RC `mx` and 8.56× for Full-RC `ax` against ngspice-47
+KLU. All four trajectories match v0.39.0 at 0 ULP. See the
+[release notes](../.github/release-notes/v0.40.0.md) for the separate
+solver benchmarks and accuracy tests.
 
-## Other planned work
+Track 2, the mixed-signal and verification roadmap, is complete.
 
-Solver and design workflow priorities include the following.
+- Co-simulation checks [rail hysteresis and isolation](cosim-checks.md#map-v4) and measures [AC and Tian stability](cosim-checks.md#frozen-ac-and-loop-stability) at settled exchanges.
+- [Deck-driven centering](schemas.md#deck-driven-centering) verifies design margins across corners. Compatible PVT and Monte Carlo points share execution tapes and symbolic LU plans.
+- Passive RC models support certified `jω` export. The solver includes deterministic AMG-PCG for grounded RC blocks. The [accuracy suite](../crates/zams-solve/tests/v0430_commercial_bench_suite.rs) covers SRAM, PLLs, distributed power grids and FastSPICE traps.
 
-1. Share immutable `k`-cache entries across clock windows.
-2. Run multi-conversion ADC transients in parallel.
-3. Model isolation, hysteresis and four-state supplies in co-simulation.
-4. Extend certified dormancy to inactive blocks.
-5. Add AC and `stb` snapshots to co-simulation.
-6. Share execution tapes across corners and Monte Carlo trials.
-7. Support deck-driven centering.
-8. Evaluate demand-gated `jω` reduction, ROM export and iterative AMG-PCG.
+Solver work adds portable BSIM4 SIMD, a width-generic Rust reference,
+certified TRAL on planar PDKs and faster passive assembly. The
+[Parareal window solver](../crates/zams-solve/src/window.rs) verifies
+restarts in clock order and falls back to serial execution when necessary.
+
+## v0.41.0
+
+Scope remains open. Priorities include sharing immutable `k`-cache entries
+across clock windows, testing parallel windows on larger extracted ADCs
+and evaluating surrogate predictions and dormancy on live circuits.
+Default enablement depends on the [accuracy and timing checks](#under-evaluation).
 
 ## Under evaluation
 

@@ -129,6 +129,47 @@ The 4,096 confirmation trials use a separate seed. A result requires
 WCC maximizes the signed margin on the requested sphere. A successful WCC
 status means the search passed its audit. Inspect the metric against its spec.
 
+## Deck-driven centering
+
+Use `zams study center` to maximize the worst signed margin across corners.
+This divider needs 0.42–0.58 V at the output as the supply varies.
+
+```sh
+cat > center.sp <<'SPICE'
+Adjustable divider
+.param rt=2200 vb=1
+Vdd in 0 {vb+1m*(temper-27)}
+Rhigh in y {rt}
+Rlow y 0 1k
+.op
+.end
+SPICE
+cat > targets.json <<'JSON'
+{"deck":"center.sp","analysis":"op","threads":4,
+ "corners":[{"name":"cold","temp_c":-40,"params":{"vb":0.967}},
+            {"name":"tt","temp_c":27},
+            {"name":"warm","temp_c":75,"params":{"vb":1.002}},
+            {"name":"hot","temp_c":125,"params":{"vb":1.002}}],
+ "specs":[{"metric":"v(y)","min":0.42,"max":0.58}]}
+JSON
+cat > plan.json <<'JSON'
+{"schema":"zams.center/1","design_axes":["rt"],"initial":[2200],
+ "bounds":[[500,2500]],"grid_step":[0],"radius":0.25,"radius_min":0.00001,
+ "max_steps":64,"max_evals":512,
+ "surfaces":[{"spec_name":"deck:targets.json","surface_id":0,"beta":0,"gradient":[0]}]}
+JSON
+zams study center plan.json --json
+```
+
+Read `summary.center.center`. The verified `final` resistance is 1 kΩ.
+The worst margin rises from −138.75 mV to +30 mV. Inspect `trace` for
+rejected steps. Each corner solve counts against `max_evals`.
+
+Resolve the targets file relative to the plan and the deck relative to
+the targets file. Use one `deck:` surface with a zero for each axis in
+`gradient`. Choose `op`, `dc`, `ac` or `tran` and set `min`, `max` or both
+on a final probe or `.meas` result.
+
 ## Sequential joint yield
 
 ```sh

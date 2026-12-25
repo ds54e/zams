@@ -62,9 +62,9 @@ Initial DC Norton coefficients must match within `1e-15 + 1e-12 * max(abs(declar
 
 ## Pin map
 
-`zams cosim --connect pins.json` reads one JSON object. Run `zams cosim --help map` for port arrays and [check the parser](../crates/zams-cli/src/cosim/map.rs) for version rules. Map version, runner protocol and [check manifest](cli.md#check-manifest-v2) are independent.
+`zams cosim --connect pins.json` reads one JSON object. See `zams cosim --help map` and the [parser](../crates/zams-cli/src/cosim/map.rs). Map version, runner protocol and [check manifest](cli.md#check-manifest-v2) are independent.
 
-See [field locations](cosim-checks.md#map-migration). Only v4 allows root `power_domains`.
+See [fields](cosim-checks.md#map-migration) and [AC and stability](cosim-checks.md#frozen-ac-and-loop-stability). Root `power_domains` requires v4.
 
 | Field | Contract |
 | --- | --- |
@@ -396,9 +396,9 @@ Verilator separately.
 In GitHub Actions, opt in to install companion runners with the CLI.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.39.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.40.0
   with:
-    version: v0.39.0
+    version: v0.40.0
     cosim-runners: 'true'
 ```
 

@@ -125,6 +125,73 @@ Invalid maps give exit 3 with one of these codes.
 | `BACKEND_UNSUPPORTED` | Nonzero current hysteresis (`hysteresis_i`) on a voltage rail |
 | `BACKEND_LACKS_4STATE_POWER` | No crossing for a four-state rail or missing four-state transport on a required port |
 
+## Frozen AC and loop stability
+
+Use `cosim --actimes` and `--stbtimes` together or separately to measure
+the circuit at committed exchanges. This three-pole amplifier changes
+feedback at 10 ns. The two sweeps capture the settled states on either
+side of the change. Use Icarus, Xezim or Verilator.
+
+```sh
+cat > amp.sp <<'SPICE'
+Digitally trimmed amplifier
+Vdd vdd 0 1
+Rbias code 0 1meg
+Cpad code 0 50f
+.model trim sw(ron=500 roff=1e12 vt=0.5 vh=0.1)
+Sload p 0 code 0 trim
+Iref 0 p dc 0 ac 1m
+Vprobe p n 0
+Rp p 0 1k
+Rn n 0 1k
+Gx 0 x n 0 1m
+Rx x 0 1k
+Cx x 0 1p
+Gy 0 y x 0 1m
+Ry y 0 1k
+Cy y 0 1p
+Gz 0 z y 0 1m
+Rz z 0 1k
+Cz z 0 1p
+Greturn p 0 z 0 8m
+.tran 50p 20n
+.stb Vprobe dec 16 1meg 10g
+.ac dec 10 1meg 10g
+.end
+SPICE
+cat > trim.sv <<'SV'
+`timescale 1ps/1fs
+module dut(output reg trim);
+  initial begin trim = 0; #10000 trim = 1; end
+endmodule
+SV
+cat > trim.json <<'JSON'
+{"schema_version":3,"structure":{
+ "settings":{"vdd":"vdd","tr_ps":40,"rhi":50,"rlo":50},"sample_ps":100,
+ "ports":{"d2a":[{"port":"trim","node":"code"}]}}}
+JSON
+zams cosim amp.sp trim.sv --top dut --connect trim.json --no-wave \
+  --probe 'v(p)' --actimes 4n,17n --stbtimes 4n,17n --json
+```
+
+Read `summary.actimes.snapshots[]` and `summary.stbtimes.snapshots[]`.
+As `d2a.trim` changes from `"0"` to `"1"`, the AC magnitude at 1 MHz falls
+from 100.01 mV to 83.34 mV. The Tian gain margin rises from 6.02 dB to
+12.04 dB and phase margin from 27.14° to 67.60°. Both states have zero
+closed-loop right-half-plane poles. A positive margin alone cannot rule
+out an unstable pole.
+
+- Use `.ac` with a voltage `--probe` and `.stb` with one zero-volt probe.
+  Keep both sweeps on the same analog island. The solver holds the digital
+  drives and linearizes the circuit at the accepted analog state.
+- Give each flag up to 64 strictly increasing exchange ticks from zero
+  through transient stop. Sampled mode requires the sample grid or stop.
+  Omit `--sweep`, `--save-at`, `--restore` and `--incremental`.
+- A slewing bridge, excessive drift or failed DC settlement check gives
+  `ACTIMES_UNSETTLED` and a `null` sweep. Other snapshots remain available.
+  Unsettled states and unresolved stability give exit 5. Instability gives
+  exit 1. Check the overall status as well as each snapshot.
+
 ## RNM voltage drift
 
 For a real receiver named `sense`, declare

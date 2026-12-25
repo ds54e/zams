@@ -1,8 +1,53 @@
 # Benchmark evidence
 
-[benchmarks.json](benchmarks.json) records the current AWS measurements under `aws_sar_adc` and earlier runs under `aws_sar_adc_v0380`, `aws_sar_adc_v0370`, `aws_sar_adc_v0360`, `aws_sar_adc_v0350` and `aws_sar_adc_v0340`. The top-level `version` and `baseline` identify the older release comparisons. When quoting a speedup, include the circuit, versions, preset, thread counts and run counts.
+[benchmarks.json](benchmarks.json) records the current AWS measurements under `aws_sar_adc` and earlier runs under `aws_sar_adc_v0390`, `aws_sar_adc_v0380`, `aws_sar_adc_v0370`, `aws_sar_adc_v0360`, `aws_sar_adc_v0350` and `aws_sar_adc_v0340`. The top-level `version` and `baseline` identify the older release comparisons. When quoting a speedup, include the circuit, versions, preset, thread counts and run counts.
 
-## v0.39.0 SKY130 11-bit SAR ADC
+## v0.40.0 SKY130 11-bit SAR ADC
+
+Zams v0.40.0 (`--release`, thin LTO) and ngspice-47 KLU each used 8 threads on AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5, CPU only). Each Zams time is the median of 3 unprofiled runs. The ngspice baselines reuse 3 Full-RC runs and 2 C-only runs on the same instance type, archived with [v0.37.0](#v0370-sky130-11-bit-sar-adc) and [v0.35.0](#v0350-sky130-11-bit-sar-adc), respectively.
+
+Both decks cover **5 conversions over 976.6 ns** (exactly `976.5625 ns`, `.tran 50p 976.5625n 0 50p`). Full-RC PEX has 23,742 nodes and 606 BSIM4 OSDI devices and uses `--step-ladder on`.
+
+| Extraction | Preset | ngspice-47 KLU (8T) | Zams (8T) | Speedup | Codes | Max absolute `v(dv)` edge error | RMSE |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full-RC PEX | `ax` | 545.38 s | 63.69 s | **8.56×** | 5/5 exact | 6.52 ps | 2.42 mV |
+| Full-RC PEX | `mx` | 545.38 s | 26.77 s | **20.37×** | 5/5 exact | 237.7 ps | 41.37 mV |
+| C-only PEX | `ax` | 359.53 s | 44.90 s | **8.01×** | 5/5 exact | 10.34 ps | 2.38 mV |
+| C-only PEX | `mx` | 359.53 s | 18.15 s | **19.81×** | 5/5 exact | 258.8 ps | 46.06 mV |
+
+Both presets matched all ngspice codes on Full-RC `[947, 1097, 1243, 1383, 1512]` and C-only `[951, 1093, 1231, 1364, 1487]`. For timing signoff, `ax` shares `reltol=1e-4` with ngspice. For faster functional checks, `mx` uses `reltol >= 2.5e-4`, liberal LTE and 10 GHz TICER. Its larger edge errors matter even when the codes match.
+
+### Wall time since v0.39.0
+
+All four Zams trajectories match [v0.39.0](#v0390-sky130-11-bit-sar-adc) at 0 ULP. The edge errors and RMSE above compare each run with ngspice. Wall-time changes use the displayed two-decimal medians. Speedups divide the original ngspice medians by the Zams medians recorded to 0.001 s.
+
+| Extraction | Preset | v0.39.0 | v0.40.0 | Change |
+| --- | --- | ---: | ---: | ---: |
+| Full-RC PEX | `ax` | 65.85 s | 63.69 s | −3.3% |
+| Full-RC PEX | `mx` | 28.02 s | 26.77 s | −4.5% |
+| C-only PEX | `ax` | 44.95 s | 44.90 s | −0.1% |
+| C-only PEX | `mx` | 18.35 s | 18.15 s | −1.1% |
+
+### Individual runs and provenance
+
+| Extraction | Simulator | Wall times (s) | Median (s) | Speedup | Trajectory hash |
+| --- | --- | --- | ---: | ---: | --- |
+| Full-RC | ngspice | Cached from v0.37.0 | 545.3832747959998 | Reference | — |
+| Full-RC | ax | 63.692, 64.294, 63.042 | 63.692 | 8.56× | `8764d74aacee06dc` |
+| Full-RC | mx | 26.768, 27.120, 26.268 | 26.768 | 20.37× | `c128a2ccc69cbea1` |
+| C-only | ngspice | Cached from v0.35.0 | 359.5252913505 | Reference | — |
+| C-only | ax | 45.046, 44.898, 43.746 | 44.898 | 8.01× | `e23c731d4d355a15` |
+| C-only | mx | 18.146, 18.046, 18.348 | 18.146 | 19.81× | `9c987f79afae4ba0` |
+
+AWS run `zams-20261225T200754Z-2392d7` used availability zone `ap-northeast-1a`. The portable `bsim4_ecl_v40_bt_simd.osdi` build (`--march x86-64`) selects AVX2 or AVX-512 at runtime. Its SHA-256 is `ae382aaf5303f9a047fec1c38b3c5deb83d6f8b38c9d94ea7920690a37b64358`.
+
+Both decks are external. The run summary omits the CLI source commit, binary version string, individual Zams edge times and profiler data. Those fields remain `null` in [benchmarks.json](benchmarks.json). Each cached ngspice record identifies the original measurements through `timing_source`.
+
+## Historical results
+
+The v0.36.0 and earlier records retain the original C-only label of 4 conversions despite five sampled codes. The unified measurements from v0.37.0 onward use the corrected label of 5 conversions.
+
+### v0.39.0 SKY130 11-bit SAR ADC
 
 Zams v0.39.0 (`--release`, thin LTO) ran on AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5, CPU only) with 8 threads. Each Zams wall time is the median of 3 unprofiled runs. The 8-thread ngspice-47 KLU baselines reuse 3 Full-RC runs and 2 C-only runs on the same instance type, archived with [v0.37.0](#v0370-sky130-11-bit-sar-adc) and [v0.35.0](#v0350-sky130-11-bit-sar-adc), respectively.
 
@@ -17,7 +62,7 @@ Both decks cover **5 conversions over 976.6 ns** (exactly `976.5625 ns`, `.tran 
 
 Use `ax` for signoff. It shares `reltol=1e-4` with ngspice. For faster functional checks, `mx` uses `reltol >= 2.5e-4`, liberal LTE and 10 GHz TICER. Both presets reproduce the codes, but `mx` has larger timing and waveform errors.
 
-### Wall time and accuracy since v0.38.0
+#### Wall time and accuracy since v0.38.0
 
 Wall-time changes use the displayed two-decimal medians. Speedups divide the original ngspice medians by the Zams medians recorded to 0.001 s.
 
@@ -30,7 +75,7 @@ Wall-time changes use the displayed two-decimal medians. Speedups divide the ori
 
 Both `ax` trajectories match [v0.38.0](#v0380-sky130-11-bit-sar-adc) at 0 ULP. Full-RC `ax` took 0.9% longer. The updated ringing check changed both `mx` trajectories. Full-RC maximum absolute edge error fell from 259.4 ps to 237.7 ps and C-only from 305.2 ps to 258.8 ps. Waveform RMSE fell from 46.52 mV to 41.37 mV (11%) on Full-RC and from 54.94 mV to 46.06 mV (16%) on C-only.
 
-### Individual runs and provenance
+#### Individual runs and provenance
 
 | Extraction | Simulator | Wall times (s) | Median (s) | Speedup | Trajectory hash |
 | --- | --- | --- | ---: | ---: | --- |
@@ -44,10 +89,6 @@ Both `ax` trajectories match [v0.38.0](#v0380-sky130-11-bit-sar-adc) at 0 ULP. F
 AWS run `zams-20261225T175610Z-ee16bb` used availability zone `ap-northeast-1a`. The SHA-256 of `bsim4_ecl_v37_compact.osdi` is `b6c8034fdcd9a804f6cdee922160ab7d254ab577c93d84fe3899c44c06482846`.
 
 Both decks are external. The run summary provides maximum absolute edge errors and RMSE. The CLI source commit, binary version string, individual Zams edges and profile counters were unavailable and remain `null` in [benchmarks.json](benchmarks.json). Each cached ngspice record points to its original measurements via `timing_source`.
-
-## Historical results
-
-The v0.36.0 and earlier records retain the original C-only label of 4 conversions despite five sampled codes. The unified measurements from v0.37.0 onward use the corrected label of 5 conversions.
 
 ### v0.38.0 SKY130 11-bit SAR ADC
 
