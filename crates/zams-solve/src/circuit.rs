@@ -5237,6 +5237,7 @@ impl StageSeed {
         let grain = (rhs.len() / chunks).clamp(128, CHUNK_ROWS);
         parallel_chunks(rhs, grain, workers, |start, rows| {
             let end = start + rows.len();
+            let diagonal = (!self.diag.is_empty()).then(|| &self.diag[start..end]);
             for (j, (b, &base)) in rows.iter_mut().zip(&base[start..end]).enumerate() {
                 let i = start + j;
                 // For a -0 base the signs of zero products still matter.
@@ -5245,16 +5246,10 @@ impl StageSeed {
                 } else {
                     base - self.h.boundary_product(i, xb)
                 };
-            }
-            // Undo the lumped diagonal before the ordered two-terminal
-            // scatter. With no lumping, skip even +0.
-            if !self.diag.is_empty() {
-                for ((b, &c), &x) in rows
-                    .iter_mut()
-                    .zip(&self.diag[start..end])
-                    .zip(&xb[start..end])
-                {
-                    *b += c * x;
+                // Undo the lumped diagonal before the ordered two-terminal
+                // scatter. With no lumping, skip even +0.
+                if let Some(diag) = diagonal {
+                    *b += diag[j] * xb[i];
                 }
             }
         })
@@ -5282,6 +5277,7 @@ struct ReducedCorrection {
 
 struct ReducedNewton {
     boundary: Vec<usize>,
+    boundary_span: Option<std::ops::Range<usize>>,
     interior: Vec<usize>,
     index: Vec<usize>,
     assembler: Option<condense::reduced::ReducedDomainAssembler<true>>,
@@ -5316,6 +5312,7 @@ struct ReducedNewton {
     chord: bool,
     // Consecutive uses of the frozen factor at a smooth endpoint.
     carry: Option<u8>,
+    // No full-coordinate intermediate iterate for packed-only banks.
     x: Vec<f64>,
     y: Vec<f64>,
     xb: Vec<f64>,
@@ -5342,6 +5339,9 @@ struct ReducedNewton {
     capacitance: Vec<f64>,
     native: osdi::ReducedDevicePlan,
     private_count: usize,
+    // Private OSDI banks without built-in or thermal limiters consume
+    // only the two packed biases until the full endpoint is sampled.
+    packed_only: bool,
     // Boundary first, then private rows in block order. Private offsets
     // index the flat tail, so back substitution writes convergence order.
     correction_rows: Vec<usize>,
@@ -5638,13 +5638,17 @@ impl ReducedNewton {
                     .iter()
                     .all(|&(j, _)| i == j || index[j] < m)
             });
-        // Native private nodes usually have no explicit linear charge.
-        // Skip the CSR lookup for empty rows, retaining sum's -0 identity.
-        let sparse_charge_rows = (n > 64 && core.q.lin.nnz() < n / 2).then(|| {
-            (0..n)
-                .filter(|&i| !core.q.lin.row_is_empty(i) || core.q.floating_plate[i])
-                .collect()
-        });
+        // A densely coupled boundary can hide thousands of empty private
+        // rows behind a large nnz. Count populated rows for these banks,
+        // keeping floating plates even when their linear row is empty.
+        let sparse_charge_rows = (n > 64
+            && (core.q.lin.nnz() < n / 2 || shape.private_rows > n / 2))
+            .then(|| {
+                (0..n)
+                    .filter(|&i| !core.q.lin.row_is_empty(i) || core.q.floating_plate[i])
+                    .collect::<Vec<_>>()
+            })
+            .filter(|rows| rows.len() < n / 2);
         let permute = |(i, j, v): (usize, usize, f64)| {
             (index[i] < dim && index[j] < dim).then_some((Node(index[i]), Node(index[j]), v))
         };
@@ -5857,6 +5861,10 @@ impl ReducedNewton {
         };
         let active_c = triplets(&active_c);
         let private_count = private.iter().flatten().count();
+        let packed_only = private_count != 0
+            && core.diodes.is_empty()
+            && core.devices.is_empty()
+            && !core.thermal.contains(&true);
         drop(blocks);
         if private_count == 0 {
             private.clear();
@@ -5928,11 +5936,11 @@ impl ReducedNewton {
             older: Vec::with_capacity(StageSeed::CAPACITY - 1),
             chord: false,
             carry: None,
-            x: vec![0.; n],
+            x: if packed_only { Vec::new() } else { vec![0.; n] },
             y: vec![0.; n],
             xb: vec![0.; m],
             next_xb: vec![0.; m],
-            probe_rhs: Vec::with_capacity(m),
+            probe_rhs: Vec::with_capacity(if native.devices.is_empty() { 0 } else { m }),
             rhs: vec![0.; m],
             delta: vec![0.; m],
             bi: vec![0.; interior.len()],
@@ -5968,6 +5976,7 @@ impl ReducedNewton {
             capacitance: active_c.iter().map(|t| t.2).collect(),
             active_c,
             private_count,
+            packed_only,
             private_thermal: correction_rows[m..]
                 .iter()
                 .enumerate()
@@ -5989,6 +5998,7 @@ impl ReducedNewton {
             private,
             scratch,
             alternate_private,
+            boundary_span: span(&boundary),
             boundary,
             interior,
             index,
@@ -6129,8 +6139,12 @@ impl ReducedNewton {
             }
             &self.bi
         };
-        for (&i, b) in self.boundary.iter().zip(&mut self.base) {
-            *b = history[i];
+        if let Some(span) = &self.boundary_span {
+            self.base.copy_from_slice(&history[span.clone()]);
+        } else {
+            for (&i, b) in self.boundary.iter().zip(&mut self.base) {
+                *b = history[i];
+            }
         }
         let key = Some(k.to_bits());
         let current = self.stage.k_bits == key;
@@ -6357,7 +6371,8 @@ impl ReducedNewton {
         policy: RankPolicy,
         candidate: Option<&ReducedCorrection>,
         nonlinear: bool,
-        reltol: f64,
+        tolerances: [f64; 3],
+        live_chord: Option<f64>,
     ) -> std::result::Result<ReducedCorrection, ReducedFailure> {
         let _solve = crate::profiling::Stage::Solve.enter();
         let (mut metrics, unrefined) = self.solve_correction(workers, policy, candidate)?;
@@ -6372,6 +6387,13 @@ impl ReducedNewton {
                 });
             }
         }
+        // The live Schur defect only depends on the boundary delta. Reject
+        // before any private back substitution. The strict retry above can
+        // reuse this check only when every bit of that delta survived.
+        if live_chord.is_some_and(|k| !self.chord_accurate(k, tolerances)) {
+            return Err(ReducedFailure::Nonconverged);
+        }
+        let reltol = tolerances[0];
         let private = self.expand_private(workers, nonlinear, reltol)?;
         drop(_solve);
         let (small, step) = self.apply_correction(nonlinear, reltol, private);
@@ -6549,18 +6571,31 @@ impl ReducedNewton {
             .all(|(v, scale)| v.is_finite() && v.abs() <= abstol + k * scale[1] * vntol)
     }
 
-    // Ordinary entry chords also need a bound on each changed device slot.
+    // Bound the lost linearized current in each boundary equation. Sum
+    // magnitudes in CSR order so tied terminals cannot cancel a defect or
+    // spend the row's tolerance once per column. The reduced RHS is a net
+    // current, not the sum of branch magnitudes. Cap its relative allowance
+    // at the absolute floor since private elimination can amplify that RHS.
+    // The full, unlimited endpoint still has to pass reduced_balance.
     fn chord_accurate(&mut self, k: f64, tolerances: [f64; 3]) -> bool {
         if !self.coupling_accurate(k, tolerances) {
             return false;
         }
+        let [reltol, abstol, _] = tolerances;
+        let floor = abstol.min(THERMAL_F_ATOL);
         self.exact_native_stamp
-            || self.device_slots.iter().enumerate().all(|(csr, slot)| {
-                let a = self.values[slot.csc];
-                let frozen = self.factored[slot.csc];
-                a == frozen
-                    || ((a - frozen) * self.delta[self.devices.column_at(csr)]).abs()
-                        <= 1e-12 * a.abs()
+            || self.rhs.iter().enumerate().all(|(i, rhs)| {
+                let mut defect = 0.;
+                for csr in self.devices.row_slots(i) {
+                    let slot = self.device_slots[csr].csc;
+                    let a = self.values[slot];
+                    let frozen = self.factored[slot];
+                    if a != frozen {
+                        defect += ((a - frozen) * self.delta[self.devices.column_at(csr)]).abs();
+                    }
+                }
+                let budget = 0.1 * (floor + (reltol * rhs.abs()).min(floor));
+                rhs.is_finite() && defect <= budget
             })
     }
 
@@ -6811,7 +6846,7 @@ impl ReducedNewton {
         if jacobian {
             self.dirty_cols.clear();
         }
-        w.limited = self.stamp_builtin(core, w, k, jacobian);
+        w.limited = !self.packed_only && self.stamp_builtin(core, w, k, jacobian);
         if let Some(native) = &mut w.native {
             native.generation = None;
             let before = (profiled && (!jacobian || native.changed_columns().is_some()))
@@ -6841,14 +6876,17 @@ impl ReducedNewton {
                     .map_or(self.private_history.as_slice(), |span| {
                         &history[span.clone()]
                     });
-                for (block, pair) in self.private.iter().zip(self.private_offsets.windows(2)) {
-                    inputs.push(block.as_ref().map(|b| {
-                        b.input(
-                            &self.private_x[pair[0]..pair[1]],
-                            &sources[pair[0]..pair[1]],
-                        )
-                    }));
-                }
+                inputs.extend(
+                    self.private
+                        .iter()
+                        .zip(self.private_offsets.windows(2))
+                        .map(|(block, pair)| {
+                            block.as_ref().map(|b| {
+                                let rows = pair[0]..pair[1];
+                                b.input(&self.private_x[rows.clone()], &sources[rows])
+                            })
+                        }),
+                );
                 let (limited, _) = self
                     .native
                     .evaluate_and_stamp_reduced(
@@ -6932,17 +6970,20 @@ impl ReducedNewton {
     ) -> (bool, f64) {
         use crate::profiling::NewtonMisc;
         let _conv = NewtonMisc::ConvCheck.enter();
-        // Keep delta intact for strict refinement and chord checks. Write
-        // the rounded boundary candidate to both destinations in one pass.
+        // Keep delta intact for strict refinement. Only scatter intermediate
+        // candidates when full-coordinate evaluation or damping needs them.
         let (mut small, mut largest) = private;
-        for (j, (&i, y)) in self.boundary.iter().zip(&mut self.next_xb).enumerate() {
-            let x = self.xb[j];
-            *y = if nonlinear {
-                x + self.delta[j]
-            } else {
-                self.delta[j]
-            };
-            self.y[i] = *y;
+        for (j, ((y, &x), &dx)) in self
+            .next_xb
+            .iter_mut()
+            .zip(&self.xb)
+            .zip(&self.delta)
+            .enumerate()
+        {
+            *y = if nonlinear { x + dx } else { dx };
+            if !self.packed_only {
+                self.y[self.boundary[j]] = *y;
+            }
             let change = (x - *y).abs();
             small &= change <= self.correction_atol[j] + reltol * y.abs();
             largest = largest.max(change);
@@ -6960,25 +7001,36 @@ impl ReducedNewton {
 
     fn advance(&mut self, alpha: f64, endpoint: bool) {
         self.probe_rhs.clear();
+        debug_assert!(!self.packed_only || alpha == 1.);
         if alpha == 1. {
             std::mem::swap(&mut self.xb, &mut self.next_xb);
+            // Keep the pre-probe bias packed for a possible rollback.
+            std::mem::swap(&mut self.private_x, &mut self.private_dx);
         } else {
             for (&i, v) in self.boundary.iter().zip(&mut self.xb) {
                 self.y[i] = self.x[i] + alpha * (self.y[i] - self.x[i]);
                 *v = self.y[i];
             }
-        }
-        if alpha == 1. {
-            // Keep the pre-probe bias packed for a possible rollback.
-            std::mem::swap(&mut self.private_x, &mut self.private_dx);
-        } else {
             for (x, &y) in self.private_x.iter_mut().zip(&self.private_dx) {
                 *x += alpha * (y - *x);
             }
         }
         if !endpoint {
-            std::mem::swap(&mut self.x, &mut self.y);
-        } else if let Some(span) = &self.private_span {
+            if !self.packed_only {
+                std::mem::swap(&mut self.x, &mut self.y);
+            }
+            return;
+        }
+        if self.packed_only {
+            if let Some(span) = &self.boundary_span {
+                self.y[span.clone()].copy_from_slice(&self.xb);
+            } else {
+                for (&i, &v) in self.boundary.iter().zip(&self.xb) {
+                    self.y[i] = v;
+                }
+            }
+        }
+        if let Some(span) = &self.private_span {
             self.y[span.clone()].copy_from_slice(&self.private_x);
         } else {
             for (&i, &v) in self.correction_rows[self.boundary.len()..]
@@ -7035,7 +7087,8 @@ impl ReducedNewton {
                 RankPolicy::Strict,
                 None,
                 true,
-                circuit.core.tolerances[0],
+                circuit.core.tolerances,
+                None,
             )
             .ok()?;
         let limit = if previous_norm.is_some() {
@@ -7043,7 +7096,10 @@ impl ReducedNewton {
         } else {
             1e-4
         };
-        if step > limit || circuit.newton_damping(&self.x, &self.y, w, false) != 1. || w.limited {
+        if step > limit
+            || (!self.packed_only && circuit.newton_damping(&self.x, &self.y, w, false) != 1.)
+            || w.limited
+        {
             return None;
         }
         Some((metrics, small, step))
@@ -7232,7 +7288,7 @@ impl ReducedNewton {
         use crate::profiling::NewtonMisc;
         let _copy = NewtonMisc::SampleCopy.enter();
         self.carry = carry;
-        w.timing.condensed_rows = self.x.len() - self.boundary.len();
+        w.timing.condensed_rows = self.index.len() - self.boundary.len();
         if w.native.is_some() {
             w.timing.stage(iterations);
         }
@@ -7351,9 +7407,22 @@ impl ReducedNewton {
             self.x[i] = guess[i];
             self.y[i] = guess[i];
         }
-        for (&i, v) in self.boundary.iter().zip(&mut self.xb) {
-            self.x[i] = if linear_lumped { 0. } else { guess[i] };
-            *v = self.x[i];
+        if let Some(span) = &self.boundary_span {
+            if linear_lumped {
+                self.xb.fill(0.);
+            } else {
+                self.xb.copy_from_slice(&guess[span.clone()]);
+            }
+            if !self.packed_only {
+                self.x[span.clone()].copy_from_slice(&self.xb);
+            }
+        } else {
+            for (&i, v) in self.boundary.iter().zip(&mut self.xb) {
+                *v = if linear_lumped { 0. } else { guess[i] };
+                if !self.packed_only {
+                    self.x[i] = *v;
+                }
+            }
         }
         let reltol = core.tolerances[0];
         let probing = chords
@@ -7599,9 +7668,10 @@ impl ReducedNewton {
                     policy,
                     candidate.take().as_ref(),
                     corrections,
-                    reltol,
+                    core.tolerances,
+                    self.chord.then_some(k),
                 );
-                if self.chord && (result.is_err() || !self.chord_accurate(k, core.tolerances)) {
+                if self.chord && result.is_err() {
                     self.update_factor(w, k, pivot_iter)?;
                     smooth = false;
                     continue;
@@ -7635,7 +7705,7 @@ impl ReducedNewton {
             let consecutive_small = previous_small && small;
             previous_small = small;
             let done = !w.limited && (small || !corrections);
-            let alpha = if done {
+            let alpha = if done || self.packed_only {
                 1.
             } else {
                 circuit.newton_damping(&self.x, &self.y, w, false)
@@ -7716,7 +7786,9 @@ impl ReducedNewton {
                 {
                     return Err(Balance);
                 }
-                std::mem::swap(&mut self.x, &mut self.y);
+                if !self.packed_only {
+                    std::mem::swap(&mut self.x, &mut self.y);
+                }
                 continue;
             };
             self.linear_key = linear_key;
@@ -7824,46 +7896,83 @@ impl Circuit {
             )),
             &mut scratch.flow,
         );
-        let scratch = &w.newton_scratch;
         let native = w.native.as_deref();
-        let builtin = storage.as_deref().unwrap_or(&scratch.charge);
-        let failed = |i: usize| {
-            let f = scratch.flow.r[i];
-            let stored = k * (builtin[i] + native.map_or(0., |n| n.q[i]));
+        let flow = &w.newton_scratch.flow;
+        let builtin = storage.as_deref().unwrap_or(&w.newton_scratch.charge);
+        let equation = |f: f64, scale: f64, charge: f64, h: f64, atol: f64| {
             // A large common DC charge must not mask a current imbalance.
             // Only allow the rounding error of the history subtraction.
-            let dynamic = stored - history[i];
+            let stored = k * charge;
+            let dynamic = stored - h;
             let residual = f + dynamic;
-            let scale = scratch.flow.scale[i] + dynamic.abs();
-            let roundoff = 8. * f64::EPSILON * stored.abs().max(history[i].abs());
-            let tolerance = self.residual_atol(i, abstol) + reltol * scale + roundoff;
-            if !scale.is_finite() || !residual.is_finite() {
+            let scale = scale + dynamic.abs();
+            let roundoff = 8. * f64::EPSILON * stored.abs().max(h.abs());
+            let tolerance = atol + reltol * scale + roundoff;
+            (
+                scale.is_finite() & residual.is_finite(),
+                residual.abs(),
+                tolerance,
+            )
+        };
+        let failed = |i: usize, w: &Workspace| {
+            let (finite, residual, tolerance) = equation(
+                flow.r[i],
+                flow.scale[i],
+                builtin[i] + native.map_or(0., |n| n.q[i]),
+                history[i],
+                self.residual_atol(i, abstol),
+            );
+            if !finite {
                 return true;
             }
-            if residual.abs() <= tolerance {
+            if residual <= tolerance {
                 return false;
             }
             !self.differential(i)
                 || w.transient_roundoff(i, y, &self.core, Some((reduced, k, stamp)))
-                    .is_none_or(|floor| residual.abs() > tolerance + floor)
+                    .is_none_or(|floor| residual > tolerance + floor)
         };
         let balanced = if can_screen {
-            !BalanceScreen::rows(&scratch.inconclusive).any(failed)
+            !BalanceScreen::rows(&w.newton_scratch.inconclusive).any(|i| failed(i, w))
+        } else if native.is_none() && crate::linear::linear_workers(w.workers, y.len()) == 1 {
+            // Test independent built-in rows together, with the same lower
+            // absolute floor as the native screen. Only inconclusive groups
+            // need the row-specific thermal and tangent roundoff checks.
+            const WIDTH: usize = 4;
+            let (current, tail) = flow.r.as_chunks::<WIDTH>();
+            let (scale, _) = flow.scale.as_chunks::<WIDTH>();
+            let (charge, _) = builtin.as_chunks::<WIDTH>();
+            let (source, _) = history.as_chunks::<WIDTH>();
+            let atol = abstol.min(THERMAL_F_ATOL);
+            current.iter().enumerate().all(|(j, f)| {
+                let (s, q, h) = (&scale[j], &charge[j], &source[j]);
+                let mut pass = true;
+                for i in 0..WIDTH {
+                    let (finite, residual, tol) = equation(f[i], s[i], q[i] + 0., h[i], atol);
+                    pass &= finite & (residual <= tol);
+                }
+                pass || (j * WIDTH..(j + 1) * WIDTH).all(|i| !failed(i, w))
+            }) && (y.len() - tail.len()..y.len()).all(|i| !failed(i, w))
         } else {
-            all_rows(y.len(), w.workers, |i| !failed(i))?
+            all_rows(y.len(), w.workers, |i| !failed(i, w))?
         };
         if !balanced {
             let woke = if native.is_some_and(|n| n.has_latent()) {
-                let rows = if can_screen {
-                    let mut rows = vec![false; y.len()];
-                    for i in BalanceScreen::rows(&scratch.inconclusive) {
-                        rows[i] = failed(i);
+                // A failed absolute sample can wake more than one device.
+                // Retain the row mask for the next retry on this workspace.
+                let mut rows = std::mem::take(&mut w.newton_scratch.wake_rows);
+                rows.clear();
+                if can_screen {
+                    rows.resize(y.len(), false);
+                    for i in BalanceScreen::rows(&w.newton_scratch.inconclusive) {
+                        rows[i] = failed(i, w);
                     }
-                    rows
                 } else {
-                    (0..y.len()).map(failed).collect()
-                };
-                wake_failed_rows(w.native.as_mut().unwrap(), &rows)
+                    rows.extend((0..y.len()).map(|i| failed(i, w)));
+                }
+                let woke = wake_failed_rows(w.native.as_mut().unwrap(), &rows);
+                w.newton_scratch.wake_rows = rows;
+                woke
             } else {
                 false
             };
@@ -8211,6 +8320,7 @@ enum FlowRequest<'a> {
 struct NewtonScratch {
     dc_dense: DenseScratch,
     inconclusive: Vec<std::sync::atomic::AtomicU64>,
+    wake_rows: Vec<bool>,
     // Nonlinear and source injections between linear branches and the
     // native sample, in card order within each disjoint range of rows.
     injections: Vec<Vec<(usize, f64)>>,
@@ -18849,6 +18959,316 @@ mod decomposition_tests;
 #[cfg(test)]
 mod reduced_stage_tests {
     use super::*;
+
+    // Re-evaluate the unlimited full equations independently of the reduced
+    // stamp, including the actual history subtraction at the returned bias.
+    fn check_kcl(c: &Circuit, t: f64, x: &[f64], k: f64, history: &[f64]) -> Result<()> {
+        let [reltol, abstol, _] = c.core.tolerances;
+        let mut flow = FlowScratch::default();
+        c.terminal_balance_into(t, x, DcTerms::CLEAN, true, &mut flow)?;
+        for (i, q) in c.charges_at(t, x)?.into_iter().enumerate() {
+            let dynamic = k * q - history[i];
+            let residual = flow.r[i] + dynamic;
+            let tol = abstol + reltol * (flow.scale[i] + dynamic.abs());
+            assert!(
+                residual.abs() <= tol,
+                "row {i} at {t}: {residual:e} > {tol:e}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn current_chords_save_refactors_on_mos_and_diode_ramps() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        b.set_newton_tolerances(1e-8, 1e-12, 5e-6)?;
+        let [d, m, load] = ["d", "m", "load"].map(|name| b.node(name));
+        b.diode(d, GROUND, 1e-14, 0.026);
+        b.mos1(Mos1::new(crate::MosType::Nmos, m, m, GROUND, GROUND));
+        b.resistor(m, load, 1000.);
+        b.capacitor(load, GROUND, 1e-12);
+        let h = 1e-7;
+        for pin in [d, m] {
+            b.resistor(pin, GROUND, 1000.);
+            b.current(
+                GROUND,
+                pin,
+                Source::Pwl(vec![(0., 525e-6), (24. * h, 525e-6 + 48e-9)]),
+            );
+        }
+        let circuit = b.build()?;
+        let run = |workers, depth| -> Result<_> {
+            let mut c = circuit.worker_clone()?;
+            c.set_osdi_workers(workers);
+            c.set_reduced_preset(Some(ReducedPreset::Ax));
+            c.reduced_newton = true;
+            c.chord_depth = depth;
+            let mut x = c.dc_op(0., &[0.52; 3], &Backend::Sparse)?;
+            let before = c.sparse_calls();
+            let mut wave = Vec::new();
+            let mut gained = [false; 2];
+            for step in 1..=24 {
+                let t = f64::from(step) * h;
+                let mut history = c.charges_at(t - h, &x)?;
+                for q in &mut history {
+                    *q *= h.recip();
+                }
+                let (y, report) = c.reduced_stage(t, &x, h.recip(), &history)?.unwrap();
+                assert!(report.balance.is_some());
+                check_kcl(&c, t, &y, h.recip(), &history)?;
+                if report.metrics.reused_factor {
+                    let w = c.workspace.lock().unwrap();
+                    let plan = w.reduced.as_ref().unwrap();
+                    // Witness a successful chord on each device that the
+                    // previous per-entry voltage cutoff would have declined.
+                    for (i, slot) in plan.device_slots.iter().enumerate() {
+                        let a = plan.values[slot.csc];
+                        let defect = (a - plan.factored[slot.csc]) * plan.delta[i];
+                        gained[i] |= defect.abs() > 1e-12 * a.abs();
+                    }
+                }
+                wave.extend_from_slice(&y);
+                x = y;
+            }
+            let timing = c.newton_timing();
+            let calls = c.sparse_calls();
+            assert_eq!(timing.condense_fallbacks, 0);
+            assert_eq!(gained, [depth != 0; 2]);
+            Ok((wave, timing.chord_solves, calls.1 - before.1))
+        };
+        let (fresh, no_chords, refactors) = run(1, 0)?;
+        let mut reference = None;
+        for workers in [1, 4, 8, 20] {
+            let (wave, chords, updates) = run(workers, 3)?;
+            assert!(chords > no_chords && updates < refactors);
+            let error = wave
+                .iter()
+                .zip(&fresh)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0., f64::max);
+            assert!(error < 1e-5);
+            eprintln!(
+                "{workers}T {chords} chords, {updates} vs {refactors} refactors, max error {error:e} V"
+            );
+            let result = (
+                wave.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                chords,
+                updates,
+            );
+            assert_eq!(&result, reference.get_or_insert_with(|| result.clone()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn current_chord_budget_is_shared_across_columns() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let [p, n, mid] = ["p", "n", "mid"].map(|name| b.node(name));
+        b.diode(p, n, 1e-14, 0.026);
+        b.resistor(n, GROUND, 1000.);
+        b.resistor(mid, GROUND, 1.);
+        let c = b.build()?;
+        let w = c.workspace.lock().unwrap();
+        let mut plan = ReducedNewton::build(&c, 1, &w.matrix).unwrap();
+        let tol = [1e-4, 1e-12, 1e-6];
+        let slot = |j| plan.device_slots[plan.devices.slot(0, j)].csc;
+        // Opposite signs could cancel. Neither entry alone uses up the
+        // absolute budget. Include a derivative that dropped to zero.
+        plan.factored[slot(0)] = 6e-8;
+        plan.values[slot(1)] = 6e-8;
+        plan.delta[0] = 1e-6;
+        assert!(plan.chord_accurate(1., tol));
+        plan.delta[1] = 1e-6;
+        assert!(!plan.chord_accurate(1., tol));
+        plan.rhs[0] = 5e-9;
+        assert!(plan.chord_accurate(1., tol));
+        plan.rhs[0] = 1e6;
+        plan.delta[0] = 3e-6;
+        assert!(!plan.chord_accurate(1., tol));
+        plan.delta[0] = f64::NAN;
+        assert!(!plan.chord_accurate(1., tol));
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_balance_catches_each_bad_row_and_the_tail() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let atol = 1e-12;
+        b.set_newton_tolerances(1e-6, atol, 1e-6)?;
+        for i in 0..11 {
+            let p = b.node(&format!("p{i}"));
+            b.resistor(p, GROUND, 1000.);
+            if i == 0 {
+                b.diode(p, GROUND, 1e-14, 0.026);
+            }
+        }
+        let c = b.build()?;
+        let mut w = c.workspace.lock().unwrap();
+        let plan = ReducedNewton::build(&c, 1, &w.matrix).unwrap();
+        let y = c.initial();
+        let mut history = vec![0.; y.len()];
+        for i in 0..y.len() {
+            for h in [atol, 2. * atol, f64::NAN, f64::INFINITY] {
+                history[i] = h;
+                let (balance, _) = c.reduced_balance(
+                    &mut w,
+                    0.,
+                    ReducedEndpoint::Sample(&y),
+                    &history,
+                    &plan,
+                    1.,
+                )?;
+                assert_eq!(balance.is_some(), h == atol, "row {i}, history {h}");
+            }
+            history[i] = 0.;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_boundary_charge_skips_empty_private_rows_bit_exactly() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("series2")?;
+        let pins: Vec<_> = (0..9).map(|i| b.node(&format!("p{i}"))).collect();
+        for (i, &pin) in pins.iter().enumerate() {
+            for &other in &pins[..i] {
+                b.capacitor(pin, other, 0.125);
+            }
+            for _ in 0..5 {
+                b.add_osdi_instance("series", &[], &[], &[], &[pin, GROUND], 27.)?;
+            }
+        }
+        let c = b.build()?;
+        let w = c.workspace.lock().unwrap();
+        let plan = ReducedNewton::build(&c, 1, &w.matrix).unwrap();
+        let n = plan.index.len();
+        assert!(c.core.q.lin.nnz() > n / 2);
+        assert_eq!(plan.sparse_charge_rows.as_ref().unwrap().len(), pins.len());
+        let x: Vec<_> = (0..n).map(|i| i as f64 / 11.).collect();
+        let mut q = vec![f64::NAN; n];
+        let mut expected = vec![0.; n];
+        c.core.q.fill_linear(&x, 1, &mut expected)?;
+        plan.linear_charge_into(&c.core.q, &x, &mut q, 1)?;
+        assert!(crate::sparse_lu::same_stamp(&expected, &q));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_private_stages_match_full_scatter_at_every_worker_count() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("series2")?;
+        let [p, mid, n] = ["p", "mid", "n"].map(|name| b.node(name));
+        b.resistor(p, mid, 100.);
+        b.resistor(mid, n, 100.);
+        // The uneven partition exercises parallel back substitution, and
+        // the passive node separates the two full-coordinate boundary rows.
+        for i in 0..513 {
+            let pin = if i % 2 == 0 { p } else { n };
+            b.add_osdi_instance("series", &[], &[], &[], &[pin, GROUND], 27.)?;
+        }
+        let circuit = b.build()?;
+        let run = |workers, packed| -> Result<_> {
+            let mut c = circuit.worker_clone()?;
+            c.set_osdi_workers(workers);
+            c.set_reduced_preset(Some(ReducedPreset::Ax));
+            c.reduced_newton = true;
+            c.chord_depth = 3;
+            {
+                let mut w = c.workspace.lock().unwrap();
+                assert!(w.prepare_reduced(&c));
+                let plan = w.reduced.as_mut().unwrap();
+                assert!(plan.packed_only && plan.boundary_span.is_none());
+                assert!(plan.x.is_empty());
+                assert_eq!(!plan.expansion.is_empty(), workers > 1);
+                plan.packed_only = packed;
+                if !packed {
+                    plan.x.resize(plan.index.len(), 0.);
+                }
+            }
+            let mut bits = Vec::new();
+            let mut x = c.initial();
+            let mut history = vec![0.; x.len()];
+            for step in 0..4 {
+                history[p.0] = 1e-3 + f64::from(step) * 1e-8;
+                let (y, report) = c.reduced_stage(f64::from(step), &x, 1., &history)?.unwrap();
+                let balance = report.balance.unwrap();
+                bits.extend(y.iter().chain(&balance.flow).map(|v| v.to_bits()));
+                x = y;
+            }
+            let timing = c.newton_timing();
+            assert!(timing.chord_solves > 0);
+            assert_eq!(timing.condense_fallbacks, 0);
+            Ok((bits, timing.chord_solves, c.sparse_calls()))
+        };
+        let reference = run(1, false)?;
+        for workers in [1, 4, 8, 20] {
+            assert_eq!(run(workers, true)?, reference);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stiff_diode_chord_must_pass_unlimited_kcl() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        b.set_newton_tolerances(1e-10, 1e-12, 1e-4)?;
+        let [d, mid] = ["d", "mid"].map(|name| b.node(name));
+        b.diode(d, GROUND, 1e-12, 0.026);
+        b.resistor(d, mid, 100.);
+        b.resistor(mid, GROUND, 100.);
+        let mut c = b.build()?;
+        c.reduced_newton = true;
+        c.chord_depth = 3;
+        let x = [0.65, 0.325];
+        let (.., current, g) = c.core.diodes[0].operating_point(&x);
+        let mut rhs = [current + x[0] / 200., 0.];
+        c.reduced_stage(0., &x, 1., &rhs)?.unwrap();
+        // A 50 uV step on the unchanged tangent passes the voltage test
+        // but the diode curvature leaves a residual far above tolerance.
+        rhs[0] += (g + 0.005) * 50e-6;
+        let (y, report) = c.reduced_stage(1., &x, 1., &rhs)?.unwrap();
+        assert!(c.newton_timing().chord_solves > 0);
+        assert!(report.iterations > 1 && report.balance.is_some());
+        check_kcl(&c, 1., &y, 1., &rhs)
+    }
+
+    #[test]
+    fn weak_comparator_and_singular_latch_recheck_the_live_tangent() -> Result<()> {
+        // Cross-coupled saturated gates. At 0.5 V their transconductance
+        // exactly cancels the differential load, leaving a singular fold.
+        let mut b = CircuitBuilder::new();
+        b.set_newton_tolerances(1e-10, 1e-14, 1e-4)?;
+        let [p, n, mid] = ["p", "n", "mid"].map(|name| b.node(name));
+        b.resistor(mid, GROUND, 1.);
+        for (drain, gate) in [(p, n), (n, p)] {
+            let mut mos = Mos1::level1(crate::MosType::Nmos, [drain, gate, GROUND, GROUND]);
+            mos.vth = 0.25;
+            mos.kp = 1. / 256.;
+            mos.isat = 0.;
+            mos.gmin = 0.;
+            b.mos1(mos);
+            b.resistor(drain, GROUND, 1024.);
+        }
+        let mut c = b.build()?;
+        c.reduced_newton = true;
+        c.chord_depth = 3;
+        let guess = [0.4999, 0.4999, 0.];
+        let mut drive = c.flow(0., &guess)?;
+        c.reduced_stage(0., &guess, 1., &drive)?.unwrap();
+        drive[0] += 1e-11;
+        drive[1] -= 1e-11;
+        let (x, report) = c.reduced_stage(1., &guess, 1., &drive)?.unwrap();
+        assert!(x[0] > x[1] && report.balance.is_some());
+        check_kcl(&c, 1., &x, 1., &drive)?;
+        // Re-establish carry after the weak differential transition.
+        let drive = c.flow(1.5, &guess)?;
+        c.reduced_stage(1.5, &guess, 1., &drive)?.unwrap();
+        let chords = c.newton_timing().chord_solves;
+        // A zero delta passes every current screen. The old, nonsingular
+        // factor must still fail to certify the changed live Jacobian.
+        let fold = [0.5, 0.5, 0.];
+        let drive = c.flow(2., &fold)?;
+        assert!(c.reduced_stage(2., &fold, 1., &drive)?.is_none());
+        assert!(c.newton_timing().chord_solves > chords);
+        Ok(())
+    }
 
     #[test]
     fn ax_extra_chord_needs_strong_contraction_and_stops_at_four() -> Result<()> {
