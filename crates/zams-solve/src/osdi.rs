@@ -9,6 +9,8 @@ pub use mismatch::{PelgromMismatch, PelgromParameter};
 mod scatter;
 #[path = "osdi/shadow.rs"]
 mod shadow;
+#[path = "osdi/tape.rs"]
+mod tape;
 // Keep the adjoint's jump replay inside the circuit module so it can use
 // the forward solver's private workspace and derivative stamps.
 #[path = "adjoint/startup.rs"]
@@ -2274,8 +2276,9 @@ pub(super) struct ReducedDevicePlan {
     // The circuit driver numbers its private blocks in device order.
     // Uniform five-row banks can stream corrections in that same order.
     five: Vec<FivePins>,
-    // The driver freezes its device pattern (including builtin devices)
-    // after building this plan. Bind it once on the first packed stamp.
+    // Compile symbolic offsets now. The driver freezes its matrix later,
+    // so the first packed stamp must still verify the actual layout.
+    pattern: Option<tape::Pattern>,
     jac_slots: std::sync::OnceLock<JacobianSlots>,
 }
 
@@ -2324,8 +2327,10 @@ struct ChunkGather {
     // Lane, original block ID and private voltage count, in device order.
     blocks: Vec<(usize, usize, usize)>,
     stamps: scatter::PrivateScatter,
+    tape: Vec<tape::Op>,
+    direct: bool,
     // Compact slot bindings in callback order. A pure Class A chunk
-    // borrows the original reduced indices instead.
+    // addresses the original reduced vector directly.
     rows: Vec<u32>,
     offsets: [usize; REDUCED_CHUNK + 1],
     len: usize,
@@ -2334,10 +2339,16 @@ struct ChunkGather {
 impl ChunkGather {
     fn new(devices: &[OsdiBoundaryOwnership], boundaries: &[Vec<u32>]) -> Self {
         let mut gather = Self::default();
-        if !devices
+        if devices
             .iter()
-            .any(|d| matches!(d, OsdiBoundaryOwnership::ClassB { .. }))
+            .all(|d| matches!(d, OsdiBoundaryOwnership::ClassA { .. }))
         {
+            for (j, device) in devices.iter().enumerate() {
+                if let OsdiBoundaryOwnership::ClassA { red_rows, .. } = device {
+                    gather.rows.extend(red_rows);
+                    gather.offsets[j + 1] = gather.rows.len();
+                }
+            }
             return gather;
         }
         for device in devices {
@@ -2382,10 +2393,21 @@ impl ChunkGather {
         gather
     }
 
-    fn fill(&self, step: &ReducedStep<'_>, dst: &mut [f64]) {
+    fn fill(&self, first: usize, step: &ReducedStep<'_>, dst: &mut [f64]) {
         let (red, mut private) = dst.split_at_mut(self.boundary.len());
         for (v, &row) in red.iter_mut().zip(&self.boundary) {
             *v = step.x[row as usize];
+        }
+        if !self.tape.is_empty() {
+            for (dst, block) in private
+                .as_chunks_mut::<5>()
+                .0
+                .iter_mut()
+                .zip(&step.private[first..])
+            {
+                dst.copy_from_slice(block.as_ref().unwrap().x);
+            }
+            return;
         }
         for &(_, id, n) in &self.blocks {
             let (x, rest) = private.split_at_mut(n);
@@ -2397,9 +2419,7 @@ impl ChunkGather {
 
 #[derive(Debug, PartialEq, Eq)]
 struct JacobianSlots {
-    // One slot per active Class A descriptor or row-major Schur entry.
-    slots: Vec<u32>,
-    scatter: std::sync::OnceLock<ReducedScatter>,
+    scatter: Arc<ReducedScatter>,
     nnz: usize,
     first_row: usize,
     base: usize,
@@ -2414,22 +2434,8 @@ impl JacobianSlots {
 use scatter::ReducedScatter;
 
 impl ReducedDevicePlan {
-    fn bind_jacobian(&self, jac: &mut Matrix) -> Option<JacobianSlots> {
-        let first_row = (0..jac.dim()).find(|&i| !jac.row(i).is_empty())?;
-        let col = jac.row(first_row)[0].0;
-        // Standalone evaluations can start with an unpacked, incomplete
-        // matrix. Only the frozen device matrix has stable flat slots.
-        jac.checked_entry_mut(first_row, col)?;
-        let mut slots = Vec::new();
-        let mut bind = |r: u32, c: u32| {
-            let row = r as usize;
-            let offset = jac
-                .row(row)
-                .binary_search_by_key(&(c as usize), |p| p.0)
-                .ok()?;
-            slots.push(u32::try_from(jac.row_slots(row).start + offset).ok()?);
-            Some(())
-        };
+    // One visit per active Class A descriptor or row-major Schur entry.
+    fn visit_pairs(&self, mut bind: impl FnMut(u32, u32) -> Option<()>) -> Option<()> {
         for device in &self.devices {
             match device {
                 OsdiBoundaryOwnership::ClassA { stamps, .. } => {
@@ -2448,9 +2454,32 @@ impl ReducedDevicePlan {
                 OsdiBoundaryOwnership::ClassC => unreachable!(),
             }
         }
+        Some(())
+    }
+
+    fn bind_jacobian(&self, jac: &mut Matrix) -> Option<JacobianSlots> {
+        let first_row = (0..jac.dim()).find(|&i| !jac.row(i).is_empty())?;
+        let col = jac.row(first_row)[0].0;
+        // Standalone evaluations can start with an unpacked, incomplete
+        // matrix. Only the frozen device matrix has stable flat slots.
+        jac.checked_entry_mut(first_row, col)?;
+        let scatter = if let Some(pattern) = self.pattern.as_ref().filter(|p| p.matches(jac)) {
+            Arc::clone(&pattern.scatter)
+        } else {
+            let mut slots = Vec::new();
+            self.visit_pairs(|r, c| {
+                let row = r as usize;
+                let offset = jac
+                    .row(row)
+                    .binary_search_by_key(&(c as usize), |p| p.0)
+                    .ok()?;
+                slots.push(u32::try_from(jac.row_slots(row).start + offset).ok()?);
+                Some(())
+            })?;
+            Arc::new(ReducedScatter::new(self, jac.nnz(), &slots))
+        };
         Some(JacobianSlots {
-            slots,
-            scatter: Default::default(),
+            scatter,
             nnz: jac.nnz(),
             first_row,
             base: jac.row(first_row).as_ptr().addr(),
@@ -2471,13 +2500,32 @@ impl ReducedDevicePlan {
         let _scatter = crate::profiling::Stage::Scatter.enter();
         let workers = workers_for(workers, outputs.len(), 64);
         let slopes = &scratch.physical.devices;
-        let Some(jac) = jac else {
-            // A short residual stream fits on the caller. Consume packed
-            // rows in device order without launching another scatter wave.
-            if !scratch.scatter.five.is_empty()
-                && dispatch.is_none()
-                && (workers == 1 || outputs.len() <= REDUCED_CHUNK * crate::linear::INLINE_JOBS)
-            {
+        if let Some(jac) = jac {
+            if self.jac_slots.get().is_none() {
+                if let Some(slots) = self.bind_jacobian(jac) {
+                    let _ = self.jac_slots.set(slots);
+                }
+            }
+            if let Some(map) = self.jac_slots.get().filter(|m| m.matches(jac)) {
+                return map.scatter.run(
+                    outputs,
+                    slopes,
+                    rhs,
+                    jac.entries_mut(),
+                    workers,
+                    &scratch.summaries,
+                    k.to_bits(),
+                    &mut scratch.scatter,
+                    dispatch,
+                );
+            }
+            // An unpacked or alternate standalone matrix has no stable offsets.
+            scratch.scatter.invalidate();
+            if scratch.scatter.five.is_empty() {
+                self.scatter_reduced::<true>(outputs, slopes, rhs, |r, c, v| {
+                    jac.add(r as usize, c as usize, v);
+                });
+            } else {
                 for (tile, pins) in scratch
                     .scatter
                     .five
@@ -2485,51 +2533,43 @@ impl ReducedDevicePlan {
                     .zip(self.five.chunks(REDUCED_CHUNK))
                 {
                     tile.add_rhs(pins, rhs);
-                }
-                return Ok(());
-            }
-            if workers > 1 && rhs.len() > 32 {
-                if let Some(map) = self.jac_slots.get() {
-                    let scatter = map.scatter.get_or_init(|| ReducedScatter::new(self, map));
-                    return scatter.run(
-                        outputs,
-                        slopes,
-                        rhs,
-                        &mut [],
-                        workers,
-                        &scratch.summaries,
-                        k.to_bits(),
-                        &mut scratch.scatter,
-                        dispatch,
-                    );
+                    tile.add_matrix(pins, jac);
                 }
             }
-            self.scatter_reduced::<false>(outputs, slopes, rhs, |_, _, _| {});
             return Ok(());
-        };
-        if self.jac_slots.get().is_none() {
-            if let Some(slots) = self.bind_jacobian(jac) {
-                let _ = self.jac_slots.set(slots);
+        }
+
+        // Keep short residual streams on the caller. A long stream can
+        // reuse the compiled row destinations even without a new matrix.
+        let packed = !scratch.scatter.five.is_empty();
+        let serial = dispatch.is_none()
+            && (workers == 1 || outputs.len() <= REDUCED_CHUNK * crate::linear::INLINE_JOBS);
+        if packed || (workers > 1 && rhs.len() > 32) {
+            if let Some(map) = self.jac_slots.get() {
+                return map.scatter.run(
+                    outputs,
+                    slopes,
+                    rhs,
+                    &mut [],
+                    if packed && serial { 1 } else { workers },
+                    &scratch.summaries,
+                    k.to_bits(),
+                    &mut scratch.scatter,
+                    dispatch,
+                );
             }
         }
-        if let Some(map) = self.jac_slots.get().filter(|m| m.matches(jac)) {
-            let scatter = map.scatter.get_or_init(|| ReducedScatter::new(self, map));
-            scatter.run(
-                outputs,
-                slopes,
-                rhs,
-                jac.entries_mut(),
-                workers,
-                &scratch.summaries,
-                k.to_bits(),
-                &mut scratch.scatter,
-                dispatch,
-            )?;
+        if packed {
+            for (tile, pins) in scratch
+                .scatter
+                .five
+                .iter()
+                .zip(self.five.chunks(REDUCED_CHUNK))
+            {
+                tile.add_rhs(pins, rhs);
+            }
         } else {
-            scratch.scatter.invalidate();
-            self.scatter_reduced::<true>(outputs, slopes, rhs, |r, c, v| {
-                jac.add(r as usize, c as usize, v);
-            });
+            self.scatter_reduced::<false>(outputs, slopes, rhs, |_, _, _| {});
         }
         Ok(())
     }
@@ -2637,6 +2677,7 @@ impl ReducedDevicePlan {
                 boundaries: Vec::new(),
                 gathers: Vec::new(),
                 five: Vec::new(),
+                pattern: None,
                 jac_slots: Default::default(),
             };
         };
@@ -2673,11 +2714,15 @@ impl ReducedDevicePlan {
             })
             .collect();
         let n_red = kept_nodes.iter().filter(|&&keep| keep).count();
+        let five = FivePins::bind(&devices, &boundaries);
         let gathers: Vec<_> = devices
             .chunks(REDUCED_CHUNK)
             .enumerate()
             .map(|(i, chunk)| {
                 let mut gather = ChunkGather::new(chunk, &boundaries);
+                if !five.is_empty() {
+                    gather.tape.reserve_exact(chunk.len());
+                }
                 for (j, device) in chunk.iter().enumerate() {
                     let d = i * REDUCED_CHUNK + j;
                     if let OsdiBoundaryOwnership::ClassB {
@@ -2685,7 +2730,19 @@ impl ReducedDevicePlan {
                         local_rows,
                     } = device
                     {
-                        gather.stamps.bind(j, &core.layouts[d].layout, local_rows);
+                        if five.is_empty()
+                            || core.layouts[d].layout.entries.len() != tape::BSIM_ENTRIES
+                        {
+                            gather.stamps.bind(j, &core.layouts[d].layout, local_rows);
+                        }
+                        if !five.is_empty() {
+                            let rows = &gather.rows[gather.offsets[j]..gather.offsets[j + 1]];
+                            gather.tape.push(tape::Op::compile(
+                                &core.layouts[d].layout,
+                                local_rows,
+                                rows,
+                            ));
+                        }
                         if boundaries[*block_id].len() == 4
                             && core.layouts[d].layout.node_mapping
                                 == [0, 1, 2, 3, 4, 5, 1, 1, 6, 7, 8]
@@ -2698,32 +2755,39 @@ impl ReducedDevicePlan {
                         }
                     }
                 }
+                if !gather.tape.is_empty() {
+                    gather.direct = gather.tape.iter().all(tape::Op::direct);
+                    gather.rows = Vec::new();
+                }
                 gather
             })
             .collect();
-        Self {
+        let mut plan = Self {
             eligible_for_reduced_newton: !devices.contains(&OsdiBoundaryOwnership::ClassC)
                 && gathers.iter().all(|g| u32::try_from(g.len).is_ok())
                 && u32::try_from(n_red).is_ok()
                 && u32::try_from(blocks.len()).is_ok(),
-            five: FivePins::bind(&devices, &boundaries),
+            five,
             devices,
             n_red,
             boundaries,
             gathers,
+            pattern: None,
             jac_slots: Default::default(),
+        };
+        if plan.eligible_for_reduced_newton && !plan.devices.is_empty() {
+            plan.pattern = tape::Pattern::compile(&plan, core, full_to_red);
         }
+        plan
     }
 
     fn binding(&self, i: usize) -> &[u32] {
         let gather = &self.gathers[i / REDUCED_CHUNK];
-        if !gather.rows.is_empty() {
+        if !gather.tape.is_empty() {
+            gather.tape[i % REDUCED_CHUNK].binding()
+        } else {
             let j = i % REDUCED_CHUNK;
             &gather.rows[gather.offsets[j]..gather.offsets[j + 1]]
-        } else if let OsdiBoundaryOwnership::ClassA { red_rows, .. } = &self.devices[i] {
-            red_rows
-        } else {
-            unreachable!()
         }
     }
 }
@@ -2821,6 +2885,9 @@ struct PassiveChunk {
     revision: u64,
     offsets: [u16; REDUCED_CHUNK],
     zero_rc: u16,
+    // A fixed bank of +0 conductances and zero capacitances stays +0
+    // for every finite integration weight, including a negative zero.
+    fixed_zero: bool,
     combined: Vec<f64>,
     // Only standalone callers need a bitwise witness at the input boundary.
     unbound: Vec<f64>,
@@ -2878,6 +2945,20 @@ impl PassiveChunk {
         }
         // One contiguous row-major slab per callback, in descriptor order.
         self.invalidate_factors();
+        let key = Some((generation, k.to_bits()));
+        if fixed && self.key.is_some_and(|(g, _)| g == generation) && self.fixed_zero {
+            // Even when the passive slab is identical, the revision above
+            // retires all active/affine factors at the previous weight.
+            self.key = key;
+            return false;
+        }
+        if !fixed {
+            self.fixed_zero = false;
+        } else if self.key.is_none_or(|(g, _)| g != generation) || !self.unbound.is_empty() {
+            self.fixed_zero = blocks.clone().all(|(_, b)| {
+                b.g_ii.iter().all(|g| g.to_bits() == 0) && b.c_ii.iter().all(|&c| c == 0.)
+            });
+        }
         self.combined.clear();
         self.unbound.clear();
         self.zero_rc = 0;
@@ -2896,7 +2977,7 @@ impl PassiveChunk {
                 self.unbound.extend_from_slice(b.c_ii);
             }
         }
-        self.key = Some((generation, k.to_bits()));
+        self.key = key;
         false
     }
 
@@ -2965,42 +3046,50 @@ impl Default for ReducedSummary {
 }
 
 impl ReducedSummary {
+    #[inline]
+    fn include(&mut self, output: &ReducedOutput) {
+        self.limited |= output.limited;
+        self.limit_correction |= output.limit_correction;
+        self.private_norm = self.private_norm.max(output.private_norm);
+        if let Some(h) = output.bound_step {
+            self.bound_step = self.bound_step.min(h);
+        }
+    }
+
     fn collect(&mut self, outputs: &[ReducedOutput]) {
         // Include cached matrix-and-RHS hits, which skip assembly entirely.
         for output in outputs {
-            self.limited |= output.limited;
-            self.limit_correction |= output.limit_correction;
-            self.private_norm = self.private_norm.max(output.private_norm);
-            if let Some(h) = output.bound_step {
-                self.bound_step = self.bound_step.min(h);
-            }
+            self.include(output);
         }
     }
 }
 
 // A Class B instance covers its entire block and shared interiors are
 // rejected by build(). Thus each such output owns exactly one block cache.
-// The trailing portion of local is the cached Schur matrix and delta RHS.
+// Place the frequently updated keys and residual status on one line. The
+// generic solver keeps its Schur matrix and delta RHS in local. Five-row
+// banks use the flat factor and terminal streams and leave local empty.
 #[derive(Default)]
+#[repr(C, align(64))]
 struct ReducedOutput {
+    last_k_bits: u64,
+    // Zero retires the active factor after an affine replacement.
+    active_revision: u64,
+    private_norm: f64,
+    active_rhs: Vec<f64>,
+    cache: Option<Box<PrivateCache>>,
+    native_jac: bool,
+    limit_correction: bool,
     limited: bool,
     bound_step: Option<f64>,
     local: Vec<f64>,
     // Row swaps must survive even for active devices without a TRAL cache.
     pivots: [u8; DENSE_MAX],
-    private_norm: f64,
-    limit_correction: bool,
     // Pivot column -> original block interior offset.
     permutation: ColumnOrder,
-    last_k_bits: u64,
     last_affine: Option<Arc<Anchor>>,
-    native_jac: bool,
-    active_rhs: Vec<f64>,
     #[cfg(test)]
     residual_key: Vec<u64>,
-    // Zero retires the active factor after an affine replacement.
-    active_revision: u64,
-    cache: Option<Box<PrivateCache>>,
 }
 
 // Interior columns have the same size bound as the pivot rows. Keep
@@ -3283,6 +3372,7 @@ pub(super) struct ReducedScratch {
     jacobian_generation: u64,
     summaries: Vec<ReducedSummary>,
     scatter: scatter::ScatterCache,
+    factors: Vec<tape::Batch>,
     reference: Arc<()>,
     private_norm: f64,
     limit_correction: bool,
@@ -4416,6 +4506,7 @@ impl ReducedDevicePlan {
         jac: &mut [DeviceSlopes],
         summary: &mut ReducedSummary,
         voltages: &mut [f64],
+        mut tape: Option<tape::Worker<'_>>,
         mut observation: Option<&mut shadow::Chunk>,
     ) -> Result<()> {
         *summary = ReducedSummary::default();
@@ -4428,24 +4519,47 @@ impl ReducedDevicePlan {
         let request = if voltages.is_empty() {
             request
         } else {
-            gather.fill(step, voltages);
+            gather.fill(first, step, voltages);
             local = DeviceEvaluation {
                 x: voltages,
                 ..*request
             };
             &local
         };
-        // A failed private pivot permits a full Newton retry, but a later
-        // callback in this chunk can still rule out that retry.
-        let mut assembly = Ok(());
-        let mut borrowed = [const { None }; REDUCED_CHUNK];
         let count = batch.len();
-        let values = &mut borrowed[..count];
         // The locked TRAL hint only affects private factors. The native
         // batch still runs in descriptor order and can witness a SAMPLE.
         if request.need_jacobian && (request.trial.is_none() || tangent.is_some()) {
             StrictDevice::begin_chunk(strict, batch);
         }
+        if !MEASURE
+            && gather.direct
+            && request.trial.is_none()
+            && locked.is_none()
+            && tangents.is_none()
+            && tangent.is_none()
+            && probe.is_none()
+        {
+            return tape.unwrap().native(
+                step,
+                request,
+                batch,
+                &step.private[first..first + count],
+                passives,
+                same_reference,
+                lane_bits,
+                strict,
+                history,
+                dst,
+                jac,
+                summary,
+            );
+        }
+        // A failed private pivot permits a full Newton retry, but a later
+        // callback in this chunk can still rule out that retry.
+        let mut assembly = Ok(());
+        let mut borrowed = [const { None }; REDUCED_CHUNK];
+        let values = &mut borrowed[..count];
         let mut strict_slots = [const { None }; REDUCED_CHUNK];
         for (slot, device) in strict_slots.iter_mut().zip(strict) {
             *slot = device.as_mut();
@@ -4675,9 +4789,10 @@ impl ReducedDevicePlan {
                         anchor.valid = false;
                     }
                 } else if request.trial.is_none() {
-                    device.capture(
+                    device.capture_checked(
                         self.binding(i).iter().map(|&p| request.x[p as usize]),
                         active,
+                        slot.limit_correction,
                     );
                 }
                 // StrictDevice::bank qualifies the replayable 12-state
@@ -4811,8 +4926,28 @@ impl ReducedDevicePlan {
             }
             if assembly.is_ok() {
                 let start = MEASURE.then(Instant::now);
-                assembly = if request.need_jacobian {
+                if request.need_jacobian {
                     slot.native_jac = native_jac;
+                }
+                assembly = if let Some(worker) = &mut tape {
+                    worker
+                        .assemble(
+                            j,
+                            &block,
+                            local_rows,
+                            step.k,
+                            out,
+                            slot,
+                            slopes,
+                            bits,
+                            request.need_jacobian,
+                        )
+                        .map(|frozen| {
+                            if request.need_jacobian && frozen {
+                                summary.frozen_mask |= 1 << j;
+                            }
+                        })
+                } else if request.need_jacobian {
                     block
                         .assemble_jacobian(bits, local_rows, step.k, out, slot, slopes)
                         .map(|frozen| {
@@ -4898,10 +5033,17 @@ impl ReducedDevicePlan {
             }
             // Validate every split, including the last, before relying on
             // the one-to-one binding between factors and output chunks.
-            for (i, ((saved, pins), dx)) in slots.iter().zip(pins).zip(blocks).enumerate() {
-                if offsets[range.start + i + 1] != base + (i + 1) * 5 {
-                    return Err(error("missing private OSDI correction block"));
-                }
+            if offsets[range.start..=range.end]
+                .iter()
+                .enumerate()
+                .any(|(i, &v)| v != base + i * 5)
+            {
+                return Err(error("missing private OSDI correction block"));
+            }
+            if !scratch.factors.is_empty() {
+                return tape::expand(&scratch.factors, range.start, pins, dx_red, blocks);
+            }
+            for ((saved, pins), dx) in slots.iter().zip(pins).zip(blocks) {
                 match pins.len {
                     1 => saved.expand_five::<7>(&pins.rows[..1], dx_red, dx),
                     2 => saved.expand_five::<8>(&pins.rows[..2], dx_red, dx),
@@ -5252,7 +5394,10 @@ impl ReducedDevicePlan {
             self.five.len().div_ceil(REDUCED_CHUNK),
             scatter::FiveTile::default,
         );
-        let mut tiles = scratch.scatter.five.iter_mut();
+        scratch
+            .factors
+            .resize_with(scratch.scatter.five.len(), tape::Batch::default);
+        let mut tiles = scratch.scatter.five.iter_mut().zip(&mut scratch.factors);
         let mut counters = arenas
             .bsim4_lanes
             .as_deref_mut()
@@ -5324,7 +5469,11 @@ impl ReducedDevicePlan {
                 (
                     i * chunk,
                     passives.next().unwrap(),
-                    tiles.next(),
+                    tiles.next().map(|(values, batch)| tape::Worker {
+                        ops: &self.gathers[i].tape,
+                        batch,
+                        values,
+                    }),
                     pass.and_then(|p| counters.next().map(|c| (c, p))),
                     if save_misses {
                         let state = history.next().unwrap();
@@ -5419,6 +5568,7 @@ impl ReducedDevicePlan {
                     slopes,
                     summary,
                     local,
+                    tile,
                     observation.as_deref_mut(),
                 );
                 if let Some((counter, pass)) = counter {
@@ -5436,13 +5586,6 @@ impl ReducedDevicePlan {
                     if saved.as_ref().is_none_or(|(index, _)| first < *index) {
                         *saved = Some((first, err));
                     }
-                } else if let Some(tile) = tile {
-                    let refresh = if need_jacobian {
-                        !summary.frozen_mask
-                    } else {
-                        0
-                    };
-                    tile.collect(dst, &self.five[first..], refresh);
                 }
                 Ok(())
             },
@@ -7882,16 +8025,24 @@ impl StrictDevice {
         pins: impl Iterator<Item = f64>,
         out: &zams_osdi::InstanceEvalOutput<'_>,
     ) {
-        // SAMPLE starts from zero VDS. A negative incoming VDS can take
-        // a different reconstruction branch even without limiting.
-        self.reusable = self.reusable
-            && !out.limited
-            && out.bound_step.is_none()
+        let correction = self.reusable
             && out
                 .lim_rhs_resist
                 .iter()
                 .chain(out.lim_rhs_react)
-                .all(|&v| v == 0.);
+                .any(|&v| v != 0.);
+        self.capture_checked(pins, out, correction);
+    }
+
+    fn capture_checked(
+        &mut self,
+        pins: impl Iterator<Item = f64>,
+        out: &zams_osdi::InstanceEvalOutput<'_>,
+        correction: bool,
+    ) {
+        // SAMPLE starts from zero VDS. A negative incoming VDS can take
+        // a different reconstruction branch even without limiting.
+        self.reusable = self.reusable && !out.limited && out.bound_step.is_none() && !correction;
         if self.reusable {
             let (voltage, residual) = self.rows.split_at_mut(out.f.len());
             for (v, x) in voltage.iter_mut().zip(pins) {
@@ -12366,6 +12517,7 @@ mod tests {
             boundaries: Vec::new(),
             gathers: Vec::new(),
             five: Vec::new(),
+            pattern: None,
             jac_slots: Default::default(),
         };
         let mut outputs = Vec::new();
@@ -12452,11 +12604,11 @@ mod tests {
         // One worker and parallel workers use the same slot groups.
         let matrix = run(1, true, false)?;
         let residual = run(1, false, false)?;
-        assert!(plan.jac_slots.get().unwrap().scatter.get().is_some());
+        assert!(!plan.jac_slots.get().unwrap().scatter.jac.is_empty());
         for workers in [2, 4, 8, 12, 16, 20, 32] {
             assert_eq!(residual, run(workers, false, false)?);
         }
-        let scatter = plan.jac_slots.get().unwrap().scatter.get().unwrap();
+        let scatter = &plan.jac_slots.get().unwrap().scatter;
         // One hot rail plus 1,415 remaining writes in 256-write grains.
         assert_eq!(scatter.rhs.len(), 7);
         assert!((2..=32).contains(&scatter.jac.len()));
@@ -14168,10 +14320,14 @@ mod tests {
 
     #[test]
     fn five_row_tiles_match_scalar_scatter_and_partitioned_expansion() -> Result<()> {
+        check_five_tiles::<257, 41>()?;
+        // Cross two 32-callback windows and a full 128-destination stripe.
+        check_five_tiles::<{ 64 * REDUCED_CHUNK + 257 }, 139>()
+    }
+
+    fn check_five_tiles<const COUNT: usize, const N: usize>() -> Result<()> {
         // All four terminal counts, a partial callback and nonzero worker
         // offsets. Tied rails are sensitive to both order and signed zero.
-        const COUNT: usize = 257;
-        const N: usize = 41;
         let boundaries: Vec<_> = (0..COUNT)
             .map(|d| {
                 (0..=d % 4)
@@ -14200,6 +14356,7 @@ mod tests {
             n_red: N,
             eligible_for_reduced_newton: true,
             gathers: Vec::new(),
+            pattern: None,
             jac_slots: Default::default(),
         };
         assert_eq!(plan.five.len(), COUNT);
@@ -14293,6 +14450,27 @@ mod tests {
             )?;
             assert!(same_state(&reference, &rhs));
             assert!(jac.value_bits().eq(expected.value_bits()));
+            if matrix {
+                // A second packed allocation must not reuse the first
+                // matrix's binding. The insertion path consumes the same tile.
+                let mut other = jac.clone();
+                for (_, v) in other.entries_mut() {
+                    *v = -0.;
+                }
+                assert!(!plan.jac_slots.get().unwrap().matches(&other));
+                let mut rhs = [-0.; N];
+                plan.stamp_reduced(
+                    &outputs,
+                    &mut bank,
+                    &mut rhs,
+                    Some(&mut other),
+                    workers,
+                    1.,
+                    None,
+                )?;
+                assert!(same_state(&reference, &rhs));
+                assert!(other.value_bits().eq(expected.value_bits()));
+            }
         }
         bank.outputs = outputs;
         let offsets: Vec<_> = (0..=COUNT).map(|d| 5 * d).collect();
@@ -14335,6 +14513,7 @@ mod tests {
                 boundaries: vec![boundary.clone()],
                 gathers: Vec::new(),
                 five: Vec::new(),
+                pattern: None,
                 jac_slots: Default::default(),
             };
             let red: Vec<_> = (0..nb).map(|_| sample()).collect();
@@ -14587,16 +14766,29 @@ mod tests {
             .collect();
         let mut red = vec![None; c.core.init.len()];
         red[..4].copy_from_slice(&[Some(2), Some(0), Some(3), Some(1)]);
-        let plan = ReducedDevicePlan::build(
-            &c.core,
-            &red.iter().map(Option::is_some).collect::<Vec<_>>(),
-            &red,
-            &blocks,
-        );
+        let kept: Vec<_> = red.iter().map(Option::is_some).collect();
+        let plan = ReducedDevicePlan::build(&c.core, &kept, &red, &blocks);
         assert!(plan.eligible_for_reduced_newton);
         assert_eq!(plan.gathers[0].schur5, u16::MAX);
+        assert!(plan.gathers.iter().all(|g| g.direct));
+        // Give the scalar reference neither the five-row layout nor
+        // precompiled descriptor destinations.
+        let mut scalar = ReducedDevicePlan::build(&c.core, &kept, &red, &blocks);
+        scalar.five.clear();
+        scalar.pattern = None;
+        scalar.gathers = scalar
+            .devices
+            .chunks(REDUCED_CHUNK)
+            .map(|chunk| ChunkGather::new(chunk, &scalar.boundaries))
+            .collect();
         let mut reference = None;
-        for workers in [1, 6, 12, 20] {
+        for (plan, workers) in [
+            (&scalar, 1),
+            (&plan, 1),
+            (&plan, 6),
+            (&plan, 12),
+            (&plan, 20),
+        ] {
             assert_eq!(eval_workers(workers, COUNT), workers);
             let c = c.worker_clone()?;
             let mut w = c.workspace.lock().unwrap();
@@ -14664,6 +14856,13 @@ mod tests {
                 )?;
                 let mut dx = vec![Vec::new(); COUNT];
                 plan.expand_private_deltas(s, &[0.01, -0.02, 0.03, -0.04], &mut dx)?;
+                assert_eq!(s.factors.is_empty(), plan.five.is_empty());
+                if let Some(pattern) = &plan.pattern {
+                    assert!(Arc::ptr_eq(
+                        &pattern.scatter,
+                        &plan.jac_slots.get().unwrap().scatter
+                    ));
+                }
                 let mut bits = vec![
                     status.0 as u64,
                     status.1.to_bits(),
@@ -14677,6 +14876,7 @@ mod tests {
                         .flat_map(|a| a.state_slice().iter().map(|v| v.to_bits())),
                 );
                 bits.extend(matrix.value_bits());
+                bits.push(s.has_limit_correction() as u64);
                 Ok((rhs, bits))
             };
             let k = 1e9;
@@ -15095,6 +15295,7 @@ mod tests {
             boundaries: vec![vec![0]],
             gathers: Vec::new(),
             five: Vec::new(),
+            pattern: None,
             jac_slots: Default::default(),
         };
         // Column 1's original maximum is 100. The tiny independent
