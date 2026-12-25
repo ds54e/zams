@@ -143,6 +143,11 @@ impl MacroSpec {
                 after,
             });
         }
+        // Timing functions are the sum of all high minterms. Omitting
+        // any input vector would silently assign it a low output.
+        if !arcs.is_empty() && (width >= usize::BITS as usize || states.len() != 1 << width) {
+            return Err("macro timing requires a complete truth table".into());
+        }
         let temp = fields.remove("nom_temperature").map(number).transpose()?;
         let gmin = number(fields.remove("gmin").unwrap_or("1e-12"))?;
         if gmin <= 0. || gmin / 10. == 0. || temp.is_some_and(|t| t <= -273.15) {
@@ -312,7 +317,16 @@ impl Bench<'_> {
         let build = || m.builder(deck, i, 1., Some((a, source.clone(), load)));
         let c = if s.cold {
             build()?.build()?
-        } else if let Some(cache) = &self.pristine {
+        } else if load == 0. {
+            // A missing load capacitor must never seed the worker's layout.
+            self.fallbacks += 1;
+            build()?.build()?
+        } else {
+            // Check restamp eligibility on the first job too, as in Bench::circuit.
+            if self.pristine.is_none() {
+                self.pristine = Some(build()?.build()?);
+            }
+            let cache = self.pristine.as_ref().unwrap();
             match build()?.restamp(cache.clone()) {
                 Ok(c) => c,
                 Err(_) => {
@@ -320,10 +334,6 @@ impl Bench<'_> {
                     build()?.build()?
                 }
             }
-        } else {
-            let c = build()?.build()?;
-            self.pristine = Some(c.clone());
-            c
         };
         let y = c.node(&m.pins[a.output].name.to_ascii_lowercase()).unwrap();
         let rails = m
@@ -343,7 +353,6 @@ impl Bench<'_> {
             vec![],
             true,
         )?;
-        let power = |sim: &Simulator| rails.iter().map(|&(n, v)| -v * sim.voltage(n)).sum::<f64>();
         let mut energy = 0.;
         let mut charge = 0.;
         let mut wave = vec![(0., sim.voltage(y))];
@@ -351,10 +360,15 @@ impl Bench<'_> {
             if wave.len() > 2_000_000 {
                 return Err("macro step budget exceeded".into());
             }
-            let (t, p, current) = (sim.time, power(&sim), sim.voltage(input));
-            sim.step(end)?;
-            energy += (sim.time - t) * 0.5 * (power(&sim) + p);
-            charge -= (sim.time - t) * 0.5 * (sim.voltage(input) + current);
+            let (step, _) = sim.step(end)?;
+            // At a ramp corner the outgoing displacement current can jump.
+            // Integrate each accepted quadratic with its own one-sided limits.
+            let integral = |n| {
+                let i = |u| step.node_at(n, u);
+                (step.end - step.start) * (i(0.) + 4. * i(0.5) + i(1.)) / 6.
+            };
+            energy -= rails.iter().map(|&(n, v)| v * integral(n)).sum::<f64>();
+            charge -= integral(input);
             wave.push((sim.time, sim.voltage(y)));
         }
         sim.finish_transient()?;

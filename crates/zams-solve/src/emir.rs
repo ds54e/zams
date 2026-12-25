@@ -11,6 +11,8 @@ pub struct WireTrace {
     pub peak: f64,
     pub peak_time: f64,
     pub drop_v: f64,
+    /// Estimated current uncertainty from subtracting nearly equal voltages.
+    pub cancellation_a: f64,
 }
 impl Circuit {
     /// Input order is extraction order, including parallel resistors.
@@ -34,6 +36,7 @@ impl Circuit {
                     peak: 0.,
                     peak_time: 0.,
                     drop_v: 0.,
+                    cancellation_a: 0.,
                 }
             })
             .collect()
@@ -75,6 +78,19 @@ pub fn peak_voltage(step: &DenseStep, right: &[f64], p: Node, n: Node) -> f64 {
     peak(step.sample_polynomial(v), v(&step.last)).max(v(right).abs())
 }
 impl WireTrace {
+    /// Roundoff in a single current sample due to voltage cancellation.
+    pub fn current_roundoff(&self, x: &[f64]) -> f64 {
+        let (p, n, g) = self.current;
+        let (a, b) = (voltage(x, p), voltage(x, n));
+        // When the drop is smaller than both potentials, the rounding
+        // scale is set by the operands. A direct current row has b = 0.
+        if (a - b).abs() < a.abs().min(b.abs()) {
+            (f64::EPSILON * a.abs() + f64::EPSILON * b.abs()) * g.abs()
+        } else {
+            0.
+        }
+    }
+
     pub fn dc(&self, x: &[f64], pad: Node) -> (f64, f64) {
         let (p, n, g) = self.current;
         let drop = |i| (voltage(x, pad) - voltage(x, i)).abs();
@@ -91,8 +107,18 @@ impl WireTrace {
             self.peak = f64::NAN;
             return;
         }
-        let current = |x: &[f64]| (voltage(x, p) - voltage(x, n)) * g;
-        let q = step.sample_polynomial(current);
+        let mut current = |x: &[f64]| {
+            self.cancellation_a = self.cancellation_a.max(self.current_roundoff(x));
+            (voltage(x, p) - voltage(x, n)) * g
+        };
+        let last = current(&step.last);
+        let q = Quadratic::through(
+            current(&step.first),
+            current(&step.stage),
+            last,
+            step.middle,
+        );
+        let settled = current(right);
         let dt = step.end - step.start;
         // Orthogonal shifted Legendre basis. Squaring then integrating
         // leaves only the diagonal moments, even across a sign change.
@@ -105,8 +131,8 @@ impl WireTrace {
         if vertex > 0. && vertex < 1. {
             self.sample(step.time_at(vertex), q.at(vertex));
         }
-        self.sample(step.end, current(&step.last));
-        self.sample(step.end, current(right));
+        self.sample(step.end, last);
+        self.sample(step.end, settled);
         for end in [self.p, self.n] {
             self.drop_v = self.drop_v.max(peak_voltage(step, right, pad, end));
         }
@@ -122,6 +148,7 @@ impl WireTrace {
     /// complete replay to coarse interpolation of a ringing package.
     pub fn merge_replay(&mut self, fine: &Self, replay: &PeakReplay, refined_moments: bool) {
         self.sample(fine.peak_time, fine.peak);
+        self.cancellation_a = self.cancellation_a.max(fine.cancellation_a);
         if replay.capped {
             self.drop_v = self.drop_v.max(fine.drop_v);
             return;

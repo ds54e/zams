@@ -66,8 +66,20 @@ fn combine(a: Status, b: Status) -> Status {
         _ => Status::Unknown,
     }
 }
+#[cfg(test)]
 fn verdict(currents: [Option<f64>; 3], limits: [Option<f64>; 3], resolved: bool) -> Status {
     interval_verdict(currents, limits, resolved, [0.; 3])
+}
+fn current_verdict(i: f64, limit: f64, delta: f64) -> Status {
+    if !i.is_finite() || !limit.is_finite() || limit <= 0. {
+        Status::Unknown
+    } else if i.abs() - delta > limit {
+        Status::Fail
+    } else if i.abs() + delta <= limit {
+        Status::Pass
+    } else {
+        Status::Inconclusive
+    }
 }
 fn interval_verdict(
     currents: [Option<f64>; 3],
@@ -88,15 +100,7 @@ fn interval_verdict(
             combine(
                 status,
                 match pair {
-                    (Some(i), Some(l)) if i.is_finite() && l.is_finite() && l > 0. => {
-                        if i.abs() - delta > l {
-                            Status::Fail
-                        } else if i.abs() + delta <= l {
-                            Status::Pass
-                        } else {
-                            Status::Inconclusive
-                        }
-                    }
+                    (Some(i), Some(l)) => current_verdict(i, l, delta),
                     _ => Status::Unknown,
                 },
             )
@@ -138,6 +142,7 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
                 "--tile-k",
                 "--tc1",
                 "--reduction",
+                "--peak-basis",
             ]
             .iter()
             .any(|&key| flags.contains_key(key)))
@@ -233,6 +238,7 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
     let mut gamma = 0;
     let mut bounce = 0_f64;
     let mut resolved = false;
+    let mut time_resolved = false;
     let mut dc = None;
     let mut grade_refined = false;
     if let Some((_, stop)) = deck.tran {
@@ -305,10 +311,13 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
                 }
                 write!(out, r#""accepted_steps":{steps},"#)?;
             }
-            if !resolved {
-                break;
-            }
             for (i, t) in traces.iter().enumerate() {
+                // Refinement cannot recover a voltage drop lost to roundoff,
+                // even when the trajectory is constant across all meshes.
+                uncertainty[i] = [t.cancellation_a; 3];
+                if !resolved {
+                    continue;
+                }
                 let (avg, rms) = t.moments(stop);
                 let now = [avg, rms, t.peak];
                 // Bound the signed difference before taking the magnitude.
@@ -316,15 +325,15 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
                 // of a peak between adjacent dense polynomials.
                 if level > 0 && !constant {
                     uncertainty[i] = std::array::from_fn(|j| {
-                        4. * (now[j] - previous[i][j]).abs() + 64. * f64::EPSILON * t.peak
+                        4. * (now[j] - previous[i][j]).abs()
+                            + (64. * f64::EPSILON * t.peak).max(t.cancellation_a)
                     });
-                    straddles[i] =
-                        interval_verdict(now.map(Some), thresholds[i], true, uncertainty[i])
-                            == Status::Inconclusive;
                 }
+                straddles[i] = interval_verdict(now.map(Some), thresholds[i], true, uncertainty[i])
+                    == Status::Inconclusive;
                 previous[i] = now;
             }
-            if level >= 2 && !straddles.contains(&true) {
+            if !resolved || level >= 2 && !straddles.contains(&true) {
                 break;
             }
             let next = 0.5 * widest.min(config.max_step);
@@ -338,7 +347,9 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
             config.max_step = next;
             config.initial_step = config.initial_step.min(next);
         }
-        resolved &= !straddles.contains(&true);
+        // A limit overlap affects the aggregate and the wire whose
+        // interval straddles the limit. Other wires keep their own bounds.
+        time_resolved = resolved && !straddles.contains(&true);
     } else {
         let x = c.operating_point(None, None, &Backend::Auto)?;
         if x.len() >= 100_000 {
@@ -355,7 +366,7 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
     }
     write!(
         out,
-        r#""file":{},"gamma_dim":{gamma},"time_resolved":{resolved},"ground_bounce_v":{},"segments":["#,
+        r#""file":{},"gamma_dim":{gamma},"time_resolved":{time_resolved},"ground_bounce_v":{},"segments":["#,
         quoted(&map.file),
         num(Some(bounce))
     )?;
@@ -365,6 +376,7 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
             (None, None, None, None)
         } else if let Some(x) = &dc {
             let (i, v) = trace.dc(x, pad);
+            uncertainty[idx][0] = trace.current_roundoff(x);
             (Some(i), None, None, Some(v))
         } else {
             let (i, rms) = trace.moments(deck.tran.unwrap().1);
@@ -378,25 +390,22 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
             && drop.is_some_and(f64::is_finite)
             && bounce.is_finite()
             && dt.is_none_or(f64::is_finite);
-        let s = if dc.is_some() {
-            verdict([avg, rms, peak], max, valid)
-        } else {
-            interval_verdict([avg, rms, peak], max, valid, uncertainty[idx])
-        };
+        let s = interval_verdict([avg, rms, peak], max, valid, uncertainty[idx]);
         status = combine(status, s);
-        if s == Status::Unknown {
+        if matches!(s, Status::Unknown | Status::Inconclusive) {
             *unresolved += 1;
         }
         if crate::outcome::json() && s == Status::Fail {
-            for ((metric, current), limit) in ["avg", "rms", "peak"]
+            for (((metric, current), limit), delta) in ["avg", "rms", "peak"]
                 .into_iter()
                 .zip([avg, rms, peak])
                 .zip(max)
+                .zip(uncertainty[idx])
             {
                 let Some((i, l)) = current.zip(limit) else {
                     continue;
                 };
-                if !i.is_finite() || i.abs() <= l {
+                if current_verdict(i, l, delta) != Status::Fail {
                     continue;
                 }
                 let object = format!("{}/{}", seg.net_name, seg.segment_id);

@@ -143,20 +143,14 @@ impl History {
         }
     }
     fn arrive(&mut self, at: PhysTime, runt: bool) {
-        for row in std::mem::take(&mut self.pending).into_iter().flatten() {
-            if !runt && super::jitter::coincident(at, row.clock) {
-                if self.last[1] == Some(row.clock) {
-                    self.last[1] = None;
-                }
-                self.record(
-                    1,
-                    Row {
-                        data: row.clock,
-                        ..row
-                    },
-                    Kind::SetupHold,
-                );
+        // The first five captures suffice for worst setup, but only
+        // the latest capture can coincide with the data arrival.
+        if !runt {
+            if let Some(clock) = self.last[1].filter(|&t| super::jitter::coincident(at, t)) {
+                self.depart(clock);
             }
+        }
+        for row in std::mem::take(&mut self.pending).into_iter().flatten() {
             let arrival = if runt || super::jitter::coincident(at, row.clock) {
                 self.last[0]
             } else {

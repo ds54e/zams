@@ -397,6 +397,69 @@ fn design(deck: &Temp, args: &[&str]) -> (Reading, String) {
     )
 }
 
+#[test]
+fn design_crossings_include_the_right_limit_of_source_jumps() {
+    let deck = Temp::write(
+        "* divider with two jumps followed by a ramp
+.param rr=1k
+V1 in 0 PWL(0 0 1n 0 1n 1 2n 1 2n 0 3n 0 4n 1 5n 0)
+R1 in x {rr}
+R2 x 0 1k
+.tran 1n 5n
+.end\n",
+    );
+    let args = [
+        "rr",
+        "--analysis",
+        "tran",
+        "--probe",
+        "rise(x,0.25);fall(x,0.25)",
+    ];
+    let (r, _) = design(&deck, &args);
+    // Both sides of the resistor stencil cross at the source breakpoints.
+    assert_eq!(r.y, [1e-9, 2e-9]);
+    assert_eq!(r.columns[0], [0., 0.]);
+    let (values, _) = design(&deck, &[&args[..], &["--values"]].concat());
+    assert_eq!(values.y, r.y);
+}
+
+#[test]
+fn design_phase_margin_keeps_the_turn_before_the_sweep() {
+    // At nominal rr, T(s) = 8.85 / (1 + 0.001 s)^3. The sweep starts
+    // after the negative-real crossing but before unity.
+    let deck = Temp::write(
+        "* three buffered poles
+.param rr=1k
+Rp p 0 {rr}
+Rn n 0 1k
+G1 0 a n 0 1m
+R1 a 0 1k
+C1 a 0 1u
+G2 0 b a 0 1m
+R2 b 0 1k
+C2 b 0 1u
+G3 p 0 b 0 17.7m
+C3 p 0 2u
+Vprobe p n 0
+.stb Vprobe dec 100 280 1k
+.end\n",
+    );
+    let args = ["rr", "--analysis", "stb", "--probe", "pm"];
+    let w = (8.85_f64.powf(2. / 3.) - 1.).sqrt();
+    let pm = 180. - 3. * w.atan().to_degrees();
+    let (r, _) = design(&deck, &args);
+    assert_eq!(r.methods, ["adjoint"]);
+    assert!((r.y[0] - pm).abs() < 1e-9, "{r:?}");
+    let at = |rr: &str| {
+        design(&deck, &[&args[..], &["--values", "--set", rr]].concat())
+            .0
+            .y[0]
+    };
+    assert!((at("rr=1k") - pm).abs() < 1e-9);
+    let fd = (at("rr=1000.01") - at("rr=999.99")) / 0.02;
+    assert!((r.columns[0][0] / fd - 1.).abs() < 1e-7);
+}
+
 // The two reference runs each elaborate a fresh deck and adapt their own
 // transient grid. Use the actual spacing of the representable endpoints.
 fn resistor_fd(body: &str, args: &[&str]) -> (Reading, f64) {

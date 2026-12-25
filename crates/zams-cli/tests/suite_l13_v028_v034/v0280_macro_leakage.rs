@@ -64,6 +64,110 @@ fn independent_two_rail_divider() {
     }
 }
 #[test]
+fn timing_macro_cannot_assume_omitted_truth_table_rows_are_low() {
+    let dir = Case::new();
+    fs::write(
+        dir.0.join("buf.sp"),
+        "* y follows a for both b levels\nR1 vdd 0 1k\nCa a 0 10f\nCb b 0 20f\nEbuf d 0 a 0 1\nRy d y 1k\n.end\n",
+    )
+    .unwrap();
+    let spec = r#"netlist="buf.sp"
+slews_ps=[30]
+loads_ff=[10]
+[macro]
+name="Buf"
+supplies=["vdd:1"]
+pins=["a:input:vdd","b:input:vdd","y:output:vdd"]
+states=["00","10","01","11"]
+arcs=["a:y:00"]"#;
+    let (lib, _) = dir.run(spec, &[]);
+    assert!(lib.contains(r#"function : "(a & !b) | (a & b)";"#));
+    let incomplete = spec.replace(r#","01","11""#, "");
+    let out = dir.command(&incomplete).output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("complete truth table"));
+    assert_eq!(fs::read_to_string(dir.0.join("cell.lib")).unwrap(), lib);
+}
+
+#[test]
+fn macro_pin_charge_and_rail_energy_use_the_current_on_each_ramp_segment() {
+    let dir = Case::new();
+    // The isolated RC changes the adaptive mesh without loading a or vdd.
+    // Ca transfers 10 fC and the 1 V rail delivers -10/+10 fJ per edge.
+    fs::write(
+        dir.0.join("cap.sp"),
+        "* rail capacitor\nR1 vdd 0 1k\nCa a vdd 10f\nEbuf d 0 a 0 1\nRz d z 1k\nCz z 0 10f\nRy y 0 1k\n.end\n",
+    )
+    .unwrap();
+    let spec = r#"netlist="cap.sp"
+max_hidden_j=1.003e-14
+slews_ps=[6]
+loads_ff=[10]
+[macro]
+name="Buf"
+supplies=["vdd:1"]
+pins=["a:input:vdd","y:output:vdd"]
+states=["0","1"]
+arcs=["a:y:0"]"#;
+    let (lib, _) = dir.run(spec, &[]);
+    for (field, expected) in [
+        ("capacitance : ", 0.01),
+        ("rise_power (passive) { values (\"", -0.01),
+        ("fall_power (passive) { values (\"", 0.01),
+    ] {
+        let value = lib
+            .split_once(field)
+            .unwrap()
+            .1
+            .split([';', '"'])
+            .next()
+            .unwrap();
+        assert!(
+            (value.parse::<f64>().unwrap() - expected).abs() < 1e-10,
+            "{field}{value}"
+        );
+    }
+}
+
+#[test]
+fn macro_fallback_count_is_independent_of_worker_assignment() {
+    let dir = Case::new();
+    let spec = r#"netlist="buf.sp"
+slews_ps=[30]
+loads_ff=[0,10,20]
+[macro]
+name="Buf"
+supplies=["vdd:1"]
+pins=["a:input:vdd","y:output:vdd"]
+states=["0","1"]
+arcs=["a:y:0"]"#;
+    // Zero load requires a fresh build for each edge. A switch forces
+    // that same fallback for every nonzero load too.
+    for (extra, expected) in [
+        ("", 2),
+        (
+            "S1 vdd k vdd 0 sw\n.model sw sw(ron=10 roff=10000 vt=0.5)\nRsw k 0 1k",
+            6,
+        ),
+    ] {
+        fs::write(
+            dir.0.join("buf.sp"),
+            format!("* buffer\nR1 vdd 0 1k\nCa a 0 10f\nEbuf d 0 a 0 1\nRy d y 1k\nCy y 0 5f\n{extra}\n.end\n"),
+        )
+        .unwrap();
+        let (cold, _) = dir.run(spec, &["--cold"]);
+        for n in ["1", "4"] {
+            let (lib, report) = dir.run(spec, &["--threads", n]);
+            assert_eq!(lib, cold);
+            assert!(
+                report.contains(&format!(r#""fallback_builds":{expected},"#)),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
 fn reverse_diode_gmin_dominates() {
     let dir = Case::new();
     fs::write(

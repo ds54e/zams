@@ -315,6 +315,54 @@ fn diff_stb_rejects_invalid_probe_pairs() {
     }
 }
 
+fn reference_margins(trace: &[Z]) -> Vec<f64> {
+    let mut expected = Vec::new();
+    let mut phase = trace[0].im.atan2(trace[0].re).to_degrees();
+    for z in trace.windows(2) {
+        let step = z[1] / z[0];
+        let delta = step.im.atan2(step.re).to_degrees();
+        if (z[0].abs() > 1.) != (z[1].abs() > 1.) {
+            let weight = -z[0].abs().ln() / (z[1].abs() / z[0].abs()).ln();
+            // Orient the margin using the reference gain's crossing direction.
+            let margin = 180. + phase + weight * delta;
+            expected.push(if z[1].abs() > 1. { -margin } else { margin });
+        }
+        phase += delta;
+    }
+    expected
+}
+
+#[test]
+fn differential_margins_reverse_sign_on_rising_unity_crossings() {
+    // Replace the first pole with a high pass and the last with an all pass.
+    // T = (4/sqrt(3)) s(1-s)/(1+s)^3 with s normalized to 1 ms.
+    // At w = 1/sqrt(3) and sqrt(3), phase is -30 and -150 degrees.
+    let circuit = three_poles()
+        .replace("Ra a b 1k\nCa b 0 1u", "Ca a b 1u\nRa b 0 1k")
+        .replace(
+            "Gout r 0 g 0 8m",
+            "Gout r 0 g 0 9.237604307034013m\nGsub 0 r f 0 4.618802153517007m",
+        );
+    let rows = Bench::new("diff-bandpass").cli(
+        &format!("{circuit}\n.stb Vp dec 100 10 1k"),
+        "stb",
+        &["--diff-probes", "Vp,Vn"],
+    );
+    for off in [0, 8] {
+        let trace: Vec<_> = rows.iter().map(|r| phasor(&r[off..])).collect();
+        let actual = rows
+            .iter()
+            .map(|r| r[off + 6])
+            .filter(|p| p.is_finite())
+            .collect();
+        for margins in [actual, reference_margins(&trace)] {
+            assert_eq!(margins.len(), 2);
+            assert!((margins[0] + 150.).abs() < 0.02, "{margins:?}");
+            assert!((margins[1] - 30.).abs() < 0.02, "{margins:?}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires third_party/osdi SG13G2 PSP103 model library and ngspice-47"]
 fn ngspice47_sg13g2_ota_cmfb_four_excitations() {
@@ -405,17 +453,7 @@ Cn rn 0 2p",
         }
     }
     for (mode, trace) in reference.iter().enumerate() {
-        let mut expected = Vec::new();
-        let mut phase = trace[0].im.atan2(trace[0].re).to_degrees();
-        for z in trace.windows(2) {
-            let step = z[1] / z[0];
-            let delta = step.im.atan2(step.re).to_degrees();
-            if (z[0].abs() > 1.) != (z[1].abs() > 1.) {
-                let weight = -z[0].abs().ln() / (z[1].abs() / z[0].abs()).ln();
-                expected.push(180. + phase + weight * delta);
-            }
-            phase += delta;
-        }
+        let expected = reference_margins(trace);
         let actual: Vec<_> = rows
             .iter()
             .map(|r| r[6 + 8 * mode])

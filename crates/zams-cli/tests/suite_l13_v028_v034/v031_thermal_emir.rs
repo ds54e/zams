@@ -148,6 +148,102 @@ fn run(dir: &Path, args: &[&str], ok: bool) -> String {
     text
 }
 
+fn em_at_average_limit(peak_ma: &str) -> json::Json {
+    let dir = test_dir::create("emir-interval");
+    fs::write(
+        dir.join("d.sp"),
+        "Supply\nVp pad 0 1\nI1 x 0 sin(1m 1m 1meg)\nI2 y 0 0.25m\n.tran 10n 1u\n.end\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("r.dspf"),
+        "R1 pad x 10 W=1u layer=M1\nR2 pad y 10 W=1u layer=M1\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("l.toml"),
+        format!("[M1]\navg=\"1 mA/um\"\nrms=\"2 mA/um\"\npeak=\"{peak_ma} mA/um\"\n"),
+    )
+    .unwrap();
+    let report = run(
+        &dir,
+        &[
+            "emir", "d.sp", "--pad", "pad", "--dspf", "r.dspf", "--limits", "l.toml", "--json",
+        ],
+        false,
+    );
+    fs::remove_dir_all(dir).unwrap();
+    json::parse(&report)
+}
+
+#[test]
+fn em_peak_violation_does_not_promote_uncertain_average_to_failure() {
+    // Exactly one cycle. The 1 mA average is at its limit and only the
+    // 2 mA peak is a proven excess, even on a mesh rounding the mean up.
+    let doc = em_at_average_limit("1.5");
+    assert_eq!(doc["checks"].array().len(), 2, "{doc:?}");
+    assert_eq!(doc["checks"].array()[1]["name"].string(), "pad/R1.peak");
+    assert_eq!(doc["diagnostics"].array().len(), 1);
+}
+
+#[test]
+fn em_limit_overlap_does_not_invalidate_other_wires() {
+    let doc = em_at_average_limit("3");
+    assert_eq!(doc["exit_code"].number(), 5.);
+    assert_eq!(
+        doc["checks"].array()[0]["reason"].string(),
+        "1 inconclusive segments"
+    );
+    let wires = doc["summary"]["segments"].array();
+    assert_eq!(wires[0]["status"].string(), "INCONCLUSIVE");
+    assert_eq!(wires[1]["status"].string(), "PASS");
+}
+
+#[test]
+fn em_voltage_cancellation_cannot_certify_a_limit() {
+    let dir = test_dir::create("emir-cancellation");
+    // At 1 V, 2 pA through 1.1 µΩ is invisible in the node voltages.
+    // At 1 µΩ the solver has an independent current row and sees the excess.
+    // Conversely, (1 - 0.99) / 10 rounds above the exact 1 mA boundary.
+    let tran = ".tran 1n 5n";
+    for (r, load, limit_ma, analysis, expected) in [
+        ("1e-6", "2p", "1e-9", tran, "FAIL"),
+        ("1.1e-6", "2u", "0.001", tran, "FAIL"),
+        ("1.1e-6", "0.5u", "0.001", tran, "PASS"),
+        ("1.1e-6", "2p", "1e-9", tran, "INCONCLUSIVE"),
+        ("1.1e-6", "sin(2p 1p 1meg)", "1e-9", tran, "INCONCLUSIVE"),
+        ("10", "1m", "1", tran, "INCONCLUSIVE"),
+        ("10", "1m", "1", "", "INCONCLUSIVE"),
+    ] {
+        fs::write(
+            dir.join("d.sp"),
+            format!("Supply\nVp pad 0 1\nI1 x 0 {load}\n{analysis}\n.end\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("r.dspf"), format!("R1 pad x {r} W=1u layer=M1\n")).unwrap();
+        let l = format!("\"{limit_ma} mA/um\"");
+        fs::write(
+            dir.join("l.toml"),
+            format!("[M1]\navg={l}\nrms={l}\npeak={l}\n"),
+        )
+        .unwrap();
+        let report = run(
+            &dir,
+            &[
+                "emir", "d.sp", "--pad", "pad", "--dspf", "r.dspf", "--limits", "l.toml", "--json",
+            ],
+            expected == "PASS",
+        );
+        let doc = json::parse(&report);
+        assert_eq!(
+            doc["summary"]["segments"].array()[0]["status"].string(),
+            expected,
+            "{report}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn em_unknown_never_pass() {
     let dir = test_dir::create("emir");
@@ -407,6 +503,7 @@ fn passing_thermal_audit_cannot_skip_wire_flags() {
         &["--tile-k", "0"],
         &["--tc1", "0"],
         &["--reduction", "none"],
+        &["--peak-basis", "refined"],
     ] {
         let report = run(&dir, &[&args[..], flags].concat(), false);
         assert!(report.contains("\"status\":\"UNKNOWN\""), "{report}");

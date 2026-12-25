@@ -226,6 +226,11 @@ impl Request<'_> {
                             break;
                         }
                     }
+                    // The dense polynomial ends on the incoming side of a
+                    // jump. The settled state at the same time owns its edge.
+                    if hit.is_none() && f(1.) < 0. && sign * (sim.voltage(node) - threshold) >= 0. {
+                        *hit = Some(step.end);
+                    }
                 }
             }
         }
@@ -267,7 +272,7 @@ impl Request<'_> {
         if self.analysis == "stb" {
             let grid = lti::prepare_sweep(deck, "stb", self.flags)?;
             let probe = &deck.stb.as_ref().ok_or("missing .stb")?.probe;
-            let report = if let Some(keys) = keys {
+            let mut report = if let Some(keys) = keys {
                 let params: Vec<_> = keys
                     .iter()
                     .cloned()
@@ -279,6 +284,9 @@ impl Request<'_> {
                 c.stb_values(&grid, probe, backend)
                     .map_err(crate::outcome::execution)?
             };
+            if self.probes.contains(&"pm") {
+                super::super::acmatch::align_phase_margin(&c, probe, self.workers, &mut report)?;
+            }
             return self
                 .probes
                 .iter()

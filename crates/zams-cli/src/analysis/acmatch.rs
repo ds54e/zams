@@ -133,6 +133,42 @@ pub(super) fn ac_parameters(parameters: Vec<DcMismatchParameter>) -> Vec<Paramet
         .collect()
 }
 
+// The mismatch solver starts at the requested grid. Recover the phase
+// branch at its refined crossing without changing derivatives.
+pub(super) fn align_phase_margin(
+    c: &Circuit,
+    probe: &str,
+    workers: usize,
+    r: &mut zams_solve::StbMismatch,
+) -> Result<()> {
+    if let (Some(unity), Some(pm)) = (&r.unity_gain_hz, &mut r.phase_margin_deg) {
+        let mut trace = lti::StabilityTrace::default();
+        trace.batch(
+            &[unity.value],
+            |hz| c.stb_sweep_with_workers(hz, probe, workers, &Backend::Auto),
+            |_, _| {},
+        )?;
+        // Match the solver's crossing direction before comparing turns.
+        // At an exact grid hit use the local logarithmic gain slope.
+        let rising = r
+            .points
+            .iter()
+            .rev()
+            .find(|p| p.frequency_hz <= unity.value)
+            .is_some_and(|p| {
+                if p.frequency_hz == unity.value {
+                    (p.d_t_d_omega / p.return_ratio).re > 0.
+                } else {
+                    p.return_ratio.abs() < 1.
+                }
+            });
+        let margin = trace.margin_at_unity()?;
+        let margin = if rising { -margin } else { margin };
+        pm.value += 360. * ((margin - pm.value) / 360.).round();
+    }
+    Ok(())
+}
+
 pub(super) fn stability(
     c: &Circuit,
     probe: &str,
@@ -171,29 +207,7 @@ pub(super) fn stability(
                 &Backend::Auto,
             )
             .map_err(crate::outcome::execution)?;
-        // The mismatch solver starts at the requested grid. Recover the
-        // phase branch at its refined crossing without changing derivatives.
-        if let (Some(unity), Some(pm)) = (&r.unity_gain_hz, &mut r.phase_margin_deg) {
-            let mut trace = lti::StabilityTrace::default();
-            trace.batch(&[unity.value], tian, |_, _| {})?;
-            // Match the solver's crossing direction before comparing turns.
-            // At an exact grid hit use the local logarithmic gain slope.
-            let rising = r
-                .points
-                .iter()
-                .rev()
-                .find(|p| p.frequency_hz <= unity.value)
-                .is_some_and(|p| {
-                    if p.frequency_hz == unity.value {
-                        (p.d_t_d_omega / p.return_ratio).re > 0.
-                    } else {
-                        p.return_ratio.abs() < 1.
-                    }
-                });
-            let margin = trace.margin_at_unity()?;
-            let margin = if rising { -margin } else { margin };
-            pm.value += 360. * ((margin - pm.value) / 360.).round();
-        }
+        align_phase_margin(c, probe, workers, &mut r)?;
         [r.unity_gain_hz, r.phase_margin_deg, r.gain_margin_db]
     };
     table.columns(

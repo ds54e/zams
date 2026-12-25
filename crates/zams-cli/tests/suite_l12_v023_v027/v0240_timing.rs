@@ -122,6 +122,28 @@ fn coincidence_only_hold_files_and_non_binding() {
     );
 }
 #[test]
+fn coincident_hold_after_more_than_five_captures_in_transition() {
+    if !installed("iverilog") {
+        return;
+    }
+    let b = Bench::new();
+    // Data crosses 0.4 V at 20 ps and 0.6 V at 30 ps. The six rising
+    // clock crossings run from 25 through 30 ps, including that arrival.
+    deck(
+        &b,
+        "PWL(0 0 50p 1)",
+        "PWL(0 0 24.7p 0 25.2p 1 25.4p 0 25.7p 0 26.2p 1 26.4p 0 \
+             26.7p 0 27.2p 1 27.4p 0 27.7p 0 28.2p 1 28.4p 0 \
+             28.7p 0 29.2p 1 29.4p 0 29.7p 0 30.2p 1 30.4p 0)",
+    );
+    let m = map(&SETUP.replace(r#""setup_ps":1,"#, ""));
+    let r = b.cosim(&m, "icarus", &[], 1);
+    ps(&check(&r, "test_physical_hold")["value"], 0.);
+    let physical = &r["summary"]["timing"].array()[0]["physical"];
+    assert_eq!(physical["worst"].array()[0]["cycle"].number(), 6.);
+}
+
+#[test]
 fn near_departure_far_arrival_and_mid_transition() {
     if !installed("iverilog") {
         return;
