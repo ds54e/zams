@@ -854,6 +854,57 @@ fn v5_correlated_noise_projects_one_flow_only_for_white_sampling() -> zams_osdi:
 }
 
 #[test]
+fn v5_flow_noise_mfactor_preserves_projected_correlation() -> zams_osdi::Result<()> {
+    let lib = open_compat("v5_parallel", &["-DTHERMAL_NOII"])?;
+    let power = 4. * 1.380649e-23 * 300.;
+    for copies in [1., 4., 10., 20., 0.5] {
+        let mut b = lib.instance("PSP103_mock")?;
+        let scope = if copies == 0.5 { Model } else { Instance };
+        b.set_real_param(scope, "m", copies)?;
+        let mut arena = b.setup(300., &[7, 3], 8)?;
+        let bias = [0.5, 0., 0.];
+        let white = arena.white_noise(&bias, 0.)?;
+        let periodic = arena.periodic_noise(&bias, 0.)?;
+        let tape = arena.noise_tape(&bias, &[1., 1e9])?;
+        let flow = &white.sources[0];
+        assert_eq!(flow.rows, [(7, 2. * copies), (3, -2. * copies)]);
+        assert_eq!(periodic.sources[0].rows, [(8, 1.)]);
+        // The flow diagonal is 1/2. Its projected power must remain twice
+        // that of the independent channel, even after terminal projection.
+        let direct = 2. * (copies * power);
+        assert!((flow.density * flow.rows[0].1.powi(2) / direct - 2.).abs() < 1e-14);
+        assert!((white.c_igid_squared.unwrap() - 2. / 3.).abs() < 1e-14);
+        let bits = [flow.density, direct, -0.].map(f64::to_bits);
+        for sample in [white, periodic] {
+            let psd: Vec<_> = sample.sources.iter().map(|s| s.density.to_bits()).collect();
+            assert_eq!(psd, bits);
+        }
+        for row in 0..2 {
+            let psd: Vec<_> = tape
+                .densities(row)
+                .unwrap()
+                .iter()
+                .map(|p| p.to_bits())
+                .collect();
+            assert_eq!(psd, bits);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn v5_flow_noise_rejects_mixed_row_scaling() -> zams_osdi::Result<()> {
+    let lib = open_compat("v5_mixed", &["-DTHERMAL_NOII", "-DMIXED_NOISE_ROWS"])?;
+    let mut b = lib.instance("PSP103_mock")?;
+    b.set_real_param(Instance, "$mfactor", 4.)?;
+    assert!(matches!(
+        b.setup(300., &[7, 3], 8),
+        Err(OsdiError::UnsupportedFeature(reason)) if reason.contains("mixes flow and potential")
+    ));
+    Ok(())
+}
+
+#[test]
 fn v5_thermal_noise_scales_with_kelvin_and_preserves_negative_zero() -> zams_osdi::Result<()> {
     let lib = open_compat("v5_thermal", &["-DTHERMAL_NOII"])?;
     assert_eq!(lib.version(), AbiVersion::V0_5);
