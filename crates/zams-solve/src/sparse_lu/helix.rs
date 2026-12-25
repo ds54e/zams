@@ -2417,6 +2417,10 @@ impl HelixLu {
 }
 
 #[cfg(test)]
+#[path = "compact_tests.rs"]
+mod compact_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
