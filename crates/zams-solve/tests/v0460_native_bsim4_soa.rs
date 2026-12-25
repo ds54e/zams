@@ -351,7 +351,6 @@ fn full_tiles_and_tail_in_worker_pool() -> Result<()> {
 }
 
 #[test]
-#[cfg(not(debug_assertions))]
 fn spice_levels_route_without_a_library() -> Result<()> {
     let deck = ".model mn nmos level=54 vth0=.5
 .model mp pmos level=14 vth0=-.5
@@ -363,7 +362,19 @@ Mn out in 0 0 mn w=1.1 l=.16
 Cload out 0 4f";
     let c = parse_netlist(deck)?;
     assert!(c.osdi_model_info(0).is_none());
-    assert!(c.dc(0., &Backend::Sparse)?[c.node("out").unwrap().0] > 1.7);
+    let out = c.node("out").unwrap();
+    assert!(c.dc(0., &Backend::Sparse)?[out.0] > 1.7);
+    for result in [
+        c.dc_sensitivity((out, GROUND), &Backend::Sparse),
+        c.ac_sensitivity(&FREQ, (out, GROUND), &Backend::Sparse),
+    ] {
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("BSIM4 parameter sensitivities require bsim4_ecl.osdi"),
+            "{err}"
+        );
+    }
     let error = parse_netlist(&format!("{deck}\nMx x in 0 0 mn foo_unsupported=1")).unwrap_err();
     assert!(error.to_string().contains("unknown OSDI model"));
     Ok(())

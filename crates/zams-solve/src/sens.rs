@@ -1,6 +1,6 @@
 //! Operating-point and phasor sensitivities of flattened element parameters.
 use super::lti::SWEEP_CHUNKS;
-use super::osdi::ArenaRecipe;
+use super::osdi::{ArenaRecipe, InstanceBinding};
 use super::{voltage, Circuit, CircuitBuilder, DcTerms, Equation, EvalMode, Node, Source, GROUND};
 use crate::device::DiodeCapacitance;
 use crate::linear::{rank_threshold, row_divisor, Backend, Csc, Matrix};
@@ -279,7 +279,12 @@ impl CircuitBuilder {
             }
             'l' => Device::Inductor(self.inductors.len() - 1),
             's' | 'w' => Device::Switch(self.switches.len() - 1),
-            'm' | 'n' => Device::Osdi(self.arenas.len() - 1),
+            'm' | 'n' => {
+                let Some(InstanceBinding::Osdi(index)) = self.libraries.last_instance else {
+                    return;
+                };
+                Device::Osdi(index)
+            }
             'v' | 'i' => Device::Source {
                 index: self.sources.len() - 1,
                 polar,

@@ -139,6 +139,7 @@ pub(crate) fn native_error(e: zams_osdi::OsdiError) -> crate::api::AmsError {
 #[derive(Default)]
 pub(super) struct Libraries {
     native_bsim4: NativeBsim4,
+    pub(super) last_instance: Option<InstanceBinding>,
     regroup: bool,
     bypass: Option<bool>,
     experimental_anchor: Option<bool>,
@@ -147,6 +148,13 @@ pub(super) struct Libraries {
     pub(super) recipes: Vec<(ArenaRecipe, PurityReport)>,
     certificates: Arc<QualificationCache>,
     models: ModelCards,
+}
+
+// The deck reader binds internal ICs and sensitivity parameters immediately
+// after each M/N card. Only a descriptor-backed instance owns an arena.
+pub(super) enum InstanceBinding {
+    Osdi(usize),
+    NativeBsim4([Option<Node>; 5]),
 }
 
 struct LoadedLibrary {
@@ -201,8 +209,6 @@ impl PreparedModel {
 struct NativeBsim4 {
     force: bool,
     pending: Vec<Bsim4Instance>,
-    paths: std::collections::BTreeSet<String>,
-    last_private: Option<[Option<Node>; 5]>,
     counts: Option<Arc<[AtomicU64; 2]>>,
 }
 
@@ -301,28 +307,16 @@ impl CircuitBuilder {
             sb.unwrap_or(b),
             db.unwrap_or(b),
         ];
-        let bank = &mut self.libraries.native_bsim4;
-        bank.last_private = Some(private);
-        bank.pending.push(Bsim4Instance {
+        self.libraries.native_bsim4.pending.push(Bsim4Instance {
             params,
             rows,
             fingerprint: digest.0,
         });
+        self.libraries.last_instance = Some(InstanceBinding::NativeBsim4(private));
         Ok(())
     }
 
     fn bind_native_bsim4(&mut self) {
-        let paths = std::mem::take(&mut self.libraries.native_bsim4.paths);
-        if !paths.is_empty() {
-            // The deck reader records every M/N as the most recent foreign
-            // arena. Never let a built-in alias a neighbouring library device.
-            let entries = std::mem::take(&mut self.sens_devices);
-            for entry in &entries {
-                if !matches!(entry.1, sens::Device::Osdi(_)) || !paths.contains(&entry.0) {
-                    self.sens_devices.push(entry.clone());
-                }
-            }
-        }
         let pending = std::mem::take(&mut self.libraries.native_bsim4.pending);
         let gmin = self.gmin.unwrap_or(Self::DEFAULT_GMIN);
         for group in pending.chunks(Lane8::WIDTH) {
@@ -1569,18 +1563,22 @@ impl CircuitBuilder {
     }
 
     pub(crate) fn bind_osdi_ics(&mut self, path: &str, locals: &[&str]) {
-        if let Some(rows) = self.libraries.native_bsim4.last_private {
-            for (&name, row) in ["di", "si", "bi", "sbulk", "dbulk"].iter().zip(rows) {
-                if let Some(row) = row {
-                    for local in locals.iter().filter(|s| s.eq_ignore_ascii_case(name)) {
-                        self.osdi_ic_nodes.insert(format!("{path}.{local}"), row);
+        let index = match self.libraries.last_instance {
+            Some(InstanceBinding::Osdi(index)) => index,
+            Some(InstanceBinding::NativeBsim4(rows)) => {
+                for (&name, row) in ["di", "si", "bi", "sbulk", "dbulk"].iter().zip(rows) {
+                    if let Some(row) = row {
+                        for local in locals.iter().filter(|s| s.eq_ignore_ascii_case(name)) {
+                            self.osdi_ic_nodes.insert(format!("{path}.{local}"), row);
+                        }
                     }
                 }
+                return;
             }
-            return;
-        }
-        let arena = self.arenas.last().unwrap();
-        let first = self.libraries.recipes.last().unwrap().0.first;
+            None => return,
+        };
+        let arena = &self.arenas[index];
+        let first = self.libraries.recipes[index].0.first;
         for local in locals {
             if let Some(id) = arena
                 .node_names()
@@ -1611,19 +1609,10 @@ impl CircuitBuilder {
                 numeric,
                 tnom_c,
             } => {
-                self.add_native_bsim4(descriptor, numeric, instance, terminals, temp_c, *tnom_c)?;
-                if let Some(path) = path {
-                    // The deck reader unconditionally computes arenas.len()-1
-                    // for the sensitivity entry after this call.
-                    if cfg!(debug_assertions) && self.arenas.is_empty() {
-                        return Err(error("debug deck sensitivity recording requires a loaded OSDI arena; use CircuitBuilder::add_osdi_instance for built-in BSIM4"));
-                    }
-                    self.libraries.native_bsim4.paths.insert(path.into());
-                }
-                return Ok(());
+                return self
+                    .add_native_bsim4(descriptor, numeric, instance, terminals, temp_c, *tnom_c);
             }
         };
-        self.libraries.native_bsim4.last_private = None;
         let lib = &card.library;
         let model = card.model.as_ref();
         let tnom_c = card.tnom_c;
@@ -1779,7 +1768,9 @@ impl CircuitBuilder {
             .count();
         self.init.resize(self.init.len() + count, 0.);
         self.libraries.recipes.push((recipe, report.clone()));
+        let index = self.arenas.len();
         self.arenas.push(arena);
+        self.libraries.last_instance = Some(InstanceBinding::Osdi(index));
         Ok(())
     }
 }
@@ -16738,6 +16729,28 @@ mod tests {
             b.load_osdi_library(mock_mos())?;
         }
         Ok(b)
+    }
+
+    #[test]
+    fn native_bsim4_does_not_alias_osdi_sensitivity_targets() -> Result<()> {
+        let mut b = mock_mos_builder()?;
+        let pins = [b.node("d"), b.node("g"), GROUND, GROUND];
+        for (name, model) in [
+            ("m1", "bsim4_ecl"),
+            ("n2", "mos4"),
+            ("n3", "bsim4_ecl"),
+            ("m4", "mos4"),
+        ] {
+            let mut card = b.prepare_osdi_model(model, &[], &[], None, &pins)?;
+            b.add_osdi_instance_at(&mut card, vec![], &pins, 27., Some(name))?;
+            b.record_sens_primitive(name, char::from(name.as_bytes()[0]), None);
+        }
+        assert!(matches!(
+            b.sens_devices.ordinary(),
+            [(first, sens::Device::Osdi(0)), (second, sens::Device::Osdi(1))]
+                if first == "n2" && second == "m4"
+        ));
+        Ok(())
     }
 
     #[test]
