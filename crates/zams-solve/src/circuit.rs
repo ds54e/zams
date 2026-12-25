@@ -57,6 +57,7 @@ pub use circuit_probe::probe_overrides;
 pub(crate) use circuit_probe::ProbeBiases;
 #[path = "condense.rs"]
 mod condense;
+use condense::reduced::modal::{ModalOptions, ModalPassiveBlock};
 #[doc(hidden)]
 pub use condense::reduced::PassiveSchur;
 pub(crate) use condense::reduced::PASSIVE_BORDER_TAG;
@@ -3812,6 +3813,7 @@ impl CircuitBuilder {
             tight_initial_dc: false,
             adapter_mode: zams_api::AdapterMode::Off,
             reduced_preset: None,
+            modal_rc: None,
             channels: self.channels.into(),
             legacy_line_model: false,
             topology: Arc::new(()),
@@ -4284,6 +4286,7 @@ pub struct Circuit {
     dc_block_local: bool,
     adapter_mode: zams_api::AdapterMode,
     pub(crate) reduced_preset: Option<ReducedPreset>,
+    modal_rc: Option<Arc<ModalOptions>>,
     // The deck retains all ICs for diagnostics. Only independent voltage
     // clamps replace KCL in the initial operating point and its adjoint.
     active_clamps: Option<Arc<[Node]>>,
@@ -5436,7 +5439,8 @@ impl ReducedNewton {
         shape: &mut Option<ReducedShape>,
     ) -> std::result::Result<Self, &'static str> {
         let lump = circuit.reduced_newton;
-        Self::build_tangent_observed(circuit, workers, pattern, lump, shape)
+        let modal = circuit.modal_rc.as_deref().copied();
+        Self::build_tangent_observed(circuit, workers, pattern, lump, shape, modal)
     }
 
     fn build_tangent(
@@ -5445,7 +5449,7 @@ impl ReducedNewton {
         pattern: &Matrix,
         lump: bool,
     ) -> std::result::Result<Self, &'static str> {
-        Self::build_tangent_observed(circuit, workers, pattern, lump, &mut None)
+        Self::build_tangent_observed(circuit, workers, pattern, lump, &mut None, None)
     }
 
     fn build_tangent_observed(
@@ -5454,6 +5458,7 @@ impl ReducedNewton {
         pattern: &Matrix,
         lump: bool,
         shape: &mut Option<ReducedShape>,
+        modal: Option<ModalOptions>,
     ) -> std::result::Result<Self, &'static str> {
         let core = &circuit.core;
         // Only known terminal laws may be moved to the boundary. In
@@ -5843,12 +5848,15 @@ impl ReducedNewton {
             active_c.add_scaled(&c, 1.);
             None
         } else {
+            // Only a successful projection can replace an exact Schur
+            // action. The identical G,C partition backs every fallback.
+            let modal = modal.and_then(|options| ModalPassiveBlock::new(&g, &c, m, options).ok());
             let passive = condense::reduced::PassiveSchur::new_timed(g, c, m, workers)
                 .map_err(|_| "invalid_passive_partition")?;
-            Some(
-                condense::reduced::ReducedDomainAssembler::new(passive, &symbolic)
-                    .map_err(|_| "invalid_reduced_pattern")?,
-            )
+            let mut assembler = condense::reduced::ReducedDomainAssembler::new(passive, &symbolic)
+                .map_err(|_| "invalid_reduced_pattern")?;
+            assembler.modal = modal.map(Box::new);
+            Some(assembler)
         };
         let triplets = |a: &Matrix| {
             (0..m)
@@ -7154,6 +7162,18 @@ impl ReducedNewton {
         };
         self.expand_endpoint(k, history.rhs, &core.q, q)
             .map_err(|_| ExpandAssemble)?;
+        if let Some(modal) = self.assembler.as_mut().and_then(|a| a.active_modal()) {
+            modal
+                .audit(
+                    &self.interior,
+                    &core.g,
+                    &core.q.lin,
+                    k,
+                    &self.y,
+                    history.rhs,
+                )
+                .map_err(|_| ExpandAssemble)?;
+        }
         let mut refreshed_generation = None;
         if let Some(native) = &mut w.native {
             let pool = native.pool.clone();
@@ -7916,14 +7936,18 @@ impl Circuit {
         // Successive stages can share the accepted image. Record changes
         // from the previous stage before the next limited stamp.
         let mut entry = w.reduced_entry_image.take();
-        let mut exact_retry = false;
+        enum ExactRetry {
+            Unlump,
+            DisableModal,
+        }
+        let mut retry = None;
         loop {
             let before = crate::profiling::Stage::Assembly
                 .enter()
                 .map(|_| reduced.phases());
             if before.is_some() {
                 let profile = w.reduced_profile.get_or_insert_with(Default::default);
-                if !exact_retry {
+                if retry.is_none() {
                     let count = reduced.boundary_couplings;
                     profile.ax_lumped_caps = Some((count, count - reduced.dropped_caps.len()));
                 }
@@ -7990,10 +8014,11 @@ impl Circuit {
             match result {
                 Ok(stage) => {
                     w.reduced_failures = 0;
-                    w.reduced_recovery.exact_retry_succeeded += u64::from(exact_retry);
-                    // Checkpoints omit the retry decision. A successful
-                    // exact retry must leave the next stage cold on both paths.
-                    if exact_retry {
+                    w.reduced_recovery.exact_retry_succeeded += u64::from(retry.is_some());
+                    // A boundary-lumping retry stays cold for checkpoint
+                    // replay. Retire a failed diagnostic projection for
+                    // this workspace instead of rebuilding it every stage.
+                    if matches!(retry, Some(ExactRetry::Unlump)) {
                         reduced.lu.flush_updates(&mut w.sparse.lu_updates);
                     } else {
                         w.reduced = Some(reduced);
@@ -8062,12 +8087,21 @@ impl Circuit {
                     };
                     // Retry the original stage once with all boundary stamps.
                     // Discard every symbolic slot, chord and rank memo together.
-                    if !reduced.dropped_caps.is_empty() {
+                    let projected = reduced
+                        .assembler
+                        .as_ref()
+                        .and_then(|a| a.modal.as_deref())
+                        .is_some_and(ModalPassiveBlock::active);
+                    if !reduced.dropped_caps.is_empty() || projected {
                         if let Ok(exact) =
                             ReducedNewton::build_tangent(self, w.workers, &w.matrix, false)
                         {
                             reduced = Box::new(exact);
-                            exact_retry = true;
+                            retry = Some(if projected {
+                                ExactRetry::DisableModal
+                            } else {
+                                ExactRetry::Unlump
+                            });
                             continue;
                         }
                     }
@@ -12463,13 +12497,34 @@ impl Circuit {
         let mut shape = None;
         // A discarded plan is the only complete eligibility check. The
         // partition itself does not depend on the number of workers.
-        let built = ReducedNewton::build_tangent_observed(self, 1, &w.matrix, true, &mut shape);
+        let built =
+            ReducedNewton::build_tangent_observed(self, 1, &w.matrix, true, &mut shape, None);
         built.is_ok() && shape.is_some_and(|s| s.favors_reduction(w.matrix.dim()))
     }
 
     /// Select the reduced transient policy before initialization or restart.
     pub fn set_reduced_preset(&mut self, preset: Option<ReducedPreset>) {
         self.reduced_preset = preset;
+    }
+
+    /// Opt in before Simulator::new creates a fresh Newton workspace.
+    /// For standalone diagnostics only. Public presets and checkpoint keys
+    /// do not select or record this mode.
+    #[cfg_attr(not(test), expect(dead_code, reason = "internal Gate 1 diagnostic"))]
+    pub(crate) fn with_modal_rc(
+        mut self,
+        k0: f64,
+        high: f64,
+        order: usize,
+        tolerance: f64,
+    ) -> Self {
+        self.modal_rc = Some(Arc::new(ModalOptions {
+            k0,
+            high,
+            order,
+            tolerance,
+        }));
+        self
     }
 
     /// Defer the weak-island and residual checks of early direct transient

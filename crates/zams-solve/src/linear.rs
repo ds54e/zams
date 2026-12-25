@@ -95,7 +95,7 @@ fn subtract_product(sum: &mut f64, tail: &mut f64, a: f64, x: f64) -> f64 {
 
 // Return b - A x, its componentwise denominator and the largest coefficient.
 #[inline]
-fn compensated_row(
+pub(crate) fn compensated_row(
     entries: impl Iterator<Item = (usize, f64)>,
     x: &[f64],
     rhs: f64,

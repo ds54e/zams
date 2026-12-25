@@ -1,5 +1,5 @@
-//! Gate 0 for passive RC macros. This is opt-in and does not participate in
-//! Newton dispatch. Boundary rows come first. Tall dense arrays (X, F, V)
+//! Passive RC macros and the opt-in reduced Newton diagnostic.
+//! Boundary rows come first. Tall dense arrays (X, F, V)
 //! are stored by column. Only the port and Ritz matrices are dense squares.
 //!
 //! In coordinates x = [x_b; -X x_b + V u], the projected pencil is
@@ -11,7 +11,7 @@
 //! passive stamps. Eliminating the positive diagonal block preserves PSD,
 //! including when the boundary itself has a common-mode nullspace.
 
-use super::{apply_ldl, finite_solution, PassiveSchur, CACHE_BYTES};
+use super::{apply_ldl, finite_solution, PassiveSchur, CACHE_BYTES, RESIDUAL_TAU};
 use crate::circuit::circuit_components::Components;
 use crate::linear::ldl_railless::{LdlWorkspace, Plan};
 use crate::linear::{all_finite, two_sum, Matrix};
@@ -746,7 +746,7 @@ pub struct ModalRc {
 }
 
 impl PassiveSchur {
-    /// Build a Gate-0 macro explicitly. No existing transient plan uses it.
+    /// Build a macro explicitly. The default transient plans use exact Schur.
     /// The order is the number of Zolotarev shifts, each with a block of
     /// boundary RHSs. A successful build alone does not certify any step.
     pub fn modal_rc(
@@ -801,6 +801,120 @@ pub struct ModalStep<'a> {
     model: &'a ModalRc,
     d: f64,
     exact: Option<LdlWorkspace>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::circuit) struct ModalOptions {
+    pub k0: f64,
+    pub high: f64,
+    pub order: usize,
+    pub tolerance: f64,
+}
+
+/// One fixed projection per Newton partition. The exact assembler remains
+/// available for every k. Only the admittance decision may depend on k alone.
+pub(in crate::circuit) struct ModalPassiveBlock {
+    model: ModalRc,
+    tolerance: f64,
+    active_k: Option<u64>,
+    projections: Vec<f64>,
+    audits: u64,
+    worst_eta: f64,
+    worst_theta: f64,
+    declined: u64,
+}
+
+impl ModalPassiveBlock {
+    pub(in crate::circuit) fn new(
+        g: &Matrix,
+        c: &Matrix,
+        boundary: usize,
+        options: ModalOptions,
+    ) -> Result<Self> {
+        let ModalOptions {
+            k0,
+            high,
+            order,
+            tolerance,
+        } = options;
+        let model = PassiveSchur::modal_rc(g, c, boundary, k0, k0..=high, order)?;
+        Ok(Self {
+            projections: Vec::with_capacity(model.mode_count()),
+            model,
+            tolerance,
+            active_k: None,
+            audits: 0,
+            worst_eta: 0.,
+            worst_theta: 0.,
+            declined: 0,
+        })
+    }
+
+    pub(in crate::circuit) fn active(&self) -> bool {
+        self.active_k.is_some()
+    }
+
+    // Reproject the actual integrator history even on a stage cache hit.
+    // A declined certificate leaves the original sources intact for Schur.
+    pub(super) fn reduce(&mut self, k: f64, bb: &mut [f64], bi: &[f64]) -> Result<Option<Matrix>> {
+        let Ok(step) = self.model.step(k, self.tolerance) else {
+            self.active_k = None;
+            self.declined += 1;
+            return Ok(None);
+        };
+        self.active_k = Some(k.to_bits());
+        self.worst_theta = self.worst_theta.max(step.theta);
+        self.projections.clear();
+        step.reduce_into(bb, bi, |v| self.projections.push(v))?;
+        Ok(Some(step.admittance))
+    }
+
+    // Reuse Vᵀ b_i from this stage, including on a second endpoint probe.
+    pub(super) fn expand(&self, k: f64, xb: &[f64], xi: &mut [f64]) -> Result<()> {
+        if self.active_k != Some(k.to_bits()) || xb.len() != self.model.p.x.len() {
+            return Err(error("stale modal RC stage"));
+        }
+        let d = k - self.model.k0;
+        xi.fill(0.);
+        for (mode, &projection) in self.model.modes.iter().zip(&self.projections) {
+            let weight = projection / (1. + d * mode.tau) - mode.gain(d) * dot(&mode.y, xb);
+            axpy(xi, weight, &mode.v);
+        }
+        for (&v, x) in xb.iter().zip(&self.model.p.x) {
+            axpy(xi, -v, x);
+        }
+        finite_solution(xi)
+    }
+
+    // The port bound does not certify arbitrary histories. Test *every*
+    // expanded candidate against the original unprojected KCL before
+    // sampling devices or publishing an endpoint, including retries.
+    pub(in crate::circuit) fn audit(
+        &mut self,
+        rows: &[usize],
+        g: &Matrix,
+        c: &Matrix,
+        k: f64,
+        x: &[f64],
+        history: &[f64],
+    ) -> Result<()> {
+        for &i in rows {
+            let row = g
+                .row(i)
+                .iter()
+                .copied()
+                .chain(c.row(i).iter().map(|&(j, v)| (j, k * v)));
+            let (r, scale, _) = crate::linear::compensated_row(row, x, history[i]);
+            if !r.is_finite() || !scale.is_finite() || r.abs() > RESIDUAL_TAU * scale {
+                return Err(error("modal RC interior KCL audit failed"));
+            }
+            if scale > 0. {
+                self.worst_eta = self.worst_eta.max(r.abs() / scale);
+            }
+        }
+        self.audits += 1;
+        Ok(())
+    }
 }
 
 impl ModalRc {
@@ -912,9 +1026,14 @@ impl ModalStep<'_> {
 
     /// b_r = b_b - Xᵀ b_i - d Yᵀ (I+dΛ)^-1 Vᵀ b_i.
     pub fn reduce_rhs(&self, bb: &[f64], bi: &[f64]) -> Result<Vec<f64>> {
-        self.check(bb, bi)?;
-        let p = &self.model.p;
         let mut br = bb.to_vec();
+        self.reduce_into(&mut br, bi, |_| {})?;
+        Ok(br)
+    }
+
+    fn reduce_into(&self, br: &mut [f64], bi: &[f64], mut save: impl FnMut(f64)) -> Result<()> {
+        self.check(br, bi)?;
+        let p = &self.model.p;
         for (v, x) in br.iter_mut().zip(&p.x) {
             *v -= dot(x, bi);
         }
@@ -925,11 +1044,12 @@ impl ModalStep<'_> {
             }
         } else {
             for mode in &self.model.modes {
-                axpy(&mut br, -mode.gain(self.d) * dot(&mode.v, bi), &mode.y);
+                let projection = dot(&mode.v, bi);
+                save(projection);
+                axpy(br, -mode.gain(self.d) * projection, &mode.y);
             }
         }
-        finite_solution(&br)?;
-        Ok(br)
+        finite_solution(br)
     }
 
     /// x_i = -X x_b + V (I+dΛ)^-1 (Vᵀ b_i - d Y x_b).
@@ -1381,3 +1501,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "modal_transient.rs"]
+mod transient;

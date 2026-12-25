@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 #[path = "modal.rs"]
-mod modal;
+pub(in crate::circuit) mod modal;
 
 // G and C are immutable within a workspace, so k's bits complete the passive key.
 const CACHE_SLOTS: usize = 512;
@@ -829,6 +829,7 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
 /// refer to the reduced rows, including for private device Schur updates.
 pub struct ReducedDomainAssembler<const TIMED: bool = false> {
     passive: PassiveSchur<TIMED>,
+    pub(in crate::circuit) modal: Option<Box<modal::ModalPassiveBlock>>,
     pattern: CscPattern,
     active: ActiveSlots,
     // RHS-only calls can move the passive LRU without changing this overlay.
@@ -1008,6 +1009,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
             kept: (0..n).collect(),
             interior: passive.order.iter().map(|i| n + i).collect(),
             passive,
+            modal: None,
             pattern: pattern.clone(),
             active: ActiveSlots {
                 head: vec![usize::MAX; nnz],
@@ -1047,6 +1049,10 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         self.passive.stats()
     }
 
+    pub(in crate::circuit) fn active_modal(&mut self) -> Option<&mut modal::ModalPassiveBlock> {
+        self.modal.as_deref_mut().filter(|m| m.active())
+    }
+
     /// Backward error before and after refinement, if the most recent
     /// dispatch of interior solves rejected one of them.
     pub(in crate::circuit) fn rejected_solve(&self) -> Option<(f64, f64)> {
@@ -1070,7 +1076,12 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         b_i_passive: &[f64],
     ) -> Result<(&[f64], &[f64])> {
         self.assemble_reduced_rhs_only(k, b_red_active, b_i_passive)?;
-        self.assemble_matrix(k, active_class_a_triplets, active_class_b_schur_updates)?;
+        self.assemble_matrix(
+            k,
+            active_class_a_triplets,
+            active_class_b_schur_updates,
+            None,
+        )?;
         Ok((&self.values, &self.rhs))
     }
 
@@ -1079,17 +1090,24 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         k: f64,
         active_class_a_triplets: &[Entry],
         active_class_b_schur_updates: &[Entry],
+        modal: Option<&Matrix>,
     ) -> Result<()> {
         let mut timer = PhaseTimer::<TIMED>::start();
-        // The RHS reduction already selected the matching cache entry.
-        let system = &mut self.passive.cache.last_mut().unwrap().1;
-        if system.csc.is_none() {
-            let base = project_passive(&system.h, &self.pattern)?;
-            self.passive.cached_bytes += base.capacity() * size_of::<f64>();
-            system.csc = Some(base);
-            self.passive.evict_to(FACTOR_CACHE_BYTES);
-        }
-        let base = self.passive.cache.last().unwrap().1.csc.as_ref().unwrap();
+        let projected;
+        let base = if let Some(h) = modal {
+            projected = project_passive(h, &self.pattern)?;
+            &projected
+        } else {
+            // The RHS reduction already selected the matching cache entry.
+            let system = &mut self.passive.cache.last_mut().unwrap().1;
+            if system.csc.is_none() {
+                let base = project_passive(&system.h, &self.pattern)?;
+                self.passive.cached_bytes += base.capacity() * size_of::<f64>();
+                system.csc = Some(base);
+                self.passive.evict_to(FACTOR_CACHE_BYTES);
+            }
+            self.passive.cache.last().unwrap().1.csc.as_ref().unwrap()
+        };
         // A failed bind or gather can leave a partially updated stamp.
         // Only publish the key once all slots have succeeded.
         let key = k.to_bits();
@@ -1115,9 +1133,15 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         interior: &[f64],
     ) -> Result<Option<&[f64]>> {
         finite_solution(boundary)?;
-        self.passive.reduce(k, interior, boundary, false)?;
+        let modal = match &mut self.modal {
+            Some(block) => block.reduce(k, boundary, interior)?,
+            None => None,
+        };
+        if modal.is_none() {
+            self.passive.reduce(k, interior, boundary, false)?;
+        }
         if let Some((g, c)) = active {
-            self.assemble_matrix(k, g, c)?;
+            self.assemble_matrix(k, g, c, modal.as_ref())?;
             Ok(Some(&self.values))
         } else {
             Ok(None)
@@ -1153,6 +1177,17 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         b_i_passive: &[f64],
         mut scatter: impl FnMut(usize, f64),
     ) -> Result<()> {
+        if let Some(block) = self.modal.as_deref().filter(|m| m.active()) {
+            // Modal columns follow caller order. Preserve the packed copy
+            // used by take_expanded_interior for a possible entry chord.
+            let s = &mut self.passive;
+            block.expand(k, x_b, &mut s.rhs)?;
+            for (&i, dst) in s.order.iter().zip(&mut s.x) {
+                *dst = s.rhs[i];
+                scatter(i, *dst);
+            }
+            return Ok(());
+        }
         // The callback can evaluate charge against previously emitted rows.
         // Stream identity order directly and preserve packed order otherwise.
         self.passive.expand(k, x_b, b_i_passive, |s| {
