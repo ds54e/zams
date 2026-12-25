@@ -756,10 +756,10 @@ impl ChargeModel {
     }
 
     fn linear_row(&self, i: usize, x: &[f64]) -> f64 {
-        if !self.sum_plate(i) {
-            return self.lin.boundary_product(i, x);
-        }
         let row = self.lin.row(i);
+        if !self.floating_plate[i] && (!self.delta_newton || row.len() <= 8) {
+            return row.iter().map(|&(j, v)| v * x[j]).sum();
+        }
         // Floating plates have no shunt. Use voltage differences there so
         // a common-mode shift injects no charge.
         let mut sum = 0.;
@@ -3971,6 +3971,7 @@ struct NumericalPlans {
     tral_chord_columns: std::sync::OnceLock<bool>,
     checkpoint_key: std::sync::OnceLock<Result<(u64, u64)>>,
     flow_branches: std::sync::OnceLock<Vec<Vec<usize>>>,
+    screened_flow: std::sync::OnceLock<FlowRows>,
     junctions: std::sync::OnceLock<JunctionRows>,
 }
 
@@ -5470,6 +5471,7 @@ struct ReducedNewton {
     delta: Vec<f64>,
     bi: Vec<f64>,
     interior_span: Option<std::ops::Range<usize>>,
+    mapped_history: bool,
     base: Vec<f64>,
     // Empty between passes. The borrowed slices only live through evaluation.
     inputs: Vec<Option<osdi::PrivateStep<'static>>>,
@@ -6018,6 +6020,7 @@ impl ReducedNewton {
             passive.prepare_endpoint_origins();
             let mut assembler = condense::reduced::ReducedDomainAssembler::new(passive, &symbolic)
                 .map_err(|_| "invalid_reduced_pattern")?;
+            assembler.bind_rows(n, &boundary, &interior);
             assembler.modal = modal.map(Box::new);
             assembler.lanczos = lanczos.map(Box::new);
             Some(assembler)
@@ -6054,6 +6057,11 @@ impl ReducedNewton {
             range.clone().eq(rows.iter().copied()).then_some(range)
         };
         let private_span = span(&correction_rows[m..]);
+        let interior_span = span(&interior);
+        let mapped_history = interior_span.is_none()
+            && assembler
+                .as_ref()
+                .is_some_and(|a| a.modal.is_none() && a.lanczos.is_none());
         let [_, abstol, vntol] = core.tolerances;
         let correction_atol = correction_rows
             .iter()
@@ -6113,7 +6121,8 @@ impl ReducedNewton {
             rhs: vec![0.; m],
             delta: vec![0.; m],
             bi: vec![0.; interior.len()],
-            interior_span: span(&interior),
+            interior_span,
+            mapped_history,
             base: vec![0.; m],
             inputs: Vec::with_capacity(private.len()),
             builtin_slots,
@@ -6300,7 +6309,9 @@ impl ReducedNewton {
 
     fn assemble(&mut self, k: f64, history: &[f64]) -> Result<()> {
         self.probe_rhs.clear();
-        let interior = if let Some(span) = &self.interior_span {
+        let interior = if self.mapped_history {
+            history
+        } else if let Some(span) = &self.interior_span {
             &history[span.clone()]
         } else {
             for (&i, b) in self.interior.iter().zip(&mut self.bi) {
@@ -6334,6 +6345,7 @@ impl ReducedNewton {
                 build.then_some((&self.active_g, &self.active_c)),
                 &mut self.base,
                 interior,
+                self.mapped_history,
             )?
         } else {
             None
@@ -6941,10 +6953,13 @@ impl ReducedNewton {
         let Some(assembler) = &mut self.assembler else {
             return Ok(());
         };
-        let interior = self
-            .interior_span
-            .as_ref()
-            .map_or(self.bi.as_slice(), |span| &history[span.clone()]);
+        let interior = if self.mapped_history {
+            history
+        } else {
+            self.interior_span
+                .as_ref()
+                .map_or(self.bi.as_slice(), |span| &history[span.clone()])
+        };
         let y = &mut self.y;
         // The packed block order is a permutation, so finish scatter before
         // splitting the charge output into disjoint contiguous row ranges.
@@ -6953,8 +6968,7 @@ impl ReducedNewton {
             && self.sparse_charge_rows.is_none()
             && charge.lin.product_workers(workers) == 1
         {
-            assembler.expand_interior(k, &self.xb, interior, |row, value| {
-                let i = self.interior[row];
+            assembler.expand_interior(k, &self.xb, interior, self.mapped_history, |i, value| {
                 y[i] = value;
                 q[i] = charge.linear_row(i, y);
             })?;
@@ -6963,8 +6977,8 @@ impl ReducedNewton {
                 q[i] = charge.linear_row(i, y);
             }
         } else {
-            assembler.expand_interior(k, &self.xb, interior, |row, value| {
-                y[self.interior[row]] = value;
+            assembler.expand_interior(k, &self.xb, interior, self.mapped_history, |i, value| {
+                y[i] = value;
             })?;
             if self.fuse_charge {
                 self.linear_charge_into(charge, &self.y, q, workers)?;
@@ -8528,6 +8542,63 @@ struct ShortStamp {
     diag: usize,
     other: Option<usize>,
 }
+// Each linear current contributes to at most two rows. Group those
+// contributions once in card order, including both pins of a tied branch.
+// The KCL workers then stream their own rows without indirect branch
+// lookups, cross-chunk pin tests or writes to a neighbouring worker.
+#[derive(Clone, Debug)]
+struct FlowRows {
+    offsets: Vec<usize>,
+    terms: Vec<(Node, Node, f64)>,
+}
+
+impl FlowRows {
+    fn new(core: &Core) -> Self {
+        let mut offsets = vec![0; core.init.len() + 1];
+        for &(p, n, ..) in &core.linear_branches {
+            for pin in [p, n] {
+                if pin != GROUND {
+                    offsets[pin.0 + 1] += 1;
+                }
+            }
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut terms = vec![(GROUND, GROUND, 0.); offsets[core.init.len()]];
+        // Fill backwards so the end offsets become the row starts.
+        for &(p, n, c, d, g) in core.linear_branches.iter().rev() {
+            for (pin, gain) in [(n, -g), (p, g)] {
+                if pin != GROUND {
+                    let end = &mut offsets[pin.0 + 1];
+                    *end -= 1;
+                    terms[*end] = (c, d, gain);
+                }
+            }
+        }
+        offsets.rotate_left(1);
+        offsets[core.init.len()] = terms.len();
+        Self { offsets, terms }
+    }
+
+    fn initialize(&self, start: usize, x: &[f64], r: &mut [f64], scale: &mut [f64]) {
+        for ((f, s), pair) in r
+            .iter_mut()
+            .zip(scale)
+            .zip(self.offsets[start..].windows(2))
+        {
+            let (mut current, mut magnitude) = (0., 0.);
+            for &(c, d, g) in &self.terms[pair[0]..pair[1]] {
+                let v = g * (voltage(x, c) - voltage(x, d));
+                current += v;
+                magnitude += v.abs();
+            }
+            *f = current;
+            *s = magnitude;
+        }
+    }
+}
+
 struct BalanceScreen<'a> {
     reltol: f64,
     history: &'a [f64],
@@ -15854,7 +15925,14 @@ impl Circuit {
             crate::linear::linear_workers(workers, n.max(self.core.linear_branches.len()))
         };
         let parallel = workers_for(workers, n, CHUNK_ROWS) > 1 && self.core.shorts.is_empty();
-        let chunks = parallel.then(|| {
+        let fused = parallel && screen.is_some();
+        let screened = fused.then(|| {
+            self.core
+                .plans
+                .screened_flow
+                .get_or_init(|| FlowRows::new(&self.core))
+        });
+        let chunks = (parallel && !fused).then(|| {
             // A branch crossing chunks appears once on each side. Visit
             // both pins in card order, even when they share the same row.
             let branches = &self.core.linear_branches;
@@ -15892,7 +15970,6 @@ impl Circuit {
         // A reduced KCL screen has neither shorted pins nor floating
         // groups. Defer the branch pass to the worker that also adds the
         // native sample and checks this row, avoiding a second dispatch.
-        let fused = parallel && screen.is_some();
         if fused {
             let injections = &mut screen.as_mut().unwrap().0.injections;
             injections.resize_with(n.div_ceil(CHUNK_ROWS), Vec::new);
@@ -16152,8 +16229,8 @@ impl Circuit {
                 |start, r, scale, low, q, total| {
                     if let (Some(native), Some(check)) = (native, screen.as_ref()) {
                         debug_assert!(low.is_empty());
-                        if fused {
-                            initialize(start, r, scale, low);
+                        if let Some(rows) = screened {
+                            rows.initialize(start, x, r, scale);
                             for &(i, value) in &check.injections[start / CHUNK_ROWS] {
                                 r[i] += value;
                                 scale[i] += value.abs();
