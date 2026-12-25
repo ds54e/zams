@@ -3468,6 +3468,9 @@ impl<'a> Template<'a> {
         let mut root = root.as_ref().clone();
         for (name, value) in params {
             root.params.defs.insert(name.clone(), value.to_string());
+            // A guarded declaration must not replace the trial value.
+            root.alter_params.insert(name.clone());
+            root.cli_params.insert(name.clone());
         }
         match self.replan(index, key, &root, grid, sources, axes)? {
             Some((point, temperature)) if point == *coordinates => Ok(Some(temperature)),
@@ -3557,7 +3560,7 @@ impl<'a> Template<'a> {
                 trial_temperature = Some(plan);
             }
             for (name, value) in params {
-                if !root.cli_params.contains(name)
+                if !(root.cli_params.contains(name) || root.fallback_params.contains(name))
                     || coordinates.insert(name.clone(), *value).is_some()
                 {
                     return Err(format!("invalid study parameter override {name}").into());
@@ -4918,28 +4921,6 @@ pub(crate) fn island_parameters(cards: &Cards, seed: u64) -> Result<BTreeSet<Str
     Ok(known.into_iter().map(str::to_owned).collect())
 }
 
-/// Names declared by the selected root .param cards, before any --set value.
-pub(crate) fn declared_parameters(cards: &Cards, seed: u64) -> Result<BTreeSet<String>> {
-    let base = cards
-        .lines
-        .split(|l| split(&l.text).0.eq_ignore_ascii_case(".alter"))
-        .next()
-        .unwrap_or_default();
-    let mut root = Block::indexed(&mut base.iter(), None, &cards.preloaded.bins)?;
-    root.sourcepath = Some(&cards.preloaded.sourcepath);
-    let key = DrawKey::new(seed, 0);
-    // Let an unconditional default select its own guards.
-    let initial = cards
-        .sets
-        .iter()
-        .filter(|set| !root.params.defs.contains_key(&set.name))
-        .map(|set| (set.name.clone(), set.initial))
-        .collect();
-    let plan = GridPlan::from_lines(&root.params.defs, root.grid_lines.iter().copied(), key)?;
-    let selected = plan.select_declarations(&root, key, initial)?;
-    Ok(selected.defs.into_keys().collect())
-}
-
 #[derive(Clone, Default)]
 struct Block<'a> {
     stream: Option<&'a Cards>,
@@ -4959,6 +4940,7 @@ struct Block<'a> {
     literals: Option<Arc<Env>>,
     alter_params: BTreeSet<String>,
     cli_params: BTreeSet<String>,
+    fallback_params: BTreeSet<String>,
     fold_checks: std::sync::OnceLock<FoldChecks>,
     bin_cards: bins::CardCache,
     bin_plan: Option<Arc<bins::Plan<'a>>>,
@@ -5044,7 +5026,11 @@ impl<'a> Block<'a> {
         let sets = &cards.sets;
         let axes = Self::merge(self.grid_lines.clone(), self.grid_changes.clone());
         let plan = GridPlan::from_lines(&self.params.defs, axes, seed)?;
-        let initial: Env = sets.iter().map(|s| (s.name.clone(), s.initial)).collect();
+        let initial: Env = sets
+            .iter()
+            .filter(|s| !(s.fallback && self.params.defs.contains_key(&s.name)))
+            .map(|s| (s.name.clone(), s.initial))
+            .collect();
         let mut known = BTreeSet::new();
         let mut sources = BTreeSet::new();
         let mut inspect = |coordinates| -> Result<bool> {
@@ -5154,6 +5140,11 @@ impl<'a> Block<'a> {
             if cmd == ".step" {
                 self.grid_lines.push(line);
                 self.lines.push(line);
+            } else if set.fallback {
+                if !self.params.defs.contains_key(name) {
+                    self.params.extend(Parameters::parse(args, line)?);
+                }
+                self.fallback_params.insert(name.clone());
             } else {
                 self.params.extend(Parameters::parse(args, line)?);
                 // Protect the CLI value during both base and .alter replay,

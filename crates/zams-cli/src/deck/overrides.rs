@@ -49,6 +49,7 @@ pub(crate) fn apply_overrides(cards: &mut Cards, flags: &BTreeMap<String, String
             name,
             initial: list[0].parse()?,
             card: SpiceLine { text, source: None },
+            fallback: false,
         });
     }
 

@@ -116,7 +116,7 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
     }
     // Register the targets through --set for the frozen validation deck.
     // The trial always replaces these nominal values before rendering, and
-    // nominals() replaces the placeholder for a parameter the deck declares.
+    // keep_defaults() lets a declaration in the deck replace the placeholder.
     for (name, b) in &t.params {
         let value = b.nominal.unwrap_or(1.);
         crate::collect_override(&mut flags, "--set".into(), &format!("{name}={value}"))?;
@@ -150,7 +150,7 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
                 &[],
                 &deck_flags,
                 |island, (mut cards, rc), map, needs| {
-                    nominals(&mut cards, &rc, t, &deck_flags, s.seed)?;
+                    keep_defaults(&mut cards, t);
                     let config = cards.cosim_config.clone();
                     let probe = if needs {
                         let plan = DeckPlan::new(&cards, &deck_flags, rc.clone())?;
@@ -180,7 +180,7 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
                 Some(analysis),
             )?;
             cards.scalar_dc = analysis == "dc";
-            nominals(&mut cards, &rc, t, &deck_flags, s.seed)?;
+            keep_defaults(&mut cards, t);
             (vec![(String::new(), (cards, rc))], None)
         };
         benches.push(Bench {
@@ -193,42 +193,38 @@ fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
     Ok(benches)
 }
 
-// Validate at the deck's own default when the manifest gives no nominal. Draws
-// in the default take their mean because no trial evaluates it.
-fn nominals(
-    cards: &mut crate::cards::Cards,
-    rc: &Option<std::sync::Arc<crate::rc::Network>>,
-    t: &Test,
-    flags: &Flags,
-    seed: u64,
-) -> Result<()> {
-    if t.params.values().all(|b| b.nominal.is_some()) {
-        return Ok(());
+// Validate at the deck's own default when the manifest gives no nominal.
+fn keep_defaults(cards: &mut crate::cards::Cards, t: &Test) {
+    for set in &mut cards.sets {
+        set.fallback = t.params.get(&set.name).is_some_and(|b| b.nominal.is_none());
     }
-    let declared = crate::front::declared_parameters(cards, seed)?;
-    let (mut bound, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut cards.sets)
+}
+
+// Defaults can depend on the scheduled point. Draws in a default take their
+// mean and add no draw site because no trial evaluates it.
+fn defaults(
+    cards: &crate::cards::Cards,
+    plan: &DeckPlan,
+    index: usize,
+) -> Result<Vec<(String, f64)>> {
+    let names: Vec<_> = cards.sets.iter().filter(|s| s.fallback).collect();
+    if names.is_empty() {
+        return Ok(vec![]);
+    }
+    let deck = plan.nominal_point(index, &plan.models)?;
+    names
         .into_iter()
-        .partition(|set| {
-            declared.contains(&set.name)
-                && t.params.get(&set.name).is_some_and(|b| b.nominal.is_none())
-        });
-    cards.sets = kept;
-    if !bound.is_empty() {
-        let plan = DeckPlan::new(cards, flags, rc.clone())?;
-        let deck = plan.nominal_point(0, &plan.models)?;
-        for set in &mut bound {
+        .map(|set| {
             let name = &set.name;
-            set.initial = deck
+            let value = deck
                 .parameters
                 .get(name)
                 .copied()
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| format!("cannot resolve default for study parameter {name}"))?;
-            set.card.text = format!(".param {name}={}", set.initial);
-        }
-    }
-    cards.sets.extend(bound);
-    Ok(())
+            Ok((name.clone(), value))
+        })
+        .collect()
 }
 
 type Sites = BTreeMap<u64, String>;
@@ -246,14 +242,15 @@ fn prepare<'a>(
     let mut found = Sites::new();
     let prefix = format!("{}.", s.dut);
     let mut has_dut = false;
-    for (plan, (name, _)) in plans.iter().zip(&b.inputs) {
+    for (plan, (name, (cards, _))) in plans.iter().zip(&b.inputs) {
         let at = if plan.template.point_count() == 1 {
             0
         } else {
             index
         };
         let ledger = crate::front::DrawLedger::default();
-        let deck = plan.frozen_trial(at, &ledger)?;
+        let params = defaults(cards, plan, at)?;
+        let deck = plan.frozen_study_trial(at, &ledger, &params)?;
         let draws = ledger.sites();
         has_dut |= draws
             .device_owner
@@ -289,6 +286,7 @@ fn prepare<'a>(
         }
         for (key, value) in &deck.coordinates {
             if key != "temp"
+                && !t.params.contains_key(key)
                 && !plans[0]
                     .template
                     .dc_curve(index)?

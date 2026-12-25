@@ -115,6 +115,8 @@ pub(crate) struct ParameterOverride {
     pub name: String,
     pub initial: f64,
     pub card: SpiceLine,
+    /// Yield to the deck's own declaration of this name at every point.
+    pub fallback: bool,
 }
 
 /// Reader decisions shared by deck parsing, control replay and sweep selection.

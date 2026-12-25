@@ -1587,6 +1587,22 @@ impl<'a> DeckPlan<'a> {
         )
     }
 
+    /// A frozen trial with study parameters bound to validation values.
+    pub(crate) fn frozen_study_trial(
+        &self,
+        index: usize,
+        ledger: &crate::front::DrawLedger,
+        params: &[(String, f64)],
+    ) -> Result<LoadedDeck> {
+        self.build_with_params(
+            index,
+            Some(self.variation),
+            self.template.draw_key(0).frozen(ledger),
+            &self.models,
+            params,
+        )
+    }
+
     pub fn latent_trial(
         &self,
         index: usize,

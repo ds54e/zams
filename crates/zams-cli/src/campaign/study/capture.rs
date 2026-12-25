@@ -67,7 +67,8 @@ impl Test {
                             None => (None, vec![]),
                         }
                     }
-                    "stb" | "ac" | "noise" if kind != "measure" && c.grid.is_empty() => {
+                    // A measurement reads the card sweep without storing a grid.
+                    "stb" | "ac" | "noise" if kind == "measure" || c.grid.is_empty() => {
                         (None, lti::prepare_sweep(deck, a, &Flags::new())?)
                     }
                     "tran" if matches!(kind, "samples" | "strobe") => (None, strobes(deck, c)?),

@@ -1068,3 +1068,61 @@ fn from_test_preflight_uses_the_declared_default_or_nominal() {
     f.check(&["study", "run", "study.json", "--out", "out"], 3);
     assert!(!f.0.join("out").exists());
 }
+
+#[test]
+fn from_test_rejects_a_changed_ac_measurement_sweep() {
+    let peak = r#"{"name":"pk","kind":"measure","probe":"peak"}"#;
+    let binding = r#""fmax":{"from_test":"bias","calc":"v_bias"}"#;
+    let run = |sweep: &str| {
+        let f = Case::new();
+        f.write("bias.sp", BIAS);
+        f.write(
+            "load.sp",
+            format!(
+                "load\n.param fmax=4\n{CELL}Vin in 0 DC 0 AC 1\nR1 in out 1k\nC1 out 0 1u\n{sweep}\n.meas ac peak MAX vm(out)\n.end\n"
+            ),
+        );
+        f
+    };
+    // The upstream result moves the stop frequency or the point count from 4 to 2.
+    for sweep in [".ac lin 2 1 {fmax}", ".ac dec {fmax} 1 1k"] {
+        assert_grid_changed(&run(sweep), &chained("ac", peak, binding));
+    }
+    // A value that reproduces the scheduled sweep is not a change.
+    let f = run(".ac lin 2 1k {fmax*0+2k}");
+    f.run(&chained("ac", peak, binding), "out", 0);
+    f.check(&REPLAY, 0);
+}
+
+#[test]
+fn from_test_preflight_resolves_the_default_at_each_point() {
+    let step = ".step param scale list 2 3\n";
+    // R1 is infinite when the default of one point is used at the other.
+    // The upstream result is twice the scale, so R1 is 1k/(scale+1).
+    for default in [
+        ".param vref={scale}",
+        ".param base={2*scale}\n.param vref={base/2}",
+        ".if (scale > 2)\n.param vref=3\n.else\n.param vref=2\n.endif",
+        // The unused draw must not add a site missing from the bias deck.
+        ".param vref={agauss(scale,0.1,1)}",
+    ] {
+        let f = Case::new();
+        f.write(
+            "bias.sp",
+            BIAS.replace("Vin in 0 4", &format!("{step}Vin in 0 {{4*scale}}")),
+        );
+        f.write(
+            "load.sp",
+            format!("load\n{step}{default}\n{CELL}Vin in 0 1\nR1 in out {{1k/(vref-scale+1)}}\nR2 out 0 1k\n.end\n"),
+        );
+        let report = f.run(&chained("dc", r#""v(out)""#, VREF), "out", 0);
+        let points = report["points"].array();
+        assert_eq!(points.len(), 2, "{default}");
+        for (point, expected) in points.iter().zip([0.75, 0.8]) {
+            assert_eq!(point["solver_failed"].number(), 0., "{default}");
+            let got = point["metrics"].array().last().unwrap()["mean"].number();
+            assert!((got - expected).abs() < 1e-9, "{default}: {got}");
+        }
+        f.check(&REPLAY, 0);
+    }
+}
