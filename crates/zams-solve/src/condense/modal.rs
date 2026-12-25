@@ -1,0 +1,1307 @@
+//! Gate 0 for passive RC macros. This is opt-in and does not participate in
+//! Newton dispatch. Boundary rows come first. Tall dense arrays (X, F, V)
+//! are stored by column. Only the port and Ritz matrices are dense squares.
+//!
+//! In coordinates x = [x_b; -X x_b + V u], the projected pencil is
+//!
+//!     [ S0 + d Ce     d Yᵀ    ]
+//!     [ d Y           I + d Λ ]
+//!
+//! with d = k - k0 >= 0. Both coefficient matrices are congruences of
+//! passive stamps. Eliminating the positive diagonal block preserves PSD,
+//! including when the boundary itself has a common-mode nullspace.
+
+use super::{apply_ldl, finite_solution, PassiveSchur, CACHE_BYTES};
+use crate::circuit::circuit_components::Components;
+use crate::linear::ldl_railless::{LdlWorkspace, Plan};
+use crate::linear::{all_finite, two_sum, Matrix};
+use crate::{error, Result};
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+
+const RITZ_TOL: f64 = 1e-11;
+const MAX_ORDER: usize = 512;
+type Columns = Vec<Vec<f64>>;
+
+fn dot(x: &[f64], y: &[f64]) -> f64 {
+    debug_assert_eq!(x.len(), y.len());
+    x.iter().zip(y).map(|(&a, &b)| a * b).sum()
+}
+
+fn axpy(dst: &mut [f64], a: f64, x: &[f64]) {
+    debug_assert_eq!(dst.len(), x.len());
+    for (v, &u) in dst.iter_mut().zip(x) {
+        *v += a * u;
+    }
+}
+
+fn norm(x: &[f64]) -> f64 {
+    dot(x, x).sqrt()
+}
+
+fn frobenius(x: &[Vec<f64>]) -> f64 {
+    x.iter().map(|col| dot(col, col)).sum::<f64>().sqrt()
+}
+
+// For these bounded dimensions n*eps dominates gamma_n with unit
+// roundoff eps/2. For symmetric A, || |A| ||_2 <= ||A||_infinity.
+fn roundoff(n: usize) -> f64 {
+    n as f64 * f64::EPSILON
+}
+
+fn row_bound(a: &Matrix) -> f64 {
+    (0..a.dim())
+        .map(|i| a.row(i).iter().map(|(_, v)| v.abs()).sum())
+        .fold(0., f64::max)
+}
+
+fn width(a: &Matrix) -> usize {
+    (0..a.dim())
+        .map(|i| a.row(i).len())
+        .max()
+        .unwrap_or_default()
+}
+
+// Midpoints of the equal elliptic intervals. Complementary modulus k' =
+// lo/hi. Descend the Landen transformations of the AGM at fixed u/K,
+// carrying cn directly (recovering it from 1-sn² loses the wide bands).
+// Reflection dn(K-u) = k'/dn(u) avoids cancellation at the low end.
+fn zolotarev(band: RangeInclusive<f64>, order: usize) -> Result<Vec<f64>> {
+    let (lo, hi) = band.into_inner();
+    let kp = lo / hi;
+    if !(0. < kp && kp <= 1. && hi.is_finite() && lo > 0. && (1..=MAX_ORDER).contains(&order)) {
+        return Err(error("invalid modal RC shift interval or order"));
+    }
+    let (mut a, mut b) = (1., kp);
+    let mut ratios = Vec::new();
+    while a - b > f64::EPSILON * a {
+        ratios.push(((a - b) / (a + b), b / a));
+        (a, b) = (0.5 * (a + b), (a * b).sqrt());
+    }
+    let mut shifts = vec![0.; order];
+    if order % 2 == 1 {
+        shifts[order / 2] = lo.sqrt() * hi.sqrt();
+    }
+    for j in 0..order / 2 {
+        let t = (2 * j + 1) as f64 / (2 * order) as f64;
+        let (mut sn, mut cn) = (std::f64::consts::FRAC_PI_2 * t).sin_cos();
+        let mut dn = 1.;
+        for &(r, complement) in ratios.iter().rev() {
+            let den = 1. + r * sn * sn;
+            sn *= (1. + r) / den;
+            cn *= dn / den;
+            dn = cn.hypot(complement * sn);
+        }
+        shifts[j] = lo / dn;
+        shifts[order - j - 1] = hi * dn;
+    }
+    Ok(shifts)
+}
+
+struct Topology {
+    islands: Vec<Vec<usize>>,
+    // When each port is alone in an ungrounded component the true port
+    // matrix is identically zero. Relative error needs a structural proof.
+    open_ports: Option<Vec<Option<usize>>>,
+}
+
+// Admit reciprocal RC graph stamps only. Test G and C separately, since a
+// positive pivot of G+k0 C alone says nothing about passivity at larger k.
+// An island without a shunt or a port has a free common mode even at k0.
+// Set one voltage to zero there, never regularize a port-connected node.
+fn topology(g: &Matrix, c: &Matrix, b: usize) -> Result<Topology> {
+    let n = g.dim();
+    let mut sets = Components::new(n + 1);
+    for a in [g, c] {
+        for i in 0..a.dim() {
+            let mut shunt = a.get(i, i);
+            let mut low = 0.;
+            for &(j, v) in a.row(i) {
+                if !v.is_finite() || j >= a.dim() || (i != j && (v > 0. || v != a.get(j, i))) {
+                    return Err(error("invalid reciprocal RC stamp"));
+                }
+                if i != j && v != 0. {
+                    let (s, r) = two_sum(shunt, v);
+                    shunt = s;
+                    low += r;
+                    sets.join(i, j);
+                }
+            }
+            shunt += low;
+            if !shunt.is_finite() || shunt < 0. {
+                return Err(error("negative modal RC shunt"));
+            }
+            if shunt > 0. {
+                sets.join(i, n);
+            }
+        }
+    }
+    let ground = sets.root(n);
+    let mut ports = vec![None; n + 1];
+    let mut open = true;
+    for j in 0..b {
+        let root = sets.root(j);
+        let previous = ports[root].replace(j);
+        open &= root != ground && previous.is_none();
+    }
+    let mut islands = Vec::new();
+    let mut index = vec![None; n];
+    for i in b..n {
+        let root = sets.root(i);
+        if root != ground && ports[root].is_none() {
+            let id = *index[root].get_or_insert_with(|| {
+                islands.push(Vec::new());
+                islands.len() - 1
+            });
+            islands[id].push(i - b);
+        }
+    }
+    let open_ports = open.then(|| (b..n).map(|i| ports[sets.root(i)]).collect());
+    Ok(Topology {
+        islands,
+        open_ports,
+    })
+}
+
+struct Pencil {
+    m: Matrix,
+    c: Matrix,
+    plan: Arc<Plan>,
+    // Aligned with M's pattern, including conductance-only slots.
+    capacitance: Vec<f64>,
+    topology: Topology,
+    // ||M^-1||_2 and roundoff allowances per unit-length operand.
+    inverse_bound: f64,
+    m_error: f64,
+    c_error: f64,
+}
+
+impl Pencil {
+    fn new(g: &Matrix, c: &Matrix, b: usize, k0: f64) -> Result<(Self, LdlWorkspace)> {
+        let topology = topology(g, c, b)?;
+        let n = g.dim() - b;
+        let mut pin = vec![false; n];
+        for island in &topology.islands {
+            pin[island[0]] = true;
+        }
+        let mut m = Matrix::new(n);
+        let mut ci = Matrix::new(n);
+        let mut ptr = vec![0];
+        let mut rows = Vec::new();
+        let mut capacitance = Vec::new();
+        let gauge = (b..g.dim())
+            .map(|i| g.get(i, i) + k0 * c.get(i, i))
+            .fold(0., f64::max);
+        for i in 0..n {
+            if pin[i] {
+                m.add(i, i, if gauge > 0. { gauge } else { 1. });
+            } else {
+                for &(j, v) in g.row(b + i) {
+                    if j >= b && !pin[j - b] {
+                        m.add(i, j - b, v);
+                    }
+                }
+                for &(j, v) in c.row(b + i) {
+                    if j >= b && !pin[j - b] {
+                        if v != 0. && !(k0 * v).is_normal() {
+                            return Err(error("unrepresentable modal RC capacitance"));
+                        }
+                        ci.add(i, j - b, v);
+                        m.add(i, j - b, k0 * v);
+                    }
+                }
+            }
+            // Symmetric CSR is also the full CSC in caller order.
+            for &(j, _) in m.row(i) {
+                rows.push(j);
+                capacitance.push(ci.get(i, j));
+            }
+            ptr.push(rows.len());
+        }
+        let plan = Plan::build_interior(n, &ptr, &rows)
+            .map_err(|_| error("invalid modal RC interior pattern"))?;
+        m.freeze();
+        ci.freeze();
+        let mut ws = LdlWorkspace::new(&plan);
+        let mut a = Self {
+            inverse_bound: 0.,
+            m_error: roundoff(width(&m) + 6) * row_bound(&m),
+            c_error: roundoff(width(&ci) + 4) * row_bound(&ci),
+            m,
+            c: ci,
+            plan,
+            capacitance,
+            topology,
+        };
+        a.factor(0., &mut ws)?;
+        // M is a grounded symmetric M-matrix, hence M^-1 >= 0 entrywise.
+        // If Mw >= 1/2 then M^-1 1 <= 2w, even for an inexact LDL solve.
+        let w = a.solve(&ws, &vec![1.; n])?;
+        let peak = w.iter().copied().fold(0., f64::max);
+        if a.m
+            .product_rows(&w)
+            .any(|s| !s.is_finite() || s - a.m_error * peak < 0.5)
+        {
+            return Err(error("unresolved modal RC inverse norm"));
+        }
+        a.inverse_bound = 2. * peak;
+        Ok((a, ws))
+    }
+
+    fn factor(&self, d: f64, ws: &mut LdlWorkspace) -> Result<()> {
+        let values: Vec<_> = (0..self.m.dim())
+            .flat_map(|i| self.m.row(i))
+            .zip(&self.capacitance)
+            .map(|(&(_, m), c)| m + d * c)
+            .collect();
+        self.plan
+            .factor_into(&values, ws)
+            .map_err(|_| error("unresolved modal RC interior pivot"))
+    }
+
+    fn solve(&self, ws: &LdlWorkspace, rhs: &[f64]) -> Result<Vec<f64>> {
+        let mut x = rhs.to_vec();
+        apply_ldl(&self.plan, ws, &mut x)?;
+        finite_solution(&x)?;
+        Ok(x)
+    }
+
+    fn dual_norm(&self, ws: &LdlWorkspace, rhs: &[f64]) -> Result<f64> {
+        let x = self.solve(ws, rhs)?;
+        let mut defect = self.m.product(&x);
+        axpy(&mut defect, -1., rhs);
+        // rᵀ M^-1 r = rᵀ x + rᵀ M^-1 (r-Mx).
+        let nx = norm(&x);
+        let nr = norm(rhs);
+        let energy = dot(rhs, &x)
+            + nr * (roundoff(rhs.len() + 1) * nx
+                + self.inverse_bound * (norm(&defect) + self.m_error * nx + roundoff(1) * nr));
+        if !energy.is_finite() || energy < 0. {
+            return Err(error("invalid modal RC inverse energy"));
+        }
+        Ok(energy.sqrt())
+    }
+}
+
+// Modified Gram-Schmidt twice in the M inner product. Keep Mq alongside
+// each q, but form M times the final remainder afresh after cancellation.
+#[derive(Default)]
+struct Basis {
+    q: Columns,
+    mq: Columns,
+}
+
+impl Basis {
+    fn push(&mut self, m: &Matrix, mut x: Vec<f64>) -> Result<()> {
+        let scale = dot(&x, &m.product(&x));
+        for _ in 0..2 {
+            for (q, mq) in self.q.iter().zip(&self.mq) {
+                let alpha = dot(mq, &x);
+                axpy(&mut x, -alpha, q);
+            }
+        }
+        let mut mx = m.product(&x);
+        let energy = dot(&x, &mx);
+        if !(scale.is_finite() && energy.is_finite() && energy >= 0.) {
+            return Err(error("invalid modal RC basis energy"));
+        }
+        if energy <= (128. * f64::EPSILON).powi(2) * scale {
+            return Ok(());
+        }
+        let inv = energy.sqrt().recip();
+        for v in x.iter_mut().chain(&mut mx) {
+            *v *= inv;
+        }
+        self.q.push(x);
+        self.mq.push(mx);
+        Ok(())
+    }
+
+    fn krylov(a: &Pencil, k0: f64, shifts: &[f64], f: &[Vec<f64>]) -> Result<Self> {
+        let mut basis = Self::default();
+        let mut ws = LdlWorkspace::new(&a.plan);
+        let mut start = 0;
+        for &sigma in shifts {
+            a.factor(sigma - k0, &mut ws)?;
+            let end = basis.q.len();
+            // Block rational Arnoldi for the span of A(sigma_j)^-1 F.
+            // After the first block use divided differences:
+            // A(s)^-1 C A(t)^-1 = (A(t)^-1 - A(s)^-1)/(s-t).
+            // Directly subtracting nearly identical port responses would
+            // lose the small directions needed to converge individual modes.
+            if end == 0 {
+                for col in f {
+                    basis.push(&a.m, a.solve(&ws, col)?)?;
+                }
+            } else {
+                for j in start..end {
+                    let rhs = a.c.product(&basis.q[j]);
+                    basis.push(&a.m, a.solve(&ws, &rhs)?)?;
+                }
+            }
+            if basis.q.len() == end || basis.q.len() == a.m.dim() {
+                break;
+            }
+            start = end;
+        }
+        Ok(basis)
+    }
+
+    fn ritz(self, a: &Pencil, ws: &LdlWorkspace, f: &[Vec<f64>], k0: f64) -> Result<Vec<Mode>> {
+        let q = self.q;
+        let mut h = vec![vec![0.; q.len()]; q.len()];
+        for (i, qi) in q.iter().enumerate() {
+            let ci = a.c.product(qi);
+            for j in 0..=i {
+                let value = dot(&q[j], &ci);
+                h[i][j] = value;
+                h[j][i] = value;
+            }
+        }
+        let mut modes = Vec::new();
+        for col in jacobi(&mut h)? {
+            let mut v = vec![0.; a.m.dim()];
+            for (&weight, qi) in col.iter().zip(&q) {
+                axpy(&mut v, weight, qi);
+            }
+            let mode = Mode::measure(a, ws, f, v)?;
+            // A small port projection error alone cannot qualify a Ritz
+            // vector. Test in the original interior, including deflations.
+            if mode.tau > 0. && k0 * mode.residual <= RITZ_TOL {
+                modes.push(mode);
+            }
+        }
+        Ok(modes)
+    }
+}
+
+// Real symmetric cyclic Jacobi. Accumulate eigenvectors by columns.
+// M-orthogonalization has already whitened the reduced mass matrix.
+fn jacobi(h: &mut [Vec<f64>]) -> Result<Columns> {
+    let n = h.len();
+    let mut vectors = vec![vec![0.; n]; n];
+    for (i, v) in vectors.iter_mut().enumerate() {
+        v[i] = 1.;
+    }
+    for _ in 0..64 {
+        let mut changed = false;
+        for p in 0..n {
+            for r in p + 1..n {
+                let x = h[p][r];
+                if x.abs() <= f64::EPSILON * h[p][p].abs().sqrt() * h[r][r].abs().sqrt() {
+                    continue;
+                }
+                let half = (h[r][r] - h[p][p]) * 0.5;
+                let t = x / (half + half.hypot(x).copysign(half));
+                let c = 1. / t.hypot(1.);
+                let s = t * c;
+                h[p][p] -= t * x;
+                h[r][r] += t * x;
+                h[p][r] = 0.;
+                h[r][p] = 0.;
+                for j in 0..n {
+                    if j != p && j != r {
+                        let (u, v) = (h[p][j], h[r][j]);
+                        h[p][j] = c * u - s * v;
+                        h[r][j] = s * u + c * v;
+                        h[j][p] = h[p][j];
+                        h[j][r] = h[r][j];
+                    }
+                    let (u, v) = (vectors[p][j], vectors[r][j]);
+                    vectors[p][j] = c * u - s * v;
+                    vectors[r][j] = s * u + c * v;
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(vectors);
+        }
+    }
+    Err(error("modal RC Jacobi iteration did not converge"))
+}
+
+struct Mode {
+    v: Vec<f64>,
+    tau: f64,
+    y: Vec<f64>,
+    residual: f64,
+}
+
+impl Mode {
+    fn measure(a: &Pencil, ws: &LdlWorkspace, f: &[Vec<f64>], mut v: Vec<f64>) -> Result<Self> {
+        let scale = dot(&v, &a.m.product(&v)).sqrt();
+        for x in &mut v {
+            *x /= scale;
+        }
+        let mv = a.m.product(&v);
+        let mut r = a.c.product(&v);
+        let tau = dot(&v, &r);
+        axpy(&mut r, -tau, &mv);
+        let residual = a.dual_norm(ws, &r)?
+            + a.inverse_bound.sqrt() * norm(&v) * (a.c_error + tau.abs() * a.m_error);
+        let y = f.iter().map(|col| dot(&v, col)).collect();
+        Ok(Self {
+            v,
+            tau,
+            y,
+            residual,
+        })
+    }
+}
+
+// Columns of the expansion at positive k0. Keep the (normally roundoff
+// sized) interior residual E = (A0 P)_i too, so no exact solve is assumed.
+struct Expansion {
+    x: Columns,
+    f: Columns,
+    e: Columns,
+    s0: Columns,
+    ce: Columns,
+    // Absolute Frobenius errors of the sparse products and projections.
+    e_error: f64,
+    f_error: f64,
+    s0_error: f64,
+    ce_error: f64,
+}
+
+impl Expansion {
+    fn new(g: &Matrix, c: &Matrix, k0: f64, a: &Pencil, ws: &LdlWorkspace) -> Result<Self> {
+        let b = g.dim() - a.m.dim();
+        let mut x = Vec::new();
+        let mut f = Vec::new();
+        let mut e = Vec::new();
+        let mut s0 = vec![vec![0.; b]; b];
+        let mut ce = s0.clone();
+        if let Some(ports) = &a.topology.open_ports {
+            // Each column of P is exactly a component indicator, hence
+            // G P = C P = 0. No division by a zero admittance is needed.
+            for j in 0..b {
+                x.push(
+                    ports
+                        .iter()
+                        .map(|&port| -f64::from(port == Some(j)))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            return Ok(Self {
+                x,
+                f: vec![vec![0.; ports.len()]; b],
+                e: vec![vec![0.; ports.len()]; b],
+                s0,
+                ce,
+                e_error: 0.,
+                f_error: 0.,
+                s0_error: 0.,
+                ce_error: 0.,
+            });
+        }
+        for j in 0..b {
+            let rhs: Vec<_> = (b..g.dim())
+                .map(|i| g.get(i, j) + k0 * c.get(i, j))
+                .collect();
+            let xj = a.solve(ws, &rhs)?;
+            let mut p = vec![0.; g.dim()];
+            p[j] = 1.;
+            axpy(&mut p[b..], -1., &xj);
+            let mut ap = g.product(&p);
+            let cp = c.product(&p);
+            axpy(&mut ap, k0, &cp);
+            finite_solution(&ap)?;
+            finite_solution(&cp)?;
+            x.push(xj);
+            for (i, xi) in x.iter().enumerate() {
+                let s = ap[i] - dot(xi, &ap[b..]);
+                let cap = cp[i] - dot(xi, &cp[b..]);
+                s0[i][j] = s;
+                s0[j][i] = s;
+                ce[i][j] = cap;
+                ce[j][i] = cap;
+            }
+            f.push(cp[b..].to_vec());
+            e.push(ap[b..].to_vec());
+        }
+        let pn = (b as f64 + frobenius(&x).powi(2)).sqrt();
+        let cn = row_bound(c);
+        let an = row_bound(g) + k0 * cn;
+        let work = width(g).max(width(c)) + 6;
+        let projection = roundoff(work + g.dim()) * pn * pn;
+        Ok(Self {
+            x,
+            f,
+            e,
+            s0,
+            ce,
+            e_error: roundoff(work) * an * pn,
+            f_error: roundoff(work) * cn * pn,
+            s0_error: projection * an,
+            ce_error: projection * cn,
+        })
+    }
+
+    // Form the high-frequency coefficient as another congruence. Direct
+    // subtraction of nearly equal Ce and sum_j y_j y_jᵀ/tau_j can give
+    // negative slopes on ports with no direct capacitance. Account for
+    // the difference between the two evaluations in the certificate.
+    fn limiting_capacitance(&self, c: &Matrix, modes: &[Mode]) -> Result<(Columns, f64)> {
+        if modes.is_empty() {
+            check_psd(self.ce.clone())?;
+            return Ok((self.ce.clone(), 0.));
+        }
+        let b = self.x.len();
+        let mut u = self.x.clone();
+        let mut expected = self.ce.clone();
+        for m in modes {
+            for j in 0..b {
+                let t = m.y[j] / m.tau;
+                axpy(&mut u[j], t, &m.v);
+                axpy(&mut expected[j], -t, &m.y);
+            }
+        }
+        let mut cinf = vec![vec![0.; b]; b];
+        for (j, uj) in u.iter().enumerate() {
+            let mut w = vec![0.; c.dim()];
+            w[j] = 1.;
+            axpy(&mut w[b..], -1., uj);
+            let cw = c.product(&w);
+            for (i, ui) in u[..=j].iter().enumerate() {
+                let cap = cw[i] - dot(ui, &cw[b..]);
+                cinf[i][j] = cap;
+                cinf[j][i] = cap;
+            }
+        }
+        check_psd(cinf.clone())?;
+        for (row, cap) in expected.iter_mut().zip(&cinf) {
+            axpy(row, -1., cap);
+        }
+        Ok((cinf, frobenius(&expected)))
+    }
+}
+
+// For every d >= 0, S_J is the sum of S0, d C_inf, and the PSD
+// rank-one terms d y_j y_jᵀ / (tau_j (1+d tau_j)). Check both endpoints
+// of that decomposition once, even when truncation leaves no modes.
+fn check_psd(mut h: Columns) -> Result<()> {
+    for k in 0..h.len() {
+        let pivot = h[k][k];
+        if !pivot.is_finite() || pivot < 0. {
+            return Err(error("indefinite modal RC port matrix"));
+        }
+        for i in k + 1..h.len() {
+            if pivot == 0. {
+                if h[i][k] != 0. {
+                    return Err(error("unresolved modal RC nullspace"));
+                }
+            } else {
+                let t = h[i][k] / pivot;
+                for j in k + 1..=i {
+                    h[i][j] -= t * h[j][k];
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Certificate {
+    mass: f64,
+    leakage: Vec<f64>,
+    base: f64,
+    gram: f64,
+    s0_error: f64,
+    ce_error: f64,
+}
+
+impl Certificate {
+    fn new(a: &Pencil, ws: &LdlWorkspace, p: &Expansion, modes: &[Mode]) -> Result<Self> {
+        // R_J = Fᵀ M^-1 F - YᵀY. Bound its spectral norm by the maximum
+        // absolute row sum. Also measure H = F - MVY directly: in exact
+        // arithmetic Hᵀ M^-1 H = R_J, but cancellation or imperfect
+        // M-orthogonality must never turn a negative remainder into a pass.
+        let mut h = p.f.clone();
+        let fnorm = frobenius(&p.f);
+        let gamma = roundoff(modes.len() + 2);
+        let mut h_error = p.f_error + gamma * fnorm;
+        let mut gram = 0_f64;
+        for (i, mode) in modes.iter().enumerate() {
+            let mv = a.m.product(&mode.v);
+            let vn = norm(&mode.v);
+            h_error += (a.m_error * vn + gamma * norm(&mv)) * norm(&mode.y);
+            // Verify whitening independently of the Ritz residual. An
+            // upper bound on ||Vᵀ M V||_2 also bounds ||Z||_M.
+            let mut defect = 0.;
+            for (j, other) in modes.iter().enumerate() {
+                let expected = f64::from(i == j);
+                defect += (dot(&other.v, &mv) - expected).abs();
+            }
+            if !(defect.is_finite() && defect <= 1e-8) {
+                return Err(error("lost modal RC metric orthogonality"));
+            }
+            gram = gram.max(1. + defect);
+            for (col, &y) in h.iter_mut().zip(&mode.y) {
+                axpy(col, -y, &mv);
+            }
+        }
+        let mut mass = 0_f64;
+        let mut base = 0_f64;
+        let mut direct = 0_f64;
+        for (i, fi) in p.f.iter().enumerate() {
+            let mi = a.solve(ws, fi)?;
+            let mut omitted = 0.;
+            for (j, fj) in p.f.iter().enumerate() {
+                let yy: f64 = modes.iter().map(|m| m.y[i] * m.y[j]).sum();
+                omitted += (dot(fj, &mi) - yy).abs();
+            }
+            if !omitted.is_finite() {
+                return Err(error("nonfinite modal RC omitted mass"));
+            }
+            mass = mass.max(omitted);
+            direct = direct.hypot(a.dual_norm(ws, &h[i])?);
+            base = base.hypot(a.dual_norm(ws, &p.e[i])?);
+        }
+        let amplification = a.inverse_bound.sqrt();
+        base += amplification * p.e_error;
+        mass = mass.max((direct + amplification * h_error).powi(2));
+        // Include the rounding in both Vᵀ H and Y = Vᵀ F.
+        let leakage_error = h_error + p.f_error + roundoff(a.m.dim() + 1) * (frobenius(&h) + fnorm);
+        let leakage = modes
+            .iter()
+            .map(|mode| {
+                h.iter()
+                    .map(|col| dot(&mode.v, col).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+                    + norm(&mode.v) * leakage_error
+            })
+            .collect();
+        Ok(Self {
+            mass,
+            leakage,
+            base,
+            gram,
+            s0_error: p.s0_error + roundoff(4) * frobenius(&p.s0),
+            ce_error: p.ce_error + roundoff(modes.len() + 12) * frobenius(&p.ce),
+        })
+    }
+
+    // W = (I + d Λ)^-1 Y, Z = V W, Q = F - Aii Z = H - d (CV-MVΛ) W.
+    // For E=0 the exact admittance error is
+    //     d² (Zᵀ Q + Qᵀ Aii^-1 Q).
+    // Since Aii >= M, bound the two spectral norms by row-wise triangle
+    // inequalities in the M and inverse-M norms. Squaring the *sum* keeps
+    // the cross term between omitted mass and finite Ritz residuals.
+    // For E != 0 use E+dQ instead of dQ and include the extra Eᵀ(dZ).
+    fn bound(&self, d: f64, modes: &[Mode]) -> f64 {
+        let mut z2 = 0.;
+        let mut r = 0.;
+        let mut cross = 0.;
+        let mut arithmetic = self.s0_error + d * self.ce_error;
+        for (mode, &leak) in modes.iter().zip(&self.leakage) {
+            let yn = norm(&mode.y);
+            let weight = mode.gain(d) * yn;
+            z2 += weight * weight;
+            r += weight * mode.residual;
+            cross += weight * leak;
+            arithmetic += roundoff(modes.len() + 12) * (d * yn + weight) * (yn / mode.tau);
+        }
+        let z = (self.gram * z2).sqrt();
+        arithmetic
+            + d * cross
+            + z * (2. * self.base + d * r)
+            + (self.base + d * (self.mass.sqrt() + r)).powi(2)
+    }
+}
+
+impl Mode {
+    // d/(1+d tau) without forming d² or overflowing d tau.
+    fn gain(&self, d: f64) -> f64 {
+        if d > 1. {
+            1. / (d.recip() + self.tau)
+        } else {
+            d / (1. + d * self.tau)
+        }
+    }
+}
+
+/// A modal approximation of a fixed symmetric RC partition.
+pub struct ModalRc {
+    k0: f64,
+    a: Pencil,
+    p: Expansion,
+    cinf: Columns,
+    modes: Vec<Mode>,
+    cert: Certificate,
+}
+
+impl PassiveSchur {
+    /// Build a Gate-0 macro explicitly. No existing transient plan uses it.
+    /// The order is the number of Zolotarev shifts, each with a block of
+    /// boundary RHSs. A successful build alone does not certify any step.
+    pub fn modal_rc(
+        g: &Matrix,
+        c: &Matrix,
+        boundary: usize,
+        k0: f64,
+        band: RangeInclusive<f64>,
+        order: usize,
+    ) -> Result<ModalRc> {
+        if g.dim() != c.dim()
+            || !(1..g.dim()).contains(&boundary)
+            || !(k0 > 0. && k0 <= *band.start())
+        {
+            return Err(error("invalid modal RC partition or expansion coefficient"));
+        }
+        let shifts = zolotarev(band, order)?;
+        let n = g.dim() - boundary;
+        let rank = order.saturating_mul(boundary).min(n);
+        // Bound both the cubic Jacobi problem and the tall dense work
+        // arrays before allocation. The interior itself stays sparse.
+        if boundary > MAX_ORDER
+            || rank > MAX_ORDER
+            || n.saturating_mul(4 * (boundary + rank) * size_of::<f64>()) > CACHE_BYTES
+        {
+            return Err(error("modal RC basis exceeds budget"));
+        }
+        let (a, ws) = Pencil::new(g, c, boundary, k0)?;
+        let p = Expansion::new(g, c, k0, &a, &ws)?;
+        let basis = Basis::krylov(&a, k0, &shifts, &p.f)?;
+        let modes = basis.ritz(&a, &ws, &p.f, k0)?;
+        check_psd(p.s0.clone())?;
+        let (cinf, discrepancy) = p.limiting_capacitance(c, &modes)?;
+        let mut cert = Certificate::new(&a, &ws, &p, &modes)?;
+        cert.ce_error += discrepancy;
+        Ok(ModalRc {
+            k0,
+            a,
+            p,
+            cinf,
+            modes,
+            cert,
+        })
+    }
+}
+
+/// A certified port matrix at one coefficient. The relative bound applies
+/// to the admittance, not to an arbitrary interior history or its solution.
+pub struct ModalStep<'a> {
+    pub admittance: Matrix,
+    pub theta: f64,
+    model: &'a ModalRc,
+    d: f64,
+    exact: Option<LdlWorkspace>,
+}
+
+impl ModalRc {
+    /// Number of retained, converged generalized eigenvectors.
+    pub fn mode_count(&self) -> usize {
+        self.modes.len()
+    }
+
+    /// Enforce a spectral-norm relative error limit against the *unknown*
+    /// full Schur complement. A failed gate requires a full solve.
+    pub fn step(&self, k: f64, tolerance: f64) -> Result<ModalStep<'_>> {
+        if !(k.is_finite() && k >= self.k0 && tolerance.is_finite() && tolerance >= 0.) {
+            return Err(error("invalid modal RC coefficient or tolerance"));
+        }
+        let b = self.p.x.len();
+        let d = k - self.k0;
+        // S0 + d Ce - d² Yᵀ (I+dΛ)^-1 Y in the positive decomposition
+        // checked at build time. Form each lower triangle entry only once.
+        let mut values = self.p.s0.clone();
+        for (i, row) in values.iter_mut().enumerate() {
+            axpy(&mut row[..=i], d, &self.cinf[i][..=i]);
+        }
+        for mode in &self.modes {
+            let gain = mode.gain(d);
+            for (i, row) in values.iter_mut().enumerate() {
+                axpy(&mut row[..=i], gain * (mode.y[i] / mode.tau), &mode.y[..=i]);
+            }
+        }
+        let mut h = Matrix::new(b);
+        let mut scale = 0_f64;
+        for (i, row) in values.iter().enumerate() {
+            for (j, &value) in row[..=i].iter().enumerate() {
+                if !value.is_finite() {
+                    return Err(error("nonfinite modal RC admittance"));
+                }
+                h.add(i, j, value);
+                if i != j {
+                    h.add(j, i, value);
+                }
+                scale = scale.max(value.abs());
+            }
+        }
+        // max |S_J[i,j]| <= ||S_J||_2 <= ||S||_2 + bound.
+        let bound = self.cert.bound(d, &self.modes);
+        let theta = if bound == 0. {
+            0.
+        } else {
+            bound / (scale - bound)
+        };
+        if !(theta.is_finite() && theta >= 0. && theta <= tolerance) {
+            return Err(error("modal RC admittance certificate failed"));
+        }
+        Ok(ModalStep {
+            admittance: h,
+            theta,
+            model: self,
+            d,
+            exact: None,
+        })
+    }
+}
+
+impl ModalStep<'_> {
+    /// A projected history cannot represent a source in an omitted mode.
+    /// Opt in to one full sparse factor at this k for exact reductions and
+    /// reconstructions of arbitrary histories (including isolated islands).
+    pub fn with_exact_history(mut self) -> Result<Self> {
+        let mut ws = LdlWorkspace::new(&self.model.a.plan);
+        self.model.a.factor(self.d, &mut ws)?;
+        self.exact = Some(ws);
+        Ok(self)
+    }
+
+    fn check(&self, boundary: &[f64], bi: &[f64]) -> Result<()> {
+        if boundary.len() != self.model.p.x.len()
+            || bi.len() != self.model.a.m.dim()
+            || !all_finite(boundary)
+            || !all_finite(bi)
+        {
+            return Err(error("invalid modal RC vectors"));
+        }
+        for island in &self.model.a.topology.islands {
+            if island.iter().map(|&i| bi[i]).sum::<f64>() != 0. {
+                return Err(error("unbalanced floating island source"));
+            }
+        }
+        Ok(())
+    }
+
+    // Apply the projected inverse V(I+dΛ)^-1 Vᵀ or the exact inverse on
+    // the same gauge-fixed coordinates used by the expansion.
+    fn inverse(&self, mut rhs: Vec<f64>) -> Result<Vec<f64>> {
+        if let Some(ws) = &self.exact {
+            for island in &self.model.a.topology.islands {
+                rhs[island[0]] = 0.;
+            }
+            return self.model.a.solve(ws, &rhs);
+        }
+        let mut x = vec![0.; rhs.len()];
+        for mode in &self.model.modes {
+            axpy(
+                &mut x,
+                dot(&mode.v, &rhs) / (1. + self.d * mode.tau),
+                &mode.v,
+            );
+        }
+        Ok(x)
+    }
+
+    /// b_r = b_b - Xᵀ b_i - d Yᵀ (I+dΛ)^-1 Vᵀ b_i.
+    pub fn reduce_rhs(&self, bb: &[f64], bi: &[f64]) -> Result<Vec<f64>> {
+        self.check(bb, bi)?;
+        let p = &self.model.p;
+        let mut br = bb.to_vec();
+        for (v, x) in br.iter_mut().zip(&p.x) {
+            *v -= dot(x, bi);
+        }
+        if self.exact.is_some() {
+            let u = self.inverse(bi.to_vec())?;
+            for (j, v) in br.iter_mut().enumerate() {
+                *v -= self.d * dot(&p.f[j], &u) + dot(&p.e[j], &u);
+            }
+        } else {
+            for mode in &self.model.modes {
+                axpy(&mut br, -mode.gain(self.d) * dot(&mode.v, bi), &mode.y);
+            }
+        }
+        finite_solution(&br)?;
+        Ok(br)
+    }
+
+    /// x_i = -X x_b + V (I+dΛ)^-1 (Vᵀ b_i - d Y x_b).
+    pub fn expand(&self, xb: &[f64], bi: &[f64]) -> Result<Vec<f64>> {
+        self.check(xb, bi)?;
+        let p = &self.model.p;
+        let mut rhs = bi.to_vec();
+        for (j, &v) in xb.iter().enumerate() {
+            axpy(&mut rhs, -self.d * v, &p.f[j]);
+            if self.exact.is_some() {
+                axpy(&mut rhs, -v, &p.e[j]);
+            }
+        }
+        let mut xi = self.inverse(rhs)?;
+        for (&v, x) in xb.iter().zip(&p.x) {
+            axpy(&mut xi, -v, x);
+        }
+        finite_solution(&xi)?;
+        Ok(xi)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linear::{solve, Backend};
+    use std::time::{Duration, Instant};
+
+    fn branch(a: &mut Matrix, i: usize, j: usize, value: f64) {
+        a.add(i, i, value);
+        a.add(j, j, value);
+        a.add(i, j, -value);
+        a.add(j, i, -value);
+    }
+
+    fn max_error(x: &[f64], y: &[f64]) -> f64 {
+        assert_eq!(x.len(), y.len());
+        assert!(all_finite(x) && all_finite(y));
+        x.iter()
+            .zip(y)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0., f64::max)
+    }
+
+    fn log_grid(lo: f64, hi: f64) -> impl Iterator<Item = f64> {
+        (0..=40).map(move |j| lo * (hi / lo).powf(f64::from(j) / 40.))
+    }
+
+    #[test]
+    fn elliptic_shifts_have_reciprocal_pairs_and_equal_ripple() -> Result<()> {
+        for (lo, hi) in [(1., 1e4), (1e6, 1e14), (3., 9.)] {
+            for order in [1, 2, 5, 8] {
+                let shifts = zolotarev(lo..=hi, order)?;
+                assert!(shifts.windows(2).all(|s| s[0] < s[1]));
+                for (&s, &t) in shifts.iter().zip(shifts.iter().rev()) {
+                    assert!(s > lo && s < hi);
+                    assert!((s * t / (lo * hi) - 1.).abs() < 5e-14);
+                }
+                // For even orders, the equioscillating product has extrema
+                // of equal magnitude at a band edge and the geometric mean.
+                let ripple = |k: f64| {
+                    shifts
+                        .iter()
+                        .map(|s| (k - s) / (k + s))
+                        .product::<f64>()
+                        .abs()
+                };
+                if order % 2 == 0 {
+                    assert!((ripple(lo) / ripple((lo * hi).sqrt()) - 1.).abs() < 1e-11);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pair() -> (Matrix, Matrix) {
+        let mut g = Matrix::new(6);
+        let mut c = Matrix::new(6);
+        for (i, j, r, cap) in [
+            (0, 2, 1., 0.125),
+            (1, 5, 0.5, 0.25),
+            (2, 3, 2., 0.),
+            (3, 4, 0.25, 0.5),
+            (4, 5, 1.5, 0.125),
+            (2, 5, 0., 0.375),
+        ] {
+            branch(&mut g, i, j, r);
+            branch(&mut c, i, j, cap);
+        }
+        for i in 0..6 {
+            c.add(i, i, 0.25);
+        }
+        g.add(5, 5, 0.25);
+        (g, c)
+    }
+
+    #[test]
+    fn congruence_is_passive_for_the_entire_positive_ray_and_histories_match() -> Result<()> {
+        let (g, c) = pair();
+        let k0 = 0.125;
+        let model = PassiveSchur::modal_rc(&g, &c, 2, k0, k0..=1250., 2)?;
+        assert_eq!(model.mode_count(), 4);
+        // S_J = S0 + d C_inf + sum_j d y_j y_jᵀ / (tau_j (1+d tau_j)).
+        // The two 2x2 principal-minor tests prove PSD for every d >= 0.
+        let mut cinf = model.p.ce.clone();
+        for m in &model.modes {
+            assert!(m.tau > 0. && k0 * m.residual <= RITZ_TOL);
+            for (i, row) in cinf.iter_mut().enumerate() {
+                axpy(row, -m.y[i] / m.tau, &m.y);
+            }
+        }
+        for a in [&model.p.s0, &cinf, &model.cinf] {
+            assert!(a[0][0] >= 0. && a[1][1] >= 0. && a[0][0] * a[1][1] >= a[0][1].powi(2));
+        }
+        let mut full = PassiveSchur::new(g, c, 2, 1)?;
+        let bb = [1., -0.125];
+        let bi = [-0.25, 1.5, 0.125, 0.625];
+        let xb = [-0.5, 0.375];
+        for k in log_grid(k0, 1250.) {
+            let step = model.step(k, 1e-6)?;
+            let h = &step.admittance;
+            assert_eq!(h.get(0, 1).to_bits(), h.get(1, 0).to_bits());
+            assert!(h.get(0, 0) * h.get(1, 1) >= h.get(1, 0).powi(2));
+            let br = full.reduce_passive_rhs(k, &bb, &bi)?;
+            let xi = full.expand_passive_endpoint(k, &xb, &bi)?;
+            assert!(max_error(&step.reduce_rhs(&bb, &bi)?, &br) < 1e-12);
+            assert!(max_error(&step.expand(&xb, &bi)?, &xi) < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn open_one_port_and_disconnected_capacitors_have_exact_zero_response() -> Result<()> {
+        let g = Matrix::new(5);
+        let mut c = Matrix::new(5);
+        branch(&mut c, 0, 1, 1e-15);
+        branch(&mut c, 1, 2, 1e-15);
+        branch(&mut c, 3, 4, 2e-15);
+        let model = PassiveSchur::modal_rc(&g, &c, 1, 1., 1. ..=1e4, 2)?;
+        for k in [1., 1e4] {
+            let step = model.step(k, 0.)?;
+            assert_eq!(step.theta, 0.);
+            assert_eq!(step.admittance.get(0, 0), 0.);
+            assert_eq!(step.expand(&[2.], &[0.; 4])?, [2., 2., 0., 0.]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn capacitor_only_rows_and_unreferenced_islands_use_a_gauge() -> Result<()> {
+        let mut g = Matrix::new(7);
+        let mut c = Matrix::new(7);
+        // No conductance at nodes 2 and 3. The two ports float together.
+        branch(&mut c, 0, 2, 2.);
+        branch(&mut c, 2, 3, 1.);
+        branch(&mut c, 3, 1, 2.);
+        // No path even at k0 from 4,5 or 6 to a port or to ground.
+        branch(&mut g, 4, 5, 1.);
+        branch(&mut c, 4, 5, 1.);
+        let model = PassiveSchur::modal_rc(&g, &c, 2, 1., 1. ..=1e4, 2)?;
+        for k in [1., 10., 1e4] {
+            let step = model.step(k, 1e-6)?.with_exact_history()?;
+            let h = &step.admittance;
+            assert!(max_error(&h.product(&[1., 1.]), &[0., 0.]) < 1e-10);
+            assert!((h.get(0, 0) / k - 0.5).abs() < 1e-13);
+            let bi = [1., -1., 2., -2., 0.];
+            let xb = [1., -1.];
+            let xi = step.expand(&xb, &bi)?;
+            let x = [&xb[..], &xi].concat();
+            let mut ax = g.product(&x);
+            axpy(&mut ax, k, &c.product(&x));
+            assert!(max_error(&ax[2..], &bi) < 1e-10);
+            let br = step.reduce_rhs(&[0., 0.], &bi)?;
+            let mut lhs = h.product(&xb);
+            axpy(&mut lhs, -1., &br);
+            assert!(max_error(&lhs, &ax[..2]) < 1e-10);
+            assert!(step.expand(&xb, &[1.; 5]).is_err());
+        }
+        Ok(())
+    }
+
+    // One point contact on a grounded 10x10 plate. Gii has the five-point
+    // Dirichlet stencil, Cii = I. The first shifted time constant is known
+    // analytically, so k_max tau_1 = 100 with exactly four decades of k.
+    fn plate() -> (Matrix, Matrix, f64, f64) {
+        let mut g = Matrix::new(101);
+        let mut c = Matrix::new(101);
+        for j in 0..100 {
+            let i = j + 1;
+            c.add(i, i, 1.);
+            g.add(i, i, 4.);
+            for (stride, connected) in [(1, j % 10 != 0), (10, j >= 10)] {
+                if connected {
+                    g.add(i, i - stride, -1.);
+                    g.add(i - stride, i, -1.);
+                }
+            }
+        }
+        g.add(0, 0, 1.);
+        g.add(0, 1, -1.);
+        g.add(1, 0, -1.);
+        let lambda = 4. - 4. * (std::f64::consts::PI / 11.).cos();
+        let k0 = lambda / 99.;
+        let hi = k0 * 1e4;
+        assert!((hi / (lambda + k0) - 100.).abs() < 1e-12);
+        (g, c, k0, hi)
+    }
+
+    #[test]
+    fn port_seed_with_zero_omitted_mass_fails_the_finite_ritz_certificate() -> Result<()> {
+        let (g, c, k0, hi) = plate();
+        let mut full = PassiveSchur::new(g.clone(), c.clone(), 1, 1)?;
+        let mut low = PassiveSchur::modal_rc(&g, &c, 1, k0, k0..=hi, 1)?;
+        assert_eq!(low.mode_count(), 0);
+        assert!(low.step(hi, 1e-6).is_err());
+        // Even if someone bypassed the convergence filter and supplied the
+        // normalized M^-1 F seed, the certificate alone must reject it.
+        let mut ws = LdlWorkspace::new(&low.a.plan);
+        low.a.factor(0., &mut ws)?;
+        let seed = low.a.solve(&ws, &low.p.f[0])?;
+        let m = Mode::measure(&low.a, &ws, &low.p.f, seed)?;
+        assert!(k0 * m.residual > RITZ_TOL);
+        let d = hi - k0;
+        let naive = low.p.s0[0][0] + d * (low.p.ce[0][0] - m.gain(d) * m.y[0].powi(2));
+        let exact = full.h_red(hi)?.get(0, 0);
+        low.modes.push(m);
+        let (cinf, discrepancy) = low.p.limiting_capacitance(&c, &low.modes)?;
+        low.cinf = cinf;
+        low.cert = Certificate::new(&low.a, &ws, &low.p, &low.modes)?;
+        low.cert.ce_error += discrepancy;
+        let mass_only = d * d * low.cert.mass / exact;
+        let error = (naive / exact - 1.).abs();
+        eprintln!("port seed: mass only={mass_only:e}, actual error={error:e}");
+        assert!(mass_only < 1e-6 && error > 1e-6);
+        assert!(low.step(hi, 1e-6).is_err());
+        assert!(low.cert.bound(d, &low.modes) >= (naive - exact).abs());
+        Ok(())
+    }
+
+    #[test]
+    fn converged_plate_passes_over_four_decades() -> Result<()> {
+        let (g, c, k0, hi) = plate();
+        let model = PassiveSchur::modal_rc(&g, &c, 1, k0, k0..=hi, 64)?;
+        assert!(model.mode_count() > 0 && model.mode_count() < 100);
+        let mut full = PassiveSchur::new(g, c, 1, 1)?;
+        let mut worst = 0_f64;
+        let mut theta = 0_f64;
+        for k in log_grid(k0, hi) {
+            let step = model.step(k, 1e-6)?;
+            let exact = full.h_red(k)?.get(0, 0);
+            let err = (step.admittance.get(0, 0) / exact - 1.).abs();
+            assert!(err <= step.theta, "{err:e} > {:e}", step.theta);
+            worst = worst.max(err);
+            theta = theta.max(step.theta);
+        }
+        eprintln!(
+            "100-node plate: q={}, max error={worst:e}, max theta={theta:e}",
+            model.mode_count()
+        );
+        assert!(worst < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn eleven_port_layered_plate_gate_zero() -> Result<()> {
+        // Eleven strip contacts run the length of an anisotropic 22x8x6
+        // plate. Through-layer and in-plane conductances and coupling
+        // capacitances differ. Uniformity along the strips leaves transverse
+        // modes that are invisible to the ports.
+        const B: usize = 11;
+        const W: usize = 22;
+        const PLANE: usize = W * 8;
+        const N: usize = PLANE * 6;
+        let mut g = Matrix::new(B + N);
+        let mut c = Matrix::new(B + N);
+        let unit_g = 1. / 64.;
+        let unit_c = 2_f64.powi(-40);
+        for i in 0..N {
+            let j = B + i;
+            c.add(j, j, unit_c * (1. + 0.25 * ((i / PLANE) % 2) as f64));
+            for (stride, live, conductance, cap) in [
+                (1, i % W != 0, 1., 0.125),
+                (W, i % PLANE >= W, 0.5, 0.0625),
+                (PLANE, i >= PLANE, 0.5, 0.25),
+            ] {
+                if live {
+                    branch(&mut g, j, j - stride, unit_g * conductance);
+                    branch(&mut c, j, j - stride, unit_c * cap);
+                }
+            }
+            if i < PLANE && i % 2 == 0 {
+                let port = (i % W) / 2;
+                branch(&mut g, port, j, 2. * unit_g);
+                branch(&mut c, port, j, 0.25 * unit_c);
+            }
+        }
+        let hi = unit_g / unit_c;
+        let k0 = hi * 1e-4;
+        let start = Instant::now();
+        let model = PassiveSchur::modal_rc(&g, &c, B, k0, k0..=hi, 40)?;
+        let build = start.elapsed();
+        let q = model.mode_count();
+        assert!(q > 0 && q < N);
+        let mut full = PassiveSchur::new(g, c, B, 1)?;
+        let rhs: Vec<_> = (0..B).map(|i| (i + 1) as f64 / B as f64).collect();
+        let mut cold = Duration::ZERO;
+        let mut modal = Duration::ZERO;
+        let mut worst = 0_f64;
+        let mut theta = 0_f64;
+        let mut count = 0;
+        // Same port solve, unique k on every call, symbolic analysis outside
+        // both timers. No assertion on platform-dependent wall clock ratios.
+        for k in log_grid(k0, hi) {
+            let start = Instant::now();
+            let h = full.h_red(k)?;
+            let (reference, _) = solve(h, &rhs, &Backend::Auto)?;
+            cold += start.elapsed();
+            let start = Instant::now();
+            let step = model.step(k, 1e-6)?;
+            let (x, _) = solve(&step.admittance, &rhs, &Backend::Auto)?;
+            modal += start.elapsed();
+            theta = theta.max(step.theta);
+            let mut delta = 0_f64;
+            let mut scale = 0_f64;
+            for i in 0..B {
+                for j in 0..B {
+                    let v = h.get(i, j);
+                    scale = scale.max(v.abs());
+                    delta = delta.max((v - step.admittance.get(i, j)).abs());
+                }
+            }
+            worst = worst.max(delta / scale);
+            assert!(max_error(&x, &reference) < 1e-6 * norm(&reference));
+            count += 1;
+        }
+        eprintln!("plate n={N} b={B} q={q} build={build:?}, {count} fresh k (1T), full={:?}/k modal={:?}/k speedup={:.2}x max theta={theta:e} max entry error={worst:e}",
+            cold/count,modal/count,cold.as_secs_f64()/modal.as_secs_f64());
+        assert_eq!(full.stats().cache_misses, u64::from(count));
+        assert!(worst < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_history_recovers_omitted_directions_on_a_certified_step() -> Result<()> {
+        let (g, c, k0, hi) = plate();
+        let model = PassiveSchur::modal_rc(&g, &c, 1, k0, k0..=hi, 1)?;
+        let mut full = PassiveSchur::new(g, c, 1, 1)?;
+        assert_eq!(model.mode_count(), 0);
+        let k = k0 * 1.01;
+        let step = model.step(k, 1e-6)?;
+        let exact = full.h_red(k)?.get(0, 0);
+        let err = (step.admittance.get(0, 0) / exact - 1.).abs();
+        assert!(err > 0. && err <= step.theta);
+        assert!(model.step(k, err * 0.5).is_err());
+        let bi: Vec<_> = (0..100).map(|i| (i % 7) as f64 / 4. - 0.5).collect();
+        let xb = [0.375];
+        let reference = full.expand_passive_endpoint(k, &xb, &bi)?;
+        assert!(max_error(&step.expand(&xb, &bi)?, &reference) > 0.1);
+        let step = step.with_exact_history()?;
+        assert!(max_error(&step.expand(&xb, &bi)?, &reference) < 1e-12);
+        let br = full.reduce_passive_rhs(k, &[0.5], &bi)?;
+        assert!(max_error(&step.reduce_rhs(&[0.5], &bi)?, &br) < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_stamps_shifts_and_queries() -> Result<()> {
+        let (mut g, mut c) = pair();
+        for bad in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(PassiveSchur::modal_rc(&g, &c, 2, bad, 1. ..=10., 2).is_err());
+        }
+        assert!(zolotarev(1. ..=0.5, 1).is_err());
+        assert!(zolotarev(1. ..=2., 0).is_err());
+        let model = PassiveSchur::modal_rc(&g, &c, 2, 1., 1. ..=10., 2)?;
+        assert!(model.step(0.5, 1e-6).is_err());
+        assert!(model.step(1., f64::NAN).is_err());
+        let step = model.step(1., 1e-6)?;
+        assert!(step.reduce_rhs(&[0.], &[0.; 4]).is_err());
+        assert!(step.expand(&[0.; 2], &[f64::NAN; 4]).is_err());
+        g.add(2, 0, -0.25);
+        assert!(PassiveSchur::modal_rc(&g, &c, 2, 1., 1. ..=10., 2).is_err());
+        g.add(2, 0, 0.25);
+        c.add(1, 1, -1.);
+        assert!(PassiveSchur::modal_rc(&g, &c, 2, 1., 1. ..=10., 2).is_err());
+        Ok(())
+    }
+}

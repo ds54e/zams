@@ -13,6 +13,9 @@ use crate::{error, Result};
 use std::ops::Range;
 use std::sync::Arc;
 
+#[path = "modal.rs"]
+mod modal;
+
 // G and C are immutable within a workspace, so k's bits complete the passive key.
 const CACHE_SLOTS: usize = 512;
 // Keep partition eligibility independent of the per-workspace factor LRU.
@@ -24,17 +27,25 @@ const MAX_INTERIOR_REFINE: usize = 2;
 
 // Bump when the passive border policy changes the partition or fallback.
 pub(crate) const PASSIVE_BORDER_TAG: u64 =
-    u64::from_le_bytes(*b"PBORDER4") ^ ldl_railless::FINGERPRINT;
+    u64::from_le_bytes(*b"PBORDER5") ^ ldl_railless::FINGERPRINT;
 
 // A coupling capacitor can join many short nets. Budget the dense
 // correction and three n-vector passes per incident column before doing
 // symbolic analysis or building a single inverse action. Bound each block
 // separately so independent narrow nets can still share a large boundary.
 pub(in crate::circuit) fn border_fits(n: usize, rows: usize, cols: usize) -> bool {
-    const BORDER_BYTES: usize = CACHE_BYTES / 8;
+    // The three passes count traffic, not a resident n-by-cols array.
+    // LDL streams four RHSs at a time (two n-vectors per parallel lane).
+    // Only large interiors amortize a wider dense clique. Keep the old
+    // cutoff for smaller, capacitively joined nets and cap both tiers.
+    let budget = if n >= 32 * 1024 {
+        CACHE_BYTES
+    } else {
+        CACHE_BYTES / 8
+    };
     let correction = rows.saturating_mul(cols).saturating_mul(size_of::<Entry>());
     let traffic = n.saturating_mul(cols).saturating_mul(3 * size_of::<f64>());
-    rows.max(cols) <= 256 && correction.saturating_add(traffic) <= BORDER_BYTES
+    rows.max(cols) <= 256 && correction.saturating_add(traffic) <= budget
 }
 
 /// Breakdown of the two cumulative interior counters in `stats()`.
@@ -1943,6 +1954,67 @@ mod tests {
         let noise = c.noise_sweep(&[1e3], (out, GROUND), "i1", &Backend::Sparse)?;
         assert_eq!(noise[0].output_psd, 0.);
         assert_eq!(noise[0].input_psd, 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn large_mesh_border_is_bounded_before_symbolic_analysis() {
+        assert!(!border_fits(8192, 192, 192));
+        assert!(!border_fits(32_767, 64, 64));
+        assert!(border_fits(35_600, 68, 68));
+        assert!(border_fits(60_000, 90, 90));
+        assert!(border_fits(35_600, 256, 256));
+        assert!(!border_fits(35_600, 257, 1));
+        assert!(!border_fits(60_000, 192, 192));
+        assert!(!border_fits(usize::MAX, 1, 1));
+        assert!(!border_fits(1, usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn large_mesh_schur_matches_full_rc_cc_kcl() -> Result<()> {
+        for (width, height, ports) in [(89, 40, 68), (100, 60, 90)] {
+            let plane = width * height;
+            let n = 10 * plane;
+            let mut g = Matrix::new(ports + n);
+            let mut c = Matrix::new(g.dim());
+            for i in 0..n {
+                let row = ports + i;
+                c.add(row, row, 0.125);
+                for (stride, connected) in [
+                    (1, i % width != 0),
+                    (width, i % plane >= width),
+                    (plane, i >= plane),
+                ] {
+                    if connected {
+                        branch(&mut g, row, row - stride, 1.);
+                        branch(&mut c, row, row - stride, 0.0625);
+                    }
+                }
+            }
+            for j in 0..ports {
+                branch(&mut g, j, ports + j * plane / ports, 0.5);
+            }
+            let start = std::time::Instant::now();
+            let mut schur = PassiveSchur::new(g.clone(), c.clone(), ports, 8)?;
+            let xb: Vec<_> = (0..ports).map(|p| p as f64 / ports as f64).collect();
+            let hxb = schur.h_red(2.)?.product(&xb);
+            assert_eq!(schur.blocks.len(), 1);
+            assert!(matches!(
+                schur.cache[0].1.blocks[0].factor,
+                InteriorFactor::Spd(_)
+            ));
+            let xi = schur.expand_passive_endpoint(2., &xb, &vec![0.; n])?;
+            eprintln!(
+                "{n} interiors, {ports} ports, 8 workers, {:?}, {} cached bytes",
+                start.elapsed(),
+                schur.cached_bytes
+            );
+            let x = [xb, xi].concat();
+            for (i, (gx, cx)) in g.product_rows(&x).zip(c.product_rows(&x)).enumerate() {
+                let expected = hxb.get(i).copied().unwrap_or_default();
+                assert!((gx + 2. * cx - expected).abs() < 1e-12);
+            }
+        }
         Ok(())
     }
 
