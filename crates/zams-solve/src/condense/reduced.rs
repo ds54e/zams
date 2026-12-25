@@ -174,9 +174,6 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
                 }
             }
         }
-        for block in &mut blocks {
-            block.compile()?;
-        }
         // One contiguous job per lane. Balance packed rows, keeping each
         // block and its mutable LDL workspace exclusively owned by one job.
         let lanes = if n >= PAR_MIN_INTERIOR_ROWS {
@@ -193,6 +190,16 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
             partitions.push(start..end);
             start = end;
         }
+        // Compilation depends only on the stamps of each block. Use the
+        // same ordered partitions as the numeric builds and solves.
+        let mut remaining = &mut blocks[..];
+        let jobs = partitions
+            .iter()
+            .map(|range| take_prefix(&mut remaining, range.len()));
+        parallel_jobs(jobs, lanes, |part| {
+            part.iter_mut().try_for_each(Block::compile)
+        })?;
+
         let scratch = if lanes > 1 { n } else { largest };
         Ok(Self {
             boundary,
@@ -1127,8 +1134,10 @@ impl Block {
             self.sparse = Some(Box::new(CompiledInterior {
                 transpose,
                 spd,
-                plan: PlanSlot::bind(&matrix)?,
                 matrix,
+                // SparseFactor::analyze_with binds each pattern on first
+                // use. Grounded LDL blocks need neither map.
+                plan: PlanSlot::default(),
                 subset: PlanSlot::default(),
             }));
         }
@@ -1828,6 +1837,23 @@ mod tests {
         assert!(grounded_interior(&a));
         a.add(3, 1, 0.1);
         assert!(!grounded_interior(&a));
+    }
+
+    #[test]
+    fn passive_lu_binding_waits_for_fallback_and_is_reused() -> Result<()> {
+        use crate::linear::SPARSE_ANALYSES;
+
+        let (g, mut c) = rc(4);
+        c.add(M, M, -16.);
+        let before = SPARSE_ANALYSES.get();
+        let mut schur = PassiveSchur::new(g, c, M, 1)?;
+        schur.prepare_for_k(0.)?;
+        assert_eq!(SPARSE_ANALYSES.get(), before);
+        for k in [1., 2., 0.] {
+            schur.prepare_for_k(k)?;
+            assert_eq!(SPARSE_ANALYSES.get(), before + 1);
+        }
+        Ok(())
     }
 
     #[test]
