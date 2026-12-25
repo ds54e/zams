@@ -208,7 +208,7 @@ impl RcMesh {
 
 #[test]
 fn fingerprint_tag_locked() {
-    assert_eq!(ldl_railless::FINGERPRINT, 0x4c44_4c02);
+    assert_eq!(ldl_railless::FINGERPRINT, 0x4c44_4c03);
 }
 
 #[test]

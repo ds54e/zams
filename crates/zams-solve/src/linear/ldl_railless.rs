@@ -20,28 +20,79 @@ pub const FINGERPRINT: u64 = 0x4c44_4c03;
 
 const NO_PARENT: usize = usize::MAX;
 const UNMARKED: usize = usize::MAX;
-// Spend extra precision when scaling or cancellation costs over 16 bits
-// relative to the input diagonal. The rank test is independent of this.
+// Replay when a pivot loses over 16 bits to cancellation against its
+// own diagonal. Independent scaling of unrelated nodes is harmless.
 const COMPENSATE_BELOW: f64 = 1. / 65_536.;
+const LONG_ROW: usize = 256;
 
 /// Immutable symbolic analysis of the input CSC and the reaches of L.
 /// Offsets are usize even when the number of entries exceeds u32::MAX.
 #[derive(Debug)]
 pub struct Plan {
     n: usize,
-    input_len: usize,
-    sources: Vec<usize>,
+    // Keep the original CSC boundaries, including the unused lower triangle.
+    input_col_ptr: Vec<usize>,
+    pattern: Pattern,
     // From elimination order to caller order.
     order: Vec<u32>,
     ladder: bool,
-    a_col_ptr: Vec<usize>,
-    a_row_idx: Vec<usize>,
     // L rows in elimination order, with column indices in caller order.
     l_row_ptr: Vec<usize>,
     l_col_idx: Vec<u32>,
-    // L columns in caller order, with destinations in caller order.
-    l_col_ptr: Vec<usize>,
-    l_row_idx: Vec<u32>,
+}
+
+// If each column of L has at most one entry, it never updates another
+// off-diagonal. Read each edge directly in reach order for these forests.
+#[derive(Debug)]
+enum Pattern {
+    Forest {
+        diag: Vec<usize>,
+        edge: Vec<usize>,
+        hubs: Vec<usize>,
+    },
+    Sparse {
+        a: CscPattern,
+        sources: Vec<usize>,
+        // Numeric updates use elimination order for locality.
+        inverse: Vec<usize>,
+        col_ptr: Vec<usize>,
+        row_idx: Vec<u32>,
+    },
+}
+
+impl Pattern {
+    fn forest(a: &CscPattern, sources: &[usize], row_ptr: &[usize], reach: &[u32]) -> Option<Self> {
+        let mut diag = Vec::with_capacity(a.n);
+        let mut edge = Vec::with_capacity(reach.len());
+        let mut hubs = Vec::new();
+        for k in 0..a.n {
+            let mut diagonal = None;
+            // Each path in a forest's reach contains just one predecessor.
+            // Match the reversed upper triangle, falling back on duplicates.
+            for p in (a.col_ptr[k]..a.col_ptr[k + 1]).rev() {
+                let i = a.row_idx[p];
+                let source = if sources.is_empty() { p } else { sources[p] };
+                if i == k {
+                    if diagonal.replace(source).is_some() {
+                        return None;
+                    }
+                } else if i < k {
+                    if edge.len() == row_ptr[k + 1] || reach[edge.len()] as usize != i {
+                        return None;
+                    }
+                    edge.push(source);
+                }
+            }
+            if edge.len() != row_ptr[k + 1] {
+                return None;
+            }
+            diag.push(diagonal?);
+            if row_ptr[k + 1] - row_ptr[k] > LONG_ROW {
+                hubs.push(k);
+            }
+        }
+        Some(Self::Forest { diag, edge, hubs })
+    }
 }
 
 impl Plan {
@@ -66,7 +117,7 @@ impl Plan {
             }
         }
 
-        let input_len = row_idx.len();
+        let input_col_ptr = col_ptr.to_vec();
         let mut sources = Vec::new();
         let mut order: Vec<u32> = (0..n as u32).collect();
         let mut a = CscPattern {
@@ -79,9 +130,9 @@ impl Plan {
                 .iter()
                 .all(|&i| i.abs_diff(j) <= 1)
         });
+        let mut inverse: Vec<_> = (0..n).collect();
         if !tridiagonal {
-            let perm = ordering::amd(&a, &(0..n).collect::<Vec<_>>());
-            let mut inverse = vec![0; n];
+            let perm = ordering::amd(&a, &inverse);
             for (k, &j) in perm.iter().enumerate() {
                 order[k] = j as u32;
                 inverse[j] = k;
@@ -144,8 +195,8 @@ impl Plan {
                 let mut i = r;
                 while i != NO_PARENT && flag[i] != k {
                     flag[i] = k;
-                    l_col_idx.push(order[i]);
-                    l_col_ptr[order[i] as usize + 1] += 1;
+                    l_col_idx.push(i as u32);
+                    l_col_ptr[i + 1] += 1;
                     i = parent[i];
                 }
                 l_col_idx[path..].reverse();
@@ -154,34 +205,47 @@ impl Plan {
             l_row_ptr[k + 1] = l_col_idx.len();
         }
 
-        // Column lists only participate in numeric factorization. The
-        // packed factor and both triangular solves use the row lists.
-        for j in 0..n {
-            l_col_ptr[j + 1] += l_col_ptr[j];
-        }
-        let mut l_row_idx = vec![0; l_col_idx.len()];
-        let mut next = l_col_ptr[..n].to_vec();
-        for (k, &dest) in order.iter().enumerate() {
-            for &i in &l_col_idx[l_row_ptr[k]..l_row_ptr[k + 1]] {
-                let slot = &mut next[i as usize];
-                l_row_idx[*slot] = dest;
-                *slot += 1;
+        let forest = if l_col_ptr.iter().all(|&count| count <= 1) {
+            Pattern::forest(&a, &sources, &l_row_ptr, &l_col_idx)
+        } else {
+            None
+        };
+        let ladder = tridiagonal && n > 1 && l_col_idx.len() == n - 1;
+        let pattern = forest.unwrap_or_else(|| {
+            for j in 0..n {
+                l_col_ptr[j + 1] += l_col_ptr[j];
             }
-        }
+            let mut row_idx = vec![0; l_col_idx.len()];
+            let mut next = l_col_ptr[..n].to_vec();
+            for k in 0..n {
+                for &i in &l_col_idx[l_row_ptr[k]..l_row_ptr[k + 1]] {
+                    let slot = &mut next[i as usize];
+                    row_idx[*slot] = k as u32;
+                    *slot += 1;
+                }
+            }
+            Pattern::Sparse {
+                a,
+                sources,
+                inverse,
+                col_ptr: l_col_ptr,
+                row_idx,
+            }
+        });
 
+        // The solve traverses rows in elimination order but reads and
+        // writes its right-hand side directly in caller coordinates.
+        for i in &mut l_col_idx {
+            *i = order[*i as usize];
+        }
         Ok(Arc::new(Plan {
             n,
-            input_len,
-            // An unbroken tridiagonal has exactly one entry per row after the first.
-            ladder: tridiagonal && n > 1 && l_col_idx.len() == n - 1,
-            sources,
+            input_col_ptr,
+            ladder,
+            pattern,
             order,
-            a_col_ptr: a.col_ptr,
-            a_row_idx: a.row_idx,
             l_col_idx,
             l_row_ptr,
-            l_col_ptr,
-            l_row_idx,
         }))
     }
 
@@ -195,7 +259,7 @@ impl Plan {
     }
     #[inline]
     pub fn expected_values(&self) -> usize {
-        self.input_len
+        self.input_col_ptr[self.n]
     }
 }
 
@@ -219,7 +283,8 @@ pub struct LdlWorkspace {
     // Only these two arrays are packed into the numeric cache.
     l_val: Vec<f64>,
     d_inv: Vec<f64>,
-    d_lo: Vec<f64>,
+    // High and low pivot parts for the compensated kernel only.
+    d_parts: Vec<(f64, f64)>,
     y: Vec<f64>,
     rhs4: Vec<[f64; 4]>,
     // Temporary column view for the up-looking updates.
@@ -236,16 +301,74 @@ impl LdlWorkspace {
     }
 
     pub fn new(plan: &Plan) -> Self {
+        let (cols, slots) = plan.scatter_sizes();
         Self {
             l_val: vec![0.0; plan.factor_nnz()],
             d_inv: vec![0.0; plan.n],
-            d_lo: vec![0.0; plan.n],
-            y: vec![0.0; plan.n],
+            d_parts: vec![(0., 0.); plan.n],
+            y: vec![0.0; cols],
             rhs4: vec![[0.; 4]; plan.n],
-            col_val: vec![0.; plan.factor_nnz()],
-            next: vec![0; plan.n],
+            col_val: vec![0.; slots],
+            next: vec![0; cols],
             factored: false,
         }
+    }
+
+    #[inline]
+    fn eliminate<const COMPENSATE: bool>(
+        &self,
+        i: usize,
+        y: f64,
+        d: &mut f64,
+        tail: &mut f64,
+        long: bool,
+    ) -> f64 {
+        let l = y * self.d_inv[i];
+        if COMPENSATE {
+            // For a rounded multiplier l, y²/D = l y + l (y - l D)
+            // up to (y - l D)²/D. Include the low part of D as well.
+            let (hi, lo) = self.d_parts[i];
+            let remainder = (-l).mul_add(hi, y) - l * lo;
+            subtract_product(d, tail, l, y);
+            *tail -= l * remainder;
+        } else if long {
+            let (sum, low) = two_sum(*d, -l * y);
+            *d = sum;
+            *tail += low;
+        } else {
+            *d -= l * y;
+        }
+        l
+    }
+
+    #[inline]
+    fn accept_pivot<const COMPENSATE: bool>(
+        &mut self,
+        col: usize,
+        d: f64,
+        low: f64,
+        d_max: &mut f64,
+    ) -> Result<f64, FactorError> {
+        if !d.is_finite() {
+            return Err(FactorError::NonFinite { col });
+        }
+        // Only compare with previously accepted pivots. A tiny stub
+        // eliminated before a strong metal connection is valid.
+        if d <= 0.0 || d < PIVOT_TOL * *d_max {
+            return Err(FactorError::SingularPivot { col, pivot: d });
+        }
+        if d > *d_max {
+            *d_max = d;
+        }
+        let inv_d = 1. / d;
+        if !inv_d.is_finite() {
+            return Err(FactorError::NonFinite { col });
+        }
+        self.d_inv[col] = inv_d;
+        if COMPENSATE {
+            self.d_parts[col] = (d, low);
+        }
+        Ok(inv_d)
     }
 
     /// Input and output of [`Plan::apply_multi4`], indexed by original row
@@ -261,6 +384,13 @@ impl LdlWorkspace {
 }
 
 impl Plan {
+    fn scatter_sizes(&self) -> (usize, usize) {
+        match self.pattern {
+            Pattern::Forest { .. } => (0, 0),
+            Pattern::Sparse { .. } => (self.n, self.factor_nnz()),
+        }
+    }
+
     pub(crate) fn solve_packed(&self, packed: &[f64], rhs: &mut [f64]) {
         let (l, d) = packed.split_at(self.factor_nnz());
         solve_single(self, l, d, rhs);
@@ -275,33 +405,82 @@ impl Plan {
         ws: &mut LdlWorkspace,
     ) -> Result<(), FactorError> {
         ws.factored = false;
-        if values.len() != self.input_len {
+        if values.len() != self.expected_values() {
             return Err(FactorError::DimMismatch);
         }
+        let (cols, slots) = self.scatter_sizes();
         if ws.l_val.len() != self.factor_nnz()
             || ws.d_inv.len() != self.n
-            || ws.d_lo.len() != self.n
-            || ws.y.len() != self.n
-            || ws.col_val.len() != self.factor_nnz()
-            || ws.next.len() != self.n
+            || ws.d_parts.len() != self.n
+            || ws.y.len() != cols
+            || ws.col_val.len() != slots
+            || ws.next.len() != cols
         {
             return Err(FactorError::SymbolicMismatch);
         }
 
         if !all_finite(values) {
-            // Also reject a non-finite value confined to the unused triangle.
-            let p = if self.sources.is_empty() {
-                values.iter().position(|v| !v.is_finite())
-            } else {
-                self.sources.iter().position(|&p| !values[p].is_finite())
-            }
-            .ok_or(FactorError::SymbolicMismatch)?;
-            let col = self.a_col_ptr.partition_point(|&start| start <= p) - 1;
+            let p = values.iter().position(|v| !v.is_finite()).unwrap();
+            let col = self.input_col_ptr.partition_point(|&start| start <= p) - 1;
             return Err(FactorError::NonFinite { col });
         }
-        self.factor::<false>(values, ws)?;
+        // A wide hub can lose many small branches against a strong feed
+        // even when its final pivot is large. Check only its own edges
+        // and start compensated in that case to avoid a second traversal.
+        let sensitive_hub = match &self.pattern {
+            Pattern::Forest { diag, edge, hubs } => hubs.iter().any(|&k| {
+                let limit = values[diag[k]] * COMPENSATE_BELOW;
+                edge[self.l_row_ptr[k]..self.l_row_ptr[k + 1]]
+                    .iter()
+                    .any(|&p| values[p] != 0. && values[p].abs() < limit)
+            }),
+            Pattern::Sparse { .. } => false,
+        };
+        if sensitive_hub {
+            self.factor::<true>(values, ws)?;
+        } else {
+            self.factor::<false>(values, ws)?;
+        }
         ws.factored = true;
         Ok(())
+    }
+
+    // A passive hub can lose almost its entire diagonal to its branches.
+    // GTH form: remove each conductance g and add back g (D - g) / D.
+    // Sum the hub and branch excesses separately, requiring both to be
+    // nonnegative. Other SPD rows use the general compensated update.
+    fn passive_hub(
+        &self,
+        ws: &mut LdlWorkspace,
+        row: std::ops::Range<usize>,
+        diag: f64,
+        edge: &[usize],
+        values: &[f64],
+    ) -> Option<(f64, f64)> {
+        let (mut slack, mut slack_lo) = (diag, 0.);
+        let (mut branches, mut branches_lo) = (0., 0.);
+        for s in row {
+            let i = self.l_col_idx[s] as usize;
+            let g = -values[edge[s]];
+            let (hi, lo) = ws.d_parts[i];
+            let excess = (hi - g) + lo;
+            let ratio = g * ws.d_inv[i];
+            if ratio < f64::MIN_POSITIVE || excess < 0. {
+                return None;
+            }
+            ws.l_val[s] = -ratio;
+            let (next, low) = two_sum(slack, -g);
+            slack = next;
+            slack_lo += low;
+            let (next, low) = two_sum(branches, ratio * excess);
+            branches = next;
+            branches_lo += low;
+        }
+        if slack + slack_lo < 0. {
+            return None;
+        }
+        let (d, low) = two_sum(slack, branches);
+        Some(two_sum(d, low + (slack_lo + branches_lo)))
     }
 
     fn factor<const COMPENSATE: bool>(
@@ -309,87 +488,106 @@ impl Plan {
         values: &[f64],
         ws: &mut LdlWorkspace,
     ) -> Result<(), FactorError> {
-        ws.y.fill(0.);
-        ws.next.copy_from_slice(&self.l_col_ptr[..self.n]);
+        if let Pattern::Sparse { col_ptr, .. } = &self.pattern {
+            ws.y.fill(0.);
+            ws.next.copy_from_slice(&col_ptr[..self.n]);
+        }
         let mut d_max: f64 = 0.0;
-        let mut d_min = (f64::INFINITY, 0);
-        let mut diag_max = 0_f64;
+        let mut previous_inv = 0.;
         for (k, &dest) in self.order.iter().enumerate() {
-            let mut d = 0.0;
-            let mut tail = 0.0;
-            for p in self.a_col_ptr[k]..self.a_col_ptr[k + 1] {
-                let row = self.a_row_idx[p];
-                let v = values[if self.sources.is_empty() {
-                    p
-                } else {
-                    self.sources[p]
-                }];
-                if row == k {
-                    let (sum, low) = two_sum(d, v);
-                    d = sum;
-                    tail += low;
-                } else if row < k {
-                    ws.y[self.order[row] as usize] += v;
+            let col = dest as usize;
+            let row = self.l_row_ptr[k]..self.l_row_ptr[k + 1];
+            let long = row.len() > LONG_ROW;
+            let mut d = 0.;
+            let mut tail = 0.;
+            let diag;
+            match &self.pattern {
+                Pattern::Forest {
+                    diag: pos, edge, ..
+                } => {
+                    diag = values[pos[k]];
+                    if row.is_empty() {
+                        previous_inv = ws.accept_pivot::<COMPENSATE>(col, diag, 0., &mut d_max)?;
+                        continue;
+                    }
+                    if COMPENSATE && long {
+                        if let Some((hi, lo)) =
+                            self.passive_hub(ws, row.clone(), diag, edge, values)
+                        {
+                            ws.accept_pivot::<true>(col, hi, lo, &mut d_max)?;
+                            continue;
+                        }
+                    }
+                    d = diag;
+                    if !COMPENSATE && self.ladder {
+                        // Carry the single dependency in a register.
+                        let y = values[edge[k - 1]];
+                        let l = y * previous_inv;
+                        ws.l_val[k - 1] = l;
+                        d -= l * y;
+                    } else {
+                        for s in row {
+                            let i = self.l_col_idx[s] as usize;
+                            ws.l_val[s] = ws.eliminate::<COMPENSATE>(
+                                i,
+                                values[edge[s]],
+                                &mut d,
+                                &mut tail,
+                                false,
+                            );
+                        }
+                    }
+                }
+                Pattern::Sparse {
+                    a,
+                    sources,
+                    inverse,
+                    col_ptr,
+                    row_idx,
+                } => {
+                    for p in a.col_ptr[k]..a.col_ptr[k + 1] {
+                        let i = a.row_idx[p];
+                        let v = values[if sources.is_empty() { p } else { sources[p] }];
+                        if i == k {
+                            let (sum, low) = two_sum(d, v);
+                            d = sum;
+                            tail += low;
+                        } else if i < k {
+                            ws.y[i] += v;
+                        }
+                    }
+                    diag = d;
+                    for s in row {
+                        let prev = self.l_col_idx[s] as usize;
+                        let i = inverse[prev];
+                        let yi = std::mem::take(&mut ws.y[i]);
+                        let slot = ws.next[i];
+                        let start = col_ptr[i];
+                        for (&r, &v) in row_idx[start..slot].iter().zip(&ws.col_val[start..slot]) {
+                            ws.y[r as usize] -= v * yi;
+                        }
+                        let l = ws.eliminate::<COMPENSATE>(prev, yi, &mut d, &mut tail, long);
+                        debug_assert_eq!(row_idx[slot] as usize, k);
+                        ws.col_val[slot] = l;
+                        ws.l_val[s] = l;
+                        ws.next[i] = slot + 1;
+                    }
+                    if !COMPENSATE {
+                        d += tail;
+                    }
                 }
             }
-            diag_max = diag_max.max(d);
-            for s in self.l_row_ptr[k]..self.l_row_ptr[k + 1] {
-                let i = self.l_col_idx[s] as usize;
-                let yi = std::mem::take(&mut ws.y[i]);
-                let slot = ws.next[i];
-                for p in self.l_col_ptr[i]..slot {
-                    let r = self.l_row_idx[p] as usize;
-                    ws.y[r] -= ws.col_val[p] * yi;
-                }
-                // Keep D itself until the last column. A rounded reciprocal
-                // would inject another error before the pivot subtraction.
-                let di = ws.d_inv[i];
-                let l_ki = yi / di;
-                if COMPENSATE {
-                    // For l = fl(y / D), r = y - l D, y²/D = l y + l r
-                    // up to r²/D. Retain the division remainder as well as
-                    // the TwoProd and TwoSum errors in d - l y.
-                    let remainder = (-l_ki).mul_add(di, yi) - l_ki * ws.d_lo[i];
-                    subtract_product(&mut d, &mut tail, l_ki, yi);
-                    tail -= l_ki * remainder;
-                } else {
-                    d -= l_ki * yi;
-                }
-                debug_assert_eq!(self.l_row_idx[slot], dest);
-                ws.col_val[slot] = l_ki;
-                ws.l_val[s] = l_ki;
-                ws.next[i] = slot + 1;
-            }
-            let (d, low) = two_sum(d, tail);
-            if !d.is_finite() {
-                return Err(FactorError::NonFinite { col: k });
-            }
-            if d < d_min.0 {
-                d_min = (d, k);
-            }
+            let (d, low) = if COMPENSATE {
+                two_sum(d, tail)
+            } else {
+                (d, 0.)
+            };
             // Recompute the predecessors too. Their low parts feed the
             // cancelling pivot. There is at most one replay per factor.
-            if !COMPENSATE && d_min.0 < diag_max * COMPENSATE_BELOW {
+            if !COMPENSATE && d < diag * COMPENSATE_BELOW && d.is_finite() {
                 return self.factor::<true>(values, ws);
             }
-            // Check the spread in either order, including a tiny first pivot.
-            d_max = d_max.max(d);
-            if d <= 0.0 || d_min.0 < PIVOT_TOL * d_max {
-                return Err(FactorError::SingularPivot {
-                    col: d_min.1,
-                    pivot: d_min.0,
-                });
-            }
-            ws.d_inv[dest as usize] = d;
-            if COMPENSATE {
-                ws.d_lo[dest as usize] = low;
-            }
-        }
-        for (col, d) in ws.d_inv.iter_mut().enumerate() {
-            *d = d.recip();
-            if !d.is_finite() {
-                return Err(FactorError::NonFinite { col });
-            }
+            previous_inv = ws.accept_pivot::<COMPENSATE>(col, d, low, &mut d_max)?;
         }
         Ok(())
     }
@@ -447,6 +645,15 @@ fn solve_single(plan: &Plan, l_val: &[f64], d_inv: &[f64], rhs: &mut [f64]) {
     solve_rhs(plan, l_val, d_inv, rhs.as_chunks_mut::<1>().0);
 }
 
+#[inline]
+fn scale<const LANES: usize>(rhs: &mut [[f64; LANES]], d_inv: &[f64]) {
+    for (row, &d) in rhs.iter_mut().zip(d_inv) {
+        for x in row {
+            *x *= d;
+        }
+    }
+}
+
 // Map both ends of each edge at plan construction. Only the traversal
 // order is permuted, so forward/backward substitution can work in place.
 #[inline]
@@ -456,6 +663,10 @@ fn solve_rhs<const LANES: usize>(
     d_inv: &[f64],
     rhs: &mut [[f64; LANES]],
 ) {
+    if l_val.is_empty() {
+        scale(rhs, d_inv);
+        return;
+    }
     if plan.ladder {
         // The only dependency is the adjacent row. Carry it in a register
         // and fold the diagonal scale into backward substitution.
@@ -485,7 +696,7 @@ fn solve_rhs<const LANES: usize>(
     for (&i, ptr) in rows.clone() {
         let mut xi = rhs[i as usize];
         let mut tail = [0.; LANES];
-        let long = ptr[1] - ptr[0] > 256;
+        let long = ptr[1] - ptr[0] > LONG_ROW;
         for p in ptr[0]..ptr[1] {
             let l = l_val[p];
             let row = rhs[plan.l_col_idx[p] as usize];
@@ -507,11 +718,7 @@ fn solve_rhs<const LANES: usize>(
         rhs[i as usize] = xi;
     }
     // Scale in caller order, then scatter Lᵀ x = D⁻¹ y in reverse.
-    for (row, &d) in rhs.iter_mut().zip(d_inv) {
-        for x in row {
-            *x *= d;
-        }
-    }
+    scale(rhs, d_inv);
     for (&i, ptr) in rows.rev() {
         let xi = rhs[i as usize];
         for p in ptr[0]..ptr[1] {
@@ -636,7 +843,7 @@ mod tests {
                     let mut x = b.clone();
                     plan.apply_into(&ws, &mut x).unwrap();
                     let eta = a.backward_error(&x, &b);
-                    assert!(eta <= 8. * f64::EPSILON, "{ground} {shunt:e} {v} {eta:e}");
+                    assert!(eta < 1e-15, "{ground} {shunt:e} {v} {eta:e}");
                 }
             }
         }
@@ -690,7 +897,6 @@ mod tests {
             [1., 1., 1.],
             [1., 2., 1.],
             [1., 1., 1. + f64::EPSILON],
-            [1e-16, 0., 1.],
             [1., 0., 1e-16],
             [1., f64::NAN, 1.],
             [1., f64::INFINITY, 1.],
@@ -705,5 +911,129 @@ mod tests {
             assert!(!ws.is_factored());
             assert!(plan.apply_into(&ws, &mut x).is_err());
         }
+        plan.factor_into(&[1e-16, 0., 1.], &mut ws).unwrap();
+    }
+
+    #[test]
+    fn pivot_spread_only_rejects_small_after_large() {
+        let plan = Plan::build_interior(2, &[0, 1, 2], &[0, 1]).unwrap();
+        let mut ws = LdlWorkspace::new(&plan);
+        plan.factor_into(&[1e-16, 1.], &mut ws).unwrap();
+        plan.factor_into(&[1., PIVOT_TOL], &mut ws).unwrap();
+        assert_eq!(
+            plan.factor_into(&[1., 1e-16], &mut ws),
+            Err(FactorError::SingularPivot {
+                col: 1,
+                pivot: 1e-16
+            })
+        );
+        assert!(!ws.is_factored());
+
+        // A leaking stub precedes a grounded 1 kS metal ladder. Even with
+        // the connection to the ladder, its pivot is below tol * D[1].
+        let leak = 1e-11;
+        let link = 1e-12;
+        let metal = 1e3;
+        let plan = Plan::build_interior(4, &[0, 1, 3, 5, 7], &[0, 0, 1, 1, 2, 2, 3]).unwrap();
+        let values = [
+            leak + link,
+            -link,
+            link + 2. * metal,
+            -metal,
+            2. * metal,
+            -metal,
+            metal,
+        ];
+        let mut ws = LdlWorkspace::new(&plan);
+        plan.factor_into(&values, &mut ws).unwrap();
+        let mut x = [leak, metal, 0., 0.];
+        plan.apply_into(&ws, &mut x).unwrap();
+        assert!(x.iter().all(|v| (v - 1.).abs() < 1e-14));
+    }
+
+    #[test]
+    fn replay_depends_on_local_cancellation() {
+        let plan = Plan::build_interior(3, &[0, 1, 3, 6], &[0, 0, 1, 0, 1, 2]).unwrap();
+        let mut ws = LdlWorkspace::new(&plan);
+        // Diagonal congruence stretches the pivots by 2^40 without
+        // changing their ratios to the corresponding input diagonals.
+        for s in [1., 1024.] {
+            let a = [4. / (s * s), -1. / s, 4., -1., -s, 4. * s * s];
+            plan.factor_into(&a, &mut ws).unwrap();
+            assert_eq!(ws.d_parts, [(0., 0.); 3]);
+        }
+        let d: f64 = 1. / 3. + 1e-9;
+        plan.factor_into(&[3., 1., d, 0., 0., 1.], &mut ws).unwrap();
+        let pivot = d.mul_add(3., -1.) / 3.;
+        assert!((pivot * ws.d_inv[1] - 1.).abs() <= 2. * f64::EPSILON);
+    }
+
+    #[test]
+    fn duplicate_stamps_and_signed_branches_use_general_updates() {
+        // Multiple stamps per edge or diagonal require a scatter and sum.
+        let plan = Plan::build_interior(2, &[0, 3, 6], &[0, 0, 0, 0, 0, 1]).unwrap();
+        let mut ws = LdlWorkspace::new(&plan);
+        plan.factor_into(&[1e16, 1., -1e16, -0.5, -0.5, 2.], &mut ws)
+            .unwrap();
+        let mut x = [0., 1.];
+        plan.apply_into(&ws, &mut x).unwrap();
+        assert_eq!(x, [1., 1.]);
+
+        // Reversing one leaf's sign preserves SPD but invalidates the
+        // nonnegative conductance assumption partway through the hub.
+        let (mut a, mut b) = rc(1024, 1e-9, 1.);
+        a.add(0, 2, 2.);
+        a.add(2, 0, 2.);
+        b[2] = -b[2];
+        let (plan, values) = symmetric_csc(&a);
+        let mut ws = LdlWorkspace::new(&plan);
+        plan.factor_into(&values, &mut ws).unwrap();
+        let mut x = b.clone();
+        plan.apply_into(&ws, &mut x).unwrap();
+        assert!(a.backward_error(&x, &b) < 1e-15);
+    }
+
+    #[test]
+    fn factor_errors_use_caller_columns_even_for_unused_entries() {
+        // AMD discards the sole lower entry, leaving an empty upper triangle.
+        let empty = Plan::build_interior(3, &[0, 1, 1, 1], &[2]).unwrap();
+        let mut ws = LdlWorkspace::new(&empty);
+        assert_eq!(
+            empty.factor_into(&[f64::NAN], &mut ws),
+            Err(FactorError::NonFinite { col: 0 })
+        );
+
+        // The hub (column 0) moves behind the first leaf during elimination.
+        let ptr = [0, 4, 6, 8, 10];
+        let plan = Plan::build_interior(4, &ptr, &[0, 1, 2, 3, 0, 1, 0, 2, 0, 3]).unwrap();
+        let mut ws = LdlWorkspace::new(&plan);
+        let good = [4., -1., -1., -1., -1., 2., -1., 2., -1., 2.];
+        for col in 0..4 {
+            for p in ptr[col]..ptr[col + 1] {
+                let mut bad = good;
+                bad[p] = f64::INFINITY;
+                assert_eq!(
+                    plan.factor_into(&bad, &mut ws),
+                    Err(FactorError::NonFinite { col })
+                );
+            }
+        }
+        let mut bad = good;
+        bad[5] = -1.;
+        assert_eq!(
+            plan.factor_into(&bad, &mut ws),
+            Err(FactorError::SingularPivot { col: 1, pivot: -1. })
+        );
+        bad[5] = f64::from_bits(1);
+        assert_eq!(
+            plan.factor_into(&bad, &mut ws),
+            Err(FactorError::NonFinite { col: 1 })
+        );
+        bad = good;
+        bad[4] = f64::MAX;
+        assert_eq!(
+            plan.factor_into(&bad, &mut ws),
+            Err(FactorError::NonFinite { col: 0 })
+        );
     }
 }
