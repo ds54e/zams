@@ -120,8 +120,9 @@ struct Gate {
     vdd: Option<Node>,
     // Only a canonical series stack may have an undriven diffusion.
     stack_output: Option<Node>,
-    // Prescribed-input cone. This certificate never permits a row cut.
-    driven_rail: Option<Node>,
+    // A local switch proof licenses only in-place BSIM4 prediction.
+    // The full SCC and the electrical cut use vdd independently.
+    local_rail: Option<Node>,
 }
 
 impl Gate {
@@ -274,13 +275,21 @@ pub(super) struct Topology {
     rails: Vec<Option<f64>>,
     external: Vec<bool>,
     coupled_load: Vec<bool>,
-    driven: Vec<usize>,
+    weak_pairs: usize,
     upstream: Vec<Vec<Node>>,
 }
 
 // Sum all explicit plates on a row, including parallel PEX fragments.
 // This is an admission ceiling, never a request to lump or drop a stamp.
 const MAX_LOAD: f64 = 100e-15;
+
+// A worst-case step on every admitted aggressor injects at most
+// VDD * sum(Cc). Count only explicit shunts to fixed rails and those
+// plates themselves in the denominator. Never borrow load from another
+// signal or from an estimated MOS capacitance.
+fn weak_load(mutual: f64, shunt: f64) -> bool {
+    mutual > 0. && mutual < 5e-15 && mutual < 0.15 * (shunt + mutual)
+}
 
 fn link(graph: &mut [Vec<Node>], a: Node, b: Node) {
     if a != b {
@@ -291,6 +300,10 @@ fn link(graph: &mut [Vec<Node>], a: Node, b: Node) {
 
 impl Topology {
     pub(super) fn new(c: &Circuit) -> Result<Self> {
+        Self::build(c, None)
+    }
+
+    fn build(c: &Circuit, vx_rail: Option<Node>) -> Result<Self> {
         let core = &c.core;
         let n = core.init.len();
         let mut rails = vec![None; n];
@@ -375,13 +388,20 @@ impl Topology {
             gates.push(gate);
         }
 
-        // Establish a feedforward provenance independently of the SCC walk.
-        // A floating gate, latch or unknown channel cannot seed this queue.
+        // A logic cone may start at an analog interface. Topologically
+        // order the static outputs alone, leaving latch/ring cycles and
+        // their dependants unmarked. Keep two distinct facts: an unbroken
+        // path to prescribed sources, and the weaker local condition that
+        // each immediate input has a proven driver. The latter is enough
+        // to try a checked tangent while keeping all terminals in Newton.
         let mut remaining = vec![0; gates.len()];
         let mut consumers = vec![vec![]; n];
         let mut queue = Vec::new();
+        let mut rooted = vec![true; gates.len()];
+        let mut local = vec![true; gates.len()];
         for (i, gate) in gates.iter().enumerate() {
-            if gate.vdd.is_none() {
+            if gate.vdd.is_none() || gate.output().is_none() {
+                rooted[i] = false;
                 continue;
             }
             for &g in gate
@@ -389,31 +409,38 @@ impl Topology {
                 .iter()
                 .filter(|&&g| signal(g) && !ideal_input[g.0])
             {
-                consumers[g.0].push(i);
-                remaining[i] += 1;
+                if owner[g.0].is_some_and(|id| {
+                    let driver = &gates[id.index()];
+                    driver.vdd == gate.vdd && driver.output() == Some(g)
+                }) {
+                    consumers[g.0].push(i);
+                    remaining[i] += 1;
+                } else {
+                    rooted[i] = false;
+                    local[i] = false;
+                }
             }
             if remaining[i] == 0 {
                 queue.push(i);
             }
         }
-        let mut driven = Vec::new();
         while let Some(i) = queue.pop() {
-            let Some(out) = gates[i].output() else {
-                continue;
-            };
-            gates[i].driven_rail = gates[i].vdd;
-            driven.push(i);
+            let out = gates[i].output().unwrap();
+            if local[i] {
+                gates[i].local_rail = gates[i].vdd;
+            }
             for &j in &consumers[out.0] {
-                if gates[j].vdd == gates[i].vdd {
-                    remaining[j] -= 1;
-                    if remaining[j] == 0 {
-                        queue.push(j);
-                    }
+                rooted[j] &= rooted[i];
+                remaining[j] -= 1;
+                if remaining[j] == 0 {
+                    queue.push(j);
                 }
             }
         }
         for (p, gate) in plan.partitions().iter().zip(&mut gates) {
-            if gate.stack_output.is_some() && gate.driven_rail.is_none() {
+            let i = p.id().index();
+            rooted[i] &= remaining[i] == 0;
+            if gate.stack_output.is_some() && !rooted[i] {
                 gate.vdd = None;
             }
             if let (Some(&head), Some(_)) = (gate.rows.first(), gate.vdd) {
@@ -450,6 +477,8 @@ impl Topology {
         }
         let mut caps = BTreeMap::new();
         let mut load = vec![0.; n];
+        let mut shunt_load = vec![0.; n];
+        let mut pairs = BTreeMap::new();
         let mut coupled_load = vec![true; n];
         for &(a, b, value) in &core.capacitors {
             *caps.entry([a, b]).or_insert(0usize) += 1;
@@ -462,23 +491,18 @@ impl Topology {
                 } else {
                     f64::INFINITY
                 };
-                // Only an adjacent Miller plate or a prescribed waveform
-                // can be handled in place. Both plates remain in Newton.
                 if !signal(other) {
+                    shunt_load[r.0] += value;
                     coupled_load[r.0] &= other == GROUND
-                        || owner[r.0]
-                            .is_some_and(|id| gates[id.index()].driven_rail == Some(other));
-                } else if !ideal_input[other.0] {
-                    coupled_load[r.0] &= owner[r.0].zip(owner[other.0]).is_some_and(|(x, y)| {
-                        let (u, v) = (&gates[x.index()], &gates[y.index()]);
-                        u.driven_rail.is_some()
-                            && u.driven_rail == v.driven_rail
-                            && u.output() == Some(r)
-                            && v.output() == Some(other)
-                            && (u.inputs.contains(&other) || v.inputs.contains(&r))
-                    });
+                        || owner[r.0].is_some_and(|id| gates[id.index()].local_rail == Some(other));
                 }
             }
+            if signal(a) && signal(b) {
+                *pairs.entry((a.min(b), a.max(b))).or_insert(0.) += value;
+            }
+        }
+        for (ok, total) in coupled_load.iter_mut().zip(load.iter()) {
+            *ok &= *total <= MAX_LOAD;
         }
         let mut external = vec![false; n];
         let mut hazard = vec![false; n];
@@ -486,6 +510,19 @@ impl Topology {
             use super::super::Stamp;
             let capacitor = matches!((stamp,rows), (Stamp::Other,[a,b])
                 if caps.get_mut(&[*a,*b]).is_some_and(take_one));
+            // Defer both directions until every other stamp has been
+            // checked. In particular a parallel resistor must win even
+            // when it follows the plate in the input.
+            if capacitor && signal(rows[0]) && signal(rows[1]) {
+                // No internal diffusion may become a crossing port.
+                for &r in rows {
+                    if owner[r.0].is_none_or(|id| gates[id.index()].output() != Some(r)) {
+                        external[r.0] = true;
+                        coupled_load[r.0] = false;
+                    }
+                }
+                return;
+            }
             let supported_cut = match (stamp, rows) {
                 _ if capacitor => true,
                 (Stamp::Other, _) if known.get_mut(rows).is_some_and(take_one) => return,
@@ -521,7 +558,7 @@ impl Topology {
                         .iter()
                         .all(|&x| x == r || x == GROUND || Some(x) == rail);
                 external[r.0] |= !shunt;
-                coupled_load[r.0] &= capacitor && load[r.0] <= MAX_LOAD;
+                coupled_load[r.0] &= capacitor;
                 hazard[r.0] |= !supported_cut;
                 if let Some(pin) = hub {
                     link(&mut upstream, pin, r);
@@ -544,17 +581,68 @@ impl Topology {
         // proof as well as the cut. Restore all reverse paths before SCCs.
         for gate in &mut gates {
             if let Some(output) = gate.stack_output {
-                if gate.vdd.is_some() && gate.rows.iter().any(|&r| r != output && external[r.0]) {
+                if gate.rows.iter().any(|&r| r != output && external[r.0]) {
                     for &g in gate.inputs.iter().filter(|&&g| signal(g)) {
                         link(&mut upstream, output, g);
                     }
                     gate.vdd = None;
-                    gate.driven_rail = None;
+                    gate.local_rail = None;
                 }
             }
         }
+        // Only VX on its requested rail gets the exception. Require the
+        // entire logic path to be rooted at prescribed inputs for an SCC
+        // change, even for gates eligible for coupled prediction.
+        for &(driver, _) in plan.bulk_edges() {
+            rooted[driver.index()] = false;
+        }
+        let mut strong = vec![None; gates.len()];
+        // Coalesce parallel fragments before admission. Spend the bounded
+        // charge budget on the smallest pairs first, breaking ties by row.
+        // All other crossings (including high-Z or analog endpoints) stay
+        // bidirectional, regardless of their capacitance.
+        let mut pairs: Vec<_> = pairs.into_iter().collect();
+        pairs.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut admitted = vec![0.; n];
+        let mut weak = Vec::new();
+        for ((a, b), value) in pairs {
+            let mut driver = |r: Node| {
+                let rail = vx_rail?;
+                let id = owner[r.0]?;
+                let gate = &gates[id.index()];
+                if !rooted[id.index()]
+                    || gate.vdd != Some(rail)
+                    || gate.output() != Some(r)
+                    || !coupled_load[r.0]
+                    || !weak_load(admitted[r.0] + value, shunt_load[r.0])
+                {
+                    return None;
+                }
+                let nominal = rails[rail.0]?;
+                strong[id.index()]
+                    .get_or_insert_with(|| {
+                        super::vx_driver::strong_pulls(c, plan.devices(id), nominal)
+                    })
+                    .then_some(rail)
+            };
+            if a != b && value > 0. && driver(a).is_some_and(|rail| driver(b) == Some(rail)) {
+                admitted[a.0] += value;
+                admitted[b.0] += value;
+                weak.push((a, b));
+            } else {
+                external[a.0] = true;
+                external[b.0] = true;
+                link(&mut upstream, a, b);
+            }
+        }
+        let weak_pairs = weak.len();
         // A passive cut needs a physical resistive path to a fixed rail.
         let cyclic = feedback(&upstream, &gates, &ideal_input);
+        // A scheduling exception never removes a physical plate or a
+        // strobe dependency. The solver retains both charge equations.
+        for (a, b) in weak {
+            link(&mut upstream, a, b);
+        }
         let mut can_cut: Vec<_> = (0..n)
             .map(|i| {
                 signal(Node(i))
@@ -613,7 +701,7 @@ impl Topology {
             rails,
             external,
             coupled_load,
-            driven,
+            weak_pairs,
             upstream,
         })
     }
@@ -643,7 +731,7 @@ impl Circuit {
         if preset != "vx" || matches!(self.reduced_preset, Some(ReducedPreset::Ax)) {
             return Err(error("digital islands require vx"));
         }
-        let mut topology = Topology::new(self)?;
+        let mut topology = Topology::build(self, Some(vdd))?;
         let nominal = topology
             .rails
             .get(vdd.0)
@@ -665,7 +753,7 @@ impl Circuit {
                 && gate.vdd == Some(vdd)
                 && gate.rows.iter().all(|r| !topology.external[r.0]);
             let mut coupled = p.eligible()
-                && gate.driven_rail == Some(vdd)
+                && gate.local_rail == Some(vdd)
                 && gate.rows.iter().all(|r| topology.coupled_load[r.0]);
             for &i in topology.plan.devices(p.id()) {
                 if let Some(layout) = self.core.layouts.get(i as usize) {
@@ -686,29 +774,10 @@ impl Circuit {
             if topology.gates[load.index()].vdd != Some(vdd) {
                 allowed[driver.index()] = false;
             }
-            if topology.gates[load.index()].driven_rail != Some(vdd) {
-                in_place[driver.index()] = false;
-            }
         }
         for &(driver, _) in topology.plan.bulk_edges() {
             allowed[driver.index()] = false;
             in_place[driver.index()] = false;
-        }
-        // Require an unbroken prescribed-input cone. For example, a resistor
-        // or a nonlocal capacitive return at an earlier stage vetoes its
-        // entire fanout, even a stage with only small shunt loads. This
-        // second certificate never changes the SCC or cut decisions above.
-        for &i in &topology.driven {
-            let gate = &topology.gates[i];
-            in_place[i] = in_place[i]
-                && gate.inputs.iter().all(|g| {
-                    topology
-                        .owner
-                        .get(g.0)
-                        .copied()
-                        .flatten()
-                        .is_none_or(|id| in_place[id.index()])
-                });
         }
         let native = topology
             .plan
@@ -737,6 +806,10 @@ impl Circuit {
 impl Islands {
     pub fn plan(&self) -> &CccPlan {
         &self.topology.plan
+    }
+    /// Number of signal pairs omitted only from the feedback walk.
+    pub fn weak_pairs(&self) -> usize {
+        self.topology.weak_pairs
     }
     pub fn digital(&self) -> &[PartitionId] {
         &self.digital
@@ -1275,6 +1348,53 @@ Mun other b 0 0 nch
             ".model d1 d\nDfb y3 a d1",
         ] {
             assert_analog_ring(feedback)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vx_crossing_plates_require_two_drivers_and_a_joint_charge_bound() -> Result<()> {
+        let driven = "Va a 0 pulse(0 1 1n 1p 1p 1n 2n)";
+        for (drive, plates, weak) in [
+            (driven, "Cc y1 y3 1f", true),
+            // A floating input remains a return path even for a tiny plate.
+            ("", "Cfb y3 a 1p", false),
+            ("", "Cfb y3 a 0.1f\nCa a 0 20f", false),
+            (driven, "Cfb y3 y1 3f", false),
+            (driven, "Cfb y3 y1 5f\nCx y1 0 30f\nCy y3 0 30f", false),
+            (driven, "Cc y1 y3 1f\nCparallel y3 y1 2f", false),
+            (driven, "Cc y1 y3 1f\nRfb y3 y1 10k", false),
+        ] {
+            let c = parse_netlist(&format!(
+                "{THREE_INVERTERS}\n{drive}\nC1 y1 0 12f\nC3 y3 0 12f\n{plates}"
+            ))?;
+            let islands = c.vx_islands("vx", c.node("vdd").unwrap(), &[])?;
+            assert_eq!(islands.weak_pairs(), usize::from(weak));
+            for name in ["y1", "y2", "y3"] {
+                let row = c.node(name).unwrap();
+                assert_eq!(islands.is_digital(row), weak, "{name} {plates}");
+                assert_eq!(islands.topology.can_cut[row.0], weak, "{name} {plates}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vx_crossing_budget_is_shared_and_needs_a_low_resistance_pull() -> Result<()> {
+        let deck = format!(
+            "{THREE_INVERTERS}\nVa a 0 pulse(0 1 1n 1p 1p 1n 2n)
+             C1 y1 0 10f\nC2 y2 0 10f\nC3 y3 0 10f
+             Ca y1 y2 1f\nCb y1 y3 1.1f"
+        );
+        for (text, pairs) in [
+            (deck.clone(), 1),
+            (deck.replace("vto=0.3", "vto=0.3 kp=1n"), 0),
+        ] {
+            let c = parse_netlist(&text)?;
+            let islands = c.vx_islands("vx", c.node("vdd").unwrap(), &[])?;
+            assert_eq!(islands.weak_pairs(), pairs);
+            assert!(!islands.is_digital(c.node("y1").unwrap()));
+            assert_eq!(Topology::new(&c)?.weak_pairs, 0);
         }
         Ok(())
     }

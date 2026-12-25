@@ -26,6 +26,8 @@ pub struct VxStats {
     pub partitions: usize,
     pub digital_devices: usize,
     pub digital_partitions: usize,
+    /// Parallel fragments count as one signal pair for SCC admission.
+    pub weak_pairs: usize,
     /// BSIM4 gates scheduled in place. Coupled gates are disjoint from
     /// digital_partitions and never contribute to the electrical cut count.
     pub coupled_partitions: usize,
@@ -37,6 +39,18 @@ pub struct VxStats {
     /// Same unlimited F/Q reference at successive quiet accepted endpoints.
     /// This does not imply a whole device step was skipped.
     pub native_held_references: usize,
+    /// Quiet endpoint pairs with both the same unlimited reference and
+    /// an uninterrupted resident Jacobian in the BSIM4 adapter.
+    pub native_held_jacobians: usize,
+    /// Jacobian loads avoided on those uninterrupted quiet intervals.
+    /// Excludes hits within intervals that also saw a refresh.
+    pub native_skipped_jacobian_loads: u64,
+    /// Solver-wide requests and Taylor bypasses, including retries. The
+    /// adapter reports full batches on their first lane. Bypass and pass
+    /// counters stay with the profiler when stage profiling is active.
+    pub native_requests: u64,
+    pub native_taylor_hits: u64,
+    pub native_jacobian_passes: u64,
     /// Subset of proven partitions eligible for RC scheduling.
     pub slow_partitions: usize,
     pub slow_devices: usize,
@@ -115,6 +129,7 @@ impl Circuit {
             let plan = proof.plan();
             stats.devices = plan.order().len();
             stats.partitions = plan.partitions().len();
+            stats.weak_pairs = proof.weak_pairs();
             stats.digital_partitions = proof.digital().len();
             stats.digital_devices = proof
                 .digital()
@@ -196,7 +211,7 @@ struct NativeCell {
     output: Node,
     parallel_up: bool,
     devices: Vec<usize>,
-    generations: Vec<u64>,
+    generations: Vec<(u64, u64)>,
     settle: f64,
     wake_until: f64,
     quiet: bool,
@@ -305,6 +320,42 @@ impl Pull {
     }
 }
 
+// Conservative series resistance at the conducting rail. Only the
+// crossing exception needs this bound. A slow gate can still be evaluated
+// in the coupled system with its own measured settling time.
+pub(super) fn strong_pulls(c: &Circuit, devices: &[u32], rail: f64) -> bool {
+    let mut resistance = [0.; 2];
+    for &i in devices {
+        let i = i as usize;
+        let (bulk, r) = if let Some((recipe, _)) = c.core.recipes.get(i) {
+            let Pins::Mos([_, _, _, bulk, ..]) = recipe.ccc_pins() else {
+                return false;
+            };
+            if !recipe.model.eq_ignore_ascii_case("bsim4_ecl") {
+                return false;
+            }
+            let Ok(pull) = Pull::characterize(recipe, rail) else {
+                return false;
+            };
+            (bulk, pull.resistance)
+        } else {
+            let m = &c.core.mos1_group[i - c.core.recipes.len()].1;
+            // Linear-region conductance at VDS=0, including the input
+            // quiet band. The two complementary pulls must both switch.
+            if m.vth <= 1e-3 * rail || m.lambda < 0. {
+                return false;
+            }
+            let g = m.kp * m.multiplier * m.w / m.l * (0.999 * rail - m.vth);
+            (m.terminals[3], 1. / g)
+        };
+        if !(r.is_finite() && r > 0.) {
+            return false;
+        }
+        resistance[usize::from(bulk != GROUND)] += r;
+    }
+    resistance.iter().all(|&r| r > 0. && r <= 100e3)
+}
+
 impl NativeGates {
     fn prepare(c: &Circuit, proof: &Islands, cfg: &Config, rail: f64) -> Result<(Circuit, Self)> {
         let core = &c.core;
@@ -360,7 +411,7 @@ impl NativeGates {
                 inputs: inputs.to_vec(),
                 output,
                 parallel_up,
-                generations: vec![0; devices.len()],
+                generations: vec![(0, 0); devices.len()],
                 devices,
                 settle: 0.,
                 wake_until: 0.,
@@ -443,6 +494,7 @@ impl NativeGates {
         let mut prepared = c.clone();
         let prepared_core = Arc::make_mut(&mut prepared.core);
         let recipes = Arc::make_mut(&mut prepared_core.recipes);
+        let mut configured = BTreeMap::<_, zams_osdi::InstanceTemplate>::new();
         for (cell, mut cap) in cells.iter_mut().zip(load) {
             let row = cell.output.0;
             // Worst opposite switching on a crossing contributes a second C.
@@ -465,26 +517,34 @@ impl NativeGates {
             if !cell.settle.is_finite() || cell.settle <= 0. || !r.iter().all(|&v| v > 0.) {
                 return Err(error("invalid BSIM4 settling bound"));
             }
-            // Limit the voltage radius by both the MX trust region and a
-            // fraction of the charge budget at the measured load. The
-            // adapter additionally enforces its per-iterate curvature,
-            // direction, body-cell and limiter checks.
+            // Spend at most half the relative rail budget and honor any
+            // explicit charge tolerance at the measured Miller load.
+            // The adapter enforces the MX trust region, curvature,
+            // direction, body-cell and limiter checks on every iterate.
             let radius = crate::tral::MX_RADIUS
                 .min(0.5 * rail * cfg.rtol)
-                .min(cfg.chgtol.unwrap_or(1e-18) / cap);
+                .min(cfg.chgtol.unwrap_or(f64::INFINITY) / cap);
             if !radius.is_finite() || radius <= 0. {
                 return Err(error("invalid native radius"));
             }
             for &i in &cell.devices {
                 let (recipe, report) = &mut recipes[i];
-                let mut builder = recipe.configure_model()?;
-                builder
-                    .set_bypass_options(radius * 1e6, core.env.history_free)
-                    .map_err(native_error)?;
+                let key = (index[i].unwrap(), radius.to_bits());
+                let builder = if let Some(template) = configured.get(&key) {
+                    template.instance().map_err(native_error)?
+                } else {
+                    let mut b = recipe.configure_model()?;
+                    b.set_bypass_options(radius * 1e6, core.env.history_free)
+                        .map_err(native_error)?;
+                    b
+                };
                 let model = recipe.setup(builder)?;
                 if !core.layouts[i].matches(&model) || model.purity_report() != report {
                     return Err(error("VX calibration changed BSIM4 layout"));
                 }
+                configured
+                    .entry(key)
+                    .or_insert_with(|| model.instance_template());
                 recipe.configured = Some(model.instance_template());
             }
         }
@@ -500,7 +560,16 @@ impl NativeGates {
         ))
     }
 
-    fn accept(&mut self, c: &Circuit, step: &DenseStep, rail: f64, stats: &mut VxStats) {
+    fn accept(&mut self, c: &Circuit, step: &DenseStep, rail: f64, stats: &mut VxStats) -> bool {
+        let passes = if crate::profiling::Stage::Eval.enter().is_none() {
+            let total = c.newton_timing().osdi_newton_evals;
+            let delta = total - stats.native_jacobian_passes;
+            stats.native_jacobian_passes = total;
+            delta
+        } else {
+            0
+        };
+        let mut settled_cells = 0;
         let w = c.workspace.lock().unwrap();
         let mut pool = w.native.as_ref().unwrap().inner.pool.lock().unwrap();
         for cell in &mut self.cells {
@@ -530,21 +599,33 @@ impl NativeGates {
                 cell.wake_until = step.end + cell.settle;
             }
             let quiet = stable && step.end >= cell.wake_until;
+            settled_cells += usize::from(quiet);
             for (&i, last) in cell.devices.iter().zip(&mut cell.generations) {
                 let arena = &mut pool.devices[i];
                 if quiet {
                     let generation = arena.mx_hot_affine_anchor().map_or(0, |a| a.generation);
-                    stats.native_held_references +=
-                        usize::from(generation != 0 && generation == *last);
-                    *last = generation;
+                    let stamp = arena.stamp_gen();
+                    let held = generation != 0 && generation == last.0;
+                    stats.native_held_references += usize::from(held);
+                    // This clock also advances on an eviction, restore or
+                    // coefficient change. An anchor match alone cannot
+                    // establish that JR/JQ remained resident.
+                    if held && stamp == last.1 && passes != 0 {
+                        stats.native_held_jacobians += 1;
+                        stats.native_skipped_jacobian_loads += passes;
+                    }
+                    *last = (generation, stamp);
                 } else {
-                    arena.reset_bypass();
-                    *last = 0;
+                    if cell.quiet {
+                        arena.reset_bypass();
+                    }
+                    *last = (0, 0);
                 }
             }
             stats.wakes += usize::from(cell.quiet && !quiet);
             cell.quiet = quiet;
         }
+        settled_cells * 2 >= self.cells.len()
     }
 }
 
@@ -696,10 +777,24 @@ impl VxTransientDriver {
             engine.run(end, &mut self.stats, &mut self.ports, &mut observe)?;
         } else {
             self.sim.with_mx_defect_governor(|sim| {
+                let depth = sim.config.chord_depth;
                 while sim.time < end {
                     let (step, _) = sim.step(end)?;
                     if let Some(native) = &mut self.native {
-                        native.accept(&sim.circuit, &step, self.rail, &mut self.stats);
+                        let quiet = native.accept(&sim.circuit, &step, self.rail, &mut self.stats);
+                        // With most gates settled, a Newton pass can keep
+                        // their resident tangents. Avoid speculative chord
+                        // probes of the entire circuit on the next step.
+                        // Retain the preset at breakpoints and on wakeup.
+                        sim.config.chord_depth = if depth == 2
+                            && quiet
+                            && step.method == Method::SpiceTrap
+                            && !sim.circuit.is_corner(step.end)
+                        {
+                            1
+                        } else {
+                            depth
+                        };
                     }
                     observe(&step);
                     self.stats.steps += 1;
@@ -707,6 +802,19 @@ impl VxTransientDriver {
                 }
                 sim.finish_transient()
             })?;
+        }
+        if self.native.is_some() {
+            let c = &self.sim.circuit;
+            self.stats.native_requests = c.disk_tral_stats().total_device_evals;
+            if crate::profiling::Stage::Eval.enter().is_none() {
+                let w = c.workspace.lock().unwrap();
+                let mut pool = w.native.as_ref().unwrap().inner.pool.lock().unwrap();
+                self.stats.native_taylor_hits = pool
+                    .devices
+                    .iter_mut()
+                    .map(|a| a.take_bsim4_hits()[0])
+                    .sum();
+            }
         }
         Ok(self.stats)
     }
@@ -839,6 +947,14 @@ impl<'a> Engine<'a> {
                 fanout[g.0].push(cell.output.0);
             }
         }
+        // Even a weak plate transmits an event in both directions. Its
+        // original signed charge is still in linear() and certify().
+        for &(a, b, _) in &c.core.capacitors {
+            if a != GROUND && b != GROUND {
+                fanout[a.0].push(b.0);
+                fanout[b.0].push(a.0);
+            }
+        }
         let mut engine = Self {
             drives,
             fixed,
@@ -950,7 +1066,20 @@ impl<'a> Engine<'a> {
         };
         let l = &self.state.laws;
         let g = l.g[i];
-        let cap = l.cap[i];
+        // For the time constant only, add the second C of a possible
+        // opposite transition. Keep the physical matrix and the charge
+        // certificate at their original values.
+        let cap = l.cap[i]
+            + self
+                .c
+                .core
+                .q
+                .lin
+                .row(i)
+                .iter()
+                .filter(|&&(j, _)| i != j && !self.fixed[j])
+                .map(|&(_, v)| v.abs())
+                .sum::<f64>();
         if !(g > 0. && cap >= 0.) || (y - target).abs() > 1e-4 * supply {
             return false;
         }
@@ -966,7 +1095,7 @@ impl<'a> Engine<'a> {
         0.1 * (abs.min(self.cfg.atol) + rel.min(self.cfg.rtol) * y.abs()).min(1e-4)
     }
 
-    fn schedule(&mut self, h: f64, force: bool, ports: Option<&Ports>) {
+    fn schedule(&mut self, h: f64, force: bool, ports: Option<&Ports>) -> usize {
         let prior = self.held.clone();
         self.held.fill(false);
         let mut idle = vec![false; self.stamps.len()];
@@ -1031,6 +1160,13 @@ impl<'a> Engine<'a> {
                 self.awake.push(i);
             }
         }
+        self.cells
+            .iter()
+            .filter(|cell| {
+                let i = cell.output.0;
+                prior[i] && !self.held[i]
+            })
+            .count()
     }
 
     // Build the exact principal Newton system for the remaining rows.
@@ -1328,7 +1464,7 @@ impl<'a> Engine<'a> {
             for n in &mut self.cooldown {
                 *n = n.saturating_sub(1);
             }
-            self.schedule(h, false, ports.as_ref());
+            stats.wakes += self.schedule(h, false, ports.as_ref());
             let mut tried_full = false;
             loop {
                 let mut trial = match self.trial(limit, count, &mut veto) {

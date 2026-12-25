@@ -15,6 +15,13 @@ mod live {
         pub edges: Vec<Vec<(bool, f64)>>,
         pub(super) bits: Vec<u64>,
         pub(super) held_references: usize,
+        pub(super) held_jacobians: usize,
+        pub(super) skipped_loads: u64,
+        pub(super) taylor_hits: u64,
+        pub(super) requests: u64,
+        pub(super) jacobian_passes: u64,
+        pub(super) native: (usize, usize),
+        pub(super) weak_pairs: usize,
         pub steps: usize,
         skipped: usize,
         wakes: usize,
@@ -127,6 +134,13 @@ mod live {
             assert_eq!(stats.imbalance, 0.);
             run.digital = stats.digital_partitions;
             run.held_references = stats.native_held_references;
+            run.held_jacobians = stats.native_held_jacobians;
+            run.skipped_loads = stats.native_skipped_jacobian_loads;
+            run.taylor_hits = stats.native_taylor_hits;
+            run.requests = stats.native_requests;
+            run.jacobian_passes = stats.native_jacobian_passes;
+            run.native = (stats.native_partitions, stats.native_devices);
+            run.weak_pairs = stats.weak_pairs;
             run.slow = stats.slow_partitions;
             run.skipped = stats.skipped_device_steps;
             run.wakes = stats.wakes;
@@ -146,6 +160,8 @@ mod live {
                 s.finish_transient()
             })?;
             run.wall = start.elapsed();
+            run.requests = sim.tral_stats().total_device_evals;
+            run.jacobian_passes = sim.circuit.newton_timing().osdi_newton_evals;
         }
         Ok(run)
     }
@@ -510,6 +526,54 @@ Cout out 0 8f
         Ok(())
     }
 
+    #[test]
+    fn weak_pex_chain_holds_and_wakes_with_both_plates_live() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let rail = supply(&mut b);
+        let input = b.node("in");
+        b.voltage(input, GROUND, pulse(0., V, 500., 2500., 6000.));
+        let mut last = input;
+        let mut taps = Vec::new();
+        for i in 0..6 {
+            let y = b.node(&format!("y{i}"));
+            inverter(&mut b, rail, last, y);
+            b.capacitor(y, GROUND, 16e-15);
+            if i > 0 && i < 5 {
+                b.capacitor(y, last, 1e-15);
+            }
+            taps.push(y);
+            last = y;
+        }
+        let c = b.build()?;
+        let proof = c.vx_islands("vx", rail, &[last])?;
+        assert_eq!(proof.plan().cap_edges().len(), 4);
+        assert_eq!(proof.weak_pairs(), 4);
+        assert!(taps[..5].iter().all(|&row| proof.is_digital(row)));
+        let request = Request {
+            rail,
+            rows: &[last],
+            threshold: V / 2.,
+            stop: 5000. * PS,
+            grid: PS,
+            all_bits: false,
+            strobe: None,
+        };
+        let cfg = Config {
+            method: Method::BackwardEuler,
+            adaptive: false,
+            initial_step: PS,
+            max_step: PS,
+            ..Config::default()
+        };
+        let exact = execute(c.clone(), cfg.clone(), false, &request)?;
+        let vx = execute(c, cfg, true, &request)?;
+        assert_eq!(vx.slow, 5);
+        assert!(vx.skipped > 0 && vx.wakes > 0);
+        assert_eq!(vx.edges[0].len(), 2);
+        assert!(vx.edge_error(&exact, 0) < PS && vx.rmse(&exact, 0) < 5e-3);
+        Ok(())
+    }
+
     const RING: &str = "
 M1 a z vdd vdd p w=2u l=200n
 M2 a z 0 0 n w=1u l=200n
@@ -830,6 +894,7 @@ macro_rules! b01_live {
             names.extend(["dv", "xdut.cdacn/topn", "xdut.cdacp/topp"].map(String::from));
             let probes: Vec<_> = names.iter().cloned().map(deck::Probe::Voltage).collect();
             let run = |preset: &str, workers: usize, all_bits: bool| -> Result<_> {
+                let wall = std::time::Instant::now();
                 let mx = preset != "ax";
                 let deck = if mx {
                     mx_deck_with_probes(&path, &osdi, &probes)?
@@ -913,22 +978,43 @@ macro_rules! b01_live {
                     }
                     words.push(word);
                 }
+                let elapsed = wall.elapsed();
                 eprintln!(
                     "B01 {preset} {workers}T {:?} steps {} raw D10..D0 {words:?} DV {:?}",
                     output.wall, output.steps, output.edges[11]
                 );
+                eprintln!("B01 {preset} {workers}T device requests {} Jacobian passes {}",
+                    output.requests,output.jacobian_passes);
+                eprintln!("B01 {preset} {workers}T including deck load and decode {elapsed:?}");
+                assert_eq!(words, [1093, 1231, 1364, 1487]);
                 Ok((output, words))
             };
             // Time all presets with the same observations and no trace copies.
             let (mx, ref_codes) = run("mx",WORKERS,false)?;
             let (vx, codes) = run("vx",WORKERS,false)?;
             let (ax, ax_codes) = run("ax",WORKERS,false)?;
-            for (name, reference) in [("mx", &mx), ("ax", &ax)] {
+            // Reverse both comparisons to expose drift or a warm-cache advantage.
+            let (ax2, _) = run("ax",WORKERS,false)?;
+            let (vx2, _) = run("vx",WORKERS,false)?;
+            let (mx2, _) = run("mx",WORKERS,false)?;
+            for (first, second) in [(&mx,&mx2),(&vx,&vx2),(&ax,&ax2)] {
+                assert!(first.samples == second.samples && first.edges == second.edges);
+                assert_eq!(first.requests,second.requests);
+                assert_eq!(first.jacobian_passes,second.jacobian_passes);
+            }
+            assert!(vx.native.0 >= 100 && vx.native.1 >= 300);
+            assert!(vx.weak_pairs > 0);
+            assert!(vx.held_jacobians > 0 && vx.held_jacobians <= vx.held_references);
+            assert!(vx.skipped_loads >= vx.held_jacobians as u64);
+            assert!(vx.skipped_loads <= vx.jacobian_passes * vx.native.1 as u64);
+            assert!(vx.taylor_hits > 0 && vx.taylor_hits <= vx.requests);
+            assert!(vx.requests < mx.requests);
+            for (name, reference, second) in [("mx", &mx, &mx2), ("ax", &ax, &ax2)] {
                 let worst = (0..12)
                     .map(|i| vx.edge_error(reference, i))
                     .fold(0., f64::max);
                 eprintln!("B01 VX vs {name} speed {:.9}x max pin edge {:.12e} ps DV {:.12e} ps RMSE CDAC N/P/DV {:.12e}/{:.12e}/{:.12e} mV",
-                    reference.wall.as_secs_f64()/vx.wall.as_secs_f64(),worst*1e12,
+                    (reference.wall+second.wall).as_secs_f64()/(vx.wall+vx2.wall).as_secs_f64(),worst*1e12,
                     vx.edge_error(reference,11)*1e12,vx.rmse(reference,12)*1e3,vx.rmse(reference,13)*1e3,vx.rmse(reference,11)*1e3);
             }
             if vx.fallback.is_some() {
@@ -946,6 +1032,10 @@ macro_rules! b01_live {
                 assert!(first.bits == next.bits, "VX state mismatch at {workers}T");
                 assert!(first.samples == next.samples && first.edges == next.edges);
                 assert_eq!(first.held_references, next.held_references);
+                assert_eq!(first.held_jacobians, next.held_jacobians);
+                assert_eq!(first.skipped_loads, next.skipped_loads);
+                assert_eq!(first.requests, next.requests);
+                assert_eq!(first.taylor_hits, next.taylor_hits);
                 eprintln!("B01 VX 1T == {workers}T, {} words, 0 ULP",first.bits.len());
             }
             Ok(())
