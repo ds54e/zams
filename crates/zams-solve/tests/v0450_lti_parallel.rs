@@ -10,7 +10,7 @@ use zams_solve::{
 
 // Resistive feedback around a multi-finger CMOS amplifier. Each finger has
 // separate gate and drain routes with distributed ground and mutual C.
-fn amplifier(nodes: usize) -> Result<(Circuit, Node)> {
+fn amplifier(nodes: usize, taps: bool) -> Result<(Circuit, Node)> {
     let mut b = CircuitBuilder::new();
     let [vdd, input, output, feedback] = ["vdd", "in", "out", "fb"].map(|s| b.node(s));
     b.voltage(vdd, GROUND, Source::Dc(1.2));
@@ -32,6 +32,12 @@ fn amplifier(nodes: usize) -> Result<(Circuit, Node)> {
             b.capacitor(d, GROUND, 1.2e-15 * scale);
             b.capacitor(g, d, 0.23e-15 * scale);
             (gate, drain) = (g, d);
+        }
+        if taps && finger == 0 {
+            // Expose an internal gate route and a differential gate/drain
+            // readout with distinct reference impedances.
+            b.rf_port(gate, GROUND, 37., 0.6)?;
+            b.rf_port(drain, gate, 75., 0.)?;
         }
         for (kind, source, width, kp) in [
             (MosType::Nmos, GROUND, 3e-6, 180e-6),
@@ -72,11 +78,12 @@ fn stb_bits(p: StabilityPoint) -> Vec<u64> {
 
 fn port_bits(p: PortPoint) -> Vec<u64> {
     let mut words = vec![p.frequency_hz.to_bits()];
+    let ports = p.s.len();
     for matrix in [Some(p.s), p.y, p.z, Some(p.c_b), p.c_y] {
-        let matrix = matrix.expect("nonsingular two-port basis");
-        assert_eq!(matrix.len(), 2);
+        let matrix = matrix.expect("nonsingular port basis");
+        assert_eq!(matrix.len(), ports);
         for row in matrix {
-            assert_eq!(row.len(), 2);
+            assert_eq!(row.len(), ports);
             words.extend(row.into_iter().flat_map(bits));
         }
     }
@@ -154,7 +161,7 @@ fn compare(expected: &[u64], actual: &[u64], analysis: Analysis, workers: usize,
 
 #[test]
 fn pex_amplifier_sweeps_match_single_points_bitwise() -> Result<()> {
-    let dut = amplifier(2_000)?;
+    let dut = amplifier(2_000, false)?;
     let c = &dut.0;
     assert_eq!(c.ac_dispatch_kind(&Backend::Auto)?, AcDispatchKind::Lu);
     // More than 20 points exercises both fresh pivot searches and refactors.
@@ -218,15 +225,50 @@ fn pex_amplifier_sweeps_match_single_points_bitwise() -> Result<()> {
 }
 
 #[test]
+fn four_port_pex_sweeps_match_single_points_bitwise() -> Result<()> {
+    let dut = amplifier(512, true)?;
+    let mut hz = grid(41);
+    hz.swap(2, 20);
+    hz[31] = hz[5];
+    let (_, expected) = sweep(&dut, Analysis::Sp, &hz, 1)?;
+    for (i, &f) in hz.iter().enumerate() {
+        assert_eq!(expected[i].len(), 1 + 5 * 4 * 4 * 2);
+        let (_, single) = sweep(&dut, Analysis::Sp, &[f], 1)?;
+        compare(&expected[i], &single[0], Analysis::Sp, 1, i);
+    }
+    for workers in [4, 8] {
+        let (_, actual) = sweep(&dut, Analysis::Sp, &hz, workers)?;
+        for (i, row) in actual.iter().enumerate() {
+            compare(&expected[i], row, Analysis::Sp, workers, i);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "5,000 voltage nodes × 400 frequencies, release timing only"]
 fn benchmark_pex_amplifier() -> Result<()> {
-    let dut = amplifier(5_000)?;
+    benchmark(false, &ANALYSES)?;
+    benchmark(true, &[Analysis::Sp])
+}
+
+fn benchmark(taps: bool, analyses: &[Analysis]) -> Result<()> {
+    let dut = amplifier(5_000, taps)?;
     let hz = grid(400);
-    for analysis in ANALYSES {
+    let ports = if taps { 4 } else { 2 };
+    for &analysis in analyses {
         let (serial, expected) = sweep(&dut, analysis, &hz, 1)?;
         let (parallel, actual) = sweep(&dut, analysis, &hz, 8)?;
         for (i, row) in actual.iter().enumerate() {
             compare(&expected[i], row, analysis, 8, i);
+        }
+        if matches!(analysis, Analysis::Sp) {
+            assert_eq!(expected[0].len(), 1 + 5 * ports * ports * 2);
+            let (_, middle) = sweep(&dut, analysis, &hz, 4)?;
+            for (i, row) in middle.iter().enumerate() {
+                compare(&expected[i], row, analysis, 4, i);
+            }
+            eprint!("{ports}-port ");
         }
         let hash = expected
             .iter()

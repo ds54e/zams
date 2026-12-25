@@ -522,7 +522,6 @@ impl FrozenMatrix {
             lu,
             work: vec![Z::default(); self.pattern.n],
             values: vec![Z::default(); self.conductance.len()],
-            port: None,
             scattering: Vec::with_capacity(self.channels.len()),
         }
     }
@@ -796,7 +795,11 @@ struct FixedLuPlan {
     upper: Vec<usize>,
 }
 
+#[derive(Clone)]
 struct FixedColumn {
+    // Original factor slot. A port sweep may share an earlier matched
+    // column after proving its whole elimination component identical.
+    numeric: usize,
     input: usize,
     pivot: usize,
     matched: usize,
@@ -929,6 +932,7 @@ impl FixedLuPlan {
                 return None;
             }
             plan.columns.push(FixedColumn {
+                numeric: k,
                 input: j,
                 pivot,
                 matched: m,
@@ -969,6 +973,13 @@ impl FixedLuPlan {
             x.fill(Z::default());
         }
         for (k, col) in self.columns.iter().enumerate() {
+            if col.numeric != k {
+                let source = &self.columns[col.numeric];
+                l.copy_within(source.lower.clone(), col.lower.start);
+                u.copy_within(source.upper.clone(), col.upper.start);
+                d[k] = d[col.numeric];
+                continue;
+            }
             for &(i, g, c) in &self.stamps[col.stamps.clone()] {
                 x[i] = Z::new(g, c * hz * std::f64::consts::TAU);
             }
@@ -1018,16 +1029,28 @@ impl FixedLuPlan {
     }
 
     fn solve(&self, f: &FixedFactors, rhs: &mut [Z], work: &mut [Z]) {
-        for (v, col) in work.iter_mut().zip(&self.columns) {
-            *v = rhs[col.pivot];
+        self.solve_columns(f, rhs, work, 0..self.columns.len())
+    }
+
+    fn solve_columns(
+        &self,
+        f: &FixedFactors,
+        rhs: &mut [Z],
+        work: &mut [Z],
+        columns: impl DoubleEndedIterator<Item = usize> + Clone,
+    ) {
+        for k in columns.clone() {
+            work[k] = rhs[self.columns[k].pivot];
         }
-        for (k, col) in self.columns.iter().enumerate() {
+        for k in columns.clone() {
+            let col = &self.columns[k];
             let v = work[k];
             for t in col.lower.clone() {
                 work[self.lower[t]] -= f.l[t] * v;
             }
         }
-        for (k, col) in self.columns.iter().enumerate().rev() {
+        for k in columns.rev() {
+            let col = &self.columns[k];
             let v = work[k] / f.d[k];
             rhs[col.input] = v;
             for t in col.upper.clone() {
@@ -1044,7 +1067,7 @@ impl FixedLuPlan {
             for t in col.upper.clone() {
                 v -= f.u[t] * work[self.upper[t]];
             }
-            work[k] = v / f.d[k];
+            work[k] = v / f.d[col.numeric];
         }
         for (k, col) in self.columns.iter().enumerate().rev() {
             let mut v = work[k];
@@ -1067,6 +1090,56 @@ impl FixedLuPlan {
         work: &mut [Z],
         scratch: &'a mut AdjointWork,
     ) -> Result<&'a [ComplexSum]> {
+        self.prepare_adjoint(f, hz, false, scratch);
+        self.solve_adjoint::<false>(f, rhs, work, scratch, !scratch.residuals.is_empty())
+    }
+
+    // The growth test and both words of each coefficient are independent
+    // of the selector. A multi-port point prepares them once for all RHSs.
+    fn prepare_adjoint(&self, f: &FixedFactors, hz: f64, force: bool, scratch: &mut AdjointWork) {
+        let residuals = &mut scratch.residuals;
+        residuals.clear();
+        // Late pivots often trigger refinement. Testing in reverse
+        // changes only where this existential check short-circuits.
+        const GROWTH: f64 = 256.;
+        if !force
+            && !self.columns.iter().rev().any(|col| {
+                let scale = self.stamps[col.stamps.clone()]
+                    .iter()
+                    .fold(0f64, |m, &(_, g, c)| {
+                        m.max(Z::new(g, c * hz * std::f64::consts::TAU).abs())
+                    });
+                let p = f.d[col.numeric].abs();
+                p * GROWTH < scale
+                    || p > scale * GROWTH
+                    || f.u[col.upper.clone()]
+                        .iter()
+                        .any(|u| u.abs() > p.min(scale) * GROWTH)
+            })
+        {
+            return;
+        }
+        residuals.reserve(self.stamps.len());
+        for &(i, g, c) in &self.stamps {
+            let row = self.columns[i].pivot;
+            let coefficient = Z::new(g, c * hz * std::f64::consts::TAU) * -1.;
+            let low = if c == 0. {
+                0.
+            } else {
+                -crate::complex::product_tail(c, hz, std::f64::consts::TAU)
+            };
+            residuals.push((row, coefficient, low));
+        }
+    }
+
+    fn solve_adjoint<'a, const PORT: bool>(
+        &self,
+        f: &FixedFactors,
+        rhs: &[Z],
+        work: &mut [Z],
+        scratch: &'a mut AdjointWork,
+        refine: bool,
+    ) -> Result<&'a [ComplexSum]> {
         let AdjointWork {
             correction,
             h,
@@ -1080,38 +1153,21 @@ impl FixedLuPlan {
         for (x, &v) in h.iter_mut().zip(correction.iter()) {
             *x = ComplexSum::from(v);
         }
-        // Late pivots often trigger refinement. Testing in reverse
-        // changes only where this existential check short-circuits.
-        const GROWTH: f64 = 256.;
-        if !self.columns.iter().enumerate().rev().any(|(i, col)| {
-            let scale = self.stamps[col.stamps.clone()]
-                .iter()
-                .fold(0f64, |m, &(_, g, c)| {
-                    m.max(Z::new(g, c * hz * std::f64::consts::TAU).abs())
-                });
-            let p = f.d[i].abs();
-            p * GROWTH < scale
-                || p > scale * GROWTH
-                || f.u[col.upper.clone()]
-                    .iter()
-                    .any(|u| u.abs() > p.min(scale) * GROWTH)
-        }) {
+        if !refine {
             return Ok(h);
         }
-        residuals.clear();
-        residuals.reserve(self.stamps.len());
-        for &(i, g, c) in &self.stamps {
-            let row = self.columns[i].pivot;
-            let coefficient = Z::new(g, c * hz * std::f64::consts::TAU) * -1.;
-            let low = if c == 0. {
-                0.
-            } else {
-                -crate::complex::product_tail(c, hz, std::f64::consts::TAU)
-            };
-            residuals.push((row, coefficient, low));
-        }
-        for _ in 0..3 {
+        for pass in 0..3 {
             for col in &self.columns {
+                if PORT && pass < 2 {
+                    let entries = &residuals[col.stamps.clone()];
+                    let b = rhs[col.input];
+                    correction[col.input] = if pass == 0 {
+                        port::port_residual::<true>(b, entries, h)
+                    } else {
+                        port::port_residual::<false>(b, entries, h)
+                    };
+                    continue;
+                }
                 let mut residual = ComplexSum::from(rhs[col.input]);
                 for &(i, scale, low) in &residuals[col.stamps.clone()] {
                     let v = h[i];
@@ -1125,7 +1181,14 @@ impl FixedLuPlan {
             self.transpose(f, correction, work);
             let mut converged = true;
             for (x, &d) in h.iter_mut().zip(correction.iter()) {
-                converged &= d.abs() <= f64::EPSILON * x.value().abs();
+                if converged {
+                    let v = x.value();
+                    // A strict factor-of-two gap certifies a small correction
+                    // without calling hypot. Preserve the test at the boundary.
+                    converged = d.re.abs() + d.im.abs()
+                        < (0.5 * f64::EPSILON) * v.re.abs().max(v.im.abs())
+                        || d.abs() <= f64::EPSILON * v.abs();
+                }
                 x.add(d);
                 if !x.value().is_finite() {
                     return Err(error("non-finite noise adjoint"));
@@ -1297,7 +1360,6 @@ struct SweepLane {
     lu: ComplexGpLu,
     work: Vec<Z>,
     values: Vec<Z>,
-    port: Option<Box<port::PortScratch>>,
     scattering: Vec<Vec<Z>>,
 }
 
