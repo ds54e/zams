@@ -56,6 +56,9 @@ fn assert_tracks_unreduced(sim: &mut Simulator, body: &str, stop: f64, h: f64) -
 fn pex_baselines() -> Result<()> {
     // b5910187, fixed print steps. The digest includes the accepted time
     // and every MNA value, including unprobed interior rows, as raw bits.
+    // a68ada35 tightened the row-wise chord current budget. On b2ff7abc
+    // the chain's largest difference from the unreduced run was 9.87e-12
+    // across all 10,060 values, within the unchanged 2e-11 limit.
     // The DAC hash is from 44381e2c, which moved interiors of more than two
     // rows from LU to the symmetric LDL factor. Forcing LU restores b5910187.
     for (deck, h, stop, rows, hash) in [
@@ -64,7 +67,7 @@ fn pex_baselines() -> Result<()> {
             5e-12,
             5e-9,
             3,
-            0x8527_e7c4_c97f_3a36,
+            0x92d0_3050_0a3c_d004,
         ),
         (
             include_str!("../../../../tests/real_circuits/pex_hold/circuit.sp"),

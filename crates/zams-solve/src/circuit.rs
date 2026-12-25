@@ -5855,8 +5855,9 @@ impl ReducedNewton {
             // Only a successful projection can replace an exact Schur
             // action. The identical G,C partition backs every fallback.
             let modal = modal.and_then(|options| ModalPassiveBlock::new(&g, &c, m, options).ok());
-            let passive = condense::reduced::PassiveSchur::new_timed(g, c, m, workers)
+            let mut passive = condense::reduced::PassiveSchur::new_timed(g, c, m, workers)
                 .map_err(|_| "invalid_passive_partition")?;
+            passive.prepare_endpoint_origins();
             let mut assembler = condense::reduced::ReducedDomainAssembler::new(passive, &symbolic)
                 .map_err(|_| "invalid_reduced_pattern")?;
             assembler.modal = modal.map(Box::new);
@@ -7196,6 +7197,9 @@ impl ReducedNewton {
         let profiled = sample.is_some();
         // Every returned stage (including midpoints and embedded LTE
         // solves) owns an expanded state before any charge is sampled.
+        // Even a frozen SAMPLE records the full bias for generation checks,
+        // and physical KCL reads the interior voltages. Reuse independent
+        // blocks inside expand_interior, before publishing that bias.
         // Start the LTE stencil in its final allocation. Even a fused
         // interior expansion writes directly to the built-in prefix.
         let scratch = &mut w.newton_scratch;
