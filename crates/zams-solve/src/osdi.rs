@@ -16637,6 +16637,39 @@ mod tests {
     }
 
     #[test]
+    fn bsim4_reduced_rail_restart_zero_ulp() -> Result<()> {
+        use crate::Method::{BackwardEuler, Gear2, TrBdf2};
+        let Some((path, true)) = bsim4_fixture() else {
+            return Ok(());
+        };
+        for anchors in [false, true] {
+            for (cells, method, weak_gate) in [
+                (255, Gear2, false),
+                (256, Gear2, false),
+                (300, Gear2, false),
+                (256, Gear2, true),
+                (256, TrBdf2, false),
+                (256, BackwardEuler, false),
+            ] {
+                let mut b = bsim4_anchor_builder(&path)?;
+                b.libraries.experimental_anchor = Some(anchors);
+                decomposition_tests::check_rail_restart(b, cells, method, weak_gate, |b, d, g| {
+                    b.add_osdi_instance(
+                        "bsim4_ecl",
+                        &[],
+                        &[],
+                        &[("w".into(), 2e-6), ("l".into(), 1e-6)],
+                        &[d, g, GROUND, GROUND],
+                        27.,
+                    )?;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn taylor_bsim4_checkpoint_warm_cold_bits() -> Result<()> {
         let Some((path, true)) = bsim4_fixture() else {
             return Ok(());

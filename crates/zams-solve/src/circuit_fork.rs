@@ -459,9 +459,36 @@ impl Circuit {
                     local.clear();
                     local.extend(rows.iter().map(|&r| x[r]));
                     for sign in [1., -1.] {
-                        if let Some(bias) = taylor_limiter_bias(arena, &local, &states, sign) {
+                        if let Some(mut bias) = taylor_limiter_bias(arena, &local, &states, sign) {
                             arena
                                 .eval_dae_with_gmin(&bias[..local.len()], time, flags, gmin, false)
+                                .map_err(osdi::native_error)?;
+                            if matches(arena) {
+                                break;
+                            }
+                            // A Taylor hit can retain a Newton stamp. On a
+                            // collapsed pin its intrinsic Vds or Vgs can
+                            // round differently from the external voltage.
+                            // Replay limiting with the saved raw inputs and
+                            // still require every state bit to match.
+                            let nodes = &arena.scatter().node_mapping;
+                            if nodes[0] != nodes[4] && nodes[1] != nodes[6] {
+                                continue;
+                            }
+                            let source = bias.get(nodes[5] as usize).copied().unwrap_or(0.);
+                            for (pin, state) in [(0, 10), (1, 7)] {
+                                if let Some(dst) = bias.get_mut(nodes[pin] as usize) {
+                                    *dst = source + sign * states[state];
+                                }
+                            }
+                            arena
+                                .eval_dae_with_gmin(
+                                    &bias[..local.len()],
+                                    time,
+                                    flags | zams_osdi::abi::ENABLE_LIM,
+                                    gmin,
+                                    false,
+                                )
                                 .map_err(osdi::native_error)?;
                             if matches(arena) {
                                 break;
