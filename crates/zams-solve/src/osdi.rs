@@ -1,4 +1,5 @@
 //! Native device assembly. All descriptor indices are resolved before Newton.
+#[path = "osdi/bsim4_soa.rs"] pub(crate) mod bsim4_soa;
 #[path = "osdi/fused.rs"]
 mod fused;
 pub(super) use fused::Fused;

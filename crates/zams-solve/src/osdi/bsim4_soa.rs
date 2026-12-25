@@ -1,0 +1,4458 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Quasi-static BSIM4.8.3 reference for the native batch evaluator.
+//!
+//! The descriptor's two gate aliases are omitted. Rows are D G S B D' S' B' SB DB.
+//! A collapsed private row and column are zero. Voltage, current and charge have
+//! their physical signs. Only the limiter state is polarity normalized.
+//!
+//! Equations follow UC Berkeley BSIM4 4.8.3 (University of California, 2025,
+//! ECL-2.0, inputs identified in zams-osdi/pdk/bsim4_ecl.sha256). The Rust
+//! formulation differentiates the channel in three independent bias coordinates.
+//! No simulator-owned pointers, history or integration coefficients enter setup.
+#![allow(
+    dead_code,
+    reason = "reference kernel for the separately dispatched native batch path"
+)]
+
+use std::array::from_fn;
+use std::ops::{Add, BitAnd, BitOr, Div, Mul, Neg, Not, Sub};
+
+/// Packed backends can override the two table gathers. Neither arithmetic
+/// nor masking requires a predicate about the other devices in the tile.
+pub(crate) trait SimdF64:
+    Copy
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Neg<Output = Self>
+{
+    type Mask: Copy
+        + BitAnd<Output = Self::Mask>
+        + BitOr<Output = Self::Mask>
+        + Not<Output = Self::Mask>;
+    const WIDTH: usize;
+    fn pack(f: impl FnMut(usize) -> f64) -> Self;
+    fn lane(self, i: usize) -> f64;
+    fn sqrt(self) -> Self;
+    fn lt(self, rhs: Self) -> Self::Mask;
+    fn eq(self, rhs: Self) -> Self::Mask;
+    fn select(mask: Self::Mask, yes: Self, no: Self) -> Self;
+    fn splat(x: f64) -> Self {
+        Self::pack(|_| x)
+    }
+    fn zero() -> Self {
+        Self::splat(0.)
+    }
+    fn one() -> Self {
+        Self::splat(1.)
+    }
+    fn abs(self) -> Self {
+        Self::pack(|i| self.lane(i).abs())
+    }
+    fn min(self, other: Self) -> Self {
+        Self::select(self.lt(other), self, other)
+    }
+    fn max(self, other: Self) -> Self {
+        Self::select(self.lt(other), other, self)
+    }
+
+    fn exp_scale(self, factor: Self) -> (Self, Self) {
+        let scale = Self::pack(|i| {
+            let z = self.lane(i).to_bits();
+            let hi = EXP_TABLE[z as usize & 127][0].to_bits();
+            f64::from_bits(
+                hi.wrapping_add((z & !127) << 45)
+                    .wrapping_sub(factor.lane(i).to_bits())
+                    .wrapping_add(1.0f64.to_bits()),
+            )
+        });
+        (
+            scale,
+            Self::pack(|i| EXP_TABLE[self.lane(i).to_bits() as usize & 127][1]),
+        )
+    }
+
+    fn log_parts(self) -> [Self; 6] {
+        let delta = |i| self.lane(i).to_bits().wrapping_sub(0x3fe6_0000_0000_0000);
+        let power = |i| delta(i) & 0xfff0_0000_0000_0000;
+        let m = Self::pack(|i| f64::from_bits(self.lane(i).to_bits().wrapping_sub(power(i))));
+        let high = Self::pack(|i| f64::from_bits(m.lane(i).to_bits() & !4095));
+        let e = Self::pack(|i| {
+            f64::from_bits(
+                (power(i).wrapping_add(0x4000_0000_0000_0000) >> 52) | 0x4330_0000_0000_0000,
+            )
+        });
+        let gather = |j: usize| Self::pack(|i| LOG_TABLE[(delta(i) >> 44) as usize & 255][j]);
+        [m, high, e, gather(0), gather(1), gather(2)]
+    }
+
+    fn exp(self) -> Self {
+        det_exp(self)
+    }
+    fn log(self) -> Self {
+        det_log(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub(crate) struct Lane1(pub(crate) f64);
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(32))]
+pub(crate) struct Lane4(pub(crate) [f64; 4]);
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(64))]
+pub(crate) struct Lane8(pub(crate) [f64; 8]);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Mask<const W: usize>([bool; W]);
+
+impl<const W: usize> BitAnd for Mask<W> {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        Self(from_fn(|i| self.0[i] & rhs.0[i]))
+    }
+}
+impl<const W: usize> BitOr for Mask<W> {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(from_fn(|i| self.0[i] | rhs.0[i]))
+    }
+}
+impl<const W: usize> Not for Mask<W> {
+    type Output = Self;
+    fn not(self) -> Self {
+        Self(self.0.map(|x| !x))
+    }
+}
+macro_rules! portable {
+    ($lane:ident,$n:literal,$pack:expr,$get:expr) => {
+        impl SimdF64 for $lane {
+            type Mask = Mask<$n>;
+            const WIDTH: usize = $n;
+            #[inline]
+            fn pack(mut f: impl FnMut(usize) -> f64) -> Self {
+                Self($pack(&mut f))
+            }
+            #[inline]
+            fn lane(self, i: usize) -> f64 {
+                $get(self.0, i)
+            }
+            #[inline]
+            fn sqrt(self) -> Self {
+                Self::pack(|i| self.lane(i).sqrt())
+            }
+            #[inline]
+            fn lt(self, rhs: Self) -> Self::Mask {
+                Mask(from_fn(|i| self.lane(i) < rhs.lane(i)))
+            }
+            #[inline]
+            fn eq(self, rhs: Self) -> Self::Mask {
+                Mask(from_fn(|i| self.lane(i) == rhs.lane(i)))
+            }
+            #[inline]
+            fn select(m: Self::Mask, y: Self, n: Self) -> Self {
+                Self::pack(|i| if m.0[i] { y.lane(i) } else { n.lane(i) })
+            }
+        }
+        impl Add for $lane {
+            type Output = Self;
+            #[inline]
+            fn add(self, rhs: Self) -> Self {
+                Self::pack(|i| self.lane(i) + rhs.lane(i))
+            }
+        }
+        impl Sub for $lane {
+            type Output = Self;
+            #[inline]
+            fn sub(self, rhs: Self) -> Self {
+                Self::pack(|i| self.lane(i) - rhs.lane(i))
+            }
+        }
+        impl Mul for $lane {
+            type Output = Self;
+            #[inline]
+            fn mul(self, rhs: Self) -> Self {
+                Self::pack(|i| self.lane(i) * rhs.lane(i))
+            }
+        }
+        impl Div for $lane {
+            type Output = Self;
+            #[inline]
+            fn div(self, rhs: Self) -> Self {
+                Self::pack(|i| self.lane(i) / rhs.lane(i))
+            }
+        }
+        impl Neg for $lane {
+            type Output = Self;
+            #[inline]
+            fn neg(self) -> Self {
+                Self::pack(|i| -self.lane(i))
+            }
+        }
+    };
+}
+portable!(Lane1, 1, |f: &mut dyn FnMut(usize) -> f64| f(0), |x, _| x);
+portable!(Lane4, 4, from_fn, |x: [f64; 4], i: usize| x[i]);
+portable!(Lane8, 8, from_fn, |x: [f64; 8], i: usize| x[i]);
+
+// Identical rounding points to bsim4_ecl_math.h, including the final add
+// after scaling. Do not contract any of these products into fused operations.
+fn det_exp<V: SimdF64>(arg: V) -> V {
+    let c = V::splat;
+    let ax = arg.abs();
+    let x = V::select(ax.lt(c(751.)), arg, V::zero());
+    let bias = c(6755399441055744.);
+    let z = x * c(f64::from_bits(0x4067_1547_652b_82fe)) + bias;
+    let k = z - bias;
+    let r = (x - k * c(f64::from_bits(0x3f76_2e42_fefc_0000)))
+        + k * c(f64::from_bits(0x3d3c_610c_a86c_3899));
+    let large = V::select(
+        x.lt(V::zero()),
+        c(f64::from_bits(511 << 52)),
+        c(f64::from_bits(1535 << 52)),
+    );
+    let factor = V::select(ax.lt(c(700.)), V::one(), large);
+    let (a, tail) = z.exp_scale(factor);
+    let s = r * r;
+    let p = c(f64::from_bits(0x3fa5_5555_5555_54b9)) + r * c(f64::from_bits(0x3f81_1111_4f8a_7306));
+    let q = c(0.5) + r * c(f64::from_bits(0x3fc5_5555_5555_54dd));
+    let t = r + (tail + s * (q + s * (p + s * c(f64::from_bits(0x3f56_c16c_6e38_286f)))));
+    let y = (a + a * t) * factor;
+    let y = V::select(c(750.).lt(arg), c(f64::INFINITY), y);
+    let y = V::select(arg.lt(c(-750.)), V::zero(), y);
+    V::select(arg.eq(arg), y, arg + arg)
+}
+
+fn det_log<V: SimdF64>(arg: V) -> V {
+    let c = V::splat;
+    let valid = V::zero().lt(arg) & arg.lt(c(f64::INFINITY));
+    let x = V::select(valid, arg, V::one());
+    let tiny = x.lt(c(f64::MIN_POSITIVE));
+    let norm = V::select(tiny, x, V::zero()) * c(18014398509481984.);
+    let [m, mh, e, inv, hi, lo] = V::select(tiny, norm, x).log_parts();
+    let e = e - c(4503599627371520.) - V::select(tiny, c(54.), V::zero());
+    let r = (mh * inv - c(1.)) + (m - mh) * inv;
+    let base = e * c(f64::from_bits(0x3fe6_2e42_fefa_3800)) + hi;
+    let tail = e * c(f64::from_bits(0x3d2e_f357_93c7_6730)) + lo;
+    let h = base + r;
+    let l = (r - (h - base)) + tail;
+    let s = r * r;
+    let p = c(-0.5) + r * c(f64::from_bits(0x3fd5_5555_5555_5555));
+    let q =
+        -c(f64::from_bits(0x3fd0_0000_0000_01c2)) + r * c(f64::from_bits(0x3fc9_9999_9999_a266));
+    let u =
+        -c(f64::from_bits(0x3fc5_5555_52a6_07f9)) + r * c(f64::from_bits(0x3fc2_4924_8e22_e9e9));
+    let v =
+        -c(f64::from_bits(0x3fc0_00a7_cab5_23c1)) + r * c(f64::from_bits(0x3fbc_7344_772c_2ad7));
+    let y = h + (l + s * ((p + s * q) + (s * s) * (u + s * v)));
+    let y = V::select(arg.eq(V::zero()), c(f64::NEG_INFINITY), y);
+    let y = V::select(arg.lt(V::zero()), c(f64::NAN), y);
+    let y = V::select(arg.eq(c(f64::INFINITY)), arg, y);
+    V::select(arg.eq(arg), y, arg + arg)
+}
+
+const MAX_EXP: f64 = 5.834617425e14;
+const MIN_EXP: f64 = 1.713908431e-15;
+const EPS0: f64 = 8.85418e-12;
+const EPS_SI: f64 = 1.03594e-10;
+const Q_E: f64 = 1.60219e-19;
+const KB_Q: f64 = 8.617087e-5;
+const VT0: f64 = 300.15 * 1.380649e-23 / 1.602176634e-19;
+#[allow(clippy::approx_constant)]
+const BSIM_PI: f64 = 3.141592654;
+
+fn exp64(x: f64) -> f64 {
+    Lane1(x).exp().0
+}
+fn log64(x: f64) -> f64 {
+    Lane1(x).log().0
+}
+fn pow(x: f64, p: f64) -> f64 {
+    if p == 0. {
+        1.
+    } else if p == 1. {
+        x
+    } else if p == 0.5 {
+        x.sqrt()
+    } else {
+        exp64(p * log64(x))
+    }
+}
+fn dexp(x: f64) -> f64 {
+    if x > 34. {
+        MAX_EXP * (1. + x - 34.)
+    } else if x < -34. {
+        MIN_EXP
+    } else {
+        exp64(x)
+    }
+}
+
+// minv and minvcv only appear in setup. Reduce atan to |x| <= sqrt(2)-1.
+fn mstar(x: f64) -> f64 {
+    let mut t = x.abs();
+    let reciprocal = t > 1.;
+    if reciprocal {
+        t = 1. / t;
+    }
+    let shift = t > std::f64::consts::SQRT_2 - 1.;
+    if shift {
+        t = (t - 1.) / (t + 1.);
+    }
+    let mut series = 0.;
+    for i in (0..22).rev() {
+        series = 1. / (2 * i + 1) as f64 - t * t * series;
+    }
+    let mut a = t * series;
+    if shift {
+        a += std::f64::consts::FRAC_PI_4;
+    }
+    if reciprocal {
+        a = std::f64::consts::FRAC_PI_2 - a;
+    }
+    0.5 + a.copysign(x) / BSIM_PI
+}
+
+// Define a scalar setup record and its transposition together. In a Lane8
+// record every parameter (including every junction component) occupies one
+// aligned cache line. No card lookup occurs during evaluation.
+macro_rules! fields {
+    ($name:ident { $($f:ident),* $(,)? } $(, $group:ident: $ty:ident[$n:literal])*) => {
+        #[derive(Clone,Copy,Debug)]
+        #[repr(C)]
+        pub(crate) struct $name<T> { $( $f:T, )* $( $group:[$ty<T>; $n], )* }
+        impl<V:SimdF64> $name<V> {
+            fn gather<'a>(get:impl Fn(usize)->&'a $name<f64>)->Self {
+                Self { $($f:V::pack(|i|get(i).$f),)* $($group:from_fn(|j| $ty::gather(|i|&get(i).$group[j])),)* }
+            }
+        }
+        impl $name<f64> {
+            fn finite(&self)->bool {
+                $(self.$f.is_finite() &&)* $(self.$group.iter().all($ty::finite) &&)* true
+            }
+        }
+    };
+}
+
+fields!(Component {
+    cap,
+    phi,
+    grading,
+    reverse,
+    nvt,
+    trap
+});
+fields!(Junction { conductance, isat, nvt, vf, ivf, overlap, fringe, kappa, a, b, c, e, r, k, f },
+        component:Component[3]);
+fields!(Params {
+    sign, mi, mq, nf, body, rbpb, rbps, rbpd, rbsb, rbdb, vcrit,
+    leff, weff, weff_cj, vtm, pocket_vt, coxe, coxp, toxe, toxp, poly, vfb,
+    phi, sqrt_phi, xdep0, cdep0, vbi, factor, litl, vbsc, vth0, k1, k1ox, k2ox,
+    lpe, narrow, k3, k3b, rolloff, kt, kt2, tr, eta0, etab, theta0, theta_out,
+    dvt0, dvt1, dvt2, dvt0w, dvt1w, dvt2w, dvtp0, dvtp1, dvtp2, dvtp4,
+    nfactor, cdsc, cdscb, cdscd, cit, mstar, voff, dwg, dwb, prwg, prwb, rds0, rdsmin,
+    xj, a0, ags, a1, a2, b0, b1, keta, ketac, u0, ua, ub, uc, ud, vsat,
+    delta, lambda, vtl, vtfbphi2, ados, bdos, fprout, pvag, pclm, pdiblb,
+    pdits, pditsd, pditsl, pscbe1, pscbe2, alpha0, alpha1, beta0, gidlmod, gidlclamp,
+    cvcharge, coxwl, mstarcv, voffcv, voffcbncv, noff, vfbzb, acde, ldeb, moin, abulkcv, xpart, cgbo
+}, junction:Junction[2]);
+
+/// Model and instance inputs have already been expanded by the deck parser.
+/// Keep the adapter's last-assignment semantics and case-insensitive selectors.
+pub(crate) fn qualify_bsim4_soa(
+    model: &[(String, f64)],
+    instance: &[(String, f64)],
+    temp_c: f64,
+    tnom_c: Option<f64>,
+) -> Option<Params<f64>> {
+    let mut card = std::collections::BTreeMap::new();
+    // Check both scopes. A supported override cannot make an unsupported
+    // model safe, and the final instance values must also be supported.
+    for scope in [model, instance] {
+        for (name, value) in scope {
+            let value = *value;
+            if !value.is_finite() {
+                return None;
+            }
+            let name = name.to_ascii_lowercase();
+            let value = match name.trim_start_matches(['l', 'w', 'p']) {
+                "ndep" if value > 1e20 => value * 1e-6,
+                "ngate" | "nsd" if value > 1e23 => value * 1e-6,
+                _ => value,
+            };
+            card.insert(name, value);
+        }
+        let val = |name: &str, default: f64| card.get(name).copied().unwrap_or(default);
+        for (selector, expected) in [
+            ("mobmod", 0.),
+            ("capmod", 2.),
+            ("rdsmod", 0.),
+            ("rgatemod", 0.),
+            ("diomod", 1.),
+            ("igcmod", 0.),
+            ("igbmod", 0.),
+            ("trnqsmod", 0.),
+            ("acnqsmod", 0.),
+            ("mtrlmod", 0.),
+        ] {
+            if val(selector, expected) != expected {
+                return None;
+            }
+        }
+        if !matches!(val("rbodymod", 0.), 0. | 1.)
+            || !matches!(val("type", 1.), 1. | -1.)
+            || !matches!(val("tnoimod", 0.), 0. | 1. | 2.)
+            || !matches!(val("fnoimod", 1.), 0. | 1.)
+        {
+            return None;
+        }
+    }
+    let val = |name: &str, default: f64| card.get(name).copied().unwrap_or(default);
+    let body = val("rbodymod", 0.);
+    let sign = val("type", 1.);
+    let nf = val("nf", 1.);
+    let temp = temp_c + 273.15 + val("dtemp", 0.);
+    let tnom = val("tnom", tnom_c.unwrap_or(27.)) + 273.15;
+    if !(1. ..=i32::MAX as f64).contains(&nf)
+        || nf.fract() != 0.
+        || !temp.is_finite()
+        || !tnom.is_finite()
+        || temp <= 0.
+        || tnom <= 0.
+    {
+        return None;
+    }
+    let card = Card {
+        values: card,
+        nf,
+        temp,
+        tnom,
+    };
+    let params = card.setup(sign, body)?;
+    params.finite().then_some(params)
+}
+
+pub(crate) fn qualify_recipe(recipe: &super::ArenaRecipe) -> Option<Params<f64>> {
+    if !recipe.verified_bsim4
+        || !recipe.model.eq_ignore_ascii_case("bsim4_ecl")
+        || recipe.terminals.len() != 4
+        || !recipe.inputs.strings.is_empty()
+    {
+        return None;
+    }
+    let model: Vec<_> = recipe
+        .inputs
+        .numeric
+        .iter()
+        .map(|(key, bits)| (key.clone(), f64::from_bits(*bits)))
+        .collect();
+    qualify_bsim4_soa(&model, &recipe.instance, recipe.temp_c, recipe.tnom_c)
+}
+
+struct Card {
+    values: std::collections::BTreeMap<String, f64>,
+    nf: f64,
+    temp: f64,
+    tnom: f64,
+}
+
+fn theta(x: f64) -> f64 {
+    if x >= 34. {
+        return 1. / (MAX_EXP - 2.);
+    }
+    let e = exp64(x);
+    e / ((e - 1.) * (e - 1.) + 2. * e * MIN_EXP)
+}
+fn band_gap(t: f64) -> f64 {
+    1.16 - 7.02e-4 * t * t / (t + 1108.)
+}
+
+struct Size {
+    l: f64,
+    w: f64,
+    lc: f64,
+    wc: f64,
+    wj: f64,
+    inverse: [f64; 3],
+}
+
+impl Card {
+    fn has(&self, k: &str) -> bool {
+        self.values.contains_key(k)
+    }
+    fn get(&self, k: &str, d: f64) -> f64 {
+        self.values.get(k).copied().unwrap_or(d)
+    }
+    fn z(&self, k: &str) -> f64 {
+        self.get(k, 0.)
+    }
+
+    fn dimensions(&self) -> Option<Size> {
+        let l = self.get("l", 5e-6) + self.z("xl");
+        let w = self.get("w", 5e-6) / self.nf + self.z("xw");
+        let trim = |axis: &str, cv: bool| {
+            let term = |suffix: &str| {
+                let key = format!("{axis}{suffix}");
+                if cv {
+                    self.get(&format!("{key}c"), self.z(&key))
+                } else {
+                    self.z(&key)
+                }
+            };
+            let x = pow(l, self.get(&format!("{axis}ln"), 1.));
+            let y = pow(w, self.get(&format!("{axis}wn"), 1.));
+            term("l") / x + term("w") / y + term("wl") / (x * y)
+        };
+        let dwc = self.get("dwc", self.z("wint"));
+        let wc = trim("w", true);
+        let lc = l - 2. * (self.get("dlc", self.z("lint")) + trim("l", true));
+        let wj = w - 2. * (self.get("dwj", dwc) + wc);
+        let wc = w - 2. * (dwc + wc);
+        let l = l - 2. * (self.z("lint") + trim("l", false));
+        let w = w - 2. * (self.z("wint") + trim("w", false));
+        if [l, w, lc, wc, wj].iter().any(|&v| v <= 0.) {
+            return None;
+        }
+        let inverse = if self.get("binunit", 1.) == 1. {
+            [1e-6 / l, 1e-6 / w, 1e-12 / (l * w)]
+        } else {
+            [1. / l, 1. / w, 1. / (l * w)]
+        };
+        Some(Size {
+            l,
+            w,
+            lc,
+            wc,
+            wj,
+            inverse,
+        })
+    }
+
+    fn bin(&self, s: &Size, k: &str, default: f64) -> f64 {
+        // Several source-side coefficients inherit the corresponding drain
+        // coefficients, including the length/width/cross terms.
+        let inherit = if k == "ketac" {
+            Some("keta".to_owned())
+        } else {
+            k.strip_suffix("gisl").map(|prefix| format!("{prefix}gidl"))
+        };
+        let term = |prefix: &str| {
+            let fallback = inherit
+                .as_ref()
+                .map_or(0., |key| self.z(&format!("{prefix}{key}")));
+            self.get(&format!("{prefix}{k}"), fallback)
+        };
+        self.get(k, default)
+            + term("l") * s.inverse[0]
+            + term("w") * s.inverse[1]
+            + term("p") * s.inverse[2]
+    }
+
+    fn setup(&self, sign: f64, body: f64) -> Option<Params<f64>> {
+        let s = self.dimensions()?;
+        let Size {
+            l, w, lc, wc, wj, ..
+        } = s;
+        let g = |k: &str, d| self.get(k, d);
+        let z = |k: &str| self.z(k);
+        let b = |k: &str, d| self.bin(&s, k, d);
+        let p = |k: &str| b(k, 0.);
+        let nf = self.nf;
+        let dt = self.temp - self.tnom;
+        let ratio = self.temp / self.tnom;
+        let tr = ratio - 1.;
+        let mode = z("tempmod");
+        let checked = g("paramchk", 1.) == 1.;
+        let vtm = KB_Q * self.temp;
+        let vt0 = KB_Q * self.tnom;
+        let toxe = g(
+            "toxe",
+            if self.has("toxp") {
+                z("toxp") + z("dtox")
+            } else {
+                3e-9
+            },
+        );
+        let toxp = g(
+            "toxp",
+            if self.has("toxe") {
+                toxe - z("dtox")
+            } else {
+                toxe
+            },
+        );
+        let toxm = g("toxm", toxe);
+        let epsrox = g("epsrox", 3.9);
+        let coxe = epsrox * EPS0 / toxe;
+        let coxp = epsrox * EPS0 / toxp;
+        let factor = (EPS_SI / (epsrox * EPS0) * toxe).sqrt();
+        let xj = b("xj", 0.15e-6);
+        let litl = (3. * 3.9 / epsrox * xj * toxe).sqrt();
+        let ni = 1.45e10
+            * (self.tnom / 300.15)
+            * (self.tnom / 300.15).sqrt()
+            * exp64(21.5565981 - band_gap(self.tnom) / (2. * vt0));
+        let ndep = if !self.has("ndep") && self.has("gamma1") {
+            let t = p("gamma1") * coxe;
+            3.01248e22 * t * t
+        } else {
+            b("ndep", 1.7e17)
+        };
+        let phi = vt0 * log64(ndep / ni) + p("phin") + 0.4;
+        let sqrt_phi = phi.sqrt();
+        let xdep0 = (2. * EPS_SI / (Q_E * ndep * 1e6)).sqrt() * sqrt_phi;
+        let cdep0 = (Q_E * EPS_SI * ndep * 1e6 / 2. / phi).sqrt();
+        let vbi = vt0 * log64(b("nsd", 1e20) * ndep / (ni * ni));
+        let ngate = p("ngate");
+        let poly = if ngate > 1e18 && ngate < 1e25 {
+            1e6 * 1.602176634e-19 * EPS_SI * ngate / (coxe * coxe)
+        } else {
+            0.
+        };
+        let mut vbm = b("vbm", -3.);
+        let (k1, mut k2) = if self.has("k1") || self.has("k2") {
+            (
+                if self.has("k1") { p("k1") } else { 0.53 },
+                if self.has("k2") { p("k2") } else { -0.0186 },
+            )
+        } else {
+            let xt = b("xt", 1.55e-7);
+            let vbx = -if self.has("vbx") {
+                p("vbx")
+            } else {
+                phi - 7.7348e-4 * ndep * xt * xt
+            }
+            .abs();
+            vbm = -vbm.abs();
+            let gamma1 = if self.has("gamma1") {
+                p("gamma1")
+            } else {
+                5.753e-12 * ndep.sqrt() / coxe
+            };
+            let gamma2 = if self.has("gamma2") {
+                p("gamma2")
+            } else {
+                5.753e-12 * b("nsub", 6e16).sqrt() / coxe
+            };
+            let k2 = (gamma1 - gamma2) * ((phi - vbx).sqrt() - sqrt_phi)
+                / (2. * ((phi * (phi - vbm)).sqrt() - phi) + vbm);
+            (gamma2 - 2. * k2 * (phi - vbm).sqrt(), k2)
+        };
+        let k1ox = k1 * toxe / toxm;
+        let mut vth0 = p("vth0");
+        let mut vfb = if self.has("vfb") {
+            p("vfb")
+        } else if self.has("vth0") {
+            sign * vth0 - phi - k1 * sqrt_phi
+        } else {
+            -1.
+        };
+        if !self.has("vth0") {
+            vth0 = sign * (vfb + phi + k1 * sqrt_phi);
+        }
+        let dvt0 = b("dvt0", 2.2);
+        let dvt1 = b("dvt1", 0.53) * l;
+        let dvt0w = p("dvt0w");
+        let dvt1w = b("dvt1w", 5.3e6) * w * l;
+        let lt = factor * xdep0.sqrt();
+        let narrow = toxe * phi / (w + b("w0", 2.5e-6));
+        let rolloff = k1ox * ((1. + b("lpe0", 1.74e-7) / l).sqrt() - 1.) * sqrt_phi;
+        let kt = b("kt1", -0.11) + p("kt1l") / l;
+        let k3 = b("k3", 80.);
+        let shift = if mode < 2. {
+            kt * tr
+        } else {
+            -b("kt1", -0.11) * tr
+        };
+        let flat = -dvt0w * theta(dvt1w / lt) * (vbi - phi) - dvt0 * theta(dvt1 / lt) * (vbi - phi)
+            + k3 * narrow
+            + (rolloff + shift)
+            - phi
+            - k1 * sqrt_phi;
+        let lt = (EPS_SI / (epsrox * EPS0) * toxe * xdep0).sqrt();
+        let theta0 = theta(b("dsub", g("drout", 0.56)) * l / lt);
+        let theta_out =
+            b("pdiblc1", 0.39) * theta(b("drout", 0.56) * l / lt) + b("pdiblc2", 0.0086);
+
+        let mut eta0 = b("eta0", 0.08) + p("teta0") * dt / self.tnom;
+        let mut u0 = b("u0", if sign > 0. { 0.067 } else { 0.025 });
+        if u0 > 1. {
+            u0 /= 1e4;
+        }
+        u0 = u0 * (1. - p("up") * exp64(-l / b("lp", 1e-8))) * pow(ratio, b("ute", -1.5));
+        let at = b("at", 3.3e4);
+        let vsat = b("vsat", 8e4);
+        let mut vsat = if mode == 0. {
+            vsat - at * tr
+        } else {
+            vsat * (1. - at * dt)
+        };
+        let ([velocity, dvth, dk2, deta], well) = self.layout(tr);
+        vsat *= velocity;
+        vth0 += dvth;
+        k2 += dk2;
+        eta0 += deta;
+        vth0 += p("kvth0we") * well;
+        k2 += p("k2we") * well;
+        // The last mulu0 assignment in 4.8.3 reads the original size
+        // mobility again, overwriting the intermediate LOD/WPE corrections.
+        u0 *= g("mulu0", 1.);
+        vth0 += g("delvto", z("delvt0"));
+        vfb += sign * g("delvto", z("delvt0"));
+        let vbsc = if k2 < 0. {
+            let t = 0.5 * k1 / k2;
+            (0.9 * (phi - t * t)).clamp(-30., -3.)
+        } else {
+            -30.
+        }
+        .min(vbm);
+        let mobility = |base, slope| match mode {
+            0. => base + slope * tr,
+            3. => base * pow(ratio, slope),
+            _ => base * (1. + slope * dt),
+        };
+        let wr = pow(wj * 1e6, b("wr", 1.)) * nf;
+        let resistance = |r: f64| {
+            let r = if mode == 0. {
+                r + p("prt") * tr
+            } else {
+                r * (1. + p("prt") * dt)
+            };
+            let value = r * nf / wr;
+            if checked {
+                value.max(0.)
+            } else {
+                value
+            }
+        };
+        let rb = |k: &str| {
+            let r = g(k, 50.);
+            if body == 0. {
+                0.
+            } else if r < 1e-3 {
+                1e3
+            } else {
+                g("gbmin", 1e-12) + 1. / r
+            }
+        };
+        let a2 = b("a2", 1.);
+        let voffcv = p("voffcv") * (1. + p("tvoffcv") * dt);
+        let t = l / (b("xn", 3.) * l + g("lc", 5e-9).max(0.));
+        let cf = b(
+            "cf",
+            2. * epsrox * EPS0 / BSIM_PI * log64(1. + 0.4e-6 / toxe),
+        );
+        if vsat <= 0.
+            || u0 <= 0.
+            || toxe <= 0.
+            || toxp <= 0.
+            || toxm <= 0.
+            || phi <= 0.
+            || xj <= 0.
+            || w + b("w0", 2.5e-6) == 0.
+            || w + p("b1") == 0.
+        {
+            return None;
+        }
+        Some(Params {
+            sign,
+            mi: g("mult_i", 1.) * g("m", 1.),
+            mq: g("mult_q", 1.) * g("m", 1.),
+            nf,
+            body,
+            rbpb: rb("rbpb"),
+            rbps: rb("rbps"),
+            rbpd: rb("rbpd"),
+            rbsb: rb("rbsb"),
+            rbdb: rb("rbdb"),
+            vcrit: VT0 * log64(VT0 / (std::f64::consts::SQRT_2 * 1e-14)),
+            leff: l,
+            weff: w,
+            weff_cj: wj,
+            vtm,
+            pocket_vt: if mode < 2. { vtm } else { vt0 },
+            coxe,
+            coxp,
+            toxe,
+            toxp,
+            poly,
+            vfb,
+            phi,
+            sqrt_phi,
+            xdep0,
+            cdep0,
+            vbi,
+            factor,
+            litl,
+            vbsc,
+            vth0: sign * vth0,
+            k1,
+            k1ox,
+            k2ox: k2 * toxe / toxm,
+            lpe: (1. + p("lpeb") / l).sqrt(),
+            narrow,
+            k3,
+            k3b: p("k3b"),
+            rolloff,
+            kt,
+            kt2: b("kt2", 0.022),
+            tr,
+            eta0,
+            etab: b("etab", -0.07),
+            theta0,
+            theta_out,
+            dvt0,
+            dvt1,
+            dvt2: b("dvt2", -0.032),
+            dvt0w,
+            dvt1w,
+            dvt2w: b("dvt2w", -0.032),
+            dvtp0: p("dvtp0"),
+            dvtp1: p("dvtp1"),
+            dvtp2: p("dvtp5") + p("dvtp2") * dexp(-p("dvtp3") * log64(l)),
+            dvtp4: p("dvtp4"),
+            nfactor: b("nfactor", 1.) + p("tnfactor") * dt / self.tnom,
+            cdsc: b("cdsc", 2.4e-4),
+            cdscb: p("cdscb"),
+            cdscd: p("cdscd"),
+            cit: p("cit"),
+            mstar: mstar(p("minv")),
+            voff: b("voff", -0.08) * (1. + p("tvoff") * dt) + z("voffl") / l,
+            dwg: p("dwg"),
+            dwb: p("dwb"),
+            prwg: if checked {
+                b("prwg", 1.).max(0.)
+            } else {
+                b("prwg", 1.)
+            },
+            prwb: p("prwb"),
+            rds0: if checked && b("rdsw", 200.) < 0. {
+                0.
+            } else {
+                resistance(b("rdsw", 200.))
+            },
+            rdsmin: resistance(z("rdswmin")),
+            xj,
+            a0: b("a0", 1.),
+            ags: p("ags"),
+            a1: if checked && a2 > 1. { 0. } else { p("a1") },
+            a2: if checked { a2.clamp(0.01, 1.) } else { a2 },
+            b0: p("b0"),
+            b1: p("b1"),
+            keta: b("keta", -0.047),
+            ketac: b("ketac", g("keta", -0.047)),
+            u0,
+            ua: mobility(b("ua", 1e-9), b("ua1", 1e-9)),
+            ub: mobility(b("ub", 1e-19), b("ub1", -1e-18)),
+            uc: mobility(b("uc", -0.0465e-9), b("uc1", -0.056e-9)),
+            ud: mobility(p("ud"), p("ud1")),
+            vsat,
+            delta: b("delta", 0.01),
+            lambda: if z("lambda") > 0. { p("lambda") } else { 0. },
+            vtl: if z("vtl") > 0. {
+                p("vtl") * ((1. - t) / (1. + t))
+            } else {
+                0.
+            },
+            vtfbphi2: (4. * (sign * vth0 - vfb - phi)).max(0.),
+            ados: g("ados", 1.),
+            bdos: g("bdos", 1.),
+            fprout: p("fprout"),
+            pvag: p("pvag"),
+            pclm: b("pclm", 1.3),
+            pdiblb: p("pdiblcb"),
+            pdits: p("pdits"),
+            pditsd: p("pditsd"),
+            pditsl: z("pditsl"),
+            pscbe1: b("pscbe1", 4.24e8),
+            pscbe2: b("pscbe2", 1e-5),
+            alpha0: p("alpha0"),
+            alpha1: p("alpha1"),
+            beta0: p("beta0"),
+            gidlmod: z("gidlmod"),
+            gidlclamp: g("gidlclamp", -1e-5),
+            cvcharge: z("cvchargemod"),
+            coxwl: coxe * wc * lc * nf,
+            mstarcv: mstar(p("minvcv")),
+            voffcv,
+            voffcbncv: voffcv + z("voffcvl") / l,
+            noff: b("noff", 1.),
+            vfbzb: flat + sign * vth0,
+            acde: b("acde", 1.) * pow(ndep / 2e16, -0.25),
+            ldeb: (EPS_SI * vt0 / (Q_E * ndep * 1e6)).sqrt() / 3.,
+            moin: b("moin", 15.),
+            abulkcv: 1. + pow(b("clc", 1e-7) / lc, b("cle", 0.6)),
+            xpart: z("xpart"),
+            cgbo: g("cgbo", 2. * g("dwc", z("wint")) * coxe) * lc * nf,
+            junction: [false, true].map(|drain| self.junction(&s, drain, coxe, cf)),
+        })
+    }
+
+    // Layout-dependent saturation velocity and threshold offsets.
+    fn layout(&self, tr: f64) -> ([f64; 4], f64) {
+        let z = |k: &str| self.z(k);
+        let l = self.get("l", 5e-6);
+        let w = self.get("w", 5e-6) / self.nf;
+        let sa = z("sa");
+        let sb = z("sb");
+        let sd = self.get("sd", 2. * z("dmcg"));
+        let mut stress = [1., 0., 0., 0.];
+        if sa > 0. && sb > 0. && (self.nf == 1. || sd > 0.) {
+            let factor = |key: &str, suffix: &str| {
+                let x = pow(l + z("xl"), z(&format!("llod{suffix}")));
+                let y = pow(w + z("xw") + z("wlod").max(0.), z(&format!("wlod{suffix}")));
+                1. + (z(&format!("l{key}")) / x
+                    + z(&format!("w{key}")) / y
+                    + z(&format!("p{key}")) / (x * y))
+            };
+            let ku = factor("ku0", "ku0") * (1. + z("tku0") * tr) + 1e-9;
+            let kv = factor("kvth0", "vth");
+            let kv = (kv * kv + 1e-9).sqrt();
+            let reference =
+                1. / (self.get("saref", 1e-6) + 0.5 * l) + 1. / (self.get("sbref", 1e-6) + 0.5 * l);
+            let avg = |edge: f64| {
+                (0..self.nf as usize).fold(0., |acc, i| {
+                    acc + 1. / self.nf / (edge + 0.5 * l + i as f64 * (sd + l))
+                })
+            };
+            let actual = avg(sa) + avg(sb);
+            let shift = actual - reference;
+            let rho = z("ku0") / ku * actual;
+            let rho0 = z("ku0") / ku * reference;
+            let k = z("kvsat").clamp(-1., 1.);
+            stress = [
+                (1. + k * rho) / (1. + k * rho0),
+                z("kvth0") / kv * shift,
+                z("stk2") / pow(kv, self.get("lodk2", 1.)) * shift,
+                z("steta0") / pow(kv, self.get("lodeta0", 1.)) * shift,
+            ];
+        }
+        let mut well = 0.;
+        if z("wpemod") == 1. {
+            let mut sc = ["sca", "scb", "scc"].map(z);
+            let x = z("sc");
+            if x > 0. && !["sca", "scb", "scc"].iter().any(|k| self.has(k)) {
+                let y = x + w;
+                let r = self.get("scref", 1e-6);
+                let integral = |t: f64, k: f64| (t / k + r / (k * k)) * exp64(-k * t / r);
+                sc = [
+                    r * r / (x * y),
+                    (integral(x, 10.) - integral(y, 10.)) / w,
+                    (integral(x, 20.) - integral(y, 20.)) / w,
+                ];
+            }
+            well = sc[0].max(0.) + z("web") * sc[1].max(0.) + z("wec") * sc[2].max(0.);
+        }
+        (stress, well)
+    }
+
+    // Diffusion area, exposed perimeter and contact conductance. Even finger
+    // counts contribute both outer edges to just one terminal.
+    fn diffusion(&self, w: f64, drain: bool) -> (f64, f64, f64) {
+        let nf = self.nf;
+        let geo = self.z("geomod") as i32;
+        let rg = self.z("rgeomod") as i32;
+        let ends = if nf % 2. != 0. {
+            1.
+        } else if drain == (self.z("min") == 1.) {
+            2.
+        } else {
+            0.
+        };
+        let internal = nf - ends;
+        let d = self.z("dmcg") - self.z("dmcgt");
+        let iso = d + self.get("dmci", self.z("dmcg"));
+        let merged = self.z("dmdg") - self.z("dmcgt");
+        let isolated = matches!((drain, geo), (false, 0 | 1 | 4) | (true, 0 | 2 | 6));
+        let shared = matches!((drain, geo), (false, 2 | 3 | 5) | (true, 1 | 3 | 7));
+        let single = matches!((drain, geo), (false, 9) | (true, 10));
+        let (outer, inner, length, edge) = if geo >= 9 {
+            if single {
+                (1., nf - 1., iso, w)
+            } else {
+                (0., nf, d, 0.)
+            }
+        } else if isolated {
+            (ends, internal, iso, w)
+        } else if shared {
+            (0., nf, d, 0.)
+        } else {
+            (ends, internal, merged, 0.)
+        };
+        let area = outer * (length * w) + inner * (d * w);
+        let perimeter = outer * (length + length + edge) + inner * (d + d);
+        let (ak, pk, nk) = if drain {
+            ("ad", "pd", "nrd")
+        } else {
+            ("as", "ps", "nrs")
+        };
+        let area = self.get(ak, area).max(0.);
+        let perimeter = if self.has(pk) && self.get("permod", 1.) != 0. {
+            self.z(pk) - w * nf
+        } else {
+            self.get(pk, perimeter)
+        }
+        .max(0.);
+        let sheet = self.z("rsh");
+        let resistance = |width: f64| {
+            if self.has(nk) {
+                return sheet * self.z(nk);
+            }
+            if rg == 0 {
+                return 0.;
+            }
+            let wide = |n: f64| if n > 0. { sheet * d / (width * n) } else { 0. };
+            let mut inside = wide(internal);
+            let outside = if geo >= 9 {
+                inside = wide(if single { nf - 2. } else { nf });
+                if single {
+                    0.5 * sheet * d / width
+                } else {
+                    0.
+                }
+            } else if isolated || shared {
+                if ends == 0. {
+                    0.
+                } else if matches!((drain, rg), (false, 1 | 2 | 5) | (true, 1 | 3 | 7)) {
+                    wide(ends)
+                } else if matches!((drain, rg), (false, 3 | 4 | 6) | (true, 2 | 4 | 8)) {
+                    let span = if isolated {
+                        3. * ends * iso
+                    } else {
+                        6. * ends * d
+                    };
+                    if span > 0. {
+                        sheet * width / span
+                    } else {
+                        0.
+                    }
+                } else {
+                    0.
+                }
+            } else if matches!(geo, 5 | 7) {
+                sheet * merged / (width * ends)
+            } else {
+                sheet * merged / width
+            };
+            if inside <= 0. {
+                outside
+            } else if outside <= 0. {
+                inside
+            } else {
+                inside * outside / (inside + outside)
+            }
+        };
+        let active =
+            self.z("tnoimod") == 1. || (sheet > 0. && resistance(self.get("w", 5e-6)) > 0.);
+        let r = resistance(w);
+        let conductance = if !active {
+            0.
+        } else if r > 0. {
+            1. / r
+        } else {
+            1e3
+        };
+        (area, perimeter, conductance)
+    }
+
+    fn junction(&self, s: &Size, drain: bool, coxe: f64, cf: f64) -> Junction<f64> {
+        let (area, perimeter, conductance) = self.diffusion(s.wj, drain);
+        let edge = s.wj * self.nf;
+        let side = |source: &str, dest: &str, default: f64| {
+            let value = self.get(source, default);
+            if drain {
+                self.get(dest, value)
+            } else {
+                value
+            }
+        };
+        let emission = side("njs", "njd", 1.);
+        let nvt = KB_Q * self.temp * emission;
+        let ratio = self.temp / self.tnom;
+        let dt = self.temp - self.tnom;
+        let eg0 = band_gap(self.tnom);
+        let vt0 = KB_Q * self.tnom;
+        let thermal = eg0 / vt0 - band_gap(self.temp) / (KB_Q * self.temp);
+        let scale = exp64((thermal + side("xtis", "xtid", 3.) * log64(ratio)) / emission);
+        let isat = if area == 0. && perimeter == 0. {
+            0.
+        } else {
+            area * (side("jss", "jsd", 1e-4) * scale).max(0.)
+                + perimeter * (side("jsws", "jswd", 0.) * scale).max(0.)
+                + edge * (side("jswgs", "jswgd", 0.) * scale).max(0.)
+        };
+        let ijth = side("ijthsfwd", "ijthdfwd", 0.1).max(0.);
+        let vf = if isat > 0. {
+            nvt * log64(1. + ijth / isat)
+        } else {
+            0.
+        };
+        let ivf = if isat > 0. {
+            isat * exp64(vf / nvt)
+        } else {
+            0.
+        };
+        let component = from_fn(|i| {
+            let suffix = ["", "sw", "swg"][i];
+            let unit = [area, perimeter, edge][i];
+            let coeff = |key: &str, default| {
+                side(
+                    &format!("{key}{suffix}s"),
+                    &format!("{key}{suffix}d"),
+                    default,
+                )
+            };
+            let cap = coeff("cj", [5e-4, 5e-10, self.get("cjsws", 5e-10)][i]).max(0.)
+                * (1. + self.z(&format!("tcj{suffix}")) * dt).max(0.)
+                * unit;
+            let phi = (coeff("pb", if i == 2 { self.get("pbsws", 1.) } else { 1. }).max(0.1)
+                - self.z(&format!("tpb{suffix}")) * dt)
+                .max(0.01);
+            let grading = coeff("mj", [0.5, 0.33, self.get("mjsws", 0.33)][i]);
+            let ideal = |key: &str, default| {
+                side(
+                    &format!("{key}{suffix}"),
+                    &format!("{key}{suffix}d"),
+                    default,
+                )
+            };
+            let nvt = vt0 * (ideal("njts", 20.) * (1. + ideal("tnjts", 0.) * (ratio - 1.)));
+            let t = dexp(coeff("xts", 0.02) * (eg0 / (KB_Q * self.temp) * (ratio - 1.)));
+            let width = if i == 2 {
+                (self.z("jtweff").max(0.) / s.wj).sqrt() + 1.
+            } else {
+                1.
+            };
+            Component {
+                cap,
+                phi,
+                grading,
+                reverse: t * unit * width * coeff("jts", 0.),
+                nvt,
+                trap: coeff("vts", 10.),
+            }
+        });
+        let (ov, fringe, kappa) = if drain {
+            ("cgdo", "cgdl", "ckappad")
+        } else {
+            ("cgso", "cgsl", "ckappas")
+        };
+        let default = if self.z("dlc") > 0. {
+            self.z("dlc") * coxe - self.z(fringe)
+        } else {
+            0.6 * self.get("xj", 0.15e-6) * coxe
+        };
+        let leak = |key: &str, d| {
+            let base = self.get(&format!("{key}gidl"), d);
+            self.bin(
+                s,
+                &format!("{key}{}", if drain { "gidl" } else { "gisl" }),
+                base,
+            )
+        };
+        Junction {
+            conductance,
+            isat,
+            nvt,
+            vf,
+            ivf,
+            component,
+            overlap: (self.get(ov, default) + cf) * s.wc,
+            fringe: s.wc * self.bin(s, fringe, 0.),
+            kappa: self.bin(s, kappa, self.get("ckappas", 0.6)).max(0.02),
+            a: leak("a", 0.),
+            b: leak("b", 2.3e9),
+            c: leak("c", 0.5),
+            e: leak("e", 0.8),
+            r: leak("r", 1.),
+            k: leak("k", 0.),
+            f: leak("f", 1.),
+        }
+    }
+}
+
+// Forward partials with respect to intrinsic Vgs, Vds and Vbs. Keep dV/dVs
+// implicit until stamping. Constants multiply only the active derivatives.
+#[derive(Clone, Copy)]
+struct D<V> {
+    x: V,
+    g: V,
+    d: V,
+    b: V,
+}
+
+impl<V: SimdF64> D<V> {
+    fn c(x: V) -> Self {
+        Self {
+            x,
+            g: V::zero(),
+            d: V::zero(),
+            b: V::zero(),
+        }
+    }
+    fn num(x: f64) -> Self {
+        Self::c(V::splat(x))
+    }
+    fn gate(x: V) -> Self {
+        Self {
+            g: V::one(),
+            ..Self::c(x)
+        }
+    }
+    fn drain(x: V) -> Self {
+        Self {
+            d: V::one(),
+            ..Self::c(x)
+        }
+    }
+    fn bulk(x: V) -> Self {
+        Self {
+            b: V::one(),
+            ..Self::c(x)
+        }
+    }
+    fn select(m: V::Mask, a: Self, b: Self) -> Self {
+        Self {
+            x: V::select(m, a.x, b.x),
+            g: V::select(m, a.g, b.g),
+            d: V::select(m, a.d, b.d),
+            b: V::select(m, a.b, b.b),
+        }
+    }
+    fn lt(self, k: f64) -> V::Mask {
+        self.x.lt(V::splat(k))
+    }
+    fn gt(self, k: f64) -> V::Mask {
+        V::splat(k).lt(self.x)
+    }
+    fn chain(self, x: V, slope: V) -> Self {
+        Self {
+            x,
+            g: self.g * slope,
+            d: self.d * slope,
+            b: self.b * slope,
+        }
+    }
+    fn sqrt(self) -> Self {
+        let x = self.x.sqrt();
+        self.chain(x, V::splat(0.5) / x)
+    }
+    fn sq(self) -> Self {
+        self * self
+    }
+    fn exp(self) -> Self {
+        let x = self.x.exp();
+        self.chain(x, x)
+    }
+    fn log(self) -> Self {
+        self.chain(self.x.log(), V::one() / self.x)
+    }
+    fn dexp(self) -> Self {
+        let e = Self::select(self.gt(34.), (1. + self - 34.) * MAX_EXP, self.exp());
+        Self::select(self.lt(-34.), Self::num(MIN_EXP), e)
+    }
+    fn clipped_exp(self) -> Self {
+        let e = Self::select(self.gt(34.), Self::num(MAX_EXP), self.exp());
+        Self::select(self.lt(-34.), Self::num(MIN_EXP), e)
+    }
+    fn smooth(self) -> Self {
+        Self::select(
+            self.lt(-0.5),
+            (1. + 3. * self) / (3. + 8. * self),
+            1. + self,
+        )
+    }
+    fn inverse_body(self) -> Self {
+        Self::select(
+            self.lt(-0.9),
+            (17. + 20. * self) / (0.8 + self),
+            1. / (1. + self),
+        )
+    }
+    fn bulk_floor(self) -> Self {
+        Self::select(self.lt(0.1), (0.2 - self) / (3. - 20. * self), self)
+    }
+    fn theta(self) -> Self {
+        let e = self.exp();
+        Self::select(
+            self.lt(34.),
+            e / ((e - 1.).sq() + 2. * e * MIN_EXP),
+            Self::num(1. / (MAX_EXP - 2.)),
+        )
+    }
+}
+impl<V: SimdF64> Add for D<V> {
+    type Output = Self;
+    fn add(self, r: Self) -> Self {
+        Self {
+            x: self.x + r.x,
+            g: self.g + r.g,
+            d: self.d + r.d,
+            b: self.b + r.b,
+        }
+    }
+}
+impl<V: SimdF64> Sub for D<V> {
+    type Output = Self;
+    fn sub(self, r: Self) -> Self {
+        Self {
+            x: self.x - r.x,
+            g: self.g - r.g,
+            d: self.d - r.d,
+            b: self.b - r.b,
+        }
+    }
+}
+impl<V: SimdF64> Neg for D<V> {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self {
+            x: -self.x,
+            g: -self.g,
+            d: -self.d,
+            b: -self.b,
+        }
+    }
+}
+impl<V: SimdF64> Mul for D<V> {
+    type Output = Self;
+    #[allow(clippy::suspicious_arithmetic_impl, reason = "product rule")]
+    fn mul(self, r: Self) -> Self {
+        Self {
+            x: self.x * r.x,
+            g: self.g * r.x + self.x * r.g,
+            d: self.d * r.x + self.x * r.d,
+            b: self.b * r.x + self.x * r.b,
+        }
+    }
+}
+impl<V: SimdF64> Div for D<V> {
+    type Output = Self;
+    fn div(self, r: Self) -> Self {
+        let x = self.x / r.x;
+        Self {
+            x,
+            g: (self.g - x * r.g) / r.x,
+            d: (self.d - x * r.d) / r.x,
+            b: (self.b - x * r.b) / r.x,
+        }
+    }
+}
+impl<V: SimdF64> Add<V> for D<V> {
+    type Output = Self;
+    fn add(self, r: V) -> Self {
+        Self {
+            x: self.x + r,
+            ..self
+        }
+    }
+}
+impl<V: SimdF64> Sub<V> for D<V> {
+    type Output = Self;
+    fn sub(self, r: V) -> Self {
+        Self {
+            x: self.x - r,
+            ..self
+        }
+    }
+}
+impl<V: SimdF64> Mul<V> for D<V> {
+    type Output = Self;
+    fn mul(self, r: V) -> Self {
+        self.chain(self.x * r, r)
+    }
+}
+impl<V: SimdF64> Div<V> for D<V> {
+    type Output = Self;
+    fn div(self, r: V) -> Self {
+        Self {
+            x: self.x / r,
+            g: self.g / r,
+            d: self.d / r,
+            b: self.b / r,
+        }
+    }
+}
+macro_rules! constants {
+    ($trait:ident,$method:ident,$op:tt)=>{
+        impl<V:SimdF64> $trait<f64> for D<V> {
+            type Output=Self;
+            fn $method(self,r:f64)->Self {self $op V::splat(r)}
+        }
+        impl<V:SimdF64> $trait<D<V>> for f64 {
+            type Output=D<V>;
+            fn $method(self,r:D<V>)->D<V> {D::num(self) $op r}
+        }
+    }
+}
+constants!(Add,add,+);
+constants!(Sub,sub,-);
+constants!(Mul,mul,*);
+constants!(Div,div,/);
+
+struct Bias<V> {
+    ds: D<V>,
+    gs: D<V>,
+    bs: D<V>,
+    body_slope: V,
+    threshold: D<V>,
+    n: D<V>,
+    overdrive: D<V>,
+    vg: D<V>,
+    abulk: D<V>,
+    abulk_cv: D<V>,
+    sqrt_phis: D<V>,
+}
+
+fn poly_gate<V: SimdF64>(p: &Params<V>, gate: D<V>) -> D<V> {
+    let c = V::splat;
+    let delta = gate.x - (p.vfb + p.phi);
+    let active = V::zero().lt(p.poly) & V::zero().lt(delta);
+    let poly = V::select(active, p.poly, V::one());
+    let t = (V::one() + c(2.) * delta.max(V::zero()) / poly).sqrt();
+    let v = c(2.) * delta / (t + V::one());
+    let a = c(1.12) - c(0.5) * v * v / poly - c(0.05);
+    let root = (a * a + c(0.224)).sqrt();
+    let drop = c(1.12) - c(0.5) * (a + root);
+    let slope = V::one() - (c(0.5) - c(0.5) / t) * (V::one() + a / root);
+    D::select(active, gate.chain(gate.x - drop, slope), gate)
+}
+
+fn effective_gate<V: SimdF64>(p: &Params<V>, n: D<V>, overdrive: D<V>, m: V, offset: V) -> D<V> {
+    let nv = n * p.vtm;
+    let top = overdrive * m;
+    let arg = top / nv;
+    let e = D::select(arg.lt(-34.), D::num(MIN_EXP), arg.exp());
+    let top = D::select(arg.gt(34.), top, n * ((1. + e).log() * p.vtm));
+    let bottom = (D::c(offset) - D::c(V::one() - m) * overdrive) / nv;
+    top / (n * (bottom.clipped_exp() * (p.coxe / p.cdep0)) + m)
+}
+
+fn bias<V: SimdF64>(p: &Params<V>, vgs: V, vds: V, vbs: V) -> Bias<V> {
+    let pick = D::select;
+    let c = D::c;
+    let ds = D::drain(vds);
+    let gs = poly_gate(p, D::gate(vgs));
+    let t = vbs - p.vbsc - V::splat(0.001);
+    let r = (t * t - p.vbsc * V::splat(0.004)).sqrt();
+    let lower = V::splat(-0.002) / (r - t);
+    let half = V::splat(0.5);
+    let slope = V::select(
+        t.lt(V::zero()),
+        lower * p.vbsc / r,
+        half * (V::one() + t / r),
+    );
+    let bs = V::select(
+        t.lt(V::zero()),
+        (V::one() + lower) * p.vbsc,
+        half * (t + r) + p.vbsc,
+    );
+    let limit = p.phi * V::splat(0.95);
+    let t = limit - bs - V::splat(0.001);
+    let root = (t * t + limit * V::splat(0.004)).sqrt();
+    let body_slope = slope * (half * (V::one() + t / root));
+    // Carry the partial with respect to effective body bias until
+    // the final chain rule, including the nearly cancelling C-V terms.
+    let bs = D::bulk(limit - half * (t + root));
+    let sqrt_phis = (c(p.phi) - bs).sqrt();
+    let xdep = sqrt_phis * p.xdep0 / p.sqrt_phi;
+    let length = xdep.sqrt() * p.factor;
+    let theta = (c(p.dvt1) / (length * (bs * p.dvt2).smooth())).theta();
+    let theta_w = (c(p.dvt1w) / (length * (bs * p.dvt2w).smooth())).theta();
+    let eta = bs * p.etab + p.eta0;
+    let eta = pick(eta.lt(1e-4), (2e-4 - eta) / (3. - 2e4 * eta), eta);
+    let barrier = p.vbi - p.phi;
+    let threshold = c(p.vth0) + (sqrt_phis * p.k1ox - p.k1 * p.sqrt_phi) * p.lpe
+        - bs * p.k2ox
+        - theta * p.dvt0 * barrier
+        - theta_w * p.dvt0w * barrier
+        + (bs * p.k3b + p.k3) * p.narrow
+        + ((bs * p.kt2 + p.kt) * p.tr + p.rolloff)
+        - eta * p.theta0 * ds;
+    let n =
+        (((EPS_SI / xdep) * p.nfactor + (bs * p.cdscb + p.cdsc + ds * p.cdscd) * theta + p.cit)
+            / p.coxe)
+            .smooth();
+    let arg = -ds * p.dvtp1;
+    let tail = pick(arg.lt(-34.), D::num(MIN_EXP), arg.exp());
+    let pocket = (c(p.leff) / ((1. + tail) * p.dvtp0 + p.leff)).log() * p.pocket_vt;
+    let threshold = pick(V::zero().lt(p.dvtp0), threshold - n * pocket, threshold);
+    let e = (2. * c(p.dvtp4) * ds).dexp();
+    let threshold = threshold - (e - 1.) * p.dvtp2 / (e + 1.);
+    let overdrive = gs - threshold;
+    let vg = effective_gate(p, n, overdrive, p.mstar, p.voff);
+
+    let coeff = 0.5 * c(p.k1ox) * p.lpe / sqrt_phis + p.k2ox - p.k3b * p.narrow;
+    let ratio = c(p.leff) / (2. * (xdep * p.xj).sqrt() + p.leff);
+    let base = 1. + coeff * (ratio * p.a0 + p.b0 / (p.weff + p.b1));
+    let slope = -coeff * (ratio * ratio.sq() * (p.ags * p.a0));
+    let abulk = (base + slope * vg).bulk_floor() * (bs * p.keta).inverse_body();
+    let abulk_cv = base.bulk_floor() * (bs * p.ketac).inverse_body() * p.abulkcv;
+    Bias {
+        ds,
+        gs,
+        bs,
+        body_slope,
+        threshold,
+        n,
+        overdrive,
+        vg,
+        abulk,
+        abulk_cv,
+        sqrt_phis,
+    }
+}
+
+// Use the rationalized expression above pinch-off, and keep the drain
+// tangent at the origin where the two orientations meet.
+fn smooth_vds<V: SimdF64>(sat: D<V>, drain: D<V>, delta: V) -> D<V> {
+    let t = sat - drain - delta;
+    let root = (t.sq() + 4. * D::c(delta) * sat).sqrt();
+    let v = D::select(
+        t.lt(0.),
+        sat * (1. - D::c(delta + delta) / (root - t)),
+        sat - 0.5 * (t + root),
+    );
+    D::select(
+        drain.x.eq(V::zero()),
+        D {
+            d: v.d,
+            ..D::num(0.)
+        },
+        v,
+    )
+}
+
+fn centroid<V: SimdF64>(p: &Params<V>, field: D<V>) -> D<V> {
+    D::c(p.ados * V::splat(1.9e-9)) / (1. + (field.log() * (p.bdos * V::splat(0.7))).exp())
+}
+
+// Intrinsic drain and substrate currents in the forward orientation, per
+// finger. The source-end velocity correction is applied after impact ionization.
+fn current<V: SimdF64>(p: &Params<V>, bias: &Bias<V>) -> [D<V>; 2] {
+    let pick = D::select;
+    let c = D::c;
+    let zero = D::num(0.);
+    let one = D::num(1.);
+    let huge = D::num(MAX_EXP);
+    let Bias {
+        vg,
+        ds,
+        bs,
+        threshold: vt,
+        abulk: a,
+        sqrt_phis,
+        ..
+    } = *bias;
+    let depth = sqrt_phis - p.sqrt_phi;
+    let w = c(p.weff) - 2. * (vg * p.dwg + depth * p.dwb);
+    let w = pick(w.lt(2e-8), 2e-8 * (4e-8 - w) / (6e-8 - 2. * w), w);
+    let t = 1. / (1. + vg * p.prwg) + depth * p.prwb;
+    let rds = (t + (t.sq() + 0.01).sqrt()) * (p.rds0 * V::splat(0.5)) + p.rdsmin;
+    let field = (vg + vt + vt) / p.toxe;
+    let t = 1. / (vg + 2. * (vt.sq() + 0.0001).sqrt()) * p.toxe;
+    let scatter = field * (bs * p.uc + p.ua + field * p.ub) + t * p.ud * t * vt * vt;
+    let denom = pick(
+        scatter.lt(-0.8),
+        (0.6 + scatter) / (7. + 10. * scatter),
+        1. + scatter,
+    );
+    let mobility = c(p.u0) / denom;
+    let wvr = w * p.vsat * p.coxe * rds;
+    let esat = 2. * c(p.vsat) / mobility;
+    let esatl = esat * p.leff;
+    let t = 1. - c(p.a2);
+    let pos = t - vg * p.a1 - 0.0001;
+    let neg = vg * p.a1 + p.a2 - 0.0001;
+    let lambda = pick(
+        V::zero().lt(p.a1),
+        c(p.a2) + t - 0.5 * (pos + (pos.sq() + 0.0004 * t).sqrt()),
+        pick(
+            p.a1.lt(V::zero()),
+            0.5 * (neg + (neg.sq() + 0.0004 * c(p.a2)).sqrt()),
+            c(p.a2),
+        ),
+    );
+    let v = vg + V::splat(2.) * p.vtm;
+    let t = a * wvr;
+    let qa = 2. * a * (t - 1. + 1. / lambda);
+    let qb = v * (2. / lambda - 1.) + a * esatl + 3. * (v * t);
+    let qc = v * (esatl + 2. * (v * wvr));
+    let simple = rds.x.eq(V::zero()) & lambda.x.eq(V::one());
+    let sat = pick(
+        simple,
+        (esatl * v) * (1. / (a * esatl + v)),
+        (qb - (qb.sq() - 2. * qa * qc).sqrt()) / qa,
+    );
+    let eff = smooth_vds(sat, ds, p.delta);
+    let eff = D {
+        x: eff.x.min(ds.x),
+        ..eff
+    };
+    let excess = ds - eff;
+
+    let t = 1. + excess * (1. / (esat * p.litl));
+    let boost = 1. + c(p.lambda) / (mobility * p.leff) * (1. - 2. / (t.sq() + 1.));
+    let esatl = pick(
+        V::zero().lt(p.lambda) & !boost.x.eq(V::one()),
+        esatl * boost,
+        esatl,
+    );
+    let esat = pick(V::zero().lt(p.lambda), esatl / p.leff, esat);
+    let vasat =
+        (esatl + sat + 2. * (wvr * vg) * (1. - 0.5 * a * sat / v)) / (2. / lambda - 1. + wvr * a);
+    let tc = centroid(p, (vg + p.vtfbphi2) * (V::one() / (V::splat(2e8) * p.toxp)));
+    let cox = c(V::splat(EPS_SI) * p.coxp) / (tc * p.coxp + EPS_SI);
+    let cwl = cox * w / p.leff;
+    let gche = mobility * cwl * (vg * (1. - 0.5 * eff * (a / v))) / (1. + eff / esatl);
+    let idl = gche / (1. + gche * rds);
+
+    // Output resistance contributions (pocket, CLM, DIBL, DITS and SCBE).
+    let fp = pick(
+        V::zero().lt(p.fprout),
+        1. / (1. + c(p.fprout * p.leff.sqrt()) / v),
+        one,
+    );
+    let t = c(p.pvag) / esatl * vg;
+    let pvag = pick(t.gt(-0.9), 1. + t, (0.8 + t) / (17. + 20. * t));
+    let clm = V::splat(MIN_EXP).lt(p.pclm) & excess.gt(1e-10);
+    let cclm = pick(
+        clm,
+        fp * pvag * (1. + rds * idl) * (sat / esat + p.leff) / (p.pclm * p.litl),
+        huge,
+    );
+    let va = vasat + pick(clm, cclm * excess, huge);
+    let t = a * sat;
+    let dibl = pick(
+        V::splat(MIN_EXP).lt(p.theta_out),
+        (v - v * t / (v + t)) / p.theta_out * (bs * p.pdiblb).inverse_body() * pvag,
+        huge,
+    );
+    let t = ds * p.pditsd;
+    let dits = pick(
+        V::splat(MIN_EXP).lt(p.pdits),
+        (1. + (1. + c(p.pditsl * p.leff)) * pick(t.gt(34.), huge, t.exp())) / p.pdits * fp,
+        huge,
+    );
+    let onset = c(p.pscbe1 * p.litl);
+    let scbe = pick(
+        V::zero().lt(p.pscbe2) & !p.pscbe1.lt(V::zero()),
+        pick(
+            (onset.x / V::splat(34.)).lt(excess.x),
+            (onset / excess).exp() * p.leff / p.pscbe2,
+            huge * p.leff / p.pscbe2,
+        ),
+        huge,
+    );
+    let idsa = idl * (1. + excess / dibl) * (1. + excess / dits) * (1. + (va / vasat).log() / cclm);
+    let alpha = c(p.alpha0 + p.alpha1 * p.leff);
+    let coeff = alpha / p.leff;
+    let impact = pick(
+        (p.beta0 / V::splat(34.)).lt(excess.x),
+        coeff * excess * (-c(p.beta0) / excess).exp(),
+        coeff * MIN_EXP * excess,
+    );
+    let sub = pick(
+        alpha.gt(0.) & V::zero().lt(p.beta0),
+        impact * (idsa * eff),
+        zero,
+    );
+    let id = idsa * (1. + excess / scbe) * eff;
+    // The adapter treats C_ox W/L as fixed for this empirical correction.
+    // The correction uses the effective-body partial of Vgsteff.
+    let id = D {
+        b: id.b * bias.body_slope,
+        ..id
+    };
+    let sub = D {
+        b: sub.b * bias.body_slope,
+        ..sub
+    };
+    let vtl = V::select(V::zero().lt(p.vtl), p.vtl, V::one());
+    let speed = id * (c(V::one() / p.leff / cwl.x) / vg) / vtl;
+    let reduction = 1. / (((1. + (6. * speed.log()).exp()).log()) / 6.).exp();
+    let id = pick(V::zero().lt(p.vtl) & speed.gt(0.), id * reduction, id);
+    [id * p.nf, sub * p.nf]
+}
+
+// The C-V model first differentiates at fixed effective gate drive and
+// then applies the gate and centroid chain rules. Keep this order even in
+// cutoff. The source column subtracts terms many orders larger than itself.
+fn cv_partition<V: SimdF64>(p: &Params<V>, vg: D<V>, a: D<V>, ds: V) -> [D<V>; 3] {
+    let c = V::splat;
+    let one = V::one();
+    let half = c(0.5);
+    let positive = V::zero().lt(p.k1ox);
+    let denominator = V::select(
+        positive,
+        p.moin * p.vtm * p.k1ox * p.k1ox,
+        c(0.25) * p.moin * p.vtm,
+    );
+    let phi = V::select(positive, p.k1ox * p.sqrt_phi, half * p.sqrt_phi);
+    let sum = c(2.) * phi + vg.x;
+    let delta = p.vtm * (one + sum * vg.x / denominator).log();
+    let t = vg.x - delta - c(0.001);
+    let dt = one - c(2.) * p.vtm * (sum - phi) / (denominator + sum * vg.x);
+    let root = (t * t + vg.x * c(0.004)).sqrt();
+    let drive = half * (t + root);
+    let slope = half * (dt + (t * dt + c(0.002)) / root);
+
+    let tox = c(2e8) * p.toxp;
+    let field = (vg.x + p.vtfbphi2) / tox;
+    let exponent = p.bdos * c(0.7);
+    let power = (exponent * field.log()).exp();
+    let centroid = p.ados * c(1.9e-9) / (one + power);
+    let dt = -centroid * (exponent * power / (field * tox)) / (one + power);
+    let cc = c(EPS_SI) / centroid;
+    let frac = p.coxp / (p.coxp + cc);
+    let cox = frac * cc;
+    let ci = p.coxwl * cox / p.coxe;
+    let dc = frac * frac * (-cc / centroid);
+    let grad = vg.chain(centroid, dt) * dc;
+
+    // VdseffCV with the reciprocal form on the saturation side.
+    let sat = drive / a.x;
+    let delta = c(0.02);
+    let t = sat - ds - delta;
+    let root = (t * t + c(0.08) * sat).sqrt();
+    let dg = slope / a.x;
+    let db = -sat * a.b / a.x;
+    let fac = (t + delta + delta) / root;
+    let dd = -t / root;
+    let r = (delta + delta) / (root - t);
+    let w = one - r;
+    let u = sat * r / (root - t);
+    let eff = D::select(
+        t.lt(V::zero()),
+        D {
+            x: sat * w,
+            g: dg * w + u * (fac * dg - dg),
+            d: u * (dd + one),
+            b: db * (w - u) + u * (fac * db),
+        },
+        D {
+            x: sat - half * (t + root),
+            g: half * (dg - fac * dg),
+            d: half * (one - dd),
+            b: half * (db - fac * db),
+        },
+    );
+    let eff = D::select(
+        ds.eq(V::zero()),
+        D {
+            d: eff.d,
+            ..D::num(0.)
+        },
+        eff,
+    );
+
+    // Partial derivatives with respect to drive, effective Vds, and AbulkCV.
+    let charge = |x: V, ddrive: V, dv: V, da: V| {
+        let q = x / cox;
+        let gate = ci * (ddrive + dv * eff.g);
+        D {
+            x,
+            g: gate * vg.g + q * grad.g,
+            d: ci * dv * eff.d + gate * vg.d + q * grad.d,
+            b: ci * (dv * eff.b + da * a.b) + gate * vg.b + q * grad.b,
+        }
+    };
+    let drop = a.x * eff.x;
+    let den = c(12.) * (drive - half * drop + c(1e-20));
+    let ratio = drop / den;
+    let dv = a.x * (c(6.) * drop * (c(4.) * drive - drop) / (den * den) - half);
+    let inv = charge(
+        ci * (drive - drop * (half - ratio)),
+        (one - c(12.) * ratio * ratio) * slope,
+        dv,
+        dv * eff.x / a.x,
+    );
+    let bulk_scale = one - a.x;
+    let scale = c(12.) * bulk_scale * drop * drop / (den * den * a.x);
+    let bulk = charge(
+        ci * bulk_scale * (half * eff.x - drop * eff.x / den),
+        scale * slope,
+        -bulk_scale * dv / a.x,
+        -(scale * drive / a.x + eff.x * (half - ratio)),
+    );
+
+    // 0/100, 40/60, and 50/50 source partitions.
+    let den2 = (den + den) * (den + den);
+    let tilt = -(c(0.25) - c(12.) * drop * (c(4.) * drive - drop) / den2);
+    let all = charge(
+        -ci * (drive / c(2.) + drop / c(4.) - half * drop * drop / den),
+        -(half + c(24.) * drop * drop / den2) * slope,
+        tilt * a.x,
+        tilt * eff.x,
+    );
+    let norm = den / c(12.);
+    let k = half * ci / (norm * norm);
+    let poly = drive * (c(2.) * drop * drop / c(3.) + drive * (drive - c(4.) * drop / c(3.)))
+        - c(2.) * drop * drop * drop / c(15.);
+    let x = -k * poly;
+    let dx = -c(2.) * x / norm
+        - k * (drive * (c(3.) * drive - c(8.) * drop / c(3.)) + c(2.) * drop * drop / c(3.));
+    let dv = a.x * (x / norm + k * (c(4. / 3.) * drive * (drive - drop) + c(0.4) * drop * drop));
+    let da = dv * eff.x / a.x;
+    let gate = dx * slope + dv * eff.g;
+    let split = D {
+        x,
+        g: gate * vg.g + x / cox * grad.g,
+        d: gate * vg.d + dv * eff.d + x / cox * grad.d,
+        b: gate * vg.b + dv * eff.b + da * a.b + x / cox * grad.b,
+    };
+    let source = D::select(
+        half.lt(p.xpart),
+        all,
+        D::select(p.xpart.lt(half), split, -0.5 * inv),
+    );
+    [inv, bulk, source]
+}
+
+// Charge-thickness model. Compute the inversion and accumulation centroids
+// separately. Qs is the Ward-Dutton partition in intrinsic orientation.
+fn charge<V: SimdF64>(p: &Params<V>, bias: &Bias<V>) -> [D<V>; 4] {
+    let pick = D::select;
+    let c = D::c;
+    let Bias {
+        ds,
+        gs,
+        bs,
+        n,
+        overdrive,
+        abulk_cv: a,
+        ..
+    } = *bias;
+    let bs = pick(bs.lt(0.), bs, c(p.phi) - (c(p.phi) - bs));
+    let noff = n * p.noff;
+    let offset = overdrive - p.voffcv;
+    let thermal = noff.x * p.vtm;
+    let arg = offset.x / thermal;
+    let low = arg.lt(V::splat(-34.));
+    let e = V::select(low, V::splat(MIN_EXP), arg.exp());
+    let x = thermal * (V::one() + e).log();
+    let slope = V::select(low, V::zero(), e / (V::one() + e));
+    let grad = |v: V, dn: V| slope * (v - offset.x / noff.x * dn) + x / noff.x * dn;
+    let normal = pick(
+        V::splat(34.).lt(arg),
+        offset,
+        D {
+            x,
+            g: slope * gs.g,
+            d: grad(overdrive.d, noff.d),
+            b: grad(overdrive.b, noff.b),
+        },
+    );
+    let vg = pick(
+        p.cvcharge.eq(V::zero()),
+        normal,
+        effective_gate(p, n, overdrive, p.mstarcv, p.voffcbncv),
+    );
+    let t = c(p.vfbzb) - gs + bs - 0.02;
+    let root = (t.x * t.x + V::splat(0.08) * p.vfbzb.abs()).sqrt();
+    let flat_slope = V::splat(0.5) * (V::one() + t.x / root);
+    let flat = D {
+        x: p.vfbzb - V::splat(0.5) * (t.x + root),
+        g: flat_slope * gs.g,
+        d: V::zero(),
+        b: -flat_slope,
+    };
+    let tox = p.toxp * V::splat(1e8);
+    let field = (gs - bs - p.vfbzb) / tox * p.acde;
+    let raw = V::select(
+        !field.gt(-34.),
+        V::splat(MIN_EXP),
+        V::select(!field.lt(34.), V::splat(MAX_EXP), field.x.exp()),
+    ) * p.ldeb;
+    let slope_raw = V::select(field.gt(-34.) & field.lt(34.), p.acde * raw, V::zero());
+    let link = p.toxp * V::splat(1e-3);
+    let t = p.ldeb - raw - link;
+    let root = (t * t + V::splat(4.) * link * p.ldeb).sqrt();
+    let half = V::splat(0.5);
+    let acc = p.ldeb - half * (t + root);
+    let slope = half * (V::one() + t / root);
+    let cc = V::splat(EPS_SI) / acc;
+    let frac = p.coxp / (p.coxp + cc);
+    let cox = frac * cc;
+    let ca = p.coxwl * cox / p.coxe;
+    let grad = frac * frac * (-cc / acc);
+    let dg = grad * ((slope_raw * (gs.g / tox)) * slope);
+    let db = grad * ((slope_raw * (-V::one() / tox)) * slope);
+    let ac = ca * (flat.x - p.vfbzb);
+    let qac = D {
+        x: ac,
+        g: ca * flat.g + ac / cox * dg,
+        d: V::zero(),
+        b: ca * flat.b + ac / cox * db,
+    };
+    let k = half * p.k1ox;
+    let drop = gs - flat - bs - vg;
+    let root = V::select(
+        p.k1ox.eq(V::zero()),
+        V::zero(),
+        V::select(drop.lt(0.), k + drop.x / p.k1ox, (k * k + drop.x).sqrt()),
+    );
+    let slope = V::select(
+        p.k1ox.eq(V::zero()),
+        V::zero(),
+        V::select(drop.lt(0.), ca, ca * k / root),
+    );
+    let sub = ca * p.k1ox * (root - k);
+    let qsub = D {
+        x: sub,
+        g: slope * (gs.g - flat.g - vg.g) + sub / cox * dg,
+        d: -slope * vg.d,
+        b: -slope * (flat.b + V::one() + vg.b) + sub / cox * db,
+    };
+    let [inv, bulk, source] = cv_partition(p, vg, a, ds.x);
+    let gate_charge = inv.x + (qac.x + qsub.x - bulk.x);
+    let bulk = D {
+        x: bulk.x - (qac.x + qsub.x),
+        ..bulk - qac - qsub
+    };
+    let gate = D {
+        x: gate_charge,
+        ..inv - bulk
+    };
+    let [gate, bulk, source] = [gate, bulk, source].map(|q| D {
+        b: q.b * bias.body_slope,
+        ..q
+    });
+    let drain = -(gate + bulk + source);
+    [gate, drain, bulk, source].map(|q| pick(p.xpart.lt(V::zero()), D::num(0.), q))
+}
+
+// Both junctions stay on their physical terminals under channel reversal.
+// The derivatives of the continued diode, depletion charge and overlap are
+// local two-terminal slopes.
+struct Pair<V> {
+    i: V,
+    g: V,
+    q: V,
+    c: V,
+    qo: V,
+    co: V,
+}
+
+fn junction<V: SimdF64>(p: &Junction<V>, v: V, vg: V, nf: V, gmin: V) -> Pair<V> {
+    let pick = V::select;
+    let c = V::splat;
+    let one = V::one();
+    let zero = V::zero();
+    let x = v / p.nvt;
+    let e = x.exp();
+    let low = x.lt(c(-34.));
+    let forward = p.vf.lt(v);
+    let slope = p.ivf / p.nvt;
+    let i = pick(
+        low,
+        p.isat * (c(MIN_EXP) - one),
+        pick(
+            forward,
+            p.ivf - p.isat + slope * (v - p.vf),
+            p.isat * (e - one),
+        ),
+    ) + gmin * v;
+    let g = pick(low, zero, pick(forward, slope, p.isat * e / p.nvt)) + gmin;
+    let (mut leakage, mut conductance) = (zero, zero);
+    let (mut q, mut cap) = (zero, zero);
+    let (mut c0, mut grad) = (zero, zero);
+    for a in &p.component {
+        let near = (a.trap - v).lt(a.trap * c(1e-3));
+        let inv = one / (a.trap - v);
+        let t = pick(near, -v / a.nvt * c(1e3), -v / a.nvt * a.trap * inv);
+        let dt = pick(
+            near,
+            one / a.nvt * c(1e3),
+            a.trap / a.nvt * (inv + v * inv * inv),
+        );
+        let low = t.lt(c(-34.));
+        let high = c(34.).lt(t);
+        let ex = t.exp();
+        let val = pick(
+            low,
+            c(MIN_EXP),
+            pick(high, c(MAX_EXP) * (one + t - c(34.)), ex),
+        );
+        let der = pick(low, zero, pick(high, c(MAX_EXP), ex));
+        leakage = leakage + a.reverse * (val - one);
+        conductance = conductance + a.reverse * (der * dt);
+
+        let arg = one - v.min(zero) / a.phi;
+        let s = pick(
+            a.grading.eq(c(0.5)),
+            one / arg.sqrt(),
+            (-a.grading * arg.log()).exp(),
+        );
+        q = q + a.phi * a.cap * (one - arg * s) / (one - a.grading);
+        cap = cap + a.cap * s;
+        c0 = c0 + a.cap;
+        grad = grad + a.cap * a.grading / a.phi;
+    }
+    let cv = v * grad;
+    let t = vg + c(0.02);
+    let root = (t * t + c(0.08)).sqrt();
+    let d = c(0.5) * (t - root);
+    let k = (one - c(4.) * d / p.kappa).sqrt();
+    let co = p.overlap + p.fringe - p.fringe * (one - one / k) * (c(0.5) - c(0.5) * t / root);
+    let qo = (p.overlap + p.fringe) * vg - p.fringe * (d + c(0.5) * p.kappa * (k - one));
+    Pair {
+        i: i - leakage,
+        g: g + conductance,
+        q: pick(v.lt(zero), q, v * (c0 + c(0.5) * cv)),
+        c: pick(v.lt(zero), cap, c0 + cv),
+        qo: qo * nf,
+        co: co * nf,
+    }
+}
+
+fn edge_leakage<V: SimdF64>(p: &Params<V>, j: &Junction<V>, gs: V, ds: V, bs: V) -> D<V> {
+    let new = !p.gidlmod.eq(V::zero());
+    let ratio = V::select(new, j.r, V::one());
+    let gate = poly_gate(p, D::gate(gs));
+    let field = (D::drain(ds) - gate * ratio - j.e) / (V::splat(3.) * p.toxe);
+    let t = D::c(j.b) / field;
+    let exp = D::select(t.lt(100.), (-t).exp(), D::num(3.720075976e-44));
+    let base = field * (j.a * p.weff_cj) * exp;
+    let v = D::bulk(bs) - D::drain(ds);
+    let cube = -v * v.sq();
+    let old = cube / (cube + j.c);
+    let drop = (v.x - j.f).min(p.gidlclamp);
+    let t = j.k / drop;
+    let active = t.lt(V::splat(100.)) & !drop.eq(V::zero());
+    let e = t.exp();
+    let factor = V::select(active, e, V::splat(2.688117142e43));
+    let modern = D {
+        b: V::select(active, -e * t / drop, V::zero()),
+        ..D::c(factor)
+    };
+    let valid = V::zero().lt(j.a)
+        & V::zero().lt(j.b)
+        & field.gt(0.)
+        & ((new & !j.c.lt(V::zero())) | (!new & V::zero().lt(j.c) & !v.gt(0.)));
+    D::select(valid, base * D::select(new, modern, old) * p.nf, D::num(0.))
+}
+
+fn fetlim<V: SimdF64>(v: V, old: V, threshold: V, init: V::Mask) -> V {
+    let c = V::splat;
+    let pick = V::select;
+    let over = (old - threshold).abs();
+    let high = c(2.) * over + c(2.);
+    let low = over + c(1.);
+    let on = threshold + c(3.5);
+    let d = v - old;
+    let down = !V::zero().lt(d);
+    let strong = pick(
+        down & v.lt(on),
+        v.max(threshold + c(2.)),
+        pick(low.lt(-d), old - low, pick(!d.lt(high), old + high, v)),
+    );
+    let weak = pick(down, v.max(threshold - c(0.5)), v.min(threshold + c(4.)));
+    let off = pick(
+        down,
+        pick(high.lt(-d), old - high, v),
+        pick(
+            (threshold + c(0.5)).lt(v),
+            threshold + c(0.5),
+            pick(low.lt(d), old + low, v),
+        ),
+    );
+    pick(
+        init,
+        threshold + c(0.1),
+        pick(old.lt(threshold), off, pick(old.lt(on), weak, strong)),
+    )
+}
+
+fn limvds<V: SimdF64>(v: V, old: V, init: V::Mask) -> V {
+    let c = V::splat;
+    let pick = V::select;
+    let strong = pick(
+        old.lt(v),
+        v.min(c(3.) * old + c(2.)),
+        pick(v.lt(c(3.5)), v.max(c(2.)), v),
+    );
+    let weak = pick(old.lt(v), v.min(c(4.)), v.max(c(-0.5)));
+    pick(init, c(0.1), pick(old.lt(c(3.5)), weak, strong))
+}
+
+fn pnjlim<V: SimdF64>(v: V, old: V, crit: V, init: V::Mask) -> V {
+    let c = V::splat;
+    let pick = V::select;
+    let vt = c(VT0);
+    let delta = (v - old) / vt;
+    let step = vt * (c(2.) + (V::one() + (delta.abs() - c(2.))).log());
+    let trial = pick(
+        V::zero().lt(old),
+        old + pick(delta.lt(V::zero()), -step, step),
+        vt * (V::one() + v / vt).log(),
+    );
+    let forward = pick(
+        trial.abs().lt(c(f64::INFINITY)),
+        trial.max(old.min(v)).min(old.max(v)),
+        old,
+    );
+    let floor = pick(V::zero().lt(old), -old - V::one(), c(2.) * old - V::one());
+    let reverse = pick(v.lt(V::zero()), v.max(floor), v);
+    let compress =
+        crit.lt(v) & (vt + vt).lt((v - old).abs()) & (V::zero().lt(old) | V::zero().lt(v));
+    let normal = pick(compress, forward, reverse);
+    let finite = |x: V| x.abs().lt(c(f64::INFINITY));
+    pick(
+        init,
+        crit,
+        pick(
+            finite(v) & finite(old),
+            normal,
+            pick(finite(old), old, V::zero()),
+        ),
+    )
+}
+
+const DRAIN: usize = 4;
+const SOURCE: usize = 5;
+const BULK: usize = 6;
+const SB: usize = 7;
+const DB: usize = 8;
+const GATE: usize = 1;
+const N: usize = 9;
+type Matrix<V> = [[V; N]; N];
+
+/// OSDI state order is vbd, vbs, vgs, vds, vdbs, vdbd, vsbs, vges,
+/// vgms, vses, vdes and von. A rejected Newton step leaves this input intact.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Input {
+    pub(crate) v: [f64; N],
+    pub(crate) prev: [f64; 12],
+    pub(crate) gmin: f64,
+    pub(crate) limit: bool,
+    pub(crate) init: bool,
+}
+
+#[repr(C, align(64))]
+pub(crate) struct Tile<V: SimdF64 = Lane8> {
+    pub(crate) params: Params<V>,
+    pub(crate) v: [V; N],
+    pub(crate) current: [V; N],
+    pub(crate) charge: [V; N],
+    pub(crate) g: Matrix<V>,
+    pub(crate) c: Matrix<V>,
+    pub(crate) lr: [V; N],
+    pub(crate) lq: [V; N],
+    pub(crate) next: [V; 12],
+    pub(crate) limited: V::Mask,
+    pub(crate) count: usize,
+}
+
+impl<V: SimdF64> Tile<V> {
+    /// Transpose once per group. Only the first count lanes may be scattered.
+    pub(crate) fn new(cards: &[Params<f64>]) -> Self {
+        assert!(!cards.is_empty() && cards.len() <= V::WIDTH);
+        let params = Params::gather(|i| cards.get(i).unwrap_or(&cards[0]));
+        let zero = [V::zero(); N];
+        Self {
+            params,
+            v: zero,
+            current: zero,
+            charge: zero,
+            g: [zero; N],
+            c: [zero; N],
+            lr: zero,
+            lq: zero,
+            next: [V::zero(); 12],
+            limited: V::one().lt(V::zero()),
+            count: cards.len(),
+        }
+    }
+
+    pub(crate) fn evaluate(&mut self, inputs: &[Input]) {
+        assert_eq!(self.count, inputs.len());
+        let input = |i| inputs.get(i).unwrap_or(&inputs[0]);
+        self.v = from_fn(|r| V::pack(|i| input(i).v[r]));
+        let prev = from_fn(|r| V::pack(|i| input(i).prev[r]));
+        let gmin = V::pack(|i| input(i).gmin);
+        let limit = V::pack(|i| f64::from(input(i).limit)).eq(V::one());
+        let init = V::pack(|i| f64::from(input(i).init)).eq(V::one()) & limit;
+        self.evaluate_packed(prev, gmin, limit, init)
+    }
+
+    pub(crate) fn evaluate_packed(
+        &mut self,
+        prev: [V; 12],
+        gmin: V,
+        limit: V::Mask,
+        init: V::Mask,
+    ) {
+        let prev = prev.map(|v| V::select(limit & !init, v, V::zero()));
+        let p = &self.params;
+        let pick = V::select;
+        let zero = V::zero();
+        let body = p.body.eq(V::one());
+        let [js, jd] = &p.junction;
+        let di = !jd.conductance.eq(zero);
+        let si = !js.conductance.eq(zero);
+        let v = self.v;
+        let source = pick(si, v[SOURCE], v[2]);
+        let rel = |x: V| p.sign * (x - source);
+        let raw_ds = rel(pick(di, v[DRAIN], v[0]));
+        let gate = rel(v[GATE]);
+        let bulk = rel(pick(body, v[BULK], v[3]));
+        let db = rel(pick(body, v[DB], v[3]));
+        let sb = rel(pick(body, v[SB], v[3]));
+
+        // The *previous* direction selects the MOS limiter. The new
+        // direction selects the three PN junction drops to limit.
+        let was_reverse = prev[3].lt(zero);
+        let raw = pick(was_reverse, gate - raw_ds, gate);
+        let old = pick(was_reverse, prev[2] - prev[3], prev[2]);
+        let fet = pick(limit, fetlim(raw, old, prev[11], init), raw);
+        let step = pick(was_reverse, fet - gate, fet - (gate - raw_ds));
+        let drop = pick(limit, limvds(step, prev[3].abs(), init), step);
+        let ds = pick(was_reverse, -drop, drop);
+        let gs = pick(was_reverse, fet + ds, fet);
+        let reverse = ds.lt(zero);
+        let mut limited = init | !raw.eq(fet) | !step.eq(drop);
+        let mut pn = |x: V, old: V, active: V::Mask| {
+            let y = pick(limit & active, pnjlim(x, old, p.vcrit, init), x);
+            limited = limited | !x.eq(y);
+            y
+        };
+        let offset = pick(reverse, ds, zero);
+        let bs = pn(
+            pick(reverse, bulk - raw_ds, bulk),
+            pick(reverse, prev[0], prev[1]),
+            limit,
+        ) + offset;
+        let dbs = pick(
+            body,
+            pn(
+                pick(reverse, db - raw_ds, db),
+                pick(reverse, prev[5], prev[4]),
+                body,
+            ) + offset,
+            db,
+        );
+        let sbs = pick(
+            body,
+            pn(sb - offset, pick(reverse, prev[6] - prev[3], prev[6]), body) + offset,
+            sb,
+        );
+        let bd = bs - ds;
+        let gd = gs - ds;
+        let dbd = dbs - ds;
+        let core = bias(
+            p,
+            pick(reverse, gd, gs),
+            pick(reverse, -ds, ds),
+            pick(reverse, bd, bs),
+        );
+        self.next = [
+            bd,
+            bs,
+            gs,
+            ds,
+            dbs,
+            dbd,
+            sbs,
+            gate,
+            gate,
+            rel(v[2]),
+            rel(v[0]),
+            core.threshold.x,
+        ];
+        self.limited = limited;
+        let [id, sub] = current(p, &core);
+        let q = charge(p, &core);
+        let vsj = pick(body, sbs, bs);
+        let vdj = pick(body, dbd, bd);
+        let s = junction(js, vsj, gs, p.nf, gmin);
+        let d = junction(jd, vdj, gd, p.nf, gmin);
+        let gidl = edge_leakage(p, jd, gs, ds, bs);
+        let gisl = edge_leakage(p, js, gd, -ds, bd);
+        let mut delta = [zero; N];
+        let correction = |x: V, node: usize| pick(limited, source + p.sign * x - v[node], zero);
+        delta[GATE] = correction(gs, GATE);
+        delta[DRAIN] = correction(ds, DRAIN);
+        delta[0] = correction(pick(di, rel(v[0]), ds), 0);
+        delta[2] = pick(si, correction(rel(v[2]), 2), zero);
+        delta[BULK] = correction(bs, BULK);
+        delta[SB] = correction(sbs, SB);
+        delta[DB] = correction(dbs, DB);
+        delta[3] = pick(body, zero, correction(bs, 3));
+
+        self.g = [[zero; N]; N];
+        self.c = [[zero; N]; N];
+        self.current = [zero; N];
+        self.charge = [zero; N];
+        self.lr = [zero; N];
+        self.lq = [zero; N];
+        let g = &mut self.g;
+        let mi = p.mi;
+        let mq = p.mq;
+        let sign = p.sign;
+        let gm = pick(reverse, -id.g, id.g);
+        let gmb = pick(reverse, -id.b, id.b);
+        let forward_sum = pick(reverse, zero, gm + gmb);
+        let reverse_sum = pick(reverse, -(gm + gmb), zero);
+        let sub_sum = sub.g + sub.d + sub.b;
+        let dd = pick(reverse, zero, sub.d);
+        let ss = pick(reverse, sub.d, zero);
+        let jd_g = pick(body, zero, d.g);
+        let js_g = pick(body, zero, s.g);
+        let rd = jd.conductance;
+        let rs = js.conductance;
+        g[DRAIN][DRAIN] = mi * (rd + id.d + d.g + reverse_sum + dd);
+        g[DRAIN][GATE] = mi * (gm + pick(reverse, zero, sub.g));
+        g[DRAIN][SOURCE] = -mi * (id.d + forward_sum + pick(reverse, zero, sub_sum));
+        g[DRAIN][BULK] = -mi * (jd_g - gmb - pick(reverse, zero, sub.b));
+        g[SOURCE][DRAIN] = -mi * (id.d + reverse_sum + pick(reverse, sub_sum, zero));
+        g[SOURCE][GATE] = mi * (pick(reverse, sub.g, zero) - gm);
+        g[SOURCE][SOURCE] = mi * (rs + id.d + s.g + forward_sum + ss);
+        g[SOURCE][BULK] = -mi * (js_g + gmb - pick(reverse, sub.b, zero));
+        g[BULK][DRAIN] = -mi * (jd_g - pick(reverse, sub.d + sub.g + sub.b, -sub.d));
+        g[BULK][GATE] = -mi * sub.g;
+        g[BULK][SOURCE] = -mi * (js_g - pick(reverse, -sub.d, sub.d + sub.g + sub.b));
+        g[BULK][BULK] = mi * (jd_g + js_g - sub.b);
+        for (row, other, leak) in [(DRAIN, SOURCE, gidl), (SOURCE, DRAIN, gisl)] {
+            for (col, slope) in [
+                (row, leak.d),
+                (GATE, leak.g),
+                (BULK, leak.b),
+                (other, -(leak.g + leak.d + leak.b)),
+            ] {
+                g[row][col] = g[row][col] + mi * slope;
+                g[BULK][col] = g[BULK][col] - mi * slope;
+            }
+        }
+        for (pin, prime, access) in [(0, DRAIN, rd), (2, SOURCE, rs)] {
+            g[pin][pin] = mi * access;
+            g[pin][prime] = -mi * access;
+            g[prime][pin] = -mi * access;
+        }
+        for (node, prime, slope, inner, outer) in [
+            (DB, DRAIN, d.g, p.rbpd, p.rbdb),
+            (SB, SOURCE, s.g, p.rbps, p.rbsb),
+        ] {
+            g[node][prime] = pick(body, -mi * slope, zero);
+            g[prime][node] = g[node][prime];
+            g[node][node] = pick(body, mi * (slope + inner + outer), zero);
+            g[node][BULK] = -mi * inner;
+            g[BULK][node] = -mi * inner;
+            g[node][3] = -mi * outer;
+            g[3][node] = -mi * outer;
+        }
+        g[BULK][3] = -mi * p.rbpb;
+        g[3][BULK] = -mi * p.rbpb;
+        g[BULK][BULK] = g[BULK][BULK] + mi * (p.rbpd + p.rbps + p.rbpb);
+        g[3][3] = mi * (p.rbsb + p.rbdb + p.rbpb);
+
+        // Form the same equivalent sources as the adapter. Reassembling
+        // F from G and the limited drops preserves access-node cancellation.
+        let channel = pick(
+            reverse,
+            -sign * (id.x + id.d * ds + gm * gd + gmb * bd),
+            sign * (id.x - id.d * ds - gm * gs - gmb * bs),
+        );
+        let sub_d = pick(
+            reverse,
+            sign * (gidl.x - gidl.d * ds - gidl.g * gs - gidl.b * bs),
+            sign * (sub.x + gidl.x
+                - (sub.d + gidl.d) * ds
+                - (sub.g + gidl.g) * gs
+                - (sub.b + gidl.b) * bs),
+        );
+        let sub_s = pick(
+            reverse,
+            sign * (sub.x + gisl.x + (sub.d + gisl.d) * ds
+                - (sub.g + gisl.g) * gd
+                - (sub.b + gisl.b) * bd),
+            sign * (gisl.x + gisl.d * ds - gisl.g * gd - gisl.b * bd),
+        );
+        let eqd = sign * (d.i - d.g * vdj);
+        let eqs = sign * (s.i - s.g * vsj);
+        self.current[DRAIN] = -mi * (eqd - sub_d - channel);
+        self.current[SOURCE] = -mi * (channel - sub_s + eqs);
+        self.current[BULK] = -mi * pick(body, sub_d + sub_s, sub_d + sub_s - eqd - eqs);
+        self.current[DB] = pick(body, mi * eqd, zero);
+        self.current[SB] = pick(body, mi * eqs, zero);
+
+        let [gate_q, drain_q, bulk_q, _] = q;
+        let qgb = p.cgbo * (gs - bs);
+        let qg = gate_q.x + (d.qo + s.qo + qgb);
+        let qb = bulk_q.x - qgb;
+        let qend = drain_q.x - pick(reverse, s.qo, d.qo);
+        let qother = -(qg + qb + qend);
+        let scale = sign * mq;
+        self.charge[GATE] = scale * qg;
+        self.charge[DRAIN] = scale * (pick(reverse, qother, qend) - d.q);
+        self.charge[SOURCE] = scale * (pick(reverse, qend, qother) - s.q);
+        self.charge[BULK] = scale * pick(body, qb, qb + d.q + s.q);
+        self.charge[DB] = pick(body, scale * d.q, zero);
+        self.charge[SB] = pick(body, scale * s.q, zero);
+        capacitances(&mut self.c, p, q, reverse, &s, &d);
+
+        // Fold collapsed nodes before the row-ordered G*V and limiter RHS.
+        for (private, pin, active) in [(DRAIN, 0, di), (SOURCE, 2, si), (BULK, 3, body)] {
+            for vector in [&mut self.current, &mut self.charge] {
+                vector[pin] = pick(active, vector[pin], vector[private]);
+                vector[private] = pick(active, vector[private], zero);
+            }
+            for matrix in [&mut self.g, &mut self.c] {
+                for j in 0..N {
+                    matrix[pin][j] = pick(active, matrix[pin][j], matrix[private][j]);
+                    matrix[private][j] = pick(active, matrix[private][j], zero);
+                }
+                for row in matrix {
+                    row[pin] = pick(active, row[pin], row[private]);
+                    row[private] = pick(active, row[private], zero);
+                }
+            }
+        }
+        for r in 0..N {
+            for j in 0..N {
+                let dv = (v[j] - v[r]) + (delta[j] - delta[r]);
+                self.current[r] = self.current[r] + self.g[r][j] * dv;
+                self.lr[r] = self.lr[r] + self.g[r][j] * delta[j];
+                self.lq[r] = self.lq[r] + self.c[r][j] * delta[j];
+            }
+        }
+    }
+}
+
+// The adapter retains the intrinsic source column, then reconstructs its
+// bulk column after adding the physical overlaps and junction capacitances.
+fn capacitances<V: SimdF64>(
+    out: &mut Matrix<V>,
+    p: &Params<V>,
+    q: [D<V>; 4],
+    rev: V::Mask,
+    s: &Pair<V>,
+    d: &Pair<V>,
+) {
+    let pick = V::select;
+    let [g, dr, b, src] = q;
+    let body = p.body.eq(V::one());
+    let zero = V::zero();
+    let gs0 = -(g.g + g.d + g.b);
+    let ds0 = g.g + g.d + g.b + b.g + b.d + b.b + src.g + src.d + src.b;
+    let bs0 = -(b.g + b.d + b.b);
+    let sd0 = -(dr.d + g.d + b.d);
+    let sg0 = -(dr.g + g.g + b.g);
+    let ss0 = -(ds0 + gs0 + bs0);
+    let db0 = -(dr.d + dr.g + ds0);
+    let gg = g.g + d.co + s.co + p.cgbo;
+    let gd = pick(rev, gs0, g.d) - d.co;
+    let gs = pick(rev, g.d, gs0) - s.co;
+    let dg = pick(rev, sg0, dr.g) - d.co;
+    let sg = pick(rev, dr.g, sg0) - s.co;
+    let bg = b.g - p.cgbo;
+    let dd = pick(rev, d.c + d.co + ss0, dr.d + d.c + d.co);
+    let ds = pick(rev, sd0, ds0);
+    let sd = pick(rev, ds0, sd0);
+    let ss = pick(rev, dr.d + s.c + s.co, s.c + s.co + ss0);
+    let bd = pick(rev, bs0, b.d) - pick(body, zero, d.c);
+    let bs = pick(rev, b.d, bs0) - pick(body, zero, s.c);
+    let db = -(dg + dd + ds);
+    let sb = -(sg + sd + ss);
+    let db = pick(body, pick(rev, db + d.c, db0), db);
+    let sb = pick(body, pick(rev, db0, sb + s.c), sb);
+    let bb = pick(rev, -(bg + bd + bs), -(bd + bg + bs));
+    for (r, terms) in [
+        (GATE, [gg, gd, gs, -(gg + gd + gs)]),
+        (DRAIN, [dg, dd, ds, db]),
+        (SOURCE, [sg, sd, ss, sb]),
+        (BULK, [bg, bd, bs, bb]),
+    ] {
+        for (j, a) in [GATE, DRAIN, SOURCE, BULK].into_iter().zip(terms) {
+            out[r][j] = p.mq * a;
+        }
+    }
+    for (r, j, cap) in [(DB, DRAIN, d.c), (SB, SOURCE, s.c)] {
+        let v = pick(body, p.mq * cap, zero);
+        out[r][j] = -v;
+        out[j][r] = -v;
+        out[r][r] = v;
+    }
+}
+
+/// Four boundary equations and the five affine back-substitution rows.
+/// The last column of each block is the RHS. Only lanes with valid pivots
+/// can be scattered. Others must retain the full system.
+pub(crate) struct Schur5<V: SimdF64> {
+    pub(crate) boundary: [[V; 5]; 4],
+    pub(crate) private: [[V; 5]; 5],
+    pub(crate) valid: V::Mask,
+}
+
+impl<V: SimdF64> Tile<V> {
+    /// Eliminate DB, SB, B', S', D' in order from G + alpha C. The first
+    /// three pivots have sparse couplings. Normalize once and reuse each
+    /// five-wide row for both the boundary block and solution recovery.
+    pub(crate) fn schur5(&self, alpha: V, rhs: [V; N]) -> Schur5<V> {
+        let a = |i: usize, j: usize| self.g[i][j] + alpha * self.c[i][j];
+        let mut block: [[V; 5]; 5] = from_fn(|i| from_fn(|j| a(i + 4, j + 4)));
+        let mut private: [[V; 5]; 5] = from_fn(|i| {
+            [
+                a(i + 4, 0),
+                a(i + 4, 1),
+                a(i + 4, 2),
+                a(i + 4, 3),
+                rhs[i + 4],
+            ]
+        });
+        let mut valid = V::zero().eq(V::zero());
+        for k in (0..5).rev() {
+            let pivot = block[k][k];
+            let ok = !pivot.eq(V::zero()) & pivot.abs().lt(V::splat(f64::INFINITY));
+            valid = valid & ok;
+            let pivot = V::select(ok, pivot, V::one());
+            for v in &mut block[k][..k] {
+                *v = *v / pivot;
+            }
+            private[k] = private[k].map(|v| v / pivot);
+            for i in 0..k {
+                let ratio = block[i][k];
+                for j in 0..k {
+                    block[i][j] = block[i][j] - ratio * block[k][j];
+                }
+                axpy(&mut private, i, k, ratio);
+            }
+        }
+        for (i, row) in block.iter().enumerate().skip(1) {
+            for (j, &coefficient) in row[..i].iter().enumerate() {
+                axpy(&mut private, i, j, coefficient);
+            }
+        }
+        let boundary = from_fn(|i| {
+            let mut row = [a(i, 0), a(i, 1), a(i, 2), a(i, 3), rhs[i]];
+            for (j, x) in private.iter().enumerate() {
+                let ratio = a(i, 4 + j);
+                for k in 0..5 {
+                    row[k] = row[k] - ratio * x[k];
+                }
+            }
+            row
+        });
+        Schur5 {
+            boundary,
+            private,
+            valid,
+        }
+    }
+}
+fn axpy<V: SimdF64>(rows: &mut [[V; 5]; 5], i: usize, j: usize, factor: V) {
+    for k in 0..5 {
+        rows[i][k] = rows[i][k] - factor * rows[j][k];
+    }
+}
+
+// Generated from prepare_bsim4_ecl.py::math_tables (80 decimal digits).
+const EXP_TABLE: [[f64; 2]; 128] = [
+    [1.0, 0.0],
+    [1.0054299011128027, 9.447885451727066e-17],
+    [1.0108892860517005, -1.507066976926039e-17],
+    [1.016378314910953, -5.679155082825012e-17],
+    [1.0218971486541166, 4.9997448722726326e-17],
+    [1.0274459491187637, -4.823683599994895e-17],
+    [1.0330248790212284, 7.357846871247418e-18],
+    [1.0386341019613787, 5.773230223741951e-17],
+    [1.0442737824274138, 8.189317638195515e-17],
+    [1.0499440858006872, 5.326891139980878e-17],
+    [1.0556451783605572, 1.6665881442326747e-18],
+    [1.061377227289262, -1.128113245461828e-17],
+    [1.0671404006768237, -7.402825309426177e-17],
+    [1.0729348675259756, -3.578659767309563e-18],
+    [1.0787607977571199, -6.170654745608695e-17],
+    [1.0846183622133092, 2.919139999949279e-17],
+    [1.0905077326652577, -2.7939114859515733e-17],
+    [1.0964290818163769, -5.399285355184285e-17],
+    [1.102382583307841, 4.776959425256223e-17],
+    [1.1083684117236787, -7.927701432338473e-17],
+    [1.1143867425958924, 9.341710609905046e-17],
+    [1.1204377524096067, -5.534520675707472e-17],
+    [1.1265216186082418, 4.585670326662351e-17],
+    [1.1326385195987192, 2.8582430411116143e-17],
+    [1.1387886347566916, 7.826573258636076e-17],
+    [1.1449721444318042, 4.053626906769216e-17],
+    [1.1511892299529827, 2.823784425951061e-17],
+    [1.1574400736337511, -7.882802262487991e-17],
+    [1.1637248587775775, 3.2904726646008416e-17],
+    [1.1700437696832502, -1.5792094703347882e-18],
+    [1.1763969916502812, 4.721368121170128e-17],
+    [1.182784710984341, 1.3045277096919659e-17],
+    [1.189207115002721, 3.3484623336251524e-17],
+    [1.1956643920398273, 3.8611199774925664e-17],
+    [1.202156731452703, 5.527550048505249e-17],
+    [1.2086843236265816, -3.927184172445234e-17],
+    [1.215247359980469, -6.346552106729483e-17],
+    [1.2218460329727576, -8.684417614865944e-17],
+    [1.22848053610687, -1.5456342819397733e-17],
+    [1.2351510639369334, -8.70763476495455e-17],
+    [1.241857812073484, 3.750854201303127e-17],
+    [1.2486009771892048, -6.616854503526488e-17],
+    [1.255380757024691, -5.346099009198751e-18],
+    [1.2621973503942507, -2.443726321015018e-17],
+    [1.2690509571917332, 2.1023049675215714e-18],
+    [1.275941778396392, 7.771067937501065e-17],
+    [1.2828700160787783, 1.3357510088834541e-17],
+    [1.2898358734066657, 6.938291696959204e-17],
+    [1.2968395546510096, 1.9572585293112036e-17],
+    [1.3038812651919358, 6.632256961675804e-17],
+    [1.3109612115247644, -5.478069123926778e-17],
+    [1.318079601266064, -4.140839310392624e-17],
+    [1.3252366431597413, -2.1571477251208752e-17],
+    [1.3324325470831615, -3.8287766552120535e-17],
+    [1.339667524053303, 6.663804589232195e-17],
+    [1.3469417862329458, 2.3936187400285282e-17],
+    [1.3542555469368927, 5.68648095791174e-17],
+    [1.3616090206382248, 1.1264523354521684e-18],
+    [1.3690024229745905, 7.007875046906994e-17],
+    [1.3764359707545302, -5.0119214278381254e-17],
+    [1.383909881963832, -4.8923067513522756e-17],
+    [1.3914243757719262, -3.5260089953269434e-17],
+    [1.3989796725383112, -6.872303720902018e-17],
+    [1.4065759938190154, 5.001446664133532e-18],
+    [std::f64::consts::SQRT_2, -6.835808657661922e-17],
+    [1.4218926021691656, -1.1307344092910212e-17],
+    [1.42961333839197, -8.416011634717156e-18],
+    [1.4373759974489824, -2.9247977035436566e-17],
+    [1.4451808069770467, -2.092304381843353e-17],
+    [1.4530279958490526, -3.9778645875427124e-17],
+    [1.460917794180647, -3.833464968654295e-17],
+    [1.4688504333369818, 5.763611164480894e-17],
+    [1.4768261459394993, -2.3591094770850053e-17],
+    [1.4848451658727524, 7.260074661098575e-17],
+    [1.4929077282912648, 9.50689710108796e-18],
+    [1.5010140696264256, -4.272956133839906e-17],
+    [1.5091644275934228, -6.735219232374683e-17],
+    [1.5173590411982147, -2.8396044410430936e-17],
+    [1.5255981507445384, -7.226635472101257e-17],
+    [1.533881997840956, 5.786121003395918e-17],
+    [1.5422108254079407, 5.1548301170786783e-17],
+    [1.550584877685, -9.416257568878152e-18],
+    [1.559004400237837, 2.4253985766689806e-17],
+    [1.567469639965553, -6.604314051707707e-17],
+    [1.5759808451078865, -6.432131775424189e-18],
+    [1.5845382652524937, -1.2204007601863921e-17],
+    [1.593142151342267, -6.336161863401293e-17],
+    [1.6017927556826934, -3.7800879246373815e-17],
+    [1.6104903319492543, 1.5341410053603723e-17],
+    [1.6192351351948637, 1.2932855580427452e-17],
+    [1.6280274218573478, -4.123367330661149e-17],
+    [1.6368674497669644, 4.703083974463456e-17],
+    [1.645755478153965, -6.152602891550265e-17],
+    [1.6546917676561943, 5.827849326195279e-17],
+    [1.6636765803267364, 3.540948262646183e-17],
+    [1.6727101796415966, -3.2741571320938764e-17],
+    [1.681792830507429, 4.875160526227062e-17],
+    [1.6909247992693053, -5.718569790077838e-17],
+    [1.7001063537185235, -4.719539664590972e-18],
+    [1.709337763100463, -5.773451958805706e-17],
+    [1.718619298122478, -1.0772487078934056e-17],
+    [1.7279512309618377, -6.221808618533911e-17],
+    [1.7373338352737062, 1.821405440362259e-17],
+    [1.746767386199169, -6.155536546227639e-17],
+    [1.7562521603732995, 1.685487290628973e-17],
+    [1.7657884359332727, 5.3581249177694816e-17],
+    [1.7753764925265212, 3.621615935336894e-17],
+    [1.785016611318935, 8.588379527574144e-18],
+    [1.7947090750031072, 1.01562190116415e-17],
+    [1.804454167806624, -2.869134889187244e-17],
+    [1.8142521755003989, -5.495118966122005e-17],
+    [1.8241033854070534, -5.56965572431627e-17],
+    [1.8340080864093424, 1.790126907604513e-17],
+    [1.843966568958626, -3.2211766346200164e-17],
+    [1.8539791250833855, 5.265370768556274e-17],
+    [1.864046048397789, 3.5089866402403033e-17],
+    [1.8741676341103, -3.266924100901318e-17],
+    [1.8843441790323345, -4.3657593008079375e-17],
+    [1.8945759815869656, 1.7963932659833022e-17],
+    [1.9048633418176741, 3.4300925275214166e-17],
+    [1.9152065613971474, -5.545065618639427e-17],
+    [1.925605943636125, -5.149009745457733e-17],
+    [1.9360617934922943, 5.336805878514151e-17],
+    [1.9465744175792332, 3.498978661192973e-17],
+    [1.9571441241754002, 4.5784915277060095e-17],
+    [1.9677712232331759, -5.241934575393899e-17],
+    [1.978456026387951, 2.0414278897578303e-17],
+    [1.9891988469672663, 4.124842848606488e-18],
+];
+const LOG_TABLE: [[f64; 3]; 256] = [
+    [1.453125, -0.37371640979358745, 3.364344013825529e-15],
+    [1.44921875, -0.37102461812787624, 3.5739377400104385e-15],
+    [1.4453125, -0.36832556115859916, -1.0849569622967912e-13],
+    [1.44140625, -0.3656191995610243, 5.957709464929311e-14],
+    [1.4375, -0.3629054936893681, -3.6708569716349383e-16],
+    [1.43359375, -0.3601844035749764, -3.141012843579351e-14],
+    [1.4296875, -0.35745588892177693, -2.6842260285856373e-14],
+    [1.42578125, -0.35471990910286877, -6.025938639181278e-14],
+    [1.421875, -0.35197642315711164, -6.654491643324795e-14],
+    [1.41796875, -0.34922538978526063, -2.7672711265736626e-14],
+    [1.4140625, -0.3464667673461008, -1.077574303757264e-13],
+    [1.41015625, -0.34370051385326406, -5.438888329899065e-14],
+    [1.40625, -0.34092658697068146, 8.82452633212564e-14],
+    [1.40234375, -0.3381449440087181, 1.686950122813039e-15],
+    [1.3984375, -0.3353555419212171, 7.925157831386559e-14],
+    [1.39453125, -0.3325583373000427, -3.390686133672229e-14],
+    [1.390625, -0.32975328637257917, 1.1118671389559323e-13],
+    [1.38671875, -0.32694034499581903, -3.428840012666946e-14],
+    [1.3828125, -0.32411946865431673, 1.0475750058776541e-13],
+    [1.37890625, -0.3212906124538222, 8.788542769971545e-14],
+    [1.375, -0.31845373111855224, 1.7625431312172662e-14],
+    [1.37109375, -0.3156087789864159, 1.1259274624680829e-13],
+    [1.3671875, -0.31275571000378477, -1.1211800740360982e-13],
+    [1.36328125, -0.30989447772276435, -1.0033796982039214e-13],
+    [1.359375, -0.30702503529482783, -8.403156304792425e-14],
+    [1.35546875, -0.30414733546740536, 1.0863828679707913e-13],
+    [1.3515625, -0.3012613305781997, 3.7923164802093147e-14],
+    [1.34765625, -0.2983669725517757, -2.159269374197349e-14],
+    [1.34375, -0.2954642128938758, 3.993416384387844e-14],
+    [1.34375, -0.2954642128938758, 3.993416384387844e-14],
+    [1.33984375, -0.29255300268641804, 4.0599978860151284e-14],
+    [1.3359375, -0.28963329258294834, -9.43339818951269e-14],
+    [1.33203125, -0.28670503280386583, -8.848109604006821e-14],
+    [1.328125, -0.28376817313073843, 9.3834172236637e-14],
+    [1.32421875, -0.2808226629008459, -4.188609137863701e-14],
+    [1.3203125, -0.27786845100354185, 8.554360006566322e-14],
+    [1.31640625, -0.27490548587275043, -4.8816703646769986e-14],
+    [1.31640625, -0.27490548587275043, -4.8816703646769986e-14],
+    [1.3125, -0.2719337154835557, -8.604306772808733e-14],
+    [1.30859375, -0.26895308734560786, 1.0389630784002988e-13],
+    [1.3046875, -0.2659635484972114, 7.343591369867797e-14],
+    [1.30078125, -0.2629650455007777, -1.0364636459896663e-13],
+    [1.296875, -0.25995752443691345, -1.2621729398885316e-14],
+    [1.29296875, -0.2569409308975992, 9.874803015966392e-14],
+    [1.29296875, -0.2569409308975992, 9.874803015966392e-14],
+    [1.2890625, -0.25391520998095984, -3.600176732637335e-15],
+    [1.28515625, -0.2508803062858078, -1.5973663463624904e-15],
+    [1.28125, -0.2478361639045943, 1.3029797173308663e-14],
+    [1.27734375, -0.24478272641772492, 3.399981108361833e-14],
+    [1.2734375, -0.2417199368871934, 4.8230289429940886e-14],
+    [1.2734375, -0.2417199368871934, 4.8230289429940886e-14],
+    [1.26953125, -0.23864773785021498, 3.997050909530134e-14],
+    [1.265625, -0.23556607131286, 9.30945949519689e-14],
+    [1.26171875, -0.23247487874300532, -8.874507297974632e-14],
+    [1.2578125, -0.22937410106487732, 3.149265065191484e-14],
+    [1.2578125, -0.22937410106487732, 3.149265065191484e-14],
+    [1.25390625, -0.22626367865041175, -4.1641267302872263e-14],
+    [1.25, -0.22314355131425145, 4.169796584527195e-14],
+    [1.24609375, -0.2200136583053336, 5.149667234141408e-14],
+    [1.24609375, -0.2200136583053336, 5.149667234141408e-14],
+    [1.2421875, -0.21687393830052315, -9.120937249914984e-14],
+    [1.23828125, -0.21372432939779173, 7.359580186440514e-14],
+    [1.234375, -0.21056476910735, 3.6507188831790577e-16],
+    [1.23046875, -0.20739519434596332, -1.0726867577289733e-13],
+    [1.23046875, -0.20739519434596332, -1.0726867577289733e-13],
+    [1.2265625, -0.2042155414287663, 7.540916511956189e-14],
+    [1.22265625, -0.20102574606062262, 3.188184937543774e-14],
+    [1.21875, -0.19782574332998593, 6.604544877082384e-14],
+    [1.21875, -0.19782574332998593, 6.604544877082384e-14],
+    [1.21484375, -0.1946154676995775, -9.41653814571825e-14],
+    [1.2109375, -0.19139485299956505, -6.440856150696892e-14],
+    [1.20703125, -0.18816383241824042, 5.743078393200756e-14],
+    [1.20703125, -0.18816383241824042, 5.743078393200756e-14],
+    [1.203125, -0.18492233849406148, 4.9485167661250996e-14],
+    [1.19921875, -0.18167030310769405, 5.937506333384701e-14],
+    [1.19921875, -0.18167030310769405, 5.937506333384701e-14],
+    [1.1953125, -0.17840765747291698, 9.86835038673495e-14],
+    [1.19140625, -0.17513433212775453, -9.461516580665081e-14],
+    [1.1875, -0.17185025692674571, 8.649239607212071e-14],
+    [1.1875, -0.17185025692674571, 8.649239607212071e-14],
+    [1.18359375, -0.16855536102980295, -3.714397754170472e-15],
+    [1.1796875, -0.16524957289539088, 8.372091099235912e-14],
+    [1.1796875, -0.16524957289539088, 8.372091099235912e-14],
+    [1.17578125, -0.16193282026938505, 7.179390019295677e-14],
+    [1.171875, -0.15860503017665906, 2.0472357800461955e-14],
+    [1.171875, -0.15860503017665906, 2.0472357800461955e-14],
+    [1.16796875, -0.15526612891108016, -4.3792508292406054e-14],
+    [1.1640625, -0.15191604202573217, -1.0980754099855238e-13],
+    [1.1640625, -0.15191604202573217, -1.0980754099855238e-13],
+    [1.16015625, -0.1485546943231384, 1.24915489807516e-15],
+    [1.15625, -0.14518200984457508, 7.718001336828099e-14],
+    [1.15625, -0.14518200984457508, 7.718001336828099e-14],
+    [1.15234375, -0.14179791186029433, 3.698459506697097e-14],
+    [1.1484375, -0.13840232285906495, -5.4183331379008994e-14],
+    [1.1484375, -0.13840232285906495, -5.4183331379008994e-14],
+    [1.14453125, -0.13499516453748583, -1.8996158041578768e-14],
+    [1.140625, -0.13157635778861732, -1.0195735223708473e-13],
+    [1.140625, -0.13157635778861732, -1.0195735223708473e-13],
+    [1.13671875, -0.12814582269197672, 4.668031403945796e-14],
+    [1.1328125, -0.1247034785010328, 7.556920687451337e-14],
+    [1.1328125, -0.1247034785010328, 7.556920687451337e-14],
+    [1.12890625, -0.12124924363297396, 1.0427241278273008e-13],
+    [1.125, -0.11778303565643, 4.654729747598445e-14],
+    [1.125, -0.11778303565643, 4.654729747598445e-14],
+    [1.12109375, -0.11430477128010352, 4.488953352238699e-14],
+    [1.1171875, -0.11081436634026431, -2.5799991283069902e-14],
+    [1.1171875, -0.11081436634026431, -2.5799991283069902e-14],
+    [1.11328125, -0.10731173578915332, 6.526678802731071e-14],
+    [1.11328125, -0.10731173578915332, 6.526678802731071e-14],
+    [1.109375, -0.10379679368156758, -7.598636597194141e-14],
+    [1.10546875, -0.10026945316371894, 4.378637617078398e-14],
+    [1.10546875, -0.10026945316371894, 4.378637617078398e-14],
+    [1.1015625, -0.09672962645845473, -9.638067658552277e-14],
+    [1.1015625, -0.09672962645845473, -9.638067658552277e-14],
+    [1.09765625, -0.0931772248541165, -6.678708517162898e-14],
+    [1.09375, -0.08961215868976069, 7.355770219435029e-14],
+    [1.09375, -0.08961215868976069, 7.355770219435029e-14],
+    [1.08984375, -0.0860343373417436, -5.955922987625643e-14],
+    [1.08984375, -0.0860343373417436, -5.955922987625643e-14],
+    [1.0859375, -0.08244366921098845, -8.614512936087814e-14],
+    [1.08203125, -0.07884006170775137, -2.465018906176612e-14],
+    [1.08203125, -0.07884006170775137, -2.465018906176612e-14],
+    [1.078125, -0.07522342123752424, -6.329065958724544e-14],
+    [1.078125, -0.07522342123752424, -6.329065958724544e-14],
+    [1.07421875, -0.07159365318693744, -7.137308225343178e-14],
+    [1.0703125, -0.06795066190852594, 1.8195060030168815e-14],
+    [1.0703125, -0.06795066190852594, 1.8195060030168815e-14],
+    [1.06640625, -0.06429435070549516, 9.790518511990216e-14],
+    [1.06640625, -0.06429435070549516, 9.790518511990216e-14],
+    [1.0625, -0.06062462181648698, 5.213620639136504e-14],
+    [1.0625, -0.06062462181648698, 5.213620639136504e-14],
+    [1.05859375, -0.056941376400118315, -2.0109399435564958e-14],
+    [1.05859375, -0.056941376400118315, -2.0109399435564958e-14],
+    [1.0546875, -0.053244514518837605, 2.532168943117445e-14],
+    [1.05078125, -0.04953393512232651, 4.9880309107981426e-14],
+    [1.05078125, -0.04953393512232651, 4.9880309107981426e-14],
+    [1.046875, -0.0458095360313564, 6.219834199475792e-14],
+    [1.046875, -0.0458095360313564, 6.219834199475792e-14],
+    [1.04296875, -0.04207121392073532, 4.826314000551128e-14],
+    [1.04296875, -0.04207121392073532, 4.826314000551128e-14],
+    [1.0390625, -0.03831886430202758, -1.0902154302203302e-13],
+    [1.0390625, -0.03831886430202758, -1.0902154302203302e-13],
+    [1.03515625, -0.034552381506728125, 6.839139742328777e-14],
+    [1.03515625, -0.034552381506728125, 6.839139742328777e-14],
+    [1.03125, -0.03077165866670839, -4.529814257790929e-14],
+    [1.02734375, -0.026976587698300136, 9.806050516843177e-14],
+    [1.02734375, -0.026976587698300136, 9.806050516843177e-14],
+    [1.0234375, -0.023167059281604452, 7.007359704310036e-14],
+    [1.0234375, -0.023167059281604452, 7.007359704310036e-14],
+    [1.01953125, -0.019342962843211353, 8.041853850522586e-14],
+    [1.01953125, -0.019342962843211353, 8.041853850522586e-14],
+    [1.015625, -0.015504186535963527, -1.7274567499706107e-15],
+    [1.015625, -0.015504186535963527, -1.7274567499706107e-15],
+    [1.01171875, -0.011650617220084314, 1.0903974971735932e-13],
+    [1.01171875, -0.011650617220084314, 1.0903974971735932e-13],
+    [1.0078125, -0.0077821404420319595, -2.298941004620351e-14],
+    [1.0078125, -0.0077821404420319595, -2.298941004620351e-14],
+    [1.00390625, -0.0038986404156275967, -2.972634690092895e-14],
+    [1.00390625, -0.0038986404156275967, -2.972634690092895e-14],
+    [1.0, 0.0, 0.0],
+    [1.0, 0.0, 0.0],
+    [0.99609375, 0.0039138993211054185, 3.0910598346555043e-14],
+    [0.9921875, 0.007843177460927109, 9.878410481031469e-14],
+    [0.98828125, 0.011787955751970003, 7.223757580209288e-14],
+    [0.984375, 0.01574835696806076, 7.840703382506278e-14],
+    [0.98046875, 0.019724505347767263, 1.1326399700142234e-14],
+    [0.9765625, 0.023716526617363343, -4.730054772033249e-14],
+    [0.97265625, 0.027724548014930406, -7.554530328896727e-14],
+    [0.96875, 0.03174869831468641, -1.0610652735224087e-13],
+    [0.96484375, 0.03578910785154221, 4.3066973476878145e-14],
+    [0.9609375, 0.039845908547249564, -4.9893776716773285e-14],
+    [0.95703125, 0.04391923393473007, 1.0541743854342862e-13],
+    [0.953125, 0.04800921918626955, 9.106054379130929e-14],
+    [0.94921875, 0.05211600113898385, 3.0171021061886944e-14],
+    [0.9453125, 0.05623971832278585, 9.023009281142904e-14],
+    [0.94140625, 0.060380510988807146, 1.0033424888676119e-13],
+    [0.9375, 0.0645385211375924, -2.1225608044809997e-14],
+    [0.9375, 0.0645385211375924, -2.1225608044809997e-14],
+    [0.93359375, 0.06871389254797577, 7.603386951772729e-14],
+    [0.9296875, 0.07290677080800378, 8.399594274044337e-14],
+    [0.92578125, 0.07711730334449385, -6.255850200176405e-14],
+    [0.921875, 0.08134563945395712, -4.713370778300984e-15],
+    [0.91796875, 0.0855919303353403, 6.322009333691484e-14],
+    [0.9140625, 0.08985632912185793, 3.1218748807418837e-15],
+    [0.9140625, 0.08985632912185793, 3.1218748807418837e-15],
+    [0.91015625, 0.0941389909139616, -9.969653023079706e-14],
+    [0.90625, 0.09844007281321865, 3.3871241029241416e-14],
+    [0.90234375, 0.10275973395778237, -1.3438406228830954e-14],
+    [0.8984375, 0.10709813555627079, 9.631011033519217e-14],
+    [0.8984375, 0.10709813555627079, 9.631011033519217e-14],
+    [0.89453125, 0.11145544092528326, 3.957125899799804e-14],
+    [0.890625, 0.11583181552509814, 2.3568822182038756e-14],
+    [0.88671875, 0.12022742699809896, 6.083738419972574e-14],
+    [0.8828125, 0.12464244520720058, 7.601671269852866e-14],
+    [0.8828125, 0.12464244520720058, 7.601671269852866e-14],
+    [0.87890625, 0.1290770422751848, -4.2451216089619995e-14],
+    [0.875, 0.13353139262449076, 3.1859736349078334e-14],
+    [0.87109375, 0.1380056730195065, -6.278619479555556e-14],
+    [0.87109375, 0.1380056730195065, -6.278619479555556e-14],
+    [0.8671875, 0.14250006260726877, 1.4256439478199035e-14],
+    [0.86328125, 0.14701474296180095, 8.710783796122478e-15],
+    [0.859375, 0.151549898127314, -1.1307104809870373e-13],
+    [0.859375, 0.151549898127314, -1.1307104809870373e-13],
+    [0.85546875, 0.15610571466299916, 6.249274931606537e-14],
+    [0.8515625, 0.16068238169054894, -7.547106028244807e-14],
+    [0.84765625, 0.16528009093917717, -7.424679100316254e-14],
+    [0.84765625, 0.16528009093917717, -7.424679100316254e-14],
+    [0.84375, 0.16989903679541385, -1.6376276414097503e-14],
+    [0.83984375, 0.17453941635199044, -9.076231556699796e-14],
+    [0.83984375, 0.17453941635199044, -9.076231556699796e-14],
+    [0.8359375, 0.17920142945763473, 7.626153677429339e-14],
+    [0.83203125, 0.1838852787700489, 8.84637355812087e-14],
+    [0.828125, 0.18859116980752333, 2.6693431578015818e-14],
+    [0.828125, 0.18859116980752333, 2.6693431578015818e-14],
+    [0.82421875, 0.1933193110035063, -1.0320443688698849e-14],
+    [0.8203125, 0.19806991376208316, 1.0634128304268335e-14],
+    [0.8203125, 0.19806991376208316, 1.0634128304268335e-14],
+    [0.81640625, 0.20284319251481975, -6.827661787185498e-14],
+    [0.8125, 0.20763936477828793, -4.3425422595242564e-14],
+    [0.8125, 0.20763936477828793, -4.3425422595242564e-14],
+    [0.80859375, 0.21245865121409224, 1.0115944196590467e-13],
+    [0.8046875, 0.21730127569003344, -5.204008743405884e-14],
+    [0.8046875, 0.21730127569003344, -5.204008743405884e-14],
+    [0.80078125, 0.2221674653410446, 1.0970699320566433e-13],
+    [0.796875, 0.22705745063535687, -1.078736749871691e-14],
+    [0.796875, 0.22705745063535687, -1.078736749871691e-14],
+    [0.79296875, 0.2319714654377094, 6.573097737831975e-14],
+    [0.79296875, 0.2319714654377094, 6.573097737831975e-14],
+    [0.7890625, 0.2369097470784709, -1.1318526912023687e-13],
+    [0.78515625, 0.24187253642048745, -7.252318953240293e-16],
+    [0.78515625, 0.24187253642048745, -7.252318953240293e-16],
+    [0.78125, 0.2468600779316148, -8.899851356560444e-14],
+    [0.78125, 0.2468600779316148, -8.899851356560444e-14],
+    [0.77734375, 0.25187261975497677, 9.331234677945918e-14],
+    [0.7734375, 0.25691041378513546, -1.0822171646799124e-13],
+    [0.7734375, 0.25691041378513546, -1.0822171646799124e-13],
+    [0.76953125, 0.26197371574153294, 4.102651071698446e-14],
+    [0.76953125, 0.26197371574153294, 4.102651071698446e-14],
+    [0.765625, 0.2670627852489815, 6.371947269815667e-14],
+    [0.76171875, 0.2721778859158803, -6.465103064005256e-14],
+    [0.76171875, 0.2721778859158803, -6.465103064005256e-14],
+    [0.7578125, 0.27731928541629713, -6.279055732660844e-14],
+    [0.7578125, 0.27731928541629713, -6.279055732660844e-14],
+    [0.75390625, 0.28248725557477883, -1.0190482133505088e-13],
+    [0.75, 0.28768207245184385, -6.292357389008195e-14],
+    [0.75, 0.28768207245184385, -6.292357389008195e-14],
+    [0.74609375, 0.29290401643288533, 4.727452940514406e-14],
+    [0.74609375, 0.29290401643288533, 4.727452940514406e-14],
+    [0.7421875, 0.29815337231912054, -4.4204083338755686e-14],
+    [0.7421875, 0.29815337231912054, -4.4204083338755686e-14],
+    [0.73828125, 0.3034304294199046, 1.548345993498083e-14],
+    [0.73828125, 0.3034304294199046, 1.548345993498083e-14],
+    [0.734375, 0.30873548164959175, 2.1522127491642888e-14],
+    [0.734375, 0.30873548164959175, 2.1522127491642888e-14],
+    [0.73046875, 0.3140688276250785, -1.0263280755261064e-13],
+    [0.7265625, 0.3194307707663029, 5.834357420090924e-14],
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Copyright 2020 The SkyWater PDK Authors, Apache-2.0.
+    // Numeric TT cards from sky130_fd_pr__{n,p}fet_01v8__tt.pm3.spice,
+    // bins 62 and 71 at W=1.1 um and L=160 nm. Statistical offsets are zero.
+    // Retain the binning coefficients so setup is part of every comparison.
+
+    const SKY_N: &str = "
+lmin=1.5e-07 lmax=1.8e-07 wmin=1e-06 wmax=1.26e-06 level=54 version=4.5 binunit=2 mobmod=0
+capmod=2 igcmod=0 igbmod=0 geomod=0 diomod=1 rdsmod=0 rbodymod=1 rgatemod=0 permod=1 acnqsmod=0
+trnqsmod=0 fnoimod=1 tnoimod=1 tempmod=0 toxe=4.148e-09 toxm=4.148e-09 dtox=0 epsrox=3.9
+xj=1.5e-07 ngate=1e+23 ndep=1.7e+17 nsd=1e+20 rsh=1 rshg=0.1 wint=2.1859e-08 lint=1.1932e-08
+vth0=0.03188143043 lvth0=5.379559551e-08 wvth0=5.328136997e-07 pvth0=-6.54306145e-14
+k1=0.90707349 k2=-0.05039519017 lk2=-8.580291123e-09 wk2=-9.232858671e-08 pk2=1.043605365e-14
+k3=2 k3b=0.54 w0=0 dvt0=0 dvt1=0.53 dvt2=-0.032 dvt0w=-3.58 dvt1w=1670600 dvt2w=0.068
+dsub=0.45862506 minv=0 voffl=5.8197729e-09 lpe0=1.0325e-07 lpeb=-7.082e-08 vbm=-3 dvtp0=0
+dvtp1=0 phin=0 cdsc=0 cdscb=0 cdscd=0.002052 cit=0 voff=-0.20753 nfactor=31.18353774
+lnfactor=-3.852974707e-06 wnfactor=-3.501901831e-05 pnfactor=4.686303782e-12 eta0=0.00069413878
+etab=-0.043998 u0=0.02879608017 lu0=-6.881424387e-11 wu0=-2.540180833e-09 pu0=8.369752616e-17
+ua=-1.178876828e-09 lua=-4.297872073e-19 wua=2.5764227e-19 pua=5.227424441e-25
+ub=1.121291289e-18 lub=2.249622141e-25 wub=1.151282322e-24 pub=-2.736174917e-31
+uc=-4.773210041e-10 luc=7.042715317e-17 wuc=6.791025457e-16 puc=-8.565927871e-23 ud=0 up=0 lp=1
+eu=1.67 vtl=0 xn=3 vsat=215198.7049 lvsat=-0.006714338574 wvsat=-0.04656449874
+pvsat=8.166529149e-09 a0=1.5 ags=1.25 a1=0 a2=0.42385546 b0=0 b1=0 keta=0.7465502318
+lketa=-9.416686003e-08 wketa=-9.08015609e-07 pketa=1.145334569e-13 dwg=0 dwb=0 pclm=0.1824279268
+wpclm=-5.046101855e-08 pdiblc1=0.35697215 pdiblc2=0.0084061121 pdiblcb=-0.10329577
+drout=0.50332666 pscbe1=791419880 pscbe2=1e-12 pvag=0 delta=0.01 fprout=0 pdits=0 pditsl=0
+pditsd=0 lambda=0 lc=5e-09 rdsw=65.968 rsw=0 rdw=0 rdswmin=0 rdwmin=0 rswmin=0 prwb=0
+prwg=0.021507 wr=1 alpha0=1.907954345e-07 lalpha0=-2.028209293e-14 walpha0=-1.955725927e-13
+palpha0=2.466874455e-20 alpha1=0.85 beta0=9.447267864 lbeta0=5.553430207e-07
+wbeta0=5.354963848e-06 pbeta0=-6.754537199e-13 agidl=0 bgidl=2300000000 cgidl=0.5 egidl=0.8
+toxref=4.148e-09 dlcig=0 aigbacc=1 bigbacc=0 cigbacc=0 nigbacc=0 aigbinv=0.35 bigbinv=0.03
+cigbinv=0.006 eigbinv=1.1 nigbinv=0 aigc=0.43 bigc=0.054 cigc=0.075 aigsd=0.43 bigsd=0.054
+cigsd=0.075 nigc=0 poxedge=1 pigcd=1 ntox=1 vfbsdoff=0 dlc=9.87908e-09 dwc=0 xpart=0
+cgso=2.449068e-10 cgdo=2.449068e-10 cgbo=1e-13 cgdl=0 cgsl=0 clc=1e-07 cle=0.6 cf=1.4067e-12
+ckappas=0.6 vfbcv=-1 acde=0.4 moin=6.9 noff=3.4037 voffcv=-0.17287 xrcrg1=12 xrcrg2=1 rbpb=50
+rbpd=50 rbps=50 rbdb=50 rbsb=50 gbmin=1e-12 ef=0.84 noia=2.5e+42 noib=0 noic=0 em=41000000
+ntnoi=1 lintnoi=-1e-07 af=1 kf=0 tnoia=15000000 tnoib=9900000 rnoia=0.94 rnoib=0.26 xl=0 xw=0
+dmcg=0 dmdg=0 dmcgt=0 xgw=0 xgl=0 ngcon=1 jss=0.00275 jsws=6e-10 ijthsfwd=0.1 ijthsrev=0.1
+bvs=11.7 xjbvs=1 pbs=0.729 cjs=0.001339749237 mjs=0.44 pbsws=0.2 cjsws=3.67354204e-11
+mjsws=0.0009 pbswgs=0.95578 cjswgs=2.38232788e-10 mjswgs=0.8 tnom=30 kt1=0.1618855327
+lkt1=-4.829069745e-08 wkt1=-4.656490302e-07 pkt1=5.873510608e-14 kt2=-0.028878939
+at=-342125.7857 lat=0.04829069745 wat=0.4656490302 pat=-5.873510608e-08 ute=-1.3190432
+ua1=-2.3847336e-11 ub1=7.0775317e-19 uc1=1.4718625e-10 kt1l=0 prt=0 tvoff=0 njs=1.2928
+tpb=0.0012287 tcj=0.000792 tpbsw=0 tcjsw=1e-05 tpbswg=0 tcjswg=0 xtis=2 tvfbsdoff=0 ll=0 wl=0
+lln=1 wln=1 lw=0 ww=0 lwn=1 wwn=1 lwl=0 wwl=0 llc=0 wlc=0 lwc=0 wwc=0 lwlc=0 wwlc=0
+saref=1.04e-06 sbref=1.04e-06 kvth0=9.8e-09 lkvth0=0 wkvth0=2e-07 pkvth0=0 llodvth=0 wlodvth=1
+wlod=0 stk2=0 lodk2=1 lodeta0=1 ku0=-2.7e-08 lku0=0 wku0=0 pku0=0 tku0=0 llodku0=0 wlodku0=1
+kvsat=0.2 steta0=0
+";
+    const SKY_P: &str = "
+lmin=1.5e-07 lmax=1.8e-07 wmin=1e-06 wmax=1.26e-06 level=54 tnom=30 version=4.5 toxm=4.23e-09
+xj=1.5e-07 lln=1 lwn=1 wln=1 wwn=1 lint=-1.3994e-08 ll=0 lw=0 lwl=0 wint=7.3039e-09 wl=0 ww=0
+wwl=0 xl=0 xw=0 mobmod=0 binunit=2 dwg=-5.722e-09 dwb=-1.7864e-08 igcmod=0 igbmod=0 rgatemod=0
+rbodymod=1 trnqsmod=0 acnqsmod=0 fnoimod=1 tnoimod=1 permod=1 geomod=0 rdsmod=0 tempmod=0
+lintnoi=-2e-07 vfbsdoff=0 lambda=0 vtl=0 lc=5e-09 xn=3 rnoia=0.69 rnoib=0.34 tnoia=25000000
+tnoib=0 epsrox=3.9 toxe=4.23e-09 dtox=0 ndep=1.7e+17 nsd=1e+20 rshg=0.1 rsh=1
+vth0=-0.795606604232184 lvth0=-4.12748849389571e-08 wvth0=1.28815823322332e-08
+pvth0=-2.67921454611697e-15 k1=4.11830102617436 lk1=-6.21811038460751e-07
+wk1=-5.10199991329752e-06 pk1=1.06115475796693e-12 k2=-1.38668350242437 lk2=2.41632865262361e-07
+wk2=1.98275275498596e-06 pk2=-4.1238878000402e-13 k3=-15.845 dvt0=4.4955 dvt1=0.294 dvt2=0.015
+dvt0w=-4.9772 dvt1w=1147200 dvt2w=-0.00896 w0=0 k3b=2 phin=0 lpe0=0 lpeb=0 vbm=-3 dvtp0=0
+dvtp1=0 vsat=-463072.955473881 lvsat=0.117522778187102 wvsat=0.828804087634571
+pvsat=-1.72381304578939e-07 ua=-5.09677744853903e-09 lua=5.65915848821138e-16
+wua=3.95559789295204e-15 pua=-8.22716894559309e-22 ub=3.63535079134925e-18
+lub=-3.02391193148348e-25 wub=-2.74262889573271e-24 pub=5.70433898765656e-31
+uc=2.22165827457476e-12 luc=-4.14419996966135e-19 wuc=-1.98048923694266e-18
+puc=4.11917995413231e-25 rdsw=547.88 prwb=-0.32348 prwg=0.1376 wr=1 u0=-0.00491157762202928
+lu0=1.63658428161063e-09 wu0=1.01963324847634e-08 pu0=-2.12071480084097e-15 a0=-2.08228480125189
+la0=6.59173207242779e-07 wa0=5.23376113842361e-06 pa0=-1.08855951165845e-12
+keta=0.761151985656444 lketa=-1.52669256858625e-07 wketa=-5.62536765411136e-07
+pketa=1.17000896764331e-13 a1=0 a2=2.40751338627852 la2=-3.57890524904377e-07
+wa2=-3.52379661186828e-06 pa2=7.32907409709259e-13 ags=1.25 b0=0 b1=1.46100643697067e-23
+lb1=-2.60041613703535e-30 eu=1.67 rdswmin=0 rdw=0 rdwmin=0 rsw=0 rswmin=0
+voff=-0.792461582861876 lvoff=8.86704846952355e-08 wvoff=5.35435571187402e-07
+pvoff=-1.11364173580126e-13 nfactor=4.79901743330167 lnfactor=-5.1611128875755e-07
+wnfactor=-4.88741235405034e-06 pnfactor=1.01652312069422e-12 up=0 ud=0 lp=1 tvfbsdoff=0 tvoff=0
+cit=1e-05 cdsc=0.00013 cdscb=0.00078 cdscd=0 eta0=3.17607718361169 leta0=-6.16623627938668e-07
+weta0=-3.68688528515757e-06 peta0=7.66827896689352e-13 etab=0.199797492392715
+letab=-4.81184931026082e-08 wetab=-4.12450260063194e-07 petab=8.57847046900236e-14
+dsub=0.467176730191369 ldsub=-4.11170271267622e-08 wdsub=-1.76100751651244e-07
+pdsub=3.66268431344385e-14 voffl=0 minv=0 pclm=-2.99898054296121 lpclm=7.53132770381538e-07
+wpclm=4.55215461206512e-06 ppclm=-9.46793533454201e-13 pdiblc1=-2.54577407474361
+lpdiblc1=5.61155060948375e-07 wpdiblc1=3.43465214164761e-06 ppdiblc1=-7.14366429637004e-13
+pdiblc2=-0.0496171610450667 lpdiblc2=1.08012415816681e-08 wpdiblc2=6.21929459819132e-08
+ppdiblc2=-1.29353864488862e-14 pdiblcb=3.79591210725848 lpdiblcb=-8.05103267364477e-07
+wpdiblcb=-4.25269383350002e-06 ppdiblcb=8.84509285042002e-13 drout=1 pscbe1=800000000
+pscbe2=1.50686260347976e-08 lpscbe2=-1.18143172698268e-15 wpscbe2=-5.52596359163528e-15
+ppscbe2=1.14933411549704e-21 pvag=0 delta=0.01 alpha0=1e-10 alpha1=1e-10 beta0=-1.5848823221769
+lbeta0=2.15834422636934e-06 wbeta0=1.92355824372214e-05 pbeta0=-4.00077031995282e-12 fprout=0
+pdits=0 pditsl=0 pditsd=0 agidl=9.98778569869926e-09 lagidl=-2.05654077190107e-15
+wagidl=-1.4536654515994e-14 pagidl=3.02344969947256e-21 bgidl=1020475725.30667
+lbgidl=-3.64443339588342 cgidl=300 egidl=0.1 aigbacc=0.43 bigbacc=0.054 cigbacc=0.075 nigbacc=1
+aigbinv=0.35 bigbinv=0.03 cigbinv=0.006 eigbinv=1.1 nigbinv=3 aigc=0.43 bigc=0.054 cigc=0.075
+nigc=1 aigsd=0.43 bigsd=0.054 cigsd=0.075 dlcig=0 poxedge=1 pigcd=1 ntox=1 toxref=4.23e-09
+kt1=-0.212807338666664 lkt1=-8.84516102853977e-08 kt2=-0.12 at=-563008.159389326
+lat=0.129400183327067 wat=0.835426621125335 pat=-1.73758712074616e-07 ute=-0.238289841333334
+lute=4.60274143923742e-09 ua1=-1.73814038436491e-09 lua1=3.92814536263289e-16
+wua1=2.11173939929144e-15 pua1=-4.39216454179828e-22 ub1=8.54839297333334e-19
+lub1=-8.64895837737652e-26 uc1=2.28016756041765e-12 luc1=-2.7845798675616e-19
+wuc1=-4.23580031211806e-17 puc1=8.80995635316812e-24 kt1l=0 prt=0 xrcrg1=12 xrcrg2=1 rbpb=50
+rbpd=50 rbps=50 rbdb=50 rbsb=50 gbmin=1e-12 noia=1.5e+42 noib=0 noic=0 em=41000000 af=1 ef=1
+kf=0 ntnoi=1 dmcg=0 dmcgt=0 dmdg=0 xgw=0 xgl=0 ngcon=1 diomod=1 njs=1.3632 jss=2.1483e-05
+jsws=8.04e-10 xtis=5.2 bvs=12.69 xjbvs=1 ijthsrev=0.1 ijthsfwd=0.1 tpb=0.0020386 tpbsw=0.001246
+tpbswg=0 tcj=0.0012407 tcjsw=0.00037357 tcjswg=2e-12 cgdo=5.248925e-11 cgso=5.248925e-11 cgbo=0
+capmod=2 xpart=0 cgsl=9.54827175e-12 cgdl=9.54827175e-12 cf=1.2e-11 clc=1e-07 cle=0.6 dlc=-3e-09
+dwc=0 vfbcv=-0.14469 acde=0.8 moin=18.13 noff=3.9 voffcv=-0.10701 ngate=1e+23 lwc=0 llc=0 lwlc=0
+wlc=0 wwc=0 wwlc=0 ckappas=0.6 cjs=0.0007380194454 mjs=0.34629 pbs=0.6587 cjsws=9.888892e-11
+mjsws=0.29781 pbsws=0.7418 cjswgs=2.39155046e-10 mjswgs=0.9274 pbswgs=1.4338 saref=1.04e-06
+sbref=1.04e-06 wlod=0 kvth0=0 lkvth0=0 wkvth0=0 pkvth0=0 llodvth=0 wlodvth=1 stk2=0 lodk2=1
+lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
+";
+
+    type Values = Vec<(String, f64)>;
+    fn parse(s: &str) -> Values {
+        s.split_whitespace()
+            .map(|field| {
+                let (key, value) = field.split_once('=').unwrap();
+                (key.to_owned(), value.parse().unwrap())
+            })
+            .collect()
+    }
+
+    #[derive(Clone)]
+    struct Case {
+        model: Values,
+        instance: Values,
+        temp: f64,
+        input: Input,
+    }
+    impl Case {
+        fn params(&self) -> Params<f64> {
+            qualify_bsim4_soa(&self.model, &self.instance, self.temp, None).unwrap()
+        }
+        fn scalar(&self) -> Tile<Lane1> {
+            let mut tile = Tile::new(&[self.params()]);
+            tile.evaluate(&[self.input]);
+            tile
+        }
+        fn request(&self, flags: u32) -> String {
+            use std::fmt::Write;
+            let mut req = String::new();
+            let x = &self.input;
+            writeln!(
+                req,
+                "{} {} {} {}",
+                self.model.len() + self.instance.len(),
+                flags,
+                self.temp + 273.15,
+                x.gmin
+            )
+            .unwrap();
+            for (scope, list) in [&self.model, &self.instance].iter().enumerate() {
+                for (k, v) in *list {
+                    writeln!(req, "{scope} {k} {v}").unwrap();
+                }
+            }
+            for v in x.v.into_iter().chain(x.prev) {
+                writeln!(req, "{v}").unwrap();
+            }
+            req
+        }
+    }
+
+    // Intrinsic Vgs, Vds, Vbs after polarity normalization.
+    const BIASES: [[f64; 3]; 8] = [
+        [-0.25, 1.3, -0.12],
+        [0.35, 0.7, -0.08],
+        [1.35, 0.05, 0.],
+        [1.1, 1.4, -0.1],
+        [1.8, 1.75, -0.3],
+        [1.5, 0.7, -0.6],
+        [0.85, -0.6, -0.75],
+        [0.2, -0.35, -0.42],
+    ];
+    fn sky(sign: f64, body: bool, index: usize) -> Case {
+        let mut model = parse(if sign > 0. { SKY_N } else { SKY_P });
+        model.push(("type".into(), sign));
+        let mut instance = parse("w=1.1e-6 l=1.6e-7 ad=2.3e-13 as=2.1e-13 pd=2.6e-6 ps=2.5e-6");
+        let [gs, ds, bs] = BIASES[index];
+        let mut v = [ds, gs, 0., bs, ds, 0., bs, bs - 0.007, bs + 0.009];
+        if body {
+            instance.extend(parse("nrd=2.25 nrs=1.75"));
+            v[0] += 0.003;
+            v[2] -= 0.002;
+            v[3] += 0.012;
+        } else {
+            model.extend(parse("rbodymod=0 tnoimod=0"));
+        }
+        let input = Input {
+            v: v.map(|x| sign * x),
+            prev: [0.; 12],
+            limit: false,
+            init: false,
+            gmin: 1e-12,
+        };
+        Case {
+            model,
+            instance,
+            temp: 27.,
+            input,
+        }
+    }
+    fn sweep() -> Vec<Case> {
+        let mut cases = Vec::new();
+        for index in 0..BIASES.len() {
+            for sign in [1., -1.] {
+                for body in [false, true] {
+                    cases.push(sky(sign, body, index));
+                }
+            }
+        }
+        cases
+    }
+    fn values<V: SimdF64>(t: &Tile<V>, i: usize) -> Vec<f64> {
+        let mut v: Vec<_> = t
+            .current
+            .iter()
+            .chain(&t.charge)
+            .chain(t.g.iter().flatten())
+            .chain(t.c.iter().flatten())
+            .chain(&t.lr)
+            .chain(&t.lq)
+            .chain(&t.next)
+            .map(|x| x.lane(i))
+            .collect();
+        v.push(V::select(t.limited, V::one(), V::zero()).lane(i));
+        v
+    }
+
+    fn extended() -> Vec<Case> {
+        let mut cases = Vec::new();
+        for sign in [1., -1.] {
+            for body in [false, true] {
+                // High and low temperature, limiting, LOD, velocity and C-V options.
+                for index in 0..BIASES.len() {
+                    let mut c = sky(sign, body, index);
+                    c.temp = if index % 2 == 0 { -40. } else { 105. };
+                    c.input.gmin = 3e-12;
+                    if index == 0 {
+                        c.input.init = true;
+                        c.input.limit = true;
+                    }
+                    if index == 1 {
+                        c.input.limit = true;
+                        c.input.prev[11] = 0.58;
+                        c.input.v[1] = 7. * sign;
+                    }
+                    if index == 2 {
+                        c.input.limit = true;
+                        c.input.prev[11] = 0.58;
+                        c.input.v[1] = 10. * sign;
+                        c.input.prev[3] = -1.;
+                    }
+                    if index == 3 {
+                        c.input.limit = true;
+                        c.input.prev[11] = 0.58;
+                        c.input.v[3] = sign * 1.1;
+                        c.input.v[6] = sign * 1.09;
+                        c.input.v[7] = sign * 1.15;
+                    }
+                    if index == 4 {
+                        c.model.extend(parse("xpart=0.5"));
+                        c.instance.extend(parse("dtemp=3.25 nf=2 m=2 mult_i=0.8 mult_q=0.85 w=2.2e-6 sa=2.1e-7 sb=1.5e-7 sd=0.19e-6"));
+                    }
+                    if index == 5 {
+                        c.model
+                            .extend(parse("xpart=1 cvchargemod=1 minv=0.25 minvcv=-0.22"));
+                    }
+                    if index == 6 {
+                        c.input.limit = true;
+                        c.input.prev[11] = 0.4;
+                        c.input.prev[3] = -0.5;
+                        c.input.v[1] = sign * 3.;
+                        c.input.v[4] = sign * (-4.5);
+                        c.input.v[0] = sign * (-4.5);
+                    }
+                    if index == 7 {
+                        c.model.extend(parse("a1=0.02 lambda=1e-10 vtl=1.8e5 fprout=25 pdits=0.15 pditsd=0.4 dvtp0=2e-8 dvtp1=1 dvtp2=0.08 dvtp4=0.4"));
+                    }
+                    cases.push(c);
+                }
+                // Bare 4.8.3 defaults and asymmetric access/diode variants.
+                for index in 0..BIASES.len() {
+                    let mut c = sky(sign, body, index);
+                    c.model = vec![
+                        ("type".to_owned(), sign),
+                        ("rbodymod".to_owned(), f64::from(body)),
+                    ];
+                    c.instance.clear();
+                    if index == 3 {
+                        c.model.extend(parse("rsh=0.35"));
+                        c.instance.extend(parse("nrd=1.1"));
+                    }
+                    if index == 4 {
+                        c.model.extend(parse("rsh=0.35"));
+                        c.instance.extend(parse("nrs=2.1 delvto=0.01"));
+                    }
+                    if index == 5 {
+                        c.model.extend(parse("gidlmod=1 agidl=1e-8 bgidl=2e9 egidl=0.1 kgidl=1.4 jtss=1e-7 jtssws=1e-12 njts=3 njtssw=5 wpemod=1 k2we=0.002 ku0we=0.05 kvth0we=0.035"));
+                        c.instance.extend(parse("sc=1.1e-6 as=2e-12 ad=1e-12"));
+                    }
+                    if index == 6 {
+                        c.model.extend(parse("xpart=-1"));
+                    }
+                    if index == 7 {
+                        c.model
+                            .extend(parse("rdsw=0 minv=0.15 rsh=1 dmcg=0.1e-6 geomod=1"));
+                        c.instance.extend(parse("nf=2 rgeomod=1"));
+                    }
+                    cases.push(c);
+                }
+            }
+        }
+        cases.extend(cutoff_caps().map(|(c, _, _, _)| c));
+        for sign in [1., -1.] {
+            for body in [false, true] {
+                let mut c = sky(sign, body, 3);
+                c.input.v = [0.; N];
+                cases.push(c);
+            }
+        }
+        cases
+    }
+
+    // Recorded couplings that survive cancellation in deep cutoff.
+    fn cutoff_caps() -> [(Case, usize, usize, f64); 3] {
+        let case = |model: &str| {
+            let mut c = sky(1., false, 0);
+            c.temp = 56.;
+            c.model = parse(model);
+            c
+        };
+        [
+            (
+                case("rsh=0.42 rbodymod=1 rbps=22 rbpd=33 rbsb=75 rbdb=98 rbpb=50 gbmin=1e-10"),
+                BULK,
+                0,
+                5.396311220961858e-28,
+            ),
+            (
+                case("xpart=0.7 fprout=25 lambda=1e-10 vtl=1.8e5 xn=4 lc=4e-9"),
+                0,
+                2,
+                1.9822150667904854e-27,
+            ),
+            (
+                case("rbodymod=1 rsh=0.5 tnoimod=1"),
+                BULK,
+                DRAIN,
+                5.396311220961858e-28,
+            ),
+        ]
+    }
+
+    #[test]
+    fn small_cutoff_capacitances_match_recorded_osdi() {
+        for (c, i, j, expected) in cutoff_caps() {
+            let actual = c.scalar().c[i][j].0;
+            assert!(
+                (actual - expected).abs() <= 1e-9 * expected,
+                "C[{i}][{j}] {actual:e} vs {expected:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn exp_log_accuracy_and_identical_rounding() {
+        fn check(x: [f64; 8], logarithm: bool, peak: &mut f64) {
+            let wide = if logarithm {
+                Lane8(x).log()
+            } else {
+                Lane8(x).exp()
+            };
+            for start in [0, 4] {
+                let v = Lane4::pack(|i| x[start + i]);
+                let narrow = if logarithm { v.log() } else { v.exp() };
+                for j in 0..4 {
+                    let t = x[start + j];
+                    let (scalar, reference) = if logarithm {
+                        (log64(t), t.ln())
+                    } else {
+                        (exp64(t), t.exp())
+                    };
+                    assert_eq!(scalar.to_bits(), wide.lane(start + j).to_bits(), "{t}");
+                    assert_eq!(scalar.to_bits(), narrow.lane(j).to_bits(), "{t}");
+                    if scalar != reference {
+                        let rel = ((scalar - reference) / reference).abs();
+                        assert!(rel < 1e-14, "x={t}, result={scalar}, reference={reference}");
+                        *peak = peak.max(rel);
+                    }
+                }
+            }
+        }
+        let mut peaks = [0.; 2];
+        for start in (0..10000).step_by(8) {
+            let f = |i: usize| (start + i) as f64 / 9999.;
+            check(from_fn(|i| 1400. * f(i) - 700.), false, &mut peaks[0]);
+            check(
+                from_fn(|i| {
+                    // Uniform in the ordered encoding, covering every binary exponent.
+                    let lo = 1e-300f64.to_bits();
+                    let span = 1e300f64.to_bits() - lo;
+                    let delta = span as u128 * (start + i) as u128 / 9999;
+                    f64::from_bits(lo + delta as u64)
+                }),
+                true,
+                &mut peaks[1],
+            );
+        }
+        check(
+            [
+                f64::from_bits(1),
+                f64::MIN_POSITIVE,
+                1. - f64::EPSILON / 2.,
+                1.,
+                1. + f64::EPSILON,
+                2.,
+                f64::MAX,
+                f64::INFINITY,
+            ],
+            true,
+            &mut peaks[1],
+        );
+        check(
+            [
+                f64::NEG_INFINITY,
+                -746.,
+                -0.,
+                0.,
+                700.5,
+                709.,
+                710.,
+                f64::INFINITY,
+            ],
+            false,
+            &mut peaks[0],
+        );
+        assert!(log64(-1.).is_nan() && log64(f64::NAN).is_nan() && exp64(f64::NAN).is_nan());
+        assert_eq!(log64(-0.), f64::NEG_INFINITY);
+        eprintln!("maximum relative exp/log errors {peaks:?}");
+    }
+
+    #[test]
+    fn qualification_fails_closed() {
+        for s in [
+            "mobMod=1",
+            "capmod=1",
+            "rdsMod=1",
+            "rgatemod=1",
+            "diomod=2",
+            "igcMod=1",
+            "igbmod=1",
+            "trnqsmod=1",
+            "acnqsmod=1",
+            "mtrlmod=1",
+            "rbodymod=2",
+            "rbodymod=0.5",
+            "type=0",
+            "tnoimod=3",
+            "fnoimod=2",
+            "tnom=-274",
+            "toxe=NaN",
+        ] {
+            assert!(
+                qualify_bsim4_soa(&parse(s), &[], 27., None).is_none(),
+                "{s}"
+            );
+        }
+        for s in ["rbodyMod=2", "rgatemod=1", "trnqsmod=1", "nf=0", "l=-1"] {
+            assert!(
+                qualify_bsim4_soa(&[], &parse(s), 27., None).is_none(),
+                "{s}"
+            );
+        }
+        assert!(qualify_bsim4_soa(&parse("rgateMod=1"), &parse("rgateMod=0"), 27., None).is_none());
+        assert!(qualify_bsim4_soa(&[], &[], f64::NAN, None).is_none());
+        assert!(qualify_bsim4_soa(&[], &parse("rbodyMod=1"), 27., Some(25.)).is_some());
+    }
+
+    fn batch<V: SimdF64>(cases: &[Case]) -> Tile<V> {
+        let params: Vec<_> = cases.iter().map(Case::params).collect();
+        let mut t = Tile::<V>::new(&params);
+        t.evaluate(&cases.iter().map(|c| c.input).collect::<Vec<_>>());
+        t
+    }
+
+    fn width<V: SimdF64>(cases: &[Case]) {
+        for (group_index, group) in cases.chunks(V::WIDTH).enumerate() {
+            let tile = batch::<V>(group);
+            assert_eq!(tile.count, group.len());
+            for i in 0..V::WIDTH {
+                let case = group.get(i).unwrap_or(&group[0]);
+                let expected = values(&case.scalar(), 0);
+                for (slot, (a, b)) in values(&tile, i).into_iter().zip(expected).enumerate() {
+                    assert!(
+                        a.is_finite() && a.to_bits() == b.to_bits(),
+                        "width {} group {group_index} lane {i} slot {slot} {a:e} vs {b:e}",
+                        V::WIDTH
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_tiles_and_padded_tails_are_bit_exact() {
+        assert_eq!(std::mem::align_of::<Tile<Lane8>>(), 64);
+        assert_eq!(std::mem::size_of::<Lane8>(), 64);
+        let mut cases = sweep();
+        cases.extend(extended());
+        width::<Lane4>(&cases);
+        width::<Lane8>(&cases);
+        for n in 1..8 {
+            width::<Lane4>(&cases[..n]);
+            width::<Lane8>(&cases[..n]);
+        }
+    }
+
+    fn parity(case: usize, actual: &[f64], expected: &[f64], peak: &mut [f64; 5]) {
+        assert_eq!(actual.len(), 211);
+        assert_eq!(expected.len(), 211);
+        for (slot, (&x, &y)) in actual.iter().zip(expected).enumerate() {
+            let rel = if x == y { 0. } else { ((x - y) / y).abs() };
+            assert!(
+                x.is_finite() && y.is_finite() && rel <= 1e-9,
+                "case {case}, slot {slot}, Rust {x:e}, OSDI {y:e}, relative error {rel:e}"
+            );
+            let k = match slot {
+                0..9 => 0,
+                9..18 => 1,
+                18..99 => 2,
+                99..180 => 3,
+                _ => 4,
+            };
+            peak[k] = peak[k].max(rel);
+        }
+    }
+
+    #[test]
+    fn sky130_osdi_golden_current_charge_and_jacobians() {
+        let cases = sweep();
+        assert_eq!(cases.len(), GOLDEN.len());
+        let mut peak = [0.; 5];
+        for (i, c) in cases.iter().enumerate() {
+            let mut expected = [0.; 211];
+            for field in GOLDEN[i].split_whitespace() {
+                let (index, x) = field.split_once('=').unwrap();
+                expected[index.parse::<usize>().unwrap()] = x.parse().unwrap();
+            }
+            parity(i, &values(&c.scalar(), 0), &expected, &mut peak);
+        }
+        eprintln!("max relative I Q G C state {peak:?}");
+    }
+
+    #[test]
+    fn kcl_charge_and_common_mode_invariance() {
+        fn conserved(v: &[f64], roundoff: f64) {
+            let sum = v.iter().sum::<f64>();
+            let norm = v.iter().map(|v| v.abs()).sum::<f64>();
+            assert!(sum.abs() <= 1e-12 * norm + roundoff, "unbalanced {v:?}");
+        }
+        for case in sweep().into_iter().chain(extended()) {
+            let t = case.scalar();
+            for vector in [t.current, t.charge, t.lr, t.lq] {
+                conserved(&vector.map(|x| x.0), 0.);
+            }
+            for matrix in [t.g, t.c] {
+                // With xpart < 0 a whole row can vanish by cancellation of
+                // capacitances that have already been rounded during stamping.
+                let roundoff = 2.
+                    * f64::EPSILON
+                    * matrix
+                        .iter()
+                        .flatten()
+                        .map(|x| x.0.abs())
+                        .fold(0., f64::max);
+                for i in 0..N {
+                    conserved(&matrix[i].map(|x| x.0), roundoff);
+                    conserved(&matrix.map(|row| row[i].0), roundoff);
+                }
+            }
+        }
+    }
+
+    // Five-point central difference in physical node coordinates. Across the
+    // sweep, compare with the infinity norm of each row. This is important for
+    // e.g. a femtoampere junction term on a milliampere access resistor.
+    // Also check every nonzero entry individually at well-conditioned biases.
+    fn differences(c: &Case, h: f64, entrywise: bool, peaks: &mut [f64; 2]) {
+        let mut t = Tile::<Lane1>::new(&[c.params()]);
+        t.evaluate(&[c.input]);
+        let matrices = [t.g, t.c];
+        for j in 0..N {
+            let [mm, m, p, pp] = [-2., -1., 1., 2.].map(|delta| {
+                let mut input = c.input;
+                input.v[j] += h * delta;
+                t.evaluate(&[input]);
+                [t.current, t.charge]
+            });
+            for (k, matrix) in matrices.iter().enumerate() {
+                for (i, row) in matrix.iter().enumerate() {
+                    let der = row[j].0;
+                    let norm = if entrywise && der != 0. {
+                        der.abs()
+                    } else {
+                        row.iter().map(|x| x.0.abs()).fold(0., f64::max)
+                    };
+                    let fd = (8. * (p[k][i].0 - m[k][i].0) - (pp[k][i].0 - mm[k][i].0)) / (12. * h);
+                    let error = if fd == der {
+                        0.
+                    } else {
+                        (fd - der).abs() / norm
+                    };
+                    assert!(
+                        error < 1e-7,
+                        "block {k}, [{i},{j}] analytic {der:e} numeric {fd:e}, error {error:e}"
+                    );
+                    peaks[k] = peaks[k].max(error);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn analytic_g_c_match_finite_differences() {
+        let mut row = [0.; 2];
+        let mut entry = [0.; 2];
+        for c in sweep() {
+            differences(&c, 1e-4, false, &mut row);
+        }
+        for index in [3, 4] {
+            for sign in [1., -1.] {
+                for body in [false, true] {
+                    let mut c = sky(sign, body, index);
+                    let v = &mut c.input.v;
+                    v[0] = v[4];
+                    v[2] = v[5];
+                    v[3] = v[6];
+                    v[7] = v[6];
+                    v[8] = v[6];
+                    if body {
+                        c.input.gmin = 1e-5;
+                    }
+                    differences(&c, 2.5e-4, true, &mut entry);
+                }
+            }
+        }
+        eprintln!("maximum G C differences by row {row:?}, by entry {entry:?}");
+    }
+
+    fn schur<V: SimdF64>(cases: &[Case]) {
+        for group in cases.chunks(V::WIDTH) {
+            let t = batch::<V>(group);
+            for alpha in [0., 1.5e12] {
+                let rhs = from_fn(|i| V::splat(1e-4 * (i as f64 - 3.5)));
+                let s = t.schur5(V::splat(alpha), rhs);
+                let valid = V::select(s.valid, V::one(), V::zero());
+                for (lane, c) in group.iter().enumerate() {
+                    let full = c.params().body == 1.;
+                    assert_eq!(valid.lane(lane), f64::from(full));
+                    if !full {
+                        continue;
+                    }
+                    let mut x = [0.25, -0.65, -0.15, 0.1, 0., 0., 0., 0., 0.];
+                    let affine = |r: [V; 5]| {
+                        r[4].lane(lane) - (0..4).map(|j| r[j].lane(lane) * x[j]).sum::<f64>()
+                    };
+                    let private = s.private.map(affine);
+                    let residual = s.boundary.map(affine);
+                    x[4..].copy_from_slice(&private);
+                    for (i, b) in rhs.iter().enumerate() {
+                        let ax = (0..N)
+                            .map(|j| x[j] * (t.g[i][j].lane(lane) + alpha * t.c[i][j].lane(lane)))
+                            .sum::<f64>();
+                        let condensed = residual.get(i).copied().unwrap_or(0.);
+                        assert!((b.lane(lane) - ax - condensed).abs() < 2e-15, "row {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn schur_five_reproduces_full_dc_and_transient_systems() {
+        let cases = sweep();
+        schur::<Lane1>(&cases);
+        schur::<Lane4>(&cases);
+        schur::<Lane8>(&cases);
+    }
+
+    // Run the descriptor in a separate process. The fixture uses the public
+    // OSDI 0.4 callbacks directly, so the two implementations share neither
+    // parameter setup nor node mapping, limiting, or assembly code.
+    #[test]
+    fn live_bsim4_ecl_dc_and_transient_when_installed() {
+        use std::{fs, process::Command};
+        use zams_osdi::abi;
+        let lib = crate::osdi_dir::osdi_dir().join("osdi/bsim4_ecl.osdi");
+        if !lib.is_file() {
+            eprintln!("{} unavailable, using recorded vectors", lib.display());
+            return;
+        }
+        let lib = lib.canonicalize().unwrap();
+        let dir = (0..)
+            .find_map(|i| {
+                let path =
+                    std::env::temp_dir().join(format!("bsim4-soa-{}-{i}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => Some(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("{} {e}", path.display()),
+                }
+            })
+            .unwrap();
+        let source = dir.join("host.c");
+        let exe = dir.join(format!("host{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&source, HOST).unwrap();
+        let libraries: &[&str] = if cfg!(any(windows, target_os = "macos")) {
+            &[]
+        } else {
+            &["-ldl"]
+        };
+        crate::native::compile(&source, &exe, libraries);
+
+        let cases: Vec<_> = sweep().into_iter().chain(extended()).collect();
+        let mut peak = [0.; 5];
+        for mode in [abi::ANALYSIS_DC | abi::ANALYSIS_STATIC, abi::ANALYSIS_TRAN] {
+            let mut requests = String::new();
+            for c in &cases {
+                let mut flags = mode;
+                if c.input.limit {
+                    flags |= abi::ENABLE_LIM;
+                }
+                if c.input.init {
+                    flags |= abi::INIT_LIM;
+                }
+                requests.push_str(&c.request(flags));
+            }
+            let input = dir.join("input");
+            fs::write(&input, requests).unwrap();
+            let result = Command::new(&exe)
+                .arg(&lib)
+                .current_dir(&dir)
+                .stdin(fs::File::open(&input).unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let out = String::from_utf8(result.stdout).unwrap();
+            assert_eq!(out.lines().count(), cases.len());
+            for (i, (c, line)) in cases.iter().zip(out.lines()).enumerate() {
+                let expected: Vec<_> = line
+                    .split_whitespace()
+                    .map(|t| t.parse().unwrap())
+                    .collect();
+                parity(i, &values(&c.scalar(), 0), &expected, &mut peak);
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        eprintln!(
+            "{} DC and TRAN cases each, max relative I Q G C state {peak:?}",
+            cases.len()
+        );
+    }
+
+    const HOST: &str = r#"
+#include "osdi_0_4.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+int main(int argc, char **argv) {
+    assert(argc==2);
+#ifdef _WIN32
+    HMODULE h=LoadLibraryA(argv[1]);
+    assert(h);
+    OsdiDescriptor *d=(void*)GetProcAddress(h,"OSDI_DESCRIPTORS");
+#else
+    void *h=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);
+    if (!h) { fprintf(stderr,"%s",dlerror()); return 1; }
+    OsdiDescriptor *d=dlsym(h,"OSDI_DESCRIPTORS");
+#endif
+    assert(d);
+    assert(!strcmp(d->name,"bsim4_ecl") && d->num_nodes==11 && d->num_states==12);
+    int count, flags;
+    double temp, gmin;
+    while(scanf("%d%d%lf%lf",&count,&flags,&temp,&gmin)==4) {
+        void *m=calloc(1,d->model_size);
+        unsigned char *x=calloc(1,d->instance_size);
+        assert(x && m);
+        for(int i=0;i<count;i++) {
+            char key[64]; double v; unsigned scope,j=0;
+            assert(scanf("%u%63s%lf",&scope,key,&v)==3);
+            while(j<d->num_params && strcmp(key,d->param_opvar[j].name[0])) j++;
+            if(j==d->num_params) { fprintf(stderr,"unknown %s\n",key); return 1; }
+            void *slot=d->access(x,m,j,ACCESS_FLAG_SET|(scope?ACCESS_FLAG_INSTANCE:0));
+            assert(slot);
+            if((d->param_opvar[j].flags&PARA_TY_MASK)==PARA_TY_REAL) *(double*)slot=v;
+            else *(int*)slot=(int)v;
+        }
+        double volts[9],prev[12],next[12];
+        for(int i=0;i<9;i++) assert(scanf("%lf",volts+i)==1);
+        for(int i=0;i<12;i++) assert(scanf("%lf",prev+i)==1);
+        OsdiSimInfo sim={.prev_solve=volts,.prev_state=prev,.next_state=next,
+            .flags=flags|CALC_RESIST_RESIDUAL|CALC_REACT_RESIDUAL|CALC_RESIST_JACOBIAN|
+                   CALC_REACT_JACOBIAN|CALC_RESIST_LIM_RHS|CALC_REACT_LIM_RHS};
+        char *names[]={"gmin",NULL};
+        sim.paras.names=names;
+        sim.paras.vals=&gmin;
+        OsdiInitInfo info;
+        d->setup_model(NULL,m,&sim.paras,&info);
+        assert(!info.flags && !info.num_errors);
+        d->setup_instance(NULL,x,m,temp,4,&sim.paras,&info);
+        assert(!info.flags && !info.num_errors);
+        uint32_t *map=(void*)(x+d->node_mapping_offset);
+        const int rows[]={0,1,2,3,4,5,1,1,6,7,8};
+        for(int i=0;i<11;i++) map[i]=rows[i];
+        for(int i=0;i<7;i++) if(x[d->collapsed_offset+i]) {
+            OsdiNodePair p=d->collapsible[i];
+            map[p.node_1]=map[p.node_2];
+        }
+        for(int i=0;i<12;i++) ((uint32_t*)(x+d->state_idx_off))[i]=i;
+        double out[198]={0};
+        for(unsigned j=0;j<d->num_jacobian_entries;j++) {
+            OsdiJacobianEntry e=d->jacobian_entries[j];
+            int k=9*map[e.nodes.node_1]+map[e.nodes.node_2];
+            ((double**)(x+d->jacobian_ptr_resist_offset))[j]=out+18+k;
+            *(double**)(x+e.react_ptr_off)=out+99+k;
+        }
+        uint32_t ret=d->eval(NULL,x,m,&sim);
+        assert(!(ret&~EVAL_RET_FLAG_LIM));
+        d->load_residual_resist(x,m,out);
+        d->load_residual_react(x,m,out+9);
+        d->load_jacobian_resist(x,m);
+        d->load_jacobian_react(x,m,1.);
+        d->load_limit_rhs_resist(x,m,out+180);
+        d->load_limit_rhs_react(x,m,out+189);
+        for(int j=0;j<198;j++) printf("%.17g ",out[j]);
+        for(int j=0;j<12;j++) printf("%.17g ",next[j]);
+        printf("%u\n",ret);
+        free(x); free(m);
+    }
+    return 0;
+}
+
+"#;
+    // Recordings from bsim4_ecl, built with the pinned 4.8.3 inputs.
+    // Each case lists the nonzero slots in values() order. Omitted entries
+    // must equal zero exactly, including all inactive private rows.
+    const GOLDEN: [&str; 32] = [
+        // Bias 0, NMOS then PMOS, each with and without the body network (off first).
+        "
+0=1.4210893016335542e-12 2=1.2092283819838252e-13 3=-1.5420121398319365e-12
+9=1.0814880661134084e-15 10=-1.471449594420485e-17 11=1.363843757564382e-16
+12=-1.2031579459256419e-15 18=1.000036935562592e-12 19=8.358335116386218e-16
+20=-1.0964741961121993e-15 21=-9.997762948781185e-13 36=-3.692877103061193e-17
+37=-8.358159978841859e-16 38=1.0019061580843131e-12 39=-1.0010334133153981e-12
+45=-1.0000000067915614e-12 46=-1.7513754435944124e-20 47=-1.0008096838882007e-12
+48=2.0008097081935165e-12 99=6.437441482333418e-16 100=-2.7122906927940277e-16
+101=3.7264526764757583e-19 102=-3.728877242215866e-16 108=-2.709332577210896e-16
+109=1.020484657615098e-15 110=-2.720638037532481e-16 111=-4.7748759614076035e-16
+117=-1.0612919344185649e-20 118=-2.713710194799947e-16 119=8.23866157211672e-16
+120=-5.524845248123332e-16 126=-3.7280027759290806e-16 127=-4.778845688557007e-16
+128=-5.521749987260715e-16 129=1.4028598451746803e-15 198=-1.42 199=-0.12 200=-0.25 201=1.3
+202=-0.12 203=-1.42 204=-0.12 205=-0.25 206=-0.25 208=1.3 209=0.7762751437942506
+",
+        "
+0=0.0013333333333332852 2=-0.0011428571428571427 3=0.0006800000000340001
+4=-0.0013333333319211957 5=0.0011428571429850708 6=-0.0002800000000139997
+7=-0.0005200000001539581 8=0.00011999999859394046 10=-1.471449594420485e-17
+13=1.0781294918184273e-15 14=1.402432769465729e-16 15=-4.728972908653352e-16
+16=-7.256042237654539e-17 17=-6.5820055957891475e-16 18=0.4444444444444444
+22=-0.4444444444444444 38=0.5714285714285714 41=-0.5714285714285714 48=0.060000000003
+51=-0.020000000001 52=-0.020000000001 53=-0.020000000001 54=-0.4444444444444444
+55=8.358335116386218e-16 58=0.44444444444544445 59=-1.0964741961121993e-15
+60=2.2370512188154595e-16 62=-1e-12 64=-8.358159978841859e-16 65=-0.5714285714285714
+67=-3.692877103061193e-17 68=0.5714285714295732 69=-2.2370040760527964e-16
+70=-1.0006567688995642e-12 73=-1.7513754435944124e-20 75=-0.020000000001
+76=-6.791561419585813e-21 77=2.901959212186002e-20 78=0.060000000003 79=-0.020000000001
+80=-0.020000000001 84=-0.020000000001 86=-1.0006567688995642e-12 87=-0.020000000001
+88=0.040000000003000656 93=-0.020000000001 94=-1e-12 96=-0.020000000001 98=0.040000000003
+109=1.020484657615098e-15 112=-2.709332577210896e-16 113=-2.720638037532481e-16
+114=-4.7748759614076035e-16 136=-2.7122906927940277e-16 139=6.444820722822555e-16
+140=3.7264526764757583e-19 141=-8.136799815468272e-20 143=-3.735442802723455e-16
+145=-2.713710194799947e-16 148=-1.0612919344185649e-20 149=8.216885716791213e-16
+150=-1.220063522267331e-19 151=-5.501849329275557e-16 154=-4.778845688557007e-16
+157=6.078630523908006e-21 158=1.8751973403501523e-19 159=4.776909704911417e-16
+167=-5.501849329275557e-16 169=5.501849329275557e-16 175=-3.735442802723455e-16
+179=3.735442802723455e-16 198=-1.42 199=-0.12 200=-0.25 201=1.3 202=-0.111 203=-1.411 204=-0.127
+205=-0.25 206=-0.25 207=-0.002 208=1.303 209=0.7762751437942506
+",
+        "
+0=-1.515037060383739e-12 2=-1.1460029854384305e-13 3=1.6296373589275818e-12
+9=-7.49919296041361e-16 10=-7.606654108732689e-16 11=-8.393196701604141e-17
+12=1.5945166739306712e-15 18=1.7918406246351846e-12 19=-4.211398753503749e-13
+20=-2.3825418356141517e-13 21=-1.1324465657233945e-12 36=-1.4817834260174277e-14
+37=-1.7161630823271623e-13 38=1.2389875991446007e-12 39=-1.05255345665171e-12
+45=-1.7770227903750102e-12 46=5.927561835830911e-13 47=-1.0007334155831853e-12
+48=2.1850000223751048e-12 99=4.346766683332144e-16 100=-7.514247720164767e-17
+101=1.4927520894748663e-18 102=-3.610269432210416e-16 108=-7.40002948678505e-17
+109=7.824118406801756e-16 110=-8.081351474037695e-17 111=-6.275980310719481e-16
+117=-1.2936852620209194e-19 118=-7.936055261554064e-17 119=6.023111280959586e-16
+120=-5.228212069542159e-16 126=-3.6054700493916177e-16 127=-6.279088108629872e-16
+128=-5.229903654450565e-16 129=1.5114461812472053e-15 198=-1.42 199=-0.12 200=-0.25 201=1.3
+202=-0.12 203=-1.42 204=-0.12 205=-0.25 206=-0.25 208=1.3 209=0.6794650684594763
+",
+        "
+0=-0.0013333333333332852 2=0.0011428571428571427 3=-0.0006800000000340001
+4=0.0013333333318272479 5=-0.0011428571429787475 6=0.0002800000001020516 7=0.0005200000001537568
+8=-0.00011999999859416632 10=-7.606654108732689e-16 13=-7.466703627039033e-16
+14=-8.75813800903148e-17 15=8.97295957847805e-16 16=6.826945788831727e-17
+17=6.293517379313647e-16 18=0.4444444444444444 22=-0.4444444444444444 38=0.5714285714285714
+41=-0.5714285714285714 48=0.060000000003 51=-0.020000000001 52=-0.020000000001
+53=-0.020000000001 54=-0.4444444444444444 55=-4.211398753503749e-13 58=0.44444444444623626
+59=-2.3825418356141517e-13 60=-1.3244656572339445e-13 62=-1e-12 64=-1.7161630823271623e-13
+65=-0.5714285714285714 67=-1.4817834260174277e-14 68=0.5714285714298103
+69=-5.1819729349132815e-14 70=-1.0006016051110074e-12 73=5.927561835830911e-13
+75=-0.020000000001 76=-7.770227903750103e-13 77=3.1171939182802327e-19 78=0.06000000000318427
+79=-0.020000000001 80=-0.020000000001 84=-0.020000000001 86=-1.0006016051110074e-12
+87=-0.020000000001 88=0.0400000000030006 93=-0.020000000001 94=-1e-12 96=-0.020000000001
+98=0.040000000003 109=7.824118406801756e-16 112=-7.40002948678505e-17 113=-8.081351474037695e-17
+114=-6.275980310719481e-16 136=-7.514247720164767e-17 139=4.353888083571872e-16
+140=1.4927520894748663e-18 141=-3.9007025687045254e-19 143=-3.613490129881439e-16
+145=-7.936055261554064e-17 148=-1.2936852620209194e-19 149=6.005308476256844e-16
+150=-5.848864841209097e-19 151=-5.204560399998208e-16 154=-6.279088108629872e-16
+157=8.986802500933361e-20 158=-7.540449749614797e-19 159=6.285729878129394e-16
+167=-5.204560399998208e-16 169=5.204560399998208e-16 175=-3.613490129881439e-16
+179=3.613490129881439e-16 198=-1.42 199=-0.12 200=-0.25 201=1.3 202=-0.111 203=-1.411 204=-0.127
+205=-0.25 206=-0.25 207=-0.002 208=1.303 209=0.6794650684594763
+",
+        // Bias 1, NMOS then PMOS, each with and without the body network (off first).
+        "
+0=3.9380587891035225e-10 2=-3.929439290727579e-10 3=-8.619498375944471e-13
+9=4.942503741725984e-16 10=7.150380117649948e-16 11=-5.395468173402332e-17
+12=-1.15533370420357e-15 18=4.537944562307984e-10 19=1.098191624411239e-08
+20=-1.3872781385309806e-08 21=2.437070684966617e-09 36=-4.527944499678906e-10
+37=-1.098191623908343e-08 38=1.3873784051210151e-08 39=-2.439073362158831e-09
+45=-1.0000062629077992e-12 46=-5.028960424801529e-18 47=-1.0026659003458276e-12
+48=2.0026771922140515e-12 99=7.117507353956142e-16 100=-2.992733238153164e-16
+101=3.5482566332772247e-17 102=-4.4795997791307e-16 108=-2.705104688585348e-16
+109=9.66509485862877e-16 110=-3.2893002207320944e-16 111=-3.6706899493113284e-16
+117=-4.0796019304445913e-19 118=-3.1338364485984955e-16 119=8.894355243877746e-16
+120=-5.756439193348806e-16 126=-4.4083230634403497e-16 127=-3.538525171877111e-16
+128=-5.959880686473374e-16 129=1.3906728921790835e-15 198=-0.7799999999999999 199=-0.08 200=0.35
+201=0.7 202=-0.08 203=-0.7799999999999999 204=-0.08 205=0.35 206=0.35 208=0.7
+209=0.769241494541277
+",
+        "
+0=0.0013333333333333344 2=-0.0011428571428571427 3=0.0006800000000340001
+4=-0.0013333329395364554 5=0.0011428567499202306 6=-0.00028000000001399984
+7=-0.0005200000001139074 8=0.00011999999923394046 10=7.150380117649948e-16
+13=4.902750967402162e-16 14=-5.000565045661551e-17 15=-7.059085951499601e-16
+16=-5.029995488261892e-17 17=-3.990989080160164e-16 18=0.4444444444444444 22=-0.4444444444444444
+38=0.5714285714285714 41=-0.5714285714285714 48=0.060000000003 51=-0.020000000001
+52=-0.020000000001 53=-0.020000000001 54=-0.4444444444444444 55=1.098191624411239e-08
+58=0.44444444489823887 59=-1.3872781385309806e-08 60=2.4380706849666192e-09
+62=-1.0000000000030676e-12 64=-1.098191623908343e-08 65=-0.5714285714285714
+67=-4.527944499678906e-10 68=0.571428585302355 69=-2.4380706838216325e-09
+70=-1.0021724348933596e-12 73=-5.028960424801529e-18 75=-0.020000000001 76=-6.26290545569477e-18
+77=1.2436852629759165e-17 78=0.060000000003 79=-0.020000000001 80=-0.020000000001
+84=-0.020000000001 86=-1.0021724348933596e-12 87=-0.020000000001 88=0.040000000003002176
+93=-0.020000000001 94=-1.0000000000030676e-12 96=-0.020000000001 98=0.040000000003
+109=9.66509485862877e-16 112=-2.705104688585348e-16 113=-3.2893002207320944e-16
+114=-3.6706899493113284e-16 136=-2.992733238153164e-16 139=7.130162580125656e-16
+140=3.5482566332772247e-17 141=-6.894297331600139e-18 143=-4.423312031984213e-16
+145=-3.1338364485984955e-16 148=-4.0796019304445913e-19 149=8.871037615811809e-16
+150=-1.0328336513819557e-17 151=-5.629838200144673e-16 154=-3.538525171877111e-16
+157=2.333742374349484e-19 158=-3.067248582627649e-17 159=3.8429162877655265e-16
+167=-5.629838200144673e-16 169=5.629838200144673e-16 175=-4.423312031984213e-16
+179=4.423312031984213e-16 198=-0.7799999999999999 199=-0.08 200=0.35 201=0.7
+202=-0.07100000000000001 203=-0.7709999999999999 204=-0.08700000000000001 205=0.35 206=0.35
+207=-0.002 208=0.703 209=0.769241494541277
+",
+        "
+0=-3.0500497714438577e-09 2=3.0491882351940628e-09 3=8.615362497926367e-13
+9=-4.030553804817507e-16 10=-1.2349289692805099e-15 11=-4.301468448143827e-18
+12=1.6422858182104044e-15 18=4.205543148364649e-09 19=4.6185803627916735e-08
+20=-6.311603142584478e-08 21=1.2724684649563395e-08 36=-4.204543033980899e-09
+37=-4.6185803547725035e-08 38=6.3117033490081e-08 39=-1.2726686908375078e-08
+45=-1.0001143837496998e-12 46=-8.019170211685175e-17 47=-1.0020642362293016e-12
+48=2.0022588116811184e-12 99=4.979441755327444e-16 100=-1.2433318087023566e-16
+101=6.588463741721328e-17 102=-4.39495632079722e-16 108=-7.060692340402943e-17
+109=7.751511443810885e-16 110=-1.901024946548671e-16 111=-5.14441726322192e-16
+117=-5.983813816323195e-18 118=-1.520497186227859e-16 119=7.127942725622452e-16
+120=-5.547607401231361e-16 126=-4.2135343831239174e-16 127=-4.987682448880669e-16
+128=-5.885764153245914e-16 129=1.50869809852505e-15 198=-0.7799999999999999 199=-0.08 200=0.35
+201=0.7 202=-0.08 203=-0.7799999999999999 204=-0.08 205=0.35 206=0.35 208=0.7
+209=0.7210522865919603
+",
+        "
+0=-0.0013333333333333344 2=0.0011428571428571427 3=-0.0006800000000340001
+4=0.0013333302832925628 5=-0.0011428540936759218 6=0.000280000000014005 7=0.000520000000113712
+8=-0.00011999999923416632 10=-1.2349289692805099e-15 13=-3.9922691897190297e-16
+14=-8.024153730952852e-18 15=1.2158520103321908e-15 16=4.72448892354117e-17
+17=3.7908314241576323e-16 18=0.4444444444444444 22=-0.4444444444444444 38=0.5714285714285714
+41=-0.5714285714285714 48=0.060000000003 51=-0.020000000001 52=-0.020000000001
+53=-0.020000000001 54=-0.4444444444444444 55=4.6185803627916735e-08 58=0.44444444864998756
+59=-6.311603142584478e-08 60=1.2725684649563401e-08 62=-1.0000000000075298e-12
+64=-4.6185803547725035e-08 65=-0.5714285714285714 67=-4.204543033980899e-09
+68=0.5714286345456044 69=-1.2725684626780551e-08 70=-1.0018707480603165e-12
+73=-8.019170211685175e-17 75=-0.020000000001 76=-1.143837438664271e-16 77=2.173582967147427e-16
+78=0.06000000000299998 79=-0.020000000001 80=-0.020000000001 84=-0.020000000001
+86=-1.0018707480603165e-12 87=-0.020000000001 88=0.04000000000300187 93=-0.020000000001
+94=-1.0000000000075298e-12 96=-0.020000000001 98=0.040000000003 109=7.751511443810885e-16
+112=-7.060692340402943e-17 113=-1.901024946548671e-16 114=-5.14441726322192e-16
+136=-1.2433318087023566e-16 139=4.991008722993203e-16 140=6.588463741721328e-17
+141=-1.4688601376322685e-17 143=-4.259637274699752e-16 145=-1.520497186227859e-16
+148=-5.983813816323195e-18 149=7.109092568734276e-16 150=-2.200444611472056e-17
+151=-5.308712783195979e-16 154=-4.987682448880669e-16 157=3.453592391007568e-18
+158=-5.582012131617573e-17 159=5.511347738132351e-16 167=-5.308712783195979e-16
+169=5.308712783195979e-16 175=-4.259637274699752e-16 179=4.259637274699752e-16
+198=-0.7799999999999999 199=-0.08 200=0.35 201=0.7 202=-0.07100000000000001
+203=-0.7709999999999999 204=-0.08700000000000001 205=0.35 206=0.35 207=-0.002 208=0.703
+209=0.7210522865919603
+",
+        // Bias 2, NMOS then PMOS, each with and without the body network (off first).
+        "
+0=4.6547135304181745e-05 2=-4.654713525335987e-05 3=-5.0821876378443916e-14
+9=-7.173522992054554e-16 10=2.325878943067292e-15 11=-7.813644470117349e-16
+12=-8.271621968501018e-16 18=0.0008656222270019892 19=6.909311277244905e-05
+20=-0.0009512376336828592 21=1.652229390842089e-05 36=-0.000865622225994887
+37=-6.909311277244905e-05 38=0.0009512376347121636 39=-1.6522295944827552e-05
+45=-1.0071022139091897e-12 46=-8.820445725423018e-23 47=-1.0293044467489562e-12
+48=2.0364066607463507e-12 99=1.6279279839981245e-15 100=-8.60213290710826e-16
+101=-3.9410554908181775e-17 102=-7.283041383791167e-16 108=-8.1573876721264e-16
+109=1.7293864877448077e-15 110=-7.37844683275816e-16 111=-1.758030372563517e-16
+117=3.619675707058904e-16 118=-8.623090738039659e-16 119=1.2204976971214882e-15
+120=-7.201561940234126e-16 126=-1.1741567874913751e-15 127=-6.864123230015874e-18
+128=-4.432424589374904e-16 129=1.6242633696588814e-15 198=-0.050000000000000044 200=1.35
+201=0.050000000000000044 203=-0.050000000000000044 205=1.35 206=1.35 208=0.05
+209=0.7530452512346176
+",
+        "
+0=0.0013333333333333344 2=-0.0011428571428571427 3=0.000680000000034 4=-0.001286786198038226
+5=0.001096310007610968 6=-0.00028000000001399995 7=-0.000520000000033185
+8=0.00011999999996425143 10=2.325878943067292e-15 13=-7.228148217241309e-16
+14=-7.772147730555073e-16 15=-7.964234781353674e-16 16=-4.149673956227575e-18
+17=-2.527619619605892e-17 18=0.4444444444444444 22=-0.4444444444444444 38=0.5714285714285714
+41=-0.5714285714285714 48=0.060000000003 51=-0.020000000001 52=-0.020000000001
+53=-0.020000000001 54=-0.4444444444444444 55=6.909311277244905e-05 58=0.4453100666714486
+59=-0.0009512376336828592 60=1.65222949155231e-05 62=-1.0092958371007102e-12
+64=-6.909311277244905e-05 65=-0.5714285714285714 67=-0.000865622225994887 68=0.5723798090632779
+69=-1.65222949155231e-05 70=-1.0237692320748028e-12 73=-8.820445725423018e-23 75=-0.020000000001
+76=-7.14379550692842e-21 77=7.271416715306469e-21 78=0.060000000003 79=-0.020000000001
+80=-0.020000000001 84=-0.020000000001 86=-1.0237692320748028e-12 87=-0.020000000001
+88=0.04000000000302377 93=-0.020000000001 94=-1.0092958371007102e-12 96=-0.020000000001
+98=0.040000000003009295 109=1.7293864877448077e-15 112=-8.1573876721264e-16
+113=-7.37844683275816e-16 114=-1.758030372563517e-16 136=-8.60213290710826e-16
+139=1.631268844063136e-15 140=-3.9410554908181775e-17 141=-1.2302305407906607e-16
+143=-6.086219443650621e-16 145=-8.623090738039659e-16 148=3.619675707058904e-16
+149=1.217798908107e-15 150=-1.2599322306036292e-16 151=-5.914641819485616e-16
+154=-6.864123230015874e-18 157=-5.688757031913243e-16 158=1.5092051202555933e-16
+159=4.2481931439578086e-16 167=-5.914641819485616e-16 169=5.914641819485616e-16
+175=-6.086219443650621e-16 179=6.086219443650621e-16 198=-0.050000000000000044 200=1.35
+201=0.050000000000000044 202=0.009 203=-0.04100000000000004 204=-0.007 205=1.35 206=1.35
+207=-0.002 208=0.053000000000000005 209=0.7530452512346176
+",
+        "
+0=-9.565218095236982e-06 2=9.565218044605331e-06 3=5.063165219248574e-14 9=5.150538844386003e-16
+10=-2.4871926543932137e-15 11=5.707330544010205e-16 12=1.401405715553593e-15
+18=0.00018196457822310043 19=1.6966473148112605e-05 20=-0.00020243984486978915
+21=3.5087934985761324e-06 36=-0.00018196457721737552 37=-1.6966473148112605e-05
+38=0.0002024398458918512 39=-3.5087955263630932e-06 45=-1.005724901972834e-12
+46=-3.0936880977029407e-27 47=-1.0220620588642904e-12 48=2.0277869608371275e-12
+99=1.4613191774934952e-15 100=-7.698324173965062e-16 101=5.14919465745001e-17
+102=-7.429787066714892e-16 108=-6.382844287691945e-16 109=1.5536249057527917e-15
+110=-6.443957333364588e-16 111=-2.709447436471384e-16 117=3.612553822581476e-16
+118=-7.725207241627728e-16 119=1.1494287593106145e-15 120=-7.381634174059893e-16
+126=-1.1842901309824483e-15 127=-1.127176419351285e-17 128=-5.565249725486559e-16
+129=1.7520868677246171e-15 198=-0.050000000000000044 200=1.35 201=0.050000000000000044
+203=-0.050000000000000044 205=1.35 206=1.35 208=0.05 209=0.7557004433452273
+",
+        "
+0=-0.0013333333333333344 2=0.0011428571428571427 3=-0.000680000000034 4=0.0013237681152471561
+5=-0.0011332919248196775 6=0.00028000000001399995 7=0.00052000000003314
+8=-0.00011999999996442699 10=-2.4871926543932137e-15 13=5.201516250051577e-16
+14=5.668501496824648e-16 15=1.3727747123609455e-15 16=3.8829047185558055e-18
+17=2.353326262609011e-17 18=0.4444444444444444 22=-0.4444444444444444 38=0.5714285714285714
+41=-0.5714285714285714 48=0.060000000003 51=-0.020000000001 52=-0.020000000001
+53=-0.020000000001 54=-0.4444444444444444 55=1.6966473148112605e-05 58=0.4446264090226692
+59=-0.00020243984486978915 60=3.5087945043010344e-06 62=-1.0073896931752198e-12
+64=-1.6966473148112605e-05 65=-0.5714285714285714 67=-0.00018196457721737552
+68=0.5716310112744593 69=-3.5087945043010344e-06 70=-1.0180893464448262e-12
+73=-3.0936880977029407e-27 75=-0.020000000001 76=-4.0732577904333722e-25
+77=4.1137710984895867e-25 78=0.060000000003 79=-0.020000000001 80=-0.020000000001
+84=-0.020000000001 86=-1.0180893464448262e-12 87=-0.020000000001 88=0.04000000000301809
+93=-0.020000000001 94=-1.0073896931752198e-12 96=-0.020000000001 98=0.04000000000300739
+109=1.5536249057527917e-15 112=-6.382844287691945e-16 113=-6.443957333364588e-16
+114=-2.709447436471384e-16 136=-7.698324173965062e-16 139=1.463979586451285e-15
+140=5.14919465745001e-17 141=-1.7789024574809804e-16 143=-5.67748869881181e-16
+145=-7.725207241627728e-16 148=3.612553822581476e-16 149=1.1472998534764212e-15
+150=-1.82396317653036e-16 151=-5.5363819391876e-16 154=-1.127176419351285e-17
+157=-6.192016700590572e-16 158=-7.578727957025628e-19 159=6.312313070482726e-16
+167=-5.5363819391876e-16 169=5.5363819391876e-16 175=-5.67748869881181e-16
+179=5.67748869881181e-16 198=-0.050000000000000044 200=1.35 201=0.050000000000000044 202=0.009
+203=-0.04100000000000004 204=-0.007 205=1.35 206=1.35 207=-0.002 208=0.053000000000000005
+209=0.7557004433452273
+",
+        // Bias 3, NMOS then PMOS, each with and without the body network (off first).
+        "
+0=0.00012016747888797115 2=-0.0001201662175726102 3=-1.2613153609294633e-09
+9=6.248017160722904e-16 10=1.4861684674692054e-15 11=-4.617618140432384e-16
+12=-1.6492083694982574e-15 18=2.7543200822121194e-05 19=0.00046855316947669686
+20=-0.0005737504216604171 21=7.765405136159908e-05 36=-2.7529480632194438e-05
+37=-0.00046855286747285837 38=0.0005737362509776464 39=-7.765390287259355e-05
+45=-1.3720189926756837e-08 46=-3.0200383848444696e-10 47=1.4170682770763953e-08
+48=-1.4848900552266905e-10 99=6.371632009977439e-16 100=-5.778245561313304e-16
+101=3.6470758393783794e-16 102=-4.240462288042514e-16 108=-2.702905143621776e-16
+109=1.51032946640338e-15 110=-1.0225136358946681e-15 111=-2.1752531614653425e-16
+117=-5.097746505683574e-19 118=-7.309834688732767e-16 119=1.3765675182887984e-15
+120=-6.450742747649533e-16 126=-3.6636291198499795e-16 127=-2.0152144139877298e-16
+128=-7.187614663319684e-16 129=1.2866458197157392e-15 198=-1.5 199=-0.1 200=1.1 201=1.4 202=-0.1
+203=-1.5 204=-0.1 205=1.1 206=1.1 208=1.4 209=0.7724698740017751
+",
+        "
+0=0.0013333333333332852 2=-0.0011428571428571427 3=0.0006800000000340001
+4=-0.0012131658544543137 5=0.0010226909252915419 6=-0.0002800012597273706
+7=-0.0005200000001339401 8=0.00011999999851394046 10=1.4861684674692054e-15
+13=6.215005343571117e-16 14=-4.578586184225613e-16 15=-9.004904033098599e-16
+16=-6.149417304639195e-17 17=-6.87825807047504e-16 18=0.4444444444444444 22=-0.4444444444444444
+38=0.5714285714285714 41=-0.5714285714285714 48=0.060000000003 51=-0.020000000001
+52=-0.020000000001 53=-0.020000000001 54=-0.4444444444444444 55=0.00046855316947669686
+58=0.4444719876452665 59=-0.0005737504216604171 60=7.765405236159908e-05 62=-1e-12
+64=-0.00046855286747285837 65=-0.5714285714285714 67=-2.7529480632194438e-05
+68=0.5720023076795488 69=-7.765390187112091e-05 70=-1.0011944821783043e-12
+73=-3.0200383848444696e-10 75=-0.020000000001 76=-1.3719189926756837e-08
+77=1.417168424340926e-08 78=0.05999999985250952 79=-0.020000000001 80=-0.020000000001
+84=-0.020000000001 86=-1.0011944821783043e-12 87=-0.020000000001 88=0.04000000000300119
+93=-0.020000000001 94=-1e-12 96=-0.020000000001 98=0.040000000003 109=1.51032946640338e-15
+112=-2.702905143621776e-16 113=-1.0225136358946681e-15 114=-2.1752531614653425e-16
+136=-5.778245561313304e-16 139=6.378607061321713e-16 140=3.6470758393783794e-16
+141=-5.759665102277927e-17 143=-3.671470829158997e-16 145=-7.309834688732767e-16
+148=-5.097746505683574e-19 149=1.3743149768295494e-15 150=-8.634638284757751e-17
+151=-5.564753504581268e-16 154=-2.0152144139877298e-16 157=8.666579647425693e-20
+158=-1.600335744145925e-16 159=3.614683500168912e-16 167=-5.564753504581268e-16
+169=5.564753504581268e-16 175=-3.671470829158997e-16 179=3.671470829158997e-16 198=-1.5 199=-0.1
+200=1.1 201=1.4 202=-0.09100000000000001 203=-1.4909999999999999 204=-0.10700000000000001
+205=1.1 206=1.1 207=-0.002 208=1.4029999999999998 209=0.7724698740017751
+",
+        "
+0=-3.330176898094048e-05 2=3.33017600811863e-05 3=8.899754123852325e-12 9=-4.860798131992772e-16
+10=-2.0296031137113487e-15 11=3.331257201956168e-16 12=2.182557206715009e-15
+18=1.3135574610736617e-05 19=0.0001446830225468124 20=-0.00018162441974994877
+21=2.380582259239975e-05 36=-1.3135511939596799e-05 37=-0.00014468303390089907
+38=0.00018162437285607983 39=-2.3805827015583955e-05 45=-6.267113981814905e-11
+46=1.1354086666404268e-11 47=4.689386894912278e-11 48=4.423184202622005e-12
+99=4.012743518641134e-16 100=-4.413050103553727e-16 101=4.791206704140594e-16
+102=-4.3909001192280014e-16 108=-2.3100261557622656e-17 109=1.309933210859829e-15
+110=-9.465323164023983e-16 111=-3.4030063289980803e-16 117=-4.619954677554584e-17
+118=-6.268459679018408e-16 119=1.3272955650741369e-15 120=-6.542500503967502e-16
+126=-3.3197454353094493e-16 127=-2.417822326026153e-16 128=-8.598839190857981e-16
+129=1.4336406952193584e-15 198=-1.5 199=-0.1 200=1.1 201=1.4 202=-0.1 203=-1.5 204=-0.1 205=1.1
+206=1.1 208=1.4 209=0.6664289856340775
+",
+        "
+0=-0.0013333333333332852 2=0.0011428571428571427 3=-0.0006800000000340001
+4=0.0013000315643613447 5=-0.0011095553827829647 6=0.00028000000731218805
+7=0.0005200000001337406 8=-0.00011999999851416632 10=-2.0296031137113487e-15
+13=-4.828863989489555e-16 14=3.294401945437131e-16 15=1.4672300155362643e-15
+16=5.780924380867137e-17 17=6.580100587716554e-16 18=0.4444444444444444 22=-0.4444444444444444
+38=0.5714285714285714 41=-0.5714285714285714 48=0.060000000003 51=-0.020000000001
+52=-0.020000000001 53=-0.020000000001 54=-0.4444444444444444 55=0.0001446830225468124
+58=0.4444575800190551 59=-0.00018162441974994877 60=2.380582359239975e-05 62=-1e-12
+64=-0.00014468303390089907 65=-0.5714285714285714 67=-1.3135511939596799e-05
+68=0.5716101958014272 69=-2.3805826014290096e-05 70=-1.001060873034106e-12
+73=1.1354086666404268e-11 75=-0.020000000001 76=-6.167113981814905e-11 77=4.789516280699641e-11
+78=0.06000000000542189 79=-0.020000000001 80=-0.020000000001 84=-0.020000000001
+86=-1.001060873034106e-12 87=-0.020000000001 88=0.04000000000300106 93=-0.020000000001 94=-1e-12
+96=-0.020000000001 98=0.040000000003 109=1.309933210859829e-15 112=-2.3100261557622656e-17
+113=-9.465323164023983e-16 114=-3.4030063289980803e-16 136=-4.413050103553727e-16
+139=4.01950685800594e-16 140=4.791206704140594e-16 141=-8.460405132633442e-17
+143=-3.5516229453294634e-16 145=-6.268459679018408e-16 148=-4.619954677554584e-17
+149=1.3254641811496615e-15 150=-1.2682916737056024e-16 151=-5.255894991017146e-16
+154=-2.417822326026153e-16 157=2.2511417065520807e-17 158=-3.3246303605960815e-16
+159=5.517338515967027e-16 167=-5.255894991017146e-16 169=5.255894991017146e-16
+175=-3.5516229453294634e-16 179=3.5516229453294634e-16 198=-1.5 199=-0.1 200=1.1 201=1.4
+202=-0.09100000000000001 203=-1.4909999999999999 204=-0.10700000000000001 205=1.1 206=1.1
+207=-0.002 208=1.4029999999999998 209=0.6664289856340775
+",
+        // Bias 4, NMOS then PMOS, each with and without the body network (off first).
+        "
+0=0.0004936750961349261 2=-0.0004936468057001126 3=-2.8290434813612584e-08
+9=5.096422467714096e-16 10=2.5077605080898706e-15 11=-8.625815595857852e-16
+12=-2.154821195275495e-15 18=4.998023967561072e-05 19=0.0005583248605076066
+20=-0.0006830609540224013 21=7.475585383918402e-05 36=-4.974806058853275e-05
+37=-0.0005583410056749772 38=0.000682843935299006 39=-7.475486903549619e-05
+45=-2.3217908707796473e-07 46=1.6145167370541187e-08 47=2.1701872339525063e-07
+48=-9.84803687827093e-10 99=6.010837925394314e-16 100=-5.933285442478381e-16
+101=3.722529068038931e-16 102=-3.8000815509548646e-16 108=-2.694012242168937e-16
+109=1.5476995961409654e-15 110=-1.0787232469722407e-15 111=-1.9957512495183104e-16
+117=-1.1511416230645343e-18 118=-7.541345436028404e-16 119=1.3326338740260382e-15
+120=-5.773481888001332e-16 126=-3.305314266994731e-16 127=-2.0023650829028715e-16
+128=-6.261635338576907e-16 129=1.156931468847451e-15 198=-2.05 199=-0.3 200=1.8 201=1.75
+202=-0.3 203=-2.05 204=-0.3 205=1.8 206=1.8 208=1.75 209=0.8056794600977383
+",
+        "
+0=0.0013333333333332852 2=-0.0011428571428571427 3=0.0006800000000340005
+4=-0.0008396582372073589 5=0.0006492103371640302 6=-0.00028002828809677477
+7=-0.0005200000003339802 8=0.00011999999796394076 10=2.5077605080898706e-15
+13=5.066640705599146e-16 14=-8.590637669194807e-16 15=-1.1090340660598177e-15
+16=-1.6703143369825744e-16 17=-8.792953119722293e-16 18=0.4444444444444444
+22=-0.4444444444444444 38=0.5714285714285714 41=-0.5714285714285714 48=0.060000000003
+51=-0.020000000001 52=-0.020000000001 53=-0.020000000001 54=-0.4444444444444444
+55=0.0005583248605076066 58=0.44449442468412004 59=-0.0006830609540224013
+60=7.475585483918402e-05 62=-1e-12 64=-0.0005583410056749772 65=-0.5714285714285714
+67=-4.974806058853275e-05 68=0.5721114153638704 69=-7.475486803549247e-05
+70=-1.00000301653745e-12 73=1.6145167370541187e-08 75=-0.020000000001 76=-2.3217808707796472e-07
+77=2.1701972339896964e-07 78=0.059999999016196306 79=-0.020000000001 80=-0.020000000001
+84=-0.020000000001 86=-1.00000301653745e-12 87=-0.020000000001 88=0.040000000003
+93=-0.020000000001 94=-1e-12 96=-0.020000000001 98=0.040000000003 109=1.5476995961409654e-15
+112=-2.694012242168937e-16 113=-1.0787232469722407e-15 114=-1.9957512495183104e-16
+136=-5.933285442478381e-16 139=6.015794382372916e-16 140=3.722529068038931e-16
+141=-4.934730196310097e-17 143=-3.311564988302457e-16 145=-7.541345436028404e-16
+148=-1.1511416230645343e-18 149=1.3309822730939253e-15 150=-7.397921810702542e-17
+151=-5.017173697609948e-16 154=-2.0023650829028715e-16 157=1.2942643291239699e-19
+158=-1.2279456316458278e-16 159=3.2290164502195753e-16 167=-5.017173697609948e-16
+169=5.017173697609948e-16 175=-3.311564988302457e-16 179=3.311564988302457e-16 198=-2.05
+199=-0.3 200=1.8 201=1.75 202=-0.291 203=-2.041 204=-0.307 205=1.8 206=1.8 207=-0.002 208=1.753
+209=0.8056794600977383
+",
+        "
+0=-0.00018857700857593767 2=0.0001885769864828912 3=2.2093046427134405e-11
+9=-3.8579540496397017e-16 10=-3.0197697126485916e-15 11=6.754272073842825e-16
+12=2.7301379102282796e-15 18=3.9441535695186266e-05 19=0.00025275862913586754
+20=-0.00033029269099116526 21=3.809252616011149e-05 36=-3.944134319149957e-05
+37=-0.00025275871581399646 38=0.0003302925937869435 39=-3.8092534781447486e-05
+45=-1.9250368669295823e-10 46=8.667812894722814e-11 47=9.720422175497695e-11
+48=8.621335990753142e-12 99=3.6777340646454294e-16 100=-4.586516124761469e-16
+101=4.782468794874191e-16 102=-3.8736867347581514e-16 108=-2.137429769121184e-17
+109=1.3398549447952294e-15 110=-9.889758260168523e-16 111=-3.2950482108716535e-16
+117=-4.853178557044638e-17 118=-6.481748856948393e-16 119=1.2800481341205178e-15
+120=-5.833414628552321e-16 126=-2.9786732320288477e-16 127=-2.3302844662424345e-16
+128=-7.693191875910844e-16 129=1.3002149574182127e-15 198=-2.05 199=-0.3 200=1.8 201=1.75
+202=-0.3 203=-2.05 204=-0.3 205=1.8 206=1.8 208=1.75 209=0.6773352201734779
+",
+        "
+0=-0.0013333333333332852 2=0.0011428571428571427 3=-0.0006800000000340005
+4=0.0011447563247663475 5=-0.0009542801563812515 6=0.00028000001975543544
+7=0.0005200000003337782 8=-0.00011999999796416661 10=-3.0197697126485916e-15
+13=-3.8291925659724055e-16 14=6.720627894545611e-16 15=1.729346335914474e-15
+16=1.5816280008982124e-16 17=8.431170437869758e-16 18=0.4444444444444444 22=-0.4444444444444444
+38=0.5714285714285714 41=-0.5714285714285714 48=0.060000000003 51=-0.020000000001
+52=-0.020000000001 53=-0.020000000001 54=-0.4444444444444444 55=0.00025275862913586754
+58=0.4444838859801396 59=-0.00033029269099116526 60=3.8092527160111496e-05 62=-1e-12
+64=-0.00025275871581399646 65=-0.5714285714285714 67=-3.944134319149957e-05
+68=0.5717588640223583 69=-3.809253378144304e-05 70=-1.000003648753112e-12
+73=8.667812894722814e-11 75=-0.020000000001 76=-1.9150368669295823e-10 77=9.820422620505513e-11
+78=0.06000000000962133 79=-0.020000000001 80=-0.020000000001 84=-0.020000000001
+86=-1.000003648753112e-12 87=-0.020000000001 88=0.040000000003 93=-0.020000000001 94=-1e-12
+96=-0.020000000001 98=0.040000000003 109=1.3398549447952294e-15 112=-2.137429769121184e-17
+113=-9.889758260168523e-16 114=-3.2950482108716535e-16 136=-4.586516124761469e-16
+139=3.6826633355217275e-16 140=4.782468794874191e-16 141=-6.80429030139934e-17
+143=-3.198186975494516e-16 145=-6.481748856948393e-16 148=-4.853178557044638e-17
+149=1.2786378745344382e-15 150=-1.0200421347256177e-16 151=-4.799269897965907e-16
+154=-2.3302844662424345e-16 157=2.1458447258937038e-17 158=-2.879819382084143e-16
+159=4.995519375737207e-16 167=-4.799269897965907e-16 169=4.799269897965907e-16
+175=-3.198186975494516e-16 179=3.198186975494516e-16 198=-2.05 199=-0.3 200=1.8 201=1.75
+202=-0.291 203=-2.041 204=-0.307 205=1.8 206=1.8 207=-0.002 208=1.753 209=0.6773352201734779
+",
+        // Bias 5, NMOS then PMOS, each with and without the body network (off first).
+        "
+0=0.00025607892110121594 2=-0.00025607891919917654 3=-1.9020393984765295e-12
+9=1.4983586759101664e-16 10=2.388817182088971e-15 11=-4.738778718587831e-16
+12=-2.0647751778212045e-15 18=6.209953355754177e-05 19=0.0005039923679381374
+20=-0.0006246867077047067 21=5.8594806209027504e-05 36=-6.209953255754127e-05
+37=-0.0005039923679381372 38=0.000624686708704706 39=-5.8594808209027476e-05
+45=-1.0000005000143295e-12 46=-2.5682296788456047e-19 47=-9.999992109422292e-13
+48=1.999999967779527e-12 99=6.600281336845343e-16 100=-5.944098883742732e-16
+101=3.5877148708234734e-16 102=-4.243897323926085e-16 108=-2.7253054916687583e-16
+109=1.5341767799545265e-15 110=-1.0608068628881986e-15 111=-2.0083936789945199e-16
+117=-2.7820537515058005e-19 118=-7.494214052406385e-16 119=1.255605144464268e-15
+120=-5.059055338484789e-16 126=-3.8721937914250787e-16 127=-1.9034548633961502e-16
+128=-5.535697686584169e-16 129=1.1311346341405398e-15 198=-1.2999999999999998 199=-0.6 200=1.5
+201=0.7 202=-0.6 203=-1.2999999999999998 204=-0.6 205=1.5 206=1.5 208=0.7 209=0.8515210371849058
+",
+        "
+0=0.0013333333333333344 2=-0.0011428571428571427 3=0.0006800000000340005
+4=-0.0010772544122411186 5=0.0008867782236649662 6=-0.00028000000001400044
+7=-0.0005200000006339803 8=0.00011999999871394076 10=2.388817182088971e-15
+13=1.4638474950569932e-16 14=-4.707699643586562e-16 15=-1.1434111321628306e-15
+16=-3.0825546211438826e-16 17=-6.127653729587951e-16 18=0.4444444444444444
+22=-0.4444444444444444 38=0.5714285714285714 41=-0.5714285714285714 48=0.060000000003
+51=-0.020000000001 52=-0.020000000001 53=-0.020000000001 54=-0.4444444444444444
+55=0.0005039923679381374 58=0.44450654397800193 59=-0.0006246867077047067
+60=5.859480720902751e-05 62=-1e-12 64=-0.0005039923679381372 65=-0.5714285714285714
+67=-6.209953255754127e-05 68=0.572053258137276 69=-5.859480720902747e-05
+70=-1.0000000003828267e-12 73=-2.5682296788456047e-19 75=-0.020000000001
+76=-5.000143296235043e-19 77=7.895297478226324e-19 78=0.060000000003 79=-0.020000000001
+80=-0.020000000001 84=-0.020000000001 86=-1.0000000003828267e-12 87=-0.020000000001
+88=0.040000000003 93=-0.020000000001 94=-1e-12 96=-0.020000000001 98=0.040000000003
+109=1.5341767799545265e-15 112=-2.7253054916687583e-16 113=-1.0608068628881986e-15
+114=-2.0083936789945199e-16 136=-5.944098883742732e-16 139=6.608342318992952e-16
+140=3.5877148708234734e-16 141=-4.133475886523355e-17 143=-3.838610717421359e-16
+145=-7.494214052406385e-16 148=-2.7820537515058005e-19 149=1.2544718410186515e-15
+150=-6.135135543611623e-17 151=-4.4342087496674617e-16 154=-1.9034548633961502e-16
+157=-4.164405615132916e-18 158=-1.0901559024605397e-16 159=3.035254822008019e-16
+167=-4.4342087496674617e-16 169=4.4342087496674617e-16 175=-3.838610717421359e-16
+179=3.838610717421359e-16 198=-1.2999999999999998 199=-0.6 200=1.5 201=0.7 202=-0.591 203=-1.291
+204=-0.607 205=1.5 206=1.5 207=-0.002 208=0.703 209=0.8515210371849058
+",
+        "
+0=-7.525323806007895e-05 2=7.525323615846757e-05 3=1.90161136648311e-12 9=-2.305213357768557e-16
+10=-2.743609859068428e-15 11=2.684789968502237e-16 12=2.70565219799506e-15
+18=3.626716598104026e-05 19=0.000176708602773334 20=-0.00023222421451076064
+21=1.924844575638639e-05 36=-3.626716498104026e-05 37=-0.000176708602773334
+38=0.00023222421551076064 39=-1.924844775638639e-05 45=-1.0000000000610599e-12
+46=8.259762505735287e-24 47=-1.0000000008450952e-12 48=2.0000000008978956e-12
+99=4.2810484053858414e-16 100=-4.615959537561726e-16 101=4.545769947052896e-16
+102=-4.210858814877011e-16 108=-2.5336475018116045e-17 109=1.3260177118777838e-15
+110=-9.609138478614022e-16 111=-3.3976738899826564e-16 117=-4.6501874542483514e-17
+118=-6.433625090711922e-16 119=1.1947532992290746e-15 120=-5.048889156153989e-16
+126=-3.562664909779846e-16 127=-2.2105924905041891e-16 128=-6.88416446072962e-16
+129=1.2657421861013655e-15 198=-1.2999999999999998 199=-0.6 200=1.5 201=0.7 202=-0.6
+203=-1.2999999999999998 204=-0.6 205=1.5 206=1.5 208=0.7 209=0.8148048173942697
+",
+        "
+0=-0.0013333333333333344 2=0.0011428571428571427 3=-0.0006800000000340005
+4=0.0012580800952822551 5=-0.001067603906705675 6=0.0002800000000140003 7=0.0005200000006337784
+8=-0.00011999999871416661 10=-2.743609859068428e-15 13=-2.271834377392923e-16
+14=2.6547399832047137e-16 15=1.8258606137746954e-15 16=2.9405571818567876e-16
+17=5.854029665268747e-16 18=0.4444444444444444 22=-0.4444444444444444 38=0.5714285714285714
+41=-0.5714285714285714 48=0.060000000003 51=-0.020000000001 52=-0.020000000001
+53=-0.020000000001 54=-0.4444444444444444 55=0.000176708602773334 58=0.44448071161042546
+59=-0.00023222421451076064 60=1.924844675638639e-05 62=-1e-12 64=-0.000176708602773334
+65=-0.5714285714285714 67=-3.626716498104026e-05 68=0.5716607956440821 69=-1.924844675638639e-05
+70=-1.00000000073598e-12 73=8.259762505735287e-24 75=-0.020000000001 76=-6.105980549964964e-23
+77=5.251786641360746e-23 78=0.060000000003 79=-0.020000000001 80=-0.020000000001
+84=-0.020000000001 86=-1.00000000073598e-12 87=-0.020000000001 88=0.040000000003
+93=-0.020000000001 94=-1e-12 96=-0.020000000001 98=0.040000000003 109=1.3260177118777838e-15
+112=-2.5336475018116045e-17 113=-9.609138478614022e-16 114=-3.3976738899826564e-16
+136=-4.615959537561726e-16 139=4.2887674086658675e-16 140=4.545769947052896e-16
+141=-5.059387338793591e-17 143=-3.712639084277678e-16 145=-6.433625090711922e-16
+148=-4.6501874542483514e-17 149=1.1937330455531004e-15 150=-7.509270392739313e-17
+151=-4.2877595801203154e-16 154=-2.2105924905041891e-16 157=1.4225517121780582e-17
+158=-2.5862023438495627e-16 159=4.654539663135946e-16 167=-4.2877595801203154e-16
+169=4.2877595801203154e-16 175=-3.712639084277678e-16 179=3.712639084277678e-16
+198=-1.2999999999999998 199=-0.6 200=1.5 201=0.7 202=-0.591 203=-1.291 204=-0.607 205=1.5
+206=1.5 207=-0.002 208=0.703 209=0.8148048173942697
+",
+        // Bias 6, NMOS then PMOS, each with and without the body network (off first).
+        "
+0=-0.00025635093534535653 2=0.00025635093624738395 3=-9.020274199330728e-13
+9=-6.852926575166283e-16 10=2.2491218247876112e-15 11=-1.1699969758357452e-16
+12=-1.4468294696874085e-15 18=0.000650748784820965 19=-0.0004961951541329221
+20=-6.983162329052267e-05 21=-8.472200739752029e-05 36=-0.0006507487838206087
+37=0.0004961951541329223 38=6.983162429052316e-05 39=8.472200539716342e-05
+45=-1.0003562151203838e-12 46=-1.7018174113624148e-19 47=-1.0000004883693463e-12
+48=2.000356873671471e-12 99=1.4071198038329603e-15 100=-7.513458994031861e-16
+101=4.212088689886113e-18 102=-6.599859931196602e-16 108=-1.065629507351717e-15
+109=1.5461751625299338e-15 110=-2.8101748318292333e-16 111=-1.9952817199529344e-16
+117=3.725077035164824e-16 118=-6.000765530279141e-16 119=7.097193019287185e-16
+120=-4.821504524172868e-16 126=-7.139979999977256e-16 127=-1.947527100988337e-16
+128=-4.329139074356813e-16 129=1.3416646175322407e-15 198=-0.15000000000000002 199=-0.75
+200=0.85 201=-0.6 202=-0.75 203=-0.15000000000000002 204=-0.75 205=0.85 206=0.85 208=-0.6
+209=0.7826477270639607
+",
+        "
+0=0.0013333333333333344 2=-0.0011428571428571427 3=0.0006800000000340005
+4=-0.0015896842686876948 5=0.0013992080791115267 6=-0.0002800000000140004
+7=-0.0005200000007839803 8=0.00011999999986395637 10=2.2491218247876112e-15
+13=-6.904488222086583e-16 14=-1.1404867760476397e-16 15=-9.872014357216358e-16
+16=-3.7304938130345463e-16 17=-8.437350794909853e-17 18=0.4444444444444444
+22=-0.4444444444444444 38=0.5714285714285714 41=-0.5714285714285714 48=0.060000000003
+51=-0.020000000001 52=-0.020000000001 53=-0.020000000001 54=-0.4444444444444444
+55=-0.0004961951541329221 58=0.4450951932292655 59=-6.983162329052267e-05
+60=-8.472200639716338e-05 62=-1.0004671464233373e-12 64=0.0004961951541329223
+65=-0.5714285714285714 67=-0.0006507487838206087 68=0.5714984030528619 69=8.472200639716342e-05
+70=-1.0000000000043126e-12 73=-1.7018174113624148e-19 75=-0.020000000001
+76=6.941554898754332e-19 77=-4.883640292172817e-19 78=0.060000000003 79=-0.020000000001
+80=-0.020000000001 84=-0.020000000001 86=-1.0000000000043126e-12 87=-0.020000000001
+88=0.040000000003 93=-0.020000000001 94=-1.0004671464233373e-12 96=-0.020000000001
+98=0.04000000000300047 109=1.5461751625299338e-15 112=-1.065629507351717e-15
+113=-2.8101748318292333e-16 114=-1.9952817199529344e-16 136=-7.513458994031861e-16
+139=1.4099308119736782e-15 140=4.212088689886113e-18 141=-8.848085701179425e-17
+143=-5.743161442485839e-16 145=-6.000765530279141e-16 148=3.725077035164824e-16
+149=7.087535642513498e-16 150=-6.009272856285153e-17 151=-4.2109198617706655e-16
+154=-1.947527100988337e-16 157=-1.4249286388985971e-16 158=-1.0856183581245991e-17
+159=3.4810175756993943e-16 167=-4.2109198617706655e-16 169=4.2109198617706655e-16
+175=-5.743161442485839e-16 179=5.743161442485839e-16 198=-0.15000000000000002 199=-0.75 200=0.85
+201=-0.6 202=-0.741 203=-0.14100000000000001 204=-0.757 205=0.85 206=0.85 207=-0.002 208=-0.597
+209=0.7826477270639607
+",
+        "
+0=7.332896217738494e-05 2=-7.332896307898447e-05 3=9.01599528818229e-13 9=4.829205834651947e-16
+10=-2.5311252145201705e-15 11=1.6921974739281645e-17 12=2.0312826563156942e-15
+18=0.00024004876564436332 19=-0.0001686343102189111 20=-4.3118155760300236e-05
+21=-2.829629966515198e-05 36=-0.0002400487646440276 37=0.0001686343102189111
+38=4.311815676030024e-05 39=2.829629766481624e-05 45=-1.0003357442195879e-12
+46=1.0593475695640765e-23 47=-1.0000000000589142e-12 48=2.000335744267909e-12
+99=1.3494429035289929e-15 100=-6.452016636714098e-16 101=-4.205868982349015e-17
+102=-6.621825500340929e-16 108=-9.871144677387592e-16 109=1.3415903314885834e-15
+110=-3.655888951093352e-17 111=-3.1791697423889073e-16 117=4.83202480843954e-16
+118=-4.680296600501005e-16 119=4.786603385282565e-16 120=-4.9383315932211e-16
+126=-8.455309166341877e-16 127=-2.283590077670731e-16 128=-4.000427591938329e-16
+129=1.4739326835950935e-15 198=-0.15000000000000002 199=-0.75 200=0.85 201=-0.6 202=-0.75
+203=-0.15000000000000002 204=-0.75 205=0.85 206=0.85 208=-0.6 209=0.7456318835858409
+",
+        "
+0=-0.0013333333333333344 2=0.0011428571428571427 3=-0.0006800000000340005
+4=0.0014066622955197228 5=-0.001216186105943127 6=0.0002800000000140003 7=0.0005200000007837783
+8=-0.0001199999998641819 10=-2.5311252145201705e-15 13=4.877709826641196e-16
+14=1.405963704055182e-17 15=1.5935900483043308e-15 16=3.568131159450543e-16
+17=7.88914305661139e-17 18=0.4444444444444444 22=-0.4444444444444444 38=0.5714285714285714
+41=-0.5714285714285714 48=0.060000000003 51=-0.020000000001 52=-0.020000000001
+53=-0.020000000001 54=-0.4444444444444444 55=-0.0001686343102189111 58=0.44468449321008885
+59=-4.3118155760300236e-05 60=-2.8296298664816238e-05 62=-1.0004333780794027e-12
+64=0.0001686343102189111 65=-0.5714285714285714 67=-0.0002400487646440276 68=0.5714716895853317
+69=2.8296298664816238e-05 70=-1.0000000000104526e-12 73=1.0593475695640765e-23
+75=-0.020000000001 76=3.4300448864166524e-23 77=-4.6166076540537415e-23 78=0.060000000003
+79=-0.020000000001 80=-0.020000000001 84=-0.020000000001 86=-1.0000000000104526e-12
+87=-0.020000000001 88=0.040000000003 93=-0.020000000001 94=-1.0004333780794027e-12
+96=-0.020000000001 98=0.04000000000300043 109=1.3415903314885834e-15 112=-9.871144677387592e-16
+113=-3.655888951093352e-17 114=-3.1791697423889073e-16 136=-6.452016636714098e-16
+139=1.3517440535582674e-15 140=-4.205868982349015e-17 141=-1.2439749870824586e-16
+143=-5.400862013551215e-16 145=-4.680296600501005e-16 148=4.83202480843954e-16
+149=4.77773399962824e-16 150=-8.448384194949129e-17 151=-4.084623788071862e-16
+154=-2.283590077670731e-16 157=-3.077458653083408e-16 158=9.306558178785856e-18
+159=5.267983148966281e-16 167=-4.084623788071862e-16 169=4.084623788071862e-16
+175=-5.400862013551215e-16 179=5.400862013551215e-16 198=-0.15000000000000002 199=-0.75 200=0.85
+201=-0.6 202=-0.741 203=-0.14100000000000001 204=-0.757 205=0.85 206=0.85 207=-0.002 208=-0.597
+209=0.7456318835858409
+",
+        // Bias 7, NMOS then PMOS, each with and without the body network (off first).
+        "
+0=-5.931179532588663e-08 2=5.9312287234523125e-08 3=-4.919086364476993e-13
+9=-1.30419335706372e-16 10=1.0100696702955001e-15 11=1.519162731628863e-16
+12=-1.0315666077520144e-15 18=1.88273943724021e-06 19=-1.4882995032967212e-06
+20=-8.89655592087341e-08 21=-3.054743747347547e-07 36=-1.8827384333351645e-06
+37=1.488299503296722e-06 38=8.896655920883701e-08 39=3.054723708296055e-07
+45=-1.0039050454048032e-12 46=-8.284066305450976e-22 47=-1.0000001029167352e-12
+48=2.0039051491499452e-12 99=1.0723202293187594e-15 100=-4.3594470178195704e-16
+101=-7.423617429288184e-19 102=-6.356331657938736e-16 108=-5.177786713079696e-16
+109=1.102538578632314e-15 110=-2.7021294794094127e-16 111=-3.1454695938340315e-16
+117=1.3587475416320888e-16 118=-3.815735818866563e-16 119=7.480291392441997e-16
+120=-5.023303115207522e-16 126=-6.904163121739989e-16 127=-2.850202949637008e-16
+128=-4.770738295603296e-16 129=1.4525104366980293e-15 198=-0.07 199=-0.42000000000000004 200=0.2
+201=-0.35000000000000003 202=-0.42 203=-0.06999999999999995 204=-0.42 205=0.2 206=0.2 208=-0.35
+209=0.7675155429845616
+",
+        "
+0=0.0013333333333333344 2=-0.0011428571428571427 3=0.0006800000000340005
+4=-0.0013333926451377005 5=0.0011429164551513772 6=-0.0002800000000140003
+7=-0.0005200000004539803 8=0.00011999999994411167 10=1.0100696702955001e-15
+13=-1.3581623557615412e-16 14=1.552512694754068e-16 15=-7.66493745376151e-16
+16=-2.2563627581608123e-16 17=-3.737468300252053e-17 18=0.4444444444444444
+22=-0.4444444444444444 38=0.5714285714285714 41=-0.5714285714285714 48=0.060000000003
+51=-0.020000000001 52=-0.020000000001 53=-0.020000000001 54=-0.4444444444444444
+55=-1.4882995032967212e-06 58=0.44444632718388283 59=-8.89655592087341e-08
+60=-3.0547337082970815e-07 62=-1.0051111827485183e-12 64=1.488299503296722e-06
+65=-0.5714285714285714 67=-1.8827384333351645e-06 68=0.5714286603951306 69=3.054733708297083e-07
+70=-1.0000000833501046e-12 73=-8.284066305450976e-22 75=-0.020000000001
+76=1.1555456311076862e-21 77=-1.5660811690956599e-22 78=0.060000000003 79=-0.020000000001
+80=-0.020000000001 84=-0.020000000001 86=-1.0000000833501046e-12 87=-0.020000000001
+88=0.040000000003 93=-0.020000000001 94=-1.0051111827485183e-12 96=-0.020000000001
+98=0.04000000000300511 109=1.102538578632314e-15 112=-5.177786713079696e-16
+113=-2.7021294794094127e-16 114=-3.1454695938340315e-16 136=-4.3594470178195704e-16
+139=1.0755427879159764e-15 140=-7.423617429288184e-19 141=-3.7584595821333055e-17
+143=-6.012711285697575e-16 145=-3.815735818866563e-16 148=1.3587475416320888e-16
+149=7.466234724210781e-16 150=-2.519838453503561e-17 151=-4.757262601625951e-16
+154=-2.850202949637008e-16 157=-9.236774220145827e-17 158=5.809742538703416e-20
+159=3.7732993973977206e-16 167=-4.757262601625951e-16 169=4.757262601625951e-16
+175=-6.012711285697575e-16 179=6.012711285697575e-16 198=-0.07 199=-0.42000000000000004 200=0.2
+201=-0.35000000000000003 202=-0.41100000000000003 203=-0.061 204=-0.427 205=0.2 206=0.2
+207=-0.002 208=-0.347 209=0.7675155429845616
+",
+        "
+0=3.648691309035184e-08 2=-3.648740458724769e-08 3=4.91496895817889e-13 9=3.666570296685688e-17
+10=-1.4189361370158223e-15 11=-1.7354877770871687e-16 12=1.5558192117576823e-15
+18=7.242995701741205e-07 19=-5.331079019110673e-07 20=-5.1605870771700025e-08
+21=-1.395857974913531e-07 36=-7.24298566927617e-07 37=5.331079019110675e-07
+38=5.1606870771849924e-08 39=1.3958379424469954e-07 45=-1.003246503454899e-12
+46=-2.146460277847622e-22 47=-1.0000001499000205e-12 48=2.0032466535695655e-12
+99=8.944707260389472e-16 100=-2.661211487780133e-16 101=-1.54310019605635e-17
+102=-6.129185753003704e-16 108=-3.704327283859191e-16 109=8.918883643393947e-16
+110=-6.390423933682413e-17 111=-4.575513966166516e-16 117=1.6957438776635626e-16
+118=-2.0497127479264512e-16 119=5.300309336731751e-16 120=-4.9463404664688625e-16
+126=-6.936123854193844e-16 127=-4.2079594076873637e-16 128=-4.506956923757874e-16
+129=1.5651040185639081e-15 198=-0.07 199=-0.42000000000000004 200=0.2 201=-0.35000000000000003
+202=-0.42 203=-0.06999999999999995 204=-0.42 205=0.2 206=0.2 208=-0.35 209=0.7482664463587348
+",
+        "
+0=-0.0013333333333333344 2=0.0011428571428571427 3=-0.0006800000000340005 4=0.001333369820255458
+5=-0.0011428936302687299 6=0.0002800000000140003 7=0.0005200000004537784
+8=-0.00011999999994431436 10=-1.4189361370158223e-15 13=4.171103399315851e-17
+14=-1.7675525380687776e-16 15=1.3047762044227244e-15 16=2.1437483932802618e-16
+17=3.482931307879095e-17 18=0.4444444444444444 22=-0.4444444444444444 38=0.5714285714285714
+41=-0.5714285714285714 48=0.060000000003 51=-0.020000000001 52=-0.020000000001
+53=-0.020000000001 54=-0.4444444444444444 55=-5.331079019110673e-07 58=0.4444451687440156
+59=-5.1605870771700025e-08 60=-1.3958479424484746e-07 62=-1.0041905836420229e-12
+64=5.331079019110675e-07 65=-0.5714285714285714 67=-7.24298566927617e-07 68=0.5714286230354422
+69=1.3958479424484754e-07 70=-1.0000001213481386e-12 73=-2.146460277847622e-22
+75=-0.020000000001 76=2.183289743347207e-21 77=-1.9018721602171634e-21 78=0.060000000003
+79=-0.020000000001 80=-0.020000000001 84=-0.020000000001 86=-1.0000001213481386e-12
+87=-0.020000000001 88=0.040000000003 93=-0.020000000001 94=-1.0041905836420229e-12
+96=-0.020000000001 98=0.04000000000300419 109=8.918883643393947e-16 112=-3.704327283859191e-16
+113=-6.390423933682413e-17 114=-4.575513966166516e-16 136=-2.661211487780133e-16
+139=8.97051951866343e-16 140=-1.54310019605635e-17 141=-5.3613958249569987e-17
+143=-5.618858428781963e-16 145=-2.0497127479264512e-16 148=1.6957438776635626e-16
+149=5.288019877531709e-16 150=-3.5950772900925496e-17 151=-4.574543278259565e-16
+154=-4.2079594076873637e-16 157=-1.343077683685839e-16 158=7.987581370173281e-18
+159=5.47116127767147e-16 167=-4.574543278259565e-16 169=4.574543278259565e-16
+175=-5.618858428781963e-16 179=5.618858428781963e-16 198=-0.07 199=-0.42000000000000004 200=0.2
+201=-0.35000000000000003 202=-0.41100000000000003 203=-0.061 204=-0.427 205=0.2 206=0.2
+207=-0.002 208=-0.347 209=0.7482664463587348
+",
+    ];
+}
