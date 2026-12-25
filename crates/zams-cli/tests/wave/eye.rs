@@ -198,6 +198,14 @@ fn million_ui_projected_reader_stays_under_128_mib() {
     let mut peak = 0;
     while child.try_wait().unwrap().is_none() {
         if let Ok(s) = fs::read_to_string(&status) {
+            // The first /proc snapshot can still describe the test runner
+            // before exec. Only charge the eye reader for its own VmHWM.
+            if !s
+                .lines()
+                .any(|line| line.split_whitespace().eq(["Name:", "zams"]))
+            {
+                continue;
+            }
             if let Some(kib) = s.lines().find_map(|line| line.strip_prefix("VmHWM:")) {
                 peak = peak.max(
                     kib.split_whitespace()
