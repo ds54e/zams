@@ -50,6 +50,9 @@ pub(super) struct BiasNoise {
 impl BiasNoise {
     pub(super) fn density(&self, hz: f64) -> Result<f64> {
         // Even a zero-power law validates hz. Keep the addition for signed zero.
+        if self.flicker.pwr == 0. && hz.is_finite() && hz > 0. {
+            return Ok(self.white + 0.);
+        }
         Ok(self.white + self.flicker.density(hz)?)
     }
 }
@@ -212,12 +215,40 @@ pub struct FeedbackBias {
     pub pinned: Vec<bool>,
 }
 
+// A byte per CSC entry is enough for circuits with repeated extracted
+// capacitances. Key by the entire word to keep signs of zero distinct.
+struct TailIndex {
+    slots: Vec<u8>,
+    caps: Vec<f64>,
+}
+
+impl TailIndex {
+    fn new(capacitance: &[f64], active: &[usize]) -> Option<Self> {
+        if active.len() < 512 {
+            return None;
+        }
+        let mut slots = vec![0; capacitance.len()];
+        let mut caps = vec![0.];
+        let mut index = std::collections::BTreeMap::new();
+        for &k in active {
+            let c = capacitance[k];
+            let slot = index.entry(c.to_bits()).or_insert_with(|| {
+                caps.push(c);
+                caps.len() - 1
+            });
+            slots[k] = u8::try_from(*slot).ok()?;
+        }
+        Some(Self { slots, caps })
+    }
+}
+
 pub(super) struct FrozenMatrix {
     symbolic: crate::sparse_lu::ComplexSymbolicCache,
     pattern: CscPattern,
     conductance: Vec<f64>,
     capacitance: Vec<f64>,
     cap_entries: Vec<usize>,
+    tail_index: std::sync::OnceLock<Option<TailIndex>>,
     channels: std::sync::Arc<[Channel]>,
     channel_slots: Vec<Vec<usize>>,
     dc_chords: Vec<usize>,
@@ -351,6 +382,7 @@ impl FrozenMatrix {
             conductance,
             capacitance,
             cap_entries,
+            tail_index: Default::default(),
             channels: circuit.channels.clone(),
             channel_slots,
             dc_chords,
@@ -359,18 +391,23 @@ impl FrozenMatrix {
     }
 
     fn noise_tails(&self, hz: f64) -> impl ExactSizeIterator<Item = Z> + '_ {
-        // The adjoint consumes one tail per CSC slot. Emit exact zeros
-        // between capacitive slots without evaluating compensated products.
-        let mut caps = self.cap_entries.iter().copied().peekable();
-        (0..self.capacitance.len()).map(move |k| {
-            if caps.next_if_eq(&k).is_some() {
-                Z::new(
-                    0.,
-                    crate::complex::product_tail(self.capacitance[k], hz, std::f64::consts::TAU),
-                )
-            } else {
-                Z::default()
+        let index = self
+            .tail_index
+            .get_or_init(|| TailIndex::new(&self.capacitance, &self.cap_entries));
+        let tail = move |c| crate::complex::product_tail(c, hz, std::f64::consts::TAU);
+        let mut tails = [0.; 256];
+        if let Some(table) = index {
+            for (dst, &c) in tails.iter_mut().zip(&table.caps).skip(1) {
+                *dst = tail(c);
             }
+        }
+        self.capacitance.iter().enumerate().map(move |(k, &c)| {
+            let low = match index {
+                Some(table) => tails[usize::from(table.slots[k])],
+                None if c.to_bits() != 0 => tail(c),
+                None => 0.,
+            };
+            Z::new(0., low)
         })
     }
 
@@ -484,8 +521,7 @@ impl FrozenMatrix {
         SweepLane {
             lu,
             work: vec![Z::default(); self.pattern.n],
-            values: self.conductance.iter().map(|&g| Z::new(g, 0.)).collect(),
-            negative_zero: false,
+            values: vec![Z::default(); self.conductance.len()],
             port: None,
             scattering: Vec::with_capacity(self.channels.len()),
         }
@@ -495,36 +531,26 @@ impl FrozenMatrix {
         let SweepLane {
             lu,
             values,
-            negative_zero,
             scattering,
             ..
         } = lane;
         if !hz.is_finite() || hz < 0. {
             return Err(error("frequency must be finite and nonnegative"));
         }
-        // Restore additive stamps before applying any contributions. A slot
-        // can appear more than once and may also carry capacitance.
-        for &k in self.channel_slots.iter().flatten().chain(
-            self.line_delays
-                .iter()
-                .flat_map(|delay| delay.slots.iter().map(|(k, _)| k)),
-        ) {
-            values[k] = Z::new(self.conductance[k], 0.);
+        // G and C were merged in CSC order at freeze time. Restore even
+        // structural zeros (including at -0 Hz) before adding overlays.
+        // LU rounds C*f before multiplying by tau, unlike symmetric LDLᵀ.
+        for ((v, &g), &c) in values
+            .iter_mut()
+            .zip(&self.conductance)
+            .zip(&self.capacitance)
+        {
+            *v = Z::new(g, (c * hz) * std::f64::consts::TAU);
         }
-        // At -0 Hz even implicit +0 entries acquire a negative sign. Refresh
-        // every slot there and on the first point back at a positive sign.
-        if hz.is_sign_negative() || *negative_zero {
-            for (v, &c) in values.iter_mut().zip(&self.capacitance) {
-                v.im = (c * hz) * std::f64::consts::TAU;
+        if hz == 0. {
+            for &k in &self.dc_chords {
+                values[k].re = -1.;
             }
-        } else {
-            for &k in &self.cap_entries {
-                values[k].im = (self.capacitance[k] * hz) * std::f64::consts::TAU;
-            }
-        }
-        *negative_zero = hz.is_sign_negative();
-        for &k in &self.dc_chords {
-            values[k].re = if hz == 0. { -1. } else { self.conductance[k] };
         }
         for delay in &self.line_delays {
             delay.apply(hz, values);
@@ -638,11 +664,7 @@ impl FrozenMatrix {
         }
         use std::sync::atomic::{AtomicBool, Ordering};
         let fallback = AtomicBool::new(false);
-        let chunks = frequencies.len().clamp(1, SWEEP_CHUNKS);
-        let lanes = workers.min(chunks).max(1);
-        let boundary = |len: usize, count: usize, i: usize| {
-            i * (len / count) + i.min(len % count)
-        };
+        let lanes = workers.min(frequencies.len()).clamp(1, SWEEP_CHUNKS);
         // Each lane owns one contiguous, ascending range of the grid, with any
         // buffered solutions packed end to end.
         let n = rhs.len();
@@ -665,14 +687,22 @@ impl FrozenMatrix {
             })
             .collect();
         let grid = |lane: usize| {
-            let point = |lane| boundary(frequencies.len(), chunks, boundary(chunks, lanes, lane));
+            // LDLᵀ has no pivot history. Split by points so 8 lanes do
+            // equal work on a 400-point grid, even though 8 doesn't divide 20.
+            let point = |lane: usize| {
+                lane * (frequencies.len() / lanes) + lane.min(frequencies.len() % lanes)
+            };
             &frequencies[point(lane)..point(lane + 1)]
         };
         // Overwrite `x` with the solution at `hz`. False sends the sweep to LU.
         let solve = |ws: &mut ComplexLdlWorkspace, values: &mut [Z], hz: f64, x: &mut [Z]| {
             let omega = hz * std::f64::consts::TAU;
-            for (k, out) in values.iter_mut().enumerate() {
-                *out = Z::new(self.conductance[k], self.capacitance[k] * omega);
+            for ((out, &g), &c) in values
+                .iter_mut()
+                .zip(&self.conductance)
+                .zip(&self.capacitance)
+            {
+                *out = Z::new(g, c * omega);
             }
             x.copy_from_slice(rhs);
             plan.factor_into(values, ws).is_ok()
@@ -755,11 +785,518 @@ impl FrozenMatrix {
     }
 }
 
+// A long sweep can reuse more than the AMD order. Record the
+// Gilbert–Peierls reach and scatter G,C directly into pivot coordinates.
+// Only admit this schedule while the ordinary LU would make *the same*
+// pivot choices. In particular, a chunk begins with a fresh pivot search.
+struct FixedLuPlan {
+    columns: Vec<FixedColumn>,
+    stamps: Vec<(usize, f64, f64)>,
+    lower: Vec<usize>,
+    upper: Vec<usize>,
+}
+
+struct FixedColumn {
+    input: usize,
+    pivot: usize,
+    matched: usize,
+    stamps: std::ops::Range<usize>,
+    lower: std::ops::Range<usize>,
+    upper: std::ops::Range<usize>,
+    growth_limit: f64,
+}
+
+struct FixedFactors {
+    l: Vec<Z>,
+    u: Vec<Z>,
+    d: Vec<Z>,
+    x: Vec<Z>,
+}
+
+impl FixedLuPlan {
+    fn build(matrix: &FrozenMatrix, hz: f64) -> Option<Self> {
+        use crate::sparse_lu::{match_columns, ordering};
+        let pattern = &matrix.pattern;
+        let n = pattern.n;
+        let matched = match_columns(pattern).ok()?;
+        let order = ordering::amd(pattern, &matched);
+        let mut rank = vec![0; n];
+        for (k, &j) in order.iter().enumerate() {
+            rank[matched[j]] = k;
+        }
+
+        let nnz = pattern.row_idx.len();
+        let mut plan = Self {
+            columns: Vec::with_capacity(n),
+            stamps: Vec::with_capacity(nnz),
+            lower: Vec::with_capacity(nnz),
+            upper: Vec::with_capacity(nnz),
+        };
+        let mut position = vec![n; n];
+        let mut mark = vec![n; n];
+        let mut stack = Vec::new();
+        let mut reach = Vec::new();
+        let mut x = vec![Z::default(); n];
+        let mut l = Vec::with_capacity(nnz);
+        for (k, &j) in order.iter().enumerate() {
+            let start = plan.stamps.len();
+            let mut scale = 0_f64;
+            for slot in pattern.col_ptr[j]..pattern.col_ptr[j + 1] {
+                let row = pattern.row_idx[slot];
+                let g = matrix.conductance[slot];
+                let c = matrix.capacitance[slot];
+                plan.stamps.push((row, g, c));
+                x[row] = Z::new(g, c * hz * std::f64::consts::TAU);
+                scale = scale.max(g.abs());
+            }
+            // G alone lower-bounds the input column norm at every f.
+            // Decline purely reactive columns and extreme scales.
+            let growth_limit = scale * (crate::linear::BACKWARD_LIMIT / f64::EPSILON * 0.5);
+            if !growth_limit.is_normal() {
+                return None;
+            }
+            let stamps = start..plan.stamps.len();
+            plan.stamps[stamps.clone()].sort_unstable_by_key(|&(row, ..)| rank[row]);
+
+            // Reverse postorder must include structural zeros. Traverse the
+            // original matched row order, even after an off-diagonal pivot.
+            reach.clear();
+            let edges = |i: usize| {
+                plan.columns
+                    .get(position[i])
+                    .map_or(0..0, |col| col.lower.clone())
+            };
+            for &(row, ..) in plan.stamps[stamps.clone()].iter().rev() {
+                if mark[row] == k {
+                    continue;
+                }
+                mark[row] = k;
+                stack.push((row, edges(row)));
+                while let Some((i, remaining)) = stack.last_mut() {
+                    if let Some(slot) = remaining.next() {
+                        let next = plan.lower[slot];
+                        if mark[next] != k {
+                            mark[next] = k;
+                            stack.push((next, edges(next)));
+                        }
+                    } else {
+                        reach.push(*i);
+                        stack.pop();
+                    }
+                }
+            }
+
+            let upper = plan.upper.len();
+            let mut best = n;
+            let mut max = 0.;
+            for &i in reach.iter().rev() {
+                let v = x[i];
+                let p = position[i];
+                if p < k {
+                    plan.upper.push(p);
+                    for slot in plan.columns[p].lower.clone() {
+                        x[plan.lower[slot]] -= l[slot] * v;
+                    }
+                    x[i] = Z::default();
+                } else {
+                    let a = v.abs();
+                    if a > max || (a == max && i < best) {
+                        best = i;
+                        max = a;
+                    }
+                }
+            }
+            if max == 0. || !max.is_finite() {
+                return None;
+            }
+            let m = matched[j];
+            let pivot = if position[m] == n && x[m].abs() >= crate::policy::LU_PIVOT_TOL * max {
+                m
+            } else {
+                best
+            };
+            position[pivot] = k;
+            let d = std::mem::take(&mut x[pivot]);
+            let lower = plan.lower.len();
+            for &i in reach.iter().rev() {
+                if position[i] == n {
+                    plan.lower.push(i);
+                    l.push(std::mem::take(&mut x[i]) / d);
+                }
+            }
+            // Keep the plan for sparse fills. Dense fronts use the general LU.
+            if plan.lower.len() + plan.upper.len() > nnz.saturating_mul(4) {
+                return None;
+            }
+            plan.columns.push(FixedColumn {
+                input: j,
+                pivot,
+                matched: m,
+                stamps,
+                lower: lower..plan.lower.len(),
+                upper: upper..plan.upper.len(),
+                growth_limit,
+            });
+        }
+        // Eliminate row permutations from the numeric inner loops.
+        for col in &mut plan.columns {
+            col.matched = position[col.matched];
+        }
+        for (i, ..) in &mut plan.stamps {
+            *i = position[*i];
+        }
+        for i in &mut plan.lower {
+            *i = position[*i];
+        }
+        Some(plan)
+    }
+
+    fn workspace(&self) -> FixedFactors {
+        FixedFactors {
+            l: vec![Z::default(); self.lower.len()],
+            u: vec![Z::default(); self.upper.len()],
+            d: vec![Z::default(); self.columns.len()],
+            x: vec![Z::default(); self.columns.len()],
+        }
+    }
+
+    // Reject a possible pivot change or excessive growth. The caller
+    // restores the reference pivot history before solving the failed point.
+    fn factor(&self, f: &mut FixedFactors, hz: f64, fresh: bool) -> bool {
+        let below = |v: Z, limit| v.re.abs() + v.im.abs() < limit;
+        let FixedFactors { l, u, d, x } = f;
+        if fresh {
+            x.fill(Z::default());
+        }
+        for (k, col) in self.columns.iter().enumerate() {
+            for &(i, g, c) in &self.stamps[col.stamps.clone()] {
+                x[i] = Z::new(g, c * hz * std::f64::consts::TAU);
+            }
+            for slot in col.upper.clone() {
+                let p = self.upper[slot];
+                let v = std::mem::take(&mut x[p]);
+                if !below(v, col.growth_limit) {
+                    return false;
+                }
+                u[slot] = v;
+                for t in self.columns[p].lower.clone() {
+                    x[self.lower[t]] -= l[t] * v;
+                }
+            }
+            let diag = std::mem::take(&mut x[k]);
+            let peak = diag.re.abs().max(diag.im.abs());
+            if !peak.is_normal() || !below(diag, col.growth_limit) {
+                return false;
+            }
+            d[k] = diag;
+            // A fresh off-diagonal must still win the maximum (including
+            // original-row tie breaks), with no eligible matched diagonal.
+            if fresh && col.matched != k {
+                let max = diag.abs();
+                if col.matched > k && x[col.matched].abs() >= crate::policy::LU_PIVOT_TOL * max {
+                    return false;
+                }
+                for &i in &self.lower[col.lower.clone()] {
+                    let a = x[i].abs();
+                    if a > max || (a == max && self.columns[i].pivot < col.pivot) {
+                        return false;
+                    }
+                }
+            }
+            // max(|Re|,|Im|) <= |z| <= |Re|+|Im|. Leave a factor
+            // of two for rounding. Near the threshold defer to pivoted LU.
+            let limit = peak * (0.5 / crate::policy::LU_PIVOT_TOL);
+            for t in col.lower.clone() {
+                let v = std::mem::take(&mut x[self.lower[t]]);
+                if !below(v, limit) {
+                    return false;
+                }
+                l[t] = v / diag;
+            }
+        }
+        true
+    }
+
+    fn solve(&self, f: &FixedFactors, rhs: &mut [Z], work: &mut [Z]) {
+        for (v, col) in work.iter_mut().zip(&self.columns) {
+            *v = rhs[col.pivot];
+        }
+        for (k, col) in self.columns.iter().enumerate() {
+            let v = work[k];
+            for t in col.lower.clone() {
+                work[self.lower[t]] -= f.l[t] * v;
+            }
+        }
+        for (k, col) in self.columns.iter().enumerate().rev() {
+            let v = work[k] / f.d[k];
+            rhs[col.input] = v;
+            for t in col.upper.clone() {
+                work[self.upper[t]] -= f.u[t] * v;
+            }
+        }
+    }
+
+    // Same Uᵀ then Lᵀ gather as ComplexGpLu::solve_transpose. The
+    // recorded lower indices already include the inverse row permutation.
+    fn transpose(&self, f: &FixedFactors, rhs: &mut [Z], work: &mut [Z]) {
+        for (k, col) in self.columns.iter().enumerate() {
+            let mut v = rhs[col.input];
+            for t in col.upper.clone() {
+                v -= f.u[t] * work[self.upper[t]];
+            }
+            work[k] = v / f.d[k];
+        }
+        for (k, col) in self.columns.iter().enumerate().rev() {
+            let mut v = work[k];
+            for t in col.lower.clone() {
+                v -= f.l[t] * work[self.lower[t]];
+            }
+            work[k] = v;
+            rhs[col.pivot] = v;
+        }
+    }
+
+    // Keep ComplexGpLu's growth test, compensated residual order and
+    // stopping rule. Bind the original RHS row and both stamp words once,
+    // before the correction loop. The low word is purely imaginary.
+    fn adjoint<'a>(
+        &self,
+        f: &FixedFactors,
+        hz: f64,
+        rhs: &[Z],
+        work: &mut [Z],
+        scratch: &'a mut AdjointWork,
+    ) -> Result<&'a [ComplexSum]> {
+        let AdjointWork {
+            correction,
+            h,
+            residuals,
+            ..
+        } = scratch;
+        correction.resize(rhs.len(), Z::default());
+        h.resize(rhs.len(), ComplexSum::default());
+        correction.copy_from_slice(rhs);
+        self.transpose(f, correction, work);
+        for (x, &v) in h.iter_mut().zip(correction.iter()) {
+            *x = ComplexSum::from(v);
+        }
+        // Late pivots often trigger refinement. Testing in reverse
+        // changes only where this existential check short-circuits.
+        const GROWTH: f64 = 256.;
+        if !self.columns.iter().enumerate().rev().any(|(i, col)| {
+            let scale = self.stamps[col.stamps.clone()]
+                .iter()
+                .fold(0f64, |m, &(_, g, c)| {
+                    m.max(Z::new(g, c * hz * std::f64::consts::TAU).abs())
+                });
+            let p = f.d[i].abs();
+            p * GROWTH < scale
+                || p > scale * GROWTH
+                || f.u[col.upper.clone()]
+                    .iter()
+                    .any(|u| u.abs() > p.min(scale) * GROWTH)
+        }) {
+            return Ok(h);
+        }
+        residuals.clear();
+        residuals.reserve(self.stamps.len());
+        for &(i, g, c) in &self.stamps {
+            let row = self.columns[i].pivot;
+            let coefficient = Z::new(g, c * hz * std::f64::consts::TAU) * -1.;
+            let low = if c == 0. {
+                0.
+            } else {
+                -crate::complex::product_tail(c, hz, std::f64::consts::TAU)
+            };
+            residuals.push((row, coefficient, low));
+        }
+        for _ in 0..3 {
+            for col in &self.columns {
+                let mut residual = ComplexSum::from(rhs[col.input]);
+                for &(i, scale, low) in &residuals[col.stamps.clone()] {
+                    let v = h[i];
+                    residual.add_scaled(v, scale);
+                    if low != 0. {
+                        residual.add_scaled(v, Z::new(-0., low));
+                    }
+                }
+                correction[col.input] = residual.value();
+            }
+            self.transpose(f, correction, work);
+            let mut converged = true;
+            for (x, &d) in h.iter_mut().zip(correction.iter()) {
+                converged &= d.abs() <= f64::EPSILON * x.value().abs();
+                x.add(d);
+                if !x.value().is_finite() {
+                    return Err(error("non-finite noise adjoint"));
+                }
+            }
+            if converged {
+                break;
+            }
+        }
+        Ok(h)
+    }
+}
+
+#[derive(Default)]
+struct AdjointWork {
+    general: Option<NoiseAdjointScratch>,
+    correction: Vec<Z>,
+    h: Vec<ComplexSum>,
+    residuals: Vec<(usize, Z, f64)>,
+}
+
+enum Factors<'a> {
+    Planned(&'a FixedLuPlan, &'a FixedFactors, &'a mut [Z]),
+    Pivoted(&'a mut SweepLane),
+}
+
+impl Factors<'_> {
+    fn solve(&mut self, rhs: &mut [Z]) {
+        match self {
+            Self::Planned(plan, factors, work) => plan.solve(factors, rhs, work),
+            Self::Pivoted(lane) => lane.lu.solve(rhs, &mut lane.work),
+        }
+    }
+}
+
+// The pivoted solver remains the authority on ambiguous multipliers,
+// growth, and matrices with frequency-dependent overlays.
+struct PlannedSweep<'a> {
+    matrix: &'a FrozenMatrix,
+    plan: Option<FixedLuPlan>,
+    // Serialize only cold workspace creation on fallback.
+    fallback: std::sync::Mutex<()>,
+}
+
+struct PlannedLane {
+    factors: Option<FixedFactors>,
+    general: Option<SweepLane>,
+    work: Vec<Z>,
+    first: Option<f64>,
+    fallback: bool,
+}
+
+impl PlannedLane {
+    fn start_chunk(&mut self) {
+        self.first = None;
+        self.fallback = false;
+    }
+}
+
+impl<'a> PlannedSweep<'a> {
+    fn new(matrix: &'a FrozenMatrix, frequencies: &[f64]) -> Self {
+        let plan = if frequencies.len() >= SWEEP_CHUNKS
+            && matrix.pattern.n > crate::linear::DENSE_MAX
+            && matrix.line_delays.is_empty()
+            && matrix.channels.is_empty()
+            && matrix.dc_chords.is_empty()
+            && frequencies.iter().all(|f| f.is_finite() && *f >= 0.)
+        {
+            FixedLuPlan::build(matrix, frequencies[0])
+        } else {
+            None
+        };
+        Self {
+            matrix,
+            plan,
+            fallback: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn lane(&self) -> PlannedLane {
+        PlannedLane {
+            factors: self.plan.as_ref().map(FixedLuPlan::workspace),
+            general: None,
+            work: self
+                .plan
+                .as_ref()
+                .map_or_else(Vec::new, |_| vec![Z::default(); self.matrix.pattern.n]),
+            first: None,
+            fallback: false,
+        }
+    }
+
+    fn at<'b>(&'b self, lane: &'b mut PlannedLane, hz: f64) -> Result<Factors<'b>> {
+        if let (Some(plan), Some(f)) = (&self.plan, &mut lane.factors) {
+            if !lane.fallback && plan.factor(f, hz, lane.first.is_none()) {
+                lane.first.get_or_insert(hz);
+                return Ok(Factors::Planned(plan, f, &mut lane.work));
+            }
+        }
+        let general = match &mut lane.general {
+            Some(general) => general,
+            slot @ None => {
+                let _guard = self.fallback.lock().unwrap();
+                let lu = self.matrix.symbolic.workspace(&self.matrix.pattern)?;
+                slot.insert(self.matrix.lane(lu))
+            }
+        };
+        if !lane.fallback {
+            general.lu.start_frequency_chunk();
+            // The accepted prefix used exactly the first point's pivots.
+            // Reinstall those pivots once. A refactor overwrites all numeric
+            // values, so no intervening solve or projection is repeated.
+            if let Some(first) = lane.first {
+                self.matrix.factor_at(general, first)?;
+            }
+            lane.fallback = true;
+        }
+        self.matrix.factor_at(general, hz)?;
+        Ok(Factors::Pivoted(general))
+    }
+
+    fn run<T: Send, W>(
+        &self,
+        frequencies: &[f64],
+        workers: usize,
+        init: impl Fn() -> Result<W> + Sync,
+        sample: impl Fn(&mut W, f64, Factors<'_>) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        if self.plan.is_none() {
+            return self.matrix.frequency_sweep(workers)?.run(
+                frequencies,
+                init,
+                |worker, _, hz, lane| sample(worker, hz, Factors::Pivoted(lane)),
+            );
+        }
+        self.run_chunks(frequencies, workers, init, |worker, lane, grid, points| {
+            for &hz in grid {
+                points.push(sample(worker, hz, self.at(lane, hz)?)?);
+            }
+            Ok(())
+        })
+    }
+
+    fn run_chunks<T: Send, W>(
+        &self,
+        frequencies: &[f64],
+        workers: usize,
+        init: impl Fn() -> Result<W> + Sync,
+        run: impl Fn(&mut W, &mut PlannedLane, &[f64], &mut Vec<T>) -> Result<()> + Sync,
+    ) -> Result<Vec<T>> {
+        if !(1..=SWEEP_CHUNKS).contains(&workers) {
+            return Err(error("frequency sweep requires 1..=20 workers"));
+        }
+        let count = workers.min(frequencies.len().max(1));
+        let mut jobs = [(); SWEEP_CHUNKS];
+        schedule_chunks(
+            &mut jobs[..count],
+            frequencies,
+            || Ok((self.lane(), init()?)),
+            |(lane, worker), _, _, grid, points| {
+                lane.start_chunk();
+                run(worker, lane, grid, points)
+            },
+        )
+    }
+}
+
 struct SweepLane {
     lu: ComplexGpLu,
     work: Vec<Z>,
     values: Vec<Z>,
-    negative_zero: bool,
     port: Option<Box<port::PortScratch>>,
     scattering: Vec<Vec<Z>>,
 }
@@ -793,47 +1330,85 @@ impl FrequencySweep<'_> {
         init: impl Fn() -> Result<W> + Sync,
         sample: impl Fn(&mut W, usize, f64, &mut SweepLane) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
-        let chunks = frequencies.len().clamp(1, SWEEP_CHUNKS);
-        let lanes = self.workers.min(chunks);
         let matrix = self.matrix;
+        let lanes = self.workers.min(frequencies.len().max(1));
         self.lanes
             .reserve_exact(lanes.saturating_sub(self.lanes.len()));
+        // Publish the symbolic analysis before entering the worker pool.
+        // Concurrent cold lookups could otherwise each run AMD.
         while self.lanes.len() < lanes {
             let lu = match self.lanes.first() {
                 Some(first) => first.lu.new_workspace()?,
-                None => matrix.symbolic.workspace(&matrix.pattern)?,
+                None => self.matrix.symbolic.workspace(&self.matrix.pattern)?,
             };
-            self.lanes.push(matrix.lane(lu));
+            self.lanes.push(self.matrix.lane(lu));
         }
-        let boundary = |len: usize, count: usize, i: usize| i * (len / count) + i.min(len % count);
-        let chunk = |i| boundary(chunks, lanes, i);
-        let point = |i| boundary(frequencies.len(), chunks, i);
-        let mut rows: Vec<_> = self.lanes[..lanes]
-            .iter_mut()
-            .map(|lane| (lane, Vec::new()))
-            .collect();
-        parallel(&mut rows, lanes, 1, |index, (lane, points)| {
-            let mut worker = init()?;
-            let assigned = chunk(index)..chunk(index + 1);
-            points.reserve_exact(point(assigned.end) - point(assigned.start));
-            for k in assigned {
+        schedule_chunks(
+            &mut self.lanes[..lanes],
+            frequencies,
+            init,
+            |worker, lane, start, grid, points| {
                 lane.lu.start_frequency_chunk();
-                let start = point(k);
-                for (offset, &hz) in frequencies[start..point(k + 1)].iter().enumerate() {
+                for (offset, &hz) in grid.iter().enumerate() {
                     matrix.factor_at(lane, hz)?;
-                    points.push(sample(&mut worker, start + offset, hz, lane)?);
+                    points.push(sample(worker, start + offset, hz, lane)?);
                 }
-            }
-            Ok(())
-        })?;
-        let mut rows = rows.into_iter();
-        let (_, mut result) = rows.next().unwrap();
-        result.reserve_exact(frequencies.len() - result.len());
-        for (_, points) in rows {
-            result.extend(points);
-        }
-        Ok(result)
+                Ok(())
+            },
+        )
     }
+}
+
+// NoiseStreamPlan and the original pivoted LU each use min(n, 20)
+// contiguous chunks. Assign whole chunks so worker count never changes
+// numeric history, even on an unsorted grid with duplicate frequencies.
+fn schedule_chunks<T: Send, W, L: Send>(
+    lanes: &mut [L],
+    frequencies: &[f64],
+    init: impl Fn() -> Result<W> + Sync,
+    run: impl Fn(&mut W, &mut L, usize, &[f64], &mut Vec<T>) -> Result<()> + Sync,
+) -> Result<Vec<T>> {
+    let count = lanes.len();
+    let chunks = frequencies.len().clamp(1, SWEEP_CHUNKS);
+    let point = |k: usize| k * (frequencies.len() / chunks) + k.min(frequencies.len() % chunks);
+    // Choose the closest chunk boundary to each worker's point quota.
+    // In particular, avoid putting all the longer chunks on the first workers.
+    let mut bounds = [0; SWEEP_CHUNKS + 1];
+    let mut k = 0;
+    for (i, end) in bounds[1..=count].iter_mut().enumerate() {
+        let target = (i + 1) * (frequencies.len() / count) + (i + 1).min(frequencies.len() % count);
+        k += 1;
+        while k < chunks - (count - i - 1)
+            && point(k + 1).abs_diff(target) < point(k).abs_diff(target)
+        {
+            k += 1;
+        }
+        *end = k;
+    }
+    let mut rows: Vec<_> = lanes.iter_mut().map(|lane| (lane, Vec::new())).collect();
+    parallel(&mut rows, count, 1, |index, (lane, points)| {
+        let mut worker = init()?;
+        let assigned = bounds[index]..bounds[index + 1];
+        points.reserve_exact(point(assigned.end) - point(assigned.start));
+        for k in assigned {
+            let start = point(k);
+            run(
+                &mut worker,
+                lane,
+                start,
+                &frequencies[start..point(k + 1)],
+                points,
+            )?;
+        }
+        Ok(())
+    })?;
+    let mut rows = rows.into_iter();
+    let (_, mut result) = rows.next().unwrap();
+    result.reserve_exact(frequencies.len() - result.len());
+    for (_, points) in rows {
+        result.extend(points);
+    }
+    Ok(result)
 }
 
 fn value(x: &[Z], node: Node) -> Z {
@@ -1160,7 +1735,7 @@ impl Circuit {
         if let Some(points) = matrix.try_ldl_ac_sweep(frequencies, &rhs, workers, &project)? {
             return Ok(points);
         }
-        matrix.sweep_with_workers(
+        PlannedSweep::new(&matrix, frequencies).run(
             frequencies,
             workers,
             || {
@@ -1169,12 +1744,12 @@ impl Circuit {
                     x: Vec::with_capacity(rhs.len()),
                 })
             },
-            |point, _, hz, lu, work, _| {
+            |point, hz, mut factors| {
                 // The solve overwrites its RHS. Restore every row, including
                 // zeros, before reusing this lane's storage across chunks.
                 point.frequency_hz = hz;
                 point.x.clone_from(&rhs);
-                lu.solve(&mut point.x, work);
+                factors.solve(&mut point.x);
                 if !point.x.iter().all(|z| z.is_finite()) {
                     return Err(error(format!("non-finite AC solution at {hz} Hz")));
                 }
@@ -1345,46 +1920,9 @@ impl Circuit {
             // A scalar total needs no persistent native table or source labels.
             let scalar = frequencies.len() == 1 && !ranking;
             let mut rows: Vec<(Node, Node)> = Vec::new();
-            // Two-axis streaming plan.
-            //
-            // * Axis 1 — frequency partition into at most `SWEEP_CHUNKS`
-            //   logical ranges. For native circuits this is the
-            //   descriptor-ordered `NoiseStreamPlan::freq_chunks`. The
-            //   count never collapses with the native source population
-            //   (the old `frequencies.chunks(chunk_len)` collapsed to one
-            //   point per outer chunk at ~50 k / 524 k / 1 M sources).
-            //   Non-native circuits take the same `min(n_freqs, 20)`
-            //   partition so the outer-lane dispatch still sees every
-            //   lane even when no native density tape is needed.
-            // * Axis 2 — inside each coarse range, sub-partition on the
-            //   descriptor-ordered native density tape so the live
-            //   working tape stays within `TAPE_BUDGET_BYTES` (8 MiB).
-            //   Non-native sweeps use `chunk_len = usize::MAX` and run
-            //   each coarse range in one pass.
-            let stream_plan = circuit.noise_stream_plan(frequencies.len());
-            let axis1 = frequencies.len().clamp(1, SWEEP_CHUNKS);
-            let coarse_ranges: Vec<(usize, usize)> = match &stream_plan {
-                Some(plan) => {
-                    debug_assert_eq!(
-                        plan.freq_chunks().len(),
-                        axis1,
-                        "noise_stream plan must expose min(n_freqs, SWEEP_CHUNKS) chunks",
-                    );
-                    plan.freq_chunks().to_vec()
-                }
-                None => {
-                    let base = frequencies.len() / axis1;
-                    let rem = frequencies.len() % axis1;
-                    let mut ranges = Vec::with_capacity(axis1);
-                    let mut cursor = 0usize;
-                    for c in 0..axis1 {
-                        let len = base + usize::from(c < rem);
-                        ranges.push((cursor, cursor + len));
-                        cursor += len;
-                    }
-                    ranges
-                }
-            };
+            // The common sweep scheduler partitions frequencies exactly
+            // as NoiseStreamPlan does. Subdivide only the live native tape
+            // inside a chunk, keeping the pivot history across tape batches.
             let chunk_len = circuit.noise_chunk_len();
 
             // Bootstrap descriptor-ordered source rows and labels from a
@@ -1427,38 +1965,12 @@ impl Circuit {
                 .as_ref()
                 .map_or((&labels, None), |g| (&g.names, Some(g.slot.as_slice())));
 
-            // Parallel outer-lane dispatch across `coarse_ranges`. Each
-            // lane owns one `ComplexGpLu` and does 1 symbolic + numeric
-            // factor plus `len - 1` refactors across its assigned
-            // frequency range — the inner `.chunks(chunk_len)` loop
-            // only partitions the live native density tape, never the
-            // LU factor. So lanes NEVER collapse to 1T even when
-            // `chunk_len == 1` at the 524,289 / 1,000,000-source cliff.
-            let range_count = coarse_ranges.len();
-            let lanes = workers.min(range_count).max(1);
-            let boundary =
-                |len: usize, count: usize, i: usize| i * (len / count) + i.min(len % count);
-            let mut lane_outputs: Vec<Vec<(usize, RankedNoisePoint)>> =
-                (0..lanes).map(|_| Vec::new()).collect();
-            parallel(&mut lane_outputs, lanes, 1, |lane_idx, acc| {
-                let r_start = boundary(range_count, lanes, lane_idx);
-                let r_end = boundary(range_count, lanes, lane_idx + 1);
-                if r_start == r_end {
-                    return Ok(());
-                }
-                let assigned: usize = coarse_ranges[r_start..r_end]
-                    .iter()
-                    .map(|(a, b)| b - a)
-                    .sum();
-                acc.reserve(assigned);
-                let mut lane = matrix.lane(ComplexGpLu::analyze(&matrix.pattern)?);
-                let mut scratch = NoiseAdjointScratch::new(selector.len());
-                for &(fstart, fend) in &coarse_ranges[r_start..r_end] {
-                    // One full numeric factor at the first frequency of
-                    // the range; every subsequent `factor_at` refactors.
-                    lane.lu.start_frequency_chunk();
-                    let coarse_freqs = &frequencies[fstart..fend];
-                    let mut sub_start = 0usize;
+            let sweep = PlannedSweep::new(&matrix, frequencies);
+            sweep.run_chunks(
+                frequencies,
+                workers,
+                || Ok((AdjointWork::default(), Vec::with_capacity(names.len()), Vec::new())),
+                |(scratch, contributions, grid), lane, coarse_freqs, acc| {
                     for sub_chunk in coarse_freqs.chunks(chunk_len) {
                         // Only the native tapes need a strictly increasing
                         // grid. Keep the requested order (including repeats)
@@ -1466,37 +1978,38 @@ impl Circuit {
                         let sorted = (chunk_len != usize::MAX
                             && !sub_chunk.is_sorted_by(|a, b| a < b))
                         .then(|| {
-                            let mut grid = sub_chunk.to_vec();
+                            grid.clear();
+                            grid.extend_from_slice(sub_chunk);
                             grid.sort_unstable_by(f64::total_cmp);
                             grid.dedup();
-                            grid
+                            grid.as_slice()
                         });
                         let native = if scalar {
                             Vec::new()
                         } else {
                             circuit.record_noise_tapes(
                                 bias,
-                                sorted.as_deref().unwrap_or(sub_chunk),
+                                sorted.unwrap_or(sub_chunk),
                                 1,
                             )?
                         };
                         for (index, &hz) in sub_chunk.iter().enumerate() {
-                            matrix.factor_at(&mut lane, hz)?;
-                            let SweepLane { lu, work, scattering, .. } = &mut lane;
-                            let h = scratch.solve(
-                                lu,
-                                matrix.noise_tails(hz),
-                                &selector,
-                                work,
-                            )?;
+                            let (h, scattering): (_, &[Vec<Z>]) = match sweep.at(lane, hz)? {
+                                Factors::Pivoted(lane) => {
+                                    let adjoint = scratch.general.get_or_insert_with(|| NoiseAdjointScratch::new(selector.len()));
+                                    (adjoint.solve(&lane.lu, matrix.noise_tails(hz), &selector, &mut lane.work)?, &lane.scattering)
+                                }
+                                Factors::Planned(plan, factors, work) => {
+                                    (plan.adjoint(factors, hz, &selector, work, scratch)?, &[])
+                                }
+                            };
                             let transfer = |p, n| {
                                 noise_weight(h, p).difference(noise_weight(h, n)).power()
                             };
-                            let mut contributions: Vec<_> = if slots.is_some() {
-                                (0..names.len()).map(|i| (i, 0.)).collect()
-                            } else {
-                                Vec::new()
-                            };
+                            contributions.clear();
+                            if slots.is_some() {
+                                contributions.extend((0..names.len()).map(|i| (i, 0.)));
+                            }
                             let mut next = 0;
                             let mut add = |value: f64| {
                                 if let Some(slots) = slots {
@@ -1616,32 +2129,16 @@ impl Circuit {
                                     input_psd,
                                 },
                                 contributors: contributions
-                                    .into_iter()
-                                    .map(|(i, psd)| (names[i].clone(), psd))
+                                    .iter()
+                                    .map(|&(i, psd)| (names[i].clone(), psd))
                                     .collect(),
                             };
-                            acc.push((fstart + sub_start + index, point));
+                            acc.push(point);
                         }
-                        sub_start += sub_chunk.len();
                     }
-                }
-                Ok(())
-            })?;
-
-            // Assemble the sweep in strict `0..frequencies.len()` order
-            // via each point's absolute-index slot, so
-            // `1T == 2T == 4T == 8T == 20T` holds bit-exactly.
-            let mut assembled: Vec<Option<RankedNoisePoint>> =
-                (0..frequencies.len()).map(|_| None).collect();
-            for lane_out in lane_outputs {
-                for (idx, point) in lane_out {
-                    assembled[idx] = Some(point);
-                }
-            }
-            Ok(assembled
-                .into_iter()
-                .map(|slot| slot.expect("noise lane produced every assigned frequency"))
-                .collect())
+                    Ok(())
+                },
+            )
         })
     }
 
@@ -2094,11 +2591,11 @@ impl Circuit {
         self.reject_osdi_delay()?;
         let ports = self.dc_stability_probe(probe)?;
         self.with_lti(backend, |_, _, matrix| {
-            matrix.sweep_with_workers(
+            PlannedSweep::new(&matrix, frequencies).run(
                 frequencies,
                 workers,
                 || Ok(vec![Z::default(); matrix.pattern.n]),
-                |rhs, _, hz, lu, work, _| {
+                |rhs, hz, factors| {
                     // In a reciprocal RLC network Y12 = Y21 identically. Avoid
                     // subtracting two rounded solves and assigning phase to noise.
                     if directed && self.core.passive_rlc {
@@ -2112,7 +2609,7 @@ impl Circuit {
                     } else {
                         Injection::Tian
                     };
-                    StabilityPoint::inject(ports, kind, hz, lu, rhs, work)
+                    StabilityPoint::inject(ports, kind, hz, rhs, factors)
                 },
             )
         })
@@ -2166,15 +2663,11 @@ impl Circuit {
             return Err(error("non-finite frozen STB Jacobian"));
         }
         let scratch = || vec![Z::default(); state.len()];
-        let sample = |hz, lu: &ComplexGpLu, rhs: &mut [Z], work: &mut [Z]| {
-            StabilityPoint::inject((branch, p, n), Injection::FrozenTian, hz, lu, rhs, work)
+        let sweep = PlannedSweep::new(&matrix, frequencies);
+        let sample = |rhs: &mut Vec<Z>, hz, factors: Factors<'_>| {
+            StabilityPoint::inject((branch, p, n), Injection::FrozenTian, hz, rhs, factors)
         };
-        let points = matrix.sweep_with_workers(
-            frequencies,
-            workers,
-            || Ok(scratch()),
-            |rhs, _, hz, lu, work, _| sample(hz, lu, rhs, work),
-        )?;
+        let points = sweep.run(frequencies, workers, || Ok(scratch()), sample)?;
         if points
             .iter()
             .all(|p| p.return_ratio.abs() <= 8. * f64::EPSILON)
@@ -2182,8 +2675,12 @@ impl Circuit {
             return Err(error("open STB probe or unresolved loop gain"));
         }
         let mut rhs = scratch();
-        let refine = matrix.sampler(|_, hz, lu, work, _| sample(hz, lu, &mut rhs, work))?;
-        FrozenStability::measure(points, matrix.rhp_poles()?, refine)
+        let mut lane = sweep.lane();
+        let poles = sweep.rhp_poles(&mut lane)?;
+        // The adaptive sampler has its own pivot history, independent of DC.
+        lane.start_chunk();
+        let refine = |hz| sample(&mut rhs, hz, sweep.at(&mut lane, hz)?);
+        FrozenStability::measure(points, poles, refine)
     }
 }
 
@@ -2198,15 +2695,14 @@ impl StabilityPoint {
         (branch, p, n): (Node, Node, Node),
         kind: Injection,
         hz: f64,
-        lu: &ComplexGpLu,
         rhs: &mut [Z],
-        work: &mut [Z],
+        mut factors: Factors<'_>,
     ) -> Result<Self> {
         // Each lane reuses one RHS for all injections and frequencies.
         let mut solve = |row: Node| {
             rhs.fill(Z::default());
             rhs[row.0] = ONE;
-            lu.solve(rhs, work);
+            factors.solve(rhs);
             if matches!(kind, Injection::FrozenTian) && rhs.iter().any(|z| !z.is_finite()) {
                 return Err(error(format!("non-finite STB injection at {hz} Hz")));
             }
@@ -2286,33 +2782,36 @@ pub struct FrozenStability {
     pub stable: Option<bool>,
 }
 
-impl FrozenMatrix {
+impl PlannedSweep<'_> {
     // Nonzero eigenvalues of G^-1 C are -1/s for finite closed-loop
     // poles s. Delete zero columns and the corresponding rows before QR.
     // Reuse the AC stamp, including native charge at this exact bias.
-    fn rhp_poles(&self) -> Result<Option<usize>> {
-        if !self.line_delays.is_empty() || !self.channels.is_empty() || !self.dc_chords.is_empty() {
+    fn rhp_poles(&self, lane: &mut PlannedLane) -> Result<Option<usize>> {
+        let matrix = self.matrix;
+        if !matrix.line_delays.is_empty()
+            || !matrix.channels.is_empty()
+            || !matrix.dc_chords.is_empty()
+        {
             return Ok(None);
         }
         let column = |j: usize| {
-            (self.pattern.col_ptr[j]..self.pattern.col_ptr[j + 1]).filter_map(|k| {
-                let c = self.capacitance[k];
-                (c != 0.).then_some((self.pattern.row_idx[k], c))
+            (matrix.pattern.col_ptr[j]..matrix.pattern.col_ptr[j + 1]).filter_map(|k| {
+                let c = matrix.capacitance[k];
+                (c != 0.).then_some((matrix.pattern.row_idx[k], c))
             })
         };
         // Bound dense work as in the transient growth check.
         const MAX_COLUMNS: usize = 256;
-        let columns: Vec<_> = (0..self.pattern.n)
+        let columns: Vec<_> = (0..matrix.pattern.n)
             .filter(|&j| column(j).next().is_some())
             .take(MAX_COLUMNS + 1)
             .collect();
         if columns.len() > MAX_COLUMNS {
             return Ok(None);
         }
-        let mut lane = self.lane(self.symbolic.workspace(&self.pattern)?);
-        if self.factor_at(&mut lane, 0.).is_err() {
+        let Ok(mut factors) = self.at(lane, 0.) else {
             return Ok(None);
-        }
+        };
         // A floating capacitor can contribute two exactly opposite columns
         // but only one state. Factor C = U V^T with V_i = e_j - e_k for
         // such pairs. V^T G^-1 U keeps the nonzero spectrum without asking
@@ -2328,13 +2827,13 @@ impl FrozenMatrix {
             }
         }
         let mut inverse = Vec::with_capacity(states.len());
-        let mut rhs = vec![Z::default(); self.pattern.n];
+        let mut rhs = vec![Z::default(); matrix.pattern.n];
         for &(j, _) in &states {
             rhs.fill(Z::default());
             for (row, c) in column(j) {
                 rhs[row].re = c;
             }
-            lane.lu.solve(&mut rhs, &mut lane.work);
+            factors.solve(&mut rhs);
             if rhs.iter().any(|z| !z.is_finite()) {
                 return Err(error("non-finite frozen STB pole solve"));
             }
@@ -3222,6 +3721,94 @@ mod tests {
             sweep(&[f64::from_bits(1)]),
             Err(crate::api::AmsError::ProtocolViolation(msg)) if msg.contains("1/f noise density")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn planned_noise_matches_pivoted_adjoint_with_and_without_refinement() -> Result<()> {
+        let mut b = CircuitBuilder::new();
+        let input = b.node("in");
+        let mut prev = input;
+        // A resistive ladder with shunts is well conditioned at low f.
+        // At high f the large floating capacitor nearly shorts its ends.
+        for i in 0..64 {
+            let next = b.private_node();
+            b.resistor(prev, next, 10. + (i % 7) as f64);
+            b.resistor(prev, GROUND, 100.);
+            b.capacitor(prev, GROUND, 1e-14);
+            prev = next;
+        }
+        b.capacitor(input, prev, 1e-6);
+        let c = b.build()?;
+        c.with_lti(&Backend::Auto, |_, _, matrix| {
+            let plan = FixedLuPlan::build(&matrix, 1.).unwrap();
+            let mut f = plan.workspace();
+            let mut reference = matrix.lane(matrix.symbolic.workspace(&matrix.pattern)?);
+            let selector = c.output_selector((prev, input))?;
+            let mut work = vec![Z::default(); selector.len()];
+            let mut scratch = AdjointWork::default();
+            for (hz, refine) in [(1., false), (1e7, true), (10., false)] {
+                matrix.factor_at(&mut reference, hz)?;
+                let factor = reference.lu.noise_factor(matrix.noise_tails(hz));
+                assert_eq!(factor.needs_refinement(), refine);
+                let expected = factor.refined_adjoint(&selector, &mut reference.work)?;
+                assert!(plan.factor(&mut f, hz, hz == 1.));
+                let actual = plan.adjoint(&f, hz, &selector, &mut work, &mut scratch)?;
+                for (a, b) in actual.windows(2).zip(expected.windows(2)) {
+                    let bits = |pair: &[ComplexSum]| {
+                        let z = pair[0].difference(pair[1]);
+                        [z.re.to_bits(), z.im.to_bits()]
+                    };
+                    assert_eq!(bits(a), bits(b));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn fixed_lu_follows_locked_pivots_and_falls_back_before_projection() -> Result<()> {
+        // This two-row block changes its fresh pivot between 1 and 73 Hz.
+        // At 73 Hz the locked off-diagonal is still valid. At 1 kHz the
+        // conservative multiplier bound sends us to the general LU.
+        // Pad past the dense threshold with independent RC nodes.
+        let mut deck = String::from("I1 0 a AC 1\nRa a 0 100\nCa a 0 1m\nG1 b 0 a 0 1\nRb b 0 1.7\nG2 a 0 b 0 0.37\nCb b 0 2m\n");
+        for i in 0..40 {
+            deck += &format!("R{i} p{i} 0 47\nC{i} p{i} 0 1n\n");
+        }
+        let c = parse_netlist(&deck)?;
+        let grid = [1., 73., 1e3, 73., 73., 12., -0., 0.].repeat(10);
+        let rhs = c.ac_rhs(None)?;
+        let bits = |x: &[Z]| {
+            x.iter()
+                .flat_map(|z| [z.re.to_bits(), z.im.to_bits()])
+                .collect::<Vec<_>>()
+        };
+        let expected = c.with_lti(&Backend::Auto, |_, _, matrix| {
+            let sweep = PlannedSweep::new(&matrix, &grid);
+            assert!(sweep.plan.is_some());
+            let mut lane = sweep.lane();
+            for hz in [1., 73.] {
+                sweep.at(&mut lane, hz)?;
+                assert!(!lane.fallback);
+            }
+            sweep.at(&mut lane, 1e3)?;
+            assert!(lane.fallback);
+            baseline_sweep(&matrix, &grid, 1, |_, lane| {
+                let mut x = rhs.clone();
+                lane.lu.solve(&mut x, &mut lane.work);
+                Ok(bits(&x))
+            })
+        })?;
+        for workers in [1, 4, 8, 20] {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let actual = c.map_ac_frequencies_ref(&grid, None, workers, &Backend::Auto, |p| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                bits(&p.x)
+            })?;
+            assert_eq!(calls.into_inner(), grid.len());
+            assert_eq!(actual, expected);
+        }
         Ok(())
     }
 
