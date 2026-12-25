@@ -38,11 +38,13 @@ pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     (sum, (a - (sum - bb)) + (b - bb))
 }
 
+const NATIVE_FMA: bool = cfg!(any(target_feature = "fma", target_arch = "aarch64"));
+
 // Given prod = RN(a*x), recover the exact product remainder without a
 // per-entry call to the FMA runtime on portable builds.
 #[inline]
 fn two_prod_err(a: f64, x: f64, prod: f64) -> f64 {
-    if cfg!(any(target_feature = "fma", target_arch = "aarch64")) {
+    if NATIVE_FMA {
         return a.mul_add(x, -prod);
     }
 
@@ -80,7 +82,13 @@ fn two_prod_err(a: f64, x: f64, prod: f64) -> f64 {
 fn subtract_product(sum: &mut f64, tail: &mut f64, a: f64, x: f64) -> f64 {
     let term = -a * x;
     let (next, low) = two_sum(*sum, term);
-    *tail += low + two_prod_err(-a, x, term);
+    // Multiplication by ±1 is exact even for subnormals. Keep the sum's
+    // rounding error but skip the Dekker split for unit coefficients.
+    *tail += if !NATIVE_FMA && a.abs() == 1. {
+        low
+    } else {
+        low + two_prod_err(-a, x, term)
+    };
     *sum = next;
     term
 }
@@ -423,8 +431,8 @@ impl Matrix {
         self.residual_check(x, b, None, |s, _| values[s], 1).eta
     }
 
-    /// Screen packed rows with ordinary sums. Retry only a failing row
-    /// with the compensated recurrence used for iterative refinement.
+    /// Measure long rows with compensation. Short rows must either all
+    /// pass the ordinary screen or all pass with compensation.
     pub(crate) fn backward_error_exceeds(
         &self,
         values: &[f64],
@@ -449,7 +457,7 @@ impl Matrix {
 
     fn packed_error_exceeds<const TRIAL: bool>(
         &self,
-        mut values: &[f64],
+        values: &[f64],
         x: &[f64],
         b: &[f64],
         tau: f64,
@@ -461,8 +469,12 @@ impl Matrix {
         }
         assert_eq!(b.len(), self.dim());
         debug_assert_eq!(values.len(), self.nnz());
-        for (i, &rhs) in b.iter().enumerate() {
-            let (row, coefficients) = self.packed_row(i, &mut values);
+        let mut retry = false;
+        let exceeds = self.any_packed_row(values, b, |row, coefficients, rhs| {
+            // A long dot product can lose more than the entire tolerance.
+            if row.len() > DENSE_MAX {
+                return compensated_row_exceeds(row, coefficients, x, rhs, tau);
+            }
             let mut sum = if TRIAL { rhs } else { 0. };
             let mut scale = rhs.abs();
             for (j, a) in packed_entries(row, coefficients) {
@@ -480,33 +492,67 @@ impl Matrix {
                 // rows above ETA_FLOOR each sum and product error is at
                 // most eps * scale (see measure_rows). Half the tolerance
                 // covers 4*n such errors, including rounding of the tail
-                // and final ratio. Retry long, extreme and close rows.
-                if row.len() <= DENSE_MAX
-                    && scale <= f64::MAX / 4.
+                // and final ratio. Retry extreme and close rows.
+                if scale <= f64::MAX / 4.
                     && tau >= 8. * DENSE_MAX as f64 * f64::EPSILON
                     && r <= (0.5 * tau) * scale
                 {
-                    continue;
+                    return false;
                 }
+                compensated_row_exceeds(row, coefficients, x, rhs, tau)
             } else {
                 // r < limit implies r <= limit.next_down(). This fast
                 // test also proves r and scale finite. Divide at ties.
                 let limit = tau * scale;
                 if r < limit && limit <= f64::MAX {
-                    continue;
+                    return false;
                 }
                 if !r.is_finite() || !scale.is_finite() {
                     return true;
                 }
                 if scale <= ETA_FLOOR || (limit.is_finite() && r / scale <= tau) {
-                    continue;
+                    return false;
                 }
+                retry = true;
+                true
             }
-            if compensated_row_exceeds(row, coefficients, x, rhs, tau) {
-                return true;
-            }
+        });
+        // The two maxima may occur on different rows. Stop the ordinary
+        // screen at its first failure and retry the entire block once.
+        if retry {
+            self.retry_packed_error(values, x, b, tau)
+        } else {
+            exceeds
         }
-        false
+    }
+
+    #[cold]
+    fn retry_packed_error(&self, values: &[f64], x: &[f64], b: &[f64], tau: f64) -> bool {
+        self.any_packed_row(values, b, |row, coefficients, rhs| {
+            compensated_row_exceeds(row, coefficients, x, rhs, tau)
+        })
+    }
+
+    // Choose the storage layout once per pass. On frozen blocks each
+    // pair of adjacent offsets bounds both slices of a short row.
+    #[inline]
+    fn any_packed_row(
+        &self,
+        mut values: &[f64],
+        b: &[f64],
+        mut exceeds: impl FnMut(&[(usize, f64)], &[f64], f64) -> bool,
+    ) -> bool {
+        if let Some(flat) = &self.flat {
+            return flat.offsets.windows(2).zip(b).any(|(w, &rhs)| {
+                let slots = w[0]..w[1];
+                exceeds(&flat.entries[slots.clone()], &values[slots], rhs)
+            });
+        }
+        self.rows.iter().zip(b).any(|(row, &rhs)| {
+            let (coefficients, rest) = values.split_at(row.len());
+            values = rest;
+            exceeds(row, coefficients, rhs)
+        })
     }
 
     /// Compute b - A x with compensation and return its backward error.
@@ -5782,6 +5828,50 @@ mod backward_error_tests {
                     assert_eq!(a.compensated_error_exceeds(&values, &x, &b, tau), eta > tau);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn packed_long_rows_cannot_hide_a_compensated_failure() {
+        let mut a = Matrix::new(4097);
+        for i in 0..2 {
+            a.add(i, 0, 1.);
+            for j in 1..a.dim() {
+                a.add(i, j, 2_f64.powi(-54));
+            }
+        }
+        for i in 2..a.dim() {
+            a.add(i, i, 1.);
+        }
+        let values: Vec<_> = a.rows().flatten().map(|&(_, v)| v).collect();
+        let x = vec![1.; a.dim()];
+        let mut b = vec![1.; a.dim()];
+        let tau = 256. * f64::EPSILON;
+        // The ordinary dot products both round to one. Only the first
+        // row fails that screen, but only the second fails with compensation.
+        b[0] += 2_f64.powi(-42);
+        assert!(a.backward_error_exceeds(&values, &x, &b, tau));
+    }
+
+    #[test]
+    fn packed_short_row_failure_rechecks_earlier_rows_with_compensation() {
+        let mut a = Matrix::new(3);
+        for i in 0..2 {
+            for j in 0..3 {
+                a.add(i, j, 1.);
+            }
+        }
+        // Both dot products lose the middle term. Row 0 only passes
+        // the plain test and row 1 only passes the compensated test.
+        let tiny = f64::EPSILON / 4.;
+        let values = [1., tiny, -1., 1., tiny, -1.];
+        let tau = 256. * f64::EPSILON;
+        let b = [-2. * tau, 2. * tau + tiny, 0.];
+        for frozen in [false, true] {
+            if frozen {
+                a.freeze();
+            }
+            assert!(a.backward_error_exceeds(&values, &[1.; 3], &b, tau));
         }
     }
 

@@ -2795,6 +2795,38 @@ mod tests {
     }
 
     #[test]
+    fn linked_star_expansions_pass_the_whole_block_compensated_limit() -> Result<()> {
+        const LEAVES: usize = 6_000;
+        let hub = |h: usize| 1 + h * (LEAVES + 1);
+        let n = 2 * (LEAVES + 1);
+        let mut g = Matrix::new(n + 1);
+        for h in 0..2 {
+            for leaf in hub(h) + 1..hub(h + 1) {
+                branch(&mut g, hub(h), leaf, 0.1);
+            }
+        }
+        branch(&mut g, hub(0), hub(1), 10.);
+        g.add(0, 0, 1.);
+        branch(&mut g, 0, hub(0), 0.1);
+        let mut schur = PassiveSchur::new(g, Matrix::new(n + 1), 1, 1)?;
+        let history = vec![0.; n];
+        let mut b = history.clone();
+        let mut r = vec![0.; n];
+        // At 1 V only the second hub fails the ordinary screen. At 1.8 V
+        // both pass it. The first hub needs correction in both cases.
+        for v in [1., 1.8] {
+            let x = schur.expand_passive_endpoint(0., &[v], &history)?;
+            let block = &schur.blocks[0];
+            let matrix = &block.sparse.as_ref().unwrap().matrix;
+            let ii = &schur.cache[0].1.blocks[0].values[..block.ii.len()];
+            b[0] = 0.1 * v;
+            let eta = matrix.compensated_residual_values(ii, &x, &b, &mut r);
+            assert!(eta <= RESIDUAL_TAU, "v={v}, eta={eta:e}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn flat_star_refines_past_hub_roundoff_but_rejects_a_floating_interior() -> Result<()> {
         const LEAVES: usize = 6_000;
         const V: f64 = 0.4433;
