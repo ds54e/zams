@@ -282,6 +282,31 @@ Rbias in 0 1000
 .end";
 
 #[test]
+fn mos1_cycle_work_includes_private_drain_and_source_resistors() {
+    let circuit = parse_netlist(
+        "Vd d 0 3
+         Vg g 0 3
+         M1 d g 0 0 nm w=5u l=1u
+         .model nm nmos(level=1 kp=0.1 vto=0.6 rd=200 rs=300)",
+    )
+    .unwrap();
+    let drain = circuit.branch("vd").unwrap();
+    let s = Simulator::new(circuit, config(64), vec![], true).unwrap();
+    // The gate draws no DC current. The only load on Vd is the complete MOS.
+    let expected = -3. * s.x[drain.0] * T;
+    assert!(expected > 0.);
+    let solution = PeriodicOrbit::shoot_events(&s, shot(), None).unwrap();
+    let (a, b) = solution.power_breakdown().unwrap();
+    for energy in [a, b] {
+        let mos = energy.rows.iter().find(|r| r.instance == "m1").unwrap();
+        assert!(
+            (mos.total_j / expected - 1.).abs() < 1e-9,
+            "{mos:?} vs {expected}"
+        );
+    }
+}
+
+#[test]
 fn cmos_buck_energy_closes() {
     let deck = parse_spice_str(CMOS, None).unwrap();
     // SAFETY: literal deck with built-in device cards only.

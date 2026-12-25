@@ -271,6 +271,15 @@ impl Point<'_> {
             let (_, _, p, n, _) = core.linear_branches[k.voltage_term];
             Ok((v(p) - v(n)) * v(row))
         };
+        let resistor_power = |i: usize| {
+            let (p, n, r) = core.resistors[i];
+            let drop = v(p) - v(n);
+            let current = core
+                .resistor_branches
+                .get(&i)
+                .map_or_else(|| drop / r, |&b| v(b));
+            drop * current
+        };
         let Names {
             sources,
             switches,
@@ -280,18 +289,20 @@ impl Point<'_> {
         } = names;
         for (name, d) in &core.sens_devices {
             match *d {
-                D::Source { .. } | D::Osdi(_) | D::Switch(_) | D::Diode { .. } | D::Mos1(..) => (),
+                D::Source { .. } | D::Osdi(_) | D::Switch(_) | D::Diode { .. } => (),
+                D::Mos1(_, _, ref stamps) => {
+                    // The channel stamp uses the internal D/S voltages.
+                    // Its private RD and RS are in the linear KCL matrix.
+                    for i in stamps.series.clone() {
+                        add(name, resistor_power(i), 0., false, true);
+                    }
+                }
                 D::Resistor(i, ..) | D::DiodeSeries(i, _) => {
-                    let (p, n, r) = core.resistors[i];
+                    let (p, n, _) = core.resistors[i];
                     if core.die.nodes.contains(&p) || core.die.nodes.contains(&n) {
                         continue;
                     }
-                    let drop = v(p) - v(n);
-                    let current = core
-                        .resistor_branches
-                        .get(&i)
-                        .map_or_else(|| drop / r, |&b| v(b));
-                    add(name, drop * current, 0., false, true)
+                    add(name, resistor_power(i), 0., false, true)
                 }
                 D::Capacitor(i) => {
                     let (p, n, cap) = core.capacitors[i];
