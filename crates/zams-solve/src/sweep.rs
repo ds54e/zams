@@ -960,6 +960,24 @@ impl Circuit {
     pub fn ac_sweep(&self, sweep: &AcSweep, backend: &Backend) -> Result<Vec<AcPoint>> {
         self.map_ac_frequencies(&sweep.frequencies()?, None, 20, backend, |point| point)
     }
+
+    /// Frozen-state AC: solve `(G(x) + j 2πf C(x)) dx = b` with the
+    /// Jacobians evaluated at a supplied time and state vector (for example
+    /// an accepted transient endpoint) rather than at the DC bias.
+    pub fn ac_sweep_at_state(
+        &self,
+        sweep: &AcSweep,
+        t: f64,
+        state: &[f64],
+        backend: &Backend,
+    ) -> Result<Vec<AcPoint>> {
+        self.map_ac_frequencies_at_state(&sweep.frequencies()?, (t, state), 20, backend, |p| p)
+    }
+
+    /// Rows that carry branch currents rather than node voltages.
+    pub fn branch_rows(&self) -> impl Iterator<Item = Node> + '_ {
+        self.core.branches.values().copied()
+    }
 }
 
 #[cfg(test)]

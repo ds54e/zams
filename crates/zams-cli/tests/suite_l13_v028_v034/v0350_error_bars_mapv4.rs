@@ -873,3 +873,212 @@ fn error_bar_specs_reject_duplicate_names() {
         assert!(err.contains("more than once"), "{err}");
     }
 }
+
+// Diode bias switched from 1 V to 3 V at 2 ms: rd and the RC pole move.
+const ACTIMES_DECK: &str = "switched diode bias
+Vb b 0 PWL(0 1 2m 1 2.01m 3)
+Rb b d 1k
+D1 d 0 dmod
+C1 d 0 1n
+Iac 0 d DC 0 AC 1
+.model dmod D(IS=1e-14)
+.tran 1u 4m
+.ac dec 5 1k 100meg
+.end
+";
+
+fn actimes_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("actimes-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("sw.sp"), ACTIMES_DECK).unwrap();
+    for v in ["1", "3"] {
+        let deck = ACTIMES_DECK.replace("PWL(0 1 2m 1 2.01m 3)", &format!("DC {v}"));
+        std::fs::write(dir.join(format!("dc{v}.sp")), deck).unwrap();
+    }
+    dir
+}
+
+fn zams_in(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_zams"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+// (frequency, magnitude) pairs of each `--actimes` snapshot table.
+fn actimes_tables(stdout: &str) -> Vec<Vec<(f64, f64)>> {
+    let mut tables: Vec<Vec<(f64, f64)>> = Vec::new();
+    for line in stdout.lines() {
+        if line.starts_with("# actimes ") {
+            assert!(line.contains("reason_code=PASS"), "{line}");
+            tables.push(Vec::new());
+        } else if !line.starts_with("frequency") {
+            let cols: Vec<f64> = line.split(',').map(|c| c.parse().unwrap()).collect();
+            tables.last_mut().unwrap().push((cols[0], cols[1]));
+        }
+    }
+    tables
+}
+
+fn dc_biased_ac(dir: &std::path::Path, deck: &str) -> Vec<(f64, f64)> {
+    let out = zams_in(dir, &["ac", "--netlist", deck, "--probe", "v(d)"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let cols: Vec<f64> = line.split(',').map(|c| c.parse().unwrap()).collect();
+            (cols[0], cols[3])
+        })
+        .collect()
+}
+
+#[test]
+fn actimes_frozen_state_ac_matches_dc_biased_ac_at_each_settled_state() {
+    let dir = actimes_dir("match");
+    let out = zams_in(
+        &dir,
+        &[
+            "sim",
+            "--netlist",
+            "sw.sp",
+            "--probe",
+            "v(d)",
+            "--actimes",
+            "1.9m,3.9m",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tables = actimes_tables(&String::from_utf8(out.stdout).unwrap());
+    assert_eq!(tables.len(), 2);
+    for (table, deck) in tables.iter().zip(["dc1.sp", "dc3.sp"]) {
+        let reference = dc_biased_ac(&dir, deck);
+        assert_eq!(table.len(), reference.len(), "{deck}");
+        for (&(f, m), &(rf, rm)) in table.iter().zip(&reference) {
+            assert!((f - rf).abs() <= 1e-12 * rf, "{deck}: {f} vs {rf}");
+            assert!((m - rm).abs() <= 1e-9 * rm, "{deck} at {f} Hz: {m} vs {rm}");
+        }
+    }
+    // The two snapshots are genuinely different small-signal states:
+    // low-frequency gain Rb || rd drops about sixfold and the pole moves up.
+    let (g1, g2) = (tables[0][0].1, tables[1][0].1);
+    assert!(g1 > 60. && g1 < 70. && g2 > 10. && g2 < 12., "{g1} {g2}");
+    let cutoff = |t: &[(f64, f64)]| {
+        t.iter()
+            .find(|&&(_, m)| m < t[0].1 / std::f64::consts::SQRT_2)
+            .unwrap()
+            .0
+    };
+    assert!(cutoff(&tables[1]) > 3. * cutoff(&tables[0]));
+
+    let out = zams_in(
+        &dir,
+        &[
+            "--json",
+            "sim",
+            "--netlist",
+            "sw.sp",
+            "--probe",
+            "v(d)",
+            "--actimes",
+            "1.9m,3.9m",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let doc = String::from_utf8(out.stdout).unwrap();
+    assert!(doc.contains(r#""schema":"zams.result/2""#), "{doc}");
+    assert!(doc.contains(r#""actimes":{"reason_code":"PASS""#), "{doc}");
+    assert_eq!(doc.matches(r#""time_s":"#).count(), 2, "{doc}");
+    assert!(doc.contains(r#""settlement":{"dv":"#), "{doc}");
+    assert!(doc.contains(r#""ac":{"columns":["frequency","mag(v(d))","phase_deg(v(d))"]"#));
+}
+
+#[test]
+fn actimes_slewing_snapshot_fails_closed_unsettled() {
+    let dir = actimes_dir("slew");
+    // 2.005 ms is mid-ramp on the bias source.
+    let args = [
+        "sim",
+        "--netlist",
+        "sw.sp",
+        "--probe",
+        "v(d)",
+        "--actimes",
+        "1.9m,2.005m",
+    ];
+    let out = zams_in(&dir, &args);
+    assert_eq!(out.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ACTIMES_UNSETTLED"));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    // Only the settled snapshot carries an AC table.
+    assert_eq!(stdout.matches("frequency,").count(), 1, "{stdout}");
+    assert!(stdout.contains("t=2.005e-3 reason_code=ACTIMES_UNSETTLED"));
+
+    let mut json = vec!["--json"];
+    json.extend(args);
+    let out = zams_in(&dir, &json);
+    assert_eq!(out.status.code(), Some(5));
+    let doc = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        doc.contains(r#""reason_code":"ACTIMES_UNSETTLED""#),
+        "{doc}"
+    );
+    assert!(doc.contains(r#""code":"ACTIMES_UNSETTLED""#), "{doc}");
+    assert!(doc.contains(r#""reason_code":"ACTIMES_UNSETTLED","settlement""#));
+    assert!(doc.contains(r#""ac":null"#), "{doc}");
+}
+
+#[test]
+fn actimes_out_of_order_or_out_of_range_is_invalid_range() {
+    let dir = actimes_dir("range");
+    for times in ["2m,1m", "1m,1m", "5m", "-1m", ","] {
+        let out = zams_in(
+            &dir,
+            &[
+                "sim",
+                "--netlist",
+                "sw.sp",
+                "--probe",
+                "v(d)",
+                "--actimes",
+                times,
+            ],
+        );
+        assert_eq!(out.status.code(), Some(3), "{times}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("ACTIMES_INVALID_RANGE"),
+            "{times}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn actimes_syntax_and_flag_errors_are_usage() {
+    let dir = actimes_dir("usage");
+    let too_many = vec!["1u"; 65].join(",");
+    for extra in [
+        &["--actimes", "1m,,2m"][..],
+        &["--actimes", "abc"],
+        &["--actimes", too_many.as_str()],
+        &["--actimes", "1m", "--wave-out", "x.zwf"],
+    ] {
+        let mut args = vec!["sim", "--netlist", "sw.sp", "--probe", "v(d)"];
+        args.extend(extra);
+        let out = zams_in(&dir, &args);
+        assert_eq!(out.status.code(), Some(2), "{extra:?}");
+    }
+    let out = zams_in(&dir, &["sim", "--netlist", "sw.sp", "--actimes", "1m"]);
+    assert_eq!(out.status.code(), Some(2), "missing --probe");
+}

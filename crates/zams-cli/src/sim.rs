@@ -1,3 +1,4 @@
+mod actimes;
 mod checkpoint;
 pub(crate) mod control;
 pub(crate) mod noise;
@@ -36,6 +37,12 @@ Sweep axes precede time in waveform columns and label each JSON run.
 A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
 Without --probe, .print, .save and .probe select transient signals in deck order.
 With .option savecurrents, named branch currents supplement default or requested voltages.
+  --actimes T1,T2,...  Frozen-state AC: land the transient on each time (up to 64, strictly
+                       increasing, within [0, tstop]) and run the deck's .ac sweep linearized
+                       at x(T). Requires .ac and --probe; prints one AC table per time.
+                       Unsettled states exit 5 (ACTIMES_UNSETTLED) without an AC result;
+                       invalid ranges exit 3 (ACTIMES_INVALID_RANGE).
+                       Combines only with --set, --param-seed, --temp, --osdi and --osdi-dir.
   --uic                Skip DC initialization, as with .tran ... UIC or Spectre skipdc=yes.
                        Start from .ic and C/L ic= values, with unassigned storage at zero.
   --wave-out FILE      Write a compressed, indexed Zams waveform (.zwf)
@@ -219,6 +226,7 @@ fn parse_sim_flags(
         &[
             "--netlist",
             "--probe",
+            "--actimes",
             "--uic",
             "--wave-out",
             "--raw-out",
@@ -990,6 +998,9 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
         )?;
         return Ok(());
     };
+    if flags.contains_key("--actimes") {
+        return actimes::run(flags);
+    }
     flags.insert("info command".into(), "sim".into());
     let (solver_env, _) = check_solver_environment()?;
     let explicit_preset = flags.contains_key("--preset");

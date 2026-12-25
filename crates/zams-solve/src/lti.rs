@@ -254,9 +254,15 @@ fn align_capacitance(pattern: &CscPattern, c: &crate::linear::Matrix) -> (Vec<f6
 
 impl FrozenMatrix {
     fn new(circuit: &Circuit, bias: &[f64]) -> Result<Self> {
+        Self::at(circuit, 0., bias)
+    }
+
+    // Linearize at an arbitrary instant and state, e.g. a frozen transient
+    // snapshot. `new` is exactly `at(circuit, 0., bias)`.
+    fn at(circuit: &Circuit, t: f64, bias: &[f64]) -> Result<Self> {
         let mut ac_delays = Vec::new();
         let (g, c) = circuit.bias_jacobians(
-            0.,
+            t,
             bias,
             super::Analysis::Ac,
             None,
@@ -872,6 +878,27 @@ impl Circuit {
         })
     }
 
+    // Same as `with_phase_sweep`, but freeze the Jacobians at a supplied
+    // (time, state) pair instead of solving the DC operating point.
+    fn with_frozen_state<T>(
+        &self,
+        t: f64,
+        state: &[f64],
+        run: impl FnOnce(&Self, &[f64], FrozenMatrix) -> Result<T>,
+    ) -> Result<T> {
+        if state.len() != self.core.init.len() {
+            return Err(error(format!(
+                "frozen AC state has {} rows, circuit has {}",
+                state.len(),
+                self.core.init.len()
+            )));
+        }
+        if !t.is_finite() || !state.iter().all(|v| v.is_finite()) {
+            return Err(error("frozen AC state must be finite"));
+        }
+        self.with_sweep_state(|circuit| run(circuit, state, FrozenMatrix::at(circuit, t, state)?))
+    }
+
     fn named_drive(&self, source: &str) -> Result<(&str, usize)> {
         self.core
             .named_sources
@@ -1026,6 +1053,26 @@ impl Circuit {
         })
     }
 
+    /// Like [`Self::map_ac_frequencies`], but linearize `G(x) + j 2πf C(x)`
+    /// at a frozen `(t, state)` pair (for example an accepted transient
+    /// endpoint) instead of the DC operating point. `state` uses the same
+    /// row order as the DC solution.
+    pub fn map_ac_frequencies_at_state<T: Send>(
+        &self,
+        frequencies: &[f64],
+        frozen: (f64, &[f64]),
+        workers: usize,
+        backend: &Backend,
+        project: impl Fn(AcPoint) -> T + Sync,
+    ) -> Result<Vec<T>> {
+        self.map_ac_points_with(frequencies, None, workers, Some(frozen), backend, |point| {
+            project(AcPoint {
+                frequency_hz: point.frequency_hz,
+                x: std::mem::take(&mut point.x),
+            })
+        })
+    }
+
     /// Like [`Self::map_ac_frequencies`], borrowing each solution so its
     /// storage can be reused as soon as the projection returns.
     pub fn map_ac_frequencies_ref<T: Send>(
@@ -1046,6 +1093,18 @@ impl Circuit {
         frequencies: &[f64],
         source: Option<&str>,
         workers: usize,
+        backend: &Backend,
+        project: impl Fn(&mut AcPoint) -> T + Sync,
+    ) -> Result<Vec<T>> {
+        self.map_ac_points_with(frequencies, source, workers, None, backend, project)
+    }
+
+    fn map_ac_points_with<T: Send>(
+        &self,
+        frequencies: &[f64],
+        source: Option<&str>,
+        workers: usize,
+        frozen: Option<(f64, &[f64])>,
         backend: &Backend,
         project: impl Fn(&mut AcPoint) -> T + Sync,
     ) -> Result<Vec<T>> {
@@ -1085,7 +1144,10 @@ impl Circuit {
         if rhs.iter().any(|z| !z.is_finite()) {
             return Err(error("non-finite sum of AC excitations"));
         }
-        let matrix = self.with_phase_sweep(backend, |_, _, matrix| Ok(matrix))?;
+        let matrix = match frozen {
+            None => self.with_phase_sweep(backend, |_, _, matrix| Ok(matrix))?,
+            Some((t, state)) => self.with_frozen_state(t, state, |_, _, matrix| Ok(matrix))?,
+        };
         // Fail-closed LDLᵀ fast path. The symbolic probe rules out any
         // Jacobian that carries a dc chord, transmission-line stamp or
         // non-reciprocal transconductance, so the non-conjugate complex

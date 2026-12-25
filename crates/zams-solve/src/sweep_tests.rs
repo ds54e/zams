@@ -1277,3 +1277,47 @@ fn ac_grids_follow_linear_counts_and_logarithmic_density() {
     assert!(grid(AcScale::Lin, 0, 0., 1.).is_err());
     assert!(grid(AcScale::Lin, 1, 3., 1.).is_err());
 }
+
+#[test]
+fn frozen_state_ac_at_the_operating_point_is_bit_exact() -> Result<()> {
+    use crate::{CircuitBuilder, Complex64, Source, GROUND};
+    let mut b = CircuitBuilder::new();
+    let (a, d) = (b.node("a"), b.node("d"));
+    b.named_voltage("v1", a, GROUND, Source::Dc(1.), Complex64::default())?;
+    b.resistor(a, d, 1e3);
+    b.diode(d, GROUND, 1e-14, 0.025);
+    b.capacitor(d, GROUND, 1e-9);
+    b.named_current("i1", GROUND, d, Source::Dc(0.), Complex64::new(1., 0.))?;
+    let mut circuit = b.build()?;
+    let sweep = &AcSweep {
+        scale: AcScale::Dec,
+        points: 3,
+        start: 1e3,
+        stop: 1e9,
+    };
+    let reference = circuit.ac_sweep(sweep, &Backend::Auto)?;
+    let bias = circuit.operating_point(None, None, &Backend::Auto)?;
+    let frozen = circuit.ac_sweep_at_state(sweep, 0., &bias, &Backend::Auto)?;
+    assert_eq!(reference.len(), frozen.len());
+    for (a, b) in reference.iter().zip(&frozen) {
+        assert_eq!(a.frequency_hz.to_bits(), b.frequency_hz.to_bits());
+        for (za, zb) in a.x.iter().zip(&b.x) {
+            assert_eq!((za.re.to_bits(), za.im.to_bits()), (zb.re.to_bits(), zb.im.to_bits()));
+        }
+    }
+    // A different frozen state linearizes a different small-signal circuit.
+    let d = circuit.node("d").unwrap().0;
+    let mut shifted = bias.clone();
+    shifted[d] += 0.05;
+    let moved = circuit.ac_sweep_at_state(sweep, 0., &shifted, &Backend::Auto)?;
+    assert!(moved[0].x[d].abs() < 0.5 * reference[0].x[d].abs());
+    // The state must match the circuit rows and be finite.
+    assert!(circuit
+        .ac_sweep_at_state(sweep, 0., &bias[1..], &Backend::Auto)
+        .is_err());
+    shifted[d] = f64::NAN;
+    assert!(circuit
+        .ac_sweep_at_state(sweep, 0., &shifted, &Backend::Auto)
+        .is_err());
+    Ok(())
+}
