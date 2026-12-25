@@ -3,8 +3,10 @@
 //! Use t = k / k_max and T = k_max C throughout. In the coordinates
 //! v_i = -X v_b + Q u, X = G_ii^-1 G_ib, the Galerkin pencil is
 //!
-//!     [ S0 + t Ce     t F' Q  ]
-//!     [ t Q' F        I + t H ]
+//! ```text
+//! [ S0 + t Ce     t F' Q  ]
+//! [ t Q' F        I + t H ]
+//! ```
 //!
 //! S0 and Ce are the two DC moments. The starting block is G_ii^-1 F,
 //! F = T_ib - T_ii X. Starting from X alone would miss capacitive inputs.
