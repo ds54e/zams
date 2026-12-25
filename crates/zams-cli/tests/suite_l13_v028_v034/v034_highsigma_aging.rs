@@ -342,6 +342,114 @@ fn closed_form_live_die_step_halving_opaque_replay_and_hci() {
     assert!(j["delvto"].number() > 0. && j["delvto"].number() < 1e-5);
 }
 
+const ZONES: &str = "zone,ambient_K,rth_K/W,cth_J/K,power_W,couple_to,rth_couple_K/W";
+
+#[test]
+fn spatial_thermal_coupling_ages_a_cool_victim() {
+    let f = Fixture::new();
+    let deck = MOS.replace("M1", "M_vic");
+    let law = PARAMS.replace("M1", "M_vic");
+    let run = |couple: &str| {
+        let net = format!("{ZONES}\nM_hot,300,100,1e-8,0.5,{couple}\nM_vic,300,100,1e-8,0,,\n");
+        let j = json::parse(&check(f.soa(&deck, Some(&law), &net), true));
+        j["damage"].number()
+    };
+    // Constant bias: D = (A exp(gamma V - Ea/(kB T)))^2 over one second.
+    let exact = |k: f64| (0.2 * (1. - 0.025851999786435 / (8.617333262145e-5 * k)).exp()).powi(2);
+    let mut previous = 0.;
+    for (couple, rise) in [
+        (",", 0.),
+        ("M_vic,1e12", 0.),
+        ("M_vic,500", 0.5 * 1e4 / 700.),
+        ("M_vic,50", 20.),
+        ("M_vic,5", 0.5 * 1e4 / 205.),
+    ] {
+        let d = run(couple);
+        assert!((d / exact(300. + rise) - 1.).abs() < 1e-6, "{couple} {d}");
+        // The first two cases are both uncoupled to within roundoff.
+        if rise > 0. {
+            assert!(d > previous, "{couple} {d} {previous}");
+        }
+        previous = d;
+    }
+}
+
+#[test]
+fn spatial_thermal_networks_reject_invalid_topology() {
+    let f = Fixture::new();
+    for (rows, expected) in [
+        ("M1,300,100,0,0,,\nm1,300,100,0,0,,", "duplicate zone"),
+        ("M1,300,100,0,0,m1,50", "coupled to itself"),
+        ("M1,300,100,0,0,M2,50", "unknown thermal zone m2"),
+        ("M2,300,100,0,0,,", "unknown thermal zone m1"),
+        ("M1,300,100,0,0,,\nM2,,,,,M1,50", "unknown thermal zone m2"),
+        ("M1,300,100,0,0,M2,0\nM2,300,100,0,0,,", "must be positive"),
+        ("M1,300,100,0,0,M2,-5\nM2,300,100,0,0,,", "must be positive"),
+        ("M1,300,100,0,0,M2,inf\nM2,300,100,0,0,,", "rth_couple_K/W"),
+        ("M1,300,100,0,0,M2,\nM2,300,100,0,0,,", "rth_couple_K/W"),
+        (
+            "M1,300,100,0,0,M2,50\nM2,300,100,0,0,M1,50",
+            "duplicate thermal coupling",
+        ),
+        ("M1,0,100,0,0,,", "ambient_K"),
+        ("M1,300,0,0,0,,", "rth_K/W"),
+        ("M1,300,100,-1,0,,", "cth_J/K"),
+        ("M1,300,100,0,-1,,", "power_W"),
+        ("M1,300,100,,0,,", "cth_J/K"),
+        ("M1,,,,,,", "missing zone parameters"),
+        ("M1,300,100,0,0", "expected 7 fields"),
+        ("M1,300,100,0,0,,,", "expected 7 fields"),
+        ("M1,300,100,0,0,,,,,", "expected 7 fields"),
+        (",300,100,0,0,,", "invalid zone name"),
+        ("", "unknown thermal zone m1"),
+    ] {
+        let out = f.soa(MOS, Some(PARAMS), &format!("{ZONES}\n{rows}"));
+        assert_eq!(out.status.code(), Some(3), "{rows} {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{rows} {out:?}"
+        );
+        assert!(check(out, false).is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn thermal_history_rejects_special_and_oversized_files() {
+    let f = Fixture::new();
+    f.write("test.sp", MOS);
+    f.write("aging.txt", PARAMS);
+    fs::create_dir(f.0.join("directory")).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(f.0.join("pipe"))
+        .status()
+        .unwrap()
+        .success());
+    let large = fs::File::create(f.0.join("large")).unwrap();
+    large.set_len((256 << 20) + 1).unwrap();
+    for (file, expected) in [
+        ("pipe", "expected a regular file"),
+        ("directory", "expected a regular file"),
+        ("large", "file exceeds 268435456 bytes"),
+    ] {
+        let out = f.run(&[
+            "sim",
+            "--soa",
+            "--netlist",
+            "test.sp",
+            "--aging",
+            "aging.txt",
+            "--thermal-history",
+            file,
+        ]);
+        assert_eq!(out.status.code(), Some(3), "{file} {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{file} {out:?}"
+        );
+    }
+}
+
 #[test]
 fn delay_and_crossing_centers_match_and_paired_measurement_reaches_boundary() {
     let f = Fixture::new();

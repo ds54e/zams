@@ -63,6 +63,20 @@ The BTI rate is `A exp(gamma |Vgs| - Ea/(kB T))`. **BTI recovery is unmodeled.**
 
 Use CSV headed `device,time_s,temperature_K` with strictly increasing samples for the named device from zero through stop. Temperatures are absolute kelvin and interpolated linearly. Alternatively use `device,ambient_K,rth_K/W,cth_J/K,power_W` with a single device row to solve a die tile on the live mesh with user-specified heat input. This one-way thermal model assumes constant dissipated power.
 
+To model heat spreading between devices, list up to 256 zones and 2048 couplings:
+
+```text
+zone,ambient_K,rth_K/W,cth_J/K,power_W,couple_to,rth_couple_K/W
+M_hot,300,100,1e-8,0.5,M_vic,50
+M_vic,300,100,1e-8,0,,
+package,300,10,1e-3,0,,
+M_hot,,,,,package,20
+```
+
+Each zone has one row with its resistance and capacitance to ambient and its constant heat input. A zero `cth_J/K` omits storage. `couple_to` and `rth_couple_K/W` optionally connect it to another zone. Leave the four zone fields empty to add another coupling. List each pair once, in either order. Coupled zones may have different ambients. One zone must be named after the aging law's `device`, which ages at that zone's temperature. Other names are free, and power is not taken from the electrical solution. All zones are solved together with the circuit transient. Run once per law to age several devices.
+
+`--thermal-history` accepts regular files up to 256 MiB in every format, so save piped data to a file first.
+
 On accepted steps the solver integrates `r^(1/n)` by adaptive Gauss–Legendre quadrature and scales the integral by lifetime divided by simulated duration. This assumes repeated stress cycles. Quadrature accuracy applies to the dense trajectory. If the solver cannot resolve the transient drive, aging reports `time_resolved=false` and `UNKNOWN` and exits nonzero even without assertions. Treat any reported numbers in that case as diagnostic only.
 
 For accumulated damage `D`, the reported `delvto` is the signed increment applied to increase the magnitude of the threshold voltage. Its sign depends on how the model uses the shift.

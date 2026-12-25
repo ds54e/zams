@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use zams_solve::{
     aging::{Damage, StressLaw, ThermalHistory},
-    Circuit, DenseStep, ModelCard, Node, Source, GROUND,
+    Circuit, CircuitBuilder, DenseStep, ModelCard, Node, Source, GROUND,
 };
 
 pub(super) struct Exposure {
@@ -26,6 +26,126 @@ fn finite(key: &str, s: &str) -> Result<f64> {
         .ok()
         .filter(|v| v.is_finite())
         .ok_or_else(|| format!("invalid {key}: {s}").into())
+}
+
+const NETWORK_HEADER: &str = "zone,ambient_K,rth_K/W,cth_J/K,power_W,couple_to,rth_couple_K/W";
+const MAX_ZONES: usize = 256;
+const MAX_COUPLINGS: usize = 2048;
+
+/// Stamp one die tile and return its temperature rise and ambient.
+/// Only network zones may omit storage with a zero capacitance.
+fn stamp_die(
+    builder: &mut CircuitBuilder,
+    name: &str,
+    [k, r, c, p]: [&str; 4],
+    massless: bool,
+) -> Result<(Node, f64)> {
+    let ambient_k = finite("ambient_K", k)?;
+    let power = finite("power_W", p)?;
+    if ambient_k <= 0. {
+        return Err("invalid ambient_K".into());
+    }
+    if power < 0. {
+        return Err("invalid power_W".into());
+    }
+    let name = format!("__aging_die_{name}");
+    if builder.existing_node(&name).is_some() {
+        return Err("thermal node collision".into());
+    }
+    let rise = builder.thermal_node(&name);
+    builder
+        .rth(rise, GROUND, finite("rth_K/W", r)?)
+        .map_err(|e| format!("rth_K/W: {e}"))?;
+    let c = finite("cth_J/K", c)?;
+    if !(massless && c == 0.) {
+        builder
+            .cth(rise, GROUND, c)
+            .map_err(|e| format!("cth_J/K: {e}"))?;
+    }
+    builder.current(GROUND, rise, Source::Dc(power));
+    Ok((rise, ambient_k))
+}
+
+/// Stamp every zone and coupling, then select the die of the aged device.
+/// A row defines a zone and may couple it to another. A row with the four
+/// zone fields empty adds a further coupling to a zone defined elsewhere.
+fn thermal_network<'a>(
+    builder: &mut CircuitBuilder,
+    device: &str,
+    rows: impl Iterator<Item = &'a str>,
+) -> Result<ThermalHistory> {
+    let mut zones = BTreeMap::new();
+    let mut couplings = Vec::new();
+    for row in rows {
+        let context = |e: &dyn std::fmt::Display| format!("thermal network row {row:?}: {e}");
+        // One field past the limit rejects long rows without splitting them fully.
+        let fields = row.splitn(8, ',').collect::<Vec<_>>();
+        let [zone, k, r, c, p, target, couple] = fields.as_slice() else {
+            return Err(context(&"expected 7 fields").into());
+        };
+        if zone.is_empty() || zone.contains(char::is_whitespace) {
+            return Err(context(&"invalid zone name").into());
+        }
+        let key = zone.to_ascii_lowercase();
+        let defines = [k, r, c, p].iter().any(|s| !s.is_empty());
+        if defines {
+            if zones.contains_key(&key) {
+                return Err(context(&"duplicate zone").into());
+            }
+            if zones.len() == MAX_ZONES {
+                return Err(format!("thermal network exceeds {MAX_ZONES} zones").into());
+            }
+            let die = stamp_die(builder, zone, [k, r, c, p], true).map_err(|e| context(&e))?;
+            zones.insert(key.clone(), die);
+        }
+        if target.is_empty() && couple.is_empty() {
+            if !defines {
+                return Err(context(&"missing zone parameters or coupling").into());
+            }
+            continue;
+        }
+        let target = target.to_ascii_lowercase();
+        if target == key {
+            return Err(context(&"zone is coupled to itself").into());
+        }
+        let r = finite("rth_couple_K/W", couple).map_err(|e| context(&e))?;
+        if r <= 0. {
+            return Err(context(&"rth_couple_K/W must be positive").into());
+        }
+        if couplings.len() == MAX_COUPLINGS {
+            return Err(format!("thermal network exceeds {MAX_COUPLINGS} couplings").into());
+        }
+        couplings.push((key, target, r));
+    }
+    let find = |zone: &str| {
+        zones
+            .get(zone)
+            .copied()
+            .ok_or_else(|| format!("unknown thermal zone {zone}"))
+    };
+    // Targets may be defined on later rows.
+    let mut pairs = std::collections::BTreeSet::new();
+    for (a, b, r) in &couplings {
+        let ((pa, ka), (pb, kb)) = (find(a)?, find(b)?);
+        // Listing A,B and B,A would silently halve the resistance.
+        if !pairs.insert((a.min(b), a.max(b))) {
+            return Err(format!("duplicate thermal coupling {a} to {b}").into());
+        }
+        builder
+            .rth(pa, pb, *r)
+            .map_err(|e| format!("rth_couple_K/W: {e}"))?;
+        // Nodes hold rises above their own ambient. Heat follows the
+        // absolute difference, so drive the ambient part separately.
+        if ka != kb {
+            let offset = (ka - kb) / r;
+            if !offset.is_finite() {
+                return Err("rth_couple_K/W: ambient heat flow overflow".into());
+            }
+            builder.current(pa, pb, Source::Dc(offset));
+        }
+    }
+    let (rise, ambient_k) = find(&device.to_ascii_lowercase())?;
+    Ok(ThermalHistory::Die { rise, ambient_k })
 }
 
 fn thermal(
@@ -56,30 +176,15 @@ fn thermal(
         if !owner.eq_ignore_ascii_case(device) || rows.next().is_some() {
             return Err("thermal device mismatch".into());
         }
-        let ambient_k = finite("ambient_K", k)?;
-        let power = finite("power_W", p)?;
-        if ambient_k <= 0. {
-            return Err("invalid ambient_K".into());
-        }
-        if power < 0. {
-            return Err("invalid power_W".into());
-        }
-        let name = format!("__aging_die_{device}");
-        if builder.existing_node(&name).is_some() {
-            return Err("thermal node collision".into());
-        }
-        let rise = builder.thermal_node(&name);
-        builder
-            .rth(rise, GROUND, finite("rth_K/W", r)?)
-            .map_err(|e| format!("rth_K/W: {e}"))?;
-        builder
-            .cth(rise, GROUND, finite("cth_J/K", c)?)
-            .map_err(|e| format!("cth_J/K: {e}"))?;
-        builder.current(GROUND, rise, Source::Dc(power));
+        let (rise, ambient_k) = stamp_die(&mut builder, device, [k, r, c, p], false)?;
         return Ok((
             deck.finish_circuit(builder)?,
             ThermalHistory::Die { rise, ambient_k },
         ));
+    }
+    if header == NETWORK_HEADER {
+        let history = thermal_network(&mut builder, device, rows)?;
+        return Ok((deck.finish_circuit(builder)?, history));
     }
     if header != "device,time_s,temperature_K" {
         return Err("expected thermal device,time_s,temperature_K (absolute K)".into());
@@ -312,6 +417,65 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zams_solve::{Config, Simulator};
+
+    fn network(device: &str, rows: &str) -> Result<(Circuit, Node, f64)> {
+        let mut builder = CircuitBuilder::new();
+        let history = thermal_network(&mut builder, device, rows.lines())?;
+        let ThermalHistory::Die { rise, ambient_k } = history else {
+            unreachable!("networks resolve to a die")
+        };
+        Ok((builder.build()?, rise, ambient_k))
+    }
+
+    /// Absolute DC temperature of the selected zone.
+    fn steady_k(device: &str, rows: &str) -> f64 {
+        let (circuit, rise, ambient_k) = network(device, rows).unwrap();
+        let sim = Simulator::new(circuit, Config::default(), vec![], true).unwrap();
+        ambient_k + sim.voltage(rise)
+    }
+
+    #[test]
+    fn coupled_zones_match_the_resistive_divider() {
+        let rows = "M_hot,300,100,1e-8,0.5,m_VIC,50\nM_vic,300,100,0,0,,";
+        // Victim: P Rv Rh / (Rh + Rc + Rv). Aggressor: P Rh (Rc + Rv) / sum.
+        for (device, expected) in [("m_vic", 320.), ("M_HOT", 330.)] {
+            let k = steady_k(device, rows);
+            assert!((k - expected).abs() < 1e-6, "{device} {k}");
+        }
+        // Further edges reach a third zone in series behind the victim.
+        let chain = "a,300,100,0,0.5,b,50\nb,300,100,0,0,,\nc,300,100,0,0,,\nb,,,,,c,50";
+        let k = steady_k("c", chain);
+        // b sees 100 || 150 = 60, so a drives 0.5 * 100 / 210 through it.
+        let expected = 300. + 0.5 * 100. / 210. * 60. * 100. / 150.;
+        assert!((k - expected).abs() < 1e-6, "{k} vs {expected}");
+    }
+
+    #[test]
+    fn coupling_follows_absolute_temperature_across_ambients() {
+        let rows = "a,400,100,0,0,b,50\nb,300,100,0,0,,";
+        for (device, expected) in [("a", 360.), ("b", 340.)] {
+            let k = steady_k(device, rows);
+            assert!((k - expected).abs() < 1e-6, "{device} {k}");
+        }
+    }
+
+    #[test]
+    fn network_limits_are_inclusive() {
+        let zones =
+            |n: usize| -> String { (0..n).map(|i| format!("z{i},300,100,0,0,,\n")).collect() };
+        assert!(network("z0", &zones(MAX_ZONES)).is_ok());
+        let error = network("z0", &zones(MAX_ZONES + 1)).err().unwrap();
+        assert!(error.to_string().contains("256 zones"), "{error}");
+        let edges = |n: usize| -> String {
+            let pairs = (0..MAX_ZONES).flat_map(|i| (0..i).map(move |j| (i, j)));
+            let edges = pairs.take(n).map(|(i, j)| format!("z{i},,,,,z{j},50\n"));
+            zones(MAX_ZONES) + &edges.collect::<String>()
+        };
+        assert!(network("z0", &edges(MAX_COUPLINGS)).is_ok());
+        let error = network("z0", &edges(MAX_COUPLINGS + 1)).err().unwrap();
+        assert!(error.to_string().contains("2048 couplings"), "{error}");
+    }
 
     #[test]
     fn pmos_shift_requires_an_exact_descriptor_even_without_a_pdk() {
