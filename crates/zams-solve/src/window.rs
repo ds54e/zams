@@ -1,11 +1,15 @@
 //! Speculative clock periods with ordered, fail-closed restart verification.
 //!
-//! The first period starts on the live simulator. Every later period has a
-//! one-period overlap, run twice from a common guess at the true absolute
-//! source times. One copy carries a signed perturbation, the other supplies
-//! the candidate active solution. When a restart drops the numerical
-//! tangent or reduced factors, the entire active interval must also agree
-//! bit for bit with a cold restart. Only active samples are published.
+//! Window zero runs live. A reset predictor G seeds each later window at
+//! absolute source times. Fine solves F and independently dithered overlaps
+//! run on private workers. In Parareal's F(old) + G(new) - G(old), the two
+//! reset predictions are identical. Forward the complete fine checkpoint
+//! instead of subtracting floating-point states or interpolating event memory.
+//! Only the contiguous, verified prefix can become live.
+//!
+//! A numerical tangent or reduced factor cannot travel in a checkpoint.
+//! Those paths retain a full fine overlap, and the entire active interval
+//! must also agree bit for bit with a cold restart.
 //!
 //! A finite directional probe cannot prove contraction of an arbitrary
 //! nonlinear map (a slow mode can be orthogonal to the probe). Therefore the
@@ -15,10 +19,13 @@
 //! The certificate applies only to this particular continuation.
 
 use crate::{
-    error, hash_state, linear::parallel_indexed_jobs, sparse_lu::same_stamp, Crossing, JumpSeed,
-    Node, PortableCheckpoint, Result, SimSnapshot, Simulator, Stats, GROUND,
+    error, hash_state, sparse_lu::same_stamp, Crossing, JumpSeed, Node, PortableCheckpoint, Result,
+    SimSnapshot, Simulator, Stats, GROUND,
 };
-use std::sync::Arc;
+use std::{
+    sync::{mpsc, Arc, Mutex},
+    thread,
+};
 
 /// One active period per window, starting at the simulator's accepted time.
 #[derive(Clone, Copy, Debug)]
@@ -26,7 +33,8 @@ pub struct WindowConfig {
     /// Clock period in seconds.
     pub period: f64,
     pub periods: usize,
-    /// Maximum concurrent windows. Each inner solver is single-threaded.
+    /// Total thread budget for speculative work, including inner solvers.
+    /// The live solver keeps its own configured budget.
     pub workers: usize,
     /// Peak perturbation in volts. A perturbation lost to rounding or
     /// algebraic projection cannot certify a window.
@@ -47,7 +55,7 @@ pub enum Rejection {
     Unsupported,
     /// A speculative solve, checkpoint or restore failed.
     Speculation,
-    /// A storage perturbation was absent or unresolved after projection.
+    /// A storage perturbation was unresolved before or after projection.
     Excitation,
     /// Discrete memory, history or controller differs.
     History,
@@ -68,6 +76,15 @@ pub struct ClockWindow {
     pub end: f64,
     pub samples: Vec<(f64, Arc<[f64]>)>,
     pub crossings: Vec<Crossing>,
+}
+
+/// Ordered output and the zero-based indices scheduled on each fine sweep.
+/// The first sweep includes the live initial window. Overlaps, restart
+/// checks and sequential fallbacks are excluded from the work lists.
+#[derive(Debug)]
+pub struct PararealRun {
+    pub windows: Vec<ClockWindow>,
+    pub fine_sweeps: Vec<Vec<usize>>,
 }
 
 fn same_crossing(a: &Crossing, b: &Crossing) -> bool {
@@ -181,6 +198,17 @@ impl Budget {
 
 type Ledger = Vec<[Budget; 3]>;
 
+// Exact branch currents, potentials, Q and dQ/dt at the same time and
+// device state preserve the accepted KCL residual without restamping a
+// live native model. A probe passing its tolerances never relaxes this.
+fn same_boundary(a: &PortableCheckpoint, b: &PortableCheckpoint) -> bool {
+    a.same_window_history(b)
+        && a.window_state()
+            .into_iter()
+            .zip(b.window_state())
+            .all(|(x, y)| same_stamp(x, y))
+}
+
 fn verify(
     accepted: &PortableCheckpoint,
     nominal: &PortableCheckpoint,
@@ -188,7 +216,7 @@ fn verify(
     tolerances: &Tolerances,
     spent: &[[Budget; 3]],
 ) -> std::result::Result<Ledger, Rejection> {
-    if !accepted.same_window_history(nominal) || !accepted.same_window_history(probe) {
+    if !accepted.same_window_history(probe) {
         return Err(Rejection::History);
     }
     // Stage the whole debit. Neither a later row failure nor a failed
@@ -196,7 +224,6 @@ fn verify(
     let mut next = spent.to_vec();
     let reference = accepted.window_state();
     let trial = probe.window_state();
-    let candidate = nominal.window_state();
     for field in 0..3 {
         if reference[field].len() != next.len() || trial[field].len() != next.len() {
             return Err(Rejection::History);
@@ -205,16 +232,15 @@ fn verify(
             let x = reference[field][i];
             row[field].charge(i, trial[field][i] - x, tolerances.scale(i, field, x))?;
         }
-        if !same_stamp(reference[field], candidate[field]) {
-            return Err(Rejection::Nominal);
-        }
+    }
+    if !same_boundary(accepted, nominal) {
+        return Err(Rejection::Nominal);
     }
     Ok(next)
 }
 
 struct Candidate {
     nominal: PortableCheckpoint,
-    probe: PortableCheckpoint,
     end: PortableCheckpoint,
     window: ClockWindow,
     predicted_steps: u64,
@@ -222,7 +248,12 @@ struct Candidate {
 
 // Reversibility comes from immutable, independent replays of the root.
 // Subtracting a floating-point dither would not restore all the original bits.
-fn perturb(sim: &mut Simulator, rows: &[usize], index: usize, dither_v: f64) -> Result<()> {
+fn perturbed_seed(
+    sim: &Simulator,
+    rows: &[usize],
+    index: usize,
+    dither_v: f64,
+) -> Result<JumpSeed> {
     let mut x = sim.x.to_vec();
     let pair = crate::noise::mix(((index - 1) / 2) as u64);
     for &i in rows {
@@ -233,97 +264,235 @@ fn perturb(sim: &mut Simulator, rows: &[usize], index: usize, dither_v: f64) -> 
         let delta = (0.75 + 0.25 * fraction) * dither_v;
         x[i] += if (index ^ i) & 1 == 0 { delta } else { -delta };
     }
-    let seed = JumpSeed {
+    Ok(JumpSeed {
         q_minus: sim.circuit.charges_at(sim.time, &x)?.into(),
         x_minus: x.into(),
-    };
-    sim.jump_from(&seed)?;
-    Ok(())
+    })
+}
+
+type Trial<T> = std::result::Result<T, Rejection>;
+
+impl Tolerances {
+    // A kick already inside the seam allowance is not evidence of decay.
+    // Require twice the local allowance in both units before projection:
+    // cancellation between coupled plates can hide a large voltage kick.
+    fn seed(&self, sim: &Simulator, i: usize, dither: f64) -> Trial<JumpSeed> {
+        let seed =
+            perturbed_seed(sim, &self.storage, i, dither).map_err(|_| Rejection::Speculation)?;
+        for &row in &self.storage {
+            let x = sim.x[row];
+            let q = sim.accepted_charge()[row];
+            if (seed.x_minus[row] - x).abs() <= 0.2 * self.scale(row, 0, x)
+                || (seed.q_minus[row] - q).abs() <= 0.2 * self.scale(row, 1, q)
+            {
+                return Err(Rejection::Excitation);
+            }
+        }
+        Ok(seed)
+    }
+}
+
+struct Probe {
+    end: PortableCheckpoint,
+    kicks: Vec<f64>,
+}
+
+impl Probe {
+    fn check(&self, prefix: &PortableCheckpoint, tolerances: &Tolerances) -> Trial<()> {
+        // Check actual contraction against the accepted predecessor. A large
+        // change of common mode can inflate the relative tolerance at the seam.
+        for (&row, &dx) in tolerances.storage.iter().zip(&self.kicks) {
+            if (self.end.x()[row] - prefix.x()[row]).abs() > 0.1 * dx {
+                return Err(Rejection::Mismatch(row));
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Plan<'a> {
     config: WindowConfig,
-    root: &'a SimSnapshot,
     edges: &'a [f64],
     first_steps: u64,
+    first_seed: JumpSeed,
     tolerances: &'a Tolerances,
 }
 
 impl Plan<'_> {
-    fn speculate(
-        &self,
-        template: &Simulator,
-        i: usize,
-    ) -> std::result::Result<Candidate, Rejection> {
+    // Both paths start with the same reset guess. Keep the perturbation on
+    // the fine mesh even when the nominal guess can take larger steps.
+    fn probe(&self, sim: &mut Simulator, i: usize) -> Trial<Probe> {
         let failed = |_| Rejection::Speculation;
-        let warm = self.edges[i - 1];
-        let start = self.edges[i];
-        let mut nominal = template.disk_replay(self.root).map_err(failed)?;
-        let mut probe = template.disk_replay(self.root).map_err(failed)?;
-        if warm != nominal.time {
-            nominal.time = warm;
-            // Recompute Q at this absolute time and solve algebraic constraints.
-            nominal.jump().map_err(failed)?;
-        }
-        probe.time = warm;
-        perturb(
-            &mut probe,
-            &self.tolerances.storage,
-            i,
-            self.config.dither_v,
-        )
-        .map_err(failed)?;
-        let mut perturbations = Vec::with_capacity(self.tolerances.storage.len());
-        for &row in &self.tolerances.storage {
-            let dx = (nominal.x[row] - probe.x[row]).abs();
-            let scale = self.tolerances.scale(row, 0, nominal.x[row]);
+        let x = sim.x.clone();
+        let q = sim.jump_seed().map_err(failed)?.q_minus;
+        let rows = &self.tolerances.storage;
+        let seed = if i == 1 {
+            self.first_seed.clone()
+        } else {
+            self.tolerances.seed(sim, i, self.config.dither_v)?
+        };
+        sim.jump_from(&seed).map_err(failed)?;
+        let mut kicks = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let dx = (x[row] - sim.x[row]).abs();
+            let scale = self.tolerances.scale(row, 0, x[row]);
             if !dx.is_finite()
                 || dx < 0.5 * self.config.dither_v
                 || dx <= 0.2 * scale
-                || nominal.accepted_charge()[row] == probe.accepted_charge()[row]
+                || (q[row] - sim.accepted_charge()[row]).abs()
+                    <= 0.2 * self.tolerances.scale(row, 1, q[row])
             {
                 return Err(Rejection::Excitation);
             }
-            perturbations.push(dx);
+            kicks.push(dx);
         }
-        probe.advance(start).map_err(failed)?;
-        nominal.advance(start).map_err(failed)?;
-        // Test the actual contraction too. A large change of common-mode
-        // voltage can otherwise inflate the relative tolerance at the seam.
-        for (&row, dx) in self.tolerances.storage.iter().zip(perturbations) {
-            if (probe.x[row] - nominal.x[row]).abs() > 0.1 * dx {
-                return Err(Rejection::Mismatch(row));
+        sim.advance(self.edges[i]).map_err(failed)?;
+        Ok(Probe {
+            end: sim.window_checkpoint().map_err(failed)?,
+            kicks,
+        })
+    }
+
+    fn predict(&self, sim: &mut Simulator, i: usize) -> Result<()> {
+        let start = self.edges[i];
+        let h = sim.config.max_step;
+        // A short fine tail lets fast reset modes settle and rebuilds the
+        // companion history. Keep warm factors on their original mesh.
+        // Adaptive steps still respect LTE and source breakpoints.
+        if !sim.needs_window_replay()
+            && (sim.config.adaptive || sim.config.initial_step == h)
+            && start - sim.time >= 64. * h
+        {
+            let tail = start - self.config.period / 4.;
+            let promoted = sim.circuit.dense_promoted();
+            if sim.config.adaptive {
+                sim.config.max_step = 16. * h;
+            } else {
+                sim.set_replay_step(16. * h);
             }
+            let coarse = sim.advance(tail);
+            if sim.config.adaptive {
+                sim.config.max_step = h;
+            } else {
+                sim.set_replay_step(h);
+            }
+            coarse?;
+            // A stiff coarse solve can promote a sparse matrix to dense.
+            // That numerical decision belongs only to the predictor.
+            sim.circuit.reset_replay_caches();
+            sim.circuit.set_dense_promoted(promoted);
         }
-        let probe = probe.window_checkpoint().map_err(failed)?;
-        // Fixed-grid endpoint snapping uses the global accepted count. Guess
-        // from the first period, then check against the actual prefix at commit.
-        let predicted_steps = self
-            .first_steps
-            .checked_mul(i as u64)
-            .and_then(|n| n.checked_add(self.root.stats.accepted))
-            .ok_or(Rejection::Speculation)?;
-        nominal.stats = Stats {
+        sim.advance(start)?;
+        Ok(())
+    }
+
+    fn fine(&self, sim: &mut Simulator, i: usize, predicted_steps: u64) -> Trial<Candidate> {
+        let failed = |_| Rejection::Speculation;
+        // Fixed-grid snapping uses the global accepted count. Check it at
+        // commit, and exclude all predictive work from statistics and hash.
+        sim.stats = Stats {
             accepted: predicted_steps,
             min_accepted: f64::INFINITY,
             ..Stats::default()
         };
-        // Rebuild the digest in accepted order at commit, excluding both warm-ups.
-        nominal.trajectory_hash = 0;
-        let seam = nominal.window_checkpoint().map_err(failed)?;
-        let window = active(&mut nominal, self.edges[i + 1], Seam::Certified).map_err(failed)?;
-        let end = nominal.window_checkpoint().map_err(failed)?;
+        sim.trajectory_hash = 0;
+        let nominal = sim.window_checkpoint().map_err(failed)?;
+        let window = active(sim, self.edges[i + 1], Seam::Certified).map_err(failed)?;
         let candidate = Candidate {
-            nominal: seam,
-            probe,
-            end,
+            nominal,
+            end: sim.window_checkpoint().map_err(failed)?,
             window,
             predicted_steps,
         };
-        if nominal.needs_window_replay() {
-            candidate.verify_restart(&mut nominal)?;
+        if sim.needs_window_replay() {
+            candidate.verify_restart(sim)?;
         }
         Ok(candidate)
+    }
+}
+
+// One independent native arena and numeric workspace per lane, across both
+// probes and fine sweeps. disk_replay forks the existing Arc<Core>, including
+// the configured model templates and OnceLock symbolic plans. A local mark
+// can restore even arena-bound limiters without another fork or DC solve.
+struct Worker {
+    sim: Simulator,
+    root: Arc<SimSnapshot>,
+}
+
+impl Worker {
+    fn new(template: &Simulator, root: &SimSnapshot, inner: usize) -> Result<Self> {
+        let mut sim = template.disk_replay(root)?;
+        sim.config.osdi_workers = inner;
+        sim.circuit.set_osdi_workers(inner);
+        let root = sim.window_root()?;
+        Ok(Self { sim, root })
+    }
+
+    fn reset(&mut self, warm: f64) -> Result<&mut Simulator> {
+        self.sim.restore(&self.root)?;
+        self.sim.trajectory_hash = 0;
+        if warm != self.sim.time {
+            self.sim.time = warm;
+            self.sim.jump()?;
+        }
+        Ok(&mut self.sim)
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    candidate: Option<Trial<Box<Candidate>>>,
+    probe: Option<Trial<Box<Probe>>>,
+}
+
+enum Job {
+    Predict(usize),
+    Probe(usize),
+    Correct(usize, Box<PortableCheckpoint>, u64),
+}
+
+enum Reply {
+    Fine(usize, Trial<Box<Candidate>>),
+    Probe(usize, Trial<Box<Probe>>),
+}
+
+impl Job {
+    fn run(self, worker: &mut Worker, plan: &Plan<'_>) -> Reply {
+        let failed = |_| Rejection::Speculation;
+        match self {
+            Self::Probe(i) => {
+                let trial = worker
+                    .reset(plan.edges[i - 1])
+                    .map_err(failed)
+                    .and_then(|sim| plan.probe(sim, i));
+                Reply::Probe(i, trial.map(Box::new))
+            }
+            Self::Predict(i) => {
+                let trial = worker
+                    .reset(plan.edges[i - 1])
+                    .map_err(failed)
+                    .and_then(|sim| {
+                        let steps = plan
+                            .first_steps
+                            .checked_mul(i as u64)
+                            .and_then(|n| n.checked_add(sim.stats.accepted))
+                            .ok_or(Rejection::Speculation)?;
+                        plan.predict(sim, i).map_err(failed)?;
+                        plan.fine(sim, i, steps)
+                    });
+                Reply::Fine(i, trial.map(Box::new))
+            }
+            Self::Correct(i, seed, steps) => {
+                let sim = &mut worker.sim;
+                sim.circuit.reset_replay_caches();
+                let trial = sim
+                    .install_window(&seed)
+                    .map_err(failed)
+                    .and_then(|()| plan.fine(sim, i, steps));
+                Reply::Fine(i, trial.map(Box::new))
+            }
+        }
     }
 }
 
@@ -361,23 +530,14 @@ impl Candidate {
     fn commit(
         self,
         sim: &mut Simulator,
-        tolerances: &Tolerances,
-        spent: &mut Ledger,
+        prefix: PortableCheckpoint,
         restart: &mut Option<PortableCheckpoint>,
     ) -> std::result::Result<ClockWindow, Rejection> {
-        if !sim.config.adaptive && sim.stats.accepted != self.predicted_steps {
-            return Err(Rejection::History);
-        }
-        let prefix = sim
-            .window_checkpoint()
-            .map_err(|_| Rejection::Unsupported)?;
-        let debit = verify(&prefix, &self.nominal, &self.probe, tolerances, spent)?;
         let prior = sim.stats.clone();
         let mut hash = sim.trajectory_hash;
         sim.install_window(&self.end)
             .map_err(|_| Rejection::Speculation)?;
         *restart = sim.needs_window_replay().then_some(prefix);
-        *spent = debit;
         let stats = &mut sim.stats;
         stats.accepted = prior.accepted + self.window.samples.len() as u64;
         stats.rejected += prior.rejected;
@@ -418,19 +578,213 @@ fn resume_live(sim: &mut Simulator, restart: &mut Option<PortableCheckpoint>) ->
     Ok(())
 }
 
-// The pool is non-reentrant. Fork a single-threaded template before dispatch
-// so even native setup on the calling lane never enters the same pool twice.
-// The Schur thread count is part of the arithmetic fingerprint.
-fn prepare(sim: &Simulator) -> Option<(Simulator, Arc<SimSnapshot>, Tolerances)> {
-    if sim.config.backend != sim.config.backend.limited_workers(1) {
-        return None;
+// The caller alone owns the live continuation. A worker may finish in
+// any order, but a debit and its samples always become visible together.
+struct Prefix<'a> {
+    sim: &'a mut Simulator,
+    windows: Vec<ClockWindow>,
+    spent: Ledger,
+    restart: Option<PortableCheckpoint>,
+}
+
+impl Prefix<'_> {
+    fn commit_ready(&mut self, slots: &mut [Slot], tolerances: &Tolerances) -> Trial<()> {
+        while let Some(slot) = slots.get_mut(self.windows.len() - 1) {
+            let (Some(probe), Some(candidate)) = (&slot.probe, &slot.candidate) else {
+                break;
+            };
+            let prefix = self
+                .sim
+                .window_checkpoint()
+                .map_err(|_| Rejection::Unsupported)?;
+            let probe = probe.as_ref().map_err(|&e| e)?;
+            probe.check(&prefix, tolerances)?;
+            let candidate = candidate.as_ref().map_err(|&e| e)?;
+            let debit = verify(
+                &prefix,
+                &candidate.nominal,
+                &probe.end,
+                tolerances,
+                &self.spent,
+            )?;
+            if !self.sim.config.adaptive && self.sim.stats.accepted != candidate.predicted_steps {
+                return Err(Rejection::Nominal);
+            }
+            let candidate = slot.candidate.take().unwrap()?;
+            let window = candidate.commit(self.sim, prefix, &mut self.restart)?;
+            slot.probe = None;
+            self.spent = debit;
+            self.windows.push(window);
+        }
+        Ok(())
     }
-    let root = sim.window_root().ok()?;
-    let tolerances = Tolerances::new(sim)?;
-    let mut template = sim.disk_replay(&root).ok()?;
-    template.config.osdi_workers = 1;
-    template.circuit.set_osdi_workers(1);
-    Some((template, root, tolerances))
+}
+
+// A scoped outer team leaves each lane's non-reentrant linear solver pool
+// available for inner work. Never change the live solver's worker count:
+// doing so invalidates its reduced factors. Schur width is fingerprinted.
+struct Team {
+    workers: Vec<Worker>,
+    overlap_live: bool,
+    helpers: usize,
+}
+
+impl Team {
+    fn new(sim: &Simulator, config: WindowConfig) -> Trial<(Self, Tolerances, JumpSeed)> {
+        if config.periods == 1 || sim.config.backend != sim.config.backend.limited_workers(1) {
+            return Err(Rejection::Unsupported);
+        }
+        let root = sim.window_root().map_err(|_| Rejection::Unsupported)?;
+        let tolerances = Tolerances::new(sim).ok_or(Rejection::Unsupported)?;
+        if tolerances.storage.is_empty() {
+            return Err(Rejection::Excitation);
+        }
+        let budget = config
+            .workers
+            .min(thread::available_parallelism().map_or(1, usize::from));
+        let live = sim.config.osdi_workers.max(1);
+        let overlap_live = !sim.needs_window_replay() && live <= budget / 2;
+        let available = if overlap_live { budget - live } else { budget };
+        // After the initial live solve the caller can also pull queued work.
+        let jobs = 2 * (config.periods - 1);
+        let lanes = available.min(jobs);
+        let inner = (available / lanes).min(live);
+        let helpers = if overlap_live { lanes } else { lanes - 1 };
+        let lanes = lanes + usize::from(overlap_live && jobs > lanes);
+        let fork = || Worker::new(sim, &root, inner).map_err(|_| Rejection::Unsupported);
+        // Sampling native charge can touch limiter scratch. Preflight on
+        // the first private worker before allocating any more large arenas.
+        let first = fork()?;
+        let seed = tolerances.seed(&first.sim, 1, config.dither_v)?;
+        let mut workers = vec![first];
+        thread::scope(|scope| -> Trial<()> {
+            let mut handles = Vec::new();
+            for _ in 1..lanes {
+                handles.push(
+                    thread::Builder::new()
+                        .spawn_scoped(scope, fork)
+                        .map_err(|_| Rejection::Speculation)?,
+                );
+            }
+            for handle in handles {
+                workers.push(handle.join().map_err(|_| Rejection::Speculation)??);
+            }
+            Ok(())
+        })?;
+        Ok((
+            Self {
+                workers,
+                overlap_live,
+                helpers,
+            },
+            tolerances,
+            seed,
+        ))
+    }
+
+    fn dispatch(
+        &mut self,
+        plan: &Plan<'_>,
+        jobs: Vec<Job>,
+        prefix: &mut Prefix<'_>,
+        slots: &mut [Slot],
+    ) -> Result<Option<Rejection>> {
+        let concurrent = prefix.windows.is_empty();
+        let lanes = jobs.len().min(self.workers.len());
+        let helpers = if concurrent { self.helpers } else { lanes - 1 };
+        let queue = Mutex::new(jobs.into_iter());
+        let next = || queue.lock().unwrap().next();
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let (helpers, caller) = self.workers[..lanes].split_at_mut(helpers);
+            for worker in helpers {
+                let tx = tx.clone();
+                // A failed spawn leaves its work on the queue for the other
+                // lanes. Missing replies always force live continuation.
+                let _ = thread::Builder::new().spawn_scoped(scope, move || {
+                    while let Some(job) = next() {
+                        if tx.send(job.run(worker, plan)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            if concurrent {
+                prefix
+                    .windows
+                    .push(active(prefix.sim, plan.edges[1], Seam::Initial)?);
+            }
+            let mut blocked = None;
+            let mut receive = |reply| {
+                match reply {
+                    Reply::Fine(i, result) => slots[i - 1].candidate = Some(result),
+                    Reply::Probe(i, result) => slots[i - 1].probe = Some(result),
+                }
+                if blocked.is_none() {
+                    blocked = prefix.commit_ready(slots, plan.tolerances).err();
+                    if matches!(
+                        blocked,
+                        Some(
+                            Rejection::Mismatch(_)
+                                | Rejection::Drift(_)
+                                | Rejection::Excitation
+                                | Rejection::Speculation
+                                | Rejection::Unsupported
+                        )
+                    ) {
+                        // In-flight solves stay private. No queued window can
+                        // be used after a terminal rejection of this prefix.
+                        *queue.lock().unwrap() = Vec::new().into_iter();
+                    }
+                }
+            };
+            if let Some(worker) = caller.first_mut() {
+                while let Some(job) = next() {
+                    receive(job.run(worker, plan));
+                    rx.try_iter().for_each(&mut receive);
+                }
+            }
+            rx.into_iter().for_each(receive);
+            if prefix.windows.len() < plan.config.periods && blocked.is_none() {
+                blocked = Some(Rejection::Speculation);
+            }
+            Ok(blocked)
+        })
+    }
+}
+
+// Read the entire old frontier before starting any F(new). Its endpoints
+// are predictions only. Never certify a seam against a speculative neighbor.
+fn corrections(
+    sim: &Simulator,
+    mut seed: PortableCheckpoint,
+    slots: &mut [Slot],
+    first: usize,
+    indices: &mut Vec<usize>,
+) -> Vec<Job> {
+    let mut steps = sim.stats.accepted;
+    let mut jobs = Vec::new();
+    for (offset, slot) in slots.iter_mut().enumerate() {
+        let Some(Ok(old)) = &slot.candidate else {
+            break;
+        };
+        let end = old.end.clone();
+        let count = old.window.samples.len() as u64;
+        if (!sim.config.adaptive && old.predicted_steps != steps)
+            || !same_boundary(&seed, &old.nominal)
+        {
+            indices.push(first + offset);
+            jobs.push(Job::Correct(first + offset, Box::new(seed), steps));
+            slot.candidate = None;
+        }
+        seed = end;
+        let Some(next) = steps.checked_add(count) else {
+            break;
+        };
+        steps = next;
+    }
+    jobs
 }
 
 /// Advance an accepted simulator through consecutive clock stops. The reference
@@ -443,6 +797,13 @@ fn prepare(sim: &Simulator) -> Option<(Simulator, Arc<SimSnapshot>, Tolerances)>
 /// accumulated probes) stays on the live simulator.
 /// Invalid input or a failure on the live trajectory returns an error.
 pub fn run_clock_windows(sim: &mut Simulator, config: WindowConfig) -> Result<Vec<ClockWindow>> {
+    Ok(run_parareal_windows(sim, config)?.windows)
+}
+
+/// Like [run_clock_windows], with the fine work list for each iteration.
+/// After the initial sweep at most two corrections are attempted. A failed
+/// probe cannot be repaired by changing the nominal guess.
+pub fn run_parareal_windows(sim: &mut Simulator, config: WindowConfig) -> Result<PararealRun> {
     if config.periods == 0
         || config.workers == 0
         || ![
@@ -473,55 +834,98 @@ pub fn run_clock_windows(sim: &mut Simulator, config: WindowConfig) -> Result<Ve
         edges.push(end);
     }
 
-    let setup = if config.periods > 1 {
-        prepare(sim)
-    } else {
-        None
-    };
-    windows.push(active(sim, edges[1], Seam::Initial)?);
-    let Some((template, root, tolerances)) = setup else {
-        for &end in &edges[2..] {
-            windows.push(active(sim, end, Seam::Sequential(Rejection::Unsupported))?);
+    let (mut team, tolerances, first_seed) = match Team::new(sim, config) {
+        Ok(prepared) => prepared,
+        Err(reason) => {
+            windows.push(active(sim, edges[1], Seam::Initial)?);
+            for &end in &edges[2..] {
+                windows.push(active(sim, end, Seam::Sequential(reason))?);
+            }
+            return Ok(PararealRun {
+                windows,
+                fine_sweeps: vec![],
+            });
         }
-        return Ok(windows);
     };
 
+    // Use the same estimate regardless of whether a spare lane is available
+    // for the live window. Warm-factor paths need the measured first count.
+    let estimate = (config.period / sim.config.initial_step.min(sim.config.max_step)).ceil() as u64;
+    if !team.overlap_live {
+        windows.push(active(sim, edges[1], Seam::Initial)?);
+    }
     let plan = Plan {
         config,
-        root: &root,
         edges: &edges,
-        first_steps: windows[0].samples.len() as u64,
+        first_seed,
+        first_steps: if sim.config.adaptive {
+            // After startup only the fixed-grid snap depends on this count.
+            1
+        } else if sim.needs_window_replay() {
+            windows[0].samples.len() as u64
+        } else {
+            estimate.max(1)
+        },
         tolerances: &tolerances,
     };
-    let mut slots: Vec<_> = (1..config.periods)
-        .map(|_| Err(Rejection::Excitation))
+    let mut slots: Vec<_> = (1..config.periods).map(|_| Slot::default()).collect();
+    let mut prefix = Prefix {
+        spent: vec![[Budget::EMPTY; 3]; sim.x.len()],
+        sim,
+        windows,
+        restart: None,
+    };
+    let jobs = (1..config.periods)
+        .flat_map(|i| [Job::Predict(i), Job::Probe(i)])
         .collect();
-    if !tolerances.storage.is_empty() {
-        parallel_indexed_jobs(slots.iter_mut(), config.workers, |index, slot| {
-            *slot = plan.speculate(&template, index + 1);
-            Ok(())
-        })?;
-    }
-
-    let mut spent = vec![[Budget::EMPTY; 3]; sim.x.len()];
-    let mut restart = None;
-    for (slot, &end) in slots.into_iter().zip(&edges[2..]) {
-        // Never compare two speculative neighbors. A replay replaces the
-        // predecessor for every subsequent decision, including after a run
-        // of consecutive failures.
-        let window = match slot
-            .and_then(|candidate| candidate.commit(sim, &tolerances, &mut spent, &mut restart))
+    let mut fine_sweeps: Vec<Vec<usize>> = vec![(0..config.periods).collect()];
+    let mut blocked = team.dispatch(&plan, jobs, &mut prefix, &mut slots)?;
+    while let Some(reason) = blocked {
+        let i = prefix.windows.len();
+        if reason == Rejection::Nominal
+            && !prefix.sim.needs_window_replay()
+            && fine_sweeps.len() < 3
+            && fine_sweeps.last().unwrap()[0] < i
         {
-            Ok(window) => window,
-            Err(reason) => {
-                resume_live(sim, &mut restart)?;
-                active(sim, end, Seam::Sequential(reason))?
+            let mut indices = Vec::new();
+            let jobs = corrections(
+                prefix.sim,
+                prefix.sim.window_checkpoint()?,
+                &mut slots[i - 1..],
+                i,
+                &mut indices,
+            );
+            if !jobs.is_empty() {
+                fine_sweeps.push(indices);
+                blocked = team.dispatch(&plan, jobs, &mut prefix, &mut slots)?;
+                continue;
             }
-        };
-        windows.push(window);
+        }
+        resume_live(prefix.sim, &mut prefix.restart)?;
+        // Discrete memory and a cold chord can disagree at just one seam.
+        // On failed contraction, exhausted budget or stalled correction,
+        // discard all remaining guesses before continuing live.
+        let local = reason == Rejection::History
+            || (reason == Rejection::Nominal && prefix.sim.needs_window_replay());
+        if !local {
+            slots.clear();
+        }
+        let stop = if local { i + 1 } else { config.periods };
+        for &end in &edges[i + 1..=stop] {
+            prefix
+                .windows
+                .push(active(prefix.sim, end, Seam::Sequential(reason))?);
+        }
+        blocked = prefix.commit_ready(&mut slots, &tolerances).err();
+        if blocked.is_none() && prefix.windows.len() < config.periods {
+            blocked = Some(Rejection::Speculation);
+        }
     }
-    resume_live(sim, &mut restart)?;
-    Ok(windows)
+    resume_live(prefix.sim, &mut prefix.restart)?;
+    Ok(PararealRun {
+        windows: prefix.windows,
+        fine_sweeps,
+    })
 }
 
 #[cfg(test)]
@@ -864,7 +1268,7 @@ mod tests {
         nominal.advance(PERIOD)?;
         assert!((nominal.x[row] - initial).abs() < 1e-12);
         let mut probe = bias()?;
-        perturb(&mut probe, &[row], 1, 0.002)?;
+        probe.jump_from(&perturbed_seed(&probe, &[row], 1, 0.002)?)?;
         let d = probe.x[row] - initial;
         probe.advance(PERIOD)?;
         let gain = (probe.x[row] - nominal.x[row]) / d;
@@ -1083,7 +1487,7 @@ mod tests {
         b.capacitor(pin, GROUND, PERIOD / 26.);
         let mut sim = Simulator::new(b.build()?, fixed(64), vec![], true)?;
         let mut probe = sim.disk_replay(sim.snapshot()?.as_ref())?;
-        perturb(&mut probe, &[pin.0], 1, 0.002)?;
+        probe.jump_from(&perturbed_seed(&probe, &[pin.0], 1, 0.002)?)?;
         probe.advance(PERIOD)?;
         let windows = run_clock_windows(&mut sim, plan(2, 1))?;
         let delta = (windows[0].samples.last().unwrap().1[pin.0] - probe.voltage(pin)).abs();
@@ -1164,6 +1568,23 @@ mod tests {
             let mut budget = Budget::EMPTY;
             assert_eq!(budget.charge(2, delta, scale), Err(Rejection::Mismatch(2)));
         }
+    }
+
+    #[test]
+    fn unresolvable_charge_skips_the_whole_speculative_sweep() -> Result<()> {
+        let make = || {
+            let mut b = rc_bias(1024., PERIOD / 128.);
+            let row = b.node("bias");
+            b.charge_atol(row, 1e-12);
+            Simulator::new(b.build()?, fixed(64), vec![], true)
+        };
+        let mut sim = make()?;
+        let run = run_parareal_windows(&mut sim, plan(8, 20))?;
+        assert!(run.fine_sweeps.is_empty());
+        assert!(run.windows[1..]
+            .iter()
+            .all(|w| w.seam == Seam::Sequential(Rejection::Excitation)));
+        check_reference(&run.windows, &sim, make()?)
     }
 
     #[test]
