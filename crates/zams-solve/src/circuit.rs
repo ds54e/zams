@@ -3971,6 +3971,33 @@ struct NumericalPlans {
     tral_chord_columns: std::sync::OnceLock<bool>,
     checkpoint_key: std::sync::OnceLock<Result<(u64, u64)>>,
     flow_branches: std::sync::OnceLock<Vec<Vec<usize>>>,
+    junctions: std::sync::OnceLock<JunctionRows>,
+}
+
+// Compact the voltage-only pins once for the predictor. Each range
+// retains the original device and pin order, including repeated pins.
+#[derive(Clone, Debug)]
+struct JunctionRows {
+    rows: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+impl JunctionRows {
+    fn bind(core: &Core) -> Self {
+        let mut rows = Vec::with_capacity(core.layouts.iter().map(|l| l.rows().len()).sum());
+        let mut ends = Vec::with_capacity(core.layouts.len());
+        for layout in core.layouts.iter() {
+            rows.extend(
+                layout
+                    .rows()
+                    .iter()
+                    .copied()
+                    .filter(|&i| !core.thermal[i] && !layout.has_flow_row(i)),
+            );
+            ends.push(rows.len());
+        }
+        Self { rows, ends }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -5104,16 +5131,31 @@ fn private_correction(
     nonlinear: bool,
     reltol: f64,
 ) -> (bool, f64) {
+    packed_correction(x, dx, None, atol, nonlinear, reltol)
+}
+
+// Private back substitution overwrites its tile in place. The boundary
+// reads the original delta separately so a strict retry still owns it.
+fn packed_correction(
+    x: &[f64],
+    dx: &mut [f64],
+    source: Option<&[f64]>,
+    atol: &[f64],
+    nonlinear: bool,
+    reltol: f64,
+) -> (bool, f64) {
     const WIDTH: usize = 4;
+    let input = source.map(|d| d.as_chunks::<WIDTH>());
     let (xs, xt) = x.as_chunks::<WIDTH>();
     let (steps, dt) = dx.as_chunks_mut::<WIDTH>();
     let (floors, at) = atol.as_chunks::<WIDTH>();
     let mut peaks = [0_f64; WIDTH];
     let mut passed = [true; WIDTH];
     let mut invalid = [false; WIDTH];
-    for ((x, step), floor) in xs.iter().zip(steps).zip(floors) {
+    for (j, ((x, step), floor)) in xs.iter().zip(steps).zip(floors).enumerate() {
+        let delta = input.map_or(*step, |(d, _)| d[j]);
         for i in 0..WIDTH {
-            let y = if nonlinear { x[i] + step[i] } else { step[i] };
+            let y = if nonlinear { x[i] + delta[i] } else { delta[i] };
             step[i] = y;
             let change = (x[i] - y).abs();
             invalid[i] |= !y.is_finite();
@@ -5128,8 +5170,9 @@ fn private_correction(
     }
     let mut small = !passed.contains(&false);
     let mut largest = peaks.into_iter().fold(0., f64::max);
-    for ((&x, step), &floor) in xt.iter().zip(dt).zip(at) {
-        let y = if nonlinear { x + *step } else { *step };
+    for (j, ((&x, step), &floor)) in xt.iter().zip(dt).zip(at).enumerate() {
+        let delta = input.map_or(*step, |(_, d)| d[j]);
+        let y = if nonlinear { x + delta } else { delta };
         *step = y;
         if !y.is_finite() {
             return (false, f64::INFINITY);
@@ -5289,6 +5332,95 @@ struct ReducedCorrection {
     unrefined: bool,
 }
 
+// A grounded voltage source has a singleton constraint row and a
+// singleton current column. Remove these pairs from the diagonal
+// dominance test, but bound both the imposed voltages and their currents.
+// Only the pattern survives a refactor. Every bound uses the current LU's
+// matrix and the same perturbation scales as the inverse estimator.
+struct SchurMargin {
+    // (constraint row, voltage row, voltage pivot, current pivot)
+    sources: Vec<(usize, usize, usize, usize)>,
+    // (free row, diagonal slot, end of couplings to imposed voltages)
+    free: Vec<(usize, usize, usize)>,
+    pinned: Vec<usize>,
+    norms: Vec<f64>,
+}
+
+impl SchurMargin {
+    fn bind(h: &Matrix, plan: &crate::linear::ReducedPlan) -> Option<Self> {
+        let (pattern, map) = plan.slots();
+        let mut sources = Vec::new();
+        let mut paired = vec![false; h.dim()];
+        for i in 0..h.dim() {
+            let [(j, _)] = h.row(i) else { continue };
+            let col = pattern.col_ptr[i]..pattern.col_ptr[i + 1];
+            if *j != i && pattern.row_idx[col.clone()] == [*j] && !paired[i] && !paired[*j] {
+                sources.push((i, *j, map[h.row_slots(i).start], col.start));
+                paired[i] = true;
+                paired[*j] = true;
+            }
+        }
+        if sources.is_empty() {
+            return None;
+        }
+        let mut free = Vec::new();
+        let mut pinned = Vec::new();
+        for i in 0..h.dim() {
+            if !paired[i] {
+                let diagonal = h.row(i).binary_search_by_key(&i, |p| p.0).ok()?;
+                for slot in h.row_slots(i) {
+                    if paired[h.column_at(slot)] {
+                        pinned.push(map[slot]);
+                    }
+                }
+                free.push((i, map[h.row_slots(i).start + diagonal], pinned.len()));
+            }
+        }
+        Some(Self {
+            sources,
+            free,
+            pinned,
+            norms: vec![0.; h.dim()],
+        })
+    }
+
+    // For |S x| <= D, a free row attaining max |x_free| bounds that
+    // maximum by (D_i + pinned_i * max |x_pin|) / (diag_i - off_i).
+    // Inflate the rounded row sums before cancellation and leave a factor
+    // of two, as in the triangular pivot screen. Fall back on any doubt.
+    fn resolved(&self, a: &[f64], scales: &[f64], threshold: f64) -> bool {
+        let limit = 0.5 / threshold;
+        let pad = 8. * f64::EPSILON * (scales.len() + 1) as f64;
+        let mut imposed = 0_f64;
+        for &(i, _, pivot, _) in &self.sources {
+            let v = scales[i] / a[pivot].abs();
+            if !a[pivot].is_normal() || !v.is_finite() || v >= limit {
+                return false;
+            }
+            imposed = imposed.max(v);
+        }
+        let mut peak = imposed;
+        let mut start = 0;
+        for &(i, diagonal, end) in &self.free {
+            let pinned: f64 = self.pinned[start..end].iter().map(|&s| a[s].abs()).sum();
+            start = end;
+            let norm = self.norms[i];
+            let diag = a[diagonal].abs();
+            let gap = diag - ((norm - diag) - pinned) - pad * norm;
+            let bound = (scales[i] + pinned * imposed) / gap;
+            if gap < f64::MIN_POSITIVE || !bound.is_finite() || bound >= limit {
+                return false;
+            }
+            peak = peak.max(bound);
+        }
+        self.sources.iter().all(|&(_, j, _, pivot)| {
+            let p = a[pivot].abs();
+            let rest = (self.norms[j] - p) + pad * self.norms[j];
+            p.is_normal() && (scales[j] + rest * peak) / p < limit
+        })
+    }
+}
+
 struct ReducedNewton {
     boundary: Vec<usize>,
     boundary_span: Option<std::ops::Range<usize>>,
@@ -5323,6 +5455,7 @@ struct ReducedNewton {
     // Only valid for the current numeric LU, including its pivot order.
     healthy_rank: Vec<u64>,
     rank_scratch: Vec<f64>,
+    rank_margin: Option<SchurMargin>,
     chord: bool,
     // Consecutive uses of the frozen factor at a smooth endpoint.
     carry: Option<u8>,
@@ -5968,6 +6101,7 @@ impl ReducedNewton {
             factored: vec![0.; h.nnz()],
             healthy_rank: Vec::with_capacity(4 + 2 * m),
             rank_scratch: vec![0.; m],
+            rank_margin: SchurMargin::bind(&h, &symbolic),
             older: Vec::with_capacity(StageSeed::CAPACITY - 1),
             chord: false,
             carry: None,
@@ -6699,13 +6833,22 @@ impl ReducedNewton {
             .enumerate()
         {
             let (start, mut norm) = self.stage.rank_prefix[i];
-            for &slot in &map[start..self.stage.h.row_slots(i).end] {
-                let a = self.factored[slot];
-                norm += if live_chord {
-                    self.values[slot].abs() + (self.values[slot] - a).abs() / threshold
-                } else {
-                    a.abs()
-                };
+            let slots = &map[start..self.stage.h.row_slots(i).end];
+            let mut factored_norm = norm;
+            if live_chord {
+                for &slot in slots {
+                    let a = self.factored[slot];
+                    factored_norm += a.abs();
+                    norm += self.values[slot].abs() + (self.values[slot] - a).abs() / threshold;
+                }
+            } else {
+                for &slot in slots {
+                    norm += self.factored[slot].abs();
+                }
+                factored_norm = norm;
+            }
+            if let Some(margin) = &mut self.rank_margin {
+                margin.norms[i] = factored_norm;
             }
             *scale = g + k * c + norm;
             // Even a fresh lumped factor can hide a floating mode. Include
@@ -6719,10 +6862,15 @@ impl ReducedNewton {
             }
         }
         self.healthy_rank.clear();
-        let warning = {
-            let _rank = crate::profiling::Other::InverseNorm1.enter();
-            sparse.schur_rank_warning(&self.rank_scratch, self.index.len())
-        };
+        let warning =
+            if self.rank_margin.as_ref().is_some_and(|margin| {
+                margin.resolved(&self.factored, &self.rank_scratch, threshold)
+            }) {
+                sparse.pivot_warning(self.index.len())
+            } else {
+                let _rank = crate::profiling::Other::InverseNorm1.enter();
+                sparse.schur_rank_warning(&self.rank_scratch, self.index.len())
+            };
         if !warning {
             // A passing perturbed chord may carry the factor into the next
             // stage, but only an exact tangent can cache the rank screen.
@@ -6836,6 +6984,26 @@ impl ReducedNewton {
             return charge.fill_linear(y, workers, q);
         };
         q.fill(-0.);
+        // A short boundary can own nearly all the nonzeros (and all
+        // compensated plate sums). Partition the populated rows, not
+        // the much longer vector containing empty private equations.
+        let lanes = crate::linear::workers_for(workers, charge.lin.nnz(), 2048);
+        if lanes > 1 && rows.len() >= 128 {
+            let mut rest = q;
+            let mut start = 0;
+            let jobs = rows.chunks(64).map(|indices| {
+                let end = indices[indices.len() - 1] + 1;
+                let (out, tail) = std::mem::take(&mut rest).split_at_mut(end - start);
+                rest = tail;
+                (std::mem::replace(&mut start, end), out, indices)
+            });
+            return crate::linear::parallel_jobs(jobs, lanes, |(start, out, indices)| {
+                for &i in indices {
+                    out[i - start] = charge.linear_row(i, y);
+                }
+                Ok(())
+            });
+        }
         for &i in rows {
             q[i] = charge.linear_row(i, y);
         }
@@ -7008,6 +7176,17 @@ impl ReducedNewton {
         // Keep delta intact for strict refinement. Only scatter intermediate
         // candidates when full-coordinate evaluation or damping needs them.
         let (mut small, mut largest) = private;
+        if self.packed_only {
+            let (ok, peak) = packed_correction(
+                &self.xb,
+                &mut self.next_xb,
+                Some(&self.delta),
+                &self.correction_atol[..self.xb.len()],
+                nonlinear,
+                reltol,
+            );
+            return (small && ok, largest.max(peak));
+        }
         for (j, ((y, &x), &dx)) in self
             .next_xb
             .iter_mut()
@@ -7016,9 +7195,7 @@ impl ReducedNewton {
             .enumerate()
         {
             *y = if nonlinear { x + dx } else { dx };
-            if !self.packed_only {
-                self.y[self.boundary[j]] = *y;
-            }
+            self.y[self.boundary[j]] = *y;
             let change = (x - *y).abs();
             small &= change <= self.correction_atol[j] + reltol * y.abs();
             largest = largest.max(change);
@@ -7268,12 +7445,12 @@ impl ReducedNewton {
         if let Some(native) = &mut w.native {
             let pool = native.pool.clone();
             let mut arenas = pool.lock().unwrap();
-            // Only the immediately preceding full stamp owns F,Q, local
-            // charges and scales. The native witness checks every bias bit,
-            // including passive expansion and signed zero, under the lock.
+            // A live chord freezes the solve, not the preceding full stamp.
+            // Only that stamp owns F, Q, local charges and scales. A packed
+            // or frozen probe cannot publish them. The native witness checks
+            // every bias bit, including passive expansion and signed zero.
             let reuse = std::mem::take(&mut self.fresh_full)
                 && !frozen
-                && !self.chord
                 && !w.limited
                 && history.iteration.is_empty()
                 && native.reuse_newton_residual(t, &self.x, &self.y, core.gmin, &mut arenas);
@@ -8362,6 +8539,56 @@ struct BalanceScreen<'a> {
 }
 
 impl BalanceScreen<'_> {
+    // Merge contiguous native rows in independent lanes. Each worker
+    // owns complete mask words except at the very end of the matrix.
+    // Keep the addition and subtraction order of the scalar KCL check.
+    fn merge<const N: usize>(
+        &self,
+        start: usize,
+        native: &Native,
+        r: &mut [f64],
+        scale: &mut [f64],
+        q: &[f64],
+        total: &mut [f64],
+    ) {
+        let end = start + r.len();
+        let current = native.f[start..end].as_chunks::<N>().0;
+        let magnitude = native.current_scale[start..end].as_chunks::<N>().0;
+        let extra = native.q[start..end].as_chunks::<N>().0;
+        let history = self.history[start..end].as_chunks::<N>().0;
+        let scale = scale.as_chunks_mut::<N>().0;
+        let q = q.as_chunks::<N>().0;
+        let total = total.as_chunks_mut::<N>().0;
+        for (j, f) in r.as_chunks_mut::<N>().0.iter_mut().enumerate() {
+            let s = &mut scale[j];
+            let h = &history[j];
+            let mut charge = [0.; N];
+            let mut failed = 0u64;
+            for i in 0..N {
+                f[i] += current[j][i];
+                s[i] += magnitude[j][i];
+                charge[i] = q[j][i] + extra[j][i];
+                let stored = self.k * charge[i];
+                let dynamic = stored - h[i];
+                let scale = s[i] + dynamic.abs();
+                let residual = f[i] + dynamic;
+                let roundoff = 8. * f64::EPSILON * stored.abs().max(h[i].abs());
+                let ok = scale.is_finite()
+                    & residual.is_finite()
+                    & (residual.abs() <= self.atol + self.reltol * scale + roundoff);
+                failed |= u64::from(!ok) << i;
+            }
+            if !total.is_empty() {
+                total[j] = charge;
+            }
+            if failed != 0 {
+                let row = start + j * N;
+                self.inconclusive[row / 64]
+                    .fetch_or(failed << (row % 64), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
     fn rows(mask: &[std::sync::atomic::AtomicU64]) -> impl Iterator<Item = usize> + '_ {
         mask.iter().enumerate().flat_map(|(block, word)| {
             let mut bits = word.load(std::sync::atomic::Ordering::Relaxed);
@@ -11800,8 +12027,21 @@ impl Circuit {
         mut ratio: f64,
         change: impl Fn(usize) -> f64 + Copy,
     ) -> f64 {
-        for layout in self.core.layouts.iter() {
-            let dv = layout.voltage_excursion(change, &self.core.thermal);
+        let junctions = self
+            .core
+            .plans
+            .junctions
+            .get_or_init(|| JunctionRows::bind(&self.core));
+        let mut start = 0;
+        for &end in &junctions.ends {
+            let (mut lo, mut hi) = (0_f64, 0_f64);
+            for &i in &junctions.rows[start..end] {
+                let delta = change(i);
+                lo = lo.min(delta);
+                hi = hi.max(delta);
+            }
+            start = end;
+            let dv = hi - lo;
             if ratio * dv > JUNCTION_STEP {
                 ratio = JUNCTION_STEP / dv;
             }
@@ -15605,8 +15845,14 @@ impl Circuit {
             None => (None, None, None, x),
         };
         let selected = |row: Node| mask.is_none_or(|m| m.get(row.0) == Some(&true));
-        let workers =
-            crate::linear::linear_workers(workers, n.max(self.core.linear_branches.len()));
+        // A screened row also merges F and Q, stores the endpoint charge
+        // and checks the physical residual. Budget lanes for that extra
+        // work even when a plain linear pass would stay serial.
+        let workers = if screen.is_some() {
+            workers
+        } else {
+            crate::linear::linear_workers(workers, n.max(self.core.linear_branches.len()))
+        };
         let parallel = workers_for(workers, n, CHUNK_ROWS) > 1 && self.core.shorts.is_empty();
         let chunks = parallel.then(|| {
             // A branch crossing chunks appears once on each side. Visit
@@ -15913,39 +16159,30 @@ impl Circuit {
                                 scale[i] += value.abs();
                             }
                         }
-                        // Bind the contiguous portions once per chunk. Keep
-                        // per-row addition and KCL subtraction in card order.
-                        let end = start + r.len();
                         if check.assemble_charge {
                             for (i, dst) in q.iter_mut().enumerate() {
                                 *dst = self.core.q.linear_row(start + i, x);
                             }
                         }
-                        let extra = &native.q[start..end];
-                        let current = &native.f[start..end];
-                        let magnitude = &native.current_scale[start..end];
-                        let history = &check.history[start..end];
-                        for (i, (f, s)) in r.iter_mut().zip(scale).enumerate() {
-                            *f += current[i];
-                            *s += magnitude[i];
-                            let charge = q[i] + extra[i];
-                            if !total.is_empty() {
-                                total[i] = charge;
-                            }
-                            let stored = check.k * charge;
-                            let dynamic = stored - history[i];
-                            let scale = *s + dynamic.abs();
-                            let residual = *f + dynamic;
-                            let roundoff = 8. * f64::EPSILON * stored.abs().max(history[i].abs());
-                            if !(scale.is_finite()
-                                & residual.is_finite()
-                                & (residual.abs() <= check.atol + check.reltol * scale + roundoff))
-                            {
-                                let j = start + i;
-                                check.inconclusive[j / 64]
-                                    .fetch_or(1 << (j % 64), std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
+                        const WIDTH: usize = 4;
+                        let n = r.len() / WIDTH * WIDTH;
+                        let (head, tail) = total.split_at_mut(n.min(total.len()));
+                        check.merge::<WIDTH>(
+                            start,
+                            native,
+                            &mut r[..n],
+                            &mut scale[..n],
+                            &q[..n],
+                            head,
+                        );
+                        check.merge::<1>(
+                            start + n,
+                            native,
+                            &mut r[n..],
+                            &mut scale[n..],
+                            &q[n..],
+                            tail,
+                        );
                         return;
                     }
                     if let Some(native) = native {
@@ -19074,6 +19311,65 @@ mod decomposition_tests;
 #[cfg(test)]
 mod reduced_stage_tests {
     use super::*;
+
+    #[test]
+    fn packed_boundary_uses_separate_delta_including_partial_tiles() {
+        let x = [1., -1., 0., -0., 2., 3., 9.];
+        let delta = [1e-20, -1e-20, 0., -0., -0.5, 0.1, 0.2];
+        let floors = [1e-6; 7];
+        for nonlinear in [false, true] {
+            let mut in_place = delta;
+            let expected = private_correction(&x, &mut in_place, &floors, nonlinear, 1e-4);
+            let mut boundary = [f64::NAN; 7];
+            let actual =
+                packed_correction(&x, &mut boundary, Some(&delta), &floors, nonlinear, 1e-4);
+            assert_eq!(expected, actual);
+            assert_eq!(in_place.map(f64::to_bits), boundary.map(f64::to_bits));
+        }
+    }
+
+    #[test]
+    fn schur_margin_bounds_source_currents_and_live_perturbations() -> Result<()> {
+        let mut h = Matrix::new(4);
+        // The voltage constraint fixes x0. The remaining two equations
+        // are dominant only after removing their coupling to that rail.
+        for (i, j, v) in [
+            (0, 1, 1.),
+            (1, 0, 1.),
+            (0, 2, 1.),
+            (2, 0, -4.),
+            (2, 2, 2.),
+            (2, 3, -1.),
+            (3, 2, -1.),
+            (3, 3, 2.),
+        ] {
+            h.add(i, j, v);
+        }
+        h.freeze();
+        let plan = crate::linear::ReducedPlan::analyze(&h)?;
+        let mut margin = SchurMargin::bind(&h, &plan).unwrap();
+        let map = plan.slots().1;
+        let mut a = vec![0.; h.nnz()];
+        for (v, &slot) in h.value_bits().zip(map) {
+            a[slot] = f64::from_bits(v);
+        }
+        let limit = crate::linear::schur_warning_threshold(4);
+        let mut scales = [2., 1., 7., 3.];
+        margin.norms.copy_from_slice(&scales);
+        assert!(margin.resolved(&a, &scales, limit));
+        scales[2] += 1. / limit;
+        assert!(!margin.resolved(&a, &scales, limit));
+        scales[2] = 7.;
+        a[map[h.slot(0, 1)]] = 1e-10;
+        margin.norms[0] = 1. + 1e-10;
+        assert!(!margin.resolved(&a, &scales, limit));
+        a[map[h.slot(0, 1)]] = 1.;
+        margin.norms[0] = 2.;
+        a[map[h.slot(3, 3)]] = 1.;
+        margin.norms[3] = 2.;
+        assert!(!margin.resolved(&a, &scales, limit));
+        Ok(())
+    }
 
     // Re-evaluate the unlimited full equations independently of the reduced
     // stamp, including the actual history subtraction at the returned bias.

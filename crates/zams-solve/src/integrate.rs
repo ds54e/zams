@@ -1861,7 +1861,7 @@ impl Drop for TrialFallbacks<'_> {
 }
 
 struct Trial {
-    hashed: Option<(Arc<[f64]>, u64)>,
+    hashed: Option<(Arc<[f64]>, std::sync::mpsc::Receiver<u64>)>,
     floating_group: bool,
     smooth_mx: bool,
     source_jump: bool,
@@ -3386,6 +3386,7 @@ impl Simulator {
                 && self.mx_adaptive_trap()
                 && matches!(c.reduced_preset, Some(crate::ReducedPreset::Mx { .. }));
             let mut crossing = false;
+            let mut coupled_crossing = false;
             let mut defect = false;
             let mut diffusion = false;
             let mut first = None;
@@ -3398,7 +3399,23 @@ impl Simulator {
                     + 2. * charge_roundoff(i) / h;
                 let (a, b) = (self.x[i], x[i]);
                 if significant_crossing(i, a, b) {
-                    crossing = true;
+                    // A moving plate can carry a node through ground
+                    // without discharging it. On these rows require the
+                    // initial current to drive the stored charge through
+                    // zero too. The turn screen still arms Gear damping,
+                    // and a defect on any suspect still forces a retry.
+                    let charge = self.accepted.q[i];
+                    if direct_mx
+                        && HistoryTolerance::electrical(c, i)
+                        && !c.integrator_storage(i)
+                        && !c.diffusion_row(i)
+                        && c.coupled_charge(i, &self.x, x)
+                        && !(opposed(charge, q[i]) && opposed(charge, d0))
+                    {
+                        coupled_crossing = true;
+                    } else {
+                        crossing = true;
+                    }
                     if direct_mx && diagnose {
                         let scale = c.storage_state_atol(i, self.config.atol)
                             + self.config.rtol * a.abs().max(b.abs());
@@ -3418,6 +3435,9 @@ impl Simulator {
                 plan.rows.iter().copied().any(|i| suspect(i) && inspect(i));
             }
             if headroom && !defect && !crossing {
+                if diagnose && coupled_crossing {
+                    scratch.ringing_profile.ring_soft_damps += 1;
+                }
                 return Ok(Ringing::Damp);
             }
             if diagnose {
@@ -5972,12 +5992,8 @@ impl Simulator {
             }
         };
         drop(lte);
-        let hashed = pending.and_then(|(state, result)| {
-            let _timer = Other::TrajectoryHash.enter();
-            result.recv().ok().map(|hash| (state, hash))
-        });
         Ok(Trial {
-            hashed,
+            hashed: pending,
             floating_group,
             smooth_mx,
             source_jump: incoming.is_some(),
@@ -7559,9 +7575,16 @@ impl Simulator {
                 self.circuit.record_floating_jump(s.start);
                 self.accepted.circuit.floating_jump = self.circuit.floating_jump;
             }
-            // Only commit the candidate digest if no event replaced its
-            // endpoint. Rejections drop the candidate with the trial.
-            if let Some((_, hash)) = hashed.filter(|(state, _)| Arc::ptr_eq(state, &self.x)) {
+            // Leave the worker running through ringing, event checks and
+            // commit. Rejected trials and replaced endpoints discard their
+            // own reply without waiting or advancing the hash prefix.
+            let digest = hashed
+                .filter(|(state, _)| Arc::ptr_eq(state, &self.x))
+                .and_then(|(_, result)| {
+                    let _timer = Other::TrajectoryHash.enter();
+                    result.recv().ok()
+                });
+            if let Some(hash) = digest {
                 self.trajectory_hash = hash;
             } else {
                 self.observe_trajectory();
@@ -7795,6 +7818,59 @@ mod step_ladder;
 #[cfg(test)]
 #[path = "integrate_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ringing_tests {
+    use super::*;
+
+    #[test]
+    fn mx_coupled_crossing_checks_plate_charge_and_trap_balance() -> Result<()> {
+        let mut c = crate::parse_netlist("R1 p 0 1\nR2 q 0 1\nC1 p q 1\nC2 q 0 1")?;
+        c.set_reduced_preset(Some(crate::ReducedPreset::Mx {
+            reference_max_step: 1.,
+        }));
+        let config = Config {
+            method: Method::SpiceTrap,
+            reduced_newton: true,
+            reduced_step_control: true,
+            errpreset: ErrPreset::Liberal,
+            max_step: 1.,
+            min_step: 1e-12,
+            rtol: 2.5e-4,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(c, config, vec![], false)?;
+        let previous = ChargeSample {
+            time: 0.,
+            x: Arc::from([2., 0.]),
+            q: Arc::from([2., -2.]),
+        };
+        sim.time = 1.;
+        sim.controller.previous = Some(previous.clone());
+        sim.controller.charge_history.push(previous);
+        sim.x = Arc::from([1., 0.]);
+        sim.accepted.q = Arc::from([1., -1.]);
+        let mut scratch = TrialScratch::default();
+        let mut check = |plate: f64, start_rate: f64, end_rate: f64, err: f64| {
+            sim.accepted.qdot = Arc::from([start_rate, 0.]);
+            let last = [-0.25, plate];
+            let q = last[0] - plate;
+            *scratch.endpoint.charge.buffer() = vec![q, plate - q];
+            scratch.endpoint.flow = vec![-end_rate, 0.];
+            sim.ringing(2., Method::SpiceTrap, &last, err, true, &mut scratch)
+                .map_err(|e| e.cause)
+        };
+        // The voltage falls through zero while the capacitor charge
+        // increases from 1 to 2.75. Its opposing rates balance exactly.
+        assert_eq!(check(-3., 4., -0.5, 0.2)?, Ringing::Damp);
+        assert_eq!(check(-3., 4., -0.6, 0.2)?, Ringing::Retry);
+        assert_eq!(check(-3., 4., -0.5, 0.95)?, Ringing::Retry);
+        // A restoring current across an actual charge reversal still
+        // demands a retry, even though its Trap equation also balances.
+        assert_eq!(check(0.75, -5., 1., 0.2)?, Ringing::Retry);
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod charge_ledger_tests {
