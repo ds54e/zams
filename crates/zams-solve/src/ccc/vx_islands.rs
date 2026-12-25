@@ -118,14 +118,58 @@ struct Gate {
     rows: Vec<Node>,
     inputs: Vec<Node>,
     vdd: Option<Node>,
+    // Only a canonical series stack may have an undriven diffusion.
+    stack_output: Option<Node>,
+    // Prescribed-input cone. This certificate never permits a row cut.
+    driven_rail: Option<Node>,
 }
 
 impl Gate {
-    // Prove the PUN/PDN truth tables independently. Even a hidden series
-    // diffusion must reach exactly one rail. A bounded proof which runs out
-    // of budget leaves the partition analog.
+    // After checking the two polarities for every input, 2n switches
+    // implies exactly one of each. Require n direct pulls on one side,
+    // and a simple path using every switch on the other. The arbitrary
+    // D/S orientation of extracted fingers must not change this proof.
+    fn series_output(&self, switches: &[(usize, usize, usize, bool)]) -> Option<usize> {
+        let n = self.inputs.len();
+        if !(2..=3).contains(&n) || switches.len() != 2 * n || self.rows.len() != n {
+            return None;
+        }
+        for parallel in [false, true] {
+            let mut direct = switches
+                .iter()
+                .filter(|s| s.3 == parallel)
+                .map(|&(a, b, ..)| (a.min(b), a.max(b)));
+            let Some((0, output)) = direct.next() else {
+                continue;
+            };
+            if direct.any(|pair| pair != (0, output)) {
+                continue;
+            }
+            let mut path: Vec<_> = switches
+                .iter()
+                .filter(|s| s.3 != parallel)
+                .map(|&(a, b, ..)| (a, b))
+                .collect();
+            let mut row = output;
+            while row != 0 {
+                let Some(i) = path.iter().position(|&(a, b)| row == a || row == b) else {
+                    break;
+                };
+                let (a, b) = path.swap_remove(i);
+                row = if a == row { b } else { a };
+            }
+            if row == 0 && path.is_empty() {
+                return Some(output);
+            }
+        }
+        None
+    }
+
+    // Prove the two networks independently for every vector. Only the
+    // inaccessible midpoint of a verified NAND/NOR can float. Its voltage
+    // and charge remain unknowns of the transistor solver.
     fn prove(
-        &self,
+        &mut self,
         devices: &[u32],
         pins: &[Pins],
         kinds: &[Option<MosType>],
@@ -176,6 +220,7 @@ impl Gate {
         if polarities.iter().any(|&p| p != 3) {
             return None;
         }
+        let stack = self.series_output(&switches);
         let n = self.rows.len() + 1;
         let mut up = Components::new(n);
         let mut down = Components::new(n);
@@ -195,13 +240,28 @@ impl Gate {
             for (i, level) in levels.iter_mut().enumerate().skip(1) {
                 let high = up.root(i) == up.root(0);
                 let low = down.root(i) == down.root(0);
+                if !high && !low && stack.is_some_and(|output| output != i) {
+                    continue;
+                }
                 if high == low {
                     return None;
                 }
                 *level |= if high { 2 } else { 1 };
             }
         }
-        levels[1..].iter().all(|&l| l == 3).then_some(vdd)
+        if let Some(output) = stack {
+            self.stack_output = Some(self.rows[output - 1]);
+            (levels[output] == 3).then_some(vdd)
+        } else {
+            levels[1..].iter().all(|&l| l == 3).then_some(vdd)
+        }
+    }
+
+    fn output(&self) -> Option<Node> {
+        self.stack_output.or(match self.rows.as_slice() {
+            &[r] => Some(r),
+            _ => None,
+        })
     }
 }
 
@@ -213,8 +273,14 @@ pub(super) struct Topology {
     gates: Vec<Gate>,
     rails: Vec<Option<f64>>,
     external: Vec<bool>,
+    coupled_load: Vec<bool>,
+    driven: Vec<usize>,
     upstream: Vec<Vec<Node>>,
 }
+
+// Sum all explicit plates on a row, including parallel PEX fragments.
+// This is an admission ceiling, never a request to lump or drop a stamp.
+const MAX_LOAD: f64 = 100e-15;
 
 fn link(graph: &mut [Vec<Node>], a: Node, b: Node) {
     if a != b {
@@ -275,6 +341,14 @@ impl Topology {
         let mut gates = Vec::new();
         let mut owner = vec![None; n];
         let mut upstream = vec![vec![]; n];
+        let mut tapped = vec![false; n];
+        for device in &pins {
+            if let Pins::Mos([_, g, _, b, t, sub]) = *device {
+                for r in [g, b, t, sub].into_iter().filter(|&r| signal(r)) {
+                    tapped[r.0] = true;
+                }
+            }
+        }
         for p in plan.partitions() {
             let mut gate = Gate::default();
             for &i in plan.devices(p.id()) {
@@ -293,6 +367,55 @@ impl Topology {
                 group.dedup();
             }
             gate.vdd = gate.prove(plan.devices(p.id()), &pins, &kinds, &rails);
+            if let Some(output) = gate.stack_output {
+                if gate.rows.iter().any(|&r| r != output && tapped[r.0]) {
+                    gate.vdd = None;
+                }
+            }
+            gates.push(gate);
+        }
+
+        // Establish a feedforward provenance independently of the SCC walk.
+        // A floating gate, latch or unknown channel cannot seed this queue.
+        let mut remaining = vec![0; gates.len()];
+        let mut consumers = vec![vec![]; n];
+        let mut queue = Vec::new();
+        for (i, gate) in gates.iter().enumerate() {
+            if gate.vdd.is_none() {
+                continue;
+            }
+            for &g in gate
+                .inputs
+                .iter()
+                .filter(|&&g| signal(g) && !ideal_input[g.0])
+            {
+                consumers[g.0].push(i);
+                remaining[i] += 1;
+            }
+            if remaining[i] == 0 {
+                queue.push(i);
+            }
+        }
+        let mut driven = Vec::new();
+        while let Some(i) = queue.pop() {
+            let Some(out) = gates[i].output() else {
+                continue;
+            };
+            gates[i].driven_rail = gates[i].vdd;
+            driven.push(i);
+            for &j in &consumers[out.0] {
+                if gates[j].vdd == gates[i].vdd {
+                    remaining[j] -= 1;
+                    if remaining[j] == 0 {
+                        queue.push(j);
+                    }
+                }
+            }
+        }
+        for (p, gate) in plan.partitions().iter().zip(&mut gates) {
+            if gate.stack_output.is_some() && gate.driven_rail.is_none() {
+                gate.vdd = None;
+            }
             if let (Some(&head), Some(_)) = (gate.rows.first(), gate.vdd) {
                 // Only proven static gates have one-way control edges.
                 for &row in &gate.rows {
@@ -316,7 +439,6 @@ impl Topology {
                     }
                 }
             }
-            gates.push(gate);
         }
 
         let mut dc = Components::new(n + 1);
@@ -327,16 +449,46 @@ impl Topology {
             }
         }
         let mut caps = BTreeMap::new();
-        for &(a, b, _) in &core.capacitors {
+        let mut load = vec![0.; n];
+        let mut coupled_load = vec![true; n];
+        for &(a, b, value) in &core.capacitors {
             *caps.entry([a, b]).or_insert(0usize) += 1;
+            for (r, other) in [(a, b), (b, a)] {
+                if !signal(r) {
+                    continue;
+                }
+                load[r.0] += if value > 0. && a != b {
+                    value
+                } else {
+                    f64::INFINITY
+                };
+                // Only an adjacent Miller plate or a prescribed waveform
+                // can be handled in place. Both plates remain in Newton.
+                if !signal(other) {
+                    coupled_load[r.0] &= other == GROUND
+                        || owner[r.0]
+                            .is_some_and(|id| gates[id.index()].driven_rail == Some(other));
+                } else if !ideal_input[other.0] {
+                    coupled_load[r.0] &= owner[r.0].zip(owner[other.0]).is_some_and(|(x, y)| {
+                        let (u, v) = (&gates[x.index()], &gates[y.index()]);
+                        u.driven_rail.is_some()
+                            && u.driven_rail == v.driven_rail
+                            && u.output() == Some(r)
+                            && v.output() == Some(other)
+                            && (u.inputs.contains(&other) || v.inputs.contains(&r))
+                    });
+                }
+            }
         }
         let mut external = vec![false; n];
         let mut hazard = vec![false; n];
         c.visit_connections(|stamp, rows| {
             use super::super::Stamp;
+            let capacitor = matches!((stamp,rows), (Stamp::Other,[a,b])
+                if caps.get_mut(&[*a,*b]).is_some_and(take_one));
             let supported_cut = match (stamp, rows) {
+                _ if capacitor => true,
                 (Stamp::Other, _) if known.get_mut(rows).is_some_and(take_one) => return,
-                (Stamp::Other, [a, b]) => caps.get_mut(&[*a, *b]).is_some_and(take_one),
                 (Stamp::Linear(i), [a, b, p, q]) => {
                     if core.numerical_shunts.contains(&i) {
                         return;
@@ -361,7 +513,15 @@ impl Topology {
             // SCC walk cannot disconnect the other terminals of the stamp.
             let mut hub = None;
             for r in rows.iter().copied().filter(|&x| signal(x)) {
-                external[r.0] = true;
+                let rail = owner[r.0].and_then(|id| gates[id.index()].vdd);
+                let shunt = capacitor
+                    && rail.is_some()
+                    && load[r.0] <= MAX_LOAD
+                    && rows
+                        .iter()
+                        .all(|&x| x == r || x == GROUND || Some(x) == rail);
+                external[r.0] |= !shunt;
+                coupled_load[r.0] &= capacitor && load[r.0] <= MAX_LOAD;
                 hazard[r.0] |= !supported_cut;
                 if let Some(pin) = hub {
                     link(&mut upstream, pin, r);
@@ -377,6 +537,20 @@ impl Topology {
         for &node in &core.ic_nodes {
             if node != GROUND {
                 external[node.0] = true;
+                coupled_load[node.0] = false;
+            }
+        }
+        // A non-channel tap on a stack midpoint invalidates the directional
+        // proof as well as the cut. Restore all reverse paths before SCCs.
+        for gate in &mut gates {
+            if let Some(output) = gate.stack_output {
+                if gate.vdd.is_some() && gate.rows.iter().any(|&r| r != output && external[r.0]) {
+                    for &g in gate.inputs.iter().filter(|&&g| signal(g)) {
+                        link(&mut upstream, output, g);
+                    }
+                    gate.vdd = None;
+                    gate.driven_rail = None;
+                }
             }
         }
         // A passive cut needs a physical resistive path to a fixed rail.
@@ -394,8 +568,12 @@ impl Topology {
             // A proven pull-up/pull-down drives hidden resistive loads even
             // if feedback disqualifies the gate. A pass channel may be open.
             if gate.vdd.is_some() {
-                for r in &gate.rows {
-                    dc.join(r.0, n);
+                for &r in &gate.rows {
+                    if gate.stack_output.is_none_or(|out| out == r) {
+                        dc.join(r.0, n);
+                    } else {
+                        can_cut[r.0] = false;
+                    }
                 }
             }
             if gate.rows.first().is_some_and(|r| cyclic[r.0].through_logic) {
@@ -434,6 +612,8 @@ impl Topology {
             gates,
             rails,
             external,
+            coupled_load,
+            driven,
             upstream,
         })
     }
@@ -451,6 +631,7 @@ fn take_one(n: &mut usize) -> bool {
 pub struct Islands {
     topology: Topology,
     digital: Vec<PartitionId>,
+    native: Vec<PartitionId>,
     vdd: Node,
     nominal: f64,
 }
@@ -475,18 +656,28 @@ impl Circuit {
                 .external
                 .get_mut(node.0)
                 .ok_or_else(|| error("unknown observed VX row"))? = true;
+            topology.coupled_load[node.0] = false;
         }
         let mut allowed = Vec::new();
+        let mut in_place = Vec::new();
         for (p, gate) in topology.plan.partitions().iter().zip(&topology.gates) {
             let mut eligible = p.eligible()
                 && gate.vdd == Some(vdd)
                 && gate.rows.iter().all(|r| !topology.external[r.0]);
+            let mut coupled = p.eligible()
+                && gate.driven_rail == Some(vdd)
+                && gate.rows.iter().all(|r| topology.coupled_load[r.0]);
             for &i in topology.plan.devices(p.id()) {
                 if let Some(layout) = self.core.layouts.get(i as usize) {
-                    eligible &= !layout.internal_rows().any(|r| topology.external[r]);
+                    let private = !layout.internal_rows().any(|r| topology.external[r]);
+                    eligible &= private;
+                    coupled &= private;
+                } else {
+                    coupled = false;
                 }
             }
             allowed.push(eligible);
+            in_place.push(coupled);
         }
         // A proven output with a direct probe or analog stamp is already
         // the halo. For gate-only loads retain the last driver before the
@@ -495,10 +686,37 @@ impl Circuit {
             if topology.gates[load.index()].vdd != Some(vdd) {
                 allowed[driver.index()] = false;
             }
+            if topology.gates[load.index()].driven_rail != Some(vdd) {
+                in_place[driver.index()] = false;
+            }
         }
         for &(driver, _) in topology.plan.bulk_edges() {
             allowed[driver.index()] = false;
+            in_place[driver.index()] = false;
         }
+        // Require an unbroken prescribed-input cone. For example, a resistor
+        // or a nonlocal capacitive return at an earlier stage vetoes its
+        // entire fanout, even a stage with only small shunt loads. This
+        // second certificate never changes the SCC or cut decisions above.
+        for &i in &topology.driven {
+            let gate = &topology.gates[i];
+            in_place[i] = in_place[i]
+                && gate.inputs.iter().all(|g| {
+                    topology
+                        .owner
+                        .get(g.0)
+                        .copied()
+                        .flatten()
+                        .is_none_or(|id| in_place[id.index()])
+                });
+        }
+        let native = topology
+            .plan
+            .partitions()
+            .iter()
+            .filter(|p| in_place[p.id().index()])
+            .map(|p| p.id())
+            .collect();
         let digital = topology
             .plan
             .partitions()
@@ -509,6 +727,7 @@ impl Circuit {
         Ok(Islands {
             topology,
             digital,
+            native,
             vdd,
             nominal,
         })
@@ -521,6 +740,20 @@ impl Islands {
     }
     pub fn digital(&self) -> &[PartitionId] {
         &self.digital
+    }
+    /// Rail-driven logic with bounded interstage loading. These gates
+    /// remain in the coupled system, including every feedback edge.
+    pub fn native(&self) -> &[PartitionId] {
+        &self.native
+    }
+
+    pub(super) fn ports(&self, id: PartitionId) -> Option<(&[Node], Node)> {
+        let gate = &self.topology.gates[id.index()];
+        Some((&gate.inputs, gate.output()?))
+    }
+
+    pub(super) fn topology(&self) -> &Topology {
+        &self.topology
     }
     pub fn is_digital(&self, node: Node) -> bool {
         self.topology

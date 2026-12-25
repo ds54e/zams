@@ -2,18 +2,20 @@
 //! indices, including voltage-source currents. The ordinary simulator owns
 //! startup, unsupported circuits and protected decisions.
 //!
-//! The fast path is deliberately restricted to memoryless MOS1 channels with
-//! conservative terminal charges and linear MNA stamps. A topology proof is
-//! necessary but insufficient to replace a device with private state.
+//! MOS1 can hold isolated rows. BSIM4 instead schedules the native F/Q
+//! tangents. Its private rows, limiters, coupled plates and every terminal
+//! current stay in the same implicit system as the analog core.
 use super::multirate::MultiRate;
 use super::vx_islands::{Islands, Topology};
-use super::{Circuit, Node, PartitionId, GROUND};
+use super::{ArenaRecipe, Circuit, Node, PartitionId, Pins, GROUND};
+use crate::circuit::osdi::native_error;
 use crate::linear::{self, Matrix};
 use crate::{
     error, voltage, Config, DenseStep, DeviceEval, EvalPoint, LocalStamp, Method, MosType,
     ReducedPreset, Result, Simulator, Source,
 };
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Counts are for the assembled circuit. A qualified island may still spend
@@ -24,6 +26,17 @@ pub struct VxStats {
     pub partitions: usize,
     pub digital_devices: usize,
     pub digital_partitions: usize,
+    /// BSIM4 gates scheduled in place. Coupled gates are disjoint from
+    /// digital_partitions and never contribute to the electrical cut count.
+    pub coupled_partitions: usize,
+    pub coupled_devices: usize,
+    pub native_partitions: usize,
+    pub native_devices: usize,
+    /// Distinct calibrated transistor geometries, including fanout.
+    pub native_templates: usize,
+    /// Same unlimited F/Q reference at successive quiet accepted endpoints.
+    /// This does not imply a whole device step was skipped.
+    pub native_held_references: usize,
     /// Subset of proven partitions eligible for RC scheduling.
     pub slow_partitions: usize,
     pub slow_devices: usize,
@@ -49,6 +62,7 @@ pub struct VxTransientDriver {
     sim: Simulator,
     islands: Option<Islands>,
     cells: Vec<Cell>,
+    native: Option<NativeGates>,
     ports: Option<Ports>,
     vdd: Node,
     rail: f64,
@@ -57,9 +71,10 @@ pub struct VxTransientDriver {
 }
 
 struct Cell {
-    input: Node,
+    inputs: Vec<Node>,
     output: Node,
-    pair: [usize; 2],
+    parallel_up: bool,
+    direct: Vec<usize>,
 }
 
 impl Circuit {
@@ -82,10 +97,12 @@ impl Circuit {
         let rail = supply.map_or(0., |b| b.voltage);
         let mut stats = VxStats::default();
         let mut cells = vec![];
+        let mut native = None;
+        let mut circuit = self;
         let mut ports = None;
         let mut islands = None;
-        if supply.is_none() || matches!(self.reduced_preset, Some(ReducedPreset::Ax)) {
-            let t = Topology::new(&self)?;
+        if supply.is_none() || matches!(circuit.reduced_preset, Some(ReducedPreset::Ax)) {
+            let t = Topology::new(&circuit)?;
             stats.devices = t.plan.order().len();
             stats.partitions = t.plan.partitions().len();
             stats.fallback = Some(if supply.is_none() {
@@ -94,7 +111,7 @@ impl Circuit {
                 "ax preset"
             });
         } else {
-            let proof = self.vx_islands("vx", vdd, observed)?;
+            let proof = circuit.vx_islands("vx", vdd, observed)?;
             let plan = proof.plan();
             stats.devices = plan.order().len();
             stats.partitions = plan.partitions().len();
@@ -104,37 +121,56 @@ impl Circuit {
                 .iter()
                 .map(|&id| plan.devices(id).len())
                 .sum();
-            if proof.digital().is_empty() {
+            for &id in proof.native() {
+                if proof.digital().binary_search(&id).is_err() {
+                    stats.coupled_partitions += 1;
+                    stats.coupled_devices += plan.devices(id).len();
+                }
+            }
+            if proof.digital().is_empty() && proof.native().is_empty() {
                 stats.fallback = Some("no proven islands");
-            } else if !supported(&self, &config) {
+            } else if !circuit.core.recipes.is_empty() {
+                match NativeGates::prepare(&circuit, &proof, &config, rail) {
+                    Ok((prepared, gates)) => {
+                        stats.native_partitions = gates.cells.len();
+                        stats.native_devices = gates.cells.iter().map(|c| c.devices.len()).sum();
+                        stats.native_templates = gates.templates;
+                        stats.calibration_workers = gates.workers;
+                        circuit = prepared;
+                        native = Some(gates);
+                    }
+                    Err(_) => stats.fallback = Some("unqualified native gate law"),
+                }
+            } else if !supported(&circuit, &config) {
                 stats.fallback = Some("unsupported transient laws");
             } else {
-                let t = Topology::new(&self)?;
+                let t = proof.topology();
                 if !t.floating_passive {
                     for &id in proof.digital() {
-                        if let Some(cell) = cell(&self, &proof, id, vdd, rail) {
-                            if t.can_cut[cell.output.0] && !reference(&self, cell.output) {
+                        if let Some(cell) = cell(&circuit, &proof, id, vdd, rail) {
+                            if t.can_cut[cell.output.0] && !reference(&circuit, cell.output) {
                                 cells.push(cell);
                             }
                         }
                     }
                     if !cells.is_empty() {
-                        ports = Ports::find(&self, &t, observed, &config)?;
+                        ports = Ports::find(&circuit, t, observed, &config)?;
                     }
                 }
                 stats.slow_partitions = cells.len();
-                stats.slow_devices = cells.len() * 2;
+                stats.slow_devices = cells.iter().map(|cell| cell.direct.len()).sum();
                 if cells.is_empty() {
                     stats.fallback = Some("no supported cut");
                 }
             }
             islands = Some(proof);
         }
-        let sim = Simulator::new(self, config, vec![], true)?;
+        let sim = Simulator::new(circuit, config, vec![], true)?;
         Ok(VxTransientDriver {
             sim,
             islands,
             cells,
+            native,
             ports,
             vdd,
             rail,
@@ -142,6 +178,391 @@ impl Circuit {
             strobes: vec![],
         })
     }
+}
+
+// Native scheduling uses the adapter's own bounded current AND charge
+// prediction, which checks every compact voltage (including the five
+// private SKY130 rows) at every Newton iterate. No gate voltage is forced,
+// no load is removed, and the original solver owns limiter rollback.
+struct NativeGates {
+    original: Circuit,
+    cells: Vec<NativeCell>,
+    templates: usize,
+    workers: usize,
+}
+
+struct NativeCell {
+    inputs: Vec<Node>,
+    output: Node,
+    parallel_up: bool,
+    devices: Vec<usize>,
+    generations: Vec<u64>,
+    settle: f64,
+    wake_until: f64,
+    quiet: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Pull {
+    resistance: f64,
+    cap: [f64; 3], // Physical D/G/S order, including internal-node response.
+}
+
+// For Y = G + sC, the diagonal of its port Schur complement at s=0
+// is Gpp + Gpi*x, with x = -Gii^-1 Gip. Its first derivative is
+// [1 y'] C [1 x']', y = -Gii^-T Gpi'. Do not add a shunt to a singular
+// body network to make the calibration pass.
+fn port_rc(g: &[f64], c: &[f64], n: usize, port: usize) -> Result<(f64, f64)> {
+    let diag = n * port + port;
+    if n == 4 {
+        return Ok((g[diag], c[diag]));
+    }
+    let solve = |transpose| -> Result<_> {
+        let entry = |r: usize, col: usize| {
+            if transpose {
+                g[n * col + r]
+            } else {
+                g[n * r + col]
+            }
+        };
+        let mut a = Matrix::new(n - 4);
+        let mut rhs = vec![];
+        for i in 4..n {
+            rhs.push(-entry(i, port));
+            for j in 4..n {
+                a.add(i - 4, j - 4, entry(i, j));
+            }
+        }
+        Ok(linear::solve(&a, &rhs, &linear::Backend::Auto)?.0)
+    };
+    let x = solve(false)?;
+    let y = solve(true)?;
+    let mut drive = g[diag];
+    let mut load = c[diag];
+    for i in 4..n {
+        drive += g[n * port + i] * x[i - 4];
+        load += c[n * port + i] * x[i - 4] + y[i - 4] * c[n * i + port];
+        for j in 4..n {
+            load += y[i - 4] * c[n * i + j] * x[j - 4];
+        }
+    }
+    Ok((drive, load))
+}
+
+impl Pull {
+    fn characterize(r: &ArenaRecipe, rail: f64) -> Result<Self> {
+        let Pins::Mos([_, gate, _, bulk, ..]) = r.ccc_pins() else {
+            return Err(error("missing BSIM4 roles"));
+        };
+        // At the on-state rail VDS=0. Both access nodes and every bulk
+        // contact have their equilibrium voltage, even for rbodyMod=1.
+        let mut arena = r.build()?;
+        if !arena.has_mx_bypass_layout()
+            || arena.stamp_may_depend_on_time()
+            || !arena.purity_report().charge_conserved
+            || gate == GROUND
+            || gate == bulk
+        {
+            return Err(error("uncertified BSIM4 tangent"));
+        }
+        let high = bulk != GROUND;
+        let bias: Vec<_> = arena
+            .scatter()
+            .local_to_external
+            .iter()
+            .map(|&row| {
+                if high != (row as usize == gate.0) {
+                    rail
+                } else {
+                    0.
+                }
+            })
+            .collect();
+        let pin = arena.pin_stamp(&bias).map_err(native_error)?;
+        let n = pin.g.len().isqrt();
+        if pin.pins != ["d", "g", "s", "b"]
+            || !(4..=16).contains(&n)
+            || pin.g.len() != n * n
+            || pin.c.len() != n * n
+        {
+            return Err(error("invalid BSIM4 port stamp"));
+        }
+        let mut pull = Self::default();
+        for p in 0..3 {
+            let (g, c) = port_rc(&pin.g, &pin.c, n, p)?;
+            if !g.is_finite() || !c.is_finite() || (p != 1 && g <= 0.) {
+                return Err(error("invalid BSIM4 rail calibration"));
+            }
+            if p != 1 {
+                pull.resistance = pull.resistance.max(1. / g);
+            }
+            pull.cap[p] = c.abs();
+        }
+        if !(pull.cap[1] > 0. && pull.resistance.is_finite()) {
+            return Err(error("invalid BSIM4 gate capacitance"));
+        }
+        Ok(pull)
+    }
+}
+
+impl NativeGates {
+    fn prepare(c: &Circuit, proof: &Islands, cfg: &Config, rail: f64) -> Result<(Circuit, Self)> {
+        let core = &c.core;
+        if c.adapter_mode != zams_api::AdapterMode::Mx
+            || !c.has_adapter_bypass()
+            || proof.topology().floating_passive
+            || !cfg.reduced_newton
+            || !matches!(c.reduced_preset, Some(ReducedPreset::Mx { .. }))
+            || cfg.uic
+            || cfg.tral.is_some()
+            || cfg.white_noise_seed.is_some()
+            || cfg.keep_noise_clock
+            || cfg.flight_record_path.is_some()
+            || !core.devices.is_empty()
+            || core.has_negative_capacitance
+            || !core.ic_nodes.is_empty()
+            || !core.capacitor_ic.is_empty()
+            || !core.temperature_rows.is_empty()
+            || !c.switches.is_empty()
+            || !c.drivers.is_empty()
+            || c.has_delay_history()
+            || !c.event_bindings.is_empty()
+            || !c.transitions.is_empty()
+            || !c.norton_drives.is_empty()
+            || !matches!(
+                cfg.method,
+                Method::SpiceTrap | Method::BackwardEuler | Method::TrBdf2
+            )
+        {
+            return Err(error("unsupported native VX configuration"));
+        }
+        let mut cells = Vec::new();
+        let mut target = vec![None; core.init.len()];
+        for &id in proof.native() {
+            let Some((inputs, output)) = proof.ports(id) else {
+                continue;
+            };
+            if reference(c, output) || inputs.contains(&GROUND) {
+                continue;
+            }
+            let devices: Vec<_> = proof
+                .plan()
+                .devices(id)
+                .iter()
+                .map(|&i| i as usize)
+                .collect();
+            let parallel_up = devices.iter().any(|&i| {
+                matches!(core.recipes[i].0.ccc_pins(), Pins::Mos([d,_,s,b,..])
+                    if b!=GROUND && ((d,s)==(output,b) || (s,d)==(output,b)))
+            });
+            target[output.0] = Some(cells.len());
+            cells.push(NativeCell {
+                inputs: inputs.to_vec(),
+                output,
+                parallel_up,
+                generations: vec![0; devices.len()],
+                devices,
+                settle: 0.,
+                wake_until: 0.,
+                quiet: false,
+            });
+        }
+        if cells.is_empty() {
+            return Err(error("no native gates"));
+        }
+
+        // A configured model identity includes the library, model card,
+        // temperature defaults and Newton settings. Keep all instance
+        // geometry, diffusion and multiplicity bits, not just W and L.
+        let mut templates = BTreeMap::new();
+        let mut representatives = Vec::new();
+        let mut index = vec![None; core.recipes.len()];
+        let mut terminals = Vec::new();
+        let mut needed = vec![false; core.recipes.len()];
+        for cell in &cells {
+            for &i in &cell.devices {
+                needed[i] = true;
+            }
+        }
+        let owner = |node: Node| target.get(node.0).copied().flatten();
+        {
+            let w = c.workspace.lock().unwrap();
+            let pool = w.native.as_ref().unwrap().inner.pool.lock().unwrap();
+            for (i, (r, _)) in core.recipes.iter().enumerate() {
+                let Pins::Mos([d, g, s, b, GROUND, GROUND]) = r.ccc_pins() else {
+                    return Err(error("unrecognized native terminals"));
+                };
+                terminals.push([d, g, s, b]);
+                if !needed[i] && owner(g).is_none() {
+                    continue;
+                }
+                let device = &pool.devices[i];
+                if !r.model.eq_ignore_ascii_case("bsim4_ecl")
+                    || r.terminals.len() != 4
+                    || !device.has_mx_bypass_layout()
+                    || device.entity_seed() != 0
+                {
+                    return Err(error("unsupported native template"));
+                }
+                let key = (
+                    Arc::as_ptr(&r.library),
+                    &r.model,
+                    &r.inputs,
+                    r.tnom_c.map(f64::to_bits),
+                    r.temp_c.to_bits(),
+                    r.gmin.to_bits(),
+                    r.sim_tolerances.map(f64::to_bits),
+                    r.instance
+                        .iter()
+                        .map(|(k, v)| (k, v.to_bits()))
+                        .collect::<Vec<_>>(),
+                );
+                let slot = *templates.entry(key).or_insert_with(|| {
+                    representatives.push(i);
+                    representatives.len() - 1
+                });
+                index[i] = Some(slot);
+            }
+        }
+        let mut table = vec![Pull::default(); representatives.len()];
+        let workers = linear::workers_for(cfg.osdi_workers, table.len(), 1);
+        linear::parallel(&mut table, workers, 1, |j, entry| {
+            *entry = Pull::characterize(&core.recipes[representatives[j]].0, rail)?;
+            Ok(())
+        })?;
+        let mut load = vec![0.; cells.len()];
+        for (i, &[d, g, s, _]) in terminals.iter().enumerate() {
+            if let Some(slot) = index[i] {
+                for (p, r) in [d, g, s].into_iter().enumerate() {
+                    if let Some(j) = owner(r) {
+                        load[j] += table[slot].cap[p];
+                    }
+                }
+            }
+        }
+        let mut prepared = c.clone();
+        let prepared_core = Arc::make_mut(&mut prepared.core);
+        let recipes = Arc::make_mut(&mut prepared_core.recipes);
+        for (cell, mut cap) in cells.iter_mut().zip(load) {
+            let row = cell.output.0;
+            // Worst opposite switching on a crossing contributes a second C.
+            // This estimate is used only for scheduling. The actual solver
+            // still stamps every off-diagonal term.
+            cap += core
+                .q
+                .lin
+                .row(row)
+                .iter()
+                .map(|&(_, v)| v.abs())
+                .sum::<f64>();
+            let mut r = [0.; 2];
+            for &i in &cell.devices {
+                let side = usize::from(terminals[i][3] != GROUND);
+                r[side] += table[index[i].unwrap()].resistance;
+            }
+            // Summing even parallel resistances bounds any conducting path.
+            cell.settle = cap * r[0].max(r[1]) * (1. / cfg.rtol).ln();
+            if !cell.settle.is_finite() || cell.settle <= 0. || !r.iter().all(|&v| v > 0.) {
+                return Err(error("invalid BSIM4 settling bound"));
+            }
+            // Limit the voltage radius by both the MX trust region and a
+            // fraction of the charge budget at the measured load. The
+            // adapter additionally enforces its per-iterate curvature,
+            // direction, body-cell and limiter checks.
+            let radius = crate::tral::MX_RADIUS
+                .min(0.5 * rail * cfg.rtol)
+                .min(cfg.chgtol.unwrap_or(1e-18) / cap);
+            if !radius.is_finite() || radius <= 0. {
+                return Err(error("invalid native radius"));
+            }
+            for &i in &cell.devices {
+                let (recipe, report) = &mut recipes[i];
+                let mut builder = recipe.configure_model()?;
+                builder
+                    .set_bypass_options(radius * 1e6, core.env.history_free)
+                    .map_err(native_error)?;
+                let model = recipe.setup(builder)?;
+                if !core.layouts[i].matches(&model) || model.purity_report() != report {
+                    return Err(error("VX calibration changed BSIM4 layout"));
+                }
+                recipe.configured = Some(model.instance_template());
+            }
+        }
+        prepared_core.retire_plans();
+        Ok((
+            prepared,
+            Self {
+                original: c.clone(),
+                cells,
+                templates: table.len(),
+                workers,
+            },
+        ))
+    }
+
+    fn accept(&mut self, c: &Circuit, step: &DenseStep, rail: f64, stats: &mut VxStats) {
+        let w = c.workspace.lock().unwrap();
+        let mut pool = w.native.as_ref().unwrap().inner.pool.lock().unwrap();
+        for cell in &mut self.cells {
+            // An input event retires *both* complementary references, even
+            // when only one device saw the event. A midrail dwell extends
+            // the awake interval. Never age this clock on a rejected trial.
+            let stable = quiet_target(&cell.inputs, cell.parallel_up, &step.first, rail)
+                .is_some_and(|target| {
+                    let settled = |r: Node, v: f64| {
+                        [step.first[r.0], step.stage[r.0], step.last[r.0]]
+                            .iter()
+                            .all(|&x| (x - v).abs() <= 1e-3 * rail)
+                    };
+                    settled(cell.output, target)
+                        && cell.inputs.iter().all(|&g| {
+                            settled(
+                                g,
+                                if step.first[g.0] < 0.5 * rail {
+                                    0.
+                                } else {
+                                    rail
+                                },
+                            )
+                        })
+                });
+            if !stable {
+                cell.wake_until = step.end + cell.settle;
+            }
+            let quiet = stable && step.end >= cell.wake_until;
+            for (&i, last) in cell.devices.iter().zip(&mut cell.generations) {
+                let arena = &mut pool.devices[i];
+                if quiet {
+                    let generation = arena.mx_hot_affine_anchor().map_or(0, |a| a.generation);
+                    stats.native_held_references +=
+                        usize::from(generation != 0 && generation == *last);
+                    *last = generation;
+                } else {
+                    arena.reset_bypass();
+                    *last = 0;
+                }
+            }
+            stats.wakes += usize::from(cell.quiet && !quiet);
+            cell.quiet = quiet;
+        }
+    }
+}
+
+// A direct PMOS bank implements NAND, a direct NMOS bank NOR.
+// Either polarity gives the same answer for a single input.
+fn quiet_target(inputs: &[Node], parallel_up: bool, x: &[f64], rail: f64) -> Option<f64> {
+    let mut conducting = false;
+    for &g in inputs {
+        let vin = voltage(x, g);
+        if vin.abs() <= 1e-3 * rail {
+            conducting |= parallel_up;
+        } else if (vin - rail).abs() <= 1e-3 * rail {
+            conducting |= !parallel_up;
+        } else {
+            return None;
+        }
+    }
+    Some(if conducting == parallel_up { rail } else { 0. })
 }
 
 fn reference(c: &Circuit, node: Node) -> bool {
@@ -202,27 +623,30 @@ fn supported(c: &Circuit, config: &Config) -> bool {
 }
 
 fn cell(c: &Circuit, proof: &Islands, id: PartitionId, vdd: Node, rail: f64) -> Option<Cell> {
-    let &[a, b] = proof.plan().devices(id) else {
-        return None;
-    };
-    let pair = [a as usize, b as usize];
-    let [first, second] = pair.map(|i| &c.core.mos1_group[i].1);
-    let [output, input, _, _] = first.terminals;
-    for m in [first, second] {
+    let (inputs, output) = proof.ports(id)?;
+    let mut direct = Vec::new();
+    let mut parallel_up = false;
+    for &i in proof.plan().devices(id) {
+        let m = &c.core.mos1_group[i as usize].1;
         let r = if m.kind == MosType::Pmos { vdd } else { GROUND };
         // Even at the edge of the quiet-input band one network must
         // be off, with the complementary network above threshold.
-        if m.terminals != [output, input, r, r]
-            || !(m.vth > 1e-3 * rail && m.vth < 0.999 * rail)
-            || m.lambda < 0.
-        {
+        if !(m.vth > 1e-3 * rail && m.vth < 0.999 * rail) || m.lambda < 0. {
             return None;
         }
+        let [d, _, s, _] = m.terminals;
+        if (d, s) == (output, r) || (s, d) == (output, r) {
+            parallel_up |= m.kind == MosType::Pmos;
+            direct.push(i as usize);
+        }
     }
-    Some(Cell {
-        input,
+    // Keep the entire series path live. Only a direct pull has all
+    // terminals prescribed when inputs and output are held.
+    (!direct.is_empty()).then(|| Cell {
+        inputs: inputs.to_vec(),
         output,
-        pair,
+        parallel_up,
+        direct,
     })
 }
 
@@ -263,14 +687,20 @@ impl VxTransientDriver {
         if self.strobes.iter().any(|&(a, b)| a <= end && b >= 0.) {
             self.stats.fallback = Some("strobe");
             self.stats.wakes += 1;
+            if let Some(gates) = self.native.take() {
+                self.sim = Simulator::new(gates.original, self.sim.config.clone(), vec![], true)?;
+            }
         }
-        if self.stats.fallback.is_none() {
+        if self.stats.fallback.is_none() && self.native.is_none() {
             let mut engine = Engine::new(&self.sim, &self.cells, self.vdd, self.rail)?;
             engine.run(end, &mut self.stats, &mut self.ports, &mut observe)?;
         } else {
             self.sim.with_mx_defect_governor(|sim| {
                 while sim.time < end {
                     let (step, _) = sim.step(end)?;
+                    if let Some(native) = &mut self.native {
+                        native.accept(&sim.circuit, &step, self.rail, &mut self.stats);
+                    }
                     observe(&step);
                     self.stats.steps += 1;
                     sim.recycle_step(step);
@@ -297,7 +727,7 @@ struct Engine<'a> {
     drives: Vec<Drive>,
     fixed: Vec<bool>,
     fanout: Vec<Vec<usize>>,
-    input: Vec<Node>,
+    inputs: Vec<Vec<Node>>,
     cooldown: Vec<u8>,
     factor: RefCell<Option<linear::Factorization>>,
     stamps: Vec<LocalStamp>,
@@ -402,18 +832,18 @@ impl<'a> Engine<'a> {
             });
         }
         let mut fanout = vec![vec![]; n];
-        let mut input = vec![GROUND; n];
+        let mut inputs = vec![vec![]; n];
         for cell in cells {
-            input[cell.output.0] = cell.input;
-            if cell.input != GROUND {
-                fanout[cell.input.0].push(cell.output.0);
+            for &g in cell.inputs.iter().filter(|&&g| g != GROUND) {
+                inputs[cell.output.0].push(g);
+                fanout[g.0].push(cell.output.0);
             }
         }
         let mut engine = Self {
             drives,
             fixed,
             fanout,
-            input,
+            inputs,
             cooldown: vec![0; n],
             factor: RefCell::new(None),
             c,
@@ -513,14 +943,9 @@ impl<'a> Engine<'a> {
     fn quiet(&self, cell: &Cell, h: f64) -> bool {
         let i = cell.output.0;
         let x = &self.state.x;
-        let vin = voltage(x, cell.input);
         let y = x[i];
         let supply = self.rail;
-        let target = if vin.abs() <= 1e-3 * supply {
-            supply
-        } else if (vin - supply).abs() <= 1e-3 * supply {
-            0.
-        } else {
+        let Some(target) = quiet_target(&cell.inputs, cell.parallel_up, x, supply) else {
             return false;
         };
         let l = &self.state.laws;
@@ -574,9 +999,12 @@ impl<'a> Engine<'a> {
             // awake neighbour restores its entire four-terminal charge law.
             for cell in self.cells {
                 if self.held[cell.output.0]
-                    && (cell.input == GROUND || self.fixed[cell.input.0] || self.held[cell.input.0])
+                    && cell
+                        .inputs
+                        .iter()
+                        .all(|&g| g == GROUND || self.fixed[g.0] || self.held[g.0])
                 {
-                    for i in cell.pair {
+                    for &i in &cell.direct {
                         idle[i] = true;
                     }
                 }
@@ -925,13 +1353,14 @@ impl<'a> Engine<'a> {
                     // windows to avoid repeated failed speculation.
                     for (i, flag) in veto.iter_mut().enumerate() {
                         if std::mem::take(flag) {
-                            let mut node = Node(i);
+                            let mut cone = vec![Node(i)];
                             for _ in 0..4 {
-                                if node == GROUND {
-                                    break;
+                                let mut next = Vec::new();
+                                for node in cone {
+                                    self.cooldown[node.0] = 8;
+                                    next.extend_from_slice(&self.inputs[node.0]);
                                 }
-                                self.cooldown[node.0] = 8;
-                                node = self.input[node.0];
+                                cone = next;
                             }
                         }
                     }
@@ -992,7 +1421,10 @@ impl<'a> Engine<'a> {
                 let dq = (point.laws.q[i] - start.laws.q[i]).abs();
                 let current = (point.laws.f[i] - start.laws.f[i]).abs();
                 let limit = self.limit(start.x[i]);
-                veto[i] |= voltage(&point.x, cell.input) != voltage(&start.x, cell.input)
+                veto[i] |= cell
+                    .inputs
+                    .iter()
+                    .any(|&g| voltage(&point.x, g) != voltage(&start.x, g))
                     || !current.is_finite()
                     || dq > limit * start.laws.cap[i].min(point.laws.cap[i])
                     || current > limit * start.laws.g[i];

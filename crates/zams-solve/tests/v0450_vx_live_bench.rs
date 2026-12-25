@@ -13,7 +13,8 @@ mod live {
         pub wall: Duration,
         pub samples: Vec<Vec<f64>>,
         pub edges: Vec<Vec<(bool, f64)>>,
-        bits: Vec<u64>,
+        pub(super) bits: Vec<u64>,
+        pub(super) held_references: usize,
         pub steps: usize,
         skipped: usize,
         wakes: usize,
@@ -69,7 +70,15 @@ mod live {
         };
         let measure = |step: &DenseStep, run: &mut Run| {
             if req.all_bits {
-                run.bits.push(step.end.to_bits());
+                if run.steps == 0 {
+                    run.bits.extend(step.first.iter().map(|v| v.to_bits()));
+                }
+                run.bits.extend([
+                    step.method as u64,
+                    step.start.to_bits(),
+                    step.middle.to_bits(),
+                    step.end.to_bits(),
+                ]);
                 run.bits.extend(
                     step.stage
                         .iter()
@@ -117,6 +126,7 @@ mod live {
             assert_eq!(stats.steps, run.steps);
             assert_eq!(stats.imbalance, 0.);
             run.digital = stats.digital_partitions;
+            run.held_references = stats.native_held_references;
             run.slow = stats.slow_partitions;
             run.skipped = stats.skipped_device_steps;
             run.wakes = stats.wakes;
@@ -419,6 +429,87 @@ mod live {
 .model n nmos level=1 kp=250u vto=0.36 lambda=0.01 cgdo=50p cgso=50p
 .model p pmos level=1 kp=170u vto=-0.36 lambda=0.01 cgdo=50p cgso=50p
 ";
+
+    #[test]
+    fn driven_nand_nor_and_loaded_buffer() -> Result<()> {
+        // Unassisted stacks with a real charge state on the midpoint.
+        // The extra inverters exercise both sleep and downstream wakeup.
+        let net = format!(
+            "{MODELS}
+Vdd vdd 0 1.2
+Va a 0 pulse(0 1.2 80p 12p 12p 560p 1n)
+Vb b 0 pulse(0 1.2 160p 12p 12p 420p 1n)
+Vc c 0 pulse(0 1.2 440p 12p 12p 240p 1n)
+Vd d 0 pulse(0 1.2 790p 12p 12p 100p 1n)
+Mp1 nand a vdd vdd p w=2u l=200n
+Mp2 vdd b nand vdd p w=2u l=200n
+Mn1 nand a nx 0 n w=2u l=200n
+Mn2 nx b 0 0 n w=2u l=200n
+Cnx nx 0 1f
+Cnand nand 0 3f
+Mn3 nor nand 0 0 n w=1u l=200n
+Mn4 nor c 0 0 n w=1u l=200n
+Mn5 nor d 0 0 n w=1u l=200n
+Mp3 nor nand px vdd p w=4u l=200n
+Mp4 px c py vdd p w=4u l=200n
+Mp5 py d vdd vdd p w=4u l=200n
+Cpx px vdd 1f
+Cpy py 0 1f
+Cnor nor 0 3f
+Mp6 inv nor vdd vdd p w=2u l=200n
+Mn6 inv nor 0 0 n w=1u l=200n
+Cinv inv 0 4f
+Mp7 out inv vdd vdd p w=2u l=200n
+Mn7 out inv 0 0 n w=1u l=200n
+Cout out 0 8f
+"
+        );
+        let c = zams_solve::parse_netlist(&net)?;
+        let rail = c.node("vdd").unwrap();
+        let output = c.node("out").unwrap();
+        let proof = c.vx_islands("vx", rail, &[output])?;
+        for r in ["nand", "nor", "inv"] {
+            assert!(proof.is_digital(c.node(r).unwrap()), "{r}");
+        }
+        assert_eq!(proof.digital().len(), 3);
+        assert!(!proof.is_digital(output));
+        let req = Request {
+            rail,
+            rows: &[output],
+            threshold: V / 2.,
+            stop: 960. * PS,
+            grid: PS,
+            all_bits: true,
+            strobe: None,
+        };
+        let cfg = Config {
+            method: Method::BackwardEuler,
+            adaptive: false,
+            initial_step: PS,
+            max_step: PS,
+            ..Config::default()
+        };
+        let exact = execute(c.clone(), cfg.clone(), false, &req)?;
+        let vx = execute(c, cfg, true, &req)?;
+        assert!(vx.skipped > 0 && vx.wakes > 0);
+        assert_eq!(vx.edges[0].len(), 2);
+        assert!(vx.samples[360][0] > 0.9 * V && vx.samples[550][0] < 0.1 * V);
+        assert!(vx.edge_error(&exact, 0) < PS && vx.rmse(&exact, 0) < 5e-3);
+
+        for (extra, blocked) in [
+            ("Rtap nx 0 1k", "nand"),
+            ("Mtap y px 0 0 n", "nor"),
+            ("Ccross nor nand 1f", "nand"),
+            ("Cbig nand 0 120f", "nand"),
+            ("Creturn inv nx 1f", "inv"),
+        ] {
+            let c = zams_solve::parse_netlist(&format!("{net}{extra}"))?;
+            let proof = c.vx_islands("vx", c.node("vdd").unwrap(), &[])?;
+            assert!(!proof.is_digital(c.node(blocked).unwrap()), "{extra}");
+        }
+        Ok(())
+    }
+
     const RING: &str = "
 M1 a z vdd vdd p w=2u l=200n
 M2 a z 0 0 n w=1u l=200n
@@ -733,7 +824,7 @@ macro_rules! b01_live {
                 eprintln!("optional B01 inputs absent");
                 return Ok(());
             }
-            let run = |preset: &str| -> Result<_> {
+            let run = |preset: &str, workers: usize, all_bits: bool| -> Result<_> {
                 let mx = preset != "ax";
                 let deck = if mx {
                     mx_deck(&path, &osdi)?
@@ -763,7 +854,7 @@ macro_rules! b01_live {
                 cfg.reduced_step_control = true;
                 cfg.step_ladder = true;
                 cfg.chord_depth = if mx { 2 } else { 3 };
-                cfg.osdi_workers = WORKERS;
+                cfg.osdi_workers = workers;
                 cfg.observe_trajectory_hash = false;
                 cfg.tral = None;
                 c.set_reduced_preset(Some(if mx {
@@ -773,11 +864,16 @@ macro_rules! b01_live {
                 } else {
                     ReducedPreset::Ax
                 }));
+                c.set_adapter_mode(if mx {
+                    zams_api::AdapterMode::Mx
+                } else {
+                    zams_api::AdapterMode::Ax
+                })?;
                 let rail = c.node("vddd").unwrap();
                 let mut rows: Vec<_> = (0..11).map(|i| c.node(&format!("d{i}")).unwrap()).collect();
                 rows.extend(["dv", "xdut.cdacn/topn", "xdut.cdacp/topp"].map(|s| c.node(s).unwrap()));
                 let plan = c.ccc_plan()?.stats();
-                eprintln!("B01 {preset} {WORKERS}T {plan:?}");
+                eprintln!("B01 {preset} {workers}T {plan:?}");
                 if mx {
                     assert_eq!((plan.devices, plan.partitions), (1415, 340));
                 }
@@ -792,7 +888,7 @@ macro_rules! b01_live {
                         threshold: 0.9,
                         stop,
                         grid,
-                        all_bits: false,
+                        all_bits,
                         strobe: None,
                     },
                 )?;
@@ -813,27 +909,40 @@ macro_rules! b01_live {
                     words.push(word);
                 }
                 eprintln!(
-                    "B01 {preset} {:?} steps {} raw D10..D0 {words:?} DV {:?}",
+                    "B01 {preset} {workers}T {:?} steps {} raw D10..D0 {words:?} DV {:?}",
                     output.wall, output.steps, output.edges[11]
                 );
                 Ok((output, words))
             };
-            let (mx, ref_codes) = run("mx")?;
-            let (vx, codes) = run("vx")?;
-            let (ax, ax_codes) = run("ax")?;
+            // Time all presets with the same observations and no trace copies.
+            let (mx, ref_codes) = run("mx",WORKERS,false)?;
+            let (vx, codes) = run("vx",WORKERS,false)?;
+            let (ax, ax_codes) = run("ax",WORKERS,false)?;
             for (name, reference) in [("mx", &mx), ("ax", &ax)] {
                 let worst = (0..12)
                     .map(|i| vx.edge_error(reference, i))
                     .fold(0., f64::max);
-                eprintln!("B01 VX vs {name} speed {:.5}x max pin edge {:.6} ps DV {:.6} ps CDAC N/P {:.6}/{:.6} mV",
+                eprintln!("B01 VX vs {name} speed {:.9}x max pin edge {:.12e} ps DV {:.12e} ps RMSE CDAC N/P/DV {:.12e}/{:.12e}/{:.12e} mV",
                     reference.wall.as_secs_f64()/vx.wall.as_secs_f64(),worst*1e12,
-                    vx.edge_error(reference,11)*1e12,vx.rmse(reference,12)*1e3,vx.rmse(reference,13)*1e3);
+                    vx.edge_error(reference,11)*1e12,vx.rmse(reference,12)*1e3,vx.rmse(reference,13)*1e3,vx.rmse(reference,11)*1e3);
             }
             if vx.fallback.is_some() {
                 assert!(mx.samples == vx.samples && mx.edges == vx.edges);
             }
             assert_eq!(codes, ref_codes);
             assert_eq!(codes, ax_codes);
+            assert!(vx.fallback.is_none() && vx.held_references > 0);
+            let (first, words) = run("vx",1,true)?;
+            assert_eq!(words, codes);
+            assert!(first.samples == vx.samples && first.edges == vx.edges);
+            for workers in [4,8,WORKERS] {
+                let (next, words) = run("vx",workers,true)?;
+                assert_eq!(words, codes);
+                assert!(first.bits == next.bits, "VX state mismatch at {workers}T");
+                assert!(first.samples == next.samples && first.edges == next.edges);
+                assert_eq!(first.held_references, next.held_references);
+                eprintln!("B01 VX 1T == {workers}T, {} words, 0 ULP",first.bits.len());
+            }
             Ok(())
         }
     }
