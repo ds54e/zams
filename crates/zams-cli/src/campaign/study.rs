@@ -24,6 +24,8 @@ mod equiv_cli;
 mod faults_cli;
 #[path = "study/reduce.rs"]
 mod reduce;
+#[path = "study/rfic.rs"]
+mod rfic;
 #[path = "study/sram_cli.rs"]
 mod sram_cli;
 #[path = "study/storage.rs"]
@@ -38,6 +40,7 @@ use zams_cli::campaign::LedgerReader;
 const HELP: &str = "Usage: zams study run STUDY.json --out DIR [--resume] [--threads N]
        zams study branches MANIFEST --out DIR [--threads N] [--json]
        zams study pmic MANIFEST.json [--threads N] [--json]
+       zams study rfic PLAN.json [--threads N] [--osdi FILE] [--json]
        zams study center PLAN.json [--out FILE] [--json]
        zams study power-fsm FSM.json [--out TIMELINE.ptl] [--json]
        zams study trim PLAN.json [--json]
@@ -571,6 +574,9 @@ fn revised(mut original: Study, src: &str) -> Result<Study> {
 }
 pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
     if let [cmd, rest @ ..] = args {
+        if cmd == "rfic" {
+            return rfic::run(rest);
+        }
         if cmd == "sram" {
             return sram_cli::run(rest);
         }

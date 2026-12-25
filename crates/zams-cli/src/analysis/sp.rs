@@ -54,7 +54,7 @@ pub(super) fn complement(z: Z) -> f64 {
     product_minus_norm(1., 1., z)
 }
 
-fn stability(p: &PortPoint, [in_margin, out_margin]: [f64; 2]) -> [f64; 4] {
+pub(super) fn stability(p: &PortPoint, [in_margin, out_margin]: [f64; 2]) -> [f64; 4] {
     let (s11, s12, s21, s22) = (p.s[0][0], p.s[0][1], p.s[1][0], p.s[1][1]);
     let product = s12 * s21;
     let delta = s11 * s22 - product;
@@ -90,7 +90,15 @@ fn stability(p: &PortPoint, [in_margin, out_margin]: [f64; 2]) -> [f64; 4] {
     [k, delta.abs(), mu, mu_prime]
 }
 
-fn noise(p: &PortPoint, z0: f64, margin: f64) -> [f64; 5] {
+// B1f = 1 + |S11|² - |S22|² - |Delta|². Expand Delta to keep the
+// solver's reflection margins when a port is nearly open or shorted.
+pub(super) fn b1f(p: &PortPoint, [input, output]: [f64; 2]) -> f64 {
+    let coupling = p.s[0][1] * p.s[1][0];
+    let cross = (p.s[0][0] * p.s[1][1] * conj(coupling)).re;
+    output.mul_add(2. - input, product_minus_norm(2., cross, coupling))
+}
+
+pub(super) fn noise(p: &PortPoint, z0: f64, margin: f64) -> [f64; 5] {
     let (mut s11, s21) = (p.s[0][0], p.s[1][0]);
     if s21 == Z::default() {
         return [f64::NAN; 5];
@@ -294,6 +302,18 @@ fn scattering(deck: &LoadedDeck, grid: &[f64], workers: usize) -> Result<Vec<Por
     Ok(points)
 }
 
+pub(super) fn two_port_sweep(
+    deck: &LoadedDeck,
+    grid: &[f64],
+    workers: usize,
+    report_noise: bool,
+) -> Result<Vec<(PortPoint, [f64; 2])>> {
+    let c = circuit(deck)?;
+    deck.resistances(&c)?.check_implicit_dc(&c)?;
+    c.two_port_sweep(grid, workers, report_noise, &Backend::Auto)
+        .map_err(crate::outcome::execution)
+}
+
 pub(super) fn run(
     deck: &LoadedDeck,
     flags: &Flags,
@@ -342,10 +362,7 @@ pub(super) fn run(
     let output = super::raw_output(deck, flags)?;
     let report_noise = n == 2 && deck.rf.noise.unwrap_or(true);
     let (points, margins): (Vec<_>, Vec<_>) = if n == 2 {
-        let c = circuit(deck)?;
-        deck.resistances(&c)?.check_implicit_dc(&c)?;
-        c.two_port_sweep(&grid, workers, report_noise, &Backend::Auto)
-            .map_err(crate::outcome::execution)?
+        two_port_sweep(deck, &grid, workers, report_noise)?
             .into_iter()
             .unzip()
     } else {
@@ -469,6 +486,24 @@ mod tests {
             c_b: vec![vec![Z::default(); 2]; 2],
             c_y: None,
         }
+    }
+
+    #[test]
+    fn b1f_tracks_the_determinant_and_resolved_output_margin() {
+        let mut p = two_port();
+        let (s11, s12) = (Z::new(0.3, -0.5), Z::new(0.1, 0.1));
+        let (s21, s22) = (Z::new(-1.4, 2.), Z::new(0.7, 0.2));
+        p.s[0] = vec![s11, s12];
+        p.s[1] = vec![s21, s22];
+        let delta = s11 * s22 - s12 * s21;
+        let expected = 1. + s11.abs().powi(2) - s22.abs().powi(2) - delta.abs().powi(2);
+        assert!((b1f(&p, [complement(s11), complement(s22)]) - expected).abs() < 1e-15);
+
+        // The output reflection rounds to unity, but its power margin is resolved.
+        p.s[0] = vec![Z::new(0.5, 0.), Z::default()];
+        p.s[1][1] = Z::new(1., 0.);
+        let margin = 2_f64.powi(-64);
+        assert_eq!(b1f(&p, [0.75, margin]), 1.25 * margin);
     }
 
     #[test]

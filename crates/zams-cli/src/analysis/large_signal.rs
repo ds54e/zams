@@ -5,6 +5,7 @@ mod qp;
 use super::{hb::summary, required, Backend, Flags, LoadedDeck, Result, Table};
 use crate::probe_core::voltage_difference;
 use crate::{devices::Extra, expr::scalar};
+pub(super) use load_pull::Power;
 use std::{f64::consts::TAU, sync::Arc};
 use zams_solve::{
     floquet::{ForcedOrbit, Shooting},
@@ -120,7 +121,7 @@ struct Tone {
     output: [Node; 2],
 }
 
-struct Sweep<'a> {
+pub(super) struct Sweep<'a> {
     deck: &'a LoadedDeck,
     f1: f64,
     rs: f64,
@@ -332,7 +333,7 @@ impl Sweep<'_> {
     }
 }
 
-fn power_sweep(start: f64, stop: f64, step: f64) -> impl Iterator<Item = Result<f64>> {
+pub(super) fn power_sweep(start: f64, stop: f64, step: f64) -> impl Iterator<Item = Result<f64>> {
     // Index from the origin to avoid accumulating error. Near zero, cancellation
     // makes the scale of the endpoints more relevant than the last point's ULP.
     let tolerance = 8. * f64::EPSILON * start.abs().max(stop.abs());
@@ -418,16 +419,152 @@ fn validate_fixed_drive(flags: &Flags, mode: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn fixed_drive(flags: &Flags, rs: f64) -> Result<(f64, f64, f64)> {
-    let dbm = flags
+fn fixed_dbm(flags: &Flags) -> Result<f64> {
+    flags
         .get("--pin-dbm")
-        .map_or(Ok(0.), |s| crate::number("--pin-dbm", s))?;
+        .map_or(Ok(0.), |s| crate::number("--pin-dbm", s))
+}
+
+pub(super) fn fixed_drive(flags: &Flags, rs: f64) -> Result<(f64, f64, f64)> {
+    drive_power(fixed_dbm(flags)?, rs)
+}
+
+fn drive_power(dbm: f64, rs: f64) -> Result<(f64, f64, f64)> {
     let available = 1e-3 * 10f64.powf(dbm / 10.);
     let peak = (8. * available * rs).sqrt();
     if !peak.is_finite() || peak <= 0. {
         return Err("--pin-dbm produces an unrepresentable drive".into());
     }
     Ok((dbm, available, peak))
+}
+
+pub(super) fn validate_tones(f1: f64, f2: Option<f64>, shooting: bool) -> Result<()> {
+    if f2.is_some_and(|v| v == f1 || v == 2. * f1) {
+        return Err("F2 must be distinct from F1 and 2 F1".into());
+    }
+    if let Some(f2) = f2.filter(|_| shooting) {
+        // Shooting PAC has no harmonic truncation. The conjugate sideband
+        // grids coincide whenever 2 F2 is a harmonic of the pump.
+        let ratio = 2. * (f2 / f1);
+        let harmonic = ratio.round();
+        if !ratio.is_finite() || (ratio - harmonic).abs() <= 16. * f64::EPSILON * harmonic.max(1.) {
+            return Err("shooting PAC half-integer aliasing: 2 F2 is a multiple of F1".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_sweep(
+    deck: &mut LoadedDeck,
+    f1: f64,
+    hb_harmonics: Option<usize>,
+    samples: usize,
+    load_pull: bool,
+    workers: usize,
+) -> Result<Sweep<'_>> {
+    if deck
+        .elements()
+        .iter()
+        .any(|e| matches!(e.kind, 'i' | 'v') && crate::deck::dc_source_value(&e.args).is_none())
+        || deck.extra.iter().any(|(e, _)| match e {
+            Extra::FileSource { .. } => true,
+            Extra::Behavior { expr, .. } => expr.uses_time(),
+            _ => false,
+        })
+    {
+        return Err("RF extraction requires DC bias sources and RF port drive".into());
+    }
+    // Stage Newton residuals must resolve the much smaller mixing product.
+    // Use tighter RF defaults while honoring explicit deck tolerances.
+    for (key, default) in [("reltol", "1e-9"), ("abstol", "1e-15"), ("vntol", "1e-10")] {
+        deck.options
+            .entry(key.into())
+            .or_insert_with(|| default.into());
+    }
+    deck.rf.load_pull = load_pull;
+    let [input, output] = deck.rf.analyzed_ports() else {
+        return Err("RF extraction requires two analyzed RF ports".into());
+    };
+    Ok(Sweep {
+        deck,
+        f1,
+        rs: input.z0,
+        rl: output.z0,
+        samples,
+        hb_harmonics,
+        workers,
+        strobes: Default::default(),
+    })
+}
+
+pub(super) struct Linearity {
+    pub gain: f64,
+    pub p1db: Option<(f64, f64)>,
+    pub iip3: Option<f64>,
+}
+
+// A missing crossing or cubic region is a measurement outcome. The standalone
+// command requires every extraction, while a study retains resolved metrics.
+pub(super) fn linearity(
+    sweep: &mut Sweep<'_>,
+    compression: bool,
+    f2: Option<f64>,
+    powers: impl Iterator<Item = Result<f64>>,
+) -> Result<Linearity> {
+    let gain = sweep
+        .reference_gain(sweep.f1)
+        .map_err(crate::outcome::execution)?;
+    let mut p1db = None;
+    let mut iip3 = None;
+    let mut previous_im3: Option<(f64, f64)> = None;
+    let mut previous_pin: Option<f64> = None;
+    for pin in powers {
+        let pin = pin?;
+        let pac = f2.filter(|_| iip3.is_none());
+        let (pout, im3) = sweep
+            .measure(pin, pac)
+            .map_err(|e| crate::outcome::execution(format!("RF sweep at {pin} dBm: {e}")))?;
+        let linear = gain + pin;
+        if let Some(im3) = im3.filter(|_| (pout - linear).abs() <= 0.05) {
+            if let Some((last_pin, last_im3)) = previous_im3 {
+                if cubic_slope(pin, last_pin, im3, last_im3) {
+                    iip3 = Some(pin + 0.5 * (linear - im3));
+                }
+            }
+            previous_im3 = Some((pin, im3));
+        } else {
+            previous_im3 = None;
+        }
+        if compression && p1db.is_none() && pout <= linear - 1. {
+            let mut lo = previous_pin.ok_or("P1dB below first sweep point; lower --start-dbm")?;
+            let mut hi = pin;
+            // Bisect the first observed gain crossing in input dBm.
+            while hi - lo > 0.02 {
+                let mid = f64::midpoint(lo, hi);
+                let (p, _) = sweep
+                    .measure(mid, None)
+                    .map_err(crate::outcome::execution)?;
+                if p <= gain + mid - 1. {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let at = f64::midpoint(lo, hi);
+            p1db = Some((
+                at,
+                sweep
+                    .measure(at, None)
+                    .map_err(crate::outcome::execution)?
+                    .0,
+            ));
+        }
+        if (!compression || p1db.is_some()) && (f2.is_none() || iip3.is_some()) {
+            break;
+        }
+        previous_pin = Some(pin);
+    }
+    Ok(Linearity { gain, p1db, iip3 })
 }
 
 pub(super) fn run(
@@ -572,18 +709,7 @@ pub(super) fn run(
         }
         _ => return Err("--engine requires shooting, hb, qphb or envlp".into()),
     };
-    if f2.is_some_and(|v| v == f1 || v == 2. * f1) {
-        return Err("F2 must be distinct from F1 and 2 F1".into());
-    }
-    if let Some(f2) = f2.filter(|_| !qphb && hb_harmonics.is_none()) {
-        // Shooting PAC has no harmonic truncation. The conjugate sideband
-        // grids coincide whenever 2 F2 is a harmonic of the pump.
-        let ratio = 2. * (f2 / f1);
-        let harmonic = ratio.round();
-        if !ratio.is_finite() || (ratio - harmonic).abs() <= 16. * f64::EPSILON * harmonic.max(1.) {
-            return Err("shooting PAC half-integer aliasing: 2 F2 is a multiple of F1".into());
-        }
-    }
+    validate_tones(f1, f2, !qphb && hb_harmonics.is_none())?;
     let opt = |k, default| flags.get(k).map_or(Ok(default), |s| crate::number(k, s));
     let start = opt("--start-dbm", -50.)?;
     let stop = opt("--stop-dbm", if qphb && !compression { -20. } else { 20. })?;
@@ -594,38 +720,9 @@ pub(super) fn run(
     if stop <= start || step <= 0. || start + step <= start || !(20..=65536).contains(&samples) {
         return Err("require increasing dBm limits, positive step and 20..65536 samples".into());
     }
-    if deck
-        .elements()
-        .iter()
-        .any(|e| matches!(e.kind, 'i' | 'v') && crate::deck::dc_source_value(&e.args).is_none())
-        || deck.extra.iter().any(|(e, _)| match e {
-            Extra::FileSource { .. } => true,
-            Extra::Behavior { expr, .. } => expr.uses_time(),
-            _ => false,
-        })
-    {
-        return Err("RF extraction requires DC bias sources and RF port drive".into());
-    }
-    // Stage Newton residuals must resolve the much smaller mixing product.
-    // Use tighter RF defaults while honoring explicit deck tolerances.
-    for (key, default) in [("reltol", "1e-9"), ("abstol", "1e-15"), ("vntol", "1e-10")] {
-        deck.options
-            .entry(key.into())
-            .or_insert_with(|| default.into());
-    }
-    deck.rf.load_pull = load_pull;
     deck.rf.ports[0].z0 = rs;
     deck.rf.ports[1].z0 = rl;
-    let mut sweep = Sweep {
-        deck,
-        f1,
-        rs,
-        rl,
-        samples,
-        hb_harmonics,
-        workers,
-        strobes: Default::default(),
-    };
+    let mut sweep = prepare_sweep(deck, f1, hb_harmonics, samples, load_pull, workers)?;
     if hot_s {
         return hot_s::run(&sweep, flags, table);
     }
@@ -636,64 +733,12 @@ pub(super) fn run(
     if qphb && hb_harmonics.is_none() {
         return qp::run(sweep, flags, table, f2, powers, summary);
     }
-    let gain = sweep
-        .reference_gain(f1)
-        .map_err(crate::outcome::execution)?;
-    let mut p1db = None;
-    let mut iip3 = None;
-    let mut previous_im3: Option<(f64, f64)> = None;
-    let mut previous_pin: Option<f64> = None;
-    for pin in powers {
-        let pin = pin?;
-        let pac = f2.filter(|_| iip3.is_none());
-        let (pout, im3) = sweep
-            .measure(pin, pac)
-            .map_err(|e| crate::outcome::execution(format!("RF sweep at {pin} dBm: {e}")))?;
-        let linear = gain + pin;
-        if let Some(im3) = im3.filter(|_| (pout - linear).abs() <= 0.05) {
-            if let Some((last_pin, last_im3)) = previous_im3 {
-                if cubic_slope(pin, last_pin, im3, last_im3) {
-                    iip3 = Some(pin + 0.5 * (linear - im3));
-                }
-            }
-            previous_im3 = Some((pin, im3));
-        } else {
-            previous_im3 = None;
-        }
-        if compression && p1db.is_none() && pout <= linear - 1. {
-            let mut lo = previous_pin.ok_or("P1dB below first sweep point; lower --start-dbm")?;
-            let mut hi = pin;
-            // Bisect the first observed gain crossing in input dBm.
-            while hi - lo > 0.02 {
-                let mid = f64::midpoint(lo, hi);
-                let (p, _) = sweep
-                    .measure(mid, None)
-                    .map_err(crate::outcome::execution)?;
-                if p <= gain + mid - 1. {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            let at = f64::midpoint(lo, hi);
-            p1db = Some((
-                at,
-                sweep
-                    .measure(at, None)
-                    .map_err(crate::outcome::execution)?
-                    .0,
-            ));
-        }
-        if (!compression || p1db.is_some()) && (f2.is_none() || iip3.is_some()) {
-            break;
-        }
-        if pin == stop {
-            if f2.is_some() && iip3.is_none() {
-                return Err("no resolved small-signal cubic IM3 region in power sweep".into());
-            }
-            return Err("power sweep did not bracket 1 dB compression".into());
-        }
-        previous_pin = Some(pin);
+    let Linearity { gain, p1db, iip3 } = linearity(&mut sweep, compression, f2, powers)?;
+    if f2.is_some() && iip3.is_none() {
+        return Err("no resolved small-signal cubic IM3 region in power sweep".into());
+    }
+    if compression && p1db.is_none() {
+        return Err("power sweep did not bracket 1 dB compression".into());
     }
     let mut columns = vec!["f1_hz", "gain_db"];
     let mut values = vec![f1, gain];

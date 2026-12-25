@@ -33,9 +33,9 @@ pub(super) fn reflection(value: &str) -> Result<Z> {
     Ok(z)
 }
 
-fn harmonic_loads(flags: &Flags, k: usize) -> Result<BTreeMap<usize, Z>> {
+fn harmonic_loads(list: Option<&str>, k: usize) -> Result<BTreeMap<usize, Z>> {
     let mut loads = BTreeMap::new();
-    if let Some(list) = flags.get("--harmonic-loads") {
+    if let Some(list) = list {
         for entry in list.split(';') {
             let (h, value) = entry.split_once(':').ok_or("expected harmonic:Gamma")?;
             let h: usize = crate::integer(h.trim())?;
@@ -124,17 +124,6 @@ pub(super) fn run(sweep: &Sweep<'_>, flags: &Flags, table: &mut Table) -> Result
         .split(';')
         .map(reflection)
         .collect::<Result<Vec<_>>>()?;
-    let k = sweep.hb_harmonics.ok_or("load-pull requires an HB grid")?;
-    let mut gamma = vec![Z::default(); k];
-    for (h, load) in harmonic_loads(flags, k)? {
-        gamma[h - 1] = load;
-    }
-    let (_, available, peak) = super::fixed_drive(flags, sweep.rs)?;
-    let tone = sweep.tone(peak, None)?;
-    tone.circuit.set_osdi_workers(sweep.workers);
-    let bias = BiasPower::bind(sweep.deck, &tone.circuit)?;
-    let [op, on] = tone.output;
-    let [ip, inn] = tone.input;
     table.columns(
         [
             "gamma_re",
@@ -148,45 +137,204 @@ pub(super) fn run(sweep: &Sweep<'_>, flags: &Flags, table: &mut Table) -> Result
         ]
         .map(String::from),
     )?;
-    for g in points {
-        gamma[0] = g;
-        let loaded = tone
-            .circuit
-            .harmonic_balance_load_pull(sweep.f1, (op, on), sweep.rl, &gamma)
-            .map_err(|e| format!("load-pull at Gamma ({}, {}): {e}", g.re, g.im))?;
-        tone.resistances.check_hb(&loaded.orbit)?;
-        let bins = &loaded.orbit.harmonics;
-        let vout = differential(&bins[1], op, on);
-        let pout = 2. * (vout * loaded.load_current[1].conj()).re;
+    let dbm = super::fixed_dbm(flags)?;
+    sweep.load_pull(
+        dbm,
+        &points,
+        flags.get("--harmonic-loads").map(String::as_str),
+        None,
+        |p| {
+            table.numeric_row([
+                Some(p.gamma.re),
+                Some(p.gamma.im),
+                Some(p.output),
+                Some(p.input),
+                Some(p.available),
+                Some(p.dc),
+                p.pae,
+                p.pae_available,
+            ]);
+        },
+    )
+}
+
+pub(in crate::analysis) struct Power {
+    pub gamma: Z,
+    pub output: f64,
+    pub input: f64,
+    pub available: f64,
+    pub dc: f64,
+    pub pae: Option<f64>,
+    pub pae_available: Option<f64>,
+    pub rail: Option<f64>,
+    pub efficiency: Option<f64>,
+}
+
+// The collector/drain supply is one named voltage branch. PAE still charges
+// the entire DUT, including base/gate bias and any absorbing DC sources.
+fn rail_branch(deck: &LoadedDeck, c: &Circuit, name: &str) -> Result<(Node, f64)> {
+    let source = deck.element_name(name)?;
+    let v = deck
+        .elements()
+        .iter()
+        .find(|e| e.kind == 'v' && e.name.eq_ignore_ascii_case(source))
+        .ok_or_else(|| format!("expected independent DC voltage supply {name}"))?;
+    let branch = c
+        .branch(&v.name)
+        .ok_or_else(|| format!("unknown branch {name}"))?;
+    Ok((branch, -dc_value(name, &v.args)?))
+}
+
+// Both the ideal harmonic tuner and a physical impedance must use the
+// driven orbit for the accepted input and the independent DC sources.
+struct Meter {
+    bias: BiasPower,
+    rail: Option<(Node, f64)>,
+    input: [Node; 2],
+    rs: f64,
+    peak: f64,
+    available: f64,
+}
+
+impl Meter {
+    fn bind(
+        sweep: &Sweep<'_>,
+        tone: &super::Tone,
+        supply: Option<&str>,
+        drive: (f64, f64, f64),
+    ) -> Result<Self> {
+        let (_, available, peak) = drive;
+        Ok(Self {
+            bias: BiasPower::bind(sweep.deck, &tone.circuit)?,
+            rail: supply
+                .map(|name| rail_branch(sweep.deck, &tone.circuit, name))
+                .transpose()?,
+            input: tone.input,
+            rs: sweep.rs,
+            available,
+            peak,
+        })
+    }
+
+    fn measure(&self, bins: &[Vec<Z>], g: Z, pout: f64) -> Result<Power> {
+        let [ip, inn] = self.input;
+        let (peak, available) = (self.peak, self.available);
         let vin = differential(&bins[1], ip, inn);
         // The positive-frequency coefficient of the open-circuit sine is -j Vpeak/2.
-        let iin = (Z::new(0., -0.5 * peak) - vin) * sweep.rs.recip();
+        let iin = (Z::new(0., -0.5 * peak) - vin) * self.rs.recip();
         let pin = 2. * (vin * iin.conj()).re;
-        let (net_dc, gross_dc) = bias.supplied(&bins[0]);
+        let (net_dc, gross_dc) = self.bias.supplied(&bins[0]);
         if [pin, pout, net_dc, gross_dc].iter().any(|v| !v.is_finite()) {
             return Err("non-finite load-pull power".into());
         }
         // A floating reference or cancelling supplies can leave only roundoff in net DC.
         let dc_floor = 64.0 * f64::EPSILON * gross_dc.max(pout.abs()).max(pin.abs()).max(available);
-        let pae = |input| -> Result<String> {
-            if net_dc <= dc_floor {
-                return Ok(table.missing().into());
+        let percent = |power: f64, dc: f64| -> Result<Option<f64>> {
+            if dc <= dc_floor {
+                return Ok(None);
             }
-            let percent: f64 = ((pout - input) / net_dc) * 100.;
-            if !percent.is_finite() {
-                return Err("non-finite load-pull PAE".into());
+            let value = (power / dc) * 100.;
+            if !value.is_finite() {
+                return Err("non-finite load-pull efficiency".into());
             }
-            Ok(percent.to_string())
+            Ok(Some(value))
         };
-        table.row(&format!(
-            "{},{},{pout},{pin},{available},{net_dc},{},{}",
-            g.re,
-            g.im,
-            pae(pin)?,
-            pae(available)?
-        ));
+        let rail = self
+            .rail
+            .map(|(branch, v)| v * differential(&bins[0], branch, GROUND).re);
+        Ok(Power {
+            gamma: g,
+            output: pout,
+            input: pin,
+            available,
+            dc: net_dc,
+            pae: percent(pout - pin, net_dc)?,
+            pae_available: percent(pout - available, net_dc)?,
+            rail,
+            efficiency: percent(pout, rail.unwrap_or_default())?,
+        })
     }
-    Ok(())
+}
+
+impl Sweep<'_> {
+    pub(in crate::analysis) fn load_pull(
+        &self,
+        dbm: f64,
+        points: &[Z],
+        harmonics: Option<&str>,
+        supply: Option<&str>,
+        mut emit: impl FnMut(Power),
+    ) -> Result<()> {
+        let k = self.hb_harmonics.ok_or("load-pull requires an HB grid")?;
+        let mut gamma = vec![Z::default(); k];
+        for (h, load) in harmonic_loads(harmonics, k)? {
+            gamma[h - 1] = load;
+        }
+        let drive = super::drive_power(dbm, self.rs)?;
+        let tone = self.tone(drive.2, None)?;
+        tone.circuit.set_osdi_workers(self.workers);
+        let meter = Meter::bind(self, &tone, supply, drive)?;
+        let [op, on] = tone.output;
+        for &g in points {
+            gamma[0] = g;
+            let loaded = tone
+                .circuit
+                .harmonic_balance_load_pull(self.f1, (op, on), self.rl, &gamma)
+                .map_err(|e| format!("load-pull at Gamma ({}, {}): {e}", g.re, g.im))?;
+            tone.resistances.check_hb(&loaded.orbit)?;
+            let bins = &loaded.orbit.harmonics;
+            let vout = differential(&bins[1], op, on);
+            let pout = 2. * (vout * loaded.load_current[1].conj()).re;
+            emit(meter.measure(bins, g, pout)?);
+        }
+        Ok(())
+    }
+
+    // Realize R+jX at F1 as passive series C, L, R. The capacitor opens
+    // the DC path. Equal reactances R at X=0 give a loaded Q of one.
+    // The full circuit defines harmonic loads and a broadband tangent
+    // for the same Floquet stability check as other driven HB orbits.
+    pub(in crate::analysis) fn impedance(&self, dbm: f64, z: Z, supply: &str) -> Result<Power> {
+        let k = self
+            .hb_harmonics
+            .ok_or("impedance sweep requires an HB grid")?;
+        let w = std::f64::consts::TAU * self.f1;
+        let l = (z.re + z.im.max(0.)) / w;
+        let c = (w * (z.re + (-z.im).max(0.))).recip();
+        if [z.re, l, c]
+            .iter()
+            .any(|&v| v <= 0. || !v.is_normal() || !v.recip().is_finite())
+        {
+            return Err("unrepresentable series RLC termination".into());
+        }
+        let reference = Z::new(self.rl, 0.);
+        let g = (z - reference) / (z + reference);
+        if !g.is_finite() || g.abs() >= 1. {
+            return Err("unrepresentable passive load reflection".into());
+        }
+        let drive = super::drive_power(dbm, self.rs)?;
+        let mut b = self.deck.builder()?;
+        let [op, on] = self.deck.rf.analyzed_ports()[1]
+            .pins
+            .each_ref()
+            .map(|name| b.node(name));
+        let mid = b.node(" RF tuning inductor");
+        let load = b.node(" RF termination");
+        b.capacitor(op, mid, c);
+        b.inductor(mid, load, l);
+        b.resistor(load, on, z.re);
+        let tone = self.tone_with_builder(drive.2, None, b)?;
+        tone.circuit.set_osdi_workers(self.workers);
+        let meter = Meter::bind(self, &tone, Some(supply), drive)?;
+        let hb = tone.circuit.harmonic_balance(self.f1, k).map_err(|e| {
+            crate::outcome::execution(format!("load ({}, {}) ohm: {e}", z.re, z.im))
+        })?;
+        tone.resistances.check_hb(&hb)?;
+        let v = differential(&hb.harmonics[1], load, on);
+        // The resistor dissipates all real load power. Include both ±F1 bins.
+        let wave = v.abs() / z.re.sqrt();
+        meter.measure(&hb.harmonics, g, 2. * wave * wave)
+    }
 }
 
 #[cfg(test)]

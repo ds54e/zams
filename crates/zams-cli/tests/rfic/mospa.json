@@ -1,0 +1,12 @@
+{
+  "schema": "zams.rfic/1",
+  "osdi": ["bundle/osdi/psp103.osdi"],
+  "tests": [
+    {
+      "name":"common_source", "kind":"pa", "netlist":"mospa.sp",
+      "f1_hz":"100meg", "pin_dbm":-10, "harmonics":17, "supply":"Vdd",
+      "loads_ohm":[[50,0],[35,15],[80,-20]],
+      "limits":{"min_p_out_w":"380u","min_pae_pct":4,"min_efficiency_pct":5}
+    }
+  ]
+}

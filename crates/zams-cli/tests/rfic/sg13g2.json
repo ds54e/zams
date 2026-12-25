@@ -1,0 +1,25 @@
+{
+  "schema": "zams.rfic/1",
+  "osdi": ["bundle/osdi/vbic_1p3.osdi"],
+  "corners": [
+    {"name":"hbt_typ", "include":"hbt_typ.inc", "temp_c":27, "set":{"fingers":4}}
+  ],
+  "tests": [
+    {
+      "name":"rx", "kind":"lna", "netlist":"hbt.sp",
+      "frequencies_hz":[1e9,3e9], "limits":{"min_gain_db":2,"max_nf_db":6}
+    },
+    {
+      "name":"tx", "kind":"pa", "netlist":"hbt.sp",
+      "f1_hz":"1g", "pin_dbm":-22, "harmonics":17, "supply":"Vdd",
+      "loads_ohm":[[50,0],[65,-10],[60,5]],
+      "limits":{"min_pae_pct":0.1,"min_efficiency_pct":0.1}
+    },
+    {
+      "name":"pair", "kind":"linearity", "netlist":"pair.sp", "engine":"shooting",
+      "samples":64, "f1_hz":"1g", "f2_hz":"1.01g", "p1db":true,
+      "start_dbm":-44, "stop_dbm":-12, "step_db":4,
+      "limits":{"min_input_p1db_dbm":-18,"min_iip3_dbm":-8}
+    }
+  ]
+}

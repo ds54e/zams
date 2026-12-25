@@ -1,0 +1,26 @@
+{
+  "schema": "zams.rfic/1",
+  "corners": [
+    {"name":"typ", "include":"native.inc", "temp_c":27, "set":{"vcc":1.8}},
+    {"name":"slow_hot", "include":"native.inc", "temp_c":65, "set":{"vcc":1.71,"beta":110}}
+  ],
+  "tests": [
+    {
+      "name":"rx", "kind":"lna", "netlist":"pair.sp",
+      "frequencies_hz":["500meg","1g","2g"],
+      "limits":{"min_gain_db":7,"max_nf_db":3,"min_b1f":1,"max_delta_mag":0.7}
+    },
+    {
+      "name":"tx", "kind":"linearity", "netlist":"pair.sp",
+      "f1_hz":"1g", "f2_hz":"1.01g", "p1db":true, "harmonics":13,
+      "start_dbm":-50, "stop_dbm":-20, "step_db":5,
+      "limits":{"min_input_p1db_dbm":-24,"min_iip3_dbm":-15}
+    },
+    {
+      "name":"tuner", "kind":"pa", "netlist":"pair.sp",
+      "f1_hz":"1g", "pin_dbm":-24, "harmonics":13, "supply":"Vdd",
+      "loads_ohm":[[50,0],[35,10],[65,-10]],
+      "limits":{"min_pae_pct":0.1,"min_efficiency_pct":0.1}
+    }
+  ]
+}
