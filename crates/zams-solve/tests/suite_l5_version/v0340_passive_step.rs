@@ -401,3 +401,34 @@ fn bit_peak_and_tail_bound_ringing_and_delayed_kernels() {
     let (at, peak) = rc_kernel(0.7, 0.0).bit_peak(ui, 0.0).unwrap();
     assert!((at - 1.0).abs() < 1e-6 && rel_close(peak, 1.0 - (-1.0_f64 / 0.7).exp(), 1e-9));
 }
+
+#[test]
+fn bit_peak_resolves_fast_ringing_and_ramp_corners() {
+    // At 64 samples per UI this oscillation aliases to DC.
+    let zeta = 0.02_f64;
+    let omega = 64. * std::f64::consts::TAU / (1. - zeta * zeta).sqrt();
+    let (_, peak) = so_kernel(omega, zeta).bit_peak(1., 0.).unwrap();
+    assert!(rel_close(peak, 1. + (-zeta * omega / 128.).exp(), 1e-10));
+    let hp = StepKernel::new(
+        vec![Mode::Real {
+            pole: -1000.,
+            residue: -1000.,
+        }],
+        1.,
+        0.,
+    )
+    .unwrap();
+    let (at, peak) = hp.bit_peak(1., 1e-6).unwrap();
+    assert_eq!(at, 1e-6);
+    assert!(rel_close(peak, -(-0.001_f64).exp_m1() / 0.001, 1e-12));
+}
+
+#[test]
+fn bit_peak_centers_an_ideal_flat_top() {
+    let k = StepKernel::new(vec![], 0.75, 2.).unwrap();
+    for rise in [0., 0.125, 0.7, 1.5] {
+        let (t, y) = k.bit_peak(1., rise).unwrap();
+        assert_eq!(t, 2.5 + 0.5 * rise);
+        assert!(rel_close(y, 0.75 / rise.max(1.), 1e-14));
+    }
+}

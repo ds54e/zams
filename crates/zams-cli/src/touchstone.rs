@@ -714,7 +714,13 @@ pub(crate) fn fit_standalone_bounded(path: &Path, text: &str, ports: usize) -> R
     let (Some(&first), Some(&last)) = (data.hz.first(), data.hz.last()) else {
         return Err("Touchstone file has no frequency samples".into());
     };
+    // The fitter projects tolerated imaginary DC components onto the real
+    // axis. Measure the error against the original file, including that change.
+    let dc = (first == 0.).then(|| data.scattering[..ports * ports].to_vec());
     let model = data.fit(&instance, false)?.with_measured_band(last)?;
+    if let Some(dc) = dc {
+        data.scattering[..dc.len()].copy_from_slice(&dc);
+    }
     let mut peak = vec![0_f64; ports * ports];
     let mut power = vec![0_f64; ports * ports];
     for (&hz, matrix) in data
@@ -723,7 +729,11 @@ pub(crate) fn fit_standalone_bounded(path: &Path, text: &str, ports: usize) -> R
         .zip(data.scattering.chunks_exact(ports * ports))
     {
         for (k, (a, &b)) in model.scattering(hz).into_iter().zip(matrix).enumerate() {
-            peak[k] = peak[k].max((a - b).abs());
+            let residual = (a - b).abs();
+            if !residual.is_finite() {
+                return Err("non-finite scattering fit residual".into());
+            }
+            peak[k] = peak[k].max(residual);
             power[k] += b.abs().powi(2);
         }
     }

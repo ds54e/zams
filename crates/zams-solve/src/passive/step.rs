@@ -253,7 +253,11 @@ impl StepKernel {
         if !ui.is_finite() || ui <= 0.0 {
             return Err(error("step kernel: ui must be positive and finite"));
         }
-        Ok(self.ramp(t, rise)? - self.ramp(t - ui, rise)?)
+        let y = self.ramp(t, rise)? - self.ramp(t - ui, rise)?;
+        if !y.is_finite() {
+            return Err(error("step kernel: non-finite bit response"));
+        }
+        Ok(y)
     }
 
     /// Bound on `|bit|` at every time from `t`, or with `sum` on the total
@@ -292,14 +296,34 @@ impl StepKernel {
     /// Time and value of the largest [`Self::bit`] response. A flat top is
     /// sampled at its center. A response that is never positive returns zero.
     pub fn bit_peak(&self, ui: f64, rise: f64) -> Result<(f64, f64)> {
-        const STEPS: usize = 64;
-        const MAX_UI: usize = 1 << 14;
-        let at = |i: f64| self.delay + i / STEPS as f64 * ui;
+        const MAX_STEPS: usize = 64 << 14;
+        // An ideal through path has a flat top between the two corners.
+        if self.modes.is_empty() && self.feedthrough > 0. {
+            let t = self.delay + 0.5 * ui + 0.5 * rise;
+            return Ok((t, self.bit(t, ui, rise)?));
+        }
+        // Resolve fast ringing even when an integer number of cycles fits
+        // between successive points on the nominal 64-sample UI grid.
+        let fastest = self
+            .modes
+            .iter()
+            .map(|mode| match mode {
+                Mode::Real { pole, .. } => -pole,
+                Mode::ConjugatePair { pole, .. } => pole.abs(),
+            })
+            .fold(0., f64::max);
+        let steps = (8. * (fastest * ui)).ceil().max(64.) as usize;
+        if steps >= MAX_STEPS || self.delay + ui <= self.delay {
+            return Err(error(
+                "step kernel: cannot resolve bit response within sample budget",
+            ));
+        }
+        let at = |i: f64| self.delay + i / steps as f64 * ui;
         let (mut first, mut last, mut best) = (0, 0, 0.0_f64);
         let mut settled = false;
-        for i in 0..STEPS * MAX_UI {
+        for i in 0..MAX_STEPS {
             let t = at(i as f64);
-            if i % STEPS == 0 && self.bit_envelope(t, ui, rise, false) <= best.max(1e-12) {
+            if i % steps == 0 && self.bit_envelope(t, ui, rise, false) <= best.max(1e-12) {
                 settled = true;
                 break;
             }
@@ -311,16 +335,37 @@ impl StepKernel {
             }
         }
         if !settled {
-            return Err(error("step kernel: no bit response peak within 16384 UI"));
+            return Err(error(
+                "step kernel: no bit response peak within sample budget",
+            ));
         }
-        if first != last {
+        // The falling discontinuity and ramp corners can be sharper than
+        // the grid. In particular a fast high-pass peaks right at rise.
+        let mut center = at(first as f64);
+        for t in [
+            self.delay + rise,
+            (self.delay + ui).next_down(),
+            self.delay + ui + rise,
+        ] {
+            let y = self.bit(t, ui, rise)?;
+            if y > best * (1. + 1e-12) {
+                center = t;
+                best = y;
+                last = first;
+            }
+        }
+        if first != last && best > 0. {
             let t = at((first + last) as f64 / 2.0);
-            return Ok((t, self.bit(t, ui, rise)?));
+            let y = self.bit(t, ui, rise)?;
+            if y >= best * (1. - 1e-12) {
+                return Ok((t, y));
+            }
         }
         // Golden-section refinement between the neighboring grid points.
         let golden = (5.0_f64.sqrt() - 1.0) / 2.0;
-        let (mut lo, mut hi) = (at(first as f64 - 1.0), at(first as f64 + 1.0));
-        let mut peak = (at(first as f64), best);
+        let stride = ui / steps as f64;
+        let (mut lo, mut hi) = (center - stride, center + stride);
+        let mut peak = (center, best);
         for _ in 0..40 {
             let (a, b) = (hi - golden * (hi - lo), lo + golden * (hi - lo));
             let (ya, yb) = (self.bit(a, ui, rise)?, self.bit(b, ui, rise)?);

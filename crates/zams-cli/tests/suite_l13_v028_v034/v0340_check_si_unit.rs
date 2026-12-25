@@ -718,3 +718,75 @@ fn channel_bad_inputs_exit_three() {
         assert!(out.contains(r#""code":"INPUT""#), "{out}");
     }
 }
+
+#[test]
+fn channel_negative_coupling_and_cursor_uncertainty() {
+    let dir = Case::new();
+    write_channel(&dir, "pair.s4p", 2, 0.8, -0.15);
+    let spec = format!(
+        r#""channel":"../pair.s4p","ui_s":{UI:e},"aggressors":[[2,3]],
+        "masks":{{"eye_height_v":{{"lower":0.65}},"xtalk_nyquist_db":{{"upper":-10}}}}"#
+    );
+    let out = result_v2(&check_channel(&dir, &spec, &[]), 1, "FAIL");
+    assert_exact(
+        &out,
+        "eye_height_v",
+        0.8 * (1. - 2. * (-UI / TAU).exp()) - 0.15,
+        0.03,
+    );
+    let gain = 20. * 0.15_f64.log10() - loss_db(std::f64::consts::PI / UI * TAU);
+    assert_exact(&out, "xtalk_nyquist_db[2,3]", gain, 0.05);
+    let (lo, hi) = finding(&out, "eye_height_v");
+    // Each path has at least six cursors before the 1 nV tail cutoff.
+    let rms = ((0..=100)
+        .map(|i| 1. / (1. + (std::f64::consts::TAU * i as f64 * 0.5e9 * TAU).powi(2)))
+        .sum::<f64>()
+        / 101.)
+        .sqrt();
+    let alias = (2. + 1. + 0.5 + 1. / 3.) * std::f64::consts::FRAC_2_PI;
+    assert!(hi - lo >= 2. * 6_f64.sqrt() * alias * 0.001 * rms * 0.95);
+}
+
+#[test]
+fn channel_zero_gain_and_time_band_checks() {
+    let dir = Case::new();
+    write_channel(&dir, "lp.s2p", 1, 1., 0.);
+    let spec = r#""channel":"../lp.s2p","masks":{"rl_db":[{"hz":0,"lower":30}]}"#;
+    let out = result_v2(&check_channel(&dir, spec, &[]), 0, "PASS");
+    let (lo, hi) = finding(&out, "rl_db@0e0");
+    assert!(lo.is_finite() && hi.is_finite() && hi > 6000.);
+    for metric in ["eye_height_v", "pulse_peak_v"] {
+        let spec = format!(
+            r#""channel":"../lp.s2p","bit_rate_hz":1.1e11,"masks":{{"{metric}":{{"lower":0}}}}"#
+        );
+        let out = result_v2(&check_channel(&dir, &spec, &[]), 3, "ERROR");
+        assert!(out.contains("outside the measured band"));
+    }
+    std::fs::File::create(dir.0.join("big.s2p"))
+        .unwrap()
+        .set_len(256 * 1024 * 1024 + 1)
+        .unwrap();
+    let out = result_v2(
+        &check_channel(&dir, spec, &["--channel", "big.s2p"]),
+        3,
+        "ERROR",
+    );
+    assert!(out.contains("file exceeds"));
+}
+
+#[test]
+fn channel_dc_projection_is_included_in_the_error() {
+    let dir = Case::new();
+    std::fs::write(
+        dir.0.join("dc.s2p"),
+        "# HZ S RI R 50\n0 0 0.01 0.5 0 0.25 0 0.1 0\n",
+    )
+    .unwrap();
+    let spec = r#""channel":"../dc.s2p","masks":{"rl_db":[{"hz":0,"lower":50}],"il_db":[{"hz":0,"upper":7}]}"#;
+    let run = || result_v2(&check_channel(&dir, spec, &[]), 5, "INCONCLUSIVE");
+    let out = run();
+    assert_eq!(out, run());
+    let (lo, hi) = finding(&out, "rl_db@0e0");
+    assert!((lo - 40.).abs() < 1e-10 && hi > 6000.);
+    assert_exact(&out, "il_db@0e0", -20. * 0.5_f64.log10(), 0.02);
+}

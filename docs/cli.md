@@ -208,16 +208,21 @@ alias for `masks`. A file can hold both `measurements` and a channel.
 | `eye_height_v` | That main cursor minus the magnitudes of all other cursors, spaced by one unit interval, and of every aggressor cursor |
 
 The `_db` forms take an array of masks with `hz`. Frequencies must lie in the
-measured band. Voltages assume a 1 V incident step at matched ports, with a
+measured band. Pulse and eye masks also require Nyquist in that band.
+Voltages assume a 1 V incident step at matched ports, with a
 linear edge of `rise_s`. Aggressors switch in step with the victim and are
 sampled at its peak.
 
 Each interval widens the model value by the fit error of its path. That error
 is the largest deviation at any file frequency, or the -60 dB fit limit if
-larger. Eye intervals grow with the number of significant cursors. The error
-between samples is assumed no larger, and response beyond the last file
-frequency is the model's extrapolation and is not covered by the interval.
-Unreadable, non-passive or poorly fitted channels exit 3.
+larger, relative to the RMS magnitude of that path. Loss at zero gain uses
+the smallest normal positive double as a floor (about 6153 dB of loss).
+Eye intervals include fit uncertainty for every summed cursor. The pole
+envelopes bound the remaining model tail. The error between samples is
+assumed no larger. Extrapolation outside the measured band and fit error
+in the unsummed tail are outside this estimate. Unreadable, non-passive or
+poorly fitted channels exit 3, as do unresolved peaks that exceed the
+1,048,576-sample search budget.
 
 ## Waveforms
 

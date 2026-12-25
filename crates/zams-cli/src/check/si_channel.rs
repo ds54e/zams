@@ -179,9 +179,12 @@ impl ChannelSpec {
 
 /// Loss in dB of a gain known to within `error`. A zero gain reports the loss
 /// of the smallest normal number, about 6153 dB, because intervals are finite.
-fn loss(gain: f64, error: f64) -> (f64, f64) {
+fn loss(gain: f64, error: f64) -> Result<(f64, f64)> {
+    if gain < 0. || error < 0. || !(gain + error).is_finite() {
+        return Err("invalid scattering magnitude or fit error".into());
+    }
     let db = |g: f64| -20. * g.max(f64::MIN_POSITIVE).log10();
-    (db(gain + error), db(gain - error))
+    Ok((db(gain + error), db(gain - error)))
 }
 
 /// Bit response cursors of one path, taken at the victim's sampling phase.
@@ -209,14 +212,27 @@ fn settled(tail: impl Fn(usize) -> f64, limit: f64) -> usize {
     lo
 }
 
+/// Upper bound H_floor(band * ui), including the logarithmic remainder
+/// beyond the explicitly summed terms.
+fn harmonics(band: f64, ui: f64) -> f64 {
+    let n = (band * ui).floor();
+    let terms = n.min(1024.) as usize;
+    let sum = (1..=terms).map(|j| 1. / j as f64).sum::<f64>();
+    if n > 1024. {
+        sum + (band.ln() + ui.ln() - 1024_f64.ln()).max(0.)
+    } else {
+        sum
+    }
+}
+
 /// Sum the cursors and bound the effect of a fit error of at most `error` at
 /// every frequency up to `band` hertz.
 ///
 /// The spectrum of the sampled error is the error times the aliased bit
 /// spectrum `Σ_m |sinc(f·ui + m)|`. That sum is at most 4/π for the two nearest
 /// terms plus 2/(πj) for each further pair, which bounds the root sum square
-/// of the cursor errors. Cauchy-Schwarz then bounds their absolute sum over the
-/// cursors where the response still exceeds the fit error.
+/// of the cursor errors. Cauchy-Schwarz bounds their absolute sum over
+/// every sampled cursor, including small model values.
 fn cursors(
     k: &StepKernel,
     sample: f64,
@@ -225,22 +241,24 @@ fn cursors(
     error: f64,
     band: f64,
 ) -> Result<Cursors> {
-    let first = sample + ((k.delay() - sample) / ui).ceil() * ui;
-    let at = |i: usize| first + i as f64 * ui;
+    // Anchor the grid at the actual peak. Reconstructing it from the
+    // earliest cursor can round across a feedthrough discontinuity.
+    let offset = ((k.delay() - sample) / ui).ceil();
+    let at = |i: usize| (offset + i as f64).mul_add(ui, sample);
+    if !offset.is_finite() || offset.abs() >= (1_u64 << 52) as f64 {
+        return Err("cannot resolve cursor phase".into());
+    }
     let tail = |i: usize| k.bit_tail(at(i), ui, rise);
     let count = settled(tail, SETTLED);
     let mut sum = 0.;
     for i in 0..count {
         sum += k.bit(at(i), ui, rise)?.abs();
     }
-    let pairs = (band * ui).min(1e6) as usize;
-    let alias =
-        (2. + (1..=pairs).map(|j| 1. / j as f64).sum::<f64>()) * std::f64::consts::FRAC_2_PI;
-    let active = settled(tail, error.max(SETTLED)).max(1);
+    let alias = (2. + harmonics(band, ui)) * std::f64::consts::FRAC_2_PI;
     Ok(Cursors {
         sum,
         tail: tail(count),
-        error: (active as f64).sqrt() * error * alias,
+        error: (count.max(1) as f64).sqrt() * error * alias,
         count,
     })
 }
@@ -248,8 +266,7 @@ fn cursors(
 /// Bound on one sample of the bit response, `2·error·∫|sinc|` over the band.
 /// The first lobe integrates to less than 0.59, lobe n to at most 2/(π²n).
 fn sample_error(error: f64, ui: f64, band: f64) -> f64 {
-    let lobes = (band * ui).min(1e6) as usize;
-    let side: f64 = (1..=lobes).map(|n| 1. / n as f64).sum();
+    let side = harmonics(band, ui);
     2. * error * (0.59 + 2. / std::f64::consts::PI.powi(2) * side)
 }
 
@@ -283,10 +300,10 @@ pub(super) fn measure(spec: &ChannelSpec) -> Result<Vec<Measurement>> {
 
     let text = read_input_text(path, MAX_DATA_BYTES)?;
     let fit = touchstone::fit_standalone_bounded(path, &text, ports).map_err(|e| named(&e))?;
-    let gain = |(output, input): (usize, usize), hz: f64| -> Result<(f64, f64)> {
+    let in_band = |hz: f64| -> Result<()> {
         let (first, last) = fit.band;
         // Allow the rounding of 1/(2·ui_s) at the band edges.
-        let slack = 1e-12 * hz;
+        let slack = 2. * f64::EPSILON * hz;
         if hz + slack < first || hz - slack > last {
             return Err(format!(
                 "{hz:e} Hz is outside the measured band [{first:e}, {last:e}] Hz of {}",
@@ -294,9 +311,13 @@ pub(super) fn measure(spec: &ChannelSpec) -> Result<Vec<Measurement>> {
             )
             .into());
         }
-        let k = (output - 1) * ports + input - 1;
-        Ok(loss(fit.model.scattering(hz)[k].abs(), fit.error[k]))
+        Ok(())
     };
+    if needs_rate {
+        if let Some((_, nyquist)) = spec.rate {
+            in_band(nyquist)?;
+        }
+    }
 
     let mut summary = format!(
         r#"{{"path":{},"ports":{ports},"poles":{},"band_hz":[{:e},{:e}],"thru":[{},{}],"fit_error":{:e}"#,
@@ -336,13 +357,23 @@ pub(super) fn measure(spec: &ChannelSpec) -> Result<Vec<Measurement>> {
     };
     for m in masks {
         let hz = m.hz.or(spec.rate.map(|(_, nyquist)| nyquist)).unwrap_or(0.);
+        let scattering = if matches!(m.metric, Metric::PulsePeak | Metric::EyeHeight) {
+            Vec::new()
+        } else {
+            in_band(hz)?;
+            fit.model.scattering(hz)
+        };
+        let gain = |(output, input): (usize, usize)| {
+            let k = (output - 1) * ports + input - 1;
+            loss(scattering[k].abs(), fit.error[k])
+        };
         let name = m.name.clone();
         match (m.metric, &eye) {
-            (Metric::InsertionLoss, _) => push(name, "dB", gain(thru, hz)?, m.mask)?,
-            (Metric::ReturnLoss, _) => push(name, "dB", gain((thru.1, thru.1), hz)?, m.mask)?,
+            (Metric::InsertionLoss, _) => push(name, "dB", gain(thru)?, m.mask)?,
+            (Metric::ReturnLoss, _) => push(name, "dB", gain((thru.1, thru.1))?, m.mask)?,
             (Metric::Crosstalk, _) => {
                 for &(output, input) in &spec.aggressors {
-                    let (lo, hi) = gain((output, input), hz)?;
+                    let (lo, hi) = gain((output, input))?;
                     push(
                         format!("{name}[{output},{input}]"),
                         "dB",
