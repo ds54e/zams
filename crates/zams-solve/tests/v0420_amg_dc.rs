@@ -103,12 +103,12 @@ fn cold_mos_grid_matches_sparse_lu_and_worker_bits() -> Result<()> {
     let (reference, _) = cold(&direct, 1, Backend::Sparse)?;
     assert!(direct.sparse_calls().0 > 0);
     let mut first = None;
-    for workers in [1, 4, 8] {
+    for workers in [1, 4, 8, 20, 32, 64, 256] {
         let c = build()?;
         let (x, _) = cold(&c, workers, Backend::Auto)?;
         assert!(c.dc_stats().iterations > 1);
         // Both the old mesh path and full sparse Newton record LU calls.
-        assert_eq!(c.sparse_calls(), (0, 0));
+        assert_eq!(c.sparse_calls(), (0, 0), "{workers}T fell back to LU");
         compare_grid(&c, &x, &reference);
         same_bits(&x, first.get_or_insert_with(|| x.clone()));
     }

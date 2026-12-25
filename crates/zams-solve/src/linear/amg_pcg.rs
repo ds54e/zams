@@ -12,6 +12,7 @@ use super::{
     all_finite, parallel_chunks, parallel_indexed_jobs, residual_row, two_sum, Matrix, INLINE_JOBS,
 };
 
+pub(crate) const MAX_WORKERS: usize = 20;
 const DIRECT: usize = 64;
 const UNASSIGNED: usize = usize::MAX;
 
@@ -407,7 +408,7 @@ fn chunk(n: usize) -> usize {
 impl<'a> AmgPcg<'a> {
     /// Build and reuse on the same thread, as with the linear worker pool.
     pub(crate) fn build(a: &'a Matrix, theta: f64, workers: usize) -> Result<Self> {
-        if !(0.0..=1.0).contains(&theta) || !(1..=20).contains(&workers) {
+        if !(0.0..=1.0).contains(&theta) || !(1..=MAX_WORKERS).contains(&workers) {
             return Err(InvalidInput);
         }
         validate(a)?;

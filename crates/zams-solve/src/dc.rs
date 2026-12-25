@@ -2138,7 +2138,7 @@ impl GroundedMesh {
     fn correction(&self, w: &Workspace, step: &mut [f64]) -> Option<()> {
         let factor = crate::profiling::Stage::Factor.enter();
         let a = self.tangent(&w.matrix);
-        let mut pcg = AmgPcg::build(&a, 0.25, w.workers).ok()?;
+        let mut pcg = AmgPcg::build(&a, 0.25, w.workers.min(amg_pcg::MAX_WORKERS)).ok()?;
         drop(factor);
         let _solve = crate::profiling::Stage::Solve.enter();
         let r = &w.newton_scratch.flow.r;
