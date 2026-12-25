@@ -1,6 +1,6 @@
 #[path = "checkpoint.rs"]
 mod checkpoint;
-use crate::circuit::{ChargeKnee, PredictionRange};
+use crate::circuit::{ChargeKnee, PredictionRange, JUNCTION_STEP};
 use crate::noise::NoiseCell;
 use crate::postmortem::{Failure, LteKind, NewtonEvidence, StageFailure, TopFive};
 use crate::profiling::{Integrate, Other};
@@ -734,14 +734,34 @@ fn quadratic_terms(dt: f64, h: f64, k: f64) -> Option<impl Fn(f64, f64, f64) -> 
     Some(move |x, y, z| ((dt / h) * (x - y), curve * ((x - y) / h - (y - z) / k)))
 }
 
-#[inline]
-fn reduced_guess(x: f64, (linear, correction): (f64, f64), limit: bool) -> Option<f64> {
-    if !linear.is_finite() || !correction.is_finite() || (!limit && linear.abs() > 0.2) {
-        return None;
+// Treatment of a secant that exceeds the junction step on a single row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastRow {
+    Veto,
+    ClampedLinear,
+    ClampedQuadratic,
+}
+
+impl FastRow {
+    #[inline]
+    fn guess(self, x: f64, (linear, correction): (f64, f64)) -> Option<f64> {
+        if !linear.is_finite() || !correction.is_finite() {
+            return None;
+        }
+        if linear.abs() > JUNCTION_STEP {
+            match self {
+                Self::Veto => return None,
+                Self::ClampedLinear => {
+                    return Some(x + linear.clamp(-JUNCTION_STEP, JUNCTION_STEP))
+                }
+                Self::ClampedQuadratic => {}
+            }
+        }
+        // Limit curvature to half the secant so it cannot reverse the slope.
+        let bound = 0.5 * linear.abs();
+        let change = linear + correction.clamp(-bound, bound);
+        Some(x + change.clamp(-JUNCTION_STEP, JUNCTION_STEP))
     }
-    // Limit curvature to half the secant so it cannot reverse the slope.
-    let bound = 0.5 * linear.abs();
-    Some(x + (linear + correction.clamp(-bound, bound)).clamp(-0.2, 0.2))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3799,9 +3819,20 @@ impl Simulator {
             && (!self.circuit.traits().osdi || self.circuit.pure_osdi_transient())
     }
 
+    // Ax keeps curvature on calm rows even when one clock edge is fast.
+    // Preserve the existing policy for every other reduced configuration.
+    fn fast_row(&self) -> FastRow {
+        if matches!(self.circuit.reduced_preset, Some(crate::ReducedPreset::Ax)) {
+            FastRow::ClampedLinear
+        } else if self.mx_adaptive_trap() {
+            FastRow::ClampedQuadratic
+        } else {
+            FastRow::Veto
+        }
+    }
+
     // Extrapolate the Newton seed only. The samples are newest first, with
-    // spacings h and k. Reject ill-conditioned stencils and large excursions
-    // as a unit so that the fallback preserves the coupled node increments.
+    // spacings h and k. An invalid stencil still discards the entire seed.
     fn quadratic_predictor(
         &self,
         [base, recent, old]: [&[f64]; 3],
@@ -3815,7 +3846,11 @@ impl Simulator {
         };
         let spice = self.config.method == Method::SpiceTrap;
         let reduced = self.reduced_step_control() && self.circuit.pure_osdi_transient();
-        let mx = reduced && self.mx_adaptive_trap();
+        let fast = if reduced {
+            self.fast_row()
+        } else {
+            FastRow::Veto
+        };
         // Reuse the seed allocation without initializing the tail. Both
         // callers discard the partial prediction on the first veto.
         pred.clear();
@@ -3824,10 +3859,10 @@ impl Simulator {
         for ((&x, &y), &z) in base.iter().zip(recent).zip(old) {
             let (linear, correction) = terms(x, y, z);
             if reduced {
-                let Some(y) = reduced_guess(x, (linear, correction), mx) else {
+                let Some(y) = fast.guess(x, (linear, correction)) else {
                     return false;
                 };
-                if mx {
+                if fast != FastRow::Veto {
                     range.include(y - x);
                 }
                 pred.push(y);
@@ -3843,7 +3878,7 @@ impl Simulator {
             }
             pred.push(x + change);
         }
-        if mx {
+        if fast != FastRow::Veto {
             // Opposing row updates can still move a junction by 0.4 V.
             self.circuit.limit_prediction(base, pred, range);
         }
@@ -3912,10 +3947,10 @@ impl Simulator {
             return None;
         };
         let terms = quadratic_terms(dt, h, recent.time - old.time)?;
-        let limit = self.mx_adaptive_trap();
+        let fast = self.fast_row();
         Some(move |i| {
             let x = self.x[i];
-            reduced_guess(x, terms(x, recent.x[i], old.x[i]), limit)
+            fast.guess(x, terms(x, recent.x[i], old.x[i]))
         })
     }
 
@@ -3949,9 +3984,7 @@ impl Simulator {
         guess.resize(self.x.len(), 0.);
         if let Some(predict) = self.reduced_predictor(dt, h) {
             if let Some(range) = self.predict_rows(0, history, guess, &rhs, &predict) {
-                if self.mx_adaptive_trap() {
-                    self.circuit.limit_prediction(&self.x, guess, range);
-                }
+                self.circuit.limit_prediction(&self.x, guess, range);
                 return;
             }
         }
@@ -3980,7 +4013,8 @@ impl Simulator {
         let workers = self.config.osdi_workers;
         history.resize(self.x.len(), 0.);
         guess.resize(self.x.len(), 0.);
-        if let Some(predict) = self.reduced_predictor(dt, h).filter(|_| quadratic) {
+        let predict = quadratic.then(|| self.reduced_predictor(dt, h)).flatten();
+        if let Some(predict) = predict {
             ranges.resize_with(history.len().div_ceil(CHUNK_ROWS), || None);
             let jobs = history
                 .chunks_mut(CHUNK_ROWS)
@@ -3997,9 +4031,7 @@ impl Simulator {
                     Some(acc)
                 });
             if let Some(range) = range {
-                if self.mx_adaptive_trap() {
-                    self.circuit.limit_prediction(&self.x, guess, range);
-                }
+                self.circuit.limit_prediction(&self.x, guess, range);
                 return Ok(());
             }
         }
@@ -7507,6 +7539,77 @@ mod tests;
 mod ax_tests {
     use super::*;
     use crate::{CircuitBuilder, ReducedPreset, Source, GROUND};
+
+    #[test]
+    fn ax_clamps_only_the_fast_secant_then_limits_across_chunks() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_resistor()?;
+        let p = b.node("clock");
+        for _ in 1..2 * CHUNK_ROWS {
+            let pad = b.private_node();
+            b.resistor(pad, GROUND, 1.);
+        }
+        let n = b.node("quiet");
+        b.add_osdi_instance("resistor", &[], &[], &[], &[p, n], 27.)?;
+        b.resistor(n, GROUND, 1.);
+        let config = Config {
+            method: Method::SpiceTrap,
+            reduced_newton: true,
+            reduced_step_control: true,
+            step_ladder: true,
+            osdi_workers: 4,
+            ..Default::default()
+        };
+        let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+        sim.time = 2.;
+        let mut pred = Vec::new();
+        let mut history = Vec::new();
+        let mut guess = Vec::new();
+        let mut ranges = Vec::new();
+        for sign in [1., -1.] {
+            let sample = |time, clock, quiet| {
+                let mut x = vec![0.; sim.x.len()];
+                x[p.0] = clock;
+                x[n.0] = quiet;
+                ChargeSample {
+                    time,
+                    x: x.into(),
+                    q: sim.accepted.q.clone(),
+                }
+            };
+            // Curvature alone would pull the clock from 0.25 to 0.125 V.
+            // The quiet row should retain its 0.015625 V correction.
+            let old = sample(0., -0.625, -sign * 0.046875);
+            let recent = sample(1., -0.25, -sign * 0.03125);
+            let stencil = [&sim.x[..], &recent.x, &old.x];
+            sim.circuit.set_reduced_preset(None);
+            assert!(!sim.quadratic_predictor(stencil, 1., 1., 1., &mut pred));
+            sim.circuit.set_reduced_preset(Some(ReducedPreset::Ax));
+            assert!(sim.quadratic_predictor(stencil, 1., 1., 1., &mut pred));
+            if sign > 0. {
+                assert_eq!([pred[p.0], pred[n.0]], [0.2, 0.046875]);
+            } else {
+                assert!(pred[p.0] < 0.2 && pred[n.0] < 0.);
+                assert!(pred[p.0] - pred[n.0] <= 0.2 + f64::EPSILON);
+            }
+            sim.controller.charge_history.push(old);
+            sim.controller.charge_history.push(recent.clone());
+            sim.prepare_parallel_trap(
+                &recent,
+                1.,
+                true,
+                (&mut history, &mut guess),
+                &mut ranges,
+                |i| -(i as f64),
+            )?;
+            assert_eq!(ranges.len(), 3);
+            assert!(crate::sparse_lu::same_stamp(&pred, &guess));
+            assert!(history
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r.to_bits() == (-(i as f64)).to_bits()));
+        }
+        Ok(())
+    }
 
     #[test]
     fn fused_trap_replays_all_rows_and_hash_across_workers_and_disk() -> Result<()> {

@@ -126,7 +126,7 @@ fn thermal_energy_tolerance(cth: f64) -> f64 {
     }
 }
 const THERMAL_TRUST_RADIUS: f64 = 10.; // K
-const JUNCTION_STEP: f64 = 0.2; // V
+pub(crate) const JUNCTION_STEP: f64 = 0.2; // V
 
 // Bound every layout's voltage range by the range of all actual updates,
 // including ground. Extra current and thermal rows can only widen it.
@@ -7297,9 +7297,14 @@ impl ReducedNewton {
         let mut frozen_norm = None;
         // Local to this stage and discarded before any live restamp.
         let mut certificate = FactorCertificate::Unavailable;
+        // Ax normally starts with three chords, native Mx with two. Only
+        // offer one more probe, keeping a single chord and the four-chord
+        // ceiling intact. A restamp clears the contraction evidence below.
         let mut adaptive = probing
-            && circuit.chord_depth == 2
-            && matches!(circuit.reduced_preset, Some(ReducedPreset::Mx { .. }));
+            && matches!(
+                (circuit.reduced_preset, circuit.chord_depth),
+                (Some(ReducedPreset::Ax), 2 | 3) | (Some(ReducedPreset::Mx { .. }), 2)
+            );
         let mut strong = 0;
         let mut frozen_failed = false;
         let mut previous_small = false;
@@ -7404,8 +7409,8 @@ impl ReducedNewton {
                         previous_small = false;
                         previous_step = step;
                         smooth &= step <= 0.01;
-                        let extra = depth == 2
-                            && strong == 2
+                        let extra = depth == circuit.chord_depth
+                            && strong >= 2
                             && matches!(certificate, FactorCertificate::Pending(_));
                         frozen_norm =
                             ((depth < circuit.chord_depth || extra) && norm > 0.).then_some(norm);
@@ -18546,6 +18551,47 @@ mod decomposition_tests;
 #[cfg(test)]
 mod reduced_stage_tests {
     use super::*;
+
+    #[test]
+    fn ax_extra_chord_needs_strong_contraction_and_stops_at_four() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("quadratic")?;
+        b.set_newton_tolerances(1e-9, 1e-12, 1e-12)?;
+        let [pin, passive] = ["pin", "passive"].map(|name| b.node(name));
+        b.add_osdi_instance("quadratic", &[], &[], &[], &[pin, GROUND], 27.)?;
+        b.resistor(pin, GROUND, 1.);
+        b.resistor(passive, GROUND, 1.);
+        let circuit = b.build()?;
+        // k Q = 64 v². At the smaller drive the residual ratios stay
+        // below 0.063. Doubling it pushes the second ratio above 0.10.
+        let run = |preset, depth, drive| -> Result<_> {
+            let mut c = circuit.worker_clone()?;
+            c.set_reduced_preset(preset);
+            c.reduced_newton = true;
+            c.chord_depth = depth;
+            let (x, report) = c
+                .reduced_stage(1., &[0.; 2], 2f64.powi(26), &[drive, 0.])?
+                .unwrap();
+            assert!(report.balance.is_some());
+            assert!(((1. + 2f64.powi(-26) + 64. * x[0]) * x[0] - drive).abs() < 1e-12);
+            assert_eq!(c.newton_timing().condense_fallbacks, 0);
+            let deepest = c.workspace.lock().unwrap().chords.deepest;
+            Ok((deepest, c.newton_timing().osdi_newton_evals))
+        };
+        let ax = Some(ReducedPreset::Ax);
+        for depth in 1..=4 {
+            let expected = match depth {
+                2 | 3 => depth + 1,
+                _ => depth,
+            };
+            assert_eq!(run(ax, depth, 1. / 2048.)?.0, expected);
+        }
+        assert_eq!(run(None, 3, 1. / 2048.)?.0, 3);
+        assert_eq!(run(ax, 3, 1. / 1024.)?.0, 3);
+        // A terminal fourth probe can avoid the second live Jacobian.
+        let drive = 1. / 16384.;
+        assert!(run(ax, 3, drive)?.1 < run(None, 3, drive)?.1);
+        Ok(())
+    }
 
     #[test]
     fn parallel_boundary_rhs_preserves_csr_order_and_signed_zeros() -> Result<()> {
