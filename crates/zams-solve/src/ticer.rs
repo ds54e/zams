@@ -367,7 +367,7 @@ fn eliminate(
     graph: &mut Graph,
     k: u32,
     rule: PivotRule,
-    ground: Option<u32>,
+    reference: Option<(u32, &[bool])>,
     spare_edges: &mut usize,
     star: &[(u32, Branch)],
     guard: Option<&mut Star<'_>>,
@@ -396,15 +396,31 @@ fn eliminate(
         _ => {}
     }
 
-    // A through wire can split its shunt C between its two ends.
-    // Only the mutual term may be clamped. A coupling capacitor to
-    // another fixed node is not a shunt, even when that node is a port.
-    let through = matches!(rule, PivotRule::MaxTau(_))
-        && star_len == 3
+    // For two or three resistive arms and a single grounded C, the exact
+    // port matrix is diag(g) - g g^T / (G + s C). Its DC term is the usual
+    // star mesh and Y'(0) 1 = C g/G. Splitting the shunt by these weights
+    // preserves the whole row-sum moment, even if a negative mutual has
+    // to be clipped. The missing pole still needs the AC accuracy check.
+    let ground = reference.map(|(id, _)| id);
+    // Two arms can also carry parallel C. Their contribution to the
+    // mutual is wj^2 ci + wi^2 cj >= 0. Require full port verification
+    // for clipping these mixed arms, whose errors can accumulate on a
+    // shared rail in a probed multiport. A third signal is never ground.
+    let allow_parallel_c = star_len == 3 && guard.is_none();
+    let shunt = if matches!(rule, PivotRule::MaxTau(_))
+        && matches!(star_len, 3 | 4)
         && star
             .iter()
-            .any(|&(i, b)| Some(i) == ground && b.g == 0. && b.c > 0.)
-        && star.iter().filter(|(_, b)| b.g > 0. && b.c == 0.).count() == 2;
+            .filter(|(_, b)| b.g > 0. && (allow_parallel_c || b.c == 0.))
+            .count()
+            == star_len - 1
+    {
+        star.iter()
+            .find(|&&(i, b)| Some(i) == ground && b.g == 0.)
+            .map_or(0., |e| e.1.c)
+    } else {
+        0.
+    };
 
     const PAIRS: usize = MAX_STAR * (MAX_STAR - 1) / 2;
     let mut updates = [(NONE, (0, 0, Branch::default())); PAIRS];
@@ -413,6 +429,9 @@ fn eliminate(
     let mut weights = [0.; MAX_STAR];
     for (w, (_, b)) in weights.iter_mut().zip(star) {
         *w = b.g / g;
+        if shunt > 0. && b.g > 0. && *w * shunt == 0. {
+            return None;
+        }
     }
     let mut added = 0;
     let mut fill = 0;
@@ -446,7 +465,7 @@ fn eliminate(
                 // First-order coefficient of (gi+s ci)(gj+s cj)/(G+s C).
                 PivotRule::MaxTau(_) => old.c + wi * b.c + wj * a.c - (wi * wj) * c,
             };
-            if through && next_c < 0. && next_c.is_finite() {
+            if shunt > 0. && next_c < 0. && next_c.is_finite() {
                 clamped |= 1 << used;
                 next_c = 0.;
             }
@@ -483,6 +502,27 @@ fn eliminate(
     let diagonals = (new_c_diags.count_ones() + new_g_diags.count_ones()) as usize;
     if 2 * added + diagonals > 8 + 2 * removed || fill > *spare_edges + star_len {
         return None;
+    }
+    if star_len == 4 && clamped != 0 {
+        // A bare tee grows four edges into six. Also avoid widening the
+        // port or block interface by turning one tap into two couplings.
+        let (gnd, protected) = reference?;
+        let taps = star
+            .iter()
+            .filter(|&&(i, _)| i != gnd && protected[i as usize])
+            .count();
+        let exposed = updates[..used]
+            .iter()
+            .filter(|&&(slot, (i, j, _))| {
+                slot == NONE
+                    && i != gnd
+                    && j != gnd
+                    && (protected[i as usize] || protected[j as usize])
+            })
+            .count();
+        if fill > star_len || exposed > taps {
+            return None;
+        }
     }
     if let Some(check) = guard {
         if !check.accept(graph, ground, star, &updates[..used]) {
@@ -578,7 +618,7 @@ fn sweep<const TRACE: bool>(
             graph,
             k,
             rule,
-            ground,
+            ground.map(|id| (id, protected)),
             &mut spare_edges,
             star,
             guard.as_mut(),
@@ -620,6 +660,10 @@ pub const MAX_RECORDS: usize = 6 * 1024 * 1024;
 /// Reduce internal nodes with omega_max * C/G <= 0.1 and check Y at fmax
 /// times [0.001, 0.01, 0.1, 1]. All declared ports (and ground) are fixed.
 /// Without ground the admittance is that of a floating multiport.
+/// With positive rtol, a grounded shunt can be split among two RC arms or
+/// three resistive arms. This preserves DC and the first row-sum moment.
+/// A tee requiring clipping may not grow the graph or its port interface.
+/// Clipping mixed RC arms requires the full port comparison.
 /// Through 512 signal ports the check compares every Schur entry. Above
 /// that threshold each approximate pivot must pass an exact local Schur
 /// comparison at fmax. Global errors are estimated with 16 fixed probes,
@@ -911,3 +955,199 @@ fn candidate<const TRACE: bool>(
 #[cfg(test)]
 #[path = "ticer_differential_tests.rs"]
 mod differential;
+
+#[cfg(test)]
+mod grounded_tee {
+    use super::*;
+
+    const FMAX: f64 = 1e9;
+    const RTOL: f64 = 0.01;
+    const FF: f64 = 1e-15;
+
+    fn resistor(i: u32, j: u32, g: f64) -> Edge {
+        (i, j, Branch { g, c: 0. })
+    }
+
+    fn shunt(i: u32, ff: f64) -> Edge {
+        (0, i, Branch { g: 0., c: ff * FF })
+    }
+
+    fn verify(
+        nodes: usize,
+        input: &[Edge],
+        ports: &[u32],
+        counts: (usize, usize, usize),
+    ) -> Reduction {
+        let r = reduce(nodes, input, ports, Some(0), FMAX, RTOL, 1).unwrap();
+        assert_eq!((r.eliminated, input.len(), r.edges.len()), counts);
+        assert!(r
+            .edges
+            .iter()
+            .all(|&(i, j, b)| b.validate(i, j, nodes).is_ok()));
+        let shunts = |edges: &[Edge]| {
+            edges
+                .iter()
+                .filter(|e| e.0 == 0)
+                .map(|e| e.2.c)
+                .sum::<f64>()
+        };
+        assert!((shunts(&r.edges) / shunts(input) - 1.).abs() < 1e-14);
+        let mut fixed = vec![false; nodes];
+        fixed[0] = true;
+        for &p in ports {
+            fixed[p as usize] = true;
+        }
+        let mut peak = 0_f64;
+        for n in 0..=128 {
+            let hz = FMAX * f64::from(n) / 128.;
+            let (_, _, _, rel) =
+                check::tests::baseline_compare(input, &r.edges, &fixed, Some(0), hz);
+            assert!(
+                rel <= RTOL && (n != 0 || rel < 1e-13),
+                "{hz} Hz, error {rel:e}"
+            );
+            peak = peak.max(rel);
+        }
+        // Bound the entire band for these connected fixtures. With unit
+        // port drive, the DC lift H has every branch drop <= 1. In the C
+        // energy norm the AC lift V is no larger: (V-H)* G V is real by
+        // DC orthogonality, so Re[(V-H)* C V] = 0 by internal KCL.
+        // Thus each entry of Y(s)-Y(0) = s H^T C V is <= omega sum(C).
+        // Re Y_ii >= Y_ii(0) >= conductance of any path to another port.
+        let caps = |edges: &[Edge]| edges.iter().map(|e| e.2.c).sum::<f64>();
+        let min_g = input
+            .iter()
+            .map(|e| e.2.g)
+            .filter(|&g| g > 0.)
+            .fold(f64::INFINITY, f64::min);
+        let path_r = (nodes - 2) as f64 / min_g;
+        let bound = std::f64::consts::TAU * FMAX * (caps(input) + caps(&r.edges)) * path_r;
+        assert!(0. < peak && peak <= bound && bound <= RTOL);
+        eprintln!(
+            "{}/{} non-ground nodes removed, {} -> {} branches, peak {peak:e}, bound {bound:e}",
+            r.eliminated,
+            nodes - 1,
+            input.len(),
+            r.edges.len()
+        );
+        r
+    }
+
+    #[test]
+    fn asymmetric_tee_keeps_dc_and_each_shunt_moment_only_within_tolerance() {
+        let input = [
+            resistor(4, 1, 1.),
+            resistor(4, 2, 2.),
+            resistor(4, 3, 1.),
+            shunt(4, 4.),
+            shunt(1, 1.),
+            shunt(2, 1.),
+            shunt(3, 1.),
+        ];
+        let ports = [1, 2, 3];
+        let r = verify(5, &input, &ports, (1, 7, 6));
+        assert_eq!(
+            r.edges,
+            [
+                shunt(1, 2.),
+                shunt(2, 3.),
+                shunt(3, 2.),
+                resistor(1, 2, 0.5),
+                resistor(1, 3, 0.25),
+                resistor(2, 3, 0.5),
+            ]
+        );
+        let (traced, tape) =
+            reduce_with_pullback(5, &input, &ports, Some(0), FMAX, RTOL, 4).unwrap();
+        assert_eq!(traced.edges, r.edges);
+        let seed = Branch { g: 0., c: 1. };
+        let grad = tape.reverse([(0, 2, seed), (1, 2, seed), (1, 3, seed), (2, 3, seed)]);
+        assert_eq!(grad.get(4, 0).c, 0.5);
+        for tol in [0., 1e-8] {
+            assert_eq!(
+                reduce(5, &input, &ports, Some(0), FMAX, tol, 1)
+                    .unwrap()
+                    .edges,
+                input
+            );
+        }
+        // The large-port path also checks the exact local star before
+        // committing. Unconnected ports change only the verification mode.
+        let many: Vec<_> = (1..=514).filter(|&i| i != 4).collect();
+        let sampled = reduce(515, &input, &many, Some(0), FMAX, RTOL, 1).unwrap();
+        assert_eq!(sampled.verification, Verification::Sampled16);
+        assert_eq!(sampled.edges, r.edges);
+        assert!(sampled.max_pivot_error > 0. && sampled.max_pivot_error <= RTOL);
+        // A capacitor to a fixed signal cannot be treated as a shunt.
+        assert_eq!(
+            reduce(5, &input, &[0, 1, 2, 3], None, FMAX, RTOL, 1)
+                .unwrap()
+                .edges,
+            input
+        );
+    }
+
+    #[test]
+    fn two_rc_arms_split_only_the_grounded_capacitance() {
+        let input = [
+            (1, 3, Branch { g: 1., c: FF }),
+            (2, 3, Branch { g: 3., c: FF }),
+            shunt(3, 8.),
+            shunt(1, 1.),
+            shunt(2, 1.),
+        ];
+        let r = verify(4, &input, &[1, 2], (1, 5, 3));
+        assert_eq!(r.edges, [shunt(1, 3.), shunt(2, 7.), resistor(1, 2, 0.75)]);
+        let many: Vec<_> = (1..=514).filter(|&i| i != 3).collect();
+        let sampled = reduce(515, &input, &many, Some(0), FMAX, RTOL, 1).unwrap();
+        assert_eq!(sampled.verification, Verification::Sampled16);
+        assert_eq!(sampled.edges, input);
+    }
+
+    #[test]
+    fn three_dimensional_mesh_with_interlayer_coupling() {
+        let mut input = Vec::new();
+        for i in 1..=27 {
+            input.push(shunt(i, 1.));
+            for stride in [1, 3, 9] {
+                if (i - 1) / stride % 3 != 0 {
+                    input.push(resistor(i - stride, i, 4.));
+                }
+            }
+        }
+        for i in [2, 4, 6, 8] {
+            input.push((
+                i,
+                28 - i,
+                Branch {
+                    g: 0.,
+                    c: 0.25 * FF,
+                },
+            ));
+        }
+        let r = verify(28, &input, &[5, 23], (8, 85, 77));
+        for edge in &input[81..] {
+            assert!(r.edges.contains(edge));
+        }
+    }
+
+    #[test]
+    fn sar_clock_tree_with_eight_loaded_taps() {
+        let mut input = vec![resistor(1, 17, 4.), resistor(17, 2, 4.)];
+        let ports: Vec<_> = std::iter::once(1).chain(9..=16).collect();
+        for i in 1..=17 {
+            input.push(shunt(
+                i,
+                if (9..=16).contains(&i) {
+                    2. + f64::from(i % 4)
+                } else {
+                    1.
+                },
+            ));
+            if (3..=16).contains(&i) {
+                input.push(resistor(i, 1 + (i - 1) / 2, 4.));
+            }
+        }
+        verify(18, &input, &ports, (3, 33, 29));
+    }
+}
