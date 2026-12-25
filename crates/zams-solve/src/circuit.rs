@@ -5587,7 +5587,15 @@ impl ReducedNewton {
         let modal = circuit.modal_rc.as_deref();
         // Certify the original RC stamps, including boundary coupling.
         let lump = circuit.reduced_newton && !matches!(modal, Some(ModalReduction::Lanczos { .. }));
-        Self::build_tangent_observed(circuit, workers, pattern, lump, shape, modal)
+        let mut plan = Self::build_tangent_observed(circuit, workers, pattern, lump, shape, modal)?;
+        if let (Some(ReducedPreset::Mx { reference_max_step }), None, Some(assembler)) =
+            (circuit.reduced_preset, modal, &mut plan.assembler)
+        {
+            if circuit.reduced_newton && !circuit.core.has_negative_capacitance {
+                assembler.enable_mx_lanczos(reference_max_step);
+            }
+        }
+        Ok(plan)
     }
 
     fn build_tangent(
@@ -8433,7 +8441,11 @@ impl Circuit {
                         .as_ref()
                         .and_then(|a| a.modal.as_deref())
                         .is_some_and(ModalPassiveBlock::active);
-                    if !reduced.dropped_caps.is_empty() || projected || reduced.uses_lanczos() {
+                    if !reduced.dropped_caps.is_empty()
+                        || projected
+                        || reduced.uses_lanczos()
+                        || reduced.assembler.as_ref().is_some_and(|a| a.projected(k))
+                    {
                         if let Ok(exact) =
                             ReducedNewton::build_tangent(self, w.workers, &w.matrix, false)
                         {
@@ -12565,6 +12577,14 @@ impl Circuit {
             profile.recovery = recovery;
             (profile.shape, (profile.lu_shape, profile.lu_updates)) = observed;
             profile.report(full_phases);
+            if let Some(line) = w
+                .reduced
+                .as_ref()
+                .and_then(|plan| plan.assembler.as_ref())
+                .and_then(|a| a.lanczos_profile())
+            {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
         }
         let mut timing = w.timing.clone();
         if let Some(native) = &w.native {

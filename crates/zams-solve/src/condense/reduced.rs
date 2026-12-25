@@ -1,6 +1,7 @@
 //! Reduced-domain Newton assembly. Only the passive interior must be
 //! invertible here: the passive boundary alone can legitimately float.
 
+use super::lanczos3d::{Band, LanczosSchur};
 use super::{
     finite_solution, gather_slots, take_prefix, DirtySlots, Kind, PhaseTimer, Plan,
     ReducePhaseStats, Refresh, Rook, RESIDUAL_TAU, VALUE_JOB,
@@ -910,6 +911,7 @@ pub struct ReducedDomainAssembler<const TIMED: bool = false> {
     passive: PassiveSchur<TIMED>,
     pub(in crate::circuit) modal: Option<Box<modal::ModalPassiveBlock>>,
     pub(in crate::circuit) lanczos: Option<Box<super::lanczos3d::LanczosBlock>>,
+    lanczos_setup: std::time::Duration,
     pattern: CscPattern,
     active: ActiveSlots,
     // RHS-only calls can move the passive LRU without changing this overlay.
@@ -1091,6 +1093,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
             passive,
             modal: None,
             lanczos: None,
+            lanczos_setup: std::time::Duration::ZERO,
             pattern: pattern.clone(),
             active: ActiveSlots {
                 head: vec![usize::MAX; nnz],
@@ -1199,6 +1202,67 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         self.assembled_k = Some(key);
         timer.record(&mut self.passive.stats.assemble_red_ns);
         Ok(())
+    }
+
+    pub(in crate::circuit) fn enable_mx_lanczos(&mut self, reference_max_step: f64) {
+        // The reference ceiling is four times the original print limit.
+        // Cover at least the mx 10 GHz knee on the imaginary axis. On
+        // the real axis include BE and trap down to a twentieth of the
+        // knee period. Outside that band use the exact Schur columns.
+        if self.passive.order.len() < 256
+            || !(reference_max_step > 0. && reference_max_step.is_finite())
+        {
+            return;
+        }
+        let knee = (2. / reference_max_step).max(1e10);
+        let band = Band {
+            k: 0.1 * knee..=40. * knee,
+            f_knee: knee,
+        };
+        let now = std::time::Instant::now();
+        for block in &mut self.passive.blocks {
+            block.lanczos = block
+                .project(band.clone(), self.passive.workers)
+                .map(Box::new);
+        }
+        self.lanczos_setup = now.elapsed();
+    }
+
+    pub(in crate::circuit) fn lanczos_profile(&self) -> Option<String> {
+        let (mut count, mut rows, mut rank, mut error, mut builds) = (0, 0, 0, 0_f64, 0);
+        for b in &self.passive.blocks {
+            if let Some(model) = &b.lanczos {
+                count += 1;
+                rows += b.range.len();
+                rank += model.rank();
+                error = error.max(model.relative);
+                builds += model.builds;
+            }
+        }
+        let time = self.lanczos_setup.as_secs_f64();
+        (count > 0).then(|| {
+            format!(
+                "profile lanczos_components={count} lanczos_rows={rows} lanczos_states={rank} \
+             lanczos_setup_s={time:.9} lanczos_relative={error:e} lanczos_block_builds={builds}"
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::circuit) fn lanczos_builds(&self) -> usize {
+        self.passive
+            .blocks
+            .iter()
+            .filter_map(|b| b.lanczos.as_ref())
+            .map(|m| m.builds)
+            .sum()
+    }
+
+    pub(in crate::circuit) fn projected(&self, k: f64) -> bool {
+        self.passive
+            .blocks
+            .iter()
+            .any(|b| b.lanczos.as_ref().is_some_and(|model| model.covers(k)))
     }
 
     // Fuse the block permutation with the full-to-passive gather. The
@@ -1375,6 +1439,7 @@ struct Block {
     sparse: Option<Box<CompiledInterior>>,
     // Hints only. Reducing the next RHS must not erase the expansion hint.
     refined: [bool; 3],
+    lanczos: Option<Box<LanczosSchur>>,
 }
 
 // In a quiet net, roundoff from LDL fill across coupling capacitors can
@@ -1651,6 +1716,62 @@ struct Built {
 }
 
 impl Block {
+    fn project(&self, band: Band, workers: usize) -> Option<LanczosSchur> {
+        let n = self.range.len();
+        if n < 256 || self.ib.is_empty() || self.ib.len() != self.bi.len() {
+            return None;
+        }
+        let compiled = self.sparse.as_ref()?;
+        compiled.spd.as_ref()?;
+        if !self
+            .ib
+            .iter()
+            .zip(&self.bi)
+            .all(|(a, b)| (a.i, a.j, a.g, a.c) == (b.i, b.j, b.g, b.c))
+        {
+            return None;
+        }
+        let ports: Vec<_> = self
+            .ib
+            .chunk_by(|a, b| a.i == b.i)
+            .map(|row| row[0].i)
+            .collect();
+        let p = ports.len();
+        if p > 16 || n < 128 * p || n.saturating_mul(p) > 512 * 1024 {
+            return None;
+        }
+        // Only this component's tap diagonals belong to its local pencil.
+        // Retain every physical shunt on ii and both halves of each tap.
+        let mut g = Matrix::new(n + p);
+        let mut c = Matrix::new(n + p);
+        for s in &self.ii {
+            if s.g != 0. {
+                g.add(s.i + p, s.j + p, s.g);
+            }
+            if s.c != 0. {
+                c.add(s.i + p, s.j + p, s.c);
+            }
+        }
+        for s in &self.ib {
+            let i = ports.binary_search(&s.i).ok()?;
+            for (a, v) in [(&mut g, s.g), (&mut c, s.c)] {
+                if v != 0. {
+                    a.add(i, i, -v);
+                    a.add(i, s.j + p, v);
+                    a.add(s.j + p, i, v);
+                }
+            }
+        }
+        let nets = compiled.origins.as_ref().map(|origins| {
+            origins
+                .ports
+                .iter()
+                .map(|port| ports.binary_search(port).unwrap_or(p))
+                .collect::<Vec<_>>()
+        });
+        LanczosSchur::new(&g, &c, ports, nets.as_deref(), band, workers).ok()
+    }
+
     fn rhs_transfers<'a>(
         &'a self,
         block: &'a Numeric,
@@ -1746,7 +1867,19 @@ impl Block {
         for stamp in self.ii.iter().chain(&self.bi).chain(&self.ib) {
             values.push(stamp.value(k)?);
         }
-        let factor = InteriorFactor::new(self, &mut values)?;
+        let grounded = self.lanczos.as_ref().is_some_and(|m| m.grounded(k));
+        let factor = InteriorFactor::new(self, &mut values, grounded)?;
+        if matches!(factor, InteriorFactor::Spd(_)) {
+            if let Some(corrections) = self.lanczos.as_mut().and_then(|b| b.correction(k)) {
+                return Ok(Built {
+                    numeric: Numeric {
+                        factor,
+                        values: values.into_boxed_slice(),
+                    },
+                    corrections,
+                });
+            }
+        }
         let mut corrections = Vec::new();
         let append = |corrections: &mut Vec<Entry>, j, x: &[f64]| {
             for (i, row) in groups(&self.bi, &values[self.bi_slots.clone()]) {
@@ -2048,7 +2181,7 @@ fn check_grounding<const SYMMETRIC: bool>(a: &Matrix) -> bool {
 }
 
 impl InteriorFactor {
-    fn new(block: &mut Block, values: &mut Vec<f64>) -> Result<Self> {
+    fn new(block: &mut Block, values: &mut Vec<f64>, grounded: bool) -> Result<Self> {
         let n = block.range.len();
         let ii = &values[..block.ii.len()];
         match n {
@@ -2079,7 +2212,8 @@ impl InteriorFactor {
                 if let Some((plan, ws)) = &mut compiled.spd {
                     // The SPD plan was bound only after checking both G and C
                     // against their transposes, including every off-diagonal.
-                    if plan.factor_into(ii, ws).is_ok() && check_grounding::<true>(&compiled.matrix)
+                    if plan.factor_into(ii, ws).is_ok()
+                        && (grounded || check_grounding::<true>(&compiled.matrix))
                     {
                         ws.pack(values);
                         if let Some(origins) = &compiled.origins {
@@ -2911,6 +3045,56 @@ mod tests {
             schur.cached_bytes,
             size_of::<(u64, System)>() + system.h.frozen_bytes() + numeric
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lanczos_net_lift_certifies_one_component_and_declines_bad_neighbors() -> Result<()> {
+        // Three independent, interleaved interiors share two ports.
+        // Each resistive net has one driver and cross-net coupling is
+        // purely capacitive. The second component has a negative shunt,
+        // the third has no DC path, even though G + k C is invertible.
+        const N: usize = MIN_CENTER_ROWS;
+        let mut g = Matrix::new(2 + 3 * N);
+        let mut c = Matrix::new(g.dim());
+        for bank in 0..3 {
+            for j in 0..N {
+                let i = 2 + 3 * j + bank;
+                let port = j % 2;
+                if bank != 2 {
+                    branch(&mut g, port, i, 0.01);
+                    g.add(i, i, 1e-12);
+                }
+                branch(&mut c, port, i, 0.5e-15);
+                c.add(i, i, if bank == 1 { -1e-15 } else { 1e-15 });
+                branch(&mut c, i, 2 + 3 * ((j + 1) % N) + bank, 0.2e-15);
+            }
+        }
+        let mut exact = PassiveSchur::new(g.clone(), c.clone(), 2, 1)?;
+        let mut test = PassiveSchur::new(g, c, 2, 4)?;
+        test.prepare_endpoint_origins();
+        let band = Band {
+            k: 1e9..=2e11,
+            f_knee: 1e10,
+        };
+        for (i, block) in test.blocks.iter_mut().enumerate() {
+            block.lanczos = block.project(band.clone(), 4).map(Box::new);
+            assert_eq!(block.lanczos.is_some(), i == 0);
+        }
+        for k in [5e8, 1e9, 1e10, 2e11, 3e11] {
+            let a = exact.h_red(k)?;
+            let b = test.h_red(k)?;
+            for i in 0..2 {
+                for j in 0..2 {
+                    if band.k.contains(&k) {
+                        assert!((a.get(i, j) - b.get(i, j)).abs() <= 1e-8 * a.get(i, j).abs());
+                    } else {
+                        assert_eq!(a.get(i, j).to_bits(), b.get(i, j).to_bits());
+                    }
+                }
+            }
+        }
+        assert_eq!(test.blocks[0].lanczos.as_ref().unwrap().builds, 3);
         Ok(())
     }
 

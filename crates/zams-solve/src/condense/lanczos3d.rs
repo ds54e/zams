@@ -1,4 +1,4 @@
-//! A zero-frequency block Lanczos RC macro for opt-in reduced Newton.
+//! A zero-frequency block Lanczos RC macro for reduced Newton.
 //!
 //! Use t = k / k_max and T = k_max C throughout. In the coordinates
 //! v_i = -X v_b + Q u, X = G_ii^-1 G_ib, the Galerkin pencil is
@@ -311,21 +311,109 @@ struct Projection {
     s0: Columns,
     ce: Columns,
     rounding: f64,
+    // Separate the static enclosure when the DC lift is a net indicator.
+    dc_error: Option<f64>,
     capacitive: bool,
 }
 
+// Sum the exact TwoSum residuals as well. The error in their accumulation
+// scales with the residuals, not the much larger cancelled tap conductances.
+fn compensated(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    let (mut sum, mut tail, mut scale, mut count) = (0., 0., 0., 0.);
+    for value in values {
+        let (next, low) = crate::linear::two_sum(sum, value);
+        sum = next;
+        tail += low;
+        scale += low.abs();
+        count += 1.;
+    }
+    let (total, low) = crate::linear::two_sum(sum, tail);
+    let slack = low.abs() + 2. * count * (scale * f64::EPSILON + f64::from_bits(1));
+    (total, slack)
+}
+
 impl Projection {
-    fn new(a: &Interior, gb: &Border, cb: &Border, times: &mut Timings) -> Result<Self> {
+    // When each resistive net touches at most one port, -X can be its
+    // exact 0/1 indicator P. Keep the actual assembled row sums, including
+    // shunts and rounding, in E = G_ib + G_ii P and S0 = [I;P]'G[I;P].
+    // This avoids a large, frequency-independent cancellation allowance
+    // on floating capacitor arrays. The measured E still enters all bounds.
+    fn net_lift(
+        a: &Interior,
+        gb: &Border,
+        ports: &[usize],
+    ) -> Result<(Columns, Columns, Columns, f64)> {
+        let n = a.g.dim();
+        let p = gb.ib.len();
+        if ports.len() != n
+            || ports.iter().enumerate().any(|(i, &port)| {
+                port > p || a.g.row(i).iter().any(|&(j, g)| g != 0. && ports[j] != port)
+            })
+            || (0..p).any(|j| {
+                gb.ib[j].iter().zip(ports).any(|(&g, &k)| g != 0. && j != k)
+                    || gb.bb[j].iter().enumerate().any(|(k, &g)| j != k && g != 0.)
+            })
+        {
+            return Err(error("inconsistent DC net partition"));
+        }
+        let mut x = vec![vec![0.; n]; p];
+        let mut e = vec![vec![0.; n]; p];
+        let mut s0 = vec![vec![0.; p]; p];
+        let mut slack = 0.;
+        for (i, &j) in ports.iter().enumerate() {
+            if j < p {
+                x[j][i] = -1.;
+                let (v, err) = compensated(
+                    std::iter::once(gb.ib[j][i]).chain(a.g.row(i).iter().map(|&(_, g)| g)),
+                );
+                e[j][i] = v;
+                slack += err;
+            }
+        }
+        for j in 0..p {
+            let (v, err) = compensated(
+                std::iter::once(gb.bb[j][j])
+                    .chain(gb.ib[j].iter().chain(&e[j]).copied().filter(|v| *v != 0.)),
+            );
+            s0[j][j] = v;
+            slack += err;
+        }
+        // Also certify the original DC Schur complement S0 - E'G^-1 E.
+        let margin = 2. * slack;
+        let floor = margin + (frob(&e) + margin).powi(2) / a.alpha;
+        if !floor.is_finite() || (0..p).any(|j| s0[j][j] < floor) {
+            return Err(error("unresolved DC net conductance"));
+        }
+        Ok((x, e, s0, margin))
+    }
+
+    fn new(
+        a: &Interior,
+        gb: &Border,
+        cb: &Border,
+        nets: Option<&[usize]>,
+        times: &mut Timings,
+    ) -> Result<Self> {
         let t = Instant::now();
         let p = gb.ib.len();
-        let x = a.factor.solve_panel(&gb.ib, a.workers)?;
+        let (x, dc) = if let Some(ports) = nets {
+            let (x, e, s0, err) = Self::net_lift(a, gb, ports)?;
+            (x, Some((e, s0, err)))
+        } else {
+            (a.factor.solve_panel(&gb.ib, a.workers)?, None)
+        };
         times.dc += t.elapsed();
         let t = Instant::now();
-        let e = columns(p, a.workers, |j| {
-            let mut e = gb.ib[j].clone();
-            axpy(&mut e, -1., &a.g.product(&x[j]));
-            Ok(e)
-        })?;
+        let (e, net_s0, dc_error) = if let Some((e, s0, err)) = dc {
+            (e, Some(s0), Some(err))
+        } else {
+            let e = columns(p, a.workers, |j| {
+                let mut e = gb.ib[j].clone();
+                axpy(&mut e, -1., &a.g.product(&x[j]));
+                Ok(e)
+            })?;
+            (e, None, None)
+        };
         let f = columns(p, a.workers, |j| {
             let mut f = cb.ib[j].clone();
             axpy(&mut f, -1., &a.c.product(&x[j]));
@@ -353,7 +441,10 @@ impl Projection {
                 scale * (b.bb[i][j] - feed) - inner[i][j]
             })
         };
-        let s0 = moment(gb, &e, 1.)?;
+        let s0 = match net_s0 {
+            Some(s) => s,
+            None => moment(gb, &e, 1.)?,
+        };
         let ce = moment(cb, &f, a.high)?;
         // Include the operands *before* cancellation of the DC feedthrough.
         // Account for both the tile sums and their ordered reduction.
@@ -365,8 +456,11 @@ impl Projection {
                 * ((width + 5) as f64 * max_row(m) * nx * nx
                     + additions.max(m.dim() as f64) * (frob(&b.bb) + nx * frob(&b.ib)))
         };
-        let rounding = product_error(a.g, gb)
-            + a.high * product_error(a.c, cb)
+        let rounding = if dc_error.is_some() {
+            0.
+        } else {
+            product_error(a.g, gb)
+        } + a.high * product_error(a.c, cb)
             + additions * f64::EPSILON * nx * (frob(&e) + frob(&f));
         times.moments += t.elapsed();
         let capacitive = gb.ib.iter().chain(&gb.bb).flatten().all(|&x| x == 0.);
@@ -377,6 +471,7 @@ impl Projection {
             s0,
             ce,
             rounding,
+            dc_error,
             capacitive,
         })
     }
@@ -1049,6 +1144,7 @@ struct Bounds {
     feed: f64,
     coupling: Columns,
     arithmetic: f64,
+    dc_error: Option<f64>,
     capacitive: bool,
     g_norm: f64,
 }
@@ -1089,7 +1185,7 @@ impl Bounds {
         } else {
             frob(&gram(&b.q[b.tail()..], &b.terminal, false, a.workers)?)
         };
-        let e = frob(&p.e);
+        let e = frob(&p.e) + p.dc_error.unwrap_or_default();
         let d = b.start_defect;
         let early = b.early2.sqrt();
         let root = a.alpha.sqrt();
@@ -1159,6 +1255,9 @@ impl Bounds {
             feed,
             coupling,
             arithmetic,
+            dc_error: p
+                .dc_error
+                .map(|dc| dc + (a.g.dim() + 8 * r + 32) as f64 * f64::EPSILON * frob(&p.s0)),
             capacitive: p.capacitive,
             g_norm,
         })
@@ -1167,6 +1266,8 @@ impl Bounds {
     fn rounding(&self, t: f64) -> f64 {
         if self.capacitive {
             t * self.arithmetic
+        } else if let Some(dc) = self.dc_error {
+            dc + t * self.arithmetic
         } else {
             self.arithmetic
         }
@@ -1374,7 +1475,26 @@ impl<'a> BandCheck<'a> {
                     *d += gain * x * x;
                 }
             }
-            norm(&diag)
+            let re = norm(&diag);
+            if self.b.dc_error.is_some() && lo > 0. {
+                // Im S(i w)/w decreases in PSD order. Its diagonal at
+                // hi bounds the whole interval even for nearly zero S0.
+                for (i, d) in diag.iter_mut().enumerate() {
+                    *d = self.p.ce[i][i];
+                }
+                for (&v, y) in self.m.lambda.iter().zip(&self.m.y) {
+                    let gain = hi * hi * v / (1. + (hi * v).powi(2));
+                    for (d, x) in diag.iter_mut().zip(y) {
+                        *d -= gain * x * x;
+                    }
+                }
+                for d in &mut diag {
+                    *d = d.max(0.);
+                }
+                re.max(lo * norm(&diag))
+            } else {
+                re
+            }
         } else {
             frob(&self.m.schur(
                 if self.b.capacitive { hi } else { lo },
@@ -1406,9 +1526,14 @@ impl<'a> BandCheck<'a> {
         let low = *band.k.start() / *band.k.end();
         let omega = std::f64::consts::TAU * band.f_knee / *band.k.end();
         let mut segments = vec![(low, low, false), (1., 1., false)];
+        // Continue dyadic coverage until the DC term resolves the last
+        // interval touching zero. Bound work for extreme stamp scales.
+        let dc = frob(&self.p.s0);
+        let ce = frob(&self.p.ce);
         for (min, mut hi, imag) in [(low, 1., false), (0., omega, true)] {
             loop {
-                let lo = if hi * self.b.spectral <= 0.5 {
+                let near_dc = !imag || self.b.dc_error.is_none() || hi * ce <= dc;
+                let lo = if hi * self.b.spectral <= 0.5 && near_dc {
                     min
                 } else {
                     (0.5 * hi).max(min)
@@ -1416,6 +1541,9 @@ impl<'a> BandCheck<'a> {
                 segments.push((lo, hi, imag));
                 if lo == min {
                     break;
+                }
+                if self.b.dc_error.is_some() && segments.len() > 96 {
+                    return Err(error("unresolved DC band"));
                 }
                 hi = lo;
             }
@@ -1540,6 +1668,7 @@ impl<'a> BlockLanczosModalRc<'a> {
             max_blocks,
             workers,
             None,
+            None,
         )
     }
 
@@ -1554,6 +1683,7 @@ impl<'a> BlockLanczosModalRc<'a> {
         max_blocks: usize,
         workers: usize,
         density: Option<(usize, usize)>,
+        nets: Option<&[usize]>,
     ) -> Result<Self> {
         let k_range = band.k.clone();
         let (low, high) = (*k_range.start(), *k_range.end());
@@ -1590,7 +1720,7 @@ impl<'a> BlockLanczosModalRc<'a> {
             workers,
         };
         times.cw = now.elapsed();
-        let p = Projection::new(&interior, g_ib, c_ib, &mut times)?;
+        let p = Projection::new(&interior, g_ib, c_ib, nets, &mut times)?;
         psd(p.s0.clone())?;
         let mut b = Basis {
             transient: density.is_some(),
@@ -1613,10 +1743,14 @@ impl<'a> BlockLanczosModalRc<'a> {
             } else {
                 Some(Panel::new(&interior, &b.terminal, &mut times)?)
             };
+            // The early predictor uses dynamic moments only. For the
+            // indicator lift the tiny static scale is often decisive.
+            // Audit the final basis once, including early deflation.
             if done
-                || next
-                    .as_ref()
-                    .is_some_and(|v| b.predictor.promising(&v.gram, tol))
+                || nets.is_none()
+                    && next
+                        .as_ref()
+                        .is_some_and(|v| b.predictor.promising(&v.gram, tol))
             {
                 let now = Instant::now();
                 let (modes, rotation) = Modes::new(&b, ports, workers)?;
@@ -1829,6 +1963,119 @@ impl<'a> BlockLanczosModalRc<'a> {
     }
 }
 
+/// Certified, diagonal modal pencil for one connected interior. The
+/// transient still needs physical endpoints, including for probes, history,
+/// LTE and restart. Keep the existing single-RHS LDL solves for those and
+/// replace the much wider panel of port solves on every new coefficient.
+pub(super) struct LanczosSchur {
+    ports: Vec<usize>,
+    band: RangeInclusive<f64>,
+    s0: Columns,
+    ce: Columns,
+    modes: Modes,
+    diagonal: Vec<(f64, f64)>,
+    uniform_spd: bool,
+    pub(super) relative: f64,
+    pub(super) builds: usize,
+}
+
+impl LanczosSchur {
+    pub(super) fn new(
+        g: &Matrix,
+        c: &Matrix,
+        ports: Vec<usize>,
+        nets: Option<&[usize]>,
+        band: Band,
+        workers: usize,
+    ) -> Result<Self> {
+        let p = ports.len();
+        let (gi, gb) = Border::split(g, p)?;
+        let (ci, cb) = Border::split(c, p)?;
+        let nnz = (g.nnz(), c.nnz());
+        let model = BlockLanczosModalRc::project(
+            &gi,
+            &ci,
+            &gb,
+            &cb,
+            band,
+            1e-6,
+            12,
+            workers,
+            Some(nnz),
+            nets,
+        )?;
+        // A uniform grounding proof can replace repeated connected
+        // component searches. The CW lower bound on G loses at most
+        // k times the Gershgorin deficit of C. Also budget rounding in
+        // each G + k C stamp. A weak gap retains the numeric check.
+        let high = model.interior.high;
+        let scale = max_row(&gi) + high * max_row(&ci);
+        let deficit = (0..ci.dim())
+            .map(|i| {
+                let (sum, slack) = compensated(ci.row(i).iter().map(|&(_, v)| v));
+                (slack - sum).max(0.)
+            })
+            .fold(0., f64::max);
+        let guard = crate::linear::schur_warning_threshold(gi.dim()) * scale
+            + 8. * gi.dim() as f64 * f64::from_bits(1);
+        let uniform_spd = model.interior.alpha > 2. * (guard + high * deficit);
+        let diagonal = (0..p).map(|i| (gb.bb[i][i], cb.bb[i][i])).collect();
+        Ok(Self {
+            ports,
+            band: model.band,
+            s0: model.p.s0,
+            ce: model.p.ce,
+            modes: model.modes,
+            diagonal,
+            uniform_spd,
+            relative: model.relative,
+            builds: 0,
+        })
+    }
+
+    pub(super) fn covers(&self, k: f64) -> bool {
+        self.band.contains(&k)
+    }
+
+    pub(super) fn grounded(&self, k: f64) -> bool {
+        self.uniform_spd && self.covers(k)
+    }
+
+    pub(super) fn rank(&self) -> usize {
+        self.modes.lambda.len()
+    }
+
+    // The global assembly owns every original bb stamp. Return only
+    // A_bi A_ii^-1 A_ib = diag(local taps) - S, in column order.
+    pub(super) fn correction(&mut self, k: f64) -> Option<Vec<(usize, usize, f64)>> {
+        if !self.band.contains(&k) {
+            return None;
+        }
+        let s = self
+            .modes
+            .schur(k / self.band.end(), &self.s0, &self.ce)
+            .ok()?;
+        let mut entries = Vec::with_capacity(self.ports.len().pow(2));
+        for (j, (&col, &(g, c))) in self.ports.iter().zip(&self.diagonal).enumerate() {
+            for (i, &row) in self.ports.iter().enumerate() {
+                let v = if i == j {
+                    g + k * c - s[i][j]
+                } else {
+                    -s[i][j]
+                };
+                if !v.is_finite() {
+                    return None;
+                }
+                if v != 0. {
+                    entries.push((row, col, v));
+                }
+            }
+        }
+        self.builds += 1;
+        Some(entries)
+    }
+}
+
 /// A fixed projection per partition. The transient stores *physical* Q and
 /// -flow at accepted endpoints. Apply [I, -X'; 0, U'Q'] to the actual stage
 /// RHS, so modal history has exactly the integrator's stencil, even for
@@ -1941,6 +2188,7 @@ impl LanczosBlock {
             order,
             workers,
             Some(nnz),
+            None,
         )?;
         let r = model.q.len();
         let mut basis = model.p.x;
@@ -2755,6 +3003,10 @@ mod tests {
     use crate::{Circuit, Config, Method, Simulator};
 
     fn cmos_mesh() -> Result<Circuit> {
+        cmos_mesh_contacts(false)
+    }
+
+    fn cmos_mesh_contacts(tap_capacitance: bool) -> Result<Circuit> {
         use std::fmt::Write;
         // A pair of inverters on opposite faces of a four-layer RC mesh.
         // Repeated contacts keep the observable rank low. Include lateral
@@ -2783,9 +3035,15 @@ Cg rx 0 5f
             }
             if i < PLANE {
                 writeln!(cards, "Rt{i} tx a{i} 1100").unwrap();
+                if tap_capacitance {
+                    writeln!(cards, "Ct{i} tx a{i} 0.05f").unwrap();
+                }
             }
             if i >= 3 * PLANE {
                 writeln!(cards, "Rr{i} rx a{i} 1500").unwrap();
+                if tap_capacitance {
+                    writeln!(cards, "Cr{i} rx a{i} 0.05f").unwrap();
+                }
             }
         }
         crate::parse_netlist(&cards)
@@ -2928,6 +3186,59 @@ Cg rx 0 5f
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mx_automatic_lanczos_cmos_mesh_matches_ax() -> Result<()> {
+        use crate::ReducedPreset;
+        let c = cmos_mesh_contacts(true)?;
+        let nodes = ["tx", "rx", "a129", "out"].map(|s| c.node(s).unwrap());
+        // Hold the time grid fixed to isolate the port approximation from
+        // the presets' different LTE policies. No diagnostic modal option.
+        let run = |preset, workers| -> Result<_> {
+            let mut deck = c.worker_clone()?;
+            deck.set_reduced_preset(Some(preset));
+            let mut sim = transient(deck, Method::SpiceTrap, workers, false)?;
+            let stop = 500e-12;
+            let mut trace = Vec::new();
+            let mut bits = Vec::new();
+            while sim.time < stop {
+                let (step, _) = sim.step(stop)?;
+                trace.push(nodes.map(|n| sim.x[n.0]));
+                bits.push(step.end.to_bits());
+                bits.extend(
+                    sim.x
+                        .iter()
+                        .chain(sim.accepted_charge())
+                        .map(|x| x.to_bits()),
+                );
+                bits.push(sim.trajectory_hash);
+            }
+            let w = sim.circuit.workspace.lock().unwrap();
+            let plan = w.reduced.as_ref().unwrap();
+            let assembler = plan.assembler.as_ref().unwrap();
+            assert_eq!(
+                assembler.lanczos_builds() > 0,
+                matches!(preset, ReducedPreset::Mx { .. })
+            );
+            assert_eq!(w.timing.condense_fallbacks, 0);
+            assert_eq!(w.reduced_recovery.exact_retry_succeeded, 0);
+            Ok((trace, bits))
+        };
+        let (reference, _) = run(ReducedPreset::Ax, 1)?;
+        assert!(reference.iter().any(|v| v[3] < 0.3));
+        assert!(reference.iter().any(|v| v[3] > 1.5));
+        let mx = ReducedPreset::Mx {
+            reference_max_step: 16e-12,
+        };
+        let (actual, serial) = run(mx, 1)?;
+        assert_eq!(reference.len(), actual.len());
+        for (x, y) in reference.iter().flatten().zip(actual.iter().flatten()) {
+            assert!((x - y).abs() < 1e-7, "ax {x} vs mx {y}");
+        }
+        let (_, parallel) = run(mx, 4)?;
+        assert!(serial == parallel, "mx changed with worker count");
         Ok(())
     }
 
