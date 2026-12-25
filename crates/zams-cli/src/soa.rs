@@ -333,7 +333,9 @@ fn evaluate<'a>(
     // before reporting peaks, then replay from the same initial state.
     if !resistances.is_empty() {
         let initial = sim.snapshot()?;
-        resistances.advance(&mut sim, stop)?;
+        resistances
+            .advance(&mut sim, stop)
+            .map_err(crate::outcome::execution)?;
         sim.restore(&initial)?;
     }
     let peaks = sim

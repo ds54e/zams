@@ -85,6 +85,43 @@ C1 out 0 1n
     })
 }
 
+fn check_settled_pdn(volts: u32, capacitance: &str) -> Result<()> {
+    isolated(&[], || {
+        fs::write(
+            "d.sp",
+            format!(
+                "DC supply
+V1 in 0 DC {volts} AC 1
+R1 in a 10m
+L1 a out 1n
+C1 out 0 {capacitance}
+RL out 0 100
+.tran 10n 50u
+.ac lin 1 1k 1k
+.end
+"
+            ),
+        )?;
+        actimes("50u", &[])?;
+        let report = outcome::report();
+        assert_eq!(report.exit, Exit::Ok);
+        let result = &report.fields["actimes"];
+        assert!(result.contains(r#""di":0e0,"#), "{result}");
+        assert!(result.contains(r#""ac":{"columns""#), "{result}");
+        Ok(())
+    })
+}
+
+#[test]
+fn actimes_ignores_pdn_roundoff_in_current_growth() -> Result<()> {
+    check_settled_pdn(1, "10u")
+}
+
+#[test]
+fn actimes_ignores_pdn_roundoff_above_one_pa_in_recapture() -> Result<()> {
+    check_settled_pdn(12, "100u")
+}
+
 #[test]
 fn actimes_rejects_csv_before_opening_the_deck() -> Result<()> {
     isolated(&[], || {
@@ -111,6 +148,45 @@ fn study_report(mode: &str, plan: &str) -> Result<outcome::Outcome> {
     let status = study::run(&[mode.into(), "plan.json".into()])?;
     assert_eq!(status, ExitCode::SUCCESS);
     Ok(std::mem::take(&mut *outcome::report()))
+}
+
+#[test]
+fn study_classifies_resistance_failure_during_assertion_transient() -> Result<()> {
+    isolated(&[], || {
+        // The resistor is valid at DC and turns negative during the assertion.
+        fs::write(
+            "d.sp",
+            "assertion transient
+.param code=0
+Vbl q 0 {code}
+Vqb qb 0 0.25
+Vctrl ctrl 0 PWL(0 1 1n -1)
+Rbad q 0 r='1k*v(ctrl)'
+.tran 1n 2n
+.assert v(q) max=2
+.end
+",
+        )?;
+        let Err(err) = study_report(
+            "trim",
+            r#"{"deck":"d.sp","analysis":"op","probe":"v(q)",
+            "code_param":"code","code_min":0,"code_max":2,"target":1,"tol":0}"#,
+        ) else {
+            panic!("trim accepted negative resistance");
+        };
+        assert_eq!(outcome::classify(err.as_ref()), Exit::Exec);
+        assert!(err.to_string().contains("rbad: behavioral resistance"));
+
+        let mc = study_report(
+            "sram",
+            r#"{"vdd":1,"runs":2,"write":{
+            "deck":"d.sp","sweep_source":"Vbl","probe_q":"v(q)","probe_qb":"v(qb)"}}"#,
+        )?;
+        assert_eq!(mc.exit, Exit::Fail);
+        let y = &mc.fields["sram_yield"];
+        assert!(y.contains(r#""passed":0,"failed":2,"unresolved":2"#), "{y}");
+        Ok(())
+    })
 }
 
 #[test]

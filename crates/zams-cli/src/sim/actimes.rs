@@ -169,6 +169,25 @@ fn class_maxima(branches: &BTreeSet<usize>, values: impl Iterator<Item = f64>) -
     (v, i)
 }
 
+// A small branch current can be the difference of large KCL terms. Sum
+// their magnitudes before cancellation, only at rows fed by a branch.
+fn max_kcl_flow(sim: &Simulator, branches: &BTreeSet<usize>, h: f64) -> Result<f64> {
+    if branches.is_empty() {
+        return Ok(0.);
+    }
+    let (g, c) = sim.circuit.jacobians(sim.time, &sim.x)?;
+    let flow = |row: &[(usize, f64)]| row.iter().map(|&(j, a)| (a * sim.x[j]).abs()).sum::<f64>();
+    let terminals = (0..g.dim()).filter(|&i| {
+        !branches.contains(&i)
+            && g.row(i)
+                .iter()
+                .any(|&(j, a)| a != 0. && branches.contains(&j))
+    });
+    Ok(max_abs(
+        terminals.map(|i| flow(g.row(i)) + flow(c.row(i)) / h),
+    ))
+}
+
 fn settlement(
     sim: &Simulator,
     branches: &BTreeSet<usize>,
@@ -184,10 +203,23 @@ fn settlement(
         Some(dc) => split(&dc, &sim.x),
         None => (f64::INFINITY, f64::INFINITY),
     };
+    let points = history.points.as_slice();
+    let h1 = match points {
+        [.., (t1, _), (t2, _)] => t2 - t1,
+        _ => window, // No accepted step yet at t = 0.
+    };
+    let (max_v, max_i) = class_maxima(branches, sim.x.iter().copied());
+    let roundoff = |peak: f64| {
+        if peak.is_finite() {
+            64. * f64::EPSILON * peak
+        } else {
+            0.
+        }
+    };
+    let current_floor = roundoff(max_i.max(max_kcl_flow(sim, branches, h1)?));
     let mut g2_growth = 0.;
-    if let [earlier @ .., (t1, x1), (t2, x2)] = history.points.as_slice() {
+    if let [earlier @ .., (t1, x1), (t2, x2)] = points {
         let (sv, si) = split(x2, x1);
-        let h1 = t2 - t1;
         // Project both rates over at least one print interval. A forced
         // landing can be arbitrarily shorter than the normal step.
         let scale = (window / h1).max(1.);
@@ -195,12 +227,10 @@ fn settlement(
         di = max_abs([di, si * scale].into_iter());
         if let [(t0, x0)] = earlier {
             let (pv, pi) = split(x1, x0);
-            let (max_v, max_i) = class_maxima(branches, x2.iter().copied());
             let h0 = t1 - t0;
-            // Estimate h * Re(s) from consecutive drift rates. Ignore roundoff
-            // only in the ratio, keeping both projected changes for recapture.
-            let growth = |previous: f64, current: f64, peak: f64, tol: f64| {
-                if current <= 64. * f64::EPSILON * peak || current * scale <= 1e-3 * tol {
+            // Estimate h * Re(s) from consecutive drift rates.
+            let growth = |previous: f64, current: f64, floor: f64, tol: f64| {
+                if current <= floor || current * scale <= 1e-3 * tol {
                     return 0.;
                 }
                 if previous == 0. {
@@ -209,8 +239,8 @@ fn settlement(
                 let log_ratio = current.ln() - h1.ln() - (previous.ln() - h0.ln());
                 log_ratio.max(0.) * (2. * h1 / (h0 + h1))
             };
-            let voltage_growth = growth(pv, sv, max_v, DV_RECAPTURE_TOL);
-            let current_growth = growth(pi, si, max_i, DI_RECAPTURE_TOL);
+            let voltage_growth = growth(pv, sv, roundoff(max_v), DV_RECAPTURE_TOL);
+            let current_growth = growth(pi, si, current_floor, DI_RECAPTURE_TOL);
             g2_growth = voltage_growth.max(current_growth);
             if h1 < window {
                 // A tiny step can round away the entire change. Also
@@ -221,6 +251,10 @@ fn settlement(
                 di = max_abs([di, i * scale].into_iter());
             }
         }
+    }
+    // Test the full projected drift so a short landing cannot hide a ramp.
+    if di <= current_floor {
+        di = 0.;
     }
     Ok(ActimesSettlement {
         dv,

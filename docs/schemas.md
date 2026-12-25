@@ -190,7 +190,8 @@ counts total, passed, failed and saturated corners and gives `worst_abs_error`.
 Only the selected code at each corner runs the deck's `.assert` and
 `.biaschk` checks, using the original transient sources. The check's
 `point` is the zero-based corner index. A violated assertion or missed
-tolerance exits 1, invalid input exits 3 and a failed operating point exits 4.
+tolerance exits 1. Invalid input exits 3. A solve failure at the operating
+point or during the assertion transient exits 4.
 
 ## PVT waveform equivalence
 
@@ -360,8 +361,14 @@ Each snapshot contains `time_s`, `reason_code` and two result fields.
 
 Settlement requires finite values with `dv` at most 1 nV, `di` at most
 1 pA, `equilibrium_distance` at most 1e-6 and `g2_growth` at most 0.5.
+Both change limits include drift projected over the print interval.
 The growth estimate ignores roundoff separately for voltage and current.
-The change limits still apply to drift projected over the print interval.
+Zams reports `di` as zero at or below the current roundoff floor of
+`64 × ε × max(I_peak, I_KCL)`. Here `ε` is double-precision machine epsilon
+and `I_peak` is the largest absolute branch current at the snapshot.
+`I_KCL` is the largest sum of absolute current terms at a branch terminal,
+including charge terms divided by the last step size (the print interval
+at time zero).
 
 Malformed lists, unsupported options and `-o FILE.csv` exit 2. Invalid
 ordering or range exits 3 (`ACTIMES_INVALID_RANGE`). Any unsettled
