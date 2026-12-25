@@ -45,11 +45,13 @@ class MarchTests(unittest.TestCase):
 
     def test_explicit_simd(self):
         with mock.patch.object(builder.platform, "machine", return_value="x86_64"):
-            for extra in ([], ["--simd"]):
+            for extra in ([], ["--simd"], ["--no-simd"]):
                 args = builder.parse_args(["--march", "x86-64", *extra, "bundle", "model.osdi"])
                 flags = builder.compiler_flags(args.march, simd=args.simd)
-                self.assertEqual("-DBSIM4_ENABLE_SIMD" in flags, bool(extra))
+                self.assertEqual("-DBSIM4_ENABLE_SIMD" in flags, "--no-simd" not in extra)
+                self.assertEqual("-DBSIM4_AX_SCALAR" in flags, "--no-simd" in extra)
                 self.assertIn("-march=x86-64", flags)
+                self.assertIn("-mno-popcnt", flags)
                 self.assertIn("-ffp-contract=off", flags)
         with mock.patch.object(builder.platform, "machine", return_value="aarch64"):
             with mock.patch("sys.stderr"), self.assertRaises(SystemExit):

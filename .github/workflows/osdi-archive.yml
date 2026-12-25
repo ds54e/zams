@@ -74,7 +74,8 @@ jobs:
       - name: Test compiler flags and the offline packager
         run: |
           python3 -m unittest crates/zams-osdi/pdk/test_bsim4_ecl.py \
-            scripts/tests/test_build_osdi_archive.py scripts/tests/test_check_glibc_max.py \
+            scripts/test_build_osdi_archive.py scripts/tests/test_build_osdi_archive.py \
+            scripts/tests/test_check_glibc_max.py \
             scripts/tests/test_sign_osdi_manifest.py
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -121,6 +122,7 @@ jobs:
         shell: bash
         env:
           MACHINE: ${{ matrix.machine }}
+          MARCH: ${{ matrix.march }}
         run: |
           set -euo pipefail
           test "linux-$(uname -m)" = "$TARGET"
@@ -128,29 +130,10 @@ jobs:
             header=$(LC_ALL=C readelf -h "staged/$model.osdi")
             grep -Eq 'Type: +DYN ' <<< "$header"
             grep -Eq "Machine: +$MACHINE$" <<< "$header"
-            # Inspect instruction boundaries only. On x86-64 VEX/EVEX prefixes
-            # cover AVX through AVX-512, including scalar vfmadd and ymm/zmm ops.
-            LC_ALL=C objdump -d -w "staged/$model.osdi" | awk -v model="$model" -v target="$TARGET" '
-              /^[[:space:]]*[[:xdigit:]]+:/ {
-                seen = 1
-                if (target == "linux-x86_64") {
-                  # Skip optional segment and address-size prefixes.
-                  i = 2
-                  while ($i ~ /^(26|2e|36|3e|64|65|67)$/) i++
-                  if ($i !~ /^(c4|c5|62)$/) next
-                } else {
-                  # Armv8-A has no SVE vector or predicate registers.
-                  sub(/<.*/, "")
-                  if ($0 !~ /[^[:alnum:]_][zp][0-9]+([^[:alnum:]_]|$)/) next
-                }
-                if (!bad) print model ".osdi exceeds the " target " baseline: " $0 > "/dev/stderr"
-                bad = 1
-              }
-              END {
-                if (!seen) print model ".osdi has no disassembly" > "/dev/stderr"
-                exit (!seen || bad)
-              }'
           done
+          # Only the private BSIM4 kernels may exceed the x86-64 baseline.
+          python3 crates/zams-osdi/pdk/check_osdi_isa.py --march "$MARCH" \
+            --bsim4 staged/bsim4_ecl.osdi staged/psp103.osdi staged/bsim3v3.osdi
       - name: Smoke test local archive serialization
         shell: bash
         run: &package |

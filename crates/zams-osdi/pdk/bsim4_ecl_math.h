@@ -39,7 +39,7 @@ static inline double det_double(uint64_t u) {
 #define D_ALL(m) (m)
 #define D_BLEND(m,y,n) ((m) ? (y) : (n))
 #elif DET_WIDTH == 4
-#define D_FN(f) zams_det_##f##_f64x4
+#define D_FN(f) zams_det_##f##_avx2
 #define D_TARGET __attribute__((target("avx2")))
 #define D_V __m256d
 #define D_I __m256i
@@ -58,7 +58,7 @@ static inline double det_double(uint64_t u) {
 #define D_ALL(m) (D_ANY(m)==15)
 #define D_BLEND(m,y,n) _mm256_blendv_pd(n,y,m)
 #elif DET_WIDTH == 8
-#define D_FN(f) zams_det_##f##_f64x8
+#define D_FN(f) zams_det_##f##_avx512
 #define D_TARGET __attribute__((target("avx512f")))
 #define D_V __m512d
 #define D_I __m512i

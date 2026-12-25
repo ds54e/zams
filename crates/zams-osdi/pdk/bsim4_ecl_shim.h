@@ -8,8 +8,8 @@
 #include <math.h>
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(_MSC_VER) && !defined(BSIM4_AX_SCALAR) && \
     (defined(__AVX2__) || defined(__AVX512F__) || defined(BSIM4_ENABLE_SIMD))
-// target("avx2") and target("avx512f") emit those instructions even in
-// an otherwise baseline object. Gate the definitions as well as dispatch.
+// The target attributes apply only to the private packed math and AX
+// functions. The dispatch and scalar fallback keep the translation unit ISA.
 #include <immintrin.h>
 #define BSIM4_AX_SIMD 1
 #endif

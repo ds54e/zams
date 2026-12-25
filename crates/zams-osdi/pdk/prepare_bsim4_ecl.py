@@ -5,7 +5,8 @@
     python3 crates/zams-osdi/pdk/prepare_bsim4_ecl.py "$ZAMS_OSDI_DIR" target/bsim4_ecl.osdi
 
 Requires the pinned osdi.h and tarballs/ngspice-47.tar.gz, Python 3.9+
-and either a C11 compiler with an ELF linker or an x64 MSVC developer prompt. Load bsim4_ecl for quasi-static
+and either a C11 compiler with an ELF linker or an x64 MSVC developer prompt.
+Portable Linux x86-64 builds also require GNU objdump and as. Load bsim4_ecl for quasi-static
 level 54/14 MOS cards. VERSION=4.5 enables legacy access noise for SKY130.
 TNOIMOD=2 exports the coherent pair as noise opvars. NQS is unsupported. See bsim4_ecl.sha256 for
 the individual ECL-2.0 inputs. Generated objects contain Berkeley code.
@@ -18,6 +19,7 @@ from pathlib import Path
 import platform
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -1508,7 +1510,7 @@ def march_choices():
     return ()
 
 
-def compiler_flags(march, *, simd=False):
+def compiler_flags(march, *, simd=None):
     choices = march_choices()
     if march is not None and march not in choices:
         raise ValueError(f"unsupported --march {march} for this target")
@@ -1518,20 +1520,28 @@ def compiler_flags(march, *, simd=False):
         return ["/fp:precise"]
     flags = []
     if "x86-64" in choices:
-        flags = [f"-march={march or host_march()}", "-fno-trapping-math"]
-        # v3 and v4 define __AVX2__. Explicit dispatch also works with a
-        # baseline translation unit or a native build on an older CPU.
-        if simd or march == "native":
-            flags.append("-DBSIM4_ENABLE_SIMD")
+        cpu = march or host_march()
+        flags = [f"-march={cpu}", "-fno-trapping-math"]
+        # Only the two target attributes raise the ISA of a portable build.
+        # GCC otherwise derives POPCNT from AVX2 in the lane compaction loop.
+        if cpu == "x86-64":
+            flags.append("-mno-popcnt")
+        flags.append("-DBSIM4_AX_SCALAR" if simd is False else "-DBSIM4_ENABLE_SIMD")
     elif march:
         flags = [f"-march={march}"]
     # Keep the Berkeley multiply and add roundings separate even with FMA available.
     return [*flags, "-ffp-contract=off"]
 
 
-def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *,
-          march=None, simd=False, rust_taylor_path=None):
+def build(root, output, tmp, optimize=None, *, march=None, simd=None, rust_taylor_path=None):
     flags = compiler_flags(march, simd=simd)
+    portable = "-march=x86-64" in flags and platform.system() == "Linux"
+    if optimize is None:
+        # All sources form one translation unit. LTO partitions rename private
+        # functions (.lto_priv.N), obscuring the exact ISA boundaries below.
+        optimize = ["-O3", "-fno-math-errno"]
+        if not portable:
+            optimize.append("-flto")
     (tmp / "osdi.h").write_bytes(checked((root / "osdi.h").read_bytes(), ABI))
     src = sources(root)
     # Keep setup and all physical equations. Replace simulator job lookup,
@@ -1608,15 +1618,20 @@ def build(root, output, tmp, optimize=("-O3", "-fno-math-errno", "-flto"), *,
                    *linker, "-fPIC", "-I", tmp,
                    source, "-lm", "-o", tmp / "model.osdi"]
     subprocess.run(command, cwd=tmp, check=True)
+    if portable:
+        # Inspect the linked image before replacing a working library.
+        mode = [] if simd is False else ["--bsim4"]
+        subprocess.run([sys.executable, "-I", HERE / "check_osdi_isa.py", "--march", "x86-64",
+                        *mode, tmp / "model.osdi"], check=True)
     (tmp / "model.osdi").replace(output)
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--march", choices=march_choices(),
-                        help="target CPU (x86-64 alone builds the scalar archive, v3/v4/native include AX SIMD)")
-    parser.add_argument("--simd", action="store_true",
-                        help="include runtime-dispatched AVX2/AVX-512 AX kernels even with --march x86-64")
+                        help="baseline CPU (x86-64 includes runtime-dispatched AVX2 and AVX-512F+VL)")
+    parser.add_argument("--simd", action=argparse.BooleanOptionalAction,
+                        help="dispatch AX kernels at runtime (default on x86-64, --no-simd for the scalar oracle)")
     parser.add_argument("bundle", nargs="?", type=Path, default=os.getenv("ZAMS_OSDI_DIR"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--rust-taylor", type=Path, help="also regenerate src/arena/mx_layout.rs")

@@ -1429,15 +1429,23 @@ static void ax_current1(AxLane *lane,const double *iv) {
 #include "bsim4_ecl_ax.h"
 #define AX_WIDTH 8
 #include "bsim4_ecl_ax.h"
+
+// The eight-lane path calls AVX2 for short tails. GCC 15 can also emit
+// narrow EVEX inserts (AVX-512VL) even with just target("avx512f").
+static const AxKernel *ax_select_kernel(bool avx2,bool avx512f,bool avx512vl) {
+    static const AxKernel four={ax_channel_avx2,4}, eight={ax_channel_avx512,8};
+    if (!avx2) return NULL;
+    return avx512f && avx512vl ? &eight : &four;
+}
 #endif
 
 static const AxKernel *ax_kernel(void) {
 #ifdef BSIM4_AX_SIMD
-    static const AxKernel four={ax_channel4,4}, eight={ax_channel8,8};
-    if (__builtin_cpu_supports("avx2"))
-        return __builtin_cpu_supports("avx512f") ? &eight : &four;
-#endif
+    return ax_select_kernel(__builtin_cpu_supports("avx2"),__builtin_cpu_supports("avx512f"),
+                            __builtin_cpu_supports("avx512vl"));
+#else
     return NULL;
+#endif
 }
 
 // Stage only through the limiter and bypass decision. This is the same
