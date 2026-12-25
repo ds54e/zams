@@ -384,6 +384,12 @@ pub(crate) fn spice_spelling(name: &str) -> String {
     name.replace("%2e", ".").replace("%25", "%")
 }
 
+// Topology edits must protect every possible match of a printed spelling,
+// including ambiguous names. Most terminals have no escaped components.
+pub(crate) fn protected_node(names: &std::collections::HashSet<&str>, node: &str) -> bool {
+    names.contains(node) || (node.contains('%') && names.contains(spice_spelling(node).as_str()))
+}
+
 // A literal dot can occur in any component, including an instance name.
 // Canonical paths take precedence. Only use a printed spelling if it
 // identifies one path and no exact match exists anywhere in the deck.

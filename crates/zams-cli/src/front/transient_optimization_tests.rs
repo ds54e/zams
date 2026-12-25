@@ -304,6 +304,31 @@ X1 in 0 cap_mim w={1+1} m=2
 X2 in 0 cap_mim w=2 m=3";
 
 #[test]
+fn mim_protection_respects_component_boundaries_and_printed_paths() -> Result<()> {
+    use crate::deck::Probe;
+    for (instance, canonical) in [("x1", "x1"), ("x.1", "x%2e1"), ("x%1", "x%251")] {
+        let src = CAPS.replace("X1 ", &format!("{instance} "));
+        let nearby = [
+            Probe::Voltage(format!("{canonical}-aux")),
+            Probe::Voltage(format!("{instance}0.a")),
+            Probe::Current("x10.cunit".into()),
+        ];
+        assert_eq!(point(&src, &nearby, false)?.1.caps, 1);
+        for observed in [
+            Probe::Voltage(canonical.into()),
+            Probe::Voltage(format!("{canonical}.a")),
+            Probe::Voltage(format!("{instance}.a")),
+            Probe::Current(format!("{instance}.cunit")),
+        ] {
+            let mut probes = nearby.to_vec();
+            probes.push(observed);
+            assert_eq!(point(&src, &probes, false)?.1.caps, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn static_merge_mim_comma_ground_is_not_a_series_junction() -> Result<()> {
     let src = ".subckt cap_mim p n
 R1 0, p 1000
@@ -469,6 +494,28 @@ fn floating_cap_prune_preserves_declared_and_measured_nodes() -> Result<()> {
 }
 
 #[test]
+fn protected_nodes_match_escaped_and_printed_names_in_pruning_and_ticer() -> Result<()> {
+    use crate::deck::Probe;
+    let src = "V1 in 0 1
+.subckt cell p n
+R1 p tap.x 10
+R2 tap.x n 10
+C1 p side%v 1f
+.ends
+X1 in out cell
+Cload out 0 1p";
+    let (_, unobserved) = point(src, &[], true)?;
+    assert_eq!((unobserved.floating_stubs, unobserved.eliminated), (1, 1));
+    for (tap, side) in [("tap.x", "side%v"), ("tap%2ex", "side%25v")] {
+        let probes = [tap, side].map(|n| Probe::Voltage(format!("x1.{n}")));
+        let (deck, observed) = point(src, &probes, true)?;
+        assert_eq!((observed.floating_stubs, observed.eliminated), (0, 0));
+        assert_eq!(deck.elements().len(), 5);
+    }
+    Ok(())
+}
+
+#[test]
 fn inline_ticer_uses_merged_caps_and_omits_pruned_stubs() -> Result<()> {
     let src = "V1 in 0 1
 R1 in a 10
@@ -487,6 +534,113 @@ C3 out dangling 1p";
     assert!(!net.contains("dangling"));
     let cap = net.lines().find(|line| line.starts_with('C')).unwrap();
     assert!((mim_branch(cap).unwrap().3 - 3e-12).abs() < 1e-26);
+    Ok(())
+}
+
+fn assert_same_layout(a: &SpiceDeck, b: &SpiceDeck) {
+    assert!(a.same_non_element_state(b));
+    assert_eq!(a.instance_cells, b.instance_cells);
+    assert_eq!(a.elements().len(), b.elements().len());
+    for (x, y) in a.elements().iter().zip(b.elements()) {
+        assert_eq!(x.name, y.name);
+        assert_eq!(x.kind, y.kind);
+        assert_eq!(x.nodes, y.nodes);
+        assert_eq!(x.args, y.args);
+        assert_eq!(x.multiplier.to_bits(), y.multiplier.to_bits());
+        assert_eq!(x.location, y.location);
+    }
+}
+
+#[test]
+fn sharing_leaf_definitions_preserves_private_names_pins_values_and_origins() -> Result<()> {
+    let mut layout = BoundLayout::default();
+    let mut lines = Vec::new();
+    for i in 0..257 {
+        let id = format!("__zams_instance_{i}");
+        layout.paths.insert(id.clone(), format!("x{i}"));
+        let pins = if i == 1 { "n p" } else { "p n" };
+        let cap = if i == 2 { "2.5p" } else { "1.25p" };
+        let factor = if i == 4 { " m=2" } else { "" };
+        for text in [
+            format!("x{i} a{i} b{i} {id}{factor}"),
+            format!(".subckt {id} {pins}"),
+            "r1 p tap 50".into(),
+            format!("c1 tap n {cap}"),
+            format!(".ends {id}"),
+        ] {
+            let source = (i == 3 && text.starts_with('c')).then(|| SourceLine {
+                file: Path::new("other.sp").into(),
+                line: 9,
+            });
+            lines.push(SpiceLine { text, source });
+        }
+    }
+    let full = parse_spice_lines(lines.clone())?;
+    let shared = layout.parse_layout(lines, |lines| {
+        let definitions = lines
+            .iter()
+            .filter(|l| l.text.starts_with(".subckt "))
+            .count();
+        assert_eq!(definitions, 5);
+        Ok(parse_spice_lines(lines)?)
+    })?;
+    assert_same_layout(&full, &shared);
+    Ok(())
+}
+
+#[test]
+fn large_inline_reduction_matches_serial_with_and_without_elimination() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("parallel.sp");
+    let mut text = String::from("RC\nV1 in 0 1\nR1 in tap 10\nR2 tap out 10\nC1 out 0 2p\n");
+    for i in 0..PARALLEL_LAYOUT_MIN {
+        writeln!(text, "Rload{i} in 0 1e4")?;
+    }
+    // The coupling is replaced by two shunts at the same original line.
+    // Check their order and scope even if the tentative parse is discarded.
+    text.push_str(
+        ".model nch nmos level=1
+.subckt bank p
+Ma a p 0 0 nch l=150n
+Mb b p 0 0 nch l=150n
+Ca a 0 10p
+Cb b 0 10p
+Cedge a b 1f
+.ends
+X1 in bank
+",
+    );
+    text.push_str(".tran 1n 10n\n.end\n");
+    std::fs::write(&path, text)?;
+    let cards = Cards::load_for_analysis(&path, false, Some("tran"), false, None)?;
+    let bind = |workers, probes: &[crate::deck::Probe]| -> Result<_> {
+        let mut template = Template::new(&cards, 0)?;
+        let mut opts = TransientOptions::new(true, Some(1e9), workers, None);
+        opts.enable_mx_lumping(true, false);
+        opts.protect_outputs(probes, false);
+        template.enable_optimizations(opts)?;
+        let deck = template.elaborate(0, &mut cards.inputs.clone())?.0;
+        Ok((deck, template.take_optimizations(0)?))
+    };
+    let mut probes = vec![crate::deck::Probe::Voltage("out".into())];
+    for eliminated in [1, 0] {
+        let (serial, a) = bind(1, &probes)?;
+        let (parallel, b) = bind(4, &probes)?;
+        assert_eq!((a.eliminated, b.eliminated), (eliminated, eliminated));
+        assert_eq!((a.lumped_caps, b.lumped_caps), (1, 1));
+        assert_eq!(a.branches, b.branches);
+        if eliminated == 0 {
+            assert!(a.network.is_none() && b.network.is_none());
+            assert_eq!(serial.elements().len(), PARALLEL_LAYOUT_MIN + 10);
+        } else {
+            assert!(a.network.unwrap().same_stamps(&b.network.unwrap()));
+            assert_eq!(serial.elements().len(), 5);
+        }
+        assert_same_layout(&serial, &parallel);
+        // Protecting the sole interior node forces TICER to keep the
+        // original deck, including every individual resistor.
+        probes.push(crate::deck::Probe::Voltage("tap".into()));
+    }
     Ok(())
 }
 
@@ -600,6 +754,51 @@ fn static_merge_sky130_resolved_bin_and_copies() -> Result<()> {
 }
 
 #[test]
+fn sibling_mos_replay_keeps_caller_values_and_private_folding_keys() -> Result<()> {
+    // Both banks call the same lexical leaf with identical arguments.
+    // Its W is inherited from the bank. The unused tag still distinguishes
+    // otherwise identical devices for folding after model hoisting.
+    let src = ".subckt sky130_leaf d g s b tag=0
+M1 d g s b nch w={width} l=1u
+.model nch.1 nmos level=54 lmin=0 lmax=2u wmin=0 wmax=4u
+.ends
+.subckt bank d g width=1u
+X1 d g 0 0 sky130_leaf tag=1
+X2 d g 0 0 sky130_leaf tag=1
+X3 d g 0 0 sky130_leaf tag=2
+.ends
+Xleft a gate bank width=1u
+Xright b gate bank width=2u";
+    let (deck, stats) = point(src, &[], false)?;
+    assert_eq!(stats.mos, 2);
+    let elements = deck.elements();
+    assert_eq!(elements.len(), 4);
+    for (i, element) in elements.iter().enumerate() {
+        let (bank, width) = if i < 2 {
+            ("xleft", 1e-6_f64)
+        } else {
+            ("xright", 2e-6_f64)
+        };
+        assert_eq!(
+            element.name,
+            format!("{bank}.x{}.m1", if i % 2 == 0 { 1 } else { 3 })
+        );
+        let param = |name| {
+            element.args[1..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find(|kv| kv[0] == name)
+                .map(|kv| crate::expr::scalar(&kv[1]))
+                .transpose()
+        };
+        assert_eq!(param("w")?.unwrap().to_bits(), width.to_bits());
+        assert_eq!(param("m")?.unwrap_or(1.), if i % 2 == 0 { 2. } else { 1. });
+    }
+    Ok(())
+}
+
+#[test]
 fn static_merge_sky130_checks_only_selected_bin_dependencies() -> Result<()> {
     let src = SKY
         .replace("nch", "sky130_fd_pr__nfet_01v8__model")
@@ -670,6 +869,11 @@ fn static_merge_sky130_rejects_dependencies_and_observations() -> Result<()> {
                 .mos,
             0
         );
+    }
+    let dotted = SKY.replace("X1 ", "X.1 ");
+    for (current, folded) in [("x.1", 0), ("x.1.mcore", 0), ("x.10", 1), ("x.1.m", 1)] {
+        let probe = crate::deck::Probe::Current(current.into());
+        assert_eq!(point(&dotted, &[probe], false)?.1.mos, folded, "{current}");
     }
     Ok(())
 }
