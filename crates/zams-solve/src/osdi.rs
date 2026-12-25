@@ -2717,11 +2717,7 @@ impl PassiveChunk {
             }
         }
         // One contiguous row-major slab per callback, in descriptor order.
-        // Invalidate all factor and affine keys in this chunk on a miss.
-        self.revision = self
-            .revision
-            .checked_add(1)
-            .expect("private revision exhausted");
+        self.invalidate_factors();
         self.combined.clear();
         self.unbound.clear();
         for (j, b) in blocks {
@@ -2735,6 +2731,13 @@ impl PassiveChunk {
         }
         self.key = Some(key);
         false
+    }
+
+    fn invalidate_factors(&mut self) {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("private revision exhausted");
     }
 
     #[inline]
@@ -3084,7 +3087,8 @@ pub(super) struct ReducedScratch {
     tangent_generation: Option<u64>,
     outputs: Vec<ReducedOutput>,
     passives: Vec<PassiveChunk>,
-    passive_owner: std::sync::Weak<PassiveGeneration>,
+    private_owner: std::sync::Weak<JacobianGeneration>,
+    jacobian_generation: u64,
     summaries: Vec<ReducedSummary>,
     scatter: scatter::ScatterCache,
     reference: Arc<()>,
@@ -3122,7 +3126,7 @@ impl ReducedScratch {
         let retained = self
             .take_tangent(&arenas)
             .filter(|s| s.source == TangentSource::PartialProbe && Some(s.key) == self.probe_key);
-        arenas.passive_generation.bump();
+        arenas.jacobian_generation.bump();
         arenas.invalidate_history()?;
         let jobs = arenas
             .devices
@@ -4802,8 +4806,23 @@ impl ReducedDevicePlan {
         if !all_finite(step.x) {
             return Err(error("nonfinite reduced OSDI voltage"));
         }
+        arenas.observe_bias(step.mode.analysis, step.gmin);
+        let passive_generation = arenas.passive_generation;
+        if scratch.private_owner.as_ptr() != Arc::as_ptr(&arenas.jacobian_generation) {
+            // Different pools can have the same numeric generation.
+            scratch.private_owner = Arc::downgrade(&arenas.jacobian_generation);
+            for slab in &mut scratch.passives {
+                slab.key = None;
+            }
+        }
+        let blocks = |i: usize| {
+            self.gathers[i]
+                .blocks
+                .iter()
+                .map(|&(j, id, _)| (j, step.private[id].as_ref().unwrap()))
+        };
         let mut voltage_len = 0;
-        for gather in &self.gathers {
+        for (i, gather) in self.gathers.iter().enumerate() {
             voltage_len += gather.len;
             for &(_, id, ni) in &gather.blocks {
                 let block = step
@@ -4822,6 +4841,16 @@ impl ReducedDevicePlan {
                 if !all_finite(block.x) {
                     return Err(error("nonfinite private OSDI voltage"));
                 }
+            }
+            // A residual must use the previous chord. Reject changed inputs
+            // before any worker can advance a limiter in another chunk.
+            if !need_jacobian
+                && !gather.blocks.is_empty()
+                && !scratch.passives.get_mut(i).is_some_and(|slab| {
+                    slab.prepare(blocks(i), passive_generation, step.k, fixed_passives)
+                })
+            {
+                return Err(error("missing frozen private OSDI factors"));
             }
         }
 
@@ -4968,15 +4997,8 @@ impl ReducedDevicePlan {
         );
         let pass = (flags & (abi::EVAL_BYPASS_AX | abi::EVAL_BYPASS_MX) != 0)
             .then(|| arenas.bsim4_pass(need_jacobian, measured));
-        arenas.observe_bias(mode.analysis, step.gmin);
-        let passive_generation = arenas.passive_generation.get();
-        if scratch.passive_owner.as_ptr() != Arc::as_ptr(&arenas.passive_generation) {
-            // Different pools can have the same numeric generation.
-            scratch.passive_owner = Arc::downgrade(&arenas.passive_generation);
-            for slab in &mut scratch.passives {
-                slab.key = None;
-            }
-        }
+        let jacobian_generation = arenas.jacobian_generation.get();
+        let refresh_jacobian = scratch.jacobian_generation != jacobian_generation;
         #[cfg(test)]
         let disable_private_cache = arenas.disable_private_cache;
         scratch
@@ -5114,24 +5136,17 @@ impl ReducedDevicePlan {
                 });
                 let mut local_hits = 0;
                 let start = MEASURE.then(Instant::now);
-                let blocks = &self.gathers[first / chunk].blocks;
-                if !blocks.is_empty() {
+                let i = first / chunk;
+                if need_jacobian && !self.gathers[i].blocks.is_empty() {
                     #[cfg(test)]
-                    if disable_private_cache && need_jacobian {
+                    if disable_private_cache {
                         passives.key = None;
                     }
-                    let current = passives.prepare(
-                        blocks
-                            .iter()
-                            .map(|&(j, id, _)| (j, step.private[id].as_ref().unwrap())),
-                        passive_generation,
-                        step.k,
-                        fixed_passives,
-                    );
-                    // A residual-only probe explicitly requests the previous
-                    // chord. It cannot supply a new J for changed passives.
-                    if !need_jacobian && !current {
-                        return Err(error("missing frozen private OSDI factors"));
+                    let current =
+                        passives.prepare(blocks(i), passive_generation, step.k, fixed_passives);
+                    if current && refresh_jacobian {
+                        // Retire active and affine keys while keeping the packed G + kC.
+                        passives.invalidate_factors();
                     }
                 }
                 let result = Self::evaluate_chunk::<MEASURE>(
@@ -5269,6 +5284,8 @@ impl ReducedDevicePlan {
             scratch.outputs = outputs;
             return Ok(status);
         }
+        // Only a successful Jacobian stamp consumes a pending refresh.
+        scratch.jacobian_generation = jacobian_generation;
         if use_strict || tangent.is_some() {
             arenas.record_newton(step.t, step.gmin);
             arenas.tangent_at = tangent.map(|_| TangentStamp {
@@ -5992,14 +6009,14 @@ impl<'a> IntoIterator for &'a ArenaDevices {
 // Discarding a trial can happen with the pool already locked. Share the
 // invalidation counter with Native so it never needs to reacquire that lock.
 #[derive(Default)]
-struct PassiveGeneration(std::sync::atomic::AtomicU64);
+struct JacobianGeneration(std::sync::atomic::AtomicU64);
 
-impl PassiveGeneration {
+impl JacobianGeneration {
     fn bump(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         self.0
             .try_update(Relaxed, Relaxed, |n| n.checked_add(1))
-            .expect("OSDI passive generation exhausted");
+            .expect("OSDI Jacobian generation exhausted");
     }
 
     fn get(&self) -> u64 {
@@ -6029,8 +6046,10 @@ pub(super) struct Arenas {
     // retries at identical time and bias with no state to restore.
     stage: std::cell::Cell<u64>,
     generation: u64,
-    // Independent of the native epoch, which advances on every callback.
-    passive_generation: Arc<PassiveGeneration>,
+    // Restores fence live Jacobian reuse, but a residual can still solve
+    // with the frozen factors until the passive inputs or bias change.
+    jacobian_generation: Arc<JacobianGeneration>,
+    passive_generation: u64,
     passive_bias: Option<(Analysis, u64)>,
     #[cfg(test)]
     disable_private_cache: bool,
@@ -6113,7 +6132,8 @@ impl Arenas {
             devices: ArenaDevices::new(devices),
             stage: Default::default(),
             generation: 0,
-            passive_generation: Arc::default(),
+            jacobian_generation: Arc::default(),
+            passive_generation: 0,
             passive_bias: None,
             #[cfg(test)]
             disable_private_cache: false,
@@ -6229,7 +6249,7 @@ impl Arenas {
         if self.snapshot_devices.is_empty() {
             // A stateless rejection has no arena image to restore. Fence
             // every new Newton stage, including a retry at the same time.
-            self.passive_generation.bump();
+            self.jacobian_generation.bump();
         }
         if self.history_dependent.is_empty() {
             return Vec::new();
@@ -6368,7 +6388,7 @@ impl Arenas {
     }
     pub(super) fn restore(&mut self, images: &[ArenaImage]) -> Result<()> {
         let _timer = crate::profiling::Other::SnapshotRestore.enter();
-        self.passive_generation.bump();
+        self.jacobian_generation.bump();
         if images.is_empty() {
             return Ok(());
         }
@@ -6405,7 +6425,10 @@ impl Arenas {
     fn observe_bias(&mut self, analysis: Analysis, gmin: f64) {
         let bias = (analysis, gmin.to_bits());
         if self.passive_bias != Some(bias) {
-            self.passive_generation.bump();
+            self.passive_generation = self
+                .passive_generation
+                .checked_add(1)
+                .expect("OSDI passive generation exhausted");
             self.passive_bias = Some(bias);
         }
     }
@@ -6431,7 +6454,7 @@ impl Arenas {
     }
 
     fn forget_bypass_stamp(&mut self) {
-        self.passive_generation.bump();
+        self.jacobian_generation.bump();
         self.reduced_reference = Default::default();
         self.newton_at = None;
         self.tangent_at = None;
@@ -6627,7 +6650,7 @@ impl Native {
     pub(super) fn restore_bypass(&mut self, saved: Option<&BypassSnapshot>) {
         let mut arenas = self.pool.lock().unwrap();
         if arenas.bsim4_preset == 0 {
-            arenas.passive_generation.bump();
+            arenas.jacobian_generation.bump();
             return;
         }
         self.endpoint_generation = None;
@@ -8136,7 +8159,7 @@ type EndpointOutput<'a> = Option<(&'a [f64], &'a [f64], bool, Option<f64>)>;
 
 pub(super) struct Native {
     pub(super) pool: ArenaPool,
-    passive_generation: Arc<PassiveGeneration>,
+    jacobian_generation: Arc<JacobianGeneration>,
     pub(super) tral_stats: crate::TralStats,
     // Outside a trial every arena is active. Fold these passes into the
     // snapshot to avoid a serial device walk when TRAL is disabled.
@@ -8504,7 +8527,7 @@ impl Native {
             }
         }
         let strict_revoked = arenas.strict_revoked.clone();
-        let passive_generation = arenas.passive_generation.clone();
+        let jacobian_generation = arenas.jacobian_generation.clone();
         let devices = core
             .layouts
             .iter()
@@ -8536,7 +8559,7 @@ impl Native {
         }
         Self {
             pool,
-            passive_generation,
+            jacobian_generation,
             bypass,
             tral_tolerances: core.tolerances,
             trial: None,
@@ -8633,7 +8656,7 @@ impl Native {
     }
 
     pub(super) fn discard_trial(&mut self) {
-        self.passive_generation.bump();
+        self.jacobian_generation.bump();
         self.reset_bypass();
         if self.trial.is_some() {
             for d in &mut self.devices {
@@ -8781,7 +8804,7 @@ impl Native {
             let mut bias: Vec<_> = rows.iter().map(|&row| x[row]).collect();
             let result = Self::solve_bias(arena, &mut bias, &mut free, gmin);
             if let Some(snapshot) = snapshot {
-                self.passive_generation.bump();
+                self.jacobian_generation.bump();
                 arena.restore(&snapshot).map_err(native_error)?;
             }
             match result {
@@ -9041,7 +9064,7 @@ impl Native {
                     .eval_dae_with_gmin(&d.local, t, abi::ANALYSIS_TRAN, a.gmin, false)
                     .map(|native| Arc::make_mut(values)[start..offset].copy_from_slice(native.q));
                 if let Some(snapshot) = snapshot {
-                    self.passive_generation.bump();
+                    self.jacobian_generation.bump();
                     arena.restore(&snapshot).map_err(native_error)?;
                 }
                 result.map_err(native_error)?;
@@ -10609,7 +10632,7 @@ impl Native {
                 .as_deref()
                 .is_some_and(|image| std::ptr::eq(image, s))
         {
-            arenas.passive_generation.bump();
+            arenas.jacobian_generation.bump();
             return Ok(());
         }
         if let Some(cache) = &mut self.bypass {
@@ -13502,11 +13525,100 @@ mod tests {
     }
 
     #[test]
-    fn private_passive_changes_restores_and_source_steps_invalidate_zero_ulp() -> Result<()> {
+    fn private_residual_retry_after_probe_restore_zero_ulp_workers() -> Result<()> {
+        const COUNT: usize = 8 * REDUCED_CHUNK + 1;
         let mut b = CircuitBuilder::with_mock_model("limiter")?;
+        let pin = b.node("p");
+        let mut interiors = Vec::new();
+        for _ in 0..COUNT {
+            let q = b.private_node();
+            interiors.push([q.0]);
+            b.add_osdi_instance("limiter", &[], &[], &[], &[pin, q], 27.)?;
+        }
+        let c = b.build()?;
+        let blocks: Vec<_> = interiors
+            .iter()
+            .map(|interior| {
+                Some(PrivateDeviceBlock {
+                    interior,
+                    boundary: &[0],
+                })
+            })
+            .collect();
+        let mut red = vec![None; COUNT + 1];
+        red[0] = Some(0);
+        let kept: Vec<_> = red.iter().map(Option::is_some).collect();
+        let plan = ReducedDevicePlan::build(&c.core, &kept, &red, &blocks);
+        let inputs: Vec<_> = (0..COUNT)
+            .map(|_| {
+                Some(PrivateStep {
+                    x: &[0.],
+                    g_ii: &[0.5],
+                    c_ii: &[0.25],
+                    sources: &[0.],
+                })
+            })
+            .collect();
+        let step = |x| ReducedStep {
+            x,
+            private: &inputs,
+            t: 1.,
+            mode: EvalMode {
+                limit: true,
+                ..EvalMode::SAMPLE
+            },
+            gmin: c.core.gmin,
+            k: 2.,
+        };
+        for workers in [1, 4] {
+            assert_eq!(eval_workers(workers, COUNT), workers);
+            let c = c.worker_clone()?;
+            let mut w = c.workspace.lock().unwrap();
+            let native = w.native.as_mut().unwrap();
+            native.set_workers(workers);
+            let mut scratch = ReducedScratch::default();
+            // The limiter requires a previous -0 at the kink. Its slope
+            // jumps from 1 to 8, but the frozen interior pivot stays 2.
+            reduced_bits(&plan, &mut *native, &mut scratch, step(&[-0.]))?;
+            for retry in [false, true] {
+                if retry {
+                    scratch.restore_probe(native)?;
+                }
+                let mut rhs = [0.];
+                let status = plan.evaluate_and_stamp_reduced(
+                    &mut *native,
+                    &mut scratch,
+                    step(&[-1. / 256.]),
+                    None,
+                    &mut rhs,
+                )?;
+                let current = 1028. * 2f64.powi(-18);
+                assert_eq!(status, (true, f64::INFINITY));
+                assert_eq!(rhs[0].to_bits(), (COUNT as f64 * current / 2.).to_bits());
+                assert_eq!(scratch.private_norm().to_bits(), current.to_bits());
+                let mut dx = vec![Vec::new(); COUNT];
+                plan.expand_private_deltas(&scratch, &[0.125], &mut dx)?;
+                for block in dx {
+                    assert_eq!(block[0].to_bits(), ((0.125 - current) / 2.).to_bits());
+                }
+            }
+            // The retry must not certify the old factors for a live Jacobian.
+            let fresh = reduced_bits(&plan, &mut *native, &mut scratch, step(&[-0.]))?;
+            assert_eq!(native.pool.lock().unwrap().private_matrix_hits, 0);
+            assert_eq!(
+                reduced_bits(&plan, &mut *native, &mut scratch, step(&[-0.]))?,
+                fresh
+            );
+            assert_eq!(native.pool.lock().unwrap().private_matrix_hits, COUNT);
+        }
+        Ok(())
+    }
+
+    fn private_pair(model: &str) -> Result<(Circuit, ReducedDevicePlan)> {
+        let mut b = CircuitBuilder::with_mock_model(model)?;
         let p = b.node("p");
         let q = b.private_node();
-        b.add_osdi_instance("limiter", &[], &[], &[], &[p, q], 27.)?;
+        b.add_osdi_instance(model, &[], &[], &[], &[p, q], 27.)?;
         let c = b.build()?;
         let plan = ReducedDevicePlan::build(
             &c.core,
@@ -13517,6 +13629,76 @@ mod tests {
                 boundary: &[0],
             })],
         );
+        Ok((c, plan))
+    }
+
+    #[test]
+    fn private_residual_checks_passives_across_history_changes() -> Result<()> {
+        for model in ["limiter", "quadratic"] {
+            let (c, plan) = private_pair(model)?;
+            let w = c.workspace.lock().unwrap();
+            let mut arenas = w.native.as_ref().unwrap().pool.lock().unwrap();
+            let saved = arenas.snapshots();
+            assert_eq!(saved.is_empty(), model == "quadratic");
+            let mut scratch = ReducedScratch::default();
+            let inputs = |g_ii, c_ii| {
+                [Some(PrivateStep {
+                    x: &[0.2],
+                    g_ii,
+                    c_ii,
+                    sources: &[0.],
+                })]
+            };
+            let original = inputs(&[0.25], &[0.]);
+            let changed_g = inputs(&[0.5], &[0.]);
+            let changed_c = inputs(&[0.25], &[-0.]);
+            let step = || ReducedStep {
+                x: &[0.1],
+                private: &original,
+                t: 1.,
+                mode: EvalMode::SAMPLE,
+                gmin: 1e-12,
+                k: 2.,
+            };
+            for change in 0..6 {
+                reduced_bits(&plan, &mut *arenas, &mut scratch, step())?;
+                if saved.is_empty() {
+                    arenas.iteration_history();
+                } else {
+                    arenas.restore(&saved)?;
+                }
+                let mut probe = step();
+                match change {
+                    1 => probe.private = &changed_g,
+                    2 => probe.private = &changed_c,
+                    3 => probe.k = probe.k.next_up(),
+                    4 => probe.gmin = probe.gmin.next_up(),
+                    5 => probe.mode.analysis = Analysis::Dc,
+                    _ => {}
+                }
+                let result = plan.evaluate_and_stamp_reduced(
+                    &mut *arenas,
+                    &mut scratch,
+                    probe,
+                    None,
+                    &mut [0.],
+                );
+                if change == 0 {
+                    result?;
+                } else {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        error("missing frozen private OSDI factors")
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_passive_changes_restores_and_source_steps_invalidate_zero_ulp() -> Result<()> {
+        let (c, plan) = private_pair("limiter")?;
         let run = |disabled| -> Result<_> {
             let c = c.worker_clone()?;
             let mut w = c.workspace.lock().unwrap();
