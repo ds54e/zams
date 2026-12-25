@@ -567,6 +567,37 @@ fn event_shooting_cannot_certify_a_numerically_damped_tank() {
 }
 
 #[test]
+fn event_shooting_checks_oscillatory_growth_above_256_charge_rows() {
+    // Two tank rows plus 255 independent RC loads. The loads cannot change
+    // the tank's energy balance, but put the growth check on its sparse path.
+    let padding: String = (0..255)
+        .map(|i| format!("Rpad{i} pad{i} 0 1\nCpad{i} pad{i} 0 1u\n"))
+        .collect();
+    let solve = |g: f64| {
+        let circuit = parse_netlist(&format!(
+            "Vg gate 0 pulse(0 1 1u 200n 200n 3.8u 10u)
+             S1 tank 0 gate 0 sw
+             .model sw sw(ron=100 roff=1meg vt=0.5 vh=0)
+             C1 tank 0 1.25u
+             L1 tank 0 1.25u
+             G1 tank 0 tank 0 {g}
+             {padding}"
+        ))
+        .unwrap();
+        let mut cfg = config(32);
+        cfg.method = Method::BackwardEuler;
+        let s = Simulator::new(circuit, cfg, vec![], true).unwrap();
+        PeriodicOrbit::shoot_events(&s, shot(), None)
+    };
+    solve(0.02).unwrap();
+    // g + 1/Rsw < 0 in both phases, even though BE damps both grids.
+    assert!(matches!(
+        solve(-0.02),
+        Err(CellError::Undecidable(..) | CellError::Unstable(..))
+    ));
+}
+
+#[test]
 fn four_section_lc_buck_is_stable() {
     // The slow RC sense pole puts a conjugate pair in slots eight and nine.
     let deck = "four-section buck

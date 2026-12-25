@@ -349,6 +349,26 @@ fn sparse_event_growth_requires_a_resolved_step() -> Result<()> {
 }
 
 #[test]
+fn sparse_event_floquet_withholds_an_unresolved_oscillatory_block() -> Result<()> {
+    // A single ring has poles -1 - 2 exp(2 pi i k/n). The shifted test
+    // proves Re(s) < 2, but the unshifted ring has growing complex pairs.
+    let n = MAX_DENSE_ORDER + 1;
+    let mut b = CircuitBuilder::new();
+    let nodes: Vec<_> = (0..n).map(|i| b.node(&format!("x{i}"))).collect();
+    for (i, &node) in nodes.iter().enumerate() {
+        b.capacitor(node, GROUND, 1.);
+        b.resistor(node, GROUND, 1.);
+        b.vccs(node, GROUND, nodes[(i + 1) % n], GROUND, 2.);
+    }
+    let circuit = b.build()?;
+    assert!(matches!(
+        circuit.resolved_growth_frequency(0., &vec![0.; n], 0.25),
+        Err(AmsError::FloquetUnresolved(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn sparse_rc_blocks_do_not_mask_stiff_growth_or_marginal_poles() -> Result<()> {
     let mut pencil = identity_pencil(260);
     pencil.1.add(0, 1, -1.);

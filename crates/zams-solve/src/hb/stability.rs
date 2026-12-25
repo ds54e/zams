@@ -701,9 +701,7 @@ impl Circuit {
     }
 
     // None requests refinement for rapid growth. Also track the fastest
-    // non-decaying oscillation in the dense spectrum for the event mesh.
-    // Nonzero eigenvalues of alpha C(G+alpha C)^-1 are alpha/(alpha-s).
-    // Zero modes are algebraic constraints, not infinite growth rates.
+    // non-decaying oscillation for the event mesh.
     pub(crate) fn resolved_growth_frequency(
         &self,
         t: f64,
@@ -720,7 +718,7 @@ impl Circuit {
             // Shifting G by 0.5 C/h moves the growth threshold to zero.
             // Reverse negative flux rows in both matrices so the energy
             // test sees positive inductances. Row signs leave poles intact.
-            let (g, c) = pencil;
+            let (g, c) = &pencil;
             let mut shifted = Matrix::new(x.len());
             let mut storage = Matrix::new(x.len());
             for i in 0..x.len() {
@@ -736,27 +734,77 @@ impl Circuit {
             let pinned = self.pinned_supplies(x.len());
             let remaining = uncertified_blocks(&[(shifted, storage)], &pinned, 0., None)?;
             // Purely algebraic diagonal blocks carry no finite poles.
-            return Ok(remaining
+            if remaining
                 .iter()
                 .flat_map(|(block, _)| block)
-                .all(|i| rows.binary_search(i).is_err())
-                .then_some(0.));
-        }
-        let mut step = StepScratch::new(x.len(), rows.len(), 0);
-        let mut alpha = h.recip();
-        if step.driven(&pencil, &rows, &[], alpha, alpha).is_err() {
-            alpha *= 2.;
-            step.driven(&pencil, &rows, &[], alpha, alpha)?;
-        }
-        let mut omega = 0_f64;
-        let too_fast = any_step_mode(&step.charge, |b| {
-            if b.im != 0. && b.norm2() >= b.re - 64. * f64::EPSILON * b.abs() {
-                omega = omega.max(alpha * (b.im / b.norm2()).abs());
+                .any(|i| rows.binary_search(i).is_ok())
+            {
+                return Ok(None);
             }
-            growing_pole(b, 0.5 / (alpha * h))
-        })?;
-        Ok((!too_fast).then_some(omega))
+            return sparse_growth_frequency(&pencil, &pinned, h);
+        }
+        dense_growth_frequency(&pencil, &rows, h)
     }
+}
+
+// The shifted bound allows slow growth at nonzero frequency. Only the
+// unshifted pencil can certify decay. Its diagonal blocks contain all the
+// poles, so independent RC loads need not enter the dense step map.
+fn sparse_growth_frequency(pencil: &Jacobian, pinned: &[bool], h: f64) -> Result<Option<f64>> {
+    let mut local = vec![usize::MAX; pinned.len()];
+    let mut omega = 0_f64;
+    let mut work = 0u128;
+    for (block, _) in uncertified_blocks(std::slice::from_ref(pencil), pinned, 0., None)? {
+        if block.len() < 2 {
+            continue;
+        }
+        for (j, &i) in block.iter().enumerate() {
+            local[i] = j;
+        }
+        let mut sub = (Matrix::new(block.len()), Matrix::new(block.len()));
+        for (j, &i) in block.iter().enumerate() {
+            sub.0.gather_block_row(j, pencil.0.row(i), &local);
+            sub.1.gather_block_row(j, pencil.1.row(i), &local);
+        }
+        for i in block {
+            local[i] = usize::MAX;
+        }
+        let rows = charge_rows(std::slice::from_ref(&sub));
+        // A complex pair requires at least two storage rows.
+        if rows.len() < 2 {
+            continue;
+        }
+        work += (rows.len() as u128).pow(3);
+        if rows.len() > MAX_DENSE_ORDER || work > MAX_SPARSE_DENSE_WORK {
+            return Err(AmsError::FloquetUnresolved(
+                "event oscillation check exceeds the dense block budget".into(),
+            ));
+        }
+        let Some(frequency) = dense_growth_frequency(&sub, &rows, h)? else {
+            return Ok(None);
+        };
+        omega = omega.max(frequency);
+    }
+    Ok(Some(omega))
+}
+
+// Nonzero eigenvalues of alpha C(G+alpha C)^-1 are alpha/(alpha-s).
+// Zero modes are algebraic constraints, not infinite growth rates.
+fn dense_growth_frequency(pencil: &Jacobian, rows: &[usize], h: f64) -> Result<Option<f64>> {
+    let mut step = StepScratch::new(pencil.0.dim(), rows.len(), 0);
+    let mut alpha = h.recip();
+    if step.driven(pencil, rows, &[], alpha, alpha).is_err() {
+        alpha *= 2.;
+        step.driven(pencil, rows, &[], alpha, alpha)?;
+    }
+    let mut omega = 0_f64;
+    let too_fast = any_step_mode(&step.charge, |b| {
+        if b.im != 0. && b.norm2() >= b.re - 64. * f64::EPSILON * b.abs() {
+            omega = omega.max(alpha * (b.im / b.norm2()).abs());
+        }
+        growing_pole(b, 0.5 / (alpha * h))
+    })?;
+    Ok((!too_fast).then_some(omega))
 }
 
 fn check_resolved_step(step: &[Vec<Z>], count: usize) -> Result<()> {
