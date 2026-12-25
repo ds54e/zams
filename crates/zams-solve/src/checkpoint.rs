@@ -25,7 +25,7 @@ pub struct PortableCheckpoint {
     floating_jump: Option<f64>,
     dense_promoted: [bool; 2],
     reduced_failures: u8,
-    // Only disk images replay limiter state. Portable branches exclude it.
+    // Disk and clock-window restarts replay limiters. Portable branches exclude them.
     limiter_states: Option<Arc<[f64]>>,
     bound_step: f64,
     truncation: Option<Arc<[f64]>>,
@@ -61,6 +61,91 @@ impl PortableCheckpoint {
     }
     pub fn trajectory_hash(&self) -> u64 {
         self.trajectory_hash
+    }
+
+    // Keep the checkpoint representation private. The window verifier scales
+    // these three vectors separately and requires exact continuation history.
+    pub(crate) fn window_state(&self) -> [&[f64]; 3] {
+        [&self.x, &self.q, &self.qdot]
+    }
+
+    pub(crate) fn same_window_history(&self, other: &Self) -> bool {
+        fn exact(a: &[f64], b: &[f64]) -> bool {
+            a.iter().all(|v| v.is_finite()) && crate::sparse_lu::same_stamp(a, b)
+        }
+        fn optional(a: &Option<Arc<[f64]>>, b: &Option<Arc<[f64]>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => exact(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        fn samples(a: &[ChargeSample], b: &[ChargeSample]) -> bool {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| {
+                    a.time.is_finite()
+                        && a.time.to_bits() == b.time.to_bits()
+                        && exact(&a.x, &b.x)
+                        && exact(&a.q, &b.q)
+                })
+        }
+        fn same_controller(a: &Controller, b: &Controller) -> bool {
+            a.noise_cell.is_none()
+                && b.noise_cell.is_none()
+                && a.freeze_next_cell == b.freeze_next_cell
+                && a.next_h.is_finite()
+                && a.next_h > 0.
+                && a.next_h == b.next_h
+                && a.previous_error.is_finite()
+                && a.previous_error > 0.
+                && a.previous_error == b.previous_error
+                && a.ladder_dwell == b.ladder_dwell
+                && a.damp == b.damp
+                && a.alternating == b.alternating
+                && exact(&a.delta, &b.delta)
+                && samples(a.previous.as_slice(), b.previous.as_slice())
+                && samples(&a.charge_history, &b.charge_history)
+                && a.charge_history.dd3_valid == b.charge_history.dd3_valid
+        }
+        // Compare the actual memory bytes, including pending guard deadlines,
+        // interrupted ramps and signed zero. A digest collision cannot certify a seam.
+        fn boundary(cp: &PortableCheckpoint) -> Result<Vec<u8>> {
+            let mut w = crate::disk_io::Encoder(Vec::new());
+            cp.encode_boundary(&mut w, &[])?;
+            Ok(w.0)
+        }
+        self.layout_hash == other.layout_hash
+            && self.static_params_hash == other.static_params_hash
+            && self.path_word == other.path_word
+            && self.time.is_finite()
+            && self.time.to_bits() == other.time.to_bits()
+            && self.initial_dc == other.initial_dc
+            && self.uic_start == other.uic_start
+            && self.floating_jump.is_none_or(f64::is_finite)
+            && self.floating_jump.map(f64::to_bits) == other.floating_jump.map(f64::to_bits)
+            && self.dense_promoted == other.dense_promoted
+            && self.reduced_failures == other.reduced_failures
+            && self.bound_step > 0.
+            && self.bound_step == other.bound_step
+            && optional(&self.limiter_states, &other.limiter_states)
+            && optional(&self.truncation, &other.truncation)
+            && self.tral == other.tral
+            && self
+                .switches
+                .iter()
+                .map(|s| s.on)
+                .eq(other.switches.iter().map(|s| s.on))
+            && same_controller(&self.controller, &other.controller)
+            && self.probes.is_empty()
+            && other.probes.is_empty()
+            && self.norton.is_empty()
+            && other.norton.is_empty()
+            && self.norton_drives.is_empty()
+            && other.norton_drives.is_empty()
+            && self.guards.len() == other.guards.len()
+            && self.drivers.len() == other.drivers.len()
+            && self.transitions.len() == other.transitions.len()
+            && matches!((boundary(self), boundary(other)), (Ok(a), Ok(b)) if a == b)
     }
 
     /// Conservative retained bytes including backing allocations, Arc headers and
@@ -357,6 +442,68 @@ fn finish_key(
 }
 
 impl Simulator {
+    // Internal windows share the same circuit and inputs. Use disk restart's
+    // limiter contract and the live image, without packing or imposing the
+    // portable branch size limit. Histories outside this image stay serial.
+    pub(crate) fn window_checkpoint(&self) -> Result<PortableCheckpoint> {
+        let c = &self.circuit;
+        if !self.matches_accepted()
+            || self.event_shooting
+            || self.flight_record.enabled()
+            // saved_controller would clear cross-step tangents and retry
+            // data on the live prefix, even if the seam is later rejected.
+            || self.cross_step_chords()
+            || c.reduced_newton
+            || self.config.reduced_newton
+            || c.has_delay_history()
+            || c.has_adapter_bypass()
+            || c.affine_probe_limits(self.config.condense).is_some()
+            || c.tral.is_some()
+            || self.config.noise_seed().is_some()
+            || !self.norton.is_empty()
+            || !self.reports.is_empty()
+            || !self.current_probes.is_empty()
+        {
+            return Err(error("clock window needs sequential continuation"));
+        }
+        c.check_disk_native()?;
+        let (cp, tral) = self.capture_checkpoint(&[])?;
+        if tral.is_some()
+            || c.stateful() != cp.limiter_states.is_some()
+            || cp.controller.noise_cell.is_some()
+            || cp
+                .window_state()
+                .iter()
+                .any(|v| v.len() != self.x.len() || v.iter().any(|x| !x.is_finite()))
+        {
+            return Err(error("unsupported clock window restart state"));
+        }
+        Ok(cp)
+    }
+
+    // Like read_disk, complete all fallible validation and limiter replay
+    // before installing the accepted state. The live prefix owns diagnostics.
+    pub(crate) fn install_window(&mut self, cp: &PortableCheckpoint) -> Result<()> {
+        if key(&self.circuit, &self.config, &self.guards, true)?
+            != (cp.layout_hash, cp.static_params_hash)
+        {
+            return Err(error("incompatible clock window"));
+        }
+        let native = cp
+            .limiter_states
+            .as_ref()
+            .map(|states| {
+                self.circuit
+                    .replay_limiters(cp.time, &cp.x, None, states.iter().copied(), None)
+            })
+            .transpose()?;
+        let warnings = std::mem::take(&mut self.uic_warnings);
+        self.install_checkpoint(cp, self.circuit.clone(), None);
+        self.accepted.native = native;
+        self.uic_warnings = warnings;
+        Ok(())
+    }
+
     /// Capture an accepted branch point, including the adaptive step history.
     pub fn checkpoint(&self, path_word: &[u8]) -> Result<PortableCheckpoint> {
         portable_history(&self.circuit)?;

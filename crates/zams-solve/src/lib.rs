@@ -67,6 +67,7 @@ pub mod sparse_lu;
 pub mod ticer;
 pub mod tral;
 pub mod vams;
+pub mod window;
 
 #[cfg(test)]
 #[path = "../tests/support/archived_deck.rs"]
