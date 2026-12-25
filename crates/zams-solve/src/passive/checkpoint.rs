@@ -29,18 +29,19 @@ impl History {
         let mut log = FlatLog::with_capacity(width, count).ok_or_else(invalid)?;
         let mut last = 0.;
         for _ in 0..count {
-            let end = r.float()?;
+            let end = r.positive()?;
             if !(end > last && end <= time) {
                 return Err(invalid());
             }
             last = end;
             log.ends.push(end);
+            // Both the incident waves and their saved integrals are signed.
             for _ in 0..2 {
                 if r.size()? != width {
                     return Err(invalid());
                 }
                 for _ in 0..width {
-                    log.rows.push(r.float()?);
+                    log.rows.push(r.finite()?);
                 }
             }
         }
@@ -156,18 +157,23 @@ impl Channel {
         self.clear_cache();
         let s = &mut self.state;
         self.steady = r.flag()?;
-        s.time = r.float()?;
+        s.time = r.nonnegative()?;
         if s.time != time {
             return Err(invalid());
         }
-        s.supplied_energy = r.float()?;
+        // Net supplied energy can be slightly negative. It, both parts of
+        // each mode, and all four wave vectors must be finite.
+        s.supplied_energy = r.finite()?;
+        if s.states.len() > r.0.len() / 16 {
+            return Err(invalid());
+        }
         s.states = (0..s.states.len())
-            .map(|_| Ok(C::new(r.float()?, r.float()?)))
+            .map(|_| Ok(C::new(r.finite()?, r.finite()?)))
             .collect::<Result<_>>()?;
-        s.initial_input = r.floats(ports)?;
-        s.initial_output = r.floats(ports)?;
-        s.last_input = r.floats(ports)?;
-        s.last_output = r.floats(ports)?;
+        s.initial_input = r.finite_floats(ports)?;
+        s.initial_output = r.finite_floats(ports)?;
+        s.last_input = r.finite_floats(ports)?;
+        s.last_output = r.finite_floats(ports)?;
         s.input = History::decode(r, s.model.input_width(), time)?;
         if s.model.transport_taps().is_some()
             && time > 0.
@@ -218,8 +224,8 @@ impl Channel {
                     let count = r.count(8)?;
                     let mut launches = VecDeque::new();
                     for _ in 0..count {
-                        let t = r.float()?;
-                        if !(t >= 0. && t <= time && t + delay >= oldest)
+                        let t = r.nonnegative()?;
+                        if !(t <= time && t + delay >= oldest)
                             || launches.back().is_some_and(|&prev| prev >= t)
                         {
                             return Err(invalid());
@@ -237,6 +243,46 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_rejects_nonfinite_modes_waves_and_history() -> Result<()> {
+        let model = PassiveModel::from_modes(
+            vec![1.],
+            vec![0.],
+            vec![crate::passive::Mode {
+                pole: C::new(-2., 0.),
+                residue: vec![C::new(0.5, 0.)],
+            }],
+        )?;
+        let mut channel = Channel::new(vec![Node(0)], 1., Arc::new(model));
+        channel.state.advance(1., &[-0.5])?;
+        channel.state.supplied_energy = -f64::EPSILON;
+        assert!(!channel.state.input.read().ends().is_empty());
+        let mut saved = Encoder(Vec::new());
+        channel.encode(&mut saved);
+        let mut restored = channel.clone();
+        restored.decode(&mut Decoder(&saved.0), 1., true)?;
+        let mut replay = Encoder(Vec::new());
+        restored.encode(&mut replay);
+        assert_eq!(replay.0, saved.0);
+
+        // After the steady flag every word is a finite number or a count.
+        // The same bad bits must also fail the count checks before allocation.
+        for offset in (1..saved.0.len()).step_by(8) {
+            for value in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+                let mut bytes = saved.0.clone();
+                bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+                assert!(
+                    channel
+                        .clone()
+                        .decode(&mut Decoder(&bytes), 1., true)
+                        .is_err(),
+                    "offset {offset}, value {value}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn history_checkpoint_four_way_zero_ulp() -> Result<()> {

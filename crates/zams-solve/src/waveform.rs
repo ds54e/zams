@@ -1,6 +1,6 @@
 //! Analytic independent sources. Frequencies are in Hz and deck phases in degrees.
 use crate::{error, fingerprint::Digest, Result};
-use std::f64::consts::TAU;
+use std::f64::consts::{LN_2, TAU};
 
 /// A parsed SIN, EXP, SFFM or AM waveform.
 #[derive(Clone, Debug)]
@@ -460,6 +460,24 @@ impl AnalyticWaveform {
                 rise,
                 fall,
             } => {
+                let t2 = time - self.delays[1];
+                let amplitude = pulsed - initial;
+                if t2 >= 0. {
+                    let a = -t / rise;
+                    let b = -t2 / fall;
+                    // Once both edges exceed half height, subtract their
+                    // remaining tails. Both exp_m1 values eventually round to -1.
+                    if a < -LN_2 && b < -LN_2 {
+                        let (r, f) = (a.exp(), b.exp());
+                        if r == 0. && f == 0. {
+                            return (initial, 0.);
+                        }
+                        return (
+                            initial + amplitude * (f - r),
+                            amplitude * (r / rise - f / fall),
+                        );
+                    }
+                }
                 let edge = |t: f64, tau: f64| {
                     if t < 0. {
                         (0., 0.)
@@ -469,11 +487,8 @@ impl AnalyticWaveform {
                     }
                 };
                 let (u, du) = edge(t, rise);
-                let (v, dv) = edge(time - self.delays[1], fall);
-                (
-                    initial + (pulsed - initial) * (u - v),
-                    (pulsed - initial) * (du - dv),
-                )
+                let (v, dv) = edge(t2, fall);
+                (initial + amplitude * (u - v), amplitude * (du - dv))
             }
             Shape::Sffm {
                 offset,
@@ -583,6 +598,76 @@ impl AnalyticWaveform {
 mod tests {
     use super::*;
     use crate::{parse_spice_str, Simulator};
+
+    #[test]
+    fn exp_resolves_the_tail_until_both_edges_underflow() -> Result<()> {
+        let wave = AnalyticWaveform::parse("exp", &[-0., 1., 1., 1., 2., 1.], 1., 1000.)?;
+        // exp(-t) - exp(-t-1), evaluated with 100 decimal digits. Allow
+        // two ULPs for rounding the separate exponentials, even below MIN_POSITIVE.
+        for (t, expected) in [
+            (50., 1.2192024317354473e-22_f64),
+            (709., 7.6915212805591e-309),
+        ] {
+            let (value, slope) = wave.sample(2. + t);
+            assert!(
+                value.to_bits().abs_diff(expected.to_bits()) <= 2,
+                "{t}: {value}"
+            );
+            assert!(
+                (-slope).to_bits().abs_diff(expected.to_bits()) <= 2,
+                "{t}: {slope}"
+            );
+        }
+        let (value, slope) = wave.sample(1000.);
+        assert_eq!(value.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(slope, 0.);
+
+        // A faster falling edge leaves a negative tail.
+        let fast = AnalyticWaveform::parse("exp", &[0., 1., 1., 1., 2., 0.5], 1., 100.)?;
+        let (value, slope) = fast.sample(51.);
+        let expected = 1.9287498479639178e-22_f64;
+        assert!((-value).to_bits().abs_diff(expected.to_bits()) <= 2);
+        assert!(slope.to_bits().abs_diff(expected.to_bits()) <= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn exp_preserves_pre_fall_and_small_argument_bits() -> Result<()> {
+        for (rise, fall) in [(0.01, 2.), (2., 0.01), (1024., 1024.)] {
+            let (initial, pulsed) = (0., -3.);
+            let wave =
+                AnalyticWaveform::parse("exp", &[initial, pulsed, 1., rise, 2., fall], 1., 3.)?;
+            for time in [
+                0.,
+                1.,
+                1_f64.next_up(),
+                1.5,
+                2_f64.next_down(),
+                2.,
+                2_f64.next_up(),
+                2.125,
+            ] {
+                // Original independent edge calculation, including both corners.
+                let edge = |dt: f64, tau: f64| {
+                    if dt < 0. {
+                        (0., 0.)
+                    } else {
+                        let e = -dt / tau;
+                        (-e.exp_m1(), e.exp() / tau)
+                    }
+                };
+                let (u, du) = edge(time - 1., rise);
+                let (v, dv) = edge(time - 2., fall);
+                let (value, slope) = wave.sample(time);
+                assert_eq!(
+                    value.to_bits(),
+                    (initial + (pulsed - initial) * (u - v)).to_bits()
+                );
+                assert_eq!(slope.to_bits(), ((pulsed - initial) * (du - dv)).to_bits());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn damped_sine_extrema_respect_phase_delay_and_step_endpoints() -> Result<()> {
