@@ -380,8 +380,6 @@ pub(crate) fn qualify_bsim4_soa(
     // Check both scopes. A supported override cannot make an unsupported
     // model safe, and the final instance values must also be supported.
     for (is_instance, scope) in [(false, model), (true, instance)] {
-        let mut m = None;
-        let mut inherited = None;
         for &(ref name, value) in scope {
             if !value.is_finite() {
                 return None;
@@ -389,14 +387,8 @@ pub(crate) fn qualify_bsim4_soa(
             let name = name.to_ascii_lowercase();
             let name = match name.as_str() {
                 "m" | "$mfactor" if value <= 0. => return None,
-                "m" => {
-                    m = Some(value);
-                    continue;
-                }
-                "$mfactor" => {
-                    inherited = Some(value);
-                    continue;
-                }
+                // Hierarchy expansion already merged any subcircuit multiplier.
+                "$mfactor" => "m".into(),
                 "minsd" => "min".into(),
                 "delvt0" => "delvto".into(),
                 "vtho" => "vth0".into(),
@@ -414,15 +406,6 @@ pub(crate) fn qualify_bsim4_soa(
                 _ => value,
             };
             card.insert(name, value);
-        }
-        // A flattened subcircuit may supply a separate factor. Stack the
-        // last of each spelling once, before overriding any model default.
-        if m.is_some() || inherited.is_some() {
-            let copies = m.unwrap_or(1.) * inherited.unwrap_or(1.);
-            if !copies.is_finite() || copies <= 0. {
-                return None;
-            }
-            card.insert("m".into(), copies);
         }
         let val = |name, default| card.get(name, default);
         for (selector, expected) in [
@@ -445,6 +428,7 @@ pub(crate) fn qualify_bsim4_soa(
             || !matches!(val("level", 54.), 14. | 54.)
             || !matches!(val("type", 1.), 1. | -1.)
             || !matches!(val("min", 0.), 0. | 1.)
+            || !matches!(val("permod", 1.), 0. | 1.)
             || !matches!(val("tempmod", 0.), 0. | 1. | 2. | 3.)
             || !matches!(val("gidlmod", 0.), 0. | 1.)
             || !matches!(val("tnoimod", 0.), 0. | 1. | 2.)
@@ -465,10 +449,70 @@ pub(crate) fn qualify_bsim4_soa(
     {
         return None;
     }
+    let sa = card.z("sa");
+    let sb = card.z("sb");
+    let sd = card.get("sd", 2. * card.z("dmcg"));
+    card.stress = (sa > 0. && sb > 0. && (card.nf == 1. || sd > 0.)).then_some([sa, sb, sd]);
     let params = card.setup(card.get("type", 1.), card.z("rbodymod"))?;
-    // The exact keys read by validation and setup form the allowlist. This
-    // includes generated bin and junction names, never arbitrary prefixes.
-    (card.values.values().all(|v| v.read.get()) && params.finite()).then_some(params)
+    // Keep exact read tracking for generated bin and junction names. Only
+    // model inputs inert in the selected DC / noiseless TRAN equations may
+    // remain unread. Instance scope was checked before insertion.
+    let supported = card.values.iter().all(|(key, v)| {
+        v.read.get() || inactive_sky130_input(key, v.value, params.body, card.stress.is_some())
+    });
+    (supported && params.finite()).then_some(params)
+}
+
+// Checked by dropping each input separately from the complete TT cards in
+// the live descriptor test. The mode restrictions in qualify_bsim4_soa apply
+// to both scopes. Do not extend these exceptions to noise analysis.
+fn inactive_sky130_input(key: &str, value: f64, body: f64, stress: bool) -> bool {
+    match key {
+        // Bin selection precedes setup. VERSION=4.5 only changes access noise.
+        "lmin" | "lmax" | "wmin" | "wmax" => value >= 0.,
+        "version" => value == 4.5,
+        // TNOIMOD is deliberately absent: mode 1 creates D' and S' even
+        // without diffusion resistance. The descriptor has no NOIMOD.
+        "kf" => value == 0.,
+        "lintnoi" => value <= 0., // positive values can fail the Leff check
+        "af" | "ef" | "em" | "noia" | "noib" | "noic" | "ntnoi" | "tnoia" | "tnoib" | "rnoia"
+        | "rnoib" => value >= 0.,
+        // IGCMOD=IGBMOD=0. Restrict disabled options to the measured TT
+        // values, since some (e.g. TOXREF) still participate in setup checks.
+        "toxref" => matches!(value, 4.148e-9 | 4.23e-9),
+        "aigbacc" => matches!(value, 0.43 | 1.),
+        "bigbacc" => matches!(value, 0. | 0.054),
+        "cigbacc" => matches!(value, 0. | 0.075),
+        "nigbacc" | "nigc" => matches!(value, 0. | 1.),
+        "aigbinv" => value == 0.35,
+        "bigbinv" => value == 0.03,
+        "cigbinv" => value == 0.006,
+        "eigbinv" => value == 1.1,
+        "nigbinv" => matches!(value, 0. | 3.),
+        "aigc" | "aigsd" => value == 0.43,
+        "bigc" | "bigsd" => value == 0.054,
+        "cigc" | "cigsd" => value == 0.075,
+        "dlcig" | "vfbsdoff" | "tvfbsdoff" => value == 0.,
+        "ntox" | "pigcd" | "poxedge" => value == 1.,
+        // RGATEMOD=TRNQSMOD=ACNQSMOD=RDSMOD=0. Accept the TT defaults.
+        "xgl" | "xgw" | "rdw" | "rdwmin" | "rsw" | "rswmin" => value == 0.,
+        "ngcon" | "xrcrg2" => value == 1.,
+        "rshg" => value == 0.1,
+        "xrcrg1" => value == 12.,
+        // MOBMOD=0, CAPMOD=2 and DIOMOD=1 exclude these branches.
+        "eu" => value == 1.67,
+        "vfbcv" => matches!(value, -1. | -0.14469),
+        "bvs" => matches!(value, 11.7 | 12.69),
+        "ijthsrev" => value == 0.1,
+        "xjbvs" => value == 1.,
+        // Active body and layout coefficients must be consumed by setup.
+        "gbmin" => body == 0. && value == 1e-12,
+        "saref" | "sbref" => !stress && value > 0.,
+        "wlod" | "kvth0" | "lkvth0" | "wkvth0" | "pkvth0" | "llodvth" | "wlodvth" | "stk2"
+        | "lodk2" | "lodeta0" | "ku0" | "lku0" | "wku0" | "pku0" | "llodku0" | "wlodku0"
+        | "kvsat" | "steta0" | "tku0" => !stress,
+        _ => false,
+    }
 }
 
 pub(crate) fn qualify_recipe(recipe: &super::ArenaRecipe) -> Option<Params<f64>> {
@@ -497,6 +541,7 @@ struct CardValue {
 struct Card {
     values: std::collections::BTreeMap<String, CardValue>,
     nf: f64,
+    stress: Option<[f64; 3]>,
     temp: f64,
     tnom: f64,
 }
@@ -952,11 +997,8 @@ impl Card {
         let z = |k: &str| self.z(k);
         let l = self.get("l", 5e-6);
         let w = self.get("w", 5e-6) / self.nf;
-        let sa = z("sa");
-        let sb = z("sb");
-        let sd = self.get("sd", 2. * z("dmcg"));
         let mut stress = [1., 0., 0., 0.];
-        if sa > 0. && sb > 0. && (self.nf == 1. || sd > 0.) {
+        if let Some([sa, sb, sd]) = self.stress {
             let factor = |key: &str, suffix: &str| {
                 let x = pow(l + z("xl"), z(&format!("llod{suffix}")));
                 let y = pow(w + z("xw") + z("wlod").max(0.), z(&format!("wlod{suffix}")));
@@ -1515,7 +1557,7 @@ fn bias<V: SimdF64>(p: &Params<V>, vgs: V, vds: V, vbs: V) -> Bias<V> {
     // the final chain rule, including the nearly cancelling C-V terms.
     let bs = D::bulk(limit - half * (t + root));
     let sqrt_phis = (c(p.phi) - bs).sqrt();
-    let xdep = sqrt_phis * p.xdep0 / p.sqrt_phi;
+    let xdep = sqrt_phis.chain(sqrt_phis.x * p.xdep0 / p.sqrt_phi, p.xdep0 / p.sqrt_phi);
     let length = xdep.sqrt() * p.factor;
     let theta = (c(p.dvt1) / (length * (bs * p.dvt2).smooth())).theta();
     let theta_w = (c(p.dvt1w) / (length * (bs * p.dvt2w).smooth())).theta();
@@ -1529,10 +1571,15 @@ fn bias<V: SimdF64>(p: &Params<V>, vgs: V, vds: V, vbs: V) -> Bias<V> {
         + (bs * p.k3b + p.k3) * p.narrow
         + ((bs * p.kt2 + p.kt) * p.tr + p.rolloff)
         - eta * p.theta0 * ds;
-    let n =
-        (((EPS_SI / xdep) * p.nfactor + (bs * p.cdscb + p.cdsc + ds * p.cdscd) * theta + p.cit)
-            / p.coxe)
-            .smooth();
+    // Keep the depletion and charge-sharing terms in Berkeley order.
+    // The small source column of the capacitance matrix depends on n.b.
+    let dep = V::splat(EPS_SI) / xdep.x * p.nfactor;
+    let coupling = bs * p.cdscb + p.cdsc + ds * p.cdscd;
+    let n = D {
+        b: -dep / xdep.x * xdep.b + coupling.x * theta.b + p.cdscb * theta.x,
+        ..coupling * theta + dep + p.cit
+    };
+    let n = (n / p.coxe).smooth();
     let arg = -ds * p.dvtp1;
     let tail = pick(arg.lt(-34.), D::num(MIN_EXP), arg.exp());
     let pocket = (c(p.leff) / ((1. + tail) * p.dvtp0 + p.leff)).log() * p.pocket_vt;
@@ -1546,7 +1593,9 @@ fn bias<V: SimdF64>(p: &Params<V>, vgs: V, vds: V, vbs: V) -> Bias<V> {
     let ratio = c(p.leff) / (2. * (xdep * p.xj).sqrt() + p.leff);
     let base = 1. + coeff * (ratio * p.a0 + p.b0 / (p.weff + p.b1));
     let slope = -coeff * (ratio * ratio.sq() * (p.ags * p.a0));
-    let abulk = (base + slope * vg).bulk_floor() * (bs * p.keta).inverse_body();
+    // As in Berkeley, differentiate the channel at fixed effective gate
+    // drive. Apply the gate chain rule after computing substrate current.
+    let abulk = (base + slope * D::gate(vg.x)).bulk_floor() * (bs * p.keta).inverse_body();
     let abulk_cv = base.bulk_floor() * (bs * p.ketac).inverse_body() * p.abulkcv;
     Bias {
         ds,
@@ -1567,7 +1616,11 @@ fn bias<V: SimdF64>(p: &Params<V>, vgs: V, vds: V, vbs: V) -> Bias<V> {
 // tangent at the origin where the two orientations meet.
 fn smooth_vds<V: SimdF64>(sat: D<V>, drain: D<V>, delta: V) -> D<V> {
     let t = sat - drain - delta;
-    let root = (t.sq() + 4. * D::c(delta) * sat).sqrt();
+    let root = (t.x * t.x + V::splat(4.) * delta * sat.x).sqrt();
+    let root = D {
+        x: root,
+        ..t * (t.x / root) + sat * ((delta + delta) / root)
+    };
     let v = D::select(
         t.lt(0.),
         sat * (1. - D::c(delta + delta) / (root - t)),
@@ -1596,7 +1649,6 @@ fn current<V: SimdF64>(p: &Params<V>, bias: &Bias<V>) -> [D<V>; 2] {
     let one = D::num(1.);
     let huge = D::num(MAX_EXP);
     let Bias {
-        vg,
         ds,
         bs,
         threshold: vt,
@@ -1604,23 +1656,37 @@ fn current<V: SimdF64>(p: &Params<V>, bias: &Bias<V>) -> [D<V>; 2] {
         sqrt_phis,
         ..
     } = *bias;
+    let vg = D::gate(bias.vg.x);
     let depth = sqrt_phis - p.sqrt_phi;
     let w = c(p.weff) - 2. * (vg * p.dwg + depth * p.dwb);
     let w = pick(w.lt(2e-8), 2e-8 * (4e-8 - w) / (6e-8 - 2. * w), w);
-    let t = 1. / (1. + vg * p.prwg) + depth * p.prwb;
-    let rds = (t + (t.sq() + 0.01).sqrt()) * (p.rds0 * V::splat(0.5)) + p.rdsmin;
+    let weight = V::one() + vg.x * p.prwg;
+    let t = D {
+        g: -p.prwg / weight / weight,
+        ..depth * p.prwb + V::one() / weight
+    };
+    let sum = t.x + (t.x * t.x + V::splat(0.01)).sqrt();
+    let rds = t.chain(sum, V::one() + t.x / (sum - t.x)) * (p.rds0 * V::splat(0.5)) + p.rdsmin;
     let field = (vg + vt + vt) / p.toxe;
-    let t = 1. / (vg + 2. * (vt.sq() + 0.0001).sqrt()) * p.toxe;
-    let scatter = field * (bs * p.uc + p.ua + field * p.ub) + t * p.ud * t * vt * vt;
+    let inv = 1. / (vg + 2. * (vt.sq() + 0.0001).sqrt());
+    let t = inv * p.toxe;
+    let offset = t * p.ud * t * vt * vt;
+    let base = bs * p.uc + p.ua;
+    let scatter = D {
+        g: (base.x + V::splat(2.) * p.ub * field.x) / p.toxe - V::splat(2.) * offset.x * inv.x,
+        ..field * (base + field * p.ub) + offset
+    };
     let denom = pick(
         scatter.lt(-0.8),
         (0.6 + scatter) / (7. + 10. * scatter),
         1. + scatter,
     );
-    let mobility = c(p.u0) / denom;
+    let u = p.u0 / denom.x;
+    let mobility = denom.chain(u, -u / denom.x);
     let wvr = w * p.vsat * p.coxe * rds;
     let esat = 2. * c(p.vsat) / mobility;
-    let esatl = esat * p.leff;
+    let esatl = esat.x * p.leff;
+    let esatl = mobility.chain(esatl, -esatl / u);
     let t = 1. - c(p.a2);
     let pos = t - vg * p.a1 - 0.0001;
     let neg = vg * p.a1 + p.a2 - 0.0001;
@@ -1639,11 +1705,22 @@ fn current<V: SimdF64>(p: &Params<V>, bias: &Bias<V>) -> [D<V>; 2] {
     let qb = v * (2. / lambda - 1.) + a * esatl + 3. * (v * t);
     let qc = v * (esatl + 2. * (v * wvr));
     let simple = rds.x.eq(V::zero()) & lambda.x.eq(V::one());
-    let sat = pick(
-        simple,
-        (esatl * v) * (1. / (a * esatl + v)),
-        (qb - (qb.sq() - 2. * qa * qc).sqrt()) / qa,
-    );
+    let root = (qb.sq() - 2. * qa * qc).sqrt();
+    let mut quadratic = (qb - root) / qa;
+    // At low Vds the gate derivative of Vdseff nearly cancels. Preserve
+    // the adapter's rounding of the quadratic and its gate partials.
+    let inv = V::one() / lambda.x;
+    let slope = lambda.g / (lambda.x * lambda.x);
+    let rel = w.g / w.x + V::select(V::zero().lt(rds.x), rds.g / rds.x, V::zero());
+    let two = V::splat(2.);
+    let da = two * (a.x * t.x * rel - a.x * slope + (two * t.x + inv - V::one()) * a.g);
+    let db = two * inv - V::one() - two * v.x * slope
+        + a.x * esatl.g
+        + esatl.x * a.g
+        + V::splat(3.) * (t.x + v.x * t.x * rel + v.x * wvr.x * a.g);
+    let dc = esatl.x + v.x * esatl.g + v.x * wvr.x * (V::splat(4.) + two * v.x * rel);
+    quadratic.g = (db - (qb.x * db - da * qc.x - qa.x * dc) / root.x - quadratic.x * da) / qa.x;
+    let sat = pick(simple, (esatl * v) * (1. / (a * esatl + v)), quadratic);
     let eff = smooth_vds(sat, ds, p.delta);
     let eff = D {
         x: eff.x.min(ds.x),
@@ -1720,14 +1797,15 @@ fn current<V: SimdF64>(p: &Params<V>, bias: &Bias<V>) -> [D<V>; 2] {
     let id = idsa * (1. + excess / scbe) * eff;
     // The adapter treats C_ox W/L as fixed for this empirical correction.
     // The correction uses the effective-body partial of Vgsteff.
-    let id = D {
-        b: id.b * bias.body_slope,
-        ..id
+    let vg = bias.vg;
+    let chain = |q: D<V>| D {
+        x: q.x,
+        g: q.g * vg.g,
+        d: q.d + q.g * vg.d,
+        b: (q.b + q.g * vg.b) * bias.body_slope,
     };
-    let sub = D {
-        b: sub.b * bias.body_slope,
-        ..sub
-    };
+    let id = chain(id);
+    let sub = chain(sub);
     let vtl = V::select(V::zero().lt(p.vtl), p.vtl, V::one());
     let speed = id * (c(V::one() / p.leff / cwl.x) / vg) / vtl;
     let reduction = 1. / (((1. + (6. * speed.log()).exp()).log()) / 6.).exp();
@@ -2076,13 +2154,35 @@ fn edge_leakage<V: SimdF64>(p: &Params<V>, j: &Junction<V>, gs: V, ds: V, bs: V)
     let new = !p.gidlmod.eq(V::zero());
     let ratio = V::select(new, j.r, V::one());
     let gate = poly_gate(p, D::gate(gs));
-    let field = (D::drain(ds) - gate * ratio - j.e) / (V::splat(3.) * p.toxe);
-    let t = D::c(j.b) / field;
-    let exp = D::select(t.lt(100.), (-t).exp(), D::num(3.720075976e-44));
-    let base = field * (j.a * p.weff_cj) * exp;
+    // The implicit source slope sums nearly opposite gate and drain
+    // slopes. Round the field and the cubic body factor as in b4ld.c.
+    let scale = V::splat(3.) * p.toxe;
+    let inverse = V::one() / scale;
+    let field = D {
+        x: (ds - gate.x * ratio - j.e) / scale,
+        d: inverse,
+        g: -ratio * inverse * gate.g,
+        b: V::zero(),
+    };
+    let t = j.b / field.x;
+    let regular = t.lt(V::splat(100.));
+    let prefactor = j.a * p.weff_cj;
+    let i = prefactor * field.x * (-t).exp();
+    let floor = prefactor * V::splat(3.720075976e-44);
+    let slope = V::select(
+        new,
+        i / field.x * (V::one() + t),
+        i * (V::one() + t) / field.x,
+    );
+    let base = field.chain(
+        V::select(regular, i, floor * field.x),
+        V::select(regular, slope, floor),
+    );
     let v = D::bulk(bs) - D::drain(ds);
-    let cube = -v * v.sq();
-    let old = cube / (cube + j.c);
+    let square = v.x * v.x;
+    let cube = -v.x * square;
+    let sum = j.c + cube;
+    let old = v.chain(cube / sum, -V::splat(3.) * j.c * square / sum / sum);
     let drop = (v.x - j.f).min(p.gidlclamp);
     let t = j.k / drop;
     let active = t.lt(V::splat(100.)) & !drop.eq(V::zero());
@@ -3167,6 +3267,8 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             .unwrap();
             for (scope, list) in [(0, &self.model), (0, &self.osdi_only), (1, &self.instance)] {
                 for (k, v) in list {
+                    // Send both setters, in order, to the descriptor's one M slot.
+                    let k = if k == "$mfactor" { "m" } else { k };
                     writeln!(req, "{scope} {k} {v}").unwrap();
                 }
             }
@@ -3215,37 +3317,13 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
     }
 
     fn sky(sign: f64, body: bool, index: usize) -> Case {
-        sky_with_layout(sign, body, index, false)
-    }
-
-    fn sky_with_layout(sign: f64, body: bool, index: usize, stress: bool) -> Case {
         let mut model = parse(if sign > 0. { SKY_N } else { SKY_P });
         model.push(("type".into(), sign));
         if !body {
             model.extend(parse("rbodymod=0 tnoimod=0"));
         }
-        // Keep the complete cards for the independent OSDI reference. The
-        // scalar fixtures contain only inputs used for DC and charge here.
-        let (model, osdi_only) = model.into_iter().partition(|(key, _)| match key.as_str() {
-            // Bin routing and noise.
-            "lmin" | "lmax" | "wmin" | "wmax" | "version" | "af" | "ef" | "em" | "kf"
-            | "lintnoi" | "noia" | "noib" | "noic" | "ntnoi" | "tnoia" | "tnoib" | "rnoia"
-            | "rnoib" => false,
-            // Gate tunneling, gate resistance and other disabled options.
-            "aigbacc" | "bigbacc" | "cigbacc" | "nigbacc" | "aigbinv" | "bigbinv" | "cigbinv"
-            | "eigbinv" | "nigbinv" | "aigc" | "bigc" | "cigc" | "nigc" | "aigsd" | "bigsd"
-            | "cigsd" | "dlcig" | "ntox" | "pigcd" | "poxedge" | "toxref" | "xgl" | "xgw"
-            | "ngcon" | "rshg" | "xrcrg1" | "xrcrg2" | "eu" | "rdw" | "rdwmin" | "rsw"
-            | "rswmin" | "vfbcv" | "vfbsdoff" | "tvfbsdoff" | "bvs" | "ijthsrev" | "xjbvs" => false,
-            "gbmin" => body,
-            "saref" | "sbref" | "wlod" | "kvth0" | "lkvth0" | "wkvth0" | "pkvth0" | "llodvth"
-            | "wlodvth" | "stk2" | "lodk2" | "lodeta0" | "ku0" | "lku0" | "wku0" | "pku0"
-            | "llodku0" | "wlodku0" | "kvsat" | "steta0" | "tku0" => stress,
-            _ => true,
-        });
         Case {
             model,
-            osdi_only,
             ..base_case(sign, body, index)
         }
     }
@@ -3283,7 +3361,7 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             for body in [false, true] {
                 // High and low temperature, limiting, LOD, velocity and C-V options.
                 for index in 0..BIASES.len() {
-                    let mut c = sky_with_layout(sign, body, index, index == 4);
+                    let mut c = sky(sign, body, index);
                     c.temp = if index % 2 == 0 { -40. } else { 105. };
                     c.input.gmin = 3e-12;
                     if index == 0 {
@@ -3362,6 +3440,16 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
                 }
             }
         }
+        // PMOS bin 71. Near cutoff the leakage slopes cancel in G[B',S'].
+        // In the linear region the impact-ionization term in G[B',G] is tiny.
+        let mut cutoff = sky(-1., true, 0);
+        cutoff.instance.extend(parse("w=1.15e-6 l=1.7e-7"));
+        let mut linear = sky(-1., true, 2);
+        linear.instance.extend(parse("w=1.14e-6 l=1.65e-7"));
+        linear.input.v[0] = -0.013;
+        linear.input.v[GATE] = -1.8;
+        linear.input.v[DRAIN] = -0.01;
+        cases.extend([cutoff, linear]);
         cases.extend(cutoff_caps().map(|(c, _, _, _)| c));
         for sign in [1., -1.] {
             for body in [false, true] {
@@ -3522,19 +3610,27 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
         assert_ne!(single.charge[GATE].0, 0.);
         assert_ne!(single.c[GATE][GATE].0, 0.);
         let reference = values(&single, 0);
-        for instance in [
-            vec![(args[1].clone(), args[2].parse().unwrap())],
-            parse("m=4"),
-            parse("m=8 $mfactor=0.5"),
-            parse("$MFACTOR=2 M=2"),
-            parse("m=2 $mfactor=3 $mfactor=2"),
-            parse("m=3 m=4"),
+        for (instance, copies) in [
+            (vec![(args[1].clone(), args[2].parse().unwrap())], 4.),
+            (parse("m=4"), 4.),
+            (parse("m=8 $mfactor=0.5"), 0.5),
+            (parse("$mfactor=0.5 m=8"), 8.),
+            (parse("$MFACTOR=2 M=4"), 4.),
+            (parse("m=2 $mfactor=3 $mfactor=2"), 2.),
+            (parse("m=3 m=4"), 4.),
         ] {
             case.instance = instance;
+            let p = case.params();
+            assert_eq!((p.mi, p.mq), (copies, copies));
             let actual = values(&case.scalar(), 0);
             // I, Q, G and C precede the limiter state in values().
             for i in 0..2 * N + 2 * N * N {
-                assert_eq!(actual[i], 4. * reference[i], "{:?} slot {i}", case.instance);
+                assert_eq!(
+                    actual[i],
+                    copies * reference[i],
+                    "{:?} slot {i}",
+                    case.instance
+                );
             }
         }
     }
@@ -3580,6 +3676,11 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             assert_eq!(actual.vth0, expected.vth0);
             assert_eq!(actual.vfb, expected.vfb);
         }
+        assert_eq!(params("m=8 $mfactor=0.5", "").mi, 0.5);
+        assert_eq!(params("$mfactor=0.5 m=8", "").mq, 8.);
+        assert_eq!(params("m=8", "$mfactor=0.5").mi, 0.5);
+        assert_eq!(params("$mfactor=0.5", "m=8").mq, 8.);
+        assert_eq!(params("", "m=1e300 $mfactor=1e300").mi, 1e300);
         let caps = |instance| {
             params("dmcg=1e-7", instance)
                 .junction
@@ -3605,7 +3706,16 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             assert!(qualify_bsim4_soa(&input, &[], 27., None).is_none(), "{key}");
             assert!(qualify_bsim4_soa(&[], &input, 27., None).is_none(), "{key}");
         }
-        for s in ["vtho=0.6", "$mfactor=0", "m=-1", "m=1e300 $mfactor=1e300"] {
+        for s in [
+            "vtho=0.6",
+            "$mfactor=0",
+            "m=-1",
+            "m=1e300 mult_i=1e300",
+            "version=4.5",
+            "wmin=1e-6",
+            "kf=0",
+            "af=1",
+        ] {
             assert!(
                 qualify_bsim4_soa(&[], &parse(s), 27., None).is_none(),
                 "{s}"
@@ -3638,7 +3748,11 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
             for body in [false, true] {
                 let mut case = sky(sign, body, 3);
                 assert!(qualify_bsim4_soa(&case.model, &case.instance, case.temp, None).is_some());
-                for (key, value) in case.osdi_only {
+                for (key, value) in parse(
+                    "version=4.8 noimod=1 kf=1e-30 lintnoi=1e-6 noiax=1 lnoia=1 wmaxx=1
+                     rshg=1 xgl=1e-6 ngcon=0 toxref=0 aigc=1 rdw=1 rswmin=1 ku0we=0.05
+                     permod=2 igcmod=1 igbmod=1 rgatemod=1 rdsmod=1 diomod=2 capmod=0 mobmod=2",
+                ) {
                     case.model.push((key.clone(), value));
                     assert!(
                         qualify_bsim4_soa(&case.model, &case.instance, case.temp, None).is_none(),
@@ -3647,6 +3761,20 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
                     case.model.pop();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn complete_sky130_cards_keep_tnoimod_access_nodes_without_squares() {
+        for (sign, count) in [(1., 294), (-1., 337)] {
+            let mut case = sky(sign, true, 3);
+            assert_eq!(case.model.len(), count + 1); // TT card plus polarity
+            assert!(case.osdi_only.is_empty());
+            case.instance = parse("w=1.1e-6 l=1.6e-7");
+            let conductance = |c: &Case| c.params().junction.map(|j| j.conductance);
+            assert_eq!(conductance(&case), [1e3; 2]);
+            case.model.extend(parse("tnoiMod=0"));
+            assert_eq!(conductance(&case), [0.; 2]);
         }
     }
 
@@ -3774,7 +3902,7 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
         for (slot, (&x, &y)) in actual.iter().zip(expected).enumerate() {
             let rel = if x == y { 0. } else { ((x - y) / y).abs() };
             assert!(
-                x.is_finite() && y.is_finite() && rel <= 1e-9,
+                x.is_finite() && y.is_finite() && rel <= 1e-12,
                 "case {case}, slot {slot}, Rust {x:e}, OSDI {y:e}, relative error {rel:e}"
             );
             let k = match slot {
@@ -3992,7 +4120,35 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
         };
         crate::native::compile(&source, &exe, libraries);
 
-        let cases: Vec<_> = sweep().into_iter().chain(extended()).collect();
+        let mut cases: Vec<_> = sweep().into_iter().chain(extended()).collect();
+        for setters in ["m=8 $mfactor=0.5", "$mfactor=0.5 m=8"] {
+            let mut c = sky(1., true, 3);
+            c.instance.extend(parse(setters));
+            cases.push(c);
+        }
+
+        // Check the exceptions independently of the scalar equations. For
+        // each full card, omit one inert field at a time in the live model.
+        let mut identical = Vec::new();
+        for sign in [1., -1.] {
+            for body in [false, true] {
+                let mut c = sky(sign, body, 3);
+                c.instance = parse("w=1.1e-6 l=1.6e-7");
+                let full = cases.len();
+                cases.push(c.clone());
+                for (i, (key, value)) in c.model.iter().enumerate() {
+                    if inactive_sky130_input(key, *value, f64::from(body), false) {
+                        let mut omitted = c.clone();
+                        omitted.model.remove(i);
+                        identical.push((full, cases.len(), key.clone()));
+                        cases.push(omitted);
+                    }
+                }
+                c.model.extend(parse("fnoimod=0"));
+                identical.push((full, cases.len(), "fnoimod".into()));
+                cases.push(c);
+            }
+        }
         let mut peak = [0.; 5];
         for mode in [abi::ANALYSIS_DC | abi::ANALYSIS_STATIC, abi::ANALYSIS_TRAN] {
             let mut requests = String::new();
@@ -4020,8 +4176,16 @@ lodeta0=1 ku0=0 lku0=0 wku0=0 pku0=0 llodku0=0 wlodku0=1 kvsat=0 steta0=0 tku0=0
                 String::from_utf8_lossy(&result.stderr)
             );
             let out = String::from_utf8(result.stdout).unwrap();
-            assert_eq!(out.lines().count(), cases.len());
-            for (i, (c, line)) in cases.iter().zip(out.lines()).enumerate() {
+            let lines: Vec<_> = out.lines().collect();
+            assert_eq!(lines.len(), cases.len());
+            // The host prints 17 significant digits, enough to round-trip f64.
+            for &(full, variant, ref key) in &identical {
+                assert_eq!(
+                    lines[full], lines[variant],
+                    "mode {mode}, case {full}, {key}"
+                );
+            }
+            for (i, (c, line)) in cases.iter().zip(lines).enumerate() {
                 let expected: Vec<_> = line
                     .split_whitespace()
                     .map(|t| t.parse().unwrap())
