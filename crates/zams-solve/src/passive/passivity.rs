@@ -39,10 +39,12 @@ fn jacobi(h: &[C], n: usize, mut vectors: Option<&mut [Vec<C>]>) -> f64 {
         .iter()
         .map(|c| c.iter().map(|z| z.norm2()).sum())
         .collect();
-    let mut bound = 0.;
-    for _ in 0..16 {
+    for _ in 0..32 {
         let mut off = vec![0.; n];
         let mut changed = false;
+        // Bound the accumulated correlation of nearly orthogonal ports,
+        // but do not chase roundoff in the null space of a deficient matrix.
+        let floor = f64::EPSILON * norm.iter().copied().fold(0., f64::max);
         for j in 1..n {
             for i in 0..j {
                 let (left, right) = cols.split_at_mut(j);
@@ -54,7 +56,7 @@ fn jacobi(h: &[C], n: usize, mut vectors: Option<&mut [Vec<C>]>) -> f64 {
                 let b = z.abs();
                 off[i] += b;
                 off[j] += b;
-                if b <= 1e-14 * (norm[i] * norm[j]).sqrt() || b == 0. {
+                if b <= (f64::EPSILON * (norm[i] * norm[j]).sqrt()).max(floor) {
                     continue;
                 }
                 let d = (norm[j] - norm[i]) / (2. * b);
@@ -75,17 +77,18 @@ fn jacobi(h: &[C], n: usize, mut vectors: Option<&mut [Vec<C>]>) -> f64 {
                     }
                 }
                 norm[i] = (norm[i] - t * b).max(0.);
-                norm[j] += t * b;
+                norm[j] = (norm[j] + t * b).max(0.);
                 changed = true;
             }
         }
-        bound = norm.iter().zip(off).map(|(a, b)| a + b).fold(0., f64::max);
         if !changed {
+            let bound = norm.iter().zip(off).map(|(a, b)| a + b).fold(0., f64::max);
             return scale * bound.sqrt();
         }
     }
     // Entries measured during rotations do not describe one Gram matrix.
     // Recompute the row sums if the sweep limit was reached.
+    let mut bound = 0.;
     for (i, v) in cols.iter().enumerate() {
         let row = cols
             .iter()
@@ -171,6 +174,15 @@ fn project(h: &mut [C], n: usize, limit: f64) {
             for (i, x) in h.iter_mut().enumerate() {
                 *x -= u[i / n] * v[i % n].conj() * (s - limit);
             }
+        }
+    }
+    // Residual correlations and reconstruction roundoff can leave the
+    // full matrix above the limit even if each triplet is within it.
+    let gain = sigma(h, n);
+    if gain > limit {
+        let scale = (limit / gain).next_down();
+        for z in h {
+            *z = *z * scale;
         }
     }
 }
@@ -946,7 +958,45 @@ impl PassiveModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::passive::Mode;
+    use crate::passive::{noise::bosma_modes, Mode};
+
+    #[test]
+    fn coherent_gain_across_64_ports_is_clipped_before_thermal_noise() -> Result<()> {
+        // Every pair has Gram correlation below 1e-14, but the uniform
+        // incident wave has gain 1 + 63 * coupling.
+        let n = 64;
+        let coupling = 4.9e-15;
+        let mut h = vec![C::new(coupling, 0.); n * n];
+        for d in h.iter_mut().step_by(n + 1) {
+            d.re = 1.;
+        }
+        assert!(sigma(&h, n) > GAIN_LIMIT);
+        assert!(bosma_modes(&h, n, 1.).is_err());
+        let model =
+            PassiveModel::from_modes(vec![0.; n], h.iter().map(|z| z.re).collect(), vec![])?;
+        assert!(model.passivity_scale() < 1.);
+        clip_scattering(&mut h, n)?;
+        assert!(sigma(&h, n) <= 1.);
+        for s in [h, model.scattering(0.)] {
+            assert!(sigma(&s, n) <= GAIN_LIMIT);
+            let common = crate::circuit::compensated_sum(s.iter().map(|z| z.re)) / n as f64;
+            assert!(common <= GAIN_LIMIT, "common-mode gain {common}");
+            bosma_modes(&s, n, 1.)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn projection_covers_residual_correlations_below_the_rotation_floor() -> Result<()> {
+        let mut h = [C::new(0.375 * f64::EPSILON, 0.); 16];
+        for d in h.iter_mut().step_by(5) {
+            d.re = 1.;
+        }
+        assert!(sigma(&h, 4) > 1.);
+        clip_scattering(&mut h, 4)?;
+        assert!(sigma(&h, 4) <= 1.);
+        Ok(())
+    }
 
     #[test]
     fn asymmetric_rc_fit_preserves_dc_and_certifies_lossless_contact() -> Result<()> {
