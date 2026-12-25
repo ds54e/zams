@@ -168,13 +168,7 @@ fn parse(args: &[String]) -> Result<Options> {
 /// Read a regular Touchstone file of at most `MAX_INPUT_BYTES`.
 fn read_input(path: &Path) -> Result<(PathBuf, String, usize)> {
     let fail = |e: &dyn std::fmt::Display| outcome::input(format!("{}: {e}", path.display()));
-    let ext = path
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let ports = (1..=zams_solve::passive::MAX_PORTS)
-        .find(|n| ext == format!("s{n}p"))
+    let ports = crate::touchstone::extension_ports(path)
         .ok_or_else(|| usage(format!("{}: expected .s1p through .s64p", path.display())))?;
     let canonical = crate::source_text::canonicalize_input(path).map_err(|e| fail(&e))?;
     if !canonical.metadata().map_err(|e| fail(&e))?.is_file() {

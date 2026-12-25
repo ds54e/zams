@@ -247,6 +247,97 @@ impl StepKernel {
         Ok(a - b)
     }
 
+    /// Response to one isolated bit: [`Self::ramp`] of `rise`, minus the same
+    /// edge one `ui` later. A zero `rise` gives [`Self::pulse`].
+    pub fn bit(&self, t: f64, ui: f64, rise: f64) -> Result<f64> {
+        if !ui.is_finite() || ui <= 0.0 {
+            return Err(error("step kernel: ui must be positive and finite"));
+        }
+        Ok(self.ramp(t, rise)? - self.ramp(t - ui, rise)?)
+    }
+
+    /// Bound on `|bit|` at every time from `t`, or with `sum` on the total
+    /// `Σ_{k≥0} |bit(t + k·ui)|`. Infinite until both edges have settled.
+    fn bit_envelope(&self, t: f64, ui: f64, rise: f64, sum: bool) -> f64 {
+        let age = t - self.delay - ui - rise;
+        if age.is_nan() || age < 0.0 {
+            return f64::INFINITY;
+        }
+        // Past both edges a mode contributes r·K(ui)·exp(p·τ), averaged over
+        // a rise interval that starts no earlier than `age`.
+        let bound = |pole: C, residue: C, copies: f64| {
+            let k = step_kernel(pole, ui);
+            let first =
+                copies * residue.re.hypot(residue.im) * k.re.hypot(k.im) * (pole.re * age).exp();
+            if sum && first > 0.0 {
+                first / -(pole.re * ui).exp_m1()
+            } else {
+                first
+            }
+        };
+        self.modes
+            .iter()
+            .map(|mode| match *mode {
+                Mode::Real { pole, residue } => bound(C::new(pole, 0.0), C::new(residue, 0.0), 1.0),
+                Mode::ConjugatePair { pole, residue } => bound(pole, residue, 2.0),
+            })
+            .sum()
+    }
+
+    /// Upper bound on `Σ_{k≥0} |bit(t + k·ui)|` from the pole envelopes.
+    pub fn bit_tail(&self, t: f64, ui: f64, rise: f64) -> f64 {
+        self.bit_envelope(t, ui, rise, true)
+    }
+
+    /// Time and value of the largest [`Self::bit`] response. A flat top is
+    /// sampled at its center. A response that is never positive returns zero.
+    pub fn bit_peak(&self, ui: f64, rise: f64) -> Result<(f64, f64)> {
+        const STEPS: usize = 64;
+        const MAX_UI: usize = 1 << 14;
+        let at = |i: f64| self.delay + i / STEPS as f64 * ui;
+        let (mut first, mut last, mut best) = (0, 0, 0.0_f64);
+        let mut settled = false;
+        for i in 0..STEPS * MAX_UI {
+            let t = at(i as f64);
+            if i % STEPS == 0 && self.bit_envelope(t, ui, rise, false) <= best.max(1e-12) {
+                settled = true;
+                break;
+            }
+            let y = self.bit(t, ui, rise)?;
+            if y > best * (1.0 + 1e-12) {
+                (first, last, best) = (i, i, y);
+            } else if last + 1 == i && y >= best * (1.0 - 1e-12) {
+                last = i;
+            }
+        }
+        if !settled {
+            return Err(error("step kernel: no bit response peak within 16384 UI"));
+        }
+        if first != last {
+            let t = at((first + last) as f64 / 2.0);
+            return Ok((t, self.bit(t, ui, rise)?));
+        }
+        // Golden-section refinement between the neighboring grid points.
+        let golden = (5.0_f64.sqrt() - 1.0) / 2.0;
+        let (mut lo, mut hi) = (at(first as f64 - 1.0), at(first as f64 + 1.0));
+        let mut peak = (at(first as f64), best);
+        for _ in 0..40 {
+            let (a, b) = (hi - golden * (hi - lo), lo + golden * (hi - lo));
+            let (ya, yb) = (self.bit(a, ui, rise)?, self.bit(b, ui, rise)?);
+            for (t, y) in [(a, ya), (b, yb)] {
+                if y > peak.1 {
+                    peak = (t, y);
+                }
+            }
+            if ya > yb {
+                hi = b;
+            } else {
+                lo = a;
+            }
+        }
+        Ok(peak)
+    }
+
     /// Evaluate the step response on a strictly increasing finite time grid.
     pub fn evaluate(&self, times: &[f64]) -> Result<Vec<f64>> {
         let mut out = Vec::with_capacity(times.len());

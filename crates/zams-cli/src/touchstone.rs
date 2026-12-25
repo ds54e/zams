@@ -684,6 +684,21 @@ impl Samples<'_> {
 /// Fit a standalone Touchstone payload with the same causal passive fit and
 /// residual gate used by nport instances. `ports` comes from the extension.
 pub(crate) fn fit_standalone(path: &Path, text: &str, ports: usize) -> Result<PassiveModel> {
+    Ok(fit_standalone_bounded(path, text, ports)?.model)
+}
+
+/// A fitted network with the measured band and the accuracy of the fit there.
+pub(crate) struct BoundedFit {
+    pub model: PassiveModel,
+    /// First and last measured frequency.
+    pub band: (f64, f64),
+    /// Row-major error magnitude of each scattering entry: the largest error
+    /// at a measured frequency, and never less than the -60 dB RMS fit gate.
+    pub error: Vec<f64>,
+}
+
+/// [`fit_standalone`] that also reports how closely the model follows the file.
+pub(crate) fn fit_standalone_bounded(path: &Path, text: &str, ports: usize) -> Result<BoundedFit> {
     let instance = Instance {
         clip: false,
         name: String::new(),
@@ -696,11 +711,39 @@ pub(crate) fn fit_standalone(path: &Path, text: &str, ports: usize) -> Result<Pa
         },
     };
     let mut data = parse::read(text, ports)?;
-    let band = *data
+    let (Some(&first), Some(&last)) = (data.hz.first(), data.hz.last()) else {
+        return Err("Touchstone file has no frequency samples".into());
+    };
+    let model = data.fit(&instance, false)?.with_measured_band(last)?;
+    let mut peak = vec![0_f64; ports * ports];
+    let mut power = vec![0_f64; ports * ports];
+    for (&hz, matrix) in data
         .hz
-        .last()
-        .ok_or("Touchstone file has no frequency samples")?;
-    Ok(data.fit(&instance, false)?.with_measured_band(band)?)
+        .iter()
+        .zip(data.scattering.chunks_exact(ports * ports))
+    {
+        for (k, (a, &b)) in model.scattering(hz).into_iter().zip(matrix).enumerate() {
+            peak[k] = peak[k].max((a - b).abs());
+            power[k] += b.abs().powi(2);
+        }
+    }
+    let count = data.hz.len() as f64;
+    let error = peak
+        .iter()
+        .zip(&power)
+        .map(|(e, p)| e.max(1e-3 * (p / count).sqrt()))
+        .collect();
+    Ok(BoundedFit {
+        model,
+        band: (first, last),
+        error,
+    })
+}
+
+/// Port count named by a `.sNp` extension, or None outside `.s1p` to `.s64p`.
+pub(crate) fn extension_ports(path: &Path) -> Option<usize> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    (1..=TOUCHSTONE_PORTS).find(|n| ext == format!("s{n}p"))
 }
 
 pub(super) fn clip_policy(policy: Option<&str>) -> Result<bool> {

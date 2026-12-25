@@ -1,5 +1,7 @@
-//! `zams check si`: grade a file of measured intervals with the [`si`] core.
+//! `zams check si`: grade measured intervals, or intervals computed from a
+//! fitted Touchstone channel, with the [`si`] core.
 use super::si::{Finding, Interval, Mask, SiBatch, SiError, Verdict};
+use super::si_channel::{self, ChannelSpec};
 use crate::{
     outcome::{self, Check, Exit, Located},
     Result,
@@ -16,24 +18,35 @@ const METRICS: [(&str, &str); 5] = [
     ("zmask", "ohm"),
 ];
 
-struct Measurement {
-    name: String,
-    unit: &'static str,
-    interval: Interval,
-    mask: Mask,
+pub(super) struct Measurement {
+    pub name: String,
+    pub unit: &'static str,
+    pub interval: Interval,
+    pub mask: Mask,
 }
 
-fn invalid(e: SiError) -> Box<dyn std::error::Error> {
+pub(super) fn invalid(e: SiError) -> Box<dyn std::error::Error> {
     Exit::from_code(Some(e.exit_code())).error(e)
 }
 
-fn mask(j: &mut Json<'_>) -> Result<Mask> {
+pub(super) fn mask(j: &mut Json<'_>) -> Result<Mask> {
+    mask_with(
+        j,
+        |key, _| Err(format!("unknown mask field {key:?}").into()),
+    )
+}
+
+/// Read mask edges, passing any other field to `other`.
+pub(super) fn mask_with(
+    j: &mut Json<'_>,
+    mut other: impl FnMut(&str, &mut Json<'_>) -> Result<()>,
+) -> Result<Mask> {
     let (mut lower, mut upper) = (None, None);
     j.object(|key, j| {
         match key {
             "lower" => lower = Some(j.finite()?),
             "upper" => upper = Some(j.finite()?),
-            _ => return Err(format!("unknown mask field {key:?}").into()),
+            _ => other(key, j)?,
         }
         Ok(())
     })?;
@@ -86,13 +99,15 @@ fn measurement(j: &mut Json<'_>) -> Result<Measurement> {
     })
 }
 
-fn document(j: &mut Json<'_>) -> Result<SiBatch> {
+fn document(j: &mut Json<'_>) -> Result<(Vec<Measurement>, ChannelSpec)> {
     let mut version = None;
     let mut measurements = Vec::new();
+    let mut channel = ChannelSpec::default();
     j.object(|key, j| {
         match key {
             "schema_version" => version = Some(j.schema_version(&[1])?),
             "measurements" => measurements = j.array(measurement)?,
+            _ if channel.field(key, j)? => {}
             _ => return Err(format!("unknown SI field {key:?}").into()),
         }
         Ok(())
@@ -100,9 +115,13 @@ fn document(j: &mut Json<'_>) -> Result<SiBatch> {
     if version.is_none() {
         return Err("missing schema_version (expected 1)".into());
     }
-    if !j.rest().is_empty() || measurements.is_empty() {
+    if !j.rest().is_empty() || (measurements.is_empty() && !channel.requested()) {
         return Err("expected one document with a nonempty measurements array".into());
     }
+    Ok((measurements, channel))
+}
+
+fn grade(measurements: Vec<Measurement>) -> Result<SiBatch> {
     let mut names = BTreeSet::new();
     let mut batch = SiBatch::new();
     for m in measurements {
@@ -146,8 +165,12 @@ fn check(f: &Finding) -> Check {
 }
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
-    let Some(flags) =
-        crate::parse_flags_with_inputs(args, &["--json"], |_, _| false, |_| Ok("FILE.json"))?
+    let Some(flags) = crate::parse_flags_with_inputs(
+        args,
+        &["--json", "--channel"],
+        |_, _| false,
+        |_| Ok("FILE.json"),
+    )?
     else {
         writeln!(outcome::stdout(), "{}", super::HELP)?;
         return Ok(());
@@ -160,7 +183,18 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     outcome::phase(Exit::Input);
     let text = super::input_text(path).map_err(|e| outcome::input(e.to_string()))?;
     let mut json = Json::new(&text, "SI measurements");
-    let batch = document(&mut json)
+    let parsed = document(&mut json).and_then(|(mut measurements, mut channel)| {
+        if let Some(file) = flags.get("--channel") {
+            channel.select(file.into());
+        } else {
+            channel.resolve(path.parent().unwrap_or(Path::new("")));
+        }
+        if channel.requested() {
+            measurements.extend(si_channel::measure(&channel)?);
+        }
+        grade(measurements)
+    });
+    let batch = parsed
         .map_err(|e| outcome::input(format!("{}: {}: {e}", path.display(), json.pointer())))?;
 
     let count = |v| batch.findings.iter().filter(|f| f.verdict == v).count();

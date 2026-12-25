@@ -183,6 +183,42 @@ wholly outside fails (exit 1). One that straddles an edge is INCONCLUSIVE
 (exit 5). Invalid files exit 3. Each JSON check reports the interval end with
 the smallest margin. `summary.findings` retains the full intervals and masks.
 
+### Grade a fitted channel
+
+The same command can compute the intervals from a Touchstone file of 1 to 64 ports.
+
+```json
+{"schema_version":1,"channel":"link.s4p","thru":[2,1],"aggressors":[[2,3]],
+ "bit_rate_hz":1e10,"rise_s":1e-11,"masks":{
+  "il_nyquist_db":{"upper":6},"rl_db":[{"hz":2e9,"lower":10}],
+  "xtalk_nyquist_db":{"upper":-30},"eye_height_v":{"lower":0.4}}}
+```
+
+`channel` is relative to the JSON file. `--channel FILE.sNp` overrides it and
+is relative to the working directory. Port pairs are `[out,in]`, and `thru`
+defaults to `[2,1]`. Give the rate as `bit_rate_hz` or `ui_s`. `limits` is an
+alias for `masks`. A file can hold both `measurements` and a channel.
+
+| Mask | Value |
+| --- | --- |
+| `il_nyquist_db`, `il_db` | Insertion loss of `thru` |
+| `rl_nyquist_db`, `rl_db` | Return loss at the `thru` input |
+| `xtalk_nyquist_db`, `xtalk_db` | Gain of each aggressor path, one check per path |
+| `pulse_peak_v` | Largest value of the single-bit response |
+| `eye_height_v` | That main cursor minus the magnitudes of all other cursors, spaced by one unit interval, and of every aggressor cursor |
+
+The `_db` forms take an array of masks with `hz`. Frequencies must lie in the
+measured band. Voltages assume a 1 V incident step at matched ports, with a
+linear edge of `rise_s`. Aggressors switch in step with the victim and are
+sampled at its peak.
+
+Each interval widens the model value by the fit error of its path. That error
+is the largest deviation at any file frequency, or the -60 dB fit limit if
+larger. Eye intervals grow with the number of significant cursors. The error
+between samples is assumed no larger, and response beyond the last file
+frequency is the model's extrapolation and is not covered by the interval.
+Unreadable, non-passive or poorly fitted channels exit 3.
+
 ## Waveforms
 
 Start with [the RC example](netlists.md#standalone-rc-example). Windows are inclusive. `--run N` is zero-based.

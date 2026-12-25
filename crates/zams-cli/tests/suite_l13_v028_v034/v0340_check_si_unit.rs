@@ -449,3 +449,272 @@ fn cli_rejects_control_characters_in_measurement_names() {
         "parse error names the file: {out}"
     );
 }
+
+/// Time constant of the shunt capacitor in the generated channels.
+const TAU: f64 = 20e-12;
+/// Unit interval of three time constants, so a bit settles to 1 - exp(-3).
+const UI: f64 = 60e-12;
+
+/// Write `pairs` coupled copies of a shunt-C line with ports (in, out) per
+/// line. `own` scales each line and `cross` its coupling to the other one.
+fn write_channel(dir: &Case, name: &str, pairs: usize, own: f64, cross: f64) {
+    use std::fmt::Write as _;
+    let n = 2 * pairs;
+    let mut text = String::from("# HZ S RI R 50\n");
+    for i in 0..=100 {
+        let hz = i as f64 * 0.5e9;
+        let x = std::f64::consts::TAU * hz * TAU;
+        let d = 1. + x * x;
+        // S21 = 1/(1+jx) and S11 = -jx/(1+jx).
+        let (thru, refl) = ((1. / d, -x / d), (-x * x / d, -x / d));
+        write!(text, "{hz:e}").unwrap();
+        for row in 0..n {
+            for col in 0..n {
+                let (re, im) = if row % 2 == col % 2 { refl } else { thru };
+                let gain = if row / 2 == col / 2 { own } else { cross };
+                write!(text, " {:.17e} {:.17e}", gain * re, gain * im).unwrap();
+            }
+            if n > 2 {
+                text.push('\n');
+            }
+        }
+        if n == 2 {
+            text.push('\n');
+        }
+    }
+    std::fs::write(dir.0.join(name), text).unwrap();
+}
+
+/// Grade `fields` after the schema version, from `spec/si.json`.
+fn check_channel(dir: &Case, fields: &str, flags: &[&str]) -> std::process::Output {
+    std::fs::create_dir_all(dir.0.join("spec")).unwrap();
+    let text = format!(r#"{{"schema_version":1,{fields}}}"#);
+    std::fs::write(dir.0.join("spec/si.json"), text).unwrap();
+    zams(
+        dir,
+        &[&["check", "si", "spec/si.json", "--json"], flags].concat(),
+    )
+}
+
+/// Interval of the finding called `name`.
+fn finding(text: &str, name: &str) -> (f64, f64) {
+    let end = text.find(&format!(r#","name":"{name}","status""#)).unwrap();
+    let start = text[..end].rfind(r#"{"interval":["#).unwrap() + 13;
+    let body = &text[start..];
+    let (lo, hi) = body[..body.find(']').unwrap()].split_once(',').unwrap();
+    (lo.parse().unwrap(), hi.parse().unwrap())
+}
+
+/// Require a narrow interval centered on `exact`.
+fn assert_exact(text: &str, name: &str, exact: f64, width: f64) {
+    let (lo, hi) = finding(text, name);
+    assert!(lo < exact && exact < hi, "{name}: {exact} in [{lo}, {hi}]");
+    assert!(hi - lo < width, "{name}: [{lo}, {hi}]");
+    let center = (lo + hi) / 2.;
+    assert!(
+        (center - exact).abs() < 1e-3 * width,
+        "{name}: {center} vs {exact}"
+    );
+}
+
+fn loss_db(x: f64) -> f64 {
+    10. * (1. + x * x).log10()
+}
+
+#[test]
+fn channel_masks_match_the_analytic_low_pass() {
+    let dir = Case::new();
+    write_channel(&dir, "lp.s2p", 1, 1., 0.);
+    let spec = format!(
+        r#""channel":"../lp.s2p","ui_s":{UI:e},"masks":{{
+        "il_nyquist_db":{{"upper":4}},"rl_nyquist_db":{{"lower":2}},
+        "il_db":[{{"hz":2e9,"upper":1}}],
+        "pulse_peak_v":{{"lower":0.9,"upper":1}},"eye_height_v":{{"lower":0.85}}}}"#
+    );
+    let text = result_v2(&check_channel(&dir, &spec, &[]), 0, "PASS");
+    let x = std::f64::consts::PI / UI * TAU;
+    assert_exact(&text, "il_nyquist_db", loss_db(x), 0.05);
+    assert_exact(&text, "rl_nyquist_db", loss_db(1. / x), 0.05);
+    let x = std::f64::consts::TAU * 2e9 * TAU;
+    assert_exact(&text, "il_db@2e9", loss_db(x), 0.05);
+    // h0 = 1 - exp(-3) and h_k = h0 exp(-3k), so the ISI sums to exp(-3).
+    let isi = (-UI / TAU).exp();
+    assert_exact(&text, "pulse_peak_v", 1. - isi, 0.01);
+    assert_exact(&text, "eye_height_v", 1. - 2. * isi, 0.03);
+    assert!(text.contains(r#""channel":{"path":"#), "{text}");
+}
+
+#[test]
+fn channel_finite_rise_matches_the_analytic_eye() {
+    let dir = Case::new();
+    write_channel(&dir, "lp.s2p", 1, 1., 0.);
+    let spec = format!(
+        r#""channel":"../lp.s2p","ui_s":{UI:e},"rise_s":2e-11,
+        "limits":{{"pulse_peak_v":{{"lower":0.8}},"eye_height_v":{{"lower":0.7}}}}"#
+    );
+    let text = result_v2(&check_channel(&dir, &spec, &[]), 0, "PASS");
+    // With a rise of one time constant and a bit of three, the response
+    // still rises after the falling edge starts at u = 3. The peak is where
+    // the output equals the falling input.
+    let settle = |u: f64| 1. - (std::f64::consts::E - 1.) * (-u).exp();
+    let fall = |v: f64| v - 1. + (-v).exp();
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..80 {
+        let v = (lo + hi) / 2.;
+        if settle(3. + v) - fall(v) < 1. - v {
+            lo = v;
+        } else {
+            hi = v;
+        }
+    }
+    let peak = settle(3. + lo) - fall(lo);
+    // Sampling phase is `lo` time constants past the edge. The cursor before
+    // it sees only the partial rise, and the ones after it decay by exp(-3).
+    let pre = fall(lo);
+    let post = settle(6. + lo) - settle(3. + lo);
+    let isi = pre + post / (1. - (-3_f64).exp());
+    assert_exact(&text, "pulse_peak_v", peak, 0.01);
+    assert_exact(&text, "eye_height_v", peak - isi, 0.03);
+}
+
+#[test]
+fn channel_tight_masks_fail_and_edges_are_inconclusive() {
+    let dir = Case::new();
+    write_channel(&dir, "lp.s2p", 1, 1., 0.);
+    let run = |mask: &str| {
+        let spec = format!(r#""channel":"../lp.s2p","ui_s":{UI:e},"masks":{{{mask}}}"#);
+        check_channel(&dir, &spec, &[])
+    };
+    for mask in [
+        r#""eye_height_v":{"lower":0.95}"#,
+        r#""il_nyquist_db":{"upper":1},"eye_height_v":{"lower":0.5}"#,
+    ] {
+        let text = result_v2(&run(mask), 1, "FAIL");
+        assert!(text.contains(r#""code":"SI_MASK_VIOLATION""#), "{text}");
+    }
+    let exact = 1. - 2. * (-UI / TAU).exp();
+    let text = result_v2(
+        &run(&format!(r#""eye_height_v":{{"lower":{exact}}}"#)),
+        5,
+        "INCONCLUSIVE",
+    );
+    assert!(text.contains(r#""code":"SI_MASK_STRADDLED""#), "{text}");
+}
+
+#[test]
+fn channel_crosstalk_closes_the_eye() {
+    let dir = Case::new();
+    let (own, cross) = (0.8, 0.15);
+    write_channel(&dir, "pair.s4p", 2, own, cross);
+    let run = |aggressors: &str, xtalk: &str| {
+        let spec = format!(
+            r#""channel":"../pair.s4p","ui_s":{UI:e},{aggressors}
+            "masks":{{{xtalk}"eye_height_v":{{"lower":0.65}}}}"#
+        );
+        check_channel(&dir, &spec, &[])
+    };
+    let open = own * (1. - 2. * (-UI / TAU).exp());
+    let text = result_v2(&run("", ""), 0, "PASS");
+    assert_exact(&text, "eye_height_v", open, 0.03);
+    // All aggressor cursors are positive and sum to its DC gain.
+    let xtalk = r#""xtalk_nyquist_db":{"upper":-10},"#;
+    let text = result_v2(&run(r#""aggressors":[[2,3]],"#, xtalk), 1, "FAIL");
+    assert_exact(&text, "eye_height_v", open - cross, 0.03);
+    let x = std::f64::consts::PI / UI * TAU;
+    let gain = 20. * cross.log10() - loss_db(x);
+    assert_exact(&text, "xtalk_nyquist_db[2,3]", gain, 0.05);
+    assert!(text.contains(r#""failed":1"#), "{text}");
+}
+
+#[test]
+fn channel_flag_overrides_the_document() {
+    let dir = Case::new();
+    write_channel(&dir, "lp.s2p", 1, 1., 0.);
+    let masks = format!(r#""ui_s":{UI:e},"masks":{{"eye_height_v":{{"lower":0.5}}}}"#);
+    let flag = ["--channel", "lp.s2p"];
+    result_v2(&check_channel(&dir, &masks, &flag), 0, "PASS");
+    let both = format!(r#""channel":"none.s2p",{masks}"#);
+    result_v2(&check_channel(&dir, &both, &flag), 0, "PASS");
+    // A deck called `si` does not capture the channel form.
+    std::fs::write(dir.0.join("si"), "deck\n.end\n").unwrap();
+    result_v2(&check_channel(&dir, &masks, &flag), 0, "PASS");
+    // Supplied measurements are graded next to the channel.
+    let mixed = format!(
+        r#"{masks},"measurements":[{{"metric":"tdr","interval":[49,51],"mask":{{"upper":55}}}}]"#
+    );
+    let text = result_v2(&check_channel(&dir, &mixed, &flag), 0, "PASS");
+    assert!(text.contains(r#""total":2"#), "{text}");
+    result_v2(&check_channel(&dir, &masks, &["--channel"]), 2, "ERROR");
+}
+
+#[test]
+fn channel_bad_inputs_exit_three() {
+    let dir = Case::new();
+    write_channel(&dir, "lp.s2p", 1, 1., 0.);
+    std::fs::write(dir.0.join("bad.s2p"), "# HZ S RI R 50\n0 nope\n").unwrap();
+    std::fs::create_dir(dir.0.join("dir.s2p")).unwrap();
+    let good = format!(
+        r#""channel":"../lp.s2p","ui_s":{UI:e},"masks":{{"eye_height_v":{{"lower":0.5}}}}"#
+    );
+    let mut cases = vec![
+        (good.replace("lp.s2p", "none.s2p"), "none.s2p"),
+        (good.replace("lp.s2p", "dir.s2p"), "expected a regular file"),
+        (good.replace("lp.s2p", "bad.s2p"), "bad.s2p"),
+        (
+            good.replace("lp.s2p", "lp.txt"),
+            "expected .s1p through .s64p",
+        ),
+        (
+            format!(r#"{good},"thru":[3,1]"#),
+            "[3,1] is outside the 2-port",
+        ),
+        (format!(r#"{good},"thru":[0,1]"#), "one-based port number"),
+        (
+            format!(r#"{good},"aggressors":[[2,9]]"#),
+            "[2,9] is outside",
+        ),
+        (format!(r#"{good},"aggressors":[[2,1]]"#), "repeats a path"),
+        (
+            format!(r#"{good},"bit_rate_hz":1e10"#),
+            "either bit_rate_hz or ui_s",
+        ),
+        (
+            good.replace("\"ui_s\":6e-11,", ""),
+            "require bit_rate_hz or ui_s",
+        ),
+        (
+            good.replace("eye_height_v", "eye_v"),
+            "unknown channel mask",
+        ),
+        (
+            good.replace("eye_height_v", "xtalk_nyquist_db"),
+            "require aggressors",
+        ),
+        (
+            good.replace(r#""eye_height_v":{"#, r#""il_db":[{"hz":9e10,"#)
+                .replace("0.5}", "0.5}]"),
+            "outside the measured band",
+        ),
+        (
+            r#""channel":"../lp.s2p""#.to_owned(),
+            "channel requires masks",
+        ),
+    ];
+    #[cfg(unix)]
+    {
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.0.join("fifo.s2p"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        cases.push((
+            good.replace("lp.s2p", "fifo.s2p"),
+            "expected a regular file",
+        ));
+    }
+    for (spec, reason) in cases {
+        let out = result_v2(&check_channel(&dir, &spec, &[]), 3, "ERROR");
+        assert!(out.contains(reason), "missing {reason} in {out}");
+        assert!(out.contains(r#""code":"INPUT""#), "{out}");
+    }
+}

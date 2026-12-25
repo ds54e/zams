@@ -1,0 +1,402 @@
+//! Intervals for `zams check si` computed from a fitted Touchstone channel.
+//!
+//! Every interval is the model value widened by the fit error of its scattering
+//! entry over the measured band (see `touchstone::BoundedFit`). The fitted
+//! extrapolation beyond the last measured frequency has no reference to
+//! compare against, so it adds nothing to the width.
+use super::si::{Interval, Mask};
+use super::si_run::{invalid, mask, mask_with, Measurement};
+use crate::{
+    outcome,
+    source_text::{read_input_text, MAX_DATA_BYTES},
+    touchstone::{self, BoundedFit},
+    Result,
+};
+use std::path::{Path, PathBuf};
+use zams_cli::cosim_config::reader::Json;
+use zams_solve::passive::step::StepKernel;
+
+/// Cursors summed exactly per path. The pole envelopes bound any remainder.
+const MAX_CURSORS: usize = 1 << 16;
+/// Remainder of the cursor sum treated as settled, in volts.
+const SETTLED: f64 = 1e-9;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Metric {
+    InsertionLoss,
+    ReturnLoss,
+    Crosstalk,
+    PulsePeak,
+    EyeHeight,
+}
+
+struct Request {
+    metric: Metric,
+    /// Explicit frequency, or None for Nyquist and time-domain metrics.
+    hz: Option<f64>,
+    name: String,
+    mask: Mask,
+}
+
+/// Channel fields of an SI document.
+#[derive(Default)]
+pub(super) struct ChannelSpec {
+    path: Option<PathBuf>,
+    thru: Option<(usize, usize)>,
+    aggressors: Vec<(usize, usize)>,
+    /// Unit interval and Nyquist frequency.
+    rate: Option<(f64, f64)>,
+    rise: Option<f64>,
+    masks: Option<Vec<Request>>,
+}
+
+fn positive(j: &mut Json<'_>) -> Result<f64> {
+    let v = j.finite()?;
+    if v <= 0. {
+        return Err("expected a positive number".into());
+    }
+    Ok(v)
+}
+
+fn port(j: &mut Json<'_>) -> Result<usize> {
+    j.number()?
+        .parse()
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| "expected a one-based port number".into())
+}
+
+fn entry(j: &mut Json<'_>) -> Result<(usize, usize)> {
+    match j.array(port)?[..] {
+        [output, input] => Ok((output, input)),
+        _ => Err("expected [out, in] port numbers".into()),
+    }
+}
+
+fn requests(j: &mut Json<'_>) -> Result<Vec<Request>> {
+    use Metric::*;
+    let mut out = Vec::new();
+    j.object(|key, j| {
+        let (metric, points) = match key {
+            "il_nyquist_db" => (InsertionLoss, false),
+            "rl_nyquist_db" => (ReturnLoss, false),
+            "xtalk_nyquist_db" => (Crosstalk, false),
+            "il_db" => (InsertionLoss, true),
+            "rl_db" => (ReturnLoss, true),
+            "xtalk_db" => (Crosstalk, true),
+            "pulse_peak_v" => (PulsePeak, false),
+            "eye_height_v" => (EyeHeight, false),
+            _ => return Err(format!("unknown channel mask {key:?}").into()),
+        };
+        if !points {
+            out.push(Request {
+                metric,
+                hz: None,
+                name: key.to_owned(),
+                mask: mask(j)?,
+            });
+            return Ok(());
+        }
+        out.extend(j.array(|j| {
+            let mut hz = None;
+            let mask = mask_with(j, |field, j| {
+                if field != "hz" {
+                    return Err(format!("unknown mask field {field:?}").into());
+                }
+                hz = Some(j.nonnegative()?);
+                Ok(())
+            })?;
+            let hz = hz.ok_or("mask point requires hz")?;
+            Ok(Request {
+                metric,
+                hz: Some(hz),
+                name: format!("{key}@{hz:e}"),
+                mask,
+            })
+        })?);
+        Ok(())
+    })?;
+    if out.is_empty() {
+        return Err("expected at least one channel mask".into());
+    }
+    Ok(out)
+}
+
+impl ChannelSpec {
+    /// Read one document field. Returns false when the key is not a channel field.
+    pub fn field(&mut self, key: &str, j: &mut Json<'_>) -> Result<bool> {
+        match key {
+            "channel" => self.path = Some(j.string()?.into()),
+            "thru" => self.thru = Some(entry(j)?),
+            "aggressors" => self.aggressors = j.array(entry)?,
+            "bit_rate_hz" | "ui_s" => {
+                let v = positive(j)?;
+                let rate = if key == "ui_s" {
+                    (v, 0.5 / v)
+                } else {
+                    (1. / v, 0.5 * v)
+                };
+                if !rate.0.is_normal() || !rate.1.is_normal() {
+                    return Err("bit rate is outside the representable range".into());
+                }
+                if self.rate.replace(rate).is_some() {
+                    return Err("use either bit_rate_hz or ui_s".into());
+                }
+            }
+            "rise_s" => self.rise = Some(j.nonnegative()?),
+            "masks" | "limits" => {
+                if self.masks.replace(requests(j)?).is_some() {
+                    return Err("use either masks or limits".into());
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// True once the document or command line asks for a channel.
+    pub fn requested(&self) -> bool {
+        self.path.is_some()
+            || self.thru.is_some()
+            || !self.aggressors.is_empty()
+            || self.rate.is_some()
+            || self.rise.is_some()
+            || self.masks.is_some()
+    }
+
+    /// Use a channel file named on the command line.
+    pub fn select(&mut self, file: PathBuf) {
+        self.path = Some(file);
+    }
+
+    /// Resolve a channel path from the document against its directory.
+    pub fn resolve(&mut self, base: &Path) {
+        if let Some(path) = &mut self.path {
+            *path = base.join(&*path);
+        }
+    }
+}
+
+/// Loss in dB of a gain known to within `error`. A zero gain reports the loss
+/// of the smallest normal number, about 6153 dB, because intervals are finite.
+fn loss(gain: f64, error: f64) -> (f64, f64) {
+    let db = |g: f64| -20. * g.max(f64::MIN_POSITIVE).log10();
+    (db(gain + error), db(gain - error))
+}
+
+/// Bit response cursors of one path, taken at the victim's sampling phase.
+struct Cursors {
+    /// `Σ|h_k|`, including the main cursor of the victim.
+    sum: f64,
+    /// Bound on the cursors that were not summed.
+    tail: f64,
+    /// Bound on the error of `sum`, main cursor included.
+    error: f64,
+    count: usize,
+}
+
+/// Smallest cursor count whose remaining tail is at most `limit`.
+fn settled(tail: impl Fn(usize) -> f64, limit: f64) -> usize {
+    let (mut lo, mut hi) = (0, MAX_CURSORS);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if tail(mid) <= limit {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// Sum the cursors and bound the effect of a fit error of at most `error` at
+/// every frequency up to `band` hertz.
+///
+/// The spectrum of the sampled error is the error times the aliased bit
+/// spectrum `Σ_m |sinc(f·ui + m)|`. That sum is at most 4/π for the two nearest
+/// terms plus 2/(πj) for each further pair, which bounds the root sum square
+/// of the cursor errors. Cauchy-Schwarz then bounds their absolute sum over the
+/// cursors where the response still exceeds the fit error.
+fn cursors(
+    k: &StepKernel,
+    sample: f64,
+    ui: f64,
+    rise: f64,
+    error: f64,
+    band: f64,
+) -> Result<Cursors> {
+    let first = sample + ((k.delay() - sample) / ui).ceil() * ui;
+    let at = |i: usize| first + i as f64 * ui;
+    let tail = |i: usize| k.bit_tail(at(i), ui, rise);
+    let count = settled(tail, SETTLED);
+    let mut sum = 0.;
+    for i in 0..count {
+        sum += k.bit(at(i), ui, rise)?.abs();
+    }
+    let pairs = (band * ui).min(1e6) as usize;
+    let alias =
+        (2. + (1..=pairs).map(|j| 1. / j as f64).sum::<f64>()) * std::f64::consts::FRAC_2_PI;
+    let active = settled(tail, error.max(SETTLED)).max(1);
+    Ok(Cursors {
+        sum,
+        tail: tail(count),
+        error: (active as f64).sqrt() * error * alias,
+        count,
+    })
+}
+
+/// Bound on one sample of the bit response, `2·error·∫|sinc|` over the band.
+/// The first lobe integrates to less than 0.59, lobe n to at most 2/(π²n).
+fn sample_error(error: f64, ui: f64, band: f64) -> f64 {
+    let lobes = (band * ui).min(1e6) as usize;
+    let side: f64 = (1..=lobes).map(|n| 1. / n as f64).sum();
+    2. * error * (0.59 + 2. / std::f64::consts::PI.powi(2) * side)
+}
+
+/// Fit the channel and evaluate every requested metric.
+pub(super) fn measure(spec: &ChannelSpec) -> Result<Vec<Measurement>> {
+    let path = spec
+        .path
+        .as_deref()
+        .ok_or("channel masks require a channel")?;
+    let masks = spec.masks.as_deref().ok_or("channel requires masks")?;
+    let named = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let ports =
+        touchstone::extension_ports(path).ok_or_else(|| named(&"expected .s1p through .s64p"))?;
+    let thru = spec.thru.unwrap_or((2, 1));
+    for (i, &(output, input)) in std::iter::once(&thru).chain(&spec.aggressors).enumerate() {
+        if output > ports || input > ports {
+            return Err(format!("[{output},{input}] is outside the {ports}-port channel").into());
+        }
+        if i > 0 && ((output, input) == thru || spec.aggressors[..i - 1].contains(&(output, input)))
+        {
+            return Err(format!("aggressor [{output},{input}] repeats a path").into());
+        }
+    }
+    let needs_rate = masks.iter().any(|m| m.hz.is_none());
+    if needs_rate && spec.rate.is_none() {
+        return Err("Nyquist, pulse and eye masks require bit_rate_hz or ui_s".into());
+    }
+    if spec.aggressors.is_empty() && masks.iter().any(|m| m.metric == Metric::Crosstalk) {
+        return Err("crosstalk masks require aggressors".into());
+    }
+
+    let text = read_input_text(path, MAX_DATA_BYTES)?;
+    let fit = touchstone::fit_standalone_bounded(path, &text, ports).map_err(|e| named(&e))?;
+    let gain = |(output, input): (usize, usize), hz: f64| -> Result<(f64, f64)> {
+        let (first, last) = fit.band;
+        // Allow the rounding of 1/(2·ui_s) at the band edges.
+        let slack = 1e-12 * hz;
+        if hz + slack < first || hz - slack > last {
+            return Err(format!(
+                "{hz:e} Hz is outside the measured band [{first:e}, {last:e}] Hz of {}",
+                path.display()
+            )
+            .into());
+        }
+        let k = (output - 1) * ports + input - 1;
+        Ok(loss(fit.model.scattering(hz)[k].abs(), fit.error[k]))
+    };
+
+    let mut summary = format!(
+        r#"{{"path":{},"ports":{ports},"poles":{},"band_hz":[{:e},{:e}],"thru":[{},{}],"fit_error":{:e}"#,
+        zams_cli::quote_json(&path.to_string_lossy()),
+        fit.model.pole_count(),
+        fit.band.0,
+        fit.band.1,
+        thru.0,
+        thru.1,
+        fit.error[(thru.0 - 1) * ports + thru.1 - 1],
+    );
+    let time = masks
+        .iter()
+        .any(|m| matches!(m.metric, Metric::PulsePeak | Metric::EyeHeight));
+    let eye = match spec.rate {
+        Some((ui, _)) if time => {
+            let eye = Eye::new(spec, &fit, thru, ui)?;
+            summary += &format!(
+                r#","ui_s":{ui:e},"sample_s":{:e},"cursors":{}"#,
+                eye.sample, eye.count
+            );
+            Some(eye)
+        }
+        _ => None,
+    };
+    outcome::field("channel", summary + "}");
+
+    let mut out = Vec::new();
+    let mut push = |name: String, unit, (lo, hi): (f64, f64), mask| -> Result<()> {
+        out.push(Measurement {
+            name,
+            unit,
+            interval: Interval::new(lo, hi).map_err(invalid)?,
+            mask,
+        });
+        Ok(())
+    };
+    for m in masks {
+        let hz = m.hz.or(spec.rate.map(|(_, nyquist)| nyquist)).unwrap_or(0.);
+        let name = m.name.clone();
+        match (m.metric, &eye) {
+            (Metric::InsertionLoss, _) => push(name, "dB", gain(thru, hz)?, m.mask)?,
+            (Metric::ReturnLoss, _) => push(name, "dB", gain((thru.1, thru.1), hz)?, m.mask)?,
+            (Metric::Crosstalk, _) => {
+                for &(output, input) in &spec.aggressors {
+                    let (lo, hi) = gain((output, input), hz)?;
+                    push(
+                        format!("{name}[{output},{input}]"),
+                        "dB",
+                        (-hi, -lo),
+                        m.mask,
+                    )?;
+                }
+            }
+            (Metric::PulsePeak, Some(eye)) => push(name, "V", eye.peak, m.mask)?,
+            (Metric::EyeHeight, Some(eye)) => push(name, "V", eye.height, m.mask)?,
+            (_, None) => return Err("time-domain masks require a bit rate".into()),
+        }
+    }
+    Ok(out)
+}
+
+struct Eye {
+    /// Sampling phase of the main cursor after the launch edge.
+    sample: f64,
+    peak: (f64, f64),
+    height: (f64, f64),
+    /// Cursors summed over all paths.
+    count: usize,
+}
+
+impl Eye {
+    fn new(spec: &ChannelSpec, fit: &BoundedFit, thru: (usize, usize), ui: f64) -> Result<Self> {
+        let rise = spec.rise.unwrap_or(0.);
+        let band = fit.band.1;
+        let path = |(output, input): (usize, usize)| -> Result<(StepKernel, f64)> {
+            let error = fit.error[(output - 1) * fit.model.ports() + input - 1];
+            Ok((fit.model.step_kernel(output - 1, input - 1)?, error))
+        };
+        let (kernel, error) = path(thru)?;
+        let (sample, main) = kernel.bit_peak(ui, rise)?;
+        let near = sample_error(error, ui, band);
+        let victim = cursors(&kernel, sample, ui, rise, error, band)?;
+        // h0 - Σ_{k≠0}|h_k|, with the main cursor counted once in the sum.
+        let mut height = 2. * main - victim.sum;
+        let (mut tail, mut width, mut count) = (victim.tail, victim.error, victim.count);
+        for &aggressor in &spec.aggressors {
+            let (kernel, error) = path(aggressor)?;
+            let c = cursors(&kernel, sample, ui, rise, error, band)?;
+            height -= c.sum;
+            tail += c.tail;
+            width += c.error;
+            count += c.count;
+        }
+        Ok(Self {
+            sample,
+            peak: (main - near, main + near),
+            // The unsummed cursors can only close the eye.
+            height: (height - tail - width, height + width),
+            count,
+        })
+    }
+}

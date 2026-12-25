@@ -371,3 +371,33 @@ fn passive_model_step_kernel_matches_scattering_dc_and_delay() {
     assert!(rel_close(k.step(delay + 60e-9).unwrap(), dc, 1e-12));
     assert!(model.step_kernel(2, 0).is_err());
 }
+
+#[test]
+fn bit_peak_and_tail_bound_ringing_and_delayed_kernels() {
+    let ui = 1.0;
+    for (kernel, rise) in [
+        (rc_kernel(0.7, 0.0), 0.0),
+        (rc_kernel(3.0, 5.0), 0.4),
+        (so_kernel(4.0, 0.1), 0.0),
+        (so_kernel(1.5, 0.3), 0.25),
+    ] {
+        let (at, peak) = kernel.bit_peak(ui, rise).unwrap();
+        assert_eq!(kernel.bit(at, ui, rise).unwrap(), peak);
+        for i in 0..100_000 {
+            let y = kernel.bit(i as f64 * 1e-3, ui, rise).unwrap();
+            assert!(y <= peak + 1e-9, "{y} above {peak}");
+        }
+        assert!(kernel.bit_tail(at - 1.0, ui, rise).is_infinite() || at > 2.0);
+        for start in [8.0, 11.3, 20.0] {
+            let sum: f64 = (0..2000)
+                .map(|k| kernel.bit(start + k as f64, ui, rise).unwrap().abs())
+                .sum();
+            let bound = kernel.bit_tail(start, ui, rise);
+            assert!(sum <= bound + 1e-12, "{sum} above {bound}");
+            assert!(bound < 40.0 * sum + 1e-9, "{bound} is loose for {sum}");
+        }
+    }
+    // The bit response of a one-pole kernel peaks when its falling edge starts.
+    let (at, peak) = rc_kernel(0.7, 0.0).bit_peak(ui, 0.0).unwrap();
+    assert!((at - 1.0).abs() < 1e-6 && rel_close(peak, 1.0 - (-1.0_f64 / 0.7).exp(), 1e-9));
+}

@@ -139,7 +139,9 @@ pub(crate) fn check_si(rest: &[String]) -> bool {
     }
     let help = tail.iter().any(|a| a == "--help" || a == "-h");
     let report = tail.iter().any(|a| !a.starts_with('-'))
-        && tail.iter().all(|a| !a.starts_with('-') || a == "--json");
+        && tail
+            .iter()
+            .all(|a| !a.starts_with('-') || matches!(a.as_str(), "--json" | "--channel"));
     help || report || !Path::new(first).is_file()
 }
 

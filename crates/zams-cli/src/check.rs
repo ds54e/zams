@@ -21,6 +21,7 @@ use zams_solve::{
 
 mod erc;
 mod si;
+mod si_channel;
 mod si_run;
 mod sta_paths;
 
@@ -54,6 +55,18 @@ The two modes above accept --incremental --cache-dir DIR [--prefix-time SEC] [--
   interval      Measured [lo,hi] including tolerance. mask takes lower and/or upper.
   PASS needs the whole interval inside the inclusive mask, FAIL the whole interval
   outside. An interval straddling an edge is INCONCLUSIVE (exit 5).
+       zams check si SPEC.json [--channel FILE.sNp] [--json]
+  Fit a Touchstone channel (1 to 64 ports) and grade the model against masks.
+  {"schema_version":1,"channel":"link.s4p","thru":[2,1],"aggressors":[[2,3]],
+   "bit_rate_hz":1e10,"rise_s":1e-11,"masks":{"il_nyquist_db":{"upper":6},
+   "rl_db":[{"hz":2e9,"lower":10}],"eye_height_v":{"lower":0.4}}}
+  channel       Path relative to SPEC.json. --channel overrides it.
+  thru          [out,in] ports, default [2,1]. aggressors lists further [out,in] pairs.
+  bit_rate_hz   Or ui_s. rise_s is the linear launch edge (default 0).
+  masks         Or limits. il, rl and xtalk take NAME_nyquist_db, or NAME_db with an
+                array of hz points. pulse_peak_v and eye_height_v assume a 1 V launch.
+                Eye height is the main cursor minus all ISI and crosstalk cursors.
+  Intervals carry the fit error over the measured band. Bad channels exit 3.
 
 Qualify SPICE or Spectre decks in manifest order. Use schema_version 2.
 Each case needs a unique name and a netlist. Paths are relative to the manifest.
