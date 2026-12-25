@@ -32,6 +32,7 @@ pub use waveform::AnalyticWaveform;
 mod detmath;
 pub mod device;
 mod disk_io;
+pub(crate) mod dormancy;
 mod driver_breaks;
 pub mod envelope;
 pub mod expr;
