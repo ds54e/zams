@@ -442,6 +442,13 @@ fn finish_key(
 }
 
 impl Simulator {
+    // A public snapshot synchronizes the live solver with a cold replay.
+    // Speculation may still fail, including before the first clock stop.
+    pub(crate) fn window_root(&self) -> Result<Arc<SimSnapshot>> {
+        let cp = self.window_checkpoint()?;
+        Ok(self.snapshot_from(&self.accepted, cp.controller))
+    }
+
     // Internal windows share the same circuit and inputs. Use disk restart's
     // limiter contract and the live image, without packing or imposing the
     // portable branch size limit. Histories outside this image stay serial.
@@ -450,16 +457,14 @@ impl Simulator {
         if !self.matches_accepted()
             || self.event_shooting
             || self.flight_record.enabled()
-            // saved_controller would clear cross-step tangents and retry
-            // data on the live prefix, even if the seam is later rejected.
-            || self.cross_step_chords()
-            || c.reduced_newton
-            || self.config.reduced_newton
+            || self.charge_ledger().is_some()
             || c.has_delay_history()
             || c.has_adapter_bypass()
             || c.affine_probe_limits(self.config.condense).is_some()
             || c.tral.is_some()
+            || self.accepted.tral.is_some()
             || self.config.noise_seed().is_some()
+            || self.controller.noise_cell.is_some()
             || !self.norton.is_empty()
             || !self.reports.is_empty()
             || !self.current_probes.is_empty()
@@ -467,10 +472,12 @@ impl Simulator {
             return Err(error("clock window needs sequential continuation"));
         }
         c.check_disk_native()?;
-        let (cp, tral) = self.capture_checkpoint(&[])?;
-        if tral.is_some()
-            || c.stateful() != cp.limiter_states.is_some()
-            || cp.controller.noise_cell.is_some()
+        // Only a matching, noise-free accepted sample reaches here. Its
+        // controller is current. Neither saved_controller nor native tangent
+        // replay is read-only, even though both take a shared reference.
+        let hashes = key(c, &self.config, &self.guards, true)?;
+        let cp = self.checkpoint_values(hashes, &[], &self.accepted, self.controller.clone());
+        if c.stateful() != cp.limiter_states.is_some()
             || cp
                 .window_state()
                 .iter()
@@ -479,6 +486,12 @@ impl Simulator {
             return Err(error("unsupported clock window restart state"));
         }
         Ok(cp)
+    }
+
+    // The accepted values omit both the entry chord and the matching and
+    // scales of a weighted reduced retry. Config is latched at step entry.
+    pub(crate) fn needs_window_replay(&self) -> bool {
+        self.cross_step_chords() || self.circuit.reduced_newton || self.config.reduced_newton
     }
 
     // Like read_disk, complete all fallible validation and limiter replay
@@ -497,6 +510,11 @@ impl Simulator {
                     .replay_limiters(cp.time, &cp.x, None, states.iter().copied(), None)
             })
             .transpose()?;
+        if self.needs_window_replay() {
+            // Discard the destination's pivot history only after all fallible
+            // work. attach restores the promotion flags and fallback streak.
+            self.circuit.reset_replay_caches();
+        }
         let warnings = std::mem::take(&mut self.uic_warnings);
         self.install_checkpoint(cp, self.circuit.clone(), None);
         self.accepted.native = native;
@@ -526,8 +544,7 @@ impl Simulator {
         &self,
         path_word: &[u8],
     ) -> Result<(PortableCheckpoint, Option<crate::TralImage>)> {
-        let (layout_hash, static_params_hash) =
-            key(&self.circuit, &self.config, &self.guards, true)?;
+        let hashes = key(&self.circuit, &self.config, &self.guards, true)?;
         let a = self.current_sample()?;
         if self.config.reduced_newton && !matches!(self.config.backend, Backend::Schur { .. }) {
             if let Some(image) = &a.native {
@@ -535,7 +552,18 @@ impl Simulator {
                     .checkpoint_tangents(self.time, &self.x, a.tral.as_ref(), image)?;
             }
         }
-        let cp = PortableCheckpoint {
+        let cp = self.checkpoint_values(hashes, path_word, &a, self.saved_controller());
+        Ok((cp, a.tral.clone()))
+    }
+
+    fn checkpoint_values(
+        &self,
+        (layout_hash, static_params_hash): (u64, u64),
+        path_word: &[u8],
+        a: &Accepted,
+        controller: Controller,
+    ) -> PortableCheckpoint {
+        PortableCheckpoint {
             layout_hash,
             static_params_hash,
             time: self.time,
@@ -558,7 +586,7 @@ impl Simulator {
             qdot: a.qdot.clone(),
             truncation: a.truncation.clone(),
             tral: None,
-            controller: self.saved_controller(),
+            controller,
             transitions: self.circuit.transitions.clone(),
             drivers: self.circuit.drivers.storage().clone(),
             switches: self.circuit.switches.clone(),
@@ -569,8 +597,7 @@ impl Simulator {
             probes: self.current_probes.as_slice().into(),
             stats: self.stats.clone(),
             conservation: self.conservation_stats,
-        };
-        Ok((cp, a.tral.clone()))
+        }
     }
 
     /// Restore validated values into the destination's own solver and native arenas.
@@ -632,6 +659,52 @@ impl Simulator {
             tral,
         ))
     }
+}
+
+#[test]
+fn window_checkpoint_preserves_solver_choices_and_replays_limiters_atomically() -> Result<()> {
+    use crate::{circuit::REDUCED_FAILURE_LIMIT, CircuitBuilder, Source, GROUND};
+    let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
+    let pin = b.node("pin");
+    b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
+    b.voltage(pin, GROUND, Source::Dc(0.001));
+    let mut live = Simulator::new(
+        b.build()?,
+        Config {
+            backend: Backend::Sparse,
+            method: Method::SpiceTrap,
+            reduced_newton: true,
+            chord_depth: 3,
+            ..Config::default()
+        },
+        vec![],
+        true,
+    )?;
+    live.step(1e-6)?;
+    live.circuit.set_dense_promoted([true, false]);
+    live.circuit.set_reduced_failures(REDUCED_FAILURE_LIMIT);
+    let cp = live.window_checkpoint()?;
+    let mut worker = live.disk_replay(live.window_root()?.as_ref())?;
+    assert!(cp.same_window_history(&worker.window_checkpoint()?));
+    worker.circuit.set_reduced_failures(1);
+    assert!(!cp.same_window_history(&worker.window_checkpoint()?));
+    worker.circuit.set_reduced_failures(REDUCED_FAILURE_LIMIT);
+    worker.circuit.set_dense_promoted([false, true]);
+    assert!(!cp.same_window_history(&worker.window_checkpoint()?));
+    worker.circuit.set_reduced_failures(0);
+    let before = worker.window_checkpoint()?;
+    let mut corrupt = cp.clone();
+    let states = Arc::make_mut(corrupt.limiter_states.as_mut().unwrap());
+    states[0] = states[0].next_up();
+    assert!(worker.install_window(&corrupt).is_err());
+    assert!(before.same_window_history(&worker.window_checkpoint()?));
+    worker.install_window(&cp)?;
+    assert_eq!(worker.circuit.reduced_failures(), REDUCED_FAILURE_LIMIT);
+    assert_eq!(worker.circuit.dense_promoted(), [true, false]);
+    assert_eq!(worker.accepted_osdi_states(0), Some([0.001].as_slice()));
+    assert!(cp.same_window_history(&worker.window_checkpoint()?));
+    assert!(cp.same_window_history(&live.window_checkpoint()?));
+    Ok(())
 }
 
 #[test]

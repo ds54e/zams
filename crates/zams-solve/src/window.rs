@@ -3,7 +3,9 @@
 //! The first period starts on the live simulator. Every later period has a
 //! one-period overlap, run twice from a common guess at the true absolute
 //! source times. One copy carries a signed perturbation, the other supplies
-//! the candidate active solution. Only active samples are published.
+//! the candidate active solution. When a restart drops the numerical
+//! tangent or reduced factors, the entire active interval must also agree
+//! bit for bit with a cold restart. Only active samples are published.
 //!
 //! A finite directional probe cannot prove contraction of an arbitrary
 //! nonlinear map (a slow mode can be orthogonal to the probe). Therefore the
@@ -66,6 +68,14 @@ pub struct ClockWindow {
     pub end: f64,
     pub samples: Vec<(f64, Arc<[f64]>)>,
     pub crossings: Vec<Crossing>,
+}
+
+fn same_crossing(a: &Crossing, b: &Crossing) -> bool {
+    a.time.to_bits() == b.time.to_bits()
+        && a.part == b.part
+        && a.slot == b.slot
+        && a.driver == b.driver
+        && a.value == b.value
 }
 
 fn active(sim: &mut Simulator, end: f64, seam: Seam) -> Result<ClockWindow> {
@@ -286,7 +296,6 @@ impl Plan<'_> {
             }
         }
         let probe = probe.window_checkpoint().map_err(failed)?;
-        let seam = nominal.window_checkpoint().map_err(failed)?;
         // Fixed-grid endpoint snapping uses the global accepted count. Guess
         // from the first period, then check against the actual prefix at commit.
         let predicted_steps = self
@@ -301,24 +310,60 @@ impl Plan<'_> {
         };
         // Rebuild the digest in accepted order at commit, excluding both warm-ups.
         nominal.trajectory_hash = 0;
+        let seam = nominal.window_checkpoint().map_err(failed)?;
         let window = active(&mut nominal, self.edges[i + 1], Seam::Certified).map_err(failed)?;
         let end = nominal.window_checkpoint().map_err(failed)?;
-        Ok(Candidate {
+        let candidate = Candidate {
             nominal: seam,
             probe,
             end,
             window,
             predicted_steps,
-        })
+        };
+        if nominal.needs_window_replay() {
+            candidate.verify_restart(&mut nominal)?;
+        }
+        Ok(candidate)
     }
 }
 
 impl Candidate {
+    // Even identical seam values can hide a different LU or chord depth.
+    // Rewind only the private worker and stream the cold solve against its
+    // uninterrupted trajectory. A difference may first appear many steps in.
+    fn verify_restart(&self, worker: &mut Simulator) -> std::result::Result<(), Rejection> {
+        let failed = |_| Rejection::Speculation;
+        worker.install_window(&self.nominal).map_err(failed)?;
+        let mut crossings = self.window.crossings.iter();
+        for (time, x) in &self.window.samples {
+            let (step, events) = worker.step(self.window.end).map_err(failed)?;
+            worker.recycle_step(step);
+            if worker.time.to_bits() != time.to_bits()
+                || !same_stamp(&worker.x, x)
+                || events
+                    .iter()
+                    .any(|e| !crossings.next().is_some_and(|c| same_crossing(c, e)))
+            {
+                return Err(Rejection::Nominal);
+            }
+        }
+        let end = worker.window_checkpoint().map_err(failed)?;
+        if crossings.next().is_some()
+            || !self.end.same_window_history(&end)
+            || !same_stamp(worker.accepted_charge(), self.end.window_state()[1])
+            || !same_stamp(worker.accepted_qdot(), self.end.window_state()[2])
+        {
+            return Err(Rejection::Nominal);
+        }
+        Ok(())
+    }
+
     fn commit(
         self,
         sim: &mut Simulator,
         tolerances: &Tolerances,
         spent: &mut Ledger,
+        restart: &mut Option<PortableCheckpoint>,
     ) -> std::result::Result<ClockWindow, Rejection> {
         if !sim.config.adaptive && sim.stats.accepted != self.predicted_steps {
             return Err(Rejection::History);
@@ -331,6 +376,7 @@ impl Candidate {
         let mut hash = sim.trajectory_hash;
         sim.install_window(&self.end)
             .map_err(|_| Rejection::Speculation)?;
+        *restart = sim.needs_window_replay().then_some(prefix);
         *spent = debit;
         let stats = &mut sim.stats;
         stats.accepted = prior.accepted + self.window.samples.len() as u64;
@@ -358,6 +404,20 @@ impl Candidate {
     }
 }
 
+// While installing consecutive certificates, only the accepted values are
+// needed. Before a live step (including after returning to the caller), the
+// last installed endpoint also needs its own numerical factors. Rebuild them
+// from the already verified cold start of that one interval. Restoring its
+// prefix first keeps the counts and trajectory digest single-counted.
+fn resume_live(sim: &mut Simulator, restart: &mut Option<PortableCheckpoint>) -> Result<()> {
+    if let Some(start) = restart.take() {
+        let end = sim.time;
+        sim.install_window(&start)?;
+        sim.advance(end)?;
+    }
+    Ok(())
+}
+
 // The pool is non-reentrant. Fork a single-threaded template before dispatch
 // so even native setup on the calling lane never enters the same pool twice.
 // The Schur thread count is part of the arithmetic fingerprint.
@@ -365,9 +425,8 @@ fn prepare(sim: &Simulator) -> Option<(Simulator, Arc<SimSnapshot>, Tolerances)>
     if sim.config.backend != sim.config.backend.limited_workers(1) {
         return None;
     }
-    sim.window_checkpoint().ok()?;
+    let root = sim.window_root().ok()?;
     let tolerances = Tolerances::new(sim)?;
-    let root = sim.snapshot().ok()?;
     let mut template = sim.disk_replay(&root).ok()?;
     template.config.osdi_workers = 1;
     template.circuit.set_osdi_workers(1);
@@ -378,9 +437,10 @@ fn prepare(sim: &Simulator) -> Option<(Simulator, Arc<SimSnapshot>, Tolerances)>
 /// is sequential stepping to the same absolute stops. Built-in source schedules
 /// and events run on each worker. Each active step retains its accepted MNA vector.
 ///
-/// History that cannot be replayed and compared in full (including delay,
-/// noise, TRAL, cross-step chords, reduced Newton and accumulated probes)
-/// stays on the live simulator. A failed trial also runs sequentially.
+/// A certified restart begins with cold numerical tangents and reduced
+/// factors. Rejected trials leave the live solver warm. History that cannot
+/// be replayed and compared in full (including delay, noise, TRAL and
+/// accumulated probes) stays on the live simulator.
 /// Invalid input or a failure on the live trajectory returns an error.
 pub fn run_clock_windows(sim: &mut Simulator, config: WindowConfig) -> Result<Vec<ClockWindow>> {
     if config.periods == 0
@@ -444,24 +504,35 @@ pub fn run_clock_windows(sim: &mut Simulator, config: WindowConfig) -> Result<Ve
     }
 
     let mut spent = vec![[Budget::EMPTY; 3]; sim.x.len()];
+    let mut restart = None;
     for (slot, &end) in slots.into_iter().zip(&edges[2..]) {
         // Never compare two speculative neighbors. A replay replaces the
         // predecessor for every subsequent decision, including after a run
         // of consecutive failures.
-        let window = match slot.and_then(|candidate| candidate.commit(sim, &tolerances, &mut spent))
+        let window = match slot
+            .and_then(|candidate| candidate.commit(sim, &tolerances, &mut spent, &mut restart))
         {
             Ok(window) => window,
-            Err(reason) => active(sim, end, Seam::Sequential(reason))?,
+            Err(reason) => {
+                resume_live(sim, &mut restart)?;
+                active(sim, end, Seam::Sequential(reason))?
+            }
         };
         windows.push(window);
     }
+    resume_live(sim, &mut restart)?;
     Ok(windows)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CircuitBuilder, Config, Method, Mos1, MosType, PulseWaveform, Source, Switch};
+    use crate::{
+        api::{AmsDriverHandle, AmsSignalId},
+        linear::Backend,
+        Circuit, CircuitBuilder, Config, ErrPreset, Method, Mos1, MosType, PulseWaveform,
+        ReducedPreset, Source, SsE2l, Switch, Threshold,
+    };
     use std::time::Instant;
 
     // Binary clock and step sizes let a single unconstrained reference run
@@ -487,9 +558,10 @@ mod tests {
         }
     }
 
-    fn inverter(steps: usize) -> Result<Simulator> {
+    fn inverter_circuit(split_gate: bool) -> Result<Circuit> {
         let mut b = CircuitBuilder::new();
         let [vdd, clk, gate, out] = ["dd", "clk", "gate", "out"].map(|s| b.node(s));
+        let wire = split_gate.then(|| b.node("wire"));
         b.voltage(vdd, GROUND, Source::Dc(1.2));
         b.voltage(
             clk,
@@ -504,7 +576,13 @@ mod tests {
                 period: PERIOD,
             }),
         );
-        b.resistor(clk, gate, 1024.);
+        if let Some(wire) = wire {
+            // Give reduced Newton an actual passive interior to eliminate.
+            b.resistor(clk, wire, 512.);
+            b.resistor(wire, gate, 512.);
+        } else {
+            b.resistor(clk, gate, 1024.);
+        }
         b.capacitor(gate, GROUND, PERIOD / (128. * 1024.));
         b.resistor(vdd, out, 1024.);
         b.capacitor(out, GROUND, PERIOD / (128. * 1024.));
@@ -512,7 +590,44 @@ mod tests {
         mos.vth = 0.4;
         mos.kp = 0.008;
         b.mos1(mos);
-        Simulator::new(b.build()?, fixed(steps), vec![], true)
+        b.build()
+    }
+
+    fn inverter(steps: usize) -> Result<Simulator> {
+        Simulator::new(inverter_circuit(false)?, fixed(steps), vec![], true)
+    }
+
+    fn clocked_inverter(mut config: Config) -> Result<Simulator> {
+        let mut c = inverter_circuit(true)?;
+        config.step_ladder = true;
+        if config.reduced_newton {
+            config.reduced_step_control = true;
+            c.set_reduced_preset(Some(if config.method == Method::SpiceTrap {
+                if config.adaptive {
+                    config.errpreset = ErrPreset::Liberal;
+                    config.rtol = 2.5e-4;
+                }
+                ReducedPreset::Mx {
+                    reference_max_step: 4. * config.max_step,
+                }
+            } else {
+                ReducedPreset::Ax
+            }));
+        }
+        let guard = SsE2l::new(
+            c.node("out").unwrap(),
+            Threshold::Absolute {
+                low: 0.4,
+                high: 0.8,
+            },
+            3,
+            5,
+            AmsDriverHandle {
+                net: AmsSignalId(1),
+                ordinal: 2,
+            },
+        );
+        Simulator::new(c, config, vec![guard], true)
     }
 
     fn rc_bias(resistance: f64, tau: f64) -> CircuitBuilder {
@@ -550,10 +665,18 @@ mod tests {
         let mut peak = 0_f64;
         for w in windows {
             assert_eq!(w.start.to_bits(), reference.time.to_bits());
-            assert!(w.crossings.is_empty());
+            let mut crossings = w.crossings.iter();
+            let limit = if reference.config.adaptive {
+                w.end
+            } else {
+                stop
+            };
             for (time, x) in &w.samples {
-                let (step, events) = reference.step(stop)?;
-                assert!(events.is_empty());
+                let (step, events) = reference.step(limit)?;
+                for event in events {
+                    let crossing = crossings.next().expect("missing crossing");
+                    assert!(same_crossing(&event, crossing), "{event:?} vs {crossing:?}");
+                }
                 assert_eq!(time.to_bits(), step.end.to_bits());
                 for (a, b) in x.iter().zip(reference.x.iter()) {
                     peak = peak.max((a - b).abs());
@@ -564,6 +687,7 @@ mod tests {
                 );
                 reference.recycle_step(step);
             }
+            assert!(crossings.next().is_none());
             assert_eq!(w.end.to_bits(), reference.time.to_bits());
         }
         assert!(peak < 1e-5);
@@ -597,6 +721,137 @@ mod tests {
         reference.advance(17. * PERIOD)?;
         sim.advance(17. * PERIOD)?;
         assert_eq!(sim.trajectory_hash, reference.trajectory_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn clocked_newton_samples_and_crossings_match_at_every_worker_count() -> Result<()> {
+        let schur = Backend::Schur {
+            border: vec![inverter_circuit(true)?.node("gate").unwrap().0],
+            num_workers: 1,
+        };
+        for method in [Method::SpiceTrap, Method::Gear2, Method::TrBdf2] {
+            for (backend, reduced_newton, chord_depth, adaptive) in [
+                (Backend::Sparse, true, 3, true),
+                (Backend::Sparse, false, 3, false),
+                (schur.clone(), true, 3, false),
+                (Backend::Auto, true, 1, false),
+            ] {
+                let make = || {
+                    clocked_inverter(Config {
+                        method,
+                        backend: backend.clone(),
+                        chord_depth,
+                        reduced_newton,
+                        adaptive,
+                        ..fixed(256)
+                    })
+                };
+                for workers in [1, 2, 4, 8] {
+                    let mut sim = make()?;
+                    let windows = run_clock_windows(&mut sim, plan(9, workers))?;
+                    assert_eq!(windows.len(), 9);
+                    for (i, w) in windows.iter().enumerate() {
+                        assert_eq!(
+                            w.seam,
+                            if i == 0 { Seam::Initial } else { Seam::Certified },
+                            "{method:?} {backend:?} depth={chord_depth} workers={workers} period={i}"
+                        );
+                        assert_eq!(w.crossings.len(), 2);
+                    }
+                    if reduced_newton && !matches!(backend, Backend::Schur { .. }) {
+                        let timing = sim.circuit.newton_timing();
+                        assert_eq!(timing.condensed_rows, 1);
+                        assert!(timing.chord_solves > 0);
+                    }
+                    check_reference(&windows, &sim, make()?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn moving_clock_seams_reject_cold_chords_without_cooling_the_prefix() -> Result<()> {
+        // Cut the clock during recovery from the rising edge. At these
+        // offsets the cold and warm starts have identical accepted state
+        // but the active solutions separate, sometimes several steps later.
+        for (method, reduced_newton, offset) in [
+            (Method::SpiceTrap, true, 44),
+            (Method::Gear2, true, 43),
+            (Method::TrBdf2, true, 42),
+            (Method::SpiceTrap, false, 35),
+            (Method::Gear2, false, 37),
+            (Method::TrBdf2, false, 34),
+        ] {
+            let make = || -> Result<_> {
+                let mut sim = clocked_inverter(Config {
+                    method,
+                    backend: Backend::Sparse,
+                    chord_depth: 3,
+                    reduced_newton,
+                    ..fixed(256)
+                })?;
+                sim.advance(f64::from(offset) * PERIOD / 256.)?;
+                Ok(sim)
+            };
+            for (dither_v, reason) in [
+                (0.002, Rejection::Nominal),
+                (f64::MIN_POSITIVE, Rejection::Excitation),
+            ] {
+                let mut sim = make()?;
+                // Exercise both the commit-time read and preparation of
+                // the root with a nonempty cross-step tangent.
+                sim.window_checkpoint()?;
+                let windows = run_clock_windows(
+                    &mut sim,
+                    WindowConfig {
+                        dither_v,
+                        ..plan(4, 4)
+                    },
+                )?;
+                for w in &windows[1..] {
+                    assert_eq!(w.seam, Seam::Sequential(reason), "{method:?} at {offset}");
+                }
+                check_reference(&windows, &sim, make()?)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn certified_end_keeps_its_chord_for_a_rejected_successor_or_live_step() -> Result<()> {
+        // The second stop is 44 ticks into a source period. The start of
+        // this window is restartable, but its end is chord-sensitive.
+        let period = 278. * PERIOD / 256.;
+        let make = || {
+            clocked_inverter(Config {
+                method: Method::SpiceTrap,
+                backend: Backend::Sparse,
+                chord_depth: 3,
+                reduced_newton: true,
+                ..fixed(256)
+            })
+        };
+        for periods in [2, 3] {
+            let mut sim = make()?;
+            let windows = run_clock_windows(
+                &mut sim,
+                WindowConfig {
+                    period,
+                    ..plan(periods, 2)
+                },
+            )?;
+            assert_eq!(windows[1].seam, Seam::Certified);
+            if periods == 3 {
+                assert_eq!(windows[2].seam, Seam::Sequential(Rejection::Nominal));
+            }
+            check_reference(&windows, &sim, make()?)?;
+            let mut reference = make()?;
+            reference.advance(4. * period)?;
+            sim.advance(4. * period)?;
+            assert_eq!(sim.trajectory_digest(), reference.trajectory_digest());
+        }
         Ok(())
     }
 
@@ -708,9 +963,6 @@ mod tests {
 
     #[test]
     fn pinned_storage_guard_memory_and_one_ulp_nominal_difference() -> Result<()> {
-        use crate::api::{AmsDriverHandle, AmsSignalId};
-        use crate::{SsE2l, Threshold};
-
         let mut b = rc_bias(1024., PERIOD / 128.);
         let [x, pin] = ["bias", "ref"].map(|s| b.node(s));
         b.capacitor(pin, GROUND, 1e-12);
@@ -785,23 +1037,40 @@ mod tests {
 
     #[test]
     fn native_limiter_replays_on_the_destination_arena() -> Result<()> {
-        let make = || {
+        let make = |config| {
             let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
             let [bias, pin] = ["bias", "pin"].map(|s| b.node(s));
             b.add_osdi_instance("limiter", &[], &[], &[], &[pin, GROUND], 27.)?;
             b.voltage(pin, GROUND, Source::Dc(0.001));
             b.resistor(pin, bias, 1024.);
             b.capacitor(bias, GROUND, PERIOD / (128. * 1024.));
-            Simulator::new(b.build()?, fixed(64), vec![], true)
+            Simulator::new(b.build()?, config, vec![], true)
         };
-        let mut sim = make()?;
-        assert!(sim.checkpoint(&[]).is_err());
-        let windows = run_clock_windows(&mut sim, plan(5, 4))?;
-        for window in &windows[1..] {
-            assert_eq!(window.seam, Seam::Certified);
+        let reduced = Config {
+            reduced_newton: true,
+            chord_depth: 3,
+            method: Method::Gear2,
+            backend: Backend::Sparse,
+            ..fixed(64)
+        };
+        let schur = Config {
+            backend: Backend::Schur {
+                border: vec![1],
+                num_workers: 1,
+            },
+            ..reduced.clone()
+        };
+        for config in [fixed(64), reduced, schur] {
+            let mut sim = make(config.clone())?;
+            assert!(sim.checkpoint(&[]).is_err());
+            let windows = run_clock_windows(&mut sim, plan(5, 4))?;
+            for window in &windows[1..] {
+                assert_eq!(window.seam, Seam::Certified);
+            }
+            assert_eq!(sim.accepted_osdi_states(0), Some([0.001].as_slice()));
+            check_reference(&windows, &sim, make(config)?)?;
         }
-        assert_eq!(sim.accepted_osdi_states(0), Some([0.001].as_slice()));
-        check_reference(&windows, &sim, make()?)
+        Ok(())
     }
 
     #[test]
@@ -924,6 +1193,37 @@ mod tests {
         )?;
         assert_eq!(windows[1].seam, Seam::Sequential(Rejection::Excitation));
         check_reference(&windows, &sim, bias()?)
+    }
+
+    #[test]
+    #[ignore = "release timing on an idle host"]
+    fn reduced_inverter_window_timings() -> Result<()> {
+        // Include setup, both overlaps, cold verification and ordered commit.
+        // Correctness is required regardless of machine load.
+        for workers in [0, 1, 4, 8] {
+            let mut sim = clocked_inverter(Config {
+                method: Method::TrBdf2,
+                backend: Backend::Sparse,
+                reduced_newton: true,
+                chord_depth: 3,
+                ..fixed(512)
+            })?;
+            let timer = Instant::now();
+            let windows = if workers == 0 {
+                (1..=16)
+                    .map(|i| active(&mut sim, f64::from(i) * PERIOD, Seam::Initial))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                run_clock_windows(&mut sim, plan(16, workers))?
+            };
+            let elapsed = timer.elapsed();
+            let certified = windows.iter().filter(|w| w.seam == Seam::Certified).count();
+            assert_eq!(certified, if workers == 0 { 0 } else { 15 });
+            assert_eq!(sim.stats.accepted, 8192);
+            assert!(windows.iter().all(|w| w.crossings.len() == 2));
+            eprintln!("workers={workers} certified={certified} elapsed={elapsed:?}");
+        }
+        Ok(())
     }
 
     #[test]

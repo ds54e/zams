@@ -2169,7 +2169,11 @@ impl Simulator {
     /// Save the accepted trajectory. Large numerical arrays share immutable storage.
     pub fn snapshot(&self) -> Result<Arc<SimSnapshot>> {
         let sample = self.current_sample()?;
-        Ok(Arc::new(SimSnapshot {
+        Ok(self.snapshot_from(&sample, self.saved_controller()))
+    }
+
+    fn snapshot_from(&self, sample: &Accepted, controller: Controller) -> Arc<SimSnapshot> {
+        Arc::new(SimSnapshot {
             ledger: self.scratch.ledger.clone(),
             run_inputs: self.circuit.run_inputs.clone(),
             floating_jump: self.circuit.floating_jump,
@@ -2199,12 +2203,12 @@ impl Simulator {
             guards: self.guards.clone(),
             q: sample.q.clone(),
             qdot: sample.qdot.clone(),
-            controller: self.saved_controller(),
+            controller,
             reports: self.reports.clone(),
             probes: self.current_probes.clone(),
             stats: self.stats.clone(),
             conservation: self.conservation_stats,
-        }))
+        })
     }
     /// Resume this simulator at a saved mark with its current integrator configuration.
     pub fn restore(&mut self, s: &SimSnapshot) -> Result<()> {
