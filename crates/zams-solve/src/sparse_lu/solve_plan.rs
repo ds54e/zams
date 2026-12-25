@@ -17,6 +17,20 @@ const PERMUTE_MIN: usize = 8 * PERMUTE_CHUNK;
 // Keep smaller startup factors on the serial path without building events.
 pub(super) const SPARSE_MIN: usize = BATCH_ROWS;
 
+#[inline]
+pub(super) fn gather(lu: &HelixLu, rhs: &[f64], work: &mut [f64]) {
+    let rows = &lu.symbolic.row_perm;
+    if lu.unit_scaling {
+        for (v, &i) in work.iter_mut().zip(rows) {
+            *v = rhs[i];
+        }
+    } else {
+        for (v, &i) in work.iter_mut().zip(rows) {
+            *v = rhs[i] * lu.row_scale[i];
+        }
+    }
+}
+
 // Compact factors and small startup solves use pivot-order storage. With
 // no segmented rows, scattering couplings in descending column order gives
 // each destination precisely the incoming order of the level schedule.
@@ -41,15 +55,7 @@ pub(super) fn serial<L, U>(
         }
         return;
     }
-    if lu.unit_scaling {
-        for (v, &i) in work.iter_mut().zip(rows) {
-            *v = rhs[i];
-        }
-    } else {
-        for (v, &i) in work.iter_mut().zip(rows) {
-            *v = rhs[i] * lu.row_scale[i];
-        }
-    }
+    gather(lu, rhs, work);
     for (id, &end) in ends.iter().enumerate().rev() {
         let first = if id == 0 { 0 } else { ends[id - 1] };
         // The final pivot has no lower entries, including in a singleton.
