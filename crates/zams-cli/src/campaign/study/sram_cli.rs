@@ -175,8 +175,7 @@ fn butterfly(samples: &[Sample], symmetric: bool) -> Option<f64> {
             return None;
         }
     }
-    let mut upper = 0_f64;
-    let mut lower = 0_f64;
+    let mut gaps = Vec::with_capacity(a.len() + b.len());
     for (first, other, sign) in [(&a, &b, 1.), (&b, &a, -1.)] {
         let mut i = 0;
         for &(u, v) in first {
@@ -192,32 +191,44 @@ fn butterfly(samples: &[Sample], symmetric: bool) -> Option<f64> {
             }
             let (hi, z) = other[i + 1];
             let diff = v - (y + (z - y) * ((u - lo) / (hi - lo)));
-            upper = upper.max(sign * diff);
-            lower = lower.max(-sign * diff);
+            gaps.push((u, sign * diff));
         }
     }
-    Some(0.5 * upper.min(lower))
+    // The eyes of a bistable cell are a positive gap followed by a negative
+    // one. A single crossing gives the opposite order and has no margin.
+    gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut hi, mut best) = (0_f64, 0_f64);
+    for (_, d) in gaps {
+        hi = hi.max(d);
+        best = best.max(hi.min(-d));
+    }
+    Some(0.5 * best)
 }
 
-fn write_margin(samples: &[Sample]) -> f64 {
-    let mut previous: Option<(f64, f64)> = None;
+// The first sample must hold the written one (Q high). A metastable or
+// opposite start has no write margin, so the trial is unresolved.
+fn write_margin(samples: &[Sample], vdd: f64) -> Option<f64> {
+    let &(x, q, qb) = samples.first()?;
+    let mut previous = (x, q - qb);
+    if previous.1.partial_cmp(&(0.5 * vdd)) != Some(std::cmp::Ordering::Greater) {
+        return None;
+    }
     let mut zero = None;
-    for &(x, q, qb) in samples {
+    for &(x, q, qb) in &samples[1..] {
         let d = q - qb;
+        if d < 0. {
+            // Equality at a grid point counts only if the cell changes state.
+            let (y, a) = previous;
+            return Some(zero.unwrap_or_else(|| y + (x - y) * (a / (a - d))));
+        }
         if d == 0. {
             zero.get_or_insert(x);
-            continue;
+        } else {
+            previous = (x, d);
+            zero = None;
         }
-        if let Some((y, a)) = previous {
-            if a.is_sign_positive() != d.is_sign_positive() {
-                // Equality at a grid point counts only if the cell changes state.
-                return zero.unwrap_or_else(|| y + (x - y) * (a / (a - d)));
-            }
-        }
-        previous = Some((x, d));
-        zero = None;
     }
-    0.
+    Some(0.)
 }
 
 impl Mode {
@@ -267,7 +278,7 @@ impl Mode {
             prev_bias = Some(bias.1);
         }
         Ok(if self.write() {
-            Some(write_margin(&samples))
+            write_margin(&samples, p.vdd)
         } else {
             // A clamped QB measures the input of a single inverter. With
             // two independent outputs, QB supplies the opposite VTC.
@@ -290,10 +301,16 @@ impl Mode {
         ]);
         let (mut cards, rc) = crate::deck::load_inputs(&path, &flags, false, Some("dc"))?;
         cards.scalar_dc = true;
-        // Zams classifies SPICE random expressions as mismatch. Spectre
-        // statistics additionally provide a separate process distribution.
-        let nominal =
-            p.variation == "none" || (p.variation == "process" && cards.statistics.is_none());
+        // Zams classifies SPICE random expressions as mismatch. Only Spectre
+        // statistics provide a separate process distribution.
+        if p.variation == "process" && cards.statistics.is_none() {
+            return Err(format!(
+                "{}: variation process requires a deck with a statistics block",
+                self.deck
+            )
+            .into());
+        }
+        let nominal = p.variation == "none";
         if cards.statistics.is_some() && matches!(p.variation.as_str(), "process" | "mismatch") {
             flags.insert("--variation".into(), p.variation.clone());
         }
@@ -319,7 +336,8 @@ impl Mode {
         let mut passed = 0;
         let mut valid = Vec::new();
         for (value, all) in values.into_iter().zip(joint) {
-            let pass = value.is_some_and(|v| v >= self.limit);
+            // Zero means a collapsed eye or no flip, even without a limit.
+            let pass = value.is_some_and(|v| v > 0. && v >= self.limit);
             *all &= pass;
             passed += usize::from(pass);
             valid.extend(value);
@@ -332,7 +350,7 @@ impl Mode {
         let max = valid.last().copied();
         let cpk = mean
             .zip(sigma)
-            .filter(|&(_, s)| s > 0.)
+            .filter(|&(_, s)| missing == 0 && s > 0.)
             .map(|(m, s)| (m - self.limit) / s / 3.);
         let exit = if failed == 0 { Exit::Ok } else { Exit::Fail };
         let name = self.metric;
@@ -447,14 +465,48 @@ mod tests {
     }
 
     #[test]
+    fn sram_monostable_butterfly_is_zero() {
+        let sample = |f: &dyn Fn(f64) -> (f64, f64)| -> Vec<Sample> {
+            (0..=50)
+                .map(|i| {
+                    let x = f64::from(i) / 50.;
+                    let (q, qb) = f(x);
+                    (x, q, qb)
+                })
+                .collect()
+        };
+        let vtc = |k: f64, mid: f64, x: f64| 0.5 * (1. - (k * (x - mid)).tanh());
+        let line = sample(&|x| (0.75 - 0.5 * x, x));
+        assert_eq!(butterfly(&line, true), Some(0.));
+        let soft = sample(&|x| (vtc(1., 0.5, x), x));
+        assert_eq!(butterfly(&soft, true), Some(0.));
+        // Both inverters have gain, but their trip points are too far
+        // apart to leave a second eye.
+        for (m, n) in [(0.1, 0.4), (0.9, 0.6)] {
+            let skew = sample(&|x| (vtc(4., m, x), vtc(4., n, x)));
+            assert_eq!(butterfly(&skew, false), Some(0.));
+        }
+        let cell = sample(&|x| (vtc(18., 0.5, x), x));
+        let snm = butterfly(&cell, true).unwrap();
+        assert!((0.35..0.45).contains(&snm), "{snm}");
+    }
+
+    #[test]
     fn sram_flip_interpolates_in_both_directions() {
         let mut samples = [(1., 1., 0.), (0.6, 0.8, 0.2), (0.2, 0.4, 0.6), (0., 0., 1.)];
-        assert_eq!(write_margin(&samples[..2]), 0.);
+        assert_eq!(write_margin(&samples[..2], 1.), Some(0.));
         let equal = (0.5, 0.5, 0.5);
-        assert_eq!(write_margin(&[samples[0], equal, samples[1]]), 0.);
-        assert_eq!(write_margin(&[samples[0], equal, samples[3]]), 0.5);
-        assert!((write_margin(&samples) - 0.3).abs() < 1e-12);
+        let held = [samples[0], equal, samples[1]];
+        assert_eq!(write_margin(&held, 1.), Some(0.));
+        let flipped = [samples[0], equal, samples[3]];
+        assert_eq!(write_margin(&flipped, 1.), Some(0.5));
+        assert!((write_margin(&samples, 1.).unwrap() - 0.3).abs() < 1e-12);
+        // Only a high-to-low flip from the written state is a write.
         samples.reverse();
-        assert!((write_margin(&samples) - 0.3).abs() < 1e-12);
+        assert_eq!(write_margin(&samples, 1.), None);
+        for start in [equal, (1., 0.75, 0.25), (1., f64::NAN, 0.)] {
+            assert_eq!(write_margin(&[start, samples[0]], 1.), None);
+        }
+        assert_eq!(write_margin(&[], 1.), None);
     }
 }

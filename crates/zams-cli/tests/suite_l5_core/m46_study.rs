@@ -1323,11 +1323,16 @@ M5 q wl bl 0 n w=1.5u l=1u
 M6 qb wl br 0 n w=1.5u l=1u
 .end
 ";
-    // Clamp QB for the mirrored half-cell. Release it for the write.
+    // Clamp QB for the mirrored half-cell. Release it for the write and
+    // select the stored one. Otherwise DC can settle on the metastable root.
     let read = hold.replace("Vwl wl 0 0", "Vwl wl 0 1");
     c.write("hold.sp", hold);
     c.write("read.sp", &read);
-    c.write("write.sp", read.replace("Vqb qb 0 0\n", ""));
+    let write = read.replace("Vqb qb 0 0\n", "");
+    c.write(
+        "write.sp",
+        write.replace(".end", ".nodeset v(q)=1 v(qb)=0\n.end"),
+    );
     let args = ["study", "sram", "sram.json", "--json"];
     c.write("sram.json", SRAM_PLAN);
     let output = c.check(&args, 0).stdout;
@@ -1347,6 +1352,8 @@ M6 qb wl br 0 n w=1.5u l=1u
         let cpk = (m["mean"].number() - m["limit"].number()) / (3. * sigma);
         assert!((m["cpk"].number() - cpk).abs() < 1e-10);
     }
+    let margin = s["write_margin_v"]["mean"].number();
+    assert!((margin - 0.365).abs() < 0.01, "{margin}");
     // These limits pass five hold and four read trials. Only one
     // trial passes both, so neither marginal yield is the joint yield.
     c.write(
@@ -1368,6 +1375,70 @@ M6 qb wl br 0 n w=1.5u l=1u
     assert_eq!(s["joint_yield"].number(), 0.);
     assert_eq!(s["hold_snm_v"]["failed"].number(), 8.);
     assert_eq!(s["read_snm_v"]["passed"].number(), 8.);
+    // Without the nodeset, the write starts from the metastable root.
+    c.write("write.sp", write);
+    c.write("sram.json", SRAM_PLAN);
+    let start = c.check(&args, 1);
+    let doc = json::parse(std::str::from_utf8(&start.stdout).unwrap());
+    let m = &doc["summary"]["sram_yield"]["write_margin_v"];
+    assert_eq!(m["unresolved"].number(), 8.);
+    assert_eq!(m["passed"].number(), 0.);
+}
+
+#[test]
+fn sram_collapsed_cell_fails_without_a_limit() {
+    let c = Case::new();
+    let args = ["study", "sram", "p", "--json"];
+    c.write(
+        "hold.sp",
+        "Weak\nVqb qb 0 0\nBq q 0 V=0.75-0.5*v(qb)\n.end\n",
+    );
+    c.write(
+        "write.sp",
+        "Stuck\nVbl bl 0 1\nRbl bl 0 1k\nVq q 0 1\nVr qb 0 0\n.end\n",
+    );
+    let plan = r#"{"vdd":1,"hold":{"deck":"hold.sp","sweep_source":"Vqb","probe_q":"v(q)","probe_qb":"v(qb)"},
+"write":{"deck":"write.sp","sweep_source":"Vbl","probe_q":"v(q)","probe_qb":"v(qb)"}}"#;
+    c.write("p", plan);
+    let output = c.check(&args, 1);
+    let doc = json::parse(std::str::from_utf8(&output.stdout).unwrap());
+    let s = &doc["summary"]["sram_yield"];
+    assert_eq!(s["joint_yield"].number(), 0.);
+    for name in ["hold_snm_v", "write_margin_v"] {
+        assert_eq!(s[name]["max"].number(), 0.);
+        assert_eq!(s[name]["failed"].number(), 1.);
+        assert_eq!(s[name]["unresolved"].number(), 0.);
+    }
+    // SPICE random expressions have no process component to draw.
+    c.write(
+        "p",
+        plan.replacen("{", r#"{"variation":"process","runs":2,"#, 1),
+    );
+    let output = c.check(&args, 3);
+    let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    assert!(
+        text.contains("requires a deck with a statistics block"),
+        "{text}"
+    );
+}
+
+#[test]
+fn sram_unresolved_trials_suppress_cpk() {
+    let c = Case::new();
+    // The z node has no real root for about half the draws. The others
+    // resolve with nonzero sigma.
+    c.write(
+        "hold.sp",
+        "Partial\n.param d={agauss(0,1,1)}\nVqb qb 0 0\nBq q 0 V=0.5*(1-tanh((18+d)*(v(qb)-0.5)))\nBz z 0 I=v(z)*v(z)+{d}\nRz z 0 1meg\n.end\n",
+    );
+    c.write("p",r#"{"vdd":1,"runs":16,"hold":{"deck":"hold.sp","sweep_source":"Vqb","probe_q":"v(q)","probe_qb":"v(qb)"}}"#);
+    let output = c.check(&["study", "sram", "p", "--json"], 1);
+    let doc = json::parse(std::str::from_utf8(&output.stdout).unwrap());
+    let m = &doc["summary"]["sram_yield"]["hold_snm_v"];
+    let missing = m["unresolved"].number();
+    assert!(missing > 0. && missing < 15., "{missing}");
+    assert!(m["sigma"].number() > 0.);
+    assert!(matches!(m["cpk"], Json::Null));
 }
 
 #[test]

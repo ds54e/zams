@@ -171,19 +171,26 @@ the clamped input, Zams mirrors the Q transfer curve. To measure mismatch
 between inverters, break the feedback loop and drive both inverter inputs
 from the same source. Probe the two outputs separately. Zams takes the
 smaller square side from the two lobes of the piecewise-linear butterfly.
-For write, sweep the bitline down from `vdd`. The margin is the interpolated
-bitline voltage at the first Q and QB crossing, or zero without a flip.
+A cell without two stable states has zero margin.
+
+For write, sweep the bitline on the Q side down from `vdd`. The deck must
+start with Q high, so add `.nodeset v(q)=VDD v(qb)=0` with the numeric
+supply voltage. Without it, DC can settle on the metastable state. A trial
+is unresolved unless Q minus QB exceeds half of `vdd` at the first point.
+The margin is the interpolated bitline voltage where Q first falls below
+QB, or zero without a flip.
 
 Use 5–1001 points (default 51) and 1–4096 trials (default 1). The seed
 defaults to 1 and omitted limits to zero. Variation defaults to `none`
 for one run and `mismatch` otherwise. SPICE random expressions count as
 mismatch. Use `process` for Spectre process statistics or `both` for all
-draws. Modes use the same seed and trial index.
+draws. `process` exits 3 if a deck has no `statistics` block. Modes use the same seed and trial index.
 
 Read `summary.sram_yield` for `hold_snm_v`, `read_snm_v`, `write_margin_v`
 and `joint_yield`. Each enabled metric reports population sigma and
-one-sided Cpk on resolved values. Cpk is null at zero sigma. Unresolved
-trials count as failures even at a zero limit. Joint yield counts trials
+one-sided Cpk on resolved values. Cpk is null at zero sigma or if any trial
+is unresolved. Unresolved trials and zero margins count as failures even at
+a zero limit. Joint yield counts trials
 that meet every enabled minimum divided by all requested trials. Any
 failure exits 1.
 
