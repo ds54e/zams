@@ -2,6 +2,13 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.37.0] - 2026-12-25
+
+- **Unified SAR ADC benchmarks.** Both Full-RC and C-only cover 5 conversions (`976.5625 ns`) on AWS EC2 `c8a.2xlarge`, with 8 threads. Full-RC takes 69.85 s (`ax`, 7.81×) and 32.48 s (`mx`, 16.79×) against a fresh 3-run ngspice-47 baseline of 545.38 s. C-only takes 50.40 s (`ax`, 7.13×) and 22.01 s (`mx`, 16.34×) against the cached 2-run v0.35.0 ngspice reference. All four pairs match 5/5 ADC codes. C-only improves by 19.4% and 12.0% over v0.36.0; Full-RC's longer window prevents a direct wall-time delta. See the [measurements and waveform errors](docs/benchmarks.md#v0370-sky130-11-bit-sar-adc).
+- **Portable BSIM4 SIMD.** Runtime-dispatched AVX2 and AVX-512 residuals and Jacobians, deterministic packed exp/log and compact tails preserve 0-ULP scalar parity. Symbol-scoped archive checks keep the baseline portable.
+- **Solver work.** OSDI packs Schur scatter and 5-row private recovery. Per-net voltage offsets reduce Full-RC interior refinement attempts to 994 (`ax`) and 319 (`mx`), all recovered. Compact LU uses fixed-order 4-column supernodal updates, chords bound currents before expansion, and TICER eliminates eligible tee nodes.
+- **Startup and experiments.** Literal RC streaming and shared passive-cell bindings reduce parser and binding work. Modal RC reduction and dithered clock-window foundations remain experimental and opt-in. The [release notes](.github/release-notes/v0.37.0.md) describe verification and limits; the [roadmap](docs/roadmap.md) records the next solver and design-workflow priorities.
+
 ## [0.36.0] - 2026-12-25
 
 - **Post-layout transients.** On AWS EC2 `c8a.2xlarge` with 8 threads, SKY130 11-bit SAR ADC `ax` medians fell from 20.46 s to 19.75 s on Full-RC (6.01×) and from 65.19 s to 62.53 s on C-only (5.75×). C-only `mx` fell from 25.46 s to 25.01 s (14.37×). Full-RC `mx` rose from 9.53 s to 9.58 s (12.38×). Speedups use the cached 8-thread ngspice-47 KLU medians. Both presets matched all sampled codes. Signoff edge times and RMSE matched v0.35.0 at 0 ULP. See the [measurements and waveform errors](docs/benchmarks.md#v0360-sky130-11-bit-sar-adc).

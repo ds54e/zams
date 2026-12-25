@@ -224,12 +224,14 @@ fn liberal_cx_preserves_ungated_rc_accuracy() {
 #[test]
 fn moderate_mx_preserves_ungated_rc_trajectory() {
     // Exercise both the former and current default chord depths.
+    // v0.37.0 V37-3/V37-12: re-pin fixed-order LU and voltage-offset refinement.
+    // Both retain 300 accepted steps, 1T/4T/20T parity and max error 1.335428e-3.
     let mx = ["--preset", "mx", "--errpreset", "moderate"];
     check_stiff_chain(
         &[&mx[..], &["--tral", "off", "--chord-depth", "2"]].concat(),
         "300",
-        "03dc7de6ec79cae1",
+        "1f7fe47dfa25fec0",
         0.0015,
     );
-    check_stiff_chain(&mx, "300", "38e259e9ce841f02", 0.0015);
+    check_stiff_chain(&mx, "300", "6df1d152d9118cb0", 0.0015);
 }

@@ -3,8 +3,10 @@
 <a id="v0150-b01-profiler-decision"></a>
 
 Releases ship when their checks pass. Plans can change and carry no dates.
-About 30% of capacity is reserved for fixes. Multi-rate acceleration is
-not scheduled. Pre-1.0 CLI, schemas and runner protocols may evolve freely
+About 30% of capacity is reserved for fixes. Separate per-block time steps
+(general multi-rate integration) are not scheduled. Certificate-gated dormancy
+and parallel time windows remain under evaluation.
+Pre-1.0 CLI, schemas and runner protocols may evolve freely
 to improve design clarity; no v1.0 freeze is scheduled yet.
 
 ## Release v0.20.0
@@ -111,17 +113,42 @@ v0.35.0 trajectory hashes.
 - Reduced Newton evaluates passive interior residuals in parallel and reproduces pivot choices across checkpoint restarts.
 - The [release notes](../.github/release-notes/v0.36.0.md) cover event-driven stability checks, device characterization, mixed-signal timing and Monte Carlo yield.
 
-## v0.37.0
+## Release v0.37.0
 
-- SG13G2 RFIC and PA studies.
+The [unified SAR ADC measurements](benchmarks.md#v0370-sky130-11-bit-sar-adc)
+cover 5 conversions (`976.5625 ns`) for both Full-RC and C-only. See the
+[release notes](../.github/release-notes/v0.37.0.md) for accuracy and timing details.
+
+- Portable BSIM4 SIMD dispatches AVX2 and AVX-512 at runtime, with 0-ULP scalar/AVX2/AVX-512 parity and a symbol-scoped ISA check for the archive.
+- OSDI uses packed Schur scatter and 5-row private recovery.
+- Passive interior refinement uses per-net voltage offsets. The Full-RC `ax` profile attempted 994 refinements across 5 conversions, down from 77,757 (about 80,000) in the earlier unified run.
+- Compact LU uses 4-column supernodal updates. Chord solves bound currents before private expansion, and TICER eliminates eligible tee nodes.
+- A literal RC streaming parser and shared bindings reduce startup work for repeated passive cells.
+- Modal RC reduction and dithered clock-window foundations are experimental and opt-in; they do not establish general multi-rate integration or a measured parallel-window speedup.
+
+## v0.38.0
+
+- Flat-offset fused OSDI execution tape with 0-ULP parity.
+- Opt-in single-point block Lanczos reduction for 3D RC+CC extracted networks.
 - Power-domain, brownout and reset checks with a portable host monitor across all five backends and canary-gated SKY130 gate-level power pins.
 
 ## Other planned work
 
-- Centering driven by deck simulations.
-- Isolation, hysteresis and four-state supplies in co-simulation.
-- Frozen-state `stb` snapshots for transients and co-simulation snapshots
-  for AC and `stb` analyses.
+Two tracks proceed in this order, interleaving solver acceleration (Track 1)
+with design workflows (Track 2). Promotion depends on measured accuracy and
+end-to-end performance.
+
+1. Track 1: surrogate-steered Newton, checked against exact full-model residuals.
+2. Track 2: SG13G2 RFIC and PA studies.
+3. Track 1: shared immutable `k`-cache and reduced-Newton window restart.
+4. Track 2: frozen-state `stb` snapshots.
+5. Track 1: parallel multi-conversion ADC transients.
+6. Track 2: isolation, hysteresis and four-state supplies in co-simulation.
+7. Track 1: certificate-gated dormancy for inactive blocks.
+8. Track 2: co-simulation AC/`stb` snapshots.
+9. Track 1: shared-tape corner and Monte Carlo runs.
+10. Track 2: deck-driven centering.
+11. Track 2: demand-gated `jω` reduction, ROM export and iterative AMG-PCG.
 
 ## Under evaluation
 
@@ -134,4 +161,9 @@ Promotion requires all of the following:
 - profiled CPU factor and solve time of at least 70% of the transient
 - at least 5 ms per solve
 - `factor_nnz >= 1M`
-- at least 1.5× end-to-end wall speedup over the v0.36.0 CPU solver
+- at least 1.5× end-to-end wall speedup over the latest CPU solver, including passive RC reduction
+
+**Certificate-gated dormancy and parallel time windows.** These remain opt-in
+while evaluated against exact residuals, accepted restart states and serial
+transient references. Default enablement requires evidence across switching,
+inactive and reactivated blocks, with measured wall-time benefits.

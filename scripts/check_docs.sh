@@ -110,6 +110,8 @@ pins = {
     ".github/workflows/osdi-archive.yml": (r"^ +default: (v\S+)$", [f"v{ver}"]),
     "scripts/build_osdi_archive.py": (r'--version(?: |", default=")([^"\s]+)', [f"v{ver}"] * 2),
     "scripts/tests/test_build_osdi_archive.py": (r"v\d+\.\d+\.\d+", [f"v{ver}"] * 4),
+    # The independent ISA suite is version-free; archive CLI pins live above.
+    "scripts/test_build_osdi_archive.py": (r"v\d+\.\d+\.\d+", []),
     "docs/cli.md": (r"(?:tag=|zams-|releases/tag/|version: )(v\d+\.\d+\.\d+)", [f"v{ver}"] * 4),
     "docs/cosim.md": (r"(?:setup-zams@|^ +version: )(\S+)", [f"v{ver}"] * 2),
 }
@@ -131,7 +133,7 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.36.0 0.35.0 0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
+0.37.0 0.36.0 0.35.0 0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
 if REQUIRED != set(headings) or len(re.findall(r"^## ", changelog, re.M)) != len(headings):
@@ -366,6 +368,9 @@ for rel, cap in {"README.md": 130, "AGENTS.md": 30, provenance: 15}.items():
         fail(f"{rel}: exceeds {cap} lines")
 for rel in active:
     cap = 8192 if rel == "llms.txt" else 24576
+    # Four SAR ADC releases retain full-precision tables on the same page.
+    if rel == "docs/benchmarks.md":
+        cap = 32768
     if rel.startswith("docs/") or rel == "llms.txt":
         if Path(rel).stat().st_size > cap:
             fail(f"{rel}: exceeds {cap} bytes")
@@ -538,9 +543,10 @@ def check_profile(label, run, evidence, legacy):
     preset = run["preset"]
     tran, edge, rmse = run["profiled_tran_s"], run["edge_error_ps"], run["rmse_mv"]
     full = label == "Full-RC"
+    single_edge = len(run["codes"]) == 1
     if (not 0 < tran < math.inf or not 0 <= rmse < math.inf
             or not re.fullmatch("[0-9a-f]{16}", run["trajectory_hash"])
-            or (edge is not None) != full or (full and not math.isfinite(edge))):
+            or (edge is not None) != single_edge or (single_edge and not math.isfinite(edge))):
         fail(f"{label} {preset}: invalid profile or waveform evidence")
     recovered = "—"
     if full or not legacy:
@@ -569,12 +575,16 @@ def check_profile(label, run, evidence, legacy):
 def check_aws_run(label, run, previous, evidence):
     preset = run["preset"]
     # Keep the harness measurements and the schema v1 fields in agreement.
-    delta, error = ("edge_delta_ps", "edge_error_ps") if label == "Full-RC" else ("edge_deltas_ps", "edge_errors_ps")
+    delta, error = ("edge_delta_ps", "edge_error_ps") if len(run["codes"]) == 1 else ("edge_deltas_ps", "edge_errors_ps")
     if (run["speedup_vs_ng8t"] != run["wall_speedup"] or run[delta] != run[error]
             or run["dv_rmse_mv"] != run["rmse_mv"]):
         fail(f"{label} {preset}: inconsistent AWS measurements")
-    if any(run[key] != previous[key] for key in ("trajectory_hash", "dv_edges_ns", error, "rmse_mv")):
+    if previous and any(run[key] != previous[key] for key in ("trajectory_hash", "dv_edges_ns", error, "rmse_mv")):
         fail(f"{label} {preset}: expected unchanged trajectory and waveform measurements")
+    if previous is None and (run["threads"] != 8 or len(run["edge_errors_ps"]) != 5
+                             or run["edge_error_ps"] is not None
+                             or run["max_abs_edge_ps"] != max(map(abs, run["edge_errors_ps"]))):
+        fail(f"{label} {preset}: invalid five-conversion waveform summary")
     for fields in (("accepted", "rejected", "newton_iterations", "osdi_residual_passes",
                     "chord_solves", "sparse_refactors"),
                    ("in_c_bypass_hits", "in_c_residual_bypass_hits", "in_c_jacobian_bypass_hits",
@@ -595,18 +605,27 @@ def check_readme_benchmarks(aws, overview):
         expected.append(f"| {case} | {ng_time} | {zams_time} | **{speedup}** |")
     if [line for line in summary.splitlines() if line.startswith("|")] != expected:
         fail("README.md: expected four-column SAR ADC table matching benchmarks.json")
+    release_summary = benchmark_section(notes, "## Unified five-conversion benchmarks")
+    release_rows = [line for line in release_summary.splitlines() if line.startswith("|")]
+    if release_rows[:len(expected)] != expected:
+        fail(f"{notes}: expected four-column SAR ADC table matching README.md")
     ax, mx = aws["full_rc"]["runs"]
     for value in (aws["circuit"], aws["platform"], aws["instance"], "AMD EPYC " + aws["architecture"],
-                  "8 threads, CPU only", "median of 3 unprofiled runs", "`947` on Full-RC, 5/5 on C-only",
+                  "8 threads, CPU only", "median of 3 unprofiled runs", "all 5/5 ngspice ADC codes",
+                  "5 conversions (`976.5625 ns`) for both Full-RC and C-only",
+                  "Full-RC ngspice was freshly measured in 3 runs", "C-only reuses 2 ngspice runs from v0.35.0",
+                  str(aws["full_rc"]["ngspice"]["codes"]), str(aws["c_only"]["ngspice"]["codes"]),
                   f"reltol={aws['reltol']}", f"reltol >= {aws['mx_reltol_min']}",
                   f"{aws['mx_lte']} LTE", f"{aws['mx_ticer_ghz']} GHz TICER",
-                  f"{ax['edge_delta_ps']:.1f} ps edge, {ax['dv_rmse_mv']:.2f} mV RMSE".replace("-", "−"),
-                  f"{mx['edge_delta_ps']:.0f} ps edge".replace("-", "−")):
+                  f"max {ax['max_abs_edge_ps']:.2f} ps edge, {ax['dv_rmse_mv']:.2f} mV RMSE on Full-RC",
+                  f"max {mx['max_abs_edge_ps']:.0f} ps edge on Full-RC"):
         if value not in summary:
             fail(f"README.md: missing AWS benchmark value {value}")
 
 def check_aws(aws, version, previous=None):
     legacy = version == "0.34.0"
+    unified = version == "0.37.0"
+    profiled = version in ("0.36.0", "0.37.0")
     current = version == ver
     if (aws["version"] != version or aws["threads"] != {"zams": 8, "ngspice": 8}
             or aws["wall_statistic"] != "unprofiled median" or not aws["cpu_only"]
@@ -625,33 +644,68 @@ def check_aws(aws, version, previous=None):
             fail(f"docs/benchmarks.md missing AWS measurement condition {value}")
     if previous:
         release_notes = f".github/release-notes/v{version}.md"
-        if (not re.fullmatch("[0-9a-f]{8}", aws["source_commit"])
-                or aws["reported_version"] != f"zams {previous['version']}"
-                or f"`{aws['source_commit']}`" not in evidence or f"`{aws['reported_version']}`" not in evidence):
+        if unified:
+            if (aws["source_commit"] is not None or aws["sources"] != {
+                    "zams": "v0370_rc1_5conv_official",
+                    "full_rc_ngspice": "v0370_5conv_unified_ngw1",
+                    "c_only_ngspice": "aws_sar_adc_v0350"}
+                    or "summaries do not record the CLI source commit" not in evidence
+                    or f"`{aws['sources']['zams']}`" not in evidence):
+                fail("incorrect unified benchmark provenance")
+        elif (not re.fullmatch("[0-9a-f]{8}", aws["source_commit"])
+              or f"`{aws['source_commit']}`" not in evidence):
+            fail("missing AWS release candidate source commit")
+        if (aws["reported_version"] != f"zams {previous['version']}"
+                or f"`{aws['reported_version']}`" not in evidence):
             fail("missing AWS release candidate provenance")
         header = f"| Extraction | Preset | v{previous['version']} | v{version} | Change |"
         if header not in evidence.splitlines() or header + " ngspice-47 KLU | Speedup |" not in docs[release_notes]:
             fail(f"incorrect comparison headers for v{version}")
-    if current and (not re.fullmatch("[0-9a-f]{64}", aws["osdi_sha256"])
+    if profiled and (not re.fullmatch("[0-9a-f]{64}", aws["osdi_sha256"])
                     or f"`{aws['osdi_sha256']}`" not in evidence
                     or (aws["mx_reltol_min"], aws["mx_lte"], aws["mx_ticer_ghz"]) != ("2.5e-4", "liberal", 10)):
         fail("incorrect AWS OSDI digest or mx settings")
+    if unified:
+        if aws["osdi_sha256"] != "b6c8034fdcd9a804f6cdee922160ab7d254ab577c93d84fe3899c44c06482846":
+            fail("incorrect unified benchmark OSDI digest")
+        for deck in (full, cap):
+            if (deck["conversions"], deck["duration_ns"], deck["tran"]) != (5, 976.5625, ".tran 50p 976.5625n 0 50p"):
+                fail("both current SAR ADC extractions must cover five conversions over 976.5625 ns")
+        for value in ("5 conversions over 976.6 ns", full["tran"],
+                      "200 ns (1 conversion)", "976.5625 ns (5 conversions)",
+                      "without a direct release-to-release percentage"):
+            if value not in evidence:
+                fail(f"missing unified duration or comparison caveat: {value}")
+        if "4 conversions" in evidence:
+            fail("current SAR ADC record still says four conversions")
+        if aws["interior_refinement_reference"] != {
+                "source": "v0370_5conv_unified_ngw1", "full_rc_ax_attempts": 77757, "full_rc_mx_attempts": 29107}:
+            fail("incorrect earlier five-conversion refinement reference")
+        if [r["interior_refine_attempts"] for r in full["runs"]] != [994, 319]:
+            fail("incorrect official five-conversion refinement counts")
 
     overview = [["Extraction", "Preset", "ngspice-47 KLU (8T)", "Zams (8T)", "Speedup", "Codes",
-                 "v(dv) edge error", "RMSE"]]
-    for label, key, count, codes in (("Full-RC", "full_rc", 3, [947]),
+                 "Max absolute v(dv) edge error" if unified else "v(dv) edge error", "RMSE"]]
+    full_codes = [947, 1097, 1243, 1383, 1512] if unified else [947]
+    for label, key, count, codes in (("Full-RC", "full_rc", 3, full_codes),
                                      ("C-only", "c_only", 2, [951, 1093, 1231, 1364, 1487])):
         deck = aws[key]
         if deck["ngspice"]["codes"] != codes or [r["preset"] for r in deck["runs"]] != ["ax", "mx"]:
             fail(f"{label}: incorrect reference codes or presets")
-        if current:
-            # The AWS harness skipped ngspice timing. Check its cached median
-            # against the raw v0.35.0 measurements verified by the preceding call.
-            if deck["ngspice"] != {**previous[key]["ngspice"], "cached_timing": True, "wall_runs_s": []}:
-                fail(f"{label}: cached ngspice reference differs from v{previous['version']}")
+        if version == "0.36.0" or (unified and key == "c_only"):
+            # Cached references retain their provenance, not synthetic reruns.
+            expected = {**data["aws_sar_adc_v0350"][key]["ngspice"], "cached_timing": True, "wall_runs_s": []}
+            if unified:
+                expected["timing_source"] = "aws_sar_adc_v0350"
+            if deck["ngspice"] != expected:
+                fail(f"{label}: cached ngspice reference differs from v0.35.0")
             reference = deck["ngspice"]["wall_median_s"]
-            require_row([label, "ngspice", f"Cached from v{previous['version']}", str(reference), "Reference"], evidence)
+            require_row([label, "ngspice", "Cached from v0.35.0", str(reference), "Reference"], evidence)
         else:
+            if unified and (deck["ngspice"]["cached_timing"] is not False
+                            or deck["ngspice"]["timing_source"] != "v0370_5conv_unified_ngw1"
+                            or deck["ngspice"]["wall_runs_s"] != [531.803545135, 557.2886134299999, 545.3832747959998]):
+                fail("Full-RC must retain the three freshly measured five-conversion ngspice timings")
             reference = wall_median(label, "ngspice", deck["ngspice"], count, evidence, legacy)
         for i, r in enumerate(deck["runs"]):
             preset = r["preset"]
@@ -659,14 +713,14 @@ def check_aws(aws, version, previous=None):
             if r["codes"] != codes:
                 fail(f"{label} {preset}: incorrect ADC codes")
             check_profile(label, r, evidence, legacy)
-            if current:
-                check_aws_run(label, r, previous[key]["runs"][i], evidence)
-            edge, rmse = r["edge_error_ps"], r["rmse_mv"]
+            if profiled:
+                check_aws_run(label, r, None if unified else previous[key]["runs"][i], evidence)
+            edge, rmse = r["max_abs_edge_ps"] if unified else r["edge_error_ps"], r["rmse_mv"]
             overview.append([label + " PEX", preset, f"{reference:.2f} s", f"{wall:.2f} s",
-                             f"{r['wall_speedup']:.2f}×", f"{codes[0]} (exact)" if deck is full else "5/5 exact",
+                             f"{r['wall_speedup']:.2f}×", f"{codes[0]} (exact)" if len(codes) == 1 else "5/5 exact",
                              "—" if edge is None else f"{edge:.2f} ps".replace("-", "−"),
                              f"{rmse:.3f} mV" if preset == "ax" else f"{rmse:.2f} mV"])
-            if previous:
+            if previous and not (unified and key == "full_rc"):
                 old = previous[key]["runs"][i]["wall_median_s"]
                 change = 100 * (round(wall, 2) / round(old, 2) - 1)
                 comparison = [label + " PEX", f"`{preset}`", f"{old:.2f} s", f"{wall:.2f} s",
@@ -681,18 +735,30 @@ def check_aws(aws, version, previous=None):
     if table_rows(summary) != overview:
         fail(f"docs/benchmarks.md: expected four v{version} SAR ADC rows matching benchmarks.json")
     conditions = ["3 unprofiled runs per case (2 for C-only ngspice)"]
-    if current:
-        check_readme_benchmarks(aws, overview)
+    if profiled:
         conditions = ["median of 3 unprofiled runs", "3 Full-RC runs and 2 C-only runs",
                       f"reltol >= {aws['mx_reltol_min']}", f"{aws['mx_lte']} LTE", f"{aws['mx_ticer_ghz']} GHz TICER"]
+    if current:
+        check_readme_benchmarks(aws, overview)
     for value in (f"Zams v{version}", aws["circuit"], aws["platform"], aws["instance"], aws["cpu"],
                   aws["architecture"], "CPU only", "8 threads", f"reltol={aws['reltol']}", *conditions):
         if value not in summary:
             fail(f"docs/benchmarks.md: missing AWS benchmark value {value}")
 
+# Historical records are immutable, including their original conversion labels.
+for key, expected in {
+    "aws_sar_adc_v0340": "a6185e19327c9e4146970a765719109a088e47f8bb9a6dd81770bd6fcc43be69",
+    "aws_sar_adc_v0350": "85dab5a9697b7cc737e7601ee63bdfd901b1de9eed0f297e86b1fe593849bd62",
+    "aws_sar_adc_v0360": "8ab311b23568745bc0c08d6d1e42e6808fa324baf2185d866e7254dfecfada4d",
+}.items():
+    payload = json.dumps(data[key], sort_keys=True, separators=(",", ":")).encode()
+    if hashlib.sha256(payload).hexdigest() != expected:
+        fail(f"{key}: archived measurements changed")
+
 check_aws(data["aws_sar_adc_v0340"], "0.34.0")
 check_aws(data["aws_sar_adc_v0350"], "0.35.0", data["aws_sar_adc_v0340"])
-check_aws(data["aws_sar_adc"], ver, data["aws_sar_adc_v0350"])
+check_aws(data["aws_sar_adc_v0360"], "0.36.0", data["aws_sar_adc_v0350"])
+check_aws(data["aws_sar_adc"], ver, data["aws_sar_adc_v0360"])
 
 # Preserve the historical B01 and release comparison tables in the guide.
 for count, wall in ng.items():

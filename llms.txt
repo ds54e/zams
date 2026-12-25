@@ -1,8 +1,8 @@
-# Zams 0.36.0
+# Zams 0.37.0
 
 Read the linked task guide. Verify flags with `zams COMMAND --help` or [CLI help](docs/cli-help.txt). Check nested modes separately. Never invent flags.
 
-Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under https://raw.githubusercontent.com/ds54e/zams/v0.36.0/ and resolve relative links against the source URL.
+Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under https://raw.githubusercontent.com/ds54e/zams/v0.37.0/ and resolve relative links against the source URL.
 
 | Task | Read |
 | --- | --- |
