@@ -59,12 +59,46 @@ fn gamma(ops: usize) -> f64 {
     u / (1. - u)
 }
 
-// A symmetric RC stamp is a sum of nonnegative branch and shunt stamps.
-// Accumulate the shunt with the low words before deciding its sign. Never
-// let an absolute tolerance on a conductance excuse a negative capacitance.
-fn validate(a: &Matrix, mut graph: Option<&mut Components>) -> Result<()> {
+// A clamped row has the exact sum of its branch weights as its diagonal.
+// That sum need not be representable as a single f64. Keep the stored stamp
+// for LDL and bound the diagonal change separately for each physical unit.
+struct Stamp<'a> {
+    matrix: &'a Matrix,
+    diagonal_error: Vec<f64>,
+    product_error: f64,
+}
+
+impl Stamp<'_> {
+    fn product(&self, x: &[f64], scale: f64) -> Vec<f64> {
+        self.diagonal_error
+            .iter()
+            .enumerate()
+            .map(|(i, &delta)| {
+                let value = if delta == 0. {
+                    self.matrix.boundary_product(i, x)
+                } else {
+                    // A constant voltage gives exactly zero branch current.
+                    self.matrix
+                        .row(i)
+                        .iter()
+                        .map(|&(j, v)| v * (x[j] - x[i]))
+                        .sum()
+                };
+                scale * value
+            })
+            .collect()
+    }
+}
+
+fn validate<'a>(a: &'a Matrix, mut graph: Option<&mut Components>) -> Result<Stamp<'a>> {
+    let mut diagonal_error = Vec::with_capacity(a.dim());
+    let mut width = 0;
+    let mut peak = 0_f64;
+    let mut shift = 0_f64;
     for i in 0..a.dim() {
-        let mut sum = a.get(i, i);
+        let diag = a.get(i, i);
+        let mut sum = diag;
+        let mut off = 0.;
         let mut tail = 0.;
         let mut uncertainty = 0.;
         for &(j, v) in a.row(i) {
@@ -72,6 +106,7 @@ fn validate(a: &Matrix, mut graph: Option<&mut Components>) -> Result<()> {
                 return Err(error("expected a finite reciprocal nodal RC stamp"));
             }
             if j != i {
+                off -= v;
                 if j < i && v < 0. {
                     if let Some(sets) = graph.as_deref_mut() {
                         sets.join(i, j);
@@ -84,46 +119,72 @@ fn validate(a: &Matrix, mut graph: Option<&mut Components>) -> Result<()> {
                 uncertainty += lost.abs();
             }
         }
-        if !(sum + tail >= 2. * uncertainty && sum.is_finite() && tail.is_finite()) {
-            return Err(error("negative or unresolved RC shunt"));
-        }
-        if sum + tail > 0. {
+        // Enclose the exact row sum, including the last low word. Doubling
+        // the accumulated losses covers their rounding under the size budget.
+        let (shunt, lost) = two_sum(sum, tail);
+        let radius = 2. * (uncertainty + lost.abs());
+        let (lower, upper) = if radius == 0. {
+            (shunt, shunt)
+        } else {
+            ((shunt - radius).next_down(), (shunt + radius).next_up())
+        };
+        finite_solution(&[off, lower, upper])?;
+        let slack = 64. * f64::EPSILON * off;
+        let delta = if lower > slack {
             if let Some(sets) = graph.as_deref_mut() {
                 sets.join(i, a.dim());
             }
-        }
+            0.
+        } else if lower >= -slack && upper <= slack {
+            lower.abs().max(upper.abs())
+        } else {
+            return Err(error("negative or unresolved RC shunt"));
+        };
+        diagonal_error.push(delta);
+        shift = shift.max(delta);
+        peak = peak.max(diag + off);
+        width = width.max(a.row(i).len());
     }
-    Ok(())
+    // ||D||_2 = max |D_ii| for the clamped diagonal correction. Charge it
+    // once per product, plus rounding on the corrected stamp (including the
+    // branch differences and frequency scaling). Symmetry bounds || |A+D| ||_2
+    // by ||A||_inf + ||D||_2.
+    let product_error = shift + gamma(width + 2) * (peak + shift);
+    Ok(Stamp {
+        matrix: a,
+        diagonal_error,
+        product_error,
+    })
 }
 
 // If no port has a DC path to another port or ground, the exact DC lift
 // is constant on each resistive component. Preserve the zero moment exactly
 // so the band certificate can divide out the common zero at the origin.
-fn open_lift(g: &Matrix, ports: usize) -> Result<Option<Vec<usize>>> {
-    let n = g.dim();
-    let mut sets = Components::new(n + 1);
-    validate(g, Some(&mut sets))?;
+fn open_lift(mut sets: Components, n: usize, ports: usize) -> Option<Vec<usize>> {
     let ground = sets.root(n);
     let mut owner = vec![n; n + 1];
     for i in 0..ports {
         let k = sets.root(i);
         if k == ground || owner[k] != n {
-            return Ok(None);
+            return None;
         }
         owner[k] = i;
     }
-    Ok(Some((ports..n).map(|i| owner[sets.root(i)]).collect()))
+    Some((ports..n).map(|i| owner[sets.root(i)]).collect())
 }
 
 // The Z-matrix Gii has lambda_min >= min_i (Gii w)_i / w_i for
 // any positive w. Account for rounding even if the LDL solve was poor.
-fn coercivity(g: &Matrix, w: &[f64]) -> Result<f64> {
+fn coercivity(g: &Matrix, w: &[f64], diagonal_error: &[f64]) -> Result<f64> {
     let mut alpha = f64::INFINITY;
     for (i, &v) in w.iter().enumerate() {
         let row = g.row(i);
         let mag: f64 = row.iter().map(|&(j, a)| (a * w[j]).abs()).sum();
         let lower = g.boundary_product(i, w) - gamma(row.len()) * mag;
         let bound = (lower.next_down() / v).next_down();
+        // (D w)_i / w_i = D_ii. A discarded positive residue must not
+        // certify an otherwise floating interior.
+        let bound = (bound - diagonal_error[i]).next_down();
         if !(v > 0. && bound.is_normal() && bound > 0.) {
             return Err(error("unresolved or floating resistive interior"));
         }
@@ -141,9 +202,9 @@ struct Lift {
 }
 
 impl Lift {
-    fn new(g: &Matrix, c: &Matrix, omega: f64, u: Vec<f64>) -> Result<Self> {
-        let gu = g.product(&u);
-        let t: Vec<_> = c.product_rows(&u).map(|v| omega * v).collect();
+    fn new(g: &Stamp<'_>, c: &Stamp<'_>, omega: f64, u: Vec<f64>) -> Result<Self> {
+        let gu = g.product(&u, 1.);
+        let t = c.product(&u, omega);
         finite_solution(&gu)?;
         finite_solution(&t)?;
         Ok(Self { u, g: gu, t })
@@ -152,9 +213,11 @@ impl Lift {
 
 impl PassiveSchur {
     /// Reduce a boundary-first RC mesh for `0..=f_max` Hz. Supply symmetric
-    /// nodal stamps with nonnegative branches and shunts. The interior must
-    /// be DC solvable. Each block adds at most `ports` states. The tolerance
-    /// bounds relative spectral admittance error throughout the band.
+    /// nodal stamps with nonnegative branches and shunts. Row sums within
+    /// 64 machine epsilons of zero relative to the branch sum are interpreted
+    /// as zero shunts, including at DC. The interior must be DC solvable.
+    /// Each block adds at most `ports` states. The tolerance bounds relative
+    /// spectral admittance error for this passive network throughout the band.
     ///
     /// Up to 64 common-ground ports and 512 total projected coordinates.
     /// The returned model owns its data and has no simulation history.
@@ -183,9 +246,13 @@ impl PassiveSchur {
         if size > 512 || n.saturating_mul(6 * size * size_of::<f64>()) > CACHE_BYTES {
             return Err(error("RC export basis exceeds budget"));
         }
-        let open = open_lift(g, ports)?;
-        validate(c, None)?;
-        let (gi, gb) = Border::split(g, ports)?;
+        let mut sets = Components::new(n + 1);
+        let g = validate(g, Some(&mut sets))?;
+        let c = validate(c, None)?;
+        let ground = sets.root(n);
+        let grounded: Vec<_> = (0..ports).map(|i| sets.root(i) == ground).collect();
+        let open = open_lift(sets, n, ports);
+        let (gi, gb) = Border::split(g.matrix, ports)?;
         // Symmetric CSR supplies the full CSC in caller order.
         let mut ptr = vec![0];
         let mut rows = vec![];
@@ -208,7 +275,7 @@ impl PassiveSchur {
         };
         let mut w = vec![1.; gi.dim()];
         solve(&mut w)?;
-        let alpha = coercivity(&gi, &w)?;
+        let alpha = coercivity(&gi, &w, &g.diagonal_error[ports..])?;
 
         let mut lift = Vec::with_capacity(size);
         for (i, col) in gb.ib.iter().enumerate() {
@@ -222,7 +289,7 @@ impl PassiveSchur {
                 axpy(&mut u[ports..], -1., col);
                 solve(&mut u[ports..])?;
             }
-            let mut dc = Lift::new(g, c, omega, u)?;
+            let mut dc = Lift::new(&g, &c, omega, u)?;
             if open.is_some() {
                 dc.g.fill(0.);
             }
@@ -242,14 +309,14 @@ impl PassiveSchur {
                 if lift.len() == n {
                     break;
                 }
-                let initial = dot(&u, &g.product(&u));
+                let initial = dot(&u, &g.product(&u, 1.));
                 for _ in 0..2 {
                     for q in &lift[ports..] {
                         let weight = dot(&q.g, &u);
                         axpy(&mut u[ports..], -weight, &q.u[ports..]);
                     }
                 }
-                let energy = dot(&u, &g.product(&u));
+                let energy = dot(&u, &g.product(&u, 1.));
                 finite_solution(&[energy, initial])?;
                 if energy <= 128. * f64::EPSILON * initial.abs() {
                     continue;
@@ -258,10 +325,10 @@ impl PassiveSchur {
                 for v in &mut u[ports..] {
                     *v /= scale;
                 }
-                lift.push(Lift::new(g, c, omega, u)?);
+                lift.push(Lift::new(&g, &c, omega, u)?);
             }
-            let candidate = RcRom::project(&lift, ports, f_max, omega)?;
-            let bound = candidate.certify(&lift, g, c, alpha, open.is_some())?;
+            let candidate = RcRom::project(&lift, &grounded, f_max, omega)?;
+            let bound = candidate.certify(&lift, &g, &c, alpha, open.is_some())?;
             if bound <= tolerance {
                 return Ok(RcRom {
                     relative_bound: bound,
@@ -349,14 +416,18 @@ impl RcRom {
         self.relative_bound
     }
 
-    fn project(lift: &[Lift], ports: usize, f_max: f64, omega: f64) -> Result<Self> {
+    fn project(lift: &[Lift], grounded: &[bool], f_max: f64, omega: f64) -> Result<Self> {
+        let ports = grounded.len();
         let dc = square(ports, |i, j| dot(&lift[i].u, &lift[j].g))?;
         let mut resistors = vec![];
         let mut g_dc = vec![vec![0.; ports]; ports];
         for (i, row) in dc.iter().enumerate() {
             let slack = gamma(lift[i].u.len()) * row.iter().map(|x| x.abs()).sum::<f64>();
             let branches = row[..i].iter().enumerate().map(|(j, &v)| (Some(j), -v));
-            for (j, g) in branches.chain([(None, row.iter().sum())]) {
+            // Preserve a floating component's common mode even when other
+            // ports have a DC path to ground. certify() charges the discrepancy.
+            let shunt = grounded[i].then(|| (None, row.iter().sum()));
+            for (j, g) in branches.chain(shunt) {
                 if g < -slack {
                     return Err(error("negative reduced conductance"));
                 }
@@ -461,19 +532,6 @@ impl RcRom {
     }
 }
 
-// Normwise error of one sparse product per unit input norm. Symmetry gives
-// || |A| ||_2 <= ||A||_inf. Use a separate bound for each physical unit.
-fn product_error(a: &Matrix, scale: f64) -> f64 {
-    let mut width = 0;
-    let mut peak = 0_f64;
-    for i in 0..a.dim() {
-        let row = a.row(i);
-        width = width.max(row.len());
-        peak = peak.max(row.iter().map(|(_, v)| v.abs()).sum());
-    }
-    gamma(width + 2) * peak * scale
-}
-
 impl RcRom {
     // H = T_qq, B = T_qp, Z = t (I + t H)^-1 B. For any trailing principal
     // block J, ||(I + t H_JJ)^-1|| <= 1 on j omega. Bound the rows of Z/|t|
@@ -513,16 +571,16 @@ impl RcRom {
     fn certify(
         &self,
         lift: &[Lift],
-        g: &Matrix,
-        c: &Matrix,
+        g: &Stamp<'_>,
+        c: &Stamp<'_>,
         alpha: f64,
         open: bool,
     ) -> Result<f64> {
         let p = self.ports();
         let m = lift.len();
-        let n = g.dim();
-        let ge = product_error(g, 1.);
-        let te = product_error(c, self.omega);
+        let n = g.matrix.dim();
+        let ge = g.product_error;
+        let te = c.product_error * self.omega;
         let cap_round =
             |i: usize, j: usize| gamma(m + 4) * self.t[i][i].sqrt() * self.t[j][j].sqrt();
         let w = self.state_bounds(cap_round)?;
@@ -1181,6 +1239,124 @@ Mp p1 in dd dd p w=24u l=0.15u
             let expected = y / (C::new(1., 0.) + y * 64.);
             assert!((expected - response.y[0]).abs() <= 1e-13 * expected.abs());
         }
+        Ok(())
+    }
+
+    // Measure the stamped residues independently of the exporter's shunt test.
+    fn row_sums(a: &Matrix) -> Vec<f64> {
+        let minus_one = vec![-1.; a.dim()];
+        (0..a.dim())
+            .map(|i| crate::linear::compensated_row(a.row(i).iter().copied(), &minus_one, 0.).0)
+            .collect()
+    }
+
+    #[test]
+    fn shunt_free_resistive_tee_stays_open_for_both_rounding_signs() -> Result<()> {
+        let circuit = parse_netlist("R1 p1 x 330\nR2 x a 180\nR3 x b 110\nC1 b 0 40f")?;
+        let (mut g, c) = circuit.jacobians(0., &circuit.initial())?;
+        let x = circuit.node("x").unwrap().0;
+        let diag = g.get(x, x);
+        for (bump, sign) in [(0., -1.), (diag.next_up() - diag, 1.)] {
+            g.add(x, x, bump);
+            assert!(sign * row_sums(&g)[x] > 0.);
+            let rom = PassiveSchur::export_rc(&g, &c, 1, HIGH, 1e-8, 3, 1)?;
+            assert!(rom.resistors.is_empty());
+            assert_eq!(rom.evaluate(0., None)?.y[0], C::default());
+            // The unloaded 180 ohm arm draws no current.
+            for f in [1., 1e9, HIGH] {
+                let y = C::new(0., TAU * f * 40e-15);
+                let exact = y / (C::new(1., 0.) + y * 440.);
+                let error = (rom.evaluate(f, None)?.y[0] - exact).abs();
+                assert!(error <= rom.relative_bound() * exact.abs());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mesh_without_interior_resistor_shunts_is_certified() -> Result<()> {
+        let (deck, _, _) = mesh(8)?;
+        let deck = deck
+            .lines()
+            .filter(|s| !s.starts_with("Rs"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let circuit = parse_netlist(&deck)?;
+        let (g, c) = circuit.jacobians(0., &circuit.initial())?;
+        assert_eq!(g.dim(), 2056);
+        assert_eq!(row_sums(&g).iter().filter(|&&s| s < 0.).count(), 1150);
+        let hz = [0., 1e9, HIGH];
+        let rom = PassiveSchur::export_rc(&g, &c, 8, HIGH, 1e-4, 6, 1)?;
+        for (point, exact) in rom
+            .sweep(&hz, None, 1)?
+            .iter()
+            .zip(exact_y(&g, &c, 8, &hz)?)
+        {
+            let error = distance(8, &point.y, &exact)? / scattering_sigma_max(8, &exact)?;
+            assert!(error <= rom.relative_bound());
+            assert!(point.sigma_max <= 1. + 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shunt_free_capacitive_tee_is_certified() -> Result<()> {
+        // Suffix scaling and decimal parsing round differently. The mixed
+        // spelling leaves a -1.58e-30 F residue at p1.
+        for (a, b, d, sign) in [
+            ("10f", "20f", "40f", -1.),
+            ("1e-14", "2e-14", "40f", -1.),
+            ("1e-14", "2e-14", "4e-14", 1.),
+        ] {
+            let circuit = parse_netlist(&format!(
+                "C1 p1 p2 {a}\nC2 p1 p3 {b}\nC3 p1 x {d}\nR1 x 0 250"
+            ))?;
+            let (g, c) = circuit.jacobians(0., &circuit.initial())?;
+            assert!(sign * row_sums(&c)[0] > 0.);
+            let rom = PassiveSchur::export_rc(&g, &c, 3, HIGH, 1e-9, 1, 1)?;
+            let exact = &exact_y(&g, &c, 3, &[HIGH])?[0];
+            let point = rom.evaluate(HIGH, None)?;
+            let error = distance(3, &point.y, exact)? / scattering_sigma_max(3, exact)?;
+            assert!(error <= rom.relative_bound());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clamped_conductance_cannot_ground_a_port_or_certify_a_floating_interior() -> Result<()> {
+        let circuit = parse_netlist("R1 p1 0 1\nR2 p2 x 1\nR3 a b 1")?;
+        let (mut g, c) = circuit.jacobians(0., &circuit.initial())?;
+        let slack = 64. * f64::EPSILON;
+        let a = circuit.node("a").unwrap().0;
+        g.add(a, a, slack);
+        let x = circuit.node("x").unwrap().0;
+        g.add(x, x, slack);
+        let stamp = validate(&g, None)?;
+        assert!(stamp.product_error >= slack);
+        assert_eq!(stamp.product(&[1.; 5], 1.), [1., 0., 0., 0., 0.]);
+        let export = |g: &Matrix| PassiveSchur::export_rc(g, &c, 2, HIGH, 1e-8, 1, 1);
+        // Stored Gii has positive pivots, but the passive a-b component floats.
+        assert!(export(&g).is_err());
+        g.add(a, a, slack);
+        let rom = export(&g)?;
+        assert_eq!(rom.evaluate(0., None)?.y[3], C::default());
+        Ok(())
+    }
+
+    #[test]
+    fn negative_shunts_beyond_row_roundoff_fail_closed() -> Result<()> {
+        let circuit = parse_netlist("R1 p1 x 128\nR2 x 0 128\nC1 p1 x 10f")?;
+        let (g, c) = circuit.jacobians(0., &circuit.initial())?;
+        let export = |g: &Matrix, c: &Matrix| PassiveSchur::export_rc(g, c, 1, HIGH, 1e-8, 1, 1);
+        export(&g, &c)?;
+        let negative = |a: &Matrix| {
+            let mut bad = a.clone();
+            bad.add(0, 0, -128. * f64::EPSILON * a.get(0, 0));
+            assert!(bad.get(0, 0) > 0.);
+            bad
+        };
+        assert!(export(&negative(&g), &c).is_err());
+        assert!(export(&g, &negative(&c)).is_err());
         Ok(())
     }
 
