@@ -25,7 +25,7 @@ pub(super) fn device(
     } else {
         MosType::Nmos
     };
-    let mut m = Mos1::new(kind, GROUND, GROUND, GROUND, GROUND);
+    let mut m = Mos1::level1(kind, [GROUND; 4]);
     if let Some((name, _)) = card.strings.first() {
         return Err(format!("invalid MOS1 parameter {name}").into());
     }
@@ -33,6 +33,7 @@ pub(super) fn device(
         m.gmin = scalar(value)?;
     }
     let mut threshold = None;
+    let mut cj = 0.;
     for (key, x) in &card.numeric {
         match key.as_str() {
             "vto" | "vt0" | "vth" => {
@@ -66,7 +67,8 @@ pub(super) fn device(
             "cgso" => m.cgso = *x,
             "cgdo" => m.cgdo = *x,
             "cgbo" => m.cgbo = *x,
-            "cj" => m.cj = *x,
+            "cj" if x.is_finite() && *x >= 0. => cj = *x,
+            "cj" => return Err("invalid MOS1 cj".into()),
             "mj" => m.mj = *x,
             "pb" => m.pb = *x,
             "gmin" => m.gmin = *x,
@@ -88,6 +90,23 @@ pub(super) fn device(
             }
             k => return Err(format!("unsupported MOS1 instance parameter {k}").into()),
         }
+    }
+    // Mos1's intrinsic CJ is a per-junction capacitance. A diffusion tied
+    // to the body has no voltage across it and contributes no charge.
+    if cj != 0. {
+        let [drain, _, source, bulk] = pins;
+        let area = if drain == bulk {
+            m.asrc
+        } else if source == bulk || m.ad == m.asrc {
+            m.ad
+        } else {
+            return Err(format!(
+                "MOS1 {} has unequal ad/as and neither diffusion tied to bulk. Use a SPICE instance for this geometry",
+                e.name
+            )
+            .into());
+        };
+        m.cj = cj * area;
     }
     // Parallel instances add their channel current, charge and leakage.
     let multiplier = multiplier.unwrap_or(1.);
@@ -121,4 +140,96 @@ pub(super) fn device(
         e.name.clone(),
         e.args[0].clone(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{deck::load_deck, Result, Scratch};
+    use zams_solve::{linear::Backend, Circuit, Complex64};
+
+    fn circuit(text: &str) -> Result<Circuit> {
+        let dir = Scratch::new()?;
+        let path = dir.0.join("mos.sp");
+        std::fs::write(&path, text)?;
+        load_deck(&path, &Default::default())?.circuit()
+    }
+
+    #[test]
+    fn spectre_mos1_dc_and_unloaded_gate_match_spice() -> Result<()> {
+        for (model, current) in [("vto=1 kp=100u", 500e-6), ("", 400e-6)] {
+            let spectre = circuit(&format!(
+                "simulator lang=spectre
+                 Vd (d 0) vsource dc=5
+                 Vin (in 0) vsource dc=2 mag=1
+                 R1 (in g) resistor r=1M
+                 M1 (d g 0 0) nm w=10u l=1u
+                 model nm mos1 type=n {model}"
+            ))?;
+            let spice = circuit(&format!(
+                "* Level one
+                 Vd d 0 5
+                 Vin in 0 DC 2 AC 1
+                 R1 in g 1meg
+                 M1 d g 0 0 nm w=10u l=1u
+                 .model nm nmos level=1 {model}"
+            ))?;
+            let measure = |c: &Circuit| -> Result<_> {
+                let vd = c.branch("vd").unwrap().0;
+                let g = c.node("g").unwrap().0;
+                let sweep = c.dc_sweep_values("vd", &[2., 3., 4., 5.], &Backend::Auto)?;
+                let mut currents = vec![];
+                for p in sweep {
+                    // The saturated channel is flat. Only IS and GMIN add leakage.
+                    let expected = -(current + 1e-14 + p.value * 1e-12);
+                    assert!((p.x[vd] - expected).abs() < 1e-17, "{:?}", p.x);
+                    currents.push(p.x[vd]);
+                }
+                let gate = c.map_ac_frequencies(&[1e7], None, 1, &Backend::Auto, |p| p.x[g])?;
+                assert_eq!(gate[0], Complex64::new(1., 0.));
+                Ok((currents, gate))
+            };
+            assert_eq!(measure(&spectre)?, measure(&spice)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spectre_mos1_junction_pole_matches_spice() -> Result<()> {
+        let response = |c: Circuit| -> Result<_> {
+            let d = c.node("d").unwrap().0;
+            Ok(c.map_ac_frequencies(&[1e3, 159_154_943.], None, 1, &Backend::Auto, |p| p.x[d])?)
+        };
+        for (pins, geometry) in [
+            ("d 0 0 0", "ad=10p as=10p"),
+            ("d 0 0 0", "ad=10p as=20p m=3"),
+            ("0 0 d 0", "ad=10p as=20p m=3"),
+            ("d 0 0 0", "as=10p"),
+            ("0 0 d 0", "ad=10p"),
+            ("d 0 0 0", ""),
+        ] {
+            let spectre = circuit(&format!(
+                "simulator lang=spectre
+                 Vin (in 0) vsource dc=0 mag=1
+                 R1 (in d) resistor r=1M
+                 M1 ({pins}) nm w=10u l=1u {geometry}
+                 model nm mos1 type=n vto=1 kp=100u cj=1e-4"
+            ))?;
+            let spice = circuit(&format!(
+                "* Level one
+                 Vin in 0 DC 0 AC 1
+                 R1 in d 1meg
+                 M1 {pins} nm w=10u l=1u {geometry}
+                 .model nm nmos level=1 vto=1 kp=100u cj=1e-4"
+            ))?;
+            let ac = response(spectre)?;
+            assert_eq!(ac, response(spice)?, "{pins} {geometry}");
+            if geometry == "ad=10p as=10p" {
+                // 1 MΩ and 1 fF put the pole at 1 / (2π ns).
+                assert!((ac[0].re - 0.9999986).abs() < 1e-7);
+                assert!((ac[1].re - 0.5).abs() < 1e-6);
+                assert!((ac[1].im + 0.5).abs() < 1e-6);
+            }
+        }
+        Ok(())
+    }
 }

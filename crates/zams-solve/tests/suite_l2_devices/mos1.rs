@@ -300,7 +300,7 @@ fn body_biased_transient_gate_charge_and_terminal_jacobian() -> Result<()> {
     for (kind, sign) in [("n", 1.), ("p", -1.)] {
         let c = parse_netlist(&format!(
             "simulator lang=spectre
-             model dut mos1 type={kind} gamma=0.5 phi=0.6 cox=3m cgso=0 cgdo=0 cgbo=0 cj=0
+             model dut mos1 type={kind} vth=0.45 gamma=0.5 phi=0.6 cox=3m cgso=0 cgdo=0 cgbo=0 cj=0
              M1 (d g s b) dut w=100u l=1u"
         ))?;
         let pins = ["d", "g", "s", "b"].map(|name| c.node(name).unwrap().0);
