@@ -24,6 +24,8 @@ mod equiv_cli;
 mod reduce;
 #[path = "study/storage.rs"]
 mod storage;
+#[path = "study/trim_cli.rs"]
+mod trim_cli;
 use crate::{cosim::Session, quoted};
 use std::{fs, process::ExitCode};
 use storage::{Location, Snapshot};
@@ -34,6 +36,7 @@ const HELP: &str = "Usage: zams study run STUDY.json --out DIR [--resume] [--thr
        zams study pmic MANIFEST.json [--threads N] [--json]
        zams study center PLAN.json [--out FILE] [--json]
        zams study power-fsm FSM.json [--out TIMELINE.ptl] [--json]
+       zams study trim PLAN.json [--json]
        zams study report DIR [--specs FILE]
        zams study replay DIR --test T --point P --run R
 Run a zams.study/1 manifest with shared process and mismatch draws.
@@ -563,6 +566,9 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
     if let [cmd, rest @ ..] = args {
         if cmd == "branches" {
             return branches::run(rest);
+        }
+        if cmd == "trim" {
+            return trim_cli::run(rest);
         }
         if cmd == "equiv" {
             return equiv_cli::run(rest);

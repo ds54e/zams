@@ -1126,3 +1126,138 @@ fn from_test_preflight_resolves_the_default_at_each_point() {
         f.check(&REPLAY, 0);
     }
 }
+
+const TRIM_DAC: &str = "programmable divider
+.param trim_code=0 rscale=1
+Vdd in 0 2
+Rtop in vref {1000*rscale}
+Rbot vref 0 {100*(1+trim_code)}
+.end
+";
+const TRIM_PLAN: &str = r#"{"deck":"dac.sp","analysis":"op","probe":"v(vref)",
+"code_param":"trim_code","code_min":0,"code_max":31,"code_step":1,
+"target":1,"tol":0.01,"search":"binary","corners":[
+{"name":"tt","temp_c":27,"params":{"rscale":1}},
+{"name":"ss","temp_c":85,"params":{"rscale":1.2}},
+{"name":"ff","temp_c":-40,"params":{"rscale":0.8}}]}"#;
+
+#[test]
+fn trim_binary_matches_exhaustive_across_corners() {
+    let c = Case::new();
+    fs::create_dir(c.0.join("plans")).unwrap();
+    c.write("plans/dac.sp", TRIM_DAC);
+    let run = |search| {
+        c.write("plans/p.json", TRIM_PLAN.replace("binary", search));
+        let out = c.check(&["study", "trim", "plans/p.json", "--json"], 0);
+        json::parse(std::str::from_utf8(&out.stdout).unwrap())
+    };
+    let binary = run("binary");
+    let full = run("exhaustive");
+    assert_eq!(binary["schema"].string(), "zams.result/2");
+    assert_eq!(binary["status"].string(), "PASS");
+    let summary = &binary["summary"]["trim_summary"];
+    assert_eq!(summary["total_corners"].number(), 3.);
+    assert_eq!(summary["passed_corners"].number(), 3.);
+    assert!(summary["worst_abs_error"].number() < 1e-8);
+    for (i, (name, code)) in [("tt", 9.), ("ss", 11.), ("ff", 7.)]
+        .into_iter()
+        .enumerate()
+    {
+        let a = &binary["summary"]["corners"].array()[i];
+        let b = &full["summary"]["corners"].array()[i];
+        assert_eq!(a["name"].string(), name);
+        assert_eq!(a["best_code"].number(), code);
+        assert_eq!(b["best_code"].number(), code);
+        assert_eq!(a["measured"].number(), b["measured"].number());
+        assert!(matches!(a["within_tol"], Json::True));
+        assert!(matches!(a["saturated"], Json::False));
+        assert!(a["evals"].number() <= 7.);
+        assert_eq!(b["evals"].number(), 32.);
+    }
+}
+
+#[test]
+fn trim_dc_saturates_at_maximum() {
+    let c = Case::new();
+    c.write("dac.sp", TRIM_DAC.replace(".end", ".dc Vdd 1 2 0.1\n.end"));
+    c.write(
+        "p.json",
+        r#"{"deck":"dac.sp","analysis":"dc","probe":"v(vref)",
+    "code_param":"trim_code","code_min":0,"code_max":31,"target":1,"tol":0.01}"#,
+    );
+    let out = c.check(&["study", "trim", "p.json", "--json"], 1);
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert_eq!(report["status"].string(), "FAIL");
+    let row = &report["summary"]["corners"].array()[0];
+    assert_eq!(row["name"].string(), "nominal");
+    assert_eq!(row["best_code"].number(), 31.);
+    assert!((row["error"].number() + 10. / 42.).abs() < 1e-8);
+    assert!(matches!(row["within_tol"], Json::False));
+    assert!(matches!(row["saturated"], Json::True));
+    let summary = &report["summary"]["trim_summary"];
+    assert_eq!(summary["failed_corners"].number(), 1.);
+    assert_eq!(summary["saturated_corners"].number(), 1.);
+}
+
+#[test]
+fn trim_rejects_bad_plans_and_usage() {
+    let c = Case::new();
+    c.write("dac.sp", TRIM_DAC);
+    for (from, to) in [
+        ("{", r#"{"unknown":0,"#),
+        ("{", r#"{"tol":1,"#),
+        ("trim_code", "bad-name"),
+        ("code_min\":0", "code_min\":32"),
+        ("code_step\":1", "code_step\":0"),
+        ("code_max\":31", "code_max\":4096"),
+        ("ss\",", "tt\","),
+        ("rscale", "TRIM_CODE"),
+        ("rscale", "bad-key"),
+        ("vref", "missing"),
+        ("dac.sp", "missing.sp"),
+    ] {
+        c.write("p.json", TRIM_PLAN.replacen(from, to, 1));
+        c.check(&["study", "trim", "p.json", "--json"], 3);
+    }
+    c.check(&["study", "trim"], 2);
+    c.check(&["study", "trim", "--json"], 2);
+    c.check(&["study", "trim", "--oops"], 2);
+    c.check(&["study", "trim", "p.json", "--oops"], 2);
+    c.check(&["study", "trim", "."], 3);
+    fs::File::create(c.0.join("big"))
+        .unwrap()
+        .set_len((16 << 20) + 1)
+        .unwrap();
+    c.check(&["study", "trim", "big"], 3);
+    #[cfg(unix)]
+    {
+        assert!(Command::new("mkfifo")
+            .arg(c.0.join("pipe"))
+            .status()
+            .unwrap()
+            .success());
+        c.check(&["study", "trim", "pipe"], 3);
+    }
+}
+
+#[test]
+fn trim_mixed_result_keeps_later_corners_and_is_repeatable() {
+    let c = Case::new();
+    c.write("dac.sp", TRIM_DAC);
+    c.write(
+        "p.json",
+        TRIM_PLAN.replace(r#""code_max":31"#, r#""code_max":10"#),
+    );
+    let args = ["study", "trim", "p.json", "--json"];
+    let out = c.check(&args, 1);
+    assert_eq!(out.stdout, c.check(&args, 1).stdout);
+    let report = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let summary = &report["summary"]["trim_summary"];
+    assert_eq!(summary["passed_corners"].number(), 2.);
+    assert_eq!(summary["failed_corners"].number(), 1.);
+    assert_eq!(summary["saturated_corners"].number(), 1.);
+    assert!((summary["worst_abs_error"].number() - 1. / 23.).abs() < 1e-8);
+    let table = c.check(&["study", "trim", "p.json"], 1);
+    let text = std::str::from_utf8(&table.stdout).unwrap();
+    assert!(text.contains("ss\t10\t") && text.contains("ff\t7\t"));
+}
