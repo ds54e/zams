@@ -57,6 +57,7 @@ pub use circuit_probe::probe_overrides;
 pub(crate) use circuit_probe::ProbeBiases;
 #[path = "condense.rs"]
 mod condense;
+use condense::lanczos3d::{Band, LanczosBlock};
 use condense::reduced::modal::{ModalOptions, ModalPassiveBlock};
 #[doc(hidden)]
 pub use condense::reduced::PassiveSchur;
@@ -4259,6 +4260,16 @@ pub enum ReducedPreset {
     Mx { reference_max_step: f64 },
 }
 
+#[derive(Debug)]
+enum ModalReduction {
+    Ritz(ModalOptions),
+    Lanczos {
+        band: Band,
+        order: usize,
+        tolerance: f64,
+    },
+}
+
 // Keep the time-zero controls separate from the evolving accepted snapshot.
 // These are COW handles, never a link to a previous workspace or trajectory.
 #[derive(Clone, Debug)]
@@ -4286,7 +4297,7 @@ pub struct Circuit {
     dc_block_local: bool,
     adapter_mode: zams_api::AdapterMode,
     pub(crate) reduced_preset: Option<ReducedPreset>,
-    modal_rc: Option<Arc<ModalOptions>>,
+    modal_rc: Option<Arc<ModalReduction>>,
     // The deck retains all ICs for diagnostics. Only independent voltage
     // clamps replace KCL in the initial operating point and its adjoint.
     active_clamps: Option<Arc<[Node]>>,
@@ -5438,8 +5449,9 @@ impl ReducedNewton {
         pattern: &Matrix,
         shape: &mut Option<ReducedShape>,
     ) -> std::result::Result<Self, &'static str> {
-        let lump = circuit.reduced_newton;
-        let modal = circuit.modal_rc.as_deref().copied();
+        let modal = circuit.modal_rc.as_deref();
+        // Certify the original RC stamps, including boundary coupling.
+        let lump = circuit.reduced_newton && !matches!(modal, Some(ModalReduction::Lanczos { .. }));
         Self::build_tangent_observed(circuit, workers, pattern, lump, shape, modal)
     }
 
@@ -5458,7 +5470,7 @@ impl ReducedNewton {
         pattern: &Matrix,
         lump: bool,
         shape: &mut Option<ReducedShape>,
-        modal: Option<ModalOptions>,
+        modal: Option<&ModalReduction>,
     ) -> std::result::Result<Self, &'static str> {
         let core = &circuit.core;
         // Only known terminal laws may be moved to the boundary. In
@@ -5854,13 +5866,27 @@ impl ReducedNewton {
         } else {
             // Only a successful projection can replace an exact Schur
             // action. The identical G,C partition backs every fallback.
-            let modal = modal.and_then(|options| ModalPassiveBlock::new(&g, &c, m, options).ok());
+            let (modal, lanczos) = match modal {
+                Some(ModalReduction::Ritz(options)) => {
+                    (ModalPassiveBlock::new(&g, &c, m, *options).ok(), None)
+                }
+                Some(ModalReduction::Lanczos {
+                    band,
+                    order,
+                    tolerance,
+                }) => (
+                    None,
+                    LanczosBlock::new(&g, &c, m, band.clone(), *tolerance, *order, workers).ok(),
+                ),
+                None => (None, None),
+            };
             let mut passive = condense::reduced::PassiveSchur::new_timed(g, c, m, workers)
                 .map_err(|_| "invalid_passive_partition")?;
             passive.prepare_endpoint_origins();
             let mut assembler = condense::reduced::ReducedDomainAssembler::new(passive, &symbolic)
                 .map_err(|_| "invalid_reduced_pattern")?;
             assembler.modal = modal.map(Box::new);
+            assembler.lanczos = lanczos.map(Box::new);
             Some(assembler)
         };
         let triplets = |a: &Matrix| {
@@ -7181,6 +7207,10 @@ impl ReducedNewton {
         Ok(balance)
     }
 
+    fn uses_lanczos(&self) -> bool {
+        self.assembler.as_ref().is_some_and(|a| a.lanczos.is_some())
+    }
+
     fn sample_endpoint(
         &mut self,
         circuit: &Circuit,
@@ -7292,6 +7322,10 @@ impl ReducedNewton {
         let (balance, woke) = circuit
             .reduced_balance(w, t, endpoint, history.rhs, self, k)
             .map_err(|e| Balance.or_fatal(e))?;
+        // Never iterate past a failed physical audit on a projected stage.
+        if balance.is_none() && self.uses_lanczos() {
+            return Err(Balance);
+        }
         Ok((
             balance.map(|mut b| {
                 b.refreshed_generation = refreshed_generation;
@@ -7449,10 +7483,13 @@ impl ReducedNewton {
             }
         }
         let reltol = core.tolerances[0];
+        // A speculative frozen endpoint may legitimately fail KCL before
+        // Newton convergence. Reserve the Lanczos audit for the live solve.
         let probing = chords
             && circuit.reduced_newton
             && iteration_history.is_empty()
-            && circuit.osdi_bypass_config().is_none();
+            && circuit.osdi_bypass_config().is_none()
+            && !self.uses_lanczos();
         let mut frozen_norm = None;
         // Local to this stage and discarded before any live restamp.
         let mut certificate = FactorCertificate::Unavailable;
@@ -8050,7 +8087,7 @@ impl Circuit {
         // from the previous stage before the next limited stamp.
         let mut entry = w.reduced_entry_image.take();
         enum ExactRetry {
-            Unlump,
+            Cold,
             DisableModal,
         }
         let mut retry = None;
@@ -8128,10 +8165,10 @@ impl Circuit {
                 Ok(stage) => {
                     w.reduced_failures = 0;
                     w.reduced_recovery.exact_retry_succeeded += u64::from(retry.is_some());
-                    // A boundary-lumping retry stays cold for checkpoint
-                    // replay. Retire a failed diagnostic projection for
-                    // this workspace instead of rebuilding it every stage.
-                    if matches!(retry, Some(ExactRetry::Unlump)) {
+                    // A failed Lanczos trial, like boundary lumping, must
+                    // not change the next stage's policy. A rejected step
+                    // and a cold checkpoint must make the same decision.
+                    if matches!(retry, Some(ExactRetry::Cold)) {
                         reduced.lu.flush_updates(&mut w.sparse.lu_updates);
                     } else {
                         w.reduced = Some(reduced);
@@ -8205,7 +8242,7 @@ impl Circuit {
                         .as_ref()
                         .and_then(|a| a.modal.as_deref())
                         .is_some_and(ModalPassiveBlock::active);
-                    if !reduced.dropped_caps.is_empty() || projected {
+                    if !reduced.dropped_caps.is_empty() || projected || reduced.uses_lanczos() {
                         if let Ok(exact) =
                             ReducedNewton::build_tangent(self, w.workers, &w.matrix, false)
                         {
@@ -8213,7 +8250,7 @@ impl Circuit {
                             retry = Some(if projected {
                                 ExactRetry::DisableModal
                             } else {
-                                ExactRetry::Unlump
+                                ExactRetry::Cold
                             });
                             continue;
                         }
@@ -12632,9 +12669,28 @@ impl Circuit {
         order: usize,
         tolerance: f64,
     ) -> Self {
-        self.modal_rc = Some(Arc::new(ModalOptions {
+        self.modal_rc = Some(Arc::new(ModalReduction::Ritz(ModalOptions {
             k0,
             high,
+            order,
+            tolerance,
+        })));
+        self
+    }
+
+    /// Select a certified DC block Lanczos projection before creating the
+    /// transient workspace. Neither presets nor checkpoint keys select
+    /// this diagnostic. Use the same options on a cold replay.
+    #[cfg_attr(not(test), expect(dead_code, reason = "internal modal diagnostic"))]
+    pub(crate) fn with_block_lanczos_rc(
+        mut self,
+        k: std::ops::RangeInclusive<f64>,
+        f_knee: f64,
+        order: usize,
+        tolerance: f64,
+    ) -> Self {
+        self.modal_rc = Some(Arc::new(ModalReduction::Lanczos {
+            band: Band { k, f_knee },
             order,
             tolerance,
         }));

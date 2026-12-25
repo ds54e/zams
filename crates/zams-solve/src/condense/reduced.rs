@@ -861,6 +861,7 @@ impl<const TIMED: bool> PassiveSchur<TIMED> {
 pub struct ReducedDomainAssembler<const TIMED: bool = false> {
     passive: PassiveSchur<TIMED>,
     pub(in crate::circuit) modal: Option<Box<modal::ModalPassiveBlock>>,
+    pub(in crate::circuit) lanczos: Option<Box<super::lanczos3d::LanczosBlock>>,
     pattern: CscPattern,
     active: ActiveSlots,
     // RHS-only calls can move the passive LRU without changing this overlay.
@@ -1041,6 +1042,7 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
             interior: passive.order.iter().map(|i| n + i).collect(),
             passive,
             modal: None,
+            lanczos: None,
             pattern: pattern.clone(),
             active: ActiveSlots {
                 head: vec![usize::MAX; nnz],
@@ -1164,13 +1166,18 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         interior: &[f64],
     ) -> Result<Option<&[f64]>> {
         finite_solution(boundary)?;
-        let modal = match &mut self.modal {
-            Some(block) => block.reduce(k, boundary, interior)?,
-            None => None,
+        let modal = if let Some(block) = &mut self.lanczos {
+            block.reduce(k, boundary, interior, active.is_some())?
+        } else {
+            let modal = match &mut self.modal {
+                Some(block) => block.reduce(k, boundary, interior)?,
+                None => None,
+            };
+            if modal.is_none() {
+                self.passive.reduce(k, interior, boundary, false)?;
+            }
+            modal
         };
-        if modal.is_none() {
-            self.passive.reduce(k, interior, boundary, false)?;
-        }
         if let Some((g, c)) = active {
             self.assemble_matrix(k, g, c, modal.as_ref())?;
             Ok(Some(&self.values))
@@ -1210,30 +1217,33 @@ impl<const TIMED: bool> ReducedDomainAssembler<TIMED> {
         b_i_passive: &[f64],
         mut scatter: impl FnMut(usize, f64),
     ) -> Result<()> {
-        if let Some(block) = self.modal.as_deref().filter(|m| m.active()) {
-            // Modal columns follow caller order. Preserve the packed copy
-            // used by take_expanded_interior for a possible entry chord.
-            let s = &mut self.passive;
+        let s = &mut self.passive;
+        if let Some(block) = &mut self.lanczos {
+            block.expand(k, x_b, b_i_passive, &mut s.rhs)?;
+        } else if let Some(block) = self.modal.as_deref().filter(|m| m.active()) {
             block.expand(k, x_b, &mut s.rhs)?;
-            for (&i, dst) in s.order.iter().zip(&mut s.x) {
-                *dst = s.rhs[i];
-                scatter(i, *dst);
-            }
-            return Ok(());
+        } else {
+            // The callback can evaluate charge against previously emitted rows.
+            // Stream identity order directly and preserve packed order otherwise.
+            return s.expand(k, x_b, b_i_passive, true, |s| {
+                if s.ordered_interior {
+                    for (i, &v) in s.x.iter().enumerate() {
+                        scatter(i, v);
+                    }
+                } else {
+                    for (&i, &v) in s.order.iter().zip(&s.x) {
+                        scatter(i, v);
+                    }
+                }
+            });
         }
-        // The callback can evaluate charge against previously emitted rows.
-        // Stream identity order directly and preserve packed order otherwise.
-        self.passive.expand(k, x_b, b_i_passive, true, |s| {
-            if s.ordered_interior {
-                for (i, &v) in s.x.iter().enumerate() {
-                    scatter(i, v);
-                }
-            } else {
-                for (&i, &v) in s.order.iter().zip(&s.x) {
-                    scatter(i, v);
-                }
-            }
-        })
+        // Modal columns follow caller order. Preserve the packed copy
+        // used by take_expanded_interior for a possible entry chord.
+        for (&i, dst) in s.order.iter().zip(&mut s.x) {
+            *dst = s.rhs[i];
+            scatter(i, *dst);
+        }
+        Ok(())
     }
 
     /// After successful expansion the source history is dead and the next
