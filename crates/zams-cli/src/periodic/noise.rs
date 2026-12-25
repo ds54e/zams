@@ -221,7 +221,7 @@ enum Law {
     BehavioralResistor(crate::devices::resistance::BoundResistance),
     Device(Box<dyn DeviceEval>),
     Typed(TypedNoise),
-    Bjt(usize),
+    JunctionTransistor(usize),
     Diode(usize),
     Native(Box<Native>),
 }
@@ -314,7 +314,7 @@ pub(crate) fn load(
 ) -> Result<Vec<Device>> {
     let kelvin = option(deck, "temp", 27.)? + 273.15;
     let resistor_noise = |name: &str, r: f64| {
-        if deck.rf.resistor_noise.get(name).is_some_and(|m| !m.enabled) {
+        if r <= 0. || deck.rf.resistor_noise.get(name).is_some_and(|m| !m.enabled) {
             return 0.;
         }
         let temperature = deck.rf.resistor_kelvin.get(name).copied().unwrap_or(kelvin);
@@ -363,7 +363,14 @@ pub(crate) fn load(
     }
     let mut instance = 0;
     let mut diode_index = 0;
-    let mut bjt_index = 0;
+    let mut transistors = c
+        .junction_transistor_indices()
+        .collect::<Vec<_>>()
+        .into_iter();
+    let resistors: BTreeMap<_, _> = c
+        .named_resistor_noise()
+        .map(|(name, law)| (name.to_owned(), law))
+        .collect();
     let mut switch_index = 0;
     for e in deck.elements() {
         let resistor_pins = || -> Result<_> {
@@ -373,14 +380,6 @@ pub(crate) fn load(
             Ok([node(c, p)?, node(c, n)?])
         };
         let law = match (e.kind, e.args.as_slice()) {
-            // The front end records local Kelvin and also emits DTEMP for
-            // the solver stamp. Do not apply the temperature offset twice.
-            ('r', [r, params @ ..])
-                if params.is_empty() || matches!(params, [key, _] if key == "dtemp") =>
-            {
-                let [p, n] = resistor_pins()?;
-                Law::Resistor(p, n, resistor_noise(&e.name, scalar(r)?))
-            }
             ('r', [table, v, t, r]) if table == "table" => {
                 let parse = |s: &str| {
                     s.trim_matches(['(', ')'])
@@ -396,11 +395,19 @@ pub(crate) fn load(
                     &parse(r)?,
                 )?))
             }
-            ('q', _) => {
-                let law = Law::Bjt(bjt_index);
-                bjt_index += 1;
-                law
+            // Use the assembled stamp for local temperature, parallel
+            // copies, active one-ports and series voltage-noise rows.
+            ('r', _) => {
+                let &(p, n, density) = resistors
+                    .get(&e.name)
+                    .ok_or_else(|| format!("missing resistor noise stamp for {}", e.name))?;
+                Law::Resistor(p, n, density)
             }
+            ('q' | 'j', _) => Law::JunctionTransistor(
+                transistors
+                    .next()
+                    .ok_or_else(|| format!("missing transistor noise stamp for {}", e.name))?,
+            ),
             ('s', _) => {
                 // Periodic shooting admits fixed switch states. Match the
                 // residual units of the solver's contact stamp in that state.
@@ -505,8 +512,8 @@ impl Device {
                     sources.push(NoiseSource::between(p, n, NoiseSpectrum::White(psd)));
                 }
             }
-            Law::Bjt(index) => {
-                for (p, n, psd) in circuit.bjt_white_noise(*index, x) {
+            Law::JunctionTransistor(index) => {
+                for (p, n, psd) in circuit.device_white_noise(*index, x)? {
                     sources.push(NoiseSource::between(p, n, NoiseSpectrum::White(psd)));
                 }
             }

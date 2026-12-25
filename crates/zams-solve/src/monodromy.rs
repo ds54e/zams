@@ -476,6 +476,20 @@ impl GmresWorkspace {
         product_roundoff: f64,
         rtol: f64,
         max_restart: usize,
+        apply: impl FnMut(&[f64], &mut [f64]),
+    ) -> Result<&mut [f64]> {
+        self.solve_with_stall_limit(b, product_roundoff, rtol, max_restart, 0., apply)
+    }
+
+    // Only an outer Newton iteration with an independent nonlinear residual
+    // check may request an inexact direction. Direct solves pass zero.
+    pub(crate) fn solve_with_stall_limit(
+        &mut self,
+        b: &[f64],
+        product_roundoff: f64,
+        rtol: f64,
+        max_restart: usize,
+        stall_rtol: f64,
         mut apply: impl FnMut(&[f64], &mut [f64]),
     ) -> Result<&mut [f64]> {
         self.iterations = 0;
@@ -494,7 +508,8 @@ impl GmresWorkspace {
         x.resize(b.len(), 0.);
         residual.clear();
         residual.extend_from_slice(b);
-        let target = rtol * norm(b);
+        let rhs_norm = norm(b);
+        let target = rtol * rhs_norm;
         for cycle in 0..16 {
             let m = b.len().min(if cycle == 0 { 32 } else { max_restart });
             let beta = norm(residual);
@@ -557,7 +572,12 @@ impl GmresWorkspace {
             if !tolerance.is_finite() || !defect.is_finite() {
                 return Err(error("non-finite periodic GMRES correction or residual"));
             }
-            if defect <= tolerance {
+            // Cancellation across a stiff link can stall the explicitly
+            // recomputed product even when QR predicts convergence. Require
+            // a full restart without improvement and a small true residual.
+            if defect <= tolerance
+                || (cycle > 0 && defect >= beta && defect <= stall_rtol * rhs_norm)
+            {
                 return Ok(x);
             }
         }

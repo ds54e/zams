@@ -51,6 +51,13 @@ pub(super) fn bind(
     }
     let model: BTreeMap<_, _> = model.numeric.iter().cloned().collect();
     let get = |k: &str| instance.get(k).or_else(|| model.get(k)).copied();
+    // Hierarchy expansion attaches the accumulated X multiplier to the
+    // metadata instance, independently of the model's conductor count.
+    let multiplier = instance
+        .get("$mfactor")
+        .or_else(|| instance.get("m"))
+        .copied()
+        .unwrap_or(1.);
     let length = get("len").ok_or("mtline requires len")?;
     let m = crate::mtline::dimension(get("n").unwrap_or(e.nodes.len() as f64 / 2. - 1.))?;
     if e.nodes.len() != 2 * (m + 1) {
@@ -77,7 +84,7 @@ pub(super) fn bind(
     Ok(crate::mtline::Line {
         name: e.name.clone(),
         pins,
-        data: crate::mtline::physical(m, length, matrices)?,
+        data: crate::mtline::physical(m, length, matrices, multiplier)?,
         origin,
     })
 }

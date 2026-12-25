@@ -39,6 +39,7 @@ pub fn physical(
     m: usize,
     length: f64,
     mut matrices: BTreeMap<String, Vec<f64>>,
+    multiplier: f64,
 ) -> Result<RlgcLine> {
     let mut matrix = |key: &str| -> Result<Option<Vec<f64>>> {
         let Some(v) = matrices.remove(key) else {
@@ -62,7 +63,7 @@ pub fn physical(
         }
         Ok(Some(a))
     };
-    let data = RlgcLine {
+    let mut data = RlgcLine {
         length,
         r: matrix("r")?.unwrap_or_else(|| vec![0.; m * m]),
         l: matrix("l")?.ok_or("missing RLGC inductance matrix")?,
@@ -73,6 +74,27 @@ pub fn physical(
     };
     if let Some(key) = matrices.keys().next() {
         return Err(format!("unsupported RLGC parameter {key}").into());
+    }
+    // Parallel copies share voltage and split current. Scale complete
+    // per-unit-length matrices before either realization so mutual and
+    // dispersive terms see the same multiplier as the diagonal terms.
+    if multiplier != 1. {
+        for value in data
+            .r
+            .iter_mut()
+            .chain(&mut data.l)
+            .chain(data.rs.iter_mut().flatten())
+        {
+            *value /= multiplier;
+        }
+        for value in data
+            .g
+            .iter_mut()
+            .chain(&mut data.c)
+            .chain(data.gd.iter_mut().flatten())
+        {
+            *value *= multiplier;
+        }
     }
     Ok(data)
 }

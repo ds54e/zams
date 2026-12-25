@@ -61,6 +61,26 @@ impl HbGmresScratch {
         Ok(())
     }
 
+    pub(super) fn solve_newton(
+        &mut self,
+        blocks: &Blocks,
+        mut multiply: impl FnMut(&mut Spectrum, &mut PhaseGrid, &mut Spectrum),
+    ) -> Result<()> {
+        // Even a stalled direction must remove four orders of magnitude
+        // of the linear defect. Backtracking and the full HB residual
+        // still decide acceptance and convergence, respectively.
+        let dx = self.krylov.solve_with_stall_limit(
+            &self.rhs,
+            1e-14,
+            1e-10,
+            NEWTON_RESTART,
+            1e-4,
+            |v, out| self.matvec.apply_into(v, out, blocks, &mut multiply),
+        )?;
+        unpack_into(dx, blocks.pattern.n, &mut self.matvec.input);
+        Ok(())
+    }
+
     pub(super) fn backtrack(
         &mut self,
         guard: &mut NewtonGuard,
