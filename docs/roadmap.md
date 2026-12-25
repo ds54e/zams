@@ -82,12 +82,12 @@ Verification, reliability and cross-domain features:
 - Aging accepts multi-zone thermal networks for spatial electro-thermal coupling.
 - `zams sim --actimes` linearizes a transient at frozen states for AC snapshots.
 - Aging adds calibrated BTI recovery and lucky-electron HCI models.
-
-Also planned is the **post-layout reduced-Newton unlatch**. Up to two steps of
-compensated FP64 iterative refinement reuse the cached passive-interior values,
-so a recoverable residual no longer disables the reduced solve for the rest of the run.
-`RESIDUAL_TAU = 256 * eps` and `REDUCED_FAILURE_LIMIT = 2` stay unchanged. Fallback
-telemetry reports each rejected solve, and a failed probe rolls back to its frozen state.
+- PassiveSchur reuses cached interior coefficients and factors for up to two
+  steps of compensated FP64 iterative refinement. A recovered solve keeps
+  reduced Newton active. If a frozen endpoint fails to expand, the solver
+  restores the previous iterate and retries with a fresh tangent. The profile
+  reports recoveries and the first failure that disables reduced Newton.
+  `RESIDUAL_TAU = 256 * eps` and `REDUCED_FAILURE_LIMIT = 2` stay unchanged.
 
 ## v0.35.0
 
@@ -108,6 +108,8 @@ Updated numbers appear in [benchmark evidence](benchmarks.md) only after every g
 
 - Centering driven by deck simulations.
 - Isolation, hysteresis and four-state supplies in co-simulation.
+- Frozen-state `stb` snapshots for transients and co-simulation snapshots
+  for AC and `stb` analyses.
 - SG13G2 RFIC and PA studies.
 - Two-tier power-domain, brownout and reset verification: a portable host monitor across all 5 backends and canary-gated SKY130 gate-level power pins.
 
