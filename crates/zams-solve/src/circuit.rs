@@ -130,7 +130,7 @@ const JUNCTION_STEP: f64 = 0.2; // V
 
 // Bound every layout's voltage range by the range of all actual updates,
 // including ground. Extra current and thermal rows can only widen it.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct PredictionRange {
     lo: f64,
     hi: f64,
@@ -146,6 +146,11 @@ impl PredictionRange {
         } else {
             f64::INFINITY
         };
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.lo = self.lo.min(other.lo);
+        self.hi = self.hi.max(other.hi);
     }
 
     fn within_limit(&self) -> bool {
@@ -5175,6 +5180,43 @@ struct StageSeed {
 impl StageSeed {
     const CAPACITY: usize = 8;
 
+    fn boundary_rhs(
+        &self,
+        base: &[f64],
+        xb: &[f64],
+        rhs: &mut [f64],
+        workers: usize,
+    ) -> Result<()> {
+        use crate::linear::{parallel_chunks, CHUNK_ROWS};
+        // A Schur complement can have few rows but many entries per row.
+        // Target 8192 entries or 2048 short rows per job. Never split a sum.
+        let chunks = (self.values.len() / (4 * CHUNK_ROWS)).max(1);
+        let grain = (rhs.len() / chunks).clamp(128, CHUNK_ROWS);
+        parallel_chunks(rhs, grain, workers, |start, rows| {
+            let end = start + rows.len();
+            for (j, (b, &base)) in rows.iter_mut().zip(&base[start..end]).enumerate() {
+                let i = start + j;
+                // For a -0 base the signs of zero products still matter.
+                *b = if self.zero_rows[i] && base.to_bits() != (-0_f64).to_bits() {
+                    base
+                } else {
+                    base - self.h.boundary_product(i, xb)
+                };
+            }
+            // Undo the lumped diagonal before the ordered two-terminal
+            // scatter. With no lumping, skip even +0.
+            if !self.diag.is_empty() {
+                for ((b, &c), &x) in rows
+                    .iter_mut()
+                    .zip(&self.diag[start..end])
+                    .zip(&xb[start..end])
+                {
+                    *b += c * x;
+                }
+            }
+        })
+    }
+
     fn vacant(&self) -> Self {
         Self {
             k_bits: None,
@@ -6684,19 +6726,8 @@ impl ReducedNewton {
             self.probe_rhs.clear();
         } else if core.traits.nonlinear() || !self.dropped_caps.is_empty() {
             let seed = &self.stage;
-            for (i, (b, &base)) in self.rhs.iter_mut().zip(&self.base).enumerate() {
-                // For a -0 base the signs of zero products still matter.
-                *b = if seed.zero_rows[i] && base.to_bits() != (-0_f64).to_bits() {
-                    base
-                } else {
-                    base - seed.h.boundary_product(i, &self.xb)
-                };
-            }
-            // Undo the lumped diagonal before injecting the original
-            // two-terminal currents. With no lumping, skip even +0.
-            for ((b, &c), &x) in self.rhs.iter_mut().zip(&seed.diag).zip(&self.xb) {
-                *b += c * x;
-            }
+            seed.boundary_rhs(&self.base, &self.xb, &mut self.rhs, w.workers)
+                .map_err(|_| ExpandAssemble)?;
             Self::stamp_couplings(&seed.pairs, &self.xb, &mut self.rhs);
             if !jacobian {
                 self.probe_rhs.extend_from_slice(&self.rhs);
@@ -18515,6 +18546,54 @@ mod decomposition_tests;
 #[cfg(test)]
 mod reduced_stage_tests {
     use super::*;
+
+    #[test]
+    fn parallel_boundary_rhs_preserves_csr_order_and_signed_zeros() -> Result<()> {
+        let n = 2 * crate::linear::CHUNK_ROWS + 3;
+        let mut h = Matrix::new(n);
+        let mut xb = vec![1.; n];
+        xb[0] = -0.;
+        for i in 0..n {
+            let values = [1., 1e25, -1e25, 1., 2.];
+            if i % 7 == 6 {
+                h.replace_row(i, vec![(0, 0.)]);
+            } else {
+                h.replace_row(i, (0..i % 7).map(|j| (j, values[j])).collect());
+            }
+        }
+        h.freeze();
+        let mut seed = StageSeed {
+            k_bits: None,
+            values: vec![0.; h.nnz()],
+            rank_prefix: Vec::new(),
+            zero_rows: (0..n).map(|i| h.row(i).iter().all(|p| p.1 == 0.)).collect(),
+            h,
+            diag: Vec::new(),
+            pairs: Vec::new(),
+        };
+        let base: Vec<_> = (0..n).map(|i| [-0., 0., 0.125][i % 3]).collect();
+        let mut rhs = vec![0.; n];
+        for lump in [false, true] {
+            if lump {
+                seed.diag.resize(n, 0.25);
+            }
+            let mut reference: Vec<_> = seed
+                .h
+                .product_rows(&xb)
+                .zip(&base)
+                .map(|(p, b)| b - p)
+                .collect();
+            for ((b, c), x) in reference.iter_mut().zip(&seed.diag).zip(&xb) {
+                *b += c * x;
+            }
+            for workers in [1, 4, 8, 20] {
+                rhs.fill(f64::NAN);
+                seed.boundary_rhs(&base, &xb, &mut rhs, workers)?;
+                assert!(crate::sparse_lu::same_stamp(&rhs, &reference));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn ax_endpoint_reuses_the_charge_and_truncation_allocations() -> Result<()> {
