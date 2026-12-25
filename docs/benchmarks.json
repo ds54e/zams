@@ -1,5 +1,96 @@
 {
   "schema_version": 1,
+  "aws_sar_adc": {
+    "version": "0.34.0",
+    "circuit": "SKY130 11-bit SAR ADC",
+    "platform": "AWS EC2",
+    "instance": "c8a.2xlarge",
+    "cpu": "AMD EPYC 9R45",
+    "architecture": "Zen 5",
+    "cpu_only": true,
+    "build": "--release",
+    "lto": "thin",
+    "reference": "ngspice-47 KLU",
+    "threads": {"zams": 8, "ngspice": 8},
+    "reltol": "1e-4",
+    "wall_statistic": "unprofiled median",
+    "full_rc": {
+      "nodes": 23742,
+      "bsim4_osdi_devices": 606,
+      "duration_ns": 200,
+      "step_ladder": "on",
+      "ngspice": {
+        "wall_runs_s": [117.820800325, 117.974646594, 117.720423574],
+        "wall_median_s": 117.820800325,
+        "codes": [947]
+      },
+      "runs": [
+        {
+          "preset": "ax",
+          "wall_runs_s": [24.613663342, 25.064652584, 24.513977948],
+          "wall_median_s": 24.613663342,
+          "wall_speedup": 4.786804739,
+          "codes": [947],
+          "edge_error_ps": -4.235559507,
+          "rmse_mv": 0.987716450,
+          "profiled_tran_s": 23.494470722,
+          "trajectory_hash": "e8e445f34c2bb1f2",
+          "reduced_newton_active": true,
+          "condense_fallbacks": 0,
+          "interior_refine_attempts": 15825,
+          "interior_refine_recovered": 15825
+        },
+        {
+          "preset": "mx",
+          "wall_runs_s": [11.036148961, 10.986821594, 11.185626836],
+          "wall_median_s": 11.036148961,
+          "wall_speedup": 10.675897973,
+          "codes": [947],
+          "edge_error_ps": -209.204759048,
+          "rmse_mv": 43.009087064,
+          "profiled_tran_s": 9.409940715,
+          "trajectory_hash": "340715e344ebe3d8",
+          "reduced_newton_active": null,
+          "condense_fallbacks": null,
+          "interior_refine_attempts": 5459,
+          "interior_refine_recovered": 5459
+        }
+      ]
+    },
+    "c_only": {
+      "conversions": 4,
+      "duration_ns": 976.6,
+      "ngspice": {
+        "wall_runs_s": [360.767919411, 349.346408433],
+        "wall_median_s": 355.057163922,
+        "codes": [951, 1093, 1231, 1364, 1487]
+      },
+      "runs": [
+        {
+          "preset": "ax",
+          "wall_runs_s": [70.907187733, 70.953338514, 70.102914405],
+          "wall_median_s": 70.907187733,
+          "wall_speedup": 5.007350810,
+          "codes": [951, 1093, 1231, 1364, 1487],
+          "edge_error_ps": null,
+          "rmse_mv": 2.253818888,
+          "profiled_tran_s": 73.99,
+          "trajectory_hash": "7f1c8d1a439f81c1"
+        },
+        {
+          "preset": "mx",
+          "wall_runs_s": [27.116760783, 27.517294013, 27.116693875],
+          "wall_median_s": 27.116760783,
+          "wall_speedup": 13.093642222,
+          "codes": [951, 1093, 1231, 1364, 1487],
+          "edge_error_ps": null,
+          "rmse_mv": 54.935694033,
+          "profiled_tran_s": 26.66,
+          "trajectory_hash": "8adea95463aa51b6"
+        }
+      ]
+    }
+  },
   "version": "0.15.2",
   "baseline": "0.15.1",
   "post_layout": {

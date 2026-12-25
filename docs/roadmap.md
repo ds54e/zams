@@ -55,7 +55,7 @@ See the [release notes](../.github/release-notes/v0.31.1.md) for [PMIC studies a
 
 See the [release notes](../.github/release-notes/v0.32.0.md) for waveform equivalence (`study equiv`), the [flight recorder](verification.md#numerical-flight-recorder), post-layout solver work and reliability corrections.
 
-## Current release candidate v0.33.0
+## Release v0.33.0
 
 See the [release notes](../.github/release-notes/v0.33.0.md). Every library core that shipped with v0.32.0 now has a command.
 
@@ -68,9 +68,9 @@ See the [release notes](../.github/release-notes/v0.33.0.md). Every library core
 
 It also corrects delayed-wave accuracy in transient n-ports and bounds include and subcircuit fanout, named pipes and oversized inputs.
 
-## v0.34.0
+## Release v0.34.0
 
-Verification, reliability and cross-domain features:
+See the [release notes](../.github/release-notes/v0.34.0.md) and [equal-thread SAR ADC measurements](benchmarks.md#v0340-sky130-11-bit-sar-adc).
 
 - `zams check si` grades masks directly from fitted Touchstone channels.
 - `zams study equiv --pvt` compares waveforms across process, voltage and temperature corners.
@@ -80,8 +80,9 @@ Verification, reliability and cross-domain features:
 - `zams study sram` measures 6T hold, read and write margins with Monte Carlo yield.
 - `zams study faults` injects analog faults and reports diagnostic coverage.
 - Aging accepts multi-zone thermal networks for spatial electro-thermal coupling.
-- `zams sim --actimes` linearizes a transient at frozen states for AC snapshots.
+- `zams sim --actimes` runs AC sweeps at settled transient states with a KCL-scaled current roundoff floor.
 - Aging adds calibrated BTI recovery and lucky-electron HCI models.
+- Trim, SRAM, fault studies and AC snapshots enforce deck `.assert` and `.biaschk` checks.
 - PassiveSchur reuses cached interior coefficients and factors for up to two
   steps of compensated FP64 iterative refinement. A recovered solve keeps
   reduced Newton active. If a frozen endpoint fails to expand, the solver
@@ -104,14 +105,19 @@ against a tight-`reltol` reference, with 0-ULP parity across thread counts and
 checkpoint/restart. All of these runs use one benchmark host, AWS EC2 `C8a` (AMD EPYC Zen 5).
 Updated numbers appear in [benchmark evidence](benchmarks.md) only after every gate passes.
 
-## v0.36.0 through v0.37.0 themes
+## v0.36.0
+
+The following two releases share these targets. The split between them remains open.
 
 - Centering driven by deck simulations.
 - Isolation, hysteresis and four-state supplies in co-simulation.
 - Frozen-state `stb` snapshots for transients and co-simulation snapshots
   for AC and `stb` analyses.
+
+## v0.37.0
+
 - SG13G2 RFIC and PA studies.
-- Two-tier power-domain, brownout and reset verification: a portable host monitor across all 5 backends and canary-gated SKY130 gate-level power pins.
+- Power-domain, brownout and reset checks with a portable host monitor across all five backends and canary-gated SKY130 gate-level power pins.
 
 ## Under evaluation
 

@@ -13,30 +13,20 @@
 - **Analog meets digital.** Co-simulate SystemVerilog or Veryl controllers with transistor-level circuits.
 - **Fits your workflow.** Draw in Xschem, view waveforms in GTKWave or Surfer, and run RF and Monte Carlo analyses.
 
-Zams v0.33.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+Zams v0.34.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
 ## Benchmarks
 
-Transient simulation with Zams v0.32.0 and ngspice-47 KLU on an Intel Core i5-13500, CPU only. Zams used 20 threads and ngspice used 8, so these are not equal-thread comparisons.
+**SKY130 11-bit SAR ADC** on one AWS EC2 `c8a.2xlarge` (AMD EPYC 9R45, Zen 5, CPU only). Zams v0.34.0 and ngspice-47 KLU each used 8 threads at `reltol=1e-4`. Wall times are medians of 3 unprofiled runs per case (2 for C-only ngspice).
 
-**2D RC-mesh PEX**: 35,344 nodes, 64 MOSFETs, 70,312 resistors and 70,500 capacitors. 20 ns at `reltol=1e-4`.
+| Extraction | Preset | ngspice-47 KLU (8T) | Zams (8T) | Speedup | Codes | `v(dv)` edge error | RMSE |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full-RC PEX | `ax` | 117.82 s | 24.61 s | **4.79×** | 947 (exact) | −4.24 ps | 0.988 mV |
+| Full-RC PEX | `mx` | 117.82 s | 11.04 s | **10.68×** | 947 (exact) | −209.20 ps | 43.01 mV |
+| C-only PEX | `ax` | 355.06 s | 70.91 s | **5.01×** | 5/5 exact | — | 2.254 mV |
+| C-only PEX | `mx` | 355.06 s | 27.12 s | **13.09×** | 5/5 exact | — | 54.94 mV |
 
-| Simulator | Wall time | Transient time | Wall speedup | Transient speedup | `v(inv_16)` RMSE |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| ngspice-47 KLU, 8T | 139.88 s | 139.53 s | 1.00× | 1.00× | Reference |
-| Zams `ax`, 20T | 20.08 s | 16.33 s | **6.97×** | **8.54×** | 0.002 mV |
-| Zams `mx`, 20T | 11.08 s | 7.53 s | **12.62×** | **18.53×** | 0.013 mV |
-
-**Full-RC extracted SKY130 11-bit SAR ADC**: 23,742 nodes and 606 BSIM4 OSDI devices. 200 ns with `ax --step-ladder on`.
-
-| `reltol` | ngspice-47 KLU, 8T | Zams wall, 20T | Zams transient, 20T | Wall speedup | Transient speedup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `1e-4` | 145.30 s | 68.45 s | 66.80 s | **2.12×** | **2.18×** |
-| `1e-3` | 76.11 s | 48.09 s | 46.05 s | **1.58×** | **1.65×** |
-
-Both ADC runs return the same output code as ngspice (947). At `reltol=1e-4`, the `v(dv)` edge differs by −4.82 ps and the RMSE is 1.154 mV.
-
-The `mx` preset relaxes time stepping for speed. Results vary by circuit, and ngspice is still faster on some RC-only netlists. See the [test conditions and earlier results](docs/benchmarks.md) and the [sealed v0.6.0 report](docs/status.md).
+`mx` relaxes time stepping for speed, and results vary by circuit (see [detailed benchmark evidence](docs/benchmarks.md) and the [sealed v0.6.0 report](docs/status.md)).
 
 <a id="install"></a>
 <a id="cli-reference"></a>
