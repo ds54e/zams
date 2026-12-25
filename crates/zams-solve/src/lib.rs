@@ -64,6 +64,7 @@ pub use soa::{SoaPeak, SoaReading, SoaStress};
 mod names;
 pub use names::NameArena;
 pub mod sparse_lu;
+pub(crate) mod surrogate;
 pub mod ticer;
 pub mod tral;
 pub mod vams;
