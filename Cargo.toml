@@ -8,7 +8,7 @@ members = [
     "crates/zams-vams",
     "crates/zams-cli",
 ]
-exclude = ["xezim", "xezim-core-patch"]
+exclude = ["xezim", "xezim-core-patch", "tools/zams-capi"]
 
 [workspace.package]
 version = "0.43.0"

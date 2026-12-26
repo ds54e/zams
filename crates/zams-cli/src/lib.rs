@@ -37,6 +37,22 @@ use pdk_install as portable_sha;
 
 pub use json_envelope::JSON_V1_PREFIX;
 
+#[doc(hidden)]
+pub mod command_prelude {
+    pub use crate::{
+        env_compat::{self, osdi_dir},
+        numeric::integer,
+        quote_json as quoted, source_text, JSON_V1_PREFIX,
+    };
+}
+
+// The batch reader, analysis planner and samplers share the command crate's
+// root namespace. Compile that same graph only for in-process consumers.
+#[cfg(feature = "embedded")]
+extern crate self as zams_cli;
+#[cfg(feature = "embedded")]
+include!("main.rs");
+
 /// Quote a UTF-8 string for the JSON reports emitted by both CLI binaries.
 pub fn quote_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);

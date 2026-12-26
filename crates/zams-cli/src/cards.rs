@@ -128,6 +128,8 @@ pub(crate) struct Invocation {
 
 #[derive(Default)]
 pub struct Cards {
+    #[cfg(feature = "embedded")]
+    pub(crate) embedded: bool,
     pub stitched: crate::rc::stitch::Origins,
     pub stitches: Vec<crate::rc::stitch::Request>,
     pub(crate) invocation: Invocation,
@@ -1703,6 +1705,39 @@ impl Cards {
                 }));
         }
         read?;
+        Self::finish_root(cards, cache, analysis)
+    }
+
+    /// Feed the ordinary SPICE reader a caller-owned root. No startup files
+    /// or on-disk syntax cache are consulted for an embedded invocation.
+    #[cfg(feature = "embedded")]
+    pub(crate) fn snapshot(path: &Path, text: String) -> Result<Self> {
+        let mut cards = Self {
+            embedded: true,
+            invocation: Invocation {
+                sequential: true,
+                command: None,
+            },
+            stream_rc: true,
+            analysis: Some("tran".into()),
+            ..Default::default()
+        };
+        let mut cache = CardCache {
+            sources: BTreeMap::from([(path.to_owned(), Arc::new(text))]),
+            campaign: Some(Arc::default()),
+            ..Default::default()
+        };
+        cards.read_root(path, &mut cache)?;
+        for line in &cards.lines {
+            if crate::spectre::pwl::Files::file_card(line)?.is_some() {
+                return Err(crate::embedded::Error::Unsupported("external PWL file".into()).into());
+            }
+        }
+        Self::finish_root(&mut cards, cache, Some("tran"))?;
+        Ok(cards)
+    }
+
+    fn finish_root(cards: &mut Self, mut cache: CardCache, analysis: Option<&str>) -> Result<()> {
         cards.lines.retain(|line| !line.text.starts_with(OUTPUT));
         commercial::lower(cards)?;
         parasitics::lower(&mut cards.lines)?;
@@ -1846,6 +1881,10 @@ impl Cards {
             parsed.clone()
         } else {
             let src = cache.source(path)?;
+            #[cfg(feature = "embedded")]
+            if self.embedded {
+                crate::embedded::check_source(src, true)?;
+            }
             let mut parsed = ParsedCards::default();
             let selection = include.section.map(|name| (name, origin));
             if let Err(error) = parsed.parse(
@@ -1967,6 +2006,13 @@ impl Cards {
                     )?;
                 }
                 Action::Deferred(site) => {
+                    #[cfg(feature = "embedded")]
+                    if self.embedded {
+                        return Err(crate::embedded::Error::Unsupported(
+                            "deferred SPICE include".into(),
+                        )
+                        .into());
+                    }
                     self.defer_controls = true;
                     if let Some(paths) = &mut self.include_paths {
                         // Exclude the caller of the selected include.

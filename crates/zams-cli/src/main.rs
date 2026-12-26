@@ -64,11 +64,11 @@ use std::process::ExitCode;
 // The OP/DC RAW integration test includes main.rs and imports its parent scope.
 #[cfg(test)]
 pub use std::{collections::BTreeSet, process::Command};
-use zams_cli::env_compat::{self, osdi_dir};
-use zams_cli::numeric::integer;
-use zams_cli::source_text;
-use zams_cli::{quote_json as quoted, JSON_V1_PREFIX};
+use zams_cli::command_prelude::*;
 use zams_solve::SpiceDeck;
+
+#[cfg(feature = "embedded")]
+pub use batch_plan::embedded;
 
 fn run() -> Result<ExitCode> {
     let mut args = env_compat::arguments().map_err(|message| {
@@ -382,6 +382,10 @@ fn orbit_diagnostic(message: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+#[cfg_attr(
+    feature = "embedded",
+    allow(dead_code, reason = "only the executable enters main")
+)]
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os()
         .skip(1)

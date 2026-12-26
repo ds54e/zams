@@ -1293,6 +1293,8 @@ fn single_point(
 }
 
 pub(super) struct DeckPlan<'a> {
+    #[cfg(feature = "embedded")]
+    embedded: bool,
     stitched: &'a crate::rc::stitch::Origins,
     requested: String,
     deferred_sources: Option<Mutex<BTreeSet<PathBuf>>>,
@@ -1440,7 +1442,7 @@ fn load_inputs_with(
     Ok((cards, network.map(Arc::new)))
 }
 
-fn binary_text(s: &str) -> bool {
+pub(super) fn binary_text(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, 0..=8 | 14..=31 | 127))
 }
 
@@ -1534,6 +1536,12 @@ impl SpiceText {
 // Validate folded cards without expanding packed RC runs. A deferred
 // include can introduce additional names once a point has been selected.
 fn check_spice_text(cards: &crate::cards::Cards) -> Result<bool> {
+    // The session has already checked its UTF-8 snapshot and disallows
+    // deferred includes. Never reopen the original path during an edit.
+    #[cfg(feature = "embedded")]
+    if cards.embedded {
+        return Ok(false);
+    }
     if !cards.spectre.is_empty() {
         return Ok(false);
     }
@@ -1690,6 +1698,8 @@ impl<'a> DeckPlan<'a> {
             None
         };
         Ok(Self {
+            #[cfg(feature = "embedded")]
+            embedded: cards.embedded,
             stitched: &cards.stitched,
             deferred_sources,
             requested: match (cards.invocation.command, cards.analysis.as_deref()) {
@@ -2001,6 +2011,10 @@ impl<'a> DeckPlan<'a> {
         let mismatch = spectre.map_or(self.mismatch, |t| &t.mismatch);
         let spectre = sampled.as_ref().or(spectre);
         let osdi_start = self.flags.contains_key("--profile").then(Instant::now);
+        #[cfg(feature = "embedded")]
+        if self.embedded {
+            crate::embedded::check_dependencies(&deck, &rf)?;
+        }
         if let Some(paths) = self.flags.get("--osdi") {
             deck.libraries
                 .splice(0..0, crate::osdi_paths(paths).map(PathBuf::from));

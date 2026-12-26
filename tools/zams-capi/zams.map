@@ -1,0 +1,4 @@
+{
+    global: zams_*;
+    local: *;
+};

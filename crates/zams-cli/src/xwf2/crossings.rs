@@ -1,3 +1,6 @@
+#[cfg(feature = "embedded")]
+use crate::probe_core::edge;
+#[cfg(not(feature = "embedded"))]
 #[path = "../probe_core/edge.rs"]
 mod edge;
 use super::{invalid, Bounds, Reader, Result};

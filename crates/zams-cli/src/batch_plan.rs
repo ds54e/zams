@@ -21,6 +21,8 @@ use zams_solve::{linear::Backend, Circuit, Complex64, DcopCache, SpiceLine};
 mod bisection;
 #[path = "control_vm/mod.rs"]
 mod control_vm;
+#[cfg(feature = "embedded")]
+pub mod embedded;
 pub(crate) use control_vm::{alter_args, check_expression, check_vector_list, select_control};
 
 pub(crate) use crate::cli_support::deck_name;

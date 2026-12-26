@@ -236,3 +236,11 @@ zams wave export cosim.xwf2 --format fst --events cosim.events --out out.fst
 ```
 
 The default scopes are `cosim.analog` and `cosim.digital`. Use `--trace-layout flat` for scalar labels. A multi-run analog recording requires a specific `--run N` for FST.
+
+## C and Python sessions
+
+Use [libzams and pyzams](../tools/zams-capi/README.md) to load SPICE once,
+change parameters or temperature, and run OP, DC, transient and AC analyses
+in memory. The [C99 header](../tools/zams-capi/include/zams.h) defines
+handle ownership and status codes. The [Python wrapper](../python/pyzams.py)
+returns read-only vector views that remain valid after the session closes.

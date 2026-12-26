@@ -108,11 +108,7 @@ fn verify(path: &Path, digest: &str) -> Result<()> {
 }
 
 // Resolve after the active corner, hierarchy and geometry bins have been selected.
-pub(super) fn bind(
-    deck: &SpiceDeck,
-    explicit: &[std::sync::Arc<zams_osdi::OsdiLibrary>],
-) -> Result<Vec<LibraryRequest>> {
-    let mut providers = Vec::new();
+pub(super) fn required_engines(deck: &SpiceDeck) -> BTreeSet<Engine> {
     let mut needed = BTreeSet::new();
     for e in deck
         .elements()
@@ -128,6 +124,15 @@ pub(super) fn bind(
             }
         }
     }
+    needed
+}
+
+pub(super) fn bind(
+    deck: &SpiceDeck,
+    explicit: &[std::sync::Arc<zams_osdi::OsdiLibrary>],
+) -> Result<Vec<LibraryRequest>> {
+    let mut providers = Vec::new();
+    let mut needed = required_engines(deck);
     needed.retain(|engine| {
         !explicit
             .iter()

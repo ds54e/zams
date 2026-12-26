@@ -1,5 +1,5 @@
 //! Shared probe binding, transient sampling and scalar waveform operations.
-mod edge;
+pub(crate) mod edge;
 use crate::devices::{resistance::Resistances, VoltageDrive};
 use crate::{
     deck::{LoadedDeck, Probe},

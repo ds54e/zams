@@ -5,6 +5,9 @@ version.workspace = true
 edition = "2021"
 license = "Apache-2.0"
 
+[features]
+embedded = []
+
 [[bin]]
 name = "zams"
 path = "src/main.rs"
