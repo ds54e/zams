@@ -63,6 +63,7 @@ pub struct Quadratic {
     pub c: f64,
 }
 impl Quadratic {
+    #[inline]
     pub fn through(y0: f64, ym: f64, y1: f64, m: f64) -> Self {
         let a = ((ym - y0) - m * (y1 - y0)) / (m * (m - 1.));
         Self {
@@ -71,8 +72,12 @@ impl Quadratic {
             c: y0,
         }
     }
+    #[inline]
     pub fn at(self, u: f64) -> f64 {
         (self.a * u + self.b) * u + self.c
+    }
+    fn is_finite(self) -> bool {
+        self.a.is_finite() && self.b.is_finite() && self.c.is_finite()
     }
     // A stationary contact need not publish a crossing in the forward run.
     pub(crate) fn grazing(self, resolution: f64) -> bool {
@@ -105,7 +110,16 @@ impl Quadratic {
                 }
             }
         }
-        let len = sort_dedup(&mut r[..len]);
+        // At most two roots. Preserve total ordering before numeric dedup,
+        // including the choice of -0.0 when the two zeros coincide.
+        if len == 2 {
+            if r[0].total_cmp(&r[1]).is_gt() {
+                r.swap(0, 1);
+            }
+            if r[0] == r[1] {
+                len = 1;
+            }
+        }
         r.into_iter().take(len).filter(|u| (0. ..=1.).contains(u))
     }
 }
@@ -542,10 +556,28 @@ impl SsE2l {
     }
     fn guards(&self, v: impl Fn(Node) -> f64) -> [f64; 2] {
         let p = match self.threshold {
-            Threshold::Nonlinear { measure, .. } => measure(&v),
+            Threshold::Nonlinear { measure, .. } => {
+                // A clipped measurement (e.g. min with a rail) can hide a
+                // non-finite input. Check only the nodes the callback reads.
+                let invalid = std::cell::Cell::new(false);
+                let y = measure(&|n| {
+                    let x = v(n);
+                    if !x.is_finite() {
+                        invalid.set(true);
+                    }
+                    x
+                });
+                if invalid.get() {
+                    return [f64::NAN; 2];
+                }
+                y
+            }
             Threshold::Differential { reference, .. } => v(self.pad) - v(reference),
             Threshold::Periodic { period, offset } => {
                 let phase = (v(self.pad) / period - offset).rem_euclid(1.);
+                if !phase.is_finite() {
+                    return [f64::NAN; 2];
+                }
                 return if phase < 0.5 { [1.; 2] } else { [-1.; 2] };
             }
             _ => v(self.pad),
@@ -568,6 +600,9 @@ impl SsE2l {
         };
         [p - l, p - h]
     }
+    fn samples(&self, s: &DenseStep) -> [[f64; 2]; 3] {
+        [&*s.first, &s.stage, &s.last].map(|x| self.guards(|n| voltage(x, n)))
+    }
     pub(crate) fn grazing(&self, s: &DenseStep, resolution: f64) -> bool {
         if self
             .supply_surface(s)
@@ -581,8 +616,7 @@ impl SsE2l {
         ) {
             return false;
         }
-        let g = |u| self.guards(|node| s.node_at(node, u));
-        let (first, middle, last) = (g(0.), g(s.middle), g(1.));
+        let [first, middle, last] = self.samples(s);
         [
             (0, Logic::Low, -self.epsilon_g),
             (1, Logic::High, self.epsilon_g),
@@ -616,16 +650,22 @@ impl SsE2l {
         if let Some((dd, ss)) = self.uvlo_rails() {
             let span = |v: &[f64]| voltage(v, dd) - voltage(v, ss) - self.min_span;
             let (a, b) = (span(x), span(dc));
-            if !((a > 0. && b > 0.) || (a < 0. && b < 0.)) {
+            if !(a.is_finite() && b.is_finite() && ((a > 0. && b > 0.) || (a < 0. && b < 0.))) {
                 return false;
             }
         }
-        first
-            .into_iter()
-            .zip(last)
-            .all(|(a, b)| (a > margin && b > margin) || (a < -margin && b < -margin))
+        first.into_iter().zip(last).all(|(a, b)| {
+            a.is_finite()
+                && b.is_finite()
+                && ((a > margin && b > margin) || (a < -margin && b < -margin))
+        })
     }
     fn target(&mut self, g: [f64; 2]) -> Logic {
+        // Initialization and instantaneous jumps have no error channel.
+        if !g[0].is_finite() || !g[1].is_finite() {
+            self.armed = [true; 2];
+            return Logic::X;
+        }
         if g[0] >= self.epsilon_arm {
             self.armed[0] = true
         }
@@ -758,11 +798,14 @@ impl SsE2l {
             if !period.is_finite() || period <= 0. || !offset.is_finite() {
                 return Err(error("invalid periodic guard"));
             }
-            let phase = |u| s.node_at(self.pad, u);
-            let p = Quadratic::through(phase(0.), phase(s.middle), phase(1.), s.middle);
+            let last = voltage(&s.last, self.pad);
+            let p = s.polynomial(self.pad);
+            if !p.is_finite() {
+                return Err(error("non-finite periodic guard"));
+            }
             let vertex = -p.b / (2. * p.a);
-            let mut lo = phase(0.).min(phase(1.));
-            let mut hi = phase(0.).max(phase(1.));
+            let mut lo = p.c.min(last);
+            let mut hi = p.c.max(last);
             if (0. ..1.).contains(&vertex) {
                 lo = lo.min(p.at(vertex));
                 hi = hi.max(p.at(vertex));
@@ -814,6 +857,7 @@ impl SsE2l {
             (0, self.epsilon_arm),
             (1, -self.epsilon_arm),
         ];
+        let mut endpoint = None;
         if let Threshold::Nonlinear { brackets, .. } = self.threshold {
             if brackets == 0 {
                 return Err(error("nonlinear guard requires a root bracket"));
@@ -880,7 +924,7 @@ impl SsE2l {
         } else if let Some((_, ttol)) = self.vams {
             let g = |u| self.guards(|n| s.node_at(n, u))[1];
             let p = Quadratic::through(g(0.), g(s.middle), g(1.), s.middle);
-            if ![p.a, p.b, p.c].iter().all(|v| v.is_finite()) {
+            if !p.is_finite() {
                 return Err(error("non-finite VAMS guard"));
             }
             // A request for a coarse time tolerance must still distinguish
@@ -889,9 +933,26 @@ impl SsE2l {
                 cuts.push(u)
             });
         } else {
-            for (i, level) in levels {
-                let g = |u| self.guards(|n| s.node_at(n, u))[i] - level;
-                for u in Quadratic::through(g(0.), g(s.middle), g(1.), s.middle).unit_roots() {
+            // Sample the pad and moving rails once per knot. Subtract each
+            // level before interpolation to keep the original rounding.
+            let [first, middle, last] = self.samples(s);
+            endpoint = Some(last);
+            // With zero margins, landing and rearming coincide. Keep both
+            // signed subtractions for exact zeros, including -0.0.
+            let duplicate = self.epsilon_g == 0.
+                && self.epsilon_arm == 0.
+                && ![first, middle, last].into_iter().flatten().any(|g| g == 0.);
+            for &(i, level) in &levels[..if duplicate { 2 } else { 4 }] {
+                let p = Quadratic::through(
+                    first[i] - level,
+                    middle[i] - level,
+                    last[i] - level,
+                    s.middle,
+                );
+                if !p.is_finite() {
+                    return Err(error("non-finite guard"));
+                }
+                for u in p.unit_roots() {
                     cuts.push(u);
                 }
             }
@@ -900,11 +961,18 @@ impl SsE2l {
         // step, even while both pad threshold functions keep their signs.
         let supply = self.supply_surface(s);
         if let Some((p, _)) = supply {
+            if !p.is_finite() {
+                return Err(error("non-finite supply guard"));
+            }
             for u in p.unit_roots() {
                 cuts.push(u);
             }
         }
-        let cuts = cuts.sorted_unique();
+        let cuts = if cuts.used == 2 {
+            &[0., 1.][..]
+        } else {
+            cuts.sorted_unique()
+        };
         let mut out = vec![];
         for w in cuts.windows(2) {
             let a = s.time_at(w[0]);
@@ -930,7 +998,7 @@ impl SsE2l {
             }
         }
         if smooth_end && through >= s.end {
-            let g = self.guards(|n| s.node_at(n, 1.));
+            let g = endpoint.unwrap_or_else(|| self.guards(|n| s.node_at(n, 1.)));
             let slope = |i: usize| {
                 let h = if matches!(self.threshold, Threshold::Nonlinear { .. }) {
                     1e-4
