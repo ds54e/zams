@@ -133,11 +133,18 @@ impl<R: BufRead, W: Write> BridgeV4<R, W> {
         self.capabilities
     }
 
-    fn check(&self, frame: &FrameV4) -> Result<()> {
-        if self.capabilities.observe && matches!(frame, FrameV4::Drive { .. }) {
-            return Err("missing negotiated V4 observation section".into());
-        }
-        frame.validate(self.capabilities)
+    fn check(&mut self, frame: &FrameV4) -> Result<()> {
+        let result = if self.capabilities.observe && matches!(frame, FrameV4::Drive { .. }) {
+            Err("missing negotiated V4 observation section".into())
+        } else {
+            frame.validate(self.capabilities)
+        };
+        // Snapshot size and negotiated capabilities are checked before encoding.
+        result.inspect_err(|_| {
+            if let Some(codec) = &mut self.binary {
+                codec.poison();
+            }
+        })
     }
 
     pub fn send(&mut self, frame: &FrameV4) -> Result<()> {
@@ -164,11 +171,7 @@ impl<R: BufRead, W: Write> BridgeV4<R, W> {
             None => FrameV4::read_line(&mut self.input)?,
         };
         if let Some(frame) = &frame {
-            self.check(frame).inspect_err(|_| {
-                if let Some(codec) = &mut self.binary {
-                    codec.poison();
-                }
-            })?;
+            self.check(frame)?;
         }
         Ok(frame)
     }

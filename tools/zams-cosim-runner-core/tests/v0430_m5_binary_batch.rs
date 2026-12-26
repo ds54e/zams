@@ -324,6 +324,7 @@ fn batches_require_one_direction_and_strictly_increasing_time() {
         assert!(codec.encode_batch_into(&frames, &mut out).is_err());
         assert!(codec.flush_batch(&mut out).is_err());
         assert!(out.is_empty());
+        codec.reset();
     }
     assert!(codec.encode_into(&FrameV4::Save(0), &mut out).is_err());
     assert!(out.is_empty());
@@ -338,7 +339,11 @@ fn batches_require_one_direction_and_strictly_increasing_time() {
             payload.extend(time.to_be_bytes());
             payload.push(0);
         }
-        reject(&malformed(BatchDrive, &payload));
+        let wire = malformed(BatchDrive, &payload);
+        reject(&wire);
+        codec.reset();
+        assert!(codec.decode_from(&mut wire.as_slice()).is_err());
+        assert!(codec.is_poisoned());
     }
 }
 

@@ -34,5 +34,10 @@ its own frame. Negotiated observation and snapshot messages use kind
 
 Use `--snapshot` for live save and restore. A `CheckpointV4` records only
 boundary values. `BinaryFrameCodec::rollback` drops unsent ticks.
-After a decode or write failure, discard the stream and call `reset`
-before reusing the codec on a fresh stream.
+A failed mid-batch `push`, invalid extension, decode error or write failure
+poisons the binary stream. Rollback cannot clear that error. Discard the
+stream and call `reset` before reusing the codec on a fresh stream.
+
+Run `cargo test --release --offline --locked --test v0430_m5_pipe_parity -- --nocapture`
+to compare 5,000 mixed-signal ticks over OS pipes. The test requires bit-exact
+replies and reports throughput without a speed threshold.
