@@ -36,6 +36,9 @@ impl Dual {
         }
         let lambda = tangent.solve_adjoint(readout)?;
         let rate = time_derivative(&lambda, TAU * orbit.frequency_hz);
+        if rate.iter().flatten().any(|z| !z.is_finite()) {
+            return Err(error("non-finite HB sensitivity adjoint"));
+        }
         Ok(Self { lambda, rate })
     }
 
@@ -53,20 +56,55 @@ impl Dual {
 
 struct PhaseGrid {
     states: Vec<Vec<f64>>,
+    offsets: Vec<usize>,
     duals: Vec<Vec<SampledDual>>,
 }
 
 impl PhaseGrid {
-    fn new(orbit: &HarmonicBalance, duals: &[Vec<Dual>], n: usize, shift: f64) -> Self {
-        let sample = |x: &Spectrum| {
-            if shift == 0. {
-                synthesize(x, n)
-            } else {
-                synthesize(&shifted_harmonics(x, shift), n)
+    fn new(
+        orbit: &HarmonicBalance,
+        duals: &[Vec<Dual>],
+        n: usize,
+        shift: f64,
+        rows: &[usize],
+    ) -> Self {
+        let states = if shift == 0. {
+            synthesize(&orbit.harmonics, n)
+        } else {
+            synthesize(&shifted_harmonics(&orbit.harmonics, shift), n)
+        };
+        // Only nonlinear terminal projections read time-domain adjoints.
+        // Keep one contiguous trace per residual row and reuse the FFT bin
+        // buffer and rotations across both quadratures and their rates.
+        let mut offsets = vec![usize::MAX; states[0].len()];
+        for (i, &row) in rows.iter().enumerate() {
+            offsets[row] = i * n;
+        }
+        let rotations: Vec<_> = (0..duals[0][0].lambda.len())
+            .map(|h| phase(h as f64 * shift))
+            .collect();
+        let mut bins = vec![Z::default(); n];
+        let mut sample = |x: &Spectrum| {
+            let mut traces = Vec::with_capacity(n * rows.len());
+            for &row in rows {
+                bins.fill(Z::default());
+                bins[0] = x[0][row];
+                for (h, band) in x.iter().enumerate().skip(1) {
+                    let mut z = band[row];
+                    if shift != 0. {
+                        z = z * rotations[h];
+                    }
+                    bins[h] = z;
+                    bins[n - h] = z.conj();
+                }
+                fft(&mut bins, true);
+                traces.extend(bins.iter().map(|z| z.re));
             }
+            traces
         };
         Self {
-            states: sample(&orbit.harmonics),
+            states,
+            offsets,
             duals: duals
                 .iter()
                 .map(|pair| {
@@ -81,12 +119,20 @@ impl PhaseGrid {
         }
     }
 
+    fn terminal(&self, x: &[f64], i: usize, row: Node) -> f64 {
+        if row == GROUND {
+            0.
+        } else {
+            x[self.offsets[row.0] + i]
+        }
+    }
+
     // Periodic integration by parts gives -lambda_dot^T dq/dp.
     fn add_terminal(&self, sum: &mut [Projection], i: usize, row: Node, df: f64, dq: f64) {
         for (acc, pair) in sum.iter_mut().zip(&self.duals) {
             acc.add(
-                quadratures(pair, |d| voltage(&d.lambda[i], row) * df),
-                quadratures(pair, |d| -voltage(&d.rate[i], row) * dq),
+                quadratures(pair, |d| self.terminal(&d.lambda, i, row) * df),
+                quadratures(pair, |d| -self.terminal(&d.rate, i, row) * dq),
             );
         }
     }
@@ -121,11 +167,13 @@ impl PhaseGrid {
         let mut sum = vec![vec![Projection::default(); columns]; self.duals.len()];
         for (i, x) in self.states.iter().enumerate() {
             let v = row_difference(x, (d.p, d.n));
+            let diff =
+                |trace: &[f64]| self.terminal(trace, i, rows.0) - self.terminal(trace, i, rows.1);
             for (j, (_, _, part)) in diode_partials(d, v, cap).enumerate() {
                 for (totals, pair) in sum.iter_mut().zip(&self.duals) {
                     totals[j].add(
-                        quadratures(pair, |d| -row_difference(&d.lambda[i], rows) * part.rhs),
-                        quadratures(pair, |d| -row_difference(&d.rate[i], rows) * part.q),
+                        quadratures(pair, |d| -diff(&d.lambda) * part.rhs),
+                        quadratures(pair, |d| -diff(&d.rate) * part.q),
                     );
                 }
             }
@@ -182,8 +230,8 @@ impl Projection {
 }
 
 struct SampledDual {
-    lambda: Vec<Vec<f64>>,
-    rate: Vec<Vec<f64>>,
+    lambda: Vec<f64>,
+    rate: Vec<f64>,
 }
 
 // Bound the readout-dependent work before constructing the tangent. Each real
@@ -308,6 +356,9 @@ impl Circuit {
     ) -> Result<SensitivityTable> {
         let (unique, indices) = Self::hb_readouts(orbit, harmonics)?;
         self.check_full_sensitivity()?;
+        if self.core.sens_devices.is_empty() {
+            return Err(error("no supported named HB sensitivity parameters"));
+        }
         let k = orbit.harmonics.len() - 1;
         let mut sampled = false;
         let mut columns = 0usize;
@@ -332,17 +383,27 @@ impl Circuit {
             columns,
         )?;
         let mut all = Columns::default();
-        let derivatives = self.hb_derivatives(orbit, k, &unique, output, &mut all)?;
+        let mut derivatives = self.hb_derivatives(orbit, k, &unique, output, &mut all)?;
         let parameters = all.labels;
         if parameters.is_empty() {
             return Err(error("no supported named HB sensitivity parameters"));
         }
-        let mut points = Vec::with_capacity(harmonics.len());
+        if parameters.iter().any(|(_, v)| !v.is_finite()) {
+            return Err(error("non-finite HB sensitivity parameter"));
+        }
+        let mut first = [usize::MAX; MAX_HARMONICS + 1];
+        let mut points: Vec<crate::SensitivityPoint> = Vec::with_capacity(harmonics.len());
         for &h in harmonics {
+            let row = if first[h] == usize::MAX {
+                first[h] = points.len();
+                std::mem::take(&mut derivatives[indices[h]])
+            } else {
+                points[first[h]].derivatives.clone()
+            };
             points.push(point(
                 Some(orbit.frequency_hz * h as f64),
                 difference(&orbit.harmonics[h], output),
-                derivatives[indices[h]].clone(),
+                row,
             )?);
         }
         Ok(SensitivityTable { parameters, points })
@@ -357,19 +418,50 @@ impl Circuit {
         columns: &mut Columns<'_>,
     ) -> Result<Vec<Vec<Z>>> {
         let selector = self.sens_output(output)?;
-        let tangent = Tangent::with_order(self, orbit, k)?;
-        let mut duals = Vec::with_capacity(unique.len());
-        for &h in unique {
+        // The adjoints share immutable factors. At this stage only spectra
+        // are retained. Allow each concurrent solve a 32-vector GMRES basis,
+        // its grids, tail check and Hessenberg storage within the batch cap.
+        let dim = selector.len();
+        let retained = check_batch_bytes(k, dim, unique, 0, false, 0)?;
+        let check = tangent::verification_count(pac::conversion_grid(k));
+        let scratch = (64 * (2 * k + 1) + 8 * check)
+            .saturating_mul((dim + 3) * size_of::<f64>())
+            .saturating_add(16 * 1024);
+        let workers = if self.core.recipes.is_empty() {
+            self.workspace
+                .lock()
+                .unwrap()
+                .workers
+                .min(unique.len())
+                .min((MAX_BATCH_BYTES - retained) / scratch)
+                .max(1)
+        } else {
+            1
+        };
+        // Parallelize either readouts or band solves. A private serial
+        // tangent prevents nested dispatch and leaves caller settings intact.
+        let tangent = if workers > 1 {
+            let local = self.worker_clone()?;
+            local.set_osdi_workers(1);
+            Tangent::with_order(&local, orbit, k)?
+        } else {
+            Tangent::with_order(self, orbit, k)?
+        };
+        let mut duals: Vec<_> = unique.iter().map(|_| Vec::with_capacity(2)).collect();
+        parallel(&mut duals, workers, 1, |i, pair| {
+            let h = unique[i];
             let solve = |unit| {
                 Dual::solve(&tangent, orbit, h, &selector, unit)
                     .map_err(|e| error(format!("HB sensitivity output harmonic {h}: {e}")))
             };
-            let mut pair = vec![solve(Z::new(1., 0.))?];
+            pair.push(solve(Z::new(1., 0.))?);
             if h != 0 {
                 pair.push(solve(Z::new(0., 1.))?);
             }
-            duals.push(pair);
-        }
+            Ok(())
+        })?;
+        let (count, shift) = tangent.verification_grid();
+        drop(tangent);
 
         // Builder-named sources need not have a corresponding SPICE card.
         let mut extra = Vec::new();
@@ -396,14 +488,24 @@ impl Circuit {
         let devices = self.core.sens_devices.iter().chain(&extra);
         let linear = self.hb_linear_partials(devices.clone())?;
         // Retain all L/K stamps through collection so each winding includes dM/dL.
-        let targets = linear
-            .labels
-            .into_iter()
-            .map(|(name, value)| columns.register(name, value))
-            .collect::<Result<Vec<_>>>()?;
+        let targets = if columns.axes.is_none() {
+            columns.labels = linear.labels;
+            None
+        } else {
+            Some(
+                linear
+                    .labels
+                    .into_iter()
+                    .map(|(name, value)| columns.register(name, value))
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        };
         let mut derivatives = vec![vec![Z::default(); columns.labels.len()]; unique.len()];
         for stamp in &linear.stamps {
-            for &j in &targets[stamp.param] {
+            let indices = targets
+                .as_ref()
+                .map_or(std::slice::from_ref(&stamp.param), |t| &t[stamp.param]);
+            for &j in indices {
                 for (row, pair) in derivatives.iter_mut().zip(&duals) {
                     row[j] += quadratures(pair, |d| d.linear_partial(orbit, stamp));
                 }
@@ -411,10 +513,15 @@ impl Circuit {
         }
         let n = pac::conversion_grid(k);
         let grids = std::cell::LazyCell::new(|| {
-            let (count, shift) = tangent.verification_grid();
+            let rows: Vec<_> = HbDevices::new(self)
+                .linear_rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, linear)| (!linear).then_some(i))
+                .collect();
             [
-                PhaseGrid::new(orbit, &duals, n, 0.),
-                PhaseGrid::new(orbit, &duals, count, shift),
+                PhaseGrid::new(orbit, &duals, n, 0., &rows),
+                PhaseGrid::new(orbit, &duals, count, shift, &rows),
             ]
         });
         for (name, device) in devices {

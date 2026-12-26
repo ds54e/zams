@@ -51,19 +51,29 @@ fn positive(v: f64) -> Result<f64> {
 /// Certify the form x'Ax = Σ g_ij (x_i-x_j)² + Σ s_i x_i². Merely
 /// testing p'Ap cannot detect an unexcited nullspace or negative mode.
 pub(crate) fn validate(a: &Matrix) -> Result<()> {
+    certified_graph(a).map(drop)
+}
+
+// Return the queue and distances for use as aggregate and SpMV storage.
+fn certified_graph(a: &Matrix) -> Result<(Vec<usize>, Vec<f64>)> {
     let n = a.dim();
     if n == 0 || u32::try_from(n).is_err() {
         return Err(InvalidInput);
     }
+    // Upper entries arrive in increasing source order in every target
+    // row. Consume the matching lower entries once, skipping structural
+    // zeros. Reuse these cursors as the connectivity queue.
+    let mut queue = vec![0; n];
     let mut ground = 0.;
     let mut root = 0;
     let mut deficit = 0.;
     for i in 0..n {
-        let diag = positive(a.get(i, i))?;
+        let row = a.row(i);
+        let diag = positive(row.iter().find(|e| e.0 == i).map_or(0., |e| e.1))?;
         let mut sum = diag;
         let mut tail = 0.;
         let mut prev = None;
-        for &(j, v) in a.row(i) {
+        for (slot, &(j, v)) in row.iter().enumerate() {
             if !v.is_finite() {
                 return Err(NonFinite);
             }
@@ -72,7 +82,20 @@ pub(crate) fn validate(a: &Matrix) -> Result<()> {
             }
             prev = Some(j);
             if j != i && v != 0. {
-                if v > 0. || a.get(j, i) != v {
+                if v > 0. {
+                    return Err(InvalidInput);
+                }
+                if i < j {
+                    let row = a.row(j);
+                    let cursor = &mut queue[j];
+                    while row.get(*cursor).is_some_and(|&(_, w)| w == 0.) {
+                        *cursor += 1;
+                    }
+                    if row.get(*cursor) != Some(&(i, v)) {
+                        return Err(InvalidInput);
+                    }
+                    *cursor += 1;
+                } else if slot >= queue[i] {
                     return Err(InvalidInput);
                 }
                 let (s, low) = two_sum(sum, v);
@@ -101,7 +124,7 @@ pub(crate) fn validate(a: &Matrix) -> Result<()> {
     // mesh. Bound |x_i|² by the grounded tree energy times the resistance
     // on the path from ground to i (Cauchy-Schwarz). Ignore other shunts.
     let mut distance = vec![0.; n];
-    let mut queue = Vec::with_capacity(n);
+    queue.clear();
     distance[root] = ground.recip().next_up();
     queue.push(root);
     let mut k = 0;
@@ -121,15 +144,15 @@ pub(crate) fn validate(a: &Matrix) -> Result<()> {
     if queue.len() != n {
         return Err(Disconnected);
     }
-    Ok(())
+    Ok((queue, distance))
 }
 
 /// Pair an unclaimed seed with its strongest available neighbour above
 /// θ times its largest coupling. Equal weights favour the lowest column.
 /// A stranded seed joins its strongest existing aggregate, so even a star
 /// contracts and every level has at most half as many unknowns.
-fn aggregate(a: &Matrix, theta: f64) -> (Vec<usize>, usize) {
-    let mut group = vec![UNASSIGNED; a.dim()];
+fn aggregate_into(a: &Matrix, theta: f64, group: &mut [usize]) -> usize {
+    group.fill(UNASSIGNED);
     let mut count = 0;
     for i in 0..a.dim() {
         if group[i] != UNASSIGNED {
@@ -153,13 +176,23 @@ fn aggregate(a: &Matrix, theta: f64) -> (Vec<usize>, usize) {
             group[i] = group[strongest.1];
         }
     }
-    (group, count)
+    count
 }
 
 /// P has one unit entry per fine row. Sum each upper-triangle edge once
 /// and mirror its contribution in the same order for bitwise symmetry.
 fn galerkin(a: &Matrix, group: &[usize], n: usize) -> Result<Matrix> {
-    let mut ac = Matrix::new(n);
+    // Each fine off-diagonal can produce at most one entry in its
+    // aggregate's row. Reserve one extra slot for the coarse diagonal.
+    let mut offsets = vec![0; n + 1];
+    for (i, &u) in group.iter().enumerate() {
+        offsets[u + 1] += a.row(i).len() - 1;
+    }
+    for i in 0..n {
+        offsets[i + 1] += offsets[i] + 1;
+    }
+    let mut entries = vec![(0, 0.); offsets[n]];
+    let mut cursor = offsets[..n].to_vec();
     let mut diagonal = vec![(0., 0.); n];
     for (i, &u) in group.iter().enumerate() {
         for &(j, v) in a.row(i) {
@@ -170,17 +203,45 @@ fn galerkin(a: &Matrix, group: &[usize], n: usize) -> Result<Matrix> {
                 let (s, low) = two_sum(*sum, v);
                 *sum = s;
                 *tail += low;
-            } else if i < j {
-                ac.add(u, w, v);
-                ac.add(w, u, v);
+            } else if i < j && v != 0. {
+                entries[cursor[u]] = (w, v);
+                cursor[u] += 1;
+                entries[cursor[w]] = (u, v);
+                cursor[w] += 1;
             }
         }
     }
+    // Stable ordering retains the fine traversal order for equal columns
+    // in both triangles. Compact in place, always behind unread entries.
+    let mut dst = 0;
     for (i, (sum, tail)) in diagonal.into_iter().enumerate() {
-        ac.add(i, i, positive(sum + tail)?);
+        let start = offsets[i];
+        let end = cursor[i];
+        offsets[i] = dst;
+        entries[end] = (i, positive(sum + tail)?);
+        entries[start..=end].sort_by_key(|e| e.0);
+        let mut last = UNASSIGNED;
+        for k in start..=end {
+            let (j, v) = entries[k];
+            if j == last {
+                entries[dst - 1].1 += v;
+            } else {
+                entries[dst] = (j, v);
+                dst += 1;
+                last = j;
+            }
+        }
     }
-    ac.freeze();
-    Ok(ac)
+    entries.truncate(dst);
+    offsets[n] = dst;
+    Ok(Matrix {
+        rows: Vec::new(),
+        flat: Some(super::FlatRows {
+            rank_stamp: Default::default(),
+            offsets: offsets.into(),
+            entries,
+        }),
+    })
 }
 
 struct Cholesky {
@@ -242,9 +303,9 @@ struct Level {
 }
 
 impl Level {
-    fn build(a: &Matrix, theta: f64) -> Result<(Self, Matrix)> {
-        let (group, n) = aggregate(a, theta);
-        let coarse = galerkin(a, &group, n)?;
+    fn build(a: &Matrix, theta: f64, group: &mut [usize]) -> Result<(Self, Matrix)> {
+        let n = aggregate_into(a, theta, group);
+        let coarse = galerkin(a, group, n)?;
         let mut diagonal = Vec::with_capacity(a.dim());
         let mut edges = Vec::with_capacity((a.nnz() - a.dim()) / 2);
         for i in 0..a.dim() {
@@ -280,14 +341,22 @@ fn cycle(levels: &mut [Level], last: &Cholesky, b: &[f64], x: &mut [f64]) {
         return;
     };
     level.rhs.fill(0.);
+    // The most recent solution is often the last lower neighbour on
+    // a mesh. Forward it directly across this dependency when present.
+    let mut prev = 0.;
     let mut start = 0;
     for (i, &(end, inv)) in level.diagonal.iter().enumerate() {
         let row = &level.edges[start..end];
         let mut s = b[i];
-        for e in row {
-            s -= e.value * x[e.column as usize];
+        if let Some((last, rest)) = row.split_last() {
+            for e in rest {
+                s -= e.value * x[e.column as usize];
+            }
+            let j = last.column as usize;
+            s -= last.value * if j + 1 == i { prev } else { x[j] };
         }
         let y = s * inv;
+        prev = y;
         x[i] = y;
         for e in row {
             level.rhs[e.group as usize] -= e.value * y;
@@ -300,6 +369,9 @@ fn cycle(levels: &mut [Level], last: &Cholesky, b: &[f64], x: &mut [f64]) {
     // (D+Lᵀ)x = b - L(y+P c) = D y - L P c. Apply each upper entry by
     // scattering its transpose to a yet-unvisited row. The two sweeps
     // are adjoints, giving an SPD cycle for positive D and SPD coarse solve.
+    // A scatter to i-1 can go directly to the next iteration. Its
+    // diagonal scaling still precedes that row's own correction.
+    let mut pending = None;
     for (i, &(end, inv)) in level.diagonal.iter().enumerate().rev() {
         let start = if i == 0 { 0 } else { level.diagonal[i - 1].0 };
         let row = &level.edges[start..end];
@@ -307,9 +379,20 @@ fn cycle(levels: &mut [Level], last: &Cholesky, b: &[f64], x: &mut [f64]) {
         for e in row {
             s -= e.value * level.correction[e.group as usize];
         }
-        let xi = x[i] + inv * s;
+        let mut y = x[i];
+        if let Some(v) = pending.take() {
+            y -= v * inv;
+        }
+        let xi = y + inv * s;
         x[i] = xi;
-        for e in row {
+        let scatter =
+            if let Some((e, rest)) = row.split_last().filter(|(e, _)| e.column as usize + 1 == i) {
+                pending = Some(e.value * xi);
+                rest
+            } else {
+                row
+            };
+        for e in scatter {
             let j = e.column as usize;
             x[j] -= e.value * xi * level.diagonal[j].1;
         }
@@ -411,7 +494,7 @@ impl<'a> AmgPcg<'a> {
         if !(0.0..=1.0).contains(&theta) || !(1..=MAX_WORKERS).contains(&workers) {
             return Err(InvalidInput);
         }
-        validate(a)?;
+        let (mut group, mut ap) = certified_graph(a)?;
         let n = a.dim();
         let mut levels = Vec::new();
         let mut coarse = None;
@@ -420,14 +503,15 @@ impl<'a> AmgPcg<'a> {
             if current.dim() <= DIRECT {
                 break Cholesky::factor(current)?;
             }
-            let (level, next) = Level::build(current, theta)?;
+            let (level, next) = Level::build(current, theta, &mut group[..current.dim()])?;
             levels.push(level);
             coarse = Some(next);
         };
         // Provision the caller's pool and reusable job descriptors at setup.
         let workers = super::workers_for(workers, n, chunk(n));
-        let mut ap = vec![0.; n];
-        parallel_chunks(&mut ap, chunk(n), workers, |_, part| part.fill(0.)).map_err(|_| Worker)?;
+        if workers > 1 {
+            parallel_chunks(&mut ap, chunk(n), workers, |_, _| {}).map_err(|_| Worker)?;
+        }
         Ok(Self {
             a,
             levels,
@@ -500,24 +584,38 @@ impl<'a> AmgPcg<'a> {
         self.r.copy_from_slice(b);
         let mut previous = None;
         let size = chunk(n);
+        // Keep the same reduction leaves. Cheap vector passes need
+        // more work per helper than a sparse product.
+        let vector_workers = super::workers_for(self.workers, n, 8192);
         for iteration in 1..=limit {
             cycle(&mut self.levels, &self.last, &self.r, &mut self.z);
             let parts = self.r.chunks(size).zip(self.z.chunks(size));
-            let rho = positive(reduce(parts, self.workers, |_, (r, z)| dot(r, z))?)?;
+            let rho = positive(reduce(parts, vector_workers, |_, (r, z)| dot(r, z))?)?;
             if let Some(old) = previous {
                 let beta = positive(rho / old)?;
                 for (p, z) in self.p.iter_mut().zip(&self.z) {
                     *p = z + beta * *p;
                 }
             } else {
-                self.p.copy_from_slice(&self.z);
+                // The next cycle overwrites z, even on a restart.
+                std::mem::swap(&mut self.p, &mut self.z);
             }
             let p = &self.p;
             let a = self.a;
             let parts = self.ap.chunks_mut(size).zip(p.chunks(size));
             let curvature = positive(reduce(parts, self.workers, |k, (out, pk)| {
                 for (i, v) in out.iter_mut().enumerate() {
-                    *v = a.boundary_product(k * size + i, p);
+                    // Unroll the common five- and seven-point stencils
+                    // without changing the order of the CSR sum.
+                    let row = a.row(k * size + i);
+                    let term = |&(j, a): &(usize, f64)| a * p[j];
+                    *v = match row {
+                        [a, b, c, d, e] => term(a) + term(b) + term(c) + term(d) + term(e),
+                        [a, b, c, d, e, f, g] => {
+                            term(a) + term(b) + term(c) + term(d) + term(e) + term(f) + term(g)
+                        }
+                        _ => row.iter().map(term).sum(),
+                    };
                 }
                 dot(pk, out)
             })?)?;
@@ -526,7 +624,7 @@ impl<'a> AmgPcg<'a> {
             let updates = self.trial.chunks_mut(size).zip(self.r.chunks_mut(size));
             let steps = p.chunks(size).zip(self.ap.chunks(size));
             let parts = updates.zip(steps).zip(&mut changed);
-            let residual = reduce(parts, self.workers, |_, (((x, r), (p, ap)), moved)| {
+            let residual = reduce(parts, vector_workers, |_, (((x, r), (p, ap)), moved)| {
                 let mut any = false;
                 for ((xi, ri), (pi, api)) in x.iter_mut().zip(&mut *r).zip(p.iter().zip(ap)) {
                     let next = *xi + alpha * pi;
@@ -575,6 +673,12 @@ mod tests {
 
     const TOL: f64 = 1e-12;
     const THETA: f64 = 0.25;
+
+    fn aggregate(a: &Matrix, theta: f64) -> (Vec<usize>, usize) {
+        let mut group = vec![0; a.dim()];
+        let n = aggregate_into(a, theta, &mut group);
+        (group, n)
+    }
 
     fn branch(a: &mut Matrix, i: usize, j: usize, g: f64) {
         a.add(i, i, g);
@@ -764,6 +868,54 @@ mod tests {
         malformed.add(0, 0, 1.);
         malformed.add(0, 1, -1.);
         assert_eq!(rejected(&malformed), InvalidInput);
+    }
+
+    #[test]
+    fn interleaved_aggregates_keep_duplicate_edge_order() {
+        let mut a = Matrix::new(64);
+        let group: Vec<_> = (0..64).map(|i| i % 3).collect();
+        for i in 0..63 {
+            // Each half-ulp rounds away individually after the first
+            // unit edge. Combining small edges first would change it.
+            branch(&mut a, i, i + 1, if i < 3 { 1. } else { f64::EPSILON / 2. });
+            a.add(i, i, 1.);
+        }
+        let coarse = galerkin(&a, &group, 3).unwrap();
+        for i in 0..3 {
+            for j in 0..3 {
+                if i != j {
+                    assert_eq!(coarse.get(i, j).to_bits(), (-1_f64).to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn singleton_reuse_and_unmatched_lower_edge() {
+        let mut a = Matrix::new(1);
+        a.add(0, 0, 4.);
+        for workers in [1, 4, 8] {
+            let mut s = AmgPcg::build(&a, THETA, workers).unwrap();
+            let mut x = [7.];
+            assert_eq!(
+                s.solve_into(&[f64::INFINITY], &mut x, TOL, 1),
+                Err(NonFinite)
+            );
+            assert_eq!(x, [7.]);
+            assert_eq!(s.solve_into(&[-0.], &mut x, TOL, 1).unwrap().iterations, 0);
+            assert_eq!(x[0].to_bits(), 0);
+            assert_eq!(s.solve_into(&[-3.], &mut x, TOL, 1).unwrap().iterations, 1);
+            assert_eq!(x, [-0.75]);
+        }
+
+        let mut a = Matrix::new(3);
+        branch(&mut a, 0, 1, 1.);
+        branch(&mut a, 1, 2, 1.);
+        a.add(0, 0, 2.);
+        a.add(2, 0, -0.5);
+        assert_eq!(validate(&a), Err(InvalidInput));
+        a.add(2, 0, 0.5);
+        assert_eq!(validate(&a), Ok(()));
     }
 
     #[test]

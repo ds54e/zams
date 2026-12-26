@@ -2,6 +2,17 @@
 use super::{hierarchy::fields, AcScale, AcSweep, BTreeMap, DcSweep};
 use crate::{error, Result};
 
+// Match the CLI's sweep budget for each materialized axis. The Cartesian
+// product stays lazy and need only fit a point index.
+const MAX_AXIS: usize = 1_000_000;
+
+fn check_axis(len: usize) -> Result<()> {
+    if !(1..=MAX_AXIS).contains(&len) {
+        return Err(error("sweep axis must contain 1 through 1000000 points"));
+    }
+    Ok(())
+}
+
 pub struct SweepGrid {
     axes: Vec<(String, Vec<f64>)>,
     pub(super) source_steps: Vec<String>,
@@ -39,7 +50,15 @@ impl SweepGrid {
             return Ok(false);
         }
         let lower = args.to_ascii_lowercase();
-        let words = fields(&lower)?;
+        // Plain numeric lists need no grouped expression parser.
+        let words = if lower
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'+' | b'-' | b'_'))
+        {
+            lower.split_ascii_whitespace().collect()
+        } else {
+            fields(&lower)?
+        };
         if temp
             && (words.len() <= 1
                 || words
@@ -49,15 +68,19 @@ impl SweepGrid {
             self.scalar_temperature = Some(args.to_owned());
             return Ok(false);
         }
+        let mut list = |items: &[&str]| -> Result<Vec<f64>> {
+            check_axis(items.len())?;
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(items.len())
+                .map_err(|_| error("sweep exceeds available storage"))?;
+            for item in items {
+                values.push(number(item)?);
+            }
+            Ok(values)
+        };
         let (name, values, bare) = if temp {
-            (
-                "temp",
-                words
-                    .iter()
-                    .map(|s| number(s))
-                    .collect::<Result<Vec<_>>>()?,
-                false,
-            )
+            ("temp", list(&words)?, false)
         } else {
             let (scale, words) = match words.as_slice() {
                 [scale @ ("dec" | "oct" | "lin"), rest @ ..] => (*scale, rest),
@@ -69,10 +92,7 @@ impl SweepGrid {
                 .split_first()
                 .ok_or_else(|| error("missing .step parameter"))?;
             let values = match grid {
-                ["list", values @ ..] if scale.is_empty() && !values.is_empty() => values
-                    .iter()
-                    .map(|s| number(s))
-                    .collect::<Result<Vec<_>>>()?,
+                ["list", values @ ..] if scale.is_empty() && !values.is_empty() => list(values)?,
                 [start, stop, count] if matches!(scale, "dec" | "oct") => {
                     let count = number(count)?;
                     if count < 1. || count.fract() != 0. || count >= usize::MAX as f64 {
@@ -80,7 +100,7 @@ impl SweepGrid {
                             "expected positive integral steps per decade or octave",
                         ));
                     }
-                    AcSweep {
+                    let sweep = AcSweep {
                         scale: if scale == "dec" {
                             AcScale::Dec
                         } else {
@@ -89,16 +109,34 @@ impl SweepGrid {
                         start: number(start)?,
                         stop: number(stop)?,
                         points: count as usize,
-                    }
-                    .parameter_values()?
+                    };
+                    // Use the same log span as AcSweep, including subnormal
+                    // parameters and ranges whose ratio overflows.
+                    let relative = (sweep.stop - sweep.start) / sweep.start;
+                    let range = if relative.is_finite() {
+                        relative.ln_1p()
+                    } else {
+                        sweep.stop.ln() - sweep.start.ln()
+                    };
+                    let base = if scale == "dec" {
+                        std::f64::consts::LN_10
+                    } else {
+                        std::f64::consts::LN_2
+                    };
+                    let span = range / base * count;
+                    check_axis(((span + 4. * f64::EPSILON * span) as usize).saturating_add(1))?;
+                    sweep.parameter_values()?
                 }
-                [start, stop, step] => DcSweep {
-                    source: String::new(),
-                    start: number(start)?,
-                    stop: number(stop)?,
-                    step: number(step)?,
+                [start, stop, step] => {
+                    let sweep = DcSweep {
+                        source: String::new(),
+                        start: number(start)?,
+                        stop: number(stop)?,
+                        step: number(step)?,
+                    };
+                    check_axis(sweep.intervals()?.0.saturating_add(1))?;
+                    sweep.values()?
                 }
-                .values()?,
                 _ => {
                     return Err(error(
                         "expected .step [param] NAME LIST values or START STOP INCREMENT",

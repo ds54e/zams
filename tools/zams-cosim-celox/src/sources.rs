@@ -165,6 +165,10 @@ fn sources<'a>(texts: &'a [(String, &Path)]) -> Vec<(&'a str, &'a Path)> {
         .collect()
 }
 
+// These tags identify the elaborated design independently of the journal version.
+const MIXED_TAG: &str = "celox-0.19.0-mixed-v1";
+const INTERPRETER_TAG: &str = "celox-0.19.0-interpreter-v1";
+
 pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
     let mut hash = blake3::Hasher::new();
     let project = match (design.lang, design.sources.as_slice()) {
@@ -173,12 +177,11 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
         _ => None,
     };
     let mixed = design.lang == Language::Mixed;
-    // These tags identify the elaborated design independently of the journal version.
     if mixed {
-        hash.update(b"celox-0.17.0-mixed-v1");
+        hash.update(MIXED_TAG.as_bytes());
         hash.update(&[u8::from(project.is_some())]);
     } else {
-        hash.update(b"celox-0.17.0-interpreter-v1");
+        hash.update(INTERPRETER_TAG.as_bytes());
     }
     let (paths, metadata) = if let Some(path) = project {
         let manifest = read(&path)?;
@@ -269,6 +272,20 @@ pub fn compile(design: &Design) -> Result<Box<dyn TypedBackend>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_tags_match_the_celox_pin() {
+        let dep = include_str!("../Cargo.toml")
+            .lines()
+            .find(|line| line.starts_with("celox = "))
+            .expect("missing Celox dependency");
+        let (_, pin) = dep
+            .split_once("version = \"=")
+            .expect("expected an exact Celox pin");
+        let (version, _) = pin.split_once('"').unwrap();
+        assert_eq!(MIXED_TAG, format!("celox-{version}-mixed-v1"));
+        assert_eq!(INTERPRETER_TAG, format!("celox-{version}-interpreter-v1"));
+    }
 
     #[test]
     fn sv_directives_are_tokens_outside_comments_and_strings() {

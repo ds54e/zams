@@ -22,14 +22,54 @@ pub(in crate::netlist) struct RcColumns {
     bytes: String,
     spans: Vec<[u32; 3]>,
 }
+
+// Unsuffixed values have identical stamp and expression semantics. For
+// short decimals without exponents, neither scaling can overflow or
+// underflow. Use the same multiplication as stamp_number, never a decimal
+// exponent shift. Leave unusual spellings and range checks to both parsers.
+fn rc_literal(text: &str) -> Option<f64> {
+    let last = text.as_bytes().last()?.to_ascii_lowercase();
+    if last.is_ascii_digit() || last == b'.' {
+        return text.parse::<f64>().ok().filter(|v| v.is_finite());
+    }
+    if text.len() <= 32 {
+        let power = match last {
+            b'f' => -15,
+            b'p' => -12,
+            b'n' => -9,
+            b'u' => -6,
+            b'm' => -3,
+            b'k' => 3,
+            _ => 0,
+        };
+        if power != 0 {
+            let mantissa = &text[..text.len() - 1];
+            if !mantissa.contains(['e', 'E']) {
+                if let Ok(v) = mantissa.parse::<f64>() {
+                    if v.is_finite() {
+                        return Some(v * 10_f64.powi(power));
+                    }
+                }
+            }
+        }
+    }
+    let value = crate::expr::stamp_number(text).ok()?;
+    (value.is_finite() && crate::expr::number(text).is_ok_and(f64::is_finite)).then_some(value)
+}
+
 impl RcColumns {
     pub(super) fn consume(
         cards: &mut Vec<Card>,
         cmd: &str,
         args: &str,
         loc: Option<&SourceLine>,
+        folded: &mut String,
     ) -> Result<bool> {
-        if args.contains(['(', ')', '{', '}', '=', ',', '\'', '"']) || cmd.contains(['.', '%']) {
+        if args
+            .bytes()
+            .any(|b| matches!(b, b'(' | b')' | b'{' | b'}' | b'=' | b',' | b'\'' | b'"'))
+            || cmd.contains(['.', '%'])
+        {
             return Ok(false);
         }
         let mut words = args.split_whitespace();
@@ -38,12 +78,9 @@ impl RcColumns {
         else {
             return Ok(false);
         };
-        let Ok(value) = crate::expr::stamp_number(text) else {
+        let Some(value) = rc_literal(text) else {
             return Ok(false);
         };
-        if !value.is_finite() || !crate::expr::number(text).is_ok_and(f64::is_finite) {
-            return Ok(false);
-        }
         let file = loc.map(|l| &l.file);
         if cards
             .last()
@@ -67,7 +104,10 @@ impl RcColumns {
         let mut pin = |name| {
             let name = super::terminal_name(name, false);
             if name.bytes().any(|b| b.is_ascii_uppercase()) {
-                rc.nodes.intern(&name.to_ascii_lowercase())
+                folded.clear();
+                folded.push_str(name);
+                folded.make_ascii_lowercase();
+                rc.nodes.intern(folded)
             } else {
                 rc.nodes.intern(name)
             }
@@ -109,7 +149,7 @@ impl RcColumns {
         )
     }
     pub(super) fn models(&self, scope: &Scope) -> bool {
-        scope.lexical.iter().any(|f| !f.models.is_empty())
+        scope.lexical.iter().any(|f| f.numeric_models)
             && (0..self.len()).any(|i| scope.lookup_model(self.text(i)).is_some())
     }
 }
@@ -283,6 +323,7 @@ impl Compiler {
                 std::collections::hash_map::Entry::Vacant(e) => {
                     let mut t = SubcktTemplate {
                         rc: Some(rc.clone()),
+                        terminals: Vec::with_capacity(rc.nodes.len()),
                         ..Default::default()
                     };
                     for (name, id) in rc.nodes.iter() {
@@ -664,14 +705,25 @@ impl Expansion {
                     let prefix_len = name.len();
                     slots.clear();
                     slots.resize(t.terminals.len(), None);
+                    // Packed runs share one file. Lend its line to the
+                    // stamp and only clone it for the first use of a slot.
+                    let mut site = t.rc.as_ref().and_then(|rc| rc.location(0));
                     for (i, pins) in t.devices() {
-                        let location = t.location(i);
+                        let location = if let Some(rc) = &t.rc {
+                            if let Some(loc) = &mut site {
+                                loc.line = rc.line[i] as usize;
+                            }
+                            site.as_ref()
+                        } else {
+                            t.locations[i].as_ref()
+                        };
                         // Allocate on first use, never ahead of an intervening
                         // branch or native internal row. Ports can refer to any
                         // ancestor, so cache by defining path AND symbol.
                         nodes.clear();
                         for &pin in pins {
                             let slot = pin as usize;
+                            let first = slots[slot].is_none();
                             let node =
                                 *slots[slot].get_or_insert_with(|| match &t.terminals[slot] {
                                     Terminal::Port(port) => {
@@ -692,8 +744,12 @@ impl Expansion {
                                         builder.node(&name)
                                     }
                                 });
-                            if let Some(loc) = &location {
-                                builder.record_source_line(node, loc.clone());
+                            // Unpacked runs can mix generated and located
+                            // cards, so an earlier pin may have no site.
+                            if (first || t.rc.is_none()) && node != crate::GROUND {
+                                if let Some(loc) = location {
+                                    builder.record_source_line(node, loc.clone());
+                                }
                             }
                             nodes.push(node);
                         }
@@ -713,7 +769,7 @@ impl Expansion {
                                 kind: t.kind(i),
                                 nodes: &nodes,
                                 args: &args,
-                                location: location.as_ref(),
+                                location,
                                 ac: params.ac.get(i).copied().flatten(),
                                 multiplier: params.multipliers.get(i).copied().unwrap_or(1.),
                             },
@@ -895,6 +951,73 @@ mod tests {
     use super::*;
     use crate::{linear::Backend, SpiceLine, SpiceTemplate};
     use std::fmt::Write;
+
+    #[test]
+    fn packed_literals_preserve_both_parsers_and_stamp_rounding() {
+        for prefix in [
+            "0",
+            "-0",
+            "+0.25",
+            "1.23",
+            ".015",
+            "23.",
+            "1e10",
+            "1e-310",
+            "1.7976931348623157e308",
+            "1e309",
+            "5e-324",
+            "1.000000000000000111022302462515654",
+            "1e",
+            "1..2",
+            "NaN",
+            "inf",
+            "µ",
+        ] {
+            for suffix in [
+                "", "f", "P", "n", "U", "m", "K", "meg", "mil", "G", "t", "ff", "a",
+            ] {
+                let text = format!("{prefix}{suffix}");
+                let expected = crate::expr::stamp_number(&text).ok().filter(|v| {
+                    v.is_finite() && crate::expr::number(&text).is_ok_and(f64::is_finite)
+                });
+                assert_eq!(
+                    rc_literal(&text).map(f64::to_bits),
+                    expected.map(f64::to_bits),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_numeric_model_still_shadows_a_literal() -> Result<()> {
+        let mut text = String::from(".model 1K r r=500\n");
+        for i in 0..super::super::PACK_THRESHOLD {
+            writeln!(text, "R{i} p n 1k").unwrap();
+        }
+        let deck = template(&text)?.point(0)?;
+        assert_eq!(deck.elements()[0].args[0], "1k");
+        assert!(deck.expansion.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_overrides_keep_their_order_and_caller_scope() -> Result<()> {
+        let deck = template(
+            ".subckt load p a=1 b=1\nR1 p 0 {b}\n.ends
+            .subckt bank p a=5
+            X1 p load a=2 b={a}
+            X2 p load a=2 b={a}
+            X3 p load b={a} a=2
+            .ends
+            Xleft l bank a=3
+            Xright r bank a=4",
+        )?
+        .point(0)?;
+        let values: Vec<_> = deck.elements().iter().map(|e| e.args[0].as_str()).collect();
+        assert_eq!(values, ["2", "2", "3", "2", "2", "4"]);
+        Ok(())
+    }
 
     fn template(text: &str) -> Result<SpiceTemplate> {
         SpiceTemplate::from_lines(

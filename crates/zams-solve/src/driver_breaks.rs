@@ -3,7 +3,14 @@
 //! the caller moves backwards. AVL balancing bounds that path by O(log B)
 //! for B distinct endpoints. Snapshots share untouched subtrees.
 use crate::SsL2e;
-use std::{mem::swap, ops::Deref, sync::Arc};
+use std::{
+    mem::swap,
+    ops::{Deref, Range},
+    sync::Arc,
+};
+
+// Multiplicities are bounded by the number of endpoints in the input slice.
+type Run = (f64, usize);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Drivers {
@@ -25,17 +32,35 @@ impl Drivers {
     pub(crate) fn new(values: Arc<[SsL2e]>) -> Self {
         let mut times = Vec::with_capacity(2 * values.len());
         for driver in values.iter() {
-            times.extend(driver.breakpoints().into_iter().filter(|t| !t.is_nan()));
+            for time in driver.breakpoints() {
+                if !time.is_nan() {
+                    times.push((time, 1_usize));
+                }
+            }
         }
-        times.sort_unstable_by(f64::total_cmp);
+        times.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
-        // Split by distinct leaves, not by endpoint count. Even a long run of
-        // coincident ramps then has no effect on the balance of the tree.
-        let runs = || times.chunk_by(|a, b| a.to_bits() == b.to_bits());
-        let leaves = runs().count();
+        // Keep -0 and +0 separate for total_cmp and later cancellations.
+        times.dedup_by(|a, b| {
+            if a.0.to_bits() != b.0.to_bits() {
+                return false;
+            }
+            b.1 += a.1;
+            true
+        });
+        let root = match times.as_slice() {
+            [] => None,
+            &[(time, count)] => Some(Node::leaf(time, count)),
+            &[(a, ac), (b, bc)] => Some(Node::branch(Node::leaf(a, ac), Node::leaf(b, bc))),
+            _ => {
+                let range = 0..times.len();
+                let (left, right) = Node::split(&times.into(), range);
+                Some(Node::branch(left, right))
+            }
+        };
         Self {
             values,
-            root: (leaves != 0).then(|| Node::build(&mut runs(), leaves)),
+            root,
             editing: None,
         }
     }
@@ -114,24 +139,32 @@ struct Node {
 
 #[derive(Clone, Debug)]
 enum Kind {
-    Leaf { count: u32 },
+    Leaf { count: usize },
     Branch { left: Arc<Node>, right: Arc<Node> },
+    // An untouched balanced subtree. Store its distinct leaves contiguously
+    // until an edit or rotation needs its two children.
+    Packed(Arc<[Run]>, Range<usize>),
 }
 
 impl Node {
-    // Consume sorted runs in order, allocating each final node exactly once.
-    fn build<'a>(runs: &mut impl Iterator<Item = &'a [f64]>, leaves: usize) -> Arc<Self> {
-        if leaves == 1 {
-            let run = runs.next().unwrap();
-            let count = u32::try_from(run.len()).expect("too many coincident driver endpoints");
-            return Self::leaf(run[0], count);
-        }
-        let left = Self::build(runs, leaves / 2);
-        let right = Self::build(runs, leaves - leaves / 2);
-        Self::branch(left, right)
+    fn split(runs: &Arc<[Run]>, range: Range<usize>) -> (Arc<Self>, Arc<Self>) {
+        let mid = range.start + range.len() / 2;
+        let child = |range: Range<usize>| {
+            let (min, count) = runs[range.start];
+            if range.len() == 1 {
+                return Self::leaf(min, count);
+            }
+            Arc::new(Self {
+                min,
+                // A median split gives height 1 + ceil(log2(leaves)).
+                height: 2 + (range.len() - 1).ilog2() as u8,
+                kind: Kind::Packed(runs.clone(), range),
+            })
+        };
+        (child(range.start..mid), child(mid..range.end))
     }
 
-    fn leaf(time: f64, count: u32) -> Arc<Self> {
+    fn leaf(time: f64, count: usize) -> Arc<Self> {
         Arc::new(Self {
             min: time,
             height: 1,
@@ -158,6 +191,10 @@ impl Node {
 
     // Mirror the child order for right-heavy rotations.
     fn children_mut(&mut self, left_first: bool) -> (&mut Arc<Self>, &mut Arc<Self>) {
+        if let Kind::Packed(runs, range) = &self.kind {
+            let (left, right) = Self::split(runs, range.clone());
+            self.kind = Kind::Branch { left, right };
+        }
         let Kind::Branch { left, right } = &mut self.kind else {
             unreachable!("only inner heap nodes can rotate")
         };
@@ -216,21 +253,17 @@ impl Node {
             return;
         }
         let node = Arc::make_mut(node);
-        match &mut node.kind {
-            Kind::Leaf { count } => {
-                *count = count
-                    .checked_add(1)
-                    .expect("too many coincident driver endpoints");
-            }
-            Kind::Branch { left, right } => {
-                let child = if time.total_cmp(&right.min).is_lt() {
-                    left
-                } else {
-                    right
-                };
-                Self::insert_into(child, time);
-                node.rebalance();
-            }
+        if let Kind::Leaf { count } = &mut node.kind {
+            *count += 1;
+        } else {
+            let (left, right) = node.children_mut(true);
+            let child = if time.total_cmp(&right.min).is_lt() {
+                left
+            } else {
+                right
+            };
+            Self::insert_into(child, time);
+            node.rebalance();
         }
     }
 
@@ -247,22 +280,20 @@ impl Node {
             return true;
         }
         let current = Arc::make_mut(node);
-        match &mut current.kind {
-            Kind::Leaf { count } => {
-                debug_assert_eq!(time.to_bits(), current.min.to_bits());
-                *count -= 1;
-            }
-            Kind::Branch { left, right } => {
-                let (child, sibling) = if time.total_cmp(&right.min).is_lt() {
-                    (left, right)
-                } else {
-                    (right, left)
-                };
-                if Self::remove_from(child, time) {
-                    *node = sibling.clone();
-                } else {
-                    current.rebalance();
-                }
+        if let Kind::Leaf { count } = &mut current.kind {
+            debug_assert_eq!(time.to_bits(), current.min.to_bits());
+            *count -= 1;
+        } else {
+            let (left, right) = current.children_mut(true);
+            let (child, sibling) = if time.total_cmp(&right.min).is_lt() {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            if Self::remove_from(child, time) {
+                *node = sibling.clone();
+            } else {
+                current.rebalance();
             }
         }
         false
@@ -272,14 +303,25 @@ impl Node {
         if matches(self.min) {
             return Some(self.min);
         }
-        let Kind::Branch { left, right } = &self.kind else {
-            return None;
-        };
-        if matches(right.min) {
-            left.first(matches).or(Some(right.min))
-        } else {
-            right.first(matches)
+        let mut node = self;
+        let mut next = None;
+        while let Kind::Branch { left, right } = &node.kind {
+            if matches(right.min) {
+                next = Some(right.min);
+                node = left;
+            } else {
+                node = right;
+            }
         }
+        if let Kind::Packed(runs, range) = &node.kind {
+            let slice = &runs[range.clone()];
+            if !matches(slice[slice.len() - 1].0) {
+                return next;
+            }
+            let i = slice.partition_point(|&(time, _)| !matches(time));
+            return Some(slice[i].0);
+        }
+        next
     }
 }
 
@@ -297,10 +339,21 @@ mod tests {
 
     fn check(node: &Node) -> usize {
         match &node.kind {
+            Kind::Packed(runs, range) => {
+                let slice = &runs[range.clone()];
+                assert_eq!(node.min.to_bits(), slice[0].0.to_bits());
+                assert!(slice.iter().all(|&(t, count)| !t.is_nan() && count > 0));
+                assert!(slice.windows(2).all(|p| p[0].0.total_cmp(&p[1].0).is_lt()));
+                assert_eq!(
+                    node.height,
+                    1 + slice.len().next_power_of_two().ilog2() as u8
+                );
+                slice.iter().map(|&(_, count)| count).sum()
+            }
             Kind::Leaf { count } => {
                 assert_eq!(node.height, 1);
                 assert_ne!(*count, 0);
-                usize::try_from(*count).unwrap()
+                *count
             }
             Kind::Branch { left, right } => {
                 assert_eq!(node.min.to_bits(), left.min.to_bits());

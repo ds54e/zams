@@ -5,7 +5,6 @@ use super::*;
 mod dc_local;
 use crate::api::AmsError;
 use crate::integrate::NativeImage;
-use crate::linear::amg_pcg::{self, AmgPcg};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::atomic::Ordering;
@@ -1732,7 +1731,7 @@ impl Circuit {
         let guess = cold.as_deref().unwrap_or(guess);
         // A declined setup or correction leaves the original seed intact.
         // Explicit Sparse also retains the direct path for comparisons.
-        if let Some(x) = search.amg_mesh(guess) {
+        if let Some(x) = search.amg_mesh(guess)? {
             let direct = Ok(x);
             check_reference(&direct)?;
             return direct;
@@ -2066,17 +2065,15 @@ struct DcSearch<'a> {
     bordered_pivots: usize,
 }
 
-const AMG_MIN_ROWS: usize = 4096;
-const AMG_TOL: f64 = 1e-12;
-const AMG_ITERATIONS: usize = 128;
-
-// Eliminate each grounded voltage source and its current unknown. With
-// the supply voltages fixed, the Schur complement is the free voltage
-// principal block. No inverse column is needed per distributed MOS load.
+// Fix each grounded supply and recover its branch current from rail KCL.
+// Inside the free block, order the large resistive component before any
+// local loads. Only the resulting grid operator is submitted to PCG.
 struct GroundedMesh {
     // Original row -> free row, or usize::MAX for an eliminated unknown.
     local: Vec<usize>,
     rows: Vec<usize>,
+    grid: usize,
+    shunts: Vec<usize>,
     // Rail voltage, source current, polarity.
     rails: Vec<(usize, usize, f64)>,
 }
@@ -2122,35 +2119,53 @@ impl GroundedMesh {
                 }
             }
         }
-        Some(Self { local, rows, rails })
+        let grid = if core.traits.nl_static {
+            dc_local::grid_order(core, &mut local, &mut rows)?
+        } else {
+            rows.len()
+        };
+        let mut shunts = Vec::new();
+        if grid < rows.len() {
+            let mut active = vec![false; x.len()];
+            dc_local::mark_pins(core, &mut active);
+            for &Node(i) in &core.gmin_nodes {
+                if active[i] && local[i] != usize::MAX {
+                    shunts.push(i);
+                }
+            }
+        }
+        Some(Self {
+            local,
+            rows,
+            grid,
+            shunts,
+            rails,
+        })
     }
 
-    fn tangent(&self, full: &Matrix) -> Matrix {
+    fn tangent(&self, full: &Matrix, shift: f64) -> Option<dc_local::GridTangent> {
+        let _factor = crate::profiling::Stage::Factor.enter();
         let mut a = Matrix::new(self.rows.len());
         for (k, &i) in self.rows.iter().enumerate() {
             // Drop the structural zeros of open capacitors.
             a.gather_block_row(k, full.row(i), &self.local);
         }
-        a.freeze();
-        a
+        if shift != 0. {
+            for &i in &self.shunts {
+                let k = self.local[i];
+                a.add(k, k, shift);
+            }
+        }
+        dc_local::GridTangent::new(a, self.grid)
     }
 
-    fn correction(&self, w: &Workspace, step: &mut [f64]) -> Option<()> {
-        let factor = crate::profiling::Stage::Factor.enter();
-        let a = self.tangent(&w.matrix);
-        let mut pcg = AmgPcg::build(&a, 0.25, w.workers.min(amg_pcg::MAX_WORKERS)).ok()?;
-        drop(factor);
-        let _solve = crate::profiling::Stage::Solve.enter();
+    fn correction(&self, w: &mut Workspace, step: &mut [f64], shift: f64) -> Option<()> {
+        let tangent = self.tangent(&w.matrix, shift)?;
         let r = &w.newton_scratch.flow.r;
         let rhs: Vec<_> = self.rows.iter().map(|&i| r[i]).collect();
-        let mut delta = vec![0.; rhs.len()];
-        let peak = rhs.iter().fold(1_f64, |s, v| s.max(v.abs()));
-        let report = pcg
-            .solve_into(&rhs, &mut delta, AMG_TOL / peak, AMG_ITERATIONS)
-            .ok()?;
-        if report.kcl_inf > AMG_TOL {
-            return None;
-        }
+        let (grid, loads) = rhs.split_at(self.grid);
+        let delta = tangent.solve(grid, loads, w.workers)?;
+        let _solve = crate::profiling::Stage::Solve.enter();
         // J dx = F. Rail voltage corrections vanish, and the remaining
         // rail KCL equations determine the source current corrections.
         step.fill(0.);
@@ -2161,7 +2176,9 @@ impl GroundedMesh {
             let row = w.matrix.row(rail).iter().copied();
             step[branch] = sign * crate::linear::compensated_row(row, step, r[rail]).0;
         }
-        Some(())
+        // The PCG certificate covers only the Schur complement.
+        (loads.is_empty() || dc_local::check_expansion(w, step, shift, self.shunts.iter().copied()))
+            .then_some(())
     }
 }
 
@@ -2251,63 +2268,53 @@ impl<'a> DcSearch<'a> {
         self.circuit.native_restore(&self.history)
     }
 
-    // Only cold, multiply connected meshes with stateless built-in loads.
+    // Only cold, multiply connected meshes with replayable DC loads.
     // Leave ladders, sweeps and explicitly selected solvers on their paths.
-    fn amg_mesh(&self, guess: &[f64]) -> Option<Vec<f64>> {
+    fn amg_mesh(&self, guess: &[f64]) -> Result<Option<Vec<f64>>> {
         let c = self.circuit;
         let core = &c.core;
         let n = guess.len();
         let terms = self.terms;
-        if n < AMG_MIN_ROWS + 2 * core.kvl.len()
-            || !matches!(self.backend, Backend::Auto)
-            || !terms.clean()
-            || terms.swept.is_some()
-            || terms.swept2.is_some()
-            || (!terms.cold_init && guess != core.init)
-            || !core.nodeset.is_empty()
-            || core.resistors.len() < n + n / 4
-            || core.port_backend.is_some()
-            || c.doctor.is_some()
-            || core.traits.osdi
-            || core.stateful
-            || core.has_behavioral_sources
+        if !dc_local::auto_grid(self)
+            || !dc_local::eligible(self, guess)
             // A controlled source can sense an eliminated branch current.
             || (core.controlled_sources != 0 && !core.kvl.is_empty())
-            || !core.smooth.is_empty()
-            || core.devices.len() != core.mos1_group.len() + core.diode_charge_count
-            || !core.temperature_rows.is_empty()
-            || !core.shorts.is_empty()
-            || !core.dc_chords.is_empty()
-            || !core.ports.is_empty()
-            || !core.norton_ports.is_empty()
-            || !core.tlines.is_empty()
-            || !core.delay_taps.is_empty()
-            || !c.channels.is_empty()
-            || !c.switches.is_empty()
-            || !c.drivers.is_empty()
-            || !c.transitions.is_empty()
         {
-            return None;
+            return Ok(None);
         }
 
         let mut x = guess.to_vec();
-        let mesh = GroundedMesh::new(self, &mut x)?;
+        let Some(mesh) = GroundedMesh::new(self, &mut x) else {
+            return Ok(None);
+        };
         let mut trial = vec![0.; n];
         let mut small = false;
-        let mut w = c.workspace.lock().unwrap();
-        w.mode = DC_MODE;
+        let mut damping = 1e-3;
         let limit = core.itl1.min(24);
         for iter in 0..=limit {
-            check_stop(self.stop).ok()?;
+            self.resume()?;
+            let mut w = c.workspace.lock().unwrap();
+            w.mode = DC_MODE;
             w.stamp(c, self.t, &x, Equation::Dc(terms));
-            if w.native_error.take().is_some() || w.limited || w.jacobian_corrected {
-                return None;
+            if let Some(e) = w.native_error.take() {
+                if is_fatal_osdi_error(&e) {
+                    drop(w);
+                    self.resume()?;
+                    return Err(e);
+                }
+                break;
+            }
+            if w.limited || w.jacobian_corrected {
+                break;
             }
             let balanced = c.dc_converged(self.t, &x, terms, &mut w, ResidualCheck::Strict);
-            if iter > 0 && balanced && w.newton_scratch.flow.r.iter().all(|v| v.abs() < AMG_TOL) {
+            if iter > 0 && balanced && dc_local::mesh_residual(c, &w.newton_scratch.flow) {
                 let accepted = if core.traits.nl_static {
                     // A zero residual alone cannot rule out a singular endpoint.
-                    small && amg_pcg::validate(&mesh.tangent(&w.matrix)).is_ok()
+                    small
+                        && mesh
+                            .tangent(&w.matrix, 0.)
+                            .is_some_and(dc_local::GridTangent::certified)
                 } else {
                     let (eta, relative) = w.matrix.ldl_residual(&x, &w.rhs, self.workers);
                     eta <= crate::linear::BACKWARD_LIMIT
@@ -2315,23 +2322,40 @@ impl<'a> DcSearch<'a> {
                 };
                 if accepted {
                     w.dc_stats.iterations += iter;
-                    return Some(x);
+                    return Ok(Some(x));
                 }
             }
             if iter == limit {
-                return None;
+                break;
             }
-            mesh.correction(&w, &mut trial)?;
+            // At zero bias both sides of a CMOS gate may be off. A
+            // temporary diagonal on device voltages can supply a seed.
+            // Always retry the original tangent and require a clean step.
+            let clean = mesh.correction(&mut w, &mut trial, 0.).is_some();
+            if !clean {
+                if balanced
+                    || damping < 1e-8
+                    || mesh.shunts.is_empty()
+                    || mesh.correction(&mut w, &mut trial, damping).is_none()
+                {
+                    break;
+                }
+                damping *= 0.1;
+            }
             for (v, &old) in trial.iter_mut().zip(&x) {
                 *v = corrected(old, *v);
             }
             if !crate::linear::all_finite(&trial) {
-                return None;
+                break;
             }
             let alpha = c
                 .newton_damping(&x, &trial, &mut w, true)
                 .min(1. / c.excursion_by(|i| trial[i] - x[i]).max(1.));
-            small = alpha == 1.
+            if w.limited || (!balanced && x == trial) {
+                break;
+            }
+            small = clean
+                && alpha == 1.
                 && c.small_update(&x, &trial)
                 && mesh.rails.iter().all(|&(_, i, _)| {
                     (x[i] - trial[i]).abs() <= c.current_tolerance() + 1e-10 * trial[i].abs()
@@ -2343,7 +2367,9 @@ impl<'a> DcSearch<'a> {
             }
             std::mem::swap(&mut x, &mut trial);
         }
-        None
+        // A failed solve must not supply a seed or limiter state to LU.
+        self.resume()?;
+        Ok(None)
     }
 
     // Only a temporary shunt above the requested bias can use raw Newton

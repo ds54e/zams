@@ -648,9 +648,39 @@ const OUTPUT: &str = ".output_card ";
 pub(crate) struct OutputCard {
     pending: Option<(SourceLine, &'static str)>,
     args: String,
+    depth: usize,
+    quote: Option<char>,
 }
 
 impl OutputCard {
+    // A dollar comment may start immediately before its text. Inside a
+    // probe it can be part of a node name, even on a continuation line.
+    fn append(&mut self, mut text: &str) {
+        for (i, c) in text.char_indices() {
+            if let Some(quote) = self.quote {
+                if c == quote {
+                    self.quote = None;
+                }
+                continue;
+            }
+            match c {
+                '\'' | '"' => self.quote = Some(c),
+                '(' | '{' => self.depth += 1,
+                ')' | '}' => self.depth = self.depth.saturating_sub(1),
+                '$' if self.depth == 0 && (i == 0 || text[..i].ends_with(char::is_whitespace)) => {
+                    text = text[..i].trim_end();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if self.args.is_empty() {
+            self.args.push_str(text.trim_start());
+        } else if !text.trim().is_empty() {
+            append_continuation(&mut self.args, text);
+        }
+    }
+
     fn record(&self, lines: &mut Vec<SpiceLine>) {
         if let Some((source, directive)) = &self.pending {
             lines.push(SpiceLine {
@@ -675,14 +705,16 @@ impl OutputCard {
         };
         self.pending = Some((source(), directive));
         self.args.clear();
-        self.args.push_str(args);
+        self.depth = 0;
+        self.quote = None;
+        self.append(args);
         true
     }
 
     pub(crate) fn continuation(&mut self, text: &str) -> Result<bool> {
         if self.pending.is_some() {
             if let Some(rest) = text.strip_prefix('+') {
-                append_continuation(&mut self.args, rest);
+                self.append(rest);
                 return Ok(true);
             }
             self.finish()?;
@@ -701,7 +733,18 @@ impl OutputCard {
 }
 
 fn output_operands<'a>(directive: &str, args: &'a str) -> (&'a str, &'a str) {
-    let (first, rest) = split(args);
+    // A selector may share the first comma with the signal list. Leave
+    // a trailing comma in place so the empty operand is diagnosed.
+    let (first, rest) = match args.split_once(',') {
+        Some((head, tail))
+            if directive != "save"
+                && !head.trim().contains(char::is_whitespace)
+                && !tail.trim().is_empty() =>
+        {
+            (head.trim(), tail.trim())
+        }
+        _ => split(args),
+    };
     let keyword = lowercase(first);
     match keyword.as_ref() {
         // A lone control vector can itself be named after an analysis.
@@ -709,6 +752,18 @@ fn output_operands<'a>(directive: &str, args: &'a str) -> (&'a str, &'a str) {
         "tran" | "ac" | "dc" | "op" | "noise" => (first, rest),
         _ => ("", args),
     }
+}
+
+fn probe_identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && zams_solve::expr::identifier_len(name) == name.len()
+}
+
+fn advisory_probe(label: &str) -> bool {
+    let Some((name, args)) = label.strip_suffix(')').and_then(|s| s.split_once('(')) else {
+        return false;
+    };
+    probe_identifier(name) && check_comma_fields(args).is_ok()
 }
 
 fn parse_output_card(directive: &str, args: &str) -> Result<Vec<crate::probe_core::Signal>> {
@@ -738,12 +793,27 @@ pub(crate) fn parse_signals(
         if group.is_empty() {
             return Err("empty probe between separators".into());
         }
-        for label in crate::front::tokens(group)? {
-            if let Some(label) = commercial::mos_signal(label)? {
-                emit(&label);
+        let mut labels = crate::front::tokens(group)?.into_iter().peekable();
+        while let Some(mut label) = labels.next() {
+            // HSPICE .probe aliases leave the underlying signal selection unchanged.
+            if directive == ".probe" && labels.next_if_eq(&"=").is_some() {
+                if !probe_identifier(label) {
+                    return Err(format!("invalid probe alias {label:?}").into());
+                }
+                label = labels
+                    .next()
+                    .ok_or_else(|| format!("missing signal for probe alias {label:?}"))?;
+            }
+            // Validate device selectors even when a CLI probe overrides this
+            // card. Include the commercial LX/LV shorthand in the same check.
+            let mos = commercial::mos_signal(label)?;
+            let label = mos.as_deref().unwrap_or(label);
+            if label.starts_with('@') {
+                crate::wave::raw::Observable::parse(label)?;
+                emit(label);
                 continue;
             }
-            // ngspice also accepts device parameters and built-in vectors.
+            // ngspice also accepts built-in vectors.
             if label.eq_ignore_ascii_case("all")
                 || [
                     "onoise_spectrum",
@@ -753,22 +823,16 @@ pub(crate) fn parse_signals(
                 ]
                 .iter()
                 .any(|name| label.eq_ignore_ascii_case(name))
-                || label
-                    .strip_prefix('@')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .and_then(|s| s.rsplit_once('['))
-                    .is_some_and(|(device, param)| {
-                        !device.is_empty() && !param.is_empty() && !label.contains(['(', ')'])
-                    })
             {
                 emit(label);
                 continue;
             }
             if !Signal::supports(label, analysis) {
-                // Control save accepts bare vector names (including allv,
-                // alli and nosub). Dot cards keep their own signal grammar.
+                // Preserve advisory vendor calls such as .probe p(r1).
+                // Only control save accepts arbitrary bare vector names.
                 if (directive == ".probe"
-                    && (!strict || matches!(lowercase(label).as_ref(), "allv" | "alli")))
+                    && (matches!(lowercase(label).as_ref(), "allv" | "alli")
+                        || (!strict && advisory_probe(label))))
                     || (directive == "save"
                         && crate::deck::probe::validate_name(label, "vector").is_ok())
                 {
@@ -828,8 +892,9 @@ pub(crate) fn scalar_option<'a>(
         return Ok(None);
     };
     let i = range.start;
-    let value = *fields
-        .get(i + 2)
+    // Never consume the next assignment's key as this option's value.
+    let value = *fields[range]
+        .get(2)
         .ok_or_else(|| format!("missing {key} value"))?;
     let start = fields[i].as_ptr() as usize - text.as_ptr() as usize;
     let end = value.as_ptr() as usize - text.as_ptr() as usize + value.len();
@@ -853,6 +918,172 @@ pub(crate) fn scalar_option<'a>(
     }
     Ok(Some((&text[..start], value, after)))
 }
+
+// Comma tokenization normally discards empty entries. On a sweep this
+// silently changes the grid, and on .tran it can move TMAX into TSTART.
+// Check the complete logical card before extracting any scalar options.
+fn check_comma_fields(args: &str) -> Result<()> {
+    // comma_list retains whitespace and grouped commas but omits
+    // zero-length fields. Each missing byte is a top-level separator.
+    let groups = crate::front::comma_list(args)?;
+    let separators = args.len() - groups.iter().map(|g| g.len()).sum::<usize>();
+    if groups.len() != separators + 1 || groups.iter().any(|g| g.trim().is_empty()) {
+        return Err("empty field in comma-separated arguments".into());
+    }
+    for pair in groups.windows(2) {
+        if pair[0].trim_end().ends_with('=') || pair[1].trim_start().starts_with('=') {
+            return Err(format!("incomplete assignment around comma in {args:?}").into());
+        }
+    }
+    Ok(())
+}
+
+fn check_card_fields(cmd: &str, args: &str) -> Result<()> {
+    let options = matches!(cmd, ".option" | ".options");
+    if options && args.is_empty() {
+        return Err("expected at least one option".into());
+    }
+    if args.contains(',') {
+        check_comma_fields(args)?;
+    }
+    if args.contains('=') {
+        if options {
+            let fields = crate::front::comma_fields(args)?;
+            for (i, key) in parameters::assignment_keys(&fields) {
+                if fields.get(i + 2).is_none_or(|value| *value == "=")
+                    || fields.get(i + 3) == Some(&"=")
+                {
+                    return Err(format!("missing expression for {key} option value").into());
+                }
+            }
+        } else if !matches!(cmd, ".step" | ".temp") {
+            // Report malformed analysis modifiers at their source before
+            // batch planning removes them or lowers .pss to .hb.
+            if cmd == ".pss" {
+                scalar_option(args, "harms")?;
+            }
+            scalar_option(args, "monte")?;
+            crate::rows::data_reference(cmd, args)?;
+        }
+    }
+    Ok(())
+}
+
+fn normalize_spice_cards(cards: &mut Cards) -> Result<()> {
+    let mut depth = SpiceDepth::default();
+    let mut conditions = crate::front::MixedConditions::default();
+    let mut deferred = BTreeMap::new();
+    for line in &mut cards.lines {
+        if line.text.starts_with('.') {
+            let (cmd, args) = split(&line.text);
+            let cmd = lowercase(cmd);
+            // Fold only constant guards. Instance parameters and functions
+            // can still change which cards are visible during elaboration.
+            if depth.at_root(&cmd)
+                && matches!(
+                    conditions
+                        .select(&cmd, args, true)
+                        .map_err(|e| crate::front::located(line, e))?,
+                    crate::front::MixedCard::Keep
+                )
+                && matches!(
+                    cmd.as_ref(),
+                    ".tran"
+                        | ".dc"
+                        | ".ac"
+                        | ".noise"
+                        | ".op"
+                        | ".sens"
+                        | ".sp"
+                        | ".pz"
+                        | ".hb"
+                        | ".pss"
+                        | ".pnoise"
+                        | ".option"
+                        | ".options"
+                        | ".temp"
+                        | ".step"
+                )
+            {
+                if let Err(e) = check_card_fields(&cmd, args) {
+                    let message = crate::front::located(line, format!("{cmd}: {e}"));
+                    if !conditions.deferred() {
+                        return Err(message.into());
+                    }
+                    // A separately loaded include can reference parameters
+                    // from its caller. Only the root has the entire scope.
+                    if cards.include_paths.is_none() {
+                        if let Some(at) = &line.source {
+                            deferred.insert((at.file.clone(), at.line), message);
+                        }
+                    }
+                }
+            }
+            if matches!(cmd.as_ref(), ".noise" | ".sens") {
+                normalize_frequency_units(&mut line.text);
+            }
+        }
+        crate::front::analysis_cards::compat_options(line)?;
+        normalize_spice_header(&mut line.text);
+        normalize_dc_voltage_unit(&mut line.text);
+    }
+    if !deferred.is_empty() {
+        cards.check_guarded_fields(&deferred)?;
+    }
+    Ok(())
+}
+
+// Noise and AC sensitivity use the native AC sweep parser too. Normalize
+// only START and STOP, leaving the output, input source and count intact.
+fn normalize_frequency_units(card: &mut String) {
+    use zams_solve::expr;
+    let (_, args) = split(card);
+    if !args
+        .as_bytes()
+        .windows(2)
+        .any(|s| s.eq_ignore_ascii_case(b"hz"))
+    {
+        return;
+    }
+    let Ok(fields) = crate::front::comma_fields(args) else {
+        return;
+    };
+    let Some([_, _, start, stop]) = fields
+        .windows(4)
+        .skip(2)
+        .find(|w| matches!(lowercase(w[0]).as_ref(), "lin" | "dec" | "oct"))
+    else {
+        return;
+    };
+    let begin = start.as_ptr() as usize - card.as_ptr() as usize;
+    let end = stop.as_ptr() as usize - card.as_ptr() as usize + stop.len();
+    let mut rest = &card[begin..end];
+    let mut normalized = String::with_capacity(rest.len());
+    while let Some(c) = rest.chars().next() {
+        let len = if c.is_ascii_digit() || c == '.' {
+            expr::numeric_token_len(rest)
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            expr::identifier_len(rest)
+        } else {
+            c.len_utf8()
+        };
+        let (mut token, tail) = rest.split_at(len);
+        // Strip exactly Hz after the decimal and any scale. A valid bound
+        // must not legitimize a typo in the other bound or a malformed unit.
+        if let Some((number, power, 1)) = expr::scale(token) {
+            let (scaled, unit) = token.split_at(number.len() + expr::scale_len(power));
+            if unit.eq_ignore_ascii_case("hz") {
+                token = scaled;
+            }
+        }
+        normalized.push_str(token);
+        rest = tail;
+    }
+    if normalized.len() != end - begin {
+        card.replace_range(begin..end, &normalized);
+    }
+}
+
 // Lightweight scans only need the depth after the current SPICE card.
 // Leave unmatched boundary diagnostics to the full hierarchy reader.
 #[derive(Default)]
@@ -1270,11 +1501,11 @@ impl Cards {
         commercial::lower(&mut cards)?;
         parasitics::lower(&mut cards.lines)?;
         if let Some(sources) = &cache.control_sources {
-            cards.lines = cards.control_declarations(sources);
+            cards.lines = cards.control_declarations(sources, &BTreeMap::new());
         } else {
             cards.lines.retain(|line| !line.text.starts_with(OUTPUT));
         }
-        for line in &mut cards.lines {
+        for line in &cards.lines {
             // Only the top-level deck may declare cases and explicit steps.
             // The grid planner checks selected .temp lists separately.
             let cmd = split(&line.text).0;
@@ -1285,10 +1516,8 @@ impl Cards {
                 )
                 .into());
             }
-            crate::front::analysis_cards::compat_options(line)?;
-            normalize_spice_header(&mut line.text);
-            normalize_dc_voltage_unit(&mut line.text);
         }
+        normalize_spice_cards(&mut cards)?;
         Ok(cards)
     }
 
@@ -1498,11 +1727,7 @@ impl Cards {
         if cards.control.present && analysis != Some("tran") && !cards.has_deferred_cards() {
             cards.lines.retain(|l| split(&l.text).0 != ".control");
         }
-        for line in &mut cards.lines {
-            crate::front::analysis_cards::compat_options(line)?;
-            normalize_spice_header(&mut line.text);
-            normalize_dc_voltage_unit(&mut line.text);
-        }
+        normalize_spice_cards(cards)?;
         // Batch selects rows after isolating each analysis. The initial
         // transient reader must retain data references on other analyses.
         if !cards.invocation.sequential && cards.spectre.is_empty() && cards.rows.is_none() {
@@ -1775,7 +2000,11 @@ impl Cards {
     // Let the normal SPICE selector resolve forward parameters, functions,
     // nested guards and selected includes. Only declarations and block
     // openings participate here. The solver still gets the original cards.
-    fn control_declarations(&self, sources: &crate::front::Sources) -> Vec<SpiceLine> {
+    fn control_declarations(
+        &self,
+        sources: &crate::front::Sources,
+        errors: &BTreeMap<IncludeSite, String>,
+    ) -> Vec<SpiceLine> {
         let mut lines = Vec::new();
         let mut blocks = self.control_blocks.iter().peekable();
         let mut depth = SpiceDepth::default();
@@ -1793,6 +2022,19 @@ impl Cards {
             if !depth.at_root(&cmd) {
                 continue;
             }
+            if !errors.is_empty()
+                && line
+                    .source
+                    .as_ref()
+                    .is_some_and(|at| errors.contains_key(&(at.file.clone(), at.line)))
+            {
+                // Project just the site, without trying to bind bad options.
+                lines.push(SpiceLine {
+                    text: ".field_check".into(),
+                    source: line.source.clone(),
+                });
+                continue;
+            }
             match cmd.as_ref() {
                 ".output_card" | ".if" | ".elseif" | ".else" | ".endif" | ".param" | ".func"
                 | ".step" | ".temp" | ".option" | ".options" | ".alter" => lines.push(line.clone()),
@@ -1807,6 +2049,33 @@ impl Cards {
             }
         }
         lines
+    }
+
+    // Only malformed cards behind parameter-dependent guards require this
+    // extra selection. Use the same declarations and grid as control outputs.
+    fn check_guarded_fields(&self, errors: &BTreeMap<IncludeSite, String>) -> Result<()> {
+        let sources = crate::front::Sources::from_steps(self.lines.iter().map(|l| l.text.as_str()));
+        let scope = Cards {
+            invocation: self.invocation,
+            lines: self.control_declarations(&sources, errors),
+            preloaded: CardCache {
+                control_sources: Some(sources),
+                ..self.preloaded.clone()
+            },
+            ..Default::default()
+        };
+        let plan = crate::front::Template::new(&scope, 0)?;
+        for point in 0..plan.point_count() {
+            let lines = plan.reference_lines(point, &scope, &mut BTreeSet::new())?;
+            for line in lines.iter().filter(|l| l.text == ".field_check") {
+                if let Some(at) = &line.source {
+                    if let Some(message) = errors.get(&(at.file.clone(), at.line)) {
+                        return Err(message.clone().into());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn select_control_outputs(&mut self, cache: &mut CardCache) -> Result<()> {
@@ -1832,7 +2101,7 @@ impl Cards {
             return Ok(());
         }
         let sources = crate::front::Sources::from_steps(self.lines.iter().map(|l| l.text.as_str()));
-        let lines = self.control_declarations(&sources);
+        let lines = self.control_declarations(&sources, &BTreeMap::new());
         if !lines.iter().any(|l| {
             l.text == ".control_block" || l.text.starts_with(OUTPUT) || is_include(split(&l.text).0)
         }) {
@@ -1903,7 +2172,7 @@ impl Cards {
 
     fn read_root(&mut self, path: &Path, cache: &mut CardCache) -> Result<()> {
         self.inputs.insert(path.to_owned());
-        let header = crate::spectre::spice_alter_header(cache.source(path)?)
+        let header = crate::spectre::spice_alter_header(cache.read_source(path, true)?)
             .or_else(|| spice_function_header(self.invocation, path, cache));
         let src = cache.source(path)?;
         let batch = if header.is_none() {
@@ -2181,6 +2450,10 @@ impl CardCache {
     }
 
     fn source(&mut self, path: &Path) -> Result<&Arc<String>> {
+        self.read_source(path, false)
+    }
+
+    fn read_source(&mut self, path: &Path, root: bool) -> Result<&Arc<String>> {
         Ok(match self.sources.entry(path.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -2188,7 +2461,20 @@ impl CardCache {
                     Some(sources) => sources.load(path),
                     None => Self::snapshot(path, |_| {}),
                 }
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+                .map_err(|e| {
+                    if let Some(bad) = e.get_ref().and_then(|cause| {
+                        cause.downcast_ref::<crate::source_text::InvalidSourceLine>()
+                    }) {
+                        let context = if root && bad.line == 1 {
+                            "SPICE title: "
+                        } else {
+                            ""
+                        };
+                        format!("{}:{}: {context}{}", path.display(), bad.line, bad.error)
+                    } else {
+                        format!("{}: {e}", path.display())
+                    }
+                })?;
                 self.disk.hashes.insert(path.to_owned(), hash);
                 entry.insert(src)
             }
@@ -2442,12 +2728,16 @@ impl ParsedCards {
             }
             data = cmd == ".data";
             if let Some(rest) = raw.strip_prefix('+') {
-                let index: usize = previous.ok_or("unexpected continuation")?;
+                let index =
+                    previous.ok_or_else(|| format!("{}: unexpected continuation", source()))?;
                 append_continuation(&mut self.lines[index].text, rest);
                 continue;
             }
             previous = None;
             match cmd.as_ref() {
+                ".output_card" | ".control_block" => {
+                    return Err(format!("{}: reserved directive {cmd}", source()).into())
+                }
                 ".alter" | ".step" if conditional_depth > 0 || !subckts.openings.is_empty() => {
                     return Err(format!(
                         "{}:{}: {cmd} requires the top level of the deck",

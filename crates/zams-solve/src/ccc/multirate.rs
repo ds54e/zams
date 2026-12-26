@@ -55,6 +55,19 @@ fn coupling(a: &Matrix, fast: usize, slow: usize, gamma: usize) -> Result<f64> {
     if !valid_matrix(a, fast + slow) {
         return Err(error("invalid CCC block Jacobian"));
     }
+    // One-way RC ports have diagonal FF and SS. In the dense solver each
+    // nonzero diagonal scales to magnitude [1, 2), so both blocks have full
+    // rank. Still require every crossing to land on a listed slow port.
+    if fast.max(slow) <= linear::DENSE_MAX
+        && (0..a.dim()).all(|i| {
+            a.get(i, i) != 0.
+                && a.row(i).iter().all(|&(j, v)| {
+                    i == j || v == 0. || (j < fast && (fast..fast + gamma).contains(&i))
+                })
+        })
+    {
+        return Ok(0.);
+    }
     let mut ff = Matrix::new(fast);
     let mut ss = Matrix::new(slow);
     let mut driven = vec![false; fast];
@@ -78,23 +91,24 @@ fn coupling(a: &Matrix, fast: usize, slow: usize, gamma: usize) -> Result<f64> {
         return Ok(0.);
     }
     let mut norm = vec![0.; fast];
+    let (mut rhs, mut x, mut y) = (Vec::new(), Vec::new(), Vec::new());
     for (j, connected) in driven.into_iter().enumerate() {
         if !connected {
             continue;
         }
-        let rhs: Vec<_> = (0..slow).map(|i| a.get(i + fast, j)).collect();
-        let x = s.solve(&ss, &rhs)?.0;
-        let rhs: Vec<_> = (0..fast)
-            .map(|i| {
-                a.row(i)
-                    .iter()
-                    .filter(|&&(k, _)| k >= fast)
-                    .map(|&(k, v)| v * x[k - fast])
-                    .sum()
-            })
-            .collect();
-        let y = f.solve(&ff, &rhs)?.0;
-        for (sum, entry) in norm.iter_mut().zip(y) {
+        rhs.clear();
+        rhs.extend((0..slow).map(|i| a.get(i + fast, j)));
+        x = s.solve_into(&ss, &rhs, x)?.0;
+        rhs.clear();
+        rhs.extend((0..fast).map(|i| {
+            a.row(i)
+                .iter()
+                .filter(|&&(k, _)| k >= fast)
+                .map(|&(k, v)| v * x[k - fast])
+                .sum::<f64>()
+        }));
+        y = f.solve_into(&ff, &rhs, y)?.0;
+        for (sum, entry) in norm.iter_mut().zip(&y) {
             *sum += entry.abs();
         }
     }
@@ -121,19 +135,16 @@ impl Sum {
     }
 }
 
-struct Sample {
-    h: f64,
-    weight: f64,
-    current: Vec<f64>,
-    predicted: Vec<f64>,
-}
-
+#[derive(Default)]
 pub struct FastWindow {
     /// Fast terminal storage change and provisional slow-side mean current,
     /// both positive for charge transferred from fast to slow.
     pub delta_q: Vec<f64>,
     pub slow_mean: Vec<f64>,
-    samples: Vec<Sample>,
+    elapsed: Sum,
+    // Sample-major, with one entry per interface row.
+    charges: Vec<f64>,
+    predicted: Vec<f64>,
     gamma: usize,
 }
 
@@ -150,37 +161,31 @@ impl FastWindow {
         {
             return Err(error("invalid fast CCC sample"));
         }
-        self.samples.push(Sample {
-            h,
-            weight,
-            current: current.to_vec(),
-            predicted: predicted.to_vec(),
-        });
+        self.elapsed.add(h);
+        let wh = weight * h;
+        self.charges.extend(current.iter().map(|&i| wh * i));
+        self.predicted.extend_from_slice(predicted);
         Ok(())
     }
 
-    fn reflux(&self, h: f64, workers: usize) -> Result<Vec<Transfer>> {
-        let mut elapsed = Sum::default();
-        for sample in &self.samples {
-            elapsed.add(sample.h);
-        }
-        if self.samples.is_empty()
-            || (elapsed.value() - h).abs() > 8. * f64::EPSILON * h
-            || !elapsed.value().is_finite()
+    fn reflux(&self, h: f64, workers: usize, transfers: &mut [Transfer]) -> Result<()> {
+        let elapsed = self.elapsed.value();
+        if self.charges.is_empty()
+            || (elapsed - h).abs() > 8. * f64::EPSILON * h
+            || !elapsed.is_finite()
+            || transfers.len() != self.gamma
             || self.slow_mean.len() != self.gamma
             || self.delta_q.len() != self.gamma
         {
             return Err(error("incomplete CCC window"));
         }
-        let mut transfers: Vec<_> = (0..self.gamma).map(|_| Transfer::default()).collect();
         // Parallelize over interface rows only. The compensated sum within a
         // row always follows the integrator's sample order.
         linear::parallel_indexed_jobs(transfers.iter_mut(), workers.min(self.gamma), |j, row| {
             let mut flux = Sum::default();
             flux.add(self.delta_q[j]);
             row.volume = self.delta_q[j].abs();
-            for point in &self.samples {
-                let q = point.weight * point.h * point.current[j];
+            for &q in self.charges[j..].iter().step_by(self.gamma) {
                 flux.add(q);
                 row.volume += q.abs();
             }
@@ -193,8 +198,7 @@ impl FastWindow {
                 return Err(error("unresolvable CCC charge correction"));
             }
             Ok(())
-        })?;
-        Ok(transfers)
+        })
     }
 }
 
@@ -219,24 +223,33 @@ pub struct SlowWindow {
     pub lte: f64,
 }
 
+#[derive(Default)]
+struct SchurWork {
+    rhs: Vec<f64>,
+    correction: Vec<f64>,
+    dense: linear::DenseScratch,
+}
+
 impl SlowWindow {
-    fn schur_error(&self, h: f64, slow: usize, flux: &[Transfer]) -> Result<Vec<f64>> {
+    fn schur_error(
+        &mut self,
+        h: f64,
+        slow: usize,
+        flux: &[Transfer],
+        work: &mut SchurWork,
+    ) -> Result<()> {
         if !valid_matrix(&self.c, slow) || !valid_matrix(&self.g, slow) {
             return Err(error("invalid CCC charge or flow Jacobian"));
         }
-        let mut a = self.c.clone();
-        let mut rhs = vec![0.; slow];
-        for i in 0..slow {
-            for &(j, v) in self.g.row(i) {
-                a.add(i, j, h * v);
-            }
-        }
-        for (q, row) in rhs.iter_mut().zip(flux) {
-            *q = row.correction;
-        }
+        // The slow callback is finished with C. Assemble C + hG in place.
+        let a = &mut self.c;
+        a.add_scaled(&self.g, h);
+        work.rhs.clear();
+        work.rhs.extend(flux.iter().map(|row| row.correction));
+        work.rhs.resize(slow, 0.);
         // Solving the full slow system with zero interior RHS and restricting
         // to Gamma applies the inverse Schur complement, including fill-in.
-        if !valid_matrix(&a, slow) {
+        if !valid_matrix(a, slow) {
             return Err(error("nonfinite CCC Schur system"));
         }
         // A nonsingular bordered system alone does not prove that the
@@ -253,9 +266,14 @@ impl SlowWindow {
             }
             Factorization::new(&interior, &Backend::Auto)?;
         }
-        let (mut correction, _) = linear::solve(&a, &rhs, &Backend::Auto)?;
-        correction.truncate(flux.len());
-        Ok(correction)
+        let mut factor =
+            Factorization::with_dense_scratch(a, &Backend::Auto, 1, true, &mut work.dense)?;
+        work.correction = factor
+            .solve_into(a, &work.rhs, std::mem::take(&mut work.correction))?
+            .0;
+        work.correction.truncate(boundary);
+        work.dense.recycle(factor);
+        Ok(())
     }
 }
 
@@ -297,6 +315,17 @@ pub struct MultiRate {
     order: u8,
     workers: usize,
     cooldown: u8,
+    window: FastWindow,
+    flux: Vec<Transfer>,
+    solved: SlowWindow,
+    spare: Vec<Vec<f64>>,
+    work: SchurWork,
+}
+
+// Callbacks can resize public vectors, even on an unsuccessful attempt.
+fn reset_output(v: &mut Vec<f64>, n: usize) {
+    v.clear();
+    v.resize(n, f64::NAN);
 }
 
 impl Circuit {
@@ -393,6 +422,17 @@ impl Circuit {
             order: 1,
             workers: 1,
             cooldown: 0,
+            window: FastWindow::default(),
+            flux: (0..gamma).map(|_| Transfer::default()).collect(),
+            solved: SlowWindow {
+                c: Matrix::new(0),
+                g: Matrix::new(0),
+                received: Vec::new(),
+                boundary: Vec::new(),
+                lte: f64::NAN,
+            },
+            spare: Vec::new(),
+            work: SchurWork::default(),
         })
     }
 }
@@ -431,7 +471,7 @@ impl MultiRate {
     }
 
     fn attempt<S>(
-        &self,
+        &mut self,
         state: &mut S,
         a: &Matrix,
         report: &mut StepReport,
@@ -448,28 +488,39 @@ impl MultiRate {
         if norm > 0.1 {
             return Err(Rejection::Coupling);
         }
-        let mut window = FastWindow {
-            delta_q: vec![f64::NAN; self.gamma],
-            slow_mean: vec![f64::NAN; self.gamma],
-            samples: vec![],
-            gamma: self.gamma,
-        };
-        fast(state, &mut window).map_err(|_| Rejection::Fast)?;
-        let flux = window
-            .reflux(h, self.workers)
+        let window = &mut self.window;
+        window.gamma = self.gamma;
+        reset_output(&mut window.delta_q, self.gamma);
+        reset_output(&mut window.slow_mean, self.gamma);
+        window.elapsed = Sum::default();
+        window.charges.clear();
+        window.predicted.clear();
+        fast(state, window).map_err(|_| Rejection::Fast)?;
+        let flux = &mut self.flux;
+        window
+            .reflux(h, self.workers, flux)
             .map_err(|_| Rejection::Charge)?;
-        let rhs: Vec<_> = flux.iter().map(|q| q.rhs).collect();
-        let mut solved = SlowWindow {
-            c: Matrix::new(self.slow),
-            g: Matrix::new(self.slow),
-            received: vec![f64::NAN; self.gamma],
-            boundary: vec![vec![f64::NAN; self.gamma]; window.samples.len()],
-            lte: f64::NAN,
-        };
+        let samples = window.charges.len() / self.gamma;
+        let solved = &mut self.solved;
+        solved.c = Matrix::new(self.slow);
+        solved.g = Matrix::new(self.slow);
+        solved.lte = f64::NAN;
+        reset_output(&mut solved.received, self.gamma);
+        if solved.boundary.len() > samples {
+            self.spare.extend(solved.boundary.drain(samples..));
+        }
+        solved
+            .boundary
+            .resize_with(samples, || self.spare.pop().unwrap_or_default());
+        for row in &mut solved.boundary {
+            reset_output(row, self.gamma);
+        }
+        self.work.rhs.clear();
+        self.work.rhs.extend(flux.iter().map(|q| q.rhs));
         // The slow solver sees the *integrated* RHS including delta Q, once.
-        slow(state, &rhs, &mut solved).map_err(|_| Rejection::Slow)?;
+        slow(state, &self.work.rhs, solved).map_err(|_| Rejection::Slow)?;
         if solved.received.len() != self.gamma
-            || solved.boundary.len() != window.samples.len()
+            || solved.boundary.len() != samples
             || solved
                 .boundary
                 .iter()
@@ -477,9 +528,10 @@ impl MultiRate {
         {
             return Err(Rejection::Slow);
         }
-        let dv = solved
-            .schur_error(h, self.slow, &flux)
+        solved
+            .schur_error(h, self.slow, flux, &mut self.work)
             .map_err(|_| Rejection::Schur)?;
+        let dv = &self.work.correction;
         let end = solved.boundary.last().unwrap();
         let mut charge_ok = true;
         let mut voltage_ok = true;
@@ -496,8 +548,9 @@ impl MultiRate {
             report.limit = report.limit.max(budget);
             report.e_gamma = report.e_gamma.max(dv[j].abs());
             voltage_ok &= dv[j].abs() <= budget;
-            for (sample, actual) in window.samples.iter().zip(&solved.boundary) {
-                let e = (sample.predicted[j] - actual[j]).abs();
+            let predictions = window.predicted[j..].iter().step_by(self.gamma);
+            for (&predicted, actual) in predictions.zip(&solved.boundary) {
+                let e = (predicted - actual[j]).abs();
                 report.prediction_error = report.prediction_error.max(e);
                 prediction_ok &= e <= budget;
             }
@@ -631,18 +684,22 @@ mod tests {
             boundary: vec![],
             lte: 0.,
         };
-        let dv = slow.schur_error(
+        let mut work = SchurWork::default();
+        slow.schur_error(
             0.5,
             2,
             &[Transfer {
                 correction: 3.,
                 ..Default::default()
             }],
+            &mut work,
         )?;
-        assert_eq!(dv, [2.]);
+        assert_eq!(work.correction, [2.]);
         slow.c = matrix(&[&[0., 1.], &[1., 0.]]);
         slow.g = Matrix::new(2);
-        assert!(slow.schur_error(0.5, 2, &[Transfer::default()]).is_err());
+        assert!(slow
+            .schur_error(0.5, 2, &[Transfer::default()], &mut work)
+            .is_err());
         Ok(())
     }
 

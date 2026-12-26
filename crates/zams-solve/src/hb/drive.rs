@@ -42,7 +42,8 @@ fn pulse_harmonic(p: &PulseWaveform, h: usize) -> Z {
             (PI * cycles).sin() / (PI * cycles)
         }
     };
-    let (rise, fall) = (sinc(p.rise), sinc(p.fall));
+    let rise = sinc(p.rise);
+    let fall = if p.rise == p.fall { rise } else { sinc(p.fall) };
     let separation = h * duty(p);
     let (s, c) = (PI * separation).sin_cos();
     let s = if separation == separation.round() {
@@ -69,6 +70,15 @@ impl Source {
     }
 }
 
+fn pwl_kernel(x: f64) -> (f64, f64) {
+    if x.abs() < 1e-4 {
+        (1. - x * x / 6., x * (x * x / 30. - 1. / 3.))
+    } else {
+        let sinc = x.sin() / x;
+        (sinc, (x.cos() - sinc) / x)
+    }
+}
+
 // Integral over each affine segment in coordinates centered at its midpoint.
 // The constant and linear terms transform to sinc and i*sinc' respectively.
 // Zero-width steps have zero area, including at the periodic seam.
@@ -78,24 +88,27 @@ fn pwl_term(w: &crate::RepeatingPwl, cycles: usize, k: usize) -> Z {
     }
     let h = (k / cycles) as f64;
     let mut sum = ComplexSum::default();
+    // Sampled waveforms often have long runs of identical widths. Only
+    // reuse the kernel for an exact match, keeping every midpoint phase.
+    let mut width = 0.;
+    let mut kernel = (0., 0.);
     for pair in w.points[w.repeat..].windows(2) {
         let [(t, a), (u, b)] = [pair[0], pair[1]];
         let dt = (u - t) / w.period;
         if dt == 0. {
             continue;
         }
-        let x = PI * h * dt;
-        let (sinc, deriv) = if x.abs() < 1e-4 {
-            (1. - x * x / 6., x * (x * x / 30. - 1. / 3.))
+        if dt != width {
+            width = dt;
+            kernel = pwl_kernel(PI * h * dt);
+        }
+        let (sinc, deriv) = kernel;
+        let rotation = if k == 0 {
+            Z::new(1., -0.)
         } else {
-            let sinc = x.sin() / x;
-            (sinc, (x.cos() - sinc) / x)
-        };
-        sum.add(
             phase(-TAU * h * (t / w.period + 0.5 * dt))
-                * Z::new((a + b) * sinc, (b - a) * deriv)
-                * (0.5 * dt),
-        );
+        };
+        sum.add(rotation * Z::new((a + b) * sinc, (b - a) * deriv) * (0.5 * dt));
     }
     sum.value()
 }
@@ -104,7 +117,7 @@ impl Circuit {
     /// Parseval's identity gives the relative RMS of *all* omitted drive
     /// harmonics, including those between very narrow pulse edges.
     pub fn check_channel_drive(&self, f0: f64, k: usize) -> Result<f64> {
-        super::collocation_size(k)?;
+        super::driven_grid(self.core.has_behavioral_sources, f0, k, 1)?;
         let mut worst = 0_f64;
         for (_, _, source) in &self.core.sources {
             let (power, kept) = match source {
@@ -177,6 +190,15 @@ impl Circuit {
         frequencies: [f64; N],
         orders: [usize; N],
     ) -> Result<(Vec<f64>, [Spectrum; N])> {
+        if N == 0 || orders.contains(&0) {
+            return Err(
+                HbInputDiagnostic::InvalidHarmonics.error("HB drive requires positive orders")
+            );
+        }
+        if frequencies.iter().any(|&f| !f.is_finite() || f <= 0.) {
+            return Err(HbInputDiagnostic::InvalidFrequency
+                .error("HB drive requires finite positive frequencies"));
+        }
         self.hb_validate_devices()?;
         if self.core.sources.is_empty() {
             return Err(HbInputDiagnostic::EmptyExcitation.error(
@@ -301,16 +323,23 @@ impl Circuit {
                 }
             }
         }
+        let mut finite = true;
+        let mut excited = false;
+        let mut coefficient = |sum: ComplexSum| {
+            let z = sum.value();
+            finite &= z.is_finite();
+            excited |= z != Z::default();
+            z
+        };
         let drives = drives.map(|axis| -> Spectrum {
             axis.into_iter()
-                .map(|block| block.into_iter().map(ComplexSum::value).collect())
+                .map(|block| block.into_iter().map(&mut coefficient).collect())
                 .collect()
         });
-        let mut coefficients = drives.iter().flatten().flatten();
-        if coefficients.clone().any(|z| !z.is_finite()) {
+        if !finite {
             return Err(error("non-finite harmonic drive"));
         }
-        if coefficients.all(|z| *z == Z::default()) {
+        if !excited {
             return Err(HbInputDiagnostic::EmptyExcitation.error(
                 "driven harmonic balance requires nonzero forcing from a SIN or PULSE source (use autonomous HB for unforced circuits)",
             ));

@@ -7,6 +7,8 @@ crates/zams-cli/examples/README.md
 crates/zams-cli/examples/characterization.md
 docs/analyses.md
 docs/benchmarks.md
+docs/benchmarks-034-037.md
+docs/benchmarks-038-041.md
 docs/cli.md
 docs/contract-v1.md
 docs/cosim-checks.md

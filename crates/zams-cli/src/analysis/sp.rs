@@ -286,6 +286,9 @@ fn scattering(deck: &LoadedDeck, grid: &[f64], workers: usize) -> Result<Vec<Por
                     .collect::<Vec<_>>()
             })
             .map_err(crate::outcome::execution)?;
+        if column.len() != points.len() {
+            return Err("incomplete SP frequency sweep".into());
+        }
         for (point, column) in points.iter_mut().zip(column) {
             for (row, s) in point.s.iter_mut().zip(column) {
                 if !s.is_finite() {
@@ -368,6 +371,9 @@ pub(super) fn run(
     } else {
         (scattering(deck, &grid, workers)?, Vec::new())
     };
+    if points.len() != grid.len() {
+        return Err("incomplete SP frequency sweep".into());
+    }
     let mut columns = vec!["frequency_hz".to_owned()];
     for i in 1..=n {
         for j in 1..=n {
@@ -426,6 +432,10 @@ pub(super) fn run(
                 let z = (top + bottom * out) * 0.5;
                 row.extend([z.re, z.im]);
             }
+        }
+        // Only the derived noise and stability metrics can be undefined.
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err(format!("non-finite SP response at {} Hz", point.frequency_hz).into());
         }
         if report_noise {
             row.extend(noise(point, first.z0, margins[index][0]));

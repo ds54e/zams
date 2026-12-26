@@ -68,6 +68,235 @@ fn fields(s: &str) -> Result<Vec<&str>> {
     crate::front::grouped_fields(s, true)
 }
 
+// On a switch out of SPICE, a '//' or ';' inside a header comment can
+// truncate the line before '*/'. Strip complete comments before either
+// language reads the header. Keep physical line numbers for diagnostics.
+fn switch_headers(src: &str) -> Option<String> {
+    if !src.contains("/*") {
+        return None;
+    }
+    let mut lines: Option<Vec<_>> = None;
+    let mut block = None;
+    for (i, raw) in src.lines().enumerate() {
+        let commented = block.is_some();
+        if !commented && (!raw.contains("/*") || raw.trim_start().starts_with('*')) {
+            continue;
+        }
+        let header = SpiceTemplate::spectre_line(raw, &mut block, i + 1);
+        if !commented && block.is_none() && split(raw).0 == "simulator" && header != raw.trim() {
+            let original = || src.lines().map(std::borrow::Cow::Borrowed).collect();
+            lines.get_or_insert_with(original)[i] = header;
+        }
+    }
+    lines.map(|v| v.join("\n"))
+}
+
+// A block can start after the model type or on the next logical line.
+// Braces inside ordinary parameter values belong to the expression parser.
+fn bin_header(text: &str) -> Option<(&str, &str, Option<&str>)> {
+    let ("model", args) = split(text) else {
+        return None;
+    };
+    let (name, tail) = split(args);
+    let (head, body) = tail
+        .split_once('{')
+        .map_or((tail, None), |(h, b)| (h.trim_end(), Some(b)));
+    let (kind, common) = split(head);
+    if kind.is_empty() || kind.contains('=') {
+        return None;
+    }
+    if !common.is_empty() && !matches!(fields(common).ok()?.as_slice(), ["type", "=", "n" | "p"]) {
+        return None;
+    }
+    Some((name, head, body))
+}
+
+// Both the selected deck and compat's inventory need whole declarations.
+// The returned offsets map section and control ranges to the expanded deck.
+fn expand_bins<T>(
+    lines: &mut Vec<T>,
+    native: impl Fn(&T) -> Option<(&str, &SourceLine)>,
+    model: impl Fn(String, SourceLine) -> T,
+) -> Result<Vec<usize>> {
+    if !lines.iter().any(|l| {
+        native(l)
+            .is_some_and(|(s, _)| s.starts_with('{') || (s.starts_with("model") && s.contains('{')))
+    }) {
+        return Ok(Vec::new());
+    }
+    let mut offsets = Vec::with_capacity(lines.len() + 1);
+    let mut source = std::mem::take(lines).into_iter().peekable();
+    while let Some(line) = source.next() {
+        offsets.push(lines.len());
+        let Some(((name, head, body), opening)) =
+            native(&line).and_then(|(s, at)| Some((bin_header(s)?, at)))
+        else {
+            lines.push(line);
+            continue;
+        };
+        let separate = source.next_if(|next| {
+            body.is_none()
+                && native(next).is_some_and(|(s, at)| s.starts_with('{') && at.file == opening.file)
+        });
+        if separate.is_some() {
+            offsets.push(lines.len());
+        }
+        let Some(body) = body.or_else(|| native(separate.as_ref()?)?.0.strip_prefix('{')) else {
+            lines.push(line);
+            continue;
+        };
+        let (kind, common) = split(head);
+        let mut bins = Vec::<(String, SourceLine, String)>::new();
+        let mut labels = BTreeSet::new();
+        let mut ternary = 0usize;
+        let mut row = |text: &str, at: &SourceLine| -> Result<bool> {
+            // A final '}' can also close a grouped value such as wmax={2*w}.
+            let closing = text.strip_suffix('}').and_then(|s| fields(s).ok());
+            let closed = closing.is_some();
+            let words = match closing {
+                Some(words) => words,
+                None => fields(text)
+                    .map_err(|e| format!("{at}: invalid model brace or expression: {e}"))?,
+            };
+            let mut words = words.into_iter().peekable();
+            while let Some(mut word) = words.next() {
+                let (id, tail) = word.split_at(word.bytes().take_while(u8::is_ascii_digit).count());
+                let label = if ternary != 0 || id.is_empty() {
+                    None
+                } else if tail.is_empty() {
+                    words.next_if(|w| w.starts_with(':')).map(|w| &w[1..])
+                } else {
+                    tail.strip_prefix(':')
+                };
+                if let Some(rest) = label {
+                    if !labels.insert(id.to_owned()) {
+                        return Err(format!("{at}: duplicate model bin {name}.{id}").into());
+                    }
+                    bins.push((id.into(), at.clone(), common.into()));
+                    word = rest;
+                }
+                // fields() balances each word, so only top-level operators can span words.
+                let (mut depth, mut quote) = (0usize, None);
+                for c in word.chars() {
+                    match c {
+                        _ if quote == Some(c) => quote = None,
+                        _ if quote.is_some() => continue,
+                        '"' | '\'' => quote = Some(c),
+                        '(' | '[' | '{' => depth += 1,
+                        ')' | ']' | '}' => depth -= 1,
+                        '?' if depth == 0 => ternary += 1,
+                        ':' if depth == 0 => ternary = ternary.saturating_sub(1),
+                        _ => (),
+                    }
+                }
+                let Some((_, _, params)) = bins.last_mut() else {
+                    return Err(format!("{at}: expected numbered bin in model {name}").into());
+                };
+                params.push(' ');
+                params.push_str(word);
+            }
+            Ok(closed)
+        };
+        let first = separate
+            .as_ref()
+            .and_then(&native)
+            .map_or(opening, |(_, at)| at);
+        let mut closed = row(body, first)?;
+        while !closed {
+            let next = source.next();
+            let Some((text, origin)) = next
+                .as_ref()
+                .and_then(&native)
+                .filter(|(_, at)| at.file == opening.file)
+            else {
+                return Err(format!("{opening}: unclosed model {name} block").into());
+            };
+            offsets.push(lines.len());
+            closed = row(text, origin)?;
+        }
+        if bins.is_empty() {
+            return Err(format!("{opening}: empty model {name} block").into());
+        }
+        for (id, origin, params) in bins {
+            let values = fields(&params)
+                .and_then(|w| parameters::assignments(&w))
+                .map_err(|e| located(Some(&origin), e))?;
+            for key in crate::front::BIN_BOUNDS {
+                if !values.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                    return Err(format!("{origin}: missing {key} on model bin {name}.{id}").into());
+                }
+            }
+            let mut text = format!("model {name}.{id} {kind}");
+            for (key, value) in values {
+                use std::fmt::Write;
+                // Keep a spaced expression or conditional as one SPICE operand.
+                if value.contains([' ', '?']) && !value.starts_with(['"', '\'']) {
+                    write!(text, " {key}=({value})")?;
+                } else {
+                    write!(text, " {key}={value}")?;
+                }
+            }
+            lines.push(model(text, origin));
+        }
+    }
+    offsets.push(lines.len());
+    Ok(offsets)
+}
+
+fn expand_models(lines: &mut Vec<input::Line>) -> Result<Vec<usize>> {
+    expand_bins(
+        lines,
+        |l| (!l.spice).then_some((&l.text, &l.origin)),
+        |text, origin| input::Line {
+            spice: false,
+            ..input::Line::directive(text, origin)
+        },
+    )
+}
+
+// Check the selected hierarchy before unused cells, analyses or alter epochs
+// can be filtered out. A language switch need not coincide with a boundary.
+fn validate_cells(lines: &[input::Line]) -> Result<()> {
+    let mut stack = Vec::new();
+    let mut scope = sweep::ScopeDepth::default();
+    for line in lines {
+        let in_block = scope.in_block();
+        scope.top_level(line);
+        if in_block {
+            continue;
+        }
+        let (cmd, args) = split(&line.text);
+        let at = &line.origin;
+        if line.opens_cell() {
+            let name = crate::front::subckt_name(args);
+            if name.is_empty() || name.contains('=') {
+                return Err(format!("{at}: missing subckt name").into());
+            }
+            stack.push((name, at, line.spice));
+        } else if line.closes_cell() {
+            let Some((name, opening, spice)) = stack.pop() else {
+                return Err(format!("{at}: unmatched {cmd}").into());
+            };
+            // Pure SPICE boundaries already have their own compatibility rules.
+            let matches = if line.spice {
+                spice || args.eq_ignore_ascii_case(name)
+            } else {
+                args == name
+            };
+            if !args.is_empty() && !matches {
+                return Err(format!("{at}: expected ends {name} (opened at {opening})").into());
+            }
+        } else if !line.spice && cmd == "ahdl_include" && !args.starts_with('(') {
+            return Err(format!("{at}: unsupported Spectre ahdl_include {args}").into());
+        }
+    }
+    // Let a still-open table or sweep diagnose its own missing close first.
+    if let Some((name, opening, _)) = stack.last().filter(|_| !scope.in_block()) {
+        return Err(format!("{opening}: missing ends {name}").into());
+    }
+    Ok(())
+}
+
 // Check masters even when the structural reader never selects the statement.
 pub(crate) fn check_master(text: &str, declared: impl Fn(&str) -> bool) -> Result<()> {
     let (cmd, args) = split(text);
@@ -111,12 +340,14 @@ pub(crate) fn check_master(text: &str, declared: impl Fn(&str) -> bool) -> Resul
 // Lower embedded SPICE before handing the mixed hierarchy to the solver.
 // Keep native metadata and the physical origin of every expanded vector.
 fn lower_spice(lines: &mut Vec<input::Line>, inputs: &mut BTreeSet<PathBuf>) -> Result<bool> {
+    // Structural replays and deferred cell-local includes read fresh cards.
+    let mut changed = !expand_models(lines)?.is_empty();
+    validate_cells(lines)?;
     let ac = lines.iter().find_map(|line| {
         let (cmd, args) = split(&line.text);
         (line.spice && cmd.eq_ignore_ascii_case(".ac")).then(|| args.to_owned())
     });
     let mut expanded = vec![];
-    let mut changed = false;
     for (index, line) in lines.iter_mut().enumerate().filter(|(_, l)| l.spice) {
         if !line.text.starts_with(['.', 'v', 'V', 'i', 'I']) {
             continue;
@@ -153,11 +384,24 @@ fn is_parameters(text: &str) -> bool {
     text.split(|c: char| c.is_whitespace() || c == '(').next() == Some("parameters")
 }
 
+// Validation and lowering must agree when "options" is a name on another card.
+fn option_args<'a>(cmd: &str, args: &'a str) -> Option<&'a str> {
+    let ("options", tail) = split(args) else {
+        return None;
+    };
+    (!tail.starts_with('=') && !matches!(cmd, "subckt" | "ends" | "model" | "save" | "global"))
+        .then_some(tail)
+}
+
 fn temperature_option(args: &str, key: &str) -> Result<Option<String>> {
     let ("options", params) = split(args) else {
         return Ok(None);
     };
-    front::Params::read(&fields(params)?)?
+    let words = fields(params)?;
+    if !matches!(parameter_fields(&words)?.as_ref(), [_, "=", ..]) {
+        return Ok(None);
+    }
+    front::Params::read(&words)?
         .0
         .remove(key)
         .map(|s| front::expression(&s))
@@ -477,6 +721,8 @@ impl Template {
         }
         // A plain SPICE deck may contain arbitrary simulator and function
         // text after .end. Only expand functions for mixed-language input.
+        let headers = switch_headers(src);
+        let src = headers.as_deref().unwrap_or(src);
         let expanded = crate::front::mixed_functions(src, path)?;
         cards.mixed_functions = expanded.is_some();
         let src = expanded.as_deref().unwrap_or(src);
@@ -489,9 +735,40 @@ impl Template {
             cards.preloaded.campaign.as_deref(),
             cards.invocation.sequential || cards.invocation.command == Some("compat"),
         )?;
+        sampling::prepare_widths(
+            &mut flat.lines,
+            cards.analysis.as_deref() == Some("dcmatch"),
+        )?;
+        let offsets = expand_models(&mut flat.lines)?;
+        if !offsets.is_empty() {
+            flat.translated = true;
+            for span in flat
+                .sections
+                .iter_mut()
+                .map(|s| &mut s.span)
+                .chain(&mut flat.control_blocks)
+            {
+                *span = offsets[span.start]..offsets[span.end];
+            }
+        }
+        let has_alters = flat.lines.iter().any(alter::is_alter);
+        if has_alters || cards.invocation.sequential {
+            validate_cells(&flat.lines)?;
+        }
         cards.control.present = flat.control.present;
         if let Some(inventory) = flat.conditions.inventory.take() {
             cards.original_cards = inventory;
+            expand_bins(
+                &mut cards.original_cards,
+                |card| (!card.spice).then_some((&card.line.text, card.line.source.as_ref()?)),
+                |text, origin| crate::compat::Card {
+                    spice: false,
+                    line: SpiceLine {
+                        text,
+                        source: Some(origin),
+                    },
+                },
+            )?;
             if cards.invocation.sequential {
                 // Check syntax independently of branch selection. Values and
                 // device identities still bind in the selected environment.
@@ -527,7 +804,6 @@ impl Template {
         } else {
             flat.select_control(&runs, 0)?;
         }
-        let has_alters = flat.lines.iter().any(alter::is_alter);
         // Batch needs the analysis kind before lowering sources or selecting
         // sweep rows. Expand overlays once, then bind each declaration in
         // its own environment, just as a single-analysis command would.
@@ -656,8 +932,11 @@ impl Template {
         for line in &mut lines {
             let top = depth.top_level(line);
             let (cmd, args) = split(&line.text);
-            if !line.spice && split(args).0 == "options" {
-                let mut opts = front::Params::read(&fields(split(args).1)?)?.0;
+            if let (false, Some(tail)) = (line.spice, option_args(cmd, args)) {
+                let mut opts = fields(tail)
+                    .and_then(|w| front::Params::read(&w))
+                    .map_err(|e| located(Some(&line.origin), e))?
+                    .0;
                 use crate::cards::vocabulary::*;
                 for key in ["rforce", "pivrel"] {
                     if let Some(v) = opts.remove(key) {
@@ -740,6 +1019,20 @@ impl Template {
         let (rows, mut changed) = sweep::take(&mut lines, wanted, cards.use_waveform())?;
         changed |= saved;
         cards.statistics = statistics::Statistics::take(&mut lines)?.map(std::sync::Arc::new);
+        for line in &lines {
+            if line.spice {
+                continue;
+            }
+            if let Some(left) = line.text.trim_end().strip_suffix('=') {
+                let key = left.split_whitespace().next_back().unwrap_or("");
+                return Err(format!("{}: missing parameter value for {key}", line.origin).into());
+            }
+            if line.text.contains(['{', '}']) {
+                fields(&line.text).map_err(|e| {
+                    format!("{}: invalid Spectre brace or expression: {e}", line.origin)
+                })?;
+            }
+        }
         if let Some(config) = &mut deferred_views {
             config.ground_alias = front::bind_ground_formals(&mut lines)?;
             changed |= config.ground_alias.is_some();
@@ -890,7 +1183,23 @@ impl Template {
         }
         let mut sampling = (conditional || cards.statistics.is_some())
             .then(|| sampling::Layout::new(&lines, dir, conditional, &sources))
-            .transpose()?;
+            .transpose()
+            .map_err(|cause| {
+                // Recover the token or parameter site only on a failed conversion.
+                for line in lines.iter().filter(|l| !l.spice) {
+                    let check = fields(&line.text).and_then(|w| match w.as_slice() {
+                        ["parameters", args @ ..] => sampling::parameters(args),
+                        ["subckt", _, tail @ ..] => sampling::parameters(
+                            crate::front::parameters::split_assignments(tail).1,
+                        ),
+                        _ => Ok(String::new()),
+                    });
+                    if check.is_err_and(|e| e.to_string() == cause.to_string()) {
+                        return located(Some(&line.origin), cause);
+                    }
+                }
+                cause
+            })?;
         if let Some(layout) = &mut sampling {
             layout.hierarchy.campaign = cards.preloaded.campaign.clone();
             if spice_hierarchy || guarded {
@@ -898,6 +1207,11 @@ impl Template {
             }
             layout.hierarchy.swaps = swaps;
             layout.hierarchy.deferred_views = deferred_views;
+        }
+        // Even an unused inline definition needs a primary. Guarded bodies
+        // can have alternative primaries and are checked after selection.
+        if !guarded {
+            input::inline_cells(&mut lines)?;
         }
         if conditional {
             lines = sampling.as_ref().unwrap().expand(
@@ -907,8 +1221,6 @@ impl Template {
                 &mut cards.inputs,
             )?;
             changed = true;
-        } else {
-            input::inline_cells(&mut lines)?;
         }
         if let Some(grid) = &dynamic_grid {
             let temp = grid.shape.axes().iter().any(|(k, _)| k == "temp");
@@ -1410,7 +1722,18 @@ impl Template {
                 let Some(device) = self.bindings.get(&line) else {
                     continue;
                 };
-                let origin = self.origins[line - 1].clone();
+                let origin = self.origins.get(line.saturating_sub(1)).cloned().flatten();
+                let at = |msg: String| located(origin.as_ref(), error(msg));
+                let (model, params) = element
+                    .args
+                    .split_first()
+                    .ok_or_else(|| at(format!("missing operands for {}", element.name)))?;
+                let model_card = || {
+                    metadata
+                        .models
+                        .get(model)
+                        .ok_or_else(|| at(format!("missing model {model} for {}", element.name)))
+                };
                 let scoped = |name: &String| match element.name.rsplit_once('.') {
                     Some((path, _)) => format!("{path}.{name}"),
                     None => name.clone(),
@@ -1434,12 +1757,8 @@ impl Template {
                         .map_err(|e| located(origin.as_ref(), e))?,
                     Device::Mtline => {
                         rf.lines.push(
-                            mtline::bind(
-                                element,
-                                &metadata.models[&element.args[0]],
-                                origin.clone(),
-                            )
-                            .map_err(|e| located(origin.as_ref(), e))?,
+                            mtline::bind(element, model_card()?, origin.clone())
+                                .map_err(|e| located(origin.as_ref(), e))?,
                         );
                         continue;
                     }
@@ -1450,7 +1769,7 @@ impl Template {
                                 .original(line, &element.name)
                                 .unwrap_or_else(|| element.name.clone()),
                             file: file.clone(),
-                            multiplier: match &element.args[1..] {
+                            multiplier: match params {
                                 [] => 1.,
                                 [key, value] if matches!(key.as_str(), "m" | "$mfactor") => {
                                     crate::expr::scalar(value)
@@ -1481,7 +1800,6 @@ impl Template {
                         current,
                         input,
                     } => {
-                        let model = &element.args[0];
                         let (scope, tag) = model.split_at(model.rfind('.').map_or(0, |i| i + 1));
                         let scoped = |s: &String| format!("{scope}{s}");
                         let probe = if *voltage {
@@ -1514,7 +1832,6 @@ impl Template {
                         continue;
                     }
                     Device::Xf { scale, paths } => {
-                        let params = &element.args[1..];
                         let get = |key: &str| {
                             let pair = params
                                 .as_chunks::<2>()
@@ -1541,7 +1858,7 @@ impl Template {
                     }
                     Device::Mos1 => mos::device(
                         element,
-                        &metadata.models[&element.args[0]],
+                        model_card()?,
                         metadata.options.get("gmin").map(String::as_str),
                         scale,
                     )

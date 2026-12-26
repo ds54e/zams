@@ -247,10 +247,27 @@ fn unsupported_sources_and_internal_events_fail_before_emitting_ports() {
 fn plain_sv_and_mixed_checkpoints_keep_the_w1_identity() {
     assert_eq!(
         run_fixture("-s Word ports.sv", "save_state\n"),
-        "state 5a43523320623363643337623136633739343437640a31353639383039623139656461383932\n"
+        "state 5a43523320653435616533623431616264646363340a33346364373139336635633631666332\n"
     );
-    assert_eq!(run_fixture(SV_TOP, "step\nsave_state\n"),
-        "outputs divided=0\nstate 5a43523320653761633936633964396133613365630a445249564520303020300a63343138313138643662323130326666\n");
+    assert_eq!(
+        run_fixture(SV_TOP, "step\nsave_state\n"),
+        "outputs divided=0\nstate 5a43523320333264623965373731613831343765320a\
+         445249564520303020300a35643036313965613333376436333333\n"
+    );
+}
+
+#[test]
+fn celox_017_journals_are_incompatible_even_with_unchanged_sources() {
+    // The same two save_state commands above, recorded with Celox 0.17.0.
+    let sv = "5a43523320623363643337623136633739343437640a31353639383039623139656461383932";
+    let mixed = "5a43523320653761633936633964396133613365630a\
+                 445249564520303020300a63343138313138643662323130326666";
+    for (args, image) in [("-s Word ports.sv", sv), (SV_TOP, mixed)] {
+        let out = invoke_fixture(args, &format!("restore_state {image}\n"));
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("incompatible checkpoint"));
+    }
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Real periodic small-signal operator about a driven HB orbit.
 use super::{pac::conversion_grid, *};
+use std::sync::{Mutex, OnceLock};
 
 pub(super) fn resolution_hint(needed: usize) -> String {
     if needed <= MAX_HARMONICS {
@@ -15,6 +16,9 @@ pub(super) struct Tangent {
     blocks: Blocks,
     check: Vec<Jacobian>,
     shift: f64,
+    // Hot ports and sensitivity readouts solve columns concurrently.
+    // Each solve owns its workspace and runs outside the pool lock.
+    idle: Mutex<Vec<HbGmresScratch>>,
 }
 
 pub(super) fn verification_count(n: usize) -> usize {
@@ -32,15 +36,17 @@ impl Tangent {
 
     pub(super) fn with_order(circuit: &Circuit, orbit: &HarmonicBalance, k: usize) -> Result<Self> {
         let dim = circuit.core.init.len();
-        debug_assert!(k + 1 >= orbit.harmonics.len());
         if let Some(control) = circuit.hb_transient_control {
             return Err(error(format!("HB tangent does not support {control}")));
         }
         circuit.hb_forcing(orbit.frequency_hz, k)?;
-        if orbit
-            .harmonics
-            .iter()
-            .any(|block| block.len() != dim || block.iter().any(|v| !v.is_finite()))
+        if dim == 0
+            || orbit.harmonics.is_empty()
+            || orbit.harmonics.len() > k + 1
+            || orbit
+                .harmonics
+                .iter()
+                .any(|block| block.len() != dim || block.iter().any(|v| !v.is_finite()))
             || orbit.harmonics[0].iter().any(|v| v.im != 0.)
         {
             return Err(error("invalid real HB tangent orbit"));
@@ -64,16 +70,24 @@ impl Tangent {
                 .map(|h| circuit.hb_wave_terms(h as f64 * orbit.frequency_hz))
                 .collect::<Result<_>>()?,
         };
-        let sample = |harmonics: &[Vec<Z>], count| -> Result<Vec<Jacobian>> {
-            let batches = sample_grid(
-                &system.workers,
-                &synthesize(harmonics, count),
-                Vec::new(),
-                |worker, x, batch| {
-                    batch.push(worker.transient_jacobians(0., x)?);
-                    Ok(())
-                },
-            )?;
+        let mut linear = None;
+        let mut sample = |harmonics: &[Vec<Z>], count| -> Result<Vec<Jacobian>> {
+            let states = synthesize(harmonics, count);
+            if !circuit.traits().nonlinear() {
+                if states.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err(error("non-finite HB phase state"));
+                }
+                let stamp = match &linear {
+                    Some(stamp) => stamp,
+                    None => linear.insert(system.workers[0].transient_jacobians(0., &states[0])?),
+                };
+                // Retain every phase in the original ordered mean.
+                return Ok(vec![stamp.clone(); count]);
+            }
+            let batches = sample_grid(&system.workers, &states, Vec::new(), |worker, x, batch| {
+                batch.push(worker.transient_jacobians(0., x)?);
+                Ok(())
+            })?;
             Ok(batches.into_iter().flatten().collect())
         };
         let samples = sample(&orbit.harmonics, n)?;
@@ -92,6 +106,7 @@ impl Tangent {
             blocks,
             check,
             shift,
+            idle: Mutex::default(),
         })
     }
 
@@ -100,13 +115,14 @@ impl Tangent {
     }
 
     pub(super) fn solve(&self, rhs: Spectrum) -> Result<Spectrum> {
-        let mut scratch = HbGmresScratch::default();
+        let mut scratch = self.idle.lock().unwrap().pop().unwrap_or_default();
         scratch.precondition(&self.blocks, rhs);
         scratch.solve(&self.blocks, 1e-10, 32, |direction, grid, result| {
             self.system
                 .product_into(direction, &self.samples, grid, result);
         })?;
-        let x = scratch.matvec.input;
+        let x = std::mem::take(&mut scratch.matvec.input);
+        self.idle.lock().unwrap().push(scratch);
         self.check_tail(&x)?;
         Ok(x)
     }
@@ -122,7 +138,7 @@ impl Tangent {
         };
         precondition(&mut rhs);
         let mut x = Spectrum::new();
-        let mut grid = PhaseGrid::default();
+        let mut scratch = self.idle.lock().unwrap().pop().unwrap_or_default();
         let dx = gmres(&pack(&rhs), 1e-14, 1e-10, |v, out| {
             unpack_into(v, dim, &mut x);
             Self::adjoint_spectrum(
@@ -130,7 +146,7 @@ impl Tangent {
                 &x,
                 &self.samples,
                 None,
-                &mut grid,
+                &mut scratch.matvec.grid,
                 &mut rhs,
             );
             for ((block, weights), terms) in rhs.iter_mut().zip(&x).zip(&self.system.waves) {
@@ -141,6 +157,7 @@ impl Tangent {
             precondition(&mut rhs);
             pack_into(&rhs, out);
         })?;
+        self.idle.lock().unwrap().push(scratch);
         unpack_into(&dx, dim, &mut x);
         self.check_adjoint_tail(&x)?;
         Ok(x)
@@ -323,6 +340,9 @@ fn bisect(lo: f64, hi: f64, f: impl Fn(f64) -> f64) -> f64 {
     }
     for _ in 0..56 {
         let mid = (a + b) * 0.5;
+        if mid == a || mid == b {
+            break;
+        }
         if f(mid).is_sign_positive() == fa.is_sign_positive() {
             a = mid;
         } else {
@@ -411,6 +431,44 @@ fn region_phases(coeff: &[Z], knots: &[f64], phases: &mut Vec<f64>) -> Result<()
     Ok(())
 }
 
+// The dense check exceeds the cached FFT size by one stage. Transform
+// even and odd input bins as two columns, then apply the original final
+// butterflies. Only the real terminal samples are needed.
+fn dense_inverse(bins: &mut [Z]) -> Vec<f64> {
+    const N: usize = 16384;
+    static ROOTS: OnceLock<Vec<Z>> = OnceLock::new();
+    if bins.len() != N || !fft::columns(bins, 2, true) {
+        fft(bins, true);
+        return bins.iter().map(|z| z.re).collect();
+    }
+    let roots = ROOTS.get_or_init(|| {
+        (0..N / 2)
+            .map(|j| phase(TAU * j as f64 / N as f64))
+            .collect()
+    });
+    let mut result = vec![0.; N];
+    let (lo, hi) = result.split_at_mut(N / 2);
+    let (pairs, _) = bins.as_chunks::<2>();
+    for (((a, b), pair), &w) in lo.iter_mut().zip(hi).zip(pairs).zip(roots) {
+        let t = (w * pair[1]).re;
+        *a = pair[0].re + t;
+        *b = pair[0].re - t;
+    }
+    result
+}
+
+#[test]
+fn dense_check_matches_original_butterflies() {
+    let mut bins: Vec<_> = (0..16384)
+        .map(|j| Z::new((j as f64).sin(), -((j % 7) as f64)))
+        .collect();
+    let actual = dense_inverse(&mut bins.clone());
+    fft(&mut bins, true);
+    for (a, z) in actual.iter().zip(bins) {
+        assert_eq!(a.to_bits(), z.re.to_bits());
+    }
+}
+
 pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -> Result<()> {
     let coefficient = |band: &[Z], node: crate::Node| band.get(node.0).copied().unwrap_or_default();
     for dev in &circuit.core.devices {
@@ -461,7 +519,7 @@ pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -
             .map(|h| nodes.iter().map(|&node| coefficient(h, node)).collect())
             .collect();
         let mut stamp = crate::LocalStamp::default();
-        let mut tangent = |x: &[f64]| -> Result<Vec<f64>> {
+        let tangent = |x: &[f64], stamp: &mut crate::LocalStamp| {
             stamp.clear(nodes.len());
             dev.evaluate(
                 &crate::EvalPoint {
@@ -471,17 +529,22 @@ pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -
                     enable_lim: false,
                     tran: true,
                 },
-                &mut stamp,
+                stamp,
             );
-            stamp.validate(nodes.len(), dev.charge_conserving_terminals())?;
-            Ok(stamp.jf.iter().chain(&stamp.jq).copied().collect())
+            stamp.validate(nodes.len(), dev.charge_conserving_terminals())
         };
-        let grid: Vec<_> = synthesize(&harmonics, n)
+        let grid: Vec<Vec<f64>> = synthesize(&harmonics, n)
             .iter()
-            .map(|x| tangent(x))
+            .map(|x| {
+                tangent(x, &mut stamp)?;
+                Ok(stamp.jf.iter().chain(&stamp.jq).copied().collect())
+            })
             .collect::<Result<_>>()?;
+        let mut x = Vec::with_capacity(nodes.len());
+        let mut weights = Vec::with_capacity(n);
         for theta in phases {
-            let mut x: Vec<_> = harmonics[0].iter().map(|z| z.re).collect();
+            x.clear();
+            x.extend(harmonics[0].iter().map(|z| z.re));
             for (h, band) in harmonics.iter().enumerate().skip(1) {
                 let rotation = phase(h as f64 * theta);
                 for (v, z) in x.iter_mut().zip(band) {
@@ -489,17 +552,17 @@ pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -
                 }
             }
             // Cardinal trigonometric interpolation on the odd verification mesh.
-            let weights: Vec<_> = (0..n)
-                .map(|i| {
-                    let half = 0.5 * (theta - TAU * i as f64 / n as f64);
-                    if half.sin().abs() < 8. * f64::EPSILON {
-                        1.
-                    } else {
-                        (n as f64 * half).sin() / (n as f64 * half.sin())
-                    }
-                })
-                .collect();
-            for (j, actual) in tangent(&x)?.into_iter().enumerate() {
+            weights.clear();
+            weights.extend((0..n).map(|i| {
+                let half = 0.5 * (theta - TAU * i as f64 / n as f64);
+                if half.sin().abs() < 8. * f64::EPSILON {
+                    1.
+                } else {
+                    (n as f64 * half).sin() / (n as f64 * half.sin())
+                }
+            }));
+            tangent(&x, &mut stamp)?;
+            for (j, &actual) in stamp.jf.iter().chain(&stamp.jq).enumerate() {
                 let base = grid[0][j];
                 let mut estimate = base;
                 let mut peak = actual.abs();
@@ -529,6 +592,7 @@ pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -
                 ));
             }
             let mut expected = Vec::with_capacity(grid[0].len());
+            let mut bins = Vec::with_capacity(count);
             for (j, &base) in grid[0].iter().enumerate() {
                 if grid.iter().all(|row| row[j] == base) {
                     expected.push((base.abs(), Vec::new()));
@@ -537,16 +601,32 @@ pub(super) fn verify_regions(circuit: &Circuit, spectrum: &[Vec<Z>], n: usize) -
                 // Zero-pad between positive and negative frequencies of the
                 // odd grid to evaluate its trigonometric interpolant by FFT.
                 let peak = grid.iter().map(|row| row[j].abs()).fold(0., f64::max);
-                let mut bins: Vec<_> = grid.iter().map(|row| Z::new(row[j], 0.)).collect();
+                bins.clear();
+                bins.extend(grid.iter().map(|row| Z::new(row[j], 0.)));
                 fft(&mut bins, false);
                 let split = n.div_ceil(2);
                 bins.resize(count, Z::default());
                 bins[split..].rotate_right(count - n);
-                fft(&mut bins, true);
-                expected.push((peak, bins.into_iter().map(|z| z.re).collect()));
+                expected.push((peak, dense_inverse(&mut bins)));
             }
-            for (i, x) in synthesize(&harmonics, count).iter().enumerate() {
-                for (j, actual) in tangent(x)?.into_iter().enumerate() {
+            // Keep one contiguous waveform per terminal instead of
+            // allocating a state and a Jacobian vector per phase.
+            bins.resize(count, Z::default());
+            let mut states = Vec::with_capacity(nodes.len());
+            for j in 0..nodes.len() {
+                bins.fill(Z::default());
+                bins[0] = harmonics[0][j];
+                for (h, band) in harmonics.iter().enumerate().skip(1) {
+                    bins[h] = band[j];
+                    bins[count - h] = band[j].conj();
+                }
+                states.push(dense_inverse(&mut bins));
+            }
+            for i in 0..count {
+                x.clear();
+                x.extend(states.iter().map(|column| column[i]));
+                tangent(&x, &mut stamp)?;
+                for (j, &actual) in stamp.jf.iter().chain(&stamp.jq).enumerate() {
                     let (peak, values) = &expected[j];
                     let estimate = values.get(i).copied().unwrap_or(grid[0][j]);
                     if !estimate.is_finite()

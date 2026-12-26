@@ -4,12 +4,15 @@ use super::*;
 use std::array::from_fn;
 
 // Second-order forward differentiation for the intrinsic charge partition.
-// A fixed-size local Hessian is independent of the circuit and axis count.
+// Each request consumes one row of the Hessian. Carry the selected
+// directional derivative dx = g[axis] and its four partials h. Keep
+// the product rule in row order, including its two separate cross terms.
 #[derive(Clone, Copy, Default)]
 struct Jet {
     v: f64,
+    dx: f64,
     g: [f64; 4],
-    h: [[f64; 4]; 4],
+    h: [f64; 4],
 }
 impl Jet {
     fn constant(v: f64) -> Self {
@@ -21,8 +24,9 @@ impl Jet {
     fn map(self, v: f64, d: f64, dd: f64) -> Self {
         Self {
             v,
+            dx: self.dx * d,
             g: self.g.map(|x| x * d),
-            h: from_fn(|i| from_fn(|j| self.h[i][j] * d + self.g[i] * self.g[j] * dd)),
+            h: from_fn(|j| self.h[j] * d + self.dx * self.g[j] * dd),
         }
     }
     fn inv(self) -> Self {
@@ -50,8 +54,9 @@ impl std::ops::Add for Jet {
     fn add(self, r: Self) -> Self {
         Self {
             v: self.v + r.v,
+            dx: self.dx + r.dx,
             g: from_fn(|i| self.g[i] + r.g[i]),
-            h: from_fn(|i| from_fn(|j| self.h[i][j] + r.h[i][j])),
+            h: from_fn(|i| self.h[i] + r.h[i]),
         }
     }
 }
@@ -67,20 +72,15 @@ impl std::ops::Mul for Jet {
     fn mul(self, r: Self) -> Self {
         Self {
             v: self.v * r.v,
+            dx: self.dx * r.v + self.v * r.dx,
             g: from_fn(|i| self.g[i] * r.v + self.v * r.g[i]),
-            h: from_fn(|i| {
-                from_fn(|j| {
-                    self.h[i][j] * r.v
-                        + self.v * r.h[i][j]
-                        + self.g[i] * r.g[j]
-                        + self.g[j] * r.g[i]
-                })
-            }),
+            h: from_fn(|j| self.h[j] * r.v + self.v * r.h[j] + self.dx * r.g[j] + self.g[j] * r.dx),
         }
     }
 }
 
 struct Channel {
+    axis: usize,
     d: usize,
     s: usize,
     u: Jet,
@@ -91,10 +91,13 @@ struct Channel {
 
 impl Mos1 {
     pub(crate) fn check_ac_bias(&self, x: &[f64]) -> crate::Result<()> {
-        let ch = self.small_signal(x);
+        let ch = self.small_signal(x, 0);
         let Channel {
             d, s, u, v, vds, ..
         } = ch;
+        if !u.v.is_finite() || !v.v.is_finite() || !vds.v.is_finite() {
+            return Err(crate::error("non-finite MOS1 small-signal bias"));
+        }
         // Allow for rounding in the terminal differences and body correction.
         let tol = 8. * f64::EPSILON * u.v.abs().max(vds.v).max(1.);
         let tied = self.terminals[d] == self.terminals[s];
@@ -172,7 +175,7 @@ impl Mos1 {
         Ok(())
     }
 
-    fn small_signal(&self, x: &[f64]) -> Channel {
+    fn small_signal(&self, x: &[f64], axis: usize) -> Channel {
         let sign = self.sign();
         let (d, s) = if sign * (x[0] - x[2]) < 0. {
             (2, 0)
@@ -182,6 +185,7 @@ impl Mos1 {
         let x: [Jet; 4] = from_fn(|i| {
             let mut z = Jet::constant(x[i]);
             z.g[i] = 1.;
+            z.dx = z.g[axis];
             z
         });
         let overdrive = |i: usize| {
@@ -204,6 +208,7 @@ impl Mos1 {
             Jet::default()
         };
         Channel {
+            axis,
             d,
             s,
             u,
@@ -220,6 +225,7 @@ impl Mos1 {
             z.v = self.sign() * (x[1] - x[3]) - self.vth;
             z.g[s] = 0.;
             z.g[3] = -self.sign();
+            z.dx = z.g[ch.axis];
             z
         } else {
             let diff = u - v;
@@ -269,7 +275,7 @@ impl Mos1 {
     /// Derivative of the local F, G and C stamps with respect to signed VTO,
     /// KP or channel length modulation at fixed terminal voltages.
     pub(crate) fn process_stamp(&self, x: &[f64], axis: &str, out: &mut LocalStamp) {
-        let ch = self.small_signal(x);
+        let ch = self.small_signal(x, 1);
         let Channel {
             d,
             s,
@@ -279,14 +285,14 @@ impl Mos1 {
             ..
         } = ch;
         let sign = self.sign();
-        out.clear(4);
         if axis == "vth0" {
-            self.ac_partial(x, 1, out);
+            self.stamp_partial(x, &ch, out);
             out.scale(-1.);
             out.f[d] = -sign * self.multiplier * current.g[1];
             out.f[s] = -out.f[d];
             return;
         }
+        out.clear(4);
         if u.v <= 0. {
             return;
         }
@@ -307,37 +313,37 @@ impl Mos1 {
     }
 
     pub(super) fn ac_partial(&self, x: &[f64], axis: usize, out: &mut LocalStamp) {
-        let ch = self.small_signal(x);
+        self.stamp_partial(x, &self.small_signal(x, axis), out);
+    }
+
+    fn stamp_partial(&self, x: &[f64], ch: &Channel, out: &mut LocalStamp) {
         let Channel {
+            axis,
             d,
             s,
             u,
             vds,
             current,
             ..
-        } = ch;
+        } = *ch;
         let sign = self.sign();
-        out.clear(4);
+        let mut jf = [0.; 16];
+        let mut jq = [0.; 16];
         for j in 0..4 {
-            out.jf[4 * d + j] = sign * current.h[axis][j];
-            out.jf[4 * s + j] = -out.jf[4 * d + j];
+            jf[4 * d + j] = sign * current.h[j];
+            jf[4 * s + j] = -jf[4 * d + j];
         }
         if self.cox != 0. {
             let c = sign * self.cox * self.w * self.l;
             if self.ac_charge_integrable() {
-                for (i, q) in self.intrinsic_charge(&ch, x).iter().enumerate() {
+                for (i, q) in self.intrinsic_charge(ch, x).iter().enumerate() {
                     for j in 0..4 {
-                        out.jq[4 * i + j] = c * q.h[axis][j];
+                        jq[4 * i + j] = c * q.h[j];
                     }
                 }
             } else {
                 for (i, (_, a, b)) in [d, s, 3].into_iter().zip(self.meyer_partition(u.v, vds.v)) {
-                    pair(
-                        &mut out.jq,
-                        1,
-                        i,
-                        sign * c * (a * u.g[axis] + b * vds.g[axis]),
-                    );
+                    pair(&mut jq, 1, i, sign * c * (a * u.dx + b * vds.dx));
                 }
             }
         }
@@ -349,15 +355,19 @@ impl Mos1 {
             }
             let v = sign * (x[3] - x[i]);
             if v > -3. * vt {
-                pair(&mut out.jf, i, 3, dv * diode_tangent(v, isat, vt).2 / vt);
+                pair(&mut jf, i, 3, dv * diode_tangent(v, isat, vt).2 / vt);
             }
             if self.cj != 0. {
                 let at = v.min(0.5 * self.pb);
                 let cap = depletion(at, self.cj, self.mj, self.pb, 0.5).1;
-                pair(&mut out.jq, i, 3, dv * cap * self.mj / (self.pb - at));
+                pair(&mut jq, i, 3, dv * cap * self.mj / (self.pb - at));
             }
         }
-        out.scale(self.multiplier);
+        out.dq_dt.clear();
+        self.store::<false, _>(&mut out.f, [0.; 4]);
+        self.store::<false, _>(&mut out.q, [0.; 4]);
+        self.store::<false, _>(&mut out.jf, jf);
+        self.store::<false, _>(&mut out.jq, jq);
     }
 }
 type NoisePartials = ([f64; 4], Vec<(&'static str, f64)>);
@@ -375,17 +385,21 @@ impl Mos1 {
         if self.terminals[0] == self.terminals[2] {
             return Ok(([0.; 4], Vec::new()));
         }
-        let ch = self.small_signal(x);
+        let ch = self.small_signal(x, 1);
         let Channel {
             u, current, vds, s, ..
         } = ch;
         let id = current.v;
         let gm = current.g[1];
-        let white = self.white_noise_sources(x)?[0].2;
-        let flicker = self
-            .flicker_noise_sources(x)?
-            .first()
-            .map_or(Ok(0.), |(_, _, law)| law.density(hz))?;
+        // Match the source hooks' channel rounding. The differentiated
+        // polynomial above applies beta last and can round differently.
+        let (noise_id, noise_gm, _) = self.noise_bias(x);
+        let white = self.white_power(noise_gm);
+        let flicker = if self.kf == 0. {
+            0.
+        } else {
+            self.flicker_law(noise_id, noise_gm).density(hz)?
+        };
         let (di, dg) = if u.v <= 0. {
             (0., 0.)
         } else if self.nlev == 2 {
@@ -393,10 +407,11 @@ impl Mos1 {
         } else {
             (self.af * flicker / id, white / gm)
         };
-        let dx = from_fn(|i| di * current.g[i] + dg * current.h[1][i]);
+        let dx = from_fn(|i| di * current.g[i] + dg * current.h[i]);
         let scale = di * id + dg * gm;
         let threshold = -dx[1];
-        let mut params = vec![
+        let mut params = Vec::with_capacity(5 + usize::from(oxide.is_some()));
+        params.extend([
             (
                 "w",
                 (scale - if self.nlev == 0 { 0. } else { flicker }) / self.w,
@@ -414,7 +429,7 @@ impl Mos1 {
             ("vth0", threshold),
             ("kp", scale / self.kp),
             ("lambda", scale * vds.v / (1. + self.lambda * vds.v)),
-        ];
+        ]);
         if let Some(o) = oxide {
             let body_shift = if o.derived_gamma {
                 self.sign() * (x[1] - x[s]) - u.v - self.vth

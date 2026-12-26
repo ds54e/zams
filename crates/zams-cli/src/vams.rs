@@ -5,7 +5,11 @@ mod device;
 mod events;
 pub use device::TypedDevice;
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 use zams_solve::{
     api::{AmsDriverHandle, AmsError, AmsSignalId},
     cross,
@@ -14,7 +18,7 @@ use zams_solve::{
 };
 use zams_vams::{
     parse_vams, AccessKind, AnalogEvent, AnalogStmt, BinaryOp, BranchAccess, Diagnostic, Expr,
-    NumericKind, ParameterValues, TopItem, UnaryOp,
+    NumericKind, ParameterValues, Span, TopItem, UnaryOp,
 };
 
 fn error(msg: impl Into<String>) -> AmsError {
@@ -157,6 +161,19 @@ fn flatten<'a>(stmt: &'a AnalogStmt, out: &mut Vec<&'a AnalogStmt>) {
     }
 }
 
+fn statement_span(stmt: &AnalogStmt) -> Span {
+    match stmt {
+        AnalogStmt::For(header) => header.span,
+        AnalogStmt::SystemTask(expr) => expr.span(),
+        AnalogStmt::Block { span, .. }
+        | AnalogStmt::Contribute { span, .. }
+        | AnalogStmt::Assign { span, .. }
+        | AnalogStmt::If { span, .. }
+        | AnalogStmt::Event { span, .. }
+        | AnalogStmt::Empty(span) => *span,
+    }
+}
+
 /// Install a flat module or connectmodule using identically named circuit nodes.
 /// Slots follow source event order. The returned guards go directly into
 /// `Simulator::new`. Supported event bodies assign constant expressions to
@@ -234,35 +251,64 @@ pub fn bind_parsed_driver(
         file: file.clone(),
         line: span.line,
     };
-    let (ports, params, nets, blocks) = ast
-        .items
-        .iter()
-        .find_map(|item| match item {
-            TopItem::Module(m) if m.name == name && m.instances.is_empty() => {
-                if let Some(block) = m.generate_loops.first() {
-                    return Some(Err(Diagnostic::error(
-                        "VAMS-ELAB007",
-                        block.span,
-                        "flat event drivers do not support generate loops",
-                    )));
-                }
-                Some(Ok((&m.ports, &m.params, &m.nets, &m.analog_blocks)))
+    let mut drivers = ast.items.iter().filter_map(|item| match item {
+        TopItem::Module(m) if m.name == name => {
+            if let Some(instance) = m.instances.first() {
+                return Some(Err(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    instance.span,
+                    "flat event drivers do not support module instances",
+                )));
             }
-            TopItem::ConnectModule(m) if m.name == name => {
-                if let Some(assignment) = m.assignments.first() {
-                    return Some(Err(Diagnostic::error(
-                        "VAMS-ELAB007",
-                        assignment.lhs_span,
-                        "flat event drivers do not support continuous assignments",
-                    )));
-                }
-                Some(Ok((&m.ports, &m.params, &m.nets, &m.analog_blocks)))
+            if let Some(block) = m.generate_loops.first() {
+                return Some(Err(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    block.span,
+                    "flat event drivers do not support generate loops",
+                )));
             }
-            _ => None,
-        })
-        .ok_or_else(|| error(format!("expected a flat VAMS module named {name}")))?
+            Some(Ok((&m.ports, &m.params, &m.nets, &m.analog_blocks)))
+        }
+        TopItem::ConnectModule(m) if m.name == name => {
+            if let Some(assignment) = m.assignments.first() {
+                return Some(Err(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    assignment.lhs_span,
+                    "flat event drivers do not support continuous assignments",
+                )));
+            }
+            Some(Ok((&m.ports, &m.params, &m.nets, &m.analog_blocks)))
+        }
+        _ => None,
+    });
+    let (ports, params, nets, blocks) = drivers
+        .next()
+        .ok_or_else(|| {
+            error(format!(
+                "{}: expected a flat VAMS module named {name}",
+                file.display()
+            ))
+        })?
         .map_err(diagnostic)?;
+    if drivers.next().is_some() {
+        return Err(error(format!(
+            "{}: ambiguous VAMS driver {name} (module and connectmodule)",
+            file.display()
+        )));
+    }
     let disciplines = ast.disciplines();
+    // A body declaration may complete a ranged port without repeating its range.
+    let mut buses = BTreeSet::new();
+    for port in ports {
+        if port.bit_range.is_some_and(|r| r.msb != r.lsb) {
+            buses.insert(port.name.as_str());
+        }
+    }
+    for net in nets {
+        if net.bit_range.is_some_and(|r| r.msb != r.lsb) {
+            buses.extend(net.names.iter().map(String::as_str));
+        }
+    }
     let terminals: BTreeMap<_, _> = ports
         .iter()
         .map(|p| (p.name.as_str(), p.discipline.as_deref()))
@@ -274,6 +320,13 @@ pub fn bind_parsed_driver(
         .collect();
     let check = |branch: &BranchAccess| {
         for name in std::iter::once(&branch.p).chain(branch.n.iter()) {
+            if buses.contains(name.as_str()) {
+                return Err(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    branch.span,
+                    format!("flat event driver requires a scalar terminal, got bus '{name}'"),
+                ));
+            }
             match terminals.get(name.as_str()) {
                 Some(Some(disc)) if !disciplines.is_electrical(disc) => return Err(Diagnostic::error(
                     "VAMS-L002", branch.span,
@@ -326,6 +379,9 @@ pub fn bind_parsed_driver(
     for block in blocks {
         flatten(&block.body, &mut stmts);
     }
+    // Validate the entire driver before allocating circuit nodes or appending
+    // events. Local indices keep contributions and assignments in source order.
+    let mut transitions = Vec::new();
     let mut outputs = BTreeMap::<&str, Vec<_>>::new();
     for &s in &stmts {
         let AnalogStmt::Contribute { lhs, rhs, span } = s else {
@@ -351,7 +407,7 @@ pub fn bind_parsed_driver(
             )));
         }
         check(lhs).map_err(diagnostic)?;
-        let (delay, rise, fall) = values.transition_timing(args, *call).map_err(diagnostic)?;
+        let timing = values.transition_timing(args, *call).map_err(diagnostic)?;
         let operand = &args[0];
         let mut variable = None;
         state_variable(operand, &variables, &mut variable).map_err(diagnostic)?;
@@ -364,26 +420,23 @@ pub fn bind_parsed_driver(
             values.evaluate(operand)
         }
         .map_err(diagnostic)?;
-        let line = location(*span);
-        let p = node(builder, &lhs.p);
-        let n = lhs.n.as_deref().map_or(GROUND, |s| node(builder, s));
-        builder.record_source_line(p, line.clone());
-        builder.record_source_line(n, line.clone());
-        let id = builder.transition_voltage(p, n, initial, delay, rise, fall)?;
-        builder.record_transition_line(id, line)?;
         if let Some(v) = variable {
             outputs
                 .entry(v)
                 .or_default()
-                .push((id, operand, if p == GROUND { n } else { p }));
+                .push((transitions.len(), operand));
         }
+        transitions.push((lhs, initial, timing, *span));
     }
+    let unsupported =
+        |s, msg| diagnostic(Diagnostic::error("VAMS-ELAB007", statement_span(s), msg));
+    let mut pending = Vec::new();
     for s in stmts {
         if matches!(s, AnalogStmt::Contribute { .. }) {
             continue;
         }
         let AnalogStmt::Event { event, body, .. } = s else {
-            return Err(error("expected a cross/above event"));
+            return Err(unsupported(s, "expected a cross/above event"));
         };
         let (kind, expr, ttol, vtol) = match event {
             AnalogEvent::Cross {
@@ -397,7 +450,7 @@ pub fn bind_parsed_driver(
                     1 => EventKind::Rising,
                     -1 => EventKind::Falling,
                     0 => EventKind::Either,
-                    _ => return Err(error("invalid cross direction")),
+                    _ => return Err(unsupported(s, "invalid cross direction")),
                 };
                 (kind, expr, time_tol, expr_tol)
             }
@@ -407,7 +460,7 @@ pub fn bind_parsed_driver(
                 expr_tol,
                 ..
             } => (EventKind::Above, expr, time_tol, expr_tol),
-            _ => return Err(error("expected a cross/above event")),
+            _ => return Err(unsupported(s, "expected a cross/above event")),
         };
         let ttol = values
             .event_tolerance(ttol.as_ref(), "time_tol")
@@ -424,9 +477,54 @@ pub fn bind_parsed_driver(
                 "non-finite event threshold",
             )));
         }
+        let slot = u32::try_from(events.guards.len() + pending.len())
+            .map_err(|_| unsupported(s, "too many VAMS events"))?;
+        let mut assignments = Vec::new();
+        let mut body_stmts = vec![];
+        flatten(body, &mut body_stmts);
+        for stmt in body_stmts {
+            let AnalogStmt::Assign { lhs, rhs, span } = stmt else {
+                return Err(unsupported(
+                    stmt,
+                    "expected event assignment to a transition target",
+                ));
+            };
+            let ids = outputs.get(lhs.as_str()).ok_or_else(|| {
+                diagnostic(Diagnostic::error(
+                    "VAMS-ELAB007",
+                    *span,
+                    format!("unknown transition target {lhs}"),
+                ))
+            })?;
+            let value = values.evaluate(rhs).map_err(diagnostic)?;
+            let assigned = values
+                .with_variable(lhs, value, variables[lhs.as_str()], rhs.span())
+                .map_err(diagnostic)?;
+            for &(index, operand) in ids {
+                assignments.push((
+                    index,
+                    assigned.evaluate(operand).map_err(diagnostic)?,
+                    *span,
+                ));
+            }
+        }
+        pending.push((slot, (p, n, level), kind, ttol, assignments));
+    }
+
+    let mut bound = Vec::with_capacity(transitions.len());
+    for (lhs, initial, (delay, rise, fall), span) in transitions {
+        let line = location(span);
+        let p = node(builder, &lhs.p);
+        let n = lhs.n.as_deref().map_or(GROUND, |s| node(builder, s));
+        builder.record_source_line(p, line.clone());
+        builder.record_source_line(n, line.clone());
+        let id = builder.transition_voltage(p, n, initial, delay, rise, fall)?;
+        builder.record_transition_line(id, line)?;
+        bound.push((id, if p == GROUND { n } else { p }));
+    }
+    for (slot, (p, n, level), kind, ttol, assignments) in pending {
         let p = node(builder, p);
         let n = node(builder, n);
-        let slot = u32::try_from(events.guards.len()).map_err(|_| error("too many VAMS events"))?;
         let driver = AmsDriverHandle {
             net: AmsSignalId(slot as usize),
             ordinal: part,
@@ -443,34 +541,13 @@ pub fn bind_parsed_driver(
             driver,
         )
         .vams_event(kind, ttol)?;
-        let mut body_stmts = vec![];
-        flatten(body, &mut body_stmts);
-        for stmt in body_stmts {
-            let AnalogStmt::Assign { lhs, rhs, span } = stmt else {
-                return Err(error("expected event assignment to a transition target"));
-            };
-            let ids = outputs.get(lhs.as_str()).ok_or_else(|| {
-                diagnostic(Diagnostic::error(
-                    "VAMS-ELAB007",
-                    *span,
-                    format!("unknown transition target {lhs}"),
-                ))
-            })?;
-            let value = values.evaluate(rhs).map_err(diagnostic)?;
-            let assigned = values
-                .with_variable(lhs, value, variables[lhs.as_str()], rhs.span())
-                .map_err(diagnostic)?;
-            for &(id, operand, output) in ids {
-                // The voltage stamp already connects both output terminals.
-                events
-                    .couplings
-                    .push([if p == GROUND { n } else { p }, output]);
-                guard.drive_transition_at(
-                    id,
-                    assigned.evaluate(operand).map_err(diagnostic)?,
-                    Some(location(*span)),
-                )?;
-            }
+        for (index, value, span) in assignments {
+            let (id, output) = bound[index];
+            // The voltage stamp already connects both output terminals.
+            events
+                .couplings
+                .push([if p == GROUND { n } else { p }, output]);
+            guard.drive_transition_at(id, value, Some(location(span)))?;
         }
         events.guards.push(guard);
     }

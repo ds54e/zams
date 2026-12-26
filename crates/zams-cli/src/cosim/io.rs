@@ -182,6 +182,7 @@ pub(super) enum Binding {
     Ee(u64),
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct RunnerV4 {
     pub inputs: Vec<Binding>,
     pub offer: String,
@@ -211,14 +212,18 @@ fn write_frame(output: &mut impl Write, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_frame(input: &mut impl BufRead, expected: &str) -> Result<Vec<u8>> {
+fn read_frame(input: &mut impl BufRead, expected: &str, bytes: usize) -> Result<Vec<u8>> {
     use std::io::Read;
+    // Fixed layouts need never buffer an entire 64 MiB line. Even an
+    // unterminated overrun is conclusive as soon as the LF slot is occupied.
+    let limit = MAX_LINE.min(PROTOCOL_V4.len() + 1 + 2 * bytes.min(MAX_LINE));
     let mut line = Vec::new();
-    input
-        .take(MAX_LINE as u64 + 1)
-        .read_until(b'\n', &mut line)?;
+    input.take(limit as u64 + 1).read_until(b'\n', &mut line)?;
     if line.is_empty() {
         return Err(format!("V4 runner closed stdout (EOF awaiting {expected})").into());
+    }
+    if line.len() > limit && !line.ends_with(b"\n") {
+        return Err(format!("oversized V4 {expected} frame (trailing bytes or missing LF)").into());
     }
     if line.pop() != Some(b'\n') {
         return Err(format!("truncated or oversized V4 {expected} frame (missing LF)").into());
@@ -378,7 +383,7 @@ impl RunnerV4 {
         if n == 0 {
             return Ok(vec![]);
         }
-        let frame = read_frame(input, "Resolve")?;
+        let frame = read_frame(input, "Resolve", 5 + 10 * n)?;
         if frame.len() != 5 + 10 * n
             || frame[0] != b'P'
             || u32::from_be_bytes(frame[1..5].try_into()?) as usize != n
@@ -420,7 +425,12 @@ impl RunnerV4 {
         resolved: &[Binding],
     ) -> Result<String> {
         use std::fmt::Write;
-        let frame = read_frame(input, "Drive")?;
+        let limit = if resolved.is_empty() {
+            frame_size(&self.outputs)?
+        } else {
+            MAX_LINE
+        };
+        let frame = read_frame(input, "Drive", limit)?;
         let mut data = frame.as_slice();
         fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
             let (bytes, rest) = data
@@ -529,7 +539,9 @@ impl RunnerV4 {
                     (Some(Binding::Logic(width)), [b'L'])
                         if u32::from_be_bytes(take(&mut data)?) == *width =>
                     {
-                        let start = obs.len();
+                        if *width as usize > MAX_LINE.saturating_sub(obs.len()) {
+                            return Err("oversized V4 OBS".into());
+                        }
                         let count = width.div_ceil(64) as usize;
                         let planes = data.split_off(..16 * count).ok_or("short V4 OBS planes")?;
                         let (mut a, mut b) = planes.split_at(8 * count);
@@ -546,9 +558,6 @@ impl RunnerV4 {
                                     b"01zx"[(((a >> i) & 1) | (((b >> i) & 1) << 1)) as usize],
                                 );
                             }
-                        }
-                        if start + bits.len() > MAX_LINE {
-                            return Err("oversized V4 OBS".into());
                         }
                         obs.extend(bits.into_iter().rev().map(char::from));
                     }

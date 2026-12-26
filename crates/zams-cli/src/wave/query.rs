@@ -99,6 +99,10 @@ pub(super) fn column(r: &Recording, name: &str) -> Result<usize> {
 }
 
 fn find_column(r: &Recording, name: &str) -> Result<Option<usize>> {
+    // An empty entry in a probe list must never bind to an unnamed column.
+    if name.trim().is_empty() {
+        return Err("missing signal name".into());
+    }
     if name == "time_s" {
         return Ok(Some(r.time_column()?));
     }
@@ -209,6 +213,18 @@ pub(crate) fn run(args: Vec<String>) -> Result<()> {
         return events::query(args);
     }
     if command == "import" {
+        let Some((path, options)) = args.as_slice().split_first() else {
+            return Err("missing input waveform".into());
+        };
+        if crate::help::is_help(path) {
+            return exchange::import(args);
+        }
+        let flags = parse_flags(options.iter().cloned(), &["--plot", "--out"])?
+            .ok_or("expected wave import FILE --out FILE.zwf")?;
+        let plot = flags.get("--plot").map_or(Ok(0), |s| crate::integer(s))?;
+        flags.get("--out").ok_or("missing --out")?;
+        crate::outcome::phase(crate::Exit::Input);
+        super::raw::check_import(Path::new(path), plot)?;
         return exchange::import(args);
     }
     if command == "summary" {
@@ -629,17 +645,15 @@ fn export(
         }
         fs::rename(temp, &dest).map_err(crate::outcome::output)?;
         crate::outcome::artifact(&dest, &dest, true).map_err(crate::outcome::output)?;
-    } else if !raw && !is_vcd {
-        // Publish CSV and JSON only after all selected blocks pass validation.
-        // Spool to disk to bound memory for large recordings.
+    } else {
+        // A bad late block or event must not leave a plausible partial trace
+        // on stdout. Spool to disk to bound memory for large recordings.
         let stage = Scratch::new()?;
         let path = stage.0.join("rows");
         write(&mut File::create(&path)?)?;
         let mut stdout = BufWriter::with_capacity(WRITE_BUFFER_BYTES, out);
         io::copy(&mut File::open(path)?, &mut stdout)?;
         stdout.flush()?;
-    } else {
-        write(out)?;
     }
     Ok(())
 }

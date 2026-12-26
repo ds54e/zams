@@ -42,7 +42,283 @@ pub(super) struct ReducedScatter {
     pub(super) rhs: Vec<Part<RhsOp>>,
     pub(super) jac: Vec<Part<JacOp>>,
     groups: Vec<SlotGroups>,
-    five: Option<tape::Scatter>,
+    five: Option<FiveScatter>,
+}
+
+// A 16-lane callback holds 256 Schur coefficients and 64 RHS values.
+// Address each element with two bytes. No per-packet window or padding
+// is needed when the whole tile bank and destination fit in one write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TileWrite {
+    tile: u8,
+    index: u8,
+    dst: u16,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FiveScatter {
+    Compact {
+        tiles: usize,
+        rows: Vec<Stripe>,
+        slots: Vec<Stripe>,
+        rhs_work: usize,
+        jac_work: usize,
+    },
+    Windowed(tape::Scatter),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Stripe {
+    len: usize,
+    writes: Vec<TileWrite>,
+}
+
+// A stable counting partition. Give each destination to exactly one
+// worker and append writes in device order, including tied terminal pairs.
+// Compact tiles isolate busy rails so their sum can stay in a register.
+fn partition<W>(
+    len: usize,
+    ops: Vec<W>,
+    grain: usize,
+    isolate_rails: bool,
+    target: impl Fn(&W) -> usize,
+    rebase: impl Fn(&mut W, usize),
+) -> Vec<(usize, Vec<W>)> {
+    let mut counts = vec![0usize; len];
+    for op in &ops {
+        counts[target(op)] += 1;
+    }
+    let mut groups = Vec::new();
+    let mut start = 0;
+    let mut work = 0;
+    for (i, count) in counts.iter_mut().enumerate() {
+        if isolate_rails && i > start && *count >= grain {
+            groups.push((start, Vec::with_capacity(work)));
+            work = 0;
+            start = i;
+        }
+        work += *count;
+        *count = groups.len();
+        if work >= grain || (i + 1 == len && work > 0) {
+            groups.push((start, Vec::with_capacity(work)));
+            start = i + 1;
+            work = 0;
+        }
+    }
+    for mut op in ops {
+        let (base, group) = &mut groups[counts[target(&op)]];
+        rebase(&mut op, *base);
+        group.push(op);
+    }
+    // Turn the starting offsets into lengths for split_at_mut.
+    let mut end = len;
+    for (base, _) in groups.iter_mut().rev() {
+        let start = *base;
+        *base = end - start;
+        end = start;
+    }
+    groups
+}
+
+impl Stripe {
+    fn compile(len: usize, writes: Vec<TileWrite>) -> Vec<Self> {
+        // At most two stripes per full grain fit the inline job queue.
+        let grain = writes.len().div_ceil(32).max(512);
+        partition(
+            len,
+            writes,
+            grain,
+            true,
+            |op| op.dst as usize,
+            |op, base| op.dst -= base as u16,
+        )
+        .into_iter()
+        .map(|(len, writes)| Self { len, writes })
+        .collect()
+    }
+
+    fn split<'a, T>(
+        stripes: &'a [Self],
+        mut dst: &'a mut [T],
+    ) -> impl ExactSizeIterator<Item = (&'a Self, &'a mut [T])> {
+        stripes.iter().map(move |stripe| {
+            let (part, rest) = std::mem::take(&mut dst).split_at_mut(stripe.len);
+            dst = rest;
+            (stripe, part)
+        })
+    }
+
+    #[inline]
+    fn apply<T: Copy>(&self, dst: &mut [T], add: impl Fn(&mut T, TileWrite)) {
+        if let [rail] = dst {
+            let mut sum = *rail;
+            for &op in &self.writes {
+                add(&mut sum, op);
+            }
+            *rail = sum;
+        } else {
+            for &op in &self.writes {
+                add(&mut dst[op.dst as usize], op);
+            }
+        }
+    }
+}
+
+impl FiveScatter {
+    fn compile(plan: &ReducedDevicePlan, nnz: usize, slots: &[u32]) -> Self {
+        const _: () = assert!(REDUCED_CHUNK == 16);
+        let tiles = plan.five.len().div_ceil(REDUCED_CHUNK);
+        if tiles > 256 || plan.n_red > 65_536 || nnz > 65_536 {
+            return Self::Windowed(tape::Scatter::compile(plan, nnz, slots));
+        }
+        let mut rows = Vec::with_capacity(plan.five.len() * 4);
+        let mut jac = Vec::with_capacity(slots.len());
+        let mut targets = slots.iter();
+        for (d, pins) in plan.five.iter().enumerate() {
+            let tile = (d / REDUCED_CHUNK) as u8;
+            let lane = d % REDUCED_CHUNK;
+            for (i, &r) in pins.rows[..pins.len as usize].iter().enumerate() {
+                rows.push(TileWrite {
+                    tile,
+                    index: (4 * lane + i) as u8,
+                    dst: r.try_into().unwrap(),
+                });
+                for j in 0..pins.len as usize {
+                    let slot = *targets.next().unwrap();
+                    jac.push(TileWrite {
+                        tile,
+                        index: (16 * lane + 4 * i + j) as u8,
+                        dst: slot.try_into().unwrap(),
+                    });
+                }
+            }
+        }
+        assert!(targets.next().is_none());
+        Self::Compact {
+            tiles,
+            rhs_work: rows.len(),
+            jac_work: rows.len() + jac.len(),
+            rows: Stripe::compile(plan.n_red, rows),
+            slots: Stripe::compile(nnz, jac),
+        }
+    }
+
+    fn run(
+        &self,
+        tiles: &[FiveTile],
+        rhs: &mut [f64],
+        entries: &mut [(usize, f64)],
+        workers: usize,
+        dispatch: Option<&mut shadow::Dispatch>,
+    ) -> Result<()> {
+        let (rows, slots, workers) = match self {
+            Self::Windowed(tape) => return tape.run(tiles, rhs, entries, workers, dispatch),
+            Self::Compact {
+                tiles: count,
+                rows,
+                slots,
+                rhs_work,
+                jac_work,
+            } => {
+                assert_eq!(*count, tiles.len());
+                // Amortize pool dispatch and stealing over complete stripes.
+                if entries.is_empty() {
+                    (rows, &[][..], workers_for(workers, *rhs_work, 1024))
+                } else {
+                    (rows, &slots[..], workers_for(workers, *jac_work, 4096))
+                }
+            }
+        };
+        // One small table of borrowed tiles hoists the stride calculation
+        // and bounds check out of both inner loops. No tile data is copied.
+        let mut table = [&tiles[0]; 256];
+        for (dst, tile) in table.iter_mut().zip(tiles) {
+            *dst = tile;
+        }
+        enum Job<'a> {
+            Rhs(&'a Stripe, &'a mut [f64]),
+            Matrix(&'a Stripe, &'a mut [(usize, f64)]),
+        }
+        let rows = Stripe::split(rows, rhs).map(|(ops, dst)| Job::Rhs(ops, dst));
+        let jac = Stripe::split(slots, entries).map(|(ops, dst)| Job::Matrix(ops, dst));
+        let run = |job| {
+            match job {
+                Job::Rhs(stripe, dst) => stripe.apply(dst, |sum, op| {
+                    let tile = table[op.tile as usize];
+                    *sum += tile.rhs.as_flattened()[op.index as usize & 63];
+                }),
+                Job::Matrix(stripe, dst) => stripe.apply(dst, |(_, sum), op| {
+                    let tile = table[op.tile as usize];
+                    let v = tile.jac.as_flattened()[op.index as usize];
+                    // Matrix::add skips both signs of zero, including on -0.
+                    let next = *sum + v;
+                    *sum = f64::from_bits(if v.to_bits() << 1 == 0 {
+                        sum.to_bits()
+                    } else {
+                        next.to_bits()
+                    });
+                }),
+            }
+            Ok(())
+        };
+        let jobs = rows.chain(jac);
+        if let Some(dispatch) = dispatch {
+            dispatch.scatter(jobs, workers, run)
+        } else {
+            sticky_jobs(jobs, workers, run)
+        }
+    }
+}
+
+// Replay captured Schur tiles without loading a model or timing plan
+// construction. The windowed implementation is the v0.41.0 reference.
+impl NewtonTiming {
+    #[doc(hidden)]
+    pub fn osdi_scatter_replay(
+        n_red: usize,
+        nnz: usize,
+        rows: &[Vec<u32>],
+        slots: &[u32],
+        values: &[([f64; 4], [f64; 16])],
+        reference: bool,
+    ) -> impl Fn(&mut [f64], &mut [(usize, f64)], usize) -> Result<()> {
+        assert!(!rows.is_empty());
+        assert_eq!(rows.len(), values.len());
+        let mut tiles = Vec::new();
+        tiles.resize_with(rows.len().div_ceil(REDUCED_CHUNK), FiveTile::default);
+        let five = rows
+            .iter()
+            .enumerate()
+            .map(|(d, pins)| {
+                let tile = &mut tiles[d / REDUCED_CHUNK];
+                let lane = d % REDUCED_CHUNK;
+                (tile.rhs[lane], tile.jac[lane]) = values[d];
+                assert!((1..=4).contains(&pins.len()));
+                let mut rows = [0; 4];
+                rows[..pins.len()].copy_from_slice(pins);
+                FivePins {
+                    rows,
+                    len: pins.len() as u8,
+                }
+            })
+            .collect();
+        let plan = ReducedDevicePlan {
+            five,
+            n_red,
+            devices: Vec::new(),
+            eligible_for_reduced_newton: true,
+            boundaries: Vec::new(),
+            gathers: Vec::new(),
+            pattern: None,
+            jac_slots: Default::default(),
+        };
+        let scatter = if reference {
+            FiveScatter::Windowed(tape::Scatter::compile(&plan, nnz, slots))
+        } else {
+            FiveScatter::compile(&plan, nnz, slots)
+        };
+        move |rhs, entries, workers| scatter.run(&tiles, rhs, entries, workers, None)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Default)]
@@ -358,43 +634,23 @@ impl<T> Part<T> {
         } else {
             ops.len().div_ceil(64)
         };
-        let mut counts = vec![0usize; len];
-        for op in &ops {
-            counts[op.target] += 1;
-        }
-        let mut groups = Vec::new();
-        let mut start = 0;
-        let mut work = 0;
-        for (i, count) in counts.iter_mut().enumerate() {
-            work += *count;
-            *count = groups.len();
-            if work >= grain || (i + 1 == len && work > 0) {
-                groups.push((start, Vec::with_capacity(work)));
-                start = i + 1;
-                work = 0;
-            }
-        }
-        for mut op in ops {
-            let (base, group) = &mut groups[counts[op.target]];
-            op.target -= *base;
-            group.push(op);
-        }
-        let mut end = len;
-        let mut parts = groups
-            .into_iter()
-            .rev()
-            .map(|(start, group)| {
-                let len = end - start;
-                end = start;
-                let writes = match group.iter().map(&pack).collect::<Option<Vec<_>>>() {
-                    Some(ops) => Writes::Compact(ops),
-                    None => Writes::Wide(group),
-                };
-                Self { len, writes }
-            })
-            .collect::<Vec<_>>();
-        parts.reverse();
-        parts
+        partition(
+            len,
+            ops,
+            grain,
+            false,
+            |op| op.target,
+            |op, base| op.target -= base,
+        )
+        .into_iter()
+        .map(|(len, group)| {
+            let writes = match group.iter().map(&pack).collect::<Option<Vec<_>>>() {
+                Some(ops) => Writes::Compact(ops),
+                None => Writes::Wide(group),
+            };
+            Self { len, writes }
+        })
+        .collect()
     }
 
     fn split<'a, U>(
@@ -416,7 +672,7 @@ impl ReducedScatter {
                 rhs: Vec::new(),
                 jac: Vec::new(),
                 groups: Vec::new(),
-                five: Some(tape::Scatter::compile(plan, nnz, slots)),
+                five: Some(FiveScatter::compile(plan, nnz, slots)),
             };
         }
         let mut rhs = Vec::new();

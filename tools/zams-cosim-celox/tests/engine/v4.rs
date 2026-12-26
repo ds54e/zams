@@ -1,6 +1,6 @@
 use super::{deliveries::handshake, invoke, run, JIT_SUPPORTED};
 use std::io::BufReader;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use zams_cosim_runner_core::{
     BridgeV4, FrameV4, LogicVector, NortonNet, PortValue, ProtocolCapabilities as Caps, Result,
 };
@@ -76,16 +76,27 @@ fn live_host_explicitly_requests_multi_island() -> Result<()> {
     live_masked(true, "17")
 }
 
-fn live_masked(multi_island: bool, mask: &str) -> Result<()> {
+type Host = BridgeV4<BufReader<ChildStdout>, ChildStdin>;
+
+fn connect(args: &str, offer: &str) -> Result<(Child, Host)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_celox-cosim"))
-        .args(["--stdio", "-s", "Masked", "tests/hdl/masked.sv"])
-        .args(multi_island.then_some("--multi-island"))
+        .arg("--stdio")
+        .args(args.split_ascii_whitespace())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let mut host = BridgeV4::connect(
+    let host = BridgeV4::connect(
         BufReader::new(child.stdout.take().unwrap()),
         child.stdin.take().unwrap(),
+        offer,
+    )?;
+    Ok((child, host))
+}
+
+fn live_masked(multi_island: bool, mask: &str) -> Result<()> {
+    let extra = if multi_island { "--multi-island" } else { "" };
+    let (mut child, mut host) = connect(
+        &format!("-s Masked tests/hdl/masked.sv {extra}"),
         &format!("ZAMS_COSIM_RUNNER_V4 {mask} 1000 0 select_z:I:L:1:0000000000000000 bus:O:L:8:0000000000000000"),
     )?;
     assert_eq!(
@@ -207,6 +218,78 @@ fn clocked_mask_capture_and_held_clock_use_real_hdl_state() {
             ],
         );
     }
+}
+
+#[test]
+fn both_edges_of_one_top_level_clock_fire_independently() {
+    let step = |tick, clk, rise, fall| {
+        (
+            tick,
+            vec![logic(1, clk, 0)],
+            vec![logic(1, rise, 0), logic(1, fall, 0)],
+        )
+    };
+    exchange(
+        "-s DualEdge dual_edge.sv",
+        Caps::TWO_STATE_ONLY,
+        vec![
+            step(0, 1, 1, 0),
+            step(1, 1, 1, 0),
+            step(2, 0, 1, 1),
+            step(3, 0, 1, 1),
+            step(4, 1, 0, 1),
+            step(5, 0, 0, 0),
+        ],
+    );
+}
+
+#[test]
+fn native_snapshot_restores_four_state_register_and_held_clock() -> Result<()> {
+    let offer = "ZAMS_COSIM_RUNNER_V4 47 1000 0 clk:I:L:1:0000000000000000 \
+                 data:I:L:8:0000000000000000 q:O:L:8:0000000000000000";
+    let first = || logic(8, 0x95, 0x36);
+    let next = || logic(8, 0xc2, 0x82);
+    let step = |host: &mut Host, tick, clk, data, q| -> Result<()> {
+        host.send(&FrameV4::Sense {
+            tick,
+            values: vec![logic(1, clk, 0), data],
+        })?;
+        assert_eq!(
+            host.receive()?,
+            Some(FrameV4::Drive {
+                tick,
+                values: vec![q]
+            })
+        );
+        Ok(())
+    };
+    for engine in ["interp", if JIT_SUPPORTED { "jit" } else { "auto" }] {
+        let args = format!("--snapshot --engine {engine} -s Register tests/hdl/boundary.sv");
+        let (mut child, mut host) = connect(&args, offer)?;
+        step(&mut host, 1, 1, first(), first())?;
+        // Change D without an edge so the last Sense alone cannot recover Q.
+        step(&mut host, 2, 1, next(), first())?;
+        host.send(&FrameV4::Save(2))?;
+        let Some(FrameV4::Saved(state)) = host.receive()? else {
+            panic!("missing native snapshot");
+        };
+        assert_eq!((state.tick, state.kind), (2, 1));
+        drop(host);
+        assert!(child.wait()?.success());
+
+        let (mut child, mut host) = connect(&args, offer)?;
+        host.send(&FrameV4::Restore(state))?;
+        assert_eq!(
+            host.receive()?,
+            Some(FrameV4::Restored { tick: 2, status: 0 })
+        );
+        step(&mut host, 3, 1, next(), first())?;
+        step(&mut host, 4, 0, next(), first())?;
+        step(&mut host, 5, 1, next(), next())?;
+        drop(host);
+        assert!(child.wait()?.success());
+    }
+    Ok(())
 }
 
 #[test]

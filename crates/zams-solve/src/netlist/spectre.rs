@@ -5,7 +5,9 @@ mod input;
 use super::hierarchy::{arglist, assignments, fields, next_expression, Card, SpiceTemplate};
 use super::{error, located, Result, SourceLine};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt::Write,
     path::{Path, PathBuf},
 };
 
@@ -29,7 +31,7 @@ impl SpiceTemplate {
         let lines = input::read(src, path, dir, inputs)?;
         let mut scopes = vec![Namespace::default()];
         let mut active = 0;
-        let mut statements = Vec::new();
+        let mut statements = Vec::with_capacity(lines.len());
         let mut global_nodes = BTreeSet::new();
         let mut ground = None;
         let mut input = lines.iter();
@@ -51,7 +53,7 @@ impl SpiceTemplate {
                 }
                 let child = input
                     .next()
-                    .filter(|l| !l.spice)
+                    .filter(|l| !l.spice && l.text != "}")
                     .ok_or_else(|| at(error("expected a DC analysis inside sweep")))?;
                 if !matches!(
                     fields(&child.text)
@@ -66,11 +68,15 @@ impl SpiceTemplate {
                 }
                 words[1] = "dc";
             }
-            if !line.spice && words[0] == "parameters" && words.len() == 2 {
-                // Open the group before recording the original parameter spellings.
-                let args = arglist(&words[1..]).map_err(at)?;
-                words.truncate(1);
-                words.extend(args);
+            // Open a declaration group once, before recording spellings or bin families.
+            if let ["parameters", group] | ["model", _, "mos1" | "nmos" | "pmos" | "diode", group] =
+                words.as_slice()
+            {
+                if !line.spice && group.starts_with('(') {
+                    let args = arglist(&[*group]).map_err(at)?;
+                    words.pop();
+                    words.extend(args);
+                }
             }
             if line.spice {
                 for keyword in [".subckt", ".ends", ".model", ".global", ".param"] {
@@ -129,8 +135,7 @@ impl SpiceTemplate {
                     };
                     if matches!(master, Master::Mos1) {
                         if let Some(base) = super::hierarchy::bin_base(name) {
-                            let params = arglist(rest).map_err(at)?;
-                            if params.iter().any(|k| k.eq_ignore_ascii_case("lmin")) {
+                            if rest.iter().any(|k| k.eq_ignore_ascii_case("lmin")) {
                                 scopes[active]
                                     .mos_families
                                     .insert(base.to_ascii_lowercase());
@@ -138,6 +143,9 @@ impl SpiceTemplate {
                         }
                     }
                     scopes[active].declare(name, master).map_err(at)?;
+                }
+                ["model", ..] if !line.spice => {
+                    return Err(at(error("missing Spectre model name or type")))
                 }
                 _ => (),
             }
@@ -183,18 +191,19 @@ impl SpiceTemplate {
                 parent = scopes[id].parent;
             }
         }
-        let mut cards = Vec::new();
-        let mut spellings = BTreeMap::new();
+        let mut cards = Vec::with_capacity(statements.len());
+        // Only used for membership. Card order always follows the input.
+        let mut spellings = HashMap::new();
         let mut gnd_ports = BTreeSet::new();
-        let mut instances = BTreeSet::new();
+        let mut instances = HashSet::with_capacity(statements.len());
         let mut analyses = BTreeSet::new();
         for (scope, words, line) in statements {
             let origin = &line.origin;
             // Nets shared by separate instances can have independent local spellings.
             // Within one scope the common IR cannot represent case-distinct names.
-            let check_node = |name: &str, role: NodeRole| {
+            let check_node = |name, role: NodeRole| {
                 identifier(name)?;
-                let key = name.to_ascii_lowercase();
+                let key = folded(name);
                 // A formal is replaced by its actual before circuit building.
                 // An ordinary net would collide with the builder's SPICE alias.
                 if key == "gnd" {
@@ -208,15 +217,13 @@ impl SpiceTemplate {
                         ))),
                     }
                 }
-                let ns = if global_nodes.contains(&key) {
+                let ns = if scope != 0 && global_nodes.contains(key.as_ref()) {
                     0
                 } else {
                     scope
                 };
-                let spelling = spellings
-                    .entry((ns, key))
-                    .or_insert_with(|| name.to_owned());
-                if spelling != name {
+                let spelling = spellings.entry((ns, key)).or_insert(name);
+                if *spelling != name {
                     return Err(error(format!(
                         "case-distinct Spectre nets {spelling} and {name}"
                     )));
@@ -230,7 +237,7 @@ impl SpiceTemplate {
                     .unwrap_or((&line.text, ""));
                 let mut args = args.trim().to_owned();
                 if let [".model", name, ty, rest @ ..] = words.as_slice() {
-                    let alias = match ty.to_ascii_lowercase().as_str() {
+                    let alias = match folded(ty).as_ref() {
                         "diode" => Some("d"),
                         "cap" => Some("c"),
                         "w" => Some("csw"),
@@ -282,8 +289,16 @@ enum Master {
     Mos1,
 }
 
+fn folded(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 fn spice_kind(ty: &str) -> Option<u8> {
-    Some(match ty.to_ascii_lowercase().as_str() {
+    Some(match folded(ty).as_ref() {
         "d" | "diode" => b'd',
         "npn" | "pnp" => b'q',
         "sw" => b's',
@@ -333,7 +348,12 @@ fn identifier(s: &str) -> Result<()> {
 // Normalize scale factors before SPICE's case-insensitive expression evaluator.
 // Walk whole identifiers so digits in parameter names are never treated as literals.
 fn expression(s: &str) -> Result<String> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len().max(16));
+    normalize(s, &mut out)?;
+    Ok(crate::expr::spectre_grouping(out))
+}
+
+fn normalize(s: &str, out: &mut String) -> Result<()> {
     let mut rest = s;
     while !rest.is_empty() {
         let b = rest.as_bytes()[0];
@@ -391,7 +411,7 @@ fn expression(s: &str) -> Result<String> {
             if !value.is_finite() {
                 return Err(error(format!("non-finite number {literal}{suffix_text}")));
             }
-            out.push_str(&value.to_string());
+            write!(out, "{value}").unwrap();
             rest = &tail[suffix..];
         } else if b == b'^' {
             return Err(error("unsupported Spectre XOR operator ^"));
@@ -402,17 +422,40 @@ fn expression(s: &str) -> Result<String> {
             return Err(error(format!("unsupported Spectre expression {s}")));
         }
     }
-    Ok(crate::expr::spectre_grouping(out))
+    Ok(())
 }
 
-struct Params(BTreeMap<String, String>);
-impl Params {
-    fn read(words: &[&str]) -> Result<Self> {
+struct Params<'a>(BTreeMap<Cow<'a, str>, Cow<'a, str>>);
+impl<'a> Params<'a> {
+    fn read(words: &[&'a str]) -> Result<Self> {
         let mut params = BTreeMap::new();
-        for (key, value) in assignments(words)? {
+        let mut insert = |key: Cow<'a, str>, value| {
             identifier(&key)?;
-            if params.insert(key.clone(), value).is_some() {
-                return Err(error(format!("duplicate parameter {key}")));
+            match params.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(value);
+                    Ok(())
+                }
+                Entry::Occupied(slot) => Err(error(format!("duplicate parameter {}", slot.key()))),
+            }
+        };
+        // Most instance values are single fields. Keep their source slices,
+        // including balanced groups, and leave multi-field expressions to SPICE.
+        let (triples, tail) = words.as_chunks::<3>();
+        if tail.is_empty()
+            && triples
+                .iter()
+                .all(|&[k, op, v]| op == "=" && k != "=" && v != "=")
+        {
+            for &[key, _, value] in triples {
+                insert(folded(key), Cow::Borrowed(value))?;
+            }
+        } else {
+            if words.windows(2).any(|p| p == ["=", "="]) {
+                return Err(error("missing parameter name or expression"));
+            }
+            for (key, value) in assignments(words)? {
+                insert(key.into(), value.into())?;
             }
         }
         Ok(Self(params))
@@ -436,15 +479,30 @@ impl Params {
         }
         Ok(())
     }
-    fn render(self, allowed: Option<&[&str]>) -> Result<String> {
-        let mut pairs = Vec::new();
-        for (key, v) in self.0 {
-            if allowed.is_some_and(|list| !list.contains(&key.as_str())) {
+    fn render(self, prefix: &[&str], allowed: Option<&[&str]>) -> Result<String> {
+        let head = prefix.iter().map(|s| s.len() + 1).sum::<usize>();
+        let mut out = String::with_capacity(head + self.0.len() * 16);
+        for field in prefix {
+            out.push_str(field);
+            out.push(' ');
+        }
+        for (i, (key, v)) in self.0.into_iter().enumerate() {
+            if allowed.is_some_and(|list| !list.contains(&key.as_ref())) {
                 return Err(error(format!("unsupported Spectre parameter {key}")));
             }
-            pairs.push(format!("{key}={}", expression(&v)?));
+            if i != 0 {
+                out.push(' ');
+            }
+            out.push_str(&key);
+            out.push('=');
+            // Only power and equality operators can require regrouping.
+            if v.contains(['*', '=']) {
+                out.push_str(&expression(&v)?);
+            } else {
+                normalize(&v, &mut out)?;
+            }
         }
-        Ok(pairs.join(" "))
+        Ok(out)
     }
 }
 
@@ -455,7 +513,7 @@ fn source(p: &mut Params) -> Result<String> {
             p.0.insert("sinedc".into(), dc.clone());
         }
     }
-    let mut waveform = match ty.as_str() {
+    let mut waveform = match ty.as_ref() {
         // Keep even a single identifier opaque to SPICE waveform and AC parsing.
         "dc" => format!("{{{}}}", p.optional("dc", "0")?),
         "pwl" => {
@@ -530,11 +588,11 @@ fn source(p: &mut Params) -> Result<String> {
     Ok(waveform)
 }
 
-fn lower(
-    words: &[&str],
+fn lower<'a>(
+    words: &[&'a str],
     scopes: &[Namespace],
     mut scope: usize,
-    mut check_node: impl FnMut(&str, NodeRole) -> Result<()>,
+    mut check_node: impl FnMut(&'a str, NodeRole) -> Result<()>,
 ) -> Result<(String, Option<u8>, String)> {
     let directive = |cmd: &str, args: String| Ok((cmd.into(), None, args));
     match words {
@@ -543,16 +601,18 @@ fn lower(
                 .windows(2)
                 .position(|w| w[1] == "=")
                 .unwrap_or(rest.len());
+            let unwrapped;
             let pins = if let [group] = &rest[..i] {
-                group
+                unwrapped = [group
                     .strip_prefix('(')
                     .and_then(|s| s.strip_suffix(')'))
-                    .unwrap_or(group)
+                    .unwrap_or(group)];
+                &unwrapped[..]
             } else {
-                &rest[..i].join(" ")
+                &rest[..i]
             };
             let mut formals = BTreeSet::new();
-            for node in pins.split_whitespace() {
+            for node in pins.iter().flat_map(|s| s.split_whitespace()) {
                 check_node(node, NodeRole::Port)?;
                 if node == "0" {
                     return Err(error("Spectre formal pin 0 would be bound to ground"));
@@ -563,12 +623,12 @@ fn lower(
                     )));
                 }
             }
-            let defaults = Params::read(&rest[i..])?.render(None)?;
-            directive(".subckt", format!("{name} {pins} {defaults}"))
+            let defaults = Params::read(&rest[i..])?.render(&[], None)?;
+            directive(".subckt", format!("{name} {} {defaults}", pins.join(" ")))
         }
         ["ends", args @ ..] => directive(".ends", args.join(" ")),
         ["parameters", rest @ ..] if !rest.is_empty() => {
-            directive(".param", Params::read(rest)?.render(None)?)
+            directive(".param", Params::read(rest)?.render(&[], None)?)
         }
         ["global", nodes @ ..] if !nodes.is_empty() => {
             for node in nodes {
@@ -577,7 +637,7 @@ fn lower(
             directive(".global", nodes.join(" "))
         }
         ["model", name, ty @ ("mos1" | "nmos" | "pmos"), rest @ ..] => {
-            let mut params = Params::read(&arglist(rest)?)?;
+            let mut params = Params::read(rest)?;
             if let Some(level) = params.0.remove("level") {
                 if super::number(&expression(&level)?)? != 1. {
                     return Err(error("expected MOS level 1"));
@@ -590,14 +650,15 @@ fn lower(
                 "n" | "nmos" | "1" | "+1" => "__cli_nmos1",
                 _ => return Err(error("invalid MOS polarity")),
             };
-            directive(".model", format!("{name} {kind} {}", params.render(None)?))
+            directive(".model", params.render(&[name, kind], None)?)
         }
         ["model", name, "diode", rest @ ..] => {
-            let params = Params::read(&arglist(rest)?)?;
-            let params = params.render(Some(&[
-                "is", "n", "tnom", "eg", "xti", "cjo", "vj", "m", "fc", "tt",
-            ]))?;
-            directive(".model", format!("{name} d {params}"))
+            let params = Params::read(rest)?;
+            let params = params.render(
+                &[name, "d"],
+                Some(&["is", "n", "tnom", "eg", "xti", "cjo", "vj", "m", "fc", "tt"]),
+            )?;
+            directive(".model", params)
         }
         [_, "dc", rest @ ..] => {
             if rest.is_empty() {
@@ -645,7 +706,7 @@ fn lower(
             let step = p.optional("step", max.as_deref().unwrap_or(&format!("({stop})/1000")))?;
             let step = raw_step
                 .filter(|s| super::number(s).is_ok_and(|v| step.parse::<f64>() == Ok(v)))
-                .unwrap_or_else(|| format!("{{{step}}}"));
+                .unwrap_or_else(|| format!("{{{step}}}").into());
             let start = p.optional("start", "0")?;
             let mut args = format!("{step} {{{stop}}} {{{start}}}");
             if let Some(max) = max {
@@ -672,7 +733,7 @@ fn lower(
             }
             if let Some(v) = p.0.remove("currents") {
                 opts.push(
-                    match v.as_str() {
+                    match v.as_ref() {
                         "all" => "savecurrents=true",
                         "none" => "savecurrents=false",
                         _ => return Err(error("expected currents=all or none")),
@@ -689,9 +750,10 @@ fn lower(
             }
             identifier(name)?;
             let pins = &group[1..group.len() - 1];
-            let nodes: Vec<_> = pins.split_whitespace().collect();
-            for n in &nodes {
+            let mut count = 0;
+            for n in pins.split_whitespace() {
                 check_node(n, NodeRole::Terminal)?;
+                count += 1;
             }
             let grouped;
             let rest = if matches!(rest, [group] if group.starts_with('(')) {
@@ -701,13 +763,13 @@ fn lower(
                 rest
             };
             let mut p = Params::read(rest)?;
-            let key = master.to_ascii_lowercase();
+            let key = folded(master);
             let caller = scope;
             let declared = loop {
-                if let Some(found) = scopes[scope].masters.get(&key) {
+                if let Some(found) = scopes[scope].masters.get(key.as_ref()) {
                     break Some(found);
                 }
-                if scopes[scope].mos_families.contains(&key) {
+                if scopes[scope].mos_families.contains(key.as_ref()) {
                     break Some(&Master::Mos1);
                 }
                 let Some((parent, ..)) = scopes[scope].parent else {
@@ -752,12 +814,12 @@ fn lower(
                         _ => &[],
                     };
                     let valid = match kind {
-                        b'q' => matches!(nodes.len(), 3 | 4),
-                        b's' => nodes.len() == 4,
+                        b'q' => matches!(count, 3 | 4),
+                        b's' => count == 4,
                         // The third W operand names the controlling branch.
-                        b'w' | b'j' => nodes.len() == 3,
-                        b'o' => matches!(nodes.len(), 4 | 8 | 12 | 16),
-                        _ => nodes.len() == 2,
+                        b'w' | b'j' => count == 3,
+                        b'o' => matches!(count, 4 | 8 | 12 | 16),
+                        _ => count == 2,
                     };
                     if !valid {
                         return Err(error(format!("invalid terminal count for {master}")));
@@ -774,13 +836,13 @@ fn lower(
                     return Ok((name.to_ascii_lowercase(), Some(*kind), args));
                 }
                 Some(Master::Mos1) => {
-                    if nodes.len() != 4 {
+                    if count != 4 {
                         return Err(error("MOS1 requires four terminals (D G S B)"));
                     }
                     return Ok((
                         name.to_ascii_lowercase(),
                         Some(b'm'),
-                        format!("{pins} {master} {}", p.render(None)?),
+                        p.render(&[pins, master], None)?,
                     ));
                 }
                 Some(Master::Subckt) => {
@@ -788,8 +850,8 @@ fn lower(
                     // in card order even though lookup and validation use a map.
                     let mut params = String::new();
                     for pair in rest.windows(2).filter(|w| w[1] == "=") {
-                        let key = pair[0].to_ascii_lowercase();
-                        params.push_str(&format!(" {key}={}", p.take(&key)?));
+                        let key = folded(pair[0]);
+                        write!(params, " {key}={}", p.take(&key)?).unwrap();
                     }
                     p.finish()?;
                     return Ok((
@@ -814,9 +876,9 @@ fn lower(
                             "ccvs" => (b'h', true, "rm"),
                             _ => (b'f', true, "gain"),
                         };
-                        let count = if control { 2 } else { 4 };
-                        if nodes.len() != count {
-                            return Err(error(format!("{master} requires {count} terminals")));
+                        let required = if control { 2 } else { 4 };
+                        if count != required {
+                            return Err(error(format!("{master} requires {required} terminals")));
                         }
                         let probe = if control {
                             let branch =
@@ -849,7 +911,7 @@ fn lower(
                     }
                 },
             };
-            if nodes.len() != 2 {
+            if count != 2 {
                 return Err(error(format!("{master} requires two terminals")));
             }
             let mut args = args;

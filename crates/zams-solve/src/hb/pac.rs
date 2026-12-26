@@ -18,6 +18,7 @@ struct Sideband {
     frequency_hz: f64,
     jw: Z,
     lu: ComplexGpLu,
+    waves: Vec<super::WaveTerm>,
 }
 
 struct Coupling {
@@ -30,6 +31,7 @@ struct Coupling {
 // In both one and two dimensions, real time-domain Jacobians supply the
 // conjugate coefficient for the opposite shift. Store each pair only once.
 struct MixingShift {
+    // Empty on the uniform single-tone grid, where hi = lo + shift.
     pairs: Vec<(usize, usize)>,
     terms: Vec<Coupling>,
 }
@@ -79,6 +81,17 @@ pub(super) struct Conversion {
     dim: usize,
     bands: Vec<Sideband>,
     terms: Arc<ConversionTerms>,
+    diagonals: Vec<Vec<Z>>,
+    scratch: std::sync::Mutex<SolveScratch>,
+}
+
+#[derive(Default)]
+struct SolveScratch {
+    workspace: GmresWorkspace,
+    work: Vec<Z>,
+    mixed: Vec<Z>,
+    z: Vec<Z>,
+    rhs: Vec<f64>,
 }
 
 fn overlapping_grids(f0: f64, f_in: f64, k: usize) -> bool {
@@ -114,23 +127,37 @@ impl HbPacPlan<'_> {
         SidebandAnalysis::Probe.check_center(self.f0, hz, self.k)?;
         self.prepared.at_center(self.circuit, self.f0, self.k, hz)
     }
-    /// Evaluate offsets in order, discarding numeric factors between solves.
+    /// Return offsets in order. Refresh all numeric pivots at each center.
     pub fn sweep(&self, centers: &[f64], rhs: &[Z]) -> Result<Vec<Vec<Vec<Z>>>> {
-        centers.iter().map(|&hz| self.pac(hz, rhs)).collect()
+        if centers.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.check_drive(0, rhs)?;
+        for &hz in centers {
+            SidebandAnalysis::Probe.check_center(self.f0, hz, self.k)?;
+        }
+        self.prepared
+            .sweep(self.circuit, self.f0, self.k, centers, |system, _| {
+                system.pac(self.circuit, rhs)
+            })
     }
     pub fn pac(&self, hz: f64, rhs: &[Z]) -> Result<Vec<Vec<Z>>> {
         self.pac_at_band(hz, 0, rhs).map(|p| p.0)
     }
     /// Excite a signed band without recentering the finite conversion grid.
     pub fn pac_at_band(&self, hz: f64, l: i32, rhs: &[Z]) -> Result<(Vec<Vec<Z>>, HbPacStats)> {
+        self.check_drive(l, rhs)?;
+        let system = self.at_center(hz)?;
+        system.pac_band(self.circuit, (self.k as i32 + l) as usize, rhs)
+    }
+    fn check_drive(&self, l: i32, rhs: &[Z]) -> Result<()> {
         if l.unsigned_abs() as usize > self.k
             || rhs.len() != self.prepared.pattern.n
             || rhs.iter().any(|z| !z.is_finite())
         {
             return Err(error("invalid HB PAC band or drive"));
         }
-        let system = self.at_center(hz)?;
-        system.pac_band(self.circuit, (self.k as i32 + l) as usize, rhs)
+        Ok(())
     }
     pub fn pxf(&self, hz: f64, output: (Node, Node)) -> Result<XfTable> {
         self.pxf_with_stats(hz, output).map(|p| p.0)
@@ -361,9 +388,7 @@ impl Circuit {
                     derotate: super::phase(-(h as f64) * offset),
                 })
                 .collect(),
-            pairs: (1..=2 * k)
-                .map(|d| (d..=2 * k).map(|hi| (hi - d, hi)).collect())
-                .collect(),
+            pairs: vec![Vec::new(); 2 * k],
         };
         let check_tail =
             matches!(analysis, SidebandAnalysis::Scattering) && self.traits().nonlinear();
@@ -393,7 +418,11 @@ impl Circuit {
 
 impl SidebandAnalysis {
     pub(super) fn check_center(self, f0: f64, center_hz: f64, k: usize) -> Result<()> {
-        if !center_hz.is_finite() || !(1..=super::MAX_HARMONICS).contains(&k) {
+        if !f0.is_finite()
+            || f0 <= 0.
+            || !center_hz.is_finite()
+            || !(1..=super::MAX_HARMONICS).contains(&k)
+        {
             return Err(error("invalid HB conversion orbit or frequency"));
         }
         // PAC/PXF distinguish a real probe from its conjugate. Time-average
@@ -491,6 +520,9 @@ impl PreparedConversion {
                 let row = pattern.row_idx[slot];
                 let (g, c) = bins.split_at_mut(width);
                 gather(row, col, g, c);
+                if g.iter().chain(c.iter()).any(|z| !z.is_finite()) {
+                    return Err(error("non-finite HB conversion Jacobian"));
+                }
                 let exact = (g.iter().all(|&x| x == g[0]) && c.iter().all(|&x| x == c[0]))
                     .then_some((g[0].re, c[0].re));
                 // Separate transforms preserve the precision of small charges.
@@ -540,6 +572,66 @@ impl PreparedConversion {
         k: usize,
         hz: f64,
     ) -> Result<Conversion> {
+        let workers = circuit.workspace.lock().unwrap().workers;
+        let mut system = self.workspace(workers, 2 * k + 1);
+        self.set_center(circuit, f0, k, hz, &mut system)?;
+        Ok(system)
+    }
+
+    // Keep one set of numeric buffers per partition. Small conversions run
+    // entirely inside one job, so inner products never re-enter the pool.
+    pub(super) fn sweep<T: Send>(
+        &self,
+        circuit: &Circuit,
+        f0: f64,
+        k: usize,
+        centers: &[f64],
+        point: impl Fn(&Conversion, f64) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let workers = circuit.workspace.lock().unwrap().workers;
+        let count = 2 * k + 1;
+        let lanes = if BandSolves::new(workers, &self.pattern, count).workers == 1 {
+            workers
+                .min(centers.len())
+                .clamp(1, super::super::lti::SWEEP_CHUNKS)
+        } else {
+            1
+        };
+        let start = |i: usize| i * (centers.len() / lanes) + i.min(centers.len() % lanes);
+        let mut batches: Vec<_> = (0..lanes)
+            .map(|i| Vec::with_capacity(start(i + 1) - start(i)))
+            .collect();
+        parallel(&mut batches, lanes, 1, |i, batch| {
+            let mut system = self.workspace(if lanes == 1 { workers } else { 1 }, count);
+            for &hz in &centers[start(i)..start(i + 1)] {
+                self.set_center(circuit, f0, k, hz, &mut system)?;
+                batch.push(point(&system, hz)?);
+            }
+            Ok(())
+        })?;
+        Ok(batches.into_iter().flatten().collect())
+    }
+
+    fn workspace(&self, workers: usize, count: usize) -> Conversion {
+        let solves = BandSolves::new(workers, &self.pattern, count);
+        Conversion {
+            diagonals: vec![Vec::new(); solves.workers],
+            solves,
+            terms: Arc::clone(&self.terms),
+            dim: self.pattern.n,
+            bands: Vec::with_capacity(count),
+            scratch: Default::default(),
+        }
+    }
+
+    fn set_center(
+        &self,
+        circuit: &Circuit,
+        f0: f64,
+        k: usize,
+        hz: f64,
+        system: &mut Conversion,
+    ) -> Result<()> {
         let frequencies = (-(k as i32)..=k as i32).map(|h| f64::from(h).mul_add(f0, hz));
         // Even disjoint conjugate grids can collapse within one signed
         // grid if the center is too large to resolve a pump increment.
@@ -552,7 +644,7 @@ impl PreparedConversion {
                 "overlapping HB conversion sidebands after adding the center",
             ));
         }
-        self.factor(circuit, frequencies)
+        self.factor_into(circuit, frequencies, system)
     }
 
     pub(super) fn factor(
@@ -560,18 +652,36 @@ impl PreparedConversion {
         circuit: &Circuit,
         frequencies: impl Iterator<Item = f64>,
     ) -> Result<Conversion> {
+        let workers = circuit.workspace.lock().unwrap().workers;
+        let mut system = self.workspace(workers, frequencies.size_hint().1.unwrap_or(0));
+        self.factor_into(circuit, frequencies, &mut system)?;
+        Ok(system)
+    }
+
+    fn factor_into(
+        &self,
+        circuit: &Circuit,
+        frequencies: impl Iterator<Item = f64>,
+        system: &mut Conversion,
+    ) -> Result<()> {
         let pattern = &self.pattern;
-        let mut bands = Vec::with_capacity(frequencies.size_hint().0);
-        let mut waves = Vec::with_capacity(frequencies.size_hint().0);
-        for hz in frequencies {
+        let bands = &mut system.bands;
+        for (index, hz) in frequencies.enumerate() {
             let omega = TAU * hz;
             if !omega.is_finite() {
                 return Err(error("HB conversion sideband frequency overflow"));
             }
-            waves.push(circuit.hb_wave_terms(hz)?);
+            let waves = circuit.hb_wave_terms(hz)?;
+            if let Some(band) = bands.get_mut(index) {
+                band.frequency_hz = hz;
+                band.jw.im = omega;
+                band.waves = waves;
+                continue;
+            }
             bands.push(Sideband {
                 frequency_hz: hz,
                 jw: Z::new(0., omega),
+                waves,
                 lu: self
                     .prototype
                     .get_or_init(|| ComplexGpLu::analyze(pattern))
@@ -580,33 +690,33 @@ impl PreparedConversion {
                     .new_workspace()?,
             });
         }
-        let workers = circuit.workspace.lock().unwrap().workers;
-        parallel(&mut bands, workers, 1, |index, band| {
-            let mut diagonal: Vec<_> = self
-                .terms
-                .means
-                .iter()
-                .map(|&(g, c)| Z::new(g, band.jw.im * c))
-                .collect();
-            for &(row, col, gain) in &waves[index] {
+        let factor = |band: &mut Sideband, diagonal: &mut Vec<Z>| {
+            diagonal.clear();
+            diagonal.extend(
+                self.terms
+                    .means
+                    .iter()
+                    .map(|&(g, c)| Z::new(g, band.jw.im * c)),
+            );
+            for (row, col, gain) in std::mem::take(&mut band.waves) {
                 let start = pattern.col_ptr[col];
                 let offset = pattern.row_idx[start..pattern.col_ptr[col + 1]]
                     .binary_search(&row)
                     .map_err(|_| error("missing HB conversion wave stamp slot"))?;
                 diagonal[start + offset] += gain;
             }
-            band.lu.factor(&diagonal).map_err(|e| {
+            band.lu.factor(diagonal).map_err(|e| {
                 error(format!(
                     "HB conversion sideband at {} Hz preconditioner: {e}",
                     band.frequency_hz
                 ))
             })
-        })?;
-        Ok(Conversion {
-            solves: BandSolves::new(workers, pattern, bands.len()),
-            terms: Arc::clone(&self.terms),
-            dim: pattern.n,
-            bands,
+        };
+        let workers = system.solves.workers;
+        let width = bands.len().div_ceil(workers).max(1);
+        let jobs = bands.chunks_mut(width).zip(&mut system.diagonals);
+        crate::linear::parallel_jobs(jobs, workers, |(part, diagonal)| {
+            part.iter_mut().try_for_each(|band| factor(band, diagonal))
         })
     }
 }
@@ -785,21 +895,33 @@ impl Conversion {
         crate::linear::parallel_chunks(y, n, self.solves.workers, |start, dst| {
             let band = start / n;
             dst.fill(Z::default());
-            let mut pairs = Vec::with_capacity(2);
-            for shift in &self.terms.shifts {
-                pairs.clear();
-                pairs.extend(
-                    shift
-                        .pairs
-                        .iter()
-                        .copied()
-                        .filter(|&(lo, hi)| lo == band || hi == band),
-                );
+            let mut irregular = Vec::new();
+            for (index, shift) in self.terms.shifts.iter().enumerate() {
+                if shift.terms.is_empty() {
+                    continue;
+                }
+                // A single tone has at most two incident pairs per shift,
+                // in increasing hi order. QP uses its actual lattice pairs.
+                let d = index + 1;
+                let neighbors = [(band.saturating_sub(d), band), (band, band + d)];
+                let pairs = if shift.pairs.is_empty() {
+                    &neighbors[usize::from(band < d)..1 + usize::from(band + d < self.bands.len())]
+                } else {
+                    irregular.clear();
+                    irregular.extend(
+                        shift
+                            .pairs
+                            .iter()
+                            .copied()
+                            .filter(|&(lo, hi)| lo == band || hi == band),
+                    );
+                    &irregular[..]
+                };
                 if pairs.is_empty() {
                     continue;
                 }
                 for term in &shift.terms {
-                    for &(lo, hi) in &pairs {
+                    for &(lo, hi) in pairs {
                         let up = term.g + self.bands[hi].jw * term.c;
                         let down = term.g.conj() + self.bands[lo].jw * term.c.conj();
                         match op {
@@ -849,24 +971,29 @@ impl Conversion {
         // Write J = D + E. The diagonal solution x0 = D^-1 b leaves only
         // -E x0 as the residual. This resolves even weak conversion relative
         // to the sidebands themselves rather than the much larger carrier.
-        let mut work = Vec::new();
-        let mut mixed = vec![Z::default(); x.len()];
-        self.precondition_into(&mut x, op, &mut work);
-        self.mixing_into(&x, op, &mut mixed);
-        self.precondition_into(&mut mixed, op, &mut work);
-        let rhs: Vec<_> = mixed.iter().flat_map(|z| [-z.re, -z.im]).collect();
+        let SolveScratch {
+            workspace,
+            work,
+            mixed,
+            z,
+            rhs,
+        } = &mut *self.scratch.lock().unwrap();
+        mixed.resize(x.len(), Z::default());
+        self.precondition_into(&mut x, op, work);
+        self.mixing_into(&x, op, mixed);
+        self.precondition_into(mixed, op, work);
+        rhs.clear();
+        rhs.extend(mixed.iter().flat_map(|z| [-z.re, -z.im]));
         // In real GMRES coordinates each unknown has both quadratures,
         // including h=0. Apply D^-1 J = I + D^-1 E without assembling J.
-        let mut z = Vec::with_capacity(x.len());
-        let mut workspace = GmresWorkspace::default();
         workspace.workers = self.solves.workers;
-        let dx = workspace.solve(&rhs, 1e-14, 1e-12, 32, |v, out| {
+        let dx = workspace.solve(rhs, 1e-14, 1e-12, 32, |v, out| {
             stats.products += 1;
             z.clear();
             z.extend(v.as_chunks::<2>().0.iter().map(|&[re, im]| Z::new(re, im)));
-            self.mixing_into(&z, op, &mut mixed);
-            self.precondition_into(&mut mixed, op, &mut work);
-            for ((a, b), dst) in z.iter().zip(&mixed).zip(out.as_chunks_mut::<2>().0) {
+            self.mixing_into(z, op, mixed);
+            self.precondition_into(mixed, op, work);
+            for ((a, b), dst) in z.iter().zip(mixed.iter()).zip(out.as_chunks_mut::<2>().0) {
                 *dst = [a.re + b.re, a.im + b.im];
             }
         })?;

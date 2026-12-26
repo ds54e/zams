@@ -134,10 +134,19 @@ fn with_context(
     e
 }
 
+#[derive(Clone)]
 struct AcExperiment {
     output: Pair,
     selector: Vec<Z>,
     rhs: Vec<Z>,
+}
+
+#[derive(Default)]
+struct BiasScratch {
+    gradient: Vec<Z>,
+    re: Vec<f64>,
+    im: Vec<f64>,
+    work: Vec<f64>,
 }
 
 struct AcResults<T> {
@@ -456,12 +465,23 @@ impl Partials {
     }
 
     fn dc_derivatives(&self, lambda: &[f64]) -> Result<Vec<f64>> {
-        let mut derivatives = vec![0.; self.labels.len()];
+        self.dc_columns(lambda, |v| v)
+    }
+
+    // Fill either a scalar mismatch vector or the real lanes of the final
+    // phasor table directly, preserving the contribution order per column.
+    fn dc_columns<T: Default + Clone>(
+        &self,
+        lambda: &[f64],
+        real: fn(&mut T) -> &mut f64,
+    ) -> Result<Vec<T>> {
+        let mut derivatives = vec![T::default(); self.labels.len()];
         for s in &self.stamps {
             let weight = voltage(lambda, s.rows.0) - voltage(lambda, s.rows.1);
-            derivatives[s.param] += s.dc.weighted(weight);
+            *real(&mut derivatives[s.param]) += s.dc.weighted(weight);
         }
-        for ((label, value), d) in self.labels.iter().zip(&derivatives) {
+        for ((label, value), d) in self.labels.iter().zip(&mut derivatives) {
+            let d = real(d);
             // Ideal isolation has limiting d(1/R)/dR = 0 in either state.
             let open = *value == f64::INFINITY && label.ends_with(".roff") && *d == 0.;
             if (!value.is_finite() && !open) || !d.is_finite() {
@@ -850,7 +870,7 @@ fn dc_solve(
     bias: Option<Vec<f64>>,
     lambda: Vec<f64>,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
-    dc_solve_many(matrix, rhs, bias, lambda, &mut [])
+    dc_solve_many(matrix, rhs, bias, lambda, &mut [], 1)
 }
 
 fn dc_solve_many(
@@ -859,6 +879,7 @@ fn dc_solve_many(
     bias: Option<Vec<f64>>,
     mut lambda: Vec<f64>,
     extra: &mut [Vec<f64>],
+    workers: usize,
 ) -> Result<(Vec<f64>, Vec<f64>)> {
     let n = matrix.dim();
     let mut a = Csc::from(matrix);
@@ -924,11 +945,19 @@ fn dc_solve_many(
         divide(&mut x, &cols);
         x
     });
-    for lambda in std::iter::once(&mut lambda).chain(extra.iter_mut()) {
-        let selector = warning.then(|| lambda.clone());
+    let solve = |lambda: &mut [f64], work: &mut [f64]| {
         divide(lambda, &cols);
-        lu.solve_transpose(lambda, &mut work);
+        lu.solve_transpose(lambda, work);
         divide(lambda, &rows);
+    };
+    // The rank-warning path may restore the common forward solution. Keep
+    // that verification serial. Otherwise all readouts share immutable LU.
+    let lanes = workers.min(extra.len().saturating_mul(n) / 4096);
+    let parallel = !warning && lanes > 1;
+    let (serial, rest) = extra.split_at_mut(if parallel { 0 } else { extra.len() });
+    for (i, lambda) in std::iter::once(&mut lambda).chain(serial).enumerate() {
+        let selector = warning.then(|| lambda.clone());
+        solve(lambda, &mut work);
         if let Some(selector) = selector {
             let forward = linear.then_some((rhs, x.as_mut_slice()));
             crate::linear::verify_dc_adjoint(matrix, forward, &selector, lambda).map_err(|e| {
@@ -940,13 +969,31 @@ fn dc_solve_many(
             )
         })?;
         }
-        for (stage, values) in [("operating point", &x), ("adjoint", &*lambda)] {
-            if let Some(i) = values.iter().position(|v| !v.is_finite()) {
-                return Err(error(format!("non-finite {stage} at row {i}")));
-            }
+        if warning || i == 0 {
+            check_dc_finite(&x, "operating point")?;
         }
+        check_dc_finite(lambda, "adjoint")?;
+    }
+    if parallel {
+        let chunk_size = rest.len().div_ceil(lanes);
+        crate::linear::parallel_jobs(rest.chunks_mut(chunk_size), lanes, |chunk| {
+            let mut work = vec![0.; n];
+            for h in chunk {
+                solve(h, &mut work);
+                check_dc_finite(h, "adjoint")?;
+            }
+            Ok(())
+        })?;
     }
     Ok((x, lambda))
+}
+
+fn check_dc_finite(v: &[f64], stage: &str) -> Result<()> {
+    if !crate::linear::all_finite(v) {
+        let i = v.iter().position(|x| !x.is_finite()).unwrap();
+        return Err(error(format!("non-finite {stage} at row {i}")));
+    }
+    Ok(())
 }
 
 impl Circuit {
@@ -1409,15 +1456,22 @@ impl Circuit {
         Ok(())
     }
 
-    pub(super) fn sens_output(&self, (p, n): Pair) -> Result<Vec<f64>> {
+    pub(super) fn sens_output(&self, output: Pair) -> Result<Vec<f64>> {
         let mut h = vec![0.; self.core.init.len()];
+        Self::select_output(output, &mut h, |v| v)?;
+        Ok(h)
+    }
+
+    fn select_output<T>((p, n): Pair, h: &mut [T], real: fn(&mut T) -> &mut f64) -> Result<()> {
         for (row, sign) in [(p, 1.), (n, -1.)] {
             if row != GROUND {
-                *h.get_mut(row.0)
-                    .ok_or_else(|| error("unknown sensitivity output row"))? += sign;
+                let entry = h
+                    .get_mut(row.0)
+                    .ok_or_else(|| error("unknown sensitivity output row"))?;
+                *real(entry) += sign;
             }
         }
-        Ok(h)
+        Ok(())
     }
 
     // Factor the unlimited, full-strength DC stamp at the settled switch state.
@@ -1500,11 +1554,7 @@ impl Circuit {
         self.with_sweep_state(|c| {
             let (x, h) = c.dc_adjoint(output, backend)?;
             let parts = c.sens_partials(&x, false)?;
-            let derivatives = parts
-                .dc_derivatives(&h)?
-                .into_iter()
-                .map(|d| Z::new(d, 0.))
-                .collect();
+            let derivatives = parts.dc_columns(&h, |z: &mut Z| &mut z.re)?;
             let y = Z::new(voltage(&x, output.0) - voltage(&x, output.1), 0.);
             Ok(SensitivityTable {
                 parameters: parts.labels,
@@ -1560,19 +1610,16 @@ impl Circuit {
                 .iter()
                 .map(|&p| c.sens_selector(p))
                 .collect::<Result<Vec<_>>>()?;
+            let (workers, _) = c.sens_workers(outputs.len());
             let (x, h) = c.dc_adjoint_with(first, backend, |a, b, bias, v| {
-                dc_solve_many(a, b, bias, v, &mut extra)
+                dc_solve_many(a, b, bias, v, &mut extra, workers)
             })?;
             let parts = c.design_partials(&x, false)?;
             let points = outputs
                 .iter()
                 .zip(std::iter::once(h).chain(extra))
                 .map(|(&(p, n), h)| {
-                    let d = parts
-                        .dc_derivatives(&h)?
-                        .into_iter()
-                        .map(|v| Z::new(v, 0.))
-                        .collect();
+                    let d = parts.dc_columns(&h, |z: &mut Z| &mut z.re)?;
                     point(None, Z::new(voltage(&x, p) - voltage(&x, n), 0.), d)
                 })
                 .collect::<Result<_>>()?;
@@ -1591,17 +1638,27 @@ impl Circuit {
         backend: &Backend,
     ) -> Result<SensitivityTable> {
         self.check_full_sensitivity()?;
-        let drive = self.ac_rhs(None)?;
-        let paths = outputs
-            .iter()
-            .map(|&p| self.ac_experiment(p, drive.clone()))
-            .collect::<Result<Vec<_>>>()?;
+        let (&first, rest) = outputs
+            .split_first()
+            .ok_or_else(|| error("missing AC output"))?;
+        let path = self.ac_experiment(first, self.ac_rhs(None)?)?;
         let result = self.ac_experiments(
             &[hz],
             backend,
             |c, bias| c.design_partials(bias, true),
             |_, p, _| Ok(p),
-            |solve| paths.iter().map(solve).collect::<Result<Vec<_>>>(),
+            |solve| {
+                let mut path = path.clone();
+                let mut points = Vec::with_capacity(outputs.len());
+                points.push(solve(&path)?);
+                for &output in rest {
+                    path.output = output;
+                    path.selector.fill(Z::default());
+                    Self::select_output(output, &mut path.selector, |z| &mut z.re)?;
+                    points.push(solve(&path)?);
+                }
+                Ok(points)
+            },
         )?;
         Ok(SensitivityTable {
             parameters: result.parameters,
@@ -1697,47 +1754,51 @@ impl Circuit {
             let points = matrix.sweep_with_workers(
                 frequencies,
                 workers,
-                init,
-                |worker, _, hz, lu, work, _| {
+                || {
+                    Ok((
+                        init()?,
+                        [Vec::new(), Vec::new(), Vec::new()],
+                        BiasScratch::default(),
+                    ))
+                },
+                |(worker, [x, h, drive], dual), _, hz, lu, work, _| {
+                    // Reuse storage across frequencies, never solved values.
                     let mut last_output = None;
-                    let mut h = Vec::new();
-                    let mut drive = Vec::new();
-                    let mut x = Vec::new();
+                    drive.clear();
                     sample(&mut |path| {
-                        if drive != path.rhs {
+                        if *drive != path.rhs {
                             drive.clone_from(&path.rhs);
-                            x.clone_from(&drive);
-                            lu.solve(&mut x, work);
+                            x.clone_from(drive);
+                            lu.solve(x, work);
                         }
                         if last_output != Some(path.output) {
                             h.clone_from(&path.selector);
-                            lu.solve_transpose(&mut h, work);
+                            lu.solve_transpose(h, work);
                             last_output = Some(path.output);
                         }
                         // A zero adjoint weight can otherwise hide overflow
                         // in a disconnected part of the forward solution.
-                        if !x.iter().chain(&h).all(|v| v.is_finite()) {
+                        if !x.iter().chain(h.iter()).all(|v| v.is_finite()) {
                             return Err(error(format!(
                                 "non-finite AC sensitivity solve at {hz} Hz"
                             )));
                         }
-                        let bias_dual = dc
-                            .as_ref()
-                            .map(|dc| worker.sens_bias_dual(bias, dc, &x, &h, hz))
-                            .transpose()?;
+                        if let Some(dc) = &dc {
+                            worker.fill_bias_dual(bias, dc, x, h, hz, dual)?;
+                        }
                         let mut derivatives = vec![Z::default(); parts.labels.len()];
                         for s in &parts.stamps {
                             derivatives[s.param] += if s.drive == Z::default() {
-                                s.ac_matrix(&h, &x, hz)
+                                s.ac_matrix(h, x, hz)
                             } else {
-                                difference(&h, s.rows) * s.drive
+                                difference(h, s.rows) * s.drive
                             };
-                            if let Some(dual) = &bias_dual {
-                                derivatives[s.param] += s.ac_bias(dual);
+                            if dc.is_some() {
+                                derivatives[s.param] += s.ac_bias(&dual.gradient);
                             }
                         }
-                        let point = point(Some(hz), difference(&x, path.output), derivatives)?;
-                        project(hz, point, &h)
+                        let point = point(Some(hz), difference(x, path.output), derivatives)?;
+                        project(hz, point, h)
                     })
                 },
             )?;
@@ -1752,14 +1813,43 @@ impl Circuit {
     // (∂G/∂bias[j]) x = (D_x G)[:,j], likewise for C. Nonintegrable AC
     // models instead difference each bias coordinate and contract with x.
     fn sens_bias_dual(&self, bias: &[f64], dc: &GpLu, x: &[Z], h: &[Z], hz: f64) -> Result<Vec<Z>> {
-        let mut gradient = vec![Z::default(); bias.len()];
-        self.ac_bias_gradient(bias, x, h, hz, &mut gradient)?;
-        let mut re = gradient.iter().map(|z| z.re).collect::<Vec<_>>();
-        let mut im = gradient.iter().map(|z| z.im).collect::<Vec<_>>();
-        let mut work = vec![0.; bias.len()];
-        dc.solve_transpose(&mut re, &mut work);
-        dc.solve_transpose(&mut im, &mut work);
-        Ok(re.into_iter().zip(im).map(|(r, i)| Z::new(r, i)).collect())
+        let mut dual = BiasScratch::default();
+        self.fill_bias_dual(bias, dc, x, h, hz, &mut dual)?;
+        Ok(dual.gradient)
+    }
+
+    fn fill_bias_dual(
+        &self,
+        bias: &[f64],
+        dc: &GpLu,
+        x: &[Z],
+        h: &[Z],
+        hz: f64,
+        dual: &mut BiasScratch,
+    ) -> Result<()> {
+        let BiasScratch {
+            gradient,
+            re,
+            im,
+            work,
+        } = dual;
+        gradient.clear();
+        gradient.resize(bias.len(), Z::default());
+        self.ac_bias_gradient(bias, x, h, hz, gradient)?;
+        work.resize(bias.len(), 0.);
+        re.clear();
+        im.clear();
+        re.extend(gradient.iter().map(|v| v.re));
+        im.extend(gradient.iter().map(|v| v.im));
+        dc.solve_transpose(re, work);
+        dc.solve_transpose(im, work);
+        for ((z, &r), &i) in gradient.iter_mut().zip(re.iter()).zip(im.iter()) {
+            *z = Z::new(r, i);
+            if !z.is_finite() {
+                return Err(error(format!("non-finite AC bias adjoint at {hz} Hz")));
+            }
+        }
+        Ok(())
     }
 
     fn ac_bias_gradient(

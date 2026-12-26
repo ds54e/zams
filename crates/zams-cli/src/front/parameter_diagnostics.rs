@@ -896,6 +896,33 @@ fn missing_param_value_does_not_consume_the_next_assignment() {
 }
 
 #[test]
+fn parameter_errors_keep_utf8_include_locations_and_the_failing_definition() -> Result<()> {
+    let dir = crate::Scratch::new()?;
+    let path = dir.0.join("root.sp");
+    let include = dir.0.join("偏置µ.inc");
+    std::fs::write(
+        &path,
+        "parameters\n.include \"偏置µ.inc\"\nR1 out 0 1k\n.ic V(out)=0",
+    )?;
+    for (rhs, reason) in [
+        ("3*λ", "expected expression near \"λ}\""),
+        ("3*🛰", "expected expression near \"🛰}\""),
+        ("absent+1", "undefined parameter absent"),
+        ("Alias+1", ".param dependency cycle: alias -> gain -> alias"),
+    ] {
+        std::fs::write(
+            &include,
+            format!("* Ω\n.param alias=GAIN\n.param Gain={{{rhs}}}\n.param z=unknown"),
+        )?;
+        let expected = format!("{}:3: {reason} (in parameter gain)", include.display());
+        for result in [elaborate(&path), parse_spice_file(&path)] {
+            assert_eq!(result.expect_err(rhs).to_string(), expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn parameter_cycles_report_only_the_loop_at_the_closing_expression() -> Result<()> {
     let dir = crate::Scratch::new()?;
     let path = dir.0.join("loop.sp");

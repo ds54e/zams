@@ -110,6 +110,9 @@ fn leakage(b: &mut Bench, state: State) -> Result<Leakage> {
             }
         }
     }
+    if !(power * 1e9).is_finite() || !rail.is_finite() || gate.iter().any(|i| !i.is_finite()) {
+        return Err("non-finite Liberty leakage measurement".into());
+    }
     Ok(Leakage {
         state,
         power,
@@ -137,9 +140,21 @@ fn segment_charge(p: &[(f64, f64)]) -> f64 {
     0.5 * (p[1].0 - p[0].0) * (p[1].1 + p[0].1)
 }
 
+fn check_wave(w: &Wave, scale: f64) -> Result<()> {
+    if w.len() < 2
+        || w.iter()
+            .any(|&(t, y)| !t.is_finite() || t < 0. || !(y * scale).is_finite())
+        || w.windows(2).any(|p| p[0].0 >= p[1].0)
+    {
+        return Err("invalid or incomplete Liberty waveform".into());
+    }
+    Ok(())
+}
+
 // Limit pointwise interpolation error, then check the integral of the
 // actual retained polygon. Keep times relative to the original stimulus.
 fn thin(w: Wave, expected: f64, rail_charge: f64) -> Result<Wave> {
+    check_wave(&w, 1e3)?;
     let peak = w.iter().map(|p| p.1.abs()).fold(0., f64::max);
     let mut stack = vec![(0, w.len() - 1)];
     let mut keep = vec![false; w.len()];
@@ -180,13 +195,16 @@ fn thin(w: Wave, expected: f64, rail_charge: f64) -> Result<Wave> {
         for i in 1..candidate.len() {
             let prev = (candidate[i - 1].0 * 1e9) as f32;
             let mut time = (candidate[i].0 * 1e9) as f32;
-            if !time.is_finite() {
+            if !prev.is_finite() || !time.is_finite() || time * 1e-9 < f32::MIN_POSITIVE {
                 return Err("CCS time outside Liberty index range".into());
             }
             if time * 1e-9 <= prev * 1e-9 {
                 time = prev.next_up();
                 while time * 1e-9 <= prev * 1e-9 {
                     time = time.next_up();
+                }
+                if !time.is_finite() {
+                    return Err("CCS time outside Liberty index range".into());
                 }
                 candidate[i].0 = f64::from(time) * 1e-9;
             }
@@ -311,6 +329,9 @@ fn hidden_energy(
         let extended = measure(low, 0.5 * s.settle, step)?;
         let center = (a + b) * 0.5;
         let radius = (a - b).abs() * 0.5 + (a - extended).abs();
+        if !(center * 1e12).is_finite() || !radius.is_finite() {
+            return Err("non-finite Liberty hidden energy".into());
+        }
         if radius <= 0.03 * center.abs().max(0.02 * cap * v * v) {
             return Ok((center, radius));
         }
@@ -357,6 +378,18 @@ fn extra_charge(b: &mut Bench, pin: usize, slew: f64, load: f64, leaks: &[Leakag
         - after.gate[pin] * (w.stop - w.mid))
 }
 
+// Delay and energy can be signed. Check the actual ns and pJ values since
+// a finite SI measurement can overflow during unit conversion.
+fn check_point(delay: f64, transition: f64, energy: f64) -> Result<()> {
+    if !(delay * 1e9).is_finite() || !(transition * 1e9).is_finite() || transition < 0. {
+        return Err("invalid Liberty delay or transition".into());
+    }
+    if !(energy * 1e12).is_finite() {
+        return Err("non-finite Liberty internal energy".into());
+    }
+    Ok(())
+}
+
 fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
     let s = b.spec;
     let v = s.rails[0];
@@ -373,6 +406,7 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
     } else {
         combinational(b, j)?
     };
+    check_wave(&t.output, 1.)?;
     let dv = t.output.last().unwrap().1 - t.output[0].1;
     let swing = if j.rise { dv } else { -dv };
     if !(0.99 * v..=1.01 * v).contains(&swing) {
@@ -433,7 +467,7 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
             displacement / (if input_rise { v / 2. } else { -v / 2. })
         }
     });
-    if cap.iter().any(|c| !c.is_finite() || *c < 0.) {
+    if cap.iter().any(|c| !(c * 1e12).is_finite() || *c < 0.) {
         return Err(format!(
             "{} {}: invalid receiver capacitance {cap:?} F",
             b.cell.name, b.cell.pins[j.arc.pin]
@@ -444,6 +478,9 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
     // The earlier CCS trace can still include conditioning feedthrough.
     let energy_swing = if clock_arc {
         let i = t.output.partition_point(|p| p.0 < w.energy_from);
+        if i == 0 || i == t.output.len() {
+            return Err("clock energy boundary outside measured waveform".into());
+        }
         let (a, x) = t.output[i - 1];
         let (b, y) = t.output[i];
         t.output.last().unwrap().1 - (x + (y - x) * (w.energy_from - a) / (b - a))
@@ -457,6 +494,7 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
         } else {
             0.
         };
+    check_point(delay, transition, internal)?;
     let audit = if s.audit {
         let raw = [
             j.slew,
@@ -472,6 +510,9 @@ fn characterize(b: &mut Bench, j: Probe, leaks: &[Leakage]) -> Result<Point> {
             cap[1],
             t.charge.iter().sum(),
         ];
+        if raw.iter().any(|x| !x.is_finite()) {
+            return Err("non-finite Liberty audit measurement".into());
+        }
         format!(
             r#"{{"cell":"{}","pin":"{}","mask":{},"rise":{},"raw":{raw:?},"output":{:?},"meter":{:?}}}"#,
             b.cell.name,
@@ -615,20 +656,63 @@ pub(super) fn library(s: &Spec, slews: &[f64], loads: &[f64]) -> String {
     out
 }
 
-pub fn generate(s: &Spec) -> Result<Report> {
-    let mut slews = s.slews.clone();
-    let mut loads = s.loads.clone();
-    for axis in [&mut slews, &mut loads] {
-        axis.sort_by(f64::total_cmp);
-        if axis
-            .windows(2)
-            .any(|p| format!("{:.14e}", p[0]) == format!("{:.14e}", p[1]))
+fn sorted_axis(values: &[f64], scale: f64) -> Result<Vec<f64>> {
+    let mut axis = values.to_vec();
+    axis.sort_by(f64::total_cmp);
+    if axis.is_empty() {
+        return Err("empty Liberty axis".into());
+    }
+    // Match the printed units, then OpenSTA's binary32 conversion back
+    // to SI. Distinct input decimals can collapse at either step.
+    let mut previous = None;
+    for &value in &axis {
+        let index = format!("{:.14e}", value * scale).parse::<f32>()?;
+        let si = index * scale.recip() as f32;
+        if !si.is_finite()
+            || si < 0.
+            || (value != 0. && si == 0.)
+            || previous.is_some_and(|prev| si <= prev)
         {
             return Err("nonmonotone rounded Liberty axis".into());
         }
+        previous = Some(si);
     }
+    Ok(axis)
+}
+
+fn check_macro(report: &Report) -> Result<()> {
+    for model in &report.models {
+        for sample in model.samples.iter().flatten() {
+            check_point(sample.delay, sample.slew, sample.energy)?;
+        }
+    }
+    // The macro report retains total power but individual rails and pin
+    // capacitances are only available here in their serialized units.
+    // Check numeric attributes only: e.g. "inf" is a legal terminal name.
+    for line in report.text.lines().map(str::trim_start) {
+        let kind =
+            if line.starts_with("cell_leakage_power :") || line.starts_with("leakage_power (") {
+                "leakage"
+            } else if line.starts_with("capacitance :") {
+                "capacitance"
+            } else {
+                continue;
+            };
+        let value = line.rsplit_once(" : ").and_then(|(_, s)| s.split_once(';'));
+        if !value.is_some_and(|(v, _)| v.parse::<f64>().is_ok_and(f64::is_finite)) {
+            return Err(format!("non-finite Liberty macro {kind}").into());
+        }
+    }
+    Ok(())
+}
+
+pub fn generate(s: &Spec) -> Result<Report> {
+    let slews = sorted_axis(&s.slews, 1e9)?;
+    let loads = sorted_axis(&s.loads, 1e12)?;
     if let Some(m) = &s.mac {
-        return super::macro_cell::generate(s, m);
+        let report = super::macro_cell::generate(s, m)?;
+        check_macro(&report)?;
+        return Ok(report);
     }
     let mut report = Report {
         text: library(s, &slews, &loads),
@@ -638,11 +722,14 @@ pub fn generate(s: &Spec) -> Result<Report> {
         let out = &mut report.text;
         let (leaks, n) = sweep(s, c, &states(c), |b, &m| leakage(b, m))?;
         report.fallbacks += n;
+        let mean = leaks.iter().map(|l| l.power).sum::<f64>() * 1e9 / leaks.len() as f64;
+        if !mean.is_finite() {
+            return Err("non-finite Liberty cell leakage power".into());
+        }
         writeln!(
             out,
-            "  cell ({}) {{\n    cell_leakage_power : {:.14e};",
-            c.name,
-            leaks.iter().map(|l| l.power).sum::<f64>() * 1e9 / leaks.len() as f64
+            "  cell ({}) {{\n    cell_leakage_power : {mean:.14e};",
+            c.name
         )
         .unwrap();
         for l in &leaks {

@@ -3,8 +3,7 @@
 //! An interior seal names the natural successor to regenerate on restore.
 use super::*;
 use crate::disk_io::{invalid, Decoder, Encoder};
-use std::collections::BTreeSet;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 
 const MAGIC: &[u8; 10] = b"ZAMSBRCKP1";
 // Budgeted hosts observe the furthest mesh point after a fixed number of
@@ -18,6 +17,9 @@ const RAMP_RECORD_BYTES: usize = 3 * size_of::<f64>();
 // Restore must not execute an unbounded number of DAE solves from a short image.
 const MAX_REPLAY_STEPS: u64 = 65_536;
 const MAX_IMAGE_BYTES: usize = 512 * 1024 * 1024;
+// Two timestamps, solver time, four routing words, two flags and a logic tag.
+const LOGIC_RECORD_BYTES: usize = 2 * 16 + 6 * 8 + 2;
+const DELIVERY_BYTES: usize = 2 * 16 + 3 * 8 + 1;
 
 /// A self-contained solver-bridge image for a compatibly configured bridge.
 /// Hosts can frame these bytes alongside their own digital scheduler state.
@@ -42,7 +44,13 @@ impl BridgeCheckpoint {
     fn read_limited(mut input: impl Read, limit: usize) -> Result<Self> {
         let read_error = |e| error(format!("reading bridge checkpoint: {e}"));
         let mut header = [0; MAGIC.len()];
-        input.read_exact(&mut header).map_err(read_error)?;
+        if limit < header.len() + 8 {
+            return Err(error("bridge checkpoint exceeds image-size limit"));
+        }
+        input.read_exact(&mut header).map_err(|e| match e.kind() {
+            ErrorKind::UnexpectedEof => error("truncated bridge checkpoint header"),
+            _ => read_error(e),
+        })?;
         if &header != MAGIC {
             return Err(error("invalid bridge checkpoint header"));
         }
@@ -163,7 +171,14 @@ impl AnalogSolverBridge {
         {
             return Err(error("bridge checkpoint requires a sealed boundary"));
         }
-        let mut w = Encoder(MAGIC.to_vec());
+        let header = 128usize
+            .saturating_add(8usize.saturating_mul(self.producers.len()))
+            .saturating_add(16usize.saturating_mul(self.seq.len()));
+        if header > MAX_IMAGE_BYTES {
+            return Err(error("bridge checkpoint exceeds image-size limit"));
+        }
+        let mut w = Encoder(Vec::with_capacity(header));
+        w.0.extend_from_slice(MAGIC);
         w.word(self.routing_hash());
         w.time(self.phi);
         for v in [self.generation, self.event_hash, self.a2d, self.d2a] {
@@ -187,22 +202,26 @@ impl AnalogSolverBridge {
             w.time(t);
         }
         w.word(self.groups.len() as u64);
-        let mut tails = Vec::with_capacity(self.groups.len());
-        for g in &self.groups {
-            tails.push(g.encode_checkpoint(&mut w)?);
+        let mut tails = Vec::new();
+        for (i, g) in self.groups.iter().enumerate() {
+            let tail = g.encode_checkpoint(&mut w)?;
+            if preserve_lookahead && !tail.is_empty() {
+                tails.resize(i, &[][..]);
+                tails.push(tail);
+            }
             if w.0.len() > MAX_IMAGE_BYTES - 8 {
                 return Err(error("bridge checkpoint exceeds image-size limit"));
             }
         }
         if preserve_lookahead {
-            let with_stops = tails.iter().any(|tail| !tail.is_empty());
+            let with_stops = !tails.is_empty();
             w.0.extend(if with_stops {
                 LOOKAHEAD_STOPS
             } else {
                 LOOKAHEAD_MAGIC
             });
             let mut remaining = MAX_REPLAY_STEPS;
-            for (g, tail) in self.groups.iter().zip(tails) {
+            for (i, g) in self.groups.iter().enumerate() {
                 let steps = g
                     .accepted()
                     .checked_sub(g.anchor.state.stats.accepted)
@@ -214,6 +233,7 @@ impl AnalogSolverBridge {
                 w.word(steps);
                 w.time(g.through);
                 if with_stops {
+                    let tail = tails.get(i).copied().unwrap_or_default();
                     w.word(tail.len() as u64);
                     for &(end, limit) in tail {
                         w.time(end);
@@ -256,36 +276,45 @@ impl AnalogSolverBridge {
         let event_hash = r.word()?;
         let a2d = r.word()?;
         let d2a = r.word()?;
+        a2d.checked_add(d2a).ok_or_else(invalid)?;
         // Certification can name a group before it has an output. Additional
         // host-defined producer IDs must be registered on the destination.
-        let bound: BTreeSet<_> = self
-            .groups
-            .iter()
-            .flat_map(|group| {
-                group
-                    .sim
-                    .boundary_guards()
-                    .map(|g| g.part)
-                    .chain(group.bindings.values().map(|b| b.part))
-            })
-            .collect();
         let count = r.count(8)?;
         if count > self.producers.len().saturating_add(self.groups.len()) {
             return Err(invalid());
         }
-        let producers = (0..count).map(|_| r.id()).collect::<Result<Vec<_>>>()?;
-        if !producers.windows(2).all(|p| p[0] < p[1])
-            || producers.iter().any(|&p| {
-                p as usize >= self.groups.len() && self.producers.binary_search(&p).is_err()
-            })
-            || bound.iter().any(|p| producers.binary_search(p).is_err())
-        {
+        let mut producers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let p = r.id()?;
+            if producers.last().is_some_and(|&last| last >= p)
+                || (p as usize >= self.groups.len() && self.producers.binary_search(&p).is_err())
+            {
+                return Err(invalid());
+            }
+            producers.push(p);
+        }
+        let sequences = r.count(16)?;
+        if sequences > count {
             return Err(invalid());
         }
+        // Mark registered routes by producer position, independent of the
+        // magnitude of the IDs or the number of guards sharing a producer.
+        let mut bound = vec![false; count];
+        for group in &self.groups {
+            for part in group
+                .sim
+                .boundary_guards()
+                .map(|g| g.part)
+                .chain(group.bindings.values().map(|b| b.part))
+            {
+                let i = producers.binary_search(&part).map_err(|_| invalid())?;
+                bound[i] = true;
+            }
+        }
         let mut seq = BTreeMap::new();
-        for _ in 0..r.count(16)? {
+        for _ in 0..sequences {
             let p = r.id()?;
-            if !bound.contains(&p) {
+            if !bound[producers.binary_search(&p).map_err(|_| invalid())?] {
                 return Err(invalid());
             }
             let published = r.word()?;
@@ -319,11 +348,13 @@ impl AnalogSolverBridge {
             ramps = Decoder(records);
         }
         let mut groups = Vec::with_capacity(self.groups.len());
-        let mut legacy_stops = Vec::with_capacity(self.groups.len());
-        for g in &self.groups {
+        let mut legacy_stops = Vec::new();
+        for (i, g) in self.groups.iter().enumerate() {
             let (group, tail) = g.decode_checkpoint(&mut r, phi, stop, &mut ramps)?;
             groups.push(group);
-            legacy_stops.push(tail);
+            if !tail.is_empty() {
+                legacy_stops.push((i, tail));
+            }
         }
         if !r.0.is_empty() {
             let with_stops = r.0.starts_with(LOOKAHEAD_STOPS);
@@ -333,28 +364,55 @@ impl AnalogSolverBridge {
                 LOOKAHEAD_MAGIC
             };
             r.0 = r.0.strip_prefix(magic).ok_or_else(invalid)?;
+            if with_stops && !legacy_stops.is_empty() {
+                return Err(invalid());
+            }
+            for (i, legacy) in legacy_stops {
+                groups[i].replay_stops.extend(legacy);
+            }
             let mut remaining = MAX_REPLAY_STEPS;
-            for (g, legacy) in groups.iter_mut().zip(legacy_stops) {
+            for (g, old) in groups.iter_mut().zip(&self.groups) {
                 let steps = r.word()?;
                 let through = r.time()?;
                 remaining = remaining.checked_sub(steps).ok_or_else(invalid)?;
                 if with_stops {
-                    if !legacy.is_empty() {
+                    let count = r.count(32)?;
+                    // Each speculative stop ends a distinct accepted step.
+                    if count as u64 > steps {
                         return Err(invalid());
                     }
-                    let count = r.count(32)?;
                     g.read_replay_stops(&mut r, count, g.through)?;
-                } else {
-                    g.replay_stops.extend(legacy);
                 }
                 if g.replay_stops.last().is_some_and(|r| r.0 > through) {
                     return Err(invalid());
+                }
+                if steps != 0 {
+                    g.bindings.clone_from(&old.bindings);
                 }
                 g.restore_lookahead(steps, through)?;
             }
             if !r.0.is_empty() {
                 return Err(invalid());
             }
+        }
+        // The public bridge metrics sum these counters across groups.
+        let mut totals = [0_u64; 4];
+        for g in &groups {
+            let counts = [
+                g.anchor.state.stats.accepted,
+                g.wasted,
+                g.replayed_steps.load(Ordering::Relaxed),
+                g.rollbacks,
+            ];
+            for (total, n) in totals.iter_mut().zip(counts) {
+                *total = total.checked_add(n).ok_or_else(invalid)?;
+            }
+        }
+        // Transfer static routing only after all fallible work. Only groups
+        // that actually replayed steps needed private copies of the bindings.
+        for (g, old) in groups.iter_mut().zip(&mut self.groups) {
+            g.inputs = std::mem::take(&mut old.inputs);
+            g.bindings = std::mem::take(&mut old.bindings);
         }
         self.groups = groups;
         self.phi = phi;
@@ -369,6 +427,8 @@ impl AnalogSolverBridge {
         Ok(())
     }
 }
+
+type GuardRoute = ((u32, u32), usize, u32);
 
 impl Timeline {
     fn restore_lookahead(&mut self, steps: u64, through: PhysTime) -> Result<()> {
@@ -395,7 +455,34 @@ impl Timeline {
         self.bindings.get(&slot).filter(|b| b.part == part)
     }
 
-    fn has_guard(&self, key: (u32, u32), driver: Option<AmsDriverHandle>) -> bool {
+    // Avoid a full guard scan per record on wide buses. Keep all drivers
+    // for a shared slot, since only queued records identify the driver.
+    fn guard_routes(&self, records: usize) -> Vec<GuardRoute> {
+        if records <= 16 || self.sim.guards.len() <= 16 {
+            return Vec::new();
+        }
+        let mut routes = Vec::with_capacity(self.sim.guards.len());
+        routes.extend(
+            self.sim
+                .boundary_guards()
+                .map(|g| ((g.part, g.slot), g.driver.net.0, g.driver.ordinal)),
+        );
+        routes.sort_unstable();
+        routes
+    }
+
+    fn has_guard(
+        &self,
+        routes: &[GuardRoute],
+        key: (u32, u32),
+        driver: Option<AmsDriverHandle>,
+    ) -> bool {
+        if !routes.is_empty() {
+            return match driver {
+                Some(d) => routes.binary_search(&(key, d.net.0, d.ordinal)).is_ok(),
+                None => routes.binary_search_by_key(&key, |r| r.0).is_ok(),
+            };
+        }
         self.sim
             .boundary_guards()
             .any(|g| (g.part, g.slot) == key && driver.is_none_or(|d| d == g.driver))
@@ -427,10 +514,10 @@ impl Timeline {
         Ok((projected < at || at == recorded) && (seconds - time).abs() <= rounding)
     }
 
-    fn valid_publication(&self, e: &Publication) -> bool {
+    fn valid_publication(&self, e: &Publication, routes: &[GuardRoute]) -> bool {
         let key = (e.part, e.slot);
         match (&e.value, e.norton_sample) {
-            (AmsValue::Logic { .. }, None) => self.has_guard(key, Some(e.driver)),
+            (AmsValue::Logic { .. }, None) => self.has_guard(routes, key, Some(e.driver)),
             (AmsValue::Norton { g, j }, Some((v, i))) => {
                 self.norton_binding(key).is_some_and(|b| {
                     e.driver == b.driver
@@ -483,15 +570,29 @@ impl Timeline {
         // Both LU promotion and affine probe anchors belong to the sealed
         // mark. Leave the live lookahead caches intact.
         let disk = self.disk_template()?.save_bridge_group()?;
-        w.blob(&disk);
-        // A tag distinct from either legacy successor flag introduces the
-        // historical limits only in images that actually need them.
         let successor = self
             .committed_dense
             .as_ref()
             .map(|d| self.physical(d.end))
             .transpose()?;
         let horizon = successor.unwrap_or(left.at);
+        // The queue is time ordered. Include only the sealed prefix and
+        // reserve its space before copying the nested image into the frame.
+        let pending = self.queue.partition_point(|q| q.at <= horizon);
+        let additional = disk
+            .len()
+            .saturating_add(pending.saturating_mul(LOGIC_RECORD_BYTES))
+            .saturating_add(self.delivered.len().saturating_mul(DELIVERY_BYTES))
+            .saturating_add(8 + 1 + 8 + 8 + 24 + 8);
+        if w.0.len().saturating_add(additional) > MAX_IMAGE_BYTES {
+            return Err(error("bridge checkpoint exceeds image-size limit"));
+        }
+        // Leave room for a successor, Norton sample and lookahead trailer.
+        w.0.reserve(additional + 128);
+        w.blob(&disk);
+        drop(disk);
+        // A tag distinct from either legacy successor flag introduces the
+        // historical limits only in images that actually need them.
         let stop_count = if horizon == left.at {
             0
         } else {
@@ -518,9 +619,8 @@ impl Timeline {
         }
         // A crossing at a corner may already be queued by lookahead on the
         // interval to its right. Preserve its recording time for input rollback.
-        let pending = || self.queue.iter().take_while(|q| q.at <= horizon);
-        w.word(pending().count() as u64);
-        for q in pending() {
+        w.word(pending as u64);
+        for q in self.queue.range(..pending) {
             q.encode(w)?;
         }
         w.word(self.delivered.len() as u64);
@@ -573,8 +673,6 @@ impl Timeline {
             VecDeque::new(),
         );
         g.host_workers = self.host_workers;
-        g.inputs.clone_from(&self.inputs);
-        g.bindings.clone_from(&self.bindings);
         g.stop = stop;
         g.dense_stream = self.dense_stream;
         if let Some(rest) = r.0.strip_prefix(&[3]) {
@@ -582,10 +680,7 @@ impl Timeline {
                 return Err(invalid());
             }
             r.0 = rest;
-            let x = r.floats(anchor.state.x.len())?;
-            if x.iter().any(|v| !v.is_finite()) {
-                return Err(invalid());
-            }
+            let x = r.finite_floats(anchor.state.x.len())?;
             anchor.state.noise_right_limit.get_or_init(|| x);
         }
         if let Some(rest) = r.0.strip_prefix(&[2]) {
@@ -603,10 +698,21 @@ impl Timeline {
         let horizon = successor.unwrap_or(at);
         // Older group records included the whole speculative history. Only
         // the optional lookahead trailer authorizes replaying that suffix.
-        let split = g.replay_stops.partition_point(|r| r.0 <= horizon);
-        let legacy = g.replay_stops[split..].to_vec();
-        g.truncate_replay_stops(horizon);
-        for _ in 0..r.count(64)? {
+        let legacy = if successor.is_none() {
+            std::mem::take(&mut g.replay_stops)
+        } else {
+            let split = g.replay_stops.partition_point(|r| r.0 <= horizon);
+            let tail = g.replay_stops[split..].to_vec();
+            g.truncate_replay_stops(horizon);
+            tail
+        };
+        let pending = r.count(LOGIC_RECORD_BYTES)?;
+        let ports = self.sim.guards.len() + self.bindings.len();
+        // Multiple publications per port are legal. Bound speculative
+        // allocation by the destination topology, not an untrusted count.
+        g.queue.reserve(pending.min(ports));
+        let mut routes = self.guard_routes(pending);
+        for _ in 0..pending {
             let q = Queued::decode(r)?;
             if !g.valid_event_clock(
                 q.at,
@@ -617,13 +723,14 @@ impl Timeline {
                 || stop.is_some_and(|s| q.at > s)
                 || (q.recorded > horizon && q.at != horizon)
                 || g.queue.back().is_some_and(|prev| prev.at > q.at)
-                || !self.valid_publication(&q.event)
+                || !self.valid_publication(&q.event, &routes)
             {
                 return Err(invalid());
             }
             g.queue.push_back(q);
         }
         let right = if let Some(end) = successor {
+            g.sim.stats.accepted.checked_add(1).ok_or_else(invalid)?;
             let limit = g.natural_step_limit(at);
             let (dense, _) = Self::observed_step(&self.bindings, &mut g.sim, limit)?;
             if g.physical(g.sim.time)? != end {
@@ -644,7 +751,14 @@ impl Timeline {
         if g.committed_hash() != sealed_hash {
             return Err(error("bridge checkpoint sealed trajectory mismatch"));
         }
-        for _ in 0..r.count(57)? {
+        let delivered = r.count(DELIVERY_BYTES)?;
+        if delivered > ports {
+            return Err(invalid());
+        }
+        if routes.is_empty() {
+            routes = self.guard_routes(delivered);
+        }
+        for _ in 0..delivered {
             let key = (r.id()?, r.id()?);
             let d = Delivery {
                 at: r.time()?,
@@ -655,7 +769,7 @@ impl Timeline {
             let bound = if d.norton_sample.is_some() {
                 self.norton_binding(key).is_some()
             } else {
-                self.has_guard(key, None)
+                self.has_guard(&routes, key, None)
             };
             if !bound
                 || d.at > phi
@@ -676,6 +790,8 @@ impl Timeline {
             && (g.queue.iter().any(|q| q.at == at && q.recorded > at)
                 || g.delivered.values().any(|d| d.at == at && d.recorded > at))
         {
+            g.sim.stats.accepted.checked_add(1).ok_or_else(invalid)?;
+            g.bindings.clone_from(&self.bindings);
             let limit = legacy
                 .first()
                 .map_or_else(|| g.natural_step_limit(at), |r| g.seconds(r.1));
@@ -708,15 +824,15 @@ impl Queued {
         let e = &self.event;
         w.time(self.at);
         w.time(self.recorded);
-        w.float(e.time);
-        for v in [
+        let fields = [
+            e.time.to_bits(),
             e.part.into(),
             e.slot.into(),
             e.driver.net.0 as u64,
             e.driver.ordinal.into(),
-        ] {
-            w.word(v);
-        }
+        ]
+        .map(u64::to_le_bytes);
+        w.0.extend_from_slice(fields.as_flattened());
         match e.value {
             AmsValue::Norton { g, j } => {
                 w.flag(true);

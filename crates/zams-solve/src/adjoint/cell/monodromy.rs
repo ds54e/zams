@@ -102,19 +102,35 @@ impl TangentStep {
         start: &Point,
         step: &Step,
         phases: Option<&Phases>,
+        pool: &mut LuTemplatePool,
+        cache: &mut StepCache,
     ) -> Result<Self> {
         let h = step.end.t - start.t;
+        // A Gear step needs an older charge tangent outside the one-step map.
+        if step.method == Method::Gear2 {
+            return Err(error("monodromy requires a one-step method without Gear history").into());
+        }
+        if !(h > 0. && h.is_finite()) {
+            return Err(error("invalid monodromy step width").into());
+        }
         if phases.is_some() && step.guard.is_some() {
             return Err(
                 error("Bloch boundary requires fixed event times in the repeated cell").into(),
             );
         }
-        let points: Vec<_> = std::iter::once(start)
-            .chain(step.middle())
-            .chain([&step.end])
-            .collect();
-        let (biases, stages) =
-            linearize_step(&segment.circuit, &points, step, h, |m| lift(m, phases))?;
+        let points: &[_] = match step.middle() {
+            Some(mid) => &[start, mid, &step.end],
+            None => &[start, &step.end],
+        };
+        let (biases, stages) = linearize_step_with_pool(
+            &segment.circuit,
+            points,
+            step,
+            h,
+            |m| lift(m, phases),
+            pool,
+            cache,
+        )?;
         let n = biases[0].f.dim();
         let end_time = if let Some(g) = &step.guard {
             let (velocity, rate) = guard_velocity(g, h, &biases, &stages, &mut vec![0.; n])?;
@@ -149,8 +165,9 @@ impl TangentStep {
         for (k, stage) in stages.into_iter().enumerate() {
             let mut ramps = vec![];
             ramp_columns(segment, points[k + 1].t, h, 1., &mut ramps);
-            let mut parents = vec![];
-            let mut forcing = vec![(points[k + 1].t, 1.)];
+            let mut parents = Vec::with_capacity(stage.history.len());
+            let mut forcing = Vec::with_capacity(2);
+            forcing.push((points[k + 1].t, 1.));
             for term in stage.history {
                 if term.flow != 0. {
                     forcing.push((biases[term.parent].t, term.flow));
@@ -186,23 +203,24 @@ impl TangentStep {
 
     fn apply(
         &self,
-        x: Vec<f64>,
+        states: &mut [Vec<f64>],
         time: &mut f64,
         events: &mut [f64],
         work: &mut [f64],
         mut tone: Option<&mut Tone>,
-    ) -> Result<Vec<f64>> {
+    ) -> Result<()> {
         let mut end = match self.end_time {
             EndTime::FromStart => *time,
             EndTime::FromEvent(i) => events[i],
             _ => 0.,
         };
-        let mut states = vec![x];
-        for stage in &self.stages {
-            let mut rhs = vec![0.; work.len()];
-            stage.add_parents(&states, &mut rhs);
-            subtract_scaled(&mut rhs, &stage.left_time, *time);
-            subtract_scaled(&mut rhs, &stage.right_time, end);
+        for (k, stage) in self.stages.iter().enumerate() {
+            let (parents, outputs) = states.split_at_mut(k + 1);
+            let rhs = &mut outputs[0];
+            rhs.fill(0.);
+            stage.add_parents(parents, rhs);
+            subtract_scaled(rhs, &stage.left_time, *time);
+            subtract_scaled(rhs, &stage.right_time, end);
             for &(row, event, a) in &stage.ramps {
                 rhs[row] -= a * events[event];
             }
@@ -214,14 +232,18 @@ impl TangentStep {
                     }
                 }
             }
-            stage.lu.solve(&mut rhs, work);
-            states.push(rhs);
+            stage.lu.solve(rhs, work);
+            check_tangent(rhs, "non-finite Floquet tangent")?;
         }
-        let mut out = states.pop().unwrap();
+        let (parents, outputs) = states.split_at_mut(self.stages.len());
+        let out = &mut outputs[0];
         if let EndTime::Landing(g) = &self.end_time {
-            end = -normal_product(&g.normal, &out) / g.rate;
+            end = -normal_product(&g.normal, out) / g.rate;
             for tie in &g.ties {
-                let dt = -normal_product(&tie.normal, &out) / tie.rate;
+                let dt = -normal_product(&tie.normal, out) / tie.rate;
+                if !dt.is_finite() {
+                    return Err(error("non-finite Floquet tangent").into());
+                }
                 if tie.pinned
                     && tone.is_some()
                     && (dt - end).abs() > 1e-10 * dt.abs().max(end.abs())
@@ -230,7 +252,8 @@ impl TangentStep {
                 }
                 events[tie.event] = dt;
             }
-            subtract_scaled(&mut out, &g.velocity, -end);
+            subtract_scaled(out, &g.velocity, -end);
+            check_tangent(out, "non-finite Floquet tangent")?;
             events[g.event] = end;
         }
         if let Some(tone) = &mut tone {
@@ -238,7 +261,7 @@ impl TangentStep {
             // each smooth interval. Adjacent intervals use opposite
             // limits at a jump, yielding (y- - y+) delta_t.
             let h = self.end.t - self.start.t;
-            for (p, dx, dt) in [(&self.start, &states[0], *time), (&self.end, &out, end)] {
+            for (p, dx, dt) in [(&self.start, &parents[0], *time), (&self.end, &*out, end)] {
                 let phase = tone.read_phase(p.t) * 0.5;
                 let measure = Z::new(end - *time, -tone.omega * h * dt);
                 for (sum, &node) in tone.integrals.iter_mut().zip(tone.nodes) {
@@ -249,8 +272,17 @@ impl TangentStep {
             }
         }
         *time = end;
-        Ok(out)
+        states.swap(0, self.stages.len());
+        Ok(())
     }
+}
+
+// A later algebraic projection can discard a divergent intermediate state.
+fn check_tangent(x: &[f64], message: &str) -> Result<()> {
+    if x.iter().any(|a| !a.is_finite()) {
+        return Err(error(message).into());
+    }
+    Ok(())
 }
 
 fn normal_product(normal: &[(Node, f64)], x: &[f64]) -> f64 {
@@ -271,14 +303,19 @@ impl TangentStage {
         for (j, m) in &self.parents {
             let x = &states[*j];
             for (i, b) in rhs.iter_mut().enumerate() {
-                *b += m.row(i).iter().map(|&(k, a)| a * x[k]).sum::<f64>();
+                *b += m.boundary_product(i, x);
             }
         }
     }
 }
 
 impl Jump {
-    fn build(pre: &Segment, post: &Segment, phases: Option<&Phases>) -> Result<Self> {
+    fn build(
+        pre: &Segment,
+        post: &Segment,
+        phases: Option<&Phases>,
+        pool: &mut LuTemplatePool,
+    ) -> Result<Self> {
         let left = pre.last();
         let right = &post.start;
         let c = &post.circuit;
@@ -287,7 +324,7 @@ impl Jump {
         let minus = lift(pre.circuit.capacitance(left.t, &left.x)?, phases);
         let dim = minus.dim();
         let mut charge = Matrix::new(dim);
-        for base in (0..dim).step_by(n) {
+        for base in (0..dim).step_by(n.max(1)) {
             for &i in &rows {
                 add_row(&mut charge, i + base, &minus, i + base, 1.);
             }
@@ -364,7 +401,9 @@ impl Jump {
                     Some((tie.event, delta, change.clone()))
                 })
                 .collect(),
-            lu: factor(&projection).map_err(|_| CellError::SingularProjection)?,
+            lu: pool
+                .factor_matrix(&projection)
+                .map_err(|_| CellError::SingularProjection)?,
             charge,
             time,
             ramps,
@@ -413,15 +452,20 @@ impl CellTape {
             Boundary::Periodic => None,
             Boundary::Bloch { k, entries } => Some(Phases::new(k, entries, n)?),
         };
-        let mut ops = vec![];
+        // Share symbolic analysis only. Each stage still searches for fresh pivots.
+        let mut pool = LuTemplatePool::new();
+        let mut ops = Vec::with_capacity(self.step_count() + self.segments.len() - 1);
         for (i, segment) in self.segments.iter().enumerate() {
             if i > 0 {
                 ops.push(Op::Jump(Box::new(Jump::build(
                     &self.segments[i - 1],
                     segment,
                     phases.as_ref(),
+                    &mut pool,
                 )?)));
             }
+            // Reuse stamp buffers within a segment. Each step owns its numeric factors.
+            let mut cache = StepCache::default();
             let mut start = &segment.start;
             for step in &segment.steps {
                 ops.push(Op::Step(TangentStep::build(
@@ -429,6 +473,8 @@ impl CellTape {
                     start,
                     step,
                     phases.as_ref(),
+                    &mut pool,
+                    &mut cache,
                 )?));
                 start = &step.end;
             }
@@ -471,18 +517,27 @@ impl Monodromy {
         if v.len() != self.n || v.iter().any(|a| !a.is_finite()) {
             return Err(error("invalid monodromy perturbation").into());
         }
-        let mut x = v.to_vec();
+        // Left endpoint, optional TR stage and right endpoint. Rotate the
+        // finished state into slot zero without copying any coordinates.
+        let mut states = [v.to_vec(), vec![0.; self.n], vec![0.; self.n]];
         let mut work = vec![0.; self.n];
         let mut events = vec![0.; self.events];
         let mut time = 0.;
         for op in &self.ops {
-            x = match op {
-                Op::Step(step) => {
-                    step.apply(x, &mut time, &mut events, &mut work, tone.as_deref_mut())?
-                }
+            match op {
+                Op::Step(step) => step.apply(
+                    &mut states,
+                    &mut time,
+                    &mut events,
+                    &mut work,
+                    tone.as_deref_mut(),
+                )?,
                 Op::Jump(jump) => {
-                    let mut rhs = jump.charge.product(&x);
-                    subtract_scaled(&mut rhs, &jump.time, time);
+                    let [x, rhs, _] = &mut states;
+                    for (dst, value) in rhs.iter_mut().zip(jump.charge.product_rows(x)) {
+                        *dst = value;
+                    }
+                    subtract_scaled(rhs, &jump.time, time);
                     for &(row, event, a) in &jump.ramps {
                         rhs[row] -= a * events[event];
                     }
@@ -496,7 +551,7 @@ impl Monodromy {
                     }
                     for (event, flow, change) in &jump.corrections {
                         let delta = events[*event] - time;
-                        subtract_scaled(&mut rhs, flow, -delta);
+                        subtract_scaled(rhs, flow, -delta);
                         if let Some(tone) = &mut tone {
                             let z = tone.read_phase(jump.t) * delta;
                             for (sum, &node) in tone.integrals.iter_mut().zip(tone.nodes) {
@@ -504,14 +559,16 @@ impl Monodromy {
                             }
                         }
                     }
-                    jump.lu.solve(&mut rhs, &mut work);
-                    rhs
+                    jump.lu.solve(rhs, &mut work);
+                    check_tangent(rhs, "non-finite Floquet tangent")?;
+                    std::mem::swap(x, rhs);
                 }
             };
         }
-        if !time.is_finite() || x.iter().any(|a| !a.is_finite()) {
+        if !time.is_finite() {
             return Err(error("non-finite Floquet tangent").into());
         }
+        let [x, _, _] = states;
         Ok((x, time))
     }
 }
@@ -523,32 +580,34 @@ impl Monodromy {
         if v.len() != self.n || v.iter().any(|a| !a.is_finite()) {
             return Err(error("invalid monodromy covector").into());
         }
-        let mut x = v.to_vec();
+        let mut states = [v.to_vec(), vec![0.; self.n], vec![0.; self.n]];
         let mut work = vec![0.; self.n];
         let mut events = vec![0.; self.events];
         let mut time = 0.;
         for op in self.ops.iter().rev() {
+            let [x, pre, _] = &mut states;
             match op {
                 Op::Jump(jump) => {
-                    jump.lu.solve_transpose(&mut x, &mut work);
-                    time -= dot(&x, &jump.time);
+                    jump.lu.solve_transpose(x, &mut work);
+                    check_tangent(x, "non-finite transposed monodromy")?;
+                    time -= dot(x, &jump.time);
                     for &(row, event, a) in &jump.ramps {
                         events[event] -= a * x[row];
                     }
                     for (event, flow, _) in &jump.corrections {
-                        let weight = dot(&x, flow);
+                        let weight = dot(x, flow);
                         events[*event] += weight;
                         time -= weight;
                     }
-                    let mut pre = vec![0.; self.n];
-                    transpose_add(&mut pre, &jump.charge, &x, 1.);
-                    x = pre;
+                    pre.fill(0.);
+                    transpose_add(pre, &jump.charge, x, 1.);
+                    std::mem::swap(x, pre);
                 }
                 Op::Step(step) => {
                     let mut end = time;
                     time = 0.;
                     if let EndTime::Landing(g) = &step.end_time {
-                        let weight = (end + events[g.event] + dot(&g.velocity, &x)) / g.rate;
+                        let weight = (end + events[g.event] + dot(&g.velocity, x)) / g.rate;
                         for &(node, a) in &g.normal {
                             if node != GROUND {
                                 x[node.0] -= a * weight;
@@ -563,18 +622,23 @@ impl Monodromy {
                         }
                         end = 0.;
                     }
-                    let mut states = vec![vec![0.; self.n]; step.stages.len()];
-                    states.push(x);
-                    for stage in step.stages.iter().rev() {
-                        let mut y = states.pop().unwrap();
-                        stage.lu.solve_transpose(&mut y, &mut work);
-                        time -= dot(&y, &stage.left_time);
-                        end -= dot(&y, &stage.right_time);
+                    let count = step.stages.len();
+                    states.swap(0, count);
+                    for parent in &mut states[..count] {
+                        parent.fill(0.);
+                    }
+                    for (k, stage) in step.stages.iter().enumerate().rev() {
+                        let (parents, outputs) = states.split_at_mut(k + 1);
+                        let y = &mut outputs[0];
+                        stage.lu.solve_transpose(y, &mut work);
+                        check_tangent(y, "non-finite transposed monodromy")?;
+                        time -= dot(y, &stage.left_time);
+                        end -= dot(y, &stage.right_time);
                         for &(row, event, a) in &stage.ramps {
                             events[event] -= a * y[row];
                         }
                         for (j, m) in &stage.parents {
-                            transpose_add(&mut states[*j], m, &y, 1.);
+                            transpose_add(&mut parents[*j], m, y, 1.);
                         }
                     }
                     match step.end_time {
@@ -582,11 +646,11 @@ impl Monodromy {
                         EndTime::FromEvent(i) => events[i] += end,
                         _ => (),
                     }
-                    x = states.pop().unwrap();
                 }
             }
         }
-        if x.iter().any(|a| !a.is_finite()) {
+        let [x, _, _] = states;
+        if !time.is_finite() || x.iter().chain(&events).any(|a| !a.is_finite()) {
             return Err(error("non-finite transposed monodromy").into());
         }
         Ok(x)

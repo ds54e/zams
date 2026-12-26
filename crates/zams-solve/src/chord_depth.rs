@@ -249,6 +249,37 @@ fn failed_attempt_discards_the_tangent() -> Result<()> {
 }
 
 #[test]
+fn zero_and_nonfinite_history_on_an_armed_tangent() -> Result<()> {
+    let circuit = resistor()?.0.build()?;
+    for history in [0., -0., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let run = |workers, depth| -> Result<_> {
+            let mut c = circuit.worker_clone()?;
+            c.chord_depth = depth;
+            c.set_osdi_workers(workers);
+            let (mid, _) = c.stage(0.5, &[0.], 2., &[0.], &Backend::Sparse)?;
+            c.arm_stage_tangent();
+            let result = c.stage(1., &mid, 2., &[history], &Backend::Sparse);
+            let w = c.workspace.lock().unwrap();
+            assert_eq!(w.chords.entry_probes, usize::from(depth > 1));
+            if history.is_finite() {
+                let (x, _) = result?;
+                assert_eq!(x[0], 0.);
+                Ok(Ok(x[0].to_bits()))
+            } else {
+                assert_eq!(w.chords.entries, 0);
+                assert!(w.stage_tangent.is_none());
+                Ok(Err(result.unwrap_err().to_string()))
+            }
+        };
+        let fresh = run(1, 1)?;
+        for workers in [1, 4, 8] {
+            assert_eq!(run(workers, 4)?, fresh);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn entry_failure_retries_the_predictor_without_cutback() -> Result<()> {
     // The second stage quadruples the conductance. The old tangent
     // predicts 4 mV, tripling the residual instead of reducing it.
@@ -411,8 +442,8 @@ fn only_second_tr_bdf2_stage_probes_on_entry_and_replays() -> Result<()> {
             true,
         )
     };
-    let trace = |sim: &mut Simulator| -> Result<_> {
-        let mut bits = vec![];
+    let trace = |sim: &mut Simulator, bits: &mut Vec<u64>| -> Result<()> {
+        bits.clear();
         while sim.time < 0.5e-9 {
             let s = sim.step(0.5e-9)?.0;
             bits.extend([s.end.to_bits(), sim.stats.rejected, sim.trajectory_hash]);
@@ -425,11 +456,11 @@ fn only_second_tr_bdf2_stage_probes_on_entry_and_replays() -> Result<()> {
                 bits.extend(row.iter().map(|x| x.to_bits()));
             }
         }
-        Ok(bits)
+        Ok(())
     };
     for method in [Method::Gear2, Method::SpiceTrap, Method::TrBdf2] {
         let mut sim = make(method, 1, 1)?;
-        trace(&mut sim)?;
+        sim.advance(0.5e-9)?;
         let work = counts(&sim.circuit);
         assert_eq!(work.entry_probes, 0);
         assert_eq!(work.entries, 0);
@@ -468,7 +499,9 @@ fn only_second_tr_bdf2_stage_probes_on_entry_and_replays() -> Result<()> {
     let snapshot = sim.snapshot()?;
     let mut disk = Vec::new();
     sim.save_analog(&mut disk)?;
-    let expected = trace(&mut sim)?;
+    let mut expected = Vec::new();
+    trace(&mut sim, &mut expected)?;
+    let mut actual = Vec::with_capacity(expected.len());
     let work = counts(&sim.circuit);
     eprintln!(
         "RC ramp {work:?}, correction solves {}",
@@ -488,7 +521,8 @@ fn only_second_tr_bdf2_stage_probes_on_entry_and_replays() -> Result<()> {
         .unwrap()
         .stage_tangent
         .is_none());
-    assert_eq!(trace(&mut sim)?, expected);
+    trace(&mut sim, &mut actual)?;
+    assert_eq!(actual, expected);
     let mut restarted = make(Method::TrBdf2, 3, 1)?;
     restarted.step(0.1e-9)?;
     assert!(restarted
@@ -506,20 +540,24 @@ fn only_second_tr_bdf2_stage_probes_on_entry_and_replays() -> Result<()> {
         .unwrap()
         .stage_tangent
         .is_none());
-    assert_eq!(trace(&mut restarted)?, expected);
-    for workers in [2, 7, 20] {
+    trace(&mut restarted, &mut actual)?;
+    assert_eq!(actual, expected);
+    for workers in [2, 4, 7, 8, 20] {
         let mut sim = make(Method::TrBdf2, 3, workers)?;
         sim.advance(0.1e-9)?;
-        assert_eq!(trace(&mut sim)?, expected);
+        trace(&mut sim, &mut actual)?;
+        assert_eq!(actual, expected);
     }
-    let combined = |workers| -> Result<_> {
+    let combined = |workers, bits: &mut Vec<u64>| -> Result<()> {
         let mut sim = make(Method::TrBdf2, 4, workers)?;
         sim.config.step_ladder = true;
-        let bits = trace(&mut sim)?;
+        trace(&mut sim, bits)?;
         assert!(counts(&sim.circuit).accepted > 0);
-        Ok(bits)
+        Ok(())
     };
-    assert_eq!(combined(1)?, combined(20)?);
+    combined(1, &mut expected)?;
+    combined(20, &mut actual)?;
+    assert_eq!(actual, expected);
     Ok(())
 }
 
@@ -717,7 +755,7 @@ fn tral_chord_and_ladder_replay_across_scatter_batches() -> Result<()> {
         sim.step(1e-9)?;
         let saved = sim.snapshot()?;
         let trace = |sim: &mut Simulator| -> Result<_> {
-            let mut bits = Vec::new();
+            let mut bits = Vec::with_capacity(6 * (4 + 5 * sim.x.len()));
             for _ in 0..6 {
                 let s = sim.step(1e-9)?.0;
                 bits.extend([
@@ -789,7 +827,7 @@ fn tral_chord_resumes_after_an_off_ladder_sync_stop() -> Result<()> {
             ..Default::default()
         };
         let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
-        let mut trace = Vec::new();
+        let mut trace = Vec::with_capacity(4 * (3 + 5 * sim.x.len()));
         for i in 0..4 {
             let stop = if i == 2 { sim.time + 0.75 * h } else { limit };
             let before = counts(&sim.circuit);

@@ -58,16 +58,15 @@ impl Proposal {
         }
     }
 
-    fn draw(&self, run: u64, pilot: bool, scale: f64) -> (Vec<f64>, f64) {
+    fn draw(&self, run: u64, pilot: bool, scale: f64, x: &mut Vec<f64>) -> f64 {
         // Disjoint counter domains even when the point or worker order changes.
         let key = mix(self.seed ^ mix(run.wrapping_mul(2) + u64::from(pilot)));
-        let u = ((mix(key) >> 12) as f64 + 0.5) / (1u64 << 52) as f64;
-        let mut x: Vec<_> = (0..self.dimension)
-            .map(|i| scale * normal(mix(key.wrapping_add(i as u64 + 1))))
-            .collect();
+        x.clear();
+        x.extend((0..self.dimension).map(|i| scale * normal(mix(key.wrapping_add(i as u64 + 1)))));
         if pilot || self.centers.is_empty() {
-            return (x, 1.);
+            return 1.;
         }
+        let u = ((mix(key) >> 12) as f64 + 0.5) / (1u64 << 52) as f64;
         if u >= 0.1 {
             let k = (((u - 0.1) / 0.9 * self.centers.len() as f64) as usize)
                 .min(self.centers.len() - 1);
@@ -75,12 +74,66 @@ impl Proposal {
                 *v += m;
             }
         }
-        let w = likelihood(&x, &self.centers);
-        (x, w)
+        likelihood(x, &self.centers)
     }
 
     pub fn sample(&self, run: u64) -> (Vec<f64>, f64) {
-        self.draw(run, false, 1.)
+        let mut x = Vec::with_capacity(self.dimension);
+        let weight = self.sample_into(run, &mut x);
+        (x, weight)
+    }
+
+    /// Overwrite a worker's coordinate buffer and return the importance weight.
+    pub fn sample_into(&self, run: u64, x: &mut Vec<f64>) -> f64 {
+        self.draw(run, false, 1., x)
+    }
+
+    /// Estimate a fixed budget of draws numbered from zero. Each worker owns
+    /// its evaluation context. Return None for an unresolved event. Only the
+    /// caller records moments, in run order including unresolved draws.
+    pub fn estimate_with_workers<W>(
+        &self,
+        samples: usize,
+        workers: usize,
+        initialize: impl Fn() -> crate::Result<W> + Sync,
+        failed: impl Fn(&mut W, u64, &[f64]) -> Option<bool> + Sync,
+    ) -> crate::Result<Estimate> {
+        if samples == 0 || workers == 0 {
+            return Err(crate::error(
+                "importance sampling needs samples and workers",
+            ));
+        }
+        let init = || Ok((initialize()?, Vec::with_capacity(self.dimension)));
+        let draw = |(worker, x): &mut (W, Vec<f64>), index: usize| {
+            let weight = self.sample_into(index as u64, x);
+            (weight, failed(worker, index as u64, x))
+        };
+        let mut moments = Moments::default();
+        if workers == 1 || samples == 1 {
+            let mut lane = init()?;
+            for index in 0..samples {
+                let (weight, event) = draw(&mut lane, index);
+                moments.record(weight, event);
+            }
+        } else {
+            // Amortize work-queue contention on cheap events, retaining
+            // several jobs per worker for draws with variable solve costs.
+            let batch = samples.div_ceil(workers.saturating_mul(8)).min(128);
+            let blocks = crate::BranchPool::map_sweep(
+                samples.div_ceil(batch),
+                workers,
+                init,
+                |lane, block| {
+                    let start = block * batch;
+                    let end = start.saturating_add(batch).min(samples);
+                    Ok((start..end).map(|i| draw(lane, i)).collect::<Vec<_>>())
+                },
+            )?;
+            for (weight, event) in blocks.into_iter().flatten() {
+                moments.record(weight, event);
+            }
+        }
+        Ok(moments.estimate(self.veto))
     }
     pub fn scaled(&self, run: u64, scale: f64) -> Vec<f64> {
         let key = mix(self.seed.wrapping_add(0x5ca1ed) ^ mix(run));
@@ -209,7 +262,8 @@ impl Proposal {
             } else {
                 5.
             };
-            check(&self.draw(run, true, scale).0);
+            self.draw(run, true, scale, &mut z);
+            check(&z);
         }
         result
     }

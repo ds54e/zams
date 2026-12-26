@@ -488,6 +488,7 @@ impl Symbolic {
                 // column by construction. Index only the touched rows.
                 // Local offsets fit even when the whole factor exceeds 64K.
                 products.clear();
+                let mut scatter_work = 0;
                 let column_limit = rows
                     .len()
                     .saturating_mul(256)
@@ -499,13 +500,21 @@ impl Symbolic {
                     }
                     for &u in &rows[..diagonal] {
                         let (l, p) = position[u];
-                        let pred = levels[l][p / WIDTH].column(p % WIDTH);
+                        let panel = &levels[l][p / WIDTH];
+                        let pred = panel.column(p % WIDTH);
+                        let start = panel.lower_start(p % WIDTH);
                         let lower = &pred.rows[pred.diagonal + 1..];
-                        // A column needs a complete map or a row search.
-                        if products.len().saturating_add(lower.len()) > column_limit {
+                        // Relative levels work for both the local subtree
+                        // sweep and a sparse update using global levels.
+                        let address = [level - l, p / WIDTH, start, lower.len()];
+                        if products.len() + address.len() + lower.len() > column_limit
+                            || address.iter().any(|&v| v > u16::MAX as usize)
+                        {
                             cache_offsets = false;
                             break;
                         }
+                        scatter_work += lower.len();
+                        products.extend(address.map(|v| v as u16));
                         products.extend(lower.iter().map(|&i| local_slot[i]));
                     }
                 }
@@ -523,7 +532,7 @@ impl Symbolic {
                     levels.push(Vec::new());
                     level_work.push(0);
                 }
-                level_work[level] += rows.len() + products.len();
+                level_work[level] += rows.len() + scatter_work;
                 let group = &mut levels[level];
                 if group.last().is_none_or(|p| p.len() == WIDTH) {
                     group.push(PanelPattern::default());
@@ -1728,11 +1737,11 @@ impl HelixLu {
                         diff
                     }
                 } else {
-                    let mut diff = false;
+                    let mut diff = 0;
                     let mut store = |(slot, &scale): (&mut f64, &f64), x: f64| {
                         let scaled = x * scale;
                         bad |= !scaled.is_finite() | ((scaled == 0.) & (x != 0.));
-                        diff |= slot.to_bits() != scaled.to_bits();
+                        diff |= slot.to_bits() ^ scaled.to_bits();
                         *slot = scaled;
                     };
                     let slots = dst.iter_mut().zip(&self.scale[range.clone()]);
@@ -1744,12 +1753,16 @@ impl HelixLu {
                             *old = x;
                             store(slot, x);
                         }
+                    } else if let Some(array) = csc {
+                        for (slot, &x) in slots.zip(&array[range]) {
+                            store(slot, x);
+                        }
                     } else {
                         for (i, slot) in slots.enumerate() {
                             store(slot, value(range.start + i));
                         }
                     }
-                    diff
+                    diff != 0
                 };
                 self.same_static_input &= !changed;
                 changed
@@ -2184,12 +2197,127 @@ impl HelixLu {
         self.unpermute(work, rhs);
     }
 
+    /// Solve several right-hand sides in place. Each slice holds one RHS,
+    /// and each workspace row holds the corresponding entries of all N solves.
+    pub fn solve_many<const N: usize>(&self, rhs: &mut [&mut [f64]; N], work: &mut [[f64; N]]) {
+        let n = self.symbolic.perm.len();
+        assert!(self.valid && work.len() == n && rhs.iter().all(|b| b.len() == n));
+        // Preserve the fixed reduction order of high-fan-in coupling rows.
+        if N <= 1 || self.symbolic.solve_plan.segment_count() != 0 {
+            for b in rhs {
+                self.solve(b, &mut work.as_flattened_mut()[..n]);
+            }
+        } else if self.fallback {
+            let gp = &self.pivoted.as_ref().unwrap().0;
+            // GP applies every product, even at signed zero.
+            for (dst, &row) in work.iter_mut().zip(&gp.row_perm) {
+                let i = gp.symbolic.original_row[row];
+                *dst = std::array::from_fn(|r| rhs[r][i]);
+            }
+            for k in 0..n {
+                let v = work[k];
+                for &(i, l) in gp.l.column(k) {
+                    let dst = &mut work[gp.inv_row_perm[i]];
+                    for r in 0..N {
+                        dst[r] -= l * v[r];
+                    }
+                }
+            }
+            for k in (0..n).rev() {
+                let v = work[k].map(|x| x / gp.u_diag[k]);
+                for r in 0..N {
+                    rhs[r][gp.symbolic.col_perm[k]] = v[r];
+                }
+                for &(i, u) in gp.u.column(k) {
+                    let dst = &mut work[i];
+                    for r in 0..N {
+                        dst[r] -= u * v[r];
+                    }
+                }
+            }
+        } else if let Some(flat) = &self.symbolic.flat {
+            self.batch(rhs, work, |k| flat.column(&self.levels, k));
+        } else {
+            self.batch(rhs, work, |k| self.column(k));
+        }
+    }
+
+    fn batch<'a, const N: usize, I: SolveRow + 'a>(
+        &self,
+        rhs: &mut [&mut [f64]; N],
+        work: &mut [[f64; N]],
+        column: impl Fn(usize) -> Column<'a, I>,
+    ) {
+        // HELIX skips both signs of zero independently in each RHS.
+        #[inline(always)]
+        fn scatter<const N: usize>(
+            work: &mut [[f64; N]],
+            v: [f64; N],
+            entries: impl Iterator<Item = (usize, f64)>,
+        ) {
+            if v.iter().all(|&x| x != 0.) {
+                for (i, a) in entries {
+                    let dst = &mut work[i];
+                    for r in 0..N {
+                        dst[r] -= a * v[r];
+                    }
+                }
+            } else {
+                for (i, a) in entries {
+                    let dst = &mut work[i];
+                    for r in 0..N {
+                        if v[r] != 0. {
+                            dst[r] -= a * v[r];
+                        }
+                    }
+                }
+            }
+        }
+
+        for (dst, &i) in work.iter_mut().zip(&self.symbolic.row_perm) {
+            *dst = std::array::from_fn(|r| rhs[r][i] * self.row_scale[i]);
+        }
+        let ends = &self.symbolic.block_ends;
+        for (id, &end) in ends.iter().enumerate().rev() {
+            let first = if id == 0 { 0 } else { ends[id - 1] };
+            for k in first..end {
+                scatter(work, work[k], column(k).lower());
+            }
+            for k in (first..end).rev() {
+                let c = column(k);
+                let v = work[k].map(|x| x / c.values[c.diagonal]);
+                scatter(work, v, c.upper());
+                if self.symbolic.off_count != 0 {
+                    scatter(
+                        work,
+                        v,
+                        self.symbolic.off_block[k]
+                            .iter()
+                            .map(|&(i, s)| (i, self.input[s])),
+                    );
+                }
+                let j = self.symbolic.perm[k];
+                for r in 0..N {
+                    rhs[r][j] = v[r] * self.col_scale[j];
+                }
+            }
+        }
+    }
+
     // Segmented coupling rows need SolvePlan's fixed summation order
     // and solution permutation, even when the factors are compact.
     fn compact_solve(&self) -> Option<&Compact> {
         self.compact
             .as_deref()
             .filter(|_| self.symbolic.solve_plan.segment_count() == 0)
+    }
+
+    // With no parallel work or segmented couplings, pivot order avoids
+    // remapping each triangular update through the subtree permutation.
+    fn serial_flat(&self) -> bool {
+        self.symbolic.flat.is_some()
+            && self.solve_workers() == 1
+            && self.symbolic.solve_plan.segment_count() == 0
     }
 
     // Keep the input separate until both sweeps finish. Newton can gather
@@ -2226,6 +2354,19 @@ impl HelixLu {
                 },
             );
         } else if let Some(flat) = &self.symbolic.flat {
+            if self.serial_flat() {
+                return serial(
+                    self,
+                    &self.symbolic.block_ends,
+                    rhs,
+                    work,
+                    |k| flat.column(&self.levels, k).lower(),
+                    |k| {
+                        let c = flat.column(&self.levels, k);
+                        (c.values[c.diagonal], c.upper())
+                    },
+                );
+            }
             self.symbolic
                 .solve_plan
                 .dense(self, rhs, work, |k| flat.column(&self.levels, k));
@@ -2237,7 +2378,7 @@ impl HelixLu {
     }
 
     fn unpermute(&self, work: &[f64], out: &mut [f64]) {
-        if out.len() < SPARSE_MIN || self.compact_solve().is_some() {
+        if out.len() < SPARSE_MIN || self.compact_solve().is_some() || self.serial_flat() {
             // Every value has already passed through a diagonal division.
             // Unit equilibration leaves even a signed zero unchanged.
             if self.unit_scaling {
@@ -3931,7 +4072,16 @@ mod tests {
                         bits.extend(lu.column(k).values.iter().map(|v| v.to_bits()));
                     }
                     let mut rhs = [0.7, -0., 1.1, -0.2].repeat(n / 4);
+                    let mut batch = [rhs.clone(), vec![-0.; n]];
+                    lu.solve_many(
+                        &mut batch.each_mut().map(Vec::as_mut_slice),
+                        &mut vec![[0.; 2]; n],
+                    );
                     lu.solve(&mut rhs, &mut vec![0.; n]);
+                    assert!(super::super::same_stamp(&batch[0], &rhs));
+                    let mut zeros = vec![-0.; n];
+                    lu.solve(&mut zeros, &mut vec![0.; n]);
+                    assert!(super::super::same_stamp(&batch[1], &zeros));
                     bits.extend(rhs.into_iter().map(f64::to_bits));
                 }
                 Ok(bits)

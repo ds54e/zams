@@ -179,9 +179,17 @@ Full-RC `mx` now finishes within 0.152 s of C-only `mx` on the [five-conversion 
 - [Parallel clock windows](cli.md#parallel-clock-windows) are opt-in. The solver API also offers coarse seeding for non-periodic windows.
 - The [release notes](../.github/release-notes/v0.41.0.md) cover sparse LU, linear sweeps, RF and periodic noise, plus experimental VX measurements on SKY130 B01.
 
-## v0.42.0
+## Release v0.42.0
 
-Scope remains open. Priorities include sharing immutable `k`-cache entries
+This release shipped 99 hardening and speedup lanes. On the [five-conversion SKY130 SAR ADC](benchmarks.md#v0420-sky130-11-bit-sar-adc), Full-RC took 55.628 s with `ax` and 16.494 s with `mx` at 8 threads. All four Full-RC and C-only trajectories match v0.41.0 at 0 ULP.
+
+- `sens --design` accepts `--source` for AC. Single-analysis commands accept ngspice `.control` hints such as `set num_threads=4` and keep the CLI worker budget.
+- Stdio co-simulation separates startup and simulation budgets from control deadlines. The standalone Celox runner uses 0.19.0.
+- The solver adds opt-in modal AC and Twiss noise sweeps for passive RC interiors, AMG DC solves with compact MOS loads and compiled OSDI scatter for reduced Newton systems. See the [release notes](../.github/release-notes/v0.42.0.md) for checks and fallback behavior.
+
+## v0.43.0
+
+Priorities include sharing immutable `k`-cache entries
 across clock windows, testing parallel windows on larger extracted ADCs
 and evaluating surrogate predictions and dormancy on live circuits.
 Default enablement depends on the [accuracy and timing checks](#under-evaluation).

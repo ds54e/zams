@@ -22,6 +22,7 @@ mod jitter;
 mod layout;
 mod observe;
 mod output;
+mod pipe;
 pub(crate) mod stim;
 mod timing;
 pub(crate) use islands::address;
@@ -62,8 +63,6 @@ use std::{
     path::{Path, PathBuf},
 };
 pub(crate) use tick::Tick;
-#[cfg(unix)]
-pub(crate) use vpi::PeerStartError;
 use zams_api::*;
 use zams_cli::{
     connect::{receiver, ConnectModuleBridge, LogicPin},
@@ -74,6 +73,17 @@ use zams_solve::{fnv1a, AnalogSolverBridge, Logic, Node, SsL2e, FNV_OFFSET};
 use zams_vams::connect::RailDrive;
 
 const STEP_BUDGET: usize = 256;
+const SV_TAG: &str = "ZAMS_COSIM";
+
+#[derive(Debug)]
+pub(crate) struct PeerStartError(String);
+
+impl std::fmt::Display for PeerStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for PeerStartError {}
 
 // seal_with_dense_groups charges four state vectors per dense span plus
 // allocation and staging metadata. Include spare stage capacity and round
@@ -3143,6 +3153,10 @@ fn exchange(
     let mut need_canary = map.udn != 0 && !session.vpi;
     let mut answer = String::with_capacity(map.input_width().max(21));
     let mut xezim_revision = false;
+    // Incremental mode may discard a mismatched journal and retry cold.
+    // A transport failure during the same replay must remain fatal.
+    let divergence =
+        |e: Box<dyn std::error::Error>| checkpoint::RestoreError::Diverged(e.to_string());
     let mut handle = |output: PeerOutput, reply: &mut Option<Box<dyn Write>>| -> Result<()> {
         let mut dut = |bytes: &[u8], whole_line: bool| -> Result<()> {
             // Compiled Xezim images print engine messages even in quiet
@@ -3235,7 +3249,7 @@ fn exchange(
             pending_blank = b"";
             return Ok(());
         }
-        if handshake != 2 && line.starts_with("ZAMS_COSIM") {
+        if handshake != 2 {
             return Err("runner protocol mismatch before first Sense".into());
         }
         if line == "ZAMS_COSIM_RENEW_V4" {
@@ -3253,7 +3267,7 @@ fn exchange(
             return Ok(());
         }
         let Some(frame) = line.strip_prefix("ZAMS_COSIM ") else {
-            return dut(raw.as_bytes(), true);
+            return Err("invalid SV protocol frame header".into());
         };
         pending_blank = b"";
         if need_canary {
@@ -3262,16 +3276,31 @@ fn exchange(
         let (time, drives) = frame
             .split_once(' ')
             .map_or((frame, None), |(t, b)| (t, Some(b)));
+        if time.is_empty() || !time.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid SV protocol tick (expected unsigned decimal SV tick)".into());
+        }
+        let tick: u64 = time.parse()?;
         let renewal = drives == Some("RENEW");
         let witness = if let Some(prefix) = &mut replay {
             if prefix.wire.renewals() && !renewable {
                 return Err("missing cosim renewal advertisement".into());
             }
-            Some(prefix.wire.verify(frame, ending, awaiting_drives)?)
+            if !external && !renewal {
+                let split = !map.io.is_empty();
+                let adc = map.capture.is_some();
+                let words = map.drive_words().count() + 1 + 2 * (split as usize + adc as usize);
+                if drives.is_some() != awaiting_drives
+                    || drives.is_some_and(|s| s.split(' ').count() != words)
+                {
+                    return Err("invalid replay frame layout".into());
+                }
+                controller::validate_frame(frame, width(&map.d2a), split, adc)?;
+            }
+            let expected = prefix.wire.verify(frame, ending, awaiting_drives);
+            Some(expected.map_err(divergence)?)
         } else {
             None
         };
-        let tick: u64 = time.parse()?;
         if drives.is_none() {
             observations.open(tick)?;
         }
@@ -3372,7 +3401,9 @@ fn exchange(
                 }
                 let grid = (!adaptive).then_some((period, stop));
                 if let Some(writer) = &mut wave {
-                    prefix.install(&mut circuit, tick, grid, writer, &mut log)?
+                    prefix
+                        .install(&mut circuit, tick, grid, writer, &mut log)
+                        .map_err(divergence)?
                 } else {
                     // Replay validates both prefixes and restores the event hash.
                     // Its File-based writers are needed only during installation.
@@ -3582,7 +3613,7 @@ fn exchange(
     } else {
         let drive_width = width(&map.d2a);
         let mut renewal = String::with_capacity(40);
-        runner.exchange_wire_lines(scalar_only, false, limit, |output, reply| {
+        pipe::exchange(runner, scalar_only, session, limit, |output, reply| {
             if external
                 && !matches!(&output,PeerOutput::Line(line) if line.starts_with("ZAMS_COSIM_OBS "))
             {
@@ -3618,11 +3649,13 @@ fn exchange(
         .into());
     }
     if replay.is_some() {
-        return Err(checkpoint::RestoreError::Diverged(result.err().map_or_else(
-            || "SV stopped before the checkpoint".into(),
-            |e| e.to_string(),
-        ))
-        .into());
+        let error = result
+            .err()
+            .unwrap_or_else(|| "SV stopped before the checkpoint".into());
+        if error.is::<checkpoint::RestoreError>() {
+            return Err(error);
+        }
+        return Err(crate::outcome::execution(divergence(error)));
     }
     // Only the scheduler knows the outstanding deadline. Preserve both
     // that context and the transport's typed error for callers.
@@ -3631,10 +3664,8 @@ fn exchange(
             if !map.rtl.is_empty() && ipc_exchanges == 0 {
                 return crate::outcome::input(format!("observation elaboration: {error}"));
             }
-            if let (Some(range), Some(eof)) =
-                (&allowed, error.downcast_mut::<crate::digital::PeerEof>())
-            {
-                eof.at = Some(quantum.display(*range.end()));
+            if let (Some(range), Some(eof)) = (&allowed, error.downcast_mut::<pipe::Eof>()) {
+                eof.0.at = Some(quantum.display(*range.end()));
             }
             error
         })?;

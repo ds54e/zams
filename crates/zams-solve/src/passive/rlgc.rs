@@ -97,7 +97,10 @@ fn validate_matrix(name: &str, a: &[f64], m: usize, strict: bool) -> Result<()> 
     } else {
         "positive semidefinite"
     };
-    let mut coupled = false;
+    // Bound the row sum with a power of two greater than the number
+    // of off-diagonals. Keep exact minors if dominance isn't certain.
+    let bound = m.next_power_of_two() as f64;
+    let mut dominant = true;
     for i in 0..m {
         let d = a[i * m + i];
         let row = i + 1;
@@ -114,10 +117,10 @@ fn validate_matrix(name: &str, a: &[f64], m: usize, strict: bool) -> Result<()> 
                     "RLGC-SYMMETRY {name} matrix must be symmetric [{name}{row}{col}={lower:e}, {name}{col}{row}={upper:e}]"
                 )));
             }
-            coupled |= lower != 0.;
+            dominant &= bound * lower.abs() <= d.min(a[j * m + j]);
         }
     }
-    if coupled && !minors::definite(a, m, strict) {
+    if !dominant && !minors::definite(a, m, strict) {
         return Err(error(format!(
             "RLGC-DEFINITENESS {name} matrix must be {requirement} [conductors={m}]"
         )));
@@ -253,7 +256,7 @@ impl RlgcLine {
     /// Exact distributed response at a common positive real reference impedance.
     pub fn scattering(&self, hz: f64, z0: f64) -> Result<Vec<C>> {
         let m = self.validate()?;
-        self.response(m, hz, z0, None)
+        self.response(m, hz, z0, self.dielectric().as_ref())
     }
 
     fn validate_dielectric(&self, ds: Option<&DjordjevicSarkar>) -> Result<usize> {
@@ -276,44 +279,59 @@ impl RlgcLine {
         z0: f64,
         ds: Option<&DjordjevicSarkar>,
     ) -> Result<Vec<C>> {
+        let mut out = vec![C::default(); 4 * m * m];
+        self.response_into(m, hz, z0, ds, &mut out)?;
+        Ok(out)
+    }
+
+    fn response_into(
+        &self,
+        m: usize,
+        hz: f64,
+        z0: f64,
+        ds: Option<&DjordjevicSarkar>,
+        out: &mut [C],
+    ) -> Result<()> {
         validate_reference(z0)?;
         if !hz.is_finite() {
             return Err(error("invalid RLGC frequency"));
         }
         let negative = hz < 0.;
         let hz = hz.abs();
-        let implicit = self.dielectric();
-        let ds = ds.or(implicit.as_ref());
-        let dispersion = ds.map(|d| d.dispersion(hz));
         let n = 2 * m;
         if hz == 0. && m > 1 && self.g.iter().all(|&g| g == 0.) {
             let (r, t) = minors::series_dc(&self.r, m, self.length, z0);
-            return port_scattering(&r, &t, m, false);
+            return port_scattering(&r, &t, m, false, out);
         }
+        // The dielectric current vanishes at DC, even if converting a
+        // finite GD to a capacitance would overflow before multiplying by 0.
+        let dispersion = ds.filter(|_| hz != 0.).map(|d| d.dispersion(hz));
+        let sqrt_hz = hz.sqrt();
+        let omega = TAU * hz;
+        let z_scale = self.length / z0;
+        let y_scale = self.length * z0;
         // Wave transfer acts on [forward; backward] with a common current
         // orientation. Its generator has blocks [-A, B; -B, A], where
         // A=(Z/Zref + Y Zref)/2 and B=(Z/Zref - Y Zref)/2.
-        let mut k = Matrix::default();
+        let mut k: Matrix = Matrix::default();
         for i in 0..m {
             for j in 0..m {
                 let idx = i * m + j;
-                let skin = self.rs.as_ref().map_or(0., |a| a[idx] * hz.sqrt());
+                let skin = self.rs.as_ref().map_or(0., |a| a[idx] * sqrt_hz);
 
-                let z = C::new(self.r[idx] + skin, TAU * hz * self.l[idx] + skin);
-                let mut y = C::new(self.g[idx], TAU * hz * self.c[idx]);
+                let z = C::new(self.r[idx] + skin, omega * self.l[idx] + skin);
+                let mut y = C::new(self.g[idx], omega * self.c[idx]);
                 if let Some((d, weight)) = ds.zip(dispersion) {
-                    y += C::new(-weight.im, weight.re) * (TAU * hz * d.delta_c[idx]);
+                    y += C::new(-weight.im, weight.re) * (omega * d.delta_c[idx]);
                 }
                 // A normalized length can overflow or underflow even when
                 // the scaled impedance and admittance are representable.
                 let dissipative = z.re > 0. || y.re > 0.;
-                let z_scale = self.length / z0;
                 let z = if z_scale.is_normal() {
                     z * z_scale
                 } else {
                     C::new(z.re * self.length / z0, z.im * self.length / z0)
                 };
-                let y_scale = self.length * z0;
                 let y = if y_scale.is_normal() {
                     y * y_scale
                 } else {
@@ -330,90 +348,144 @@ impl RlgcLine {
                 k[m + i][m + j] = a;
             }
         }
-        if k.iter().flatten().any(|z| !z.is_finite()) {
+        if k[..n]
+            .iter()
+            .any(|row| row[..n].iter().any(|z| !z.is_finite()))
+        {
             return Err(error("unrepresentable RLGC propagation"));
         }
 
         // Connected components of the symmetric series/shunt matrices
         // propagate independently. Extract both wave directions for each
         // component before choosing its section length and passivity scale.
-        let mut out = if m == 1 {
-            scattering_block(k, 1, hz == 0. && self.g[0] == 0., false)?
+        if m == 1 {
+            scattering_block::<1, 2>(&k, &[0, 1], hz == 0. && self.g[0] == 0., out)?;
         } else {
-            let mut out = vec![C::default(); n * n];
-            let mut graph = crate::sparse_lu::CscPattern {
-                n: m,
-                col_ptr: vec![0],
-                row_idx: Vec::new(),
-            };
-            for row in &k[..m] {
-                graph.row_idx.extend(
-                    (0..m).filter(|&j| row[j] != C::default() || row[m + j] != C::default()),
-                );
-                graph.col_ptr.push(graph.row_idx.len());
-            }
-            for indices in graph.diagonal_blocks() {
-                let count = indices.len();
-                let ports: Vec<_> = indices
-                    .iter()
-                    .copied()
-                    .chain(indices.iter().map(|i| m + i))
-                    .collect();
-                let mut block = Matrix::default();
-                for (i, &row) in ports.iter().enumerate() {
-                    for (j, &col) in ports.iter().enumerate() {
-                        block[i][j] = k[row][col];
+            let mut seen = [false; 4];
+            let mut scratch = [C::default(); 64];
+            for root in 0..m {
+                if seen[root] {
+                    continue;
+                }
+                let mut ports = [0; 8];
+                let count = component(&k, m, root, &mut seen, &mut ports);
+                ports[..count].reverse();
+                for i in 0..count {
+                    ports[count + i] = m + ports[i];
+                }
+                let indices = &ports[..count];
+                let ports = &ports[..2 * count];
+                let scattering = &mut scratch[..4 * count * count];
+                let series_dc = hz == 0. && indices.iter().all(|&i| self.g[i * m + i] == 0.);
+                if series_dc && count > 1 {
+                    let mut r = [0.; 16];
+                    for (i, &row) in indices.iter().enumerate() {
+                        for (j, &col) in indices.iter().enumerate() {
+                            r[i * count + j] = self.r[row * m + col];
+                        }
+                    }
+                    let (r, t) = minors::series_dc(&r, count, self.length, z0);
+                    port_scattering(&r, &t, count, false, scattering)?;
+                } else {
+                    match count {
+                        1 => scattering_block::<1, 2>(&k, ports, series_dc, scattering)?,
+                        2 => scattering_block::<2, 4>(&k, ports, false, scattering)?,
+                        3 => scattering_block::<3, 6>(&k, ports, false, scattering)?,
+                        4 => scattering_block::<4, 8>(&k, ports, false, scattering)?,
+                        _ => unreachable!(),
                     }
                 }
-                let series_dc = hz == 0. && indices.iter().all(|&i| self.g[i * m + i] == 0.);
-                let balanced = count == 2
-                    && block[0][0] == block[1][1]
-                    && block[0][count] == block[1][count + 1];
-                let scattering = if series_dc && count > 1 {
-                    let r: Vec<_> = indices
-                        .iter()
-                        .flat_map(|&i| indices.iter().map(move |&j| self.r[i * m + j]))
-                        .collect();
-                    let (r, t) = minors::series_dc(&r, count, self.length, z0);
-                    port_scattering(&r, &t, count, false)?
-                } else {
-                    scattering_block(block, count, series_dc, balanced)?
-                };
                 for (i, &row) in ports.iter().enumerate() {
                     for (j, &col) in ports.iter().enumerate() {
                         out[row * n + col] = scattering[i * ports.len() + j];
                     }
                 }
             }
-            out
-        };
+        }
         if negative {
-            for v in &mut out {
+            for v in out {
                 *v = v.conj();
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
-fn scattering_block(mut k: Matrix, m: usize, series_dc: bool, balanced: bool) -> Result<Vec<C>> {
-    let n = 2 * m;
+// Symmetry makes each DFS tree one component. Visit in ascending order,
+// then reverse discovery order as in CscPattern::diagonal_blocks. Changing
+// the permutation would change the summation order in the wave solve.
+fn component(k: &Matrix, m: usize, i: usize, seen: &mut [bool; 4], order: &mut [usize]) -> usize {
+    seen[i] = true;
+    order[0] = i;
+    let mut count = 1;
+    for j in 0..m {
+        if !seen[j] && (k[i][j] != C::default() || k[i][m + j] != C::default()) {
+            count += component(k, m, j, seen, &mut order[count..]);
+        }
+    }
+    count
+}
+
+// M conductors, N = 2M waves. Keep only the active matrix on the stack.
+fn scattering_block<const M: usize, const N: usize>(
+    k: &Matrix,
+    ports: &[usize],
+    series_dc: bool,
+    out: &mut [C],
+) -> Result<()> {
+    debug_assert_eq!(N, 2 * M);
+    let mut k: Matrix<N> = std::array::from_fn(|i| std::array::from_fn(|j| k[ports[i]][ports[j]]));
+    let balanced = M == 2 && k[0][0] == k[1][1] && k[0][M] == k[1][M + 1];
     let (transfer, steps) = if series_dc {
         // A scalar series impedance has K²=0, so I+K is exact.
-        for (i, row) in k.iter_mut().enumerate().take(n) {
+        for (i, row) in k.iter_mut().enumerate() {
             row[i].re += 1.;
         }
         (k, 0)
     } else {
-        short_section(k, n)?
+        short_section(k)?
     };
-    let (r, t) = cascade(&transfer, m, steps)?;
-    port_scattering(&r, &t, m, balanced)
+    let (r, t) = cascade::<M, N>(&transfer, steps)?;
+    port_scattering(&r, &t, M, balanced, out)
 }
 
-fn port_scattering(r: &Matrix, t: &Matrix, m: usize, balanced: bool) -> Result<Vec<C>> {
+// An orthogonal change to even/odd end waves splits [R T; T R] into
+// R+T and R-T. Bound each squared gain by the largest absolute row sum
+// of its Gram matrix. Only skip Jacobi far from unit gain: reserve 1e-6
+// for roundoff in both bounds (at most 8 ports and 32 Jacobi sweeps).
+fn strictly_contractive(s: &[C], m: usize) -> bool {
+    [1., -1.].into_iter().all(|sign| {
+        let mut block = [[C::default(); 4]; 4];
+        let mut sums = [0.; 4];
+        for i in 0..m {
+            let row = &s[2 * m * i..];
+            for j in 0..m {
+                block[i][j] = row[j] + row[m + j] * sign;
+            }
+            for j in 0..=i {
+                let mut dot = C::default();
+                for (&x, &y) in block[i][..m].iter().zip(&block[j]) {
+                    dot += x * y.conj();
+                }
+                let bound = dot.re.abs() + dot.im.abs();
+                sums[i] += bound;
+                if i != j {
+                    sums[j] += bound;
+                }
+            }
+        }
+        sums[..m].iter().all(|&sum| sum < 1. - 1e-6)
+    })
+}
+
+fn port_scattering<const N: usize>(
+    r: &Matrix<N>,
+    t: &Matrix<N>,
+    m: usize,
+    balanced: bool,
+    out: &mut [C],
+) -> Result<()> {
     let n = 2 * m;
-    let mut out = Vec::with_capacity(n * n);
     for i in 0..n {
         for j in 0..n {
             let (a, b) = (i % m, j % m);
@@ -422,7 +494,7 @@ fn port_scattering(r: &Matrix, t: &Matrix, m: usize, balanced: bool) -> Result<V
             } else {
                 (a.min(b), a.max(b))
             };
-            out.push(if i / m == j / m { r[a][b] } else { t[a][b] });
+            out[i * n + j] = if i / m == j / m { r[a][b] } else { t[a][b] };
         }
     }
     // The physical star product is contractive. Doubling can accumulate
@@ -430,36 +502,38 @@ fn port_scattering(r: &Matrix, t: &Matrix, m: usize, balanced: bool) -> Result<V
     // noise covariance indefinite. Only correct a numerical overshoot.
     let norm = if m == 1 {
         (r[0][0] + t[0][0]).abs().max((r[0][0] - t[0][0]).abs())
+    } else if strictly_contractive(out, m) {
+        return Ok(());
     } else {
-        super::passivity::sigma(&out, n)
+        super::passivity::sigma(out, n)
     };
     if !norm.is_finite() || norm > 1. + 1e-9 {
         return Err(error("ill-conditioned RLGC scattering matrix"));
     }
     if norm > 1. {
         let scale = norm.recip().next_down();
-        for v in &mut out {
+        for v in out {
             *v = *v * scale;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-type Matrix = [[C; 8]; 8];
+type Matrix<const N: usize = 8> = [[C; N]; N];
 
-fn identity(n: usize) -> Matrix {
-    let mut a = Matrix::default();
-    for (i, row) in a.iter_mut().take(n).enumerate() {
+fn identity<const N: usize>() -> Matrix<N> {
+    let mut a = [[C::default(); N]; N];
+    for (i, row) in a.iter_mut().enumerate() {
         row[i].re = 1.;
     }
     a
 }
 
-fn product(a: &Matrix, b: &Matrix, n: usize) -> Matrix {
-    let mut c = Matrix::default();
-    for i in 0..n {
-        for (k, row) in b.iter().enumerate().take(n) {
-            for (v, &y) in c[i][..n].iter_mut().zip(row) {
+fn product<const N: usize>(a: &Matrix<N>, b: &Matrix<N>) -> Matrix<N> {
+    let mut c = [[C::default(); N]; N];
+    for i in 0..N {
+        for (k, row) in b.iter().enumerate() {
+            for (v, &y) in c[i].iter_mut().zip(row) {
                 *v += a[i][k] * y;
             }
         }
@@ -472,30 +546,34 @@ fn product(a: &Matrix, b: &Matrix, n: usize) -> Matrix {
 // S-matrix is [R, T; T, R], with T = D^-1 and R = -T C for lower blocks C,D.
 // End-exchange symmetry follows from longitudinal uniformity. Reciprocity
 // makes each block symmetric even when no conductor matrices commute.
-fn cascade(transfer: &Matrix, m: usize, steps: i32) -> Result<(Matrix, Matrix)> {
-    let mut d = Matrix::default();
-    let mut minus_c = Matrix::default();
+fn cascade<const M: usize, const N: usize>(
+    transfer: &Matrix<N>,
+    steps: i32,
+) -> Result<(Matrix<M>, Matrix<M>)> {
+    let m = M;
+    let mut d = [[C::default(); M]; M];
+    let mut minus_c = d;
     for i in 0..m {
         for j in 0..m {
             d[i][j] = transfer[m + i][m + j];
             minus_c[i][j] = transfer[m + i][j] * -1.;
         }
     }
-    let mut t = solve(d, identity(m), m)?;
-    let mut r = product(&t, &minus_c, m);
+    let mut t = solve(d, identity())?;
+    let mut r = product(&t, &minus_c);
     // Redheffer star product of two identical sections. Eliminate the
     // internal waves with X = (I - R R)^-1 T, then double the length.
     for _ in 0..steps {
-        let rr = product(&r, &r, m);
-        let mut lhs = identity(m);
+        let rr = product(&r, &r);
+        let mut lhs = identity();
         for i in 0..m {
             for j in 0..m {
                 lhs[i][j] -= rr[i][j];
             }
         }
-        let x = solve(lhs, t, m)?;
-        let reflected = product(&t, &product(&r, &x, m), m);
-        t = product(&t, &x, m);
+        let x = solve(lhs, t)?;
+        let reflected = product(&t, &product(&r, &x));
+        t = product(&t, &x);
         for i in 0..m {
             for j in 0..m {
                 r[i][j] += reflected[i][j];
@@ -505,28 +583,35 @@ fn cascade(transfer: &Matrix, m: usize, steps: i32) -> Result<(Matrix, Matrix)> 
     Ok((r, t))
 }
 
-fn solve(mut a: Matrix, mut b: Matrix, n: usize) -> Result<Matrix> {
+fn solve<const N: usize>(mut a: Matrix<N>, mut b: Matrix<N>) -> Result<Matrix<N>> {
+    let n = N;
     for k in 0..n {
-        let p = (k..n)
-            .max_by(|&i, &j| a[i][k].abs().total_cmp(&a[j][k].abs()))
+        let (p, magnitude) = (k..n)
+            .map(|i| (i, a[i][k].abs()))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap();
         a.swap(k, p);
         b.swap(k, p);
         let d = a[k][k];
-        if !d.is_finite() || d.abs() == 0. {
+        if !d.is_finite() || magnitude == 0. {
             return Err(error("singular RLGC wave conversion"));
         }
-        for j in 0..n {
-            a[k][j] = a[k][j] / d;
-            b[k][j] = b[k][j] / d;
+        // Only future pivot columns of A are read again. Keep all of B.
+        for v in &mut a[k][k + 1..] {
+            *v = *v / d;
+        }
+        for v in &mut b[k] {
+            *v = *v / d;
         }
         for i in 0..n {
             if i == k {
                 continue;
             }
             let factor = a[i][k];
-            for j in 0..n {
+            for j in k + 1..n {
                 a[i][j] -= a[k][j] * factor;
+            }
+            for j in 0..n {
                 b[i][j] -= b[k][j] * factor;
             }
         }
@@ -539,17 +624,18 @@ fn solve(mut a: Matrix, mut b: Matrix, n: usize) -> Result<Matrix> {
 
 // [6/6] Pade: exp(A) ~ P(-A)^-1 P(A). Scale the infinity norm to
 // at most 1/2 so the first omitted (degree 13) term is below roundoff.
-fn short_section(mut a: Matrix, n: usize) -> Result<(Matrix, i32)> {
-    let norm = a[..n]
+fn short_section<const N: usize>(mut a: Matrix<N>) -> Result<(Matrix<N>, i32)> {
+    let n = N;
+    let norm = a
         .iter()
-        .map(|r| r[..n].iter().map(|z| z.abs()).sum())
+        .map(|r| r.iter().map(|z| z.abs()).sum())
         .fold(0., f64::max);
     if !norm.is_finite() || norm > 2_f64.powi(50) {
         return Err(error("unresolvable RLGC propagation"));
     }
     let steps = (norm.log2() + 1.).ceil().max(0.) as i32;
     let scale = 2_f64.powi(-steps);
-    for (i, row) in a.iter_mut().take(n).enumerate() {
+    for (i, row) in a.iter_mut().enumerate() {
         let loss = row[i].re.abs();
         let half_loss = 0.5 * (loss * scale);
         // Diagnose a loss resolvable on the full line that is erased by
@@ -557,17 +643,20 @@ fn short_section(mut a: Matrix, n: usize) -> Result<(Matrix, i32)> {
         if (loss > f64::EPSILON && 1. - half_loss == 1.) || (loss > 0. && half_loss == 0.) {
             return Err(error("insufficient precision for RLGC short-section loss"));
         }
-        for v in &mut row[..n] {
+        for v in row {
             *v = *v * scale;
         }
     }
-    let mut power = identity(n);
-    let mut num = power;
-    let mut den = power;
+    // I*A starts each sum at +0, including for negative zero entries.
+    let mut power = a.map(|row| row.map(|v| C::default() + v));
+    let mut num = identity();
+    let mut den = num;
     let mut coeff = 1.;
     for k in 1..=6 {
         coeff *= f64::from(7 - k) / f64::from(k * (13 - k));
-        power = product(&power, &a, n);
+        if k > 1 {
+            power = product(&power, &a);
+        }
         for i in 0..n {
             for j in 0..n {
                 let term = power[i][j] * coeff;
@@ -576,7 +665,7 @@ fn short_section(mut a: Matrix, n: usize) -> Result<(Matrix, i32)> {
             }
         }
     }
-    Ok((solve(den, num, n)?, steps))
+    Ok((solve(den, num)?, steps))
 }
 
 #[derive(Clone, Debug)]
@@ -584,6 +673,8 @@ pub(super) struct Distributed {
     pub line: RlgcLine,
     pub reference: f64,
     pub dielectric: Option<DjordjevicSarkar>,
+    // Keep the original GD card and explicit dielectric distinct for checkpoints.
+    implicit: Option<DjordjevicSarkar>,
     transient: Transient,
 }
 
@@ -666,7 +757,8 @@ impl PassiveModel {
         dielectric: Option<DjordjevicSarkar>,
     ) -> Result<Self> {
         let m = line.validate_dielectric(dielectric.as_ref())?;
-        let dc = line.response(m, 0., z0, dielectric.as_ref())?;
+        let implicit = line.dielectric();
+        let dc = line.response(m, 0., z0, dielectric.as_ref().or(implicit.as_ref()))?;
         Ok(Self {
             delays: vec![0.; 2 * m],
             direct: dc.into_iter().map(|v| v.re).collect(),
@@ -679,6 +771,7 @@ impl PassiveModel {
                 line: line.clone(),
                 reference: z0,
                 dielectric,
+                implicit,
                 transient: Transient::FrequencyOnly(None),
             })),
         })
@@ -719,9 +812,12 @@ impl PassiveModel {
     /// the time-domain realization of an RLGC line is an approximation.
     pub fn frequency_scattering(&self, hz: f64) -> Result<Vec<C>> {
         match self.rlgc.as_deref() {
-            Some(p) => p
-                .line
-                .response(self.ports() / 2, hz, p.reference, p.dielectric.as_ref()),
+            Some(p) => p.line.response(
+                self.ports() / 2,
+                hz,
+                p.reference,
+                p.dielectric.as_ref().or(p.implicit.as_ref()),
+            ),
             None if hz.is_finite() => Ok(self.realization_scattering(hz)),
             None => Err(error("non-finite scattering frequency")),
         }
@@ -895,6 +991,7 @@ impl RlgcLine {
             line: self.clone(),
             reference: z0,
             dielectric: ds.cloned(),
+            implicit: self.dielectric(),
             transient,
         }));
         RlgcModel::Fitted {
@@ -1007,9 +1104,11 @@ impl RlgcLine {
         // Fit at native impedance so the rational core need not approximate
         // the repeated round trips caused by a reference mismatch.
         let n = 2;
-        let mut data = Vec::with_capacity(hz.len() * n * n);
-        for &f in hz {
-            data.extend(self.response(1, f, native, ds)?);
+        let implicit = self.dielectric();
+        let sample = |f, z, s: &mut [C]| self.response_into(1, f, z, ds.or(implicit.as_ref()), s);
+        let mut data = vec![C::default(); hz.len() * n * n];
+        for (&f, s) in hz.iter().zip(data.chunks_exact_mut(n * n)) {
+            sample(f, native, s)?;
         }
         let through = dispersive.then(|| super::Through {
             td,
@@ -1055,12 +1154,12 @@ impl RlgcLine {
                     .all(|(&a, &b)| (a - b).abs() <= 2e-3)
             };
             let mut resolved = true;
+            let mut external = [C::default(); 4];
             for (&f, s) in hz.iter().zip(data.chunks_exact(n * n)) {
-                let external;
                 let exact = if native == z0 {
                     s
                 } else {
-                    external = self.response(1, f, z0, ds)?;
+                    sample(f, z0, &mut external)?;
                     &external
                 };
                 if !agrees(f, exact) {
@@ -1075,7 +1174,8 @@ impl RlgcLine {
             'grid: for interval in hz.windows(2) {
                 for fraction in [0.25, 0.5, 0.75] {
                     let f = interval[0] + (interval[1] - interval[0]) * fraction;
-                    if !agrees(f, &self.response(1, f, z0, ds)?) {
+                    sample(f, z0, &mut external)?;
+                    if !agrees(f, &external) {
                         resolved = false;
                         break 'grid;
                     }

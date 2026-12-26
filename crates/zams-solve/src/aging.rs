@@ -39,17 +39,39 @@ impl ThermalHistory {
         Ok(Self::Kelvin(samples))
     }
 
-    fn at(&self, step: &DenseStep, u: f64) -> Result<f64> {
-        match self {
-            Self::Die { rise, ambient_k } => Ok(ambient_k + step.node_at(*rise, u)),
+    fn sampler<'a>(&'a self, step: &'a DenseStep) -> impl Fn(f64) -> Result<f64> + 'a {
+        let rise = match self {
+            Self::Die { rise, .. } => *rise,
+            Self::Kelvin(_) => crate::GROUND,
+        };
+        let die = node_sampler(step, rise);
+        let cursor = std::cell::Cell::new(1);
+        move |u| match self {
+            Self::Die { ambient_k, .. } => Ok(ambient_k + die(u)),
             Self::Kelvin(rows) => {
                 let t = step.time_at(u);
-                let i = rows.partition_point(|(time, _)| *time < t).max(1);
+                // Gauss nodes revisit the same interval in nonmonotone order.
+                // Exact knots belong to the interval on their left.
+                let mut i = cursor.get();
+                if i >= rows.len() || t <= rows[i - 1].0 || t > rows[i].0 {
+                    i = rows.partition_point(|(time, _)| *time < t).max(1);
+                    cursor.set(i);
+                }
                 let &(b, kb) = rows.get(i).ok_or_else(|| error("stale thermal time_s"))?;
                 let (a, ka) = rows[i - 1];
                 Ok(ka + (kb - ka) * ((t - a) / (b - a)))
             }
         }
+    }
+}
+
+// Evaluate each node polynomial before subtraction to preserve rounding.
+// As in DenseStep::node_at, the three stored samples take precedence.
+fn node_sampler(step: &DenseStep, node: Node) -> impl Fn(f64) -> f64 + '_ {
+    let q = step.polynomial(node);
+    move |u| {
+        step.sample_at(u)
+            .map_or_else(|| q.at(u), |x| crate::voltage(x, node))
     }
 }
 
@@ -79,10 +101,10 @@ impl StressLaw {
         validate_ranges(self.voltage_v, self.temperature_k, self.current_a)
     }
 
-    fn density(&self, v: f64, i: f64, k: f64) -> Result<f64> {
+    fn density(&self, log_a: f64, v: f64, i: f64, k: f64) -> Result<f64> {
         check("Tmin/Tmax", self.temperature_k, k)?;
         check("Vmin/Vmax", self.voltage_v, v)?;
-        let mut log_rate = self.a.ln() + self.gamma_per_v * v - self.ea_ev / (KB_EV * k);
+        let mut log_rate = log_a + self.gamma_per_v * v - self.ea_ev / (KB_EV * k);
         if let Some(range) = self.current_a {
             check("Imin/Imax", range, i)?;
             if i == 0. {
@@ -206,17 +228,17 @@ impl HciLuckyElectron {
 
     pub fn rate(&self, vds: f64, id: f64, k: f64) -> Result<f64> {
         self.validate()?;
-        self.density(vds.abs(), id.abs(), k)
+        self.density(self.a.ln(), vds.abs(), id.abs(), k)
     }
 
-    fn density(&self, v: f64, i: f64, k: f64) -> Result<f64> {
+    fn density(&self, log_a: f64, v: f64, i: f64, k: f64) -> Result<f64> {
         check("Tmin/Tmax", self.temperature_k, k)?;
         check("Vmin/Vmax", self.vds_v, v)?;
         check("Imin/Imax", self.current_a, i)?;
         if v <= self.vdsat_v || i == 0. {
             return Ok(0.);
         }
-        let rate = (self.a.ln() + self.m_current * i.ln()
+        let rate = (log_a + self.m_current * i.ln()
             - self.b_field_v / (v - self.vdsat_v)
             - self.ea_ev / (KB_EV * k))
             .exp();
@@ -232,6 +254,8 @@ pub struct Damage {
     integral: f64,
     elapsed: f64,
     stressed: f64,
+    cuts: Vec<f64>,
+    segments: Vec<(f64, f64, f64)>,
 }
 
 // Positive abscissae and weights of the 16-point Gauss-Legendre rule.
@@ -295,8 +319,10 @@ impl Damage {
         if current.is_some() != law.current_a.is_some() {
             return Err(error("aging current_A probe mismatch"));
         }
+        law.validate()?;
+        let log_a = law.a.ln();
         self.integrate(step, history, voltage, current, None, |v, i, k, _| {
-            law.density(v, i, k)
+            law.density(log_a, v, i, k)
         })
     }
 
@@ -313,6 +339,7 @@ impl Damage {
         if law.current_a.is_some() {
             return Err(error("BTI does not use a current probe"));
         }
+        let log_a = law.a.ln();
         self.integrate(
             step,
             history,
@@ -325,7 +352,7 @@ impl Damage {
                     check("Vmin/Vmax", law.voltage_v, v)?;
                     return Ok(0.);
                 }
-                law.density(v, i, k)
+                law.density(log_a, v, i, k)
             },
         )
     }
@@ -339,13 +366,14 @@ impl Damage {
         current: (Node, Node),
     ) -> Result<()> {
         law.validate()?;
+        let log_a = law.a.ln();
         self.integrate(
             step,
             history,
             voltage,
             Some(current),
             Some(law.vdsat_v),
-            |v, i, k, _| law.density(v, i, k),
+            |v, i, k, _| law.density(log_a, v, i, k),
         )
     }
 
@@ -358,10 +386,14 @@ impl Damage {
         threshold: Option<f64>,
         density: impl Fn(f64, f64, f64, bool) -> Result<f64>,
     ) -> Result<()> {
-        if step.start != self.elapsed || step.end <= step.start {
+        if step.start != self.elapsed || !step.end.is_finite() || step.end <= step.start {
             return Err(error("duplicate or missing aging interval"));
         }
-        let invalid = |n: Node| n != crate::GROUND && n.0 >= step.first.len();
+        if !(0. < step.middle && step.middle < 1.) {
+            return Err(error("invalid aging stage time"));
+        }
+        let len = step.first.len().min(step.stage.len()).min(step.last.len());
+        let invalid = |n: Node| n != crate::GROUND && n.0 >= len;
         if invalid(voltage.0)
             || invalid(voltage.1)
             || current.is_some_and(|(p, n)| invalid(p) || invalid(n))
@@ -370,23 +402,30 @@ impl Damage {
             return Err(error("invalid aging stress or thermal node"));
         }
         let dt = step.end - step.start;
+        let pair = |(p, n)| {
+            let (p, n) = (node_sampler(step, p), node_sampler(step, n));
+            move |u| (p(u) - n(u)).abs()
+        };
+        let v = pair(voltage);
+        let i = current.map(pair);
+        let temperature = history.sampler(step);
         let sample = |u, stressed| {
-            let abs = |(p, n)| (step.node_at(p, u) - step.node_at(n, u)).abs();
             density(
-                abs(voltage),
-                current.map_or(0., abs),
-                history.at(step, u)?,
+                v(u),
+                i.as_ref().map_or(0., |i| i(u)),
+                temperature(u)?,
                 stressed,
             )
         };
-        // Inside a stressed segment the threshold is already resolved. Testing
-        // it again per node would turn rounding into a discontinuous integrand.
-        let rate = |u| sample(u, true);
         // Split absolute-value cusps and check validity at extrema and
         // endpoints too, since Gauss nodes are strictly interior.
-        let mut cuts = vec![0., 1.];
-        for (p, n) in std::iter::once(voltage).chain(current) {
-            let q = step.sample_polynomial(|x| crate::voltage(x, p) - crate::voltage(x, n));
+        let cuts = &mut self.cuts;
+        cuts.clear();
+        cuts.extend([0., 1.]);
+        let difference =
+            |(p, n)| step.sample_polynomial(|x| crate::voltage(x, p) - crate::voltage(x, n));
+        let voltage_q = difference(voltage);
+        for q in std::iter::once(voltage_q).chain(current.map(difference)) {
             cuts.extend(q.roots());
             let vertex = -0.5 * q.b / q.a;
             if vertex > 0. && vertex < 1. {
@@ -395,10 +434,8 @@ impl Damage {
         }
         // Each open segment is entirely stressed or entirely relaxed.
         if let Some(t) = threshold {
-            let q = step
-                .sample_polynomial(|x| crate::voltage(x, voltage.0) - crate::voltage(x, voltage.1));
             for level in [-t, t] {
-                let mut shifted = q;
+                let mut shifted = voltage_q;
                 shifted.c -= level;
                 cuts.extend(shifted.roots());
             }
@@ -417,8 +454,27 @@ impl Damage {
         }
         cuts.sort_unstable_by(f64::total_cmp);
         cuts.dedup();
-        sample(0., false)?;
-        let mut segments = Vec::new();
+        let initial = sample(0., false)?;
+        // A held bias still goes through the same weighted sums and refinement.
+        // Check each node separately: equal endpoint differences aren't enough.
+        let held = |n| {
+            let x = crate::voltage(&step.first, n);
+            x == crate::voltage(&step.stage, n) && x == crate::voltage(&step.last, n)
+        };
+        let constant = held(voltage.0)
+            && held(voltage.1)
+            && current.is_none_or(|(p, n)| held(p) && held(n))
+            && match history {
+                ThermalHistory::Die { rise, .. } => held(*rise),
+                ThermalHistory::Kelvin(rows) => matches!(rows.as_slice(),
+                    [(a, ka), (b, kb)] if *a == 0. && *b >= step.end && ka == kb),
+            };
+        // Inside a stressed segment the threshold is already resolved. Testing
+        // it again per node would turn rounding into a discontinuous integrand.
+        let held_rate = constant.then_some(initial);
+        let rate = |u| held_rate.map_or_else(|| sample(u, true), Ok);
+        let segments = &mut self.segments;
+        segments.clear();
         let mut scale = 0.;
         let mut active = 0.;
         let mut full = true;
@@ -426,7 +482,7 @@ impl Damage {
             sample(b, false)?;
             if let Some(t) = threshold {
                 let u = (a + b) * 0.5;
-                if (step.node_at(voltage.0, u) - step.node_at(voltage.1, u)).abs() <= t {
+                if v(u) <= t {
                     full = false;
                     continue;
                 }
@@ -448,8 +504,12 @@ impl Damage {
             0.
         };
         let mut acc = 0.;
-        for (a, b, coarse) in segments {
+        for &(a, b, coarse) in segments.iter() {
             acc += dt * refine(&rate, a, b, coarse, floor, 20)?;
+        }
+        let integral = self.integral + acc;
+        if !integral.is_finite() {
+            return Err(error("aging rate integral overflow"));
         }
         if threshold.is_some() {
             self.stressed = if full && self.stressed == step.start {
@@ -458,7 +518,7 @@ impl Damage {
                 self.stressed + active * dt
             };
         }
-        self.integral += acc;
+        self.integral = integral;
         self.elapsed = step.end;
         Ok(())
     }
@@ -478,9 +538,12 @@ impl Damage {
     }
 
     pub fn lifetime(&self, seconds: f64, n: f64) -> Result<(f64, f64)> {
+        if !(0. < n && n <= 1.) || !seconds.is_finite() || seconds <= 0. || self.elapsed == 0. {
+            return Err(error("invalid aging lifetime_s or n"));
+        }
         let d = self.integral * (seconds / self.elapsed);
         let shift = d.powf(n);
-        if !(0. < n && n <= 1.) || seconds <= 0. || !d.is_finite() || !shift.is_finite() {
+        if !d.is_finite() || !shift.is_finite() {
             return Err(error("invalid aging lifetime_s or n"));
         }
         Ok((d, shift))
@@ -723,7 +786,7 @@ mod tests {
             temperature_k: [10., 400.],
             current_a: None,
         };
-        let d = law.density(0.5, 0., 10.)?;
+        let d = law.density(law.a.ln(), 0.5, 0., 10.)?;
         assert_eq!(d, 0.);
         Ok(())
     }

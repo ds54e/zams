@@ -1,4 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND ECL-2.0
+// SPDX-FileCopyrightText: 2025 University of California
+// SPDX-FileCopyrightText: zams contributors
+// UC Berkeley BSIM Research Group, BSIM4 4.8.3
+// Modification notice (ECL-2.0 §4): Zams contributors adapted the b4temp.c
+// and b4ld.c equations for batched Rust evaluation and bias derivatives.
+// See THIRD_PARTY_NOTICES.md and LICENSES/ECL-2.0.txt.
 //! Quasi-static BSIM4.8.3 for the native batch evaluator.
 //!
 //! Transpose qualified cards once with [`Tile::new`]. [`Tile::eval_batch`]
@@ -2287,7 +2293,107 @@ struct Pair<V> {
     co: V,
 }
 
-fn junction<V: SimdF64, const P: usize>(p: &Junction<V>, v: V, vg: V, nf: V, gmin: V) -> Pair<V> {
+// Component parameters are immutable for the life of a tile. Classify each
+// physical junction once, including all lanes of a heterogeneous tile.
+#[derive(Clone, Copy)]
+enum Depletion {
+    Power,
+    SharedSidewall,
+    Mixed,
+}
+
+struct JunctionPlan {
+    tunneling: bool,
+    depletion: Depletion,
+}
+
+impl JunctionPlan {
+    fn new<V: SimdF64>(p: &Junction<V>) -> Self {
+        let [bottom, side, edge] = &p.component;
+        let tunneling = p.component.iter().any(|a| V::any(!a.reverse.eq(V::zero())));
+        let half = V::splat(0.5);
+        let power = |a: &Component<V>| !V::any(a.grading.eq(half) | a.grading.eq(V::one()));
+        let depletion = if p.component.iter().all(power) {
+            Depletion::Power
+        } else if !V::any(!bottom.grading.eq(half))
+            && power(side)
+            && !V::any(!(side.phi.eq(edge.phi) & side.grading.eq(edge.grading)))
+        {
+            Depletion::SharedSidewall
+        } else {
+            Depletion::Mixed
+        };
+        Self {
+            tunneling,
+            depletion,
+        }
+    }
+}
+
+#[inline(always)]
+fn reverse_depletion<V: SimdF64>(p: &Junction<V>, mode: Depletion, v: V) -> (V, V) {
+    let zero = V::zero();
+    let one = V::one();
+    let (mut q, mut cap) = (zero, zero);
+    if !V::any(v.lt(zero)) {
+        return (q, cap);
+    }
+    let neg = v.min(zero);
+    let arg = |a: &Component<V>| one - neg / a.phi;
+    let (args, powers) = match mode {
+        Depletion::Power => {
+            // Expose the three independent reductions before consuming their
+            // results. None of these lanes uses the square-root or MJ=1 law.
+            let args = p.component.each_ref().map(arg);
+            let logs = args.map(SimdF64::log);
+            let powers = from_fn(|i| (-p.component[i].grading * logs[i]).exp());
+            (args, powers)
+        }
+        Depletion::SharedSidewall => {
+            // BSIM defaults use a square root on the bottom and identical
+            // potential and grading on the two sidewalls. Their areas differ.
+            let [bottom, side, _] = &p.component;
+            let x = arg(bottom);
+            let y = arg(side);
+            let t = (-side.grading * y.log()).exp();
+            ([x, y, y], [one / x.sqrt(), t, t])
+        }
+        Depletion::Mixed => {
+            for a in &p.component {
+                let arg = arg(a);
+                let log_arg = arg.log();
+                let s = V::select(
+                    a.grading.eq(V::splat(0.5)),
+                    one / arg.sqrt(),
+                    (-a.grading * log_arg).exp(),
+                );
+                // Unchecked MJ=1 uses the logarithmic limit. Keep even the
+                // unselected division defined.
+                let unit = a.grading.eq(one);
+                let scale = a.phi * a.cap;
+                let depletion = scale * (one - arg * s) / V::select(unit, one, one - a.grading);
+                q = q + V::select(unit, -scale * log_arg, depletion);
+                cap = cap + a.cap * s;
+            }
+            return (q, cap);
+        }
+    };
+    // Keep the original bottom, sidewall, gate-edge accumulation order.
+    for (i, a) in p.component.iter().enumerate() {
+        q = q + a.phi * a.cap * (one - args[i] * powers[i]) / (one - a.grading);
+        cap = cap + a.cap * powers[i];
+    }
+    (q, cap)
+}
+
+fn junction<V: SimdF64, const P: usize>(
+    p: &Junction<V>,
+    plan: &JunctionPlan,
+    v: V,
+    vg: V,
+    nf: V,
+    gmin: V,
+) -> Pair<V> {
     let pick = V::select;
     let c = V::splat;
     let one = V::one();
@@ -2308,11 +2414,13 @@ fn junction<V: SimdF64, const P: usize>(p: &Junction<V>, v: V, vg: V, nf: V, gmi
     ) + gmin * v;
     let g = pick(low, zero, pick(forward, slope, p.isat * e / p.nvt)) + gmin;
     let (mut leakage, mut conductance) = (zero, zero);
-    let (mut q, mut cap) = (zero, zero);
     let c0 = p.c0;
-    for a in &p.component {
-        let tunneling = !a.reverse.eq(zero);
-        if V::any(tunneling) {
+    if plan.tunneling {
+        for a in &p.component {
+            let tunneling = !a.reverse.eq(zero);
+            if !V::any(tunneling) {
+                continue;
+            }
             let near = (a.trap - v).lt(a.trap * c(1e-3));
             let inv = one / (a.trap - v);
             let t = pick(near, -v / a.nvt * c(1e3), -v / a.nvt * a.trap * inv);
@@ -2333,21 +2441,8 @@ fn junction<V: SimdF64, const P: usize>(p: &Junction<V>, v: V, vg: V, nf: V, gmi
             leakage = leakage + pick(tunneling, a.reverse * (val - one), zero);
             conductance = conductance + pick(tunneling, a.reverse * (der * dt), zero);
         }
-        let arg = one - v.min(zero) / a.phi;
-        let log_arg = arg.log();
-        let s = pick(
-            a.grading.eq(c(0.5)),
-            one / arg.sqrt(),
-            (-a.grading * log_arg).exp(),
-        );
-        // With parameter checking disabled MJ can equal one. Use the
-        // logarithmic limit and keep even the unselected division defined.
-        let unit = a.grading.eq(one);
-        let scale = a.phi * a.cap;
-        let depletion = scale * (one - arg * s) / pick(unit, one, one - a.grading);
-        q = q + pick(unit, -scale * log_arg, depletion);
-        cap = cap + a.cap * s;
     }
+    let (q, cap) = reverse_depletion(p, plan.depletion, v);
     let cv = v * p.grad;
     let t = vg + c(0.02);
     let root = (t * t + c(0.08)).sqrt();
@@ -2543,6 +2638,7 @@ pub(crate) struct Tile<V: SimdF64 = Lane8> {
     pub(crate) next: [V; 12],
     pub(crate) limited: V::Mask,
     pub(crate) count: usize,
+    junctions: [JunctionPlan; 2],
     // Keep the full linearization out of the residual's working set.
     pub(crate) g: Matrix<V>,
     pub(crate) c: Matrix<V>,
@@ -2557,6 +2653,7 @@ impl<V: SimdF64> Tile<V> {
         let params = Params::gather(|i| cards.get(i).unwrap_or(&cards[0]));
         let zero = [V::zero(); N];
         Self {
+            junctions: params.junction.each_ref().map(JunctionPlan::new),
             params,
             v: zero,
             current: zero,
@@ -2720,8 +2817,8 @@ impl<V: SimdF64> Tile<V> {
         let q = charge(p, &core);
         let vsj = pick(body, sbs, bs);
         let vdj = pick(body, dbd, bd);
-        let s = junction::<V, P>(js, vsj, gs, p.nf, gmin);
-        let d = junction::<V, P>(jd, vdj, gd, p.nf, gmin);
+        let s = junction::<V, P>(js, &self.junctions[0], vsj, gs, p.nf, gmin);
+        let d = junction::<V, P>(jd, &self.junctions[1], vdj, gd, p.nf, gmin);
         let gidl = edge_leakage::<V, P>(p, jd, gs, ds, bs);
         let gisl = edge_leakage::<V, P>(p, js, gd, -ds, bd);
         let mut delta = [zero; N];
@@ -2811,7 +2908,18 @@ impl<V: SimdF64> Tile<V> {
             if !V::any(!active) {
                 continue;
             }
+            let collapsed = !V::any(active);
             for matrix in [&mut self.g, &mut self.c] {
+                if collapsed {
+                    // Copy rows before columns so the diagonal moves twice.
+                    matrix[pin] = matrix[private];
+                    matrix[private] = [zero; N];
+                    for row in matrix {
+                        row[pin] = row[private];
+                        row[private] = zero;
+                    }
+                    continue;
+                }
                 for j in 0..N {
                     matrix[pin][j] = pick(active, matrix[pin][j], matrix[private][j]);
                     matrix[private][j] = pick(active, matrix[private][j], zero);

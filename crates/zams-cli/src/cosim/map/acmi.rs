@@ -216,6 +216,13 @@ impl Cards<'_> {
             )
             .into());
         }
+        if e.differential
+            .reference
+            .as_deref()
+            .is_some_and(|node| node.trim().is_empty())
+        {
+            return Err(format!("empty ref_node on {}", port.name).into());
+        }
         Ok((e, owners))
     }
 
@@ -341,8 +348,8 @@ fn top_ports(src: &str, top: &str) -> Result<Option<BTreeMap<String, usize>>> {
         } else {
             let len = rest
                 .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '$'))
-                .filter(|&n| n != 0)
-                .unwrap_or_else(|| rest.chars().next().unwrap().len_utf8());
+                .unwrap_or(rest.len())
+                .max(rest.chars().next().unwrap().len_utf8());
             let (word, tail) = rest.split_at(len);
             rest = tail;
             if found && word == ";" {
@@ -449,7 +456,7 @@ pub(super) struct Pin {
     array: bool,
     binding: Binding,
     resistance: Option<f64>,
-    logic_only: Option<String>,
+    logic_only: BTreeSet<String>,
     options: PadOptions,
 }
 
@@ -466,13 +473,14 @@ impl Pin {
             split: None,
             binding: Binding::default(),
             resistance: None,
-            logic_only: None,
+            logic_only: BTreeSet::new(),
             options: PadOptions::default(),
         }
     }
 
     pub fn parse(j: &mut Json<'_>) -> Result<Self> {
-        let (mut name, mut nodes, mut resistance, mut logic_only) = (None, None, None, None);
+        let (mut name, mut nodes, mut resistance) = (None, None, None);
+        let mut logic_only = BTreeSet::new();
         let (mut out, mut oe, mut input) = (None, None, None);
         let mut array = false;
         let mut options = PadOptions::default();
@@ -505,9 +513,26 @@ impl Pin {
                             | "r_on"
                             | "r_off"
                     ) {
-                        logic_only = Some(key.to_owned());
+                        // A later vdd or vss must not hide a logic-only field
+                        // when the DUT declaration turns out to be Norton.
+                        logic_only.insert(key.to_owned());
                     }
+                    let start = j.rest();
                     binding.field(key, j)?;
+                    // JSON conversion and ps scaling can both round a nonzero
+                    // value to zero, even a negative delay to an allowed -0.
+                    if matches!(start.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
+                        let raw = start[..start.len() - j.rest().len()].trim_end();
+                        let scale = if key.ends_with("_ps") { crate::PS } else { 1. };
+                        if raw.parse::<f64>()? * scale == 0.
+                            && raw
+                                .bytes()
+                                .take_while(|b| !matches!(b, b'e' | b'E'))
+                                .any(|b| matches!(b, b'1'..=b'9'))
+                        {
+                            return Err(format!("ACMI {key} underflows to zero").into());
+                        }
+                    }
                 }
             }
             Ok(())
@@ -620,8 +645,9 @@ impl Pin {
             });
             return Ok(());
         }
-        if let Some(key) =
-            logic_only.filter(|key| kind != Crossing::N2E || !matches!(key.as_str(), "vdd" | "vss"))
+        if let Some(key) = logic_only
+            .iter()
+            .find(|key| kind != Crossing::N2E || !matches!(key.as_str(), "vdd" | "vss"))
         {
             return Err(format!("logic field {key} on {kind:?} port {name}").into());
         }

@@ -16,24 +16,45 @@ impl Factorization {
         if m.structural_nnz > 32 * n {
             return None;
         }
-        let mut graph = vec![Vec::new(); n];
+        // Pack the undirected graph in one allocation. Count both directions
+        // including declared zeros, then fill backwards from each row end.
+        let mut offsets = vec![0usize; n + 1];
         for (i, row) in a.rows().enumerate() {
-            for &(j, _) in row {
+            for &(j, v) in row {
+                if !v.is_finite() {
+                    return None;
+                }
                 if i != j {
-                    graph[i].push(j);
-                    graph[j].push(i);
+                    offsets[i] += 1;
+                    offsets[j] += 1;
                 }
             }
         }
-        // Union both directions including declared zeros. Node IDs break ties.
+        for i in 1..=n {
+            offsets[i] += offsets[i - 1];
+        }
+        let mut edges = vec![0; offsets[n]];
+        for (i, row) in a.rows().enumerate() {
+            for &(j, _) in row {
+                if i != j {
+                    offsets[i] -= 1;
+                    offsets[j] -= 1;
+                    edges[offsets[i]] = j;
+                    edges[offsets[j]] = i;
+                }
+            }
+        }
+        // Node IDs break ties. Only the degree test needs distinct neighbors,
+        // since BFS marks each node on insertion.
         let mut hubs = Vec::new();
-        for (i, row) in graph.iter_mut().enumerate() {
+        for i in 0..n {
+            let row = &mut edges[offsets[i]..offsets[i + 1]];
             row.sort_unstable();
-            row.dedup();
-            if row.len() >= 64 {
+            if row.len() >= 64 && row.chunk_by(|a, b| a == b).nth(63).is_some() {
                 hubs.push(i);
             }
         }
+        let neighbors = |i: usize| &edges[offsets[i]..offsets[i + 1]];
         if hubs.len() > MAX_BORDER {
             return None;
         }
@@ -48,7 +69,9 @@ impl Factorization {
         if !hubs.is_empty() {
             let room = MAX_BORDER - hubs.len();
             let terminals: Vec<_> = (0..n)
-                .filter(|&i| !seen[i] && !graph[i].is_empty() && graph[i].iter().all(|&j| seen[j]))
+                .filter(|&i| {
+                    !seen[i] && !neighbors(i).is_empty() && neighbors(i).iter().all(|&j| seen[j])
+                })
                 .take(room + 1)
                 .collect();
             if terminals.len() <= room {
@@ -72,7 +95,7 @@ impl Factorization {
             while start < order.len() {
                 let end = order.len();
                 for pos in start..end {
-                    for &j in &graph[order[pos]] {
+                    for &j in neighbors(order[pos]) {
                         if !seen[j] {
                             seen[j] = true;
                             order.push(j);
@@ -83,26 +106,28 @@ impl Factorization {
                 start = end;
             }
         }
-        drop(graph);
+        drop(edges);
+        drop(offsets);
         // Widen the blocks for meshes with broad wavefronts. Never store
         // an unbounded square interface or select a size from worker count.
         let mut target = BLOCK;
         loop {
             let mut groups = Vec::new();
-            let mut ids = Vec::new();
+            let mut first = 0;
             let mut border = hubs.clone();
             for (range, last) in &levels {
-                if ids.len() >= target && !last {
-                    groups.push(std::mem::take(&mut ids));
+                if range.start - first >= target && !last {
+                    groups.push(first..range.start);
+                    first = range.end;
                     border.extend_from_slice(&order[range.clone()]);
                     if border.len() > MAX_BORDER {
                         break;
                     }
                     continue;
                 }
-                ids.extend_from_slice(&order[range.clone()]);
-                if *last && ids.len() >= target {
-                    groups.push(std::mem::take(&mut ids));
+                if *last && range.end - first >= target {
+                    groups.push(first..range.end);
+                    first = range.end;
                 }
             }
             if border.len() > MAX_BORDER {
@@ -112,12 +137,16 @@ impl Factorization {
                 }
                 continue;
             }
-            if !ids.is_empty() {
-                groups.push(ids);
+            if first < order.len() {
+                groups.push(first..order.len());
             }
             if groups.len() < 2 {
                 return None;
             }
+            // Materialize each interior only after the separator fits.
+            let groups = groups.into_iter().map(|r| order[r].to_vec()).collect();
+            drop(levels);
+            drop(order);
             let mut boundary = vec![None; n];
             for (k, &i) in border.iter().enumerate() {
                 boundary[i] = Some(k);
@@ -160,7 +189,9 @@ pub(super) struct Chain {
 impl Chain {
     pub(super) fn factor(a: &Matrix, n: usize) -> Option<Self> {
         let mut rows = vec![[0.; 3]; a.dim()];
+        let mut nnz = 0;
         for (i, row) in a.rows().enumerate() {
+            nnz += row.len();
             for &(j, v) in row {
                 if i.abs_diff(j) > 1 {
                     return None;
@@ -168,7 +199,7 @@ impl Chain {
                 rows[i][j + 1 - i] = v;
             }
         }
-        let mut chain = Self { rows, nnz: a.nnz() };
+        let mut chain = Self { rows, nnz };
         chain.eliminate(n).then_some(chain)
     }
 

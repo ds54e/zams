@@ -24,6 +24,7 @@ use crate::{
     error, AcScale, AcSweep, Bjt, BjtModel, BjtType, Circuit, CircuitBuilder, Complex64,
     DiodeModel, Node, Result, Source, SourceLine, Switch, GROUND,
 };
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub use crate::expr::scale_decimal;
@@ -469,11 +470,13 @@ fn parameter_error(key: &str, value: &str, e: crate::api::AmsError) -> crate::ap
 struct InstanceValues<const N: usize> {
     keys: &'static [&'static str; N],
     values: [Option<f64>; N],
+    // Most MOS cards specify only W and L, the first two keys.
+    used: usize,
 }
 
 impl<const N: usize> InstanceValues<N> {
     fn get(&self, key: &str) -> Option<&f64> {
-        self.values[self.keys.iter().position(|&k| k == key)?].as_ref()
+        self.values[self.keys[..self.used].iter().position(|&k| k == key)?].as_ref()
     }
 
     fn contains_key(&self, key: &str) -> bool {
@@ -486,6 +489,7 @@ fn instance_values<const N: usize>(
     keys: &'static [&'static str; N],
 ) -> Result<InstanceValues<N>> {
     let mut values = [None; N];
+    let mut used = 0;
     for (k, v) in pairs(args)? {
         let Some(i) = keys.iter().position(|&key| key == k) else {
             return Err(error(format!("unsupported instance parameter {k}")));
@@ -494,11 +498,12 @@ fn instance_values<const N: usize>(
         if !value.is_finite() {
             return Err(error(format!("non-finite instance parameter {k}={value}")));
         }
+        used = used.max(i + 1);
         if values[i].replace(value).is_some() {
             return Err(error(format!("duplicate instance parameter {k}")));
         }
     }
-    Ok(InstanceValues { keys, values })
+    Ok(InstanceValues { keys, values, used })
 }
 
 fn passive_factor<const N: usize>(
@@ -1100,6 +1105,152 @@ fn apply_solver_options(
     Ok(gmin)
 }
 
+// Adjacent ladder cards commonly reuse the preceding non-ground pin.
+// node_at has already recorded its first physical use.
+fn terminal<'a>(
+    b: &mut CircuitBuilder,
+    name: &'a str,
+    loc: &SourceLine,
+    last: &mut (&'a str, Node),
+) -> Node {
+    if matches!(name, "0" | "gnd") {
+        return GROUND;
+    }
+    if last.0 != name {
+        *last = (name, b.node_at(name, Some(loc)));
+    }
+    last.1
+}
+
+fn field_syntax(text: &str) -> bool {
+    text.bytes()
+        .any(|b| matches!(b, b'(' | b')' | b'{' | b'}' | b'=' | b',' | b'\'' | b'"'))
+}
+
+// One literal per passive kind, keyed by the exact spelling. Do not
+// memoize parameter expressions or substitute decimal-scale rounding.
+#[derive(Default)]
+struct Literal<'a>(Option<(&'a str, f64)>);
+
+impl<'a> Literal<'a> {
+    fn stamp(&mut self, text: &'a str) -> Result<f64> {
+        if let Some((key, value)) = self.0 {
+            if key == text {
+                return Ok(value);
+            }
+        }
+        let value = stamp_number(text)?;
+        self.0 = Some((text, value));
+        Ok(value)
+    }
+}
+
+// A flat array can have millions of literal devices but only a handful
+// of declarations. Let the hierarchy reader resolve the latter (including
+// forward model references) and stamp the array directly in card order.
+// Anything outside this grammar, including a failed stamp, goes through
+// the full reader for model selection, expression handling and diagnostics.
+fn flat_mos(input: &str) -> Option<CircuitBuilder> {
+    // Packed RC spans and physical lines in the general reader use u32.
+    if input.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut loc = SourceLine {
+        file: Path::new("<input>").into(),
+        line: 0,
+    };
+    let folded = input.to_ascii_lowercase();
+    let mut header = Vec::new();
+    let mut body = Vec::with_capacity((input.len() / 32).min(1 << 20));
+    let mut counts = SpiceCounts::default();
+    for (i, (raw, lower)) in input.lines().zip(folded.lines()).enumerate() {
+        let s = lower.split(';').next()?.trim();
+        if s.is_empty() || s.starts_with('*') {
+            continue;
+        }
+        let kind = s.as_bytes()[0];
+        if matches!(kind, b'r' | b'c' | b'm') {
+            counts.record(char::from(kind));
+            body.push((i + 1, s));
+            continue;
+        }
+        match s.split_whitespace().next()? {
+            ".end" => break,
+            ".model" | ".option" | ".options" | ".temp" | ".tran" | ".param" | ".params" => (),
+            _ if body.is_empty() && matches!(kind, b'v' | b'i') => (),
+            _ => return None,
+        }
+        loc.line = i + 1;
+        header.push((raw.split(';').next()?, Some(loc.clone())));
+    }
+    // Count even declarations conservatively against MAX_FLAT_ELEMENTS.
+    if counts.mos == 0 || counts.elements + header.len() > 1 << 26 {
+        return None;
+    }
+    let template = SpiceTemplate::from_stream(header.into_iter()).ok()?;
+    let deck = hierarchy::single_point(template, &[]).ok()?;
+    // Exclude bins, escaped keys and names that could shadow a literal.
+    for (name, model) in &deck.models {
+        if !model.is_mos1()
+            || !name.as_bytes().first()?.is_ascii_alphabetic()
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return None;
+        }
+    }
+    let scale = deck.option("scale", 1.).ok()?;
+    let mut b = deck.builtin_builder().ok()?;
+    b.reserve_spice(&counts, false);
+    let mut last = ("", GROUND);
+    let mut args = Vec::with_capacity(8);
+    let mut literals = [Literal::default(), Literal::default()];
+    for (line, s) in body {
+        loc.line = line;
+        let mut words = s.split_whitespace();
+        let name = words.next()?;
+        let mos = name.starts_with('m');
+        let mut pins = [GROUND; 4];
+        if name.contains(['.', '%']) {
+            return None;
+        }
+        for pin in &mut pins[..if mos { 4 } else { 2 }] {
+            let word = words.next()?;
+            if field_syntax(word) || word.contains(['.', '%']) {
+                return None;
+            }
+            *pin = terminal(&mut b, word, &loc, &mut last);
+        }
+        let value = words.next()?;
+        if mos {
+            let card = deck.models.get(value)?;
+            args.clear();
+            for pair in words {
+                let (key, v) = pair.split_once('=')?;
+                args.extend([key, v]);
+            }
+            card.stamp_mos1(&mut b, name, &pins, &args, scale, deck.meyer_mos1)
+                .ok()?;
+        } else {
+            if words.next().is_some() || !number(value).ok()?.is_finite() {
+                return None;
+            }
+            let v = literals[usize::from(name.starts_with('c'))]
+                .stamp(value)
+                .ok()?;
+            if !v.is_finite() {
+                return None;
+            }
+            if name.starts_with('r') {
+                b.spice_resistor(pins[0], pins[1], v);
+            } else if !b.stamp_capacitor(pins[0], pins[1], v) {
+                continue;
+            }
+            b.record_sens_primitive(name, char::from(name.as_bytes()[0]), None);
+        }
+    }
+    Some(b)
+}
+
 pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let template = SpiceTemplate::spectre(
         input,
@@ -1110,8 +1261,14 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     // The compact reader has a single option and model namespace. Resolve
     // subcircuit declarations before collecting any of their local options.
     // MOS cards also need hierarchical model selection even in a flat deck.
+    let mut physical_lines = 0;
     if template.is_some()
         || input.lines().any(|line| {
+            physical_lines += 1;
+            let line = line.trim_start();
+            if !line.starts_with('.') {
+                return false;
+            }
             let mut fields = line.split_whitespace();
             let Some(cmd) = fields.next() else {
                 return false;
@@ -1126,53 +1283,63 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     {
         let deck = match template {
             Some(template) => template.point(0)?,
-            None => hierarchy::parse_untitled(input)?,
+            None => {
+                if let Some(builder) = flat_mos(input) {
+                    return builder.build();
+                }
+                hierarchy::parse_untitled(input)?
+            }
         };
-        if !deck.libraries.is_empty() {
-            return Err(error("native libraries require the explicit deck builder"));
-        }
-        // No native callbacks can be loaded by this entry point.
-        return unsafe { deck.build_circuit() };
+        return deck.check_output(deck.builtin_builder()?.build()?);
     }
     let mut b = CircuitBuilder::new();
     let file: std::sync::Arc<Path> = std::sync::Arc::from(Path::new("<input>"));
     let mut ic = vec![];
-    let grouped_cards = ['j', 'q', 't', 'o', 'd', 'c', 'r', 'l', 'e', 'g', 'f', 'h'];
+    // Fold once. Card spans (including deferred IC and control names)
+    // borrow this buffer through both passes. Only source-style punctuation
+    // needs a rewritten line. Preserve physical offsets even inside .control.
+    let folded = input.to_ascii_lowercase();
     let mut control = false;
-    let lines: Vec<_> = input
-        .lines()
-        .map(|s| {
-            s.split([';', '$'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .map(|s| {
-            // This reader builds only a circuit. Preserve physical line
-            // numbers while omitting the control block from both passes.
-            match s.split_whitespace().next() {
-                Some(".control") => control = true,
-                Some(".endc") => {
-                    control = false;
-                    return String::new();
-                }
-                _ => (),
+    let mut lines = Vec::with_capacity(physical_lines);
+    for raw in folded.lines() {
+        let end = raw
+            .bytes()
+            .position(|b| matches!(b, b';' | b'$'))
+            .unwrap_or(raw.len());
+        let s = raw[..end].trim();
+        let grouped = s.starts_with(['j', 'q', 't', 'o', 'd', 'c', 'r', 'l', 'e', 'g', 'f', 'h']);
+        let cmd = if s.starts_with('.') {
+            s.split_whitespace().next()
+        } else {
+            None
+        };
+        match cmd {
+            Some(".control") => control = true,
+            Some(".endc") => {
+                control = false;
+                lines.push((Cow::Borrowed(""), false));
+                continue;
             }
-            if control {
-                String::new()
-            } else if s.starts_with(grouped_cards)
-                || matches!(
-                    s.split_whitespace().next(),
-                    Some(".param" | ".params" | ".model" | ".nodeset" | ".options" | ".option")
-                )
-            {
-                s
-            } else {
-                s.replace(['(', ')', ',', '='], " ")
-            }
-        })
-        .collect();
+            _ => (),
+        }
+        let text = if control || s.starts_with('*') {
+            Cow::Borrowed("")
+        } else if grouped
+            || matches!(
+                cmd,
+                Some(".param" | ".params" | ".model" | ".nodeset" | ".options" | ".option")
+            )
+            || !s.contains(['(', ')', ',', '='])
+        {
+            Cow::Borrowed(s)
+        } else {
+            Cow::Owned(s.replace(['(', ')', ',', '='], " "))
+        };
+        lines.push((text, grouped));
+        if !control && cmd == Some(".end") {
+            break;
+        }
+    }
     let mut models = BTreeMap::new();
     let mut model_lines = Vec::new();
     let mut params = expr::Definitions::new();
@@ -1180,15 +1347,22 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     let mut options = BTreeMap::new();
     let mut temperature = None;
     let mut counts = SpiceCounts::default();
-    for (line, s) in lines.iter().enumerate() {
-        let w: Vec<_> = s.split_whitespace().collect();
-        if w.first() == Some(&".end") {
+    for (line, (s, _)) in lines.iter().enumerate() {
+        let Some(&kind) = s.as_bytes().first() else {
+            continue;
+        };
+        // Rewriting punctuation can expose a leading space before a directive.
+        if !matches!(kind, b'.' | b' ') {
+            counts.record(char::from(kind));
+            continue;
+        }
+        let mut words = s.split_whitespace();
+        let Some(cmd) = words.next() else { continue };
+        if cmd == ".end" {
             break;
         }
-        if let Some(cmd) = w.first() {
-            counts.record(char::from(cmd.as_bytes()[0]));
-        }
-        if let Some(cmd @ (".param" | ".params")) = w.first().copied() {
+        counts.record(char::from(cmd.as_bytes()[0]));
+        if matches!(cmd, ".param" | ".params") {
             let location = SourceLine {
                 file: file.clone(),
                 line: line + 1,
@@ -1200,10 +1374,12 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 params.insert(name, rhs);
             }
         }
-        if let [".temp", value] = w.as_slice() {
-            temperature = Some((*value).to_owned());
+        if cmd == ".temp" {
+            if let (Some(value), None) = (words.next(), words.next()) {
+                temperature = Some(value.to_owned());
+            }
         }
-        if matches!(w.first(), Some(&".option" | &".options")) {
+        if matches!(cmd, ".option" | ".options") {
             let fields = hierarchy::fields(s)?;
             let mut rest = &fields[1..];
             while let Some((key, value)) = hierarchy::next_option(&mut rest)? {
@@ -1212,7 +1388,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 }
             }
         }
-        if w.first() == Some(&".model") {
+        if cmd == ".model" {
             model_lines.push(s);
         }
     }
@@ -1286,18 +1462,32 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
     b.reserve_spice(&counts, branch_switch);
     let mut branch_controls = Vec::with_capacity(counts.branch_controls);
     let mut capacitor_count = 0;
-    for (line, s) in lines.iter().enumerate() {
+    let mut words = Vec::with_capacity(8);
+    let mut resistance = Literal::default();
+    let mut capacitance = Literal::default();
+    let mut last = ("", GROUND);
+    let mut location = SourceLine {
+        file: file.clone(),
+        line: 0,
+    };
+    for (line, (s, grouped_card)) in lines.iter().enumerate() {
+        if s.is_empty() {
+            continue;
+        }
         let mut grouped = None;
-        let w: Vec<_> = if s.starts_with(grouped_cards) {
+        words.clear();
+        // Without grouping or field separators the full lexer produces
+        // exactly the same fields as split_whitespace, including Unicode.
+        if *grouped_card && field_syntax(s) {
             let fields = hierarchy::fields(s)?;
             let (pins, count) = hierarchy::ungroup_pins(&fields[1..])?;
             grouped = count;
-            std::iter::once(fields[0])
-                .chain(pins.iter().copied())
-                .collect()
+            words.push(fields[0]);
+            words.extend_from_slice(&pins);
         } else {
-            s.split_whitespace().collect()
-        };
+            words.extend(s.split_whitespace());
+        }
+        let w = &words;
         if w.is_empty()
             || w[0].starts_with('*')
             || matches!(
@@ -1334,15 +1524,15 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                 }
                 return Ok(());
             }
+            if w[0].starts_with('+') {
+                return Err(error("unexpected continuation"));
+            }
             if w.len() < 3 {
                 return Err(error("missing terminals"));
             }
-            let location = SourceLine {
-                file: file.clone(),
-                line: line + 1,
-            };
-            let p = b.node_at(w[1], Some(&location));
-            let n = b.node_at(w[2], Some(&location));
+            location.line = line + 1;
+            let p = terminal(&mut b, w[1], &location, &mut last);
+            let n = terminal(&mut b, w[2], &location, &mut last);
             let args = &w[3..];
             let mut polar = None;
             match (w[0].as_bytes()[0], args) {
@@ -1373,7 +1563,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     add_tline(&mut b, [p, n, q, m], params, 1., w[0], Some(&location))?;
                 }
                 (b'r', [r]) if !models.contains_key(r) => {
-                    b.spice_resistor(p, n, stamp_number(r).or_else(|_| eval(r))?)
+                    b.spice_resistor(p, n, resistance.stamp(r).or_else(|_| eval(r))?)
                 }
                 (b'r', args) => {
                     let values = hierarchy::resistor_args(
@@ -1408,7 +1598,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
                     )?;
                 }
                 (b'c', [c]) if !models.contains_key(c) => {
-                    if !b.stamp_capacitor(p, n, stamp_number(c).or_else(|_| eval(c))?) {
+                    if !b.stamp_capacitor(p, n, capacitance.stamp(c).or_else(|_| eval(c))?) {
                         return Ok(());
                     }
                 }
@@ -1608,7 +1798,7 @@ pub fn parse_netlist(input: &str) -> Result<Circuit> {
             }
             b.record_sens_primitive(w[0], char::from(w[0].as_bytes()[0]), polar);
             if let Some(&branch) = b.branches.get(w[0]) {
-                b.record_source_line(branch, location);
+                b.record_source_line(branch, location.clone());
             }
             Ok(())
         };
@@ -2054,11 +2244,7 @@ impl Circuit {
         let deck = template.point_with_parameters(index, values)?;
         let mut builder = deck.builder_with(|b, path| cache.attach_registered(b, path))?;
         configure(&deck, &mut builder)?;
-        let next = builder.build()?;
-        if let Some(noise) = &deck.noise {
-            noise.resolve_output(&next)?;
-        }
-        *self = next;
+        *self = deck.check_output(builder.build()?)?;
         Ok(())
     }
 }
@@ -2816,6 +3002,18 @@ impl SpiceDeck {
     /// native callback contract of `OsdiLibrary::load`.
     pub unsafe fn build_circuit(&self) -> Result<Circuit> {
         let circuit = unsafe { self.circuit_builder() }?.build()?;
+        self.check_output(circuit)
+    }
+
+    fn builtin_builder(&self) -> Result<CircuitBuilder> {
+        let reject = || error("native libraries require the explicit deck builder");
+        if !self.libraries.is_empty() {
+            return Err(reject());
+        }
+        self.builder_with(|_, _| Err(reject()))
+    }
+
+    fn check_output(&self, circuit: Circuit) -> Result<Circuit> {
         if let Some(noise) = &self.noise {
             noise.resolve_output(&circuit)?;
         }

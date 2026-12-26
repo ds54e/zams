@@ -100,10 +100,10 @@ impl Request {
         circuit: &Circuit,
         stop: f64,
     ) -> Result<(f64, String, (Node, Node))> {
-        let start = self.window_start(deck.tran_start, stop)?;
-        let mut signal = self.signal.clone();
-        signal.bind_names(deck)?;
-        Ok((start, signal.display_label(deck), signal.nodes(circuit)?))
+        let at_card = |e| crate::front::located_at(self.origin.as_ref(), e);
+        let start = self.window_start(deck.tran_start, stop).map_err(at_card)?;
+        let (signal, nodes) = self.resolve(deck, circuit).map_err(at_card)?;
+        Ok((start, signal.display_label(deck), nodes))
     }
 }
 
@@ -156,6 +156,13 @@ impl Reading {
         if !(1..=1024).contains(&harmonics) {
             return Err("--harmonics requires an integer from 1 through 1024".into());
         }
+        if !(request.hz * harmonics as f64).is_finite() {
+            return Err(crate::front::located_at(
+                request.origin.as_ref(),
+                "non-finite harmonic frequency",
+            )
+            .into());
+        }
         let (start, label, nodes) = request.bind(deck, circuit, stop)?;
         let period = request.period;
         // Some integration methods supply linear dense interpolation. At 256
@@ -163,7 +170,11 @@ impl Reading {
         let source_hz = circuit.max_source_frequency();
         let max_step = (period / harmonics as f64).min(source_hz.recip()) / 256.;
         if max_step < config.min_step || stop - max_step == stop {
-            return Err("unrepresentable .four time resolution".into());
+            return Err(crate::front::located_at(
+                request.origin.as_ref(),
+                "unrepresentable .four time resolution",
+            )
+            .into());
         }
         config.max_step = config.max_step.min(max_step);
         // Exclude the duplicate right endpoint. Oversampling resolves waveform
@@ -458,6 +469,16 @@ impl Spectrum {
         Ok(())
     }
     pub(crate) fn projected(label: String, hz: f64, bins: Vec<Z>, excursion: f64) -> Result<Self> {
+        if bins.len() < 2 {
+            return Err("Fourier projection requires DC and a fundamental bin".into());
+        }
+        // Only a missing carrier in a finite, varying signal may yield null THD.
+        if hz <= 0. || !(hz * (bins.len() - 1) as f64).is_finite() {
+            return Err("invalid Fourier frequency range".into());
+        }
+        if !excursion.is_finite() || excursion < 0. || bins.iter().any(|z| !z.abs().is_finite()) {
+            return Err("non-finite Fourier result".into());
+        }
         let fundamental = bins[1].abs();
         let distortion = bins[2..].iter().fold(0_f64, |norm, z| norm.hypot(z.abs()));
         // A flat trace has no AC spectrum. Otherwise retain all harmonics
@@ -475,7 +496,7 @@ impl Spectrum {
         } else {
             (distortion / fundamental) * 100.
         };
-        if (!undefined && !thd.is_finite()) || bins.iter().any(|z| !z.abs().is_finite()) {
+        if !undefined && !thd.is_finite() {
             return Err("non-finite Fourier result".into());
         }
         Ok(Spectrum {
@@ -505,6 +526,9 @@ fn unit(angle: f64) -> Z {
 // In-place decimation in time. The input contains one uniformly sampled period.
 pub(crate) fn fft(x: &mut [Z]) {
     let n = x.len();
+    if n < 2 {
+        return;
+    }
     for i in 0..n {
         let j = i.reverse_bits() >> (usize::BITS - n.ilog2());
         if i < j {
@@ -533,6 +557,25 @@ pub(crate) fn fft(x: &mut [Z]) {
         }
         width *= 2;
     }
+}
+
+#[test]
+fn malformed_projections_cannot_masquerade_as_unresolved_thd() {
+    let project = |hz, count, excursion| {
+        Spectrum::projected("x".into(), hz, vec![Z::default(); count], excursion)
+    };
+    for count in [0, 1] {
+        assert!(project(1., count, 1.).is_err());
+    }
+    for hz in [0., -1., f64::NAN, f64::INFINITY, f64::MAX] {
+        assert!(project(hz, 3, 1.).is_err());
+    }
+    for excursion in [-1., f64::NAN, f64::INFINITY] {
+        assert!(project(1., 3, excursion).is_err());
+    }
+    let mut dc = [Z::new(1., 0.)];
+    fft(&mut dc);
+    assert_eq!(dc, [Z::new(1., 0.)]);
 }
 
 #[test]

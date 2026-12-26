@@ -9,7 +9,7 @@ impl Encoder {
     }
     pub(crate) fn blob(&mut self, b: &[u8]) {
         self.word(b.len() as u64);
-        self.0.extend(b);
+        self.0.extend_from_slice(b);
     }
     pub(crate) fn word(&mut self, v: u64) {
         self.0.extend(v.to_le_bytes());
@@ -22,9 +22,8 @@ impl Encoder {
     }
     pub(crate) fn floats(&mut self, values: &[f64]) {
         self.word(values.len() as u64);
-        for &v in values {
-            self.float(v);
-        }
+        // Fixed-size arrays give extend the whole byte count up front.
+        self.0.extend(values.iter().flat_map(|v| v.to_le_bytes()));
     }
 }
 pub(crate) struct Decoder<'a>(pub &'a [u8]);
@@ -54,6 +53,12 @@ impl<'a> Decoder<'a> {
     pub(crate) fn word(&mut self) -> Result<u64> {
         let x = self.0.split_off(..8).ok_or_else(invalid)?;
         Ok(u64::from_le_bytes(x.try_into().unwrap()))
+    }
+    /// Validate the complete span before allocating or decoding any elements.
+    pub(crate) fn words(&mut self, count: usize) -> Result<&'a [[u8; 8]]> {
+        let len = count.checked_mul(8).ok_or_else(invalid)?;
+        let bytes = self.0.split_off(..len).ok_or_else(invalid)?;
+        Ok(bytes.as_chunks().0)
     }
     pub(crate) fn size(&mut self) -> Result<usize> {
         self.word()?.try_into().map_err(|_| invalid())
@@ -101,15 +106,21 @@ impl<'a> Decoder<'a> {
     }
     /// Preserve all finite bits, including signed zeros and subnormals.
     pub(crate) fn finite_floats(&mut self, expected: usize) -> Result<Arc<[f64]>> {
-        if self.count(8)? != expected {
-            return Err(invalid());
-        }
-        (0..expected).map(|_| self.finite()).collect()
+        let values = self.floats(expected)?;
+        // A reduction over contiguous values can check several lanes at once.
+        let finite = values.iter().fold(true, |ok, v| ok & v.is_finite());
+        finite.then_some(values).ok_or_else(invalid)
     }
     pub(crate) fn floats(&mut self, expected: usize) -> Result<Arc<[f64]>> {
-        if self.size()? != expected || expected > self.0.len() / 8 {
+        if self.size()? != expected {
             return Err(invalid());
         }
-        (0..expected).map(|_| self.float()).collect()
+        // An infallible, exact-length iterator collects directly into the Arc.
+        Ok(self
+            .words(expected)?
+            .iter()
+            .copied()
+            .map(f64::from_le_bytes)
+            .collect())
     }
 }

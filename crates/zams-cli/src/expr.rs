@@ -176,7 +176,11 @@ pub(super) fn normalize_literals(mut rest: &str, preserve_scales: bool) -> Resul
                     continue;
                 }
                 if token != number {
-                    if let Some(value) = engineering_literal(token, number, power, multiplier) {
+                    // Never rewrite an overflowing literal as the identifier
+                    // "inf". Leave it for the selected card's numeric parser.
+                    if let Some(value) = engineering_literal(token, number, power, multiplier)
+                        .filter(|value| value.is_finite())
+                    {
                         write!(out, "{value:e}").unwrap();
                         rest = tail;
                         continue;
@@ -301,6 +305,10 @@ fn engineering_literals_scale_before_rounding_and_reject_nonfinite_results() {
     for literal in ["NaN", "inf", "1e308k", "1e999999999999999999999k"] {
         assert!(scalar(literal).is_err(), "{literal}");
     }
+    for literal in ["1e308k", "1e999mil", "1e999V"] {
+        assert_eq!(decimal_bindings(literal).unwrap(), literal);
+    }
+    assert_eq!(normalize_literals("1e999mil", true).unwrap(), "1e999mil");
 }
 
 #[test]
@@ -495,6 +503,7 @@ impl Expr {
             }
             _ => None,
         }
+        .filter(|(rate, offset)| rate.is_finite() && offset.is_finite())
     }
 
     /// Independent clock tones in an expression built from periodic operands.
@@ -582,10 +591,10 @@ impl Expr {
     pub fn mixed_partial(&self, x: &[f64], i: usize, j: usize) -> Option<f64> {
         fn eval(e: &Expr, x: &[f64], i: usize, j: usize) -> Option<[f64; 4]> {
             let at = |a| eval(a, x, i, j);
-            Some(match e {
+            let result = match e {
                 Expr::Number(v) => [*v, 0., 0., 0.],
                 Expr::Time => [0.; 4],
-                Expr::Input(k) => [x[*k], f64::from(i == *k), f64::from(j == *k), 0.],
+                Expr::Input(k) => [*x.get(*k)?, f64::from(i == *k), f64::from(j == *k), 0.],
                 Expr::Neg(a) => at(a)?.map(|v| -v),
                 Expr::Op(op, a, b) => {
                     let [u, ui, uj, uij] = at(a)?;
@@ -614,10 +623,12 @@ impl Expr {
                     }
                 }
                 _ => return None,
-            })
+            };
+            // A finite mixed partial alone can hide overflow in the value
+            // or either first derivative, even at an intermediate node.
+            result.iter().all(|v| v.is_finite()).then_some(result)
         }
-        let d = eval(self, x, i, j)?[3];
-        d.is_finite().then_some(d)
+        Some(eval(self, x, i, j)?[3])
     }
 
     // The value accompanying a derivative is local to its selected branch.
@@ -630,8 +641,14 @@ impl Expr {
 
     /// Forward time selects the outgoing branch at an exact tie.
     pub(crate) fn time_path(&self, x: &[f64], time: f64, rates: &[f64]) -> (f64, f64) {
-        self.eval_side(x, time, 1., &|i| rates[i], EvalMode::Derivative(1.))
-            .unwrap_or((f64::NAN, f64::NAN))
+        self.eval_side(
+            x,
+            time,
+            1.,
+            &|i| rates.get(i).copied().unwrap_or(f64::NAN),
+            EvalMode::Derivative(1.),
+        )
+        .unwrap_or((f64::NAN, f64::NAN))
     }
 
     pub fn eval_path(
@@ -776,7 +793,7 @@ impl Expr {
                 (y, slope * du)
             }
             Self::Time => mode.input(time, dt),
-            Self::Input(i) => mode.input(x[*i], seed(*i)),
+            Self::Input(i) => mode.input(*x.get(*i)?, seed(*i)),
             Self::Neg(a) => {
                 let (v, d) = eval(a)?;
                 (-v, -d)
@@ -830,7 +847,7 @@ impl Expr {
                     return None;
                 }
                 let domain = arm(selected).bounds_with_guard(
-                    &|i| Bounds::point(x[i]),
+                    &|i| Bounds::point(x.get(i).copied().unwrap_or(f64::NAN)),
                     Bounds::point(time),
                     &|test| {
                         let (_, active, _) = choose(test, side)?;
@@ -898,8 +915,21 @@ impl Expr {
                             left = right;
                         }
                         let (((x0, dx0), (y0, dy0)), ((x1, dx1), (y1, dy1))) = segment?;
-                        let f = (a - x0) / (x1 - x0);
-                        let df = (d - dx0 - f * (dx1 - dx0)) / (x1 - x0);
+                        // Opposite finite endpoints can have an infinite
+                        // span, silently pinning interpolation to y0. Scale
+                        // both differences and their rates by the same power
+                        // of two only when the ordinary subtraction overflows.
+                        let wide = !(x1 - x0).is_finite() || !(a - x0).is_finite();
+                        let diff = |u: f64, v: f64| {
+                            if wide {
+                                u * 0.5 - v * 0.5
+                            } else {
+                                u - v
+                            }
+                        };
+                        let width = diff(x1, x0);
+                        let f = diff(a, x0) / width;
+                        let df = (diff(d, dx0) - f * diff(dx1, dx0)) / width;
                         (y0 + f * (y1 - y0), dy0 + f * (dy1 - dy0) + df * (y1 - y0))
                     }
                     _ if args.len() > 1 => {
@@ -940,7 +970,7 @@ impl Expr {
                     }
                 }
             }
-            _ => unreachable!("unbound expression"),
+            Self::Name(_) | Self::Voltage(..) | Self::Current(_) => return None,
         })
     }
 }
@@ -959,13 +989,25 @@ fn binary_slope(
     (b, db): (f64, f64),
     side: f64,
 ) -> Option<(f64, f64)> {
+    if b == 0. && matches!(op, "/" | "%") {
+        return None;
+    }
     let v = core::binary(op)?(a, b);
     let slope = match op {
         "+" => da + db,
         "-" => da - db,
         "*" => da * b + a * db,
         "/" => (da - v * db) / b,
-        "%" => da - (a / b).trunc() * db,
+        "%" => {
+            // The remainder may be finite even when the quotient overflows.
+            // A fixed divisor contributes no slope in that case.
+            let q = (a / b).trunc();
+            if q.is_infinite() && db == 0. {
+                da
+            } else {
+                da - q * db
+            }
+        }
         "max" | "min" => {
             let delta = if a == b { side * (db - da) } else { b - a };
             if (op == "max" && delta > 0.) || (op == "min" && delta < 0.) {
@@ -1031,11 +1073,20 @@ struct Parser<'a> {
     number: NumberParser,
     draw: u64,
 }
+
+// Report the offending token in context without echoing the entire unparsed
+// tail of a long card. The cut may fall inside a multibyte character.
+fn syntax_error(message: &str, rest: &str) -> String {
+    let end = rest.floor_char_boundary(96);
+    let more = if end < rest.len() { "..." } else { "" };
+    format!("{message} {:?}{more}", &rest[..end])
+}
+
 impl Parser<'_> {
     fn complete_expression(&mut self, remaining: usize) -> Result<(Expr, usize)> {
         let expr = self.expression(0, remaining)?;
         if !self.rest.trim().is_empty() {
-            return Err(format!("unexpected expression suffix {:?}", self.rest).into());
+            return Err(syntax_error("unexpected expression suffix", self.rest).into());
         }
         Ok(expr)
     }
@@ -1057,10 +1108,11 @@ impl Parser<'_> {
             }
             a
         } else if core::take(&mut self.rest, "{") {
-            // SKY130 quotes the entire expression inside the braces. Limit
-            // the same parser to that body, preserving depth and draw order.
-            let a = if core::take(&mut self.rest, "\"") {
-                let (body, suffix) = self.rest.split_once('"').ok_or("missing closing quote")?;
+            // Allow one complete quoted expression inside the braces, as in
+            // SKY130. Reuse this parser to preserve depth and draw order.
+            let rest = self.rest.trim_start();
+            let a = if let Some(quote @ ('"' | '\'')) = rest.chars().next() {
+                let (body, suffix) = rest[1..].split_once(quote).ok_or("missing closing quote")?;
                 self.rest = body;
                 let expr = self.complete_expression(child)?;
                 self.rest = suffix;
@@ -1106,7 +1158,7 @@ impl Parser<'_> {
         }
         let n = core::identifier_len(s);
         if n == 0 {
-            return Err(format!("expected expression near {s:?}").into());
+            return Err(syntax_error("expected expression near", s).into());
         }
         let name = s[..n].to_ascii_lowercase();
         self.rest = &s[n..];
@@ -1124,10 +1176,9 @@ impl Parser<'_> {
                 .split_once(')')
                 .ok_or("unterminated probe expression")?;
             self.rest = rest;
-            let names: Vec<_> = raw
-                .split(',')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .collect();
+            // A third field already proves the probe invalid. Avoid allocating
+            // a string per field for an arbitrarily long malformed probe.
+            let names: Vec<_> = raw.split(',').take(3).map(str::trim).collect();
             if names
                 .iter()
                 .any(|s| s.is_empty() || s.contains(char::is_whitespace))
@@ -1135,16 +1186,21 @@ impl Parser<'_> {
                 return Err("invalid probe".into());
             }
             let probe = match (name.as_str(), names.as_slice()) {
-                ("v", [p]) => Expr::Voltage(p.clone(), "0".into()),
-                ("v", [p, n]) => Expr::Voltage(p.clone(), n.clone()),
-                ("i", [i]) => Expr::Current(i.clone()),
+                ("v", [p]) => Expr::Voltage(p.to_ascii_lowercase(), "0".into()),
+                ("v", [p, n]) => Expr::Voltage(p.to_ascii_lowercase(), n.to_ascii_lowercase()),
+                ("i", [i]) => Expr::Current(i.to_ascii_lowercase()),
                 _ => return Err("invalid probe expression".into()),
             };
             return Ok((probe, 1));
         }
-        let (first, mut height) = self.expression(0, child)?;
+        let (first, first_height) = self.expression(0, child)?;
+        let mut height = first_height;
         let mut args = vec![first];
         while core::take(&mut self.rest, ",") {
+            // Only these variadic functions can accept a fourth argument.
+            if args.len() == 3 && !matches!(name.as_str(), "min" | "max" | "pwl") {
+                return Err(format!("invalid function {name} or argument count").into());
+            }
             let (arg, arg_height) = self.expression(0, child)?;
             height = height.max(arg_height);
             args.push(arg);
@@ -1173,8 +1229,13 @@ impl Parser<'_> {
             let exponent = args.pop().unwrap();
             let mut base = args.pop().unwrap();
             if name == "pwr" {
+                // Lowering pwr(x,y) to abs(x)^y adds a node only to x.
+                // Enforce the child budget even without a following infix.
+                height = height.max(first_height + 1);
+                if height > child {
+                    return Err(ExpressionTooDeep.into());
+                }
                 base = Expr::Call("abs".into(), vec![base]);
-                height += 1;
             }
             return Ok((
                 Expr::Op("^".into(), Box::new(base), Box::new(exponent)),
@@ -1194,6 +1255,10 @@ fn quoted_braced_expression_keeps_precedence_and_draw_order() -> Result<()> {
         eval(r#"gauss(1,1,1) + {"agauss(2,1,1)"}"#)?,
         eval("gauss(1,1,1) + {agauss(2,1,1)}")?
     );
+    assert_eq!(
+        eval("gauss(1,1,1) + {'agauss(2,1,1)'}")?,
+        eval("gauss(1,1,1) + {agauss(2,1,1)}")?
+    );
     Ok(())
 }
 
@@ -1209,9 +1274,46 @@ fn quoted_braced_expression_requires_one_complete_expression() {
         r#"{"1 2"}"#,
         r#"{"1 + {"2"}"}"#,
         r#"{"1+2""#,
+        "{'1' + 2}",
+        "{'1 2'}",
+        "{'1+2}",
     ] {
         assert!(Expr::parse(invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn incomplete_bindings_fail_only_when_read() -> Result<()> {
+    let mut expr = Expr::parse("time ? v(in) : 3")?;
+    assert_eq!(expr.value(&[], 0.), 3.);
+    assert!(expr.value(&[], 1.).is_nan());
+    expr.bind(&mut |_| Ok(Expr::Input(0)))?;
+    assert_eq!(expr.value(&[], 0.), 3.);
+    assert!(expr.value(&[], 1.).is_nan());
+    assert!(expr.time_path(&[1.], 1., &[]).1.is_nan());
+    assert!(Expr::Input(0).mixed_partial(&[], 0, 0).is_none());
+    Ok(())
+}
+
+#[test]
+fn derived_quantities_cannot_mask_overflow() -> Result<()> {
+    let expr = Expr::parse("1e308*10")?;
+    assert!(expr.mixed_partial(&[], 0, 0).is_none());
+    let expr = Expr::parse("sin(time*1e308*10)")?;
+    let mut tones = Vec::new();
+    assert!(!expr.forcing_tones(&mut tones));
+    assert!(tones.is_empty());
+    Ok(())
+}
+
+#[test]
+fn extreme_finite_operands_preserve_live_slopes() -> Result<()> {
+    let remainder = Expr::parse("time%0.5")?;
+    assert_eq!(remainder.eval_path(&[], 1e308, 1., &|_| 0.), (0., 1.));
+    let line = Expr::parse("pwl(time,-1e308,2,1e308,4)")?;
+    assert_eq!(line.eval_path(&[], 0., 1e308, &|_| 0.), (3., 1.));
+    assert_eq!(line.value(&[], 1e308), 4.);
+    Ok(())
 }
 
 #[test]

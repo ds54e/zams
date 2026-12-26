@@ -7,7 +7,7 @@ use crate::probe_core::voltage_difference;
 use crate::{Result, Scratch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use zams_osdi::ModelInfo;
 use zams_solve::{Circuit, GROUND};
@@ -258,6 +258,151 @@ pub(crate) fn bind_static(deck: &LoadedDeck, c: &Circuit, label: &str) -> Result
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn check_time(last: &mut f64, time: f64) -> io::Result<()> {
+    if !time.is_finite() || time < *last {
+        return Err(invalid(
+            "RAW time must be finite and ordered within each plot",
+        ));
+    }
+    *last = time;
+    Ok(())
+}
+
+// The XWF2 writer checks only the selected plot. Walk the other RAW time
+// axes as well, without decoding signal columns or retaining another file
+// image. Skip binary plots by byte count, never by scanning for "Title:".
+pub(super) fn check_import(path: &Path, selected: usize) -> Result<()> {
+    use crate::source_text::MAX_DATA_BYTES;
+    let file = crate::source_text::open_input_file(path)?;
+    let size = file.metadata()?.len();
+    if size > MAX_DATA_BYTES {
+        return Err("waveform exceeds 256 MiB".into());
+    }
+    let mut input = BufReader::new(file);
+    let prefix = input.fill_buf()?;
+    if !prefix.starts_with(b"Title:") && !prefix.starts_with(b"HEADER") {
+        return Ok(());
+    }
+    fn line<'a>(input: &mut BufReader<File>, text: &'a mut String) -> Result<&'a str> {
+        text.clear();
+        input.by_ref().take((1 << 20) + 2).read_line(text)?;
+        if !text.ends_with('\n') {
+            return Err("truncated or oversized waveform line".into());
+        }
+        Ok(text.trim())
+    }
+    let mut text = String::new();
+    let mut plot = 0;
+    loop {
+        let buf = input.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        let padding = buf.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        if padding > 0 {
+            input.consume(padding);
+            continue;
+        }
+        let title = line(&mut input, &mut text)?;
+        if title == "HEADER" {
+            // Mixed streams may interleave PSF-ASCII and RAW plots.
+            loop {
+                match line(&mut input, &mut text) {
+                    Ok("END") => break,
+                    Ok(_) => {}
+                    Err(_) => return Ok(()), // Let the PSF decoder report the error.
+                }
+            }
+            plot += 1;
+            continue;
+        }
+        if !title.starts_with("Title:") {
+            break;
+        }
+        let (mut width, mut points, mut stride) = (0usize, 0usize, 0usize);
+        loop {
+            let field = line(&mut input, &mut text)?;
+            if field == "Variables:" {
+                break;
+            }
+            let (key, value) = field.split_once(':').ok_or("invalid RAW header")?;
+            match (key, value.trim()) {
+                ("No. Variables", n) => width = n.parse()?,
+                ("No. Points", n) => points = n.parse()?,
+                ("Flags", "real") => stride = 1,
+                ("Flags", "complex") => stride = 2,
+                ("Flags", flags) => return Err(format!("unsupported RAW flags: {flags}").into()),
+                _ => {}
+            }
+        }
+        let bytes = width
+            .checked_mul(points)
+            .and_then(|n| n.checked_mul(stride * 8))
+            .filter(|&n| width <= 65535 && n > 0 && n <= MAX_DATA_BYTES as usize)
+            .ok_or("invalid RAW size or exceeds 256 MiB")?;
+        let mut time = None;
+        for i in 0..width {
+            let mut fields = line(&mut input, &mut text)?.split_whitespace();
+            let name = fields.nth(1).ok_or("missing RAW variable name")?;
+            validate_raw_name(name)?;
+            validate_raw_name(fields.next().ok_or("missing RAW variable type")?)?;
+            if (name.eq_ignore_ascii_case("time") && (stride == 1 || i == 0))
+                || (name == "time_s" && stride == 1)
+            {
+                time = Some(i * stride);
+            }
+        }
+        let mut last = f64::NEG_INFINITY;
+        let words = width * stride;
+        match line(&mut input, &mut text)? {
+            "Binary:" => {
+                if bytes as u64 > size.saturating_sub(input.stream_position()?) {
+                    return Err("truncated RAW binary payload".into());
+                }
+                if let Some(t) = time.filter(|_| plot != selected) {
+                    let mut row = vec![0; words * 8];
+                    for _ in 0..points {
+                        input.read_exact(&mut row)?;
+                        check_time(&mut last, f64::from_le_bytes(row.as_chunks::<8>().0[t]))?;
+                    }
+                } else {
+                    input.seek_relative(bytes as i64)?;
+                }
+            }
+            "Values:" => {
+                for _ in 0..points {
+                    let mut filled = 0;
+                    while filled < words {
+                        let s = line(&mut input, &mut text)?;
+                        if s.is_empty() {
+                            continue;
+                        }
+                        if s.split(',').any(|v| v.trim().is_empty()) {
+                            return Err("missing RAW value".into());
+                        }
+                        let mut fields = s.split([',', ' ', '\t']).filter(|v| !v.is_empty());
+                        if filled == 0 {
+                            fields.next();
+                        }
+                        for v in fields {
+                            if time == Some(filled) && plot != selected {
+                                check_time(&mut last, v.parse()?)?;
+                            }
+                            filled += 1;
+                        }
+                        if filled == 0 || filled > words {
+                            return Err("invalid RAW row width".into());
+                        }
+                    }
+                }
+            }
+            _ => return Err("expected RAW Binary: or Values:".into()),
+        }
+        plot += 1;
+    }
+    Ok(())
 }
 
 pub(super) fn validate_raw_name(name: &str) -> io::Result<()> {
@@ -571,6 +716,7 @@ struct Plot<W> {
     width: usize,
     count_offset: u64,
     points: u64,
+    last_time: Option<f64>,
 }
 
 impl RawAnalysis {
@@ -678,7 +824,7 @@ impl RawAnalysis {
     }
 }
 
-/// Encode caller-validated columns verbatim, including control-defined types.
+/// Encode columns verbatim, including control-defined types.
 pub(crate) struct Encoder {
     pub(crate) ascii: bool,
     pub(crate) complex: bool,
@@ -693,6 +839,12 @@ impl Encoder {
         columns: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
         write_count: impl FnOnce(&mut W) -> io::Result<T>,
     ) -> io::Result<T> {
+        if columns.len() == 0 || name.is_empty() || name.contains(char::is_control) {
+            return Err(invalid("invalid RAW plot header"));
+        }
+        if title.contains(char::is_control) {
+            return Err(invalid("invalid RAW title"));
+        }
         write!(out, "Title: {title}")?;
         // Fixed epoch for reproducibility. spicelib uses Command to identify
         // the all-double dialect. ngspice load recognizes its own prefix.
@@ -707,6 +859,8 @@ impl Encoder {
         let count = write_count(out)?;
         writeln!(out, "\nVariables:")?;
         for (i, (label, kind)) in columns.enumerate() {
+            validate_raw_name(label)?;
+            validate_raw_name(kind)?;
             writeln!(out, "\t{i}\t{label}\t{kind}")?;
         }
         writeln!(out, "{}:", if self.ascii { "Values" } else { "Binary" })?;
@@ -726,7 +880,8 @@ impl Encoder {
             // A complex plot includes a pair even for frequency and static opvars.
             let (re, im) = match value? {
                 Sample::Real(re) => (re, 0.0),
-                Sample::Complex(re, im) => (re, im),
+                Sample::Complex(re, im) if self.complex => (re, im),
+                Sample::Complex(..) => return Err(invalid("complex sample in real RAW plot")),
             };
             if self.ascii {
                 write!(out, "\t{re:.16e}")?;
@@ -757,9 +912,6 @@ impl<W: Write + Seek> Plot<W> {
         signals: &[impl AsRef<str>],
         trial: Option<usize>,
     ) -> io::Result<Self> {
-        if title.contains(char::is_control) {
-            return Err(invalid("invalid RAW title"));
-        }
         let ascii = encoding == Encoding::Ascii;
         let complex = matches!(
             analysis,
@@ -813,6 +965,8 @@ impl<W: Write + Seek> Plot<W> {
             width: variables.len(),
             count_offset,
             points: 0,
+            last_time: matches!(analysis, RawAnalysis::Tran | RawAnalysis::Pss)
+                .then_some(f64::NEG_INFINITY),
         })
     }
 
@@ -833,14 +987,20 @@ impl<W: Write + Seek> Plot<W> {
         if values.len() != self.width {
             return Err(invalid("RAW row width mismatch"));
         }
-        let values = values.map(|value| match value {
-            Sample::Complex(..) if !self.encoder.complex => {
-                Err(invalid("complex sample in real RAW plot"))
+        // Only the time axis must be finite and ordered. Preserve signal
+        // payloads, including signed zeros and binary NaN payload bits.
+        let mut values = values.peekable();
+        if let Some(last) = &mut self.last_time {
+            if let Some(Sample::Real(time)) = values.peek() {
+                check_time(last, *time)?;
             }
-            _ => Ok(value),
-        });
-        self.encoder.samples(&mut self.out, self.points, values)?;
-        self.points += 1;
+        }
+        self.encoder
+            .samples(&mut self.out, self.points, values.map(Ok))?;
+        self.points = self
+            .points
+            .checked_add(1)
+            .ok_or_else(|| invalid("RAW point count overflow"))?;
         Ok(())
     }
 
@@ -1146,6 +1306,7 @@ enum Stream<W> {
 
 pub(crate) struct Plots<W> {
     streams: Vec<Stream<W>>,
+    input_width: usize,
     transient: Option<Box<TransientOutputs>>,
     scratch: Vec<f64>,
 }
@@ -1422,6 +1583,7 @@ impl<W: Write + Seek> Plots<W> {
         }
         let mut plots = Self {
             streams,
+            input_width: (layout.axes + layout.probes.len()) * layout.stride,
             transient: None,
             scratch: Vec::new(),
         };
@@ -1474,11 +1636,16 @@ impl<W: Write + Seek> Plots<W> {
                 verified,
                 row: vec![0.; 1 + names.len()],
             }));
+            plots.input_width = 1 + layout.probes.len();
         }
         Ok((plots, layout.probes))
     }
 
     pub fn row(&mut self, row: &[f64]) -> Result<()> {
+        // Check the shared solver row before any projection indexes it.
+        if row.len() != self.input_width {
+            return Err(invalid("RAW input row width mismatch").into());
+        }
         let row = if let Some(t) = &mut self.transient {
             t.row[0] = row[0];
             if let Some((columns, state)) = &mut t.verified {

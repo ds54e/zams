@@ -19,14 +19,19 @@ fn orthogonalize(
 ) {
     for _ in 0..2 {
         for (i, q) in basis.iter().enumerate() {
-            let (qr, qi) = q.split_at(n);
-            let (vr, vi) = v.split_at(n);
-            let h = Complex64::new(dot(qr, vr) + dot(qi, vi), dot(qr, vi) - dot(qi, vr));
+            let h = if v.len() == n {
+                Complex64::new(dot(q, v), 0.)
+            } else {
+                let (qr, qi) = q.split_at(n);
+                let (vr, vi) = v.split_at(n);
+                Complex64::new(dot(qr, vr) + dot(qi, vi), dot(qr, vi) - dot(qi, vr))
+            };
             coefficient(i, h);
             for (x, &y) in v.iter_mut().zip(q) {
                 *x -= h.re * y;
             }
             if h.im != 0. {
+                let (qr, qi) = q.split_at(n);
                 let (vr, vi) = v.split_at_mut(n);
                 for ((r, i), (&a, &b)) in vr.iter_mut().zip(vi).zip(qr.iter().zip(qi)) {
                     *r += h.im * b;
@@ -43,8 +48,7 @@ fn orthogonalize(
 // subdiagonal splits off an invariant leading block. Earlier blocks have
 // no Arnoldi tail, and omitting their components from the normalization
 // of a later block is conservative.
-fn converged(h: &[Vec<Complex64>], mu: Complex64, beta: f64) -> bool {
-    let mut y = vec![Complex64::default(); h.len()];
+fn converged(h: &[Vec<Complex64>], mu: Complex64, beta: f64, y: &mut [Complex64]) -> bool {
     let mut end = h.len();
     while end > 0 {
         y[end - 1] = Complex64::new(1., 0.);
@@ -162,6 +166,15 @@ pub(crate) struct Spectrum {
     pub products: usize,
 }
 
+#[derive(Default)]
+struct RitzWork {
+    matrix: Vec<Vec<Complex64>>,
+    elimination: Vec<(bool, Complex64)>,
+    start: Vec<Complex64>,
+    x: Vec<Complex64>,
+    residual: Vec<Complex64>,
+}
+
 // Inverse iteration on the small projection also handles split Hessenberg
 // blocks. Verify in full MNA coordinates using the saved products, so
 // roundoff in the Arnoldi relation and at restarts counts in the residual.
@@ -170,26 +183,42 @@ fn ritz_residual(
     mu: Complex64,
     basis: &[Vec<f64>],
     images: &[Vec<f64>],
+    work: &mut RitzWork,
 ) -> f64 {
     let n = h.len();
-    let mut x: Vec<_> = (0..n)
-        .map(|i| Complex64::new(((i + 1) as f64).cos(), 0.))
-        .collect();
-    for _ in 0..3 {
-        let mut a = h.to_vec();
-        for (i, row) in a.iter_mut().enumerate() {
-            row[i] -= mu;
-            row[i].re += 1e-12 * mu.abs().max(1.);
+    let RitzWork {
+        matrix: a,
+        elimination,
+        start,
+        x,
+        residual,
+    } = work;
+    x.clone_from(start);
+    // The shift is fixed for all three inverse iterations. Factor once,
+    // replaying each adjacent pivot immediately before its RHS update.
+    h.clone_into(a);
+    let shift = 1e-12 * mu.abs().max(1.);
+    for (i, row) in a.iter_mut().enumerate() {
+        row[i] -= mu;
+        row[i].re += shift;
+    }
+    elimination.clear();
+    for j in 0..n - 1 {
+        let swap = a[j + 1][j].abs() > a[j][j].abs();
+        if swap {
+            a.swap(j, j + 1);
         }
-        for j in 0..n - 1 {
-            if a[j + 1][j].abs() > a[j][j].abs() {
-                a.swap(j, j + 1);
+        let t = a[j + 1][j] / a[j][j];
+        elimination.push((swap, t));
+        let (top, bottom) = a.split_at_mut(j + 1);
+        for (v, &u) in bottom[0][j..].iter_mut().zip(&top[j][j..]) {
+            *v -= t * u;
+        }
+    }
+    for _ in 0..3 {
+        for (j, &(swap, t)) in elimination.iter().enumerate() {
+            if swap {
                 x.swap(j, j + 1);
-            }
-            let t = a[j + 1][j] / a[j][j];
-            let (top, bottom) = a.split_at_mut(j + 1);
-            for (v, &u) in bottom[0][j..].iter_mut().zip(&top[j][j..]) {
-                *v -= t * u;
             }
             x[j + 1] = x[j + 1] - t * x[j];
         }
@@ -204,11 +233,12 @@ fn ritz_residual(
         if !length.is_finite() || length == 0. {
             return f64::INFINITY;
         }
-        for v in &mut x {
+        for v in x.iter_mut() {
             *v = *v * (1. / length);
         }
     }
-    let mut residual = vec![Complex64::default(); basis[0].len()];
+    residual.clear();
+    residual.resize(basis[0].len(), Complex64::default());
     for ((&w, q), aq) in x.iter().zip(basis).zip(images) {
         let scale = mu * w;
         for ((r, &v), &a) in residual.iter_mut().zip(q).zip(aq) {
@@ -232,9 +262,15 @@ fn arnoldi(
                   images: &[Vec<f64>]|
      -> Result<Spectrum> {
         let residuals = if checked {
+            let mut work = RitzWork {
+                start: (1..=h.len())
+                    .map(|i| Complex64::new((i as f64).cos(), 0.))
+                    .collect(),
+                ..Default::default()
+            };
             values
                 .iter()
-                .map(|&mu| ritz_residual(h, mu, basis, images))
+                .map(|&mu| ritz_residual(h, mu, basis, images, &mut work))
                 .collect()
         } else {
             Vec::new()
@@ -249,12 +285,16 @@ fn arnoldi(
     if m < n.min(8) || m == 0 {
         return Err(error("Floquet Krylov dimension must cover the requested top eight").into());
     }
+    if dimension != n && n.checked_mul(2) != Some(dimension) {
+        return Err(error("invalid Floquet Arnoldi vector dimension").into());
+    }
     // A deterministic dense start also excites antisymmetric modes.
     let mut seed: Vec<_> = (0..dimension)
         .map(|i| ((i + 1) as f64 * std::f64::consts::SQRT_2).sin())
         .collect();
     let mut basis = Vec::with_capacity(m);
-    let mut images = Vec::new();
+    let mut images = Vec::with_capacity(if checked { m } else { 0 });
+    let mut y = Vec::new();
     let mut h = vec![vec![Complex64::default(); m]; m];
     let mut starts = 1;
     let mut axis = 0;
@@ -268,13 +308,19 @@ fn arnoldi(
     } else {
         n.min(m.saturating_mul(8))
     };
+    let mut length = norm(&seed);
     for j in 0..restart_limit {
-        let length = norm(&seed);
+        if !length.is_finite() || length == 0. {
+            return Err(error("invalid Arnoldi basis norm").into());
+        }
         for x in &mut seed {
             *x /= length;
         }
         basis.push(seed);
         let mut v = apply(&basis[j])?;
+        if v.len() != dimension {
+            return Err(error("invalid Arnoldi product dimension").into());
+        }
         if checked {
             images.push(v.clone());
         }
@@ -282,11 +328,23 @@ fn arnoldi(
         if !scale.is_finite() {
             return Err(error("Arnoldi product norm overflow").into());
         }
-        orthogonalize(&mut v, &basis, n, |i, a| h[i][j] += a);
+        if scale != 0. {
+            orthogonalize(&mut v, &basis, n, |i, a| h[i][j] += a);
+        }
         if j + 1 == n {
+            if !checked {
+                return Ok(Spectrum {
+                    values: leading(h, spectrum)?,
+                    residuals: Vec::new(),
+                    products: n,
+                });
+            }
             return finish(&h, leading(h.clone(), spectrum)?, &basis, &images);
         }
-        let residual = norm(&v);
+        let residual = if scale == 0. { 0. } else { norm(&v) };
+        if !residual.is_finite() {
+            return Err(error("non-finite Arnoldi residual norm").into());
+        }
         let breakdown = residual <= 64. * f64::EPSILON * scale;
         if breakdown {
             limit = restart_limit;
@@ -319,8 +377,12 @@ fn arnoldi(
                     if extended && m >= 96 && radius >= 0.99 {
                         limit = m;
                     }
-                } else if values.iter().all(|&mu| converged(&h, mu, residual)) {
-                    return finish(&h, values, &basis, &images);
+                } else {
+                    // Back substitution overwrites the active suffix before reading it.
+                    y.resize(m, Complex64::default());
+                    if values.iter().all(|&mu| converged(&h, mu, residual, &mut y)) {
+                        return finish(&h, values, &basis, &images);
+                    }
                 }
             }
             if m == limit {
@@ -332,6 +394,8 @@ fn arnoldi(
                 row.resize(m, Complex64::default());
             }
         }
+        // The orthogonalized product (or restart vector) is the next seed.
+        length = residual;
         if !breakdown {
             h[j + 1][j].re = residual;
         } else {
@@ -345,7 +409,8 @@ fn arnoldi(
                 *x = crate::noise::normal(key ^ i as u64);
             }
             orthogonalize(&mut v, &basis, n, |_, _| {});
-            while norm(&v) <= f64::EPSILON.sqrt() {
+            length = norm(&v);
+            while length <= f64::EPSILON.sqrt() {
                 if axis == n {
                     return Err(error("Arnoldi basis lost rank").into());
                 }
@@ -353,6 +418,7 @@ fn arnoldi(
                 v[axis] = 1.;
                 axis += 1;
                 orthogonalize(&mut v, &basis, n, |_, _| {});
+                length = norm(&v);
             }
         }
         seed = v;
@@ -424,7 +490,12 @@ mod tests {
         let a = 1.3e308;
         let h = [[0., 1., 0.], [1., -1., 0.], [0., 1., -a]]
             .map(|row| row.map(|v| Complex64::new(v, 0.)).to_vec());
-        assert!(!converged(&h, Complex64::default(), 0.));
+        assert!(!converged(
+            &h,
+            Complex64::default(),
+            0.,
+            &mut [Complex64::default(); 3]
+        ));
         assert!(leading(vec![vec![Complex64::new(f64::NAN, 0.)]], Selection::Full).is_err());
     }
 

@@ -1,7 +1,7 @@
 # Celox co-simulation runner
 
 `celox-cosim` runs zero-delay SystemVerilog and Veryl controllers with the
-Celox 0.17.0 native JIT or interpreter. The default, `--engine auto`, tries
+Celox 0.19.0 native JIT or interpreter. The default, `--engine auto`, tries
 native execution on supported targets and reports a build failure on stderr
 before retrying with the interpreter. See the
 [engine options](../../docs/cosim.md#choose-an-execution-engine) for target

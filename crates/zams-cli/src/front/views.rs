@@ -253,9 +253,9 @@ pub(crate) fn parse_at(src: &str, dir: &Path) -> Result<Config> {
         return native(src, dir);
     }
     let tokens = tokenize(src).map_err(diagnostics)?;
-    match &tokens[0].kind {
-        TokenKind::Ident(s) if s == "amsd" => amsd(Config::default(), src, &tokens, dir),
-        TokenKind::Ident(s) if s == "config" => {
+    match tokens.first().map(|t| &t.kind) {
+        Some(TokenKind::Ident(s)) if s == "amsd" => amsd(Config::default(), src, &tokens, dir),
+        Some(TokenKind::Ident(s)) if s == "config" => {
             let decl = zams_vams::parse_config(src).map_err(diagnostics)?;
             let mut config = Config {
                 design: decl.design.rsplit('.').next().map(str::to_owned),
@@ -1030,7 +1030,6 @@ impl Resolver {
         // Keep the sparse walk for exact paths. Broad rules require visiting all
         // reachable calls, including descendants of a selected implementation.
         let mut missing = BTreeMap::new();
-        let mut parents = BTreeMap::new();
         for path in config
             .ie_cards
             .keys()
@@ -1038,10 +1037,10 @@ impl Resolver {
             .chain(config.instance_lists.keys())
         {
             if path == config.root() {
-                let view = config
-                    .instance_lists
-                    .get(path)
-                    .map_or_else(|| config.view_for(path), |list| list[0]);
+                let view = match config.instance_lists.get(path) {
+                    Some(list) => *list.first().ok_or("empty liblist")?,
+                    None => config.view_for(path),
+                };
                 if let Some(view) = suffix(view) {
                     return Err(format!(
                         "{path}: {view} requires a subcircuit instance, not the design root"
@@ -1051,29 +1050,36 @@ impl Resolver {
                 continue;
             }
             let relative = config.relative(path).unwrap_or(path);
-            missing.insert(relative.to_owned(), path.clone());
-            for (i, _) in relative.match_indices('.') {
-                parents.insert(relative[..i].to_owned(), None);
-                missing
-                    .entry(relative[..i].to_owned())
-                    .or_insert_with(|| path.clone());
+            if relative.split('.').nth(super::MAX_INSTANCE_DEPTH).is_some() {
+                return Err(super::instance_depth_error().into());
             }
+            missing.insert(relative.to_owned(), path.clone());
         }
         Ok(Self {
             missing,
-            parents,
             ..Default::default()
         })
     }
 
     fn request<'a>(&mut self, config: &'a Config, prefix: &'a str) -> Option<Request<'a>> {
         let request = self.missing.remove(prefix);
-        if request.is_none() && !config.searches_cells() {
+        // Store only full selectors. Copying every prefix and its full
+        // selector up front takes quadratic space for a single deep path.
+        // All descendants form one consecutive range beginning at "prefix.".
+        if !self.missing.is_empty()
+            && self
+                .missing
+                .range(format!("{prefix}.")..)
+                .next()
+                .is_some_and(|(key, _)| {
+                    key.strip_prefix(prefix).is_some_and(|s| s.starts_with('.'))
+                })
+        {
+            self.parents.insert(prefix.to_owned(), None);
+        } else if request.is_none() && !config.searches_cells() {
             return None;
         }
-        let path = request
-            .filter(|path| config.relative(path).unwrap_or(path) == prefix)
-            .unwrap_or_else(|| format!("{}.{prefix}", config.root()));
+        let path = request.unwrap_or_else(|| format!("{}.{prefix}", config.root()));
         Some(Request {
             config,
             prefix,
@@ -1191,9 +1197,16 @@ impl Resolver {
         if let Some((prefix, path)) = self.missing.first_key_value() {
             // A missing parent implementation also hides all its descendants.
             self.plan.require_available()?;
-            let (origin, part) = match prefix.rsplit_once('.') {
-                Some((parent, part)) => (self.parents[parent].as_ref(), part),
-                None => (None, prefix.as_str()),
+            let mut part = prefix.as_str();
+            let origin = loop {
+                let Some((parent, child)) = part.rsplit_once('.') else {
+                    break None;
+                };
+                if let Some(site) = self.parents.get(parent) {
+                    part = child;
+                    break site.as_ref();
+                }
+                part = parent;
             };
             let message = format!(
                 "unmatched instance path {path:?} at {part:?}, instance names are case-sensitive"
@@ -1209,10 +1222,15 @@ pub(super) fn check_paths(config: &Config, root: &super::Block<'_>, spectre: boo
 
     let mut resolver = Resolver::new(config)?;
     let mut pending = vec![(String::new(), vec![root], 0)];
+    let mut active = Vec::new();
     let mut instances = 0;
     while let Some((parent, frames, depth)) = pending.pop() {
         let mut seen = BTreeMap::new();
-        let block = frames.last().unwrap();
+        let block = *frames.last().unwrap();
+        // Lexical frames lose callers on sibling calls. Keep the actual
+        // selected definitions on the depth-first path for cycle detection.
+        active.truncate(depth);
+        active.push(block);
         let merged;
         let lines = if block.changes.is_empty() {
             &block.lines
@@ -1278,6 +1296,11 @@ pub(super) fn check_paths(config: &Config, root: &super::Block<'_>, spectre: boo
                     Selection::Adapter(name) => frames[index].children[name].as_ref(),
                     Selection::Unavailable => continue,
                 };
+            if let Some(start) = active.iter().position(|&b| std::ptr::eq(b, selected)) {
+                let names = active[start..].iter().map(|b| b.name.as_str());
+                let reason = super::subcircuits::cycle(names, &selected.name);
+                return Err(super::located(line, format!("{prefix}: {reason}")).into());
+            }
             if config.searches_cells() || resolver.parents.contains_key(&prefix) {
                 instances += 1;
                 if instances > super::MAX_INSTANCES {

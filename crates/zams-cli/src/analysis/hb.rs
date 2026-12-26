@@ -170,23 +170,28 @@ pub(super) fn fundamental(deck: &LoadedDeck, flags: &Flags) -> Result<f64> {
         return Err("supply only one of --fund and --f1".into());
     }
     let fund = flags
-        .get("--fund")
-        .or_else(|| flags.get("--f1"))
-        .map(|s| scalar(s))
+        .get_key_value("--fund")
+        .or_else(|| flags.get_key_value("--f1"))
+        .map(|(key, value)| crate::number(key, value))
         .transpose()?
         .or(deck.rf.hb.map(|(fund, _)| fund))
         .ok_or("HB requires --fund or an HB analysis card")?;
-    if fund <= 0. {
+    if !fund.is_finite() || fund <= 0. {
         return Err("HB requires a positive --fund".into());
     }
     Ok(fund)
+}
+
+fn harmonic_count(value: &str) -> Result<usize> {
+    crate::integer(value)
+        .map_err(|_| format!("--harmonics requires a whole number, got {value:?}").into())
 }
 
 pub(super) fn prepare(deck: &LoadedDeck, flags: &Flags) -> Result<(f64, usize)> {
     let fund = fundamental(deck, flags)?;
     let k = flags
         .get("--harmonics")
-        .map(|s| crate::integer::<usize>(s))
+        .map(|s| harmonic_count(s))
         .transpose()?
         .unwrap_or_else(|| {
             deck.rf
@@ -219,13 +224,29 @@ pub(super) fn qp_lattice(deck: &LoadedDeck, flags: &Flags) -> Result<zams_solve:
     };
     if let Some((a, b)) = harmonics.split_once(',') {
         Ok(QpLattice::Box {
-            k1_max: crate::integer(a.trim())?,
-            k2_max: crate::integer(b.trim())?,
+            k1_max: harmonic_count(a.trim())?,
+            k2_max: harmonic_count(b.trim())?,
         })
     } else {
         Ok(QpLattice::Diamond {
-            order: crate::integer(harmonics)?,
+            order: harmonic_count(harmonics)?,
         })
+    }
+}
+
+// Verification grids and two-tone sample budgets are sized by the solver.
+// Keep their input diagnostics distinct from failures of the actual solve.
+fn driven_error(error: zams_api::AmsError) -> Box<dyn std::error::Error> {
+    use zams_solve::HbInputDiagnostic as Reason;
+    match Reason::from_error(&error) {
+        Some(
+            Reason::InvalidFrequency
+            | Reason::InvalidHarmonics
+            | Reason::InvalidOversampling
+            | Reason::SampleLimit
+            | Reason::ToneCount,
+        ) => crate::outcome::input(error),
+        _ => crate::outcome::execution(error),
     }
 }
 
@@ -376,6 +397,9 @@ pub(super) fn run(
             return autonomous::pxf(deck, flags, table, workers);
         }
         if matches!(mode, "--pnoise" | "--sens") {
+            if mode == "--pnoise" && flags.contains_key("--ppv-out") {
+                check_phase_grid_before_ppv(deck, flags)?;
+            }
             let samples = phase_noise::run(deck, flags, table, workers, mode == "--pnoise")?;
             if let Some(output) = output {
                 write_phase_noise(output, samples)?;
@@ -453,7 +477,7 @@ pub(super) fn run(
         let (first, second) = tones(deck, flags)?;
         let quasiperiodic = circuit
             .harmonic_balance_qp(first, second, qp_lattice(deck, flags)?)
-            .map_err(crate::outcome::execution)?;
+            .map_err(driven_error)?;
         deck.resistances(&circuit)?.check_qp(&quasiperiodic)?;
         if mode == "--spectrum" {
             return qp_spectrum(&quasiperiodic, p, n, &label, table, output);
@@ -467,17 +491,13 @@ pub(super) fn run(
                 harmonics(key, flags.get(key).map_or("1", String::as_str), k)
             })
             .transpose()?;
-        let periodic = table
-            .orbit(&circuit, fund, k)
-            .map_err(|e| {
-                let message = e.to_string();
-                if harmonics.is_some() && message.contains("harmonic truncation") {
-                    format!("{message}, {}", sensitivity::order_hint(k + 1))
-                } else {
-                    message
-                }
-            })
-            .map_err(crate::outcome::execution)?;
+        let periodic = table.orbit(&circuit, fund, k).map_err(|e| {
+            if harmonics.is_some() && e.to_string().contains("harmonic truncation") {
+                crate::outcome::execution(format!("{e}, {}", sensitivity::order_hint(k + 1)))
+            } else {
+                driven_error(e)
+            }
+        })?;
         deck.resistances(&circuit)?.check_hb(&periodic)?;
         if mode == "--spectrum" {
             // DrivenSystem::checked_orbit has certified this orbit before publication.
@@ -627,6 +647,14 @@ fn spectrum(
     table: &mut Table,
     output: Option<RawOutput<'_>>,
 ) -> Result<()> {
+    // The autonomous solution can differ from the requested frequency.
+    // Check the actual grid before indexing H1 or publishing RAW coefficients.
+    if hb.harmonics.len() < 2
+        || hb.frequency_hz <= 0.
+        || !(hb.frequency_hz * (hb.harmonics.len() - 1) as f64).is_finite()
+    {
+        return Err("invalid HB spectrum frequency grid".into());
+    }
     let bins: Vec<_> = hb
         .harmonics
         .iter()
@@ -663,11 +691,14 @@ fn tones(deck: &LoadedDeck, flags: &Flags) -> Result<(f64, f64)> {
             return Err("use --tones F1,F2 or --fund F1 --fund2 F2".into());
         }
         let (a, b) = pair.split_once(',').ok_or("--tones requires F1,F2")?;
-        Ok((scalar(a.trim())?, scalar(b.trim())?))
+        Ok((
+            crate::number("--tones", a.trim())?,
+            crate::number("--tones", b.trim())?,
+        ))
     } else {
         let f2 = flags
             .get("--fund2")
-            .map(|s| scalar(s))
+            .map(|s| crate::number("--fund2", s))
             .transpose()?
             .or(deck.rf.fund2)
             .ok_or("missing second HB fundamental")?;
@@ -710,7 +741,7 @@ fn qp_spectrum(
         let dc = (a, b) == (0, 0);
         let z = coefficient * if dc { 1. } else { 2. };
         let amp = if dc { z.re } else { z.abs() };
-        if !amp.is_finite() {
+        if !hz.is_finite() || !z.is_finite() || !amp.is_finite() {
             return Err("non-finite QP HB spectrum".into());
         }
         let phase = if dc {
@@ -787,6 +818,10 @@ fn pac_table(
             .or_else(|| card.and_then(|c| c.source.as_ref()))
             .map(String::as_str),
     )?;
+    // A scaled complex drive can have finite components but overflow hypot.
+    if drive.active_sources == 1 && !drive.reference_magnitude.is_finite() {
+        return Err("non-finite HB PAC reference magnitude".into());
+    }
     let bands = orbit.bands(
         flags,
         card,
@@ -822,7 +857,7 @@ fn pac_table(
             let output_hz = orbit.frequency(hz, a, b);
             let v = differential(&blocks[index], p, n);
             let magnitude = v.abs();
-            if !magnitude.is_finite() {
+            if !output_hz.is_finite() || !magnitude.is_finite() {
                 return Err("non-finite HB PAC response".into());
             }
             let db = if drive.active_sources == 1 && (magnitude > 0. || !table.json) {
@@ -849,14 +884,52 @@ pub(super) fn parse_signal(deck: &LoadedDeck, label: &str) -> Result<Signal> {
 }
 
 fn frequencies(deck: &LoadedDeck, flags: &Flags, mode: &str, analysis: &str) -> Result<Vec<f64>> {
-    Ok(if let Some(value) = frequency_argument(flags, mode)? {
-        if matches!(mode, "--pnoise" | "--pxf") {
-            return value.split(',').map(|v| scalar(v.trim())).collect();
+    let grid = match frequency_argument(flags, mode)? {
+        Some(value) if matches!(mode, "--pnoise" | "--pxf") => value
+            .split(',')
+            .map(|v| crate::number(mode, v.trim()))
+            .collect::<Result<Vec<_>>>()?,
+        Some(value) => vec![crate::number(mode, value)?],
+        None => super::lti::prepare_sweep(deck, analysis, flags)?,
+    };
+    // Validate the entire list before computing its first noise point. PAC
+    // and PXF also accept signed centers, and total PNoise supports DC.
+    if mode == "--pnoise" && grid.iter().any(|&hz| !hz.is_finite() || hz < 0.) {
+        if flags.contains_key("--autonomous") || deck.rf.hb_autonomous {
+            return Err("phase noise offsets must be nonnegative and finite".into());
         }
-        vec![scalar(value)?]
-    } else {
-        super::lti::prepare_sweep(deck, analysis, flags)?
-    })
+        return Err("HB PNoise frequency must be nonnegative and finite".into());
+    }
+    Ok(grid)
+}
+
+// The autonomous solve writes the PPV before the noise readout parses its
+// grid. Check these inputs up front only when that file could be replaced.
+fn check_phase_grid_before_ppv(deck: &LoadedDeck, flags: &Flags) -> Result<()> {
+    let offsets = frequencies(deck, flags, "--pnoise", "hbnoise")?;
+    let flicker = flags.contains_key("--flicker")
+        || deck
+            .rf
+            .hb_readouts
+            .get("hbnoise")
+            .is_some_and(|card| card.flicker == Some(true));
+    if flicker && offsets.contains(&0.) {
+        return Err("expected positive HB phase noise offset".into());
+    }
+    if let Some(band) = flags.get("--jitter-band") {
+        let (lo, hi) = band
+            .split_once(',')
+            .ok_or("--jitter-band requires LO,HI in Hz")?;
+        let lo = crate::number("--jitter-band", lo.trim())?;
+        let hi = crate::number("--jitter-band", hi.trim())?;
+        if lo < 0. || hi <= lo {
+            return Err("--jitter-band requires finite 0 <= LO < HI".into());
+        }
+        if flicker && lo == 0. {
+            return Err("flicker --jitter-band requires LO > 0".into());
+        }
+    }
+    Ok(())
 }
 
 fn frequency_argument<'a>(flags: &'a Flags, mode: &str) -> Result<Option<&'a str>> {
@@ -962,7 +1035,7 @@ fn pxf_table(
                 let v = pt.gains[i];
                 let out_unit = if probe.starts_with("i(") { "A" } else { "V" };
                 let mag = v.abs();
-                if !mag.is_finite() {
+                if !pt.frequency_hz.is_finite() || !mag.is_finite() {
                     return Err("non-finite HB PXF magnitude".into());
                 }
                 table.row(&format!(

@@ -18,6 +18,148 @@ use std::{
 };
 use zams_solve::SpiceLine;
 
+// Match Statistics::take across physical lines and compact blocks. Keep
+// source slices so only the relevant expressions need to be rewritten.
+fn statistics_words(lines: &[Line]) -> Vec<(usize, &str)> {
+    let mut words = Vec::new();
+    let mut statistics = false;
+    let mut depth = 0usize;
+    for (i, line) in lines.iter().enumerate() {
+        if line.spice {
+            continue;
+        }
+        if !statistics {
+            if !line.text.strip_prefix("statistics").is_some_and(|tail| {
+                tail.is_empty() || tail.starts_with('{') || tail.starts_with(char::is_whitespace)
+            }) {
+                continue;
+            }
+            statistics = true;
+        }
+        for part in line.text.split_inclusive(['{', '}', '=', '[', ']']) {
+            let prefix = part.trim_end_matches(['{', '}', '=', '[', ']']);
+            words.extend(prefix.split_whitespace().map(|w| (i, w)));
+            if prefix.len() != part.len() {
+                let symbol = &part[prefix.len()..];
+                words.push((i, symbol));
+                match symbol {
+                    "{" => depth += 1,
+                    "}" => {
+                        depth = depth.saturating_sub(1);
+                        statistics = depth != 0;
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+
+    words
+}
+
+// Check the declared spread before percent or multiplicity scaling. A positive
+// percentage of a zero nominal is legitimate. DC mismatch also needs a
+// zero-width site in the draw ledger to report its zero variance.
+pub(super) fn prepare_widths(lines: &mut [Line], allow_zero: bool) -> Result<()> {
+    let words = statistics_words(lines);
+    let mut edits = Vec::new();
+    for (i, &(line, key)) in words.iter().enumerate() {
+        if !(key.eq_ignore_ascii_case("std") || key.eq_ignore_ascii_case("n"))
+            || words.get(i + 1).is_none_or(|t| t.1 != "=")
+        {
+            continue;
+        }
+        let start = i + 2;
+        let mut end = start;
+        while let Some(&(_, word)) = words.get(end) {
+            if matches!(
+                word,
+                "{" | "}" | "vary" | "truncate" | "process" | "mismatch" | "correlate"
+            ) || words.get(end + 1).is_some_and(|t| t.1 == "=")
+            {
+                break;
+            }
+            end += 1;
+        }
+        if start == end {
+            continue;
+        }
+        let raw = words[start..end]
+            .iter()
+            .map(|t| t.1)
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Leave malformed options to the statistics parser for its usual
+        // statement-level diagnostic.
+        let parse =
+            |s: &str| super::front::expression(s).and_then(|s| crate::expr::Expr::parse(&s));
+        let Ok(expr) = parse(&raw) else {
+            continue;
+        };
+        if expr.independent(false) {
+            if !expr
+                .constant_value()
+                .is_ok_and(|v| v > 0. || (allow_zero && v == 0.))
+            {
+                let limit = if allow_zero {
+                    "nonnegative"
+                } else {
+                    "positive"
+                };
+                return Err(format!(
+                    "{}: vary {key} must be finite and {limit}",
+                    lines[line].origin
+                )
+                .into());
+            }
+        } else if !allow_zero {
+            // Width expressions bind in the sampled instance, possibly after
+            // a sweep or another draw. Route zero to the sampler's negative
+            // width check and return every nonzero value unchanged.
+            let (first, head) = words[start];
+            let (last, tail) = words[end - 1];
+            let a = lines[first]
+                .text
+                .substr_range(head)
+                .ok_or("missing width start")?
+                .start;
+            let b = lines[last]
+                .text
+                .substr_range(tail)
+                .ok_or("missing width end")?
+                .end;
+            // Reuse an enclosing group when the extra call would exceed
+            // the expression parser's nesting limit. Never reduce that limit
+            // for an otherwise valid deck.
+            if parse(&format!("if({raw},1,-1)")).is_ok() {
+                edits.push((first, a, "if(".to_owned()));
+                edits.push((last, b, format!(",{raw},-1)")));
+            } else if let Some(inner) = raw
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .filter(|s| parse(s).is_ok())
+            {
+                edits.push((first, a, "if".to_owned()));
+                edits.push((last, b - 1, format!(",{inner},-1")));
+            }
+        }
+    }
+    // Apply ordered insertions in one pass even for a long line of vary cards.
+    for group in edits.chunk_by(|a, b| a.0 == b.0) {
+        let line = &mut lines[group[0].0].text;
+        let mut out = String::with_capacity(line.len());
+        let mut start = 0;
+        for &(_, offset, ref text) in group {
+            out.push_str(&line[start..offset]);
+            out.push_str(text);
+            start = offset;
+        }
+        out.push_str(&line[start..]);
+        *line = out;
+    }
+    Ok(())
+}
+
 pub(super) fn parameters(fields: &[&str]) -> Result<String> {
     Ok(format!(".param {}", Params::read(fields)?.render(false)?))
 }
@@ -125,7 +267,7 @@ impl Hierarchy {
     // Keep the same calls, parameters and ports for sampling and for SPICE
     // devices stamped by the CLI. Sampling replays the other cards by index.
     pub(super) fn new(lines: &[Line], selected: Option<&BTreeSet<usize>>) -> Result<Self> {
-        let declarations = Declarations::collect(lines, true)?;
+        let declarations = super::structural::declarations(lines)?;
         let (hierarchy, temperature_cards) =
             Self::translate(lines, selected, 0, |index, master| {
                 declarations.cell(index, master)
@@ -325,7 +467,7 @@ impl<'a> Replay<'a> {
             }
         }
         let offset = self.layout.cards.len() + self.included.len();
-        let declarations = Declarations::collect(&lines, true)?;
+        let declarations = super::structural::declarations(&lines)?;
         let root = self
             .layout
             .include_scopes

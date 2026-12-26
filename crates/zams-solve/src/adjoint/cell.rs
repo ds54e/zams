@@ -9,6 +9,7 @@ pub use monodromy::Monodromy;
 pub(crate) use monodromy::Tone;
 
 use super::{factor, stage_history, Bias, History, LuTemplatePool, ParamSpec, ScopedParam};
+use crate::linear::all_finite;
 use crate::{
     api::AmsError, error, linear::Matrix, sparse_lu::GpLu, Circuit, DenseStep, Logic, Method, Node,
     Simulator, Threshold, GROUND,
@@ -363,7 +364,8 @@ impl CellTape {
         section: Option<Event>,
         policy: TiePolicy,
     ) -> Result<Self> {
-        if !until.is_finite()
+        if !sim.time.is_finite()
+            || !until.is_finite()
             || until <= sim.time
             || clocks
                 .iter()
@@ -371,6 +373,9 @@ impl CellTape {
             || clocks.windows(2).any(|w| w[0] >= w[1])
         {
             return Err(error("invalid cell tape clock mesh").into());
+        }
+        if !sim.config.atol.is_finite() || sim.config.atol < 0. || !all_finite(&sim.x) {
+            return Err(error("invalid cell tape initial state or tolerance").into());
         }
         super::check_jump(&sim.circuit, sim.time)?;
         if !sim.circuit.supports_adjoint() {
@@ -402,13 +407,23 @@ impl CellTape {
             while sim.time < end {
                 let index = tape.path.events.len();
                 moving_start = tape.record_step(sim, end, moving_start, ledger, policy)?;
-                if let Some(target) = &section {
-                    if tape.path.events[index..].contains(target) {
-                        if !tape.segments.iter().rev().take(2).any(|seg| {
+                if let Some(target @ Event::Guard { id, .. }) = &section {
+                    let events = &tape.path.events[index..];
+                    if let Some(k) = events.iter().position(|e| e == target) {
+                        // Passive observations can precede a different guard's landing.
+                        // Complementary switches may share one affine guard.
+                        let landed = tape.segments.iter().rev().take(2).any(|seg| {
                             seg.steps
                                 .last()
-                                .is_some_and(|s| s.end.t == sim.time && s.guard.is_some())
-                        }) {
+                                .filter(|s| s.end.t == sim.time)
+                                .and_then(|s| s.guard.as_ref())
+                                .is_some_and(|g| {
+                                    matches!(id, GuardId::Switch(_))
+                                        || g.event == index + k
+                                        || g.ties.iter().any(|t| t.event == index + k)
+                                })
+                        });
+                        if !landed || events[k + 1..].contains(target) {
                             return Err(CellError::PathChanged(index));
                         }
                         return Ok(tape);
@@ -442,6 +457,9 @@ impl CellTape {
             x: p.x.clone(),
         });
         let (s, edges) = sim.step(end)?;
+        if !s.end.is_finite() || s.end <= s.start || !all_finite(&s.last) || !all_finite(&s.stage) {
+            return Err(error("invalid cell waveform sample").into());
+        }
         super::check_jump(&sim.circuit, s.start)?;
         let index = self.path.events.len();
         let source_corner = ledger && c.capacitive_source_corner(s.start);
@@ -653,32 +671,58 @@ impl CellTape {
             return Err(error("parameter gradient needs at least one worker").into());
         }
         let first = &self.segments[0];
-        let mut probes = vec![];
+        // A shared endpoint can be five visits apart across two TR-BDF2
+        // steps. Reuse only the memoryless partials, never the contractions.
+        let mut recent: [Option<Point>; 5] = Default::default();
+        let mut next = 0;
+        let mut probes = Vec::with_capacity(params.len());
         for p in params {
             let probe = first.circuit.transient_stencil(p)?;
-            let rows = probe.rows().to_vec();
+            let rows = probe.rows();
             let dest: Vec<_> = rows
                 .iter()
                 .map(|&i| first.circuit.residual_row(Node(i as usize)))
                 .collect();
-            probes.push((probe, vec![0.; rows.len()], rows, dest, 0.));
+            let partials = vec![Vec::new(); recent.len()];
+            probes.push((probe, vec![0.; dest.len()], partials, dest, 0.));
         }
         let mut visit = |point: &Point, dc: bool, wf: &[f64], wq: &[f64]| {
+            #[cfg(test)]
+            if super::tests::BASELINE.get() {
+                recent.fill(None);
+            }
+            let hit = recent.iter().position(|p| {
+                p.as_ref().is_some_and(|p| {
+                    !dc && p.t.to_bits() == point.t.to_bits() && Arc::ptr_eq(&p.x, &point.x)
+                })
+            });
+            let slot = hit.unwrap_or(next);
+            if hit.is_none() {
+                recent[slot] = Some(point.clone());
+                next = (next + 1) % recent.len();
+            }
             crate::linear::parallel(
                 &mut probes,
                 workers,
                 1,
-                |_, (probe, local, rows, dest, grad)| {
-                    for (v, &row) in local.iter_mut().zip(rows.iter()) {
-                        *v = point.x[row as usize];
+                |_, (probe, local, partials, dest, grad)| {
+                    let partial = &mut partials[slot];
+                    if hit.is_none() {
+                        for (v, &row) in local.iter_mut().zip(probe.rows()) {
+                            *v = point.x[row as usize];
+                        }
+                        let flags = if dc {
+                            zams_osdi::abi::ANALYSIS_DC | zams_osdi::abi::ANALYSIS_STATIC
+                        } else {
+                            zams_osdi::abi::ANALYSIS_TRAN
+                        };
+                        partial.clear();
+                        partial.extend(probe.checked_partial(local, point.t, flags)?);
                     }
-                    let flags = if dc {
-                        zams_osdi::abi::ANALYSIS_DC | zams_osdi::abi::ANALYSIS_STATIC
-                    } else {
-                        zams_osdi::abi::ANALYSIS_TRAN
-                    };
-                    let partial = probe.checked_partial(local, point.t, flags)?;
-                    for (&row, (df, dq)) in dest.iter().zip(partial) {
+                    for (&row, &(df, dq)) in dest.iter().zip(partial.iter()) {
+                        if !df.is_finite() || !dq.is_finite() {
+                            return Err(error("non-finite cell parameter partial"));
+                        }
                         if row != GROUND {
                             *grad += wf[row.0] * df + wq[row.0] * dq;
                         }
@@ -758,6 +802,7 @@ impl CellTape {
             _ => 0.,
         };
         let mut event_bars = vec![0.; self.path.events.len()];
+        let mut scratch = ReverseScratch::new(rhs.len());
         for (i, segment) in self.segments.iter().enumerate().rev() {
             if let Some(post) = self.segments.get(i + 1) {
                 if let Some(Timing::Phase(trace)) = &mut timing {
@@ -773,6 +818,7 @@ impl CellTape {
                     pool,
                 )?;
             }
+            scratch.cache = StepCache::default();
             let mut lag = None;
             for (k, step) in segment.steps.iter().enumerate().rev() {
                 let start = if k == 0 {
@@ -787,14 +833,17 @@ impl CellTape {
                     &mut rhs,
                     (&mut time_bar, &mut event_bars),
                     (visit, ledger.as_deref_mut(), timing.as_deref_mut()),
-                    pool,
+                    (pool, &mut scratch),
                 )?;
                 // The next BDF2 step also depends directly on this left endpoint.
-                if let Some((state, time)) = lag {
-                    for (r, bar) in rhs.iter_mut().zip(state) {
+                if let Some(time) = lag {
+                    for (r, bar) in rhs.iter_mut().zip(&scratch.lag) {
                         *r += bar;
                     }
                     time_bar += time;
+                }
+                if older.is_some() {
+                    std::mem::swap(&mut scratch.bars[0], &mut scratch.lag);
                 }
                 lag = older;
             }
@@ -970,13 +1019,8 @@ fn landing(
             continue;
         };
         let level = sw.threshold + if sw.on { -sw.hysteresis } else { sw.hysteresis };
-        let poly = crate::Quadratic::through(
-            s.node_at(p, 0.) - s.node_at(n, 0.) - level,
-            s.node_at(p, s.middle) - s.node_at(n, s.middle) - level,
-            s.node_at(p, 1.) - s.node_at(n, 1.) - level,
-            s.middle,
-        );
-        if poly.grazing(sim.config.atol) {
+        let poly = s.sample_polynomial(|x| crate::voltage(x, p) - crate::voltage(x, n) - level);
+        if !all_finite(&[poly.a, poly.b, poly.c]) || poly.grazing(sim.config.atol) {
             return Err(CellError::Grazing(index + observed.len()));
         }
         let on = sim.circuit.switches[i].on;
@@ -1119,6 +1163,9 @@ fn reverse_jump(
         .factor_matrix(&projection)
         .map_err(|_| CellError::SingularProjection)?;
     lu.solve_transpose(rhs, &mut vec![0.; n]);
+    if !all_finite(rhs) {
+        return Err(error("non-finite cell projection multiplier").into());
+    }
     // Transfer only the conserved charge rows. S^T copies each floating
     // group's summed KCL multiplier to all its constituent residual rows.
     let mut flow: Vec<_> = rhs.iter().map(|v| -v).collect();
@@ -1161,6 +1208,70 @@ struct Stage {
     time: [Vec<f64>; 3],
 }
 
+#[derive(Default)]
+struct TimeSample {
+    fraction: f64,
+    flow: Vec<f64>,
+    charge: Vec<f64>,
+    stencil: Option<(f64, f64)>,
+    ft: Vec<f64>,
+    qt: Vec<f64>,
+}
+
+impl TimeSample {
+    fn differentiate(&mut self, c: &Circuit, p: &Point, h: f64) -> Result<()> {
+        // The same mesh point can have different incoming and outgoing widths.
+        let stencil = time_stencil(p.t, h);
+        if self.stencil != Some(stencil) {
+            (self.ft, self.qt) = time_partials(c, p, h)?;
+            self.stencil = Some(stencil);
+        }
+        Ok(())
+    }
+}
+
+// Local to one reverse segment. Retain at most the two Gear parents and
+// one numeric workspace per implicit stage. No samples cross a projection.
+#[derive(Default)]
+struct StepCache {
+    parents: Vec<Bias>,
+    temporal: [TimeSample; 3],
+    stamps: [Option<super::StageCsc>; 2],
+    factors: [Option<GpLu>; 2],
+}
+
+impl StepCache {
+    fn factor(
+        &mut self,
+        pool: &mut LuTemplatePool,
+        k: usize,
+        bias: &Bias,
+        alpha: f64,
+    ) -> Result<GpLu> {
+        use crate::sparse_lu::{same_stamp, SparseLuBackend};
+        #[cfg(test)]
+        if super::tests::BASELINE.get() {
+            return Ok(pool.linearize(&bias.f, &bias.q, alpha, &[])?);
+        }
+        let old = self.stamps[k].get_or_insert_with(super::StageCsc::new);
+        let (pattern, values) = pool.stage.pencil(&bias.f, &bias.q, alpha)?;
+        let same_pattern =
+            old.pattern.col_ptr == pattern.col_ptr && old.pattern.row_idx == pattern.row_idx;
+        let lu = match self.factors[k].take() {
+            Some(mut lu) if same_pattern => {
+                // Changed values require a fresh pivot search even on a fixed pattern.
+                if !same_stamp(&old.values, values) {
+                    lu.factor(values)?;
+                }
+                lu
+            }
+            _ => LuTemplatePool::factor(&mut pool.templates, pattern, values)?,
+        };
+        std::mem::swap(old, &mut pool.stage);
+        Ok(lu)
+    }
+}
+
 fn linearize_step(
     c: &Circuit,
     points: &[&Point],
@@ -1168,7 +1279,9 @@ fn linearize_step(
     h: f64,
     map: impl Fn(Matrix) -> Matrix,
 ) -> Result<(Vec<Bias>, Vec<Stage>)> {
-    linearize_step_with_pool(c, points, step, h, map, &mut LuTemplatePool::new())
+    let mut pool = LuTemplatePool::new();
+    let mut cache = StepCache::default();
+    linearize_step_with_pool(c, points, step, h, map, &mut pool, &mut cache)
 }
 
 fn linearize_step_with_pool(
@@ -1178,29 +1291,47 @@ fn linearize_step_with_pool(
     h: f64,
     map: impl Fn(Matrix) -> Matrix,
     pool: &mut LuTemplatePool,
+    cache: &mut StepCache,
 ) -> Result<(Vec<Bias>, Vec<Stage>)> {
+    if step.method == Method::Gear2 && (step.older.is_none() || points.len() != 3) {
+        return Err(error("cell Gear2 linearization requires the older charge sample").into());
+    }
     let n = points[0].x.len();
-    let mut biases = vec![];
-    let mut temporal = vec![];
+    let mut biases = Vec::with_capacity(points.len());
+    let mut prior = std::mem::take(&mut cache.temporal);
     let moving = step.moving_start || step.moving_end;
-    for p in points {
-        let (f, q) = c.transient_jacobians(p.t, &p.x)?;
-        biases.push(Bias {
-            t: p.t,
-            x: p.x.clone(),
-            f: map(f),
-            q: map(q),
-        });
+    for (p, sample) in points.iter().zip(&mut cache.temporal) {
+        if let Some(j) = cache
+            .parents
+            .iter()
+            .position(|b| b.t.to_bits() == p.t.to_bits() && Arc::ptr_eq(&b.x, &p.x))
+        {
+            biases.push(cache.parents.swap_remove(j));
+            *sample = std::mem::take(&mut prior[j]);
+            prior.swap(j, cache.parents.len());
+        } else {
+            let (f, q) = c.transient_jacobians(p.t, &p.x)?;
+            biases.push(Bias {
+                t: p.t,
+                x: p.x.clone(),
+                f: map(f),
+                q: map(q),
+            });
+        }
         if moving && step.older.is_none() {
             // Partial t at each sample is needed only in a moving column.
             let fraction = (p.t - points[0].t) / h;
-            let (ft, qt) =
-                if (fraction != 0. && step.moving_end) || (fraction != 1. && step.moving_start) {
-                    time_partials(c, p, h)?
-                } else {
-                    (vec![0.; n], vec![0.; n])
-                };
-            temporal.push((fraction, ft, qt, c.flow(p.t, &p.x)?));
+            sample.fraction = fraction;
+            if (fraction != 0. && step.moving_end) || (fraction != 1. && step.moving_start) {
+                sample.differentiate(c, p, h)?;
+            } else {
+                sample.stencil = None;
+                sample.ft = vec![0.; n];
+                sample.qt = vec![0.; n];
+            }
+            if sample.flow.is_empty() {
+                sample.flow = c.flow(p.t, &p.x)?;
+            }
         }
     }
     if let Some(old) = &step.older {
@@ -1210,9 +1341,11 @@ fn linearize_step_with_pool(
         if moving || step.moving_older {
             // k=1/h+1/(h+hp), back=1/hp-1/(h+hp). Both widths move
             // independently when the guard lands. Differentiate the actual residual.
-            let qo = c.charges_at(old.t, &old.x)?;
-            let ql = c.charges_at(points[1].t, &points[1].x)?;
-            let qe = c.charges_at(points[2].t, &points[2].x)?;
+            for (p, sample) in points.iter().zip(&mut cache.temporal) {
+                if sample.charge.is_empty() {
+                    sample.charge = c.charges_at(p.t, &p.x)?;
+                }
+            }
             for (column, (j, active)) in [
                 (1, step.moving_start),
                 (2, step.moving_end),
@@ -1224,7 +1357,9 @@ fn linearize_step_with_pool(
                 if !active {
                     continue;
                 }
-                let (ft, qt) = time_partials(c, points[j], if j == 0 { hp } else { h })?;
+                cache.temporal[j].differentiate(c, points[j], if j == 0 { hp } else { h })?;
+                let [qo, ql, qe] = cache.temporal.each_ref().map(|s| &s.charge);
+                let TimeSample { ft, qt, .. } = &cache.temporal[j];
                 time[column] = (0..n)
                     .map(|i| {
                         let shared = (qe[i] - qo[i]) / (h + hp).powi(2);
@@ -1239,7 +1374,7 @@ fn linearize_step_with_pool(
                     .collect();
             }
         }
-        let lu = pool.linearize(&biases[2].f, &biases[2].q, alpha, &[])?;
+        let lu = cache.factor(pool, 0, &biases[2], alpha)?;
         return Ok((
             biases,
             vec![Stage {
@@ -1250,7 +1385,7 @@ fn linearize_step_with_pool(
             }],
         ));
     }
-    let mut stages = vec![];
+    let mut stages = Vec::with_capacity(biases.len() - 1);
     for (k, bias) in biases.iter().enumerate().skip(1) {
         let (alpha, history) = stage_history(step.method, h, k, None);
         let mut time = [vec![], vec![], vec![]];
@@ -1264,16 +1399,18 @@ fn linearize_step_with_pool(
             for (j, a, b) in std::iter::once((k, 1., alpha))
                 .chain(history.iter().map(|v| (v.parent, v.flow, -v.charge)))
             {
-                let (frac, ft, qt, f) = &temporal[j];
-                let dt = if end == 1 { *frac } else { 1. - frac };
+                let sample = &cache.temporal[j];
+                let frac = sample.fraction;
+                let dt = if end == 1 { frac } else { 1. - frac };
                 let dh = if end == 1 { 1. } else { -1. };
                 for i in 0..n {
-                    column[i] += dt * (a * ft[i] + b * qt[i]) + dh * a * f[i] / h;
+                    column[i] +=
+                        dt * (a * sample.ft[i] + b * sample.qt[i]) + dh * a * sample.flow[i] / h;
                 }
             }
         }
         stages.push(Stage {
-            lu: pool.linearize(&bias.f, &bias.q, alpha, &[])?,
+            lu: cache.factor(pool, k - 1, bias, alpha)?,
             alpha,
             history,
             time,
@@ -1314,7 +1451,7 @@ fn guard_velocity(
         .iter()
         .map(|&(node, a)| a * crate::voltage(&v, node))
         .sum();
-    if !rate.is_finite() || rate.abs() * h <= 8. * g.resolution {
+    if !rate.is_finite() || rate.abs() * h <= 8. * g.resolution || !all_finite(&v) {
         return Err(CellError::Grazing(g.event));
     }
     Ok((v, rate))
@@ -1351,6 +1488,9 @@ fn apply_guard_border(
 ) -> Result<(f64, Vec<f64>)> {
     let (v, rate) = guard_velocity(g, h, biases, stages, work)?;
     let multiplier = (downstream + dot(rhs, &v)) / rate;
+    if !multiplier.is_finite() {
+        return Err(error("non-finite cell crossing sensitivity").into());
+    }
     for &(node, a) in &g.normal {
         if node != GROUND {
             rhs[node.0] -= multiplier * a;
@@ -1365,6 +1505,26 @@ type ReverseVisitors<'a, 'b, 'c, 'd> = (
     Option<&'a mut Timing<'d>>,
 );
 
+struct ReverseScratch {
+    cache: StepCache,
+    bars: [Vec<f64>; 3],
+    weights: [(Vec<f64>, Vec<f64>); 3],
+    lag: Vec<f64>,
+    work: Vec<f64>,
+}
+
+impl ReverseScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            cache: StepCache::default(),
+            bars: std::array::from_fn(|_| vec![0.; n]),
+            weights: std::array::from_fn(|_| (vec![0.; n], vec![0.; n])),
+            lag: vec![0.; n],
+            work: vec![0.; n],
+        }
+    }
+}
+
 fn reverse_step(
     segment: &Segment,
     start: &Point,
@@ -1372,20 +1532,23 @@ fn reverse_step(
     rhs: &mut Vec<f64>,
     (time_bar, event_bars): (&mut f64, &mut [f64]),
     (visit, mut ledger, mut timing): ReverseVisitors<'_, '_, '_, '_>,
-    pool: &mut LuTemplatePool,
-) -> Result<Option<(Vec<f64>, f64)>> {
+    (pool, scratch): (&mut LuTemplatePool, &mut ReverseScratch),
+) -> Result<Option<f64>> {
     let c = &segment.circuit;
-    let points: Vec<_> = step
-        .older
-        .iter()
-        .chain([start])
-        .chain(step.middle())
-        .chain([&step.end])
-        .collect();
-    let n = rhs.len();
+    let points: &[_] = if let Some(old) = &step.older {
+        &[old, start, &step.end]
+    } else if let Some(mid) = step.middle() {
+        &[start, mid, &step.end]
+    } else {
+        &[start, &step.end]
+    };
     let h = step.end.t - start.t;
-    let (biases, stages) = linearize_step_with_pool(c, &points, step, h, |m| m, pool)?;
-    let mut work = vec![0.; n];
+    let cache = &mut scratch.cache;
+    #[cfg(test)]
+    if super::tests::BASELINE.get() {
+        cache.parents.clear();
+    }
+    let (biases, stages) = linearize_step_with_pool(c, points, step, h, |m| m, pool, cache)?;
     if let Some(g) = &step.guard {
         let (multiplier, velocity) = apply_guard_border(
             g,
@@ -1394,7 +1557,7 @@ fn reverse_step(
             &stages,
             *time_bar + event_bars[g.event],
             rhs,
-            &mut work,
+            &mut scratch.work,
         )?;
         match &mut timing {
             Some(Timing::Phase(trace)) => {
@@ -1405,15 +1568,25 @@ fn reverse_step(
         }
     }
     let count = points.len();
-    let mut bars = vec![vec![0.; n]; count];
+    let bars = &mut scratch.bars[..count];
+    for bar in &mut bars[..count - 1] {
+        bar.fill(0.);
+    }
     std::mem::swap(&mut bars[count - 1], rhs);
-    let mut weights = vec![(vec![0.; n], vec![0.; n]); count];
+    let weights = &mut scratch.weights[..count];
+    for (wf, wq) in &mut *weights {
+        wf.fill(0.);
+        wq.fill(0.);
+    }
     let mut times = [0., *time_bar, 0.];
     for (j, stage) in stages.iter().enumerate().rev() {
         let k = j + count - stages.len();
         let (parents, tail) = bars.split_at_mut(k);
         let lambda = &mut tail[0];
-        stage.lu.solve_transpose(lambda, &mut work);
+        stage.lu.solve_transpose(lambda, &mut scratch.work);
+        if !all_finite(lambda) {
+            return Err(error("non-finite cell adjoint multiplier").into());
+        }
         if let Some(ledger) = ledger.as_deref_mut() {
             ledger.stage(c, start, step, stage, &points[..=k], lambda)?;
         }
@@ -1436,15 +1609,18 @@ fn reverse_step(
             }
         }
     }
-    if let Some(Timing::Phase(trace)) = timing {
-        trace.interval(start, step, &weights)?;
+    if !all_finite(&times) {
+        return Err(error("non-finite cell timing sensitivity").into());
     }
-    for (p, (wf, wq)) in points.into_iter().zip(weights) {
+    if let Some(Timing::Phase(trace)) = timing {
+        trace.interval(start, step, weights)?;
+    }
+    for (p, (wf, wq)) in points.iter().zip(weights) {
         if p.t < segment.start.t {
             continue; // An accepted charge supplied on tape entry is fixed.
         }
-        segment.accumulate_ramp_times(p.t, h, &wf, event_bars);
-        visit(p, false, &wf, &wq)?;
+        segment.accumulate_ramp_times(p.t, h, wf, event_bars);
+        visit(p, false, wf, wq)?;
     }
     if let Some(event) = step.corner_origin {
         event_bars[event] += times[1];
@@ -1460,14 +1636,57 @@ fn reverse_step(
         0.
     };
     let left = usize::from(step.older.is_some());
-    *rhs = std::mem::take(&mut bars[left]);
-    Ok(step.older.as_ref().map(|_| (bars.swap_remove(0), times[2])))
+    std::mem::swap(rhs, &mut bars[left]);
+    cache.parents = biases;
+    cache.parents.truncate(left + 1);
+    for (slot, stage) in cache.factors.iter_mut().zip(stages) {
+        *slot = Some(stage.lu);
+    }
+    Ok(step.older.as_ref().map(|_| times[2]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{CircuitBuilder, Config, Source, Switch};
+
+    #[test]
+    fn model_partials_match_settled_dividers_and_workers() -> Result<()> {
+        let c = CircuitBuilder::mock_rc_ramp(8, false)?;
+        let mut sim = Simulator::new(c, Config::default(), vec![], true)?;
+        let tape = CellTape::record(&mut sim, 50e-9, &[], |_, _| vec![])?;
+        let mut objective = vec![0.; sim.x.len()];
+        let mut params = vec![];
+        for instance in 0..8 {
+            let pad = sim.circuit.node(&format!("p{instance}")).unwrap();
+            objective[pad.0] = (instance + 1) as f64;
+            params.push(ScopedParam {
+                instance,
+                scope: super::super::ParamScope::Model,
+                name: "tnom".into(),
+                step: 1e-3,
+            });
+        }
+        let run = |n| tape.param_gradient_scoped(&objective, &params, n, tape.path());
+        let previous = super::super::tests::BASELINE.replace(true);
+        let reference = run(1);
+        super::super::tests::BASELINE.set(previous);
+        let reference = reference?;
+        // 10 mV into two 1 kΩ resistors, dR_load/dTnom = -4 Ω/K.
+        for (i, &v) in reference.iter().enumerate() {
+            assert!((v + (i + 1) as f64 * 1e-5).abs() < 1e-11, "{v:e}");
+        }
+        for n in [1, 4, 8] {
+            for (a, b) in reference.iter().zip(run(n)?) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+        params[0].step = f64::NAN;
+        assert!(tape
+            .param_gradient_scoped(&objective, &params, 1, tape.path())
+            .is_err());
+        Ok(())
+    }
 
     #[test]
     fn guard_history_signed_zero_four_way_zero_ulp() -> crate::Result<()> {

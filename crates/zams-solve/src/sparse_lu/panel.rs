@@ -18,6 +18,8 @@ pub(super) struct PanelPattern {
     cols: Vec<Header>,
     rows: Vec<usize>,
     sources: Vec<usize>,
+    // Per cached U entry: distance to its earlier level, panel index,
+    // start and length of L, then one destination per multiplier.
     scatter: Vec<u16>,
     pub tree_index: usize,
 }
@@ -147,7 +149,7 @@ impl FlatSolvePlan {
         (rows.len() == fill).then_some(Self { columns, rows })
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn column<'a>(&'a self, levels: &'a [Vec<Panel>], k: usize) -> Column<'a, u32> {
         let c = &self.columns[k];
         let panel = &levels[c.level as usize][c.panel as usize];
@@ -179,6 +181,10 @@ impl PanelPattern {
     pub fn sources(&self, p: usize) -> &[usize] {
         let c = &self.cols[p];
         &self.sources[c.start..c.end]
+    }
+    pub fn lower_start(&self, p: usize) -> usize {
+        let c = &self.cols[p];
+        c.start + c.diagonal + 1
     }
     pub fn column(&self, p: usize) -> ColumnPattern<'_> {
         let c = &self.cols[p];
@@ -304,13 +310,15 @@ impl Panel {
                 return true;
             }
             upper_max = upper_max.max(u.abs());
-            let (l, i) = position[rows[d]];
-            let panel = &previous[l][i / WIDTH];
             if offset != NONE {
-                let pred = &panel.pattern.cols[i % WIDTH];
-                let mult = &panel.values[pred.start + pred.diagonal + 1..pred.end];
-                let slots = &self.pattern.scatter[offset..offset + mult.len()];
-                offset += mult.len();
+                let &[distance, index, start, len] =
+                    self.pattern.scatter[offset..].first_chunk().unwrap();
+                let panel = &previous[previous.len() - distance as usize][index as usize];
+                let start = start as usize;
+                let mult = &panel.values[start..start + len as usize];
+                offset += 4;
+                let slots = &self.pattern.scatter[offset..offset + len as usize];
+                offset += len as usize;
                 // Slots increase strictly within a predecessor, so the two
                 // endpoints certify a dense run. Skip this check on short
                 // scatters where the indexed loop costs less than the setup.
@@ -327,6 +335,8 @@ impl Panel {
                     }
                 }
             } else {
+                let (l, i) = position[rows[d]];
+                let panel = &previous[l][i / WIDTH];
                 let pred = panel.column(i % WIDTH);
                 let lower = pred.diagonal + 1;
                 // The sorted lower rows are a subset of rows[d+1..].

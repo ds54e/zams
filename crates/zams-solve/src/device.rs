@@ -102,6 +102,10 @@ impl LocalStamp {
     }
 
     pub fn clear(&mut self, m: usize) {
+        if m == 2 {
+            self.write_pair([0.; 2], [0.; 2], [0.; 4], [0.; 4]);
+            return;
+        }
         self.dq_dt.clear();
         for (v, len) in [
             (&mut self.f, m),
@@ -109,8 +113,8 @@ impl LocalStamp {
             (&mut self.jf, m * m),
             (&mut self.jq, m * m),
         ] {
+            v.clear();
             v.resize(len, 0.);
-            v.fill(0.);
         }
     }
 
@@ -165,15 +169,29 @@ impl LocalStamp {
 
     fn pair(&mut self, f: f64, g: f64, q: f64, c: f64) {
         // Every pair entry is overwritten, including signed zeros.
+        self.write_pair([f, -f], [q, -q], [g, -g, -g, g], [c, -c, -c, c]);
+    }
+
+    // Keep the fixed-size arrays local to the two callers. Most stamps
+    // already have the right shape and only need their entries replaced.
+    #[inline(always)]
+    fn write_pair(&mut self, f: [f64; 2], q: [f64; 2], jf: [f64; 4], jq: [f64; 4]) {
         self.dq_dt.clear();
-        self.f.resize(2, 0.);
-        self.q.resize(2, 0.);
-        self.jf.resize(4, 0.);
-        self.jq.resize(4, 0.);
-        self.f.copy_from_slice(&[f, -f]);
-        self.q.copy_from_slice(&[q, -q]);
-        self.jf.copy_from_slice(&[g, -g, -g, g]);
-        self.jq.copy_from_slice(&[c, -c, -c, c]);
+        if self.f.len() == 2 && self.q.len() == 2 && self.jf.len() == 4 && self.jq.len() == 4 {
+            self.f.copy_from_slice(&f);
+            self.q.copy_from_slice(&q);
+            self.jf.copy_from_slice(&jf);
+            self.jq.copy_from_slice(&jq);
+            return;
+        }
+        self.f.clear();
+        self.f.extend_from_slice(&f);
+        self.q.clear();
+        self.q.extend_from_slice(&q);
+        self.jf.clear();
+        self.jf.extend_from_slice(&jf);
+        self.jq.clear();
+        self.jq.extend_from_slice(&jq);
     }
 }
 #[derive(Clone, Copy, Debug, Default)]

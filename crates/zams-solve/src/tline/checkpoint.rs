@@ -4,15 +4,6 @@
 use super::*;
 use crate::disk_io::{invalid, Decoder, Encoder};
 
-impl<T> From<Vec<T>> for Window<T> {
-    fn from(live: Vec<T>) -> Self {
-        Self {
-            range: 0..live.len(),
-            log: Arc::new(Mutex::new(live)),
-        }
-    }
-}
-
 impl LineHistory {
     fn encode(&self, w: &mut Encoder) -> Result<()> {
         let last = self.last.as_ref().ok_or_else(invalid)?;

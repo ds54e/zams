@@ -1,6 +1,7 @@
 //! Level-1 Gummel-Poon model. Local rows 0..4 are C', B', E' and substrate.
 //! A nonzero series resistance adds its external terminal after these rows.
-use super::{depletion, diode_tangent, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
+use super::diode_charge::{shockley_factors, DepletionKnee};
+use super::{diode_tangent, DeviceEval, EvalFlags, EvalPoint, LocalStamp, Node};
 use crate::{error, pnjlim, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,7 +343,13 @@ pub struct Bjt {
     external: [usize; 3],
     pub(crate) netlist_leakage: f64,
     kelvin: f64,
-    isat_bc: f64,
+    be: BaseJunction,
+    bc: BaseJunction,
+    depletion: [DepletionKnee; 4],
+    intrinsic_cjc: f64,
+    transit_slope: f64,
+    constant_qb: bool,
+    has_charge: bool,
     multiplier: f64,
     kind: BjtType,
     model: BjtModel,
@@ -406,6 +413,14 @@ impl Bjt {
         if !(model.tf * model.ptf.to_radians()).is_finite() {
             return Err(error("non-finite BJT TF * PTF excess delay"));
         }
+        let transit_slope = if model.vtf == 0. {
+            0.
+        } else {
+            1. / (1.44 * model.vtf)
+        };
+        if model.tf != 0. && model.xtf != 0. && !transit_slope.is_finite() {
+            return Err(error("non-finite BJT transit time slope"));
+        }
         super::positive_parameter("BJT", "area", area)?;
         let vt = kelvin * (1.380649e-23 / 1.602176634e-19);
         if [model.nf, model.nr, model.ne, model.nc].iter().any(|n| {
@@ -468,6 +483,9 @@ impl Bjt {
                     return Err(error("invalid BJT area scaling"));
                 }
             }
+        }
+        if model.ikr == 0. {
+            return Err(error("BJT area-scaled ikr underflow"));
         }
         // Emission temperature coefficients change the voltage law, not
         // the nominal coefficient in the leakage saturation-current law.
@@ -536,12 +554,33 @@ impl Bjt {
                 nodes[pin] = allocate();
             }
         }
+        let m = &model;
+        let intrinsic_cjc = if external[1] == 1 {
+            m.cjc
+        } else {
+            m.cjc * m.xcjc
+        };
+        let bc_knee = |c| DepletionKnee::new(c, m.mjc, m.vjc, m.fc);
         Ok(Self {
             nodes,
             external,
             netlist_leakage: 0.,
             kelvin,
-            isat_bc,
+            be: BaseJunction::new(m.isat, m.nf * vt, m.ise, m.ne * vt),
+            bc: BaseJunction::new(isat_bc, m.nr * vt, m.isc, m.nc * vt),
+            depletion: [
+                DepletionKnee::new(m.cje, m.mje, m.vje, m.fc),
+                bc_knee(intrinsic_cjc),
+                DepletionKnee::new(m.cjs, m.mjs, m.vjs, 0.),
+                bc_knee(m.cjc - intrinsic_cjc),
+            ],
+            intrinsic_cjc,
+            transit_slope,
+            has_charge: m.cje != 0. || m.cjc != 0. || m.cjs != 0. || m.tf != 0. || m.tr != 0.,
+            constant_qb: [m.vaf, m.var, m.ikf, m.ikr]
+                .into_iter()
+                .all(f64::is_infinite)
+                && m.nkf == 0.5,
             multiplier: 1.,
             kind,
             model,
@@ -579,18 +618,38 @@ impl Bjt {
 
     fn stamp_intrinsic(&self, x: &[f64], out: &mut LocalStamp) -> (f64, f64, f64) {
         let n = self.nodes.len();
-        out.clear(n);
-        let m = self.model;
+        // Avoid four dynamic clears on the common fixed-size, reused stamp.
+        if n == 4
+            && out.f.len() == 4
+            && out.q.len() == 4
+            && out.jf.len() == 16
+            && out.jq.len() == 16
+        {
+            out.dq_dt.clear();
+            out.f[3] = 0.;
+            out.q.fill(0.);
+            out.jf.fill(0.);
+            out.jq.fill(0.);
+        } else {
+            out.clear(n);
+        }
+        let m = &self.model;
         let [vbe, vbc] = self.junctions(x);
-        let [(is_be, vt_be), (is_bc, vt_bc)] = self.transport_parameters();
-        let (ifwd, gf) = junction(vbe, is_be, vt_be);
-        let (irev, gr) = junction(vbc, is_bc, vt_bc);
-        let (ile, gle) = junction(vbe, m.ise, m.ne * self.vt);
-        let (ilc, glc) = junction(vbc, m.isc, m.nc * self.vt);
+        let (ifwd, gf, ile, gle) = self.be.at(vbe);
+        let (irev, gr, ilc, glc) = self.bc.at(vbc);
 
         // 1/qb = (1 - Vbc/VAF - Vbe/VAR) / ((1 + sqrt(1 + 4*q2))/2).
         // Use the reciprocal form to avoid a pole at a zero Early denominator.
-        let early = 1. - vbc / m.vaf - vbe / m.var;
+        let constant_qb = self.constant_qb
+            && vbe.is_finite()
+            && vbc.is_finite()
+            && ifwd.is_finite()
+            && irev.is_finite();
+        let early = if constant_qb {
+            1.
+        } else {
+            1. - vbc / m.vaf - vbe / m.var
+        };
         // A quadratic transition joins the constant positive floor to the
         // unmodified Early factor with matching first derivatives at both ends.
         const KNEE: f64 = 1e-6;
@@ -600,7 +659,11 @@ impl Bjt {
             let slope = (early / KNEE).max(0.);
             (0.5 * KNEE * (1. + slope * slope), slope)
         };
-        let q2 = ifwd / m.ikf + irev / m.ikr;
+        let q2 = if constant_qb {
+            0.
+        } else {
+            ifwd / m.ikf + irev / m.ikr
+        };
         let arg = (1. + 4. * q2).max(0.);
         // Generalized high-current roll-off. Keep the default square-root
         // arithmetic bit-identical, including its derivative denominator.
@@ -616,13 +679,20 @@ impl Bjt {
         let injection = (ifwd - irev) / rolloff;
         let transport = injection * early;
         // d(rolloff)/d(q2) is 1/root on the positive square-root branch.
-        let feedback = if root > 0. {
-            transport / rolloff / denominator
+        let (gt_be, gt_bc) = if constant_qb {
+            // Preserve the sign of -0 - injection/INFINITY at cutoff.
+            (gf, -gr - 0f64.copysign(injection))
         } else {
-            0.
+            let feedback = if root > 0. {
+                transport / rolloff / denominator
+            } else {
+                0.
+            };
+            (
+                gf * (inv_qb - feedback / m.ikf) - injection * early_slope / m.var,
+                -gr * (inv_qb + feedback / m.ikr) - injection * early_slope / m.vaf,
+            )
         };
-        let gt_be = gf * (inv_qb - feedback / m.ikf) - injection * early_slope / m.var;
-        let gt_bc = -gr * (inv_qb + feedback / m.ikr) - injection * early_slope / m.vaf;
 
         let ibe = ifwd / m.bf + ile;
         let ibc = irev / m.br + ilc;
@@ -653,26 +723,34 @@ impl Bjt {
             out.jf[terminal * n + terminal] += slope;
         }
         if self.has_nonlinear_charge() {
-            let (mut qbe, mut cbe) = depletion(vbe, m.cje, m.mje, m.vje, m.fc);
+            let [be, bc, sub, bx] = &self.depletion;
+            let (mut qbe, mut cbe) = be.at(vbe, m.cje, m.mje, m.vje, m.fc);
             // XCJC partitions depletion charge between B' and B. Reverse
             // transport charge (TR) stays on B'. Both junctions use C'.
             let base = self.external[1];
-            let intrinsic = if base == 1 { m.cjc } else { m.cjc * m.xcjc };
-            let (qbc, cbc) = depletion(vbc, intrinsic, m.mjc, m.vjc, m.fc);
+            let intrinsic = self.intrinsic_cjc;
+            let (qbc, cbc) = bc.at(vbc, intrinsic, m.mjc, m.vjc, m.fc);
             // SPICE continues the substrate capacitance from zero bias.
-            let (qsub, csub) = depletion(vsub, m.cjs, m.mjs, m.vjs, 0.);
+            let (qsub, csub) = sub.at(vsub, m.cjs, m.mjs, m.vjs, 0.);
             let mut d_qbe_d_vbc = 0.;
             if m.tf != 0. {
                 // Use the same inverse base charge on both sides of zero bias.
                 // Transit-time bias correction and its two partials.
                 let (tf, d_forward, d_reverse) = if m.xtf != 0. && vbe > 0. {
-                    let slope = if m.vtf == 0. { 0. } else { 1. / (1.44 * m.vtf) };
+                    let slope = self.transit_slope;
                     let ratio = if m.itf == 0. {
                         1.
                     } else {
                         ifwd / (ifwd + m.itf)
                     };
                     let extra = m.tf * m.xtf * (vbc * slope).exp() * ratio * ratio;
+                    // The voltage exponential can overflow before multiplication
+                    // by a small transit time. Keep all finite products unchanged.
+                    let extra = if extra.is_finite() {
+                        extra
+                    } else {
+                        (m.tf.ln() + m.xtf.ln() + vbc * slope + 2. * ratio.ln()).exp()
+                    };
                     (
                         m.tf + extra,
                         m.tf + extra * (3. - 2. * ratio),
@@ -713,7 +791,7 @@ impl Bjt {
             out.jq[3 * n + 3] = csub;
             if intrinsic != m.cjc {
                 let vbx = sign * (x[base] - x[0]);
-                let (qbx, cbx) = depletion(vbx, m.cjc - intrinsic, m.mjc, m.vjc, m.fc);
+                let (qbx, cbx) = bx.at(vbx, m.cjc - intrinsic, m.mjc, m.vjc, m.fc);
                 out.q[base] += sign * qbx;
                 out.q[0] -= sign * qbx;
                 out.jq[0] += cbx;
@@ -795,10 +873,7 @@ impl Bjt {
     }
 
     fn transport_parameters(&self) -> [(f64, f64); 2] {
-        [
-            (self.model.isat, self.model.nf * self.vt),
-            (self.isat_bc, self.model.nr * self.vt),
-        ]
+        [(self.be.isat, self.be.vt), (self.bc.isat, self.bc.vt)]
     }
 
     fn junctions(&self, x: &[f64]) -> [f64; 2] {
@@ -834,6 +909,51 @@ fn scale_depletion(
         Err(error(
             "invalid BJT depletion parameters after temperature scaling",
         ))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BaseJunction {
+    isat: f64,
+    vt: f64,
+    g0: f64,
+    critical: f64,
+    leakage: f64,
+    leak_vt: f64,
+    leak_g0: f64,
+}
+
+impl BaseJunction {
+    fn new(isat: f64, vt: f64, leakage: f64, leak_vt: f64) -> Self {
+        Self {
+            isat,
+            vt,
+            g0: isat / vt,
+            critical: super::junction_critical(isat, vt),
+            leakage,
+            leak_vt,
+            leak_g0: leakage / leak_vt,
+        }
+    }
+
+    #[inline]
+    fn at(&self, v: f64) -> (f64, f64, f64, f64) {
+        let z = v / self.vt;
+        if z > f64::MAX.ln() || !self.g0.is_finite() {
+            let (i, g) = junction(v, self.isat, self.vt);
+            let (il, gl) = junction(v, self.leakage, self.leak_vt);
+            return (i, g, il, gl);
+        }
+        // Equal emission factors share both exponentials, never a rounded current.
+        let (em1, e) = shockley_factors(z);
+        let (il, gl) = if self.leakage == 0. {
+            (0., 0.)
+        } else if self.leak_vt == self.vt && self.leak_g0.is_finite() {
+            (self.leakage * em1, self.leak_g0 * e)
+        } else {
+            junction(v, self.leakage, self.leak_vt)
+        };
+        (self.isat * em1, self.g0 * e, il, gl)
     }
 }
 
@@ -935,8 +1055,8 @@ impl DeviceEval for Bjt {
             h.bytes(b"xcjc");
             h.numbers(&[m.xcjc]);
         }
-        if self.isat_bc != m.isat {
-            h.numbers(&[self.isat_bc]);
+        if self.bc.isat != m.isat {
+            h.numbers(&[self.bc.isat]);
         }
         if self.nodes.len() > 4 {
             h.numbers(&[m.rc, m.rb, m.rbm.unwrap_or(m.rb), m.irb, m.re, self.kelvin]);
@@ -1001,8 +1121,7 @@ impl DeviceEval for Bjt {
         true
     }
     fn has_nonlinear_charge(&self) -> bool {
-        let m = self.model;
-        m.cje != 0. || m.cjc != 0. || m.cjs != 0. || m.tf != 0. || m.tr != 0.
+        self.has_charge
     }
     fn charge_entry(&self, row: usize, col: usize) -> bool {
         let m = self.model;
@@ -1047,10 +1166,10 @@ impl DeviceEval for Bjt {
         let prev = self.junctions(old);
         let next = self.junctions(new);
         let mut alpha = 1f64;
-        for ((a, b), (isat, vt)) in prev.into_iter().zip(next).zip(self.transport_parameters()) {
+        for ((a, b), j) in prev.into_iter().zip(next).zip([&self.be, &self.bc]) {
             if a != b {
-                let critical = super::junction_critical(isat, vt);
-                alpha = alpha.min(((pnjlim(b, a, vt, critical) - a) / (b - a)).clamp(1e-12, 1.));
+                alpha =
+                    alpha.min(((pnjlim(b, a, j.vt, j.critical) - a) / (b - a)).clamp(1e-12, 1.));
             }
         }
         alpha
@@ -1065,10 +1184,11 @@ impl DeviceEval for Bjt {
                 continue;
             }
             let current = (p.x[ext] - p.x[pin]) / r;
+            let g = 1. / r;
             for (row, dir) in [(ext, 1.), (pin, -1.)] {
                 out.f[row] += dir * current;
-                out.jf[row * stride + ext] += dir / r;
-                out.jf[row * stride + pin] -= dir / r;
+                out.jf[row * stride + ext] += dir * g;
+                out.jf[row * stride + pin] -= dir * g;
                 if pin == 1 {
                     // d(V/R) = dV/R - (I/R) dR. Vbe and Vbc are polarity-normalized.
                     let factor = dir * self.kind.sign() * current / r;

@@ -3,7 +3,7 @@
 //! tree if selected, so inactive branches never require filesystem access.
 use super::*;
 use crate::compile::digest;
-use std::io::Write;
+use std::io::{Read, Write};
 
 // v12 spans contain only plain literals with native unit spellings.
 const SCHEMA: &[u8] = b"zams-spice-cards-v12";
@@ -27,6 +27,8 @@ impl Disk {
                 Self::open_directory(dir)
             })
             .as_deref()
+            // A long-lived bin store can outlive the original directory.
+            .filter(|dir| dir.symlink_metadata().is_ok_and(|m| m.is_dir()))
     }
 
     fn open_directory(dir: PathBuf) -> Option<PathBuf> {
@@ -46,16 +48,33 @@ impl Disk {
     fn read(&self, key: &str, ext: &str) -> Option<(Vec<u8>, String)> {
         let path = self.directory()?.join(format!("{key}.{ext}"));
         let meta = path.symlink_metadata().ok()?;
-        if !meta.is_file() || meta.len() > MAX_BYTES {
+        if !meta.is_file() || !(128..=MAX_BYTES).contains(&meta.len()) {
             return None;
         }
-        let mut data = fs::read(path).ok()?;
-        let len = data.len().checked_sub(64)?;
+        let mut file = crate::source_text::open_input_file(&path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = file.metadata().ok()?;
+            if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+                return None;
+            }
+        }
         // Bind the checksum to the lookup key as well as the payload, so
         // even a complete entry copied from another key is a miss.
-        if len < 64 || data.get(..64)? != key.as_bytes() {
+        let mut data = vec![0; 64];
+        file.read_exact(&mut data).ok()?;
+        if data != key.as_bytes() {
             return None;
         }
+        // Bound the read itself even if the entry grows after inspection.
+        let remaining = meta.len() - 64;
+        data.try_reserve_exact(remaining as usize + 1).ok()?;
+        file.take(remaining + 1).read_to_end(&mut data).ok()?;
+        if data.len() as u64 != meta.len() {
+            return None;
+        }
+        let len = data.len() - 64;
         let checksum = digest(&data[..len]).ok()?;
         if checksum.as_bytes() != &data[len..] {
             return None;
@@ -75,7 +94,7 @@ impl Disk {
         file.write_all(&data.0).ok()?;
         file.write_all(digest(&data.0[..]).ok()?.as_bytes()).ok()?;
         drop(file);
-        fs::rename(path, dir.join(format!("{key}.{ext}"))).ok()
+        zams_cli::publish::replace_regular(&path, &dir.join(format!("{key}.{ext}"))).ok()
     }
 }
 
@@ -140,28 +159,42 @@ impl CardCache {
         let mut targets = vec![root.clone()];
         let mut expected = BTreeMap::from([(root.clone(), root_key.as_str())]);
         let mut validated = Vec::new();
+        let mut parent_index = 0;
+        let mut source = self.sources.get(&root.0)?.clone();
+        let mut lines = source.lines().enumerate();
         while !edges.0.is_empty() {
             let parent = edges.number()?;
             let target = targets.get(parent)?;
             // A changed parent could have removed or guarded this edge.
             // Check its snapshot before resolving any child path.
-            if parent != 0 && !self.sources.contains_key(&target.0) {
-                self.source(&target.0).ok()?;
-            }
-            if parent != 0 && self.disk.identity(target)? != expected[target] {
-                return None;
+            if parent != parent_index {
+                if parent < parent_index {
+                    return None;
+                }
+                source = self.source(&target.0).ok()?.clone();
+                if self.disk.identity(target)? != *expected.get(target)? {
+                    return None;
+                }
+                parent_index = parent;
+                lines = source.lines().enumerate();
             }
             let origin = SourceLine {
                 file: target.0.as_path().into(),
                 line: edges.number()?,
             };
             let raw = edges.string()?;
+            let hash = edges.string()?;
+            // Publication visits each parent's eager edges in physical order.
+            // Never resolve a path supplied only by the manifest.
+            let (_, physical) = lines.find(|(i, _)| *i + 1 == origin.line)?;
+            if hash.len() != 64 || physical_card(physical, None) != raw {
+                return None;
+            }
             let (cmd, args) = split(raw);
             if !is_include(cmd) && !is_bare_include(cmd, args) {
                 return None;
             }
             let child = Include::resolve(raw, &origin).ok()?.target;
-            let hash = edges.string()?;
             match expected.insert(child.clone(), hash) {
                 None => targets.push(child.clone()),
                 Some(old) if hash != old => return None,
@@ -173,7 +206,7 @@ impl CardCache {
         let mut validated = validated.into_iter();
         let mut parsed = Vec::new();
         for (index, (target, cards)) in targets.into_iter().zip(decoded).enumerate() {
-            if index != 0 && self.disk.identity(&target)? != expected[&target] {
+            if index != 0 && self.disk.identity(&target)? != *expected.get(&target)? {
                 return None;
             }
             // Bind each action to exactly the edge checked above. Repeated
@@ -344,6 +377,47 @@ impl<'a> Decoder<'a> {
             .try_into()
             .ok()
     }
+    // Divide first so even a u64::MAX count cannot overflow the check.
+    fn count(&mut self, min_bytes: usize) -> Option<usize> {
+        let n = self.number()?;
+        (n <= self.0.len() / min_bytes).then_some(n)
+    }
+    // Literal names are offsets into one retained card. Their sorted order
+    // need not be physical order, but expanding them cannot copy more bytes
+    // than the card contains. Check before building the typed table.
+    fn check_literal_spans(&self, mut budget: usize) -> Option<()> {
+        let mut fields = Self(self.0);
+        for _ in 0..fields.count(24)? {
+            let start = fields.number()?;
+            let end = fields.number()?;
+            budget = budget.checked_sub(end.checked_sub(start)?)?;
+            fields.bytes(8)?; // literal
+        }
+        Some(())
+    }
+    // Each bin can belong to only one group. Check this before the geometry
+    // reader copies a potentially long model name for every member.
+    fn check_groups(&self, bins: usize) -> Option<()> {
+        let mut groups = Self(self.0);
+        let count = groups.count(32)?;
+        if count > bins {
+            return None;
+        }
+        let mut seen = vec![false; bins];
+        for _ in 0..count {
+            let n = groups.count(24)?;
+            if n == 0 || n > bins {
+                return None;
+            }
+            for _ in 0..n {
+                if std::mem::replace(seen.get_mut(groups.number()?)?, true) {
+                    return None;
+                }
+            }
+            groups.bytes(n * 16)?; // two permutations, checked by decode_geometry
+        }
+        Some(())
+    }
     pub(crate) fn string(&mut self) -> Option<&'a str> {
         let n = self.number()?;
         std::str::from_utf8(self.bytes(n)?).ok()
@@ -360,7 +434,7 @@ impl<'a> Decoder<'a> {
         mut numeric: impl FnMut(&str, f64),
         mut dynamic: impl FnMut(usize, &str) -> Option<()>,
     ) -> Option<Vec<String>> {
-        let count = self.number()?;
+        let count = self.count(17)?; // length, nonempty name and literal
         for _ in 0..count {
             let name = self.string()?;
             if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -371,7 +445,7 @@ impl<'a> Decoder<'a> {
             numeric(name, self.literal()??);
         }
         let mut previous = None;
-        for _ in 0..self.number()? {
+        for _ in 0..self.count(16)? {
             let i = self.number()?;
             if i >= count || previous.is_some_and(|prev| prev >= i) {
                 return None;
@@ -383,9 +457,13 @@ impl<'a> Decoder<'a> {
             dynamic(i, rhs)?;
             previous = Some(i);
         }
-        let mut reads = Vec::new();
-        for _ in 0..self.number()? {
-            reads.push(self.string()?.to_owned());
+        let mut reads = Vec::<String>::new();
+        for _ in 0..self.count(9)? {
+            let name = self.string()?;
+            if name.is_empty() || reads.last().is_some_and(|s| s.as_str() >= name) {
+                return None;
+            }
+            reads.push(name.to_owned());
         }
         Some(reads)
     }
@@ -455,8 +533,9 @@ impl ParsedCards {
 
     fn decode(input: &mut Decoder, path: &Path, src: &Arc<String>) -> Option<Self> {
         let file: Arc<Path> = path.into();
+        let physical_lines = src.lines().count();
         let origin = |line: usize| {
-            (line > 0 && line <= src.len()).then(|| SourceLine {
+            (line > 0 && line <= physical_lines).then(|| SourceLine {
                 file: file.clone(),
                 line,
             })
@@ -466,8 +545,17 @@ impl ParsedCards {
             first_section: (!section.is_empty()).then(|| section.to_owned()),
             ..Self::default()
         };
-        for _ in 0..input.number()? {
+        let count = input.count(24)?; // origin, string length and kind
+        if count > physical_lines {
+            return None;
+        }
+        let mut last_line = 0;
+        for _ in 0..count {
             let source = origin(input.number()?)?;
+            if source.line <= last_line {
+                return None;
+            }
+            last_line = source.line;
             let site = (file.clone(), source.line);
             let line = SpiceLine {
                 source: Some(source),
@@ -486,6 +574,7 @@ impl ParsedCards {
                         .insert(site, psp::Template::decode(input, &line)?);
                 }
                 3 => {
+                    input.check_literal_spans(line.text.len())?;
                     parsed
                         .literals
                         .insert(site, parameters::Literals::decode(input, &line)?);
@@ -494,23 +583,43 @@ impl ParsedCards {
             }
             parsed.lines.push(line);
         }
+        input.check_groups(parsed.bins.len())?;
         bins::decode_geometry(&parsed.bins, input)?;
-        let mut control_lines = src.lines().enumerate();
+        let mut source_lines = src.lines().enumerate();
         let mut previous = 0;
-        for _ in 0..input.number()? {
+        let mut last_action = 0;
+        let actions = input.count(24)?; // index, kind and at least one operand
+        if actions > physical_lines {
+            return None;
+        }
+        for _ in 0..actions {
             let index = input.number()?;
             if index < previous || index > parsed.lines.len() {
                 return None;
             }
             previous = index;
-            let action = match input.number()? {
+            let kind = input.number()?;
+            let guarded = kind == 2 && input.boolean()?;
+            let site = origin(input.number()?)?;
+            // Actions are interleaved with the retained cards. Only a
+            // deferred include also has its own card at the insertion site.
+            if site.line <= last_action
+                || (index > 0 && site.line <= parsed.lines[index - 1].source.as_ref()?.line)
+                || (kind != 1
+                    && index < count
+                    && site.line >= parsed.lines[index].source.as_ref()?.line)
+            {
+                return None;
+            }
+            last_action = site.line;
+            let action = match kind {
                 0 => Action::Include(EagerInclude {
-                    origin: origin(input.number()?)?,
+                    origin: site,
                     raw: input.string()?.into(),
                     target: OnceLock::new(),
                 }),
                 1 => {
-                    let line = input.number()?;
+                    let line = site.line;
                     let card = parsed.lines.get(index)?;
                     if card.source.as_ref()?.line != line || !is_include(split(&card.text).0) {
                         return None;
@@ -518,25 +627,37 @@ impl ParsedCards {
                     Action::Deferred((file.clone(), line))
                 }
                 2 => {
-                    let guarded = input.boolean()?;
                     // Replay the small batch language in source order so typed
                     // output directives and option checks share the cold parser.
-                    let opening = origin(input.number()?)?;
-                    let (_, raw) = control_lines.find(|(i, _)| *i + 1 == opening.line)?;
+                    let opening = site;
+                    let (_, raw) = source_lines.find(|(i, _)| *i + 1 == opening.line)?;
                     let (cmd, args) = split(physical_card(raw, None));
                     if !cmd.eq_ignore_ascii_case(".control") {
                         return None;
                     }
                     let block =
-                        ControlBlock::read(&mut control_lines, opening, args, path.parent()?)
+                        ControlBlock::read(&mut source_lines, opening, args, path.parent()?)
                             .ok()?;
                     Action::Control(block, guarded)
                 }
                 3 => {
-                    let first = origin(input.number()?)?;
+                    let first = site;
                     let start = input.number()?;
                     let end = input.number()?;
-                    src.get(start..end)?;
+                    // The cold parser leaves the final card in lines for
+                    // continuations. Recover both endpoints from the same
+                    // forward cursor to reject partial and overlapping runs.
+                    let next = parsed.lines.get(index)?.source.as_ref()?.line;
+                    let (_, raw) = source_lines.find(|(i, _)| *i + 1 == first.line)?;
+                    let (_, tail) = source_lines.find(|(i, _)| *i + 1 == next)?;
+                    let card = physical_card(raw, None);
+                    let offset = |s: &str| s.as_ptr() as usize - src.as_ptr() as usize;
+                    if !card.starts_with(['R', 'r', 'C', 'c'])
+                        || start != offset(card)
+                        || end != start + src.get(start..offset(tail))?.trim_end().len()
+                    {
+                        return None;
+                    }
                     Action::RcRun {
                         first,
                         src: src.clone(),

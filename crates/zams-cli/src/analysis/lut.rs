@@ -39,6 +39,9 @@ fn mapping(flags: &Flags) -> Result<[String; 4]> {
             names[idx] = value.to_ascii_lowercase();
         }
     }
+    if names[0] == names[3] || names[1] == names[2] {
+        return Err(Exit::Usage.error("LUT requires distinct L/VSB parameters and VGS/VDS sources"));
+    }
     Ok(names)
 }
 fn axis(values: &mut Vec<f64>) -> Result<()> {
@@ -295,6 +298,7 @@ fn collect(src: &campaign::Corner, inputs: &mut BTreeSet<PathBuf>) -> Result<Lut
 }
 
 pub(super) fn run(flags: &Flags, corners: Vec<String>) -> Result<()> {
+    json_format(flags).map_err(crate::usage_error)?;
     let path = Path::new(required(flags, "-o")?);
     let stem = path
         .file_stem()

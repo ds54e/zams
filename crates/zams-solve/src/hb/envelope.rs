@@ -34,6 +34,8 @@ impl ChargeHistory {
         })
     }
 
+    // Keep the original flattened traversal for resonator startup. Its
+    // spectral load adds a coordinate without a corresponding charge slot.
     pub(super) fn advance(&mut self, next: Samples) {
         for ((d, &q), &p) in self
             .difference
@@ -47,18 +49,33 @@ impl ChargeHistory {
         self.previous = next;
     }
 
+    // Uniform envelopes have matching physical rows on both phase grids.
+    fn advance_reusing(&mut self, next: &mut Samples) {
+        for ((difference, q), p) in self
+            .difference
+            .iter_mut()
+            .zip(next.iter())
+            .zip(&self.previous)
+        {
+            debug_assert_eq!(difference.len(), q.len());
+            for ((d, &q), &p) in difference.iter_mut().zip(q).zip(p) {
+                *d = q - p;
+            }
+        }
+        std::mem::swap(&mut self.previous, next);
+    }
+
     // Difference before Fourier analysis so even a very large stationary
     // charge drops out exactly. Keep the two terms separate for scaling.
-    fn nonlinear_bdf(&self, charge: &Samples, row: usize) -> (Vec<Z>, Vec<Z>) {
-        let mut delta: Vec<_> = charge
-            .iter()
-            .zip(&self.previous)
-            .map(|(q, p)| Z::new(q[row] - p[row], 0.))
-            .collect();
-        let mut old: Vec<_> = self.difference.iter().map(|d| Z::new(d[row], 0.)).collect();
-        fft(&mut delta, false);
-        fft(&mut old, false);
-        (delta, old)
+    fn nonlinear_bdf(&self, grid: &mut PhaseGrid, row: usize) {
+        // balance_samples has finished with both length-n transform buffers.
+        let (delta, old) = (&mut grid.bins.f, &mut grid.bins.q);
+        for (i, q) in grid.charge.iter().enumerate() {
+            delta[i] = Z::new(q[row] - self.previous[i][row], 0.);
+            old[i] = Z::new(self.difference[i][row], 0.);
+        }
+        fft(delta, false);
+        fft(old, false);
     }
 }
 
@@ -97,6 +114,7 @@ pub(super) struct Step<'a> {
 }
 
 impl Step<'_> {
+    #[cfg(test)]
     fn evaluate(&self, x: &[Vec<Z>], gain: f64, mode: SampleMode) -> Result<(Evaluation, Samples)> {
         let mut grid = PhaseGrid::default();
         let e = self.evaluate_into(x, gain, mode, &mut grid)?;
@@ -122,21 +140,24 @@ impl Step<'_> {
             add_bdf_jacobian(jacobian, self.alpha)?;
         }
         let mut e = system.balance_samples(x, gain, highest, None, samples, grid)?;
-        let dc: Vec<_> = x[0][..self.driven.devices.linear_rows.len()]
-            .iter()
-            .map(|v| v.re)
-            .collect();
+        let dc = &mut grid.ac_magnitudes;
+        dc.clear();
+        dc.extend(
+            x[0][..self.driven.devices.linear_rows.len()]
+                .iter()
+                .map(|v| v.re),
+        );
         // An affine flow law may have a constant offset. Evaluate its DC
         // term at X0 alone so no projection of the carrier enters that bin.
-        let (flow, _, _) = system.workers[0].terminal_balance(0., &dc, DcTerms::CLEAN, true)?;
+        let (flow, _, _) = system.workers[0].terminal_balance(0., dc, DcTerms::CLEAN, true)?;
         for (row, &linear) in self.driven.devices.linear_rows.iter().enumerate() {
             if linear {
                 self.linear_balance(&mut e, row, x, gain, flow[row]);
             } else {
-                let (delta, old) = self.history.nonlinear_bdf(&grid.charge, row);
+                self.history.nonlinear_bdf(grid, row);
                 for (h, r) in e.residual.iter_mut().enumerate() {
-                    let a = delta[h] * self.alpha;
-                    let b = old[h] * self.beta;
+                    let a = grid.bins.f[h] * self.alpha;
+                    let b = grid.bins.q[h] * self.beta;
                     r[row] += a - b;
                     if h < x.len() {
                         e.scale[h][row] += a.abs() + b.abs();
@@ -179,7 +200,13 @@ impl Step<'_> {
     }
 
     fn verified_charge(&self, x: &[Vec<Z>], gain: f64, n: usize) -> Result<Samples> {
-        let (e, charge) = self.evaluate(x, gain, SampleMode::Verify)?;
+        let mut grid = PhaseGrid::default();
+        self.verify_into(x, gain, n, &mut grid)?;
+        Ok(grid.charge)
+    }
+
+    fn verify_into(&self, x: &[Vec<Z>], gain: f64, n: usize, grid: &mut PhaseGrid) -> Result<()> {
+        let e = self.evaluate_into(x, gain, SampleMode::Verify, grid)?;
         let mut check = Verification::default();
         let defect = check.measure(&e, self.driven.system.omega);
         if defect > 1. {
@@ -189,7 +216,10 @@ impl Step<'_> {
             )));
         }
         check.warn(format_args!("HB envelope step {n}"));
-        Ok(charge)
+        grid.residual = e.residual;
+        grid.spare.scale = e.scale;
+        grid.spare.roundoff = e.roundoff;
+        Ok(())
     }
 
     fn linear_balance(&self, e: &mut Evaluation, row: usize, x: &[Vec<Z>], gain: f64, dc: f64) {
@@ -254,6 +284,8 @@ impl HbNewton for Step<'_> {
                 self.driven.system.omega,
                 1e-11,
             ) <= 1.;
+        grid.spare.scale = e.scale;
+        grid.spare.roundoff = e.roundoff;
         Ok(NewtonSample {
             residual: e.residual,
             jacobians: e.jacobians,
@@ -326,13 +358,13 @@ impl Circuit {
         unsupported: Option<&str>,
     ) -> Result<(DrivenSystem, Spectrum, usize)> {
         let (mut driven, seed) = self.driven_hb(f0, k, unsupported)?;
-        let carrier = driven.system.drive.clone();
+        let carrier = driven.system.drive[0].clone();
         for z in &mut driven.system.drive[0] {
             *z = *z * gain;
         }
         let (initial, solves) = driven.stationary_counted(seed)?;
         let initial = driven.checked_orbit(self, f0, initial)?.harmonics;
-        driven.system.drive = carrier;
+        driven.system.drive[0] = carrier;
         Ok((driven, initial, solves))
     }
 
@@ -345,6 +377,7 @@ impl Circuit {
         unsupported: Option<&str>,
     ) -> Result<(Vec<HarmonicBalance>, EnvelopeWork)> {
         self.validate_lumped_envelope()?;
+        driven_grid(self.core.has_behavioral_sources, f0, k, 1)?;
         let inv_two_dt = 0.5 / dtau;
         if !(dtau.is_finite() && dtau > 0. && inv_two_dt <= f0 / 4.) {
             return Err(error(
@@ -376,6 +409,9 @@ impl Circuit {
             None
         };
         let mut blocks = Blocks::new(&driven.jacobian.0, k + 1)?;
+        let mut scratch = HbGmresScratch::default();
+        let mut fine = PhaseGrid::default();
+        let needs_history = driven.devices.linear_rows.contains(&false);
         let mut points = Vec::with_capacity(gains.len());
         points.push(point(initial));
         let mut last_drive_gain = gains[0];
@@ -392,12 +428,20 @@ impl Circuit {
                 alpha: 3. * inv_two_dt,
                 beta: inv_two_dt,
             };
-            let x = step.newton(points[n - 1].harmonics.clone(), gain, &mut blocks)?;
+            let x = step.newton_into(step.previous.to_vec(), gain, &mut blocks, &mut scratch)?;
             if let Some(history) = &mut check {
                 let verify = Step { history, ..step };
-                history.advance(verify.verified_charge(&x, gain, n)?);
+                verify.verify_into(&x, gain, n, &mut fine)?;
+                history.advance_reusing(&mut fine.charge);
             }
-            history.advance(charge_samples(system, &x, system.n)?);
+            if system.workers[0].evolution.is_some() {
+                // A live reduced transient can have a separate charge model.
+                history.advance(charge_samples(system, &x, system.n)?);
+            } else if needs_history {
+                // The final Newton sample already holds the unlimited charges
+                // at x in phase order. Linear rows use spectral history only.
+                history.advance_reusing(&mut scratch.matvec.grid.charge);
+            }
             points.push(point(x));
         }
         let work = EnvelopeWork {

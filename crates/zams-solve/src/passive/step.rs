@@ -30,6 +30,42 @@ pub enum Mode {
 /// `2^-60`, well inside the binary64 round-off of the leading term.
 const SERIES_THRESHOLD: f64 = 0.5;
 
+// Most points are far from the switch. Keep the original rounded hypot
+// comparison in the region where either formula could be selected.
+fn use_series(x: C) -> bool {
+    let (a, b) = (x.re.abs(), x.im.abs());
+    a <= SERIES_THRESHOLD
+        && b <= SERIES_THRESHOLD
+        && ((a < 0.25 && b < 0.25) || a.hypot(b) < SERIES_THRESHOLD)
+}
+
+// Specialize the two kernels for a negative real pole. Keep the same
+// multiply-then-scale series and the two successive divisions for the mean.
+fn real_kernel(pole: f64, t: f64, mean: bool, exponential: Option<f64>) -> f64 {
+    let x = pole * t;
+    if x.abs() < SERIES_THRESHOLD {
+        let (mut term, start) = if mean { (0.5, 3) } else { (1.0, 2) };
+        let mut sum = term;
+        for k in start..=18 {
+            term = term * x * (1.0 / k as f64);
+            sum += term;
+        }
+        sum * t
+    } else {
+        // exp(-40) is below half the gap from 1 to its predecessor.
+        let num = if x < -40. {
+            -1.
+        } else {
+            exponential.unwrap_or_else(|| x.exp()) - 1.0
+        };
+        if mean {
+            (num / x - 1.0) / pole
+        } else {
+            num / pole
+        }
+    }
+}
+
 /// Power series for `(exp(x) − 1) / x`.
 fn expm1_div_x(x: C) -> C {
     // 1 + x/2 + x^2/6 + x^3/24 + ... + x^{n-1}/n!
@@ -75,14 +111,26 @@ fn cexp(x: C) -> C {
 }
 
 /// `(exp(p·t) − 1)/p` evaluated stably. Returns the complex kernel.
-fn step_kernel(pole: C, t: f64) -> C {
+#[inline]
+fn step_kernel(pole: C, t: f64, exponential: Option<C>) -> C {
     let x = C::new(pole.re * t, pole.im * t);
-    if x.re.hypot(x.im) < SERIES_THRESHOLD {
+    if use_series(x) {
         // (e^x − 1)/p = t · (e^x − 1)/x
         expm1_div_x(x) * t
     } else {
         // (e^x − 1)/p
-        let num = cexp(x) - C::new(1.0, 0.0);
+        // Below exp(-64) < 2^-92, the real numerator rounds to -1.
+        // In cdiv the imaginary perturbations then add to ±1 and ±r.
+        // For |r| >= 2^-32 even the smaller half-gap is >= 2^-86.
+        let num = if exponential.is_none()
+            && x.re < -64.
+            && x.im.is_finite()
+            && pole.re.abs().min(pole.im) >= pole.re.abs().max(pole.im) * 2f64.powi(-32)
+        {
+            C::new(-1., 0.)
+        } else {
+            exponential.unwrap_or_else(|| cexp(x)) - C::new(1.0, 0.0)
+        };
         cdiv(num, pole)
     }
 }
@@ -90,7 +138,7 @@ fn step_kernel(pole: C, t: f64) -> C {
 /// Mean step kernel over [0, t]. Normalize before forming t² or dividing by t.
 fn mean_step(pole: C, t: f64) -> C {
     let x = pole * t;
-    if x.re.hypot(x.im) < SERIES_THRESHOLD {
+    if use_series(x) {
         expm1mx_div_x2(x) * t
     } else {
         let one = C::new(1.0, 0.0);
@@ -109,6 +157,14 @@ pub struct StepKernel {
 /// Minimum allowed decay rate `−Re(pole)`. Poles closer to the imaginary axis
 /// inflate the condition number of the direct evaluation past binary64.
 const MIN_DECAY: f64 = 1e-18;
+
+fn checked_sample(y: f64) -> Result<f64> {
+    if y.is_finite() {
+        Ok(y)
+    } else {
+        Err(error("step kernel: non-finite response"))
+    }
+}
 
 impl StepKernel {
     /// Build the kernel. `delay` is the causal reference-plane delay added
@@ -184,17 +240,16 @@ impl StepKernel {
         for mode in &self.modes {
             match *mode {
                 Mode::Real { pole, residue } => {
-                    let k = step_kernel(C::new(pole, 0.0), tau);
-                    y += residue * k.re;
+                    y += residue * real_kernel(pole, tau, false, None);
                 }
                 Mode::ConjugatePair { pole, residue } => {
-                    let k = step_kernel(pole, tau);
+                    let k = step_kernel(pole, tau, None);
                     let term = cmul(residue, k);
                     y += 2.0 * term.re;
                 }
             }
         }
-        Ok(y)
+        checked_sample(y)
     }
 
     /// Finite-rise ramp response. `tr >= 0` is the linear-ramp duration.
@@ -220,19 +275,29 @@ impl StepKernel {
             if age == 0.0 {
                 mean
             } else {
-                step_kernel(pole, age) + cmul(cexp(pole * age), mean)
+                let exp = cexp(pole * age);
+                step_kernel(pole, age, Some(exp)) + cmul(exp, mean)
             }
         };
         let mut y = self.feedthrough;
         for mode in &self.modes {
             match *mode {
-                Mode::Real { pole, residue } => y += residue * average(C::new(pole, 0.0)).re,
+                Mode::Real { pole, residue } => {
+                    let mean = real_kernel(pole, duration, true, None);
+                    let value = if age == 0.0 {
+                        mean
+                    } else {
+                        let exp = (pole * age).exp();
+                        real_kernel(pole, age, false, Some(exp)) + exp * mean
+                    };
+                    y += residue * value;
+                }
                 Mode::ConjugatePair { pole, residue } => {
                     y += 2.0 * cmul(residue, average(pole)).re;
                 }
             }
         }
-        Ok(y * fraction)
+        checked_sample(y * fraction)
     }
 
     /// Pulse response: unit step at `delay` minus unit step at `delay + width`.
@@ -244,7 +309,7 @@ impl StepKernel {
         }
         let a = self.step(t)?;
         let b = self.step(t - width)?;
-        Ok(a - b)
+        checked_sample(a - b)
     }
 
     /// Response to one isolated bit: [`Self::ramp`] of `rise`, minus the same
@@ -270,7 +335,7 @@ impl StepKernel {
         // Past both edges a mode contributes r·K(ui)·exp(p·τ), averaged over
         // a rise interval that starts no earlier than `age`.
         let bound = |pole: C, residue: C, copies: f64| {
-            let k = step_kernel(pole, ui);
+            let k = step_kernel(pole, ui, None);
             let first =
                 copies * residue.re.hypot(residue.im) * k.re.hypot(k.im) * (pole.re * age).exp();
             if sum && first > 0.0 {
@@ -290,6 +355,9 @@ impl StepKernel {
 
     /// Upper bound on `Σ_{k≥0} |bit(t + k·ui)|` from the pole envelopes.
     pub fn bit_tail(&self, t: f64, ui: f64, rise: f64) -> f64 {
+        if !ui.is_finite() || ui <= 0.0 || !rise.is_finite() || rise < 0.0 {
+            return f64::INFINITY;
+        }
         self.bit_envelope(t, ui, rise, true)
     }
 
@@ -297,8 +365,15 @@ impl StepKernel {
     /// sampled at its center. A response that is never positive returns zero.
     pub fn bit_peak(&self, ui: f64, rise: f64) -> Result<(f64, f64)> {
         const MAX_STEPS: usize = 64 << 14;
+        if !ui.is_finite() || ui <= 0.0 || !rise.is_finite() || rise < 0.0 {
+            return Err(error("step kernel: invalid bit parameters"));
+        }
         // An ideal through path has a flat top between the two corners.
-        if self.modes.is_empty() && self.feedthrough > 0. {
+        if self.modes.is_empty() {
+            if self.feedthrough <= 0. {
+                // Match the first grid point (delay + 0), including signed zero.
+                return Ok((self.delay + 0., 0.));
+            }
             let t = self.delay + 0.5 * ui + 0.5 * rise;
             return Ok((t, self.bit(t, ui, rise)?));
         }
@@ -403,9 +478,24 @@ impl StepKernel {
         if !ui.is_finite() || ui <= 0.0 {
             return Err(error("step kernel: ui must be positive and finite"));
         }
-        let mut out = Vec::with_capacity(n);
+        if !(n.saturating_sub(1) as f64 * ui).is_finite() {
+            return Err(error("step kernel: non-finite evaluation time"));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(n)
+            .map_err(|_| error("step kernel: sample count too large"))?;
+        let mut previous = (-ui, 0.);
         for k in 0..n {
-            out.push(self.pulse(k as f64 * ui, ui)?);
+            let t = k as f64 * ui;
+            let y = self.step(t)?;
+            // Subtracting ui need not recover the preceding grid point.
+            let shifted = if t - ui == previous.0 {
+                previous.1
+            } else {
+                self.step(t - ui)?
+            };
+            out.push(checked_sample(y - shifted)?);
+            previous = (t, y);
         }
         Ok(out)
     }

@@ -458,16 +458,22 @@ fn array_inputs(name: &str, size: usize, words: &[&str], locals: &mut String) ->
     Ok(inputs)
 }
 
-// A non-ANSI .external({a[bit], b}) refers to a and b. Identifiers
-// inside selects are not port references. Several aliases may share a net.
+struct PortRef<'a> {
+    external: &'a str,
+    select: &'a [&'a str],
+    single: bool,
+}
+
+// A non-ANSI .external({a[bit], b}) refers to a and b. Keep selects
+// with their net, without treating identifiers inside them as ports.
 fn record_port_refs<'a>(
-    internal: &mut BTreeMap<&'a str, Vec<&'a str>>,
+    internal: &mut BTreeMap<&'a str, Vec<PortRef<'a>>>,
     name: &'a str,
-    port: &[&'a str],
+    port: &'a [&'a str],
 ) -> bool {
-    let [".", _, "(", expression @ .., ")"] = port else {
-        internal.entry(name).or_default().push(name);
-        return true;
+    let expression = match port {
+        [".", _, "(", expression @ .., ")"] => expression,
+        _ => port,
     };
     let mut found = false;
     let mut expr = expression;
@@ -477,7 +483,15 @@ fn record_port_refs<'a>(
             expr = rest.get(boundary(rest, &["]"]) + 1..).unwrap_or_default();
         } else if token.starts_with(ident) || token.starts_with('\\') {
             found = true;
-            internal.entry(sv_name(token)).or_default().push(name);
+            let select = match rest {
+                ["[", tail @ ..] => rest.get(..boundary(tail, &["]"]) + 2).unwrap_or_default(),
+                _ => &[],
+            };
+            internal.entry(sv_name(token)).or_default().push(PortRef {
+                external: name,
+                select,
+                single: expression.len() == 1 + select.len(),
+            });
         }
     }
     found
@@ -486,9 +500,14 @@ fn record_port_refs<'a>(
 fn literal_index(expr: &[&str]) -> Option<i128> {
     match expr {
         [value] => value.parse().ok(),
-        ["-", value] => value.parse::<i128>().ok()?.checked_neg(),
+        ["-", value] => format!("-{value}").parse().ok(),
         _ => None,
     }
+}
+
+fn oversized_index(expr: &[&str]) -> bool {
+    matches!(expr, [word] | ["-", word] if word.bytes().all(|c| c.is_ascii_digit())
+        && literal_index(expr).is_none())
 }
 
 fn parse_range(dim: &[&str], index: impl Fn(&[&str]) -> Option<i128>) -> Option<(i128, i128)> {
@@ -510,6 +529,74 @@ fn range_width(dim: &[&str], header: &[&str]) -> Option<usize> {
     usize::try_from(left.abs_diff(right)).ok()?.checked_add(1)
 }
 
+// Labels start at the right bound. Controllers and typedefs can supply
+// a width independently of the range visible in the source.
+pub(super) fn check_labels((left, right): (i128, i128), width: usize) -> Result<()> {
+    let offset = width.saturating_sub(1) as i128;
+    right
+        .checked_add(if left < right { -offset } else { offset })
+        .ok_or("COSIM-WIDTH: packed bit index overflow")?;
+    Ok(())
+}
+
+impl PortRef<'_> {
+    // Check literal selects against the declaration, including ascending
+    // and shifted buses. Leave unresolved expressions to SV elaboration.
+    fn check_select(&self, kind: &[&str], params: &[&str], width: usize, top: &str) -> Result<()> {
+        let ["[", expr @ .., "]"] = self.select else {
+            return Ok(());
+        };
+        let invalid = || {
+            format!(
+                "COSIM-WIDTH: invalid select {} on {top}.{}",
+                self.select.concat(),
+                self.external
+            )
+        };
+        let (base, dim) = kind.split_at(boundary(kind, &["["]));
+        let Some((msb, lsb)) = range_bounds(dim, params) else {
+            return Ok(());
+        };
+        if expr.split(|&w| w == ":").any(oversized_index) {
+            return Err(invalid().into());
+        }
+        let (left, right) = if let Some(bit) = literal_index(expr) {
+            (bit, bit)
+        } else if let [start @ .., op @ ("+" | "-"), ":", count] = expr {
+            let (Some(start), Ok(count)) = (literal_index(start), count.parse::<i128>()) else {
+                return Ok(());
+            };
+            if count <= 0 {
+                return Err(invalid().into());
+            }
+            let delta = if *op == "+" { count - 1 } else { 1 - count };
+            let end = start.checked_add(delta).ok_or_else(invalid)?;
+            if (start < end) == (msb < lsb) {
+                (start, end)
+            } else {
+                (end, start)
+            }
+        } else if let Some(range) = range_bounds(self.select, params) {
+            range
+        } else if expr.is_empty() || expr.starts_with(&[":"]) || expr.ends_with(&[":"]) {
+            return Err(invalid().into());
+        } else {
+            return Ok(());
+        };
+        let valid = msb.min(lsb)..=msb.max(lsb);
+        if !valid.contains(&left)
+            || !valid.contains(&right)
+            || (left != right && (left < right) != (msb < lsb))
+            || self.single
+                && logic_kind(base)
+                && left.abs_diff(right) != width.saturating_sub(1) as u128
+        {
+            return Err(invalid().into());
+        }
+        Ok(())
+    }
+}
+
 fn logic_kind(kind: &[&str]) -> bool {
     kind.iter().all(|w| {
         matches!(
@@ -527,6 +614,37 @@ fn packed_width(kind: &[&str], header: &[&str], scalar: bool) -> Option<usize> {
         return None;
     }
     range_width(&kind[open..], header)
+}
+
+// Do not confuse an overflowing literal span with an unknown parameter.
+// Each resolved packed dimension contributes to the total bit count.
+fn mapped_width(kind: &[&str], params: &[&str], scalar: bool) -> Result<Option<usize>> {
+    let (base, mut dims) = kind.split_at(boundary(kind, &["["]));
+    if dims.is_empty() || !logic_kind(base) {
+        return Ok(packed_width(kind, params, scalar));
+    }
+    let invalid = "COSIM-WIDTH: invalid or overflowing packed range";
+    let mut bits = 1usize;
+    let mut known = true;
+    while let ["[", tail @ ..] = dims {
+        let end = boundary(tail, &["]"]);
+        let (dim, rest) = dims.split_at_checked(end + 2).ok_or(invalid)?;
+        let range = &tail[..end];
+        if !range.contains(&":") || range.starts_with(&[":"]) || range.ends_with(&[":"]) {
+            return Err(invalid.into());
+        }
+        if let Some(width) = range_width(dim, params) {
+            bits = bits.checked_mul(width).ok_or(invalid)?;
+        } else if range_bounds(dim, params).is_some()
+            || range.split(|&w| w == ":").any(oversized_index)
+        {
+            return Err(invalid.into());
+        } else {
+            known = false;
+        }
+        dims = rest;
+    }
+    Ok((dims.is_empty() && (known || (scalar && bits > 1))).then_some(bits))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -593,6 +711,7 @@ fn inspect_module<'a>(
             // of the whole net. The harness checks its elaborated width.
             let scalar = kind.is_some_and(logic_kind);
             let kind = kind.unwrap_or_default();
+            let bits = mapped_width(kind, params, width <= 1)?;
             if mapping == "acmi" {
                 // A scalar node and a singleton nodes array both carry one
                 // logic bit. norton_net preserves that distinction in its shape.
@@ -610,8 +729,7 @@ fn inspect_module<'a>(
                     _ => return Err(format!("{}: {top}.{name}", super::map::INOUT).into()),
                 };
                 if matches!(crossing, Crossing::L2E | Crossing::E2L)
-                    && ((width != 1 && scalar)
-                        || packed_width(kind, params, width == 1).is_some_and(|bits| bits != width))
+                    && ((width != 1 && scalar) || bits.is_some_and(|bits| bits != width))
                 {
                     return Err(format!(
                         "COSIM-WIDTH: {top}.{name} does not match {width} ACMI nodes"
@@ -645,9 +763,7 @@ fn inspect_module<'a>(
                     "COSIM-WIDTH: {top}.{name} is scalar, expected {width} bits for {mapping}"
                 )
                 .into());
-            } else if let Some(bits) =
-                packed_width(kind, params, width == 1).filter(|&bits| bits != width)
-            {
+            } else if let Some(bits) = bits.filter(|&bits| bits != width) {
                 if width == 1 {
                     return Err(
                         format!("COSIM-WIDTH: {top}.{name} must be scalar for {mapping}").into(),
@@ -664,6 +780,7 @@ fn inspect_module<'a>(
                 let dimension = &kind[boundary(kind, &["["])..];
                 // A scalar split I/O pin has no bit labels to reorder.
                 if let Some(bounds) = parse_range(dimension, literal_index) {
+                    check_labels(bounds, width)?;
                     checked.ranges.insert(name.to_owned(), bounds);
                 } else if width > 1 && !dimension.is_empty() {
                     return Err(format!(
@@ -691,6 +808,9 @@ fn inspect_module<'a>(
             .next()
             .filter(|decl| decl.last() == Some(&"endmodule"))
             .ok_or_else(|| format!("COSIM-DIRECTION: missing endmodule for {top}"))?;
+        if hierarchy::modules(&rest[1 + module.len()..]).contains_key(top) {
+            return Err(format!("COSIM-DIRECTION: duplicate module {top}").into());
+        }
         rest = after_header_imports_and_parameters(module);
         if !matches!(rest.first(), Some(&"(" | &";")) {
             return Err(format!("COSIM-DIRECTION: malformed module header for {top}").into());
@@ -705,7 +825,6 @@ fn inspect_module<'a>(
 
         let mut internal = BTreeMap::new();
         let mut declared = BTreeSet::new();
-        let mut direct = BTreeSet::new();
         if let Some(header) = rest.strip_prefix(&["("]) {
             let end = boundary(header, &[")"]);
             let mut ports = &header[..end];
@@ -744,13 +863,13 @@ fn inspect_module<'a>(
                     {
                         return Err(format!("COSIM-DIRECTION: duplicate port {top}.{name}").into());
                     }
+                    if ansi
+                        && mapped.contains_key(name)
+                        && matches!(port, [".", _, "(", ")"] | [_, ".", _, "(", ")"])
+                    {
+                        return Err(format!("COSIM-DIRECTION: empty alias {top}.{name}").into());
+                    }
                     if !ansi {
-                        // A whole-signal alias .external(internal) preserves the
-                        // declared type, including real. Selects and concatenations
-                        // must not inherit the underlying signal's full width.
-                        if matches!(port, [_] | [".", _, "(", _, ")"]) {
-                            direct.insert(name);
-                        }
                         if (inventory.is_some()
                             || mapped.contains_key(name)
                             || udn.contains_key(name))
@@ -966,8 +1085,8 @@ fn inspect_module<'a>(
                                 kind = &decl[..pos];
                             }
                             if let Some(externals) = internal.get(name) {
-                                for &external in externals {
-                                    check_legacy_port(external, kind)?;
+                                for pin in externals {
+                                    check_legacy_port(pin.external, kind)?;
                                 }
                                 if decl.get(pos + 1) == Some(&"[") {
                                     return Err(format!(
@@ -1004,12 +1123,17 @@ fn inspect_module<'a>(
             let Some(&(direction, kind)) = directions.get(name) else {
                 return Err(format!(
                     "COSIM-DIRECTION: missing direction for {top}.{} ({name})",
-                    externals[0]
+                    externals[0].external
                 )
                 .into());
             };
-            for external in externals {
-                let kind = if !direct.contains(external) {
+            for pin in externals {
+                let external = pin.external;
+                if let Some(&(_, _, width)) = mapped.get(external) {
+                    pin.check_select(kind, parameters, width, top)?;
+                }
+                // Only a whole-net alias inherits its declared type.
+                let kind = if !pin.single || !pin.select.is_empty() {
                     None
                 } else if kind.is_empty() && real_data.contains(name) {
                     Some(&["real"][..])
@@ -1240,22 +1364,9 @@ pub(super) struct Validated {
     pub real: BTreeSet<String>,
 }
 
-pub(super) fn inspect_sources<T>(
-    sources: &[PathBuf],
-    backend: &Backend,
-    include_args: &[std::ffi::OsString],
-    inspect: impl FnOnce(&[String], &[&str], bool) -> Result<T>,
-) -> Result<T> {
-    let inputs = sources
-        .iter()
-        .map(|path| read_sv(path))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let mut words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
-    let expanded;
-    let mut confirm_scales = false;
-    // Includes and macros can supply the module itself or change port directions.
-    // Use preprocessing only (no elaboration, DUT execution or harness launch).
-    if words.windows(2).any(|w| {
+// Includes and macros can supply the module itself or change port directions.
+fn needs_preprocessing(words: &[&str]) -> bool {
+    words.windows(2).any(|w| {
         w[0] == "`"
             && !matches!(
                 w[1],
@@ -1266,7 +1377,25 @@ pub(super) fn inspect_sources<T>(
                     | "resetall"
                     | "line"
             )
-    }) {
+    })
+}
+
+fn read_sources(sources: &[PathBuf]) -> std::io::Result<Vec<String>> {
+    sources.iter().map(|path| read_sv(path)).collect()
+}
+
+pub(super) fn inspect_sources<T>(
+    sources: &[PathBuf],
+    backend: &Backend,
+    include_args: &[std::ffi::OsString],
+    inspect: impl FnOnce(&[String], &[&str], bool) -> Result<T>,
+) -> Result<T> {
+    let inputs = read_sources(sources)?;
+    let mut words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
+    let expanded;
+    let mut confirm_scales = false;
+    // Use preprocessing only (no elaboration, DUT execution or harness launch).
+    if needs_preprocessing(&words) {
         let scratch = crate::Scratch::new()?;
         let preprocessed = scratch.0.join("preprocessed.sv");
         let mut cpp = match backend {
@@ -1465,13 +1594,7 @@ fn apply_edits(src: &str, mut original: Vec<(&str, String)>) -> Result<String> {
     Ok(text)
 }
 
-fn validate_ports(
-    inputs: &[String],
-    words: &[&str],
-    confirm_scales: bool,
-    top: &str,
-    map: &Map,
-) -> Result<Validated> {
+fn mappings(map: &Map) -> Mappings<'_> {
     // Split io ports have already been expanded into the digital lists.
     let mut mapped = BTreeMap::new();
     for pin in &map.d2a {
@@ -1496,6 +1619,31 @@ fn validate_ports(
     for pin in map.packed_senses() {
         mapped.insert(pin.port.as_str(), ("a2d_real", "input", 64));
     }
+    mapped
+}
+
+// A deckless IE report has no later harness validation. Check explicit
+// bindings against literal SV without selecting or launching a simulator.
+pub(super) fn check_report(map: &Map, flags: &super::Flags, includes: &[PathBuf]) -> Result<()> {
+    let Some(top) = flags.get("--top") else {
+        return Ok(());
+    };
+    let inputs = read_sources(&super::sv_files(flags, includes)?.sources)?;
+    let words: Vec<_> = inputs.iter().flat_map(|src| tokens(src)).collect();
+    if !inputs.is_empty() && !needs_preprocessing(&words) {
+        check_ports(&words, top, &mappings(map), &map.udn_shapes, false)?;
+    }
+    Ok(())
+}
+
+fn validate_ports(
+    inputs: &[String],
+    words: &[&str],
+    confirm_scales: bool,
+    top: &str,
+    map: &Map,
+) -> Result<Validated> {
+    let mut mapped = mappings(map);
     let udn = &map.udn_shapes;
     let Checked {
         lower,

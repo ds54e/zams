@@ -1,5 +1,5 @@
-//! Analytic independent sources. Frequencies are in Hz and deck phases in degrees.
-use crate::{error, fingerprint::Digest, Result};
+//! Independent source sampling. Frequencies are in Hz and deck phases in degrees.
+use crate::{error, fingerprint::Digest, Complex64, Result, Source};
 use std::f64::consts::{LN_2, TAU};
 
 /// A parsed SIN, EXP, SFFM or AM waveform.
@@ -24,6 +24,8 @@ enum Shape {
         amplitude: f64,
         tone: Tone,
         damping: f64,
+        phase_sin: f64,
+        extremum_phase: f64,
     },
     Exp {
         initial: f64,
@@ -45,6 +47,21 @@ enum Shape {
         modulation: Tone,
         carrier: Tone,
     },
+}
+
+impl Shape {
+    // Both constants are independent of drive scaling. Rebuild them when
+    // differentiating a drive, since that changes the phase.
+    fn sin(offset: f64, amplitude: f64, tone: Tone, damping: f64) -> Self {
+        Self::Sin {
+            offset,
+            amplitude,
+            tone,
+            damping,
+            phase_sin: tone.phase.sin(),
+            extremum_phase: ((TAU * tone.hz).atan2(damping) - tone.phase) / TAU,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,12 +90,14 @@ impl AnalyticWaveform {
         if !step.is_finite() || !stop.is_finite() || step <= 0. || stop <= 0. {
             return Err(error("invalid transient interval for waveform defaults"));
         }
-        let lower = name.to_ascii_lowercase();
-        let name = lower.as_str();
-        let max = match name {
-            "sin" | "exp" => 6,
-            "sffm" | "am" => 8,
-            _ => return Err(error(format!("unknown analytic source {name}"))),
+        let Some((name, max)) = [("sin", 6), ("exp", 6), ("sffm", 8), ("am", 8)]
+            .into_iter()
+            .find(|(kind, _)| name.eq_ignore_ascii_case(kind))
+        else {
+            return Err(error(format!(
+                "unknown analytic source {}",
+                name.to_ascii_lowercase()
+            )));
         };
         if !(2..=max).contains(&args.len()) || args.iter().any(|x| !x.is_finite()) {
             return Err(error(format!(
@@ -98,16 +117,7 @@ impl AnalyticWaveform {
                     return Err(error("invalid SIN frequency"));
                 }
                 let delay = arg(3, 0.);
-                (
-                    Shape::Sin {
-                        offset: a,
-                        amplitude: b,
-                        tone,
-                        damping: arg(4, 0.),
-                    },
-                    delay,
-                    delay,
-                )
+                (Shape::sin(a, b, tone, arg(4, 0.)), delay, delay)
             }
             "exp" => {
                 let td = nonzero(2, step);
@@ -200,12 +210,7 @@ impl AnalyticWaveform {
         let omega = TAU * tone.hz;
         tone.phase += omega.atan2(-damping);
         Some(Self {
-            shape: Shape::Sin {
-                offset: 0.,
-                amplitude: amplitude * omega.hypot(damping),
-                tone,
-                damping,
-            },
+            shape: Shape::sin(0., amplitude * omega.hypot(damping), tone, damping),
             delays: self.delays,
         })
     }
@@ -251,6 +256,7 @@ impl AnalyticWaveform {
             amplitude,
             tone,
             damping,
+            ..
         } = self.shape
         {
             if amplitude == 0. {
@@ -391,7 +397,7 @@ impl AnalyticWaveform {
         let Shape::Sin {
             amplitude,
             tone,
-            damping,
+            extremum_phase: phase,
             ..
         } = self.shape
         else {
@@ -401,7 +407,6 @@ impl AnalyticWaveform {
         if amplitude == 0. || tone.hz == 0. || end <= delay {
             return None;
         }
-        let phase = ((TAU * tone.hz).atan2(damping) - tone.phase) / TAU;
         let middle = start + 0.5 * (end - start);
         let half_cycles = (2. * (tone.hz * (middle - delay) - phase)).round();
         let time = delay + (phase + 0.5 * half_cycles) / tone.hz;
@@ -440,9 +445,11 @@ impl AnalyticWaveform {
                 amplitude,
                 tone,
                 damping,
+                phase_sin,
+                ..
             } => {
                 if t < 0. {
-                    return (offset + amplitude * tone.phase.sin(), 0.);
+                    return (offset + amplitude * phase_sin, 0.);
                 }
                 // cos(±pi/2) roundoff at a quadrature onset would turn
                 // a smooth extremum into a fictitious slope discontinuity.
@@ -451,7 +458,11 @@ impl AnalyticWaveform {
                 {
                     c = 0.;
                 }
-                let a = amplitude * (-damping * t).exp();
+                let a = if damping == 0. && t.is_finite() {
+                    amplitude
+                } else {
+                    amplitude * (-damping * t).exp()
+                };
                 (offset + a * s, a * (TAU * tone.hz * c - damping * s))
             }
             Shape::Exp {
@@ -535,6 +546,7 @@ impl AnalyticWaveform {
                 amplitude,
                 tone,
                 damping,
+                ..
             } => {
                 digest.word(3);
                 digest.numbers(&[offset, amplitude, tone.hz, damping, tone.phase]);
@@ -594,10 +606,167 @@ impl AnalyticWaveform {
     }
 }
 
+impl Source {
+    // Validate raw PWL sources once, including knots outside the requested
+    // window. The cursor always points past the last knot reached so far.
+    fn sampler(&self) -> Result<impl FnMut(f64) -> Result<f64> + '_> {
+        if matches!(self, Self::Pulse(p) if !p.valid())
+            || matches!(self, Self::Dc(v) if !v.is_finite())
+        {
+            return Err(error("invalid waveform source"));
+        }
+        if let Self::Pwl(points) = self {
+            let mut last = 0.;
+            if points.is_empty() {
+                return Err(error("empty PWL"));
+            }
+            for &(t, v) in points {
+                if !t.is_finite() || t < last || !v.is_finite() {
+                    return Err(error(
+                        "expected finite, nonnegative, nondecreasing PWL times and finite levels",
+                    ));
+                }
+                last = t;
+            }
+        }
+        let mut next = 0;
+        Ok(move |t: f64| {
+            if !t.is_finite() {
+                return Err(error("non-finite sample time"));
+            }
+            let value = if let Self::Pwl(p) = self {
+                while next < p.len() && p[next].0 <= t {
+                    next += 1;
+                }
+                let (left, right) = p.split_at(next);
+                match (left.last(), right.first()) {
+                    (None, _) => p[0].1,
+                    // Search only on a rewind. Leave the forward cursor intact.
+                    (Some(&(a, _)), _) if t < a => crate::circuit::pwl_value(left, t),
+                    (Some(&(_, v)), None) => v,
+                    (Some(&(a, v)), Some(&(b, w))) => {
+                        // Keep pwl_value's arithmetic order and signed-zero rules.
+                        if t == a || v.to_bits() == w.to_bits() {
+                            v
+                        } else {
+                            v + (w - v) * ((t - a) / (b - a))
+                        }
+                    }
+                }
+            } else {
+                self.value(t)
+            };
+            if !value.is_finite() {
+                return Err(error("non-finite waveform sample"));
+            }
+            Ok(value)
+        })
+    }
+
+    /// Sample finite times into caller storage. Ordered PWL queries take a
+    /// single forward pass. As in [Self::value], the last coincident knot wins
+    /// and the endpoints are held outside the table. Discard output on error.
+    pub fn resample_into(&self, times: &[f64], values: &mut [f64]) -> Result<()> {
+        if times.len() != values.len() {
+            return Err(error("waveform output length differs from time grid"));
+        }
+        let mut sample = self.sampler()?;
+        for (&t, value) in times.iter().zip(values) {
+            *value = sample(t)?;
+        }
+        Ok(())
+    }
+
+    /// Prepare a radix-two FFT input in place, without a time or sample
+    /// buffer. Entry i is the value at start + i * step seconds multiplied
+    /// by `window[i]`, with zero imaginary part. Discard output on error.
+    pub fn prepare_fft_input(
+        &self,
+        start: f64,
+        step: f64,
+        window: &[f64],
+        bins: &mut [Complex64],
+    ) -> Result<()> {
+        let n = bins.len();
+        if n < 2 || !n.is_power_of_two() || window.len() != n || !step.is_finite() || step <= 0. {
+            return Err(error("invalid FFT grid or window length"));
+        }
+        let mut sample = self.sampler()?;
+        let mut last = f64::NEG_INFINITY;
+        for (i, (z, &weight)) in bins.iter_mut().zip(window).enumerate() {
+            let t = start + i as f64 * step;
+            let v = sample(t)? * weight;
+            if t <= last || !v.is_finite() {
+                return Err(error("invalid FFT interval or windowed sample"));
+            }
+            *z = Complex64::new(v, 0.);
+            last = t;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{parse_spice_str, Simulator};
+
+    #[test]
+    fn sine_constants_follow_derivative_and_drive_scaling() -> Result<()> {
+        for damping in [-0., 0.125] {
+            let w = AnalyticWaveform::parse("sin", &[0.2, 0.5, 3., 1., damping, -23.], 0.1, 2.)?;
+            for mut wave in [w.sine_derivative().unwrap(), w] {
+                assert!(wave.scale_drive(-2.));
+                let Shape::Sin {
+                    offset,
+                    amplitude,
+                    tone,
+                    ..
+                } = wave.shape
+                else {
+                    unreachable!()
+                };
+                let held = offset + amplitude * tone.phase.sin();
+                assert_eq!(wave.sample(0.).0.to_bits(), held.to_bits());
+                let phase = ((TAU * tone.hz).atan2(damping) - tone.phase) / TAU;
+                let peak = 1. + (phase + 0.5) / tone.hz;
+                assert_eq!(wave.sin_extremum(peak - 0.01, peak + 0.01), Some(peak));
+                for t in [1., 1_f64.next_up(), peak, 1.75] {
+                    let dt = t - 1.;
+                    let (s, c) = tone.angle(dt).sin_cos();
+                    let a = amplitude * (-damping * dt).exp();
+                    let (value, slope) = wave.sample(t);
+                    assert_eq!(value.to_bits(), (offset + a * s).to_bits());
+                    assert_eq!(
+                        slope.to_bits(),
+                        (a * (TAU * tone.hz * c - damping * s)).to_bits()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn waveform_window_preserves_scalar_fft_bits() -> Result<()> {
+        let step = 1. / 256.;
+        let wave = Source::Analytic(AnalyticWaveform::parse("SIN", &[0., 2., 7.], step, 1.)?);
+        let weights =
+            std::array::from_fn::<_, 256, _>(|i| 0.5 - 0.5 * (TAU * i as f64 * step).cos());
+        let mut bins = [Complex64::default(); 256];
+        wave.prepare_fft_input(0., step, &weights, &mut bins)?;
+        let mut scalar = std::array::from_fn::<_, 256, _>(|i| {
+            Complex64::new(wave.value(i as f64 * step) * weights[i], 0.)
+        });
+        crate::circuit::fft(&mut scalar, false);
+        crate::circuit::fft(&mut bins, false);
+        for (z, expected) in bins.iter().zip(scalar) {
+            assert_eq!(z.re.to_bits(), expected.re.to_bits());
+            assert_eq!(z.im.to_bits(), expected.im.to_bits());
+        }
+        assert!(bins[7].re.abs() < 1e-11 && (bins[7].im + 0.5).abs() < 1e-11);
+        Ok(())
+    }
 
     #[test]
     fn exp_resolves_the_tail_until_both_edges_underflow() -> Result<()> {

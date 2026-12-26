@@ -205,6 +205,7 @@ fn reduced_gear_launch_and_pi_history_replay_across_pwl_edges() -> Result<()> {
                 sim.controller.previous_error.to_bits(),
                 sim.stats.rejected,
             ));
+            sim.recycle_step(step);
         }
         assert_eq!(launches, 4);
         assert_eq!(sim.stats.rejection_reasons.ringing, 0);
@@ -358,6 +359,33 @@ fn history_abort_uses_first_strict_crossing_in_stencil_order() -> Result<()> {
 }
 
 #[test]
+fn nonfinite_lte_rejects_the_tail_and_empty_retry_has_no_stale_peak() -> Result<()> {
+    let mut scratch = LteScratch::default();
+    for workers in [1, 4, 8] {
+        for abort in [false, true] {
+            for value in [f64::NAN, f64::INFINITY] {
+                let scores = |r: Range<usize>| {
+                    r.map(|i| (LteKind::Charge, i, if i == CHUNK_ROWS { value } else { 0. }))
+                };
+                let run = |s: &mut LteScratch, n| {
+                    measure_lte(s, n, workers, scores, std::iter::empty(), 1., abort)
+                };
+                let (peak, failed) = run(&mut scratch, CHUNK_ROWS + 1)?;
+                assert_eq!(peak, f64::INFINITY);
+                assert_eq!(
+                    failed.unwrap()[LteKind::Charge as usize].entries[0],
+                    (CHUNK_ROWS, peak)
+                );
+                let (peak, failed) = run(&mut scratch, 0)?;
+                assert_eq!(peak.to_bits(), 0_f64.to_bits());
+                assert!(failed.is_none());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn disk_replay_distinguishes_reduced_newton_from_reduced_step_control() -> Result<()> {
     let mut sim = simulator(Config {
         reduced_newton: true,
@@ -420,6 +448,7 @@ fn reduced_charge_growth_is_cubic_and_worker_exact() -> Result<()> {
                     err.to_bits(),
                     sim.stats.rejected,
                 ));
+                sim.recycle_step(step);
             }
             assert!(checked, "{method:?}, reduced={reduced_newton}");
             Ok(trace)
@@ -546,7 +575,7 @@ fn sparse_linear_charge_matches_full_stage_and_endpoint_bits() -> Result<()> {
         if !sparse {
             sim.scratch.linear_charge = Some((sim.circuit.topology.clone(), None));
         }
-        let mut trace = Vec::new();
+        let mut trace = Vec::with_capacity(6 * (3 + 4 * sim.x.len()));
         for _ in 0..6 {
             sim.scratch.endpoint.charge.fill(f64::NAN);
             let (step, _) = sim.step(1e-9)?;
@@ -564,6 +593,7 @@ fn sparse_linear_charge_matches_full_stage_and_endpoint_bits() -> Result<()> {
             ] {
                 trace.extend(values.iter().map(|x| x.to_bits()));
             }
+            sim.recycle_step(step);
         }
         if sparse {
             let plan = sim.scratch.linear_charge.unwrap().1.unwrap();
@@ -601,7 +631,7 @@ fn private_native_charge_survives_empty_linear_rows() -> Result<()> {
             ..Default::default()
         };
         let mut sim = Simulator::new(c.worker_clone()?, config, vec![], true)?;
-        let mut trace = Vec::new();
+        let mut trace = Vec::with_capacity(8 * 4);
         for _ in 0..8 {
             let (step, _) = sim.step(1e-6)?;
             let v = sim.x[p.0];
@@ -614,6 +644,7 @@ fn private_native_charge_survives_empty_linear_rows() -> Result<()> {
                 sim.stats.last_lte.to_bits(),
                 sim.trajectory_hash,
             ]);
+            sim.recycle_step(step);
         }
         Ok(trace)
     };
@@ -653,6 +684,7 @@ fn unit_growth_repeats_steps_and_coefficients() -> Result<()> {
             }
             // Feed the realised step back at exactly unit growth.
             sim.controller.next_h = actual;
+            sim.recycle_step(step);
         }
     }
     Ok(())
@@ -760,9 +792,10 @@ fn checkpoint_tags_are_distinct_and_ordered() -> Result<()> {
 
 #[test]
 fn replay_restart_and_worker_counts_match_every_stage() -> Result<()> {
+    let circuit = crate::parse_netlist("V1 in 0 SIN(0 1 1k)\nR1 in x 300\nC1 x 0 1u")?;
     let make = |osdi_workers| {
         Simulator::new(
-            crate::parse_netlist("V1 in 0 SIN(0 1 1k)\nR1 in x 300\nC1 x 0 1u")?,
+            circuit.worker_clone()?,
             Config {
                 step_ladder: true,
                 initial_step: 1.3e-4,
@@ -795,6 +828,7 @@ fn replay_restart_and_worker_counts_match_every_stage() -> Result<()> {
             ] {
                 bits.extend(row.iter().map(|v| v.to_bits()));
             }
+            sim.recycle_step(s);
         }
         Ok(bits)
     };
@@ -868,7 +902,7 @@ fn adaptive_lte_retry_lands_on_a_rung_and_replays_across_workers() -> Result<()>
                 ..Default::default()
             };
             let mut sim = Simulator::new(circuit.clone(), config, vec![], false)?;
-            let mut bits = Vec::new();
+            let mut bits = Vec::with_capacity(3 * 9);
             for i in 0..3 {
                 let s = sim.step(2.)?.0;
                 assert_eq!(s.method, method);
@@ -892,6 +926,7 @@ fn adaptive_lte_retry_lands_on_a_rung_and_replays_across_workers() -> Result<()>
                     sim.stats.lte_rejected,
                     sim.trajectory_hash,
                 ]);
+                sim.recycle_step(s);
             }
             Ok(bits)
         };
@@ -946,7 +981,7 @@ fn chord_and_step_ladder_are_bit_exact_across_scatter_batches() -> Result<()> {
             ..Default::default()
         };
         let mut sim = Simulator::new(circuit.worker_clone()?, config, vec![], true)?;
-        let mut trace = Vec::new();
+        let mut trace = Vec::with_capacity(8 * (6 + 5 * sim.x.len()));
         for _ in 0..8 {
             let s = sim.step(0.5e-9)?.0;
             trace.extend([
@@ -966,6 +1001,7 @@ fn chord_and_step_ladder_are_bit_exact_across_scatter_batches() -> Result<()> {
             ] {
                 trace.extend(row.iter().map(|v| v.to_bits()));
             }
+            sim.recycle_step(s);
         }
         let solves = sim.circuit.newton_timing().chord_solves;
         assert!(solves > 0);
@@ -974,6 +1010,47 @@ fn chord_and_step_ladder_are_bit_exact_across_scatter_batches() -> Result<()> {
     let serial = run(1)?;
     for workers in [2, 7, 20] {
         assert_eq!(run(workers)?, serial, "{workers} workers");
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_mesh_and_duplicate_knots_preserve_one_tick_replay() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+    for step_ladder_policy in [StepLadder::EighthOctave, StepLadder::Sqrt2] {
+        let cfg = Config {
+            step_ladder: true,
+            step_ladder_policy,
+            initial_step: 1.,
+            max_step: 1.,
+            ..Default::default()
+        };
+        let mut empty = Simulator::new(CircuitBuilder::new().build()?, cfg.clone(), vec![], true)?;
+        assert!(empty.step(1.)?.0.last.is_empty());
+        assert_eq!(empty.time, 1.);
+        let adjacent = 1_f64.next_up();
+        let mut b = CircuitBuilder::new();
+        let p = b.node("p");
+        b.voltage(
+            p,
+            GROUND,
+            Source::Pwl(vec![(0., 0.), (1., 0.), (1., 0.), (adjacent, 0.), (2., 0.)]),
+        );
+        let mut sim = Simulator::new(b.build()?, cfg, vec![], true)?;
+        assert_eq!(sim.step(2.)?.0.end, 1.);
+        let mark = sim.snapshot()?;
+        let retry = |s: &mut Simulator| -> Result<_> {
+            assert_eq!(s.step(adjacent)?.0.end, adjacent);
+            Ok((
+                s.trajectory_hash,
+                s.controller.next_h.to_bits(),
+                s.stats.rejected,
+            ))
+        };
+        let expected = retry(&mut sim)?;
+        sim.restore(&mark)?;
+        assert!(sim.step(1.).is_err());
+        assert_eq!(retry(&mut sim)?, expected);
     }
     Ok(())
 }
@@ -1060,7 +1137,7 @@ fn mx_defect_pause_and_probe_replay_at_one_and_twenty_workers() -> Result<()> {
         )
     };
     let trace = |sim: &mut Simulator, n| -> Result<_> {
-        let mut bits = Vec::new();
+        let mut bits = Vec::with_capacity(n * (4 + 4 * sim.x.len()));
         for _ in 0..n {
             let before = sim.tral_stats();
             let s = sim.step(512. * h)?.0;
@@ -1079,6 +1156,7 @@ fn mx_defect_pause_and_probe_replay_at_one_and_twenty_workers() -> Result<()> {
                     .chain(sim.accepted_qdot())
                     .map(|v| v.to_bits()),
             );
+            sim.recycle_step(s);
         }
         Ok(bits)
     };
@@ -1090,9 +1168,9 @@ fn mx_defect_pause_and_probe_replay_at_one_and_twenty_workers() -> Result<()> {
         // Compare device work on switching edges after the one-time
         // history repair. Wall time varies with the worker scheduler.
         let edge_work = |mut sim: Simulator| -> Result<_> {
-            trace(&mut sim, 8)?;
+            sim.advance(8. * h)?;
             let before = sim.tral_stats();
-            trace(&mut sim, 4)?;
+            sim.advance(12. * h)?;
             let after = sim.tral_stats();
             assert_eq!(after.latent_hits, before.latent_hits);
             assert_eq!(after.defect_wakes, before.defect_wakes);
@@ -1293,18 +1371,20 @@ fn sqrt2_ladder_hits_breaks_and_does_not_chatter() -> Result<()> {
             b.capacitor(a, GROUND, 1000.);
             let mut sim = Simulator::new(b.build()?, config.clone(), vec![], true)?;
             let mut keys = std::collections::BTreeSet::new();
-            let mut landed = Vec::new();
+            let mut landed = 0;
             while sim.time < 256. {
                 let step = sim.step(256.)?.0;
                 let h = step.end - step.start;
+                assert!(h > 0.);
                 keys.insert((2. / (GAMMA * h)).to_bits());
-                if knots.contains(&step.end) {
-                    landed.push(step.end);
+                if knots.get(landed) == Some(&step.end) {
+                    landed += 1;
                 }
                 assert!(sim.stats.last_lte <= 1.);
                 assert!(sim.stats.accepted < 200);
+                sim.recycle_step(step);
             }
-            assert_eq!(landed, knots);
+            assert_eq!(landed, knots.len());
             assert!(keys.len() <= 24, "{} distinct coefficients", keys.len());
         }
     }
@@ -1379,8 +1459,11 @@ fn sqrt2_linear_rc_transient_reduces_sparse_factors() -> Result<()> {
             // SpiceTrap uses the existing 0.9 safety factor in its
             // acceptance boundary. Compare every LTE estimate as well.
             assert!(sim.stats.last_lte <= 1. / 0.9_f64.powi(2));
-            trace.extend([step.end.to_bits(), sim.stats.last_lte.to_bits()]);
-            trace.extend(step.last.iter().map(|x| x.to_bits()));
+            if step_ladder {
+                trace.extend([step.end.to_bits(), sim.stats.last_lte.to_bits()]);
+                trace.extend(step.last.iter().map(|x| x.to_bits()));
+            }
+            sim.recycle_step(step);
         }
         Ok((
             trace,

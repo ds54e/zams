@@ -650,25 +650,32 @@ pub(super) fn run(cmd: &str, args: Vec<String>) -> Result<()> {
             Some("sampled") => NoiseReadout::Sampled,
             _ => return Err("PNoise readout must be average or sampled".into()),
         };
-        let use_models = noise::use_model_noise(&sim.circuit, flicker);
-        let mut models = if use_models {
-            Vec::new()
+        let devices = if noise::use_model_noise(&sim.circuit, flicker) {
+            None
         } else {
-            noise::load(&deck, &mut sim.circuit, typed_noise)?
+            Some(noise::load(&deck, &mut sim.circuit, typed_noise)?)
         };
         table.columns(["frequency_hz", "output_psd"].map(String::from))?;
-        for hz in noise_grid(&deck, &flags)? {
-            let psd = if use_models {
-                orbit.model_noise(hz, output, readout, flicker)?
-            } else {
-                orbit.pnoise(hz, output, readout, |t, x| {
-                    noise::at(&mut models, &sim.circuit, t, x)
-                })?
-            };
+        let grid = noise_grid(&deck, &flags)?;
+        let mut row = |hz: f64, psd: f64| {
             if flicker {
                 table.row_fmt(format_args!("{hz},{psd}"));
             } else {
                 table.row_fmt(format_args!("{hz:.15e},{psd:.15e}"));
+            }
+        };
+        if let Some(mut devices) = devices {
+            // The white-noise callback reuses mutable device state in grid order.
+            for hz in grid {
+                let psd = orbit.pnoise(hz, output, readout, |t, x| {
+                    noise::at(&mut devices, &sim.circuit, t, x)
+                })?;
+                row(hz, psd);
+            }
+        } else {
+            let spectrum = orbit.model_noise_sweep(&grid, output, readout, flicker)?;
+            for (hz, psd) in grid.into_iter().zip(spectrum) {
+                row(hz, psd);
             }
         }
     }

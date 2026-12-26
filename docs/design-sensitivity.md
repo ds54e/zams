@@ -17,7 +17,10 @@ prints `pre-layout: parasitics extracted from old geometry` on stderr.
 This includes overrides outside the `--design` list. The extracted RC
 network stays fixed as parameters change.
 
-* DC is the default. Use `--analysis ac --start 1meg` for magnitude.
+* DC is the default. For AC magnitude at 1 MHz, use
+  `zams sens amp.sp --design width --analysis ac --source Vin --start 1meg --probe 'v(out)'`.
+  AC design sensitivity accepts `--source` but uses all the deck's AC phasors.
+  To isolate `Vin`, set `AC 1` on that source and omit AC drive on the others.
 * Use `--analysis stb --probe 'ugbw;pm'` with a .stb sweep for unity gain in
   Hz and phase margin in degrees, including crossing movement.
 * Use `--analysis noise --start 1meg --source Vin` for one output PSD. Set `--probe 'v(out)'` or use the output from the deck’s `.noise` card.

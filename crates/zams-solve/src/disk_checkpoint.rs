@@ -40,6 +40,21 @@ fn check_image_size(size: usize, limit: usize) -> Result<()> {
     Ok(())
 }
 
+// Delta, turn counters and idle rows often contain long runs of zeroes.
+// Each zero byte in FNV-1a only multiplies by the prime, modulo 2^64.
+fn image_hash(mut hash: u64, bytes: &[u8]) -> u64 {
+    const ZERO_BLOCK: u64 = 0x100000001b3_u64.wrapping_pow(32);
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    for block in blocks {
+        hash = if *block == [0; 32] {
+            hash.wrapping_mul(ZERO_BLOCK)
+        } else {
+            fnv1a(hash, block)
+        };
+    }
+    fnv1a(hash, tail)
+}
+
 impl Encoder {
     fn sample(&mut self, s: &ChargeSample) {
         self.float(s.time);
@@ -47,16 +62,30 @@ impl Encoder {
         self.floats(&s.q);
     }
 
-    fn write_image(mut self, mut out: impl Write, context: &[u8], limit: usize) -> Result<()> {
-        self.word(context.len() as u64);
-        // Include the checksum before copying a potentially large caller context.
-        let size = self.0.len().saturating_add(context.len()).saturating_add(8);
+    fn finish_image(
+        mut self,
+        boundary: Option<&[u8]>,
+        context: &[u8],
+        limit: usize,
+        (hashed, hash): (usize, u64),
+    ) -> Result<Vec<u8>> {
+        // A typed event boundary is the first blob inside the caller context.
+        // Check the entire image before copying either part into the buffer.
+        let len = context
+            .len()
+            .saturating_add(boundary.map_or(0, |b| 8 + b.len()));
+        let size = self.0.len().saturating_add(len).saturating_add(16);
         check_image_size(size, limit)?;
+        self.0
+            .try_reserve_exact(size - self.0.len())
+            .map_err(|_| invalid())?;
+        self.word(len as u64);
+        if let Some(boundary) = boundary {
+            self.blob(boundary);
+        }
         self.0.extend_from_slice(context);
-        self.word(fnv1a(FNV_OFFSET, &self.0));
-        out.write_all(&self.0)
-            .and_then(|_| out.flush())
-            .map_err(|e| error(format!("writing analog checkpoint: {e}")))
+        self.word(image_hash(hash, &self.0[hashed..]));
+        Ok(self.0)
     }
 }
 impl Decoder<'_> {
@@ -100,34 +129,52 @@ impl Simulator {
     /// in the same checksummed image as the numerical state.
     pub fn save_analog_with_context(&self, out: impl Write, context: &[u8]) -> Result<()> {
         let (cp, tral) = self.disk_template()?;
-        if self.circuit.event_bindings.is_empty() {
-            return self.write_disk(out, context, &cp, tral.as_ref());
-        }
-        let mut boundary = Encoder(Vec::new());
-        cp.encode_boundary(&mut boundary, &[])?;
-        let mut encoded = Encoder(Vec::new());
-        encoded.blob(&boundary.0);
-        encoded.0.extend(context);
-        self.write_disk(out, &encoded.0, &cp, tral.as_ref())
+        self.write_disk(out, context, &cp, tral.as_ref())
     }
 
     pub(crate) fn save_bridge_group(&self) -> Result<Vec<u8>> {
         let (cp, tral) = self.capture_checkpoint(&[])?;
         let mut context = Encoder(Vec::new());
         cp.encode_boundary(&mut context, self.circuit.norton_ports())?;
-        let mut bytes = Vec::new();
-        self.write_disk(&mut bytes, &context.0, &cp, tral.as_ref())?;
-        Ok(bytes)
+        self.encode_disk(None, &context.0, &cp, tral.as_ref())
     }
 
     fn write_disk(
         &self,
-        out: impl Write,
+        mut out: impl Write,
         context: &[u8],
         cp: &PortableCheckpoint,
         tral: Option<&crate::TralImage>,
     ) -> Result<()> {
-        let mut w = Encoder(Self::ANALOG_CHECKPOINT_MAGIC.to_vec());
+        let mut boundary = Encoder(Vec::new());
+        let events = !self.circuit.event_bindings.is_empty();
+        if events {
+            cp.encode_boundary(&mut boundary, &[])?;
+        }
+        let image = self.encode_disk(events.then_some(boundary.0.as_slice()), context, cp, tral)?;
+        out.write_all(&image)
+            .and_then(|_| out.flush())
+            .map_err(|e| error(format!("writing analog checkpoint: {e}")))
+    }
+
+    fn encode_disk(
+        &self,
+        boundary: Option<&[u8]>,
+        context: &[u8],
+        cp: &PortableCheckpoint,
+        tral: Option<&crate::TralImage>,
+    ) -> Result<Vec<u8>> {
+        let limit = self.disk_image_limit(cp);
+        // The live stencil is a good estimate even when only partly populated.
+        // Never reserve the delay or caller budgets from the image limit.
+        let capacity = cp
+            .size_bytes()
+            .saturating_add(cp.limiter_states.as_deref().map_or(0, size_of_val));
+        let mut w = Encoder(Vec::new());
+        w.0.try_reserve_exact(capacity.min(limit))
+            .map_err(|_| invalid())?;
+        w.0.extend_from_slice(Self::ANALOG_CHECKPOINT_MAGIC);
+        let mut prefix = (0, FNV_OFFSET);
         for v in [
             cp.layout_hash,
             cp.static_params_hash,
@@ -204,9 +251,7 @@ impl Simulator {
             w.word(c.ladder_dwell.into());
         }
         w.floats(&c.delta);
-        for &a in c.alternating.iter() {
-            w.word(a as u64);
-        }
+        w.0.extend(c.alternating.iter().flat_map(|&a| (a as u64).to_le_bytes()));
         w.word(c.damp as u64);
         w.flag(c.previous.is_some());
         if let Some(s) = &c.previous {
@@ -255,7 +300,8 @@ impl Simulator {
                 w.0.extend(ADAPTER_BYPASS);
                 w.blob(&section);
                 // Bind the bank to this exact prefix, including OSDILIM1.
-                w.word(fnv1a(FNV_OFFSET, &w.0));
+                prefix = (w.0.len(), image_hash(FNV_OFFSET, &w.0));
+                w.word(prefix.1);
             }
         }
         if self
@@ -305,7 +351,7 @@ impl Simulator {
             w.0.extend_from_slice(UIC_START);
             w.flag(cp.uic_start);
         }
-        w.write_image(out, context, self.disk_image_limit(cp))
+        w.finish_image(boundary, context, limit, prefix)
     }
 
     fn historical_disk_circuit(
@@ -386,19 +432,19 @@ impl Simulator {
         input: impl Read,
     ) -> Result<(Self, Vec<u8>)> {
         let mut sim = Self::initialize(circuit, config, vec![], dc, false)?;
-        let context = sim.read_analog(input, Restore::Fresh)?;
+        let context = sim.read_analog(input, Restore::Fresh, true)?;
         Ok((sim, context))
     }
 
     /// Verify the checksum, topology, parameters, integration settings and
     /// array dimensions before replacing the destination's accepted state.
     pub fn restart_analog(&mut self, input: impl Read) -> Result<()> {
-        self.restart_analog_with_context(input).map(drop)
+        self.read_analog(input, Restore::Prepared, false).map(drop)
     }
 
     /// Restore the solver and return the caller-owned part of the verified image.
     pub fn restart_analog_with_context(&mut self, input: impl Read) -> Result<Vec<u8>> {
-        self.read_analog(input, Restore::Prepared)
+        self.read_analog(input, Restore::Prepared, true)
     }
 
     fn disk_image_limit(&self, cp: &PortableCheckpoint) -> usize {
@@ -437,37 +483,79 @@ impl Simulator {
         })
     }
 
-    fn read_image(input: impl Read, limit: usize) -> Result<Vec<u8>> {
+    fn read_image(mut input: impl Read, limit: usize, hint: usize) -> Result<Vec<u8>> {
         let read_error = |e| error(format!("reading analog checkpoint: {e}"));
-        // Read one byte past the budget to distinguish EOF at the limit
-        // from an oversized stream with a valid prefix.
-        let mut input = input.take(limit as u64 + 1);
-        let mut bytes = vec![0; Self::ANALOG_CHECKPOINT_MAGIC.len()];
-        input.read_exact(&mut bytes).map_err(|e| match e.kind() {
+        let mut magic = [0; Self::ANALOG_CHECKPOINT_MAGIC.len()];
+        input.read_exact(&mut magic).map_err(|e| match e.kind() {
             ErrorKind::UnexpectedEof => invalid(),
             _ => read_error(e),
         })?;
-        Self::disk_payload(&bytes)?;
-        input.read_to_end(&mut bytes).map_err(read_error)?;
-        check_image_size(bytes.len(), limit)?;
-        Ok(bytes)
+        Self::disk_payload(&magic)?;
+        check_image_size(magic.len(), limit)?;
+        // Grow from trusted simulator dimensions, never a length on disk.
+        // Bound each reservation, including the one-byte probe past the limit.
+        let ceiling = limit.saturating_add(1);
+        let mut target = hint.max(4096).min(ceiling);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(target).map_err(|_| invalid())?;
+        bytes.extend_from_slice(&magic);
+        loop {
+            let extra = target - bytes.len();
+            let read = input
+                .by_ref()
+                .take(extra as u64)
+                .read_to_end(&mut bytes)
+                .map_err(read_error)?;
+            check_image_size(bytes.len(), limit)?;
+            if read < extra {
+                return Ok(bytes);
+            }
+            target = target.saturating_mul(2).min(ceiling);
+            bytes
+                .try_reserve_exact(target - bytes.len())
+                .map_err(|_| invalid())?;
+        }
     }
 
-    fn read_analog(&mut self, input: impl Read, restore: Restore) -> Result<Vec<u8>> {
+    fn read_analog(
+        &mut self,
+        input: impl Read,
+        restore: Restore,
+        keep_context: bool,
+    ) -> Result<Vec<u8>> {
         let (cp, _) = self.disk_template()?;
-        let bytes = Self::read_image(input, self.disk_image_limit(&cp))?;
+        let bytes = Self::read_image(input, self.disk_image_limit(&cp), cp.size_bytes())?;
+        self.restore_analog(&bytes, restore, cp, keep_context)
+    }
+
+    fn restore_analog(
+        &mut self,
+        bytes: &[u8],
+        restore: Restore,
+        cp: PortableCheckpoint,
+        keep_context: bool,
+    ) -> Result<Vec<u8>> {
         let events = !self.circuit.event_bindings.is_empty();
-        self.read_disk(&bytes, restore, cp, |cp, context| {
+        self.read_disk(bytes, restore, cp, |cp, context| {
             let mut reader = Decoder(context);
             if events {
                 cp.decode_boundary(reader.blob()?, &[], &mut Decoder(&[]))?;
             }
-            Ok(reader.0.to_vec())
+            let mut result = Vec::new();
+            if keep_context {
+                result
+                    .try_reserve_exact(reader.0.len())
+                    .map_err(|_| invalid())?;
+                result.extend_from_slice(reader.0);
+            }
+            Ok(result)
         })
     }
 
     pub(crate) fn restart_verified_prefix(&mut self, bytes: &[u8]) -> Result<()> {
-        self.read_analog(bytes, Restore::VerifiedPrefix).map(drop)
+        let (cp, _) = self.disk_template()?;
+        self.restore_analog(bytes, Restore::VerifiedPrefix, cp, false)
+            .map(drop)
     }
 
     pub(crate) fn restore_bridge_group(&mut self, bytes: &[u8], ramps: &mut Decoder) -> Result<()> {
@@ -485,9 +573,10 @@ impl Simulator {
         mut cp: PortableCheckpoint,
         context: impl FnOnce(&mut PortableCheckpoint, &[u8]) -> Result<T>,
     ) -> Result<T> {
+        check_image_size(bytes.len(), self.disk_image_limit(&cp))?;
         let (body, tail) = bytes.split_last_chunk::<8>().ok_or_else(invalid)?;
         let payload = Self::disk_payload(body)?;
-        if *tail != fnv1a(FNV_OFFSET, body).to_le_bytes() {
+        if *tail != image_hash(FNV_OFFSET, body).to_le_bytes() {
             return Err(invalid());
         }
         let mut r = Decoder(payload);
@@ -591,10 +680,11 @@ impl Simulator {
             };
         }
         c.delta = r.finite_floats(n)?;
-        if n > r.0.len() / 8 {
-            return Err(invalid());
-        }
-        c.alternating = (0..n).map(|_| r.size()).collect::<Result<_>>()?;
+        c.alternating = r
+            .words(n)?
+            .iter()
+            .map(|&word| usize::try_from(u64::from_le_bytes(word)).unwrap_or(usize::MAX))
+            .collect();
         c.damp = r.size()?;
         if c.governor().0 > DefectGovernor::MAX_STATE {
             return Err(invalid());
@@ -619,6 +709,11 @@ impl Simulator {
             s.on = r.flag()?;
         }
         let count = r.count(40)?;
+        // Nine stats words and the context length must follow the probes.
+        // count() already bounded count * 40 by the remaining span.
+        if r.0.len() - count * 40 < 10 * 8 {
+            return Err(invalid());
+        }
         let mut probes = Vec::new();
         probes.try_reserve_exact(count).map_err(|_| invalid())?;
         for _ in 0..count {
@@ -676,8 +771,7 @@ impl Simulator {
             if r.word()? != LINE_HISTORY {
                 return Err(invalid());
             }
-            let len = r.size()?;
-            let mut section = Decoder(r.0.split_off(..len).ok_or_else(invalid)?);
+            let mut section = Decoder(r.blob()?);
             circuit.decode_line_history(&mut section, cp.time)?;
             if !section.0.is_empty() {
                 return Err(invalid());
@@ -693,7 +787,7 @@ impl Simulator {
             r.0 = rest;
             let section = r.blob()?;
             let prefix = &body[..body.len() - r.0.len()];
-            if cp.limiter_states.is_none() || r.word()? != fnv1a(FNV_OFFSET, prefix) {
+            if cp.limiter_states.is_none() || r.word()? != image_hash(FNV_OFFSET, prefix) {
                 return Err(invalid());
             }
             Some(section)
@@ -789,6 +883,11 @@ impl Simulator {
         }
         let result = context(&mut cp, r.0)?;
         let state = cp.checked_state(&circuit, &self.guards, tral)?;
+        // checked_state consumes valid modal padding markers. A live Trap
+        // counter can only be 0 or 1 and must be safe to increment.
+        if state.controller.alternating.iter().any(|&turns| turns > 1) {
+            return Err(invalid());
+        }
         let replay = circuit.replay_probe_biases(cp.time, self.config.condense, &biases)?;
         let native = cp
             .limiter_states
@@ -843,6 +942,22 @@ mod tests {
         let mut bytes = Vec::new();
         sim.save_analog(&mut bytes)?;
         Ok(bytes)
+    }
+
+    #[test]
+    fn image_hash_matches_scalar_fnv_across_zero_blocks_and_splits() {
+        let mut bytes = [0; 193];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            if !(23..133).contains(&i) {
+                *b = (i * 197) as u8;
+            }
+        }
+        let expected = fnv1a(FNV_OFFSET, &bytes);
+        for split in 0..=bytes.len() {
+            let prefix = image_hash(FNV_OFFSET, &bytes[..split]);
+            assert_eq!(prefix, fnv1a(FNV_OFFSET, &bytes[..split]));
+            assert_eq!(image_hash(prefix, &bytes[split..]), expected);
+        }
     }
 
     #[test]
@@ -1008,17 +1123,16 @@ mod tests {
         let limit = image.len();
         // Strip the empty context length and checksum to test the writer at a small limit.
         let prefix = || Encoder(image[..limit - 16].to_vec());
-        let mut out = Vec::new();
-        prefix().write_image(&mut out, &[], limit)?;
+        let out = prefix().finish_image(None, &[], limit, (0, FNV_OFFSET))?;
         assert_eq!(out, image);
 
-        out.clear();
-        let err = prefix().write_image(&mut out, &[1], limit).unwrap_err();
-        assert!(out.is_empty());
+        let err = prefix()
+            .finish_image(None, &[1], limit, (0, FNV_OFFSET))
+            .unwrap_err();
         assert!(err.to_string().contains(&format!("{} bytes", limit + 1)));
         assert!(err.to_string().contains(&format!("{limit} bytes")));
         image.push(1);
-        assert_eq!(Simulator::read_image(&image[..], limit), Err(err));
+        assert_eq!(Simulator::read_image(&image[..], limit, 0), Err(err));
         Ok(())
     }
 
@@ -1026,17 +1140,24 @@ mod tests {
     fn bounded_image_reader_checks_header_and_consumes_only_one_excess_byte() -> Result<()> {
         let sim = gear()?;
         let image = save(&sim)?;
-        assert_eq!(Simulator::read_image(&image[..], image.len())?, image);
+        assert_eq!(Simulator::read_image(&image[..], image.len(), 0)?, image);
         let mut long = std::io::Cursor::new(&image);
-        let err = Simulator::read_image(&mut long, 64).unwrap_err();
+        let err = Simulator::read_image(&mut long, 64, 0).unwrap_err();
         assert!(err.to_string().contains("image-size limit"), "{err}");
         assert_eq!(long.position(), 65);
         let mut wrong = std::io::Cursor::new([0; 128]);
-        assert!(Simulator::read_image(&mut wrong, 64).is_err());
+        assert!(Simulator::read_image(&mut wrong, 64, 0).is_err());
         assert_eq!(
             wrong.position(),
             Simulator::ANALOG_CHECKPOINT_MAGIC.len() as u64
         );
+        // Grow past several reservations and stop exactly at the budget.
+        let mut large = image;
+        large.resize(17_000, 0);
+        assert_eq!(Simulator::read_image(&large[..], large.len(), 0)?, large);
+        let mut stream = &large[..];
+        assert!(Simulator::read_image(&mut stream, 16_384, 0).is_err());
+        assert_eq!(stream.len(), large.len() - 16_385);
         Ok(())
     }
 }

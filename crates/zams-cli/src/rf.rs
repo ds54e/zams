@@ -16,6 +16,29 @@ pub struct Port {
     pub dc: f64,
 }
 
+impl Port {
+    fn check_reference(&self) -> Result<()> {
+        // The Norton source must retain a nonzero open-circuit bias.
+        let current = self.dc / self.z0;
+        if !self.z0.is_finite()
+            || self.z0 <= 0.
+            || !self.z0.recip().is_finite()
+            || !current.is_finite()
+            || (self.dc != 0. && current == 0.)
+        {
+            return Err(located_at(
+                self.origin.as_ref(),
+                format!(
+                    "{}: invalid RF reference impedance or DC voltage",
+                    self.name
+                ),
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
 pub fn flicker_switch(s: &str) -> Result<bool> {
     match s.to_ascii_lowercase().as_str() {
         "yes" | "1" | "on" => Ok(true),
@@ -51,6 +74,12 @@ pub fn carrier_grid(fund: f64, harmonics: f64) -> Result<(f64, usize)> {
     let k = positive_integer(harmonics)?;
     if !fund.is_finite() || fund <= 0. || k > 31 {
         return Err("HB requires a finite positive fundamental and 1 through 31 harmonics".into());
+    }
+    if !fund.recip().is_finite() {
+        return Err("HB fundamental period overflows".into());
+    }
+    if !(std::f64::consts::TAU * fund * k as f64).is_finite() {
+        return Err("HB harmonic angular frequency overflows".into());
     }
     Ok((fund, k))
 }
@@ -149,17 +178,7 @@ impl Deck {
                 .into());
             }
             // Validate the card before an RF sweep replaces either termination.
-            if !port.z0.is_finite()
-                || port.z0 <= 0.
-                || !port.z0.recip().is_finite()
-                || !(port.dc / port.z0).is_finite()
-            {
-                return Err(invalid(format!(
-                    "{}: invalid RF reference impedance or DC voltage",
-                    port.name
-                ))
-                .into());
-            }
+            port.check_reference()?;
             if !names.insert(port.name.as_str()) {
                 return Err(invalid(format!("duplicate RF port {}", port.name)).into());
             }
@@ -209,6 +228,8 @@ impl Deck {
 
     pub fn stamp(&self, builder: &mut CircuitBuilder) -> Result<()> {
         for (i, port) in self.ports.iter().enumerate() {
+            // --rs and --rl may have replaced the card impedance.
+            port.check_reference()?;
             let [p, n] = port.pins.each_ref().map(|n| builder.node(n));
             if self.load_pull && i == 1 || self.oscillator_load == Some(i) {
                 if port.dc != 0. {
@@ -256,6 +277,10 @@ pub(crate) fn check_frequencies(start: f64, stop: f64, explicit: &[f64]) -> Resu
     for hz in [start, stop].into_iter().chain(explicit.iter().copied()) {
         if hz <= 0. || !hz.is_finite() {
             return Err(format!("expected positive finite frequencies, got {hz} Hz").into());
+        }
+        // Overrides and explicit grids bypass AcSweep's normal-frequency check.
+        if hz.is_subnormal() {
+            return Err(format!("subnormal frequency {hz:e} Hz").into());
         }
         if !(std::f64::consts::TAU * hz).is_finite() {
             return Err(format!("angular frequency overflows at {hz:e} Hz").into());
@@ -490,16 +515,40 @@ pub fn port_parameter(key: &str) -> String {
 
 pub fn spice_port_fields<'a>(name: &'a str, args: &'a str) -> Result<SpicePort<'a>> {
     let t = crate::front::comma_fields(args)?;
+    // Both tokenizers discard empty fields. Check the original terminal
+    // separators without interpreting commas in parameter expressions.
+    let missing = || format!("{name} requires two port terminals");
     let (pins, fields) = match t.as_slice() {
         [group, fields @ ..] if group.starts_with('(') && group.ends_with(')') => {
+            if group[1..group.len() - 1]
+                .split(',')
+                .any(|s| s.trim().is_empty())
+            {
+                return Err(missing().into());
+            }
             let mut pins = crate::front::terminal_fields(group);
             let (Some(p), Some(n), None) = (pins.next(), pins.next(), pins.next()) else {
-                return Err(format!("{name} requires two port terminals").into());
+                return Err(missing().into());
             };
             ([p, n], fields)
         }
-        [p, n, fields @ ..] if !p.starts_with('(') && !n.starts_with('(') => ([*p, *n], fields),
-        _ => return Err(format!("{name} requires two port terminals").into()),
+        [p, n, fields @ ..] if !p.starts_with('(') && !n.starts_with('(') => {
+            let rest = args
+                .trim_start()
+                .strip_prefix(*p)
+                .ok_or_else(missing)?
+                .trim_start();
+            if !rest
+                .strip_prefix(',')
+                .unwrap_or(rest)
+                .trim_start()
+                .starts_with(*n)
+            {
+                return Err(missing().into());
+            }
+            ([*p, *n], fields)
+        }
+        _ => return Err(missing().into()),
     };
     if pins.iter().any(|pin| pin.contains('=')) || fields.first() == Some(&"=") {
         return Err(format!("{name} requires two port terminals before parameters").into());

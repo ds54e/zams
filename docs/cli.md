@@ -10,7 +10,7 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.41.0
+  tag=v0.42.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -26,10 +26,10 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
 
 If needed, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or use the full binary path.
 
-- On Windows (`x86_64`), get `zams-v0.41.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.41.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
+- On Windows (`x86_64`), get `zams-v0.42.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.42.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
 - On Apple silicon, verify `zams-<tag>-macos-aarch64.tar.gz` (CLI only) against `SHA256SUMS` with `shasum -a 256` before extracting `zams`.
-- Build from source with `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
-- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.41.0`.
+- Build from source with `git clone --branch v0.42.0 https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
+- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.42.0`.
 
 ## Do this first
 
@@ -41,9 +41,11 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.41.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out`, `--plot-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check [CLI help](cli-help.txt) and nested help (`zams mismatch dc --help`).
+Expect `zams 0.42.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check [CLI help](cli-help.txt) and nested help (`zams mismatch dc --help`).
 
-`sim --threads` takes 1–256 (default 1) or `auto` (up to 8 CPUs). `--profile` shows `sim threads=N`.
+`zams <deck>` and `zams sim` default to `--threads 1`. A bare deck accepts 1–20 workers. `sim` accepts 1–256 or `auto` (up to 8 CPUs). Use `--profile` to see `sim threads=N`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. Check each command’s help for limits.
+
+Single-analysis commands accept a positive integer in an ngspice `.control` line such as `set num_threads=4` and keep the CLI worker budget. Batch execution applies the setting up to the available CPU count.
 
 `zams sim --step-ladder sqrt2` uses two levels per octave and advances after three consecutive accepted steps with normalized error ≤0.28. Error checks and breakpoints still apply. Fixed linear circuits (including RLC networks and controlled or floating voltage sources) can reuse sparse LU for identical integration coefficients. Keep the policy on restart. The default follows `--reduced-newton`. Use `--step-ladder on` for eight levels per octave.
 
@@ -67,21 +69,26 @@ Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote pr
 
 See the [current CLI and JSON reference](contract-v1.md) and [agent JSON contracts](schemas.md) for `zams wave summary FILE.zwf --json` and `zams why DECK --live --json`.
 
+For [AC design gradients](design-sensitivity.md), `sens --design` accepts `--analysis ac --source Vin`. The deck's AC phasors still determine the excitation. For waveform comparisons across corners, `zams study --help` lists the required `equiv --pvt` tolerances.
+
 ## Presets and accuracy
+
+For `sim`, the explicit presets run from tightest to loosest accuracy settings (`cx > ax > mx`). Use `cx` as the reference when qualifying a faster preset. Transient device latency (TRAL) can reuse earlier device evaluations.
 
 | Transient preset | Defaults | Use |
 | --- | --- | --- |
-| `--preset cx` | Reference settings, TRAL off | Establish a baseline |
-| `--preset ax` | Parallel device folding, floating capacitor pruning, reduced Newton, TRAL off | Compare with cx at identical inputs |
-| `--preset mx` | Also SpiceTrap, liberal error control, reltol floor 2.5e-4, TICER reduction at 10 GHz | Recheck crossings and peaks against cx |
+| `--preset cx` | Prune unobserved floating capacitor stubs. TRAL and reduced Newton off | Establish a reference trajectory |
+| `--preset ax` | Also fold parallel devices and use reduced Newton. TRAL off | Check timing at the deck tolerances |
+| `--preset mx` | Add SpiceTrap, liberal LTE, a `2.5e-4` reltol floor, 10 GHz TICER and certified TRAL where supported | Screen functionality, then verify critical edges with `ax` or `cx` |
+| Omitted (default) | Keep the deck topology and tolerances. Reduced Newton off, TRAL on where supported | Run the deck without preset optimizations |
 
-Omitting `--preset` enables transient device latency (TRAL) where supported. With adaptive reduced Newton and no noise, mx scales the step ceiling by six. At each sweep point, mx enables certified TRAL where supported, including on planar BSIM4. It leaves TRAL off when the native bypass handles SKY130 or mixed OSDI devices. The mx chord depth is 2 with `bsim4_ecl` devices and 1 otherwise. Explicit flags take precedence.
+With adaptive reduced Newton and no noise, `mx` scales the step ceiling by six. It supports certified TRAL on planar BSIM4 and leaves TRAL off when the native bypass handles SKY130 or mixed OSDI devices. Its chord depth is 2 with `bsim4_ecl` devices and 1 otherwise. Explicit flags take precedence.
 
 For exploratory cx/ax runs `--accuracy fast` supplies `chgtol=1e-14` and `trtol=7` where the deck omits them. See [charge tolerance](limits.md#transient-charge-tolerance).
 
 `--reduced-newton` defaults to off with cx and on with ax and mx. With `auto`, the solver enables it if it can eliminate at least 2048 passive rows, at most a quarter of all rows remain, and every passive component fits the limits below. The decision is made once per sweep point and also sets the default for `--step-ladder`. In mx, `auto` skips capacitor lumping. The solver keeps passive components with more than 256 boundary terminals in the sparse system. For each remaining component, it estimates the cost of the dense boundary correction and three passes over the interior per boundary column. If any estimate exceeds 32 MiB, the solver skips reduced Newton and uses the full system. Reduced-Newton checkpoints and prefix-cache entries include this policy in their keys. Regenerate older reduced-Newton checkpoints before restarting with this version.
 
-For eligible unobserved passive RC blocks, `mx` can evolve a certified block Lanczos model in modal coordinates. A probe on an interior node keeps that block in physical coordinates. Select probes before starting the transient and keep them consistent on restart. Recheck critical edges with `ax`. See the [five-conversion comparison](benchmarks.md#v0410-sky130-11-bit-sar-adc).
+For eligible unobserved passive RC blocks, `mx` can evolve a certified block Lanczos model in modal coordinates. A probe on an interior node keeps that block in physical coordinates. Select probes before starting the transient and keep them consistent on restart. Recheck critical edges with `ax`. See the [five-conversion comparison](benchmarks.md#v0420-sky130-11-bit-sar-adc).
 
 ## Parallel clock windows
 
@@ -113,7 +120,7 @@ files, for example `-o out.zwf -o out.json`. Stdout tables show up to 20 rows.
 
 ## Check manifest v2
 
-Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.41.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
+Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.42.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
 
 ```json
 {

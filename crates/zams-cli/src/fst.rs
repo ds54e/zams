@@ -67,6 +67,7 @@ impl Signal {
 
 pub struct Writer<W> {
     out: W,
+    write_failed: bool,
     scopes: u64,
     signals: Vec<Signal>,
     // Both buffers use the on-disk frame layout, indexed by Signal::offset.
@@ -103,6 +104,15 @@ impl<W: Write + Seek> Writer<W> {
         mut out: W,
         declarations: impl IntoIterator<Item = Decl<'a>>,
     ) -> Result<Self> {
+        // finish rewrites byte zero. A prefix or stale trailing blocks would
+        // make the directory and the actual value sections disagree.
+        let position = out.stream_position()?;
+        if position != 0 || out.seek(SeekFrom::End(0))? != 0 {
+            out.seek(SeekFrom::Start(position))?;
+            return Err(Error::other(
+                "FST requires an empty output stream at offset zero",
+            ));
+        }
         let mut hierarchy = Vec::new();
         let mut geometry = vec![0; 16]; // raw byte length and max handle
         let mut signals = Vec::new();
@@ -135,7 +145,11 @@ impl<W: Write + Seek> Writer<W> {
             let (kind, width, fill) = match kind {
                 Kind::Real => (Kind::Real, 8, 0),
                 Kind::Wire | Kind::Vector(1) => (Kind::Wire, 1, b'0'),
-                Kind::Vector(0 | u32::MAX) => return Err(Error::other("invalid FST vector width")),
+                // Even a single literal needs a prefix byte. The GTKWave
+                // reader uses signed 32-bit lengths for raw and LZ4 chains.
+                Kind::Vector(width) if width == 0 || width >= i32::MAX as u32 => {
+                    return Err(Error::other("invalid FST vector width"))
+                }
                 Kind::Vector(width) => (kind, width, b'x'),
             };
             let real = kind == Kind::Real;
@@ -150,6 +164,7 @@ impl<W: Write + Seek> Writer<W> {
                 index: 0,
                 chain: Vec::new(),
             });
+            frame.try_reserve(width as usize).map_err(Error::other)?;
             frame.resize(frame.len() + width as usize, fill);
         }
         if depth != 0 {
@@ -169,6 +184,7 @@ impl<W: Write + Seek> Writer<W> {
         block(&mut out, 3, &geometry)?; // FST_BL_GEOM
         Ok(Self {
             out,
+            write_failed: false,
             scopes,
             signals,
             held: frame.clone(),
@@ -187,9 +203,17 @@ impl<W: Write + Seek> Writer<W> {
         })
     }
 
+    fn check_write(&self) -> Result<()> {
+        if self.write_failed {
+            return Err(Error::other("previous FST block write failed"));
+        }
+        Ok(())
+    }
+
     /// Append a scalar-only sample in femtoseconds. Wire values 0, 1, 2, 3
     /// denote 0, 1, x, z. Use sparse changes for traces containing buses.
     pub fn row(&mut self, tick: u64, values: &[f64]) -> Result<()> {
+        self.check_write()?;
         if values.len() != self.signals.len() || tick < self.tick {
             return Err(Error::other("invalid FST row width or decreasing time"));
         }
@@ -212,6 +236,7 @@ impl<W: Write + Seek> Writer<W> {
     /// Advance a sparse trace, preserving the order of changes at the same fs.
     /// Sparse traces supply their own real anchors and cannot mix with row().
     pub fn time(&mut self, tick: u64) -> Result<()> {
+        self.check_write()?;
         if !self.pending.is_empty() || tick < self.end {
             return Err(Error::other("invalid sparse FST time"));
         }
@@ -382,7 +407,11 @@ impl<W: Write + Seek> Writer<W> {
         for word in [len, len, self.count] {
             body.extend(word.to_be_bytes());
         }
+        // Chains and times have been drained. Retrying after a short write
+        // would put a valid-looking header on an incomplete section.
+        self.write_failed = true;
         block(&mut self.out, 8, &body)?; // FST_BL_VCDATA_DYN_ALIAS2
+        self.write_failed = false;
         self.sections += 1;
         self.start = self.end;
         self.chain_bytes = 0;
@@ -391,6 +420,7 @@ impl<W: Write + Seek> Writer<W> {
     }
 
     pub fn finish(mut self) -> Result<()> {
+        self.check_write()?;
         if !self.pending.is_empty() {
             self.commit(None)?;
         } else if self.count == 0 {
@@ -409,6 +439,11 @@ impl<W: Write + Seek> Writer<W> {
         header.resize(HEADER - 9, 0); // version padding, empty date, Verilog, timezero
         self.out.rewind()?;
         block(&mut self.out, 0, &header)?; // FST_BL_HDR
+
+        // Append-only files can accept the seek yet append the header at EOF.
+        if self.out.stream_position()? != HEADER as u64 {
+            return Err(Error::other("FST header rewrite failed"));
+        }
         self.out.seek(SeekFrom::End(0))?;
         self.out.flush()
     }

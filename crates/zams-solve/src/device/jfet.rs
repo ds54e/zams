@@ -2,7 +2,7 @@
 //! external terminals. AREA scales geometry, M counts independent copies.
 use super::{DeviceEval, EvalFlags, EvalPoint, LocalStamp, NoiseCapability, PowerLaw, BOLTZMANN};
 use crate::{
-    detmath::{exp, log},
+    detmath::{exp, expm1, log, log1p},
     error, Node, Result,
 };
 
@@ -99,17 +99,20 @@ impl Jfet {
         if ![isat, beta, cubic, vto].iter().all(|v| v.is_finite()) {
             return Err(error("invalid JFET temperature scaling"));
         }
-        let mut nodes = nodes.to_vec();
-        let mut series = vec![];
-        for (i, r) in [(0, get("rd", 0.)), (2, get("rs", 0.))] {
+        let resistances = [(0, get("rd", 0.)), (2, get("rs", 0.))];
+        let count = resistances.iter().filter(|(_, r)| *r > 0.).count();
+        let mut series = Vec::with_capacity(count);
+        let mut pins = Vec::with_capacity(3 + count);
+        pins.extend(nodes);
+        for (i, r) in resistances {
             if r > 0. {
-                series.push((i, nodes.len(), area * m / r));
-                nodes.push(nodes[i]);
-                nodes[i] = private();
+                series.push((i, pins.len(), area * m / r));
+                pins.push(pins[i]);
+                pins[i] = private();
             }
         }
         Ok(Self {
-            nodes,
+            nodes: pins,
             series,
             sign: match card.model_type.as_str() {
                 "njf" => 1.,
@@ -137,17 +140,28 @@ impl Jfet {
 
     // Subtract the channel charge polynomials at the two ends. Above
     // pinch-off the downstream contribution and its derivative vanish.
+    #[inline]
     fn channel(&self, x: &[f64]) -> (f64, f64, f64) {
         let v = self.sign * (x[0] - x[2]);
         let u = self.sign * (x[1] - x[2]) - self.vto;
         let a = u.max(0.);
         let b = (u - v).max(0.);
         let delta = if a > 0. && b > 0. { v } else { a - b };
-        let shape = delta * (self.b * (a + b) + self.cubic * (a * a + a * b + b * b));
         let gain = self.beta * (1. + self.lambda * v.abs());
-        let gm = gain * delta * (2. * self.b + 3. * self.cubic * (a + b));
-        let gd = gain * b * (2. * self.b + 3. * self.cubic * b)
-            + self.beta * self.lambda * v.signum() * shape;
+        // Default square law. Keep the full expression when the quadratic
+        // factor can overflow, since zero times infinity produces NaN.
+        // The zero addend preserves the sign when both ends are -0.
+        let sum = a + b;
+        let (shape, gm, gd) = if self.b == 1. && sum <= 1e150 {
+            (delta * (sum + 0.), gain * delta * 2., gain * b * 2.)
+        } else {
+            (
+                delta * (self.b * sum + self.cubic * (a * a + a * b + b * b)),
+                gain * delta * (2. * self.b + 3. * self.cubic * sum),
+                gain * b * (2. * self.b + 3. * self.cubic * b),
+            )
+        };
+        let gd = gd + self.beta * self.lambda * v.signum() * shape;
         (gain * shape, gm, gd)
     }
     fn gate(&self, v: f64) -> (f64, f64) {
@@ -155,6 +169,8 @@ impl Jfet {
             let a = 3. * self.vt / (std::f64::consts::E * v);
             let d = self.isat * a * a * a;
             (-self.isat - d, 3. * d / v)
+        } else if v == 0. && self.isat > 0. {
+            (self.isat * v, self.isat / self.vt)
         } else {
             let (_, i, g) = super::diode_charge::diode_tangent_math::<true>(v, self.isat, self.vt);
             (i, g)
@@ -169,9 +185,24 @@ impl Jfet {
         if c == 0. {
             return (0., 0.);
         }
-        let (q, cap) =
-            super::depletion_curve_math::<true>(self.sign * volts, c, 0.5, self.pb, self.fc)
-                .at_bias;
+        self.junction_charge(self.sign * volts, c)
+    }
+
+    fn junction_charge(&self, v: f64, c: f64) -> (f64, f64) {
+        if v == 0. {
+            return (self.m * self.sign * (c * v), self.m * c);
+        }
+        // Specialize the common side of the junction knee at M = 1/2.
+        // Retain the general law's log1p, exp and expm1 rounding sequence.
+        if v <= self.fc * self.pb {
+            let z = 0.5 * log1p(-v / self.pb);
+            let cap = c * exp(-z);
+            let q = -c * (self.pb * (expm1(z) / 0.5));
+            if cap.is_normal() && q.is_normal() {
+                return (self.m * self.sign * q, self.m * cap);
+            }
+        }
+        let (q, cap) = super::depletion_curve_math::<true>(v, c, 0.5, self.pb, self.fc).at_bias;
         (self.m * self.sign * q, self.m * cap)
     }
 }
@@ -242,11 +273,12 @@ impl DeviceEval for Jfet {
     }
     fn white_noise_sources(&self, x: &[f64]) -> Result<Vec<(Node, Node, f64)>> {
         let k = 4. * BOLTZMANN * self.t;
-        let mut sources = vec![(
+        let mut sources = Vec::with_capacity(1 + self.series.len());
+        sources.push((
             self.nodes[0],
             self.nodes[2],
             k * self.m * (2. / 3.) * self.channel(x).1.abs(),
-        )];
+        ));
         for &(i, j, g) in &self.series {
             sources.push((self.nodes[i], self.nodes[j], k * g));
         }
@@ -291,30 +323,34 @@ impl DeviceEval for Jfet {
             s.jf[j * n + 1] += m * gm;
             s.jf[j * n + 2] -= m * (gd + gm);
         }
-        let pair = |f: &mut [f64], jac: &mut [f64], i: usize, j: usize, y: f64, g: f64| {
+        #[inline(always)]
+        fn pair(f: &mut [f64], jac: &mut [f64], n: usize, i: usize, j: usize, y: f64, g: f64) {
             f[i] += y;
             f[j] -= y;
             jac[i * n + i] += g;
             jac[j * n + j] += g;
             jac[i * n + j] -= g;
             jac[j * n + i] -= g;
-        };
-        for j in [0, 2] {
-            let v = p.x[1] - p.x[j];
-            let (i, g) = self.gate(self.sign * v);
+        }
+        for (j, c) in [(0, self.cgd), (2, self.cgs)] {
+            let v = self.sign * (p.x[1] - p.x[j]);
+            let (i, g) = self.gate(v);
             pair(
                 &mut s.f,
                 &mut s.jf,
+                n,
                 1,
                 j,
                 self.m * self.sign * i,
                 self.m * g,
             );
-            let (q, cap) = self.gate_charge(j, v);
-            pair(&mut s.q, &mut s.jq, 1, j, q, cap);
+            if c != 0. {
+                let (q, cap) = self.junction_charge(v, c);
+                pair(&mut s.q, &mut s.jq, n, 1, j, q, cap);
+            }
         }
         for &(i, j, g) in &self.series {
-            pair(&mut s.f, &mut s.jf, i, j, g * (p.x[i] - p.x[j]), g);
+            pair(&mut s.f, &mut s.jf, n, i, j, g * (p.x[i] - p.x[j]), g);
         }
         EvalFlags::default()
     }

@@ -174,7 +174,7 @@ impl Circuit {
     /// switches conservatively couple all their terminals in every state.
     /// This query uses topology alone and does not evaluate device laws.
     pub fn connected_components(&self, probes: &[Node]) -> Result<CircuitComponents> {
-        self.component_analysis(probes, |_| {})
+        self.component_analysis(probes, None)
     }
 
     /// Explain the same cuts as [Self::connected_components] for the same probes.
@@ -182,36 +182,36 @@ impl Circuit {
     /// their structural connections and are never candidates for a DC rail cut.
     pub fn island_report(&self, probes: &[Node]) -> Result<IslandReport> {
         let mut vetoes = Vec::new();
-        let topology = self.component_analysis(probes, |veto| vetoes.push(veto))?;
+        let topology = self.component_analysis(probes, Some(&mut |veto| vetoes.push(veto)))?;
         Ok(IslandReport { topology, vetoes })
     }
 
     fn component_analysis(
         &self,
         probes: &[Node],
-        veto: impl FnMut(BoundaryVeto),
+        veto: Option<&mut dyn FnMut(BoundaryVeto)>,
     ) -> Result<CircuitComponents> {
         let dim = self.core.init.len();
-        let dc_boundaries = self.dc_boundaries(probes, veto)?;
+        let dc_boundaries = self.find_boundaries(probes, veto)?;
         let mut boundary = vec![false; dim];
         for b in &dc_boundaries {
             boundary[b.rail.0] = true;
             boundary[b.branch.0] = true;
         }
         let mut sets = Components::new(dim);
-        self.visit_connections(|_, pins| {
+        self.visit_topology(|_, pins| {
             let mut local = pins
                 .iter()
                 .copied()
                 .filter(|&p| p != GROUND && !boundary[p.0]);
             if let Some(first) = local.next() {
                 for p in local {
-                    sets.join(first.0, p.0);
+                    sets.join_ordered(first.0, p.0);
                 }
             }
         });
         Ok(CircuitComponents {
-            components: sets.groups(&boundary),
+            components: sets.ordered_groups(&boundary),
             dc_boundaries,
         })
     }
@@ -221,24 +221,42 @@ impl Circuit {
         probes: &[Node],
         mut veto: impl FnMut(BoundaryVeto),
     ) -> Result<Vec<DcBoundary>> {
+        self.find_boundaries(probes, Some(&mut veto))
+    }
+
+    fn find_boundaries(
+        &self,
+        probes: &[Node],
+        mut veto: Option<&mut dyn FnMut(BoundaryVeto)>,
+    ) -> Result<Vec<DcBoundary>> {
         use BoundaryVetoReason::*;
         let core = &self.core;
         let dim = core.init.len();
+        if probes.iter().any(|&p| p != GROUND && p.0 >= dim) {
+            return Err(error("unknown component probe row"));
+        }
+        if core.kvl.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Most callers need only the cut. Build explanations on request.
+        let explain = veto.is_some();
+        let mut blocked = vec![false; dim];
         let mut protected = BTreeMap::<Node, Vec<BoundaryVetoReason>>::new();
-        let mut protect = |row, reason| {
+        let mut protect = |row: Node, reason| {
+            if row == GROUND {
+                return;
+            }
+            blocked[row.0] = true;
+            if !explain {
+                return;
+            }
             let reasons = protected.entry(row).or_default();
             if !reasons.contains(&reason) {
                 reasons.push(reason);
             }
         };
-        for &p in probes.iter().filter(|&&p| p != GROUND) {
-            if p.0 >= dim {
-                return Err(error("unknown component probe row"));
-            }
+        for &p in probes {
             protect(p, Probed(p));
-        }
-        if core.kvl.is_empty() {
-            return Ok(Vec::new());
         }
         for &p in &core.ic_nodes {
             protect(p, InitialCondition(p));
@@ -270,14 +288,14 @@ impl Circuit {
             }
             owner[k.row.0] = Some(k);
         }
-        let mut used_by_other = vec![false; dim];
-        self.visit_connections(|stamp, pins| {
+        self.visit_topology(|stamp, pins| {
             for &p in pins.iter().filter(|&&p| p != GROUND) {
                 if let Some(k) = owner[p.0] {
                     let own_control =
                         matches!(stamp, Stamp::Linear(i) if Some(i) == k.control_term);
                     if !own_control && !stamp.belongs_to(k) {
-                        used_by_other[p.0] = true;
+                        // Losing exclusive ownership is permanent for this pass.
+                        owner[p.0] = None;
                     }
                 }
             }
@@ -286,27 +304,31 @@ impl Circuit {
         let mut dc_boundaries = Vec::new();
         for k in &core.kvl {
             let (_, _, p, n, _) = core.linear_branches[k.voltage_term];
-            let mut reasons = protected.get(&k.row).cloned().unwrap_or_default();
-            if used_by_other[k.row.0] {
-                reasons.push(BranchUsedByOtherElement);
-            }
             let rail = grounded_rail(p, n);
-            if let Some((rail, _)) = rail {
-                if let Some(others) = protected.get(&rail) {
-                    reasons.extend_from_slice(others);
+            let mut denied = blocked[k.row.0] || rail.is_some_and(|(r, _)| blocked[r.0]);
+            let mut reasons = Vec::new();
+            let mut reject = |reason| {
+                denied = true;
+                if explain {
+                    reasons.push(reason);
                 }
+            };
+            if owner[k.row.0].is_none() {
+                reject(BranchUsedByOtherElement);
+            }
+            if let Some((rail, _)) = rail {
                 if core.current_rows[rail.0] {
-                    reasons.push(CurrentRowAsRail);
+                    reject(CurrentRowAsRail);
                 }
             } else {
-                reasons.push(NotGroundReferenced);
+                reject(NotGroundReferenced);
             }
             if k.control_term.is_some() {
-                reasons.push(ControlledVoltageLaw);
+                reject(ControlledVoltageLaw);
             }
             match k.source.map(|i| &core.sources[i].2) {
                 Some(Source::Dc(v)) => {
-                    if let Some((rail, sign)) = rail.filter(|_| reasons.is_empty()) {
+                    if let Some((rail, sign)) = rail.filter(|_| !denied) {
                         dc_boundaries.push(DcBoundary {
                             rail,
                             branch: k.row,
@@ -315,9 +337,15 @@ impl Circuit {
                         continue;
                     }
                 }
-                Some(_) => reasons.push(TimeDependentSource),
-                None if k.control_term.is_none() => reasons.push(NotIndependentVoltageSource),
+                Some(_) => reject(TimeDependentSource),
+                None if k.control_term.is_none() => reject(NotIndependentVoltageSource),
                 None => {}
+            }
+            let Some(veto) = &mut veto else { continue };
+            for row in [Some(k.row), rail.map(|(r, _)| r)].into_iter().flatten() {
+                if let Some(others) = protected.get(&row) {
+                    reasons.extend_from_slice(others);
+                }
             }
             reasons.sort_unstable();
             reasons.dedup();
@@ -387,6 +415,15 @@ impl Circuit {
             used |= !stamp.belongs_to(kvl) && pins.contains(&kvl.row);
         });
         used
+    }
+
+    // A conductance lists its terminal pair twice as both rows and controls.
+    // Connectivity and membership checks only need to see the pair once.
+    fn visit_topology(&self, mut visit: impl FnMut(Stamp, &[Node])) {
+        self.visit_connections(|stamp, pins| match pins {
+            [p, n, a, b] if p == a && n == b => visit(stamp, &pins[..2]),
+            _ => visit(stamp, pins),
+        });
     }
 
     // Include controls, history and private rows even where an instantaneous
@@ -555,16 +592,36 @@ impl Components {
         self.parent[b] = a;
     }
 
-    fn groups(mut self, boundary: &[bool]) -> Vec<Vec<Node>> {
-        let mut groups = Vec::<Vec<Node>>::new();
-        let mut index = vec![None; self.parent.len()];
+    // Only the structural partition needs this ordering. Other users of join
+    // can require a particular representative (for example a sentinel row).
+    fn join_ordered(&mut self, a: usize, b: usize) {
+        let a = self.root(a);
+        let b = self.root(b);
+        self.parent[a.max(b)] = a.min(b);
+    }
+
+    fn ordered_groups(mut self, boundary: &[bool]) -> Vec<Vec<Node>> {
+        // Each non-root points to a smaller row, already replaced with its
+        // group index. Reuse the forest and size every output exactly once.
+        let mut sizes = Vec::new();
         for (i, &skip) in boundary.iter().enumerate() {
             if !skip {
-                let group = index[self.root(i)].get_or_insert_with(|| {
-                    groups.push(Vec::new());
-                    groups.len() - 1
-                });
-                groups[*group].push(Node(i));
+                let parent = self.parent[i];
+                debug_assert!(parent <= i && !boundary[parent]);
+                let group = if parent == i {
+                    sizes.push(0);
+                    sizes.len() - 1
+                } else {
+                    self.parent[parent]
+                };
+                self.parent[i] = group;
+                sizes[group] += 1;
+            }
+        }
+        let mut groups: Vec<_> = sizes.into_iter().map(Vec::with_capacity).collect();
+        for (i, group) in self.parent.into_iter().enumerate() {
+            if !boundary[i] {
+                groups[group].push(Node(i));
             }
         }
         groups

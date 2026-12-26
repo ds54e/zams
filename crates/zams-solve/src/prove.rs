@@ -1,6 +1,7 @@
 //! Independent rare-event estimates for a finite sequence of Gaussian innovations.
 //! A samples whole paths from a defensive mixture. B samples nominal continuations
 //! from joint analog/digital checkpoints. Both use the same deterministic transition.
+use crate::linear::all_finite;
 use crate::noise::{mix, normal};
 use crate::sar_zoom::{SarZoomController, SarZoomSnapshot};
 use crate::{error, PortableCheckpoint, Result, Simulator};
@@ -127,6 +128,13 @@ impl Estimate {
         let mean = samples.iter().sum::<f64>() / RUNS as f64;
         let ss = samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
         let radius = T95 * (ss / (RUNS * (RUNS - 1)) as f64).sqrt();
+        if !radius.is_finite() {
+            // min/max would otherwise turn invalid bounds into [0, 1].
+            return Self {
+                mean,
+                ci: [f64::NAN; 2],
+            };
+        }
         // For independent nonnegative run estimates with expectation p,
         // P(all runs >= 1) <= p^RUNS by Markov's inequality. Invert this
         // test at the lower 2.5% tail when the Student interval collapses.
@@ -193,9 +201,20 @@ fn qualify(a: Estimate, b: Estimate, ess: f64) -> ProveReport {
 
 struct Stream(u64);
 impl Stream {
+    const STRIDE: u64 = 0x9e37_79b9_7f4a_7c15;
+
     fn key(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.0 = self.0.wrapping_add(Self::STRIDE);
         mix(self.0)
+    }
+    // Reserve the entire path before drawing continuation seeds, even if a
+    // terminal verdict means we only have to generate its first coordinate.
+    fn reserve_path(&mut self, stages: usize) -> Self {
+        let path = Self(self.0);
+        self.0 = self
+            .0
+            .wrapping_add(Self::STRIDE.wrapping_mul(stages as u64));
+        path
     }
     fn uniform(&mut self) -> f64 {
         ((self.key() >> 12) as f64 + 0.5) / (1u64 << 52) as f64
@@ -227,6 +246,8 @@ pub(crate) fn likelihood(z: &[f64], shifts: &[Vec<f64>]) -> f64 {
 type Transition<'a> =
     dyn Fn(&mut Simulator, &mut SarZoomController, usize, f64) -> Result<Outcome> + 'a;
 
+type Strata = [Vec<(CoSimCheckpoint, f64)>; 2];
+
 struct Experiment<'a> {
     sim: Simulator,
     sar: SarZoomController,
@@ -245,24 +266,35 @@ impl Experiment<'_> {
         let result = (self.advance)(&mut self.sim, &mut self.sar, stage, z);
         self.sim.set_continuation_seed(base);
         let outcome = result?;
+        if !self.sim.time.is_finite()
+            || !all_finite(&self.sim.x)
+            || !all_finite(self.sim.accepted_charge())
+            || !all_finite(self.sim.accepted_qdot())
+        {
+            return Err(error("non-finite prove endpoint"));
+        }
         if stage + 1 == self.stages && matches!(outcome, Outcome::Continue { .. }) {
             return Err(error("prove path has no final verdict"));
         }
         Ok(outcome)
     }
 
-    fn mixture(&mut self, cfg: &ProveConfig, rng: &mut Stream) -> Result<(f64, f64)> {
+    fn mixture(
+        &mut self,
+        cfg: &ProveConfig,
+        rng: &mut Stream,
+        path: &mut [f64],
+    ) -> Result<(f64, f64)> {
         let mut sum = 0.;
         let mut squares = 0.;
-        let mut path = vec![0.; self.stages];
         for _ in 0..cfg.population {
             self.root.restore(&mut self.sim, &mut self.sar)?;
             let shifted = rng.uniform() >= 0.1;
             let k = (rng.uniform() * cfg.shifts.len() as f64) as usize;
-            for (z, &m) in path.iter_mut().zip(&cfg.shifts[k]) {
-                *z = normal(rng.key()) + if shifted { m } else { 0. };
-            }
-            for (stage, &z) in path.iter().enumerate() {
+            let mut draws = rng.reserve_path(self.stages);
+            for (stage, &m) in cfg.shifts[k].iter().enumerate() {
+                let z = normal(draws.key()) + if shifted { m } else { 0. };
+                path[stage] = z;
                 match self.step(stage, z, rng)? {
                     Outcome::Continue { .. } => continue,
                     Outcome::Failed => {
@@ -278,10 +310,15 @@ impl Experiment<'_> {
         Ok((sum, squares))
     }
 
-    fn split(&mut self, population: usize, rng: &mut Stream) -> Result<f64> {
+    fn split(
+        &mut self,
+        population: usize,
+        rng: &mut Stream,
+        [strata, next]: &mut [Strata; 2],
+    ) -> Result<f64> {
         // Within each stratum all children have equal mass. Systematic
         // resampling chooses parents proportional to their incoming mass.
-        let mut strata = [vec![(self.root.clone(), 1.)], vec![]];
+        strata[0].push((self.root.clone(), 1.));
         let mut failure_mass = 0.;
         let mut all_failed = true;
         for stage in 0..self.stages {
@@ -289,7 +326,6 @@ impl Experiment<'_> {
             if occupied == 0 {
                 break;
             }
-            let mut next = [vec![], vec![]];
             for (bin, parents) in strata.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
                 let n = population / occupied + usize::from(bin < population % occupied);
                 let mass = parents.iter().map(|(_, w)| w).sum::<f64>();
@@ -315,7 +351,11 @@ impl Experiment<'_> {
                     }
                 }
             }
-            strata = next;
+            // Drop old checkpoints but retain both generations' buffers.
+            // A continuation at the last stage is an error, so both banks
+            // are empty on successful return.
+            strata.iter_mut().for_each(Vec::clear);
+            std::mem::swap(strata, next);
         }
         // Resampling preserves total mass. Adding e.g. seven 1/7 weights
         // can otherwise move an all-failure run below the endpoint.
@@ -385,13 +425,15 @@ fn run_experiment(
     let mut b = [0.; RUNS];
     let mut sum = 0.;
     let mut squares = 0.;
+    let mut path = vec![0.; stages];
+    let mut strata = Default::default();
     for i in 0..RUNS {
         let key = |domain| Stream(mix(cfg.seed ^ mix(2 * i as u64 + domain)));
-        let (w, w2) = run.mixture(cfg, &mut key(0))?;
+        let (w, w2) = run.mixture(cfg, &mut key(0), &mut path)?;
         sum += w;
         squares += w2;
         a[i] = w / cfg.population as f64;
-        b[i] = run.split(cfg.population, &mut key(1))?;
+        b[i] = run.split(cfg.population, &mut key(1), &mut strata)?;
     }
     let ess = if squares == 0. {
         0.
@@ -545,6 +587,51 @@ mod tests {
             qualify(unit, unit, 0.09).probability(),
             Probability::Withheld(WithholdReason::LowEss)
         );
+    }
+
+    #[test]
+    fn invalid_bounds_precede_other_withhold_reasons() {
+        let low = exact(0.);
+        let invalid = Probability::Withheld(WithholdReason::InvalidEstimate);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(qualify(low, low, bad).probability(), invalid);
+            for ci in [[bad, 1.], [0., bad]] {
+                let e = Estimate { mean: 0.5, ci };
+                assert_eq!(qualify(e, low, 0.).probability(), invalid);
+                assert_eq!(qualify(low, e, 0.).probability(), invalid);
+            }
+        }
+        let mut runs = [0.5; RUNS];
+        runs[..2].copy_from_slice(&[1e200, -1e200]);
+        assert_eq!(
+            qualify(Estimate::from_runs(&runs), low, 0.).probability(),
+            invalid
+        );
+    }
+
+    #[test]
+    fn invalid_terminal_state_cannot_publish() -> Result<()> {
+        let sim = Simulator::new(
+            crate::parse_netlist("R1 n 0 1")?,
+            Default::default(),
+            vec![],
+            true,
+        )?;
+        let sar = SarZoomController::new(Default::default(), 0.6)?;
+        let cfg = ProveConfig {
+            seed: 1,
+            population: 2,
+            shifts: vec![vec![0.]],
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = prove(&sim, &sar, &cfg, |s, _, _, _| {
+                std::sync::Arc::make_mut(&mut s.x)[0] = bad;
+                Ok(Outcome::Failed)
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("non-finite prove endpoint"));
+        }
+        Ok(())
     }
 
     #[test]

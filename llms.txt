@@ -1,8 +1,8 @@
-# Zams 0.41.0
+# Zams 0.42.0
 
-Read the linked task guide. Verify flags with `zams COMMAND --help` or [CLI help](docs/cli-help.txt). Check nested modes separately. Never invent flags.
+Expect `zams 0.42.0` from `zams --version`. Verify flags with `zams COMMAND --help` or [CLI help](docs/cli-help.txt). Check nested modes separately.
 
-Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under https://raw.githubusercontent.com/ds54e/zams/v0.41.0/ and resolve relative links against the source URL.
+Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under https://raw.githubusercontent.com/ds54e/zams/v0.42.0/ and resolve relative links against the source URL.
 
 | Task | Read |
 | --- | --- |
@@ -30,28 +30,35 @@ Without a clone, fetch `docs/<file>` or `crates/zams-cli/examples/<file>` under 
 | Check wire currents, IR drop or self-heating | [EM and IR drop](docs/emir.md) |
 | Estimate rare failures, check assertions or model aging | [Reliability](docs/reliability.md) |
 | Differentiate shared design parameters | [Design sensitivities](docs/design-sensitivity.md) |
+| Rank wire sensitivities or replay a transient adjoint | [Sensitivity](docs/sensitivity.md) |
+| Measure an eye or recover a clock | [Eye measurements](docs/eye.md) |
 | Build models, stage a PDK, check qualification | [PDK](docs/pdk.md) |
 | Connect HDL, map pins, choose a runner, resume a run | [Co-simulation](docs/cosim.md) |
 | Use Xschem, CACE, GTKWave or Surfer | [Integrations](docs/integrations.md) |
 | Diagnose errors and platform or model limits | [Limits](docs/limits.md) |
-| Cite measurements with baselines and run counts | [Benchmarks](docs/benchmarks.md) |
+| Verify a release or compare solver traces | [Linux release](docs/linux-release.md), [Verification](docs/verification.md) |
+| Cite baselines, run counts and inputs | [Benchmarks](docs/benchmarks.md), [Small decks](docs/m58-small-decks.md), [Provenance](docs/provenance.md) |
+| Look up earlier SAR ADC runs | [v0.34–0.37](docs/benchmarks-034-037.md), [v0.38–0.41](docs/benchmarks-038-041.md) |
+| Review modal AC, Twiss noise, AMG DC and compiled OSDI scatter | [99 hardening and speedup lanes](.github/release-notes/v0.42.0.md) |
 | Identify future work and graduation criteria | [Roadmap](docs/roadmap.md) |
 | Look up arguments and defaults | [Help transcript](docs/cli-help.txt) |
 
 ## Invocation rules
 
-- See [all 23 commands](docs/cli.md#23-primary-commands), including `char` and `emir`. Use `sens --design` for design gradients.
+- See [all 23 commands](docs/cli.md#23-primary-commands), including `char` and `emir`. `sens --design PARAM --analysis ac --source Vin --start 1meg` accepts the source name. Set the AC drive in the deck.
+- [Transient presets](docs/cli.md#presets-and-accuracy) by accuracy are `cx > ax > mx` (reference, timing, fast). Omitting `--preset` keeps device latency on where supported.
+- `zams <deck>` and `sim` default to `--threads 1`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. In `sim`, ngspice `.control` hints like `set num_threads=4` leave the CLI budget unchanged.
 - Use `mismatch dc`, `pdk compile`, `pdk rc`, `pdk check-bin`, `wave four`, `wave fft`, `wave soa`, `dc --gm-id`, `sim --soa`, `pss --pac` or `pss --pnoise`. Use `study sim|pss|mc` for corners and campaigns.
 - Run `zams deck.sp` with `--json` for measurements or `-o out.zwf`, `-o out.fst`, `-o out.raw` or `-o out.npy` for waves. Exit codes are 0 success, 1 failed check, 2 usage, 3 input, 4 execution, 5 inconclusive or unresolved, 6 publication.
-- For `sim --wave-out`, `--plot-out` or `--verify-ngspice`, pass `--probe 'v(out)'` unless `.print`, `.save` or `.probe` selects signals. `.meas` alone selects none.
+- For `sim --wave-out` or `--verify-ngspice`, pass `--probe 'v(out)'` unless `.print`, `.save` or `.probe` selects signals. `.meas` alone selects none.
 - `check` exits 0 for PASS or COMPLETED (smoke only), 1 FAIL, 2 usage, 3 input, 5 INCONCLUSIVE. Inspect status. `--manifest` requires `"schema_version": 2`.
 - `pins.json` requires `"schema_version":3`, or 4 for [snapshots and supply rails](docs/cosim-checks.md#map-v4). Use `structure.ports`, `structure.settings`, `observe`, `checks` and `report`. Use `wave query --events FILE.events --observe FILE.observe` to merge boundary and passive RTL logs.
 - Use `--json` on every command for one [zams.result/2](docs/contract-v1.md) document, even on failure. Read `status`, `exit_code`, `checks`, `diagnostics` and `runs[].table`. Stdout shows up to 20 rows per table. Repeat `-o` for full deck outputs. CSV stdout is complete.
 - Co-simulation timing limits bind when supplied. Set `report_only` per check for observation. Recordings survive failed limits. See [check rules](docs/cosim-checks.md).
+- Stdio co-simulation allows 300 s for startup and a renewable 300 s simulation idle budget. Probes, writes and final EOF have 5 s deadlines. The standalone Celox 0.19.0 companion uses Rust 1.100.1.
 - `wave query FILE.zwf` errors on empty windows. `wave zoom --wave-in FILE.zwf` accepts them and emits `samples,min,max`. For crossings prefer `.meas tran` on accepted steps. `wave find` interpolates stored samples. Use `sim --wave-grid accepted` to store solver steps.
 - SystemVerilog `cosim` tries Xezim then Icarus. Defaults are `cosim.xwf2` and `cosim.events`. Use `--wave-out` to rename and `--no-clobber` to prevent replacement. Checkpoints are create-only.
 - Use trusted OSDI inputs. Archive installs need no Python. Signed installs require `gpgv` and release pins. Named kits use prebuilt engines and Rust card verification.
 - Batch `.control` executes `run`, `write`, `wrdata` and `meas`. Honor `.save` and check paths.
-- For OSDI `.ic` and `uic`, inspect fallback warnings and [startup limits](docs/limits.md#osdi-transient-and-thermal-limits-in-v0160). Nonzero node ICs trigger private-node bias before charge initialization. Startup can recover from failed clamp releases, floating charge groups and some first-step Newton failures. Inverters can still fail after a tiny first step. A ring may need a [short pulse](docs/limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits).
+- For OSDI `.ic` and `uic`, inspect fallback warnings and [startup limits](docs/limits.md#transient-startup-and-thermal-limits). Nonzero node ICs trigger private-node bias before charge initialization. A ring may need a [short pulse](docs/limits.md#transient-ic-and-uic-on-foundry-osdi-mos-circuits).
 - Use distinct regular output and checkpoint files. Avoid symlinks and FIFOs.
-- Never set `ZAMS_OSDI_BATCH=1`. BSIM4 batches by default. Unknown `ZAMS_MX_*` variables fail even at zero.

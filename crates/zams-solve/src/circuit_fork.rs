@@ -8,6 +8,143 @@ use zams_osdi::OsdiLibrary;
 #[path = "../../zams-cli/src/compile/sha256.rs"]
 mod sha256;
 
+impl Workspace {
+    // Same assembly, possibly different source values or validated native
+    // settings. Copy the frozen coordinates and slot maps, never a live
+    // stamp, rank certificate, device evaluation, factor or solver history.
+    fn fork_bindings(&self, newton_scratch: NewtonScratch) -> Self {
+        let pattern = |src: &Matrix| {
+            let mut m = src.clone();
+            for entry in m.entries_mut() {
+                entry.1 = 0.;
+            }
+            m
+        };
+        let projection = |p: &Projection| Projection {
+            matrix: pattern(&p.matrix),
+            base: p.base.clone(),
+            moves: p.moves.clone(),
+            differential: p.differential.clone(),
+            summed: p.summed.clone(),
+            perfect_couplings: p.perfect_couplings.clone(),
+        };
+        // reload_dynamic may have replaced G with a previous step's drive.
+        let rc = &self.rc;
+        let mut gc = rc.gc.clone();
+        for &i in &rc.dynamic {
+            gc[i].0 = rc.base[rc.slots[i]];
+        }
+        Self {
+            matrix: pattern(&self.matrix),
+            projection: projection(&self.projection),
+            floating: self.floating.as_ref().map(projection),
+            rc: RcStamp {
+                base: rc.base.clone(),
+                slots: rc.slots.clone(),
+                gc,
+                static_count: rc.static_count,
+                dynamic: rc.dynamic.clone(),
+                restore: rc.restore.clone(),
+            },
+            empty_transient_row: self.empty_transient_row,
+            tap_upstream: self.tap_upstream.clone(),
+            wave_slots: self.wave_slots.clone(),
+            line_local: self.line_local.clone(),
+            line_dc: self.line_dc.clone(),
+            linear_terms: self.linear_terms.clone(),
+            voltage_slots: self.voltage_slots.clone(),
+            diodes: self
+                .diodes
+                .iter()
+                .map(|d| Slots {
+                    index: d.index,
+                    sign: d.sign,
+                })
+                .collect(),
+            prepared: self
+                .prepared
+                .iter()
+                .map(|d| PreparedDevice {
+                    flags: Default::default(),
+                    local: Vec::with_capacity(d.rows.len()),
+                    out: LocalStamp::with_capacity(d.rows.len()),
+                    jf: d.jf.clone(),
+                    rows: d.rows.clone(),
+                    jq: d.jq.clone(),
+                    jump_jq: d.jump_jq.clone(),
+                    jump_rows: d.jump_rows.clone(),
+                })
+                .collect(),
+            workers: self.workers,
+            fast_solve: self.fast_solve,
+            persist_probes: self.fast_solve,
+            other_nonlinear: self.other_nonlinear,
+            frozen_linear: vec![(0, 0.); self.frozen_linear.len()],
+            rhs: vec![0.; self.matrix.dim()],
+            injection_tails: InjectionTails(vec![0.; self.injection_tails.0.len()]),
+            switches: Vec::new(),
+            drivers: Vec::new(),
+            shorts: Vec::new(),
+            norton_stamps: Vec::new(),
+            native: None,
+            dc_leaves: Vec::new(),
+            dc_contacts: Vec::new(),
+            newton_scratch,
+            hb_stability: None,
+            hb_adjoint: None,
+            direct_csc: false,
+            condensed_probes: false,
+            restored_probes: false,
+            interior_newton: false,
+            interior_full_newton: false,
+            #[cfg(test)]
+            certificates: Default::default(),
+            compare_entry_columns: false,
+            stage_tangent: None,
+            tral_active: false,
+            chord_anchors: None,
+            condense: None,
+            reduced: None,
+            lanczos_setup: LanczosSetup::Fresh,
+            reduced_ineligible: None,
+            reduced_failures: 0,
+            mx_lanczos_disabled: false,
+            reduced_shape: None,
+            reduced_profile: None,
+            reduced_recovery: Default::default(),
+            reduced_native_passes: 0,
+            reduced_trial: None,
+            reduced_entry_image: None,
+            limiter_rollback: Default::default(),
+            chord_base: None,
+            probe_cache: None,
+            jacobian_cache: None,
+            jacobian_corrected: false,
+            used_probe_jacobian: false,
+            used_probe_residual: false,
+            jacobian_displaced: false,
+            delta_plan: None,
+            fused: None,
+            timing: Default::default(),
+            native_error: None,
+            dc_reduced: false,
+            stamped_coefficient: None,
+            mode: EvalMode::SAMPLE,
+            limited: false,
+            dc_stats: Default::default(),
+            dc_scratch: None,
+            floating_groups: Vec::new(),
+            sparse: Default::default(),
+            lu_calls: (0, 0),
+            #[cfg(test)]
+            full_newton: false,
+            #[cfg(test)]
+            chords: Default::default(),
+            constant_devices: None,
+        }
+    }
+}
+
 impl Circuit {
     /// Share immutable topology and allocate private Newton, LU and OSDI storage.
     /// The resulting circuit can initialize a simulator or resume a portable checkpoint.
@@ -20,7 +157,10 @@ impl Circuit {
     /// value. Overrides are applied in order, as the final settings on the card.
     /// Subsequent clones, including DC recovery lanes, replay the edited cards.
     pub fn worker_clone_with_recipe(&self, overrides: &[(usize, &str, f64)]) -> Result<Self> {
-        let worker = self.worker_without_probes(overrides)?;
+        let mut worker = self.worker_without_probes(overrides)?;
+        // Reading a convergence trace drains it. Each independent worker
+        // must collect its own attempts, including on an unedited fork.
+        worker.doctor = self.doctor.as_ref().map(|_| Default::default());
         if overrides.is_empty() && self.affine_probe_limits(self.condense).is_some() {
             let replay = worker.replay_probe_biases(0., self.condense, &self.probe_biases())?;
             worker.install_probe_replay(self.condense, replay);
@@ -38,7 +178,9 @@ impl Circuit {
     pub(super) fn analysis_start(&self) -> Result<Self> {
         let mut start = self.clone();
         start.restore_inputs()?;
-        start.worker_without_probes(&[])
+        let arenas = Self::worker_arenas(&mut start.core, false)?;
+        start.bind_worker(arenas, Some(&self.core));
+        Ok(start)
     }
 
     pub(super) fn restore_inputs(&mut self) -> Result<()> {
@@ -63,7 +205,13 @@ impl Circuit {
         self.tral = None;
         self.hb_transient_control = None;
         if !self.line_history.is_empty() {
-            Arc::make_mut(&mut self.line_history).fill_with(Default::default);
+            if let Some(history) = Arc::get_mut(&mut self.line_history) {
+                history.fill_with(Default::default);
+            } else {
+                self.line_history = (0..self.line_history.len())
+                    .map(|_| LineHistory::default())
+                    .collect();
+            }
         }
         self.reset_channels(false, false)
     }
@@ -105,6 +253,16 @@ impl Circuit {
     }
 
     fn fork_workspace(&self, overrides: &[(usize, &str, f64)], cold: bool) -> Result<Self> {
+        for &(index, _, value) in overrides {
+            if index >= self.core.recipes.len() {
+                return Err(error(format!("unknown OSDI instance {index}")));
+            }
+            if !value.is_finite() {
+                return Err(error(format!(
+                    "non-finite OSDI parameter at instance {index}"
+                )));
+            }
+        }
         let mut worker = self.clone();
         if cold {
             worker.restore_inputs()?;
@@ -127,9 +285,7 @@ impl Circuit {
         if !overrides.is_empty() {
             let recipes = Arc::make_mut(&mut Arc::make_mut(core).recipes);
             for &(index, name, value) in overrides {
-                let (recipe, _) = recipes
-                    .get_mut(index)
-                    .ok_or_else(|| error(format!("unknown OSDI instance {index}")))?;
+                let (recipe, _) = &mut recipes[index];
                 recipe
                     .instance
                     .retain(|(key, _)| !key.eq_ignore_ascii_case(name));
@@ -139,24 +295,58 @@ impl Circuit {
         }
 
         let arenas = Self::worker_arenas(core, !overrides.is_empty())?;
-        worker.bind_workspace(arenas);
+        worker.bind_worker(
+            arenas,
+            (!cold || !overrides.is_empty()).then_some(&self.core),
+        );
         Ok(worker)
     }
 
     pub(super) fn bind_workspace(&mut self, arenas: Vec<zams_osdi::OsdiArena>) {
+        // A restamp can change every G and C even with identical coordinates.
+        self.bind_worker(arenas, None);
+    }
+
+    fn bind_worker(&mut self, arenas: Vec<zams_osdi::OsdiArena>, source: Option<&Core>) {
         let pool = (!arenas.is_empty()).then(|| {
             Arc::new(std::sync::Mutex::new(osdi::Arenas::configured(
                 arenas,
                 self.adapter_mode,
             )))
         });
-        let (workers, fast_solve) = {
-            let parent = self.workspace.lock().unwrap();
-            (parent.workers, parent.fast_solve)
+        // Switch and driver terminals can be edited through mutable accessors.
+        // Keep contact binding and merged rows on the full assembly path.
+        let mut workspace = if let Some(source) = source.filter(|c| {
+            self.drivers.is_empty()
+                && self.switches.is_empty()
+                && c.shorts.is_empty()
+                && c.norton_ports.is_empty()
+                && (!c.traits.nonlinear() || c.plans.dc_blocks.get().is_some())
+        }) {
+            // Native layouts have passed matches(). DC blocks depend only on
+            // the flow pattern, including when a recipe retired numeric plans.
+            if let Some(blocks) = source.plans.dc_blocks.get() {
+                self.core.plans.dc_blocks.get_or_init(|| blocks.clone());
+            }
+            let scratch = NewtonScratch::new(&self.core);
+            let mut w = self.workspace.lock().unwrap().fork_bindings(scratch);
+            (w.dc_leaves, w.dc_contacts) = dc::Leaf::find(&self.core, &w.matrix);
+            w.native = pool.map(|pool| WorkspaceNative {
+                inner: Native::new(&self.core, &w.matrix, &w.projection, pool),
+                residency: None,
+                resident: Default::default(),
+                restored: Default::default(),
+            });
+            w
+        } else {
+            let (workers, fast_solve) = {
+                let parent = self.workspace.lock().unwrap();
+                (parent.workers, parent.fast_solve)
+            };
+            let mut w = Workspace::new(&self.core, &self.switches, &self.drivers, pool, fast_solve);
+            w.workers = workers;
+            w
         };
-        let mut workspace =
-            Workspace::new(&self.core, &self.switches, &self.drivers, pool, fast_solve);
-        workspace.workers = workers;
         if let Some(native) = &mut workspace.native {
             native.set_workers(workspace.workers);
         }
@@ -166,6 +356,9 @@ impl Circuit {
     }
 
     fn worker_arenas(core: &mut Arc<Core>, edited: bool) -> Result<Vec<zams_osdi::OsdiArena>> {
+        if core.recipes.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut arenas = Vec::with_capacity(core.recipes.len());
         let mut changed = false;
         let templates = core
@@ -402,6 +595,10 @@ impl Circuit {
         adapter: Option<&mut BypassSnapshot>,
     ) -> Result<crate::integrate::NativeImage> {
         self.check_disk_native()?;
+        if x.len() != self.core.init.len() || !time.is_finite() || x.iter().any(|v| !v.is_finite())
+        {
+            return Err(crate::disk_io::invalid());
+        }
         let _guard = self.transaction.lock().unwrap();
         let workspace = self.workspace.lock().unwrap();
         let native = workspace
@@ -429,7 +626,7 @@ impl Circuit {
                 .peekable();
             let mut expected = expected;
             let mut states = Vec::new();
-            for &(i, _) in before.iter() {
+            'replay: for &(i, _) in before.iter() {
                 let latent = affine
                     .and_then(|image| image.anchors[i].as_ref().filter(|a| a.step < image.step));
                 let strict = tral.is_none() && arenas.strict_lane(i);
@@ -468,7 +665,10 @@ impl Circuit {
                         .zip(&states)
                         .all(|(a, b)| a.to_bits() == b.to_bits())
                 };
-                if strict && !matches(arena) {
+                if matches(arena) {
+                    continue;
+                }
+                if strict {
                     // Without TRAL the adapter's saved source-referenced
                     // voltages are the only record of the native Taylor bias.
                     let rows = self.core.layouts[i].rows();
@@ -480,7 +680,7 @@ impl Circuit {
                                 .eval_dae_with_gmin(&bias[..local.len()], time, flags, gmin, false)
                                 .map_err(osdi::native_error)?;
                             if matches(arena) {
-                                break;
+                                continue 'replay;
                             }
                             // A Taylor hit can retain a Newton stamp. On a
                             // collapsed pin its intrinsic Vds or Vgs can
@@ -507,14 +707,12 @@ impl Circuit {
                                 )
                                 .map_err(osdi::native_error)?;
                             if matches(arena) {
-                                break;
+                                continue 'replay;
                             }
                         }
                     }
                 }
-                if !matches(arena) {
-                    return Err(error("native limiter checkpoint did not replay exactly"));
-                }
+                return Err(error("native limiter checkpoint did not replay exactly"));
             }
             if banks.next().is_some() || biases.next().is_some() || expected.next().is_some() {
                 return Err(crate::disk_io::invalid());
@@ -1070,6 +1268,38 @@ fn loaded_library_paths() -> Vec<PathBuf> {
 #[cfg(not(any(target_os = "linux", windows)))]
 fn loaded_library_paths() -> Vec<PathBuf> {
     Vec::new()
+}
+
+#[test]
+fn guard_native_corner_inputs_and_private_arenas() -> Result<()> {
+    let mut b = CircuitBuilder::with_mock_model("domains")?;
+    let pins = [b.node("p"), GROUND, b.node("theta")];
+    b.ic(pins[2], 2.);
+    b.add_osdi_instance("domains", &[("cth0".into(), 1e-9)], &[], &[], &pins, 27.)?;
+    let mut base = b.build()?;
+    base.enable_convergence_trace();
+    let pool = |c: &Circuit| {
+        let w = c.workspace.lock().unwrap();
+        w.native.as_ref().unwrap().inner.pool.clone()
+    };
+    let original = base.core.heat_capacity.clone();
+    let hot = base.worker_clone_with_recipe(&[(0, "FAULT", 0.), (0, "fault", 8.)])?;
+    let cold = hot.worker_clone_with_recipe(&[(0, "fault", 0.)])?;
+    let replay = hot.worker_clone()?;
+    let trace = |c: &Circuit| c.doctor.clone().unwrap();
+    assert!(!Arc::ptr_eq(&trace(&base), &trace(&hot)));
+    assert!(!Arc::ptr_eq(&trace(&hot), &trace(&replay)));
+    assert!(!Arc::ptr_eq(&pool(&base), &pool(&hot)));
+    assert!(!Arc::ptr_eq(&pool(&hot), &pool(&cold)));
+    assert!(!Arc::ptr_eq(&pool(&hot), &pool(&replay)));
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(hot.worker_clone_with_recipe(&[(0, "fault", bad)]).is_err());
+    }
+    assert_eq!(base.core.heat_capacity, original);
+    assert_eq!(cold.core.heat_capacity, original);
+    assert_ne!(hot.core.heat_capacity, original);
+    assert_eq!(replay.core.heat_capacity, hot.core.heat_capacity);
+    Ok(())
 }
 
 #[test]

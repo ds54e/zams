@@ -8,7 +8,7 @@
 //! * **Axis 1 – frequency chunks**: contiguous partition into at most
 //!   [`SWEEP_CHUNKS`] logical chunks. One symbolic factor is paid per
 //!   chunk, `chunk_len - 1` refactors follow, and chunks run in parallel
-//!   via [`std::thread::scope`]. The chunk count is frequency-driven only,
+//!   on the linear worker pool. The chunk count is frequency-driven only,
 //!   so it never collapses when the source count grows.
 //! * **Axis 2 – descriptor-ordered device slabs**: noise sources are
 //!   partitioned into fixed-order contiguous slabs whose peak working tape
@@ -20,8 +20,6 @@
 //! strict descriptor order, independent of thread count, so running with
 //! 1, 2, 4, 8 or 20 workers produces bit-exact (`0 ULP`) identical outputs.
 //! Pivot-free, allocator-free in the inner loop, zero `unsafe`.
-
-use std::thread;
 
 /// Maximum number of logical frequency chunks per sweep.
 pub const SWEEP_CHUNKS: usize = 20;
@@ -71,6 +69,10 @@ impl NoiseStreamPlan {
         }
         if n_freqs == 0 || n_sources == 0 {
             return Err(NoiseStreamError::InvalidDimensions);
+        }
+
+        if n_freqs > isize::MAX as usize / size_of::<f64>() {
+            return Err(NoiseStreamError::PlanOverflow);
         }
 
         // Axis 1: contiguous frequency chunks, never collapses below
@@ -220,10 +222,21 @@ where
     P: FnMut(usize, usize) -> Vec<f64>,
     T: Fn(usize, usize) -> f64 + Sync,
 {
-    // Phase 1: sequentially realise every slab in descriptor order. Bias
-    // evaluation is the expensive once-per-slab step; keeping it on the
-    // caller thread removes any ambiguity about evaluation order.
-    let mut slabs: Vec<PreparedNoiseSlab> = Vec::new();
+    // A transfer can request another sweep while this lane owns the pool.
+    let threads = if threads > 1 && super::WORKERS.with(|pool| pool.try_borrow().is_err()) {
+        1
+    } else {
+        threads
+    };
+    let mut out = vec![0.0; plan.n_freqs];
+    // Bind disjoint frequency ranges once. Keep only the current slab live,
+    // resuming each sum at its previous (already rounded) descriptor boundary.
+    let mut tail = &mut out[..];
+    let mut chunks: [(&mut [f64], Option<NoiseStreamError>); SWEEP_CHUNKS] = Default::default();
+    let chunks = &mut chunks[..plan.freq_chunks.len()];
+    for (&(lo, hi), (part, _)) in plan.freq_chunks.iter().zip(&mut *chunks) {
+        *part = tail.split_off_mut(..hi - lo).unwrap();
+    }
     for (start, end) in plan.slabs() {
         let density = prepare_slab(start, end);
         if density.len() != end - start {
@@ -240,80 +253,30 @@ where
                 });
             }
         }
-        slabs.push(PreparedNoiseSlab {
-            src_start: start,
-            density,
-        });
-    }
-
-    // Phase 2: parallel accumulation over frequency chunks. Each frequency
-    // belongs to exactly one chunk, and the per-frequency inner loop is a
-    // fixed `(slab, source)` descriptor-order sum, so the number of worker
-    // threads does not perturb a single bit of the output.
-    let nchunks = plan.freq_chunks.len();
-    let workers = threads.max(1).min(nchunks);
-    let chunks = plan.freq_chunks.clone();
-    let slabs_ref: &[PreparedNoiseSlab] = &slabs;
-    let transfer_ref = &transfer;
-
-    let mut out = vec![0.0f64; plan.n_freqs];
-
-    let gathered: Result<Vec<Vec<(usize, f64)>>, NoiseStreamError> = thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers);
-        for t in 0..workers {
-            let my_chunks: Vec<(usize, usize)> = chunks
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| i % workers == t)
-                .map(|(_, &c)| c)
-                .collect();
-            handles.push(
-                s.spawn(move || -> Result<Vec<(usize, f64)>, NoiseStreamError> {
-                    let mut local: Vec<(usize, f64)> = Vec::new();
-                    for (fstart, fend) in my_chunks {
-                        for f in fstart..fend {
-                            let mut sum = 0.0f64;
-                            for slab in slabs_ref {
-                                for (off, &d) in slab.density.iter().enumerate() {
-                                    let s_idx = slab.src_start + off;
-                                    let h = transfer_ref(f, s_idx);
-                                    if !h.is_finite() || h < 0.0 {
-                                        return Err(NoiseStreamError::NonFiniteOrNegative {
-                                            freq_idx: f,
-                                            source_idx: s_idx,
-                                        });
-                                    }
-                                    let term = d * h;
-                                    if !term.is_finite() || term < 0.0 {
-                                        return Err(NoiseStreamError::NonFiniteOrNegative {
-                                            freq_idx: f,
-                                            source_idx: s_idx,
-                                        });
-                                    }
-                                    sum += term;
-                                }
-                            }
-                            local.push((f, sum));
-                        }
+        super::parallel(chunks, threads, 1, |k, (part, failure)| {
+            for (offset, acc) in part.iter_mut().enumerate() {
+                let f = plan.freq_chunks[k].0 + offset;
+                let mut sum = *acc;
+                for (off, &d) in density.iter().enumerate() {
+                    let source = start + off;
+                    let h = transfer(f, source);
+                    sum += d * h;
+                    // Non-finite factors and products also poison this sum.
+                    if h < 0.0 || !sum.is_finite() {
+                        *failure = Some(NoiseStreamError::NonFiniteOrNegative {
+                            freq_idx: f,
+                            source_idx: source,
+                        });
+                        return Ok(());
                     }
-                    Ok(local)
-                }),
-            );
-        }
-        let mut all = Vec::with_capacity(workers);
-        for h in handles {
-            match h.join() {
-                Ok(Ok(v)) => all.push(v),
-                Ok(Err(e)) => return Err(e),
-                Err(_) => panic!("noise_stream worker panicked"),
+                }
+                *acc = sum;
             }
-        }
-        Ok(all)
-    });
-
-    for v in gathered? {
-        for (f, val) in v {
-            out[f] = val;
+            Ok(())
+        })
+        .expect("noise errors are recorded per chunk");
+        if let Some(error) = chunks.iter().find_map(|c| c.1) {
+            return Err(error);
         }
     }
     Ok(out)

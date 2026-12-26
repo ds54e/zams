@@ -44,16 +44,34 @@ impl Probe {
                 Some(d) => d.node_name(name)?,
                 None => name,
             }),
-            Self::Current(name) => circuit.branch(match deck {
-                Some(d) => d.element_name(name)?,
-                None => name,
-            }),
+            Self::Current(name) => match deck {
+                Some(d) => circuit.branch(&d.current_probe_name(name)?),
+                None => circuit.branch(name),
+            },
         }
         .ok_or_else(|| format!("unknown probe {self}").into())
     }
 }
 
 impl LoadedDeck {
+    // The solver accepts i(v.x1.vs) as well as i(x1.vs). The leading
+    // "v." isn't part of the instance path when resolving literal dots.
+    fn current_probe_name<'a>(&'a self, name: &'a str) -> Result<Cow<'a, str>> {
+        let direct = self.element_name(name)?;
+        // A real element with the full spelling takes precedence.
+        if direct.eq_ignore_ascii_case(name)
+            && name.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("v.x"))
+        {
+            let path = &name[2..];
+            let bound = self.element_name(path)?;
+            if !bound.eq_ignore_ascii_case(path) {
+                // Keep the prefix so the solver still requires a voltage source.
+                return Ok(Cow::Owned(format!("v.{bound}")));
+            }
+        }
+        Ok(Cow::Borrowed(direct))
+    }
+
     pub fn resolve(&self, probe: &Probe, circuit: &Circuit) -> Result<Node> {
         probe.resolve(circuit, Some(self))
     }
@@ -102,9 +120,20 @@ impl Signal {
     }
 
     pub(crate) fn supports(label: &str, analysis: &str) -> bool {
-        label.split_once('(').is_some_and(|(kind, _)| {
-            Self::component(&kind.to_ascii_lowercase(), analysis).is_some()
-        })
+        // Control save accepts bare vectors even when named v, i or p.
+        let Some((kind, args)) = label.split_once('(') else {
+            return false;
+        };
+        if kind.eq_ignore_ascii_case("p") {
+            // Only a well-formed P(device) can be skipped as an advisory
+            // power request. The sampled device vector is @device[p].
+            return args.strip_suffix(')').is_none_or(|device| {
+                crate::deck::probe::validate_name(device.trim_matches(' '), "device").is_err()
+            });
+        }
+        // A detached argument list, as in "V (out)", has no extension
+        // name. Let parse report it instead of silently skipping it.
+        kind.is_empty() || Self::component(&kind.to_ascii_lowercase(), analysis).is_some()
     }
 
     pub(crate) fn parse(
@@ -121,7 +150,7 @@ impl Signal {
             })?;
         let kind = kind.to_ascii_lowercase();
         let component = Self::component(&kind, analysis)
-            .ok_or_else(|| format!("unsupported measurement probe {s}"))?;
+            .ok_or_else(|| format!("unsupported measurement probe {s:?}"))?;
         let current = kind.starts_with('i');
         let (p, n) = crate::deck::probe::arguments(args, current)
             .map_err(|e| format!("invalid measurement probe {s:?}: {e}"))?;
@@ -145,7 +174,7 @@ impl Signal {
         };
         match &mut self.probe {
             Probe::Device(_) => return Err("device vectors require .save".into()),
-            Probe::Current(name) => *name = deck.element_name(name)?.to_owned(),
+            Probe::Current(name) => *name = deck.current_probe_name(name)?.into_owned(),
             Probe::Voltage(name) => bind_node(name)?,
         }
         if let Some(n) = &mut self.negative {
@@ -167,32 +196,29 @@ impl Signal {
         }
     }
     pub(crate) fn nodes(&self, c: &Circuit) -> Result<(Node, Node)> {
-        let neg = match &self.negative {
-            None => GROUND,
-            Some(n) => c
-                .probe_node(n)
-                .ok_or_else(|| format!("unknown measurement node {n}"))?,
-        };
-        Ok((self.probe.resolve(c, None)?, neg))
+        let p = self.probe.resolve(c, None)?;
+        self.with_reference(p, |name| c.probe_node(name))
     }
     pub(crate) fn builder_nodes(&self, b: &zams_solve::CircuitBuilder) -> Result<(Node, Node)> {
-        let node = |s: &str| {
-            b.probe_node(s)
-                .ok_or_else(|| format!("unknown HB output node {s}"))
-        };
         let p = match &self.probe {
             Probe::Device(_) => return Err("device vectors require .save".into()),
-            Probe::Voltage(s) => node(s)?,
-            Probe::Current(s) => b.lookup_branch(s)?,
+            Probe::Voltage(s) => b.probe_node(s),
+            Probe::Current(s) => b.lookup_branch(s).ok(),
+        }
+        .ok_or_else(|| format!("unknown probe {}", self.probe))?;
+        self.with_reference(p, |name| b.probe_node(name))
+    }
+    // Both binders resolve the primary terminal before the reference.
+    fn with_reference(
+        &self,
+        p: Node,
+        node: impl FnOnce(&str) -> Option<Node>,
+    ) -> Result<(Node, Node)> {
+        let neg = match &self.negative {
+            None => GROUND,
+            Some(n) => node(n).ok_or_else(|| format!("unknown measurement node {n}"))?,
         };
-        Ok((
-            p,
-            self.negative
-                .as_deref()
-                .map(node)
-                .transpose()?
-                .unwrap_or(GROUND),
-        ))
+        Ok((p, neg))
     }
     pub(crate) fn resolve(&self, c: &Circuit) -> Result<(Node, Node, Component)> {
         let (p, n) = self.nodes(c)?;

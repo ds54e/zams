@@ -365,18 +365,29 @@ pub(crate) fn collect_override(
     Ok(())
 }
 
-// Resolve the parent even for a destination that has not been created yet.
-pub(crate) fn output_path(path: &Path) -> Result<PathBuf> {
-    if path.exists() {
-        return Ok(path.canonicalize()?);
+pub(crate) fn regular_output_path(path: &Path) -> std::io::Result<PathBuf> {
+    // Path::file_name strips a trailing separator or "/.". For a missing
+    // destination that would silently create a file at a directory operand.
+    if path.file_name().is_some_and(|name| {
+        !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+    }) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("expected an output filename: {}", path.display()),
+        ));
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    Ok(parent
-        .canonicalize()?
-        .join(path.file_name().ok_or("missing output filename")?))
+    zams_cli::publish::regular_output_path(path)
+}
+
+// Resolve directory aliases, but never turn a final link into a writable target.
+pub(crate) fn output_path(path: &Path) -> Result<PathBuf> {
+    match regular_output_path(path) {
+        Err(e) if path.is_symlink() => Err(format!("output could overwrite input: {e}").into()),
+        result => Ok(result?),
+    }
 }
 
 // Undo escape_spice_name in reverse order so a literal "%2e" stays literal.
@@ -437,6 +448,13 @@ impl Scratch {
     }
 
     pub(crate) fn in_dir(parent: &Path) -> Result<Self> {
+        // Keep cleanup tied to the name we claimed. Canonicalizing the new
+        // leaf after creation could redirect Drop if that name was replaced.
+        let parent = if parent.as_os_str().is_empty() {
+            env::current_dir()?
+        } else {
+            parent.canonicalize()?
+        };
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
@@ -445,7 +463,7 @@ impl Scratch {
             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = parent.join(format!("zams-{}-{stamp}-{id}", std::process::id()));
             match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path.canonicalize()?)),
+                Ok(()) => return Ok(Self(path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }

@@ -334,13 +334,11 @@ dependencies = [
 
 [[package]]
 name = "celox"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0ddc912cfb8f6880b68fe2aa5ea18f94b4f8b5f5bf0dfa4977eca6779274a4a"
+checksum = "7046db15ea12a2b8bd70f513386c5186581ee62a19cc10973611b73a61757bb5"
 dependencies = [
  "bit-set",
- "blake3",
- "cc",
  "celox-analysis",
  "celox-backend-arm64",
  "celox-backend-common",
@@ -358,22 +356,17 @@ dependencies = [
  "celox-sir-opt",
  "celox-slt",
  "celox-state-layout",
- "celox-sv-analyzer",
  "celox-sv-syntax",
  "celox-testbench",
  "clap",
- "data-encoding",
  "fxhash",
  "imbl",
  "itertools 0.16.0",
  "libc",
  "libloading",
- "libmimalloc-sys",
  "miette",
- "mimalloc",
  "num-bigint",
  "num-traits",
- "pathdiff",
  "postcard",
  "rand",
  "rand_pcg",
@@ -384,7 +377,6 @@ dependencies = [
  "thiserror",
  "toml",
  "tracing",
- "tracing-subscriber",
  "veryl-analyzer",
  "veryl-component-sys",
  "veryl-metadata",
@@ -394,18 +386,18 @@ dependencies = [
 
 [[package]]
 name = "celox-analysis"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6240af0d0d4f1e50c67e099ea1bdd073f97685cfc428e0536f2f206d5f53e319"
+checksum = "44390d2198c520bc86c0f64c4e51b9c763f7c8c67813d61fc0713d577510eeb4"
 dependencies = [
  "fxhash",
 ]
 
 [[package]]
 name = "celox-backend-arm64"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52343e1e5475acfa5eb5a2296777b07cacee1831c4bffdd0ccf238b6d0bc4749"
+checksum = "2fcf21f4a905777521a29c9cacd93bc4f0d9c99c745396229175178a31c03d5d"
 dependencies = [
  "celox-analysis",
  "celox-backend-common",
@@ -421,18 +413,18 @@ dependencies = [
 
 [[package]]
 name = "celox-backend-common"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa7ebafad953a1096659faa2ced290dd8865716ef985ac68f7c44cc25aa0e965"
+checksum = "e968a6224373ff488b1bedeeac07bbdd44cca0411a104362eb49e52be0021371"
 dependencies = [
  "fxhash",
 ]
 
 [[package]]
 name = "celox-backend-wasm"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cfeb6db6539cfadc5dfa39f727c00bcba323c3530f0e00b6ff723b274e2a31a"
+checksum = "17e05f56476df92f9cca59b501f8603afb1263e3c3900674328870e3cfea6e7a"
 dependencies = [
  "celox-design",
  "celox-sir",
@@ -443,9 +435,9 @@ dependencies = [
 
 [[package]]
 name = "celox-backend-x86"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a24205013bb67635017fd518d4e2111ccb0925a2b6962f8aaa8b55ce5266620"
+checksum = "c7b655e3bc18dadb3948f1aa0cf83e476bf9eb559c67f8027abfe084b83da67f"
 dependencies = [
  "celox-analysis",
  "celox-backend-common",
@@ -462,9 +454,9 @@ dependencies = [
 
 [[package]]
 name = "celox-design"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99eaadd95c79ad3f8b243468dabc7a9b1f8e1d73dc5ff7f13ef7e24d19dfedba"
+checksum = "b8074ea479aec6e04cd61ae81b3ecd8e3c8ed06e1118f1b2134794ae6860bf3e"
 dependencies = [
  "fxhash",
  "num-bigint",
@@ -473,9 +465,9 @@ dependencies = [
 
 [[package]]
 name = "celox-frontend-core"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "037e404373556a6eeb564f8b0588731a247673f1eef96056a081bdba88deaf6b"
+checksum = "075b1e252f87dbbe5a2b0274ed517f5ff7305506753d25bcfbbed8e1a3ecfe11"
 dependencies = [
  "celox-design",
  "celox-frontend-sdk",
@@ -494,9 +486,9 @@ dependencies = [
 
 [[package]]
 name = "celox-frontend-sdk"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cfb44c82021f76cbcaed500db8be536e4f18938ecb5ddeef7ae22aa8bfddaec"
+checksum = "c5e69145cda02cc0bd12bbb769fd024c572f623c0145e0632159a052ad0bcea6"
 dependencies = [
  "fxhash",
  "num-bigint",
@@ -507,9 +499,9 @@ dependencies = [
 
 [[package]]
 name = "celox-frontend-sv"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c079cc1075039ef4723bef6413219f5c21702c28bbb689e3a69b2afd512b27f4"
+checksum = "31ce0dc65713e36b01f5927153c846508290f4faac1f856d23d08a20239b5462"
 dependencies = [
  "celox-design",
  "celox-frontend-core",
@@ -528,9 +520,9 @@ dependencies = [
 
 [[package]]
 name = "celox-frontend-veryl"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7fe2ee725ed1a07ae8bcfdedbb6cbc69d26a2c66d554dfb9aaab505274067e4"
+checksum = "89e30d8a73ba8f5655727fb4e241ee0ee56e61e2964547032e4f4e097f8f7473"
 dependencies = [
  "bit-set",
  "celox-design",
@@ -551,9 +543,9 @@ dependencies = [
 
 [[package]]
 name = "celox-heap"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b18336991e17d2f26a449f1898b39e99ce8e8fb9a1a7e06c32d95321e610f52"
+checksum = "624b4e8e39fd5cd27a4eb9a4feaf15ea528e93214d36507210a5fe5547242dda"
 dependencies = [
  "aplite",
  "fxhash",
@@ -566,9 +558,9 @@ dependencies = [
 
 [[package]]
 name = "celox-macros"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5550601e4f6be20ce4f7976c2205b7bc217faefe27d03d039e0bdbc4fcfc89b5"
+checksum = "5d12984cd15f9554644f67584bd15e78a8018d496461a7dc258764eac72f7a19"
 dependencies = [
  "fxhash",
  "num-bigint",
@@ -582,9 +574,9 @@ dependencies = [
 
 [[package]]
 name = "celox-runtime"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8a218570c5597a9c939e548b916a27f859eb0c500de596b870b9f2d6bbdc0e6"
+checksum = "fe4f9e4f26eacc44a834274f78c0b8dd2b59b2f02f05224cad52ba2f6e1ebd2d"
 dependencies = [
  "bit-set",
  "celox-design",
@@ -603,9 +595,9 @@ dependencies = [
 
 [[package]]
 name = "celox-sir"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b6aae1d25b1bc456f086e947fd84bc5008f12ba812ac990b4e28555f4dd6967"
+checksum = "ed3c0322c94c01e2afd7fc642cf59b707bb23caad6916b0e89ad1dc15306b5fa"
 dependencies = [
  "celox-analysis",
  "celox-design",
@@ -617,9 +609,9 @@ dependencies = [
 
 [[package]]
 name = "celox-sir-opt"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3617d8b5d71657cbd9cbfacf7e8ff5000ecaf773c0fb07b4a0ddac6a64756369"
+checksum = "baa94f0382f16fd9fa2de8ce9a13d1afc6cb2e480871da8b3c3e85d6595a5a3a"
 dependencies = [
  "bit-set",
  "celox-analysis",
@@ -636,9 +628,9 @@ dependencies = [
 
 [[package]]
 name = "celox-slt"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d421edb48f6c0511f001643f5abc5be56c6a90d4d424af64955c3717dabde306"
+checksum = "1e8d5b21d507d7d251ded7a2e689322446c24f6b96b358712a051027574e03ad"
 dependencies = [
  "celox-analysis",
  "celox-design",
@@ -653,9 +645,9 @@ dependencies = [
 
 [[package]]
 name = "celox-state-layout"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "914ff5a256840cf2ad2140dad49ddc94bbae79de56a22993e2185f9d9304ddf6"
+checksum = "4565b73928316ef0ecb57e0e8f9ab0f9257a8691674626d8ed819273847fae4c"
 dependencies = [
  "celox-design",
  "fxhash",
@@ -664,9 +656,9 @@ dependencies = [
 
 [[package]]
 name = "celox-sv-analyzer"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29a17a44237011182b79f73de7580c74484d5e891ce3de1f8021c7770ea0364a"
+checksum = "bf072291d5b86aafc497911aa5e0e7801fd96f988c398bcd250600b5491e3716"
 dependencies = [
  "celox-design",
  "celox-heap",
@@ -680,9 +672,9 @@ dependencies = [
 
 [[package]]
 name = "celox-sv-syntax"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7328d43b010be5978acb94a2419c34359de09f9ff12ec56877fe31376b89ed8e"
+checksum = "86e7e25d3e0669d2aaea153604ffe63a6154601563a3e3302cd14babbbecec86"
 dependencies = [
  "fxhash",
  "num-bigint",
@@ -690,9 +682,9 @@ dependencies = [
 
 [[package]]
 name = "celox-testbench"
-version = "0.17.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b76df2d6c8af655b3762eb9522f4b60bddae0fe1717b4604073dd4d536b1de2e"
+checksum = "7ae4dedc16fdabe6811963b2224252675607ff113c9fad39b12d6c3eb6f757db"
 dependencies = [
  "celox-design",
  "celox-heap",
@@ -932,12 +924,6 @@ name = "dary_heap"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b1e3a325bc115f096c8b77bbf027a7c2592230e70be2d985be950d3d5e60ebe"
-
-[[package]]
-name = "data-encoding"
-version = "2.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "derive_builder"
@@ -1714,15 +1700,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libmimalloc-sys"
-version = "0.1.49"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1765,15 +1742,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 dependencies = [
  "twox-hash",
-]
-
-[[package]]
-name = "matchers"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
-dependencies = [
- "regex-automata",
 ]
 
 [[package]]
@@ -1831,15 +1799,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "mimalloc"
-version = "0.1.52"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
-dependencies = [
- "libmimalloc-sys",
 ]
 
 [[package]]
@@ -2545,15 +2504,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sharded-slab"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
-dependencies = [
- "lazy_static",
-]
-
-[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2781,15 +2731,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thread_local"
-version = "1.1.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "tinystr"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2878,21 +2819,6 @@ name = "tracing-core"
 version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
-
-[[package]]
-name = "tracing-subscriber"
-version = "0.3.24"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
-dependencies = [
- "matchers",
- "once_cell",
- "regex-automata",
- "sharded-slab",
- "thread_local",
- "tracing",
- "tracing-core",
-]
 
 [[package]]
 name = "ts-rs"
@@ -3378,7 +3304,7 @@ dependencies = [
 
 [[package]]
 name = "zams-cosim-celox"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "blake3",
  "celox",
@@ -3389,7 +3315,7 @@ dependencies = [
 
 [[package]]
 name = "zams-cosim-runner-core"
-version = "0.41.0"
+version = "0.42.0"
 
 [[package]]
 name = "zerocopy"

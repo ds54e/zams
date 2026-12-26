@@ -4,8 +4,8 @@
 //! override the grouping in wire order. Logic consumes mapped bits low
 //! first, so three consecutive 64, 64 and 1 bit entries can bind data.
 use super::{
-    io::{Binding, RunnerV4},
-    Flags, Mode, PreparedSv, Result, Scratch, Session,
+    io::{Binding, RunnerV4, PROTOCOL_V4},
+    pipe, Flags, Mode, PreparedSv, Result, Scratch, Session,
 };
 use crate::{
     digital::{self, PeerOutput, Reply},
@@ -16,12 +16,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
-    io::{BufRead, Write},
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
-    process::{ChildStdin, ChildStdout, Command},
+    process::Command,
     rc::Rc,
+    sync::OnceLock,
 };
 use zams_vams::VerylProject;
+
+const LEGACY: &str = "ZAMS_COSIM_RUNNER_V3";
 
 pub(super) struct Controller {
     pub(super) backend: String,
@@ -33,6 +36,7 @@ pub(super) struct Controller {
     top: String,
     inputs: Option<String>,
     outputs: Option<String>,
+    layout: OnceLock<RunnerV4>,
 }
 
 // The codec checks typed field counts and values against the bindings.
@@ -75,7 +79,9 @@ pub(super) fn validate_frame(frame: &str, width: usize, split: bool, adc: bool) 
             validate_vector(remaining.pop().unwrap_or_default(), 1)?;
         }
         for field in remaining {
-            super::rnm::hex64(field)?;
+            if !f64::from_bits(super::rnm::hex64(field)?).is_finite() {
+                return Err("nonfinite controller drive word".into());
+            }
         }
     }
     Ok(())
@@ -203,6 +209,7 @@ pub(super) fn resolve<'a>(
         top: top.clone(),
         inputs: flags.get("--runner-a2d").cloned(),
         outputs: flags.get("--runner-d2a").cloned(),
+        layout: OnceLock::new(),
     }))
 }
 
@@ -311,11 +318,10 @@ impl Controller {
             }
         }
         let mut command = Command::new(&self.program);
-        let output = command
+        command
             .args(["--emit-ports", "--top", &self.top])
-            .args(&self.source_args)
-            .output()
-            .map_err(|e| digital::start_error(&self.program, e))?;
+            .args(&self.source_args);
+        let output = pipe::capture(&mut command, crate::source_text::MAX_DATA_BYTES, pipe::WORK)?;
         if !output.status.success() {
             let diagnostic = String::from_utf8_lossy(&output.stderr);
             if diagnostic.contains("is a process, which Simulator does not run") {
@@ -324,7 +330,7 @@ impl Controller {
             return Err(format!("controller interface: {diagnostic}").into());
         }
         let declaration = String::from_utf8(output.stdout)?;
-        if declaration.contains("// ZAMS_COSIM_RUNNER_V3") {
+        if declaration.contains(&format!("// {LEGACY}")) {
             return Err(digital::upgrade(&self.program.display().to_string()));
         }
         if declaration
@@ -346,8 +352,32 @@ impl Controller {
         if self.check_processes {
             self.interface()?;
         }
-        digital::runner_probe(&self.program)?;
+        let out = pipe::capture(
+            Command::new(&self.program).arg("--protocol"),
+            256,
+            pipe::CONTROL,
+        )?;
+        if out.stdout.starts_with(LEGACY.as_bytes()) {
+            return Err(digital::upgrade(&self.program.display().to_string()));
+        }
+        if !out.status.success() || out.stdout != format!("{PROTOCOL_V4}\n").as_bytes() {
+            return Err(format!(
+                "runner protocol mismatch: {} --protocol expected {PROTOCOL_V4}, got {:?} ({})",
+                self.program.display(),
+                String::from_utf8_lossy(&out.stdout),
+                out.status
+            )
+            .into());
+        }
         self.prepare_v4(session)
+    }
+
+    pub(super) fn layout(&self, stop: u64) -> Result<RunnerV4> {
+        let layout = self.layout.get().ok_or("missing controller layout")?;
+        Ok(RunnerV4 {
+            stop,
+            ..layout.clone()
+        })
     }
 }
 
@@ -365,13 +395,13 @@ impl Write for Capture {
     }
 }
 
-impl digital::HostProtocol for RunnerV4 {
+impl RunnerV4 {
     // OPEN and grant stay local. The scheduler also services private renewals
     // before returning the next public grant. Only Sense/Drive cross the pipe.
-    fn exchange(
+    pub(super) fn exchange(
         &self,
-        mut input: std::io::BufReader<ChildStdout>,
-        mut output: ChildStdin,
+        input: &mut BufReader<pipe::Input>,
+        mut output: impl Write,
         handle: &mut digital::Dispatch<'_>,
     ) -> Result<()> {
         // Peek without consuming. Only EOF after the final Drive is normal.
@@ -384,11 +414,12 @@ impl digital::HostProtocol for RunnerV4 {
         // A pre-v0.24 runner can reject --multi-island before writing
         // anything. Let negotiation diagnose that as a capability mismatch.
         if !self.multi_island() {
-            expect(&mut input, "V4 layout")?;
+            expect(input, "V4 layout")?;
         }
-        self.negotiate(&mut input, &mut output)
+        self.negotiate(input, &mut output)
             .map_err(crate::outcome::input)?;
-        let resolved = self.resolve(&mut input).map_err(crate::outcome::input)?;
+        input.get_mut().arm("V4 Resolve");
+        let resolved = self.resolve(input).map_err(crate::outcome::input)?;
         let capture = Capture::default();
         let mut reply: Reply = Some(Box::new(capture.clone()));
         let mut deliver = |line: &str| -> Result<()> { handle(PeerOutput::Line(line), &mut reply) };
@@ -410,9 +441,11 @@ impl digital::HostProtocol for RunnerV4 {
         let mut tick = 0;
         loop {
             let senses = dispatch(&format!("ZAMS_COSIM {tick}\n"))?;
-            self.sense(&mut output, tick, &senses)?;
-            expect(&mut input, "Drive")?;
-            let frame = self.drive_frame(&mut input, tick, &resolved)?;
+            self.sense(&mut output, tick, &senses)
+                .map_err(|e| format!("V4 Sense at tick {tick}: {e}"))?;
+            input.get_mut().arm("V4 Drive");
+            expect(input, "Drive")?;
+            let frame = self.drive_frame(input, tick, &resolved)?;
             let grant = dispatch(&frame)?;
             if tick == self.stop {
                 break;
@@ -427,6 +460,7 @@ impl digital::HostProtocol for RunnerV4 {
             tick = next;
         }
         drop(output);
+        input.get_mut().finish("EOF after final Drive");
         if !input.fill_buf()?.is_empty() {
             return Err("unexpected V4 runner output after final Drive".into());
         }
@@ -673,7 +707,7 @@ impl Controller {
             args,
             session.stop_fs(),
         )?;
-        Ok(peer.with_protocol(RunnerV4 {
+        let layout = RunnerV4 {
             inputs,
             outputs,
             offer,
@@ -681,10 +715,17 @@ impl Controller {
             capture_bits,
             mapped_bits: super::width(&map.d2a),
             period: (session.mode == Mode::Sampled).then_some(session.period),
-            stop: session.stop.0,
+            // The same layout serves retimed sweep and Monte Carlo trials.
+            stop: 0,
             udn: map.udn != 0,
             logic_width: super::width(&map.d2a).max(1),
-        }))
+        };
+        if let Err(layout) = self.layout.set(layout) {
+            if self.layout.get() != Some(&layout) {
+                return Err("controller layout changed between trials".into());
+            }
+        }
+        Ok(peer)
     }
 }
 

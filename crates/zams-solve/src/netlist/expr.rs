@@ -12,7 +12,7 @@ type Values = BTreeMap<String, f64>;
 // Headers are collected from the assignment list in card order. Keep that
 // order separate from the sorted map used for deterministic dependency walks.
 // Body declarations and sweep bindings have no argument precedence.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct Definitions {
     expressions: BTreeMap<String, String>,
     positions: BTreeMap<String, usize>,
@@ -345,7 +345,12 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
             if s[..n].parse::<f64>().is_ok_and(|v| !v.is_finite()) {
                 return Err(error("non-finite parameter expression"));
             }
-            return (self.lookup)(&s[..n].to_ascii_lowercase());
+            let key = &s[..n];
+            return if key.bytes().any(|b| b.is_ascii_uppercase()) {
+                (self.lookup)(&key.to_ascii_lowercase())
+            } else {
+                (self.lookup)(key)
+            };
         }
         let n = core::numeric_token_len(s);
         if n == 0 {
@@ -360,6 +365,13 @@ impl<F: FnMut(&str) -> Result<Operand>> Parser<'_, F> {
     }
 }
 fn evaluate_partial(s: &str, lookup: impl FnMut(&str) -> Result<Operand>) -> Result<Operand> {
+    // Decimal overrides and model constants need no operator scan. Keep
+    // signs, engineering units and diagnostics in the expression parser.
+    if matches!(s.as_bytes().first(), Some(b'0'..=b'9' | b'.')) {
+        if let Ok(value) = s.parse::<f64>() {
+            return finite(value).map(Some);
+        }
+    }
     let mut parser = Parser {
         rest: s,
         lookup,

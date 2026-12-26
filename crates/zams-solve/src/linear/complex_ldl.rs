@@ -32,7 +32,8 @@ pub struct ComplexSymPlan {
     n: usize,
     a_col_ptr: Vec<usize>,
     a_row_idx: Vec<usize>,
-    parent: Vec<usize>,
+    reach_ptr: Vec<usize>,
+    reach: Vec<usize>,
     l_col_ptr: Vec<usize>,
     l_row_idx: Vec<usize>,
 }
@@ -48,7 +49,7 @@ impl ComplexSymPlan {
         col_ptr: &[usize],
         row_idx: &[usize],
     ) -> Result<Arc<ComplexSymPlan>, FactorError> {
-        if col_ptr.len() != n + 1 {
+        if col_ptr.len().checked_sub(1) != Some(n) {
             return Err(FactorError::DimMismatch);
         }
         if col_ptr[n] != row_idx.len() {
@@ -82,7 +83,8 @@ impl ComplexSymPlan {
 
         // Pass 2: per-column counts of `L` via etree-reach walk.
         let mut l_counts = vec![0usize; n];
-        let mut flag = vec![UNMARKED; n];
+        let mut flag = ancestor;
+        flag.fill(UNMARKED);
         for k in 0..n {
             flag[k] = k;
             for &r in &row_idx[col_ptr[k]..col_ptr[k + 1]] {
@@ -110,10 +112,11 @@ impl ComplexSymPlan {
         // Pass 3: fill row indices via the same walk. Monotonic `k` keeps
         // each column of `L` in strictly ascending row order.
         let mut l_row_idx = vec![0usize; nnz];
-        for f in flag.iter_mut() {
-            *f = UNMARKED;
-        }
-        let mut lnz = vec![0usize; n];
+        flag.fill(UNMARKED);
+        let mut lnz = l_counts;
+        lnz.fill(0);
+        let mut reach_ptr = vec![0; n + 1];
+        let mut reach = Vec::with_capacity(nnz);
         for k in 0..n {
             flag[k] = k;
             for &r in &row_idx[col_ptr[k]..col_ptr[k + 1]] {
@@ -121,7 +124,9 @@ impl ComplexSymPlan {
                 if i >= k {
                     continue;
                 }
+                let path = reach.len();
                 while flag[i] != k {
+                    reach.push(i);
                     let slot = l_col_ptr[i] + lnz[i];
                     l_row_idx[slot] = k;
                     lnz[i] += 1;
@@ -131,14 +136,20 @@ impl ComplexSymPlan {
                     }
                     i = parent[i];
                 }
+                // Numeric LDL prepends each new path to the previous ones.
+                // Reverse paths, then the whole row, to retain that exact order.
+                reach[path..].reverse();
             }
+            reach[reach_ptr[k]..].reverse();
+            reach_ptr[k + 1] = reach.len();
         }
 
         Ok(Arc::new(ComplexSymPlan {
             n,
             a_col_ptr: col_ptr.to_vec(),
             a_row_idx: row_idx.to_vec(),
-            parent,
+            reach_ptr,
+            reach,
             l_col_ptr,
             l_row_idx,
         }))
@@ -178,15 +189,12 @@ pub struct ComplexLdlWorkspace {
     l_val: Vec<Complex64>,
     d_inv: Vec<Complex64>,
     y: Vec<Complex64>,
-    /// Largest entry (max-component norm) of each column of the symmetric input.
-    col_max: Vec<f64>,
-    pattern: Vec<usize>,
-    flag: Vec<usize>,
-    flag_gen: usize,
+    /// Bits of each column's largest absolute component.
+    col_max: Vec<u64>,
     lnz: Vec<usize>,
     /// Largest entry (max-component norm) of `L` in the last factorisation.
     max_multiplier: f64,
-    factored: bool,
+    factored: Option<Arc<ComplexSymPlan>>,
 }
 
 impl ComplexLdlWorkspace {
@@ -195,19 +203,22 @@ impl ComplexLdlWorkspace {
             l_val: vec![Complex64::default(); plan.factor_nnz()],
             d_inv: vec![Complex64::default(); plan.n],
             y: vec![Complex64::default(); plan.n],
-            col_max: vec![0.0; plan.n],
-            pattern: vec![0; plan.n],
-            flag: vec![UNMARKED; plan.n],
-            flag_gen: 0,
+            col_max: vec![0; plan.n],
             lnz: vec![0; plan.n],
             max_multiplier: 0.0,
-            factored: false,
+            factored: None,
         }
     }
 
     #[inline]
     pub fn is_factored(&self) -> bool {
+        self.factored.is_some()
+    }
+
+    fn matches(&self, plan: &ComplexSymPlan) -> bool {
         self.factored
+            .as_deref()
+            .is_some_and(|p| std::ptr::eq(p, plan))
     }
 
     /// Largest elimination multiplier of the last factorisation. The pivots
@@ -229,7 +240,8 @@ impl ComplexSymPlan {
         ws: &mut ComplexLdlWorkspace,
     ) -> Result<(), FactorError> {
         // Invalidate first: no early return may leave stale factors usable.
-        ws.factored = false;
+        let previous = ws.factored.take();
+        ws.max_multiplier = 0.0;
         if values.len() != self.a_col_ptr[self.n] {
             return Err(FactorError::DimMismatch);
         }
@@ -237,46 +249,40 @@ impl ComplexSymPlan {
             || ws.d_inv.len() != self.n
             || ws.y.len() != self.n
             || ws.col_max.len() != self.n
-            || ws.pattern.len() != self.n
-            || ws.flag.len() != self.n
             || ws.lnz.len() != self.n
         {
             return Err(FactorError::SymbolicMismatch);
         }
 
         let n = self.n;
-        ws.flag_gen = ws.flag_gen.wrapping_add(1);
         let zero = Complex64::default();
-        for v in ws.y.iter_mut() {
-            *v = zero;
-        }
-        for f in ws.flag.iter_mut() {
-            *f = UNMARKED;
-        }
-        for c in ws.lnz.iter_mut() {
-            *c = 0;
-        }
+        ws.y.fill(zero);
+        ws.lnz.fill(0);
 
         // The pattern may hold only the upper triangle, so every entry counts
         // for both its column and its row.
-        ws.col_max.fill(0.0);
+        ws.col_max.fill(0);
         for k in 0..n {
+            let mut largest = ws.col_max[k];
             for p in self.a_col_ptr[k]..self.a_col_ptr[k + 1] {
                 let v = values[p];
-                let size = v.re.abs().max(v.im.abs());
-                for i in [k, self.a_row_idx[p]] {
-                    ws.col_max[i] = ws.col_max[i].max(size);
+                // Nonnegative IEEE encodings sort by magnitude, with every
+                // infinity and NaN above all finite components.
+                let size = v.re.abs().to_bits().max(v.im.abs().to_bits());
+                if size >= f64::INFINITY.to_bits() {
+                    return Err(FactorError::NonFinite { col: k });
                 }
+                largest = largest.max(size);
+                let i = self.a_row_idx[p];
+                ws.col_max[i] = ws.col_max[i].max(size);
             }
+            ws.col_max[k] = largest;
         }
 
         let mut d_max: f64 = 0.0;
-        ws.max_multiplier = 0.0;
 
         for k in 0..n {
-            // --- pattern + scatter A[:,k] upper into y -----------------
-            let mut top = n;
-            ws.flag[k] = k;
+            // Scatter the upper triangle in input order, including duplicates.
             let mut diag = zero;
             for p in self.a_col_ptr[k]..self.a_col_ptr[k + 1] {
                 let row = self.a_row_idx[p];
@@ -285,30 +291,12 @@ impl ComplexSymPlan {
                     diag += v;
                 } else if row < k {
                     ws.y[row] += v;
-                    let mut i = row;
-                    let mut len = 0usize;
-                    while ws.flag[i] != k {
-                        ws.pattern[len] = i;
-                        len += 1;
-                        ws.flag[i] = k;
-                        if self.parent[i] == NO_PARENT {
-                            break;
-                        }
-                        i = self.parent[i];
-                    }
-                    while len > 0 {
-                        len -= 1;
-                        top -= 1;
-                        ws.pattern[top] = ws.pattern[len];
-                    }
                 }
             }
 
             // --- numeric up-looking elimination (NO conjugation) -------
             let mut d = diag;
-            while top < n {
-                let i = ws.pattern[top];
-                top += 1;
+            for &i in &self.reach[self.reach_ptr[k]..self.reach_ptr[k + 1]] {
                 let yi = ws.y[i];
                 ws.y[i] = zero;
                 let col_start = self.l_col_ptr[i];
@@ -336,7 +324,7 @@ impl ComplexSymPlan {
             }
             // `d_max` alone accepts any nonzero first pivot, however small it
             // is against the off-diagonal entries it has to eliminate.
-            if d_norm < PIVOT_TOL * d_max.max(ws.col_max[k]) {
+            if d_norm < PIVOT_TOL * d_max.max(f64::from_bits(ws.col_max[k])) {
                 return Err(FactorError::SingularPivot {
                     col: k,
                     pivot: d_norm,
@@ -356,7 +344,11 @@ impl ComplexSymPlan {
             ws.d_inv[k] = d_inv;
         }
 
-        ws.factored = true;
+        ws.factored = Some(
+            previous
+                .filter(|p| Arc::ptr_eq(p, self))
+                .unwrap_or_else(|| self.clone()),
+        );
         Ok(())
     }
 
@@ -369,11 +361,10 @@ impl ComplexSymPlan {
         if rhs.len() != self.n {
             return Err(FactorError::DimMismatch);
         }
-        if !ws.factored {
+        if !ws.matches(self) {
             return Err(FactorError::SymbolicMismatch);
         }
-        solve_single(self, ws, rhs);
-        Ok(())
+        solve_single(self, ws, rhs)
     }
 
     /// Solve `A x_i = rhs_i` for every RHS. Produces bit-identical output
@@ -383,7 +374,7 @@ impl ComplexSymPlan {
         ws: &ComplexLdlWorkspace,
         rhss: &mut [&mut [Complex64]],
     ) -> Result<(), FactorError> {
-        if !ws.factored {
+        if !ws.matches(self) {
             return Err(FactorError::SymbolicMismatch);
         }
         for r in rhss.iter() {
@@ -391,23 +382,19 @@ impl ComplexSymPlan {
                 return Err(FactorError::DimMismatch);
             }
         }
-        const TILE: usize = 8;
-        let mut base = 0usize;
-        while base < rhss.len() {
-            let end = (base + TILE).min(rhss.len());
-            let (_head, tail) = rhss.split_at_mut(base);
-            let slice = &mut tail[..end - base];
-            for r in slice.iter_mut() {
-                solve_single(self, ws, r);
-            }
-            base = end;
+        for r in rhss {
+            solve_single(self, ws, r)?;
         }
         Ok(())
     }
 }
 
 #[inline]
-fn solve_single(plan: &ComplexSymPlan, ws: &ComplexLdlWorkspace, rhs: &mut [Complex64]) {
+fn solve_single(
+    plan: &ComplexSymPlan,
+    ws: &ComplexLdlWorkspace,
+    rhs: &mut [Complex64],
+) -> Result<(), FactorError> {
     let n = plan.n;
     // Forward substitution: L y = b, L unit lower.
     for i in 0..n {
@@ -417,10 +404,8 @@ fn solve_single(plan: &ComplexSymPlan, ws: &ComplexLdlWorkspace, rhs: &mut [Comp
             let lv = ws.l_val[p];
             rhs[r] -= lv * xi;
         }
-    }
-    // Diagonal scale: y <- D^{-1} y.
-    for i in 0..n {
-        rhs[i] = rhs[i] * ws.d_inv[i];
+        // Later columns touch only larger indices.
+        rhs[i] = xi * ws.d_inv[i];
     }
     // Backward substitution: Lᵀ z = y (NO conjugation — complex symmetric).
     for i in (0..n).rev() {
@@ -430,8 +415,12 @@ fn solve_single(plan: &ComplexSymPlan, ws: &ComplexLdlWorkspace, rhs: &mut [Comp
             let lv = ws.l_val[p];
             xi -= lv * rhs[r];
         }
+        if !xi.is_finite() {
+            return Err(FactorError::NonFinite { col: i });
+        }
         rhs[i] = xi;
     }
+    Ok(())
 }
 
 /// Factor and solve four frequencies that share one symbolic plan.

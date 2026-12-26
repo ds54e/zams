@@ -1,7 +1,7 @@
 //! One-sided cyclostationary noise about a single-tone HB orbit.
 use super::{
     fft,
-    pac::{conversion_grid, GridTransform},
+    pac::{conversion_grid, Conversion, GridTransform, SidebandAnalysis},
     Circuit, HarmonicBalance, GROUND, Z,
 };
 use crate::circuit::Diode;
@@ -137,6 +137,14 @@ enum Adjoint {
     Sidebands(Vec<Z>),
 }
 
+// Both grids belong to one immutable orbit. Only device spectra are
+// reusable here, never results from a user-supplied stateful callback.
+struct NoiseGrid {
+    shifted: Vec<Vec<Z>>,
+    states: Vec<Vec<f64>>,
+    sources: Vec<Vec<NoiseSource>>,
+}
+
 impl Adjoint {
     fn envelope<'a>(
         &'a self,
@@ -231,45 +239,115 @@ impl Circuit {
         })
     }
 
-    fn forced_noise(
+    /// Like hb_pnoise_devices, in input order, including repeated offsets.
+    pub fn hb_pnoise_sweep(
         &self,
         orbit: &HarmonicBalance,
-        hz: f64,
+        frequencies: &[f64],
+        probes: [(Node, Node); 2],
+    ) -> Result<Vec<HbCrossNoisePoint>> {
+        self.hb_model_noise_sweep(orbit, frequencies, probes, true)
+    }
+
+    /// Sample model noise once on both phase grids. Recompute the signed
+    /// conversion, adjoints, noise folds and verification at every offset.
+    pub fn hb_model_noise_sweep(
+        &self,
+        orbit: &HarmonicBalance,
+        frequencies: &[f64],
+        probes: [(Node, Node); 2],
+        flicker: bool,
+    ) -> Result<Vec<HbCrossNoisePoint>> {
+        let selectors = self.noise_selectors(orbit, frequencies, probes)?;
+        let plan = self.prepare_hb_conversion(orbit, SidebandAnalysis::Noise)?;
+        let model = |t, bias: &[f64]| self.periodic_model_noise(t, bias, flicker);
+        let mut grid = GridTransform::new(self.workspace.lock().unwrap().workers);
+        let mut sample = |n: usize, shift: f64| -> Result<_> {
+            let shifted = super::shifted_harmonics(&orbit.harmonics, TAU * shift / n as f64);
+            let states = grid.synthesize(&shifted, n)?;
+            let mut sources = Vec::with_capacity(n);
+            for (i, bias) in states.iter().enumerate() {
+                let t = ((i as f64 + shift) / n as f64) / orbit.frequency_hz;
+                sources.push(model(t, bias)?);
+            }
+            Ok(NoiseGrid {
+                shifted,
+                states,
+                sources,
+            })
+        };
+        let m = orbit.pnoise_sample_count();
+        let grids = [sample(m, 0.)?, sample(m + 1, FRAC_1_SQRT_2)?];
+        let k = orbit.harmonics.len() - 1;
+        plan.sweep(self, orbit.frequency_hz, k, frequencies, |system, hz| {
+            self.forced_point(orbit, hz, &selectors, system, Some(&grids), model)
+        })
+    }
+
+    fn noise_selectors(
+        &self,
+        orbit: &HarmonicBalance,
+        frequencies: &[f64],
         [a, b]: [(Node, Node); 2],
-        mut sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
-    ) -> Result<HbCrossNoisePoint> {
-        if !hz.is_finite() || hz < 0. || !orbit.frequency_hz.recip().is_finite() {
+    ) -> Result<Vec<Vec<Z>>> {
+        if frequencies.is_empty()
+            || frequencies.iter().any(|&f| !f.is_finite() || f < 0.)
+            || !orbit.frequency_hz.recip().is_finite()
+        {
             return Err(error("invalid HB PNoise frequency or orbit period"));
         }
         if [a, b].contains(&(GROUND, GROUND)) {
             return Err(error("invalid HB PNoise probe"));
         }
-        let system = self.hb_sideband_system(orbit, hz, super::pac::SidebandAnalysis::Noise)?;
+        let mut selectors = vec![self.output_selector(a)?];
+        if a != b {
+            selectors.push(self.output_selector(b)?);
+        }
+        Ok(selectors)
+    }
+
+    fn forced_noise(
+        &self,
+        orbit: &HarmonicBalance,
+        hz: f64,
+        probes: [(Node, Node); 2],
+        sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
+    ) -> Result<HbCrossNoisePoint> {
+        let selectors = self.noise_selectors(orbit, &[hz], probes)?;
+        let system = self.hb_sideband_system(orbit, hz, SidebandAnalysis::Noise)?;
+        self.forced_point(orbit, hz, &selectors, &system, None, sources)
+    }
+
+    fn forced_point(
+        &self,
+        orbit: &HarmonicBalance,
+        hz: f64,
+        selectors: &[Vec<Z>],
+        system: &Conversion,
+        grids: Option<&[NoiseGrid; 2]>,
+        mut sources: impl FnMut(f64, &[f64]) -> Result<Vec<NoiseSource>>,
+    ) -> Result<HbCrossNoisePoint> {
         let center = system.uncoupled_center();
-        let readout = |probe| -> Result<Adjoint> {
-            let selector = self.output_selector(probe)?;
+        let readout = |selector: &Vec<Z>| -> Result<Adjoint> {
             if let Some(factor) = &center {
                 // HB uses Aᴴ rather than Aᵀ. The voltage selector is real.
                 let mut work = vec![Z::default(); selector.len()];
-                let mut h = factor.refined_adjoint(&selector, &mut work)?;
+                let mut h = factor.refined_adjoint(selector, &mut work)?;
                 for v in &mut h {
                     *v = v.conj();
                 }
                 Ok(Adjoint::Constant(h))
             } else {
                 Ok(Adjoint::Sidebands(
-                    system.readout_adjoint(&selector, &mut Default::default())?,
+                    system.readout_adjoint(selector, &mut Default::default())?,
                 ))
             }
         };
-        let mut adjoints = vec![readout(a)?];
-        if a != b {
-            adjoints.push(readout(b)?);
-        }
+        let adjoints = selectors.iter().map(readout).collect::<Result<Vec<_>>>()?;
         let k = orbit.harmonics.len() - 1;
         let dim = self.core.init.len();
         let mut bands =
-            self.project_noise(orbit, hz, &adjoints, Projection::Total, |t, x, _| {
+            self.project_noise(orbit, hz, &adjoints, Projection::Total, grids, |t, x, _| {
                 sources(t, x)
             })?;
 
@@ -482,6 +560,7 @@ impl Circuit {
             offset_hz,
             &[Adjoint::Sidebands(lambda)],
             projection,
+            None,
             |t, x, ids| self.periodic_noise_ids(t, x, true, ids),
         )?;
         let em = self.lumped_phase_band(
@@ -504,12 +583,13 @@ impl Circuit {
         hz: f64,
         adjoints: &[Adjoint],
         projection: Projection,
+        grids: Option<&[NoiseGrid; 2]>,
         mut sources: impl FnMut(f64, &[f64], Option<&mut Vec<Arc<str>>>) -> Result<Vec<NoiseSource>>,
     ) -> Result<[Band; 2]> {
         let k = orbit.harmonics.len() - 1;
         let dim = self.core.init.len();
         let m = orbit.pnoise_sample_count();
-        let workers = self.workspace.lock().unwrap().workers;
+        let workers = grids.map_or_else(|| self.workspace.lock().unwrap().workers, |_| 1);
         let mut grid = GridTransform::new(workers);
         let mut laws = Vec::new();
         let mut average = |n: usize, shift: f64| -> Result<[Band; 2]> {
@@ -521,14 +601,22 @@ impl Circuit {
                     .collect::<Result<Vec<_>>>()
             });
             let weights = [full?, half?];
-            let shifted = super::shifted_harmonics(&orbit.harmonics, offset);
+            let cached = grids.map(|g| &g[n - m]);
+            let fresh;
+            let (shifted, states) = if let Some(g) = cached {
+                (&g.shifted, &g.states)
+            } else {
+                let shifted = super::shifted_harmonics(&orbit.harmonics, offset);
+                let states = grid.synthesize(&shifted, n)?;
+                fresh = (shifted, states);
+                (&fresh.0, &fresh.1)
+            };
             let mut bands: [Band; 2] = Default::default();
             let mut pairs: Vec<Vec<[[crate::noise::PairGain; 2]; 2]>> = Vec::new();
             let mut traces: Vec<Trace> = Vec::new();
-            let states = grid.synthesize(&shifted, n)?;
             let mut shots: BTreeMap<_, Vec<_>> = BTreeMap::new();
             for diode in &self.core.diodes {
-                if let Some(shot) = JunctionShot::crossing(diode, &states) {
+                if let Some(shot) = JunctionShot::crossing(diode, states) {
                     shots.entry((diode.p, diode.n)).or_default().push(shot);
                 }
             }
@@ -576,8 +664,14 @@ impl Circuit {
                 let mut pair_index = 0;
                 let mut ids = Vec::new();
                 let capture = record || (projection == Projection::Baseband && i == 0 && n == m);
-                let local = sources(t, bias, capture.then_some(&mut ids))?;
-                for (position, source) in local.into_iter().enumerate() {
+                let live;
+                let local = if let Some(g) = cached {
+                    &g.sources[i]
+                } else {
+                    live = sources(t, bias, capture.then_some(&mut ids))?;
+                    &live
+                };
+                for (position, source) in local.iter().enumerate() {
                     let id = ids.get(position);
                     if let Some(pair) = source.pair(dim)? {
                         if i == 0 {
@@ -655,7 +749,7 @@ impl Circuit {
             }
             for ((p, n), group) in shots {
                 for shot in group {
-                    let weights = shot.weights(&shifted);
+                    let weights = shot.weights(shifted);
                     for (j, i) in shot.matched.into_iter().enumerate() {
                         let density = shot_noise(shot.current[i]) * weights[i];
                         project(
@@ -1052,15 +1146,19 @@ fn envelope(
         .map(|j| (j, super::phase((j as f64 - k as f64) * offset)))
         .collect();
     let mut samples = vec![Z::default(); dim * m];
-    grid.inverse(
+    // Reuse the HB FFT's cached roots on the odd verification grid too.
+    grid.run(
         dim,
         m,
         |row, bins| {
+            bins.fill(Z::default());
             for &(j, rotation) in &rotations {
                 bins[(j + m - k) % m] = lambda[j * dim + row] * rotation;
             }
+            fft(bins, true);
+            Ok(())
         },
-        |row, bins| {
+        |row, bins, ()| {
             samples[row * m..][..m].copy_from_slice(bins);
         },
     )?;

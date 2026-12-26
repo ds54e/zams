@@ -1,7 +1,6 @@
 //! Topological schedules for the triangular solves on BTF diagonal blocks.
 use super::helix::HelixLu;
 use super::panel::{Column, SolveRow};
-use super::NONE;
 use crate::linear::{parallel, parallel_chunks, parallel_jobs, workers_for};
 
 // Budget branch and block solves in rows, and cheaper coupling sums in
@@ -98,8 +97,9 @@ pub(super) struct Subtrees {
 
 impl Subtrees {
     pub(super) fn new(first: usize, groups: Vec<Vec<usize>>) -> Self {
-        let sizes = groups.iter().map(Vec::len).collect();
-        let order: Vec<_> = groups.into_iter().flatten().collect();
+        let sizes: Vec<_> = groups.iter().map(Vec::len).collect();
+        let mut order = Vec::with_capacity(sizes.iter().sum());
+        order.extend(groups.into_iter().flatten());
         let mut slot = vec![0; order.len()];
         for (i, &k) in order.iter().enumerate() {
             slot[k - first] = i;
@@ -298,7 +298,7 @@ impl SolvePlan {
             batch.size += block.end - block.first;
             batch.blocks.push(block);
         }
-        let mut position = vec![NONE; n];
+        let mut position = ids;
         let mut offset = 0;
         for b in groups.iter().flatten().flat_map(|batch| &batch.blocks) {
             for p in &mut position[b.first..b.end] {
@@ -321,7 +321,8 @@ impl SolvePlan {
         // Reduce high-fan-in coupling rows in fixed-size segments. The
         // segment boundaries and addition order are independent of workers.
         let mut reductions = vec![Vec::new(); groups.len()];
-        let mut reduced = vec![false; n];
+        let limit = n / 8 + 1;
+        let mut forward_work = vec![0; n];
         for (level, batches) in groups.iter_mut().enumerate() {
             for block in batches.iter_mut().flat_map(|b| &mut b.blocks) {
                 let branch = tree.as_ref().filter(|t| t.first == block.first);
@@ -341,10 +342,10 @@ impl SolvePlan {
                         continue;
                     }
                     let i = row[0].0;
-                    reduced[branch
+                    forward_work[branch
                         .and_then(|t| t.order.get(i))
                         .copied()
-                        .unwrap_or(block.first + i)] = true;
+                        .unwrap_or(block.first + i)] = limit;
                     let start = segments.len();
                     segments.extend(
                         row.chunks(SEGMENT_TERMS)
@@ -355,47 +356,46 @@ impl SolvePlan {
                 block.incoming = keep;
             }
         }
-        // A single nonzero on a supply can reach the entire circuit.
-        // Bound triangular work from each starting row, saturating at the
-        // larger compact crossover. A segmented row must always exceed
-        // either budget so its dense sum retains the same rounding.
-        let limit = n / 8 + 1;
-        let mut cost = vec![0usize; 2 * n];
+        let mut solution_slot = vec![0; n];
+        for (&original, &slot) in perm.iter().zip(&position) {
+            solution_slot[original] = slot;
+        }
+        // Traverse events in reverse, indexing costs directly by pivot. Each
+        // backward cost is written before use, so reuse the position buffer.
+        // Segmented rows are already saturated to force dense summation.
+        let mut backward_work = position;
         for (event, &k) in events.iter().enumerate().rev() {
-            let c = column(k);
-            let mut total = 1;
             if event == forward[k] {
-                if reduced[k] {
-                    cost[event] = limit;
+                let mut total = 1 + backward_work[k];
+                if forward_work[k] == limit || total >= limit {
+                    forward_work[k] = limit;
                     continue;
                 }
-                total += cost[backward[k]];
+                let c = column(k);
                 for &i in &c.rows[c.diagonal + 1..] {
-                    total += cost[forward[i]];
+                    total += forward_work[i];
                     if total >= limit {
                         break;
                     }
                 }
+                forward_work[k] = total.min(limit);
             } else {
+                let c = column(k);
+                let mut total = 1;
                 for &i in &c.rows[..c.diagonal] {
-                    total += cost[backward[i]];
+                    total += backward_work[i];
                     if total >= limit {
                         break;
                     }
                 }
                 for &(i, _) in &off[k] {
-                    total += cost[forward[i]];
+                    total += forward_work[i];
                     if total >= limit {
                         break;
                     }
                 }
+                backward_work[k] = total.min(limit);
             }
-            cost[event] = total.min(limit);
-        }
-        let forward_work = forward.iter().map(|&e| cost[e]).collect();
-        let mut solution_slot = vec![0; n];
-        for (&original, &slot) in perm.iter().zip(&position) {
-            solution_slot[original] = slot;
         }
         Self {
             tree,
@@ -484,6 +484,13 @@ impl SolvePlan {
         column: impl Fn(usize) -> Column<'a, I> + Sync,
     ) {
         let budget = lu.solve_workers();
+        // Without coupling or parallel branches, one pivot-order sweep
+        // visits each destination in exactly the same order as the schedule.
+        if budget == 1 && lu.symbolic.off_count == 0 {
+            gather(lu, rhs, work);
+            solve_tail(work, 0, 0, &column, |i| i);
+            return;
+        }
         let mut offset = 0;
         for (level, segments) in self.levels.iter().zip(&self.reductions) {
             // All but the last batch contain at least 512 rows. Keep small
@@ -580,6 +587,12 @@ impl SolvePlan {
     }
 
     pub(super) fn unpermute(&self, lu: &HelixLu, work: &[f64], rhs: &mut [f64]) {
+        if lu.solve_workers() == 1 && lu.symbolic.off_count == 0 && self.tree.is_some() {
+            for (&j, &v) in lu.symbolic.perm.iter().zip(work) {
+                rhs[j] = v * lu.col_scale[j];
+            }
+            return;
+        }
         let unpermute = |start: usize, out: &mut [f64]| {
             for ((v, &src), &scale) in out
                 .iter_mut()

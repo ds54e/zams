@@ -2,7 +2,7 @@
 //! A panel stores its diagonal block and rectangular tail in row-major order.
 //! The diagonal holds D, the unit diagonal of L is implicit.
 use super::{ordering, CscPattern, Matrix};
-use crate::linear::{schur_warning_threshold, Metrics, RELATIVE_LIMIT};
+use crate::linear::{all_finite, schur_warning_threshold, Metrics, RELATIVE_LIMIT};
 use std::sync::Arc;
 
 // Bump whenever the arithmetic schedule or certificate changes.
@@ -19,6 +19,7 @@ pub(crate) struct Plan {
     inverse: Vec<u32>,
     panels: Vec<Panel>,
     rows: Vec<u32>,
+    updates: Option<Updates>,
     slots: usize,
     scalar_tree: bool,
 }
@@ -30,6 +31,45 @@ struct Panel {
     start: usize,
     end: usize,
     offset: usize,
+}
+
+// Each child's sorted tail intersects a sequence of later panels. Bucket
+// the child IDs once in increasing order, exactly as in the numeric sort.
+#[derive(Debug)]
+struct Updates {
+    ends: Vec<usize>,
+    children: Vec<u32>,
+}
+
+impl Updates {
+    fn new(panels: &[Panel], rows: &[u32], mut owner: Vec<u32>) -> Self {
+        for (id, p) in panels.iter().enumerate() {
+            owner[p.col as usize..(p.col + p.width) as usize].fill(id as u32);
+        }
+        let panel = |r: u32| owner[r as usize] as usize;
+        let edges = || {
+            panels.iter().enumerate().flat_map(|(id, p)| {
+                rows[p.start + p.width as usize..p.end]
+                    .chunk_by(|&a, &b| panel(a) == panel(b))
+                    .map(move |run| (id as u32, panel(run[0])))
+            })
+        };
+        let mut ends = vec![0; panels.len() + 1];
+        for (_, parent) in edges() {
+            ends[parent + 1] += 1;
+        }
+        let mut count = 0;
+        for end in &mut ends[1..] {
+            count += std::mem::replace(end, count);
+        }
+        let mut children = vec![0; count];
+        for (id, parent) in edges() {
+            let dst = &mut ends[parent + 1];
+            children[*dst] = id;
+            *dst += 1;
+        }
+        Self { ends, children }
+    }
 }
 
 #[derive(Debug)]
@@ -55,10 +95,10 @@ impl Lists {
     fn push(&mut self, row: u32, panel: usize) {
         self.next[panel] = std::mem::replace(&mut self.head[row as usize], panel as u32);
     }
-    fn drain(&mut self, row: usize, out: &mut Vec<usize>) {
+    fn drain(&mut self, row: usize, out: &mut Vec<u32>) {
         let mut i = std::mem::replace(&mut self.head[row], END);
         while i != END {
-            out.push(i as usize);
+            out.push(i);
             i = self.next[i as usize];
         }
     }
@@ -83,8 +123,14 @@ impl Plan {
             return Err(over_budget());
         }
         let mut inverse = vec![0; dim];
-        for &(node, branch, _) in &rails {
-            if node == branch || inverse[node] == END || inverse[branch] == END {
+        for &(node, branch, sign) in &rails {
+            if node >= dim
+                || branch >= dim
+                || sign.abs() != 1.
+                || node == branch
+                || inverse[node] == END
+                || inverse[branch] == END
+            {
                 return Ok(None);
             }
             inverse[node] = END;
@@ -105,14 +151,28 @@ impl Plan {
         };
         graph.col_ptr.push(0);
         for &i in &order {
-            graph.row_idx.extend(
-                a.row(i)
-                    .iter()
-                    .filter_map(|&(j, _)| (inverse[j] != END).then_some(inverse[j] as usize)),
-            );
+            for &(j, _) in a.row(i) {
+                let Some(&v) = inverse.get(j) else {
+                    return Ok(None);
+                };
+                if v != END {
+                    graph.row_idx.push(v as usize);
+                }
+            }
             graph.col_ptr.push(graph.row_idx.len());
         }
-        let (perm, _) = ordering::btf_amd(&graph, &(0..n).collect::<Vec<_>>());
+        // A connected ladder is a single wide AMD tree. peel_tree emits
+        // both ends at every depth, breaking ties by increasing vertex ID.
+        let neighbors = |j| graph.row_idx[graph.column(j)].iter().copied();
+        let ladder =
+            n >= 2048 && (0..n).all(|j| neighbors(j).eq(j.saturating_sub(1)..=(j + 1).min(n - 1)));
+        let perm = if ladder {
+            (0..n)
+                .map(|k| if k % 2 == 0 { k / 2 } else { n - 1 - k / 2 })
+                .collect()
+        } else {
+            ordering::btf_amd(&graph, &(0..n).collect::<Vec<_>>()).0
+        };
         drop(graph);
         order = perm.into_iter().map(|j| order[j]).collect();
         for (j, &i) in order.iter().enumerate() {
@@ -120,8 +180,8 @@ impl Plan {
         }
 
         let mut lists = Lists::new(n);
-        let mut panels = Vec::<Panel>::new();
-        let mut rows = Vec::<u32>::new();
+        let mut panels = Vec::<Panel>::with_capacity(n);
+        let mut rows = Vec::<u32>::with_capacity(2 * n);
         let mut slots = 0;
         let mut column = Vec::new();
         let mut children = Vec::new();
@@ -136,11 +196,13 @@ impl Plan {
             );
             lists.drain(j, &mut children);
             for child in children.drain(..) {
-                let p = &panels[child];
+                let p = &panels[child as usize];
                 column.extend_from_slice(&rows[p.start + p.width as usize + 1..p.end]);
             }
-            column.sort_unstable();
-            column.dedup();
+            if column.len() > 2 {
+                column.sort_unstable();
+                column.dedup();
+            }
             // Fundamental supernodes only. Identical trailing structure
             // guarantees that a child panel needs just one scatter map.
             if let Some(p) = panels.last_mut().filter(|p| {
@@ -169,11 +231,17 @@ impl Plan {
                 lists.push(column[1], panels.len() - 1);
             }
         }
+        let scalar_tree = panels.iter().all(|p| p.end - p.start <= 2);
+        // Keep the original streaming lists if the extra index would
+        // exceed the plan budget. Reuse the symbolic list heads as scratch.
+        let updates = (!scalar_tree && slots * 8 + rows.len() * 8 + n * 104 <= budget)
+            .then(|| Updates::new(&panels, &rows, lists.head));
         Ok(Some(Arc::new(Self {
             rails,
             order,
             inverse,
-            scalar_tree: panels.iter().all(|p| p.end - p.start <= 2),
+            scalar_tree,
+            updates,
             panels,
             rows,
             slots,
@@ -189,12 +257,29 @@ impl Plan {
     }
 
     pub(crate) fn factor(self: &Arc<Self>, a: &Matrix, mut data: Vec<f64>) -> Option<Factor> {
+        if a.dim() != self.inverse.len() {
+            return None;
+        }
+        // Each nonzero upper entry must match a unique lower entry. Equal
+        // counts exclude extra lower entries without a second reverse lookup.
+        // Only positive zero may stand in for an absent coordinate.
+        let mut balance = 0isize;
         for i in 0..a.dim() {
             for &(j, v) in a.row(i) {
-                if !v.is_finite() || (i != j && v.to_bits() != entry(a, j, i).to_bits()) {
+                if j >= a.dim() || !v.is_finite() {
                     return None;
                 }
+                if i == j || v.to_bits() == 0 {
+                    continue;
+                }
+                if i < j && v.to_bits() != entry(a, j, i).to_bits() {
+                    return None;
+                }
+                balance += if i < j { 1 } else { -1 };
             }
+        }
+        if balance != 0 {
+            return None;
         }
         for &(node, branch, sign) in &self.rails {
             if a.get(branch, node) != sign
@@ -203,19 +288,32 @@ impl Plan {
                 return None;
             }
         }
-        data.clear();
-        data.try_reserve_exact(self.slots).ok()?;
-        data.resize(self.slots, 0.);
+        if !self.scalar_tree || data.len() != self.slots {
+            data.clear();
+            data.try_reserve_exact(self.slots).ok()?;
+            data.resize(self.slots, 0.);
+        }
         let threshold = schur_warning_threshold(a.dim());
         // With at most one later neighbor per vertex, a scalar pivot
         // changes only the parent diagonal. No scatter map or update lists.
         if self.scalar_tree {
             for (p, &i) in self.panels.iter().zip(&self.order) {
-                data[p.offset] = entry(a, i, i);
+                // Every slot is overwritten. Keep the unmodified diagonal
+                // in the parent edge until the pivot check consumes it.
+                let d = entry(a, i, i);
+                data[p.offset] = d;
+                if p.end - p.start == 2 {
+                    data[p.offset + 1] = d;
+                }
             }
             for (p, &i) in self.panels.iter().zip(&self.order) {
                 let d = data[p.offset];
-                if !(d.is_finite() && d > 0. && d > threshold * entry(a, i, i)) {
+                let original = if p.end - p.start == 2 {
+                    data[p.offset + 1]
+                } else {
+                    entry(a, i, i)
+                };
+                if !(d.is_finite() && d > 0. && d > threshold * original) {
                     return None;
                 }
                 if p.end - p.start == 2 {
@@ -235,7 +333,8 @@ impl Plan {
             });
         }
         let mut map = vec![0u32; self.order.len()];
-        let mut lists = Lists::new(self.order.len());
+        let streaming = self.updates.is_none();
+        let mut lists = Lists::new(if streaming { self.order.len() } else { 0 });
         let mut cursors = vec![0; self.panels.len()];
         let mut active = Vec::new();
         let mut diag = [0.; WIDTH];
@@ -249,7 +348,6 @@ impl Plan {
             let (done, todo) = data.split_at_mut(p.offset);
             let block = &mut todo[..rows.len() * w];
             for j in 0..w {
-                lists.drain(col + j, &mut active);
                 for &(i, v) in a.row(self.order[col + j]) {
                     let r = self.inverse[i];
                     if r != END && r as usize >= col + j {
@@ -258,8 +356,18 @@ impl Plan {
                 }
                 diag[j] = block[j * w + j];
             }
-            active.sort_unstable();
-            for child in active.drain(..) {
+            let children = if let Some(u) = &self.updates {
+                &u.children[u.ends[id]..u.ends[id + 1]]
+            } else {
+                active.clear();
+                for j in col..col + w {
+                    lists.drain(j, &mut active);
+                }
+                active.sort_unstable();
+                &active
+            };
+            for &child in children {
+                let child = child as usize;
                 let c = &self.panels[child];
                 let cw = c.width as usize;
                 let start = cursors[child];
@@ -290,7 +398,7 @@ impl Plan {
                     }
                 }
                 cursors[child] += count;
-                if count < tail.len() {
+                if streaming && count < tail.len() {
                     lists.push(tail[count], child);
                 }
             }
@@ -317,10 +425,12 @@ impl Plan {
             }
             if w < rows.len() {
                 cursors[id] = p.start + w;
-                lists.push(rows[w], id);
+                if streaming {
+                    lists.push(rows[w], id);
+                }
             }
         }
-        data.iter().all(|v| v.is_finite()).then(|| Factor {
+        all_finite(&data).then(|| Factor {
             plan: self.clone(),
             data,
         })
@@ -485,6 +595,9 @@ impl Factor {
         buffer: Vec<f64>,
         work: &mut Vec<f64>,
     ) -> Option<(Vec<f64>, Metrics, f64)> {
+        if a.dim() != self.plan.inverse.len() || b.len() != a.dim() || !all_finite(b) {
+            return None;
+        }
         let mut x = self.apply(a, b, buffer, work);
         let mut check = a.ldl_residual(&x, b, workers);
         if check.0 > 1e-13 || check.1 > RELATIVE_LIMIT {
@@ -511,6 +624,52 @@ impl Factor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checked_ldl_inputs_and_empty_systems() -> crate::Result<()> {
+        for n in 0..=1 {
+            let mut a = Matrix::new(n);
+            assert!(Plan::build(&a, vec![(0, 1, 1.)])?.is_none());
+            if n == 1 {
+                a.add(0, 0, 2.);
+            }
+            let plan = Plan::build(&a, vec![])?.unwrap();
+            let f = plan.factor(&a, vec![]).unwrap();
+            let solve = |b: &[f64]| f.solve(&a, b, 1, vec![], &mut vec![]);
+            assert_eq!(solve(&vec![4.; n]).unwrap().0, vec![2.; n]);
+            assert!(solve(&[f64::NAN]).is_none());
+        }
+        for d in [0., -1., f64::INFINITY, f64::NAN] {
+            let mut a = Matrix::new(1);
+            a.add(0, 0, d);
+            let plan = Plan::build(&a, vec![])?.unwrap();
+            assert!(plan.factor(&a, vec![]).is_none());
+        }
+        let mut bad = Matrix::new(1);
+        bad.add(0, usize::MAX, 1.);
+        assert!(Plan::build(&bad, vec![])?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn cached_children_match_streaming_factor_bits() -> crate::Result<()> {
+        let mut a = Matrix::new(400);
+        for i in 0..400 {
+            a.add(i, i, 5.);
+            for step in [1, 20] {
+                if i >= step {
+                    a.add(i, i - step, -0.7);
+                    a.add(i - step, i, -0.7);
+                }
+            }
+        }
+        let mut plan = Plan::build(&a, vec![])?.unwrap();
+        let cached = plan.factor(&a, vec![]).unwrap().into_data();
+        assert!(Arc::get_mut(&mut plan).unwrap().updates.take().is_some());
+        let streamed = plan.factor(&a, vec![]).unwrap().into_data();
+        assert!(crate::sparse_lu::same_stamp(&cached, &streamed));
+        Ok(())
+    }
+
     #[test]
     fn pdn_1m_5m_uic_over_budget() {
         let mut a = Matrix::new(128);

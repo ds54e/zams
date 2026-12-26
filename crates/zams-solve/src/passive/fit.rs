@@ -15,38 +15,53 @@ fn flight_times(n: usize, w: &[f64], data: &[C], peak: f64) -> Vec<f64> {
     // weights are independent of the absolute scattering amplitude.
     let normalized = |z: C| C::new(z.re / peak, z.im / peak);
     let mut equations = Vec::new();
+    let start = (w.len() / 2).max(1);
+    let mut full_grid = [None, None, None];
+    let (mut x, mut slopes, mut residual) = (Vec::new(), Vec::new(), Vec::new());
     for k in 0..n * n {
-        let mut increments = Vec::new();
+        x.clear();
+        slopes.clear();
         let mut weight = 0.;
-        for j in (w.len() / 2).max(1)..w.len() {
+        for j in start..w.len() {
             let a = data[(j - 1) * n * n + k];
             let b = data[j * n * n + k];
             let cross = normalized(b) * normalized(a).conj();
-            if cross.abs() > 1e-24 {
-                let t = -cross.im.atan2(cross.re) / (w[j] - w[j - 1]);
-                increments.push(((w[w.len() - 1] / (0.5 * w[j] + 0.5 * w[j - 1])).powi(2), t));
-                weight += cross.abs();
+            let magnitude = cross.abs();
+            if magnitude > 1e-24 {
+                slopes.push(-cross.im.atan2(cross.re) / (w[j] - w[j - 1]));
+                x.push((w[w.len() - 1] / (0.5 * w[j] + 0.5 * w[j - 1])).powi(2));
+                weight += magnitude;
             }
         }
-        if increments.is_empty() {
+        if slopes.is_empty() {
             continue;
         }
-        let len = increments.len() as f64;
+        let len = slopes.len() as f64;
         // For a real rational core the group-delay tail has even inverse
         // powers of frequency. Extrapolate its intercept. Add curvature only
         // when it explains a substantial part of the remaining phase error.
-        let mut columns = vec![vec![1.; increments.len()]];
-        let slopes: Vec<_> = increments.iter().map(|v| v.1).collect();
         let mut target = slopes.iter().sum::<f64>() / len;
-        let mut residual: Vec<_> = slopes.iter().map(|v| v - target).collect();
-        let mut cost = residual.iter().map(|v| v * v).sum::<f64>();
+        let mut cost = slopes.iter().map(|v| (v - target).powi(2)).sum::<f64>();
         for degree in 1..=3 {
-            if increments.len() < 2 * degree + 1 {
+            if x.len() < 2 * degree + 1 {
                 break;
             }
-            columns.push(increments.iter().map(|v| v.0.powi(degree as i32)).collect());
-            let qr = Qr::new(columns.clone());
-            if qr.q.len() != columns.len() {
+            // Only unmasked tails share a Vandermonde matrix. A weak sample
+            // can drop a different frequency in each scattering entry.
+            let mut local = None;
+            let slot = if x.len() == w.len() - start {
+                &mut full_grid[degree - 1]
+            } else {
+                &mut local
+            };
+            let qr = slot.get_or_insert_with(|| {
+                let mut columns = vec![vec![1.; x.len()]];
+                for power in 1..=degree {
+                    columns.push(x.iter().map(|v| v.powi(power as i32)).collect());
+                }
+                Qr::new(columns)
+            });
+            if qr.q.len() != degree + 1 {
                 break;
             }
             residual.clone_from(&slopes);
@@ -89,8 +104,9 @@ fn flight_times(n: usize, w: &[f64], data: &[C], peak: f64) -> Vec<f64> {
         for v in &mut tau {
             *v = v.max(0.);
         }
+        let mut grad = vec![0.; n];
         for _ in 0..1024 {
-            let mut grad = vec![0.; n];
+            grad.fill(0.);
             for &(i, j, t, weight) in &equations {
                 let r = (tau[i] + tau[j] - t) * weight;
                 grad[i] += r;
@@ -118,7 +134,7 @@ fn basis(poles: &[C], w: &[f64]) -> Vec<Vec<f64>> {
     let mut cols = vec![];
     for &p in poles {
         let mut re = Vec::with_capacity(2 * w.len());
-        let mut im = Vec::with_capacity(2 * w.len());
+        let mut im = Vec::with_capacity(if p.im == 0. { 0 } else { 2 * w.len() });
         for &f in w {
             let s = C::new(0., f);
             let a = C::new(-p.re, 0.) / (s - p);
@@ -141,6 +157,42 @@ fn basis(poles: &[C], w: &[f64]) -> Vec<Vec<f64>> {
     }
     cols.push((0..2 * w.len()).map(|i| f64::from(i % 2 == 0)).collect());
     cols
+}
+
+// Work across four independent columns so the dot products can run in
+// parallel without regrouping any sum. Preserve Qr::project_out's row
+// order, f64::sum starting value and separate subtraction pass.
+fn project_columns(qr: &Qr, columns: &mut [Vec<f64>], rows: &mut Vec<[f64; 4]>) {
+    let (groups, rest) = columns.as_chunks_mut::<4>();
+    if let Some(first) = groups.first() {
+        rows.resize(first[0].len(), [0.; 4]);
+    }
+    for group in groups {
+        let n = rows.len();
+        let [a, b, c, d] = group.each_mut().map(|col| &mut col[..n]);
+        for i in 0..n {
+            rows[i] = [a[i], b[i], c[i], d[i]];
+        }
+        for v in &qr.q {
+            let mut dot = [-0.; 4];
+            for (row, &x) in rows.iter().zip(v) {
+                for j in 0..4 {
+                    dot[j] += x * row[j];
+                }
+            }
+            for (row, &x) in rows.iter_mut().zip(v) {
+                for j in 0..4 {
+                    row[j] -= dot[j] * x;
+                }
+            }
+        }
+        for i in 0..n {
+            [a[i], b[i], c[i], d[i]] = rows[i];
+        }
+    }
+    for col in rest {
+        qr.project_out(col);
+    }
 }
 
 fn relocated(poles: &[C], c: &[f64]) -> Result<Vec<C>> {
@@ -272,7 +324,7 @@ pub(super) fn fit(
         if d.len() != n || d.iter().any(|v| !v.is_finite() || *v < 0.) {
             return Err(error("expected a finite nonnegative delay for each port"));
         }
-        fit_core(w.clone(), data, order, d, through, peak, score)
+        fit_core(&w, data, order, d, through, peak, score)
     };
     if let Some(d) = delays {
         return candidate(d.to_vec());
@@ -304,7 +356,7 @@ pub(super) fn fit(
 }
 
 fn fit_core(
-    mut w: Vec<f64>,
+    w: &[f64],
     data: &[C],
     order: usize,
     delays: Vec<f64>,
@@ -313,18 +365,35 @@ fn fit_core(
     score: &dyn Fn(&PassiveModel) -> f64,
 ) -> Result<PassiveModel> {
     let n = delays.len();
-    let mut responses = vec![vec![0.; 2 * w.len()]; n * n];
-    for (idx, &z) in data.iter().enumerate() {
-        let (f, k) = (idx / (n * n), idx % (n * n));
+    // A pole-free fit needs only the measured or extrapolated intercept.
+    let count = if order > 0 {
+        w.len()
+    } else if w[0] == 0. {
+        1
+    } else {
+        w.len().min(3)
+    };
+    let mut responses = vec![vec![0.; 2 * count]; n * n];
+    for (k, response) in responses.iter_mut().enumerate() {
         let delay = if through.is_some() && k / n == k % n {
             0.
         } else {
             delays[k / n] + delays[k % n]
         };
-        let (s, c) = (w[f] * delay).sin_cos();
-        let h = z * C::new(c, s);
-        responses[k][2 * f] = h.re;
-        responses[k][2 * f + 1] = h.im;
+        for ((pair, f), &z) in response
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(w)
+            .zip(data[k..].iter().step_by(n * n))
+        {
+            let (s, c) = (f * delay).sin_cos();
+            let h = z * C::new(c, s);
+            if !h.is_finite() {
+                return Err(error("non-finite delay-corrected scattering sample"));
+            }
+            *pair = [h.re, h.im];
+        }
     }
     let dc: Vec<_> = responses
         .iter()
@@ -333,7 +402,7 @@ fn fit_core(
             if w[0] == 0. {
                 Ok(y[0])
             } else {
-                extrapolate_dc(&w, y).ok_or_else(|| {
+                extrapolate_dc(w, y).ok_or_else(|| {
                     error(format!(
                         "DC sample required: low-frequency extrapolation diverges for S({},{})",
                         k / n + 1,
@@ -343,10 +412,11 @@ fn fit_core(
             }
         })
         .collect::<Result<_>>()?;
-    let unit = *w.last().unwrap();
-    for v in &mut w {
-        *v /= unit;
+    if order == 0 {
+        return PassiveModel::realize(delays, dc.clone(), vec![], through, Some(&dc));
     }
+    let unit = *w.last().unwrap();
+    let w: Vec<_> = w.iter().map(|f| f / unit).collect();
     let lo = w.iter().copied().find(|&f| f > 0.).unwrap().max(1e-7);
     let mut poles = Vec::new();
     if order % 2 == 1 {
@@ -362,10 +432,11 @@ fn fit_core(
     // Relaxed VF. Eliminate the free constant with mean Re(sigma)=1.
     // The numerator basis is shared. Projecting it out before the second
     // QR gives the R22 block without storing any per-entry numerator rows.
+    let mut y = Vec::new();
     let probes: Vec<_> = responses
         .iter()
         .filter_map(|r| {
-            let mut y = r.clone();
+            y.clone_from(r);
             for v in y.as_chunks_mut::<2>().0 {
                 v[0] -= r[0];
             }
@@ -376,53 +447,81 @@ fn fit_core(
             for v in &mut y {
                 *v /= scale;
             }
-            Some(y)
+            Some(std::mem::take(&mut y))
         })
         .collect();
     let mut best = poles.clone();
     let mut best_error = f64::INFINITY;
+    let mut block = Vec::new();
+    let mut rows = Vec::new();
+    let mut stack = Vec::new();
+    let tolerance = 1e-22 * probes.len() as f64;
     for iter in 0..10 {
-        if order == 0 || probes.is_empty() {
+        if probes.is_empty() {
             break;
         }
-        let cols = basis(&poles, &w);
+        let mut cols = basis(&poles, &w);
         let qr = Qr::new(cols.clone());
         let means: Vec<f64> = cols
-            .iter()
-            .map(|c| c.iter().step_by(2).sum::<f64>() / w.len() as f64)
-            .collect();
-        let mut stack = vec![Vec::new(); order + 1];
-        let mut err = 0.;
-        for y in &probes {
-            let mut block = Vec::new();
-            for (j, col) in cols.iter().enumerate() {
-                let mut product: Vec<_> = col
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(y.as_chunks::<2>().0)
-                    .flat_map(|(a, b)| {
-                        let x = if j == order { 1. } else { a[0] - means[j] };
-                        [x * b[0] - a[1] * b[1], x * b[1] + a[1] * b[0]]
-                    })
-                    .collect();
-                qr.project_out(&mut product);
-                if j == order {
-                    err += product.iter().map(|v| v * v).sum::<f64>();
+            .iter_mut()
+            .take(order)
+            .map(|c| {
+                let mean = c.iter().step_by(2).sum::<f64>() / w.len() as f64;
+                for x in c.iter_mut().step_by(2) {
+                    *x -= mean;
                 }
-                block.push(product);
+                mean
+            })
+            .collect();
+        let multiply = |col: &[f64], y: &[f64], out: &mut [f64]| {
+            let pairs = col.as_chunks::<2>().0.iter().zip(y.as_chunks::<2>().0);
+            for ((a, b), z) in pairs.zip(out.as_chunks_mut::<2>().0) {
+                *z = [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]];
             }
-            Qr::new(block).stack(&mut stack);
+        };
+        stack.resize_with(order + 1, Vec::new);
+        for column in &mut stack {
+            column.clear();
+        }
+        block.resize_with(order + 1, || vec![0.; 2 * w.len()]);
+        let mut stacked = 0;
+        let mut err = 0.;
+        for (i, y) in probes.iter().enumerate() {
+            // Only the last column contributes to the stopping test. Defer
+            // R22 until the running sum rules out convergence, then replay
+            // any deferred probes in order. The last iteration needs no R22.
+            multiply(&cols[order], y, &mut block[order]);
+            qr.project_out(&mut block[order]);
+            err += block[order].iter().map(|v| v * v).sum::<f64>();
+            if err < tolerance || iter == 9 {
+                continue;
+            }
+            let count = if stacked == i { order } else { order + 1 };
+            for probe in &probes[stacked..=i] {
+                for (col, out) in cols[..count].iter().zip(&mut block) {
+                    multiply(col, probe, out);
+                }
+                project_columns(&qr, &mut block[..count], &mut rows);
+                let reduced = Qr::new(block);
+                reduced.stack(&mut stack);
+                // Pivot order does not matter here. Each column is overwritten.
+                block = reduced.q;
+                block.resize_with(order + 1, || vec![0.; 2 * w.len()]);
+            }
+            stacked = i + 1;
         }
         if err < best_error {
             best_error = err;
-            best = poles.clone();
+            best.clone_from(&poles);
         }
-        if err < 1e-22 * probes.len() as f64 || iter == 9 {
+        if err < tolerance || iter == 9 {
             break;
         }
         let rhs = stack.pop().unwrap();
-        let mut c = Qr::new(stack).solve(&rhs);
+        let denominator = Qr::new(stack);
+        let mut c = denominator.solve(&rhs);
+        stack = denominator.q;
+        stack.push(rhs);
         let constant = 1. + means.iter().zip(&c).map(|(a, b)| a * b).sum::<f64>();
         if constant.abs() < 1e-14 {
             break;
@@ -432,6 +531,8 @@ fn fit_core(
         }
         poles = relocated(&poles, &c)?;
     }
+    // Release the relocation workspace before the residue and passivity solves.
+    drop((y, probes, block, rows, stack));
     // Eliminate the feedthrough using H(0) = D + sum r_j B_j(0).
     // Each free residue now multiplies B_j(w) - B_j(0), so the fit
     // honors the DC constraint even when the measured band is dense.
@@ -465,8 +566,9 @@ fn fit_core(
             })
             .collect();
         let mut direct = Vec::with_capacity(n * n);
+        let mut y = Vec::with_capacity(2 * w.len() + if regularize { order } else { 0 });
         for (response, &offset) in responses.iter().zip(&dc) {
-            let mut y = response.clone();
+            y.clone_from(response);
             for a in y.as_chunks_mut::<2>().0 {
                 a[0] -= offset;
             }
@@ -501,7 +603,7 @@ fn fit_core(
     // A sparse high-order fit can put a sharp resonance just beyond
     // the band. Broaden only unresolved edge modes, and only if the
     // standard passive realization misses -60 dB relative RMS.
-    let sparse = through.is_none() && order > w.len() && best_error > 1e-22 * probes.len() as f64;
+    let sparse = through.is_none() && order > w.len() && best_error > tolerance;
     if !sparse || !best.iter().any(|pole| pole.im > 0.9) {
         return model;
     }

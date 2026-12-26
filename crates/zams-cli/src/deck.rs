@@ -339,6 +339,25 @@ struct ProbeIndex {
     branches: ProbePaths,
 }
 
+fn extra_pins(device: &crate::devices::Extra) -> impl Iterator<Item = &String> {
+    use crate::devices::Extra::*;
+    let pins = match device {
+        FileSource { pins: [p, n], .. }
+        | CurrentSwitch { pins: [p, n], .. }
+        | Linear { p, n, .. }
+        | Behavior { p, n, .. } => [Some(p), Some(n), None, None],
+        Laplace {
+            p,
+            n,
+            input: [a, b],
+            ..
+        } => [Some(p), Some(n), Some(a), Some(b)],
+        Mos1(pins, ..) => pins.each_ref().map(Some),
+        _ => [None; 4],
+    };
+    pins.into_iter().flatten()
+}
+
 impl ProbeIndex {
     fn new(deck: &LoadedDeck) -> zams_solve::Result<Self> {
         let mut index = Self::default();
@@ -365,25 +384,10 @@ impl ProbeIndex {
         }
         // Extra stamps can introduce terminals absent from primitive cards.
         for (device, _) in &deck.extra {
-            use crate::devices::Extra::*;
             if let Some(name) = device.branch_name() {
                 index.branches.insert(name)?;
             }
-            let pins = match device {
-                FileSource { pins: [p, n], .. }
-                | CurrentSwitch { pins: [p, n], .. }
-                | Linear { p, n, .. }
-                | Behavior { p, n, .. } => [Some(p), Some(n), None, None],
-                Laplace {
-                    p,
-                    n,
-                    input: [a, b],
-                    ..
-                } => [Some(p), Some(n), Some(a), Some(b)],
-                Mos1(pins, ..) => pins.each_ref().map(Some),
-                _ => continue,
-            };
-            for pin in pins.into_iter().flatten() {
+            for pin in extra_pins(device) {
                 index.nodes.insert(pin)?;
             }
         }
@@ -557,7 +561,13 @@ impl LoadedDeck {
                 if !info.is_some_and(crate::analysis::op::mos_outputs) {
                     continue;
                 }
-            } else if e.kind != 'm' || !self.models[&e.args[0]].is_mos1() {
+            } else if e.kind != 'm'
+                || !e
+                    .args
+                    .first()
+                    .and_then(|name| self.models.get(name))
+                    .is_some_and(|card| card.is_mos1())
+            {
                 continue;
             }
             if let Some(TransientProbes::Verify(inputs)) = &self.transient_probes {
@@ -667,7 +677,11 @@ impl LoadedDeck {
     }
     pub fn set_dc_start(&mut self) -> Result<()> {
         if let Some(list) = &self.dc_list {
-            return self.set_dc_source(&list.source.clone(), list.values[0]);
+            let &start = list
+                .values
+                .first()
+                .ok_or("expected at least one .dc list value")?;
+            return self.set_dc_source(&list.source.clone(), start);
         }
         if let Some(inner) = self.dc.clone() {
             self.set_dc_source(&inner.source, inner.start)?;
@@ -842,6 +856,21 @@ impl LoadedDeck {
         channels: Option<&mut Vec<crate::rf::NoiseChannel>>,
     ) -> Result<(zams_solve::CircuitBuilder, Option<TypedNoise>)> {
         let mut builder = self.base_builder(&self.base, channels)?;
+        // Check the selected point, after includes, guards and subcircuit expansion.
+        // Ground-only elements need no unknowns, and a parameter measurement
+        // can legitimately run without devices. Keep compact hierarchies lazy.
+        if self.element_kinds().next().is_none()
+            && self.extra.is_empty()
+            && self.rf.ports.is_empty()
+            && self.rf.lines.is_empty()
+            && self.nports.is_empty()
+            && self.parasitics.is_none()
+            && self.sens_rc.is_none()
+            && self.typed.is_empty()
+            && self.measures.is_empty()
+        {
+            return Err("deck contains no circuit elements".into());
+        }
         let noise = self.stamp_typed(&mut builder, capture_noise, false)?;
         Ok((builder, noise))
     }
@@ -953,19 +982,30 @@ impl LoadedDeck {
     // Reuse the solver's temperature, geometry and junction laws on four
     // independent pins, even when source and body are tied in the deck.
     pub fn mos_probe(&self, e: &zams_solve::SpiceElement) -> Result<Circuit> {
+        let (model, args) = e.args.split_first().ok_or_else(|| {
+            crate::front::located_at(
+                e.location.as_ref(),
+                format!("{}: missing MOS model", e.name),
+            )
+        })?;
+        let mut intrinsic = self.models.get(model).cloned().ok_or_else(|| {
+            crate::front::located_at(
+                e.location.as_ref(),
+                format!("{}: unknown MOS model {model}", e.name),
+            )
+        })?;
         let line = format!(
             "MOS probe\n.model dut nmos level=1\nM1 d g s b dut {}\n.end",
-            e.args[1..].join(" ")
+            args.join(" ")
         );
         let mut base = zams_solve::parse_spice_str(&line, None)?;
         base.options.clone_from(&self.options);
-        let mut intrinsic = self.models[&e.args[0]].clone();
         if intrinsic.is_mos1() {
             // The MOS1 probe samples the already solved internal D/S voltages.
             intrinsic
                 .numeric
                 .retain(|(key, _)| !matches!(key.as_str(), "rd" | "rs" | "rsh"));
-        } else if let Some(tnom) = self.probe_tnom.get(&e.args[0]) {
+        } else if let Some(tnom) = self.probe_tnom.get(model) {
             // An explicit model TNOM still takes precedence over this default.
             base.options.insert("tnom".into(), tnom.to_string());
         }
@@ -1255,6 +1295,7 @@ fn single_point(
 pub(super) struct DeckPlan<'a> {
     stitched: &'a crate::rc::stitch::Origins,
     requested: String,
+    deferred_sources: Option<Mutex<BTreeSet<PathBuf>>>,
     pub saves: crate::cards::SaveSet,
     pub template: crate::front::Template<'a>,
     pub resample_params: bool,
@@ -1398,6 +1439,156 @@ fn load_inputs_with(
     cards.inputs.extend(extraction);
     Ok((cards, network.map(Arc::new)))
 }
+
+fn binary_text(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, 0..=8 | 14..=31 | 127))
+}
+
+fn ambiguous_encoding(text: &str) -> bool {
+    !text.is_ascii() && text.contains(|ch| ('\u{80}'..='\u{ff}').contains(&ch))
+}
+
+// SourceText also accepts single-byte text in titles and comments. Once
+// decoded, e.g. byte FF and UTF-8 C3 BF have identical spelling. Check the
+// original encoding only for ambiguous cards. A source may be used both
+// as a root with a title and as an include starting on line one.
+#[derive(Default)]
+struct SpiceText {
+    verified: BTreeSet<(Arc<Path>, bool)>,
+}
+
+impl SpiceText {
+    fn check(&mut self, text: &str, at: Option<&zams_solve::SourceLine>) -> Result<()> {
+        if binary_text(text) {
+            return Err(
+                crate::front::located_at(at, "invalid control character in SPICE card").into(),
+            );
+        }
+        let Some(at) = at else { return Ok(()) };
+        let first_card = at.line == 1;
+        if ambiguous_encoding(text) && self.verified.insert((at.file.clone(), first_card)) {
+            let mut reader = source_text::SourceText::load(&at.file)?;
+            let (mut raw, mut previous) = (String::new(), String::new());
+            for line in 1.. {
+                let (len, utf8) = reader
+                    .read_line_with_utf8_prefix(&mut raw, u64::MAX)
+                    .map_err(|e| format!("{}:{line}: {e}", at.file.display()))?;
+                if len == 0 {
+                    break;
+                }
+                if line == 1 && !first_card {
+                    continue;
+                }
+                let card = crate::cards::physical_card(&raw, Some(&previous));
+                if card.is_empty() || card.starts_with('*') {
+                    continue;
+                }
+                // A waveform comment marker such as '#' can be part of a SPICE node.
+                let card_end = raw.len() - raw.trim_start().len() + card.len();
+                if utf8 < card_end {
+                    return Err(format!(
+                        "{}:{line}: expected UTF-8 SPICE cards",
+                        at.file.display()
+                    )
+                    .into());
+                }
+                if !card.starts_with('+') {
+                    std::mem::swap(&mut raw, &mut previous);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // A selected .include may consist entirely of local parameter bindings.
+    // Elaboration consumes them, leaving no names or origins on the circuit.
+    // Only inspect parameter cards here: the input set can also contain
+    // waveform data, which has its own decoder and comment syntax.
+    fn check_declarations(&mut self, path: &Path) -> Result<()> {
+        let mut reader = source_text::SourceText::load(path)?;
+        let mut raw = String::new();
+        let mut origin = zams_solve::SourceLine {
+            file: path.into(),
+            line: 0,
+        };
+        let mut parameter = false;
+        while reader.read_line(&mut raw, u64::MAX)? != 0 {
+            origin.line += 1;
+            let card = crate::cards::physical_card(&raw, parameter.then_some(".param"));
+            if card.is_empty() || card.starts_with('*') {
+                continue;
+            }
+            if !card.starts_with('+') {
+                let cmd = crate::cards::split(card).0;
+                parameter =
+                    cmd.eq_ignore_ascii_case(".param") || cmd.eq_ignore_ascii_case(".params");
+            }
+            if parameter {
+                self.check(card, Some(&origin))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// Validate folded cards without expanding packed RC runs. A deferred
+// include can introduce additional names once a point has been selected.
+fn check_spice_text(cards: &crate::cards::Cards) -> Result<bool> {
+    if !cards.spectre.is_empty() {
+        return Ok(false);
+    }
+    if binary_text(&cards.title) {
+        return Err("invalid control character in SPICE title".into());
+    }
+    let mut text = SpiceText::default();
+    let mut deferred = false;
+    for card in &cards.lines {
+        text.check(&card.text, card.source.as_ref())?;
+        deferred |= crate::cards::is_include(crate::cards::split(&card.text).0);
+    }
+    Ok(deferred
+        || cards.rc_runs.values().any(|(src, range)| {
+            src.get(range.clone())
+                .is_none_or(|run| binary_text(run) || ambiguous_encoding(run))
+        }))
+}
+
+impl LoadedDeck {
+    fn check_spice_names(&self) -> Result<()> {
+        let mut text = SpiceText::default();
+        // Preserve the compact hierarchy in the common case. Only obtain
+        // source locations for suspect names.
+        if self
+            .try_visit_paths(|_, name| {
+                (!binary_text(name) && !ambiguous_encoding(name))
+                    .then_some(())
+                    .ok_or(())
+            })
+            .is_err()
+        {
+            for e in self.elements() {
+                for name in std::iter::once(&e.name).chain(&e.nodes) {
+                    text.check(name, e.location.as_ref())?;
+                }
+            }
+        }
+        for (device, origin) in &self.extra {
+            for name in device.branch_name().into_iter().chain(extra_pins(device)) {
+                text.check(name, origin.as_ref())?;
+            }
+        }
+        for port in &self.rf.ports {
+            for name in std::iter::once(&port.name).chain(&port.pins) {
+                text.check(name, port.origin.as_ref())?;
+            }
+        }
+        for name in self.models.keys() {
+            text.check(name, self.model_origins.get(name))?;
+        }
+        Ok(())
+    }
+}
+
 impl<'a> DeckPlan<'a> {
     pub fn typed_ir(&self) -> Option<&zams_vams::TypedAnalogIr> {
         self.typed.as_ref().map(|law| law.ir.as_ref())
@@ -1418,6 +1609,7 @@ impl<'a> DeckPlan<'a> {
         grid: Option<&crate::front::DrawLedger>,
         analysis: &str,
     ) -> Result<Self> {
+        let deferred_sources = check_spice_text(cards)?.then(Mutex::default);
         let spice_draws = cards.has_spice_draws();
         if flags.contains_key("--variation")
             && cards.statistics.is_none()
@@ -1499,6 +1691,7 @@ impl<'a> DeckPlan<'a> {
         };
         Ok(Self {
             stitched: &cards.stitched,
+            deferred_sources,
             requested: match (cards.invocation.command, cards.analysis.as_deref()) {
                 (Some("compat"), _) => flags
                     .get("--analysis")
@@ -1769,6 +1962,28 @@ impl<'a> DeckPlan<'a> {
             Some(trial) => trial.replay(elaborate)?,
             None => elaborate()?,
         };
+        if let Some(sources) = &self.deferred_sources {
+            let mut checked = sources.lock().map_err(|_| "cannot verify SPICE inputs")?;
+            for path in inputs.difference(&self.inputs) {
+                if !checked.contains(path) {
+                    SpiceText::default().check_declarations(path)?;
+                    checked.insert(path.clone());
+                }
+            }
+        }
+        // Check effective values only. An inactive section or an earlier,
+        // overridden assignment must not invalidate the selected corner.
+        for key in ["temp", "tnom"] {
+            let Some(value) = deck.options.get(key) else {
+                continue;
+            };
+            if !crate::expr::scalar(value).is_ok_and(|t| t > -273.15) {
+                let message = format!(
+                    ".options {key}={value}: temperature must be finite and above absolute zero (-273.15 C)"
+                );
+                return Err(crate::front::located_at(deck.option_origins.get(key), message).into());
+            }
+        }
         if self.transient {
             if let Some((step, stop)) = deck.tran {
                 crate::limits::transient(step, stop)?;
@@ -1801,7 +2016,7 @@ impl<'a> DeckPlan<'a> {
                 .elements()
                 .iter()
                 .filter(|e| matches!(e.kind, 'm' | 'n'))
-                .filter_map(|e| deck.models.get(&e.args[0]))
+                .filter_map(|e| e.args.first().and_then(|name| deck.models.get(name)))
                 .any(|card| card.model_type.eq_ignore_ascii_case(&artifact.model));
             if !used {
                 return Err(format!(
@@ -2005,6 +2220,9 @@ impl<'a> DeckPlan<'a> {
             coordinates,
             inputs,
         };
+        if self.deferred_sources.is_some() {
+            loaded.check_spice_names()?;
+        }
         // Resolve after expansion, independently for every corner and .alter.
         let mut inner = loaded.base.dc.take();
         let mut outer = loaded.base.dc2.take();

@@ -9,6 +9,8 @@ use std::{
 pub const MAX_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest generated table, lock or dump read into memory at once.
 pub const MAX_DATA_BYTES: u64 = 256 * 1024 * 1024;
+/// Post-layout decks and their includes can exceed the generated data limit.
+pub const MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
 
 // Opening a device can have side effects. Check the path first, then the
 // handle in case the path changed. A FIFO swapped in between the checks
@@ -55,7 +57,23 @@ pub fn open_input_file(path: &Path) -> io::Result<File> {
 
 /// Read a large UTF-8 input without a size limit. The caller adds the path.
 pub fn read_regular_string(path: &Path) -> io::Result<String> {
-    io::read_to_string(open_regular_file(path)?)
+    let text = io::read_to_string(open_regular_file(path)?)?;
+    check_text(text.as_bytes())?;
+    Ok(text)
+}
+
+// A binary prefix or trailer can otherwise disappear in a title or comment.
+fn check_text(bytes: &[u8]) -> io::Result<()> {
+    if let Some(&byte) = bytes.iter().find(|b| matches!(b, 0..=8 | 14..=31 | 127)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unexpected character {:?} (binary control character in text input)",
+                char::from(byte)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Read a regular file of at most `max_bytes`, following symlinks.
@@ -109,7 +127,10 @@ fn open_nonblocking(path: &Path) -> io::Result<File> {
 
 /// [`read_bounded_regular_file`] for UTF-8 text, for callers that add the path.
 pub fn read_bounded_regular_string(path: &Path, max_bytes: u64) -> io::Result<String> {
-    String::from_utf8(read_bounded_regular_file(path, max_bytes)?).map_err(|_| {
+    let bytes = read_bounded_regular_file(path, max_bytes)?;
+    // Locate rejected control bytes without splitting valid inputs into lines.
+    check_text(&bytes).or_else(|_| check_records(&bytes, false))?;
+    String::from_utf8(bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "stream did not contain valid UTF-8",
@@ -119,8 +140,17 @@ pub fn read_bounded_regular_string(path: &Path, max_bytes: u64) -> io::Result<St
 
 /// [`read_bounded_regular_string`] with the path in the error, kind unchanged.
 pub fn read_input_text(path: &Path, max_bytes: u64) -> io::Result<String> {
-    read_bounded_regular_string(path, max_bytes)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    read_bounded_regular_string(path, max_bytes).map_err(|e| {
+        let path = path.display();
+        let message = match e
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<InvalidSourceLine>())
+        {
+            Some(bad) => format!("{path}:{}: {}", bad.line, bad.error),
+            None => format!("{path}: {e}"),
+        };
+        io::Error::new(e.kind(), message)
+    })
 }
 
 /// Reject a generated file of `len` bytes that [`MAX_DATA_BYTES`] readers
@@ -186,6 +216,95 @@ pub struct SourceText<R = BufReader<File>> {
     first: bool,
 }
 
+/// Snapshot validation can fail before the parser has any source locations.
+#[derive(Debug)]
+pub struct InvalidSourceLine {
+    pub line: usize,
+    pub error: io::Error,
+}
+
+impl std::fmt::Display for InvalidSourceLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}: {}", self.line, self.error)
+    }
+}
+
+impl std::error::Error for InvalidSourceLine {}
+
+fn check_snapshot(bytes: &[u8], first: bool) -> io::Result<()> {
+    if check_text(bytes).is_ok() && std::str::from_utf8(bytes).is_ok() {
+        return Ok(());
+    }
+    check_records(bytes, first)
+}
+
+fn check_records(bytes: &[u8], first: bool) -> io::Result<()> {
+    // Locate legacy bytes and errors in the original snapshot. Match the
+    // stream reader's CR, LF and CRLF boundaries without copying records.
+    let mut line = 0;
+    let mut after_cr = false;
+    for record in bytes.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
+        let crlf = after_cr && record == b"\n";
+        after_cr = record.ends_with(b"\r");
+        if crlf {
+            continue;
+        }
+        line += 1;
+        check_record(record, first && line == 1)
+            .map_err(|error| io::Error::new(error.kind(), InvalidSourceLine { line, error }))?;
+    }
+    Ok(())
+}
+
+// Legacy decks, PWL, Touchstone and PEX files can contain printable Latin-1
+// in titles and comments, even after a UTF-8 signature. Don't reinterpret
+// malformed device cards or binary signatures as Latin-1 identifiers.
+fn check_record(bytes: &[u8], first: bool) -> io::Result<()> {
+    let line = bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(bytes)
+        .trim_ascii_start();
+    if let Err(error) = check_text(bytes) {
+        // A rejected record never reaches the card parser. Keep a short
+        // directive name without copying arbitrary binary data into errors.
+        let word = line
+            .split(u8::is_ascii_whitespace)
+            .next()
+            .unwrap_or_default();
+        if let [b'.', name @ ..] = word {
+            if name.len() <= 32 && name.iter().all(u8::is_ascii_alphabetic) {
+                let directive = String::from_utf8_lossy(word);
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{directive}: {error}"),
+                ));
+            }
+        }
+        return Err(error);
+    }
+    let Err(error) = std::str::from_utf8(line) else {
+        return Ok(());
+    };
+    let prefix = &line[..error.valid_up_to()];
+    let title = first && prefix.first().is_some_and(u8::is_ascii_alphabetic);
+    let comment = prefix.starts_with(b"*")
+        || prefix
+            .split(u8::is_ascii_whitespace)
+            .any(|word| matches!(word, [b'!' | b'#' | b';' | b'$', ..] | [b'/', b'/', ..]));
+    // A single incomplete UTF-8 sequence can span several Latin-1 bytes.
+    if !(title || comment)
+        || line
+            .utf8_chunks()
+            .any(|chunk| chunk.invalid().iter().any(|&b| b < 0xa0))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        ));
+    }
+    Ok(())
+}
+
 impl SourceText {
     pub fn load(path: &Path) -> io::Result<Self> {
         let mut reader = BufReader::new(open_input_file(path)?);
@@ -204,11 +323,10 @@ impl SourceText {
         })
     }
 
-    // Hash the original bytes, including any signature.
-    pub fn bytes(mut self) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        self.reader.read_to_end(&mut bytes)?;
-        Ok(bytes)
+    // Hash the original bytes, including the signature and line endings.
+    // Only whole-file snapshots need a size cap. PEX can still stream.
+    pub fn bytes(self) -> io::Result<Vec<u8>> {
+        self.bytes_limited(MAX_SOURCE_BYTES)
     }
     pub fn bytes_limited(mut self, limit: u64) -> io::Result<Vec<u8>> {
         let too_large = || {
@@ -226,22 +344,44 @@ impl SourceText {
         if !self.reader.fill_buf()?.is_empty() {
             return Err(too_large());
         }
+        check_snapshot(&bytes, self.first)?;
         Ok(bytes)
     }
 
     pub fn text(self) -> io::Result<String> {
         self.bytes().map(Self::decode)
     }
-    pub fn decode(bytes: Vec<u8>) -> String {
-        Self::decode_record(bytes, true)
+    /// Decode a snapshot after validating and hashing the original bytes.
+    pub fn decode(mut bytes: Vec<u8>) -> String {
+        // str::lines already handles CRLF. Replace only standalone CR,
+        // preserving byte offsets without slicing a UTF-8 string.
+        if bytes.contains(&b'\r') {
+            for i in 0..bytes.len() {
+                if bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+                    bytes[i] = b'\n';
+                }
+            }
+        }
+        Self::decode_record(bytes, true).0
     }
 
-    fn decode_record(mut bytes: Vec<u8>, first: bool) -> String {
+    fn decode_record(mut bytes: Vec<u8>, first: bool) -> (String, usize) {
         if first && bytes.starts_with(b"\xef\xbb\xbf") {
             bytes.drain(..3);
         }
-        String::from_utf8(bytes)
-            .unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect())
+        let mut utf8 = bytes.len();
+        let text = String::from_utf8(bytes).unwrap_or_else(|e| {
+            utf8 = e.utf8_error().valid_up_to();
+            // A legacy symbol in a comment must not corrupt UTF-8 names
+            // elsewhere in the snapshot or change their source locations.
+            let mut text = String::with_capacity(e.as_bytes().len());
+            for chunk in e.as_bytes().utf8_chunks() {
+                text.push_str(chunk.valid());
+                text.extend(chunk.invalid().iter().copied().map(char::from));
+            }
+            text
+        });
+        (text, utf8)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> SourceText<&[u8]> {
@@ -253,18 +393,65 @@ impl SourceText {
 }
 
 impl<R: BufRead> SourceText<R> {
+    /// Read one physical line. The limit and returned length include the
+    /// original terminator and any leading signature, even across buffers.
     pub fn read_line(&mut self, line: &mut String, limit: u64) -> io::Result<usize> {
+        self.read_line_with_utf8_prefix(line, limit)
+            .map(|(len, _)| len)
+    }
+
+    /// Also return the length of the valid UTF-8 prefix after BOM removal.
+    /// A dialect can then apply its own comment syntax to legacy bytes.
+    pub fn read_line_with_utf8_prefix(
+        &mut self,
+        line: &mut String,
+        limit: u64,
+    ) -> io::Result<(usize, usize)> {
         // Reuse the caller's allocation, including for multi-million-line PEX.
         let mut bytes = std::mem::take(line).into_bytes();
         bytes.clear();
-        let len = self
-            .reader
-            .by_ref()
-            .take(limit)
-            .read_until(b'\n', &mut bytes)?;
-        *line = SourceText::decode_record(bytes, self.first);
+        let limit = limit.min(MAX_DATA_BYTES) as usize;
+        let too_long = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("input line exceeds {limit} bytes"),
+            )
+        };
+        loop {
+            let buf = self.reader.fill_buf()?;
+            if buf.is_empty() {
+                break;
+            }
+            let remaining = limit - bytes.len();
+            let chunk = &buf[..buf.len().min(remaining + 1)];
+            let end = chunk.iter().position(|b| matches!(b, b'\r' | b'\n'));
+            let n = end.map_or(chunk.len(), |i| i + 1);
+            if n > remaining {
+                return Err(too_long());
+            }
+            bytes.extend_from_slice(&chunk[..n]);
+            self.reader.consume(n);
+            if end.is_some() {
+                break;
+            }
+        }
+        if bytes.last() == Some(&b'\r') {
+            if self.reader.fill_buf()?.first() == Some(&b'\n') {
+                if bytes.len() == limit {
+                    return Err(too_long());
+                }
+                self.reader.consume(1);
+            } else {
+                bytes.pop();
+            }
+            bytes.push(b'\n');
+        }
+        let len = bytes.len();
+        check_record(&bytes, self.first)?;
+        let (text, utf8) = SourceText::decode_record(bytes, self.first);
+        *line = text;
         self.first = false;
-        Ok(len)
+        Ok((len, utf8))
     }
 }
 

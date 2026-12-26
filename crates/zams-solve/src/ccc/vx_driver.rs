@@ -161,15 +161,16 @@ impl Circuit {
             } else {
                 let t = proof.topology();
                 if !t.floating_passive {
+                    let refs = reference_rows(&circuit);
                     for &id in proof.digital() {
                         if let Some(cell) = cell(&circuit, &proof, id, vdd, rail) {
-                            if t.can_cut[cell.output.0] && !reference(&circuit, cell.output) {
+                            if t.can_cut[cell.output.0] && !refs[cell.output.0] {
                                 cells.push(cell);
                             }
                         }
                     }
                     if !cells.is_empty() {
-                        ports = Ports::find(&circuit, t, observed, &config)?;
+                        ports = Ports::find(&circuit, t, observed, &config, &refs)?;
                     }
                 }
                 stats.slow_partitions = cells.len();
@@ -389,11 +390,12 @@ impl NativeGates {
         }
         let mut cells = Vec::new();
         let mut target = vec![None; core.init.len()];
+        let refs = reference_rows(c);
         for &id in proof.native() {
             let Some((inputs, output)) = proof.ports(id) else {
                 continue;
             };
-            if reference(c, output) || inputs.contains(&GROUND) {
+            if refs[output.0] || inputs.contains(&GROUND) {
                 continue;
             }
             let devices: Vec<_> = proof
@@ -646,14 +648,19 @@ fn quiet_target(inputs: &[Node], parallel_up: bool, x: &[f64], rail: f64) -> Opt
     Some(if conducting == parallel_up { rail } else { 0. })
 }
 
-fn reference(c: &Circuit, node: Node) -> bool {
-    c.core.names.iter().any(|(name, &row)| {
+fn reference_rows(c: &Circuit) -> Vec<bool> {
+    let mut refs = vec![false; c.core.init.len()];
+    for (name, &row) in c.core.names.iter() {
         let leaf = name.rsplit('.').next().unwrap_or(name);
-        row == node
+        if row.0 < refs.len()
             && (leaf.starts_with("vref")
                 || leaf.starts_with("ref_")
                 || matches!(leaf, "ref" | "refp" | "refn" | "reference"))
-    })
+        {
+            refs[row.0] = true;
+        }
+    }
+    refs
 }
 
 fn supported(c: &Circuit, config: &Config) -> bool {
@@ -843,6 +850,11 @@ struct Engine<'a> {
     index: Vec<usize>,
     awake: Vec<usize>,
     held: Vec<bool>,
+    prior: Vec<bool>,
+    idle: Vec<bool>,
+    queue: Vec<usize>,
+    live_linear: Vec<usize>,
+    reusable: bool,
     base: Laws,
     state: Point,
     step: f64,
@@ -875,6 +887,20 @@ impl Laws {
         }
     }
 
+    fn clear(&mut self) {
+        self.f.fill(0.);
+        self.q.fill(0.);
+        self.g.fill(0.);
+        self.cap.fill(0.);
+    }
+
+    fn copy_from(&mut self, other: &Self) {
+        self.f.copy_from_slice(&other.f);
+        self.q.copy_from_slice(&other.q);
+        self.g.copy_from_slice(&other.g);
+        self.cap.copy_from_slice(&other.cap);
+    }
+
     fn add(&mut self, pins: [Node; 4], s: &LocalStamp) {
         for (i, r) in pins.into_iter().enumerate() {
             if r == GROUND {
@@ -892,7 +918,6 @@ impl Laws {
     }
 }
 
-#[derive(Clone)]
 struct Point {
     t: f64,
     x: Arc<[f64]>,
@@ -972,6 +997,11 @@ impl<'a> Engine<'a> {
             index: vec![usize::MAX; n],
             awake: vec![],
             held: vec![false; n],
+            prior: vec![false; n],
+            idle: vec![false; c.core.mos1_group.len()],
+            queue: Vec::new(),
+            live_linear: Vec::new(),
+            reusable: false,
             base: Laws::new(n),
             state: Point {
                 t: 0.,
@@ -980,11 +1010,11 @@ impl<'a> Engine<'a> {
             },
             step: cfg.initial_step.clamp(cfg.min_step, cfg.max_step),
         };
-        engine.calibrate()?;
+        engine.calibrate(None)?;
         Ok(engine)
     }
 
-    fn calibrate(&mut self) -> Result<()> {
+    fn calibrate(&mut self, previous: Option<&[f64]>) -> Result<()> {
         let mos = &self.c.core.mos1_group;
         let x = &self.state.x;
         let time = self.state.t;
@@ -995,6 +1025,16 @@ impl<'a> Engine<'a> {
             |i, s| {
                 let m = &mos[i].1;
                 let bias = m.terminals.map(|r| voltage(x, r));
+                // MOS1 is time invariant. Only committed points update
+                // these stamps. Compare every pin, including signed zero.
+                if previous.is_some_and(|old| {
+                    m.terminals
+                        .into_iter()
+                        .zip(bias)
+                        .all(|(r, v)| voltage(old, r).to_bits() == v.to_bits())
+                }) {
+                    return Ok(());
+                }
                 s.clear(4);
                 m.evaluate(
                     &EvalPoint {
@@ -1009,8 +1049,10 @@ impl<'a> Engine<'a> {
                 Ok(())
             },
         )?;
-        let mut laws = Laws::new(x.len());
-        self.linear(time, x, &mut laws);
+        let laws = &mut self.state.laws;
+        laws.clear();
+        Self::linear(self.c, x, laws, 0..x.len());
+        Self::sources(self.c, time, laws);
         for ((_, m), s) in mos.iter().zip(&self.stamps) {
             laws.add(m.terminals, s);
         }
@@ -1021,13 +1063,12 @@ impl<'a> Engine<'a> {
         {
             return Err(error("nonfinite VX calibration"));
         }
-        self.state.laws = laws;
         Ok(())
     }
 
-    fn linear(&self, t: f64, x: &[f64], laws: &mut Laws) {
-        let core = &self.c.core;
-        for i in 0..x.len() {
+    fn linear(c: &Circuit, x: &[f64], laws: &mut Laws, rows: impl Iterator<Item = usize>) {
+        let core = &c.core;
+        for i in rows {
             for &(j, v) in core.g.row(i) {
                 laws.f[i] += v * x[j];
                 if i == j {
@@ -1041,7 +1082,10 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        for (p, n, source) in &core.sources {
+    }
+
+    fn sources(c: &Circuit, t: f64, laws: &mut Laws) {
+        for (p, n, source) in &c.core.sources {
             let v = source.value(t);
             if *p != GROUND {
                 laws.f[p.0] -= v;
@@ -1096,14 +1140,14 @@ impl<'a> Engine<'a> {
     }
 
     fn schedule(&mut self, h: f64, force: bool, ports: Option<&Ports>) -> usize {
-        let prior = self.held.clone();
+        std::mem::swap(&mut self.held, &mut self.prior);
         self.held.fill(false);
-        let mut idle = vec![false; self.stamps.len()];
+        self.idle.fill(false);
         if !force {
             // Propagate an event through the entire downstream logic cone
             // before starting Newton. An unknown input gets a live MOS
             // stamp and a voltage + charge check at every implicit stage.
-            let mut queue = vec![];
+            let mut queue = std::mem::take(&mut self.queue);
             for d in &self.drives {
                 let v = d.sign * self.c.core.sources[d.source].2.value(self.state.t + h);
                 if v != self.state.x[d.row] {
@@ -1124,6 +1168,13 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
+            self.queue = queue;
+            // Held rows never move. The only other idle terminals are
+            // ground and driven voltages (dc_boundaries excludes tapped
+            // branch currents). Recheck the drives at each commit.
+            if self.reusable && self.prior == self.held && ports.is_none() {
+                return 0;
+            }
             // Never omit a stamp touching a changing terminal. A single
             // awake neighbour restores its entire four-terminal charge law.
             for cell in self.cells {
@@ -1134,12 +1185,13 @@ impl<'a> Engine<'a> {
                         .all(|&g| g == GROUND || self.fixed[g.0] || self.held[g.0])
                 {
                     for &i in &cell.direct {
-                        idle[i] = true;
+                        self.idle[i] = true;
                     }
                 }
             }
         }
-        if prior != self.held || ports.is_some() || force {
+        self.reusable = !force && ports.is_none();
+        if self.prior != self.held || ports.is_some() || force {
             self.factor.get_mut().take();
         }
         self.rows.clear();
@@ -1151,8 +1203,8 @@ impl<'a> Engine<'a> {
             }
         }
         self.awake.clear();
-        self.base = Laws::new(self.index.len());
-        for (i, skip) in idle.into_iter().enumerate() {
+        self.base.clear();
+        for (i, &skip) in self.idle.iter().enumerate() {
             if skip {
                 self.base
                     .add(self.c.core.mos1_group[i].1.terminals, &self.stamps[i]);
@@ -1160,11 +1212,28 @@ impl<'a> Engine<'a> {
                 self.awake.push(i);
             }
         }
+        // Fold a complete linear row only if all its columns stay clamped.
+        // Keep crossings live and preserve idle / linear / source / awake order.
+        self.live_linear.clear();
+        let core = &self.c.core;
+        let clamped = (0..self.index.len()).filter(|&i| {
+            let constant = core
+                .g
+                .row(i)
+                .iter()
+                .chain(core.q.lin.row(i))
+                .all(|&(j, _)| self.held[j] && !self.fixed[j]);
+            if !constant {
+                self.live_linear.push(i);
+            }
+            constant
+        });
+        Self::linear(self.c, &self.state.x, &mut self.base, clamped);
         self.cells
             .iter()
             .filter(|cell| {
                 let i = cell.output.0;
-                prior[i] && !self.held[i]
+                self.prior[i] && !self.held[i]
             })
             .count()
     }
@@ -1176,6 +1245,9 @@ impl<'a> Engine<'a> {
         let core = &self.c.core;
         for d in &self.drives {
             x[d.row] = d.sign * core.sources[d.source].2.value(t);
+            if !x[d.row].is_finite() {
+                return Err(error("nonfinite VX boundary voltage"));
+            }
             x[d.branch] = 0.;
         }
         let mut local = LocalStamp::default();
@@ -1191,9 +1263,15 @@ impl<'a> Engine<'a> {
             }
         }
         lin.freeze();
-        for _ in 0..24 {
-            let mut l = self.base.clone();
-            self.linear(t, &x, &mut l);
+        let mut l = self.base.clone();
+        let mut rhs = Vec::with_capacity(self.rows.len());
+        let mut dx = Vec::new();
+        for iter in 0..24 {
+            if iter != 0 {
+                l.copy_from(&self.base);
+            }
+            Self::linear(self.c, &x, &mut l, self.live_linear.iter().copied());
+            Self::sources(self.c, t, &mut l);
             let mut a = lin.clone();
             for &id in &self.awake {
                 let m = &core.mos1_group[id].1;
@@ -1225,14 +1303,13 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            let rhs: Vec<_> = self
-                .rows
-                .iter()
-                .map(|&i| (history[i] - k * l.q[i]) - l.f[i])
-                .collect();
-            let dx = if rhs.is_empty() {
-                vec![]
-            } else {
+            rhs.clear();
+            rhs.extend(
+                self.rows
+                    .iter()
+                    .map(|&i| (history[i] - k * l.q[i]) - l.f[i]),
+            );
+            if !rhs.is_empty() {
                 let mut cache = self.factor.borrow_mut();
                 if let Some(f) = cache.as_mut() {
                     if !f.update_block(&a)? {
@@ -1242,8 +1319,8 @@ impl<'a> Engine<'a> {
                 if cache.is_none() {
                     *cache = Some(linear::Factorization::new(&a, &self.cfg.backend)?);
                 }
-                cache.as_mut().unwrap().solve(&a, &rhs)?.0
-            };
+                dx = cache.as_mut().unwrap().solve_into(&a, &rhs, dx)?.0;
+            }
             let mut largest = 0.0_f64;
             let mut converged = true;
             for (&i, &d) in self.rows.iter().zip(&dx) {
@@ -1399,11 +1476,12 @@ impl<'a> Engine<'a> {
     }
 
     fn trial(&self, limit: f64, count: usize, veto: &mut [bool]) -> Result<Trial> {
-        let mut start = self.state.clone();
+        let mut endpoint = None;
         let mut steps = Vec::with_capacity(count);
         let dt = self.step;
         let mut grow = self.cfg.adaptive;
         for _ in 0..count {
+            let start = endpoint.as_ref().unwrap_or(&self.state);
             let t = start.t;
             if t == limit {
                 break;
@@ -1415,7 +1493,7 @@ impl<'a> Engine<'a> {
             if end <= t {
                 return Err(error("VX time resolution exhausted"));
             }
-            let (last, step, lte) = self.micro(&start, end, veto)?;
+            let (last, step, lte) = self.micro(start, end, veto)?;
             if self.cfg.adaptive {
                 if !lte.is_finite() || lte > 1. {
                     return Err(error("VX charge truncation error"));
@@ -1423,13 +1501,13 @@ impl<'a> Engine<'a> {
                 grow &= lte < 0.125;
             }
             steps.push(step);
-            start = last;
+            endpoint = Some(last);
             if veto.iter().any(|&v| v) {
                 break;
             }
         }
         Ok(Trial {
-            last: start,
+            last: endpoint.ok_or_else(|| error("empty VX trial"))?,
             steps,
             next_step: if grow {
                 (2. * dt).min(self.cfg.max_step)
@@ -1448,6 +1526,7 @@ impl<'a> Engine<'a> {
     ) -> Result<()> {
         stats.calibration_workers =
             linear::workers_for(self.cfg.osdi_workers, self.stamps.len(), STAMP_GRAIN);
+        let mut veto = vec![false; self.held.len()];
         while self.state.t < end {
             let start = self.state.t;
             let limit = self
@@ -1460,7 +1539,7 @@ impl<'a> Engine<'a> {
                 2
             };
             let h = (self.step * count as f64).min(limit - start);
-            let mut veto = vec![false; self.held.len()];
+            veto.fill(false);
             for n in &mut self.cooldown {
                 *n = n.saturating_sub(1);
             }
@@ -1529,9 +1608,13 @@ impl<'a> Engine<'a> {
                         stats.clamp_charge += (next.laws.q[i] - self.state.laws.q[i]).abs();
                     }
                 }
-                self.state = next;
+                self.reusable &= self
+                    .drives
+                    .iter()
+                    .all(|d| next.x[d.row].to_bits() == self.state.x[d.row].to_bits());
+                let previous = std::mem::replace(&mut self.state, next);
                 self.step = next_step;
-                self.calibrate()?;
+                self.calibrate(Some(&previous.x))?;
                 for step in &steps {
                     observe(step);
                 }
@@ -1584,7 +1667,13 @@ struct Ports {
 }
 
 impl Ports {
-    fn find(c: &Circuit, t: &Topology, protected: &[Node], cfg: &Config) -> Result<Option<Self>> {
+    fn find(
+        c: &Circuit,
+        t: &Topology,
+        protected: &[Node],
+        cfg: &Config,
+        refs: &[bool],
+    ) -> Result<Option<Self>> {
         let core = &c.core;
         for &(a, b, input, neg, gain) in &core.linear_branches {
             if neg != GROUND || input == GROUND || t.owner[input.0].is_none() || !t.can_cut[input.0]
@@ -1602,8 +1691,8 @@ impl Ports {
                 || t.owner[j].is_some()
                 || protected.contains(&output)
                 || protected.contains(&input)
-                || reference(c, output)
-                || reference(c, input)
+                || refs[output.0]
+                || refs[input.0]
                 || core
                     .sources
                     .iter()
@@ -1644,17 +1733,18 @@ impl Ports {
         trial: &mut Trial,
         stats: &mut VxStats,
     ) -> Result<()> {
-        let start = engine.state.clone();
+        let start = engine.state.t;
+        let initial = engine.state.x.clone();
         let steps = &mut trial.steps;
-        let h = trial.last.t - start.t;
+        let h = trial.last.t - start;
         let mut fallback = None;
         let mut replay = |retry: f64| {
             // The RC port has no reverse coupling. Even so, a veto
             // discards *all* trial samples, restores every omitted row,
             // and advances the full Newton system to the controller's stop.
             engine.schedule(h, true, None);
-            let stop = (start.t + retry).min(trial.last.t);
-            if stop <= start.t {
+            let stop = (start + retry).min(trial.last.t);
+            if stop <= start {
                 return Err(error("VX retry underflow"));
             }
             let mut veto = vec![false; engine.held.len()];
@@ -1671,7 +1761,7 @@ impl Ports {
             *trial = fallback.unwrap();
             return Ok(());
         }
-        let y = start.x[self.output.0];
+        let y = initial[self.output.0];
         let (g, c, gain) = (self.g, self.cap, self.gain);
         let mut a = Matrix::new(2);
         // After the fast solve the port potential is prescribed (unit row).
@@ -1685,7 +1775,7 @@ impl Ports {
             &a,
             |_, fast| {
                 fast.delta_q[0] = 0.;
-                fast.slow_mean[0] = gain * start.x[self.input.0];
+                fast.slow_mean[0] = gain * initial[self.input.0];
                 for step in steps.iter() {
                     let current = step
                         .weights()
@@ -1708,7 +1798,7 @@ impl Ports {
                 for (step, point) in steps.iter().zip(&mut slow.boundary) {
                     let dt = step.end - step.start;
                     fine += (dt * (gain * step.last[self.input.0] - g * fine)) / (c + dt * g);
-                    point[0] = y + (*v - y) * ((step.end - start.t) / h);
+                    point[0] = y + (*v - y) * ((step.end - start) / h);
                 }
                 slow.lte = (fine - *v).abs() / (1e-12 + 1e-6 * v.abs());
                 Ok(())
@@ -1728,10 +1818,10 @@ impl Ports {
             *trial = full;
             return Ok(());
         }
-        let mut previous = start.x;
+        let mut previous = initial;
         for step in steps.iter_mut() {
             step.first = previous;
-            let dense = |t| y + (end - y) * ((t - start.t) / h);
+            let dense = |t| y + (end - y) * ((t - start) / h);
             step.stage[self.output.0] = dense(step.time_at(step.middle));
             Arc::make_mut(&mut step.last)[self.output.0] = dense(step.end);
             previous = step.last.clone();

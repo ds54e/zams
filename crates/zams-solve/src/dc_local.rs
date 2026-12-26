@@ -1,5 +1,201 @@
 //! Passive mesh elimination and local assembly for matched DC Newton blocks.
 use super::*;
+use crate::linear::amg_pcg::{self, AmgPcg};
+
+const AMG_MIN_ROWS: usize = 4096;
+const AMG_TOL: f64 = 1e-12;
+const AMG_ITERATIONS: usize = 128;
+
+// Both mesh solvers use full, unlimited stamps. A fingerprint declares
+// a memoryless law (including native BSIM4 tiles). For OSDI require
+// history-independent samples and, for state, replayable limiters.
+pub(super) fn eligible(search: &DcSearch<'_>, guess: &[f64]) -> bool {
+    let c = search.circuit;
+    let core = &c.core;
+    let n = guess.len();
+    let terms = search.terms;
+    n >= AMG_MIN_ROWS
+        && core.resistors.len() >= n + n / 4
+        && terms.clean()
+        && terms.swept.is_none()
+        && terms.swept2.is_none()
+        && (terms.cold_init || guess == core.init)
+        && core.nodeset.is_empty()
+        && core.port_backend.is_none()
+        && c.doctor.is_none()
+        && !core.has_behavioral_sources
+        && core.shorts.is_empty()
+        && core.dc_chords.is_empty()
+        && core.temperature_rows.is_empty()
+        && core.norton_ports.is_empty()
+        && core.tlines.is_empty()
+        && core.delay_taps.is_empty()
+        && c.channels.is_empty()
+        && c.switches.is_empty()
+        && c.drivers.is_empty()
+        && !core.osdi05
+        && (!core.traits.osdi || core.pure_osdi_transient)
+        && (!core.stateful || core.replayable_limiters)
+        && core
+            .devices
+            .iter()
+            .all(|d| d.0.is_time_invariant() && d.0.checkpoint_fingerprint().is_some())
+}
+
+pub(super) fn auto_grid(search: &DcSearch<'_>) -> bool {
+    let c = search.circuit;
+    let core = &c.core;
+    matches!(search.backend, Backend::Auto)
+        && core.init.len() >= AMG_MIN_ROWS + 2 * core.kvl.len()
+        && core.smooth.is_empty()
+        && core.ports.is_empty()
+        && c.transitions.is_empty()
+}
+
+pub(super) fn mark_pins(core: &Core, active: &mut [bool]) {
+    for d in &core.diodes {
+        for pin in [d.p, d.n] {
+            if pin != GROUND {
+                active[pin.0] = true;
+            }
+        }
+    }
+    for pin in core.devices.iter().flat_map(|d| d.0.nodes()) {
+        if *pin != GROUND {
+            active[pin.0] = true;
+        }
+    }
+    for &i in core.layouts.iter().flat_map(|l| l.rows()) {
+        active[i] = true;
+    }
+}
+
+// In addition to dc_converged(Strict), honor a deck with an even
+// smaller RELTOL. Source branch equations are measured in volts.
+pub(super) fn mesh_residual(c: &Circuit, flow: &FlowScratch) -> bool {
+    let [rel, abs, volt] = c.core.tolerances;
+    flow.r
+        .iter()
+        .zip(&flow.scale)
+        .enumerate()
+        .all(|(i, (r, s))| {
+            let floor = if c.source_branch(i) { volt } else { abs };
+            r.abs() < AMG_TOL && r.abs() <= floor + rel * s
+        })
+}
+
+// Check the expanded solution in the original coordinates, including
+// private equations and supply currents. A regularized trial solves
+// J dx = F - shift * dx on the selected rows. Each new stamp rebuilds F.
+pub(super) fn check_expansion(
+    w: &mut Workspace,
+    step: &[f64],
+    shift: f64,
+    shunts: impl Iterator<Item = usize>,
+) -> bool {
+    let r = &mut w.newton_scratch.flow.r;
+    if shift != 0. {
+        for i in shunts {
+            r[i] -= shift * step[i];
+        }
+    }
+    let (eta, relative) = w.matrix.ldl_residual(step, r, w.workers);
+    eta <= crate::linear::BACKWARD_LIMIT && relative <= crate::linear::RELATIVE_LIMIT
+}
+
+// Removing ideal supplies separates the distributed R grid from local
+// device nodes, including private D/S access resistances and inverter
+// outputs. Capacitive coupling is open at DC. Keep original order within
+// each part so that neither pivot order nor accumulation depends on lanes.
+pub(super) fn grid_order(core: &Core, local: &mut [usize], rows: &mut [usize]) -> Option<usize> {
+    let mut sets = circuit_components::Components::new(local.len());
+    for &(p, n, _) in &core.resistors {
+        if p != GROUND && n != GROUND && local[p.0] != usize::MAX && local[n.0] != usize::MAX {
+            sets.join(p.0, n.0);
+        }
+    }
+    let mut count = vec![0; local.len()];
+    for &i in rows.iter() {
+        count[sets.root(i)] += 1;
+    }
+    let root = (0..count.len()).max_by_key(|&i| count[i])?;
+    let grid = count[root];
+    // Limit per-iteration refactorization to a minority of the rows.
+    if grid < AMG_MIN_ROWS || rows.len() - grid > grid / 4 {
+        return None;
+    }
+    if grid != rows.len() {
+        rows.sort_by_key(|&i| sets.root(i) != root);
+        for (k, &i) in rows.iter().enumerate() {
+            local[i] = k;
+        }
+    }
+    Some(grid)
+}
+
+// At one bias J = [G B; C D]. Factor the small independent D blocks
+// with the existing nonsymmetric Schur machinery. Rebuild them at every
+// stamp. A one-tap load updates only a diagonal of G, irrespective of
+// its internal transconductances. Multi-tap updates must pass the same
+// symmetry and grounding proof as any other PCG operator.
+pub(super) enum GridTangent {
+    Grid(Matrix),
+    Loaded(Box<PassiveSchur>),
+}
+
+impl GridTangent {
+    pub(super) fn new(mut a: Matrix, grid: usize) -> Option<Self> {
+        let n = a.dim();
+        if n == grid {
+            a.freeze();
+            Some(Self::Grid(a))
+        } else {
+            let blocks = PassiveSchur::new(a, Matrix::new(n), grid, 1).ok()?;
+            Some(Self::Loaded(Box::new(blocks)))
+        }
+    }
+
+    fn matrix(&mut self) -> Option<&Matrix> {
+        match self {
+            Self::Grid(a) => Some(a),
+            Self::Loaded(blocks) => blocks.prepare_for_k(0.).ok(),
+        }
+    }
+
+    pub(super) fn certified(mut self) -> bool {
+        self.matrix().is_some_and(|m| amg_pcg::validate(m).is_ok())
+    }
+
+    pub(super) fn solve(mut self, grid: &[f64], loads: &[f64], workers: usize) -> Option<Vec<f64>> {
+        let factor = crate::profiling::Stage::Factor.enter();
+        let reduced;
+        let rhs = if let Self::Loaded(blocks) = &mut self {
+            reduced = blocks.reduce_passive_rhs(0., grid, loads).ok()?;
+            &reduced[..]
+        } else {
+            grid
+        };
+        let mut pcg =
+            AmgPcg::build(self.matrix()?, 0.25, workers.min(amg_pcg::MAX_WORKERS)).ok()?;
+        drop(factor);
+        let _solve = crate::profiling::Stage::Solve.enter();
+        let mut step = vec![0.; grid.len() + loads.len()];
+        let (delta, extra) = step.split_at_mut(grid.len());
+        let peak = rhs.iter().fold(1_f64, |s, v| s.max(v.abs()));
+        let report = pcg
+            .solve_into(rhs, delta, AMG_TOL / peak, AMG_ITERATIONS)
+            .ok()?;
+        if report.kcl_inf > AMG_TOL {
+            return None;
+        }
+        if let Self::Loaded(blocks) = &mut self {
+            blocks
+                .expand_passive_internal_into(0., delta, loads, extra)
+                .ok()?;
+        }
+        Some(step)
+    }
+}
 
 // Keep every device pin (including native private nodes) and every
 // non-resistive linear stamp on the boundary. Only A_bb can change in
@@ -25,32 +221,12 @@ impl Mesh {
         let c = search.circuit;
         let core = &c.core;
         let n = core.init.len();
-        let terms = search.terms;
-        // A ladder or a forest already has cheap sparse factors. Reserve
-        // the up-front boundary solves for large, multiply connected nets.
-        if n < 4096
-            || core.resistors.len() < n + n / 4
-            || !core.traits.nl_static
-            || !terms.clean()
-            || terms.swept.is_some()
-            || terms.swept2.is_some()
-            || (!terms.cold_init && guess != core.init)
-            || !core.nodeset.is_empty()
-            || !matches!(search.backend, Backend::Auto | Backend::Sparse)
-            || core.port_backend.is_some()
-            || c.doctor.is_some()
-            || core.has_behavioral_sources
-            || !core.shorts.is_empty()
-            || !core.dc_chords.is_empty()
-            || !core.temperature_rows.is_empty()
-            || !core.norton_ports.is_empty()
-            || !core.tlines.is_empty()
-            || !core.delay_taps.is_empty()
-            || !c.channels.is_empty()
-            || !c.switches.is_empty()
-            || !c.drivers.is_empty()
-            || core.devices.len() != core.mos1_group.len() + core.diode_charge_count
-        {
+        // Retain explicit Sparse for the original MOS1/diode Schur path.
+        // For compact models it remains a full-system LU reference.
+        let legacy = matches!(search.backend, Backend::Auto | Backend::Sparse)
+            && !core.traits.osdi
+            && core.devices.len() == core.mos1_group.len() + core.diode_charge_count;
+        if !core.traits.nl_static || !(legacy || auto_grid(search)) || !eligible(search, guess) {
             return None;
         }
 
@@ -66,16 +242,7 @@ impl Mesh {
                 [p, q, a, b].into_iter().for_each(&mut protect);
             }
         }
-        for d in &core.diodes {
-            protect(d.p);
-            protect(d.n);
-        }
-        for d in &core.devices {
-            d.0.nodes().iter().copied().for_each(&mut protect);
-        }
-        for &i in core.layouts.iter().flat_map(|l| l.rows()) {
-            keep[i] = true;
-        }
+        mark_pins(core, &mut keep);
         let mut order = Vec::with_capacity(n);
         order.extend((0..n).filter(|&i| keep[i]));
         let m = order.len();
@@ -206,15 +373,7 @@ impl Mesh {
         {
             step[i] = v;
         }
-        // Check the expanded solution in the original coordinates. For
-        // a regularized trial J dx = F - shift * dx on the selected rows.
-        if shift != 0. {
-            for &(i, _) in &self.shunts {
-                r[i] -= shift * step[i];
-            }
-        }
-        let (eta, relative) = w.matrix.ldl_residual(step, r, w.workers);
-        if !(eta <= crate::linear::BACKWARD_LIMIT && relative <= crate::linear::RELATIVE_LIMIT) {
+        if !check_expansion(w, step, shift, self.shunts.iter().map(|&(i, _)| i)) {
             return Err(error("DC mesh correction failed backward error"));
         }
         Ok(())
@@ -246,7 +405,7 @@ impl Mesh {
                 entries[dst].1 = full[src].1 + base;
             }
             let factor = self.factor(&mut w, iter);
-            if small && balanced && w.newton_scratch.flow.r.iter().all(|v| v.abs() < 1e-11) {
+            if small && balanced && mesh_residual(c, &w.newton_scratch.flow) {
                 factor?;
                 return Ok(x);
             }
@@ -275,6 +434,9 @@ impl Mesh {
             let alpha = c
                 .newton_damping(&x, &trial, &mut w, true)
                 .min(1. / c.excursion_by(|i| trial[i] - x[i]).max(1.));
+            if w.limited || (!balanced && x == trial) {
+                return Err(error("stalled DC mesh step"));
+            }
             // Match the direct DC update tolerances, including tight
             // ABSTOL on ideal source currents. A shifted or damped step
             // can only supply the next iterate.

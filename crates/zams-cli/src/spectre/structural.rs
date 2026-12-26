@@ -58,6 +58,7 @@ pub(super) struct Replay {
     wanted: Option<String>,
     plot: Option<usize>,
     plot_count: usize,
+    allow_zero_width: bool,
     meter_native_lines: bool,
     periodic_stb: bool,
     check_ie_invariance: bool,
@@ -92,16 +93,18 @@ impl Replay {
         parameters.retain(|k, _| !source_steps.contains(k));
         let select = |defaults, trial: &Trial, inputs: &mut _| -> Result<_> {
             let values = crate::front::sampled_overrides(defaults, &parameters, key, trial)?;
-            let mut bindings = BTreeMap::new();
-            bind_coordinates(&mut bindings, values.iter().map(|(k, &v)| (k, v)));
-            let mut flat = input::read_bound(
+            let mut conditions = Conditions::default();
+            bind_coordinates(
+                &mut conditions.bindings,
+                values.iter().map(|(k, &v)| (k, v)),
+            );
+            let mut flat = input::select(
                 &self.src,
                 &self.file,
                 dir,
                 inputs,
-                bindings,
+                conditions,
                 self.campaign.as_deref(),
-                false,
             )?;
             let runs = flat.control_runs(self.wanted.as_deref());
             // A statistical draw must fit the already scheduled sweep point.
@@ -111,13 +114,16 @@ impl Replay {
             flat.select_control(&runs, self.plot.unwrap_or(0))?;
             Ok(flat)
         };
-        let flat = select(&self.defaults, trial, inputs)?;
+        let mut flat = select(&self.defaults, trial, inputs)?;
         if flat.conditions.path == self.nominal {
             return Ok(None);
         }
         if flat.lines.iter().any(alter::is_alter) {
             return Err("structural condition changes the alter schedule".into());
         }
+        // A zero width in the new arm can contradict the predicate that
+        // selected it. Preserve that diagnostic before rejecting the width.
+        let widths = super::sampling::prepare_widths(&mut flat.lines, self.allow_zero_width);
         let mut branch = Cards {
             analysis: self.wanted.clone(),
             cosim_config: super::merge_config(self.external.as_deref().cloned(), flat.amsd)?,
@@ -159,6 +165,7 @@ impl Replay {
             if select(&defaults, &selected, inputs)?.conditions.path != flat.conditions.path {
                 return Err("selected statistics change the structural condition".into());
             }
+            widths.as_ref().map_err(ToString::to_string)?;
             layout
                 .expand(coordinates.clone(), key, Some(&selected), inputs)
                 .map(Some)
@@ -275,6 +282,7 @@ impl Source<'_> {
         let (dir, wanted) = (self.dir, self.wanted);
         let defaults = sweep::top_defaults(overrides)?;
         let campaign = cards.preloaded.campaign.clone();
+        let allow_zero_width = cards.analysis.as_deref() == Some("dcmatch");
         let select = |bindings, inputs: &mut _| -> Result<_> {
             let mut flat = input::read_bound(
                 self.src,
@@ -285,6 +293,7 @@ impl Source<'_> {
                 campaign.as_deref(),
                 false,
             )?;
+            super::sampling::prepare_widths(&mut flat.lines, allow_zero_width)?;
             let runs = flat.control_runs(wanted);
             if runs.len() <= 1 {
                 flat.select_control(&runs, 0)?;
@@ -340,6 +349,7 @@ impl Source<'_> {
                         wanted: wanted.map(str::to_owned),
                         plot,
                         plot_count,
+                        allow_zero_width,
                         meter_native_lines: cards.meter_native_lines,
                         periodic_stb: cards.periodic_stb,
                         check_ie_invariance: cards.check_ie_invariance,
@@ -491,6 +501,51 @@ impl Source<'_> {
     }
 }
 
+// Specialization drops unused cells and replaces called cells with private
+// copies. Check unconditional declarations before either can hide an error.
+// Guarded models still belong to the selected body of each instance.
+pub(super) fn declarations(lines: &[Line]) -> Result<front::Declarations> {
+    let declarations = front::Declarations::collect(lines, true)?;
+    let mut guards = super::parameters::Guards::default();
+    let mut openings = Vec::new();
+    let mut models = BTreeSet::new();
+    for (i, line) in lines.iter().enumerate() {
+        if guards.guarded(line) {
+            continue;
+        }
+        if line.opens_cell() {
+            openings.push(i);
+        } else if line.closes_cell() {
+            let Some(start) = openings.pop() else {
+                return Err(format!("{}: unmatched ends", line.origin).into());
+            };
+            let header = &lines[start];
+            if let Some(name) = header.inline.as_ref().filter(|_| i == start + 1) {
+                return Err(format!(
+                    "{}: inline subckt {name} requires a primary instance named {name}",
+                    header.origin
+                )
+                .into());
+            }
+        } else if let Some(name) = front::model_name(line) {
+            if !line.spice && super::split(super::split(&line.text).1).1.is_empty() {
+                return Err(format!("{}: expected model name and type", line.origin).into());
+            }
+            if declarations.cell(i, name)
+                || !models.insert((openings.last().copied(), name.to_ascii_lowercase()))
+            {
+                return Err(format!("{}: duplicate model {name}", line.origin).into());
+            }
+        }
+    }
+    if let Some(&start) = openings.last() {
+        let line = &lines[start];
+        let name = crate::front::subckt_name(super::split(&line.text).1);
+        return Err(format!("{}: missing ends {name}", line.origin).into());
+    }
+    Ok(declarations)
+}
+
 struct Block {
     origin: SourceLine,
     // Ordinary braces (statistics, sweep, expressions) inside this arm.
@@ -520,7 +575,12 @@ fn header(s: &str) -> Result<(&str, &str)> {
         for (i, c) in s.char_indices() {
             match c {
                 '(' => depth += 1,
-                ')' if depth == 1 => return Ok(s.split_at(i + 1)),
+                ')' if depth == 1 => {
+                    if s[1..i].trim().is_empty() {
+                        return Err("empty Spectre if condition".into());
+                    }
+                    return Ok(s.split_at(i + 1));
+                }
                 ')' => depth -= 1,
                 _ => (),
             }
@@ -629,26 +689,19 @@ impl Branches {
                 conditions.record(text, at, false);
                 return Ok(Some(text));
             };
-            let mut quote = None;
             let mut end = text.len();
             let mut chars = text.char_indices();
             while let Some((i, c)) = chars.next() {
-                if quote.is_some() && c == '\\' {
-                    chars.next();
-                } else if quote == Some(c) {
-                    quote = None;
-                } else if quote.is_none() {
-                    match c {
-                        '"' | '\'' => quote = Some(c),
-                        '{' => block.depth += 1,
-                        '}' if block.depth == 0 => {
-                            end = i;
-                            self.closed = true;
-                            break;
-                        }
-                        '}' => block.depth -= 1,
-                        _ => (),
+                match c {
+                    '"' | '\'' => input::skip_string(&mut chars, c)?,
+                    '{' => block.depth += 1,
+                    '}' if block.depth == 0 => {
+                        end = i;
+                        self.closed = true;
+                        break;
                     }
+                    '}' => block.depth -= 1,
+                    _ => (),
                 }
             }
             let card = text[..end].trim_end();

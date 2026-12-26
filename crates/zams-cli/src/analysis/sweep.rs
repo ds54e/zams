@@ -180,8 +180,15 @@ impl Output {
         }
         self.groups.extend(table.groups);
         self.measurements.extend(table.measurements);
+        // Keep equal-frequency checks and warnings in serial deck order.
+        for check in table.fra_checks {
+            crate::outcome::check(check);
+        }
         let (before, after) = table.diagnostics.split_at(table.columns_at);
         let mut err = io::stderr().lock();
+        if let Some(warning) = table.stb_warning {
+            writeln!(err, "{warning}")?;
+        }
         // Commit once per descriptor and extension, in the first point's order.
         for warning in table.osdi_warnings {
             if self.osdi_warnings.insert(warning.clone()) {
@@ -194,6 +201,12 @@ impl Output {
             return Err(code.error(error));
         }
         if let Some(values) = table.waveform_rows {
+            if table.columns.is_empty()
+                || values.is_empty()
+                || !values.len().is_multiple_of(table.columns.len())
+            {
+                return Err("empty or incomplete waveform rows".into());
+            }
             let positions = self.waveform_positions(table.columns);
             self.waveform_rows.push(WaveformRows {
                 prefix: table.prefix,
@@ -424,6 +437,9 @@ pub(super) fn run(
     let count = trials
         .as_ref()
         .map_or_else(|| plan.template.point_count(), Vec::len);
+    if count == 0 {
+        return Err(format!("empty {command} sweep").into());
+    }
     if command == "mc" {
         crate::limits::trials(count, super::count(flags, "--runs")?)?;
     }

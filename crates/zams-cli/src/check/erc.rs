@@ -10,7 +10,7 @@ use std::{
     io::Write,
     path::Path,
 };
-use zams_solve::{voltage, Circuit, DenseStep, MosType, SourceLine};
+use zams_solve::{voltage, Circuit, ConstraintAnalysis, DenseStep, MosType, SourceLine};
 
 const RULES: [&str; 8] = [
     "floating_gate",
@@ -66,6 +66,12 @@ impl Report {
             );
         }
         self.unknown(rule, &message);
+    }
+    fn conflict(&mut self, loc: Located<'_>, message: &str) {
+        outcome::report().diagnostic_at("voltage_conflict", "warning", loc, message);
+        for rule in GATE..=BULK {
+            self.unknown(rule, message);
+        }
     }
     fn fail(
         &mut self,
@@ -151,6 +157,46 @@ impl Report {
         }
         Ok(())
     }
+}
+
+// Check the expanded instance, before an invalid dimension can be reported
+// as a missing BSIM4 provider. Leave external model conventions to OSDI.
+fn check_geometry(deck: &deck::LoadedDeck) -> Result<()> {
+    for e in deck.elements() {
+        let Some((name, args)) = e.args.split_first() else {
+            continue;
+        };
+        if !(deck.builtin_bsim4_instance(e)
+            || e.kind == 'm' && deck.models.get(name).is_some_and(|m| m.is_mos1()))
+        {
+            continue;
+        }
+        // BSIM4 uses the last assignment for each instance parameter.
+        for key in ["w", "l"] {
+            let Some([_, value]) = args.as_chunks::<2>().0.iter().rfind(|[k, _]| k == key) else {
+                continue;
+            };
+            if crate::expr::scalar(value).is_ok_and(|v| v <= 0.) {
+                let message = format!(
+                    "{}: MOS geometry requires positive {key}, got {key}={value}",
+                    e.name
+                );
+                let Some(loc) = &e.location else {
+                    return Err(message.into());
+                };
+                return Err(Box::new(outcome::CodedError {
+                    exit: Exit::Input,
+                    code: "INPUT",
+                    file: loc.file.display().to_string(),
+                    line: loc.line,
+                    object: e.name.clone(),
+                    hint: "Check the expanded width and length.",
+                    message,
+                }));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn run(args: Vec<String>) -> Result<()> {
@@ -240,27 +286,72 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
     } else {
         deck::load_deck(path, &f)?
     };
+    check_geometry(&deck)?;
     let c = deck.circuit()?;
     if c.initial().is_empty() {
         return Err("ERC requires circuit elements".into());
     }
-    if l.node.as_ref().is_some_and(|s| c.node(s).is_none()) {
+    if l.node
+        .as_ref()
+        .is_some_and(|s| c.node(s).is_none_or(|node| node == zams_solve::GROUND))
+    {
         return Err("unknown ERC node".into());
     }
     c.set_osdi_workers(workers);
     let parts = inventory::parts(&deck, Some(&c));
     let mut rails = BTreeMap::from([("0", 0.)]);
     let mut domains = rails.clone();
+    let mut reversed = vec![];
     for p in &parts {
-        if p.kind == 'v' && p.pins.len() >= 2 && p.pins[1] == "0" {
-            if let Some(v) = c.source_bias(p.name, 0., false) {
-                rails.insert(p.pins[0], v);
-                domains.insert(p.pins[0], c.source_high(p.name).unwrap_or(v));
+        if p.kind != 'v' {
+            continue;
+        }
+        let Some(v) = c.source_bias(p.name, 0., false) else {
+            continue;
+        };
+        match *p.pins.as_slice() {
+            [a, "0"] if a != "0" => {
+                rails.insert(a, v);
+                domains.insert(a, c.source_high(p.name).unwrap_or(v));
             }
+            ["0", b] if b != "0" => {
+                rails.insert(b, -v);
+                if p.value.is_some() {
+                    reversed.push((b, -v));
+                }
+            }
+            _ => (),
         }
     }
+    // Keep the established slew reference separate from reversed DC biases.
     if l.vdd == 0. {
         l.vdd = domains.values().copied().fold(0., f64::max);
+    }
+    domains.extend(reversed);
+    if report.rules.keys().any(|&i| i <= BULK) {
+        let analysis = if deck.uic {
+            ConstraintAnalysis::Transient
+        } else {
+            ConstraintAnalysis::Dc
+        };
+        if let Some(conflict) = c.ideal_constraint_conflict(0., analysis) {
+            // An inconsistent set of constraints has no unique bias. Never
+            // grade the last source in the deck as if it were authoritative.
+            for term in &conflict.terms {
+                if let Some(p) = parts.iter().find(|p| p.name == term.origin) {
+                    for &pin in p.pins.iter().filter(|&&n| n != "0") {
+                        rails.remove(pin);
+                        domains.remove(pin);
+                    }
+                }
+            }
+            if let Some(term) = conflict.terms.last() {
+                let loc = Located::new(term.location.as_ref(), &term.origin, Some(0.));
+                report.conflict(loc, &conflict.to_string());
+            }
+        } else {
+            check_jumpers(&parts, &c, deck.uic, &mut report);
+        }
     }
     for (k, v) in [
         ("t_min", l.t),
@@ -320,7 +411,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             outcome::field("max_step", crate::json_number(Some(config.max_step)));
             let resistance = deck.resistances(&c)?;
             let mut sim = crate::sim::start_transient(&deck, c, config, &resistance)?;
-            let mut monitor = Monitor::default();
+            let mut monitor = Monitor::new(&parts, &sim.circuit);
             monitor.observe(&parts, &sim, None, &l, &mut report)?;
             while sim.time < stop {
                 let (step, _) = sim.step(stop)?;
@@ -342,6 +433,64 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
 }
 
 type Graph<'a> = BTreeMap<&'a str, Vec<&'a str>>;
+
+// Redundant zero-ohm branches have a numerical tie-break in the solver.
+// Check their physical connectivity independently of the KVL witness.
+fn check_jumpers(parts: &[Part], c: &Circuit, uic: bool, out: &mut Report) {
+    let mut jumpers = parts
+        .iter()
+        .filter(|p| p.kind == 'r' && p.value == Some(0.) && p.pins.len() == 2)
+        .peekable();
+    if jumpers.peek().is_none() {
+        return;
+    }
+    let mut links = Graph::new();
+    let mut sources = BTreeMap::new();
+    for p in parts {
+        let &[a, b] = p.pins.as_slice() else { continue };
+        match p.kind {
+            'r' if p.value == Some(0.) => link(&mut links, a, b),
+            'l' if !uic && p.value.is_some() => link(&mut links, a, b),
+            'v' => match c.source_bias(p.name, 0., uic) {
+                Some(0.) => link(&mut links, a, b),
+                Some(v) => {
+                    sources.entry(a).or_insert_with(Vec::new).push((b, v));
+                    sources.entry(b).or_insert_with(Vec::new).push((a, -v));
+                }
+                None => (),
+            },
+            _ => (),
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for p in jumpers {
+        if seen.contains(p.pins[0]) {
+            continue;
+        }
+        let nodes = reach(&links, [p.pins[0]]);
+        let mut biases = BTreeMap::new();
+        // Nonzero supply across a short, or two incompatible drives
+        // relative to the same reference (usually ground).
+        for &node in &nodes {
+            for &(reference, v) in sources.get(node).into_iter().flatten() {
+                if nodes.contains(reference)
+                    || biases.insert(reference, v).is_some_and(|other| other != v)
+                {
+                    out.conflict(
+                        Located::new(p.loc, p.name, Some(0.)),
+                        &format!(
+                            "{} shorts supply rails through {} and {}",
+                            p.name, p.pins[0], p.pins[1]
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+        seen.extend(nodes);
+    }
+}
+
 fn reach<'a>(graph: &Graph<'a>, start: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str> {
     let mut todo: Vec<_> = start.into_iter().collect();
     let mut visited = BTreeSet::new();
@@ -496,6 +645,7 @@ struct Transition {
 struct Monitor {
     since: BTreeMap<(usize, String), f64>,
     transitions: BTreeMap<String, Transition>,
+    series: BTreeMap<String, zams_solve::Node>,
 }
 // Use the same terminal reductions as info captab, so a private drain or
 // Meyer rate row contributes to the public pin. For charge laws outside
@@ -561,6 +711,26 @@ impl Limits {
 }
 
 impl Monitor {
+    fn new(parts: &[Part], c: &Circuit) -> Self {
+        // Stiff branches solve directly for current. In particular a
+        // jumper's zero voltage drop cannot recover its current via V/R.
+        let series = parts
+            .iter()
+            .filter(|p| p.kind == 'r')
+            .filter_map(|p| {
+                let &[a, b] = p.pins.as_slice() else {
+                    return None;
+                };
+                let row = c.spice_resistor_probe(c.node(a)?, c.node(b)?, p.value?).1?;
+                Some((p.name.to_owned(), row))
+            })
+            .collect();
+        Self {
+            series,
+            ..Self::default()
+        }
+    }
+
     fn observe(
         &mut self,
         parts: &[Part],
@@ -591,7 +761,7 @@ impl Monitor {
         if !out.rules.keys().any(|i| (HIGHZ..=FLOAT_PATH).contains(i)) {
             return Ok(());
         }
-        let active = Self::active(parts, c, x, t, l, out);
+        let active = Self::active(parts, c, x, t, l, out, &self.series);
         // A hit can start or end between accepted samples. Bracket changes on
         // the dense step instead of rounding the duration to two mesh points.
         let crossing = |key: &(usize, String), entering: bool, out: &mut Report| {
@@ -604,7 +774,7 @@ impl Monitor {
                 for (i, v) in bias.iter_mut().enumerate() {
                     *v = step.node_at(zams_solve::Node(i), mid);
                 }
-                let state = Self::active(parts, c, &bias, step.time_at(mid), l, out);
+                let state = Self::active(parts, c, &bias, step.time_at(mid), l, out, &self.series);
                 if state.contains(key) == entering {
                     hi = mid
                 } else {
@@ -647,14 +817,16 @@ impl Monitor {
         t: f64,
         l: &Limits,
         out: &mut Report,
+        series: &BTreeMap<String, zams_solve::Node>,
     ) -> BTreeSet<(usize, String)> {
         let mut uncertain = vec![];
+        let mut missing = vec![];
         let mut rails = BTreeSet::from(["0"]);
         let mut conducting = Graph::new();
         let mut forward = Graph::new();
         let mut reverse = Graph::new();
         let mut paths = vec![];
-        for (p, s) in parts.iter().zip(inventory::sample(parts, c, x, t, true)) {
+        for (p, mut s) in parts.iter().zip(inventory::sample(parts, c, x, t, true)) {
             if p.pins.len() < 2 {
                 continue;
             }
@@ -667,6 +839,14 @@ impl Monitor {
             if p.kind == 'c' {
                 // Displacement current cannot establish a DC path.
                 continue;
+            }
+            if let Some(&row) = series.get(p.name) {
+                let i = voltage(x, row);
+                s.currents.clear();
+                s.currents.extend([i, -i]);
+                if p.value == Some(0.) {
+                    s.conductance = Some(f64::INFINITY);
+                }
             }
             if matches!(p.kind, 'v' | 'e' | 'h') {
                 link(&mut conducting, a, b);
@@ -684,6 +864,10 @@ impl Monitor {
                     out.missing(i, p, "terminal conductance");
                 }
                 continue;
+            } else if matches!(p.kind, 'm' | 'q' | 'd')
+                && s.conductance.is_none_or(|g| !g.is_finite())
+            {
+                missing.push(p);
             } else if s.conductance.is_some_and(|g| g > l.g) {
                 link(&mut conducting, a, b);
             }
@@ -696,6 +880,16 @@ impl Monitor {
             } else {
                 2
             };
+            // Apply the path threshold to net current at each external node.
+            // A diode-connected BJT's collector and base share one lead.
+            if count > 2 {
+                for j in 1..count.min(s.currents.len()) {
+                    if let Some(i) = p.pins[..j].iter().position(|pin| *pin == p.pins[j]) {
+                        s.currents[i] += s.currents[j];
+                        s.currents[j] = 0.;
+                    }
+                }
+            }
             let Some(currents) = s
                 .currents
                 .get(..count)
@@ -719,6 +913,19 @@ impl Monitor {
             }
         }
         let driven_nodes = reach(&conducting, ["0"]);
+        // An unavailable junction slope is not proof of high impedance.
+        // Keep a known drive or an unrelated --node selection conclusive.
+        if !missing.is_empty() {
+            let selected = l.node.as_deref().map(|n| reach(&conducting, [n]));
+            for p in missing {
+                for &n in p.pins.iter().filter(|n| !driven_nodes.contains(*n)) {
+                    if selected.as_ref().is_none_or(|nodes| nodes.contains(n)) {
+                        out.missing(HIGHZ, p, "terminal conductance");
+                    }
+                    uncertain.push(n);
+                }
+            }
+        }
         let uncertain = reach(&conducting, uncertain);
         let mut active = BTreeSet::new();
         for (name, _) in c.named_nodes() {
@@ -746,11 +953,12 @@ impl Monitor {
             for &(a, b, p) in &paths {
                 if downstream.contains(a) && upstream.contains(b) {
                     active.insert((PATH, p.name.to_owned()));
-                    if p.kind == 'm'
-                        && !uncertain.contains(p.pins[1])
-                        && !driven_nodes.contains(p.pins[1])
-                    {
-                        active.insert((FLOAT_PATH, p.name.to_owned()));
+                    if p.kind == 'm' && !driven_nodes.contains(p.pins[1]) {
+                        if uncertain.contains(p.pins[1]) {
+                            out.missing(FLOAT_PATH, p, "known gate conductance");
+                        } else {
+                            active.insert((FLOAT_PATH, p.name.to_owned()));
+                        }
                     }
                 }
             }

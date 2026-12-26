@@ -65,11 +65,14 @@ impl RareEventScreen {
     /// Fold shared or correlated physical variations into the draw loadings
     /// before constructing the screen.
     pub fn new(nominal: f64, sensitivities: Vec<f64>) -> Result<Self> {
-        if !nominal.is_finite() || sensitivities.iter().any(|s| !s.is_finite()) {
+        if !nominal.is_finite() || !crate::linear::all_finite(&sensitivities) {
             return Err(error("non-finite rare-event linearization"));
         }
         // Fixed draw order. Avoid squaring very large or very small sensitivities.
-        let sigma = sensitivities.iter().fold(0_f64, |norm, &s| norm.hypot(s));
+        let sigma = sensitivities
+            .iter()
+            .filter(|&&s| s != 0.)
+            .fold(0_f64, |norm, &s| norm.hypot(s));
         if !sigma.is_finite() || sigma == 0. {
             return Err(error("rare-event screen needs a finite nonzero gradient"));
         }
@@ -116,9 +119,30 @@ impl RareEventScreen {
     /// Draw indices and signed sensitivities in decreasing order of absolute
     /// influence. Equal magnitudes retain draw order, including signed zeros.
     pub fn ranked_draws(&self, limit: usize) -> Vec<(usize, f64)> {
-        let mut draws: Vec<_> = self.sensitivities.iter().copied().enumerate().collect();
-        draws.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-        draws.truncate(limit);
+        let k = limit.min(self.sensitivities.len());
+        if k == 0 {
+            return Vec::new();
+        }
+        let strongest = |a: &(usize, f64), b: &(usize, f64)| {
+            b.1.abs().total_cmp(&a.1.abs()).then_with(|| a.0.cmp(&b.0))
+        };
+        // Compact every k contenders in place. Once k draws meet the cutoff,
+        // a later tie cannot displace any of them, even for opposite signs.
+        let mut draws = Vec::with_capacity((2 * k).min(self.sensitivities.len()));
+        let mut cutoff = -1.;
+        for (i, &s) in self.sensitivities.iter().enumerate() {
+            if s.abs() <= cutoff {
+                continue;
+            }
+            draws.push((i, s));
+            if draws.len() == 2 * k {
+                let (_, kth, _) = draws.select_nth_unstable_by(k - 1, strongest);
+                cutoff = kth.1.abs();
+                draws.truncate(k);
+            }
+        }
+        draws.sort_unstable_by(strongest);
+        draws.truncate(k);
         draws
     }
 
@@ -199,9 +223,13 @@ impl RareEventGradient {
         let sensitivities = draws
             .iter()
             .map(|draw| {
-                let mut sum = -0.;
+                // The first product added to -0 is exact, including its sign.
+                let Some((&(first, load), rest)) = draw.as_ref().split_first() else {
+                    return -0.;
+                };
+                let mut sum = load * self.parameters[first].derivative;
                 let mut tail = 0.;
-                for &(i, loading) in draw.as_ref() {
+                for &(i, loading) in rest {
                     let (next, low) =
                         crate::linear::two_sum(sum, loading * self.parameters[i].derivative);
                     sum = next;

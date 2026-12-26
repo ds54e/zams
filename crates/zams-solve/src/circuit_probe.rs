@@ -7,6 +7,231 @@ use super::*;
 use crate::linear::{parallel_jobs, workers_for, CHUNK_CSC, CHUNK_ROWS};
 use zams_osdi::{abi, InstanceEvalOutput, MappedStamp, OsdiArena, OsdiStateSnapshot};
 
+/// Columns are assigned at registration, independently of evaluation order.
+pub struct WaveformProbes<'a> {
+    circuit: &'a Circuit,
+    width: usize,
+    differences: Vec<(usize, Node, Node)>,
+    products: Vec<(usize, Node, Node, Node)>,
+    resistors: Vec<(usize, Node, Node, f64, bool)>,
+    mos: BTreeMap<usize, Vec<(usize, Option<usize>)>>,
+    stamp: LocalStamp,
+    native: BTreeMap<usize, Vec<(String, Vec<usize>)>>,
+    local: Vec<f64>,
+}
+
+impl Circuit {
+    /// Bind once per elaboration, then sample full transient or DC states.
+    /// MOS flows and native operating variables are frozen-bias quantities
+    /// and exclude displacement current. Register before modal reduction.
+    pub fn waveform_probes(&self) -> WaveformProbes<'_> {
+        WaveformProbes {
+            circuit: self,
+            width: 0,
+            differences: Vec::new(),
+            products: Vec::new(),
+            resistors: Vec::new(),
+            mos: BTreeMap::new(),
+            stamp: LocalStamp::default(),
+            native: BTreeMap::new(),
+            local: Vec::new(),
+        }
+    }
+}
+
+impl WaveformProbes<'_> {
+    /// Required number of output values, including repeated columns.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    fn observe(&self, nodes: impl IntoIterator<Item = Node>) -> Result<()> {
+        let c = self.circuit;
+        for n in nodes {
+            if n != GROUND && (n.0 >= c.core.init.len() || c.observe_node(Some(n)).is_none()) {
+                return Err(error("unavailable waveform terminal"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Use GROUND as the reference for a single-ended voltage.
+    pub fn voltage(&mut self, p: Node, n: Node) -> Result<()> {
+        self.observe([p, n])?;
+        self.differences.push((self.width, p, n));
+        self.width += 1;
+        Ok(())
+    }
+
+    fn branch(&self, name: &str) -> Result<Node> {
+        self.circuit
+            .branch(name)
+            .ok_or_else(|| error(format!("unknown branch {name}")))
+    }
+
+    pub fn branch_current(&mut self, name: &str) -> Result<()> {
+        self.voltage(self.branch(name)?, GROUND)
+    }
+
+    /// Signed power into a named voltage branch or winding.
+    pub fn branch_power(&mut self, name: &str) -> Result<()> {
+        let core = &self.circuit.core;
+        let row = self.branch(name)?;
+        let (p, n) = if let Ok(i) = core.kvl.binary_search_by_key(&row, |k| k.row) {
+            let (_, _, p, n, _) = core.linear_branches[core.kvl[i].voltage_term];
+            (p, n)
+        } else if let Ok(i) = core.inductors.binary_search_by_key(&row, |l| l.2) {
+            // Parallel windings may have a flux constraint in place of KVL.
+            let (p, n, ..) = core.inductors[i];
+            (p, n)
+        } else {
+            return Err(error("missing branch terminals"));
+        };
+        self.observe([p, n, row])?;
+        self.products.push((self.width, p, n, row));
+        self.width += 1;
+        Ok(())
+    }
+
+    /// Resistor indices follow builder registration order.
+    pub fn resistor_current(&mut self, index: usize) -> Result<()> {
+        self.resistor(index, false)
+    }
+
+    pub fn resistor_power(&mut self, index: usize) -> Result<()> {
+        self.resistor(index, true)
+    }
+
+    fn resistor(&mut self, index: usize, power: bool) -> Result<()> {
+        let core = &self.circuit.core;
+        let Some(&(p, n, r)) = core.resistors.get(index) else {
+            return Err(error("unknown resistor"));
+        };
+        // Match RAW's V²/R or I²/(1/R) rounding. A jumper's current
+        // survives even when both endpoint voltages are identical.
+        let (p, n, r) = if let Some(&row) = core.resistor_branches.get(&index) {
+            if !power {
+                return self.voltage(row, GROUND);
+            }
+            (row, GROUND, r.recip())
+        } else {
+            (p, n, r)
+        };
+        self.observe([p, n])?;
+        self.resistors.push((self.width, p, n, r, power));
+        self.width += 1;
+        Ok(())
+    }
+
+    /// Intrinsic currents in mos_terminal_flows order. D/G/S/B are 0..4.
+    pub fn mos1_current(&mut self, index: usize, terminal: usize) -> Result<()> {
+        if terminal >= 4 {
+            return Err(error("unknown MOS1 terminal"));
+        }
+        self.mos1(index, Some(terminal))
+    }
+
+    pub fn mos1_power(&mut self, index: usize) -> Result<()> {
+        self.mos1(index, None)
+    }
+
+    fn mos1(&mut self, index: usize, pin: Option<usize>) -> Result<()> {
+        let Some((_, model)) = self.circuit.core.mos1_group.get(index) else {
+            return Err(error("unknown MOS1 instance"));
+        };
+        if !self.mos.contains_key(&index) {
+            self.observe(model.terminals)?;
+            self.stamp.f.reserve(4);
+            self.stamp.q.reserve(4);
+        }
+        self.mos.entry(index).or_default().push((self.width, pin));
+        self.width += 1;
+        Ok(())
+    }
+
+    /// Use the same names and assembly indices as Circuit::dc_opvars.
+    /// In particular, keep id/ig/is/ib distinct even on tied or grounded pins.
+    pub fn osdi_opvar(&mut self, index: usize, name: &str) -> Result<()> {
+        let Some(layout) = self.circuit.core.layouts.get(index) else {
+            return Err(error("unknown OSDI instance"));
+        };
+        self.observe(layout.rows().iter().copied().map(Node))?;
+        let fields = self.native.entry(index).or_default();
+        if let Some((_, columns)) = fields.iter_mut().find(|(key, _)| key == name) {
+            columns.push(self.width);
+        } else {
+            fields.push((name.to_owned(), vec![self.width]));
+        }
+        self.local
+            .resize(self.local.len().max(layout.rows().len()), 0.);
+        self.width += 1;
+        Ok(())
+    }
+
+    /// Write every column in registration order. Discard output on error.
+    pub fn sample(&mut self, x: &[f64], out: &mut [f64]) -> Result<()> {
+        let c = self.circuit;
+        if x.len() != c.core.init.len() || out.len() != self.width {
+            return Err(error("waveform sample dimension mismatch"));
+        }
+        let read = |p| voltage(x, p);
+        for &(col, p, n) in &self.differences {
+            out[col] = read(p) - read(n);
+        }
+        for &(col, p, n, b) in &self.products {
+            out[col] = (read(p) - read(n)) * read(b);
+        }
+        for &(col, p, n, r, power) in &self.resistors {
+            let v = read(p) - read(n);
+            out[col] = if power { v * v / r } else { v / r };
+        }
+        for (&i, columns) in &self.mos {
+            let model = &c.core.mos1_group[i].1;
+            let v = model.terminals.map(read);
+            model.flow(&v, &mut self.stamp);
+            let f = &self.stamp.f;
+            for &(col, pin) in columns {
+                out[col] = match pin {
+                    Some(j) => f[j],
+                    None => v.iter().zip(f).fold(0., |p, (v, i)| p + v * i),
+                };
+            }
+        }
+        if !self.native.is_empty() {
+            let w = c.workspace.lock().unwrap();
+            let Some(native) = &w.native else {
+                return Err(error("no OSDI instances"));
+            };
+            let mut pool = native.pool.lock().unwrap();
+            for (&i, fields) in &self.native {
+                let rows = c.core.layouts[i].rows();
+                let local = &mut self.local[..rows.len()];
+                for (v, &row) in local.iter_mut().zip(rows) {
+                    *v = x[row];
+                }
+                for group in fields.chunks(4) {
+                    let names: [&str; 4] =
+                        std::array::from_fn(|j| group.get(j).map_or("", |(s, _)| s));
+                    let values = pool.devices[i]
+                        .dc_opvars(local, names)
+                        .map_err(native_error)?;
+                    for ((name, columns), value) in group.iter().zip(values) {
+                        let value =
+                            value.ok_or_else(|| error(format!("missing OSDI output {name}")))?;
+                        for &col in columns {
+                            out[col] = value;
+                        }
+                    }
+                }
+            }
+        }
+        if !crate::linear::all_finite(out) {
+            return Err(error("non-finite waveform sample"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn replayable_limiters(arenas: &[OsdiArena]) -> bool {
     !arenas.is_empty()
         && arenas.iter().all(|a| {
@@ -127,6 +352,7 @@ struct Job {
     pin_count: usize,
     refreshed: u64,
     refresh_calls: u64,
+    displaced: bool,
     sample_displaced: u64,
     // Only devices with a nonzero reactive slope need a new descriptor
     // fold on a coefficient change. A handoff always rebuilds this mask.
@@ -174,7 +400,6 @@ struct Device {
     displaced: bool,
     // Positive only for qualified Berkeley devices in opt-in caches.
     basin_limit: f64,
-    incoming: Option<OsdiStateSnapshot>,
     // Only a pure anchor can stand in for an unlimited SAMPLE.
     unlimited: bool,
     key_len: usize,
@@ -192,7 +417,6 @@ impl Device {
             voltage_rows: arena.scatter().local_to_external.clone().into_boxed_slice(),
             displaced: false,
             basin_limit,
-            incoming: None,
             unlimited: false,
             key_len: arena.active_nodes() + 1 + arena.num_states(),
             calls: 0,
@@ -206,12 +430,12 @@ impl Device {
     fn prepare(
         &mut self,
         arena: &mut OsdiArena,
-        rows: &[usize],
         input: &mut [u64],
         point: ProbePoint<'_>,
-        accept_displacement: impl FnOnce(&OsdiArena, &[u64]) -> bool,
+        accept_displacement: impl FnOnce(&OsdiArena, &[u32], &[u64]) -> bool,
     ) -> Result<bool> {
         let ProbePoint { x, t, gmin, .. } = point;
+        let rows = self.voltage_rows.as_ref();
         let (bias, state) = input.split_at_mut(rows.len() + 1);
         let retry = point.same_stage && self.reuse == Reuse::Transition(t.to_bits());
         let stationary = self.reuse == Reuse::Stationary && (point.same_stage || point.persist);
@@ -222,8 +446,8 @@ impl Device {
             // Reject voltage and slope misses before reading history. A pure
             // callback needs only its output image to seed the next anchor.
             if let Some(displaced) = candidate {
-                if !displaced || accept_displacement(arena, bias) {
-                    let history = capture_history(arena, &mut self.incoming);
+                if !displaced || accept_displacement(arena, rows, bias) {
+                    let history = arena.state_slice();
                     let anchor = self.image.state_values();
                     let exact = matches_bits(state, history);
                     if (!displaced && exact)
@@ -238,17 +462,11 @@ impl Device {
                 }
             }
         } else {
-            // Preserve the old output only for a possible transition retry.
-            // An exact fixed point can use the same buffer for both images.
-            let history = if retry && candidate == Some(false) {
-                capture_history(arena, &mut self.incoming)
-            } else {
-                arena.snapshot_states_into(&mut self.image);
-                self.image.state_values()
-            };
+            // Borrow the input bits and keep the saved output intact for a retry.
+            let history = arena.state_slice();
             if let Some(displaced) = candidate {
                 if matches_bits(state, history)
-                    && (!displaced || (stationary && accept_displacement(arena, bias)))
+                    && (!displaced || (stationary && accept_displacement(arena, rows, bias)))
                 {
                     if retry {
                         arena.restore(&self.image).map_err(native_error)?;
@@ -266,22 +484,11 @@ impl Device {
         self.calls += 1;
         self.reuse = Reuse::Invalid;
         for (dst, &i) in bias.iter_mut().zip(rows) {
-            *dst = x[i].to_bits();
+            *dst = x[i as usize].to_bits();
         }
         bias[rows.len()] = gmin.to_bits();
         Ok(true)
     }
-}
-
-fn capture_history<'a>(arena: &OsdiArena, image: &'a mut Option<OsdiStateSnapshot>) -> &'a [f64] {
-    match image {
-        Some(saved) => {
-            arena.snapshot_states_into(saved);
-            saved
-        }
-        None => image.insert(arena.snapshot_states()),
-    }
-    .state_values()
 }
 
 fn bsim4_basin_eligible(recipe: &osdi::ArenaRecipe) -> Option<f64> {
@@ -339,12 +546,13 @@ struct ProbePoint<'a> {
 }
 
 impl ProbePoint<'_> {
-    fn displacement(self, rows: &[usize], bias: &[u64]) -> Option<bool> {
+    fn displacement(self, rows: &[u32], bias: &[u64]) -> Option<bool> {
         if bias[rows.len()] != self.gmin.to_bits() {
             return None;
         }
         let mut displaced = false;
         for (&i, &bits) in rows.iter().zip(bias) {
+            let i = i as usize;
             if self.x[i].to_bits() != bits {
                 let dv = self.x[i] - f64::from_bits(bits);
                 // Opposite signed zeros and moves onto zero need a callback.
@@ -360,7 +568,7 @@ impl ProbePoint<'_> {
     fn predict(
         self,
         a: &OsdiArena,
-        rows: &[usize],
+        rows: &[u32],
         bias: &[u64],
         pins: &mut [[f64; 4]],
         slopes: &[[f64; 2]],
@@ -373,7 +581,7 @@ impl ProbePoint<'_> {
             if r == abi::GROUND || c == abi::GROUND {
                 continue;
             }
-            let dv = self.x[rows[c as usize]] - f64::from_bits(bias[c as usize]);
+            let dv = self.x[rows[c as usize] as usize] - f64::from_bits(bias[c as usize]);
             if dv != 0. {
                 let dst = &mut pins[r as usize];
                 dst[0] += jr * dv;
@@ -439,8 +647,8 @@ impl Job {
         &mut self,
         devices: &mut [Device],
         arenas: &mut [OsdiArena],
-        layouts: &[osdi::BoundLayout],
         values: &mut [[f64; 4]],
+        local: &mut [f64],
         point: ProbePoint<'_>,
         confirm: bool,
     ) -> Result<()> {
@@ -448,6 +656,11 @@ impl Job {
         let mut verify = 0u64;
         let mut count = 0;
         self.refreshed = 0;
+        // Confirmation immediately follows the read-only balance check.
+        // The first pass already wrote every unshifted pin and local charge.
+        if confirm && self.sample_displaced == 0 {
+            return Ok(());
+        }
         if !confirm {
             self.limited = false;
             self.bound = f64::INFINITY;
@@ -460,7 +673,7 @@ impl Job {
                 }
             } else if d.reuse == Reuse::Stationary {
                 let [key, pin, first] = self.offsets[i];
-                let rows = layouts[i].rows();
+                let rows = &d.voltage_rows;
                 let bias = &self.inputs[key..key + rows.len() + 1];
                 let pins = &mut values[pin..pin + rows.len()];
                 let anchors = &self.anchors[pin..];
@@ -475,7 +688,7 @@ impl Job {
                         }
                         true
                     } else {
-                        matches_bits(state, capture_history(arena, &mut d.incoming))
+                        matches_bits(state, arena.state_slice())
                     };
                     if !moved && exact_history && !d.unlimited {
                         verify |= 1 << i;
@@ -498,7 +711,9 @@ impl Job {
                         } else {
                             self.bound = self.bound.min(d.bound);
                         }
-                        for (dst, anchor) in pins.iter_mut().zip(anchors) {
+                        for ((dst, anchor), q) in
+                            pins.iter_mut().zip(anchors).zip(&mut local[pin..])
+                        {
                             for j in 0..2 {
                                 dst[j] = if moved && dst[j] != 0. {
                                     anchor[j] + dst[j]
@@ -506,6 +721,8 @@ impl Job {
                                     anchor[j]
                                 };
                             }
+                            dst[2] = dst[0].abs();
+                            *q = dst[1];
                         }
                         continue;
                     }
@@ -536,7 +753,8 @@ impl Job {
                         .zip(out.f.iter().zip(out.q))
                         .enumerate()
                     {
-                        *dst = [f, q, 0., 0.];
+                        *dst = [f, q, f.abs(), 0.];
+                        local[pin + j] = q;
                         if verify & (1 << i) != 0
                             && self.anchors[pin + j].map(f64::to_bits) != [f.to_bits(), q.to_bits()]
                         {
@@ -552,9 +770,9 @@ impl Job {
                 let i = verify.trailing_zeros() as usize;
                 verify &= verify - 1;
                 let d = &mut devices[i];
-                let history = capture_history(&arenas[i], &mut d.incoming);
+                let history = arenas[i].state_slice();
                 let key = self.offsets[i][0];
-                let state = &self.inputs[key + layouts[i].rows().len() + 1..key + d.key_len];
+                let state = &self.inputs[key + d.voltage_rows.len() + 1..key + d.key_len];
                 d.unlimited = matches_bits(state, history);
             }
         }
@@ -571,17 +789,17 @@ impl Job {
         point: ProbePoint<'_>,
     ) -> Result<()> {
         self.refresh_calls = 0;
+        self.displaced = false;
         let mut misses = 0u64;
         let mut dirty = 0u64;
         let mut lanes = [const { None }; JOB];
         let mut count = 0;
         for (i, (d, arena)) in devices.iter_mut().zip(&mut *arenas).enumerate() {
             let [key, pin, first] = self.offsets[i];
-            let rows = layouts[i].rows();
             let input = &mut self.inputs[key..key + d.key_len];
             let displaced = d.displaced;
-            let pins = &mut values[pin..pin + rows.len()];
-            let miss = d.prepare(arena, rows, input, point, |a, bias| {
+            let pins = &mut values[pin..pin + d.voltage_rows.len()];
+            let miss = d.prepare(arena, input, point, |a, rows, bias| {
                 point.predict(
                     a,
                     rows,
@@ -596,6 +814,7 @@ impl Job {
                 lanes[count] = Some((i, arena));
                 count += 1;
             } else if displaced || d.displaced {
+                self.displaced |= d.displaced;
                 // Always start from the exact anchor, including on a return
                 // to the original bias. Preserve either sign of zero.
                 dirty |= 1 << i;
@@ -714,7 +933,8 @@ impl Job {
         }
         self.refreshed = misses;
         self.dirty = misses | dirty;
-        self.limited = devices.iter().any(|d| d.limited);
+        // A limited stamp never publishes a reusable key.
+        self.limited = misses != 0 && devices.iter().any(|d| d.limited);
         self.bound = devices
             .iter()
             .map(|d| d.bound)
@@ -1212,6 +1432,7 @@ impl ProbeCache {
                         pin_count: pins,
                         refreshed: 0,
                         refresh_calls: 0,
+                        displaced: false,
                         sample_displaced: 0,
                         reactive: 0,
                         folded: 0,
@@ -1241,7 +1462,7 @@ impl ProbeCache {
     }
 
     pub(super) fn had_displaced_hits(&self) -> bool {
-        self.sums_valid && self.devices.iter().any(|d| d.displaced)
+        self.sums_valid && self.jobs.iter().any(|j| j.displaced)
     }
 
     pub(super) fn record_calls(&self, stats: &mut [TralArenaStats]) {
@@ -1330,21 +1551,10 @@ impl ProbeCache {
             .devices
             .chunks_mut(JOB)
             .zip(arenas.devices.chunks_mut(JOB))
-            .zip(core.layouts.chunks(JOB))
             .zip(buffers);
-        parallel_jobs(
-            jobs,
-            lanes,
-            |(((devices, arenas), layouts), (job, pins, local))| {
-                job.sample(devices, arenas, layouts, pins, point, confirm)?;
-                for (q, dst) in local.iter_mut().zip(pins) {
-                    *q = dst[1];
-                    dst[2] = dst[0].abs();
-                    dst[3] = 0.;
-                }
-                Ok(())
-            },
-        )?;
+        parallel_jobs(jobs, lanes, |((devices, arenas), (job, pins, local))| {
+            job.sample(devices, arenas, pins, local, point, confirm)
+        })?;
         n.limited = false;
         n.bound_step = f64::INFINITY;
         let mut displaced = false;
@@ -1872,6 +2082,30 @@ mod tests {
         let mut b = CircuitBuilder::with_mock_resistor_model(true)?;
         b.set_osdi_bypass(false);
         Ok(b)
+    }
+
+    #[test]
+    fn waveform_probe_native_currents() -> Result<()> {
+        let mut b = CircuitBuilder::with_mock_model("et")?;
+        let [v, t] = ["v", "dt"].map(|s| b.node(s));
+        for pins in [[v, GROUND, t], [v, v, t], [GROUND, v, t]] {
+            b.add_osdi_instance("et", &[], &[], &[], &pins, 27.)?;
+        }
+        let c = b.build()?;
+        let mut probes = c.waveform_probes();
+        let ids = [2, 0, 1, 0];
+        for i in ids {
+            probes.osdi_opvar(i, "current")?;
+        }
+        for x in [[0.5, 10.], [-0., 0.], [-1., 0.75]] {
+            let mut out = [f64::NAN; 4];
+            probes.sample(&x, &mut out)?;
+            for (i, got) in ids.into_iter().zip(out) {
+                let [want] = c.dc_opvars(i, &x, ["current"])?;
+                assert_eq!(got.to_bits(), want.unwrap().to_bits());
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -3038,6 +3272,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release profile of the native probe cache"]
+    fn profile_native_probe_cache() -> Result<()> {
+        let c = pure_limiter_bank()?;
+        let mut w = c.workspace.lock().unwrap();
+        let n = w.native.as_mut().unwrap();
+        let pool = n.pool.clone();
+        let mut arenas = pool.lock().unwrap();
+        let mut cache = ProbeCache::with_limits(&c.core, &arenas, None, 1e-5, 0.05);
+        let x = [-0.0009765625];
+        n.eval_locked(0., &x, EvalMode::SAMPLE, c.core.gmin, false, &mut arenas)?;
+        cache.evaluate(&c.core, &mut arenas, n, 1, 0., &x)?;
+        cache.sample_unlimited(&c.core, &mut arenas, n, 0., &x, false)?;
+        let before = n.tral_stats.active_evals;
+        for sample in [false, true] {
+            let start = Instant::now();
+            for t in (1..=4096).map(f64::from) {
+                if sample {
+                    cache.sample_unlimited(&c.core, &mut arenas, n, t, &x, false)?;
+                } else {
+                    cache.evaluate(&c.core, &mut arenas, n, 1, t, &x)?;
+                }
+                std::hint::black_box(&n.f);
+            }
+            eprintln!("sample={sample} {:?}", start.elapsed());
+            assert_eq!(n.f, [1280. * x[0]]);
+        }
+        assert_eq!(n.tral_stats.active_evals, before);
+        Ok(())
+    }
+
+    #[test]
     fn unlimited_sample_batches_only_misses_and_preserves_negative_zero() -> Result<()> {
         let mut b = probe_builder()?;
         let idle = b.node("idle");
@@ -3097,6 +3362,7 @@ mod tests {
             let sampled = bits(n);
             if shifted {
                 assert!(!cache.sample_unlimited(&c.core, &mut arenas, n, 2., &y, true)?);
+                assert_eq!(bits(n), sampled);
                 assert_eq!(n.tral_stats.active_evals - before, 2);
                 assert_eq!(cache.devices[1280].sample_calls, 2);
             }
@@ -3105,7 +3371,7 @@ mod tests {
             Ok(sampled)
         };
         let strict = run(1, 0.)?;
-        for workers in [1, 20] {
+        for workers in [1, 4, 8, 20] {
             assert_eq!(run(workers, CONDENSE_LIMITS.0)?, strict);
         }
         Ok(())

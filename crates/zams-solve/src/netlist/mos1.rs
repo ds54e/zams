@@ -2,26 +2,51 @@
 use super::{error, instance_values, ModelCard, Result};
 use crate::{device::positive_parameter, DeviceEval, Mos1, MosType, Node};
 
+// Collect the setup values that are not stored on the intrinsic transistor
+// during validation. Like ModelCard::value, keep the first occurrence of each.
+#[derive(Default)]
+struct Mos1Setup {
+    spice: bool,
+    has_kp: bool,
+    delvto: Option<f64>,
+    delvt0: Option<f64>,
+    ld: Option<f64>,
+    nsub: Option<f64>,
+    tox: Option<f64>,
+    rd: Option<f64>,
+    rs: Option<f64>,
+    rsh: Option<f64>,
+    fc: Option<f64>,
+    cj: Option<f64>,
+    cjsw: Option<f64>,
+    mjsw: Option<f64>,
+    cbd: Option<f64>,
+    cbs: Option<f64>,
+}
+
 impl ModelCard {
     pub(super) fn mos1_model(&mut self, pins: [Node; 4], gmin: f64) -> Result<Mos1> {
-        let m = self.mos1_parameters(pins, gmin)?;
+        let (m, setup) = self.mos1_parameters(pins, gmin)?;
         // Spectre transient sensitivity recovers M from the scaled KP and
         // the per-copy value on the bound card. SPICE needs KP to remain
         // absent when it can be derived from mobility and oxide thickness.
-        if matches!(self.model_type.as_str(), "__cli_nmos1" | "__cli_pmos1")
-            && self.value("kp").is_none()
-        {
+        if !setup.spice && !setup.has_kp {
             self.numeric.push(("kp".into(), m.kp));
         }
         Ok(m)
     }
 
-    fn mos1_parameters(&self, pins: [Node; 4], gmin: f64) -> Result<Mos1> {
-        let spice = matches!(self.model_type.as_str(), "nmos" | "pmos");
-        let kind = if matches!(self.model_type.as_str(), "__cli_pmos1" | "pmos") {
-            MosType::Pmos
-        } else {
-            MosType::Nmos
+    fn mos1_parameters(&self, pins: [Node; 4], gmin: f64) -> Result<(Mos1, Mos1Setup)> {
+        let (kind, spice) = match self.model_type.as_str() {
+            "nmos" => (MosType::Nmos, true),
+            "pmos" => (MosType::Pmos, true),
+            "__cli_nmos1" => (MosType::Nmos, false),
+            "__cli_pmos1" => (MosType::Pmos, false),
+            ty => return Err(error(format!("unsupported MOS1 model type {ty}"))),
+        };
+        let mut setup = Mos1Setup {
+            spice,
+            ..Default::default()
         };
         let mut m = Mos1::level1(kind, pins);
         m.gmin = gmin;
@@ -31,6 +56,17 @@ impl ModelCard {
         let mut threshold = None;
         for (key, v) in &self.numeric {
             let (key, v) = (key.as_str(), *v);
+            let nonnegative = || {
+                if !v.is_finite() || v < 0. {
+                    return Err(error(format!("invalid MOS1 {key}")));
+                }
+                Ok(())
+            };
+            let store = |slot: &mut Option<f64>| -> Result<()> {
+                nonnegative()?;
+                slot.get_or_insert(v);
+                Ok(())
+            };
             match key {
                 "vto" | "vt0" | "vth" => {
                     if threshold.replace(key).is_some() {
@@ -43,9 +79,17 @@ impl ModelCard {
                         v
                     };
                 }
-                "kp" => m.kp = v,
+                "kp" => {
+                    setup.has_kp = true;
+                    m.kp = v;
+                }
                 // Applied after any oxide-derived threshold, with instance shifts.
-                "delvto" | "delvt0" => (),
+                "delvto" => {
+                    setup.delvto.get_or_insert(v);
+                }
+                "delvt0" => {
+                    setup.delvt0.get_or_insert(v);
+                }
                 "kf" => m.kf = v,
                 "af" if spice && v < 0. => return Err(error("invalid MOS1 af")),
                 "af" => m.af = v,
@@ -56,7 +100,10 @@ impl ModelCard {
                 "gamma" => m.gamma = v,
                 "is" => m.isat = v,
                 "js" => m.js = v,
-                "tox" if v > 0. && self.value("cox").is_none() => m.cox = 3.9 * 8.854214871e-12 / v,
+                "tox" if v > 0. && self.value("cox").is_none() => {
+                    setup.tox.get_or_insert(v);
+                    m.cox = 3.9 * 8.854214871e-12 / v;
+                }
                 "tox" => {
                     return Err(error(
                         "MOS1 tox must be positive and cannot be combined with cox",
@@ -69,26 +116,31 @@ impl ModelCard {
                 "cgdo" => m.cgdo = v,
                 "cgbo" => m.cgbo = v,
                 "level" if spice && v == 1. => (),
-                "fc" if spice && (0. ..1.).contains(&v) => (),
+                "fc" if spice && (0. ..1.).contains(&v) => {
+                    setup.fc.get_or_insert(v);
+                }
                 "tpg" if spice && matches!(v, -1. | 0. | 1.) => (),
                 // ngspice level 1 ignores WD, including its sign.
                 "wd" if spice => (),
+                "cj" => store(&mut setup.cj)?,
+                "cjsw" if spice => store(&mut setup.cjsw)?,
+                "cbd" if spice => store(&mut setup.cbd)?,
+                "cbs" if spice => store(&mut setup.cbs)?,
+                "mjsw" if spice => store(&mut setup.mjsw)?,
+                "ld" if spice => store(&mut setup.ld)?,
+                "rd" if spice => store(&mut setup.rd)?,
+                "rs" if spice => store(&mut setup.rs)?,
+                "rsh" if spice => store(&mut setup.rsh)?,
+                "nsub" if spice => store(&mut setup.nsub)?,
                 // XJ is accepted for compatibility. Level 1 has no depth correction.
-                "cj" | "cjsw" | "cbd" | "cbs" | "mjsw" | "ld" | "xj" | "uo" | "u0" | "rd"
-                | "rs" | "rsh" | "nsub" | "nss"
-                    if spice || key == "cj" =>
-                {
-                    if !v.is_finite() || v < 0. {
-                        return Err(error(format!("invalid MOS1 {key}")));
-                    }
-                }
+                "xj" | "uo" | "u0" | "nss" if spice => nonnegative()?,
                 "mj" => m.mj = v,
                 "pb" => m.pb = v,
                 "gmin" => m.gmin = v,
                 _ => return Err(error(format!("unsupported MOS1 model parameter {key}"))),
             }
         }
-        Ok(m)
+        Ok((m, setup))
     }
 
     pub(super) fn stamp_mos1(
@@ -103,11 +155,11 @@ impl ModelCard {
         let &[d, g, s, b] = terminals else {
             return Err(error("MOS1 requires four terminals (D G S B)"));
         };
-        let spice = matches!(self.model_type.as_str(), "nmos" | "pmos");
-        let mut m = self.mos1_parameters(
+        let (mut m, setup) = self.mos1_parameters(
             [d, g, s, b],
             builder.gmin.unwrap_or(crate::CircuitBuilder::DEFAULT_GMIN),
         )?;
+        let spice = setup.spice;
         let kind = m.kind;
         if spice {
             m.w = builder.defw.unwrap_or(m.w);
@@ -119,29 +171,26 @@ impl ModelCard {
                 "delvto", "delvt0",
             ],
         )?;
+        let [w, l, ad, asrc, pd, ps, mult, mfactor, _, _, nrd, nrs, delvto, delvt0] = params.values;
         let temp = super::instance_temperature(&params, builder.temp_c.unwrap_or(27.))?;
         m.tnom = m.tnom.or(builder.tnom);
-        if params.contains_key("m") && params.contains_key("$mfactor") {
+        if mult.is_some() && mfactor.is_some() {
             return Err(error("duplicate MOS1 instance multiplier"));
         }
-        let copies = params
-            .get("m")
-            .or_else(|| params.get("$mfactor"))
-            .copied()
-            .unwrap_or(1.);
+        let copies = mult.or(mfactor).unwrap_or(1.);
         positive_parameter("MOS1 multiplier", "m", copies)?;
         positive_parameter("MOS1", "scale", scale)?;
-        if let Some(w) = params.get("w") {
+        if let Some(w) = w {
             m.w = w * scale;
         }
-        if let Some(l) = params.get("l") {
+        if let Some(l) = l {
             m.l = l * scale;
         }
         let mut oxide = crate::device::Oxide::default();
         if spice {
             // Selection uses drawn L. The channel and gate use effective L.
-            m.l -= 2. * self.get("ld", 0.);
-            if let Some(nsub) = self.value("nsub").filter(|_| m.cox > 0.) {
+            m.l -= 2. * setup.ld.unwrap_or(0.);
+            if let Some(nsub) = setup.nsub.filter(|_| m.cox > 0.) {
                 const Q: f64 = 1.6021766208e-19;
                 let t = m.tnom.unwrap_or(27.) + 273.15;
                 if nsub <= 1.45e10 {
@@ -172,19 +221,19 @@ impl ModelCard {
                     m.vth = sign * (gate - offset) + 0.5 * m.phi + m.gamma * m.phi.sqrt();
                 }
             }
-            if self.value("kp").is_none() && m.cox != 0. {
+            if !setup.has_kp && m.cox != 0. {
                 let mobility = self.get("uo", self.get("u0", 600.));
                 oxide.derived_kp = true;
                 m.kp = mobility * 1e-4 * m.cox;
             }
         }
-        for key in ["delvto", "delvt0"] {
-            let delta = self.get(key, 0.) + params.get(key).copied().unwrap_or(0.);
+        for (model, instance) in [(setup.delvto, delvto), (setup.delvt0, delvt0)] {
+            let delta = model.unwrap_or(0.) + instance.unwrap_or(0.);
             m.vth += if kind == MosType::Pmos { -delta } else { delta };
         }
         m.validate_parameters()?;
-        m.ad = params.get("ad").copied().unwrap_or(0.) * scale * scale;
-        m.asrc = params.get("as").copied().unwrap_or(0.) * scale * scale;
+        m.ad = ad.unwrap_or(0.) * scale * scale;
+        m.asrc = asrc.unwrap_or(0.) * scale * scale;
         m.multiplier = copies;
         if [m.pb, m.phi].iter().any(|v| !v.is_finite() || *v <= 0.)
             || m.tnom.is_some_and(|t| !t.is_finite() || t <= -273.15)
@@ -200,12 +249,12 @@ impl ModelCard {
         let mut gate = None;
         let mut series_count = 0;
         if spice {
-            for (i, key, squares) in [(0, "rd", "nrd"), (2, "rs", "nrs")] {
-                let count = params.get(squares).copied().unwrap_or(1.);
+            for (i, r, squares, count) in [(0, setup.rd, "nrd", nrd), (2, setup.rs, "nrs", nrs)] {
+                let count = count.unwrap_or(1.);
                 if count < 0. || !count.is_finite() {
                     return Err(error(format!("invalid MOS1 {squares}")));
                 }
-                let resistance = self.get(key, self.get("rsh", 0.) * count) / copies;
+                let resistance = r.unwrap_or(setup.rsh.unwrap_or(0.) * count) / copies;
                 if resistance > 0. {
                     let internal = builder.private_node();
                     builder.series_resistor(m.terminals[i], internal, resistance, temp + 273.15);
@@ -214,7 +263,7 @@ impl ModelCard {
                 }
             }
             // Explicit COX is the Ward–Dutton extension used by charge sensitivities.
-            if let Some(tox) = self.value("tox").filter(|_| meyer) {
+            if let Some(tox) = setup.tox.filter(|_| meyer) {
                 // Meyer cards default to gate-referred flicker (AF on
                 // frequency). An explicit NLEV always selects the noise law.
                 if self.value("nlev").is_none() {
@@ -223,7 +272,7 @@ impl ModelCard {
                 oxide.tox = tox;
                 gate = Some(m.stamp_meyer(builder, temp, oxide)?);
             }
-        } else if params.contains_key("pd") || params.contains_key("ps") {
+        } else if pd.is_some() || ps.is_some() {
             return Err(error("unsupported MOS1 perimeter parameter"));
         }
 
@@ -233,19 +282,22 @@ impl ModelCard {
         let [d, _, s, _] = m.terminals;
         let mut junctions = [0; 2];
         let temperatures = (temp + 273.15, m.tnom.unwrap_or(27.) + 273.15);
-        let fc = self.get("fc", 0.5);
-        let cj = self.get("cj", 0.);
-        for (i, (pin, area, perimeter, fixed)) in [(d, m.ad, "pd", "cbd"), (s, m.asrc, "ps", "cbs")]
-            .into_iter()
-            .enumerate()
+        let fc = setup.fc.unwrap_or(0.5);
+        let cj = setup.cj.unwrap_or(0.);
+        for (i, (pin, area, perimeter, length, fixed)) in [
+            (d, m.ad, "pd", pd, setup.cbd),
+            (s, m.asrc, "ps", ps, setup.cbs),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let length = params.get(perimeter).copied().unwrap_or(0.) * scale;
+            let length = length.unwrap_or(0.) * scale;
             if !length.is_finite() || length < 0. {
                 return Err(error(format!("invalid MOS1 {perimeter}")));
             }
             for (cap, grading) in [
-                (self.get(fixed, cj * area), m.mj),
-                (self.get("cjsw", 0.) * length, self.get("mjsw", 0.5)),
+                (fixed.unwrap_or(cj * area), m.mj),
+                (setup.cjsw.unwrap_or(0.) * length, setup.mjsw.unwrap_or(0.5)),
             ] {
                 if cap == 0. {
                     continue;

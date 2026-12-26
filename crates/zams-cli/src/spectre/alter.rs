@@ -69,7 +69,7 @@ fn statement(line: &Line) -> (&str, &str) {
     if matches!(kind, "alter" | "altergroup") {
         return (kind, args);
     }
-    if kind == "altergroup{" {
+    if kind.starts_with("altergroup{") {
         return ("altergroup", &tail["altergroup".len()..]);
     }
     let arg = tail.split(|c: char| c.is_whitespace() || c == '=').next();
@@ -79,7 +79,7 @@ fn statement(line: &Line) -> (&str, &str) {
     {
         return (name, tail);
     }
-    if name == "altergroup{" {
+    if name.starts_with("altergroup{") {
         return (
             "altergroup",
             line.text.trim_start().trim_start_matches("altergroup"),
@@ -341,6 +341,9 @@ pub(super) fn epochs(
             }
             steps.push(std::mem::take(&mut step));
             if kind == "altergroup" {
+                if args.strip_prefix('{').is_some_and(|s| s.trim() == "}") {
+                    return Err(format!("{}: empty Spectre altergroup", line.origin).into());
+                }
                 if args != "{" {
                     return Err(format!("{}: expected altergroup {{", line.origin).into());
                 }
@@ -434,6 +437,7 @@ pub(super) fn epochs(
         if only.is_some_and(|target| index > target) {
             break;
         }
+        let mut targets = BTreeMap::new();
         for change in step.changes {
             if let Some(section) = &change.section {
                 if structural {
@@ -446,7 +450,7 @@ pub(super) fn epochs(
                 replace_section(&mut state, &mut slots, change)?;
             } else {
                 let line = change.lines.first().ok_or("missing Spectre alter change")?;
-                apply(&mut state, line, &scope.cells, &mut overrides)
+                apply(&mut state, line, &scope.cells, &mut overrides, &mut targets)
                     .map_err(|e| located(Some(&line.origin), e))?;
             }
         }
@@ -585,12 +589,17 @@ enum Target<'a> {
     Device(&'a str, Option<DeviceHeader<'a, 'a>>),
 }
 
+// A model card replaces the entire declaration. Device cards patch individual
+// arguments, which may be split over several cards in the same group.
+type Targets = BTreeMap<(String, Option<String>), SourceLine>;
+
 fn update(
     state: &mut [Chunk],
     target: Target<'_>,
     cells: &BTreeSet<String>,
     mut patch: Params,
     at: &Line,
+    targets: &mut Targets,
 ) -> Result<()> {
     let name = match target {
         Target::Model(n, _) | Target::Device(n, _) => n,
@@ -612,6 +621,7 @@ fn update(
             }
         }
     }
+    let mut selected: Option<&mut Line> = None;
     for line in top_lines(state) {
         let (first, rest) = split(&line.text);
         let candidate = match target {
@@ -621,16 +631,46 @@ fn update(
             Target::Model(..) => first == "model" && split(rest).0 == name,
             Target::Device(..) => !line.spice && first.split('(').next() == Some(name),
         };
-        if !candidate {
+        if !candidate
+            || matches!(target, Target::Device(..))
+                && device_header(&fields(&line.text)?, cells).is_none()
+        {
             continue;
         }
+        if let Some(first) = selected {
+            return Err(format!(
+                "ambiguous top-level alter target {name} (at {} and {})",
+                first.origin, line.origin
+            )
+            .into());
+        }
+        selected = Some(line);
+    }
+    if let Some(line) = selected {
+        let mut record = |key: Option<&str>| -> Result<()> {
+            let id = (name.to_owned(), key.map(str::to_owned));
+            if let Some(first) = targets.insert(id, at.origin.clone()) {
+                let field = key.map_or_else(String::new, |k| format!(".{k}"));
+                return Err(format!(
+                    "duplicate altergroup target {name}{field} (first at {first})"
+                )
+                .into());
+            }
+            Ok(())
+        };
         let words = fields(&line.text)?;
         let (mut prefix, args, osdi, mtline) = match &target {
             Target::Model(_, replacement) => {
                 let [a, b, c, args @ ..] = words.as_slice() else {
-                    continue;
+                    return Err(format!("invalid model declaration for {name}").into());
                 };
+                if !line.spice && matches!(*c, "diode" | "resistor" | "capacitor") {
+                    for value in patch.0.values() {
+                        scalar(value)?;
+                    }
+                }
                 if let Some((kind, params)) = replacement {
+                    record(None)?;
                     if model_type(c, args)? != model_type(kind, params)? {
                         return Err(format!("alter changes model type of {name}").into());
                     }
@@ -645,14 +685,26 @@ fn update(
                 )
             }
             Target::Device(_, replacement) => {
-                let Some(header) = device_header(&words, cells) else {
-                    continue;
-                };
+                let header = device_header(&words, cells).ok_or("invalid device declaration")?;
                 if replacement
                     .as_ref()
                     .is_some_and(|new| new.master != header.master || new.pins != header.pins)
                 {
                     return Err(format!("alter changes topology or model type of {name}").into());
+                }
+                if patch.0.is_empty() {
+                    return Err(format!("empty device override for {name}").into());
+                }
+                // Other operands can be files, vectors or behavioral laws.
+                let key = match header.master {
+                    "vsource" | "isource" => Some("dc"),
+                    "resistor" => Some("r"),
+                    "capacitor" => Some("c"),
+                    "inductor" => Some("l"),
+                    _ => None,
+                };
+                if let Some(value) = key.and_then(|k| patch.0.get(k)) {
+                    scalar(value)?;
                 }
                 let mtline = header.master == "mtline"
                     || line_models.contains(&header.master.to_ascii_lowercase());
@@ -663,6 +715,11 @@ fn update(
         if mtline {
             super::mtline::normalize_losses(&mut params.0)?;
             super::mtline::normalize_losses(&mut patch.0)?;
+        }
+        if matches!(target, Target::Device(_, Some(_))) {
+            for key in patch.0.keys() {
+                record(Some(key))?;
+            }
         }
         if osdi {
             for key in ["model", "module"] {
@@ -716,6 +773,62 @@ fn update(
         return Ok(());
     }
     Err(format!("unknown top-level alter target {name}").into())
+}
+
+// Check the syntax before filtering analysis epochs. Leave name resolution
+// and sampled values to the selected environment.
+fn scalar(value: &str) -> Result<String> {
+    let expr = super::front::expression(value)?;
+    if let Err(e) = crate::expr::Expr::parse_with_seed(&expr, Some(Default::default())) {
+        // The native reader folds long flat sums iteratively. Let the
+        // selected reader enforce its own expression depth limit.
+        if !e.is::<crate::expr::ExpressionTooDeep>() {
+            return Err(format!("invalid alter value {value}: {e}").into());
+        }
+    }
+    Ok(expr)
+}
+
+// The ordinary field scanner discards commas. Between assignments a single
+// comma is legal, but it must not conceal a missing name or value. Grouped
+// expressions, vectors and quoted operands stay intact.
+fn override_fields(text: &str) -> Result<Vec<&str>> {
+    let words = fields(text)?;
+    if text.contains(',') {
+        check_commas(text, &words)?;
+        // A grouped argument list follows the optional card header.
+        // A group following an assignment belongs to the value itself.
+        if !words.contains(&"=") {
+            if let Some(group) = words.last().and_then(|arg| super::parameter_group(&[arg])) {
+                check_commas(group, &fields(group)?)?;
+            }
+        }
+    }
+    Ok(words)
+}
+
+fn check_commas(mut rest: &str, words: &[&str]) -> Result<()> {
+    let invalid = "invalid parameter assignment near comma";
+    let mut assignments = false;
+    for (i, &word) in words.iter().enumerate() {
+        let (gap, tail) = rest.split_once(word).ok_or(invalid)?;
+        // Positional device pins can also be comma-separated.
+        if !gap.trim().is_empty()
+            && (gap.trim() != ","
+                || i == 0
+                || word == "="
+                || words[i - 1] == "="
+                || (assignments && words.get(i + 1) != Some(&"=")))
+        {
+            return Err(invalid.into());
+        }
+        assignments |= word == "=";
+        rest = tail;
+    }
+    if !rest.trim().is_empty() {
+        return Err(invalid.into());
+    }
+    Ok(())
 }
 
 // Place an override alongside the declaration it changes. If it belongs to a
@@ -773,9 +886,9 @@ fn parameter(
     }
     // An override of a SPICE declaration must remain case-insensitive on
     // later alters. Convert its Spectre literal before switching languages.
+    let expr = scalar(value)?;
     let card = if slot.is_some_and(|(i, j)| state[i].lines[j].spice) {
-        let value = super::front::expression(value)?;
-        Line::directive(format!(".param {name}={value}"), at.origin.clone())
+        Line::directive(format!(".param {name}={expr}"), at.origin.clone())
     } else {
         Line {
             text: format!("parameters {name}={value}"),
@@ -796,6 +909,7 @@ fn apply(
     line: &Line,
     cells: &BTreeSet<String>,
     overrides: &mut Vec<Line>,
+    targets: &mut Targets,
 ) -> Result<()> {
     if line.spice {
         return Err("expected a Spectre declaration in altergroup".into());
@@ -803,7 +917,7 @@ fn apply(
     let (kind, tail) = statement(line);
     let mut card = line.clone();
     if kind == "alter" {
-        let mut p = Params::read(&fields(tail)?)?;
+        let mut p = Params::read(&override_fields(tail)?)?;
         let key = p.raw("param")?;
         parameters::check_name(&key)?;
         let value = p.raw("value")?;
@@ -827,15 +941,17 @@ fn apply(
                 cells,
                 Params(BTreeMap::from([(key.to_ascii_lowercase(), value)])),
                 line,
+                targets,
             );
         }
         if key == "temp" {
+            scalar(&value)?;
             card.text = format!("alterOptions options temp={value}");
         } else {
             return parameter(state, &key, &value, line, true, overrides);
         }
     } else {
-        let words = fields(&line.text)?;
+        let words = override_fields(&line.text)?;
         match words.as_slice() {
             ["parameters", args @ ..] => {
                 for (name, value) in parameters::assignments(args)? {
@@ -850,6 +966,7 @@ fn apply(
                     cells,
                     Params::read(args)?,
                     line,
+                    targets,
                 );
             }
             [name, ..] if let Some(header) = device_header(&words, cells) => {
@@ -860,14 +977,22 @@ fn apply(
                     cells,
                     patch,
                     line,
+                    targets,
                 );
             }
-            [_, "options", args @ ..] => {
-                Params::read(args)?;
-            }
-            ["options", args @ ..] => {
-                Params::read(args)?;
-                card.text = format!("alterOptions {}", line.text);
+            [_, "options", args @ ..] | ["options", args @ ..] => {
+                let params = Params::read(args)?;
+                if params.0.is_empty() {
+                    return Err("empty options override in altergroup".into());
+                }
+                for key in ["temp", "tnom"] {
+                    if let Some(value) = params.0.get(key) {
+                        scalar(value)?;
+                    }
+                }
+                if !matches!(words.as_slice(), [_, "options", ..]) {
+                    card.text = format!("alterOptions {}", line.text);
+                }
             }
             _ => return Err("altergroup cannot redefine subckts, topology or analyses".into()),
         }

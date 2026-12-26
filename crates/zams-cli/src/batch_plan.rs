@@ -64,23 +64,19 @@ struct Options {
 }
 
 impl Options {
-    fn parse(args: &[String]) -> Result<Self> {
-        let mut opts = Self {
-            batch: compat(),
-            ..Default::default()
-        };
+    fn parse(&mut self, args: &[String]) -> Result<()> {
         let mut args = args.iter().map(String::as_str).peekable();
         // Older Xschem launchers translate -b FILE to sim --netlist FILE.
-        if opts.batch && args.peek() == Some(&"sim") {
+        if self.batch && args.peek() == Some(&"sim") {
             args.next();
         }
         while let Some(arg) = args.next() {
             match arg {
-                "-b" | "--batch" => opts.batch = true,
-                "--json" => opts.json = true,
+                "-b" | "--batch" => self.batch = true,
+                "--json" => self.json = true,
                 "--threads" => {
                     let n = args.next().ok_or("missing --threads")?.parse::<usize>()?;
-                    if !(1..=20).contains(&n) || opts.workers.replace(n).is_some() {
+                    if !(1..=20).contains(&n) || self.workers.replace(n).is_some() {
                         return Err("expected --threads 1..=20 once".into());
                     }
                 }
@@ -88,15 +84,15 @@ impl Options {
                     if args.next() != Some("fast") {
                         return Err("--accuracy requires fast".into());
                     }
-                    opts.fast = true;
+                    self.fast = true;
                 }
-                "--raw-ascii" => opts.ascii = true,
+                "--raw-ascii" => self.ascii = true,
                 "--temp" | "--set" | "--osdi" => {
                     let value = args
                         .next()
                         .filter(|v| !v.is_empty() && !v.starts_with("--"))
                         .ok_or_else(|| format!("missing value for {arg}"))?;
-                    crate::collect_override(&mut opts.overrides, arg.into(), value)?;
+                    crate::collect_override(&mut self.overrides, arg.into(), value)?;
                 }
                 "--netlist" if compat() => {}
                 s if s == "-r"
@@ -120,24 +116,38 @@ impl Options {
                     } else {
                         FileKind::parse(&file)?
                     };
-                    if file == Path::new("-") || opts.output.iter().any(|(_, other)| *other == file)
+                    if file == Path::new("-") || self.output.iter().any(|(_, other)| *other == file)
                     {
                         return Err("duplicate or invalid output path".into());
                     }
-                    opts.output.push((kind, file));
+                    self.output.push((kind, file));
                 }
                 _ if arg.starts_with('-') => {
                     return Err(format!("unknown batch option {arg}").into())
                 }
-                _ if opts.file.as_os_str().is_empty() => opts.file = arg.into(),
+                _ if self.file.as_os_str().is_empty() => self.file = arg.into(),
                 _ => return Err("expected one input deck".into()),
             }
         }
-        if opts.file.as_os_str().is_empty() {
+        if self.file.as_os_str().is_empty() {
             return Err("missing input deck (see --help)".into());
         }
-        Ok(opts)
+        let mut paths = BTreeSet::new();
+        for (_, file) in &self.output {
+            if let Ok(path) = output_path(file) {
+                if !paths.insert(path) {
+                    return Err("duplicate output path".into());
+                }
+            }
+        }
+        Ok(())
     }
+}
+
+fn deck_inputs(path: &Path) -> BTreeSet<PathBuf> {
+    let mut cards = Cards::default();
+    let _ = Cards::load_root(&mut cards, path, Some("tran"), None);
+    cards.inputs
 }
 
 pub fn log_conflict(path: &Path, log: &Path) -> bool {
@@ -147,9 +157,13 @@ pub fn log_conflict(path: &Path, log: &Path) -> bool {
     if !log.exists() {
         return false;
     }
-    let mut cards = Cards::default();
-    let _ = Cards::load_root(&mut cards, path, Some("tran"), None);
-    cards.inputs.contains(log)
+    deck_inputs(path).contains(log)
+}
+
+fn protect_reports(inputs: &BTreeSet<PathBuf>) {
+    outcome::report()
+        .json_files
+        .retain(|path| !inputs.contains(path));
 }
 
 fn batch_cards(path: &Path) -> Result<Cards> {
@@ -162,8 +176,12 @@ fn batch_cards(path: &Path) -> Result<Cards> {
         analysis: Some("tran".into()),
         ..Default::default()
     };
-    Cards::load_root(&mut cards, path, Some("tran"), None)?;
-    crate::rc::stitch::substitute(&mut cards, &Default::default())?;
+    let loaded = Cards::load_root(&mut cards, path, Some("tran"), None)
+        .and_then(|_| crate::rc::stitch::substitute(&mut cards, &Default::default()));
+    // Protect includes from the early error reporter, even when a later
+    // card failed to parse before the batch plan was built.
+    protect_reports(&cards.inputs);
+    loaded?;
     Ok(cards)
 }
 pub(crate) fn validate(mut cards: Cards, path: &Path) -> Result<()> {
@@ -184,14 +202,19 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     // Keep native model messages off the result channel, as sim does.
     let mut out = crate::result_output()?;
     let mut report = Report::new("batch");
-    let opts = Options::parse(args)?;
-    let mut paths = BTreeSet::new();
-    for (_, file) in &opts.output {
-        if let Ok(path) = output_path(file) {
-            if !paths.insert(path) {
-                return Err("duplicate output path".into());
-            }
+    let mut opts = Options {
+        batch: compat(),
+        ..Default::default()
+    };
+    if let Err(e) = opts.parse(args) {
+        // Usage errors also publish JSON. Only replace an existing report
+        // after identifying the deck and checking its includes.
+        if opts.file.as_os_str().is_empty() {
+            outcome::report().json_files.retain(|file| !file.exists());
+        } else if outcome::report().json_files.iter().any(|f| f.exists()) {
+            protect_reports(&deck_inputs(&opts.file));
         }
+        return Err(e);
     }
     outcome::phase(Exit::Input);
     report.input = Some(opts.file.display().to_string());
@@ -793,7 +816,8 @@ impl BatchPlan {
         // A prior analysis may have requested an expanded reference.
         self.cards.full_lines.take();
         self.cards.analysis = Some(analysis.into());
-        self.cards.alter_analysis = (step.index >= self.alter_start).then_some(kind);
+        self.cards.alter_analysis = None;
+        self.cards.invocation.command = None;
         if let Some(point) = scoped {
             self.cards = *point;
             self.cards.lines.splice(..0, lines.iter().cloned());
@@ -820,7 +844,12 @@ impl BatchPlan {
         }
         let mut monte = None;
         if spice {
+            let mut declarations = 0;
             for line in &mut self.cards.lines {
+                let Directive::Execute(declared) = Directive::line(&line.text) else {
+                    continue;
+                };
+                declarations += usize::from(declared == kind);
                 if cards::split(&line.text).0.eq_ignore_ascii_case(".pss") {
                     let (args, harms) =
                         cards::take_scalar_option(cards::split(&line.text).1, "harms")?;
@@ -828,10 +857,8 @@ impl BatchPlan {
                         .ok_or_else(|| crate::front::located(line, ".pss requires harms=1..31"))?;
                     line.text = format!(".hb {args} harmonics={k}");
                 }
-                if !matches!(Directive::line(&line.text), Directive::Execute(_)) {
-                    continue;
-                }
-                let (before, count) = cards::take_scalar_option(&line.text, "monte")?;
+                let (before, count) = cards::take_scalar_option(&line.text, "monte")
+                    .map_err(|e| crate::front::located(line, e))?;
                 if let Some(count) = count {
                     let n = count
                         .parse::<u64>()
@@ -854,6 +881,9 @@ impl BatchPlan {
                     };
                 }
             }
+            if monte.is_some() && declarations > 1 {
+                return Err("cannot replace a Monte Carlo analysis in an .alter case".into());
+            }
             self.cards.rows = crate::rows::hspice(&mut self.cards.lines, Some(analysis))?;
         }
         if let Some(state) = &vm {
@@ -863,8 +893,8 @@ impl BatchPlan {
             rewrite_sp_ports(&mut self.cards.lines)?;
         }
         self.cards.dc_resistor = None;
-        let rebuild = if kind == Analysis::Dc {
-            crate::analysis::rebuild_grid(&mut self.cards)?
+        let shared_axis = if kind == Analysis::Dc {
+            batch_dc_grid(&mut self.cards)?
         } else {
             None
         };
@@ -880,6 +910,27 @@ impl BatchPlan {
         } else {
             kind
         };
+        // A synthesized OP can share index zero with a leading .alter.
+        // Select cases only for declarations strictly after the marker,
+        // matching the lowered .op or .hb for .dc sweep monte or .pss.
+        if step.index > self.alter_start {
+            let lowered = if spice && kind == Analysis::Pss {
+                Analysis::Hb
+            } else {
+                kind
+            };
+            let mut cases = self
+                .cards
+                .lines
+                .iter()
+                .skip_while(|line| !cards::split(&line.text).0.eq_ignore_ascii_case(".alter"));
+            if !cases.any(
+                |line| matches!(Directive::line(&line.text), Directive::Execute(k) if k == lowered),
+            ) {
+                return Err(format!("no matching .alter case for .{}", kind.name()).into());
+            }
+            self.cards.alter_analysis = Some(lowered);
+        }
         let mut plan = DeckPlan::new(&self.cards, &self.flags, None)?;
         plan.saves = self.cards.saves_for(kind.name());
         if kind == Analysis::Op
@@ -894,7 +945,13 @@ impl BatchPlan {
         if !matches!(kind, Analysis::Tran | Analysis::Four) {
             plan.line_domain = crate::mtline::Domain::Frequency;
         }
-        if plan.template.point_count() > 1
+        let trials = monte.unwrap_or(1);
+        let points = plan.template.point_count();
+        crate::limits::trials(points, trials)?;
+        if monte.is_some() && plan.template.axes().iter().any(|axis| axis == "monte") {
+            return Err("duplicate sweep axis monte".into());
+        }
+        if (points > 1 || trials > 1)
             && step
                 .writes
                 .iter()
@@ -902,14 +959,20 @@ impl BatchPlan {
         {
             return Err("VCD and FST require one transient trace, use ZWF for a sweep".into());
         }
-        let trials = monte.unwrap_or(1);
-        crate::limits::trials(plan.template.point_count(), trials)?;
         let mut next = 0;
-        while next < plan.template.point_count() {
+        while next < points {
             let point = next;
-            next += match &rebuild {
-                Some(axis) => plan.template.inner_axis_len(point, axis)?,
-                None => 1,
+            let rebuild = if let Some(axis) = shared_axis.as_deref() {
+                let len = plan.template.inner_axis_len(point, axis)?;
+                Some((axis, point..point + len))
+            } else {
+                plan.template.dc_curve(point)?
+            };
+            // Validation must visit every sample, even for one measured curve.
+            next = if self.options.validate {
+                point + 1
+            } else {
+                rebuild.as_ref().map_or(point + 1, |(_, range)| range.end)
             };
             for trial in 0..trials {
                 self.failure = Exit::Input;
@@ -920,8 +983,19 @@ impl BatchPlan {
                 } else {
                     plan.point(point, &plan.models)?
                 };
-                if let Some(axis) = &rebuild {
-                    deck.coordinates.remove(axis);
+                if let Some((axis, _)) = rebuild {
+                    let at = deck
+                        .coordinates
+                        .remove(axis)
+                        .ok_or("missing DC coordinate")?;
+                    // The per-case grid consumes the .dc card. Preserve the
+                    // physical scale for plot and control-vector binding.
+                    if shared_axis.is_none() {
+                        deck.dc_list = Some(crate::deck::DcList {
+                            source: axis.into(),
+                            values: vec![at],
+                        });
+                    }
                 }
                 if matches!(kind, Analysis::Tran | Analysis::Four) {
                     crate::sim::configure_accuracy(&mut deck, self.fast, false)?;
@@ -1048,6 +1122,8 @@ impl BatchPlan {
                 for dest in &step.writes {
                     let mut plot =
                         Plot::new(dest, kind, &deck, &circuit, report.runs.len(), point)?;
+                    // Only the first trial at the first corner may replace a file.
+                    plot.append |= trial > 0;
                     if let Some(state) = &vm {
                         // Capture filetype at run time, including for implicit -r plots.
                         if state.ascii && dest.kind == FileKind::Raw {
@@ -1080,7 +1156,9 @@ impl BatchPlan {
                     SolveContext {
                         plan: &plan,
                         orbits: &mut self.orbits,
-                        rebuild: rebuild.as_deref().map(|axis| (axis, point..next)),
+                        inputs: &mut self.inputs,
+                        trial: monte.map(|_| trial),
+                        rebuild: rebuild.clone(),
                         workers: self
                             .options
                             .workers
@@ -1117,6 +1195,38 @@ impl BatchPlan {
         }
         Ok(())
     }
+}
+
+fn batch_dc_grid(cards: &mut Cards) -> Result<Option<String>> {
+    // The usual batch path keeps .dc metadata and appends one shared
+    // innermost .step. A replacement .dc can have a different source,
+    // range or LIST in each case. Let the DC front end lower it after
+    // overlay selection, as it does for standalone DC sweeps.
+    let mut dc = cards.lines.iter().filter_map(|line| {
+        let (cmd, args) = cards::split(&line.text);
+        cmd.eq_ignore_ascii_case(".dc").then_some(args)
+    });
+    if let Some(args) = dc.next() {
+        let fields = crate::front::tokens(args)?;
+        let outer_temp = fields.len() == 8
+            && !fields[1].eq_ignore_ascii_case("list")
+            && fields[4].eq_ignore_ascii_case("temp");
+        if outer_temp || dc.clone().next().is_some() {
+            // As for a shared .dc temp, the explicit temperature sweep
+            // supersedes any .temp list when every case uses it.
+            if std::iter::once(args)
+                .chain(dc)
+                .all(|args| cards::split(args).0.eq_ignore_ascii_case("temp"))
+            {
+                cards
+                    .lines
+                    .retain(|line| !cards::split(&line.text).0.eq_ignore_ascii_case(".temp"));
+            }
+            cards.invocation.command = Some("dc");
+            return Ok(None);
+        }
+    }
+    crate::analysis::rebuild_grid(cards)
 }
 
 fn rewrite_sp_ports(lines: &mut [SpiceLine]) -> Result<()> {
@@ -1260,6 +1370,8 @@ fn prune_stale_saves(deck: &mut LoadedDeck, circuit: &Circuit) {
 
 struct SolveContext<'a> {
     orbits: &'a mut zams_solve::OrbitCache,
+    inputs: &'a mut BTreeSet<PathBuf>,
+    trial: Option<u64>,
     rebuild: Option<(&'a str, std::ops::Range<usize>)>,
     plan: &'a DeckPlan<'a>,
     workers: usize,
@@ -1276,6 +1388,8 @@ fn solve<'a>(
         plan,
         workers,
         orbits,
+        inputs,
+        trial,
         rebuild,
     }: SolveContext,
 ) -> Result<Vec<measure::Reading<'a>>> {
@@ -1418,7 +1532,17 @@ fn solve<'a>(
                               c: &Circuit,
                               point: Option<&LoadedDeck>|
              -> Result<()> {
-                crate::measure::sample_state(readings, axes.first().copied().unwrap_or(0.), x);
+                let at = axes.first().copied().unwrap_or(0.);
+                if let Some(point) = point {
+                    // A temperature guard can remove a device, changing both
+                    // node indices and the set of input files along the curve.
+                    inputs.extend(point.inputs.iter().cloned());
+                    for m in readings {
+                        m.sample_rebuilt(c, at, x).map_err(outcome::input_source)?;
+                    }
+                } else {
+                    crate::measure::sample_state(readings, at, x);
+                }
                 run.points += 1;
 
                 if run.table.json && !values.is_empty() {
@@ -1446,9 +1570,27 @@ fn solve<'a>(
                 let x = resistances.operating_point(&mut circuit, 0., None, None)?;
                 sample(&mut readings, &[], &x, &circuit, None)?;
             } else if let Some((axis, points)) = rebuild {
-                crate::analysis::rebuild_dc(plan, axis, points, workers, |t, x, c, point| {
-                    sample(&mut readings, &[t], x, c, Some(point))
-                })?;
+                if let Some(trial) = trial {
+                    // Keep the same draw at every bias of this die. The
+                    // ordinary rebuild helper always elaborates draw zero.
+                    for i in points {
+                        let point = plan
+                            .point_for_run(i, trial, &plan.models)
+                            .map_err(outcome::input_source)?;
+                        let at = *point.coordinates.get(axis).ok_or("missing DC coordinate")?;
+                        let mut c = point.circuit()?;
+                        c.set_osdi_workers(workers);
+                        let x = point
+                            .resistances(&c)?
+                            .operating_point(&mut c, 0., None, None)
+                            .map_err(|e| format!("dc {axis}={at}: {e}"))?;
+                        sample(&mut readings, &[at], &x, &c, Some(&point))?;
+                    }
+                } else {
+                    crate::analysis::rebuild_dc(plan, axis, points, workers, |t, x, c, point| {
+                        sample(&mut readings, &[t], x, c, Some(point))
+                    })?;
+                }
             } else if let (Some(inner), Some(outer)) = (&deck.dc, &deck.dc2) {
                 let result = circuit.dc_sweep_nested(
                     &deck.solver_axis(inner),

@@ -216,6 +216,16 @@ pub(super) fn run(
     let mut result = c
         .pole_zero_with_workers(drive, output, workers)
         .map_err(crate::outcome::execution)?;
+    if result
+        .poles
+        .iter()
+        .chain(&result.zeros)
+        .any(|z| !z.is_finite())
+        || result.gain.is_some_and(|k| !k.is_finite())
+        || result.max_relative_error.is_some_and(|e| !e.is_finite())
+    {
+        return Err("non-finite pole-zero result".into());
+    }
     if mode == Mode::Poles {
         if let Some((rank, bound)) = passive_rc_order(deck, &c, input) {
             // A rounded residual pivot in a floating capacitor component
@@ -360,7 +370,8 @@ fn doublets(result: &PoleZero, tol: f64) -> String {
             }
         }
     }
-    candidates.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // The stable sort retains pole then zero index order on ties.
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut poles = vec![false; result.poles.len()];
     let mut zeros = vec![false; result.zeros.len()];
     let mut rows = vec![];

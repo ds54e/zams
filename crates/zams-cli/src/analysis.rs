@@ -798,6 +798,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             return Err("--tian requires a single probe".into());
         }
         let fra = flags.contains_key("--fra");
+        if fra && (flags.contains_key("--periodic") || flags.contains_key("--loops")) {
+            return Err("--fra cannot be combined with --periodic or --loops".into());
+        }
         if !fra
             && [
                 "--fra-volts",
@@ -1390,6 +1393,30 @@ fn circuit(deck: &LoadedDeck) -> Result<Circuit> {
     deck.circuit()
 }
 
+// Check the public labels after parsing, before RAW layout or table assembly.
+// Repeated vectors in a .control wrdata request are a separate file layout.
+fn distinct_probes(flags: &Flags, probes: &[impl std::fmt::Display]) -> Result<()> {
+    if probes.len() < 2 || !flags.contains_key("--probe") {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for probe in probes {
+        let mut label = probe.to_string();
+        // Design expressions retain user padding around terminals.
+        label.retain(|c| c != ' ');
+        label.make_ascii_lowercase();
+        if !seen.insert(label) {
+            let message = if flags.contains_key("--raw-out") {
+                format!("ambiguous RAW variable name {:?}", probe.to_string())
+            } else {
+                format!("duplicate probe {probe}")
+            };
+            return Err(crate::outcome::input(message));
+        }
+    }
+    Ok(())
+}
+
 // Stage the table until every point succeeds, including a failed late corner.
 #[derive(Default)]
 pub(crate) struct Table {
@@ -1407,6 +1434,8 @@ pub(crate) struct Table {
         Option<screening::campaign_rank::Ranking>,
     )>,
     counters: Option<PhaseCounters>,
+    stb_warning: Option<String>,
+    fra_checks: Vec<crate::outcome::Check>,
     diagnostics: Vec<u8>,
     measurements: Vec<crate::measure::Measurements>,
     osdi_warnings: Vec<String>,
@@ -1475,6 +1504,7 @@ impl Table {
             };
             list.map_or_else(|| Ok(Vec::new()), Probe::parse_list)?
         };
+        distinct_probes(flags, &explicit)?;
         let probes = if requests.is_empty() {
             explicit
         } else {
@@ -1716,6 +1746,10 @@ enum SourceSweep {
 
 impl SourceSweep {
     fn stepped(axis: &DcSweep) -> Result<Self> {
+        // A zero divisor would turn the size estimate into a point-limit error.
+        if axis.step == 0. {
+            return Err("invalid DC sweep: --step must be nonzero".into());
+        }
         crate::limits::dc(axis, None)?;
         Ok(Self::Single {
             source: axis.source.clone(),
@@ -1726,7 +1760,9 @@ impl SourceSweep {
 
     fn set_start(&self, deck: &mut LoadedDeck) -> Result<()> {
         match self {
-            Self::Single { source, values, .. } => deck.set_dc_source(source, values[0]),
+            Self::Single { source, values, .. } => {
+                deck.set_dc_source(source, *values.first().ok_or("empty DC source sweep")?)
+            }
             Self::Nested { inner, outer } => {
                 deck.set_dc_source(&inner.source, inner.start)?;
                 deck.set_dc_source(&outer.source, outer.start)
@@ -2357,7 +2393,13 @@ pub(crate) fn embedded(
     use crate::cards::Analysis::*;
     let mut flags = Flags::new();
     match kind {
-        Stb => lti::run("stb", deck, &flags, table, workers)?,
+        Stb => {
+            lti::run("stb", deck, &flags, table, workers)?;
+            // Embedded analyses have no standalone sweep commit.
+            if let Some(warning) = table.stb_warning.take() {
+                writeln!(std::io::stderr(), "{warning}")?;
+            }
+        }
         Xf => lti::xf(deck, &flags, table, workers)?,
         Hb | Pss | Pnoise | Hbxf => {
             table.orbit_cache = Some(std::mem::take(cache));

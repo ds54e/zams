@@ -254,6 +254,8 @@ fn parse_sim_flags(
             "--save-at",
             "--restart",
             "--restore",
+            "--checkpoint-in",
+            "--checkpoint-out",
             "--noise-fmax",
             "--noise-seed",
             "--noise-flicker",
@@ -850,6 +852,49 @@ fn output_collision_key(path: &Path) -> PathBuf {
     }
 }
 
+// Canonical paths resolve symlinks, but two distinct names can still refer
+// to one inode. Only scan the reserved paths for an existing hard link.
+fn check_destination(path: &Path, reserved: &std::collections::BTreeSet<PathBuf>) -> Result<()> {
+    let collision = reserved.contains(&output_collision_key(path));
+    #[cfg(unix)]
+    let collision = collision || {
+        use std::os::unix::fs::MetadataExt;
+        path.metadata().is_ok_and(|file| {
+            file.nlink() > 1
+                && reserved.iter().any(|other| {
+                    other
+                        .metadata()
+                        .is_ok_and(|m| m.dev() == file.dev() && m.ino() == file.ino())
+                })
+        })
+    };
+    if collision {
+        return Err(crate::outcome::output(format!(
+            "output would overwrite input or other output {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+// LoadedDeck::restart already handles images written with 1..=20 workers.
+// For larger CLI budgets give it the writer's count for initialization.
+// This is only a bounded hint. The loader still verifies the complete image,
+// including the worker word following the layout and parameter hashes.
+fn restart_workers(path: &Path, requested: usize) -> Result<usize> {
+    let mut image = crate::source_text::open_input_file(path)?;
+    let mut header = [0; Simulator::ANALOG_CHECKPOINT_MAGIC.len() + 24];
+    if image.read_exact(&mut header).is_ok()
+        && header.starts_with(Simulator::ANALOG_CHECKPOINT_MAGIC)
+    {
+        let saved = u64::from_le_bytes(header[header.len() - 8..].try_into()?);
+        if (21..=256).contains(&saved) {
+            return Ok(saved as usize);
+        }
+    }
+    Ok(requested)
+}
+
 /// Limits and depth from `--error-bars`. The run supplies the base tolerances.
 struct ErrorBars {
     specs: Vec<error_bars::Spec>,
@@ -1410,6 +1455,19 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         )?;
         return Ok(());
     };
+    // Resolve checkpoint spellings before any analysis or preset can
+    // inspect the flags. Mixing spellings must never silently pick a file.
+    for (alias, key) in [
+        ("--restore", "--restart"),
+        ("--checkpoint-in", "--restart"),
+        ("--checkpoint-out", "--save-state"),
+    ] {
+        if let Some(path) = flags.remove(alias) {
+            if flags.insert(key.into(), path).is_some() {
+                return Err(format!("specify only one of {key} and {alias}").into());
+            }
+        }
+    }
     let (solver_env, _) = check_solver_environment()?;
     if flags.contains_key("--actimes") {
         return actimes::run(flags);
@@ -1428,11 +1486,6 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     };
     let fold = preset != Preset::Cx;
     raw::validate_flags(&flags)?;
-    if let Some(path) = flags.remove("--restore") {
-        if flags.insert("--restart".into(), path).is_some() {
-            return Err("specify only one of --restart and --restore".into());
-        }
-    }
     let verify_cold = flags.contains_key("--verify-cold");
     let cache_dir = if flags.contains_key("--incremental") {
         if flags.contains_key("--restart") || flags.contains_key("--save-state") {
@@ -1641,13 +1694,11 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         .iter()
         .map(|p| output_collision_key(p))
         .collect();
-    if crate::outcome::active() {
-        for path in &crate::outcome::report().json_files {
-            outputs.insert(output_collision_key(path));
-        }
-    }
     if let Some(path) = flags.get("--restart") {
-        outputs.insert(output_collision_key(&fs::canonicalize(path)?));
+        // Reserve even a missing leaf so an error report cannot create it.
+        let input = output_path(Path::new(path))
+            .map_err(|e| crate::outcome::input(format!("analog checkpoint {path}: {e}")))?;
+        outputs.insert(output_collision_key(&input));
     }
     for src in flags
         .get("--vams")
@@ -1656,19 +1707,15 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     {
         outputs.insert(output_collision_key(&fs::canonicalize(src)?));
     }
-    let mut dest = |p: PathBuf| -> Result<_> {
-        if !outputs.insert(output_collision_key(&p)) {
-            if crate::outcome::active() {
-                let mut report = crate::outcome::report();
-                report.json_files.clear();
-                report.csv_files.clear();
-            }
-            return Err(format!(
-                "output would overwrite input or other output {}",
-                p.display()
-            )
-            .into());
+    if crate::outcome::active() {
+        for path in &crate::outcome::report().json_files {
+            check_destination(path, &outputs)?;
+            outputs.insert(output_collision_key(path));
         }
+    }
+    let mut dest = |p: PathBuf| -> Result<_> {
+        check_destination(&p, &outputs)?;
+        outputs.insert(output_collision_key(&p));
         destinations.push(p.clone());
         Ok(p)
     };
@@ -1805,7 +1852,19 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
                 timings.parse = shared_parse.take().unwrap_or_default()
                     + start.elapsed().saturating_sub(deck.osdi_load);
             }
-            if let Some(p) = destinations.iter().find(|p| {
+            // The solver opens the trace directly. Check the actual per-point
+            // name before initialization can truncate a checkpoint or deck.
+            let flight = flags
+                .get("--flight-record")
+                .map(|path| -> Result<_> {
+                    let name = flight_record_path(path, point, plan.template.point_count())?;
+                    let path =
+                        publish::regular_output_path(&name).map_err(crate::outcome::output)?;
+                    check_destination(&path, &outputs)?;
+                    Ok(path)
+                })
+                .transpose()?;
+            if let Some(p) = destinations.iter().chain(&flight).find(|p| {
                 if FOLD_OUTPUT_CASE {
                     let key = output_collision_key(p);
                     deck.inputs
@@ -2070,10 +2129,22 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
             }
             // Only the main simulation records. The infotimes, ladder and cold
             // workers above copied the configuration without a path.
-            config.flight_record_path = flags
-                .get("--flight-record")
-                .map(|path| flight_record_path(path, point, plan.template.point_count()))
-                .transpose()?;
+            // Opening a trace truncates it. During a restart leave any old
+            // trace intact until the image and measurement context are valid.
+            let staged_trace = if flags.contains_key("--restart") {
+                flight
+                    .map(|path| -> Result<_> {
+                        let stage =
+                            Scratch::in_dir(path.parent().ok_or("missing trace directory")?)
+                                .map_err(crate::outcome::output)?;
+                        config.flight_record_path = Some(stage.0.join("trace"));
+                        Ok((stage, path))
+                    })
+                    .transpose()?
+            } else {
+                config.flight_record_path = flight;
+                None
+            };
             let resistances = deck.resistances(&circuit)?;
             if point == 0 {
                 if let Some(start) = load_start {
@@ -2087,9 +2158,16 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
             crate::outcome::phase(crate::Exit::Exec);
             let ((mut sim, saved), initialization) = timed(profile, "initialization", || {
                 if let Some(path) = flags.get("--restart") {
-                    let (sim, context) = deck
-                        .restart(circuit, config, Path::new(path))
+                    let path = Path::new(path);
+                    config.osdi_workers =
+                        restart_workers(path, solver_workers).map_err(crate::outcome::input)?;
+                    let (mut sim, context) = deck
+                        .restart(circuit, config, path)
                         .map_err(crate::outcome::input)?;
+                    if sim.config.osdi_workers != solver_workers {
+                        sim.config.osdi_workers = solver_workers;
+                        sim.circuit.set_osdi_workers(solver_workers);
+                    }
                     Ok((sim, Some(context)))
                 } else {
                     Ok((start_transient(&deck, circuit, config, &resistances)?, None))
@@ -2158,13 +2236,14 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
                 resistances.check(sim.time, &sim.x)?;
             } else if let Some(saved) = saved {
                 if sim.time > stop {
-                    return Err("checkpoint is after tstop".into());
+                    return Err(crate::outcome::input("checkpoint is after tstop"));
                 }
                 resistances.check(sim.time, &sim.x)?;
                 for r in &four {
-                    r.check_restart(sim.time)?;
+                    r.check_restart(sim.time).map_err(crate::outcome::input)?;
                 }
-                crate::measure::checkpoint::restore(&mut measurements, &saved)?;
+                crate::measure::checkpoint::restore(&mut measurements, &saved)
+                    .map_err(crate::outcome::input)?;
             } else {
                 crate::measure::sample_state(&mut measurements, 0., &sim.x);
             }
@@ -2174,8 +2253,13 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
                 flags.get("--save-at").map(String::as_str),
                 sim.time,
                 stop,
-            )?;
+            )
+            .map_err(crate::outcome::input)?;
             pending.save(&sim, &measurements)?;
+            if let Some((stage, path)) = staged_trace {
+                publish::replace_regular(&stage.0.join("trace"), &path)
+                    .map_err(crate::outcome::output)?;
+            }
             let run_reference =
                 |sim: &Simulator, lines: &[zams_solve::SpiceLine], times: &[(f64, bool)]| {
                     let hierarchy = crate::front::ReferenceHierarchy::new(lines)?;
@@ -2387,7 +2471,8 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
                     }
                     Ok(())
                 };
-                if hit || flags.contains_key("--restart") {
+                let restart_time = flags.contains_key("--restart").then_some(sim.time);
+                if hit || restart_time.is_some() {
                     actual.last_sample = Some(sim.time);
                 }
                 // Waveform recordings include the initial state. Standalone probe
@@ -2436,6 +2521,12 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
                     } = cursor;
                     if accepted_grid {
                         for (time, state) in crate::measure::accepted_samples(step, sim) {
+                            // At a source corner step.first can be a new current
+                            // at the cut itself. A manual restart excludes both
+                            // limits there, even when the checkpoint is at zero.
+                            if restart_time == Some(time) {
+                                continue;
+                            }
                             if endpoint(row, time, state) {
                                 let incoming = landing == Landing::ModulationJump
                                     && time == step.end

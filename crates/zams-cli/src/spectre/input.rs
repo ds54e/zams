@@ -115,6 +115,50 @@ struct Selection<'a> {
     found: bool,
 }
 
+fn section_selector(tail: &str) -> Result<Option<String>> {
+    if tail.is_empty() {
+        return Ok(None);
+    }
+    // fields() treats commas as separators. Require the exact operands so
+    // section=,tt and section=tt, cannot silently select tt.
+    if let ["section", "=", name] = fields(tail)?.as_slice() {
+        if tail
+            .split_once('=')
+            .is_some_and(|(key, value)| key.trim_end() == "section" && value.trim_start() == *name)
+            && !name.trim_matches(['\'', '"']).is_empty()
+        {
+            return Ok(Some((*name).to_owned()));
+        }
+    }
+    Err(error("expected include \"file\" [section=name]"))
+}
+
+// Comments are already stripped. Consume escaped delimiters the same way
+// as spectre_line, including on cards such as save that bypass fields().
+pub(super) fn skip_string(chars: &mut std::str::CharIndices<'_>, quote: char) -> Result<()> {
+    while let Some((_, c)) = chars.next() {
+        if c == quote {
+            return Ok(());
+        }
+        if c == '\\' {
+            chars.next();
+        }
+    }
+    Err(error(format!(
+        "unterminated Spectre string (unclosed {quote})"
+    )))
+}
+
+fn check_strings(text: &str) -> Result<()> {
+    if text.contains(['"', '\'']) {
+        let mut chars = text.char_indices();
+        while let Some((_, quote)) = chars.find(|(_, c)| matches!(c, '"' | '\'')) {
+            skip_string(&mut chars, quote)?;
+        }
+    }
+    Ok(())
+}
+
 impl Selection<'_> {
     fn active(&self) -> bool {
         self.section.as_ref().map(|(s, _)| s.as_str()) == self.wanted
@@ -123,7 +167,11 @@ impl Selection<'_> {
     fn boundary(&mut self, cmd: &str, args: &str, origin: &SourceLine) -> Result<bool> {
         match cmd {
             "library" | "section" => {
-                if args.split_whitespace().count() != 1 || self.section.is_some() {
+                check_strings(args)?;
+                if args.split_whitespace().count() != 1
+                    || args.trim_matches(['\'', '"']).is_empty()
+                    || self.section.is_some()
+                {
                     return Err(error(format!("invalid {cmd} {args}")));
                 }
                 if cmd == "section" {
@@ -312,11 +360,7 @@ impl IncludeCache<'_> {
                 // Delimit the path before scanning assignment syntax. A file
                 // name can itself contain commas, brackets or equals signs.
                 let (name, tail) = crate::cards::include_file(args, true)?;
-                let section = match fields(tail)?.as_slice() {
-                    [] if tail.is_empty() => None,
-                    ["section", "=", name] => Some((*name).to_owned()),
-                    _ => return Err(error("expected include \"file\" [section=name]")),
-                };
+                let section = section_selector(tail)?;
                 entry.insert((name.to_owned(), section))
             }
         };
@@ -690,13 +734,8 @@ impl<'i> Reader<'i> {
         let repeated = self.cache.files.contains_key(path);
         let source = self.cache.lines(path)?;
         if repeated {
-            self.replayed += source.len() + REPLAY_OVERHEAD;
-            if self.replayed > MAX_REPLAYED_LINES {
-                return Err(error(format!(
-                    "repeated includes exceed the expansion limit of {MAX_REPLAYED_LINES} lines at {}",
-                    path.display()
-                )));
-            }
+            self.replayed = crate::cards::replay_budget(self.replayed, source.len())
+                .map_err(|e| error(format!("{e} at {}", path.display())))?;
         }
         self.inputs.insert(path.clone());
         let owner = !self.in_section_include && !spice && section.is_some();
@@ -748,9 +787,24 @@ pub(super) fn read_bound(
     campaign: Option<&crate::cards::CampaignSources>,
     inventory: bool,
 ) -> Result<Flat> {
+    let conditions = super::structural::Conditions {
+        bindings,
+        inventory: inventory.then(Vec::new),
+        ..Default::default()
+    };
+    select(src, path, dir, inputs, conditions, campaign)
+}
+
+pub(super) fn select(
+    src: &str,
+    path: &Path,
+    dir: &Path,
+    inputs: &mut BTreeSet<PathBuf>,
+    conditions: super::structural::Conditions,
+    campaign: Option<&crate::cards::CampaignSources>,
+) -> Result<Flat> {
     let mut reader = Reader::new(path, inputs, campaign);
-    reader.flat.conditions.inventory = inventory.then(Vec::new);
-    reader.flat.conditions.bindings = bindings;
+    reader.flat.conditions = conditions;
     let lines = src
         .trim_start_matches('\u{feff}')
         .lines()
@@ -787,6 +841,9 @@ fn finish(mut reader: Reader<'_>) -> Result<Flat> {
     for line in &mut reader.flat.lines {
         let top = depth.top_level(line);
         let (cmd, args) = super::split(&line.text);
+        if !line.spice && cmd != "include" {
+            check_strings(&line.text).map_err(|e| located(Some(&line.origin), e))?;
+        }
         if cmd.eq_ignore_ascii_case(".alter") {
             return Err(error(format!(
                 "{}: unsupported .alter in a Spectre deck, use alter or altergroup",

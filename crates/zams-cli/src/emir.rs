@@ -31,7 +31,11 @@ pub(super) fn parse_limits(src: &str) -> Result<Limits> {
             .iter()
             .position(|&s| s == key.trim())
             .ok_or_else(bad)?;
-        let slot = &mut limits.get_mut(layer.as_ref().ok_or_else(bad)?).unwrap()[axis];
+        let rule = layer
+            .as_ref()
+            .and_then(|name| limits.get_mut(name))
+            .ok_or_else(bad)?;
+        let slot = &mut rule[axis];
         let field = value
             .trim()
             .strip_prefix('"')
@@ -54,6 +58,17 @@ pub(super) fn parse_limits(src: &str) -> Result<Limits> {
             return Err(bad().into());
         }
         *slot = Some(limit);
+    }
+    // A partial rule can still prove an excess. An explicitly empty rule
+    // supplies no check at all and is usually a configuration error.
+    if limits.is_empty() {
+        return Err("empty EM limits file".into());
+    }
+    if let Some((name, _)) = limits
+        .iter()
+        .find(|(_, rule)| rule.iter().all(Option::is_none))
+    {
+        return Err(format!("empty EM limits for layer {name}").into());
     }
     Ok(limits)
 }
@@ -224,16 +239,23 @@ fn analyze(flags: &Flags, workers: usize, unresolved: &mut usize) -> Result<(Sta
             let layer = seg.layer.to_ascii_lowercase();
             let width = seg.width_m.filter(|w| w.is_finite() && *w > 0.);
             if !seg.explicit_layer || layer == "unknown" {
-                [None; 3]
-            } else {
-                limits
-                    .get(&layer)
-                    .copied()
-                    .unwrap_or_default()
-                    .map(|l| l.zip(width).map(|(l, w)| l * w))
+                return Ok([None; 3]);
             }
+            let amps = limits
+                .get(&layer)
+                .copied()
+                .unwrap_or_default()
+                .map(|l| l.zip(width).map(|(l, w)| l * w));
+            if amps.iter().flatten().any(|&a| !a.is_finite() || a <= 0.) {
+                return Err(format!(
+                    "unrepresentable EM limit for layer {layer} at segment {} (line {})",
+                    seg.segment_id, seg.line
+                )
+                .into());
+            }
+            Ok(amps)
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let mut uncertainty = vec![[0.; 3]; traces.len()];
     let mut gamma = 0;
     let mut bounce = 0_f64;

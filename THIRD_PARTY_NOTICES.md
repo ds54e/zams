@@ -7,6 +7,7 @@
 - The deterministic math kernels are derived from rust-lang/libm. The original notices and applicable terms accompany the kernels in [LICENSE-libm.txt](crates/zams-detmath/LICENSE-libm.txt).
 - The mock OSDI fixtures use the OpenVAF 0.3 interface header and the OpenVAF-Reloaded v24.0.2mob `osdi_0_4.h` for ABI checks. The MPL-2.0 interface headers are in [osdi_mock](crates/zams-osdi/tests/osdi_mock/).
 - The [CLI PDK helpers](crates/zams-cli/pdk/) use Apache-2.0. The [Berkeley BSIM4 adapter and builder](crates/zams-osdi/pdk/) use Apache-2.0 OR MIT. The checksum list identifies the upstream ECL-2.0 files.
+- [`crates/zams-solve/src/osdi/bsim4_soa.rs`](crates/zams-solve/src/osdi/bsim4_soa.rs) adapts UC Berkeley BSIM4 4.8.3 (`b4temp.c` and `b4ld.c`) for batched evaluation and bias derivatives in Rust. Copyright 2025 University of California and Zams contributors. License `Apache-2.0 AND ECL-2.0`.
 
 ---
 
@@ -36,7 +37,7 @@
 
 ### UC Berkeley BSIM Research Group, Berkeley BSIM4 4.8.3
 
-The [source manifest](crates/zams-osdi/pdk/bsim4_ecl.sha256) pins the upstream files from `ngspice-47/src/spicelib/devices/bsim4/`. The [builder](crates/zams-osdi/pdk/prepare_bsim4_ecl.py) adapts simulator integration, parameter checks and noise handling for OSDI. The locally generated `osdi/bsim4_ecl.osdi` contains Berkeley code. The source archive and compiled library are external to the Zams source, Linux and Windows binary distributions.
+Zams ships the native Rust BSIM4 kernel in source and binary distributions under `Apache-2.0 AND ECL-2.0`. The [source manifest](crates/zams-osdi/pdk/bsim4_ecl.sha256) pins the upstream files from `ngspice-47/src/spicelib/devices/bsim4/`. The [builder](crates/zams-osdi/pdk/prepare_bsim4_ecl.py) adapts simulator integration, parameter checks and noise handling for OSDI. The upstream BSIM4 C archive and the locally generated `osdi/bsim4_ecl.osdi` remain external to those distributions.
 
 The complete [Educational Community License, Version 2.0 (ECL-2.0)](LICENSES/ECL-2.0.txt) accompanies this distribution. The upstream model notice follows.
 
@@ -61,15 +62,19 @@ The complete [Educational Community License, Version 2.0 (ECL-2.0)](LICENSES/ECL
 > standard can be found at: http://www.si2.org/cmc
 
 ## 3. Rust Crate Dependencies
+
+The root `Cargo.lock` pins three external crates.
+
 - **`libloading` (`0.8.9`)** — ISC License (used exclusively by `crates/zams-osdi` to load `.osdi` shared libraries).
-- **`zams-api`**, **`zams-solve`** — zero external runtime crates beyond the Rust standard library and workspace crates.
+- **`cfg-if` (`1.0.5`)** — MIT OR Apache-2.0 (Unix dependency of `libloading`).
+- **`windows-link` (`0.2.1`)** — MIT OR Apache-2.0 (Windows dependency of `libloading`).
 
 ### Optional co-simulation runners
 
 The separately built runners fetch their dependencies from crates.io. Their source
 and binaries are separate from the prebuilt Zams CLI.
 
-- [Veryl](https://github.com/veryl-lang/veryl) 0.23.0 (simulator, analyzer, metadata, parser and path) and [Celox](https://github.com/celox-sim/celox) 0.17.0 (interpreter and SystemVerilog syntax) use MIT OR Apache-2.0.
+- [Veryl](https://github.com/veryl-lang/veryl) 0.23.0 (simulator, analyzer, metadata, parser and path) and [Celox](https://github.com/celox-sim/celox) `=0.19.0` (host runtime and SystemVerilog syntax) use MIT OR Apache-2.0. The standalone Celox companion uses Rust 1.100.1. The Zams workspace uses Rust 1.100.0.
 - [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) 1.8.9, used for Celox design identity, uses CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception.
 
 ### libloading ISC License

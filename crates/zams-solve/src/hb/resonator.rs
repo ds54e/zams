@@ -73,6 +73,125 @@ fn voltage(row: &[Z], v: Node) -> Z {
     row.get(v.0).copied().unwrap_or_default()
 }
 
+// On a small, single-worker sustaining network the raw transient stamp
+// already contains the unlimited device flows. Consume them while the
+// workspace is locked and refresh G in place. Linear C never changes.
+struct Scan<'a>(&'a DrivenSystem);
+
+impl HbNewton for Scan<'_> {
+    type Gain = f64;
+
+    fn newton_sample(
+        &self,
+        x: &[Vec<Z>],
+        a: f64,
+        mode: SampleMode,
+        grid: &mut PhaseGrid,
+    ) -> Result<NewtonSample> {
+        use crate::circuit::{finite_sample, Equation, EvalMode, FlowRequest};
+        if mode != SampleMode::Newton {
+            return self.0.newton_sample(x, a, mode, grid);
+        }
+        let system = &self.0.system;
+        let worker = &system.workers[0];
+        let dim = worker.core.init.len();
+        let k = x.len() - 1;
+        grid.synthesize(x, system.n, dim);
+        let mut samples = std::mem::take(&mut grid.spare);
+        samples
+            .jacobians
+            .resize_with(system.n, || self.0.jacobian.clone());
+        let scale = &mut samples.scale;
+        resize_rows(scale, k + 2, dim + 1);
+        for row in &mut *scale {
+            row.fill(0.);
+        }
+        for (s, dc) in scale[0].iter_mut().zip(&system.dc_drive) {
+            *s = dc.abs();
+        }
+        let floors = &mut samples.roundoff;
+        floors.clear();
+        floors.resize(dim + 1, (0., 0.));
+        // The only drive is the clamped branch at h=1. add_scale
+        // replaces its drive magnitude with the actual branch current.
+        for h in 1..=k {
+            system.add_branch_magnitudes(h, &x[h], &mut scale[h]);
+            for (floor, &s) in floors.iter_mut().zip(&scale[h]) {
+                floor.0 += 16. * f64::EPSILON * s;
+            }
+        }
+        let ac = &mut grid.ac_magnitudes;
+        ac.clear();
+        ac.extend((0..dim).flat_map(|i| x[1..].iter().map(move |band| band[i].abs())));
+        grid.flow.resize_with(system.n, Vec::new);
+        grid.charge.resize_with(system.n, Vec::new);
+        let mut lock = worker.workspace.lock().unwrap();
+        let w = &mut *lock;
+        w.mode = EvalMode::SAMPLE;
+        for (i, (g, c)) in samples.jacobians.iter_mut().enumerate() {
+            let state = &grid.states[i];
+            if state.iter().any(|v| !v.is_finite()) {
+                return Err(error("non-finite harmonic balance phase state"));
+            }
+            w.stamp(worker, 0., state, Equation::Dc(DcTerms::CLEAN));
+            if let Some(e) = w.native_error.take() {
+                return Err(e);
+            }
+            g.refresh_stamp(&w.matrix);
+            let q = &mut grid.charge[i];
+            worker.transient_charge().linear_into(state, 1, q)?;
+            let flow = &mut w.newton_scratch.flow;
+            worker.physical_flow_into(
+                0.,
+                state,
+                DcTerms::CLEAN,
+                true,
+                None,
+                Some(FlowRequest::Prepared(&w.prepared, q, 1)),
+                flow,
+            );
+            std::mem::swap(&mut grid.flow[i], &mut flow.r);
+            finite_sample(q)?;
+            for (row, (f_floor, q_floor)) in floors[..dim].iter_mut().enumerate() {
+                scale[0][row] = scale[0][row].max(flow.scale[row]);
+                let magnitude =
+                    |r: &[(usize, f64)]| r.iter().map(|&(j, v)| (v * state[j]).abs()).sum::<f64>();
+                let (g, c) = (g.row(row), c.row(row));
+                *f_floor = f_floor.max(16. * f64::EPSILON * magnitude(g));
+                *q_floor = q_floor.max(16. * f64::EPSILON * magnitude(c));
+                let (mut f, mut q) = ([0.; MAX_HARMONICS], [0.; MAX_HARMONICS]);
+                scratch::row_ac(g, ac, &mut f[..k]);
+                scratch::row_ac(c, ac, &mut q[..k]);
+                for h in 1..=k {
+                    scale[h][row] =
+                        scale[h][row].max(f[h - 1] + system.omega * h as f64 * q[h - 1]);
+                }
+            }
+        }
+        drop(lock);
+        let mut e = system.balance_samples(x, a, k, None, samples, grid)?;
+        let converged = self
+            .0
+            .forced_balance(x, a, &mut e.residual, 1e-11, &mut grid.forcing)?
+            && scaled_peak(&e.residual, &e.scale, &e.roundoff, system.omega, 1e-11) <= 1.;
+        grid.spare.scale = e.scale;
+        grid.spare.roundoff = e.roundoff;
+        Ok(NewtonSample {
+            residual: e.residual,
+            jacobians: e.jacobians,
+            converged,
+        })
+    }
+
+    fn factor(&self, blocks: &mut Blocks, jacobians: &[Jacobian]) -> Result<()> {
+        self.0.factor(blocks, jacobians)
+    }
+
+    fn product_into(&self, x: &[Vec<Z>], j: &[Jacobian], grid: &mut PhaseGrid, out: &mut Spectrum) {
+        self.0.product_into(x, j, grid, out)
+    }
+}
+
 impl Network {
     fn new(open: &Circuit, nodes: [Node; 2], arm: Arm, k: usize) -> Result<(Self, Point)> {
         let n = collocation_size(k)?;
@@ -134,9 +253,13 @@ impl Network {
         ))
     }
 
-    fn set_frequency(&mut self, d: f64) {
+    fn set_frequency(&mut self, d: f64) -> Result<()> {
         let system = &mut self.driven.system;
-        system.omega = self.arm.ws * (1. + d);
+        let omega = self.arm.ws * (1. + d);
+        if !(omega > 0. && (omega * system.n as f64).is_finite()) {
+            return Err(error("invalid resonator tuning frequency"));
+        }
+        system.omega = omega;
         let load = system.load.unwrap();
         for (h, terms) in system.waves.iter_mut().enumerate() {
             let y = if h > 1 {
@@ -161,6 +284,7 @@ impl Network {
                 }
             }
         }
+        Ok(())
     }
 
     // Solve the linearized open circuit with unit peak current. This
@@ -170,7 +294,7 @@ impl Network {
         let mut x = dc.x.clone();
         let mut d = 0.;
         for _ in 0..32 {
-            self.set_frequency(d);
+            self.set_frequency(d)?;
             self.driven.linear_drives(&mut self.blocks, &mut x)?;
             let z = (voltage(&x[1], n) - voltage(&x[1], p)) * 2.;
             if (z.im + self.arm.impedance(d).im).abs() <= 1e-8 * self.arm.r {
@@ -183,20 +307,32 @@ impl Network {
 
     fn solve(
         &mut self,
-        seed: &Point,
+        seed: Point,
         a: f64,
         d: f64,
         history: Option<&startup::History>,
     ) -> Result<Point> {
-        self.set_frequency(d);
-        let mut x = seed.x.clone();
-        if seed.a > 0. {
+        if !(a > 0. && a.is_finite()) {
+            return Err(error("invalid resonator arm current"));
+        }
+        self.set_frequency(d)?;
+        let mut x = seed.x;
+        if seed.a > 0. && seed.a != a {
+            let ratio = a / seed.a;
             for v in x[1..].iter_mut().flatten() {
-                *v = *v * (a / seed.a);
+                *v = *v * ratio;
             }
         }
+        let workers = &self.driven.system.workers;
+        let c = &workers[0];
         x = if let Some(step) = history {
             step.solve(self, x, a)?
+        } else if workers.len() == 1
+            && !c.traits().osdi
+            && !c.traits().nl_charge
+            && c.core.mos1_group.is_empty()
+        {
+            Scan(&self.driven).newton_into(x, a, &mut self.blocks, &mut self.scratch)?
         } else {
             self.driven
                 .newton_into(x, a, &mut self.blocks, &mut self.scratch)?
@@ -213,7 +349,7 @@ impl Network {
         let mut point = seed.clone();
         for _ in 0..32 {
             let d = self.arm.tune(point.z);
-            point = self.solve(&point, a, d, history)?;
+            point = self.solve(point, a, d, history)?;
             if (point.z.im + self.arm.impedance(d).im).abs() <= 1e-8 * self.arm.r {
                 return Ok(point);
             }
@@ -228,7 +364,11 @@ impl Network {
         }
         for _ in 0..60 {
             let t = (-(lo.z.re + r) / (hi.z.re - lo.z.re)).clamp(0.1, 0.9);
-            let x = self.tuned(&lo, lo.a + (hi.a - lo.a) * t, None)?;
+            let a = lo.a + (hi.a - lo.a) * t;
+            if !(lo.a < a && a < hi.a) {
+                return Err(error("resonator current bracket stalled"));
+            }
+            let x = self.tuned(&lo, a, None)?;
             if (x.z + self.arm.impedance(x.delta)).abs() <= 1e-7 * r {
                 return Ok(x);
             }
@@ -244,15 +384,15 @@ impl Network {
     // Partial derivative with respect to rad/s at fixed peak arm current.
     fn frequency_slope(&mut self, x: &Point) -> Result<Z> {
         let h = 1e-5 * (1. + x.delta);
-        let plus = self.solve(x, x.a, x.delta + h, None)?;
-        let minus = self.solve(x, x.a, x.delta - h, None)?;
+        let plus = self.solve(x.clone(), x.a, x.delta + h, None)?;
+        let minus = self.solve(x.clone(), x.a, x.delta - h, None)?;
         Ok((plus.z - minus.z) * (0.5 / (h * self.arm.ws)) + Z::new(0., self.arm.slope(x.delta)))
     }
 
     fn check_crossing(&mut self, x: &Point) -> Result<()> {
         let h = 1e-4 * x.a;
-        let upper = self.solve(x, x.a + h, x.delta, None)?;
-        let lower = self.solve(x, x.a - h, x.delta, None)?;
+        let upper = self.solve(x.clone(), x.a + h, x.delta, None)?;
+        let lower = self.solve(x.clone(), x.a - h, x.delta, None)?;
         let da = (upper.z - lower.z) * (0.5 / h);
         let dw = self.frequency_slope(x)?;
         let det = da.re * dw.im - da.im * dw.re;
@@ -296,6 +436,9 @@ impl Network {
                 return root.ok_or_else(|| error(format!("resonator SF={sf:e}, 0 crossings")));
             }
             let a = (low.a * step.exp()).min(end);
+            if a <= low.a {
+                return Err(error("resonator amplitude step stalled"));
+            }
             let pair = self
                 .tuned(&low, (low.a * a).sqrt(), None)
                 .and_then(|mid| self.tuned(&mid, a, None).map(|high| (mid, high)));
@@ -445,8 +588,17 @@ impl Lift {
             zs: (l / c).sqrt(),
             ws: 1. / (l * c).sqrt(),
         };
-        if !(r > 0. && arm.ws > 0. && arm.zs > 0. && (r + arm.ws + arm.zs).is_finite()) {
+        if !(l > 0.
+            && c > 0.
+            && r > 0.
+            && arm.ws > 0.
+            && arm.zs > 0.
+            && (r + arm.ws + arm.zs).is_finite())
+        {
             return Err(error("--resonator requires positive finite L,R,C"));
+        }
+        if arm.zs / r <= 0.5 {
+            return Err(error("resonator arm is critically damped or overdamped"));
         }
         let dim = core.init.len();
         let mut occupied = vec![false; dim];
@@ -565,12 +717,12 @@ impl Circuit {
         pins: [[Node; 2]; 3],
         report: bool,
     ) -> Result<ResonatorPoint> {
-        let (lift, arm, nodes) = Lift::bind(self, open, [options.probe.0, options.probe.1], pins)?;
-        let (mut network, dc) = Network::new(open, nodes, arm, options.harmonics)?;
         let (lo, hi) = options.frequency_band_hz;
         if !(lo > 0. && hi > lo && hi.is_finite()) {
             return Err(error("invalid resonator frequency band"));
         }
+        let (lift, arm, nodes) = Lift::bind(self, open, [options.probe.0, options.probe.1], pins)?;
+        let (mut network, dc) = Network::new(open, nodes, arm, options.harmonics)?;
         let z0 = network.small_signal(&dc)?;
         let sf = -z0.re / arm.r;
         if !(sf > 1. && sf.is_finite()) {
@@ -640,4 +792,29 @@ impl Circuit {
         };
         Ok(ResonatorPoint { orbit, report })
     }
+}
+
+#[test]
+fn invalid_tuning_and_no_representable_current_step() -> Result<()> {
+    let mut b = crate::CircuitBuilder::new();
+    let p = b.node("p");
+    b.resistor(p, GROUND, 10.);
+    let arm = Arm {
+        l: 1.,
+        r: 1.,
+        zs: 10.,
+        ws: 10.,
+    };
+    let (mut net, mut lo) = Network::new(&b.build()?, [p, GROUND], arm, 1)?;
+    for d in [f64::NAN, f64::INFINITY, -1., f64::MAX] {
+        assert!(net.set_frequency(d).is_err());
+    }
+    lo.a = 1.;
+    lo.z.re = -2.;
+    let mut hi = lo.clone();
+    hi.a = lo.a.next_up();
+    hi.z.re = 0.;
+    let err = net.root(lo, hi).err().expect("adjacent current levels");
+    assert!(err.to_string().contains("bracket stalled"));
+    Ok(())
 }

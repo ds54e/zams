@@ -75,6 +75,11 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
             write_config(out, &config, format)
         }
         None if report && flags.contains_key("--connect") => {
+            // A map-only report also accepts a hierarchical scope. Its spelling
+            // goes straight into an unquoted table field without SV inspection.
+            if let Some(top) = flags.get("--top") {
+                views::instance_path(top).map_err(|e| format!("--top: {e}"))?;
+            }
             // A map alone remains inspectable without deck files. With a
             // netlist, use the same merged cards and node probes as a run.
             let map = if flags.contains_key("--netlist") {
@@ -92,6 +97,7 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
                 let pins = map.udn_shapes.iter().map(|(name, &n)| (name.as_str(), n));
                 super::ports::infer(&flags, &includes, map.controller.as_ref(), pins)?;
             }
+            check_bindings(&map)?;
             let plan = boundary_table(&map);
             let summary = (map.extended_ie || !map.auto_ports.is_empty())
                 .then(|| plan.iter().filter(|pin| pin.automatic(&map)).count());
@@ -113,6 +119,52 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<()> {
         }
         _ => Err("--ie-report expects CONFIG or --connect MAP.json".into()),
     }
+}
+
+// Circuit binding normally checks these terminals against the deck. Catch
+// unambiguous errors in a dry run before emitting even the report header.
+fn check_bindings(map: &Map) -> Result<()> {
+    let mut loads = BTreeSet::new();
+    for pin in map.d2a.iter().chain(&map.a2d) {
+        if let Some((name, _, _)) = &pin.differential {
+            if name.trim().is_empty() {
+                return Err(format!("empty ref_node on {}", pin.name).into());
+            }
+        }
+        let load = pin.load();
+        for (bit, node) in pin.nodes.iter().enumerate() {
+            let [dd, ss] = pin.electrical.rails_for(bit);
+            if !matches!(pin.electrical.supply, Some(Supply::Volts(_))) && dd == ss {
+                return Err(format!("supply rails must be distinct on {}", pin.name).into());
+            }
+            // Multiple receivers may share a node, but only one pin owns
+            // its load. Leave resolution of aliases to the deck.
+            if (load.cap.is_some() || load.up.is_some() || load.down.is_some())
+                && !loads.insert((pin.island(), node))
+            {
+                return Err(format!("duplicate map load owner for pad {node:?}").into());
+            }
+        }
+    }
+    for drive in &map.d2a_real {
+        if drive
+            .return_node
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(format!("empty return on {}", drive.node).into());
+        }
+    }
+    for sense in &map.a2d_real {
+        if sense
+            .reference
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(format!("empty ref_node on {}", sense.port).into());
+        }
+    }
+    Ok(())
 }
 
 // Emit each field once for both formats. Only identifiers and enum values

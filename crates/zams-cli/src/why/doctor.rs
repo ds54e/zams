@@ -5,23 +5,66 @@ use crate::{
     outcome::{self, Located},
     quoted as q,
 };
-use std::io::Write;
+use std::{io::Write, path::Path};
 use zams_solve::{Circuit, Residual, RowId};
+
+// The loader opens each image to hash it. Reject non-regular inputs before
+// that open can wait for a FIFO writer, and keep the path on read errors.
+// The normal loader still verifies receipts and probes each descriptor.
+fn check_libraries(args: &[String]) -> Result<()> {
+    for pair in args.windows(2).filter(|pair| pair[0] == "--osdi") {
+        let value = &pair[1];
+        if value.starts_with("--") || crate::osdi_paths(value).any(str::is_empty) {
+            // Leave malformed operands to the option parser.
+            return Ok(());
+        }
+        for file in crate::osdi_paths(value) {
+            crate::source_text::open_input_file(Path::new(file))
+                .map_err(|e| outcome::input(format!("OSDI library {e}")))?;
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn run(mut args: Vec<String>) -> Result<()> {
     args.push("--live".into());
     let mut report = Report::default();
     report.enabled = true;
     report.doctor = true;
-    let result = super::execute(args, &mut report);
+    let result = check_libraries(&args).and_then(|()| super::execute(args, &mut report));
     outcome::field("converged", result.is_ok().to_string());
     if !outcome::json() && result.is_ok() {
         writeln!(outcome::stdout(), "Solve converged.")?;
     }
     result.map_err(|e| {
-        if e.to_string().contains("osdi[") {
-            return outcome::classify(e.as_ref())
-                .error("Native device solve failed. See the located diagnostics.");
+        if outcome::classify(e.as_ref()) != crate::Exit::Exec {
+            return e;
+        }
+        // Live replay enters the execution phase before model binding.
+        // Preserve loader diagnostics even for paths containing "osdi[".
+        let message = e.to_string();
+        let cause = message
+            .strip_prefix("DC solve at ")
+            .and_then(|s| s.split_once(": "))
+            .map_or(message.as_str(), |(_, cause)| cause);
+        if e.is::<crate::native::LoadError>()
+            || e.is::<std::io::Error>() && cause.contains(".osdi: ")
+            || cause.starts_with("osdi_probe_failed ")
+            || cause.starts_with("OSDI library ")
+            || cause.starts_with("cannot verify OSDI ")
+            || cause.starts_with("cannot verify SHA-256 for ")
+            || cause.starts_with("OSDI SHA-256 mismatch for ")
+            || cause.starts_with("PDK SHA-256 mismatch for ")
+            || cause.starts_with("MODEL_UNAVAILABLE: ")
+            || cause.contains(": duplicate .model ")
+        {
+            return outcome::input(e);
+        }
+        if message.split("osdi[").skip(1).any(|s| {
+            s.split_once("].")
+                .is_some_and(|(index, _)| index.parse::<usize>().is_ok())
+        }) {
+            return outcome::execution("Native device solve failed. See the located diagnostics.");
         }
         e
     })
@@ -94,28 +137,29 @@ pub(super) fn publish(deck: &LoadedDeck, c: Option<&Circuit>, err: Option<String
     let t = trace.time;
     let tran = deck.tran.is_some();
     let samples = c
-        .filter(|_| err.is_some())
+        .filter(|_| !trace.residuals.is_empty())
         .map(|c| inventory::sample(&parts, c, &trace.x, t, tran))
         .unwrap_or_default();
     let mut suspects = vec![];
     for (rank, r) in trace.residuals.iter().enumerate() {
         let mut devices = vec![];
-        for (i, p) in parts.iter().enumerate() {
-            let pin = match &r.row {
-                RowId::Node(node) => p.pins.iter().position(|v| v == node),
-                RowId::Branch(name) => (name == p.name).then_some(0),
-                RowId::OsdiInternal { instance, .. } => (p.osdi() == Some(*instance)).then_some(0),
-                RowId::Storage(_) => None,
+        for (i, (p, sample)) in parts.iter().zip(&samples).enumerate() {
+            let current = match &r.row {
+                RowId::Node(node) => {
+                    let Some(pin) = p.pins.iter().position(|v| v == node) else {
+                        continue;
+                    };
+                    sample.node_current(p, pin)
+                }
+                RowId::Branch(name) if name == p.name => sample.currents.first().copied(),
+                RowId::OsdiInternal { instance, .. } if p.osdi() == Some(*instance) => {
+                    sample.currents.first().copied()
+                }
+                _ => continue,
             };
-            if let Some(j) = pin {
-                let current = samples[i]
-                    .currents
-                    .get(j)
-                    .copied()
-                    .filter(|v| v.is_finite());
-                devices.push((i, current));
-            }
+            devices.push((i, current.filter(|v| v.is_finite())));
         }
+        // Stable ties retain elaboration order, including unknown currents.
         devices.sort_by(|a, b| b.1.unwrap_or(0.).abs().total_cmp(&a.1.unwrap_or(0.).abs()));
         let devices = devices
             .into_iter()
@@ -154,7 +198,11 @@ pub(super) fn publish(deck: &LoadedDeck, c: Option<&Circuit>, err: Option<String
         ]
         .iter()
         .filter_map(|s| message.split_once(s))
-        .flat_map(|(_, tail)| tail.split(';').next().unwrap().split(", "))
+        .flat_map(|(_, tail)| {
+            tail.split_once(';')
+                .map_or(tail, |(nodes, _)| nodes)
+                .split(", ")
+        })
         .collect::<Vec<_>>();
         for (i, p) in parts.iter().enumerate() {
             if message.contains(&format!(": {}:", p.name))

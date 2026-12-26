@@ -1,6 +1,7 @@
 use super::*;
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::num::NonZeroU128;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zams_cli::{quote_json, JSON_V1_PREFIX};
 
@@ -91,6 +92,7 @@ pub struct Report {
     rows: Vec<Row>,
     comparisons: Vec<Row>,
     timings: Vec<Timing>,
+    timing_error: Option<String>,
     warmup: usize,
     repeats: usize,
     pub vacask_absent: bool,
@@ -162,7 +164,7 @@ impl Provenance {
 struct Timing {
     name: String,
     reference: String,
-    runs: Vec<[u128; 2]>,
+    runs: Vec<[NonZeroU128; 2]>,
     zams_ns: f64,
     reference_ns: f64,
     speedup: f64,
@@ -220,6 +222,40 @@ fn gate(ok: bool) -> &'static str {
 }
 
 impl Report {
+    // Validate every round (including warmups) and the final publication. Rows
+    // can also be recorded directly, outside measure's repeatability checks.
+    fn validate(&self) -> Result<()> {
+        if let Some(error) = &self.timing_error {
+            return Err(error.clone().into());
+        }
+        for row in self.rows.iter().chain(&self.comparisons) {
+            let mut keys = std::collections::BTreeSet::from([
+                "group",
+                "name",
+                "state",
+                "input_sha256",
+                "phase_counters",
+            ]);
+            for &(key, value) in &row.metrics {
+                if !keys.insert(key) {
+                    return Err(format!("duplicate metric {key} for {}", row.display_name()).into());
+                }
+                if !value.is_finite()
+                    || matches!(key, "max_error_v" | "vacask_max_error_v")
+                        && !(value * 1e3).is_finite()
+                {
+                    return Err(format!("non-finite {key} for {}", row.display_name()).into());
+                }
+                if matches!(key, "points" | "runs")
+                    && (value.fract() != 0. || !(0.0..usize::MAX as f64 + 1.).contains(&value))
+                {
+                    return Err(format!("invalid {key} count for {}", row.display_name()).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn record(&mut self, mut row: Row, result: Result<()>) {
         if let Err(e) = result {
             row.state = State::Fail;
@@ -269,11 +305,7 @@ impl Report {
                 ..Self::default()
             };
             run(&mut round)?;
-            for row in round.rows.iter().chain(&round.comparisons) {
-                if let Some((key, _)) = row.metrics.iter().find(|(_, value)| !value.is_finite()) {
-                    return Err(format!("non-finite {key} for {}", row.display_name()).into());
-                }
-            }
+            round.validate()?;
             if i > 0
                 && (round.rows != previous.rows
                     || round.comparisons != previous.comparisons
@@ -295,9 +327,6 @@ impl Report {
                         i + 1
                     )
                     .into());
-                }
-                if t.runs.last().unwrap().contains(&0) {
-                    return Err(format!("zero timing for {} vs {}", t.name, t.reference).into());
                 }
                 if i < warmup {
                     t.runs.clear();
@@ -332,6 +361,12 @@ impl Report {
     }
 
     pub fn time(&mut self, name: &str, reference: &str, ns: u128, other: u128) {
+        // A bad pair must fail the round even if another sample takes its place.
+        let [Some(ns), Some(other)] = [ns, other].map(NonZeroU128::new) else {
+            self.timing_error
+                .get_or_insert_with(|| format!("zero timing for {name} vs {reference}"));
+            return;
+        };
         let timing = match self
             .timings
             .iter_mut()
@@ -352,7 +387,7 @@ impl Report {
             return;
         }
         let median = |column: usize| {
-            let mut values: Vec<_> = timing.runs.iter().map(|pair| pair[column]).collect();
+            let mut values: Vec<_> = timing.runs.iter().map(|pair| pair[column].get()).collect();
             values.sort_unstable();
             let n = values.len();
             (values[(n - 1) / 2] as f64 + values[n / 2] as f64) / 2.
@@ -444,7 +479,7 @@ impl Report {
             for (name, t) in cases.into_iter().filter(|(_, t)| !meets(t.speedup)) {
                 write!(below, "| `{name}` |").unwrap();
                 for &[a, b] in &t.runs {
-                    write!(below, " {:.6}× |", b as f64 / a as f64).unwrap();
+                    write!(below, " {:.6}× |", b.get() as f64 / a.get() as f64).unwrap();
                 }
                 writeln!(
                     below,
@@ -459,7 +494,18 @@ impl Report {
         (all, summary, below)
     }
 
-    fn render(&self, faults: usize, provenance: &Provenance) -> (String, String) {
+    fn render(&self, faults: usize, provenance: &Provenance) -> Result<(String, String)> {
+        self.validate()?;
+        for t in &self.timings {
+            if t.runs.is_empty()
+                || (self.repeats != 0 && t.runs.len() != self.repeats)
+                || [t.zams_ns, t.reference_ns, t.speedup]
+                    .iter()
+                    .any(|&v| !v.is_finite() || v <= 0.)
+            {
+                return Err(format!("invalid timing for {} vs {}", t.name, t.reference).into());
+            }
+        }
         let mut counts = Vec::new();
         let mut kits = String::new();
         let mut passed = 0;
@@ -478,7 +524,7 @@ impl Report {
         let mut engines = String::new();
         let mut projections = String::new();
         let mut failures = String::new();
-        let mut points = 0;
+        let mut points = 0usize;
         let mut compared = 0;
         let mut worst = 0f64;
         let mut worst_case = "—".to_owned();
@@ -517,7 +563,9 @@ impl Report {
                 }
                 "SG13G2" | "SKY130" => {
                     if let (Some(n), Some(err)) = (metric("points"), metric("max_error_v")) {
-                        points += n as usize;
+                        points = points
+                            .checked_add(n as usize)
+                            .ok_or("sample count overflow")?;
                         compared += 1;
                         if compared == 1 || err > worst {
                             worst = err;
@@ -525,7 +573,7 @@ impl Report {
                         }
                     }
                 }
-                _ => unreachable!(),
+                _ => return Err(format!("unknown benchmark group {:?}", row.group).into()),
             }
         }
         let [vac_pass, vac_fail, vac_skip] = Self::tally(&self.comparisons);
@@ -683,7 +731,7 @@ impl Report {
         );
         md.push('\n');
         writeln!(md, "<!-- sha256: {} -->", hash(&md)).unwrap();
-        (json, md)
+        Ok((json, md))
     }
 
     /// One record per status.json case. Timed rows include the corresponding
@@ -722,7 +770,7 @@ impl Report {
                 .unwrap();
                 for key in METRICS {
                     out.push(',');
-                    if let Some(value) = row.metric(key) {
+                    if let Some(value) = row.metric(key).filter(|v| v.is_finite()) {
                         write!(out, "{value}").unwrap();
                     }
                 }
@@ -757,7 +805,7 @@ impl Report {
     }
 
     pub fn publish(&self, out: &Path, faults: usize) -> Result<(String, String)> {
-        let (json, md) = self.render(faults, &Provenance::capture());
+        let (json, md) = self.render(faults, &Provenance::capture())?;
         let times = format!(
             "[\n  {}\n]\n",
             self.timings
@@ -825,7 +873,7 @@ mod tests {
     #[test]
     fn provenance_matches_in_json_and_markdown() -> Result<()> {
         let report = Report::measure(2, 4, |_| Ok(()))?;
-        let (data, md) = report.render(6, &test_provenance());
+        let (data, md) = report.render(6, &test_provenance()).unwrap();
         let parsed = json::parse(&data);
         let provenance = &parsed["provenance"];
         for (key, value) in [
@@ -850,7 +898,7 @@ mod tests {
     fn provenance_escapes_host_text_for_each_format() {
         let mut provenance = test_provenance();
         provenance.host_cpu = r#"CPU "A" | B"#.into();
-        let (data, md) = fixture().render(6, &provenance);
+        let (data, md) = fixture().render(6, &provenance).unwrap();
         assert!(data.contains(r#""host_cpu":"CPU \"A\" | B""#));
         assert!(md.contains(r#"| `host_cpu` | CPU "A" \| B |"#));
     }
@@ -928,7 +976,7 @@ mod tests {
         }
         let mut report = fixture();
         report.rows[8].phase_counters = Some(read());
-        let (data, _) = report.render(6, &test_provenance());
+        let (data, _) = report.render(6, &test_provenance()).unwrap();
         let doc = json::parse(&data);
         assert_eq!(doc["schema_version"].number(), 1.);
         assert_eq!(doc["schema"].number(), 1.);
@@ -954,7 +1002,7 @@ mod tests {
     #[test]
     fn json_and_markdown_agree_and_exclude_predictive_data() {
         let mut report = fixture();
-        let (data, md) = report.render(6, &test_provenance());
+        let (data, md) = report.render(6, &test_provenance()).unwrap();
         let parsed = json::parse(&data);
         assert_eq!(parsed["totals"]["pass"].number(), 67.);
         assert_eq!(parsed["counts"]["DC divider"]["skip"].number(), 1.);
@@ -983,7 +1031,7 @@ mod tests {
             json::parse(&report.timings[0].json())["speedup"].number(),
             107.
         );
-        let (same_data, timed) = report.render(6, &test_provenance());
+        let (same_data, timed) = report.render(6, &test_provenance()).unwrap();
         assert_eq!(same_data, data);
         assert!(timed.contains("107.000000× | pass |"));
     }
@@ -1047,6 +1095,141 @@ mod tests {
     }
 
     #[test]
+    fn invalid_timings_fail_before_publication() {
+        let out = env::temp_dir().join(format!("zams-invalid-report-{}", std::process::id()));
+        for [a, b] in [[0, 0], [1, 0], [0, 1]] {
+            let mut r = Report::default();
+            r.time("SKY130/bad", corpus::NG, a, b);
+            assert!(r.timings.is_empty());
+            r.time("SKY130/bad", corpus::NG, 1, 2);
+            assert!(r.publish(&out, 6).is_err());
+            assert!(!out.exists());
+        }
+        let warmup = Report::measure(1, 1, |r| {
+            r.time("test", corpus::NG, 0, 1);
+            r.time("test", corpus::NG, 1, 1);
+            Ok(())
+        });
+        assert!(warmup.err().unwrap().to_string().contains("zero timing"));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut r = Report::default();
+            r.time("SKY130/bad", corpus::NG, 1, 2);
+            r.timings[0].speedup = bad;
+            assert!(r.render(6, &test_provenance()).is_err());
+        }
+    }
+
+    #[test]
+    fn extreme_positive_timings_still_have_finite_speedups() -> Result<()> {
+        let r = Report::measure(0, 2, |r| {
+            r.time("SKY130/slow", corpus::NG, u128::MAX, 1);
+            r.time("SKY130/fast", corpus::NG, 1, u128::MAX);
+            Ok(())
+        })?;
+        let (_, md) = r.render(6, &test_provenance())?;
+        assert!(!md.contains("inf×") && !md.contains("NaN"));
+        for t in &r.timings {
+            let speedup = json::parse(&t.json())["speedup"].number();
+            assert!(speedup.is_finite() && speedup > 0.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_metrics_and_overflowing_totals_fail_cleanly() {
+        let invalid = |r: &Report| assert!(r.render(6, &test_provenance()).is_err());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut row = Row::new("SKY130", "bad");
+            row.metrics.push(("max_error_v", bad));
+            let mut r = Report::default();
+            r.record(row, Ok(()));
+            invalid(&r);
+            assert!(!r.csv().contains(&bad.to_string()));
+        }
+        for metrics in [
+            vec![("points", 1.5)],
+            vec![("points", -1.)],
+            vec![("points", f64::MAX)],
+            vec![("points", 1.), ("points", 2.)],
+            vec![("state", 1.)],
+            vec![("max_error_v", f64::MAX)],
+        ] {
+            let mut r = Report::default();
+            let mut row = Row::new("SG13G2", "bad");
+            row.metrics = metrics;
+            r.record(row, Ok(()));
+            invalid(&r);
+        }
+        let mut r = Report::default();
+        for name in ["a", "b"] {
+            let mut row = Row::new("SKY130", name);
+            let half_range = (1usize << (usize::BITS - 1)) as f64;
+            row.metrics
+                .extend([("points", half_range), ("max_error_v", 0.)]);
+            r.record(row, Ok(()));
+        }
+        invalid(&r);
+        let mut r = Report::default();
+        r.record(Row::new("unknown", "bad"), Ok(()));
+        invalid(&r);
+    }
+
+    #[test]
+    fn empty_suite_has_zero_totals_and_no_speedups() -> Result<()> {
+        let r = Report::measure(1, 2, |_| Ok(()))?;
+        let (data, md) = r.render(6, &test_provenance())?;
+        let doc = json::parse(&data);
+        assert!(matches!(doc["passed"], json::Json::False));
+        assert!(doc["cases"].array().is_empty() && r.timings.is_empty());
+        for key in ["pass", "fail", "skip"] {
+            assert_eq!(doc["totals"][key].number(), 0.);
+        }
+        assert!(md.contains("**FAIL** · 0 passed · 0 failed · 0 skipped"));
+        assert!(!md.contains("minimum") && !md.contains("NaN") && !md.contains("inf×"));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_rendering_preserves_case_order_and_timing_bytes() -> Result<()> {
+        let mut pairs = [[999, 1], [2, 20], [4, 10]].into_iter();
+        let report = Report::measure(1, 2, |r| {
+            let [a, b] = pairs.next().unwrap();
+            for name in ["zeta", "alpha"] {
+                let mut row = Row::new("SKY130", name);
+                row.metrics
+                    .extend([("points", 7.), ("max_error_v", 0.0001)]);
+                r.record(row, Ok(()));
+                r.time(&format!("SKY130/{name}"), corpus::NG, b, a);
+            }
+            Ok(())
+        })?;
+        let render = || {
+            let (data, md) = report.render(6, &test_provenance()).unwrap();
+            let times = report.timings.iter().map(Timing::json).collect::<Vec<_>>();
+            (data, md, times, report.csv())
+        };
+        let expected = render();
+        let (data, md, times, _) = &expected;
+        assert_eq!(
+            json::parse(data)["cases"].array()[0]["name"].string(),
+            "zeta"
+        );
+        assert!(md.find("| `zeta` |").unwrap() < md.find("| `alpha` |").unwrap());
+        assert!(md.contains("minimum 0.200000× on `zeta`"));
+        assert_eq!(
+            times[0],
+            r#"{"schema_version":1,"case":"SKY130/zeta","reference":"ngspice-47 KLU","zams_ns":15,"reference_ns":3,"speedup":0.2,"runs_ns":[[20,2],[10,4]]}"#
+        );
+        std::thread::scope(|s| {
+            let handles = (0..4).map(|_| s.spawn(render)).collect::<Vec<_>>();
+            for handle in handles {
+                assert_eq!(handle.join().unwrap(), expected);
+            }
+        });
+        Ok(())
+    }
+
+    #[test]
     fn deliberate_faults_and_nonconvergence_budget_are_gating() {
         let mut report = fixture();
         assert_eq!(self_check(), 6);
@@ -1061,7 +1244,11 @@ mod tests {
         report.rows[11].state = State::Pass;
         report.rows[8].state = State::Fail;
         assert!(!report.passed(6));
-        assert!(report.render(6, &test_provenance()).1.contains("**FAIL**"));
+        assert!(report
+            .render(6, &test_provenance())
+            .unwrap()
+            .1
+            .contains("**FAIL**"));
     }
 
     #[test]
@@ -1078,7 +1265,7 @@ mod tests {
         let mut skip = Row::new("bsim4_ecl.osdi", "SKY130/bandgap");
         skip.state = State::Skip;
         report.three_way(skip, Ok(()));
-        let (json, md) = report.render(6, &test_provenance());
+        let (json, md) = report.render(6, &test_provenance()).unwrap();
         let data = json::parse(&json);
         assert!(report.passed(6));
         report.vacask_absent = false;
@@ -1098,7 +1285,7 @@ mod tests {
             Err("/host/dir/dut.sim aborted".into()),
         );
         assert!(!report.passed(6));
-        let (json, md) = report.render(6, &test_provenance());
+        let (json, md) = report.render(6, &test_provenance()).unwrap();
         assert!(!json.contains("/host/") && !md.contains("/host/"));
         assert_eq!(
             json::parse(&json)["three_way"]["counts"]["fail"].number(),
@@ -1127,7 +1314,7 @@ mod tests {
         assert_eq!(t["zams_ns"].number(), 5.);
         assert_eq!(t["reference_ns"].number(), 600.);
         assert_eq!(t["speedup"].number(), 120.);
-        let (data, md) = report.render(6, &test_provenance());
+        let (data, md) = report.render(6, &test_provenance()).unwrap();
         assert_eq!(json::parse(&data)["mismatch"]["repeats"].number(), 3.);
         for text in [
             "## Promotion gates",
