@@ -1,7 +1,7 @@
 //! Elaborated element identity and terminal flows shared by ERC and the doctor.
 use crate::{
-    analysis::op::{model_polarity, DeviceIndex},
-    deck::LoadedDeck,
+    analysis::op::model_polarity,
+    deck::{osdi_instance, LoadedDeck},
     devices::{BehaviorKind, Extra},
     expr::Expr,
 };
@@ -81,11 +81,14 @@ impl Part<'_> {
 }
 
 pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
-    let mut counts = [0usize; 128];
+    let mut counts = BTreeMap::new();
     let mut models = c.into_iter().flat_map(Circuit::mos_models);
     let mut primitive = |kind: char| {
-        let index = counts[kind as usize];
-        counts[kind as usize] += 1;
+        // Voltage and current controlled switches share one stamp array.
+        let family = if kind == 'w' { 's' } else { kind };
+        let count = counts.entry(family).or_insert(0);
+        let index = *count;
+        *count += 1;
         let mos = if kind == 'm' {
             models.next().map(|m| Mos {
                 kind: m.kind,
@@ -98,6 +101,7 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
     };
     let mut probes = BTreeMap::new();
     let mut parts = vec![];
+    let mut native = 0;
     for e in deck.elements() {
         let (stamp, mos) = if deck.builtin_bsim4_instance(e) {
             // Share a four-terminal probe for identical expanded cards.
@@ -109,7 +113,11 @@ pub fn parts<'a>(deck: &'a LoadedDeck, c: Option<&Circuit>) -> Vec<Part<'a>> {
                 })
             });
             (Stamp::Bsim4(probe.clone()), Some(Mos::bsim4(deck, e)))
-        } else if let Some((_, Some(i))) = c.and_then(|c| DeviceIndex::get(deck, c, &e.name)) {
+        } else if c.is_some() && osdi_instance(deck, e) {
+            // Assembly order is authoritative. Probe aliases are for user
+            // lookups and can collide with another element's spelling.
+            let i = native;
+            native += 1;
             (Stamp::Osdi(i), None)
         } else {
             primitive(e.kind)
@@ -256,6 +264,19 @@ pub struct Sample {
     pub conductance: Option<f64>,
 }
 
+impl Sample {
+    pub fn node_current(&self, part: &Part, pin: usize) -> Option<f64> {
+        match (pin, part.pins.as_slice(), self.currents.as_slice()) {
+            // Both signs of a two-terminal stamp reach a shorted output.
+            (0, [p, n, ..], [a, b]) if p == n => Some(a + b),
+            // Report the channel terminal on a gate-source tie, just as
+            // drain precedes gate and source precedes bulk on other ties.
+            (1, [_, g, s, ..], [_, _, source, ..]) if part.kind == 'm' && g == s => Some(*source),
+            _ => self.currents.get(pin).copied(),
+        }
+    }
+}
+
 impl Bsim4Probe<'_> {
     fn sample(&self, pins: [f64; 4]) -> Option<Sample> {
         let probe = self
@@ -267,7 +288,7 @@ impl Bsim4Probe<'_> {
         let currents = probe.dc_residual(0., &pins).ok()?;
         let vds = pins[0] - pins[2];
         let conductance = if vds.abs() > 1e-12 {
-            Some((currents[0] / vds).abs())
+            Some((currents.first()? / vds).abs())
         } else {
             probe.jacobians(0., &pins).ok().map(|(g, _)| g.get(0, 0))
         };
@@ -318,9 +339,10 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                     };
                 }
                 Stamp::Bsim4(probe) => {
-                    return probe
-                        .sample(std::array::from_fn(|i| read(p.pins[i])))
-                        .unwrap_or_default();
+                    let [d, g, s, b] = p.pins.as_slice() else {
+                        return Sample::default();
+                    };
+                    return probe.sample([*d, *g, *s, *b].map(read)).unwrap_or_default();
                 }
             };
             match p.kind {
@@ -332,7 +354,10 @@ pub fn sample(parts: &[Part], c: &Circuit, x: &[f64], t: f64, tran: bool) -> Vec
                     }
                     .cloned()
                     .unwrap_or_default();
-                    let v = read(p.pins[0]) - read(p.pins[2]);
+                    let [d, _, s, ..] = p.pins.as_slice() else {
+                        return Sample::default();
+                    };
+                    let v = read(d) - read(s);
                     let conductance = if v.abs() > 1e-12 {
                         currents.first().map(|i| (i / v).abs())
                     } else if p.kind == 'm' {
