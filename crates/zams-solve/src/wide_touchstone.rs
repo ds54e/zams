@@ -1,11 +1,18 @@
-//! Touchstone 2.0 networks with real, positive port references. Matrices are
+//! Touchstone 1.x and 2.0 networks with real, positive port references. Matrices are
 //! row-major. Only frequencies run in parallel, with every reduction in index order.
 //! [`parse_touchstone`] converts to S before [`audit_passivity`] or interpolation.
+//! [`Touchstone::format_certified`] exports passive reciprocal samples.
 //! Projection is opt-in. The audit covers the sampled grid, and the convexity
 //! guarantee applies to linear interpolation in S at fixed references.
 use crate::{complex::ComplexSum, error, BranchPool, Complex64 as C, Result};
 
 pub const MAX_WIDE_PORTS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchstoneVersion {
+    V1,
+    V2,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Parameter {
@@ -82,6 +89,74 @@ impl Touchstone {
 
     pub fn samples(&self) -> &[Sample] {
         &self.samples
+    }
+
+    /// Full S RI in Hz, with at most four pairs per line. Require sampled
+    /// gain ≤ 1 + 1e-12 and absolute reciprocity error ≤ 1e-12 before export.
+    /// Use v2 for distinct port impedances. V1 needs the .sNp count on read.
+    pub fn format_certified(&self, version: TouchstoneVersion, workers: usize) -> Result<String> {
+        use std::fmt::Write;
+        const TOL: f64 = 1e-12;
+        let n = self.ports();
+        let v2 = version == TouchstoneVersion::V2;
+        let Some(&z0) = self.references.first() else {
+            return Err(error("missing reference impedance"));
+        };
+        let mixed = self.references.iter().any(|&r| r != z0);
+        if self.samples.is_empty() || (mixed && !v2) {
+            return Err(error("empty network or mixed references in v1"));
+        }
+        let failed = |_| error("Touchstone formatting failed");
+        let mut text = String::new();
+        if v2 {
+            text.push_str("[Version] 2.0\n");
+        }
+        writeln!(text, "# Hz S RI R {z0:e}").map_err(failed)?;
+        if v2 {
+            writeln!(text, "[Number of Ports] {n}").map_err(failed)?;
+            if n == 2 {
+                text.push_str("[Two-Port Data Order] 21_12\n");
+            }
+            writeln!(text, "[Number of Frequencies] {}", self.samples.len()).map_err(failed)?;
+            if mixed {
+                text.push_str("[Reference]");
+                for r in &self.references {
+                    write!(text, " {r:e}").map_err(failed)?;
+                }
+                text.push('\n');
+            }
+            text.push_str("[Network Data]\n");
+        }
+        let points = BranchPool::map_sweep(
+            self.samples.len(),
+            workers,
+            || Ok(()),
+            |_, i| {
+                let Sample { freq_hz, s } = &self.samples[i];
+                check_frequency(*freq_hz, &self.samples[..i])?;
+                check_matrix(s, &self.references)?;
+                if max_skew(s, n) > TOL || gram_margin(s, n, 1. + TOL).is_none() {
+                    return Err(error(format!(
+                        "uncertified Touchstone sample at {freq_hz} Hz"
+                    )));
+                }
+                let mut point = format!("{freq_hz:e}");
+                let width = if n == 2 { 4 } else { n };
+                for k in 0..s.len() {
+                    let z = s[if n == 2 { [0, 2, 1, 3][k] } else { k }];
+                    write!(point, " {:e} {:e}", z.re, z.im).map_err(failed)?;
+                    if k % width == width - 1 || k % width % 4 == 3 {
+                        point.push('\n');
+                    }
+                }
+                Ok(point)
+            },
+        )?;
+        text.extend(points);
+        if v2 {
+            text.push_str("[End]\n");
+        }
+        Ok(text)
     }
 
     /// Resample a strictly increasing in-band grid. Each interpolant lies in
@@ -164,9 +239,10 @@ fn count(value: &str) -> Result<usize> {
         .ok_or_else(|| error("expected a positive count"))
 }
 
-/// Read S, Y (siemens) or Z (ohms) as power-wave S. Optionally check the
-/// port count from the filename. Require explicit options, port and frequency
-/// counts, network data and end marker. The matrix format defaults to Full.
+/// Read explicit options and full S matrices from v1 using the .sNp port
+/// count. For v2, also allow Y (siemens) or Z (ohms) and optional filename
+/// validation. Require port and frequency counts, network data and end marker.
+/// The following header rules apply only to v2. Matrix format defaults to Full.
 /// Two-port files must specify `[Two-Port Data Order]` as `12_21` or `21_12`.
 /// All other port counts forbid this header.
 pub fn parse_touchstone(text: &str, expected_ports: Option<usize>) -> Result<Touchstone> {
@@ -179,11 +255,16 @@ pub fn parse_touchstone(text: &str, expected_ports: Option<usize>) -> Result<Tou
             .next()
             .ok_or_else(|| error("unexpected end of Touchstone input"))
     };
-    let (version, value) = header(next()?)?;
-    if version != "VERSION" || value != "2.0" {
-        return Err(error("expected Touchstone [Version] 2.0"));
+    let mut options = next()?;
+    let legacy = options.starts_with('#');
+    if !legacy {
+        let (version, value) = header(options)?;
+        if version != "VERSION" || value != "2.0" {
+            return Err(error("expected Touchstone [Version] 2.0"));
+        }
+        options = next()?;
     }
-    let options = next()?.to_ascii_uppercase();
+    let options = options.to_ascii_uppercase();
     let options: Vec<_> = options.split_whitespace().collect();
     let ["#", unit, kind, format, "R", z] = options[..] else {
         return Err(error("expected # unit parameter format R impedance"));
@@ -202,13 +283,27 @@ pub fn parse_touchstone(text: &str, expected_ports: Option<usize>) -> Result<Tou
         "Z" => Parameter::Z,
         _ => return Err(error("expected S, Y or Z")),
     };
-    let (key, value) = header(next()?)?;
-    let n = count(value)?;
-    if key != "NUMBER OF PORTS" || n > MAX_WIDE_PORTS || expected_ports.is_some_and(|p| p != n) {
+    let n = if legacy {
+        if from != Parameter::S {
+            return Err(error("expected S parameters in Touchstone v1"));
+        }
+        expected_ports.ok_or_else(|| error("missing .sNp port count"))?
+    } else {
+        let (key, value) = header(next()?)?;
+        if key != "NUMBER OF PORTS" {
+            return Err(error("missing [Number of Ports]"));
+        }
+        count(value)?
+    };
+    if !(1..=MAX_WIDE_PORTS).contains(&n) || expected_ports.is_some_and(|p| p != n) {
         return Err(error("invalid or inconsistent Touchstone port count"));
     }
     let (mut frequencies, mut references, mut matrix, mut order) = (None, None, None, None);
     loop {
+        if legacy {
+            order = Some(n == 2);
+            break;
+        }
         let (key, value) = header(next()?)?;
         let upper = value.to_ascii_uppercase();
         match key.as_str() {
@@ -251,9 +346,16 @@ pub fn parse_touchstone(text: &str, expected_ports: Option<usize>) -> Result<Tou
     let matrix = matrix.as_deref().unwrap_or("FULL");
     // Never allocate based on the untrusted declared frequency count.
     let mut samples = Vec::new();
-    for _ in 0..frequencies.ok_or_else(|| error("missing [Number of Frequencies]"))? {
-        let mut words = next()?.split_whitespace();
-        let freq_hz = number(words.next().unwrap())? * scale;
+    if !legacy && frequencies.is_none() {
+        return Err(error("missing [Number of Frequencies]"));
+    }
+    while frequencies != Some(samples.len()) {
+        let line = match next() {
+            Err(_) if legacy && !samples.is_empty() => break,
+            line => line?,
+        };
+        let mut words = line.split_whitespace();
+        let freq_hz = number(words.next().ok_or_else(|| error("missing frequency"))?)? * scale;
         check_frequency(freq_hz, &samples)?;
         let mut s = vec![C::default(); n * n];
         for i in 0..n {
@@ -301,7 +403,7 @@ pub fn parse_touchstone(text: &str, expected_ports: Option<usize>) -> Result<Tou
         }
         samples.push(Sample { freq_hz, s });
     }
-    if !next()?.eq_ignore_ascii_case("[End]") || lines.next().is_some() {
+    if !legacy && (!next()?.eq_ignore_ascii_case("[End]") || lines.next().is_some()) {
         return Err(error("expected final [End] after declared frequencies"));
     }
     Ok(Touchstone {
@@ -381,7 +483,8 @@ pub fn convert(a: &[C], from: Parameter, to: Parameter, references: &[f64]) -> R
             scale = scale.max(row[j].abs());
         }
     }
-    // Apply each elimination step to all right hand sides as we factor.
+    // Skip only exact zeros on both passes. A fixed bandwidth then needs
+    // quadratic work including all right hand sides, even when S is dense.
     for k in 0..n {
         let p = (k..n)
             .max_by(|&i, &j| rows[i][k].abs().total_cmp(&rows[j][k].abs()))
@@ -392,6 +495,9 @@ pub fn convert(a: &[C], from: Parameter, to: Parameter, references: &[f64]) -> R
             return Err(error("singular or ill-conditioned Touchstone conversion"));
         }
         for row in below {
+            if row[k] == C::default() {
+                continue;
+            }
             let m = row[k] / pivot[k];
             for (x, &y) in row[k + 1..].iter_mut().zip(&pivot[k + 1..]) {
                 *x -= m * y;
@@ -408,6 +514,9 @@ pub fn convert(a: &[C], from: Parameter, to: Parameter, references: &[f64]) -> R
         }
         for row in above {
             let m = row[k];
+            if m == C::default() {
+                continue;
+            }
             for (x, &y) in row[n..].iter_mut().zip(&*solution) {
                 *x -= m * y;
             }
@@ -564,6 +673,52 @@ fn max_sigma(modes: &[Mode]) -> f64 {
     modes.iter().fold(0_f64, |m, x| m.max(x.sigma))
 }
 
+fn max_skew(s: &[C], n: usize) -> f64 {
+    s.iter()
+        .enumerate()
+        .fold(0_f64, |m, (k, &z)| m.max((z - s[k % n * n + k / n]).abs()))
+}
+
+// Smallest Cholesky pivot of bound² I - SᴴS, or None for a failed bound.
+// Accumulate the diagonal shift with the products to retain near-unit losses.
+fn gram_margin(s: &[C], n: usize, bound: f64) -> Option<f64> {
+    let mut l = vec![C::default(); n * n];
+    let mut min = f64::INFINITY;
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = ComplexSum::default();
+            if i == j {
+                sum.add_product(C::new(bound, 0.), C::new(-bound, 0.));
+            }
+            for row in s.chunks_exact(n) {
+                sum.add_product(row[i].conj(), row[j]);
+            }
+            for k in 0..j {
+                sum.add_product(l[i * n + k], l[j * n + k].conj());
+            }
+            let z = sum.value() * -1.;
+            if !z.is_finite() {
+                return None;
+            }
+            if i == j {
+                if z.re < 0. {
+                    return None;
+                }
+                min = min.min(z.re);
+                l[i * n + j].re = z.re.sqrt();
+            } else if z != C::default() {
+                // A zero pivot requires a zero residual column.
+                let d = l[j * n + j].re;
+                if d == 0. {
+                    return None;
+                }
+                l[i * n + j] = C::new(z.re / d, z.im / d);
+            }
+        }
+    }
+    Some(min)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SprimTouchstoneCertificate {
     /// Largest absolute entry of S - Sᵀ over all samples.
@@ -589,12 +744,7 @@ pub fn certify_sprim_touchstone(
         check_frequency(sample.freq_hz, &data.samples[..index])?;
         let s = &sample.s;
         check_matrix(s, &data.references)?;
-        for i in 1..n {
-            for j in 0..i {
-                let skew = (s[i * n + j] - s[j * n + i]).abs();
-                cert.max_reciprocity_defect = cert.max_reciprocity_defect.max(skew);
-            }
-        }
+        cert.max_reciprocity_defect = cert.max_reciprocity_defect.max(max_skew(s, n));
         if cert.max_reciprocity_defect > tol {
             return Err(error(format!(
                 "reciprocity defect {} exceeds {tol} at {} Hz",
@@ -764,6 +914,126 @@ pub fn enforce_passivity(
 #[cfg(test)]
 mod tests {
     use super::{Parameter::*, *};
+    use TouchstoneVersion::{V1, V2};
+
+    #[test]
+    fn coupled_s128p_sprim_through_28_ghz() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::{linear::Matrix, sprim_rlc::Rlc};
+        const N: usize = 128;
+        // Two mutually coupled series sections per line, loaded by R || C.
+        // Equal section currents allow SPRIM to remove the midpoint states.
+        let (mut g, mut c) = (Matrix::new(3 * N), Matrix::new(3 * N));
+        let (mut l, mut e) = (Matrix::new(2 * N), Matrix::new(2 * N));
+        let mut b = vec![vec![0.; 3 * N]; N];
+        for (i, port) in b.iter_mut().enumerate() {
+            port[i] = 1.;
+            let load = 2 * N + i;
+            g.add(load, load, 1. / (40. + (i % 16) as f64));
+            c.add(load, load, 50e-15);
+            for j in [i, i + N] {
+                e.add(j, j, 1.);
+                e.add(j, j + N, -1.);
+                l.add(j, j, 60e-12);
+                if i > 0 {
+                    l.add(j, j - 1, 9e-12);
+                    l.add(j - 1, j, 9e-12);
+                }
+            }
+        }
+        let full = Rlc::new(g, c, l, e, b)?;
+        let hz: [_; 8] = std::array::from_fn(|i| i as f64 * 4e9);
+        let reference = full.sweep(&hz.map(|f| f * std::f64::consts::TAU))?;
+        let bits = |net: &Touchstone| {
+            net.samples
+                .iter()
+                .flat_map(|p| &p.s)
+                .map(|z| (z.re.to_bits(), z.im.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let mut baseline = None;
+        for workers in [1, 4, 8] {
+            let model = full.reduce(&[(0., 1)], 1e-11, workers)?;
+            assert!(model.reduced().states() < full.states());
+            let net = export_sprim_touchstone(&model, &hz, 50.)?;
+            let files = [
+                net.format_certified(V1, workers)?,
+                net.format_certified(V2, workers)?,
+            ];
+            let raw = bits(&net);
+            if let Some(expected) = &baseline {
+                assert!(&(raw, files) == expected, "diverged at {workers} workers");
+                continue;
+            }
+            assert_eq!(net.ports(), N);
+            assert_eq!(net.samples.len(), hz.len());
+            assert!(net.samples[7].s[126 * N + 127].abs() > 0.01);
+            let cert = certify_sprim_touchstone(&net, 1e-12)?;
+            assert!(cert.max_sigma < 1. && cert.max_reciprocity_defect < 1e-12);
+            let mut worst = 0_f64;
+            for (p, z) in net.samples.iter().zip(&reference) {
+                assert_eq!(p.s.len(), N * N);
+                assert!(gram_margin(&p.s, N, 1.).is_some_and(|d| d > 0.));
+                let target = convert(z, Z, S, net.references())?;
+                for (&a, b) in p.s.iter().zip(target) {
+                    worst = worst.max((a - b).abs());
+                }
+            }
+            eprintln!("{cert:?}, peak S error vs full MNA {worst:e}");
+            assert!(worst < 1e-12);
+            for file in &files {
+                assert!(parse_touchstone(file, Some(N - 1)).is_err());
+                let parsed = parse_touchstone(file, Some(N))?;
+                assert!(parsed == net && bits(&parsed) == raw);
+            }
+            baseline = Some((raw, files));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_invalid_s128p_and_coherent_gain() {
+        let mut net = Touchstone {
+            references: vec![50.; 128],
+            samples: vec![Sample {
+                freq_hz: 28e9,
+                s: vec![C::new(0., (1. + 2e-12) / 128.); 128 * 128],
+            }],
+        };
+        let reject = |net: &Touchstone| {
+            assert!(net.format_certified(V1, 1).is_err());
+            assert!(certify_sprim_touchstone(net, 1e-12).is_err());
+        };
+        reject(&net);
+        net.samples[0].s.fill(C::default());
+        for x in [2e-12, f64::NAN, f64::INFINITY] {
+            net.samples[0].s[127 * 128].im = x;
+            reject(&net);
+        }
+        net.samples[0].s[127 * 128].im = 0.;
+        for r in [0., -1., f64::NAN] {
+            net.references.fill(r);
+            reject(&net);
+        }
+        net.references.fill(50.);
+        net.samples[0].s.pop();
+        reject(&net);
+    }
+
+    #[test]
+    fn legacy_order_and_mixed_references() -> Result<()> {
+        let text = "# Hz S RI R 50\n1 0 0 1 0 0 0 0 0";
+        assert!(parse_touchstone(text, None).is_err());
+        let mut net = parse_touchstone(text, Some(2))?;
+        assert_eq!(net.samples[0].s[2].re, 1.);
+        net.samples[0].s[1].re = 1. + 5e-13;
+        let file = net.format_certified(V1, 1)?;
+        assert_eq!(parse_touchstone(&file, Some(2))?, net);
+        net.references[1] = 75.;
+        assert!(net.format_certified(V1, 1).is_err());
+        let file = net.format_certified(V2, 1)?;
+        assert_eq!(parse_touchstone(&file, None)?, net);
+        Ok(())
+    }
 
     fn two_port(s: [C; 4]) -> Result<Touchstone> {
         use std::fmt::Write;
