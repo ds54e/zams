@@ -669,8 +669,8 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         probes: Vec::new(),
     };
     let values_only = flags.contains_key("--values");
-    if flags.contains_key("--source") && req.analysis != "noise" {
-        return Err("--source requires --analysis noise for design sensitivity".into());
+    if flags.contains_key("--source") && !matches!(req.analysis, "ac" | "noise") {
+        return Err("--source requires --analysis ac or noise for design sensitivity".into());
     }
     if flags.contains_key("--start") && matches!(req.analysis, "dc" | "tran") {
         return Err(

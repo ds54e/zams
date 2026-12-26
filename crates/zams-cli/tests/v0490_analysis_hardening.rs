@@ -292,6 +292,28 @@ fn missing_readouts_and_degenerate_transfers() {
 }
 
 #[test]
+fn design_ac_accepts_an_explicit_source() {
+    let circuit = format!(".param r=1k\n{}", DIVIDER.replacen("1k", "{r}", 1));
+    let f = deck(&circuit, "");
+    let args = [
+        "sens",
+        "test.sp",
+        "--design",
+        "r",
+        "--probe",
+        "v(out)",
+        "--analysis",
+        "ac",
+        "--source",
+        "Vin",
+        "--start",
+        "1meg",
+    ];
+    let report = parse(&f.run(&args, 0));
+    assert_eq!(report["payload"]["values"].at(0), 0.5);
+}
+
+#[test]
 fn design_noise_checks_source_for_adjoint_and_values() {
     let circuit = format!(".param r=1k\n{}", RC.replace("1k", "{r}"));
     let f = deck(&circuit, "");
