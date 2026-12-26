@@ -17,6 +17,7 @@ pub(crate) mod ordering;
 mod panel;
 mod solve_plan;
 mod triplets;
+pub mod woodbury_telemetry;
 pub use helix::HelixLu;
 pub(crate) use helix::{storage_slots, FactorShape, JacobianChanges, PackedPlan, Symbolic};
 pub use ordering::{NdBlock, NdEliminationSummary};

@@ -31,6 +31,7 @@ mod complex;
 mod waveform;
 pub use complex::Complex64;
 pub use waveform::AnalyticWaveform;
+pub mod determinism_cert;
 mod detmath;
 pub mod device;
 mod disk_io;
