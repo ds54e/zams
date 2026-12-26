@@ -1,40 +1,9 @@
 use crate::{workload::Workload, Result};
 use std::collections::BTreeSet;
 
-pub const HELP: &str = "\
-zams-fair-bench [--netlist DECK] ADAPTER... [OPTIONS]
-
-  --suite core|commercial|all Core input (default), five built-in decks, or both
-  --zams EXE                  Run Zams sim with --wave-grid accepted
-  --presets cx,ax,mx          Zams presets (default all)
-  --threads 1,4,8             Worker counts for each preset and ngspice (default all)
-  --osdi-override FILE        Pass a trusted library to Zams as --osdi
-  --profile                   Include Zams startup timings inside each timed run
-  --ngspice EXE               Batch transient, default solver and KLU
-  --ngspice-modes default,klu Select one or both modes
-  --ngspice-threads N         Override the ngspice worker count
-  --command NAME THREADS EXE  Run EXE DECK OUTPUT THREADS, writing CSV or RAW
-  --csv NAME THREADS FILE     Import CSV or RAW for accuracy only, never timed
-
-  --reference NAME            Golden case (default cx-1t, or first selected cx)
-  --runs N                    Runs per pair, alternating AB then BA (default 4)
-  --probe NAME                Voltage column (default v(out)), time in seconds
-  --threshold-v V             Interpolated crossing level (default 0.5 V)
-  --code COLUMN               Compare integer codes on matching sample grids
-  --bits MSB,...,LSB          Decode bit voltages at rising probe crossings
-  --max-mv MV                 Peak absolute error limit (default 0)
-  --rms-mv MV                 Time-weighted RMS error limit (default 0)
-  --max-ps PS                 Peak absolute crossing shift limit (default 0)
-                              Explicit limit requires at least one crossing
-  --json FILE                 JSON destination (default stdout)
-  --markdown-out FILE         Markdown leaderboard (alias --markdown, default stderr)
-
-Commands and imports are repeatable. Timed core cases require --netlist.
-Commercial decks use v(out) and deck-specific levels. For commercial or all,
-use {workload} in each --csv path, e.g. waves/{workload}.csv.
-Case names include worker counts, e.g. cx-1t, mx-8t, ngspice-klu-4t.
-Every timed process includes setup, parsing, model load, solve and output.
-See README.md for the accuracy contract and external adapter protocol.";
+mod options;
+pub use options::HELP;
+use options::{count, number, selection};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Adapter {
@@ -103,35 +72,10 @@ pub struct Plan {
     pub(crate) runs: usize,
     pub(crate) signals: Signals,
     pub(crate) limits: Limits,
+    pub(crate) baseline_json: Option<String>,
+    pub(crate) max_regression_pct: Option<f64>,
     pub json_path: Option<String>,
     pub markdown_path: Option<String>,
-}
-
-fn number(value: &str, flag: &str) -> Result<f64> {
-    let n: f64 = value.parse()?;
-    if !n.is_finite() || (flag != "--threshold-v" && n < 0.0) {
-        return Err(format!("invalid {flag} {value}").into());
-    }
-    Ok(n)
-}
-
-fn count(value: &str) -> Result<usize> {
-    let n = value.parse()?;
-    if n == 0 {
-        return Err("counts must be positive".into());
-    }
-    Ok(n)
-}
-
-fn selection(value: &str, allowed: &[&str]) -> Result<Vec<String>> {
-    let mut selected = Vec::new();
-    for item in value.split(',') {
-        if !allowed.contains(&item) || selected.iter().any(|x| x == item) {
-            return Err(format!("choose distinct entries from {}", allowed.join(",")).into());
-        }
-        selected.push(item.to_owned());
-    }
-    Ok(selected)
 }
 
 impl Plan {
@@ -146,6 +90,8 @@ impl Plan {
             runs: 4,
             signals: Signals::new(Workload::Core),
             limits: Limits::default(),
+            baseline_json: None,
+            max_regression_pct: None,
             json_path: None,
             markdown_path: None,
         };
@@ -206,12 +152,17 @@ impl Plan {
                 "--max-mv" => plan.limits.peak_mv = number(&next()?, &flag)?,
                 "--rms-mv" => plan.limits.rms_mv = number(&next()?, &flag)?,
                 "--max-ps" => plan.limits.crossing_ps = Some(number(&next()?, &flag)?),
+                "--baseline-json" => plan.baseline_json = Some(next()?),
+                "--max-regression-pct" => plan.max_regression_pct = Some(number(&next()?, &flag)?),
                 "--json" => plan.json_path = Some(next()?),
                 "--markdown" => plan.markdown_path = Some(next()?),
                 _ => return Err(format!("unknown option {flag}").into()),
             }
         }
 
+        if plan.max_regression_pct.is_some() && plan.baseline_json.is_none() {
+            return Err("--max-regression-pct requires --baseline-json".into());
+        }
         if !matches!(plan.suite.as_str(), "core" | "commercial" | "all") {
             return Err("expected --suite core, commercial or all".into());
         }
@@ -287,6 +238,9 @@ impl Plan {
             }
         }
         plan.cases.extend(external);
+        if plan.max_regression_pct.is_some() && plan.timed().is_empty() {
+            return Err("--max-regression-pct requires a timed case".into());
+        }
         if plan.cases.len() < 2 {
             return Err("select at least two cases, see --help".into());
         }

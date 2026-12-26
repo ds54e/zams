@@ -84,6 +84,44 @@ when available. Optional AWS labels come from `AWS_REGION` (fallback
 On Amazon EC2, the DMI product name supplies a missing instance type when
 readable. The harness never queries the instance metadata service.
 
+### Comparing two reports
+
+Use the `commercial.json` from the example above as run A. Run B with the
+same workloads and cases. This example allows up to a 5% increase in median
+wall time for **each** timed row, including the reference.
+
+```sh
+"$bench" --suite commercial --zams zams --presets cx --threads 1,4 \
+  --runs 2 --max-ps 0 --baseline-json commercial.json --max-regression-pct 5 \
+  --json current.json --markdown-out comparison.md
+```
+
+Omit `--max-regression-pct` to report changes without enforcing a time limit.
+The limit must be finite and nonnegative. It requires a baseline and at least
+one timed case. An increase above the limit fails before either output is
+published. The diagnostic identifies the workload, case and both medians.
+The usual waveform gates still apply.
+
+The Markdown **A/B Delta Summary** and JSON `delta_summary.rows` follow B's
+workload and case order. With A and B denoting the respective median times
+in milliseconds, `regression_pct` is `100 × (B − A) / A` and `speedup_pct` is
+the throughput gain `100 × (A − B) / B`. A change from 8 to 10 ms gives a
+25% regression and a −20% throughput change. The gate uses the full
+half-nanosecond resolution of medians from integer nanosecond samples.
+Imports show null timings and percentages. Each error delta is B minus A
+for peak voltage error, RMS error or maximum crossing shift. The shift delta
+is null when neither run has crossings. The summary's `max_accuracy_delta_mv`
+is the largest absolute change in peak voltage error across rows.
+
+The baseline must be a passing `zams.fair-bench/1` report with exactly one
+result for each `(workload, name)` pair and no extra pairs. The suite,
+reference, adapter, mode, worker count, profiling setting, probe, threshold
+and digital signals must match. A timed median must be positive. Missing
+or duplicate rows and changes in crossing availability fail the comparison.
+The harness reads the original `results` even if A contains its own summary.
+Keep the core deck, models and host conditions comparable across runs.
+Executable hashes and source paths may differ between builds.
+
 ## What the times mean
 
 * Each candidate gets a fresh, adjacent reference execution in each round.

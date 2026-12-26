@@ -1,0 +1,138 @@
+use super::*;
+
+impl Report<'_> {
+    pub fn markdown(&self) -> String {
+        let p = self.plan;
+        let reference = &p.cases[p.reference];
+        let mut out = format!("# Transient comparison\n\nReference **{} ({}T)**. {SCOPE} Thread counts are requested or declared.\n\n",
+            reference.name, reference.threads);
+        if p.profile {
+            out.push_str("Zams wall times include profiling.\n\n");
+        }
+        if p.cases.iter().any(|c| matches!(c.adapter, Adapter::Import)) {
+            out.push_str("Imported waveforms are accuracy-only.\n\n");
+        }
+        writeln!(out, "Suite `{}`.\n", p.suite).unwrap();
+        out.push_str("Paired × is the median reference/candidate time ratio. Errors are worst across runs. RMS is time-weighted. Δ is the largest absolute crossing shift.\n\n");
+        for (key, value) in &self.host {
+            let value = value.replace(['\n', '\r', '`'], " ");
+            writeln!(out, "- {key} `{value}`").unwrap();
+        }
+        for (case, hash) in &self.hashes {
+            writeln!(out, "- {case} SHA-256 `{hash}`").unwrap();
+        }
+        for (signals, rows) in &self.boards {
+            writeln!(out, "\n## {}\n", signals.workload.spec().0).unwrap();
+            self.table(&mut out, signals, rows);
+        }
+        if p.baseline_json.is_some() {
+            self.delta_table(&mut out);
+        }
+        out
+    }
+
+    fn delta_table(&self, out: &mut String) {
+        out.push_str("\n## A/B Delta Summary\n\nA is the baseline. B is this run. Speedup measures throughput gain. Regression measures the increase in median wall time. Error changes are B − A.\n\n");
+        if let Some(max) = self.plan.max_regression_pct {
+            writeln!(out, "All timed rows passed the {max}% regression limit.").unwrap();
+        }
+        writeln!(
+            out,
+            "Largest absolute change in peak error was {} mV.\n",
+            display_error(self.max_accuracy_delta_mv())
+        )
+        .unwrap();
+        out.push_str("| Workload | Case | A ms | B ms | Speedup % | Regression % | Δ max mV | Δ RMS mV | Δ max ps |\n\
+                      |---|---|---:|---:|---:|---:|---:|---:|---:|\n");
+        for d in &self.deltas {
+            let timing = d.timing.as_ref().map_or_else(
+                || "— | — | — | —".into(),
+                |t| {
+                    format!(
+                        "{:.3} | {:.3} | {:+.2} | {:+.2}",
+                        t.baseline_ms, t.current_ms, t.speedup_pct, t.regression_pct
+                    )
+                },
+            );
+            writeln!(
+                out,
+                "| {} | {} | {timing} | {} | {} | {} |",
+                d.workload,
+                d.name,
+                display_error(d.peak_mv),
+                display_error(d.rms_mv),
+                d.crossing_ps.map_or_else(|| "—".into(), display_error)
+            )
+            .unwrap();
+        }
+    }
+
+    fn table(&self, out: &mut String, signals: &Signals, rows: &[Row]) {
+        let p = self.plan;
+        let probe = signals.probe.replace('|', "\\|").replace('`', "&#96;");
+        writeln!(
+            out,
+            "Probe `{probe}` at {} V. Limits are {} mV peak, {} mV RMS and {} ps.\n",
+            signals.threshold,
+            p.limits.peak_mv,
+            p.limits.rms_mv,
+            p.limits.crossing_ps.unwrap_or_default()
+        )
+        .unwrap();
+        out.push_str("| Case | Threads | Runs | Median ms | IQR ms | Paired × | Max mV | RMS mV | Max Δ ps | Codes | Bit parity | Gate |\n\
+                      |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n");
+        for (case, row) in p.cases.iter().zip(rows) {
+            let wall = row.wall().map_or_else(
+                || "— | —".into(),
+                |s| format!("{:.3} | {:.3}", s.median, s.q3 - s.q1),
+            );
+            let ratio = row
+                .speedup()
+                .map_or_else(|| "—".into(), |s| format!("{:.3}", s.median));
+            let a = row.accuracy;
+            let gate = a.gate(&p.limits);
+            let ps = a.crossing_ps.map_or_else(|| "—".into(), display_error);
+            let name = match case.adapter {
+                Adapter::Import => format!("{} (import)", case.name),
+                _ => case.name.clone(),
+            };
+            writeln!(
+                out,
+                "| {name} | {} | {} | {wall} | {ratio} | {} | {} | {ps} | {} | {} | {gate} |",
+                case.threads,
+                row.wall_ns.len(),
+                display_error(a.peak_mv),
+                display_error(a.rms_mv),
+                row.codes().as_deref().unwrap_or("—"),
+                self.parity(case).as_deref().unwrap_or("—")
+            )
+            .unwrap();
+        }
+        if p.profile {
+            out.push_str("\n### Zams profile medians (ms)\n\n| Case | Parse | Model load | Qualify | Build | Solve |\n|---|---:|---:|---:|---:|---:|\n");
+            for (case, row) in p
+                .cases
+                .iter()
+                .zip(rows)
+                .filter(|(_, r)| !r.profiles.is_empty())
+            {
+                write!(out, "| {} |", case.name).unwrap();
+                for i in 0..STAGES.len() {
+                    let stats = Stats::of(row.profiles.iter().map(|v| v[i] as f64 * 1e-6)).unwrap();
+                    write!(out, " {:.6} |", stats.median).unwrap();
+                }
+                out.push('\n');
+            }
+        }
+    }
+}
+
+fn display_error(value: f64) -> String {
+    if value == 0.0 {
+        "0".into()
+    } else if value.abs() < 0.001 {
+        format!("{value:.3e}")
+    } else {
+        format!("{value:.4}")
+    }
+}

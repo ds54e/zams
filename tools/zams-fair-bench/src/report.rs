@@ -1,13 +1,21 @@
+mod baseline;
+mod delta;
+mod json;
+mod markdown;
+
 use super::{
     adapter::STAGES,
     plan::{Adapter, Case, Signals},
     schedule, Plan, Row,
 };
+pub(crate) use baseline::Baseline;
+use delta::Delta;
 use std::{collections::BTreeMap, env, fmt::Write, fs};
 
 pub struct Report<'a> {
     pub(crate) plan: &'a Plan,
     pub(crate) boards: Vec<(Signals, Vec<Row>)>,
+    pub(crate) deltas: Vec<Delta<'a>>,
     pub(crate) hashes: BTreeMap<&'a str, String>,
     pub(crate) host: Vec<(&'static str, String)>,
 }
@@ -41,6 +49,7 @@ pub(crate) fn host() -> Vec<(&'static str, String)> {
     fields
 }
 
+const SCHEMA: &str = "zams.fair-bench/1";
 const SCOPE: &str = "End-to-end wall time includes setup, parsing, model load, solve and output.";
 
 #[derive(Debug, PartialEq)]
@@ -124,6 +133,17 @@ impl Row {
     }
 }
 
+impl Adapter {
+    fn description(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Self::Zams(preset) => ("zams", Some(preset)),
+            Self::Ngspice(mode) => ("ngspice", Some(mode)),
+            Self::Command => ("command", None),
+            Self::Import => ("import", None),
+        }
+    }
+}
+
 impl Report<'_> {
     fn parity(&self, case: &Case) -> Option<String> {
         if !case.adapter.native() {
@@ -144,12 +164,7 @@ impl Report<'_> {
     }
 
     fn case_json(&self, case: &Case, row: &Row, signals: &Signals) -> String {
-        let (adapter, mode) = match &case.adapter {
-            Adapter::Zams(preset) => ("zams", Some(quote(preset))),
-            Adapter::Ngspice(mode) => ("ngspice", Some(quote(mode))),
-            Adapter::Command => ("command", None),
-            Adapter::Import => ("import", None),
-        };
+        let (adapter, mode) = case.adapter.description();
         let a = row.accuracy;
         let hash = self.hashes.get(case.name.as_str()).map(|s| quote(s));
         let accuracy = object(&[
@@ -173,7 +188,7 @@ impl Report<'_> {
         object(&[
             ("name", quote(&case.name)),
             ("adapter", quote(adapter)),
-            ("mode", optional(mode)),
+            ("mode", optional(mode.map(quote))),
             ("source", quote(&case.path)),
             ("threads", case.threads.to_string()),
             ("wall_ns", array(row.wall_ns.iter().map(u64::to_string))),
@@ -221,8 +236,8 @@ impl Report<'_> {
                 .map(move |(case, row)| self.case_json(case, row, signals))
         });
         let host: Vec<_> = self.host.iter().map(|(k, v)| (*k, quote(v))).collect();
-        object(&[
-            ("schema", quote("zams.fair-bench/1")),
+        let mut fields = vec![
+            ("schema", quote(SCHEMA)),
             ("reference", quote(&reference.name)),
             ("reference_threads", reference.threads.to_string()),
             ("netlist", optional(p.netlist.as_deref().map(quote))),
@@ -240,103 +255,11 @@ impl Report<'_> {
             ("suite", quote(&p.suite)),
             ("host", object(&host)),
             ("results", array(results)),
-        ]) + "\n"
-    }
-
-    pub fn markdown(&self) -> String {
-        let p = self.plan;
-        let reference = &p.cases[p.reference];
-        let mut out = format!("# Transient comparison\n\nReference **{} ({}T)**. {SCOPE} Thread counts are requested or declared.\n\n",
-            reference.name, reference.threads);
-        if p.profile {
-            out.push_str("Zams wall times include profiling.\n\n");
+        ];
+        if let Some(path) = &p.baseline_json {
+            fields.push(("delta_summary", self.delta_json(path)));
         }
-        if p.cases.iter().any(|c| matches!(c.adapter, Adapter::Import)) {
-            out.push_str("Imported waveforms are accuracy-only.\n\n");
-        }
-        writeln!(out, "Suite `{}`.\n", p.suite).unwrap();
-        out.push_str("Paired × is the median reference/candidate time ratio. Errors are worst across runs. RMS is time-weighted. Δ is the largest absolute crossing shift.\n\n");
-        for (key, value) in &self.host {
-            let value = value.replace(['\n', '\r', '`'], " ");
-            writeln!(out, "- {key} `{value}`").unwrap();
-        }
-        for (case, hash) in &self.hashes {
-            writeln!(out, "- {case} SHA-256 `{hash}`").unwrap();
-        }
-        for (signals, rows) in &self.boards {
-            writeln!(out, "\n## {}\n", signals.workload.spec().0).unwrap();
-            self.table(&mut out, signals, rows);
-        }
-        out
-    }
-
-    fn table(&self, out: &mut String, signals: &Signals, rows: &[Row]) {
-        let p = self.plan;
-        let probe = signals.probe.replace('|', "\\|").replace('`', "&#96;");
-        writeln!(
-            out,
-            "Probe `{probe}` at {} V. Limits are {} mV peak, {} mV RMS and {} ps.\n",
-            signals.threshold,
-            p.limits.peak_mv,
-            p.limits.rms_mv,
-            p.limits.crossing_ps.unwrap_or_default()
-        )
-        .unwrap();
-        out.push_str("| Case | Threads | Runs | Median ms | IQR ms | Paired × | Max mV | RMS mV | Max Δ ps | Codes | Bit parity | Gate |\n\
-                      |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n");
-        for (case, row) in p.cases.iter().zip(rows) {
-            let wall = row.wall().map_or_else(
-                || "— | —".into(),
-                |s| format!("{:.3} | {:.3}", s.median, s.q3 - s.q1),
-            );
-            let ratio = row
-                .speedup()
-                .map_or_else(|| "—".into(), |s| format!("{:.3}", s.median));
-            let a = row.accuracy;
-            let gate = a.gate(&p.limits);
-            let ps = a.crossing_ps.map_or_else(|| "—".into(), display_error);
-            let name = match case.adapter {
-                Adapter::Import => format!("{} (import)", case.name),
-                _ => case.name.clone(),
-            };
-            writeln!(
-                out,
-                "| {name} | {} | {} | {wall} | {ratio} | {} | {} | {ps} | {} | {} | {gate} |",
-                case.threads,
-                row.wall_ns.len(),
-                display_error(a.peak_mv),
-                display_error(a.rms_mv),
-                row.codes().as_deref().unwrap_or("—"),
-                self.parity(case).as_deref().unwrap_or("—")
-            )
-            .unwrap();
-        }
-        if p.profile {
-            out.push_str("\n### Zams profile medians (ms)\n\n| Case | Parse | Model load | Qualify | Build | Solve |\n|---|---:|---:|---:|---:|---:|\n");
-            for (case, row) in p
-                .cases
-                .iter()
-                .zip(rows)
-                .filter(|(_, r)| !r.profiles.is_empty())
-            {
-                write!(out, "| {} |", case.name).unwrap();
-                for i in 0..STAGES.len() {
-                    let stats = Stats::of(row.profiles.iter().map(|v| v[i] as f64 * 1e-6)).unwrap();
-                    write!(out, " {:.6} |", stats.median).unwrap();
-                }
-                out.push('\n');
-            }
-        }
-    }
-}
-
-fn display_error(value: f64) -> String {
-    if value == 0.0 {
-        "0".into()
-    } else if value < 0.001 {
-        format!("{value:.3e}")
-    } else {
-        format!("{value:.4}")
+        object(&fields) + "\n"
     }
 }
 
