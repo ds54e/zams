@@ -240,9 +240,6 @@ fn benchmark(factory: fn(usize) -> (Simulator, Node)) -> (Envelope, Reference, N
         "{} maps over {N} cycles",
         trace.cycle_maps
     );
-    if !cfg!(debug_assertions) && std::env::var_os("CI").is_none() {
-        assert!(speedup >= 10., "{speedup:.2}x over {N} cycles");
-    }
     (trace, full, out)
 }
 

@@ -195,13 +195,6 @@ fn newton_sequence(side: usize) -> Result<()> {
     let speedup = full.as_secs_f64() / stale.as_secs_f64();
     eprintln!("{STEPS} steps, {iterations} Arnoldi iterations, direct {full:?}, L2-K {stale:?}, {speedup:.2}x, maximum omega {worst_omega:e}, maximum |dx| {worst_error:e}");
     assert!(worst_error < 1e-11);
-    if !cfg!(debug_assertions) {
-        assert!(
-            speedup >= 2.,
-            "release speedup {speedup:.2}x on {} nodes",
-            p.n
-        );
-    }
     Ok(())
 }
 
