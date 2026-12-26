@@ -1,0 +1,1184 @@
+//! Shared startup and monotone transient checks on a titled SPICE deck.
+//!
+//! The snapshot time is a solver stop. All scenarios have the *same* circuit
+//! through its incoming limit. Parameter edits (including source parameters)
+//! take effect there, followed by the optional external drive. A cold reference
+//! must make the same stops and edits. Parameters that apply from power-on
+//! require separate startups.
+//!
+//! A waveform contains the initial bias, accepted endpoints and both limits
+//! of jumps. No watch deadline changes the adaptive mesh.
+
+use crate::{
+    error, parse_spice_str,
+    snap_fork::CanonicalSnapshot,
+    watch_abort::{CompiledWatch, WatchSpec},
+    BranchPool, Circuit, CircuitBuilder, DenseStep, Node, NortonPortId, Result, Simulator,
+    SpiceDeck, SpiceLine, SpiceTemplate,
+};
+use std::sync::Arc;
+
+pub use crate::snap_fork::Scenario as Stimulus;
+pub use crate::watch_abort::{
+    IndicatorOutcome, WatchVerdict,
+    WatchVerdict::{IrreversiblyFailed, Pending as StillPossible, Satisfied as IrreversiblyPassed},
+};
+
+#[expect(
+    clippy::duplicate_mod,
+    reason = "power_fsm keeps the shared digest implementation private"
+)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the cold oracle hashes a contiguous byte slice"
+    )
+)]
+#[path = "../../zams-cli/src/portable_sha.rs"]
+mod portable_sha;
+
+/// Absolute top-level parameter values at the fork, in SPICE units. Edits
+/// support fixed-layout V/I/R/C/M/D decks. For example, a parameter in a
+/// PWL source can change the stimulus and one in a MOS card can change VTO.
+/// Use [ForkWatchCampaign::port] to address a registered Norton terminal.
+#[derive(Clone, Copy, Debug)]
+pub struct Scenario<'a> {
+    pub parameters: &'a [(&'a str, f64)],
+    pub stimulus: Stimulus,
+}
+
+impl Default for Scenario<'_> {
+    fn default() -> Self {
+        Self {
+            parameters: &[],
+            stimulus: Stimulus::Continue,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Watch<'a> {
+    Disabled,
+    /// Keep a full waveform on success.
+    OnFailure(&'a WatchSpec),
+    /// Stop on either irreversible verdict.
+    OnDecision(&'a WatchSpec),
+}
+
+type Sample = (f64, Arc<[f64]>);
+
+/// Only a run that reached the requested horizon can supply a measurement.
+///
+/// ```compile_fail,E0308
+/// use zams_solve::campaign_fork::{FullTrajectoryOutcome, IndicatorOutcome};
+/// fn estimate(_: &FullTrajectoryOutcome) {}
+/// fn misuse(early: &IndicatorOutcome) { estimate(early); }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use zams_solve::campaign_fork::IndicatorOutcome;
+/// fn misuse(early: &IndicatorOutcome) { early.continuous_qoi(|_| 0.); }
+/// ```
+#[derive(Debug)]
+pub struct FullTrajectoryOutcome {
+    /// Absent when observation was disabled.
+    pub verdict: Option<WatchVerdict>,
+    pub violated_clause: Option<usize>,
+    pub accepted_steps: u64,
+    prefix: Arc<[Sample]>,
+    suffix: Vec<Sample>,
+}
+
+impl FullTrajectoryOutcome {
+    pub fn samples(&self) -> impl DoubleEndedIterator<Item = (f64, &[f64])> {
+        self.prefix
+            .iter()
+            .chain(&self.suffix)
+            .map(|(t, x)| (*t, x.as_ref()))
+    }
+
+    pub fn continuous_qoi(&self, measure: impl FnOnce(&Self) -> f64) -> Result<f64> {
+        let value = measure(self);
+        if !value.is_finite() {
+            return Err(error("non-finite continuous quantity"));
+        }
+        Ok(value)
+    }
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    Aborted(IndicatorOutcome),
+    Full(FullTrajectoryOutcome),
+}
+
+impl Outcome {
+    /// A disabled watch has no verdict, including on a complete trajectory.
+    pub fn verdict(&self) -> Option<WatchVerdict> {
+        match self {
+            Self::Aborted(early) if early.passed => Some(IrreversiblyPassed),
+            Self::Aborted(_) => Some(IrreversiblyFailed),
+            Self::Full(full) => full.verdict,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ScenarioRun {
+    pub outcome: Outcome,
+    /// Accepted steps after the shared snapshot.
+    pub suffix_steps: u64,
+    /// Rejected trials after the shared snapshot.
+    pub suffix_rejected: u64,
+    /// SHA-256 through the last observed record, even on abort. Each record
+    /// is time followed by all solution rows, as little-endian binary64.
+    pub waveform_sha256: String,
+}
+
+#[derive(Debug)]
+pub struct CampaignReport {
+    pub canonical_state_hash: u64,
+    pub prefix_steps: u64,
+    pub prefix_rejected: u64,
+    /// In scenario declaration order.
+    pub scenarios: Vec<ScenarioRun>,
+}
+
+impl CampaignReport {
+    /// Actual accepted work. No extrapolation of an aborted adaptive mesh.
+    pub fn total_steps(&self) -> u128 {
+        u128::from(self.prefix_steps)
+            + self
+                .scenarios
+                .iter()
+                .map(|s| u128::from(s.suffix_steps))
+                .sum::<u128>()
+    }
+
+    /// Require the entire population before computing a continuous estimator.
+    /// Dropping just the aborted corners would bias the sample.
+    pub fn full_trajectories(&self) -> Result<Vec<&FullTrajectoryOutcome>> {
+        self.scenarios
+            .iter()
+            .map(|run| match &run.outcome {
+                Outcome::Full(full) => Ok(full),
+                Outcome::Aborted(_) => Err(error("continuous estimator requires all trajectories")),
+            })
+            .collect()
+    }
+}
+
+// The scalar parser resolves the analysis and the nominal layout. Keep the
+// parameterized cards too: apply_parameters_with binds them through the safe
+// registered-model path and lets us add ports before assembly.
+struct Netlist {
+    deck: SpiceDeck,
+    template: SpiceTemplate,
+    ports: Vec<String>,
+}
+
+impl Netlist {
+    fn parse(text: &str, ports: &[&str]) -> Result<Self> {
+        let deck = parse_spice_str(text, None)?;
+        if !deck.libraries.is_empty() {
+            return Err(error("fork campaign requires built-in SPICE devices"));
+        }
+        let mut cards: Vec<SpiceLine> = Vec::new();
+        for line in text.lines().skip(1) {
+            let line = line.split(';').next().unwrap().trim();
+            if line.is_empty() || line.starts_with('*') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('+') {
+                let card = cards
+                    .last_mut()
+                    .ok_or_else(|| error("unexpected continuation"))?;
+                card.text.push(' ');
+                card.text.push_str(rest);
+            } else {
+                cards.push(SpiceLine {
+                    text: line.into(),
+                    source: None,
+                });
+            }
+        }
+        let template = SpiceTemplate::from_lines(cards)?;
+        let mut terminals = Vec::new();
+        for port in ports {
+            let name = port.to_ascii_lowercase();
+            if terminals.contains(&name) {
+                return Err(error(format!("duplicate Norton terminal {port}")));
+            }
+            terminals.push(name);
+        }
+        Ok(Self {
+            deck,
+            template,
+            ports: terminals,
+        })
+    }
+
+    fn assemble(
+        &self,
+        circuit: &mut Circuit,
+        parameters: &[(&str, f64)],
+    ) -> Result<Vec<NortonPortId>> {
+        let mut ports = Vec::new();
+        circuit.apply_parameters_with(
+            &self.template,
+            0,
+            parameters,
+            &Default::default(),
+            |deck, b| {
+                if !self.deck.same_sweep_topology(deck)
+                    || self.deck.tran != deck.tran
+                    || self.deck.tran_uic != deck.tran_uic
+                    || self.deck.options != deck.options
+                    || self.deck.ic != deck.ic
+                    || self.deck.capacitor_ic != deck.capacitor_ic
+                    || self.deck.nodeset != deck.nodeset
+                {
+                    return Err(error(
+                        "fork edit changed topology, analysis or startup conditions",
+                    ));
+                }
+                for name in &self.ports {
+                    let node = b
+                        .existing_node(name)
+                        .ok_or_else(|| error(format!("unknown Norton terminal {name}")))?;
+                    ports.push(b.norton_port(node, None, 0.01, 0.)?);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(ports)
+    }
+
+    fn edit(&self, sim: &mut Simulator, parameters: &[(&str, f64)]) -> Result<()> {
+        if parameters.is_empty() {
+            return Ok(());
+        }
+        // Reassembly cannot transplant delay lines or other private device
+        // histories. For these stamps all dynamic storage is in the jump seed.
+        if self
+            .deck
+            .elements()
+            .iter()
+            .any(|e| !matches!(e.kind, 'v' | 'i' | 'r' | 'c' | 'm' | 'd'))
+        {
+            return Err(error("parameter edits require a V/I/R/C/M/D deck"));
+        }
+        let seed = sim.jump_seed()?;
+        let (layout, _) = sim.circuit.checkpoint_key(true)?;
+        self.assemble(&mut sim.circuit, parameters)?;
+        // A small resistor, for example, can add a branch without changing
+        // the names or connectivity on the source cards.
+        let (edited, _) = sim.circuit.checkpoint_key(true)?;
+        if edited.0 != layout.0 {
+            return Err(error("fork edit changed the assembled row layout"));
+        }
+        sim.config.max_step = self
+            .deck
+            .transient_config()?
+            .max_step
+            .min(sim.circuit.max_source_step());
+        if sim.config.max_step < sim.config.min_step {
+            return Err(error(
+                "edited source requires a step below the configured minimum",
+            ));
+        }
+        sim.jump_from(&seed)?;
+        Ok(())
+    }
+}
+
+/// A reusable copy-on-write branch point and its shared accepted waveform.
+pub struct ForkWatchCampaign {
+    netlist: Netlist,
+    circuit: Circuit,
+    ports: Vec<NortonPortId>,
+    snapshot: Arc<CanonicalSnapshot>,
+    prefix: Arc<[Sample]>,
+    prefix_rejected: u64,
+    stop: f64,
+}
+
+impl ForkWatchCampaign {
+    /// Parse one titled SPICE deck, bind ground-referenced Norton terminals
+    /// (initially open), then integrate once to `t_snap` in seconds.
+    pub fn from_spice(text: &str, t_snap: f64, ports: &[&str]) -> Result<Self> {
+        let netlist = Netlist::parse(text, ports)?;
+        let config = netlist.deck.transient_config()?;
+        let (_, stop) = netlist.deck.tran.unwrap();
+        if !(0. ..=stop).contains(&t_snap) {
+            return Err(error("snapshot time outside transient horizon"));
+        }
+        let mut circuit = CircuitBuilder::new().build()?;
+        let ports = netlist.assemble(&mut circuit, &[])?;
+        let mut sim = Simulator::new(circuit.clone(), config, vec![], true)?;
+        let mut prefix = vec![(sim.time, sim.x.clone())];
+        let mut last = None;
+        while sim.time < t_snap {
+            if let Some(step) = last.take() {
+                sim.recycle_step(step);
+            }
+            last = Some(advance(&mut sim, t_snap, &mut prefix)?);
+        }
+        sim.finish_flight_record();
+        let snapshot = CanonicalSnapshot::capture(&sim, last.as_ref())?;
+        Ok(Self {
+            netlist,
+            circuit,
+            ports,
+            snapshot,
+            prefix: prefix.into(),
+            prefix_rejected: sim.stats.rejected,
+            stop,
+        })
+    }
+
+    pub fn snapshot(&self) -> &Arc<CanonicalSnapshot> {
+        &self.snapshot
+    }
+
+    pub fn node(&self, name: &str) -> Result<Node> {
+        self.circuit
+            .node(name)
+            .ok_or_else(|| error(format!("unknown campaign node {name}")))
+    }
+
+    pub fn port(&self, name: &str) -> Result<NortonPortId> {
+        self.netlist
+            .ports
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(name))
+            .map(|i| self.ports[i])
+            .ok_or_else(|| error(format!("unregistered Norton port {name}")))
+    }
+
+    /// Compile and observe startup once. Every lane clones the resulting
+    /// latches, including crossings and hold intervals spanning the fork.
+    pub fn run(
+        &self,
+        scenarios: &[Scenario<'_>],
+        watch: Watch<'_>,
+        workers: usize,
+    ) -> Result<CampaignReport> {
+        if scenarios.is_empty() {
+            return Err(error("fork campaign requires at least one scenario"));
+        }
+        let observer = match watch {
+            Watch::Disabled => None,
+            Watch::OnFailure(spec) | Watch::OnDecision(spec) => {
+                let mut observer = Observer::compile(spec, self.stop)?;
+                observer.feed(&self.prefix)?;
+                Some(observer)
+            }
+        };
+        let early_pass = matches!(watch, Watch::OnDecision(_));
+        let scenarios = BranchPool::map_sweep(
+            scenarios.len(),
+            workers,
+            || Ok(()),
+            |_, i| self.run_one(scenarios[i], observer.clone(), early_pass),
+        )?;
+        Ok(CampaignReport {
+            canonical_state_hash: self.snapshot.canonical_state_hash(),
+            prefix_steps: self.snapshot.prefix_steps(),
+            prefix_rejected: self.prefix_rejected,
+            scenarios,
+        })
+    }
+
+    fn run_one(
+        &self,
+        scenario: Scenario<'_>,
+        mut observer: Option<Observer<'_>>,
+        early_pass: bool,
+    ) -> Result<ScenarioRun> {
+        let mut sim = self.snapshot.fork()?;
+        let mut suffix = Vec::new();
+        self.netlist.edit(&mut sim, scenario.parameters)?;
+        if !scenario.parameters.is_empty() {
+            suffix.push((sim.time, sim.x.clone()));
+        }
+        let mut release = None;
+        if let Stimulus::Norton {
+            port,
+            conductance,
+            current,
+            release: end,
+        } = scenario.stimulus
+        {
+            if let Some(end) = end {
+                if !(sim.time < end && end <= self.stop) {
+                    return Err(error(
+                        "Norton release must be after the fork and within the horizon",
+                    ));
+                }
+                release = Some((end, port));
+            }
+            drive(&mut sim, port, conductance, current, &mut suffix)?;
+        }
+        let mut cursor = 0;
+        loop {
+            if let Some((end, port)) = release {
+                if sim.time == end {
+                    drive(&mut sim, port, 0., 0., &mut suffix)?;
+                    release = None;
+                }
+            }
+            if sim.time == self.stop {
+                let before = sim.x.clone();
+                sim.finish_transient()?;
+                if !Arc::ptr_eq(&before, &sim.x) {
+                    suffix.push((sim.time, sim.x.clone()));
+                }
+            }
+            if let Some(w) = &mut observer {
+                w.feed(&suffix[cursor..])?;
+                cursor = suffix.len();
+                if w.verdict == IrreversiblyFailed
+                    || (early_pass && w.verdict == IrreversiblyPassed)
+                {
+                    break;
+                }
+            }
+            if sim.time == self.stop {
+                break;
+            }
+            let limit = release.map_or(self.stop, |(t, _)| t);
+            let step = advance(&mut sim, limit, &mut suffix)?;
+            sim.recycle_step(step);
+        }
+        let waveform_sha256 = waveform_hash(self.prefix.iter().chain(&suffix))?;
+        let verdict = observer.as_ref().map(|w| w.verdict);
+        let violated_clause = observer.as_ref().and_then(|w| w.violated_clause);
+        let accepted_steps = sim.stats.accepted;
+        let outcome = if sim.time == self.stop {
+            Outcome::Full(FullTrajectoryOutcome {
+                verdict,
+                violated_clause,
+                accepted_steps,
+                prefix: self.prefix.clone(),
+                suffix,
+            })
+        } else {
+            Outcome::Aborted(IndicatorOutcome {
+                passed: verdict == Some(IrreversiblyPassed),
+                abort_time: sim.time,
+                accepted_steps,
+                violated_clause,
+            })
+        };
+        Ok(ScenarioRun {
+            outcome,
+            suffix_steps: accepted_steps - self.snapshot.prefix_steps(),
+            suffix_rejected: sim.stats.rejected - self.prefix_rejected,
+            waveform_sha256,
+        })
+    }
+}
+
+fn advance(sim: &mut Simulator, limit: f64, samples: &mut Vec<Sample>) -> Result<DenseStep> {
+    let (time, before) = (sim.time, sim.x.clone());
+    let (step, _) = sim.step(limit)?;
+    if step.start != time || step.end != sim.time || sim.time <= time || sim.time > limit {
+        return Err(error("invalid campaign step"));
+    }
+    if !Arc::ptr_eq(&before, &step.first) {
+        samples.push((step.start, step.first.clone()));
+    }
+    if !Arc::ptr_eq(&step.last, &sim.x) {
+        samples.push((step.end, step.last.clone()));
+    }
+    samples.push((sim.time, sim.x.clone()));
+    Ok(step)
+}
+
+fn drive(
+    sim: &mut Simulator,
+    port: NortonPortId,
+    g: f64,
+    j: f64,
+    samples: &mut Vec<Sample>,
+) -> Result<()> {
+    let before = sim.x.clone();
+    sim.set_norton_drive(port, g, j)?;
+    if !Arc::ptr_eq(&before, &sim.x) {
+        samples.push((sim.time, sim.x.clone()));
+    }
+    Ok(())
+}
+
+// Stream the shared prefix in place. A byte vector per worker would copy
+// the whole trajectory precisely when all of the branches finish together.
+fn waveform_hash<'a>(samples: impl Iterator<Item = &'a Sample>) -> Result<String> {
+    struct Bytes<I>(I);
+    impl<I: Iterator<Item = u8>> std::io::Read for Bytes<I> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut n = 0;
+            for (dst, src) in buf.iter_mut().zip(&mut self.0) {
+                *dst = src;
+                n += 1;
+            }
+            Ok(n)
+        }
+    }
+    let bytes = samples
+        .flat_map(|(t, x)| std::iter::once(t).chain(x.iter()))
+        .flat_map(|x| x.to_le_bytes());
+    let digest = portable_sha::sha256_reader(Bytes(bytes)).map_err(|e| error(e.to_string()))?;
+    Ok(portable_sha::hex(&digest))
+}
+
+// CompiledWatch::observe accepts strictly increasing times. Split at boolean
+// gates so that a jump on one probe never discards another probe's history.
+// Each predicate still sees the original absolute times and PWL chords.
+#[derive(Clone)]
+struct Observer<'a> {
+    spec: &'a WatchSpec,
+    stop: f64,
+    tests: Vec<Test<'a>>,
+    last: Option<Sample>,
+    sequence: usize,
+    verdict: WatchVerdict,
+    violated_clause: Option<usize>,
+}
+
+#[derive(Clone)]
+struct Test<'a> {
+    spec: &'a WatchSpec,
+    probe: Node,
+    watch: CompiledWatch,
+    verdict: WatchVerdict,
+    failed_at: usize,
+}
+
+impl<'a> Observer<'a> {
+    fn compile(spec: &'a WatchSpec, stop: f64) -> Result<Self> {
+        fn emit<'a>(spec: &'a WatchSpec, stop: f64, tests: &mut Vec<Test<'a>>) -> Result<()> {
+            let probe = match spec {
+                WatchSpec::And(a, b) | WatchSpec::Or(a, b) => {
+                    emit(a, stop, tests)?;
+                    return emit(b, stop, tests);
+                }
+                WatchSpec::MustStayWithin { probe, .. }
+                | WatchSpec::NoRailCollapse { probe, .. }
+                | WatchSpec::MustCrossBy { probe, .. }
+                | WatchSpec::SettleWithinBy { probe, .. } => *probe,
+            };
+            tests.push(Test {
+                spec,
+                probe,
+                watch: spec.compile(stop)?,
+                verdict: StillPossible,
+                failed_at: 0,
+            });
+            Ok(())
+        }
+        let mut tests = Vec::new();
+        emit(spec, stop, &mut tests)?;
+        Ok(Self {
+            spec,
+            stop,
+            tests,
+            last: None,
+            sequence: 0,
+            verdict: StillPossible,
+            violated_clause: None,
+        })
+    }
+
+    fn feed(&mut self, samples: &[Sample]) -> Result<()> {
+        for (t, x) in samples {
+            self.sequence += 1;
+            let jump = self.last.as_ref().filter(|(time, _)| time == t);
+            for test in &mut self.tests {
+                let v = if let Some((_, before)) = jump {
+                    test.jump(*t, before, x, self.stop)?
+                } else if test.verdict == StillPossible {
+                    test.watch.observe(*t, x)?
+                } else {
+                    test.verdict
+                };
+                if v == IrreversiblyFailed && test.verdict != v {
+                    test.failed_at = self.sequence;
+                }
+                test.verdict = v;
+            }
+            self.last = Some((*t, x.clone()));
+        }
+        let (verdict, clause) = combine(self.spec, &mut self.tests.iter().enumerate());
+        self.verdict = verdict;
+        self.violated_clause = clause.map(|(_, i)| i);
+        Ok(())
+    }
+}
+
+impl Test<'_> {
+    fn jump(&mut self, t: f64, before: &[f64], after: &[f64], stop: f64) -> Result<WatchVerdict> {
+        // The bias record validated the probe, and row layout is invariant.
+        let x = crate::voltage(before, self.probe);
+        let y = crate::voltage(after, self.probe);
+        if !y.is_finite() {
+            return Err(error("non-finite campaign probe"));
+        }
+        if x == y || (self.verdict != StillPossible && t < stop) {
+            return Ok(self.verdict);
+        }
+        match *self.spec {
+            WatchSpec::MustCrossBy {
+                threshold,
+                rising,
+                deadline,
+                ..
+            } => {
+                if t > deadline || self.verdict == IrreversiblyPassed {
+                    return Ok(self.verdict);
+                }
+                if (rising && x < threshold && y >= threshold)
+                    || (!rising && x > threshold && y <= threshold)
+                {
+                    return Ok(IrreversiblyPassed);
+                }
+            }
+            WatchSpec::MustStayWithin {
+                window: [_, end], ..
+            } if t > end => return Ok(self.verdict),
+            WatchSpec::SettleWithinBy { .. } => {
+                if self.verdict != StillPossible {
+                    return Ok(self.verdict);
+                }
+                return Err(error(
+                    "a pending hold requires a continuous probe at a jump",
+                ));
+            }
+            _ if self.verdict == IrreversiblyFailed => return Ok(self.verdict),
+            _ => {}
+        }
+        // An unresolved bound or crossing needs only the new outgoing
+        // value. A constant history cannot add a crossing, and the window
+        // either includes this instant or has not yet started. At the final
+        // time a later limit can still breach a bound or meet a deadline.
+        self.watch = self.spec.compile(stop)?;
+        let initial = self.watch.observe(0., after)?;
+        if t == 0. {
+            Ok(initial)
+        } else {
+            self.watch.observe(t, after)
+        }
+    }
+}
+
+// Report the first failing conjunct or last failing alternative, breaking
+// equal-record ties by declaration order as in CompiledWatch.
+fn combine<'a>(
+    spec: &WatchSpec,
+    tests: &mut impl Iterator<Item = (usize, &'a Test<'a>)>,
+) -> (WatchVerdict, Option<(usize, usize)>) {
+    match spec {
+        WatchSpec::And(a, b) | WatchSpec::Or(a, b) => {
+            let (left, l) = combine(a, tests);
+            let (right, r) = combine(b, tests);
+            if matches!(spec, WatchSpec::And(..)) {
+                (left.and(right), l.into_iter().chain(r).min())
+            } else {
+                (
+                    left.or(right),
+                    l.zip(r).map(|(x, y)| if x.0 >= y.0 { x } else { y }),
+                )
+            }
+        }
+        _ => {
+            let (index, test) = tests.next().unwrap();
+            (
+                test.verdict,
+                (test.verdict == IrreversiblyFailed).then_some((test.failed_at, index)),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    const SNAP: f64 = 60e-9;
+    const END: f64 = 78e-9;
+    const FLOOR: f64 = 0.8;
+
+    // Two CMOS gain stages, a junction clamp and a distributed RC load.
+    // Charge the rail, exercise both directions and finish startup high.
+    const DECK: &str = "CMOS buffer startup and load step
+.param rail=1.2 vt=0.36
+Vdd vdd 0 PWL(0 0 8n {rail})
+Vin in 0 PWL(0 0 10n 0 13n 1.2 23n 1.2 26n 0 34n 0 37n 1.2)
+.model nch NMOS (level=1 vto=0.35 kp=160u lambda=0.03)
+.model pch PMOS (level=1 vto={-vt} kp=80u lambda=0.03)
+.model clamp D(is=1p n=1.1)
+Mp1 mid in vdd vdd pch w=4u l=1u
+Mn1 mid in 0 0 nch w=2u l=1u
+Cmid mid 0 0.3p
+Mp2 drv mid vdd vdd pch w=8u l=1u
+Mn2 drv mid 0 0 nch w=4u l=1u
+Cdrv drv 0 0.4p
+Rwire drv out 150
+Cout out 0 2p
+Rbleed out 0 200k
+Dclamp out vdd clamp
+.option method=trbdf2
+.tran 250p 105n
+.end";
+
+    #[derive(Debug, Clone, Copy)]
+    struct Corner {
+        rail: f64,
+        vt: f64,
+        load: f64,
+    }
+
+    fn corners() -> Vec<Corner> {
+        let mut points = Vec::new();
+        for rail in [0.9, 1.08, 1.2] {
+            for vt in [0.27, 0.4, 0.55] {
+                for load in [30e-6, 100e-6, 200e-6, 360e-6] {
+                    points.push(Corner { rail, vt, load });
+                }
+            }
+        }
+        points
+    }
+
+    fn sweep(workers: usize) -> Result<[CampaignReport; 3]> {
+        let campaign = ForkWatchCampaign::from_spice(DECK, SNAP, &["out"])?;
+        let port = campaign.port("OUT")?;
+        let probe = campaign.node("out")?;
+        let spec = WatchSpec::MustCrossBy {
+            probe,
+            threshold: 0.7,
+            rising: true,
+            deadline: SNAP,
+        }
+        .and(WatchSpec::MustStayWithin {
+            probe,
+            lo: FLOOR,
+            hi: 1.5,
+            window: [SNAP, END],
+        });
+        let points = corners();
+        let edits: Vec<_> = points
+            .iter()
+            .map(|p| [("rail", p.rail), ("vt", p.vt)])
+            .collect();
+        let cases: Vec<_> = points
+            .iter()
+            .zip(&edits)
+            .map(|(p, parameters)| Scenario {
+                parameters,
+                stimulus: Stimulus::Norton {
+                    port,
+                    conductance: p.load,
+                    current: 0.,
+                    release: None,
+                },
+            })
+            .collect();
+        Ok([
+            campaign.run(&cases, Watch::Disabled, workers)?,
+            campaign.run(&cases, Watch::OnFailure(&spec), workers)?,
+            campaign.run(&cases, Watch::OnDecision(&spec), workers)?,
+        ])
+    }
+
+    // Assemble the reference independently with literal corner values.
+    // No snapshot, campaign stepping, observer or early termination.
+    struct Cold {
+        samples: Vec<Sample>,
+        steps: u64,
+        rejected: u64,
+        pass: bool,
+        decision: usize,
+        decision_steps: u64,
+    }
+
+    fn cold(p: Corner) -> Result<Cold> {
+        let nominal = parse_spice_str(DECK, None)?;
+        let (_, stop) = nominal.tran.unwrap();
+        let assemble = |text: &str| -> Result<_> {
+            let cards = SpiceTemplate::from_stream(text.lines().skip(1).map(|s| (s, None)))?;
+            let mut c = CircuitBuilder::new().build()?;
+            let mut output = None;
+            c.apply_parameters_with(&cards, 0, &[], &Default::default(), |_, b| {
+                let out = b.existing_node("out").unwrap();
+                output = Some(b.norton_port(out, None, 0.01, 0.)?);
+                Ok(())
+            })?;
+            Ok((c, output.unwrap()))
+        };
+        let (c, _) = assemble(DECK)?;
+        let out = c.node("out").unwrap();
+        let rail = c.node("vdd").unwrap();
+        let mut sim = Simulator::new(c, nominal.transient_config()?, vec![], true)?;
+        let mut samples = vec![(sim.time, sim.x.clone())];
+        let mut steps = vec![0];
+        for limit in [SNAP, stop] {
+            while sim.time < limit {
+                let (s, _) = sim.step(limit)?;
+                // There are no source jumps or switching events in this deck.
+                assert!(Arc::ptr_eq(&s.first, &samples.last().unwrap().1));
+                assert!(Arc::ptr_eq(&s.last, &sim.x));
+                samples.push((sim.time, sim.x.clone()));
+                steps.push(sim.stats.accepted);
+                sim.recycle_step(s);
+            }
+            if limit == SNAP {
+                assert!(sim.voltage(out) > 1.);
+                let seed = sim.jump_seed()?;
+                let (new, port) = assemble(
+                    &DECK.replace("rail=1.2 vt=0.36", &format!("rail={} vt={}", p.rail, p.vt)),
+                )?;
+                sim.circuit = new;
+                sim.jump_from(&seed)?;
+                assert!((sim.voltage(rail) - p.rail).abs() < 1e-10);
+                assert!((sim.circuit.mos1_instance("Mp2").unwrap().vth - p.vt).abs() < 1e-10);
+                samples.push((sim.time, sim.x.clone()));
+                steps.push(sim.stats.accepted);
+                sim.set_norton_drive(port, p.load, 0.)?;
+                samples.push((sim.time, sim.x.clone()));
+                steps.push(sim.stats.accepted);
+            }
+        }
+        sim.finish_transient()?;
+        assert_eq!(sim.time, stop);
+        assert!(Arc::ptr_eq(&sim.x, &samples.last().unwrap().1));
+
+        // Independent, offline PWL oracle. The start of the window is an
+        // accepted stop. Clip its final chord to the inclusive upper bound.
+        let y = |i: usize| samples[i].1[out.0];
+        assert!(y(0) < 0.7 && samples.iter().any(|(t, x)| *t <= SNAP && x[out.0] >= 0.7));
+        let end = samples.partition_point(|(t, _)| *t <= END);
+        let failure = (samples.partition_point(|(t, _)| *t < SNAP)..=end).find(|&i| {
+            let v = if i == end {
+                let u = (END - samples[i - 1].0) / (samples[i].0 - samples[i - 1].0);
+                y(i - 1) + u * (y(i) - y(i - 1))
+            } else {
+                y(i)
+            };
+            !(FLOOR..=1.5).contains(&v)
+        });
+        let decision = failure.unwrap_or(end);
+        Ok(Cold {
+            samples,
+            steps: sim.stats.accepted,
+            rejected: sim.stats.rejected,
+            pass: failure.is_none(),
+            decision,
+            decision_steps: steps[decision],
+        })
+    }
+
+    fn cold_hash(samples: &[Sample]) -> String {
+        let mut bytes = Vec::new();
+        for (t, x) in samples {
+            bytes.extend(t.to_le_bytes());
+            for v in x.iter() {
+                bytes.extend(v.to_le_bytes());
+            }
+        }
+        portable_sha::hex(&portable_sha::sha256_bytes(&bytes))
+    }
+
+    fn same_waveform(full: &FullTrajectoryOutcome, cold: &Cold) {
+        assert_eq!(full.accepted_steps, cold.steps);
+        assert_eq!(full.samples().count(), cold.samples.len());
+        for ((t, x), (expected, state)) in full.samples().zip(&cold.samples) {
+            assert_eq!(t.to_bits(), expected.to_bits());
+            assert_eq!(x.len(), state.len());
+            for (row, (a, b)) in x.iter().zip(state.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "t={t:e} row={row}");
+            }
+        }
+    }
+
+    fn check_indicator(run: &ScenarioRun, cold: &Cold) {
+        let Outcome::Aborted(early) = run.outcome else {
+            panic!("expected early decision")
+        };
+        assert_eq!(early.passed, cold.pass);
+        assert_eq!(early.violated_clause, (!cold.pass).then_some(1));
+        assert_eq!(
+            early.abort_time.to_bits(),
+            cold.samples[cold.decision].0.to_bits()
+        );
+        assert_eq!(early.accepted_steps, cold.decision_steps);
+        assert!(early.steps_saved(cold.steps).unwrap() > 0);
+        assert_eq!(
+            run.waveform_sha256,
+            cold_hash(&cold.samples[..=cold.decision])
+        );
+    }
+
+    #[test]
+    fn nonlinear_load_sweep_matches_all_cold_runs_and_saves_steps() -> Result<()> {
+        let [off, watched, decisions] = sweep(1)?;
+        let cases = corners();
+        let mut failed = 0;
+        let mut cold_steps = 0u128;
+        let mut hashes = BTreeSet::new();
+        assert_eq!(off.scenarios.len(), cases.len());
+        let complete = off.full_trajectories()?;
+        for (i, p) in cases.iter().enumerate() {
+            let reference = cold(*p)?;
+            cold_steps += u128::from(reference.steps);
+            let run = &off.scenarios[i];
+            assert_eq!(off.prefix_steps + run.suffix_steps, reference.steps);
+            assert_eq!(
+                off.prefix_rejected + run.suffix_rejected,
+                reference.rejected
+            );
+            assert!(complete[i].verdict.is_none());
+            same_waveform(complete[i], &reference);
+            assert_eq!(run.waveform_sha256, cold_hash(&reference.samples));
+            assert!(hashes.insert(&run.waveform_sha256));
+            let on = &watched.scenarios[i];
+            if reference.pass {
+                let Outcome::Full(full) = &on.outcome else {
+                    panic!("false failure {p:?}")
+                };
+                assert_eq!(full.verdict, Some(IrreversiblyPassed));
+                assert_eq!(full.violated_clause, None);
+                same_waveform(full, &reference);
+                assert_eq!(on.waveform_sha256, run.waveform_sha256);
+            } else {
+                failed += 1;
+                check_indicator(on, &reference);
+            }
+            check_indicator(&decisions.scenarios[i], &reference);
+        }
+        assert!(failed * 10 >= 3 * cases.len() && failed < cases.len());
+        assert!(watched.full_trajectories().is_err());
+        assert!(decisions.full_trajectories().is_err());
+        let work = watched.total_steps();
+        assert_eq!(
+            cold_steps - off.total_steps(),
+            u128::from(off.prefix_steps) * (cases.len() - 1) as u128
+        );
+        assert!(work < off.total_steps());
+        println!("{} corners, {failed} failed, 0 false failures, 0 false passes, 0 ULP. Accepted steps cold={cold_steps}, prefix={}, fork only={}, fork + failure abort={work}, reduction={:.3}x",
+            cases.len(), off.prefix_steps, off.total_steps(), cold_steps as f64 / work as f64);
+        assert!(cold_steps * 2 >= 5 * work);
+        Ok(())
+    }
+
+    #[test]
+    fn d1_independent_startups_match_at_1_4_8_workers() -> Result<()> {
+        let serial = sweep(1)?;
+        for workers in [4, 8] {
+            for (a, b) in serial.iter().zip(sweep(workers)?) {
+                assert_eq!(a.canonical_state_hash, b.canonical_state_hash);
+                assert_eq!(a.prefix_steps, b.prefix_steps);
+                assert_eq!(a.prefix_rejected, b.prefix_rejected);
+                assert_eq!(a.scenarios.len(), b.scenarios.len());
+                for (x, y) in a.scenarios.iter().zip(b.scenarios) {
+                    assert_eq!(x.suffix_steps, y.suffix_steps);
+                    assert_eq!(x.suffix_rejected, y.suffix_rejected);
+                    assert_eq!(x.waveform_sha256, y.waveform_sha256);
+                    match (&x.outcome, &y.outcome) {
+                        (Outcome::Aborted(i), Outcome::Aborted(j)) => {
+                            assert_eq!(i, j);
+                            assert_eq!(i.abort_time.to_bits(), j.abort_time.to_bits());
+                        }
+                        (Outcome::Full(i), Outcome::Full(j)) => {
+                            assert_eq!(i.verdict, j.verdict);
+                            assert_eq!(i.violated_clause, j.violated_clause);
+                            assert_eq!(i.accepted_steps, j.accepted_steps);
+                        }
+                        _ => panic!("changed outcome at {workers} workers"),
+                    }
+                }
+            }
+        }
+        println!("D1 matched all ordered outcomes, abort times, steps and waveform SHA-256 at 1/4/8 workers");
+        Ok(())
+    }
+
+    #[test]
+    fn uninterrupted_gear_matches_cold_and_portable_resume() -> Result<()> {
+        let deck = "RC with stored history
+V1 in 0 SIN(0 1 10meg)
+R1 in out 1k
+C1 out 0 2p
+.option method=gear
+.tran 1n 80n";
+        let at = 21.3e-9;
+        let campaign = ForkWatchCampaign::from_spice(deck, at, &[])?;
+        let out = campaign.node("out")?;
+        let watch = WatchSpec::SettleWithinBy {
+            probe: out,
+            target: 0.,
+            band: 1.1,
+            hold_duration: 30e-9,
+            deadline: 32e-9,
+        };
+        let report = campaign.run(&[Scenario::default()], Watch::OnFailure(&watch), 1)?;
+        let full = report.full_trajectories()?[0];
+        assert_eq!(full.verdict, Some(IrreversiblyPassed));
+        let fresh = || {
+            Simulator::new(
+                campaign.circuit.clone(),
+                campaign.netlist.deck.transient_config()?,
+                vec![],
+                true,
+            )
+        };
+        let mut cold = fresh()?;
+        let mut samples = full.samples();
+        let same = |sim: &Simulator, (time, state): (f64, &[f64])| {
+            assert_eq!(sim.time.to_bits(), time.to_bits());
+            assert_eq!(sim.x.len(), state.len());
+            assert!(sim
+                .x
+                .iter()
+                .zip(state)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        };
+        same(&cold, samples.next().unwrap());
+        while cold.time < at {
+            let step = cold.step(at)?.0;
+            same(&cold, samples.next().unwrap());
+            cold.recycle_step(step);
+        }
+        let cp = cold.checkpoint(b"startup")?;
+        let mut resumed = fresh()?;
+        resumed.resume(&cp)?;
+        while cold.time < campaign.stop {
+            let a = cold.step(campaign.stop)?.0;
+            let b = resumed.step(campaign.stop)?.0;
+            let expected = samples.next().unwrap();
+            same(&cold, expected);
+            same(&resumed, expected);
+            cold.recycle_step(a);
+            resumed.recycle_step(b);
+        }
+        assert!(samples.next().is_none());
+        assert_eq!(cold.stats.accepted, full.accepted_steps);
+        assert_eq!(cold.trajectory_digest(), resumed.trajectory_digest());
+        let final_v = full.continuous_qoi(|run| run.samples().next_back().unwrap().1[out.0])?;
+        assert_eq!(final_v.to_bits(), cold.voltage(out).to_bits());
+        assert!(full.continuous_qoi(|_| f64::NAN).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn jump_is_instantaneous_and_the_last_limit_closes_the_watch() -> Result<()> {
+        let at = 1e-9;
+        let campaign =
+            ForkWatchCampaign::from_spice("Load pulse\nR1 out 0 1k\n.tran 1n 4n", at, &["out"])?;
+        let probe = campaign.node("out")?;
+        let pulse = Scenario {
+            parameters: &[],
+            stimulus: Stimulus::Norton {
+                port: campaign.port("out")?,
+                conductance: 0.,
+                current: 1e-3,
+                release: Some(campaign.stop),
+            },
+        };
+        let crossing = |deadline, rising| WatchSpec::MustCrossBy {
+            probe,
+            threshold: 0.5,
+            rising,
+            deadline,
+        };
+        for (deadline, pass) in [(at.next_down(), false), (at, true)] {
+            let spec = crossing(deadline, true);
+            let report = campaign.run(&[pulse], Watch::OnDecision(&spec), 1)?;
+            let Outcome::Aborted(early) = report.scenarios[0].outcome else {
+                panic!("missed jump")
+            };
+            assert_eq!(early.passed, pass);
+            assert_eq!(early.abort_time.to_bits(), at.to_bits());
+            assert_eq!(report.total_steps(), u128::from(report.prefix_steps));
+        }
+        let fall = crossing(campaign.stop, false);
+        let high = WatchSpec::NoRailCollapse {
+            probe,
+            min_voltage: 0.5,
+            after_t: 2e-9,
+        };
+        for (spec, verdict) in [
+            (fall.clone(), IrreversiblyPassed),
+            (high.clone(), IrreversiblyFailed),
+            (high.or(fall), IrreversiblyPassed),
+        ] {
+            let report = campaign.run(&[pulse], Watch::OnDecision(&spec), 1)?;
+            let full = report.full_trajectories()?[0];
+            assert_eq!(full.verdict, Some(verdict));
+            let limits: Vec<_> = full
+                .samples()
+                .filter(|(t, _)| *t == campaign.stop)
+                .map(|(_, x)| x[probe.0])
+                .collect();
+            assert_eq!(limits.len(), 2);
+            assert!(limits[0] > 0.9 && limits[1] < 0.1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bad_inputs_cannot_publish_partial_results_or_change_the_snapshot() -> Result<()> {
+        let text = "RC\n.param r=1k\nV1 in 0 1\nR1 in out {r}\nC1 out 0 1p\n.tran 1n 4n";
+        for time in [-1., f64::NAN, f64::INFINITY, 5e-9] {
+            assert!(ForkWatchCampaign::from_spice(text, time, &[]).is_err());
+        }
+        assert!(ForkWatchCampaign::from_spice("No tran\nR1 p 0 1k", 0., &[]).is_err());
+        assert!(ForkWatchCampaign::from_spice(text, 0., &["unknown"]).is_err());
+        let campaign = ForkWatchCampaign::from_spice(text, 0., &["out"])?;
+        let valid = Scenario::default();
+        let run = |cases: &[Scenario<'_>]| campaign.run(cases, Watch::Disabled, 4);
+        let before = run(&[valid])?;
+        assert_eq!(before.prefix_steps, 0);
+        assert!(campaign.run(&[valid], Watch::Disabled, 0).is_err());
+        assert!(run(&[]).is_err());
+        for parameters in [[("typo", 1.)], [("r", f64::NAN)], [("r", 0.)]] {
+            assert!(run(&[
+                valid,
+                Scenario {
+                    parameters: &parameters,
+                    ..valid
+                }
+            ])
+            .is_err());
+        }
+        for (conductance, release) in [
+            (-1., None),
+            (0., Some(0.)),
+            (0., Some(f64::NAN)),
+            (0., Some(1.)),
+        ] {
+            let stimulus = Stimulus::Norton {
+                port: campaign.port("out")?,
+                conductance,
+                current: 0.,
+                release,
+            };
+            assert!(run(&[Scenario { stimulus, ..valid }]).is_err());
+        }
+        let bad = WatchSpec::NoRailCollapse {
+            probe: Node(999),
+            min_voltage: 0.,
+            after_t: 0.,
+        };
+        assert!(campaign.run(&[valid], Watch::OnFailure(&bad), 1).is_err());
+        let after = run(&[valid])?;
+        assert_eq!(before.canonical_state_hash, after.canonical_state_hash);
+        assert_eq!(
+            before.scenarios[0].waveform_sha256,
+            after.scenarios[0].waveform_sha256
+        );
+        Ok(())
+    }
+}

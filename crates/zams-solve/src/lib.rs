@@ -6,6 +6,7 @@ pub mod array_dormancy;
 #[doc(hidden)]
 pub mod benchmarks;
 mod branch_pool;
+pub mod campaign_fork;
 pub mod d1_speculative;
 pub mod dbeta;
 pub mod delta_eco;
