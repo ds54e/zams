@@ -18,6 +18,7 @@ use zams_solve::{
 };
 
 const T: f64 = 1. / 134_217_728.;
+const REFERENCE_INTERVALS: usize = 64;
 
 fn shooting(period: f64) -> Shooting {
     Shooting {
@@ -150,7 +151,27 @@ const NAMES: [&str; 7] = [
     "forced", "PSTB", "varactor", "PAC/PXF", "tank", "phase", "Poincare",
 ];
 
+#[track_caller]
+fn assert_ppm(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() <= 1e-6 * expected.abs(),
+        "got {actual:e}, expected {expected:e} within 1 ppm"
+    );
+}
+
+#[track_caller]
+fn assert_complex_ppm(actual: Complex64, re: f64, im: f64) {
+    let expected = Complex64::new(re, im);
+    assert!(
+        (actual - expected).abs() <= 1e-6 * expected.abs(),
+        "got {actual:?}, expected {expected:?} within 1 ppm"
+    );
+}
+
 fn run(workers: usize, intervals: usize) -> Result<(Vec<u64>, [u128; 7])> {
+    // Compare physical quantities on the 106c1645 reference mesh. Rounding
+    // in libm (e.g. hypot in the Floquet spectrum) varies across platforms.
+    let check_reference = intervals == REFERENCE_INTERVALS;
     let mut bits = Vec::new();
     let mut times = [0; 7];
     for nonlinear in [false, true] {
@@ -172,6 +193,21 @@ fn run(workers: usize, intervals: usize) -> Result<(Vec<u64>, [u128; 7])> {
             let point = orbit.pac(hz, &rhs, tap, 1)?;
             let table = orbit.pxf(hz, tap, &[-1, 0, 1])?;
             times[3] = start.elapsed().as_nanos();
+            if check_reference {
+                assert_ppm(orbit.samples().next().unwrap().1[tap.0], 0.4206843142);
+                assert_complex_ppm(point.strobe, 32.92461774, -23.34093398);
+                assert_complex_ppm(point.sideband, -0.9343506944, 2.818303695);
+                // Drive and sense gains in input bands -1, 0, +1.
+                let pxf = &table.points;
+                assert_eq!(pxf.len(), 3);
+                assert!(pxf.iter().all(|row| row.gains.len() == 2));
+                assert_complex_ppm(pxf[0].gains[0], -7.52083994e-3, 5.49059148e-4);
+                assert_complex_ppm(pxf[0].gains[1], -2.08298776e-4, -1.17437588e-5);
+                assert_complex_ppm(pxf[1].gains[0], 0.9711341101, -0.03739267025);
+                assert_complex_ppm(pxf[1].gains[1], 0.02707258355, -0.001545757384);
+                assert_complex_ppm(pxf[2].gains[0], 7.32475696e-3, -5.26287837e-4);
+                assert_complex_ppm(pxf[2].gains[1], 1.96378928e-4, -4.74928657e-5);
+            }
             bits.extend(complex(point.strobe));
             bits.extend(complex(point.sideband));
             for row in table.points {
@@ -183,6 +219,16 @@ fn run(workers: usize, intervals: usize) -> Result<(Vec<u64>, [u128; 7])> {
             times[1] = start.elapsed().as_nanos();
             assert!(report.complete);
             assert_eq!(report.multipliers.len(), sim.x.len());
+            if check_reference {
+                assert_ppm(orbit.samples().next().unwrap().1[tap.0], 0.4612035559);
+                assert_complex_ppm(report.multipliers[0], 0.09700488920, 0.);
+                assert_complex_ppm(report.multipliers[1], 5.21504132e-8, 0.);
+                assert!(report.multipliers[2..].iter().all(|z| z.abs() <= 1e-12));
+                let pstb = &report.points;
+                assert_eq!(pstb.len(), 2);
+                assert_complex_ppm(pstb[0].return_ratio, 0.003113775329, -0.001402908021);
+                assert_complex_ppm(pstb[1].return_ratio, 0.002095985230, -0.002110381132);
+            }
             bits.extend([report.products as u64, report.factor_nnz as u64]);
             bits.extend(report.multipliers.into_iter().flat_map(complex));
             for point in report.points {
@@ -203,6 +249,13 @@ fn run(workers: usize, intervals: usize) -> Result<(Vec<u64>, [u128; 7])> {
     let norm = orbit.phase_normalization_error()?;
     let diffusion = orbit.phase_diffusion()?;
     times[5] = start.elapsed().as_nanos();
+    if check_reference {
+        assert_ppm(orbit.coarse_period, 6.296063392e-9);
+        assert_ppm(orbit.period, 6.294222245e-9);
+        assert_ppm(norm, 1.947453714e-4);
+        assert_ppm(diffusion.c, 7.760148010e-19);
+        assert_ppm(diffusion.f0_hz, 158875864.4);
+    }
     bits.extend([norm, diffusion.c, diffusion.f0_hz].map(f64::to_bits));
 
     let sim = relaxation(workers, intervals)?;
@@ -212,6 +265,19 @@ fn run(workers: usize, intervals: usize) -> Result<(Vec<u64>, [u128; 7])> {
     let map = event.refined.monodromy(Boundary::Periodic).unwrap();
     let (dx, dt) = map.apply_with_time(&[1., -0.5, 0.25]).unwrap();
     times[6] = start.elapsed().as_nanos();
+    if check_reference {
+        assert_ppm(event.coarse.period, 0.8862445103);
+        assert_ppm(event.refined.period, 0.8862828822);
+        // The section fixes the only storage voltage. The state tangent
+        // vanishes, but the return time still depends on the perturbation.
+        for modes in [&event.multipliers, &event.refined_multipliers] {
+            assert_eq!(modes.len(), sim.x.len());
+            assert!(modes.iter().all(|z| z.abs() <= 1e-12));
+        }
+        assert_eq!(dx.len(), sim.x.len());
+        assert!(dx.iter().all(|x| x.abs() <= 1e-12));
+        assert_ppm(dt, 0.3999845956);
+    }
     bits.push(event.newton_iterations as u64);
     for mesh in [&event.coarse, &event.refined] {
         bits.extend([mesh.period.to_bits(), mesh.closure_error.to_bits()]);
@@ -230,17 +296,11 @@ fn run(workers: usize, intervals: usize) -> Result<(Vec<u64>, [u128; 7])> {
 
 #[test]
 fn shooting_and_monodromy_are_bit_exact() -> Result<()> {
-    let (bits, _) = run(1, 64)?;
-    // 106c1645, including signed zeros and both sides of each section landing.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
-    {
-        let hash = bits.iter().fold(zams_solve::FNV_OFFSET, |h, x| {
-            zams_solve::fnv1a(h, &x.to_le_bytes())
-        });
-        assert_eq!(hash, 0x3d87_0d03_9ec1_d527);
-    }
+    let (bits, _) = run(1, REFERENCE_INTERVALS)?;
+    // On each platform compare every word, including signed zeros and
+    // both sides of each section landing, exactly across worker counts.
     for workers in [4, 8] {
-        let (actual, _) = run(workers, 64)?;
+        let (actual, _) = run(workers, REFERENCE_INTERVALS)?;
         assert_eq!(actual.len(), bits.len());
         for (i, (x, y)) in bits.iter().zip(actual).enumerate() {
             assert_eq!(*x, y, "{workers}T word {i}");
