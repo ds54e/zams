@@ -336,6 +336,14 @@ pub fn resolve_install_root(explicit: Option<&Path>) -> PathBuf {
         .expect("invalid Zams installation paths")
 }
 
+// Follow the selected root, but never a directory link within it.
+fn require_root(path: &Path) -> Result<()> {
+    if !fs::metadata(path).at(path)?.is_dir() {
+        return Err(format!("expected a directory: {}", path.display()).into());
+    }
+    Ok(())
+}
+
 fn require_dir(path: &Path) -> Result<()> {
     if !fs::symlink_metadata(path).at(path)?.is_dir() {
         return Err(format!("expected a directory, no symlinks: {}", path.display()).into());
@@ -355,23 +363,32 @@ pub fn regular_file(path: &Path) -> Result<bool> {
     Ok(publish::check_pointer(path).at(path)?)
 }
 
-/// Check existing components before creating directories or resolving a cache hit.
-pub fn check_dir_path(dir: &Path) -> Result<()> {
-    let mut path = PathBuf::new();
-    for part in dir.components() {
-        path.push(part);
-        if !matches!(part, std::path::Component::Normal(_)) {
-            continue;
-        }
-        #[cfg(target_os = "macos")]
-        if matches!(path.to_str(), Some("/tmp" | "/var" | "/etc")) {
-            continue;
-        }
-        match path.symlink_metadata().at(dir) {
-            Ok(m) if m.is_symlink() => return Err(format!("symlink in {}", path.display()).into()),
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
+// A managed directory may be absent before installation.
+fn check_dir(dir: &Path) -> Result<()> {
+    match dir.symlink_metadata().at(dir) {
+        Ok(m) if m.is_symlink() => Err(format!("symlink in {}", dir.display()).into()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// The user-selected root may be a link. Check every component we append to it.
+pub fn check_dir_path(root: &Path, dir: &Path) -> Result<()> {
+    let mut path = root.to_owned();
+    for part in dir.strip_prefix(root)?.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(format!("invalid directory under {}", root.display()).into());
+        };
+        path.push(name);
+        check_dir(&path)?;
+    }
+    Ok(())
+}
+
+// Under an XDG home, Zams owns both components of the default root.
+fn check_xdg_root(home: Option<&Path>, root: &Path) -> Result<()> {
+    if let Some(home) = home.filter(|home| root == home.join("zams/osdi")) {
+        check_dir_path(home, root)?;
     }
     Ok(())
 }
@@ -388,8 +405,7 @@ fn exists_without_following(path: &Path) -> io::Result<bool> {
 /// Resolve a single, complete installation. Old directories are kept so a
 /// reader can continue to use its returned path across an update.
 pub fn current_bundle_dir(dest_dir: &Path) -> Result<PathBuf> {
-    check_dir_path(dest_dir)?;
-    require_dir(dest_dir)?;
+    require_root(dest_dir)?;
     Ok(dest_dir.join(read_pointer(dest_dir, "current")?))
 }
 
@@ -418,9 +434,8 @@ struct Stage(PathBuf);
 
 impl Stage {
     fn new(dest: &Path) -> Result<Self> {
-        check_dir_path(dest)?;
         fs::create_dir_all(dest).at(dest)?;
-        require_dir(dest)?;
+        require_root(dest)?;
         private_dir(dest, "stage").map(Self)
     }
 }
@@ -871,8 +886,9 @@ fn activate(dest: &Path, digest: &str) -> Result<()> {
 }
 
 pub fn rollback(explicit: Option<&Path>) -> Result<PathBuf> {
-    let dest = ZamsPaths::from_env()?.install_root(explicit)?;
-    check_dir_path(&dest)?;
+    let paths = ZamsPaths::from_env()?;
+    let dest = paths.install_root(explicit)?;
+    check_xdg_root(paths.data_home.as_deref(), &dest)?;
     if !exists_without_following(&dest)? {
         return Err(format!(
             "no previous OSDI bundle: install root {} does not exist",
@@ -880,7 +896,7 @@ pub fn rollback(explicit: Option<&Path>) -> Result<PathBuf> {
         )
         .into());
     }
-    require_dir(&dest)?;
+    require_root(&dest)?;
     let pointer = dest.join("previous");
     if !publish::check_pointer(&pointer).at(&pointer)? {
         return Err("no previous OSDI bundle".into());
@@ -909,6 +925,7 @@ pub fn rollback(explicit: Option<&Path>) -> Result<PathBuf> {
 }
 
 fn cache_archive(archive: &Path, cache: &Path, digest: &str) -> Result<()> {
+    check_dir(cache)?;
     let tmp = Stage::new(cache)?;
     let snapshot = tmp.0.join("archive");
     publish::create_no_clobber(archive, &snapshot)?;
@@ -1097,9 +1114,6 @@ fn install(
 }
 
 fn copy_archive(source: &Path, archive: &Path) -> Result<()> {
-    if let Some(parent) = source.parent() {
-        check_dir_path(parent)?;
-    }
     require_file(source)?;
     let mut input = File::open(source).at(source)?;
     let mut output = File::create_new(archive).at(archive)?;
@@ -1201,9 +1215,7 @@ pub fn prepare_kit_install<'a>(
     let paths = ZamsPaths::from_env()?;
     let explicit_dest = dest.is_some();
     let dest = paths.install_root(dest.map(Path::new))?;
-    let cache = paths
-        .cache_dir(cache.map(Path::new))
-        .map(|dir| dir.join("archives"));
+    let cache = paths.cache_dir(cache.map(Path::new));
     match (archive, url) {
         (Some(_), Some(_)) => return Err("choose either --from-archive or --url".into()),
         (None, None) if !offline => {
@@ -1224,6 +1236,16 @@ pub fn prepare_kit_install<'a>(
         return Err("--dest must name an installed host engine archive".into());
     }
     Ok(move || {
+        check_xdg_root(paths.data_home.as_deref(), &dest)?;
+        if let Ok(root) = &cache {
+            // A host install can proceed without a usable cache home.
+            check_xdg_root(paths.cache_home.as_deref().filter(|p| p.is_dir()), root)?;
+            if offline {
+                // This also guards cached sums and signatures before verification.
+                check_dir(&root.join("archives"))?;
+            }
+        }
+        let cache = cache.map(|root| root.join("archives"));
         let signed = metadata
             .map(|files| {
                 SignedRelease::verify(
@@ -1255,7 +1277,6 @@ pub fn prepare_kit_install<'a>(
                 let cached = cache
                     .map_err(|e| format!("offline cache: {e}"))?
                     .join(digest.to_ascii_lowercase());
-                check_dir_path(cached.parent().unwrap())?;
                 require_file(&cached).map_err(|e| format!("offline cache: {e}"))?;
                 install(
                     &dest,
@@ -1519,7 +1540,7 @@ pub struct Receipt {
 impl Receipt {
     pub fn read(base: &Path, kit: Kit) -> Result<Option<Self>> {
         let file = base.join(kit.name());
-        check_dir_path(base)?;
+        check_dir(base)?;
         if !regular_file(&file)? {
             return Ok(None);
         }
@@ -1558,6 +1579,7 @@ impl ModelStore {
                 if exists_without_following(&root.join("current"))?
                     || exists_without_following(&root.join(".install.lock"))? =>
             {
+                check_xdg_root(paths.data_home.as_deref(), &root)?;
                 let bundle = current_bundle_dir(&root)?;
                 let file = bundle.join("manifest.json");
                 require_file(&file)?;
@@ -1630,12 +1652,18 @@ impl ModelStore {
         if let Some(dir) = &self.local_cache {
             return Ok(dir.clone());
         }
-        Ok(self.paths.cache_dir(None)?.join("pdk"))
+        self.shared_cache()
+    }
+
+    fn shared_cache(&self) -> Result<PathBuf> {
+        let root = self.paths.cache_dir(None)?;
+        check_xdg_root(self.paths.cache_home.as_deref(), &root)?;
+        Ok(root.join("pdk"))
     }
 
     pub fn install_cache(&self, kit: Kit) -> Result<PathBuf> {
         let base = self.cache()?;
-        check_dir_path(&base)?;
+        check_dir(&base)?;
         regular_file(&base.join(kit.name()))?;
         regular_file(&base.join(format!("{kit}.lock")))?;
         Ok(base)
@@ -1656,7 +1684,7 @@ impl ModelStore {
                 return Ok(None);
             }
         }
-        let base = self.paths.cache_dir(None)?.join("pdk");
+        let base = self.shared_cache()?;
         Ok(Receipt::read(&base, kit)?
             .and_then(|entry| entry.cards)
             .map(|key| base.join(key)))
@@ -1763,7 +1791,6 @@ impl ModelStore {
         // A directly selected flat directory is a trusted native input, like
         // --osdi. Never auto-load loose files from a source tree fallback.
         if self.paths.osdi.is_some() {
-            check_dir_path(&self.bundle)?;
             let path = self.bundle.join(engine.filename());
             if regular_file(&path)? {
                 let digest = sha256_file(&path)?;

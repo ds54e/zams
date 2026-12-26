@@ -482,6 +482,78 @@ fn links_in_sources_cache_records_locks_and_hits_are_never_followed() {
 
 #[cfg(unix)]
 #[test]
+fn linked_user_roots_allow_installs_and_reject_interior_links() {
+    use std::os::unix::fs::symlink;
+    let b = Bench::new();
+    let hash = flat(&b);
+    symlink(b.0.join("cache"), b.0.join("home/.cache")).unwrap();
+    let kits = b.0.join("kits");
+    fs::create_dir(&kits).unwrap();
+    symlink(&kits, b.0.join("pdks")).unwrap();
+    symlink(b.0.join("flat"), kits.join("active")).unwrap();
+    let models = b.0.join("flat/pdk_models");
+    let index = models.join("sky130-models").join(Kit::SKY_INDEX);
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    fs::write(index, ".lib tt\n.endl").unwrap();
+    let install = ["pdk", "install", "sky130", "--from", "pdks/active"];
+    let run = |args: &[&str]| {
+        b.command(args)
+            .env_remove("XDG_CACHE_HOME")
+            .output()
+            .unwrap()
+    };
+    let out = run(&install);
+    assert!(out.status.success(), "{out:?}");
+    let receipt = b.0.join(CACHE).join("sky130");
+    let saved = fs::read_to_string(&receipt).unwrap();
+    assert!(saved.starts_with(&hash));
+    let report = run(DOCTOR);
+    assert!(report.status.success(), "{report:?}");
+    let report = json::parse(std::str::from_utf8(&report.stdout).unwrap());
+    assert_eq!(report["pdks"]["sky130"]["status"].string(), "installed");
+
+    for path in [models, b.0.join("cache/zams/osdi")] {
+        let backup = b.0.join("real");
+        fs::rename(&path, &backup).unwrap();
+        symlink(&backup, &path).unwrap();
+        let out = run(&install);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("symlink"));
+        assert_eq!(fs::read_to_string(&receipt).unwrap(), saved);
+        fs::remove_file(&path).unwrap();
+        fs::rename(&backup, path).unwrap();
+    }
+
+    let digest = host_archive(&b);
+    let mut args = archive_args(&digest);
+    fs::rename(b.0.join("kit.tar.gz"), kits.join("kit.tar.gz")).unwrap();
+    args[3] = "pdks/kit.tar.gz";
+    args[7] = "pdks/nested";
+    b.ok(&args);
+    assert_eq!(b.text("kits/nested/current"), digest);
+    symlink(kits.join("nested"), b.0.join(STORE)).unwrap();
+    let offline = [
+        "pdk",
+        "install",
+        "--offline",
+        "--sha256",
+        &digest,
+        "--dest",
+        STORE,
+    ];
+    b.ok(&offline);
+    let report = b.ok(&[DOCTOR, &["--dest", STORE]].concat());
+    assert_eq!(json::parse(&report)["status"].string(), "pass");
+    let archives = b.0.join("cache/zams/osdi/archives");
+    let backup = b.0.join("real");
+    fs::rename(&archives, &backup).unwrap();
+    symlink(backup, archives).unwrap();
+    assert!(b.error(&offline).contains("symlink"));
+    assert_eq!(b.text("kits/nested/current"), digest);
+}
+
+#[cfg(unix)]
+#[test]
 fn linked_parents_dangling_pointers_and_card_indices_fail_closed() {
     use std::os::unix::fs::symlink;
     let b = Bench::new();
@@ -489,11 +561,6 @@ fn linked_parents_dangling_pointers_and_card_indices_fail_closed() {
     let store = b.0.join(STORE);
     let external = b.0.join("external");
     fs::create_dir(&external).unwrap();
-    symlink(&external, b.0.join("link")).unwrap();
-    let mut args = archive_args(&digest);
-    args[7] = "link/nested";
-    assert!(b.error(&args).contains("symlink"));
-    assert!(!external.join("nested").exists());
     fs::create_dir(&store).unwrap();
     for name in ["current", "previous", ".install.lock"] {
         let pointer = store.join(name);
@@ -503,6 +570,10 @@ fn linked_parents_dangling_pointers_and_card_indices_fail_closed() {
         assert!(!external.join("missing").exists());
         fs::remove_file(pointer).unwrap();
     }
+    let generation = store.join(&digest);
+    symlink(&external, &generation).unwrap();
+    assert!(b.error(&archive_args(&digest)).contains("symlink"));
+    assert!(generation.is_symlink() && fs::read_dir(&external).unwrap().next().is_none());
 
     flat(&b);
     let index = b.0.join("flat").join(Kit::GF_INDEX);

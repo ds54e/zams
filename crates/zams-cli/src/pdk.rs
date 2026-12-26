@@ -68,19 +68,16 @@ pub(super) fn library(file: &str) -> Result<Option<PathBuf>> {
         )
         .into());
     }
-    let cards = store.cards(kit)?;
-    if cards.is_none() {
+    let Some((cards, index)) = store.cards(kit)?.zip(kit.index()) else {
         return Err(format!(
             "cannot open include {file}: run zams pdk install {kit} --from DIR with model cards"
         )
         .into());
-    }
-    let path = cards.zip(kit.index()).map(|(dir, index)| dir.join(index));
-    if let Some(index) = &path {
-        check_dir_path(index.parent().unwrap())?;
-        regular_file(index)?;
-    }
-    Ok(path)
+    };
+    let index = cards.join(index);
+    check_dir_path(cards.parent().unwrap(), index.parent().unwrap())?;
+    regular_file(&index)?;
+    Ok(Some(index))
 }
 
 // While large corner files are being hashed, prime the OSDI reader's
@@ -220,7 +217,7 @@ fn stage_gf180(root: &Path, cards: &Path) -> Result<bool> {
     ];
     for dir in dirs {
         let src = root.join(dir);
-        check_dir_path(&src)?;
+        check_dir_path(root, &src)?;
         for name in [GF_INDEX, "gf180mcu.lib.spice", "gf180mcu.lib"] {
             let index = src.join(name);
             if !regular_file(&index)? {
@@ -247,7 +244,7 @@ fn stage_cards(root: &Path, cards: &Path, kit: Kit) -> Result<bool> {
         ],
         Kit::Sky130 => &["pdk_models/sky130-models", ""],
         Kit::Asap7 => {
-            check_dir_path(&root.join("asap7"))?;
+            check_dir_path(root, &root.join("asap7"))?;
             if !root.join("asap7").is_dir() {
                 return Ok(false);
             }
@@ -279,7 +276,7 @@ fn stage_cards(root: &Path, cards: &Path, kit: Kit) -> Result<bool> {
     };
     for dir in dirs {
         let src = root.join(dir);
-        check_dir_path(src.join(index).parent().unwrap())?;
+        check_dir_path(root, src.join(index).parent().unwrap())?;
         if regular_file(&src.join(index))? {
             pdk_cards::copy_tree(&src, index, cards, kit)?;
             return Ok(true);
@@ -292,7 +289,7 @@ fn stage_cards(root: &Path, cards: &Path, kit: Kit) -> Result<bool> {
 fn prebuilt(root: &Path, name: &str) -> Result<Option<EngineFile>> {
     use zams_cli::cosim_config::reader::Json;
     let osdi = root.join("osdi");
-    check_dir_path(&osdi)?;
+    check_dir_path(root, &osdi)?;
     let path = match (
         regular_file(&osdi.join(name))?,
         regular_file(&root.join(name))?,
@@ -405,7 +402,7 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<PathBuf> {
     let digest = checked_digest(&path)?;
     check_descriptor(&path, kit, &digest)?;
     let dest = base.join(&digest);
-    check_dir_path(&dest)?;
+    check_dir_path(&base, &dest)?;
     let installed_path = dest.join(name);
     if let Err(e) = fs::rename(&object, &dest) {
         if !dest.symlink_metadata()?.is_dir() {
