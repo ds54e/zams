@@ -1,9 +1,10 @@
-use crate::Result;
+use crate::{workload::Workload, Result};
 use std::collections::BTreeSet;
 
 pub const HELP: &str = "\
 zams-fair-bench [--netlist DECK] ADAPTER... [OPTIONS]
 
+  --suite core|commercial|all Core input (default), five built-in decks, or both
   --zams EXE                  Run Zams sim with --wave-grid accepted
   --presets cx,ax,mx          Zams presets (default all)
   --threads 1,4,8             Worker counts for each preset and ngspice (default all)
@@ -26,14 +27,16 @@ zams-fair-bench [--netlist DECK] ADAPTER... [OPTIONS]
   --max-ps PS                 Peak absolute crossing shift limit (default 0)
                               Explicit limit requires at least one crossing
   --json FILE                 JSON destination (default stdout)
-  --markdown FILE             Markdown destination (default stderr)
+  --markdown-out FILE         Markdown leaderboard (alias --markdown, default stderr)
 
-Commands and imported files are repeatable. All timed adapters require a netlist.
+Commands and imports are repeatable. Timed core cases require --netlist.
+Commercial decks use v(out) and deck-specific levels. For commercial or all,
+use {workload} in each --csv path, e.g. waves/{workload}.csv.
 Case names include worker counts, e.g. cx-1t, mx-8t, ngspice-klu-4t.
 Every timed process includes setup, parsing, model load, solve and output.
 See README.md for the accuracy contract and external adapter protocol.";
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Adapter {
     Zams(String),
     Ngspice(String),
@@ -47,7 +50,7 @@ impl Adapter {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Case {
     pub name: String,
     pub threads: usize,
@@ -55,8 +58,9 @@ pub(crate) struct Case {
     pub adapter: Adapter,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Signals {
+    pub workload: Workload,
     pub probe: String,
     pub threshold: f64,
     pub code: Option<String>,
@@ -64,6 +68,16 @@ pub(crate) struct Signals {
 }
 
 impl Signals {
+    pub fn new(workload: Workload) -> Self {
+        Self {
+            workload,
+            probe: "v(out)".into(),
+            threshold: workload.spec().1,
+            code: None,
+            bits: vec![],
+        }
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &String> {
         std::iter::once(&self.probe)
             .chain(&self.code)
@@ -71,15 +85,16 @@ impl Signals {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Limits {
     pub peak_mv: f64,
     pub rms_mv: f64,
     pub crossing_ps: Option<f64>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Plan {
+    pub(crate) suite: String,
     pub(crate) cases: Vec<Case>,
     pub(crate) reference: usize,
     pub(crate) netlist: Option<String>,
@@ -122,18 +137,14 @@ fn selection(value: &str, allowed: &[&str]) -> Result<Vec<String>> {
 impl Plan {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut plan = Plan {
+            suite: "core".into(),
             cases: Vec::new(),
             reference: 0,
             netlist: None,
             osdi: None,
             profile: false,
             runs: 4,
-            signals: Signals {
-                probe: "v(out)".into(),
-                threshold: 0.5,
-                code: None,
-                bits: vec![],
-            },
+            signals: Signals::new(Workload::Core),
             limits: Limits::default(),
             json_path: None,
             markdown_path: None,
@@ -148,7 +159,10 @@ impl Plan {
         let mut external = Vec::new();
         let mut seen = BTreeSet::new();
         let mut args = args.into_iter();
-        while let Some(flag) = args.next() {
+        while let Some(mut flag) = args.next() {
+            if flag == "--markdown-out" {
+                flag = "--markdown".into();
+            }
             if !matches!(flag.as_str(), "--csv" | "--command") && !seen.insert(flag.clone()) {
                 return Err(format!("duplicate {flag}").into());
             }
@@ -158,6 +172,7 @@ impl Plan {
                     .ok_or_else(|| format!("missing value for {flag}"))
             };
             match flag.as_str() {
+                "--suite" => plan.suite = next()?,
                 "--netlist" => plan.netlist = Some(next()?),
                 "--reference" => reference = Some(next()?),
                 "--runs" => plan.runs = count(&next()?)?,
@@ -197,6 +212,15 @@ impl Plan {
             }
         }
 
+        if !matches!(plan.suite.as_str(), "core" | "commercial" | "all") {
+            return Err("expected --suite core, commercial or all".into());
+        }
+        let core_flags = ["--netlist", "--code", "--bits", "--threshold-v"];
+        if plan.suite == "commercial"
+            && (core_flags.iter().any(|f| seen.contains(*f)) || plan.signals.probe != "v(out)")
+        {
+            return Err("commercial supplies its own decks, v(out) probe and thresholds".into());
+        }
         if plan.json_path.is_some() && plan.json_path == plan.markdown_path {
             return Err("use distinct report files".into());
         }
@@ -276,7 +300,11 @@ impl Plan {
             {
                 return Err(format!("invalid or duplicate case name {}", case.name).into());
             }
-            if !matches!(case.adapter, Adapter::Import) && plan.netlist.is_none() {
+            if matches!(case.adapter, Adapter::Import) {
+                if plan.suite != "core" && !case.path.contains("{workload}") {
+                    return Err("suite imports require {workload} in --csv paths".into());
+                }
+            } else if plan.netlist.is_none() && plan.suite != "commercial" {
                 return Err("timed cases require --netlist".into());
             }
         }

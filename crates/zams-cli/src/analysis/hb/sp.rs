@@ -15,6 +15,7 @@ pub(super) fn run(
             && !matches!(
                 key,
                 "--sp"
+                    | "--hb-precond"
                     | "--fund"
                     | "--harmonics"
                     | "--offsets"
@@ -56,7 +57,10 @@ pub(super) fn run(
     }
     let circuit = deck.circuit()?;
     circuit.set_osdi_workers(workers);
-    let orbit = circuit.harmonic_balance(fund, k)?;
+    let orbit = match table.hb_krylov {
+        None => circuit.harmonic_balance(fund, k)?,
+        Some(_) => table.orbit(&circuit, fund, k)?,
+    };
     deck.resistances(&circuit)?.check_hb(&orbit)?;
     let points = circuit.hb_sp_plan(&orbit)?.sweep_full(&offsets, &bands)?;
 

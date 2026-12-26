@@ -236,6 +236,21 @@ pub fn prepare(args: &mut Vec<String>) -> Result<()> {
         .unwrap_or_default();
     let has = |key: &str| args.iter().any(|a| a == key);
     let alias = aliases(&command, &sub);
+    // Diagnose a shared destination before sp or hb rejects the --json-out alias.
+    if matches!(command.as_str(), "sp" | "hb") && has("--json-out") && has("--touchstone") {
+        let destination = |flag: &str| {
+            let pair = args.windows(2).find(|p| p[0] == flag)?;
+            let path = Path::new(&pair[1]);
+            Some(regular_output_path(path).unwrap_or_else(|_| path.to_owned()))
+        };
+        if let (Some(network), Some(report)) =
+            (destination("--touchstone"), destination("--json-out"))
+        {
+            if network == report {
+                return Err("duplicate output path for --touchstone and --json-out. Use -o FILE.json for a separate report".into());
+            }
+        }
+    }
     let format_json = args.windows(2).any(|p| p == ["--format", "json"]);
     let mut json_out = false;
     let event_query = command == "wave" && sub == "query" && has("--events");
