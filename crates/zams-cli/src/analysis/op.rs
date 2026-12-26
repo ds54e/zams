@@ -884,6 +884,7 @@ pub(crate) fn write_raw(
         Vec::new()
     };
     let signals = Signals::bind(&deck, &c, &defaults, &labels)?;
+    super::distinct_probes(flags, &signals.names)?;
     let (axes, analysis): (&[&str], _) = match &sweep {
         None => (&[], RawAnalysis::Op),
         Some(SourceSweep::Single { source, label, .. }) => (

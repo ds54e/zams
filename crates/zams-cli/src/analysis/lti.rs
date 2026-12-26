@@ -74,6 +74,19 @@ pub(crate) fn prepare_sweep(deck: &LoadedDeck, command: &str, flags: &Flags) -> 
     if frequencies.is_empty() {
         return Err("empty frequency grid".into());
     }
+    // Native sweeps check positive frequencies for normality. Apply the same
+    // rule to CLI interpolation and Spectre's merged explicit frequencies.
+    if matches!(command, "ac" | "stb" | "sens" | "noise" | "sp" | "xf") {
+        crate::limits::points("frequency sweep", frequencies.len())?;
+        for &hz in &frequencies {
+            if hz.is_subnormal() {
+                return Err(format!("subnormal frequency {hz:e} Hz in {command} sweep").into());
+            }
+            if !hz.is_finite() || hz < 0. || (hz == 0. && command == "noise") {
+                return Err(format!("invalid {command} frequency {hz} Hz").into());
+            }
+        }
+    }
     Ok(frequencies)
 }
 
@@ -85,7 +98,7 @@ fn frequency_grid(
 ) -> Result<Vec<f64>> {
     if !sweep_override(flags) {
         let card = card.ok_or("missing frequency sweep card or --start")?;
-        if command == "sp" {
+        if matches!(command, "sp" | "noise") {
             crate::rf::check_frequencies(
                 card.start,
                 card.stop,
@@ -160,7 +173,7 @@ pub(crate) fn fixed_grid(start: f64, stop: f64, points: u64, log: bool) -> Resul
                 (stop - start).mul_add(t, start)
             }
         };
-        if frequencies.last().is_some_and(|&prev| hz <= prev) {
+        if !hz.is_finite() || frequencies.last().is_some_and(|&prev| hz <= prev) {
             return Err("unrepresentable frequency spacing".into());
         }
         frequencies.push(hz);
@@ -363,35 +376,33 @@ pub(super) fn run(
     } else {
         (circuit(deck)?, None)
     };
+    let source = flags
+        .get("--source")
+        .map(|s| deck.element_name(s))
+        .transpose()?;
+    if let Some(name) = source {
+        c.xf_source(name)?;
+    }
     deck.resistances(&c)?.check_implicit_dc(&c)?;
     match command {
         "ac" => {
             let (probes, nodes) = table.waveform_probes(deck, &c, flags, raw::Analysis::Ac)?;
             let mut measures = crate::measure::start(&deck.measures, "ac", &c)?;
             let points = c
-                .map_ac_frequencies(
-                    &freqs,
-                    flags
-                        .get("--source")
-                        .map(|s| deck.element_name(s))
-                        .transpose()?,
-                    workers,
-                    &Backend::Auto,
-                    |point| {
-                        (
-                            phasor_row(
-                                point.frequency_hz,
-                                nodes[0].phasor(|n| ac_value(&point, n)),
-                            ),
-                            nodes[1..]
-                                .iter()
-                                .map(|signal| signal.phasor(|n| ac_value(&point, n)))
-                                .collect::<Vec<_>>(),
-                            crate::measure::ac_readings(&point, &measures),
-                        )
-                    },
-                )
+                .map_ac_frequencies(&freqs, source, workers, &Backend::Auto, |point| {
+                    (
+                        phasor_row(point.frequency_hz, nodes[0].phasor(|n| ac_value(&point, n))),
+                        nodes[1..]
+                            .iter()
+                            .map(|signal| signal.phasor(|n| ac_value(&point, n)))
+                            .collect::<Vec<_>>(),
+                        crate::measure::ac_readings(&point, &measures),
+                    )
+                })
                 .map_err(crate::outcome::execution)?;
+            if points.len() != freqs.len() {
+                return Err("incomplete AC frequency sweep".into());
+            }
             table.columns(ac_columns(&probes))?;
             let mut fields = Vec::with_capacity(1 + 4 * probes.len());
             let mut pairs = Vec::new();
@@ -433,7 +444,7 @@ pub(super) fn run(
             let mut first = true;
             let emit = |hz, row: [Option<f64>; 8]| {
                 if first && row[0].is_some_and(|re| re < 0.) {
-                    eprintln!("warning: negative real loop gain at {hz} Hz. Check for reversed probe {probe} (positive terminal on return, negative on drive) before interpreting margins.");
+                    table.stb_warning = Some(format!("warning: negative real loop gain at {hz} Hz. Check for reversed probe {probe} (positive terminal on return, negative on drive) before interpreting margins."));
                 }
                 first = false;
                 if output_file.is_some() {
@@ -466,10 +477,7 @@ pub(super) fn run(
             } else {
                 card.ok_or("missing noise output probe")?.output.clone()
             };
-            let source = flags
-                .get("--source")
-                .map(|s| deck.element_name(s))
-                .transpose()?
+            let source = source
                 .or_else(|| card.map(|s| s.input.as_str()))
                 .ok_or("missing noise input source")?;
             let origin = deck
@@ -515,6 +523,9 @@ pub(super) fn run(
                             .collect())
                     },
                 )?;
+                if ranked.len() != freqs.len() {
+                    return Err("incomplete grouped noise sweep".into());
+                }
                 let mut grouped = groups::Spectrum::default();
                 let mut samples = Vec::new();
                 for row in ranked {
@@ -549,6 +560,9 @@ pub(super) fn run(
                 let ranked = c
                     .ranked_noise_sweep(&freqs, output, source, limit, workers, &Backend::Auto)
                     .map_err(noise_error)?;
+                if ranked.len() != freqs.len() {
+                    return Err("incomplete ranked noise sweep".into());
+                }
                 table.columns(
                     [
                         "frequency_hz",
@@ -561,7 +575,8 @@ pub(super) fn run(
                     .map(str::to_owned),
                 )?;
                 let names = if group {
-                    noise_names(deck, &c, typed_noise.as_ref(), &ranked[0].contributors)?
+                    let first = ranked.first().ok_or("empty ranked noise sweep")?;
+                    noise_names(deck, &c, typed_noise.as_ref(), &first.contributors)?
                 } else {
                     BTreeMap::new()
                 };
@@ -581,6 +596,9 @@ pub(super) fn run(
                         ));
                     }
                     for (i, (id, power)) in point.contributors.iter().enumerate() {
+                        if !power.is_finite() {
+                            return Err("non-finite ranked noise contribution".into());
+                        }
                         let label = names
                             .get(id)
                             .map_or_else(|| deck.display_name(id), |c| &c.name);
@@ -599,6 +617,9 @@ pub(super) fn run(
                 .into_iter()
                 .map(|s| [s.frequency_hz, s.output_psd, s.input_psd])
                 .collect::<Vec<_>>();
+            if rows.len() != freqs.len() {
+                return Err("incomplete noise frequency sweep".into());
+            }
             table.numeric(
                 ["frequency_hz", "output_psd", "input_psd"].map(String::from),
                 &rows,
@@ -825,6 +846,9 @@ fn periodic_stb(
         }
         (report.points, report.multipliers)
     };
+    if points.len() != frequencies.len() {
+        return Err("incomplete periodic STB sweep".into());
+    }
     table.columns(
         ["record", "frequency_hz", "real", "imag", "magnitude"]
             .into_iter()
@@ -850,7 +874,11 @@ fn periodic_stb(
     // Include algebraic (zero) modes, even for a sweep without any crossings.
     let missing = table.missing();
     let margin_fields = [missing; 5].join(",");
+    let largest = multipliers.first().ok_or("empty Floquet spectrum")?.abs();
     for mu in &multipliers {
+        if !mu.abs().is_finite() {
+            return Err("non-finite Floquet multiplier".into());
+        }
         table.row(&format!(
             "\"floquet_multiplier\",{missing},{},{},{},{margin_fields}",
             mu.re,
@@ -860,7 +888,7 @@ fn periodic_stb(
     }
     writeln!(table.diagnostics,
         "warning: scalar Tian sideband-0 phase margin alone cannot establish LPTV stability. Floquet multipliers are discrete on the shooting mesh. Closed-loop Floquet |mu_max|={}",
-        multipliers[0].abs())?;
+        largest)?;
     if let Some(file) = output_file {
         write_stb(file, &samples)?;
     }
@@ -1029,6 +1057,9 @@ fn phase_batch<const N: usize, T: Copy>(
             false
         }
     });
+    if requested.next().is_some() {
+        return Err("incomplete STB frequency sweep".into());
+    }
     // Probe every midpoint: even similar endpoint gains can hide
     // a full turn. Batch the recursive bisections by depth so each
     // level shares one linearization across all active intervals.
@@ -1071,7 +1102,9 @@ fn phase_batch<const N: usize, T: Copy>(
         let mut next = Vec::new();
         let samples = solve(&probes)?;
         bridge_noise &= samples.iter().all(negligible);
-        debug_assert_eq!(samples.len(), probes.len());
+        if samples.len() != probes.len() {
+            return Err("incomplete STB refinement sweep".into());
+        }
         let (groups, _) = samples.as_chunks::<4>();
         for ((left, right), &[quarter, mid, nearby, three_quarters]) in
             intervals.into_iter().zip(groups)

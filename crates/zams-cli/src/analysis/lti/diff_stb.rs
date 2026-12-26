@@ -62,12 +62,16 @@ pub(super) fn run(
 
     // Only retain return voltage, drive voltage and branch current per leg.
     let solve = |frequencies: &[f64]| {
-        let sweep = |source: &str| {
-            circuit
+        let sweep = |source: &str| -> Result<_> {
+            let points = circuit
                 .map_ac_frequencies(frequencies, Some(source), workers, &Backend::Auto, |ac| {
                     [terminals[0], terminals[1], branches].map(|nodes| nodes.map(|n| ac.x[n.0]))
                 })
-                .map_err(crate::outcome::execution)
+                .map_err(crate::outcome::execution)?;
+            if points.len() != frequencies.len() {
+                return Err("incomplete differential STB sweep".into());
+            }
+            Ok(points)
         };
         let excite = |[plus, minus]: [&str; 2]| -> Result<_> { Ok([sweep(plus)?, sweep(minus)?]) };
         let voltage = excite(probes)?;

@@ -107,6 +107,20 @@ pub(crate) fn solve(
     workers: usize,
     ac: bool,
 ) -> Result<zams_solve::SensitivityTable> {
+    let checked = |result: zams_solve::SensitivityTable, grid: Option<&[f64]>| {
+        if result.parameters.is_empty() || result.points.is_empty() {
+            return Err("empty sensitivity result".into());
+        }
+        if result.points.len() != grid.map_or(1, <[f64]>::len)
+            || result.points.iter().enumerate().any(|(i, point)| {
+                point.frequency_hz != grid.and_then(|hz| hz.get(i).copied())
+                    || point.derivatives.len() != result.parameters.len()
+            })
+        {
+            return Err("incomplete sensitivity result".into());
+        }
+        Ok(result)
+    };
     if flags.get("--analysis").is_some_and(|a| a == "noise") {
         let grid = lti::prepare_sweep(deck, "noise", flags)?;
         let output = if let Some(expr) = flags.get("--probe") {
@@ -117,9 +131,10 @@ pub(crate) fn solve(
                 .ok_or("noise sensitivity requires .noise or --probe")?
                 .resolve_output(c)?
         };
-        return c
+        let result = c
             .noise_sensitivity(&grid, output, None, &Backend::Auto)
-            .map_err(crate::outcome::execution);
+            .map_err(crate::outcome::execution)?;
+        return checked(result, Some(&grid));
     }
     let grid = ac
         .then(|| lti::prepare_sweep(deck, "sens", flags))
@@ -131,14 +146,14 @@ pub(crate) fn solve(
     } else {
         resolve_output(deck, c)?
     };
-    let result = if let Some(grid) = grid {
-        c.ac_sensitivity(&grid, output, &Backend::Auto)
+    let result = if let Some(grid) = &grid {
+        c.ac_sensitivity(grid, output, &Backend::Auto)
             .map_err(crate::outcome::execution)?
     } else {
         c.dc_sensitivity(output, &Backend::Auto)
             .map_err(crate::outcome::execution)?
     };
-    Ok(result)
+    checked(result, grid.as_deref())
 }
 
 pub(super) fn run(
@@ -424,6 +439,9 @@ fn transient(
             .chain(metadata)
             .map(String::from),
     )?;
+    if gradients.len() != labels.len() {
+        return Err("incomplete transient sensitivity result".into());
+    }
     let rows = labels.iter().zip(gradients);
     for (name, d) in table.contributors(rows, |(_, d)| d.derivative.abs()) {
         let label = hb::quoted(name, table.json);

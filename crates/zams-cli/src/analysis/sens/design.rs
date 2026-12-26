@@ -14,6 +14,11 @@ use zams_solve::{
 type Column = BTreeMap<String, f64>;
 type Metrics = Vec<(f64, Column)>;
 
+fn single_point<T>(points: Vec<T>) -> Result<T> {
+    let [point]: [T; 1] = points.try_into().map_err(|_| "expected one design point")?;
+    Ok(point)
+}
+
 #[derive(Default)]
 struct Work {
     plain: usize,
@@ -97,8 +102,8 @@ impl Request<'_> {
 
     fn frequency(&self) -> Result<f64> {
         let hz = scalar(self.flags.get("--start").ok_or("expected --start HZ")?)?;
-        if hz <= 0. {
-            return Err("positive frequency required".into());
+        if hz <= 0. || !hz.is_normal() {
+            return Err("positive normal frequency required".into());
         }
         Ok(hz)
     }
@@ -299,6 +304,9 @@ impl Request<'_> {
                     }
                     .as_ref()
                     .ok_or_else(|| format!("unresolved STB metric {name}"))?;
+                    if m.derivatives.len() != report.parameters.len() {
+                        return Err(format!("incomplete STB derivatives for {name}").into());
+                    }
                     Ok((
                         m.value,
                         report
@@ -339,8 +347,8 @@ impl Request<'_> {
                     .map_err(crate::outcome::execution)?,
                 true,
             ),
-            "ac" => Ok(c
-                .map_ac_frequencies(&[self.frequency()?], None, self.workers, backend, |pt| {
+            "ac" => single_point(
+                c.map_ac_frequencies(&[self.frequency()?], None, self.workers, backend, |pt| {
                     let v = |n: Node| {
                         if n == GROUND {
                             Default::default()
@@ -353,13 +361,17 @@ impl Request<'_> {
                         .map(|&(p, n)| plain((v(p) - v(n)).abs()))
                         .collect()
                 })
-                .map_err(crate::outcome::execution)?
-                .remove(0)),
+                .map_err(crate::outcome::execution)?,
+            ),
             "noise" if pairs.len() == 1 => {
                 let source = self
                     .flags
                     .get("--source")
                     .ok_or("expected --source for noise")?;
+                // The adjoint computes output PSD without using the input
+                // drive. Bind it just as the forward noise solve does.
+                let source = deck.element_name(source)?;
+                c.xf_source(source).map_err(crate::outcome::input)?;
                 if grad {
                     table(
                         c.noise_sensitivity(&[self.frequency()?], pairs[0], None, backend)
@@ -367,17 +379,16 @@ impl Request<'_> {
                         false,
                     )
                 } else {
-                    Ok(vec![plain(
-                        c.noise_sweep_with_workers(
+                    let points = c
+                        .noise_sweep_with_workers(
                             &[self.frequency()?],
                             pairs[0],
                             source,
                             self.workers,
                             backend,
                         )
-                        .map_err(crate::outcome::execution)?[0]
-                            .output_psd,
-                    )])
+                        .map_err(crate::outcome::execution)?;
+                    Ok(vec![plain(single_point(points)?.output_psd)])
                 }
             }
             _ => Err("expected dc, ac, tran, stb or single-probe noise".into()),
@@ -415,6 +426,9 @@ fn table(t: SensitivityTable, magnitude: bool) -> Result<Metrics> {
         .into_iter()
         .map(|p| {
             let v = p.output;
+            if p.derivatives.len() != t.parameters.len() {
+                return Err("incomplete design derivatives".into());
+            }
             if magnitude && v.abs() == 0. {
                 return Err("magnitude kink".into());
             }
@@ -655,6 +669,14 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         probes: Vec::new(),
     };
     let values_only = flags.contains_key("--values");
+    if flags.contains_key("--source") && req.analysis != "noise" {
+        return Err("--source requires --analysis noise for design sensitivity".into());
+    }
+    if flags.contains_key("--start") && matches!(req.analysis, "dc" | "tran") {
+        return Err(
+            "--start cannot select a frequency for DC or transient design sensitivity".into(),
+        );
+    }
 
     let start = Instant::now();
     let deck = req.load(None)?;
@@ -673,6 +695,7 @@ fn report(flags: &Flags, work: &mut Work) -> Result<()> {
         return Err("expected --probe".into());
     };
     req.probes = probe.split(';').map(str::trim).collect();
+    super::super::distinct_probes(flags, &req.probes)?;
     work.nanos[0] = start.elapsed().as_nanos();
     // Only the requested design point is subject to deck limits. Perturbed
     // points are internal to the derivative calculation.

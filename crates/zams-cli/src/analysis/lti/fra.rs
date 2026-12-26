@@ -15,6 +15,10 @@ pub(super) fn run(
         .map(|s| crate::periodic::forced_period(s))
         .transpose()?;
     let circuit = circuit(deck)?;
+    circuit.validate_stb_probe(probe)?;
+    if freqs.contains(&0.) {
+        return Err("FRA requires positive tones".into());
+    }
     if circuit.has_discrete_switches() && period.is_none() {
         return Err("switched FRA requires --period".into());
     }
@@ -72,6 +76,9 @@ pub(super) fn run(
     let points = sim
         .fra(freqs, probe, options)
         .map_err(crate::periodic::event_error)?;
+    if points.len() != freqs.len() {
+        return Err("incomplete FRA frequency sweep".into());
+    }
     table.columns(
         [
             "frequency_hz",
@@ -86,6 +93,13 @@ pub(super) fn run(
         .map(String::from),
     )?;
     for p in points {
+        if !p.voltage.is_finite()
+            || !p.tian.is_finite()
+            || !p.directed.is_finite()
+            || !p.linearity_error.is_finite()
+        {
+            return Err(format!("non-finite FRA response at {} Hz", p.frequency_hz).into());
+        }
         let exit = if p.linearity_error > tolerance {
             Exit::Inconclusive
         } else {
@@ -105,7 +119,7 @@ pub(super) fn run(
                 p.frequency_hz
             )?;
         }
-        crate::outcome::check(check);
+        table.fra_checks.push(check);
         table.numeric_row(
             [
                 p.frequency_hz,
