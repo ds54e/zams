@@ -138,7 +138,7 @@ fn hierarchical_pex_matches_release_bits() {
     config.method = Method::SpiceTrap;
     config.chgtol = Some(1e-14);
     config.rtol = 1e-3;
-    for threads in [1, 4, 8] {
+    let [exact_1t, exact_4t, exact_8t] = [1, 4, 8].map(|threads| {
         let c = parse_netlist(&text).unwrap();
         let (ground, edges, ports) = rc(&c);
         assert_eq!((c.named_nodes().count(), ground), (134, 136));
@@ -163,24 +163,24 @@ fn hierarchical_pex_matches_release_bits() {
         assert_eq!(reduced.verification, ticer::Verification::Exact);
         assert_eq!(work(reduced.original), (120, 904, 9));
         assert_eq!(work(reduced.reduced), (36, 400, 9));
-        assert_eq!(reduction_hash(&reduced), 0x886a_b137_3da1_3b2b);
+        let reduction = reduction_hash(&reduced);
         config.osdi_workers = threads;
         let mut sim = Simulator::new(c, config.clone(), vec![], true).unwrap();
-        assert_eq!(
-            hash_state(FNV_OFFSET, sim.time, &sim.x),
-            0x8555_2764_bf0a_661a
-        );
+        let initial = hash_state(FNV_OFFSET, sim.time, &sim.x);
         sim.advance(500e-12).unwrap();
         // Includes time and every unknown at every accepted step and jump.
-        assert_eq!(sim.trajectory_digest(), Some(0x5f1d_bccd_fe9c_de74));
-    }
+        let trajectory = sim.trajectory_digest().expect("missing trajectory digest");
+        (reduction, initial, trajectory)
+    });
+    assert_eq!(exact_4t, exact_1t);
+    assert_eq!(exact_8t, exact_1t);
 
     // Cross the 512-port threshold so CI covers both serial and parallel
     // replays of the probe factors. No time limits are imposed here.
     let c = parse_netlist(&pex(52, 10)).unwrap();
     let (ground, edges, ports) = rc(&c);
     assert_eq!(circuit_hash(&c, &edges), 0xf7e6_5260_ddf4_1247);
-    for threads in [1, 4, 8] {
+    let [sampled_1t, sampled_4t, sampled_8t] = [1, 4, 8].map(|threads| {
         let r = reduce(ground, &edges, &ports, threads);
         assert_eq!(r.verification, ticer::Verification::Sampled16);
         assert_eq!(
@@ -189,7 +189,19 @@ fn hierarchical_pex_matches_release_bits() {
         );
         assert_eq!(work(r.original), (5200, 28808, 2));
         assert_eq!(work(r.reduced), (1560, 12168, 2));
-        assert_eq!(reduction_hash(&r), 0xbd01_6b0b_cfde_0548);
+        reduction_hash(&r)
+    });
+    assert_eq!(sampled_4t, sampled_1t);
+    assert_eq!(sampled_8t, sampled_1t);
+
+    // Platform math libraries can round hypot, powf and cbrt differently.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    {
+        let (reduction, initial, trajectory) = exact_1t;
+        assert_eq!(reduction, 0x886a_b137_3da1_3b2b);
+        assert_eq!(initial, 0x8555_2764_bf0a_661a);
+        assert_eq!(trajectory, 0x5f1d_bccd_fe9c_de74);
+        assert_eq!(sampled_1t, 0xbd01_6b0b_cfde_0548);
     }
 }
 
