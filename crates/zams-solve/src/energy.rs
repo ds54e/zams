@@ -34,29 +34,50 @@ struct Work {
     charge: f64,
     source: bool,
 }
-type Ledger = BTreeMap<String, Work>;
+// Repeated labels share a slot. Emit only contributing slots, in name order.
+#[derive(Default)]
+struct Ledger {
+    names: BTreeMap<String, usize>,
+    work: Vec<Option<Work>>,
+}
+impl Ledger {
+    fn slot(&mut self, label: &str) -> usize {
+        if let Some(&id) = self.names.get(label) {
+            return id;
+        }
+        let id = self.work.len();
+        self.names.insert(label.to_owned(), id);
+        self.work.push(None);
+        id
+    }
+}
 
 // Every segment shares the immutable device layout. Resolve instance
 // identities once, retaining the segment-specific switch and driver states.
 struct Names<'a> {
+    devices: Vec<usize>,
     sources: Vec<Option<String>>,
     switches: Vec<Option<&'a str>>,
-    native: Vec<Option<&'a str>>,
+    native: Vec<String>,
     builtin: Vec<Option<&'a str>>,
     diodes: Vec<Option<&'a str>>,
 }
 impl<'a> Names<'a> {
-    fn new(c: &'a Circuit) -> Self {
+    fn new(c: &'a Circuit, ledger: &mut Ledger) -> Self {
         let core = &c.core;
         let mut sources = vec![None; core.sources.len()];
         let mut switches = vec![None; c.switches.len()];
-        let mut native = vec![None; core.recipes.len()];
+        let mut native: Vec<_> = (0..core.recipes.len())
+            .map(|i| format!("osdi[{i}]"))
+            .collect();
         let mut builtin = vec![None; core.devices.len()];
         let mut diodes = vec![None; core.diodes.len()];
+        let mut devices = Vec::with_capacity(core.sens_devices.len());
         for (name, d) in &core.sens_devices {
+            devices.push(ledger.slot(name));
             match *d {
                 D::Source { index, .. } => sources[index] = Some(name.as_str()),
-                D::Osdi(i) => native[i] = Some(name.as_str()),
+                D::Osdi(i) => native[i].clone_from(name),
                 D::Switch(i) => switches[i] = Some(name.as_str()),
                 D::Diode { index, .. } => {
                     diodes[index] = Some(name.as_str());
@@ -109,6 +130,7 @@ impl<'a> Names<'a> {
             labels[i] = Some(label);
         }
         Self {
+            devices,
             sources: labels,
             switches,
             native,
@@ -121,10 +143,27 @@ impl<'a> Names<'a> {
 impl PeriodicOrbit {
     /// Integrate one orbit, including independent sources, without rescaling.
     pub fn cycle_energy(&self) -> Result<CycleEnergy> {
-        let mut ledger = Ledger::new();
+        if !self.period.is_finite() || self.period <= 0. {
+            return Err(error("cycle energy requires a finite positive period"));
+        }
+        let mut ledger = Ledger::default();
         let mut index = None;
+        let mut scratch = (Vec::new(), LocalStamp::default());
+        let mut previous = None;
+        let mut polys = Vec::new();
+        let mut interpolated = Vec::new();
         for (c, s) in self.tape.dense_steps() {
-            let names = index.get_or_insert_with(|| Names::new(c));
+            if !s.start.is_finite()
+                || !s.end.is_finite()
+                || s.start >= s.end
+                || previous.is_some_and(|t| s.start < t)
+            {
+                return Err(error("invalid cycle energy time grid"));
+            }
+            previous = Some(s.end);
+            let names = index.get_or_insert_with(|| Names::new(c, &mut ledger));
+            polys.clear();
+            polys.extend((0..s.first.len()).map(|i| s.polynomial(Node(i))));
             if c.switches.iter().any(|s| s.ron == 0.) {
                 return Err(error(
                     "power breakdown refuses ron=0 (impulsive charge sharing)",
@@ -141,21 +180,32 @@ impl PeriodicOrbit {
                 (0.5 + r, 5. / 18., 0.),
                 (1., 0., 1.),
             ] {
-                let x: Vec<_> = (0..s.first.len()).map(|i| s.node_at(Node(i), u)).collect();
+                let x = s.sample_at(u).unwrap_or_else(|| {
+                    interpolated.clear();
+                    interpolated.extend(polys.iter().map(|p| p.at(u)));
+                    &interpolated
+                });
                 Point {
                     s: &s,
-                    x: &x,
+                    polys: &polys,
+                    x,
                     u,
                     w,
                     edge,
                 }
-                .accumulate(c, names, &mut ledger)?;
+                .accumulate(c, names, &mut ledger, &mut scratch)?;
             }
         }
-        let mut rows = vec![];
+        if previous.is_none() {
+            return Err(error("empty cycle energy time grid"));
+        }
+        let mut rows = Vec::with_capacity(ledger.names.len());
         let mut delivered_j = 0.;
         let mut sum = 0.;
-        for (instance, work) in ledger {
+        for (instance, id) in ledger.names {
+            let Some(work) = ledger.work[id].take() else {
+                continue;
+            };
             let total_j = work.flow + work.charge;
             let avg_w = total_j / self.period;
             if !avg_w.is_finite() {
@@ -216,22 +266,29 @@ impl EventOrbit {
 
 struct Point<'a> {
     s: &'a DenseStep,
+    polys: &'a [crate::Quadratic],
     x: &'a [f64],
     u: f64,
     w: f64,
     edge: f64,
 }
 impl Point<'_> {
-    fn accumulate(&self, c: &Circuit, names: &Names<'_>, ledger: &mut Ledger) -> Result<()> {
+    fn accumulate(
+        &self,
+        c: &Circuit,
+        names: &Names<'_>,
+        ledger: &mut Ledger,
+        (local, stamp): &mut (Vec<f64>, LocalStamp),
+    ) -> Result<()> {
         let core = &c.core;
         let t = self.s.time_at(self.u);
         let x = self.x;
         let v = |p| voltage(x, p);
-        let dv = |p| {
+        let dv = |p: Node| {
             if p == GROUND {
                 0.
             } else {
-                let poly = self.s.polynomial(p);
+                let poly = self.polys[p.0];
                 self.edge * v(p) - self.w * (2. * poly.a * self.u + poly.b)
             }
         };
@@ -240,20 +297,16 @@ impl Point<'_> {
             |p: Node| p != GROUND && !core.current_rows[p.0] && !core.die.nodes.contains(&p);
         let mut linear = Work::default();
         let mut winding_terminals = 0.;
-        let f = core.g.product(x);
-        let q = core.q.lin.product(x);
-        for i in 0..x.len() {
+        let products = core.g.product_rows(x).zip(core.q.lin.product_rows(x));
+        for (i, (f, q)) in products.enumerate() {
             let p = Node(i);
             if electrical(p) {
-                linear.flow += dt * v(p) * f[i];
-                linear.charge += dv(p) * q[i];
+                linear.flow += dt * v(p) * f;
+                linear.charge += dv(p) * q;
             }
         }
-        let mut add = |name: &str, flow: f64, charge: f64, source: bool, assembled: bool| {
-            let row = match ledger.get_mut(name) {
-                Some(row) => row,
-                None => ledger.entry(name.to_owned()).or_default(),
-            };
+        let mut add = |work: &mut Option<Work>, flow: f64, charge: f64, source, assembled| {
+            let row = work.get_or_insert_default();
             row.flow += dt * flow;
             row.charge += charge;
             row.source |= source;
@@ -286,15 +339,17 @@ impl Point<'_> {
             native,
             builtin,
             diodes,
+            devices,
         } = names;
-        for (name, d) in &core.sens_devices {
+        for (&id, (_, d)) in devices.iter().zip(&core.sens_devices) {
+            let row = &mut ledger.work[id];
             match *d {
                 D::Source { .. } | D::Osdi(_) | D::Switch(_) | D::Diode { .. } => (),
                 D::Mos1(_, _, ref stamps) => {
                     // The channel stamp uses the internal D/S voltages.
                     // Its private RD and RS are in the linear KCL matrix.
                     for i in stamps.series.clone() {
-                        add(name, resistor_power(i), 0., false, true);
+                        add(row, resistor_power(i), 0., false, true);
                     }
                 }
                 D::Resistor(i, ..) | D::DiodeSeries(i, _) => {
@@ -302,12 +357,12 @@ impl Point<'_> {
                     if core.die.nodes.contains(&p) || core.die.nodes.contains(&n) {
                         continue;
                     }
-                    add(name, resistor_power(i), 0., false, true)
+                    add(row, resistor_power(i), 0., false, true)
                 }
                 D::Capacitor(i) => {
                     let (p, n, cap) = core.capacitors[i];
                     if !core.die.nodes.contains(&p) && !core.die.nodes.contains(&n) {
-                        add(name, 0., (dv(p) - dv(n)) * cap * (v(p) - v(n)), false, true)
+                        add(row, 0., (dv(p) - dv(n)) * cap * (v(p) - v(n)), false, true)
                     }
                 }
                 D::Inductor(i) => {
@@ -318,13 +373,13 @@ impl Point<'_> {
                     // constitutive law between stages and creates false loss.
                     let terminal = (v(p) - v(n)) * v(b);
                     if core.mutual_count == 0 {
-                        let current = self.s.polynomial(b);
+                        let current = self.polys[b.0];
                         winding_terminals += dt * terminal;
                         let rate =
                             (2. * current.a * self.u + current.b) / (self.s.end - self.s.start);
-                        add(name, l * v(b) * rate, 0., false, false)
+                        add(row, l * v(b) * rate, 0., false, false)
                     } else {
-                        add(name, terminal, 0., false, true)
+                        add(row, terminal, 0., false, true)
                     }
                 }
                 D::Gain {
@@ -338,11 +393,15 @@ impl Point<'_> {
                     } else {
                         (v(p) - v(n)) * gain * (v(a) - v(b))
                     };
-                    add(name, power, 0., true, true)
+                    add(row, power, 0., true, true)
                 }
                 D::Mutual { .. } => (), // included in winding terminal voltages
             }
         }
+        let mut add = |name: &str, flow, charge, source: bool, assembled| {
+            let id = ledger.slot(name);
+            add(&mut ledger.work[id], flow, charge, source, assembled)
+        };
         for (i, (p, n, src)) in core.sources.iter().enumerate() {
             if core.die.nodes.contains(p) || core.die.nodes.contains(n) {
                 continue;
@@ -422,10 +481,8 @@ impl Point<'_> {
                 false,
             )
         }
-        let mut stamp = LocalStamp::default();
-        let mut local = vec![];
         for (i, d) in core.devices.iter().enumerate() {
-            evaluate(d.0.as_ref(), t, x, EvalMode::SAMPLE, &mut local, &mut stamp);
+            evaluate(d.0.as_ref(), t, x, EvalMode::SAMPLE, local, stamp);
             let source =
                 d.0.behavioral_source()
                     .map(|label| label.rsplit(": ").next().unwrap_or(label));
@@ -444,23 +501,17 @@ impl Point<'_> {
         let w = c.workspace.lock().unwrap();
         if let Some(pool) = &w.native {
             for (i, a) in pool.pool.lock().unwrap().devices.iter_mut().enumerate() {
-                let name = native[i]
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("osdi[{i}]"));
-                let bias: Vec<_> = a
-                    .scatter()
-                    .local_to_external
-                    .iter()
-                    .map(|&j| x[j as usize])
-                    .collect();
+                let name = &native[i];
+                local.clear();
+                local.extend(a.scatter().local_to_external.iter().map(|&j| x[j as usize]));
                 let saved = a.snapshot();
                 let result = a
-                    .eval(&bias, t, zams_osdi::abi::ANALYSIS_TRAN)
+                    .eval(local, t, zams_osdi::abi::ANALYSIS_TRAN)
                     .map(|stamp| {
                         for (j, &kind) in stamp.scatter.slot_class.iter().enumerate() {
                             if kind == SlotClass::Terminal {
                                 let p = Node(stamp.scatter.local_to_external[j] as usize);
-                                add(&name, v(p) * stamp.f[j], dv(p) * stamp.q[j], false, false)
+                                add(name, v(p) * stamp.f[j], dv(p) * stamp.q[j], false, false)
                             }
                         }
                     });
@@ -468,7 +519,8 @@ impl Point<'_> {
                 result.map_err(native_error)?;
             }
         }
-        let row = ledger.entry(OTHER.into()).or_default();
+        let id = ledger.slot(OTHER);
+        let row = ledger.work[id].get_or_insert_default();
         row.flow += linear.flow - winding_terminals;
         row.charge += linear.charge;
         Ok(())

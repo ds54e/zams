@@ -23,28 +23,34 @@ pub(crate) fn sqrt_seconds(units: i128) -> f64 {
 }
 
 // Given the parent increment, its left half is N(parent/2, width/4).
-// Descend to the exact binary endpoint. Right halves reuse the parent's remainder.
-fn prefix(mut key: u64, mut width: f64, mut increment: i128, mut offset: f64) -> i128 {
+// Descend once while both endpoints are in the same half. At the split,
+// subtract the omitted left prefix using exact integer charges. That call
+// starts at zero, so it cannot recurse again.
+fn interval(mut key: u64, mut width: f64, mut increment: i128, mut lo: f64, mut hi: f64) -> i128 {
     let mut sum = 0;
-    while offset > 0. && offset < width {
+    while lo > 0. || hi < width {
         let z = (0.5 * UNITS * width.sqrt() * normal(key)).round() as i128;
         let left = (increment >> 1) + z;
         width *= 0.5;
-        if offset <= width {
+        if hi <= width {
             increment = left;
             key = mix(key.wrapping_add(1));
         } else {
-            sum += left;
+            if lo < width {
+                sum += left;
+                if lo > 0. {
+                    sum -= interval(mix(key.wrapping_add(1)), width, left, 0., lo);
+                }
+                lo = 0.;
+            } else {
+                lo -= width;
+            }
             increment -= left;
-            offset -= width;
+            hi -= width;
             key = mix(key.wrapping_add(2));
         }
     }
-    if offset == 0. {
-        sum
-    } else {
-        sum + increment
-    }
+    sum + increment
 }
 
 pub(crate) fn wiener(seed: u64, source: u64, mut start: f64, end: f64) -> i128 {
@@ -61,8 +67,7 @@ pub(crate) fn wiener(seed: u64, source: u64, mut start: f64, end: f64) -> i128 {
         let key = mix(stream ^ mix(base.to_bits()));
         let whole = (UNITS * width.sqrt() * normal(key)).round() as i128;
         let bridge = mix(key ^ 0x44cb_d12e_f462_b913);
-        let at = |t| prefix(bridge, width, whole, t - base);
-        sum += at(stop) - at(start);
+        sum += interval(bridge, width, whole, start - base, stop - base);
         start = stop;
     }
     sum
@@ -135,9 +140,8 @@ impl Bank {
         // public configuration was changed partway through a transient.
         for k in previous.map_or(0, |i| i + 1)..=index {
             let key = mix(stream ^ mix(k));
-            for (j, x) in self.state.iter_mut().enumerate() {
+            for (j, (x, &(a, sigma))) in self.state.iter_mut().zip(POLE.iter()).enumerate() {
                 let z = normal(mix(key ^ mix(j as u64)));
-                let (a, sigma) = POLE[j];
                 *x = if k == 0 { z } else { a * *x + sigma * z };
             }
         }
@@ -193,39 +197,53 @@ fn unresolved(s: impl Into<String>) -> crate::api::AmsError {
 impl Bank {
     // Relative NNLS by cyclic coordinate descent. Each column is the
     // exact sampled OU spectrum, normalized by the requested PSD.
-    fn fit(low: f64, high: f64, psd: &[f64]) -> crate::Result<Self> {
-        let mut bank = Self::new(1., high)?;
-        bank.weights.fill(0.);
+    fn fit(
+        low: f64,
+        high: f64,
+        psd: &mut [f64],
+        rows: &mut Vec<[f64; POLES]>,
+    ) -> crate::Result<Self> {
+        if !(low > 0. && low <= high && high.is_finite()) || psd.is_empty() {
+            return Err(unresolved("invalid transient noise band"));
+        }
+        let mut bank = Self {
+            state: [0.; POLES],
+            weights: [0.; POLES],
+            exp: 1.,
+        };
         if psd.iter().all(|&p| p == 0.) {
             return Ok(bank);
         }
-        if psd.contains(&0.) || low > high / 4. {
+        if psd.iter().any(|&p| !p.is_finite() || p <= 0.) || low > high / 4. {
             return Err(unresolved("no passive fit over transient noise band"));
         }
-        let mut residual = vec![1.; psd.len()];
+        // The column norms do not depend on the residual. Accumulate them
+        // in frequency order once, then reuse the consumed PSD as scratch.
+        let mut norms = [0.; POLES];
         let mut f = low;
-        let rows: Vec<[f64; POLES]> = psd
-            .iter()
-            .map(|&p| {
-                let sin = (std::f64::consts::FRAC_PI_2 * f / high).sin();
-                f = (f * 10f64.sqrt()).min(high / 4.);
-                std::array::from_fn(|j| {
-                    let (a, s) = POLE[j];
-                    s * s / ((1. - a).powi(2) + 4. * a * sin * sin) / high / p
-                })
+        let poles = &*POLE;
+        rows.clear();
+        rows.extend(psd.iter().map(|&p| {
+            let sin = (std::f64::consts::FRAC_PI_2 * f / high).sin();
+            f = (f * 10f64.sqrt()).min(high / 4.);
+            std::array::from_fn(|j| {
+                let (a, s) = poles[j];
+                let v = s * s / ((1. - a).powi(2) + 4. * a * sin * sin) / high / p;
+                norms[j] += v * v;
+                v
             })
-            .collect();
+        }));
+        let residual = psd;
+        residual.fill(1.);
         for _ in 0..256 {
-            for j in 0..POLES {
+            for (j, norm) in norms.iter().enumerate() {
                 let mut dot = 0.;
-                let mut norm = 0.;
-                for (r, row) in residual.iter().zip(&rows) {
+                for (r, row) in residual.iter().zip(rows.iter()) {
                     dot += r * row[j];
-                    norm += row[j] * row[j];
                 }
                 let delta = (dot / norm).max(-bank.weights[j]);
                 bank.weights[j] += delta;
-                for (r, row) in residual.iter_mut().zip(&rows) {
+                for (r, row) in residual.iter_mut().zip(rows.iter()) {
                     *r -= delta * row[j];
                 }
             }
@@ -407,9 +425,10 @@ impl NoiseCell {
                 "fitting a 1/f or tabulated noise source requires noise_stop",
             ));
         }
-        let mut fitted = Vec::new();
-        for (i, (p, n, psd)) in clock.tables.into_iter().enumerate() {
-            let mut bank = Bank::fit(low, fmax, &psd)?;
+        let mut fitted = Vec::with_capacity(clock.tables.len());
+        let mut rows = Vec::new();
+        for (i, (p, n, mut psd)) in clock.tables.into_iter().enumerate() {
+            let mut bank = Bank::fit(low, fmax, &mut psd, &mut rows)?;
             if let Some(cell) = held {
                 bank.state = cell.fitted[i].state;
             }
@@ -513,10 +532,35 @@ impl PairGain {
         // The normalized gate amplitude tends to ±1 even when ωτ overflows.
         let gain = if x.is_infinite() {
             x.signum()
+        } else if x == 0. || self.1 == Z::default() {
+            // With zero gate transfer only the sign matters, including -0.
+            x
         } else {
             x / x.hypot(1.)
         };
         self.0 + self.1 * Z::new(0., gain)
+    }
+}
+
+#[test]
+fn noise_fit_reuses_scratch_without_carrying_a_previous_spectrum() {
+    let mut rows = Vec::new();
+    let mut fit = |low, psd: &mut [f64]| Bank::fit(low, 16., psd, &mut rows);
+    let (a, s) = POLE[0];
+    let input = [1., 10f64.sqrt(), 4.].map(|f| {
+        let sin = (std::f64::consts::FRAC_PI_2 * f / 16.).sin();
+        s * s / ((1. - a).powi(2) + 4. * a * sin * sin) / 16.
+    });
+    let mut first = input;
+    let weights = fit(1., &mut first).unwrap().weights;
+    assert!((weights[0] - 1.).abs() < 1e-10);
+    assert!(fit(4., &mut [0.25]).is_ok());
+    let mut again = input;
+    let repeated = fit(1., &mut again).unwrap().weights;
+    assert_eq!(repeated.map(f64::to_bits), weights.map(f64::to_bits));
+    for bad in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(fit(bad, &mut [0.]).is_err());
+        assert!(fit(1., &mut [1., bad]).is_err());
     }
 }
 

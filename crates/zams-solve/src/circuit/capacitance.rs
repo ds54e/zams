@@ -192,24 +192,76 @@ impl Circuit {
     }
 }
 
-#[derive(Default)]
 struct Row {
     shunt: f64,
     component: usize,
     // Branch weights w_ij = -C_ij.
-    edges: BTreeMap<usize, f64>,
+    edges: Edges,
+}
+
+// Bound dense storage to 2 MiB per component. Sparse PEX rows keep their
+// ordered maps. Both representations visit only nonzeros in slot order.
+enum Edges {
+    Sparse(BTreeMap<usize, f64>),
+    Dense(Box<[f64]>, usize),
+}
+
+impl Edges {
+    fn len(&self) -> usize {
+        match self {
+            Self::Sparse(map) => map.len(),
+            Self::Dense(_, degree) => *degree,
+        }
+    }
+
+    fn get(&self, j: usize) -> f64 {
+        match self {
+            Self::Sparse(map) => map.get(&j).copied().unwrap_or(0.),
+            Self::Dense(row, _) => row[j],
+        }
+    }
+
+    fn set(&mut self, j: usize, value: f64) {
+        match self {
+            Self::Sparse(map) => {
+                if value == 0. {
+                    map.remove(&j);
+                } else {
+                    map.insert(j, value);
+                }
+            }
+            Self::Dense(row, degree) => {
+                *degree -= usize::from(row[j] != 0.);
+                *degree += usize::from(value != 0.);
+                row[j] = value;
+            }
+        }
+    }
+
+    fn visit(&self, mut f: impl FnMut(usize, f64)) {
+        match self {
+            Self::Sparse(map) => map.iter().for_each(|(&j, &v)| f(j, v)),
+            Self::Dense(row, _) => {
+                for (j, &v) in row.iter().enumerate() {
+                    if v != 0. {
+                        f(j, v);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Nonzero fill connects all neighbours of a pivot. Only a zero fill can
 // split their component. Recompute the affected totals in that rare case.
 fn split_components(
     rows: &mut [Row],
-    neighbours: &BTreeMap<usize, f64>,
+    neighbours: &[(usize, f64)],
     component: usize,
     totals: &mut Vec<Sum>,
 ) {
     let mut stack = Vec::new();
-    for &start in neighbours.keys() {
+    for &(start, _) in neighbours {
         if rows[start].component != component {
             continue;
         }
@@ -220,7 +272,7 @@ fn split_components(
             if row.component == component {
                 row.component = totals.len();
                 total.add(row.shunt);
-                stack.extend(row.edges.keys().copied());
+                row.edges.visit(|j, _| stack.push(j));
             }
         }
         totals.push(total);
@@ -247,14 +299,19 @@ fn check_inertia(
         let shunt = shunts[i];
         let mut row = Row {
             shunt: REL_TOL.mul_add(shunt.magnitude, shunt.signed.value()),
-            ..Row::default()
+            component: 0,
+            edges: if nodes.len() <= 512 && q.row(i).len() > nodes.len() / 8 {
+                Edges::Dense(vec![0.; nodes.len()].into_boxed_slice(), 0)
+            } else {
+                Edges::Sparse(BTreeMap::new())
+            },
         };
         total.add(row.shunt);
         for &(j, v) in q.row(i) {
             if i != j && slot[j] != usize::MAX && v != 0. {
                 let w = coupling(i, j, v);
                 if w != 0. {
-                    row.edges.insert(slot[j], w);
+                    row.edges.set(slot[j], w);
                 }
             }
         }
@@ -262,14 +319,16 @@ fn check_inertia(
         rows.push(row);
     }
     let mut totals = vec![total];
+    let mut edges = Vec::new();
     while let Some((degree, k)) = order.pop_first() {
         // 1ᵀ C 1 is the sum of the active shunts. Check it before every
         // elimination. An isolated pivot also tests its own component.
         let Row {
-            shunt,
-            component,
-            edges,
-        } = std::mem::take(&mut rows[k]);
+            shunt, component, ..
+        } = rows[k];
+        edges.clear();
+        rows[k].edges.visit(|j, w| edges.push((j, w)));
+        rows[k].edges = Edges::Sparse(BTreeMap::new());
         let total = &mut totals[component];
         if degree != 0 && total.value() < 0. {
             // Removing a much larger shunt can leave roundoff in the
@@ -288,43 +347,38 @@ fn check_inertia(
         total.add(-shunt);
         let mut diagonal = Sum::default();
         diagonal.add(shunt);
-        for &weight in edges.values() {
+        for &(_, weight) in &edges {
             diagonal.add(weight);
         }
         let d = diagonal.value();
         if !d.is_finite() || d < 0. || (d == 0. && degree != 0) {
             return Err(nodes[k]);
         }
-        for &i in edges.keys() {
+        for &(i, _) in &edges {
             order.remove(&(rows[i].edges.len(), i));
-            rows[i].edges.remove(&k);
+            rows[i].edges.set(k, 0.);
         }
         // GTH form of the Schur update. With t = -L_ik = w_ik / d,
         // r'_i = r_i + t r_k and w'_ij = w_ij + t w_kj. Never subtract
         // a large coupling from a nearly equal diagonal to get a shunt.
         let mut split = false;
-        for (&i, &a) in &edges {
+        for (index, &(i, a)) in edges.iter().enumerate() {
             let t = a / d;
             total.add(-rows[i].shunt);
             rows[i].shunt = t.mul_add(shunt, rows[i].shunt);
             total.add(rows[i].shunt);
-            for (&j, &b) in edges.range(..i) {
-                let old = rows[i].edges.get(&j).copied().unwrap_or(0.);
+            for &(j, b) in &edges[..index] {
+                let old = rows[i].edges.get(j);
                 let value = t.mul_add(b, old);
-                if value == 0. {
-                    split = true;
-                    rows[i].edges.remove(&j);
-                    rows[j].edges.remove(&i);
-                } else {
-                    rows[i].edges.insert(j, value);
-                    rows[j].edges.insert(i, value);
-                }
+                split |= value == 0.;
+                rows[i].edges.set(j, value);
+                rows[j].edges.set(i, value);
             }
         }
         if split {
             split_components(&mut rows, &edges, component, &mut totals);
         }
-        for &i in edges.keys() {
+        for &(i, _) in &edges {
             order.insert((rows[i].edges.len(), i));
         }
     }
