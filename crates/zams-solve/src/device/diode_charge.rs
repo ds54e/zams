@@ -64,6 +64,7 @@ pub(crate) const AVALANCHE_LIMIT: f64 = 80.;
 
 impl Breakdown {
     pub fn new(bv: f64, ibv: f64, isat: f64, vt: f64) -> crate::Result<Self> {
+        super::positive_parameter("diode breakdown", "thermal voltage", vt)?;
         if !bv.is_finite() || bv <= 0. || !ibv.is_finite() || ibv < 0. {
             return Err(crate::error(
                 "diode breakdown requires finite BV > 0 and IBV >= 0",
@@ -107,6 +108,10 @@ impl Breakdown {
     // linearly 80 thermal voltages beyond the calibrated breakdown voltage.
     pub fn shape(self, v: f64, vt: f64) -> (f64, f64) {
         let z = -(self.bv + v) / vt;
+        // min/max would otherwise turn a NaN bias into a finite avalanche.
+        if z.is_nan() {
+            return (z, z);
+        }
         let e = z.min(AVALANCHE_LIMIT).exp();
         let current = if v.abs() < vt {
             -self.zero_exp * (-v / vt).exp_m1()
@@ -114,6 +119,40 @@ impl Breakdown {
             self.zero_exp - e * (1. + (z - AVALANCHE_LIMIT).max(0.))
         };
         (current, e / vt)
+    }
+}
+
+// Only the continuation above FC has a bias-independent starting point.
+// In particular, FC * VJ / VJ need not round back to FC at the knee itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DepletionKnee {
+    q: f64,
+    c: f64,
+}
+
+impl DepletionKnee {
+    pub(super) fn new(cjo: f64, m: f64, vj: f64, fc: f64) -> Self {
+        if cjo == 0. || m == 0. {
+            return Self::default();
+        }
+        // Select the forward branch's log1p(-FC), including for FC = 0.
+        let (q, c) = super::depletion_curve((fc * vj).next_up(), cjo, m, vj, fc).base;
+        Self { q, c }
+    }
+
+    #[inline]
+    pub(super) fn at(self, v: f64, cjo: f64, m: f64, vj: f64, fc: f64) -> (f64, f64) {
+        let knee = fc * vj;
+        if v > knee && self.c != 0. {
+            // Match depletion_curve's rounding order. Leave exceptional
+            // products to its log-space fallback.
+            let d = v - knee;
+            let delta = self.c * (m * (d / vj) / (1. - fc));
+            if delta.is_normal() {
+                return (self.q + d * (self.c + 0.5 * delta), self.c + delta);
+            }
+        }
+        depletion(v, cjo, m, vj, fc)
     }
 }
 
@@ -126,6 +165,7 @@ pub struct DiodeCapacitance {
     m: f64,
     fc: f64,
     pub(crate) tt: f64,
+    knee: DepletionKnee,
 }
 
 impl Default for DiodeCapacitance {
@@ -136,6 +176,7 @@ impl Default for DiodeCapacitance {
             m: 0.5,
             fc: 0.5,
             tt: 0.,
+            knee: DepletionKnee::default(),
         }
     }
 }
@@ -153,9 +194,6 @@ impl DiodeCapacitance {
     /// CJO in farads, VJ in volts and TT in seconds. FC is the fraction
     /// of VJ where the depletion capacitance switches to its forward tangent.
     pub fn new(cjo: f64, vj: f64, m: f64, fc: f64, tt: f64) -> crate::Result<Self> {
-        if cjo == 0. && tt == 0. {
-            return Ok(Self { cjo, vj, m, fc, tt });
-        }
         if !cjo.is_finite() || cjo < 0. || !tt.is_finite() || tt < 0. {
             return Err(crate::error(
                 "diode CJO and TT must be finite and nonnegative",
@@ -168,7 +206,14 @@ impl DiodeCapacitance {
                 "diode depletion requires finite VJ > 0, M >= 0 and 0 <= FC < 1",
             ));
         }
-        Ok(Self { cjo, vj, m, fc, tt })
+        Ok(Self {
+            cjo,
+            vj,
+            m,
+            fc,
+            tt,
+            knee: DepletionKnee::new(cjo, m, vj, fc),
+        })
     }
 
     // The same SPICE TLEVC=0 law applies to basic and foundry junctions.
@@ -226,6 +271,9 @@ impl DiodeCapacitance {
     }
 
     pub(crate) fn scaled_area(self, area: f64) -> crate::Result<Self> {
+        if area == 1. {
+            return Ok(self);
+        }
         Self::new(self.cjo * area, self.vj, self.m, self.fc, self.tt)
     }
 
@@ -348,6 +396,19 @@ impl DiodeCapacitance {
     }
 }
 
+// Keep expm1 and exp independent: recovering one from the other changes
+// rounding. Deep in reverse bias expm1 rounds to -1, then exp underflows.
+#[inline]
+pub(super) fn shockley_factors(z: f64) -> (f64, f64) {
+    if z < -40. {
+        (-1., if z < -750. { 0. } else { z.exp() })
+    } else if z == 0. {
+        (z, 1.)
+    } else {
+        (z.exp_m1(), z.exp())
+    }
+}
+
 /// Per-unit Shockley law at the requested voltage. Newton limits trial
 /// voltages separately. Form the scaled exponential in log space only when
 /// exp(z) itself would overflow, retaining expm1 accuracy near equilibrium.
@@ -374,7 +435,16 @@ pub(super) fn diode_tangent_math<const MOS: bool>(v: f64, isat: f64, vt: f64) ->
             isat / vt * crate::detmath::exp(z),
         )
     } else {
-        (v, isat * z.exp_m1(), isat / vt * z.exp())
+        let (em1, e) = shockley_factors(z);
+        let g0 = isat / vt;
+        // A tiny positive VT can overflow IS/VT even when the reverse
+        // conductance is representable. Avoid infinity times zero.
+        let g = if g0.is_infinite() && z < 0. {
+            (isat.ln() - vt.ln() + z).exp()
+        } else {
+            g0 * e
+        };
+        (v, isat * em1, g)
     }
 }
 
@@ -477,15 +547,31 @@ impl DiodeCharge {
 }
 
 impl DeviceEval for DiodeCharge {
+    fn validate_parameters(&self) -> crate::Result<()> {
+        // A charge-only MOS junction has IS=TT=0 and no diffusion law.
+        if self.cap.tt != 0. {
+            super::positive_parameter("diode diffusion", "is", self.isat)?;
+            super::positive_parameter("diode diffusion", "thermal voltage", self.vt)?;
+        }
+        Ok(())
+    }
+
     fn ac_charge_curvature(&self, v: f64) -> Option<f64> {
-        let DiodeCapacitance { cjo, vj, m, fc, tt } = self.cap;
+        let DiodeCapacitance {
+            cjo,
+            vj,
+            m,
+            fc,
+            tt,
+            knee,
+        } = self.cap;
         let mut dc = 0.;
         if cjo != 0. && m != 0. {
             // Above FC the capacitance follows the tangent at FC.
-            let base = super::depletion_curve(v, cjo, m, vj, fc).base.1;
             dc = if v > fc * vj {
-                base * m / vj / (1. - fc)
+                knee.c * m / vj / (1. - fc)
             } else {
+                let base = super::depletion_curve(v, cjo, m, vj, fc).base.1;
                 base * m / (vj - v)
             };
         }
@@ -545,11 +631,11 @@ impl DeviceEval for DiodeCharge {
     }
     fn evaluate(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
         let v = point.x[0] - point.x[1];
-        let cap = self.cap;
+        let cap = &self.cap;
         let (mut q, mut c) = if cap.cjo == 0. {
             (0., 0.)
         } else {
-            depletion(v, cap.cjo, cap.m, cap.vj, cap.fc)
+            cap.knee.at(v, cap.cjo, cap.m, cap.vj, cap.fc)
         };
         if cap.tt != 0. {
             let (_, i, g) = junction_tangent(v, self.isat, self.vt, self.breakdown, self.level_one);
@@ -919,6 +1005,7 @@ struct Avalanche {
 
 impl Avalanche {
     fn new(bv: f64, ibv: f64, isat: f64, vtb: f64, vt: f64) -> crate::Result<Self> {
+        super::positive_parameter("diode nbv", "thermal voltage", vtb)?;
         if !bv.is_finite() || bv <= 0. || !ibv.is_finite() || ibv < 0. {
             return Err(crate::error("invalid scaled diode breakdown parameters"));
         }
@@ -980,6 +1067,10 @@ struct JunctionLaw {
 
 impl JunctionLaw {
     fn validate(&self) -> crate::Result<()> {
+        super::positive_parameter("diode n", "thermal voltage", self.vt)?;
+        if self.isr != 0. {
+            super::positive_parameter("diode nr", "thermal voltage", self.vtr)?;
+        }
         if self.itun != 0. {
             super::positive_parameter("diode ntun", "thermal voltage", self.vttun)?;
         }
@@ -1044,6 +1135,12 @@ impl JunctionLaw {
         let knee = if i < 0. { self.reverse_knee } else { self.knee };
         if knee > 0. && i.abs() > 1e-18 {
             let s = (i.abs() / knee).sqrt();
+            if s.is_infinite() && i.is_finite() {
+                // Here 1 + s rounds to s and even s can exceed f64::MAX.
+                // Evaluate I/s and G/(2s) without forming the ratio.
+                let (a, b) = (i.abs().sqrt(), knee.sqrt());
+                return ((a * b).copysign(i), g * b / (2. * a));
+            }
             i /= 1. + s;
             g *= (1. + 0.5 * s) / (1. + s).powi(2);
         }
@@ -1153,10 +1250,11 @@ impl DeviceEval for FoundryJunction {
     fn evaluate(&self, point: &EvalPoint<'_>, out: &mut LocalStamp) -> EvalFlags {
         let v = point.x[0] - point.x[1];
         let (i, g) = self.law.current(v);
-        let cap = self.law.cap;
-        let (q, c) = depletion(v, cap.cjo, cap.m, cap.vj, cap.fc);
-        out.pair(i, g, q + cap.tt * i, c + cap.tt * g);
-        out.scale(self.law.multiplier);
+        let cap = &self.law.cap;
+        let (q, c) = cap.knee.at(v, cap.cjo, cap.m, cap.vj, cap.fc);
+        // Scale each value once, before duplicating it with opposite signs.
+        let m = self.law.multiplier;
+        out.pair(i * m, g * m, (q + cap.tt * i) * m, (c + cap.tt * g) * m);
         EvalFlags::default()
     }
     fn dc_junctions(&self, visit: &mut dyn FnMut(Node, Node, f64, f64)) {
@@ -1192,6 +1290,26 @@ impl DeviceEval for FoundryJunction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_depletion_matches_both_sides_of_the_rounded_knee() {
+        for (cjo, vj, m, fc) in [
+            (2e-12, 0.8, 0.45, 0.35),
+            (1e-12, 0.7, 1., 0.),
+            (1e-300, 1., 1100., 0.5),
+            (1e-310, 0.8, 0.5, 0.37),
+            (0., 1., 0.5, 0.5),
+            (2e-12, 0.7, 0., 0.3),
+        ] {
+            let cache = DepletionKnee::new(cjo, m, vj, fc);
+            let k = fc * vj;
+            for v in [-1., -0., 0., k.next_down(), k, k.next_up(), k + 0.1] {
+                let (q, c) = cache.at(v, cjo, m, vj, fc);
+                let (qr, cr) = depletion(v, cjo, m, vj, fc);
+                assert_eq!([q, c].map(f64::to_bits), [qr, cr].map(f64::to_bits));
+            }
+        }
+    }
 
     #[test]
     fn low_ibv_uses_unshifted_onset_and_the_is_continuation() {
