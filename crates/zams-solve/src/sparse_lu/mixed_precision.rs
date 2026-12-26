@@ -1,15 +1,19 @@
 //! Equilibrated sparse FP32 LU with refinement in the original FP64 equations.
 //!
-//! A factor borrows a single assembled CSC stamp. Forward and adjoint solves
+//! A factor binds a single assembled CSC stamp. Forward and adjoint solves
 //! share only immutable factors. Keep each [`PxReport`] with its RHS for replay.
 
 use super::{
     max_abs, scatter_csr_values, Columns, CscPattern, GilbertPeierls, GpLu, Scalar,
     SparseLuBackend, StoredLu,
 };
-use crate::linear::{all_finite, compensated_row, parallel, parallel_indexed_jobs};
+use crate::linear::{
+    all_finite, compensated_row, parallel, parallel_indexed_jobs, row_divisor, verify_refined, Csc,
+    Matrix, RankPolicy,
+};
 use crate::{error, Result};
-use std::mem::size_of_val;
+use std::borrow::Cow;
+use std::mem::{size_of, size_of_val};
 use std::sync::OnceLock;
 
 const GMRES_MAX: usize = 12;
@@ -60,7 +64,7 @@ pub struct PxReport {
     /// Ordinary corrections attempted, including those discarded on fallback.
     pub ir_iters: usize,
     pub gmres_iters: usize,
-    /// Measured infinity-norm contraction of the last ordinary correction.
+    /// Contraction of the last ordinary correction in the equilibrated infinity norm.
     pub last_rho: Option<f64>,
 }
 
@@ -92,6 +96,15 @@ struct Scaling {
 }
 
 impl Scaling {
+    // Transposing Dr A Dc exchanges the equation and unknown scalings.
+    fn for_system(&self, transpose: bool) -> (&[f64], &[f64]) {
+        if transpose {
+            (&self.dc, &self.dr)
+        } else {
+            (&self.dr, &self.dc)
+        }
+    }
+
     // Simultaneous Ruiz sweeps. Recompute from the original stamp each time
     // so the last matrix and the two solve scalings agree before conversion.
     fn ruiz(a: &CscPattern, values: &[f64]) -> Option<Self> {
@@ -170,6 +183,35 @@ struct Single {
     u: Triangle,
 }
 
+fn buffer_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity() * size_of::<T>()
+}
+
+fn pattern_bytes(a: &CscPattern) -> usize {
+    buffer_bytes(&a.col_ptr) + buffer_bytes(&a.row_idx)
+}
+
+// GpLu::into_stored releases the elimination workspace. Count the remaining
+// capacities, including the symbolic ordering and the two Arc column offsets.
+fn stored_buffers(lu: &StoredLu) -> usize {
+    let f = &lu.0;
+    let order = &*f.symbolic;
+    size_of_val(order)
+        + 3 * 2 * size_of::<usize>() // three Arc reference-count pairs
+        + pattern_bytes(&order.ordered)
+        + buffer_bytes(&order.scatter)
+        + buffer_bytes(&order.col_perm)
+        + buffer_bytes(&order.original_row)
+        + buffer_bytes(&order.small_blocks)
+        + buffer_bytes(&f.row_perm)
+        + buffer_bytes(&f.inv_row_perm)
+        + buffer_bytes(&f.u_diag)
+        + size_of_val(&*f.l.ptr)
+        + size_of_val(&*f.u.ptr)
+        + buffer_bytes(&f.l.entries)
+        + buffer_bytes(&f.u.entries)
+}
+
 impl Single {
     fn factor(
         mut lu: GilbertPeierls<f32>,
@@ -232,19 +274,18 @@ impl Single {
 
     // Apply Dc U^-1 L^-1 Dr or Dr L^-T U^-T Dc, including both permutations.
     fn apply(&self, transpose: bool, rhs: &[f64], out: &mut [f64], w: &mut [f32]) -> bool {
-        let Scaling { dr, dc } = &self.scaling;
-        let (input, output) = if transpose { (dc, dr) } else { (dr, dc) };
+        let (input, output) = self.scaling.for_system(transpose);
         let mut peak = 0_f64;
         for ((v, &b), &scale) in out.iter_mut().zip(rhs).zip(input) {
             *v = b * scale;
             peak = peak.max(v.abs());
         }
-        // Normalize large RHSs and small residuals before rounding to FP32.
-        let divisor = if peak == 0. || (1e-30..=1e30).contains(&peak) {
-            1.
-        } else {
-            peak
-        };
+        if !peak.is_finite() {
+            return false;
+        }
+        // Shift every nonzero peak into [1, 2) without rounding its mantissa.
+        // Divide directly since the reciprocal of a subnormal can overflow.
+        let divisor = row_divisor(peak);
         for (v, p) in w.iter_mut().zip(&self.pivots) {
             let i = if transpose { p.col } else { p.row };
             *v = (out[i as usize] / divisor) as f32;
@@ -277,7 +318,7 @@ impl Single {
         }
         for (&v, p) in w.iter().zip(&self.pivots) {
             let i = (if transpose { p.row } else { p.col }) as usize;
-            out[i] = f64::from(v) * divisor * output[i];
+            out[i] = f64::from(v) * output[i] * divisor;
         }
         all_finite(out)
     }
@@ -286,8 +327,8 @@ impl Single {
 /// Immutable factor for one FP64 CSC stamp. A failed trial can populate the
 /// FP64 cache but never changes the policy for a subsequent RHS.
 pub struct PxFactor<'a> {
-    pattern: &'a CscPattern,
-    values: &'a [f64],
+    pattern: Cow<'a, CscPattern>,
+    values: Cow<'a, [f64]>,
     rows: CscPattern,
     row_values: Vec<f64>,
     config: PxConfig,
@@ -299,25 +340,50 @@ impl<'a> PxFactor<'a> {
     /// Factor an assembled, square CSC matrix. Use
     /// [`CscPattern::try_from_triplets`] with compensation for duplicate stamps.
     pub fn factor(pattern: &'a CscPattern, values: &'a [f64], config: PxConfig) -> Result<Self> {
+        Self::build(Cow::Borrowed(pattern), Cow::Borrowed(values), config)
+    }
+
+    pub(crate) fn from_matrix(matrix: &Matrix, workers: usize) -> Result<Self> {
+        let csc = Csc::from(matrix);
+        let pattern = CscPattern {
+            n: matrix.dim(),
+            col_ptr: csc.offsets,
+            row_idx: csc.row_indices,
+        };
+        Self::build(
+            Cow::Owned(pattern),
+            Cow::Owned(csc.values),
+            PxConfig {
+                workers,
+                ..PxConfig::default()
+            },
+        )
+    }
+
+    fn build(
+        pattern: Cow<'a, CscPattern>,
+        values: Cow<'a, [f64]>,
+        config: PxConfig,
+    ) -> Result<Self> {
         if pattern.n == 0 || config.workers == 0 || !(0. < config.tol && config.tol < 1.) {
             return Err(error("invalid Px dimension, worker count or tolerance"));
         }
-        if values.len() != pattern.row_idx.len() || !all_finite(values) {
+        if values.len() != pattern.row_idx.len() || !all_finite(&values) {
             return Err(error("invalid Px CSC values"));
         }
         // CSC(A) is CSR(A^T). The second view allows both orientations to
         // assign whole rows to workers without scatter races or reductions.
         let map = CscPattern::from_csr(pattern.n, &pattern.col_ptr, &pattern.row_idx)?;
         let mut row_values = vec![0.; values.len()];
-        scatter_csr_values(values, &map.csr_to_csc, &mut row_values);
-        let lu = GilbertPeierls::<f32>::analyze(pattern)?;
+        scatter_csr_values(&values, &map.csr_to_csc, &mut row_values);
+        let lu = GilbertPeierls::<f32>::analyze(&pattern)?;
         let factor = Self {
+            single: Single::factor(lu, &pattern, &values),
             pattern,
             values,
             rows: map.pattern,
             row_values,
             config,
-            single: Single::factor(lu, pattern, values),
             direct: OnceLock::new(),
         };
         // Check a rejected factor immediately, even for b = 0.
@@ -343,11 +409,34 @@ impl<'a> PxFactor<'a> {
             .map_or(0, |f| f.l.bytes() + f.u.bytes() + size_of_val(&*f.pivots))
     }
 
+    /// Retained bytes including the factor object, owned operator views,
+    /// scaling, packed triangles and any cached FP64 factor. Excludes borrowed
+    /// CSC slots, allocator overhead and temporary factor/solve workspaces.
+    pub fn retained_bytes(&self) -> usize {
+        let mut bytes =
+            size_of_val(self) + pattern_bytes(&self.rows) + buffer_bytes(&self.row_values);
+        if let Cow::Owned(a) = &self.pattern {
+            bytes += pattern_bytes(a);
+        }
+        if let Cow::Owned(v) = &self.values {
+            bytes += buffer_bytes(v);
+        }
+        if let Ok(f) = &self.single {
+            bytes += self.fp32_factor_bytes()
+                + buffer_bytes(&f.scaling.dr)
+                + buffer_bytes(&f.scaling.dc);
+        }
+        if let Some(Ok(lu)) = self.direct.get() {
+            bytes += stored_buffers(lu);
+        }
+        bytes
+    }
+
     fn fp64(&self) -> Result<&StoredLu> {
         self.direct
             .get_or_init(|| {
-                let mut lu = GpLu::analyze(self.pattern)?;
-                lu.factor(self.values)?;
+                let mut lu = GpLu::analyze(&self.pattern)?;
+                lu.factor(&self.values)?;
                 Ok(lu.into_stored())
             })
             .as_ref()
@@ -369,7 +458,7 @@ impl<'a> PxFactor<'a> {
             return Err(error("invalid Px RHS"));
         }
         let (rows, values) = if transpose {
-            (self.pattern, self.values)
+            (self.pattern.as_ref(), self.values.as_ref())
         } else {
             (&self.rows, self.row_values.as_slice())
         };
@@ -396,23 +485,9 @@ impl<'a> PxFactor<'a> {
             report.decision = PxDecision::FallbackFp64(PxFallback::ResidualGate);
         }
 
-        // Start again from the original RHS. Certify the direct solve and
-        // permit two FP64 corrections, as in GpLu::solve_with_refinement.
-        let lu = self.fp64()?;
-        let mut work = vec![0.; b.len()];
-        x.fill(0.);
-        r.copy_from_slice(b);
-        for _ in 0..=2 {
-            if transpose {
-                lu.solve_transpose(&mut r, &mut work);
-            } else {
-                lu.solve(&mut r, &mut work);
-            }
-            axpy(&mut x, 1., &r);
-            report.omega = system.certify(&x, &mut r)?;
-            if report.omega <= self.config.tol {
-                return Ok((x, report));
-            }
+        report.omega = system.direct(self.fp64()?, &mut x, &mut r)?;
+        if report.omega <= self.config.tol {
+            return Ok((x, report));
         }
         Err(error(
             "Px FP64 solve failed the componentwise backward-error gate",
@@ -436,11 +511,74 @@ impl System<'_> {
             .map(|s| (self.rows.row_idx[s], self.values[s]))
     }
 
-    // Use the same compensated FP64 products and sums for the certificate
-    // and the next correction. No scaling, normwise floor or QR estimate
-    // can discard a component of the original residual.
-    fn certify(&self, x: &[f64], r: &mut [f64]) -> Result<f64> {
+    // A prescribed zero voltage (or zero adjoint branch current) must be
+    // exact. Ignore inactive slots in the union of possible Newton stamps.
+    fn project_zeros(&self, x: &mut [f64]) {
+        for (i, &b) in self.b.iter().enumerate() {
+            if b == 0. {
+                let mut live = self.row(i).filter(|&(_, a)| a != 0.);
+                if let (Some((j, _)), None) = (live.next(), live.next()) {
+                    x[j] = 0.;
+                }
+            }
+        }
+    }
+
+    // Start again from the original RHS. As for GpLu::solve_with_refinement,
+    // a weak ground can require a common voltage shift even at tiny omega.
+    fn direct(&self, lu: &StoredLu, x: &mut [f64], r: &mut [f64]) -> Result<f64> {
+        let mut work = vec![0.; x.len()];
+        let warning = self.rows.weak_reference_warning(self.values, &mut work, r);
+        let mut solve = |v: &mut [f64]| {
+            if self.transpose {
+                lu.solve_transpose(v, &mut work);
+            } else {
+                lu.solve(v, &mut work);
+            }
+        };
+        x.copy_from_slice(self.b);
+        solve(x);
+        for step in 0..=2 {
+            let omega = self.certify(x, r)?;
+            if !warning && omega <= self.config.tol {
+                return Ok(omega);
+            }
+            if step == 2 || omega == 0. || (step > 0 && omega <= self.config.tol) {
+                break;
+            }
+            solve(r);
+            axpy(x, 1., r);
+        }
+        // Use the ordinary live FP64 verifier for weak references and for
+        // unresolved rows. It applies ETA_FLOOR to the componentwise ratio
+        // while still checking the scaled residual of a subnormal system.
+        let mut live = Matrix::new(x.len());
+        for i in 0..x.len() {
+            for (j, a) in self.row(i) {
+                live.add(i, j, a);
+            }
+        }
+        verify_refined(
+            &live,
+            self.b,
+            x,
+            r,
+            None,
+            RankPolicy::Strict,
+            self.config.workers,
+            |rhs| {
+                let mut d = rhs.to_vec();
+                solve(&mut d);
+                Ok(d)
+            },
+        )
+    }
+
+    // Keep every original residual for refinement. No normwise floor or
+    // Krylov estimate can discard a component of the mixed certificate.
+    fn certify(&self, x: &mut [f64], r: &mut [f64]) -> Result<f64> {
         const PARTS: usize = 32;
+        self.project_zeros(x);
         let size = r.len().div_ceil(PARTS).max(256);
         let mut maxima = [0_f64; PARTS];
         let jobs = r.chunks_mut(size).zip(&mut maxima);
@@ -449,10 +587,12 @@ impl System<'_> {
                 let i = part * size + offset;
                 let (residual, scale, _) = compensated_row(self.row(i), x, self.b[i]);
                 *dst = residual;
-                if !residual.is_finite() || !scale.is_finite() {
+                if !residual.is_finite() || scale.is_nan() {
                     *peak = f64::INFINITY;
-                } else {
-                    *peak = peak.max(residual.abs() / (scale + f64::MIN_POSITIVE));
+                } else if scale > 0. {
+                    // Even b = A x = 2^1023 overflows the positive sum.
+                    // Clamping its denominator bounds the ratio from above.
+                    *peak = peak.max(residual.abs() / scale.min(f64::MAX));
                 }
             }
             Ok(())
@@ -473,15 +613,19 @@ impl System<'_> {
         }
         let mut delta = vec![0.; x.len()];
         let mut previous = None;
+        let (weights, _) = lu.scaling.for_system(self.transpose);
         loop {
             report.omega = self.certify(x, r)?;
             if !report.omega.is_finite() {
                 return Ok(false);
             }
-            let norm = max_abs(0., r.iter().copied());
+            let norm = max_abs(0., r.iter().zip(weights).map(|(v, d)| v * d));
             report.last_rho = previous.map(|old| norm / old);
             if report.omega <= self.config.tol {
                 return Ok(true);
+            }
+            if norm == 0. || !norm.is_finite() {
+                return Ok(false);
             }
             if report.ir_iters == self.config.max_ir_iters
                 || report.last_rho.is_some_and(|rho| rho > SLOW)
@@ -516,7 +660,10 @@ impl System<'_> {
         let mut directions: Vec<Vec<f64>> = Vec::new();
         let mut rotations = [(0., 0.); GMRES_MAX];
         let mut next = r.to_vec();
-        let mut beta = norm(&next);
+        // Keep v and A z in original units. The inner product is that of
+        // the equilibrated residuals, <D v, D w>, in fixed row order.
+        let (weights, _) = lu.scaling.for_system(self.transpose);
+        let mut beta = norm(weights, &next);
         let mut g = beta;
         for j in 0..GMRES_MAX.min(x.len()) {
             if beta == 0. || !beta.is_finite() {
@@ -539,12 +686,12 @@ impl System<'_> {
             let mut h = [0.; GMRES_MAX];
             for _ in 0..2 {
                 for (hi, v) in h.iter_mut().zip(&basis) {
-                    let a = dot(&next, v);
+                    let a = dot(weights, &next, v);
                     *hi += a;
                     axpy(&mut next, -a, v);
                 }
             }
-            beta = norm(&next);
+            beta = norm(weights, &next);
             for (i, &(c, s)) in rotations[..j].iter().enumerate() {
                 (h[i], h[i + 1]) = (c * h[i] + s * h[i + 1], c * h[i + 1] - s * h[i]);
             }
@@ -582,22 +729,30 @@ fn axpy(y: &mut [f64], a: f64, x: &[f64]) {
     }
 }
 
-fn dot(x: &[f64], y: &[f64]) -> f64 {
-    x.iter().zip(y).map(|(a, b)| a * b).sum()
+fn dot(weights: &[f64], x: &[f64], y: &[f64]) -> f64 {
+    weights
+        .iter()
+        .zip(x)
+        .zip(y)
+        .map(|((&d, &a), &b)| (d * a) * (d * b))
+        .sum()
 }
 
-fn norm(x: &[f64]) -> f64 {
-    let squared = dot(x, x);
+fn norm(weights: &[f64], x: &[f64]) -> f64 {
+    let squared = dot(weights, x, x);
     if squared.is_normal() {
         squared.sqrt()
     } else {
-        x.iter().fold(0_f64, |sum, &v| sum.hypot(v))
+        x.iter()
+            .zip(weights)
+            .fold(0_f64, |sum, (v, d)| sum.hypot(v * d))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linear::{PrecisionPolicy, SparseLinearSolver};
     use crate::sparse_lu::same_stamp;
     use PxDecision::{FallbackFp64, GmresIr, Ir};
     use PxFallback::{OverflowGuard, ResidualGate, SmallPivot};
@@ -652,13 +807,17 @@ mod tests {
             let px = PxFactor::factor(&p, &a, PxConfig::default())?;
             let mut reference = GpLu::analyze(&p)?;
             reference.factor(&a)?;
+            // Compare triangular payloads only. Px folds the original row
+            // and column permutations into its packed pivot records.
             let fp64_factor_bytes = size_of_val(&*reference.l.entries)
                 + size_of_val(&*reference.u.entries)
                 + size_of_val(&*reference.l.ptr)
                 + size_of_val(&*reference.u.ptr)
                 + size_of_val(&*reference.u_diag)
                 + size_of_val(&*reference.row_perm)
-                + size_of_val(&*reference.inv_row_perm);
+                + size_of_val(&*reference.inv_row_perm)
+                + size_of_val(&*reference.symbolic.original_row)
+                + size_of_val(&*reference.symbolic.col_perm);
             let fp32_factor_bytes = px.fp32_factor_bytes();
             assert!(fp32_factor_bytes > 0 && 5 * fp32_factor_bytes < 3 * fp64_factor_bytes);
             for transpose in [false, true] {
@@ -674,8 +833,8 @@ mod tests {
                 let difference = max_abs(0., x.iter().zip(&exact).map(|(x, y)| x - y));
                 let relative = difference / max_abs(0., exact.into_iter());
                 eprintln!(
-                    "MNA 1e{decades} transpose={transpose} IR={} omega={:e} relative={relative:e} bytes={fp32_factor_bytes}/{fp64_factor_bytes}",
-                    report.ir_iters, report.omega
+                    "MNA 1e{decades} transpose={transpose} IR={} omega={:e} relative={relative:e} triangles={fp32_factor_bytes}/{fp64_factor_bytes} retained_px={}",
+                    report.ir_iters, report.omega, px.retained_bytes()
                 );
                 assert_eq!(report.decision, Ir);
                 assert!((1..=4).contains(&report.ir_iters));
@@ -723,6 +882,99 @@ mod tests {
             check_omega(&p, &a, &b, &x, transpose);
         }
         assert!(px.direct.get().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn weighted_gmres_rescues_badly_row_scaled_mna() -> Result<()> {
+        // Feed the last KCL row of the ladder from the ill-conditioned
+        // block through a 100 nS VCCS. Express the latter's equations in
+        // femto-units. Unweighted Arnoldi exhausts all twelve steps here.
+        let nodes = 24;
+        let (p, a, mut b) = ladder(nodes, 7)?;
+        let (q, c, rhs) = coupled(1)?;
+        let mut entries = vec![(nodes - 1, p.n, -1e-7)];
+        for (offset, pattern, values, scale) in [(0, &p, &a, 1.), (p.n, &q, &c, 1e-15)] {
+            for j in 0..pattern.n {
+                for s in pattern.column(j) {
+                    entries.push((offset + pattern.row_idx[s], offset + j, values[s] * scale));
+                }
+            }
+        }
+        b.extend(rhs.into_iter().map(|v| v * 1e-15));
+        let (p, a) = CscPattern::try_from_triplets::<true>(b.len(), &entries)?;
+        let px = PxFactor::factor(&p, &a, PxConfig::default())?;
+        let (x, report) = px.solve(&b)?;
+        eprintln!("weighted ladder + coupled {report:?}");
+        assert_eq!(report.decision, GmresIr);
+        assert!(report.last_rho.unwrap() > SLOW);
+        assert!((1..=GMRES_MAX).contains(&report.gmres_iters));
+        assert!(report.omega <= 1e-12);
+        check_omega(&p, &a, &b, &x, false);
+        assert!(px.direct.get().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn binary_normalization_preserves_rhs_range_in_both_directions() -> Result<()> {
+        let (p, a) = CscPattern::try_from_triplets::<true>(2, &[(0, 0, 1.), (1, 1, 1.)])?;
+        let px = PxFactor::factor(&p, &a, PxConfig::default())?;
+        for b in [
+            [2_f64.powi(-99), -2_f64.powi(-169)],
+            [f64::from_bits(3), f64::from_bits(1)],
+            [2_f64.powi(1023), -2_f64.powi(1019)],
+        ] {
+            for (x, report) in [px.solve(&b)?, px.solve_transpose(&b)?] {
+                assert_eq!(x, b);
+                assert_eq!((report.decision, report.ir_iters), (Ir, 0));
+            }
+        }
+        // The unnormalized RHS fits in FP32, but the triangular solution
+        // grows by twelve decades before the output scaling.
+        let mut entries: Vec<_> = (0..7).map(|i| (i, i, 1.)).collect();
+        entries.extend((0..6).map(|i| (i, i + 1, 100.)));
+        let (p, a) = CscPattern::try_from_triplets::<true>(7, &entries)?;
+        let px = PxFactor::factor(&p, &a, PxConfig::default())?;
+        for transpose in [false, true] {
+            let mut b = [0.; 7];
+            b[if transpose { 0 } else { 6 }] = 2_f64.powi(96);
+            let (x, report) = px.solve_system(&b, transpose)?;
+            assert_eq!(report.decision, Ir);
+            assert!(max_abs(0., x.iter().copied()) > f64::from(f32::MAX));
+            check_omega(&p, &a, &b, &x, transpose);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fp64_fallback_restores_weak_ground_and_tolerates_subnormal_roundoff() -> Result<()> {
+        let (p, a) = CscPattern::try_from_triplets::<true>(
+            5,
+            &[
+                (0, 0, 3. + 2_f64.powi(-45)),
+                (0, 1, -3.),
+                (1, 0, -3.),
+                (1, 1, 3.),
+                (2, 2, 3.),
+                (3, 3, 7.),
+                (3, 4, 1.),
+                (4, 3, 1.),
+            ],
+        )?;
+        let px = PxFactor::factor(&p, &a, PxConfig::default())?;
+        let b = [1., -1., f64::from_bits(4), 2., 0.];
+        for (x, report) in [px.solve(&b)?, px.solve_transpose(&b)?] {
+            assert_eq!(report.decision, FallbackFp64(SmallPivot));
+            assert_eq!(x[0], 0.);
+            assert!((x[1] + 1. / 3.).abs() <= f64::EPSILON);
+            assert_eq!(x[2..], [f64::from_bits(1), 0., 2.]);
+            assert!(report.omega <= f64::EPSILON);
+        }
+        // The entire solution would round to zero. ETA_FLOOR alone must
+        // not turn a unit relative residual into a passing certificate.
+        let (p, a) = CscPattern::try_from_triplets::<true>(1, &[(0, 0, 3.)])?;
+        let px = PxFactor::factor(&p, &a, PxConfig::default())?;
+        assert!(px.solve(&[f64::from_bits(1)]).is_err());
         Ok(())
     }
 
@@ -812,6 +1064,25 @@ mod tests {
         let config = PxConfig::default();
         let px = PxFactor::factor(&p, &a, config)?;
         assert_eq!(px.factor_decision(), Ir);
+        let retained = px.retained_bytes();
+        // Borrowed diagonal CSC. The retained row view has n + 1 offsets,
+        // n indices and n values, plus two length-n scaling vectors.
+        assert_eq!(
+            retained,
+            size_of_val(&px)
+                + px.fp32_factor_bytes()
+                + (2 * p.n + 1) * size_of::<usize>()
+                + 3 * p.n * size_of::<f64>()
+        );
+        let mut matrix = Matrix::new(p.n);
+        for i in 0..p.n {
+            matrix.add(i, i, 1.);
+        }
+        let owned = PxFactor::from_matrix(&matrix, 1)?;
+        assert_eq!(
+            owned.retained_bytes(),
+            retained + pattern_bytes(&p) + size_of_val(&*a)
+        );
         let (x, report) = px.solve(&b)?;
         eprintln!("residual gate {report:?}");
         assert_eq!(report.decision, FallbackFp64(ResidualGate));
@@ -819,9 +1090,12 @@ mod tests {
         assert!((1..=12).contains(&report.gmres_iters));
         assert_eq!(report.omega, 0.);
         assert_eq!(x, b);
+        let with_cache = px.retained_bytes();
+        assert!(with_cache >= retained + p.n * size_of::<f64>());
         assert_eq!(px.solve_transpose(&vec![1.; p.n])?.1.decision, Ir);
         assert_eq!(px.solve(&b)?, (x, report));
         assert_eq!(px.solve_transpose(&b)?.1, report);
+        assert_eq!(px.retained_bytes(), with_cache);
         Ok(())
     }
 
@@ -836,19 +1110,21 @@ mod tests {
             ((p, a, b), FallbackFp64(OverflowGuard)),
         ] {
             let run = |workers| -> Result<_> {
-                let config = PxConfig {
-                    workers,
-                    ..PxConfig::default()
-                };
-                let px = PxFactor::factor(&p, &a, config)?;
-                Ok([px.solve(&b)?, px.solve_transpose(&b)?])
+                let mut px =
+                    SparseLinearSolver::factor_csc(&p, &a, workers, PrecisionPolicy::MixedPx)?;
+                let forward = (px.solve(&b)?, px.last_px_report().unwrap());
+                let adjoint = (px.solve_transpose(&b)?, px.last_px_report().unwrap());
+                assert_eq!(px.decision_log(), &[expected_decision; 2]);
+                Ok(([forward, adjoint], px.take_decision_log()))
             };
-            let serial = run(1)?;
+            let (serial, log) = run(1)?;
             for (_, report) in &serial {
                 assert_eq!(report.decision, expected_decision);
             }
             for workers in [4, 8] {
-                for ((x, report), (expected, reference)) in run(workers)?.iter().zip(&serial) {
+                let (replay, decisions) = run(workers)?;
+                assert_eq!(decisions, log);
+                for ((x, report), (expected, reference)) in replay.iter().zip(&serial) {
                     assert!(same_stamp(x, expected));
                     assert_eq!(report.omega.to_bits(), reference.omega.to_bits());
                     assert_eq!(
