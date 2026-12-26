@@ -289,7 +289,7 @@ impl DormancyArrayFx {
                 let solve = move || {
                     group
                         .iter()
-                        .map(|cells| Column::new(self, cfg, cells)?.transient(steps))
+                        .map(|cells| Column::new(self, cfg, cells, None)?.transient(steps))
                         .collect::<Result<Vec<_>>>()
                 };
                 jobs.push(
@@ -409,6 +409,23 @@ impl Bias {
 }
 
 impl Stamp {
+    // At WL=0 add weak inversion to the MOS1 pass gates. Current from BL to
+    // Q is Ioff * (exp(-Q/Ut) - exp(-BL/Ut)). Stamp both ends and derivatives.
+    fn subthreshold(&mut self, bias: Bias, cell: &Cell6T, i_off: f64) {
+        for j in SIDES {
+            let m = &cell.mos[3 * j + 2];
+            let ut = crate::device::BOLTZMANN / 1.602176634e-19 * (m.tnom.unwrap_or(27.) + 273.15);
+            let scale = i_off * m.multiplier * (m.w / m.l);
+            let [q, b] = [bias.x[j], bias.bl[j]].map(|v| scale * crate::detmath::exp(-v / ut));
+            self.i[j] += b - q;
+            self.i[j + 2] += q - b;
+            self.g[j][j] += q / ut;
+            self.g[j + 2][j] -= q / ut;
+            self.g[j][j + 2] -= b / ut;
+            self.g[j + 2][j + 2] += b / ut;
+        }
+    }
+
     fn kcl(&self, old: [f64; 4], rate: f64) -> [f64; 4] {
         std::array::from_fn(|i| self.i[i] + rate * (self.q[i] - old[i]))
     }
@@ -518,6 +535,8 @@ struct Column<'a> {
     precharge_q: [f64; 4],
     active: BTreeMap<usize, Active>,
     frozen: BTreeMap<Key, Frozen>,
+    multiplicity: BTreeMap<usize, usize>,
+    i_off: f64,
     tmp: LocalStamp,
 }
 
@@ -526,6 +545,7 @@ impl<'a> Column<'a> {
         array: &'a DormancyArrayFx,
         cfg: DormancyConfig,
         cells: &[(usize, bool)],
+        access: Option<(OpenRamArraySpec, bool)>,
     ) -> Result<Self> {
         let bl = [array.vdd; 2];
         let mut col = Self {
@@ -536,20 +556,31 @@ impl<'a> Column<'a> {
             audit: DormancyAudit::default(),
             active: BTreeMap::new(),
             frozen: BTreeMap::new(),
+            multiplicity: BTreeMap::new(),
+            i_off: access.map_or(0., |(s, _)| s.i_off),
             tmp: LocalStamp::default(),
         };
         col.precharge_q = col.precharge(bl, &ArrayStep::default())?.q;
-        let mut groups = BTreeMap::<_, BTreeSet<_>>::new();
+        let selected = access.and_then(|(s, enabled)| enabled.then_some(s.row));
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
         for (r, &cell) in cells.iter().enumerate() {
-            groups.entry(cell).or_default().insert(r);
+            let key = (cell, selected == Some(r));
+            groups.entry(key).or_default().push(r);
         }
-        for ((id, bit), rows) in groups {
+        // Use the first idle row per group. Half selects have a driven WL.
+        let fold = access.is_some_and(|(s, _)| s.fold);
+        for (((id, bit), driven), mut rows) in groups {
+            if fold && !driven {
+                col.audit.wake_events += usize::from(rows.len() == 1);
+                col.multiplicity.insert(rows[0], rows.len());
+                rows.truncate(1);
+            }
             let mut x = [0.; 2];
             x[usize::from(!bit)] = array.vdd;
             let bias = Bias { x, bl, wl: 0. };
             let s = col.cell(id, bias)?;
             s.equations(s.q, 0.)?;
-            col.classify(id, bias, rows, &s, true);
+            col.classify(id, bias, rows, &s, access.is_none());
         }
         Ok(col)
     }
@@ -731,17 +762,23 @@ impl<'a> Column<'a> {
                 let m = &self.array.models[a.id];
                 t.stamp =
                     bias.stamp::<true>(&m.mos, m.storage_cap, self.array.vdd, &mut self.tmp)?;
+                if self.i_off > 0. && bias.wl == 0. {
+                    t.stamp.subthreshold(bias, m, self.i_off);
+                }
+                // Identical private equations have identical corrections. Scale
+                // only their bitline KCL and the complete reduced Norton stamp.
+                let n = self.multiplicity.get(&row).copied().unwrap_or(1) as f64;
                 let mut mat = t.stamp.equations(a.q, rate)?;
                 // Check *uneliminated* KCL, including every BL contribution.
                 for j in SIDES {
-                    residual[j] += mat[2 + j][4];
+                    residual[j] += n * mat[2 + j][4];
                     defect = defect.max(mat[j][4].abs());
                 }
                 eliminate(&mut mat, 0)?;
                 for j in SIDES {
                     t.back[j] = mat[j];
                     for p in 2..5 {
-                        border[j][p] += mat[2 + j][p];
+                        border[j][p] += n * mat[2 + j][p];
                     }
                 }
             }
@@ -831,6 +868,127 @@ impl<'a> Column<'a> {
 impl ArrayStep {
     fn wl(&self, row: usize) -> f64 {
         self.wordlines.get(&row).copied().unwrap_or_default()
+    }
+}
+
+/// Split up to 256 × 64 physical cells of a [DormancyArrayFx] into equal
+/// contiguous banks of columns. Each bank has all rows and one ideal sense
+/// amp per group of 4 or 8 adjacent columns. Indices are zero based.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenRamArraySpec {
+    pub banks: usize,
+    pub bank: usize,
+    pub row: usize,
+    pub mux: usize,
+    /// Offset within every mux group.
+    pub column: usize,
+    /// WL-low saturation leakage in amperes per unit W/L.
+    pub i_off: f64,
+    /// Disable to solve every 6T latch independently as a reference.
+    pub fold: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OpenRamStep {
+    pub dt: f64,
+    pub precharge_n: f64,
+    pub wordline: f64,
+    /// One (BL, BLB) sink current pair per output bit, or empty for a read.
+    pub sinks: Vec<Pair>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct OpenRamAccessReport {
+    /// Physical order. Active samples include one representative per fold.
+    pub columns: Vec<Vec<ArraySample>>,
+    /// Selected BL minus BLB and latched rail voltage at the last endpoint.
+    pub differential_v: Vec<f64>,
+    pub sense_v: Vec<f64>,
+    /// Actual Newton stamps, including representatives and half selects.
+    pub cell_evaluations: usize,
+    /// Idle cells with no identical (model, bit) peer when folding is enabled.
+    pub wake_events: usize,
+}
+
+impl OpenRamArraySpec {
+    pub fn access(
+        self,
+        array: &DormancyArrayFx,
+        steps: &[OpenRamStep],
+        workers: usize,
+    ) -> Result<OpenRamAccessReport> {
+        let cols = array.columns.len();
+        let rows = array.columns.first().map_or(0, Vec::len);
+        let width = cols.checked_div(self.banks).unwrap_or_default();
+        let rail = 0.0..=array.vdd;
+        let valid_temp = |m: &Mos1| m.tnom.is_none_or(|t| t.is_finite() && t > -273.15);
+        if rows > 256
+            || cols > 64
+            || array.columns.iter().any(|c| c.len() != rows)
+            || !array.models.iter().flat_map(|m| &m.mos).all(valid_temp)
+            || !array.precharge.iter().all(valid_temp)
+            || self.row >= rows
+            || self.bank >= self.banks
+            || width == 0
+            || width * self.banks != cols
+            || !matches!(self.mux, 4 | 8)
+            || !width.is_multiple_of(self.mux)
+            || self.column >= self.mux
+            || !self.i_off.is_finite()
+            || self.i_off < 0.
+            || !(1..=256).contains(&workers)
+            || steps.is_empty()
+            || steps.iter().any(|s| {
+                !positive(s.dt)
+                    || !s.dt.recip().is_normal()
+                    || !rail.contains(&s.wordline)
+                    || !rail.contains(&s.precharge_n)
+                    || (!s.sinks.is_empty() && s.sinks.len() != width / self.mux)
+                    || s.sinks.iter().flatten().any(|v| !v.is_finite())
+            })
+        {
+            return Err(error("invalid OpenRAM array or access"));
+        }
+        let selected = |c: usize| c / width == self.bank && c % self.mux == self.column;
+        let mut jobs: Vec<_> = (0..cols).map(|_| (Vec::new(), 0, 0)).collect();
+        crate::linear::parallel(&mut jobs, workers, 1, |c, (wave, count, wakes)| {
+            let enabled = c / width == self.bank;
+            let mode = Some((self, enabled));
+            let mut col = Column::new(array, Default::default(), &array.columns[c], mode)?;
+            let mut drive = ArrayStep::default();
+            for s in steps {
+                drive.dt = s.dt;
+                if enabled {
+                    drive.wordlines.insert(self.row, s.wordline);
+                    drive.precharge_n = s.precharge_n;
+                }
+                if selected(c) {
+                    let bit = c % width / self.mux;
+                    drive.sink = s.sinks.get(bit).copied().unwrap_or_default();
+                }
+                let sample = col.attempt(&drive, false)?;
+                wave.push(sample.ok_or_else(|| error("OpenRAM KCL failure"))?);
+            }
+            *count = col.audit.active_cell_evaluations;
+            *wakes = col.audit.wake_events;
+            Ok(())
+        })?;
+        let mut report = OpenRamAccessReport::default();
+        for (c, (wave, count, wakes)) in jobs.into_iter().enumerate() {
+            if selected(c) {
+                let [bl, blb] = wave[steps.len() - 1].bitlines;
+                let d = bl - blb;
+                if !d.is_finite() || d == 0. {
+                    return Err(error("unresolved OpenRAM sense input"));
+                }
+                report.differential_v.push(d);
+                report.sense_v.push(if d > 0. { array.vdd } else { 0. });
+            }
+            report.columns.push(wave);
+            report.cell_evaluations += count;
+            report.wake_events += wakes;
+        }
+        Ok(report)
     }
 }
 
@@ -1106,6 +1264,216 @@ mod tests {
             min_retention_margin_v: 0.82,
         };
         Ok((fx, vec![step; 8], cfg))
+    }
+
+    const READ: OpenRamStep = OpenRamStep {
+        dt: DT,
+        wordline: 1.,
+        precharge_n: 1.,
+        sinks: Vec::new(),
+    };
+    const RAM: OpenRamArraySpec = OpenRamArraySpec {
+        banks: 2,
+        bank: 1,
+        row: 15,
+        mux: 4,
+        column: 3,
+        i_off: 1e-8,
+        fold: true,
+    };
+
+    fn bits(a: &OpenRamAccessReport) -> Vec<u64> {
+        let mut v = a.sense_v.clone();
+        v.extend(&a.differential_v);
+        for s in a.columns.iter().flatten() {
+            v.extend(s.bitlines);
+            v.extend(s.active.iter().flat_map(|(_, x)| x));
+        }
+        v.into_iter().map(f64::to_bits).collect()
+    }
+
+    #[test]
+    fn openram_16k_checkerboard() -> Result<()> {
+        let (small, _, _) = access()?;
+        let mut cell = small.models[0].clone();
+        cell.mos[2].w *= 0.5;
+        let column = |c| (0..256).map(|r| (cell.clone(), (r + c) % 2 == 1)).collect();
+        let cells = (0..64).map(column).collect();
+        let fx = DormancyArrayFx::new(1., small.cap, cell.mos[1].clone(), cells)?;
+        let mut steps = vec![READ; 8];
+        steps[0].wordline = 0.;
+        steps[1].wordline = 0.;
+        let run = |s: OpenRamArraySpec, n| s.access(&fx, &steps, n);
+        let fast = run(RAM, 1)?;
+        let full = run(OpenRamArraySpec { fold: false, ..RAM }, 8)?;
+        let (folded, total) = (fast.cell_evaluations, full.cell_evaluations);
+        assert!(folded > 0 && folded * 80 <= total);
+        assert_eq!(fast.wake_events, 0);
+        let mut peak = 0_f64;
+        let mut close = |a: f64, b: f64| {
+            assert!((a - b).abs() < 1e-12);
+            peak = peak.max((a - b).abs());
+        };
+        for (c, wave) in fast.columns.iter().enumerate() {
+            let rows: &[usize] = if c < 32 { &[0, 1] } else { &[0, 1, RAM.row] };
+            for (a, b) in wave.iter().zip(&full.columns[c]) {
+                assert!(a.active.iter().map(|p| &p.0).eq(rows));
+                assert_eq!(b.active.len(), 256);
+                for j in SIDES {
+                    close(a.bitlines[j], b.bitlines[j]);
+                    for &(r, x) in &b.active {
+                        let i = if c >= 32 && r == RAM.row { 2 } else { r % 2 };
+                        close(a.active[i].1[j], x[j]);
+                    }
+                }
+            }
+        }
+        assert_eq!(fast.sense_v, full.sense_v);
+        for (&a, &b) in fast.differential_v.iter().zip(&full.differential_v) {
+            close(a, b);
+        }
+        eprintln!("checkerboard folded/full stamps={folded}/{total} peak={peak:e} V");
+        // With WL and precharge off, 128 low Q nodes discharge BL at N*I/C.
+        let m = &fx.models[0].mos[2];
+        let drop = 128. * RAM.i_off * (m.w / m.l) * DT / fx.cap;
+        for t in 1..=2 {
+            let actual = fx.vdd - fast.columns[32][t - 1].bitlines[0];
+            assert!((actual / (t as f64 * drop) - 1.).abs() < 0.01);
+        }
+        for n in [4, 8] {
+            let other = run(RAM, n)?;
+            assert_eq!(fast, other);
+            assert_eq!(bits(&fast), bits(&other));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn openram_16k_opposing_leakage_and_writeback() -> Result<()> {
+        let (small, _, _) = access()?;
+        let latch = &small.models[0];
+        for mux in [4, 8] {
+            let spec = OpenRamArraySpec { mux, ..RAM };
+            let high = |c: usize| (c / mux) % 2 == 1;
+            let mut cells = Vec::new();
+            for c in 0..64 {
+                let mut column = vec![(latch.clone(), !high(c)); 256];
+                column[spec.row].1 = high(c);
+                cells.push(column);
+            }
+            // Both a stored-bit exception and a one-ULP mismatch in a selected column.
+            cells[35][1].1 = high(35);
+            cells[35][2].0.mos[2].w = latch.mos[2].w.next_up();
+            let mut pre = latch.mos[1].clone();
+            pre.kp = 1e-2;
+            let fx = DormancyArrayFx::new(1., small.cap, pre, cells)?;
+            let mut steps = vec![READ; if mux == 4 { 8 } else { 72 }];
+            if mux == 8 {
+                // Read, precharge, write the inverse word, precharge and read back.
+                for t in (8..16).chain(56..64) {
+                    steps[t].wordline = 0.;
+                    steps[t].precharge_n = 0.;
+                }
+                steps[16].wordline = 0.;
+                let i = 0.95 * fx.cap / DT;
+                steps[16].sinks = vec![[0., i], [i, 0.], [0., i], [i, 0.]];
+            }
+            let run = |s: OpenRamArraySpec, n| s.access(&fx, &steps, n);
+            let fast = run(spec, 1)?;
+            let mut reference = spec;
+            reference.fold = false;
+            let full = run(reference, 8)?;
+            let (folded, total) = (fast.cell_evaluations, full.cell_evaluations);
+            assert!(folded > 0 && folded * 100 <= total);
+            assert_eq!(fast.wake_events, 34); // Also 32 opposite bits in the idle bank.
+            let mut peak = 0_f64;
+            let mut close = |a: f64, b: f64| {
+                peak = peak.max((a - b).abs());
+                assert!((a - b).abs() < 1e-12, "{a} vs {b}");
+            };
+            for (c, wave) in fast.columns.iter().enumerate() {
+                for (a, b) in wave.iter().zip(&full.columns[c]) {
+                    let rows: &[usize] = if c == 35 { &[0, 1, 2, 15] } else { &[0, 15] };
+                    assert!(a.active.iter().map(|p| &p.0).eq(rows));
+                    assert_eq!(b.active.len(), 256);
+                    let [l, r] = a.bitlines;
+                    close(l - r, b.bitlines[0] - b.bitlines[1]);
+                    for j in SIDES {
+                        close(a.bitlines[j], b.bitlines[j]);
+                        for &(row, x) in &a.active {
+                            close(x[j], b.active[row].1[j]);
+                        }
+                    }
+                }
+                let written = mux == 8 && c >= 32 && c % mux == spec.column;
+                let end = &wave[steps.len() - 1];
+                let [q, qb] = end.active[end.active.len() - 1].1;
+                assert_eq!(q > qb, high(c) ^ written);
+            }
+            let dry = run(OpenRamArraySpec { i_off: 0., ..spec }, 1)?;
+            assert_eq!(fast.sense_v.len(), 32 / mux);
+            for (bit, &out) in fast.sense_v.iter().enumerate() {
+                close(out, full.sense_v[bit]);
+                close(fast.differential_v[bit], full.differential_v[bit]);
+                assert_eq!(out, f64::from((bit % 2 == 1) ^ (mux == 8)));
+                if mux == 4 {
+                    assert!(dry.differential_v[bit].abs() > fast.differential_v[bit].abs() + 1e-3);
+                }
+            }
+            eprintln!("{mux}:1 folded/full stamps={folded}/{total} peak={peak:e} V");
+            for n in [4, 8] {
+                let other = run(spec, n)?;
+                assert_eq!(fast, other);
+                assert_eq!(bits(&fast), bits(&other));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_openram_access() -> Result<()> {
+        let (mut fx, _, _) = access()?;
+        let run = |spec: OpenRamArraySpec, s| spec.access(&fx, &[s], 1);
+        run(RAM, READ)?;
+        for bad in [
+            OpenRamArraySpec { banks: 0, ..RAM },
+            OpenRamArraySpec { banks: 3, ..RAM },
+            OpenRamArraySpec { bank: 2, ..RAM },
+            OpenRamArraySpec { row: 16, ..RAM },
+            OpenRamArraySpec { mux: 0, ..RAM },
+            OpenRamArraySpec { mux: 2, ..RAM },
+            OpenRamArraySpec { mux: 8, ..RAM },
+            OpenRamArraySpec { column: 4, ..RAM },
+            OpenRamArraySpec { i_off: -1., ..RAM },
+        ] {
+            assert!(run(bad, READ).is_err());
+        }
+        assert!(RAM.access(&fx, &[], 1).is_err());
+        for workers in [0, 257] {
+            assert!(RAM.access(&fx, &[READ], workers).is_err());
+        }
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(run(OpenRamArraySpec { i_off: v, ..RAM }, READ).is_err());
+            let mut bad = [READ; 5];
+            bad[0].dt = v;
+            bad[1].wordline = v;
+            bad[2].precharge_n = v;
+            bad[3].sinks.push([0., v]);
+            bad[4].sinks = vec![[0.; 2]; 2];
+            assert!(bad.into_iter().all(|s| run(RAM, s).is_err()));
+        }
+        for t in [-273.15, -300., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            fx.models[0].mos[2].tnom = Some(t);
+            assert!(RAM.access(&fx, &[READ], 1).is_err());
+        }
+        fx.models[0].mos[2].tnom = Some(27.);
+        fx.columns[1].pop();
+        assert!(RAM.access(&fx, &[READ], 1).is_err());
+        for (rows, cols) in [(257, 8), (16, 72)] {
+            fx.columns = vec![vec![(0, false); rows]; cols];
+            assert!(RAM.access(&fx, &[READ], 1).is_err());
+        }
+        Ok(())
     }
 
     #[test]
