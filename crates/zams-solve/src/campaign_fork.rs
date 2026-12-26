@@ -448,6 +448,10 @@ impl ForkWatchCampaign {
                 steps += u64::from(*time > previous);
                 previous = *time;
                 w.record(*time, state, false)?;
+                // Like run_one, include both limits of a jump before aborting.
+                if shared.get(i + 1).is_some_and(|(t, _)| t == time) {
+                    continue;
+                }
                 if let Some(early) = watch.indicator(w, *time, steps) {
                     prefix_abort = Some((early, waveform_hash(shared[..=i].iter())?));
                     break;
@@ -1188,6 +1192,41 @@ C1 out 0 2p
             report.full_trajectories()?[0].verdict,
             Some(IrreversiblyPassed)
         );
+
+        let deck = "Dip\nV1 out 0 PWL(0 1 1n 0.45 1n 1)\nR1 out 0 1k\n.tran 100p 5n 0 100p";
+        let campaign = ForkWatchCampaign::from_spice(deck, 3e-9, &[])?;
+        let probe = campaign.node("out")?;
+        let rail = |after_t| WatchSpec::NoRailCollapse {
+            probe,
+            min_voltage: 0.5,
+            after_t,
+        };
+        // Aborted runs expose only the indicator. Defer the check to the
+        // horizon for an independent copy of the complete standalone waveform.
+        let WatchRunOutcome::Complete(full) = standalone(&campaign, &rail(campaign.stop))? else {
+            panic!("unexpected early decision")
+        };
+        let samples: Vec<Sample> = full
+            .waveform()
+            .samples()
+            .map(|(t, x)| (t, Arc::from(x)))
+            .collect();
+        assert_eq!(samples.iter().filter(|(t, _)| *t == 1e-9).count(), 2);
+        // The ramp can fail before the jump. Starting at 1 ns forces failure
+        // on the incoming limit while the hash must include the recovery.
+        for after_t in [0., 1e-9] {
+            let spec = rail(after_t);
+            let WatchRunOutcome::AbortedIndicator(reference) = standalone(&campaign, &spec)? else {
+                panic!("expected startup rail failure")
+            };
+            assert!((after_t..=1e-9).contains(&reference.abort_time));
+            assert_eq!(reference.violated_clause, Some(0));
+            let end = samples.partition_point(|(t, _)| *t <= reference.abort_time);
+            let report = campaign.run(&[Scenario::default()], Watch::OnFailure(&spec), 1)?;
+            let run = &report.scenarios()[0];
+            assert_eq!(run.indicator(), Some(reference));
+            assert_eq!(run.waveform_sha256, cold_hash(&samples[..end]));
+        }
         Ok(())
     }
 
