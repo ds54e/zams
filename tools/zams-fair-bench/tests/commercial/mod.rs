@@ -1,6 +1,9 @@
 use super::*;
 use std::fmt::Write;
 
+#[cfg(unix)]
+mod sparse_lu;
+
 const MESH: &str = "emir_rc_mesh_1k";
 const SRAM: &str = "sram_array_bank";
 const BUCK: &str = "pmic_buck_switch";

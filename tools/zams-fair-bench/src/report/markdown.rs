@@ -14,6 +14,9 @@ impl Report<'_> {
         }
         writeln!(out, "Suite `{}`.\n", p.suite).unwrap();
         out.push_str("Paired × is the median reference/candidate time ratio. Errors are worst across runs. RMS is time-weighted. Δ is the largest absolute crossing shift.\n\n");
+        if let Some(mode) = &p.zams_sparse_lu_mode {
+            writeln!(out, "- zams_sparse_lu_mode `{mode}`").unwrap();
+        }
         for (key, value) in &self.host {
             let value = value.replace(['\n', '\r', '`'], " ");
             writeln!(out, "- {key} `{value}`").unwrap();

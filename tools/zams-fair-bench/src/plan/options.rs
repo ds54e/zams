@@ -7,6 +7,8 @@ zams-fair-bench [--netlist DECK] ADAPTER... [OPTIONS]
                               Core input (default), five commercial decks,
                               three engine decks (3D RC, EMIR, RF), or all nine
   --zams EXE                  Run Zams sim with --wave-grid accepted
+  --zams-sparse-lu-mode cross-stage|full|stale-lu-gmres
+                              Pass --sparse-lu-mode to every Zams run
   --presets cx,ax,mx          Zams presets (default all)
   --threads 1,4,8             Worker counts for each preset and ngspice (default all)
   --osdi-override FILE        Pass a trusted library to Zams as --osdi

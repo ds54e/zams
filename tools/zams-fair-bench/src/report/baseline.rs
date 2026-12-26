@@ -157,3 +157,54 @@ impl Sample {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Report;
+
+    #[test]
+    fn sparse_lu_changes_only_report_metadata_and_keeps_regression_gates() {
+        let args = "--netlist deck --zams sim --presets cx --threads 1 \
+                    --ngspice ng --ngspice-modes klu --reference ngspice-klu-1t";
+        let mut plan = Plan::parse(args.split_whitespace().map(String::from)).unwrap();
+        let rows = |ns| {
+            [ns, 8_000_000].map(|n| Row {
+                wall_ns: vec![n],
+                ..Row::default()
+            })
+        };
+        let render = |plan: &Plan| {
+            let report = Report {
+                plan,
+                boards: vec![(plan.signals.clone(), rows(4_000_000).into())],
+                hashes: Default::default(),
+                host: vec![],
+                deltas: vec![],
+            };
+            (report.json(), report.markdown())
+        };
+        let (legacy, header) = render(&plan);
+        assert!(!legacy.contains("zams_sparse_lu_mode") && !header.contains("zams_sparse_lu_mode"));
+        plan.zams_sparse_lu_mode = Some("cross-stage".into());
+        let (cross, md) = render(&plan);
+        let field = r#""zams_sparse_lu_mode":"cross-stage","#;
+        let line = "- zams_sparse_lu_mode `cross-stage`\n";
+        assert!(cross.contains(field) && md.contains(line));
+        assert_eq!(cross.replacen(field, "", 1), legacy);
+        assert_eq!(md.replacen(line, "", 1), header);
+
+        plan.zams_sparse_lu_mode = Some("stale-lu-gmres".into());
+        plan.max_regression_pct = Some(0.);
+        for json in [legacy, cross] {
+            let baseline = Baseline::parse(&json, &plan, &plan.workloads()).unwrap();
+            let deltas = baseline.compare(&plan, "core", &rows(2_000_000)).unwrap();
+            assert_eq!(deltas[0].timing.as_ref().unwrap().speedup_pct, 100.);
+            assert_eq!(deltas[1].timing.as_ref().unwrap().regression_pct, 0.);
+            let Err(err) = baseline.compare(&plan, "core", &rows(4_000_001)) else {
+                panic!("missed a one-nanosecond regression");
+            };
+            assert!(err.to_string().contains("cx-1t: wall time regression"));
+        }
+    }
+}

@@ -168,6 +168,9 @@ pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
                     "--raw-out",
                 ])
                 .arg(&output);
+            if let Some(mode) = &plan.zams_sparse_lu_mode {
+                cmd.args(["--sparse-lu-mode", mode]);
+            }
             if let Some(path) = &plan.osdi {
                 cmd.args(["--osdi", path]);
             }

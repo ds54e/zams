@@ -45,6 +45,17 @@ compare Zams against ngspice KLU on one thread with explicit error limits.
   --json engines.json --markdown-out engines.md
 ```
 
+To compare sparse LU policies, add `--zams-sparse-lu-mode cross-stage` to
+that command for run A. Repeat it with `--zams-sparse-lu-mode stale-lu-gmres`
+or `--zams-sparse-lu-mode full`, add `--baseline-json engines.json` and choose
+new output paths. The paired ratios compare each preset to ngspice KLU.
+The A/B summary compares each case to its own baseline median.
+
+The option requires `--zams` and passes `--sparse-lu-mode` to every Zams
+invocation. Only explicit selections add `zams_sparse_lu_mode` to the JSON
+top level and Markdown header. This setting can differ between runs.
+The row's `mode` still identifies the Zams preset or ngspice solver.
+
 `--suite all` runs core, then the five commercial decks, then the three engine
 decks. Timed runs of `all` require `--netlist` for the core deck. Custom probes,
 timing thresholds, codes and bits apply only to core. Each deck gets its own

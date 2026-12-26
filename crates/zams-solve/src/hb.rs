@@ -7,6 +7,9 @@ use crate::{error, Complex64 as Z, Config, Result, Simulator};
 use std::io::Write as _;
 use std::{f64::consts::TAU, sync::Arc};
 
+#[path = "hb/coupled_gcrodr.rs"]
+mod coupled_gcrodr;
+pub use coupled_gcrodr::{HbPowerPoint, HbPowerSweepConfig, HbPowerSweepReport};
 #[path = "hb/coupled_precond.rs"]
 mod coupled_precond;
 #[path = "hb/drive.rs"]
@@ -1726,12 +1729,11 @@ trait HbNewton {
 
     fn newton_into(
         &self,
-        mut x: Spectrum,
+        x: Spectrum,
         amplitude: Self::Gain,
         blocks: &mut Blocks,
         scratch: &mut HbGmresScratch,
     ) -> Result<Spectrum> {
-        let mut guard = NewtonGuard::default();
         let mut solver = match blocks.krylov {
             Some((
                 HbKrylov::GcroDr {
@@ -1741,9 +1743,35 @@ trait HbNewton {
             )) => Some(GcroDr::new(restart, recycle)),
             _ => None,
         };
+        self.newton_with(
+            x,
+            blocks,
+            scratch,
+            solver.as_mut(),
+            None,
+            |x, mode, grid| self.newton_sample(x, amplitude, mode, grid),
+        )
+    }
+
+    fn newton_with(
+        &self,
+        mut x: Spectrum,
+        blocks: &mut Blocks,
+        scratch: &mut HbGmresScratch,
+        mut solver: Option<&mut GcroDr>,
+        mut sweep: Option<&mut coupled_gcrodr::SweepCorrections>,
+        sample: impl Fn(&[Vec<Z>], SampleMode, &mut PhaseGrid) -> Result<NewtonSample>,
+    ) -> Result<Spectrum> {
+        let mut guard = NewtonGuard::default();
         loop {
-            let e =
-                self.newton_sample(&x, amplitude, SampleMode::Newton, &mut scratch.matvec.grid)?;
+            let mut e = sample(&x, SampleMode::Newton, &mut scratch.matvec.grid)?;
+            let mut local = None;
+            if let Some(history) = sweep.as_deref().filter(|_| !blocks.history.is_empty()) {
+                history.refine(&mut x, &mut e, blocks, &mut scratch.matvec.grid, &sample)?;
+                // Keep the Ritz vector for the first correction at the next drive.
+                // Later corrections here already used the recent Krylov products.
+                local = Some(GcroDr::new(coupled_gcrodr::RESTART, 0));
+            }
             if e.converged {
                 scratch.matvec.grid.residual = e.residual;
                 scratch.matvec.grid.spare.jacobians = e.jacobians;
@@ -1760,18 +1788,19 @@ trait HbNewton {
                 scratch
                     .solve_newton(
                         blocks,
-                        solver.as_mut(),
+                        local.as_mut().or(solver.as_deref_mut()),
                         residual,
                         &e.jacobians,
                         |direction, grid, result| {
                             self.product_into(direction, &e.jacobians, grid, result);
+                            if let Some(history) = &mut sweep {
+                                history.remember(direction, result);
+                            }
                         },
                     )
                     .map_err(|e| guard.linear_failure(e))?;
                 scratch.backtrack(guard, blocks, &x, |trial, grid| {
-                    Ok(self
-                        .newton_sample(trial, amplitude, SampleMode::LineSearch, grid)?
-                        .residual)
+                    Ok(sample(trial, SampleMode::LineSearch, grid)?.residual)
                 })
             };
             // All bands of the Schur system must come from the same sample.
@@ -1787,6 +1816,30 @@ trait HbNewton {
     }
 }
 
+impl DrivenSystem {
+    fn driven_sample(
+        &self,
+        x: &[Vec<Z>],
+        amplitude: f64,
+        mode: SampleMode,
+        grid: &mut PhaseGrid,
+        rtol: f64,
+    ) -> Result<NewtonSample> {
+        let mut e = self.system.evaluate(x, amplitude, mode, None, grid)?;
+        let forced = self.forced_balance(x, amplitude, &mut e.residual, rtol, &mut grid.forcing)?;
+        let converged = mode == SampleMode::Newton
+            && forced
+            && scaled_peak(&e.residual, &e.scale, &e.roundoff, self.system.omega, rtol) <= 1.;
+        grid.spare.scale = e.scale;
+        grid.spare.roundoff = e.roundoff;
+        Ok(NewtonSample {
+            residual: e.residual,
+            jacobians: e.jacobians,
+            converged,
+        })
+    }
+}
+
 impl HbNewton for DrivenSystem {
     type Gain = f64;
 
@@ -1797,19 +1850,7 @@ impl HbNewton for DrivenSystem {
         mode: SampleMode,
         grid: &mut PhaseGrid,
     ) -> Result<NewtonSample> {
-        let mut e = self.system.evaluate(x, amplitude, mode, None, grid)?;
-        let forced =
-            self.forced_balance(x, amplitude, &mut e.residual, 1e-11, &mut grid.forcing)?;
-        let converged = mode == SampleMode::Newton
-            && forced
-            && scaled_peak(&e.residual, &e.scale, &e.roundoff, self.system.omega, 1e-11) <= 1.;
-        grid.spare.scale = e.scale;
-        grid.spare.roundoff = e.roundoff;
-        Ok(NewtonSample {
-            residual: e.residual,
-            jacobians: e.jacobians,
-            converged,
-        })
+        self.driven_sample(x, amplitude, mode, grid, 1e-11)
     }
 
     fn factor(&self, blocks: &mut Blocks, jacobians: &[Jacobian]) -> Result<()> {

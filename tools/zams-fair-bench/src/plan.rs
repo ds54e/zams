@@ -69,6 +69,7 @@ pub struct Plan {
     pub(crate) cases: Vec<Case>,
     pub(crate) reference: usize,
     pub(crate) netlist: Option<String>,
+    pub(crate) zams_sparse_lu_mode: Option<String>,
     pub(crate) osdi: Option<String>,
     pub(crate) profile: bool,
     pub(crate) runs: usize,
@@ -91,6 +92,7 @@ impl Plan {
             cases: Vec::new(),
             reference: 0,
             netlist: None,
+            zams_sparse_lu_mode: None,
             osdi: None,
             profile: false,
             runs: 4,
@@ -129,6 +131,16 @@ impl Plan {
                 "--reference" => reference = Some(next()?),
                 "--runs" => plan.runs = count(&next()?)?,
                 "--zams" => zams = Some(next()?),
+                "--zams-sparse-lu-mode" => {
+                    let mode = next()?;
+                    if !matches!(mode.as_str(), "cross-stage" | "full" | "stale-lu-gmres") {
+                        return Err(format!(
+                            "{flag} requires cross-stage, full or stale-lu-gmres, got {mode:?}"
+                        )
+                        .into());
+                    }
+                    plan.zams_sparse_lu_mode = Some(mode);
+                }
                 "--presets" => presets = selection(&next()?, &["cx", "ax", "mx"])?,
                 "--threads" => {
                     threads = selection(&next()?, &["1", "4", "8"])?
@@ -188,7 +200,12 @@ impl Plan {
         if plan.json_path.is_some() && plan.json_path == plan.markdown_path {
             return Err("use distinct report files".into());
         }
-        if zams.is_none() && (plan.profile || plan.osdi.is_some() || seen.contains("--presets")) {
+        if zams.is_none()
+            && (plan.profile
+                || plan.osdi.is_some()
+                || plan.zams_sparse_lu_mode.is_some()
+                || seen.contains("--presets"))
+        {
             return Err("Zams options require --zams".into());
         }
         if ngspice.is_none() && (ng_threads.is_some() || seen.contains("--ngspice-modes")) {
@@ -293,5 +310,42 @@ impl Plan {
                 .ok_or("select --reference NAME when cx is absent")?,
         };
         Ok(plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_lu_selects_one_explicit_policy_for_zams_only() {
+        let flag = "--zams-sparse-lu-mode";
+        let parse = |extra: &[&str]| {
+            let args = ["--suite", "v0430-engines", "--zams", "sim"];
+            Plan::parse(args.iter().chain(extra).map(|s| s.to_string()))
+        };
+        assert!(parse(&[]).unwrap().zams_sparse_lu_mode.is_none());
+        for mode in ["cross-stage", "full", "stale-lu-gmres"] {
+            let plan = parse(&[flag, mode]).unwrap();
+            assert_eq!(plan.zams_sparse_lu_mode.as_deref(), Some(mode));
+            assert_eq!(plan.cases[plan.reference].name, "cx-1t");
+        }
+        for args in [
+            &[flag][..],
+            &[flag, ""],
+            &[flag, "--profile"],
+            &[flag, "unknown"],
+            &[flag, "FULL"],
+            &[flag, "full,cross-stage"],
+            &[flag, "full", flag, "cross-stage"],
+        ] {
+            assert!(
+                parse(args).unwrap_err().to_string().contains(flag),
+                "{args:?}"
+            );
+        }
+        let args = ["--suite", "commercial", "--ngspice", "ng", flag, "full"];
+        let error = Plan::parse(args.map(String::from)).unwrap_err();
+        assert!(error.to_string().contains("require --zams"));
     }
 }

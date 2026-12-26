@@ -262,8 +262,11 @@ impl Report<'_> {
             ("limits", budgets),
             ("suite", quote(&p.suite)),
             ("host", object(&host)),
-            ("results", array(results)),
         ];
+        if let Some(mode) = &p.zams_sparse_lu_mode {
+            fields.push(("zams_sparse_lu_mode", quote(mode)));
+        }
+        fields.push(("results", array(results)));
         if let Some(path) = &p.baseline_json {
             fields.push(("delta_summary", self.delta_json(path)));
         }
