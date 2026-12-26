@@ -646,7 +646,15 @@ fn solver_settings(args: &str, set: bool, invocation: Invocation) -> Result<(Str
             {
                 settings.push((key.into_owned(), Some((*v).to_owned())));
             }
-            ("num_threads" | "temp" | "curplot", [_, "=", v]) if set && invocation.sequential => {
+            ("num_threads", [_, "=", v]) if set => {
+                // The batch VM validates this setting when it executes. Single-analysis
+                // commands accept a literal hint and keep their CLI worker budget.
+                if !invocation.sequential && v.parse::<std::num::NonZeroUsize>().is_err() {
+                    return Err("expected positive num_threads".into());
+                }
+                settings.push((key.into_owned(), Some((*v).to_owned())));
+            }
+            ("temp" | "curplot", [_, "=", v]) if set && invocation.sequential => {
                 settings.push((key.into_owned(), Some((*v).to_owned())));
             }
             ("sqrnoise", [_]) if invocation.sequential => settings.push((key.into_owned(), None)),
