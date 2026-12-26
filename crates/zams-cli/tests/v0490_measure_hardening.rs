@@ -325,6 +325,59 @@ R1 a 0 2
 }
 
 #[test]
+fn control_ac_db_measurements_preserve_zero_magnitude_at_dc() {
+    let b = Bench::new();
+    b.deck(
+        "V1 in 0 DC 0 AC 1
+C1 in out 1u
+R1 out 0 1k
+.control
+ac lin 101 0 1000
+meas ac pk max vdb(out)
+meas ac f3 when vdb(out)=-3 rise=1
+meas ac f60 when db(v(out))=-60 rise=1
+.endc",
+    );
+    let doc = json::parse(&b.ok(&["-b", "case.sp", "--json"]));
+    let results = &doc["runs"].array()[0]["measurements"];
+    let magnitude = |hz: f64| {
+        let x = std::f64::consts::TAU * hz * 1e-3;
+        x / x.hypot(1.)
+    };
+    let db = |hz| 20. * magnitude(hz).log10();
+    // Interpolate in dB between finite samples, in magnitude next to the zero.
+    let f3 = 150. + 10. * (-3. - db(150.)) / (db(160.) - db(150.));
+    let f60 = 10. * 1e-3 / magnitude(10.);
+    for (name, want) in [("pk", db(1000.)), ("f3", f3), ("f60", f60)] {
+        let got = results[name].number();
+        assert!((got - want).abs() < 1e-9, "{name}: {got} vs {want}");
+    }
+}
+
+#[test]
+fn control_ac_rejects_nonfinite_samples_other_than_db_of_zero() {
+    let b = Bench::new();
+    // At DC these produce +inf, NaN and a -inf from log10 outside the dB call.
+    b.deck(
+        "V1 in 0 DC 0 AC 1
+R1 in 0 1k
+.control
+ac lin 3 0 2
+meas ac pole min db(1/frequency)
+meas ac undefined max db(frequency/frequency)
+meas ac mixed max vdb(in)+log10(frequency)
+.endc",
+    );
+    let out = b.run(&["-b", "case.sp", "--json"], false);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let doc = json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    let results = &doc["runs"].array()[0]["measurements"];
+    for name in ["pole", "undefined", "mixed"] {
+        assert!(matches!(results[name], Json::Null), "{name}: {doc:?}");
+    }
+}
+
+#[test]
 fn noise_plot_uses_frequency_for_clipped_vector_measurements() {
     let b = Bench::new();
     b.deck(

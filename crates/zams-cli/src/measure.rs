@@ -438,33 +438,32 @@ impl Measure {
     /// that do not correspond to circuit unknowns. Keep the same grammar,
     /// interpolation, windows and crossing counters as native measurements.
     pub(crate) fn control(s: &str, value: impl Fn(&str) -> Result<f64>) -> Result<Self> {
+        // Only a call spanning the entire operand carries its component.
+        // Accept db(v(out)), but keep vdb(out)*v(in) as ordinary arithmetic.
+        fn single_call(operand: &str) -> Option<&str> {
+            let (function, args) = operand.strip_suffix(')')?.split_once('(')?;
+            let depth = args.bytes().try_fold(0usize, |depth, c| match c {
+                b'(' => Some(depth + 1),
+                b')' => depth.checked_sub(1),
+                _ => Some(depth),
+            })?;
+            (depth == 0).then_some(function)
+        }
+
         Self::parse_operands(
             s,
             |_, _| move |_, _, s| value(s),
             |operand, analysis| {
                 let name = operand.to_ascii_lowercase();
-                let phase = analysis == "ac"
-                    && ["vp(", "ip(", "ph(", "phase(", "arg(", "cph("]
-                        .iter()
-                        .any(|k| name.starts_with(k))
-                    && name.ends_with(')')
-                    && name[..name.len() - 1]
-                        .chars()
-                        .try_fold(0usize, |depth, c| match c {
-                            '(' => Some(depth + 1),
-                            ')' if depth <= 1 => None,
-                            ')' => Some(depth - 1),
-                            _ => Some(depth),
-                        })
-                        == Some(1);
+                let component = match (analysis, single_call(&name)) {
+                    ("ac", Some("vp" | "ip" | "ph" | "phase" | "arg" | "cph")) => Component::Phase,
+                    ("ac", Some("vdb" | "idb" | "db" | "db20")) => Component::Decibels,
+                    _ => Component::Real,
+                };
                 Ok(Signal {
                     probe: Probe::Voltage(name),
                     negative: None,
-                    component: if phase {
-                        Component::Phase
-                    } else {
-                        Component::Real
-                    },
+                    component,
                 })
             },
         )
