@@ -4,7 +4,9 @@ mod adapter;
 mod metrics;
 mod plan;
 mod report;
+mod sha256;
 mod wave;
+mod workload;
 
 pub use plan::{Plan, HELP};
 pub use report::Report;
@@ -61,7 +63,11 @@ struct Gate<'a> {
 impl<'a> Gate<'a> {
     fn import(&mut self, plan: &'a Plan, index: usize) -> Result<Accuracy> {
         let case = &plan.cases[index];
-        let bytes = fs::read(&case.path).map_err(|e| format!("{}: {e}", case.path))?;
+        let mut path = case.path.clone();
+        if plan.suite != "core" {
+            path = path.replace("{workload}", plan.signals.workload.spec().0);
+        }
+        let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
         self.check(plan, index, Wave::parse(&bytes, &plan.signals)?)
     }
 
@@ -98,6 +104,44 @@ impl Plan {
     }
 
     pub fn run(&self) -> Result<Report<'_>> {
+        let mut plan = self.clone();
+        let mut binaries = BTreeMap::new();
+        let mut hashes = BTreeMap::new();
+        for i in self.timed() {
+            let case = &self.cases[i];
+            let path = adapter::executable(&case.path)?;
+            if !binaries.contains_key(&path) {
+                let bytes = fs::read(&path).map_err(|e| format!("reading {}: {e}", case.path))?;
+                binaries.insert(path.clone(), sha256::digest(&bytes));
+            }
+            hashes.insert(case.name.as_str(), binaries[&path].clone());
+            plan.cases[i].path = path.to_str().ok_or("invalid executable path")?.into();
+        }
+        let mut boards = Vec::new();
+        if self.suite != "commercial" {
+            boards.push((self.signals.clone(), plan.run_deck()?));
+        }
+        if self.suite != "core" {
+            let scratch = adapter::Scratch::new()?;
+            for workload in workload::COMMERCIAL {
+                let name = workload.spec().0;
+                let path = scratch.0.join(format!("{name}.sp"));
+                fs::write(&path, workload.deck())?;
+                plan.netlist = Some(path.to_str().ok_or("invalid scratch path")?.into());
+                plan.signals = plan::Signals::new(workload);
+                let rows = plan.run_deck().map_err(|e| format!("{name} FAIL: {e}"))?;
+                boards.push((plan.signals.clone(), rows));
+            }
+        }
+        Ok(Report {
+            plan: self,
+            boards,
+            hashes,
+            host: report::host(),
+        })
+    }
+
+    fn run_deck(&self) -> Result<Vec<Row>> {
         let timed = self.timed();
         if !timed.is_empty()
             && !self
@@ -140,7 +184,7 @@ impl Plan {
                     .map_err(|e| format!("{}: {e}", case.name))?;
             }
         }
-        Ok(Report { plan: self, rows })
+        Ok(rows)
     }
 }
 

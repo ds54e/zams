@@ -1,13 +1,44 @@
 use super::{
     adapter::STAGES,
-    plan::{Adapter, Case},
+    plan::{Adapter, Case, Signals},
     schedule, Plan, Row,
 };
-use std::fmt::Write;
+use std::{collections::BTreeMap, env, fmt::Write, fs};
 
 pub struct Report<'a> {
     pub(crate) plan: &'a Plan,
-    pub(crate) rows: Vec<Row>,
+    pub(crate) boards: Vec<(Signals, Vec<Row>)>,
+    pub(crate) hashes: BTreeMap<&'a str, String>,
+    pub(crate) host: Vec<(&'static str, String)>,
+}
+
+// Capture once per report. No metadata service calls or credential discovery.
+pub(crate) fn host() -> Vec<(&'static str, String)> {
+    let read = |file| fs::read_to_string(file).unwrap_or_default();
+    let cpu = read("/proc/cpuinfo");
+    let model = cpu
+        .lines()
+        .filter_map(|s| s.split_once(':'))
+        .find(|(k, _)| matches!(k.trim(), "model name" | "Hardware" | "Processor"))
+        .map_or("unknown", |(_, v)| v.trim());
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let var = |key| env::var(key).unwrap_or_default();
+    let mut instance = var("AWS_INSTANCE_TYPE");
+    if instance.is_empty() && read("/sys/class/dmi/id/sys_vendor").contains("Amazon EC2") {
+        instance = read("/sys/class/dmi/id/product_name").trim().to_owned();
+    }
+    let region = env::var("AWS_REGION").unwrap_or_else(|_| var("AWS_DEFAULT_REGION"));
+    let mut fields = vec![
+        ("os", env::consts::OS.into()),
+        ("arch", env::consts::ARCH.into()),
+        ("cpu_model", model.into()),
+        ("available_parallelism", workers.to_string()),
+        ("aws_region", region),
+        ("aws_availability_zone", var("AWS_AVAILABILITY_ZONE")),
+        ("aws_instance_type", instance),
+    ];
+    fields.retain(|(_, value)| !value.trim().is_empty());
+    fields
 }
 
 const SCOPE: &str = "End-to-end wall time includes setup, parsing, model load, solve and output.";
@@ -112,7 +143,7 @@ impl Report<'_> {
         }
     }
 
-    fn case_json(&self, case: &Case, row: &Row) -> String {
+    fn case_json(&self, case: &Case, row: &Row, signals: &Signals) -> String {
         let (adapter, mode) = match &case.adapter {
             Adapter::Zams(preset) => ("zams", Some(quote(preset))),
             Adapter::Ngspice(mode) => ("ngspice", Some(quote(mode))),
@@ -120,6 +151,7 @@ impl Report<'_> {
             Adapter::Import => ("import", None),
         };
         let a = row.accuracy;
+        let hash = self.hashes.get(case.name.as_str()).map(|s| quote(s));
         let accuracy = object(&[
             ("max_abs_mv", a.peak_mv.to_string()),
             ("rms_mv", a.rms_mv.to_string()),
@@ -149,6 +181,11 @@ impl Report<'_> {
             ("paired_speedup", optional(row.speedup().map(|s| s.json()))),
             ("startup_timings", profiles),
             ("accuracy", accuracy),
+            ("workload", quote(signals.workload.spec().0)),
+            ("probe", quote(&signals.probe)),
+            ("threshold_v", signals.threshold.to_string()),
+            ("accuracy_gate", quote(a.gate(&self.plan.limits))),
+            ("binary_sha256", optional(hash)),
             (
                 "bit_parity",
                 optional(self.parity(case).as_deref().map(quote)),
@@ -160,7 +197,10 @@ impl Report<'_> {
         let p = self.plan;
         let reference = &p.cases[p.reference];
         let timed = p.timed();
-        let order = schedule(&timed, p.reference, p.runs)
+        let order = self
+            .boards
+            .iter()
+            .flat_map(|_| schedule(&timed, p.reference, p.runs))
             .map(|group| array(group.iter().map(|&i| quote(&p.cases[i].name))));
         let budgets = object(&[
             ("max_abs_mv", p.limits.peak_mv.to_string()),
@@ -174,11 +214,13 @@ impl Report<'_> {
                 p.limits.crossing_ps.is_some().to_string(),
             ),
         ]);
-        let results = p
-            .cases
-            .iter()
-            .zip(&self.rows)
-            .map(|(case, row)| self.case_json(case, row));
+        let results = self.boards.iter().flat_map(|(signals, rows)| {
+            p.cases
+                .iter()
+                .zip(rows)
+                .map(move |(case, row)| self.case_json(case, row, signals))
+        });
+        let host: Vec<_> = self.host.iter().map(|(k, v)| (*k, quote(v))).collect();
         object(&[
             ("schema", quote("zams.fair-bench/1")),
             ("reference", quote(&reference.name)),
@@ -195,6 +237,8 @@ impl Report<'_> {
             ("code", optional(p.signals.code.as_deref().map(quote))),
             ("bits", array(p.signals.bits.iter().map(|s| quote(s)))),
             ("limits", budgets),
+            ("suite", quote(&p.suite)),
+            ("host", object(&host)),
             ("results", array(results)),
         ]) + "\n"
     }
@@ -210,19 +254,37 @@ impl Report<'_> {
         if p.cases.iter().any(|c| matches!(c.adapter, Adapter::Import)) {
             out.push_str("Imported waveforms are accuracy-only.\n\n");
         }
-        let probe = p.signals.probe.replace('|', "\\|").replace('`', "&#96;");
+        writeln!(out, "Suite `{}`.\n", p.suite).unwrap();
+        out.push_str("Paired × is the median reference/candidate time ratio. Errors are worst across runs. RMS is time-weighted. Δ is the largest absolute crossing shift.\n\n");
+        for (key, value) in &self.host {
+            let value = value.replace(['\n', '\r', '`'], " ");
+            writeln!(out, "- {key} `{value}`").unwrap();
+        }
+        for (case, hash) in &self.hashes {
+            writeln!(out, "- {case} SHA-256 `{hash}`").unwrap();
+        }
+        for (signals, rows) in &self.boards {
+            writeln!(out, "\n## {}\n", signals.workload.spec().0).unwrap();
+            self.table(&mut out, signals, rows);
+        }
+        out
+    }
+
+    fn table(&self, out: &mut String, signals: &Signals, rows: &[Row]) {
+        let p = self.plan;
+        let probe = signals.probe.replace('|', "\\|").replace('`', "&#96;");
         writeln!(
             out,
             "Probe `{probe}` at {} V. Limits are {} mV peak, {} mV RMS and {} ps.\n",
-            p.signals.threshold,
+            signals.threshold,
             p.limits.peak_mv,
             p.limits.rms_mv,
             p.limits.crossing_ps.unwrap_or_default()
         )
         .unwrap();
-        out.push_str("| Case | Threads | Runs | Median ms | IQR ms | Paired × | Max mV | RMS mV | Max Δ ps | Codes | Bit parity |\n\
-                      |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n");
-        for (case, row) in p.cases.iter().zip(&self.rows) {
+        out.push_str("| Case | Threads | Runs | Median ms | IQR ms | Paired × | Max mV | RMS mV | Max Δ ps | Codes | Bit parity | Gate |\n\
+                      |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n");
+        for (case, row) in p.cases.iter().zip(rows) {
             let wall = row.wall().map_or_else(
                 || "— | —".into(),
                 |s| format!("{:.3} | {:.3}", s.median, s.q3 - s.q1),
@@ -231,6 +293,7 @@ impl Report<'_> {
                 .speedup()
                 .map_or_else(|| "—".into(), |s| format!("{:.3}", s.median));
             let a = row.accuracy;
+            let gate = a.gate(&p.limits);
             let ps = a.crossing_ps.map_or_else(|| "—".into(), display_error);
             let name = match case.adapter {
                 Adapter::Import => format!("{} (import)", case.name),
@@ -238,7 +301,7 @@ impl Report<'_> {
             };
             writeln!(
                 out,
-                "| {name} | {} | {} | {wall} | {ratio} | {} | {} | {ps} | {} | {} |",
+                "| {name} | {} | {} | {wall} | {ratio} | {} | {} | {ps} | {} | {} | {gate} |",
                 case.threads,
                 row.wall_ns.len(),
                 display_error(a.peak_mv),
@@ -248,16 +311,12 @@ impl Report<'_> {
             )
             .unwrap();
         }
-        if self.rows.iter().any(|r| !r.ratios.is_empty()) {
-            out.push_str("\nPaired × is the median reference/candidate wall-time ratio across alternating pairs.\n");
-        }
-        out.push_str("\nErrors are worst across runs. RMS is time-weighted. Δ is the largest absolute crossing shift.\n");
         if p.profile {
-            out.push_str("\n## Zams profile medians (ms)\n\n| Case | Parse | Model load | Qualify | Build | Solve |\n|---|---:|---:|---:|---:|---:|\n");
+            out.push_str("\n### Zams profile medians (ms)\n\n| Case | Parse | Model load | Qualify | Build | Solve |\n|---|---:|---:|---:|---:|---:|\n");
             for (case, row) in p
                 .cases
                 .iter()
-                .zip(&self.rows)
+                .zip(rows)
                 .filter(|(_, r)| !r.profiles.is_empty())
             {
                 write!(out, "| {} |", case.name).unwrap();
@@ -268,7 +327,6 @@ impl Report<'_> {
                 out.push('\n');
             }
         }
-        out
     }
 }
 

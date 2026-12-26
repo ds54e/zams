@@ -1,6 +1,7 @@
 use crate::{
     plan::{Limits, Signals},
     wave::Wave,
+    workload::Workload,
     Result,
 };
 
@@ -22,6 +23,13 @@ impl Accuracy {
         }
         self.crossings = run.crossings;
         self.codes = run.codes;
+    }
+
+    pub fn gate(&self, limits: &Limits) -> &'static str {
+        match self.check(limits) {
+            Ok(()) => "PASS",
+            Err(_) => "FAIL",
+        }
     }
 
     fn check(&self, limits: &Limits) -> Result<()> {
@@ -80,9 +88,10 @@ impl<'a> Cursor<'a> {
     }
 
     fn at(&mut self, t: f64) -> Result<f64> {
-        if self.next_time() == t {
+        while self.next_time() <= t {
             self.left = self.remaining.next().unwrap();
-        } else if t > self.left[0] {
+        }
+        if t > self.left[0] {
             if let Some(right) = self.remaining.peek() {
                 let fraction = (t - self.left[0]) / (right[0] - self.left[0]);
                 return interpolate(self.left[1], right[1], fraction);
@@ -160,6 +169,85 @@ fn edges(wave: &Wave, signals: &Signals) -> Result<Vec<Edge>> {
     Ok(result)
 }
 
+// Absolute sanity checks also apply to the golden waveform. Agreement on a
+// truncated run, a stuck latch or a linear (unmixed) RF output is insufficient.
+fn domain(kind: Workload, wave: &Wave, edges: &[Edge]) -> Result<()> {
+    use Workload::*;
+    if kind == Core {
+        return Ok(());
+    }
+    let (_, _, stop) = kind.spec();
+    let first = wave.rows().next().unwrap();
+    let last = wave.rows().last().unwrap();
+    if first[0] != 0. || !same_time(last[0], stop) {
+        return Err("wrong transient time coverage".into());
+    }
+    let max_gap = match kind {
+        Mixer => 8e-9,
+        Buck => 1e-7,
+        _ => stop / 16.,
+    };
+    let mut gaps = wave.rows().zip(wave.rows().skip(1));
+    if gaps.any(|(a, b)| b[0] - a[0] > max_gap) {
+        return Err("undersampled transient".into());
+    }
+    let window = |start, end| {
+        wave.rows()
+            .filter(|r| r[0] >= start && r[0] <= end)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| {
+                (lo.min(r[1]), hi.max(r[1]))
+            })
+    };
+    let (lo, hi) = window(0., last[0]);
+    let n = edges.len();
+    let edge = edges.first().map_or(0., |e| e.time);
+    let valid = match kind {
+        Core => unreachable!(),
+        Mesh => {
+            let (a, b) = window(6e-9, last[0]);
+            n == 2 && (0.94..0.965).contains(&lo) && hi < 1.005 && a > 0.998 && b < 1.002
+        }
+        Sram => {
+            let retained = window(3e-9, last[0]).1 < 0.05;
+            let rails = first[1] > 1.1 && lo > -0.05 && hi < 1.3;
+            n == 1 && (2e-9..2.5e-9).contains(&edge) && retained && rails
+        }
+        Buck => {
+            let (a, b) = window(22e-6, 23e-6);
+            let (c, d) = window(23e-6, last[0]);
+            let settled = (a - c).abs().max((b - d).abs()) < 0.02;
+            n == 1 && settled && c > 1.8 && d < 2.6 && (0.25..0.45).contains(&(d - c))
+        }
+        Mixer => {
+            // Single-sided DFT mean-square volts on a uniform, half-open grid.
+            let energy = |bin: f64| -> Result<f64> {
+                let mut cursor = Cursor::new(wave);
+                let (mut re, mut im) = (0., 0.);
+                for i in 0..256 {
+                    let t = f64::from(i) / 256.;
+                    let v = cursor.at(t * stop)?;
+                    let (sin, cos) = (std::f64::consts::TAU * bin * t).sin_cos();
+                    re += v * cos;
+                    im += v * sin;
+                }
+                finite(2. * (re * re + im * im) / 256_f64.powi(2))
+            };
+            let band = 0.00025..0.0004;
+            let harmonic = (0.00006..0.00015).contains(&energy(20.)?);
+            n == 22 && harmonic && band.contains(&energy(3.)?) && band.contains(&energy(23.)?)
+        }
+        Bus => {
+            let (a, b) = window(0., 2e-9);
+            let xtalk = (0.12..0.25).contains(&a.abs().max(b.abs()));
+            n == 1 && xtalk && (80e-12..150e-12).contains(&(edge - 2.05e-9))
+        }
+    };
+    if !valid || lo < -0.1 || hi > 3.5 {
+        return Err(format!("waveform failed workload envelope ({lo}..{hi} V, {n} edges)").into());
+    }
+    Ok(())
+}
+
 pub(crate) fn compare(
     golden: &Wave,
     candidate: &Wave,
@@ -205,5 +293,6 @@ pub(crate) fn compare(
     }
     accuracy.codes = (total > 0).then_some(total);
     accuracy.check(limits)?;
+    domain(signals.workload, candidate, &b)?;
     Ok(accuracy)
 }

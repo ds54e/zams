@@ -514,3 +514,5 @@ cat gold > "$2"
         failure(&mut cmd, "gpu run 2: max mV");
     }
 }
+
+mod commercial;

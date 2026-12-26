@@ -21,6 +21,69 @@ two output options sends `zams.fair-bench/1` JSON to stdout and Markdown to
 stderr. Only a successful exit publishes a valid comparison. Treat any nonzero
 exit as a failure. The first failing case stops the benchmark.
 
+## Selecting a suite
+
+`--suite core` is the default. It runs the original comparison on one user deck
+or imported waveforms. `--suite commercial` builds five deterministic SPICE
+decks in a temporary directory. The binary embeds the models and circuit
+fragments at build time. No PDK, network access or random seed is needed.
+
+To check cross-thread reproducibility at zero error, use the release binary above.
+
+```sh
+"$bench" --suite commercial --zams zams --presets cx --threads 1,4 \
+  --runs 2 --max-ps 0 --json commercial.json --markdown-out leaderboard.md
+```
+
+`--suite all` runs the core comparison first, then the five decks in the order
+below. Timed runs of `all` require `--netlist` for the core deck. Custom probes,
+timing thresholds, codes and bits apply only to core. Each deck gets its own
+reference waveform, parity checks, alternating pairs and statistics. Voltage
+and timing **error limits** apply to every deck. Set them explicitly for
+comparisons between solvers.
+
+| Workload | Crossing level | What the harness checks on every trace, including the reference |
+|---|---:|---|
+| `emir_rc_mesh_1k` | 0.97 V | A 32 × 32 grid with 64 pulsed sinks. Two crossings, minimum in [0.940, 0.965) V, peak below 1.005 V and recovery within 2 mV of 1 V from 6 ns. |
+| `sram_array_bank` | 0.6 V | Sixteen 6T cells share a differential bitline pair. The selected cell starts above 1.1 V, switches once in [2, 2.5) ns and stays within 50 mV of ground from 3 ns. |
+| `pmic_buck_switch` | 1 V | A 1 MHz switch and catch diode drive an LC filter. One startup crossing. Final ripple in [0.25, 0.45) V peak-to-peak within a 1.8–2.6 V envelope. The last two cycles' extrema differ by less than 20 mV. |
+| `rf_mixer_twotone` | 0.45 V | A diode mixes 10 and 13 MHz tones. Expect 22 crossings, 3 and 23 MHz mean-square voltages in [250, 400) × 10⁻⁶ V² and a 20 MHz second harmonic in [60, 150) × 10⁻⁶ V². |
+| `coupled_bus_rlc` | 0.5 V | Two aggressors switch before the middle line. Its peak absolute crosstalk through 2 ns is in [0.12, 0.25) V. Its single crossing lags the input midpoint at 2.05 ns by [80, 150) ps. |
+
+All generated decks measure `v(out)`. Each trace must cover zero through the
+specified stop time and stay between −0.1 V and 3.5 V throughout the run.
+The maximum sample gap is 8 ns for the mixer, 100 ns for
+the buck and one sixteenth of the duration for the other decks. The mixer
+uses linear interpolation at 256 equally spaced points on [0, 1 µs) and
+evaluates the selected DFT bins with single-sided energy `2 |X[k] / 256|²`.
+These envelopes check the synthetic circuits' behavior. They are independent
+of the pointwise, RMS and crossing budgets.
+
+For multi-deck `--csv` imports, put `{workload}` in each path, for example
+`--csv ref 1 'archive/{workload}.raw'`. The harness substitutes the ID in
+the table, or `core` for the user input in `all`. Command wrappers receive
+a generated file named `<workload>.sp` with that ID on its title line.
+
+## Reports and provenance
+
+`--markdown-out FILE` and `--markdown FILE` select the same create-only
+destination. The JSON schema remains `zams.fair-bench/1`. It adds `suite` and
+`host`. Read `results` in workload order, keyed by `(workload, name)`. Each
+row records the effective `probe`, `threshold_v`, `binary_sha256` and
+`accuracy_gate`. The top-level signal settings describe core defaults or
+overrides. The schedule in `order` repeats for each workload. Both formats
+show PASS only after every run passes. A failed gate stops the suite with a
+nonzero exit and a diagnostic before either report is written.
+
+The harness resolves and hashes each timed executable before timing. A
+command's digest covers the wrapper itself. Record any downstream binaries
+and libraries separately. Imports have a null digest. Host data includes OS,
+architecture, available parallelism and the CPU model from `/proc/cpuinfo`
+when available. Optional AWS labels come from `AWS_REGION` (fallback
+`AWS_DEFAULT_REGION`), `AWS_AVAILABILITY_ZONE` and `AWS_INSTANCE_TYPE`.
+On Amazon EC2, the DMI product name supplies a missing instance type when
+readable. The harness never queries the instance metadata service.
+
 ## What the times mean
 
 * Each candidate gets a fresh, adjacent reference execution in each round.
@@ -45,7 +108,7 @@ exit as a failure. The first failing case stops the benchmark.
 
 ## Adapters
 
-All timed cases use the same `--netlist`. The harness passes arguments directly
+All timed cases for a workload use the same deck. The harness passes arguments directly
 and sets `LC_ALL=C` and `OMP_NUM_THREADS` for each child. Use trusted decks,
 binaries and model libraries.
 

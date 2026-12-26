@@ -55,10 +55,10 @@ fn profile(stderr: &str) -> Result<Profile> {
     Ok(values.map(Option::unwrap))
 }
 
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub PathBuf);
 
 impl Scratch {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let stamp = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_nanos();
@@ -133,16 +133,39 @@ fn ngspice(
     Ok(())
 }
 
+// Resolve once, so the hash and all invocations (including ngspice after chdir)
+// refer to the same executable.
+pub(crate) fn executable(name: &str) -> Result<PathBuf> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    let mut path = PathBuf::from(name);
+    if cfg!(windows) && path.extension().is_none() {
+        path.set_extension("exe");
+    }
+    let cwd = env::current_dir()?;
+    let dirs = if path.components().count() > 1 {
+        vec![PathBuf::new()]
+    } else {
+        env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect()
+    };
+    for dir in dirs {
+        let file = cwd.join(dir).join(&path);
+        if !file.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        if file.metadata()?.permissions().mode() & 0o111 == 0 {
+            continue;
+        }
+        return Ok(file);
+    }
+    Err(format!("starting {name}: executable not found").into())
+}
+
 pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
     let scratch = Scratch::new()?;
     let deck = env::current_dir()?.join(plan.netlist.as_ref().ok_or("missing deck")?);
-    let executable = Path::new(&case.path);
-    let path = if executable.components().count() > 1 {
-        env::current_dir()?.join(executable)
-    } else {
-        executable.to_owned()
-    };
-    let mut cmd = Command::new(path);
+    let mut cmd = Command::new(&case.path);
     let threads = case.threads.to_string();
     cmd.env("LC_ALL", "C").env("OMP_NUM_THREADS", &threads);
     let probes: Vec<_> = plan.signals.names().cloned().collect();
