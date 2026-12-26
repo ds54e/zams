@@ -176,7 +176,8 @@ fn expand_bins<T>(
                     word = rest;
                 }
                 // In an ungrouped conditional, '1 : 2' is not a new bin.
-                if !word.starts_with(['"', '\'', '(', '{', '[']) {
+                // A grouped operand can still have a trailing operator, as in (edge>1u)?.
+                if !word.starts_with(['"', '\'', '(', '{', '[']) || word.ends_with(['?', ':']) {
                     ternary += word.matches('?').count();
                     ternary = ternary.saturating_sub(word.matches(':').count());
                 }
@@ -920,9 +921,6 @@ impl Template {
                     .and_then(|w| front::Params::read(&w))
                     .map_err(|e| located(Some(&line.origin), e))?
                     .0;
-                if opts.is_empty() {
-                    return Err(format!("{}: empty Spectre options", line.origin).into());
-                }
                 use crate::cards::vocabulary::*;
                 for key in ["rforce", "pivrel"] {
                     if let Some(v) = opts.remove(key) {

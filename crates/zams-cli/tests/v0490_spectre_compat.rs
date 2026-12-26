@@ -87,6 +87,20 @@ run tran step=1n stop=2n skipdc=yes",
 }
 
 #[test]
+fn bare_options_is_a_no_op() {
+    let b = Bench::new();
+    deck(
+        &b,
+        "simulator lang=spectre
+opts options
+drive (out 0) vsource dc=1",
+    );
+    let output = b.run(DC, true);
+    assert_eq!(output.stdout, b"v(out)\n1\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
 fn options_can_be_a_parameter_or_subcircuit_name() {
     let b = Bench::new();
     deck(
@@ -206,6 +220,8 @@ op1 dc"
         assert_eq!(current(&compact, width, "nch"), expected);
         let comparison = compact.replace("lmin=0", "lmin=edge < 1u");
         assert_eq!(current(&comparison, width, "nch"), expected);
+        let conditional = compact.replace("lmin=0", "lmin=(edge>1u)? 0 : 2u");
+        assert_eq!(current(&conditional, width, "nch"), expected);
         let continued = format!("model nch mos1 type=n\n{{\n1 : {FIRST}\n2:{SECOND}\n}}")
             .replace("wmax=edge", "wmax={2*1u}")
             .replace("vto=.4", "\\ // threshold\n vto=.4")
@@ -339,7 +355,6 @@ fn malformed_scopes_and_directives_fail_before_specialization() {
         ("include \"unclosed", "top.scs:3:", "unterminated quoted"),
         ("simulator lang=other", "top.scs:3:", "simulator"),
         ("bad options reltol=", "top.scs:3:", "reltol"),
-        ("bad options", "top.scs:3:", "empty"),
         ("bad options temp=27 temp=42", "top.scs:3:", "duplicate"),
         ("nodeset out=", "top.scs:3:", "out"),
         ("ic out=", "top.scs:3:", "out"),
