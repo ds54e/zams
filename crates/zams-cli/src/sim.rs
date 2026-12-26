@@ -1,6 +1,7 @@
 mod actimes;
 mod checkpoint;
 pub(crate) mod control;
+mod fixed_clock;
 pub(crate) mod noise;
 pub(crate) mod summary;
 mod windows;
@@ -38,6 +39,14 @@ Sweep axes precede time in waveform columns and label each JSON run.
 A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
 Without --probe, .print, .save and .probe select transient signals in deck order.
 With .option savecurrents, named branch currents supplement default or requested voltages.
+  --fixed-clock T      Follow a switching envelope for one --probe v(NODE). Use one
+                       .tran from zero through a whole number of periods T (up to 1e6).
+                       Omit .meas, .four, transient noise and behavioral resistors.
+                       Each row gives the start, end and sampled voltage extrema
+                       of one resolved cycle, numbered from zero. Skipped cycles have no row.
+                       Use --method trbdf2 (default) or be, with steps at most T/32.
+                       Envelope tolerances are 1e-5 absolute and 1e-3 relative.
+  --max-skip-cycles N  Bound the envelope step (default 512). Use 1 for every cycle.
   --clock-period T     Try parallel .tran windows of positive duration T (e.g. 100n).
                        Use --threads for parallel windows, with one worker per solve.
                        Align clock stops with source breakpoints. Dense output and unsupported
@@ -229,6 +238,9 @@ impl TransientStart {
 fn parse_sim_flags(
     args: Vec<String>,
 ) -> Result<Option<std::collections::BTreeMap<String, String>>> {
+    if args.iter().any(|a| a == "--fixed-clock") {
+        return crate::parse_flags(args, fixed_clock::FLAGS);
+    }
     // Supply implicit values for sim-local switches to the shared parser.
     let args = args.into_iter().flat_map(|arg| {
         let switch = matches!(
@@ -1469,6 +1481,12 @@ pub(super) fn run(mut args: Vec<String>) -> Result<()> {
         }
     }
     let (solver_env, _) = check_solver_environment()?;
+    if flags.contains_key("--fixed-clock") {
+        if clock_period.is_some() {
+            return Err("--fixed-clock cannot be combined with --clock-period".into());
+        }
+        return fixed_clock::run(&flags);
+    }
     if flags.contains_key("--actimes") {
         return actimes::run(flags);
     }

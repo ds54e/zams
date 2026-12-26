@@ -764,8 +764,12 @@ pub(crate) fn fit_standalone_bounded(path: &Path, text: &str, ports: usize) -> R
 
 /// Port count named by a `.sNp` extension, or None outside `.s1p` to `.s64p`.
 pub(crate) fn extension_ports(path: &Path) -> Option<usize> {
+    extension_ports_up_to(path, TOUCHSTONE_PORTS)
+}
+
+pub(crate) fn extension_ports_up_to(path: &Path, limit: usize) -> Option<usize> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    (1..=TOUCHSTONE_PORTS).find(|n| ext == format!("s{n}p"))
+    (1..=limit).find(|n| ext == format!("s{n}p"))
 }
 
 pub(super) fn clip_policy(policy: Option<&str>) -> Result<bool> {

@@ -73,6 +73,14 @@ Sweep axes precede time in waveform columns and label each JSON run.
 A .meas tran or .four deck can run without --probe. Results also appear in --json-out.
 Without --probe, .print, .save and .probe select transient signals in deck order.
 With .option savecurrents, named branch currents supplement default or requested voltages.
+  --fixed-clock T      Follow a switching envelope for one --probe v(NODE). Use one
+                       .tran from zero through a whole number of periods T (up to 1e6).
+                       Omit .meas, .four, transient noise and behavioral resistors.
+                       Each row gives the start, end and sampled voltage extrema
+                       of one resolved cycle, numbered from zero. Skipped cycles have no row.
+                       Use --method trbdf2 (default) or be, with steps at most T/32.
+                       Envelope tolerances are 1e-5 absolute and 1e-3 relative.
+  --max-skip-cycles N  Bound the envelope step (default 512). Use 1 for every cycle.
   --clock-period T     Try parallel .tran windows of positive duration T (e.g. 100n).
                        Use --threads for parallel windows, with one worker per solve.
                        Align clock stops with source breakpoints. Dense output and unsupported
@@ -667,6 +675,10 @@ The HB card sets the order (default 9). --top-k ranks device/sideband pairs.
 === zams hb --help (exit=0) ===
 Usage: zams hb --netlist FILE [OPTIONS]
 Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF ports.
+  --hb-precond standard|coupled-gcrodr  Select the Newton linear solver for driven single-tone HB.
+                  Standard is the default. Coupled GCRO-DR uses two neighboring bands
+                  on each side, restart 32 and one recycled vector. With this flag,
+                  --json reports hb_krylov work per deck point. Linear circuits use direct solves.
   --raw-out FILE, -o FILE.raw  Write normalized Fourier coefficients or autonomous phase noise
                   in SPICE3 format for one deck point.
   --sp            Compute the driven single-tone power-wave conversion matrix.
@@ -832,6 +844,14 @@ Sweep differential power-wave ports at the deck's DC bias.
   --mixed-mode          Include differential/common waves for adjacent pairs in port order
   --touchstone FILE.sNp               Write network data for a single deck point
   --touchstone-format RI|MA|DB        Rectangular (default), magnitude or dB with degrees
+zams sp FILE.ts --passivity audit|project [--threads auto|N] [--json]
+  Read Touchstone 2.0 S, Y or Z data (.ts or .s1p through .s256p, 256 MiB max).
+  Audit reports the largest singular value of S at each sampled frequency and
+  exits 1 if any exceeds 1. This checks samples only, without a causal fit.
+  Project requires --touchstone OUT.ts (or OUT.sNp) and writes a separate Touchstone
+  2.0 S RI file with the original references. The report grades the projected samples.
+  --margin X           Clip singular values to 1-X, 0 <= X < 1 (default 0).
+  --max-delta X        Bound the Frobenius change over the grid, X >= 0 (default unlimited).
 Touchstone nport inputs read and causally fit .s1p through .s64p.
 zams sp step FILE.sNp --stop S [OPTIONS] fits a regular Touchstone file (256 MiB max)
 and writes time_s plus one entry's response as CSV, or zams.result/2 with --json.

@@ -216,18 +216,18 @@ fn read_input(path: &Path) -> Result<(PathBuf, String, usize)> {
     Ok((canonical, text, ports))
 }
 
-/// Canonical output destination, rejecting any path that names the input.
-fn output_path(out: &Path, input: &Path) -> Result<PathBuf> {
+/// Reject destinations that name the same Touchstone input, including links.
+pub(super) fn protect_input(out: &Path, input: &Path, flag: &str) -> Result<()> {
     // Resolve links first, so a link to the input is a collision rather
     // than a generic irregular destination.
     let same = std::fs::canonicalize(out).is_ok_and(|p| p == input) || same_file(out, input);
     if same {
         return Err(outcome::input(format!(
-            "--out {} would overwrite the Touchstone input",
+            "{flag} {} would overwrite the Touchstone input",
             out.display()
         )));
     }
-    zams_cli::publish::regular_output_path(out).map_err(outcome::output)
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -259,7 +259,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let dest = options
         .out
         .as_deref()
-        .map(|out| output_path(out, &canonical))
+        .map(|out| {
+            protect_input(out, &canonical, "--out")?;
+            zams_cli::publish::regular_output_path(out).map_err(outcome::output)
+        })
         .transpose()?;
     let (row, col) = options
         .entry

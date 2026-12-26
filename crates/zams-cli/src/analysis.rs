@@ -31,6 +31,7 @@ mod mc;
 mod network_file;
 pub(super) mod op;
 pub(crate) mod passive_step;
+mod passivity;
 pub(crate) mod pz;
 mod screening;
 pub(super) mod sens;
@@ -659,9 +660,15 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
     let mut corners = Vec::new();
     let gated = command == "mc" && args.iter().any(|s| s == "--min-yield");
     let mut specs = Vec::new();
+    // A standalone network has no deck, bias or frequency sweep options.
+    let allowed = if command == "sp" && args.iter().any(|arg| arg == "--passivity") {
+        passivity::FLAGS
+    } else {
+        &allowed
+    };
     let Some(mut flags) = crate::parse_flags_with_inputs(
         args,
-        &allowed,
+        allowed,
         |key, value| {
             if key == "--corner" {
                 corners.push(value.to_owned());
@@ -752,6 +759,9 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         }
         return Ok(());
     };
+    if flags.contains_key("--passivity") {
+        return passivity::run(&flags);
+    }
     if !specs.is_empty() {
         // A NUL cannot occur in an argv operand, including a quoted probe name.
         flags.insert("--spec".into(), specs.join("\0"));
@@ -1422,6 +1432,7 @@ pub(crate) struct Table {
     info: Option<info::Report>,
     pub(crate) json: bool,
     orbit_cache: Option<zams_solve::OrbitCache>,
+    hb_krylov: Option<zams_solve::HbKrylov>,
     screening_limit: Option<usize>,
     // Capture the final sweep point, the scalar used by MC probes.
     campaign_gradient: Option<Vec<f64>>,
@@ -2358,6 +2369,28 @@ impl Table {
         fund: f64,
         k: usize,
     ) -> zams_solve::Result<zams_solve::HarmonicBalance> {
+        if let Some(method) = self.hb_krylov {
+            let (orbit, work) = c.harmonic_balance_krylov(fund, k, method)?;
+            if self.json {
+                let name = match method {
+                    zams_solve::HbKrylov::Standard => "standard",
+                    zams_solve::HbKrylov::GcroDr { .. } => "coupled-gcrodr",
+                };
+                self.summaries.push((
+                    "hb_krylov",
+                    format!(
+                        r#"{{"point":{},"preconditioner":"{name}","corrections":{},"iterations":{},"matvecs":{},"recycled_vectors":{},"fallbacks":{}}}"#,
+                        self.run,
+                        work.len(),
+                        work.iter().map(|w| w.iterations).sum::<usize>(),
+                        work.iter().map(|w| w.matvecs).sum::<usize>(),
+                        work.iter().map(|w| w.recycled).sum::<usize>(),
+                        work.iter().filter(|w| w.fallback).count(),
+                    ),
+                ));
+            }
+            return Ok(orbit);
+        }
         match &mut self.orbit_cache {
             Some(cache) => cache.solve(c, fund, k),
             None => c.harmonic_balance(fund, k),

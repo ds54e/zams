@@ -15,10 +15,11 @@ pub(crate) use autonomous::period_estimate;
 use conversion::Orbit;
 use std::io::Write as _;
 use std::path::Path;
-use zams_solve::{Circuit, Complex64, HarmonicBalance, Node, XfSource, GROUND};
+use zams_solve::{Circuit, Complex64, HarmonicBalance, HbKrylov, Node, XfSource, GROUND};
 
 pub(super) const FLAGS: &[&str] = &[
     "-o",
+    "--hb-precond",
     "--sp",
     "--offsets",
     "--sidebands",
@@ -59,6 +60,10 @@ pub(super) const FLAGS: &[&str] = &[
 ];
 
 pub(super) const HELP: &str = "Solve harmonic balance for --probe V(p[,n]) or I(branch), or use --sp with RF ports.
+  --hb-precond standard|coupled-gcrodr  Select the Newton linear solver for driven single-tone HB.
+                  Standard is the default. Coupled GCRO-DR uses two neighboring bands
+                  on each side, restart 32 and one recycled vector. With this flag,
+                  --json reports hb_krylov work per deck point. Linear circuits use direct solves.
   --raw-out FILE, -o FILE.raw  Write normalized Fourier coefficients or autonomous phase noise
                   in SPICE3 format for one deck point.
   --sp            Compute the driven single-tone power-wave conversion matrix.
@@ -340,6 +345,24 @@ pub(super) fn run(
         return Err("use a qpac or qpxf readout with two-tone HB".into());
     }
     let auto = flags.contains_key("--autonomous") || deck.rf.hb_autonomous;
+    if let Some(value) = flags.get("--hb-precond") {
+        if auto || qp {
+            return Err(crate::Exit::Usage.error("--hb-precond requires driven single-tone HB"));
+        }
+        table.hb_krylov = Some(match value.as_str() {
+            "standard" => HbKrylov::Standard,
+            "coupled-gcrodr" => HbKrylov::GcroDr {
+                bandwidth: 2,
+                restart: 32,
+                recycle: 1,
+            },
+            _ => {
+                return Err(
+                    crate::Exit::Usage.error("--hb-precond expects standard or coupled-gcrodr")
+                )
+            }
+        });
+    }
     table.stable_orbit = !auto;
     if !auto && (flags.contains_key("--fund-band") || flags.contains_key("--resonator")) {
         return Err("--fund-band and --resonator require autonomous HB".into());
