@@ -1,4 +1,5 @@
-//! Reference-grid Monte Carlo for fixed-topology RC/MOS1 circuits.
+//! Reference-grid Monte Carlo for fixed-topology RC/MOS1 circuits and
+//! independent fixed-bias FinFET drive margins via [BatchedFinfetMc].
 //!
 //! Record both implicit stages of an ordinary TR-BDF2 run once. Each draw
 //! starts at its own operating point. Only the time mesh, predictor increments
@@ -8,6 +9,8 @@
 //! charges, and continuous DC, PWL and pulse sources with fixed knot times.
 
 use super::{Circuit, Core, Source};
+use crate::device::finfet_rf_simd::{eval_finfet_lane8, eval_finfet_scalar, FinFetCmgParams};
+use crate::high_sigma::EvalOutcome;
 use crate::{
     adjoint::StageCsc, error, linear::Matrix, sparse_lu::HelixLu, BranchPool, Config, LocalStamp,
     Method, Mos1, Node, Result, Simulator, GAMMA, GROUND,
@@ -48,6 +51,11 @@ pub fn philox(seed: u64, sample_id: u64, block: u64) -> [u32; 4] {
 /// Open-interval uniforms keep the Box-Muller radius finite.
 pub fn perturbations(seed: u64, sample_id: u64, sigma: &[f64]) -> Result<Vec<f64>> {
     let mut theta = sigma.to_vec();
+    draw(seed, sample_id, &mut theta)?;
+    Ok(theta)
+}
+
+fn draw(seed: u64, sample_id: u64, theta: &mut [f64]) -> Result<()> {
     for (block, chunk) in theta.chunks_mut(4).enumerate() {
         let u = philox(seed, sample_id, block as u64).map(|v| (f64::from(v) + 0.5) / 4294967296.);
         for (pair, p) in chunk.chunks_mut(2).zip(u.as_chunks::<2>().0) {
@@ -62,7 +70,166 @@ pub fn perturbations(seed: u64, sample_id: u64, sigma: &[f64]) -> Result<Vec<f64
             }
         }
     }
-    Ok(theta)
+    Ok(())
+}
+
+/// Fixed-bias cell drive test. The signed failure margin in amperes is
+/// `min_drive - |Id|`. Invalid draws are censored without clipping or resampling.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchedFinfetMc {
+    model: FinFetCmgParams,
+    bias: [f64; 4],
+    sigma: [f64; 2],
+    min_drive: f64,
+}
+
+impl BatchedFinfetMc {
+    /// Bias order is D, G, S, B. Independent additive Pelgrom coefficients
+    /// for `[vth0, u0]` are in the model's SI parameter units times metres.
+    pub fn new(
+        model: FinFetCmgParams,
+        bias: [f64; 4],
+        pelgrom: [f64; 2],
+        min_drive: f64,
+    ) -> Result<Self> {
+        eval_finfet_scalar(&model, bias)?;
+        let width = model.nfin * (2. * model.hfin + model.tfin);
+        let area = width * model.l_eff;
+        let sigma = pelgrom.map(|a| a / area.sqrt());
+        if !area.is_finite()
+            || [min_drive, sigma[0], sigma[1]]
+                .iter()
+                .any(|&v| v < 0. || !v.is_finite())
+        {
+            return Err(error("invalid FinFET drive limit or Pelgrom variation"));
+        }
+        Ok(Self {
+            model,
+            bias,
+            sigma,
+            min_drive,
+        })
+    }
+
+    fn varied(&self, [v, u]: [f64; 2]) -> [f64; 2] {
+        [
+            self.model.vth0 + self.sigma[0] * v,
+            self.model.u0 + self.sigma[1] * u,
+        ]
+    }
+
+    fn scalar(&self, [vth0, u0]: [f64; 2]) -> EvalOutcome {
+        let p = FinFetCmgParams {
+            vth0,
+            u0,
+            ..self.model
+        };
+        eval_finfet_scalar(&p, self.bias).map_or(EvalOutcome::NonConvergent, |y| {
+            EvalOutcome::Margin(self.min_drive - y.current[0].abs())
+        })
+    }
+
+    /// One independent `[threshold, mobility]` standard normal pair per lane.
+    pub fn margins(&self, z: [[f64; 2]; LANE]) -> [EvalOutcome; LANE] {
+        let cards = z.map(|x| self.varied(x));
+        // A single out-of-range bias rejects the whole device pack.
+        self.packed(cards)
+            .unwrap_or_else(|_| cards.map(|card| self.scalar(card)))
+    }
+
+    fn packed(&self, cards: [[f64; 2]; LANE]) -> Result<[EvalOutcome; LANE]> {
+        let p = self.model;
+        let sign = if p.polarity == crate::MosType::Nmos {
+            1.
+        } else {
+            -1.
+        };
+        let [d, g, s, _] = self.bias.map(|v| (v - self.bias[3]) * sign);
+        const K_OVER_Q: f64 = crate::device::BOLTZMANN / 1.602_176_634e-19;
+        let t = K_OVER_Q * p.temp_k;
+        let n = p.nfactor;
+        let nt = n * t;
+        let span = ((d - s) * (d - s) + t * t).sqrt() - t;
+        let gate = g + span * p.eta0;
+
+        // The SIMD core shares a card. In units n = Vt = 1, gate = Vth = 0,
+        // its endpoint psi is exactly -w, where w + ln(w) = -Vch. Supply
+        // each lane's own dimensionless overdrive to the native surface solve.
+        let unit = FinFetCmgParams {
+            temp_k: 1. / K_OVER_Q,
+            nfactor: 1.,
+            vth0: 0.,
+            eta0: 0.,
+            ..Default::default()
+        };
+        let channel = |ch: f64| cards.map(|[vth, _]| -((gate - vth - ch * n) * nt.recip()));
+        let zero = [0.; LANE];
+        let y = eval_finfet_lane8(&unit, [channel(d), zero, channel(s), zero])?;
+
+        // Preserve the compact core's operation order. Mobility enters both
+        // velocity saturation and series loss as well as the current scale.
+        let w = p.nfin * (2. * p.hfin + p.tfin);
+        let cox = 3.9 * 8.854_187_812_8e-12 / p.eot;
+        Ok(from_fn(|i| {
+            let u = cards[i][1];
+            let beta = u * cox * w / p.l_eff;
+            let inv_sat = u / (p.vsat * p.l_eff);
+            let [md, ms] = y.psi.map(|psi| -psi[i] * nt);
+            let sum = ms + md;
+            let diff = ms - md;
+            let drive = diff * (sum * (0.5 / n) + t);
+            let square = diff * diff;
+            let injection = (sum + square * (square + nt * nt).sqrt().recip()) * 0.5 + nt;
+            let field = drive * (injection.recip() * inv_sat);
+            let loss = (field * field + 1.).sqrt() + sum * (0.5 * (p.rdsw / w) * beta);
+            let id = drive * (span * p.clm + 1.) * loss.recip() * beta;
+            if beta > 0. && inv_sat > 0. && loss.is_finite() && id.is_finite() {
+                EvalOutcome::Margin(self.min_drive - id.abs())
+            } else {
+                EvalOutcome::NonConvergent
+            }
+        }))
+    }
+
+    /// Philox draws in caller order, including repeated IDs and partial packs.
+    pub fn run(&self, ids: &[u64], seed: u64, workers: usize) -> Result<Vec<EvalOutcome>> {
+        let packs = BranchPool::map_sweep(
+            ids.len().div_ceil(LANE),
+            workers,
+            || Ok(()),
+            |_, b| {
+                let mut z = [[1.; 2]; LANE];
+                for (pair, &id) in z.iter_mut().zip(&ids[b * LANE..]) {
+                    draw(seed, id, pair)?;
+                }
+                Ok(self.margins(z))
+            },
+        )?;
+        Ok(packs.into_iter().flatten().take(ids.len()).collect())
+    }
+
+    /// Exact oracle for [crate::high_sigma::Proposal::audited_estimate].
+    /// Supply two coordinates per cell (one to eight cells). Positive if
+    /// any cell fails. Both engines own their draws and likelihoods.
+    pub fn worst_margin(&self, z: &[f64]) -> EvalOutcome {
+        let (pairs, tail) = z.as_chunks::<2>();
+        if !tail.is_empty() || pairs.is_empty() || pairs.len() > LANE {
+            return EvalOutcome::NonConvergent;
+        }
+        if let [point] = pairs {
+            return self.scalar(self.varied(*point));
+        }
+        let mut pack = [[0.; 2]; LANE];
+        pack[..pairs.len()].copy_from_slice(pairs);
+        let mut worst = f64::NEG_INFINITY;
+        for &outcome in &self.margins(pack)[..pairs.len()] {
+            let EvalOutcome::Margin(m) = outcome else {
+                return EvalOutcome::NonConvergent;
+            };
+            worst = worst.max(m);
+        }
+        EvalOutcome::Margin(worst)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -716,6 +883,138 @@ impl<'a> Batch<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::high_sigma::{beta, AuditConfig, AuditStatus, EvalOutcome::*, Proposal};
+
+    fn margin_bits(y: EvalOutcome) -> u64 {
+        let Margin(m) = y else {
+            panic!("unexpected censored cell")
+        };
+        assert!(m.is_finite());
+        m.to_bits()
+    }
+
+    #[test]
+    fn finfet_scalar_cards_and_thread_replays_match_bitwise() -> Result<()> {
+        use crate::MosType::{Nmos, Pmos};
+        let seed = 0x4306_0000_0007;
+        let mut ids: Vec<_> = (0..111).map(|i| (1 << 35) + i * 19).collect();
+        ids.extend([u64::MAX, ids[3]]);
+        let a = [1e-9, 7e-11];
+        for (polarity, bias, limit) in [
+            (Nmos, [0.72, 0.53, 0.05, -0.02], 0.),
+            (Pmos, [0.62, 0.29, 0.7, 0.73], 4e-5),
+        ] {
+            let p = FinFetCmgParams {
+                polarity,
+                temp_k: 337.,
+                nfin: 4.,
+                ..Default::default()
+            };
+            let mc = BatchedFinfetMc::new(p, bias, a, limit)?;
+            let area = p.nfin * (2. * p.hfin + p.tfin) * p.l_eff;
+            let mut reference = Vec::new();
+            let mut cards = Vec::new();
+            for &id in &ids {
+                let delta = perturbations(seed, id, &a.map(|c| c / area.sqrt()))?;
+                let mut card = p;
+                card.vth0 += delta[0];
+                card.u0 += delta[1];
+                cards.push([card.vth0, card.u0]);
+                let idrain = eval_finfet_scalar(&card, bias)?.current[0];
+                reference.push((limit - idrain.abs()).to_bits());
+            }
+            assert_ne!(reference[0], reference[1]);
+            // Exercise the packed path without allowing scalar recovery.
+            let (packs, _) = cards.as_chunks::<LANE>();
+            for (&pack, bits) in packs.iter().zip(reference.chunks(LANE)) {
+                assert_eq!(mc.packed(pack)?.map(margin_bits), bits);
+            }
+            let replay = |ids: &[u64], workers| -> Result<Vec<_>> {
+                let run = mc.run(ids, seed, workers)?;
+                Ok(run.into_iter().map(margin_bits).collect())
+            };
+            for workers in [1, 4, 8] {
+                assert_eq!(replay(&ids, workers)?, reference);
+            }
+            ids.reverse();
+            reference.reverse();
+            assert_eq!(replay(&ids, 4)?, reference);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finfet_censors_only_invalid_lanes() -> Result<()> {
+        let p = FinFetCmgParams::default();
+        let bias = [0.4, 0.5, 0., 0.];
+        for bad in [-1., f64::INFINITY, f64::NAN] {
+            assert!(BatchedFinfetMc::new(p, bias, [0., bad], 0.).is_err());
+            assert!(BatchedFinfetMc::new(p, bias, [0.; 2], bad).is_err());
+        }
+        let mc = BatchedFinfetMc::new(p, bias, [1e-9, 7e-11], 1e-5)?;
+        assert!(mc.run(&[1], 0, 0).is_err());
+        for bad in [&[][..], &[1.], &[0.; 18], &[0., f64::NAN]] {
+            assert_eq!(mc.worst_margin(bad), NonConvergent);
+        }
+        let mut z = [[1., -1.]; LANE];
+        let nominal = mc.worst_margin(&z[0]);
+        for invalid in [[0., -100.], [0., 1e200], [1e8, 0.]] {
+            z[3] = invalid;
+            let mut expected = [nominal; LANE];
+            expected[3] = NonConvergent;
+            assert_eq!(mc.margins(z), expected);
+            assert_eq!(mc.worst_margin(z.as_flattened()), NonConvergent);
+            assert_eq!(mc.worst_margin(&z.as_flattened()[..6]), nominal);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finfet_audited_four_and_five_sigma_array_tails() -> Result<()> {
+        let p = FinFetCmgParams::default();
+        let bias = [0.08, 0.48, 0., 0.];
+        // Isolate each monotone axis. Set the current limit on a scalar
+        // card so 1 - (1 - P(cell))^8 equals the target Gaussian tail.
+        for (axis, exact) in [(0, 3.167124183311992e-5_f64), (1, 2.866515718791939e-7)] {
+            let b = beta(-((-exact).ln_1p() / LANE as f64).exp_m1());
+            let mut card = p;
+            let (a, shift) = if axis == 0 {
+                card.vth0 += b * 0.015;
+                ([0.015, 0.], b)
+            } else {
+                card.u0 -= b * 0.001;
+                ([0., 0.001], -b)
+            };
+            let limit = eval_finfet_scalar(&card, bias)?.current[0];
+            let area = p.nfin * (2. * p.hfin + p.tfin) * p.l_eff;
+            let mc = BatchedFinfetMc::new(p, bias, a.map(|v| v * area.sqrt()), limit)?;
+            let mut proposal = Proposal::new(430, 2 * LANE);
+            for i in 0..LANE {
+                let mut center = vec![0.; 2 * LANE];
+                center[2 * i + axis] = shift;
+                proposal.centers.push(center);
+            }
+            let audit = |workers| {
+                let cfg = AuditConfig::new(20_000, workers);
+                proposal.audited_estimate(cfg, |z| mc.worst_margin(z), None)
+            };
+            let r = audit(1)?;
+            eprintln!(
+                "target {exact:e}, IS {:e}, subset {:e}",
+                r.importance.estimate.p, r.subset.estimate.p
+            );
+            assert_eq!(r.status, AuditStatus::Verified, "{r:?}");
+            assert_eq!(r.verified_probability(), Some(r.importance.estimate.p));
+            for (e, tol) in [(r.importance.estimate, 0.08), (r.subset.estimate, 0.35)] {
+                assert_eq!(e.censored, 0);
+                assert!((e.p / exact - 1.).abs() < tol, "{e:?}");
+            }
+            for workers in [4, 8] {
+                assert_eq!(r, audit(workers)?);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn philox_known_answers_and_draw_prefix() -> Result<()> {
