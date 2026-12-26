@@ -20,6 +20,17 @@ pub(super) struct Locations {
     map: std::sync::OnceLock<BTreeMap<Node, SourceLine>>,
 }
 impl Locations {
+    fn lookup(&self, row: Node) -> Option<SourceLine> {
+        if let Some(map) = self.map.get() {
+            return map.get(&row).cloned();
+        }
+        let &(file, line) = self.rows.get(row.0)?.as_ref()?;
+        Some(SourceLine {
+            file: self.files[file as usize].clone(),
+            line: line as usize,
+        })
+    }
+
     pub(super) fn record(&mut self, row: Node, source: SourceLine) {
         if let Some(map) = self.map.get_mut() {
             map.entry(row).or_insert(source);
@@ -146,6 +157,21 @@ pub struct IdealConflict {
 }
 
 const LINE_LOOP: &str = "Tline DC short in parallel ideal voltage-source loop";
+
+// Keep source strings and locations out of the elimination workspace.
+enum Law {
+    Voltage(Option<usize>),
+    Contact(Node),
+    Line,
+    Initial,
+}
+
+struct Constraint {
+    row: Node,
+    law: Law,
+    coefficients: Vec<(Node, f64)>,
+    rhs: f64,
+}
 
 impl fmt::Display for IdealConflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -310,6 +336,11 @@ impl Circuit {
             CscPattern::from_matrix(&w.projection.matrix)
         } else {
             let core = &self.core;
+            // Stamps only add support. Both a merged contact row and an
+            // active clamp replace their row with one containing its diagonal.
+            if (0..core.g.dim()).all(|i| core.g.row(i).binary_search_by_key(&i, |e| e.0).is_ok()) {
+                return Ok(None);
+            }
             let initial = analysis == ConstraintAnalysis::InitialDc;
             let mut pat = ContactStencils::new(core, &self.switches, &self.drivers)
                 .flow_pattern(core, initial.then_some(self));
@@ -332,6 +363,17 @@ impl Circuit {
         Ok(match_columns(&csc.pattern).err())
     }
 
+    // Resolve only the requested rows in one pass, keeping the first alias.
+    fn branch_names(&self, rows: impl Iterator<Item = Node>) -> BTreeMap<Node, Option<&String>> {
+        let mut names: BTreeMap<_, _> = rows.map(|row| (row, None)).collect();
+        for (name, row) in &self.core.branches {
+            if let Some(slot) = names.get_mut(row) {
+                slot.get_or_insert(name);
+            }
+        }
+        names
+    }
+
     /// Resolve a Hall witness in original MNA coordinates. Branch currents point
     /// to the defining driver. Node voltages point to their first terminal use.
     pub fn structural_origins(
@@ -340,18 +382,17 @@ impl Circuit {
         analysis: ConstraintAnalysis,
         t: f64,
     ) -> String {
+        let names = self.branch_names(detail.columns.iter().chain(&detail.rows).copied().map(Node));
         let describe = |indices: &[usize], rows: bool| {
             indices
                 .iter()
                 .map(|&index| {
                     let node = Node(index);
-                    let branch = self.core.branches.iter().find(|(_, n)| **n == node);
+                    let branch = names[&node];
                     let transition = self
-                        .transitions
-                        .iter()
-                        .enumerate()
-                        .find(|(_, tr)| tr.branch == node);
-                    let mut name = if let Some((name, _)) = branch {
+                        .transition_index(node)
+                        .map(|i| (i, &self.transitions[i]));
+                    let mut name = if let Some(name) = branch {
                         format!("i({name})")
                     } else if let Some((id, _)) = transition {
                         format!("transition {id}")
@@ -361,7 +402,7 @@ impl Circuit {
                     let initial = rows && analysis == ConstraintAnalysis::InitialDc;
                     if let Some(loc) = self.core.origins.initial.get(&node).filter(|_| initial) {
                         name.push_str(&format!(" clamped at {loc}"));
-                    } else if let Some(loc) = self.core.origins.unknowns.get(&node) {
+                    } else if let Some(loc) = self.core.origins.unknowns.lookup(node) {
                         if branch.is_some() || transition.is_some() {
                             name.push_str(&format!(" at {loc}"));
                         } else {
@@ -394,20 +435,33 @@ impl Circuit {
             .map_or_else(|| format!("unknown {}", n.0), |(name, _)| name.to_owned())
     }
 
+    // Both tables follow allocation order of fresh MNA branch unknowns.
+    fn transition_index(&self, row: Node) -> Option<usize> {
+        self.transitions
+            .binary_search_by_key(&row, |tr| tr.branch)
+            .ok()
+    }
+
     // A user can stamp additional flow into a public branch row. Only
     // unmodified voltage laws can determine a startup voltage on their own.
     fn excluded_voltage_rows(&self) -> (BTreeSet<Node>, BTreeSet<Node>) {
         let core = &self.core;
-        let kvl: BTreeMap<_, _> = core.kvl.iter().map(|k| (k.row, k)).collect();
+        let kvl = |row| {
+            if row == GROUND {
+                return None;
+            }
+            core.kvl
+                .binary_search_by_key(&row, |k| k.row)
+                .ok()
+                .map(|i| &core.kvl[i])
+        };
         let line_voltage_rows: BTreeSet<_> =
             core.tlines.iter().map(|line| line.currents[0]).collect();
         let mut excluded = BTreeSet::new();
         for (i, &(p, n, _, _, _)) in core.linear_branches.iter().enumerate() {
             for row in [p, n] {
                 if line_voltage_rows.contains(&row)
-                    || kvl
-                        .get(&row)
-                        .is_some_and(|k| !k.terms().any(|term| term == i))
+                    || kvl(row).is_some_and(|k| !k.terms().any(|term| term == i))
                 {
                     excluded.insert(row);
                 }
@@ -415,8 +469,7 @@ impl Circuit {
         }
         for (i, &(p, n, _)) in core.sources.iter().enumerate() {
             for row in [p, n] {
-                if line_voltage_rows.contains(&row)
-                    || kvl.get(&row).is_some_and(|k| k.source != Some(i))
+                if line_voltage_rows.contains(&row) || kvl(row).is_some_and(|k| k.source != Some(i))
                 {
                     excluded.insert(row);
                 }
@@ -478,8 +531,8 @@ impl Circuit {
         self.startup_voltage_sources().map(move |(k, index)| {
             let (_, _, p, n, _) = core.linear_branches[k.voltage_term];
             let mut value = core.sources[index].2.value(0.);
-            if let Some(tr) = self.transitions.iter().find(|tr| tr.branch == k.row) {
-                value += tr.value(0.);
+            if let Some(i) = self.transition_index(k.row) {
+                value += self.transitions[i].value(0.);
             }
             if !value.is_finite() {
                 return Err(error(format!(
@@ -586,6 +639,10 @@ impl Circuit {
             return None;
         }
         let core = &self.core;
+        if core.kvl.is_empty() && core.tlines.is_empty() && core.shorts.is_empty() {
+            // Distinct IC rows alone are independent.
+            return None;
+        }
         let (excluded, line_voltage_rows) = self.excluded_voltage_rows();
         let clamped: BTreeSet<_> = core
             .ic_nodes
@@ -593,7 +650,7 @@ impl Circuit {
             .copied()
             .filter(|_| terms.clamp_ic)
             .collect();
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(core.kvl.len() + clamped.len());
         for k in &core.kvl {
             if clamped.contains(&k.row)
                 || excluded.contains(&k.row)
@@ -614,29 +671,15 @@ impl Circuit {
             let mut rhs = k.source.map_or(0., |i| {
                 terms.source_value(i, core, t, analysis != ConstraintAnalysis::Dc)
             });
-            let transition = self.transitions.iter().position(|tr| tr.branch == k.row);
+            let transition = self.transition_index(k.row);
             if let Some(i) = transition {
                 rhs += terms.alpha * self.transitions[i].value(t);
             }
-            let origin = core
-                .branches
-                .iter()
-                .find(|(_, row)| **row == k.row)
-                .map(|(name, _)| name.to_owned())
-                .unwrap_or_else(|| {
-                    transition
-                        .map_or_else(|| format!("KVL {}", k.row.0), |i| format!("transition {i}"))
-                });
-            rows.push(ConflictTerm {
+            rows.push(Constraint {
                 row: k.row,
-                origin,
-                location: core.origins.unknowns.get(&k.row).cloned(),
-                writer: transition
-                    .and_then(|i| self.transitions[i].writer_at(t))
-                    .cloned(),
+                law: Law::Voltage(transition),
                 coefficients,
                 rhs,
-                weight: 1.,
             });
         }
         for &(keep, tie) in &core.shorts {
@@ -645,18 +688,11 @@ impl Circuit {
                 if keep != GROUND {
                     coefficients.push((keep, -1.));
                 }
-                rows.push(ConflictTerm {
+                rows.push(Constraint {
                     row: tie,
-                    location: None,
-                    writer: None,
-                    origin: format!(
-                        "contact {} to {}",
-                        self.constraint_node_name(tie),
-                        self.constraint_node_name(keep)
-                    ),
+                    law: Law::Contact(keep),
                     coefficients,
                     rhs: 0.,
-                    weight: 1.,
                 });
             }
         }
@@ -677,33 +713,74 @@ impl Circuit {
                     .filter(|(_, n, _)| *n != GROUND)
                     .map(|&(_, n, g)| (n, g))
                     .collect();
-                rows.push(ConflictTerm {
+                rows.push(Constraint {
                     row,
-                    origin: core.branches.iter().find(|(_, n)| **n == row).map_or_else(
-                        || format!("Tline row {}", row.0),
-                        |(name, _)| name.to_owned(),
-                    ),
-                    location: core.origins.unknowns.get(&row).cloned(),
-                    writer: None,
+                    law: Law::Line,
                     coefficients,
                     rhs: 0.,
-                    weight: 1.,
                 });
             }
         }
         let first_ic = rows.len();
         for row in clamped {
-            rows.push(ConflictTerm {
+            rows.push(Constraint {
                 row,
-                location: core.origins.initial.get(&row).cloned(),
-                writer: None,
-                origin: format!("initial condition {}", self.constraint_node_name(row)),
+                law: Law::Initial,
                 coefficients: vec![(row, 1.)],
                 rhs: core.init[row.0],
-                weight: 1.,
             });
         }
-        find_conflict(&rows, &line_voltage_rows, first_ic, redundant)
+        let (weights, contradiction) =
+            find_conflict(&rows, &line_voltage_rows, first_ic, redundant)?;
+        let names = self.branch_names(weights.keys().map(|&i| rows[i].row));
+        let mut terms = Vec::with_capacity(weights.len());
+        for (i, weight) in weights {
+            let c = &mut rows[i];
+            let row = c.row;
+            let branch = names[&row].cloned();
+            let mut writer = None;
+            let (origin, location) = match c.law {
+                Law::Voltage(transition) => {
+                    writer = transition
+                        .and_then(|i| self.transitions[i].writer_at(t))
+                        .cloned();
+                    let name = branch.unwrap_or_else(|| {
+                        transition
+                            .map_or_else(|| format!("KVL {}", row.0), |i| format!("transition {i}"))
+                    });
+                    (name, core.origins.unknowns.lookup(row))
+                }
+                Law::Line => (
+                    branch.unwrap_or_else(|| format!("Tline row {}", row.0)),
+                    core.origins.unknowns.lookup(row),
+                ),
+                Law::Contact(keep) => (
+                    format!(
+                        "contact {} to {}",
+                        self.constraint_node_name(row),
+                        self.constraint_node_name(keep)
+                    ),
+                    None,
+                ),
+                Law::Initial => (
+                    format!("initial condition {}", self.constraint_node_name(row)),
+                    core.origins.initial.get(&row).cloned(),
+                ),
+            };
+            terms.push(ConflictTerm {
+                row,
+                origin,
+                location,
+                writer,
+                coefficients: std::mem::take(&mut c.coefficients),
+                rhs: c.rhs,
+                weight,
+            });
+        }
+        Some(IdealConflict {
+            terms,
+            contradiction,
+        })
     }
 }
 
@@ -722,11 +799,11 @@ fn eliminate(row: &mut SparseRow, basis: &SparseRow, scale: f64, factor: f64) {
 }
 
 fn find_conflict(
-    rows: &[ConflictTerm],
+    rows: &[Constraint],
     line_rows: &BTreeSet<Node>,
     first_ic: usize,
     redundant: &mut BTreeSet<Node>,
-) -> Option<IdealConflict> {
+) -> Option<(SparseRow, f64)> {
     let mut basis: BTreeMap<usize, (SparseRow, SparseRow)> = BTreeMap::new();
     for (i, original) in rows.iter().enumerate() {
         let mut row = SparseRow::new();
@@ -751,16 +828,7 @@ fn find_conflict(
                         break;
                     }
                 }
-                return Some(IdealConflict {
-                    terms: weights
-                        .into_iter()
-                        .map(|(i, weight)| ConflictTerm {
-                            weight,
-                            ..rows[i].clone()
-                        })
-                        .collect(),
-                    contradiction: rhs,
-                });
+                return Some((weights, rhs));
             };
             let Some((pivot, combination)) = basis.get(&j) else {
                 basis.insert(j, (row, weights));
@@ -821,7 +889,7 @@ fn exact_zero(bins: BTreeMap<i32, i128>) -> bool {
 }
 
 // For an exact left-null vector return the RHS mismatch and its roundoff bound.
-fn verify(rows: &[ConflictTerm], weights: &SparseRow) -> Option<(f64, f64)> {
+fn verify(rows: &[Constraint], weights: &SparseRow) -> Option<(f64, f64)> {
     let mut lhs = BTreeMap::<Node, BTreeMap<i32, i128>>::new();
     let mut rhs = 0.;
     let mut magnitude = 0.;
@@ -835,10 +903,13 @@ fn verify(rows: &[ConflictTerm], weights: &SparseRow) -> Option<(f64, f64)> {
         let product = w * rows[i].rhs;
         magnitude += product.abs();
         rhs += product;
+        if !magnitude.is_finite() {
+            return None;
+        }
     }
     // Require separation from accumulated RHS roundoff, including underflow.
     let tol = (weights.len() as f64 + 2.) * (f64::EPSILON * magnitude + f64::from_bits(1));
-    if !rhs.is_finite() || !magnitude.is_finite() || !lhs.into_values().all(exact_zero) {
+    if !rhs.is_finite() || !lhs.into_values().all(exact_zero) {
         return None;
     }
     Some((rhs, tol))
