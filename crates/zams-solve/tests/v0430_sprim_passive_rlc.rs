@@ -76,6 +76,9 @@ fn verify(rom: &SprimModel, full: &Rlc, omega: &[f64]) {
             }
         }
     }
+    for i in 0..c.dim() {
+        assert!(c.row(i).iter().all(|&(j, x)| j == i && x >= 0.));
+    }
     let cert = rom.certify(full, omega, 1e-13).unwrap();
     eprintln!(
         "{} -> {} states ({} + {}) {cert:?}",
@@ -84,12 +87,21 @@ fn verify(rom: &SprimModel, full: &Rlc, omega: &[f64]) {
         g.dim(),
         l.dim()
     );
-    assert!(cert.min_eig_g >= -1e-13);
-    assert!(cert.min_eig_c >= -1e-26);
+    assert!(cert.min_eig_g >= 0.);
+    assert!(cert.min_eig_c >= 0.);
     assert!(cert.min_eig_l > 0.);
     assert!(cert.min_passivity_margin >= 0.);
     assert!(cert.max_reciprocity_defect < 1e-13);
-    assert!(cert.max_relative_error < 1e-4);
+    assert!(cert.max_relative_error < 1e-6);
+
+    // Three DC blocks match six Taylor coefficients. Compare each order
+    // separately since the coefficients carry different powers of seconds.
+    let exact = full.moments(0., 6).unwrap();
+    let reduced = rom.reduced().moments(0., 6).unwrap();
+    for (i, (x, y)) in reduced.iter().zip(&exact).enumerate() {
+        let error = relative(x, y);
+        assert!(error < 1e-10, "DC moment {i} relative error {error:e}");
+    }
 }
 
 fn median_time(mut run: impl FnMut() -> Vec<Vec<Z>>) -> Duration {
@@ -129,7 +141,7 @@ fn eight_wire_package_broadband_and_sweep_speed() {
 #[test]
 fn sixteen_wire_package_random_complex_power() {
     let full = package(16, 80, 1.);
-    let rom = full.reduce(&[(0., 2), (0.7 * BAND, 1)], TOL, 4).unwrap();
+    let rom = full.reduce(&[(0., 3), (0.7 * BAND, 1)], TOL, 4).unwrap();
     verify_bus(&full, &rom);
     let mut seed = 0x5a17_0043_2026_u64;
     let mut random = || {
@@ -198,7 +210,7 @@ fn mesh() -> Rlc {
 #[test]
 fn sixty_four_port_power_mesh() {
     let full = mesh();
-    let rom = full.reduce(&[(0., 2), (0.6 * BAND, 2)], TOL, 8).unwrap();
+    let rom = full.reduce(&[(0., 3), (0.6 * BAND, 1)], TOL, 8).unwrap();
     assert!(rom.reduced().states() < full.states() / 2);
     verify(
         &rom,

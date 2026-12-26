@@ -16,7 +16,7 @@
 use super::{apply_ldl, finite_solution, PassiveSchur, CACHE_BYTES, RESIDUAL_TAU};
 use crate::circuit::circuit_components::Components;
 use crate::linear::ldl_railless::{LdlWorkspace, Plan};
-use crate::linear::{all_finite, two_sum, Matrix};
+use crate::linear::{all_finite, symmetric_jacobi, two_sum, Matrix};
 use crate::{error, Result};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -378,7 +378,10 @@ impl Basis {
             }
         }
         let mut modes = Vec::new();
-        for col in jacobi(&mut h)? {
+        // M-orthogonalization has already whitened the reduced mass matrix.
+        let vectors = symmetric_jacobi(&mut h)
+            .ok_or_else(|| error("modal RC Jacobi iteration did not converge"))?;
+        for col in vectors {
             let mut v = vec![0.; a.m.dim()];
             for (&weight, qi) in col.iter().zip(&q) {
                 axpy(&mut v, weight, qi);
@@ -392,61 +395,6 @@ impl Basis {
         }
         Ok(modes)
     }
-}
-
-// Real symmetric cyclic Jacobi. Accumulate eigenvectors by columns.
-// M-orthogonalization has already whitened the reduced mass matrix.
-fn jacobi(h: &mut [Vec<f64>]) -> Result<Columns> {
-    // Each lane rotates the same pair of entries in the original order.
-    fn rotate(rows: &mut [Vec<f64>], p: usize, r: usize, c: f64, s: f64) {
-        let (head, tail) = rows.split_at_mut(r);
-        for (u, v) in head[p].iter_mut().zip(&mut tail[0]) {
-            (*u, *v) = (c * *u - s * *v, s * *u + c * *v);
-        }
-    }
-
-    let n = h.len();
-    let mut vectors = vec![vec![0.; n]; n];
-    for (i, v) in vectors.iter_mut().enumerate() {
-        v[i] = 1.;
-    }
-    for _ in 0..64 {
-        let mut changed = false;
-        for p in 0..n {
-            for r in p + 1..n {
-                let x = h[p][r];
-                if x.abs() <= f64::EPSILON * h[p][p].abs().sqrt() * h[r][r].abs().sqrt() {
-                    continue;
-                }
-                let half = (h[r][r] - h[p][p]) * 0.5;
-                let t = x / (half + half.hypot(x).copysign(half));
-                let c = 1. / t.hypot(1.);
-                let s = t * c;
-                let pp = h[p][p] - t * x;
-                let rr = h[r][r] + t * x;
-                rotate(&mut vectors, p, r, c, s);
-                rotate(h, p, r, c, s);
-                h[p][p] = pp;
-                h[r][r] = rr;
-                h[p][r] = 0.;
-                // Only future pivots need column r. Row p is authoritative
-                // until this inner sweep ends, including the zero at r.
-                for j in p + 1..n {
-                    h[j][r] = h[r][j];
-                }
-                changed = true;
-            }
-            // Publish the completed pivot row, including the entries below
-            // the diagonal for the next sweep. This includes p = n-1.
-            for j in 0..n {
-                h[j][p] = h[p][j];
-            }
-        }
-        if !changed {
-            return Ok(vectors);
-        }
-    }
-    Err(error("modal RC Jacobi iteration did not converge"))
 }
 
 struct Mode {

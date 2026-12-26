@@ -12,7 +12,7 @@
 //! Use [`Rlc::new`], [`Rlc::reduce`] and [`SprimModel::certify`] in order.
 //! All port matrices are row-major. Frequencies are angular (rad/s).
 
-use crate::linear::{all_finite, parallel, Matrix};
+use crate::linear::{all_finite, parallel, symmetric_jacobi, Matrix};
 use crate::sparse_lu::{ComplexGpLu, CscPattern, HelixLu, SparseLuBackend};
 use crate::Complex64 as Z;
 use std::collections::BTreeMap;
@@ -180,6 +180,33 @@ fn project(a: &Matrix, left: &Columns, right: &Columns, symmetric: bool) -> Resu
         }
     }
     Ok(out)
+}
+
+// Return the nonnegative diagonal and columns of Q for X = Q Λ Qᵀ.
+// Bound roundoff by the spectral radius of this block in its own units.
+fn psd_modes(x: &Matrix) -> Result<(Matrix, Columns)> {
+    let n = x.dim();
+    let mut h = vec![vec![0.; n]; n];
+    for (i, row) in h.iter_mut().enumerate() {
+        for &(j, value) in x.row(i) {
+            row[j] = value;
+        }
+    }
+    let q = symmetric_jacobi(&mut h).ok_or(Numerical)?;
+    let scale = (0..n).map(|i| h[i][i].abs()).fold(0., f64::max);
+    let roundoff = 64. * f64::EPSILON * n as f64 * scale;
+    let mut diagonal = Matrix::new(n);
+    for (i, row) in h.iter().enumerate() {
+        let lambda = row[i];
+        if !lambda.is_finite() {
+            return Err(NonFinite);
+        }
+        if lambda < -roundoff {
+            return Err(NotPassive("projection"));
+        }
+        diagonal.add(i, i, lambda.max(0.));
+    }
+    Ok((diagonal, q))
 }
 
 impl Rlc {
@@ -365,6 +392,27 @@ impl Rlc {
         if v.is_empty() {
             return Err(Numerical);
         }
+        // Keep every voltage direction, including the nullspace of C.
+        // Using V Q_c for G, E and Bv leaves C exactly diagonal.
+        let (c, q) = psd_modes(&project(&self.c, &v, &v, true)?)?;
+        v = q
+            .iter()
+            .map(|column| {
+                let mut rotated = vec![0.; n];
+                for (&weight, u) in column.iter().zip(&v) {
+                    for (x, y) in rotated.iter_mut().zip(u) {
+                        *x += weight * y;
+                    }
+                }
+                rotated
+            })
+            .collect();
+        // Reconstruct Q_g Λ_g Q_gᵀ in the same voltage coordinates.
+        let (d, q) = psd_modes(&project(&self.g, &v, &v, true)?)?;
+        let qt: Columns = (0..q.len())
+            .map(|i| q.iter().map(|u| u[i]).collect())
+            .collect();
+        let g = project(&d, &qt, &qt, true)?;
         let b_v: Columns = self
             .b_v
             .iter()
@@ -374,8 +422,8 @@ impl Rlc {
             finite(b)?;
         }
         let reduced = Rlc {
-            g: project(&self.g, &v, &v, true)?,
-            c: project(&self.c, &v, &v, true)?,
+            g,
+            c,
             l: project(&self.l, &j, &j, true)?,
             e: project(&self.e, &j, &v, false)?,
             b_v,
@@ -472,12 +520,20 @@ impl Rlc {
     }
 }
 
-fn min_eigen(n: usize, entry: impl Fn(usize, usize) -> Z) -> Result<f64> {
+fn eigen_bounds(n: usize, entry: impl Fn(usize, usize) -> Z) -> Result<(f64, f64)> {
     let a = (0..n)
         .map(|i| (0..n).map(|j| entry(i, j)).collect())
         .collect();
     let roots = crate::passive::eigen(a).map_err(|_| Numerical)?;
-    Ok(roots.iter().map(|z| z.re).fold(f64::INFINITY, f64::min))
+    let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for z in roots {
+        if !z.is_finite() {
+            return Err(Numerical);
+        }
+        min = min.min(z.re);
+        max = max.max(z.re);
+    }
+    Ok((min, max))
 }
 
 impl SprimModel {
@@ -564,11 +620,12 @@ impl SprimModel {
         Ok(out)
     }
 
-    /// Check eigenvalues, raw transpose defect and the Hermitian part of
-    /// the port transfer. Allow absolute roundoff `eps` in the PSD and
-    /// reciprocity checks. L must be strictly positive definite. The
-    /// relative error uses Frobenius norms at each frequency. An empty
-    /// current space has minimum eigenvalue +∞.
+    /// Check the stored blocks independently of the projection. Allow
+    /// roundoff `eps` relative to the largest eigenvalue of G. C must be
+    /// nonnegative and L positive definite (+∞ minimum for no currents).
+    /// At each frequency the Hermitian margin may be negative by at most
+    /// `eps * ‖Y‖_F` and the raw transpose defect at most `eps * max(1, ‖Y‖_F)`.
+    /// Y is the reduced transfer. Relative error uses the full transfer.
     pub fn certify(&self, full: &Rlc, omega: &[f64], eps: f64) -> Result<SprimCertificate> {
         if omega.is_empty() || !eps.is_finite() || eps < 0. {
             return Err(InvalidOptions);
@@ -578,33 +635,43 @@ impl SprimModel {
         if p != full.b_v.len() {
             return Err(Dimensions);
         }
-        let minimum = |m: &Matrix| min_eigen(m.dim(), |i, j| Z::new(m.get(i, j), 0.));
+        let bounds = |m: &Matrix| eigen_bounds(m.dim(), |i, j| Z::new(m.get(i, j), 0.));
+        let (min_eig_g, max_eig_g) = bounds(&a.g)?;
         let mut cert = SprimCertificate {
-            min_eig_g: minimum(&a.g)?,
-            min_eig_c: minimum(&a.c)?,
-            min_eig_l: minimum(&a.l)?,
+            min_eig_g,
+            min_eig_c: bounds(&a.c)?.0,
+            min_eig_l: if a.l.dim() == 0 {
+                f64::INFINITY
+            } else {
+                bounds(&a.l)?.0
+            },
             min_passivity_margin: f64::INFINITY,
             max_reciprocity_defect: 0.,
             max_relative_error: 0.,
         };
-        if cert.min_eig_g < -eps || cert.min_eig_c < -eps || cert.min_eig_l <= 0. {
+        if min_eig_g < -eps * max_eig_g || cert.min_eig_c < 0. || cert.min_eig_l <= 0. {
             return Err(NotPassive("projection"));
         }
         for (y, r) in self.sweep(omega)?.into_iter().zip(full.sweep(omega)?) {
-            let margin = min_eigen(p, |i, j| (y[i * p + j] + y[j * p + i].conj()) * 0.5)?;
+            let (margin, _) = eigen_bounds(p, |i, j| (y[i * p + j] + y[j * p + i].conj()) * 0.5)?;
             cert.min_passivity_margin = cert.min_passivity_margin.min(margin);
             let mut defect = 0_f64;
+            let mut y_norm = 0_f64;
             let mut delta = 0_f64;
             let mut norm = 0_f64;
             for (k, (&x, &target)) in y.iter().zip(&r).enumerate() {
                 defect = defect.hypot((x - y[k % p * p + k / p]).abs());
+                y_norm = y_norm.hypot(x.abs());
                 delta = delta.hypot((x - target).abs());
                 norm = norm.hypot(target.abs());
             }
-            if margin < -eps {
+            if !y_norm.is_finite() || !norm.is_finite() || !defect.is_finite() {
+                return Err(Numerical);
+            }
+            if margin < -eps * y_norm {
                 return Err(NotPassive("port transfer"));
             }
-            if defect > eps || !norm.is_finite() || (delta != 0. && !(delta / norm).is_finite()) {
+            if defect > eps * y_norm.max(1.) || (delta != 0. && !(delta / norm).is_finite()) {
                 return Err(Numerical);
             }
             cert.max_reciprocity_defect = cert.max_reciprocity_defect.max(defect);
@@ -619,6 +686,84 @@ impl SprimModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn diagonal(values: &[f64]) -> Matrix {
+        let mut a = Matrix::new(values.len());
+        for (i, &x) in values.iter().enumerate() {
+            a.add(i, i, x);
+        }
+        a
+    }
+
+    #[test]
+    fn projected_modes_clip_only_relative_roundoff() -> Result<()> {
+        for scale in [1e-18, 1e-13, 1e6] {
+            // Eigenvalues are scale ± coupling even though both diagonals are positive.
+            let pair = |coupling| {
+                let mut a = diagonal(&[scale, scale]);
+                a.add(0, 1, coupling);
+                a.add(1, 0, coupling);
+                a
+            };
+            let (d, _) = psd_modes(&pair(scale * (1. + 8. * f64::EPSILON)))?;
+            assert_eq!(d.nnz(), 1);
+            assert!(((d.get(0, 0) + d.get(1, 1)) / scale - 2.).abs() < 1e-14);
+            assert_eq!(
+                psd_modes(&pair(scale * (1. + 512. * f64::EPSILON))).unwrap_err(),
+                NotPassive("projection")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn certificate_rejects_negative_femtofarads_in_a_singular_rc_model() -> Result<()> {
+        let mut c = diagonal(&[5e-14, 5e-14]);
+        c.add(0, 1, -5e-14);
+        c.add(1, 0, -5e-14);
+        let full = Rlc::new(
+            diagonal(&[1., 1.]),
+            c,
+            Matrix::new(0),
+            Matrix::new(0),
+            vec![vec![1., 0.], vec![0., 1.]],
+        )?;
+        let mut rom = full.reduce(&[(0., 1)], 1e-12, 1)?;
+        let cert = rom.certify(&full, &[0., 1e13], 1e-13)?;
+        assert_eq!(cert.min_eig_c, 0.);
+        assert_eq!(cert.min_eig_l, f64::INFINITY);
+        assert!(cert.max_relative_error < 1e-13);
+
+        // Corrupt the stored block after reduction. A DC sweep alone cannot see C.
+        rom.reduced.c = diagonal(&[1e-13, -1e-15]);
+        assert_eq!(
+            rom.certify(&full, &[0.], 1e-13),
+            Err(NotPassive("projection"))
+        );
+        rom.reduced.c = diagonal(&[1e-13, 0.]);
+        rom.reduced.g = diagonal(&[1e-13, -1e-15]);
+        assert_eq!(
+            rom.certify(&full, &[0.], 1e-13),
+            Err(NotPassive("projection"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reciprocity_tolerance_scales_with_the_port_transfer() -> Result<()> {
+        // The two evaluation orders of 3 * (1/3) * 7 differ by one ulp.
+        let full = Rlc::new(
+            diagonal(&[3.]),
+            Matrix::new(1),
+            Matrix::new(0),
+            Matrix::new(0),
+            vec![vec![3. * 1024.], vec![7. * 1024.]],
+        )?;
+        let rom = full.reduce(&[(0., 1)], 1e-12, 1)?;
+        let cert = rom.certify(&full, &[1.], 1e-13)?;
+        assert!(cert.max_reciprocity_defect > 1e-13);
+        Ok(())
+    }
 
     #[test]
     fn deflation_is_relative_and_reorthogonalized() -> Result<()> {
@@ -648,7 +793,7 @@ mod tests {
             Z::new(0., -2.),
             Z::new(1., 0.),
         ];
-        assert!((min_eigen(2, |i, j| h[2 * i + j]).unwrap() + 1.).abs() < 1e-14);
+        assert!((eigen_bounds(2, |i, j| h[2 * i + j]).unwrap().0 + 1.).abs() < 1e-14);
     }
 
     #[test]

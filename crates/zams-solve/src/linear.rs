@@ -32,6 +32,61 @@ pub(crate) fn all_finite(values: &[f64]) -> bool {
         && tail.iter().all(|v| v.is_finite())
 }
 
+// Cyclic Jacobi for a dense real symmetric matrix. Leave eigenvalues
+// on the diagonal of h and return the corresponding eigenvectors by column.
+pub(crate) fn symmetric_jacobi(h: &mut [Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+    // Each lane rotates the same pair of entries in the original order.
+    fn rotate(rows: &mut [Vec<f64>], p: usize, r: usize, c: f64, s: f64) {
+        let (head, tail) = rows.split_at_mut(r);
+        for (u, v) in head[p].iter_mut().zip(&mut tail[0]) {
+            (*u, *v) = (c * *u - s * *v, s * *u + c * *v);
+        }
+    }
+
+    let n = h.len();
+    let mut vectors = vec![vec![0.; n]; n];
+    for (i, v) in vectors.iter_mut().enumerate() {
+        v[i] = 1.;
+    }
+    for _ in 0..64 {
+        let mut changed = false;
+        for p in 0..n {
+            for r in p + 1..n {
+                let x = h[p][r];
+                if x.abs() <= f64::EPSILON * h[p][p].abs().sqrt() * h[r][r].abs().sqrt() {
+                    continue;
+                }
+                let half = (h[r][r] - h[p][p]) * 0.5;
+                let t = x / (half + half.hypot(x).copysign(half));
+                let c = 1. / t.hypot(1.);
+                let s = t * c;
+                let pp = h[p][p] - t * x;
+                let rr = h[r][r] + t * x;
+                rotate(&mut vectors, p, r, c, s);
+                rotate(h, p, r, c, s);
+                h[p][p] = pp;
+                h[r][r] = rr;
+                h[p][r] = 0.;
+                // Only future pivots need column r. Row p is authoritative
+                // until this inner sweep ends, including the zero at r.
+                for j in p + 1..n {
+                    h[j][r] = h[r][j];
+                }
+                changed = true;
+            }
+            // Publish the completed pivot row, including the entries below
+            // the diagonal for the next sweep. This includes p = n-1.
+            for j in 0..n {
+                h[j][p] = h[p][j];
+            }
+        }
+        if !changed {
+            return Some(vectors);
+        }
+    }
+    None
+}
+
 // Error-free sum of two binary64 values (in the absence of overflow).
 pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let sum = a + b;
