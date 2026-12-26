@@ -48,6 +48,7 @@ mod integrate;
 mod interface;
 pub mod linear;
 mod lumped;
+pub mod mfmc;
 mod netlist;
 mod noise;
 mod norton_ramp;
