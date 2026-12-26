@@ -13,9 +13,10 @@ pub use report::Report;
 
 use adapter::Profile;
 use metrics::{compare, Accuracy};
-use plan::Adapter;
+use plan::{Adapter, Signals};
 use std::{collections::BTreeMap, fs, path::Path, rc::Rc};
 use wave::Wave;
+use workload::Workload;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -95,6 +96,17 @@ impl<'a> Gate<'a> {
 }
 
 impl Plan {
+    fn workloads(&self) -> Vec<Signals> {
+        let mut jobs = Vec::new();
+        if self.suite != "commercial" {
+            jobs.push(self.signals.clone());
+        }
+        if self.suite != "core" {
+            jobs.extend(workload::COMMERCIAL.map(Signals::new));
+        }
+        jobs
+    }
+
     fn timed(&self) -> Vec<usize> {
         self.cases
             .iter()
@@ -104,6 +116,8 @@ impl Plan {
     }
 
     pub fn run(&self) -> Result<Report<'_>> {
+        let workloads = self.workloads();
+        let baseline = report::Baseline::load(self, &workloads)?;
         let mut plan = self.clone();
         let mut binaries = BTreeMap::new();
         let mut hashes = BTreeMap::new();
@@ -118,27 +132,41 @@ impl Plan {
             plan.cases[i].path = path.to_str().ok_or("invalid executable path")?.into();
         }
         let mut boards = Vec::new();
-        if self.suite != "commercial" {
-            boards.push((self.signals.clone(), plan.run_deck()?));
-        }
-        if self.suite != "core" {
-            let scratch = adapter::Scratch::new()?;
-            for workload in workload::COMMERCIAL {
-                let name = workload.spec().0;
-                let path = scratch.0.join(format!("{name}.sp"));
-                fs::write(&path, workload.deck())?;
-                plan.netlist = Some(path.to_str().ok_or("invalid scratch path")?.into());
-                plan.signals = plan::Signals::new(workload);
-                let rows = plan.run_deck().map_err(|e| format!("{name} FAIL: {e}"))?;
-                boards.push((plan.signals.clone(), rows));
+        let mut deltas = Vec::new();
+        for signals in workloads {
+            let name = signals.workload.spec().0;
+            plan.signals = signals;
+            let rows = plan.run_workload().map_err(|e| {
+                if self.suite == "core" {
+                    e
+                } else {
+                    format!("{name} FAIL: {e}").into()
+                }
+            })?;
+            if let Some(previous) = &baseline {
+                deltas.extend(previous.compare(self, name, &rows)?);
             }
+            boards.push((plan.signals.clone(), rows));
         }
         Ok(Report {
             plan: self,
             boards,
+            deltas,
             hashes,
             host: report::host(),
         })
+    }
+
+    fn run_workload(&mut self) -> Result<Vec<Row>> {
+        let workload = self.signals.workload;
+        if workload == Workload::Core {
+            return self.run_deck();
+        }
+        let scratch = adapter::Scratch::new()?;
+        let path = scratch.0.join(format!("{}.sp", workload.spec().0));
+        fs::write(&path, workload.deck())?;
+        self.netlist = Some(path.to_str().ok_or("invalid scratch path")?.into());
+        self.run_deck()
     }
 
     fn run_deck(&self) -> Result<Vec<Row>> {

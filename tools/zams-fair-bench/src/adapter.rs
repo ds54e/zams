@@ -133,34 +133,8 @@ fn ngspice(
     Ok(())
 }
 
-// Resolve once, so the hash and all invocations (including ngspice after chdir)
-// refer to the same executable.
-pub(crate) fn executable(name: &str) -> Result<PathBuf> {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    let mut path = PathBuf::from(name);
-    if cfg!(windows) && path.extension().is_none() {
-        path.set_extension("exe");
-    }
-    let cwd = env::current_dir()?;
-    let dirs = if path.components().count() > 1 {
-        vec![PathBuf::new()]
-    } else {
-        env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect()
-    };
-    for dir in dirs {
-        let file = cwd.join(dir).join(&path);
-        if !file.is_file() {
-            continue;
-        }
-        #[cfg(unix)]
-        if file.metadata()?.permissions().mode() & 0o111 == 0 {
-            continue;
-        }
-        return Ok(file);
-    }
-    Err(format!("starting {name}: executable not found").into())
-}
+mod executable;
+pub(crate) use executable::executable;
 
 pub(crate) fn measure(plan: &Plan, case: &Case) -> Result<Measurement> {
     let scratch = Scratch::new()?;

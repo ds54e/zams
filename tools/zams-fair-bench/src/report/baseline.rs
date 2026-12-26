@@ -1,0 +1,154 @@
+use super::{delta::Delta, json::Json, Adapter, Case, Plan, Row, Signals, SCHEMA};
+use crate::Result;
+use std::{collections::BTreeMap, fs};
+
+pub(super) struct Sample {
+    pub median_ms: Option<f64>,
+    pub peak_mv: f64,
+    pub rms_mv: f64,
+    pub crossing_ps: Option<f64>,
+}
+
+// Validate the full key set before launching any children. Store each deck's
+// samples in the current case order, independent of the baseline's row order.
+pub(crate) struct Baseline(BTreeMap<&'static str, Vec<Sample>>);
+
+impl Baseline {
+    pub fn load(plan: &Plan, jobs: &[Signals]) -> Result<Option<Self>> {
+        let Some(path) = &plan.baseline_json else {
+            return Ok(None);
+        };
+        let text = fs::read_to_string(path).map_err(|e| format!("reading baseline {path}: {e}"))?;
+        Self::parse(&text, plan, jobs)
+            .map(Some)
+            .map_err(|e| format!("baseline {path}: {e}").into())
+    }
+
+    fn parse(text: &str, plan: &Plan, jobs: &[Signals]) -> Result<Self> {
+        let doc = Json::parse(text)?;
+        if doc.string("schema")? != SCHEMA {
+            return Err(format!("expected schema {SCHEMA}").into());
+        }
+        if doc.string("reference")? != plan.cases[plan.reference].name {
+            return Err("reference case mismatch".into());
+        }
+        if doc.get("profile")? != &Json::Bool(plan.profile) {
+            return Err("profiling mismatch".into());
+        }
+        let bits = plan
+            .signals
+            .bits
+            .iter()
+            .cloned()
+            .map(Json::String)
+            .collect();
+        if doc.get("bits")? != &Json::Array(bits)
+            || doc.get("code")? != &nullable(plan.signals.code.as_deref())
+        {
+            return Err("digital signals mismatch".into());
+        }
+        let Json::Array(results) = doc.get("results")? else {
+            return Err("expected results array".into());
+        };
+        let mut rows = BTreeMap::new();
+        for row in results {
+            let key = (row.string("workload")?, row.string("name")?);
+            if rows.insert(key, row).is_some() {
+                return Err(format!("duplicate workload {} case {}", key.0, key.1).into());
+            }
+        }
+        let mut decks = BTreeMap::new();
+        for signals in jobs {
+            let workload = signals.workload.spec().0;
+            let mut samples = Vec::new();
+            for case in &plan.cases {
+                let name = &case.name;
+                let row = rows
+                    .remove(&(workload, name.as_str()))
+                    .ok_or_else(|| format!("missing workload {workload} case {name}"))?;
+                let sample = Sample::read(row, signals, case)
+                    .map_err(|e| format!("{workload} {name}: {e}"))?;
+                samples.push(sample);
+            }
+            decks.insert(workload, samples);
+        }
+        if let Some(((workload, name), _)) = rows.first_key_value() {
+            return Err(format!("unexpected workload {workload} case {name}").into());
+        }
+        if doc.string("suite")? != plan.suite {
+            return Err("suite mismatch".into());
+        }
+        Ok(Self(decks))
+    }
+
+    pub fn compare<'a>(
+        &self,
+        plan: &'a Plan,
+        workload: &'static str,
+        rows: &[Row],
+    ) -> Result<Vec<Delta<'a>>> {
+        let previous = self.0.get(workload).ok_or("missing baseline workload")?;
+        plan.cases
+            .iter()
+            .zip(previous)
+            .zip(rows)
+            .map(|((case, a), b)| {
+                let name = case.name.as_str();
+                Delta::between(workload, name, a, b, plan.max_regression_pct)
+                    .map_err(|e| format!("{workload} FAIL: {name}: {e}").into())
+            })
+            .collect()
+    }
+}
+
+fn nullable(s: Option<&str>) -> Json {
+    s.map_or(Json::Null, |v| Json::String(v.to_owned()))
+}
+
+impl Sample {
+    fn read(row: &Json, signals: &Signals, case: &Case) -> Result<Self> {
+        let (adapter, mode) = case.adapter.description();
+        if row.string("adapter")? != adapter
+            || row.get("mode")? != &nullable(mode)
+            || row.number("threads")? != case.threads as f64
+        {
+            return Err("adapter, mode or thread count mismatch".into());
+        }
+        if row.string("probe")? != signals.probe || row.number("threshold_v")? != signals.threshold
+        {
+            return Err("probe or threshold mismatch".into());
+        }
+        if row.string("accuracy_gate")? != "PASS" {
+            return Err("expected passing accuracy gate".into());
+        }
+        let median_ms = match (&case.adapter, row.get("wall_ms")?) {
+            (Adapter::Import, Json::Null) => None,
+            (Adapter::Import, _) => return Err("unexpected timing for import".into()),
+            (_, Json::Null) => return Err("missing wall_ms for timed case".into()),
+            (_, wall) => {
+                let median = wall.number("median")?;
+                if median <= 0. {
+                    return Err("expected positive wall_ms median".into());
+                }
+                Some(median)
+            }
+        };
+        let accuracy = row.get("accuracy")?;
+        let error = |key| -> Result<f64> {
+            let value = accuracy.number(key)?;
+            if value < 0. {
+                return Err(format!("negative {key}").into());
+            }
+            Ok(value)
+        };
+        Ok(Self {
+            median_ms,
+            peak_mv: error("max_abs_mv")?,
+            rms_mv: error("rms_mv")?,
+            crossing_ps: match accuracy.get("max_crossing_ps")? {
+                Json::Null => None,
+                _ => Some(error("max_crossing_ps")?),
+            },
+        })
+    }
+}

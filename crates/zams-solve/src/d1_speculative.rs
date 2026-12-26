@@ -79,10 +79,10 @@ pub struct D1Report {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct D1Stats {
     pub certified_hits: u64,
-    /// All direct attempts, including cold factors, bypasses and retries.
+    /// Completed numeric factors, even if a subsequent solution check fails.
     pub direct_refactors: u64,
     pub cooldown_bypasses: u64,
-    /// Rejected speculative attempts only.
+    /// Completed factors following rejected speculative attempts only.
     pub fallbacks: u64,
     pub consecutive_hits: usize,
     pub consecutive_fallbacks: usize,
@@ -114,8 +114,12 @@ impl<'a> D1SpeculativeController<'a> {
         workers: usize,
         config: D1Config,
     ) -> Result<Self> {
+        if pattern.n == 0 || values.len() != pattern.row_idx.len() {
+            return Err(error("invalid speculative Newton matrix dimensions"));
+        }
         if workers == 0
-            || !(config.reltol > 0. && (10. * config.reltol).is_finite())
+            || !(0. < config.l2k.omega_tol && config.l2k.omega_tol < 1.)
+            || !(0. < config.reltol && config.reltol < 0.1)
             || !(0.0..=1.0).contains(&config.max_active_fraction)
             || !(config.max_flip_ratio > 0. && config.max_flip_ratio.is_finite())
             || config.fallback_limit == 0
@@ -239,6 +243,9 @@ impl<'a> D1SpeculativeController<'a> {
         let t = self.config.l2k.omega_tol;
         self.rows.iter().all(|&[diag, off]| {
             let margin = ((diag - off).next_down() / (diag + off).next_up()).next_down();
+            if !(t < 1. && margin > t) {
+                return false;
+            }
             let denom = ((1. - t).next_down() * (margin - t).next_down()).next_down();
             denom > 0. && (4. * t / denom).next_up() <= 10. * self.config.reltol
         })
@@ -305,7 +312,6 @@ impl<'a> D1SpeculativeController<'a> {
             Some(DirectSeed)
         } else if self.stats.cooldown_remaining > 0 {
             self.stats.cooldown_remaining -= 1;
-            self.stats.cooldown_bypasses += 1;
             Some(Cooldown)
         } else if active_fraction > cfg.max_active_fraction
             || flip_ratio.is_some_and(|g| g > cfg.max_flip_ratio)
@@ -336,17 +342,27 @@ impl<'a> D1SpeculativeController<'a> {
                 (CertifiedHit, r.omega)
             }
             other => {
-                self.stats.direct_refactors += 1;
-                self.stats.fallbacks += u64::from(bypass.is_none());
-                let mut r = other?;
-                if r.outcome == L2kOutcome::CertifiedHit {
-                    // Passed the live residual but failed the cx bound.
-                    self.solver.clear_frozen();
-                    r = self.solver.solve(key, values, rhs, &mut self.candidate)?;
+                let direct = other.and_then(|mut r| {
+                    if r.outcome == L2kOutcome::CertifiedHit {
+                        // Passed the live residual but failed the cx bound.
+                        self.solver.clear_frozen();
+                        r = self.solver.solve(key, values, rhs, &mut self.candidate)?;
+                    }
+                    if !self.certified(r, cx) {
+                        return Err(error("direct Newton solution failed certification"));
+                    }
+                    Ok(r)
+                });
+                // Helix counts successful numeric updates. L2-K can still
+                // return an error after one, during its live residual check.
+                let lu = self.lu_stats();
+                let completed = lu.factor_calls + lu.refactor_calls;
+                if completed > self.stats.direct_refactors {
+                    self.stats.direct_refactors = completed;
+                    self.stats.fallbacks += u64::from(bypass.is_none());
+                    self.stats.cooldown_bypasses += u64::from(bypass == Some(Cooldown));
                 }
-                if !self.certified(r, cx) {
-                    return Err(error("direct Newton solution failed certification"));
-                }
+                let r = direct?;
                 self.stats.consecutive_hits = 0;
                 self.stats.consecutive_fallbacks = if bypass.is_none() {
                     self.stats.consecutive_fallbacks + 1
@@ -406,6 +422,39 @@ mod tests {
     }
 
     #[test]
+    fn analyze_rejects_empty_or_mismatched_csc() -> Result<()> {
+        let cfg = D1Config::default();
+        let (empty, _) = CscPattern::try_from_triplets::<false>(0, &[])?;
+        assert!(D1SpeculativeController::analyze(&empty, &[], 1, cfg).is_err());
+        let (p, _) = CscPattern::try_from_triplets::<false>(1, &[(0, 0, 1.)])?;
+        for values in [&[][..], &[1., 2.]] {
+            assert!(D1SpeculativeController::analyze(&p, values, 1, cfg).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bound_requires_two_positive_factors() -> Result<()> {
+        let (p, a) = CscPattern::try_from_triplets::<false>(1, &[(0, 0, 1.)])?;
+        let analyze = |cfg| D1SpeculativeController::analyze(&p, &a, 1, cfg);
+        let defaults = D1Config::default();
+        for bad in [0., -1., 1., 10., f64::NAN, f64::INFINITY] {
+            let mut cfg = defaults;
+            cfg.l2k.omega_tol = bad;
+            assert!(analyze(cfg).is_err());
+        }
+        for reltol in [0., -1., 0.1, 1., f64::NAN, f64::INFINITY] {
+            assert!(analyze(D1Config { reltol, ..defaults }).is_err());
+        }
+        let mut s = analyze(defaults)?;
+        assert!(s.bounded(&a));
+        s.config.reltol = 0.09;
+        s.config.l2k.omega_tol = 10.;
+        assert!(!s.bounded(&a));
+        Ok(())
+    }
+
+    #[test]
     fn small_backward_error_can_hide_large_forward_error() -> Result<()> {
         // The tiny change to column zero moves x from [1, 0] to
         // [16/15, -1/15]. One Arnoldi step still passes the live omega test.
@@ -439,13 +488,20 @@ mod tests {
     #[test]
     fn failed_certification_is_atomic_and_retires_the_factor() -> Result<()> {
         let (p, a) = CscPattern::try_from_triplets::<false>(1, &[(0, 0, 1.)])?;
-        let mut s = D1SpeculativeController::analyze(&p, &a, 1, D1Config::default())?;
+        let cfg = D1Config {
+            max_active_fraction: 1.,
+            ..Default::default()
+        };
+        let mut s = D1SpeculativeController::analyze(&p, &a, 1, cfg)?;
         let seed = step(&a, &[2.]);
         let mut x = [0.];
         for bad in [
             step(&[f64::NAN], seed.rhs),
             step(&a, &[f64::INFINITY]),
-            step(&[0.], seed.rhs),
+            D1Step {
+                cx: Some(&[1.]),
+                ..step(&[0.], seed.rhs)
+            },
             step(&[], seed.rhs),
             D1Step {
                 cx: Some(&[f64::NAN]),
@@ -464,6 +520,9 @@ mod tests {
         }
         assert_eq!(s.stats().certified_hits, 0);
         assert_eq!(s.stats().failed_solves, 6);
+        // Six seeds and one completed cx retry. The singular factor failed.
+        assert_eq!(s.solver.stats().fallbacks, 1);
+        assert_eq!((s.stats().direct_refactors, s.stats().fallbacks), (7, 1));
         assert_eq!(s.estimated_work_factor(), None);
         Ok(())
     }

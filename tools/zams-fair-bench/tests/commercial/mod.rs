@@ -153,6 +153,45 @@ fn rejected(cmd: &mut Command, f: &Fixture, reason: &str) {
 }
 
 #[test]
+fn all_identifies_core_failures_before_running_commercial_decks() {
+    let f = Fixture::new();
+    f.write("core-1.csv", GOLD);
+    f.write("core-4.csv", SHIFT);
+    let mut cmd = f.cli();
+    cmd.args(["--suite", "all", "--reference", "A"])
+        .args(["--csv", "A", "1", "{workload}-1.csv"])
+        .args(["--csv", "B", "4", "{workload}-4.csv"]);
+    rejected(&mut cmd, &f, "core FAIL: B: max mV");
+}
+
+#[test]
+fn baseline_pairs_repeated_case_names_by_workload_and_requires_every_deck() {
+    let f = fixture();
+    let (a, _) = success(&mut replay(&f));
+    f.write("previous.json", &a);
+    let mut cmd = replay(&f);
+    cmd.args(["--baseline-json", "previous.json"]);
+    let (json, md) = success(&mut cmd);
+    let summary = json.split_once(r#""delta_summary":"#).unwrap().1;
+    let table = md.split_once("## A/B Delta Summary").unwrap().1;
+    let mut rows = table.lines().filter(|s| s.starts_with("| ")).skip(1);
+    for name in DECKS {
+        for case in ["A", "B"] {
+            assert!(summary.contains(&format!(r#""workload":"{name}","name":"{case}""#)));
+            assert_eq!(
+                rows.next().unwrap(),
+                format!("| {name} | {case} | — | — | — | — | 0 | 0 | 0 |")
+            );
+        }
+    }
+    assert!(rows.next().is_none());
+    // Drop both cases of the last deck while preserving valid JSON.
+    let (prefix, _) = a.rsplit_once(r#",{"name":"A""#).unwrap();
+    f.write("previous.json", format!("{prefix}]}}"));
+    rejected(&mut cmd, &f, "missing workload coupled_bus_rlc case A");
+}
+
+#[test]
 fn all_five_envelopes_apply_even_to_identical_reference_and_candidate() {
     let f = fixture();
     for name in DECKS {

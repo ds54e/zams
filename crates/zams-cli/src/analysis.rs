@@ -158,6 +158,10 @@ const NOISE_HELP: &str =
             [--clock Vclk --held V --input V(in) --next-sample SEC]
   Transient modes use a .tran deck and accept --flicker [--noise-fmax HZ].
   --probe V(out[,ref])  Override the output voltage (output PSD in V²/Hz)
+  --modal-cert         Use certified modal RC reduction for total frequency-domain noise.
+                       Omit --group-by and --top-k. Ineligible circuits and uncertified
+                       frequencies use full solves. --json reports modes, certified points,
+                       retries and residuals per deck point in summary.modal_cert.
   --group-by instance|subckt|net   Aggregate source PSD by owner
   --top-k N            Report the N largest source contributions per frequency
   --source NAME        Refer input PSD to this source (V²/Hz or A²/Hz)
@@ -418,6 +422,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             NOISE_HELP,
             &[
                 "--comparator",
+                "--modal-cert",
                 "--source",
                 "--probe",
                 "--strobe",
@@ -437,6 +442,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
             NOISE_HELP,
             &[
                 "--tdnoise",
+                "--modal-cert",
                 "--sample-phase",
                 "--probe",
                 "--threshold",
@@ -453,6 +459,7 @@ Each frequency lists complex gain, magnitude and phase in degrees for every sour
         "noise" => (
             NOISE_HELP,
             &[
+                "--modal-cert",
                 "--probe",
                 "--source",
                 "--start",
@@ -873,11 +880,19 @@ fn run_flags(command: &str, mut flags: Flags, sweep_analysis: bool) -> Result<()
     if command == "hb" {
         hb::preconditioner(&flags)?;
     }
+    if flags.contains_key("--modal-cert")
+        && (flags.contains_key("--top-k") || flags.contains_key("--group-by"))
+    {
+        return Err("--modal-cert requires total noise without --top-k or --group-by".into());
+    }
     groups::validate(&flags)?;
     let transient_noise = command == "noise"
         && ["--comparator", "--sample-phase", "--tdnoise"]
             .iter()
             .any(|k| flags.contains_key(*k));
+    if transient_noise && flags.contains_key("--modal-cert") {
+        return Err("--modal-cert requires frequency-domain noise".into());
+    }
     let budget = threads(&flags)?;
     if crate::outcome::json() {
         // MC parallelizes trials, each with a single solver worker.

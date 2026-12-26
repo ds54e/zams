@@ -2,17 +2,22 @@
 #![allow(dead_code)]
 #[path = "../../../tools/zams-cosim-runner-core/src/bridge.rs"]
 mod bridge;
-#[path = "../../../tools/zams-cosim-runner-core/src/wire_v4.rs"]
-mod codec;
 #[path = "../src/cosim/layout.rs"]
 mod layout;
 #[path = "../src/portable_sha.rs"]
 mod portable_sha;
+// Load the codecs from their source directory so Rust finds wire_v4_batch's submodules.
+#[path = "../../../tools/zams-cosim-runner-core/src"]
+mod runner {
+    pub mod wire_v4;
+    pub mod wire_v4_batch;
+}
 #[path = "support/wave_a.rs"]
 mod wave_a;
 #[path = "../../../tools/zams-cosim-runner-core/src/transport.rs"]
 mod wire;
-use codec::*;
+pub use runner::{wire_v4, wire_v4_batch};
+use wire_v4::*;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[test]

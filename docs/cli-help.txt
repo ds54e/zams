@@ -338,6 +338,10 @@ Compute one-sided power spectra using .noise V(out[,ref]) input LIN|DEC|OCT coun
             [--clock Vclk --held V --input V(in) --next-sample SEC]
   Transient modes use a .tran deck and accept --flicker [--noise-fmax HZ].
   --probe V(out[,ref])  Override the output voltage (output PSD in V²/Hz)
+  --modal-cert         Use certified modal RC reduction for total frequency-domain noise.
+                       Omit --group-by and --top-k. Ineligible circuits and uncertified
+                       frequencies use full solves. --json reports modes, certified points,
+                       retries and residuals per deck point in summary.modal_cert.
   --group-by instance|subckt|net   Aggregate source PSD by owner
   --top-k N            Report the N largest source contributions per frequency
   --source NAME        Refer input PSD to this source (V²/Hz or A²/Hz)
@@ -1464,7 +1468,7 @@ Explicit --osdi and pre_osdi libraries take precedence.
 
 === zams pdk rc --help (exit=0) ===
 Usage: zams pdk rc --netlist FILE.dspf|FILE.spef [--reduce OUT.dspf [OPTIONS]]
-Without --reduce or --subckt-out, report node, resistor and capacitor counts.
+Without --reduce, --subckt-out or --sprim-order, report node, resistor and capacitor counts.
 
   --reduce FILE.dspf  Write a port-preserving reduced extraction
   --ports A,B,...     Additional terminals to preserve (required for unannotated RC)
@@ -1507,6 +1511,20 @@ a port or ground. Ports may be open at DC. Use 0 or gnd as the common reference.
 For example, export a two-port interconnect and instantiate Xbus near far rc_rom.
   zams pdk rc --netlist bus.dspf --ports near,far --fmax 20G --order 6 \
     --subckt-out bus.subckt --touchstone-out bus.s2p --json
+
+Passive RLC reduction and sampled verification
+  zams pdk rc --netlist FILE --ports A,B,... --sprim-order K
+              [--touchstone-out FILE.sNp] [--fmax HZ] [--rtol VALUE] [--z0 OHMS] [--json]
+
+  --sprim-order K      Use K Krylov blocks at each real shift, 0 and 0.65 times
+                       2*pi*fmax. K must be positive with (4*K+1)*ports <= 512.
+Use the RC inputs above or include uncoupled Lname p n henrys cards in SPICE
+or DSPF. The network must be nonsingular at DC with the ports terminated in z0.
+Use this mode without --reduce, --subckt-out, --name or --order.
+Report full and reduced state counts, passivity and peak S gain. Check 101
+equally spaced frequencies from DC to fmax and optionally save their S matrices.
+The relative Frobenius error of the terminated port impedance must be at most
+--rtol (default 1e-4) at each sample. This is a sampled check only.
 
 === zams study sim --help (exit=0) ===
 Usage: zams study sim --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]

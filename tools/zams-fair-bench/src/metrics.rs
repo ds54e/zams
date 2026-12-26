@@ -76,11 +76,11 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    fn new(wave: &'a Wave) -> Self {
-        Self {
+    fn new(wave: &'a Wave) -> Result<Self> {
+        Ok(Self {
             remaining: wave.rows().peekable(),
-            left: wave.rows().next().unwrap(),
-        }
+            left: wave.rows().next().ok_or("empty waveform")?,
+        })
     }
 
     fn next_time(&mut self) -> f64 {
@@ -88,8 +88,8 @@ impl<'a> Cursor<'a> {
     }
 
     fn at(&mut self, t: f64) -> Result<f64> {
-        while self.next_time() <= t {
-            self.left = self.remaining.next().unwrap();
+        while let Some(row) = self.remaining.next_if(|row| row[0] <= t) {
+            self.left = row;
         }
         if t > self.left[0] {
             if let Some(right) = self.remaining.peek() {
@@ -102,22 +102,18 @@ impl<'a> Cursor<'a> {
 }
 
 fn voltage(golden: &Wave, candidate: &Wave) -> Result<Accuracy> {
-    let (a0, a1) = (
-        golden.rows().next().unwrap()[0],
-        golden.rows().last().unwrap()[0],
-    );
-    let (b0, b1) = (
-        candidate.rows().next().unwrap()[0],
-        candidate.rows().last().unwrap()[0],
-    );
+    let (first, last) = golden.endpoints()?;
+    let (a0, a1) = (first[0], last[0]);
+    let (first, last) = candidate.endpoints()?;
+    let (b0, b1) = (first[0], last[0]);
     if !same_time(a0, b0) || !same_time(a1, b1) {
         return Err(format!("different time coverage [{a0}, {a1}] vs [{b0}, {b1}] s").into());
     }
 
     // The difference is linear between consecutive knots of the union grid.
     // Its peak is at a knot. Integrate the square exactly on each interval.
-    let mut a = Cursor::new(golden);
-    let mut b = Cursor::new(candidate);
+    let mut a = Cursor::new(golden)?;
+    let mut b = Cursor::new(candidate)?;
     let mut peak: f64 = 0.0;
     let mut mean_square = 0.0;
     let (mut previous, mut left) = (a0.min(b0), 0.0);
@@ -150,7 +146,7 @@ fn edges(wave: &Wave, signals: &Signals) -> Result<Vec<Edge>> {
     let mut result = Vec::new();
     let level = signals.threshold;
     let mut rows = wave.rows();
-    let mut a = rows.next().unwrap();
+    let mut a = rows.next().ok_or("empty waveform")?;
     for b in rows {
         let rising = a[1] < level;
         if rising != (b[1] < level) {
@@ -173,12 +169,11 @@ fn edges(wave: &Wave, signals: &Signals) -> Result<Vec<Edge>> {
 // truncated run, a stuck latch or a linear (unmixed) RF output is insufficient.
 fn domain(kind: Workload, wave: &Wave, edges: &[Edge]) -> Result<()> {
     use Workload::*;
+    let (first, last) = wave.endpoints()?;
     if kind == Core {
         return Ok(());
     }
     let (_, _, stop) = kind.spec();
-    let first = wave.rows().next().unwrap();
-    let last = wave.rows().last().unwrap();
     if first[0] != 0. || !same_time(last[0], stop) {
         return Err("wrong transient time coverage".into());
     }
@@ -221,7 +216,7 @@ fn domain(kind: Workload, wave: &Wave, edges: &[Edge]) -> Result<()> {
         Mixer => {
             // Single-sided DFT mean-square volts on a uniform, half-open grid.
             let energy = |bin: f64| -> Result<f64> {
-                let mut cursor = Cursor::new(wave);
+                let mut cursor = Cursor::new(wave)?;
                 let (mut re, mut im) = (0., 0.);
                 for i in 0..256 {
                     let t = f64::from(i) / 256.;
@@ -296,3 +291,6 @@ pub(crate) fn compare(
     domain(signals.workload, candidate, &b)?;
     Ok(accuracy)
 }
+
+#[cfg(test)]
+mod tests;

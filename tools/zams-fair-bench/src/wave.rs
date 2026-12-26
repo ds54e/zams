@@ -41,6 +41,21 @@ impl Wave {
         self.data.chunks_exact(self.width)
     }
 
+    pub fn endpoints(&self) -> Result<(&[f64], &[f64])> {
+        let first = self.rows().next().ok_or("empty waveform")?;
+        let last = self.rows().next_back().ok_or("empty waveform")?;
+        Ok((first, last))
+    }
+
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self {
+            input_columns: 2,
+            data: vec![],
+            width: 2,
+        }
+    }
+
     pub fn identical(&self, other: &Self) -> bool {
         self.width == other.width
             && self.data.len() == other.data.len()
