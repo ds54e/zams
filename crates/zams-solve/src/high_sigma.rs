@@ -1,10 +1,47 @@
-//! Fixed-budget importance sampling of independent standard normal coordinates.
+//! Rare-event estimation in independent standard normal coordinates.
 //! The pilot never contributes observations to the estimate.
+//!
+//! [Proposal::audited_estimate] checks a defensive importance sample against
+//! independent subset simulation. [Proposal::directional_sampling] integrates
+//! binary events with a single outward crossing on each ray.
+//!
+//! The caller supplies a deterministic oracle on whitened coordinates and
+//! fixes the budget in advance. Individual estimates are diagnostics. Only
+//! [AuditReport::verified_probability] requires both engines to agree.
+//!
+//! ```
+//! use zams_solve::high_sigma::{AuditConfig, EvalOutcome, Proposal};
+//!
+//! let mut proposal = Proposal::new(430, 1);
+//! proposal.centers.push(vec![5.]);
+//! let report = proposal.audited_estimate(
+//!     AuditConfig::new(10_000, 4),
+//!     |x| EvalOutcome::Margin(x[0] - 5.),
+//!     None,
+//! )?;
+//! let probability = report.verified_probability();
+//! # Ok::<(), zams_solve::api::AmsError>(())
+//! ```
 use crate::{
     adjoint::RareEventScreen,
     noise::{mix, normal},
     prove::likelihood,
 };
+
+mod audit;
+mod directional;
+mod importance;
+mod subset;
+pub use audit::{
+    AuditConfig, AuditEstimate, AuditReport, AuditStatus, EvalOutcome, UnverifiedReason,
+};
+pub use directional::chi_survival;
+pub use importance::{Classification, ImportanceReport, Surrogate};
+pub use subset::{SubsetLevel, SubsetReport};
+
+/// Fixed nominal mass of every shifted proposal. This also fixes the density
+/// ratio in `prove::likelihood` and bounds every draw's weight by ten.
+pub const DEFENSIVE_ALPHA: f64 = 0.1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -67,8 +104,9 @@ impl Proposal {
             return 1.;
         }
         let u = ((mix(key) >> 12) as f64 + 0.5) / (1u64 << 52) as f64;
-        if u >= 0.1 {
-            let k = (((u - 0.1) / 0.9 * self.centers.len() as f64) as usize)
+        if u >= DEFENSIVE_ALPHA {
+            let k = (((u - DEFENSIVE_ALPHA) / (1. - DEFENSIVE_ALPHA) * self.centers.len() as f64)
+                as usize)
                 .min(self.centers.len() - 1);
             for (v, m) in x.iter_mut().zip(&self.centers[k]) {
                 *v += m;
@@ -312,14 +350,18 @@ impl Moments {
             Some(_) => {}
         }
     }
-    pub fn estimate(&self, veto: Option<Reason>) -> Estimate {
-        let n = self.n as f64;
-        let p = self.scale * self.sum / n;
-        let ess = if self.squares > 0. {
+    fn kish(&self) -> f64 {
+        if self.squares > 0. {
             self.sum * self.sum / self.squares
         } else {
             0.
-        };
+        }
+    }
+
+    pub fn estimate(&self, veto: Option<Reason>) -> Estimate {
+        let n = self.n as f64;
+        let p = self.scale * self.sum / n;
+        let ess = self.kish();
         let ci = (ess > 0. && n > 1.).then(|| {
             let h = 1.959963984540054 * ((n / ess - 1.).max(0.) / (n - 1.)).sqrt();
             [p * (-h).exp(), p * h.exp()]
