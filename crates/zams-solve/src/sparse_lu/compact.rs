@@ -11,6 +11,7 @@ pub(super) const MAX_SLOTS: usize = 2 * U16_SLOTS;
 
 const COLUMN_SLOTS: usize = u8::MAX as usize + 1;
 const TILE_ROWS: usize = 8;
+const MIN_DENSE_UPPER: usize = 6;
 
 // All products in a schedule use the same slot width. Keep the width
 // check outside the inner product loop.
@@ -676,7 +677,11 @@ impl CompactPattern {
                 lower: u16::try_from(lower.len()).ok()?,
                 upper: u16::try_from(upper.len()).ok()?,
                 // Short runs cost less to scatter than to slice.
-                dense_upper: if run >= 6 { run as u16 } else { 0 },
+                dense_upper: if run >= MIN_DENSE_UPPER {
+                    run as u16
+                } else {
+                    0
+                },
                 forward,
                 backward: Upper::Single,
             });
@@ -812,8 +817,8 @@ impl Compact {
             // Short columns never start a panel. Skip the tile dispatch
             // and four-row loop, including on the leaves of a tree.
             if c.lower < 4 {
-                for j in 0..c.lower as usize {
-                    work[rows[start + j] as usize] -= a[start + j] * v;
+                for (&i, &m) in rows[start..end].iter().zip(&a[start..end]) {
+                    work[i as usize] -= m * v;
                 }
                 continue;
             }
@@ -875,7 +880,19 @@ impl Compact {
             let end = c.diag as usize;
             let v = work[k] / a[end];
             work[k] = v;
-            if c.upper == 0 {
+            // Short U columns cannot start a dense suffix or tile.
+            if (c.upper as usize) < MIN_DENSE_UPPER && c.off_start == c.off_end {
+                if v != 0. {
+                    let start = end - c.upper as usize;
+                    for (&i, &m) in self.pattern.indices[start..end]
+                        .iter()
+                        .zip(&a[start..end])
+                        .rev()
+                    {
+                        work[i as usize] -= m * v;
+                    }
+                }
+            } else if c.upper == 0 {
                 if c.off_end != c.off_start && v != 0. {
                     self.scatter_off(c, v, work);
                 }

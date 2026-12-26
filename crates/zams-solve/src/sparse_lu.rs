@@ -1306,7 +1306,6 @@ impl GpLu {
             if !dirty && any_lower_changed {
                 dirty = self.u.column(k).iter().any(|&(p, _)| self.lower_changed[p]);
             }
-            self.lower_changed[k] = false;
             if dirty {
                 if self.fixed_column::<true>(k, iter == 0).is_none() {
                     // Earlier columns are already loaded; finish the input
@@ -1338,6 +1337,8 @@ impl GpLu {
                 }
                 any_lower_changed |= self.lower_changed[k];
                 updated += 1;
+            } else {
+                self.lower_changed[k] = false;
             }
             ratio = ratio.min(self.pivot_ratio[k]);
         }
@@ -1515,6 +1516,7 @@ impl<T: Scalar> GilbertPeierls<T> {
         Ok(())
     }
 
+    #[inline(always)]
     fn scatter_column(&mut self, k: usize) {
         let range = self.symbolic.ordered.column(k);
         for (&row, &v) in self.symbolic.ordered.row_idx[range.clone()]
@@ -2141,13 +2143,7 @@ fn normalize_lower(diag: f64, lower: &mut [f64]) -> f64 {
 
 #[inline]
 fn update<T: Scalar>(x: &mut [T], column: &[Entry<T>], u: T) {
-    let (groups, tail) = column.as_chunks::<4>();
-    for group in groups {
-        for &(i, l) in group {
-            x[i] -= l * u;
-        }
-    }
-    for &(i, l) in tail {
+    for &(i, l) in column {
         x[i] -= l * u;
     }
 }
@@ -2353,7 +2349,9 @@ impl<T: Scalar> GilbertPeierls<T> {
         for k in (0..n).rev() {
             let v = work[k] / diag[k];
             out[perm[k]] = v;
-            for &(j, u) in self.u.column(k) {
+            // Each destination occurs once in a U column. Visit the tail
+            // first to issue updates near the next division early.
+            for &(j, u) in self.u.column(k).iter().rev() {
                 work[j] -= u * v;
             }
         }
