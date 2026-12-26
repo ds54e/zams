@@ -39,6 +39,8 @@ pub(super) fn take_period(args: &mut Vec<String>) -> Result<Option<f64>> {
         "--restart",
         "--restore",
         "--save-state",
+        "--checkpoint-in",
+        "--checkpoint-out",
         "--flight-record",
     ] {
         if args.iter().any(|a| a == flag) {
@@ -245,6 +247,16 @@ impl Output<'_> {
         let steps = (stop / sim.config.max_step).max(config.periods as f64);
         if steps * (32. + 8. * sim.x.len() as f64) > super::MAX_PREFIX_BYTES as f64 {
             return self.serial("window sample budget");
+        }
+
+        // A tiny off-grid period can schedule nearly a million solves that
+        // the seam check below must discard. Keep the speculative diagnostics
+        // for --verbose, but skip that work when the first stop rules it out.
+        if !self.verbose
+            && sim.time == 0.
+            && sim.circuit.next_break(config.period.next_down()) != Some(config.period)
+        {
+            return self.serial("clock off the source grid");
         }
 
         let start = sim.snapshot()?;
