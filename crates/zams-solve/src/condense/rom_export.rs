@@ -17,8 +17,10 @@ use crate::passive::{scattering_sigma_max, MAX_PORTS};
 use crate::{error, Complex64 as C, Result};
 use std::f64::consts::TAU;
 use std::fmt::Write;
+use std::sync::{Arc, OnceLock};
 
 type Columns = Vec<Vec<f64>>;
+type Products = Vec<(f64, f64)>;
 
 fn dot(x: &[f64], y: &[f64]) -> f64 {
     debug_assert_eq!(x.len(), y.len());
@@ -254,9 +256,10 @@ impl PassiveSchur {
         let open = open_lift(sets, n, ports);
         let (gi, gb) = Border::split(g.matrix, ports)?;
         // Symmetric CSR supplies the full CSC in caller order.
-        let mut ptr = vec![0];
-        let mut rows = vec![];
-        let mut values = vec![];
+        let mut ptr = Vec::with_capacity(gi.dim() + 1);
+        ptr.push(0);
+        let mut rows = Vec::with_capacity(gi.nnz());
+        let mut values = Vec::with_capacity(gi.nnz());
         for i in 0..gi.dim() {
             for &(j, v) in gi.row(i) {
                 rows.push(j);
@@ -298,6 +301,7 @@ impl PassiveSchur {
         // Starting with (T P)_i includes capacitive taps even at ports
         // without DC excitation. All sums have a worker-independent order.
         let mut first = 0;
+        let mut products = vec![Products::new(); size];
         for block in 0..max_blocks {
             let end = lift.len();
             let mut panel = vec![vec![0.; n]; end - first];
@@ -327,8 +331,15 @@ impl PassiveSchur {
                 }
                 lift.push(Lift::new(&g, &c, omega, u)?);
             }
-            let candidate = RcRom::project(&lift, &grounded, f_max, omega)?;
-            let bound = candidate.certify(&lift, &g, &c, alpha, open.is_some())?;
+            // Lifts are immutable once appended. Keep both triangles because
+            // certification measures the rounding defect in each direction.
+            for (row, q) in products.iter_mut().zip(&lift) {
+                for col in &lift[row.len()..] {
+                    row.push((dot(&q.u, &col.g), dot(&q.u, &col.t)));
+                }
+            }
+            let candidate = RcRom::project(&lift, &products, &grounded, f_max, omega)?;
+            let bound = candidate.certify(&lift, &products, &g, &c, alpha, open.is_some())?;
             if bound <= tolerance {
                 return Ok(RcRom {
                     relative_bound: bound,
@@ -353,8 +364,7 @@ fn psd_factors(mut a: Columns) -> Result<Columns> {
     let mut factors = vec![];
     let peak = (0..n).map(|i| a[i][i]).fold(0., f64::max);
     let floor = 32. * gamma(n) * peak;
-    loop {
-        let k = (0..n).max_by(|&i, &j| a[i][i].total_cmp(&a[j][j])).unwrap();
+    while let Some(k) = (0..n).max_by(|&i, &j| a[i][i].total_cmp(&a[j][j])) {
         let pivot = a[k][k];
         if pivot <= floor {
             if a.iter()
@@ -363,10 +373,11 @@ fn psd_factors(mut a: Columns) -> Result<Columns> {
             {
                 return Err(error("indefinite reduced RC matrix"));
             }
-            return Ok(factors);
+            break;
         }
-        let mut col: Vec<_> = a[k].iter().map(|x| x / pivot.sqrt()).collect();
-        col[k] = pivot.sqrt();
+        let root = pivot.sqrt();
+        let mut col: Vec<_> = a[k].iter().map(|x| x / root).collect();
+        col[k] = root;
         finite_solution(&col)?;
         for (i, row) in a.iter_mut().enumerate() {
             axpy(row, -col[i], &col);
@@ -375,6 +386,7 @@ fn psd_factors(mut a: Columns) -> Result<Columns> {
         a[k].fill(0.);
         factors.push(col);
     }
+    Ok(factors)
 }
 
 struct Resistor {
@@ -392,6 +404,8 @@ struct Capacitor {
 /// The port block is a resistor graph. Each capacitor contributes c a a^T,
 /// so no pole can enter the open right half-plane, even for singular C_r.
 pub struct RcRom {
+    // SPICE-only exports never need either symbolic frequency plan.
+    plans: OnceLock<Result<[Arc<ComplexSymPlan>; 2]>>,
     g_dc: Columns,
     t: Columns,
     resistors: Vec<Resistor>,
@@ -416,9 +430,15 @@ impl RcRom {
         self.relative_bound
     }
 
-    fn project(lift: &[Lift], grounded: &[bool], f_max: f64, omega: f64) -> Result<Self> {
+    fn project(
+        lift: &[Lift],
+        products: &[Products],
+        grounded: &[bool],
+        f_max: f64,
+        omega: f64,
+    ) -> Result<Self> {
         let ports = grounded.len();
-        let dc = square(ports, |i, j| dot(&lift[i].u, &lift[j].g))?;
+        let dc = square(ports, |i, j| products[i][j].0)?;
         let mut resistors = vec![];
         let mut g_dc = vec![vec![0.; ports]; ports];
         for (i, row) in dc.iter().enumerate() {
@@ -448,7 +468,7 @@ impl RcRom {
                 }
             }
         }
-        let projected = square(lift.len(), |i, j| dot(&lift[i].u, &lift[j].t))?;
+        let projected = square(lift.len(), |i, j| products[i][j].1)?;
         let mut capacitors = vec![];
         for mut turns in psd_factors(projected)? {
             let peak = turns.iter().map(|x| x.abs()).fold(0., f64::max);
@@ -462,13 +482,21 @@ impl RcRom {
             capacitors.push(Capacitor { turns, farads });
         }
         // Rebuild using exactly the values serialized in the netlist.
-        let t = square(lift.len(), |i, j| {
-            capacitors
-                .iter()
-                .map(|cap| (omega * cap.farads) * cap.turns[i] * cap.turns[j])
-                .sum()
-        })?;
+        // Accumulate adjacent entries together, retaining sum's -0 seed,
+        // multiplication order and capacitor order for every entry.
+        let mut t = vec![vec![-0.; lift.len()]; lift.len()];
+        for i in 0..lift.len() {
+            for cap in &capacitors {
+                let scale = (omega * cap.farads) * cap.turns[i];
+                axpy(&mut t[i][..=i], scale, &cap.turns[..=i]);
+            }
+            finite_solution(&t[i][..=i])?;
+            for j in 0..i {
+                t[j][i] = t[i][j];
+            }
+        }
         Ok(Self {
+            plans: OnceLock::new(),
             g_dc,
             t,
             resistors,
@@ -489,13 +517,15 @@ impl RcRom {
             return Err(error("invalid RC subcircuit name"));
         }
         let p = self.ports();
-        let node = |i: usize| {
+        let label = |i: usize| {
             if i < p {
                 format!("p{}", i + 1)
             } else {
                 format!("q{}", i - p + 1)
             }
         };
+        let nodes: Vec<_> = (0..self.t.len()).map(label).collect();
+        let node = |i: usize| nodes[i].as_str();
         let mut text = format!(".subckt {name}");
         for i in 0..p {
             write!(text, " {}", node(i)).unwrap();
@@ -507,7 +537,7 @@ impl RcRom {
         )
         .unwrap();
         for (k, r) in self.resistors.iter().enumerate() {
-            let other = r.j.map_or_else(|| "0".into(), node);
+            let other = r.j.map_or("0", node);
             writeln!(text, "Rp{k} {} {other} {:e}", node(r.i), r.ohms).unwrap();
         }
         for i in 1..=self.order() {
@@ -571,6 +601,7 @@ impl RcRom {
     fn certify(
         &self,
         lift: &[Lift],
+        products: &[Products],
         g: &Stamp<'_>,
         c: &Stamp<'_>,
         alpha: f64,
@@ -581,16 +612,18 @@ impl RcRom {
         let n = g.matrix.dim();
         let ge = g.product_error;
         let te = c.product_error * self.omega;
-        let cap_round =
-            |i: usize, j: usize| gamma(m + 4) * self.t[i][i].sqrt() * self.t[j][j].sqrt();
+        let root: Vec<_> = (0..m).map(|i| self.t[i][i].sqrt()).collect();
+        let cap_round = |i: usize, j: usize| gamma(m + 4) * root[i] * root[j];
         let w = self.state_bounds(cap_round)?;
         let un: Vec<_> = lift.iter().map(|v| norm(&v.u)).collect();
         let gn: Vec<_> = lift.iter().map(|v| norm(&v.g)).collect();
         let mut mismatch = 0.;
         let mut residual = 0.;
+        let mut r = Vec::with_capacity(n - p);
         for (j, col) in lift.iter().enumerate() {
             let tn = norm(&col.t);
-            let mut r = col.t[p..].to_vec();
+            r.clear();
+            r.extend_from_slice(&col.t[p..]);
             let mut rounding = un[j] * te + gamma(m) * tn;
             if j < p && !open {
                 residual += norm(&col.g[p..]) + un[j] * ge;
@@ -607,11 +640,11 @@ impl RcRom {
                 } else {
                     f64::from(i == j)
                 };
-                let dg = (dot(&row.u, &col.g) - gij).abs()
+                let (ug, ut) = products[i][j];
+                let dg = (ug - gij).abs()
                     + gamma(p) * gij.abs()
                     + un[i] * (ge * un[j] + gamma(n) * gn[j]);
-                let dc =
-                    (dot(&row.u, &col.t) - t).abs() + dt + un[i] * (te * un[j] + gamma(n) * tn);
+                let dc = (ut - t).abs() + dt + un[i] * (te * un[j] + gamma(n) * tn);
                 mismatch += w[i] * w[j] * (dg + dc);
             }
             residual += w[j] * (norm(&r) + rounding);
@@ -654,36 +687,67 @@ pub struct RcPoint {
     pub sigma_max: f64,
 }
 
-// Reuse the solver's nonconjugating LDL^T. Both I + j x H and I + Z0 Y
-// are strictly accretive. Factor once for all excitation columns.
-fn solve_symmetric(n: usize, a: impl Fn(usize, usize) -> C, rhs: &mut [Vec<C>]) -> Result<()> {
+// The upper triangle is dense and frequency independent. Share its symbolic
+// analysis across jobs, each with private factors and excitation columns.
+fn dense_plan(n: usize) -> Result<Arc<ComplexSymPlan>> {
+    let ptr: Vec<_> = (0..=n).map(|j| j * (j + 1) / 2).collect();
+    let mut rows = Vec::with_capacity(ptr[n]);
+    for j in 0..n {
+        rows.extend(0..=j);
+    }
+    ComplexSymPlan::build_interior(n, &ptr, &rows)
+        .map_err(|_| error("invalid RC frequency pattern"))
+}
+
+struct Solve<'a> {
+    plan: &'a Arc<ComplexSymPlan>,
+    ws: ComplexLdlWorkspace,
+    values: Vec<C>,
+    rhs: Vec<Vec<C>>,
+}
+
+impl<'a> Solve<'a> {
+    fn new(plan: &'a Arc<ComplexSymPlan>, ports: usize) -> Self {
+        Self {
+            plan,
+            ws: ComplexLdlWorkspace::new(plan),
+            values: Vec::with_capacity(plan.expected_values()),
+            rhs: vec![vec![C::default(); plan.dim()]; ports],
+        }
+    }
+}
+
+// Both I + j x H and I + Z0 Y are strictly accretive.
+fn solve_symmetric(
+    work: &mut Solve<'_>,
+    a: impl Fn(usize, usize) -> C,
+    b: impl Fn(usize, usize) -> C,
+) -> Result<()> {
+    let plan = work.plan;
+    let ws = &mut work.ws;
+    let values = &mut work.values;
+    let n = plan.dim();
     if n == 0 {
         return Ok(());
     }
-    let mut ptr = vec![0];
-    let mut rows = vec![];
-    let mut values = vec![];
+    values.clear();
     for j in 0..n {
-        for i in 0..=j {
-            rows.push(i);
-            values.push(a(i, j));
-        }
-        ptr.push(values.len());
+        values.extend((0..=j).map(|i| a(i, j)));
     }
-    let plan = ComplexSymPlan::build_interior(n, &ptr, &rows)
-        .map_err(|_| error("invalid RC frequency pattern"))?;
-    let mut ws = ComplexLdlWorkspace::new(&plan);
-    plan.factor_into(&values, &mut ws)
+    plan.factor_into(values, ws)
         .map_err(|_| error("RC frequency factor failed"))?;
-    for col in rhs {
-        let b = col.clone();
-        plan.apply_into(&ws, col)
+    for (k, col) in work.rhs.iter_mut().enumerate() {
+        for (i, v) in col.iter_mut().enumerate() {
+            *v = b(i, k);
+        }
+        plan.apply_into(ws, col)
             .map_err(|_| error("RC frequency solve failed"))?;
         // Both inverses are contractions. A small relative RHS residual
         // therefore also controls absolute solution error in RHS units.
         let mut residual = 0_f64;
         let mut scale = 0_f64;
-        for (i, &v) in b.iter().enumerate() {
+        for i in 0..n {
+            let v = b(i, k);
             let r = col.iter().enumerate().fold(v, |r, (j, &x)| r - a(i, j) * x);
             residual = residual.hypot(r.abs());
             scale = scale.hypot(v.abs());
@@ -695,16 +759,14 @@ fn solve_symmetric(n: usize, a: impl Fn(usize, usize) -> C, rhs: &mut [Vec<C>]) 
     Ok(())
 }
 
-fn scattering(y: &[C], p: usize, z0: f64) -> Result<(Vec<C>, f64)> {
+fn scattering_in(y: &[C], p: usize, z0: f64, work: &mut Solve<'_>) -> Result<(Vec<C>, f64)> {
     if !(z0 > 0. && z0.is_normal()) {
         return Err(error("expected a positive finite reference impedance"));
     }
     let identity = |i, j| C::new(f64::from(i == j), 0.);
     let a = |i: usize, j: usize| identity(i, j) + y[i * p + j] * z0;
-    let mut inv: Vec<Vec<C>> = (0..p)
-        .map(|j| (0..p).map(|i| identity(i, j)).collect())
-        .collect();
-    solve_symmetric(p, a, &mut inv)?;
+    solve_symmetric(work, a, identity)?;
+    let inv = &work.rhs;
     let mut s = vec![C::default(); p * p];
     for i in 0..p {
         for j in 0..=i {
@@ -721,23 +783,30 @@ fn scattering(y: &[C], p: usize, z0: f64) -> Result<(Vec<C>, f64)> {
     Ok((s, sigma))
 }
 
+#[cfg(test)]
+fn scattering(y: &[C], p: usize, z0: f64) -> Result<(Vec<C>, f64)> {
+    scattering_in(y, p, z0, &mut Solve::new(&dense_plan(p)?, p))
+}
+
 impl RcRom {
     /// Evaluate only in the certified band. None selects 50 ohms.
     pub fn evaluate(&self, hz: f64, z0: Option<f64>) -> Result<RcPoint> {
-        if !(0. ..=self.f_max).contains(&hz) || hz.is_subnormal() {
-            return Err(error("frequency outside certified RC band"));
-        }
+        let mut points = [RcPoint::default()];
+        self.fill(&[hz], z0.unwrap_or(50.), 1, &mut points)?;
+        let [point] = points;
+        Ok(point)
+    }
+
+    fn evaluate_in(&self, hz: f64, z0: f64, work: &mut [Solve<'_>; 2]) -> Result<RcPoint> {
+        let [state, port] = work;
         let x = TAU * hz / self.omega;
         let p = self.ports();
-        let mut z: Vec<Vec<C>> = self.t[..p]
-            .iter()
-            .map(|row| row[p..].iter().map(|&v| C::new(v, 0.)).collect())
-            .collect();
         solve_symmetric(
-            self.order(),
+            state,
             |i, j| C::new(f64::from(i == j), x * self.t[p + i][p + j]),
-            &mut z,
+            |i, j| C::new(self.t[j][p + i], 0.),
         )?;
+        let z = &state.rhs;
         let mut y = vec![C::default(); p * p];
         for i in 0..p {
             for j in 0..=i {
@@ -751,12 +820,34 @@ impl RcRom {
         }
         // The Hermitian part of reciprocal Y is the real symmetric part.
         psd_factors(square(p, |i, j| y[i * p + j].re)?)?;
-        let (s, sigma_max) = scattering(&y, p, z0.unwrap_or(50.))?;
+        let (s, sigma_max) = scattering_in(&y, p, z0, port)?;
         Ok(RcPoint {
             frequency_hz: hz,
             y,
             s,
             sigma_max,
+        })
+    }
+
+    fn fill(&self, hz: &[f64], z0: f64, workers: usize, points: &mut [RcPoint]) -> Result<()> {
+        if hz
+            .iter()
+            .any(|f| !(0. ..=self.f_max).contains(f) || f.is_subnormal())
+        {
+            return Err(error("frequency outside certified RC band"));
+        }
+        let plans = self
+            .plans
+            .get_or_init(|| Ok([dense_plan(self.order())?, dense_plan(self.ports())?]))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let width = hz.len().div_ceil(workers);
+        parallel_indexed_jobs(points.chunks_mut(width), workers, |j, chunk| {
+            let mut work = plans.each_ref().map(|plan| Solve::new(plan, self.ports()));
+            for (point, &f) in chunk.iter_mut().zip(&hz[j * width..]) {
+                *point = self.evaluate_in(f, z0, &mut work)?;
+            }
+            Ok(())
         })
     }
 
@@ -767,10 +858,7 @@ impl RcRom {
             ));
         }
         let mut points = vec![RcPoint::default(); hz.len()];
-        parallel_indexed_jobs(points.iter_mut(), workers, |j, point| {
-            *point = self.evaluate(hz[j], z0)?;
-            Ok(())
-        })?;
+        self.fill(hz, z0.unwrap_or(50.), workers, &mut points)?;
         Ok(points)
     }
 
@@ -780,17 +868,26 @@ impl RcRom {
         let points = self.sweep(hz, z0, workers)?;
         let mut text = format!("# Hz S RI R {}\n", z0.unwrap_or(50.));
         let p = self.ports();
+        let mut pairs = vec![0..0; p * p];
         for mut point in points {
             write!(text, "{:e}", point.frequency_hz).unwrap();
             if p == 2 {
                 point.s.swap(1, 2);
             }
-            for row in point.s.chunks(if p == 2 { 4 } else { p }) {
-                for chunk in row.chunks(4) {
-                    for v in chunk {
+            for (i, row) in point.s.chunks(if p == 2 { 4 } else { p }).enumerate() {
+                for (j, v) in row.iter().enumerate() {
+                    // Scattering writes both triangles from the same value.
+                    // Copy just the RI pair, without its row or line ending.
+                    if j < i {
+                        text.extend_from_within(pairs[j * p + i].clone());
+                    } else {
+                        let start = text.len();
                         write!(text, " {:e} {:e}", v.re, v.im).unwrap();
+                        pairs[i * p + j] = start..text.len();
                     }
-                    text.push('\n');
+                    if j + 1 == row.len() || j % 4 == 3 {
+                        text.push('\n');
+                    }
                 }
             }
         }

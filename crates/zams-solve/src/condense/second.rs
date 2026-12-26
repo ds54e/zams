@@ -21,6 +21,8 @@ struct Chunk {
     pivots: Range<usize>,
     factors: Range<usize>,
     updates: usize,
+    // Local (source, destination, multiplier) in original pivot order.
+    forward: Vec<(usize, usize, usize)>,
     separator_targets: Vec<usize>,
 }
 
@@ -30,14 +32,10 @@ impl Chunk {
         for (v, p) in local.iter_mut().zip(pivots) {
             *v = rhs[p.row];
         }
-        for (k, p) in pivots.iter().enumerate() {
-            for &(i, l) in &plan.edges[p.lower.clone()] {
-                if i < plan.pivots.len() {
-                    let term = factors[l - self.factors.start] * local[k];
-                    if term != 0. {
-                        local[i - self.pivots.start] -= term;
-                    }
-                }
+        for &(k, i, l) in &self.forward {
+            let term = factors[l] * local[k];
+            if term != 0. {
+                local[i] -= term;
             }
         }
     }
@@ -108,15 +106,13 @@ fn blocks(a: &Matrix, pattern: &CscPattern, mut eligible: Vec<bool>) -> Vec<Vec<
             eligible[i] = false;
             continue;
         }
-        adj.extend(
-            a.row(i)
-                .iter()
-                .map(|e| e.0)
-                .chain(col.iter().copied())
-                .filter(|&j| j != i),
-        );
-        adj.sort_unstable();
-        adj.dedup();
+        adj.extend(a.row(i).iter().map(|e| e.0));
+        if adj.as_slice() != col {
+            adj.extend_from_slice(col);
+            adj.sort_unstable();
+            adj.dedup();
+        }
+        adj.retain(|&j| j != i);
         eligible[i] = adj.len() <= MAX_FRONT;
     }
 
@@ -191,51 +187,60 @@ impl Plan {
         if count < a.dim().div_ceil(4) {
             return None;
         }
-        let mut rows: Vec<BTreeMap<_, _>> = (0..a.dim())
-            .map(|i| {
-                a.row_slots(i)
-                    .map(|s| (a.column_at(s), original[s]))
-                    .collect()
-            })
-            .collect();
+        // The frozen CSR already indexes every original operand. Allocate
+        // tree nodes only for actual fill, including high-degree separators.
+        let input = |i: usize, j| {
+            let row = a.row(i);
+            let k = if row.len() <= MAX_FRONT + 1 {
+                row.iter().position(|e| e.0 == j)?
+            } else {
+                row.binary_search_by_key(&j, |e| e.0).ok()?
+            };
+            Some(original[a.row_slots(i).start + k])
+        };
+        let mut fill = vec![BTreeMap::new(); a.dim()];
         let mut pivots = Vec::with_capacity(count);
-        let mut edges = Vec::new();
-        let mut targets = Vec::new();
+        let mut edges = Vec::with_capacity(count * MAX_FRONT);
+        let mut targets = Vec::with_capacity(count * MAX_FRONT);
         let mut slots = a.nnz();
         let mut eliminated = vec![false; a.dim()];
         let mut chunks = Vec::new();
         let mut start_pivot = 0;
+        let mut front = Vec::new();
         for group in groups {
             // A block's incoming fill can only come from its own earlier
             // pivots. Track those column neighbors locally.
-            let mut front = Vec::new();
+            front.clear();
             for k in group {
                 eliminated[k] = true;
                 front.extend_from_slice(
                     &pattern.row_idx[pattern.col_ptr[k]..pattern.col_ptr[k + 1]],
                 );
-                front.extend(rows[k].keys().copied());
+                front.extend(a.row(k).iter().map(|e| e.0));
                 front.retain(|&i| !eliminated[i]);
                 front.sort_unstable();
                 front.dedup();
                 debug_assert!(front.len() <= MAX_FRONT);
                 let start = edges.len();
-                edges.extend(front.iter().filter_map(|&i| Some((i, *rows[i].get(&k)?))));
+                let slot = |i, j| input(i, j).or_else(|| fill[i].get(&j).copied());
+                edges.extend(front.iter().filter_map(|&i| Some((i, slot(i, k)?))));
                 let lower = start..edges.len();
-                edges.extend(front.iter().filter_map(|&j| Some((j, *rows[k].get(&j)?))));
+                edges.extend(front.iter().filter_map(|&j| Some((j, slot(k, j)?))));
                 let upper = lower.end..edges.len();
                 let first = targets.len();
                 for &(i, _) in &edges[lower.clone()] {
                     for &(j, _) in &edges[upper.clone()] {
-                        targets.push(*rows[i].entry(j).or_insert_with(|| {
-                            slots += 1;
-                            slots - 1
+                        targets.push(input(i, j).unwrap_or_else(|| {
+                            *fill[i].entry(j).or_insert_with(|| {
+                                slots += 1;
+                                slots - 1
+                            })
                         }));
                     }
                 }
                 pivots.push(Pivot {
                     row: k,
-                    diagonal: rows[k][&k],
+                    diagonal: input(k, k)?,
                     lower,
                     upper,
                     targets: first,
@@ -246,6 +251,7 @@ impl Plan {
                     pivots: start_pivot..pivots.len(),
                     factors: 0..0,
                     updates: targets.len() - pivots[start_pivot].targets,
+                    forward: Vec::new(),
                     separator_targets: Vec::new(),
                 });
                 start_pivot = pivots.len();
@@ -256,20 +262,36 @@ impl Plan {
         for (r, &i) in kept.iter().enumerate() {
             index[i] = r;
         }
-        let mut matrix = Matrix::new(kept.len());
+        // Build packed rows directly, in the same ascending column order.
+        let mut col_ptr = Vec::with_capacity(kept.len() + 1);
+        col_ptr.push(0);
+        let mut row_idx = Vec::new();
         let mut src = Vec::new();
-        for (r, &i) in kept.iter().enumerate() {
-            for (&j, &slot) in &rows[i] {
+        let mut row = Vec::new();
+        for &i in &kept {
+            row.clear();
+            row.extend(a.row_slots(i).map(|s| (a.column_at(s), original[s])));
+            if !fill[i].is_empty() {
+                row.extend(std::mem::take(&mut fill[i]));
+                row.sort_unstable_by_key(|e| e.0);
+            }
+            for &(j, slot) in &row {
                 if !eliminated[j] {
-                    matrix.add(r, index[j], 1.);
+                    row_idx.push(index[j]);
                     src.push(slot);
                 }
             }
+            col_ptr.push(src.len());
         }
-        matrix.freeze();
-        if matrix.nnz() >= a.nnz() {
+        if src.len() >= a.nnz() {
             return None;
         }
+        let pattern = CscPattern {
+            n: kept.len(),
+            col_ptr,
+            row_idx,
+        };
+        let matrix = Matrix::from_transposed_csc(pattern, vec![1.; src.len()], true);
         let symbolic = ReducedPlan::analyze(&matrix).ok()?;
         let mut sources = vec![0; matrix.nnz()];
         for (&s, slot) in symbolic.slots().1.iter().zip(src) {
@@ -307,6 +329,9 @@ impl Plan {
                 for &(i, l) in &edges[p.lower.clone()] {
                     if i >= count {
                         transfers[i - count].push((k, l));
+                    } else {
+                        let start = chunk.pivots.start;
+                        chunk.forward.push((k - start, i - start, l - first));
                     }
                 }
             }
@@ -323,7 +348,7 @@ impl Plan {
             }
         }
         for chunk in &mut chunks {
-            for p in &pivots[chunk.pivots.clone()] {
+            for p in &mut pivots[chunk.pivots.clone()] {
                 let mut t = p.targets;
                 for &(_, l) in &edges[p.lower.clone()] {
                     for &(_, u) in &edges[p.upper.clone()] {
@@ -336,6 +361,10 @@ impl Plan {
                         targets[t] = packed[slot];
                         t += 1;
                     }
+                }
+                // Separator-only products need no local outer product.
+                if targets[p.targets..t].iter().all(|&s| s == usize::MAX) {
+                    p.targets = usize::MAX;
                 }
             }
             chunk.separator_targets.sort_unstable();
@@ -485,10 +514,14 @@ impl State {
         let lanes = workers_for(workers, work, FACTOR_WORK);
         parallel_jobs(jobs, lanes, |(chunk, x, scale, forward)| {
             let base = chunk.factors.start;
-            for (j, &s) in plan.inputs[chunk.factors.clone()].iter().enumerate() {
-                x[j] = values.get(s).copied().unwrap_or(0.);
+            let inputs = &plan.inputs[chunk.factors.clone()];
+            for ((v, bound), &s) in x.iter_mut().zip(scale.iter_mut()).zip(inputs) {
+                *v = values.get(s).copied().unwrap_or(0.);
+                if !v.is_finite() {
+                    return Err(error("nonfinite block Schur operand"));
+                }
                 if CHECK {
-                    scale[j] = x[j].abs().max(cancelled.get(s).copied().unwrap_or(0.));
+                    *bound = v.abs().max(cancelled.get(s).copied().unwrap_or(0.));
                 }
             }
             for p in &plan.pivots[chunk.pivots.clone()] {
@@ -506,17 +539,22 @@ impl State {
                     if d.abs() < 0.1 * x[l].abs() {
                         return Err(error("block Schur requires pivoting"));
                     }
-                    x[l] /= d;
+                    let multiplier = x[l] / d;
+                    x[l] = multiplier;
                     if CHECK {
                         scale[l] /= d.abs();
                     }
+                    if t == usize::MAX {
+                        continue;
+                    }
+                    let bound = if CHECK { scale[l] } else { 0. };
                     for &(_, u) in &plan.edges[p.upper.clone()] {
                         let s = plan.targets[t];
                         t += 1;
                         if s != usize::MAX {
-                            x[s - base] -= x[l] * x[u - base];
+                            x[s - base] -= multiplier * x[u - base];
                             if CHECK {
-                                scale[s - base] += scale[l] * scale[u - base];
+                                scale[s - base] += bound * scale[u - base];
                             }
                         }
                     }
@@ -581,8 +619,14 @@ impl State {
         workers: usize,
     ) -> Result<()> {
         *self.cancellation_warning.get_mut() = false;
+        let count = self.deferred.count();
+        if count == 0 {
+            self.chunk_dirty.clear();
+            self.separator_dirty.clear();
+            return Ok(());
+        }
         let mut pending = std::mem::take(&mut self.deferred);
-        let changed = (pending.count() != plan.destinations.len()).then_some(&pending);
+        let changed = (count != plan.destinations.len()).then_some(&pending);
         let result = self.factor::<true>(plan, values, cancelled, workers, changed, None);
         if result.is_ok() {
             pending.clear();
@@ -795,8 +839,8 @@ impl State {
             |i| {
                 let mut residual = system.rhs[i];
                 let mut scale = residual.abs();
-                for s in a.row_slots(i) {
-                    let term = system.values[slots[s]] * self.value(plan, a.column_at(s));
+                for (&s, &(j, _)) in slots[a.row_slots(i)].iter().zip(a.row(i)) {
+                    let term = system.values[s] * self.value(plan, j);
                     residual -= term;
                     scale += term.abs();
                 }
