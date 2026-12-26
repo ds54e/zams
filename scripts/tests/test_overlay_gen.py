@@ -15,11 +15,14 @@ class OverlayGen(unittest.TestCase):
         self.script = root / "scripts/dev/overlay_gen.py"
         self.script.parent.mkdir(parents=True)
         shutil.copyfile(Path(__file__).resolve().parents[1] / "dev/overlay_gen.py", self.script)
-        for short in ("detmath", "osdi", "vams", "solve", "cli"):
+        self.workspace = root / "Cargo.toml"
+        self.workspace.write_text('[workspace]\nmembers = ["crates/zams-cli", "crates/zams-api"]\n')
+        for short in ("cli", "api"):
             crate = root / "crates" / f"zams-{short}"
             (crate / "tests").mkdir(parents=True)
             (crate / "Cargo.toml").write_text(f'[package]\nname = "{crate.name}"\n')
         self.tests = root / "crates/zams-cli/tests"
+        self.api = root / "crates/zams-api"
         self.cargo = self.tests.parent / "Cargo.toml"
         self.overlay = self.tests / "overlay/mono_cli_a.rs"
 
@@ -28,7 +31,23 @@ class OverlayGen(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(result.returncode == 0, success, result.stderr)
+        if not success:
+            self.assertNotIn("t0.sh", result.stdout)
         return result.stdout
+
+    def assert_partition(self, files, folded):
+        for name, code in files.items():
+            path = self.tests / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(code)
+        output = self.run_gen("--generate")
+        modules = [line for line in self.overlay.read_text().splitlines() if line.startswith("mod ")]
+        self.assertEqual(modules, [f"mod {name};" for name in sorted(folded)])
+        expected = {p.stem for p in self.tests.glob("*.rs")} - set(folded)
+        expected.update(p.parent.name for p in self.tests.glob("*/main.rs"))
+        expected.add("mono_cli_a")
+        self.assertCountEqual(output.splitlines()[-1].split(" --test ")[1:], expected)
+        self.assertEqual(output, self.run_gen("--check"))
 
     def test_partition(self):
         files = {
@@ -64,18 +83,112 @@ class OverlayGen(unittest.TestCase):
             "model_b.rs": '#[path = "support/model.rs"] mod model;',
             "support/model.rs": 'Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}-lib-{}", pkg, pid));',
         }
-        for name, code in files.items():
-            path = self.tests / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(code)
-        output = self.run_gen("--generate")
-        modules = [line for line in self.overlay.read_text().splitlines() if line.startswith("mod ")]
-        self.assertEqual(modules, ["mod other;", "mod portable;"])
-        expected = {p.stem for p in self.tests.glob("*.rs")} - {"other", "portable"}
-        expected.update(("mono_cli_a", "directory"))
-        self.assertCountEqual(output.splitlines()[-1].split(" --test ")[1:], expected)
+        self.assert_partition(files, ["other", "portable"])
         self.assertIn("test = false", self.cargo.read_text())
         self.assertFalse((self.overlay.parent / "main.rs").exists())
+
+    def test_current_exe_anywhere_in_source_closure(self):
+        self.assert_partition({
+            "safe.rs": 'Command::new("other").arg("--exact");',
+            "split.rs": 'let exe = current_exe()?; Command::new(exe).args(["--exact", "f"]);',
+            "variable.rs": 'Command::new(env::current_exe()?).args(["--exact", NAME]);',
+            "indirect.rs": '#[path = "support/process.rs"] mod process;',
+            "support/process.rs": 'include!("launch.rs");',
+            "support/launch.rs": "use std::env::current_exe as executable;",
+            "raw_ident.rs": '#[path = "support/launch.rs"] mod r#type;',
+            "embedded.rs": 'const RUNNER: &str = r#"std::env::current_exe()?"#;',
+        }, ["safe"])
+
+    def test_process_global_state_and_timing(self):
+        self.assert_partition({
+            "safe.rs": 'Command::new("child").env("X", "Y").current_dir("dir");',
+            "set.rs": 'unsafe { std::env::set_var("X", "Y"); }',
+            "remove.rs": 'env::remove_var("X");',
+            "chdir.rs": 'std::env::set_current_dir("dir")?;',
+            "panic.rs": "mod support;",
+            "support/mod.rs": "use std::panic::set_hook as install;",
+            "suite_l3_speed.rs": "#[test] fn measure() {}",
+        }, ["safe"])
+
+    def test_unresolved_scratch(self):
+        self.assert_partition({
+            "literal.rs": 'env::temp_dir().join("unique");',
+            "template.rs": 'env::temp_dir().join(format!("case-{id}"));',
+            "target.rs": 'Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("job-{}", id()));',
+            "thread.rs": "handle.join().unwrap();",
+            "saved.rs": 'let dir = env::temp_dir(); dir.join("child");',
+            "fixed.rs": 'Path::new("/tmp/fixed");',
+            "dynamic.rs": 'env::temp_dir().join(name);',
+            "indirect.rs": 'root.join(&name);',
+            "computed.rs": 'root.join("prefix".to_owned() + suffix);',
+            "transformed.rs": 'env::temp_dir().join(format!("fixed-{n}").replace("fixed", name));',
+            "no_prefix.rs": 'env::temp_dir().join(format!("{name}"));',
+            "formatted.rs": 'env::temp_dir().join(format!("case-{id:08x}"));',
+            "cargo.rs": 'Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("id-{:?}", id));',
+            "indirect_cargo.rs": 'let base = option_env!("CARGO_TARGET_TMPDIR").map(PathBuf::from);',
+            "helper.rs": '#[path = "support/scratch.rs"] mod scratch;',
+            "support/scratch.rs": 'test_dir::create(prefix);',
+        }, ["literal", "template", "target", "thread"])
+
+    def test_invalid_module_names_and_missing_children(self):
+        self.assert_partition({
+            "_ok2.rs": "",
+            "bad-name.rs": "",
+            "2bad.rs": "",
+            "match.rs": "",
+            "gen.rs": "",
+            "_.rs": "",
+            "missing.rs": "#[cfg(windows)] mod windows;",
+            "explicit.rs": '#[path = "missing/file.rs"] mod detail;',
+            "include_missing.rs": 'include!("missing/support.rs");',
+            "include_dynamic.rs": 'include!(env!("GENERATED"));',
+        }, ["_ok2"])
+
+    def test_workspace_discovery(self):
+        (self.api / "tests/new.rs").touch()
+        extra = self.api.parent / "zams-extra"
+        (extra / "tests").mkdir(parents=True)
+        (extra / "Cargo.toml").write_text('[package]\nname = "zams-extra"\n')
+        (extra / "tests/added.rs").touch()
+        self.assertEqual(self.run_gen("--generate").splitlines()[-1], "t0.sh --test mono_api_a")
+        self.workspace.write_text('[workspace]\nmembers = ["crates/*"]\nexclude = ["crates/zams-cli"]\n')
+        (self.tests / "excluded.rs").touch()
+        output = self.run_gen("--generate")
+        self.assertEqual(output.splitlines()[-1], "t0.sh --test mono_api_a --test mono_extra_a")
+        self.assertEqual(output, self.run_gen("--check"))
+
+    def test_validate_late_member_before_writing(self):
+        (self.tests / "one.rs").touch()
+        original = self.cargo.read_bytes()
+        stray = self.api / "tests/overlay/unexpected.rs"
+        stray.parent.mkdir()
+        stray.touch()
+        self.run_gen("--generate", success=False)
+        self.assertEqual(self.cargo.read_bytes(), original)
+        self.assertFalse(self.overlay.parent.exists())
+
+        stray.unlink()
+        with (self.api / "Cargo.toml").open("a") as out:
+            out.write("# BEGIN generated by scripts/dev/overlay_gen.py\n")
+        self.run_gen("--generate", success=False)
+        self.assertEqual(self.cargo.read_bytes(), original)
+        self.assertFalse(self.overlay.parent.exists())
+
+    def test_retire_last_folded_target(self):
+        original = self.cargo.read_bytes()
+        source = self.tests / "one.rs"
+        source.touch()
+        self.run_gen("--generate")
+        source.write_text("env::current_exe()?;")
+        self.run_gen("--check", success=False)
+        self.assertTrue(self.overlay.exists())
+        self.run_gen("--generate")
+        self.assertEqual(self.cargo.read_bytes(), original)
+        self.assertFalse(self.overlay.exists())
+        self.assertEqual(self.run_gen("--check").splitlines()[-1], "t0.sh --test one")
+        self.overlay.write_text("// handwritten")
+        self.run_gen("--generate", success=False)
+        self.assertEqual(self.overlay.read_text(), "// handwritten")
 
     def test_drift_and_regeneration(self):
         (self.tests / "one.rs").touch()
