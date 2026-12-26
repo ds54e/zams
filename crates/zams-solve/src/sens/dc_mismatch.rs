@@ -1,5 +1,5 @@
 //! First-order DC output mismatch in physical parameter and draw-site coordinates.
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap};
 
 use super::{voltage, Backend, Circuit, Device, Pair, ParameterStencil, Partials};
 use crate::{adjoint::ScopedParam, error, linear::two_sum, Result};
@@ -71,7 +71,7 @@ pub struct DcMismatch {
     pub output: f64,
     /// Total output variance in squared output units.
     pub variance: f64,
-    /// Same order as the requested axes and the rows of the correlation matrix.
+    /// Request order, also the tie order for stable ranking by contribution magnitude.
     pub axes: Vec<DcMismatchContribution>,
 }
 
@@ -159,33 +159,32 @@ impl DcMismatchProjection {
             .map(|r| factor_correlation(r, draws.len()))
             .transpose()?;
         evaluate().and_then(|(output, parameters)| {
-            let s: Vec<_> = draws
+            let mut factors: Vec<_> = draws
                 .iter()
                 .map(|col| {
-                    compensated_sum(
+                    let sensitivity = compensated_sum(
                         col.as_ref()
                             .iter()
                             .map(|&(i, a)| a * parameters[i].derivative),
-                    )
+                    );
+                    DcMismatchFactor {
+                        sensitivity,
+                        contribution: sensitivity * sensitivity,
+                    }
                 })
                 .collect();
-            let variance = factor.as_ref().map_or_else(
-                || s.iter().map(|v| v * v).sum(),
-                |factor| factor.variance(&s),
-            );
-            let mut factors = Vec::with_capacity(s.len());
-            for (k, &sensitivity) in s.iter().enumerate() {
-                let rs = correlation.map_or(sensitivity, |r| {
-                    compensated_sum(r[k].iter().zip(&s).map(|(rho, s)| rho * s))
-                });
-                let contribution = sensitivity * rs;
-                if !contribution.is_finite() {
-                    return Err(error("non-finite mismatch contribution"));
+            let variance = if let Some((r, factor)) = correlation.zip(factor) {
+                let s: Vec<_> = factors.iter().map(|f| f.sensitivity).collect();
+                for (f, row) in factors.iter_mut().zip(r) {
+                    let rs = compensated_sum(row.iter().zip(&s).map(|(rho, s)| rho * s));
+                    f.contribution = f.sensitivity * rs;
                 }
-                factors.push(DcMismatchFactor {
-                    sensitivity,
-                    contribution,
-                });
+                factor.variance(&s)
+            } else {
+                factors.iter().map(|f| f.contribution).sum()
+            };
+            if factors.iter().any(|f| !f.contribution.is_finite()) {
+                return Err(error("non-finite mismatch contribution"));
             }
             if !output.is_finite() || !variance.is_finite() {
                 return Err(error("non-finite mismatch result"));
@@ -200,6 +199,8 @@ impl DcMismatchProjection {
     }
 }
 
+type PrimitivePoints = HashMap<String, Option<DcMismatchDerivative>>;
+
 impl Circuit {
     fn mismatch_derivatives(
         &self,
@@ -207,25 +208,46 @@ impl Circuit {
         bias: &[f64],
         lambda: &[f64],
     ) -> Result<Vec<DcMismatchDerivative>> {
-        let names: HashSet<_> = parameters
+        let mut names: PrimitivePoints = parameters
             .iter()
             .filter_map(|p| match p {
-                DcMismatchParameter::Primitive(name) => Some(name.to_ascii_lowercase()),
+                DcMismatchParameter::Primitive(name) => Some((name.to_ascii_lowercase(), None)),
                 _ => None,
             })
             .collect();
-        let primitives = self.mismatch_primitives(&names, bias, lambda)?;
+        self.mismatch_primitives(&mut names, bias, lambda)?;
+        let mut osdi = HashMap::new();
+        let mut parts = Partials::default();
+        let mut key = String::new();
         parameters
             .iter()
             .map(|p| {
                 let point = match p {
                     DcMismatchParameter::Primitive(name) => {
-                        *primitives.get(&name.to_ascii_lowercase()).ok_or_else(|| {
+                        key.clone_from(name);
+                        key.make_ascii_lowercase();
+                        names[&key].ok_or_else(|| {
                             error(format!("unknown or unsupported DC mismatch axis {name}"))
                         })?
                     }
                     DcMismatchParameter::Osdi(p) => {
-                        self.mismatch_osdi_derivative(p, bias, lambda)?
+                        // Repeated coordinates share a stencil only at this bias and step.
+                        let model = p.scope == zams_osdi::ParamScope::Model;
+                        match osdi.entry((p.instance, model, &p.name, p.step.to_bits())) {
+                            Entry::Occupied(e) => *e.get(),
+                            Entry::Vacant(e) => {
+                                let stencil = self.mismatch_stencil(p)?;
+                                let nominal = stencil.value;
+                                parts.labels.clear();
+                                parts.stamps.clear();
+                                self.osdi_partials(p.instance, [stencil], bias, false, &mut parts)?;
+                                parts.route_rows(self);
+                                *e.insert(DcMismatchDerivative {
+                                    nominal,
+                                    derivative: parts.dc_derivatives(lambda)?[0],
+                                })
+                            }
+                        }
                     }
                 };
                 if !point.nominal.is_finite() || !point.derivative.is_finite() {
@@ -234,23 +256,6 @@ impl Circuit {
                 Ok(point)
             })
             .collect()
-    }
-
-    fn mismatch_osdi_derivative(
-        &self,
-        p: &ScopedParam,
-        bias: &[f64],
-        lambda: &[f64],
-    ) -> Result<DcMismatchDerivative> {
-        let stencil = self.mismatch_stencil(p)?;
-        let nominal = stencil.value;
-        let mut parts = Partials::default();
-        self.osdi_partials(p.instance, [stencil], bias, false, &mut parts)?;
-        parts.route_rows(self);
-        Ok(DcMismatchDerivative {
-            nominal,
-            derivative: parts.dc_derivatives(lambda)?[0],
-        })
     }
 
     pub(in crate::circuit) fn mismatch_stencil<const EXTRAPOLATE: bool>(
@@ -280,68 +285,114 @@ impl Circuit {
 
     fn mismatch_primitives(
         &self,
-        names: &HashSet<String>,
+        names: &mut PrimitivePoints,
         bias: &[f64],
         lambda: &[f64],
-    ) -> Result<HashMap<String, DcMismatchDerivative>> {
-        let mut points = HashMap::new();
+    ) -> Result<()> {
         if names.is_empty() {
-            return Ok(points);
+            return Ok(());
         }
-        let mut record = |name: String, point| -> Result<()> {
-            if names.contains(&name) && points.insert(name.clone(), point).is_some() {
-                return Err(error(format!("ambiguous DC mismatch axis {name}")));
-            }
-            Ok(())
-        };
 
         // Use the same stamps (including temperature scaling and residual-row
         // routing) as dc_sensitivity. Only selected built-in devices participate.
+        let mut key = String::new();
+        let mut process = Partials::default();
+        let mut stamp = crate::LocalStamp::default();
         let devices = self.core.sens_devices.iter().filter(|(name, dev)| {
-            let name = name.to_ascii_lowercase();
+            key.clone_from(name);
+            key.make_ascii_lowercase();
+            let mut wants = |suffix: &str| {
+                key.truncate(name.len());
+                key.push_str(suffix);
+                names.contains_key(&key)
+            };
             match dev {
-                Device::Resistor(..) | Device::DiodeSeries(..) | Device::Gain { .. } => {
-                    names.contains(&name)
+                Device::Resistor(..)
+                | Device::DiodeSeries(..)
+                | Device::Gain { .. }
+                | Device::Inductor(_) => names.contains_key(&key),
+                Device::Mos1(m, gate, _) => {
+                    if wants(".w") || wants(".l") || wants(".tox") {
+                        return true;
+                    }
+                    // Pelgrom process axes need only the requested residuals. Cox
+                    // affects charge derivatives, never process_stamp's DC rows.
+                    let sign = if m.kind == crate::MosType::Nmos {
+                        1.
+                    } else {
+                        -1.
+                    };
+                    for (axis, nominal) in
+                        [("vth0", sign * m.vth), ("kp", m.kp), ("lambda", m.lambda)]
+                    {
+                        key.truncate(name.len());
+                        key.push('.');
+                        key.push_str(axis);
+                        if !names.contains_key(&key) {
+                            continue;
+                        }
+                        let j = process.label(&key, nominal);
+                        let x = m.terminals.map(|node| voltage(bias, node));
+                        if axis == "vth0" && m.cox != 0. {
+                            let mut dc = (**m).clone();
+                            dc.cox = 0.;
+                            dc.process_stamp(&x, axis, &mut stamp);
+                        } else {
+                            m.process_stamp(&x, axis, &mut stamp);
+                        }
+                        process.device_stamp(j, &m.terminals, &stamp, false);
+                        if let Some(gate) = gate.as_ref().filter(|_| axis == "vth0") {
+                            gate.partial("vto", bias, &mut stamp);
+                            process.device_stamp(j, &gate.nodes, &stamp, false);
+                        }
+                    }
+                    false
                 }
-                Device::Inductor(_) => names.contains(&name),
-                Device::Mos1(..) => ["w", "l", "kp", "lambda", "vth0", "tox"]
-                    .iter()
-                    .any(|axis| names.contains(&format!("{name}.{axis}"))),
-                Device::Switch(_) => {
-                    names.contains(&format!("{name}.ron"))
-                        || names.contains(&format!("{name}.roff"))
-                }
-                Device::Diode { .. } => {
-                    names.contains(&format!("{name}.is")) || names.contains(&format!("{name}.vt"))
-                }
+                Device::Switch(_) => wants(".ron") || wants(".roff"),
+                Device::Diode { .. } => wants(".is") || wants(".vt"),
                 _ => false,
             }
         });
         let mut parts = self.collect_partials(bias, false, devices)?;
-        if names.iter().any(|name| self.thermal_axis(name).is_some()) {
+        process.route_rows(self);
+        if names.keys().any(|name| self.thermal_axis(name).is_some()) {
             self.thermal_partials(bias, &mut parts)?;
         }
-        for ((name, nominal), derivative) in parts.labels.iter().zip(parts.dc_derivatives(lambda)?)
-        {
-            record(
-                name.to_ascii_lowercase(),
-                DcMismatchDerivative {
-                    nominal: *nominal,
-                    derivative,
-                },
-            )?;
+        let record = |names: &mut PrimitivePoints, name: &str, point| -> Result<()> {
+            if names
+                .get_mut(name)
+                .is_some_and(|v| v.replace(point).is_some())
+            {
+                return Err(error(format!("ambiguous DC mismatch axis {name}")));
+            }
+            Ok(())
+        };
+        for mut parts in [parts, process] {
+            let derivatives = parts.dc_derivatives(lambda)?;
+            for ((name, nominal), derivative) in parts.labels.iter_mut().zip(derivatives) {
+                name.make_ascii_lowercase();
+                record(
+                    names,
+                    name,
+                    DcMismatchDerivative {
+                        nominal: *nominal,
+                        derivative,
+                    },
+                )?;
+            }
         }
 
         // The stored current-source row pair already includes its injection sign.
         for (name, source) in &self.core.named_sources {
-            let dc = format!("{name}.dc");
-            if !names.contains(name) && !names.contains(&dc) {
+            key.clone_from(name);
+            key.push_str(".dc");
+            if !names.contains_key(name) && !names.contains_key(&key) {
                 continue;
             }
             let (p, n, _) = self.core.sources[source.index];
             let Some(nominal) = self.core.dc_bias(source.index) else {
                 return Err(error(format!(
-                    "unsupported DC mismatch axis {dc} for time-varying source"
+                    "unsupported DC mismatch axis {key} for time-varying source"
                 )));
             };
             let derivative =
@@ -350,10 +401,10 @@ impl Circuit {
                 nominal,
                 derivative,
             };
-            record(name.clone(), point)?;
-            record(dc, point)?;
+            record(names, name, point)?;
+            record(names, &key, point)?;
         }
-        Ok(points)
+        Ok(())
     }
 }
 
@@ -525,12 +576,19 @@ pub(super) fn factor_correlation(r: &[Vec<f64>], n: usize) -> Result<Correlation
                 break;
             }
         }
-        permutation.swap(k, p);
-        a.swap(k, p);
-        for row in &mut a {
-            row.swap(k, p);
+        if p != k {
+            permutation.swap(k, p);
+            a.swap(k, p);
+            for row in &mut a {
+                row.swap(k, p);
+            }
         }
         for i in k + 1..n {
+            // Disconnected blocks have an exactly zero multiplier. Keep the
+            // pivot order and every nonzero low word, even for near-null modes.
+            if a[i][k].hi == 0. && a[i][k].lo == 0. {
+                continue;
+            }
             let scale = a[i][k].divided_by(pivot);
             for j in k + 1..=i {
                 let updated = a[i][j].minus_product(scale, a[j][k]);
@@ -597,6 +655,18 @@ mod tests {
         let result = explicit.dc_mismatch(output, &axis, None, &Backend::Sparse)?;
         assert_eq!(result.axes[0].nominal, 2.);
         assert!((result.axes[0].derivative + 400.).abs() < 1e-9);
+        let mut repeated = [axis[0].clone(), axis[0].clone()];
+        repeated[1].sigma = 0.;
+        let both = explicit.dc_mismatch(output, &repeated, None, &Backend::Sparse)?;
+        assert_eq!(both.variance.to_bits(), result.variance.to_bits());
+        assert_eq!(
+            both.axes[1].derivative.to_bits(),
+            result.axes[0].derivative.to_bits()
+        );
+        repeated[1].parameter.step = 0.;
+        assert!(explicit
+            .dc_mismatch(output, &repeated, None, &Backend::Sparse)
+            .is_err());
         // Explicit width changes only charge. DC accepts it, AC must compare jq.
         explicit.dc_sensitivity(output, &Backend::Sparse)?;
         let err = explicit
