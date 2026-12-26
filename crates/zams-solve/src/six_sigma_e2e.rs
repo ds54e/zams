@@ -16,7 +16,9 @@
 use crate::adjoint::danskin_mpp::{
     evaluate_with_grad_and_culprits, Culprit, LimitState, MppConfig, MppRegime, MppReport,
 };
-use crate::adjoint::{CrossingDirection, Measurement, TransientObjective, TransientParameter};
+use crate::adjoint::{
+    normal_tail, CrossingDirection, Measurement, TransientObjective, TransientParameter,
+};
 use crate::checkpoint_sens::checkpointed_objective_sensitivity;
 use crate::high_sigma::{
     estimate_multi_spec_union_failure, MixtureIsConfig, MixtureIsReport, Proposal,
@@ -118,11 +120,14 @@ pub enum SixSigmaRegime {
 #[derive(Clone, Debug)]
 pub struct SixSigmaReport {
     /// Includes the design ranking, Clarke generators and curvature diagnostics.
-    /// On fallback the single-mode FORM tail does not represent the union.
+    /// FORM and SORM describe the closest mode even for a smooth window.
+    /// Use `importance.p_union` for the failure probability of the whole spec.
     pub mpp: MppReport,
     /// Squared direction cosines of the closest shift, sorted by decreasing
     /// contribution with ties broken by draw index.
     pub variation_culprits: Vec<Culprit>,
+    /// Non-nominal IS centers in standard normal coordinates, ordered by beta.
+    pub proposal_centers: Vec<Vec<f64>>,
     /// Unnormalized mean of likelihood ratio times failure indicator.
     pub importance: MixtureIsReport,
     /// Empirical standard error of that mean, for comparison with FORM/SORM.
@@ -394,6 +399,16 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
         p: &[f64],
         schedule: Option<CheckpointSchedule>,
     ) -> Result<LimitState> {
+        self.evaluate_spec(self.spec, u, p, schedule)
+    }
+
+    fn evaluate_spec(
+        &self,
+        spec: Spec,
+        u: &[f64],
+        p: &[f64],
+        schedule: Option<CheckpointSchedule>,
+    ) -> Result<LimitState> {
         if u.len() != self.draws || p.len() != self.design.len() {
             return Err(error("incorrect SPICE draw or design dimension"));
         }
@@ -430,7 +445,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
             },
         )?;
         let (value, columns) = self.measure(circuit, schedule)?;
-        let (g, sign) = self.spec.margin(value)?;
+        let (g, sign) = spec.margin(value)?;
         let mut state = LimitState {
             g,
             grad_u: Vec::new(),
@@ -540,15 +555,67 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
 
     /// Re-solve the nearest point without spending the sampling budget.
     pub fn solve_mpp(&self, p: &[f64], config: &SixSigmaConfig) -> Result<MppReport> {
+        self.solve_spec(self.spec, p, config)
+    }
+
+    fn solve_spec(&self, spec: Spec, p: &[f64], config: &SixSigmaConfig) -> Result<MppReport> {
         let schedule = CheckpointSchedule::single_sweep(config.checkpoints)?;
         evaluate_with_grad_and_culprits(p, self.draws, &config.search, |u, p| {
-            self.evaluate(u, p, Some(schedule))
+            self.evaluate_spec(spec, u, p, Some(schedule))
         })
     }
 
+    fn proposal(
+        &self,
+        p: &[f64],
+        config: &SixSigmaConfig,
+        mpp: &MppReport,
+    ) -> Result<(Proposal, Vec<f64>)> {
+        const BETA_BAND: f64 = 2.;
+        // All starts can favor the same branch of the window margin. Search
+        // each edge directly, widening the mode cutoff only for sampling.
+        let mut edges = Vec::new();
+        if let Spec::Window { lower, upper } = self.spec {
+            let mut sampling = config.clone();
+            sampling.search.delta_beta_tol = BETA_BAND;
+            for bound in [Spec::Lower(lower), Spec::Upper(upper)] {
+                edges.push(self.solve_spec(bound, p, &sampling)?);
+            }
+        }
+
+        let mut shifts = Vec::new();
+        for report in std::iter::once(mpp).chain(&edges) {
+            shifts.push((report.beta, &report.u_star));
+            for mode in &report.subgradient_bundle {
+                shifts.push((mode.beta, &mode.u_star));
+            }
+        }
+        shifts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let cutoff = shifts[0].0 + BETA_BAND;
+        let mut proposal = Proposal::new(config.seed, self.draws);
+        let mut weights = vec![0.];
+        for (beta, u) in shifts {
+            if beta > cutoff {
+                break;
+            }
+            // Merge repeated convergence across searches as in danskin_mpp.
+            if proposal.centers.iter().any(|v| {
+                u.iter().zip(v).fold(0_f64, |r, (x, y)| r.hypot(x - y))
+                    <= 64. * config.search.tolerance
+            }) {
+                continue;
+            }
+            proposal.centers.push(u.clone());
+            weights.push(normal_tail(beta));
+        }
+        weights[0] = weights.iter().sum::<f64>() / 7.;
+        Ok((proposal, weights))
+    }
+
     /// Search from the nominal and signed axis starts, then cross-check the
-    /// local tails against a fresh defensive sample. All active shifts receive
-    /// equal weight. The nominal mass is exactly 1/8, so p/q is bounded by 8.
+    /// local tails against a fresh defensive sample. Window shifts within two
+    /// sigma of the closest mode share 7/8 in proportion to their FORM tails.
+    /// The nominal mass is 1/8, so p/q is bounded by 8.
     pub fn analyze(&self, p: &[f64], config: &SixSigmaConfig) -> Result<SixSigmaReport> {
         let mpp = self.solve_mpp(p, config)?;
         let mut variation_culprits: Vec<_> = mpp
@@ -566,19 +633,8 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
                 .then_with(|| a.parameter_index.cmp(&b.parameter_index))
         });
 
-        let mut proposal = Proposal::new(config.seed, self.draws);
-        if mpp.subgradient_bundle.is_empty() {
-            proposal.centers.push(mpp.u_star.clone());
-        } else {
-            proposal.centers.extend(
-                mpp.subgradient_bundle
-                    .iter()
-                    .map(|mode| mode.u_star.clone()),
-            );
-        }
+        let (proposal, weights) = self.proposal(p, config, &mpp)?;
         let count = proposal.centers.len();
-        let mut weights = vec![7.; count + 1];
-        weights[0] = count as f64;
         let n = config.samples as f64;
         let sampling = MixtureIsConfig {
             samples: config.samples,
@@ -609,6 +665,7 @@ impl<'a> SixSigmaDesignAnalyzer<'a> {
         Ok(SixSigmaReport {
             mpp,
             variation_culprits,
+            proposal_centers: proposal.centers,
             importance,
             standard_error,
         })
@@ -674,6 +731,112 @@ D1 out 0 clamp
         assert!(report.standard_error > 0. && report.standard_error < 0.1 * sample.p_union);
         assert!((sample.p_union - sorm).abs() < 4. * report.standard_error);
         assert!((sample.beta_union - mpp.beta).abs() < 0.1);
+    }
+
+    // V(out) = (1 + 0.1 u) / 2.
+    const DIVIDER: &str = ".param supply=1
+Vin in 0 {supply}
+R1 in out 1k
+R2 out 0 1k
+.op
+.end";
+
+    fn divider(spec: Spec) -> Result<SixSigmaDesignAnalyzer<'static>> {
+        SixSigmaDesignAnalyzer::new(
+            DIVIDER,
+            &[("supply", Normal(0.1))],
+            &["supply"],
+            Objective::Dc("out"),
+            spec,
+        )
+    }
+
+    #[test]
+    fn dc_divider_matches_exact_six_sigma_tail() -> Result<()> {
+        let analyzer = divider(Spec::Upper(0.8))?;
+        let report = analyzer.analyze(analyzer.nominal_design(), &config(1, 2048))?;
+        let exact = 9.865_876_450_376_98e-10; // Phi(-6)
+        assert!((report.mpp.beta - 6.).abs() < 1e-10);
+        assert!((report.mpp.pf_form / exact - 1.).abs() < 1e-10);
+        assert_eq!(report.mpp.pf_sorm_breitung, Some(report.mpp.pf_form));
+        check_sampling(&report);
+        Ok(())
+    }
+
+    #[test]
+    fn asymmetric_window_samples_both_tails_with_one_smooth_mpp() -> Result<()> {
+        let analyzer = divider(Spec::Window {
+            lower: 0.35,
+            upper: 0.655,
+        })?;
+        let report = analyzer.analyze(analyzer.nominal_design(), &config(4, 4096))?;
+        assert_eq!(report.regime(), SixSigmaRegime::Smooth);
+        assert!(report.mpp.subgradient_bundle.is_empty());
+        assert!((report.mpp.beta - 3.).abs() < 1e-10);
+        assert!((report.mpp.grad_beta_wrt_p.unwrap()[0] - 10.).abs() < 1e-10);
+        assert_eq!(report.proposal_centers.len(), 2);
+        assert!((report.proposal_centers[0][0] + 3.).abs() < 1e-10);
+        assert!((report.proposal_centers[1][0] - 3.1).abs() < 1e-10);
+        let exact = normal_tail(3.) + normal_tail(3.1);
+        let sample = report.importance;
+        eprintln!(
+            "asymmetric window exact={exact:.6e} IS={:.6e} SE={:.3e} ESS={:.1} failure ESS={:.1}",
+            sample.p_union, report.standard_error, sample.ess, sample.failure_ess,
+        );
+        assert!(sample.ess > 400. && sample.failure_ess > 400.);
+        assert!((sample.p_union - exact).abs() < 4. * report.standard_error);
+        Ok(())
+    }
+
+    #[test]
+    fn window_proposal_respects_beta_band_and_defensive_weight() -> Result<()> {
+        let mut cfg = config(1, 0);
+        // All window starts favor the upper edge at +3. Search the lower
+        // edge independently, just inside (-4.9) and outside (-5.1) the band.
+        cfg.search.start_radius = 0.01;
+        let proposal = |lower| {
+            let analyzer = divider(Spec::Window { lower, upper: 0.65 })?;
+            let p = analyzer.nominal_design();
+            analyzer.proposal(p, &cfg, &analyzer.solve_mpp(p, &cfg)?)
+        };
+        let (inside, weights) = proposal(0.255)?;
+        assert_eq!(inside.centers.len(), 2);
+        assert!((weights[0] / weights.iter().sum::<f64>() - 0.125).abs() < 1e-14);
+        let tail_ratio = normal_tail(4.9) / normal_tail(3.);
+        assert!((weights[2] / weights[1] / tail_ratio - 1.).abs() < 1e-10);
+        let (outside, _) = proposal(0.245)?;
+        assert_eq!(outside.centers.len(), 1);
+        assert!((outside.centers[0][0] - 3.).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_axes_and_invalid_windows_fail_closed() {
+        let build = |draws: &[(&str, Variation)], design: &[&str]| {
+            SixSigmaDesignAnalyzer::new(
+                DIVIDER,
+                draws,
+                design,
+                Objective::Dc("out"),
+                Spec::Upper(0.8),
+            )
+            .err()
+        };
+        let draw = ("supply", Normal(0.1));
+        assert_eq!(
+            build(&[draw], &["supply", "SUPPLY"]),
+            Some(error("duplicate design parameter SUPPLY"))
+        );
+        assert_eq!(
+            build(&[draw, ("SUPPLY", Normal(0.1))], &["supply"]),
+            Some(error("invalid or duplicate variation for SUPPLY"))
+        );
+        for lower in [0.6, 0.7] {
+            assert_eq!(
+                divider(Spec::Window { lower, upper: 0.6 }).err(),
+                Some(error("invalid specification window"))
+            );
+        }
     }
 
     #[test]
