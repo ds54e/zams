@@ -1,6 +1,9 @@
 //! In-process bindings between elaborated Verilog-AMS connectmodules and the solver.
 pub mod campaign;
 pub mod connect;
+pub mod cosim {
+    pub mod inproc;
+}
 pub mod cosim_config;
 pub mod env_compat;
 pub mod error_bars;
@@ -22,6 +25,15 @@ pub mod xwf2;
 #[cfg(test)]
 #[path = "../tests/support/test_dir.rs"]
 mod test_dir;
+
+// Crate-relative imports used by the shared V4 runner sources.
+use cosim::inproc::{
+    layout, wire, wire_v4,
+    wire_v4::{CheckpointV4, ProtocolCapabilities, PROTOCOL_V4},
+    wire_v4_batch, FrameV4, LogicVector, NortonNet, PortValue, Result,
+};
+// pdk_install re-exports the same portable_sha.rs used by runner-core.
+use pdk_install as portable_sha;
 
 pub use json_envelope::JSON_V1_PREFIX;
 

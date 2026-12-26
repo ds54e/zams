@@ -19,7 +19,7 @@ mod incremental;
 mod io;
 mod islands;
 mod jitter;
-mod layout;
+use zams_cli::cosim::inproc::layout;
 mod observe;
 mod output;
 mod pipe;
