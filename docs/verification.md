@@ -57,6 +57,7 @@ The `Exit::code()` method in `zams-cli` maps each variant to its
 
 ## Static checks
 
-Run `./scripts/check_docs.sh` to verify cross-references, anchor
-integrity, sealed document hashes and CLI help consistency. The script
-requires no external tools beyond a POSIX shell.
+Run `./scripts/check_docs.sh` with Bash, Python 3 and Git to verify links,
+anchors, sealed document hashes and CLI help consistency. Set `ZAMS_BIN`
+to the matching release executable to compare the complete help transcript
+and run the examples.

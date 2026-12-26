@@ -53,7 +53,7 @@ Check the last three lines of output.
 | `v(q)` | 0.6 V | The domain's 1 kΩ `r_off` forms a divider with the 1 kΩ pull-up. |
 | `v(pad)` | 1.0 V | The enabled `norton_net` driver supplies 1.2 V through 200 Ω to a 1 kΩ load. |
 
-In a version 2 map, use a positive finite `r_off` in ohms for the domain
+For MAP v3 or v4, use a positive finite `r_off` in ohms for the domain
 and override `rz` on pins that must float. For a Norton driver, set the
 first argument of `norton_thv` to zero to release it. Remove `--no-wave`
 to record waveforms and the event log.
@@ -122,7 +122,7 @@ Compile or simulation errors stop the run. Pin Icarus with
 `--digital-backend icarus`. On Unix, `--tick 1fs` defaults to VPI
 and selects Icarus for native Norton ports. See the
 [Xezim guide](../tools/zams-cosim-xezim/README.md) for portable mode.
-Veryl, Celox and `--digital-backend cmd` use V3 at all ticks regardless of
+Veryl, Celox and `--digital-backend cmd` use V4 at all ticks regardless of
 `--sync`. Packaged `zams-` runner names take priority on `PATH`.
 
 | Controller | Options for `zams cosim` | Executable |
@@ -161,6 +161,10 @@ assignments in the preprocessed top. The design supplies the mask values.
 All peers use [ZAMS_COSIM_RUNNER_V4](contract-v1.md#runner_v4-wire-protocol).
 Both peers verify the layout digest before Sense. Multiple decks require a
 v0.24-compatible runner with capability `0x10`.
+
+Stdio runners get 300 s for startup and port discovery. During simulation,
+complete frames, DUT output and forwarded stderr renew the 300 s idle budget.
+Protocol probes, writes and final EOF have 5 s deadlines.
 
 | Backend | Four-state logic (`0/1/X/Z`) | `wreal`/real | Norton contributions |
 | --- | --- | --- | --- |
@@ -393,34 +397,29 @@ check its version with `zams-xezim -V`. The companion archive includes
 licenses and third-party notices. Install external simulators such as
 Verilator separately.
 
-In GitHub Actions, opt in to install companion runners with the CLI.
+To install companion runners in GitHub Actions, set `cosim-runners`.
 
 ```yaml
-- uses: ds54e/zams/.github/actions/setup-zams@v0.41.0
+- uses: ds54e/zams/.github/actions/setup-zams@v0.42.0
   with:
-    version: v0.41.0
+    version: v0.42.0
     cosim-runners: 'true'
 ```
 
-The action defaults to `cosim-runners: 'false'` for CLI-only installs.
-With the option enabled, it checks both SHA-256 digests, extracts the
-executables and checks the Veryl and Celox protocols. On Linux it also
-checks `zams-xezim -V` when the archive includes Xezim.
-The optional `sha256` input pins the CLI archive. If a tag has no companion
-archive, leave the option off and build the runners from source.
+The action defaults to CLI only. With companions it checks both SHA-256
+digests, both runner protocols and `zams-xezim -V` when bundled on Linux.
+Use `sha256` to pin the CLI archive. For tags without companions, build
+the runners from source.
 
 The [release workflow](../.github/workflows/release.yml) builds the Veryl runner with
-Rust 1.100.0 and `zams-celox-cosim` with Celox `0.17.0` and Rust 1.100.1.
+Rust 1.100.0 and `zams-celox-cosim` with Celox `0.19.0` and Rust 1.100.1.
 
 ## Build from source
 
-Each tool has its own Cargo workspace and lockfile. The
-[runner core](../tools/zams-cosim-runner-core/README.md) builds automatically
-as a dependency of either runner.
-
-From the repository root on Linux, use rustup and a C toolchain. Fetch once
-while online, then build offline. The commands below use a shared output
-directory so Zams finds both runners beside its executable.
+Each runner has its own Cargo workspace and builds the shared
+[runner core](../tools/zams-cosim-runner-core/README.md). On Linux, use
+rustup and a C toolchain. Build from the repository root with a shared
+output directory so Zams finds the runners beside it.
 
 ```sh
 rustup toolchain install 1.100.0 1.100.1 --profile minimal

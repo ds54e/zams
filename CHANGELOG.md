@@ -2,6 +2,13 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## 0.42.0 (2026-12-26)
+
+- [Five SKY130 SAR ADC conversions](docs/benchmarks.md#v0420-sky130-11-bit-sar-adc) on AWS `c8a.2xlarge` at 8 threads took 55.628 s (`ax`, 9.80× ngspice-47 KLU) and 16.494 s (`mx`, 33.06×) on Full-RC. C-only took 39.084 s (9.20×) and 16.242 s (22.13×). All four runs matched 5/5 codes and retained the v0.41.0 trajectories at 0 ULP.
+- `sens --design` accepts `--source` for AC. Single-analysis commands accept ngspice `.control` settings such as `set num_threads=4`. `study --help` lists `equiv --pvt`.
+- Stdio co-simulation separates startup and simulation budgets from control deadlines. The optional Celox runner now uses 0.19.0.
+- The [99 hardening and speedup lanes](.github/release-notes/v0.42.0.md) include modal AC and Twiss noise, AMG DC with compact MOS loads, compiled OSDI scatter and stricter deck, waveform and checkpoint validation. Updated the native BSIM4 notices to `Apache-2.0 AND ECL-2.0`.
+
 ## [0.41.0] - 2026-12-26
 
 - **SKY130 11-bit SAR ADC.** On AWS `c8a.2xlarge`, [five Full-RC conversions](docs/benchmarks.md#v0410-sky130-11-bit-sar-adc) took 16.645 s with `mx` (32.77× ngspice-47 KLU) and 56.924 s with `ax` (9.58×). Full-RC `mx` wall time fell 37.8% from v0.40.0. C-only took 16.493 s (21.80×) and 40.036 s (8.98×), respectively. All four runs matched 5/5 codes. Full-RC `ax` and both C-only trajectories matched v0.40.0 at 0 ULP. Full-RC `mx` changed trajectory, with 247.7 ps maximum edge error and 45.48 mV RMSE.

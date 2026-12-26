@@ -22,19 +22,26 @@ to a file. Keep stderr separate for diagnostics.
 | Command | Operation |
 | --- | --- |
 | `demo [--json]` | Run an internal divider and RC transient without a model installation. |
-| `DECK` | Execute deck analyses and control statements in order. Print summaries and measurements. Select raw, CSV, JSON, ZWF, FST or VCD by the extension of `-o` / `--out`. |
+| `DECK` | Execute deck analyses and control statements in order. Print summaries and measurements. Select RAW, CSV, JSON, ZWF, FST, VCD or NPY by the extension of `-o` / `--out`. |
 | `-b` / `--batch` | Batch RAW output defaults to the deck stem plus `.raw`. An explicit `-r` overrides deck writes. |
 | `sim`, `op`, `dc`, `ac` | Run a transient, operating point, DC sweep or frequency sweep. Use `sim --soa`, `dc --tf`, `dc --gm-id`, `ac --xf` or `ac --pz` for the corresponding specialized analysis. |
 | `noise`, `stb`, `sens`, `sp` | Compute noise spectra, stability margins, sensitivities or S-parameters. |
+| `char` | Generate Liberty or IBIS models with `--liberty` or `--ibis`. Use `--verify-views` to check timing views. |
+| `emir` | Check extracted wire currents, IR drop and self-heating against limits, or run `--thermal-audit` for DC power balance. |
 | `rf`, `hb`, `pss`, `pss --pac`, `pss --pnoise` | Run RF characterization, harmonic balance or periodic steady-state, AC and noise analyses. |
 | `cosim` | Couple a deck to a digital design. Supply the connection map with `--connect`. See `zams cosim --help map`. |
 | `mc`, `mismatch dc\|ac\|tran\|stb\|hb` | Run seeded Monte Carlo trials or estimate mismatch. A yield gate takes `--spec` and `--min-yield PERCENT` in the range 0–100. |
 | `study sim`, `study pss`, `study mc` | Run ordered corners, oscillator tuning or a persistent campaign. Use `--campaign DIR` and add `--resume` to reuse verified trials. |
-| `check` | Compare golden data, measurements or determinism with `check --manifest FILE` or `check --netlist FILE`. |
+| `study run`, `study report`, `study replay`, `study branches` | Execute a shared-draw study, review captures, repeat a trial or branch from a checkpoint. |
+| `study corner`, `study center`, `study equiv` | Extract or replay a worst case, optimize parameters or compare waveforms. Use `study equiv --pvt MANIFEST.json` for corner pairs. |
+| `study pmic`, `study rfic`, `study power-fsm`, `study trim`, `study sram`, `study faults` | Grade power or RF plans, replay power states, choose trim codes, estimate SRAM yield or check fault coverage. See [study schemas](schemas.md). |
+| `check --manifest FILE`, `check --netlist FILE` | Compare golden data, measurements or determinism. |
+| `check scope`, `check --erc`, `check --sta-paths`, `check si` | Audit variation, check electrical rules, verify timing paths or grade signal integrity. |
 | `compat DECK [--json]` | Detect SPICE, Spectre, HSPICE or LTspice syntax and check sweep points without solving. Use trusted decks because validation can load native model libraries. |
 | `why DECK` | Inspect conflicting drivers and singularities. Add `--live` to run the selected solves and `--live --json` for ranked diagnostics. |
 | `wave summary FILE.zwf [--json]` | Summarize one run as JSON. Use `--signals`, `--max-signals`, `--run`, `--from` and `--to` to select signals and samples. Add `--json` for JSON errors. |
-| `wave` | Other operations include `query`, `zoom`, `diff`, `find`, `eye`, `meas`, `four`, `fft`, `soa` and `export`. Export supports CSV, RAW, VCD and FST. VCD export requires `--events`. |
+| `wave` | Use `query`, `zoom`, `diff`, `find`, `eye`, `meas`, `four`, `fft`, `linearity` or `soa`. |
+| `wave import`, `wave export` | Import RAW or PSF-ASCII. Export CSV, RAW, NPY (`--format npy`), PSF-ASCII (`--format psfascii`), FST or VCD. VCD export requires `--events`. |
 | `pdk` | Use `install`, `rollback`, `doctor` and `inspect` for model management, or `compile`, `check-bin` and `rc` for compilation, bin checks and parasitics. |
 
 Standalone `op`, `dc`, `sim`, `ac`, `noise`, `stb`, `sp`, `hb` and non-cosim
@@ -97,7 +104,7 @@ An unresolved measurement gives exit 5 unless a higher-priority verdict applies.
 For `op`, `dc`, `sim` and `wave query`, `--format json` and `--json-out FILE|-` also select this schema. A named JSON file contains the full result, including errors.
 
 Use distinct paths when repeating `-o` or `--out`. Deck output formats
-include RAW, CSV, ZWF, FST, VCD and JSON. Plain CSV stdout and file tables
+include RAW, CSV, ZWF, FST, VCD, NPY and JSON. Plain CSV stdout and file tables
 retain all rows. Completed plots and committed samples from an interrupted
 run can have `complete: false`. See [co-simulation checks](cosim-checks.md)
 and [command-specific fields](schemas.md).
@@ -109,12 +116,16 @@ and [command-specific fields](schemas.md).
   Resolve paths relative to the manifest. `check` rejects `schema_version: 1`
   manifests with exit code 3 and the message `migrate to schema_version 2`.
   The output report uses `zams.result/2`.
-* A cosim connection map can use v1 for explicit ports or v2 for features such
-  as `auto_connect` and domains. Its version is independent of the runner.
-* An archive's root `manifest.json` has `schema: zams.osdi-bundle/1`, a
-  `target` and `entries`. Each entry supplies a name or relative path and a
-  64-hex-digit `sha256`. Required engines are `bsim4_ecl.osdi`, `psp103.osdi`
-  and `bsim3v3.osdi`. `vbic_1p3.osdi` is optional.
+* Co-simulation accepts MAP v3 and v4 only. Set `schema_version` to integer
+  `3` for nested ports and settings, or `4` for [snapshots and power domains](cosim-checks.md#map-v4).
+  Earlier versions fail with `MAP-SCHEMA-V3`. The runner protocol has its own version.
+* The [portable kit packer](../crates/zams-cli/pdk/stage.py) writes
+  `zams.osdi-bundle/2`. The [installer](../crates/zams-cli/src/pdk_install.rs)
+  accepts `zams.osdi-bundle/1` and `zams.osdi-bundle/2`. Both use a root
+  `manifest.json` with `target` and `entries`, each with a name or relative
+  path and a 64-digit hexadecimal `sha256`. Legacy host archives use a fixed
+  engine set. Version 2 declares `engines` and supports both host libraries
+  and [portable card kits](pdk.md#installed-models) (`target: any`).
 
 ## .zwf waveform format (XWF2)
 
@@ -291,8 +302,9 @@ and check the selected descriptor with `zams op DECK --op-info`.
   `transition`. Only malformed `transition` descriptors are rejected.
 * Where supported, `sim` and `mc --analysis tran` call `accept` after accepted
   steps. Inspection, operating-point and DC commands can report it as
-  ignored. A transient model using `absdelay` can run in transient analysis
-  while AC and noise reject that delay without emitting a partial sweep.
+  ignored. For `absdelay`, transient solves interpolate accepted samples.
+  DC uses the steady-state value. AC and noise apply the exact `exp(-jωτ)`
+  phase for each delay evaluated at the operating point. See [model limits](limits.md).
 
 ## v0.25.0 robustness gate
 

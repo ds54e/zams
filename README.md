@@ -13,7 +13,11 @@
 - **Analog meets digital.** Co-simulate SystemVerilog or Veryl controllers with transistor-level circuits.
 - **Fits your workflow.** Draw in Xschem, view waveforms in GTKWave or Surfer, and run RF and Monte Carlo analyses.
 
-Zams v0.41.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+## Release scope
+
+Zams v0.42.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+
+The [v0.42.0 release notes](.github/release-notes/v0.42.0.md) cover 99 hardening and speedup lanes, including modal AC and Twiss noise, AMG DC and compiled OSDI scatter. [AC design sensitivity](docs/design-sensitivity.md) accepts `--source`, and `sim` accepts ngspice `.control` thread hints. Co-simulation separates startup from simulation deadlines and supports Celox 0.19.0.
 
 ## Benchmarks
 
@@ -21,22 +25,22 @@ Zams v0.41.0 is pre-1.0. CLI options, JSON schemas and runner protocols may chan
 
 | Case | ngspice-47 | Zams | Speedup |
 | --- | ---: | ---: | ---: |
-| Full-RC (`ax` signoff) | 545.38 s | 56.924 s | **9.58×** |
-| Full-RC (`mx` fast) | 545.38 s | 16.645 s | **32.77×** |
-| C-only (`ax` signoff) | 359.53 s | 40.036 s | **8.98×** |
-| C-only (`mx` fast) | 359.53 s | 16.493 s | **21.80×** |
+| Full-RC (`ax` signoff) | 545.383 s | 55.628 s | **9.80×** |
+| Full-RC (`mx` fast) | 545.383 s | 16.494 s | **33.06×** |
+| C-only (`ax` signoff) | 359.525 s | 39.084 s | **9.20×** |
+| C-only (`mx` fast) | 359.525 s | 16.242 s | **22.13×** |
 
-Both presets match 5/5 ngspice ADC codes on each extraction. See [run times, waveform errors and release history](docs/benchmarks.md#v0410-sky130-11-bit-sar-adc).
+Both presets match 5/5 ngspice ADC codes on each extraction. Full-RC maximum edge error is 6.52 ps with `ax` and 247.72 ps with `mx`. See the [three-run medians, cached baselines and waveform errors](docs/benchmarks.md#v0420-sky130-11-bit-sar-adc).
 
 <a id="install"></a>
-<a id="cli-reference"></a>
-<a id="release-scope"></a>
 
 ## Get Started
 
-Paste this to let your AI agent install and run Zams for your circuit:
+Follow the [installation guide](docs/cli.md#install) and run `zams --version`. Expect `zams 0.42.0`. To have an agent run your circuit, paste the following request.
 
-> Read https://raw.githubusercontent.com/ds54e/zams/main/llms.txt and its CLI guide, then install Zams and run it on my circuit.
+> Read https://raw.githubusercontent.com/ds54e/zams/v0.42.0/llms.txt and its CLI guide, then install Zams and run it on my circuit.
+
+<a id="cli-reference"></a>
 
 ## Documentation
 
