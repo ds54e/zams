@@ -118,19 +118,17 @@ fn regression(workers: usize) -> Result<(Vec<u64>, [u64; 3])> {
 #[test]
 fn pa_compression_and_two_tone_im3_zero_ulp() -> Result<()> {
     let (reference, metrics) = regression(1)?;
-    // 8f8bfa2fa9c6, release, x86-64 glibc. Device exponentials and
-    // logarithms can differ on other libm implementations. Always compare
-    // every real and imaginary word across worker counts on every target.
-    #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
-    {
-        assert_eq!(digest(&reference), 0x1435_0291_d59c_5e2b);
-        assert_eq!(
-            metrics,
-            [
-                0xc036_9552_46b6_5839, // input P1dB
-                0xc050_1c69_2eea_4385, // lower IM3
-                0xc050_1ca9_9184_454f, // upper IM3
-            ]
+    // libm versions can differ in the low bits. Check the physical values
+    // from 8f8bfa2fa9c6 on every platform and require exact bits across workers.
+    let [p1db, lower, upper] = metrics.map(f64::from_bits);
+    for (name, value, expected) in [
+        ("input P1dB (dBm)", p1db, -22.583_286_685_483_674),
+        ("lower IM3 (dBc)", lower, -64.443_919_876_836),
+        ("upper IM3 (dBc)", upper, -64.447_849_635_286_94),
+    ] {
+        assert!(
+            (value - expected).abs() < 1e-6,
+            "{name} was {value}, expected {expected}"
         );
     }
     for workers in [4, 8] {
