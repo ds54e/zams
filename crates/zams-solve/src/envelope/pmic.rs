@@ -123,6 +123,18 @@ pub fn certify_pmic_load_step(
 }
 
 impl PmicSignoffSpec {
+    /// Complementary 1.048576 MHz buck with a PWM duty ramp and ramped LDO reference.
+    pub fn buck_ldo_startup() -> BuckLdoStartupSpec {
+        BuckLdoStartupSpec {
+            cycles: 1000,
+            ramp: 12,
+            up: 320,
+            down: 680,
+            light_a: 0.05,
+            heavy_a: 0.25,
+        }
+    }
+
     fn report(
         self,
         env: &Envelope,
@@ -200,11 +212,529 @@ impl PmicSignoffSpec {
     }
 }
 
+/// Timing in whole switching periods, load currents in amperes.
+#[derive(Clone, Copy, Debug)]
+pub struct BuckLdoStartupSpec {
+    pub cycles: usize,
+    pub ramp: usize,
+    pub up: usize,
+    pub down: usize,
+    pub light_a: f64,
+    pub heavy_a: f64,
+}
+
+const PERIOD: f64 = 1. / 1_048_576.;
+const PASS_VT: f64 = 0.45;
+const DRIFT_LIMIT: f64 = 0.005;
+
+/// Compression counts all envelope cycle evaluations, excluding the separate reference.
+#[derive(Debug, Default, PartialEq)]
+pub struct BuckLdoEnvelopeReport {
+    pub cycle_maps: usize,
+    /// Half-open intervals of skipped switching cycles.
+    pub jumps: Vec<std::ops::Range<usize>>,
+    pub compression: f64,
+    /// Worst relative errors by rail (buck, LDO). Columns are clock voltage,
+    /// peak-to-peak ripple, overshoot, undershoot and settling time.
+    pub errors: [[f64; 5]; 2],
+    pub passed: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Cycle {
+    // Clock phase, low and high for each output.
+    rails: [[f64; 3]; 2],
+    // Mpass: false for saturation, true for triode, None near a boundary or cutoff.
+    region: Option<bool>,
+}
+
+impl Cycle {
+    fn resolve(sim: &mut Simulator, nodes: [Node; 3], end: f64) -> Result<Self, EnvelopeError> {
+        let [Node(buck), Node(ldo), Node(gate)] = nodes;
+        let mut rails = [buck, ldo].map(|i| [sim.x[i]; 3]);
+        let sign = (sim.x[ldo] - sim.x[gate] - PASS_VT).signum();
+        let mut margin = f64::INFINITY;
+        let mut edge_end = sim.time;
+        while sim.time < end {
+            // h/128 gives eight intervals per PWM slew, sixteen at half step.
+            if let Some(dt) = sim.circuit.source_ramp_duration(sim.time) {
+                if dt < PERIOD {
+                    edge_end = sim.time + dt;
+                }
+            }
+            let stop = if sim.time < edge_end {
+                (sim.time + sim.config.max_step / 128.).min(edge_end)
+            } else {
+                end
+            };
+            let (step, crossings) = sim.step(stop)?;
+            if !crossings.is_empty() {
+                return Err(EnvelopeError::UnsupportedHistory);
+            }
+            for v in [&step.first[..], &step.stage, &step.last, &sim.x] {
+                if !v.iter().all(|x| x.is_finite()) {
+                    return Err(NonFinite);
+                }
+                for ([_, lo, hi], i) in rails.iter_mut().zip([buck, ldo]) {
+                    *lo = lo.min(v[i]);
+                    *hi = hi.max(v[i]);
+                }
+                // Mpass must stay on the same side of both cutoff and dropout.
+                margin = margin
+                    .min(v[buck] - v[gate] - PASS_VT)
+                    .min(sign * (v[ldo] - v[gate] - PASS_VT));
+            }
+            sim.recycle_step(step);
+        }
+        // Both terminals can move. Rearm only outside the two-terminal drift bound.
+        let region = (margin > 2. * DRIFT_LIMIT).then_some(sign > 0.);
+        Ok(Self { rails, region })
+    }
+}
+
+impl BuckLdoStartupSpec {
+    fn build(self, workers: usize) -> Result<(Simulator, [Node; 3]), EnvelopeError> {
+        let (ramp, up, down) = (self.ramp, self.up, self.down);
+        let (light, heavy) = (self.light_a, self.heavy_a);
+        if !(1000..=1_000_000).contains(&self.cycles)
+            || !(0 < ramp && ramp < up && up < down && down < self.cycles)
+            || !(1..=256).contains(&workers)
+        {
+            return Err(InvalidClock);
+        }
+        if !(0. < light && light < heavy && heavy.is_finite()) {
+            return Err(InvalidTolerance);
+        }
+        let [r, u, d] = [ramp, up, down].map(|k| k as f64 * PERIOD);
+        let h = PERIOD / 32.;
+        // A 17/32 on-time leaves headroom at 250 mA.
+        let (width, slew) = (17. * h, h / 16.);
+        // Vsoft drives the first ramp cycles. The periodic gate pulse takes over at r.
+        let mut soft = String::new();
+        for i in 0..ramp {
+            let t = i as f64 * PERIOD + 4. * h;
+            let off = t + slew + width * (i + 1) as f64 / ramp as f64;
+            soft += &format!(" {t} 0 {} -3.3 {off} -3.3 {} 0", t + slew, off + slew);
+        }
+        let c = crate::parse_netlist(&format!(
+            ".model n nmos level=1 vto=0.65 kp=200u
+.model p pmos level=1 vto=-0.65 kp=200u
+.model pass pmos level=1 vto=-{PASS_VT} kp=200u
+Vin in 0 3.3
+Vsoft ss 0 pwl(0 0{soft})
+Vg g ss pulse(3.3 0 {} {slew} {slew} {width} {PERIOD})
+Mp sw g in in p w=20m l=1u
+Mn sw g 0 0 n w=20m l=1u
+L1 sw l 470n
+Rw l buck 260m
+Cb buck 0 4.7u
+Rb buck 0 3
+Vref ref 0 pwl(0 0 {r} 1.2)
+Eamp drive buck ldo ref 12
+Rg drive gate 1k
+Cg gate 0 200p
+Mpass ldo gate buck buck pass w=30m l=1u
+Co ldo 0 4.7u
+Iload ldo 0 pwl(0 0 {r} {light} {u} {light} {u} {heavy} {d} {heavy} {d} {light})",
+            r + 4. * h
+        ))?;
+        let node = |name| c.node(name).ok_or(InvalidClock);
+        let nodes = [node("buck")?, node("ldo")?, node("gate")?];
+        let cfg = crate::Config {
+            osdi_workers: workers,
+            initial_step: h,
+            max_step: h,
+            adaptive: false,
+            atol: 1e-11,
+            rtol: 1e-8,
+            ..Default::default()
+        };
+        Ok((Simulator::new(c, cfg, vec![], true)?, nodes))
+    }
+
+    fn trace(
+        self,
+        workers: usize,
+        fast: bool,
+    ) -> Result<(Vec<Cycle>, BuckLdoEnvelopeReport), EnvelopeError> {
+        let (mut sim, nodes) = self.build(workers)?;
+        let mut report = BuckLdoEnvelopeReport::default();
+        let mut trace = vec![Cycle::default(); self.cycles];
+        let mut slope = vec![0.; sim.x.len()];
+        let mut k = 0;
+        for stop in [self.up, self.down, self.cycles] {
+            slope.fill(f64::INFINITY);
+            while k < stop {
+                let start = sim.x.clone();
+                let end = (k + 1) as f64 * PERIOD;
+                trace[k] = Cycle::resolve(&mut sim, nodes, end)?;
+                report.cycle_maps += 1;
+                k += 1;
+                if !fast || k <= self.ramp || trace[k - 1].region.is_none() {
+                    slope.fill(f64::INFINITY);
+                    continue;
+                }
+                let (mut drift, mut curvature) = (0_f64, 0_f64);
+                for ((prev, x), y) in slope.iter_mut().zip(&*start).zip(&*sim.x) {
+                    let d = y - x;
+                    drift = drift.max(d.abs());
+                    curvature = curvature.max((d - *prev).abs());
+                    *prev = d;
+                }
+                // Bound free drift to 5 mV or 5 mA and leave the last cycle dense.
+                let span = DRIFT_LIMIT / drift.max(curvature).max(f64::MIN_POSITIVE);
+                let m = (span as usize).min(stop.saturating_sub(k + 1));
+                if m >= 10 {
+                    // Damped implicit extrapolation with the measured decay rate.
+                    let gain = drift / (drift / m as f64 + curvature).max(f64::MIN_POSITIVE);
+                    for (x, d) in std::sync::Arc::make_mut(&mut sim.x).iter_mut().zip(&slope) {
+                        *x += gain * d;
+                    }
+                    slope.fill(f64::INFINITY);
+                    report.jumps.push(k..k + m);
+                    k += m;
+                    sim.time = k as f64 * PERIOD;
+                    // Reproject at extrapolated charge and reset the controller.
+                    // The next step queries source breakpoints from the new time.
+                    sim.jump()?;
+                }
+            }
+        }
+        for jump in &report.jumps {
+            let (left, right) = (trace[jump.start - 1], trace[jump.end]);
+            crate::linear::parallel(&mut trace[jump.clone()], workers, 8, |i, c| {
+                let u = (i + 1) as f64 / (jump.len() + 1) as f64;
+                *c = left;
+                for (rail, end) in c.rails.iter_mut().zip(right.rails) {
+                    for (x, y) in rail.iter_mut().zip(end) {
+                        *x += u * (y - *x);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok((trace, report))
+    }
+
+    /// Compare all cycles, including gaps. Each startup/load window uses its last
+    /// cycle's midrange for excursions and a 1 mV band about its final clock phase
+    /// for settling. Require at least two settled strobes. Mpass must stay in
+    /// saturation once the LDO settles in each trace. The 0.5% error gate
+    /// measures envelope consistency with the dense T/32 solve at the same mesh.
+    pub fn certify(self, workers: usize) -> Result<BuckLdoEnvelopeReport, EnvelopeError> {
+        let fast = self.trace(workers, true)?;
+        self.assess(workers, fast, &self.trace(workers, false)?.0)
+    }
+
+    fn assess(
+        self,
+        workers: usize,
+        (mut fast, mut report): (Vec<Cycle>, BuckLdoEnvelopeReport),
+        full: &[Cycle],
+    ) -> Result<BuckLdoEnvelopeReport, EnvelopeError> {
+        // An unobserved region change invalidates the jump. Replay densely and
+        // charge the rejected work. Never substitute reference samples.
+        if report.jumps.iter().any(|j| {
+            let region = fast[j.start - 1].region;
+            fast[j.end].region != region
+                || full[j.start - 1..=j.end].iter().any(|c| c.region != region)
+        }) {
+            fast = self.trace(workers, false)?.0;
+            report.jumps.clear();
+            report.cycle_maps += self.cycles;
+        }
+        report.compression = self.cycles as f64 / report.cycle_maps as f64;
+        report.passed = report.compression >= 10.;
+        let compare = |error: &mut f64, x: f64, y: f64| {
+            if [x, y].into_iter().any(|v| !v.is_finite()) {
+                *error = f64::INFINITY;
+                return;
+            }
+            let e = if x == y { 0. } else { (x / y - 1.).abs() };
+            *error = error.max(e);
+        };
+        for r in 0..2 {
+            let [voltage, ripple, over, under, settling] = &mut report.errors[r];
+            let pp = |c: &Cycle| c.rails[r][2] - c.rails[r][1];
+            for (a, b) in fast.iter().zip(full) {
+                compare(voltage, a.rails[r][0], b.rails[r][0]);
+                compare(ripple, pp(a), pp(b));
+            }
+            let mut start = 0;
+            for end in [self.up, self.down, self.cycles] {
+                let metrics = |v: &[Cycle]| {
+                    let [target, l, h] = v[end - 1].rails[r];
+                    let center = (l + h) * 0.5;
+                    let (mut lo, mut hi, mut settle) = (center, center, 0.);
+                    for (i, c) in v[start..end].iter().enumerate() {
+                        let [x, a, b] = c.rails[r];
+                        lo = lo.min(a);
+                        hi = hi.max(b);
+                        if (x - target).abs() > 0.001 {
+                            settle = (i + 1) as f64;
+                        }
+                    }
+                    [hi - center, center - lo, settle]
+                };
+                let [a, b, c] = metrics(&fast);
+                let [x, y, z] = metrics(full);
+                let settled_ok = [c, z]
+                    .into_iter()
+                    .all(|t| t.is_finite() && t + 2. <= (end - start) as f64);
+                report.passed &= settled_ok;
+                if r == 1 && settled_ok {
+                    report.passed &= fast[start + c as usize..end]
+                        .iter()
+                        .chain(&full[start + z as usize..end])
+                        .all(|cycle| cycle.region == Some(false));
+                }
+                compare(over, a, x);
+                compare(under, b, y);
+                compare(settling, c, z);
+                start = end;
+            }
+        }
+        report.passed &= report.errors.into_iter().flatten().all(|e| e <= 0.005);
+        Ok(report)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{envelope::run_fixed_clock, parse_netlist, Config};
     use PmicSignoffSpec as Spec;
+
+    fn worst_error(r: &BuckLdoEnvelopeReport) -> f64 {
+        assert!(r.errors.into_iter().flatten().all(f64::is_finite), "{r:?}");
+        r.errors.into_iter().flatten().fold(0., f64::max)
+    }
+
+    #[test]
+    fn buck_ldo_startup_load_steps_and_worker_bits() -> Result<(), EnvelopeError> {
+        let s = Spec::buck_ldo_startup();
+        let r = s.certify(1)?;
+        let worst = worst_error(&r);
+        eprintln!("T/32 envelope error={worst:.17e} {r:?}");
+        assert!(r.passed && r.compression >= 10. && r.cycle_maps <= 100);
+        assert!(worst <= 0.005);
+        let (serial, _) = s.trace(1, true)?;
+        let bits = |c: &Cycle| c.rails.map(|x| x.map(f64::to_bits));
+        for w in [4, 8] {
+            let other = s.certify(w)?;
+            assert_eq!(other, r);
+            let errors = |v: &BuckLdoEnvelopeReport| v.errors.map(|e| e.map(f64::to_bits));
+            assert_eq!(errors(&other), errors(&r));
+            let (trace, _) = s.trace(w, true)?;
+            assert!(serial.iter().map(bits).eq(trace.iter().map(bits)));
+        }
+        let dense = |i| !r.jumps.iter().any(|j| j.contains(&i));
+        assert_eq!(r.cycle_maps, (0..s.cycles).filter(|&i| dense(i)).count());
+        assert!((0..=s.ramp).all(dense));
+        assert!(r.jumps.iter().all(|j| j.len() >= 10));
+        for edge in [s.up, s.down] {
+            assert!((edge - 1..edge + 5).all(dense));
+            assert_eq!(serial[edge + 4].region, Some(false));
+        }
+        for cycle in &serial[s.up..s.down] {
+            assert_eq!(cycle.region, Some(false));
+        }
+        for i in [s.up - 1, s.down - 1, s.cycles - 1] {
+            assert_eq!(serial[i].region, Some(false));
+            assert!(r.jumps.iter().any(|j| j.end == i));
+            let [[_, l, h], [_, a, b]] = serial[i].rails;
+            assert!(h - l > 0.02 && b - a > 0.0005 && l - b > 0.3 && a > 1.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn buck_ldo_jump_matches_continuous_state() -> Result<(), EnvelopeError> {
+        let s = Spec::buck_ldo_startup();
+        let (mut sim, _) = s.build(1)?;
+        let (mut continuous, _) = s.build(1)?;
+        // Gear2 leaves a real BDF stencil to discard across each skipped interval.
+        sim.config.method = crate::Method::Gear2;
+        continuous.config.method = crate::Method::Gear2;
+        sim.advance((s.ramp + 1) as f64 * PERIOD)?;
+        for k in [s.up, s.down] {
+            let edge = k as f64 * PERIOD;
+            // Supply only the incoming state. The continuous solve independently
+            // applies the load change and provides the outgoing state.
+            continuous.advance(edge - continuous.config.max_step)?;
+            sim.x = continuous.step(edge)?.0.last;
+            assert!(sim.previous_charge_sample().is_some());
+            sim.time = edge;
+            sim.jump()?;
+            assert!(sim.previous_charge_sample().is_none());
+            assert_eq!(sim.circuit.next_break(edge), Some(edge + PERIOD / 8.));
+            let end = edge + PERIOD;
+            loop {
+                assert_eq!(sim.time, continuous.time);
+                assert_eq!(sim.x, continuous.x);
+                assert_eq!(sim.accepted_charge(), continuous.accepted_charge());
+                assert_eq!(sim.accepted_qdot(), continuous.accepted_qdot());
+                if sim.time == end {
+                    break;
+                }
+                let (a, _) = sim.step(end)?;
+                let (b, _) = continuous.step(end)?;
+                assert_eq!((a.method, a.stage), (b.method, b.stage));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn buck_ldo_dropout_blocks_skips() -> Result<(), EnvelopeError> {
+        let mut s = Spec::buck_ldo_startup();
+        s.heavy_a = 0.35;
+        assert_eq!(s.trace(1, true)?.0[s.down - 1].region, None);
+        let r = s.certify(4)?;
+        assert!(!r.passed && (1.0..10.).contains(&r.compression));
+        assert!(r.jumps.iter().all(|j| j.end <= s.up || j.start > s.down));
+        Ok(())
+    }
+
+    #[test]
+    fn buck_ldo_steady_dropout_cannot_certify() -> Result<(), EnvelopeError> {
+        let mut s = Spec::buck_ldo_startup();
+        s.heavy_a = 0.4;
+        let (mut fast, report) = s.trace(1, true)?;
+        let (mut full, _) = s.trace(1, false)?;
+        for trace in [&fast, &full] {
+            assert_eq!(trace[s.down - 1].region, Some(true));
+            for end in [s.up, s.down, s.cycles] {
+                for (a, b) in trace[end - 2].rails.iter().zip(trace[end - 1].rails) {
+                    assert!((a[0] - b[0]).abs() <= 0.001);
+                }
+            }
+        }
+        let r = s.certify(1)?;
+        assert!(r.compression >= 10. && r.errors.into_iter().flatten().all(|e| e <= 0.005));
+        assert!(!r.passed);
+        // Changing only the region labels must restore certification.
+        for c in fast[s.up..s.down].iter_mut().chain(&mut full[s.up..s.down]) {
+            c.region = Some(false);
+        }
+        assert!(s.assess(1, (fast, report), &full)?.passed);
+        Ok(())
+    }
+
+    #[test]
+    fn buck_ldo_rejects_unexpected_crossing() -> Result<(), EnvelopeError> {
+        use crate::api::{AmsDriverHandle, AmsSignalId};
+        let (sim, nodes) = Spec::buck_ldo_startup().build(1)?;
+        let guard = crate::cross(
+            sim.circuit.node("ref").unwrap(),
+            crate::Threshold::Absolute {
+                low: 0.04,
+                high: 0.05,
+            },
+            0,
+            0,
+            AmsDriverHandle {
+                net: AmsSignalId(0),
+                ordinal: 0,
+            },
+        );
+        let mut sim = Simulator::new(sim.circuit, sim.config, vec![guard], true)?;
+        assert!(matches!(
+            Cycle::resolve(&mut sim, nodes, PERIOD),
+            Err(EnvelopeError::UnsupportedHistory)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn buck_ldo_dense_reference_converges_at_half_step() -> Result<(), EnvelopeError> {
+        let s = Spec::buck_ldo_startup();
+        let mut base = s.trace(1, false)?;
+        assert!(base.0[s.up..s.down].iter().all(|c| c.region == Some(false)));
+        let mut worst = [0.; 2];
+        let mut steps = [0; 2];
+        for (i, n) in [64, 128].into_iter().enumerate() {
+            let (mut sim, nodes) = s.build(1)?;
+            assert_eq!(sim.config.max_step, PERIOD / 32.);
+            sim.set_replay_step(PERIOD / n as f64);
+            assert_eq!(sim.config.max_step, PERIOD / n as f64);
+            let fine = (1..=s.cycles)
+                .map(|k| Cycle::resolve(&mut sim, nodes, k as f64 * PERIOD))
+                .collect::<Result<Vec<_>, _>>()?;
+            assert!(fine[s.up..s.down].iter().all(|c| c.region == Some(false)));
+            let mut r = s.assess(1, base, &fine)?;
+            worst[i] = worst_error(&r);
+            steps[i] = sim.stats.accepted;
+            eprintln!(
+                "T/{}->T/{n} worst={:.17e} accepted={} errors={:?}",
+                n / 2,
+                worst[i],
+                steps[i],
+                r.errors
+            );
+            r.errors = Default::default();
+            base = (fine, r);
+        }
+        let [worst_32_64, worst_64_128] = worst;
+        assert!(steps[1] > steps[0], "{steps:?}");
+        assert!(worst_32_64 <= 0.002);
+        assert!(worst_64_128 > 0.);
+        assert!(worst_64_128 <= 0.65 * worst_32_64);
+        Ok(())
+    }
+
+    #[test]
+    fn buck_ldo_ripple_gate_and_hidden_region_replay() -> Result<(), EnvelopeError> {
+        let s = Spec::buck_ldo_startup();
+        let (mut full, _) = s.trace(1, false)?;
+        for error in [0.0049, 0.0051, f64::NAN] {
+            let (mut fast, report) = s.trace(1, true)?;
+            let i = report.jumps[0].start;
+            let [_, lo, hi] = full[i].rails[0];
+            fast[i].rails[0][2] = fast[i].rails[0][1] + (hi - lo) * (1. + error);
+            let r = s.assess(1, (fast, report), &full)?;
+            assert_eq!(r.passed, error < 0.005);
+        }
+        let (fast, report) = s.trace(1, true)?;
+        let maps = report.cycle_maps;
+        let i = report.jumps[0].start;
+        full[i].region = None;
+        let r = s.assess(1, (fast, report), &full)?;
+        assert!(!r.passed && r.jumps.is_empty());
+        assert_eq!(r.cycle_maps, maps + s.cycles);
+        assert_eq!(r.errors, [[0.; 5]; 2]);
+
+        // Keep the replay trigger but double only the reference buck ripple.
+        let [_, lo, hi] = full[i].rails[0];
+        full[i].rails[0][2] = lo + 2. * (hi - lo);
+        let r = s.assess(1, s.trace(1, true)?, &full)?;
+        assert!(!r.passed && r.jumps.is_empty());
+        assert_eq!(r.cycle_maps, maps + s.cycles);
+        assert!((r.errors[0][1] - 0.5).abs() < 1e-12);
+        assert_eq!(r.errors, [[0., r.errors[0][1], 0., 0., 0.], [0.; 5]]);
+        Ok(())
+    }
+
+    #[test]
+    fn buck_ldo_rejects_bad_specifications() {
+        use BuckLdoStartupSpec as B;
+        let s = Spec::buck_ldo_startup();
+        let reject = |b: B| assert!(b.certify(1).is_err());
+        for x in [0., -1., f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            reject(B { light_a: x, ..s });
+            reject(B { heavy_a: x, ..s });
+        }
+        reject(B { heavy_a: 0.05, ..s });
+        reject(B { ramp: 0, ..s });
+        reject(B { up: s.ramp, ..s });
+        for down in [s.up - 1, s.up, s.cycles] {
+            reject(B { down, ..s });
+        }
+        for cycles in [999, usize::MAX] {
+            reject(B { cycles, ..s });
+        }
+        assert!(s.certify(0).is_err());
+    }
 
     const T: f64 = 1e-6;
     const N: usize = 160;
