@@ -17,6 +17,11 @@ pub struct RcStamp {
 }
 
 impl RcStamp {
+    /// Packed union pattern and its aligned conductance/capacitance pairs.
+    pub(crate) fn into_parts(self) -> (Matrix, Vec<Branch>) {
+        (self.matrix, self.coefficients)
+    }
+
     /// Compile a union pattern for conductance and capacitance. Parallel
     /// branches and diagonal contributions are summed in input order.
     pub fn new(nodes: usize, edges: &[Edge], clamps: &[u32]) -> Result<Self> {

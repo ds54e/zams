@@ -108,7 +108,7 @@ pub(crate) fn compensated_row(
 // The ordinary dot starts at zero while the compensated recurrence starts
 // at rhs. Share the rounded product, never the running sums.
 #[inline]
-fn residual_row<const PLAIN: bool>(
+pub(crate) fn residual_row<const PLAIN: bool>(
     entries: impl Iterator<Item = (usize, f64)>,
     x: &[f64],
     rhs: f64,
