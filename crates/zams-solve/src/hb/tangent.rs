@@ -1,6 +1,6 @@
 //! Real periodic small-signal operator about a driven HB orbit.
 use super::{pac::conversion_grid, *};
-use std::{cell::RefCell, sync::OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 pub(super) fn resolution_hint(needed: usize) -> String {
     if needed <= MAX_HARMONICS {
@@ -16,9 +16,9 @@ pub(super) struct Tangent {
     blocks: Blocks,
     check: Vec<Jacobian>,
     shift: f64,
-    // Columns are solved sequentially. The independent phase workers
-    // never borrow Krylov storage.
-    scratch: RefCell<HbGmresScratch>,
+    // Hot ports and sensitivity readouts solve columns concurrently.
+    // Each solve owns its workspace and runs outside the pool lock.
+    idle: Mutex<Vec<HbGmresScratch>>,
 }
 
 pub(super) fn verification_count(n: usize) -> usize {
@@ -106,7 +106,7 @@ impl Tangent {
             blocks,
             check,
             shift,
-            scratch: RefCell::default(),
+            idle: Mutex::default(),
         })
     }
 
@@ -115,13 +115,14 @@ impl Tangent {
     }
 
     pub(super) fn solve(&self, rhs: Spectrum) -> Result<Spectrum> {
-        let mut scratch = self.scratch.borrow_mut();
+        let mut scratch = self.idle.lock().unwrap().pop().unwrap_or_default();
         scratch.precondition(&self.blocks, rhs);
         scratch.solve(&self.blocks, 1e-10, 32, |direction, grid, result| {
             self.system
                 .product_into(direction, &self.samples, grid, result);
         })?;
         let x = std::mem::take(&mut scratch.matvec.input);
+        self.idle.lock().unwrap().push(scratch);
         self.check_tail(&x)?;
         Ok(x)
     }
@@ -137,7 +138,7 @@ impl Tangent {
         };
         precondition(&mut rhs);
         let mut x = Spectrum::new();
-        let mut scratch = self.scratch.borrow_mut();
+        let mut scratch = self.idle.lock().unwrap().pop().unwrap_or_default();
         let dx = gmres(&pack(&rhs), 1e-14, 1e-10, |v, out| {
             unpack_into(v, dim, &mut x);
             Self::adjoint_spectrum(
@@ -156,6 +157,7 @@ impl Tangent {
             precondition(&mut rhs);
             pack_into(&rhs, out);
         })?;
+        self.idle.lock().unwrap().push(scratch);
         unpack_into(&dx, dim, &mut x);
         self.check_adjoint_tail(&x)?;
         Ok(x)

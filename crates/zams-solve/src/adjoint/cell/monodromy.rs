@@ -103,6 +103,7 @@ impl TangentStep {
         step: &Step,
         phases: Option<&Phases>,
         pool: &mut LuTemplatePool,
+        cache: &mut StepCache,
     ) -> Result<Self> {
         let h = step.end.t - start.t;
         // A Gear step needs an older charge tangent outside the one-step map.
@@ -121,8 +122,15 @@ impl TangentStep {
             Some(mid) => &[start, mid, &step.end],
             None => &[start, &step.end],
         };
-        let (biases, stages) =
-            linearize_step_with_pool(&segment.circuit, points, step, h, |m| lift(m, phases), pool)?;
+        let (biases, stages) = linearize_step_with_pool(
+            &segment.circuit,
+            points,
+            step,
+            h,
+            |m| lift(m, phases),
+            pool,
+            cache,
+        )?;
         let n = biases[0].f.dim();
         let end_time = if let Some(g) = &step.guard {
             let (velocity, rate) = guard_velocity(g, h, &biases, &stages, &mut vec![0.; n])?;
@@ -456,6 +464,8 @@ impl CellTape {
                     &mut pool,
                 )?)));
             }
+            // Reuse stamp buffers within a segment. Each step owns its numeric factors.
+            let mut cache = StepCache::default();
             let mut start = &segment.start;
             for step in &segment.steps {
                 ops.push(Op::Step(TangentStep::build(
@@ -464,6 +474,7 @@ impl CellTape {
                     step,
                     phases.as_ref(),
                     &mut pool,
+                    &mut cache,
                 )?));
                 start = &step.end;
             }
