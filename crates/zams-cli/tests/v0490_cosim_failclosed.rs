@@ -28,6 +28,7 @@ def emit(line):
 
 if sys.argv[1:] == ["--protocol"]:
     if fault == "probe_stall":
+        print(v, end="", flush=True)
         time.sleep(18)
     if fault == "probe_large":
         emit("?" * 8192)
@@ -62,9 +63,6 @@ if "--stdio" not in sys.argv:
     input()
     if fault == "sv_large":
         emit("ZAMS_COSIM 0 " + "1" * 9000)
-    elif fault == "sv_stall":
-        print("ZAMS_COSIM 0 ", end="", flush=True)
-        time.sleep(18)
     else:
         emit("ZAMS_COSIM 0 0")
         input()
@@ -108,10 +106,6 @@ for tick in range(6):
         if fault == "large":
             print(line + "0"*4096, end="", flush=True)
             time.sleep(18)
-        if fault == "stall":
-            for c in line:
-                print(c, end="", flush=True)
-                time.sleep(0.5)
         if fault in ("w", "x"):
             line = v + " " + struct.pack(">cQ", fault.encode(), tick).hex()
     emit(line)
@@ -121,7 +115,9 @@ if fault == "tail":
 if fault == "late_exit":
     sys.exit(42)
 if fault == "late_stall":
-    time.sleep(18)
+    while True:
+        print("still running", file=sys.stderr, flush=True)
+        time.sleep(0.25)
 "#;
 
 fn bench() -> Bench {
@@ -180,6 +176,9 @@ fn run(b: &Bench, fault: &str, extra: &[&str], reason: &str) -> json::Json {
     let stdout = String::from_utf8(b.read("out")).unwrap();
     let stderr = String::from_utf8_lossy(&b.read("err")).into_owned();
     let context = format!("{fault} {status} {stdout} {stderr}");
+    if reason.starts_with("timed out") {
+        assert!(start.elapsed() >= Duration::from_secs(5), "{context}");
+    }
     assert!(
         !context.contains("panicked") && !context.contains("Traceback"),
         "{context}"
@@ -270,9 +269,21 @@ fn handshake_and_frame_errors_are_fatal() {
 
 #[test]
 fn deadlines_cover_probe_partial_frames_and_final_eof() {
-    for fault in ["probe_stall", "stall", "sv_stall", "late_stall"] {
-        run(&bench(), fault, &[], "timed out");
-    }
+    // Slow simulation frames and layout stalls use short injected budgets in pipe.rs.
+    run(
+        &bench(),
+        "probe_stall",
+        &[],
+        "timed out waiting for runner stdout",
+    );
+    let b = bench();
+    run(
+        &b,
+        "late_stall",
+        &[],
+        "timed out waiting for EOF after final Drive",
+    );
+    assert!(String::from_utf8_lossy(&b.read("err")).contains("still running"));
 }
 
 #[test]

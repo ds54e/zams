@@ -13,8 +13,6 @@ use std::{
 mod socket;
 #[cfg(unix)]
 pub(super) use socket::Peer;
-#[cfg(unix)]
-pub(crate) use socket::PeerStartError;
 
 #[cfg(any(unix, test))]
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);

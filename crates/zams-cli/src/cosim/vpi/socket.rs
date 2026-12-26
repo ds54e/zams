@@ -2,6 +2,7 @@
 //! complete lines, so this path owns the nonblocking reader from the banner on.
 use super::{FrameReader, Frames};
 use crate::{
+    cosim::PeerStartError,
     digital::{vpi::private_dir, vpi_protocol::Schema, PeerOutput, PreparedSv},
     Result, Scratch,
 };
@@ -51,16 +52,6 @@ fn read_peer_output(
 }
 
 const IDLE: Duration = Duration::from_secs(5);
-
-#[derive(Debug)]
-pub(crate) struct PeerStartError(String);
-
-impl std::fmt::Display for PeerStartError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-impl std::error::Error for PeerStartError {}
 
 struct Simulator(Child);
 

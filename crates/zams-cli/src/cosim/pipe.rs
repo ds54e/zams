@@ -1,18 +1,22 @@
 //! Deadline-bound stdio for controller and generated SV peers.
-use crate::{
-    digital::{self, PeerOutput, Reply},
-    Result,
-};
+use super::{PeerStartError, PreparedSv, Result, Scratch, Session};
+use crate::digital::{self, PeerOutput, Reply};
 use std::{
     io::{self, BufRead, BufReader, Error, ErrorKind::TimedOut, Read, Write},
-    process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     rc::Rc,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+// Only probes, writes and final EOF are cheap. Even the first layout
+// can require a full wrapper build or RTL elaboration and JIT.
+pub(super) const CONTROL: Duration = Duration::from_secs(5);
+pub(super) const WORK: Duration = Duration::from_secs(300);
 type Bytes = io::Result<Vec<u8>>;
 
 fn receive<T>(rx: &Receiver<io::Result<T>>, end: Instant, phase: &str) -> io::Result<T> {
@@ -37,30 +41,47 @@ struct Pipe {
     result: Receiver<Bytes>,
 }
 
-impl Pipe {
-    fn call(&self, op: Request, end: Instant, phase: &str) -> Bytes {
-        self.request.send(op).map_err(Error::other)?;
-        receive(&self.result, end, phase)
-    }
-}
-
 pub(super) struct Input {
     pipe: Rc<Pipe>,
-    end: Instant,
     phase: &'static str,
+    budget: Duration,
+    progress: Arc<Mutex<Instant>>,
+    final_eof: Option<Instant>,
 }
 
 impl Input {
     pub fn arm(&mut self, phase: &'static str) {
         self.phase = phase;
-        self.end = Instant::now() + TIMEOUT;
+        *self.progress.lock().unwrap() = Instant::now();
+    }
+
+    pub fn finish(&mut self, phase: &'static str) {
+        self.phase = phase;
+        self.final_eof
+            .get_or_insert_with(|| Instant::now() + CONTROL);
+    }
+
+    fn deadline(&self) -> Instant {
+        self.final_eof
+            .unwrap_or_else(|| *self.progress.lock().unwrap() + self.budget)
     }
 }
 
 impl Read for Input {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let op = Request::Read(buf.len());
-        let bytes = self.pipe.call(op, self.end, self.phase)?;
+        self.pipe
+            .request
+            .send(Request::Read(buf.len()))
+            .map_err(Error::other)?;
+        // Stderr can advance the deadline during a blocked read. Wait for
+        // the same request, never rearming on fragments of a protocol frame.
+        let bytes = loop {
+            let end = self.deadline();
+            match receive(&self.pipe.result, end, self.phase) {
+                Err(e) if e.kind() == TimedOut && self.deadline() > end => continue,
+                result => break result?,
+            }
+        };
         buf[..bytes.len()].copy_from_slice(&bytes);
         Ok(bytes.len())
     }
@@ -77,9 +98,13 @@ impl Write for Writer {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.call(
-            Request::Write(std::mem::take(&mut self.1)),
-            Instant::now() + TIMEOUT,
+        self.0
+            .request
+            .send(Request::Write(std::mem::take(&mut self.1)))
+            .map_err(Error::other)?;
+        receive(
+            &self.0.result,
+            Instant::now() + CONTROL,
             "digital peer to read reply",
         )?;
         Ok(())
@@ -94,12 +119,13 @@ impl Drop for Writer {
 
 // Only one request can be outstanding. In particular we confirm writes before
 // accepting the next frame, and close stdin before reading the final EOF.
-// On timeout return directly to PreparedSv's kill/reap path. Joining a worker
+// On timeout return directly to the kill/reap path. Joining a worker
 // here could deadlock on the very descriptor we need the child to release.
-pub(super) fn connect(
-    mut input: BufReader<ChildStdout>,
-    output: ChildStdin,
-) -> io::Result<(BufReader<Input>, impl Write)> {
+fn connect(
+    mut input: impl Read + Send + 'static,
+    output: impl Write + Send + 'static,
+    budget: Duration,
+) -> io::Result<(BufReader<Input>, Writer)> {
     let (request, work) = mpsc::channel();
     let (done, result) = mpsc::channel();
     thread::Builder::new().spawn(move || {
@@ -131,64 +157,171 @@ pub(super) fn connect(
     let pipe = Rc::new(Pipe { request, result });
     let reader = Input {
         pipe: pipe.clone(),
-        end: Instant::now() + TIMEOUT,
         phase: "digital layout",
+        progress: Arc::new(Mutex::new(Instant::now())),
+        final_eof: None,
+        budget,
     };
     Ok((BufReader::new(reader), Writer(pipe, Vec::new())))
 }
 
-pub(super) struct Sv(pub usize);
-
-impl digital::HostProtocol for Sv {
-    fn exchange(
-        &self,
-        input: BufReader<ChildStdout>,
-        output: ChildStdin,
-        handle: &mut digital::Dispatch<'_>,
-    ) -> Result<()> {
-        let (mut input, output) = connect(input, output)?;
-        let mut reply: Reply = Some(Box::new(output));
-        let mut line = Vec::new();
-        let mut streaming = false;
-        loop {
-            line.clear();
-            let n = input
-                .by_ref()
-                .take(self.0 as u64 + 1)
-                .read_until(b'\n', &mut line)?;
-            if n == 0 {
-                return if reply.is_none() {
-                    Ok(())
-                } else {
-                    Err(digital::PeerEof::awaiting("SV protocol termination").into())
-                };
-            }
-            if !streaming && line.starts_with(super::SV_TAG.as_bytes()) {
-                if n > self.0 {
-                    return Err("SV protocol line exceeds frame size limit".into());
-                }
-                if !line.ends_with(b"\n") {
-                    return Err(digital::PeerEof::awaiting("a protocol frame ending in LF").into());
-                }
-                if !line.is_ascii() {
-                    return Err("expected an ASCII SV protocol frame".into());
-                }
-                handle(PeerOutput::Line(std::str::from_utf8(&line)?), &mut reply)?;
-                let phase = if reply.is_some() { "SV frame" } else { "EOF" };
-                input.get_mut().arm(phase);
-            } else if streaming || n > self.0 {
-                streaming = !line.ends_with(b"\n");
-                handle(PeerOutput::Chunk(&line), &mut reply)?;
+fn sv(
+    limit: usize,
+    input: &mut BufReader<Input>,
+    output: impl Write + 'static,
+    handle: &mut digital::Dispatch<'_>,
+) -> Result<()> {
+    let mut reply: Reply = Some(Box::new(output));
+    let mut line = Vec::new();
+    let mut streaming = false;
+    loop {
+        line.clear();
+        let n = input
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return if reply.is_none() {
+                Ok(())
             } else {
-                handle(PeerOutput::Text(&line), &mut reply)?;
+                Err(digital::PeerEof::awaiting("SV protocol termination").into())
+            };
+        }
+        if !streaming && line.starts_with(super::SV_TAG.as_bytes()) {
+            if n > limit {
+                return Err("SV protocol line exceeds frame size limit".into());
             }
+            if !line.ends_with(b"\n") {
+                return Err(digital::PeerEof::awaiting("a protocol frame ending in LF").into());
+            }
+            if !line.is_ascii() {
+                return Err("expected an ASCII SV protocol frame".into());
+            }
+            handle(PeerOutput::Line(std::str::from_utf8(&line)?), &mut reply)?;
+        } else if streaming || n > limit {
+            streaming = !line.ends_with(b"\n");
+            handle(PeerOutput::Chunk(&line), &mut reply)?;
+        } else {
+            handle(PeerOutput::Text(&line), &mut reply)?;
+        }
+        if reply.is_some() {
+            input.get_mut().arm("SV frame");
+        } else {
+            input.get_mut().finish("EOF");
         }
     }
 }
 
+// A peer may leave descendants holding the pipes. Keep the leader unreaped
+// until all required EOFs so a timeout can still stop the entire group.
+fn run<T>(
+    command: &mut Command,
+    stdin: Stdio,
+    exchange: impl FnOnce(&mut Child) -> Result<(T, Instant)>,
+) -> Result<(T, ExitStatus)> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    let mut child = command
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| PeerStartError(digital::start_error(command.get_program().as_ref(), e)))?;
+    let result = exchange(&mut child).and_then(|(value, end)| loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok((value, status));
+        }
+        if Instant::now() >= end {
+            return Err("timed out waiting for runner exit".into());
+        }
+        thread::sleep(Duration::from_millis(2));
+    });
+    if result.is_err() {
+        stop(&mut child);
+    }
+    result
+}
+
+fn forward(mut stderr: impl Read, mut out: impl Write, last: &Mutex<Instant>) -> io::Result<()> {
+    let mut buf = [0; 8192];
+    loop {
+        let n = stderr.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        *last.lock().unwrap() = Instant::now();
+        out.write_all(&buf[..n])?;
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Eof(pub Box<digital::PeerEof>, ExitStatus);
+
+impl std::fmt::Display for Eof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)?;
+        if !self.1.success() {
+            write!(f, ": SV simulation exited with {}", self.1)?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for Eof {}
+
+pub(super) fn exchange(
+    runner: &PreparedSv,
+    isolated: bool,
+    session: &Session,
+    limit: usize,
+    mut handle: impl FnMut(PeerOutput, &mut Reply) -> Result<()>,
+) -> Result<()> {
+    let dir = Scratch::new()?;
+    let mut command = runner.command(&dir, isolated)?;
+    let (eof, status) = run(&mut command, Stdio::piped(), |child| {
+        let (mut input, output) = connect(
+            child.stdout.take().unwrap(),
+            child.stdin.take().unwrap(),
+            WORK,
+        )?;
+        let last = input.get_ref().progress.clone();
+        let stderr = child.stderr.take().unwrap();
+        let (done, drained) = mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            let _ = done.send(forward(stderr, io::stderr(), &last));
+        })?;
+        let result = if let Some(controller) = &session.map.controller {
+            controller
+                .layout(session.stop.0)?
+                .exchange(&mut input, output, &mut handle)
+        } else {
+            sv(limit, &mut input, output, &mut handle)
+        };
+        // Unexpected EOF can precede a crash. Keep its exchange context and
+        // collect the exit status, but kill immediately on any other failure.
+        let eof = match result {
+            Err(e) => Some(e.downcast::<digital::PeerEof>()?),
+            Ok(()) => None,
+        };
+        // Preserve the launcher's short exit grace on premature EOF.
+        let end = input
+            .get_ref()
+            .final_eof
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(2));
+        receive(&drained, end, "runner stderr")?;
+        Ok((eof, end))
+    })?;
+    if let Some(eof) = eof {
+        return Err(Eof(eof, status).into());
+    }
+    if !status.success() {
+        return Err(format!("SV simulation exited with {status}").into());
+    }
+    Ok(())
+}
+
 // Probe and interface processes have no interactive protocol. Drain both
 // streams concurrently with a byte limit and one deadline through exit.
-pub(super) fn capture(command: &mut Command, limit: u64) -> Result<Output> {
+pub(super) fn capture(command: &mut Command, limit: u64, budget: Duration) -> Result<Output> {
     fn drain(pipe: impl Read + Send + 'static, limit: u64) -> io::Result<Receiver<Bytes>> {
         let (tx, rx) = mpsc::channel();
         thread::Builder::new().spawn(move || {
@@ -204,41 +337,19 @@ pub(super) fn capture(command: &mut Command, limit: u64) -> Result<Output> {
         Ok(rx)
     }
 
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(command, 0);
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| digital::start_error(command.get_program().as_ref(), e))?;
-    let end = Instant::now() + TIMEOUT;
-    let result = (|| -> Result<_> {
-        let stdout = drain(child.stdout.take().ok_or("missing runner stdout")?, limit)?;
-        let stderr = drain(
-            child.stderr.take().ok_or("missing runner stderr")?,
-            1024 * 1024,
-        )?;
+    let ((stdout, stderr), status) = run(command, Stdio::null(), |child| {
+        let end = Instant::now() + budget;
+        let stdout = drain(child.stdout.take().unwrap(), limit)?;
+        let stderr = drain(child.stderr.take().unwrap(), 1024 * 1024)?;
         let stdout = receive(&stdout, end, "runner stdout")?;
         let stderr = receive(&stderr, end, "runner stderr")?;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok(Output {
-                    status,
-                    stdout,
-                    stderr,
-                });
-            }
-            if Instant::now() >= end {
-                return Err("timed out waiting for runner exit".into());
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-    })();
-    if result.is_err() {
-        stop(&mut child);
-    }
-    result
+        Ok(((stdout, stderr), end))
+    })?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 // Only signal a private process group while its leader is unreaped.
@@ -256,4 +367,67 @@ pub(super) fn stop(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHORT: Duration = Duration::from_millis(200);
+
+    #[test]
+    fn stalled_layout_times_out() -> io::Result<()> {
+        let (reader, _peer) = io::pipe()?;
+        let start = Instant::now();
+        let (mut input, _output) = connect(reader, io::sink(), SHORT)?;
+        let err = input.fill_buf().unwrap_err();
+        assert!(start.elapsed() >= SHORT);
+        assert_eq!(err.kind(), TimedOut);
+        assert!(err.to_string().contains("digital layout"));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_frame_does_not_restart_the_budget() -> io::Result<()> {
+        let (reader, mut peer) = io::pipe()?;
+        let (mut input, _output) = connect(reader, io::sink(), SHORT)?;
+        input.get_mut().arm("V4 Drive");
+        let sender = thread::spawn(move || {
+            for byte in b"abc\n" {
+                thread::sleep(SHORT / 3);
+                let _ = peer.write_all(&[*byte]);
+            }
+        });
+        let err = input.read_line(&mut String::new()).unwrap_err();
+        assert_eq!(err.kind(), TimedOut);
+        assert!(err.to_string().contains("V4 Drive"));
+        sender.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn stderr_and_dut_text_extend_a_slow_sv_step() -> Result<()> {
+        let (reader, mut peer) = io::pipe()?;
+        let (mut input, output) = connect(reader, io::sink(), SHORT)?;
+        let last = input.get_ref().progress.clone();
+        let sender = thread::spawn(move || -> io::Result<()> {
+            for _ in 0..4 {
+                thread::sleep(SHORT / 3);
+                forward(&b"."[..], io::sink(), &last)?;
+            }
+            for _ in 0..4 {
+                thread::sleep(SHORT / 3);
+                writeln!(peer, "progress")?;
+            }
+            writeln!(peer, "{} 0", super::super::SV_TAG)
+        });
+        sv(64, &mut input, output, &mut |event, reply| {
+            if matches!(event, PeerOutput::Line(_)) {
+                reply.take();
+            }
+            Ok(())
+        })?;
+        sender.join().unwrap()?;
+        Ok(())
+    }
 }

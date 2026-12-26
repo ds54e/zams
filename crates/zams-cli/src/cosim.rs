@@ -63,8 +63,6 @@ use std::{
     path::{Path, PathBuf},
 };
 pub(crate) use tick::Tick;
-#[cfg(unix)]
-pub(crate) use vpi::PeerStartError;
 use zams_api::*;
 use zams_cli::{
     connect::{receiver, ConnectModuleBridge, LogicPin},
@@ -76,6 +74,16 @@ use zams_vams::connect::RailDrive;
 
 const STEP_BUDGET: usize = 256;
 const SV_TAG: &str = "ZAMS_COSIM";
+
+#[derive(Debug)]
+pub(crate) struct PeerStartError(String);
+
+impl std::fmt::Display for PeerStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for PeerStartError {}
 
 // seal_with_dense_groups charges four state vectors per dense span plus
 // allocation and staging metadata. Include spare stage capacity and round
@@ -3605,9 +3613,7 @@ fn exchange(
     } else {
         let drive_width = width(&map.d2a);
         let mut renewal = String::with_capacity(40);
-        let sv = (!external).then(|| runner.clone().with_protocol(pipe::Sv(limit)));
-        let runner = sv.as_ref().unwrap_or(runner);
-        runner.exchange_wire_lines(scalar_only, false, limit, |output, reply| {
+        pipe::exchange(runner, scalar_only, session, limit, |output, reply| {
             if external
                 && !matches!(&output,PeerOutput::Line(line) if line.starts_with("ZAMS_COSIM_OBS "))
             {
@@ -3658,10 +3664,8 @@ fn exchange(
             if !map.rtl.is_empty() && ipc_exchanges == 0 {
                 return crate::outcome::input(format!("observation elaboration: {error}"));
             }
-            if let (Some(range), Some(eof)) =
-                (&allowed, error.downcast_mut::<crate::digital::PeerEof>())
-            {
-                eof.at = Some(quantum.display(*range.end()));
+            if let (Some(range), Some(eof)) = (&allowed, error.downcast_mut::<pipe::Eof>()) {
+                eof.0.at = Some(quantum.display(*range.end()));
             }
             error
         })?;

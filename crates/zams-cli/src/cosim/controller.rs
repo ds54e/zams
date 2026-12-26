@@ -16,10 +16,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
-    io::{BufRead, Write},
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
-    process::{ChildStdin, ChildStdout, Command},
+    process::Command,
     rc::Rc,
+    sync::OnceLock,
 };
 use zams_vams::VerylProject;
 
@@ -35,6 +36,7 @@ pub(super) struct Controller {
     top: String,
     inputs: Option<String>,
     outputs: Option<String>,
+    layout: OnceLock<RunnerV4>,
 }
 
 // The codec checks typed field counts and values against the bindings.
@@ -207,6 +209,7 @@ pub(super) fn resolve<'a>(
         top: top.clone(),
         inputs: flags.get("--runner-a2d").cloned(),
         outputs: flags.get("--runner-d2a").cloned(),
+        layout: OnceLock::new(),
     }))
 }
 
@@ -318,7 +321,7 @@ impl Controller {
         command
             .args(["--emit-ports", "--top", &self.top])
             .args(&self.source_args);
-        let output = pipe::capture(&mut command, crate::source_text::MAX_DATA_BYTES)?;
+        let output = pipe::capture(&mut command, crate::source_text::MAX_DATA_BYTES, pipe::WORK)?;
         if !output.status.success() {
             let diagnostic = String::from_utf8_lossy(&output.stderr);
             if diagnostic.contains("is a process, which Simulator does not run") {
@@ -349,7 +352,11 @@ impl Controller {
         if self.check_processes {
             self.interface()?;
         }
-        let out = pipe::capture(Command::new(&self.program).arg("--protocol"), 256)?;
+        let out = pipe::capture(
+            Command::new(&self.program).arg("--protocol"),
+            256,
+            pipe::CONTROL,
+        )?;
         if out.stdout.starts_with(LEGACY.as_bytes()) {
             return Err(digital::upgrade(&self.program.display().to_string()));
         }
@@ -363,6 +370,14 @@ impl Controller {
             .into());
         }
         self.prepare_v4(session)
+    }
+
+    pub(super) fn layout(&self, stop: u64) -> Result<RunnerV4> {
+        let layout = self.layout.get().ok_or("missing controller layout")?;
+        Ok(RunnerV4 {
+            stop,
+            ..layout.clone()
+        })
     }
 }
 
@@ -380,16 +395,15 @@ impl Write for Capture {
     }
 }
 
-impl digital::HostProtocol for RunnerV4 {
+impl RunnerV4 {
     // OPEN and grant stay local. The scheduler also services private renewals
     // before returning the next public grant. Only Sense/Drive cross the pipe.
-    fn exchange(
+    pub(super) fn exchange(
         &self,
-        input: std::io::BufReader<ChildStdout>,
-        output: ChildStdin,
+        input: &mut BufReader<pipe::Input>,
+        mut output: impl Write,
         handle: &mut digital::Dispatch<'_>,
     ) -> Result<()> {
-        let (mut input, mut output) = pipe::connect(input, output)?;
         // Peek without consuming. Only EOF after the final Drive is normal.
         fn expect(input: &mut impl BufRead, phase: &'static str) -> Result<()> {
             if input.fill_buf()?.is_empty() {
@@ -400,12 +414,12 @@ impl digital::HostProtocol for RunnerV4 {
         // A pre-v0.24 runner can reject --multi-island before writing
         // anything. Let negotiation diagnose that as a capability mismatch.
         if !self.multi_island() {
-            expect(&mut input, "V4 layout")?;
+            expect(input, "V4 layout")?;
         }
-        self.negotiate(&mut input, &mut output)
+        self.negotiate(input, &mut output)
             .map_err(crate::outcome::input)?;
         input.get_mut().arm("V4 Resolve");
-        let resolved = self.resolve(&mut input).map_err(crate::outcome::input)?;
+        let resolved = self.resolve(input).map_err(crate::outcome::input)?;
         let capture = Capture::default();
         let mut reply: Reply = Some(Box::new(capture.clone()));
         let mut deliver = |line: &str| -> Result<()> { handle(PeerOutput::Line(line), &mut reply) };
@@ -430,8 +444,8 @@ impl digital::HostProtocol for RunnerV4 {
             self.sense(&mut output, tick, &senses)
                 .map_err(|e| format!("V4 Sense at tick {tick}: {e}"))?;
             input.get_mut().arm("V4 Drive");
-            expect(&mut input, "Drive")?;
-            let frame = self.drive_frame(&mut input, tick, &resolved)?;
+            expect(input, "Drive")?;
+            let frame = self.drive_frame(input, tick, &resolved)?;
             let grant = dispatch(&frame)?;
             if tick == self.stop {
                 break;
@@ -446,7 +460,7 @@ impl digital::HostProtocol for RunnerV4 {
             tick = next;
         }
         drop(output);
-        input.get_mut().arm("EOF after final Drive");
+        input.get_mut().finish("EOF after final Drive");
         if !input.fill_buf()?.is_empty() {
             return Err("unexpected V4 runner output after final Drive".into());
         }
@@ -693,7 +707,7 @@ impl Controller {
             args,
             session.stop_fs(),
         )?;
-        Ok(peer.with_protocol(RunnerV4 {
+        let layout = RunnerV4 {
             inputs,
             outputs,
             offer,
@@ -701,10 +715,17 @@ impl Controller {
             capture_bits,
             mapped_bits: super::width(&map.d2a),
             period: (session.mode == Mode::Sampled).then_some(session.period),
-            stop: session.stop.0,
+            // The same layout serves retimed sweep and Monte Carlo trials.
+            stop: 0,
             udn: map.udn != 0,
             logic_width: super::width(&map.d2a).max(1),
-        }))
+        };
+        if let Err(layout) = self.layout.set(layout) {
+            if self.layout.get() != Some(&layout) {
+                return Err("controller layout changed between trials".into());
+            }
+        }
+        Ok(peer)
     }
 }
 

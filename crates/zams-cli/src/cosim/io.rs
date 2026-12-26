@@ -182,6 +182,7 @@ pub(super) enum Binding {
     Ee(u64),
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct RunnerV4 {
     pub inputs: Vec<Binding>,
     pub offer: String,
