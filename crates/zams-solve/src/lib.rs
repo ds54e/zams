@@ -40,6 +40,7 @@ pub mod device;
 mod disk_io;
 pub(crate) mod dormancy;
 mod driver_breaks;
+pub mod dwr_controller;
 pub mod envelope;
 pub mod expr;
 mod fingerprint;
