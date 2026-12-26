@@ -17,8 +17,12 @@
 //!   and a failure `limit`. Use `sigma:{"r1":10}` for absolute card units or
 //!   `sigma:0.01` for 1% of each nominal magnitude. Draws bind to top-level
 //!   scalar R/C/L, DC sources, bare diode Is/Vt and explicit MOS W/L/M.
-//!   Without a limit the boundary is six linearized standard deviations
-//!   toward zero. The MPP search re-solves the circuit at every probe.
+//!   Set `direction:"below"` for failure at or below the limit, or
+//!   `direction:"above"` for failure at or above it. The nominal objective
+//!   must be strictly safe. Omitting `direction` assumes the nominal is safe.
+//!   Without a limit the boundary is six linearized standard deviations in
+//!   the requested direction (default toward zero). The MPP search re-solves
+//!   the circuit at every probe.
 //! * `snap.capture` takes an optional `time` in seconds (default zero) and
 //!   either a `node` for an external shunt or `load:"R1"` to make an
 //!   existing top-level resistor switchable. Pass the returned `snapshot` to
@@ -299,6 +303,7 @@ impl RpcServer {
                 "sigma",
                 "uncertainty",
                 "limit",
+                "direction",
             ],
             _ => return Err(Fault(-32601, method.into())),
         };
@@ -738,6 +743,9 @@ fn advance(sim: &mut Simulator, end: f64, samples: &mut Samples) -> Result<Optio
         }
         last = Some(sim.step(end)?.0);
     }
+    if sim.time != end {
+        return Err(AmsError::InvalidTime("transient missed the requested end time").into());
+    }
     Ok(last)
 }
 
@@ -1007,6 +1015,16 @@ fn evaluate(
     let names = &objective.names;
     let count = p.positive("top_k", Some(names.len()))?;
     let limit = p.number("limit")?;
+    // The limit state is positive on the safe side of the boundary.
+    let failure_sign = if p.get("direction").is_some() {
+        Some(match p.string("direction")?.as_str() {
+            "below" => 1.,
+            "above" => -1.,
+            _ => return Err(invalid("direction must be below or above")),
+        })
+    } else {
+        None
+    };
     let uncertainty = match (p.get("sigma"), p.get("uncertainty")) {
         (Some(_), Some(_)) => return Err(invalid("supply sigma only once")),
         (Some(s), None) if !s.starts_with('{') => {
@@ -1019,6 +1037,7 @@ fn evaluate(
         (Some(_), None) => Some(Sigma::Absolute(p.values("sigma")?)),
         (None, Some(_)) => Some(Sigma::Absolute(p.values("uncertainty")?)),
         _ if limit.is_some() => return Err(invalid("limit requires sigma")),
+        _ if failure_sign.is_some() => return Err(invalid("direction requires sigma")),
         _ => None,
     };
     let r = objective.solve(point, workers)?;
@@ -1050,7 +1069,7 @@ fn evaluate(
         )
         .unwrap();
         if let Some(sigma) = uncertainty {
-            let search = Search::new(deck, &objective, &r, sigma, limit)?;
+            let search = Search::new(deck, &objective, &r, sigma, limit, failure_sign)?;
             let report = search.run(&nominal, overrides, workers)?;
             let gradients = match report.grad_beta_wrt_p {
                 Some(g) => number_map(names, g)?,
@@ -1097,6 +1116,7 @@ struct Search<'a> {
     template: SpiceTemplate,
     draws: Vec<Draw>,
     draw_names: Vec<String>,
+    nominal_value: f64,
     limit: f64,
     sign: f64,
 }
@@ -1108,6 +1128,7 @@ impl<'a> Search<'a> {
         r: &Evaluation,
         sigma: Sigma,
         limit: Option<f64>,
+        failure_sign: Option<f64>,
     ) -> Result<Self> {
         let mut cards = deck.cards.clone();
         let mut draws = Vec::new();
@@ -1148,11 +1169,15 @@ impl<'a> Search<'a> {
         if matches!(&sigma, Sigma::Absolute(map) if map.len() != draws.len()) {
             return Err(invalid("sigma includes an unrequested parameter"));
         }
-        let limit = limit.unwrap_or_else(|| r.value - (6. * spread).copysign(r.value));
-        if draws.is_empty() || !limit.is_finite() || limit == r.value {
+        let sign = failure_sign.unwrap_or_else(|| (r.value - limit.unwrap_or(0.)).signum());
+        let limit = limit.unwrap_or(r.value - sign * (6. * spread));
+        if draws.is_empty() || !limit.is_finite() {
             return Err(invalid(
-                "expected nonempty sigma and a distinct finite failure limit",
+                "expected nonempty sigma and a finite failure limit",
             ));
+        }
+        if sign * (r.value - limit) <= 0. {
+            return Err(invalid("MPP requires a strictly safe nominal objective"));
         }
         let template = parse_cards(&cards)?;
         Ok(Self {
@@ -1160,8 +1185,9 @@ impl<'a> Search<'a> {
             template,
             draws,
             draw_names,
+            nominal_value: r.value,
             limit,
-            sign: (r.value - limit).signum(),
+            sign,
         })
     }
 
@@ -1188,6 +1214,11 @@ impl<'a> Search<'a> {
                 // own reassembled circuit, initial bias and exact adjoint.
                 let point = Point::build(&self.template, &values, None)?;
                 let r = self.objective.solve(&point, 1)?;
+                if u.iter().all(|&z| z == 0.) && r.value.to_bits() != self.nominal_value.to_bits() {
+                    return Err(AmsError::ProtocolViolation(
+                        "sigma binding changed the nominal objective".into(),
+                    ));
+                }
                 let mut grad_p: Vec<_> = r
                     .partials
                     .iter()
@@ -1215,6 +1246,27 @@ impl<'a> Search<'a> {
     }
 }
 
+// A whitespace field may also be a waveform, a model name or several
+// comma-separated assignments. Only replace a single complete value.
+fn is_draw_value(tok: &str) -> bool {
+    match tok.as_bytes() {
+        [b'\'', inner @ .., b'\''] => !inner.is_empty() && !inner.contains(&b'\''),
+        [b'{', inner @ .., b'}'] => {
+            let mut depth = 0_usize;
+            for byte in inner {
+                match byte {
+                    b'{' => depth += 1,
+                    b'}' if depth == 0 => return false,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            !inner.is_empty() && depth == 0
+        }
+        _ => zams_solve::expr::scalar(tok).is_ok(),
+    }
+}
+
 fn bind_draw(cards: &mut Vec<String>, name: &str, binding: &str) -> Result<()> {
     let (device, axis) = name.rsplit_once('.').unwrap_or((name, ""));
     let unsupported_axis = || unsupported(format!("cannot independently vary {name} on this deck"));
@@ -1228,16 +1280,24 @@ fn bind_draw(cards: &mut Vec<String>, name: &str, binding: &str) -> Result<()> {
     let mut fields: Vec<_> = cards[index].split_whitespace().map(str::to_owned).collect();
     let value = format!("{{{binding}}}");
     match (device.as_bytes()[0], axis, fields.len()) {
-        (b'r' | b'l' | b'c', "", 4) | (b'v' | b'i', "" | "dc", 4) => fields[3] = value,
-        (b'v' | b'i', "" | "dc", 5) if fields[3].eq_ignore_ascii_case("dc") => fields[4] = value,
-        (b'd', "is" | "vt", 5) => fields[if axis == "is" { 3 } else { 4 }] = value,
+        (b'r' | b'l' | b'c', "", 4) | (b'v' | b'i', "" | "dc", 4) if is_draw_value(&fields[3]) => {
+            fields[3] = value;
+        }
+        (b'v' | b'i', "" | "dc", 5)
+            if fields[3].eq_ignore_ascii_case("dc") && is_draw_value(&fields[4]) =>
+        {
+            fields[4] = value;
+        }
+        (b'd', "is" | "vt", 5) if is_draw_value(&fields[3]) && is_draw_value(&fields[4]) => {
+            fields[if axis == "is" { 3 } else { 4 }] = value;
+        }
         (b'm', "w" | "l" | "m", _) => {
             let field = fields
                 .iter_mut()
                 .skip(6)
                 .find(|s| {
                     s.split_once('=')
-                        .is_some_and(|(k, _)| k.eq_ignore_ascii_case(axis))
+                        .is_some_and(|(k, tok)| k.eq_ignore_ascii_case(axis) && is_draw_value(tok))
                 })
                 .ok_or_else(unsupported_axis)?;
             *field = format!("{axis}={value}");
@@ -1421,6 +1481,16 @@ C1 out 0 {c:e}
             assert_eq!(field(row, "parameter"), quote_json(name));
             assert!((number(row, "score") / score - 1.).abs() <= 1e-5);
         }
+    }
+
+    #[test]
+    fn advance_rejects_a_missed_horizon_even_by_one_ulp() {
+        let c = zams_solve::parse_netlist("V1 in 0 1\nR1 in 0 1k").unwrap();
+        let mut sim = Simulator::new(c, Config::default(), vec![], true).unwrap();
+        let mut samples = Vec::new();
+        let end = 1e-9_f64;
+        advance(&mut sim, end, &mut samples).unwrap();
+        assert!(advance(&mut sim, end.next_down(), &mut samples).is_err());
     }
 
     #[test]
@@ -1625,6 +1695,74 @@ C1 out 0 {c:e}
             &request(1, "sim.run", r#""session":1"#),
             -32001,
         );
+    }
+
+    #[test]
+    fn mpp_rejects_compact_pulse_as_dc_draw() {
+        let deck = "V1 in 0 PULSE(0,1.2,0,1n,1n,5n,10n)\nR1 in 0 1k\n.tran 100p 10n";
+        let params = r#""session":1,"analysis":"op","objective":"in","parameters":["V1.dc"],"sigma":{"V1.dc":0.01},"limit":0.06"#;
+        error(&mut loaded(deck, 1), &request(1, EVAL, params), -32005);
+    }
+
+    #[test]
+    fn mpp_rejects_diode_model_as_saturation_current_draw() {
+        let deck = "V1 a 0 -2\nD1 a k dmod 2\nR1 k 0 1k\n.model dmod D(IS=1e-8)";
+        let params = r#""session":1,"objective":"k","parameters":["d1.is"],"sigma":{"d1.is":1e-9},"limit":-2.1e-5"#;
+        error(&mut loaded(deck, 1), &request(1, EVAL, params), -32005);
+    }
+
+    #[test]
+    fn mos_draw_cannot_replace_multiple_assignments() {
+        for pair in ["W={w},L={l}", "W='w',L='l'"] {
+            let mut cards = vec![format!("M1 d g s b n {pair}")];
+            assert!(matches!(
+                bind_draw(&mut cards, "m1.w", "draw"),
+                Err(Fault(-32005, _))
+            ));
+        }
+    }
+
+    #[test]
+    fn mpp_requires_bit_exact_nominal_objective() {
+        let deck = Deck::load("V1 in 0 DC 1\nR1 in 0 1k").unwrap();
+        let params = Fields::parse(r#"{"objective":"in","parameters":["V1.dc"]}"#).unwrap();
+        let objective = Objective::parse(&deck.base, &params, 1).unwrap();
+        let r = objective.solve(&deck.base, 1).unwrap();
+        let search = Search::new(&deck, &objective, &r, Sigma::Relative(0.01), None, None).unwrap();
+        // Simulate a rewrite that changes the source by just one ULP.
+        let changed = [r.partials[0].nominal.next_up()];
+        let fault = search.run(&changed, &Values::new(), 1).unwrap_err();
+        assert!(fault.1.contains("nominal objective"), "{fault:?}");
+    }
+
+    #[test]
+    fn mpp_honors_the_requested_failure_side() {
+        let mut server = loaded(".param v=1\nV1 in 0 'v'\nR1 in 0 1k", 1);
+        let base = r#""session":1,"objective":"in","parameters":["V1.dc"]"#;
+        for bad in [
+            r#""direction":"below""#,
+            r#""sigma":0.01,"direction":"either""#,
+        ] {
+            error(
+                &mut server,
+                &request(1, EVAL, &format!("{base},{bad}")),
+                -32602,
+            );
+        }
+        for (direction, safe_limit, violated_limit, shift) in
+            [("below", 0.94, 1.06, -6.), ("above", 1.06, 0.94, 6.)]
+        {
+            let params = format!(r#"{base},"sigma":0.01,"direction":"{direction}""#);
+            for limit in [violated_limit, 1.] {
+                let bad = format!(r#"{params},"limit":{limit}"#);
+                error(&mut server, &request(1, EVAL, &bad), -32602);
+            }
+            for good in [format!(r#"{params},"limit":{safe_limit}"#), params] {
+                let reply = call(&mut server, EVAL, &good);
+                let mpp = field(&reply, "mpp");
+                assert!((number(field(mpp, "u_star"), "V1.dc") - shift).abs() < 1e-10);
+            }
+        }
     }
 
     #[test]
