@@ -409,6 +409,31 @@ fn batch_csv(b: &Bench, cards: &str, threads: &str) -> String {
 }
 
 #[test]
+fn probe_aliases_preserve_signal_selection_and_validate_both_operands() {
+    let b = Bench::new();
+    let run = |card: &str| batch_csv(&b, &format!(".tran 1n 2n\n{card}"), "1");
+    assert_eq!(
+        run(".probe tran vout=par('v(out)*2')"),
+        run(".probe tran par('v(out)*2')")
+    );
+    assert_eq!(run(".probe tran vout=v(out)"), run(".probe tran v(out)"));
+    assert_eq!(
+        run(".probe tran gain = par('v(out)*2') vout = v(out), i(vin)"),
+        run(".probe tran v(out) i(vin)")
+    );
+    reject(
+        &[
+            (".probe tran vout=", "missing signal"),
+            (".probe tran =v(out)", ".probe"),
+            (".probe tran bad-name=v(out)", "invalid probe alias"),
+            (".probe tran vout=v(out,)", "reference node"),
+            (".probe tran vout=bogus", "unknown signal"),
+        ],
+        "\n.tran 1n 2n",
+    );
+}
+
+#[test]
 fn noise_and_sensitivity_frequency_units_preserve_sweep_bytes() {
     let b = Bench::new();
     let plain = ".noise v(out,0) Vin lin 2 1k 1meg

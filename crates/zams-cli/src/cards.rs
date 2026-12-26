@@ -754,13 +754,16 @@ fn output_operands<'a>(directive: &str, args: &'a str) -> (&'a str, &'a str) {
     }
 }
 
+fn probe_identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && zams_solve::expr::identifier_len(name) == name.len()
+}
+
 fn advisory_probe(label: &str) -> bool {
     let Some((name, args)) = label.strip_suffix(')').and_then(|s| s.split_once('(')) else {
         return false;
     };
-    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && zams_solve::expr::identifier_len(name) == name.len()
-        && check_comma_fields(args).is_ok()
+    probe_identifier(name) && check_comma_fields(args).is_ok()
 }
 
 fn parse_output_card(directive: &str, args: &str) -> Result<Vec<crate::probe_core::Signal>> {
@@ -790,7 +793,17 @@ pub(crate) fn parse_signals(
         if group.is_empty() {
             return Err("empty probe between separators".into());
         }
-        for label in crate::front::tokens(group)? {
+        let mut labels = crate::front::tokens(group)?.into_iter().peekable();
+        while let Some(mut label) = labels.next() {
+            // HSPICE .probe aliases leave the underlying signal selection unchanged.
+            if directive == ".probe" && labels.next_if_eq(&"=").is_some() {
+                if !probe_identifier(label) {
+                    return Err(format!("invalid probe alias {label:?}").into());
+                }
+                label = labels
+                    .next()
+                    .ok_or_else(|| format!("missing signal for probe alias {label:?}"))?;
+            }
             // Validate device selectors even when a CLI probe overrides this
             // card. Include the commercial LX/LV shorthand in the same check.
             let mos = commercial::mos_signal(label)?;
