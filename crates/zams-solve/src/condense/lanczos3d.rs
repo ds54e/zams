@@ -126,6 +126,9 @@ impl Border {
         let mut bb = vec![vec![0.; p]; p];
         for i in 0..a.dim() {
             for &(j, v) in a.row(i) {
+                if !v.is_finite() {
+                    return Err(error("nonfinite RC stamp"));
+                }
                 if j >= a.dim() || a.get(j, i) != v {
                     return Err(error("asymmetric RC stamp"));
                 }
@@ -211,9 +214,10 @@ impl Factor {
         #[cfg(test)]
         let total = std::time::Instant::now();
         // Symmetric CSR is CSC. Never introduce structural zeroes from T.
-        let mut ptr = vec![0];
-        let mut rows = Vec::new();
-        let mut values = Vec::new();
+        let mut ptr = Vec::with_capacity(g.dim() + 1);
+        ptr.push(0);
+        let mut rows = Vec::with_capacity(g.nnz());
+        let mut values = Vec::with_capacity(rows.capacity());
         for i in 0..g.dim() {
             for &(j, v) in g.row(i) {
                 if v != 0. {
@@ -259,6 +263,34 @@ impl Factor {
                 .map_err(|_| error("RC solve failed"))?;
             Ok(x)
         })
+    }
+
+    // On one worker use the factor's four-lane scratch. It traverses L in
+    // the same order per RHS and needs no copy of the numeric workspace.
+    fn solve_block(&mut self, rhs: &[Vec<f64>], workers: usize) -> Result<Columns> {
+        if workers != 1 || rhs.len() < 4 {
+            return self.solve_panel(rhs, workers);
+        }
+        let mut out = Vec::with_capacity(rhs.len());
+        let (groups, tail) = rhs.as_chunks::<4>();
+        for [a, b, c, d] in groups {
+            for (i, dst) in self.ws.rhs4_mut().iter_mut().enumerate() {
+                *dst = [a[i], b[i], c[i], d[i]];
+            }
+            self.plan
+                .apply_multi4(&mut self.ws)
+                .map_err(|_| error("RC solve failed"))?;
+            let solved = self.ws.rhs4_mut();
+            for lane in 0..4 {
+                let col: Vec<_> = solved.iter().map(|row| row[lane]).collect();
+                check(&col)?;
+                out.push(col);
+            }
+        }
+        for col in tail {
+            out.push(self.solve(col.clone())?);
+        }
+        Ok(out)
     }
 
     // For a symmetric Z-matrix, diagonal scaling by a positive w gives
@@ -388,7 +420,7 @@ impl Projection {
     }
 
     fn new(
-        a: &Interior,
+        a: &mut Interior,
         gb: &Border,
         cb: &Border,
         nets: Option<&[usize]>,
@@ -400,7 +432,7 @@ impl Projection {
             let (x, e, s0, err) = Self::net_lift(a, gb, ports)?;
             (x, Some((e, s0, err)))
         } else {
-            (a.factor.solve_panel(&gb.ib, a.workers)?, None)
+            (a.factor.solve_block(&gb.ib, a.workers)?, None)
         };
         times.dc += t.elapsed();
         let t = Instant::now();
@@ -408,19 +440,20 @@ impl Projection {
             (e, Some(s0), Some(err))
         } else {
             let e = columns(p, a.workers, |j| {
-                let mut e = gb.ib[j].clone();
-                axpy(&mut e, -1., &a.g.product(&x[j]));
-                Ok(e)
+                Ok(gb.ib[j]
+                    .iter()
+                    .zip(a.g.product_rows(&x[j]))
+                    .map(|(b, v)| b - v)
+                    .collect())
             })?;
             (e, None, None)
         };
         let f = columns(p, a.workers, |j| {
-            let mut f = cb.ib[j].clone();
-            axpy(&mut f, -1., &a.c.product(&x[j]));
-            for v in &mut f {
-                *v *= a.high;
-            }
-            Ok(f)
+            Ok(cb.ib[j]
+                .iter()
+                .zip(a.c.product_rows(&x[j]))
+                .map(|(b, v)| (b - v) * a.high)
+                .collect())
         })?;
         // P' A P, P = [I; -X]. Include the computed DC solve defect.
         let moment = |b: &Border, v: &Columns, scale: f64| -> Result<Columns> {
@@ -511,16 +544,22 @@ fn micro(a: &[Quad], b: &[Quad]) -> [Quad; 4] {
 
 const TILE: usize = 512;
 
-fn pack(src: &[Vec<f64>], start: usize, n: usize) -> Vec<Quad> {
+fn pack(src: &[Vec<f64>], n: usize) -> Vec<Quad> {
     let mut buf = vec![[0.; 4]; src.len().div_ceil(4) * n];
     for (tile, x) in buf.chunks_mut(n).zip(src.chunks(4)) {
         for (i, col) in x.iter().enumerate() {
-            for (row, &v) in tile.iter_mut().zip(&col[start..start + n]) {
+            for (row, &v) in tile.iter_mut().zip(col) {
                 row[i] = v;
             }
         }
     }
     buf
+}
+
+// Borrow four column slices directly. The final group repeats its last
+// column for padding, which is discarded when unpacking the result.
+fn slab(x: &[Vec<f64>], first: usize, rows: usize) -> [&[f64]; 4] {
+    std::array::from_fn(|i| &x[i.min(x.len() - 1)][first..first + rows])
 }
 
 // Gram matrix in column order. For a symmetric product calculate
@@ -530,6 +569,9 @@ fn gram(x: &[Vec<f64>], y: &[Vec<f64>], sym: bool, workers: usize) -> Result<Col
         return Ok(vec![]);
     }
     let n = x[0].len();
+    if n == 0 {
+        return Err(error("empty Lanczos interior"));
+    }
     let mut parts = vec![vec![]; n.div_ceil(TILE)];
     let nx = x.len().div_ceil(4);
     let ny = y.len().div_ceil(4);
@@ -537,11 +579,21 @@ fn gram(x: &[Vec<f64>], y: &[Vec<f64>], sym: bool, workers: usize) -> Result<Col
         let first = i * TILE;
         let rows = TILE.min(n - first);
         dst.reserve(if sym { ny * (ny + 1) / 2 } else { nx * ny });
-        let a = pack(x, first, rows);
-        let b = pack(y, first, rows);
-        for (j, col) in b.chunks_exact(rows).enumerate() {
-            for row in a.chunks_exact(rows).take(if sym { j + 1 } else { nx }) {
-                dst.push(micro(row, col));
+        for (j, col) in y.chunks(4).enumerate() {
+            let [u, v, w, z] = slab(col, first, rows);
+            for row in x.chunks(4).take(if sym { j + 1 } else { nx }) {
+                let [a, b, c, d] = slab(row, first, rows);
+                let mut tile = [[0.; 4]; 4];
+                for k in 0..rows {
+                    let left = [a[k], b[k], c[k], d[k]];
+                    let right = [u[k], v[k], w[k], z[k]];
+                    for j in 0..4 {
+                        for i in 0..4 {
+                            tile[j][i] += left[i] * right[j];
+                        }
+                    }
+                }
+                dst.push(tile);
             }
         }
         Ok(())
@@ -584,7 +636,19 @@ fn gram(x: &[Vec<f64>], y: &[Vec<f64>], sym: bool, workers: usize) -> Result<Col
 fn update(target: &mut [Vec<f64>], x: &[Vec<f64>], a: &Columns, workers: usize) -> Result<()> {
     let n = x[0].len();
     let w = x.len();
-    let b = pack(a, 0, w);
+    let b = pack(a, w);
+    // QR factors are triangular. Trim only all-zero ends of each group.
+    // Inputs are finite and each micro sum starts at +0, so adding a
+    // signed zero cannot change any accumulator, even on cancellation.
+    let active: Vec<_> = b
+        .chunks_exact(w)
+        .map(|col| {
+            let live = |row: &Quad| row.iter().any(|&v| v != 0.);
+            let lo = col.iter().position(live).unwrap_or(0);
+            let hi = col.iter().rposition(live).map_or(0, |i| i + 1);
+            (lo..hi, &col[lo..hi])
+        })
+        .collect();
     let mut jobs: Vec<_> = (0..n.div_ceil(TILE))
         .map(|_| Vec::with_capacity(target.len()))
         .collect();
@@ -600,13 +664,18 @@ fn update(target: &mut [Vec<f64>], x: &[Vec<f64>], a: &Columns, workers: usize) 
         for r in (0..rows).step_by(4) {
             let take = (rows - r).min(4);
             for (row, col) in buf.iter_mut().zip(x) {
-                row[..take].copy_from_slice(&col[first + r..first + r + take]);
+                let src = &col[first + r..];
+                if take == 4 {
+                    *row = *src.first_chunk().unwrap();
+                } else {
+                    row[..take].copy_from_slice(&src[..take]);
+                }
             }
-            for (d, c) in dst.chunks_mut(4).zip(b.chunks_exact(w)) {
-                let tile = micro(&buf, c);
+            for (d, (range, c)) in dst.chunks_mut(4).zip(&active) {
+                let tile = micro(&buf[range.clone()], c);
                 for (out, v) in d.iter_mut().zip(tile) {
-                    for k in 0..take {
-                        out[r + k] += v[k];
+                    for (dst, add) in out[r..].iter_mut().zip(v) {
+                        *dst += add;
                     }
                 }
             }
@@ -650,6 +719,7 @@ fn shift_diagonal(a: &mut [Vec<f64>], s: f64) {
 // Keep the rectangular factor even when columns are dropped. Their
 // actual defects enter the certificate before accepting the model.
 fn qr(m: &Columns, limit: usize, scale: f64) -> Result<(Columns, Columns)> {
+    check(&[scale])?;
     let n = m.len();
     let mut r: Columns = vec![vec![]; n];
     let mut inv: Columns = vec![];
@@ -733,9 +803,9 @@ struct Panel {
     gram: Columns,
 }
 impl Panel {
-    fn new(a: &Interior, rhs: &Columns, times: &mut Timings) -> Result<Self> {
+    fn new(a: &mut Interior, rhs: &Columns, times: &mut Timings) -> Result<Self> {
         let now = Instant::now();
-        let x = a.factor.solve_panel(rhs, a.workers)?;
+        let x = a.factor.solve_block(rhs, a.workers)?;
         times.solve += now.elapsed();
         let now = Instant::now();
         let gram = gram(rhs, &x, true, a.workers)?;
@@ -784,7 +854,7 @@ impl Basis {
             return Ok(false);
         }
         let rank = inv.len();
-        let mut q = columns(rank, w, |_| Ok(vec![0.; n]))?;
+        let mut q: Columns = (0..rank).map(|_| vec![0.; n]).collect();
         update(&mut q, &panel.x, &inv, w)?;
         if start > 0 {
             // Local reorthogonalization. The small correction and any
@@ -798,7 +868,18 @@ impl Basis {
         } else {
             self.y0 = transpose(&r);
         }
-        let mut gq = columns(rank, w, |j| Ok(a.g.product(&q[j])))?;
+        // QR can only shrink the panel. Reuse its columns for both GQ passes.
+        let mut gq = panel.x;
+        gq.truncate(rank);
+        let apply_g = |dst: &mut Columns, q: &Columns| {
+            parallel_indexed_jobs(dst.iter_mut().zip(q), w, |_, (out, col)| {
+                for (v, sum) in out.iter_mut().zip(a.g.product_rows(col)) {
+                    *v = sum;
+                }
+                check(out)
+            })
+        };
+        apply_g(&mut gq, &q)?;
         if self.transient && previous > 0 {
             // Local orthogonality suffices for the transfer-function bound,
             // but repeated converged Ritz vectors would count a physical
@@ -810,7 +891,7 @@ impl Basis {
                 *v = -*v;
             }
             update(&mut q, &self.q[..previous], &cross, w)?;
-            gq = columns(rank, w, |j| Ok(a.g.product(&q[j])))?;
+            apply_g(&mut gq, &q)?;
         }
         times.orthogonalize += now.elapsed();
         let now = Instant::now();
@@ -1019,8 +1100,23 @@ impl Modes {
         for (i, row) in s.iter_mut().enumerate() {
             axpy(&mut row[..=i], t, &ce[i][..=i]);
         }
-        for (&lambda, y) in self.lambda.iter().zip(&self.y) {
-            let gain = -t * t / (1. + t * lambda);
+        // Stream each Schur row once per pair of modes. The two updates
+        // have to round separately, in eigenvector order.
+        let gain = |lambda| -t * t / (1. + t * lambda);
+        let (pairs, tail) = self.y.as_chunks::<2>();
+        let (poles, rest) = self.lambda.as_chunks::<2>();
+        for ([a, b], lambda) in pairs.iter().zip(poles) {
+            let [u, v] = lambda.map(gain);
+            for (i, row) in s.iter_mut().enumerate() {
+                let (p, q) = (u * a[i], v * b[i]);
+                for ((dst, &x), &y) in row[..=i].iter_mut().zip(a).zip(b) {
+                    *dst += p * x;
+                    *dst += q * y;
+                }
+            }
+        }
+        for (&lambda, y) in rest.iter().zip(tail) {
+            let gain = gain(lambda);
             for (i, row) in s.iter_mut().enumerate() {
                 axpy(&mut row[..=i], gain * y[i], &y[..=i]);
             }
@@ -1044,16 +1140,23 @@ struct DualGram {
 }
 
 impl DualGram {
-    fn new(a: &Interior, b: &Columns) -> Result<Self> {
-        let x = a.factor.solve_panel(b, a.workers)?;
+    fn new(a: &Interior, b: &Columns, next: Option<&Panel>) -> Result<Self> {
+        // A predictor-triggered audit already solved this exact terminal
+        // panel. Keep its solution alive for extension if the audit fails.
+        let solved;
+        let (x, gram) = if let Some(panel) = next {
+            (&panel.x, panel.gram.clone())
+        } else {
+            solved = a.factor.solve_panel(b, a.workers)?;
+            (&solved, gram(b, &solved, true, a.workers)?)
+        };
         let mut defects = vec![0.; b.len()];
         parallel_indexed_jobs(defects.iter_mut(), a.workers, |i, v| {
             *v = solve_defect(a.g, &b[i], &x[i]);
             Ok(())
         })?;
         let defect = defects.iter().sum::<f64>();
-        let gram = gram(b, &x, true, a.workers)?;
-        let slack = 2. * frob(&x) * (defect.sqrt() + a.g.dim() as f64 * f64::EPSILON * frob(b))
+        let slack = 2. * frob(x) * (defect.sqrt() + a.g.dim() as f64 * f64::EPSILON * frob(b))
             + defect / a.alpha;
         check(&[slack])?;
         Ok(Self { gram, slack })
@@ -1076,13 +1179,30 @@ impl DualGram {
         if x.is_empty() {
             return 0.;
         }
-        let xt = transpose(x);
-        let v = product(&self.gram, &xt);
-        let energy = if fourth {
-            frob(&product(x, &v))
-        } else {
-            v.iter().zip(&xt).map(|(r, s)| dot(r, s)).sum::<f64>().abs()
-        };
+        // Consume one column of X' at a time. Both products and the
+        // Frobenius sum retain their original column order.
+        let mut col = vec![0.; x.len()];
+        let mut v = vec![0.; x.len()];
+        let mut image = vec![0.; if fourth { x[0].len() } else { 0 }];
+        let sum = (0..x[0].len())
+            .map(|i| {
+                v.fill(0.);
+                for ((u, row), g) in col.iter_mut().zip(x).zip(&self.gram) {
+                    *u = row[i];
+                    axpy(&mut v, *u, g);
+                }
+                if fourth {
+                    image.fill(0.);
+                    for (&w, row) in v.iter().zip(x) {
+                        axpy(&mut image, w, row);
+                    }
+                    dot(&image, &image)
+                } else {
+                    dot(&v, &col)
+                }
+            })
+            .sum::<f64>();
+        let energy = if fourth { sum.sqrt() } else { sum.abs() };
         let eps = self.slack + (x.len() + 1) as f64 * 8. * f64::EPSILON * frob(&self.gram);
         (energy + eps * frob(x).powi(2)).sqrt()
     }
@@ -1150,7 +1270,14 @@ struct Bounds {
 }
 
 impl Bounds {
-    fn new(a: &Interior, p: &Projection, b: &Basis, u: &Columns, m: &Modes) -> Result<Self> {
+    fn new(
+        a: &Interior,
+        p: &Projection,
+        b: &Basis,
+        u: &Columns,
+        m: &Modes,
+        next: Option<&Panel>,
+    ) -> Result<Self> {
         let r = u.len();
         let fy = frob(&m.y);
         let ranges: Vec<_> = (0..r)
@@ -1178,7 +1305,7 @@ impl Bounds {
             return Err(error("lost modal orthogonality"));
         }
         let load = (rotation + 4. * (p.s0.len() + 1) as f64 * f64::EPSILON) * fy;
-        let last = DualGram::new(a, &b.terminal)?;
+        let last = DualGram::new(a, &b.terminal, next)?;
         let history = DualGram::euclidean(a, &b.terminal)?;
         let leak = if r == 0 {
             0.
@@ -1334,11 +1461,15 @@ struct BandCheck<'a> {
 impl<'a> BandCheck<'a> {
     fn new(p: &'a Projection, m: &'a Modes, b: &'a Bounds, tol: f64) -> Self {
         let panels = |matrix: &Columns| {
-            if matrix.is_empty() {
-                vec![]
-            } else {
-                pack(&transpose(matrix), 0, matrix.len())
+            let n = matrix.len();
+            let groups = matrix.first().map_or(0, |row| row.len().div_ceil(4));
+            let mut packed = vec![[0.; 4]; groups * n];
+            for (i, row) in matrix.iter().enumerate() {
+                for (j, chunk) in row.chunks(4).enumerate() {
+                    packed[j * n + i][..chunk.len()].copy_from_slice(chunk);
+                }
             }
+            packed
         };
         Self {
             p,
@@ -1352,21 +1483,20 @@ impl<'a> BandCheck<'a> {
 
     // U_last diag(coeff) Y in O(p^2 r). The same modal panels serve
     // every real endpoint and every Taylor coefficient on both axes.
-    fn contract(&self, coeff: &[Complex], imag: bool, out: &mut Columns) {
+    fn contract(&self, coeff: &[Complex], imag: bool, out: &mut Columns, weighted: &mut [Quad]) {
         let n = coeff.len();
         if n == 0 {
             return;
         }
-        let mut weighted = vec![[0.; 4]; n];
         for (src, rows) in self.last.chunks_exact(n).zip(out.chunks_mut(4)) {
-            for ((x, w), d) in src.iter().zip(coeff).zip(&mut weighted) {
+            for ((x, w), d) in src.iter().zip(coeff).zip(weighted.iter_mut()) {
                 let c = if imag { w.im } else { w.re };
                 for k in 0..4 {
                     d[k] = x[k] * c;
                 }
             }
             for (j, panel) in self.y.chunks_exact(n).enumerate() {
-                for (tile, row) in micro(panel, &weighted).iter().zip(rows.iter_mut()) {
+                for (tile, row) in micro(panel, weighted).iter().zip(rows.iter_mut()) {
                     for (dst, &v) in row[4 * j..].iter_mut().zip(tile) {
                         *dst = v;
                     }
@@ -1407,14 +1537,15 @@ impl<'a> BandCheck<'a> {
             z2 += (hi / (one + s(hi) * v).abs()).powi(2) * dot(y, y);
         }
         let mut real = vec![vec![0.; self.p.ce.len()]; m.last.first().map_or(0, Vec::len)];
-        let mut imaginary = real.clone();
+        let mut imaginary = if imag { real.clone() } else { vec![] };
+        let mut weighted = vec![[0.; 4]; coeff.len()];
         let mut dual = 0.;
         let mut euclidean = 0.;
         let order = if lo == hi { 0 } else { 7 };
         for j in 0..=order {
-            self.contract(&coeff, false, &mut real);
+            self.contract(&coeff, false, &mut real, &mut weighted);
             if imag {
-                self.contract(&coeff, true, &mut imaginary);
+                self.contract(&coeff, true, &mut imaginary, &mut weighted);
             }
             let weight = |g: &DualGram, fourth: bool| {
                 let v = g.weighted(&real, fourth);
@@ -1711,7 +1842,7 @@ impl<'a> BlockLanczosModalRc<'a> {
         times.validate = now.elapsed();
         let factor = Factor::new(g_ii)?;
         let now = Instant::now();
-        let interior = Interior {
+        let mut interior = Interior {
             g: g_ii,
             c: c_ii,
             high,
@@ -1720,14 +1851,14 @@ impl<'a> BlockLanczosModalRc<'a> {
             workers,
         };
         times.cw = now.elapsed();
-        let p = Projection::new(&interior, g_ib, c_ib, nets, &mut times)?;
+        let p = Projection::new(&mut interior, g_ib, c_ib, nets, &mut times)?;
         psd(p.s0.clone())?;
         let mut b = Basis {
             transient: density.is_some(),
             terminal: p.f.clone(),
             ..Basis::default()
         };
-        let mut panel = Panel::new(&interior, &b.terminal, &mut times)?;
+        let mut panel = Panel::new(&mut interior, &b.terminal, &mut times)?;
         loop {
             let extended = b.extend(&interior, &p, panel, &mut times)?;
             if density.is_some_and(|nnz| !LanczosBlock::fits(nnz, ports, b.q.len())) {
@@ -1741,7 +1872,7 @@ impl<'a> BlockLanczosModalRc<'a> {
             let next = if done {
                 None
             } else {
-                Some(Panel::new(&interior, &b.terminal, &mut times)?)
+                Some(Panel::new(&mut interior, &b.terminal, &mut times)?)
             };
             // The early predictor uses dynamic moments only. For the
             // indicator lift the tiny static scale is often decisive.
@@ -1766,7 +1897,7 @@ impl<'a> BlockLanczosModalRc<'a> {
                     }
                 }
                 psd(cinf)?;
-                let bounds = Bounds::new(&interior, &p, &b, &rotation, &modes)?;
+                let bounds = Bounds::new(&interior, &p, &b, &rotation, &modes, next.as_ref())?;
                 times.bounds += now.elapsed();
                 let now = Instant::now();
                 let certificate = BandCheck::new(&p, &modes, &bounds, tol).certify(&band, workers);
@@ -1818,7 +1949,7 @@ impl<'a> BlockLanczosModalRc<'a> {
         let t = self.normalized(k)?;
         let a = &self.interior;
         let ports = self.p.s0.len();
-        let lift = columns(ports, a.workers, |j| {
+        let weights = columns(ports, a.workers, |j| {
             let mut z = vec![0.; self.q.len()];
             for ((u, &v), y) in self
                 .rotation
@@ -1828,20 +1959,25 @@ impl<'a> BlockLanczosModalRc<'a> {
             {
                 axpy(&mut z, t * y[j] / (1. + t * v), u);
             }
-            let mut x = vec![0.; a.g.dim()];
-            for (&w, q) in z.iter().zip(&self.q) {
-                axpy(&mut x, w, q);
+            Ok(z)
+        })?;
+        let mut lift: Columns = (0..ports).map(|_| vec![0.; a.g.dim()]).collect();
+        if !self.q.is_empty() {
+            update(&mut lift, &self.q, &weights, a.workers)?;
+            for col in &lift {
+                check(col)?;
             }
-            Ok(x)
-        })?;
+        }
         let residual = columns(ports, a.workers, |j| {
-            let mut r = self.p.e[j].clone();
-            axpy(&mut r, t, &self.p.f[j]);
-            axpy(&mut r, -1., &a.g.product(&lift[j]));
-            axpy(&mut r, -t, &a.t_product(&lift[j]));
-            Ok(r)
+            Ok(self.p.e[j]
+                .iter()
+                .zip(&self.p.f[j])
+                .zip(a.g.product_rows(&lift[j]))
+                .zip(a.c.product_rows(&lift[j]))
+                .map(|(((&e, &f), g), c)| e + t * f - g - t * (a.high * c))
+                .collect())
         })?;
-        let DualGram { gram, slack } = DualGram::new(a, &residual)?;
+        let DualGram { gram, slack } = DualGram::new(a, &residual, None)?;
         let s = self.eval_schur(k)?;
         let discrepancy = symmetric(ports, |i, j| {
             let trial = self.p.s0[i][j] + t * self.p.ce[i][j]
@@ -2143,6 +2279,9 @@ impl ModalPencil {
     // Rank zero is exact only for an unforced block. Still require the
     // reciprocal passive stamps and a resolved DC grounding certificate.
     pub(super) fn isolated(rows: &[usize], g: &Matrix, c: &Matrix) -> Result<Self> {
+        if rows.is_empty() || g.dim() != rows.len() || c.dim() != rows.len() {
+            return Err(error("invalid isolated RC interior"));
+        }
         let empty = Border {
             ib: vec![],
             bb: vec![],
@@ -2825,6 +2964,71 @@ mod tests {
     }
 
     #[test]
+    fn lanczos_partial_tiles_match_ordered_products() -> Result<()> {
+        let rows = 2 * TILE + 3;
+        let x: Columns = (0..7)
+            .map(|j| {
+                (0..rows)
+                    .map(|i| ((17 * i + 13 * j) % 31) as f64 / 7. - 2.)
+                    .collect()
+            })
+            .collect();
+        let mut a = vec![vec![-0.; x.len()]; 5];
+        for (i, col) in a.iter_mut().take(4).enumerate() {
+            col[1..=i + 1].fill(i as f64 / 3. - 0.5);
+        }
+        let mut reference = vec![vec![-0.; rows]; a.len()];
+        let mut actual = reference.clone();
+        for (out, col) in reference.iter_mut().zip(product(&x, &a)) {
+            axpy(out, 1., &col);
+        }
+        update(&mut actual, &x, &a, 4)?;
+        for (u, v) in actual.iter().flatten().zip(reference.iter().flatten()) {
+            assert_eq!(u.to_bits(), v.to_bits());
+        }
+        let g = gram(&x, &actual, false, 4)?;
+        for (col, y) in g.iter().zip(&actual) {
+            for (&v, z) in col.iter().zip(&x) {
+                let expected = y
+                    .chunks(TILE)
+                    .zip(z.chunks(TILE))
+                    .map(|(y, z)| y.iter().zip(z).fold(0., |s, (a, b)| s + a * b))
+                    .reduce(|s, t| s + t)
+                    .unwrap();
+                assert_eq!(v.to_bits(), expected.to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lanczos_invalid_interiors_and_rank_breakdown() -> Result<()> {
+        let empty = Matrix::new(0);
+        assert!(ModalPencil::isolated(&[], &empty, &empty).is_err());
+        assert!(Border::split(&Matrix::new(1), 1).is_err());
+        assert!(gram(&[vec![]], &[vec![]], true, 1).is_err());
+        let (g, c) = grid(2);
+        let (gi, gb) = Border::split(&g, 2)?;
+        let (ci, cb) = Border::split(&c, 2)?;
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut stamp = g.clone();
+            stamp.add(0, 0, bad);
+            assert!(Border::split(&stamp, 2).is_err());
+            let mut stamp = gi.clone();
+            stamp.add(3, 3, bad);
+            assert!(build(&stamp, &ci, &gb, &cb, 1).is_err());
+            let mut stamp = ci.clone();
+            stamp.add(3, 3, bad);
+            assert!(build(&gi, &stamp, &gb, &cb, 1).is_err());
+            assert!(qr(&vec![vec![1.]], 1, bad).is_err());
+        }
+        let zero = vec![vec![0.; 3]; 3];
+        let (r, inv) = qr(&zero, 3, 0.)?;
+        assert!(inv.is_empty() && r.iter().all(Vec::is_empty));
+        Ok(())
+    }
+
+    #[test]
     fn rank_deflation_and_capacitive_only_ports() -> Result<()> {
         let mut g = Matrix::new(4);
         let mut c = Matrix::new(4);
@@ -2908,6 +3112,7 @@ mod tests {
         let mut m = build(&gi, &ci, &gb, &cb, 1)?;
         assert_eq!(m.blocks, 0);
         assert_eq!(m.eval_schur(1e13)?[0][0], 1.5);
+        assert_eq!(m.certify_port_admittance(1e13)?.residual_gram, [vec![0.]]);
         m.step_modal_state(1e13, &[1.], &[0.])?;
         assert_eq!(m.history_energy_bound(), 0.);
         Ok(())
