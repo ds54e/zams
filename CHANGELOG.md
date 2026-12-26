@@ -2,6 +2,16 @@
 
 **Interface stability.** Before 1.0, CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
+## [0.41.0] - 2026-12-26
+
+- **SKY130 11-bit SAR ADC.** On AWS `c8a.2xlarge`, [five Full-RC conversions](docs/benchmarks.md#v0410-sky130-11-bit-sar-adc) took 16.645 s with `mx` (32.77× ngspice-47 KLU) and 56.924 s with `ax` (9.58×). Full-RC `mx` wall time fell 37.8% from v0.40.0. C-only took 16.493 s (21.80×) and 40.036 s (8.98×), respectively. All four runs matched 5/5 codes. Full-RC `ax` and both C-only trajectories matched v0.40.0 at 0 ULP. Full-RC `mx` changed trajectory, with 247.7 ps maximum edge error and 45.48 mV RMSE.
+- **Transient solver.** Per-component Lanczos3D certification and modal evolution took Full-RC `mx` from 16,714 physical interior rows to zero. The inner loop skips padding and empty charge rows. Sparse LU pairs panel updates, streams contiguous stamps and skips empty triangular sweeps.
+- **Built-in BSIM4.** The safe Rust `Lane8` structure-of-arrays engine measured 161.5 ns/device for residuals and 291.5 ns/device for full evaluation. [Qualified level 54 and 14 cards](docs/pdk.md#built-in-bsim4) work without OSDI in `zams sim`, `zams check --erc` and the convergence doctor (`zams why convergence`), including mixed MOS1 decks.
+- **RFIC and linear analyses.** With 0-ULP agreement against each reference, `.sp` sped up 6.72×, `.hb` 2.49×, Floquet phase noise 97.80× and PNoise 3.33×. Shared complex LU schedules and noise refinement sped up `.ac`, `.stb` and `.noise` by 1.54×, 1.29× and 1.24×.
+- **Extracted RC.** Cold DC with AMG-PCG reached 1,961× versus sparse LU on a 100,000-node, 40-layer mesh. [`zams pdk rc`](docs/pdk.md#passive-rc-export) exports a passivity-certified reduced-order model (ROM) as SPICE and Touchstone files. The ROM ran 25.4× faster than the full network.
+- **Parallel transients.** [`zams sim --clock-period`](docs/cli.md#parallel-clock-windows) verifies Parareal windows in order. A separate solver API supports coarse serial seeding for non-periodic windows.
+- **Experimental VX.** Guarded CMOS scheduling and charge correction across channel-connected components enabled the first SKY130 B01 results faster than MX (1.033–1.057×). All 237,330,033 VX state words matched at 0 ULP across 1, 4, 8 and 12 threads. See the [20 release highlights](.github/release-notes/v0.41.0.md) for scope and benchmarks.
+
 ## [0.40.0] - 2026-12-26
 
 - **SKY130 11-bit SAR ADC.** For [five conversions](docs/benchmarks.md#v0400-sky130-11-bit-sar-adc) with 8 threads per simulator, Full-RC `mx` took 26.77 s (20.37× ngspice-47 KLU) and `ax` took 63.69 s (8.56×). C-only took 18.15 s (19.81×) and 44.90 s (8.01×), respectively. Both presets matched 5/5 codes on each extraction. All four trajectories match v0.39.0 at 0 ULP.

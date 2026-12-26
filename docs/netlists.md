@@ -98,7 +98,8 @@ Checks cover inactive device and model names, probes per circuit and static `.co
 * **Spectre** supports design-parameter DC scans, scalar `ic` and `nodeset`,
   node voltage saves, nominal resistor and capacitor models, diodes, MOS1
   and inline subcircuits. `zams op` honors explicit `sweep ... { dc }` blocks
-  and skips inline `dc param=` scans. BSIM3v3 and BSIM4 require matching OSDI providers.
+  and skips inline `dc param=` scans. BSIM3v3 needs a matching OSDI provider.
+  See [built-in BSIM4](pdk.md#built-in-bsim4) for supported level 54 and 14 SPICE cards.
 * **HSPICE** accepts single-quoted expressions, `temper`, E-source `vol=`,
   G-source `cur=`, POLY and `.alter`. The `accurate` preset supplies
   `reltol=1e-5 abstol=1e-13 vntol=1e-7` unless explicitly set. Output
@@ -256,7 +257,7 @@ The [statistical divider](../crates/zams-cli/examples/divider.scs) gives both le
 
 From the example directory, `zams dc --netlist route.sp --parasitics route.spef --probe 'i(vsrc)'` gives −0.5 mA. The [SPEF](../crates/zams-cli/examples/route.spef) maps `*1|*2:*3` to a nested pin. Its 1 kΩ series segment doubles the original resistance. Preserve the divider, delimiter, units, name map and port connections.
 
-`--parasitics FILE` also stamps DSPF RC networks. Each SPEF `*D_NET` or DSPF `*|NET` must have a unique canonical name after expansion. Put parallel resistors in the same block. For standalone reduction check `zams pdk rc --help`.
+`--parasitics FILE` also stamps DSPF RC networks. Each SPEF `*D_NET` or DSPF `*|NET` must have a unique canonical name after expansion. Put parallel resistors in the same block. For standalone reduction check `zams pdk rc --help` or [export a passive macromodel](pdk.md#passive-rc-export).
 
 ### DSPF device ownership
 

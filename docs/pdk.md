@@ -1,5 +1,51 @@
 # Open-PDK models and qualification
 
+## Built-in BSIM4
+
+A fresh installation can run qualified level 54 and 14 NMOS and PMOS cards with the built-in quasi-static BSIM4.8.3 engine. No OSDI installation is needed for this inverter. The same model works with `zams op`, `zams dc`, `zams ac`, electrical rule checks and the [convergence doctor](cli.md#diagnose-convergence-and-check-electrical-rules).
+
+```sh
+cat > inverter.sp <<'SPICE'
+* BSIM4 inverter
+.model mn nmos level=54 vth0=.5 k1=.53 k2=-.0186
+.model mp pmos level=54 vth0=-.5 k1=.53 k2=-.0186
+Vdd dd 0 1.8
+Vin in 0 PWL(0 0 10p 0 50p 1.8 150p 1.8 190p 0)
+Mp out in dd dd mp l=160n w=1.1u
+Mn out in 0 0 mn l=160n w=1.1u
+Cout out 0 4f
+.tran 10p 2n
+.meas tran bottom min v(out)
+.meas tran peak max v(out)
+.end
+SPICE
+zams sim inverter.sp --probe 'v(out)' --json
+zams check --erc inverter.sp --json
+zams why convergence inverter.sp --json
+```
+
+The output swings below 0.1 V and above 1.7 V. All eight ERC checks pass. To try level 14, change both `level=54` entries to `level=14`.
+
+A loaded BSIM4 descriptor takes precedence. The built-in engine rejects unsupported model and instance parameters. Use `bsim4_ecl.osdi` for BSIM4 device noise or parameter sensitivities. Named PDKs still need their model cards and required engines. `zams pdk doctor` checks those installations separately.
+
+## Passive RC export
+
+Use `zams pdk rc --subckt-out` to turn a flat RC SPICE deck, DSPF or SPEF into a passive reduced-order model. List 1 to 64 distinct signal ports in pin order. Each internal node needs a DC path to a port or ground. Ports may be open at DC.
+
+```sh
+cat > bus.sp <<'SPICE'
+* RC interconnect
+R1 near mid 50
+C1 mid 0 100f
+R2 mid far 50
+.end
+SPICE
+zams pdk rc --netlist bus.sp --ports near,far --fmax 20G \
+  --subckt-out bus.subckt --touchstone-out bus.s2p --json
+```
+
+Include `bus.subckt` and instantiate `Xbus near far rc_rom`. The same order applies to the two-port Touchstone file. Check `summary.relative_bound` against `summary.rtol` (default `1e-4`) for the relative admittance error from DC through 20 GHz. The certificate reports passivity, reciprocity, realized state count and file digests. The S-parameter check samples DC and 100 logarithmically spaced frequencies. `--order` limits Krylov blocks, with up to one state per port per block. Use `--reduce` separately to write a reduced DSPF.
+
 ## Do this first
 
 For prebuilt models, start with [installed models](#installed-models). The

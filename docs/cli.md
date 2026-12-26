@@ -10,7 +10,7 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   bin_dir="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}"
-  tag=v0.40.0
+  tag=v0.41.0
   asset="zams-$tag-linux-$(uname -m).tar.gz"
   url="https://github.com/ds54e/zams/releases/download/$tag"
   (
@@ -26,10 +26,10 @@ Linux builds (`x86_64`, `aarch64`) require `glibc 2.28+` (Ubuntu 20.04+, Debian 
 
 If needed, run `export PATH="${ZAMS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"` or use the full binary path.
 
-- On Windows (`x86_64`), get `zams-v0.40.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.40.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
+- On Windows (`x86_64`), get `zams-v0.41.0-windows-x86_64.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/ds54e/zams/releases/tag/v0.41.0). Verify with `Get-FileHash`, extract `zams.exe` and add its folder to `PATH`.
 - On Apple silicon, verify `zams-<tag>-macos-aarch64.tar.gz` (CLI only) against `SHA256SUMS` with `shasum -a 256` before extracting `zams`.
 - Build from source with `git clone https://github.com/ds54e/zams && cd zams && cargo install --locked --path crates/zams-cli`.
-- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.40.0`.
+- In GitHub Actions use [setup-zams](../.github/actions/setup-zams/action.yml) with `version: v0.41.0`.
 
 ## Do this first
 
@@ -41,7 +41,7 @@ zams my_circuit.sp -o out.zwf   # .tran deck, no --probe needed
 zams sim --help
 ```
 
-Expect `zams 0.40.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out`, `--plot-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check [CLI help](cli-help.txt) and nested help (`zams mismatch dc --help`).
+Expect `zams 0.41.0` and a 1 V divider. Use `zams my_circuit.sp --json` for JSON output. For `sim --wave-out`, `--plot-out` or `--verify-ngspice`, select signals via `--probe 'v(out)'`, `.print`, `.save` or `.probe`. `.meas` alone selects none. Check [CLI help](cli-help.txt) and nested help (`zams mismatch dc --help`).
 
 `sim --threads` takes 1–256 (default 1) or `auto` (up to 8 CPUs). `--profile` shows `sim threads=N`.
 
@@ -81,6 +81,28 @@ For exploratory cx/ax runs `--accuracy fast` supplies `chgtol=1e-14` and `trtol=
 
 `--reduced-newton` defaults to off with cx and on with ax and mx. With `auto`, the solver enables it if it can eliminate at least 2048 passive rows, at most a quarter of all rows remain, and every passive component fits the limits below. The decision is made once per sweep point and also sets the default for `--step-ladder`. In mx, `auto` skips capacitor lumping. The solver keeps passive components with more than 256 boundary terminals in the sparse system. For each remaining component, it estimates the cost of the dense boundary correction and three passes over the interior per boundary column. If any estimate exceeds 32 MiB, the solver skips reduced Newton and uses the full system. Reduced-Newton checkpoints and prefix-cache entries include this policy in their keys. Regenerate older reduced-Newton checkpoints before restarting with this version.
 
+For eligible unobserved passive RC blocks, `mx` can evolve a certified block Lanczos model in modal coordinates. A probe on an interior node keeps that block in physical coordinates. Select probes before starting the transient and keep them consistent on restart. Recheck critical edges with `ax`. See the [five-conversion comparison](benchmarks.md#v0410-sky130-11-bit-sar-adc).
+
+## Parallel clock windows
+
+Use `zams sim --clock-period T` on a clocked transient with at least two full periods. Set `T` to a positive time aligned with source breakpoints. The solver distributes windows across `--threads`, with one worker per solve. It verifies the restart state at each boundary in order. Use `--verbose` to inspect certified windows, sequential corrections and any serial fallback.
+
+```sh
+cat > clock.sp <<'SPICE'
+* Pulse train
+.param t=100n
+Vclk in 0 PULSE(0 1 0 {t/8} {t/8} {t/8} {t})
+R1 in out 1k
+C1 out 0 500f
+.tran {t/8} {8*t} 0 {t/128}
+.end
+SPICE
+zams sim clock.sp --probe 'v(out)' --wave-grid accepted --wave-out clock.zwf \
+  --clock-period 100n --threads 4 --verbose --json
+```
+
+This example records the accepted steps of eight periods. Dense print samples, off-grid clock stops or unsupported histories can require a serial run. Omit `--clock-period` when using `--actimes`, `--stbtimes`, `--incremental`, `--restart`, `--restore`, `--save-state` or `--flight-record`.
+
 ## Output schemas and exits
 
 Use `--json` for [zams.result/2 and the exit table](contract-v1.md#exit-codes).
@@ -91,7 +113,7 @@ files, for example `-o out.zwf -o out.json`. Stdout tables show up to 20 rows.
 
 ## Check manifest v2
 
-Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.40.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
+Save this as `cases.json` beside the [divider](../crates/zams-cli/examples/divider.sp) (without a checkout, fetch https://raw.githubusercontent.com/ds54e/zams/v0.41.0/crates/zams-cli/examples/divider.sp). Run `zams check --manifest cases.json --determinism-threads 1,4 --json`.
 
 ```json
 {

@@ -6,7 +6,7 @@ Releases ship when their checks pass. Plans can change and carry no dates.
 About 30% of capacity is reserved for fixes. Uncertified general multi-rate
 integration is not scheduled. `--preset ax` remains strictly monolithic and
 True-SPICE certified. Only `mx` and `vx` are candidates for the [multi-rate,
-FastSPICE, dormancy and parallel time window evaluations](#under-evaluation).
+FastSPICE and dormancy evaluations](#under-evaluation).
 Pre-1.0 CLI, schemas and runner protocols may evolve freely
 to improve design clarity; no v1.0 freeze is scheduled yet.
 
@@ -170,7 +170,16 @@ certified TRAL on planar PDKs and faster passive assembly. The
 [Parareal window solver](../crates/zams-solve/src/window.rs) verifies
 restarts in clock order and falls back to serial execution when necessary.
 
-## v0.41.0
+## Release v0.41.0
+
+Full-RC `mx` now finishes within 0.152 s of C-only `mx` on the [five-conversion SKY130 SAR ADC](benchmarks.md#v0410-sky130-11-bit-sar-adc). Modal evolution replaces the unobserved RC interiors. Full-RC `ax` and both C-only trajectories match v0.40.0 at 0 ULP.
+
+- [Built-in BSIM4](pdk.md#built-in-bsim4) runs qualified level 54 and 14 decks without an OSDI installation.
+- [Passive RC export](pdk.md#passive-rc-export) writes certified SPICE and Touchstone models. Large grounded RC meshes can use AMG-PCG for cold DC.
+- [Parallel clock windows](cli.md#parallel-clock-windows) are opt-in. The solver API also offers coarse seeding for non-periodic windows.
+- The [release notes](../.github/release-notes/v0.41.0.md) cover sparse LU, linear sweeps, RF and periodic noise, plus experimental VX measurements on SKY130 B01.
+
+## v0.42.0
 
 Scope remains open. Priorities include sharing immutable `k`-cache entries
 across clock windows, testing parallel windows on larger extracted ADCs
@@ -193,11 +202,10 @@ Promotion requires all of the following:
 **Opt-in multi-rate integration and FastSPICE.** Evaluation is limited to
 `mx` and `vx`. Multi-rate integration of channel-connected components (CCCs)
 uses refluxing to conserve charge across block boundaries (`ΣΔQ≡0`). It
-remains experimental until the Phase 4 gates pass. The proposed FastSPICE
-preset (`--preset vx`) must fail closed if it cannot certify a result.
+remains experimental until the Phase 4 gates pass. VX is available through
+the solver API. A future CLI preset would need to reject uncertified results.
 
-**Certificate-gated dormancy and parallel time windows.** These opt-in
-evaluations also apply only to `mx` and `vx`. They compare exact residuals,
+**Dormancy and parallel time windows.** Evaluation compares exact residuals,
 accepted restart states and serial transient references. Default enablement
 requires evidence across switching, inactive and reactivated blocks, with
 measured wall-time benefits.

@@ -1,7 +1,7 @@
-# Zams v0.40.0 Verbatim CLI Help (Generated from release binary)
+# Zams v0.41.0 Verbatim CLI Help (Generated from release binary)
 
 === zams --version (exit=0) ===
-zams 0.40.0
+zams 0.41.0
 
 === zams --help (exit=0) ===
 Usage: zams COMMAND [OPTIONS]
@@ -1425,6 +1425,52 @@ Use .lib sg13g2 mos_tt, .lib sky130 tt or .lib gf180mcu typical with model cards
 Use .lib asap7 tt, ss or ff for ASAP7 (predictive, not silicon-correlated).
 Standalone SKY130 and GF180MCU cards can reuse an installed bsim4-ecl engine.
 Explicit --osdi and pre_osdi libraries take precedence.
+
+=== zams pdk rc --help (exit=0) ===
+Usage: zams pdk rc --netlist FILE.dspf|FILE.spef [--reduce OUT.dspf [OPTIONS]]
+Without --reduce or --subckt-out, report node, resistor and capacitor counts.
+
+  --reduce FILE.dspf  Write a port-preserving reduced extraction
+  --ports A,B,...     Additional terminals to preserve (required for unannotated RC)
+  --fmax HZ           Positive band edge (default 1e9 Hz)
+  --rtol VALUE        Maximum row-relative port admittance error (>= 0, default 0.01)
+  --threads N         Reduction workers, 1 through 20 (default 20)
+
+Use --rtol 0 for exact structural reduction (mode=exact_structural).
+This mode merges parallel branches and eliminates internal nodes only when
+the measured relative error is zero at 0.001, 0.01, 0.1 and 1 times fmax.
+Positive tolerances (mode=ticer) allow up to --rtol error at each check.
+Above 512 signal ports, TICER checks each approximate pivot at fmax and
+estimates global errors with 16 fixed voltage probes (verification=sampled16).
+If no candidate passes, TICER keeps the original network with parallel
+branches merged. The summary includes the worst checked error (max_relative_error).
+
+Certified passive RC macromodel
+  zams pdk rc --netlist FILE --ports A,B,... --subckt-out FILE.subckt
+              [--touchstone-out FILE.sNp] [--fmax HZ] [--order N] [--json]
+
+Use a flat literal RC SPICE deck, DSPF or SPEF. Mark SPICE titles with * or .title.
+List 1 to 64 distinct non-ground nodes in pin order (p1 through pN, also S order).
+At least one internal node is required. Each internal node needs a DC path to
+a port or ground. Ports may be open at DC. Use 0 or gnd as the common reference.
+
+  --name NAME          SPICE subcircuit name (default rc_rom)
+  --fmax HZ            Certify from DC through this frequency (default 1G)
+  --order N            Maximum block Krylov order, 1..511 (default 6). Each block
+                       adds up to one state per port, with 512 coordinates total
+                       as the maximum, including ports.
+  --rtol VALUE         Relative spectral Y error limit, 0 < rtol < 1 (default 1e-4)
+  --z0 OHMS            Common real S reference impedance (default 50)
+  --threads N          Independent column and frequency jobs, 1..20 (default 20)
+  --touchstone-out     Write Touchstone 1.1 S RI at DC and 100 logarithmic
+                       frequencies from fmax/1e9 through fmax. Match N to the pins.
+  --json               Report the band bound, realized state count, DC-open status,
+                       sampled peak singular value of S and artifact digests.
+                       Add -o FILE.json to save the certificate.
+
+For example, export a two-port interconnect and instantiate Xbus near far rc_rom.
+  zams pdk rc --netlist bus.dspf --ports near,far --fmax 20G --order 6 \
+    --subckt-out bus.subckt --touchstone-out bus.s2p --json
 
 === zams study sim --help (exit=0) ===
 Usage: zams study sim --corner NAME=FILE.sp [--corner NAME=FILE.sp ...] [--jobs N] [OPTIONS]

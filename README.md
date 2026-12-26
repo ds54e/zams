@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/ds54e/zams?label=release&color=informational)](https://github.com/ds54e/zams/releases)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue)](LICENSE)
 
-**Zams** is a fast, open-source circuit simulator for analog and mixed-signal design. Run SPICE and Spectre netlists with open-PDK models via OSDI, and co-simulate with SystemVerilog and Veryl.
+**Zams** is a fast, open-source circuit simulator for analog and mixed-signal design. Run SPICE and Spectre netlists, use [built-in BSIM4](docs/pdk.md#built-in-bsim4) or open-PDK models via OSDI, and co-simulate with SystemVerilog and Veryl.
 
 ## Why Zams
 
@@ -13,7 +13,7 @@
 - **Analog meets digital.** Co-simulate SystemVerilog or Veryl controllers with transistor-level circuits.
 - **Fits your workflow.** Draw in Xschem, view waveforms in GTKWave or Surfer, and run RF and Monte Carlo analyses.
 
-Zams v0.40.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
+Zams v0.41.0 is pre-1.0. CLI options, JSON schemas and runner protocols may change between releases. Pin the Zams version for automation.
 
 ## Benchmarks
 
@@ -21,12 +21,12 @@ Zams v0.40.0 is pre-1.0. CLI options, JSON schemas and runner protocols may chan
 
 | Case | ngspice-47 | Zams | Speedup |
 | --- | ---: | ---: | ---: |
-| Full-RC (`ax` signoff) | 545.38 s | 63.69 s | **8.56×** |
-| Full-RC (`mx` fast) | 545.38 s | 26.77 s | **20.37×** |
-| C-only (`ax` signoff) | 359.53 s | 44.90 s | **8.01×** |
-| C-only (`mx` fast) | 359.53 s | 18.15 s | **19.81×** |
+| Full-RC (`ax` signoff) | 545.38 s | 56.924 s | **9.58×** |
+| Full-RC (`mx` fast) | 545.38 s | 16.645 s | **32.77×** |
+| C-only (`ax` signoff) | 359.53 s | 40.036 s | **8.98×** |
+| C-only (`mx` fast) | 359.53 s | 16.493 s | **21.80×** |
 
-Both presets match 5/5 ngspice ADC codes on each extraction. See [run times, waveform errors and methodology](docs/benchmarks.md#v0400-sky130-11-bit-sar-adc).
+Both presets match 5/5 ngspice ADC codes on each extraction. See [run times, waveform errors and release history](docs/benchmarks.md#v0410-sky130-11-bit-sar-adc).
 
 <a id="install"></a>
 <a id="cli-reference"></a>

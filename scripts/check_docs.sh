@@ -133,7 +133,7 @@ for i in range(len(parsed) - 1):
     if parsed[i] <= parsed[i + 1]:
         fail(f"CHANGELOG.md headings not strictly descending: {headings}")
 REQUIRED = set("""
-0.40.0 0.39.0 0.38.0 0.37.0 0.36.0 0.35.0 0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
+0.41.0 0.40.0 0.39.0 0.38.0 0.37.0 0.36.0 0.35.0 0.34.0 0.33.0 0.32.0 0.31.1 0.31.0 0.30.0 0.28.0 0.26.0 0.24.0 0.23.0 0.22.0 0.21.0 0.20.0 0.19.0 0.18.0 0.17.0 0.16.0 0.15.2 0.15.1 0.15.0 0.14.0 0.13.0 0.12.0 0.11.0 0.10.0 0.9.0 0.8.0
 0.7.0 0.6.2 0.6.1 0.6.0 0.5.2 0.5.1 0.5.0 0.4.3 0.4.2 0.4.1 0.4.0 0.3.0 0.2.0
 """.split())
 if REQUIRED != set(headings) or len(re.findall(r"^## ", changelog, re.M)) != len(headings):
@@ -370,7 +370,7 @@ for rel in active:
     cap = 8192 if rel == "llms.txt" else 24576
     # Keep the SAR ADC releases and their original measurements on the same page.
     if rel == "docs/benchmarks.md":
-        cap = 49152
+        cap = 57344
     if rel.startswith("docs/") or rel == "llms.txt":
         if Path(rel).stat().st_size > cap:
             fail(f"{rel}: exceeds {cap} bytes")
@@ -548,7 +548,8 @@ def check_edges(label, deck, codes, evidence):
     for row in rows:
         require_row(row, evidence)
 
-def check_profile(label, run, evidence, legacy):
+def check_profile(label, run, evidence, version):
+    legacy = version == "0.34.0"
     preset = run["preset"]
     tran, edge, rmse = run["profiled_tran_s"], run["edge_error_ps"], run["rmse_mv"]
     full = label == "Full-RC"
@@ -560,7 +561,9 @@ def check_profile(label, run, evidence, legacy):
     recovered = "—"
     if full or not legacy:
         attempts, successes = run["interior_refine_attempts"], run["interior_refine_recovered"]
-        if successes != attempts or (full and attempts <= 0) or (not full and attempts != 0):
+        # Modal Full-RC mx has no physical interiors to refine.
+        needs_refinement = full and not (version == "0.41.0" and preset == "mx")
+        if successes != attempts or (attempts <= 0 if needs_refinement else attempts != 0):
             fail(f"{label} {preset}: unexpected reduced-Newton recovery")
         recovered = f"{successes}/{attempts}"
         # The older Full-RC mx profile did not report these two counters.
@@ -612,7 +615,17 @@ def check_aws_run(label, run, previous, evidence, unified, version):
     if version in summary_runs:
         check_aws_summary(version, label, run, previous)
         return
-    if previous and any(run[key] != previous[key] for key in ("trajectory_hash", "dv_edges_ns", error, "rmse_mv")):
+    if version == "0.41.0":
+        # v0.40.0 recorded rounded errors and hashes but no individual edges.
+        if (label, preset) == ("Full-RC", "mx"):
+            expected = ("d11d173ea0ed933d", 247.7, 45.48)
+        else:
+            expected = tuple(previous[k] for k in ("trajectory_hash", "max_abs_edge_ps", "rmse_mv"))
+        observed = (run["trajectory_hash"], round(run["max_abs_edge_ps"], 1 if preset == "mx" else 2),
+                    round(run["rmse_mv"], 2))
+        if observed != expected:
+            fail(f"{label} {preset}: incorrect v{version} trajectory or waveform measurements")
+    elif previous and any(run[key] != previous[key] for key in ("trajectory_hash", "dv_edges_ns", error, "rmse_mv")):
         fail(f"{label} {preset}: expected unchanged trajectory and waveform measurements")
     if unified and (run["threads"] != 8 or len(run["edge_errors_ps"]) != 5
                     or run["edge_error_ps"] is not None
@@ -665,7 +678,7 @@ def check_aws(aws, version, previous=None):
     legacy = version == "0.34.0"
     first_unified = version == "0.37.0"
     summary_only = version in summary_runs
-    unified = first_unified or version == "0.38.0" or summary_only
+    unified = first_unified or version in ("0.38.0", "0.41.0") or summary_only
     harness = version == "0.36.0" or unified
     current = version == ver
     if (aws["version"] != version or aws["threads"] != {"zams": 8, "ngspice": 8}
@@ -691,7 +704,8 @@ def check_aws(aws, version, previous=None):
             if summary_only:
                 source, osdi = summary_runs[version]
             else:
-                source = "v0370_rc1_5conv_official" if first_unified else "v0380_clean_5conv_official"
+                source = {"0.37.0": "v0370_rc1_5conv_official", "0.38.0": "v0380_clean_5conv_official",
+                          "0.41.0": "v0410_clean_5conv_official"}[version]
             if (aws["source_commit"] is not None or aws["sources"] != {
                     "zams": source,
                     "full_rc_ngspice": "v0370_5conv_unified_ngw1" if first_unified else "aws_sar_adc_v0370",
@@ -720,9 +734,16 @@ def check_aws(aws, version, previous=None):
         fail("incorrect AWS OSDI digest or mx settings")
     if unified:
         digest = "b6c8034fdcd9a804f6cdee922160ab7d254ab577c93d84fe3899c44c06482846"
-        if version == "0.40.0":
+        if version == "0.41.0":
+            if (aws["run_id"] != "zams-20261225T234533Z-07200d" or aws["availability_zone"] != "ap-northeast-1a"
+                    or aws["vcpus"] != 8 or "8 vCPUs" not in evidence
+                    or aws["zams_sha256"] != "1976b985be41ae5238c7be1b7bc6496eb4e1d487dcecbc731c40646a0cbb8230"
+                    or any(f"`{aws[k]}`" not in evidence for k in ("run_id", "availability_zone", "zams_sha256"))):
+                fail("incorrect v0.41.0 AWS candidate provenance")
+        if version in ("0.40.0", "0.41.0"):
             digest = "ae382aaf5303f9a047fec1c38b3c5deb83d6f8b38c9d94ea7920690a37b64358"
-            if (aws["osdi_march"] != "x86-64" or aws["osdi_runtime_dispatch"] != ["AVX2", "AVX-512"]
+            if (aws["osdi"] != "bsim4_ecl_v40_bt_simd.osdi"
+                    or aws["osdi_march"] != "x86-64" or aws["osdi_runtime_dispatch"] != ["AVX2", "AVX-512"]
                     or any(v not in evidence for v in ("--march x86-64", *aws["osdi_runtime_dispatch"]))):
                 fail("incorrect portable BSIM4 build or dispatch targets")
         if aws["osdi_sha256"] != digest:
@@ -737,7 +758,8 @@ def check_aws(aws, version, previous=None):
         elif summary_only:
             conditions.extend([osdi, "displayed two-decimal medians", "0 ULP"])
         else:
-            conditions.extend(["bsim4_ecl_v37_compact.osdi", "unrounded Zams medians", "0 ULP"])
+            conditions.extend([aws["osdi"] if version == "0.41.0" else "bsim4_ecl_v37_compact.osdi",
+                               "unrounded Zams medians", "0 ULP"])
         for value in conditions:
             if value not in evidence:
                 fail(f"missing unified duration or comparison caveat: {value}")
@@ -746,7 +768,8 @@ def check_aws(aws, version, previous=None):
         if first_unified and aws["interior_refinement_reference"] != {
                 "source": "v0370_5conv_unified_ngw1", "full_rc_ax_attempts": 77757, "full_rc_mx_attempts": 29107}:
             fail("incorrect earlier five-conversion refinement reference")
-        if not summary_only and [r["interior_refine_attempts"] for r in full["runs"]] != [994, 319]:
+        refinements = [994, 0] if version == "0.41.0" else [994, 319]
+        if not summary_only and [r["interior_refine_attempts"] for r in full["runs"]] != refinements:
             fail("incorrect official five-conversion refinement counts")
 
     overview = [["Extraction", "Preset", "ngspice-47 KLU (8T)", "Zams (8T)", "Speedup", "Codes",
@@ -781,23 +804,24 @@ def check_aws(aws, version, previous=None):
             if r["codes"] != codes:
                 fail(f"{label} {preset}: incorrect ADC codes")
             if not summary_only:
-                check_profile(label, r, evidence, legacy)
+                check_profile(label, r, evidence, version)
             if harness:
                 prior = None if first_unified else previous[key]["runs"][i]
                 check_aws_run(label, r, prior, evidence, unified, version)
             edge, rmse = r["max_abs_edge_ps"] if unified else r["edge_error_ps"], r["rmse_mv"]
-            edge_digits = 1 if summary_only and preset == "mx" else 2
+            edge_digits = 1 if (summary_only or version == "0.41.0") and preset == "mx" else 2
+            wall_digits = 3 if version == "0.41.0" else 2
             rmse_digits = 3 if not summary_only and preset == "ax" else 2
-            overview.append([label + " PEX", preset, f"{reference:.2f} s", f"{wall:.2f} s",
+            overview.append([label + " PEX", preset, f"{reference:.2f} s", f"{wall:.{wall_digits}f} s",
                              f"{r['wall_speedup']:.2f}×", f"{codes[0]} (exact)" if len(codes) == 1 else "5/5 exact",
                              "—" if edge is None else f"{edge:.{edge_digits}f} ps".replace("-", "−"),
                              f"{rmse:.{rmse_digits}f} mV"])
             if previous and not (first_unified and key == "full_rc"):
                 old = previous[key]["runs"][i]["wall_median_s"]
-                # Only v0.38.0 published changes calculated from unrounded medians.
-                wall_ratio = wall / old if version == "0.38.0" else round(wall, 2) / round(old, 2)
+                # Preserve the precision used for each published comparison.
+                wall_ratio = wall / old if version in ("0.38.0", "0.41.0") else round(wall, 2) / round(old, 2)
                 change = 100 * (wall_ratio - 1)
-                comparison = [label + " PEX", f"`{preset}`", f"{old:.2f} s", f"{wall:.2f} s",
+                comparison = [label + " PEX", f"`{preset}`", f"{old:.{wall_digits}f} s", f"{wall:.{wall_digits}f} s",
                               f"{change:+.1f}%".replace("-", "−")]
                 require_row(comparison, evidence)
                 require_row([*comparison, f"{reference:.2f} s", f"{r['wall_speedup']:.2f}×"],
@@ -827,6 +851,7 @@ for key, expected in {
     "aws_sar_adc_v0370": "eeb20750e5860f3274801fb13bd732461f44b8145a3ad5fcbe6a032561475a1a",
     "aws_sar_adc_v0380": "f6d6c084e7f6d8ebb23676bee85c5afba58e2d0979288521dbc8f4d0e4b30670",
     "aws_sar_adc_v0390": "332c3f4d06c9acf0bdc21f0e9c109ec978214c6488a577ec385df41f7e9ece71",
+    "aws_sar_adc_v0400": "4787e911d90ecc5f36fb5d0409ca897a2d23cafbee75e3f1aefa7d4e0530f61a",
 }.items():
     payload = json.dumps(data[key], sort_keys=True, separators=(",", ":")).encode()
     if hashlib.sha256(payload).hexdigest() != expected:
@@ -838,7 +863,8 @@ check_aws(data["aws_sar_adc_v0360"], "0.36.0", data["aws_sar_adc_v0350"])
 check_aws(data["aws_sar_adc_v0370"], "0.37.0", data["aws_sar_adc_v0360"])
 check_aws(data["aws_sar_adc_v0380"], "0.38.0", data["aws_sar_adc_v0370"])
 check_aws(data["aws_sar_adc_v0390"], "0.39.0", data["aws_sar_adc_v0380"])
-check_aws(data["aws_sar_adc"], ver, data["aws_sar_adc_v0390"])
+check_aws(data["aws_sar_adc_v0400"], "0.40.0", data["aws_sar_adc_v0390"])
+check_aws(data["aws_sar_adc"], ver, data["aws_sar_adc_v0400"])
 
 # Preserve the historical B01 and release comparison tables in the guide.
 for count, wall in ng.items():
@@ -921,9 +947,9 @@ binary = Path(os.environ["ZAMS_BIN"]).resolve()
 if not binary.is_file() or not os.access(binary, os.X_OK):
     fail(f"ZAMS_BIN is not executable: {binary}")
 
-def run(*args, code=0, exe=binary):
+def run(*args, code=0, exe=binary, env=os.environ):
     r = subprocess.run([exe, *args], cwd=work, text=True, capture_output=True,
-                       timeout=60, env={**os.environ, "ZAMS_BIN": binary.as_posix()})
+                       timeout=60, env={**env, "ZAMS_BIN": binary.as_posix()})
     if r.returncode != code:
         fail(f"{args}: expected exit {code}, got {r.returncode}\n{r.stderr}\n{r.stdout[:400]}")
     return r.stdout
@@ -933,11 +959,11 @@ def literal_files(block):
             r"^cat > ([\w.-]+) <<'(\w+)'\n(.*?)^\2$", block, re.M | re.S):
         (work / name).write_text(body, encoding="utf-8")
 
-def invocation(block, prefix):
+def invocation(block, prefix, env=os.environ):
     matches = [line for line in block.splitlines() if line.startswith("zams " + prefix)]
     if len(matches) != 1:
         fail(f"expected one quickstart invocation for {prefix}")
-    return run(*shlex.split(matches[0])[1:])
+    return run(*shlex.split(matches[0])[1:], env=env)
 
 def near(actual, target, tolerance, label):
     if not math.isclose(float(actual), target, abs_tol=tolerance):
@@ -945,7 +971,8 @@ def near(actual, target, tolerance, label):
 
 with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     work = Path(tmp)
-    extra = ["cosim --help map", "pdk install --help", "pdk compile --help", "pdk doctor --help", "study sim --help", "study mc --help", "study pss --help",
+    extra = ["cosim --help map", "pdk install --help", "pdk compile --help", "pdk doctor --help",
+             "pdk rc --help", "study sim --help", "study mc --help", "study pss --help",
              "study corner --help", "study rfic --help", "dc --gm-id --help", "ac --xf --help", "ac --pz --help"]
     expected = {"--version", "--help", *extra, *(cmd + " --help" for cmd in primary)}
     if set(topics) != expected:
@@ -993,6 +1020,41 @@ with tempfile.TemporaryDirectory(prefix="check-docs-") as tmp:
     run("wave", "query", "out.zwf", *window, code=3)
     if run("wave", "zoom", "--wave-in", "out.zwf", *window) != "samples,min,max\n0,,\n":
         fail("expected empty zoom bounds")
+
+    clock = next(b for b in shell_blocks("docs/cli.md") if "--clock-period " in b)
+    literal_files(clock)
+    invocation(clock, "sim ")
+    run("sim", "clock.sp", "--probe", "v(out)", "--wave-grid", "accepted", "--wave-out", "serial.zwf")
+    if (work / "clock.zwf").read_bytes() != (work / "serial.zwf").read_bytes():
+        fail("clock-window samples differ from serial stepping")
+
+    # Run the inverter without any installed models or inherited provider settings.
+    cold = {k: os.environ[k] for k in ("PATH", "SystemRoot", "PATHEXT", "TEMP", "TMP") if k in os.environ}
+    (work / "home").mkdir()
+    cold["HOME"] = str(work / "home")
+    inverter = next(b for b in shell_blocks("docs/pdk.md") if "zams sim inverter.sp " in b)
+    for level in (54, 14):
+        literal_files(inverter.replace("level=54", f"level={level}"))
+        measures = json.loads(invocation(inverter, "sim ", cold))["runs"][0]["measurements"]
+        erc = json.loads(invocation(inverter, "check --erc ", cold))
+        doctor = json.loads(invocation(inverter, "why convergence ", cold))
+        if (not (measures["bottom"] < 0.1 and measures["peak"] > 1.7)
+                or len(erc["checks"]) != 8 or any(c["status"] != "PASS" for c in erc["checks"])
+                or not doctor["summary"]["converged"]):
+            fail(f"expected a switching BSIM4 level {level} inverter with clean ERC and bias")
+
+    bus = next(b for b in shell_blocks("docs/pdk.md") if "--subckt-out " in b)
+    literal_files(bus)
+    export = json.loads(invocation(bus, "pdk rc "))
+    cert = export["summary"]
+    if (export["status"] != "PASS" or cert["ports"] != ["near", "far"] or cert["order"] != 1
+            or not cert["passive"] or not cert["reciprocal"] or cert["samples"] != 101
+            or not 0 <= cert["relative_bound"] <= cert["rtol"] or cert["fmax_hz"] != 20e9):
+        fail("expected a certified one-state two-port model through 20 GHz")
+    for name, key in (("bus.subckt", "subckt_sha256"), ("bus.s2p", "touchstone_sha256")):
+        if hashlib.sha256((work / name).read_bytes()).hexdigest() != cert[key]:
+            fail(f"{name}: file digest differs from the RC certificate")
+    print("Clock windows, built-in BSIM4 and passive RC export PASS")
 
     # Use the documented manifest for PASS, then change one input at a time.
     shutil.copy(examples + "divider.sp", work)
