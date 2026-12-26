@@ -8,6 +8,7 @@ pub mod benchmarks;
 mod branch_pool;
 pub mod d1_speculative;
 pub mod dbeta;
+pub mod delta_eco;
 pub use branch_pool::BranchPool;
 mod bridge;
 pub mod flight;
