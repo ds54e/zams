@@ -105,6 +105,12 @@ pub(super) struct State {
 }
 
 impl Data {
+    // setscale also creates RAW metadata for user plots. Only a solved
+    // plot owns an entry in the run report and an implicit output slot.
+    fn solved(&self) -> bool {
+        self.source.is_some() && self.plot_name.is_none()
+    }
+
     fn store_vectors(&mut self, plot: &Plot, axes: usize, noise: bool, square: bool) {
         for (i, key) in plot.labels.iter().enumerate() {
             let mut v = Vector {
@@ -561,6 +567,11 @@ impl State {
             .ok_or("expected let NAME = expression")?;
         let name = self.expand(name)?;
         let key = name.split_once('[').map_or(name.as_str(), |(key, _)| key);
+        // A numeric prefix would be read back as a literal.
+        let variable = key.trim().rsplit_once('.').map_or(key.trim(), |(_, k)| k);
+        if variable.starts_with(|c: char| c.is_ascii_digit()) {
+            return Err(format!("invalid let name {name}").into());
+        }
         let current = self.current.clone();
         // Qualified assignments and existing const variables have a single
         // destination, including loop counters updated after a stepped run.
@@ -575,7 +586,10 @@ impl State {
         };
         for plot in plots {
             self.current = plot;
-            let value = self.eval(&self.expand(rhs)?)?;
+            let rhs = self.expand(rhs)?;
+            check_delimiters(&rhs)?;
+            let value = self.eval(&rhs)?;
+            check_finite(&value)?;
             self.assign(&name, value)?;
         }
         self.current = current;
@@ -586,7 +600,9 @@ impl State {
         let name = name.trim().to_ascii_lowercase();
         let (name, index) = match name.split_once('[') {
             Some((name, index)) => {
-                let i = self.scalar(index.strip_suffix(']').ok_or("missing ]")?)?;
+                let index = index.strip_suffix(']').ok_or("missing ]")?;
+                check_delimiters(index)?;
+                let i = self.scalar(index)?;
                 if i < 0. || i.fract() != 0. {
                     return Err("invalid vector index".into());
                 }
@@ -625,6 +641,14 @@ impl State {
     }
     fn expand(&self, text: &str) -> Result<String> {
         let mut out = String::new();
+        // Repeated substitutions can grow exponentially in just a few
+        // ticks. Bound the command before copying each replacement.
+        let mut size = Budget::default();
+        let mut append = |part: &str| -> Result<()> {
+            size.reserve(0, 0, part.len())?;
+            out.push_str(part);
+            Ok(())
+        };
         let mut rest = text;
         while let Some((before, tail)) = rest.split_once('$') {
             let name = tail.strip_prefix('&').unwrap_or(tail);
@@ -637,24 +661,26 @@ impl State {
                 .unwrap_or(name.len());
             // ngspice uses {$var} to delimit a substitution inside a name.
             let braced = before.ends_with('{') && name[end..].starts_with('}');
-            out.push_str(&before[..before.len() - usize::from(braced)]);
+            append(&before[..before.len() - usize::from(braced)])?;
             let key = &name[..end];
             if key.eq_ignore_ascii_case("curplot") {
-                out.push_str(&self.current)
+                append(&self.current)?
             } else if let Some(value) = self
                 .strings
                 .get(&key.to_ascii_lowercase())
                 .filter(|_| !tail.starts_with('&'))
             {
-                out.push_str(value)
+                append(value)?
+            } else if key.is_empty() && tail.starts_with('&') {
+                return Err("expected vector name after $&".into());
             } else if key.is_empty() {
-                out.push('$')
+                append("$")?
             } else {
-                out.push_str(&self.scalar(key)?.to_string())
+                append(&self.scalar(key)?.to_string())?
             }
             rest = &name[end + usize::from(braced)..];
         }
-        out.push_str(rest);
+        append(rest)?;
         Ok(out)
     }
     fn set(&mut self, args: &str) -> Result<()> {
@@ -716,6 +742,7 @@ impl State {
                     self.current = name;
                 }
                 _ if !value.is_empty() => {
+                    self.budget.reserve(0, 0, k.len() + value.len())?;
                     self.strings.insert(k.to_ascii_lowercase(), value.into());
                 }
                 _ => {}
@@ -734,7 +761,7 @@ impl State {
         let (target, body) = cards::split(args);
         // Plot selection is a deck error even after an earlier solve.
         *failure = Exit::Input;
-        if p.source.is_none() {
+        if !p.solved() {
             return Err("meas must follow run or a matching analysis".into());
         }
         let active = report.runs[p.run].analysis;
@@ -747,7 +774,7 @@ impl State {
                 .plots
                 .iter()
                 .filter(|(name, plot)| {
-                    plot.source.is_some()
+                    plot.solved()
                         && (**name == self.current
                             || (p.run >= group_start && plot.run >= group_start))
                 })
@@ -827,11 +854,12 @@ impl State {
                 report
                     .diagnostics
                     .push(format!("{}: {reason}", self.current));
-                self.plots
-                    .get_mut(&self.current)
-                    .unwrap()
-                    .unresolved
-                    .insert(spec.name.clone());
+                let plot = self.plots.get_mut(&self.current).unwrap();
+                // Invalidate both the local slot and the fallback binding
+                // that assign would have updated on success.
+                plot.vars.remove(&spec.name);
+                plot.unresolved.insert(spec.name.clone());
+                self.plots.get_mut("const").unwrap().vars.remove(&spec.name);
                 // Replay with no bound nodes or samples publishes an empty
                 // scalar slot. Keep the actual solver or vector diagnostic.
                 spec.analysis = "dc".into();
@@ -954,6 +982,78 @@ impl State {
         Ok(())
     }
 
+    fn write_plot(
+        &mut self,
+        args: &str,
+        plan: &mut BatchPlan,
+        plots: &mut Vec<Plot>,
+    ) -> Result<()> {
+        let Some((_, file)) = plan
+            .options
+            .output
+            .iter()
+            .find(|(kind, _)| *kind == FileKind::Raw)
+        else {
+            return self.output("write", args, plan, plots);
+        };
+        let p = self.plots.get_mut(&self.current).unwrap();
+        let Some(src) = p.source.as_ref().filter(|_| !args.is_empty()) else {
+            return self.output("write", args, plan, plots);
+        };
+        if p.solved() {
+            // The run's first output can be a CSV or another non-RAW file.
+            p.output = plots
+                .iter()
+                .enumerate()
+                .skip(p.output)
+                .find(|(_, plot)| plot.kind == FileKind::Raw && plot.file == *file)
+                .map(|(i, _)| i)
+                .ok_or("missing RAW output for analysis")?;
+        } else {
+            // A user plot has no implicit output. Reserve a fresh slot for
+            // write_raw to fill without replacing a previous analysis.
+            p.output = plots.len();
+            plots.push(Plot {
+                file: file.clone(),
+                kind: FileKind::Raw,
+                append: p.output > 0,
+                title: String::new(),
+                analysis: src.analysis,
+                encoding: Encoding::Binary,
+                labels: vec![],
+                nodes: vec![],
+                bias: None,
+                values: vec![],
+                coordinates: Default::default(),
+                samples: vec![],
+                data: None,
+                custom: None,
+            });
+        }
+        let index = p.output;
+        let append = plots[index].append;
+        self.output("write", args, plan, plots)?;
+        plots[index].append = append;
+        Ok(())
+    }
+
+    fn check_output_expressions(&self, body: &str) -> Result<()> {
+        if body.is_empty() || body.eq_ignore_ascii_case("all") {
+            return Ok(());
+        }
+        if crate::deck::probe::list(body).any(str::is_empty) {
+            return Err("expected vector list".into());
+        }
+        // Check computed values before the text formatter stages any
+        // bytes. Simple lists of stored names need no extra evaluation.
+        if body.contains(['/', '%', '*', '^', '+', '-', '(']) {
+            for (_, v) in self.list(body)? {
+                check_finite(&v)?;
+            }
+        }
+        Ok(())
+    }
+
     fn command(
         &mut self,
         origin: &SourceLine,
@@ -991,8 +1091,8 @@ impl State {
                         "wr_vecnames" => self.wr.names = false,
                         "wr_singlescale" => self.wr.single = false,
                         "temp" => self.temp = None,
-                        _ => {
-                            self.strings.remove(key);
+                        other => {
+                            self.strings.remove(other);
                         }
                     }
                 }
@@ -1007,6 +1107,9 @@ impl State {
                 return Err("expected deftype class type unit".into())
             }
             "unlet" => {
+                if args.is_empty() {
+                    return Err("unlet requires a vector name".into());
+                }
                 for key in args.split_whitespace() {
                     self.plots
                         .get_mut(&self.current)
@@ -1016,9 +1119,16 @@ impl State {
                 }
             }
             "destroy" => {
-                self.plots.retain(|name, _| {
-                    name == "const" || (!args.eq_ignore_ascii_case("all") && name != args)
-                });
+                let target = if args.is_empty() {
+                    self.current.clone()
+                } else {
+                    args.to_ascii_lowercase()
+                };
+                if target == "all" {
+                    self.plots.retain(|name, _| name == "const");
+                } else if target != "const" && self.plots.remove(&target).is_none() {
+                    return Err(format!("unknown plot {target}").into());
+                }
                 if !self.plots.contains_key(&self.current) {
                     self.current = "const".into()
                 }
@@ -1031,23 +1141,71 @@ impl State {
                 let current = self.current.clone();
                 for name in self.sweep_plots(&current) {
                     self.current = name;
-                    self.output(&cmd.to_ascii_lowercase(), args, plan, plots)
-                        .inspect_err(|err| {
-                            if cmd.eq_ignore_ascii_case("wrdata") && err.is::<expr::UnknownVector>()
-                            {
-                                plan.failure = Exit::Input;
-                            }
-                        })?;
+                    if cmd.eq_ignore_ascii_case("write") {
+                        self.write_plot(args, plan, plots)?;
+                    } else {
+                        self.check_output_expressions(cards::file_arg(args)?.1)?;
+                        self.output("wrdata", args, plan, plots)?;
+                    }
                     self.append = true;
                 }
                 self.current = current;
                 self.append = append;
             }
-            "echo" | "print" => self.output(&cmd.to_ascii_lowercase(), args, plan, plots)?,
+            "print" => {
+                // A comparison inside parentheses is not a redirection.
+                let mut depth = 0usize;
+                let end = args.find(|ch| {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => depth = depth.saturating_sub(1),
+                        _ => (),
+                    }
+                    ch == '>' && depth == 0
+                });
+                let body = args[..end.unwrap_or(args.len())].trim();
+                match self.check_output_expressions(body) {
+                    // Console-only prints may skip missing probes. Warn once
+                    // and still validate every expression that would print.
+                    Err(e) if end.is_none() && e.is::<expr::UnknownVector>() => {
+                        let items = self.vector_list(body, true)?;
+                        for (_, v) in &items {
+                            check_finite(v)?;
+                        }
+                        for (name, _) in items {
+                            self.output("print", &name, plan, plots)?;
+                        }
+                    }
+                    result => {
+                        result?;
+                        self.output("print", args, plan, plots)?;
+                    }
+                }
+            }
+            "echo" => self.output("echo", args, plan, plots)?,
             _ => {}
         }
         Ok(())
     }
+}
+
+// eval strips outer braces and quotes. Check pairing before that step.
+fn check_delimiters(text: &str) -> Result<()> {
+    if text.contains(['{', '}', '"', '\'']) {
+        crate::front::tokens(text)?;
+    }
+    Ok(())
+}
+
+fn check_finite(value: &Vector) -> Result<()> {
+    if value
+        .data
+        .iter()
+        .any(|z| !z.re.is_finite() || !z.im.is_finite())
+    {
+        return Err("non-finite control expression".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn select_control(cards: &mut Cards) -> Result<()> {
@@ -1140,7 +1298,15 @@ pub(super) fn execute(
     let mut ticks = 0;
     while let Some((origin, text)) = program.get(pc) {
         ticks += 1;
-        crate::limits::points("control commands", ticks)?;
+        plan.failure = Exit::Input;
+        crate::limits::points("control commands", ticks).map_err(|e| format!("{origin}: {e}"))?;
+        let (cmd, args) = cards::split(text);
+        if ["if", "while", "dowhile"]
+            .iter()
+            .any(|c| cmd.eq_ignore_ascii_case(c))
+        {
+            check_delimiters(args).map_err(|e| format!("{origin}: {text}: {e}"))?;
+        }
         if let Some(next) = flow
             .next(pc, &program, &mut vm)
             .map_err(|e| format!("{origin}: {text}: {e}"))?
@@ -1149,15 +1315,12 @@ pub(super) fn execute(
             continue;
         }
         pc += 1;
-        let (cmd, args) = cards::split(text);
         if cmd.eq_ignore_ascii_case("quit") {
             break;
         }
         let mut execute = || -> Result<()> {
             if cmd.eq_ignore_ascii_case("let") {
-                return vm
-                    .let_binding(args)
-                    .inspect_err(|_| plan.failure = Exit::Input);
+                return vm.let_binding(args);
             }
             let expanded = vm.expand(args)?;
             let args = expanded.as_str();

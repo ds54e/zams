@@ -93,6 +93,63 @@ fn path(base: &Path, name: &str) -> Result<String> {
         .ok_or("non-UTF8 input path")?
         .to_owned())
 }
+
+// Use the same half-LSB as Settling::new. Finite endpoints can still
+// overflow on subtraction or underflow to a zero-width band.
+fn valid_settling(c: &Capture) -> bool {
+    if !(1..=52).contains(&c.bits) {
+        return false;
+    }
+    let band = (c.target - c.initial).abs() * 2f64.powi(-(c.bits as i32 + 1));
+    band.is_finite() && band > 0.
+}
+
+// Validate the declared axes before loading even the first corner. An
+// omitted or empty corner list selects the base deck.
+fn validate_plan(s: &Study) -> Result<()> {
+    crate::limits::trials(s.corners.len().max(1), s.runs)?;
+    for pair in &s.corners {
+        let (_, file) = pair.split_once('=').ok_or("expected NAME=FILE corner")?;
+        if file.trim().is_empty() {
+            return Err(format!("empty study corner file in {pair:?}").into());
+        }
+    }
+    for test in &s.tests {
+        for c in &test.capture {
+            if c.kind == "settling" && !valid_settling(c) {
+                return Err(format!("invalid settling band for {}.{}", test.name, c.name).into());
+            }
+        }
+    }
+    for limit in &s.specs {
+        if limit.min.zip(limit.max).is_some_and(|(lo, hi)| lo >= hi) {
+            return Err(
+                format!("invalid spec limits for {}: expected min < max", limit.name).into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+// Reduction exposes a raw capture by name only when it has one word.
+// Check this before creating campaigns or replacing a lock on resume.
+fn validate_spec_inputs(s: &Study, snapshots: &[Snapshot]) -> Result<()> {
+    let mut vectors = BTreeSet::new();
+    for (test, snapshot) in s.tests.iter().zip(snapshots) {
+        for (c, grid) in test.capture.iter().zip(&snapshot.grids) {
+            if c.width(grid) != 1 {
+                vectors.insert((&test.name, &c.name));
+            }
+        }
+    }
+    for limit in &s.specs {
+        if vectors.contains(&(&limit.test, &limit.calc)) {
+            return Err(format!("spec requires a scalar calculator: {}", limit.name).into());
+        }
+    }
+    Ok(())
+}
+
 fn load(s: &Study, t: &Test, base: &Path) -> Result<Vec<Bench>> {
     let mut flags = t.options.clone();
     for key in [
@@ -443,6 +500,7 @@ fn execute(
         *r.result = Some(job.trial(r.run)?);
         return Ok(snapshots);
     }
+    validate_spec_inputs(s, &snapshots)?;
     // An oversized lock must not cost a solve or leave campaigns behind.
     storage::lock(path, src, &snapshots)?;
     fs::create_dir_all(dir.join("tests")).map_err(crate::outcome::output)?;
@@ -578,6 +636,31 @@ fn revised(mut original: Study, src: &str) -> Result<Study> {
     original.validate_specs()?;
     Ok(original)
 }
+
+// Grid snapping permits a single fixed coordinate. A design axis needs
+// a finite positive span, even for a linearized center plan.
+fn check_center_bounds(input: &Path) -> Result<()> {
+    use crate::source_text::{read_bounded_regular_string, MAX_CONFIG_BYTES};
+    let src = read_bounded_regular_string(input, MAX_CONFIG_BYTES).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::FileTooLarge {
+            "center plan exceeds 64 MiB".to_owned()
+        } else {
+            e.to_string()
+        }
+    })?;
+    Json::new(&src, "center plan").object(|key, j| {
+        if key != "bounds" {
+            return j.skip_value(16);
+        }
+        j.array(|j| match j.array(|j| j.finite())?.as_slice() {
+            [lo, hi] if lo < hi && (hi - lo).is_finite() => Ok(()),
+            [_, _] => Err("study center: BOUNDS_VIOLATION".into()),
+            _ => Err("each center bound must be [LO, HI]".into()),
+        })?;
+        Ok(())
+    })
+}
+
 pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
     if let [cmd, rest @ ..] = args {
         if cmd == "rfic" {
@@ -613,6 +696,9 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
         return pmic::run(Path::new(input), rest);
     }
     if cmd == "center" {
+        crate::parse_flags(rest.iter().cloned(), &["--out"])?.ok_or(HELP)?;
+        crate::outcome::phase(crate::Exit::Input);
+        check_center_bounds(Path::new(input)).map_err(|e| format!("{input}: {e}"))?;
         return center_cli::run(Path::new(input), rest);
     }
     if cmd == "power-fsm" {
@@ -637,6 +723,7 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
         let path = Path::new(input).canonicalize()?;
         let src = crate::source_text::read_input_text(&path, crate::source_text::MAX_CONFIG_BYTES)?;
         let study = Study::parse(&src)?;
+        validate_plan(&study)?;
         let resume = flags.contains_key("--resume");
         if !resume && dir.join("study.lock.json").exists() {
             return Err("study exists, use --resume".into());
@@ -648,6 +735,7 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
             // breakpoints. A new unsolved frequency needs a capture edit.
             if path == previous && same_inputs(&old, &study) {
                 if let Some(readers) = storage::complete_readers(dir, &study, &snapshots)? {
+                    validate_spec_inputs(&study, &snapshots)?;
                     for t in &study.tests {
                         writeln!(
                             std::io::stderr(),
@@ -684,6 +772,8 @@ pub(crate) fn run(args: &[String]) -> Result<ExitCode> {
                 )?,
             )?;
         }
+        validate_plan(&s)?;
+        validate_spec_inputs(&s, &snapshots)?;
         writeln!(
             std::io::stderr(),
             "study: elaborations=0 solves=0 solved_chunks=0 spot_checks=0"
@@ -764,10 +854,7 @@ pub(in crate::analysis) fn settling(deck: &crate::deck::LoadedDeck, flags: &Flag
         ..Capture::default()
     };
     let stop = deck.tran.ok_or("missing .tran")?.1;
-    if !(1..=52).contains(&cap.bits)
-        || cap.initial == cap.target
-        || !(0. ..stop).contains(&cap.start)
-    {
+    if !valid_settling(&cap) || !(0. ..stop).contains(&cap.start) {
         return Err("invalid settling window, target or bits".into());
     }
     let c = deck.circuit()?;
