@@ -91,6 +91,8 @@ jobs:
       - run: ./scripts/check_docs.sh
       - name: Test Linux ELF verification, OSDI archives and release signing
         run: python3 -m unittest scripts/tests/test_check_glibc_max.py scripts/tests/test_build_osdi_archive.py scripts/tests/test_sign_osdi_manifest.py scripts/tests/test_public_workflows.py
+      - name: Test the x86-64 CLI instruction checks
+        run: python3 -m unittest crates/zams-osdi/pdk/test_check_osdi_isa.py
       - name: Reject external tool calls that bypass the test oracles
         run: python3 scripts/ci_mirror.py --lint-oracles --strict
       - run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
@@ -460,6 +462,8 @@ jobs:
           test -f /usr/share/verilator/include/gtkwave/fstapi.c
       - run: cargo fetch --locked
       - run: cargo build --release --offline --locked -p zams-cli
+      - name: Check the release CLI against x86-64-v2
+        run: python3 crates/zams-osdi/pdk/check_osdi_isa.py --binary target/release/zams --baseline x86-64-v2
       - name: Build the solver bridge and run the KT-5b Icarus VPI oracle
         env:
           KT5B_TARGET_DIR: ${{ github.workspace }}/target

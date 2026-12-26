@@ -502,3 +502,229 @@ fn four_way_mesh_fill_and_recycled_edges_match_ordered_schur() {
     assert!(result.eliminated > 19 + 10);
     assert!(result.delta_y.iter().all(|&(_, _, r)| r <= 1e-6));
 }
+
+mod transient {
+    use super::*;
+    use crate::{linear::SparseFactor, passive::RcStamp};
+
+    // A smooth 100 ps edge followed by a 300 ps hold on the same grid for
+    // both networks. Drive tuples give (clamped node, initial V, final V).
+    const DT: f64 = 10e-15;
+    const RISE: usize = 10_000;
+
+    fn resistor(i: u32, j: u32, ohms: f64) -> Edge {
+        (
+            i,
+            j,
+            Branch {
+                g: 1. / ohms,
+                c: 0.,
+            },
+        )
+    }
+
+    fn capacitor(i: u32, j: u32, ff: f64) -> Edge {
+        (
+            i,
+            j,
+            Branch {
+                g: 0.,
+                c: ff * 1e-15,
+            },
+        )
+    }
+
+    struct Response {
+        dc: f64,
+        v: Vec<f64>,
+    }
+
+    fn response(
+        nodes: usize,
+        edges: &[Edge],
+        drives: &[(u32, f64, f64)],
+        probe: u32,
+    ) -> Result<Response> {
+        let mut fixed = vec![true; nodes];
+        for &(i, j, _) in edges {
+            fixed[i as usize] = false;
+            fixed[j as usize] = false;
+        }
+        // Unused IDs survive reduction. Give them identity rows as well.
+        fixed[0] = true;
+        for &(pin, _, _) in drives {
+            fixed[pin as usize] = true;
+        }
+        let clamps: Vec<_> = (0..nodes as u32).filter(|&i| fixed[i as usize]).collect();
+        let mut rc = RcStamp::new(nodes, edges, &clamps)?;
+        let dc = rc.stamp(0., 1)?;
+        let mut lu = SparseFactor::analyze(dc)?;
+        lu.factor(dc)?;
+        let mut work = vec![0.; nodes];
+        let mut prev = vec![0.; nodes];
+        let mut rhs = vec![0.; nodes];
+        for &(pin, start, end) in drives {
+            prev[pin as usize] = start;
+            rhs[pin as usize] = end;
+        }
+        lu.solve(&mut prev, &mut work);
+        lu.solve(&mut rhs, &mut work);
+        let dc = rhs[probe as usize];
+        let mut v = vec![prev[probe as usize]];
+
+        // Trapezoidal KCL: (G + a C) v_new = (a C - G) v_old except at clamps.
+        let a = 2. / DT;
+        lu.factor(rc.stamp(a, 1)?)?;
+        for step in 1..=4 * RISE {
+            rhs.fill(0.);
+            for &(i, j, b) in edges {
+                let (i, j) = (i as usize, j as usize);
+                let history = (a * b.c - b.g) * (prev[i] - prev[j]);
+                rhs[i] += history;
+                rhs[j] -= history;
+            }
+            rhs[0] = 0.;
+            let x = step.min(RISE) as f64 / RISE as f64;
+            let ramp = x * x * (3. - 2. * x);
+            for &(pin, start, end) in drives {
+                rhs[pin as usize] = start + (end - start) * ramp;
+            }
+            lu.solve(&mut rhs, &mut work);
+            v.push(rhs[probe as usize]);
+            std::mem::swap(&mut rhs, &mut prev);
+        }
+        assert!(v.iter().all(|v| v.is_finite()));
+        Ok(Response { dc, v })
+    }
+
+    fn peak_delta(a: &Response, b: &Response) -> f64 {
+        a.v.iter()
+            .zip(&b.v)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0., f64::max)
+    }
+
+    fn t50(trace: &Response, threshold: f64) -> f64 {
+        let (i, w) = trace
+            .v
+            .windows(2)
+            .enumerate()
+            .find(|(_, w)| w[0] < threshold && w[1] >= threshold)
+            .expect("missing rising crossing");
+        DT * (i as f64 + (threshold - w[0]) / (w[1] - w[0]))
+    }
+
+    fn certify(full: &Response, reduced: &Response) {
+        let threshold = 0.5 * full.dc;
+        let delay = (t50(full, threshold) - t50(reduced, threshold)).abs();
+        let peak = peak_delta(full, reduced);
+        let dc = (full.dc - reduced.dc).abs();
+        eprintln!(
+            "errors: delay {:.6} fs, peak {:.6} mV, DC {dc:e} V",
+            delay * 1e15,
+            peak * 1e3
+        );
+        assert!(dc <= 1e-12 && delay <= 10e-15 && peak <= 1e-4);
+    }
+
+    fn reduced(nodes: usize, edges: &[Edge], ports: &[u32]) -> Result<Reduction> {
+        // Use the inline transient reduction tolerance with fmax = 1 / rise time.
+        reduce(nodes, edges, ports, Some(0), 10e9, 1e-4, 1)
+    }
+
+    fn assert_eliminated(r: &Reduction, nodes: &[u32]) {
+        assert!(r.eliminated >= nodes.len());
+        for &node in nodes {
+            assert!(
+                r.edges.iter().all(|&(i, j, _)| i != node && j != node),
+                "node {node} survived reduction"
+            );
+        }
+    }
+
+    #[test]
+    fn open_stub_300_stage_tail_tau() -> Result<()> {
+        // The open tip has one resistive neighbor. Its successive shunts
+        // load the observed driver output through 300 series resistors.
+        // 225 pivots, 0.3293 fs delay error and 0.00580 mV peak error.
+        let mut edges = vec![resistor(1, 2, 100.), capacitor(2, 0, 40.)];
+        for i in 3..=302 {
+            edges.extend([resistor(i - 1, i, 1.), capacitor(i, 0, 1.)]);
+        }
+        let small = reduced(303, &edges, &[1, 2])?;
+        assert_eq!(small.eliminated, 225);
+        assert_eq!((small.original.pivots, small.reduced.pivots), (300, 75));
+        assert_eliminated(&small, &[302]);
+        let run = |network: &[Edge]| response(303, network, &[(1, 0., 1.)], 2);
+        let full = run(&edges)?;
+        assert!(t50(&full, 0.5) > 65e-12);
+        certify(&full, &run(&small.edges)?);
+        Ok(())
+    }
+
+    #[test]
+    fn coupled_aggressor_miller_zero_and_double() -> Result<()> {
+        let mut edges = vec![resistor(1, 3, 40.), resistor(2, 4, 40.)];
+        for i in 5..=24 {
+            edges.extend([resistor(i - 2, i, 5.), capacitor(i, 0, 1.)]);
+        }
+        edges.extend([capacitor(23, 0, 15.), capacitor(24, 0, 15.)]);
+        // Bridge the first coupled tap on each line so its Schur update
+        // can subtract (1 + 4) / 4 fF without a negative mutual capacitance.
+        edges.extend([capacitor(5, 9, 2.), capacitor(6, 10, 2.)]);
+        let bare = edges.clone();
+        let taps = (7..=23).step_by(4);
+        edges.extend(taps.clone().map(|i| capacitor(i, i + 1, 4.)));
+        let small = reduced(25, &edges, &[1, 2, 23, 24])?;
+        // Both plates of the first floating 4 fF capacitor must disappear.
+        assert_eliminated(&small, &[7, 8]);
+        for (start, end, miller) in [(0., 1., 0.), (1., 0., 2.)] {
+            let run = |network: &[Edge]| response(25, network, &[(1, 0., 1.), (2, start, end)], 23);
+            // Equal and opposite slews make the floating current equivalent
+            // to 2 C on the victim. Equal slews cancel it entirely.
+            let mut reference = bare.clone();
+            if miller > 0. {
+                reference.extend(taps.clone().map(|i| capacitor(i, 0, miller * 4.)));
+            }
+            let full = run(&edges)?;
+            assert!(peak_delta(&full, &run(&reference)?) < 1e-10);
+            certify(&full, &run(&small.edges)?);
+        }
+        let quiet = |network: &[Edge]| response(25, network, &[(1, 0., 0.), (2, 0., 1.)], 23);
+        let full = quiet(&edges)?;
+        let reduced = quiet(&small.edges)?;
+        let peak = |r: &Response| r.v.iter().copied().fold(0., f64::max);
+        let error = peak_delta(&full, &reduced);
+        eprintln!(
+            "quiet victim peak {:.6} mV, worst error {:.6} mV",
+            peak(&full) * 1e3,
+            error * 1e3
+        );
+        assert!(peak(&full) > 0.01 && error <= 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn looped_rc_mesh_dc_and_transient() -> Result<()> {
+        // Load the opposite corner so DC checks the mesh resistance.
+        let mut edges = vec![resistor(25, 0, 100.), capacitor(25, 0, 30.)];
+        for i in 1..=25 {
+            edges.push(capacitor(i, 0, 1.));
+            // Parallel wire capacitance keeps four-way pivots passive.
+            if (i - 1) % 5 != 0 {
+                edges.extend([resistor(i - 1, i, 10.), capacitor(i - 1, i, 1.)]);
+            }
+            if i > 5 {
+                edges.extend([resistor(i - 5, i, 15.), capacitor(i - 5, i, 1.)]);
+            }
+        }
+        let small = reduced(26, &edges, &[1, 25])?;
+        // The four interior junctions surrounding the center (13).
+        assert_eliminated(&small, &[8, 12, 14, 18]);
+        let run = |network: &[Edge]| response(26, network, &[(1, 0., 1.)], 25);
+        let full = run(&edges)?;
+        assert!((0.5..0.9).contains(&full.dc));
+        certify(&full, &run(&small.edges)?);
+        Ok(())
+    }
+}

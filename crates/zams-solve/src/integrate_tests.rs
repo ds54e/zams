@@ -2199,6 +2199,7 @@ impl crate::CircuitBuilder {
         use std::{path::PathBuf, sync::OnceLock};
         static RESISTOR: OnceLock<PathBuf> = OnceLock::new();
         static LIMITER: OnceLock<PathBuf> = OnceLock::new();
+        static LIMIT_HISTORY: OnceLock<PathBuf> = OnceLock::new();
         static QUADRATIC: OnceLock<PathBuf> = OnceLock::new();
         static TIME_CHARGE: OnceLock<PathBuf> = OnceLock::new();
         static ET: OnceLock<PathBuf> = OnceLock::new();
@@ -2208,6 +2209,7 @@ impl crate::CircuitBuilder {
         let path = match name {
             "tnom" => &RESISTOR,
             "limiter" => &LIMITER,
+            "limit_history" => &LIMIT_HISTORY,
             "quadratic" => &QUADRATIC,
             "time_charge" => &TIME_CHARGE,
             "series2" => &SERIES2,
@@ -3255,6 +3257,53 @@ fn stiff_switch_parallel_retries_replay_bit_exactly() -> Result<()> {
         b.ic(p, 1.);
     }
     check_switch_retries(b, cap, Method::TrBdf2, 0xb77f_09a2_dcb2_acb6)
+}
+
+#[test]
+fn osdi_limit_prev_state_after_breakpoint_rejection() -> Result<()> {
+    use crate::{CircuitBuilder, Source, GROUND};
+    let mut b = CircuitBuilder::with_mock_model("limit_history")?;
+    b.set_osdi_bypass(false);
+    let pin = b.node("pin");
+    b.voltage(
+        pin,
+        GROUND,
+        Source::Pwl(vec![(0., 0.125), (2., 0.4), (4., 1.)]),
+    );
+    b.add_osdi_instance("resistor", &[], &[], &[], &[pin, GROUND], 27.)?;
+    let config = Config {
+        method: Method::SpiceTrap,
+        adaptive: false,
+        initial_step: 1.,
+        max_step: 1.,
+        ..Default::default()
+    };
+    let mut sim = Simulator::new(b.build()?, config, vec![], true)?;
+    let step = |sim: &mut Simulator, end, voltage| -> Result<()> {
+        let previous = sim.voltage(pin);
+        assert_eq!(sim.accepted_osdi_states(0).unwrap()[0], previous);
+        let (step, _) = sim.step(4.)?;
+        assert_eq!(step.end, end);
+        assert_eq!(sim.voltage(pin), voltage);
+        // The last two slots are recorded by the device at its first
+        // $limit call, before Newton can advance the limiter again.
+        assert_eq!(
+            sim.accepted_osdi_states(0).unwrap(),
+            [voltage, end, previous]
+        );
+        Ok(())
+    };
+    step(&mut sim, 1., 0.2625)?;
+    step(&mut sim, 2., 0.4)?;
+    assert!(sim.circuit.is_corner(sim.time));
+    assert_eq!(sim.stats.rejected, 0);
+    // The t=3 trial writes 0.7 V and reports its incoming 0.4 V as a
+    // 0.4 s bound. Halving the proposed step would land at 2.5 s.
+    step(&mut sim, 2.4, 0.52)?;
+    assert_eq!(sim.stats.rejection_reasons.bound_step, 1);
+    step(&mut sim, 3.4, 0.4 + 1.4 * 0.3)?;
+    assert_eq!(sim.stats.rejected, 1);
+    Ok(())
 }
 
 #[test]
