@@ -1,0 +1,387 @@
+//! Black-box checks on the elaborated circuit and fitted channel.
+#![forbid(unsafe_code)]
+
+#[allow(dead_code)]
+#[path = "support/cold_cli.rs"]
+mod cold_cli;
+#[allow(dead_code)]
+#[path = "../../zams-solve/tests/support/json.rs"]
+mod json;
+
+use cold_cli::Bench;
+use json::Json;
+use std::fs;
+
+fn check(b: &Bench, args: &[&str], exit: i32) -> String {
+    let output = b
+        .command(&["check"])
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let doc = json::parse(&text);
+    assert_eq!(doc["schema"].string(), "zams.result/2");
+    assert_eq!(doc["exit_code"].number(), f64::from(exit));
+    text
+}
+
+fn erc(b: &Bench, rules: &str, extra: &[&str], exit: i32) -> Json {
+    let run = |threads| {
+        let mut args = vec!["--erc", "case.sp", "--rules", rules, "--threads", threads];
+        args.extend_from_slice(extra);
+        let text = check(b, &args, exit);
+        assert_eq!(
+            json::parse(&text)["provenance"]["threads"].number(),
+            threads.parse::<f64>().unwrap()
+        );
+        // Only the worker count is allowed to differ (contract-v1).
+        text.replacen(&format!(r#""threads":{threads}"#), r#""threads":1"#, 1)
+    };
+    let one = run("1");
+    assert_eq!(one, run("4"));
+    json::parse(&one)
+}
+
+fn hits(doc: &Json) -> Vec<&str> {
+    let names: Vec<_> = doc["checks"]
+        .array()
+        .iter()
+        .filter(|c| matches!(c["object"], Json::String(_)))
+        .map(|c| c["object"].string())
+        .collect();
+    assert_eq!(doc["summary"]["violations"].number(), names.len() as f64);
+    names
+}
+
+const STATIC: &str = "floating_gate,level_shifter,bulk_diode";
+const MIXED: &str = ".model n nmos level=1 vto=.4 kp=150u
+.model p pmos level=54 vth0=-.5 k1=.53 k2=-.0186
+.model q npn(is=1e-14 bf=1)
+.model d d(is=1e-14)
+.subckt cell v g b
+Mp 0 g v v p w=1.1u l=160n
+Mn v g 0 0 n w=1u l=1u
+Q1 b b 0 q
+D1 b 0 d
+.ends
+Vdd dd 0 1.8
+Vb bias 0 .65
+X1 dd 0 0 cell
+X2 dd dd bias cell";
+
+#[test]
+fn mixed_instances_keep_family_ordinals_across_subcircuits() {
+    let b = Bench::new();
+    b.deck(&format!("{MIXED}\n.tran 100p 2n"));
+    assert!(hits(&erc(&b, STATIC, &[], 0)).is_empty());
+    let paths = erc(&b, "dyn_dcpath", &["--i-min", "10u"], 1);
+    assert_eq!(hits(&paths), ["x1.mp", "x2.d1", "x2.mn", "x2.q1"]);
+    let caps = erc(&b, "dyn_nodecap", &["--node", "dd", "--cap-max", "0"], 1);
+    assert_eq!(hits(&caps), ["dd"]);
+    assert!(caps["checks"].array()[1]["value"].number() > 0.);
+
+    b.deck(
+        &MIXED
+            .replace("0 g v v p", "0 g v 0 p")
+            .replace("v g 0 0 n", "v g 0 v n"),
+    );
+    let bulk = erc(&b, "bulk_diode", &[], 1);
+    assert_eq!(hits(&bulk), ["x1.mn", "x1.mp", "x2.mn", "x2.mp"]);
+    b.deck(&MIXED.replace("X2 dd dd", "X2 dd bias"));
+    let level = erc(&b, "level_shifter", &[], 1);
+    assert_eq!(hits(&level), ["x2.mp"]);
+    assert_eq!(level["checks"].array()[1]["max"].number(), 0.5);
+    b.deck(
+        &MIXED
+            .replace("X2 dd dd", "X2 dd bias")
+            .replace("Vdd dd 0 1.8", "Vdd 0 dd -1.8"),
+    );
+    assert_eq!(hits(&erc(&b, "level_shifter", &[], 1)), ["x2.mp"]);
+}
+
+#[test]
+fn floating_gates_follow_dc_islands_and_report_each_definition() {
+    let b = Bench::new();
+    let island = MIXED.replace("X1 dd 0", "X1 dd gate");
+    let body = format!("{island}\nDsig gate island d\nC1 island 0 1p");
+    b.deck(&body);
+    let d = erc(&b, "floating_gate", &[], 1);
+    assert_eq!(hits(&d), ["x1.mn", "x1.mp"]);
+    let locations: Vec<_> = d["diagnostics"]
+        .array()
+        .iter()
+        .map(|diag| (diag["object"].string(), diag["line"].number()))
+        .collect();
+    assert_eq!(locations, [("x1.mp", 7.), ("x1.mn", 8.)]);
+    b.deck(&format!("{body}\nRweak island 0 1t"));
+    erc(&b, "floating_gate", &[], 0);
+}
+
+#[test]
+fn zero_geometry_identifies_the_expanded_device_and_dimension() {
+    let b = Bench::new();
+    b.deck(&MIXED.replace("p w=1.1u", "p w=0 w=1.1u"));
+    erc(&b, STATIC, &[], 0);
+    for (model, name) in [("p", "x1.mp"), ("n", "x1.mn")] {
+        for (key, geometry) in [("w", "w=0 l=160n"), ("l", "w=1u l=0")] {
+            let original = if model == "p" {
+                "p w=1.1u l=160n"
+            } else {
+                "n w=1u l=1u"
+            };
+            b.deck(&MIXED.replace(original, &format!("{model} {geometry}")));
+            let d = erc(&b, STATIC, &[], 3);
+            let diag = &d["diagnostics"].array()[0];
+            assert_eq!(diag["object"].string(), name);
+            assert!(diag["message"].string().contains(&format!("{key}=0")));
+            assert!(diag["file"].string().ends_with("case.sp"));
+            assert!(d["checks"].array().is_empty());
+        }
+    }
+}
+
+#[test]
+fn tied_terminals_carry_one_external_current() {
+    let b = Bench::new();
+    // At 650 mV with beta=1, C and B each draw 0.82 mA from the same rail.
+    b.deck(".model q npn(is=1e-14 bf=1)\nV1 a 0 .65\nQ1 a a 0 q\n.tran 100p 2n");
+    assert_eq!(hits(&erc(&b, "dyn_dcpath", &[], 1)), ["q1"]);
+    erc(&b, "dyn_dcpath", &["--i-min", "1.7m"], 0);
+}
+
+#[test]
+fn jumper_uses_its_series_current_even_with_zero_voltage_drop() {
+    let b = Bench::new();
+    for (r, exit) in [("200", 1), ("2k", 0)] {
+        b.deck(&format!(
+            "Vdd dd 0 1\nRwire dd n 0\nRload n 0 {r}\n.tran 100p 2n"
+        ));
+        let result = erc(&b, "dyn_dcpath", &[], exit);
+        if exit == 1 {
+            assert_eq!(hits(&result), ["rload", "rwire"]);
+        }
+    }
+    b.deck("Vdd dd 0 1\nRshort dd 0 0\n.tran 100p 2n");
+    assert_eq!(hits(&erc(&b, "dyn_dcpath", &[], 1)), ["rshort"]);
+}
+
+#[test]
+fn contradictory_supplies_cannot_pass_static_checks() {
+    let b = Bench::new();
+    for body in ["Vbad dd dd 1", "Vbad dd 0 2", "Vbad 0 0 1", "Rshort dd 0 0"] {
+        b.deck(&format!("Vdd dd 0 1\n{body}"));
+        let d = erc(&b, STATIC, &[], 5);
+        let diag = &d["diagnostics"].array()[0];
+        assert_eq!(diag["code"].string(), "voltage_conflict");
+        assert!(diag["file"].string().ends_with("case.sp"));
+        assert_eq!(diag["line"].number(), 3.);
+    }
+    // Neither conflicting source can establish the PMOS supply domain.
+    for (a, b2) in [(1., 1.8), (1.8, 1.)] {
+        b.deck(&format!(
+            ".model p pmos level=1 vto=-.5\nV1 dd 0 {a}\nV2 dd 0 {b2}\nVl in 0 1.2\nMp 0 in dd dd p"
+        ));
+        let d = erc(&b, STATIC, &[], 5);
+        assert!(hits(&d).is_empty());
+        assert_eq!(
+            d["diagnostics"].array()[0]["code"].string(),
+            "voltage_conflict"
+        );
+    }
+}
+
+#[test]
+fn rail_shorts_cross_sensors_jumpers_and_dc_inductors() {
+    let b = Bench::new();
+    for pair in [
+        "Vmeter dd a 0\nRshort a 0 0",
+        "Lwire dd a 1n\nRshort a 0 0",
+        "Rwire dd a 0\nRshort a 0 0",
+        "Voffset a b 1\nRshort a b 0\nRload a 0 1k",
+        "Vlow 0 a -0.5\nRshort dd a 0",
+    ] {
+        b.deck(&format!("Vdd dd 0 1\n{pair}"));
+        let d = erc(&b, STATIC, &[], 5);
+        let diag = &d["diagnostics"].array()[0];
+        assert_eq!(diag["code"].string(), "voltage_conflict");
+        assert!(diag["message"].string().contains("shorts supply rails"));
+    }
+    b.deck("Vdd dd 0 1\nVsame 0 a -1\nRwire dd a 0");
+    erc(&b, STATIC, &[], 0);
+    b.deck("Vdd 0 dd -1\nR1 dd 0 1k");
+    assert_eq!(erc(&b, STATIC, &[], 0)["summary"]["vdd"].number(), 0.);
+}
+
+#[test]
+fn missing_diode_conductance_is_not_an_open_circuit() {
+    let b = Bench::new();
+    b.deck("Vdd dd 0 1.8\n.model d d(is=1e-14 jsw=1e-10)\nD1 dd g d\nR1 g 0 5k\n.tran 100p 2n");
+    let d = erc(&b, "dyn_highz", &["--g-min", "1m", "--node", "g"], 5);
+    assert!(hits(&d).is_empty());
+    assert_eq!(d["diagnostics"].array()[0]["object"].string(), "d1");
+    erc(&b, "dyn_highz", &["--node", "dd"], 0);
+    erc(&b, "dyn_highz", &["--node", "g"], 0);
+}
+
+#[test]
+fn ground_cannot_select_an_empty_set_of_monitored_nodes() {
+    let b = Bench::new();
+    b.deck("Vdd dd 0 1\nC1 dd 0 1p\n.tran 100p 2n");
+    for node in ["0", "gnd"] {
+        let d = erc(&b, "dyn_nodecap", &["--node", node, "--cap-min", "1f"], 3);
+        assert!(d["checks"].array().is_empty());
+    }
+}
+
+#[test]
+fn scope_distinguishes_bjt_area_from_parallel_copies() {
+    let b = Bench::new();
+    let cell = ".model m npn\n.subckt cell p params: delta=agauss(0,0.01,1)
+Q1 p p 0 m {2+delta}
+.ends
+Xa a cell
+Xb b cell";
+    let args = ["scope", "case.sp", "--seed", "42"];
+    b.deck(cell);
+    let text = check(&b, &args, 0);
+    assert_eq!(text, check(&b, &args, 0));
+    let d = json::parse(&text);
+    assert_eq!(d["summary"]["stat_scope"]["active_sites"].number(), 2.);
+    assert_eq!(d["checks"].array()[0]["object"].string(), "xa.q1");
+    assert_eq!(d["checks"].array()[1]["object"].string(), "xb.q1");
+    b.deck(&cell.replace("{2+delta}", "{2+delta} m=3"));
+    assert!(check(&b, &args, 1).contains("xa.q1 m=3 collapses"));
+}
+
+#[test]
+fn scope_tracks_only_referenced_models_and_instance_multipliers() {
+    let b = Bench::new();
+    b.deck(
+        ".param dv=agauss(0,0.01,1)
+.model pulse d(is={1e-14*(1+dv)})
+Vdummy s 0 pulse(0 1 1n 1n 1n 1n 5n)",
+    );
+    let args = ["scope", "case.sp"];
+    assert!(check(&b, &args, 1).contains("unused or shadowed draw"));
+    let cell = ".model n nmos level=1
+.subckt cell x params: dv=agauss(0,0.01,1)
+M1 x x 0 0 n w={1u+dv*1n} l=1u
+.ends
+Xa dd cell";
+    b.deck(&cell.replace("l=1u", "l=1u $mfactor=2"));
+    assert!(check(&b, &args, 1).contains("xa.m1 m=2 collapses"));
+    b.deck(&format!("{cell} m=2"));
+    assert!(check(&b, &args, 1).contains("xa m=2 collapses"));
+}
+
+const HEADER: &str = "# Hz S RI R 50\n";
+const ROW: &str = ".1 0 .5 0 .25 0 .2 0";
+const LOSS: &str = r#""il_nyquist_db":{"upper":7},"rl_nyquist_db":{"lower":16}"#;
+
+fn si(b: &Bench, data: &str, thru: &str, masks: &str, exit: i32) -> Json {
+    fs::write(b.0.join("link.s2p"), data).unwrap();
+    let spec = format!(
+        r#"{{"schema_version":1,"channel":"link.s2p","thru":{thru},"bit_rate_hz":2e9,"masks":{{{masks}}}}}"#
+    );
+    fs::write(b.0.join("spec.json"), spec).unwrap();
+    let args = ["si", "spec.json"];
+    let text = check(b, &args, exit);
+    assert_eq!(text, check(b, &args, exit));
+    let doc = json::parse(&text);
+    if exit == 3 {
+        assert_eq!(doc["status"].string(), "ERROR");
+        assert!(doc["checks"].array().is_empty());
+        assert_eq!(doc["diagnostics"].array()[0]["code"].string(), "INPUT");
+    }
+    doc
+}
+
+#[test]
+fn loss_uses_directional_through_and_input_reflection() {
+    let b = Bench::new();
+    // Legacy two-port order is S11 S21 S12 S22. A passive network need
+    // not be reciprocal. Reverse the ports to exercise both off-diagonals.
+    let file = format!("{HEADER}0 {ROW}\n1e9 {ROW}\n");
+    for (thru, exit, expected) in [("[2,1]", 0, [0.5, 0.1]), ("[1,2]", 1, [0.25, 0.2])] {
+        let d = si(&b, &file, thru, LOSS, exit);
+        assert_eq!(d["summary"]["failed"].number(), 2. * f64::from(exit));
+        for (f, gain) in d["summary"]["findings"].array().iter().zip(expected) {
+            let db = -20. * f64::log10(gain);
+            let interval = &f["interval"];
+            assert!(interval.at(0) < db && db < interval.at(1));
+            assert!(interval.at(1) - interval.at(0) < 0.02);
+        }
+    }
+    // An exact DC measurement is still useful even without a sweep.
+    si(
+        &b,
+        &format!("{HEADER}0 {ROW}\n"),
+        "[2,1]",
+        r#""il_db":[{"hz":0,"upper":7}]"#,
+        0,
+    );
+}
+
+#[test]
+fn empty_nonfinite_truncated_and_unordered_channels_fail_closed() {
+    let b = Bench::new();
+    for data in [
+        String::new(),
+        HEADER.into(),
+        "! comment only".into(),
+        format!("{HEADER}0 {ROW}\n1e9 .1 0 .5"),
+        format!("{HEADER}0 {ROW}\n1e9 {ROW}\n1e9 {ROW}"),
+        format!("{HEADER}1e9 {ROW}\n0 {ROW}"),
+        format!("{HEADER}-1 {ROW}\n1e9 {ROW}"),
+        format!("{HEADER}0 {ROW}\nNaN {ROW}"),
+        format!("{HEADER}0 {ROW}\n1e9 .1 0 Inf 0 .25 0 .2 0"),
+        format!("{HEADER}0 {ROW}\n1e9 .1 0 .5 0 NaN 0 .2 0"),
+        format!("# GHz S RI R 50\n0 {ROW}\n1e300 {ROW}"),
+    ] {
+        si(&b, &data, "[2,1]", LOSS, 3);
+    }
+}
+
+#[test]
+fn reject_missing_band_and_silently_skipped_mask_points() {
+    let b = Bench::new();
+    for mask in ["pulse_peak_v", "eye_height_v"] {
+        let masks = format!(r#""{mask}":{{"lower":0.1}}"#);
+        si(&b, &format!("{HEADER}1e9 {ROW}"), "[2,1]", &masks, 3);
+    }
+    let file = format!("{HEADER}0 {ROW}\n1e9 {ROW}");
+    for mask in [
+        r#""il_db":[{"hz":1000000000.0000001,"upper":7}]"#,
+        r#""il_db":[],"rl_nyquist_db":{"lower":16}"#,
+    ] {
+        si(&b, &file, "[2,1]", mask, 3);
+    }
+}
+
+#[test]
+fn passivity_checks_the_whole_matrix_and_causality_checks_phase() {
+    use std::fmt::Write;
+    let b = Bench::new();
+    // All entries are below unity, but the largest singular value is 1.6.
+    let active = format!("{HEADER}0 {ROW}\n1e9 .8 0 .8 0 .8 0 .8 0");
+    let mut advance = String::from(HEADER);
+    for i in 0..=20 {
+        let (s, c) = (f64::from(i) * 0.5).sin_cos();
+        let z = format!("{} {}", 0.8 * c, 0.8 * s);
+        writeln!(advance, "{} 0 0 {z} {z} 0 0", i * 100_000_000).unwrap();
+    }
+    for (file, code) in [
+        (active, "NPORT_NON_PASSIVE"),
+        (advance, "nport_noncausal"),
+        (
+            format!("{HEADER}0 .1 .1 .5 0 .25 0 .2 0\n1e9 {ROW}"),
+            "nport_complex_dc",
+        ),
+    ] {
+        let d = si(&b, &file, "[2,1]", LOSS, 3);
+        let msg = d["diagnostics"].array()[0]["message"].string();
+        assert!(msg.contains(code), "{msg}");
+    }
+}

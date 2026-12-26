@@ -117,7 +117,8 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
             row.active += 1;
             row.elements.extend(changed.iter().map(|s| s.to_string()));
             if kind == "mismatch" {
-                if let Some((_, m)) = scopes.instances.get(owner).filter(|(_, m)| *m > 1.) {
+                let inherited = scopes.instances.get(owner).filter(|(_, m)| *m > 1.);
+                if let Some((_, m)) = inherited {
                     row.reason = Some(format!(
                         "{owner} m={m} collapses parallel copies into one mismatch draw"
                     ));
@@ -125,7 +126,9 @@ fn audit(path: &Path, seed: u64, mode: &str) -> Result<()> {
                 // An element multiplier collapses its parallel copies just
                 // like an instance multiplier does.
                 if let Some((name, m)) = changed.iter().find_map(|&name| {
-                    let m = elements.get(name).map_or(1., Device::copies)
+                    let m = elements
+                        .get(name)
+                        .map_or(1., |d| d.copies(inherited.is_some()))
                         * scopes.copies.get(name).unwrap_or(&1.);
                     (m > 1.).then_some((name, m))
                 }) {
@@ -272,18 +275,16 @@ impl PartialEq for Device<'_> {
 }
 
 impl Device<'_> {
-    // Passives keep a local m as a trailing argument pair. Sources and
-    // semiconductors carry it as the element multiplier instead.
-    fn copies(&self) -> f64 {
+    fn copies(&self, inherited: bool) -> f64 {
         match self {
-            Device::Primitive(args, multiplier, ..) => {
-                multiplier
-                    * args
-                        .windows(2)
-                        .filter(|w| w[0].eq_ignore_ascii_case("m"))
-                        .filter_map(|w| w[1].parse::<f64>().ok())
-                        .product::<f64>()
+            // Hierarchy synthesizes $mfactor for a MOS without local m.
+            // Keep the diagnostic on the instance that supplied the copies.
+            Device::Primitive(args, ..)
+                if inherited && args.rchunks_exact(2).any(|p| p[0] == "$mfactor") =>
+            {
+                1.
             }
+            Device::Primitive(_, multiplier, ..) => *multiplier,
             Device::Extra(crate::devices::Extra::Mos1(_, mos, ..)) => mos.multiplier,
             Device::Extra(_) => 1.,
         }
@@ -294,10 +295,28 @@ fn devices(deck: &LoadedDeck) -> BTreeMap<&str, Device<'_>> {
     use crate::devices::Extra;
     let mut result = BTreeMap::new();
     for e in deck.elements() {
-        let model = e.args.first().and_then(|name| deck.models.get(name));
+        // A waveform keyword or controlling branch can share a model's name.
+        let model = match e.kind {
+            'r' | 'c' | 'd' | 'm' | 'n' | 'q' | 'j' | 'o' | 's' | 'w' => {
+                e.args.first().and_then(|name| deck.models.get(name))
+            }
+            _ => None,
+        };
+        // Only these families keep copies in trailing key/value pairs.
+        // In particular, "Q1 c b e m 2" means model m, area 2.
+        let mut copies = e.multiplier;
+        if matches!(e.kind, 'r' | 'c' | 'd' | 'm' | 'n') {
+            if let Some(pair) = e
+                .args
+                .rchunks_exact(2)
+                .find(|p| matches!(p[0].as_str(), "m" | "$mfactor"))
+            {
+                copies *= crate::expr::scalar(&pair[1]).unwrap_or(1.);
+            }
+        }
         result.insert(
             deck.probe_name(&e.name),
-            Device::Primitive(&e.args, e.multiplier, e.ac, model),
+            Device::Primitive(&e.args, copies, e.ac, model),
         );
     }
     for (extra, _) in &deck.extra {

@@ -97,7 +97,7 @@ fn requests(j: &mut Json<'_>) -> Result<Vec<Request>> {
             });
             return Ok(());
         }
-        out.extend(j.array(|j| {
+        let points = j.array(|j| {
             let mut hz = None;
             let mask = mask_with(j, |field, j| {
                 if field != "hz" {
@@ -113,7 +113,11 @@ fn requests(j: &mut Json<'_>) -> Result<Vec<Request>> {
                 name: format!("{key}@{hz:e}"),
                 mask,
             })
-        })?);
+        })?;
+        if points.is_empty() {
+            return Err(format!("{key} requires at least one mask point").into());
+        }
+        out.extend(points);
         Ok(())
     })?;
     if out.is_empty() {
@@ -300,10 +304,8 @@ pub(super) fn measure(spec: &ChannelSpec) -> Result<Vec<Measurement>> {
 
     let text = read_input_text(path, MAX_DATA_BYTES)?;
     let fit = touchstone::fit_standalone_bounded(path, &text, ports).map_err(|e| named(&e))?;
-    let in_band = |hz: f64| -> Result<()> {
+    let in_band = |hz: f64, slack: f64| -> Result<()> {
         let (first, last) = fit.band;
-        // Allow the rounding of 1/(2·ui_s) at the band edges.
-        let slack = 2. * f64::EPSILON * hz;
         if hz + slack < first || hz - slack > last {
             return Err(format!(
                 "{hz:e} Hz is outside the measured band [{first:e}, {last:e}] Hz of {}",
@@ -315,8 +317,12 @@ pub(super) fn measure(spec: &ChannelSpec) -> Result<Vec<Measurement>> {
     };
     if needs_rate {
         if let Some((_, nyquist)) = spec.rate {
-            in_band(nyquist)?;
+            // Only a derived Nyquist frequency needs rounding slack for 1/(2·ui_s).
+            in_band(nyquist, 2. * f64::EPSILON * nyquist)?;
         }
+    }
+    for hz in masks.iter().filter_map(|m| m.hz) {
+        in_band(hz, 0.)?;
     }
 
     let mut summary = format!(
@@ -334,6 +340,11 @@ pub(super) fn measure(spec: &ChannelSpec) -> Result<Vec<Measurement>> {
         .any(|m| matches!(m.metric, Metric::PulsePeak | Metric::EyeHeight));
     let eye = match spec.rate {
         Some((ui, _)) if time => {
+            // One real sample can certify loss at that point, but it does
+            // not establish a bandwidth for a time-domain response.
+            if fit.band.0 == fit.band.1 {
+                return Err(named(&"pulse and eye masks require a nonzero frequency span").into());
+            }
             let eye = Eye::new(spec, &fit, thru, ui)?;
             summary += &format!(
                 r#","ui_s":{ui:e},"sample_s":{:e},"cursors":{}"#,
@@ -360,7 +371,6 @@ pub(super) fn measure(spec: &ChannelSpec) -> Result<Vec<Measurement>> {
         let scattering = if matches!(m.metric, Metric::PulsePeak | Metric::EyeHeight) {
             Vec::new()
         } else {
-            in_band(hz)?;
             fit.model.scattering(hz)
         };
         let gain = |(output, input): (usize, usize)| {
