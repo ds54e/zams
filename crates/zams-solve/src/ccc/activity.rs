@@ -1,7 +1,7 @@
 //! Read-only replay of accepted states. No solver decisions or wall clocks
 //! enter the profile. All reductions follow plan, node and sample order.
 use super::{CccPlan, Circuit, Components, Pins, GROUND};
-use crate::{error, Result};
+use crate::{error, linear::all_finite, Result};
 use std::collections::BTreeMap;
 
 /// Fractions of baseline work by stage.
@@ -62,9 +62,8 @@ struct Receiver {
 }
 
 struct Partition {
-    nodes: Vec<usize>,
+    nodes: std::ops::Range<usize>,
     weights: [f64; 5],
-    eligible: bool,
 }
 
 impl Circuit {
@@ -75,15 +74,17 @@ impl Circuit {
     }
 }
 
-/// Retains three prior states and one dyadic exponent per CCC per interval.
+/// Retains the last state, two divided differences per tracked node and
+/// one dyadic exponent per CCC per interval.
 pub struct ActivityProfile {
     partitions: Vec<Partition>,
     receivers: Vec<Receiver>,
     wakes: Vec<(usize, usize)>,
     pairs: Vec<Pair>,
     tolerance_v: f64,
-    history: Vec<(f64, Vec<f64>)>,
-    delta: Vec<f64>,
+    times: Option<[f64; 3]>,
+    previous: Vec<f64>,
+    tracked: Vec<(usize, [f64; 2])>,
     exponents: Vec<u8>,
 }
 
@@ -118,9 +119,11 @@ impl CccPlan {
         }
         let mut owners = vec![None; n];
         let mut controls = Vec::new();
-        let mut partitions = Vec::new();
+        let mut partitions = Vec::with_capacity(self.partitions().len());
+        let mut tracked = Vec::new();
+        let mut nodes = Vec::new();
         for p in self.partitions() {
-            let mut nodes = Vec::new();
+            nodes.clear();
             let mut stamps = 0;
             let mut solve = 0;
             for &arena in self.devices(p.id()) {
@@ -151,9 +154,12 @@ impl CccPlan {
                 nodes.len().max(1) as f64,
                 1.,
             ];
+            let start = tracked.len();
+            if p.eligible() {
+                tracked.extend(nodes.iter().map(|&row| (row, [0.; 2])));
+            }
             partitions.push(Partition {
-                eligible: p.eligible() && !nodes.is_empty(),
-                nodes,
+                nodes: start..tracked.len(),
                 weights,
             });
         }
@@ -217,8 +223,9 @@ impl CccPlan {
             receivers: receivers.into_values().collect(),
             wakes,
             tolerance_v,
-            history: Vec::with_capacity(3),
-            delta: vec![0.; n],
+            times: None,
+            previous: vec![0.; n],
+            tracked,
             exponents: Vec::new(),
         })
     }
@@ -227,77 +234,65 @@ impl CccPlan {
 impl ActivityProfile {
     /// Feed the initial point, then each accepted endpoint exactly once.
     pub fn observe(&mut self, time_s: f64, volts: &[f64]) -> Result<()> {
-        if volts.len() != self.delta.len()
-            || !time_s.is_finite()
-            || volts.iter().any(|v| !v.is_finite())
-        {
+        if volts.len() != self.previous.len() || !time_s.is_finite() || !all_finite(volts) {
             return Err(error("invalid CCC snapshot"));
         }
-        if let Some((prev, x)) = self.history.last() {
-            if time_s <= *prev {
+        if let Some([a, b, c]) = self.times {
+            let h = time_s - c;
+            if h <= 0. || !h.is_finite() {
                 return Err(error("CCC times must increase strictly"));
             }
-            for ((dv, v), old) in self.delta.iter_mut().zip(volts).zip(x) {
-                *dv = (v - old).abs();
-            }
+            let delta = |i: usize| (volts[i] - self.previous[i]).abs();
             let step = self.exponents.len() / self.partitions.len() + 1;
             for r in &self.receivers {
-                let charge: f64 = r
-                    .plates
-                    .iter()
-                    .map(|p| p.farads * self.delta[p.other])
-                    .sum();
+                let charge: f64 = r.plates.iter().map(|p| p.farads * delta(p.other)).sum();
                 if charge / r.total > self.tolerance_v {
                     // Attribute one violation to each contributing pair,
                     // even with parallel stamps or both plates disturbed.
                     for p in &r.plates {
-                        if self.delta[p.other] > 0. && p.farads > 0. {
+                        if delta(p.other) > 0. && p.farads > 0. {
                             self.pairs[p.pair].mark(step);
                         }
                     }
                 }
             }
             for &(node, pair) in &self.wakes {
-                if self.delta[node] > self.tolerance_v {
+                if delta(node) > self.tolerance_v {
                     self.pairs[pair].mark(step);
                 }
             }
-            for p in &self.partitions {
-                let j = match self.history.as_slice() {
-                    [a, b, c] if p.eligible => {
-                        let defect = p
-                            .nodes
-                            .iter()
-                            .map(|&i| {
-                                let d01 = (b.1[i] - a.1[i]) / (b.0 - a.0);
-                                let d12 = (c.1[i] - b.1[i]) / (c.0 - b.0);
-                                let h = time_s - c.0;
-                                let d23 = (volts[i] - c.1[i]) / h;
-                                let d012 = (d12 - d01) / (c.0 - a.0);
-                                let d123 = (d23 - d12) / (time_s - b.0);
-                                let dd3 = (d123 - d012) / (time_s - a.0);
-                                let lte = dd3.abs() * h * h * h;
-                                if lte.is_finite() {
-                                    lte
-                                } else {
-                                    f64::INFINITY
-                                }
-                            })
-                            .fold(0., f64::max);
-                        dyadic(defect, self.tolerance_v)
+            // Each new d23 and d123 becomes exactly the d12 and d012 of
+            // the next stencil. Update every node, even after an LTE veto.
+            let (span2, span3) = (time_s - b, time_s - a);
+            self.exponents.extend(self.partitions.iter().map(|p| {
+                let mut defect = 0_f64;
+                for (row, history) in &mut self.tracked[p.nodes.clone()] {
+                    let dv = volts[*row] - self.previous[*row];
+                    if dv == 0. && *history == [0.; 2] {
+                        continue;
                     }
-                    _ => 0, // startup or mandatory fallback
-                };
-                self.exponents.push(j);
-            }
-        }
-        if self.history.len() == 3 {
-            self.history.rotate_left(1);
-            self.history[2].0 = time_s;
-            self.history[2].1.copy_from_slice(volts);
+                    let first = dv / h;
+                    let second = (first - history[0]) / span2;
+                    let third = (second - history[1]) / span3;
+                    *history = [first, second];
+                    let lte = third.abs() * h * h * h;
+                    if !lte.is_finite() {
+                        defect = f64::INFINITY;
+                    } else if lte > defect {
+                        defect = lte;
+                    }
+                }
+                if step <= 2 || p.nodes.is_empty() {
+                    0 // startup or mandatory fallback
+                } else {
+                    dyadic(defect, self.tolerance_v)
+                }
+            }));
+            self.times = Some([b, c, time_s]);
         } else {
-            self.history.push((time_s, volts.to_vec()));
+            self.times = Some([time_s; 3]);
         }
+        self.previous.copy_from_slice(volts);
         Ok(())
     }
 
@@ -354,12 +349,20 @@ impl ActivityProfile {
         let mut limits = vec![10; count];
         let mut work = vec![0.; count];
         for step in self.exponents.chunks_exact(ids.len()) {
-            limits.fill(10);
-            for (&id, &j) in ids.iter().zip(step) {
-                limits[id] = limits[id].min(j);
-            }
-            for (sum, &j) in work.iter_mut().zip(&limits) {
-                *sum += 1. / (1 << j) as f64;
+            let rates = if count == ids.len() {
+                step // unmerged domains already follow plan order
+            } else if count == 1 {
+                limits[0] = *step.iter().min().unwrap();
+                &limits
+            } else {
+                limits.fill(10);
+                for (&id, &j) in ids.iter().zip(step) {
+                    limits[id] = limits[id].min(j);
+                }
+                &limits
+            };
+            for (sum, &j) in work.iter_mut().zip(rates) {
+                *sum += f64::from(1024 >> j) / 1024.;
             }
         }
         let steps = self.exponents.len() / ids.len();
@@ -388,6 +391,16 @@ impl ActivityProfile {
 // Error grows cubically. Multiplying by eight avoids log rounding at
 // dyadic boundaries and keeps the maximum ratio at 1024.
 fn dyadic(mut defect: f64, tolerance: f64) -> u8 {
+    if defect * f64::from(1 << 30) <= tolerance {
+        return 10;
+    }
+    // For positive normals the bit difference counts binary shifts.
+    // A smaller tolerance mantissa borrows one exponent. Keep the exact
+    // multiply loop for subnormals, whose leading bit can move.
+    if defect >= f64::MIN_POSITIVE {
+        let shifts = tolerance.to_bits().saturating_sub(defect.to_bits()) >> 52;
+        return (shifts / 3) as u8;
+    }
     let mut j = 0;
     while j < 10 && defect * 8. <= tolerance {
         j += 1;
@@ -437,7 +450,16 @@ impl ActivityProfile {
     /// alone leaves the decision on Hold.
     pub fn evaluate_multirate_gate(&self, fixed_s: f64, stages_s: [f64; 5]) -> Result<Report> {
         let nominal = self.analyze_activity(CccPlan::TAU_VIOL, fixed_s, stages_s)?;
-        let half = self.analyze_activity(CccPlan::TAU_VIOL / 2., fixed_s, stages_s)?;
+        let tau = CccPlan::TAU_VIOL;
+        let steps = self.exponents.len() / self.partitions.len();
+        let half = if self.pairs.iter().any(|pair| {
+            let rate = pair.violations as f64 / steps as f64;
+            rate > tau / 2. && rate <= tau
+        }) {
+            self.analyze_activity(tau / 2., fixed_s, stages_s)?
+        } else {
+            nominal // identical joins, weights and work
+        };
         let t0 = fixed_s + stages_s.iter().sum::<f64>();
         let verdict = if nominal.t_mr > 29.57 || nominal.largest_domain_share > 0.60 {
             Verdict::NoGo
