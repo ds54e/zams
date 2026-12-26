@@ -10,7 +10,9 @@ use std::{
     process::Command,
 };
 use zams_cli::pdk_cards;
-use zams_cli::pdk_install::{self, check_sidecar, Engine, EngineFile, Kit, ModelStore};
+use zams_cli::pdk_install::{
+    self, check_dir_path, check_sidecar, regular_file, Engine, EngineFile, Kit, ModelStore,
+};
 use zams_osdi::OsdiLibrary;
 
 const HELP: &str = "Usage: zams pdk doctor [--format text|json] [--dest DIR]
@@ -73,7 +75,12 @@ pub(super) fn library(file: &str) -> Result<Option<PathBuf>> {
         )
         .into());
     }
-    Ok(cards.zip(kit.index()).map(|(dir, index)| dir.join(index)))
+    let path = cards.zip(kit.index()).map(|(dir, index)| dir.join(index));
+    if let Some(index) = &path {
+        check_dir_path(index.parent().unwrap())?;
+        regular_file(index)?;
+    }
+    Ok(path)
 }
 
 // While large corner files are being hashed, prime the OSDI reader's
@@ -213,16 +220,10 @@ fn stage_gf180(root: &Path, cards: &Path) -> Result<bool> {
     ];
     for dir in dirs {
         let src = root.join(dir);
-        if src
-            .ancestors()
-            .take_while(|p| *p != root)
-            .any(Path::is_symlink)
-        {
-            continue;
-        }
+        check_dir_path(&src)?;
         for name in [GF_INDEX, "gf180mcu.lib.spice", "gf180mcu.lib"] {
             let index = src.join(name);
-            if index.is_symlink() || !index.is_file() {
+            if !regular_file(&index)? {
                 continue;
             }
             pdk_cards::copy_tree(&src, name, cards, Kit::Gf180)?;
@@ -246,6 +247,7 @@ fn stage_cards(root: &Path, cards: &Path, kit: Kit) -> Result<bool> {
         ],
         Kit::Sky130 => &["pdk_models/sky130-models", ""],
         Kit::Asap7 => {
+            check_dir_path(&root.join("asap7"))?;
             if !root.join("asap7").is_dir() {
                 return Ok(false);
             }
@@ -256,6 +258,7 @@ fn stage_cards(root: &Path, cards: &Path, kit: Kit) -> Result<bool> {
                 };
                 if file.starts_with("asap7/") {
                     let dest = cards.join(Path::new(file).file_name().unwrap());
+                    regular_file(&root.join(file))?;
                     fs::copy(root.join(file), &dest)?;
                     if pdk_install::sha256_file(&dest)? != digest {
                         return Err(format!("{file}: SHA-256 mismatch").into());
@@ -276,26 +279,9 @@ fn stage_cards(root: &Path, cards: &Path, kit: Kit) -> Result<bool> {
     };
     for dir in dirs {
         let src = root.join(dir);
-        if src.join(index).is_file() {
-            if src
-                .ancestors()
-                .take_while(|d| *d != root)
-                .any(Path::is_symlink)
-            {
-                return Err("symlink in model tree".into());
-            }
+        check_dir_path(src.join(index).parent().unwrap())?;
+        if regular_file(&src.join(index))? {
             pdk_cards::copy_tree(&src, index, cards, kit)?;
-            if kit == Kit::Sky130
-                && !fs::read_to_string(cards.join(index))?.lines().any(|line| {
-                    let mut fields = line.split_whitespace();
-                    fields
-                        .next()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(".lib"))
-                        && fields.next().is_some()
-                })
-            {
-                return Err("no supported SKY130 corners".into());
-            }
             return Ok(true);
         }
     }
@@ -305,20 +291,29 @@ fn stage_cards(root: &Path, cards: &Path, kit: Kit) -> Result<bool> {
 // Legacy, flat bundles must provide a checksum. Check every supplied pin.
 fn prebuilt(root: &Path, name: &str) -> Result<Option<EngineFile>> {
     use zams_cli::cosim_config::reader::Json;
-    let Some(path) = [root.join("osdi").join(name), root.join(name)]
-        .into_iter()
-        .find(|p| p.is_file())
-    else {
-        return Ok(None);
+    let osdi = root.join("osdi");
+    check_dir_path(&osdi)?;
+    let path = match (
+        regular_file(&osdi.join(name))?,
+        regular_file(&root.join(name))?,
+    ) {
+        (true, true) => {
+            return Err(format!("ambiguous prebuilt {name} in {}", root.display()).into())
+        }
+        (true, false) => osdi.join(name),
+        (false, true) => root.join(name),
+        (false, false) => return Ok(None),
     };
     let digest = pdk_install::sha256_file(&path)?;
     let manifest = root.join("pdk_manifest.json");
     let sidecar = path.with_added_extension("sha256");
-    if manifest.symlink_metadata().is_ok() {
+    let has_sidecar = regular_file(&sidecar)?;
+    if regular_file(&manifest)? {
         let src =
             crate::source_text::read_input_text(&manifest, crate::source_text::MAX_CONFIG_BYTES)?;
         let mut reader = Json::new(&src, "PDK manifest");
-        let mut hashes = vec![];
+        let mut seen = BTreeSet::new();
+        let mut matched = false;
         reader.object(|key, j| {
             if key != "osdi_libraries" {
                 return j.skip_value(32);
@@ -333,23 +328,26 @@ fn prebuilt(root: &Path, name: &str) -> Result<Option<EngineFile>> {
                     }
                     Ok(())
                 })?;
-                if file.as_deref() == Some(name) {
-                    hashes.push(hash.ok_or("missing SHA-256")?);
+                let file = file.ok_or("missing PDK manifest library file")?;
+                let hash = hash.ok_or("missing SHA-256")?;
+                pdk_install::check_library_pin(&file, &hash)?;
+                if !seen.insert(file.to_ascii_lowercase()) {
+                    return Err(format!("duplicate SHA-256 entry for {file}").into());
+                }
+                if file == name {
+                    matched = hash.eq_ignore_ascii_case(&digest);
                 }
                 Ok(())
             })?;
             Ok(())
         })?;
-        if !reader.rest().is_empty()
-            || hashes.len() != 1
-            || !hashes[0].eq_ignore_ascii_case(&digest)
-        {
+        if !reader.rest().is_empty() || !matched {
             return Err(format!("{}: SHA-256 mismatch for {name}", manifest.display()).into());
         }
-    } else if sidecar.symlink_metadata().is_err() {
+    } else if !has_sidecar {
         return Err(format!("{name}: missing SHA-256").into());
     }
-    if sidecar.symlink_metadata().is_ok() {
+    if has_sidecar {
         check_sidecar(&path, &digest)?;
     }
     Ok(Some(EngineFile { path, digest }))
@@ -362,7 +360,7 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<PathBuf> {
         return Err(format!("MODEL_UNAVAILABLE: {kit} requires {name}").into());
     }
     let root = store.bundle();
-    let base = store.cache()?;
+    let base = store.install_cache(kit)?;
     fs::create_dir_all(&base)?;
     let base = base.canonicalize()?;
     let temp = std::env::temp_dir();
@@ -377,6 +375,9 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<PathBuf> {
     let stage = &scratch.0;
     let cards = stage.join("cards");
     let has_cards = stage_cards(root, &cards, kit)?;
+    if has_cards {
+        pdk_install::check_corners(&cards, kit)?;
+    }
     // Only an explicit --from may refresh a flat engine independently of cards.
     if !has_cards && source.is_none() && kit.index().is_some() {
         return Err(
@@ -404,11 +405,14 @@ fn install(kit: Kit, source: Option<&Path>) -> Result<PathBuf> {
     let digest = checked_digest(&path)?;
     check_descriptor(&path, kit, &digest)?;
     let dest = base.join(&digest);
+    check_dir_path(&dest)?;
     let installed_path = dest.join(name);
     if let Err(e) = fs::rename(&object, &dest) {
         if !dest.symlink_metadata()?.is_dir() {
             return Err(e.into());
         }
+        regular_file(&installed_path)?;
+        regular_file(&installed_path.with_added_extension("sha256"))?;
         if verify(&installed_path, &digest).is_err() {
             zams_cli::publish::replace_regular(&path, &installed_path)?;
             ModelStore::publish_record(&installed_path.with_added_extension("sha256"), &digest)?;
@@ -571,6 +575,7 @@ impl<'a> KitState<'a> {
                 return Err(format!("missing {}", index.display()).into());
             }
             pdk_cards::verify(&cards)?;
+            pdk_install::check_corners(&cards, kit)?;
             Ok(Some(index))
         });
         Self {

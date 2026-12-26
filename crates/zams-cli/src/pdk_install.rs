@@ -89,15 +89,40 @@ pub struct OsdiBundleManifest {
 // separators, drive/stream prefixes, controls (including NUL), empty components
 // and trailing dots/spaces (including "." and "..").
 fn check_relative(path: &str) -> Result<()> {
-    if path.contains(['\\', ':'])
+    // Windows resolves device names even with an extension or a space before it.
+    let invalid = |part: &str| {
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap()
+            .trim_end()
+            .to_ascii_uppercase();
+        part.is_empty()
+            || part.ends_with(['.', ' '])
+            || matches!(
+                stem.as_str(),
+                "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$"
+            )
+            || stem
+                .strip_prefix("COM")
+                .or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n))
+    };
+    if path.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
         || path.chars().any(char::is_control)
-        || path
-            .split('/')
-            .any(|c| c.is_empty() || c.ends_with(['.', ' ']))
+        || path.split('/').any(invalid)
     {
         return Err(format!("invalid relative bundle path {path:?}").into());
     }
     Ok(())
+}
+
+pub fn check_library_pin(file: &str, digest: &str) -> Result<()> {
+    if file.contains('/') {
+        return Err("expected PDK library basename".into());
+    }
+    check_relative(file)?;
+    check_digest(digest)
 }
 
 fn metadata_string(json: &mut Json<'_>, key: &str) -> Result<String> {
@@ -325,6 +350,32 @@ fn require_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// An absent candidate permits fallback. A broken link or special file does not.
+pub fn regular_file(path: &Path) -> Result<bool> {
+    Ok(publish::check_pointer(path).at(path)?)
+}
+
+/// Check existing components before creating directories or resolving a cache hit.
+pub fn check_dir_path(dir: &Path) -> Result<()> {
+    let mut path = PathBuf::new();
+    for part in dir.components() {
+        path.push(part);
+        if !matches!(part, std::path::Component::Normal(_)) {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(path.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
+        match path.symlink_metadata().at(dir) {
+            Ok(m) if m.is_symlink() => return Err(format!("symlink in {}", path.display()).into()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // Path::try_exists follows links and reports a dangling link as absent.
 fn exists_without_following(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
@@ -337,6 +388,7 @@ fn exists_without_following(path: &Path) -> io::Result<bool> {
 /// Resolve a single, complete installation. Old directories are kept so a
 /// reader can continue to use its returned path across an update.
 pub fn current_bundle_dir(dest_dir: &Path) -> Result<PathBuf> {
+    check_dir_path(dest_dir)?;
     require_dir(dest_dir)?;
     Ok(dest_dir.join(read_pointer(dest_dir, "current")?))
 }
@@ -346,7 +398,7 @@ fn read_pointer(root: &Path, name: &str) -> Result<String> {
     require_file(&pointer)?;
     // Managed generations use exact pointer bytes. Older hand-written
     // current files may have trailing whitespace from a text editor.
-    let legacy = name == "current" && !exists_without_following(&root.join(".install.lock"))?;
+    let legacy = name == "current" && !regular_file(&root.join(".install.lock"))?;
     let mut digest = String::new();
     File::open(&pointer)
         .at(&pointer)?
@@ -366,6 +418,7 @@ struct Stage(PathBuf);
 
 impl Stage {
     fn new(dest: &Path) -> Result<Self> {
+        check_dir_path(dest)?;
         fs::create_dir_all(dest).at(dest)?;
         require_dir(dest)?;
         private_dir(dest, "stage").map(Self)
@@ -541,6 +594,7 @@ fn read_manifest(file: &Path) -> Result<OsdiBundleManifest> {
 enum Layout {
     Archive,
     Installed,
+    Repair,
 }
 
 // Walk the actual tree without following links. Match the complete set of
@@ -550,10 +604,18 @@ fn verify_bundle(root: &Path, layout: Layout) -> Result<OsdiBundleManifest> {
     let file = root.join("manifest.json");
     require_file(&file)?;
     let manifest = read_manifest(&file)?;
+    check_files(root, &manifest, layout)?;
+    if let Some(kit) = manifest.kit {
+        check_corners(root, kit)?;
+    }
+    Ok(manifest)
+}
+
+fn check_files(root: &Path, manifest: &OsdiBundleManifest, layout: Layout) -> Result<()> {
     let mut files = Vec::new();
     for entry in &manifest.entries {
         files.push((root.join(&entry.path), entry));
-        if matches!(layout, Layout::Installed) {
+        if !matches!(layout, Layout::Archive) {
             if let Some(alias) = entry.model_alias() {
                 files.push((root.join(alias), entry));
             }
@@ -562,6 +624,7 @@ fn verify_bundle(root: &Path, layout: Layout) -> Result<OsdiBundleManifest> {
     let mut expected: BTreeSet<_> = files.iter().map(|(path, _)| path.clone()).collect();
     expected.insert(root.join("manifest.json"));
     let mut pending = vec![root.to_owned()];
+    let mut unexpected = Vec::new();
     while let Some(dir) = pending.pop() {
         for item in fs::read_dir(&dir).at(&dir)? {
             let item = item.at(&dir)?;
@@ -570,11 +633,21 @@ fn verify_bundle(root: &Path, layout: Layout) -> Result<OsdiBundleManifest> {
             if kind.is_dir() {
                 pending.push(path);
             } else if !kind.is_file() || !expected.remove(&path) {
-                return Err(
-                    format!("unexpected file or symlink in bundle: {}", path.display()).into(),
-                );
+                unexpected.push(path.display().to_string());
             }
         }
+    }
+    if !unexpected.is_empty() {
+        unexpected.sort();
+        return Err(format!(
+            "unexpected file or symlink in bundle: {}",
+            unexpected.join(", ")
+        )
+        .into());
+    }
+    // Missing or damaged members can be replaced, unrelated files cannot.
+    if matches!(layout, Layout::Repair) {
+        return Ok(());
     }
     if expected.contains(&root.join("manifest.json")) {
         return Err("missing bundle manifest.json".into());
@@ -588,9 +661,10 @@ fn verify_bundle(root: &Path, layout: Layout) -> Result<OsdiBundleManifest> {
         }
     }
     if !errors.is_empty() {
+        errors.sort();
         return Err(errors.join(", ").into());
     }
-    Ok(manifest)
+    Ok(())
 }
 
 fn check_host(manifest: &OsdiBundleManifest) -> Result<()> {
@@ -798,6 +872,7 @@ fn activate(dest: &Path, digest: &str) -> Result<()> {
 
 pub fn rollback(explicit: Option<&Path>) -> Result<PathBuf> {
     let dest = ZamsPaths::from_env()?.install_root(explicit)?;
+    check_dir_path(&dest)?;
     if !exists_without_following(&dest)? {
         return Err(format!(
             "no previous OSDI bundle: install root {} does not exist",
@@ -932,7 +1007,7 @@ fn install(
             }
             let engine = store.require_engine(kit)?;
             // Cards are data only. Do not probe a library or switch the host generation.
-            let stage = Stage::new(&store.cache()?)?;
+            let stage = Stage::new(&store.install_cache(kit)?)?;
             let tree = stage.0.join("cards");
             crate::pdk_cards::copy_tree(&payload, kit.index().unwrap(), &tree, kit)?;
             if let Some(cache) = cache {
@@ -981,6 +1056,7 @@ fn install(
     let current = dest.join("current");
     // Reject links before leaving even an inactive generation behind.
     publish::check_pointer(&current).at(&current)?;
+    regular_file(&dest.join("previous"))?;
     let _lock = writer_lock(dest)?;
     let existing = exists_without_following(&installed)?;
     if existing {
@@ -997,6 +1073,8 @@ fn install(
             verified?;
             return Err("existing bundle differs from the verified archive".into());
         }
+        require_dir(&installed)?;
+        check_files(&installed, &manifest, Layout::Repair)?;
     }
     // Finish both layouts before moving an existing generation aside.
     for entry in &manifest.entries {
@@ -1019,6 +1097,9 @@ fn install(
 }
 
 fn copy_archive(source: &Path, archive: &Path) -> Result<()> {
+    if let Some(parent) = source.parent() {
+        check_dir_path(parent)?;
+    }
     require_file(source)?;
     let mut input = File::open(source).at(source)?;
     let mut output = File::create_new(archive).at(archive)?;
@@ -1174,6 +1255,8 @@ pub fn prepare_kit_install<'a>(
                 let cached = cache
                     .map_err(|e| format!("offline cache: {e}"))?
                     .join(digest.to_ascii_lowercase());
+                check_dir_path(cached.parent().unwrap())?;
+                require_file(&cached).map_err(|e| format!("offline cache: {e}"))?;
                 install(
                     &dest,
                     digest,
@@ -1344,6 +1427,85 @@ impl std::fmt::Display for Kit {
     }
 }
 
+/// A one-argument .lib opens a corner. A two-argument .lib selects one
+/// from another file. As in the deck reader, only opening labels identify it.
+pub fn check_corners(cards: &Path, kit: Kit) -> Result<()> {
+    fn argument(s: &str) -> Result<(&str, &str)> {
+        let s = s.trim_start();
+        if s.starts_with([';', '$']) || s.starts_with("//") {
+            return Ok(("", ""));
+        }
+        if s.starts_with(['\'', '"']) {
+            let (name, tail) = s[1..]
+                .split_once(&s[..1])
+                .ok_or("unterminated .lib argument")?;
+            if name.trim().is_empty()
+                || !(tail.is_empty()
+                    || tail.starts_with(char::is_whitespace)
+                    || tail.starts_with(';')
+                    || tail.starts_with("//"))
+            {
+                return Err("invalid quoted .lib argument".into());
+            }
+            return Ok((name, tail));
+        }
+        Ok(s.split_at(
+            s.find(|c: char| c.is_whitespace() || c == ';')
+                .unwrap_or(s.len()),
+        ))
+    }
+
+    let index = kit.index().ok_or("kit has no index")?;
+    let text = fs::read_to_string(cards.join(index))?;
+    let mut names = BTreeSet::new();
+    let mut open = None;
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        let boundary = line.find(|c: char| c.is_whitespace() || c == ';' || c == '/');
+        let (cmd, args) = line.split_at(boundary.unwrap_or(line.len()));
+        let close = cmd.eq_ignore_ascii_case(".endl");
+        if !close && !cmd.eq_ignore_ascii_case(".lib") {
+            continue;
+        }
+        let (name, rest) = argument(args)?;
+        let (section, tail) = argument(rest)?;
+        if close {
+            if open.take().is_none() || !section.is_empty() {
+                return Err(format!("{index}:{}: invalid .endl", i + 1).into());
+            }
+            continue;
+        }
+        if name.is_empty() || !argument(tail)?.0.is_empty() {
+            return Err(format!("{index}:{}: invalid .lib", i + 1).into());
+        }
+        if !section.is_empty() {
+            continue;
+        }
+        let name = if args.trim_start().starts_with(['\'', '"']) {
+            name
+        } else {
+            name.split("//").next().unwrap()
+        };
+        if !names.insert(name.to_ascii_lowercase()) {
+            return Err(format!("{index}:{}: duplicate .lib section {name}", i + 1).into());
+        }
+        if open.replace(i + 1).is_some() {
+            return Err(format!("{index}:{}: nested .lib section", i + 1).into());
+        }
+    }
+    if let Some(line) = open {
+        return Err(format!("{index}:{line}: unclosed .lib section").into());
+    }
+    if names.is_empty() {
+        return Err(format!(
+            "no supported {} corners in {index}",
+            kit.name().to_ascii_uppercase()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub struct EngineFile {
     pub path: PathBuf,
     pub digest: String,
@@ -1357,10 +1519,11 @@ pub struct Receipt {
 impl Receipt {
     pub fn read(base: &Path, kit: Kit) -> Result<Option<Self>> {
         let file = base.join(kit.name());
-        let text = match fs::read_to_string(&file) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            other => other.at(&file)?,
-        };
+        check_dir_path(base)?;
+        if !regular_file(&file)? {
+            return Ok(None);
+        }
+        let text = crate::source_text::read_input_text(&file, 4096)?;
         let (digest, cards) = text
             .trim()
             .split_once(' ')
@@ -1411,11 +1574,31 @@ impl ModelStore {
         };
         // An explicitly targeted card install lives alongside the host
         // generations so doctor and simulation select it with the same root.
-        let local_cache = archive
+        let mut local_cache = archive
             .as_ref()
             .and_then(|_| bundle.parent())
-            .map(|root| root.join("pdk"))
-            .filter(|dir| dir.symlink_metadata().is_ok_and(|m| m.is_dir()));
+            .map(|root| root.join("pdk"));
+        if let Some(dir) = &local_cache {
+            // A host archive remains usable even if HOME cannot be traversed.
+            if paths
+                .cache_home
+                .as_ref()
+                .is_some_and(|home| match home.metadata() {
+                    Ok(m) => !m.is_dir(),
+                    Err(e) => matches!(
+                        e.kind(),
+                        io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied
+                    ),
+                })
+            {
+                paths.cache_home = None;
+            }
+            if exists_without_following(dir)? {
+                require_dir(dir)?;
+            } else if paths.cache_dir(None).is_ok() {
+                local_cache = None;
+            }
+        }
         Ok(Self {
             paths,
             local_cache,
@@ -1450,6 +1633,14 @@ impl ModelStore {
         Ok(self.paths.cache_dir(None)?.join("pdk"))
     }
 
+    pub fn install_cache(&self, kit: Kit) -> Result<PathBuf> {
+        let base = self.cache()?;
+        check_dir_path(&base)?;
+        regular_file(&base.join(kit.name()))?;
+        regular_file(&base.join(format!("{kit}.lock")))?;
+        Ok(base)
+    }
+
     pub fn compiler(&self) -> PathBuf {
         self.paths.compiler(&self.bundle, self.archive.is_some())
     }
@@ -1460,6 +1651,9 @@ impl ModelStore {
         if let Some(base) = &self.local_cache {
             if let Some(key) = Receipt::read(base, kit)?.and_then(|entry| entry.cards) {
                 return Ok(Some(base.join(key)));
+            }
+            if self.paths.cache_dir(None).is_err() {
+                return Ok(None);
             }
         }
         let base = self.paths.cache_dir(None)?.join("pdk");
@@ -1476,6 +1670,7 @@ impl ModelStore {
         let base = self.cache()?;
         // Serialize the merge so concurrent engine-only updates cannot discard cards.
         let path = base.join(format!("{kit}.lock"));
+        regular_file(&path)?;
         let lock = File::options()
             .create(true)
             .write(true)
@@ -1556,6 +1751,8 @@ impl ModelStore {
         for kit in Kit::ALL.into_iter().filter(|kit| kit.engine() == engine) {
             if let Some(record) = Receipt::read(&base, kit)? {
                 let path = base.join(&record.digest).join(engine.filename());
+                require_dir(&base.join(&record.digest))?;
+                require_file(&path)?;
                 check_sidecar(&path, &record.digest)?;
                 return Ok(Some(EngineFile {
                     path,
@@ -1566,8 +1763,9 @@ impl ModelStore {
         // A directly selected flat directory is a trusted native input, like
         // --osdi. Never auto-load loose files from a source tree fallback.
         if self.paths.osdi.is_some() {
+            check_dir_path(&self.bundle)?;
             let path = self.bundle.join(engine.filename());
-            if path.is_file() {
+            if regular_file(&path)? {
                 let digest = sha256_file(&path)?;
                 if exists_without_following(&path.with_added_extension("sha256"))? {
                     check_sidecar(&path, &digest)?;
@@ -1579,7 +1777,12 @@ impl ModelStore {
     }
 
     pub fn publish_record(path: &Path, value: &str) -> Result<()> {
-        if fs::read_to_string(path).as_deref().ok() != Some(value) {
+        if !regular_file(path)?
+            || crate::source_text::read_input_text(path, 4096)
+                .as_deref()
+                .ok()
+                != Some(value)
+        {
             publish::write_atomic_synced(path, value.as_bytes()).at(path)?;
         }
         Ok(())
@@ -1587,7 +1790,9 @@ impl ModelStore {
 }
 
 pub fn check_sidecar(path: &Path, digest: &str) -> Result<()> {
-    let recorded = fs::read_to_string(path.with_added_extension("sha256"))
+    let sidecar = path.with_added_extension("sha256");
+    let recorded = require_file(&sidecar)
+        .and_then(|_| Ok(crate::source_text::read_input_text(&sidecar, 66)?))
         .map_err(|e| format!("cannot verify SHA-256 for {}: {e}", path.display()))?;
     if !recorded.lines().eq([digest]) {
         return Err(format!("PDK SHA-256 mismatch for {}", path.display()).into());
