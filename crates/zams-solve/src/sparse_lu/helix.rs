@@ -645,6 +645,10 @@ impl Symbolic {
     }
 }
 
+// Match the row threshold and fixed reduction boundaries in SolvePlan.
+const SEGMENT_MIN: usize = 2048;
+const SEGMENT_TERMS: usize = 256;
+
 // Read-only triangular solve layout. Keep it separate from Symbolic so a
 // changed matching doesn't pin the entire old analysis through the LRU.
 pub(crate) struct PackedPlan {
@@ -787,8 +791,8 @@ impl PackedPlan {
             let mut slot = start;
             for row in self.incoming[start..limit].chunk_by(|a, b| a.0 == b.0) {
                 let i = row[0].0;
-                if row.len() >= 2048 {
-                    for part in row.chunks(256) {
+                if row.len() >= SEGMENT_MIN {
+                    for part in row.chunks(SEGMENT_TERMS) {
                         let mut sum = 0.;
                         for &(_, j, _) in part {
                             sum += work[j] * off[slot];
@@ -830,6 +834,12 @@ impl PackedPlan {
 }
 
 impl HelixLu {
+    fn static_packed(&self) -> &Arc<PackedPlan> {
+        self.symbolic
+            .packed
+            .get_or_init(|| Arc::new(PackedPlan::new(self)))
+    }
+
     pub(crate) fn pack(&self, data: &mut Vec<f64>) -> Arc<PackedPlan> {
         assert!(self.valid);
         let n = self.symbolic.perm.len();
@@ -843,10 +853,7 @@ impl HelixLu {
             }
             return plan;
         }
-        let plan = self
-            .symbolic
-            .packed
-            .get_or_init(|| Arc::new(PackedPlan::new(self)));
+        let plan = self.static_packed();
         data.reserve(plan.rows.len() + 2 * n + plan.incoming.len());
         for k in 0..n {
             data.extend_from_slice(self.column(k).values);
@@ -2202,8 +2209,7 @@ impl HelixLu {
     pub fn solve_many<const N: usize>(&self, rhs: &mut [&mut [f64]; N], work: &mut [[f64; N]]) {
         let n = self.symbolic.perm.len();
         assert!(self.valid && work.len() == n && rhs.iter().all(|b| b.len() == n));
-        // Preserve the fixed reduction order of high-fan-in coupling rows.
-        if N <= 1 || self.symbolic.solve_plan.segment_count() != 0 {
+        if N <= 1 {
             for b in rhs {
                 self.solve(b, &mut work.as_flattened_mut()[..n]);
             }
@@ -2277,17 +2283,53 @@ impl HelixLu {
         for (dst, &i) in work.iter_mut().zip(&self.symbolic.row_perm) {
             *dst = std::array::from_fn(|r| rhs[r][i] * self.row_scale[i]);
         }
+        // Reverse the destination rows, keeping each row's descending source
+        // order. Gather all couplings here or scatter them below, never both.
+        let mut incoming = (self.symbolic.solve_plan.segment_count() != 0).then(|| {
+            self.static_packed()
+                .incoming
+                .chunk_by(|a, b| a.0 == b.0)
+                .rev()
+                .peekable()
+        });
         let ends = &self.symbolic.block_ends;
         for (id, &end) in ends.iter().enumerate().rev() {
             let first = if id == 0 { 0 } else { ends[id - 1] };
-            for k in first..end {
+            if let Some(rows) = &mut incoming {
+                while let Some(row) = rows.next_if(|row| row[0].0 >= first) {
+                    if row.len() < SEGMENT_MIN {
+                        for &(i, j, s) in row {
+                            scatter(work, work[j], std::iter::once((i, self.input[s])));
+                        }
+                        continue;
+                    }
+                    // Like SolvePlan::dense, start each sum at +0 and include
+                    // zero products. Only the independent RHS lanes vectorize.
+                    let i = row[0].0;
+                    for part in row.chunks(SEGMENT_TERMS) {
+                        let mut sum = [0.; N];
+                        for &(_, j, s) in part {
+                            for r in 0..N {
+                                sum[r] += work[j][r] * self.input[s];
+                            }
+                        }
+                        for r in 0..N {
+                            work[i][r] -= sum[r];
+                        }
+                    }
+                }
+            }
+            for k in first..end - 1 {
                 scatter(work, work[k], column(k).lower());
             }
             for k in (first..end).rev() {
                 let c = column(k);
                 let v = work[k].map(|x| x / c.values[c.diagonal]);
                 scatter(work, v, c.upper());
-                if self.symbolic.off_count != 0 {
+                if incoming.is_some() {
+                    // Later gathers need the solution before column scaling.
+                    work[k] = v;
+                } else if self.symbolic.off_count != 0 {
                     scatter(
                         work,
                         v,
@@ -3988,6 +4030,134 @@ mod tests {
             lu.factor(&values)?;
             assert!(lu.is_compact() && !lu.fallback);
         }
+        Ok(())
+    }
+
+    // Each source feeds every long row and, optionally, one short row.
+    // Alternating signs and non-unit column scales make the sum order visible.
+    fn fan_in_factor(terms: usize, long: usize, short: usize) -> Result<HelixLu> {
+        let first = long + short;
+        let n = first + terms;
+        let mut a = CscPattern {
+            n,
+            col_ptr: vec![0],
+            row_idx: Vec::new(),
+        };
+        let mut values = Vec::new();
+        for j in 0..n {
+            if j >= first {
+                for i in 0..long {
+                    a.row_idx.push(i);
+                    values.push(if (i + j) % 2 == 0 { 0.071 } else { -0.071 });
+                }
+                if short != 0 {
+                    a.row_idx.push(long + j % short);
+                    values.push(0.13);
+                }
+            }
+            a.row_idx.push(j);
+            values.push(2. + (j % 7) as f64);
+            if j == 0 && short != 0 {
+                // Feed the first long row's solution into a later BTF level.
+                a.row_idx.push(long);
+                values.push(-0.19);
+            }
+            a.col_ptr.push(values.len());
+        }
+        let mut lu = HelixLu::analyze(&a, &values, 1)?;
+        lu.factor(&values)?;
+        assert!(!lu.fallback);
+        Ok(lu)
+    }
+
+    #[test]
+    fn solve_many_fan_in_matches_scalar_bits() -> Result<()> {
+        fn check<const N: usize>(lu: &HelixLu, input: &[Vec<f64>; N], scalar: &[Vec<f64>]) {
+            let mut batch = input.clone();
+            let mut work = vec![[f64::NAN; N]; input[0].len()];
+            lu.solve_many(&mut batch.each_mut().map(Vec::as_mut_slice), &mut work);
+            for r in 0..N {
+                for (i, (&x, &y)) in batch[r].iter().zip(&scalar[r]).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "N={N}, rhs={r}, row={i}");
+                }
+            }
+            // A scalar fallback would leave all but the first n words untouched.
+            assert!(work.iter().flatten().all(|v| v.is_finite()));
+        }
+
+        for (terms, long, short, segments) in [
+            (2047, 1, 4, 0),
+            (2048, 1, 4, 8),
+            (2049, 1, 4, 9),
+            (5001, 1, 4, 20),
+            // Cross both the solve and level cutoffs for eight reduction workers.
+            (8193, 8, 1025, 264),
+        ] {
+            let mut lu = fan_in_factor(terms, long, short)?;
+            assert_eq!(lu.symbolic.solve_plan.segment_count(), segments);
+            let n = lu.symbolic.perm.len();
+            let input = [
+                vec![-0.; n],
+                vec![1.13; n],
+                (0..n).map(|i| [1e15, 1e15, 0.1, -0.][i % 4]).collect(),
+                (0..n).map(|i| (i % 23) as f64 - 11.).collect(),
+            ];
+            let mut work = vec![0.; n];
+            let mut baseline = None;
+            for workers in [1, 4, 8] {
+                lu.set_workers(workers);
+                if long == 8 {
+                    assert_eq!(lu.solve_workers(), workers);
+                }
+                let mut scalar = input.clone();
+                for b in &mut scalar {
+                    lu.solve(b, &mut work);
+                }
+                assert!(scalar[0].iter().all(|v| v.to_bits() == (-0_f64).to_bits()));
+                let reference = baseline.get_or_insert_with(|| scalar.clone());
+                for (x, y) in scalar.iter().zip(reference) {
+                    assert!(super::super::same_stamp(x, y));
+                }
+                check(&lu, &input, &scalar);
+                check(&lu, input.first_chunk::<2>().unwrap(), &scalar);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn bench_solve_many_segmented() -> Result<()> {
+        use std::{hint::black_box, time::Instant};
+
+        let lu = fan_in_factor(4096, 1, 0)?;
+        let n = lu.symbolic.perm.len();
+        let input = [0.7, -1.2, 0.13, 1.1].map(|v| vec![v; n]);
+        let mut x = input.clone();
+        let mut work = vec![[0.; 4]; n];
+        let mut measure = |batch| {
+            let start = Instant::now();
+            for _ in 0..256 {
+                x.clone_from(&input);
+                if batch {
+                    lu.solve_many(&mut x.each_mut().map(Vec::as_mut_slice), &mut work);
+                } else {
+                    for b in &mut x {
+                        lu.solve(b, &mut work.as_flattened_mut()[..n]);
+                    }
+                }
+                black_box(&x);
+            }
+            start.elapsed().as_secs_f64() / 256.
+        };
+        measure(true);
+        let mut times = [(); 9].map(|_| (measure(false), measure(true)));
+        times.sort_by(|a, b| (a.0 / a.1).total_cmp(&(b.0 / b.1)));
+        let (single, batch) = times[4];
+        eprintln!(
+            "4 scalar {single:.3e}s, batched {batch:.3e}s, {:.2}x",
+            single / batch
+        );
         Ok(())
     }
 

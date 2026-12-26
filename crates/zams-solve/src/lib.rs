@@ -31,6 +31,7 @@ mod complex;
 mod waveform;
 pub use complex::Complex64;
 pub use waveform::AnalyticWaveform;
+pub mod determinism_cert;
 mod detmath;
 pub mod device;
 mod disk_io;
@@ -71,6 +72,7 @@ pub(crate) mod surrogate;
 pub mod ticer;
 pub mod tral;
 pub mod vams;
+pub mod wide_touchstone;
 pub mod window;
 
 #[cfg(test)]

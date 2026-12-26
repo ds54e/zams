@@ -5,6 +5,10 @@ use super::{inverse, CscPattern, NONE};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
+#[path = "nested_dissection.rs"]
+mod nested_dissection;
+pub use nested_dissection::{NdBlock, NdEliminationSummary};
+
 pub(super) fn btf(a: &CscPattern, matched: &[usize]) -> Vec<Vec<usize>> {
     let mut blocks = Vec::new();
     visit_blocks(a, matched, |block| blocks.push(std::mem::take(block)));
@@ -614,6 +618,9 @@ pub(crate) fn amd(a: &CscPattern, matched: &[usize]) -> Vec<usize> {
 /// Order each diagonal block independently, excluding inter-block couplings
 /// from the AMD degrees.
 pub(super) fn btf_amd(a: &CscPattern, matched: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    if let Some(perm) = nested_dissection::requested_order(a, matched) {
+        return (perm, vec![a.n]);
+    }
     let mut scratch = AmdScratch::default();
     let mut perm = Vec::with_capacity(a.n);
     let mut ends = Vec::new();
