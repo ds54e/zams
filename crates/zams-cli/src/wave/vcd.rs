@@ -2,9 +2,9 @@
 use super::layout::{Layout, TraceLayout};
 use crate::{cosim::Tick, Result};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
 };
 use zams_api::{PhysTime, SvTick, HALF_TICK, ONE_TICK};
@@ -158,6 +158,31 @@ pub(super) struct Events {
 }
 
 impl Events {
+    fn read_line(&mut self, limit: u64) -> Result<bool> {
+        self.line.clear();
+        let n = self
+            .input
+            .by_ref()
+            .take(limit + 1)
+            .read_line(&mut self.line)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        self.number += 1;
+        if n as u64 > limit {
+            return Err(format!("oversized cosim event at line {}", self.number).into());
+        }
+        if self.line.ends_with('\n') {
+            self.line.pop();
+            if !self.strict && self.line.ends_with('\r') {
+                self.line.pop();
+            }
+        } else if self.strict {
+            return Err(format!("unterminated cosim event at line {}", self.number).into());
+        }
+        Ok(true)
+    }
+
     pub(super) fn open(event_file: &Path, strict: bool) -> Result<(Self, Tick)> {
         let mut events = Events {
             strict,
@@ -175,12 +200,8 @@ impl Events {
         }
         // A headerless recording uses the original 1 ps wire format.
         let quantum = if events.input.fill_buf()?.first() == Some(&b'#') {
-            events.input.read_line(&mut events.line)?;
-            if strict && (events.line.contains('\r') || !events.line.ends_with('\n')) {
-                return Err("invalid event header termination".into());
-            }
-            events.number += 1;
-            match events.line.trim_end_matches(['\r', '\n']) {
+            events.read_line(32)?;
+            match events.line.as_str() {
                 "#tick_fs=1" => Tick::Fs1,
                 "#tick_fs=10" => Tick::Fs10,
                 "#tick_fs=100" => Tick::Fs100,
@@ -231,13 +252,13 @@ impl Events {
         }))
     }
     fn read(&mut self) -> Result<Option<(PhysTime, &str, Direction, Value)>> {
-        self.line.clear();
-        if self.input.read_line(&mut self.line)? == 0 {
+        // A pin fits in the 16 MiB XWF2 schema. Allow room for the tick,
+        // fractional word, direction, value and separators as well.
+        if !self.read_line((16 << 20) + 128)? {
             return Ok(None);
         }
-        self.number += 1;
         let invalid = || format!("invalid cosim event at line {}", self.number);
-        let mut fields = self.line.trim_end_matches(['\r', '\n']).split('\t');
+        let mut fields = self.line.split('\t');
         let (tick, frac) = fields
             .next()
             .and_then(|s| s.split_once('.'))
@@ -265,11 +286,10 @@ impl Events {
             _ => return Err(invalid().into()),
         };
         let pin = fields.next().ok_or_else(invalid)?;
-        if self.strict
-            && (pin.is_empty()
-                || pin.contains(char::is_whitespace)
-                || self.line.contains(['\r', '\u{feff}'])
-                || !self.line.ends_with('\n'))
+        if pin.trim().is_empty()
+            || pin.contains(char::is_control)
+            || pin.contains('\u{feff}')
+            || self.strict && pin.contains(char::is_whitespace)
         {
             return Err(invalid().into());
         }
@@ -407,6 +427,9 @@ struct Vcd<'a> {
 
 impl Vcd<'_> {
     fn time(&mut self, fs: u64) -> Result<()> {
+        if self.stamp.is_some_and(|last| fs < last) {
+            return Err("VCD timestamp moved backwards".into());
+        }
         if self.stamp != Some(fs) {
             writeln!(self.out, "#{fs}")?;
             self.stamp = Some(fs);
@@ -470,11 +493,20 @@ impl<'a> Sinks<'a> {
         if let Some(out) = &mut vcd {
             writeln!(out, "$timescale 1fs $end")?;
             let mut vars = layout.vars.iter();
+            let mut names = BTreeSet::new();
             for decl in layout.declarations("cosim") {
                 match decl {
-                    Decl::Scope(name) => writeln!(out, "$scope module {name} $end")?,
+                    Decl::Scope(name) => {
+                        names.clear();
+                        writeln!(out, "$scope module {name} $end")?;
+                    }
                     Decl::Upscope => writeln!(out, "$upscope $end")?,
                     Decl::Var(name, kind) => {
+                        // Packing d(q[1]) and d(q[0]) can collide with a
+                        // literal d(q[1:0]) in the same scope.
+                        if !names.insert(name) {
+                            return Err(format!("duplicate VCD variable {name:?}").into());
+                        }
                         let (ty, width) = match kind {
                             Kind::Real => ("real", 64),
                             Kind::Wire => ("wire", 1),
@@ -651,23 +683,22 @@ impl<'a> Signals<'a> {
             voltages: Vec::new(),
         };
         for (col, label) in labels.iter().enumerate().filter(|(col, _)| *col != time) {
-            if let Some(pin) = label
-                .strip_prefix("d(")
-                .or_else(|| label.strip_prefix("r("))
-                .and_then(|s| s.strip_suffix(')'))
-            {
+            let Some((kind, pin)) = label
+                .strip_suffix(')')
+                .and_then(|s| s.split_once('('))
+                .filter(|(k, name)| matches!(*k, "v" | "d" | "r") && !name.trim().is_empty())
+            else {
+                return Err(format!("unexpected cosim waveform column {label:?}").into());
+            };
+            if kind != "v" {
                 if signals.pins.insert(pin, col).is_some() {
                     return Err(format!("duplicate boundary pin {pin:?}").into());
                 }
                 signals.states[col] = Some(Pin::default());
                 signals.read.push(col); // Check the sidecar against all settled boundary samples.
-            } else if label.starts_with("v(") && label.ends_with(')') {
-                if signals.selected[col] && tracing {
-                    signals.voltages.push((signals.read.len(), col));
-                    signals.read.push(col);
-                }
-            } else {
-                return Err(format!("unexpected cosim waveform column {label:?}").into());
+            } else if signals.selected[col] && tracing {
+                signals.voltages.push((signals.read.len(), col));
+                signals.read.push(col);
             }
         }
         if signals.pins.is_empty() && !tracing {
