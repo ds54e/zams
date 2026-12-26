@@ -14,6 +14,7 @@ list such as --probe 'v(out),i(Vin)'.";
 const COMMANDS: &[(&str, &str)] = &[
     ("demo", "Run a built-in RC transient and voltage divider"),
     ("sim", "Simulate a transient or check limits with --soa"),
+    ("delta", "Certify incremental ECO re-simulation"),
     ("op", "Inspect device operating points"),
     ("dc", "Sweep DC bias or select --tf or --gm-id"),
     ("ac", "Sweep frequency or select --xf or --pz"),
@@ -36,12 +37,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("hb", "Solve harmonic balance and sideband analyses"),
     ("sp", "Compute scattering parameters"),
     ("cosim", "Run analog and digital simulation together"),
+    ("rpc", "Run a stateful JSON-RPC 2.0 agent over stdio"),
     ("mc", "Run seeded Monte Carlo trials"),
     ("mismatch", "Estimate mismatch for dc, ac, tran, stb or hb"),
     (
         "study",
         "Run corners, Monte Carlo campaigns or multi-test studies",
     ),
+    ("opt", "Optimize designs with gradients and 6-sigma targets"),
     ("check", "Check golden waveforms and determinism"),
     ("compat", "Check SPICE and Spectre dialect compatibility"),
     (
@@ -122,7 +125,7 @@ Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle 
         let group = match name {
             "demo" => Some("Circuit simulation"),
             "rf" => Some("RF analysis"),
-            "cosim" => Some("Mixed-signal simulation"),
+            "cosim" => Some("Mixed-signal simulation and automation"),
             "mc" => Some("Variation"),
             "check" => Some("Diagnostics"),
             "wave" => Some("Waveforms and models"),
@@ -191,7 +194,7 @@ pub fn normalize(args: &mut Vec<String>) -> crate::Result<()> {
             topic.push(arg.into());
         } else if arg == "--engine" && operands.peek() == Some(&"envlp") {
             topic.extend([arg.into(), operands.next().unwrap().into()]);
-        } else if arg.starts_with('-') && !arg.contains('=') && !can_stand_alone(arg) {
+        } else if arg.starts_with('-') && !arg.contains('=') && !can_stand_alone(cmd, arg) {
             operands
                 .next_if(|s| !s.starts_with("--"))
                 .ok_or_else(|| format!("missing value for {arg}"))?;
@@ -218,8 +221,9 @@ pub fn mode(command: &str, flag: &str) -> Option<&'static str> {
 }
 
 // Help can skip switches and analysis modes with optional operands.
-fn can_stand_alone(flag: &str) -> bool {
-    crate::sim::is_switch(flag)
+fn can_stand_alone(command: &str, flag: &str) -> bool {
+    (command == "rpc" && flag == "--stdio")
+        || crate::sim::is_switch(flag)
         || matches!(
             flag,
             "--collapse-shorts"

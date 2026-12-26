@@ -25,7 +25,8 @@ fn help_groups_the_commands_in_six_domains() {
             assert!(seen.insert(name), "duplicate command {name}");
         }
     }
-    assert_eq!(seen.len(), 23);
+    assert_eq!(seen.len(), 26);
+    assert!(seen.contains("opt") && seen.contains("rpc") && seen.contains("delta"));
     assert!(seen.contains("study"));
     assert!(success(&["study", "--help"]).contains("study replay"));
     assert!(seen.contains("char"));
@@ -49,6 +50,15 @@ fn help_groups_the_commands_in_six_domains() {
     }
     assert_eq!(success(&["tran", "--help"]), success(&["sim", "--help"]));
     assert_eq!(help, success(&["-h"]));
+}
+
+#[test]
+fn rpc_stdio_switch_takes_no_operand_before_help() {
+    assert_eq!(
+        success(&["rpc", "--stdio", "--workers", "2", "--help"]),
+        success(&["rpc", "--help"])
+    );
+    failure(&["demo", "--stdio", "--help"]);
 }
 
 #[test]

@@ -11,6 +11,7 @@ mod compat;
 mod compile;
 mod cosim;
 mod deck;
+mod delta;
 mod demo;
 mod devices;
 #[expect(dead_code, reason = "cosim uses only the harness-driven SV protocol")]
@@ -33,6 +34,7 @@ mod machine;
 mod measure;
 mod mtline;
 mod native;
+mod opt;
 mod outcome;
 mod spectrum;
 use outcome::Exit;
@@ -48,6 +50,7 @@ mod rc;
 mod result_envelope;
 mod rf;
 mod rows;
+mod rpc;
 mod scaled;
 mod sim;
 mod soa;
@@ -248,6 +251,9 @@ fn dispatch(args: Vec<String>) -> Result<()> {
     match args.next().as_deref() {
         Some("demo") => demo::run(args.as_slice()),
         Some("char") => characterize::run(args.as_slice()),
+        Some("opt") => opt::run(args.as_slice(), outcome::stdout()),
+        Some("rpc") => rpc::run(args.as_slice(), outcome::stdout()),
+        Some("delta") => delta::run(args.as_slice(), outcome::stdout()),
         Some("mismatch") => {
             if args.as_slice() != ["--help"] {
                 return Err("expected mismatch dc|ac|tran|stb|hb (see mismatch --help)".into());

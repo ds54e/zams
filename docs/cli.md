@@ -49,21 +49,28 @@ Single-analysis commands accept a positive integer in an ngspice `.control` line
 
 `zams sim --step-ladder sqrt2` uses two levels per octave and advances after three consecutive accepted steps with normalized error ≤0.28. Error checks and breakpoints still apply. Fixed linear circuits (including RLC networks and controlled or floating voltage sources) can reuse sparse LU for identical integration coefficients. Keep the policy on restart. The default follows `--reduced-newton`. Use `--step-ladder on` for eight levels per octave.
 
-## 23 primary commands
+<a id="23-primary-commands"></a>
+
+## 26 primary commands
 
 | Task | Commands and selectors | Contract |
 | --- | --- | --- |
 | Verify installation | `demo` | In-memory divider and RC |
 | Bias and time | `op`, `dc` (`--tf`, `--gm-id`), `sim` (`--soa`) | [Deck syntax and outputs](netlists.md) |
+| Re-simulate an ECO | `delta` | Certified incremental simulation of an edited deck using Merkle hashes |
 | Linearize and drive | `ac` (`--xf`, `--pz`), `noise`, `stb`, `rf`, `pss` (`--pac`, `--pnoise`), `hb`, `sp` | [Analyses](analyses.md) |
 | Characterize cells | `char` | [Liberty and IBIS](analyses.md#cell-characterization) |
 | Check PDN wires | `emir` | [EM and IR drop](analyses.md#em-and-ir-drop) |
 | Vary parameters | `sens`, `mc`, `mismatch dc/ac/tran/stb/hb`, `study sim/pss/mc` | [Variation and yield](analyses.md#variation-and-yield) |
+| Optimize a design | `opt` | Gradient-guided optimization and 6-sigma targets |
 | Share Monte Carlo draws | `study` | [Study examples](../crates/zams-cli/examples/study.md) |
 | Couple domains | `cosim` | [HDL and pins](cosim.md) |
+| Serve agent requests | `rpc` | Stateful JSON-RPC 2.0 over stdio |
 | Diagnose and compare | `compat`, `why`, `check` | [Dialect compatibility](netlists.md#deck-compatibility), static inspection, live solve, reference comparison |
 | Process recordings | `wave` | [Offline queries](#waveforms) |
 | Manage models and RC | `pdk install/rollback/doctor/inspect/compile/check-bin/rc` | [Model inputs](pdk.md) |
+
+If `opt`, `rpc` or `delta` reports `engine wiring is in progress on this build`, only `--help` is available for that command. The command exits 2 and `--json` reports `ERROR` with `exit_code` 2.
 
 Select one slash-separated mode. Most analyses accept `--netlist FILE`. Quote probes such as `'v(out),i(Vin)'` to protect parentheses. Direct `zams circuit.sp` runs the deck analyses in order. Use `zams -b -r plots.raw circuit.sp` for batch output.
 

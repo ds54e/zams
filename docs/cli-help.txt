@@ -17,6 +17,7 @@ Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle 
 Circuit simulation:
   demo       Run a built-in RC transient and voltage divider
   sim        Simulate a transient or check limits with --soa
+  delta      Certify incremental ECO re-simulation
   op         Inspect device operating points
   dc         Sweep DC bias or select --tf or --gm-id
   ac         Sweep frequency or select --xf or --pz
@@ -32,13 +33,15 @@ RF analysis:
   hb         Solve harmonic balance and sideband analyses
   sp         Compute scattering parameters
 
-Mixed-signal simulation:
+Mixed-signal simulation and automation:
   cosim      Run analog and digital simulation together
+  rpc        Run a stateful JSON-RPC 2.0 agent over stdio
 
 Variation:
   mc         Run seeded Monte Carlo trials
   mismatch   Estimate mismatch for dc, ac, tran, stb or hb
   study      Run corners, Monte Carlo campaigns or multi-test studies
+  opt        Optimize designs with gradients and 6-sigma targets
 
 Diagnostics:
   check      Check golden waveforms and determinism
@@ -225,6 +228,11 @@ binary SPICE3 by default (set filetype=ascii for ASCII). wrdata FILE VECTORS
 writes a whitespace-separated table. Deck commands write only within the working
 directory and cannot replace input files.
 --wave-grid selects the samples for both --raw-out and --wave-out.
+
+=== zams delta --help (exit=0) ===
+Usage: zams delta <base_deck> <edited_deck> [--workers N] [--json]
+Compare Merkle hashes and certify incremental ECO re-simulation of the edited deck.
+Exit 2 if the incremental engine is unavailable in this build.
 
 === zams op --help (exit=0) ===
 Usage: zams op --netlist FILE [OPTIONS]
@@ -978,6 +986,11 @@ Analog simulation and reporting
   --noise-fmax HZ  --noise-flicker  --noise-seed N  --noise-scale GAIN
   --osdi FILE (repeatable)  --parasitics FILE  --param-seed N  --variation all|process|mismatch
 
+=== zams rpc --help (exit=0) ===
+Usage: zams rpc --stdio [--workers N] [--json]
+Serve stateful JSON-RPC 2.0 agent requests over stdin and stdout.
+Exit 2 if the RPC engine is unavailable in this build.
+
 === zams mc --help (exit=0) ===
 Usage: zams mc --netlist FILE [OPTIONS]
 Sample independent realizations of the deck parameters.
@@ -1084,6 +1097,11 @@ Exit 0 for pass, 1 for failed specs, 2 for usage, 3 for input and 5 for unresolv
 
 Use study sim|pss|mc --help for corners and campaigns.
 See zams study corner --help for WCD and WCC extraction or replay.
+
+=== zams opt --help (exit=0) ===
+Usage: zams opt --objective EXPR --param NAME [--sigma N] [--method NAME] [--json]
+Use design gradients to optimize a parameter. Set --sigma 6 for a 6-sigma target.
+Exit 2 if the optimization engine is unavailable in this build.
 
 === zams check --help (exit=0) ===
 Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]
