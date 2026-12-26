@@ -150,7 +150,7 @@ impl Signal {
             })?;
         let kind = kind.to_ascii_lowercase();
         let component = Self::component(&kind, analysis)
-            .ok_or_else(|| format!("unsupported measurement probe {s}"))?;
+            .ok_or_else(|| format!("unsupported measurement probe {s:?}"))?;
         let current = kind.starts_with('i');
         let (p, n) = crate::deck::probe::arguments(args, current)
             .map_err(|e| format!("invalid measurement probe {s:?}: {e}"))?;
@@ -196,32 +196,29 @@ impl Signal {
         }
     }
     pub(crate) fn nodes(&self, c: &Circuit) -> Result<(Node, Node)> {
-        let neg = match &self.negative {
-            None => GROUND,
-            Some(n) => c
-                .probe_node(n)
-                .ok_or_else(|| format!("unknown measurement node {n}"))?,
-        };
-        Ok((self.probe.resolve(c, None)?, neg))
+        let p = self.probe.resolve(c, None)?;
+        self.with_reference(p, |name| c.probe_node(name))
     }
     pub(crate) fn builder_nodes(&self, b: &zams_solve::CircuitBuilder) -> Result<(Node, Node)> {
-        let node = |s: &str| {
-            b.probe_node(s)
-                .ok_or_else(|| format!("unknown HB output node {s}"))
-        };
         let p = match &self.probe {
             Probe::Device(_) => return Err("device vectors require .save".into()),
-            Probe::Voltage(s) => node(s)?,
-            Probe::Current(s) => b.lookup_branch(s)?,
+            Probe::Voltage(s) => b.probe_node(s),
+            Probe::Current(s) => b.lookup_branch(s).ok(),
+        }
+        .ok_or_else(|| format!("unknown probe {}", self.probe))?;
+        self.with_reference(p, |name| b.probe_node(name))
+    }
+    // Both binders resolve the primary terminal before the reference.
+    fn with_reference(
+        &self,
+        p: Node,
+        node: impl FnOnce(&str) -> Option<Node>,
+    ) -> Result<(Node, Node)> {
+        let neg = match &self.negative {
+            None => GROUND,
+            Some(n) => node(n).ok_or_else(|| format!("unknown measurement node {n}"))?,
         };
-        Ok((
-            p,
-            self.negative
-                .as_deref()
-                .map(node)
-                .transpose()?
-                .unwrap_or(GROUND),
-        ))
+        Ok((p, neg))
     }
     pub(crate) fn resolve(&self, c: &Circuit) -> Result<(Node, Node, Component)> {
         let (p, n) = self.nodes(c)?;
