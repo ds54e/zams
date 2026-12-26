@@ -58,6 +58,11 @@ impl Encoding {
             Self::Ma if a >= 0. => a,
             Self::Ma => return Err("negative Touchstone magnitude".into()),
         };
+        // A finite dB field can still overflow on conversion to linear units.
+        // Reject it before axis multiplication or a Y/Z matrix solve.
+        if !magnitude.is_finite() {
+            return Err("non-finite Touchstone magnitude".into());
+        }
         // Avoid turning purely real or imaginary samples into small spurious
         // cross-components. Preserve atan2's sign at zero and +/-180 degrees.
         let degrees = b % 360.;
@@ -503,30 +508,50 @@ impl Samples<'_> {
     fn fit(&mut self, instance: &Instance, lumped: bool) -> Result<PassiveModel> {
         self.check_samples(instance)?;
         let n = self.references.len();
-        let raw = self.scattering.clone();
-        // Remove tolerated DC roundoff before it can bias the delay estimate.
-        if self.hz[0] == 0. {
-            for z in &mut self.scattering[..n * n] {
-                z.im = 0.;
+        // Check the original grid before projecting it. Keeping a full copy
+        // through fitting would cost up to 16 million extra complex values.
+        let causal = zams_solve::passive::check_sample_causality(&self.hz, &self.scattering, n);
+        // Only a second failure at half resolution takes precedence over a
+        // fit error. After clipping keep the quantitative fit diagnostic.
+        if let (false, Err(cause)) = (instance.clip, &causal) {
+            let coarse: Vec<_> = self.hz.iter().step_by(2).copied().collect();
+            let samples: Vec<_> = self
+                .scattering
+                .chunks_exact(n * n)
+                .step_by(2)
+                .flatten()
+                .copied()
+                .collect();
+            if zams_solve::passive::check_sample_causality(&coarse, &samples, n).is_err() {
+                return Err(cause.to_string().into());
             }
         }
 
         let mut distance = 0_f64;
-        if instance.clip {
-            for (matrix, before) in self
-                .scattering
-                .chunks_exact_mut(n * n)
-                .zip(raw.chunks_exact(n * n))
-            {
+        let mut before = Vec::new();
+        for (&hz, matrix) in self.hz.iter().zip(self.scattering.chunks_exact_mut(n * n)) {
+            if instance.clip {
+                before.clear();
+                before.extend_from_slice(matrix);
+            }
+            // Remove tolerated DC roundoff before estimating the delay.
+            if hz == 0. {
+                for z in &mut *matrix {
+                    z.im = 0.;
+                }
+            }
+            if instance.clip {
                 zams_solve::passive::clip_scattering(matrix, n)?;
                 distance = distance.max(
                     matrix
                         .iter()
-                        .zip(before)
+                        .zip(&before)
                         .map(|(&a, &b)| (a - b).abs().powi(2))
                         .sum::<f64>()
                         .sqrt(),
                 );
+            } else {
+                break; // Only the first frequency can be DC.
             }
         }
         let limit = if instance.clip { -50. } else { -60. };
@@ -549,8 +574,11 @@ impl Samples<'_> {
         // Keep both band endpoints. Every fifth interior frequency is
         // unseen by the estimator, including automatic delay extraction.
         let hold = |i: usize| self.hz.len() >= 6 && i % 5 == 3 && i + 1 < self.hz.len();
+        let count = (0..self.hz.len()).filter(|&i| !hold(i)).count();
         let mut hz = vec![];
         let mut train = vec![];
+        hz.try_reserve_exact(count)?;
+        train.try_reserve_exact(count * n * n)?;
         for (i, &f) in self.hz.iter().enumerate() {
             if !hold(i) {
                 hz.push(f);
@@ -586,30 +614,13 @@ impl Samples<'_> {
                 })
                 .fold(0., f64::max)
         };
-        let causal = zams_solve::passive::check_sample_causality(&self.hz, &raw, n).map_err(|e| {
+        let causal = causal.map_err(|e| {
             if instance.clip {
                 format!("{e}, clip_distance={distance}")
             } else {
                 e.to_string()
             }
         });
-        // When the fit also fails, give phase inconsistency precedence
-        // only if it survives an independent check at half resolution.
-        // On sparse grids or after clipping keep the quantitative fit diagnostic.
-        if let Err(cause) = &causal {
-            let coarse: Vec<_> = self.hz.iter().step_by(2).copied().collect();
-            let samples: Vec<_> = raw
-                .chunks_exact(n * n)
-                .step_by(2)
-                .flatten()
-                .copied()
-                .collect();
-            if !instance.clip
-                && zams_solve::passive::check_sample_causality(&coarse, &samples, n).is_err()
-            {
-                return Err(cause.clone().into());
-            }
-        }
         let mut least = f64::INFINITY;
         let mut last_error = None;
         let orders = [0, 1, 2]
@@ -710,7 +721,8 @@ pub(crate) fn fit_standalone_bounded(path: &Path, text: &str, ports: usize) -> R
             line: 0,
         },
     };
-    let mut data = parse::read(text, ports)?;
+    // Standalone UTF-8 readers bypass the deck loader's BOM handling.
+    let mut data = parse::read(text.strip_prefix('\u{feff}').unwrap_or(text), ports)?;
     let (Some(&first), Some(&last)) = (data.hz.first(), data.hz.last()) else {
         return Err("Touchstone file has no frequency samples".into());
     };
