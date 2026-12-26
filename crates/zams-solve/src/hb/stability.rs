@@ -18,7 +18,7 @@ use floquet::{propagate, StepScratch};
 
 #[path = "poles.rs"]
 mod poles;
-use poles::check_poles;
+use poles::{check_poles, check_poles_into};
 
 // A failed decay certificate is not evidence of growth. Keep that
 // distinction typed until the caller chooses its publication policy.
@@ -182,6 +182,17 @@ fn charge_rows(samples: &[Jacobian]) -> Vec<usize> {
                 .any(|(_, c)| c.row(i).iter().any(|&(_, v)| v != 0.))
         })
         .collect()
+}
+
+// A NaN can disappear in a max reduction or an algebraic block that never
+// reaches the eigensolver. Validate the stamps before classifying the pencil.
+pub(super) fn check_jacobian((g, c): &Jacobian) -> Result<()> {
+    for matrix in [g, c] {
+        if (0..matrix.dim()).any(|i| matrix.row(i).iter().any(|entry| !entry.1.is_finite())) {
+            return Err(error("non-finite HB Jacobian"));
+        }
+    }
+    Ok(())
 }
 
 fn sparse_needed(n: usize, sample: &Jacobian, count: usize) -> bool {
@@ -386,16 +397,19 @@ fn sparse_spectrum(
         if fixed {
             check_poles(&pencil[0], &storage, &local_shunts, f0, true, &mut work)?;
         } else {
+            let mut scratch = None;
             for sample in &pencil {
-                check_poles(
+                check_poles_into(
                     sample,
                     &storage,
                     &local_shunts,
                     f0 * count as f64,
                     false,
                     &mut work,
+                    &mut scratch,
                 )?;
             }
+            drop(scratch);
             let mask = driven.map(|mask| block.iter().map(|&i| mask[i]).collect::<Vec<_>>());
             let (roots, evidence) =
                 multipliers(&pencil, &storage, f0, &[], mask.as_deref(), false, 1)?;
@@ -550,7 +564,11 @@ fn sparse_midpoint(
             .map_err(|_| {
                 error("HB Floquet stability undecidable: unresolved frozen mode on large time-varying block")
             })?;
-            if frozen.values.iter().any(|z| z.abs() >= 1. - 1e-9) {
+            if frozen
+                .values
+                .iter()
+                .any(|z| !z.is_finite() || z.abs() >= 1. - 1e-9)
+            {
                 return Err(error(
                     "HB Floquet stability undecidable: non-decaying frozen mode on large time-varying block",
                 ));
@@ -616,6 +634,9 @@ fn sparse_midpoint(
         }
         Err(e) => return Err(e),
     };
+    if values.iter().any(|z| !z.is_finite()) {
+        return Err(error("non-finite sparse midpoint multiplier"));
+    }
     if constant && values.iter().any(|z| z.abs() >= 1. - 1e-9) {
         return Err(error("HB PNoise requires decaying continuous-time poles; unresolved or unstable sparse pencil"));
     }
@@ -659,25 +680,13 @@ fn growing_pole(b: Z, tolerance: f64) -> bool {
 // Only the diagonal block passed to QR contributes to its backward error.
 // An isolated scalar is already an eigenvalue, however small it is.
 fn any_step_mode(step: &[Vec<Z>], mut reject: impl FnMut(Z) -> bool) -> Result<bool> {
-    for block in eigen_blocks(step) {
-        if let [i] = block[..] {
-            let z = step[i][i];
-            if !z.is_finite() {
-                return Err(error("non-finite Floquet step eigenvalue"));
-            }
-            if z != Z::default() && reject(z) {
-                return Ok(true);
-            }
-            continue;
+    fn scalar(z: Z, reject: &mut impl FnMut(Z) -> bool) -> Result<bool> {
+        if !z.is_finite() {
+            return Err(error("non-finite Floquet step eigenvalue"));
         }
-        let map = if block.len() == step.len() {
-            step.to_vec()
-        } else {
-            block
-                .iter()
-                .map(|&i| block.iter().map(|&j| step[i][j]).collect())
-                .collect()
-        };
+        Ok(z != Z::default() && reject(z))
+    }
+    fn coupled(map: Vec<Vec<Z>>, reject: &mut impl FnMut(Z) -> bool) -> Result<bool> {
         let norm = map
             .iter()
             .map(|row| row.iter().map(|z| z.abs()).sum::<f64>())
@@ -690,6 +699,36 @@ fn any_step_mode(step: &[Vec<Z>], mut reject: impl FnMut(Z) -> bool) -> Result<b
             if z.abs() > zero && reject(z) {
                 return Ok(true);
             }
+        }
+        Ok(false)
+    }
+    if let [row] = step {
+        return scalar(row[0], &mut reject);
+    }
+    // Two-way edges to a common vertex prove irreducibility. The full map
+    // goes to QR in its original order, exactly as for one block below.
+    if step.len() > 1
+        && (1..step.len()).all(|i| step[0][i] != Z::default() && step[i][0] != Z::default())
+    {
+        return coupled(step.to_vec(), &mut reject);
+    }
+    let blocks = eigen_blocks(step);
+    if blocks.len() == 1 {
+        return coupled(step.to_vec(), &mut reject);
+    }
+    for block in blocks {
+        if let [i] = block[..] {
+            if scalar(step[i][i], &mut reject)? {
+                return Ok(true);
+            }
+            continue;
+        }
+        let map = block
+            .iter()
+            .map(|&i| block.iter().map(|&j| step[i][j]).collect())
+            .collect();
+        if coupled(map, &mut reject)? {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -1014,27 +1053,42 @@ fn multipliers(
     let mut directly_contractive = true;
     let mut blocks = ChargeBlocks::new(n);
     let workers = if ports.is_empty() { workers } else { 1 };
-    let batch_size = batch_size(n.max(ports.len()), &samples[0], workers, samples.len())?;
+    // Charge maps cost less than full step workspaces. Use spare capacity
+    // for contiguous phases per lane, leaving serial and wave solves streamed.
+    let capacity = batch_size(n.max(ports.len()), &samples[0], usize::MAX, samples.len())?;
+    let lanes = workers.min(capacity);
+    let span = if lanes == 1 || constant {
+        1
+    } else {
+        (capacity / lanes).min(64)
+    };
     let scale = if constant { 1. } else { alpha };
-    let mut steps: Vec<_> = (0..batch_size)
-        .map(|_| StepScratch::new(samples[0].0.dim(), n, ports.len()))
+    let mut steps: Vec<_> = (0..lanes)
+        .map(|_| {
+            let step = StepScratch::new(samples[0].0.dim(), n, ports.len());
+            let maps: Vec<_> = (1..span).map(|_| step.charge.clone()).collect();
+            (step, maps)
+        })
         .collect();
     let mut next = vec![vec![0.; n]; n];
     let mut wave_norms = vec![vec![0_f64; groups]; groups];
-    for batch in samples.chunks(batch_size) {
-        let steps = &mut steps[..batch.len()];
-        // One slot per phase. parallel joins and reports errors in slice order.
-        parallel(steps, batch_size, 1, |i, step| {
-            step.driven(&batch[i], rows, ports, alpha, scale)?;
-            // Backward Euler can damp a stiff growing pole. Reject unresolved
-            // non-decaying frozen modes before composing the period map.
-            if !constant {
-                check_resolved_step(&step.charge, samples.len())?;
+    for batch in samples.chunks(lanes * span) {
+        let steps = &mut steps[..batch.len().div_ceil(span)];
+        parallel(steps, lanes, 1, |i, (step, maps)| {
+            for (j, sample) in batch[i * span..].iter().take(span).enumerate() {
+                step.driven(sample, rows, ports, alpha, scale)?;
+                // Backward Euler can damp a stiff growing pole.
+                if !constant {
+                    check_resolved_step(&step.charge, samples.len())?;
+                }
+                if let Some(map) = maps.get_mut(j) {
+                    std::mem::swap(map, &mut step.charge);
+                }
             }
             Ok(())
         })?;
         // Only the variational solves are independent. Compose in phase order.
-        for scratch in steps {
+        for ((scratch, maps), chunk) in steps.iter_mut().zip(batch.chunks(span)) {
             if !ports.is_empty() {
                 let returns = &scratch.returns;
                 directly_contractive &= crate::passive::sigma(returns, ports.len()) < 1. - 1e-12;
@@ -1061,6 +1115,9 @@ fn multipliers(
                     .map(|row| row.iter().map(|z| z.abs()).sum::<f64>())
                     .fold(0., f64::max);
                 let zero = 64. * f64::EPSILON * norm;
+                if !zero.is_finite() {
+                    return Err(error("non-finite HB pole tolerance").into());
+                }
                 for root in eigen(std::mem::take(&mut scratch.charge))? {
                     if !root.is_finite()
                         || (root.abs() > zero && root.re <= 64. * f64::EPSILON * root.abs())
@@ -1070,9 +1127,11 @@ fn multipliers(
                 }
                 break;
             }
-            blocks.observe(&scratch.charge);
-            propagate(&scratch.charge, &phi, &mut next);
-            std::mem::swap(&mut phi, &mut next);
+            for map in maps.iter().chain([&scratch.charge]).take(chunk.len()) {
+                blocks.observe(map);
+                propagate(map, &phi, &mut next);
+                std::mem::swap(&mut phi, &mut next);
+            }
         }
     }
     if !directly_contractive && !wave_contraction(&bound) {
@@ -1145,25 +1204,30 @@ fn autonomous_multipliers(
     // mode before retaining the action, including fast growing modes
     // that an implicit integrator could otherwise damp.
     let mut bytes = 0usize;
-    let mut actions = Vec::with_capacity(2 * count);
+    // Pack the small full-spectrum maps together. For larger Arnoldi
+    // problems keep the per-action capacity bound even on a sparse mesh.
+    let mut actions = Vec::with_capacity(if n > 8 { 2 * count } else { 1 });
+    let mut offsets = Vec::new();
+    let mut entries = Vec::new();
     let dim = shunts.len();
     let mut work = 0;
     let mut scratch = StepScratch::new(dim, n, 0);
+    let mut poles = None;
     let mut step = |site: usize, alpha| -> Result<()> {
         let theta = std::f64::consts::TAU * (site % (4 * count)) as f64 / (4 * count) as f64;
-        let (g, c) = sample(theta)?;
+        let pencil = sample(theta)?;
+        check_jacobian(&pencil)?;
         // The initial charge subspace must cover every sampled storage row.
-        if (0..dim)
-            .any(|i| rows.binary_search(&i).is_err() && c.row(i).iter().any(|&(_, v)| v != 0.))
-        {
+        if (0..dim).any(|i| {
+            rows.binary_search(&i).is_err() && pencil.1.row(i).iter().any(|&(_, v)| v != 0.)
+        }) {
             return Err(error("unresolved autonomous Floquet charge subspace"));
         }
-        let pencil = (g, c);
-        check_poles(&pencil, rows, shunts, alpha, false, &mut work).map_err(Failure::into_error)?;
+        check_poles_into(&pencil, rows, shunts, alpha, false, &mut work, &mut poles)
+            .map_err(Failure::into_error)?;
         scratch.autonomous(&pencil, rows, alpha)?;
         check_resolved_step(&scratch.charge, count)?;
-        let mut offsets = vec![0];
-        let mut entries = Vec::new();
+        offsets.push(entries.len());
         for row in &scratch.charge {
             entries.extend(
                 row.iter()
@@ -1173,12 +1237,15 @@ fn autonomous_multipliers(
             );
             offsets.push(entries.len());
         }
-        bytes += offsets.capacity() * size_of::<usize>()
+        let used = offsets.capacity() * size_of::<usize>()
             + entries.capacity() * size_of::<(usize, f64)>();
-        if bytes > 256 * 1024 * 1024 {
+        if bytes + used > 256 * 1024 * 1024 {
             return Err(error("autonomous Floquet refined mesh memory limit"));
         }
-        actions.push((offsets, entries));
+        if n > 8 || site == 4 * count {
+            bytes += used;
+            actions.push((std::mem::take(&mut offsets), std::mem::take(&mut entries)));
+        }
         Ok(())
     };
     for i in 0..count {
@@ -1186,9 +1253,12 @@ fn autonomous_multipliers(
         step(4 * i + 4, 3. * count as f64 * f0)?;
     }
     let mut history = vec![0.; n];
-    let mut apply = |v: &[f64]| {
+    let mut apply = |v: &[f64]| -> Result<Vec<f64>> {
         let mut q = v.to_vec();
-        for (stage, (offsets, entries)) in actions.iter().enumerate() {
+        let stages = actions
+            .iter()
+            .flat_map(|(offsets, entries)| offsets.chunks_exact(n + 1).map(move |o| (o, entries)));
+        for (stage, (offsets, entries)) in stages.enumerate() {
             let product = |i: usize, x: &[f64]| {
                 entries[offsets[i]..offsets[i + 1]]
                     .iter()
@@ -1205,7 +1275,10 @@ fn autonomous_multipliers(
                 }
             }
         }
-        q
+        if q.iter().any(|v| !v.is_finite()) {
+            return Err(error("non-finite autonomous HB monodromy"));
+        }
+        Ok(q)
     };
     // When all modes fit in the requested eight, applying the map to
     // coordinate vectors avoids the change of basis and retains the
@@ -1215,14 +1288,14 @@ fn autonomous_multipliers(
         for j in 0..n {
             let mut axis = vec![0.; n];
             axis[j] = 1.;
-            columns.push(apply(&axis).into_iter().map(|x| Z::new(x, 0.)).collect());
+            columns.push(apply(&axis)?.into_iter().map(|x| Z::new(x, 0.)).collect());
         }
         eigen(columns)?
     } else {
-        crate::floquet::projected_values(n, n, 24, |v| Ok(apply(v)))
+        crate::floquet::projected_values(n, n, 24, |v| apply(v).map_err(Into::into))
             .map_err(|e| error(e.to_string()))?
     };
-    if roots.iter().any(|z| !z.is_finite()) {
+    if roots.is_empty() || roots.iter().any(|z| !z.is_finite()) {
         return Err(error("non-finite autonomous Floquet multiplier"));
     }
     let one = Z::new(1., 0.);
@@ -1248,6 +1321,7 @@ pub(super) fn check_autonomous(
     refine_margin: bool,
     sample: impl Fn(f64) -> Result<Jacobian>,
 ) -> Result<AutonomousMesh> {
+    samples.iter().try_for_each(check_jacobian)?;
     let rows = charge_rows(samples);
     if rows.is_empty() {
         return Err(error("empty autonomous Floquet charge dimension"));
@@ -1590,8 +1664,17 @@ impl Circuit {
             {
                 let mut step_work = 0u128;
                 let step_alpha = f0 * initial_samples.len() as f64;
+                let mut scratch = None;
                 for s in &initial_samples {
-                    check_poles(s, &rows, &shunts, step_alpha, false, &mut step_work)?;
+                    check_poles_into(
+                        s,
+                        &rows,
+                        &shunts,
+                        step_alpha,
+                        false,
+                        &mut step_work,
+                        &mut scratch,
+                    )?;
                 }
             }
             let count = steps.len().next_power_of_two().clamp(64, 256);
@@ -2102,8 +2185,7 @@ impl FrozenSteps {
     ) -> Assessment<bool> {
         // A fast frozen pole requests finer sampling. Its sign alone says
         // nothing about the stability of a time-varying period.
-        if let Err(e) =
-            poles::check_poles_into(sample, rows, shunts, alpha, false, work, &mut self.poles)
+        if let Err(e) = check_poles_into(sample, rows, shunts, alpha, false, work, &mut self.poles)
         {
             return if last { Err(e) } else { Ok(false) };
         }
@@ -2215,7 +2297,13 @@ fn log_radius(
             }
             blocks.observe(&map.charge);
             propagate(&map.charge, &phi, &mut next);
-            let norm = next.iter().flatten().map(|x| x.abs()).fold(0., f64::max);
+            let norm = next.iter().flatten().fold(0_f64, |peak, x| {
+                if x.is_finite() {
+                    peak.max(x.abs())
+                } else {
+                    f64::INFINITY
+                }
+            });
             if !norm.is_finite() {
                 return Err(error("non-finite scaled Floquet product").into());
             }
@@ -2236,7 +2324,10 @@ fn log_radius(
             .collect(),
     )?;
     let radius = roots.iter().map(|v| v.abs()).fold(0., f64::max);
-    if roots.iter().any(|v| !v.is_finite()) || radius < 64. * f64::EPSILON && log_scale > 0. {
+    if !radius.is_finite()
+        || roots.iter().any(|v| !v.is_finite())
+        || radius < 64. * f64::EPSILON && log_scale > 0.
+    {
         return Err(error("unresolved scaled Floquet spectrum").into());
     }
     Ok(Some((log_scale + radius.ln(), resolved)))
@@ -2252,6 +2343,7 @@ fn assess_driven(
     let ports = wave_ports(c)?;
     let bias: Vec<_> = orbit.harmonics[0].iter().map(|z| z.re).collect();
     let mut dc = local.transient_jacobians(0., &bias)?;
+    check_jacobian(&dc)?;
     let n = charge_rows(std::slice::from_ref(&dc)).len();
     let mut order = n.max(ports.len());
     // Above the dense limit reuse the sparse block and Arnoldi
@@ -2309,6 +2401,7 @@ fn assess_driven(
         .next_power_of_two()
         .max(if sparse { 16 } else { 256 });
     let mut total = 0;
+    let mut grid = super::PhaseGrid::default();
     let mut synthesize_raw =
         |x: &[Vec<Z>], n, plan: Option<&FloatingPlan>| -> Result<Vec<Jacobian>> {
             // Preflight before synthesis, then include any charge rows that
@@ -2320,7 +2413,9 @@ fn assess_driven(
                 return Err(error("driven Floquet test exceeds the sparse sample limit"));
             }
             check_mesh(&dc, n)?;
-            let samples = super::synthesize(x, n)
+            grid.synthesize(x, n, x[0].len());
+            let samples = grid
+                .states
                 .iter()
                 .map(|state| {
                     if state.iter().any(|v| !v.is_finite()) {
@@ -2333,6 +2428,7 @@ fn assess_driven(
                     if let Some(plan) = plan {
                         plan.apply_one(&mut j)?;
                     }
+                    check_jacobian(&j)?;
                     Ok(j)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -2989,6 +3085,7 @@ fn certify(
     mut refine: impl FnMut(usize) -> Result<Vec<Jacobian>>,
 ) -> Assessment<()> {
     let ports = boundary.ports;
+    fine.iter().chain(coarse).try_for_each(check_jacobian)?;
     let pinned = std::cell::OnceCell::new();
     let (g0, c0) = &fine[0];
     let shunts = boundary
@@ -3013,14 +3110,16 @@ fn certify(
         } else {
             batch_size(rows.len().max(ports.len()), &samples[0], 1, samples.len())?;
             let mut work = (rows.len() as u128).pow(3) * samples.len() as u128;
+            let mut scratch = None;
             for sample in samples {
-                let poles = check_poles(
+                let poles = check_poles_into(
                     sample,
                     rows,
                     &shunts,
                     f0 * samples.len() as f64,
                     constant,
                     &mut work,
+                    &mut scratch,
                 );
                 // The frozen pencil disconnects delayed waves. Its poles
                 // alone cannot establish growth in the closed loop.
@@ -3030,6 +3129,7 @@ fn certify(
                     poles.map_err(Failure::into_error)?;
                 }
             }
+            drop(scratch);
             multipliers(samples, rows, f0, ports, mask.as_deref(), constant, workers)
         }
     };
@@ -3070,6 +3170,7 @@ fn certify(
             return Err(error("HB sparse mesh memory limit").into());
         }
         let samples = refine(count)?;
+        samples.iter().try_for_each(check_jacobian)?;
         // Refinement can reveal additional charge rows.
         let rows = driven_rows(&samples, ports, total_samples)?;
 

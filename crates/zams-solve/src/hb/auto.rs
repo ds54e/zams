@@ -237,13 +237,20 @@ impl Probe {
         };
         let mut lo = band.0;
         let mut left = sample(blocks, lo, &mut shape)?;
+        // After the regularity check a purely algebraic DC pencil cannot
+        // supply a positive susceptance slope, even with active gain.
+        if (0..jac.1.dim()).all(|i| jac.1.row(i).iter().all(|&(_, c)| c == 0.)) {
+            return Ok(seeds);
+        }
+        let log_lo = lo.ln();
+        let span = band.1.ln() - log_lo;
         // Scan in log frequency, then bisect the susceptance, not the narrow
         // peak of |Z| (whose width shrinks as 1/Q).
         for i in 1..=80 {
             let hi = if i == 80 {
                 band.1
             } else {
-                (band.0.ln() + (band.1.ln() - band.0.ln()) * i as f64 / 80.).exp()
+                (log_lo + span * i as f64 / 80.).exp()
             };
             let right = sample(blocks, hi, &mut shape)?;
             if left.im <= 0. && right.im >= 0. {
@@ -353,7 +360,7 @@ impl Oscillator {
         column: Option<&mut Spectrum>,
         grid: &mut PhaseGrid,
         physical: &mut Spectrum,
-    ) -> Result<(Evaluation, bool)> {
+    ) -> Result<NewtonSample> {
         let slot = x[1][self.probe.p];
         self.system.omega = self.seed.omega * slot.im.exp();
         if !(self.band.0..=self.band.1).contains(&self.system.omega) {
@@ -367,6 +374,7 @@ impl Oscillator {
         }
         self.physical_into(x, stage, physical);
         let mut e = self.system.evaluate(physical, 0., mode, column, grid)?;
+        e.jacobians.iter().try_for_each(stability::check_jacobian)?;
         let current = match stage {
             Stage::Ladder { .. } => half * slot.re,
             Stage::Free { .. } => 0.,
@@ -382,7 +390,27 @@ impl Oscillator {
         let converged = mode == SampleMode::Newton
             && scaled_peak(&e.residual, &e.scale, &e.roundoff, self.system.omega, 2e-13) <= 1.;
         self.transform(&mut e.residual[1], stage, 0.);
-        Ok((e, converged))
+        grid.spare.scale = e.scale;
+        grid.spare.roundoff = e.roundoff;
+        Ok(NewtonSample {
+            residual: e.residual,
+            jacobians: e.jacobians,
+            converged,
+        })
+    }
+
+    fn factor(&self, blocks: &mut Blocks, jacobians: &[Jacobian]) -> Result<()> {
+        // A pool barrier can cost more than factoring a short ladder of
+        // tiny blocks. Budget at least 64 sparse entries per factor lane.
+        let slots = blocks
+            .pattern
+            .row_idx
+            .len()
+            .saturating_mul(blocks.factors.len());
+        let lanes = crate::linear::workers_for(self.system.workers.len(), slots, 64);
+        blocks.factor(lanes, jacobians, &self.system.waves, |h| {
+            self.system.omega * h as f64
+        })
     }
 
     fn newton(
@@ -399,32 +427,65 @@ impl Oscillator {
         } = workspace;
         resize_rows(column, x.len(), x[0].len());
         let mut guard = NewtonGuard::default();
+        let mut predicted = None;
         loop {
-            let (e, done) = self.sample(
-                &x,
-                stage,
-                SampleMode::Newton,
-                Some(column),
-                &mut scratch.matvec.grid,
-                physical,
-            )?;
-            if done {
+            let e = match predicted.take() {
+                Some(e) => e,
+                None => self.sample(
+                    &x,
+                    stage,
+                    SampleMode::Newton,
+                    Some(column),
+                    &mut scratch.matvec.grid,
+                    physical,
+                )?,
+            };
+            if e.converged {
+                scratch.matvec.grid.spare.jacobians = e.jacobians;
+                scratch.matvec.grid.residual = e.residual;
                 return Ok(x);
             }
             guard.peak_voltage = Some(2. * self.half(&x, stage));
             // Frequency is a Newton unknown. Always check the current
             // clamped matrix, even on a decreasing residual.
-            self.system.factor(blocks, &e.jacobians)?;
-            scratch.precondition(blocks, e.residual);
+            self.factor(blocks, &e.jacobians)?;
+            scratch.precondition_newton(blocks, &e.residual);
             guard.begin(&scratch.rhs)?;
             blocks.linear_solves += 1;
             self.solve_step(blocks, stage, &e.jacobians, column, scratch)
                 .map_err(|e| guard.linear_failure(e))?;
-            x = scratch.backtrack(&mut guard, blocks, &x, |trial, grid| {
-                let (next, _) =
-                    self.sample(trial, stage, SampleMode::LineSearch, None, grid, physical)?;
-                Ok(next.residual)
+            scratch.matvec.grid.spare.jacobians = e.jacobians;
+            let mut residual = e.residual;
+            // A full step usually wins. Its F and Q are identical in both
+            // modes. Keep the unpreconditioned sample only on acceptance.
+            // Avoid speculative native calls, and let the residual alone
+            // decide damping if the extra derivative evaluation fails.
+            let mut full = !self.system.workers[0].traits().osdi;
+            let next = scratch.backtrack(&mut guard, blocks, &x, |trial, grid| {
+                if std::mem::take(&mut full) {
+                    if let Ok(sample) = self.sample(
+                        trial,
+                        stage,
+                        SampleMode::Newton,
+                        Some(column),
+                        grid,
+                        physical,
+                    ) {
+                        residual.clone_from(&sample.residual);
+                        predicted = Some(sample);
+                        return Ok(std::mem::take(&mut residual));
+                    }
+                }
+                if let Some(rejected) = predicted.take() {
+                    grid.spare.jacobians = rejected.jacobians;
+                    residual = rejected.residual;
+                }
+                Ok(self
+                    .sample(trial, stage, SampleMode::LineSearch, None, grid, physical)?
+                    .residual)
             })?;
+            scratch.trial = std::mem::replace(&mut x, next);
+            scratch.matvec.grid.residual = residual;
         }
     }
 
@@ -440,31 +501,25 @@ impl Oscillator {
         let p = self.probe.p;
         let half = orbit[1][p].re;
         let stage = Stage::Ladder { half };
-        let mut x = orbit.to_vec();
-        x[1][p].re = 0.;
-        let mut direction = vec![vec![Z::default(); x[0].len()]; x.len()];
-        let OscillatorWorkspace {
-            linear: scratch,
-            column,
-            physical,
-        } = workspace;
-        resize_rows(column, x.len(), x[0].len());
-        let (e, _) = self.sample(
-            &x,
-            stage,
-            SampleMode::Newton,
-            Some(column),
-            &mut scratch.matvec.grid,
-            physical,
-        )?;
-        self.system.factor(blocks, &e.jacobians)?;
+        // The last free Newton sample has exactly this clamped voltage and
+        // frequency. Switching coordinates changes only the probe equation.
+        let scratch = &mut workspace.linear;
+        let column = &workspace.column;
+        let jacobians = std::mem::take(&mut scratch.matvec.grid.spare.jacobians);
+        debug_assert_eq!(jacobians.len(), self.system.n);
+        self.factor(blocks, &jacobians)?;
+        let mut direction = std::mem::take(&mut scratch.trial);
+        resize_rows(&mut direction, orbit.len(), orbit[0].len());
+        for row in &mut direction {
+            row.fill(Z::default());
+        }
         direction[1][p].re = -1.;
-        let mut rhs = e.residual;
+        let mut rhs = std::mem::take(&mut scratch.matvec.grid.residual);
         self.system
-            .product_into(&direction, &e.jacobians, &mut scratch.matvec.grid, &mut rhs);
+            .product_into(&direction, &jacobians, &mut scratch.matvec.grid, &mut rhs);
         self.transform(&mut rhs[1], stage, 0.);
         scratch.precondition(blocks, rhs);
-        self.solve_step(blocks, stage, &e.jacobians, column, scratch)?;
+        self.solve_step(blocks, stage, &jacobians, column, scratch)?;
         let slope = scratch.matvec.input[1][p].re;
         if !slope.is_finite() || slope <= 0. {
             return Err(error("unresolved or unstable Kurokawa conductance slope"));
@@ -474,7 +529,7 @@ impl Oscillator {
         // to B = seed.slope. All other harmonic voltages respond freely.
         direction[1][p] = Z::new(0., 1.);
         scratch.precondition(blocks, direction);
-        self.solve_step(blocks, stage, &e.jacobians, column, scratch)?;
+        self.solve_step(blocks, stage, &jacobians, column, scratch)?;
         let db_deta = self.seed.slope / scratch.matvec.input[1][p].im;
         if !db_deta.is_finite() || db_deta <= 0. {
             return Err(error("unresolved or unstable Kurokawa susceptance slope"));
@@ -891,8 +946,8 @@ impl Circuit {
         options: AutoHb,
         nominal_hz: f64,
     ) -> Result<HarmonicBalance> {
-        if !nominal_hz.is_finite() || nominal_hz <= 0. {
-            return Err(error("invalid nominal frequency"));
+        if !(nominal_hz > 0. && (TAU * nominal_hz).is_finite()) {
+            return Err(HbInputDiagnostic::InvalidFrequency.error("invalid nominal frequency"));
         }
         self.solve_auto(options, Some(nominal_hz)).map(|v| v.0)
     }
@@ -929,6 +984,7 @@ impl Circuit {
         }
         let (circuit, dc, dc_drive) = self.hb_bias(bias)?;
         let jac = circuit.transient_jacobians(0., &dc)?;
+        stability::check_jacobian(&jac)?;
         // Through the last intermediate order, preserve the rounding of
         // already convergent amplitude ladders (including phase noise).
         // Larger bases start with the fundamental to limit Krylov work.
@@ -1766,8 +1822,15 @@ mod tests {
             probe,
             band: (0.9, 1.1),
         };
+        let mut workspace = OscillatorWorkspace::default();
+        let stage = Stage::Free {
+            lo: 0.25,
+            hi: 1.,
+            dg_dhalf: 1.,
+        };
+        let orbit = oscillator.newton(orbit, stage, &mut blocks, &mut workspace)?;
         let err = oscillator
-            .check_kurokawa(&orbit, &mut blocks, &mut OscillatorWorkspace::default())
+            .check_kurokawa(&orbit, &mut blocks, &mut workspace)
             .unwrap_err();
         assert!(err.to_string().contains("susceptance slope"), "{err}");
         Ok(())
