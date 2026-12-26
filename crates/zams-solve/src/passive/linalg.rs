@@ -2,7 +2,7 @@
 use crate::{error, Complex64 as C, Result};
 // Orthogonal similarity by I - 2vv'. The left update starts at the
 // bulge column, the right one stops at the last possible nonzero row.
-fn reflect(a: &mut [Vec<f64>], mut v: Vec<f64>, k: usize, col: usize, end: usize) {
+fn reflect(a: &mut [Vec<f64>], v: &mut [f64], w: &mut [f64], k: usize, col: usize, end: usize) {
     let len = v.len();
     let norm = v.iter().fold(0_f64, |s, t| s.hypot(*t));
     if norm == 0. {
@@ -10,24 +10,38 @@ fn reflect(a: &mut [Vec<f64>], mut v: Vec<f64>, k: usize, col: usize, end: usize
     }
     v[0] += norm.copysign(v[0]);
     let scale = v.iter().fold(0_f64, |s, t| s.hypot(*t));
-    for x in &mut v {
+    for x in v.iter_mut() {
         *x /= scale;
     }
-    let mut w = vec![0.; end - col];
-    for (row, &x) in a[k..k + len].iter().zip(&v) {
+    let v = &*v;
+    let w = &mut w[..end - col];
+    w.fill(0.);
+    for (row, &x) in a[k..k + len].iter().zip(v) {
         if x != 0. {
-            subtract(&mut w, &row[col..end], -x);
+            subtract(w, &row[col..end], -x);
         }
     }
-    for (row, &x) in a[k..k + len].iter_mut().zip(&v) {
+    for (row, &x) in a[k..k + len].iter_mut().zip(v) {
         if x != 0. {
-            subtract(&mut row[col..end], &w, 2. * x);
+            subtract(&mut row[col..end], w, 2. * x);
         }
     }
-    for row in &mut a[..end.min(k + len + 1)] {
-        let r = &mut row[k..k + len];
-        let t = dot(r, &v);
-        subtract(r, &v, 2. * t);
+    let rows = &mut a[..end.min(k + len + 1)];
+    // The Francis bulge has width three except at the last row. Give the
+    // compiler a fixed extent without changing the order of the dot product.
+    if let [x, y, z] = *v {
+        let v = [x, y, z];
+        for row in rows {
+            let r = row[k..].first_chunk_mut::<3>().unwrap();
+            let t = dot(r, &v);
+            subtract(r, &v, 2. * t);
+        }
+    } else {
+        for row in rows {
+            let r = &mut row[k..k + len];
+            let t = dot(r, v);
+            subtract(r, v, 2. * t);
+        }
     }
 }
 
@@ -35,15 +49,22 @@ fn reflect(a: &mut [Vec<f64>], mut v: Vec<f64>, k: usize, col: usize, end: usize
 pub(super) fn real_eigen(mut a: Vec<Vec<f64>>, budget: usize) -> Result<Vec<C>> {
     let mut n = a.len();
     let mut roots = Vec::with_capacity(n);
+    if a.iter().any(|r| r.len() != n) {
+        return Err(error("nonsquare real eigenproblem"));
+    }
     if a.iter().flatten().any(|x| !x.is_finite()) {
         return Err(error("nonfinite real eigenproblem"));
     }
+    let scratch = if n > 2 { n } else { 0 };
+    let mut v = Vec::with_capacity(scratch);
+    let mut w = vec![0.; scratch];
     for k in 1..n.saturating_sub(1) {
         if a[k + 1..].iter().all(|r| r[k - 1] == 0.) {
             continue;
         }
-        let v = a[k..].iter().map(|r| r[k - 1]).collect();
-        reflect(&mut a, v, k, k - 1, n);
+        v.clear();
+        v.extend(a[k..].iter().map(|r| r[k - 1]));
+        reflect(&mut a, &mut v, &mut w, k, k - 1, n);
         for row in &mut a[k + 1..] {
             row[k - 1] = 0.;
         }
@@ -97,17 +118,18 @@ pub(super) fn real_eigen(mut a: Vec<Vec<f64>>, budget: usize) -> Result<Vec<C>> 
             (x, t, y * z)
         };
         for k in l..i {
-            let v = if k == l {
+            v.clear();
+            if k == l {
                 let p = a[l][l];
-                vec![
+                v.extend([
                     (p - s1) * (p - s2) - cross + a[l][l + 1] * a[l + 1][l],
                     a[l + 1][l] * ((p - s1) + (a[l + 1][l + 1] - s2)),
                     a[l + 1][l] * a[l + 2][l + 1],
-                ]
+                ]);
             } else {
-                a[k..n.min(k + 3)].iter().map(|r| r[k - 1]).collect()
-            };
-            reflect(&mut a, v, k, l.max(k.saturating_sub(1)), n);
+                v.extend(a[k..n.min(k + 3)].iter().map(|r| r[k - 1]));
+            }
+            reflect(&mut a, &mut v, &mut w, k, l.max(k.saturating_sub(1)), n);
             if k > l {
                 for j in k + 1..n.min(k + 3) {
                     a[j][k - 1] = 0.;
@@ -163,7 +185,7 @@ impl Qr {
             })
             .collect();
         let mut perm: Vec<_> = (0..n).collect();
-        let mut q = vec![];
+        let mut q = Vec::with_capacity(n);
         let mut r = vec![vec![0.; n]; n];
         let mut norms: Vec<_> = cols.iter().map(|c| dot(c, c)).collect();
         for k in 0..n {
@@ -177,7 +199,7 @@ impl Qr {
                 row.swap(k, p);
             }
             let mut v = std::mem::take(&mut cols[k]);
-            let norm = dot(&v, &v).sqrt();
+            let norm = norms[k].sqrt();
             if norm < 1e-10 {
                 break;
             }
@@ -276,9 +298,10 @@ pub(crate) fn eigen_blocks(a: &[Vec<C>]) -> Vec<Vec<usize>> {
 /// trailing 2x2 Wilkinson shift. Used for denominator zeros and small
 /// bounded-real Hamiltonian pencils. Input is scaled before iteration.
 pub fn eigen(a: Vec<Vec<C>>) -> Result<Vec<C>> {
+    validate(&a)?;
     let blocks = eigen_blocks(&a);
     if blocks.len() == 1 {
-        return eigen_block(a);
+        return solve_block(a);
     }
     // Off-block couplings in block triangular form cannot affect the spectrum.
     let mut roots = Vec::with_capacity(a.len());
@@ -290,7 +313,7 @@ pub fn eigen(a: Vec<Vec<C>>) -> Result<Vec<C>> {
                 .iter()
                 .map(|&i| block.iter().map(|&j| a[i][j]).collect())
                 .collect();
-            roots.extend(eigen_block(sub)?);
+            roots.extend(solve_block(sub)?);
         }
     }
     Ok(roots)
@@ -331,11 +354,12 @@ fn separated_blocks(a: &[Vec<C>]) -> Option<[Vec<Vec<C>>; 2]> {
 fn decouple(mut a: Vec<Vec<C>>, split: usize, slow_scale: f64) -> Option<[Vec<Vec<C>>; 2]> {
     let n = a.len();
     let mut transform = vec![vec![C::default(); n - split]; split];
+    let mut rows = Vec::new();
     // Each shear leaves X S in the upper-right corner. Iterate until the
     // invariant subspace stops changing componentwise. Even a small residual
     // can open a new feedback path through an off-diagonal entry of S.
     for _ in 0..2 * n + 8 {
-        let mut rows = a.clone();
+        rows.clone_from(&a);
         // Partial pivoting within F simultaneously produces the Schur
         // complement S and the triangular system for X, without an inverse.
         for k in 0..split {
@@ -398,7 +422,21 @@ fn decouple(mut a: Vec<Vec<C>>, split: usize, slow_scale: f64) -> Option<[Vec<Ve
     None
 }
 
-pub(crate) fn eigen_block(mut a: Vec<Vec<C>>) -> Result<Vec<C>> {
+pub(crate) fn eigen_block(a: Vec<Vec<C>>) -> Result<Vec<C>> {
+    validate(&a)?;
+    solve_block(a)
+}
+
+fn validate(a: &[Vec<C>]) -> Result<()> {
+    if a.iter()
+        .any(|row| row.len() != a.len() || row.iter().any(|z| !z.is_finite()))
+    {
+        return Err(error("invalid complex eigenproblem"));
+    }
+    Ok(())
+}
+
+fn solve_block(mut a: Vec<Vec<C>>) -> Result<Vec<C>> {
     let n = a.len();
     balance(&mut a);
     if let Some([fast, slow]) = separated_blocks(&a) {
@@ -407,6 +445,9 @@ pub(crate) fn eigen_block(mut a: Vec<Vec<C>>) -> Result<Vec<C>> {
         return Ok(roots);
     }
     let scale = a.iter().flatten().map(|z| z.abs()).fold(0., f64::max);
+    if !scale.is_finite() {
+        return Err(error("nonfinite complex eigenproblem scale"));
+    }
     if scale == 0. {
         return Ok(vec![C::default(); n]);
     }
@@ -417,18 +458,20 @@ pub(crate) fn eigen_block(mut a: Vec<Vec<C>>) -> Result<Vec<C>> {
     } else {
         scale
     };
-    for z in a.iter_mut().flatten() {
-        *z = C::new(z.re / scale, z.im / scale);
+    if scale != 1. {
+        for z in a.iter_mut().flatten() {
+            *z = C::new(z.re / scale, z.im / scale);
+        }
     }
     for k in 0..n.saturating_sub(2) {
         for i in (k + 2..n).rev() {
             let (c, s) = rotation(a[i - 1][k], a[i][k]);
-            similarity(&mut a, i - 1, c, s, k, n);
+            similarity(&mut a, i - 1, c, s, k, n, n);
             a[i][k] = C::default();
         }
     }
     let mut m = n;
-    let mut roots = vec![];
+    let mut roots = Vec::with_capacity(n);
     let mut steps = 0;
     while m > 0 {
         let mut lo = m - 1;
@@ -444,7 +487,11 @@ pub(crate) fn eigen_block(mut a: Vec<Vec<C>>) -> Result<Vec<C>> {
             a[lo][lo - 1] = C::default();
         }
         if lo + 1 == m {
-            roots.push(a[lo][lo] * scale);
+            let root = a[lo][lo] * scale;
+            if !root.is_finite() {
+                return Err(error("nonfinite complex QR root"));
+            }
+            roots.push(root);
             m -= 1;
             steps = 0;
             continue;
@@ -489,7 +536,8 @@ pub(crate) fn eigen_block(mut a: Vec<Vec<C>>) -> Result<Vec<C>> {
             // subtracting s*x from y can leave y intact if s underflows.
             let first_sub = (k == lo)
                 .then(|| ((a[k + 1][k + 1] - shift) * c - s.conj() * a[k][k + 1]) * s.conj());
-            similarity(&mut a, k, c, s, k.saturating_sub(1), m);
+            // Below row k+2 both columns are exact Hessenberg zeros.
+            similarity(&mut a, k, c, s, k.saturating_sub(1), m, m.min(k + 3));
             if let Some(sub) = first_sub {
                 a[k + 1][k] = sub;
             }
@@ -512,15 +560,17 @@ fn can_deflate(a: &[Vec<C>], block_lo: usize, i: usize, m: usize) -> bool {
     let prev = a[i - 1][i - 1];
     let curr = a[i][i];
     let tol = 8. * f64::EPSILON;
-    if sub > tol * (prev.abs() + curr.abs()) {
+    let (p, q) = (prev.abs(), curr.abs());
+    if sub > tol * (p + q) {
         return false;
     }
     // The subdiagonal is the only lower-left coupling in Hessenberg form.
     // Any entry across the opposite cut can complete a feedback path.
     let gap = (prev - curr).abs();
-    let diagonal = prev.abs().max(curr.abs()).max(gap);
-    let pair = prev.abs().min(curr.abs());
+    let diagonal = p.max(q).max(gap);
+    let pair = p.min(q);
     (block_lo..i).all(|row| {
+        let start = pair.min(a[row][row].abs());
         (i..m).all(|col| {
             let sup = a[row][col].abs();
             if sup == 0. {
@@ -529,7 +579,7 @@ fn can_deflate(a: &[Vec<C>], block_lo: usize, i: usize, m: usize) -> bool {
             // A remote return path can shift a small pole even when the two
             // diagonals adjacent to the cut are both large. Include the
             // diagonals at the ends of each upper coupling in its error budget.
-            let endpoint = pair.min(a[row][row].abs()).min(a[col][col].abs());
+            let endpoint = start.min(a[col][col].abs());
             if gap < tol * endpoint {
                 // Identical or nearly identical nonzero diagonals have a
                 // square-root perturbation sqrt(sub * sup) <= tol * endpoint.
@@ -571,22 +621,40 @@ fn rotation(x: C, y: C) -> (f64, C) {
     let norm = a.hypot(b);
     (a / norm, phase * C::new(y.re / norm, -y.im / norm))
 }
-fn similarity(a: &mut [Vec<C>], k: usize, c: f64, s: C, start: usize, end: usize) {
-    for j in start..end {
-        let (v, w) = (a[k][j], a[k + 1][j]);
-        a[k][j] = v * c + s * w;
-        a[k + 1][j] = w * c - s.conj() * v;
+fn similarity(a: &mut [Vec<C>], k: usize, c: f64, s: C, start: usize, end: usize, rows: usize) {
+    let (top, bottom) = a.split_at_mut(k + 1);
+    let upper = &mut top[k][start..end];
+    let lower = &mut bottom[0][start..end];
+    for (x, y) in upper.iter_mut().zip(lower) {
+        let (v, w) = (*x, *y);
+        *x = v * c + s * w;
+        *y = w * c - s.conj() * v;
     }
-    for row in &mut a[..end] {
-        let (v, w) = (row[k], row[k + 1]);
-        row[k] = v * c + w * s.conj();
-        row[k + 1] = w * c - v * s;
+    for row in &mut a[..rows] {
+        let pair = row[k..].first_chunk_mut::<2>().unwrap();
+        let [v, w] = *pair;
+        *pair = [v * c + w * s.conj(), w * c - v * s];
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_and_invalid_eigenproblems() -> Result<()> {
+        assert!(real_eigen(vec![], 0)?.is_empty());
+        assert!(eigen(vec![])?.is_empty());
+        assert!(real_eigen(vec![vec![]], 0).is_err());
+        assert!(eigen(vec![vec![]]).is_err());
+        for v in [f64::NAN, f64::INFINITY] {
+            let z = C::new(v, 0.);
+            assert!(real_eigen(vec![vec![v]], 0).is_err());
+            assert!(eigen_block(vec![vec![z]]).is_err());
+            assert!(eigen(vec![vec![z, C::default()], vec![C::default(); 2]]).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn nilpotent_block_does_not_deflate_interleaved_rotation() -> Result<()> {
