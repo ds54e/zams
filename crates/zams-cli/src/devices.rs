@@ -3,6 +3,7 @@ use crate::{
     expr::{scalar, Expr},
     Result,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::sync::{
@@ -168,6 +169,89 @@ fn b_source(tail: &str) -> Result<(bool, &str)> {
     Ok((voltage, rhs))
 }
 
+// Keep bus names such as a(4) intact inside a parenthesized pair. Never
+// register an option (e.g. TD=1n in place of a return pin) as a new node.
+fn source_pair<'a>(name: &str, text: &'a str, role: &str) -> Result<(&'a str, &'a str, &'a str)> {
+    let expected = || format!("{name}: expected two {role} nodes");
+    let (a, b, tail) = if let Some(group) = text.strip_prefix('(') {
+        let mut depth = 1;
+        let end = group
+            .find(|c| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => (),
+                }
+                depth == 0
+            })
+            .ok_or_else(expected)?;
+        let (a, b, rest) = positional_pair(&group[..end]);
+        if !rest.is_empty() {
+            return Err(expected().into());
+        }
+        (a, b, group[end + 1..].trim_start_matches([',', ' ', '\t']))
+    } else {
+        positional_pair(text)
+    };
+    for pin in [a, b] {
+        if pin.is_empty()
+            || pin.contains('=')
+            || (pin.contains(['(', ')']) && crate::front::comma_fields(pin).is_err())
+        {
+            return Err(expected().into());
+        }
+    }
+    Ok((a, b, tail))
+}
+
+// Removing an option must not join fragments of a malformed expression.
+// Linear gains may follow options. A B or VALUE law starts at its '='.
+fn source_option<'a>(
+    name: &str,
+    kind: u8,
+    text: &'a str,
+    key: &str,
+) -> Result<(Cow<'a, str>, Option<&'a str>)> {
+    let Some((before, value, after)) =
+        crate::cards::scalar_option(text, key).map_err(|e| format!("{name}: {e}"))?
+    else {
+        return Ok((text.into(), None));
+    };
+    let separator = |c: char| c.is_whitespace() || c == ',';
+    let left = before.trim_end_matches(separator);
+    let right = after.trim_start_matches(separator);
+    let split = match (key, kind) {
+        ("M", b'b') => true,
+        ("M", b'g') => !left.is_empty(),
+        ("M", b'f') => poly::arguments(left).is_none() && !positional(left).1.is_empty(),
+        _ => {
+            let rhs = eg_value(left);
+            rhs == Some("")
+                || rhs.unwrap_or_else(|| positional_pair(left).2).ends_with([
+                    '+', '-', '*', '/', '^', '%', '?', ':', '!', '=', '<', '>', '&', '|',
+                ])
+        }
+    };
+    if split && !right.is_empty() {
+        return Err(format!("{name}: {key} cannot split a source expression").into());
+    }
+    let rest = match (left, right) {
+        ("", rest) | (rest, "") => rest.into(),
+        _ => format!("{left} {right}").into(),
+    };
+    Ok((rest, Some(value)))
+}
+
+fn scaled_gain(name: &str, gain: f64, scaled: f64) -> Result<f64> {
+    if !scaled.is_finite() {
+        return Err(format!("{name}: non-finite multiplied gain").into());
+    }
+    if gain != 0. && scaled == 0. {
+        return Err(format!("{name}: multiplied gain underflow").into());
+    }
+    Ok(scaled)
+}
+
 impl Extra {
     // Prove linearity structurally. Sampling the slope would mistake
     // saturating and piecewise laws for ideal parallel windings.
@@ -251,19 +335,19 @@ impl Extra {
                 }
             }
             Self::Linear {
+                name,
                 voltage,
                 control,
                 gain,
                 ..
             } => {
                 match (control, *voltage) {
-                    (Control::Voltage { .. }, false) => *gain *= m,
-                    (Control::Current(_), true) => *gain /= m,
+                    (Control::Voltage { .. }, false) => {
+                        *gain = scaled_gain(name, *gain, *gain * m)?
+                    }
+                    (Control::Current(_), true) => *gain = scaled_gain(name, *gain, *gain / m)?,
                     // For F the input and output factors cancel exactly.
                     _ => (),
-                }
-                if !gain.is_finite() {
-                    return Err("non-finite multiplied gain".into());
                 }
             }
             Self::Laplace {
@@ -285,9 +369,13 @@ impl Extra {
         value: impl Fn(&str) -> Result<f64>,
         coefficient: impl Fn(usize, &str) -> Result<f64>,
     ) -> Result<Self> {
-        let (p, n, tail) = positional_pair(args);
-        let kind = cmd.as_bytes()[0];
+        let kind = cmd
+            .bytes()
+            .next()
+            .ok_or("missing device name")?
+            .to_ascii_lowercase();
         if kind == b'k' {
+            let (p, n, tail) = positional_pair(args);
             if n.is_empty() || tail.is_empty() {
                 return Err(format!(
                     "{name}: expected two inductor names and a coupling coefficient"
@@ -305,7 +393,8 @@ impl Extra {
             }
             return Ok(Self::Mutual(name.into(), a, b, k));
         }
-        if n.is_empty() || (kind != b'b' && tail.is_empty()) {
+        let (p, n, tail) = source_pair(name, args, "output")?;
+        if kind != b'b' && tail.is_empty() {
             return Err(format!("missing fields on {name}").into());
         }
         let (p, n) = (node(p), node(n));
@@ -331,13 +420,13 @@ impl Extra {
                 return Err(binding_error(Kind::Pspice, name).into());
             }
             // Reserve a distinct draw from the gain, POLY/TABLE coefficients and TABLE M.
-            let (law, delay) = crate::cards::take_scalar_option(tail, "TD")?;
+            let (law, delay) = source_option(name, kind, tail, "TD")?;
             let td = delay
                 .map(|s| coefficient(usize::MAX - 1, s))
                 .transpose()
-                .map_err(|e| format!("invalid TD: {e}"))?;
+                .map_err(|e| format!("{name}: invalid TD: {e}"))?;
             if td.is_some_and(|td| !td.is_finite() || td < 0.) {
-                return Err("TD must be finite and nonnegative".into());
+                return Err(format!("{name}: TD must be finite and nonnegative").into());
             }
             (law, td)
         } else {
@@ -354,11 +443,22 @@ impl Extra {
         };
         let (law, multiplier) =
             if matches!(kind, b'b' | b'f') || (kind == b'g' && eg_value(tail).is_some()) {
-                crate::cards::take_scalar_option(tail, "M")?
+                source_option(name, kind, tail, "M")?
             } else {
                 (tail.into(), None)
             };
-        let m = multiplier.map(|s| coefficient(usize::MAX, s)).transpose()?;
+        // TABLE reserves the same draw index for its own M option.
+        let multiplier_value = |s: &str| -> Result<f64> {
+            let m = coefficient(usize::MAX, s)
+                .map_err(|e| format!("{name}: invalid multiplier m: {e}"))?;
+            if !m.is_finite() || m <= 0. {
+                return Err(
+                    format!("{name}: multiplier m must be finite and positive, got {m}").into(),
+                );
+            }
+            Ok(m)
+        };
+        let m = multiplier.map(multiplier_value).transpose()?;
         let tail = law.trim();
         if matches!(kind, b'f' | b'h') {
             if let Some(args) = poly::arguments(tail) {
@@ -381,9 +481,12 @@ impl Extra {
                 });
             }
         }
-        let mut explicit_pins = false;
+        let mut explicit_pins = None;
         let behavior = if matches!(kind, b'e' | b'g') {
             if let Some(card) = laplace::Card::recognize(tail)? {
+                if card.input.iter().any(|pin| pin.contains('=')) {
+                    return Err(format!("{name}: expected two LAPLACE control nodes").into());
+                }
                 if td.is_some() {
                     return Err(zams_api::support::binding_error(
                         zams_api::support::Kind::Delay,
@@ -419,7 +522,11 @@ impl Extra {
                 });
             }
             if let Some(rhs) = eg_value(tail) {
-                let mode = tail.split_once('=').unwrap().0.trim();
+                let mode = tail
+                    .split_once('=')
+                    .ok_or("missing source assignment")?
+                    .0
+                    .trim();
                 if mode.eq_ignore_ascii_case(if kind == b'e' { "cur" } else { "vol" }) {
                     return Err(format!("{name}: use VOL on E or CUR on G").into());
                 }
@@ -427,8 +534,27 @@ impl Extra {
             } else {
                 table::Card::recognize(tail)
                     .map(|card| {
-                        explicit_pins = card.has_explicit_pins();
-                        card.expression(kind == b'g', &coefficient)
+                        // Validate even a one-point table. It folds to a
+                        // constant and no longer contains a voltage probe.
+                        if card.has_explicit_pins() {
+                            let (a, b, _) = source_pair(name, tail, "control")?;
+                            explicit_pins = Some((a, b));
+                        }
+                        // TABLE reads options before its alternating x,y
+                        // fields and applies M to each ordinate before fitting.
+                        let scale = std::cell::Cell::new(1.);
+                        card.expression(kind == b'g', |i, s| {
+                            if i == usize::MAX {
+                                let m = multiplier_value(s)?;
+                                scale.set(m);
+                                return Ok(m);
+                            }
+                            let v = coefficient(i, s)?;
+                            if i % 2 == 1 && v != 0. && v * scale.get() == 0. {
+                                return Err("multiplied TABLE ordinate underflow".into());
+                            }
+                            Ok(v)
+                        })
                     })
                     .transpose()
                     .map_err(|err| format!("{name} TABLE: {err}"))?
@@ -448,11 +574,11 @@ impl Extra {
                 }
                 expr = Expr::Op("*".into(), Box::new(expr), Box::new(Expr::Number(m)));
             }
-            expr.bind(&mut |e| match e {
-                Expr::Voltage(p, n) if explicit_pins => Ok(Expr::Voltage(node(p), node(n))),
-                Expr::Voltage(..) | Expr::Current(_) => Ok(probe(e)),
-                Expr::Name(k) => Ok(Expr::Number(value(k)?)),
-                _ => unreachable!(),
+            expr.bind(&mut |e| match (e, explicit_pins) {
+                (Expr::Voltage(..), Some((p, n))) => Ok(Expr::Voltage(node(p), node(n))),
+                (Expr::Voltage(..) | Expr::Current(_), _) => Ok(probe(e)),
+                (Expr::Name(k), _) => Ok(Expr::Number(value(k)?)),
+                _ => Err(format!("{name}: unresolved source expression").into()),
             })?;
             return Ok(Self::Behavior {
                 name: name.into(),
@@ -467,30 +593,21 @@ impl Extra {
                 td,
             });
         }
+        let parse_gain = |s: &str| -> Result<f64> {
+            if s.is_empty() {
+                return Err(format!("{name}: missing gain").into());
+            }
+            value(s).map_err(|e| format!("{name}: invalid gain: {e}").into())
+        };
         let (control, gain) = if matches!(kind, b'e' | b'g') {
-            let (a, b, gain) = if let Some(group) = tail.strip_prefix('(') {
-                let (pins, gain) = group.split_once(')').ok_or("missing ) in control pair")?;
-                let (a, b, rest) = positional_pair(pins);
-                if b.is_empty() || !rest.is_empty() {
-                    return Err("expected two control nodes".into());
-                }
-                (a, b, gain.trim_start_matches([',', ' ', '\t']))
-            } else {
-                positional_pair(tail)
-            };
+            let (a, b, gain) = source_pair(name, tail, "control")?;
             let gain = if kind == b'g' {
-                let (gain, m) = crate::cards::take_scalar_option(gain, "M")?;
-                let multiplier = m
-                    .map(|s| coefficient(usize::MAX, s))
-                    .transpose()?
-                    .unwrap_or(1.);
-                let gain = value(gain.trim())? * multiplier;
-                if !gain.is_finite() {
-                    return Err(format!("{name}: non-finite multiplied gain").into());
-                }
-                gain
+                let (gain, m) = source_option(name, kind, gain, "M")?;
+                let multiplier = m.map(multiplier_value).transpose()?.unwrap_or(1.);
+                let gain = parse_gain(gain.trim())?;
+                scaled_gain(name, gain, gain * multiplier)?
             } else {
-                value(gain)?
+                parse_gain(gain)?
             };
             (
                 Control::Voltage {
@@ -502,10 +619,11 @@ impl Extra {
             )
         } else {
             let (a, tail) = positional(tail);
-            let gain = value(tail)? * m.unwrap_or(1.);
-            if !gain.is_finite() {
-                return Err(format!("{name}: non-finite multiplied gain").into());
+            if a.is_empty() || a.contains('=') {
+                return Err(format!("{name}: expected a controlling branch").into());
             }
+            let gain = parse_gain(tail)?;
+            let gain = scaled_gain(name, gain, gain * m.unwrap_or(1.))?;
             (Control::Current(branch(a)), gain)
         };
         Ok(Self::Linear {
@@ -592,6 +710,17 @@ pub fn coupled_windings(deck: &SpiceDeck, extra: &[LocatedExtra]) -> Result<BTre
             ))
             .into());
         }
+        // Check the product in the same order used by the mutual flux stamp.
+        // A nonzero coefficient must not silently turn into an open coupling.
+        let winding = |id: &str| {
+            inductances
+                .get(id)
+                .ok_or_else(|| at(format!("unknown coupled inductor {id}")))
+        };
+        let mutual = k * winding(a)?.sqrt() * winding(b)?.sqrt();
+        if !mutual.is_finite() || (*k != 0. && mutual == 0.) {
+            return Err(at(format!("unrepresentable mutual inductance for {a}, {b}")).into());
+        }
         neighbors.entry(a).or_default().push((b, *k));
         neighbors.entry(b).or_default().push((a, *k));
     }
@@ -620,14 +749,27 @@ pub fn coupled_windings(deck: &SpiceDeck, extra: &[LocatedExtra]) -> Result<BTre
         for (i, name) in group.iter().enumerate() {
             matrix[i][i] = 1.;
             for &(other, k) in &neighbors[name] {
-                matrix[i][group.binary_search(&other).unwrap()] = k;
+                let j = group.binary_search(&other).map_err(|_| {
+                    format!("unknown coupled inductor {other} in group containing {name}")
+                })?;
+                matrix[i][j] = k;
             }
         }
         let rank = passive_rank(matrix).ok_or_else(|| {
-            format!(
+            let message = format!(
                 "indefinite inductance matrix for K group [{}]",
                 group.join(", ")
-            )
+            );
+            // Identify the group by its first card, even for forward references.
+            extra
+                .iter()
+                .find_map(|(card, loc)| match card {
+                    Extra::Mutual(name, a, ..) if group.binary_search(&a.as_str()).is_ok() => Some(
+                        crate::front::located_at(loc.as_ref(), format!("{name}: {message}")),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or(message)
         })?;
         if rank < n {
             let _ = writeln!(
@@ -649,7 +791,7 @@ fn passive_rank(mut a: Vec<Vec<f64>>) -> Option<usize> {
         if (k..n).any(|i| a[i][i] < -tol) {
             return None;
         }
-        let p = (k..n).max_by(|&i, &j| a[i][i].total_cmp(&a[j][j])).unwrap();
+        let p = (k..n).max_by(|&i, &j| a[i][i].total_cmp(&a[j][j]))?;
         let pivot = a[p][p];
         if pivot <= tol {
             // A PSD residual obeys |a_ij|² <= a_ii a_jj. Once all its
@@ -873,6 +1015,10 @@ pub fn stamp(
     }
     for (index, (e, location)) in extra.iter().enumerate() {
         let loc = location.as_ref();
+        let control_branch = |b: &CircuitBuilder, name: &str, control: &str| {
+            b.lookup_branch(control)
+                .map_err(|err| crate::front::located_at(loc, format!("{name}: {err}")))
+        };
         match e {
             Extra::FileSource { .. } => (),
             Extra::Resistor(_, pins, resistance) => {
@@ -896,7 +1042,7 @@ pub fn stamp(
                 on,
             } => {
                 let [p, n] = pins.each_ref().map(|n| b.node_at(n, loc));
-                let branch = b.lookup_branch(control)?;
+                let branch = control_branch(b, name, control)?;
                 let mut s = zams_solve::Switch {
                     p,
                     n,
@@ -909,6 +1055,24 @@ pub fn stamp(
                     hysteresis: hysteresis * multiplier,
                     on: *on,
                 };
+                // Only an explicit ideal contact in branch mode can have
+                // zero RON. Signed thresholds and hysteresis are legal.
+                if !s.ron.is_finite()
+                    || s.ron < 0.
+                    || (s.ron == 0. && (!branch_switch || *ron != 0.))
+                    || !s.roff.is_finite()
+                    || s.roff <= 0.
+                    || !s.threshold.is_finite()
+                    || !s.hysteresis.is_finite()
+                    || (s.threshold == 0. && *threshold != 0.)
+                    || (s.hysteresis == 0. && *hysteresis != 0.)
+                {
+                    return Err(crate::front::located_at(
+                        loc,
+                        format!("{name}: invalid CSW model after multiplier scaling (RON={}, ROFF={}, IT={}, IH={})",
+                            s.ron, s.roff, s.threshold, s.hysteresis),
+                    ).into());
+                }
                 // Shooting cannot carry discrete switch state. A finite,
                 // zero-hysteresis contact has a conductance determined by
                 // the sense current at each shooting stage.
@@ -974,7 +1138,7 @@ pub fn stamp(
                             (cp, cn)
                         }
                     }
-                    Control::Current(n) => (b.lookup_branch(n)?, GROUND),
+                    Control::Current(n) => (control_branch(b, name, n)?, GROUND),
                 };
                 b.record_sens_gain(name, (out, ret), (cp, cn), *gain, *voltage)?;
                 if *voltage {
@@ -984,8 +1148,16 @@ pub fn stamp(
                 }
             }
             Extra::Mutual(name, a, c, k) => {
-                let (la, lb) = (inductances[a], inductances[c]);
-                let (a, b2) = (b.lookup_branch(a)?, b.lookup_branch(c)?);
+                let winding = |id: &str| {
+                    inductances.get(id).copied().ok_or_else(|| {
+                        crate::front::located_at(
+                            loc,
+                            format!("{name}: unknown coupled inductor {id}"),
+                        )
+                    })
+                };
+                let (la, lb) = (winding(a)?, winding(c)?);
+                let (a, b2) = (control_branch(b, name, a)?, control_branch(b, name, c)?);
                 b.mutual_inductance(name, (a, b2), (la, lb), *k);
             }
             Extra::Behavior {
@@ -1032,7 +1204,7 @@ pub fn stamp(
                     };
                     let (p, n) = match e {
                         Expr::Voltage(p, n) => (b.node_at(p, loc), b.node_at(n, loc)),
-                        Expr::Current(n) => (b.lookup_branch(n)?, GROUND),
+                        Expr::Current(n) => (control_branch(b, name, n)?, GROUND),
                         _ => return Err("unresolved source expression".into()),
                     };
                     if let Some(td) = delay {
