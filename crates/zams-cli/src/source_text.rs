@@ -64,10 +64,13 @@ pub fn read_regular_string(path: &Path) -> io::Result<String> {
 
 // A binary prefix or trailer can otherwise disappear in a title or comment.
 fn check_text(bytes: &[u8]) -> io::Result<()> {
-    if bytes.iter().any(|b| matches!(b, 0..=8 | 14..=31 | 127)) {
+    if let Some(&byte) = bytes.iter().find(|b| matches!(b, 0..=8 | 14..=31 | 127)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "binary control character in text input",
+            format!(
+                "unexpected character {:?} (binary control character in text input)",
+                char::from(byte)
+            ),
         ));
     }
     Ok(())
@@ -125,7 +128,8 @@ fn open_nonblocking(path: &Path) -> io::Result<File> {
 /// [`read_bounded_regular_file`] for UTF-8 text, for callers that add the path.
 pub fn read_bounded_regular_string(path: &Path, max_bytes: u64) -> io::Result<String> {
     let bytes = read_bounded_regular_file(path, max_bytes)?;
-    check_text(&bytes)?;
+    // Locate rejected control bytes without splitting valid inputs into lines.
+    check_text(&bytes).or_else(|_| check_records(&bytes, false))?;
     String::from_utf8(bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -136,8 +140,17 @@ pub fn read_bounded_regular_string(path: &Path, max_bytes: u64) -> io::Result<St
 
 /// [`read_bounded_regular_string`] with the path in the error, kind unchanged.
 pub fn read_input_text(path: &Path, max_bytes: u64) -> io::Result<String> {
-    read_bounded_regular_string(path, max_bytes)
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    read_bounded_regular_string(path, max_bytes).map_err(|e| {
+        let path = path.display();
+        let message = match e
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<InvalidSourceLine>())
+        {
+            Some(bad) => format!("{path}:{}: {}", bad.line, bad.error),
+            None => format!("{path}: {e}"),
+        };
+        io::Error::new(e.kind(), message)
+    })
 }
 
 /// Reject a generated file of `len` bytes that [`MAX_DATA_BYTES`] readers
@@ -222,6 +235,10 @@ fn check_snapshot(bytes: &[u8], first: bool) -> io::Result<()> {
     if check_text(bytes).is_ok() && std::str::from_utf8(bytes).is_ok() {
         return Ok(());
     }
+    check_records(bytes, first)
+}
+
+fn check_records(bytes: &[u8], first: bool) -> io::Result<()> {
     // Locate legacy bytes and errors in the original snapshot. Match the
     // stream reader's CR, LF and CRLF boundaries without copying records.
     let mut line = 0;
@@ -243,11 +260,28 @@ fn check_snapshot(bytes: &[u8], first: bool) -> io::Result<()> {
 // in titles and comments, even after a UTF-8 signature. Don't reinterpret
 // malformed device cards or binary signatures as Latin-1 identifiers.
 fn check_record(bytes: &[u8], first: bool) -> io::Result<()> {
-    check_text(bytes)?;
     let line = bytes
         .strip_prefix(b"\xef\xbb\xbf")
         .unwrap_or(bytes)
         .trim_ascii_start();
+    if let Err(error) = check_text(bytes) {
+        // A rejected record never reaches the card parser. Keep a short
+        // directive name without copying arbitrary binary data into errors.
+        let word = line
+            .split(u8::is_ascii_whitespace)
+            .next()
+            .unwrap_or_default();
+        if let [b'.', name @ ..] = word {
+            if name.len() <= 32 && name.iter().all(u8::is_ascii_alphabetic) {
+                let directive = String::from_utf8_lossy(word);
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{directive}: {error}"),
+                ));
+            }
+        }
+        return Err(error);
+    }
     let Err(error) = std::str::from_utf8(line) else {
         return Ok(());
     };
