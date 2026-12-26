@@ -5,14 +5,23 @@
 //! with the V4 checkpoint version and carry both lists (sense then drive).
 //! Counts below 255 use one byte. Larger lists use 0xff and a 24-bit count.
 //! Value tags, planes and IEEE words are identical to the line codec.
+//! With observation or snapshots negotiated, kind 0x80 carries one unhexed
+//! V4 extension frame. It never substitutes for a tick or a checkpoint.
+mod framing;
+mod values;
+
 use crate::wire_v4::{CHECKPOINT_VERSION, PROTOCOL_V4};
-use crate::{FrameV4, LogicVector, NortonNet, PortValue, ProtocolCapabilities, Result};
+use crate::{FrameV4, ProtocolCapabilities, Result};
+use framing::{crc32, header, is_extension, payload, Packet};
 use std::io::{Read, Write};
 use std::ops::Range;
+use values::{list, put_values, take};
+pub use values::{ValueRef, Values};
 
 pub const MAX_BINARY: usize = (64 * 1024 * 1024 - PROTOCOL_V4.len() - 1) / 2;
 pub const MAX_BATCH: usize = 128;
 const HEADER: usize = 10;
+const EXTENSION: u8 = 0x80;
 const MAGIC_VERSION: &[u8; 5] = b"ZCV4\x01";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,27 +36,6 @@ pub enum FrameKind {
 
 use FrameKind::*;
 
-fn crc32(bytes: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut table = [0; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut crc = i as u32;
-            let mut n = 0;
-            while n < 8 {
-                crc = (crc >> 1) ^ if crc & 1 == 0 { 0 } else { 0xedb88320 };
-                n += 1;
-            }
-            table[i] = crc;
-            i += 1;
-        }
-        table
-    };
-    !bytes.iter().fold(!0u32, |crc, &b| {
-        (crc >> 8) ^ TABLE[(crc as u8 ^ b) as usize]
-    })
-}
-
 // Every tick must also fit its legacy tag, time, u32 counts and checkpoint version.
 fn check_legacy_size(kind: FrameKind, values: usize) -> Result<()> {
     let overhead = if kind == Checkpoint { 18 } else { 13 };
@@ -55,47 +43,6 @@ fn check_legacy_size(kind: FrameKind, values: usize) -> Result<()> {
         return Err("oversize V4 frame".into());
     }
     Ok(())
-}
-
-fn put_values(out: &mut Vec<u8>, values: &[PortValue]) -> Result<usize> {
-    // At least nine bytes per value, so every legal count fits in 24 bits.
-    if out.len() >= HEADER + MAX_BINARY || values.len() > MAX_BINARY / 9 {
-        return Err("oversize binary payload".into());
-    }
-    out.push(values.len().min(255) as u8);
-    if values.len() >= 255 {
-        out.extend(&(values.len() as u32).to_be_bytes()[1..]);
-    }
-    let start = out.len();
-    for value in values {
-        match value {
-            PortValue::Logic(bits) => {
-                let (a, b) = bits.planes();
-                if out.len() + 5 + 16 * a.len() > HEADER + MAX_BINARY {
-                    return Err("oversize logic planes".into());
-                }
-                out.push(b'L');
-                out.extend(bits.width().to_be_bytes());
-                for word in a.iter().chain(b) {
-                    out.extend(word.to_be_bytes());
-                }
-            }
-            PortValue::Real(x) => {
-                out.push(b'R');
-                out.extend(x.to_be_bytes());
-            }
-            PortValue::Norton(n) => {
-                out.push(b'N');
-                for x in [n.up, n.down, n.g_eq, n.i_eq, n.cap] {
-                    out.extend(x.to_be_bytes());
-                }
-            }
-        }
-        if out.len() > HEADER + MAX_BINARY {
-            return Err("oversize binary payload".into());
-        }
-    }
-    Ok(out.len() - start)
 }
 
 struct Tick {
@@ -111,6 +58,11 @@ pub struct BinaryFrameCodec {
     rx: Vec<u8>,
     ticks: Vec<Tick>,
     last: Option<u64>,
+    poisoned: bool,
+    // Received kind and index of the next owned tick. Retain the kind
+    // through the last reply, including a one-tick batch.
+    cursor: Option<(FrameKind, usize)>,
+    extensions: bool,
 }
 
 impl Default for BinaryFrameCodec {
@@ -120,12 +72,45 @@ impl Default for BinaryFrameCodec {
             rx: vec![0; 32 * 1024],
             ticks: Vec::with_capacity(MAX_BATCH),
             last: None,
+            poisoned: false,
+            cursor: None,
+            extensions: false,
         }
     }
 }
 
 impl BinaryFrameCodec {
-    /// Discard all uncommitted ticks, including their ordering constraint.
+    pub(crate) fn for_bridge(caps: ProtocolCapabilities) -> Self {
+        Self {
+            extensions: caps.observe || caps.snapshot,
+            ..Self::default()
+        }
+    }
+
+    /// Reuse scratch on a fresh stream only. Never try to resynchronize in place.
+    pub fn reset(&mut self) {
+        self.rollback();
+        self.ticks.clear();
+        self.cursor = None;
+        self.poisoned = false;
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
+    fn ready(&self) -> Result<()> {
+        if self.poisoned {
+            return Err("binary stream poisoned, reset on a fresh stream".into());
+        }
+        Ok(())
+    }
+
+    /// Discard staged sends without clearing a stream error.
     pub fn rollback(&mut self) {
         self.tx.clear();
         self.last = None;
@@ -170,11 +155,13 @@ impl BinaryFrameCodec {
 
     /// Stage one Sense or Drive. An invalid tick cancels the entire batch.
     pub fn push(&mut self, frame: &FrameV4) -> Result<()> {
+        self.ready()?;
         self.append(frame, true).inspect_err(|_| self.rollback())
     }
 
     /// Emit all pending ticks in one frame. A write failure ends the stream.
     pub fn flush_batch(&mut self, out: &mut impl Write) -> Result<()> {
+        self.ready()?;
         if self.tx.is_empty() {
             return Err("empty batch".into());
         }
@@ -183,22 +170,57 @@ impl BinaryFrameCodec {
         self.tx.extend(crc32(&self.tx).to_be_bytes());
         let result = out.write_all(&self.tx);
         self.rollback();
+        self.poisoned = result.is_err();
         result.map_err(Into::into)
     }
 
     /// Encode a single tick or checkpoint. A checkpoint cancels pending ticks.
     pub fn encode_into(&mut self, frame: &FrameV4, out: &mut impl Write) -> Result<()> {
+        self.ready()?;
         if matches!(frame, FrameV4::Checkpoint(_)) {
             self.rollback();
         } else if !self.tx.is_empty() {
             return Err("batch pending".into());
         }
-        self.append(frame, false).inspect_err(|_| self.rollback())?;
+        if self.extensions && is_extension(frame) {
+            let bytes = frame.encode()?;
+            self.tx.extend(MAGIC_VERSION);
+            self.tx.push(EXTENSION);
+            self.tx.resize(HEADER, 0);
+            self.tx.extend(bytes);
+        } else {
+            self.append(frame, false).inspect_err(|_| self.rollback())?;
+        }
         self.flush_batch(out)
+    }
+
+    // A synchronous runner must answer exactly the batch just received.
+    pub(crate) fn send(&mut self, frame: &FrameV4, out: &mut impl Write) -> Result<()> {
+        if matches!(
+            (frame, self.cursor),
+            (FrameV4::Drive { .. }, Some((BatchSense, _)))
+        ) {
+            self.push(frame)?;
+            if self.pending().is_some() {
+                return Ok(());
+            }
+            self.flush_batch(out)?;
+            self.cursor = None;
+        } else {
+            self.encode_into(frame, out)?;
+        }
+        self.flush_writer(out)
+    }
+
+    pub(crate) fn flush_writer(&mut self, out: &mut impl Write) -> Result<()> {
+        self.ready()?;
+        out.flush().inspect_err(|_| self.poison())?;
+        Ok(())
     }
 
     /// Emit 1..=MAX_BATCH strictly increasing ticks of one direction.
     pub fn encode_batch_into(&mut self, frames: &[FrameV4], out: &mut impl Write) -> Result<()> {
+        self.ready()?;
         if !self.tx.is_empty() {
             return Err("batch pending".into());
         }
@@ -208,23 +230,75 @@ impl BinaryFrameCodec {
         self.flush_batch(out)
     }
 
+    fn pending(&self) -> Option<(FrameKind, usize)> {
+        self.cursor.filter(|&(_, idx)| idx < self.ticks.len())
+    }
+
+    // Arm before the first fallible operation. Only a fully validated frame
+    // or EOF between frames can release the stream again.
+    fn begin_read(&mut self) -> Result<()> {
+        self.ready()?;
+        if self.pending().is_some() {
+            return Err("finish reading the current batch with decode_from".into());
+        }
+        self.cursor = None;
+        self.poison();
+        Ok(())
+    }
+
     /// Borrow exactly one complete frame, with no trailing bytes.
     pub fn decode_exact<'a>(&'a mut self, bytes: &'a [u8]) -> Result<BatchTickFrame<'a>> {
-        let (kind, size) = header(bytes)?;
+        self.begin_read()?;
+        let (kind, size) = header(bytes, false)?;
         if bytes.len() != size {
             return Err("incorrect binary frame length".into());
         }
-        self.decode(kind, Some(bytes))
+        self.decode(kind.ticks()?, Some(bytes))
     }
 
-    /// Read exactly one frame from a live pipe, leaving the next header unread.
-    /// EOF, including an empty read, is an error when a frame is expected.
+    /// Borrow one tick envelope. EOF is clean only before the first header byte.
+    pub fn decode_next(&mut self, input: &mut impl Read) -> Result<Option<BatchTickFrame<'_>>> {
+        self.read_wire(input)?
+            .map(|packet| self.decode(packet.ticks()?, None))
+            .transpose()
+    }
+
+    /// Require a tick envelope, including when the peer has closed its pipe.
     pub fn decode_batch_from(&mut self, input: &mut impl Read) -> Result<BatchTickFrame<'_>> {
-        input.read_exact(&mut self.rx[..HEADER])?;
-        let (kind, size) = header(&self.rx)?;
-        self.rx.resize(size, 0);
-        input.read_exact(&mut self.rx[HEADER..])?;
-        self.decode(kind, None)
+        self.decode_next(input)?
+            .ok_or_else(|| "expected binary frame".into())
+    }
+
+    /// Deliver one owned frame at a time from fully validated batches.
+    pub fn decode_from(&mut self, input: &mut impl Read) -> Result<Option<FrameV4>> {
+        self.ready()?;
+        let (kind, idx) = if let Some(pending) = self.pending() {
+            pending
+        } else {
+            match self.read_wire(input)? {
+                None => return Ok(None),
+                Some(Packet::Extension) => {
+                    let frame = FrameV4::decode(payload(&self.rx)?)?;
+                    if !is_extension(&frame) {
+                        return Err("unexpected tick in binary extension".into());
+                    }
+                    self.poisoned = false;
+                    return Ok(Some(frame));
+                }
+                Some(Packet::Ticks(kind)) => {
+                    self.decode(kind, None)?;
+                    (kind, 0)
+                }
+            }
+        };
+        self.cursor = Some((kind, idx + 1));
+        let view = BatchTickFrame {
+            kind,
+            data: &self.rx[HEADER..],
+            ticks: &self.ticks[idx..=idx],
+        };
+        let frame = view.frames().next();
+        Ok(frame)
     }
 
     fn decode<'a>(
@@ -232,13 +306,8 @@ impl BinaryFrameCodec {
         kind: FrameKind,
         external: Option<&'a [u8]>,
     ) -> Result<BatchTickFrame<'a>> {
-        let wire = external.unwrap_or(&self.rx);
-        let (body, crc) = wire.split_at(wire.len() - 4);
-        if crc32(body).to_be_bytes() != crc {
-            return Err("binary CRC mismatch".into());
-        }
+        let data = payload(external.unwrap_or(&self.rx))?;
         self.ticks.clear();
-        let data = &body[HEADER..];
         let len = data.len();
         let mut src = data;
         let count = match kind {
@@ -271,31 +340,13 @@ impl BinaryFrameCodec {
         if kind == Checkpoint {
             self.rollback();
         }
+        self.poisoned = false;
         Ok(BatchTickFrame {
             kind,
             data: &external.unwrap_or(&self.rx)[HEADER..HEADER + len],
             ticks: &self.ticks,
         })
     }
-}
-
-fn header(bytes: &[u8]) -> Result<(FrameKind, usize)> {
-    if bytes.len() < HEADER || &bytes[..5] != MAGIC_VERSION {
-        return Err("invalid binary magic or version".into());
-    }
-    let kind = match bytes[5] {
-        1 => SingleSense,
-        2 => SingleDrive,
-        3 => BatchSense,
-        4 => BatchDrive,
-        5 => Checkpoint,
-        _ => return Err("unknown binary frame kind".into()),
-    };
-    let len = u32::from_be_bytes(bytes[6..HEADER].try_into()?) as usize;
-    if len > MAX_BINARY {
-        return Err("oversize binary payload".into());
-    }
-    Ok((kind, HEADER + len + 4))
 }
 
 /// Fully validated view of one frame. Borrowed values stay valid until the
@@ -339,110 +390,5 @@ impl<'a> BatchTickFrame<'a> {
                 drive: drive.owned(),
             }),
         })
-    }
-}
-
-/// Logic words are big-endian and ordered least significant word first.
-#[derive(Clone, Copy, Debug)]
-pub enum ValueRef<'a> {
-    Logic {
-        width: u32,
-        aval: &'a [[u8; 8]],
-        bval: &'a [[u8; 8]],
-    },
-    Real(f64),
-    Norton(NortonNet),
-}
-
-#[derive(Clone)]
-pub struct Values<'a>(&'a [u8]);
-
-impl<'a> Iterator for Values<'a> {
-    type Item = ValueRef<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        (!self.0.is_empty()).then(|| value(&mut self.0).expect("validated value"))
-    }
-}
-
-impl Values<'_> {
-    fn owned(self) -> Vec<PortValue> {
-        let words = |plane: &[[u8; 8]]| plane.iter().copied().map(u64::from_be_bytes).collect();
-        self.map(|v| match v {
-            ValueRef::Logic { width, aval, bval } => PortValue::Logic(
-                LogicVector::new(width, words(aval), words(bval)).expect("validated logic"),
-            ),
-            ValueRef::Real(x) => PortValue::Real(x),
-            ValueRef::Norton(n) => PortValue::Norton(n),
-        })
-        .collect()
-    }
-}
-
-fn take<const N: usize>(src: &mut &[u8]) -> Result<[u8; N]> {
-    let (field, rest) = src.split_first_chunk().ok_or("short binary field")?;
-    *src = rest;
-    Ok(*field)
-}
-
-fn list(src: &mut &[u8], len: usize) -> Result<Range<usize>> {
-    let mut count = take::<1>(src)?[0] as u32;
-    if count == 255 {
-        let [a, b, c] = take(src)?;
-        count = u32::from_be_bytes([0, a, b, c]);
-        if count < 255 {
-            return Err("noncanonical list length".into());
-        }
-    }
-    let start = len - src.len();
-    for _ in 0..count {
-        value(src)?;
-    }
-    Ok(start..len - src.len())
-}
-
-fn value<'a>(src: &mut &'a [u8]) -> Result<ValueRef<'a>> {
-    match take::<1>(src)?[0] {
-        b'L' => {
-            let width = u32::from_be_bytes(take(src)?);
-            let words = width.div_ceil(64) as usize;
-            if words == 0 {
-                return Err("invalid logic width".into());
-            }
-            let planes = src.split_off(..16 * words).ok_or("short planes")?;
-            let (aval, bval) = planes.as_chunks::<8>().0.split_at(words);
-            let high = |p: &[[u8; 8]]| u64::from_be_bytes(p[words - 1]);
-            let used = width % 64;
-            if used != 0 && (high(aval) | high(bval)) >> used != 0 {
-                return Err("nonzero logic padding".into());
-            }
-            Ok(ValueRef::Logic { width, aval, bval })
-        }
-        b'R' => {
-            let x = f64::from_be_bytes(take(src)?);
-            if !x.is_finite() {
-                return Err("nonfinite real".into());
-            }
-            Ok(ValueRef::Real(x))
-        }
-        b'N' => {
-            let mut read = || -> Result<f64> { Ok(f64::from_be_bytes(take(src)?)) };
-            let n = NortonNet {
-                up: read()?,
-                down: read()?,
-                g_eq: read()?,
-                i_eq: read()?,
-                cap: read()?,
-            };
-            if [n.up, n.down, n.g_eq, n.cap]
-                .iter()
-                .any(|&x| !x.is_finite() || x < 0.)
-                || !n.i_eq.is_finite()
-            {
-                return Err("invalid Norton net".into());
-            }
-            Ok(ValueRef::Norton(n))
-        }
-        _ => Err("unknown binary value tag".into()),
     }
 }

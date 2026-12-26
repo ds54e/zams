@@ -1,7 +1,7 @@
-use crate::Direction;
-use crate::{identifier, standalone, Machine, Result};
+use crate::{identifier, standalone, Direction, Machine, Result, WireFormat};
 #[derive(Default, PartialEq)]
 pub(super) struct Bridge {
+    pub(super) wire_format: Option<WireFormat>,
     pub(super) inputs: Vec<String>,
     pub(super) outputs: Vec<String>,
     pub(super) split: bool,
@@ -31,6 +31,7 @@ pub(super) const HELP: &str =
   --lang sv|veryl|mixed   Select source language (backend dependent)
   --sv-source FILE  Add an SV source in mixed mode
   --engine interp|jit|auto   Select execution engine
+  --wire-format hex|binary-batch   V4 stdio frames after the handshake (default hex)
   --no-a2d          Disable inputs
   --no-d2a          Disable outputs
   --quantum-fs N    Tick size (default 1000)
@@ -170,6 +171,13 @@ pub(super) fn parse(args: &[OsString]) -> Result<(Design, &str, Bridge)> {
             "--snapshot" => snapshot = true,
             "--top" => top = Some(next()?.to_owned()),
             "--sv-source" => sv_sources.push(PathBuf::from(next()?)),
+            "--wire-format" => {
+                bridge.wire_format = Some(match next()? {
+                    "hex" => WireFormat::Hex,
+                    "binary-batch" => WireFormat::BinaryBatch,
+                    _ => return Err("expected --wire-format hex|binary-batch".into()),
+                });
+            }
             "--engine" => {
                 engine = match next()? {
                     "interp" => Engine::Interp,
@@ -288,7 +296,10 @@ pub fn run_stdio<B: crate::TypedBackend>(load: impl Fn(&Design) -> Result<B>) ->
             return Ok(());
         }
     }
-    let (design, mode, mut bridge) = parse(&rest)?;
+    let (design, mode, bridge) = parse(&rest)?;
+    if mode != "--stdio" && bridge.wire_format.is_some() {
+        return Err("--wire-format requires --stdio".into());
+    }
     if mode != "--stdio" && bridge != Bridge::default() {
         return Err("bindings require --stdio".into());
     }
@@ -317,38 +328,11 @@ pub fn run_stdio<B: crate::TypedBackend>(load: impl Fn(&Design) -> Result<B>) ->
             &mut io::stdout().lock(),
         );
     }
-    let inputs = std::mem::take(&mut bridge.inputs);
-    let outputs = std::mem::take(&mut bridge.outputs);
-    let split = std::mem::take(&mut bridge.split);
-    let no_inputs = std::mem::take(&mut bridge.no_inputs);
-    let no_outputs = std::mem::take(&mut bridge.no_outputs);
-    if no_inputs && !inputs.is_empty() {
-        return Err("conflicting --no-a2d and --a2d options".into());
-    }
-    if no_outputs && !outputs.is_empty() {
-        return Err("conflicting --no-d2a and --d2a options".into());
-    }
-    let input_specs = if no_inputs {
-        Some(&[][..])
-    } else if inputs.is_empty() {
-        None
-    } else {
-        Some(inputs.as_slice())
-    };
-    let output_specs = if no_outputs {
-        Some(&[][..])
-    } else if outputs.is_empty() {
-        None
-    } else {
-        Some(outputs.as_slice())
-    };
     crate::typed::run(
         backend,
         quantum,
-        input_specs,
-        output_specs,
-        split,
-        bridge.multi_island,
+        bridge,
         (&design.observe, design.snapshot, || load(&design)),
+        (io::stdin().lock(), io::stdout().lock()),
     )
 }

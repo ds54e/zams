@@ -1,7 +1,9 @@
 //! V4 transport. The layout is authenticated before the first public Sense.
 use crate::{
     portable_sha::{hex, sha256_bytes},
-    wire, FrameV4, ProtocolCapabilities, Result,
+    wire,
+    wire_v4_batch::BinaryFrameCodec,
+    FrameV4, ProtocolCapabilities, Result,
 };
 use std::io::{BufRead, Write};
 pub fn digest(offer: &str) -> String {
@@ -49,14 +51,38 @@ fn capabilities(offer: &str) -> Result<ProtocolCapabilities> {
     })
 }
 
+/// Both endpoints select the data format before the unchanged ASCII handshake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WireFormat {
+    #[default]
+    Hex,
+    BinaryBatch,
+}
+
+impl WireFormat {
+    fn codec(self, caps: ProtocolCapabilities) -> Option<BinaryFrameCodec> {
+        (self == Self::BinaryBatch).then(|| BinaryFrameCodec::for_bridge(caps))
+    }
+}
+
 pub struct BridgeV4<R, W> {
     input: R,
     output: W,
     capabilities: ProtocolCapabilities,
+    binary: Option<BinaryFrameCodec>,
 }
 
 impl<R: BufRead, W: Write> BridgeV4<R, W> {
-    pub fn accept(mut input: R, mut output: W, offer: &str) -> Result<Self> {
+    pub fn accept(input: R, output: W, offer: &str) -> Result<Self> {
+        Self::accept_with_format(input, output, offer, WireFormat::Hex)
+    }
+
+    pub fn accept_with_format(
+        mut input: R,
+        mut output: W,
+        offer: &str,
+        format: WireFormat,
+    ) -> Result<Self> {
         let capabilities = capabilities(offer)?;
         writeln!(output, "{offer}")?;
         output.flush()?;
@@ -72,9 +98,20 @@ impl<R: BufRead, W: Write> BridgeV4<R, W> {
             input,
             output,
             capabilities,
+            binary: format.codec(capabilities),
         })
     }
-    pub fn connect(mut input: R, mut output: W, expected: &str) -> Result<Self> {
+
+    pub fn connect(input: R, output: W, expected: &str) -> Result<Self> {
+        Self::connect_with_format(input, output, expected, WireFormat::Hex)
+    }
+
+    pub fn connect_with_format(
+        mut input: R,
+        mut output: W,
+        expected: &str,
+        format: WireFormat,
+    ) -> Result<Self> {
         let capabilities = capabilities(expected)?;
         if wire::line(&mut input, expected.len(), &mut Vec::new())? != Some(expected) {
             return Err("V4 layout mismatch".into());
@@ -89,6 +126,7 @@ impl<R: BufRead, W: Write> BridgeV4<R, W> {
             input,
             output,
             capabilities,
+            binary: format.codec(capabilities),
         })
     }
     pub fn capabilities(&self) -> ProtocolCapabilities {
@@ -104,13 +142,33 @@ impl<R: BufRead, W: Write> BridgeV4<R, W> {
 
     pub fn send(&mut self, frame: &FrameV4) -> Result<()> {
         self.check(frame)?;
-        frame.write_line(&mut self.output)
+        match &mut self.binary {
+            Some(codec) => codec.send(frame, &mut self.output),
+            None => frame.write_line(&mut self.output),
+        }
+    }
+
+    /// Send one binary batch. Read its replies with one receive call per tick.
+    pub fn send_batch(&mut self, frames: &[FrameV4]) -> Result<()> {
+        for frame in frames {
+            self.check(frame)?;
+        }
+        let codec = self.binary.as_mut().ok_or("batches require binary-batch")?;
+        codec.encode_batch_into(frames, &mut self.output)?;
+        codec.flush_writer(&mut self.output)
     }
 
     pub fn receive(&mut self) -> Result<Option<FrameV4>> {
-        let frame = FrameV4::read_line(&mut self.input)?;
+        let frame = match &mut self.binary {
+            Some(codec) => codec.decode_from(&mut self.input)?,
+            None => FrameV4::read_line(&mut self.input)?,
+        };
         if let Some(frame) = &frame {
-            self.check(frame)?;
+            self.check(frame).inspect_err(|_| {
+                if let Some(codec) = &mut self.binary {
+                    codec.poison();
+                }
+            })?;
         }
         Ok(frame)
     }

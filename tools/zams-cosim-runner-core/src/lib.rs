@@ -25,7 +25,7 @@ pub mod wire_v4_batch;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-pub use bridge::{digest, BridgeV4};
+pub use bridge::{digest, BridgeV4, WireFormat};
 pub use cli::{run_stdio, Design, Engine, Language, PROTOCOL};
 #[cfg(test)]
 use event_fixture::run;

@@ -165,6 +165,7 @@ fn reject(bytes: &[u8]) {
         codec.decode_exact(bytes).is_err(),
         "slice accepted {bytes:?}"
     );
+    codec.reset();
     assert!(
         codec.decode_batch_from(&mut &*bytes).is_err(),
         "stream accepted {bytes:?}"
@@ -381,17 +382,21 @@ fn rollback_and_checkpoint_never_leak_speculative_ticks() -> Result<()> {
 
 #[test]
 fn pipe_handles_short_reads_and_stops_at_each_frame_boundary() -> Result<()> {
-    struct ShortReads<'a>(&'a [u8]);
+    struct ShortReads<'a>(&'a [u8], bool);
     impl Read for ShortReads<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.1) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let n = 3.min(buf.len());
             self.0.read(&mut buf[..n])
         }
     }
     let bytes = [single(&sense(7)), batch(&[drive(7), drive(8)]), vec![0x42]].concat();
-    let mut input = ShortReads(&bytes);
+    let mut input = ShortReads(&bytes, true);
     let mut codec = BinaryFrameCodec::default();
     assert!(codec.decode_exact(&bytes).is_err());
+    codec.reset();
     let first = codec.decode_batch_from(&mut input)?;
     assert!(first.frames().eq([sense(7)]));
     let second = codec.decode_batch_from(&mut input)?;
@@ -590,6 +595,97 @@ fn sar_20_000_ticks_report_throughput_and_require_half_the_bytes() -> Result<()>
         if !matches!(mode, Mode::Hex) {
             assert!(bytes * 2 <= baseline.0);
         }
+    }
+    Ok(())
+}
+
+fn require_reset(codec: &mut BinaryFrameCodec) -> Result<()> {
+    assert!(codec.is_poisoned());
+    let good = single(&sense(7));
+    let mut input = good.as_slice();
+    let mut output = vec![];
+    // Neither a checkpoint nor a rollback is a stream reset.
+    assert!(codec.flush_batch(&mut output).is_err());
+    codec.rollback();
+    assert!(codec.encode_into(&checkpoint(), &mut output).is_err());
+    assert!(codec.encode_batch_into(&[sense(8)], &mut output).is_err());
+    assert!(codec
+        .push(&sense(9))
+        .unwrap_err()
+        .to_string()
+        .contains("poisoned"));
+    assert!(codec.decode_next(&mut input).is_err());
+    assert!(codec.decode_from(&mut input).is_err());
+    assert!(codec.decode_batch_from(&mut input).is_err());
+    assert!(codec.decode_exact(&good).is_err());
+    assert_eq!(input, good);
+    assert!(output.is_empty());
+
+    codec.reset();
+    assert!(!codec.is_poisoned());
+    assert_eq!(codec.decode_from(&mut good.as_slice())?, Some(sense(7)));
+    codec.encode_into(&sense(7), &mut output)?;
+    assert_eq!(output, good);
+    Ok(())
+}
+
+#[test]
+fn corrupt_frame_and_partial_write_poison_both_directions() -> Result<()> {
+    let mut codec = BinaryFrameCodec::default();
+    let mut bad = batch(&[sense(1), sense(3)]);
+    *bad.last_mut().unwrap() ^= 1;
+    let good = single(&sense(4));
+    let wire = [bad.as_slice(), &good].concat();
+    let mut input = wire.as_slice();
+    codec.push(&drive(42))?;
+    assert!(codec.decode_from(&mut input).is_err());
+    assert!(codec.decode_from(&mut input).is_err());
+    assert_eq!(input, good);
+    require_reset(&mut codec)?;
+
+    assert!(codec
+        .decode_exact(&malformed(SingleDrive, &[0; 8]))
+        .is_err());
+    require_reset(&mut codec)?;
+    for batch in [false, true] {
+        let mut prefix = [0; 6];
+        let mut writer = &mut prefix[..];
+        let failed = if batch {
+            codec.encode_batch_into(&[sense(1), sense(2)], &mut writer)
+        } else {
+            codec.encode_into(&sense(1), &mut writer)
+        };
+        assert!(failed.is_err());
+        assert_eq!(&prefix[..4], b"ZCV4");
+        require_reset(&mut codec)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn clean_eof_is_only_between_complete_envelopes() -> Result<()> {
+    let mut codec = BinaryFrameCodec::default();
+    let bytes = batch(&[sense(2), sense(7)]);
+    let mut input = bytes.as_slice();
+    assert!(codec.decode_next(&mut io::empty())?.is_none());
+    assert_eq!(codec.decode_from(&mut input)?, Some(sense(2)));
+    assert!(input.is_empty());
+    assert_eq!(codec.decode_from(&mut input)?, Some(sense(7)));
+    assert_eq!(codec.decode_from(&mut input)?, None);
+    assert!(codec.decode_next(&mut input)?.is_none());
+    assert!(codec
+        .decode_next(&mut bytes.as_slice())?
+        .unwrap()
+        .frames()
+        .eq([sense(2), sense(7)]));
+
+    for cut in 1..bytes.len() {
+        assert!(codec.decode_next(&mut &bytes[..cut]).is_err());
+        assert!(codec.decode_from(&mut bytes.as_slice()).is_err());
+        codec.reset();
+        assert!(codec.decode_from(&mut &bytes[..cut]).is_err());
+        assert!(codec.decode_next(&mut bytes.as_slice()).is_err());
+        codec.reset();
     }
     Ok(())
 }
