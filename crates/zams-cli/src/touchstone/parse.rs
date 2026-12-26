@@ -32,11 +32,17 @@ struct Header {
 fn number(field: &str) -> Result<f64> {
     let n: f64 = field
         .parse()
-        .map_err(|_| format!("invalid number {field:?}"))?;
+        .map_err(|_| format!("invalid number {:?}", preview(field)))?;
     if !n.is_finite() {
-        return Err(format!("non-finite value {field}").into());
+        return Err(format!("non-finite value {}", preview(field)).into());
     }
     Ok(n)
+}
+
+// A malformed token can occupy nearly the entire file. Don't duplicate it
+// in diagnostics, especially when quoting control characters.
+fn preview(field: &str) -> &str {
+    &field[..field.floor_char_boundary(80)]
 }
 
 fn resistance(field: &str) -> Result<f64> {
@@ -68,6 +74,9 @@ impl Header {
             .peekable();
         let mut seen = HashSet::new();
         while let Some(field) = fields.next() {
+            if field.len() > 3 {
+                return Err(format!("unsupported Touchstone option {}", preview(field)).into());
+            }
             let option = field.to_ascii_uppercase();
             let category = match option.as_str() {
                 "HZ" | "KHZ" | "MHZ" | "GHZ" => {
@@ -96,10 +105,10 @@ impl Header {
                     header.references.fill(first);
                     let mut count = 1;
                     while !v2 && fields.peek().is_some_and(|s| s.parse::<f64>().is_ok()) {
-                        let r = resistance(fields.next().unwrap())?;
-                        if count < n {
-                            header.references[count] = r;
+                        if count == n {
+                            return Err("expected one reference resistance per port".into());
                         }
+                        header.references[count] = resistance(fields.next().unwrap())?;
                         count += 1;
                     }
                     if count > 1 && fields.peek().is_some() {
@@ -125,6 +134,7 @@ impl Header {
 // Count full complex matrices even when only one triangle is stored.
 const MAX_MATRIX_ELEMENTS: usize = 16_000_000;
 const ELEMENT_LIMIT: &str = "Touchstone input exceeds 16,000,000 decoded complex entries";
+const COUNT_MISMATCH: &str = "Touchstone frequency count does not match data";
 
 fn matrix_elements(records: usize, cells: usize) -> Result<usize> {
     records
@@ -167,11 +177,10 @@ impl Decoder {
         }
         let width = 1 + 2 * coords.len();
         // At least one digit and one separator per field (the header covers
-        // a missing final newline). Counts can only lower this initial limit.
+        // a missing final newline). Comments can inflate this estimate, so
+        // reserve at most 1 MiB of complex samples before seeing any data.
         let min_rec = width.checked_mul(2).ok_or("record size overflow")?;
-        let limit = (text.len() / min_rec)
-            .min(16_384)
-            .min(MAX_MATRIX_ELEMENTS / cells);
+        let limit = (text.len() / min_rec).min(16_384).min(65_536 / cells);
         let records = header.frequencies.map_or(limit, |count| count.min(limit));
         let values = matrix_elements(records, cells)?;
         let conversion = Conversion::new(&header, cells);
@@ -189,11 +198,28 @@ impl Decoder {
         })
     }
 
+    fn push(&mut self, field: &str) -> Result<()> {
+        let value = number(field)?;
+        // Preserve signed zero, but never silently turn a nonzero frequency
+        // (including a negative one) into a DC sample on conversion to f64.
+        if self.fields.is_empty()
+            && value == 0.
+            && field
+                .bytes()
+                .take_while(|b| !matches!(b, b'e' | b'E'))
+                .any(|b| matches!(b, b'1'..=b'9'))
+        {
+            return Err("Touchstone frequency underflow".into());
+        }
+        self.fields.push(value);
+        Ok(())
+    }
+
     fn line(&mut self, s: &str) -> Result<()> {
-        let mut values = s.split_whitespace().map(number).peekable();
+        let mut values = s.split_whitespace().peekable();
         if self.noise {
             for value in values {
-                self.fields.push(value?);
+                self.push(value)?;
                 if self.fields.len() > 5 {
                     return Err("invalid noise record".into());
                 }
@@ -203,7 +229,7 @@ impl Decoder {
 
         let at_boundary = self.fields.is_empty();
         while let Some(value) = values.next() {
-            self.fields.push(value?);
+            self.push(value)?;
             if self.fields.len() != self.width {
                 continue;
             }
@@ -216,7 +242,7 @@ impl Decoder {
             if let Err(error) = result {
                 // A malformed number anywhere on this line takes precedence.
                 for remaining in values {
-                    remaining?;
+                    number(remaining)?;
                 }
                 return Err(error);
             }
@@ -249,6 +275,17 @@ impl Decoder {
                 "expected finite, strictly increasing, nonnegative noise frequencies".into(),
             );
         }
+        if self.last_noise_hz.is_none() && self.hz.last().is_none_or(|&last| hz > last) {
+            return Err("first noise frequency exceeds the network sweep".into());
+        }
+        // The reflection coefficient is always magnitude/phase, even for
+        // RI or DB network data. The last field is effective resistance.
+        if self.fields[2] < 0. || self.fields[4] < 0. {
+            return Err("negative noise reflection magnitude or noise resistance".into());
+        }
+        if self.header.noise_frequencies == Some(self.noise_rows) {
+            return Err(COUNT_MISMATCH.into());
+        }
         self.last_noise_hz = Some(hz);
         self.noise_rows += 1;
         self.fields.clear();
@@ -256,6 +293,9 @@ impl Decoder {
     }
 
     fn record(&mut self) -> Result<()> {
+        if self.header.frequencies == Some(self.hz.len()) {
+            return Err(COUNT_MISMATCH.into());
+        }
         let hz = self.fields[0] * self.header.unit;
         if !hz.is_finite() || hz < 0. || self.hz.last().is_some_and(|&prev| hz <= prev) {
             return Err("expected finite, strictly increasing, nonnegative frequencies".into());
@@ -265,10 +305,11 @@ impl Decoder {
         let end = matrix_elements(self.hz.len() + 1, n * n)?;
         // Vec's geometric growth could otherwise reserve beyond the cap.
         let capacity = self.scattering.capacity();
-        if end > capacity && capacity > MAX_MATRIX_ELEMENTS / 2 {
-            self.scattering
-                .try_reserve_exact(MAX_MATRIX_ELEMENTS - start)?;
+        if end > capacity {
+            let next = (capacity * 2).max(end).min(MAX_MATRIX_ELEMENTS);
+            self.scattering.try_reserve_exact(next - start)?;
         }
+        self.hz.try_reserve(1)?;
         self.scattering.resize(end, Z::default());
         let matrix = &mut self.scattering[start..];
         for (&(i, j), &[a, b]) in self.coords.iter().zip(self.fields[1..].as_chunks::<2>().0) {
@@ -379,6 +420,9 @@ fn keyword(line: &str) -> Result<(&str, &str)> {
         .strip_prefix('[')
         .and_then(|l| l.split_once(']'))
         .ok_or("expected a Touchstone [keyword]")?;
+    if key.len() > "Number of Noise Frequencies".len() {
+        return Err(format!("unsupported Touchstone keyword [{}]", preview(key)).into());
+    }
     if !args.is_empty() && !args.starts_with([' ', '\t']) {
         return Err(format!("expected whitespace after [{key}]").into());
     }
@@ -441,7 +485,8 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples<'_>> {
     let mut header = Header::options(options, n, v2)?;
     // Only the first option line applies, including across keyword and
     // record continuations. Keep the original line numbers for diagnostics.
-    let mut lines = lines.filter(|(_, s)| !s.starts_with('#'));
+    let mut raw = lines;
+    let mut lines = raw.by_ref().filter(|(_, s)| !s.starts_with('#'));
     if v2 {
         let (_, ports) = lines.next().ok_or("missing [Number of Ports]")?;
         let (key, value) = keyword(ports)?;
@@ -515,6 +560,9 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples<'_>> {
         let count = header
             .frequencies
             .ok_or("missing [Number of Frequencies]")?;
+        if count == 0 || header.noise_frequencies == Some(0) {
+            return Err(COUNT_MISMATCH.into());
+        }
         if count > MAX_MATRIX_ELEMENTS / (n * n) {
             return Err(ELEMENT_LIMIT.into());
         }
@@ -526,12 +574,9 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples<'_>> {
     let mut decoder = Decoder::new(header, text)?;
     let mut ended = false;
     for (line, s) in lines {
-        if ended {
-            return Err(format!("line {line}: data after [End]").into());
-        }
         if v2 && s.eq_ignore_ascii_case("[End]") {
             ended = true;
-            continue;
+            break;
         }
         if v2
             && n == 2
@@ -539,10 +584,20 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples<'_>> {
             && s.eq_ignore_ascii_case("[Noise Data]")
             && decoder.fields.is_empty()
         {
+            if decoder.header.noise_frequencies.is_none()
+                || decoder.header.frequencies != Some(decoder.hz.len())
+            {
+                return Err(COUNT_MISMATCH.into());
+            }
             decoder.noise = true;
             continue;
         }
         decoder.line(s).map_err(|e| format!("line {line}: {e}"))?;
+    }
+    // The option-line exception ends with the file. Only blank lines and
+    // comments may follow [End].
+    if let Some((line, _)) = raw.next() {
+        return Err(format!("line {line}: data after [End]").into());
     }
     if !decoder.fields.is_empty() || decoder.hz.is_empty() {
         return Err("incomplete or missing network data".into());
@@ -551,11 +606,9 @@ pub(super) fn read(text: &str, n: usize) -> Result<Samples<'_>> {
         .header
         .frequencies
         .is_some_and(|count| count != decoder.hz.len())
-        || (v2
-            && (decoder.noise.then_some(decoder.noise_rows) != decoder.header.noise_frequencies
-                || decoder.header.noise_frequencies == Some(0)))
+        || (v2 && decoder.noise.then_some(decoder.noise_rows) != decoder.header.noise_frequencies)
     {
-        return Err("Touchstone frequency count does not match data".into());
+        return Err(COUNT_MISMATCH.into());
     }
     if v2 && !ended {
         return Err("missing [End]".into());
