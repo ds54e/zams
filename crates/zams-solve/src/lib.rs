@@ -62,6 +62,7 @@ pub mod fra;
 pub mod power_fsm;
 pub mod profiling;
 pub mod prove;
+pub mod rosenbrock_w;
 pub mod sar_zoom;
 mod soa;
 mod solve_env;
