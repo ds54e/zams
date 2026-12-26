@@ -20,6 +20,7 @@ pub use zams_osdi::ParamScope;
 mod cell;
 mod crossing;
 pub mod danskin_mpp;
+pub mod dwr_estimator;
 mod heatmap;
 mod noise;
 pub use noise::{NoiseOptions, TransientNoise};
