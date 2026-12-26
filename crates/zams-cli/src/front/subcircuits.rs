@@ -32,6 +32,7 @@ pub(super) fn cycle<'a>(path: impl Iterator<Item = &'a str>, target: &'a str) ->
 #[derive(Default)]
 struct Cell<'a> {
     opening: Option<&'a SpiceLine>,
+    ports: OnceCell<Option<usize>>,
     parent: Option<usize>,
     children: HashMap<Cow<'a, str>, usize>,
     calls: Vec<&'a SpiceLine>,
@@ -44,6 +45,15 @@ struct Cell<'a> {
 }
 
 impl Cell<'_> {
+    // Parse a reachable header once, even for an array of identical calls.
+    // Leave malformed declarations to the reader that owns the header.
+    fn port_count(&self) -> Option<usize> {
+        *self.ports.get_or_init(|| {
+            let (_, ports, _) = subckt_header(split(&self.opening?.text).1).ok()?;
+            Some(ports.len())
+        })
+    }
+
     // Add one call to a finished cell, reporting the call that passes the limit.
     fn count_call(&mut self, call: usize, depth: usize, below: usize) -> Option<String> {
         self.depth = self.depth.max(depth + 1);
@@ -310,15 +320,17 @@ pub(super) fn check_calls(lines: &[SpiceLine]) -> Result<()> {
             .pop()
             .ok_or_else(|| error("missing subcircuit name".into()))?;
         let find = |name: &str| resolve_master(&cells, *scope, name);
-        let child = find(&sub).ok_or_else(|| {
-            error(unknown(&sub, &pos, |name| {
-                let header = cells[find(name)?].opening?;
-                Some(subckt_header(split(&header.text).1).ok()?.1.len())
-            }))
-        })?;
+        let child = find(&sub)
+            .ok_or_else(|| error(unknown(&sub, &pos, |name| cells[find(name)?].port_count())))?;
         if let Some(start) = cells[child].active {
             let names = path[start..].iter().map(|(_, name, _)| name.as_ref());
             return Err(error(cycle(names, &sub)).into());
+        }
+        // A bad binding cannot establish a scope for descendant calls.
+        // Leave the mismatch itself to instance binding, which also owns
+        // the source location for extracted pins and included calls.
+        if cells[child].port_count().is_some_and(|n| n != pos.len()) {
+            continue;
         }
         let parent = *scope;
         if path.len() + cells[child].depth > MAX_INSTANCE_DEPTH && too_deep.is_none() {

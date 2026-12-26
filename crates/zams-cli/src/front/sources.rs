@@ -3,7 +3,8 @@ use super::{comma_fields, located_at, split, Block, DrawKey, Env, Expr, Result, 
 use std::collections::BTreeMap;
 use zams_solve::{AnalyticWaveform, SpiceDeck};
 
-const CHECKED_WAVES: &[&str] = &["pulse", "sin", "exp", "sffm"];
+// Inline PWL pairs and timing options are checked by the native reader.
+const CHECKED_WAVES: &[&str] = &["pulse", "sin", "exp", "sffm", "am"];
 
 // A waveform keyword is literal even when its arguments depend on the
 // instance. Accept false positives (e.g. a node named SIN) and leave all
@@ -17,9 +18,10 @@ pub(super) fn may_need_waveform_check(cmd: &str, args: &str) -> bool {
 }
 
 pub(super) fn is_waveform(keyword: &str) -> bool {
-    ["pulse", "sin", "pwl", "exp", "am", "sffm"]
-        .iter()
-        .any(|k| keyword.eq_ignore_ascii_case(k))
+    keyword.eq_ignore_ascii_case("pwl")
+        || CHECKED_WAVES
+            .iter()
+            .any(|k| keyword.eq_ignore_ascii_case(k))
 }
 
 // Check the selected waveform after parameter binding and current scaling.
@@ -56,8 +58,12 @@ fn check_waveform(wave: &str, params: &[String], step: f64, stop: f64) -> Result
         .enumerate()
         .map(|(i, s)| crate::expr::scalar(s).map_err(|e| format!("parameter {} ({s}): {e}", i + 1)))
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    check_values(wave, &values, step, stop)
+}
+
+fn check_values(wave: &str, values: &[f64], step: f64, stop: f64) -> Result<()> {
     if wave == "pulse" {
-        zams_solve::PulseWaveform::from_spice(&values, step, stop)?;
+        zams_solve::PulseWaveform::from_spice(values, step, stop)?;
     } else {
         if wave == "exp" {
             if values.get(3).is_some_and(|&t| t < 0.) {
@@ -67,7 +73,85 @@ fn check_waveform(wave: &str, params: &[String], step: f64, stop: f64) -> Result
                 return Err("fall time constant (TAU2) must be nonnegative".into());
             }
         }
-        AnalyticWaveform::parse(wave, &values, step, stop)?;
+        AnalyticWaveform::parse(wave, values, step, stop)?;
+    }
+    Ok(())
+}
+
+// A DC bias or sweep can replace a waveform before the native reader sees
+// it. Check literal operands here, without binding names outside their scope
+// or drawing random values for an unused clause.
+fn check_discarded_waveform(
+    name: &str,
+    pins: [&str; 2],
+    transient: &[&str],
+    options: &[&str],
+) -> Result<()> {
+    let call = transient.join(" ");
+    let mut fields = super::table_fields(&call)?;
+    fields.retain(|&s| !matches!(s, "(" | ")"));
+    let Some((&wave, params)) = fields.split_first() else {
+        return Ok(());
+    };
+    let wave = wave.to_ascii_lowercase();
+    // Bare words in an ungrouped list can be parameter names (e.g. AM).
+    for (i, pair) in transient.windows(2).enumerate() {
+        if pair[0].ends_with(')') {
+            if positional_waveform(transient, i + 1) {
+                return Err(
+                    format!("invalid independent source {name}: multiple waveforms").into(),
+                );
+            }
+            if pair[1].eq_ignore_ascii_case("dc") {
+                return Err(format!("invalid independent source {name}: duplicate DC bias").into());
+            }
+        }
+    }
+    let (coords, inside) = super::split_assignments(params);
+    let mut values = Vec::with_capacity(coords.len());
+    for field in coords {
+        let Ok(value) = zams_solve::expr::scalar(field) else {
+            return Ok(());
+        };
+        if !value.is_finite() {
+            return Err(format!(
+                "invalid independent source {name}: non-finite {wave} value {field}"
+            )
+            .into());
+        }
+        values.push(value);
+    }
+    if wave == "pwl" || transient.len() > 1 || !inside.is_empty() {
+        // Keep the native knot rounding, repeat matching and TD checks.
+        // For multiple groups, let the same reader distinguish a single
+        // parenthesized operand from an entire list followed by extra fields.
+        let literal = |fields: &[&str]| {
+            fields
+                .chunks(3)
+                .all(|opt| matches!(opt, [_, "=", v] if zams_solve::expr::scalar(v).is_ok()))
+        };
+        if literal(inside) && literal(options) {
+            let mut line = super::SpiceLine {
+                text: format!("{name} {} {call} {}", pins.join(" "), options.join(" ")),
+                source: None,
+            };
+            super::normalize_spice_units(&mut line)?;
+            super::parse_spice_lines(vec![line])?;
+        }
+    }
+    if wave != "pwl" {
+        // TD1=0 defaults to the unbound print step. A positive explicit
+        // TD2 can only constrain that step once a transient is selected.
+        let step = match (wave.as_str(), values.as_slice()) {
+            ("exp", [_, _, 0., _, end, ..]) if *end > 0. => *end,
+            _ => 1e-12,
+        };
+        check_values(&wave, &values, step, 1.).map_err(|e| {
+            format!(
+                "invalid independent source {name} ({}): {e}",
+                wave.to_ascii_uppercase()
+            )
+        })?;
     }
     Ok(())
 }
@@ -126,6 +210,31 @@ fn positional_waveform(fields: &[&str], i: usize) -> bool {
 fn voltage_literal(s: &str) -> Option<&str> {
     s.strip_suffix(['V', 'v'])
         .filter(|v| crate::expr::scalar(v).is_ok())
+}
+
+// Inspect separators before normalizing voltage units. At most two groups
+// enclose a coordinate: the waveform itself and an optional PWL pair.
+fn empty_field(args: &str, depth: usize) -> Result<bool> {
+    if !args.contains(',') {
+        return Ok(false);
+    }
+    let fields = super::scan_fields(args, super::Fields::Assignments)?;
+    if fields.first() == Some(&",")
+        || fields.last() == Some(&",")
+        || fields.windows(2).any(|w| w == [",", ","])
+    {
+        return Ok(true);
+    }
+    if depth > 0 {
+        for field in fields {
+            if let Some(inner) = field.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                if empty_field(inner, depth - 1)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 // In a positional waveform only the levels carry volts. Leave timing,
@@ -235,11 +344,13 @@ impl<'a> Clauses<'a> {
     fn parse(name: &str, args: &'a str) -> Result<Self> {
         let (pins, rhs) = prefix(args)?;
         let mut components = comma_fields(rhs)?;
+        let mut assigned_ac = false;
         for i in (1..components.len()).rev() {
             if components[i] == "="
                 && (components[i - 1].eq_ignore_ascii_case("dc")
                     || components[i - 1].eq_ignore_ascii_case("ac"))
             {
+                assigned_ac |= components[i - 1].eq_ignore_ascii_case("ac");
                 components.remove(i);
             }
         }
@@ -260,6 +371,11 @@ impl<'a> Clauses<'a> {
                 .find(|&j| wave == Some(j) || components[j].eq_ignore_ascii_case("dc"))
                 .unwrap_or(components.len());
             ac.extend(components.drain(i..end));
+            if assigned_ac && ac.len() == 1 {
+                return Err(
+                    format!("invalid independent source {name}: missing AC magnitude").into(),
+                );
+            }
             if let Some(start) = &mut wave {
                 if *start >= end {
                     *start -= end - i;
@@ -280,6 +396,9 @@ impl<'a> Clauses<'a> {
             }
             None => (components, Vec::new()),
         };
+        if !transient.is_empty() && empty_field(rhs, 2)? {
+            return Err(format!("invalid independent source {name}: empty waveform field").into());
+        }
         Ok(Self {
             pins,
             dc,
@@ -672,13 +791,21 @@ impl Sources {
         } else {
             dc
         };
-        if !stepped && has_dc && dc.is_empty() {
+        if has_dc && dc.is_empty() {
             return Err("missing DC source value".into());
+        }
+        if (stepped || sampled)
+            && matches!(dc, [v] if zams_solve::expr::scalar(v).is_ok_and(|x| !x.is_finite()))
+        {
+            return Err(format!("invalid independent source {name}: non-finite DC value").into());
         }
         // A native template can still have symbolic operands. Keep the
         // bias until the reader binds it in each instantiated subcircuit.
         let use_waveform =
             !sampled && (self.use_waveform || (!stepped && !has_dc)) && !transient.is_empty();
+        if !use_waveform && !transient.is_empty() {
+            check_discarded_waveform(name, pins, &transient, &pwl_options)?;
+        }
         let bind_dc = use_waveform
             && !stepped
             && has_dc

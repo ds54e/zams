@@ -58,6 +58,31 @@ fn fold(raw: &str) -> String {
     text
 }
 
+// A deferred body can redefine a bound after the four-field header. That
+// would let an ambiguous declaration exclude itself from selection. Only
+// parse a possible fifth key, since comments and operands can also name bounds.
+fn duplicate_bound(raw: &str) -> bool {
+    let axis = |word: &str| BIN_BOUNDS.iter().position(|k| word.eq_ignore_ascii_case(k));
+    if raw
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| s.len() == 4 && axis(s).is_some())
+        .nth(BIN_BOUNDS.len())
+        .is_none()
+    {
+        return false;
+    }
+    let mut seen = 0u8;
+    let mut duplicate = false;
+    let _ = visit_model_params(model_parts(split(&fold(raw)).1).1, |key, _| {
+        if let Some(i) = axis(key) {
+            duplicate |= seen & (1 << i) != 0;
+            seen |= 1 << i;
+        }
+        Ok(())
+    });
+    duplicate
+}
+
 // Stop at the first parameter after all four bounds. Let the normal model
 // grammar decide whether a candidate is complete (including grouped values).
 fn header(raw: &str, origin: &SourceLine) -> Option<Card> {
@@ -132,7 +157,7 @@ impl Card {
         origin: SourceLine,
     ) -> (SpiceLine, Option<Arc<Self>>) {
         let raw = &source[range.clone()];
-        if let Some(mut card) = header(raw, &origin) {
+        if let Some(mut card) = header(raw, &origin).filter(|_| !duplicate_bound(raw)) {
             // A continuation can separate the function name from '('. Scan
             // the same logical card that selected() will evaluate, without
             // retaining unselected bodies or folding cards with no calls.
@@ -598,6 +623,7 @@ impl Card {
         if !cmd.eq_ignore_ascii_case(".model")
             || base(split(args).0).is_none()
             || split(args).0 != split(split(&line.text).1).0
+            || duplicate_bound(raw)
         {
             return None;
         }
@@ -839,7 +865,7 @@ impl Card {
 }
 
 fn validate_bounds(name: &str, bounds: [f64; 4]) -> Result<()> {
-    if bounds[0] >= bounds[1] || bounds[2] >= bounds[3] {
+    if !bounds.iter().all(|x| x.is_finite()) || bounds[0] >= bounds[1] || bounds[2] >= bounds[3] {
         return Err(format!(
             "invalid bin bounds on model {name}: expected LMIN < LMAX and WMIN < WMAX"
         )
@@ -1064,8 +1090,8 @@ impl Bins {
                 .map(|(_, v)| v.parse::<f64>())
                 .transpose()
         };
-        let l = param("l")?.ok_or_else(|| format!("missing l for bin family {name}"))? * scale;
-        let mut w = param("w")?.ok_or_else(|| format!("missing w for bin family {name}"))?;
+        let drawn_l = param("l")?.ok_or_else(|| format!("missing l for bin family {name}"))?;
+        let drawn_w = param("w")?.ok_or_else(|| format!("missing w for bin family {name}"))?;
         // ngspice INPgetModBin divides before scaling. Leave total W, NF
         // and the independent parallel multiplier M intact for stamping.
         let nf = param("nf")?.unwrap_or(1.);
@@ -1075,10 +1101,31 @@ impl Bins {
             )
             .into());
         }
-        if per_finger && nf != 1. && VisibleFamily::is_bsim4(&families, seed)? {
-            w /= nf;
+        let mut w = drawn_w;
+        let check_fingers = nf != 1. && (per_finger || nf.fract() != 0.);
+        if (check_fingers || drawn_l <= 0. || drawn_w <= 0.)
+            && VisibleFamily::is_bsim4(&families, seed)?
+        {
+            if drawn_l <= 0. || drawn_w <= 0. {
+                return Err(
+                    format!("expected positive L and W for BSIM4 bin family {name}").into(),
+                );
+            }
+            if nf.fract() != 0. {
+                return Err(format!("expected integer nf for {name}, got {nf}").into());
+            }
+            if per_finger {
+                w /= nf;
+            }
         }
+        let l = drawn_l * scale;
         let w = w * scale;
+        // A nonzero dimension must not round into a bin starting at zero.
+        for (axis, drawn, scaled) in [("l", drawn_l, l), ("w", drawn_w, w)] {
+            if !scaled.is_finite() || (drawn != 0. && scaled == 0.) {
+                return Err(format!("invalid scaled {axis}={scaled} for bin family {name}").into());
+            }
+        }
         // The outer edge can depend on the other dimension. Resolve width
         // first so a longer bin ending at this width cannot mask the final
         // length of the bin that starts here.
