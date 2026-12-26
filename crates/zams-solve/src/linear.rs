@@ -6409,11 +6409,7 @@ mod precision_tests {
         let (steps, tail) = trace.as_chunks::<2>();
         assert!(tail.is_empty());
         assert_eq!(steps.len(), 48);
-        let accepted = steps
-            .iter()
-            .filter(|pair| pair.iter().all(|d| matches!(d, Ir | GmresIr)))
-            .count();
-        assert!(100 * accepted >= 85 * steps.len());
+        assert!(trace.iter().all(|d| matches!(d, Ir | GmresIr)));
         for i in 0..2 {
             let count = |decision| steps.iter().filter(|pair| pair[i] == decision).count();
             eprintln!(
