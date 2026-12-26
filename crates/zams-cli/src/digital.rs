@@ -20,6 +20,18 @@ use std::{
 use zams_api::{AmsBoundaryEvent, AmsBridge, BoundaryChange, Certification, PhysTime, SvTick};
 use zams_solve::Logic;
 
+// Certification covers [from, at). OPEN owns the sample itself.
+fn crossing_time(
+    interval: std::ops::Range<PhysTime>,
+    mut times: impl Iterator<Item = PhysTime>,
+) -> Result<PhysTime> {
+    let first = times.next().ok_or("empty crossing batch")?;
+    if !interval.contains(&first) || times.any(|t| t != first) {
+        return Err("invalid crossing batch timestamp".into());
+    }
+    Ok(first)
+}
+
 /// Deliver analog publications through a pipe sample, including crossings
 /// strictly between samples and any remaining publications at the sample.
 pub(super) fn open_sample(
@@ -39,7 +51,7 @@ pub(super) fn open_sample(
             Certification::Pending => continue,
             Certification::Clear(_) => break,
             Certification::Earliest(batch) => {
-                from = batch.first().ok_or("empty crossing batch")?.at;
+                from = crossing_time(from..at, batch.iter().map(|e| e.at))?;
                 events.extend(batch);
             }
         }
@@ -57,7 +69,7 @@ pub(super) fn drive_changes(
         return Err("incorrect SV pin width".into());
     }
     let mut changes = Vec::new();
-    for (i, (saved, c)) in previous.iter_mut().zip(bits.bytes().rev()).enumerate() {
+    for (i, (saved, c)) in previous.iter().zip(bits.bytes().rev()).enumerate() {
         let bit = match c {
             b'0' => Logic::Low,
             b'1' => Logic::High,
@@ -72,8 +84,11 @@ pub(super) fn drive_changes(
                 strength: vec![(-6, 6)],
                 forced_bits: vec![],
             });
-            *saved = Some(bit);
         }
+    }
+    // A bad MSB must not consume valid changes to lower pins on retry.
+    for change in &changes {
+        previous[change.slot as usize] = Some(Logic::from_value(&change.value)?);
     }
     Ok(changes)
 }
@@ -709,7 +724,24 @@ pub(super) enum PeerOutput<'a> {
     Chunk(&'a [u8]),
 }
 
+const FRAME_PREFIX: &str = "ZAMS_COSIM ";
+
 impl PeerOutput<'_> {
+    // Rust's unsigned parser also accepts a leading '+'. Keep live SV
+    // frames consistent with the checkpoint, VPI and controller readers.
+    fn check_sv_tick(&self) -> Result<()> {
+        let Self::Line(raw) = self else {
+            return Ok(());
+        };
+        if let Some(frame) = line_body(raw).strip_prefix(FRAME_PREFIX) {
+            let tick = frame.split(' ').next().unwrap();
+            if tick.is_empty() || !tick.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("expected unsigned decimal SV tick".into());
+            }
+        }
+        Ok(())
+    }
+
     // Controller stdout carries only protocol frames. Check the original
     // bytes before the SV path normalizes CRLF or forwards DUT messages.
     pub(super) fn controller_frame(&self) -> Result<&str> {
@@ -727,7 +759,7 @@ impl PeerOutput<'_> {
             return Ok(line);
         }
         Ok(line
-            .strip_prefix("ZAMS_COSIM ")
+            .strip_prefix(FRAME_PREFIX)
             .ok_or("invalid controller frame header: protocol mismatch (expected V4 adapter)")?)
     }
 }
@@ -980,7 +1012,10 @@ impl PreparedSv {
             let mut reply: Reply = Some(Box::new(LineWriter::new(stdin)));
             (|| loop {
                 match lines.next(&mut stdout, max_line)? {
-                    Some(output) => handle(output, &mut reply)?,
+                    Some(output) => {
+                        output.check_sv_tick()?;
+                        handle(output, &mut reply)?;
+                    }
                     // Only the scheduler can close the reply pipe after its final ACK.
                     None if reply.is_none() => return Ok(()),
                     None => return Err(PeerEof::awaiting("SV protocol termination").into()),
@@ -1018,6 +1053,40 @@ pub(super) fn line_body(raw: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossing_batch_must_share_one_time_inside_the_certified_interval() -> Result<()> {
+        let check = |times: &[u128]| {
+            crossing_time(
+                PhysTime(1)..PhysTime(4),
+                times.iter().copied().map(PhysTime),
+            )
+        };
+        for bad in [&[][..], &[0], &[4], &[2, 3], &[3, 2]] {
+            assert!(check(bad).is_err());
+        }
+        assert_eq!(check(&[1, 1])?, PhysTime(1));
+        assert_eq!(check(&[3])?, PhysTime(3));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_word_does_not_consume_lower_pin_changes() -> Result<()> {
+        let mut pins = [Some(Logic::Low); 4];
+        for bad in ["?1xz", "01xz0", "1xz", "0é1"] {
+            assert!(drive_changes(&mut pins, bad).is_err());
+            assert_eq!(pins, [Some(Logic::Low); 4]);
+        }
+        let changes = drive_changes(&mut pins, "01xz")?;
+        assert_eq!(changes.len(), 3);
+        for (i, bit) in [Logic::Z, Logic::X, Logic::High].into_iter().enumerate() {
+            assert_eq!(changes[i].slot as usize, i);
+            assert_eq!(changes[i].value, bit.value());
+            assert_eq!(pins[i], Some(bit));
+        }
+        assert!(drive_changes(&mut pins, "01xz")?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn oversized_dut_output_streams_without_treating_its_tail_as_a_frame() -> Result<()> {
