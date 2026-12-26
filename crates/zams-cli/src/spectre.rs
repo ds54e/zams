@@ -175,11 +175,19 @@ fn expand_bins<T>(
                     bins.push((id.into(), at.clone(), common.into()));
                     word = rest;
                 }
-                // In an ungrouped conditional, '1 : 2' is not a new bin.
-                // A grouped operand can still have a trailing operator, as in (edge>1u)?.
-                if !word.starts_with(['"', '\'', '(', '{', '[']) || word.ends_with(['?', ':']) {
-                    ternary += word.matches('?').count();
-                    ternary = ternary.saturating_sub(word.matches(':').count());
+                // fields() balances each word, so only top-level operators can span words.
+                let (mut depth, mut quote) = (0usize, None);
+                for c in word.chars() {
+                    match c {
+                        _ if quote == Some(c) => quote = None,
+                        _ if quote.is_some() => continue,
+                        '"' | '\'' => quote = Some(c),
+                        '(' | '[' | '{' => depth += 1,
+                        ')' | ']' | '}' => depth -= 1,
+                        '?' if depth == 0 => ternary += 1,
+                        ':' if depth == 0 => ternary = ternary.saturating_sub(1),
+                        _ => (),
+                    }
                 }
                 let Some((_, _, params)) = bins.last_mut() else {
                     return Err(format!("{at}: expected numbered bin in model {name}").into());

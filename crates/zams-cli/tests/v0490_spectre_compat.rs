@@ -222,6 +222,8 @@ op1 dc"
         assert_eq!(current(&comparison, width, "nch"), expected);
         let conditional = compact.replace("lmin=0", "lmin=(edge>1u)? 0 : 2u");
         assert_eq!(current(&conditional, width, "nch"), expected);
+        let grouped = compact.replacen("lmin=0", "lmin=(edge>1u)? (0):2u", 1);
+        assert_eq!(current(&grouped, width, "nch"), expected);
         let continued = format!("model nch mos1 type=n\n{{\n1 : {FIRST}\n2:{SECOND}\n}}")
             .replace("wmax=edge", "wmax={2*1u}")
             .replace("vto=.4", "\\ // threshold\n vto=.4")
