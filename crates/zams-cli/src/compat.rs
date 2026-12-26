@@ -251,6 +251,7 @@ fn evaluate(
     entries: &mut Vec<Entry>,
     sites: &mut Sites,
     flags: &BTreeMap<String, String>,
+    frequency: Option<f64>,
 ) -> Result<()> {
     let tran = src.lines().any(|line| {
         let (cmd, args) = split(physical_card(line, None));
@@ -259,10 +260,20 @@ fn evaluate(
     // A native template can fail during loading, after branch selection.
     // Keep the original inventory available for independent diagnostics.
     let batch = flags.is_empty();
-    let analysis = (tran || batch).then_some("tran");
+    // Select the same sweep rows and source waveforms as the named command.
+    // The support check still needs the original, more specific mode.
+    let mode = flags.get("--analysis").map(String::as_str);
+    let analysis = match mode {
+        Some("pss" | "pac" | "pnoise" | "trannoise" | "tranmatch") => Some("tran"),
+        Some("pstb" | "stbmatch") => Some("stb"),
+        Some("noise-sens") => Some("sens"),
+        Some(k) => Some(k),
+        None => (tran || batch).then_some("tran"),
+    };
     let mut cards = crate::cards::Cards {
         stream_rc: true,
         analysis: analysis.map(str::to_owned),
+        periodic_stb: mode == Some("pstb"),
         ..Default::default()
     };
     cards.invocation.command = Some("compat");
@@ -415,7 +426,13 @@ fn evaluate(
     // this in-memory inventory. Never run or publish a repaired deck.
     loop {
         let mut validate = || -> Result<()> {
-            let plan = deck::DeckPlan::new(&cards, flags, None)?;
+            let plan = deck::DeckPlan::with_grid_ledger(
+                &cards,
+                flags,
+                None,
+                None,
+                analysis.unwrap_or("tran"),
+            )?;
             for i in 0..plan.template.point_count() {
                 let point = plan.point(i, &plan.models)?;
                 if i == 0 {
@@ -431,22 +448,26 @@ fn evaluate(
                 if let Some(declarations) = &controls {
                     declarations.check_control(&cards.control.program, &point, &circuit)?;
                 }
-                if !point.nports.is_empty()
-                    && flags
-                        .get("--analysis")
-                        .is_some_and(|s| matches!(s.as_str(), "pss" | "pac" | "pnoise"))
+                let channel =
+                    !point.nports.is_empty() && matches!(mode, Some("pss" | "pac" | "pnoise"));
+                if channel
+                    || (point.rf.fund2.is_none()
+                        && (matches!(mode, Some("hb" | "hbmatch"))
+                            || flags.contains_key("--harmonics")))
                 {
+                    if flags.get("--harmonics").is_some_and(|s| s.contains(',')) {
+                        return Err("--harmonics K1,K2 requires a two-tone HB card".into());
+                    }
                     let k = flags
                         .get("--harmonics")
                         .map_or(Ok(point.rf.hb.map_or(9, |x| x.1)), |s| crate::integer(s))?;
-                    let f0 = flags
-                        .get("--period")
-                        .map(|s| crate::periodic::forced_period(s))
-                        .transpose()?
-                        .map(f64::recip)
-                        .or(point.rf.hb.map(|x| x.0));
-                    if let Some(f0) = f0 {
-                        circuit.check_channel_drive(f0, k)?;
+                    if let Some(f0) = frequency.or(point.rf.hb.map(|x| x.0)) {
+                        if !(f0 * k as f64).is_finite() {
+                            return Err("harmonic frequency grid overflow".into());
+                        }
+                        if channel {
+                            circuit.check_channel_drive(f0, k)?;
+                        }
                     }
                 }
                 for &index in &outputs {
@@ -460,12 +481,7 @@ fn evaluate(
                         }
                     }
                 }
-                for m in &point.soa {
-                    point.resolve_pair(&m.probe, &circuit).map_err(|e| {
-                        let cmd = if m.assertion { ".assert" } else { ".soa" };
-                        front::located_at(m.origin.as_ref(), format!("{cmd}: {e}"))
-                    })?;
-                }
+                crate::soa::bind(&point, &circuit, point.soa.iter(), point.tran.is_some())?;
                 for name in point
                     .dc
                     .iter()
@@ -707,27 +723,98 @@ fn idioms(card: &str, spectre: bool, set: &mut BTreeSet<String>) {
     }
 }
 
-pub(super) fn run(args: &[String]) -> Result<ExitCode> {
-    let mut args = args.to_vec();
-    let mut flags = BTreeMap::new();
-    for key in [
-        "--analysis",
-        "--typed-vams",
-        "--top",
-        "--fund",
-        "--period",
-        "--start",
-        "--method",
-        "--harmonics",
-    ] {
-        if let Some(i) = args.iter().position(|v| v == key) {
-            args.remove(i);
-            if i >= args.len() {
-                return Err(format!("missing value for {key}").into());
-            }
-            flags.insert(key.to_string(), args.remove(i));
+// Device support checks only consult some operands (e.g. harmonics for an
+// nport). Validate the CLI values even if no device needs them.
+fn validate_options(flags: &mut BTreeMap<String, String>) -> Result<Option<f64>> {
+    let mode = flags.get("--analysis").map(String::as_str);
+    if flags.contains_key("--fund") && flags.contains_key("--period") {
+        return Err("supply only one of --fund and --period".into());
+    }
+    if let Some(key) = ["--fund", "--period", "--harmonics"]
+        .into_iter()
+        .find(|k| flags.contains_key(*k))
+    {
+        if !matches!(
+            mode,
+            None | Some("hb" | "hbmatch" | "pss" | "pac" | "pnoise" | "pstb")
+        ) {
+            return Err(format!("{key} requires a periodic analysis").into());
         }
     }
+    if let Some(value) = flags.get("--start") {
+        if crate::number("--start", value)? < 0. && mode != Some("dc") {
+            return Err("--start must be nonnegative".into());
+        }
+    }
+    if let Some(value) = flags.get("--harmonics") {
+        let valid =
+            |s: &str, max| crate::integer::<usize>(s.trim()).is_ok_and(|k| (1..=max).contains(&k));
+        let ok = match value.split_once(',') {
+            Some((a, b)) => matches!(mode, None | Some("hb")) && valid(a, 1024) && valid(b, 1024),
+            None => valid(value, 31),
+        };
+        if !ok {
+            return Err("invalid --harmonics count".into());
+        }
+    }
+    if let Some(value) = flags.get("--method") {
+        let method = value.to_ascii_lowercase();
+        let valid = match mode {
+            Some("pstb") => method == "trbdf2",
+            Some("pss" | "pac" | "pnoise") => matches!(method.as_str(), "be" | "trbdf2"),
+            None | Some("tran" | "trannoise" | "tranmatch") => {
+                matches!(method.as_str(), "be" | "trbdf2" | "trap" | "gear")
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(format!("unsupported --method {value} for compat analysis").into());
+        }
+    }
+    if let Some(value) = flags.get("--period") {
+        let frequency = crate::periodic::forced_period(value)?.recip();
+        if !frequency.is_finite() {
+            return Err("--period implies a non-finite frequency".into());
+        }
+        return Ok(Some(frequency));
+    }
+    if let Some(value) = flags.get("--fund") {
+        let fund = crate::number("--fund", value)?;
+        if fund <= 0. || !fund.recip().is_finite() {
+            return Err("--fund must be positive with a finite period".into());
+        }
+        // Shooting checks repeatability in seconds. HB uses the supplied Hz.
+        if matches!(mode, Some("pss" | "pac" | "pnoise" | "pstb")) {
+            flags.insert("--period".into(), format!("{:e}", fund.recip()));
+        }
+        return Ok(Some(fund));
+    }
+    Ok(None)
+}
+
+pub(super) fn run(args: &[String]) -> Result<ExitCode> {
+    let Some(mut flags) = crate::parse_flags_with_inputs(
+        args.iter().cloned(),
+        &[
+            "--analysis",
+            "--typed-vams",
+            "--top",
+            "--fund",
+            "--period",
+            "--start",
+            "--method",
+            "--harmonics",
+            "--json",
+        ],
+        |_, _| false,
+        |_| Ok("deck"),
+    )?
+    else {
+        writeln!(crate::outcome::stdout(), "{HELP}")?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    let file = flags.remove("deck").ok_or(HELP)?;
+    let json = flags.remove("--json").is_some();
     if flags.get("--analysis").is_some_and(|s| {
         !matches!(
             s.as_str(),
@@ -757,17 +844,9 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     }) {
         return Err("unsupported compat analysis".into());
     }
-    let (file, json) = match args.as_slice() {
-        [flag] if crate::help::is_help(flag) => {
-            writeln!(crate::outcome::stdout(), "{HELP}")?;
-            return Ok(ExitCode::SUCCESS);
-        }
-        [file] if !file.starts_with('-') => (file, false),
-        [file, flag] | [flag, file] if flag == "--json" && !file.starts_with('-') => (file, true),
-        _ => return Err(HELP.into()),
-    };
+    let frequency = validate_options(&mut flags)?;
     let read = || -> io::Result<_> {
-        let path = Path::new(file).canonicalize()?;
+        let path = Path::new(&file).canonicalize()?;
         let src = SourceText::load(&path)?.text()?;
         Ok((path, src))
     };
@@ -778,7 +857,15 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     let dialect = dialect(&path, &src);
     let mut entries = Vec::new();
     let mut sites = Sites::new();
-    let result = evaluate(&path, &src, dialect, &mut entries, &mut sites, &flags);
+    let result = evaluate(
+        &path,
+        &src,
+        dialect,
+        &mut entries,
+        &mut sites,
+        &flags,
+        frequency,
+    );
     for (i, raw) in src.lines().enumerate() {
         let line = physical_card(raw, None);
         let cmd = split(line).0.to_ascii_lowercase();

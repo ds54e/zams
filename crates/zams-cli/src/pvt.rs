@@ -131,9 +131,11 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
             "--autonomous" | "--major-carry-only" | "--cross-check" if analysis == "pss" => {
                 common.push((arg, String::new()))
             }
-            flag if analysis == "pss" && flag.starts_with("--vctrl=") => {
-                let (_, volts) = flag.split_once('=').unwrap();
-                common.push(("--vctrl".into(), volts.into()));
+            flag if analysis == "pss" && flag.starts_with("--vctrl=")
+                || analysis == "sim" && flag.starts_with("--preset=") =>
+            {
+                let (key, value) = flag.split_once('=').unwrap();
+                common.push((key.into(), value.into()));
             }
             flag if analysis == "sim"
                 && crate::sim::is_switch(flag)
@@ -145,7 +147,7 @@ pub(super) fn run(args: Vec<String>) -> Result<()> {
                 common.push((arg, String::new()))
             }
             "--profile" | "--phase-counters" | "--noise-flicker" | "--uic" | "--raw-ascii"
-            | "--incremental" | "--verify-cold"
+            | "--incremental" | "--verify-cold" | "--verbose" | "--collapse-shorts"
                 if analysis == "sim" =>
             {
                 common.push((arg, String::new()))
@@ -363,6 +365,27 @@ fn identity(meta: &std::fs::Metadata) -> (u64, u64) {
 }
 
 impl Destinations {
+    // Match sim::flight_record_path. A multi-point run writes one file per
+    // point and never opens the unsuffixed path.
+    fn flight_records(&mut self, path: &Path, points: usize) -> Result<()> {
+        if points <= 1 {
+            return self.insert(path);
+        }
+        let stem = path
+            .file_stem()
+            .ok_or("--flight-record requires a file name")?;
+        for point in 0..points {
+            let mut name = stem.to_owned();
+            name.push(format!(".p{point}"));
+            if let Some(ext) = path.extension() {
+                name.push(".");
+                name.push(ext);
+            }
+            self.insert(&path.with_file_name(name))?;
+        }
+        Ok(())
+    }
+
     fn insert(&mut self, path: &Path) -> Result<()> {
         let dest = output_path(path)?;
         let unique = match dest.symlink_metadata() {
@@ -415,7 +438,7 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
             match flag.as_str() {
                 "--json-out" if analysis == "sim" && value == "-" => {}
                 "--raw-out" | "--wave-out" | "--csv-out" | "--json-out" | "-o" | "--out"
-                | "--save-state" => outputs.insert(Path::new(value))?,
+                | "--save-state" | "--info-out" => outputs.insert(Path::new(value))?,
                 _ => {}
             }
         }
@@ -424,6 +447,7 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
     // suppresses .control writers. Preserve normal per-corner diagnostics
     // when there is no file to protect.
     if outputs.paths.is_empty()
+        && corners[0].value("--flight-record").is_none()
         && (analysis != "sim"
             || corners[0].value("--probe").is_some()
             || corners
@@ -470,13 +494,18 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
             .lines
             .iter()
             .any(|line| crate::cards::split(&line.text).0.starts_with(['y', 'Y']));
-        if cards.has_deferred_cards() || !cards.spectre.is_empty() || has_nport {
+        let flight = corner.value("--flight-record");
+        if cards.has_deferred_cards() || !cards.spectre.is_empty() || has_nport || flight.is_some()
+        {
             let seed = corner
                 .value("--param-seed")
                 .map(crate::integer)
                 .transpose()?
                 .unwrap_or(0);
             let template = crate::front::Template::new(&cards, seed)?;
+            if let Some(path) = flight {
+                outputs.flight_records(Path::new(path), template.point_count())?;
+            }
             for index in 0..template.point_count() {
                 let (deck, _, _, _, _, _, rf, ..) = template.elaborate(index, &mut inputs)?;
                 for instance in rf.nports {
@@ -519,7 +548,8 @@ fn check_output_paths(analysis: &str, corners: &[Corner]) -> Result<()> {
                         inputs.insert(Path::new(path).canonicalize()?);
                     }
                 }
-                "--parasitics" | "--vams" | "--typed-vams" | "--restart" | "--restore" => {
+                "--parasitics" | "--dspf" | "--vams" | "--typed-vams" | "--restart"
+                | "--restore" => {
                     inputs.insert(Path::new(value).canonicalize()?);
                 }
                 _ => {}

@@ -1,6 +1,7 @@
 use crate::deck::load_transient_deck;
 use crate::deck::LoadedDeck;
 use crate::{number, parse_flags_with, quoted, Exit, Result};
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 use zams_solve::{Circuit, SoaPeak};
@@ -52,7 +53,8 @@ impl Monitor {
         let kind = match kind.to_ascii_lowercase().as_str() {
             "min" => Kind::Min,
             "max" => Kind::Max,
-            _ => Kind::Absolute,
+            "limit" => Kind::Absolute,
+            _ => return Err(format!("unknown SOA limit kind {kind}").into()),
         };
         if !limit.is_finite() || (kind == Kind::Absolute && limit < 0.) {
             return Err("SOA limit must be finite and nonnegative".into());
@@ -214,17 +216,63 @@ pub(super) fn validate_assertions(
     circuit: &Circuit,
     has_tran: bool,
 ) -> Result<()> {
-    for monitor in deck.soa.iter().filter(|m| m.assertion) {
-        let origin = monitor.origin.as_ref();
-        if !has_tran {
-            return Err(
-                crate::front::located_at(origin, ".assert or .biaschk requires .tran").into(),
-            );
-        }
-        stress(deck, circuit, &monitor.probe, monitor.limit)
-            .map_err(|e| crate::front::located_at(origin, e))?;
-    }
-    Ok(())
+    bind(
+        deck,
+        circuit,
+        // Direct transient runs also publish advisory peaks. Bind their
+        // probes during the compatibility dry run, before any solve.
+        deck.soa
+            .iter()
+            .filter(|m| m.assertion || deck.tran.is_some()),
+        has_tran,
+    )
+    .map(drop)
+}
+
+// Intersect signed bounds on the resolved quantity before negating minima.
+// Equivalent spellings such as v(out) and v(out,0) share bounds. Keep each
+// original monitor in order for its own peak, dwell and diagnostic.
+pub(super) fn bind<'a>(
+    deck: &LoadedDeck,
+    circuit: &Circuit,
+    monitors: impl Iterator<Item = &'a Monitor>,
+    has_tran: bool,
+) -> Result<Vec<zams_solve::SoaStress>> {
+    let mut bounds = BTreeMap::new();
+    monitors
+        .map(|m| {
+            let origin = m.origin.as_ref();
+            if m.assertion && !has_tran {
+                return Err(
+                    crate::front::located_at(origin, ".assert or .biaschk requires .tran").into(),
+                );
+            }
+            let mut spec = stress(deck, circuit, &m.probe, m.limit).map_err(|e| {
+                let cmd = if m.assertion { ".assert" } else { ".soa" };
+                crate::front::located_at(origin, format!("{cmd}: {e}"))
+            })?;
+            if m.kind != Kind::Absolute {
+                let (lo, hi) = bounds
+                    .entry((spec.pair, spec.times))
+                    .or_insert((f64::NEG_INFINITY, f64::INFINITY));
+                spec.signed = true;
+                if m.kind == Kind::Min {
+                    *lo = lo.max(m.limit);
+                    spec.pair = (spec.pair.1, spec.pair.0);
+                    spec.limit = -m.limit;
+                } else {
+                    *hi = hi.min(m.limit);
+                }
+                if *lo > *hi {
+                    return Err(Exit::Input.error(crate::front::located_at(
+                        origin,
+                        format!(".assert {} min={lo} exceeds max={hi}", m.probe),
+                    )));
+                }
+            }
+            Ok(spec)
+        })
+        .collect()
 }
 
 pub(super) fn reject_cosim_assertions(deck: &LoadedDeck) -> Result<()> {
@@ -297,18 +345,7 @@ fn evaluate<'a>(
     scope: Scope,
 ) -> Result<(String, Option<(&'a Monitor, Exit)>)> {
     let (_, stop) = deck.tran.ok_or("missing .tran")?;
-    let mut pairs = monitors
-        .iter()
-        .map(|m| {
-            let mut spec = stress(deck, &c, &m.probe, m.limit)?;
-            spec.signed = m.kind != Kind::Absolute;
-            if m.kind == Kind::Min {
-                spec.pair = (spec.pair.1, spec.pair.0);
-                spec.limit = -m.limit;
-            }
-            Ok(spec)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut pairs = bind(deck, &c, monitors.iter(), true)?;
     // Resolution belongs to the stress trajectory even without .assert.
     // Keep these internal peaks out of the requested monitor reports.
     if let Some(a) = &aging {
