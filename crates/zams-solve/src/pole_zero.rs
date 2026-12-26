@@ -4,7 +4,7 @@ use crate::{
     adjoint::step_linearize,
     api::AmsError,
     error,
-    linear::{parallel, rank_threshold, Matrix},
+    linear::{parallel_jobs, rank_threshold, Matrix},
     passive::eigen,
     sparse_lu::{GpLu, SparseLuBackend},
     Result,
@@ -69,11 +69,17 @@ impl Circuit {
         }
         self.check_channels("pz")?;
         let selector = self.output_selector(output)?;
-        let rhs = input
-            .as_ref()
-            .map(|s| self.xf_rhs(&[(s.clone(), ONE)]))
-            .transpose()?;
-        if input.is_some() && output.0 == output.1 {
+        let excitation = if let Some(source) = input {
+            let (sources, drives) = self.xf_drives();
+            let index = source.index(&sources)?;
+            if !drives[index].scale.is_finite() {
+                return Err(error("non-finite XF excitation"));
+            }
+            Some((drives, index))
+        } else {
+            None
+        };
+        if excitation.is_some() && output.0 == output.1 {
             return Err(error(
                 "singular pole-zero pencil (zero transfer across identical output terminals)",
             ));
@@ -87,22 +93,29 @@ impl Circuit {
                 }
                 cause
             })?;
-        let rows = pencil(matrix)?;
-        let bordered = rhs.map(|b| {
+        let rows = pencil(&matrix)?;
+        let bordered = excitation.map(|(drives, index)| {
             // det [G+sC -b; y^T 0] = det(G+sC) y^T (G+sC)^-1 b.
-            let mut bordered = rows.clone();
-            let n = bordered.len();
+            let n = rows.len();
+            let mut bordered = Vec::with_capacity(n + 1);
+            bordered.extend_from_slice(&rows);
             let mut last = Row::default();
-            for (i, row) in bordered.iter_mut().enumerate() {
-                if b[i].re != 0. {
-                    row.g.insert(n, Entry::new(-b[i].re));
+            let drive = &drives[index];
+            let (p, m) = drive.rows;
+            if p != m && drive.scale != 0. {
+                for (row, value) in [(p, -drive.scale), (m, drive.scale)] {
+                    if row != crate::GROUND {
+                        bordered[row.0].g.insert(n, Entry::new(value));
+                    }
                 }
-                if selector[i].re != 0. {
-                    last.g.insert(i, Entry::new(selector[i].re));
+            }
+            for (node, sign) in [(output.0, 1.), (output.1, -1.)] {
+                if node != crate::GROUND {
+                    last.g.insert(node.0, Entry::new(sign));
                 }
             }
             bordered.push(last);
-            bordered
+            (bordered, drives, index)
         });
         let (mut poles, denominator) = spectrum(rows, workers, Pencil::System)?;
         if self.core.passive_rlc {
@@ -115,7 +128,7 @@ impl Circuit {
             gain: None,
             max_relative_error: None,
         };
-        if let (Some(source), Some(bordered)) = (input, bordered) {
+        if let Some((bordered, drives, index)) = bordered {
             let (zeros, numerator) = spectrum(bordered, workers, Pencil::Bordered)?;
             result.zeros = zeros;
             sort_roots(&mut result.zeros);
@@ -131,28 +144,40 @@ impl Circuit {
             result.gain = (gain.is_finite() && gain != 0.).then_some(gain);
 
             let grid = result.check_grid();
-            let xf = self.xf_sweep_with_workers(&grid, output, workers, &Backend::Auto)?;
-            let index = source.index(&xf.sources)?;
+            // Independent XF solves on the original (undeflated) stamps. Reuse
+            // the operating point and symbolic analysis, including XF rounding.
+            let xf = matrix.parallel_sweep(&grid, workers, |hz, lu, work| {
+                let mut h = selector.clone();
+                lu.solve_transpose(&mut h, work);
+                let mut reference = Z::default();
+                for (i, drive) in drives.iter().enumerate() {
+                    let gain = drive.project(&h);
+                    if !gain.is_finite() {
+                        return Err(error(format!("non-finite XF gain at {hz} Hz")));
+                    }
+                    if i == index {
+                        reference = gain;
+                    }
+                }
+                Ok(reference)
+            })?;
             let mut worst = 0_f64;
-            for point in xf.points {
-                let s = Z::new(0., TAU * point.frequency_hz);
+            for (hz, reference) in grid.into_iter().zip(xf) {
+                let s = Z::new(0., TAU * hz);
                 let actual = if constant {
                     Z::new(gain, 0.)
                 } else {
                     result.evaluate(s, sign, log_gain)
                 };
-                let reference = point.gains[index];
                 if reference == Z::default() {
                     return Err(error(format!(
-                        "pole-zero XF check found zero transfer at {} Hz",
-                        point.frequency_hz
+                        "pole-zero XF check found zero transfer at {hz} Hz"
                     )));
                 }
                 let relative = (actual - reference).abs() / reference.abs();
                 if !relative.is_finite() || relative > 1e-6 {
                     return Err(error(format!(
-                        "pole-zero XF check failed at {} Hz (relative error {relative:e})",
-                        point.frequency_hz
+                        "pole-zero XF check failed at {hz} Hz (relative error {relative:e})"
                     )));
                 }
                 worst = worst.max(relative);
@@ -164,7 +189,7 @@ impl Circuit {
 }
 
 fn sort_roots(roots: &mut [Z]) {
-    roots.sort_by(|a, b| a.re.total_cmp(&b.re).then(a.im.total_cmp(&b.im)));
+    roots.sort_unstable_by(|a, b| a.re.total_cmp(&b.re).then(a.im.total_cmp(&b.im)));
 }
 
 fn check_passive_poles(poles: &mut [Z]) -> Result<()> {
@@ -172,6 +197,9 @@ fn check_passive_poles(poles: &mut [Z]) -> Result<()> {
     // allowance by its own frequency so a fast mode cannot mask a slow one.
     let tolerance = rank_threshold(poles.len());
     for pole in poles.iter_mut() {
+        if !pole.is_finite() {
+            return Err(error("non-finite pole-zero root"));
+        }
         if pole.re > tolerance * pole.im.abs() {
             return Err(error(format!(
                 "pole-zero analysis found a right-half-plane (RHP) pole in a passive RLC network ({:e}{:+e}j rad/s)",
@@ -194,7 +222,7 @@ impl PoleZero {
             .map(|r| r.abs())
             .filter(|&w| w > 0.)
             .collect();
-        scales.sort_by(f64::total_cmp);
+        scales.sort_unstable_by(f64::total_cmp);
         let mid = scales.get(scales.len() / 2).copied().unwrap_or(1.);
         // A low-frequency zero pair can have the wrong product yet agree
         // with XF to roundoff around a much faster median pole.
@@ -274,7 +302,7 @@ struct Row {
     c: Entries,
 }
 
-fn pencil(matrix: FrozenMatrix) -> Result<Vec<Row>> {
+fn pencil(matrix: &FrozenMatrix) -> Result<Vec<Row>> {
     if !matrix.channels.is_empty() || !matrix.line_delays.is_empty() {
         return Err(error(
             "pole-zero analysis requires a lumped G+sC model without delays or scattering channels",
@@ -328,13 +356,28 @@ fn largest(row: &Entries) -> Option<(usize, Entry)> {
 // Rook pivoting bounds multipliers in both directions. A column maximum
 // alone may move a row with a much larger entry into the pivot position.
 // Only follow strict increases, so ties terminate in deterministic order.
-fn storage_pivot(rows: &[Row], k: usize) -> Option<(usize, usize, Entry)> {
-    let (mut j, _) = largest(&rows[k].c)?;
+fn storage_pivot(
+    rows: &[Row],
+    candidates: &[Vec<usize>],
+    order: &[usize],
+    slot: &[usize],
+    k: usize,
+) -> Option<(usize, usize, Entry)> {
+    let (mut j, _) = largest(&rows[order[k]].c)?;
     loop {
-        let (i, pivot) = (k..rows.len())
-            .filter_map(|i| Some((i, *rows[i].c.get(&j)?)))
-            .max_by(|a, b| a.1.value.abs().total_cmp(&b.1.value.abs()))?;
-        let (next, best) = largest(&rows[i].c)?;
+        // The original scan broke ties at the last active row, regardless
+        // of when a fill entry was created.
+        let (i, pivot) = candidates[j]
+            .iter()
+            .filter(|&&id| slot[id] >= k)
+            .filter_map(|&id| Some((slot[id], *rows[id].c.get(&j)?)))
+            .max_by(|a, b| {
+                a.1.value
+                    .abs()
+                    .total_cmp(&b.1.value.abs())
+                    .then(a.0.cmp(&b.0))
+            })?;
+        let (next, best) = largest(&rows[order[i]].c)?;
         if best.value.abs() <= pivot.value.abs() {
             return Some((i, j, pivot));
         }
@@ -342,7 +385,13 @@ fn storage_pivot(rows: &[Row], k: usize) -> Option<(usize, usize, Entry)> {
     }
 }
 
-fn subtract(row: &mut Entries, pivot: &Entries, factor: Entry) -> Result<()> {
+fn subtract(
+    row: &mut Entries,
+    pivot: &Entries,
+    factor: Entry,
+    id: usize,
+    candidates: &mut [Vec<usize>],
+) -> Result<()> {
     for (&j, &v) in pivot {
         let old = row.get(&j).copied().unwrap_or_default();
         let value = (-factor.value).mul_add(v.value, old.value);
@@ -356,18 +405,32 @@ fn subtract(row: &mut Entries, pivot: &Entries, factor: Entry) -> Result<()> {
         }
         if value.abs() <= 16. * f64::EPSILON * scale {
             row.remove(&j);
-        } else {
-            row.insert(j, Entry { value, scale });
+        } else if row.insert(j, Entry { value, scale }).is_none() {
+            candidates[j].push(id);
         }
     }
     Ok(())
+}
+
+// The same row IDs and incidence lists survive reversal of the pencil.
+struct Deflation {
+    order: Vec<usize>,
+    columns: Vec<usize>,
+    slot: Vec<usize>,
+    candidates: Vec<Vec<usize>>,
 }
 
 // Row operations on both G and C expose the left nullspace of C. Substitute
 // each constant constraint into both matrices, removing one infinite mode.
 // Repeat because substitution may expose further constraints (notably for
 // strictly proper transfers with several zeros at infinity).
-fn deflate(rows: &mut Vec<Row>, columns: &mut Vec<usize>, kind: Pencil) -> Result<Leading> {
+fn deflate(rows: &mut [Row], index: &mut Deflation, kind: Pencil) -> Result<Leading> {
+    let Deflation {
+        order,
+        columns,
+        slot,
+        candidates,
+    } = index;
     let singular = || kind.singular();
     let position = |columns: &[usize], j| {
         columns
@@ -381,8 +444,8 @@ fn deflate(rows: &mut Vec<Row>, columns: &mut Vec<usize>, kind: Pencil) -> Resul
         product: Some(1.),
     };
     loop {
-        while let Some(i) = rows.iter().position(|r| r.c.is_empty()) {
-            let mut constraint = rows.remove(i).g;
+        while let Some(i) = order.iter().position(|&id| rows[id].c.is_empty()) {
+            let mut constraint = std::mem::take(&mut rows[order.remove(i)].g);
             let (j, pivot) = largest(&constraint).ok_or_else(singular)?;
             let pos = position(columns, j)?;
             columns.remove(pos);
@@ -397,20 +460,25 @@ fn deflate(rows: &mut Vec<Row>, columns: &mut Vec<usize>, kind: Pencil) -> Resul
             for entry in constraint.values_mut() {
                 *entry = entry.ratio(pivot);
             }
-            for row in &mut *rows {
+            for id in std::mem::take(&mut candidates[j]) {
+                let row = &mut rows[id];
                 for entries in [&mut row.g, &mut row.c] {
                     if let Some(v) = entries.remove(&j) {
-                        subtract(entries, &constraint, v)?;
+                        subtract(entries, &constraint, v, id, candidates)?;
                     }
                 }
             }
         }
-        for k in 0..rows.len() {
-            let Some((p, j, entry)) = storage_pivot(rows, k) else {
+        for (i, &id) in order.iter().enumerate() {
+            slot[id] = i;
+        }
+        for k in 0..order.len() {
+            let Some((p, j, entry)) = storage_pivot(rows, candidates, order, slot, k) else {
                 break;
             };
             if p != k {
-                rows.swap(k, p);
+                slot.swap(order[k], order[p]);
+                order.swap(k, p);
                 lead.sign = -lead.sign;
             }
             let pos = position(columns, j)?;
@@ -418,19 +486,25 @@ fn deflate(rows: &mut Vec<Row>, columns: &mut Vec<usize>, kind: Pencil) -> Resul
                 columns.swap(pos, k);
                 lead.sign = -lead.sign;
             }
-            let (pivot, rest) = rows[k..].split_first_mut().ok_or_else(singular)?;
-            for row in rest {
+            for t in 0..candidates[j].len() {
+                let id = candidates[j][t];
+                if slot[id] <= k {
+                    continue;
+                }
+                let [pivot, row] = rows
+                    .get_disjoint_mut([order[k], id])
+                    .map_err(|_| singular())?;
                 if let Some(&v) = row.c.get(&j) {
                     let factor = v.ratio(entry);
-                    subtract(&mut row.c, &pivot.c, factor)?;
+                    subtract(&mut row.c, &pivot.c, factor, id, candidates)?;
                     row.c.remove(&j);
-                    subtract(&mut row.g, &pivot.g, factor)?;
+                    subtract(&mut row.g, &pivot.g, factor, id, candidates)?;
                 }
             }
         }
-        if rows.iter().all(|r| !r.c.is_empty()) {
-            for (row, col) in rows.iter().zip(columns.iter()) {
-                lead.multiply(row.c.get(col).ok_or_else(singular)?.value);
+        if order.iter().all(|&id| !rows[id].c.is_empty()) {
+            for (&id, col) in order.iter().zip(columns.iter()) {
+                lead.multiply(rows[id].c.get(col).ok_or_else(singular)?.value);
             }
             return Ok(lead);
         }
@@ -469,9 +543,23 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
     if rows.iter().filter(|row| !row.c.is_empty()).nth(1).is_some() {
         retain_diagonal_blocks(&mut rows, kind)?;
     }
-    let mut columns = (0..rows.len()).collect();
-    let lead = deflate(&mut rows, &mut columns, kind)?;
-    let order = rows.len();
+    // Keep row IDs fixed across pivots. Index the union of G and C, adding
+    // fill as it appears. Cancelled or duplicate candidates are harmless:
+    // only the first visit can remove the live coefficient.
+    let mut candidates = vec![Vec::new(); rows.len()];
+    for (id, row) in rows.iter().enumerate() {
+        for &j in row.g.keys().chain(row.c.keys()) {
+            candidates[j].push(id);
+        }
+    }
+    let mut index = Deflation {
+        order: (0..rows.len()).collect(),
+        columns: (0..rows.len()).collect(),
+        slot: vec![0; rows.len()],
+        candidates,
+    };
+    let lead = deflate(&mut rows, &mut index, kind)?;
+    let order = index.order.len();
     // Even with C = 0, eliminate the constraints first to detect singular
     // systems and retain the constant determinant for the transfer gain.
     if order == 0 {
@@ -482,20 +570,31 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
     }
     // Infinity in C+tG corresponds to s=0. Deflate it algebraically too,
     // since QR can split a multiple origin root by O(sqrt(eps) * shift).
-    for row in &mut rows {
+    for &id in &index.order {
+        let row = &mut rows[id];
         std::mem::swap(&mut row.g, &mut row.c);
     }
-    deflate(&mut rows, &mut columns, kind)?;
-    let n = rows.len();
+    deflate(&mut rows, &mut index, kind)?;
+    drop(index.candidates);
+    let (active, columns, mut slot) = (index.order, index.columns, index.slot);
+    let n = active.len();
     if n == 0 {
         return Ok((vec![Z::default(); order], lead));
     }
     let mut g = Matrix::new(n);
     let mut c = Matrix::new(n);
     let mut shift = f64::INFINITY;
-    let indices: BTreeMap<_, _> = columns.iter().copied().zip(0..).collect();
-    let index = |j| indices.get(&j).copied().ok_or_else(|| kind.singular());
-    for (i, row) in rows.iter_mut().enumerate() {
+    slot.fill(usize::MAX);
+    for (i, &j) in columns.iter().enumerate() {
+        slot[j] = i;
+    }
+    let index = |j: usize| {
+        (slot[j] != usize::MAX)
+            .then_some(slot[j])
+            .ok_or_else(|| kind.singular())
+    };
+    for (i, id) in active.into_iter().enumerate() {
+        let row = &mut rows[id];
         std::mem::swap(&mut row.g, &mut row.c);
         for (&j, &v) in &row.g {
             g.add(i, index(j)?, v.value);
@@ -508,6 +607,7 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
             shift = shift.min((diagonal.value / v.value).abs() * 0.125);
         }
     }
+    drop(rows);
     // A very slow mode can be representable even when its time constant
     // overflows. Use the direct pencil before inverting the shift. All
     // exact origin modes have already been removed by the second deflation.
@@ -528,33 +628,49 @@ fn spectrum(mut rows: Vec<Row>, workers: usize, kind: Pencil) -> Result<(Vec<Z>,
         .find_map(|s| step_linearize(&g, &c, s, &[]).ok().map(|lu| (s, lu)))
         .ok_or_else(|| error("no regular pole-zero shift"))?;
     let mut inverse = solve_eigenvalues(&lu, &c, workers)?;
-    let mut roots = direct_fast_roots(&g, &c, sigma, &mut inverse, workers);
-    for value in inverse {
-        if value == Z::default() {
+    let fast = direct_fast_roots(&g, &c, sigma, &mut inverse, workers);
+    for value in &mut inverse {
+        if *value == Z::default() {
             return Err(error("invalid pole-zero eigenvalue in shifted inverse"));
         }
-        let root = Z::new(sigma, 0.) - ONE / value;
+        let root = Z::new(sigma, 0.) - ONE / *value;
         if !root.is_finite() {
             return Err(error("non-finite pole-zero root"));
         }
-        roots.push(root);
+        if root == Z::default() {
+            return Err(error("pole-zero root underflow"));
+        }
+        *value = root;
     }
-    roots.resize(order, Z::default());
-    Ok((roots, lead))
+    inverse.extend(fast);
+    inverse.resize(order, Z::default());
+    Ok((inverse, lead))
 }
 
 fn solve_eigenvalues(lu: &GpLu, rhs_matrix: &Matrix, workers: usize) -> Result<Vec<Z>> {
     let n = rhs_matrix.dim();
-    // Store the transpose by columns. Its eigenvalues are identical.
+    // Scatter each sparse row once into the transposed QR input. Each
+    // contiguous group of columns shares one RHS and one LU workspace.
     let mut a = vec![vec![Z::default(); n]; n];
-    parallel(&mut a, workers, 1, |j, col| {
-        let mut rhs: Vec<_> = (0..n).map(|i| rhs_matrix.get(i, j)).collect();
-        lu.solve(&mut rhs, &mut vec![0.; n]);
-        for (z, v) in col.iter_mut().zip(rhs) {
-            if !v.is_finite() {
-                return Err(error("non-finite pole-zero solve"));
+    for (i, row) in (0..n).map(|i| rhs_matrix.row(i)).enumerate() {
+        for &(j, value) in row {
+            a[j][i].re = value;
+        }
+    }
+    parallel_jobs(a.chunks_mut(n.div_ceil(workers)), workers, |chunk| {
+        let mut scratch = vec![0.; 2 * n];
+        let (rhs, work) = scratch.split_at_mut(n);
+        for col in chunk {
+            for (v, z) in rhs.iter_mut().zip(&*col) {
+                *v = z.re;
             }
-            z.re = v;
+            lu.solve(rhs, work);
+            for (z, &v) in col.iter_mut().zip(&*rhs) {
+                if !v.is_finite() {
+                    return Err(error("non-finite pole-zero solve"));
+                }
+                z.re = v;
+            }
         }
         Ok(())
     })?;

@@ -23,17 +23,18 @@ impl Circuit {
             .map(|&(p, n, r)| {
                 let current = match rows.get(&(p, n, r.to_bits())) {
                     Some(&i) => (i, GROUND, 1.),
-                    None if r > 0. && p != n => (p, n, r.recip()),
+                    None if r > 0. && r.is_finite() && p != n => (p, n, r.recip()),
                     // An ideal short has no measured current.
                     None => (GROUND, GROUND, f64::NAN),
                 };
+                let initial = if current.2.is_finite() { 0. } else { f64::NAN };
                 WireTrace {
                     p,
                     n,
                     current,
-                    integral: 0.,
-                    square: 0.,
-                    peak: 0.,
+                    integral: initial,
+                    square: initial,
+                    peak: initial,
                     peak_time: 0.,
                     drop_v: 0.,
                     cancellation_a: 0.,
@@ -64,24 +65,47 @@ impl Simulator {
                 >= self.config.min_step.max(self.time.next_up() - self.time)
     }
 }
-fn peak(q: Quadratic, endpoint: f64) -> f64 {
-    let u = -0.5 * q.b / q.a;
-    let mut m = q.c.abs().max(endpoint.abs());
-    if u > 0. && u < 1. {
-        m = m.max(q.at(u).abs());
+// Read each wire terminal once, including the settled limit after a jump.
+fn samples(step: &DenseStep, right: &[f64], node: Node) -> [f64; 4] {
+    if node == GROUND {
+        return [0.; 4];
     }
-    m
+    let i = node.0;
+    let right = if right.is_empty() { &step.last } else { right };
+    [step.first[i], step.stage[i], step.last[i], right[i]]
+}
+
+fn peak_drop(p: [f64; 4], n: [f64; 4], middle: f64) -> f64 {
+    let [first, stage, last, right] = std::array::from_fn(|i| p[i] - n[i]);
+    let mut m = first.abs().max(last.abs());
+    if first != last || stage != last {
+        let q = Quadratic::through(first, stage, last, middle);
+        let u = -0.5 * q.b / q.a;
+        if u > 0. && u < 1. {
+            m = m.max(q.at(u).abs());
+        }
+    }
+    m.max(right.abs())
 }
 /// Maximum absolute voltage between two rows, including a possible right limit.
 pub fn peak_voltage(step: &DenseStep, right: &[f64], p: Node, n: Node) -> f64 {
-    let v = |x: &[f64]| voltage(x, p) - voltage(x, n);
-    peak(step.sample_polynomial(v), v(&step.last)).max(v(right).abs())
+    if p == n || step.end <= step.start || step.first.is_empty() {
+        return 0.;
+    }
+    peak_drop(
+        samples(step, right, p),
+        samples(step, right, n),
+        step.middle,
+    )
 }
 impl WireTrace {
     /// Roundoff in a single current sample due to voltage cancellation.
     pub fn current_roundoff(&self, x: &[f64]) -> f64 {
         let (p, n, g) = self.current;
-        let (a, b) = (voltage(x, p), voltage(x, n));
+        Self::roundoff(voltage(x, p), voltage(x, n), g)
+    }
+
+    fn roundoff(a: f64, b: f64, g: f64) -> f64 {
         // When the drop is smaller than both potentials, the rounding
         // scale is set by the operands. A direct current row has b = 0.
         if (a - b).abs() < a.abs().min(b.abs()) {
@@ -99,27 +123,39 @@ impl WireTrace {
             drop(self.p).max(drop(self.n)),
         )
     }
+    /// An empty right limit means the endpoint is already settled.
     pub fn observe(&mut self, step: &DenseStep, right: &[f64], pad: Node) {
         let (p, n, g) = self.current;
-        if !g.is_finite() {
-            self.integral = f64::NAN;
-            self.square = f64::NAN;
-            self.peak = f64::NAN;
+        if !g.is_finite() || step.end <= step.start || step.first.is_empty() {
             return;
         }
-        let mut current = |x: &[f64]| {
-            self.cancellation_a = self.cancellation_a.max(self.current_roundoff(x));
-            (voltage(x, p) - voltage(x, n)) * g
+        let a = samples(step, right, self.p);
+        let b = samples(step, right, self.n);
+        let [first, stage, last, settled] = if (p, n) == (self.p, self.n) {
+            std::array::from_fn(|i| {
+                self.cancellation_a = self.cancellation_a.max(Self::roundoff(a[i], b[i], g));
+                (a[i] - b[i]) * g
+            })
+        } else {
+            // Stiff links report the current row directly (unit scale).
+            samples(step, right, p)
         };
-        let last = current(&step.last);
-        let q = Quadratic::through(
-            current(&step.first),
-            current(&step.stage),
-            last,
-            step.middle,
-        );
-        let settled = current(right);
+        let pad_v = samples(step, right, pad);
+        if pad != self.p {
+            self.drop_v = self.drop_v.max(peak_drop(pad_v, a, step.middle));
+        }
+        if pad != self.n {
+            self.drop_v = self.drop_v.max(peak_drop(pad_v, b, step.middle));
+        }
         let dt = step.end - step.start;
+        if first == last && stage == last {
+            self.integral += dt * first;
+            self.square += dt * (first * first);
+            self.sample(step.start, first);
+            self.sample(step.end, settled);
+            return;
+        }
+        let q = Quadratic::through(first, stage, last, step.middle);
         // Orthogonal shifted Legendre basis. Squaring then integrating
         // leaves only the diagonal moments, even across a sign change.
         let mean = q.c + q.b / 2. + q.a / 3.;
@@ -133,9 +169,6 @@ impl WireTrace {
         }
         self.sample(step.end, last);
         self.sample(step.end, settled);
-        for end in [self.p, self.n] {
-            self.drop_v = self.drop_v.max(peak_voltage(step, right, pad, end));
-        }
     }
     fn sample(&mut self, time: f64, current: f64) {
         if current.abs() > self.peak || (current.abs() == self.peak && time < self.peak_time) {
@@ -160,7 +193,11 @@ impl WireTrace {
         }
     }
 
+    /// Average and RMS are unavailable (NaN) without a positive finite duration.
     pub fn moments(&self, duration: f64) -> (f64, f64) {
+        if duration <= 0. || !duration.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
         // Roundoff in either integral can push a constant current above
         // its own peak. Enforce the physical bounds only on finite results.
         let avg = self.integral / duration;
@@ -187,6 +224,15 @@ impl Simulator {
         stop: f64,
         visit: impl FnMut(&DenseStep, &[f64]) -> crate::Result<()>,
     ) -> crate::Result<PeakReplay> {
+        if stop == self.time {
+            return Ok(PeakReplay {
+                steps: 0,
+                capped: false,
+            });
+        }
+        if !stop.is_finite() || stop < self.time {
+            return Err(crate::error("invalid EMIR replay stop time"));
+        }
         self.with_isolated_replay(self.snapshot()?.as_ref(), &mut None, |sim| {
             sim.refine_steps(stop, visit)
         })
