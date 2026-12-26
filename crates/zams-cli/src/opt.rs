@@ -3,8 +3,9 @@ use std::io::Write;
 
 const HELP: &str =
     "Usage: zams opt --objective EXPR --param NAME [--sigma N] [--method NAME] [--json]
-Use design gradients to optimize a parameter. Set --sigma 6 for a 6-sigma target.
-Exit 2 if the optimization engine is unavailable in this build.";
+Reserved Phase 2 stub for gradient-based optimization and 6-sigma targets.
+The optimization engine is unavailable. Only -h and --help succeed.
+Other invocations exit 2 (usage). --json reports ERROR with exit_code 2.";
 
 pub fn run(args: &[String], mut out: impl Write) -> Result<()> {
     if matches!(args, [flag] if crate::help::is_help(flag)) {

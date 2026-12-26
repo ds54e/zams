@@ -44,7 +44,8 @@ Without a clone, resolve relative paths under https://raw.githubusercontent.com/
 
 ## Invocation rules
 
-- See [all 26 commands](docs/cli.md#26-primary-commands), including `char` and `emir`. `sens --design PARAM --analysis ac --source Vin --start 1meg` accepts the source name. Set the AC drive in the deck.
+- The [CLI](docs/cli.md#26-primary-commands) has 23 active commands, including `char` and `emir`, and 3 reserved Phase 2 command stubs (`opt`, `rpc`, `delta`). Only help is available for the stubs. Other invocations exit 2.
+- `sens --design PARAM --analysis ac --source Vin --start 1meg` accepts the source name. Set the AC drive in the deck.
 - [Transient presets](docs/cli.md#presets-and-accuracy) by accuracy are `cx > ax > mx` (reference, timing, fast). Omitting `--preset` keeps device latency on where supported.
 - `zams <deck>` and `sim` default to `--threads 1`. Sweep and analysis commands such as `dc`, `ac` and `noise` default to 20 workers. In `sim`, ngspice `.control` hints like `set num_threads=4` leave the CLI budget unchanged.
 - Use `mismatch dc`, `pdk compile`, `pdk rc`, `pdk check-bin`, `wave four`, `wave fft`, `wave soa`, `dc --gm-id`, `sim --soa`, `pss --pac` or `pss --pnoise`. Use `study sim|pss|mc` for corners and campaigns.

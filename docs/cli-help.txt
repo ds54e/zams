@@ -17,7 +17,7 @@ Run zams pss --poincare [--power-breakdown] --help for event shooting and cycle 
 Circuit simulation:
   demo       Run a built-in RC transient and voltage divider
   sim        Simulate a transient or check limits with --soa
-  delta      Certify incremental ECO re-simulation
+  delta      Incremental ECO re-simulation (reserved stub, help only)
   op         Inspect device operating points
   dc         Sweep DC bias or select --tf or --gm-id
   ac         Sweep frequency or select --xf or --pz
@@ -35,13 +35,13 @@ RF analysis:
 
 Mixed-signal simulation and automation:
   cosim      Run analog and digital simulation together
-  rpc        Run a stateful JSON-RPC 2.0 agent over stdio
+  rpc        Stateful JSON-RPC 2.0 over stdio (reserved stub, help only)
 
 Variation:
   mc         Run seeded Monte Carlo trials
   mismatch   Estimate mismatch for dc, ac, tran, stb or hb
   study      Run corners, Monte Carlo campaigns or multi-test studies
-  opt        Optimize designs with gradients and 6-sigma targets
+  opt        Gradient-based optimization (reserved stub, help only)
 
 Diagnostics:
   check      Check golden waveforms and determinism
@@ -230,9 +230,10 @@ directory and cannot replace input files.
 --wave-grid selects the samples for both --raw-out and --wave-out.
 
 === zams delta --help (exit=0) ===
-Usage: zams delta <base_deck> <edited_deck> [--workers N] [--json]
-Compare Merkle hashes and certify incremental ECO re-simulation of the edited deck.
-Exit 2 if the incremental engine is unavailable in this build.
+Usage: zams delta <base_deck> <edited_deck> [--threads N] [--json]
+Reserved Phase 2 stub for certified incremental ECO re-simulation using Merkle hashes.
+The incremental engine is unavailable. Only -h and --help succeed.
+Other invocations exit 2 (usage). --json reports ERROR with exit_code 2.
 
 === zams op --help (exit=0) ===
 Usage: zams op --netlist FILE [OPTIONS]
@@ -987,9 +988,10 @@ Analog simulation and reporting
   --osdi FILE (repeatable)  --parasitics FILE  --param-seed N  --variation all|process|mismatch
 
 === zams rpc --help (exit=0) ===
-Usage: zams rpc --stdio [--workers N] [--json]
-Serve stateful JSON-RPC 2.0 agent requests over stdin and stdout.
-Exit 2 if the RPC engine is unavailable in this build.
+Usage: zams rpc --stdio [--threads N] [--json]
+Reserved Phase 2 stub for stateful JSON-RPC 2.0 over stdin and stdout.
+The RPC engine is unavailable. Only -h and --help succeed.
+Other invocations exit 2 (usage). --json reports ERROR with exit_code 2.
 
 === zams mc --help (exit=0) ===
 Usage: zams mc --netlist FILE [OPTIONS]
@@ -1100,8 +1102,9 @@ See zams study corner --help for WCD and WCC extraction or replay.
 
 === zams opt --help (exit=0) ===
 Usage: zams opt --objective EXPR --param NAME [--sigma N] [--method NAME] [--json]
-Use design gradients to optimize a parameter. Set --sigma 6 for a 6-sigma target.
-Exit 2 if the optimization engine is unavailable in this build.
+Reserved Phase 2 stub for gradient-based optimization and 6-sigma targets.
+The optimization engine is unavailable. Only -h and --help succeed.
+Other invocations exit 2 (usage). --json reports ERROR with exit_code 2.
 
 === zams check --help (exit=0) ===
 Usage: zams check --manifest FILE [--threads N] [--determinism-threads 1,4] [--json] [--osdi PATH]

@@ -55,10 +55,56 @@ fn help_groups_the_commands_in_six_domains() {
 #[test]
 fn rpc_stdio_switch_takes_no_operand_before_help() {
     assert_eq!(
-        success(&["rpc", "--stdio", "--workers", "2", "--help"]),
+        success(&["rpc", "--stdio", "--threads", "2", "--help"]),
         success(&["rpc", "--help"])
     );
     failure(&["demo", "--stdio", "--help"]);
+}
+
+#[test]
+fn reserved_commands_accept_help_after_operands() {
+    assert_eq!(
+        success(&["delta", "base.sp", "edited.sp", "--help"]),
+        success(&["delta", "--help"])
+    );
+    assert_eq!(
+        success(&["opt", "--objective", "gain", "--param", "width", "--help"]),
+        success(&["opt", "--help"])
+    );
+}
+
+fn assert_reserved_command_error(args: &[&str]) {
+    let out = invoke(args);
+    let command = args[0];
+    let exit_code = 2;
+    assert_eq!(out.status.code(), Some(exit_code), "{args:?} {out:?}");
+    let report = crate::json::parse(std::str::from_utf8(&out.stdout).unwrap());
+    assert_eq!(report["schema"].string(), "zams.result/2");
+    assert_eq!(report["command"].string(), command);
+    assert_eq!(report["status"].string(), "ERROR");
+    assert_eq!(report["exit_code"].number(), f64::from(exit_code));
+    assert!(report["runs"].array().is_empty());
+    let diagnostic = &report["diagnostics"].array()[0];
+    assert_eq!(diagnostic["code"].string(), "USAGE");
+    assert_eq!(
+        diagnostic["message"].string(),
+        format!("zams {command} engine wiring is in progress on this build")
+    );
+}
+
+#[test]
+fn opt_json_reports_unavailable_engine() {
+    assert_reserved_command_error(&["opt", "--objective", "gain", "--param", "width", "--json"]);
+}
+
+#[test]
+fn rpc_json_reports_unavailable_engine() {
+    assert_reserved_command_error(&["rpc", "--stdio", "--json"]);
+}
+
+#[test]
+fn delta_json_reports_unavailable_engine() {
+    assert_reserved_command_error(&["delta", "a.sp", "b.sp", "--json"]);
 }
 
 #[test]

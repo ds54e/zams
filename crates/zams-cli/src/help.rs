@@ -14,7 +14,10 @@ list such as --probe 'v(out),i(Vin)'.";
 const COMMANDS: &[(&str, &str)] = &[
     ("demo", "Run a built-in RC transient and voltage divider"),
     ("sim", "Simulate a transient or check limits with --soa"),
-    ("delta", "Certify incremental ECO re-simulation"),
+    (
+        "delta",
+        "Incremental ECO re-simulation (reserved stub, help only)",
+    ),
     ("op", "Inspect device operating points"),
     ("dc", "Sweep DC bias or select --tf or --gm-id"),
     ("ac", "Sweep frequency or select --xf or --pz"),
@@ -37,14 +40,20 @@ const COMMANDS: &[(&str, &str)] = &[
     ("hb", "Solve harmonic balance and sideband analyses"),
     ("sp", "Compute scattering parameters"),
     ("cosim", "Run analog and digital simulation together"),
-    ("rpc", "Run a stateful JSON-RPC 2.0 agent over stdio"),
+    (
+        "rpc",
+        "Stateful JSON-RPC 2.0 over stdio (reserved stub, help only)",
+    ),
     ("mc", "Run seeded Monte Carlo trials"),
     ("mismatch", "Estimate mismatch for dc, ac, tran, stb or hb"),
     (
         "study",
         "Run corners, Monte Carlo campaigns or multi-test studies",
     ),
-    ("opt", "Optimize designs with gradients and 6-sigma targets"),
+    (
+        "opt",
+        "Gradient-based optimization (reserved stub, help only)",
+    ),
     ("check", "Check golden waveforms and determinism"),
     ("compat", "Check SPICE and Spectre dialect compatibility"),
     (
