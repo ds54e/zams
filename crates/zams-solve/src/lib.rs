@@ -55,6 +55,7 @@ pub mod mfmc;
 mod netlist;
 mod noise;
 mod norton_ramp;
+pub mod opt_engine;
 pub mod oscillator;
 use norton_ramp::NortonRamp;
 pub mod passive;
