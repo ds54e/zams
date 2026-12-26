@@ -63,8 +63,20 @@ fn pumped(steps: usize, workers: usize) -> Result<(ForcedOrbit, Node)> {
     )
 }
 
-fn report(bits: &mut Vec<u64>, grid: &[f64], r: PstbReport) {
+// Physical references from 405dff43 allow for host libm differences in hypot
+// when computing Floquet multipliers. Same-host comparisons stay bit-exact.
+#[track_caller]
+fn assert_ppm(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() <= 1e-6 * expected.abs(),
+        "expected {expected:e} within 1 ppm, got {actual:e}"
+    );
+}
+
+fn report(bits: &mut Vec<u64>, grid: &[f64], r: PstbReport, [re, im, radius]: [f64; 3]) {
     assert_eq!(grid.len(), r.points.len());
+    assert!(r.complete);
+    assert_ppm(r.multipliers[0].abs(), radius);
     bits.extend([
         r.complete as u64,
         r.products as u64,
@@ -74,6 +86,10 @@ fn report(bits: &mut Vec<u64>, grid: &[f64], r: PstbReport) {
     for (&hz, p) in grid.iter().zip(r.points) {
         assert_eq!(hz.to_bits(), p.frequency_hz.to_bits());
         assert!(p.return_ratio.is_finite());
+        if hz == F0 / 8. {
+            assert_ppm(p.return_ratio.re, re);
+            assert_ppm(p.return_ratio.im, im);
+        }
         bits.extend([hz, p.return_ratio.re, p.return_ratio.im].map(f64::to_bits));
     }
     for z in r.multipliers {
@@ -107,21 +123,40 @@ fn regression(workers: usize) -> Result<Vec<u64>> {
     let grid = [0.125, 3.5, 0.125, 1.25, 16.75, 4.875, 0.25, 1.5, 2.25].map(|x| x * F0);
     let mut sweep = grid.to_vec();
     sweep.extend([-0., 0., F0, 3. * F0]);
-    for (orbit, out) in [shoot(LOOP, 48, workers)?, pumped(48, workers)?] {
+    // Check the spectral radius, plus the Tian ratio and both PSDs at F0/8.
+    for ((orbit, out), pstb, device_psd, modulated_psd) in [
+        (
+            shoot(LOOP, 48, workers)?,
+            [0.410643485, -0.0661468687, 1.11204631e-7],
+            1.87329313e-17,
+            27.7469813,
+        ),
+        (
+            pumped(48, workers)?,
+            [0.391515672, -0.0614031526, 6.92382149e-8],
+            1.85179560e-17,
+            27.1662405,
+        ),
+    ] {
         for frequencies in [&sweep[..], &[], &[0., -0.]] {
             let r = orbit.pstb_with_workers(frequencies, "Vprobe", workers)?;
             if frequencies.iter().all(|&f| f == 0.) {
                 assert_eq!(r.max_omega_h, 0.);
             }
-            report(&mut bits, frequencies, r);
+            report(&mut bits, frequencies, r, pstb);
         }
         let noise = orbit.model_noise_sweep(&grid, (out, GROUND), AVG, true)?;
         assert_eq!(noise.len(), grid.len());
         for (&hz, psd) in grid.iter().zip(noise) {
             assert!(psd > 0. && psd.is_finite());
             assert_eq!(psd.to_bits(), orbit.pnoise_devices(hz, out, AVG)?.to_bits());
+            let harmonic = modulated(&orbit, out, hz)?;
+            if hz == F0 / 8. {
+                assert_ppm(psd, device_psd);
+                assert_ppm(harmonic, modulated_psd);
+            }
             bits.push(psd.to_bits());
-            bits.push(modulated(&orbit, out, hz)?.to_bits());
+            bits.push(harmonic.to_bits());
         }
         for f in [0., -0.] {
             assert!(modulated(&orbit, out, f).is_err());
@@ -188,11 +223,11 @@ fn regression(workers: usize) -> Result<Vec<u64>> {
 fn mixed_harmonics(workers: usize) -> Result<Vec<u64>> {
     let (orbit, out) = shoot(LOOP, 128, workers)?;
     let mut bits = Vec::new();
-    for (hz, mode) in [
-        (0.125, AVG),
-        (38.5, AVG),
-        (0.25, NoiseReadout::Sampled),
-        (0.125, AVG),
+    for (hz, mode, expected) in [
+        (0.125, AVG, 405.931755),
+        (38.5, AVG, 0.0670468571),
+        (0.25, NoiseReadout::Sampled, 704.383586),
+        (0.125, AVG, 405.931755),
     ] {
         let psd = orbit.pnoise(hz * F0, out, mode, |t, _| {
             let a = 1. + t * F0;
@@ -225,6 +260,7 @@ fn mixed_harmonics(workers: usize) -> Result<Vec<u64>> {
             Ok(sources)
         })?;
         assert!(psd > 0. && psd.is_finite());
+        assert_ppm(psd, expected);
         bits.push(psd.to_bits());
     }
     assert_eq!(bits[0], bits[3]);
@@ -236,20 +272,7 @@ fn mixed_harmonics(workers: usize) -> Result<Vec<u64>> {
 fn pstb_and_shooting_noise_zero_ulp() -> Result<()> {
     let baseline = regression(1)?;
     let mixed = mixed_harmonics(1)?;
-    // 405dff43, including signed zeros and both quadratures of every root.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
-    {
-        assert_eq!(digest(&baseline), 0x941f_dd4a_35d2_ff49);
-        assert_eq!(
-            mixed,
-            [
-                0x4079_5ee8_7837_76f5,
-                0x3fb1_29fb_9aad_57b8,
-                0x4086_0311_9550_2a12,
-                0x4079_5ee8_7837_76f5,
-            ]
-        );
-    }
+    // Compare every word, including signed zeros and both quadratures of every root.
     for workers in [4, 8] {
         assert_eq!(baseline, regression(workers)?, "{workers}T");
         assert_eq!(mixed, mixed_harmonics(workers)?, "{workers}T mixed");
@@ -286,12 +309,19 @@ fn measure(workers: usize) -> Result<([u128; 4], Vec<u64>)> {
     let grid: Vec<_> = (0..48).map(|k| (k as f64 + 0.5) * F0 / 4.).collect();
     let mut bits = Vec::new();
     let mut times = [0; 4];
-    for (i, (orbit, frequencies)) in [(&linear, &long), (&pump, &grid)].into_iter().enumerate() {
+    for (i, (orbit, frequencies, pstb)) in [
+        (&linear, &long, [0.410643485, -0.0661468687, 1.18401667e-7]),
+        (&pump, &grid, [0.391515932, -0.0614023380, 7.41661928e-8]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let start = Instant::now();
         let r = orbit.pstb_with_workers(frequencies, "vprobe", workers)?;
         times[i] = start.elapsed().as_nanos();
-        report(&mut bits, frequencies, r);
+        report(&mut bits, frequencies, r, pstb);
     }
+    let harmonic_start = bits.len();
     let start = Instant::now();
     for &hz in &grid {
         bits.push(modulated(&linear, out, hz)?.to_bits());
@@ -300,9 +330,10 @@ fn measure(workers: usize) -> Result<([u128; 4], Vec<u64>)> {
     let start = Instant::now();
     let noise = pump.model_noise_sweep(&grid, (tap, GROUND), AVG, true)?;
     times[3] = start.elapsed().as_nanos();
+    assert_eq!(noise.len(), grid.len());
+    assert_ppm(f64::from_bits(bits[harmonic_start]), 27.7473551);
+    assert_ppm(noise[0], 1.85178938e-17);
     bits.extend(noise.into_iter().map(f64::to_bits));
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
-    assert_eq!(digest(&bits), 0xf618_d077_f10c_b4e4); // 405dff43
     Ok((times, bits))
 }
 
@@ -349,10 +380,16 @@ fn paired_release() -> Result<()> {
     }
     let current = std::env::current_exe().unwrap();
     let mut reference = None;
+    let mut standalone = None;
     for workers in [1, 4, 8] {
         let Some(base) = std::env::var_os("PSTB_BASELINE") else {
             let (times, bits) = measure(workers)?;
             println!("{workers}T {CASES:?} {times:?} ns {:016x}", digest(&bits));
+            if let Some(serial) = &standalone {
+                assert!(serial == &bits, "{workers}T mismatch");
+            } else {
+                standalone = Some(bits);
+            }
             continue;
         };
         let mut pairs = Vec::new();
