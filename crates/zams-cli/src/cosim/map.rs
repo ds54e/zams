@@ -24,6 +24,14 @@ fn port_path(name: &str) -> Result<()> {
     name.split('.').try_for_each(identifier)
 }
 
+fn node_name(j: &mut Json<'_>) -> Result<String> {
+    let node = j.string()?;
+    if node.trim().is_empty() {
+        return Err(format!("empty node name at {}", j.pointer()).into());
+    }
+    Ok(node)
+}
+
 // Match the whole terminal only. In particular, neither a hierarchy suffix
 // nor a bare decimal suffix ("data0") is a bus alias.
 fn match_key(name: &str) -> String {
@@ -302,7 +310,7 @@ impl Settings {
     fn field(&mut self, key: &str, j: &mut Json<'_>) -> Result<()> {
         match key {
             "connectmodule" => self.module = Some(j.string()?),
-            "ref_node" => self.differential.reference = Some(j.string()?),
+            "ref_node" => self.differential.reference = Some(node_name(j)?),
             "vdiff_low" => self.differential.low = Some(j.finite()?),
             "vdiff_high" => self.differential.high = Some(j.finite()?),
             "domain" => self.domain = Some(j.string()?),
@@ -584,7 +592,7 @@ impl RealDrive {
                     return Err("COSIM-UDN-PORT: choose node or nodes".into())
                 }
                 ("domain" | "vdd" | "vss", _) if udn => settings.field(key, j)?,
-                ("return", _) => return_node = Some(j.string()?),
+                ("return", _) => return_node = Some(node_name(j)?),
                 ("r_ohm", _) if !udn => r = Some(j.resistance()?),
                 ("dc_v", _) => dc_v = Some(j.finite()?),
                 ("dc_r_ohm", _) => dc_r = Some(j.resistance()?),
@@ -699,7 +707,7 @@ impl SenseFields {
         match key {
             "delta_abs" => self.delta_abs = Some(j.nonnegative()?),
             "delta_rel" => self.delta_rel = j.nonnegative()?,
-            "ref_node" => self.reference = Some(j.string()?),
+            "ref_node" => self.reference = Some(node_name(j)?),
             "levels" => {
                 self.levels = j.array(Json::finite)?;
                 if self.levels.windows(2).any(|p| p[0] >= p[1]) {
@@ -878,8 +886,8 @@ impl PowerRail {
         j.object(|key, j| {
             match key {
                 "name" => name = Some(j.string()?),
-                "node" => node = Some(j.string()?),
-                "ref_node" => reference = j.string()?,
+                "node" => node = Some(node_name(j)?),
+                "ref_node" => reference = node_name(j)?,
                 "branch" => branch = Some(j.string()?),
                 "island" => island = Some(j.string()?),
                 _ => return Err(format!("unknown power_rails field {key:?}").into()),
@@ -1198,7 +1206,7 @@ impl Map {
                             .map(|d| [Some(d.rail.clone()), None]),
                     );
                 }
-                "probes" => map.probes = j.array(|j| j.string())?,
+                "probes" => map.probes = j.array(node_name)?,
                 "d2a" => map.d2a = j.array(Port::parse)?,
                 "a2d_real" => map.a2d_real = j.array(RealSense::parse)?,
                 "d2a_real" => map.d2a_real = j.array(|j| RealDrive::parse(j, None, false))?,
@@ -1235,6 +1243,14 @@ impl Map {
         }
         // Preserve array order within io, then inout, then inferred pads.
         split.extend(wires);
+        let explicit = !split.is_empty()
+            || !map.d2a.is_empty()
+            || !map.a2d.is_empty()
+            || !map.host.is_empty()
+            || !map.d2a_real.is_empty()
+            || !map.a2d_real.is_empty()
+            || !real_pairs.is_empty()
+            || !udn_pairs.is_empty();
         // Implicit supplies and release semantics apply to maps using extended IE settings.
         map.extended_ie = auto_connect.is_some()
             || domains
@@ -1441,6 +1457,11 @@ impl Map {
                     }
                 }
             }
+            for pin in map.d2a.iter().chain(&map.a2d) {
+                if let Some(&range) = map.controller_ranges.get(&pin.name) {
+                    super::ports::check_labels(range, pin.nodes.len())?;
+                }
+            }
         }
         if let Some(adc) = &map.capture {
             for source in super::sv_files(flags, includes)?.sources {
@@ -1573,6 +1594,7 @@ impl Map {
             .packed_drives()
             .chain(map.packed_senses().iter().map(|s| &s.port))
             .chain(map.d2a.iter().chain(&map.a2d).map(|p| &p.name))
+            .chain(map.host.iter().map(|p| &p.name))
         {
             port_path(name)?;
             if map.udn_shapes.contains_key(name) {
@@ -1604,6 +1626,22 @@ impl Map {
             if !seen.insert(name) {
                 return Err(format!("duplicate SV port {name:?}").into());
             }
+        }
+        // Pins may share a node, but only one may supply its pad load. Catch
+        // exact repeats even without a deck. Circuit::new resolves aliases.
+        let mut loads = BTreeSet::new();
+        for port in map.d2a.iter().chain(&map.a2d) {
+            let load = port.load();
+            if load.cap.is_some() || load.up.is_some() || load.down.is_some() {
+                for node in &port.nodes {
+                    if !loads.insert((port.island(), node)) {
+                        return Err(format!("duplicate map load owner for pad {node:?}").into());
+                    }
+                }
+            }
+        }
+        if explicit && decks.is_empty() && map.controller.is_none() {
+            super::ports::check_report(&map, flags, includes)?;
         }
         for file in map
             .islands
@@ -1641,9 +1679,21 @@ fn timing_check(j: &mut Json<'_>, kind: &str) -> Result<super::timing::Request> 
                 setup = Some(j.nonnegative()?);
                 hold = setup;
             }
-            "signal" | "pin" | "port" if kind == Kind::Pulse => data = Some(j.string()?),
-            "high_ps" | "min_high_ps" if kind == Kind::Pulse => setup = Some(j.nonnegative()?),
-            "low_ps" | "min_low_ps" if kind == Kind::Pulse => hold = Some(j.nonnegative()?),
+            "signal" | "pin" | "port" if kind == Kind::Pulse => {
+                if data.replace(j.string()?).is_some() {
+                    return Err("duplicate pulse signal".into());
+                }
+            }
+            "high_ps" | "min_high_ps" | "low_ps" | "min_low_ps" if kind == Kind::Pulse => {
+                let limit = if key.ends_with("high_ps") {
+                    &mut setup
+                } else {
+                    &mut hold
+                };
+                if limit.replace(j.nonnegative()?).is_some() {
+                    return Err(format!("duplicate pulse limit {key}").into());
+                }
+            }
             "data" if kind == Kind::SetupHold => data = Some(j.string()?),
             "clock" if kind == Kind::SetupHold => clock = Some(j.string()?),
             "setup_ps" if kind == Kind::SetupHold => setup = Some(j.nonnegative()?),
@@ -1695,8 +1745,8 @@ fn jitter(j: &mut Json<'_>) -> Result<super::jitter::Request> {
     let (mut start, mut stop, mut threshold, mut rising) = (0., None, 0., true);
     j.object(|key, j| {
         match key {
-            "node" => node = Some(j.string()?),
-            "ref_node" => reference = Some(j.string()?),
+            "node" => node = Some(node_name(j)?),
+            "ref_node" => reference = Some(node_name(j)?),
             "threshold_v" => threshold = j.finite()?,
             "edge" => {
                 rising = match j.string()?.as_str() {
