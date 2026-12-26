@@ -534,6 +534,12 @@ impl FrozenMatrix {
             scattering,
             ..
         } = lane;
+        self.stamp_at(hz, values, scattering)?;
+        lu.factor_frequency(values)
+            .map_err(|e| error(format!("AC at {hz} Hz: {e}")))
+    }
+
+    fn stamp_at(&self, hz: f64, values: &mut [Z], scattering: &mut Vec<Vec<Z>>) -> Result<()> {
         if !hz.is_finite() || hz < 0. {
             return Err(error("frequency must be finite and nonnegative"));
         }
@@ -563,8 +569,7 @@ impl FrozenMatrix {
             }
             scattering.push(s);
         }
-        lu.factor_frequency(values)
-            .map_err(|e| error(format!("AC at {hz} Hz: {e}")))
+        Ok(())
     }
 
     pub(super) fn sampler<'a, T>(
@@ -1502,6 +1507,11 @@ pub struct ModalSweep<T> {
     pub points: Vec<T>,
     pub interior_rows: usize,
     pub modes: usize,
+    /// Points retried by full LU after reduction. A static bypass counts zero.
+    pub fallback_count: usize,
+    /// Maxima over accepted points only, zero for an unused certificate.
+    pub worst_primal_residual: f64,
+    pub worst_adjoint_residual: f64,
 }
 
 impl<T> ModalSweep<T> {
@@ -1510,12 +1520,57 @@ impl<T> ModalSweep<T> {
             points,
             interior_rows: 0,
             modes: 0,
+            fallback_count: 0,
+            worst_primal_residual: 0.,
+            worst_adjoint_residual: 0.,
         }
     }
 }
 
+struct ModalTrial<T> {
+    points: Vec<Option<(T, f64, f64)>>,
+    interior_rows: usize,
+    modes: usize,
+}
+
+impl<T> ModalTrial<T> {
+    // Keep repeated frequencies distinct and never replay a successful projection.
+    fn finish(
+        self,
+        grid: &[f64],
+        direct: impl FnOnce(&[f64]) -> Result<Vec<T>>,
+    ) -> Result<ModalSweep<T>> {
+        let failed: Vec<_> = grid
+            .iter()
+            .zip(&self.points)
+            .filter_map(|(&hz, p)| p.is_none().then_some(hz))
+            .collect();
+        let mut replacements = if failed.is_empty() {
+            Vec::new()
+        } else {
+            direct(&failed)?
+        }
+        .into_iter();
+        let mut sweep = ModalSweep::direct(Vec::with_capacity(grid.len()));
+        sweep.interior_rows = self.interior_rows;
+        sweep.modes = self.modes;
+        sweep.fallback_count = failed.len();
+        for sample in self.points {
+            let point = if let Some((point, p, a)) = sample {
+                sweep.worst_primal_residual = sweep.worst_primal_residual.max(p);
+                sweep.worst_adjoint_residual = sweep.worst_adjoint_residual.max(a);
+                point
+            } else {
+                replacements.next().unwrap()
+            };
+            sweep.points.push(point);
+        }
+        Ok(sweep)
+    }
+}
+
 // Order retained rows as [RC ports, other active MNA rows]. The port
-// model uses [RC ports, interior]. Probe bindings never change the cut.
+// model uses [RC ports, interior]. Mx retains already bound probes.
 struct ModalCut {
     index: Vec<usize>,
     kept: Vec<usize>,
@@ -1525,11 +1580,29 @@ struct ModalCut {
 impl ModalCut {
     fn new(circuit: &Circuit, output: (Node, Node)) -> Option<Self> {
         let c = &circuit.core;
-        // Allow only known, affine small-signal laws. In particular an
-        // opaque model (including NQS), a delayed BJT or a quiet resistor
-        // cannot be identified by inspecting its tangent at one frequency.
-        if c.traits.osdi
-            || c.devices.len() != c.mos1_group.len() + c.bjts.len() + c.diode_charge_count
+        // DeviceEval supplies only Jf and Jq. Require its declarations of
+        // time independence and a memoryless law (including built-in QS BSIM4).
+        // Reject all propagation, scattering (including skin/RLGC) and DC
+        // overrides before biasing. A frozen tangent cannot prove affinity.
+        if c.devices
+            .iter()
+            .any(|d| !d.0.is_time_invariant() || d.0.checkpoint_fingerprint().is_none())
+            || c.osdi_absdelay
+            || !c.dc_chords.is_empty()
+            || !c.lumped_channels.is_empty()
+            || !c.tlines.is_empty()
+            || !c.delay_taps.is_empty()
+            || c.recipes.iter().any(|(r, _)| {
+                let nqs = |s: &str| s.to_ascii_lowercase().ends_with("nqsmod");
+                !r.model.eq_ignore_ascii_case("bsim4_ecl")
+                    || !r.library.has_time_independent_stamp()
+                    || !r.inputs.strings.is_empty()
+                    || r.inputs
+                        .numeric
+                        .iter()
+                        .any(|(k, v)| nqs(k) && f64::from_bits(*v) != 0.)
+                    || r.instance.iter().any(|(k, v)| nqs(k) && *v != 0.)
+            })
             || c.bjts.iter().any(|b| b.excess_delay() != 0.)
             || !c.temperature_rows.is_empty()
             || c.resistor_temperatures
@@ -1554,6 +1627,12 @@ impl ModalCut {
         {
             return None;
         }
+        if let Some(native) = &circuit.workspace.lock().unwrap().native {
+            let pool = native.pool.lock().unwrap();
+            if pool.devices.iter().any(|a| !a.supports_bsim4_noise()) {
+                return None;
+            }
+        }
         let mut active = c.current_rows.clone();
         let mut keep = |v: Node| {
             if v != GROUND {
@@ -1575,6 +1654,16 @@ impl ModalCut {
         }
         for d in &c.devices {
             d.0.nodes().iter().copied().for_each(&mut keep);
+        }
+        for layout in c.layouts.iter() {
+            layout.rows().iter().for_each(|&i| keep(Node(i)));
+        }
+        if circuit.modal_default() {
+            keep(output.0);
+            keep(output.1);
+            for &i in &circuit.observations.bindings.lock().unwrap().rows {
+                keep(Node(i));
+            }
         }
         let n = active.len();
         let inside = |v: Node| v != GROUND && !active[v.0];
@@ -1713,7 +1802,8 @@ impl ModalCut {
         if rom.order() >= self.index.len() - n {
             return Err(error("unreduced RC interior"));
         }
-        Ok(ModalNetwork { active, rom })
+        let lifts = PortLift::build(&g, &c, p, 2 * rom.order().div_ceil(p) + 2)?;
+        Ok(ModalNetwork { active, rom, lifts })
     }
 
     fn sources(&self, circuit: &Circuit, bias: &[f64]) -> Result<Vec<BiasNoise>> {
@@ -1738,6 +1828,86 @@ struct ModalNetwork {
     // Column-major active G,C with the mesh taps removed.
     active: Vec<(f64, f64)>,
     rom: RcRom,
+    lifts: Vec<PortLift>,
+}
+
+// RcRom exports port admittance only. Recover physical rows independently
+// using Lanczos on Gii^-1 Cii in the Gii inner product, one start per port.
+// The interior and both couplings are reciprocal, so A^T uses the same lift.
+struct PortLift {
+    dc: Vec<f64>,
+    modes: Vec<(f64, f64, Vec<f64>)>, // subdiagonal, diagonal, basis vector
+}
+
+impl PortLift {
+    fn build(
+        g: &crate::linear::Matrix,
+        c: &crate::linear::Matrix,
+        p: usize,
+        order: usize,
+    ) -> Result<Vec<Self>> {
+        use super::condense::lanczos3d::Border;
+        use crate::linear::ldl_railless::{LdlWorkspace, Plan};
+        let (g, gb) = Border::split(g, p)?;
+        let (c, cb) = Border::split(c, p)?;
+        let a = Csc::from(&g);
+        let fail = |_| error("singular modal lift");
+        let plan = Plan::build_interior(g.dim(), &a.offsets, &a.row_indices).map_err(fail)?;
+        let mut ws = LdlWorkspace::new(&plan);
+        plan.factor_into(&a.values, &mut ws).map_err(fail)?;
+        let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(a, b)| a * b).sum::<f64>();
+        let mut lifts = Vec::new();
+        for (mut dc, mut rhs) in gb.ib.into_iter().zip(cb.ib) {
+            plan.apply_into(&ws, &mut dc).map_err(fail)?;
+            dc.iter_mut().for_each(|v| *v = -*v);
+            for (r, v) in rhs.iter_mut().zip(c.product_rows(&dc)) {
+                *r += v;
+            }
+            let mut modes = Vec::new();
+            let mut prev = vec![0.; g.dim()];
+            for _ in 0..order {
+                let mut q = rhs.clone();
+                plan.apply_into(&ws, &mut q).map_err(fail)?;
+                let beta = dot(&q, &rhs).sqrt();
+                if beta == 0. {
+                    break;
+                }
+                q.iter_mut().for_each(|x| *x /= beta);
+                let mut next = c.product(&q);
+                let alpha = dot(&q, &next);
+                for ((v, r), old) in next.iter_mut().zip(&mut rhs).zip(&prev) {
+                    *r /= beta;
+                    *v -= alpha * *r + beta * old;
+                }
+                modes.push((beta, alpha, q));
+                prev = rhs;
+                rhs = next;
+            }
+            lifts.push(Self { dc, modes });
+        }
+        Ok(lifts)
+    }
+
+    fn add(&self, hz: f64, port: Z, interior: &mut [Z]) {
+        // Eliminate I + s T from the far end, then propagate from the port.
+        let s = Z::new(0., hz * std::f64::consts::TAU);
+        let mut ratios = vec![Z::default(); self.modes.len()];
+        let mut d = ONE;
+        for ((b, a, _), ratio) in self.modes.iter().zip(&mut ratios).rev() {
+            *ratio = (s * -*b) / (d + s * *a);
+            d = ONE + s * *b * *ratio;
+        }
+        let mut weight = port;
+        for (x, v) in interior.iter_mut().zip(&self.dc) {
+            *x += port * *v;
+        }
+        for ((_, _, q), ratio) in self.modes.iter().zip(ratios) {
+            weight = weight * ratio;
+            for (x, v) in interior.iter_mut().zip(q) {
+                *x += weight * *v;
+            }
+        }
+    }
 }
 
 // All norms in the perturbation test are Euclidean or Frobenius upper
@@ -1756,8 +1926,10 @@ fn phasor_dot(a: &[Z], b: &[Z]) -> Z {
     sum.value()
 }
 
+#[derive(Default)]
 struct ModalResponse {
     hz: f64,
+    x: Vec<Z>,
     gain: Z,
     gain_error: f64,
     // B approximates A^-1. The exact output adjoint is h + delta^T B.
@@ -1770,6 +1942,15 @@ struct ModalResponse {
 }
 
 impl ModalNetwork {
+    fn lift(&self, cut: &ModalCut, hz: f64, kept: &[Z]) -> Vec<Z> {
+        let mut all = kept.to_vec();
+        all.resize(cut.index.len(), Z::default());
+        for (port, &v) in self.lifts.iter().zip(kept) {
+            port.add(hz, v, &mut all[kept.len()..]);
+        }
+        cut.index.iter().map(|&i| all[i]).collect()
+    }
+
     fn at(
         &self,
         hz: f64,
@@ -1791,8 +1972,18 @@ impl ModalNetwork {
             }
         }
         lu.factor_frequency(&a)?;
-        let mut inverse = vec![vec![Z::default(); n]; n];
         let mut work = vec![Z::default(); n];
+        let mut primal = drive.to_vec();
+        lu.solve(&mut primal, &mut work);
+        // Full AC has no specified output. It needs only the forward solve.
+        if output.0 == output.1 {
+            return Ok(ModalResponse {
+                hz,
+                x: primal,
+                ..Default::default()
+            });
+        }
+        let mut inverse = vec![vec![Z::default(); n]; n];
         let mut residual = 0_f64;
         for (i, row) in inverse.iter_mut().enumerate() {
             row[i] = ONE;
@@ -1829,7 +2020,9 @@ impl ModalNetwork {
         // an ideal source should not dominate the bound on a small load.
         // Use delta^T = (e + delta)^T L before contracting with B drive.
         let x: Vec<_> = inverse.iter().map(|row| phasor_dot(row, drive)).collect();
-        let gain_error = ((2. + delta) * residual * phasor_norm(x.iter().copied())
+        let forward = value(&primal, output.0) - value(&primal, output.1);
+        let gain_error = ((forward - gain).abs()
+            + (2. + delta) * residual * phasor_norm(x.iter().copied())
             + (hp + delta * port_norm) * y_error * phasor_norm(x[..p].iter().copied()))
             / gain.abs();
         if !(margin > 0.
@@ -1841,6 +2034,7 @@ impl ModalNetwork {
         }
         Ok(ModalResponse {
             hz,
+            x: primal,
             gain,
             gain_error,
             inverse,
@@ -1854,7 +2048,12 @@ impl ModalNetwork {
 }
 
 impl ModalResponse {
-    fn noise(&self, sources: &[BiasNoise], thermal: f64) -> Result<NoisePoint> {
+    fn noise(
+        &self,
+        sources: &[BiasNoise],
+        thermal: f64,
+        native: impl Fn(&[Z]) -> Result<f64>,
+    ) -> Result<NoisePoint> {
         let p = self.y.len().isqrt();
         let port = &self.h[..p];
         // Twiss/Nyquist after eliminating the unit-conductance modes:
@@ -1874,12 +2073,12 @@ impl ModalResponse {
             }
             Ok(power)
         };
-        let mut power = dissipated(port)?;
+        let mut power = dissipated(port)? + native(&self.h)?;
         // Trace of B S B^H bounds the squared response of the noise
         // covariance S to a unit adjoint perturbation.
         let mut trace = 0.;
         for row in &self.inverse {
-            trace += dissipated(&row[..p])?;
+            trace += dissipated(&row[..p])? + native(row)?;
         }
         for src in sources {
             let psd = src.density(self.hz)?;
@@ -1910,6 +2109,44 @@ impl ModalResponse {
     }
 }
 
+// W[j,j] = 1 / max_i |M[i,j]| for M = A or A^T. Work entirely in
+// original MNA order, including branch currents and every interior row.
+fn certified_residual(
+    pattern: &CscPattern,
+    stamp: &[Z],
+    x: &[Z],
+    b: &[Z],
+    transpose: bool,
+) -> Result<f64> {
+    let mut sums = vec![ComplexSum::default(); b.len()];
+    let mut scales = vec![0_f64; b.len()];
+    for (j, col) in pattern.col_ptr.windows(2).enumerate() {
+        for k in col[0]..col[1] {
+            let i = pattern.row_idx[k];
+            let (r, c) = if transpose { (j, i) } else { (i, j) };
+            sums[r].add_product(stamp[k], x[c]);
+            scales[c] = scales[c].max(stamp[k].abs());
+        }
+    }
+    let (mut defect, mut drive) = (0_f64, 1e-30_f64);
+    for ((mut sum, scale), &rhs) in sums.into_iter().zip(scales).zip(b) {
+        sum.add(rhs * -1.);
+        let r = sum.value().abs() / scale;
+        let d = rhs.abs() / scale;
+        if !(r.is_finite() && d.is_finite() && scale.is_finite()) {
+            return Err(error("invalid full modal residual"));
+        }
+        defect = defect.max(r);
+        drive = drive.max(d);
+    }
+    let relative = defect / drive;
+    if relative <= 1e-9 {
+        Ok(relative)
+    } else {
+        Err(error("uncertified full modal residual"))
+    }
+}
+
 struct ModalRequest<'a> {
     frequencies: &'a [f64],
     workers: usize,
@@ -1923,9 +2160,10 @@ impl ModalRequest<'_> {
         cut: &ModalCut,
         circuit: &Circuit,
         matrix: &FrozenMatrix,
-        project: impl Fn(&ModalResponse) -> Result<T> + Sync,
-    ) -> Result<ModalSweep<T>> {
+        project: impl Fn(ModalResponse) -> Result<T> + Sync,
+    ) -> Result<ModalTrial<T>> {
         let high = self.frequencies.iter().copied().fold(0., f64::max);
+        let high = if high == 0. { 1. } else { high };
         let network = cut.reduce(circuit, matrix, high, self.workers)?;
         let output = (
             cut.retained(self.output.0).unwrap(),
@@ -1939,26 +2177,42 @@ impl ModalRequest<'_> {
             row_idx: (0..n).cycle().take(n * n).collect(),
         };
         let symbolic = ComplexGpLu::analyze(&pattern)?;
+        let selector = circuit.output_selector(self.output)?;
         let mut lanes = (0..self.workers.min(self.frequencies.len()))
             .map(|_| symbolic.new_workspace())
             .collect::<Result<Vec<_>>>()?;
         let points = schedule_chunks(
             &mut lanes,
             self.frequencies,
-            || Ok(()),
-            |_, lu, _, grid, points| {
+            || Ok(vec![Z::default(); matrix.conductance.len()]),
+            |stamp, lu, _, grid, points| {
                 lu.start_frequency_chunk();
                 for &hz in grid {
-                    points.push(project(&network.at(hz, lu, output, &drive)?)?);
+                    let mut sample = || -> Result<_> {
+                        matrix.stamp_at(hz, stamp, &mut Vec::new())?;
+                        let mut point = network.at(hz, lu, output, &drive)?;
+                        point.x = network.lift(cut, hz, &point.x);
+                        let primal =
+                            certified_residual(&matrix.pattern, stamp, &point.x, &self.rhs, false)?;
+                        let mut adjoint = 0.;
+                        if output.0 != output.1 {
+                            let z = network.lift(cut, hz, &point.h);
+                            adjoint =
+                                certified_residual(&matrix.pattern, stamp, &z, &selector, true)?;
+                        }
+                        Ok((project(point)?, primal, adjoint))
+                    };
+                    points.push(sample().ok());
                 }
                 Ok(())
             },
         )?;
-        // A sibling may have bound an interior probe during the sweep.
-        if !cut.unobserved(circuit) {
+        // A sibling may have bound an interior probe during a projection.
+        // Full AC already supplies every row and must never replay callbacks.
+        if output.0 != output.1 && !cut.unobserved(circuit) {
             return Err(error("late modal interior observation"));
         }
-        Ok(ModalSweep {
+        Ok(ModalTrial {
             points,
             interior_rows: cut.index.len() - n,
             modes: network.rom.order(),
@@ -1967,9 +2221,12 @@ impl ModalRequest<'_> {
 }
 
 impl Circuit {
+    fn modal_default(&self) -> bool {
+        matches!(self.reduced_preset, Some(super::ReducedPreset::Mx { .. }))
+    }
+
     /// Opt in to a certified RC projection of V(output.0) - V(output.1).
-    /// Returns one phasor per frequency, in caller order. No hidden node
-    /// voltages are synthesized. A decline uses the ordinary AC sweep.
+    /// Also certifies the transpose response of this selector.
     pub fn modal_ac_sweep(
         &self,
         frequencies: &[f64],
@@ -1978,6 +2235,20 @@ impl Circuit {
         workers: usize,
         backend: &Backend,
     ) -> Result<ModalSweep<Z>> {
+        self.modal_ac_points(frequencies, output, source, workers, backend, |point| {
+            value(&point.x, output.0) - value(&point.x, output.1)
+        })
+    }
+
+    fn modal_ac_points<T: Send>(
+        &self,
+        frequencies: &[f64],
+        output: (Node, Node),
+        source: Option<&str>,
+        workers: usize,
+        backend: &Backend,
+        project: impl Fn(&mut AcPoint) -> T + Sync,
+    ) -> Result<ModalSweep<T>> {
         let rhs = self.validated_ac_rhs(frequencies, source, workers)?;
         self.output_selector(output)?;
         if let Some(cut) = ModalCut::new(self, output) {
@@ -1987,22 +2258,25 @@ impl Circuit {
                 output,
                 rhs,
             };
-            let attempt = self.with_phase_sweep(backend, |c, _, matrix| {
-                Ok(request.sweep(&cut, c, &matrix, |point| Ok(point.gain)).ok())
-            })?;
-            if let Some(sweep) = attempt {
-                return Ok(sweep);
+            let matrix = self.with_phase_sweep(backend, |_, _, matrix| Ok(matrix))?;
+            if let Ok(sweep) = request.sweep(&cut, self, &matrix, |point| {
+                Ok(project(&mut AcPoint {
+                    frequency_hz: point.hz,
+                    x: point.x,
+                }))
+            }) {
+                return sweep.finish(frequencies, |grid| {
+                    Self::ac_lu(matrix, grid, workers, request.rhs, project)
+                });
             }
         }
-        self.map_ac_frequencies_ref(frequencies, source, workers, backend, |point| {
-            value(&point.x, output.0) - value(&point.x, output.1)
-        })
-        .map(ModalSweep::direct)
+        self.map_ac_points_with(frequencies, source, workers, None, backend, project)
+            .map(ModalSweep::direct)
     }
 
     /// Opt in to total noise using the reciprocal RC port covariance.
     /// Individual source rankings still require the physical network.
-    /// A failed eligibility or accuracy check retries the full grid.
+    /// Only failed frequencies retry the full transpose solve.
     pub fn modal_noise_sweep(
         &self,
         frequencies: &[f64],
@@ -2027,16 +2301,29 @@ impl Circuit {
                     Ok(cut
                         .sources(c, bias)
                         .and_then(|sources| {
-                            request.sweep(&cut, c, &matrix, |point| point.noise(&sources, thermal))
+                            request.sweep(&cut, c, &matrix, |point| {
+                                point.noise(&sources, thermal, |row| {
+                                    if !c.core.traits.osdi {
+                                        return Ok(0.);
+                                    }
+                                    c.native_noise_power(0., bias, point.hz, |r| {
+                                        cut.retained(c.noise_tape_row(r))
+                                            .map_or(Z::new(f64::NAN, 0.), |node| value(row, node))
+                                            .into()
+                                    })
+                                })
+                            })
                         })
                         .ok())
                 })?;
                 if let Some(sweep) = attempt {
-                    return Ok(sweep);
+                    return sweep.finish(frequencies, |grid| {
+                        self.direct_noise(grid, output, source, workers, backend)
+                    });
                 }
             }
         }
-        self.noise_sweep_with_workers(frequencies, output, source, workers, backend)
+        self.direct_noise(frequencies, output, source, workers, backend)
             .map(ModalSweep::direct)
     }
 }
@@ -2231,12 +2518,13 @@ impl Circuit {
         backend: &Backend,
         project: impl Fn(AcPoint) -> T + Sync,
     ) -> Result<Vec<T>> {
-        self.map_ac_points(frequencies, source, workers, backend, |point| {
+        self.map_ac_with_report(frequencies, source, workers, backend, |point| {
             project(AcPoint {
                 frequency_hz: point.frequency_hz,
                 x: std::mem::take(&mut point.x),
             })
         })
+        .map(|s| s.points)
     }
 
     /// Like [`Self::map_ac_frequencies`], but linearize `G(x) + j 2πf C(x)`
@@ -2269,20 +2557,27 @@ impl Circuit {
         backend: &Backend,
         project: impl Fn(&AcPoint) -> T + Sync,
     ) -> Result<Vec<T>> {
-        self.map_ac_points(frequencies, source, workers, backend, |point| {
+        self.map_ac_with_report(frequencies, source, workers, backend, |point| {
             project(point)
         })
+        .map(|s| s.points)
     }
 
-    fn map_ac_points<T: Send>(
+    /// Preset-dispatched AC with per-sweep certification statistics.
+    pub fn map_ac_with_report<T: Send>(
         &self,
         frequencies: &[f64],
         source: Option<&str>,
         workers: usize,
         backend: &Backend,
         project: impl Fn(&mut AcPoint) -> T + Sync,
-    ) -> Result<Vec<T>> {
+    ) -> Result<ModalSweep<T>> {
+        if self.modal_default() {
+            let full = (GROUND, GROUND);
+            return self.modal_ac_points(frequencies, full, source, workers, backend, project);
+        }
         self.map_ac_points_with(frequencies, source, workers, None, backend, project)
+            .map(ModalSweep::direct)
     }
 
     fn validated_ac_rhs(
@@ -2354,6 +2649,16 @@ impl Circuit {
         if let Some(points) = matrix.try_ldl_ac_sweep(frequencies, &rhs, workers, &project)? {
             return Ok(points);
         }
+        Self::ac_lu(matrix, frequencies, workers, rhs, project)
+    }
+
+    fn ac_lu<T: Send>(
+        matrix: FrozenMatrix,
+        frequencies: &[f64],
+        workers: usize,
+        rhs: Vec<Z>,
+        project: impl Fn(&mut AcPoint) -> T + Sync,
+    ) -> Result<Vec<T>> {
         PlannedSweep::new(&matrix, frequencies).run(
             frequencies,
             workers,
@@ -2465,6 +2770,34 @@ impl Circuit {
     }
 
     pub fn noise_sweep_with_workers(
+        &self,
+        frequencies: &[f64],
+        output: (Node, Node),
+        source: &str,
+        workers: usize,
+        backend: &Backend,
+    ) -> Result<Vec<NoisePoint>> {
+        self.noise_sweep_with_report(frequencies, output, source, workers, backend)
+            .map(|s| s.points)
+    }
+
+    /// Preset-dispatched total noise with per-sweep certification statistics.
+    pub fn noise_sweep_with_report(
+        &self,
+        frequencies: &[f64],
+        output: (Node, Node),
+        source: &str,
+        workers: usize,
+        backend: &Backend,
+    ) -> Result<ModalSweep<NoisePoint>> {
+        if self.modal_default() {
+            return self.modal_noise_sweep(frequencies, output, source, workers, backend);
+        }
+        self.direct_noise(frequencies, output, source, workers, backend)
+            .map(ModalSweep::direct)
+    }
+
+    fn direct_noise(
         &self,
         frequencies: &[f64],
         output: (Node, Node),
