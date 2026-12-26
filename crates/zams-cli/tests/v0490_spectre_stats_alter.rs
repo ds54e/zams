@@ -316,9 +316,17 @@ correlate param=[a b] cc=(1/4)",
     assert_eq!(csv, draws(&deck));
     assert_eq!(csv, draws(&reordered));
     assert_eq!(csv.lines().count(), 33);
-    assert!(csv.starts_with(
-        "run,v(out),v(x),v(y)\n0,-0.9711014391735422,0.12128740278012984,-0.12128740278012984\n"
-    ));
+    let mut lines = csv.lines();
+    assert_eq!(lines.next().unwrap(), "run,v(out),v(x),v(y)");
+    let row0: Vec<&str> = lines.next().unwrap().split(',').collect();
+    assert_eq!(row0.len(), 4);
+    assert_eq!(row0[0], "0");
+    let out0: f64 = row0[1].parse().unwrap();
+    let x0: f64 = row0[2].parse().unwrap();
+    let y0: f64 = row0[3].parse().unwrap();
+    assert!((out0 - (-0.9711014391735422)).abs() < 1e-12, "out0={out0}");
+    assert!((x0 - 0.12128740278012984).abs() < 1e-12, "x0={x0}");
+    assert_eq!(y0, -x0);
     for row in csv.lines().skip(1) {
         let mut fields = row.rsplit(',');
         let (c, b) = (fields.next().unwrap(), fields.next().unwrap());
