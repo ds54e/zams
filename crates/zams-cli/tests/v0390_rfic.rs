@@ -170,6 +170,168 @@ fn rfic_cubic_intercepts_and_unbracketed_compression() {
     ));
 }
 
+#[test]
+fn rfic_first_compression_crossing_and_clipped_sweeps() {
+    let f = Fixture::new();
+    f.file(
+        "recover.sp",
+        &include_str!("sp/cubic.sp").replace(
+            "4*v(in)-12*v(in)*v(in)*v(in)",
+            "4*v(in)-12*v(in)^3+40*v(in)^5",
+        ),
+    );
+    // With t = input peak voltage squared, the fundamental relative to
+    // small-signal gain is 1 - 2.25 t + 6.25 t². It recovers above +5 dBm.
+    let t = (2.25 - (2.25_f64.powi(2) - 25. * (1. - 10_f64.powf(-0.05))).sqrt()) / 12.5;
+    let first = 10. * (1000. * t / 80.).log10();
+    let gain = 10. * 2_f64.log10();
+    let test = |name: &str, start: i32, step: i32| {
+        format!(
+            r#"{{"name":"{name}","kind":"linearity","netlist":"recover.sp",
+            "f1_hz":"1meg","rs_ohm":40,"rl_ohm":80,"p1db":true,
+            "start_dbm":{start},"stop_dbm":8,"step_db":{step},
+            "limits":{{"min_gain_db":3,"min_input_p1db_dbm":-8}}}}"#
+        )
+    };
+    let tests = [
+        test("bracket", -8, 4),
+        test("already_compressed", 0, 4),
+        test("missed_dip", -8, 16),
+    ];
+    let doc = f.study(&tests.join(","), 5);
+    let runs = doc["runs"].array();
+    assert_eq!(runs.len(), 3);
+    close(cell(&runs[0], 0, "input_p1db_dbm").number(), first, 0.01);
+    close(
+        cell(&runs[0], 0, "output_p1db_dbm").number(),
+        first + gain - 1.,
+        0.01,
+    );
+    for run in &runs[1..] {
+        close(cell(run, 0, "gain_db").number(), gain, 1e-10);
+        for metric in ["input_p1db_dbm", "output_p1db_dbm"] {
+            assert!(matches!(cell(run, 0, metric), Json::Null));
+        }
+    }
+    let missing = doc["checks"]
+        .array()
+        .iter()
+        .filter(|c| c["status"].string() == "INCONCLUSIVE")
+        .collect::<Vec<_>>();
+    assert_eq!(missing.len(), 4);
+    assert!(missing
+        .iter()
+        .all(|c| c["reason"].string().contains("bracket")));
+}
+
+#[test]
+fn rfic_ip3_needs_two_resolved_small_signal_points() {
+    let f = Fixture::new();
+    f.file("cubic.sp", include_str!("sp/cubic.sp"));
+    let intercept_mw = 1000. / 80. * 4. / 9.;
+    // Each sweep has only its start and its clipped stop. Straddle the
+    // 0.05 dB small-signal gate, then try two adjacent binary64 inputs.
+    let stop = |loss: f64| 10. * (intercept_mw * (1. - 10_f64.powf(-loss / 20.))).log10();
+    let test = |name: &str, hi: f64| {
+        format!(
+            r#"{{"name":"{name}","kind":"linearity","netlist":"cubic.sp",
+            "f1_hz":"1meg","f2_hz":"1.25meg","rs_ohm":40,"rl_ohm":80,
+            "start_dbm":-20,"stop_dbm":{hi},"step_db":10,
+            "limits":{{"min_iip3_dbm":0,"min_oip3_dbm":0}}}}"#
+        )
+    };
+    let tests = [
+        test("inside", stop(0.049)),
+        test("outside", stop(0.051)),
+        test("roundoff", (-20_f64).next_up()),
+    ];
+    let doc = f.study(&tests.join(","), 5);
+    let runs = doc["runs"].array();
+    assert_eq!(runs.len(), 3);
+    let iip3 = 10. * intercept_mw.log10();
+    close(cell(&runs[0], 0, "iip3_dbm").number(), iip3, 1e-6);
+    close(
+        cell(&runs[0], 0, "oip3_dbm").number(),
+        iip3 + 10. * 2_f64.log10(),
+        1e-6,
+    );
+    for run in &runs[1..] {
+        for metric in ["iip3_dbm", "oip3_dbm"] {
+            assert!(matches!(cell(run, 0, metric), Json::Null));
+        }
+    }
+    for check in &doc["checks"].array()[2..] {
+        assert_eq!(check["status"].string(), "INCONCLUSIVE");
+        assert!(check["reason"].string().contains("IM3"));
+    }
+}
+
+#[test]
+fn rfic_recovered_magnitude_is_not_a_weak_signal_ip3_pair() {
+    let f = Fixture::new();
+    f.file("cubic.sp", include_str!("sp/cubic.sp"));
+    let test = |name: &str, sweep: &str| {
+        format!(
+            r#"{{"name":"{name}","kind":"linearity","netlist":"cubic.sp",
+            "rs_ohm":40,"rl_ohm":80,"f1_hz":"1meg","f2_hz":"1.25meg",{sweep}}}"#
+        )
+    };
+    // At twice the intercept power (10.458 dBm), the cubic fundamental
+    // has reversed sign and its magnitude mimics the linear response.
+    let hot = r#""start_dbm":10.455,"stop_dbm":10.458,"step_db":0.001"#;
+    let tests = [
+        test("hot", hot),
+        test(
+            "clipped",
+            r#""p1db":true,"start_dbm":0,"stop_dbm":10.458,"step_db":10.455"#,
+        ),
+        // Here the first two points establish a valid IP3. Only the search
+        // for compression goes above the intercept.
+        test(
+            "both",
+            r#""p1db":true,"start_dbm":-50,"stop_dbm":9,"step_db":29"#,
+        ),
+    ];
+    let doc = f.study(&tests.join(","), 5);
+    let [hot, clipped, both] = doc["runs"].array() else {
+        panic!("missing linearity runs");
+    };
+    for run in [hot, clipped] {
+        for metric in ["iip3_dbm", "oip3_dbm"] {
+            assert!(matches!(cell(run, 0, metric), Json::Null));
+        }
+    }
+    assert!(matches!(cell(clipped, 0, "input_p1db_dbm"), Json::Null));
+    close(cell(both, 0, "input_p1db_dbm").number(), -2.19, 0.02);
+    close(cell(both, 0, "iip3_dbm").number(), 7.447275, 1e-6);
+}
+
+#[test]
+fn rfic_hb_ip3_rejects_overlapping_or_unrepresentable_sidebands() {
+    let f = Fixture::new();
+    f.file("cubic.sp", include_str!("sp/cubic.sp"));
+    let test = |f2: f64| {
+        format!(
+            r#"{{"name":"ip3","kind":"linearity","netlist":"cubic.sp",
+            "f1_hz":"1meg","f2_hz":{f2},"rs_ohm":40,"rl_ohm":80,
+            "harmonics":2,"start_dbm":-55,"stop_dbm":-50}}"#
+        )
+    };
+    for hz in [1.5e6, 1.5e6_f64.next_up(), 1e308] {
+        assert!(f.study(&test(hz), 3)["runs"].array().is_empty());
+    }
+    // A real detuning separates the grids. At 2.5 F1 the overlapping
+    // bins are already outside the retained two harmonics.
+    for hz in [1_500_000.000_1, 2.5e6] {
+        let doc = f.study(&test(hz), 0);
+        close(
+            cell(&doc["runs"].array()[0], 0, "iip3_dbm").number(),
+            10. * (1000_f64 / 80. * 4. / 9.).log10(),
+            1e-6,
+        );
+    }
+}
+
 const PA: &str = "Thevenin PA with independent collector and bias supplies
 P1 in 0 port=1 z0=50
 Rin in 0 150
@@ -259,6 +421,183 @@ fn rfic_nonpositive_dc_is_inconclusive_and_bad_rail_is_input() {
     assert!(doc["diagnostics"].array()[0]["message"]
         .string()
         .contains("supply"));
+}
+
+#[test]
+fn rfic_net_dc_and_drain_supply_fail_closed_independently() {
+    let f = Fixture::new();
+    // Back-feed one rail from a controlled current source. Vdd normally
+    // supplies 40 mW and Vaux supplies 5 mW. Exercise both load paths.
+    let tests = [
+        ("cancel", "Gback 0 aux rail 0 0.0225"),
+        ("roundoff", "Gback 0 aux rail 0 0.02249999999999999"),
+        ("negative", "Gback 0 aux rail 0 0.03"),
+        ("drain", "Gback 0 rail aux 0 0.022"),
+    ]
+    .map(|(name, source)| {
+        f.file(
+            &format!("{name}.sp"),
+            &PA.replace(".end", &format!("{source}\n.end")),
+        );
+        let load = if matches!(name, "negative" | "drain") {
+            r#""loads_ohm":[[50,0]]"#
+        } else {
+            r#""gamma":[[0,0]]"#
+        };
+        format!(
+            r#"{{"name":"{name}","netlist":"{name}.sp","kind":"pa","f1_hz":"1g",
+            "pin_dbm":-10,"supply":"Vdd",{load},
+            "limits":{{"min_pae_pct":-100,"min_pae_available_pct":-100,"min_efficiency_pct":0}}}}"#
+        )
+    });
+    let doc = f.study(&tests.join(","), 5);
+    assert_eq!(doc["status"].string(), "INCONCLUSIVE");
+    let runs = doc["runs"].array();
+    assert_eq!(runs.len(), 4);
+    for (run, net) in runs.iter().zip([0., 0., -0.015, 0.001]) {
+        let at = |s| cell(run, 0, s).number();
+        close(at("p_dc_w"), net, 1e-14);
+        close(at("p_out_w"), 0.000625, 1e-13);
+        close(at("p_in_w"), 0.000075, 1e-13);
+        close(at("p_avail_w"), 0.0001, 1e-13);
+        if net <= 0. {
+            close(at("p_supply_w"), 0.04, 1e-14);
+            close(at("efficiency_pct"), 1.5625, 1e-9);
+            for metric in ["pae_pct", "pae_available_pct"] {
+                assert!(matches!(cell(run, 0, metric), Json::Null));
+            }
+        } else {
+            close(at("p_supply_w"), -0.004, 1e-14);
+            assert!(matches!(cell(run, 0, "efficiency_pct"), Json::Null));
+            close(at("pae_pct"), 55., 1e-9);
+            close(at("pae_available_pct"), 52.5, 1e-9);
+        }
+    }
+    let checks = doc["checks"].array();
+    assert_eq!(checks.len(), 12);
+    assert_eq!(
+        checks
+            .iter()
+            .filter(|c| c["status"].string() == "INCONCLUSIVE")
+            .count(),
+        7
+    );
+}
+
+#[test]
+fn rfic_resolves_near_unity_gain_and_keeps_zero_output_in_watts() {
+    let f = Fixture::new();
+    let pa = PA
+        .replace("Rin in 0 150", "Rin in 0 50")
+        .replace("Rout src out 70", "Rout src out 50");
+    let tests = [
+        ("loss", "1.999999999999"),
+        ("gain", "2.000000000001"),
+        ("off", "0"),
+    ]
+    .map(|(name, gain)| {
+        f.file(
+            &format!("{name}.sp"),
+            &pa.replace("in 0 4", &format!("in 0 {gain}")),
+        );
+        format!(
+            r#"{{"name":"{name}","netlist":"{name}.sp","kind":"pa",
+            "f1_hz":"1g","pin_dbm":0,"supply":"Vdd"}}"#
+        )
+    });
+    let doc = f.study(&tests.join(","), 5);
+    let [loss, gain, off] = doc["runs"].array() else {
+        panic!("expected all three PA measurements");
+    };
+    for (run, sign) in [(loss, -1.), (gain, 1.)] {
+        let at = |s| cell(run, 0, s).number();
+        let delta = (at("p_out_w") - 1e-3) / 1e-3;
+        assert!(delta * sign > 0. && delta.abs() < 2e-12);
+        // Here the quadratic term in ln(1 + delta) is below 2e-24.
+        for metric in ["pout_dbm", "gain_db"] {
+            close(at(metric), 10. * delta / std::f64::consts::LN_10, 1e-22);
+        }
+    }
+    assert_eq!(cell(off, 0, "p_out_w").number(), 0.);
+    assert_eq!(cell(off, 0, "efficiency_pct").number(), 0.);
+    close(cell(off, 0, "pae_pct").number(), -100. / 45., 1e-10);
+    for metric in ["pout_dbm", "gain_db"] {
+        assert!(matches!(cell(off, 0, metric), Json::Null));
+    }
+    let doc = f.study(
+        r#"{"name":"off","netlist":"off.sp","kind":"linearity",
+        "f1_hz":"1g","f2_hz":"1.25g","p1db":true}"#,
+        5,
+    );
+    for metric in [
+        "gain_db",
+        "input_p1db_dbm",
+        "output_p1db_dbm",
+        "iip3_dbm",
+        "oip3_dbm",
+    ] {
+        assert!(matches!(
+            cell(&doc["runs"].array()[0], 0, metric),
+            Json::Null
+        ));
+    }
+}
+
+#[test]
+fn rfic_nearly_reactive_tuner_resolves_small_positive_load_resistance() {
+    let f = Fixture::new();
+    f.file("pa.sp", PA);
+    // Construct an exact binary point just inside the unit disk. Evaluate
+    // the two differences of squares as integers before converting to ohms.
+    let d = 1_u64 << 31;
+    let x = 3 * d / 4;
+    let y = (d * d - x * x).isqrt();
+    let r = 50. * (d * d - x * x - y * y) as f64 / ((d - x).pow(2) + y * y) as f64;
+    let test = format!(
+        r#"{{"name":"tuner","kind":"pa","netlist":"pa.sp","supply":"Vdd",
+        "f1_hz":"1g","pin_dbm":0,"gamma":[[0.75,{}]]}}"#,
+        y as f64 / d as f64,
+    );
+    let doc = f.study(&test, 0);
+    let at = |s| cell(&doc["runs"].array()[0], 0, s).number();
+    close(at("load_r_ohm"), r, r * 1e-12);
+    let reactance = at("load_x_ohm");
+    let pout = 16. * 0.225 * r / (2. * ((70. + r).powi(2) + reactance.powi(2)));
+    close(at("p_out_w"), pout, pout * 1e-5);
+    assert!(at("pae_available_pct") < at("pae_pct") && at("pae_pct") < 0.);
+}
+
+#[test]
+fn rfic_reactive_roundoff_does_not_grade_as_negative_output() {
+    let f = Fixture::new();
+    f.file("pa.sp", PA);
+    // Both passive loads have R/|X| at the roundoff floor. The second can
+    // give a negative real part in the voltage-current product.
+    let test = r#"{"name":"edge","kind":"pa","netlist":"pa.sp","supply":"Vdd",
+        "f1_hz":"1g","pin_dbm":0,"limits":{"min_p_out_w":0,"min_efficiency_pct":0},
+        "gamma":[[0.6,0.799999999999999],[-0.16873530073031695,0.9856614014393834],[0,0]]}"#;
+    let doc = f.study(test, 5);
+    let run = &doc["runs"].array()[0];
+    for i in 0..2 {
+        assert!(cell(run, i, "load_r_ohm").number() > 0.);
+        close(cell(run, i, "p_in_w").number(), 0.00075, 1e-14);
+        close(cell(run, i, "p_dc_w").number(), 0.045, 1e-14);
+        for metric in [
+            "p_out_w",
+            "pout_dbm",
+            "gain_db",
+            "pae_pct",
+            "pae_available_pct",
+            "efficiency_pct",
+        ] {
+            assert!(matches!(cell(run, i, metric), Json::Null));
+        }
+    }
+    close(cell(run, 2, "p_out_w").number(), 0.00625, 1e-14);
+    for check in doc["checks"].array() {
+        assert_eq!(check["status"].string(), "INCONCLUSIVE");
+        assert_eq!(check["point"].number(), 0.);
+    }
 }
 
 #[test]
@@ -365,6 +704,11 @@ fn rfic_rejects_bad_plans_and_stages_late_deck_errors() {
     f.file("pa.sp", PA);
     let test =
         r#"{"name":"x","netlist":"pa.sp","kind":"pa","f1_hz":1e9,"pin_dbm":-20,"supply":"Vdd"}"#;
+    for drive in ["-3200", "-4000", "4000", "1e309"] {
+        assert!(f.study(&test.replace("-20", drive), 3)["runs"]
+            .array()
+            .is_empty());
+    }
     for fields in [
         r#""gamma":[[1,0]]"#,
         r#""loads_ohm":[[0,50]]"#,

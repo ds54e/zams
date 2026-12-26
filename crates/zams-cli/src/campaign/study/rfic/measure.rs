@@ -7,6 +7,45 @@ pub(super) struct Measurement {
     pub rows: Vec<Vec<f64>>,
 }
 
+// A difference of rounded dBm values loses the sign of very small gains.
+// Near unity, form the difference in watts first. At extreme ratios keep
+// the logarithms separate so the division cannot erase a finite result.
+fn power_db(watts: f64, reference: f64) -> f64 {
+    if watts <= 0. || !watts.is_finite() || reference <= 0. || !reference.is_finite() {
+        return f64::NAN;
+    }
+    let ratio = watts / reference;
+    if (0.5..=2.).contains(&ratio) {
+        (10. / std::f64::consts::LN_10) * ((watts - reference) / reference).ln_1p()
+    } else if ratio.is_normal() {
+        10. * ratio.log10()
+    } else {
+        10. * (watts.log10() - reference.log10())
+    }
+}
+
+fn tuner_impedance(gamma: Z, rl: f64) -> Z {
+    // Re((1 + Gamma)/(1 - Gamma)) = (1 - |Gamma|²)/|1 - Gamma|².
+    // Use the compensated reflection margin for nearly reactive loads.
+    let d = (1. - gamma.re).mul_add(1. - gamma.re, gamma.im * gamma.im);
+    Z::new(sp::complement(gamma) / d, 2. * gamma.im / d) * rl
+}
+
+fn check_hb_grid(f1: f64, k: usize, f2: Option<f64>) -> Result<()> {
+    let highest = f1 * k as f64 + f2.unwrap_or_default();
+    crate::rf::check_frequencies(f1, highest, &[])?;
+    if let Some(probe) = f2 {
+        // The two signed PAC grids overlap only within the retained ±K
+        // bands. Match the HB solver's roundoff tolerance before solving.
+        if (0..=2 * k).any(|m| {
+            (2. * probe - m as f64 * f1).abs() <= 16. * f64::EPSILON * (m.max(1) as f64 * f1)
+        }) {
+            return Err("HB PAC half-integer aliasing: overlapping F2 sidebands".into());
+        }
+    }
+    Ok(())
+}
+
 fn small_signal(deck: &LoadedDeck, grid: &[f64], rs: f64) -> Result<Vec<Vec<f64>>> {
     let points = sp::two_port_sweep(deck, grid, 1, true)?;
     Ok(points
@@ -53,13 +92,51 @@ impl Mode {
                 f2,
                 sweep: [lo, hi, step],
             } => {
-                let mut rf = large_signal::prepare_sweep(deck, f1, harmonics, samples, false, 1)?;
-                let result = large_signal::linearity(
-                    &mut rf,
-                    p1db,
-                    f2,
-                    large_signal::power_sweep(lo, hi, step),
-                )?;
+                if let Some(k) = harmonics {
+                    check_hb_grid(f1, k, f2)?;
+                }
+                let mut extract = |compression| -> Result<_> {
+                    let mut rf =
+                        large_signal::prepare_sweep(deck, f1, harmonics, samples, false, 1)?;
+                    let mut last = lo;
+                    let powers = large_signal::power_sweep(lo, hi, step)
+                        .take_while(|_| compression || f2.is_some())
+                        .inspect(|pin| {
+                            if let Ok(pin) = pin {
+                                last = *pin;
+                            }
+                        });
+                    let result = large_signal::linearity(&mut rf, compression, f2, powers)?;
+                    Ok((result, last))
+                };
+                // The shared extractor signals a missing lower bracket with
+                // this error, a missing upper bracket with None. Retain the AC
+                // gain and any independent IP3, restarting shooting from bias.
+                const CLIPPED: &str = "P1dB below first sweep point; lower --start-dbm";
+                let (mut result, last) = match extract(p1db) {
+                    // A combined sweep can continue past a valid IP3 pair
+                    // for P1dB alone. Recover the actual PAC endpoint only
+                    // when the final drive would disqualify that pair.
+                    Ok((mut both, pin)) if p1db && both.iip3.is_some_and(|x| x <= pin) => {
+                        let (ip3, at) = extract(false)?;
+                        both.iip3 = ip3.iip3;
+                        (both, at)
+                    }
+                    Err(e) if p1db && e.to_string() == CLIPPED => extract(false)?,
+                    Err(e) if e.to_string() == "undefined small-signal RF power gain" => (
+                        large_signal::Linearity {
+                            gain: f64::NAN,
+                            p1db: None,
+                            iip3: None,
+                        },
+                        lo,
+                    ),
+                    other => other?,
+                };
+                // A reversed fundamental can regain its small-signal magnitude
+                // after deep compression. IM3 at or above the linear carrier
+                // (IIP3 <= Pin) cannot establish a weak-signal intercept.
+                result.iip3 = result.iip3.filter(|&input| input > last);
                 let mut row = vec![f1, result.gain];
                 if p1db {
                     let (input, output) = result.p1db.unwrap_or((f64::NAN, f64::NAN));
@@ -79,10 +156,29 @@ impl Mode {
                 ref loads,
                 ref harmonic_loads,
             } => {
+                check_hb_grid(f1, harmonics, None)?;
+                // Subnormal available watts can round accepted and available
+                // power to the same value even with substantial mismatch.
+                if !(1e-3 * 10_f64.powf(pin / 10.)).is_normal() {
+                    return Err("unrepresentable RFIC available power in watts".into());
+                }
                 let rf = large_signal::prepare_sweep(deck, f1, Some(harmonics), 64, true, 1)?;
                 let mut rows = Vec::new();
-                let mut record = |p: large_signal::Power, z: Z| {
-                    let dbm = 10. * p.output.log10() + 30.;
+                let mut record = |mut p: large_signal::Power, z: Z| {
+                    // The harmonic tuner measures Re(V I*). When real power
+                    // is within roundoff of the reactive component, even its
+                    // sign is unresolved. The series RLC meter uses I²R.
+                    if !p.output.is_finite()
+                        || p.output < 0.
+                        || !z.is_finite()
+                        || (matches!(loads, Loads::Gamma(_))
+                            && z.re <= 64. * f64::EPSILON * z.im.abs())
+                    {
+                        p.output = f64::NAN;
+                        p.pae = None;
+                        p.pae_available = None;
+                        p.efficiency = None;
+                    }
                     rows.push(vec![
                         f1,
                         pin,
@@ -95,8 +191,8 @@ impl Mode {
                         p.available,
                         p.dc,
                         p.rail.unwrap_or(f64::NAN),
-                        dbm,
-                        dbm - pin,
+                        power_db(p.output, 1e-3),
+                        power_db(p.output, p.available),
                         p.pae.unwrap_or(f64::NAN),
                         p.pae_available.unwrap_or(f64::NAN),
                         p.efficiency.unwrap_or(f64::NAN),
@@ -104,9 +200,8 @@ impl Mode {
                 };
                 match loads {
                     Loads::Gamma(gamma) => {
-                        let one = Z::new(1., 0.);
                         rf.load_pull(pin, gamma, harmonic_loads.as_deref(), Some(supply), |p| {
-                            let z = (one + p.gamma) / (one - p.gamma) * rl;
+                            let z = tuner_impedance(p.gamma, rl);
                             record(p, z);
                         })?;
                     }
