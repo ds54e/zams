@@ -409,6 +409,64 @@ pub struct Sample {
     pub chord_solves: usize,
 }
 
+/// One independent Philox draw per distinct ID. Zero is reserved for an
+/// unspecified seed here. At least one sigma must be positive. Limits
+/// are inclusive, in seconds and volts.
+#[derive(Clone, Copy, Debug)]
+pub struct RefGridBatchMcConfig<'a> {
+    pub ids: &'a [u64],
+    pub seed: u64,
+    pub sigma: &'a [f64],
+    pub workers: usize,
+    pub max_delay: f64,
+    pub min_snm: f64,
+}
+
+/// Population moments and linearly interpolated empirical percentiles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct McStats {
+    pub mean: f64,
+    pub std_dev: f64,
+    pub p1: f64,
+    pub p50: f64,
+    pub p99: f64,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct RefGridBatchMcReport {
+    /// (sample ID, [delay in seconds, SNM in volts]), sorted by ID.
+    pub samples: Vec<(u64, [f64; 2])>,
+    pub delay: McStats,
+    pub snm: McStats,
+    pub passed: usize,
+    pub yield_fraction: f64,
+    /// Two-sided Wilson score interval for joint yield.
+    pub wilson95: [f64; 2],
+}
+
+fn mc_stats(mut x: Vec<f64>) -> Result<McStats> {
+    x.sort_unstable_by(f64::total_cmp);
+    let n = x.len() as f64;
+    let center = *x.get(x.len() / 2).ok_or_else(|| error("no MC samples"))?;
+    let mean = center + x.iter().map(|v| v - center).sum::<f64>() / n;
+    let std_dev = (x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt();
+    if !std_dev.is_finite() {
+        return Err(error("non-finite MC moments"));
+    }
+    let quantile = |p: f64| {
+        let rank = p * (n - 1.);
+        let low = x[rank as usize];
+        low + rank.fract() * (x[rank.ceil() as usize] - low)
+    };
+    Ok(McStats {
+        mean,
+        std_dev,
+        p1: quantile(0.01),
+        p50: quantile(0.5),
+        p99: quantile(0.99),
+    })
+}
+
 struct Stage {
     time: f64,
     k: f64,
@@ -576,6 +634,73 @@ impl ReferenceGrid {
         options: Options,
         build: impl Fn(&[f64]) -> Result<Circuit> + Sync,
     ) -> Result<Vec<Sample>> {
+        self.map_samples(ids, sigma, options, build, false, Ok)
+    }
+
+    /// Measure [delay, SNM] on the common mesh. Both callbacks must be pure.
+    /// Retire each modified Newton lane independently and fail the study on
+    /// any bailout. Only one pack of waveforms per worker is retained.
+    pub fn run_mc(
+        &self,
+        c: RefGridBatchMcConfig<'_>,
+        build: impl Fn(&[f64]) -> Result<Circuit> + Sync,
+        measure: impl Fn(&[f64], &[Vec<f64>]) -> Result<[f64; 2]> + Sync,
+    ) -> Result<RefGridBatchMcReport> {
+        let invalid = |v: f64| !v.is_finite() || v < 0.;
+        let mut seen = std::collections::BTreeSet::new();
+        if c.ids.is_empty()
+            || c.seed == 0
+            || !c.sigma.iter().any(|&v| v > 0.)
+            || c.ids.iter().any(|id| !seen.insert(id))
+            || [c.max_delay, c.min_snm].into_iter().any(invalid)
+        {
+            return Err(error("invalid MC sample IDs, seed, deviations or limits"));
+        }
+        let options = Options {
+            seed: c.seed,
+            workers: c.workers,
+            max_chord_iters: 64,
+            chord_tol: 2e-15,
+        };
+        let mut samples = self.map_samples(c.ids, c.sigma, options, build, true, |s| {
+            let pair = measure(&self.times, &s.waveform)?;
+            if pair.into_iter().any(invalid) {
+                return Err(error("invalid delay or SNM"));
+            }
+            Ok((s.sample_id, pair))
+        })?;
+        samples.sort_unstable_by_key(|s| s.0);
+        let passed = samples
+            .iter()
+            .filter(|(_, [d, m])| *d <= c.max_delay && *m >= c.min_snm)
+            .count();
+        let n = samples.len() as f64;
+        let p = passed as f64 / n;
+        let z = 1.959_963_984_540_054;
+        let a = z * z / n;
+        let h = z * ((p * (1. - p) + a / 4.) / n).sqrt();
+        let limit = |d| (p + a / 2. + d) / (1. + a);
+        let lo = if passed == 0 { 0. } else { limit(-h) };
+        let hi = if p == 1. { 1. } else { limit(h) };
+        Ok(RefGridBatchMcReport {
+            delay: mc_stats(samples.iter().map(|s| s.1[0]).collect())?,
+            snm: mc_stats(samples.iter().map(|s| s.1[1]).collect())?,
+            samples,
+            passed,
+            yield_fraction: p,
+            wilson95: [lo, hi],
+        })
+    }
+
+    fn map_samples<T: Send>(
+        &self,
+        ids: &[u64],
+        sigma: &[f64],
+        options: Options,
+        build: impl Fn(&[f64]) -> Result<Circuit> + Sync,
+        strict: bool,
+        finish: impl Fn(Sample) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
         if options.max_chord_iters == 0
             || !options.chord_tol.is_finite()
             || options.chord_tol <= 0.
@@ -597,13 +722,20 @@ impl ReferenceGrid {
                     }
                     sims.push(initialize(c, &self.config)?);
                 }
-                self.batch(ids, options, &mut sims)
+                let pack = self.batch(ids, options, &mut sims, strict)?;
+                pack.into_iter().map(&finish).collect::<Result<Vec<_>>>()
             },
         )?;
         Ok(batches.into_iter().flatten().collect())
     }
 
-    fn batch(&self, ids: &[u64], options: Options, sims: &mut [Simulator]) -> Result<Vec<Sample>> {
+    fn batch(
+        &self,
+        ids: &[u64],
+        options: Options,
+        sims: &mut [Simulator],
+        strict: bool,
+    ) -> Result<Vec<Sample>> {
         let n = self.nominal.g.dim();
         let mut state = State::new(n);
         let mut mid = State::new(n);
@@ -625,10 +757,11 @@ impl ReferenceGrid {
             });
         }
         let mut batch = Batch::new(&self.nominal, sims, options);
+        batch.newton = strict.then_some(sims);
         for (step, [tr, bdf]) in self.stages.iter().enumerate() {
             batch.project(self.times[step], sims, &mut state);
-            batch.stage(tr, &state, None, &mut mid);
-            batch.stage(bdf, &state, Some(&mid), &mut end);
+            batch.stage(tr, &state, None, &mut mid)?;
+            batch.stage(bdf, &state, Some(&mid), &mut end)?;
             let h = bdf.time - self.times[step];
             batch.check_lte(bdf, h, [&state, &mid, &end], &self.config);
             for (l, sample) in samples.iter_mut().enumerate() {
@@ -650,7 +783,11 @@ impl ReferenceGrid {
             sample.chord_solves = batch.solves[l];
         }
         for (sample, sim) in samples.iter_mut().zip(sims) {
-            if sample.bailout.is_some() {
+            if let Some(reason) = sample.bailout {
+                if strict {
+                    let id = sample.sample_id;
+                    return Err(error(format!("sample {id} left grid: {reason:?}")));
+                }
                 sample.waveform.truncate(1);
                 scalar(sim, &self.times, &mut sample.waveform)?;
             }
@@ -721,6 +858,7 @@ fn residual(history: &[Row], f: &[Row], q: &[Row], k: f64, out: &mut [Row]) {
 
 struct Batch<'a> {
     options: Options,
+    newton: Option<&'a [Simulator]>,
     models: Vec<&'a Core>,
     mos: Vec<[&'a Mos1; LANE]>,
     g: Vec<Stamp>,
@@ -769,6 +907,7 @@ impl<'a> Batch<'a> {
             .collect();
         Self {
             options,
+            newton: None,
             g: pack(|a| &a.g),
             c: pack(|a| &a.q.lin),
             models,
@@ -923,7 +1062,13 @@ impl<'a> Batch<'a> {
         }
     }
 
-    fn stage(&mut self, s: &Stage, old: &State, mid: Option<&State>, next: &mut State) {
+    fn stage(
+        &mut self,
+        s: &Stage,
+        old: &State,
+        mid: Option<&State>,
+        next: &mut State,
+    ) -> Result<()> {
         const W: f64 = 1. / (GAMMA * (2. - GAMMA));
         let base = mid.unwrap_or(old);
         // Extrapolate only this lane's deviation from nominal.
@@ -940,7 +1085,7 @@ impl<'a> Batch<'a> {
         let mut active = self.live;
         for iter in 0..self.options.max_chord_iters {
             if !active.contains(&true) {
-                return;
+                return Ok(());
             }
             self.evaluate(s.time, &next.x, active, iter == 0);
             residual(&self.history, &self.f, &self.q, s.k, &mut self.work);
@@ -951,7 +1096,18 @@ impl<'a> Batch<'a> {
                     }
                 }
             }
-            self.solve(&s.lu, &mut active);
+            // Near a switching point the nominal chord may cease to contract.
+            // Refresh only the remaining lanes' tangents on this same stage.
+            if let Some(sims) = self.newton.filter(|_| iter >= 8) {
+                for (l, sim) in sims.iter().enumerate().filter(|(l, _)| active[*l]) {
+                    let x: Vec<_> = next.x.iter().map(|r| r[l]).collect();
+                    let (mut g, c) = sim.circuit.transient_jacobians(s.time, &x)?;
+                    g.add_scaled(&c, s.k);
+                    self.rhs[l] = crate::linear::solve(&g, &self.rhs[l], &sim.config.backend)?.0;
+                }
+            } else {
+                self.solve(&s.lu, &mut active);
+            }
             for (l, run) in active.iter_mut().enumerate() {
                 if !*run {
                     continue;
@@ -981,6 +1137,7 @@ impl<'a> Batch<'a> {
                 self.fail(l, Bailout::IterationLimit);
             }
         }
+        Ok(())
     }
 
     fn check_lte(&mut self, s: &Stage, h: f64, [a, m, b]: [&State; 3], config: &Config) {
@@ -1202,6 +1359,151 @@ mod tests {
     use super::*;
     use crate::high_sigma::{beta, AuditConfig, AuditStatus, EvalOutcome::*, Proposal};
 
+    const DT: f64 = 1. / (1u64 << 41) as f64;
+    const STOP: f64 = 48. * DT;
+    const MC: RefGridBatchMcConfig<'static> = RefGridBatchMcConfig {
+        ids: &[0],
+        seed: 0x4406_0000_0002,
+        workers: 1,
+        sigma: &[0.002; 2],
+        max_delay: 4.975e-12,
+        min_snm: 0.3455,
+    };
+
+    fn inverter(d: &[f64]) -> Result<Circuit> {
+        use crate::{CircuitBuilder, MosType::*};
+        let mut b = CircuitBuilder::new();
+        let [gate, load, dc, rail] = ["in", "out", "dc", "vdd"].map(|s| b.node(s));
+        b.voltage(rail, GROUND, Source::Dc(1.));
+        b.voltage(gate, GROUND, Source::Pwl(vec![(0., 0.), (STOP, 1.)]));
+        b.capacitor(load, GROUND, 1e-15);
+        for out in [load, dc] {
+            for (kind, src, dv) in [(Nmos, GROUND, d[0]), (Pmos, rail, d[1])] {
+                b.mos1(Mos1 {
+                    kp: 1e-3,
+                    vth: 0.25 + dv,
+                    lambda: 0.6,
+                    isat: 0.,
+                    ..Mos1::level1(kind, [out, gate, src, src])
+                });
+            }
+        }
+        b.set_newton_tolerances(1e-13, 1e-18, 1e-14)?;
+        b.build()
+    }
+
+    fn grid() -> Result<ReferenceGrid> {
+        let config = Config {
+            initial_step: DT,
+            max_step: DT,
+            adaptive: false,
+            atol: 1e-3,
+            ..Config::default()
+        };
+        ReferenceGrid::capture(inverter(&[0.; 2])?, config, STOP)
+    }
+
+    fn metrics(t: &[f64], wave: &[Vec<f64>]) -> Result<[f64; 2]> {
+        let i = wave
+            .windows(2)
+            .position(|w| w[0][1] > 0.5 && w[1][1] <= 0.5)
+            .ok_or_else(|| error("missing falling edge"))?;
+        let u = (wave[i][1] - 0.5) / (wave[i][1] - wave[i + 1][1]);
+        let delay = t[i] + u * (t[i + 1] - t[i]) - STOP / 2.;
+        // The unloaded copy sweeps the static transfer f. Swapping the two
+        // thresholds in the opposite SRAM half gives 1-f(1-x). In rotated
+        // butterfly coordinates the signed square side is x+f(x)-1.
+        let (mut high, mut snm) = (0_f64, 0_f64);
+        for x in wave {
+            let side = x[0] + x[2] - 1.;
+            high = high.max(side);
+            snm = snm.max(high.min(-side));
+        }
+        Ok([delay, snm])
+    }
+
+    #[test]
+    fn refgrid_10k_scalar_and_permutations() -> Result<()> {
+        let g = grid()?;
+        let mut ids: Vec<_> = (0..10_000).collect();
+        let run = |ids: &[u64], workers| {
+            let c = RefGridBatchMcConfig { ids, workers, ..MC };
+            g.run_mc(c, inverter, metrics)
+        };
+        let r = run(&ids, 1)?;
+        assert_eq!(r.samples.len(), ids.len());
+        let mut hits = 0;
+        let mut exact = Vec::new();
+        for (&id, &(i, pair)) in ids.iter().zip(&r.samples) {
+            assert_eq!(i, id);
+            let d = perturbations(MC.seed, id, MC.sigma)?;
+            let mut sim = initialize(inverter(&d)?, &g.config)?;
+            let mut w = vec![sim.x.to_vec()];
+            scalar(&mut sim, g.times(), &mut w)?;
+            let want = metrics(g.times(), &w)?;
+            assert!((pair[0] - want[0]).abs() < 1e-25, "delay {id}");
+            assert!((pair[1] - want[1]).abs() < 1e-13, "SNM {id}");
+            hits += usize::from(want[0] <= MC.max_delay && want[1] >= MC.min_snm);
+            exact.push(want);
+        }
+        let values = |s: McStats| [s.mean, s.std_dev, s.p1, s.p50, s.p99];
+        for (k, s) in [r.delay, r.snm].into_iter().enumerate() {
+            let mut x: Vec<_> = exact.iter().map(|v| v[k]).collect();
+            x.sort_by(f64::total_cmp);
+            let mean = x.iter().sum::<f64>() / 1e4;
+            let std = (x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 1e4).sqrt();
+            let q = |i: usize, u: f64| (1. - u) * x[i] + u * x[i + 1];
+            let want = [mean, std, q(99, 0.99), q(4999, 0.5), q(9899, 0.01)];
+            for (a, b) in values(s).into_iter().zip(want) {
+                assert!((a - b).abs() < if k == 0 { 1e-25 } else { 1e-13 });
+            }
+        }
+        assert_eq!(r.passed, hits);
+        assert_eq!(r.yield_fraction, hits as f64 / 1e4);
+        let z95 = 1.959_963_984_540_054;
+        for (q, z) in r.wilson95.into_iter().zip([-z95, z95]) {
+            assert!(((q - r.yield_fraction) / (q * (1. - q) / 1e4).sqrt() - z).abs() < 1e-13);
+        }
+        let bits = |a: &RefGridBatchMcReport| {
+            let stats = [a.delay, a.snm].map(|s| values(s).map(f64::to_bits));
+            let ci = a.wilson95.map(f64::to_bits);
+            (stats, a.yield_fraction.to_bits(), ci)
+        };
+        let reversed: Vec<_> = ids.iter().rev().copied().collect();
+        ids.sort_by_cached_key(|&id| philox(40, id, 0));
+        for (order, workers) in [(&reversed, 1), (&reversed, 4), (&reversed, 8), (&ids, 8)] {
+            let replay = run(order, workers)?;
+            assert_eq!(bits(&r), bits(&replay));
+            assert_eq!(r, replay);
+        }
+        for chunk in ids.chunks(127).rev() {
+            for (id, x) in run(chunk, 1)?.samples {
+                let expected = r.samples[id as usize].1;
+                assert_eq!(x.map(f64::to_bits), expected.map(f64::to_bits));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refgrid_invalid_campaigns_fail_closed() -> Result<()> {
+        let g = grid()?;
+        let reject = |c: RefGridBatchMcConfig<'_>| assert!(g.run_mc(c, inverter, metrics).is_err());
+        reject(RefGridBatchMcConfig { ids: &[], ..MC });
+        reject(RefGridBatchMcConfig { ids: &[7, 7], ..MC });
+        reject(RefGridBatchMcConfig { workers: 0, ..MC });
+        reject(RefGridBatchMcConfig { seed: 0, ..MC });
+        reject(RefGridBatchMcConfig { sigma: &[], ..MC });
+        for v in [f64::NAN, f64::INFINITY, -1.] {
+            let sigma = &[v, 1.];
+            reject(RefGridBatchMcConfig { sigma, ..MC });
+            reject(RefGridBatchMcConfig { max_delay: v, ..MC });
+            reject(RefGridBatchMcConfig { min_snm: v, ..MC });
+            assert!(g.run_mc(MC, inverter, |_, _| Ok([v, 0.])).is_err());
+        }
+        Ok(())
+    }
+
     fn margin_bits(y: EvalOutcome) -> u64 {
         let Margin(m) = y else {
             panic!("unexpected censored cell")
@@ -1368,7 +1670,7 @@ mod tests {
         old.f[0][6] = 1e-6;
         let mut mid = State::new(1);
         let stage = &grid.stages[0][0];
-        batch.stage(stage, &old, None, &mut mid);
+        batch.stage(stage, &old, None, &mut mid)?;
         for l in 0..LANE {
             assert_eq!(batch.live[l], l != 3);
             assert_eq!(batch.reason[l], (l == 3).then_some(Bailout::NonFinite));
